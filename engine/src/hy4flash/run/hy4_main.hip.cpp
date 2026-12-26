@@ -488,10 +488,13 @@ int main(int argc, char** argv) {
         else if (a == "--spec-tree") scfg.tree = atoi(nxt().c_str()) != 0;
         else if (a == "--spec-early") scfg.early_cut = (float)atof(nxt().c_str());
         else if (a == "--tail-skip") tail_skip_arg = atoi(nxt().c_str());
-        else if (a == "--temperature") cli_samp.temperature = (float)atof(nxt().c_str());
+        else if (a == "--temperature" || a == "--temp") cli_samp.temperature = (float)atof(nxt().c_str());
         else if (a == "--top-p") cli_samp.top_p = (float)atof(nxt().c_str());
         else if (a == "--top-k") cli_samp.top_k = atoi(nxt().c_str());
         else if (a == "--min-p") cli_samp.min_p = (float)atof(nxt().c_str());
+        else if (a == "--repeat-penalty") cli_samp.rep = (float)atof(nxt().c_str());
+        else if (a == "--repeat-last") cli_samp.last_n = atoi(nxt().c_str());
+        else if (a == "--greedy") cli_samp.temperature = 0.0f;
         else if (a == "--seed") cli_samp.seed = (uint64_t)strtoull(nxt().c_str(), nullptr, 10);
         else if (a == "--dump-dfly-batch") dump_dfly_batch = nxt();
         else if (a == "--dump-dfly-out") dump_dfly_out = nxt();
@@ -519,6 +522,8 @@ int main(int argc, char** argv) {
         else if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
         else if (a == "--conversation-cache-dir") cc_dir = nxt();
         else if (a == "--conversation-cache-gib") cc_gib = atof(nxt().c_str());
+        else if (a == "--conversation-cache-mib") cc_gib = atof(nxt().c_str()) / 1024.0;
+        else if (a == "--conversation-cache-slots") (void)nxt();
         else if (a == "--conversation-cache-min-tokens") cc_min = atoi(nxt().c_str());
         else if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") vision_path = nxt();           // HY4-VISION: mmproj GGUF or Vision shard; loaded on the first request that carries a picture
         else if (a == "--vision-mode") {
@@ -556,10 +561,10 @@ int main(int argc, char** argv) {
             std::string kv = nxt();
             if (kv == "fp16" || kv == "f16") {
                 hy4_setenv("HY4_KV_Q8", "0", 1);
-            } else if (kv == "q8" || kv == "int8" || kv == "i8" || kv == "k8v8") {
+            } else if (kv == "q8" || kv == "q8_0" || kv == "int8" || kv == "i8" || kv == "k8v8") {
                 hy4_setenv("HY4_KV_Q8", "1", 1);
             } else if (kv != "auto") {
-                printf("ERR --kv %s: expected fp16, q8 or auto\n", kv.c_str());
+                printf("ERR --kv %s: expected fp16, q8, q8_0, or auto\n", kv.c_str());
                 fflush(stdout);
                 return 2;
             }
@@ -588,6 +593,16 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (!getenv("HY4_KV_Q8")) {
+        if (const char* kv_env = getenv("STRATA_HY4_FLASH_KV")) {
+            const std::string ke(kv_env);
+            if (ke == "q8" || ke == "q8_0" || ke == "int8" || ke == "i8" || ke == "k8v8") hy4_setenv("HY4_KV_Q8", "1", 1);
+            else if (ke == "fp16" || ke == "f16") hy4_setenv("HY4_KV_Q8", "0", 1);
+        }
+    }
+    // Canonicalize cross-vendor --draft aliases before serve/CLI dispatch.
+    if (draft == "none") draft = "off";
+    else if (draft == "dfly" || draft == "dfly21") draft = "dfly2.1";
     if (!info_file.empty()) return print_info(info_file, vision_path, draft_model);
 #ifdef STRATA_HY4_DISTRIBUTED
     if (mpi_experts && (!serve || !gpus_csv.empty() || gpu > 0)) {
@@ -657,7 +672,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (draft != "off" && draft != "dfly2" && draft != "dfly2.1" && draft != "mtp" && draft != "auto") {
-            printf("ERR --draft %s: expected off, auto, dfly2, dfly2.1 or mtp\n", draft.c_str());
+            printf("ERR --draft %s: expected off, none, auto, dfly, dfly2, dfly21, dfly2.1, or mtp\n", draft.c_str());
             fflush(stdout);
             return 2;
         }

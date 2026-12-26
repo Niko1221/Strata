@@ -539,6 +539,12 @@ struct Dfly21GgufMeta {
     int target_layers[5] = {25, 29, 33, 37, 41};
 };
 
+// DFly2.1 v2 (`sample_from_anchor=true`) predicts draft slot j (1..K) from backbone hidden row Hf[j - 1];
+// legacy v1 (`sample_from_anchor=false`) predicts draft slot j (1..K) from Hf[j].
+inline constexpr size_t dfly_hidden_slot_index(int j, bool sample_from_anchor) {
+    return sample_from_anchor ? static_cast<size_t>(j - 1) : static_cast<size_t>(j);
+}
+
 // Parse & validate standalone DFly2.1 GGUF v2 metadata + tensor directory (AngelSlim v2 & compact GSQ-RCO v2).
 // Handles omitted shape-inferable metadata keys and ARR[I32]/ARR[U32]/ARR[I64]/ARR[U64] layer arrays.
 inline bool parse_dfly21_gguf_meta(const strata::GgufFile& gf, Dfly21GgufMeta& out, std::string& err) {

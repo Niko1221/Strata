@@ -3363,6 +3363,7 @@ CpuExpertView CpuExperts::view(int layer, int e) const {
     v.body = r.body;
     v.dn_off = r.dn_off;
     v.gu_code = r.gu;
+    v.up_code = r.up ? r.up : r.gu;
     v.dn_code = r.dn;
     v.body_bytes = r.body_bytes;
     return v;

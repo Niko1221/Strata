@@ -182,10 +182,6 @@ int run(int argc, char** argv) {
     const bool no_engram = has_flag(argc, argv, "--no-engram");
     const char* pack_flag = flag_value(argc, argv, "--pack");
     const std::string pack = pack_flag ? std::string(pack_flag) : std::string();
-    if (!no_engram && pack.empty()) {
-        std::fprintf(stderr, "strata hy4_flash: --pack DIR names the prepared pack (or pass --no-engram)\n");
-        return 2;
-    }
     int context = 4096;
     if (const char* v = flag_value(argc, argv, "--context")) context = std::atoi(v);
     if (context < 2 || context > kContextMax) {
@@ -194,23 +190,32 @@ int run(int argc, char** argv) {
     }
 
     // Drafter selection: DFly2.1 ON by default when --draft-model is provided or auto-discovered beside shard 1
-    // (unless --no-draft or --draft none|mtp); --mtp / --draft mtp selects built-in blk.42 MTP.
+    // (unless --no-draft or --draft off|none|mtp); --mtp / --draft mtp selects built-in blk.42 MTP.
     std::string draft_mode = "auto";
     if (const char* dm = flag_value(argc, argv, "--draft")) draft_mode = dm;
-    if (has_flag(argc, argv, "--no-draft")) draft_mode = "none";
+    if (has_flag(argc, argv, "--no-draft")) draft_mode = "off";
+    const bool draft_is_off = (draft_mode == "off" || draft_mode == "none");
+    const bool draft_is_dfly = (draft_mode == "dfly" || draft_mode == "dfly2" ||
+                                draft_mode == "dfly21" || draft_mode == "dfly2.1");
+    const bool draft_is_mtp = (draft_mode == "mtp");
+    if (!draft_is_off && !draft_is_dfly && !draft_is_mtp && draft_mode != "auto") {
+        std::fprintf(stderr, "strata hy4_flash: --draft %s: expected auto, dfly, dfly2, dfly21, dfly2.1, mtp, off, or none\n",
+                     draft_mode.c_str());
+        return 2;
+    }
     const bool flag_mtp = has_flag(argc, argv, "--mtp");
     const char* draft_model_flag = flag_value(argc, argv, "--draft-model");
     std::string dfly_path;
-    if (draft_mode != "none" && draft_mode != "mtp" && !flag_mtp) {
+    if (!draft_is_off && !draft_is_mtp && !flag_mtp) {
         if (draft_model_flag != nullptr) dfly_path = draft_model_flag;
-        else if (draft_mode == "auto" || draft_mode == "dfly" || draft_mode == "dfly2" || draft_mode == "dfly21")
+        else if (draft_mode == "auto" || draft_is_dfly)
             dfly_path = strata::hy4_flash::auto_discover_dfly21(path);
     }
-    const bool want_dfly = !dfly_path.empty() && draft_mode != "none" && draft_mode != "mtp";
-    const bool want_mtp = !want_dfly && (flag_mtp || draft_mode == "mtp");
+    const bool want_dfly = !dfly_path.empty() && !draft_is_off && !draft_is_mtp && !flag_mtp;
+    const bool want_mtp = !want_dfly && !draft_is_off && (flag_mtp || draft_is_mtp);
 
     int draft_k = want_dfly ? 5 : 2;
-    if (const char* v = flag_value(argc, argv, "--draft-tokens")) draft_k = std::atoi(v);
+    if (const char* v = flag_value(argc, argv, "--draft-tokens", "--draft-max")) draft_k = std::atoi(v);
     if (draft_k < 0 || draft_k >= strata::hy4_flash::Forward::kMaxWindow) {
         std::fprintf(stderr, "strata hy4_flash: --draft-tokens %d is outside 0..%d\n", draft_k,
                      strata::hy4_flash::Forward::kMaxWindow - 1);

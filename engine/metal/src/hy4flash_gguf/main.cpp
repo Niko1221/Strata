@@ -28,6 +28,7 @@
 #include "prefill_tol.h"
 #include "own_quant.h"
 #include "strata/hy4flash_gguf/engine.hpp"
+#include "strata/hy4flash_gguf/engram.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -371,7 +372,7 @@ int main(int argc, char** argv) {
     // marginal cost is flat, so the second draft pays for itself and a third adds little.  The emitted text does
     // not depend on k - the draft only proposes, the trunk's verify decides.
     int draft_k = 2;
-    if (const char* v = flag_value(argc, argv, "--draft-tokens")) draft_k = std::atoi(v);
+    if (const char* v = flag_value(argc, argv, "--draft-tokens", "--draft-max")) draft_k = std::atoi(v);
     if (draft_k < 0 || draft_k > kMaxWindowT - 1) {
         std::fprintf(stderr, "strata_hy4_flash_metal: --draft-tokens %d is outside 0..%d\n", draft_k, kMaxWindowT - 1);
         return 2;
@@ -502,22 +503,33 @@ int main(int argc, char** argv) {
             }
     }
 
-    // The pack is where engram_token_map.bin lives: its absence is reported now rather than in the middle of the
-    // first forward pass.
+    // The token map comes from <pack>/engram_token_map.bin when present, else directly from
+    // the trunk GGUF's hy_v4_flash.engram.token_map metadata (no legacy --pack required).
     std::string pack_dir;
-    if (const char* pack = flag_value(argc, argv, "--pack")) {
-        pack_dir = pack;
-        if (!no_engram) {
-            const std::string map = std::string(pack) + "/engram_token_map.bin";
+    if (const char* pack = flag_value(argc, argv, "--pack")) pack_dir = pack;
+    if (!no_engram) {
+        bool found_bin = false;
+        if (!pack_dir.empty()) {
+            const std::string map = pack_dir + "/engram_token_map.bin";
             if (FILE* f = std::fopen(map.c_str(), "rb")) {
                 std::fseek(f, 0, SEEK_END);
                 const long n = std::ftell(f);
                 std::fclose(f);
-                std::printf("  pack           %s: engram_token_map.bin %ld entries%s\n", pack, n / 4,
+                std::printf("  pack           %s: engram_token_map.bin %ld entries%s\n", pack_dir.c_str(), n / 4,
                             n / 4 == m.geo.vocab_size ? "" : " (NOT vocab_size: the map is another model's)");
+                found_bin = true;
+            }
+        }
+        if (!found_bin) {
+            std::vector<int32_t> tmap;
+            std::string tm_err;
+            if (strata::hy4_flash::engram_token_map_load_or_gguf(pack_dir, m.shard1_path, tmap, tm_err)) {
+                std::printf("  engram map     GGUF metadata (%zu entries%s)\n", tmap.size(),
+                            (int64_t) tmap.size() == m.geo.vocab_size ? "" : ", NOT vocab_size");
             } else {
-                std::fprintf(stderr, "strata_hy4_flash_metal: %s has no engram_token_map.bin (build the pack with "
-                                     "tools/iq_pack.py)\n", pack);
+                std::fprintf(stderr, "strata_hy4_flash_metal: %s (pass --pack DIR with engram_token_map.bin, "
+                                     "a trunk GGUF with engram.token_map metadata, or --no-engram)\n",
+                             tm_err.c_str());
                 return 2;
             }
         }

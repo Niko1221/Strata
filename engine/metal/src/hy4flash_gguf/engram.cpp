@@ -245,7 +245,7 @@ std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
     columns_ = m.geo.engram_heads;
     row_bytes_ = m.engram_row_bytes;
     std::string err;
-    if (!hy4_flash::engram_token_map_load(pack_dir, token_map_, err)) return err;
+    if (!hy4_flash::engram_token_map_load_or_gguf(pack_dir, m.shard1_path, token_map_, err)) return err;
 
     // Direct, not the mapping.  `EngramRows::open` is ALWAYS O_DIRECT through `PleReader` - the mode in
     // `engram_io.hpp` (STRATA_HY4_FLASH_ENGRAM_IO, default mmap) only tells the CUDA engine which of its two paths to

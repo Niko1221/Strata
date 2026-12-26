@@ -146,6 +146,12 @@ int main(int argc, char** argv) {
     SpecCfg scfg;
     bool spec_k_explicit = false;
     int kv_fmt = KV_FP16;
+    if (const char* kv_env = std::getenv("STRATA_HY4_FLASH_KV")) {
+        const std::string ke(kv_env);
+        if (ke == "q8_0" || ke == "q8" || ke == "int8" || ke == "i8") kv_fmt = KV_Q8_0;
+        else if (ke == "q4_0" || ke == "q4") kv_fmt = KV_Q4_0;
+        else if (ke == "fp16" || ke == "f16") kv_fmt = KV_FP16;
+    }
     VisionMode vision_mode = VisionMode::Auto;
     int wincheck = 0, wincheck_skip = 0, detcheck = 0;
     bool detnotap = false;
@@ -211,7 +217,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv") {
             const std::string kv = nxt();
             if (kv == "fp16" || kv == "f16") kv_fmt = KV_FP16;
-            else if (kv == "q8_0" || kv == "q8") kv_fmt = KV_Q8_0;
+            else if (kv == "q8_0" || kv == "q8" || kv == "int8" || kv == "i8") kv_fmt = KV_Q8_0;
             else if (kv == "q4_0" || kv == "q4") kv_fmt = KV_Q4_0;
             else {
                 printf("ERR --kv %s: expected fp16, q8_0, or q4_0\n", kv.c_str());
@@ -264,6 +270,9 @@ int main(int argc, char** argv) {
         else if (a == "--spec-tree") scfg.tree = true;
         else if (a == "--no-spec-tree") scfg.tree = false;
         else if (a == "--spec-early-cut") scfg.early_cut = (float)atof(nxt().c_str());
+        else if (a == "--temp" || a == "--repeat-penalty" || a == "--repeat-last" ||
+                 a == "--conversation-cache-mib" || a == "--conversation-cache-slots") { (void)nxt(); }
+        else if (a == "--greedy") { /* accepted for --set CLI parity */ }
         else {
             fprintf(stderr, "unknown arg %s\n", a.c_str());
             if (serve) {
@@ -273,6 +282,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    // Canonicalize cross-vendor --draft aliases before serve/CLI dispatch.
+    if (draft == "none") draft = "off";
+    else if (draft == "dfly" || draft == "dfly2.1") draft = "dfly21";
     // Resolve single-GPU (--gpu N) or multi-GPU (--gpus 0,1 / --gpus 2 / --devices 0,1 / HY4_GPUS) BEFORE touching Q()/dev_caps().
     int primary_gpu = (gpu_arg >= 0) ? gpu_arg : 0;
     std::vector<int> peer_devs;
@@ -296,7 +308,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (!draft.empty() && draft != "off" && draft != "dfly2" && draft != "dfly21" && draft != "mtp" && draft != "auto") {
-            printf("ERR --draft %s: expected off, dfly2, dfly21, mtp, or auto\n", draft.c_str());
+            printf("ERR --draft %s: expected off, none, dfly, dfly2, dfly21, dfly2.1, mtp, or auto\n", draft.c_str());
             fflush(stdout);
             return 2;
         }
