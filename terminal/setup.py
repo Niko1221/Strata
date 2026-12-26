@@ -5761,7 +5761,8 @@ def amd_parse_gpus(text, amd, *, shape: bool = False, permissive: bool = False) 
 def previous_amd_split(amd) -> list:
     """A setup run again with no --gpu/--gpus: the cards an installed model's config already shares the model across,
     when every one of them is still here and usable.  The newest config that names cards decides: a run never reaches
-    past it to another model's split, so a one-card newest config keeps one card.  Setup used to write a single card
+    past it to another model's split, so a one-card newest config keeps one card, and a newest split that is no longer
+    here whole - or a broken one naming the same card twice - stops the same way.  Setup used to write a single card
     back over a working layer split - and on a PC whose model does not fit one card, that config dies at start (the
     expert cache, the KV and the head exhaust the VRAM: "the embedding buffer failed").  []: no installed split."""
     for c in installed_configs():
@@ -5774,12 +5775,13 @@ def previous_amd_split(amd) -> list:
             sel = [int(str(x).strip()) for x in items if str(x).strip() != ""]
         except ValueError:
             continue
-        if len(sel) < 2:
-            return []                                    # this config names one card: stop, do not inherit a split
+        if len(sel) < 2 or len(set(sel)) != len(sel):
+            return []                                    # one card, or a broken split naming the same card twice: stop, do not inherit a split
         byid = {x["index"]: x for x in amd}
         cards = [byid.get(i) for i in sel]
-        if all(x is not None and amd_problem(x) is None for x in cards):
-            return cards
+        # an unusable newest split stops here too: reaching back would install another model's pair on a model it
+        # was never set up for; the single-card choice runs instead, and --gpus says the intent out loud
+        return cards if all(x is not None and amd_problem(x) is None for x in cards) else []
     return []
 
 

@@ -594,6 +594,17 @@ class WindowsDetection(unittest.TestCase):
                 newest_one = cfg("newest.json", 1)                    # one card named: stop here, do not reach back
                 setup.installed_configs = lambda: [newest_one, older_split]
                 self.assertEqual(setup.previous_amd_split(cards), [])
+                newest_dead = cfg("dead.json", [1, 5])                # newest split names a card that is no longer here: stop here too
+                setup.installed_configs = lambda: [newest_dead, older_split]
+                self.assertEqual(setup.previous_amd_split(cards), [])  # the older model's pair must not be reached back to
+                newest_sick = cfg("sick.json", "1,0")                 # both cards here, one cannot run: same stop
+                setup.amd_problem = lambda g: "driver too old" if g["index"] == 0 else None
+                setup.installed_configs = lambda: [newest_sick, older_split]
+                self.assertEqual(setup.previous_amd_split(cards), [])
+                setup.amd_problem = lambda g: None
+                newest_dup = cfg("dup.json", [0, 0])                  # a broken split naming the same card twice is no split
+                setup.installed_configs = lambda: [newest_dup, older_split]
+                self.assertEqual(setup.previous_amd_split(cards), [])
                 setup.installed_configs = lambda: []                  # nothing installed yet
                 self.assertEqual(setup.previous_amd_split(cards), [])
         finally:
