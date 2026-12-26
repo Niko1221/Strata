@@ -1437,6 +1437,7 @@ struct GlimmerEngine::Impl {
     bool use_sm86_fast_prefill = false;
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
+    bool use_swa_checkpoints = false;
     bool use_ze_spec = false;
     int draft_offer_k = 15;
     int tc16_bm_mode = 0;
@@ -1547,6 +1548,21 @@ struct GlimmerEngine::Impl {
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
 
+    // 2-slot host-RAM SWA ring checkpoints so branching/regenerating turns reuse global KV
+    // even after a long sibling turn wraps the live SWA ring. The slab is refcounted so
+    // promotion case 2 shares it in O(1) (copy-on-write on the next save).
+    struct SwaCheckpoint {
+        bool valid = false;
+        int pos = 0;
+        int64_t swa_start = 0;
+        int n_swa_layers = 0;
+        size_t layer_bytes = 0;
+        std::vector<int32_t> tokens;
+        std::shared_ptr<std::vector<uint8_t>> slab;
+    };
+    SwaCheckpoint ckpt_shared;
+    SwaCheckpoint ckpt_latest;
+
     // Dual-GPU synchronization & staging
     PinnedBuf<float> h_stage_res;
     bool p2p_ok = false;
@@ -1601,6 +1617,164 @@ struct GlimmerEngine::Impl {
         void disarm() { active = false; }
     };
 
+    void invalidate_checkpoints() {
+        ckpt_shared.valid = false;
+        ckpt_latest.valid = false;
+    }
+
+    void trim_or_invalidate_checkpoints_at(int write_pos) {
+        for (SwaCheckpoint* c : {&ckpt_shared, &ckpt_latest}) {
+            if (!c->valid) continue;
+            if (!trim_swa_checkpoint_bounds(c->pos, c->swa_start, write_pos, target_sw_win)) {
+                c->valid = false;
+            } else if (static_cast<int>(c->tokens.size()) > c->pos) {
+                c->tokens.resize(static_cast<size_t>(c->pos));
+            }
+        }
+    }
+
+    int match_swa_checkpoint(const SwaCheckpoint& c, const std::vector<int32_t>& next_ids) const noexcept {
+        return match_swa_checkpoint_prefix(
+            c.valid, kv_corrupted, c.pos, c.swa_start, kv_valid_end,
+            c.tokens, next_ids, target_sw_win);
+    }
+
+    struct SwaLayerRef {
+        int dev;
+        void* k;
+        void* v;
+    };
+
+    bool collect_swa_layers(std::vector<SwaLayerRef>& out) const {
+        out.clear();
+        const auto& cfg = model.cfg;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] == 0) continue;
+            const int d = model.layers[l].device;
+            if (d < 0 || d >= model.num_gpus) return false;
+            const auto& w = ws[d];
+            void* dk = (swa_kv_mode == KvMode::Fp16)
+                           ? static_cast<void*>(w.cache_k[l])
+                           : static_cast<void*>(w.cache_k8[l]);
+            void* dv = (swa_kv_mode == KvMode::Fp16)
+                           ? static_cast<void*>(w.cache_v[l])
+                           : static_cast<void*>(w.cache_v8[l]);
+            if (!dk || !dv) return false;
+            out.push_back({d, dk, dv});
+        }
+        return !out.empty();
+    }
+
+    static void copy_ring_spans(void* dev_base, uint8_t* host_buf,
+                                int slot0, int first_n, int second_n,
+                                size_t row_bytes, bool to_host, cudaStream_t stream) {
+        auto* dev = static_cast<uint8_t*>(dev_base);
+        const size_t first_bytes = static_cast<size_t>(first_n) * row_bytes;
+        const size_t second_bytes = static_cast<size_t>(second_n) * row_bytes;
+        const cudaMemcpyKind kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+        auto* d0 = dev + static_cast<size_t>(slot0) * row_bytes;
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(to_host ? host_buf : d0, to_host ? d0 : host_buf,
+                                           first_bytes, kind, stream));
+        if (second_n > 0) {
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(to_host ? (host_buf + first_bytes) : dev,
+                                               to_host ? dev : (host_buf + first_bytes),
+                                               second_bytes, kind, stream));
+        }
+    }
+
+    void sync_devices(const std::vector<bool>& touched) {
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (!touched[static_cast<size_t>(d)]) continue;
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+        }
+    }
+
+    void save_swa_checkpoint(SwaCheckpoint& dst, const std::vector<int32_t>& tokens, int pos) {
+        if (!use_swa_checkpoints || paged_batch_active ||
+            target_sw_win <= 0 || target_swa_ring_cap <= 0 ||
+            pos < target_sw_win || pos > static_cast<int>(tokens.size())) {
+            return;
+        }
+        const int win_slack = std::min(128, std::max(0, target_swa_ring_cap - target_sw_win));
+        const int64_t want_start = std::max<int64_t>(0, static_cast<int64_t>(pos) - (target_sw_win + win_slack));
+        const int64_t swa_start = std::max<int64_t>(target_swa_oldest, want_start);
+        const int keep_n = static_cast<int>(pos - swa_start);
+        if (keep_n < std::min(pos, target_sw_win) || keep_n > target_swa_ring_cap) return;
+
+        const size_t rb = kv_row_bytes_for_mode(swa_kv_mode, model.cfg.n_kv, model.cfg.head_dim);
+        const size_t layer_bytes = static_cast<size_t>(keep_n) * rb;
+        int checked_n = 0, slot0 = 0, first_n = 0, second_n = 0;
+        std::vector<SwaLayerRef> layers;
+        if (!validate_ring_restore_bounds(swa_start, pos, target_swa_ring_cap, rb, layer_bytes, checked_n) ||
+            !compute_ring_wrap_spans(swa_start, checked_n, target_swa_ring_cap, slot0, first_n, second_n) ||
+            !collect_swa_layers(layers)) {
+            return;
+        }
+
+        // Copy-on-write: never overwrite a slab shared with the other checkpoint slot.
+        dst.valid = false;
+        if (!dst.slab || dst.slab.use_count() > 1) {
+            dst.slab = std::make_shared<std::vector<uint8_t>>();
+        }
+        dst.slab->resize(layers.size() * 2u * layer_bytes);
+        uint8_t* base = dst.slab->data();
+
+        std::vector<bool> touched(static_cast<size_t>(model.num_gpus), false);
+        for (size_t si = 0; si < layers.size(); ++si) {
+            const auto& ref = layers[si];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(ref.dev));
+            copy_ring_spans(ref.k, base + (si * 2u) * layer_bytes, slot0, first_n, second_n, rb, true, ws[ref.dev].stream);
+            copy_ring_spans(ref.v, base + (si * 2u + 1u) * layer_bytes, slot0, first_n, second_n, rb, true, ws[ref.dev].stream);
+            touched[static_cast<size_t>(ref.dev)] = true;
+        }
+        sync_devices(touched);
+
+        dst.n_swa_layers = static_cast<int>(layers.size());
+        dst.layer_bytes = layer_bytes;
+        dst.tokens.assign(tokens.begin(), tokens.begin() + pos);
+        dst.pos = pos;
+        dst.swa_start = swa_start;
+        dst.valid = true;
+    }
+
+    bool restore_swa_checkpoint(const SwaCheckpoint& src, int lcp) {
+        if (!src.valid || !src.slab || lcp <= 0 || static_cast<size_t>(lcp) > src.tokens.size()) {
+            return false;
+        }
+        const size_t rb = kv_row_bytes_for_mode(swa_kv_mode, model.cfg.n_kv, model.cfg.head_dim);
+        int restore_n = 0, slot0 = 0, first_n = 0, second_n = 0;
+        std::vector<SwaLayerRef> layers;
+        if (!validate_ring_restore_bounds(src.swa_start, lcp, target_swa_ring_cap, rb, src.layer_bytes, restore_n) ||
+            !compute_ring_wrap_spans(src.swa_start, restore_n, target_swa_ring_cap, slot0, first_n, second_n) ||
+            !collect_swa_layers(layers) ||
+            static_cast<int>(layers.size()) != src.n_swa_layers ||
+            layers.size() * 2u * src.layer_bytes > src.slab->size()) {
+            return false;
+        }
+
+        uint8_t* base = src.slab->data();
+        std::vector<bool> touched(static_cast<size_t>(model.num_gpus), false);
+        for (size_t si = 0; si < layers.size(); ++si) {
+            const auto& ref = layers[si];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(ref.dev));
+            copy_ring_spans(ref.k, base + (si * 2u) * src.layer_bytes, slot0, first_n, second_n, rb, false, ws[ref.dev].stream);
+            copy_ring_spans(ref.v, base + (si * 2u + 1u) * src.layer_bytes, slot0, first_n, second_n, rb, false, ws[ref.dev].stream);
+            touched[static_cast<size_t>(ref.dev)] = true;
+        }
+        sync_devices(touched);
+
+        target_swa_oldest = src.swa_start;
+        if (model.df_cfg.enabled && draft_kv_ring_cap > 0) {
+            // Clamp draft attention at lcp (#11186); suffix prefill refills the draft ring.
+            draft_kv_oldest = lcp;
+            draft_kv_valid_from = lcp;
+        }
+        cached_prompt.assign(src.tokens.begin(), src.tokens.begin() + lcp);
+        kv_valid_end = lcp;
+        return true;
+    }
+
     void invalidate_cache() {
         cached_prompt.clear();
         target_swa_oldest = 0;
@@ -1608,6 +1782,7 @@ struct GlimmerEngine::Impl {
         draft_kv_valid_from = 0;
         kv_valid_end = 0;
         kv_corrupted = true;
+        invalidate_checkpoints();
     }
 
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
@@ -1969,6 +2144,7 @@ struct GlimmerEngine::Impl {
         } else {
             use_suffix = flags.suffix;
         }
+        use_swa_checkpoints = opts.swa_checkpoints;
 
         // FP8 / MXFP8 / NVFP4 tiled TC prefill policy (SM89/90/120/121).
         const bool sm_has_fp8 = (preq.sm_major > 8) || (preq.sm_major == 8 && preq.sm_minor >= 9);
@@ -8259,6 +8435,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
+    impl_->trim_or_invalidate_checkpoints_at(pos0);
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8309,6 +8486,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
+    impl_->trim_or_invalidate_checkpoints_at(pos0);
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8535,7 +8713,36 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
         cached = match_cached_prefix(prompt_ids, true);
+        if (impl_->use_swa_checkpoints && !impl_->paged_batch_active &&
+            impl_->target_sw_win > 0 && impl_->target_swa_ring_cap > 0) {
+            const int lcp_shared = impl_->match_swa_checkpoint(impl_->ckpt_shared, prompt_ids);
+            const int lcp_latest = impl_->match_swa_checkpoint(impl_->ckpt_latest, prompt_ids);
+            const int promo = plan_swa_checkpoint_promotion(
+                impl_->ckpt_shared.valid, impl_->ckpt_shared.pos,
+                impl_->ckpt_latest.pos, lcp_shared, lcp_latest);
+            if (promo == 1) {
+                impl_->ckpt_shared = std::move(impl_->ckpt_latest);
+                impl_->ckpt_latest = Impl::SwaCheckpoint{};
+            } else if (promo == 2) {
+                // Keep the longer ckpt_latest unshrunk; share its refcounted KV slab into
+                // ckpt_shared (O(1), copy-on-write on next save) and trim only ckpt_shared.
+                impl_->ckpt_shared = impl_->ckpt_latest;
+                impl_->ckpt_shared.pos = lcp_latest;
+                impl_->ckpt_shared.tokens.resize(static_cast<size_t>(lcp_latest));
+            }
+            const int best_sh = impl_->match_swa_checkpoint(impl_->ckpt_shared, prompt_ids);
+            const int best_la = impl_->match_swa_checkpoint(impl_->ckpt_latest, prompt_ids);
+            const Impl::SwaCheckpoint* best_ck = nullptr;
+            int best_lcp = 0;
+            if (best_sh >= best_la && best_sh > 0) { best_ck = &impl_->ckpt_shared; best_lcp = best_sh; }
+            else if (best_la > 0) { best_ck = &impl_->ckpt_latest; best_lcp = best_la; }
+            if (best_ck != nullptr && best_lcp > cached && impl_->restore_swa_checkpoint(*best_ck, best_lcp)) {
+                cached = best_lcp;
+            }
+        }
     }
+    const int write_pos = (pos0_override >= 0) ? pos0_override : cached;
+    impl_->trim_or_invalidate_checkpoints_at(write_pos);
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8714,6 +8921,15 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         stats.wall_s = now_sec() - t_start;
         inv_guard.disarm();
         return generated;
+    }
+
+    // Save latest prompt-end SWA checkpoint AFTER first token is flushed (zero TTFT impact)
+    // and BEFORE decode advances the SWA ring past pos.
+    if (impl_->use_swa_checkpoints && reuse_prefix && pos0_override < 0 && cache_prefix_override == nullptr &&
+        !impl_->paged_batch_active && impl_->target_sw_win > 0 && pos >= impl_->target_sw_win &&
+        !(impl_->ckpt_shared.valid && impl_->ckpt_shared.pos == pos) &&
+        !(impl_->ckpt_latest.valid && impl_->ckpt_latest.pos == pos)) {
+        impl_->save_swa_checkpoint(impl_->ckpt_latest, prompt_ids, pos);
     }
 
     const double t_dec_start = now_sec();
