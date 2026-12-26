@@ -149,10 +149,12 @@ public:
     /// instead of a run up to each.  marks_inside(): whether n tokens read so, the points at rows `rel` of them, cost
     /// at most a chunk's rows more than stopping at each (a long prompt's skip: the one read runs the rows before its
     /// first point through every layer, where the reads after it would have skipped theirs) - else the caller stops the
-    /// read at the points, as before.  feed()'s `after`: the prompt's tokens still to come in later feeds (a piece of it)
+    /// read at the points, as before.  `ignore_cost`: the shape still has to fit one run (inside the read, at most the
+    /// snap slots) but the row cost does not - a point in the prompt's tail, where stopping would pass over the experts
+    /// again.  feed()'s `after`: the prompt's tokens still to come in later feeds (a piece of it)
     bool feed_marks(const int* tokens, int n, int logits_rows, int slot,
                     const std::vector<std::pair<int64_t, bool>>& inner, std::string& err);
-    bool marks_inside(int n, const std::vector<int64_t>& rel) const;
+    bool marks_inside(int n, const std::vector<int64_t>& rel, bool ignore_cost = false) const;
     /// The next token from the last feed's last logit row (greedy when temperature <= 0).
     int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);
     /// The request's repetition / frequency / presence penalties (llama.cpp's) for every pick after this - sample() and
@@ -257,6 +259,13 @@ public:
     /// last), besides the three above: restore() and a slot go back to these too.  At most marks_cap() a conversation
     /// (DS4_RESTORE_POINTS, 4; 0: none kept), the least recently used giving way; each check_bytes() of host RAM.
     void mark(bool shared = false);
+    /// Copy the checkpoint already held at `at` (the end of a prompt, or the token before it) into the mark list, so a
+    /// later checkpoint() of that slot is not the only copy.  A retry of the prompt, and the next turn that still
+    /// matches up to it, come back here.  No-op when `at` is not a checkpoint, or when no marks are kept.
+    void keep_point(int64_t at);
+    /// keep_point() for the prompt-end checkpoints that sit at or before `upto`: a read continuing from there is about
+    /// to overwrite them.
+    void keep_carried(int64_t upto);
     int marks_cap() const;
     size_t check_bytes() const;
     /// The positions restore() can go back to, latest first (a slot keeps them: it can be taken back at any of them).

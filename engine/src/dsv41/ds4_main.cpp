@@ -1308,8 +1308,14 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // a STOP while the prompt is read ends it there (the engine's run of chunks at a layer or chunk, windows between
         // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here first, in
         // checkpoint 1, which the prompt's own end overwrites as before - so the next request still shares the
-        // conversation up to it
-        if (from > 0 && from < total) m.checkpoint(1);
+        // conversation up to it.  those two checkpoints are also the only way back to the prompt this read continues
+        // (its end, and the token before that end).  the second pass of a thinking budget continues from the prompt
+        // the client sent and then overwrites both, and a retry of that prompt would read it from token 0.  the marks
+        // keep them.
+        if (from > 0 && from < total) {
+            m.keep_carried((int64_t) from);
+            m.checkpoint(1);
+        }
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[next_cut++].shared);   // (the state as it is)
         P.from = from;
         P.done = from;
@@ -1355,11 +1361,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             }
             if (done - start >= piece) break;
             size_t n = std::min<size_t>({(size_t) m.feed_unit(), total - done, piece - (done - start)});
-            if (next_cut < cuts.size() && (size_t) cuts[next_cut].pos < done + n) n = (size_t) cuts[next_cut].pos - done;
             // (the rest of the prompt in one read that keeps the restore points left on the way, where that costs at most
             //  a chunk's rows more than stopping at each - a run of chunks has a fixed cost of its own, the CPU lane's
             //  experts streamed for it: a point near the prompt's tail read alone cost as much as the rest; not past a
-            //  shared start a read from token 0 reaches first: the read stops there and prefix_keep keeps its state)
+            //  shared start a read from token 0 reaches first: the read stops there and prefix_keep keeps its state.
+            //  a point earlier than the last 65536 tokens that does not fit in that one run is left out, and the read
+            //  does not stop for it: keeping it inside the run would turn the long-prompt skip off for the whole
+            //  prompt.  a point in that tail stays in the run even when the tail is more than a chunk)
             std::vector<std::pair<int64_t, bool>> inner;
             const size_t rest = total - done;
             // (a shared start a read from token 0 reaches first is kept from the one read too - its mark, then the state at
@@ -1369,13 +1377,33 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
             const bool keep_start = !start_stop && prefix_max > 0 && from == 0 && next_cut == 0 && next_cut < cuts.size() &&
                                     cuts[0].shared && (size_t) cuts[0].pos >= prefix_min;
-            if (next_cut < cuts.size() && !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit()) {
+            const bool one_run = !last_window && !start_kept && piece >= rest && rest <= (size_t) m.feed_unit();
+            constexpr int64_t kTailMark = 65536;
+            const auto rel_of = [&](size_t from_cut) {
                 std::vector<int64_t> rel;
-                for (size_t j = next_cut; j < cuts.size(); ++j) rel.push_back(cuts[j].pos - (int64_t) done);
-                if (m.marks_inside((int) rest, rel))
+                for (size_t j = from_cut; j < cuts.size(); ++j) rel.push_back(cuts[j].pos - (int64_t) done);
+                return rel;
+            };
+            const auto tail_at_cut = [&](size_t j) {
+                return j < cuts.size() && (int64_t) total - cuts[j].pos <= kTailMark;
+            };
+            if (one_run && next_cut < cuts.size()) {
+                std::vector<int64_t> rel = rel_of(next_cut);
+                if (!m.marks_inside((int) rest, rel, tail_at_cut(next_cut))) {
+                    while (next_cut < cuts.size() && !tail_at_cut(next_cut)) ++next_cut;
+                    rel = rel_of(next_cut);
+                }
+                if (next_cut < cuts.size() && m.marks_inside((int) rest, rel, tail_at_cut(next_cut)))
                     for (size_t j = next_cut; j < cuts.size(); ++j) inner.push_back({cuts[j].pos, cuts[j].shared});
+            } else if (!start_kept) {
+                while (next_cut < cuts.size() && !tail_at_cut(next_cut)) ++next_cut;
             }
             if (!inner.empty()) n = rest;
+            else {
+                while (next_cut < cuts.size() && (size_t) cuts[next_cut].pos <= done) ++next_cut;
+                if (next_cut < cuts.size() && (size_t) cuts[next_cut].pos < done + n)
+                    n = (size_t) cuts[next_cut].pos - done;
+            }
             // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
             const bool fin = done + n == total;
             const double f0 = tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)

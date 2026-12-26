@@ -637,6 +637,12 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 # Anthropic's own ping. A comment (`: keep-alive`) is not an event: Codex's idle timer, and the same
 # kind of timer on /v1/messages, counts events. One real ping this often while a long read yields nothing else.
 SSE_PING_S = 15.0
+# The chat route's keep-alive is a comment, which an idle timer that counts chunks does not see: Grok Build ended a
+# 276k-token read on 2026-12-25 with "inference idle timeout after 300s with no chunks" (the read takes 360 s on
+# deepseek41).  With this set, a ping that comes SSE_PING_S or more after the last one goes out as a chunk with an
+# empty delta (the shape of OpenAI's last chunk) and the others stay comments.  0 (default): comments only, so a
+# client that times its first data chunk (#2391) still sees the prefill.
+SSE_PING_CHUNK = os.environ.get("STRATA_SSE_PING_CHUNK", "0") == "1"
 # deepseek41 only, and only a tool request whose prompt is already long. The client's budget is then the
 # rest of the context (tens of thousands of tokens). The tool call is sent when thinking closes, so the
 # budget becomes the room left after the read at this model's pace. A short prompt, a budget already at
@@ -1892,7 +1898,7 @@ class StrataEngine:
         return keys
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
+    def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False, dsv41: bool = False) -> str:
         if muse:
             keys = ""
             t = sampling.get("temperature")
@@ -2058,6 +2064,13 @@ class StrataEngine:
             pn = prefix.get("tokens")
             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
                 keys += f" pin={pn}"
+        # DeepSeek-V4.1: where the last user message starts. The read keeps the state there when the point sits in
+        # the tail, so the next turn that leaves the conversation after it reads the new part. Other engines are not
+        # sent marks= (the all-cards split engine rejects a key it does not know).
+        if dsv41:
+            mark = sampling.get("strata_user_mark")
+            if isinstance(mark, int) and not isinstance(mark, bool) and mark > 0:
+                keys += f" marks={mark}"
         # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
         # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
         k = top_logprobs(sampling)
@@ -2763,7 +2776,8 @@ class StrataEngine:
                                    ling32=getattr(self, "ling32_engine", False),
                                    nemochonk=getattr(self, "nemochonk_engine", False),
                                    muse=getattr(self, "muse_engine", False),
-                                   split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+                                   split=getattr(self, "split_engine", False),
+                                   dsv41=getattr(self, "dsv41_engine", False))   # (the hold's key goes on per leg: leg_keys below)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3489,7 +3503,7 @@ class StrataEngine:
                 self._dsv41_next_rid = rid
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
-            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} rid={rid}"
+            line = f"{int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))} rid={rid}"
             if embeddings:
                 head = f"GENI {line} {embeddings}"
             else:
@@ -3681,8 +3695,8 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False), dsv41=getattr(self, 'dsv41_engine', False))}"
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -7653,6 +7667,12 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
+        if isinstance(req, dict) and self.dsv41 and not had_images and not gguf_images:
+            # the engine keeps the state where the last user message starts, so a later turn that leaves the
+            # conversation after that message reads the new part.  a head the template will not render is skipped.
+            mark = self.last_user_mark(messages, tools, kwargs, ids)
+            if mark:
+                req["strata_user_mark"] = mark
         if self.inkling:                       # the thinking level decides (a forced call skips the thinking)
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
@@ -7662,6 +7682,59 @@ class Service:
         return ids, thinking and continuation_of(messages) != "answer", max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
+
+    def _render_head_ids(self, msgs, tools, kwargs):
+        """The ids a rendering of `msgs` starts with (a trailing marker cut at PREFIX_END when it is there).
+
+        Raises ValueError when the chat template will not render that head alone."""
+        marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
+        effort = kwargs.get("reasoning_effort")
+        off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
+        kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
+              if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
+        kw["add_generation_prompt"] = False
+        if self.inkling:
+            marked = inkling_dialect.prepare_messages(marked)
+            kw = inkling_dialect.template_kwargs(kw)
+        elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
+            kw = qwen4_dialect.template_kwargs(kw)
+        text = self.template.render(marked, tools=marked_tools, **kw)
+        cut = text.find(self.PREFIX_END)
+        if cut >= 0:
+            text = text[:cut]
+        plain = ()
+        if changed:
+            text, plain = unmark_think_literals(text, self.literals)
+        # the whole prompt was just encoded and kept: a head of it reuses those ids up to the last shared special
+        if self.prompts is not None:
+            return self.prompts.encode(text, plain, store=False)
+        if plain:
+            return self.tok.encode(text, parse_special=True, plain=plain)
+        return self.tok.encode(text, parse_special=True)
+
+    def last_user_mark(self, messages, tools, kwargs, ids):
+        """Token index where the last user message starts, for the engine's `marks=`. None when that point cannot
+        be marked (no earlier message, a template that will not render the head, nothing in common with the prompt)."""
+        if not isinstance(messages, list) or len(ids) < 3:
+            return None
+        k = None
+        for i, message in enumerate(messages):
+            if isinstance(message, dict) and message.get("role") == "user":
+                k = i
+        if k is None or k < 1:
+            return None
+        try:
+            head = self._render_head_ids(messages[:k], tools, kwargs)
+        except ValueError:
+            return None
+        n = 0
+        for x, y in zip(head, ids):
+            if x != y:
+                break
+            n += 1
+        if n < 1 or n >= len(ids) - 1:
+            return None
+        return n
 
     def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
         """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
@@ -7695,25 +7768,7 @@ class Service:
 
         def head_ids(msgs):
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
-            marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
-            effort = kwargs.get("reasoning_effort")
-            off = not thinking_enabled(kwargs)                # render_prompt's rule for #458's effort_end
-            kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-                  if self.effort_end and (self.inkling or off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))   # #7241: Inkling's history is always at the constant level
-            kw["add_generation_prompt"] = False
-            if self.inkling:
-                marked = inkling_dialect.prepare_messages(marked)
-                kw = inkling_dialect.template_kwargs(kw)
-            elif self.family == "qwen4":                      # (the template itself raises on medium / max and on a conflicting pair: render_prompt's rule)
-                kw = qwen4_dialect.template_kwargs(kw)
-            text = self.template.render(marked, tools=marked_tools, **kw)
-            cut = text.find(self.PREFIX_END)
-            if cut >= 0:
-                text = text[:cut]
-            if changed:
-                text, plain = unmark_think_literals(text, self.literals)
-                return self.tok.encode(text, parse_special=True, plain=plain)
-            return self.tok.encode(text, parse_special=True)
+            return self._render_head_ids(msgs, tools, kwargs)
 
         def safe_head_ids(msgs):
             """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
@@ -9180,6 +9235,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
+    last_ping = time.monotonic()
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
@@ -9188,7 +9244,12 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             pp = prompt_progress(svc) if want_progress else None
             if pp is not None:
                 yield from first()
-            yield None if pp is None else {**chunk({}), "prompt_progress": pp}
+                yield {**chunk({}), "prompt_progress": pp}
+            elif SSE_PING_CHUNK and time.monotonic() - last_ping >= SSE_PING_S:
+                last_ping = time.monotonic()
+                yield chunk({})                       # SSE_PING_CHUNK: a chunk for an idle timer that counts chunks
+            else:
+                yield None
         elif kind == "mcp":
             yield from first()
             c = chunk({})
@@ -9269,17 +9330,21 @@ def structured_chunks(chunks, validator):
             if buffered is None:
                 yield chunk
                 continue
+            piece = (chunk.get("choices") or [{}])[0] if chunk is not None else {}
             progress = chunk is not None and "prompt_progress" in chunk
-            if chunk is not None and not progress and (chunk.get("choices") or [{}])[0].get("delta", {}).get("tool_calls"):
+            # a keep-alive chunk (SSE_PING_CHUNK: an empty delta, no finish, no MCP payload) carries no content either
+            keepalive = bool(chunk is not None and not progress and "strata_mcp" not in chunk
+                             and not piece.get("delta") and piece.get("finish_reason") is None)
+            if chunk is not None and not progress and not keepalive and piece.get("delta", {}).get("tool_calls"):
                 yield from buffered
                 yield chunk
                 buffered = None
                 continue
-            if chunk is not None and not progress:
+            if chunk is not None and not progress and not keepalive:
                 buffered.append(chunk)      # a progress chunk carries no content: there is nothing in it to validate
-            if chunk is None or progress or time.monotonic() - heartbeat >= 1:
+            if chunk is None or progress or keepalive or time.monotonic() - heartbeat >= 1:
                 heartbeat = time.monotonic()
-                yield chunk if progress else None
+                yield chunk if (progress or keepalive) else None
         if buffered is None:
             return
         result = openai_collect(buffered)

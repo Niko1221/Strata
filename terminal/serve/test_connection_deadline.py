@@ -375,5 +375,67 @@ class ClientWindow(unittest.TestCase):
         self.assertIn("thinking budget reached (1 tokens): wrapping up the thinking", printed.getvalue())
 
 
+class PingChunk(unittest.TestCase):
+    """STRATA_SSE_PING_CHUNK: on the chat route the ping SSE_PING_S or more after the last one goes out as a chunk with
+    an empty delta, because an idle timer that counts chunks never saw the comment (Grok Build's "inference idle timeout
+    after 300s with no chunks" ended a 276k-token read on 2026-12-25).  The other pings stay comments, and the role chunk
+    still opens the answer."""
+
+    ROLE = {"role": "assistant", "content": ""}
+
+    def chunks(self, on, content="hi", pings=4, structured=False):
+        from serve.frontend import Event
+        from serve.structured import prepare_format
+        clock = [100.0]
+        done = ("done", {"finish": "stop", "completion_tokens": 1, "prompt_tokens": 3})
+
+        def run(*args, **kw):
+            for _ in range(pings):
+                clock[0] += 10.0                       # the engine's heartbeat, every KEEPALIVE_S, while the prompt is read
+                yield "ping", None
+            yield "event", Event("content", content)
+            yield done
+
+        svc = mock.Mock()
+        svc.engine = None
+        svc.model_for.return_value = "m"
+        svc.run.side_effect = run
+        fmt = {"type": "json_schema", "json_schema": {"name": "p", "strict": True,
+               "schema": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": False}}}
+        _, validator = prepare_format(fmt, [{"role": "user", "content": "x"}]) if structured else (None, None)
+        with mock.patch.object(server, "SSE_PING_CHUNK", on), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock[0]):
+            out = server.openai_chunks(svc, {}, [1, 2, 3], False, None, 16, None)
+            return list(server.structured_chunks(out, validator) if structured else out)
+
+    def test_the_pings_stay_comments_by_default(self):
+        out = self.chunks(False)
+        self.assertEqual(out[:4], [None] * 4)
+        self.assertEqual(out[4]["choices"][0]["delta"], self.ROLE)
+        self.assertEqual(out[5]["choices"][0]["delta"], {"content": "hi"})
+
+    def test_every_fifteen_seconds_a_ping_is_a_chunk_with_an_empty_delta(self):
+        out = self.chunks(True)
+        # the stream starts at 100 s: pings at 110 (10 s since the start: a comment), 120 (20 s: a chunk), 130, 140
+        self.assertIsNone(out[0])
+        self.assertIsNone(out[2])
+        for c in (out[1], out[3]):
+            self.assertEqual(c["object"], "chat.completion.chunk")
+            self.assertEqual(c["choices"], [{"index": 0, "delta": {}, "finish_reason": None}])
+            self.assertNotIn("prompt_progress", c)
+        self.assertEqual(out[4]["choices"][0]["delta"], self.ROLE)         # the role chunk still opens the answer, once
+        self.assertEqual(out[5]["choices"][0]["delta"], {"content": "hi"})
+        self.assertEqual(sum(1 for c in out if c and c["choices"][0]["delta"].get("role")), 1)
+
+    def test_a_structured_stream_passes_the_keep_alive_through_and_still_opens_with_the_role(self):
+        out = self.chunks(True, content='{"a": "b"}', structured=True)
+        keepalives = [c for c in out if c and c["choices"][0]["delta"] == {} and c["choices"][0]["finish_reason"] is None]
+        self.assertEqual(len(keepalives), 2)
+        first = next(c for c in out if c and c["choices"][0]["delta"])
+        self.assertEqual(first["choices"][0]["delta"], self.ROLE)
+        text = "".join(c["choices"][0]["delta"].get("content") or "" for c in out if c)
+        self.assertEqual(text, '{"a":"b"}')                       # the validator's canonical form
+
+
 if __name__ == "__main__":
     unittest.main()

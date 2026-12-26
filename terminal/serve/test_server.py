@@ -2559,6 +2559,49 @@ class SharedPrefix(unittest.TestCase):
             self.assertEqual(req["strata_prefix"], {})
 
 
+class Dsv41UserMark(unittest.TestCase):
+    """DeepSeek-V4.1 sends marks= at the last user message. Other engines are not sent that key."""
+
+    MSGS = [{"role": "system", "content": "You answer questions about the document."},
+            {"role": "user", "content": "DOC " * 40},
+            {"role": "assistant", "content": "DOC repeats."},
+            {"role": "user", "content": "Which word repeats?"}]
+
+    def test_sampling_keys_send_marks_only_for_dsv41(self):
+        self.assertIn("marks=4000", StrataEngine.sampling_keys({"strata_user_mark": 4000}, dsv41=True).split())
+        for kw in ({}, {"hy4": True}, {"inkling": True}, {"ling32": True}, {"nemochonk": True}, {"muse": True},
+                   {"split": True}):
+            sent = [k for k in StrataEngine.sampling_keys({"strata_user_mark": 4000}, **kw).split()
+                    if k.startswith("marks=")]
+            self.assertEqual(sent, [], kw)
+        for bad in (0, -1, True, "4000", 1.5):
+            sent = [k for k in StrataEngine.sampling_keys({"strata_user_mark": bad}, dsv41=True).split()
+                    if k.startswith("marks=")]
+            self.assertEqual(sent, [], bad)
+
+    def test_prepare_marks_the_last_user_message(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.dsv41 = True
+        req = {}
+        ids, _, _ = svc.prepare(self.MSGS, None, {}, 16, req=req)
+        n = req["strata_user_mark"]
+        boundary = svc.resolve_prefix({"messages": 3}, self.MSGS, None, {}, ids)["tokens"]
+        self.assertEqual(n, boundary)
+        self.assertEqual(tok.decode(ids[n:n + 1]), "<|im_start|>")
+        self.assertIn("user", tok.decode(ids[n:n + 8]))
+        self.assertIn(f"marks={n}", StrataEngine.sampling_keys(req, dsv41=True).split())
+        self.assertFalse([k for k in StrataEngine.sampling_keys(req).split() if k.startswith("marks=")])
+        svc.dsv41 = False
+        req = {}
+        svc.prepare(self.MSGS, None, {}, 16, req=req)
+        self.assertNotIn("strata_user_mark", req)
+        svc.dsv41 = True
+        req = {}
+        svc.prepare([{"role": "user", "content": "Hi"}], None, {}, 16, req=req)
+        self.assertNotIn("strata_user_mark", req)
+
+
 class GpuChoice(unittest.TestCase):
     """Issue #51: the config's \"gpu\" reaches the engine as CUDA_VISIBLE_DEVICES, numbered like nvidia-smi."""
 

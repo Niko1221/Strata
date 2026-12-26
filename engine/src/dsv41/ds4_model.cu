@@ -7872,6 +7872,32 @@ struct Model::Impl {
     void mark(bool shared) {
         if (Check* c = mark_room(pos, shared)) snap_into(*c);
     }
+    // the checkpoint already held at `at` copied into the mark list (the state there, not the state's position now).
+    // a later checkpoint() of slot 0 or 1 leaves this copy, so a prompt that still agrees up to `at` can return to it
+    void keep_point(int64_t at) {
+        if (marks_cap() <= 0 || at <= 0) return;
+        const Check* src = nullptr;
+        for (int i = 0; i < 3; ++i)
+            if (ck[i].pos == at && ck[i].win.size() == L.size()) {
+                src = &ck[i];
+                break;
+            }
+        if (src == nullptr) return;
+        if (Check* dst = mark_room(at, false)) {
+            const bool shared = dst->shared;
+            const uint64_t used = dst->used;
+            *dst = *src;             // (mark_room filled shared and used; the copy brings the checkpoint's own)
+            dst->pos = at;
+            dst->shared = shared;
+            dst->used = used;
+        }
+    }
+    void keep_carried(int64_t upto) {
+        if (upto <= 0) return;
+        const int64_t before = ck[1].pos, end = ck[0].pos;
+        if (before > 0 && before <= upto) keep_point(before);
+        if (end > 0 && end <= upto && end != before) keep_point(end);
+    }
     // the restore point at position `at` to fill (nullptr: none kept, or one there already - in use again)
     Check* mark_room(int64_t at, bool shared) {
         if (marks_cap() <= 0 || at <= 0) return nullptr;
@@ -15894,7 +15920,7 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
     if (ok) p.path_done(now_ms() - t0);   // (windows, when pick_path chose them)
     return ok;
 }
-bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
+bool Model::marks_inside(int n, const std::vector<int64_t>& rel, bool ignore_cost) const {
     const Impl& p = *p_;
     if (p.chunk <= 0 || rel.empty() || rel.size() + 1 > (size_t) kSnapN || rel.front() <= 0 || rel.back() >= n - 1)
         return false;
@@ -15903,7 +15929,8 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
         if (v == nullptr) v = std::getenv("DS4_MARKS_INSIDE");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    return on && p.inner_cost(n, rel) <= p.chunk;
+    if (!on) return false;
+    return ignore_cost || p.inner_cost(n, rel) <= p.chunk;
 }
 int Model::feed_unit() const { return p_->chunk > 0 ? std::max(p_->chunk, (int) p_->o.max_context) : kWin; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
@@ -15978,6 +16005,8 @@ int Model::verify_max() const { return kWin; }
 void Model::reset() { p_->reset(); }
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }
 void Model::mark(bool shared) { p_->mark(shared); }
+void Model::keep_point(int64_t at) { p_->keep_point(at); }
+void Model::keep_carried(int64_t upto) { p_->keep_carried(upto); }
 int Model::marks_cap() const { return Impl::marks_cap(); }
 size_t Model::check_bytes() const { return p_->check_bytes(); }
 bool Model::restore(int64_t limit) { return p_->restore(limit); }
