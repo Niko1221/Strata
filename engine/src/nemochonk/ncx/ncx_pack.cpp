@@ -261,6 +261,115 @@ bool Pack::pread_expert(const Expert& x, void* dst) const {
     return true;
 }
 
+bool Pack::pread_experts_batch(const std::vector<int>& ids, uint8_t* base, const std::vector<int64_t>& offsets) const {
+    if (ids.empty()) return true;
+    struct Span {
+        uint64_t off;
+        uint32_t len;
+        uint8_t* dst;
+    };
+    std::vector<Span> spans;
+    spans.reserve(ids.size() * (is_gguf ? 2u : 1u));
+    for (int g : ids) {
+        const Expert& x = experts[(size_t)g];
+        uint8_t* d = base + offsets[(size_t)g];
+        if (!is_gguf) {
+            if (x.bytes > 0) spans.push_back({x.off, x.bytes, d});
+        } else {
+            if (x.w1_raw_bytes > 0) spans.push_back({x.off, x.w1_raw_bytes, d});
+            if (x.w2off > x.w1_raw_bytes) std::memset(d + x.w1_raw_bytes, 0, x.w2off - x.w1_raw_bytes);
+            if (x.w2_raw_bytes > 0) spans.push_back({x.w2_file_off, x.w2_raw_bytes, d + x.w2off});
+            const uint32_t tail = x.w2off + x.w2_raw_bytes;
+            if (x.bytes > tail) std::memset(d + tail, 0, x.bytes - tail);
+        }
+    }
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.off < b.off; });
+
+#if !defined(_WIN32) && defined(O_DIRECT)
+    int dfd = !path.empty() ? ::open(path.c_str(), O_RDONLY | O_DIRECT) : -1;
+    if (dfd >= 0) {
+        constexpr uint64_t ALIGN = 4096;
+        constexpr uint64_t MAX_RUN = 4ull << 20;
+        constexpr uint64_t MAX_GAP = 65536;
+        struct Run { size_t s0, s1; uint64_t f0, f1; };
+        std::vector<Run> runs;
+        runs.reserve(spans.size() / 4 + 16);
+        for (size_t i = 0; i < spans.size(); ) {
+            const uint64_t f0 = spans[i].off & ~(ALIGN - 1);
+            uint64_t f1 = spans[i].off + spans[i].len;
+            size_t j = i + 1;
+            while (j < spans.size()) {
+                const uint64_t nf1 = std::max(f1, spans[j].off + spans[j].len);
+                if (spans[j].off > f1 + MAX_GAP) break;
+                if (((nf1 + ALIGN - 1) & ~(ALIGN - 1)) - f0 > MAX_RUN) break;
+                f1 = nf1;
+                ++j;
+            }
+            runs.push_back({i, j, f0, f1});
+            i = j;
+        }
+        std::atomic<size_t> next_run{0};
+        std::atomic<bool> ok{true};
+        const int nth = (int)std::min<size_t>(4, runs.size());
+        std::vector<std::thread> th;
+        th.reserve((size_t)nth);
+        for (int t = 0; t < nth; ++t) {
+            th.emplace_back([&]() {
+                void* raw_buf = nullptr;
+                const size_t buf_cap = (size_t)MAX_RUN + (size_t)ALIGN * 2;
+                if (::posix_memalign(&raw_buf, (size_t)ALIGN, buf_cap) != 0 || !raw_buf) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+                uint8_t* buf = static_cast<uint8_t*>(raw_buf);
+                while (ok.load(std::memory_order_relaxed)) {
+                    const size_t ri = next_run.fetch_add(1, std::memory_order_relaxed);
+                    if (ri >= runs.size()) break;
+                    const Run& r = runs[ri];
+                    const uint64_t want = ((r.f1 + ALIGN - 1) & ~(ALIGN - 1)) - r.f0;
+                    const uint64_t need = r.f1 - r.f0;
+                    uint64_t got = 0;
+                    while (got < need) {
+                        const uint64_t rem = want - got;
+                        const ssize_t n = ::pread(dfd, buf + got, (size_t)rem, (off_t)(r.f0 + got));
+                        if (n <= 0) { ok.store(false, std::memory_order_relaxed); break; }
+                        got += (uint64_t)n;
+                    }
+                    if (!ok.load(std::memory_order_relaxed)) break;
+                    for (size_t k = r.s0; k < r.s1; ++k) {
+                        const Span& sp = spans[k];
+                        std::memcpy(sp.dst, buf + (sp.off - r.f0), sp.len);
+                    }
+                }
+                std::free(raw_buf);
+            });
+        }
+        for (auto& x : th) x.join();
+        ::close(dfd);
+        if (ok.load()) return true;
+    }
+#endif
+    std::atomic<size_t> next_sp{0};
+    std::atomic<bool> ok{true};
+    const int nth = (int)std::min<size_t>(8, spans.size());
+    std::vector<std::thread> th;
+    th.reserve((size_t)nth);
+    for (int t = 0; t < nth; ++t) {
+        th.emplace_back([&]() {
+            while (ok.load(std::memory_order_relaxed)) {
+                const size_t i = next_sp.fetch_add(1, std::memory_order_relaxed);
+                if (i >= spans.size()) break;
+                if (!pread_all(spans[i].dst, spans[i].off, spans[i].len)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+    for (auto& x : th) x.join();
+    return ok.load();
+}
+
 bool Pack::read_sec1(std::string& err, int threads) {
     if (is_gguf) return true;
     if (sec1buf) return true;
@@ -281,6 +390,10 @@ bool Pack::read_sec1(std::string& err, int threads) {
         });
     for (auto& x : th) x.join();
     if (!ok) { anon_free(m, sec_len[1]); err = "Section 1 read failed"; return false; }
+#if !defined(_WIN32)
+    static const bool odirect_load = std::getenv("NCX_ODIRECT_LOAD") && std::atoi(std::getenv("NCX_ODIRECT_LOAD")) != 0;
+    if (odirect_load && fd >= 0 && sec_len[1] > 0) (void)::posix_fadvise(fd, (off_t)sec_off[1], (off_t)sec_len[1], POSIX_FADV_DONTNEED);
+#endif
     sec1buf = (uint8_t*)m;
     return true;
 }
