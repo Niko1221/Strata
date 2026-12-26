@@ -1199,6 +1199,7 @@ def config(s, src: Path) -> dict:
     args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
             (["--parallel", str(parallel)] if parallel > 1 else []) +
+            (["--hy4-peer-device", "1"] if s.gpus and len(s.gpus) >= 2 else []) +
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
