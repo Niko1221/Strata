@@ -1352,6 +1352,7 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    bool kv_resident_given = false;    ///< --kv-resident was explicitly given (0 disables auto KV-spill)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -4790,7 +4791,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
-        else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-resident") { o.kv_resident = std::atoll(next("--kv-resident")); o.kv_resident_given = true; }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -10239,6 +10240,7 @@ int main(int argc, char** argv) {
         ki.batch_mtp = bmtp_want;
         ki.ntok_per_slot = ntok_est;
         ki.asked_kv_resident = o.kv_resident;
+        ki.kv_resident_given = o.kv_resident_given;
         ki.kv_resident_min = strata::core::qsa_kv_resident_min();
         ki.max_context = o.max_context;
         ki.selection_cap = sel_cap;

@@ -162,6 +162,7 @@ def launch_plan(
     kv: str | None = None,
     data_dir: str | Path | None = None,
     vision: bool = True,
+    slot_cache_mib: int | None = None,
 ) -> list[str]:
     """Build the clean CLI argv for `strata-glimmer --serve` (zero user env vars). vision=False: no picture reader, even when its file is beside the model."""
     p = plan(
@@ -185,6 +186,8 @@ def launch_plan(
     ]
     if p.gpus > 1:
         args += ["--gpus", str(p.gpus)]
+    if isinstance(slot_cache_mib, int) and not isinstance(slot_cache_mib, bool) and slot_cache_mib > 0:
+        args += ["--slot-cache-mib", str(slot_cache_mib)]
     resolved_draft = Path(draft_path) if draft_path else (fam.dflash_sidecar(model_path, data_dir) if p.use_dflash else None)
     if p.use_dflash and resolved_draft and resolved_draft.is_file():
         args += ["--draft", str(resolved_draft)]

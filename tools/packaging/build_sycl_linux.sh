@@ -78,9 +78,18 @@ fi
 cd "$repo"
 . "$repo/tools/packaging/shape_build.sh"; shape_setup "$repo"
 . "$repo/tools/packaging/symbols_build.sh"
+# A5 (#11491): q4_lite Linux SYCL packages must be wide-window (W=128) so KQP/parallel defaults stay enabled
+# (engine/sycl/CMakeLists.txt defaults STRATA_WINDOW_MAX_T=AUTO to 64).
+q4lite_window_cmake=""
+if [ "${SHAPE:-}" = q4_lite ]; then
+  case " ${STRATA_CMAKE_EXTRA:-} " in
+    *-DSTRATA_WINDOW_MAX_T*) ;;
+    *) q4lite_window_cmake="-DSTRATA_WINDOW_MAX_T=128" ;;
+  esac
+fi
 # shellcheck disable=SC2086
 cmake -S engine/sycl -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
-    -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=${IQ_DECODE_FAST:-ON} ${aot:+"-DSTRATA_SYCL_AOT=$aot"} $tla_cmake "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--build-id=sha1" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake   # STRATA_CMAKE_EXTRA: e.g. -DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp
+    -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=${IQ_DECODE_FAST:-ON} ${aot:+"-DSTRATA_SYCL_AOT=$aot"} $tla_cmake "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--build-id=sha1" ${STRATA_CMAKE_EXTRA:-} $q4lite_window_cmake $shape_cmake $sym_cmake   # STRATA_CMAKE_EXTRA: e.g. -DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp
 cmake --build "$build" --target strata -j "$jobs"
 
 # SHAPE=q4_lite: the CPU picture reader (tools/packaging/vision_cpu.py; Strata's own reader, portable, no GPU runtime) goes in the package, so the main `strata` route of a Qwen4 tier reads pictures on
@@ -136,7 +145,7 @@ try:
     print("1" if ok else "0")
 except Exception:
     print("0")' "$binfo")
-[ -n "$wmax" ] || wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
+[ -n "$wmax" ] || wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} $q4lite_window_cmake | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
 if [ "${SHAPE:-}" = q4_lite ] && [ "${wmax:-0}" -lt 128 ]; then
   echo "build_sycl_linux.sh: q4_lite SYCL package requires verify_max_t >= 128 (got ${wmax:-unset})" >&2
   exit 1

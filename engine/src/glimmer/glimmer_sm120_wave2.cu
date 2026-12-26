@@ -331,7 +331,8 @@ bool Context::init(int device, int max_m, int max_k, int max_n, uint32_t feature
     if (cudaSetDevice(device) != cudaSuccess) return false;
     auto* st = new Impl();
     st->dev = device;
-    st->card = classify_card(prop.multiProcessorCount, prop.totalGlobalMem, prop.l2CacheSize);
+    st->card = classify_card(prop.multiProcessorCount, prop.totalGlobalMem, prop.l2CacheSize,
+                             prop.integrated != 0, prop.minor);
     st->mask = feature_mask;
     st->max_m = max_m;
     st->max_k = max_k;

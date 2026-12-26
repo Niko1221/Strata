@@ -560,7 +560,8 @@ bool init(int device) {
     if (g_st.probed) return g_st.ready;
     g_st.probed = true;
     cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, device) != cudaSuccess || p.major != 12) return false;
+    // Strict sm_120a-only guard: ncx_sm120 is compiled strictly for 120a (no 121a/PTX), so DGX Spark GB10 (sm_121) must fall back cleanly.
+    if (cudaGetDeviceProperties(&p, device) != cudaSuccess || p.major != 12 || p.minor != 0) return false;
     if (sm::models::init_device(&g_st.dev, device) != cudaSuccess || !sm::models::has_card(g_st.dev)) return false;
 
     g_st.mag_iq2xxs.resize(256 * 8);
@@ -1452,7 +1453,7 @@ bool peer_ar_init(int dev0, int dev1, int max_rows, bool p2p) {
     if (max_rows < 1 || max_rows > 8) return false;
     cudaDeviceProp p0{}, p1{};
     if (cudaGetDeviceProperties(&p0, dev0) != cudaSuccess || cudaGetDeviceProperties(&p1, dev1) != cudaSuccess ||
-        p0.major != 12 || p1.major != 12) {
+        p0.major != 12 || p0.minor != 0 || p1.major != 12 || p1.minor != 0) {
         (void)cudaGetLastError();
         return false;
     }

@@ -140,7 +140,8 @@ struct AutoKvSpillInput {
     bool batch_mtp = false;             ///< True when per-slot MTP or DFlash2 batch drafting is active
     int ntok_per_slot = 1;              ///< Max rows per slot per verify window (1 plain, 2 MTP, up to 8 DFlash2)
 
-    int64_t asked_kv_resident = 0;      ///< Explicit --kv-resident N (> 0 = user-specified)
+    int64_t asked_kv_resident = 0;      ///< Explicit --kv-resident N (> 0 = user-specified window)
+    bool kv_resident_given = false;     ///< True when user explicitly passed --kv-resident (0 = explicit disable)
     int64_t kv_resident_min = 4096;     ///< Engine kernel minimum (4096 on CUDA/HIP/SYCL)
     int64_t max_context = 0;
     int64_t selection_cap = 2051;
@@ -186,6 +187,13 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
 
     if (in.is_unified_or_metal || !in.single_gpu || in.split_same) {
         r.reason = in.is_unified_or_metal ? "uma_skip" : "ineligible";
+        return r;
+    }
+
+    // Explicit --kv-resident 0: user explicitly disabled KV streaming (keep full KV in VRAM).
+    if (in.kv_resident_given && in.asked_kv_resident <= 0) {
+        r.chosen_kv_resident = 0;
+        r.reason = "explicit_off";
         return r;
     }
 

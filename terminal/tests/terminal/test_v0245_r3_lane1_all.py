@@ -334,6 +334,38 @@ class TestA5PackagingGates(unittest.TestCase):
             self.assertNotIn("\r", sh, label)
         self.assertIn("12.9", lin_sh)
         self.assertIn("13.0", lin_sh)
+        # Wave-4 SYCL & Spark packaging traps: auto-inject -DSTRATA_WINDOW_MAX_T=128 for q4_lite,
+        # and Spark BUILD.json records verify_max_t, kv_stream_chunk_guard, and kqp_fix.
+        self.assertIn("-DSTRATA_WINDOW_MAX_T=128", sycl_sh)
+        self.assertIn("-DSTRATA_WINDOW_MAX_T=128", sycl_py)
+        spark_sh = (REPO / "engine/spark/build_engine.sh").read_text(encoding="utf-8")
+        self.assertNotIn("\r", spark_sh)
+        for token in ("-DSTRATA_WINDOW_MAX_T=128", "--build-info", "verify_max_t", "kv_stream_chunk_guard", "kqp_fix"):
+            self.assertIn(token, spark_sh, token)
+        # Docker fetch-engines SYCL tie-break is deterministic regardless of feed order, and release-plan includes rocm-gfx103x.
+        fp = importlib.util.spec_from_file_location("docker_fetch_engines", REPO / "tools/docker/fetch-engines.py")
+        fetch_mod = importlib.util.module_from_spec(fp)
+        fp.loader.exec_module(fetch_mod)
+        from strata_control import feed as feedmod
+        pkg_port = feedmod.EnginePackage(
+            version="0.1.97", platform="linux-x86_64", backend="sycl", variant="", archs=("intel-arc",),
+            min_driver={}, min_runtime=None, build_id="abc+sycl", url="strata-engine-0.1.97-linux-x86_64-sycl.tar.gz",
+            format="tar.gz", size=1, sha256="0" * 64, manifest_sha256="0" * 64, installed_bytes=1,
+        )
+        pkg_bmg = feedmod.EnginePackage(
+            version="0.1.97", platform="linux-x86_64", backend="sycl", variant="bmg", archs=("bmg-g21", "bmg-g31"),
+            min_driver={}, min_runtime=None, build_id="abc+sycl-bmg", url="strata-engine-0.1.97-linux-x86_64-sycl-bmg.tar.gz",
+            format="tar.gz", size=1, sha256="1" * 64, manifest_sha256="1" * 64, installed_bytes=1,
+        )
+        for order in ([pkg_bmg, pkg_port], [pkg_port, pkg_bmg]):
+            fake_feed = types.SimpleNamespace(engine=order, shape_engines=[])
+            self.assertEqual(fetch_mod.pick(fake_feed, "sycl").variant, "")
+        # When only bmg exists, pick still selects it cleanly.
+        self.assertEqual(fetch_mod.pick(types.SimpleNamespace(engine=[pkg_bmg], shape_engines=[]), "sycl").variant, "bmg")
+        # release-plan.example.json includes rocm-gfx103x in docker_flavors (#11484).
+        plan_ex = json.loads((REPO / "tools/packaging/release/release-plan.example.json").read_text(encoding="utf-8"))
+        flat_flavors = [f for grp in plan_ex["docker_flavors"] for f in grp]
+        self.assertIn("rocm-gfx103x", flat_flavors)
 
         # Verify strict JSON boolean coercion (int 1 -> Python True) in SYCL & HIP Windows packagers
         sp = importlib.util.spec_from_file_location("build_sycl_windows", REPO / "tools/packaging/build_sycl_windows.py")

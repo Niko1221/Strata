@@ -1569,9 +1569,9 @@ when two entries are the hardware threads of one core, when an entry is the host
 processor the process may use (it is left out). The option moves threads only and never changes a result. The Qwen3.6 engine
 (`strata-q36`) keeps its own `--pool-workers` and default placement.
 
-`STRATA_POOL_SPIN_US=N` sets how long an idle CPU worker spins before going to sleep (microseconds; default `200`, which keeps
-unused cores cool between decode rounds while preserving wake-up latency). Set `STRATA_POOL_SPIN_US=0` to sleep immediately
-between rounds or `20000` for the older 20 ms busy-spin behavior (#7698).
+`STRATA_POOL_SPIN_US=N` sets how long an idle CPU worker spins before going to sleep (microseconds; default `20000`, i.e. 20 ms,
+preserving wake-up latency between decode rounds). Set `STRATA_POOL_SPIN_US=200` to keep unused cores cooler between rounds, or
+`STRATA_POOL_SPIN_US=0` to sleep immediately (#7698).
 
 ### Other threads (`--aux-cpus`, Linux, off by default)
 

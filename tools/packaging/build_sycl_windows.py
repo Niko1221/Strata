@@ -196,6 +196,8 @@ def main(argv=None) -> int:
             if not (REPO / "engine" / "include" / "strata" / "core" / "geometries" / (shape + ".hpp")).is_file():
                 ap.error("no header engine/include/strata/core/geometries/%s.hpp; name the model's header with --extra-cmake=-DSTRATA_GEOMETRY_FILE=<abs path>" % shape)
             extra.append("-DSTRATA_GEOMETRY=" + shape)
+        if shape == "q4_lite" and not any(x.startswith("-DSTRATA_WINDOW_MAX_T") for x in extra):
+            extra.append("-DSTRATA_WINDOW_MAX_T=128")
     if exe is None:
         cfg = configure_flags(a.aot, extra, keep_symbols())
         run(["cmake", "-G", "Ninja", "-S", str(REPO / "engine" / "sycl"), "-B", str(build), *cfg], a.vcvars, setvars)

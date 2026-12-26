@@ -105,7 +105,8 @@ struct DevState {
                 (void) cudaGetLastError();
                 return;
             }
-            if (p.major != 12) return;
+            // Strict per-architecture separation: sm_120 discrete Blackwell only (exclude sm_121 GB10 UMA).
+            if (p.major != 12 || p.minor != 0) return;
             if (models::init_device(&dev, device_id) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return;
