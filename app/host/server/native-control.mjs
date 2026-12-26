@@ -1122,14 +1122,25 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   for(const arg of cfg.args??[])if(arg.endsWith('.gguf')&&!existsSync(resolve(repo(),arg)))throw new Error('An engine argument names a missing GGUF. Restore the saved arguments or repair the files.');
   for(const arg of cfg.args??[])if(isNativeStrata(cfg)&&arg.endsWith('.strata')&&!existsSync(resolve(repo(),arg)))throw new Error(isInkling(cfg)?'An Inkling-2-Mini file is missing. Restore the saved arguments or download the model again.':isLing32(cfg)?'A Ling-3.2-Air file is missing. Restore the saved arguments or download the model again.':isNemochonk(cfg)?'A NemoChonk-Nano-95B-A7B file is missing. Restore the saved arguments or download the model again.':isQwen4(cfg)?'A Qwen4-35B-A3B file is missing. Restore the saved arguments or download the model again.':'A Hy4-Flash file is missing. Restore the saved arguments or download the model again.');
   /* The app's own choice of request slots (4, fewer where the card has no room) is part of the configuration, so a tune measures the engine a load will start: slots take VRAM from the expert cache. */
-  const parallelChoice=!companionEngine(cfg)&&!isNemochonk(cfg)&&packaged&&!isHy4(cfg)&&!isLing32(cfg)&&!isQwen4(cfg)?chooseParallel({config:cfg,values:args.values??{},drafter,hardware:snapshot.hardware?.gpus?.length?snapshot.hardware:{gpus:hardwareProbe()??[]}}):null;
+  const parallelHardware=()=>snapshot.hardware?.gpus?.length?snapshot.hardware:{...snapshot.hardware,gpus:hardwareProbe()??[]};
+  const parallelChoice=!companionEngine(cfg)&&!isNemochonk(cfg)&&packaged&&!isHy4(cfg)&&!isLing32(cfg)&&!isQwen4(cfg)?chooseParallel({config:cfg,values:args.values??{},drafter,hardware:parallelHardware()}):null;
   let parallelNote=null;
   /* The agent asks for long answers (a thinking model can use most of the window): let the engine clamp the output to what is left of the context instead of refusing the request. */
   if(packaged&&cfg.fit_max_tokens===undefined)cfg.fit_max_tokens=true;
   /* Keep reasoning-effort overrides at the trailing turn (#458 / #7241) so switching thinking effort mid-chat never flushes the cached conversation prefix, and pin Inkling's shared system prefix across sessions. */
   if(cfg.effort_position===undefined)cfg.effort_position='end';
   if(isInkling(cfg)&&cfg.env?.STRATA_INKLING_SHARED_PREFIX===undefined)cfg.env={...(cfg.env??{}),STRATA_INKLING_SHARED_PREFIX:'1'};
-  if(isNemochonk(cfg)){const slots=nemochonkParallelFor(cfg,snapshot.hardware);if(slots!==undefined)cfg.parallel=slots;}
+  if(isNemochonk(cfg)){
+   const slots=nemochonkParallelFor(cfg,parallelHardware());
+   if(slots!==undefined){
+    cfg.parallel=slots;
+    // Python replays user_args after parallel. Clamp both aliases on this launch only.
+    if(mine.includes('--parallel')||mine.includes('--batch')){
+     const normalize=a=>setUserFlag(setUserFlag(a,'--batch',null),'--parallel',slots);
+     cfg.args=normalize(cfg.args);cfg[USER_KEY]=normalize(mine);
+    }
+   }
+  }
   if(isQwen4(cfg)&&cfg.parallel!==undefined){const plan=qwen4RunsOnMainEngine(cfg)?qwen4ParallelPlan(cfg,snapshot.hardware,cfg.parallel):null;const slots=qwen4ParallelFor(cfg);if(slots===undefined)delete cfg.parallel;else cfg.parallel=plan?Math.min(slots,plan.maxSlots):slots;}   /* S3 (#10041): preserve saved Qwen4 parallel on main engine (clamped to VRAM fit), drop only when Loop is on or retired strata-q4-lite */
   if(parallelChoice){const applied=applyParallel(cfg,parallelChoice);for(const k of Object.keys(cfg))if(!(k in applied.cfg))delete cfg[k];Object.assign(cfg,applied.cfg);parallelNote=applied.note;}
   /* One slot: the engine parks the chat in host RAM before a helper request would overwrite it (#7620; slot-cache-policy.mjs). Serve passes it to an engine that has the option. */

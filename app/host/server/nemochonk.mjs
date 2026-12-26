@@ -85,19 +85,21 @@ export const NEMOCHONK_PARALLEL_MAX = 4;
 /** Recheck saved settings after GPU selection. A single slot also overrides stale engine flags. */
 export function nemochonkParallelFor(config, hardware) {
   const args = Array.isArray(config?.args) ? config.args.map(String) : [];
+  const mine = Array.isArray(config?.user_args) ? config.user_args.map(String) : [];
   const at = Math.max(args.lastIndexOf('--parallel'), args.lastIndexOf('--batch'));
-  if (config?.parallel == null && at < 0) return undefined;
-  if (String(config.backend).toLowerCase() !== 'cuda' || !nemochonkIsPack(config)) return 1;
+  const override = Math.max(mine.lastIndexOf('--parallel'), mine.lastIndexOf('--batch'));
+  if (config?.parallel == null && at < 0 && override < 0) return undefined;
+  if (String(config.backend || 'cuda').toLowerCase() !== 'cuda' || !nemochonkIsPack(config)) return 1;
   const selected = config.gpu == null ? null : [config.gpu].flat().map(Number);
   if (selected && selected.length !== 1) return 1;
   const cards = (hardware?.gpus ?? []).filter((g, i) => g && g.usable !== false &&
-    (!selected || selected.includes(Number(g.index ?? i))));
+    (!selected || selected.includes(Number(g.index ?? i))) &&
+    ['nvidia', 'cuda'].includes(String(g.vendor ?? hardware?.engine_vendor ?? 'nvidia').toLowerCase()));
   const card = cards[0];
-  if (cards.length !== 1 || card.unified || card.uma || card.unified_memory || card.unified_gb > 0 ||
-      !['nvidia', 'cuda'].includes(String(card.vendor ?? hardware?.engine_vendor ?? 'nvidia').toLowerCase())) return 1;
+  if (cards.length !== 1 || card.unified || card.uma || card.unified_memory || card.unified_gb > 0) return 1;
   if (args.some((flag, i) => ['--peer-device', '--peer-auto', '--peer-pool'].includes(flag) ||
       (flag === '--gpus' && args[i + 1] !== '1') || (flag === '--gpu-ids' && !/^[0-9]+$/.test(args[i + 1])))) return 1;
-  const n = Math.floor(Number(config.parallel ?? args[at + 1]));
+  const n = Math.floor(Number(override >= 0 ? mine[override + 1] : config.parallel ?? args[at + 1]));
   return Number.isFinite(n) ? Math.max(1, Math.min(n, NEMOCHONK_PARALLEL_MAX)) : 1;
 }
 /** The model card's sampling contract: what a request that says nothing gets (the server applies it; the app only shows it). */

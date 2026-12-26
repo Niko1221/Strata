@@ -283,6 +283,16 @@ test('concurrent requests follow the selected GPU and the pack at load', () => {
   const one = { gpus: [{ index: 0, vendor: 'nvidia' }] };
   const two = { gpus: [...one.gpus, { index: 1, vendor: 'nvidia' }] };
   assert.equal(nemochonkParallelFor(cfg, one), 4);
+  const native = { args: ['--model', 'Ultra.strata'], parallel: 3 };
+  assert.equal(nemochonkParallelFor(native, one), 3); // setup omits backend for CUDA
+  const override = { ...native, user_args: ['--parallel', '4'] };
+  assert.equal(nemochonkParallelFor(override, one), 4);
+  assert.equal(nemochonkParallelFor(override, two), 1);
+  for (const vendor of ['amd', 'intel']) {
+    const mixed = { gpus: [...one.gpus, { index: 1, vendor, uma: true }] };
+    assert.equal(nemochonkParallelFor(native, mixed), 3);
+    assert.equal(nemochonkParallelFor({ ...native, gpu: [1] }, mixed), 1);
+  }
   assert.equal(nemochonkParallelFor(cfg, two), 1);
   assert.equal(nemochonkParallelFor({ ...cfg, gpu: [1], parallel: 3 }, two), 3);
   assert.equal(nemochonkParallelFor({ ...cfg, parallel: -1 }, one), 1);

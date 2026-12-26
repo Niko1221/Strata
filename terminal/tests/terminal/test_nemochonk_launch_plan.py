@@ -279,6 +279,20 @@ class AdoptAndModelFiles(unittest.TestCase):
         self.assertEqual(cfg["tokenizer"], str(self.dir / F.SERVE_TOKENIZER_DIR))          # serve reads (and writes) its own folder; the download folder tokenizer/ keeps the Hugging Face files
         self.assertEqual(cfg["backend"], "cuda")
 
+    def test_adopt_preserves_automatic_and_explicit_kv(self):
+        self.sparse(F.MODEL_FILES["Ultra"])
+        self.tokenizer()
+        for kv in (None, "Q8_0", "bf16"):
+            with self.subTest(kv=kv):
+                cfg, problems = adopt.plan(family="nemochonk", model="Ultra", model_dir=self.dir, data_dir=self.dir / "data",
+                                           src=self.dir, context=32768, kv=kv, model_name="m", family_def={},
+                                           log=self.dir / "x.log", backend="cuda", vram_gb=16.0, ram_gb=64.0)
+                self.assertEqual(problems, [])
+                if kv is None:
+                    self.assertNotIn("--kv", cfg["args"])
+                else:
+                    self.assertEqual(value(cfg["args"], "--kv"), kv.lower())
+
     def test_adopt_names_a_missing_tokenizer_and_a_missing_pack(self):
         self.sparse(F.MODEL_FILES["Ultra"])
         cfg, problems = adopt.plan(family="nemochonk", model="Ultra", model_dir=self.dir, data_dir=self.dir / "data", src=self.dir, context=32768, kv=None, model_name="m", family_def={},
