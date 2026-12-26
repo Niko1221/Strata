@@ -77,7 +77,9 @@ using strata::ds4::sycl_compat::__syncthreads;
 using strata::ds4::sycl_compat::__threadfence;
 using strata::ds4::sycl_compat::__threadfence_system;
 using strata::ds4::sycl_compat::atomicAdd;
+#if !defined(__GLIBC__) || (__GLIBC__ < 2) || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 41)
 using strata::ds4::sycl_compat::rsqrtf;
+#endif
 
 // Neutralize the single PTX inline assembly statement in ds4_pcie.cuh::pull_clock()
 // (function-like volatile(...) ONLY matches when immediately followed by '('; type qualifier volatile is untouched).
