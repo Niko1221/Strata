@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace strata::kernels {
 
@@ -136,5 +137,14 @@ void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream
 /// STRATA_PLE_COMPACT: `rows` raw BF16 PLE rows (PleTable::gather_raw_bf16, PLE_ROW_BYTES_BF16 each) to PLE_HEAD_DIM
 /// floats each, bitwise identical to bf16_dequant_row (the top half of a float32: a shift, no rounding), on `stream`.
 void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
+
+/// Opt-in STRATA_PLE_VRAM=1: upload IQ4_NL PLE table into unified GPU VRAM (split across peer + primary over NVLink).
+bool ple_vram_init(const uint8_t* host_data, uint64_t n_rows, int primary_dev, int peer_dev, bool peer_p2p,
+                   uint64_t peer_reserve_mib, uint64_t pri_reserve_mib, std::string& err);
+void ple_vram_free();
+bool ple_vram_active();
+/// Gather + dequant `n_rows_out` (= n_tokens * PLE_N_HEADS) IQ4_NL PLE rows directly from VRAM (0-ULP identical to CPU/ple_iq4nl_dequant).
+/// `d_rows` may be device memory or mapped pinned host memory.
+void ple_vram_gather_iq4nl(const uint32_t* d_rows, int64_t n_rows_out, float* out, void* stream);
 
 }  // namespace strata::kernels

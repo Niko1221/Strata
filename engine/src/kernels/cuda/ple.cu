@@ -25,6 +25,8 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -444,6 +446,158 @@ void ple_bf16_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream
     const int64_t n = rows * PLE_HEAD_DIM;
     if (n <= 0) return;
     ple_bf16_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+}
+
+namespace {
+struct PleVramState {
+    uint8_t* tbl0 = nullptr;
+    uint8_t* tbl1 = nullptr;
+    int dev0 = -1;
+    int dev1 = -1;
+    uint64_t split_row = 0;
+    uint64_t n_rows = 0;
+    bool active = false;
+};
+PleVramState g_ple_vram;
+
+__global__ void ple_vram_gather_iq4nl_kernel(const uint32_t* __restrict__ rows,
+                                             const uint8_t* __restrict__ tbl0, uint64_t split_row,
+                                             const uint8_t* __restrict__ tbl1, uint64_t n_rows,
+                                             int64_t total_elems, float* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total_elems) return;
+    const int64_t r_idx = i / PLE_HEAD_DIM;
+    const int e = (int) (i - r_idx * PLE_HEAD_DIM);
+    const uint32_t row = rows[r_idx];
+    if ((uint64_t) row >= n_rows) { out[i] = 0.0f; return; }
+    const uint8_t* row_ptr = ((uint64_t) row < split_row)
+        ? (tbl0 + (uint64_t) row * PLE_ROW_BYTES)
+        : (tbl1 + ((uint64_t) row - split_row) * PLE_ROW_BYTES);
+    const int b = e >> 5, j = e & 31;
+    const uint8_t* blk = row_ptr + b * 18;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const uint8_t q = blk[2 + (j & 15)];
+    out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
+}
+}  // namespace
+
+void ple_vram_free() {
+    int prev_dev = 0;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (g_ple_vram.tbl0 != nullptr && g_ple_vram.dev0 >= 0) {
+        if (cudaSetDevice(g_ple_vram.dev0) == cudaSuccess) (void) cudaFree(g_ple_vram.tbl0);
+    }
+    if (g_ple_vram.tbl1 != nullptr && g_ple_vram.dev1 >= 0) {
+        if (cudaSetDevice(g_ple_vram.dev1) == cudaSuccess) (void) cudaFree(g_ple_vram.tbl1);
+    }
+    if (have_prev) (void) cudaSetDevice(prev_dev);
+    (void) cudaGetLastError();
+    g_ple_vram = {};
+}
+
+bool ple_vram_active() {
+    return g_ple_vram.active;
+}
+
+bool ple_vram_init(const uint8_t* host_data, uint64_t n_rows, int primary_dev, int peer_dev, bool peer_p2p,
+                   uint64_t peer_reserve_mib, uint64_t pri_reserve_mib, std::string& err) {
+    ple_vram_free();
+    if (!host_data || n_rows == 0) {
+        err = "ple_vram_init: empty host table";
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    int prev_dev = primary_dev;
+    (void) cudaGetDevice(&prev_dev);
+    const bool use_peer = (peer_dev >= 0 && peer_dev != primary_dev && peer_p2p);
+
+    size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+    if (cudaSetDevice(primary_dev) != cudaSuccess || cudaMemGetInfo(&free0, &tot0) != cudaSuccess) {
+        err = "ple_vram_init: primary cudaMemGetInfo failed";
+        (void) cudaSetDevice(prev_dev);
+        return false;
+    }
+    if (use_peer) {
+        if (cudaSetDevice(peer_dev) != cudaSuccess || cudaMemGetInfo(&free1, &tot1) != cudaSuccess) {
+            err = "ple_vram_init: peer cudaMemGetInfo failed";
+            (void) cudaSetDevice(prev_dev);
+            return false;
+        }
+    }
+
+    const uint64_t pri_res_b = pri_reserve_mib << 20;
+    uint64_t peer_res_b = peer_reserve_mib << 20;
+    auto compute_split = [&](uint64_t pr_b, uint64_t& r0, uint64_t& r1) {
+        const uint64_t avail1 = (use_peer && free1 > pr_b) ? ((uint64_t) free1 - pr_b) : 0ull;
+        r1 = std::min<uint64_t>(n_rows, (avail1 / PLE_ROW_BYTES) & ~4095ull);
+        r0 = n_rows - r1;
+    };
+    uint64_t rows0 = 0, rows1 = 0;
+    compute_split(peer_res_b, rows0, rows1);
+    uint64_t bytes0 = rows0 * (uint64_t) PLE_ROW_BYTES;
+    if (free0 < bytes0 + pri_res_b && use_peer) {
+        const uint64_t min_peer_b = 1536ull << 20;
+        if (peer_res_b > min_peer_b) {
+            peer_res_b = min_peer_b;
+            compute_split(peer_res_b, rows0, rows1);
+            bytes0 = rows0 * (uint64_t) PLE_ROW_BYTES;
+        }
+    }
+    const uint64_t bytes1 = rows1 * (uint64_t) PLE_ROW_BYTES;
+    if (free0 < bytes0 + pri_res_b) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "need %.1f MiB + %.0f MiB reserve = %.1f MiB on GPU %d, free %.1f MiB (peer free %.1f MiB)",
+                      (double) bytes0 / 1048576.0, (double) pri_reserve_mib,
+                      (double) (bytes0 + pri_res_b) / 1048576.0, primary_dev,
+                      (double) free0 / 1048576.0, (double) free1 / 1048576.0);
+        err = buf;
+        (void) cudaSetDevice(prev_dev);
+        return false;
+    }
+
+    auto upload_chunked = [&](int dev, uint8_t** dst_out, const uint8_t* src, uint64_t bytes) -> bool {
+        if (bytes == 0) { *dst_out = nullptr; return true; }
+        if (cudaSetDevice(dev) != cudaSuccess || cudaMalloc((void**) dst_out, (size_t) bytes) != cudaSuccess) {
+            err = std::string("cudaMalloc failed on GPU ") + std::to_string(dev) + ": " + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        constexpr uint64_t kChunk = 64ull << 20;
+        for (uint64_t off = 0; off < bytes; off += kChunk) {
+            const uint64_t n = std::min<uint64_t>(kChunk, bytes - off);
+            if (cudaMemcpy(*dst_out + off, src + off, (size_t) n, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = std::string("cudaMemcpy failed on GPU ") + std::to_string(dev) + ": " + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        return true;
+    };
+
+    g_ple_vram.dev0 = primary_dev;
+    g_ple_vram.dev1 = peer_dev;
+    if (!upload_chunked(primary_dev, &g_ple_vram.tbl0, host_data, bytes0) ||
+        !upload_chunked(peer_dev, &g_ple_vram.tbl1, host_data + bytes0, bytes1)) {
+        ple_vram_free();
+        (void) cudaSetDevice(prev_dev);
+        return false;
+    }
+    (void) cudaSetDevice(prev_dev);
+    g_ple_vram.split_row = rows0;
+    g_ple_vram.n_rows = n_rows;
+    g_ple_vram.active = true;
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double total_gib = (double) (bytes0 + bytes1) / 1073741824.0;
+    std::fprintf(stderr, "strata ple: STRATA_PLE_VRAM=1: uploaded %.2f GiB IQ4_NL PLE table (GPU %d: %.2f GiB, GPU %d: %.2f GiB) in %.2f s\n",
+                 total_gib, primary_dev, (double) bytes0 / 1073741824.0,
+                 use_peer ? peer_dev : -1, (double) bytes1 / 1073741824.0, sec);
+    return true;
+}
+
+void ple_vram_gather_iq4nl(const uint32_t* d_rows, int64_t n_rows_out, float* out, void* stream) {
+    const int64_t total_elems = n_rows_out * PLE_HEAD_DIM;
+    if (total_elems <= 0 || !g_ple_vram.active || !d_rows || !out) return;
+    ple_vram_gather_iq4nl_kernel<<<(unsigned) ((total_elems + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        d_rows, g_ple_vram.tbl0, g_ple_vram.split_row, g_ple_vram.tbl1, g_ple_vram.n_rows, total_elems, out);
 }
 
 }  // namespace strata::kernels

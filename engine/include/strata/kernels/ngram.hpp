@@ -217,6 +217,9 @@ public:
     /// the table is zero-filled, which is +0.0f in BF16) for ple_bf16_dequant on the device.  False unless the table is
     /// in memory (--ple-io ram / mmap) and BF16.
     bool gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
+    /// Opt-in STRATA_PLE_VRAM=1: raw host pointer and IQ4_NL in-memory check for uploading the table to GPU VRAM.
+    const uint8_t* raw_data() const;
+    bool is_iq4nl_in_mem() const;
 
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // the q4_lite shape only (cmake/strata_geometry.cmake): the other builds keep this header as it was
     /// SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH): async raw-bytes batch prefetch + collect for speculative verify windows

@@ -1156,6 +1156,16 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
     return true;
 }
 
+const uint8_t* PleTable::raw_data() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->data;
+}
+
+bool PleTable::is_iq4nl_in_mem() const {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    return impl_->data != nullptr && impl_->fmt != nullptr && impl_->fmt->id == PleFormat::IQ4_NL && impl_->rb == PLE_ROW_BYTES;
+}
+
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // SpecMoEOff++ (the q4_lite shape only, cmake/strata_geometry.cmake): every other build compiles the text it had
 bool PleTable::is_iq4nl() const {
     return impl_ && impl_->fmt && impl_->fmt->id == PleFormat::IQ4_NL && impl_->rb == PLE_ROW_BYTES;
