@@ -80,6 +80,19 @@ Make the downloaded file executable. It may need FUSE 2 (`libfuse2` on Ubuntu 22
 package names vary by distribution). Without FUSE, run the file with `--appimage-extract-and-run`. For a crash log,
 run it with `--save-logs`; see [Logs and bug reports](#logs-and-bug-reports).
 
+**The desktop app window is slow, blank, or shows visual artifacts (Linux NVIDIA or Windows WebView2).**
+Open **Settings → General → Window drawing** and switch between **Automatic**, **Graphics card**, and **Processor**,
+then restart Strata:
+- **Linux (NVIDIA / Wayland / X11):** Automatic uses processor drawing when the NVIDIA driver is loaded to avoid blank
+  WebKitGTK windows. If your system has a newer WebKitGTK and NVIDIA driver where hardware drawing works cleanly, switch
+  to **Graphics card** for smooth typing and scrolling. If a graphics-card window crashes shortly after startup, Strata
+  retries once with **Processor** drawing and saves the fallback automatically. Setting `WEBKIT_DISABLE_DMABUF_RENDERER=0`
+  (force graphics card) or `WEBKIT_DISABLE_DMABUF_RENDERER=1` (force processor) in your environment always overrides the
+  saved setting. You can also launch with `--browser` (or `STRATA_UI=browser`) to use your normal browser instead of the
+  desktop window.
+- **Windows:** Choose **Processor** if the window shows rendering glitches (such as red dots or blank frames in WebView2)
+  to pass `--disable-gpu` to WebView2 on the next launch.
+
 **Checking what is installed: `strata doctor`.**
 It is a read-only check of the installed engine parts (it changes nothing): which engine and helper files a saved model
 needs, and whether they are there. `strata doctor --live` also asks the computer which graphics cards it sees and compares

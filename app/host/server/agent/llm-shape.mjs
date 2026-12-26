@@ -53,10 +53,12 @@ const HY4_EFFORT_CLAMP = Object.freeze({
   xhigh: 'max', max: 'max', maximum: 'max',
 });
 
-/** Clamp any reasoning_effort on a Hy4-Flash request into its valid template set (no_think | high | max) so xhigh never reaches strata-hy4 (#6680). */
-export function clampHy4Effort(value) {
+/** Clamp any reasoning_effort on a Hy4-Flash request into its valid template set (no_think | [low] | high | max) so xhigh never reaches strata-hy4 (#6680). */
+export function clampHy4Effort(value, { allowLow = false } = {}) {
   if (typeof value !== 'string') return value;
-  const mapped = HY4_EFFORT_CLAMP[value.trim().toLowerCase()];
+  const key = value.trim().toLowerCase();
+  if (allowLow && key === 'low') return 'low';
+  const mapped = HY4_EFFORT_CLAMP[key];
   return mapped ?? 'high';
 }
 
@@ -132,18 +134,19 @@ function leadingInstructionCount(messages) {
 export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
   const out = { ...body };
-  const isHy4 = hy4 || /^hy4-flash/i.test(String(out.model ?? ''));
+  const isHy41 = /^hy4\.1-flash/i.test(String(out.model ?? ''));
+  const isHy4 = hy4 || isHy41 || /^hy4-flash/i.test(String(out.model ?? ''));
   const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
   const isLing = /^(deepseek-v4\.1-flash|deepseek41|ling-3\.2-air|nemochonk|qwen4-35b-a3b)/i.test(String(out.model ?? ''));   // Standalone engines manage their own prefix cache
   const isGlimmer = /^(muse-glimmer|glimmer-)/i.test(String(out.model ?? ''));
   if (isHy4) {
-    if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort);
+    if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort, { allowLow: isHy41 });
     if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
       const ctk = { ...out.chat_template_kwargs };
       if (ctk.enable_thinking === false) {
         if (typeof ctk.reasoning_effort === 'string') ctk.reasoning_effort = 'no_think';
       } else if (typeof ctk.reasoning_effort === 'string') {
-        ctk.reasoning_effort = clampHy4Effort(ctk.reasoning_effort);
+        ctk.reasoning_effort = clampHy4Effort(ctk.reasoning_effort, { allowLow: isHy41 });
         if (ctk.reasoning_effort === 'no_think') ctk.enable_thinking = false;
       }
       out.chat_template_kwargs = ctk;
@@ -291,7 +294,7 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
       const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
-      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
+      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4(?:\.1)?-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
         try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.

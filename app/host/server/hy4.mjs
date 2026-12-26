@@ -36,10 +36,15 @@ export const HY4_VISION_MODES = ['auto', 'cpu', 'gpu'];
 /** Current Hy4.1-Flash auto-tuning schema version for stale auto-default migration (pilot). */
 export const HY4_TUNING_VERSION = 'hy41-v1';
 const HY4_AUTO_FLAGS = new Set(['--context', '--expert-vram', '--vision-mode', '--draft', '--draft-model', '--draft-max', '--mtp', '--draft-tokens', '--resident-experts', '--prefill-chunk']);
+export const isHy4ModelId = id => /^hy4(?:\.1)?-flash/i.test(String(id ?? ''));
+export const isHy41ModelId = id => /^hy4\.1-flash/i.test(String(id ?? ''));
 export const isHy4Gguf = config => config?.arch === HY4_GGUF_ARCH;
 export const isHy4 = config => config?.arch === HY4_ARCH || isHy4Gguf(config) || /(^|[\\/:])strata-hy4(\.exe)?$/i.test(String(config?.exe ?? ''));
 export const isHy4Family = family => family === HY4_FAMILY;
-export const isHy4GgufModel = model => [...HY4_GGUF_MODELS, ...HY4_GGUF_LEGACY_MODELS].some(m => m.toLowerCase() === String(model ?? '').toLowerCase());
+export const isHy4GgufModel = model => {
+  const norm = String(model ?? '').replace(/^hy4(?:\.1)?-flash[-_]/i, '').toLowerCase();
+  return [...HY4_GGUF_MODELS, ...HY4_GGUF_LEGACY_MODELS].some(m => m.toLowerCase() === norm);
+};
 /** Return the picture reader file from a Hy4-Flash run config's args: `--vision <shard.strata>` (legacy `.strata`) or `--vision-shard <mmproj.gguf>` (Hy4.1 GGUF), or null if absent. */
 export function hy4VisionShard(config) {
   if (!isHy4(config) || !Array.isArray(config?.args)) return null;

@@ -17,16 +17,26 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::renderer_choice::WindowDrawing;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prefs {
     pub port: u16,
     pub tray: bool,
     pub language: String,
+    pub window_drawing: WindowDrawing,
+    pub window_drawing_fallback: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { port: 0, tray: false, language: "en".into() }
+        Prefs {
+            port: 0,
+            tray: false,
+            language: "en".into(),
+            window_drawing: WindowDrawing::Auto,
+            window_drawing_fallback: false,
+        }
     }
 }
 
@@ -47,11 +57,52 @@ pub fn parse_prefs(text: &str) -> Prefs {
         .filter(|l| LANGUAGES.contains(l))
         .unwrap_or("en")
         .to_string();
-    Prefs { port, tray, language }
+    let window_drawing = value
+        .get("windowDrawing")
+        .and_then(Value::as_str)
+        .and_then(WindowDrawing::from_str_opt)
+        .unwrap_or(WindowDrawing::Auto);
+    let window_drawing_fallback = value
+        .get("windowDrawingFallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Prefs { port, tray, language, window_drawing, window_drawing_fallback }
 }
 
 pub fn read_prefs() -> Prefs {
     std::fs::read_to_string(prefs_path()).map(|t| parse_prefs(&t)).unwrap_or_default()
+}
+
+/// Update an existing `shell-prefs.json` document to switch `windowDrawing` to `"cpu"` and mark
+/// `windowDrawingFallback: true` after an early GPU crash, preserving every other saved setting.
+pub fn with_window_drawing_fallback(existing_json: &str) -> String {
+    let mut obj = serde_json::from_str::<serde_json::Map<String, Value>>(existing_json.trim_start_matches('\u{feff}'))
+        .unwrap_or_default();
+    obj.insert("windowDrawing".into(), Value::String(WindowDrawing::Cpu.as_str().into()));
+    obj.insert("windowDrawingFallback".into(), Value::Bool(true));
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(obj))
+            .unwrap_or_else(|_| "{\"windowDrawing\":\"cpu\",\"windowDrawingFallback\":true}".into())
+    )
+}
+
+/// Persist CPU window drawing after an early GPU crash (best effort, atomic temp+rename).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn persist_window_drawing_fallback() {
+    let path = prefs_path();
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let updated = with_window_drawing_fallback(&existing);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &updated).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::write(&path, &updated);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
 
 /// The port to ask for: the person's choice, else the app's usual one.
@@ -382,6 +433,29 @@ mod tests {
         assert_eq!(parse_prefs(r#"{"port":70000}"#).port, 0);
         assert_eq!(parse_prefs(r#"{"port":"47831"}"#).port, 0, "a text is not a number");
         assert_eq!(parse_prefs(r#"{"tray":"yes","language":"xx"}"#), Prefs::default());
+        let g = parse_prefs(r#"{"windowDrawing":"gpu","windowDrawingFallback":false}"#);
+        assert_eq!(g.window_drawing, WindowDrawing::Gpu);
+        assert!(!g.window_drawing_fallback);
+        let c = parse_prefs(r#"{"windowDrawing":"cpu","windowDrawingFallback":true}"#);
+        assert_eq!(c.window_drawing, WindowDrawing::Cpu);
+        assert!(c.window_drawing_fallback);
+        assert_eq!(parse_prefs(r#"{"windowDrawing":"invalid"}"#).window_drawing, WindowDrawing::Auto);
+    }
+
+    #[test]
+    fn window_drawing_fallback_preserves_other_shell_prefs() {
+        let updated = with_window_drawing_fallback(r#"{"port":47900,"tray":true,"language":"de","autoStart":true}"#);
+        let parsed = parse_prefs(&updated);
+        assert_eq!(parsed.port, 47900);
+        assert!(parsed.tray);
+        assert_eq!(parsed.language, "de");
+        assert_eq!(parsed.window_drawing, WindowDrawing::Cpu);
+        assert!(parsed.window_drawing_fallback);
+        let raw: Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(raw.get("autoStart").and_then(Value::as_bool), Some(true));
+        let from_empty = parse_prefs(&with_window_drawing_fallback(""));
+        assert_eq!(from_empty.window_drawing, WindowDrawing::Cpu);
+        assert!(from_empty.window_drawing_fallback);
     }
 
     #[test]

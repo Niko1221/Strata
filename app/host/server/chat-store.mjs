@@ -21,8 +21,10 @@ import { join } from 'node:path';
 
 export const CHAT_FORMAT = 1;
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
-const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d|index|import|conflicts)(\.|$)/i;
+const RESERVED = /^(con|prn|aux|nul|com\d|lpt\d|index|import|conflicts|search)(\.|$)/i;
 const KEEP_CONFLICTS = 5;
+const MAX_SEARCH_LIMIT = 200;
+const DEFAULT_SEARCH_LIMIT = 50;
 
 export class ChatStoreError extends Error {
   constructor(message, status, code) { super(message); this.status = status; this.code = code; }
@@ -48,7 +50,7 @@ export function storeFailure(error) {
   return new ChatStoreError(error?.message ?? 'The chat could not be written.', 500, code ?? 'write-failed');
 }
 
-export function createChatStore({ dir, io = realIo, privateDir = () => {}, now = () => new Date() }) {
+export function createChatStore({ dir, io = realIo, privateDir = () => {}, now = () => new Date(), resolveWorkspaceId = null }) {
   const root = join(dir, 'chats');
   const conflictsDir = join(root, 'conflicts');
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -61,8 +63,38 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
   const NEWER_TEXT = 'This chat was saved by a newer version of Strata. Update Strata to open it.';
 
   const fileOf = id => join(root, `${id}.json`);
+  const deltaFileOf = id => join(root, `${id}.delta.json`);
   const bytesOf = text => Buffer.byteLength(text, 'utf8');
-  const entryOf = (id, rev, session, bytes) => ({ id, rev, createdAt: session?.createdAt ?? null, updatedAt: session?.updatedAt ?? null, bytes, title: typeof session?.title === 'string' ? session.title.slice(0, 200) : '', archived: Boolean(session?.archived) });
+  const workspaceIdOf = (session) => {
+    if (typeof session?.workspaceId === 'string' && session.workspaceId) return session.workspaceId;
+    const ws = typeof session?.workspace === 'string' ? session.workspace : '';
+    if (typeof resolveWorkspaceId === 'function') return resolveWorkspaceId(ws) ?? null;
+    return null;
+  };
+  const entryOf = (id, rev, session, bytes) => ({
+    id,
+    rev,
+    createdAt: session?.createdAt ?? null,
+    updatedAt: session?.updatedAt ?? null,
+    bytes,
+    title: typeof session?.title === 'string' ? session.title.slice(0, 200) : '',
+    defaultTitle: session?.defaultTitle === true,
+    archived: Boolean(session?.archived),
+    archivedAt: typeof session?.archivedAt === 'string' ? session.archivedAt : null,
+    pinned: Boolean(session?.pinned),
+    workspace: typeof session?.workspace === 'string' ? session.workspace : '',
+    workspaceId: workspaceIdOf(session),
+    lastReadAt: typeof session?.lastReadAt === 'string' ? session.lastReadAt : null,
+    messageCount: Array.isArray(session?.messages) ? session.messages.length : 0,
+  });
+  const hasRichIndexFields = e =>
+    !!e
+    && typeof e === 'object'
+    && Number.isFinite(e.rev)
+    && typeof e.archived === 'boolean'
+    && typeof e.pinned === 'boolean'
+    && typeof e.workspace === 'string'
+    && Object.hasOwn(e, 'workspaceId');
 
   // A chain, so saves of one host never overlap: the file, the index and the conflicts folder change one save at a time.
   let chain = Promise.resolve();
@@ -73,13 +105,18 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     let names = [];
     try { names = readdirSync(root); } catch { /* empty */ }
     for (const name of names) if (/\.tmp-\d+-\d+$/.test(name)) { try { unlinkSync(join(root, name)); } catch { /* left */ } }
-    const files = names.filter(n => n.endsWith('.json') && n !== 'index.json' && !/\.tmp-/.test(n)).map(n => n.slice(0, -5)).filter(validChatId);
+    const files = names
+      .filter(n => n.endsWith('.json') && n !== 'index.json' && !n.endsWith('.delta.json') && !/\.tmp-/.test(n))
+      .map(n => n.slice(0, -5))
+      .filter(validChatId);
     const map = new Map();
     // A chat rename can succeed before its index write fails or the host exits. Even a valid index can be behind for an existing id:
     // recover from the chat envelope so the next save cannot reuse a revision or miss an older window's conflict. Such a chat file is
     // never older than the index (the index is written after the chat), so an index entry is still used for a file that is older than
     // the index and has the size the index recorded: a start reads only the chats saved since (#5359 review: no full read of a large history).
+    // Older index.json files missing archived/pinned/workspace/workspaceId are rebuilt once from the chat files (#11424).
     let saved = null, indexMs = -1;
+    let rebuiltAny = false;
     try {
       const path = join(root, 'index.json');
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
@@ -87,9 +124,10 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     } catch { /* every chat is read below */ }
     for (const id of files) {
       const known = saved?.get(id);
-      if (known && Number.isFinite(known.rev)) {
+      if (hasRichIndexFields(known)) {
         try { const st = statSync(fileOf(id)); if (st.mtimeMs <= indexMs && st.size === known.bytes) { map.set(id, known); continue; } } catch { /* read below */ }
       }
+      rebuiltAny = true;
       try {
         const parsed = JSON.parse(readFileSync(fileOf(id), 'utf8'));
         // A chat saved by a newer Strata (a higher format) is not damaged: it is kept apart, never offered for deletion, never overwritten.
@@ -99,6 +137,10 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       } catch { damaged.add(id); }
     }
     index = map;
+    if (rebuiltAny && map.size > 0) {
+      indexDirty = true;
+      void queue(async () => { if (indexDirty) await writeIndex(); });
+    }
   }
   loadSync();
 
@@ -134,6 +176,45 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     }
   }
 
+  async function removeDelta(id) {
+    try { await io.unlink(deltaFileOf(id)); } catch (e) { if (e?.code !== 'ENOENT') { /* best effort */ } }
+  }
+
+  async function readWithDelta(id) {
+    const raw = await io.readFile(fileOf(id), 'utf8');
+    let deltaRaw = null;
+    try { deltaRaw = await io.readFile(deltaFileOf(id), 'utf8'); } catch (e) { if (e?.code !== 'ENOENT') deltaRaw = null; }
+    if (!deltaRaw) return raw;
+    try {
+      const delta = JSON.parse(deltaRaw);
+      if (delta?.v !== CHAT_FORMAT || !delta.message || typeof delta.message !== 'object') return raw;
+      const parsed = JSON.parse(raw);
+      if (!parsed?.session || Number(delta.baseRev) !== Number(parsed.rev)) return raw;
+      const messages = Array.isArray(parsed.session.messages) ? [...parsed.session.messages] : [];
+      const at = typeof delta.message.id === 'string' ? messages.findIndex(m => m?.id === delta.message.id) : -1;
+      if (at >= 0) messages[at] = delta.message;
+      else messages.push(delta.message);
+      parsed.session = {
+        ...parsed.session,
+        messages,
+        ...(typeof delta.updatedAt === 'string' ? { updatedAt: delta.updatedAt } : {}),
+        ...(Number.isFinite(delta.tokensIn) ? { tokensIn: delta.tokensIn } : {}),
+        ...(Number.isFinite(delta.tokensOut) ? { tokensOut: delta.tokensOut } : {}),
+        ...(typeof delta.title === 'string' ? { title: delta.title } : {}),
+      };
+      return JSON.stringify(parsed);
+    } catch {
+      return raw;
+    }
+  }
+
+  function extractSnippet(text, indexAt, needleLen) {
+    const start = Math.max(0, indexAt - 48);
+    const end = Math.min(text.length, indexAt + needleLen + 96);
+    const slice = text.slice(start, end).replace(/\s+/g, ' ').trim();
+    return `${start > 0 ? '…' : ''}${slice}${end < text.length ? '…' : ''}`;
+  }
+
   return {
     root,
     /** The chats, newest first. Optional { limit, offset } paginates metadata for large chat folders (#11424). */
@@ -147,15 +228,105 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
     },
     has: id => index.has(id),
     rev: id => index.get(id)?.rev ?? 0,
-    /** The stored file text of a chat ({"v","rev","savedAt","session"}), or null. */
+    /** The stored file text of a chat ({"v","rev","savedAt","session"}), merging any streaming delta side-file, or null. */
     async read(id) {
       if (!validChatId(id) || !index.has(id)) return null;
-      try { return await io.readFile(fileOf(id), 'utf8'); }
+      try { return await readWithDelta(id); }
       catch (e) { if (e?.code === 'ENOENT') { index.delete(id); return null; } throw storeFailure(e); }
     },
     /**
+     * Save one streaming message checkpoint in a tiny side file (`<id>.delta.json`) keyed to the chat's current revision (#7435).
+     * Avoids rewriting multi-MB chat files during generation; merged on `read()` after a crash and removed on full `save()`.
+     */
+    saveMessageDelta(id, { baseRev = null, message, updatedAt = null, tokensIn = null, tokensOut = null, title = null } = {}) {
+      if (!validChatId(id)) return Promise.reject(new ChatStoreError('That is not a chat id.', 400, 'bad-id'));
+      if (newer.has(id)) return Promise.reject(new ChatStoreError(NEWER_TEXT, 409, 'newer-format'));
+      if (!message || typeof message !== 'object' || Array.isArray(message) || typeof message.id !== 'string' || !message.id) {
+        return Promise.reject(new ChatStoreError('A message object with an id is required.', 400, 'bad-message'));
+      }
+      return queue(async () => {
+        const current = index.get(id);
+        if (!current) throw new ChatStoreError('No such chat.', 404, 'not-found');
+        const rev = Number.isInteger(baseRev) ? baseRev : current.rev;
+        if (rev !== current.rev) throw new ChatStoreError('The chat revision changed before this checkpoint.', 409, 'stale-rev');
+        const payload = {
+          v: CHAT_FORMAT,
+          baseRev: rev,
+          savedAt: now().toISOString(),
+          message,
+          ...(typeof updatedAt === 'string' ? { updatedAt } : {}),
+          ...(Number.isFinite(tokensIn) ? { tokensIn } : {}),
+          ...(Number.isFinite(tokensOut) ? { tokensOut } : {}),
+          ...(typeof title === 'string' ? { title } : {}),
+        };
+        const text = JSON.stringify(payload);
+        try { await writeAtomic(deltaFileOf(id), text, { sync: false }); } catch (e) { throw storeFailure(e); }
+        if (typeof updatedAt === 'string' || typeof title === 'string') {
+          index.set(id, {
+            ...current,
+            ...(typeof updatedAt === 'string' ? { updatedAt } : {}),
+            ...(typeof title === 'string' ? { title: title.slice(0, 200) } : {}),
+          });
+          indexDirty = true;
+        }
+        return { id, rev, baseRev: rev, bytes: bytesOf(text), delta: true };
+      });
+    },
+    /**
+     * Host-side search across all chats without loading every chat into renderer memory (#11424).
+     * Title hits resolve from the in-memory index with zero disk reads; content hits stream one file at a time.
+     */
+    async search(queryOrOpts, maybeOpts = {}) {
+      const opts = queryOrOpts && typeof queryOrOpts === 'object' ? queryOrOpts : { query: queryOrOpts, ...maybeOpts };
+      const { query = '', limit = DEFAULT_SEARCH_LIMIT, includeArchived = true, workspaceId = null, workspace = null, resolveEntryWorkspaceId = null } = opts;
+      const q = String(query ?? '').trim();
+      if (!q) return { query: '', ids: [], matches: [], total: 0, truncated: false };
+      const needle = q.toLowerCase();
+      const max = Math.max(1, Math.min(MAX_SEARCH_LIMIT, Number.isInteger(limit) ? limit : DEFAULT_SEARCH_LIMIT));
+      const candidates = [...index.values()].sort((a, b) =>
+        Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
+        || String(b.updatedAt ?? b.createdAt ?? '').localeCompare(String(a.updatedAt ?? a.createdAt ?? ''))
+        || a.id.localeCompare(b.id)
+      );
+      const matches = [];
+      let truncated = false;
+      for (const rawEntry of candidates) {
+        if (!includeArchived && rawEntry.archived) continue;
+        const resolvedWsId = typeof resolveEntryWorkspaceId === 'function' ? (resolveEntryWorkspaceId(rawEntry) ?? rawEntry.workspaceId ?? null) : (rawEntry.workspaceId ?? null);
+        if (workspaceId && resolvedWsId !== workspaceId) continue;
+        if (workspace && rawEntry.workspace !== workspace) continue;
+        const entry = { ...rawEntry, workspaceId: resolvedWsId };
+        const title = String(entry.title ?? '');
+        if (title.toLowerCase().includes(needle)) {
+          if (matches.length >= max) { truncated = true; break; }
+          matches.push({ ...entry, matchedIn: 'title', snippet: title });
+          continue;
+        }
+        let rawText = null;
+        try { rawText = await readWithDelta(entry.id); } catch { continue; }
+        if (!rawText) continue;
+        // Fast pre-check on raw JSON text before JSON.parse avoids parsing multi-MB chats that cannot match.
+        if (!rawText.toLowerCase().includes(needle)) continue;
+        let parsed = null;
+        try { parsed = JSON.parse(rawText); } catch { continue; }
+        const msgs = Array.isArray(parsed?.session?.messages) ? parsed.session.messages : [];
+        let snippet = null;
+        for (const m of msgs) {
+          const content = typeof m?.content === 'string' ? m.content : '';
+          if (!content) continue;
+          const idx = content.toLowerCase().indexOf(needle);
+          if (idx >= 0) { snippet = extractSnippet(content, idx, needle.length); break; }
+        }
+        if (snippet !== null) {
+          if (matches.length >= max) { truncated = true; break; }
+          matches.push({ ...entry, matchedIn: 'content', snippet });
+        }
+      }
+      return { query: q, ids: matches.map(m => m.id), matches, total: matches.length, truncated };
+    },
+    /**
      * Save one chat. `sessionText` is the chat's JSON as the page wrote it. Resolves { id, rev, bytes, conflict }.
-     * Rejects with a ChatStoreError (status 400 for a chat that is not a chat, 507 disk full, 403 refused, 500 other): nothing was changed.
+     * Rejects with a ChatStoreError (status 400 for a chat that is not a chat or an unloaded stub, 507 disk full, 403 refused, 500 other): nothing was changed.
      */
     save(id, sessionText, { baseRev = null, durable = true } = {}) {
       if (!validChatId(id)) return Promise.reject(new ChatStoreError('That is not a chat id.', 400, 'bad-id'));
@@ -163,6 +334,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       let session;
       try { session = JSON.parse(sessionText); } catch { return Promise.reject(new ChatStoreError('The chat must be JSON.', 400, 'bad-json')); }
       if (!session || typeof session !== 'object' || Array.isArray(session) || session.id !== id) return Promise.reject(new ChatStoreError('The chat does not match its id.', 400, 'bad-chat'));
+      if (session.unloaded === true || session.partial === true) return Promise.reject(new ChatStoreError('Unloaded chat metadata cannot overwrite a stored chat.', 400, 'unloaded-stub'));
       const body = sessionText.trim();
       return queue(async () => {
         const current = index.get(id);
@@ -172,6 +344,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
         const text = `{"v":${CHAT_FORMAT},"rev":${rev},"savedAt":${JSON.stringify(now().toISOString())},"session":${body}}`;
         const sync = durable !== false;
         try { await writeAtomic(fileOf(id), text, { sync }); } catch (e) { throw storeFailure(e); }
+        await removeDelta(id);
         const bytes = bytesOf(text);
         index.set(id, entryOf(id, rev, session, bytes));
         damaged.delete(id);
@@ -187,6 +360,7 @@ export function createChatStore({ dir, io = realIo, privateDir = () => {}, now =
       if (newer.has(id)) return Promise.reject(new ChatStoreError(NEWER_TEXT, 409, 'newer-format'));
       return queue(async () => {
         try { await io.unlink(fileOf(id)); } catch (e) { if (e?.code !== 'ENOENT') throw storeFailure(e); }
+        await removeDelta(id);
         try {
           const prefix = `${id}.rev`;
           const conflictNames = await io.readdir(conflictsDir);

@@ -12,29 +12,60 @@ export const WAKE_EVENTS = new Set(['turn/start', 'user/message', 'step/start'])
  * @param {{ openStream: Function }} options.gw      the Harness gateway
  * @param {string} options.sessionId
  * @param {(seq:number) => void} options.onWake      called once, with the sequence number of the event that opened the new turn
+ * @param {(event:object) => void} [options.onJobEvent]    called immediately for every `job/registered` and `job/settled` event so the caller's job tracker stays current across bursts and multi-job turns
+ * @param {() => boolean} [options.hasOpenJobs]            when provided and returning true after a `job/settled`, keeps the watch open and suppresses `onJobSettled` until all open jobs settle
+ * @param {(event:object) => void} [options.onJobSettled]  called if a `job/settled` event arrives with no remaining open jobs and Harness does not auto-start a turn within `settleGraceMs`
+ * @param {number} [options.settleGraceMs]           how long to wait after `job/settled` for Harness to open a turn by itself before calling `onJobSettled`
  * @param {number} [options.maxMs]                   the watch ends by itself after this long (a chat nobody comes back to)
  * @param {number} [options.after]                   the last event of the session our own turn saw: a turn that began after it but before this
  *                                                    watch's first snapshot (a quick background command) is in that snapshot's records and wakes
  *                                                    the chat. Without it the first snapshot is taken as the past.
  * @returns {{ close: () => void }}
  */
-export function watchForWake({ gw, sessionId, onWake, onClose = () => {}, maxMs = 2 * 60 * 60_000, after }) {
+export function watchForWake({ gw, sessionId, onWake, onJobEvent = null, hasOpenJobs = null, onJobSettled = null, settleGraceMs = 1500, onClose = () => {}, maxMs = 2 * 60 * 60_000, after }) {
   let cursor = -1;
   let done = false;
   let ready = false;
   let stream = null;
   let timer = null;
+  let settleTimer = null;
+  const clearSettle = () => { if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; } };
   const close = () => {
     if (done) return;
     done = true;
     clearTimeout(timer);
+    clearSettle();
     try { stream?.close(); } catch { /* already closed */ }
     try { onClose(); } catch { /* best effort */ }
   };
   const see = event => {
     if (done || !ready || !event || event.seq <= cursor) return;
     cursor = event.seq;
-    if (WAKE_EVENTS.has(event.type)) { close(); onWake(event.seq); }
+    if (WAKE_EVENTS.has(event.type)) { close(); onWake(event.seq); return; }
+    if (event.type === 'job/registered') {
+      if (typeof onJobEvent === 'function') onJobEvent(event);
+      clearSettle();
+      return;
+    }
+    if (event.type === 'job/settled') {
+      if (typeof onJobEvent === 'function') onJobEvent(event);
+      if (typeof hasOpenJobs === 'function' && hasOpenJobs()) {
+        clearSettle();
+        return;
+      }
+      if (typeof onJobSettled === 'function') {
+        clearSettle();
+        const wait = Math.max(0, Number(settleGraceMs) || 0);
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          if (done) return;
+          if (typeof hasOpenJobs === 'function' && hasOpenJobs()) return;
+          close();
+          onJobSettled(event);
+        }, wait);
+        settleTimer.unref?.();
+      }
+    }
   };
   stream = gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
     onItem: item => {

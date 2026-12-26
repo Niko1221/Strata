@@ -39,7 +39,10 @@ const BROWSER_SERVER = 'mcp__browser__';
 const BROWSER_LOOKING = new Set(['browser_snapshot', 'browser_take_screenshot', 'browser_console_messages', 'browser_network_requests', 'browser_wait_for']);
 /** Strata's own live sidebar visual browser (`strata-visual-browser`). Looking at the open page does not ask; acting on it does. */
 const VISUAL_BROWSER_SERVER = 'mcp__strata-visual-browser__';
-const VISUAL_BROWSER_LOOKING = new Set(['snapshot', 'screenshot', 'console', 'get_text', 'get_url', 'wait']);
+const VISUAL_BROWSER_LOOKING = new Set([
+  'browser_snapshot', 'browser_inspect_design',
+  'snapshot', 'screenshot', 'console', 'get_text', 'get_url', 'wait',
+]);
 /** Strata's cognitive memory & workspace index tool server (`strata-memory`). Reading/searching is allowed in Plan; saving/forgetting notes is allowed in Manual. */
 const MEMORY_SERVER = 'mcp__strata-memory__';
 const MEMORY_LOOKING = new Set(['memory_recall', 'memory_list', 'workspace_search']);
@@ -374,12 +377,20 @@ function browserDecision(name, args) {
 
 function visualBrowserDecision(name, args) {
   if (VISUAL_BROWSER_LOOKING.has(name)) return null;
-  if (name === 'open') return { kind: 'ask', reason: `Open the web page ${clip(args.url, 200)}` };
-  if (name === 'click') return { kind: 'ask', reason: `Click on the page${args.target ? `: ${clip(args.target, 120)}` : ''}` };
-  if (name === 'fill' || name === 'press') return { kind: 'ask', reason: `Type into the page${args.target ? `: ${clip(args.target, 120)}` : ''}` };
-  if (name === 'scroll') return { kind: 'ask', reason: 'Scroll the web page' };
-  if (name === 'close') return { kind: 'ask', reason: 'Close the visual browser session' };
-  return { kind: 'ask', reason: `Use the visual browser (${name.replace(/_/g, ' ')})` };
+  const target = args.ref ? `@${String(args.ref).replace(/^@/, '')}` : (args.target ?? '');
+  if (name === 'browser_open' || name === 'open') {
+    const what = args.url ? clip(args.url, 200) : (args.title ? clip(args.title, 120) : 'a live HTML preview');
+    return { kind: 'ask', reason: `Open ${what} in the visual browser` };
+  }
+  if (name === 'browser_search') return { kind: 'ask', reason: `Search in the visual browser${args.query ? `: ${clip(args.query, 120)}` : ''}` };
+  if (name === 'browser_click' || name === 'click') return { kind: 'ask', reason: `Click on the page${target ? `: ${clip(target, 120)}` : ''}` };
+  if (name === 'browser_hover') return { kind: 'ask', reason: `Point at the page${target ? `: ${clip(target, 120)}` : ''}` };
+  if (name === 'browser_type' || name === 'fill' || name === 'browser_press' || name === 'press') return { kind: 'ask', reason: `Type into the page${target ? `: ${clip(target, 120)}` : ''}` };
+  if (name === 'browser_scroll' || name === 'scroll') return { kind: 'ask', reason: 'Scroll the web page' };
+  if (name === 'browser_set_viewport') return { kind: 'ask', reason: `Resize the visual browser viewport${args.preset ? ` (${clip(args.preset, 40)})` : ''}` };
+  if (name === 'browser_update_html') return { kind: 'ask', reason: `Update live HTML preview${args.filePath ? ` (${clip(args.filePath, 120)})` : ''}` };
+  if (name === 'browser_close' || name === 'close') return { kind: 'ask', reason: 'Close the visual browser session' };
+  return { kind: 'ask', reason: `Use the visual browser (${name.replace(/^browser_/, '').replace(/_/g, ' ')})` };
 }
 
 /**

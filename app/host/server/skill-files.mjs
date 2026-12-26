@@ -250,3 +250,57 @@ export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REM
 function moveAside(root, name) {
   archiveSkillFolder(join(root, name), join(dirname(root), SKILLS_REMOVED));
 }
+
+/** Safe single directory name for a workspace ID under `skills-workspaces/`. */
+export function safeWorkspaceDirName(workspaceId) {
+  const raw = String(workspaceId ?? '').trim();
+  const clean = raw.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+|\.+$/g, '').slice(0, 64);
+  if (clean && clean === raw) return clean;
+  const hash = createHash('sha256').update(raw || 'root').digest('hex').slice(0, 12);
+  return `${clean || 'ws'}-${hash}`;
+}
+
+/**
+ * Concurrency-safe skill materialization:
+ * - `globalDir` (`skills-live/`) holds ONLY global skills (`!s.onlyIn`), so concurrent chats in
+ *   different workspaces never overwrite each other's active skills on disk.
+ * - `workspacesDir` (`skills-workspaces/<wsId>/`) holds each workspace's scoped (`onlyIn`) skills
+ *   in its own isolated directory.
+ */
+export function syncScopedSkills({ globalDir, workspacesDir, skills, folders = {} }) {
+  const list = Array.isArray(skills) ? skills : [];
+  const globalSkills = list.filter(s => !s?.onlyIn);
+  const globalNames = materializeSkills(globalDir, globalSkills, folders);
+
+  const byWorkspace = new Map();
+  for (const s of list) {
+    if (!s?.onlyIn) continue;
+    const key = String(s.onlyIn);
+    if (!byWorkspace.has(key)) byWorkspace.set(key, []);
+    byWorkspace.get(key).push(s);
+  }
+
+  const workspaces = {};
+  if (workspacesDir) {
+    mkdirSync(workspacesDir, { recursive: true });
+    const activeDirs = new Set();
+    for (const [wsId, wsSkills] of byWorkspace.entries()) {
+      const dirName = safeWorkspaceDirName(wsId);
+      activeDirs.add(dirName);
+      workspaces[wsId] = {
+        dir: join(workspacesDir, dirName),
+        skills: materializeSkills(join(workspacesDir, dirName), wsSkills, folders),
+      };
+    }
+    // Remove stale workspace skill directories that Strata created when all scoped skills left that workspace.
+    for (const entry of readdirSync(workspacesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || activeDirs.has(entry.name)) continue;
+      const full = join(workspacesDir, entry.name);
+      if (existsSync(join(full, OWNED))) {
+        try { rmSync(full, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+    }
+  }
+
+  return { global: globalNames, workspaces };
+}

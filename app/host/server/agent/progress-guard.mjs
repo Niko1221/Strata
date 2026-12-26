@@ -101,6 +101,12 @@ export class ProgressGuard {
     this.progress();
   }
 
+  resetThinking() {
+    this.attempt = null;
+    this.thinking = '';
+    this.sinceThinkingCheck = 0;
+  }
+
   observeStream(frame) {
     if (frame.type !== 'chunk' || frame.chunk?.type !== 'reasoning-delta' || !frame.chunk.text) return null;
     if (frame.attemptId !== this.attempt) {
