@@ -38,9 +38,7 @@ uint64_t ncsy_random_seed() {
 
 struct Ckpt {
     std::vector<int> toks;      // tokens covered by the state (size == past)
-    std::vector<float> blob;    // per GDP layer: ssm state, conv tails (legacy GDP path)
-    std::vector<uint8_t> gdn_blob;          // Wave-3 xe2_gdn opaque state bytes across all GDP layers
-    std::vector<Xe2GdnCursor> gdn_cur;      // Wave-3 xe2_gdn cursors
+    std::vector<float> blob;    // per GDP layer: ssm state, conv tails
     bool has_mtp = false;       // true when MTP h_prev + 8K INT8 KV ring snapshot is valid at toks.size()
     int mtp_mpos = 0, mtp_mpos_lo = 0;
     std::vector<float> mtp_h_prev;
@@ -52,22 +50,12 @@ struct Ckpt {
 constexpr size_t kSsm = 24 * 64 * 128, kPrev = 3 * 16896;
 
 void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
-    if (e.xe2.gdn_on) {
-        const size_t n = e.xe2.d_gdn_state.size();
-        const size_t sb = e.xe2.gdn_state_nbytes;
-        c.gdn_blob.resize(n * sb);
-        c.gdn_cur = e.xe2.gdn_cur;
-        for (size_t i = 0; i < n; ++i) {
-            e.q.memcpy(c.gdn_blob.data() + i * sb, e.xe2.d_gdn_state[i], sb);
-        }
-    } else {
-        const size_t n = e.gdp_S.size();
-        c.blob.resize(n * (kSsm + kPrev));
-        for (size_t i = 0; i < n; ++i) {
-            float* b = c.blob.data() + i * (kSsm + kPrev);
-            e.q.memcpy(b, e.gdp_S[i], kSsm * 4);
-            e.q.memcpy(b + kSsm, e.gdp_prev[i], kPrev * 4);
-        }
+    const size_t n = e.gdp_S.size();
+    c.blob.resize(n * (kSsm + kPrev));
+    for (size_t i = 0; i < n; ++i) {
+        float* b = c.blob.data() + i * (kSsm + kPrev);
+        e.q.memcpy(b, e.gdp_S[i], kSsm * 4);
+        e.q.memcpy(b + kSsm, e.gdp_prev[i], kPrev * 4);
     }
     c.has_mtp = save_mtp && e.mtp.loaded;
     if (c.has_mtp) {
@@ -89,20 +77,11 @@ void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
 }
 
 void ckpt_restore(Engine& e, const Ckpt& c) {
-    if (e.xe2.gdn_on) {
-        const size_t n = e.xe2.d_gdn_state.size();
-        const size_t sb = e.xe2.gdn_state_nbytes;
-        e.xe2.gdn_cur = c.gdn_cur;
-        for (size_t i = 0; i < n; ++i) {
-            e.q.memcpy(e.xe2.d_gdn_state[i], c.gdn_blob.data() + i * sb, sb);
-        }
-    } else {
-        const size_t n = e.gdp_S.size();
-        for (size_t i = 0; i < n; ++i) {
-            const float* b = c.blob.data() + i * (kSsm + kPrev);
-            e.q.memcpy(e.gdp_S[i], b, kSsm * 4);
-            e.q.memcpy(e.gdp_prev[i], b + kSsm, kPrev * 4);
-        }
+    const size_t n = e.gdp_S.size();
+    for (size_t i = 0; i < n; ++i) {
+        const float* b = c.blob.data() + i * (kSsm + kPrev);
+        e.q.memcpy(e.gdp_S[i], b, kSsm * 4);
+        e.q.memcpy(e.gdp_prev[i], b + kSsm, kPrev * 4);
     }
     if (c.has_mtp && e.mtp.loaded) {
         const size_t W = static_cast<size_t>(e.mtp.W_mtp);

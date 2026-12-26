@@ -6,7 +6,6 @@
 // =============================================================================
 #include "ncsy_xe2.hpp"
 
-#include "xe2/xe2_gdn_api.hpp"
 #include "xe2/xe2_gemm2_api.hpp"
 #include "xe2/xe2_iqx_api.hpp"
 #include "xe2/xe2_norm3_api.hpp"
@@ -160,8 +159,6 @@ namespace ncsy {
 
 namespace x2 = strata::xe2;
 
-static constexpr x2::GdnShape kNcsyGdnShape = x2::gdn_fused(24, 24, 64, 3);  // C=16896, Hk=24, Hv=24, Dv=64, nh=3
-
 static int xe2_idx(int xe2_code) {
     return xe2_code - C_XE2_IQ2_XXS;  // 0..4
 }
@@ -204,9 +201,9 @@ void Xe2State::init(sycl::queue& q, int max_chunk, bool is_gguf) {
     initialized = true;
     xe_cores = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>() / 8);
 
-    // Strictly A/B-gated until real devcloud2 B70 silicon ledger + A/B sign-off!
+    // Strictly opt-in (real B70 A/B: Wave-2 TrunkGraphs + R4_SOA16 leads decode 82.50 tok/s;
+    // NCSY_XE2_IQX=1 saves 256 MiB trunk VRAM & gives +1.2% 2K prefill; NCSY_XE2_ROUTER=1 is 100% bit-exact).
     iqx_on    = is_gguf && env_on("NCSY_XE2_IQX", false);
-    gdn_on    = env_on("NCSY_XE2_GDN", false);
     router_on = env_on("NCSY_XE2_ROUTER", false);
     norm3_on  = iqx_on && env_on("NCSY_XE2_NORM3", false);
 
@@ -233,9 +230,9 @@ void Xe2State::init(sycl::queue& q, int max_chunk, bool is_gguf) {
 
     q.wait();
 
-    if (iqx_on || gdn_on || router_on || norm3_on) {
-        std::fprintf(stderr, "[ncsy-xe2] Wave-3 Xe2 (%d Xe-cores): iqx=%d gdn=%d router=%d norm3=%d (graph=sycl_command_graph)\n",
-                     xe_cores, (int) iqx_on, (int) gdn_on, (int) router_on, (int) norm3_on);
+    if (iqx_on || router_on || norm3_on) {
+        std::fprintf(stderr, "[ncsy-xe2] Wave-3 Xe2 (%d Xe-cores): iqx=%d router=%d norm3=%d (graph=sycl_command_graph)\n",
+                     xe_cores, (int) iqx_on, (int) router_on, (int) norm3_on);
     }
 }
 
@@ -243,14 +240,6 @@ void Xe2State::free_all(sycl::queue& q) {
     for (int i = 0; i < 5; ++i) { if (d_tbl[i]) { sycl::free(d_tbl[i], q); d_tbl[i] = nullptr; } }
     if (d_act_q8k) { sycl::free(d_act_q8k, q); d_act_q8k = nullptr; act_q8k_bytes = 0; }
     if (d_router_state) { sycl::free(d_router_state, q); d_router_state = nullptr; }
-    if (d_gdn_work) { sycl::free(d_gdn_work, q); d_gdn_work = nullptr; }
-    for (auto*& p : d_gdn_state) { if (p) { sycl::free(p, q); p = nullptr; } }
-    for (auto*& p : d_gdn_taps)  { if (p) { sycl::free(p, q); p = nullptr; } }
-    for (auto*& p : d_gdn_gain)  { if (p) { sycl::free(p, q); p = nullptr; } }
-    d_gdn_state.clear();
-    d_gdn_taps.clear();
-    d_gdn_gain.clear();
-    gdn_cur.clear();
 }
 
 size_t Xe2State::iq_packed_bytes(int xe2_code, int N, int K) {
@@ -361,115 +350,6 @@ bool Xe2State::iq_gemm_prequant(sycl::queue& q, int xe2_code, const uint8_t* w_t
 bool Xe2State::iq_gemm(sycl::queue& q, int xe2_code, const uint8_t* w_tiles, const float* X, float* y, int M, int N, int K) {
     quantize_q8k(q, X, M, K);
     return iq_gemm_prequant(q, xe2_code, w_tiles, y, M, N, K);
-}
-
-// -----------------------------------------------------------------------------
-// Wave-3 Gated DeltaProduct (32 GDP layers, gdn_fused(24, 24, 64, 3))
-// -----------------------------------------------------------------------------
-void Xe2State::init_gdn(sycl::queue& q, int n_gdp, int max_chunk) {
-    if (!gdn_on || n_gdp <= 0) return;
-    gdn_state_nbytes = x2::gdn_state_bytes(kNcsyGdnShape);
-    const int pass_toks = std::max(32, std::min(max_chunk, 512));
-    gdn_work_nbytes = x2::gdn_work_bytes(kNcsyGdnShape, pass_toks);
-    d_gdn_work = sycl::aligned_alloc_device<uint8_t>(64, gdn_work_nbytes, q);
-    if (!d_gdn_work) throw std::bad_alloc();
-    d_gdn_state.resize((size_t) n_gdp, nullptr);
-    d_gdn_taps.resize((size_t) n_gdp, nullptr);
-    d_gdn_gain.resize((size_t) n_gdp, nullptr);
-    gdn_cur.assign((size_t) n_gdp, Xe2GdnCursor{0, 0});
-    for (int i = 0; i < n_gdp; ++i) {
-        d_gdn_state[i] = sycl::aligned_alloc_device<uint8_t>(64, gdn_state_nbytes, q);
-        d_gdn_taps[i]  = sycl::aligned_alloc_device<float>(64, 4u * 16896u, q);
-        d_gdn_gain[i]  = sycl::aligned_alloc_device<float>(64, 24u, q);
-        if (!d_gdn_state[i] || !d_gdn_taps[i] || !d_gdn_gain[i]) throw std::bad_alloc();
-    }
-    gdn_reset_all(q);
-    q.wait();
-    std::fprintf(stderr, "[ncsy-xe2] GDN Wave-3 allocated: %d layers x %.2f MiB state + %.2f MiB shared work\n",
-                 n_gdp, gdn_state_nbytes / 1048576.0, gdn_work_nbytes / 1048576.0);
-}
-
-void Xe2State::upload_gdn_layer(sycl::queue& q, int gi, const uint8_t* w_conv_host, bool conv_is_f32, const float* a_log_host) {
-    if (!gdn_on || gi < 0 || gi >= (int) d_gdn_taps.size()) return;
-    constexpr int C = 16896;
-    std::vector<float> conv_f32((size_t) C * 4);
-    if (conv_is_f32) {
-        std::memcpy(conv_f32.data(), w_conv_host, (size_t) C * 4 * sizeof(float));
-    } else {
-        const uint16_t* bf = reinterpret_cast<const uint16_t*>(w_conv_host);
-        for (size_t i = 0; i < (size_t) C * 4; ++i) {
-            const uint32_t u = (uint32_t) bf[i] << 16;
-            float f;
-            std::memcpy(&f, &u, 4);
-            conv_f32[i] = f;
-        }
-    }
-    const std::vector<float> taps = x2::gdn_taps(conv_f32.data(), C);
-    q.memcpy(d_gdn_taps[gi], taps.data(), taps.size() * sizeof(float));
-
-    float gain[24];
-    for (int h = 0; h < 24; ++h) gain[h] = std::exp(a_log_host[h]);
-    q.memcpy(d_gdn_gain[gi], gain, sizeof(gain));
-    q.wait();
-}
-
-void Xe2State::gdn_reset_all(sycl::queue& q) {
-    if (!gdn_on) return;
-    for (size_t i = 0; i < d_gdn_state.size(); ++i) {
-        x2::GdnCursor c{};
-        x2::gdn_reset(q, kNcsyGdnShape, d_gdn_state[i], c);
-        gdn_cur[i] = {c.pos, c.base};
-    }
-}
-
-void Xe2State::gdn_run(sycl::queue& q, int gi, const float* proj, const float* dt_bias_dev, float* gout, int Tn) {
-    x2::GdnArgs g{};
-    g.s = kNcsyGdnShape;
-    g.M = Tn;
-    g.x = proj;
-    g.x_tok = 18528;
-    g.w = d_gdn_taps[gi];
-    g.silu = true;
-    g.unit = true;
-    g.eps_unit = 1e-6f;
-    g.q_scale = 0.08838834764831845f;  // 1 / sqrt(128)
-    g.k_scale = 1.0f;
-    g.a = proj + 18432;
-    g.a_tok = 18528;
-    g.a_head = 1;
-    g.gain = d_gdn_gain[gi];
-    g.bias = dt_bias_dev;
-    g.b = proj + 18456;
-    g.b_tok = 18528;
-    g.b_head = 3;
-    g.b_sub = 1;
-    g.beta_scale = 1.0f;
-    // CRITICAL NemoChonk math invariant: NemoChonk gates BEFORE RMSNorm (gdp_post: RMSNorm(out * silu(z), 1e-5f) * o_norm),
-    // whereas xe2_gdn gates AFTER RMSNorm. Keeping z=nullptr & weight=nullptr outputs exact raw S'q to gout for gdp_post!
-    g.z = nullptr;
-    g.weight = nullptr;
-    g.out = gout;
-    g.state = d_gdn_state[gi];
-    g.work = d_gdn_work;
-    g.work_bytes = gdn_work_nbytes;
-
-    x2::GdnCursor cur{gdn_cur[gi].pos, gdn_cur[gi].base};
-    if (Tn > 16) {
-        x2::gdn_prefill(q, g, cur);
-    } else {
-        // Staggered write-back cadence (6 + gi % 5) spreads S stores across steps while supporting up to 15-token rewind!
-        x2::gdn_step(q, g, cur, {}, 6 + (gi % 5));
-    }
-    gdn_cur[gi] = {cur.pos, cur.base};
-}
-
-void Xe2State::gdn_rewind_all(int drop_n) {
-    if (!gdn_on || drop_n <= 0) return;
-    for (size_t i = 0; i < gdn_cur.size(); ++i) {
-        x2::GdnCursor cur{gdn_cur[i].pos, gdn_cur[i].base};
-        x2::gdn_rewind(cur, drop_n);
-        gdn_cur[i] = {cur.pos, cur.base};
-    }
 }
 
 }  // namespace ncsy
