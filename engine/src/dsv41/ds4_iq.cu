@@ -1456,8 +1456,96 @@ void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
     else if (ne <= 8) launch_gu<T, 8>(a, groups, s);
     else launch_gu<T, 16>(a, groups, s);
 }
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+// IQ1_S blocks can start at a two-byte boundary. Fetch four indices with
+// ld2, then evaluate iq1_codes for all four bytes in a word. A nibble n
+// becomes 8*n - 7 (or -9). Adding 128 before the subtraction and flipping
+// the sign bit avoids borrowing across bytes: 0 <= 8*n + bias <= 241.
+__device__ __forceinline__ void short_iq1(const uint8_t* b, int ib, const uint32_t* tab, Sub& s) {
+    const uint32_t qs = ld2(b + 2 + 4 * ib);
+    const uint32_t qh = ((const uint16_t*) (b + 34))[ib];
+    const uint32_t bias = (qh & 0x8000u) ? 0x77777777u : 0x79797979u;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t index = ((qs >> (8 * l)) & 255u) | (((qh >> (3 * l)) & 7u) << 8);
+        const uint32_t g = tab[index];
+        s.q[2 * l] = (int) ((((g << 3) & 0x78787878u) + bias) ^ 0x80808080u);
+        s.q[2 * l + 1] = (int) ((((g >> 1) & 0x78787878u) + bias) ^ 0x80808080u);
+    }
+    s.s0 = s.s1 = 2 * (int) ((qh >> 12) & 7u) + 1;
+    s.d = h2f(b) * 0.125f;
+}
+
+// Keep down_kernel's two rows per warp and FMA order. In a short window most
+// experts have only one or two entries. Read those indices directly instead
+// of staging each group in shared memory with two block barriers per pass.
+template <int T>
+__global__ void __launch_bounds__(kThreads) short_down_kernel(const Args a, int groups) {
+    static_assert(T == kIQ1_S || T == kQ1_0);
+    constexpr int width = 5120, tiles = width / (kWarps * 2);
+    const int items = min(groups, *a.n_groups) * tiles;
+    if (blockIdx.x >= items) return;
+    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    load_tab_fast<T>(tab);
+    __syncthreads();
+
+    const int lane = threadIdx.x & 15;
+    const int nsb = a.n_ff / 32;
+    for (int item = blockIdx.x; item < items; item += gridDim.x) {
+        const int grp = item / tiles;
+        const int row = (item % tiles) * (kWarps * 2) + threadIdx.x / 16;
+        const uint8_t* blob = (const uint8_t*) a.grp_ptr[grp];
+        const uint8_t* d = blob + a.tr[2] + (size_t) row * row_bytes_t<T>(a.n_ff);
+        auto pass = [&](int first, auto count) {
+            constexpr int N = decltype(count)::value;
+            int entry[N];
+            float sum[N] = {};
+#pragma unroll
+            for (int i = 0; i < N; ++i) entry[i] = a.grp_ent[first + i];
+            for (int kb = lane; kb < nsb; kb += 16) {
+                Sub sd;
+                const uint8_t* block = d + (kb / kSB<T>) * Ty<T>::B;
+                if constexpr (T == kIQ1_S) short_iq1(block, kb % kSB<T>, tab, sd);
+                else decode_fast_b<T>(block, kb % kSB<T>, tab, sd);
+#pragma unroll
+                for (int i = 0; i < N; ++i) {
+                    const size_t k = (size_t) entry[i] * nsb + kb;
+                    const int4* hp = (const int4*) (a.hq + k * 32);
+                    sum[i] = fmaf(a.hd[k], sub_dot<T>(sd, hp[0], hp[1]), sum[i]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                const float v = lanes_sum<2>(sum[i]);
+                if (lane == 0) a.part[(size_t) entry[i] * width + row] = v;
+            }
+        };
+        const int end = a.grp_start[grp + 1];
+        int first = a.grp_start[grp];
+        for (; first + 4 <= end; first += 4) pass(first, std::integral_constant<int, 4>{});
+        switch (end - first) {
+            case 1: pass(first, std::integral_constant<int, 1>{}); break;
+            case 2: pass(first, std::integral_constant<int, 2>{}); break;
+            case 3: pass(first, std::integral_constant<int, 3>{}); break;
+        }
+    }
+}
+#endif
+
 template <int T>
 void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if constexpr (T == kIQ1_S || T == kQ1_0) {
+        // The original four-entry pass was competitive on wider four-row windows (SM89).
+        const bool wide_four = ne == 4 && a.n_ff > 1536;
+        if (a.short_down && a.grp_ptr && ne >= 2 && ne <= 6 && !wide_four &&
+            a.n_embd == 5120 && a.n_ff > 0 && a.n_ff <= 2304 && groups > 0 && groups <= 48) {
+            const int grid = items_grid<T>(groups * (5120 / (2 * kWarps)), resident_ctas<short_down_kernel<T>>());
+            strata_ds4_launch(short_down_kernel<T>, grid, kThreads, 0, s, a, groups);
+            return;
+        }
+    }
+#endif
     if (ne <= 1) launch_dn<T, 1>(a, groups, s);
     else if (ne <= 4) launch_dn<T, 4>(a, groups, s);
     else if (ne <= 8) launch_dn<T, 8>(a, groups, s);

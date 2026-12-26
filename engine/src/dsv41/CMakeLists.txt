@@ -404,6 +404,21 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     add_test(NAME ${_dsv41_q10_gpu_test_name} COMMAND ${_dsv41_q10_gpu_test_name})
     set_tests_properties(${_dsv41_q10_gpu_test_name} PROPERTIES SKIP_RETURN_CODE 77)
   endif()
+
+  if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP AND EXISTS "${_dsv41_tests_dir}/ds4_short_down_cuda_test.cu")
+    if(_dsv41_standalone)
+      enable_testing()
+    endif()
+    add_executable(ds4_short_down_cuda_test
+      "${_dsv41_tests_dir}/ds4_short_down_cuda_test.cu"
+      "${CMAKE_CURRENT_SOURCE_DIR}/ds4_iq.cu"
+    )
+    target_compile_options(ds4_short_down_cuda_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    target_link_libraries(ds4_short_down_cuda_test PRIVATE strata_dsv41_kernels ${_dsv41_gpu_blas} Threads::Threads)
+    set_target_properties(ds4_short_down_cuda_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_test(NAME ds4_short_down_cuda_test COMMAND ds4_short_down_cuda_test)
+    set_tests_properties(ds4_short_down_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 # Host multi-vendor architecture & policy unit test (zero GPU required).

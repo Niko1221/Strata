@@ -1587,6 +1587,13 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     iq::Args ia;
     if (!mx) {   // low-bit experts: ds4_iq's kernels on the same groups and scratch
         if (!iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_experts")) return false;
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        static const bool short_down = [] {
+            const char* v = std::getenv("STRATA_DS4_SHORT_DOWN");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        ia.short_down = short_down;
+#endif
         ia.grp_ptr = a.grp_ptr;
         ia.grp_start = a.grp_start;
         ia.grp_ent = a.grp_ent;
