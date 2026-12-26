@@ -17,6 +17,7 @@
 #include "resource_path.h"
 #include "ref_quant.h"
 #include "arena_budget.h"
+#include "arena_balancer.h"
 #include "prompt_v6_types.h"
 #include "ple_conv_kw.h"
 #include "stream.h"
@@ -72,6 +73,8 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <fcntl.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
+#include <dispatch/dispatch.h>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -767,13 +770,43 @@ private:
     const mtl::Buffer* mtp_src_ = nullptr;   // the rows the draft layer's prompt K/V read (a prompt chunk's; else R_)
     double pg_ms_ = 0;
     int64_t pg_tok_ = 0;
+    // ---- Dynamic expert-arena memory balancer (arena_balancer.h)
+    mutable std::recursive_mutex arena_mu_;
+    std::unique_ptr<ArenaBalancer> balancer_;
+    std::thread bal_thread_;
+    std::mutex bal_mu_;
+    std::condition_variable bal_cv_;
+    std::atomic<bool> bal_stop_{false};
+    std::atomic<bool> bal_pending_set_{false};
+    std::atomic<uint64_t> bal_pending_bytes_{0};
+    std::atomic<int> bal_pressure_event_{1};
+    std::atomic<const char*> bal_pending_reason_{"deferred"};
+    MemoryPressureWatcher bal_pressure_watcher_;
+    uint64_t bal_phys_bytes_ = 0;
+    uint64_t bal_shrinks_ = 0, bal_grows_ = 0;
+    void start_balancer();
+    void stop_balancer();
+    void execute_balance(uint64_t target_bytes, const char* reason, const BalanceSample* sample);
+    void apply_pending_balance();
+    void balancer_loop();
 public:
     bool prompt_gemm_on(int64_t n) const;
     bool prompt_gemm_init(std::string& err);
     bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
     int prompt_chunk_rows() const;
-    void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
-    bool stream_release() { return st_ ? st_->release() : resident_release(); }
+    void prompt_region(bool hold) {
+        std::lock_guard<std::recursive_mutex> arena_lk(arena_mu_);
+        if (stream_ && st_ && st_->ready()) {
+            if (hold) apply_pending_balance();
+            st_->hold_region(hold);
+            if (!hold) apply_pending_balance();
+        }
+    }
+    void stop_arena_balancer() { stop_balancer(); }
+    bool stream_release() {
+        std::lock_guard<std::recursive_mutex> arena_lk(arena_mu_);
+        return st_ ? st_->release() : resident_release();
+    }
     bool stream_refill();
     ExpertStream* arena() { return stream_ && st_ && st_->ready() ? st_.get() : nullptr; }
     // A resident model is the GGUF's own file pages (wrapped without a copy), so giving them back writes nothing.
@@ -2824,6 +2857,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         if (g_token_hook) g_token_hook(grew);
     }
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
+    std::lock_guard<std::recursive_mutex> arena_lk(arena_mu_);
+    apply_pending_balance();
     if (pos0 < 0 || pos0 >= max_cells_ - Tn - 1) { err = "metal window: the window runs past the context"; return false; }
     loop_flags(tokens, Tn, pos0);   // (the dual-coda loop: the rows' after-</think> flags; nothing otherwise)
     const double t0 = now_ms();
@@ -3044,6 +3079,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
 
 bool Window::run_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err, bool head) {
     if (S < 1 || S > MAXT || S > max_t_) { err = "metal window: batch window size out of range"; return false; }
+    std::lock_guard<std::recursive_mutex> arena_lk(arena_mu_);
+    apply_pending_balance();
     if (mrope_on() && mropeBig_.bytes == 0) { err = "metal window: batch rows without the slots' M-RoPE tables"; return false; }
     if (active_ != 0) activate(0);
     uint32_t* ri = rinfo_.as<uint32_t>() + 8;
@@ -3287,6 +3324,7 @@ ProcMem proc_mem() {
 }
 void stream_atexit() {
     if (g_stream_window) {
+        g_stream_window->stop_arena_balancer();
         g_stream_window->stream_save_profile();
         g_stream_window->stream_report(stderr);
     }
@@ -3398,12 +3436,32 @@ bool Window::stream_arena(std::string& err) {
     }
     const char* epg = std::getenv("STRATA_METAL_PROMPT_GEMM");
     const bool pg_on = !(epg && std::string(epg) == "0");
+    bal_phys_bytes_ = phys;
+    uint64_t init_live_cap = 0;
+    const bool bal_on = !am.elastic && std::getenv("STRATA_METAL_ARENA_BALANCE") && std::atoi(std::getenv("STRATA_METAL_ARENA_BALANCE")) != 0;
+    if (bal_on) {
+        double target_free = default_balance_free_bytes((double) phys);
+        if (const char* e = std::getenv("STRATA_METAL_BALANCE_FREE_GB"); e && *e) target_free = std::max(1.0 * gb, std::atof(e) * gb);
+        double comp_soft = 0.24;
+        if (const char* e = std::getenv("STRATA_METAL_BALANCE_COMP_RATIO"); e && *e) comp_soft = std::clamp(std::atof(e), 0.05, 0.80);
+        vm_statistics64_data_t vs{};
+        mach_msg_type_number_t vcnt = HOST_VM_INFO64_COUNT;
+        double comp_b = 0.0;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &vcnt) == KERN_SUCCESS) {
+            comp_b = (double) vs.compressor_page_count * (double) vm_page_size;
+        }
+        const double eff_avail = avail_now() - std::max(0.0, comp_b - comp_soft * (double) phys);
+        if (eff_avail < target_free + budget) {
+            init_live_cap = (uint64_t) std::max(1.0 * gb, eff_avail - target_free);
+        }
+    }
     bool minimal = false;   // the arena's least layout (the min slots) is not shrunk further: it goes ahead, filled in steps
     for (int tries = 0;; ++tries) {
         const double planned = budget;
         std::function<uint64_t()> recheck = [&]() -> uint64_t { return (uint64_t) arena_shrink(am, planned, avail_now()); };
-        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? 576 : 64, err, minimal ? std::function<uint64_t()>() : recheck,
-                            [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0); }))
+        if (st_->make_arena(*cx_, (uint64_t) budget, prof, pg_on ? (nexp_ + 64) : 64, err, minimal ? std::function<uint64_t()>() : recheck,
+                            [&](uint64_t step) { return arena_grow(am, avail_now(), (double) step, addback ? (double) st_->arena_unfilled() : 0.0); },
+                            init_live_cap))
             break;
         if (st_->shrink_to() == 0 || tries == 4) return false;
         if ((double) st_->shrink_to() + 64.0 * (1 << 20) >= budget) minimal = true;   // no smaller layout than this one
@@ -3420,12 +3478,14 @@ bool Window::stream_arena(std::string& err) {
                      footprint_plan(am, (double) st_->arena_used_bytes()).total / gb, cap / gb,
                      pm1.footprint > cap ? " - OVER THE CAP" : "");
     }
+    if (bal_on) start_balancer();
     g_stream_window = this;
     std::atexit(stream_atexit);
     return true;
 }
 
 bool Window::stream_refill() {
+    std::lock_guard<std::recursive_mutex> arena_lk(arena_mu_);
     if (!st_) return resident_refill();
     if (!arena_mem_valid_) return st_->refill();
     const ArenaMem am = arena_mem_;
@@ -3681,9 +3741,156 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
 }
 
 Window::~Window() {
+    stop_balancer();
     df2_free();
     if (logpos_) std::fclose(logpos_);
     print_prof();
+}
+
+void Window::start_balancer() {
+    if (!st_ || !st_->ready() || !st_->balance_enabled() || bal_thread_.joinable()) return;
+    const double gb = 1e9;
+    BalanceConfig cfg;
+    cfg.enabled = true;
+    cfg.max_arena = (double) st_->arena_max_bytes();
+    cfg.min_arena = (double) st_->arena_floor_bytes();
+    cfg.target_free = default_balance_free_bytes((double) bal_phys_bytes_);
+    if (const char* e = std::getenv("STRATA_METAL_BALANCE_FREE_GB"); e && *e)
+        cfg.target_free = std::max(1.0 * gb, std::atof(e) * gb);
+    if (const char* e = std::getenv("STRATA_METAL_BALANCE_MIN_GB"); e && *e)
+        cfg.min_arena = std::clamp(std::atof(e) * gb, (double) st_->arena_floor_bytes(), cfg.max_arena);
+    if (const char* e = std::getenv("STRATA_METAL_BALANCE_POLL_S"); e && *e)
+        cfg.poll_s = std::clamp(std::atof(e), 0.25, 30.0);
+    if (const char* e = std::getenv("STRATA_METAL_BALANCE_HOLD_S"); e && *e)
+        cfg.grow_hold_s = std::clamp(std::atof(e), 1.0, 300.0);
+    if (const char* e = std::getenv("STRATA_METAL_BALANCE_COOLDOWN_S"); e && *e)
+        cfg.grow_cooldown_s = std::clamp(std::atof(e), 1.0, 300.0);
+    if (const char* e = std::getenv("STRATA_METAL_BALANCE_COMP_RATIO"); e && *e)
+        cfg.comp_soft_ratio = std::clamp(std::atof(e), 0.05, 0.80);
+    if (cfg.max_arena <= cfg.min_arena + 64e6) {
+        std::fprintf(stderr, "strata metal balance: arena max %.2f GB is already at floor %.2f GB; dynamic scaling inactive\n",
+                     cfg.max_arena / gb, cfg.min_arena / gb);
+        return;
+    }
+    balancer_ = std::make_unique<ArenaBalancer>(cfg);
+    bal_stop_.store(false);
+    bal_pending_set_.store(false);
+    bal_pressure_event_.store(1);
+
+    bal_pressure_watcher_.start([this](unsigned long ev) {
+        const int lvl = (ev & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 4
+                      : ((ev & DISPATCH_MEMORYPRESSURE_WARN) ? 2 : 1);
+        {
+            std::lock_guard<std::mutex> lk(bal_mu_);
+            int cur = bal_pressure_event_.load(std::memory_order_relaxed);
+            while (lvl > cur && !bal_pressure_event_.compare_exchange_weak(cur, lvl)) {}
+        }
+        bal_cv_.notify_one();
+    });
+
+    std::fprintf(stderr, "strata metal balance: enabled (arena %.2f..%.2f GB, now %.2f GB, target free %.1f GB, "
+                         "comp_soft %.0f%%, poll %.1f s, grow_hold %.0f s)\n",
+                 cfg.min_arena / gb, cfg.max_arena / gb, st_->arena_used_bytes() / gb,
+                 cfg.target_free / gb, cfg.comp_soft_ratio * 100.0, cfg.poll_s, cfg.grow_hold_s);
+    bal_thread_ = std::thread([this] { balancer_loop(); });
+}
+
+void Window::stop_balancer() {
+    // Drain all in-flight GCD pressure callbacks synchronously before waking/joining bal_thread_
+    // or allowing Window's mutex/cv/atomics to be destroyed.
+    bal_pressure_watcher_.stop();
+    {
+        std::lock_guard<std::mutex> lk(bal_mu_);
+        bal_stop_.store(true, std::memory_order_release);
+    }
+    bal_cv_.notify_all();
+    if (bal_thread_.joinable()) bal_thread_.join();
+}
+
+void Window::execute_balance(uint64_t target_bytes, const char* reason, const BalanceSample* sample) {
+    if (!st_ || !st_->ready() || st_->region_held()) return;
+    ExpertStream::ResizeStats rs{};
+    if (!st_->resize_arena(*cx_, target_bytes, &rs)) return;
+    const bool shrunk = rs.new_bytes < rs.old_bytes;
+    if (shrunk) ++bal_shrinks_;
+    else ++bal_grows_;
+    const double gb = 1e9;
+    const double pct = st_->arena_max_bytes() > 0 ? 100.0 * (double) rs.new_bytes / (double) st_->arena_max_bytes() : 100.0;
+    const ProcMem pm = proc_mem();
+    if (sample) {
+        std::fprintf(stderr, "strata metal balance: %s arena %.2f -> %.2f GB (%.0f%% of max, %+d slots, %d hot migrated, "
+                             "wrapped %.2f -> %.2f GB in %.1f ms; proc=%.2f GB, avail=%.1f GB, comp=%.1f GB, pressure=%d, reason=%s)\n",
+                     shrunk ? "shrink" : "grow", rs.old_bytes / gb, rs.new_bytes / gb, pct, rs.slots_delta, rs.migrated,
+                     rs.old_wrapped / gb, rs.new_wrapped / gb, rs.elapsed_ms, pm.footprint / gb,
+                     sample->avail_bytes / gb, sample->compressor_bytes / gb, sample->pressure_level,
+                     reason ? reason : "auto");
+    } else {
+        std::fprintf(stderr, "strata metal balance: %s arena %.2f -> %.2f GB (%.0f%% of max, %+d slots, %d hot migrated, "
+                             "wrapped %.2f -> %.2f GB in %.1f ms; proc=%.2f GB, reason=%s)\n",
+                     shrunk ? "shrink" : "grow", rs.old_bytes / gb, rs.new_bytes / gb, pct, rs.slots_delta, rs.migrated,
+                     rs.old_wrapped / gb, rs.new_wrapped / gb, rs.elapsed_ms, pm.footprint / gb,
+                     reason ? reason : "deferred");
+    }
+    std::fflush(stderr);
+}
+
+void Window::apply_pending_balance() {
+    if (!bal_pending_set_.load(std::memory_order_acquire)) return;
+    if (!st_ || !st_->ready() || st_->region_held()) return;
+    if (!bal_pending_set_.exchange(false, std::memory_order_acq_rel)) return;
+    const uint64_t target = bal_pending_bytes_.load(std::memory_order_relaxed);
+    const char* reason = bal_pending_reason_.load(std::memory_order_relaxed);
+    execute_balance(target, reason, nullptr);
+}
+
+void Window::balancer_loop() {
+    const double poll_s = balancer_->config().poll_s;
+    const auto wait_dur = std::chrono::milliseconds((int64_t) std::max(250.0, poll_s * 1000.0));
+    while (!bal_stop_.load(std::memory_order_relaxed)) {
+        {
+            std::unique_lock<std::mutex> lk(bal_mu_);
+            bal_cv_.wait_for(lk, wait_dur, [this] {
+                return bal_stop_.load(std::memory_order_relaxed) ||
+                       bal_pressure_event_.load(std::memory_order_relaxed) > 1;
+            });
+        }
+        if (bal_stop_.load(std::memory_order_relaxed)) break;
+
+        BalanceSample s;
+        s.now_s = now_ms() * 1e-3;
+        s.phys_bytes = (double) bal_phys_bytes_;
+        vm_statistics64_data_t vs{};
+        mach_msg_type_number_t vcnt = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &vcnt) == KERN_SUCCESS) {
+            const double pg = (double) vm_page_size;
+            s.avail_bytes = arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg,
+                                        vs.speculative_count * pg, vs.external_page_count * pg);
+            s.compressor_bytes = (double) vs.compressor_page_count * pg;
+            s.swapouts_bytes = (uint64_t) vs.swapouts * (uint64_t) vm_page_size;
+        }
+        int lvl = 1;
+        size_t ll = sizeof lvl;
+        if (sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &ll, nullptr, 0) != 0 || lvl < 1) lvl = 1;
+        const int ev_lvl = bal_pressure_event_.exchange(1, std::memory_order_acq_rel);
+        s.pressure_level = std::max(lvl, ev_lvl);
+        s.proc_footprint = proc_mem().footprint;
+        s.current_arena = (double) st_->arena_used_bytes();
+
+        st_->set_refill_allowed(balancer_->allow_refill(s));
+        const BalanceDecision d = balancer_->evaluate(s);
+        if (d.action == BalanceAction::None) continue;
+
+        const uint64_t target = (uint64_t) std::max(0.0, d.target_bytes);
+        std::unique_lock<std::recursive_mutex> arena_lk(arena_mu_, std::try_to_lock);
+        if (arena_lk.owns_lock() && !st_->region_held()) {
+            bal_pending_set_.store(false, std::memory_order_relaxed);
+            execute_balance(target, d.reason, &s);
+        } else {
+            bal_pending_bytes_.store(target, std::memory_order_relaxed);
+            bal_pending_reason_.store(d.reason, std::memory_order_relaxed);
+            bal_pending_set_.store(true, std::memory_order_release);
+        }
+    }
 }
 
 // STRATA_METAL_PROFILE=1: the per-window time split.  Printed once: at the window's destruction, or at process exit
@@ -5455,6 +5662,7 @@ bool Window::prompt_gemm_init(std::string& err) {
 }
 
 bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err) {
+    std::lock_guard<std::recursive_mutex> arena_lk(arena_mu_);
     PromptGemm& p = *pg_;
     // p.meta's indirect grids are mm_scan's to write, one layer's worth per layer (it knows the tile count, and the
     // plan carries the grid x of that layer's tiles): the gate/up grid is not one number for the whole chunk, since

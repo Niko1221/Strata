@@ -68,9 +68,35 @@ public:
     // less than the arena laid out, nothing is allocated, shrink_to() says how much, and the caller tries again
     bool make_arena(mtl::Context& cx, uint64_t budget, const std::string& profile, int min_slots, std::string& err,
                     const std::function<uint64_t()>& recheck = {},
-                    const std::function<bool(uint64_t)>& grow = {});
+                    const std::function<bool(uint64_t)>& grow = {},
+                    uint64_t initial_live_cap = 0);
     uint64_t shrink_to() const { return shrink_to_; }
-    uint64_t arena_used_bytes() const { return arena_live_; }   // the arena's bytes in use (its retired slots left out)
+    uint64_t arena_used_bytes() const { return arena_live_; }   // the arena's bytes in use (its retired & parked slots left out)
+    uint64_t arena_max_bytes() const { return arena_max_bytes_; }
+    uint64_t arena_floor_bytes() const { return arena_floor_bytes_; }
+    uint64_t arena_wrapped_bytes() const {
+        uint64_t s = 0;
+        for (uint64_t b : chunk_live_) s += b;
+        return s;
+    }
+    bool region_held() const { return region_held_; }
+    bool balance_enabled() const { return balance_on_; }
+    void set_refill_allowed(bool on) {
+        const bool prev = refill_allowed_.exchange(on, std::memory_order_relaxed);
+        if (!prev && on) cv_.notify_one();
+    }
+    struct ResizeStats {
+        uint64_t old_bytes = 0;
+        uint64_t new_bytes = 0;
+        uint64_t old_wrapped = 0;
+        uint64_t new_wrapped = 0;
+        int slots_delta = 0;
+        int migrated = 0;
+        double elapsed_ms = 0.0;
+    };
+    // Dynamically shrink or grow the active expert arena to `target_bytes` (clamped to [arena_floor_bytes_, arena_max_bytes_]).
+    // Caller must guarantee no GPU command buffer referencing `chunks_` is in flight and `!region_held()`.
+    bool resize_arena(mtl::Context& cx, uint64_t target_bytes, ResizeStats* stats = nullptr);
     uint64_t arena_unfilled() const { return arena_bytes_ > fill_progress_ ? arena_bytes_ - fill_progress_ : 0; }
     bool ready() const { return !chunks_.empty(); }
     // the arena's buffers (at most 4, each within the device's maxBufferLength): chunk(i) for i >= count is chunk 0
@@ -365,6 +391,19 @@ private:
     std::string profile_save_path_;
     bool profile_save_replace_ = false;
     bool profile_saved_ = false;
+    // Dynamic memory-pressure arena balancer state (STRATA_METAL_ARENA_BALANCE=1)
+    std::vector<uint8_t> parked_;    // slots temporarily released by the dynamic balancer (never in an LRU while parked)
+    struct SlotPhys { int chunk = 0; uint64_t off = 0; uint64_t bytes = 0; int cls = 0; };
+    std::vector<SlotPhys> phys_;     // per-slot physical placement inside chunks_
+    std::vector<int> cls_min_;       // prefill-safe minimum slots per size class
+    std::vector<int> cls_cap_;       // maximum possible slots per size class (layers_in_class * ne_)
+    std::vector<uint64_t> chunk_cap_;   // original mmap capacity per chunk (never shrunk; virtual range stays reserved)
+    std::vector<uint64_t> chunk_live_;  // currently Metal-wrapped byte length per chunk
+    std::vector<uint8_t*> chunk_base_;  // original mmap base pointer per chunk
+    uint64_t arena_max_bytes_ = 0;
+    uint64_t arena_floor_bytes_ = 0;
+    bool balance_on_ = false;
+    std::atomic<bool> refill_allowed_{true};
 };
 
 }  // namespace strata::metal_engine
