@@ -393,7 +393,8 @@
       "backends": [
         "cuda",
         "hip",
-        "sycl"
+        "sycl",
+        "metal"
       ],
       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
       "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88",
@@ -521,7 +522,8 @@
       "backends": [
         "cuda",
         "hip",
-        "sycl"
+        "sycl",
+        "metal"
       ],
       "repo": "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF",
       "revision": "a2172b7ef252d1e0a0b533fe8dfb5d57c03cbc6f",
@@ -546,7 +548,8 @@
       "backends": [
         "cuda",
         "hip",
-        "sycl"
+        "sycl",
+        "metal"
       ],
       "repo": "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",
       "revision": "e7d39139c8de44ba535ae9b10c56bfa34870f160",
@@ -776,7 +779,8 @@
       "backends": [
         "cuda",
         "hip",
-        "sycl"
+        "sycl",
+        "metal"
       ],
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
       "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",

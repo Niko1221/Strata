@@ -1177,11 +1177,17 @@ def mtp_auto_note(vram_gib: float | None, card_name: str | None = None, build: s
 
 AUTO_HELP = f"Auto turns the draft layer on for graphics cards of {MTP_AUTO_MIN_VRAM_GIB:g} GB or more."
 
-#: the speculative depth K of the draft layer (`--spec K --spec-min-p 0.5`): 3 on EVERY card (Q4-SMALL, GGUF path, decode tok/s without MTP / Q8 sidecar K=3 / BF16 drafter K=3 / BF16 K=4: 5090 248/346/344/327,
-#: 5080 16G 134/185/182/186, 5070 Ti 16G 134/174/184/178, 3080 10G 100/116/127/118, 3060 12G 61/71/86/69, 5060 8G 62/69/76/73: K=4 is never clearly better and loses on the 5090, 3080, 3060 and 5060).  One
-#: default, no boundary; MTP_SPEC_BY_CARD overrides by card-name substring (lower case) once a card is measured to want another K.
+#: the speculative depth K of the draft layer (`--spec K --spec-min-p 0.5`): 3 by default, with data-backed per-card
+#: overrides in MTP_SPEC_BY_CARD (lower-case card-name substrings; v0.2.45 D2 recorded-replay sweep across RTX 5090,
+#: RTX PRO 6000 Blackwell, RTX 5080, RTX 5070 Ti, and RTX A4000 verified K=4 wins +2.3%..+9.8% geomean at 100% token parity).
 MTP_SPEC_DEFAULT = 3
-MTP_SPEC_BY_CARD: dict = {}
+MTP_SPEC_BY_CARD: dict = {
+    "rtx 5090": 4,
+    "rtx pro 6000": 4,
+    "rtx 5080": 4,
+    "rtx 5070 ti": 4,
+    "rtx a4000": 4,
+}
 MTP_SPEC_MIN_P = 0.5
 
 
