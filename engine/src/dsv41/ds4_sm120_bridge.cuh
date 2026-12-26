@@ -26,7 +26,7 @@
 
 namespace strata::ds4::sm120 {
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && defined(DS4_ENABLE_SM120_OPS)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL) && !defined(STRATA_USE_SYCL) && defined(DS4_ENABLE_SM120_OPS)
 #define DS4_HAS_SM120_WAVE2 1
 #else
 #define DS4_HAS_SM120_WAVE2 0
@@ -71,7 +71,7 @@ struct DispatchCaps {
 struct TpChannel;
 struct OverlapRunner;
 
-#if defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(STRATA_USE_HIP) || defined(STRATA_METAL)
+#if defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(STRATA_USE_HIP) || defined(STRATA_METAL) || defined(STRATA_DS4_SYCL) || defined(STRATA_USE_SYCL)
 
 #if DS4_HAS_SM120_WAVE2
 // True iff current CUDA device is sm_120 (Blackwell) and DS4_SM120_WAVE2 != "0".
