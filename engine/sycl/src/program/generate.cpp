@@ -1946,7 +1946,7 @@ int main(int argc, char **argv) try {
             return 0;
         }
         if (std::strcmp(argv[i], "--build-info") == 0) {
-            std::printf("{\"version\":\"%s\",\"geometry\":\"%s\",\"backend\":\"sycl\",\"verify_max_t\":%d,\"window_max_t\":%d,\"kv_stream_chunk_guard\":1}\n",
+            std::printf("{\"version\":\"%s\",\"geometry\":\"%s\",\"backend\":\"sycl\",\"verify_max_t\":%d,\"window_max_t\":%d,\"kv_stream_chunk_guard\":true}\n",
                         STRATA_VERSION, strata::core::kGeometryName,
                         (int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kWindowMaxT);
             return 0;
