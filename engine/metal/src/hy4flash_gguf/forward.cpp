@@ -248,7 +248,9 @@ struct Forward::Impl {
     const int32_t* img_axes = nullptr;
     int64_t img_axes_len = 0;
     int32_t img_delta = 0, img_mlen1 = 0, img_mlen2 = 0;
-    bool images() const { return img != nullptr && !img->empty(); }
+    // Active whenever a request carries image rows OR 3D M-RoPE axes (G4 cached pictures skip ViT
+    // encoding so `img` may be empty while `img_axes` + `img_delta` still govern RoPE angles).
+    bool images() const { return (img != nullptr && !img->empty()) || (img_axes != nullptr && img_axes_len > 0); }
     /// Floats between the M-RoPE planes, read off the buffer rather than from `tcap`: with two
     /// scratch sets the decode set is allocated at kMaxWindow while tcap keeps the prefill chunk,
     /// so striding by tcap would address past the end of the decode set's buffer.
@@ -2338,10 +2340,12 @@ std::string Forward::Impl::embed_window(const int32_t* all_tokens, int T) {
         // kernel because hcA is shared host-visible memory: upstream needs a scatter kernel only because
         // its state lives in device memory the host cannot write.
         const float* src = row.data();
-        if (images()) {
+        if (img != nullptr && !img->empty()) {
             const int64_t at = (int64_t) p0 + t;
             for (const Forward::ImageSpanRows& s : *img)
                 if (at >= s.start && at < s.start + s.count) {
+                    if (s.rows == nullptr)
+                        return "internal: image span at position " + std::to_string(at) + " was not encoded";
                     src = s.rows + (size_t) (at - s.start) * (size_t) n_embd;
                     break;
                 }

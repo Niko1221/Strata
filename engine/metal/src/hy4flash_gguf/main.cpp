@@ -307,7 +307,7 @@ void usage(const char* exe) {
         "                           negative controls; HY4_FLASH_MTP_EXPERT_GB sizes the MTP's expert pool)\n"
         "  --draft-tokens K         drafts a round with --mtp (default 2, 0..7)\n"
         "  --serve                  accepted; not implemented in this build (plan P1.6)\n"
-        "  --expert-vram GIB, --resident-experts\n"
+        "  --expert-vram GIB, --resident-experts, --kv-resident CELLS\n"
         "                           accepted and ignored: one memory pool here, sized by arena_budget.h\n"
         "  --help                   this text\n"
         "\n"
