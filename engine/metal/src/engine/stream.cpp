@@ -323,10 +323,17 @@ int ExpertStream::victim(int ci) {
     Cls& k = cls_[(size_t) ci];
     // Not evictable: a slot with a read queued or running (state != 0, its bytes are being written), and a slot the
     // GPU was handed within the last fence_lag_ + 1 handshakes (stream.h: set_fence_lag).
-    for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev)
-        if (slots_[(size_t) s].state.load() == 0 && slots_[(size_t) s].pin + (uint64_t) fence_lag_ < stamp_.load(std::memory_order_relaxed)) {
+    // Pass 1 protects slots belonging to held-whole layers (hold_[l]) so skipped layers never silently lose experts;
+    // Pass 2 falls back only if every unpinned slot is held (clearing skip_[l] to keep correctness airtight).
+    const uint64_t cur_stamp = stamp_.load(std::memory_order_relaxed);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int s = k.tail; s >= 0; s = slots_[(size_t) s].prev) {
             Slot& x = slots_[(size_t) s];
+            if (x.state.load() != 0 || x.pin + (uint64_t) fence_lag_ >= cur_stamp) continue;
+            const bool is_held = x.layer >= 0 && (size_t) x.layer < hold_.size() && hold_[(size_t) x.layer] != 0;
+            if (pass == 0 && is_held) continue;
             if (x.layer >= 0) {
+                if (is_held && (size_t) x.layer < skip_.size()) skip_[(size_t) x.layer] = 0;
                 const int key = x.layer * NE + x.e;
                 where_[(size_t) key] = -1;
                 smap_.as<uint32_t>()[key] = 0xFFFFFFFFu;
@@ -334,6 +341,7 @@ int ExpertStream::victim(int ci) {
             x.layer = x.e = -1;
             return s;
         }
+    }
     return -1;
 }
 
