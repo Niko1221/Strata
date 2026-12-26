@@ -26,6 +26,13 @@ struct DflyCostConfig {
         cfg.cost_ratio = {1.0, 1.60, 2.18, 2.74, 3.30, 3.85, 4.40, 4.95, 5.50};
         return cfg;
     }
+    /// Plan 3 S11: SSD-backed decode priors where each additional drafted token can trigger cold NVMe
+    /// reads, so verification only expands past kv=0 when drafter confidence is very high.
+    static DflyCostConfig ssd_defaults() {
+        DflyCostConfig cfg;
+        cfg.cost_ratio = {1.0, 2.25, 3.50, 4.75, 6.00, 7.25, 8.50, 9.75, 11.00};
+        return cfg;
+    }
     /// Weight faster and slower timing samples separately to limit the effect of transient stalls.
     double cost_alpha = 0.2, cost_alpha_up = 0.05;
     /// A sample is clamped to [lo, hi] x the current estimate, so one slow round moves the estimate by at most

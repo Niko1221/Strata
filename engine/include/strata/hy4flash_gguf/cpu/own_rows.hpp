@@ -101,12 +101,12 @@ struct Kernels {
     }
 
     /// Runtime dispatch: Q4_K, Q6_K, Q8_0, Q3_K, IQ2_XXS and IQ3_XXS always use this tier; the 8 extended formats
-    /// (Q2_K, Q5_K, IQ2_XS, IQ2_S, IQ3_S, IQ4_XS, MXFP4, NVFP4) use this tier when STRATA_HY4_FLASH_CPU_IQ_SIMD=1
-    /// (opt-in, default OFF -> scalar fallback); IQ4_NL uses the scalar fallback.
+    /// (Q2_K, Q5_K, IQ2_XS, IQ2_S, IQ3_S, IQ4_XS, MXFP4, NVFP4) use this tier by default unless
+    /// STRATA_HY4_FLASH_CPU_IQ_SIMD=0 (scalar fallback); IQ4_NL uses the scalar fallback.
     DotRowsFn for_type(int type) const noexcept;
 };
 
-/// Whether opt-in x86 SIMD kernels for the 11 PR #11407 quant formats are enabled (`STRATA_HY4_FLASH_CPU_IQ_SIMD=1`).
+/// Whether x86 SIMD kernels for extended quant formats are enabled (default ON; set `STRATA_HY4_FLASH_CPU_IQ_SIMD=0` to disable).
 bool iq_simd_enabled() noexcept;
 
 /// Whether this CPU (and OS) can run the tier and this build contains it.

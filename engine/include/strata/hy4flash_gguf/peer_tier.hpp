@@ -157,6 +157,7 @@ public:
     bool begin_prefill_borrow(int super_tok);
     bool has_borrowed_scratch() const noexcept;
     bool has_borrowed_dirty() const noexcept;
+    bool borrowed_restore_failed() const noexcept;
     bool is_stream_slot_dirty(int slot_idx) const noexcept;
     int borrowed_scratch_block() const noexcept;
     int borrowed_stream_slot_block(int slot_idx) const noexcept;
@@ -175,8 +176,12 @@ public:
     void shutdown();
 
 private:
+    friend bool run_peer_borrow_restore_self_test(std::string& err);
     struct Impl;
     std::unique_ptr<Impl> p_;
 };
+
+/// Forced-failure + recovery self-test for borrowed peer layer restoration.
+bool run_peer_borrow_restore_self_test(std::string& err);
 
 }  // namespace strata::hy4_flash

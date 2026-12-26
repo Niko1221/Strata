@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <list>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace strata::hy4_flash {
@@ -296,8 +298,75 @@ struct Encoder {
 struct Picture {
     int start, width, height;
     std::vector<unsigned char> rgb;
+    uint64_t content_hash = 0;
     int rows() const { return height / 32 * (width / 32 + 1); }
 };
+
+// Plan 2 G4: NemoChonk-style ImgEmbEntry content-hash LRU cache so repeated images across
+// multi-turn vision chats skip ViT encoding completely (0 ms) and carry verified span hashes.
+uint64_t hash_image_content(const std::string& shard, int width, int height,
+                            const std::vector<unsigned char>& rgb) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](const void* data, std::size_t n) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (std::size_t i = 0; i < n; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    mix(shard.data(), shard.size());
+    mix(&width, sizeof(width));
+    mix(&height, sizeof(height));
+    mix(rgb.data(), rgb.size());
+    return h;
+}
+
+struct ImgEmbEntry {
+    uint64_t hash = 0;
+    int width = 0;
+    int height = 0;
+    int rows = 0;
+    std::vector<float> embeddings;  // [rows * output] host F32
+};
+
+class ImgEmbCache {
+public:
+    static constexpr std::size_t kMaxEntries = 16;
+
+    bool lookup(uint64_t hash, int width, int height, int rows, std::vector<float>& out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->hash == hash && it->width == width && it->height == height && it->rows == rows) {
+                out = it->embeddings;
+                entries_.splice(entries_.end(), entries_, it);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(uint64_t hash, int width, int height, int rows, std::vector<float> emb) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->hash == hash && it->width == width && it->height == height && it->rows == rows) {
+                it->embeddings = std::move(emb);
+                entries_.splice(entries_.end(), entries_, it);
+                return;
+            }
+        }
+        while (entries_.size() >= kMaxEntries) entries_.pop_front();
+        entries_.push_back(ImgEmbEntry{hash, width, height, rows, std::move(emb)});
+    }
+
+private:
+    std::mutex mu_;
+    std::list<ImgEmbEntry> entries_;
+};
+
+ImgEmbCache& img_emb_cache() {
+    static ImgEmbCache c;
+    return c;
+}
 
 template <class T> T read(std::istream& in) {
     T value;
@@ -368,34 +437,80 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
     try {
         auto images = pictures(path, ids);
         int total = 0, n = static_cast<int>(ids.size());
-        for (const auto& image : images)
+        for (auto& image : images) {
+            image.content_hash = hash_image_content(shard, image.width, image.height, image.rgb);
             total += image.rows();
+        }
         auto result = std::make_unique<PicturePrompt>(n, total);
+        result->image_hashes.reserve(images.size());
+        for (const auto& image : images) {
+            result->image_hashes.push_back(ImageSpanHash{image.start, image.rows(), image.content_hash});
+        }
         std::vector<int> axes(size_t(n) * 3), indices(n, -1);
         result->image_mask.assign(n, 0);
         auto begin = std::chrono::steady_clock::now();
         const VisionMode resolved = resolve_vision_mode(mode);
 
-        if (resolved == VisionMode::Cpu) {
-            std::vector<CpuPictureInput> cpu_imgs;
-            cpu_imgs.reserve(images.size());
-            for (const auto& p : images) {
-                cpu_imgs.push_back(CpuPictureInput{p.width, p.height, p.rgb.data()});
+        // Plan 2 G4: check ImgEmbEntry LRU cache per image; only encode cache misses!
+        std::vector<float> all_host_rows(size_t(total) * output, 0.0f);
+        std::vector<std::size_t> miss_indices;
+        std::vector<int> img_row_off(images.size(), 0);
+        int cur_off = 0, cache_hits = 0;
+        for (std::size_t idx = 0; idx < images.size(); ++idx) {
+            img_row_off[idx] = cur_off;
+            const auto& p = images[idx];
+            std::vector<float> cached_emb;
+            if (img_emb_cache().lookup(p.content_hash, p.width, p.height, p.rows(), cached_emb) &&
+                cached_emb.size() == size_t(p.rows()) * output) {
+                std::memcpy(all_host_rows.data() + size_t(cur_off) * output,
+                            cached_emb.data(), cached_emb.size() * sizeof(float));
+                ++cache_hits;
+            } else {
+                miss_indices.push_back(idx);
             }
-            std::vector<float> host_rows;
-            if (!encode_pictures_cpu(shard, cpu_imgs, host_rows, error)) {
-                return nullptr;
-            }
-            result->rows.upload(host_rows.data(), host_rows.size());
-        } else {
-            Weights weights(shard, true);
-            Encoder encoder{weights, {}};
-            int row = 0;
-            for (const auto& p : images) {
-                encoder.image(p.rgb, p.width, p.height, result->rows.ptr + size_t(row) * output);
-                row += p.rows();
+            cur_off += p.rows();
+        }
+
+        if (!miss_indices.empty()) {
+            if (resolved == VisionMode::Cpu) {
+                std::vector<CpuPictureInput> cpu_imgs;
+                cpu_imgs.reserve(miss_indices.size());
+                for (std::size_t idx : miss_indices) {
+                    const auto& p = images[idx];
+                    cpu_imgs.push_back(CpuPictureInput{p.width, p.height, p.rgb.data()});
+                }
+                std::vector<float> miss_rows;
+                if (!encode_pictures_cpu(shard, cpu_imgs, miss_rows, error)) {
+                    return nullptr;
+                }
+                std::size_t src_row = 0;
+                for (std::size_t idx : miss_indices) {
+                    const auto& p = images[idx];
+                    const std::size_t elems = size_t(p.rows()) * output;
+                    std::vector<float> one(miss_rows.begin() + (long)(src_row * output),
+                                           miss_rows.begin() + (long)(src_row * output + elems));
+                    std::memcpy(all_host_rows.data() + size_t(img_row_off[idx]) * output,
+                                one.data(), elems * sizeof(float));
+                    img_emb_cache().insert(p.content_hash, p.width, p.height, p.rows(), std::move(one));
+                    src_row += size_t(p.rows());
+                }
+            } else {
+                Weights weights(shard, true);
+                Encoder encoder{weights, {}};
+                for (std::size_t idx : miss_indices) {
+                    const auto& p = images[idx];
+                    const std::size_t elems = size_t(p.rows()) * output;
+                    Buffer<float> tmp(elems);
+                    encoder.image(p.rgb, p.width, p.height, tmp.ptr);
+                    std::vector<float> one(elems);
+                    check(cudaMemcpy(one.data(), tmp.ptr, elems * sizeof(float), cudaMemcpyDeviceToHost));
+                    std::memcpy(all_host_rows.data() + size_t(img_row_off[idx]) * output,
+                                one.data(), elems * sizeof(float));
+                    img_emb_cache().insert(p.content_hash, p.width, p.height, p.rows(), std::move(one));
+                }
             }
         }
+        result->rows.upload(all_host_rows.data(), all_host_rows.size());
 
         int i = 0, pos = 0, row = 0;
         auto text_until = [&](int end) {
@@ -419,8 +534,8 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
         result->indices.upload(indices.data(), indices.size());
         result->rope = {result->axes.ptr, n, pos - n};
         double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-        std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%zu rows=%d encode_s=%.3f format=gguf backend=%s\n",
-                     images.size(), total, elapsed, vision_mode_name(resolved));
+        std::fprintf(stderr, "HY4_FLASH_VISION encoded pictures=%zu rows=%d cache_hits=%d encode_s=%.3f format=gguf backend=%s\n",
+                     images.size(), total, cache_hits, elapsed, vision_mode_name(resolved));
         return result;
     } catch (const std::exception& e) {
         error = e.what();

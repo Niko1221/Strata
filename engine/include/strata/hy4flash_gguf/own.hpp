@@ -83,6 +83,12 @@ bool router_sigmoid_supported(int n_expert, int k);
 void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, float* weights, int n_expert, int k,
                     int n_tok, float scale, void* stream);
 
+/// Plan 3 Y1 + Y2: rank top-32 experts by `sigmoid(logit_e) + bias_e` (exact tie -> lower index).
+/// Outputs `ids32` [n_tok, 32] and `scores32` [n_tok, 32] (ranking scores) for forecast scoring and
+/// Y2 near-miss heat updates (ranks 17..32). Leaves top-16 `router_sigmoid` untouched & 0-ULP identical.
+void router_sigmoid_top32(const float* logits, const float* bias, std::int32_t* ids32, float* scores32,
+                          int n_expert, int n_tok, void* stream);
+
 }  // namespace strata::hy4_flash::own
 
 #if defined(__CUDACC__) || defined(__HIPCC__)

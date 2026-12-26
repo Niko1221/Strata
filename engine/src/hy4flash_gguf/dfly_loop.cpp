@@ -136,7 +136,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         err = "dfly: the cache is not trusted after an earlier failure; start from position 0";
         return DflyFinish::error;
     }
-    if (kv_format(cache) == kKvF32) { err = "dfly: needs F16 or Q8_0 KV"; return DflyFinish::error; }
+    if (kv_format(cache) == kKvF32) { err = "dfly: needs F16, Q8_0 or FP8 KV"; return DflyFinish::error; }
+    struct DraftingHeatScope {
+        DenseResidency& d;
+        explicit DraftingHeatScope(DenseResidency& dense_ref) : d(dense_ref) { forward_set_drafting(d, true); }
+        ~DraftingHeatScope() { forward_set_drafting(d, false); }
+    } drafting_heat_scope(dense);
     const std::vector<int32_t>& prompt = *req.prompt;
     const int N = (int) prompt.size();
     const int reuse = cache.len;
@@ -237,10 +242,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         err = "dfly: --draft-max exceeds the GGUF block size minus the anchor";
         return DflyFinish::error;
     }
-    // Plan 3 T2: apply offload-calibrated cost ratios & small first-check cap when experts are offloaded.
-    if (offload_verify && req.window == DflyWindow::confidence && std::getenv("STRATA_HY4_FLASH_DFLY_GATE") == nullptr) {
-        gcfg.costs = DflyCostConfig::offload_defaults();
-        gcfg.first_round_cap = 2;
+    // Plan 3 T2 + S11: apply SSD or offload-calibrated cost ratios & small first-check cap.
+    const bool ssd_active = forward_ssd_active(dense);
+    if ((offload_verify || ssd_active) && req.window == DflyWindow::confidence &&
+        std::getenv("STRATA_HY4_FLASH_DFLY_GATE") == nullptr) {
+        gcfg.costs = ssd_active ? DflyCostConfig::ssd_defaults() : DflyCostConfig::offload_defaults();
+        gcfg.first_round_cap = ssd_active ? 1 : 2;
         gate = DflyConfidenceGate(gcfg, &rt.verify_costs);
     }
 
@@ -272,7 +279,6 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     float conf[DflyDrafter::kMaxK];
     long round_index = 0;
     // Plan 3 S11: cap draft width when SSD expert store is actively reading from SSD.
-    const bool ssd_active = forward_ssd_active(dense);
     const int hw_k_cap = ssd_active ? std::min(req.k_max, 2) : req.k_max;
     // Plan 3 T2: adaptive backoff on tight/offload GPUs (start small K<=2..3, transition to true
     // 0-cost token-graph AR mode on low-acceptance prose with periodic re-probe).
@@ -406,9 +412,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             ForwardOptions co = fo;
             co.history = &history;
             co.want_logits = true;
-            co.logits_last_only = (w == 1);
-            co.device_logits_out = req.device_logits ? &dlg : nullptr;
             const bool want_capture = have_dfly && !skip_capture;
+            co.logits_last_only = (w == 1) && !want_capture;
+            co.device_logits_out = req.device_logits ? &dlg : nullptr;
             co.dfly = want_capture ? &rt.win : nullptr;
             co.speculative = offload_verify && (w > 1);
             co.decode_equivalent = offload_verify && (w > 1);

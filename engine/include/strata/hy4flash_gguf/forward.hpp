@@ -78,6 +78,11 @@ struct ForwardOptions {
     void (*on_attn)(int block, const float* kqv, void* user) = nullptr;
     /// Called with the block's routed expert ids on the device, [top_k, n_tok], for the blocks that route.
     void (*on_routing)(int block, const int32_t* ids, void* user) = nullptr;
+    /// Plan 3 Y1: optional top-32 router dump callback (device ids[32], ranking scores[32] for token 0).
+    void (*on_routing_top32)(int block, const int32_t* ids32, const float* scores32, void* user) = nullptr;
+    /// Plan 3 Y1: optional early next-layer router hook called right after block `block`'s attention half
+    /// with the predicted top-16 expert IDs for `next_block` (host int32_t[16]).
+    void (*on_early_routing)(int block, int next_block, const int32_t* pred_ids16, void* user) = nullptr;
     void* user = nullptr;
     /// Replace the state after each block with this (the model's own `l_out`), so no drift accumulates. A
     /// diagnostic: it attributes error per block instead of measuring the accumulation. nullptr = off.
@@ -134,6 +139,8 @@ struct ForwardOptions {
     std::string layer_split_spec;
     /// Optional out-of-process IPC (X2) or remote-PC TCP (X3) peer worker endpoint (ipc://... or tcp://host:port).
     std::string remote_peer_spec;
+    /// Plan 3 S9: optional mirror/secondary-drive shard path (or comma-separated paths) for NVMe read striping.
+    std::string ssd_mirror_spec;
     /// Load-time BF16 -> Q8_0 dense trunk compression (-1 = auto on tight VRAM < 20 GiB or --expert-vram <= 16 GiB, 0 = off, 1 = force on).
     int dense_q8 = -1;
     /// Extra VRAM headroom reserved before open_expert_tier when a companion drafter (e.g. DFly2.1)
@@ -200,6 +207,8 @@ void forward_export_heat(const DenseResidency& dense, std::vector<uint16_t>& out
 void forward_import_heat(DenseResidency& dense, const std::vector<uint16_t>& in);
 /// Plan 3 S11: true when the Direct-IO SSD expert store is actively backing misses from disk.
 bool forward_ssd_active(const DenseResidency& dense);
+/// Plan 3 Y2: notify expert heat tables whether speculative drafting is active (3*fast vs 6*fast).
+void forward_set_drafting(DenseResidency& dense, bool drafting);
 // Experimental bounded GPU loop. False without error means not warmed/supported;
 // it has queued no work and the caller may use the normal serving path.
 bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,

@@ -204,6 +204,56 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+/// Plan 3 Y1 + Y2: top-32 ranked expert IDs and scores (sigmoid + bias) per token.
+__global__ void __launch_bounds__(kThreads)
+    router_top32_kernel(const float* logits, const float* bias, int* ids32, float* scores32, int n_expert) {
+    extern __shared__ float smem[];
+    float* rank = smem;
+    __shared__ Cand warp_best[kWarps];
+
+    const int row = blockIdx.x;
+    const float* lg = logits + (long long) row * n_expert;
+    for (int e = threadIdx.x; e < n_expert; e += kThreads) {
+        const float p = 1.0f / (1.0f + expf(-lg[e]));
+        rank[e] = p + (bias != nullptr ? bias[e] : 0.0f);
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int k_out = n_expert < 32 ? n_expert : 32;
+    for (int r = 0; r < k_out; ++r) {
+        Cand best{-INFINITY, 0x7fffffff};
+        for (int e = threadIdx.x; e < n_expert; e += kThreads) {
+            const Cand c{rank[e], e};
+            if (better(c, best)) best = c;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            Cand other;
+            other.v = __shfl_xor_sync(0xffffffffu, best.v, o, 32);
+            other.i = __shfl_xor_sync(0xffffffffu, best.i, o, 32);
+            if (better(other, best)) best = other;
+        }
+        if (lane == 0) warp_best[warp] = best;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            Cand b = warp_best[0];
+            for (int w = 1; w < kWarps; ++w)
+                if (better(warp_best[w], b)) b = warp_best[w];
+            ids32[(long long) row * 32 + r] = b.i;
+            if (scores32 != nullptr) scores32[(long long) row * 32 + r] = b.v;
+            rank[b.i] = -INFINITY;
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        for (int r = k_out; r < 32; ++r) {
+            ids32[(long long) row * 32 + r] = -1;
+            if (scores32 != nullptr) scores32[(long long) row * 32 + r] = -INFINITY;
+        }
+    }
+}
+
 }  // namespace
 
 bool router_sigmoid_supported(int n_expert, int k) { return k == kTopK && n_expert >= k && n_expert <= kMaxExperts; }
@@ -223,6 +273,18 @@ void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, f
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("router_sigmoid: ") + cudaGetErrorString(e));
+}
+
+void router_sigmoid_top32(const float* logits, const float* bias, std::int32_t* ids32, float* scores32,
+                          int n_expert, int n_tok, void* stream) {
+    if (logits == nullptr || ids32 == nullptr || stream == nullptr || n_tok <= 0 ||
+        n_expert < 1 || n_expert > kMaxExperts)
+        throw std::invalid_argument("router_sigmoid_top32: invalid arguments");
+    const std::size_t smem = static_cast<std::size_t>(n_expert) * sizeof(float);
+    router_top32_kernel<<<dim3(static_cast<unsigned>(n_tok)), dim3(kThreads), smem,
+                          static_cast<cudaStream_t>(stream)>>>(logits, bias, ids32, scores32, n_expert);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("router_sigmoid_top32: ") + cudaGetErrorString(e));
 }
 
 }  // namespace strata::hy4_flash::own
