@@ -9,6 +9,8 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +43,78 @@ inline bool release_free_heap() {
     return false;
 #endif
 }
+
+inline int64_t conversation_cache_steady_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+inline int64_t parse_conv_cache_nonneg_env_i64(const char* env, int64_t max_val) noexcept {
+    if (env == nullptr || env[0] == '\0') return 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(env, &end, 10);
+    if (end == env || *end != '\0' || v <= 0) return 0;
+    return v > max_val ? max_val : static_cast<int64_t>(v);
+}
+
+inline size_t heap_trim_threshold_bytes() noexcept {
+    return static_cast<size_t>(parse_conv_cache_nonneg_env_i64(std::getenv("STRATA_HEAP_TRIM_MIB"), 65536)) << 20;
+}
+
+inline int64_t heap_trim_interval_ns() noexcept {
+    const char* env = std::getenv("STRATA_HEAP_TRIM_INTERVAL_MS");
+    if (env == nullptr || env[0] == '\0') return int64_t{5000} * 1000000LL;
+    char* end = nullptr;
+    const long long ms = std::strtoll(env, &end, 10);
+    if (end == env || *end != '\0' || ms < 0) return int64_t{5000} * 1000000LL;
+    return (ms > 3600000LL ? 3600000LL : static_cast<int64_t>(ms)) * 1000000LL;
+}
+
+inline int64_t conversation_cache_ttl_env_s() noexcept {
+    // Cap at 30 days (2,592,000 s) so s -> ns never overflows int64_t.
+    return parse_conv_cache_nonneg_env_i64(std::getenv("STRATA_CONVERSATION_CACHE_TTL_S"), 2592000LL);
+}
+
+/// Throttled heap-trim tracker for STRATA_HEAP_TRIM_MIB (default 0 = disabled).
+class HeapTrimTracker {
+public:
+    HeapTrimTracker() = default;
+    HeapTrimTracker(size_t threshold_bytes, int64_t interval_ns) noexcept
+        : threshold_bytes_(threshold_bytes), interval_ns_(interval_ns) {}
+    void configure(size_t threshold_bytes, int64_t interval_ns) noexcept {
+        threshold_bytes_ = threshold_bytes;
+        interval_ns_ = interval_ns;
+    }
+    size_t threshold_bytes() const noexcept { return threshold_bytes_; }
+    size_t pending_freed_bytes() const noexcept { return pending_freed_; }
+    uint64_t trim_count() const noexcept { return trims_; }
+
+    template <class TrimFn>
+    bool note_freed(size_t freed_bytes, int64_t now_ns, TrimFn&& trim_fn) {
+        if (threshold_bytes_ == 0 || freed_bytes == 0) return false;
+        pending_freed_ = freed_bytes > SIZE_MAX - pending_freed_ ? SIZE_MAX : pending_freed_ + freed_bytes;
+        if (pending_freed_ < threshold_bytes_) return false;
+        if (has_trimmed_ && interval_ns_ > 0 &&
+            (now_ns < last_trim_ns_ ||
+             static_cast<uint64_t>(now_ns) - static_cast<uint64_t>(last_trim_ns_) < static_cast<uint64_t>(interval_ns_)))
+            return false;
+        pending_freed_ = 0;
+        last_trim_ns_ = now_ns;
+        has_trimmed_ = true;
+        ++trims_;
+        trim_fn();
+        return true;
+    }
+
+private:
+    size_t threshold_bytes_ = 0;
+    int64_t interval_ns_ = int64_t{5000} * 1000000LL;
+    size_t pending_freed_ = 0;
+    int64_t last_trim_ns_ = 0;
+    bool has_trimmed_ = false;
+    uint64_t trims_ = 0;
+};
 
 /// STRATA_CONV_CACHE_GDSF: opt-in constraint-aware GDSF eviction for parked conversations (default off).
 inline bool conv_cache_gdsf_flag(const char* v) noexcept {
@@ -252,6 +326,8 @@ struct SavedConversation {
     std::shared_ptr<void> pending;
     // STRATA_CKPT_ASYNC: the same for the background copy that fills `live.gdn` (the park's running state)
     std::shared_ptr<void> live_pending;
+    // STRATA_CONVERSATION_CACHE_TTL_S: monotonic steady_clock timestamp (ns) of last insert/touch/borrow.
+    mutable int64_t last_used_ns = 0;
 
     /// Holds a pinned shared prefix (see ConversationCheckpoint::pinned): the parked-conversation budget keeps it.
     bool pinned() const {
@@ -369,7 +445,8 @@ public:
     };
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
-        : budget_(budget), slots_(slots), min_tokens_(min_tokens), gdsf_(conv_cache_gdsf_env()) {
+        : budget_(budget), slots_(slots), min_tokens_(min_tokens), gdsf_(conv_cache_gdsf_env()),
+          heap_trim_(heap_trim_threshold_bytes(), heap_trim_interval_ns()) {
         if (enabled() && gdsf_) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed)) {
@@ -378,6 +455,14 @@ public:
                              "(constraint-aware GDSF eviction)\n");
             }
         }
+    }
+    void configure_heap_trim(size_t threshold_bytes, int64_t interval_ns) noexcept {
+        heap_trim_.configure(threshold_bytes, interval_ns);
+    }
+    uint64_t heap_trim_count() const noexcept { return heap_trim_.trim_count(); }
+    void touch_serial(uint64_t serial, int64_t now_ns = 0) const noexcept {
+        const size_t i = index_of(serial);
+        if (i != SIZE_MAX) entries_[i].last_used_ns = now_ns > 0 ? now_ns : conversation_cache_steady_ns();
     }
     void set_gdsf(bool on) { gdsf_ = on; }
     bool gdsf_enabled() const { return gdsf_; }
@@ -610,14 +695,69 @@ public:
         // the pool's idle bytes go first (never an image for them); the decisions below read the images only, so they are
         // the ones the cache makes with no pool
         trim_pool(held + incoming);
-        if (bytes() > budget_ - held - incoming) reuse_ = {};
+        size_t freed_for_trim = 0;
+        if (bytes() > budget_ - held - incoming) {
+            freed_for_trim += reuse_.bytes();
+            reuse_ = {};
+        }
+        const size_t entries_bytes_before = bytes_;
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves, then the oldest pinned one but the
             // newest (#2255); with only the newest pinned one and the guarded donor left the new image does not fit
             if (!drop_oldest(entries_.size() < slots_)) return false;
         }
+        // When an evict sink (e.g. SSD BackgroundWriter) takes ownership of victims, their memory is still live
+        // until the sink finishes writing and frees them, so do not burn the heap-trim throttle prematurely.
+        if (!sink_ && entries_bytes_before > bytes_) freed_for_trim += entries_bytes_before - bytes_;
         trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
+        if (freed_for_trim > 0) maybe_trim_heap(freed_for_trim);
         return true;
+    }
+
+    /// True when at least one non-pinned, non-guarded entry has been idle for at least `ttl_s` seconds.
+    bool has_expired(int64_t ttl_s, int64_t now_ns = 0) const noexcept {
+        if (ttl_s <= 0 || entries_.empty()) return false;
+        const int64_t capped_s = ttl_s > 2592000LL ? 2592000LL : ttl_s;
+        const int64_t now = now_ns > 0 ? now_ns : conversation_cache_steady_ns();
+        const int64_t ttl_ns = capped_s * int64_t{1000000000LL};
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            if (!e.pinned() && !(guarded_ != 0 && serials_[i] == guarded_) &&
+                e.last_used_ns > 0 && now >= e.last_used_ns && (now - e.last_used_ns) >= ttl_ns)
+                return true;
+        }
+        return false;
+    }
+
+    /// Opt-in idle TTL expiration (STRATA_CONVERSATION_CACHE_TTL_S / --conversation-cache-ttl-s; 0 = disabled).
+    /// Drops non-pinned, non-guarded entries idle for at least `ttl_s` seconds, shrinks any attached pool, and calls release_free_heap().
+    size_t prune_expired(int64_t ttl_s, size_t* freed_bytes_out = nullptr, int64_t now_ns = 0) {
+        if (freed_bytes_out) *freed_bytes_out = 0;
+        if (ttl_s <= 0 || entries_.empty()) return 0;
+        const int64_t capped_s = ttl_s > 2592000LL ? 2592000LL : ttl_s;
+        const int64_t now = now_ns > 0 ? now_ns : conversation_cache_steady_ns();
+        const int64_t ttl_ns = capped_s * int64_t{1000000000LL};
+        const size_t bytes_before = bytes();
+        size_t expired = 0;
+        for (size_t i = 0; i < entries_.size();) {
+            const auto& e = entries_[i];
+            if (e.pinned() || (guarded_ != 0 && serials_[i] == guarded_) ||
+                e.last_used_ns <= 0 || now < e.last_used_ns || (now - e.last_used_ns) < ttl_ns) {
+                ++i;
+                continue;
+            }
+            bytes_ -= e.bytes();
+            erase(i);
+            ++expired;
+        }
+        if (expired > 0) {
+            const size_t bytes_after = bytes();
+            const size_t freed = bytes_before > bytes_after ? (bytes_before - bytes_after) : 0;
+            if (freed_bytes_out) *freed_bytes_out = freed;
+            if (pool_ != nullptr && freed > 0) pool_->shrink(freed);
+            release_free_heap();
+        }
+        return expired;
     }
 
     // The parked conversation that has gone unused the longest, for the callers that free RAM one entry at a time
@@ -829,6 +969,7 @@ public:
         // allocation throws, so the caller keeps its image); next_serial_ advances only when both are in.  Before, a bad_alloc
         // in serials_.push_back after entries_.push_back left entries_ and serials_ out of step (find / index_of / guard then
         // read the wrong entry) with the image already moved.  Same state as before on success.
+        if (image.last_used_ns <= 0) image.last_used_ns = conversation_cache_steady_ns();
         serials_.push_back(next_serial_);
         try { entries_.push_back(std::move(image)); }
         catch (...) { serials_.pop_back(); throw; }
@@ -844,6 +985,7 @@ public:
         if (!can_fit(n, held)) return false;
         static_assert(std::is_nothrow_move_constructible_v<SavedConversation> &&
                       std::is_nothrow_move_assignable_v<SavedConversation>);
+        if (image.last_used_ns <= 0) image.last_used_ns = conversation_cache_steady_ns();
         serials_.push_back(next_serial_);
         try { entries_.push_back(std::move(image)); }
         catch (...) { serials_.pop_back(); throw; }
@@ -1049,6 +1191,7 @@ private:
             return false;
         };
         size_t dropped = 0;
+        const size_t bytes_before_drop = bytes();
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = entries_[i];
             const ConversationCheckpoint* deepest = nullptr;
@@ -1072,6 +1215,10 @@ private:
             ++i;
         }
         superseded_ += dropped;
+        if (dropped > 0) {
+            const size_t bytes_after_drop = bytes();
+            if (bytes_before_drop > bytes_after_drop) maybe_trim_heap(bytes_before_drop - bytes_after_drop);
+        }
         return dropped;
     }
 
@@ -1122,8 +1269,13 @@ private:
     size_t taken_head_ = 0;
     std::array<TakenHint, 16> taken_ring_{};
     ConversationKvReuse reuse_;
+    void maybe_trim_heap(size_t freed_bytes) const noexcept {
+        if (heap_trim_.threshold_bytes() == 0 || freed_bytes == 0) return;
+        (void) heap_trim_.note_freed(freed_bytes, conversation_cache_steady_ns(), [] { (void) release_free_heap(); });
+    }
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
+    mutable HeapTrimTracker heap_trim_;   // STRATA_HEAP_TRIM_MIB: throttled release_free_heap() (default OFF)
 };
 
 } // namespace strata::core
