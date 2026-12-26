@@ -78,6 +78,7 @@ struct ArchConfig {
     bool spec_sampled = false;   // serve: also draft requests with temperature > 0 (lossless Target Direct Sample Match); NCX_SPEC_SAMPLED=0|1
     double spec_gate_sampled = 0.0;  // for temperature > 0: pause MTP while measured speed ratio is below this
     double spec_rho0 = 0.29;     // prior cost of one more window row as a share of a plain step (the policy measures the real one); NCX_SPEC_RHO
+    bool spec_cpu_experts = false;  // drafting uses the CPU experts too where the start-up timing finds them faster than the slab copies
     float dcut = 0.35f;
     int mtp_max_depth = 3;       // Fast Partial-MTP chained autoregressive draft depth (1..3); NCX_MTP_DEPTH
     int max_draft_slots = 4;
@@ -333,6 +334,7 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::RDNA3:
             k.gdp_wy = false;
+            k.spec_cpu_experts = true;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // RX 7900 XT A/B: 1-plane int8 dp4a beats 2-plane (789.5/61.6 vs 778.9/61.2, golden 97.02% vs ref)
             k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=80, kGrpM=8) for S8_K & S4_K
@@ -351,6 +353,7 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::RDNA35:
             k.gdp_wy = false;
+            k.spec_cpu_experts = true;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // Strix Halo A/B: 1-plane int8 dp4a wins (spec2 43.2 vs 41.4, golden 96.72% vs ref)
             k.wmma_gemm = true;        // native Wave32 INT8 WMMA trunk GEMM (Ultra 4K PP 494 -> 1079 tok/s)
@@ -370,6 +373,7 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::RDNA2:
             k.gdp_wy = false;
+            k.spec_cpu_experts = true;
             // gfx1030/1031/1032: no WMMA and no sudot4; uses v_dot4_i32_i8 (sdot4) + zero-spill v_dot2_f32_f16 (fdot2) GEMM & grouped prefill.
             k.trunk_dp = true;
             k.expert_i8 = 2;           // RX 6700 XT A/B: 2-plane sdot4 beats 1-plane (20.73 vs 20.25 tok/s, golden 97.28% vs ref)

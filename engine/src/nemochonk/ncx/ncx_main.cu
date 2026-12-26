@@ -1617,6 +1617,7 @@ struct Engine {
     bool cpu_experts_on = true;  // false = pool misses are fetched and computed on the GPU only
     bool spec_allow_cpu_experts() const {
         if (const char* v = std::getenv("NCX_SPEC_CPU")) return std::atoi(v) != 0;
+        if (acfg.spec_cpu_experts && cpool && cpu_calib && cpu_max_pinned > 0) return true;
         // Enable CPU miss compute during spec2/serve when PCIe H2D is slow OR the user explicitly requested CPU experts (#10586)
         // (on fast-PCIe cards with auto policy, GPU-only verify is +30% faster and 100% bit-exact).
         if (!cpool || (cpu_max_pinned <= 0 && cpu_max_pageable <= 0)) return false;
