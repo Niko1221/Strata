@@ -6611,7 +6611,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
 #else
                         constexpr bool direct_kq = false;
 #endif
-                        const bool qwen4_direct = direct_kq || (bmg_pipeline && format && !m.pp &&
+                        const bool qwen4_direct = direct_kq || (bmg_pipeline && all_cached && !m.borrowed && format && !m.pp &&
                             (!stream_all || seq_start[(size_t)l] == seq_start[(size_t)l + 1]) && !use_mmq &&
                             !xmx2 && !f16_pairs && !compact_input && !local_hidden && !had_gu && !had_d &&
                             N == 2048 && kFF == 512 && format->gu_type == 23 && format->d_type == 12 && !format->tail_off &&
