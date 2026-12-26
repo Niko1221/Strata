@@ -166,3 +166,87 @@ def end_ids(tokenizer) -> set[int]:
 def default_effort(cfg: dict | None) -> str:
     word = (cfg or {}).get("reasoning_effort")
     return fam.reasoning_level(word)
+
+
+USER_TURN_TEXT = "<｜User｜>"
+ASSISTANT_TURN_TEXT = "<｜Assistant｜>"
+RESTORE_REQ_KEYS = ("strata_dsv41_shared", "strata_dsv41_marks", "strata_dsv41_tail")
+
+# Minimum prefix length ds4_main.cpp keeps in its shared-prefix cache (STRATA_DS4_PREFIX_MIN default: 1024).
+_RESTORE_MIN_POS = 1024
+# Keep marks=/tail= within 512 tokens of prompt end so folding them into a single chunk run preserves upper-half
+# prompt skipping even on large-VRAM GPUs with chunk > 4096.
+_RESTORE_TAIL_WINDOW = 512
+_RESTORE_END_MARGIN = 16
+_RESTORE_MARK_GAP = 256
+_RESTORE_MARK_MAX = 3
+_RESTORE_TAIL_MIN_LEN = 2048
+
+
+def boundary_token_ids(tokenizer) -> tuple[int | None, int | None]:
+    """Resolve `<｜User｜>` and `<｜Assistant｜>` single-token IDs, or None when unavailable."""
+    out: list[int | None] = []
+    for text in (USER_TURN_TEXT, ASSISTANT_TURN_TEXT):
+        try:
+            got = tokenizer.encode(text, parse_special=True)
+        except Exception:  # noqa: BLE001
+            got = ()
+        out.append(int(got[0]) if len(got) == 1 else None)
+    return out[0], out[1]
+
+
+def restore_hints(
+    ids: list[int] | tuple[int, ...],
+    boundary_ids: tuple[int | None, int | None],
+    *,
+    pin_pos: int | None = None,
+) -> dict[str, int | list[int]]:
+    """Compute `strata-dsv41` GEN restore-point hints (`shared=`, `marks=`, `tail=`) for a text-only prompt.
+
+    - `shared`: first `<｜User｜>` token position in `[1024, len(ids) - 2)`, skipped when `pin_pos` (from explicit
+      `strata_prefix`) already pins the shared prefix.
+    - `marks`: up to 3 `<｜User｜>`/`<｜Assistant｜>` boundaries in `[max(1024, len(ids) - 512), len(ids) - 16)`
+      spaced >= 256 tokens apart (selected newest-first, returned ascending), excluding `shared` and `pin_pos`.
+    - `tail`: fallback `len(ids) - 512` when `marks` is empty and `len(ids) >= 2048`, excluding `shared`/`pin_pos`.
+    """
+    n = len(ids)
+    if n < _RESTORE_MIN_POS + 2:
+        return {}
+    user_id, asst_id = boundary_ids
+    hints: dict[str, int | list[int]] = {}
+    pin = pin_pos if isinstance(pin_pos, int) and not isinstance(pin_pos, bool) and pin_pos > 0 else None
+    excluded: set[int] = {pin} if pin is not None else set()
+
+    if pin is None and user_id is not None:
+        # ds4_marks::mark_plan requires pos < total - 1; stopping at n - 2 also leaves room for a turn boundary plus
+        # the trailing reply header. Scanning from 0 ensures a short system prompt cannot mislabel Turn 2 as shared.
+        try:
+            pos = ids.index(user_id, 0, n - 2)
+        except ValueError:
+            pos = -1
+        if pos >= _RESTORE_MIN_POS:
+            hints["strata_dsv41_shared"] = pos
+            excluded.add(pos)
+
+    mark_ids = tuple(t for t in (user_id, asst_id) if t is not None)
+    marks: list[int] = []
+    lo = max(_RESTORE_MIN_POS, n - _RESTORE_TAIL_WINDOW)
+    hi = n - _RESTORE_END_MARGIN
+    if mark_ids and hi > lo:
+        last_kept: int | None = None
+        for i in range(hi - 1, lo - 1, -1):
+            if ids[i] in mark_ids and i not in excluded and (last_kept is None or last_kept - i >= _RESTORE_MARK_GAP):
+                marks.append(i)
+                last_kept = i
+                if len(marks) >= _RESTORE_MARK_MAX:
+                    break
+        if marks:
+            marks.reverse()
+            hints["strata_dsv41_marks"] = marks
+
+    if not marks and n >= _RESTORE_TAIL_MIN_LEN:
+        tail = n - _RESTORE_TAIL_WINDOW
+        if _RESTORE_MIN_POS <= tail < hi and tail not in excluded:
+            hints["strata_dsv41_tail"] = tail
+
+    return hints
