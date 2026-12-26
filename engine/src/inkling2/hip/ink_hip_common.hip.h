@@ -142,7 +142,13 @@ __device__ __forceinline__ uint32_t h2_mul(uint32_t a, uint32_t b) {
 }
 
 __device__ __forceinline__ float fdot2_f32(uint32_t a, uint32_t b, float c) {
+#if defined(__gfx1010__) || defined(__gfx1011__) || defined(__gfx1012__)
+    const hv2 ha = __builtin_bit_cast(hv2, a);
+    const hv2 hb = __builtin_bit_cast(hv2, b);
+    return fmaf((float)ha[0], (float)hb[0], fmaf((float)ha[1], (float)hb[1], c));
+#else
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(hv2, a), __builtin_bit_cast(hv2, b), c, false);
+#endif
 }
 
 __device__ __forceinline__ int sdot4_i32(int a, int b, int c) {
