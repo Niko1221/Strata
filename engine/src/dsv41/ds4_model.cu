@@ -4211,7 +4211,7 @@ struct Model::Impl {
         slab_auto_grew_ = false;
         chunks.resize(devs.size());
         const int D = g.dim;
-        const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
+        const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
         // a device whose trunk layers will all be on the flow (as in load(): a GGUF's in-place experts, each layer on
         // it alone) lends its buffers' room to its experts between prompts - on one GPU (DS4_BORROW=1: on more too,
         // =0: its own room, as before)

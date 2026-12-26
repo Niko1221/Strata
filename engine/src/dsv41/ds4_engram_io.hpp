@@ -413,14 +413,14 @@ private:
 #else
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, std::vector<uint8_t>& ufail, uint8_t* al,
               const EgRead& r, std::vector<uint8_t>& buf) {
-        if ((r.mx8 || r.n2 == 0) && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
-            !ufail[(size_t) r.file] && os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
+        if ((r.mx8 || r.n2 == 0) && r.file >= 0 && (size_t) r.file < direct_.size() && (size_t) r.file < ufds.size() &&
+            direct_[(size_t) r.file] && !ufail[(size_t) r.file] && os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
             os::fd_t& u = ufds[(size_t) r.file];
             if (u == os::kBadFd) {
                 u = os::open_unbuffered(paths_[(size_t) r.file]);
                 if (u == os::kBadFd) ufail[(size_t) r.file] = 1;
             }
-            if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
+            if (u != os::kBadFd && (errno = 0, os::pread_unbuffered(u, al, r.n, r.off))) {
                 const uint8_t* src = al + r.off % os::kDirectAlign;
                 static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;   // (each row read buffered too)
                 if (check) {
@@ -440,6 +440,10 @@ private:
                     std::memcpy(r.dst + (size_t) k * 32, src + (size_t) k * 33 + 1, 32);
                 }
                 return true;
+            } else if (u != os::kBadFd && errno == EINVAL) {
+                os::close_fd(u);
+                u = os::kBadFd;
+                ufail[(size_t) r.file] = 1;
             }   // (else buffered, below)
         }
         auto fd = [&](int file) {
