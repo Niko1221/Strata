@@ -1767,6 +1767,10 @@ class StrataEngine:
                 keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:
                 keys += " image=" + muse_kind.encode_path(p)
+            if sampling.get("ignore_eos") is True:
+                keys += " ignore_eos=1"
+            if os.environ.get("STRATA_PROMPT_CACHE") == "0":
+                keys += " cache_prompt=0"
             return keys
         if nemochonk:
             # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): the GEN keys it takes are temperature, top_p, top_k, min_p and seed (+ image=<path> per picture); the model's own sampling
@@ -7030,6 +7034,12 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
+        if getattr(self, "muse", False):
+            rendered = self.template.render(messages, tools=tools, **kwargs)
+            # Muse's pack template has no off switch; open the user channel directly when no tools are offered.
+            if not tools and kwargs.get("enable_thinking") is False and rendered.endswith("<|start|>assistant"):
+                rendered += muse_dialect.LEAD + "user" + muse_dialect.MSG
+            return rendered
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "nemochonk", False):         # NemoChonk: the template (frontend.ChatTemplate.render) always passes reasoning_effort (low / high / max, or none), serve/nemochonk_dialect.py
@@ -7293,6 +7303,10 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
+        if getattr(self, "muse", False) and tools and kwargs.get("enable_thinking") is False:
+            # With tools, render_prompt cannot prefill to=user so Muse still thinks at low;
+            # keep thinking enabled for budget/wrap-up and reasoning restore.
+            kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids, closed = self._encode_prompt(messages, tools, kwargs)
