@@ -653,6 +653,78 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
             "notes": ["Local .strata file inspected read-only; no model is adopted or copied by this preview"]}
 
 
+def _plan_import_dsv41(path: Path, is_dir: bool) -> dict | None:
+    """Preview a local DeepSeek-V4.1-Flash-1214 GSQ-RCO GGUF shard set (direct `strata-dsv41` files)."""
+    from strata_control import dsv41_family
+    shard1 = dsv41_family.local_model_in(path) if is_dir else path
+    if shard1 is None:
+        return None
+    build = dsv41_family.build_of_file(shard1)
+    if not build:
+        return None
+    model_dir = shard1.parent
+    expected = list(dsv41_family.shards_of(build))
+    shards: list[Path] = []
+    missing_shards: list[str] = []
+    issues: list[str] = []
+    for name in expected:
+        p = model_dir / name
+        if p.is_file():
+            shards.append(p)
+        else:
+            missing_shards.append(name)
+    if missing_shards:
+        issues.append("missing_split_shards")
+    files: list[dict] = []
+    for item in shards:
+        try:
+            files.append(_gguf_header(item))
+        except ProfileError as exc:
+            issues.append(f"{item.name}: {exc}")
+    metadata = None
+    if shards and not any(i.startswith(f"{shards[0].name}:") for i in issues):
+        try:
+            metadata = inspect_metadata(shards[0])
+            if metadata.get("architecture") not in ("deepseek41", "deepseek2", "deepseek4"):
+                issues.append(f"{shards[0].name}: unsupported_architecture")
+        except ProfileError as exc:
+            issues.append(f"{shards[0].name}: {exc}")
+    engram_res = dsv41_family.engram_sidecar(shards[0] if shards else shard1, model_dir)
+    engram = engram_res[0] if isinstance(engram_res, tuple) else engram_res
+    dspark = dsv41_family.dspark_sidecar(shards[0] if shards else shard1, model_dir)
+    mmproj = dsv41_family.mmproj_sidecar(shards[0] if shards else shard1, model_dir)
+    companions = [p for p in (engram, dspark, mmproj) if p is not None and p.is_file()]
+    total_bytes = sum(f["bytes"] for f in files) + sum(p.stat().st_size for p in companions)
+    candidate = None if issues else {
+        "family": dsv41_family.FAMILY,
+        "model": build,
+        "basis": "dsv41_gguf",
+        "expected_expert_types": [],
+        "expected_tensor_count": None,
+        "setup_args_hint": ["--family", dsv41_family.FAMILY, "--model", build, "--gguf-dir", str(model_dir)],
+    }
+    messages: list[str] = []
+    if mmproj is not None and mmproj.is_file() and not issues:
+        messages.append(f"{mmproj.name} is the picture reader shard for DeepSeek-V4.1-Flash; pictures will work.")
+    return {
+        "source": str(path), "model_dir": str(model_dir), "scope": "local_gguf_candidate",
+        "files": files, "file_count": len(files), "total_bytes": total_bytes, "file_kind": "gguf",
+        "custom": False, "metadata": metadata, "candidate_selection": candidate,
+        "plain_issues": list(dict.fromkeys(plain_issue(i) for i in issues)),
+        "observed_expert_types": [], "observed_tensor_count": 0,
+        "ignored_auxiliary_files": [p.name for p in companions],
+        "projectors": [{"name": mmproj.name, "status": "ok", "pinned": True,
+                        "plain": f"{mmproj.name} is the picture reader shard for DeepSeek-V4.1-Flash; pictures will work."}] if mmproj and mmproj.is_file() else [],
+        "messages": messages, "already_set_up": _already_set_up(shards, candidate),
+        "reads_pictures": bool(mmproj and mmproj.is_file()) and not issues,
+        "folder_holds": [], "missing_shards": missing_shards,
+        "file_set_status": "plausible" if not issues and candidate is not None else "invalid_or_incomplete",
+        "issues": issues, "adoption_status": "requires_architecture_quantization_tokenizer_and_engine_checks",
+        "execution_compatibility": "unverified", "would_write": False,
+        "notes": ["Local DeepSeek-V4.1-Flash GGUF set inspected read-only; no model is adopted or copied by this preview"],
+    }
+
+
 def known_set_by_header(first_shard: Any) -> str | None:
     """``family/model`` (``qwen/IQ3_S``, ``unsloth/UD-Q4_K_XL``) of the file set that starts at ``first_shard`` when its header is EXACTLY one row of data/gguf_fingerprints.json: the same tensor count,
     the same payload size and the same expert formats over every shard (the other shards are found beside the first by their ``-00001-of-0000N`` names). Never the layout guess of
@@ -1121,6 +1193,9 @@ def plan_import(raw_path: str) -> dict:
     issues: list[str] = []
     missing_shards: list[str] = []
     if stat.S_ISDIR(details.st_mode):
+        dsv41 = _plan_import_dsv41(path, is_dir=True)
+        if dsv41 is not None:
+            return dsv41
         shards, ignored_auxiliary, cut = _list_gguf(path)
         if cut:
             notes.append(f"This folder holds more than {MAX_LISTED} GGUF files; only the first {MAX_LISTED} were looked at.")
@@ -1152,6 +1227,9 @@ def plan_import(raw_path: str) -> dict:
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".strata"):
         return _plan_import_strata(path, is_dir=False)
     elif stat.S_ISREG(details.st_mode) and path.name.lower().endswith(".gguf"):
+        dsv41 = _plan_import_dsv41(path, is_dir=False)
+        if dsv41 is not None:
+            return dsv41
         ignored_auxiliary = []
         try:                       # the picture reader that sits next to a chosen model file
             ignored_auxiliary = [c.name for c in path.parent.iterdir()

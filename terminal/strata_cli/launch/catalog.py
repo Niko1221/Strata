@@ -834,7 +834,7 @@ class Catalog:
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
         models = Path(base) / "models"
-        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
+        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4") or all_families.get(family, {}).get("dsv41"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)
