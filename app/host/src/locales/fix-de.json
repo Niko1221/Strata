@@ -73,5 +73,9 @@
   "fxec1": "Für diesen Computer gibt es eine neuere Engine. Ihre Modelle und Einstellungen bleiben unverändert.",
   "fxec2": "Beenden Sie zuerst Ihre laufenden Modelle.",
   "fx86": "Ältere Nachrichten zusammenfassen, damit die Unterhaltung wieder schneller ist und Platz hat",
-  "fx87": "Im Modus „Nur Chat“ werden ältere Nachrichten nicht zusammengefasst. Starten Sie einen neuen Chat oder wechseln Sie in einen Assistentenmodus."
+  "fx87": "Im Modus „Nur Chat“ werden ältere Nachrichten nicht zusammengefasst. Starten Sie einen neuen Chat oder wechseln Sie in einen Assistentenmodus.",
+  "fx88": "Fensterdarstellung",
+  "fx89": "Grafikkarte",
+  "fx90": "Prozessor",
+  "fx91": "Wie das App-Fenster gezeichnet wird. „Automatisch“ wählt die sicherste Option für diesen Computer. Gilt beim nächsten Start von Strata."
 }

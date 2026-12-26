@@ -71,12 +71,32 @@ export function onEvent(handler: (e: StreamEvent) => void, onStatus?: (s: 'live'
   connect();
   // The host sends monitor frames each second. Some proxies leave a dead SSE
   // socket open, so silence must also invalidate readings and retry the stream.
-  const watchdog = setInterval(() => {
+  // Pause the watchdog timer while the window is hidden (#6928) and check once when visible returns.
+  let watchdog: ReturnType<typeof setInterval> | null = null;
+  const isHidden = () => typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
+  const checkStale = () => {
     if (Date.now() - seenAt <= 10000) return;
     onStatus?.('offline');
     connect();
-  }, 5000);
-  return () => { clearInterval(watchdog); source.close(); };
+  };
+  const startWatchdog = () => {
+    if (watchdog !== null || isHidden()) return;
+    watchdog = setInterval(checkStale, 5000);
+  };
+  const stopWatchdog = () => {
+    if (watchdog !== null) { clearInterval(watchdog); watchdog = null; }
+  };
+  const onVisibility = () => {
+    if (isHidden()) stopWatchdog();
+    else { checkStale(); startWatchdog(); }
+  };
+  startWatchdog();
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+  return () => {
+    stopWatchdog();
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+    source.close();
+  };
 }
 
 /** POST a JSON body and consume an NDJSON/SSE-ish stream of JSON frames. */

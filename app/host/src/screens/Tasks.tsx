@@ -67,8 +67,10 @@ export function TasksScreen() {
     }
     useEffect(() => {
         let alive = true;
+        let timer: ReturnType<typeof setInterval> | null = null;
+        const isHidden = () => typeof document !== 'undefined' && (document.hidden === true || document.visibilityState === 'hidden');
         const load = () => {
-            if (!alive || (typeof document !== 'undefined' && document.visibilityState === 'hidden'))
+            if (!alive || isHidden())
                 return;
             void refresh().catch(e => {
                 if (alive) {
@@ -77,15 +79,17 @@ export function TasksScreen() {
                 }
             });
         };
+        const start = () => { if (timer === null && !isHidden()) timer = setInterval(load, 3000); };
+        const stop = () => { if (timer !== null) { clearInterval(timer); timer = null; } };
         const onVisible = () => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'visible')
-                load();
+            if (isHidden()) stop();
+            else { load(); start(); }
         };
-        load();
-        const timer = setInterval(load, 3000);
+        if (!isHidden()) { load(); start(); }
         window.addEventListener('strata:tasks', load);
+        window.addEventListener('focus', onVisible);
         document.addEventListener('visibilitychange', onVisible);
-        return () => { alive = false; clearInterval(timer); window.removeEventListener('strata:tasks', load); document.removeEventListener('visibilitychange', onVisible); };
+        return () => { alive = false; stop(); window.removeEventListener('strata:tasks', load); window.removeEventListener('focus', onVisible); document.removeEventListener('visibilitychange', onVisible); };
     }, []);
     async function action(fn: () => Promise<unknown>) {
         setPending(true);

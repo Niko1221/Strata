@@ -88,3 +88,13 @@
   --st-sh-pop:0 16px 48px rgba(0,0,0,.55),0 1px 3px rgba(0,0,0,.4);
   color-scheme:dark;
 }
+
+/* WebKitGTK without accelerated compositing repaints blurred shadows on the CPU.
+   Keep an unblurred edge on cards, toolbars and popovers on that rendering path. */
+@media (-webkit-transform-3d: 0) {
+  :root, [data-theme="dark"] {
+    --st-sh-card: 0 1px 0 var(--st-line);
+    --st-sh-bar: 0 1px 0 var(--st-line);
+    --st-sh-pop: 0 1px 0 var(--st-line);
+  }
+}

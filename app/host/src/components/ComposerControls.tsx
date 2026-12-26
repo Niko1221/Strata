@@ -10,6 +10,7 @@ import { pushToast, setChatDefaults, setChatPreferences, useStore } from '../lib
 import { artifactFromUrl, type PreviewArtifact } from '../lib/artifacts';
 import type { ChatMode, Session } from '../lib/types';
 import { attachChatPhoto } from '../lib/chat-photos';
+import { beginChatUpload, useChatUploading } from '../lib/chat-attachments';
 import { uploadChatFile, FILE_ACCEPT } from '../lib/chat-attach-file';
 import { useNative } from '../lib/native';
 import { QWEN4_EFFORT_MENU, QWEN4_DEFAULT_EFFORT_MENU, isQwen4Model } from '../lib/qwen4';
@@ -53,8 +54,8 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     session: Session | null;
     onPreview: (a: PreviewArtifact) => void;
     streaming: boolean;
-    onAttach: (name: string, text: string) => void;
-    onAttachFile?: (file: { name: string; kind: 'pdf' }) => void;
+    onAttach: (name: string, text: string, targetChatId?: string | null) => void;
+    onAttachFile?: (file: { name: string; kind: 'pdf' }, targetChatId?: string | null) => void;
     onError: (error: string) => void;
     onSlash: () => void;
 }) {
@@ -68,7 +69,8 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     const loaded = library?.variants.find(v => v.id === library.loaded);
     const remote = useStore(s => s.remoteModel), providers = useStore(s => s.providers);
     const apiModel = providers?.connections.find(c => c.id === remote?.connectionId)?.models.find(m => m.id === remote?.modelId);
-    const [menu, setMenu] = useState(false), [preferences, setPreferences] = useState<'mode' | 'thinking' | null>(null), [reading, setReading] = useState(false);
+    const [menu, setMenu] = useState(false), [preferences, setPreferences] = useState<'mode' | 'thinking' | null>(null);
+    const reading = useChatUploading(session?.id);
 
     // The mode menu prints 1–3 beside its rows. They were decoration: make those
     // keys pick the mode while the menu is open, and leave modified keys to the app.
@@ -94,11 +96,17 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     const trigger = useRef<HTMLButtonElement>(null), modeTrigger = useRef<HTMLButtonElement>(null), thinkingTrigger = useRef<HTMLButtonElement>(null);
     const attachLatest = useRef(onAttach);
     attachLatest.current = onAttach;
+    const attachFileLatest = useRef(onAttachFile);
+    attachFileLatest.current = onAttachFile;
+    const errorLatest = useRef(onError);
+    errorLatest.current = onError;
+    const currentChatIdRef = useRef<string | null>(session?.id ?? null);
+    currentChatIdRef.current = session?.id ?? null;
     const addFilesLatest = useRef<(files: File[]) => Promise<void>>(async () => { });
     // A model on an API takes a reasoning effort when its provider says it can think (OpenRouter's model list); otherwise the provider decides.
     const apiOnlyDefault = !!apiModel && apiModel.thinks !== true;
     const pictures = pictureStatus(native, remoteModel, providers);
-    const isHy4Active = (!remoteModel && !!nativeModel && (nativeModel.arch === 'hy4flash' || /^hy4-flash/i.test(nativeModel.model) || /^hy4-flash/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^hy4-flash/i.test(apiModel.id));
+    const isHy4Active = (!remoteModel && !!nativeModel && (nativeModel.arch === 'hy4flash' || nativeModel.arch === 'hy4-flash' || /^hy4(?:\.1)?-flash/i.test(nativeModel.model) || /^hy4(?:\.1)?-flash/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^hy4(?:\.1)?-flash/i.test(apiModel.id));
     const isInklingActive = (!remoteModel && !!nativeModel && (nativeModel.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(nativeModel.model) || /^inkling-2-mini/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^inkling-2-mini/i.test(apiModel.id));   // Inkling's default level is Low (0.2.21)
     const isLingActive = (!remoteModel && !!nativeModel && (nativeModel.arch === 'ling32' || /^ling-3\.2-air/i.test(nativeModel.model) || /^ling-3\.2-air/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^ling-3\.2-air/i.test(apiModel.id));
     const isQwen4Active = (!remoteModel && !!nativeModel && (isQwen4Model(nativeModel.arch, nativeModel.model) || isQwen4Model(null, nativeModel.apiModelId))) || (!!apiModel && /^qwen4-35b-a3b/i.test(apiModel.id));
@@ -129,8 +137,15 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     async function addFiles(selected: File[], directory = false) {
         if (!selected.length)
             return;
-        setReading(true);
-        onError('');
+        // #11352: pin the originating chatId at upload start so switching chats before async read/upload completes
+        // always attaches to the originating chat and never drops files into another chat.
+        const targetChatId = session?.id ?? null;
+        const finishUpload = beginChatUpload(targetChatId);
+        const reportError = (msg: string) => {
+            if (currentChatIdRef.current === targetChatId) errorLatest.current(msg);
+            else if (msg) pushToast('warn', tr('The file was not added'), msg);
+        };
+        reportError('');
         const texts: string[] = [];
         const notices = new Set<string>();
         let bytes = 0;
@@ -144,18 +159,18 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                 }
                 if (!directory && isPhoto(file) && pictures.ok) {
                     try {
-                        await attachChatPhoto(file, session?.id);
+                        await attachChatPhoto(file, targetChatId);
                     } catch (error) {
                         const message = error instanceof Error && photoErrors.has(error.message) ? error.message : 'Some files could not be read. Try adding them separately.';
                         notices.add(tr(message));
                     }
                     continue;
                 }
-                if (!directory && session?.id && /\.pdf$/i.test(file.name) && file.size <= 12 * 1024 * 1024) {
+                if (!directory && targetChatId && /\.pdf$/i.test(file.name) && file.size <= 12 * 1024 * 1024) {
                     // A PDF goes to the chat's folder and is named in the next message; "Open a file" still previews it.
-                    const saved = await uploadChatFile(file, session.id);
-                    if (onAttachFile)
-                        onAttachFile({ name: saved.name, kind: 'pdf' });
+                    const saved = await uploadChatFile(file, targetChatId);
+                    if (attachFileLatest.current)
+                        attachFileLatest.current({ name: saved.name, kind: 'pdf' }, targetChatId);
                     else
                         pushToast('success', 'PDF added', `${saved.name} is in this chat. Ask about it in your next message.`);
                     continue;
@@ -163,7 +178,7 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                 if (!directory && (isPhoto(file) || /\.pdf$/i.test(file.name))) {
                     await openFile(file);
                     if (isPhoto(file))
-                        onError(`${pictures.ok ? '' : tr(pictures.message)} ${tr('It is open in preview.')}`);
+                        reportError(`${pictures.ok ? '' : tr(pictures.message)} ${tr('It is open in preview.')}`);
                     continue;
                 }
                 if (!textTypes.test(file.name) || bytes + file.size > 256 * 1024) {
@@ -179,18 +194,18 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
                 texts.push(`File: ${path}\n\n${text}`);
             }
             if (texts.length)
-                attachLatest.current(directory ? (selected[0].webkitRelativePath.split('/')[0] || 'Folder') : selected.filter(f => textTypes.test(f.name)).map(f => f.name).join(', '), texts.join('\n\n'));
+                attachLatest.current(directory ? (selected[0].webkitRelativePath.split('/')[0] || 'Folder') : selected.filter(f => textTypes.test(f.name)).map(f => f.name).join(', '), texts.join('\n\n'), targetChatId);
             skipped += Math.max(0, selected.length - 64);
             if (skipped)
                 notices.add(`${skipped} file${skipped === 1 ? ' was' : 's were'} skipped. Add up to 64 text files, with 256 KB of text in total. Photos and PDFs can be opened separately.`);
             if (notices.size)
-                onError([...notices].join(' '));
+                reportError([...notices].join(' '));
         }
         catch {
-            onError('Some files could not be read. Try adding them separately.');
+            reportError('Some files could not be read. Try adding them separately.');
         }
         finally {
-            setReading(false);
+            finishUpload();
         }
     }
     addFilesLatest.current = files => addFiles(files);

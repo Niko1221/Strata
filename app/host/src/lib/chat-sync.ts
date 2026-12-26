@@ -1,7 +1,7 @@
 import type { Session } from './types';
 import {
   HOST_FLAG_KEY, PENDING_KEY, TransportError, readBrowserSessions,
-  type ChatTransport, type HostChatEntry, type StorageLike,
+  type ChatTransport, type HostChatEntry, type HostChatSearchResult, type StorageLike,
 } from './session-persist';
 
 /**
@@ -42,7 +42,91 @@ export function createHttpTransport(fetchImpl: typeof fetch = (...args) => fetch
       const res = await call('POST', '/api/chats/import', { body: JSON.stringify({ sessions }), headers: { 'content-type': 'application/json' } });
       return await res.json() as { imported: string[]; skipped: string[]; failed: { id: string; error: string; code?: string }[] };
     },
+    async search(query, opts = {}) {
+      const q = query.trim();
+      if (!q) return { query: '', ids: [], matches: [], total: 0 };
+      const params = new URLSearchParams({ q });
+      if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+      if (opts.includeArchived !== undefined) params.set('includeArchived', opts.includeArchived ? '1' : '0');
+      if (opts.workspaceId) params.set('workspaceId', opts.workspaceId);
+      if (opts.workspace) params.set('workspace', opts.workspace);
+      const res = await call('GET', `/api/chats/search?${params.toString()}`);
+      return await res.json() as HostChatSearchResult;
+    },
   };
+}
+
+/** Bounded startup memory budget (#11424): newest chats up to this total stored size load eagerly; older chats show by title and lazy-load on click. */
+export const DEFAULT_HYDRATE_MAX_BYTES = 32 * 1024 * 1024;
+
+/** Build a lightweight metadata-only Session stub from a host chat index entry (#11424). */
+export function sessionStubFromEntry(entry: HostChatEntry): Session {
+  const updatedAt = entry.updatedAt ?? entry.createdAt ?? new Date(0).toISOString();
+  const createdAt = entry.createdAt ?? updatedAt;
+  const bytes = typeof entry.bytes === 'number' ? entry.bytes : typeof entry.size === 'number' ? entry.size : undefined;
+  return {
+    id: entry.id,
+    title: typeof entry.title === 'string' && entry.title ? entry.title : 'New conversation',
+    ...(entry.defaultTitle !== undefined ? { defaultTitle: entry.defaultTitle } : {}),
+    createdAt,
+    updatedAt,
+    messages: [],
+    workspace: typeof entry.workspace === 'string' ? entry.workspace : '',
+    ...(entry.workspaceId !== undefined ? { workspaceId: entry.workspaceId } : {}),
+    tokensIn: 0,
+    tokensOut: 0,
+    ...(entry.pinned ? { pinned: true } : {}),
+    ...(entry.archived ? { archived: true } : {}),
+    ...(entry.archivedAt ? { archivedAt: entry.archivedAt } : {}),
+    ...(entry.lastReadAt ? { lastReadAt: entry.lastReadAt } : {}),
+    ...(typeof entry.messageCount === 'number' ? { messageCount: entry.messageCount } : {}),
+    ...(bytes !== undefined ? { storedBytes: bytes } : {}),
+    unloaded: true,
+  };
+}
+
+function entryBytes(entry: HostChatEntry): number {
+  const value = typeof entry.bytes === 'number' ? entry.bytes : typeof entry.size === 'number' ? entry.size : 0;
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function entryHasFullIndexMeta(entry: HostChatEntry): boolean {
+  return entry.workspace !== undefined || entry.workspaceId !== undefined || entry.pinned !== undefined || entry.messageCount !== undefined;
+}
+
+/** Select the subset of host chat index entries to eagerly load within `maxBytes` (#11424). */
+export function selectEntriesToHydrate(entries: HostChatEntry[], maxBytes: number, priorityIds?: Iterable<string>): HostChatEntry[] {
+  if (!entries.length) return [];
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) return entries;
+  const priority = new Set(priorityIds ?? []);
+  const chosen: HostChatEntry[] = [];
+  const chosenIds = new Set<string>();
+  let usedBytes = 0;
+
+  // Priority chats (e.g., previously active chat on resume) load first.
+  for (const entry of entries) {
+    if (!priority.has(entry.id)) continue;
+    chosen.push(entry);
+    chosenIds.add(entry.id);
+    usedBytes += entryBytes(entry);
+  }
+
+  // Remaining chats sorted pinned-first, then newest activity first; archived chats stay unloaded when metadata is available.
+  const ranked = entries
+    .filter(e => !chosenIds.has(e.id))
+    .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned)
+      || String(b.updatedAt ?? b.createdAt ?? '').localeCompare(String(a.updatedAt ?? a.createdAt ?? ''))
+      || a.id.localeCompare(b.id));
+
+  for (const entry of ranked) {
+    const size = entryBytes(entry);
+    if (entry.archived && (entryHasFullIndexMeta(entry) || usedBytes + size > maxBytes)) continue;
+    if (usedBytes + size > maxBytes) continue;
+    chosen.push(entry);
+    chosenIds.add(entry.id);
+    usedBytes += size;
+  }
+  return chosen;
 }
 
 export interface HydrateResult {
@@ -99,6 +183,10 @@ export async function hydrateChats(opts: {
   isLive?: (id: string) => boolean;
   /** Whether a chat in memory has changes the host does not have yet. */
   isDirty?: (session: Session) => boolean;
+  /** Bounded byte cap for eager startup hydration (#11424). Defaults to DEFAULT_HYDRATE_MAX_BYTES (32 MiB). */
+  maxBytes?: number;
+  /** Chat ids to prioritize loading eagerly (e.g. previously open conversation). */
+  priorityIds?: Iterable<string>;
   /** For tests: this window's name, the clock and the wait while another window moves the browser's chats. */
   windowId?: string;
   now?: () => number;
@@ -107,6 +195,7 @@ export async function hydrateChats(opts: {
   const { transport, browser } = opts;
   const isLive = opts.isLive ?? (() => false);
   const isDirty = opts.isDirty ?? (() => false);
+  const maxBytes = opts.maxBytes ?? DEFAULT_HYDRATE_MAX_BYTES;
   let moved = 0;
   const failed: HydrateResult['failed'] = [];
   const owner = opts.windowId ?? WINDOW_ID;
@@ -141,20 +230,29 @@ export async function hydrateChats(opts: {
       if (failed.length) releaseHandover(browser, mine);
       else { try { browser.setItem(HOST_FLAG_KEY, '1'); } catch { /* the flag is a courtesy; the host skips what it has */ } }
     }
-    const fromHost = await readAll(transport, list.chats);
-    const revs = new Map([...fromHost].map(([id, v]) => [id, v.rev]));
+    const toLoad = selectEntriesToHydrate(list.chats, maxBytes, opts.priorityIds);
+    const fromHost = await readAll(transport, toLoad);
+    const revs = new Map<string, number>();
+    for (const entry of list.chats) revs.set(entry.id, fromHost.get(entry.id)?.rev ?? entry.rev);
     const mine = new Map(opts.current.map(s => [s.id, s]));
     const merged: Session[] = [];
     for (const entry of list.chats) {
       const remote = fromHost.get(entry.id);
       const local = mine.get(entry.id);
-      if (!remote) { if (local) merged.push(local); continue; }
-      merged.push(local && (isLive(entry.id) || isDirty(local) || newer(local.updatedAt, remote.session.updatedAt)) ? local : remote.session);
+      if (!remote) {
+        // Older / over-cap chat: keep local only if live or dirty (and loaded); otherwise render as a lightweight unloaded stub.
+        if (local && !local.unloaded && (isLive(entry.id) || isDirty(local))) merged.push(local);
+        else merged.push(sessionStubFromEntry(entry));
+        mine.delete(entry.id);
+        continue;
+      }
+      const loadedRemote: Session = { ...remote.session, unloaded: undefined };
+      merged.push(local && !local.unloaded && (isLive(entry.id) || isDirty(local) || newer(local.updatedAt, loadedRemote.updatedAt)) ? local : loadedRemote);
       mine.delete(entry.id);
     }
     // Chats only this page has (made while the host was being read): kept, and saved when the writer starts.
     const hostIds = new Set(list.chats.map(c => c.id));
-    const onlyHere = opts.current.filter(s => !hostIds.has(s.id));
+    const onlyHere = opts.current.filter(s => !hostIds.has(s.id) && !s.unloaded);
     const sessions = [...onlyHere, ...merged];
     const recovered = takeLastMomentCopy(browser, sessions, revs);
     return { sessions: recovered.sessions, revs, offline: false, moved, failed, recovered: recovered.ids, damaged: list.damaged ?? [], newer: list.newer ?? [] };
@@ -210,9 +308,10 @@ function releaseHandover(browser: StorageLike, mine: string | null) {
 
 /** The page is going away with chats the host has not confirmed: keep them (best effort, may not fit) for the next start. */
 export function keepLastMomentCopy(storage: StorageLike, sessions: Session[]): boolean {
+  const loaded = sessions.filter(s => !s.unloaded);
   try {
-    if (!sessions.length) { storage.removeItem(PENDING_KEY); return true; }
-    storage.setItem(PENDING_KEY, JSON.stringify(sessions));
+    if (!loaded.length) { storage.removeItem(PENDING_KEY); return true; }
+    storage.setItem(PENDING_KEY, JSON.stringify(loaded));
     return true;
   } catch { return false; }
 }
@@ -220,7 +319,7 @@ export function keepLastMomentCopy(storage: StorageLike, sessions: Session[]): b
 /** At start: chats from the last-moment copy that are newer than the host's (or the host lacks) replace the host's version in memory, to be saved. */
 export function takeLastMomentCopy(storage: StorageLike, sessions: Session[], revs: Map<string, number>): { sessions: Session[]; ids: string[] } {
   let kept: Session[] = [];
-  try { const raw = storage.getItem(PENDING_KEY); if (raw) { const parsed = JSON.parse(raw) as unknown; if (Array.isArray(parsed)) kept = parsed.filter((s): s is Session => !!s && typeof (s as Session).id === 'string'); } } catch { kept = []; }
+  try { const raw = storage.getItem(PENDING_KEY); if (raw) { const parsed = JSON.parse(raw) as unknown; if (Array.isArray(parsed)) kept = parsed.filter((s): s is Session => !!s && typeof (s as Session).id === 'string' && !(s as Session).unloaded); } } catch { kept = []; }
   if (!kept.length) return { sessions, ids: [] };
   const byId = new Map(sessions.map(s => [s.id, s]));
   const ids: string[] = [];

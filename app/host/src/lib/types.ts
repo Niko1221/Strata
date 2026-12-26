@@ -519,6 +519,16 @@ export interface Session {
    *  been updated since — which is the only way to tell, with more than a
    *  handful of conversations, which ones have something new in them. */
   lastReadAt?: string;
+  /** True while only lightweight index metadata is loaded in memory; messages load lazily on open (#11424). */
+  unloaded?: boolean;
+  /** Number of messages recorded in the host index before the full session is loaded (#11424). */
+  messageCount?: number;
+  /** Approximate stored size in bytes from the host index (#11424). */
+  storedBytes?: number;
+  /** Host workspace id from the lightweight index, used as fallback if workspace path is absent (#11424). */
+  workspaceId?: string | null;
+  /** Source chat id when this conversation was created as a branch (#11428). */
+  sourceSessionId?: string;
 }
 
 export interface Skill {

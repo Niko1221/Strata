@@ -428,3 +428,124 @@ test('#7435: 15-30s streaming checkpoints pass durable:false and turn-end flush 
   await writer.flush();
   assert.equal(calls.at(-1).durable, true, 'turn-end flush persists durably');
 });
+
+test('#7435: slow 300ms transport receiving deltas every 90ms for 60s saves <= 5 times during reply + 1 durable flush at end', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const big = chat('bigSlow', 10, 40_000);
+  const calls = [];
+  let rev = 1;
+  const transport = {
+    async list() { return { chats: [] }; },
+    async get() { return null; },
+    async put(id, text, baseRev, opts) {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      calls.push({ id, bytes: text.length, durable: opts?.durable !== false, last: text });
+      return { rev: ++rev, conflict: false };
+    },
+    async remove() {},
+    async importMany() { return { imported: [], skipped: [], failed: [] }; },
+  };
+  const writer = createSessionWriter({ transport, delayMs: 15_000, maxDelayMs: 30_000 });
+  writer.adopt(big, 1);
+
+  let current = big;
+  for (let elapsed = 0; elapsed < 60_000; elapsed += 90) {
+    current = {
+      ...current,
+      messages: [...current.messages.slice(0, -1), { ...current.messages.at(-1), content: current.messages.at(-1).content + 'delta ' }],
+    };
+    writer.schedule([current]);
+    t.mock.timers.tick(90);
+    for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r));
+  }
+  // Drain any in-flight 300ms put that may have fired near the 60s boundary.
+  for (let i = 0; i < 6; i++) {
+    t.mock.timers.tick(100);
+    for (let j = 0; j < 4; j++) await new Promise(r => setImmediate(r));
+  }
+
+  const duringReply = calls.length;
+  assert.ok(duringReply >= 1 && duringReply <= 5, `expected 1..5 saves during 60s reply with 300ms transport, got ${duringReply}`);
+  assert.ok(calls.every(c => c.durable === false), 'all in-reply checkpoints are non-durable');
+
+  const finalSession = {
+    ...current,
+    messages: [...current.messages.slice(0, -1), { ...current.messages.at(-1), content: current.messages.at(-1).content + 'FINAL_TOKEN', streaming: false }],
+  };
+  writer.schedule([finalSession]);
+  let flushed = false;
+  const flushPromise = writer.flush().then(r => { flushed = true; return r; });
+  for (let i = 0; i < 20 && !flushed; i++) {
+    t.mock.timers.tick(100);
+    for (let j = 0; j < 4; j++) await new Promise(r => setImmediate(r));
+  }
+  await flushPromise;
+
+  assert.equal(calls.length, duringReply + 1, 'turn end triggers exactly 1 final durable flush');
+  assert.equal(calls.at(-1).durable, true, 'final flush is durable');
+  assert.ok(JSON.parse(calls.at(-1).last).messages.at(-1).content.endsWith('FINAL_TOKEN'), 'final reply text is persisted intact');
+});
+
+test('#11424: bounded startup hydration loads newest chats within byte cap and hard-guards unloaded stubs from put/remove/pending', async () => {
+  const puts = [];
+  const removes = [];
+  const gets = [];
+  const fullChats = new Map([
+    ['s_new', chat('s_new', 4, 2_000, { title: 'Newest', updatedAt: '2026-12-26T12:00:00Z', workspace: 'C:/wsA' })],
+    ['s_mid', chat('s_mid', 4, 2_000, { title: 'Middle', updatedAt: '2026-12-25T12:00:00Z', workspace: 'C:/wsA' })],
+    ['s_old', chat('s_old', 8, 2_000, { title: 'Older Big Chat', updatedAt: '2026-12-20T12:00:00Z', workspace: 'C:/wsB', pinned: false })],
+    ['s_arch', chat('s_arch', 4, 2_000, { title: 'Archived Chat', updatedAt: '2026-12-24T12:00:00Z', workspace: 'C:/wsA', archived: true, archivedAt: '2026-12-24T12:00:00Z' })],
+  ]);
+  const index = [
+    { id: 's_new', rev: 3, title: 'Newest', createdAt: '2026-12-26T10:00:00Z', updatedAt: '2026-12-26T12:00:00Z', bytes: 9_000, archived: false, pinned: false, workspace: 'C:/wsA', workspaceId: 'ws-a', messageCount: 4 },
+    { id: 's_mid', rev: 2, title: 'Middle', createdAt: '2026-12-25T10:00:00Z', updatedAt: '2026-12-25T12:00:00Z', bytes: 9_000, archived: false, pinned: false, workspace: 'C:/wsA', workspaceId: 'ws-a', messageCount: 4 },
+    { id: 's_old', rev: 7, title: 'Older Big Chat', createdAt: '2026-12-20T10:00:00Z', updatedAt: '2026-12-20T12:00:00Z', bytes: 20_000, archived: false, pinned: false, workspace: 'C:/wsB', workspaceId: 'ws-b', messageCount: 8 },
+    { id: 's_arch', rev: 4, title: 'Archived Chat', createdAt: '2026-12-24T10:00:00Z', updatedAt: '2026-12-24T12:00:00Z', bytes: 9_000, archived: true, archivedAt: '2026-12-24T12:00:00Z', pinned: false, workspace: 'C:/wsA', workspaceId: 'ws-a', messageCount: 4 },
+  ];
+  const transport = {
+    async list() { return { chats: index, damaged: [], newer: [] }; },
+    async get(id) { gets.push(id); const s = fullChats.get(id); return s ? { rev: index.find(e => e.id === id).rev, session: s } : null; },
+    async put(id, text) { puts.push({ id, text }); return { rev: 99, conflict: false }; },
+    async remove(id) { removes.push(id); },
+    async importMany() { return { imported: [], skipped: [], failed: [] }; },
+  };
+  const browser = fakeStorage();
+  browser.setItem(HOST_FLAG_KEY, '1');
+
+  // Byte cap of 10_000 fits only `s_new` (9_000 B); `s_mid`, `s_old`, and `s_arch` stay unloaded stubs.
+  const hydrated = await hydrateChats({ transport, browser, current: [], maxBytes: 10_000 });
+  assert.deepEqual(gets, ['s_new'], 'only newest chat within byte cap is fetched at startup');
+  const byId = Object.fromEntries(hydrated.sessions.map(s => [s.id, s]));
+  assert.equal(byId.s_new.unloaded, undefined);
+  assert.equal(byId.s_new.messages.length, 4);
+  assert.equal(byId.s_old.unloaded, true);
+  assert.equal(byId.s_old.title, 'Older Big Chat');
+  assert.equal(byId.s_old.workspace, 'C:/wsB');
+  assert.equal(byId.s_old.messageCount, 8);
+  assert.equal(byId.s_arch.unloaded, true);
+  assert.equal(byId.s_arch.archived, true);
+
+  // Hard-guard check on createSessionWriter:
+  const writer = createSessionWriter({ transport });
+  for (const s of hydrated.sessions) {
+    if (s.unloaded) writer.markUnloaded(s.id, hydrated.revs.get(s.id));
+    else writer.adopt(s, hydrated.revs.get(s.id));
+  }
+  // 1) Scheduling the full list (including mutated unloaded stubs) NEVER serializes or PUTs any unloaded chat.
+  const mutatedStub = { ...byId.s_old, title: 'Oops mutated stub', messages: [] };
+  writer.schedule([byId.s_new, byId.s_mid, mutatedStub, byId.s_arch]);
+  await writer.flush();
+  assert.deepEqual(puts, [], 'unloaded stubs are NEVER sent via PUT');
+  assert.deepEqual(removes, [], 'unloaded stubs are NEVER deleted');
+  assert.equal(writer.dirty(mutatedStub), false, 'unloaded stub is never reported dirty');
+  assert.deepEqual(writer.notOnHost(), [], 'unloaded stub is never written to last-moment pending copy');
+
+  // 2) Even if a caller omits unloaded chats from the scheduled list, they are NEVER removed from the host.
+  writer.schedule([byId.s_new]);
+  await writer.flush();
+  assert.deepEqual(removes, [], 'omitting unloaded chats from sessions list NEVER deletes them on the host');
+
+  // 3) keepLastMomentCopy strips unloaded stubs.
+  assert.equal(keepLastMomentCopy(browser, [mutatedStub]), true);
+  assert.equal(browser.getItem(PENDING_KEY), null, 'keepLastMomentCopy never writes unloaded stubs');
+});

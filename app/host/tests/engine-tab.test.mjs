@@ -14,6 +14,19 @@ const { versionLess, engineSize, engineMake, modelsNeedingNewer } = await import
 
 const listing = { ok: true, families: [{ family: 'qwen', title: 'Qwen and other models', engines: [{ version: '0.1.55', folder: 'a', active: true }, { version: '0.1.54', folder: 'b' }] }], total_bytes: 2_000_000_000, serving: false };
 
+test('the engine list request gives Control time to finish and return its response', async () => {
+  const control = createControl({
+    control: { dir: '/c', python: '/p', cli: '/c/strata.py' }, env: {},
+    run: async (_args, { timeoutMs }) => {
+      const deadline = src('src/lib/engines.ts').match(/AbortSignal\.timeout\(([\d_]+)\)/);
+      assert.ok(deadline);
+      assert.ok(Number(deadline[1].replaceAll('_', '')) > timeoutMs);
+      return { code: 0, json: listing };
+    },
+  });
+  await control.engines();
+});
+
 test('the list: no Control (a source checkout) says so; otherwise it is Control\'s list; a failure is one plain sentence with the raw reason behind it', async () => {
   assert.deepEqual((await listEngines(null)).body, { available: false, families: [], total_bytes: 0 });
   const ok = await listEngines({ engines: async () => listing });
