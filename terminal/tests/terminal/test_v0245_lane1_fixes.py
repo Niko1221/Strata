@@ -241,6 +241,49 @@ class Qwen4Wave1Tests(unittest.TestCase):
             for script in (cuda_sh, sycl_sh):
                 self.assertEqual(subprocess.run([sh, "-n", str(script)], capture_output=True).returncode, 0, script.name)
 
+    def test_hy4_flash_dual_gpu_peer_device(self):
+        """Lane 3 (#104): arch=hy4-flash uses --hy4-peer-device 1 on multi-GPU instead of --layer-split."""
+        cfg = {"arch": "hy4-flash", "args": ["--native", "m.gguf", "--context", "65536"]}
+        R.apply_cards(cfg, [0, 1])
+        self.assertNotIn("layer_split", cfg)
+        self.assertEqual(cfg["args"][-2:], ["--hy4-peer-device", "1"])
+
+        # Switching back to 1 GPU strips stale --hy4-peer-device.
+        R.apply_cards(cfg, [0])
+        self.assertNotIn("layer_split", cfg)
+        self.assertNotIn("--hy4-peer-device", cfg["args"])
+
+        # Dict role payload behaves identically.
+        R.apply_cards(cfg, {"gpu": [0, 1], "gpu_roles": {"0": "main", "1": "helper"}})
+        self.assertNotIn("layer_split", cfg)
+        self.assertEqual(cfg["args"].count("--hy4-peer-device"), 1)
+        self.assertEqual(cfg["args"][cfg["args"].index("--hy4-peer-device") + 1], "1")
+        R.apply_cards(cfg, {"gpu": 0, "gpu_roles": {"0": "main", "1": "off"}})
+        self.assertNotIn("--hy4-peer-device", cfg["args"])
+
+        # hy4_flash.config() emits --hy4-peer-device 1 only when >= 2 GPUs are requested.
+        import tempfile
+        from strata_control import hy4_flash
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            model = tmp / "m.gguf"
+            model.write_bytes(b"GGUF")
+            pack = tmp / "pack"
+            (pack / "tokenizer").mkdir(parents=True)
+            with mock.patch.object(hy4_flash, "model_file", return_value=model), \
+                 mock.patch.object(hy4_flash, "pack_path", return_value=pack), \
+                 mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+                 mock.patch.object(hy4_flash, "runtime_capabilities", return_value=set()), \
+                 mock.patch.object(hy4_flash, "engine_path", return_value=tmp / "strata-hy4"), \
+                 mock.patch.object(hy4_flash, "header_fingerprint", return_value="fp"), \
+                 mock.patch.object(hy4_flash, "detect_build", return_value=None):
+                s_one = S.LaunchSettings(family="hy4-flash", model="IQ2_XXS", model_path=str(model), gpus=[0], vision="off", mtp="off")
+                s_two = S.LaunchSettings(family="hy4-flash", model="IQ2_XXS", model_path=str(model), gpus=[0, 1], vision="off", mtp="off")
+                c_one = hy4_flash.config(s_one, tmp)
+                c_two = hy4_flash.config(s_two, tmp)
+                self.assertNotIn("--hy4-peer-device", c_one["args"])
+                self.assertEqual(c_two["args"][c_two["args"].index("--hy4-peer-device") + 1], "1")
+
 
 if __name__ == "__main__":
     unittest.main()
