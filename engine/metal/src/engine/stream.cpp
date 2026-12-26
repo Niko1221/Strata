@@ -1537,8 +1537,8 @@ void ExpertStream::hold() {
     }
     if (queued) cv_.notify_all();
     if (held != held_n_ || (whole != skip_n_ && (whole == held || whole == 0))) {
-        std::fprintf(stderr, "strata metal stream: %.0f layers held whole: %d of %d chosen, %d complete (no host turn there)\n",
-                     (double) time(nullptr), held, nl_, whole);
+        std::fprintf(stderr, "strata metal stream: layers held whole: %d of %d chosen, %d complete (no host turn there)\n",
+                     held, nl_, whole);
         held_n_ = held;
         skip_n_ = whole;
     }
