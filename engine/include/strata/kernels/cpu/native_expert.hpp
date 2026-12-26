@@ -113,6 +113,7 @@ void q4s_rotate_act(const float* x, float* dst, int64_t n);
 /// The ISA tier the Q4S rows run on this CPU: "AVX-512", "AVX2+FMA+F16C", "NEON" or "scalar" (the same choice for
 /// the whole run; STRATA_FORCE_AVX2 / STRATA_FORCE_ISA cap it as they cap the other rows).
 const char* q4s_cpu_isa_name();
+void q4s_use_short_rows(bool enabled);
 #endif
 
 }  // namespace strata::kernels::cpu
