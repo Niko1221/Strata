@@ -149,6 +149,8 @@ struct Pack {
     bool pread_all(void* dst, uint64_t off, uint64_t n) const;
     // read one expert slab (contiguous for .strata; separate w1 + w2 slices packed into [0, w2off) + [w2off, bytes) for .gguf)
     bool pread_expert(const Expert& x, void* dst) const;
+    // opt-in (NCX_ODIRECT_LOAD=1): file-offset sorted spans + Linux O_DIRECT 4 MiB runs to avoid page-cache thrash
+    bool pread_experts_batch(const std::vector<int>& ids, uint8_t* base, const std::vector<int64_t>& offsets) const;
     const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
     bool open_gguf(std::string& err);
 };

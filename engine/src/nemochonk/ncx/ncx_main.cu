@@ -3035,23 +3035,28 @@ void Engine::setup_experts() {
             if (!pin) {
                 std::fprintf(stderr, "[ncx] pinned RAM tier: unavailable; experts remain on pageable/PACK\n");
             } else {
+                static const bool odirect_load = std::getenv("NCX_ODIRECT_LOAD") && std::atoi(std::getenv("NCX_ODIRECT_LOAD")) != 0;
                 std::atomic<bool> read_ok{true};
-                const int nth = 16;
-                std::vector<std::thread> th;
-                th.reserve(nth);
-                for (int t = 0; t < nth; ++t)
-                    th.emplace_back([&, t]() {
-                        for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
-                            if (!read_ok.load(std::memory_order_relaxed)) break;
-                            const int g = pinned[i];
-                            const ncx::Expert& x = pack.experts[(size_t)g];
-                            if (!pack.pread_expert(x, pin + offsets[(size_t)g])) {
-                                read_ok.store(false, std::memory_order_relaxed);
-                                break;
+                if (odirect_load) {
+                    read_ok.store(pack.pread_experts_batch(pinned, pin, offsets), std::memory_order_relaxed);
+                } else {
+                    const int nth = 16;
+                    std::vector<std::thread> th;
+                    th.reserve(nth);
+                    for (int t = 0; t < nth; ++t)
+                        th.emplace_back([&, t]() {
+                            for (size_t i = (size_t)t; i < pinned.size(); i += nth) {
+                                if (!read_ok.load(std::memory_order_relaxed)) break;
+                                const int g = pinned[i];
+                                const ncx::Expert& x = pack.experts[(size_t)g];
+                                if (!pack.pread_expert(x, pin + offsets[(size_t)g])) {
+                                    read_ok.store(false, std::memory_order_relaxed);
+                                    break;
+                                }
                             }
-                        }
-                    });
-                for (auto& x : th) x.join();
+                        });
+                    for (auto& x : th) x.join();
+                }
                 if (!read_ok.load()) {
                     (void)cudaFreeHost(pin);
                     std::fprintf(stderr, "[ncx] pinned RAM tier: pack read failed; its experts remain on PACK/pageable\n");
@@ -3117,23 +3122,28 @@ void Engine::setup_experts() {
                     if (off > 0) {
                         std::vector<uint8_t> data;
                         data.resize((size_t)off);
+                        static const bool odirect_load = std::getenv("NCX_ODIRECT_LOAD") && std::atoi(std::getenv("NCX_ODIRECT_LOAD")) != 0;
                         std::atomic<bool> read_ok{true};
-                        const int nth = (int)std::min<size_t>(16, pageable.size());
-                        std::vector<std::thread> th;
-                        th.reserve((size_t)nth);
-                        for (int t = 0; t < nth; ++t)
-                            th.emplace_back([&, t]() {
-                                for (size_t i = (size_t)t; i < pageable.size(); i += (size_t)nth) {
-                                    if (!read_ok.load(std::memory_order_relaxed)) break;
-                                    const int g = pageable[i];
-                                    const ncx::Expert& x = pack.experts[(size_t)g];
-                                    if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
-                                        read_ok.store(false, std::memory_order_relaxed);
-                                        break;
+                        if (odirect_load) {
+                            read_ok.store(pack.pread_experts_batch(pageable, data.data(), offsets), std::memory_order_relaxed);
+                        } else {
+                            const int nth = (int)std::min<size_t>(16, pageable.size());
+                            std::vector<std::thread> th;
+                            th.reserve((size_t)nth);
+                            for (int t = 0; t < nth; ++t)
+                                th.emplace_back([&, t]() {
+                                    for (size_t i = (size_t)t; i < pageable.size(); i += (size_t)nth) {
+                                        if (!read_ok.load(std::memory_order_relaxed)) break;
+                                        const int g = pageable[i];
+                                        const ncx::Expert& x = pack.experts[(size_t)g];
+                                        if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
+                                            read_ok.store(false, std::memory_order_relaxed);
+                                            break;
+                                        }
                                     }
-                                }
-                            });
-                        for (auto& t : th) t.join();
+                                });
+                            for (auto& t : th) t.join();
+                        }
                         if (!read_ok.load()) {
                             std::fprintf(stderr, "[ncx] pageable RAM tier: pack read failed; all of its experts remain on PACK\n");
                         } else {
