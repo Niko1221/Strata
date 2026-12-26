@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -102,12 +103,15 @@ inline size_t pick(const std::vector<Cand>& slots, const std::vector<int>& promp
 /// before `slot_save_into()` overwrites every byte of a 100-280 MiB slot.
 class RawBuf {
 public:
-    void resize_for_overwrite(size_t n) {
+    bool resize_for_overwrite(size_t n) {
         if (n > cap_) {
-            data_.reset(n > 0 ? new uint8_t[n] : nullptr);
+            uint8_t* p = new (std::nothrow) uint8_t[n];
+            if (p == nullptr) return false;
+            data_.reset(p);
             cap_ = n;
         }
         size_ = n;
+        return true;
     }
     uint8_t* data() { return data_.get(); }
     const uint8_t* data() const { return data_.get(); }

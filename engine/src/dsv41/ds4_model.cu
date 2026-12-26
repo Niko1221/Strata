@@ -7735,9 +7735,13 @@ struct Model::Impl {
 
     int64_t src_rows(const Src& s, int64_t at = -1) const { return (at < 0 ? pos : at) / std::max(1, s.ratio); }
 
-    // the slot's bytes: the header, the tokens, every layer's ring and partial group, every source's rows, the end
     size_t slot_bytes(int64_t at = -1) const {
-        const int64_t ep = at < 0 ? pos : at;
+        if (pos <= 0 || (int64_t) toks.size() != pos || !imgs.empty()) return 0;
+        if (at >= 0 && at != pos) {
+            if (at > pos || std::none_of(mk.begin(), mk.end(), [&](const Check& x) { return x.pos == at && x.win.size() == L.size(); }))
+                return 0;
+        } else if (slot_held) return 0;
+        const int64_t ep = (at >= 0 && at != pos) ? at : pos;
         size_t n = 8 + 8 + slot_identity().size() + 8 + (size_t) ep * 4;
         for (const Layer& l : L) n += 8 + (size_t) g.win * win_rb() + 8 + (l.c_kv ? 2 * (size_t) l.ratio * g.hd * 4 : 0);
         for (const Src& s : srcs) n += 8 + (size_t) src_rows(s, ep) * (ckv_rb() + ik_rb());
@@ -7749,7 +7753,7 @@ struct Model::Impl {
         if (!slot_pin_tried) {
             slot_pin_tried = true;
             std::string ig;
-            (void) halloc(slot_pin, kSlotPinBytes, ig);
+            if (!halloc(slot_pin, kSlotPinBytes, ig)) (void) cudaGetLastError();
         }
     }
     bool slot_copy(Dev& d, void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
@@ -7906,6 +7910,7 @@ struct Model::Impl {
     }
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at = -1) {
         const size_t need = slot_bytes(at);
+        if (need == 0) { out.clear(); return slot_save_into(nullptr, 0, err, at); }
         out.resize(need);
         const uint64_t got = slot_save_into(out.data(), out.size(), err, at);
         if (got == 0) out.clear();
