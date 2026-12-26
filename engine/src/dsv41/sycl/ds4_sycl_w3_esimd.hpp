@@ -27,8 +27,9 @@ bool w3_enabled(int dev);
 
 // 1. One-launch Masked Grouped MoE (`xe2_moe3`) for `win_experts()` (T = 1..16, full or partial VRAM).
 //    Handles Q1_0, Q4_K, IQ4_NL, IQ2_XXS/XS/S, IQ3_XXS/S (homogeneous & common mixed gate/up vs down pairs).
-//    Returns true if dispatched cleanly (including wait_ptr + shared/CPU combine into a.out).
-bool w3_win_experts_esimd(sycl::queue& q, int dev, const gguf::x3::WinArgs& a, int tg, int td);
+//    Opt-in via DS4_SYCL_W3_MOE=1 (or force=true in tests) until real-B70 silicon A/B verifies sync::look LICM fix.
+bool w3_win_experts_esimd(sycl::queue& q, int dev, const gguf::x3::WinArgs& a, int tg, int td,
+                          bool force = false, uint32_t* gave_up_out = nullptr);
 
 // 2. Wave-3 Verify / Decode GEMM (`xe2_verify_gemm_q1_0` + `xe2_iq_fast_unpack_dpas` + Q4_K / IQ4_NL).
 //    Takes FP32 activations directly (avoids separate iq_act_quant launch) for contiguous raw GGUF matrices.
@@ -60,9 +61,10 @@ bool w3_residual_rmsnorm_q8_esimd(sycl::queue& q, int dev,
                                   const float* weight, float eps, int M, int K,
                                   bool q8_k, float* norm_f32_out, uint8_t* act_out, int out_mode);
 
-// 6. Level-Zero Recorded Command-List `Replay` + 64B `Mailbox` probe & self-test helper.
+// 6. SYCL Graph (`sycl::ext::oneapi::experimental::command_graph` + 64B `Mailbox`) replay probe & self-test.
+//    Raw Level-Zero `ImmediateAppendExp` is disabled on Windows WDDM (hangs driver 32.0.101.8976 / L0 V2).
 bool w3_l0_replay_possible(sycl::queue& q, bool may_change, std::string* why = nullptr);
-bool w3_l0_replay_selftest(sycl::queue& q, int dev, int n_launches,
-                           double* eager_us_out, double* replay_us_out, std::string* msg = nullptr);
+bool w3_sycl_graph_selftest(sycl::queue& q, int dev, int n_launches,
+                            double* eager_us_out, double* graph_us_out, std::string* msg = nullptr);
 
 }  // namespace strata::ds4::sycl_w3

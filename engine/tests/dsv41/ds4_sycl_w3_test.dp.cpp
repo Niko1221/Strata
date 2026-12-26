@@ -221,25 +221,25 @@ bool test_win_moe(sycl::queue& q, int dev, int qt, const char* label, int T, siz
     wa.n_ff = FF;
     wa.limit = limit;
 
-    // Legacy path (temporarily bypass w3 via calling iq::gate_up/iq::down directly, or win_experts with DS4_SYCL_W3_MOE=0)
-    // Run legacy reference cleanly:
-    auto run_ref = [&] {
-        // Call legacy gg::win_experts internals via iq::gate_up + iq::down using gg::act_q8k
-        // Note: gg::win_experts calls w3 first, so measure reference directly via w3_win_experts vs legacy.
-        int8_t* xq = sycl::aligned_alloc_device<int8_t>(64, static_cast<size_t>(T) * 8 * D, q);
-        float* xd = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(T) * 8 * (D / 32), q);
-        gg::act_q8k(dx, T, D, xq, xd, nullptr);
-        iq::Args ia{};
-        ia.grp_ptr = dgrp_ptr; ia.grp_start = dgrp_start; ia.grp_ent = dgrp_ent; ia.n_groups = dng;
-        ia.tr[0] = tr[0]; ia.tr[1] = tr[1]; ia.tr[2] = tr[2];
-        ia.tg = qt; ia.td = qt; ia.n_embd = D; ia.n_ff = FF; ia.limit = limit;
-        ia.h = dh; ia.part = dpart; ia.xq = xq; ia.xd = xd; ia.hq = xq; ia.hd = xd;
+    // Legacy path (Wave-2 / subgroup reference)
+    int8_t* xq_ref = sycl::aligned_alloc_device<int8_t>(64, static_cast<size_t>(T) * 8 * D, q);
+    float* xd_ref = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(T) * 8 * (D / 32), q);
+    iq::Args ia{};
+    ia.grp_ptr = dgrp_ptr; ia.grp_start = dgrp_start; ia.grp_ent = dgrp_ent; ia.n_groups = dng;
+    ia.tr[0] = tr[0]; ia.tr[1] = tr[1]; ia.tr[2] = tr[2];
+    ia.tg = qt; ia.td = qt; ia.n_embd = D; ia.n_ff = FF; ia.limit = limit;
+    ia.h = dh; ia.part = dpart; ia.xq = xq_ref; ia.xd = xd_ref; ia.hq = xq_ref; ia.hd = xd_ref;
+
+    auto run_ref_gpu = [&] {
+        gg::act_q8k(dx, T, D, xq_ref, xd_ref, nullptr);
         iq::gate_up(ia, T * K_EXP, T, nullptr);
-        gg::act_q8k(dh, T * 8, FF, xq, xd, nullptr);
+        gg::act_q8k(dh, T * 8, FF, xq_ref, xd_ref, nullptr);
         iq::down(ia, T * K_EXP, T, nullptr);
-        q.wait();
-        // Combine on host for exact reference comparison
-        std::vector<float> hpart(static_cast<size_t>(T) * 8 * D), href(static_cast<size_t>(T) * D);
+    };
+    run_ref_gpu();
+    q.wait();
+    {
+        std::vector<float> hpart(static_cast<size_t>(T) * 8 * D), href_tmp(static_cast<size_t>(T) * D);
         q.memcpy(hpart.data(), dpart, hpart.size() * sizeof(float)).wait();
         for (int t = 0; t < T; ++t) {
             for (int d = 0; d < D; ++d) {
@@ -249,20 +249,19 @@ bool test_win_moe(sycl::queue& q, int dev, int qt, const char* label, int T, siz
                     const int slot = t * 8 + e;
                     if (hplan_ptr[slot] != 0ull) acc += hplan_w[slot] * hpart[static_cast<size_t>(slot) * D + d];
                 }
-                href[static_cast<size_t>(t) * D + d] = acc;
+                href_tmp[static_cast<size_t>(t) * D + d] = acc;
             }
         }
-        q.memcpy(dout_ref, href.data(), href.size() * sizeof(float)).wait();
-        sycl::free(xq, q);
-        sycl::free(xd, q);
-    };
-    run_ref();
+        q.memcpy(dout_ref, href_tmp.data(), href_tmp.size() * sizeof(float)).wait();
+    }
 
     wa.out = dout_w3;
-    const bool dispatched = w3::w3_win_experts_esimd(q, dev, wa, qt, qt);
+    uint32_t gave_up = 999u;
+    const bool dispatched = w3::w3_win_experts_esimd(q, dev, wa, qt, qt, /*force=*/true, &gave_up);
     q.wait();
     if (!dispatched) {
         std::printf("[SKIP] w3_win_experts %s (T=%d): not dispatched\n", label, T);
+        sycl::free(xq_ref, q); sycl::free(xd_ref, q);
         return true;
     }
 
@@ -272,10 +271,14 @@ bool test_win_moe(sycl::queue& q, int dev, int qt, const char* label, int T, siz
     q.wait();
     const ErrStats e = cmp_vec(href, hw3);
 
-    const double us_w3 = bench_us(q, [&] { (void) w3::w3_win_experts_esimd(q, dev, wa, qt, qt); }, 3, 15);
-    const bool ok = e.finite && e.rel_l2 < 3.5e-2f;
-    std::printf("[%s] w3_moe3 %-8s (T=%2d slack=%4zu): rel_l2=%.4g max_abs=%.4g | w3=%.1f us\n",
-                ok ? "PASS" : "FAIL", label, T, slack, e.rel_l2, e.max_abs, us_w3);
+    const double us_ref = bench_us(q, run_ref_gpu, 3, 15);
+    const double us_w3 = bench_us(q, [&] { (void) w3::w3_win_experts_esimd(q, dev, wa, qt, qt, /*force=*/true); }, 3, 15);
+    const bool ok = e.finite && gave_up == 0u && e.rel_l2 < 3.5e-2f;
+    std::printf("[%s] w3_moe3 %-8s (T=%2d slack=%4zu): gave_up=%u rel_l2=%.4g | ref=%.1f us  w3=%.1f us  (%.2fx)\n",
+                ok ? "PASS" : "FAIL", label, T, slack, gave_up, e.rel_l2, us_ref, us_w3, us_ref / us_w3);
+
+    sycl::free(xq_ref, q);
+    sycl::free(xd_ref, q);
 
     for (void* p : {(void*) dblobs, (void*) dx, (void*) dsh, (void*) dcpu, (void*) dcpu_flag, (void*) dh, (void*) dpart,
                     (void*) dout_ref, (void*) dout_w3, (void*) dplan_ptr, (void*) dplan_w, (void*) dgrp_ptr,
@@ -529,18 +532,17 @@ int main() {
     // 4. Fused Residual + RMSNorm + Q8_1
     all_ok &= test_norm3(q, dev, r);
 
-    // 5. Level-Zero Recorded Command-List Replay + Mailbox
-    double eager_us = 0.0, replay_us = 0.0;
+    // 5. SYCL command_graph + 64B Mailbox (500-token endurance + eager vs graph A/B)
+    double eager_us = 0.0, graph_us = 0.0;
     std::string rmsg;
-    if (w3::w3_l0_replay_possible(q, false, &rmsg)) {
-        const bool rep_ok = w3::w3_l0_replay_selftest(q, dev, 100, &eager_us, &replay_us, &rmsg);
-        std::printf("[%s] w3_l0_replay (100 launches): eager=%.1f us  replay=%.1f us  (%.2fx) %s\n",
-                    rep_ok ? "PASS" : "FAIL", eager_us, replay_us,
-                    replay_us > 0.0 ? eager_us / replay_us : 0.0, rmsg.c_str());
-        all_ok &= rep_ok;
-    } else {
-        std::printf("[INFO] w3_l0_replay skipped on this driver/env: %s\n", rmsg.c_str());
-    }
+    const bool gr_ok = w3::w3_sycl_graph_selftest(q, dev, 100, &eager_us, &graph_us, &rmsg);
+    std::printf("[%s] w3_sycl_graph (100 launches, 500-tok ring soak): eager=%.1f us  graph=%.1f us  (%.2fx) %s\n",
+                gr_ok ? "PASS" : "FAIL", eager_us, graph_us,
+                graph_us > 0.0 ? eager_us / graph_us : 0.0, rmsg.c_str());
+    all_ok &= gr_ok;
+    std::string l0_why;
+    const bool l0_ok = w3::w3_l0_replay_possible(q, false, &l0_why);
+    std::printf("[INFO] raw L0 Replay possible=%d (%s)\n", l0_ok ? 1 : 0, l0_why.c_str());
 
     // 6. Zero-spill audit across ALL compiled device bundles
     const size_t spills = sycl_rt::audit_all_bundle_spills(dev, true);

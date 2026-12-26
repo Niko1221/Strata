@@ -71,7 +71,8 @@ bool w3_master_on() {
     return on;
 }
 bool w3_moe_on() {
-    static const bool on = env_flag("DS4_SYCL_W3_MOE", true);
+    // Opt-in until real-B70 A/B verifies sync::look() LICM fix beats Wave-2 with gave_up == 0 and 0 B spills.
+    static const bool on = env_flag("DS4_SYCL_W3_MOE", false);
     return on;
 }
 bool w3_mv_on() {
@@ -766,31 +767,45 @@ bool w3_enabled(int dev) {
     return sycl_rt::device_info(dev).is_bmg;
 }
 
-bool w3_win_experts_esimd(sycl::queue& q, int dev, const gguf::x3::WinArgs& a, int tg, int td) {
-    if (!w3_moe_on() || !format_supported_w3(tg) || !format_supported_w3(td)) return false;
+bool w3_win_experts_esimd(sycl::queue& q, int dev, const gguf::x3::WinArgs& a, int tg, int td,
+                          bool force, uint32_t* gave_up_out) {
+    if ((!force && !w3_moe_on()) || !format_supported_w3(tg) || !format_supported_w3(td)) return false;
     W3DevState* st = nullptr;
     if (!ensure_w3(q, dev, st)) return false;
 
+    if (gave_up_out) {
+        const uint32_t zero = 0;
+        q.memcpy(st->d_state + xe::kGaveUp, &zero, sizeof(zero)).wait();
+    }
+
+    bool ok = false;
     if (tg == td) {
         switch (tg) {
-            case iq::kQ1_0:    return run_win_experts_typed<xe::RawQ1_0,    xe::RawQ1_0>(q, *st, a, tg, td);
-            case iq::kQ4_K:    return run_win_experts_typed<xe::RawQ4_K,    xe::RawQ4_K>(q, *st, a, tg, td);
-            case iq::kIQ4_NL:  return run_win_experts_typed<RawIQ4NL,       RawIQ4NL>(q, *st, a, tg, td);
-            case iq::kIQ2_XXS: return run_win_experts_typed<xe::RawIQ2_XXS, xe::RawIQ2_XXS>(q, *st, a, tg, td);
-            case iq::kIQ2_XS:  return run_win_experts_typed<xe::RawIQ2_XS,  xe::RawIQ2_XS>(q, *st, a, tg, td);
-            case iq::kIQ2_S:   return run_win_experts_typed<xe::RawIQ2_S,   xe::RawIQ2_S>(q, *st, a, tg, td);
-            case iq::kIQ3_XXS: return run_win_experts_typed<xe::RawIQ3_XXS, xe::RawIQ3_XXS>(q, *st, a, tg, td);
-            case iq::kIQ3_S:   return run_win_experts_typed<xe::RawIQ3_S,   xe::RawIQ3_S>(q, *st, a, tg, td);
-            default:           return false;
+            case iq::kQ1_0:    ok = run_win_experts_typed<xe::RawQ1_0,    xe::RawQ1_0>(q, *st, a, tg, td); break;
+            case iq::kQ4_K:    ok = run_win_experts_typed<xe::RawQ4_K,    xe::RawQ4_K>(q, *st, a, tg, td); break;
+            case iq::kIQ4_NL:  ok = run_win_experts_typed<RawIQ4NL,       RawIQ4NL>(q, *st, a, tg, td); break;
+            case iq::kIQ2_XXS: ok = run_win_experts_typed<xe::RawIQ2_XXS, xe::RawIQ2_XXS>(q, *st, a, tg, td); break;
+            case iq::kIQ2_XS:  ok = run_win_experts_typed<xe::RawIQ2_XS,  xe::RawIQ2_XS>(q, *st, a, tg, td); break;
+            case iq::kIQ2_S:   ok = run_win_experts_typed<xe::RawIQ2_S,   xe::RawIQ2_S>(q, *st, a, tg, td); break;
+            case iq::kIQ3_XXS: ok = run_win_experts_typed<xe::RawIQ3_XXS, xe::RawIQ3_XXS>(q, *st, a, tg, td); break;
+            case iq::kIQ3_S:   ok = run_win_experts_typed<xe::RawIQ3_S,   xe::RawIQ3_S>(q, *st, a, tg, td); break;
+            default:           ok = false; break;
         }
+    } else if (tg == iq::kIQ2_XXS && td == iq::kIQ3_S) {
+        ok = run_win_experts_typed<xe::RawIQ2_XXS, xe::RawIQ3_S>(q, *st, a, tg, td);
+    } else if (tg == iq::kIQ2_XXS && td == iq::kQ4_K) {
+        ok = run_win_experts_typed<xe::RawIQ2_XXS, xe::RawQ4_K>(q, *st, a, tg, td);
+    } else if (tg == iq::kIQ2_XS && td == iq::kIQ3_S) {
+        ok = run_win_experts_typed<xe::RawIQ2_XS, xe::RawIQ3_S>(q, *st, a, tg, td);
+    } else if (tg == iq::kIQ2_XS && td == iq::kQ4_K) {
+        ok = run_win_experts_typed<xe::RawIQ2_XS, xe::RawQ4_K>(q, *st, a, tg, td);
+    } else if (tg == iq::kIQ3_S && td == iq::kQ4_K) {
+        ok = run_win_experts_typed<xe::RawIQ3_S, xe::RawQ4_K>(q, *st, a, tg, td);
     }
-    // Common Unsloth / Strata mixed-precision expert layers (low-bit gate/up + higher-bit down)
-    if (tg == iq::kIQ2_XXS && td == iq::kIQ3_S) return run_win_experts_typed<xe::RawIQ2_XXS, xe::RawIQ3_S>(q, *st, a, tg, td);
-    if (tg == iq::kIQ2_XXS && td == iq::kQ4_K)  return run_win_experts_typed<xe::RawIQ2_XXS, xe::RawQ4_K>(q, *st, a, tg, td);
-    if (tg == iq::kIQ2_XS  && td == iq::kIQ3_S) return run_win_experts_typed<xe::RawIQ2_XS,  xe::RawIQ3_S>(q, *st, a, tg, td);
-    if (tg == iq::kIQ2_XS  && td == iq::kQ4_K)  return run_win_experts_typed<xe::RawIQ2_XS,  xe::RawQ4_K>(q, *st, a, tg, td);
-    if (tg == iq::kIQ3_S   && td == iq::kQ4_K)  return run_win_experts_typed<xe::RawIQ3_S,   xe::RawQ4_K>(q, *st, a, tg, td);
-    return false;
+    if (ok && gave_up_out) {
+        q.memcpy(gave_up_out, st->d_state + xe::kGaveUp, sizeof(uint32_t)).wait();
+    }
+    return ok;
 }
 
 bool w3_quant_mv_esimd(sycl::queue& q, int dev, int type,
@@ -959,52 +974,57 @@ bool w3_residual_rmsnorm_q8_esimd(sycl::queue& q, int dev,
 }
 
 bool w3_l0_replay_possible(sycl::queue& q, bool may_change, std::string* why) {
+#if defined(_WIN32)
+    (void) q;
+    (void) may_change;
+    if (why) *why = "raw Level-Zero ImmediateAppendExp disabled on Windows WDDM (hangs driver 32.0.101.8976); use SYCL command_graph";
+    return false;
+#else
     return xe::Replay::possible(q, may_change, why);
+#endif
 }
 
-bool w3_l0_replay_selftest(sycl::queue& q, int dev, int n_launches,
-                           double* eager_us_out, double* replay_us_out, std::string* msg) {
-    if (n_launches < 1) n_launches = 64;
+bool w3_sycl_graph_selftest(sycl::queue& q, int dev, int n_launches,
+                            double* eager_us_out, double* graph_us_out, std::string* msg) {
+    if (n_launches < 1) n_launches = 100;
     W3DevState* st = nullptr;
     if (!ensure_w3(q, dev, st)) {
         if (msg) *msg = "not Xe2 Battlemage or DS4_SYCL_W3=0";
         return false;
     }
-    std::string why;
-    if (!xe::Replay::possible(q, false, &why)) {
-        if (msg) *msg = why;
-        return false;
-    }
     try {
+        namespace sg = sycl::ext::oneapi::experimental;
         xe::Mailbox mb(q);
         uint32_t* d_buf = sycl::aligned_alloc_device<uint32_t>(64, 16, q);
         ReplayBumpArgs* d_args = sycl::aligned_alloc_device<ReplayBumpArgs>(64, 1, q);
         const ReplayBumpArgs ha{d_buf, mb.note()};
         q.memcpy(d_args, &ha, sizeof(ha)).wait();
 
-        xe::Replay rep(q, false);
-        rep.add<xe::Mailbox::Fetch>(sycl::nd_range<1>(1, 1), mb.args());
+        sg::command_graph<sg::graph_state::modifiable> gr(q.get_context(), q.get_device());
+        gr.begin_recording(q);
+        q.parallel_for(sycl::nd_range<1>(1, 1), xe::Mailbox::Fetch{mb.args()});
         for (int i = 0; i < n_launches; ++i) {
-            rep.add<ReplayBumpKernel>(sycl::nd_range<1>(1, 1), d_args);
+            q.parallel_for(sycl::nd_range<1>(1, 1), ReplayBumpKernel{d_args});
         }
-        rep.close();
+        gr.end_recording(q);
+        auto exec = gr.finalize();
 
-        // Correctness check across 16 consecutive tokens (verifies 8-slot ring wraparound!).
+        // Correctness + 500-token ring wraparound endurance check (8-slot Mailbox ring).
         uint32_t zero = 0;
         q.memcpy(d_buf, &zero, sizeof(zero)).wait();
         uint32_t expected = 0;
-        for (uint32_t tok = 1; tok <= 16; ++tok) {
+        for (uint32_t tok = 1; tok <= 500; ++tok) {
             xe::Note n{};
             n.v[0] = static_cast<int32_t>(tok);
             mb.post(n);
-            rep.run();
+            q.ext_oneapi_graph(exec);
             expected += static_cast<uint32_t>(n_launches) * (tok + 1u);
         }
         xe::drain(q);
         uint32_t got = 0;
         q.memcpy(&got, d_buf, sizeof(got)).wait();
 
-        // Quick host-wall A/B timing (20 iterations eager vs 20 iterations Replay)
+        // Host-wall A/B timing (20 iterations eager vs 20 iterations SYCL command_graph)
         constexpr int kIters = 20;
         xe::Note tn{};
         tn.v[0] = 1;
@@ -1020,7 +1040,7 @@ bool w3_l0_replay_selftest(sycl::queue& q, int dev, int n_launches,
         const auto t1 = std::chrono::steady_clock::now();
         for (int it = 0; it < kIters; ++it) {
             mb.post(tn);
-            rep.run();
+            q.ext_oneapi_graph(exec);
             xe::drain(q);
         }
         const auto t2 = std::chrono::steady_clock::now();
@@ -1029,7 +1049,7 @@ bool w3_l0_replay_selftest(sycl::queue& q, int dev, int n_launches,
         sycl::free(d_args, q);
 
         if (eager_us_out) *eager_us_out = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
-        if (replay_us_out) *replay_us_out = std::chrono::duration<double, std::micro>(t2 - t1).count() / kIters;
+        if (graph_us_out) *graph_us_out = std::chrono::duration<double, std::micro>(t2 - t1).count() / kIters;
         if (got != expected) {
             if (msg) *msg = "mismatch got=" + std::to_string(got) + " expected=" + std::to_string(expected);
             return false;
