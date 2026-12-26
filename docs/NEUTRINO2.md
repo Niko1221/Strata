@@ -6,16 +6,16 @@ Neutrino-2 has no picture reading (vision) and no drafter. One chat at a time (`
 
 ## The files you need
 
-One `.weights` file, with up to three sidecar files beside it:
+Keep one `.weights` file and its three sidecars in the same folder:
 
 ```
 neutrino-2-server.weights              the model itself (required)
-neutrino-2-server-rotations.f16        rotation weights (optional)
-neutrino-2-server-codebooks.f32        codebooks (optional)
-neutrino-2-server-vocab.bf16           vocabulary (optional)
+neutrino-2-server-rotations.f16        rotation weights
+neutrino-2-server-codebooks.f32        codebooks
+neutrino-2-server-vocab.bf16           vocabulary
 ```
 
-The sidecars are optional: when one is missing the engine uses its own defaults for that part and says so. A `tokenizer.json` and `chat_template.jinja` beside the model give you the chat pack; without them the engine reads the vocabulary from the `-vocab.bf16` sidecar.
+Use one set of sidecars per folder. A `tokenizer.json` and `chat_template.jinja` beside the model supply the chat pack.
 
 Put the files in Strata's models folder:
 
@@ -76,3 +76,16 @@ strata-inkling.exe --native "G:\stratamodels\neutrino-2\neutrino-2-server.weight
 The default Inkling-2-Mini path is unchanged whether or not the variable is set.
 
 `strata launch` uses the newest `strata-inkling` engine installed under your Strata components folder. A build you place there — in a folder named `<version>-<platform>-<backend>-<variant>` with its `engine-component.json` — is picked up automatically; `strata components` shows and installs engines.
+
+Set `STRATA_INK_FV51_PARALLEL_TRUNK=1` to parallelize attention weight conversion in OpenMP builds.
+Set `STRATA_INK_FV51_ATTN_CACHE_DIR` to a writable directory to reuse the converted attention weights on later starts.
+Allow about 1.2 GiB of disk space. Changes to the weights or rotation sidecar invalidate the cache.
+An optional `STRATA_INK_FV51_EXPERT_ORDER` file can seed the hot expert tier from a routing profile.
+List the expert keys (physical layer × 128 + expert index) separated by whitespace, with the most frequently routed first.
+
+On single-GPU CUDA builds with AVX2, FMA, and F16C, set `STRATA_INK_FV51_PACKED_COLD=1` to try
+the packed CPU path for cold experts during single-token decode. Strata maps the original FV51 weights
+and rotates the activations before the packed projections. The VRAM cache and prefill still use the
+transcoded S_K weights. Results can differ from S_K-only inference.
+Set `STRATA_INK_FV51_MAP_SK=1` with packed cold decode to map the existing S_K disk cache directly.
+If any layer cache is missing or invalid, Strata uses its usual host expert arena.

@@ -21,10 +21,13 @@
 
 #include "ink_fv51_codec.h"
 #include "ink_fv51_directory.h"
+#include "ink_fv51_host.h"
+#include "ink_host_avx2.h"
 #include "ink_gguf_transcode.h"
 #include "ink_manifest.h"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +81,97 @@ constexpr int kVocabUnpadded = 200058;
 constexpr int kVocabPadded = 201024;
 constexpr int kCoreStart = 6;
 constexpr int kCoreEnd = 18;
+constexpr size_t kExpertCacheHeader = 40;
+
+std::filesystem::path expert_cache_path(const std::string& weights, int layer, uint8_t code) {
+    return std::filesystem::path(weights).parent_path() / "fv51-expert-cache" /
+        ("L" + std::to_string(layer) + "-sk" + std::to_string(int(code)) + ".bin");
+}
+
+bool valid_expert_cache(const uint8_t* hdr, uint64_t size, int layer, uint8_t code,
+                        uint32_t body_bytes, uint64_t weights_size) noexcept {
+    if (size != kExpertCacheHeader + uint64_t{kNExperts} * body_bytes ||
+        std::memcmp(hdr, "STRATAFV51XC", 12) != 0 || hdr[12] != 2) return false;
+    uint32_t cached_layer, cached_code, cached_bytes;
+    uint64_t cached_weights;
+    std::memcpy(&cached_layer, hdr + 16, 4);
+    std::memcpy(&cached_code, hdr + 20, 4);
+    std::memcpy(&cached_bytes, hdr + 24, 4);
+    std::memcpy(&cached_weights, hdr + 32, 8);
+    return cached_layer == static_cast<uint32_t>(layer) && cached_code == code &&
+        cached_bytes == body_bytes && cached_weights == weights_size;
+}
+
+// Six fixed-shape BF16 projections for each physical layer.
+constexpr size_t kAttentionCacheBytes = size_t{kNPhys} * kHidden *
+    (3072 + 1024 + 1024 + 24 * 16 + 3072 + 3072) * sizeof(uint16_t);
+
+class AttentionCache {
+public:
+    AttentionCache(const std::string& weights, const std::string& rotations) {
+        const char* dir = std::getenv("STRATA_INK_FV51_ATTN_CACHE_DIR");
+        if (!dir || !*dir) return;
+        try {
+            std::string header = "STRATAFV51ATTN1\n";
+            for (const auto* path : {&weights, &rotations}) {
+                const auto file = std::filesystem::canonical(*path);
+                header += file.generic_string() + '\n' +
+                    std::to_string(std::filesystem::file_size(file)) + '\n' +
+                    std::to_string(std::filesystem::last_write_time(file).time_since_epoch().count()) + '\n';
+            }
+            std::filesystem::create_directories(dir);
+            path_ = std::filesystem::path(dir) / "fv51-attention-v1.bin";
+            in_.open(path_, std::ios::binary | std::ios::ate);
+            if (in_.tellg() == static_cast<std::streamoff>(header.size() + kAttentionCacheBytes)) {
+                std::string existing(header.size(), '\0');
+                in_.seekg(0);
+                if (in_.read(existing.data(), existing.size()) && existing == header) {
+                    std::fprintf(stderr, "[FV51] loading cached attention weights\n");
+                    return;
+                }
+            }
+            in_.close();
+            const auto time = std::chrono::steady_clock::now().time_since_epoch().count();
+            temporary_ = path_;
+            temporary_ += "." + std::to_string(time) + ".part";
+            out_.open(temporary_, std::ios::binary | std::ios::trunc);
+            if (out_) out_.write(header.data(), header.size());
+        } catch (const std::filesystem::filesystem_error& ex) {
+            std::fprintf(stderr, "[FV51] attention cache unavailable: %s\n", ex.what());
+        }
+    }
+
+    ~AttentionCache() {
+        if (temporary_.empty()) return;
+        out_.close();
+        std::error_code ec;
+        std::filesystem::remove(temporary_, ec);
+    }
+
+    bool read(uint8_t* dst, size_t bytes) {
+        return in_.is_open() && static_cast<bool>(in_.read(reinterpret_cast<char*>(dst), bytes));
+    }
+
+    void write(const uint8_t* src, size_t bytes) {
+        if (out_.is_open() && out_.write(reinterpret_cast<const char*>(src), bytes)) written_ += bytes;
+    }
+
+    void commit() {
+        if (written_ != kAttentionCacheBytes || !out_) return;
+        out_.close();
+        if (!out_) return;
+        std::error_code ec;
+        std::filesystem::rename(temporary_, path_, ec);
+        if (ec) std::fprintf(stderr, "[FV51] attention cache publish failed: %s\n", ec.message().c_str());
+        else std::fprintf(stderr, "[FV51] cached attention weights\n");
+    }
+
+private:
+    std::ifstream in_;
+    std::ofstream out_;
+    std::filesystem::path path_, temporary_;
+    size_t written_ = 0;
+};
 
 float fv51_bf16_to_f32(uint16_t h) noexcept {
     uint32_t u = static_cast<uint32_t>(h) << 16;
@@ -260,10 +354,9 @@ void encode_row_sk(const float* row, size_t n, uint8_t code, uint8_t* dst) {
 // out[r, c] = sum_k W[r, k] * MT[k, c], where MT is the pre-transposed rotation
 // (MT[k*K + c] = M[c*K + k]), i.e. out = W @ M^T. Blocked over rows so the rotation matrix
 // stays cache-resident across the row block.
-void unrotate_into(const float* W, float* out, int R, int K, const float* MT) {
+void unrotate_into(const float* W, float* out, int R, int K, const float* MT, bool parallel = false) {
     const int IB = 32;
-    std::vector<float> acc(static_cast<size_t>(IB) * K);
-    for (int i0 = 0; i0 < R; i0 += IB) {
+    const auto unrotate_block = [&](int i0, std::vector<float>& acc) {
         const int nb = std::min(IB, R - i0);
         std::fill(acc.begin(), acc.begin() + static_cast<size_t>(nb) * K, 0.0f);
         for (int k = 0; k < K; ++k) {
@@ -275,8 +368,24 @@ void unrotate_into(const float* W, float* out, int R, int K, const float* MT) {
                 for (int c = 0; c < K; ++c) a[c] += w * mrow[c];
             }
         }
-        std::memcpy(out + static_cast<size_t>(i0) * K, acc.data(), static_cast<size_t>(nb) * K * 4);
+        std::memcpy(out + static_cast<size_t>(i0) * K, acc.data(), static_cast<size_t>(nb) * K * sizeof(float));
+    };
+#ifdef _OPENMP
+    // Attention rows are independent. Expert conversion already has its own workers.
+    if (parallel) {
+        #pragma omp parallel
+        {
+            std::vector<float> acc(static_cast<size_t>(IB) * K);
+            #pragma omp for schedule(static)
+            for (int i0 = 0; i0 < R; i0 += IB) unrotate_block(i0, acc);
+        }
+        return;
     }
+#else
+    (void)parallel;
+#endif
+    std::vector<float> acc(static_cast<size_t>(IB) * K);
+    for (int i0 = 0; i0 < R; i0 += IB) unrotate_block(i0, acc);
 }
 
 // Trellis decode of one side into a rotated [rows, columns] f32 matrix.
@@ -359,7 +468,7 @@ struct Fv51Adapter::Impl {
 
     bool open(const std::string& path, InkManifest& m, std::vector<int>& dir_index_of,
               std::vector<uint16_t>& vram_load_order, std::string& err, bool keep_tokenizer);
-    bool build_trunk(InkManifest& m, std::string& err);
+    bool build_trunk(InkManifest& m, const std::string& rotations, std::string& err);
     void build_expert_dir(std::vector<int>& dir_index_of, std::vector<uint16_t>& vram_load_order);
     bool load_rotations(const std::string& path, std::string& err);
     bool load_codebooks(const std::string& path, std::string& err);
@@ -406,6 +515,128 @@ bool Fv51Adapter::read_section1(std::vector<uint8_t>& out, std::string& err) con
     (void)err;
     out = d_->sec1;
     return true;
+}
+
+struct Fv51ColdExperts::Impl {
+    struct Projection {
+        std::span<const uint8_t> packed;
+        std::vector<float> scales;
+        unsigned rate = 0;
+    };
+    struct Layer {
+        std::vector<uint16_t> gate_rotation, down_rotation;
+        struct Expert { Projection gate, down; };
+        std::vector<Expert> experts;
+    };
+    MappedFile weights;
+    std::vector<float> codebook;
+    std::vector<Layer> layers;
+    std::vector<std::unique_ptr<MappedFile>> sk_layers;
+    uint32_t sk_body_bytes = 0;
+};
+
+Fv51ColdExperts::Fv51ColdExperts() : d_(std::make_unique<Impl>()) {}
+Fv51ColdExperts::~Fv51ColdExperts() = default;
+
+std::unique_ptr<Fv51ColdExperts> Fv51Adapter::make_cold_experts(std::string& err) const {
+    if (!strata::ink::host_avx2::available()) {
+        err = "FV51 packed cold experts require AVX2, FMA, and F16C";
+        return {};
+    }
+    try {
+        auto cold = std::make_unique<Fv51ColdExperts>();
+        auto& dst = *cold->d_;
+        if (!dst.weights.open(d_->weights_path, err)) return {};
+        dst.codebook = d_->codebook;
+        dst.layers.resize(kNPhys);
+        const std::span<const uint8_t> weights(dst.weights.base, dst.weights.size);
+        auto load_rotation = [&](int layer, char side, int width, std::vector<uint16_t>& out) {
+            const auto [dimension, offset] = d_->rot_index.at({layer, side});
+            if (dimension != width) throw std::runtime_error("FV51: packed expert rotation shape mismatch");
+            const auto* input = reinterpret_cast<const uint16_t*>(d_->rot_blob.data() + offset);
+            out.resize(static_cast<size_t>(width) * width);
+            // W_canonical = W_packed * M^T, so rotate the activation by M^T.
+            for (int row = 0; row < width; ++row)
+                for (int col = 0; col < width; ++col)
+                    out[static_cast<size_t>(row) * width + col] = input[static_cast<size_t>(col) * width + row];
+        };
+        auto load_projection = [&](int layer, int expert, bool gate, Fv51ColdExperts::Impl::Projection& out) {
+            const auto view = d_->directory->expert(weights, layer, gate, expert);
+            const unsigned columns = gate ? kHidden : kInter;
+            if (view.rows != kHidden || view.columns != columns)
+                throw std::runtime_error("FV51: packed cold projection shape mismatch");
+            out.packed = weights.subspan(view.packed.offset, view.packed.size);
+            out.rate = view.rate;
+            out.scales.resize(view.rows);
+            const uint8_t* raw = weights.data() + view.scales_f16.offset;
+            for (unsigned row = 0; row < view.rows; ++row) {
+                uint16_t half;
+                std::memcpy(&half, raw + row * sizeof(half), sizeof(half));
+                out.scales[row] = transcode::fp16_bits_to_f32(half);
+            }
+        };
+        for (int layer = 0; layer < kNPhys; ++layer) {
+            auto& out = dst.layers[layer];
+            load_rotation(layer, 'g', kHidden, out.gate_rotation);
+            load_rotation(layer, 'd', kInter, out.down_rotation);
+            out.experts.resize(kNExperts);
+            for (int expert = 0; expert < kNExperts; ++expert) {
+                load_projection(layer, expert, true, out.experts[expert].gate);
+                load_projection(layer, expert, false, out.experts[expert].down);
+            }
+        }
+        const char* mapped_sk = std::getenv("STRATA_INK_FV51_MAP_SK");
+        const char* cache_enabled = std::getenv("STRATA_INK_FV51_CACHE");
+        if (mapped_sk && std::strcmp(mapped_sk, "1") == 0 && (!cache_enabled || cache_enabled[0] != '0')) {
+            std::vector<std::unique_ptr<MappedFile>> layers;
+            const auto code = static_cast<strata::quant::sk::SkCode>(d_->sk_code);
+            uint32_t dn_offset = 0;
+            transcode::transcoded_sk_expert_layout(code, code, kHidden, kInter, dn_offset, dst.sk_body_bytes);
+            for (int layer = 0; layer < kNPhys; ++layer) {
+                auto mapped = std::make_unique<MappedFile>();
+                std::string map_err;
+                if (!mapped->open(expert_cache_path(d_->weights_path, layer, d_->sk_code).string(), map_err) ||
+                    !valid_expert_cache(mapped->base, mapped->size, layer, d_->sk_code,
+                                        dst.sk_body_bytes, dst.weights.size)) break;
+                layers.push_back(std::move(mapped));
+            }
+            if (layers.size() == kNPhys) dst.sk_layers.swap(layers);
+            else std::fprintf(stderr, "[FV51] incomplete S_K disk cache; using the host expert arena\n");
+        }
+        return cold;
+    } catch (const std::exception& ex) {
+        err = std::string("FV51: cannot prepare packed cold experts: ") + ex.what();
+        return {};
+    }
+}
+
+bool Fv51ColdExperts::has_mapped_sk() const noexcept { return !d_->sk_layers.empty(); }
+
+const uint8_t* Fv51ColdExperts::mapped_sk_body(int layer, int expert) const noexcept {
+    return d_->sk_layers[layer]->base + kExpertCacheHeader + size_t(expert) * d_->sk_body_bytes;
+}
+
+void Fv51ColdExperts::rotate_gate(int layer, const float* input, float* rotated) const noexcept {
+    strata::ink::host_avx2::rotate_fv51(d_->layers[layer].gate_rotation.data(), input, rotated, kHidden);
+}
+
+bool Fv51ColdExperts::evaluate(int layer, int expert, const float* rotated, float* output,
+                              float situ_beta, float situ_limit) const noexcept {
+    const auto& physical = d_->layers[layer];
+    const auto& weights = physical.experts[expert];
+    float gate_up[kHidden], activated[kInter], rotated_down[kInter];
+    if (!fv51::project_host(weights.gate.packed, weights.gate.scales, d_->codebook,
+                            {rotated, kHidden}, gate_up, weights.gate.rate)) return false;
+    for (int i = 0; i < kInter; ++i) {
+        const float gate = gate_up[i];
+        const float up = gate_up[kInter + i];
+        const float sig = 1.0f / (1.0f + std::exp(-gate));
+        activated[i] = (situ_beta * std::tanh(gate / situ_beta) * sig) *
+                       (situ_limit * std::tanh(up / situ_limit));
+    }
+    strata::ink::host_avx2::rotate_fv51(physical.down_rotation.data(), activated, rotated_down, kInter);
+    return fv51::project_host(weights.down.packed, weights.down.scales, d_->codebook,
+                              rotated_down, {output, kHidden}, weights.down.rate);
 }
 
 bool Fv51Adapter::read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out,
@@ -502,7 +733,7 @@ bool Fv51Adapter::Impl::open(const std::string& path, InkManifest& m, std::vecto
     for (int il = 5; il < kNPhys; il += 6) m.c.is_swa[il] = 0;  // layers 5, 11, 17, 23 are global
     m.c.build_visit_schedule();
 
-    if (!build_trunk(m, err)) return false;
+    if (!build_trunk(m, rot_path, err)) return false;
     std::fprintf(stderr, "FV51DBG: trunk built (%zu bytes)\n", sec1.size());
     build_expert_dir(dir_index_of, vram_load_order);
     std::fprintf(stderr, "FV51DBG: expert dir built (%zu entries)\n", expert_dir->size());
@@ -837,7 +1068,7 @@ bool Fv51Adapter::Impl::decode_nf4_attention(const std::string& section, std::ve
 
 // ---------------------------------------------------------------------------
 
-bool Fv51Adapter::Impl::build_trunk(InkManifest& m, std::string& err) {
+bool Fv51Adapter::Impl::build_trunk(InkManifest& m, const std::string& rotations, std::string& err) {
     auto align64 = [](size_t x) -> size_t { return (x + 63u) & ~size_t(63u); };
     auto add_f32 = [&](const std::string& name, const std::vector<float>& vals,
                        const std::vector<int64_t>& shape) {
@@ -852,26 +1083,6 @@ bool Fv51Adapter::Impl::build_trunk(InkManifest& m, std::string& err) {
         ti.off = off;
         ti.bytes = nb;
         m.trunk[name] = std::move(ti);
-    };
-    auto add_bf16_from_f32 = [&](const std::string& name, const std::vector<float>& vals,
-                                 const std::vector<int64_t>& shape) {
-        const size_t off = align64(sec1.size());
-        const size_t nb = vals.size() * sizeof(uint16_t);
-        sec1.resize(off + nb, 0);
-        uint16_t* dst = reinterpret_cast<uint16_t*>(sec1.data() + off);
-        for (size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
-        TInfo ti;
-        ti.name = name;
-        ti.fmt = F_BF16;
-        ti.shape = shape;
-        ti.off = off;
-        ti.bytes = nb;
-        m.trunk[name] = std::move(ti);
-    };
-    // A [rows, cols] BF16 matrix straight from an f32 decode.
-    auto add_bf16_mat = [&](const std::string& name, const std::vector<float>& vals, int64_t rows,
-                            int64_t cols) {
-        add_bf16_from_f32(name, vals, {rows, cols});
     };
     // A [rows, cols] BF16 matrix copied raw from a bf16 side entry (already bf16 bytes).
     auto add_bf16_mat_raw = [&](const std::string& name, const std::string& side_name, int64_t rows,
@@ -975,20 +1186,58 @@ bool Fv51Adapter::Impl::build_trunk(InkManifest& m, std::string& err) {
     // Un-rotate a decoded attention matrix into canonical space: canon = stored @ M^T,
     // the same convention the expert bodies use. M comes from the rotations sidecar
     // (side 'a': shared q/k/v/o_gate/rpb at K=2304; side 'o': o_proj at K=3072).
+    const char* parallel_trunk = std::getenv("STRATA_INK_FV51_PARALLEL_TRUNK");
+    const bool parallel_attention = parallel_trunk && std::strcmp(parallel_trunk, "1") == 0;
+    std::vector<float> attention_mt;
+    int rotation_layer = -1;
+    char rotation_side = 0;
     auto unrotate_attn = [&](int il, std::vector<float>& mat, int R, int K, char side) {
-        const auto it = rot_index.find({il, side});
-        if (it == rot_index.end() || it->second.first != K) {
-            err = "FV51: missing attention rotation '" + std::string(1, side) + "' for layer " + std::to_string(il);
-            return false;
+        if (rotation_layer != il || rotation_side != side) {
+            const auto it = rot_index.find({il, side});
+            if (it == rot_index.end() || it->second.first != K) {
+                err = "FV51: missing attention rotation '" + std::string(1, side) + "' for layer " + std::to_string(il);
+                return false;
+            }
+            const auto* rotation = reinterpret_cast<const uint16_t*>(rot_blob.data() + it->second.second);
+            attention_mt.resize(static_cast<size_t>(K) * K);
+            for (int r = 0; r < K; ++r)
+                for (int c = 0; c < K; ++c)
+                    attention_mt[static_cast<size_t>(c) * K + r] =
+                        transcode::fp16_bits_to_f32(rotation[static_cast<size_t>(r) * K + c]);
+            rotation_layer = il;
+            rotation_side = side;
         }
-        const uint16_t* m = reinterpret_cast<const uint16_t*>(rot_blob.data() + it->second.second);
-        std::vector<float> MT(static_cast<size_t>(K) * K);  // MT[k*K + c] = M[c*K + k]
-        for (int r = 0; r < K; ++r)
-            for (int c = 0; c < K; ++c)
-                MT[static_cast<size_t>(c) * K + r] = transcode::fp16_bits_to_f32(m[static_cast<size_t>(r) * K + c]);
         std::vector<float> canon(static_cast<size_t>(R) * K);
-        unrotate_into(mat.data(), canon.data(), R, K, MT.data());
+        unrotate_into(mat.data(), canon.data(), R, K, attention_mt.data(), parallel_attention);
         mat.swap(canon);
+        return true;
+    };
+    AttentionCache attention_cache(weights_path, rotations);
+    auto add_attention = [&](int il, const std::string& name, const std::string& section, int rows, int cols, char side) {
+        const size_t elements = static_cast<size_t>(rows) * cols;
+        const size_t bytes = elements * sizeof(uint16_t);
+        const size_t off = align64(sec1.size());
+        sec1.resize(off + bytes, 0);
+        auto* dst = sec1.data() + off;
+        if (!attention_cache.read(dst, bytes)) {
+            std::vector<float> mat;
+            if (!decode_nf4_attention(section, mat, err)) return false;
+            if (mat.size() != elements) {
+                err = "FV51: unexpected attention shape for " + section;
+                return false;
+            }
+            if (!unrotate_attn(il, mat, rows, cols, side)) return false;
+            auto* bf16 = reinterpret_cast<uint16_t*>(dst);
+            for (size_t i = 0; i < elements; ++i) bf16[i] = f32_to_bf16(mat[i]);
+            attention_cache.write(dst, bytes);
+        }
+        TInfo ti;
+        ti.name = name;
+        ti.fmt = F_BF16;
+        ti.shape = {rows, cols};
+        ti.off = off;
+        ti.bytes = bytes;
+        m.trunk[name] = std::move(ti);
         return true;
     };
 
@@ -999,25 +1248,12 @@ bool Fv51Adapter::Impl::build_trunk(InkManifest& m, std::string& err) {
         const std::string p = "model.llm.layers." + std::to_string(il) + ".";
         const bool is_swa = (m.c.is_swa[il] != 0);
 
-        std::vector<float> mat;
-        if (!decode_nf4_attention(asec + "self_attn.q_proj.linear", mat, err)) return false;
-        if (!unrotate_attn(il, mat, 3072, D, 'a')) return false;
-        add_bf16_mat(p + "attn.wq_du.weight", mat, 3072, D);
-        if (!decode_nf4_attention(asec + "self_attn.k_proj.linear", mat, err)) return false;
-        if (!unrotate_attn(il, mat, 1024, D, 'a')) return false;
-        add_bf16_mat(p + "attn.wk_dv.weight", mat, 1024, D);
-        if (!decode_nf4_attention(asec + "self_attn.v_proj.linear", mat, err)) return false;
-        if (!unrotate_attn(il, mat, 1024, D, 'a')) return false;
-        add_bf16_mat(p + "attn.wv_dv.weight", mat, 1024, D);
-        if (!decode_nf4_attention(asec + "self_attn.relative_position_bias.linear", mat, err)) return false;
-        if (!unrotate_attn(il, mat, 24 * 16, D, 'a')) return false;
-        add_bf16_mat(p + "attn.wr_du.weight", mat, 24 * 16, D);
-        if (!decode_nf4_attention(asec + "self_attn.o_proj.gate_proj", mat, err)) return false;
-        if (!unrotate_attn(il, mat, 3072, D, 'a')) return false;
-        add_bf16_mat(p + "attn.gate_attn.weight", mat, 3072, D);
-        if (!decode_nf4_attention(asec + "self_attn.o_proj.linear", mat, err)) return false;
-        if (!unrotate_attn(il, mat, D, 3072, 'o')) return false;
-        add_bf16_mat(p + "attn.wo_ud.weight", mat, D, 3072);
+        if (!add_attention(il, p + "attn.wq_du.weight", asec + "self_attn.q_proj.linear", 3072, D, 'a') ||
+            !add_attention(il, p + "attn.wk_dv.weight", asec + "self_attn.k_proj.linear", 1024, D, 'a') ||
+            !add_attention(il, p + "attn.wv_dv.weight", asec + "self_attn.v_proj.linear", 1024, D, 'a') ||
+            !add_attention(il, p + "attn.wr_du.weight", asec + "self_attn.relative_position_bias.linear", 24 * 16, D, 'a') ||
+            !add_attention(il, p + "attn.gate_attn.weight", asec + "self_attn.o_proj.gate_proj", 3072, D, 'a') ||
+            !add_attention(il, p + "attn.wo_ud.weight", asec + "self_attn.o_proj.linear", D, 3072, 'o')) return false;
 
         if (!add_bf16_mat_raw(p + "attn.attn_sink_proj.weight", lp + "self_attn.sink_proj.weight", 24, D)) return false;
         if (!add_f32_side_mat(p + "mlp.gate.weight", lp + "mlp.gate.weight", {128, D})) return false;
@@ -1072,6 +1308,7 @@ bool Fv51Adapter::Impl::build_trunk(InkManifest& m, std::string& err) {
             }
         }
     }
+    attention_cache.commit();
     return true;
 }
 
@@ -1109,6 +1346,33 @@ void Fv51Adapter::Impl::build_expert_dir(std::vector<int>& dir_index_of, std::ve
     for (int il = kCoreEnd; il < kNPhys; ++il)
         for (int e = 0; e < kNExperts; ++e)
             vram_load_order.push_back(static_cast<uint16_t>(il * kNExperts + e));
+    if (const char* path = std::getenv("STRATA_INK_FV51_EXPERT_ORDER")) {
+        // Optional routing profile: whitespace-separated keys, hottest first.
+        // Unlisted experts retain their normal relative order.
+        std::ifstream profile(path);
+        std::vector<uint16_t> ordered;
+        ordered.reserve(vram_load_order.size());
+        std::vector<bool> seen(vram_load_order.size(), false);
+        for (std::string value; profile >> value;) {
+            char* end = nullptr;
+            const long key = std::strtol(value.c_str(), &end, 10);
+            if (end == value.c_str() || *end || key < 0 ||
+                static_cast<size_t>(key) >= seen.size() || seen[key]) {
+                std::fprintf(stderr, "[FV51] ignoring invalid expert order: %s\n", path);
+                return;
+            }
+            seen[key] = true;
+            ordered.push_back(static_cast<uint16_t>(key));
+        }
+        if (!profile.eof() || ordered.empty()) {
+            std::fprintf(stderr, "[FV51] ignoring unreadable or empty expert order: %s\n", path);
+            return;
+        }
+        std::fprintf(stderr, "[FV51] expert order from profile: %zu experts\n", ordered.size());
+        for (uint16_t key : vram_load_order)
+            if (!seen[key]) ordered.push_back(key);
+        vram_load_order.swap(ordered);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,16 +1400,6 @@ void Fv51Adapter::Impl::ensure_layer(int il, std::string& err) const {
             }
         }
     };
-    std::fprintf(stderr, "FV51DBG: ensure_layer %d start\n", il);
-    try {
-        build_mt('g', kHidden, mt_gu);
-        build_mt('d', kInter, mt_dn);
-    } catch (const std::exception& ex) {
-        err = ex.what();
-        return;
-    }
-    std::fprintf(stderr, "FV51DBG: ensure_layer %d rotations ready\n", il);
-
     // Disk cache: the decoded S_K bodies live in a folder beside the weights, so a
     // second run skips the CPU trellis pass entirely. STRATA_INK_FV51_CACHE=0 turns
     // it off; deleting the folder (or changing STRATA_INK_FV51_SK_CODE / the weights)
@@ -1160,9 +1414,8 @@ void Fv51Adapter::Impl::ensure_layer(int il, std::string& err) const {
                 static_cast<strata::quant::sk::SkCode>(sk_code),
                 static_cast<strata::quant::sk::SkCode>(sk_code),
                 kHidden, kInter, dn_off, body_bytes);
-            auto cdir = std::filesystem::path(weights_path).parent_path() / "fv51-expert-cache";
-            std::filesystem::create_directories(cdir);
-            cache_file = cdir / ("L" + std::to_string(il) + "-sk" + std::to_string(int(sk_code)) + ".bin");
+            cache_file = expert_cache_path(weights_path, il, sk_code);
+            std::filesystem::create_directories(cache_file.parent_path());
         } catch (...) {
             cache_on = false;
         }
@@ -1172,32 +1425,34 @@ void Fv51Adapter::Impl::ensure_layer(int il, std::string& err) const {
         // 20, u32 body_bytes at 24, u64 weights size at 32; then kNExperts bodies.
         std::ifstream cf(cache_file, std::ios::binary | std::ios::ate);
         const auto csize = cf.tellg();
-        if (csize >= 40) {
+        if (csize >= static_cast<std::streamoff>(kExpertCacheHeader)) {
             cf.seekg(0);
-            char hdr[40] = {};
-            cf.read(hdr, 40);
-            uint32_t c_il = 0, c_sk = 0, c_bb = 0;
-            uint64_t c_ws = 0;
-            std::memcpy(&c_il, hdr + 16, 4);
-            std::memcpy(&c_sk, hdr + 20, 4);
-            std::memcpy(&c_bb, hdr + 24, 4);
-            std::memcpy(&c_ws, hdr + 32, 8);
-            if (std::memcmp(hdr, "STRATAFV51XC", 12) == 0 && static_cast<uint8_t>(hdr[12]) == 2 &&
-                c_il == static_cast<uint32_t>(il) && c_sk == sk_code && c_bb == body_bytes &&
-                c_ws == weights.size && csize == 40 + static_cast<ptrdiff_t>(kNExperts) * body_bytes) {
+            uint8_t hdr[kExpertCacheHeader] = {};
+            if (cf.read(reinterpret_cast<char*>(hdr), sizeof(hdr)) &&
+                valid_expert_cache(hdr, static_cast<uint64_t>(csize), il, sk_code, body_bytes, weights.size)) {
                 cache_bodies.assign(kNExperts, std::vector<uint8_t>());
                 for (int e = 0; e < kNExperts; ++e) {
                     cache_bodies[static_cast<size_t>(e)].resize(body_bytes);
                     cf.read(reinterpret_cast<char*>(cache_bodies[static_cast<size_t>(e)].data()),
                             static_cast<std::streamsize>(body_bytes));
                 }
-                cache_layer = il;
-                std::fprintf(stderr, "FV51DBG: layer %d cache hit\n", il);
-                return;
+                if (cf) {
+                    cache_layer = il;
+                    std::fprintf(stderr, "FV51DBG: layer %d cache hit\n", il);
+                    return;
+                }
             }
         }
     }
 
+    std::fprintf(stderr, "FV51DBG: ensure_layer %d start\n", il);
+    try {
+        build_mt('g', kHidden, mt_gu);
+        build_mt('d', kInter, mt_dn);
+    } catch (const std::exception& ex) {
+        err = ex.what();
+        return;
+    }
     cache_bodies.assign(kNExperts, std::vector<uint8_t>());
     std::atomic<int> next {0};
     std::atomic<bool> failed {false};

@@ -20,6 +20,7 @@
 #include "../ink_cold_store.hpp"
 #include "../ink_elastic_sec4.hpp"
 #include "../ink_host_avx2.h"
+#include "../ink_fv51_source.h"
 #include "../ink_host_avx512.h"
 #include "strata/platform/commit.hpp"
 #include "strata/core/moe_wave_plan.hpp"
@@ -1483,6 +1484,9 @@ struct InkHybridEngine {
     // Pinned or pageable host expert table (all 3072 experts; body != nullptr for RAM-resident, cold_ssd == true for GPU+SSD Only)
     // On Windows WDDM / tight RAM hosts (#6520), falls back cleanly to pageable VirtualAlloc/mmap + pinned bounce ring!
     std::vector<InkHostExpertMeta> host_meta;  // [24 * 128]
+    std::unique_ptr<ink2::Fv51ColdExperts> fv51_cold;
+    float fv51_gate_input[kInkHidden];
+    std::atomic<uint64_t> fv51_packed_jobs{0};
     uint8_t* h_sec4_pinned   = nullptr;
     uint8_t* h_sec4_pageable = nullptr;
     uint8_t* h_hot_pinned = nullptr;
@@ -2129,6 +2133,11 @@ struct InkHybridEngine {
         const int key = cur_layer * n_experts + cur_eid[j];
         const auto& hm = host_meta[key];
         float* ydst = const_cast<float*>(h_bell->y[cur_slot_k[j]]);
+        if (fv51_cold && fv51_cold->evaluate(cur_layer, cur_eid[j], fv51_gate_input,
+                                              ydst, kInkSituBeta, kInkSituLb)) {
+            fv51_packed_jobs.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (hm.body != nullptr) {
             host_eval::eval_expert_f32_h(hm, cur_x, ydst);
         } else if (hm.cold_ssd && cold_store && cur_cold_slot[j] >= 0 && cur_cold_ptr[j] != nullptr) {
@@ -2194,6 +2203,7 @@ struct InkHybridEngine {
         dec_share_user = dec_pcie_share;
         prof_on = std::getenv("STRATA_INK_CPU_PROF") != nullptr;
         if (const char* e = std::getenv("STRATA_INK_EXACT")) lane_pref = (e[0] != '0') ? 1 : 2;
+        if (fv51_cold) lane_pref = 2;
         set_lane(lane_pref == 1);
         if (lane_pref != 0)
             std::fprintf(stderr, "[InkHybrid] cold experts: %s\n", lane_pref == 1 ? "copied into the card and computed by its kernels (STRATA_INK_EXACT=1: the same bits wherever an expert lives)"
@@ -2334,8 +2344,9 @@ struct InkHybridEngine {
                     }
                 }
                 std::memcpy(cur_x, const_cast<const float*>(h_bell->x), kInkHidden * sizeof(float));
+                if (fv51_cold) fv51_cold->rotate_gate(cur_layer, cur_x, fv51_gate_input);
                 work_done.store(0, std::memory_order_relaxed);
-                if (plan_row_tasks()) {   // the experts' rows are shared by all the threads (the latency of a visit is its slowest chunk, not its slowest expert)
+                if (!fv51_cold && plan_row_tasks()) {   // the experts' rows are shared by all the threads (the latency of a visit is its slowest chunk, not its slowest expert)
                     const auto tq1 = std::chrono::steady_clock::now();
                     work_mode = 2;
                     work_gen.fetch_add(1, std::memory_order_release);
@@ -2603,6 +2614,8 @@ struct InkHybridEngine {
     // Plan the pool. key_bytes[key] = body bytes of the expert (0 = not eligible), order_keys = load order (most wanted first),
     // budget = bytes of the pool. Returns how many experts start in the card; sets tier_pool_bytes. Allocates nothing on the card.
     int tier_plan(const std::vector<size_t>& key_bytes, const std::vector<int>& order_keys, size_t budget, const std::vector<double>& key_w) {
+        // The per-class policy snapshots its swap cap in init(), before tier_alloc().
+        if (const char* e = std::getenv("STRATA_INK_TIER_SWAPS")) tier_swaps_per_round = std::max(1, std::atoi(e));
         tclass.clear();
         key_class.assign(key_bytes.size(), -1);
         key_local.assign(key_bytes.size(), -1);
@@ -2711,7 +2724,6 @@ struct InkHybridEngine {
         if (d_want_keys) { cudaFree(d_want_keys); d_want_keys = nullptr; }
         if (d_n_want) { cudaFree(d_n_want); d_n_want = nullptr; }
         if (const char* e = std::getenv("STRATA_INK_TIER_ROWS")) tier_round_rows = std::max(1, std::atoi(e));
-        if (const char* e = std::getenv("STRATA_INK_TIER_SWAPS")) tier_swaps_per_round = std::max(1, std::atoi(e));
         tier_log = std::getenv("STRATA_INK_TIER_LOG") != nullptr;
         tier_on = true;
         n_promo_slots = 0;
@@ -2890,6 +2902,11 @@ struct InkHybridEngine {
             for (auto& w : workers) if (w.joinable()) w.join();
             workers.clear();
             active = false;
+        }
+        if (fv51_cold) {
+            std::fprintf(stderr, "[FV51] packed CPU expert evaluations: %llu\n",
+                         (unsigned long long)fv51_packed_jobs.exchange(0, std::memory_order_relaxed));
+            fv51_cold.reset();
         }
         if (h_hot_pinned) {
             if (pf_dma_st) cudaStreamSynchronize(pf_dma_st);

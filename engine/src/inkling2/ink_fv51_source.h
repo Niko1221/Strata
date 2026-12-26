@@ -24,6 +24,22 @@ namespace ink2 {
 
 struct InkManifest;
 
+class Fv51ColdExperts {
+public:
+    Fv51ColdExperts();
+    ~Fv51ColdExperts();
+    void rotate_gate(int layer, const float* input, float* rotated) const noexcept;
+    bool evaluate(int layer, int expert, const float* rotated, float* output,
+                  float situ_beta, float situ_limit) const noexcept;
+    bool has_mapped_sk() const noexcept;
+    const uint8_t* mapped_sk_body(int layer, int expert) const noexcept;
+
+private:
+    friend struct Fv51Adapter;
+    struct Impl;
+    std::unique_ptr<Impl> d_;
+};
+
 struct Fv51Adapter {
     // Filled by open_into(): one entry per physical layer x expert, in layer order.
     std::vector<strata::artifact::StrataExpertEntry> expert_dir;
@@ -42,6 +58,7 @@ struct Fv51Adapter {
 
     bool read_section1(std::vector<uint8_t>& out, std::string& err) const;
     bool read_expert_body(size_t dir_index, int n_experts, std::vector<uint8_t>& out, std::string& err) const;
+    std::unique_ptr<Fv51ColdExperts> make_cold_experts(std::string& err) const;
 
     Fv51Adapter();
     ~Fv51Adapter();

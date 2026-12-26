@@ -4,8 +4,11 @@
 // never execute an AVX2/FMA instruction.
 // MIT License - Copyright (c) 2026 Strata contributors
 #include "ink_host_avx2.h"
+#include "ink_fv51_codec.h"
 #include "strata/quant/isa.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -28,6 +31,55 @@ bool available() noexcept {
 #if defined(INK_TU_HAS_AVX2)
 
 namespace {
+
+template<unsigned Rate>
+constexpr auto fv51_windows() noexcept {
+    using namespace ink2::fv51;
+    std::array<StateWindow, symbols_per_tile> windows{};
+    for (int symbol = 0; symbol < symbols_per_tile; ++symbol)
+        windows[symbol] = state_window<Rate>(symbol);
+    return windows;
+}
+
+template<unsigned Rate>
+void project_fv51_rows(const uint8_t* packed, const float* scales, const float* codebook,
+                       const float* input, size_t columns, float* output, size_t rows) noexcept {
+    using namespace ink2::fv51;
+    constexpr size_t tile_bytes = 18 * Rate;
+    static constexpr auto windows = fv51_windows<Rate>();
+    const size_t tiles_per_row = columns / columns_per_tile;
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i rounding = _mm256_set1_epi32(0x7fff);
+    const __m256i bf16_mask = _mm256_set1_epi32(-65536);
+    for (size_t row = 0; row < rows; row += 2) {
+        const size_t other = std::min(row + 1, rows - 1);
+        __m256 accum = _mm256_setzero_ps();
+        const __m256 scale = _mm256_set_m128(_mm_set1_ps(scales[other]), _mm_set1_ps(scales[row]));
+        for (size_t t = 0; t < tiles_per_row; ++t) {
+            const auto* tile = packed + (row * tiles_per_row + t) * tile_bytes;
+            const auto* other_tile = packed + (other * tiles_per_row + t) * tile_bytes;
+            const auto* activation = input + t * columns_per_tile;
+            for (int symbol = 0; symbol < symbols_per_tile; ++symbol) {
+                const auto& window = windows[symbol];
+                const __m128 weights0 = _mm_loadu_ps(codebook + 4u * state_from_window(tile, window));
+                const __m128 weights1 = _mm_loadu_ps(codebook + 4u * state_from_window(other_tile, window));
+                const __m256 scaled = _mm256_mul_ps(_mm256_set_m128(weights1, weights0), scale);
+                const __m256i bits = _mm256_castps_si256(scaled);
+                const __m256i tie = _mm256_and_si256(_mm256_srli_epi32(bits, 16), one);
+                const __m256i bf16 = _mm256_and_si256(
+                    _mm256_add_epi32(_mm256_add_epi32(bits, rounding), tie), bf16_mask);
+                // Each half keeps the scalar kernel's sum order for one row.
+                accum = _mm256_fmadd_ps(_mm256_castsi256_ps(bf16),
+                                       _mm256_broadcast_ps(reinterpret_cast<const __m128*>(activation + 4 * symbol)),
+                                       accum);
+            }
+        }
+        float sums[8];
+        _mm256_storeu_ps(sums, accum);
+        output[row] = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+        if (other != row) output[other] = (sums[4] + sums[5]) + (sums[6] + sums[7]);
+    }
+}
 
 // Format constants matching InkFmt in ink_cuda.cuh
 constexpr int kFmtS1_5 = 1;
@@ -505,8 +557,37 @@ bool dot_sk_pair_multi(const uint8_t* row, int fmt, int sb_bytes, const uint8_t*
     return true;
 }
 
+bool project_fv51(const uint8_t* packed, const float* scales, const float* codebook,
+                  const float* input, size_t columns, float* output, size_t rows, unsigned rate) noexcept {
+    switch (rate) {
+        case 4: project_fv51_rows<4>(packed, scales, codebook, input, columns, output, rows); return true;
+        case 5: project_fv51_rows<5>(packed, scales, codebook, input, columns, output, rows); return true;
+        case 6: project_fv51_rows<6>(packed, scales, codebook, input, columns, output, rows); return true;
+        case 7: project_fv51_rows<7>(packed, scales, codebook, input, columns, output, rows); return true;
+        case 8: project_fv51_rows<8>(packed, scales, codebook, input, columns, output, rows); return true;
+        default: return false;
+    }
+}
+
+void rotate_fv51(const uint16_t* matrix, const float* input, float* output, int width) noexcept {
+    // Both supported FV51 widths are divisible by 32.
+    for (int row = 0; row < width; ++row, matrix += width) {
+        __m256 sums[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+        for (int col = 0; col < width; col += 32) {
+            for (int lane = 0; lane < 4; ++lane) {
+                const int start = col + 8 * lane;
+                const __m128i half = _mm_loadu_si128(reinterpret_cast<const __m128i*>(matrix + start));
+                sums[lane] = _mm256_fmadd_ps(_mm256_cvtph_ps(half), _mm256_loadu_ps(input + start), sums[lane]);
+            }
+        }
+        output[row] = avx2_hsum_ps(_mm256_add_ps(_mm256_add_ps(sums[0], sums[1]), _mm256_add_ps(sums[2], sums[3])));
+    }
+}
+
 #else
 
+void rotate_fv51(const uint16_t*, const float*, float*, int) noexcept {}
+bool project_fv51(const uint8_t*, const float*, const float*, const float*, size_t, float*, size_t, unsigned) noexcept { return false; }
 bool dot_sk_row_multi(const uint8_t*, int, int, int, const uint8_t* const*, int, float*) noexcept { return false; }
 bool dot_sk_pair_multi(const uint8_t*, int, int, const uint8_t* const*, int, float*, float*) noexcept { return false; }
 float dot_sf4_row(const uint8_t*, const uint8_t*, float, const float*, int, const float*) noexcept { return 0.0f; }

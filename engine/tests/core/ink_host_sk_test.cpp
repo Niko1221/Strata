@@ -3,6 +3,7 @@
 // No GPU. On a CPU without AVX2 (or a build without the AVX2 unit) the kernels are unavailable and the test passes by skipping.
 #include "ink_host_avx2.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -198,6 +199,44 @@ int main() {
         float out[1];
         CHECK(!host_avx2::dot_sk_row_multi(row.data(), 8, 262, 9, xp, 1, out));
         CHECK(!host_avx2::dot_sk_row_multi(row.data(), 1, 58, 9, xp, 1, out));
+    }
+    // Independent bit reader for the packed FV51 SIMD path, including an odd
+    // row tail and state windows that wrap around the start of a tile.
+    {
+        constexpr int tiles_per_row = 2, rows = 3, columns = 576 * tiles_per_row;
+        std::vector<float> codebook(65536 * 4), input(columns);
+        const float scales[rows] = {0.037f, 0.091f, 0.185f};
+        for (auto& x : codebook) x = static_cast<float>(int(rnd() % 129u) - 64) / 32.0f;
+        for (auto& x : input) x = static_cast<float>(int(rnd() % 129u) - 64) / 128.0f;
+        for (unsigned rate = 4; rate <= 8; ++rate) {
+            const int tile_bytes = 18 * static_cast<int>(rate);
+            std::vector<uint8_t> packed(rows * tiles_per_row * tile_bytes);
+            for (auto& byte : packed) byte = static_cast<uint8_t>(rnd());
+            float output[rows] = {};
+            CHECK(host_avx2::project_fv51(packed.data(), scales, codebook.data(), input.data(),
+                                         columns, output, rows, rate));
+            for (int row = 0; row < rows; ++row) {
+                float sums[4] = {};
+                for (int tile = 0; tile < tiles_per_row; ++tile) {
+                    const auto* data = packed.data() + (row * tiles_per_row + tile) * tile_bytes;
+                    for (int symbol = 0; symbol < 144; ++symbol) {
+                        const int bit_start = (symbol + 1) * static_cast<int>(rate) + tile_bytes * 8 - 16;
+                        unsigned index = 0;
+                        for (int b = 0; b < 16; ++b) {
+                            const int bit = (bit_start + b) % (tile_bytes * 8);
+                            index = (index << 1) | ((data[bit / 8] >> (7 - bit % 8)) & 1u);
+                        }
+                        for (int lane = 0; lane < 4; ++lane) {
+                            const float scaled = codebook[4 * index + lane] * scales[row];
+                            const uint32_t bits = std::bit_cast<uint32_t>(scaled);
+                            const auto bf16 = (bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u;
+                            sums[lane] = std::fma(std::bit_cast<float>(bf16), input[tile * 576 + symbol * 4 + lane], sums[lane]);
+                        }
+                    }
+                }
+                CHECK(output[row] == (sums[0] + sums[1]) + (sums[2] + sums[3]));
+            }
+        }
     }
     if (failed) { std::fprintf(stderr, "%d checks failed\n", failed); return 1; }
     std::printf("ink_host_sk_test OK\n");

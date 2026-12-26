@@ -1,6 +1,7 @@
 // MIT License - Copyright (c) 2026 Strata contributors
 #include "ink_fv51_host.h"
 #include "ink_fv51_codec.h"
+#include "ink_host_avx2.h"
 
 #include <bit>
 #include <cmath>
@@ -20,7 +21,6 @@ bool project(std::span<const unsigned char> packed, std::span<const float> scale
     constexpr size_t tile_bytes = 18 * Rate;
     const size_t tiles_per_row = input.size() / columns_per_tile;
     const size_t bytes_per_row = tiles_per_row * tile_bytes;
-    if (packed.size() % bytes_per_row || packed.size() / bytes_per_row != output.size()) return false;
     for (size_t row = 0; row < output.size(); ++row) {
         float accum[4]{};
         for (size_t t = 0; t < tiles_per_row; ++t) {
@@ -44,7 +44,13 @@ bool project_host(std::span<const unsigned char> packed, std::span<const float> 
                   std::span<const float> codebook, std::span<const float> input,
                   std::span<float> output, unsigned rate) {
     if (input.empty() || input.size() % columns_per_tile || scales.size() != output.size() ||
-        output.empty() || codebook.size() != 65536 * 4) return false;
+        output.empty() || codebook.size() != 65536 * 4 || rate < 4 || rate > 8) return false;
+    const size_t bytes_per_row = (input.size() / columns_per_tile) * 18 * rate;
+    if (packed.size() % bytes_per_row || packed.size() / bytes_per_row != output.size()) return false;
+    if (strata::ink::host_avx2::available()) {
+        return strata::ink::host_avx2::project_fv51(packed.data(), scales.data(), codebook.data(),
+                                                  input.data(), input.size(), output.data(), output.size(), rate);
+    }
     switch (rate) {
         case 4: return project<4>(packed, scales, codebook, input, output);
         case 5: return project<5>(packed, scales, codebook, input, output);

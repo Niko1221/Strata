@@ -4,12 +4,19 @@
 // MIT License - Copyright (c) 2026 Strata contributors
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::ink::host_avx2 {
 
 // Returns true if this binary includes the AVX2+FMA host TU AND the running CPU supports AVX2+FMA+F16C.
 bool available() noexcept;
+
+// Packed FV51 rows with an already-rotated input. The caller validates the
+// shapes and checks available() before calling.
+bool project_fv51(const uint8_t* packed, const float* scales, const float* codebook,
+                  const float* input, size_t columns, float* output, size_t rows, unsigned rate) noexcept;
+void rotate_fv51(const uint16_t* matrix, const float* input, float* output, int width) noexcept;
 
 float dot_sf4_row(const uint8_t* p, const uint8_t* sc, float w_outer, const float* x, int cols,
                   const float* e4_lut) noexcept;
