@@ -190,6 +190,33 @@ class Flow(Base):
         self.assertEqual([i["title"] for i in svc.list_items()["items"]], ["later"])
         self.assertTrue((self.dest / "part-1.gguf").is_file())              # a file is never touched by clear
 
+    def test_active_count_excludes_paused_and_includes_verifying(self):
+        """ALL-14 (#9464): paused downloads are NOT active; queued, running, and verifying downloads ARE active."""
+        a = svc.add("paused-one", self.files(100), start=False)
+        svc.pause(a["id"])
+        listed = svc.list_items()
+        self.assertEqual(listed["items"][0]["state"], "paused")
+        self.assertEqual(listed["active"], 0)
+        self.assertFalse(svc.is_active(listed["items"][0]))
+
+        # Verifying item with a live worker counts as active
+        svc._mutate(a["id"], lambda i: i.update(state="verifying", phase="verifying"))
+        with mock.patch.object(svc, "_worker_alive", return_value=True):
+            listed = svc.list_items()
+        self.assertEqual(listed["items"][0]["state"], "verifying")
+        self.assertEqual(listed["active"], 1)
+        self.assertTrue(svc.is_active(listed["items"][0]))
+
+        # Running (both downloading and verifying phases) and queued count as active; finished states do not
+        for st, expect_active in (("running", 1), ("queued", 1), ("verifying", 1),
+                                  ("paused", 0), ("done", 0), ("failed", 0), ("cancelled", 0)):
+            with self.subTest(state=st):
+                svc._mutate(a["id"], lambda i, s=st: i.update(state=s))
+                with mock.patch.object(svc, "_worker_alive", return_value=True):
+                    listed = svc.list_items()
+                self.assertEqual(listed["active"], expect_active)
+                self.assertEqual(svc.is_active(listed["items"][0]), bool(expect_active))
+
 
 class FromScan(Base):
     def test_the_items_files_are_what_the_scan_says_is_missing_and_where(self):

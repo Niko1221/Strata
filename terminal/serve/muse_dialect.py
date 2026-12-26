@@ -453,9 +453,10 @@ def _header_ok(b: str) -> bool:
 class MuseDialect:
     """Stateful: one per reply."""
 
-    def __init__(self, tools=None):
+    def __init__(self, tools=None, *, parse_tools: bool = True):
         self.is_string = tools if callable(tools) else None
         self.types = {} if callable(tools) else tool_types(tools)
+        self.parse_tools = parse_tools
         self.state = "lead"          # lead | reasoning | content | tool | end
         self.buf = ""
         self.recipient = ""
@@ -614,7 +615,7 @@ class MuseDialect:
                 self.buf = self.buf[i + len(MSG):]
                 self.recipient = hm.group(1).strip().strip("\"'")
                 self.state = ("reasoning" if self.recipient == "self" else
-                              "tool" if self.recipient and self.recipient not in ("user", "commentary") else "content")
+                              "tool" if (self.parse_tools and self.recipient and self.recipient not in ("user", "commentary")) else "content")
                 self._reset_content_state()
                 return True
             # `<|message|>` appeared after non-header prose: stay in content mode without stripping it.
@@ -622,21 +623,24 @@ class MuseDialect:
             return True
         if len(self.buf) <= MAX_HEADER and _header_ok(self.buf):
             return False                                     # the header is still arriving
-        if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None:
-            self.state = "content"                           # no header but a call: the content pass reads it
-            return True
-        bare = _OPENS.search(self.buf)
-        if bare is not None:                                 # ... and so does a bare function opener
-            if bare.start():
-                self._emit_content(out, self.buf[:bare.start()])
-                self.buf = self.buf[bare.start():]
+        if self.parse_tools:
+            if _earliest(self.buf, (TOOL_OPEN, CALLS_OPEN))[1] is not None:
+                self.state = "content"                           # no header but a call: the content pass reads it
                 return True
-            self.state = "content"
-            return True
-        cut = _hold(self.buf, (MSG, EOM, EOT, TOOL_OPEN, CALLS_OPEN))
-        bcut = _hold_opener(self.buf)
-        if bcut >= 0 and (cut < 0 or bcut < cut):
-            cut = bcut
+            bare = _OPENS.search(self.buf)
+            if bare is not None:                                 # ... and so does a bare function opener
+                if bare.start():
+                    self._emit_content(out, self.buf[:bare.start()])
+                    self.buf = self.buf[bare.start():]
+                    return True
+                self.state = "content"
+                return True
+            cut = _hold(self.buf, (MSG, EOM, EOT, TOOL_OPEN, CALLS_OPEN))
+            bcut = _hold_opener(self.buf)
+            if bcut >= 0 and (cut < 0 or bcut < cut):
+                cut = bcut
+        else:
+            cut = _hold(self.buf, (MSG, EOM, EOT))
         if cut >= 0:
             if cut:
                 self._emit_content(out, self.buf[:cut])
@@ -780,6 +784,8 @@ class MuseDialect:
         and rejected calls emit as 'literal' so frontend recovery never executes them."""
         if not self.buf:
             return False
+        if not self.parse_tools:
+            return self._pass(out, "content", (EOM, EOT))
         fence = "```"
         # Channel boundary ends any open example region.
         if self._in_fence:

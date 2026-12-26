@@ -529,42 +529,12 @@ class Catalog:
     # fresh=True asks now.
 
     def engine_world(self) -> tuple:
-        """A cheap fingerprint of everything `engine_component.status()` reads: every engine package's folder name and
-        manifest content, the engines of every model shape, the update state file (the pin it honours and the cached
-        "update available" notice live in it), and the backend this computer was read as. Small reads only, never an
-        engine's own files: on the AMD Windows PC this was measured on, 15 small reads and folder listings for the
-        6,375 manifest entries those same packages make `status()` walk. A package's manifest is only rewritten when the
-        package is built or replaced, so this notices an install, an update, a rollback and a new model shape's engine;
-        files swapped inside an installed package while the wizard is open are not noticed (a start verifies them anyway).
-        The same shape as `_engine_world` in strata_control/updater.py (#7614), widened to the model shapes the wizard asks about."""
+        """A cheap fingerprint of everything `engine_component.status()` reads, delegated to `engine_component.engine_world`
+        (#9631, #11807): every engine package's folder name and manifest content, the engines of every model shape, the
+        update state file, and the backend this computer was read as."""
         from strata_control import engine_component as ec
         root = ec.components_dir()
-        world: list = [(str(root), str(self.hardware().get("backend") or ""))]
-        folders: list[tuple[str, Path]] = [("", ec.engine_dir(root))]
-        try:
-            from strata_control import shape_engine
-            folders += [(shape.name, ec.engine_dir(shape_engine.root(shape.name, root)))
-                        for shape in sorted((p for p in shape_engine.shapes_dir(root).iterdir() if shape_engine.valid(p.name) and p.is_dir()),
-                                            key=lambda p: p.name)]
-        except Exception:                                    # noqa: BLE001 - no model shapes here, or nothing that reads as one
-            pass
-        for where, folder in folders:
-            packages = []
-            try:
-                for item in sorted(folder.iterdir(), key=lambda p: p.name):
-                    try:
-                        packages.append((item.name, hashlib.sha256((item / ec.MANIFEST).read_bytes()).hexdigest()))
-                    except OSError:
-                        packages.append((item.name, None))   # a folder with no readable manifest: `status()` calls it a problem, and so does this
-            except OSError:
-                pass                                         # no such folder: nothing installed there yet
-            world.append((where, tuple(packages)))
-        try:
-            info = (root / ec.UPDATE_STATE).stat()
-            world.append((info.st_mtime_ns, info.st_size))
-        except OSError:
-            world.append(None)
-        return tuple(world)
+        return ((str(root), str(self.hardware().get("backend") or "")),) + ec.engine_world(root, include_shapes=True)
 
     def engine_report(self, fresh: bool = False) -> dict:
         """The installed engine's report (`engine_component.status()` of the components folder of this computer), asked once

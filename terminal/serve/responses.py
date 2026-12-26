@@ -425,9 +425,8 @@ def request_tools(req: dict):
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
              for t in item["tools"]]
     _declare_tools(list(given) + extra, "tools", tools, names, skipped)
-    choice = req.get("tool_choice")
-    if choice == "none":
-        return None, names, skipped
+    # #8649 / #7546: tool_choice "none" keeps its tools too: the prompt stays the conversation's cached prefix;
+    # the route reads no calls (parse_tools=False) and bans the dialect's opener instead of hiding the tools.
     return tools or None, names, skipped
 
 

@@ -418,3 +418,29 @@ def test_hy4_flash_downscale_at_patch_boundary(tmp_path):
 def test_hy4_flash_invalid_image(tmp_path):
     with pytest.raises(ValueError, match="could not read"):
         Hy4FlashPictures(tmp_path).prepare(b"not a picture")
+
+
+def test_hy4_flash_on_strata_hy4_preserves_low_effort_and_6124c78e_force_and_prediction():
+    """#52 P0/P2: when arch='hy4-flash' runs on strata-hy4 (svc.hy4=True), set_family('hy4-flash') must win over
+    legacy 'hy4' so reasoning_effort='low' is preserved (not crushed to 'high') and forced tool calls use ':6124c78e';
+    also E4 prediction= works for unified strata (hy4=False) too."""
+    from serve.server import StrataEngine
+    tok = ByteTokenizer()
+    engine = MockEngine(tok, "</think:6124c78e>ok")
+    engine.hy4_engine = True
+    svc = Service(engine, tok, frontend.ChatTemplate(FIXTURE))
+    svc.model_arch = "hy4-flash"
+    try:
+        svc.set_family("hy4-flash")
+        assert svc.parser_cls is hytk.HyOutputParser
+        assert svc.force_text("<tool_call>\n<function=search>\n") == "<tool_calls:6124c78e>\n<tool_call:6124c78e>search"
+        msgs, tools, kw = frontend.openai_to_messages({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"})
+        assert kw == {"reasoning_effort": "low"}
+        rendered = svc.render_prompt(msgs, tools, kw)
+        assert "reasoning_effort:low" in rendered
+        assert "reasoning_effort:high" not in rendered
+    finally:
+        frontend.use_family(None)
+    # Unified strata (hy4=False) forwards strata_predict as prediction=...
+    assert " prediction=10,20" in StrataEngine.sampling_keys({"strata_predict": [10, 20]}, hy4=False)
+    assert " prediction=10,20" in StrataEngine.sampling_keys({"strata_predict": [10, 20]}, hy4=True)
