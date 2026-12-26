@@ -7644,6 +7644,9 @@ class Service:
                 elif ev.kind == "tool_call":
                     s["phase"] = "tool call complete"
                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
+            # Parallel requests keep their own status; publish only the newest live one.
+            if st is not None and self.live_reqs and list(self.live_reqs.values())[-1][0] is st:
+                self.status.update(st)
 
     def _progress(self, last_print, every=1.0, st=None):
         """A progress line in the server window every `every` seconds while a request runs."""

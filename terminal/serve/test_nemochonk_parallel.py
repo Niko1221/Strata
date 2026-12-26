@@ -8,6 +8,7 @@ Service checks that `nemochonk_kind.engine_args` adds `--parallel` on SYCL, `Str
 up to N requests together, frees a slot after `STOP <rid>`, and keeps `--parallel 1` unchanged."""
 from __future__ import annotations
 
+import collections
 import json
 import sys
 import tempfile
@@ -153,6 +154,31 @@ class NemochonkParallelArgs(unittest.TestCase):
         self.assertEqual(own[own.index("--parallel") + 1], "2")
         cuda_cfg = {**cfg, "backend": "cuda", "parallel": 4}
         self.assertNotIn("--parallel", nemochonk_kind.engine_args(cuda_cfg, announce=False))
+
+
+class ParallelStatus(unittest.TestCase):
+    def test_first_token_updates_only_the_newest_live_request(self):
+        tok = ByteTokenizer()
+        engine = server.MockEngine(tok, "ok", max_context=4096)
+        engine.batch = 2
+        engine.prefill_tok_s_mean = 123.0
+        svc = Service(engine, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        now = time.time()
+        older = {"busy": True, "phase": "reading the prompt", "prompt_tokens": 4,
+                 "generated": 0, "started": now, "first_token": None, "max_tokens": 64}
+        newest = {**older, "prompt_tokens": 8}
+        svc.live_reqs[id(older)] = (older, collections.deque(maxlen=32))
+        svc.live_reqs[id(newest)] = (newest, collections.deque(maxlen=32))
+        svc.status.update(newest)
+
+        svc._note(1, [], older, svc.live_reqs[id(older)][1])
+        self.assertEqual(svc.status["generated"], 0)
+        self.assertIsNone(svc.status["first_token"])
+
+        svc._note(1, [], newest, svc.live_reqs[id(newest)][1])
+        self.assertEqual(svc.status, {**newest, "queued": 0})
+        self.assertEqual(svc._prefill_tok_s_mean(), 0.0)
+        self.assertEqual(svc.metrics()["live"]["state"], "generating")
 
 
 class NemochonkParallelService(unittest.TestCase):
