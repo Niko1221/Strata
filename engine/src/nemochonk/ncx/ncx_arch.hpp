@@ -315,7 +315,6 @@ inline ArchConfig arch_table(ArchClass c) {
         // AMD (nc-hip / ncx/hip-multiarch): strictly separated per-generation entries backed by same-generation hardware A/B.
         case ArchClass::RDNA4:
             k.gdp_wy = false;          // per-token recurrence beats hipBLAS WY on gfx12
-            k.spec_cpu_experts = true;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // R9700 A/B: 1-plane int8 dp4a beats 2-plane (spec2 104.4 vs 101.4, golden 96.47% vs ref)
             k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=72, kGrpM=8, s_setprio) for S8_K & S4_K
