@@ -14,6 +14,8 @@
 namespace strata::kernels {
 
 #ifdef STRATA_Q4S_BMG_AOT
+void q4s_publish_rotated(sycl::queue& queue, const float* x, float* rotated, int rows, const int32_t* ids,
+                         const int32_t* slots, float* host, int32_t* host_ids, uint32_t* sequence);
 struct FusedGrArgs;
 namespace q4s_hc {
 // BF16 exponent packing for the verifier only. Keep the source BF16 image for wide exponent groups.

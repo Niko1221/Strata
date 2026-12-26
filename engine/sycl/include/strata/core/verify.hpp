@@ -293,6 +293,8 @@ public:
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
+    /// True if the CPU must publish each plan before the verifier can read an expert.
+    bool q4s_host_plan() const { return !all_resident_ && !device_plan_ && !ep_on() && !remote_opt_; }
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
