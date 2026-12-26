@@ -111,8 +111,8 @@ export function withoutNemochonkVision(args) {
   return out;
 }
 /**
- * Where the pictures are read (0.2.36 policy, mirrors nemochonk_family.VISION_GPU_MIN_GIB): the Pixtral reader (the Vision shard, 1.62 GiB) runs on the processor and its RAM on a graphics card of LESS than 40 GB, on the card from 40 GB up,
- * and a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 40 GB or more. The run config's `nemochonk_vision_device` (cpu | gpu; the launcher writes it) says it; a person's choice (the Image encoder
+ * Where the pictures are read (owner rule 12-18): the Pixtral reader (the Vision shard, 1.62 GiB) runs on the processor and its RAM on a graphics card of LESS than 24 GB, on the card from 24 GB up,
+ * and a unified-memory PC (Strix Halo, a Mac, DGX Spark) counts as 24 GB or more. The run config's `nemochonk_vision_device` (cpu | gpu; the launcher writes it) says it; a person's choice (the Image encoder
  * device menu: GPU or CPU) wins, Automatic follows the rule. Mirrors src/lib/nemochonk-pictures.ts (the Models page's note and fit figures); tests/nemochonk-vision-device.test.mjs pins both.
  */
 export const NEMOCHONK_VISION_DEVICE_KEY = 'nemochonk_vision_device';
@@ -156,7 +156,7 @@ export const nemochonkIsPack = config => {
 export const nemochonkPictureArgs = (config, file, device) => nemochonkIsPack(config) ? ['--vision', String(file), ...(device === 'cpu' || device === 'gpu' ? ['--vision-mode', device] : [])] : ['--mmproj', String(file)];
 /**
  * What a start with pictures on says about them, kept consistent: a pack names its reader as `--vision FILE --vision-mode D` (an older Strata wrote `--mmproj FILE`, which ncx does not read: it
- * becomes `--vision FILE`), a GGUF keeps `--mmproj`; the run config keys nemochonk_vision (the shard) and nemochonk_vision_device (cpu | gpu: the saved word, else the 40 GB rule for `card`) say the same,
+ * becomes `--vision FILE`), a GGUF keeps `--mmproj`; the run config keys nemochonk_vision (the shard) and nemochonk_vision_device (cpu | gpu: the saved word, else the 24 GB rule for `card`) say the same,
  * as serve rebuilds the flags from them. Returns the keys to set on the config ({args, nemochonk_vision, nemochonk_vision_device}); {} when there is no shard.
  */
 export function nemochonkVisionSync(config, card) {
