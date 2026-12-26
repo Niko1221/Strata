@@ -17,6 +17,7 @@
 #include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
+#include "ncx_spec_sample.hpp"
 #include "ncx_kvarena.hpp"
 #include "ncx_pack.hpp"
 #include "ncx_elastic_hip.hpp"
@@ -1658,7 +1659,7 @@ struct Engine {
         float *d_proxy_tm = nullptr, *d_proxy_tz = nullptr, *d_proxy_cval = nullptr;
         int32_t *d_proxy_crow = nullptr, *d_ctx_rows = nullptr, *d_ctx_toks = nullptr;
         int32_t *h_ctx_rows = nullptr, *h_ctx_toks = nullptr;
-        ncx::MtpProxyResult *d_proxy_out = nullptr, *h_proxy_out = nullptr;
+        ncx::MtpProxyPacket *d_proxy_pkt = nullptr, *h_proxy_pkt = nullptr;
         std::vector<uint8_t> in_sub;          // [VOCAB]: 0 = absent, 1 = base 16K, 2 = dynamic context arena
         std::vector<int32_t> ctx_ids;         // [PROXY_CTX] active token IDs in dynamic context slots
         int ctx_prompt_used = 0, ctx_reply_cursor = 0;
@@ -1689,7 +1690,7 @@ struct Engine {
     void mtp_flush_ctx();
     ncx::MtpProxyResult mtp_score_head(const bf16* h_row);
     void mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row);
-    ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind);
+    ncx::MtpProxyResult mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind, bool fetch_cands = false);
     void mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* slot_off, bool commit);
     void argmax_rows(int n, int* out);
     int spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec);
@@ -6022,7 +6023,7 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, !no_look_arg);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N

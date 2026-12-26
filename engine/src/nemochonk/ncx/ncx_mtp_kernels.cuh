@@ -788,7 +788,8 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
     const float* __restrict__ cand_val,
     const int32_t* __restrict__ cand_row,
     int n_tiles,
-    MtpProxyResult* __restrict__ d_out) {
+    MtpProxyResult* __restrict__ d_out,
+    MtpProxyCands* __restrict__ d_cands) {
     const int tid = threadIdx.x;  // 0..511
     const int warp = tid >> 5;    // 0..15
     const int lane = tid & 31;    // 0..31
@@ -1041,6 +1042,17 @@ __global__ void __launch_bounds__(512) k_mtp_proxy_rescore(
     if (lane == 0) s_wz[warp] = z_part;
     __syncthreads();
 
+    if (d_cands) {
+        if (tid < n_cand) {
+            d_cands->tok[tid] = d_dvocab[s_crow[tid]];
+            d_cands->logit[tid] = s_exact[tid];
+        }
+        if (tid == 0) {
+            d_cands->count = n_cand;
+            d_cands->pad = 0;
+        }
+    }
+
     if (tid == 0) {
         float z_tot = 0.0f;
         for (int w = 0; w < 16; ++w) z_tot += s_wz[w];
@@ -1060,10 +1072,10 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
                            const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
                            int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
                            float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
-                           MtpProxyResult* d_out, cudaStream_t st) {
+                           MtpProxyResult* d_out, cudaStream_t st, MtpProxyCands* d_cands) {
     k_mtp_proxy_quant_x<<<24, 32, 0, st>>>(x, fwht ? 1 : 0, d_x_rot, d_act_blk);
     k_mtp_proxy_score<<<n_tiles, 128, 0, st>>>(d_act_blk, d_dvocab, proxy_codes, proxy_scales,
                                                d_tile_m, d_tile_z, d_cand_val, d_cand_row);
     k_mtp_proxy_rescore<<<1, 512, 0, st>>>(d_x_rot, lm, d_dvocab,
-                                           d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out);
+                                           d_tile_m, d_tile_z, d_cand_val, d_cand_row, n_tiles, d_out, d_cands);
 }

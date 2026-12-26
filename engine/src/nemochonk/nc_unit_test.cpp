@@ -10,6 +10,7 @@
 #include "ncx/ncx_gdp_halo_plan.hpp"
 #include "ncx/ncx_iq_codec.cuh"
 #include "ncx/ncx_prefill_clamp.hpp"
+#include "ncx/ncx_spec_sample.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -17,8 +18,10 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <random>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 using namespace strata::nemochonk;
@@ -3154,6 +3157,113 @@ static bool test_iq1s_codec_parity() {
     return ok;
 }
 
+static bool test_ncx_lc_spec_sampling() {
+    bool ok = true; struct Cand { int32_t id; float val; };
+    auto make_p = [](std::initializer_list<std::pair<int32_t, double>> e) {
+        ncx::TargetDist d; for (auto& kv : e) { d.ids[d.n] = kv.first; d.probs[d.n++] = kv.second; d.tot += kv.second; }
+        ncx::normalize_target_dist(d); return d;
+    };
+    auto make_q = [](std::initializer_list<std::pair<int32_t, double>> e) {
+        ncx::DraftDist q; double s = 0.0; for (auto& kv : e) { q.ids[q.n] = kv.first; q.probs[q.n++] = kv.second; s += kv.second; }
+        if (s > 0.0) { for (int i = 0; i < q.n; ++i) q.probs[i] /= s; } return q;
+    };
+    auto analytical_err = [](const ncx::TargetDist& p, const ncx::DraftDist& q, int32_t onehot, double* acc_out) {
+        std::unordered_map<int32_t, double> pm, om; for (int i = 0; i < p.n; ++i) pm[p.ids[i]] += p.probs[i];
+        std::vector<std::pair<int32_t, double>> ql;
+        if (q.n <= 0) ql.push_back({onehot, 1.0}); else for (int i = 0; i < q.n; ++i) ql.push_back({q.ids[i], q.probs[i]});
+        double acc = 0.0, err = 0.0;
+        for (auto& kv : ql) {
+            const int32_t d = kv.first; const double qd = kv.second, pd = pm.count(d) ? pm[d] : 0.0;
+            const double a = (pd <= 0.0) ? 0.0 : ((qd <= 0.0 || pd >= qd) ? 1.0 : pd / qd);
+            acc += qd * a; om[d] += qd * a;
+            if (1.0 - a > 0.0) {
+                double Z = 0.0; for (int i = 0; i < p.n; ++i) { const double df = p.probs[i] - q.prob_of(p.ids[i], d); if (df > 0.0) Z += df; }
+                for (int i = 0; i < p.n; ++i) { const double df = p.probs[i] - q.prob_of(p.ids[i], d); if (df > 0.0) om[p.ids[i]] += qd * (1.0 - a) * (df / Z); }
+            }
+        }
+        for (auto& kv : pm) err = std::max(err, std::fabs((om.count(kv.first) ? om[kv.first] : 0.0) - kv.second));
+        for (auto& kv : om) err = std::max(err, std::fabs(kv.second - (pm.count(kv.first) ? pm[kv.first] : 0.0)));
+        if (acc_out) { *acc_out = acc; } return err;
+    };
+    // 1. Exact NCX_SPEC_SAMPLED=1 bit-exact RNG & draw parity (stock ncx_sample_cands vs build_target_dist_*)
+    std::mt19937_64 g(123456789ull), vrng(777), drng(888); std::normal_distribution<float> nd(0.0f, 3.0f);
+    std::vector<float> lg(4096); for (float& v : lg) v = nd(g);
+    lg[77] = std::numeric_limits<float>::quiet_NaN(); lg[99] = std::numeric_limits<float>::infinity();
+    int parity_ok = 0;
+    for (float T : {0.7f, 1.0f}) for (float tp : {1.0f, 0.9f}) for (float mp : {0.0f, 0.005f}) for (int tk : {0, 40}) {
+        std::mt19937_64 r1(42), r2(42); std::vector<Cand> c1, c2;
+        for (size_t i = 0; i < lg.size(); ++i) if (std::isfinite(lg[i]) && lg[i] > 2.0f) { c1.push_back({(int32_t)i, lg[i]}); c2.push_back({(int32_t)i, lg[i]}); }
+        ncx::TargetDist df, dc; ncx::build_target_dist_full(lg.data(), lg.size(), T, tp, mp, tk, df);
+        ncx::build_target_dist_cands(c1.data(), (int)c1.size(), T, tp, mp, tk, dc);
+        std::sort(c2.begin(), c2.end(), [](const Cand& a, const Cand& b) { return a.val > b.val || (a.val == b.val && a.id < b.id); });
+        const int n = std::min<int>((int)c2.size(), tk > 0 ? std::min(512, tk) : 512);
+        double p[512], sum = 0.0, tot = 0.0; int keep = n;
+        for (int i = 0; i < n; ++i) { p[i] = std::exp((c2[(size_t)i].val - c2[0].val) / T); sum += p[i]; }
+        for (int i = 0; i < n; ++i) p[i] /= sum;
+        if (mp > 0.f) for (int i = 0; i < n; ++i) if (p[i] < (double)mp * p[0]) { keep = std::max(1, i); break; }
+        if (tp < 1.0f) { double c = 0.0; for (int i = 0; i < keep; ++i) { c += p[i]; if (c >= (double)tp) { keep = i + 1; break; } } }
+        for (int i = 0; i < keep; ++i) tot += p[i];
+        for (int s = 0; s < 32; ++s) {
+            const double u = std::uniform_real_distribution<double>(0.0, tot)(r1); double c = 0.0; int a = c2[0].id;
+            for (int i = 0; i < keep; ++i) { c += p[i]; if (u <= c) { a = c2[(size_t)i].id; break; } }
+            const int b = ncx::sample_target_dist(dc, r2); ok &= (a == b); parity_ok += (a == b);
+        }
+        ok &= (r1() == r2() && df.n > 0);
+    }
+    // 2. Edge cases + 262K unclipped vocab + sharpened q_beta vs naive + causal suffix-tail & pre-sample gating MC
+    double max_err = 0.0, acc = 0.0, sharp_gain = 0.0, mc_tvd = 0.0;
+    auto p = make_p({{10, 0.6}, {20, 0.4}}), p1 = make_p({{5, 1.0}}); ncx::DraftDist onehot{}; int32_t out = -1;
+    max_err = std::max(max_err, analytical_err(p, make_q({{99, 0.5}, {10, 0.5}}), -1, &acc));
+    max_err = std::max(max_err, analytical_err(p, make_q({{10, 0.6}, {20, 0.4}}), -1, &acc)); ok &= (std::fabs(acc - 1.0) < 1e-12);
+    max_err = std::max(max_err, analytical_err(p, onehot, 10, &acc)); ok &= (std::fabs(acc - 0.6) < 1e-12);
+    max_err = std::max(max_err, analytical_err(p, onehot, 999, &acc)); ok &= (acc == 0.0);
+    max_err = std::max(max_err, analytical_err(p1, onehot, 5, &acc)); ok &= (std::fabs(acc - 1.0) < 1e-12);
+    max_err = std::max(max_err, analytical_err(p, make_q({{200, 0.6}, {201, 0.4}}), -1, &acc)); ok &= (acc == 0.0);
+    ok &= ncx::lc_verify_step(p, make_q({{30, 1.0}}), 10, vrng, out) && out == 10;
+    ncx::DraftDist qo; qo.n = 2; qo.ids[0] = 10; qo.probs[0] = 0.6; qo.ids[1] = 20; qo.probs[1] = 0.6;
+    for (int i = 0; i < 32; ++i) { ncx::lc_verify_step(p, qo, 10, vrng, out); ok &= (out == 10 || out == 20); }
+    std::vector<float> row(262144, -20.0f);
+    for (int i = 0; i < 120; ++i) row[(i < 40) ? (size_t)(100 + i * 3) : (size_t)(200000 + i * 7)] = 12.0f - 1.8f * std::log1p((float)i);
+    ncx::TargetDist pf; ncx::build_target_dist_full(row.data(), row.size(), 0.7f, 0.9f, 0.005f, 0, pf); ncx::normalize_target_dist(pf);
+    int32_t qt[64]; float ql[64];
+    for (int i = 0; i < 64; ++i) { qt[i] = (i < 40) ? (100 + i * 3) : (5000 + i); ql[i] = (i < 40) ? (0.55f * (12.0f - 1.8f * std::log1p((float)i))) : (1.5f - 0.05f * (float)i); }
+    ncx::DraftDist qs, qn; double acc_s = 0.0, acc_n = 0.0;
+    (void)ncx::sample_draft_from_cands(qt, ql, 64, qt[0], 0.7f, 0.9f, 0.005f, 0, qs, drng, ncx::SpecDraftCfg::DEFAULT_TEMP_SCALE);
+    (void)ncx::sample_draft_from_cands(qt, ql, 64, qt[0], 0.7f, 0.9f, 0.005f, 0, qn, drng, 1.0f);
+    max_err = std::max(max_err, analytical_err(pf, qs, -1, &acc_s)); max_err = std::max(max_err, analytical_err(pf, qn, -1, &acc_n));
+    sharp_gain = acc_s - acc_n; ok &= (sharp_gain > 0.05);
+    const float pr[5] = {0.8f, 0.8f, 0.90f, 0.90f, 0.90f};
+    ok &= (ncx::trim_suffix_tail_causal(2, pr, 5, 7, 2.44, 0.64, 0.3, [](int r) { return 10.0 + 6.0 * (r - 1); }) == 2);
+    ok &= (ncx::trim_suffix_tail_causal(2, pr, 5, 7, 2.44, 0.64, 0.3, [](int r) { return 10.0 + 1.0 * (r - 1); }) == 5);
+    const int EOS = 2, TRIALS = 200000;
+    auto td = [&](int v) { static const double P[4][4] = {{0.28,0.26,0.22,0.24},{0.10,0.65,0.10,0.15},{0.25,0.25,0.25,0.25},{0.35,0.30,0.15,0.20}}; return make_p({{0,P[v][0]},{1,P[v][1]},{2,P[v][2]},{3,P[v][3]}}); };
+    auto qd = [&](int v) { static const double Q[4][4] = {{0.30,0.25,0.20,0.25},{0.12,0.62,0.08,0.18},{0.25,0.25,0.25,0.25},{0.38,0.28,0.14,0.20}}; return make_q({{0,Q[v][0]},{1,Q[v][1]},{2,Q[v][2]},{3,Q[v][3]}}); };
+    auto mq = [&](int v) { auto q = qd(v); double m = 0.0; for (int i = 0; i < q.n; ++i) m = std::max(m, q.probs[i]); return m; };
+    auto dq = [&](const ncx::DraftDist& q) { double u = std::uniform_real_distribution<double>(0.0, 1.0)(drng), c = 0.0; for (int i = 0; i < q.n; ++i) { c += q.probs[i]; if (u < c) return q.ids[i]; } return q.ids[q.n - 1]; };
+    std::map<std::vector<int>, double> ex; std::map<std::vector<int>, uint64_t> cnt;
+    std::function<void(std::vector<int>, double)> f_ex = [&](std::vector<int> s, double w) { if (s.size() == 3 || (!s.empty() && s.back() == EOS)) { ex[s] += w; return; } auto d = td(s.empty() ? 1 : s.back()); for (int x = 0; x < 4; ++x) { auto n = s; n.push_back(x); f_ex(n, w * d.probs[x]); } };
+    f_ex({}, 1.0);
+    for (int t = 0; t < TRIALS; ++t) {
+        std::vector<int> seq; int y = 1;
+        while (seq.size() < 3) {
+            const int bud = 3 - (int)seq.size(); const double m0 = mq(y);
+            if (bud == 1 || m0 < 0.35) { int tk = ncx::sample_target_dist(td(y), vrng); seq.push_back(tk); if (tk == EOS) break; y = tk; continue; }
+            int ch[2], K = 0, n_acc = 0, am[3] = {}, prev = y; ncx::DraftDist cq[2]; bool all = true, st = false;
+            if (m0 < 0.50) { ch[K] = 0; cq[K++] = ncx::DraftDist{}; } else { auto q0 = qd(y); int d0 = dq(q0); ch[K] = d0; cq[K++] = q0; if (bud >= 3 && d0 != EOS && mq(d0) >= 0.50) { auto q1 = qd(d0); ch[K] = dq(q1); cq[K++] = q1; } }
+            for (int r = 0; r < K; ++r) { int ot = 0; bool a = ncx::lc_verify_step(td(prev), cq[r], ch[r], vrng, ot); am[r] = ot; if (a && ch[r] != EOS) { ++n_acc; prev = ch[r]; } else { all = false; break; } }
+            if (all) am[K] = ncx::sample_target_dist(td(prev), vrng);
+            for (int j = 0; j < n_acc && !st; ++j) { seq.push_back(ch[j]); if (ch[j] == EOS) st = true; }
+            if (!st && seq.size() < 3) { seq.push_back(am[n_acc]); if (am[n_acc] == EOS) st = true; }
+            if (st) break; else y = seq.back();
+        }
+        cnt[seq]++;
+    }
+    double l1 = 0.0; for (auto& kv : ex) l1 += std::fabs((double)cnt[kv.first] / TRIALS - kv.second);
+    mc_tvd = 0.5 * l1; ok &= (mc_tvd < 6e-3 && max_err < 1e-12);
+    std::printf("[%s] ncx Leviathan-Chen spec sampling: parity=%d/512 max_err=%.3e sharp_gain=%+.3f mc_tvd=%.4f\n", ok ? "PASS/CHECK" : "FAIL", parity_ok, max_err, sharp_gain, mc_tvd);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3204,6 +3314,7 @@ int main() {
     ok &= test_random_default_seed();
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
+    ok &= test_ncx_lc_spec_sampling();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

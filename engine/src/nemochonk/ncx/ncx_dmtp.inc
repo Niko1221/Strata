@@ -262,8 +262,8 @@ bool Engine::load_dmtp(const std::string& path) {
         m.d_ctx_toks = dalloc<int32_t>((size_t)Mtp::PROXY_CTX);
         CK(cudaMallocHost(&m.h_ctx_rows, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
         CK(cudaMallocHost(&m.h_ctx_toks, (size_t)Mtp::PROXY_CTX * sizeof(int32_t)));
-        m.d_proxy_out = dalloc<ncx::MtpProxyResult>(1);
-        CK(cudaMallocHost(&m.h_proxy_out, sizeof(ncx::MtpProxyResult)));
+        m.d_proxy_pkt = dalloc<ncx::MtpProxyPacket>(1);
+        CK(cudaMallocHost(&m.h_proxy_pkt, sizeof(ncx::MtpProxyPacket)));
 
         // Initialize unused context slots to -1 and pack all 16,384 base rows straight from lm_head.q/sc
         CK(cudaMemsetAsync(m.d_dvocab + Mtp::PROXY_BASE, 0xFF, (size_t)Mtp::PROXY_CTX * sizeof(int32_t), st));
@@ -384,10 +384,10 @@ ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
     ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, make_lm_view(lm_head),
                                m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
-                               m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
-    CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
+                               m.d_proxy_cval, m.d_proxy_crow, &m.d_proxy_pkt->best, st);
+    CK(cudaMemcpyAsync(&m.h_proxy_pkt->best, &m.d_proxy_pkt->best, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    return *m.h_proxy_out;
+    return m.h_proxy_pkt->best;
 }
 
 // Single-row (N=1) CUDA-Graph-capturable MTP body:
@@ -478,7 +478,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
     ncx::launch_mtp_proxy_head(h_out, lm_head.fwht, make_lm_view(lm_head),
                                m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
                                m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
-                               m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
+                               m.d_proxy_cval, m.d_proxy_crow, &m.d_proxy_pkt->best, st, &m.d_proxy_pkt->cands);
 }
 
 // Execute one Fast Partial-MTP draft step (graph-captured, 0 mid-draft CPU syncs):
@@ -486,7 +486,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
 //   step_kind 1: Pass 1 reusing precomputed anchor (u0_anchor, x_attn_anchor) -> out
 //   step_kind >= 2 (even): Depth 2,4,6 chained from (prev_tok, out) -> out_b (g_chain_ab)
 //   step_kind >= 3 (odd):  Depth 3,5,7 chained from (prev_tok, out_b) -> out (g_chain_ba)
-ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind) {
+ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos, int step_kind, bool fetch_cands) {
     Mtp& m = mtp;
     if (pp_on) pp_end();
     mtp_flush_ctx();
@@ -523,9 +523,10 @@ ncx::MtpProxyResult Engine::mtp_draft_step(const int* tok_or_null, int cell_pos,
     } else {
         mtp_step_graph_body(h_in, h_out, reuse_row);
     }
-    CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
+    const size_t copy_bytes = fetch_cands ? sizeof(ncx::MtpProxyPacket) : sizeof(ncx::MtpProxyResult);
+    CK(cudaMemcpyAsync(m.h_proxy_pkt, m.d_proxy_pkt, copy_bytes, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
-    return *m.h_proxy_out;
+    return m.h_proxy_pkt->best;
 }
 
 // MTP block on N (token, trunk-hidden) pairs: out = m.out [N, 3072] (batched / fallback path)

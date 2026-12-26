@@ -485,34 +485,52 @@ static void mtp_prefill_chunk(Engine& e, const int* prompt, int o, int T, int Pn
 
 // Chained autoregressive Fast Partial-MTP drafting (depth 1..7) using CUDA Graphs, anchor reuse, and adaptive miss/cost gating.
 // Commits Pass 1 cell (mpos advances by 1 if !anchor_ready); Depth 2..7 write tentative ring slots at mpos..mpos+5 without advancing mpos.
-static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs) {
+static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std::vector<float>& probs,
+                      const ncx::SpecDraftCfg* dcfg = nullptr, std::vector<ncx::DraftDist>* draft_qs = nullptr,
+                      double look_rate = 0.0) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
+    const bool sample_q = (dcfg && dcfg->sample_q && dcfg->draft_rng);
     chain.clear();
     probs.clear();
+    if (draft_qs) draft_qs->clear();
+
+    auto pick_step = [&](const ncx::MtpProxyResult& pr) -> int {
+        if (!sample_q) return pr.tok;
+        ncx::DraftDist q_d;
+        const auto& c = m.h_proxy_pkt->cands;
+        const int tok = ncx::sample_draft_from_cands(c.tok, c.logit, c.count, pr.tok, dcfg->temp, dcfg->top_p, dcfg->min_p, dcfg->top_k, q_d, *dcfg->draft_rng, dcfg->draft_temp_scale);
+        if (draft_qs) draft_qs->push_back(q_d);
+        return tok;
+    };
 
     const double t_chain0 = now_s();
     ncx::MtpProxyResult pr1;
-    if (m.anchor_ready) {
-        pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1);
-        m.anchor_ready = false;
-    } else {
-        const int p0 = m.mpos;
-        pr1 = e.mtp_draft_step(&y_cur, p0, 0);
-        m.mpos = p0 + 1;
-    }
-    chain.push_back(pr1.tok);
-    probs.push_back(pr1.prob);
+        if (m.anchor_ready) { pr1 = e.mtp_draft_step(nullptr, m.mpos - 1, 1, sample_q); m.anchor_ready = false; }
+        else { const int p0 = m.mpos; pr1 = e.mtp_draft_step(&y_cur, p0, 0, sample_q); m.mpos = p0 + 1; }
 
     const int max_d = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, rem - 1, 7}));
     const int b0 = Spec2::prob_bin(pr1.prob);
     double run_cur = S.mp_q(0, b0);
     double E_cur = 1.0 + run_cur;
     const double q_hi = S.best_chain_q();
+    if (sample_q) {
+        // Depth-0 causal gate BEFORE drawing d_0 ~ q_0 (depends only on pre-sample pr1.prob, window costs & dt).
+        // Estimate best achievable chain rate across depths 1..max_d and avoid starving uncalibrated low-top1 bins.
+        const double c1 = S.cn[1] ? S.cw[1] : 7.5, dt0 = 1e3 * (now_s() - t_chain0);
+        double best_est = E_cur / (S.cost(2) + dt0), e_est = E_cur, r_est = run_cur;
+        for (int k = 2; k <= max_d; ++k) { r_est *= q_hi; e_est += r_est; best_est = std::max(best_est, e_est / (S.cost(k + 1) + dt0 + (k - 1) * S.mtp_step_ms)); }
+        const bool probe_bin = (S.mp[0][b0].dr < 2.0) || (!S.fresh(2) && run_cur >= 0.45);
+        if ((look_rate > best_est) || (best_est <= 1.0 / (c1 + dt0) && !probe_bin)) return;
+    }
+    chain.push_back(pick_step(pr1));
+    probs.push_back(pr1.prob);
 
     for (int d = 1; d < max_d; ++d) {
-        if (chain.back() == EOS || probs.back() < m.dcut) break;
+        if (chain.back() == EOS) break;
+        if (!sample_q && probs.back() < m.dcut) break;
+        if (sample_q && run_cur < (double)m.dcut) break;
         // Exact renewal-reward gate: include already-spent draft time in both denominators so we don't
         // under-draft when marginal verify + step cost is small relative to total cycle time.
         const double spent_ms = 1e3 * (now_s() - t_chain0);
@@ -522,12 +540,18 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         if (r_next <= r_cur && !probe_sz) break;
         const double ts = now_s();
         const int prev_tok = chain.back();
-        const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
+        const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1, sample_q);
         S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
-        chain.push_back(pr.tok);
-        probs.push_back(pr.prob);
         const int bd = Spec2::prob_bin(pr.prob);
-        run_cur *= S.mp_q(d, bd);
+        const double run_next = run_cur * S.mp_q(d, bd);
+        if (sample_q) {
+            // Depth-d causal gate BEFORE drawing d_d ~ q_d (depends only on committed d_<d and pre-sample pr.prob).
+            const double sa = 1e3 * (now_s() - t_chain0);
+            if ((E_cur + run_next) / (S.cost(d + 2) + sa) <= E_cur / (S.cost(d + 1) + sa) && !(!S.fresh(d + 2) && run_next >= 0.45)) break;
+        }
+        chain.push_back(pick_step(pr));
+        probs.push_back(pr.prob);
+        run_cur = run_next;
         E_cur += run_cur;
     }
 }
@@ -536,7 +560,9 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
 // `budget` = how many tokens may still be emitted. stop = an EOS was emitted.
 static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitted, bool& stop,
                        const std::function<int(int)>& sampler = nullptr,
-                       const std::function<void(int)>& prepare_sampler = nullptr) {
+                       const std::function<void(int)>& prepare_sampler = nullptr,
+                       const ncx::SpecDraftCfg* dcfg = nullptr,
+                       const std::function<bool(int, int, const ncx::DraftDist&, int&)>& lc_verify = nullptr) {
     Engine& e = S.e;
     Engine::Mtp& m = e.mtp;
     const int EOS = 2;
@@ -554,14 +580,24 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (can_draft) c_pred = S.cand_pred(plain_rate);
     if (can_draft && c_pred.src < 0) c_look = S.cand_look(plain_rate);
     std::vector<int> chain;
+    std::vector<ncx::DraftDist> chain_q;
     int src = -1, bin = 0;
     S.last_mtp_len = 0;
     bool mtp_cell_done = false;
     // Only bypass MTP launch for lookup when lookup has a strong, multi-token match (or MTP is unavailable);
-    // otherwise evaluate MTP and pick whichever source delivers higher expected tokens/ms.
+    // in LC mode, also bypass MTP before launching if lookup already beats the best possible MTP chain rate.
+    double max_mtp_rate = 1e9;
+    if (have_mtp && dcfg && dcfg->sample_q) {
+        const int md = std::max(1, std::min({e.acfg.mtp_max_depth, S.cfg.max_t - 1, budget - 1, 7}));
+        double e_hi = 1.0, r_hi = 1.0, q0_hi = 0.0;
+        for (int b = 0; b < Spec2::P_BINS; ++b) q0_hi = std::max(q0_hi, S.mp_q(0, b));
+        max_mtp_rate = 0.0;
+        for (int k = 1; k <= md; ++k) { r_hi *= (k == 1) ? q0_hi : S.best_chain_q(); e_hi += r_hi; max_mtp_rate = std::max(max_mtp_rate, e_hi / (S.cost(k + 1) + S.mtp_draft_ms)); }
+    }
     const bool look_strong = (c_look.src >= 0) &&
                              (!have_mtp || (c_look.match_len >= 6 && (int)c_look.toks.size() >= 3 && c_look.rate >= plain_rate * 1.45)
-                                        || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4));
+                                        || (c_look.match_len >= 8 && (int)c_look.toks.size() >= 4)
+                                        || (dcfg && dcfg->sample_q && c_look.rate > max_mtp_rate));
     if (c_pred.src >= 0) {
         chain = c_pred.toks;
         src = c_pred.src;
@@ -576,8 +612,10 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             S.since_mtp = 0;
             std::vector<int> ch;
             std::vector<float> pr;
+            std::vector<ncx::DraftDist> ch_q;
+            const double look_rate = (c_look.src >= 0 && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) ? c_look.rate : 0.0;
             const double t0 = now_s();
-            mtp_chain(S, y_cur, budget, ch, pr);
+            mtp_chain(S, y_cur, budget, ch, pr, dcfg, (dcfg && dcfg->sample_q) ? &ch_q : nullptr, look_rate);
             const double dt = 1e3 * (now_s() - t0);
             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
             mtp_cell_done = true;
@@ -601,11 +639,28 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                     }
                 }
             }
+            bool lc_done = false;
+            if (dcfg && dcfg->sample_q) {
+                // Causal LC: MTP prefix [0..mtp_len) was gated pre-sample; cost-gate deterministic suffix tail [mtp_len..ch.size()).
+                if (!ch.empty()) {
+                    double e_p = 1.0, r_p = 1.0;
+                    for (int idx = 0; idx < mtp_len && idx < 8; ++idx) { S.last_b[idx] = Spec2::prob_bin(pr[(size_t)idx]); r_p *= S.mp_q(idx, S.last_b[idx]); e_p += r_p; }
+                    const int k_keep = ((int)ch.size() > mtp_len)
+                        ? ncx::trim_suffix_tail_causal(mtp_len, pr.data(), (int)ch.size(), S.cfg.max_t - 1, e_p, r_p, dt, [&](int rows) { return S.cost(rows); })
+                        : mtp_len;
+                    chain.assign(ch.begin(), ch.begin() + k_keep); chain_q = std::move(ch_q); src = 2; S.last_mtp_len = mtp_len;
+                } else if (look_rate > 0.0) {
+                    chain = c_look.toks; src = c_look.src; bin = c_look.bin;
+                } else if (S.st.used[2] == 0 || S.st.plain % 4 == 0) {
+                    S.mtp_rate_ratio = 0.9 * S.mtp_rate_ratio + 0.1 * (c1 / (c1 + dt));
+                }
+                lc_done = true;
+            }
             // Pick k_best maximizing total cycle rate E / (cost(k + 1) + dt) including already-spent draft time dt.
             const double plain_with_dt = 1.0 / (c1 + dt);
             double E = 1.0, run = 1.0, best = 0;
             int k_best = 0;
-            for (int k = 1; k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
+            for (int k = 1; !lc_done && k <= (int)ch.size() && k <= S.cfg.max_t - 1; ++k) {
                 const int idx = k - 1;
                 double qk = 0.0;
                 if (idx < mtp_len) {
@@ -628,7 +683,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
                 }
                 if (jprob >= 0.55) ++k_best;
             }
-            if (c_look.src >= 0 && c_look.rate > best && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) {
+            if (lc_done) {}
+            else if (c_look.src >= 0 && c_look.rate > best && c_look.rate > plain_rate * (1.0 + S.cfg.margin)) {
                 chain = c_look.toks;
                 src = c_look.src;
                 bin = c_look.bin;
@@ -655,6 +711,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     }
     S.st.t_draft += now_s() - td0;
     if ((int)chain.size() > budget - 1) chain.resize((size_t)std::max(0, budget - 1));  // no draft past the last token we may emit
+    if (chain_q.size() > chain.size()) chain_q.resize(chain.size());
     const int K = (int)chain.size();
     // verify window [y_cur, chain...]
     const double tv0 = now_s();
@@ -679,16 +736,32 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
         e.record_hist = false;
         e.logits(0, K + 1);
         if (sampler) {
-            // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then sample sequentially.
+            // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then verify sequentially.
             if (prepare_sampler) prepare_sampler(K + 1);
-            // Target Direct Sample Match: evaluate one target sample per verified row in sequence and stop at the
-            // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
-            for (int r = 0; r <= K; ++r) {
-                am[r] = sampler(r);
-                if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
-                    ++n_acc;
-                } else {
-                    break;
+            if (lc_verify) {
+                // Lossless Leviathan-Chen rejection sampling (NCX_SPEC_SAMPLED=2): accept d with min(1, p(d)/q(d)),
+                // resample from full-support norm(max(0, p - q)) on first rejection, or sample bonus from p_K.
+                static const ncx::DraftDist kOneHotQ{};
+                bool all_acc = true;
+                for (int r = 0; r < K; ++r) {
+                    const ncx::DraftDist& qr = ((size_t)r < chain_q.size()) ? chain_q[(size_t)r] : kOneHotQ;
+                    int out_tok = 0;
+                    const bool acc = lc_verify(r, chain[(size_t)r], qr, out_tok);
+                    am[r] = out_tok;
+                    if (acc && chain[(size_t)r] != EOS) ++n_acc;
+                    else { all_acc = false; break; }
+                }
+                if (all_acc) am[K] = sampler(K);
+            } else {
+                // Target Direct Sample Match (NCX_SPEC_SAMPLED=1): evaluate one target sample per verified row in sequence and stop at the
+                // first mismatch or EOS so RNG consumption and emitted tokens match plain decode identically.
+                for (int r = 0; r <= K; ++r) {
+                    am[r] = sampler(r);
+                    if (r < K && am[r] == chain[(size_t)r] && chain[(size_t)r] != EOS) {
+                        ++n_acc;
+                    } else {
+                        break;
+                    }
                 }
             }
         } else {

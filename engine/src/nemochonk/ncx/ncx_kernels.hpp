@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace ncx {
@@ -193,6 +194,19 @@ struct MtpProxyResult {
     float logit;      // exact logit of best token
     int32_t row;      // proxy row index
 };
+struct MtpProxyCands {
+    static constexpr int MAX_K = 64;
+    int32_t count;          // valid rescored candidates in [0..MAX_K]
+    int32_t pad;
+    int32_t tok[MAX_K];     // global token IDs in [0..VOCAB-1]
+    float logit[MAX_K];     // exact lm_head logits for tok[0..count-1]
+};
+struct MtpProxyPacket {
+    MtpProxyResult best;
+    MtpProxyCands cands;
+};
+static_assert(offsetof(MtpProxyPacket, best) == 0 && sizeof(MtpProxyResult) == 16,
+              "MtpProxyPacket::best must start at offset 0 for 16-byte greedy DMA readback");
 struct MtpLmHeadView {
     int code = 0;                // C_S8_K, C_S4_K, C_S3_K, C_MXFP4, or 0 (BF16)
     const int8_t* q = nullptr;   // S8_K
@@ -229,7 +243,7 @@ void launch_mtp_proxy_head(const __nv_bfloat16* x, bool fwht,
                            const int32_t* d_dvocab, const uint4* proxy_codes, const __half2* proxy_scales,
                            int n_tiles, float* d_x_rot, MtpActBlk32* d_act_blk,
                            float* d_tile_m, float* d_tile_z, float* d_cand_val, int32_t* d_cand_row,
-                           MtpProxyResult* d_out, cudaStream_t st);
+                           MtpProxyResult* d_out, cudaStream_t st, MtpProxyCands* d_cands = nullptr);
 
 struct LogitCand { int32_t id; float val; };
 void launch_filter_logits(const float* logits, int vocab, const float* d_max_val, float offset, int32_t* d_cnt,
