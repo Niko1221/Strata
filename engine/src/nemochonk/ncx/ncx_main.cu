@@ -1201,7 +1201,39 @@ struct Engine {
 #endif
         return nullptr;
     }
-    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
+    // ld_y / y_off write the N outputs into columns [y_off, y_off + N) of a row-major [M, ld_y] matrix; a16_ready: a16 already holds x as FP16 (RDNA2 fast path only)
+    void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K, int ld_y = 0, int y_off = 0, bool a16_ready = false) {
+#if defined(STRATA_USE_HIP)
+        static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
+            if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)N * (size_t)K));
+            const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+            const size_t a16_off = ((((size_t)M * (size_t)K + 1u) / 2u) + 15u) & ~(size_t)15u;
+            if (a16_off < h_cap) {
+                __half* a16 = reinterpret_cast<__half*>(xs.h);
+                __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+                const size_t c16_cap = (h_cap - a16_off) * 2u;
+                __half* w16 = reinterpret_cast<__half*>(d_wscratch);
+                ncx::launch_bf16_to_h(w, w16, (size_t)N * (size_t)K, st);
+                if (!a16_ready) ncx::launch_bf16_to_h(x, a16, (size_t)M * (size_t)K, st);
+                cublasSetStream(cb, st);
+                const float one = 1.0f, zero = 0.0f;
+                const int nsl = (int)std::min<size_t>((size_t)N, (c16_cap / (size_t)M) & ~(size_t)7);
+                if (nsl > 0) {
+                    for (int n0 = 0; n0 < N; n0 += nsl) {
+                        const int nn = std::min(nsl, N - n0);
+                        const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, K, &one, w16 + (size_t)n0 * K, CUDA_R_16F, K, a16, CUDA_R_16F, K, &zero,
+                                                              c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                        if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 bf16_linear GEMM failed (%d)\n", (int)s); std::exit(2); }
+                        ncx::launch_slice_out_h_bf16(c16, M, nn, ld_y > 0 ? ld_y : N, y_off + n0, y, st);
+                    }
+                    return;
+                }
+            }
+        }
+#else
+        (void)ld_y; (void)y_off; (void)a16_ready;
+#endif
         nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
@@ -1214,11 +1246,35 @@ struct Engine {
     __half* d_a16 = nullptr;        // [Tmax, 12288] activation rows as FP16
     float* d_c32 = nullptr;         // GEMM tile of the output (FP32), sliced over N when M * N does not fit
     size_t c32_elems = 0;
-    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr) {
+    bool trunk_f16(const QLin& w, const bf16* x, int M, bf16* yb, float* yf, void* wscr, int ld_y = 0, int y_off = 0, bool a16_ready = false) {
 #if defined(STRATA_USE_HIP)
-        (void)w; (void)x; (void)M; (void)yb; (void)yf; (void)wscr;
-        return false;
+        static const bool hip_f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (!hip_f16_on || arch.cls != ncx::ArchClass::RDNA2 || !w.is_iq() || !xs.h || !wscr || M <= 8 || M > Tcap || (w.K & 7)) return false;
+        const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
+        const size_t a16_off = ((((size_t)M * (size_t)w.K + 1u) / 2u) + 15u) & ~(size_t)15u;
+        if (a16_off >= h_cap) return false;
+        __half* a16 = reinterpret_cast<__half*>(xs.h);
+        __half* c16 = reinterpret_cast<__half*>(xs.h + a16_off);
+        const size_t c16_cap = (h_cap - a16_off) * 2u;
+        __half* w16 = reinterpret_cast<__half*>(wscr);
+        ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
+        if (!a16_ready) ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        cublasSetStream(cb, st);
+        const float one = 1.0f, zero = 0.0f;
+        const int nsl = (int)std::min<size_t>((size_t)w.N, (c16_cap / (size_t)M) & ~(size_t)7);
+        if (nsl <= 0) return false;
+        const int out_ld = ld_y > 0 ? ld_y : w.N;
+        for (int n0 = 0; n0 < w.N; n0 += nsl) {
+            const int nn = std::min(nsl, w.N - n0);
+            const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
+                                                  c16, CUDA_R_16F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+            if (yb) ncx::launch_slice_out_h_bf16(c16, M, nn, out_ld, y_off + n0, yb, st);
+            else ncx::launch_slice_out_h_f32(c16, M, nn, out_ld, y_off + n0, yf, st);
+        }
+        return true;
 #else
+        (void)ld_y; (void)y_off; (void)a16_ready;
         __half* a16 = xs.a ? reinterpret_cast<__half*>(xs.a) : d_a16;
         float* c32 = xs.h ? xs.h : d_c32;
         const size_t c32_cap = (xs.h ? (size_t)Tcap * TOPK * IDIM : c32_elems);
@@ -1240,6 +1296,32 @@ struct Engine {
             else ncx::launch_slice_out_f32(c32, M, nn, w.N, n0, yf, st);
         }
         return true;
+#endif
+    }
+    // RDNA2 prefill of a split GDP input projection (q, k, v, gate IQ + decay, beta BF16): x goes to FP16 once and each projection is written straight
+    // into its columns of the [T, GDP_FUSED] row, so the six separate outputs and the pack launch are not needed. false = not applicable; nothing in
+    // dst can be relied on then and the caller runs the separate-output path, which writes all of dst.
+    bool gdp_in_f16(const Gdp& g, bf16* dst, int T) {
+#if defined(STRATA_USE_HIP)
+        static const bool f16_on = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
+        if (!f16_on || arch.cls != ncx::ArchClass::RDNA2 || T <= 8 || T > Tcap || !xs.h || (H & 7)) return false;
+        const QLin* p = g.w_in_parts;
+        for (int i = 0; i < 4; ++i) if (!p[i].is_iq()) return false;
+        if (!p[4].bf || !p[5].bf || (size_t)DB * H > wscratch_elems) return false;
+        size_t need = 0;
+        for (int i = 0; i < 4; ++i) need = std::max(need, (size_t)p[i].N * (size_t)p[i].K);
+        if (need > wscratch_elems) return false;
+        if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, need));
+        const int col[4] = {0, DQ, DQ + DK, DQ + DK + DV};
+        if (!trunk_f16(p[0], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[0], false)) return false;
+        for (int i = 1; i < 4; ++i)
+            if (!trunk_f16(p[i], d_normed, T, dst, nullptr, d_wscratch, GDP_FUSED, col[i], true)) return false;
+        bf16_linear(d_normed, p[4].bf, dst, T, DD, H, GDP_FUSED, DQ + DK + DV + DG, true);
+        bf16_linear(d_normed, p[5].bf, dst, T, DB, H, GDP_FUSED, DQ + DK + DV + DG + DD, true);
+        return true;
+#else
+        (void)g; (void)dst; (void)T;
+        return false;
 #endif
     }
     // NCX_PP_TILE=1 (default ON on CUDA): reuse the PP workspace for oversized M via row tiling; same-stream launches serialize each tile.
@@ -4902,6 +4984,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[3], d_normed, 1, dst + DQ + DK + DV);
                 qlin(g.w_in_parts[4], d_normed, 1, dst + DQ + DK + DV + DG);
                 qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
+            } else if (gdp_in_f16(g, dst, T)) {
             } else {
                 qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
                 qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
