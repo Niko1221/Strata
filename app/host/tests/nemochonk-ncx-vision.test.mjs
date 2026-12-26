@@ -32,9 +32,9 @@ test('a .strata pack is told --vision FILE --vision-mode cpu|gpu, a GGUF --mmpro
   assert.match(control, /nemochonk_vision:got\.mmproj,nemochonk_vision_device:device/, 'the keys follow');
 });
 
-test('a start with pictures on: --mmproj of an older Strata becomes --vision, the mode follows the 24 GB rule or the saved word, the keys agree', () => {
+test('a start with pictures on: --mmproj of an older Strata becomes --vision, the mode follows the 40 GB rule or the saved word, the keys agree', () => {
   const old = pack(['--mmproj', V]);
-  for (const [vram, want] of [[8, 'cpu'], [12, 'cpu'], [16, 'cpu'], [20, 'cpu'], [24, 'gpu'], [32, 'gpu']]) {
+  for (const [vram, want] of [[8, 'cpu'], [12, 'cpu'], [16, 'cpu'], [20, 'cpu'], [24, 'cpu'], [32, 'cpu'], [40, 'gpu'], [48, 'gpu']]) {
     const s = nemochonkVisionSync(old, card(vram));
     assert.equal(value(s.args, '--vision'), V, `${vram}`);
     assert.equal(value(s.args, '--vision-mode'), want, `${vram}`);
@@ -48,7 +48,7 @@ test('a start with pictures on: --mmproj of an older Strata becomes --vision, th
   assert.deepEqual(chosen.args.slice(4), ['--vision', V, '--vision-mode', 'cpu']);
   assert.equal(chosen.args.filter(a => a === '--vision-mode').length, 1);
   assert.equal(chosen.nemochonk_vision_device, 'cpu');
-  // unified memory is a "24 GB or more" PC
+  // unified memory is a "40 GB or more" PC
   assert.equal(nemochonkVisionSync(old, { vram_gb: 4, uma: true }).nemochonk_vision_device, 'gpu');
   // the key alone names the shard (no flag in the args): the keys are filled, the args are not made up
   const keyOnly = nemochonkVisionSync(pack([], { nemochonk_vision: V }), card(8));
