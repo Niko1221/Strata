@@ -408,7 +408,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
     hip_names = _hip_names_for(cfg, exe) if amd else None
     drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified")
-    if drafting and "--dmtp5" not in mine:
+    if drafting and "--dmtp5" not in mine and str(cfg.get("backend") or "").lower() != "sycl":
         card = _lead_card(cfg, amd)
         if _card_identifiable(card) and nemochonk_family.draft_arch(card, cfg.get("backend") or "cuda") is None:
             args = _drop(args, "--dmtp5")             # a card whose engine does not draft with DMTP-5 (a 0.2.35 opt-in on a 3090 OOMed): the shard is not loaded, the start says so
@@ -417,7 +417,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
     vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
     hold = nemochonk_family.drafting_hold_gib(vision_gpu) if drafting else ((_plain_vision_hold(cfg, args, model, amd, hip_names=hip_names) if hip_names is not None else _plain_vision_hold(cfg, args, model, amd)) if (vision_gpu and not _amd_apu(cfg) and not cfg.get("unified")) else 0.0)      # DMTP-5 room (and the GPU picture reader room) beside the engine plan (3090 OOM with drafting; 5090 plain + pictures OOM)
     work_vram = profile == "work" and reserve_mib is None and not apu and not _amd_apu(cfg) and not cfg.get("unified")
-    if (reserve_mib or work_vram or hold) and "--vram-gib" not in args and not apu:
+    if (reserve_mib or work_vram or hold) and "--vram-gib" not in args and not apu and str(cfg.get("backend") or "").lower() != "sycl":
         cards = _gpu_indices(cfg)
         lead_gib = _card_gib(cards[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(cards[0], amd)
         eff_reserve = reserve_mib if reserve_mib is not None else (
