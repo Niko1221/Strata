@@ -133,7 +133,8 @@ struct ExpertRef {  // per (moe_layer, expert id); offsets relative to the arena
     uint64_t body_off;
     uint32_t dn_off;  // relative to body_off
     uint8_t gu_code, dn_code;
-    uint8_t tier = 0;  // 0 device arena, 1 pinned host memory read by the GPU, 2 host RAM computed by the CPU (hybrid)
+    uint8_t tier = 0;     // 0 device arena, 1 pinned host memory read by the GPU, 2 host RAM computed by the CPU (hybrid)
+    uint8_t up_code = 0;  // 0 = same as gu_code (legacy .strata / uniform GGUF); else GGUF up quant code
 };
 
 struct PeerGpu {
@@ -1444,6 +1445,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             pr.dn_off = er.dn_off;
             pr.gu_code = er.gu_code;
             pr.dn_code = er.dn_code;
+            pr.up_code = er.up_code;
             pr.tier = 0;
             er.body_off = 0;
             continue;
@@ -1930,6 +1932,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         er.dn_off = loc.gate_bytes + loc.up_bytes;
         er.gu_code = loc.gu_code;
         er.dn_code = loc.dn_code;
+        er.up_code = loc.up_code;
         er.tier = tier[i];
         if (tier[i] == 2) { g.cpu_mask[i / 512][i % 512] = true; continue; }
         if (tier[i] == 3) { g.cold_mask[i / 512][i % 512] = true; continue; }
@@ -1940,6 +1943,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             pr.dn_off = er.dn_off;
             pr.gu_code = er.gu_code;
             pr.dn_code = er.dn_code;
+            pr.up_code = er.up_code;
             pr.tier = 0;
             er.body_off = 0;
             continue;
@@ -2130,7 +2134,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
     uint64_t cur_off = 0;
     for (size_t i = 0; i < N; ++i) {
         const GgufExpertLoc& loc = g.gguf_expert_locs[i];
-        g.experts[i] = ExpertRef{cur_off, loc.gate_bytes + loc.up_bytes, loc.gu_code, loc.dn_code, 0};
+        g.experts[i] = ExpertRef{cur_off, loc.gate_bytes + loc.up_bytes, loc.gu_code, loc.dn_code, 0, loc.up_code};
         g.expert_rank[i] = (int)(i % 512);
         cur_off += al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
     }

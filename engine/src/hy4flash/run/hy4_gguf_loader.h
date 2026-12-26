@@ -127,12 +127,20 @@ inline int gguf_type_to_hy4_fmt(uint32_t gt) {
         case 0:  return 101;          // F32 -> FMT_F32
         case 1:  return GCPU_F16;     // F16 -> 31
         case 8:  return GCPU_Q8_0;    // Q8_0 -> 28
+        case 10: return GCPU_Q2_K;    // Q2_K -> 10
         case 11: return GCPU_Q3_K;    // Q3_K -> 11
         case 12: return GCPU_Q4_K;    // Q4_K -> 12
+        case 13: return GCPU_Q5_K;    // Q5_K -> 13
         case 14: return GCPU_Q6_K;    // Q6_K -> 14
         case 16: return GCPU_IQ2_XXS; // IQ2_XXS -> 16
+        case 17: return GCPU_IQ2_XS;  // IQ2_XS -> 17
         case 18: return GCPU_IQ3_XXS; // IQ3_XXS -> 18
+        case 20: return GCPU_IQ4_NL;  // IQ4_NL -> 20
+        case 21: return GCPU_IQ3_S;   // IQ3_S -> 21
+        case 22: return GCPU_IQ2_S;   // IQ2_S -> 22
+        case 23: return GCPU_IQ4_XS;  // IQ4_XS -> 23
         case 30: return GCPU_BF16;    // BF16 -> 30
+        case 41: return GCPU_Q1_0;    // Q1_0 -> 41
         case 43: return 43;           // F8_E4M3 -> 43
         default: return -1;
     }
@@ -143,12 +151,20 @@ inline bool gguf_type_geom(uint32_t gt, uint64_t& blk_elems, uint64_t& blk_bytes
         case 0:  blk_elems = 1;   blk_bytes = 4;   return true;  // F32
         case 1:  blk_elems = 1;   blk_bytes = 2;   return true;  // F16
         case 8:  blk_elems = 32;  blk_bytes = 34;  return true;  // Q8_0
+        case 10: blk_elems = 256; blk_bytes = 84;  return true;  // Q2_K
         case 11: blk_elems = 256; blk_bytes = 110; return true;  // Q3_K
         case 12: blk_elems = 256; blk_bytes = 144; return true;  // Q4_K
+        case 13: blk_elems = 256; blk_bytes = 176; return true;  // Q5_K
         case 14: blk_elems = 256; blk_bytes = 210; return true;  // Q6_K
         case 16: blk_elems = 256; blk_bytes = 66;  return true;  // IQ2_XXS
+        case 17: blk_elems = 256; blk_bytes = 74;  return true;  // IQ2_XS
         case 18: blk_elems = 256; blk_bytes = 98;  return true;  // IQ3_XXS
+        case 20: blk_elems = 32;  blk_bytes = 18;  return true;  // IQ4_NL
+        case 21: blk_elems = 256; blk_bytes = 110; return true;  // IQ3_S
+        case 22: blk_elems = 256; blk_bytes = 82;  return true;  // IQ2_S
+        case 23: blk_elems = 256; blk_bytes = 136; return true;  // IQ4_XS
         case 30: blk_elems = 1;   blk_bytes = 2;   return true;  // BF16
+        case 41: blk_elems = 128; blk_bytes = 18;  return true;  // Q1_0
         case 43: blk_elems = 1;   blk_bytes = 1;   return true;  // F8_E4M3
         default: return false;
     }
@@ -361,7 +377,7 @@ inline bool parse_gguf_file(const std::string& path, GgufDoc& doc, std::string& 
     return true;
 }
 
-// Companion auto-discovery for 2-shard AngelSlim Hy4.1 GGUF packs, DFly2.1 drafter, and mmproj Vision.
+// Companion auto-discovery for 2-shard Hy4.1 GGUF packs (`-00002-of-00002.gguf`) AND sibling `ngram.gguf` Engram tables.
 inline std::string find_companion_gguf_shard2(const std::string& shard1_path) {
     const std::string tag1 = "-00001-of-00002.gguf";
     const std::string tag2 = "-00002-of-00002.gguf";
@@ -371,13 +387,30 @@ inline std::string find_companion_gguf_shard2(const std::string& shard1_path) {
         if (std::filesystem::is_regular_file(cand)) return cand;
     }
     try {
-        auto dir = std::filesystem::path(shard1_path).parent_path();
+        auto self = std::filesystem::path(shard1_path);
+        auto dir = self.parent_path();
         if (dir.empty()) dir = ".";
+        const std::string self_fn = self.filename().string();
+        // Exact sibling `ngram.gguf` (un-numbered single-file GSQ-RCO pack layout)
+        {
+            auto ng = dir / "ngram.gguf";
+            if (self_fn != "ngram.gguf" && std::filesystem::is_regular_file(ng)) return ng.string();
+        }
+        // Fallback: any `*-00002-of-00002.gguf`, then any sibling `*ngram*.gguf` / `*engram*.gguf`
+        std::string ngram_cand;
         for (const auto& ent : std::filesystem::directory_iterator(dir)) {
             if (!ent.is_regular_file()) continue;
             const std::string fn = ent.path().filename().string();
+            if (fn == self_fn) continue;
             if (fn.find("-00002-of-00002.gguf") != std::string::npos) return ent.path().string();
+            if (ngram_cand.empty() && fn.size() > 5 && fn.substr(fn.size() - 5) == ".gguf") {
+                std::string low = fn;
+                for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+                if (low.find("ngram") != std::string::npos || low.find("engram") != std::string::npos)
+                    ngram_cand = ent.path().string();
+            }
         }
+        if (!ngram_cand.empty()) return ngram_cand;
     } catch (...) {}
     return "";
 }
@@ -387,6 +420,8 @@ inline std::string find_companion_dfly21(const std::string& shard1_path) {
         auto dir = std::filesystem::path(shard1_path).parent_path();
         if (dir.empty()) dir = ".";
         const char* names[] = {
+            "dfly-Q8_0.gguf",
+            "dfly-BF16.gguf",
             "Hy4.1-flash-DFly2.1-Q8_0.gguf",
             "Hy4.1-flash-DFly2.1-BF16.gguf",
             "hy41-dfly21-q8_0.gguf",
@@ -706,8 +741,10 @@ inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
         const int gfmt = gguf_type_to_hy4_fmt(tg->gtype);
         const int ufmt = gguf_type_to_hy4_fmt(tu->gtype);
         const int dfmt = gguf_type_to_hy4_fmt(td->gtype);
-        if (gfmt < 0 || ufmt < 0 || dfmt < 0 || gfmt != ufmt) {
-            err = "unsupported or mismatched gate/up GGUF expert quant types in " + b;
+        if (gfmt < 0 || ufmt < 0 || dfmt < 0) {
+            err = "unsupported GGUF expert quant type in " + b +
+                  " (gate=" + std::to_string(tg->gtype) + ", up=" + std::to_string(tu->gtype) +
+                  ", down=" + std::to_string(td->gtype) + ")";
             return false;
         }
         const uint64_t g_eb = tg->nbytes / (uint64_t)c.n_experts;
@@ -723,6 +760,7 @@ inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
             loc.down_bytes = (uint32_t)d_eb;
             loc.gu_code    = (uint8_t)gfmt;
             loc.dn_code    = (uint8_t)dfmt;
+            loc.up_code    = (uint8_t)ufmt;
             experts_bytes_out += ((uint64_t)(loc.gate_bytes + loc.up_bytes + loc.down_bytes) + 4095ull) & ~4095ull;
         }
     }

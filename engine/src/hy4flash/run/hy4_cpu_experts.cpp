@@ -264,8 +264,8 @@ HY4_POP_TARGET
 struct Rec {
     const uint8_t* body = nullptr;  // resident arena pointer (null for cold and GPU-owned experts)
     uint32_t dn_off = 0, body_bytes = 0;
-    uint8_t gu = 0, dn = 0;
-    uint32_t gu_sb = 0, dn_sb = 0;  // superblock bytes (S_K) or row bytes (GGUF)
+    uint8_t gu = 0, up = 0, dn = 0;
+    uint32_t gu_sb = 0, up_sb = 0, dn_sb = 0;  // superblock bytes (S_K) or row bytes (GGUF)
     bool cold = false;              // not in the arena: the body is read from the model file on demand (set_cold_experts)
     bool is_gguf = false;           // true when body stores GGUF [gate][up][down] without sq_xd_dn prefix
     uint64_t file_off = 0;          // absolute file offset of body (.strata) or gate tensor (GGUF)
@@ -1946,8 +1946,9 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
         if (mask) res = layer < (int)mask->size() && e < (int)(*mask)[layer].size() && (*mask)[layer][e];
         if (!res) continue;
         const GgufExpertLoc& loc = locs[idx];
+        const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
         const size_t body_b = (size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes;
-        if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
+        if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(eff_up) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
             err = "unsupported GGUF expert quant code";
             return false;
         }
@@ -2000,9 +2001,12 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
         r.body = arena + slot[idx];
         r.dn_off = loc.gate_bytes + loc.up_bytes;
         r.body_bytes = loc.gate_bytes + loc.up_bytes + loc.down_bytes;
+        const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
         r.gu = loc.gu_code;
+        r.up = eff_up;
         r.dn = loc.dn_code;
         r.gu_sb = (uint32_t)gguf_cpu_row_bytes(loc.gu_code, D);
+        r.up_sb = (uint32_t)gguf_cpu_row_bytes(eff_up, D);
         r.dn_sb = (uint32_t)gguf_cpu_row_bytes(loc.dn_code, D);
         r.is_gguf = true;
         r.file_off = loc.gate_off;
@@ -2464,15 +2468,17 @@ void CpuExperts::Impl::gu_unit(int tid, const Job& J, int a, int b) {
     const int p0 = act_o[a], m = act_n[a];
     const uint8_t* body = act_body[a];  // arena pointer or cold slot
     if (r.is_gguf) {
-        const size_t row_b = (size_t)r.gu_sb;
-        const uint8_t* wg = body + (size_t)b * RB * row_b;
-        const uint8_t* wu = body + (size_t)(D + b * RB) * row_b;
+        const size_t row_bg = (size_t)r.gu_sb;
+        const size_t row_bu = (size_t)(r.up_sb ? r.up_sb : r.gu_sb);
+        const uint8_t up_code = r.up ? r.up : r.gu;
+        const uint8_t* wg = body + (size_t)b * RB * row_bg;
+        const uint8_t* wu = body + (size_t)r.gate_bytes + (size_t)b * RB * row_bu;
         for (int g0 = 0; g0 < m; g0 += MGF) {
             const int mg = std::min(MGF, m - g0);
             const GgufActRow* xp[MGF];
             for (int i = 0; i < mg; ++i) xp[i] = tokG.p + (size_t)pair_tok[p0 + g0 + i];
             gguf_gemm_dispatch(kern, r.gu, wg, RB, xp, mg, S.tg.p);
-            gguf_gemm_dispatch(kern, r.gu, wu, RB, xp, mg, S.tu.p);
+            gguf_gemm_dispatch(kern, up_code, wu, RB, xp, mg, S.tu.p);
             for (int i = 0; i < mg; ++i) {
                 float h[RB];
                 const float* g = S.tg.p + i * RB;
@@ -2952,8 +2958,9 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
             Rec& r = recs[idx];
             if (r.body) { err = "cold expert is also resident: layer " + std::to_string(layer) + " expert " + std::to_string(e); return false; }
             const GgufExpertLoc& loc = gguf_locs[idx];
+            const uint8_t eff_up = loc.up_code ? loc.up_code : loc.gu_code;
             const uint32_t body_b = loc.gate_bytes + loc.up_bytes + loc.down_bytes;
-            if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
+            if (!is_gguf_cpu_code(loc.gu_code) || !is_gguf_cpu_code(eff_up) || !is_gguf_cpu_code(loc.dn_code) || body_b == 0) {
                 err = "unsupported GGUF cold expert layout";
                 return false;
             }
@@ -2968,8 +2975,10 @@ bool CpuExperts::Impl::set_cold(const std::vector<std::vector<bool>>& cold, std:
             r.dn_off = loc.gate_bytes + loc.up_bytes;
             r.body_bytes = body_b;
             r.gu = loc.gu_code;
+            r.up = eff_up;
             r.dn = loc.dn_code;
             r.gu_sb = (uint32_t)gguf_cpu_row_bytes(loc.gu_code, D);
+            r.up_sb = (uint32_t)gguf_cpu_row_bytes(eff_up, D);
             r.dn_sb = (uint32_t)gguf_cpu_row_bytes(loc.dn_code, D);
             maxsz = std::max(maxsz, ((size_t)body_b + 4095u) & ~(size_t)4095u);
             ++n;

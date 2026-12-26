@@ -523,10 +523,12 @@ public:
                         hp[e].gu_code = er.gu_code;
                         hp[e].dn_code = er.dn_code;
                         hp[e].pad = 1;  // cold SSD, peer GPU, or parallel CPU-split expert
+                        hp[e].up_code = er.up_code;
                     } else if (er.tier == 2) {
                         hp[e].dn_off = er.dn_off;
                         hp[e].gu_code = er.gu_code;
                         hp[e].dn_code = er.dn_code;
+                        hp[e].up_code = er.up_code;
                         if (in_group[e]) {
                             hp[e].body_off = (uint64_t)(uintptr_t)(d_scratch[b] + eoff[e]) - (uint64_t)(uintptr_t)g.d_sec4;
                             hp[e].pad = 0;
@@ -893,6 +895,7 @@ public:
                 pr.h_experts[idx].gu_code = g.experts[idx].gu_code;
                 pr.h_experts[idx].dn_code = g.experts[idx].dn_code;
                 pr.h_experts[idx].pad = 0;
+                pr.h_experts[idx].up_code = g.experts[idx].up_code;
                 pr.has_layer[l] = 1;
             }
             ++total_filled;
@@ -949,6 +952,7 @@ public:
                 pr.h_experts[idx].gu_code = g.experts[idx].gu_code;
                 pr.h_experts[idx].dn_code = g.experts[idx].dn_code;
                 pr.h_experts[idx].pad = 0;
+                pr.h_experts[idx].up_code = g.experts[idx].up_code;
                 pr.has_layer[pr.vprom[p].layer] = 1;
                 HCK(hipMemcpyAsync(pr.d_experts + idx, &pr.h_experts[idx], sizeof(ExpertDev), hipMemcpyHostToDevice, pr.st));
                 pr.vprom[p].inflight = false;
@@ -1079,6 +1083,7 @@ public:
                 pr.h_experts[nidx].gu_code = g.experts[nidx].gu_code;
                 pr.h_experts[nidx].dn_code = g.experts[nidx].dn_code;
                 pr.h_experts[nidx].pad = 0;
+                pr.h_experts[nidx].up_code = g.experts[nidx].up_code;
                 pr.has_layer[nl] = 1;
                 ++sw_g[(size_t)g_ord];
             }
@@ -1859,6 +1864,7 @@ public:
                 h_experts[i].gu_code = e.gu_code;
                 h_experts[i].dn_code = e.dn_code;
                 h_experts[i].pad = (e.tier >= 2) ? 1 : 0;  // CPU (2), cold-SSD (3), or peer-GPU (4) skipped by GPU 0; tier 0 (VRAM) & tier 1 (pinned host) run on GPU 0
+                h_experts[i].up_code = e.up_code;
             }
             d_experts = dalloc<ExpertDev>(41 * 512);
             HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
@@ -1900,6 +1906,7 @@ public:
                     pr.h_experts[i].gu_code = e.gu_code;
                     pr.h_experts[i].dn_code = e.dn_code;
                     pr.h_experts[i].pad = (e.tier != 0) ? 1 : 0;
+                    pr.h_experts[i].up_code = e.up_code;
                     if (e.tier == 0) pr.has_layer[i / 512] = 1;
                 }
                 HCK(hipMalloc((void**)&pr.d_experts, (size_t)41 * 512 * sizeof(ExpertDev)));
@@ -2193,22 +2200,25 @@ public:
         const std::string eff_engram = engram_path.empty() ? g.gguf_shard2_path : engram_path;
         if (!eff_engram.empty()) {
             // seed bound to the shard: pass the Section 2 bytes; scale default LRU cache down on tight RAM hosts
-            size_t lru_rows = ENGRAM_DEFAULT_LRU_ROWS;
+            const size_t probe_rb = engram_probe_row_bytes(eff_engram);
+            const double bytes_per_lru_row = (double)(probe_rb + 16u);
+            size_t lru_rows = (size_t)((double)ENGRAM_DEFAULT_LRU_ROWS * 116.0 / bytes_per_lru_row);
             if (const char* ecm = getenv("HY4_ENGRAM_CACHE_MIB")) {
                 const double mib = std::max(0.0, atof(ecm));
-                lru_rows = (size_t)(mib * 1048576.0 / 116.0);
-                fprintf(stderr, "[engram] cache budget %.0f MiB -> %zu LRU rows\n", mib, lru_rows);
+                lru_rows = (size_t)(mib * 1048576.0 / bytes_per_lru_row);
+                fprintf(stderr, "[engram] cache budget %.0f MiB (%zu B/row) -> %zu LRU rows\n", mib, probe_rb, lru_rows);
             } else {
                 const double rlim = ram_limit_gb();
-                if (rlim <= 20.0) lru_rows = (size_t)(128.0 * 1048576.0 / 116.0);
-                else if (rlim <= 40.0) lru_rows = (size_t)(256.0 * 1048576.0 / 116.0);
-                else if (rlim <= 72.0) lru_rows = (size_t)(512.0 * 1048576.0 / 116.0);
-                fprintf(stderr, "[engram] auto cache %.0f MiB (RAM %.0f GiB) -> %zu LRU rows\n",
-                        lru_rows * 116.0 / 1048576.0, rlim, lru_rows);
+                if (rlim <= 20.0) lru_rows = (size_t)(128.0 * 1048576.0 / bytes_per_lru_row);
+                else if (rlim <= 40.0) lru_rows = (size_t)(256.0 * 1048576.0 / bytes_per_lru_row);
+                else if (rlim <= 72.0) lru_rows = (size_t)(512.0 * 1048576.0 / bytes_per_lru_row);
+                fprintf(stderr, "[engram] auto cache %.0f MiB (RAM %.0f GiB, %zu B/row) -> %zu LRU rows\n",
+                        lru_rows * bytes_per_lru_row / 1048576.0, rlim, probe_rb, lru_rows);
             }
             if (!eio.open(eff_engram, g.seed.data(), g.seed.size(), lru_rows, 16, 8, err)) return false;
             engram_ready = true;
         }
+        const size_t eraw_rb = std::max<size_t>(ENGRAM_ROW_BYTES, eio.is_open() ? eio.row_bytes() : ENGRAM_MAX_ROW_BYTES);
         for (int mo = 0; mo < 4; ++mo) {
             int il = emeta.layers[mo];
             std::string p = L(il) + ".engram_layer";
@@ -2240,11 +2250,11 @@ public:
                 HCK(hipMemcpy(e.kvb + 4 * HID, tw(p + ".value_proj.bias"), HID * 4, hipMemcpyDeviceToDevice));
                 HCK(hipMemcpy(e.pre_gamma, tw(p + ".unified_pre_gamma"), HID * 4, hipMemcpyDeviceToDevice));
             }
-            d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * 100);
+            d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * eraw_rb);
             d_evalid[mo] = dalloc<uint8_t>((size_t)Tc * 16);
         }
         er_h = dalloc<__half>((size_t)Tc * 1536);
-        ep_alloc();
+        ep_alloc(eraw_rb);
         if (hyb) vcache_init();
         if (hyb && (!getenv("HY4_PF_STREAM") || atoi(getenv("HY4_PF_STREAM")) != 0)) pf_init();  // last: the scratch takes what the other buffers left
         tune_init();
@@ -2332,9 +2342,10 @@ public:
         if (committed_pos >= 0) engram_carry.sync_from_history(tok_history, committed_pos);
     }
 
-    void ep_alloc() {
+    void ep_alloc(size_t row_stride = ENGRAM_MAX_ROW_BYTES) {
+        const size_t rb = std::max<size_t>(ENGRAM_ROW_BYTES, row_stride);
         for (int s = 0; s < 2; ++s) {
-            HCK(hipHostMalloc((void**)&ep[s].raw, (size_t)4 * Tc * 16 * 100, hipHostMallocDefault));
+            HCK(hipHostMalloc((void**)&ep[s].raw, (size_t)4 * Tc * 16 * rb, hipHostMallocDefault));
             HCK(hipHostMalloc((void**)&ep[s].valid, (size_t)4 * Tc * 16, hipHostMallocDefault));
             HCK(hipEventCreateWithFlags(&ep[s].used, hipEventDisableTiming));
         }
@@ -2502,8 +2513,7 @@ public:
     void engram_layer(int mo, int il, int T) {
         const std::string p = L(il) + ".engram_layer";
         EngramDev& e = eng_dev[mo];
-        if (eio.is_fp8()) hipLaunchKernelGGL(k_engram_rows_fp8, dim3(T), dim3(512), 0, st, d_eraw[mo], e.lnw, d_evalid[mo], er_h);
-        else hipLaunchKernelGGL(k_engram_rows, dim3(T), dim3(512), 0, st, d_eraw[mo], e.lnw, d_evalid[mo], er_h);
+        gq::engram_rows_dispatch(st, (int)eio.engram_fmt(), d_eraw[mo], e.lnw, d_evalid[mo], er_h, T);
         if (T == 1 && (tune & TN_ENG) && lm_eng[mo].d_jobs) {  // the 5 projections of one token in ONE launch (outputs at kv_f + j * HID, as below)
             linear_h_multi(st, lm_eng[mo], er_h, 1);
         } else
@@ -2923,6 +2933,7 @@ public:
                 ht[e].gu_code = 0;
                 ht[e].dn_code = 0;
                 ht[e].pad = 1;
+                ht[e].up_code = 0;
             }
             const bool rec_cal = want_cal && !cal_ev_inflight && ev_cal_a != nullptr;
             double pack_ms = 0.0;
@@ -2943,6 +2954,7 @@ public:
                     ht[mc.e].gu_code = er.gu_code;
                     ht[mc.e].dn_code = er.dn_code;
                     ht[mc.e].pad = 0;
+                    ht[mc.e].up_code = er.up_code;
                     if (run_src && run_src + run_len == mc.body) {
                         run_len += sz;
                     } else {
@@ -2971,6 +2983,7 @@ public:
                     ht[mc.e].gu_code = er.gu_code;
                     ht[mc.e].dn_code = er.dn_code;
                     ht[mc.e].pad = 0;
+                    ht[mc.e].up_code = er.up_code;
                     if (use_pf_pool) {
                         dec_grp.runs.push_back({mc.body, off, mc.bytes});
                     } else {

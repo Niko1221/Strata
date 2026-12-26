@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <random>
 #include <string>
@@ -426,9 +427,15 @@ static void test_kv_resident_vram_savings(int ndev) {
         const double used_full_mib = (double)(f0 - f_full) / 1048576.0;
         const double used_res_mib  = (double)(f1 - f_res) / 1048576.0;
         const double saved_mib     = used_full_mib - used_res_mib;
-        printf("  [gpu %d %s] 128K FP16 sparse KV: full-VRAM=%.1f MiB vs --kv-resident 4096=%.1f MiB -> SAVED %.1f MiB (%.1f%%)\n",
-               d, dp.name, used_full_mib, used_res_mib, saved_mib, 100.0 * saved_mib / std::max(1.0, used_full_mib));
-        CHECK(saved_mib > 2400.0, "128K FP16 --kv-resident 4096 saves > 2400 MiB live VRAM");
+        const bool is_uma = (dp.integrated != 0);
+        printf("  [gpu %d %s%s] 128K FP16 sparse KV: full-VRAM=%.1f MiB vs --kv-resident 4096=%.1f MiB -> SAVED %.1f MiB (%.1f%%)\n",
+               d, dp.name, is_uma ? " UMA" : "", used_full_mib, used_res_mib, saved_mib, 100.0 * saved_mib / std::max(1.0, used_full_mib));
+        if (is_uma) {
+            CHECK(full_b > res_b && (full_b - res_b) > 2400ull * 1048576ull,
+                  "128K FP16 --kv-resident 4096 reduces device-resident allocation by > 2400 MiB (UMA unified pool)");
+        } else {
+            CHECK(saved_mib > 2400.0, "128K FP16 --kv-resident 4096 saves > 2400 MiB live VRAM");
+        }
     }
     HCK(hipSetDevice(0));
 }
@@ -445,7 +452,7 @@ static void test_g3_g4_session_reuse() {
             "<bos>", "<eos>", "Hello", "\xC4\xA0world", "Hel", "lo", "\xC4\xA0wo", "rld", "\xC4\x8A", "<0x21>", "<|eot|>"
         };
         const std::vector<int32_t> raw_types = {3, 3, 1, 1, 1, 1, 1, 1, 1, 6, 3};
-        const std::string tmp_gguf = "/tmp/hy4_r3_vocab_test.gguf";
+        const std::string tmp_gguf = (std::filesystem::temp_directory_path() / "hy4_r3_vocab_test.gguf").string();
         CHECK(write_synthetic_gguf(tmp_gguf, "gpt2", raw_toks, raw_types), "G3 write synthetic GGUF v3");
         VocabTable vt;
         CHECK(vt.load_from_gguf(tmp_gguf), "G3 VocabTable::load_from_gguf");
