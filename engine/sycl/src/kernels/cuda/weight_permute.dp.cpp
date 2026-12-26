@@ -265,67 +265,87 @@ void b60_register_dense_q8_candidate(const void* raw,int rows,int cols,int devic
 }
 void b60_build_dense_q8_caches(){
  if(!b60_mtp_q8_cache_requested()||strata::core::kCompiledGeometry.n_embd==2560)return;
- auto& q=dpct::get_in_order_queue();
- if(strata::intel_gpu_gen(q.get_device())!=strata::IntelGpuGen::Battlemage)return;
- if(q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu))return;  // #8914: discrete B60-class cards only
  std::vector<B60DenseQ8Cand> cands;
  {
   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
-  if(!b60_dense_q8_keys.empty()||b60_dense_q8_cands.empty())return;
-  for(const auto& c:b60_dense_q8_cands)
-   if(!native_q8_0_packed_registered(c.raw))cands.push_back(c);
+  if(b60_dense_q8_cands.empty())return;
+  for(const auto& c:b60_dense_q8_cands){
+   const uintptr_t key=reinterpret_cast<uintptr_t>(c.raw);
+   if(!native_q8_0_packed_registered(c.raw)&&b60_mtp_q8_caches.find(key)==b60_mtp_q8_caches.end())
+    cands.push_back(c);
+  }
  }
- size_t max_bytes=0,total_bytes=0;
- for(const auto& c:cands){
-  const size_t b=size_t(c.rows)*(c.cols/32)*34;
-  if(b>max_bytes)max_bytes=b;
-  total_bytes+=b;
- }
- if(max_bytes==0)return;
- // Repack each trunk Q8_0 matrix IN-PLACE via a single reusable scratch buffer (<= 17 MiB for 8192 x 2048),
- // saving 2.11 GiB of duplicate VRAM on 32 GB Battlemage B70 (UD-Q8_K_XL).
- uint8_t* tmp=nullptr;
- try{tmp=static_cast<uint8_t*>(sycl::malloc_device(max_bytes,q));}catch(...){tmp=nullptr;}
- if(!tmp){
-  std::fprintf(stderr,"strata: skipping trunk Q8_0 in-place SoA repack (need %.1f MiB temp scratch)\n",
-               max_bytes/1048576.0);
-  return;
- }
- std::vector<std::pair<uintptr_t,B60MtpQ8Cache>> built;
- built.reserve(cands.size());
- try{
+ if(cands.empty())return;
+ // Repack each device's trunk Q8_0 matrices on THAT device's own queue/context.
+ // On multi-GPU layer splits, running a foreign device's pointer on GPU 0's queue threw after
+ // already overwriting GPU 0's matrices in-place, leaving them repacked but unregistered (NaN at layer 0).
+ std::vector<int> devs;
+ for(const auto& c:cands)
+  if(std::find(devs.begin(),devs.end(),c.device)==devs.end())devs.push_back(c.device);
+ size_t total_built=0,total_bytes=0;
+ for(int dev:devs){
+  if(dev<0||static_cast<unsigned>(dev)>=dpct::dev_mgr::instance().device_count())continue;
+  auto& q=dpct::dev_mgr::instance().get_device(dev).in_order_queue();
+  if(strata::intel_gpu_gen(q.get_device())!=strata::IntelGpuGen::Battlemage)continue;
+  if(q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu))continue;  // #8914: discrete B60-class cards only
+  size_t max_bytes=0,dev_bytes=0;
+  std::vector<B60DenseQ8Cand> dev_cands;
   for(const auto& c:cands){
-   const size_t bytes=size_t(c.rows)*(c.cols/32)*34;
-   auto* dst=static_cast<uint8_t*>(const_cast<void*>(c.raw));
-   const int blocks=c.cols/32;
-   q.memcpy(tmp,dst,bytes);
-   const uint8_t* src=tmp;
-   q.parallel_for<B60DenseQ8SlabByteCache>(sycl::nd_range<1>(((bytes+255)/256)*256,256),[=](sycl::nd_item<1> it){
-    const size_t i=it.get_global_id(0);
-    if(i<bytes){
-     const size_t row=i/(size_t(blocks)*34),kb=(i/34)%blocks,x=i%34,r=row%16;
-     const size_t base=(row/16)*size_t(blocks)*544+kb*544;
-     const size_t out_idx=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
-     dst[out_idx]=src[i];
-    }
-   });
-   built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu});
+   if(c.device!=dev)continue;
+   const size_t b=size_t(c.rows)*(c.cols/32)*34;
+   if(b>max_bytes)max_bytes=b;
+   dev_bytes+=b;
+   dev_cands.push_back(c);
   }
-  q.wait_and_throw();
- }catch(...){
-  try{q.wait();}catch(...){}
+  if(max_bytes==0)continue;
+  // Repack each trunk Q8_0 matrix IN-PLACE via a single reusable scratch buffer (<= 17 MiB for 8192 x 2048),
+  // saving 2.11 GiB of duplicate VRAM on 32 GB Battlemage B70 (UD-Q8_K_XL).
+  uint8_t* tmp=nullptr;
+  try{tmp=static_cast<uint8_t*>(sycl::malloc_device(max_bytes,q));}catch(...){tmp=nullptr;}
+  if(!tmp){
+   std::fprintf(stderr,"strata: skipping trunk Q8_0 in-place SoA repack on GPU %d (need %.1f MiB temp scratch)\n",
+                dev,max_bytes/1048576.0);
+   continue;
+  }
+  std::vector<std::pair<uintptr_t,B60MtpQ8Cache>> built;
+  built.reserve(dev_cands.size());
+  try{
+   for(const auto& c:dev_cands){
+    const size_t bytes=size_t(c.rows)*(c.cols/32)*34;
+    auto* dst=static_cast<uint8_t*>(const_cast<void*>(c.raw));
+    const int blocks=c.cols/32;
+    q.memcpy(tmp,dst,bytes);
+    const uint8_t* src=tmp;
+    q.parallel_for<B60DenseQ8SlabByteCache>(sycl::nd_range<1>(((bytes+255)/256)*256,256),[=](sycl::nd_item<1> it){
+     const size_t i=it.get_global_id(0);
+     if(i<bytes){
+      const size_t row=i/(size_t(blocks)*34),kb=(i/34)%blocks,x=i%34,r=row%16;
+      const size_t base=(row/16)*size_t(blocks)*544+kb*544;
+      const size_t out_idx=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
+      dst[out_idx]=src[i];
+     }
+    });
+    built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu});
+   }
+   q.wait_and_throw();
+  }catch(...){
+   try{q.wait();}catch(...){}
+   sycl::free(tmp,q);
+   continue;
+  }
   sycl::free(tmp,q);
-  return;
- }
- sycl::free(tmp,q);
- {
-  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
-  for(const auto& kv:built){
-   if(b60_mtp_q8_caches.emplace(kv.first,kv.second).second)
-    b60_dense_q8_keys.push_back(kv.first);
+  {
+   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
+   for(const auto& kv:built){
+    if(b60_mtp_q8_caches.emplace(kv.first,kv.second).second)
+     b60_dense_q8_keys.push_back(kv.first);
+   }
   }
+  total_built+=built.size();
+  total_bytes+=dev_bytes;
  }
- std::fprintf(stderr,"B60_DENSE_Q8_CACHE matrices=%zu repacked_bytes=%zu extra_vram=0\n",built.size(),total_bytes);
+ if(total_built>0)
+  std::fprintf(stderr,"B60_DENSE_Q8_CACHE matrices=%zu repacked_bytes=%zu extra_vram=0\n",total_built,total_bytes);
 }
 void b60_release_dense_q8_caches(){
  void* slab=nullptr;
