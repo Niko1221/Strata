@@ -12,6 +12,7 @@
 //      (IQ4_NL 54 B/row and Q8_0 102 B/row).
 //
 //   hy4_quant_gpu_test [vector_dir]      exit 0 = all passed
+#include "dfly.h"
 #include "dispatch.h"
 #include "hy4_flash_kernels.h"
 #include "model.h"
@@ -605,6 +606,13 @@ struct GgufWriter {
     void kv_str(const std::string& k, const std::string& v) { str(k); u32(8); str(v); }
     void kv_u32(const std::string& k, uint32_t v) { str(k); u32(4); u32(v); }
     void kv_f32(const std::string& k, float v) { str(k); u32(6); f32(v); }
+    void kv_bool(const std::string& k, uint8_t v) { str(k); u32(7); buf.push_back(v); }
+    void kv_i32_arr(const std::string& k, const std::vector<int32_t>& vs) {
+        str(k); u32(9); u32(5); u64(vs.size());
+        for (int32_t v : vs) {
+            uint32_t u = 0; std::memcpy(&u, &v, 4); u32(u);
+        }
+    }
     void kv_u32_arr(const std::string& k, const std::vector<uint32_t>& vs) {
         str(k); u32(9); u32(4); u64(vs.size());
         for (uint32_t v : vs) u32(v);
@@ -792,6 +800,188 @@ void test_single_trunk_and_engram_discovery() {
     ::rmdir(dir.c_str());
 }
 
+// ---- Suite 6: Compact GSQ-RCO DFly2.1 v2 schema (dfly-Q8_0 / dfly-BF16, omitted metadata, ARR[I32]) + discovery ----
+void test_dfly21_compact_schema_and_discovery() {
+    std::printf("\n--- Suite 6: Compact GSQ-RCO DFly2.1 v2 schema (Q8_0 & BF16, ARR[I32]) & discovery ---\n");
+    const std::string dir = "/tmp/hy4_dfly_schema_test_" + std::to_string((long) ::getpid());
+    ::mkdir(dir.c_str(), 0755);
+
+    auto write_dfly = [](const std::string& path, bool compact, int mat_type, bool i32_layers, int32_t first_layer) {
+        const uint64_t E = 64, FF = 128, H = 4, QL = 64, KVL = 32, ROT = 32, QK = 64, V = 32, LCI = 64, LCR = 32,
+                       LCS = 7, VOC = 128;
+        struct TSpec {
+            std::string name;
+            std::vector<uint64_t> shape;
+            uint32_t type;
+        };
+        std::vector<TSpec> ts;
+        for (int l = 0; l < 5; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            ts.push_back({p + "attn_norm.weight", {E}, hy4q::F32});
+            ts.push_back({p + "attn_q_a.weight", {E, QL}, (uint32_t) mat_type});
+            ts.push_back({p + "attn_q_a_norm.weight", {QL}, hy4q::F32});
+            ts.push_back({p + "attn_q_b.weight", {QL, H * QK}, (uint32_t) mat_type});
+            ts.push_back({p + "attn_kv_a_mqa.weight", {E, KVL + ROT}, (uint32_t) mat_type});
+            ts.push_back({p + "attn_kv_a_norm.weight", {KVL}, hy4q::F32});
+            ts.push_back({p + "attn_k_b.weight", {QK - ROT, KVL, H}, (uint32_t) mat_type});
+            ts.push_back({p + "attn_v_b.weight", {KVL, V, H}, (uint32_t) mat_type});
+            ts.push_back({p + "attn_sinks.weight", {H}, hy4q::F32});
+            ts.push_back({p + "attn_gate.weight", {E, H * V}, (uint32_t) mat_type});
+            ts.push_back({p + "attn_output.weight", {H * V, E}, (uint32_t) mat_type});
+            ts.push_back({p + "post_attention_norm.weight", {E}, hy4q::F32});
+            ts.push_back({p + "ffn_norm.weight", {E}, hy4q::F32});
+            ts.push_back({p + "ffn_gate.weight", {E, FF}, (uint32_t) mat_type});
+            ts.push_back({p + "ffn_up.weight", {E, FF}, (uint32_t) mat_type});
+            ts.push_back({p + "ffn_down.weight", {FF, E}, (uint32_t) mat_type});
+        }
+        ts.push_back({"output_norm.weight", {E}, hy4q::F32});
+        ts.push_back({"dfly_fusion_enorm.weight", {E}, hy4q::F32});
+        ts.push_back({"dfly_fusion_hnorm.weight", {E}, hy4q::F32});
+        ts.push_back({"dfly_fusion_eh.weight", {2 * E, E}, (uint32_t) mat_type});
+        ts.push_back({"dfly_fusion_gate.weight", {E}, hy4q::F32});
+        ts.push_back({"dfly_fusion_gate1.weight", {E}, hy4q::F32});
+        ts.push_back({"dfly_fusion_gate2.weight", {E}, hy4q::F32});
+        const std::string lc_pre = compact ? "dfly_correction_" : "dfly_logit_correction_";
+        ts.push_back({lc_pre + "hnorm.weight", {E}, hy4q::F32});
+        ts.push_back({lc_pre + "enorm.weight", {E}, hy4q::F32});
+        ts.push_back({lc_pre + "gate.weight", {2 * E, LCI}, (uint32_t) mat_type});
+        ts.push_back({lc_pre + "up.weight", {2 * E, LCI}, (uint32_t) mat_type});
+        ts.push_back({lc_pre + "down.weight", {LCI, LCR}, (uint32_t) mat_type});
+        ts.push_back({lc_pre + "out.weight", {LCR, VOC}, (uint32_t) mat_type});
+        ts.push_back({compact ? "dfly_correction_scale.weight" : "dfly_logit_correction_slot_scale.weight", {LCS},
+                      hy4q::F32});
+        ts.push_back({"dfly_confidence.weight", {E + LCR, 1}, hy4q::F32});
+        ts.push_back({"dfly_confidence.bias", {1}, hy4q::F32});
+
+        const uint64_t n_kv = compact ? 11ull : 24ull;
+        const std::string A = "hy_v4_next_dfly.";
+        GgufWriter w;
+        w.u32(0x46554747u);
+        w.u32(3);
+        w.u64(ts.size());
+        w.u64(n_kv);
+        w.kv_str("general.architecture", "hy_v4_next_dfly");
+        w.kv_u32(A + "schema_version", 2);
+        w.kv_u32(A + "block_size", 8);
+        w.kv_u32(A + "block_count", 5);
+        w.kv_u32(A + "embedding_length", (uint32_t) E);
+        w.kv_u32(A + "rope.dimension_count", (uint32_t) ROT);
+        w.kv_f32(A + "rope.freq_base", 1e7f);
+        w.kv_f32(A + "attention.layer_norm_rms_epsilon", 1e-5f);
+        w.kv_bool(A + "attention.causal", 1);
+        w.kv_u32("tokenizer.ggml.mask_token_id", 120009);
+        if (!compact) {
+            // Standard AngelSlim v2 explicitly populates all optional keys.
+            w.kv_u32(A + "feed_forward_length", (uint32_t) FF);
+            w.kv_u32(A + "attention.head_count", (uint32_t) H);
+            w.kv_u32(A + "attention.q_lora_rank", (uint32_t) QL);
+            w.kv_u32(A + "attention.kv_lora_rank", (uint32_t) KVL);
+            w.kv_u32(A + "attention.key_length", (uint32_t) (KVL + ROT));
+            w.kv_u32(A + "attention.key_length_mla", (uint32_t) QK);
+            w.kv_u32(A + "attention.value_length_mla", (uint32_t) V);
+            w.kv_u32(A + "logit_correction_length", (uint32_t) LCI);
+            w.kv_u32(A + "logit_correction_rank", (uint32_t) LCR);
+            w.kv_u32(A + "logit_correction_num_slots", (uint32_t) LCS);
+            w.kv_bool(A + "has_logit_correction", 1);
+            w.kv_bool(A + "confidence_head_with_lc", 1);
+            w.kv_bool(A + "sample_from_anchor", 1);
+        }
+        // Compact GSQ-RCO deliberately omits the shape-inferable metadata keys above and uses ARR[I32].
+        if (i32_layers) w.kv_i32_arr(A + "target_kv_layers", {first_layer, 29, 33, 37, 41});
+        else w.kv_u32_arr(A + "target_kv_layers", {(uint32_t) first_layer, 29u, 33u, 37u, 41u});
+
+        uint64_t off = 0;
+        for (const auto& t : ts) {
+            w.str(t.name);
+            w.u32((uint32_t) t.shape.size());
+            for (uint64_t d : t.shape) w.u64(d);
+            w.u32(t.type);
+            w.u64(off);
+            uint64_t rows = 1;
+            for (size_t i = 1; i < t.shape.size(); ++i) rows *= t.shape[i];
+            const uint64_t bytes = (uint64_t) hy4q::row_bytes((int) t.type, (size_t) t.shape[0]) * rows;
+            off = (off + bytes + 31ull) & ~31ull;
+        }
+        w.pad32();
+        w.buf.resize(w.buf.size() + (size_t) off, 0);
+        w.write(path);
+    };
+
+    const std::string dq8 = dir + "/dfly-Q8_0.gguf";
+    const std::string dbf = dir + "/dfly-BF16.gguf";
+    const std::string dstd = dir + "/Hy4.1-flash-DFly2.1-Q8_0.gguf";
+    const std::string dbad = dir + "/dfly-bad-neg.gguf";
+    const std::string dummy_trunk = dir + "/2.25.gguf";
+    write_dfly(dq8, true, hy4q::Q8_0, true, 25);
+    write_dfly(dbf, true, hy4q::BF16, true, 25);
+    write_dfly(dstd, false, hy4q::Q8_0, false, 25);
+    write_dfly(dbad, true, hy4q::Q8_0, true, -3);
+
+    auto check = [&](bool ok, const char* msg) {
+        ++g_checks;
+        if (!ok) {
+            ++g_fail;
+            std::printf("  FAIL dfly schema: %s\n", msg);
+        }
+    };
+
+    // 1) Compact GSQ-RCO dfly-Q8_0.gguf (omitted metadata + ARR[I32])
+    {
+        strata::hy4_flash::DflyHeaderInfo info;
+        const std::string err = strata::hy4_flash::inspect_dfly21_header(dq8, info);
+        check(err.empty(), err.c_str());
+        check(info.compact_v2 && info.matrix_type == hy4q::Q8_0, "compact Q8_0 detected");
+        check(info.n_ff == 128 && info.n_head == 4 && info.q_lora == 64 && info.kv_lora == 32 && info.kv_w == 64 &&
+                  info.qk == 64 && info.v_head == 32 && info.lc_inter == 64 && info.lc_rank == 32 &&
+                  info.lc_slots == 7 && info.has_lc && info.conf_with_lc && info.sample_from_anchor &&
+                  info.vocab == 128,
+              "compact Q8_0 shape-inferred metadata");
+        check(info.target_layers[0] == 25 && info.target_layers[1] == 29 && info.target_layers[2] == 33 &&
+                  info.target_layers[3] == 37 && info.target_layers[4] == 41,
+              "compact Q8_0 ARR[I32] target_kv_layers");
+        std::printf("dfly compact Q8_0:         compact=%d mat=%s lc=%d/%d/%d conf_lc=%d layers=[%d,%d,%d,%d,%d]\n",
+                    info.compact_v2 ? 1 : 0, hy4q::type_name(info.matrix_type), info.lc_inter, info.lc_rank,
+                    info.lc_slots, info.conf_with_lc ? 1 : 0, info.target_layers[0], info.target_layers[1],
+                    info.target_layers[2], info.target_layers[3], info.target_layers[4]);
+    }
+    // 2) Compact GSQ-RCO dfly-BF16.gguf (omitted metadata + ARR[I32])
+    {
+        strata::hy4_flash::DflyHeaderInfo info;
+        const std::string err = strata::hy4_flash::inspect_dfly21_header(dbf, info);
+        check(err.empty(), err.c_str());
+        check(info.compact_v2 && info.matrix_type == hy4q::BF16, "compact BF16 detected");
+        check(info.lc_inter == 64 && info.lc_rank == 32 && info.lc_slots == 7 && info.conf_with_lc,
+              "compact BF16 shape-inferred metadata");
+        std::printf("dfly compact BF16:         compact=%d mat=%s lc=%d/%d/%d conf_lc=%d\n", info.compact_v2 ? 1 : 0,
+                    hy4q::type_name(info.matrix_type), info.lc_inter, info.lc_rank, info.lc_slots,
+                    info.conf_with_lc ? 1 : 0);
+    }
+    // 3) Standard AngelSlim v2 schema still parses cleanly
+    {
+        strata::hy4_flash::DflyHeaderInfo info;
+        const std::string err = strata::hy4_flash::inspect_dfly21_header(dstd, info);
+        check(err.empty(), err.c_str());
+        check(!info.compact_v2 && info.matrix_type == hy4q::Q8_0, "standard v2 detected");
+        std::printf("dfly standard v2 Q8_0:     compact=%d mat=%s\n", info.compact_v2 ? 1 : 0,
+                    hy4q::type_name(info.matrix_type));
+    }
+    // 4) Negative ARR[I32] target_kv_layers rejected cleanly
+    {
+        strata::hy4_flash::DflyHeaderInfo info;
+        const std::string err = strata::hy4_flash::inspect_dfly21_header(dbad, info);
+        check(!err.empty(), "negative ARR[I32] target_kv_layers must fail");
+    }
+    // 5) Deterministic auto_discover_dfly21 ranking (2.1/4.1 Q8 -> compact Q8 -> compact BF16)
+    ::unlink(dbad.c_str());
+    check(strata::hy4_flash::auto_discover_dfly21(dummy_trunk) == dstd, "discover prefers explicit 2.1/4.1 Q8_0");
+    ::unlink(dstd.c_str());
+    check(strata::hy4_flash::auto_discover_dfly21(dummy_trunk) == dq8, "discover prefers dfly-Q8_0 over dfly-BF16");
+    ::unlink(dq8.c_str());
+    check(strata::hy4_flash::auto_discover_dfly21(dummy_trunk) == dbf, "discover finds solo dfly-BF16");
+    ::unlink(dbf.c_str());
+    ::rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -923,6 +1113,7 @@ int main(int argc, char** argv) {
     test_moe_all(cx, lib);
     test_engram_rows(cx, lib);
     test_single_trunk_and_engram_discovery();
+    test_dfly21_compact_schema_and_discovery();
 
     std::printf("\n%s: %d outputs checked, %d failing runs\n", g_fail ? "FAILED" : "PASSED", g_checks, g_fail);
     return g_fail ? 1 : 0;

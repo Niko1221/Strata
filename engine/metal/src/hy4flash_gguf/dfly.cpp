@@ -93,6 +93,130 @@ const char* kGlobalName[G_COUNT] = {
     "dfly_logit_correction_up.weight", "dfly_logit_correction_down.weight", "dfly_logit_correction_out.weight",
     "dfly_logit_correction_slot_scale.weight", "dfly_confidence.weight", "dfly_confidence.bias",
 };
+// Compact DFly2.1 v2 naming (dfly-Q8_0.gguf / dfly-BF16.gguf): dfly_correction_* + dfly_correction_scale.weight.
+const char* kGlobalNameCompact[G_COUNT] = {
+    "output_norm.weight", "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight",
+    "dfly_fusion_gate.weight", "dfly_fusion_gate1.weight", "dfly_fusion_gate2.weight",
+    "dfly_correction_hnorm.weight", "dfly_correction_enorm.weight", "dfly_correction_gate.weight",
+    "dfly_correction_up.weight", "dfly_correction_down.weight", "dfly_correction_out.weight",
+    "dfly_correction_scale.weight", "dfly_confidence.weight", "dfly_confidence.bias",
+};
+
+bool is_layer_1d_f32(int s) {
+    return s == L_ATTN_NORM || s == L_Q_A_NORM || s == L_KV_NORM || s == L_SINKS || s == L_POST_NORM ||
+           s == L_FFN_NORM;
+}
+
+bool is_global_1d_f32(int g) {
+    return g == G_OUT_NORM || g == G_F_ENORM || g == G_F_HNORM || g == G_F_GATE || g == G_F_GATE1 || g == G_F_GATE2 ||
+           g == G_LC_HNORM || g == G_LC_ENORM || g == G_LC_SCALE || g == G_CONF_W || g == G_CONF_B;
+}
+
+std::string parse_dfly21_header(const gguf::File& gf, const std::string& gguf_path, DflyHeaderInfo& info,
+                                const char* const*& gnames_out, int trunk_hidden, int trunk_kv_lora,
+                                int trunk_rope_dim, int trunk_qk, int trunk_v, int trunk_vocab,
+                                float trunk_rope_base) {
+    const auto gstr = [&](const std::string& k, const std::string& def) -> std::string {
+        auto it = gf.meta_str.find(k);
+        return it == gf.meta_str.end() ? def : it->second;
+    };
+    const auto ghas = [&](const std::string& k) -> bool { return gf.meta_num.find(k) != gf.meta_num.end(); };
+    const auto gnum = [&](const std::string& k, double def) -> double {
+        auto it = gf.meta_num.find(k);
+        return it == gf.meta_num.end() ? def : it->second;
+    };
+
+    const std::string arch = gstr("general.architecture", "");
+    if (arch != "hy_v4_next_dfly")
+        return "unexpected DFly2.1 architecture '" + arch + "' (expected hy_v4_next_dfly)";
+
+    const std::string A = "hy_v4_next_dfly.";
+    info = DflyHeaderInfo{};
+    info.schema_version = (int) std::llround(gnum(A + "schema_version", 0.0));
+    if (info.schema_version != 2)
+        return "DFly2.1 requires schema_version=2, got " + std::to_string(info.schema_version);
+
+    info.compact_v2 = gf.find("dfly_correction_out.weight") != nullptr &&
+                      gf.find("dfly_logit_correction_out.weight") == nullptr;
+    const char* const* gnames = info.compact_v2 ? kGlobalNameCompact : kGlobalName;
+    gnames_out = gnames;
+
+    auto shape_dim = [&](const std::string& name, size_t idx, int def) -> int {
+        const gguf::Tensor* t = gf.find(name);
+        return (t != nullptr && idx < t->shape.size() && t->shape[idx] > 0) ? (int) t->shape[idx] : def;
+    };
+
+    info.block_size = (int) std::llround(gnum(A + "block_size", 8.0));
+    info.n_layers = (int) std::llround(gnum(A + "block_count", 5.0));
+    const int def_embd = shape_dim("output_norm.weight", 0, trunk_hidden > 0 ? trunk_hidden : 3072);
+    info.n_embd = (int) std::llround(gnum(A + "embedding_length", (double) def_embd));
+    const int def_ff = shape_dim("blk.0.ffn_gate.weight", 1, 9216);
+    info.n_ff = (int) std::llround(gnum(A + "feed_forward_length", (double) def_ff));
+    const int def_head = shape_dim("blk.0.attn_sinks.weight", 0, 32);
+    info.n_head = (int) std::llround(gnum(A + "attention.head_count", (double) def_head));
+    const int def_q_lora = shape_dim("blk.0.attn_q_a.weight", 1, 1024);
+    info.q_lora = (int) std::llround(gnum(A + "attention.q_lora_rank", (double) def_q_lora));
+    const int def_kv_lora = shape_dim("blk.0.attn_kv_a_norm.weight", 0, trunk_kv_lora > 0 ? trunk_kv_lora : 512);
+    info.kv_lora = (int) std::llround(gnum(A + "attention.kv_lora_rank", (double) def_kv_lora));
+    info.rope_dim = (int) std::llround(gnum(A + "rope.dimension_count",
+                                            (double) (trunk_rope_dim > 0 ? trunk_rope_dim : 64)));
+    const int def_kv_w = shape_dim("blk.0.attn_kv_a_mqa.weight", 1, info.kv_lora + info.rope_dim);
+    info.kv_w = (int) std::llround(gnum(A + "attention.key_length", (double) def_kv_w));
+    const int def_nope = shape_dim("blk.0.attn_k_b.weight", 0, (trunk_qk > 0 ? trunk_qk : 256) - info.rope_dim);
+    info.qk = (int) std::llround(gnum(A + "attention.key_length_mla", (double) (def_nope + info.rope_dim)));
+    const int def_v = shape_dim("blk.0.attn_v_b.weight", 1, trunk_v > 0 ? trunk_v : 256);
+    info.v_head = (int) std::llround(gnum(A + "attention.value_length_mla", (double) def_v));
+    info.eps = (float) gnum(A + "attention.layer_norm_rms_epsilon", 1e-5);
+    info.rope_base = (float) gnum(A + "rope.freq_base", (double) trunk_rope_base);
+    info.mask_id = (int) std::llround(gnum("tokenizer.ggml.mask_token_id", 120009.0));
+
+    // Shape-inferable logit-correction & confidence metadata (may be omitted in compact GSQ-RCO DFly2.1 GGUFs).
+    const int def_lc_inter = shape_dim(gnames[G_LC_GATE], 1, 3072);
+    const int def_lc_rank = shape_dim(gnames[G_LC_DOWN], 1, shape_dim(gnames[G_LC_OUT], 0, 128));
+    const int def_lc_slots = shape_dim(gnames[G_LC_SCALE], 0, 7);
+    info.lc_inter = (int) std::llround(gnum(A + "logit_correction_length", (double) def_lc_inter));
+    info.lc_rank = (int) std::llround(gnum(A + "logit_correction_rank", (double) def_lc_rank));
+    info.lc_slots = (int) std::llround(gnum(A + "logit_correction_num_slots", (double) def_lc_slots));
+    const bool infer_has_lc = gf.find(gnames[G_LC_OUT]) != nullptr && info.lc_rank > 0;
+    info.has_lc = ghas(A + "has_logit_correction") ? (gnum(A + "has_logit_correction", 1.0) != 0.0) : infer_has_lc;
+    const int conf_w_dim = shape_dim(gnames[G_CONF_W], 0, info.n_embd + info.lc_rank);
+    const bool infer_conf_lc = (conf_w_dim == info.n_embd + info.lc_rank);
+    info.conf_with_lc = ghas(A + "confidence_head_with_lc") ? (gnum(A + "confidence_head_with_lc", 1.0) != 0.0)
+                                                            : infer_conf_lc;
+    info.causal = gnum(A + "attention.causal", 1.0) != 0.0;
+    info.sample_from_anchor = ghas(A + "sample_from_anchor") ? (gnum(A + "sample_from_anchor", 1.0) != 0.0) : true;
+    info.vocab = trunk_vocab > 0 ? trunk_vocab : shape_dim(gnames[G_LC_OUT], 1, 120832);
+    info.max_drafts = std::min({Dfly21::kMaxK, std::max(1, info.block_size - 1), std::max(1, info.lc_slots)});
+
+    if (info.n_layers != 5) return "DFly2.1 expected 5 layers, got " + std::to_string(info.n_layers);
+    if (!info.has_lc || info.lc_rank <= 0 || info.lc_slots <= 0)
+        return "DFly2.1 schema_version=2 requires rank-based logit correction";
+
+    try {
+        const strata::GgufFile full_gf(gguf_path);
+        const strata::MetaValue* kv_layers = full_gf.get(A + "target_kv_layers");
+        if (kv_layers != nullptr) {
+            const bool int_elem = kv_layers->elem == strata::MetaType::U32 ||
+                                  kv_layers->elem == strata::MetaType::I32 ||
+                                  kv_layers->elem == strata::MetaType::U64 ||
+                                  kv_layers->elem == strata::MetaType::I64;
+            if (kv_layers->type != strata::MetaType::ARRAY || !int_elem || kv_layers->items.size() != 5)
+                return "DFly2.1 invalid target_kv_layers array (expected 5 integer entries)";
+            const bool is_signed = kv_layers->elem == strata::MetaType::I32 || kv_layers->elem == strata::MetaType::I64;
+            for (int i = 0; i < 5; ++i) {
+                const uint64_t raw = kv_layers->items[(size_t) i].u;
+                if (is_signed && static_cast<int64_t>(raw) < 0)
+                    return "DFly2.1 negative entry in target_kv_layers";
+                info.target_layers[i] = (int) raw;
+            }
+        }
+    } catch (const std::exception& e) {
+        return std::string("DFly2.1 failed reading metadata: ") + e.what();
+    }
+
+    if (const gguf::Tensor* qa = gf.find("blk.0.attn_q_a.weight")) info.matrix_type = qa->type;
+    return {};
+}
 
 struct WRef {
     size_t off = 0;
@@ -240,24 +364,51 @@ struct Dfly21::Impl {
 
 Dfly21::~Dfly21() { delete im_; }
 
+std::string inspect_dfly21_header(const std::string& gguf_path, DflyHeaderInfo& out, int trunk_hidden,
+                                  int trunk_kv_lora, int trunk_rope_dim, int trunk_qk, int trunk_v, int trunk_vocab,
+                                  float trunk_rope_base) {
+    gguf::File gf;
+    std::string gerr;
+    if (!gf.open(gguf_path, gerr)) return "cannot open DFly2.1 GGUF: " + gerr;
+    const char* const* gnames = nullptr;
+    if (const std::string perr = parse_dfly21_header(gf, gguf_path, out, gnames, trunk_hidden, trunk_kv_lora,
+                                                     trunk_rope_dim, trunk_qk, trunk_v, trunk_vocab, trunk_rope_base);
+        !perr.empty())
+        return perr;
+    auto check_t = [&](const std::string& name, bool must_f32) -> std::string {
+        const gguf::Tensor* t = gf.find(name);
+        if (t == nullptr) return "DFly2.1 missing tensor " + name;
+        if (must_f32) {
+            if (t->type != hy4q::F32)
+                return "DFly2.1 tensor " + name + " has type " + std::to_string(t->type) + ", expected F32";
+        } else if (t->type != hy4q::F32 && t->type != hy4q::Q8_0 && t->type != hy4q::BF16) {
+            return "DFly2.1 unsupported tensor type " + std::to_string(t->type) + " on " + name;
+        }
+        return {};
+    };
+    for (int l = 0; l < 5; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        for (int s = 0; s < L_COUNT; ++s)
+            if (const std::string e = check_t(p + kLayerSuffix[s], is_layer_1d_f32(s)); !e.empty()) return e;
+    }
+    for (int g = 0; g < G_COUNT; ++g)
+        if (const std::string e = check_t(gnames[g], is_global_1d_f32(g)); !e.empty()) return e;
+    return {};
+}
+
 std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::string& gguf_path) {
     if (im_ != nullptr) return "DFly2.1 already open";
     gguf::File gf;
     std::string gerr;
     if (!gf.open(gguf_path, gerr)) return "cannot open DFly2.1 GGUF: " + gerr;
 
-    const auto gstr = [&](const std::string& k, const std::string& def) -> std::string {
-        auto it = gf.meta_str.find(k);
-        return it == gf.meta_str.end() ? def : it->second;
-    };
-    const auto gnum = [&](const std::string& k, double def) -> double {
-        auto it = gf.meta_num.find(k);
-        return it == gf.meta_num.end() ? def : it->second;
-    };
-
-    const std::string arch = gstr("general.architecture", "");
-    if (arch != "hy_v4_next_dfly")
-        return "unexpected DFly2.1 architecture '" + arch + "' (expected hy_v4_next_dfly)";
+    DflyHeaderInfo info;
+    const char* const* gnames = nullptr;
+    if (const std::string perr = parse_dfly21_header(gf, gguf_path, info, gnames, m.geo.hidden_dim, m.geo.kv_lora_rank,
+                                                     m.geo.rope_dim, m.geo.qk_head_dim, m.geo.v_head_dim,
+                                                     m.geo.vocab_size, m.geo.rope_theta_sparse);
+        !perr.empty())
+        return perr;
 
     auto im = std::make_unique<Impl>();
     im->m = &m;
@@ -265,48 +416,39 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->lib = fw.library();
     im->path = gguf_path;
 
-    const std::string A = "hy_v4_next_dfly.";
-    const int schema = (int) std::llround(gnum(A + "schema_version", 0.0));
-    if (schema != 2) return "DFly2.1 requires schema_version=2, got " + std::to_string(schema);
-    im->block_size = (int) std::llround(gnum(A + "block_size", 8.0));
-    im->max_drafts = std::min(kMaxK, std::max(1, im->block_size - 1));
-    im->n_layers = (int) std::llround(gnum(A + "block_count", 5.0));
-    im->n_embd = (int) std::llround(gnum(A + "embedding_length", (double) m.geo.hidden_dim));
-    im->n_ff = (int) std::llround(gnum(A + "feed_forward_length", 9216.0));
-    im->n_head = (int) std::llround(gnum(A + "attention.head_count", 32.0));
-    im->q_lora = (int) std::llround(gnum(A + "attention.q_lora_rank", 1024.0));
-    im->kv_lora = (int) std::llround(gnum(A + "attention.kv_lora_rank", (double) m.geo.kv_lora_rank));
-    im->rope_dim = (int) std::llround(gnum(A + "rope.dimension_count", (double) m.geo.rope_dim));
-    im->kv_w = (int) std::llround(gnum(A + "attention.key_length", (double) (im->kv_lora + im->rope_dim)));
-    im->qk = (int) std::llround(gnum(A + "attention.key_length_mla", (double) m.geo.qk_head_dim));
+    im->block_size = info.block_size;
+    im->max_drafts = info.max_drafts;
+    im->n_layers = info.n_layers;
+    im->n_embd = info.n_embd;
+    im->n_ff = info.n_ff;
+    im->n_head = info.n_head;
+    im->q_lora = info.q_lora;
+    im->kv_lora = info.kv_lora;
+    im->rope_dim = info.rope_dim;
+    im->kv_w = info.kv_w;
+    im->qk = info.qk;
     im->nope = im->qk - im->rope_dim;
-    im->v_head = (int) std::llround(gnum(A + "attention.value_length_mla", (double) m.geo.v_head_dim));
-    im->eps = (float) gnum(A + "attention.layer_norm_rms_epsilon", 1e-5);
-    im->rope_base = (float) gnum(A + "rope.freq_base", (double) m.geo.rope_theta_sparse);
+    im->v_head = info.v_head;
+    im->eps = info.eps;
+    im->rope_base = info.rope_base;
     im->tscale = std::pow(im->rope_base, -2.0f / (float) im->rope_dim);
-    im->mask_id = (int) std::llround(gnum("tokenizer.ggml.mask_token_id", 120009.0));
-    im->lc_inter = (int) std::llround(gnum(A + "logit_correction_length", 3072.0));
-    im->lc_rank = (int) std::llround(gnum(A + "logit_correction_rank", 128.0));
-    im->lc_slots = (int) std::llround(gnum(A + "logit_correction_num_slots", 7.0));
-    im->causal = gnum(A + "attention.causal", 1.0) != 0.0;
-    im->conf_with_lc = gnum(A + "confidence_head_with_lc", 1.0) != 0.0;
-    im->sample_from_anchor = gnum(A + "sample_from_anchor", 1.0) != 0.0;
+    im->mask_id = info.mask_id;
+    im->lc_inter = info.lc_inter;
+    im->lc_rank = info.lc_rank;
+    im->lc_slots = info.lc_slots;
+    im->causal = info.causal;
+    im->conf_with_lc = info.conf_with_lc;
+    im->sample_from_anchor = info.sample_from_anchor;
     im->vocab = m.geo.vocab_size;
+    for (int i = 0; i < 5; ++i) im->target_layers[i] = info.target_layers[i];
 
-    if (im->n_layers != 5) return "DFly2.1 expected 5 layers, got " + std::to_string(im->n_layers);
     if (im->n_embd != m.geo.hidden_dim) return "DFly2.1 embedding_length does not match trunk";
     if (im->kv_w != m.geo.kv_a_width || im->kv_lora != m.geo.kv_lora_rank)
         return "DFly2.1 MLA KV dims do not match trunk";
     if (im->mask_id < 0 || im->mask_id >= im->vocab) return "DFly2.1 mask_token_id outside trunk vocab";
-
-    try {
-        const strata::GgufFile full_gf(gguf_path);
-        const strata::MetaValue* kv_layers = full_gf.get(A + "target_kv_layers");
-        if (kv_layers != nullptr && kv_layers->items.size() == 5)
-            for (int i = 0; i < 5; ++i) im->target_layers[i] = (int) kv_layers->items[(size_t) i].u;
-    } catch (...) {
-        // default [25, 29, 33, 37, 41]
-    }
+    for (int i = 0; i < 5; ++i)
+        if (im->target_layers[i] < 0 || im->target_layers[i] >= m.geo.trunk_blocks)
+            return "DFly2.1 target_kv_layers entry out of trunk range";
 
     // Resolve all 96 tensors and compute packed buffer size (64-byte aligned per tensor)
     struct LoadItem {
@@ -316,11 +458,15 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     };
     std::vector<LoadItem> items;
     size_t total_bytes = 0;
-    auto add_tensor = [&](const std::string& name, WRef& dst) -> std::string {
+    auto add_tensor = [&](const std::string& name, WRef& dst, bool must_f32) -> std::string {
         const gguf::Tensor* t = gf.find(name);
         if (t == nullptr) return "DFly2.1 missing tensor " + name;
-        if (t->type != hy4q::F32 && t->type != hy4q::Q8_0 && t->type != hy4q::BF16)
+        if (must_f32) {
+            if (t->type != hy4q::F32)
+                return "DFly2.1 tensor " + name + " has type " + std::to_string(t->type) + ", expected F32";
+        } else if (t->type != hy4q::F32 && t->type != hy4q::Q8_0 && t->type != hy4q::BF16) {
             return "DFly2.1 unsupported tensor type " + std::to_string(t->type) + " on " + name;
+        }
         const size_t n0 = t->shape.size() > 0 ? (size_t) t->shape[0] : 1;
         size_t rows = 1;
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= (size_t) t->shape[i];
@@ -339,10 +485,16 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     for (int l = 0; l < 5; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         for (int s = 0; s < L_COUNT; ++s)
-            if (const std::string e = add_tensor(p + kLayerSuffix[s], im->L[l][s]); !e.empty()) return e;
+            if (const std::string e = add_tensor(p + kLayerSuffix[s], im->L[l][s], is_layer_1d_f32(s)); !e.empty())
+                return e;
     }
     for (int g = 0; g < G_COUNT; ++g)
-        if (const std::string e = add_tensor(kGlobalName[g], im->G[g]); !e.empty()) return e;
+        if (const std::string e = add_tensor(gnames[g], im->G[g], is_global_1d_f32(g)); !e.empty()) return e;
+    if ((int) im->G[G_LC_OUT].d1 != im->vocab)
+        return "DFly2.1 logit-correction out_proj vocab does not match trunk";
+    const uint32_t want_conf = (uint32_t) (im->n_embd + (im->conf_with_lc ? im->lc_rank : 0));
+    if (im->G[G_CONF_W].d0 != want_conf)
+        return "DFly2.1 confidence head width mismatch";
 
     im->t_out = m.find("output.weight");
     im->t_emb = m.find("token_embd.weight");
@@ -726,21 +878,33 @@ std::string auto_discover_dfly21(const std::string& model_path) {
     auto scan_dir = [](const std::string& dir) -> std::string {
         DIR* d = ::opendir(dir.c_str());
         if (d == nullptr) return {};
-        std::string best;
+        std::vector<std::string> names;
         while (struct dirent* e = ::readdir(d)) {
             std::string name(e->d_name);
             if (name.size() < 6 || name.substr(name.size() - 5) != ".gguf") continue;
             std::string low = name;
             for (char& c : low) c = (char) std::tolower((unsigned char) c);
             if (low.find("dfly") == std::string::npos) continue;
-            const bool is_21 = low.find("2.1") != std::string::npos || low.find("4.1") != std::string::npos ||
-                               low.find("dfly21") != std::string::npos;
-            const std::string full = dir + "/" + name;
-            if (is_21) { best = full; break; }
-            if (best.empty()) best = full;
+            names.push_back(std::move(name));
         }
         ::closedir(d);
-        return best;
+        if (names.empty()) return {};
+        std::sort(names.begin(), names.end());
+        auto rank = [](const std::string& name) -> int {
+            std::string low = name;
+            for (char& c : low) c = (char) std::tolower((unsigned char) c);
+            const bool is_21 = low.find("2.1") != std::string::npos || low.find("4.1") != std::string::npos ||
+                               low.find("dfly21") != std::string::npos;
+            const bool is_q8 = low.find("q8_0") != std::string::npos || low.find("q8") != std::string::npos;
+            return (is_21 ? 2 : 0) + (is_q8 ? 1 : 0);
+        };
+        std::string best = names[0];
+        int best_r = rank(best);
+        for (size_t i = 1; i < names.size(); ++i) {
+            const int r = rank(names[i]);
+            if (r > best_r) { best = names[i]; best_r = r; }
+        }
+        return dir + "/" + best;
     };
     const size_t sl = model_path.find_last_of('/');
     const std::string dir = sl == std::string::npos ? "." : model_path.substr(0, sl);
