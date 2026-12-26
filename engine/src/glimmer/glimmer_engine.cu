@@ -2216,10 +2216,8 @@ struct GlimmerEngine::Impl {
         paged_batch_active = (parallel_slots > 1 && model.num_gpus == 1);
         batch_slots_state.resize(static_cast<size_t>(parallel_slots));
         if (paged_batch_active) {
-            batch_prefill_chunk = std::min(kMaxChunk, (parallel_slots >= 16) ? 64 : 256);
-            const int batch_swa_slack = (ample_swa_headroom && parallel_slots <= 4)
-                                            ? std::max(batch_prefill_chunk, 2048)
-                                            : batch_prefill_chunk;
+            batch_prefill_chunk = (parallel_slots >= 16) ? std::min(kMaxChunk, 64) : kMaxChunk;
+            const int batch_swa_slack = batch_prefill_chunk;   // a whole piece is written before its first query reads the window
             batch_swa_cap = (target_sw_win > 0 && target_sw_win + batch_swa_slack < max_ctx)
                                 ? (target_sw_win + batch_swa_slack)
                                 : max_ctx;
