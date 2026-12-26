@@ -58,8 +58,10 @@ class Markers:
 class HyTranslator:
     """hy4-flash text -> the Qwen tool-call text, a delta at a time. Text outside a call passes through unchanged."""
 
-    def __init__(self, markers: Markers | None = None):
+    def __init__(self, markers: Markers | None = None, *, parse_tools: bool = True):
         self.m = markers or Markers()
+        self.parse_tools = parse_tools
+        self._active_tags = self.m.all if parse_tools else (self.m.think_open, self.m.think_close) + self.m.turn
         self.buf = ""
         # Parse tool names and arguments incrementally so delimiters may span input chunks.
         self.state = "text"
@@ -151,9 +153,9 @@ class HyTranslator:
         s = self.buf
         gt = s.find(">")
         if gt < 0:
-            return "wait" if self.m.could_still_be_a_tag(s) else None
+            return "wait" if (len(s) <= _TAG_MAX and any(t.startswith(s) for t in self._active_tags)) else None
         head = s[:gt + 1]
-        if head not in self.m.all:
+        if head not in self._active_tags:
             return None
         out = outl.append
         eat = lambda: setattr(self, "buf", s[gt + 1:])   # noqa: E731 - one line, used a dozen times below
@@ -247,7 +249,11 @@ class HyOutputParser(OutputParser):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.hy = HyTranslator(type(self).markers)
+        self.hy = HyTranslator(type(self).markers, parse_tools=self.parse_tools)
+
+    @classmethod
+    def tool_call_openers(cls) -> tuple[str, ...]:               # this pack's configured opener markers
+        return (cls.markers.calls_open, cls.markers.call_open)
 
     def feed(self, delta: str):
         return super().feed(self.hy.feed(delta))

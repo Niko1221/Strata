@@ -20,6 +20,7 @@ import os
 import re
 import stat
 import sys
+import time
 from pathlib import Path
 
 from strata_control import custom_models, discovery, strata_manifest
@@ -232,10 +233,15 @@ def _inspect_one(model_id: str, path: Path) -> tuple[dict, dict]:
     return _summary(model_id, path, raw, cfg, report), report
 
 
+SLOW_LIST_SECONDS = 10.0
+
+
 def list_installed(override: str | None = None) -> dict:
+    started = time.monotonic()
     directory, source = resolve_install(override)
     places = all_installs(override)
     models = []
+    timings: list[tuple[str, float]] = []
     for place, place_source in places:
         try:
             entries = _paths(place) if place.is_dir() else []
@@ -246,14 +252,21 @@ def list_installed(override: str | None = None) -> dict:
         for model_id, path in entries:
             if any(m.get("id") == model_id for m in models):
                 continue                                   # the same model in a later place: the main one wins
+            t0 = time.monotonic()
             try:
                 summary, _ = _inspect_one(model_id, path)
             except ProfileError as exc:
                 summary = {"id": model_id, "source_config": str(path), "component_status": "invalid",
                            "error": str(exc), "execution_compatibility": "unverified"}
+            timings.append((model_id, time.monotonic() - t0))
             summary["install_dir"] = str(place)
             summary["install_dir_source"] = place_source
             models.append(summary)
+    elapsed = time.monotonic() - started
+    if elapsed > SLOW_LIST_SECONDS:
+        detail = ", ".join(f"{mid}={dt:.2f}s" for mid, dt in timings)
+        print(f"[strata] models list --installed took {elapsed:.2f}s for {len(models)} config(s): {detail}",
+              file=sys.stderr, flush=True)
     return {"scope": "local_run_configs", "install_dir": str(directory), "install_dir_source": source,
             "install_dirs": [str(p) for p, _ in places],
             "models": models,

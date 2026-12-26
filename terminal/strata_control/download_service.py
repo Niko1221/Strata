@@ -29,7 +29,13 @@ from pathlib import Path
 from typing import Callable
 
 SCHEMA = 1
+ACTIVE_STATES = ("running", "queued", "verifying")
 FINISHED = ("done", "failed", "cancelled")
+
+
+def is_active(item: dict) -> bool:
+    """True while an item is actively doing or queued for work (running, queued, or verifying; never paused, #9464)."""
+    return item.get("state") in ACTIVE_STATES
 ETA_AFTER_S = 8.0                                     # seconds of speed samples before eta_s is given (the speed itself shows earlier)
 VERIFY_PREFIX = "Verifying "
 WIN = os.name == "nt"
@@ -238,7 +244,7 @@ def list_items() -> dict:
                 changed = True
         if changed:
             _save(data)
-    active = [i for i in data["items"] if i["state"] in ("running", "queued", "paused")]
+    active = [i for i in data["items"] if is_active(i)]
     return {"schema_version": SCHEMA, "items": data["items"], "active": len(active), "worker": worker}
 
 

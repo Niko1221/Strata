@@ -96,6 +96,7 @@ _TAGS = {
     "value": VAL_END_TAGS,
     "args": (*KEY_TAGS, *CALL_END_TAGS),
 }
+_TAGS_NO_TOOLS_TEXT = (*THINK_TAGS, *THINK_END_TAGS, *TURN_TAGS)
 _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 
 _HYTK_VAR_RE = re.compile(r"""set\s+HYTK\s*=\s*(['"])(.*?)\1""")
@@ -127,7 +128,7 @@ def normalize_control_tag(tag: str, target_suffix: str = "") -> str:
 class Hy4Dialect:
     """Stateful: one per reply. Accepts both `:6124c78e` (GGUF) and `:opensource` (HF base) markers seamlessly."""
 
-    def __init__(self):
+    def __init__(self, *, parse_tools: bool = True):
         self.state = "text"
         self.buf = ""
         self.name = ""
@@ -135,6 +136,7 @@ class Hy4Dialect:
         self.key = ""
         self.opened = False
         self.calls = 0
+        self.parse_tools = parse_tools
 
     # ------------------------------------------------------------------ helpers
     def _open(self) -> str:
@@ -165,7 +167,7 @@ class Hy4Dialect:
         self.buf += text
         out: list[str] = []
         while True:
-            tags = _TAGS[self.state]
+            tags = _TAGS_NO_TOOLS_TEXT if (self.state == "text" and not self.parse_tools) else _TAGS[self.state]
             i, tag, hold = self._split(tags)
             if tag is None:
                 end = len(self.buf) if (hold < 0 or final) else hold
@@ -258,15 +260,17 @@ EFFORT = {
 }
 
 
-def normalize_effort(value, *, allow_max: bool = True) -> str:
+def normalize_effort(value, *, allow_max: bool = True, allow_low: bool = False) -> str:
     """Clamp any client reasoning_effort / thinking_mode into Hy4's valid template modes.
-    Official Hy4.1-Flash `chat_template.jinja` strictly accepts ONLY `'high'` and `'no_think'`
-    (`allow_max=False`); legacy Hy4.0 templates also accept `'max'` (`allow_max=True`)."""
+    Official Hy4.1-Flash templates may accept {'high', 'no_think'}, {'max', 'high', 'no_think'},
+    or {'max', 'high', 'low', 'no_think'} (detected per template via allow_max / allow_low)."""
     if value is False:
         return "no_think"
     if value is True or value is None or value == "":
         return DEFAULT_REASONING_EFFORT
     key = str(value).strip().lower()
+    if allow_low and key == "low":
+        return "low"
     if key in EFFORT:
         mapped = EFFORT[key]
         if mapped is None:
@@ -284,10 +288,10 @@ def preserved_thinking_default(tools=None, reasoning_effort: str = DEFAULT_REASO
     return bool(tools)
 
 
-def template_kwargs(kwargs: dict, *, tools=None, allow_max: bool = True) -> dict:
+def template_kwargs(kwargs: dict, *, tools=None, allow_max: bool = True, allow_low: bool = False) -> dict:
     """The kwargs the Hy4 template reads, from the ones the frontends build (they say `enable_thinking: false` or `reasoning_effort: <level>`): thinking off is
     reasoning_effort=no_think; any external client effort (none, off, minimal, low, medium, xhigh, ...) is clamped before chat_template.jinja runs so
-    Hy4.1-Flash's strict {'high', 'no_think'} template never raises."""
+    strict Hy4 templates never raise."""
     out = dict(kwargs)
     if "thinking_mode" in out:
         tm = out.pop("thinking_mode")
@@ -296,7 +300,7 @@ def template_kwargs(kwargs: dict, *, tools=None, allow_max: bool = True) -> dict
     if out.get("enable_thinking") is False:
         out["reasoning_effort"] = "no_think"
     elif out.get("reasoning_effort") not in (None, ""):
-        out["reasoning_effort"] = normalize_effort(out["reasoning_effort"], allow_max=allow_max)
+        out["reasoning_effort"] = normalize_effort(out["reasoning_effort"], allow_max=allow_max, allow_low=allow_low)
     else:
         out.pop("reasoning_effort", None)
     if out.get("reasoning_effort") == "no_think":
