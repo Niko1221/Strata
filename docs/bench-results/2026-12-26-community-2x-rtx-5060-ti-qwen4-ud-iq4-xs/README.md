@@ -1,7 +1,6 @@
 # Community benchmark on 2x RTX 5060 Ti 16 GB — Qwen4-35B-A3B UD-IQ4_XS (Strata 0.2.44 / q4_lite 0.1.94 CUDA)
 
-> Canonical benchmark summary: <!-- CANONICAL_POST_LINK_PLACEHOLDER: GitHub issue URL to be inserted
-> after the benchmark-channel post is published (step 1 of the publication sequence); do not fabricate -->
+> Canonical benchmark summary: [#11885](https://github.com/Niko1221/Strata/issues/11885)
 > (reported by @jheide44, 2026-12-26). This folder is the results-only evidence package for that report.
 
 Measured on 2026-12-26 (UTC) by @jheide44 on a dual-GPU Linux workstation. Three evidence categories,
@@ -65,8 +64,10 @@ strata --serve --engine 0.1.94-linux-x86_64-cuda-cuda13 --max-context 524288 --k
   `e75eff8b9feea04f745520b392c4c17d97aefc1ba185e222aa6740efa8f68407`; fixtures verified against the
   bundle manifest). Schedule: 1 warmup (excluded) + 9 performance requests (short/4k/16k x3, fresh
   unique prompts) + 12 sanity checks, sequential, streaming, no retries. Sampling: server defaults
-  (temperature 1.0, top_p 0.95, top_k 20, min_p 0.0, reasoning effort `xhigh`, thinking on);
-  512-token output cap includes reasoning. Run `20261226T185129Z-670c73e8`, status **complete**,
+  (temperature 1.0, top_p 0.95, top_k 20, min_p 0.0, reasoning effort `xhigh`, thinking on).
+  Per-stage frozen-corpus output caps: warmup 128 (truncated at its own cap, excluded), performance
+  512, quality 2,048 (caps include reasoning + answer together; no request exceeded its cap). Run
+  `20261226T185129Z-670c73e8`, status **complete**,
   67.7 s required duration. The optional concurrency stage was **not selected** (parallel=1 server).
   Prompt/decode rates are the engine's own `timings`; TTFT is the client monotonic clock to the first
   non-empty delta. The cache was not emptied between requests (shared template prefix only; expert
@@ -90,8 +91,10 @@ strata --serve --engine 0.1.94-linux-x86_64-cuda-cuda13 --max-context 524288 --k
 
 ### A. Official standard-v1 runner — custom Qwen4 track (NOT standard-protocol conformance)
 
-Median (min–max), n=3 per case. All 9 performance requests reached the 512-token cap (reasoning
-included); total times are time-to-cap.
+Median (min–max), n=3 per case. All 9 performance requests reached exactly the 512-token cap, and
+ every completion was 100% reasoning tokens — decode rates are measured over a fixed 512-token
+ reasoning-generation window; total times are time-to-cap. All 12 quality requests completed
+ normally under the 2,048-token quality cap.
 
 | Case | Prompt tok/s | Decode tok/s | TTFT s | Total s |
 |---|---|---|---|---|
@@ -143,9 +146,12 @@ Same frozen suite (v2); single-variable candidates; medians. Control = the confi
 - Decode spread across ALL candidates (125.2–125.4) sits inside the control's observed band
   (122.7–128.2) — noise-level; no candidate demonstrated a decode benefit. Agentic tied 10/10
   everywhere — no quality differentiation.
-- **C4 prefill 8192:** two independent cold measurements — suite P-LONG 6,614.4 vs 6,333.2
-  (**+4.4%**) and a focused confirmation probe (`tuning/c4-confirmation.txt`, cold trial 0: 6,623.5
-  vs 6,252.6, **+5.9%**). However: only n=2 cold samples per config (below the adoption bar), and
+- **C4 prefill 8192:** two independent cold measurements on the identical 50,198-token needle
+  workload (`cache_n=0` both) — suite P-LONG 6,614.4 vs 6,333.2 (**+4.4%**; variant vs the same-day
+  Gate-3 control baseline run) and a focused confirmation probe (`tuning/c4-confirmation.txt`,
+  cold trial 0: 6,623.5 vs 6,252.6, **+5.9%**; same-session A/B, control restored with anchors
+  re-verified). Different session structures — consistent cold-direction signals, not equivalent
+  confirmations. However: only n=2 cold samples per config (below the adoption bar), and
   the probe's trials 1–2 were prefix-cache hits (176–177 tok/s, ~205–217 ms — ~40x cold), so real
   cache-dominated workloads likely mute the cold-prefill gain. **Under-qualified research follow-up,
   explicitly NOT an adopted optimization.** Recommended qualification: n≥5 cold-prefill study with

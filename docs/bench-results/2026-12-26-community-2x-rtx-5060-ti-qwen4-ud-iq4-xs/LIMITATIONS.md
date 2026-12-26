@@ -15,8 +15,11 @@
 3. **Warm-cache, single pre-run request.** The cache was not emptied between requests (shared
    template prefix only; expert cache warm and evolving); the server had answered 1 request before
    the run. Not cold-model measurements.
-4. **Capped performance requests.** All 9 performance requests reached the 512-token output cap
-   (reasoning included); totals are time-to-cap; `first_answer_s` is unavailable for most cases.
+4. **Capped performance requests.** Per-stage frozen-corpus caps: warmup 128 (truncated at its own
+   cap, excluded), performance 512, quality 2,048. All 9 performance requests reached exactly the
+   512-token cap and every completion was 100% reasoning tokens; totals are time-to-cap;
+   `first_answer_s` is unavailable for most cases. No request exceeded its cap; all 12 quality
+   requests completed normally under the 2,048 cap.
 5. **No concurrency measurement.** The optional concurrency stage was not selected (the serving
    server runs parallelism 1). No load/concurrency performance claim exists for Track A.
 6. **Quality gate as-is.** 10/12 sanity at temperature 1.0; the two strict-JSON misses are recorded,

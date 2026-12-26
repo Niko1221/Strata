@@ -1,9 +1,14 @@
 # Reproduction notes (sanitized)
 
-This package records a completed measurement on 2026-12-26 (UTC). Reproducing it requires the same
-hardware class (2x RTX 5060 Ti 16 GB or comparable sm_120 cards), the same image lineage, and the
-same model files. Container names, host name, and local addresses are placeholder-ised; the serving
-API key was read in-container at run time and is never recorded.
+This package records a completed measurement on 2026-12-26 (UTC). **Re-running is not required to
+evaluate this report** — the raw records below are the evidence; the procedures are documented so a
+researcher on equivalent hardware can repeat the measurement if they choose. Reproducing it requires
+the same hardware class (2x RTX 5060 Ti 16 GB or comparable sm_120 cards), the same image lineage,
+and the same model files. Container names, host name, and local addresses are placeholder-ised; the
+serving API key was read in-container at run time and is never recorded. The bundled suite and probe
+scripts use the Python 3 standard library only (measurement ran on CPython 3.15; no third-party
+dependencies). Supply your own API key via the environment placeholders shown below — never embed
+keys in files or shell history.
 
 ## Environment
 
