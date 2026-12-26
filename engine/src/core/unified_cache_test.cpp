@@ -15,48 +15,66 @@ static bool put(Store& store, int id, int value) {
 
 // Exercise session policy without inference code, weights or a GPU.
 static void session_policy() {
-    using Sessions = strata::core::UnifiedSessionCache<int>;
-    using Tokens = std::vector<int32_t>;
-    Sessions sessions(4096, 2);
-    int captures = 0, parks = 0, restored = 0;
-    const auto save = [&](const Tokens& ids, int score) {
-        return sessions.park(ids, score, [] { return 32; }, [&](uint8_t* data) {
-            ++captures;
-            data[0] = uint8_t(ids.front());
-            return true;
-        });
+    using Sessions = strata::core::UnifiedSessionCache<int, int>;
+    using View = Sessions::View;
+    Sessions::Tokens ids;
+    int score = 0, captures = 0, restored = 0;
+    bool valid = true;
+    size_t bytes = 32;
+    Sessions::Callbacks cb;
+    cb.live = [&] { return View{valid ? &ids : nullptr, score}; };
+    cb.match = [&](View view, int live_score) {
+        return view.ids == &ids ? live_score : view.state;
     };
-    const auto match = [](const Tokens&, int score) { return score; };
-    const auto park = [&] { ++parks; };
-    const auto restore = [&](const Tokens& ids, int, const uint8_t* data) {
-        CHECK(data[0] == ids.front());
-        restored = ids.front();
+    cb.measure = [&](View) { return bytes; };
+    cb.capture = [&](View view, uint8_t* dst) {
+        ++captures;
+        dst[0] = uint8_t(view.ids->front());
+        return true;
     };
-    CHECK(!save({9}, 1));
-    CHECK(save({1, 2, 3, 4}, 4));
-    CHECK(!save({1, 2, 3, 4}, 4));
-    CHECK(save({5, 6, 7, 8, 9}, 2));
-    CHECK(captures == 2);
-    CHECK(!sessions.resume(4, 3, match, park, restore)); // gain below threshold
-    CHECK(parks == 0);
-    CHECK(sessions.resume(4, 2, match, park, restore));  // best match beats most recent
-    CHECK(restored == 1 && parks == 1);
-    CHECK(sessions.resume(4, 0, match, park, restore));
-    CHECK(restored == 5);
-    CHECK(sessions.resume(4, 0, match, park, restore)); // partial branch retained
-    CHECK(restored == 5);
+    cb.restore = [&](View view, const uint8_t* src) {
+        CHECK(src[0] == view.ids->front());
+        restored = src[0];
+    };
+    bool rejected = false;
+    try { Sessions incomplete(4096, 2, {}); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    CHECK(rejected);
 
-    Sessions tight(1024, 2);
-    const auto fill = [&](int id) {
-        return tight.park({id, id}, 2, [] { return 768; }, [](uint8_t* dst) {
-            dst[0] = 7;
-            return true;
-        });
-    };
-    CHECK(fill(7));
-    CHECK(tight.resume(2, 0, match, [&] { CHECK(!fill(8)); }, restore));
-    CHECK(restored == 7);
-    CHECK(fill(8)); // restore released the incoming handle
+    Sessions sessions(4096, 2, cb);
+    ids = {9};
+    CHECK(!sessions.park());
+    ids = {1, 2, 3, 4};
+    score = 4;
+    CHECK(sessions.park());
+    CHECK(!sessions.park());
+    ids = {5, 6, 7, 8, 9};
+    score = 2;
+    CHECK(sessions.park());
+    CHECK(captures == 2);
+    ids = {8, 7, 6, 5};
+    score = 0;
+    CHECK(!sessions.resume(3)); // gain below threshold
+    CHECK(captures == 2);
+    CHECK(sessions.resume(2)); // best match beats most recent
+    CHECK(restored == 1 && captures == 3);
+    valid = false;
+    CHECK(!sessions.park());
+    CHECK(sessions.resume(0));
+    CHECK(restored == 5);
+    CHECK(sessions.resume(0)); // partial branch retained
+    CHECK(restored == 5 && captures == 3);
+
+    Sessions tight(1024, 2, cb);
+    valid = true;
+    bytes = 768;
+    ids = {7, 7};
+    score = 2;
+    CHECK(tight.park());
+    ids = {8, 8};
+    CHECK(tight.resume(0));
+    CHECK(restored == 7 && captures == 4); // incoming handle blocked outgoing allocation
+    CHECK(tight.park()); // restore released the incoming handle
 }
 
 int main() {

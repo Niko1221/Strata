@@ -38,6 +38,7 @@
 #include "glimmer_tiles70.hpp"
 #include "glimmer_v70.hpp"
 #include "glimmer_vision.hpp"
+#include "glimmer_session_cache.cuh"
 #include "nc_image_ids.hpp"
 #include "nc_kernels.cuh"
 
@@ -59,7 +60,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include "strata/core/unified_session_cache.hpp"
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1611,81 +1611,7 @@ struct GlimmerEngine::Impl {
         kv_corrupted = true;
     }
 
-    struct RingState { int64_t swa, draft, valid_from; };
-    using Sessions = strata::core::UnifiedSessionCache<RingState>;
-    std::unique_ptr<Sessions> sessions;
-
-    // f(pointer, bytes) for every K/V block of a conversation of `len` tokens. A ring that never wrapped holds rows [0, len) in
-    // place; one that did is taken whole.
-    template <typename F>
-    void each_kv_block(int64_t len, int64_t swa_oldest, int64_t df_oldest, F&& f) {
-        auto& w = ws[0];
-        const auto& cfg = model.cfg;
-        const size_t global_row = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
-        const size_t swa_row = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
-        for (size_t l = 0; l < static_cast<size_t>(cfg.n_layers); ++l) {
-            const bool full = cfg.sw_pattern[l] == 0;
-            const int64_t rows = full ? len : swa_oldest > 0 ? target_swa_alloc_cap : std::min<int64_t>(len, target_swa_alloc_cap);
-            const size_t bytes = static_cast<size_t>(rows) * (full ? global_row : swa_row);
-            if ((full ? global_kv_mode : swa_kv_mode) == KvMode::Fp16) {
-                f(w.cache_k[l], bytes);
-                f(w.cache_v[l], bytes);
-            } else {
-                f(w.cache_k8[l], bytes);
-                f(w.cache_v8[l], bytes);
-            }
-        }
-        if (!model.df_cfg.enabled) return;
-        const auto& dc = model.df_cfg;
-        const int64_t rows = df_oldest > 0 ? draft_kv_alloc_cap : std::min<int64_t>(len, draft_kv_alloc_cap);
-        const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim) * sizeof(__half);
-        for (size_t l = 0; l < static_cast<size_t>(dc.n_layers); ++l) {
-            f(w.df_cache_k[l], bytes);
-            f(w.df_cache_v[l], bytes);
-        }
-    }
-
-    void park_live() {
-        if (!sessions || kv_corrupted) return;
-        const RingState rings{target_swa_oldest, draft_kv_oldest, draft_kv_valid_from};
-        sessions->park(cached_prompt, rings, [&] {
-            size_t bytes = 0;
-            each_kv_block(cached_prompt.size(), rings.swa, rings.draft, [&](void*, size_t n) { bytes += n; });
-            return bytes;
-        }, [&](uint8_t* dst) {
-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-            each_kv_block(cached_prompt.size(), rings.swa, rings.draft, [&](void* block, size_t n) {
-                GLIMMER_CUDA_CHECK(cudaMemcpy(dst, block, n, cudaMemcpyDefault));
-                dst += n;
-            });
-            return true;
-        });
-    }
-
-    void switch_conversation(const std::vector<int32_t>& prompt, bool reuse, const std::function<int(int)>& clamp) {
-        if (!sessions) return;
-        const auto match = [&](const std::vector<int32_t>& ids, RingState rings) {
-            return match_target_prefix_ids(ids, prompt, reuse, clamp, target_sw_win, target_swa_ring_cap, rings.swa);
-        };
-        const int live = kv_corrupted ? 0 : match(cached_prompt, {target_swa_oldest, draft_kv_oldest, draft_kv_valid_from});
-        sessions->resume(cached_prompt.size(), live, match, [this] { park_live(); },
-                         [&](const std::vector<int32_t>& ids, RingState rings, const uint8_t* src) {
-            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-            kv_corrupted = true;
-            each_kv_block(ids.size(), rings.swa, rings.draft, [&](void* block, size_t n) {
-                GLIMMER_CUDA_CHECK(cudaMemcpy(block, src, n, cudaMemcpyDefault));
-                src += n;
-            });
-            cached_prompt = ids;
-            target_swa_oldest = rings.swa;
-            draft_kv_oldest = rings.draft;
-            draft_kv_valid_from = rings.valid_from;
-            kv_valid_end = static_cast<int>(ids.size());
-            kv_corrupted = false;
-        });
-    }
+    std::unique_ptr<GlimmerSessions> sessions;
 
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
         return ((w.sm_major > 7) || (w.sm_major == 7 && w.sm_minor >= 5)) && !disable_tc16;
@@ -2949,10 +2875,7 @@ struct GlimmerEngine::Impl {
         rt_info.fp8_prefill_active = use_fp8_prefill;
         rt_info.paged_batch_active = paged_batch_active;
         if (options.conversation_cache_mib > 0 && model.num_gpus == 1 && !paged_batch_active && !elastic) {
-            const uint64_t floor = uint64_t(options.conversation_cache_min_free_mib) << 20;
-            sessions = std::make_unique<Sessions>(size_t(options.conversation_cache_mib) << 20, 1024,
-                [floor](size_t n) { return probe_host_ram_budget().usable_budget_bytes >= floor + n; },
-                options.conversation_cache_dir, size_t(options.conversation_cache_disk_mib) << 20);
+            sessions = register_glimmer_sessions(*this, kv_row_bytes_for_mode);
             rt_info.conversation_cache_mib = options.conversation_cache_mib;
         }
         rt_info.host_ffn_bytes = host_ffn_bytes;
@@ -8250,7 +8173,7 @@ void GlimmerEngine::invalidate_cache() {
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
                                        const std::function<int(int)>& clamp_fn) const {
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return 0;
-    impl_->switch_conversation(expanded_ids, reuse_prefix, clamp_fn);
+    if (impl_->sessions) impl_->sessions->resume({expanded_ids, reuse_prefix, clamp_fn});
     int matched = match_target_prefix_ids(
         impl_->cached_prompt, expanded_ids,
         !impl_->kv_corrupted && reuse_prefix, clamp_fn,
@@ -8342,7 +8265,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
     }
-    if (pos0 == 0) impl_->park_live();
+    if (pos0 == 0 && impl_->sessions) impl_->sessions->park();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -8393,7 +8316,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
     }
-    if (pos0 == 0) impl_->park_live();
+    if (pos0 == 0 && impl_->sessions) impl_->sessions->park();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -8622,8 +8545,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
         cached = match_cached_prefix(prompt_ids, true);
-    } else if (pos0_override < 0) {
-        impl_->park_live();
+    } else if (pos0_override < 0 && impl_->sessions) {
+        impl_->sessions->park();
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();

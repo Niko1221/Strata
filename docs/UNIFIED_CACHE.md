@@ -51,16 +51,24 @@ conversation data. There is no cross-process sharing or persistent codec yet.
 ## Shared session policy
 
 `strata/core/unified_session_cache.hpp` provides an optional
-`UnifiedSessionCache<Descriptor>` layer over the opaque store. A descriptor
-holds fixed-size backend metadata. The session layer owns the token index,
-keys, duplicate suppression, minimum reuse gain, branch retention and the
-lifetime of the incoming handle while saving the outgoing session.
+`UnifiedSessionCache<Descriptor, Request>` over the opaque store. Register
+five callbacks once at construction. The descriptor holds fixed-size backend
+metadata and the request is borrowed only during a synchronous lookup.
 
-- `park(ids, descriptor, measure, capture)` calls the size probe after
-  filtering short or duplicate sessions. Capture runs only after admission.
-- `resume(live_size, live_match, match, park_live, restore)` asks the backend
-  to score each candidate, selects the largest valid gain and pins that
-  snapshot through restore. A miss leaves the live state untouched.
+| Callback | Backend responsibility |
+| --- | --- |
+| live() | Return a borrowed token sequence and its descriptor, or null IDs for invalid state. |
+| match(view, request) | Return the number of safe reusable tokens, zero for incompatible entries. |
+| measure(view) | Return the exact number of payload bytes required. |
+| capture(view, dst) | Fill the reserved bytes and return true on success. |
+| restore(view, src) | Restore the selected state before returning. |
+
+The engine calls `park()` before overwriting the current state or
+`resume(request)` before matching a new prompt. The session layer owns the
+index, duplicate checks, ranking, branch retention and the incoming handle
+throughout a swap. Callbacks must outlive their registration and are only
+invoked on the calling thread. The background writer never touches live
+state. The Glimmer registration is in `glimmer_session_cache.cuh`.
 
 The backend determines which tokens are safe to reuse. Neither shared
 header imports a device runtime or knows a model's KV layout.
