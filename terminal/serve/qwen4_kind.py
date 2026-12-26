@@ -232,6 +232,15 @@ def sycl_drafter_cfg(cfg: dict, announce: bool = True, exe: str | None = None) -
         if vram and qwen4_fit.sycl_drafter_unfit(build, vram / 1024.0, drafter):
             note = drafting.QWEN4_SYCL_NOFIT
     elif drafting.qwen4_auto_plain("sycl", name or qwen4_family.model_key(build), vram):
+        # U1: Auto on Battlemage keeps DFlash2 active (even under spill) when already applied or available on disk.
+        args_list = [str(a) for a in (cfg.get("args") or ())]
+        df2_in_args = any(args_list[i] == "--draft" and i + 1 < len(args_list) and args_list[i + 1] == "dflash2" for i in range(len(args_list)))
+        if df2_in_args:
+            return cfg
+        exe_path = _resolve_exe_path(exe, cfg)
+        data = drafting.data_dir_of(args_list) or drafting.default_data_dir()
+        if drafting.qwen4_sycl_auto_dflash2("sycl", [], engine=exe_path) and data is not None and drafting.qwen4_pack_ready(data, exe_path):
+            return cfg
         return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}      # Auto means plain here: no note (it is what Auto means), as drafting.intel_plain
     if not note and named == "dflash2" and is_strata_build(cfg) and drafting.sycl_tier_df2_unflagged("sycl", _resolve_exe_path(exe, cfg), True):
         if drafting.qwen4_auto_plain("sycl", name or qwen4_family.model_key(build), vram):

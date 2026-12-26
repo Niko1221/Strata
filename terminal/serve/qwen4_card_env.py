@@ -103,6 +103,9 @@ def safe_card_env(
         # Multi-Arc: repack bug with shared queue (#9437, #8098, A17).
         if n_gpus >= 2:
             recs["STRATA_PRIVATE_MTP_Q8_SOA"] = "0"
+        # Intel Xe3 (Panther Lake iGPU): int8 ESIMD prompt compiler crash (#8448, U6).
+        if _has_prefix(a_set, ("xe3", "ptl")):
+            recs["STRATA_PREFILL_MMQ"] = "0"
     elif backend == "metal":
         # Mac streaming experts from SSD: avoid held-slot eviction (#10835, A18).
         if _is_mac(platform) and streaming_experts:

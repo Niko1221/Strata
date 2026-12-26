@@ -2023,6 +2023,11 @@ def is_gb10(g) -> bool:
     return isinstance(g, dict) and bool(g.get("uma")) and str(g.get("arch")) == "121" and is_arm64() and sys.platform.startswith("linux")
 
 
+def is_thor(g) -> bool:
+    """A Jetson AGX Thor's GPU: compute capability 11.0, on arm64 Linux, with the CPU's memory as its own (#4559)."""
+    return isinstance(g, dict) and bool(g.get("uma")) and str(g.get("arch")) == "110" and is_arm64() and sys.platform.startswith("linux")
+
+
 def cpu_floor(avx2: bool) -> str:
     """The experimental older-CPU build this PC needs (#394 #595 #623): "" with AVX2 (the normal engine), "avx" (Sandy /
     Ivy Bridge, AMD Bulldozer), "none" (SSE4.2 + POPCNT: Nehalem, Westmere), or "unsupported".  STRATA_ISA_FLOOR=avx|
@@ -10607,6 +10612,8 @@ def intel_control_setup(a) -> int:
         fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes; there is no Mac Intel engine")
     if family in HY4_FAMILIES or family in INKLING_FAMILIES or family in QWEN4_FAMILIES:
         cards = intel_app.arc_cards()
+        if not cards and sys.platform.startswith("linux"):
+            cards = intel_app.igpu_cards()
         if not cards:
             fail("no Intel Arc card Strata can use was found in this computer")
         data, _elsewhere = data_folder_for(a)
@@ -10616,11 +10623,12 @@ def intel_control_setup(a) -> int:
         main_gpu = {**sel_cards[-1], "count": len(cards)}
         multi = sel_cards if len(sel_cards) > 1 else []
         a.backend = "sycl"
+        is_uma = bool(main_gpu.get("uma"))
         if family in HY4_FAMILIES:
-            return install_hy4_flash(a, family, main_gpu, False, [], None, multi, a.port or 8080, ram_gb(), None)
+            return install_hy4_flash(a, family, main_gpu, is_uma, [], None, multi, a.port or 8080, ram_gb(), None)
         if family in QWEN4_FAMILIES:
-            return install_qwen4(a, family, main_gpu, False, [], None, multi, a.port or 8080, ram_gb(), None)
-        return install_inkling2(a, family, main_gpu, False, [], None, multi, a.port or 8080, ram_gb(), None)
+            return install_qwen4(a, family, main_gpu, is_uma, [], None, multi, a.port or 8080, ram_gb(), None)
+        return install_inkling2(a, family, main_gpu, is_uma, [], None, multi, a.port or 8080, ram_gb(), None)
     if family not in FAMILIES or not intel_app.can_set_up(family, FAMILIES[family]):
         fail(f"cannot set up {family} for an Intel Arc card", "choose a Qwen3.8-Flash-Next, Swift, Coder, Gyro or Unsloth size")
     fam, model = FAMILIES[family], a.model

@@ -351,6 +351,57 @@ def arc_vram_gb(card: Path) -> float | None:
     return round(size / 2**30, 1) if size and size > 0 else None
 
 
+#: Intel Xe / Xe2 / Xe3 integrated GPUs (Arrow Lake, Lunar Lake, Panther Lake; U6). Kept separate from INTEL_ARC so discrete
+#: card scans (intel_arc_cards) never confuse an iGPU with a discrete card beside a B65/B70; Linux setup falls back to intel_igpu_cards()
+#: only when no discrete Arc card is present.
+INTEL_IGPU = {
+    "0x7d51": "Arc 140T", "0x7d55": "Arc Graphics", "0x7dd5": "Arc Graphics",
+    "0x64a0": "Arc 140V", "0x64b0": "Arc 130V",
+    "0xb080": "Arc B390", "0xb081": "Arc B370", "0xb082": "Arc B390", "0xb083": "Arc B365", "0xb086": "Arc Pro B390",
+}
+
+
+def intel_igpu_cards(root: str = "/sys/class/drm", meminfo_path: str = "/proc/meminfo") -> list[dict]:
+    """Supported Intel Xe/Xe2/Xe3 integrated GPUs on Linux (/sys/class/drm), reporting shared UMA memory (half of system RAM when readable)."""
+    cards: list[dict] = []
+    try:
+        entries = sorted(Path(root).glob("card[0-9]*"), key=lambda p: (len(p.name), p.name))
+    except OSError:
+        return cards
+    ram_gib = 16.0
+    try:
+        for line in Path(meminfo_path).read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                ram_gib = round(int(line.split()[1]) / (1024.0 * 1024.0), 1)
+                break
+    except (OSError, ValueError):
+        pass
+    shared_gb = round(max(4.0, ram_gib * 0.5), 1)
+    for card in entries:
+        if "-" in card.name:
+            continue
+        dev = card / "device"
+        try:
+            if (dev / "vendor").read_text().strip().lower() != "0x8086":
+                continue
+            did = (dev / "device").read_text().strip().lower()
+        except OSError:
+            continue
+        name = INTEL_IGPU.get(did)
+        if name is None:
+            try:
+                val = int(did, 16)
+            except ValueError:
+                continue
+            if 0xb080 <= val <= 0xb08f:
+                name = "Arc Xe3 iGPU"
+            else:
+                continue
+        gb = arc_vram_gb(card) or shared_gb
+        cards.append({"vendor": "intel", "name": "Intel " + name, "vram_gb": gb, "usable": True, "uma": True, "integrated": True, "index": len(cards)})
+    return cards
+
+
 def intel_arc_cards(root: str = "/sys/class/drm") -> list[dict]:
     """The Intel Arc cards on this Linux computer, read from the kernel's device list (empty elsewhere). One unreadable entry or a card number
     above 9 never hides the others, and the cards of other makes beside them (an AMD APU's graphics) do not matter here (#4971, #5111)."""

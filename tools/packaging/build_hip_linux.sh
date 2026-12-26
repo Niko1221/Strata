@@ -33,10 +33,12 @@ case "$V" in
   rx6000) ARCHS=${ARCHS:-gfx1030;gfx1031;gfx1032} ;;   # RDNA2: no WMMA (plain kernels), no hipBLASLt kernels; built, not tested on a real RX 6000 card
   halo)   ARCHS=${ARCHS:-gfx1151} ;;
   strixpoint) ARCHS=${ARCHS:-gfx1150;gfx1152} ;;   # 0.2.34: Radeon 890M / 880M (Strix Point); + gfx1152 = Radeon 860M / 840M (Krackan Point, same Ryzen AI 300 line, built, not run on one). Compile-only on Linux (tested on Windows)
-  igpu)   ARCHS=${ARCHS:-gfx1103;gfx1150;gfx1152} ;;   # gfx1152 (Krackan Point) built with them, not run by the release team
+  igpu|radeon-igpu) V=igpu; ARCHS=${ARCHS:-gfx1103;gfx1150;gfx1152} ;;   # U6: Linux Radeon 780M (gfx1103), 890M/880M (gfx1150), 860M/840M (gfx1152) iGPU package
   *)      ARCHS=${ARCHS:?ARCHS=gfx...} ;;
 esac
-NOTE_EXTRA=""; [ "$V" = rx6000 ] && NOTE_EXTRA=" (built, not tested on a real RX 6000 card)"
+NOTE_EXTRA=""
+[ "$V" = rx6000 ] && NOTE_EXTRA=" (built, not tested on a real RX 6000 card)"
+[ "$V" = igpu ] && NOTE_EXTRA=" (Radeon 780M / 890M / 860M iGPU)"
 ARCHLIST=${ARCHS//;/ }
 DATAARCH=${ARCHS//;/,}
 mkdir -p "$OUT"; S=$OUT/build.status

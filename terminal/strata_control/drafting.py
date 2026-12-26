@@ -2238,6 +2238,18 @@ def intel_plain(backend: str | None, model_name: str | None) -> bool:
                 and INTEL_PLAIN_PACKS.match(str(model_name or "").strip().lower()))
 
 
+def qwen4_sycl_auto_dflash2(backend: str | None, archs: Any = None, *, engine: str | os.PathLike[str] | None = None) -> bool:
+    """U1 (Intel Arc Battlemage): Auto enables DFlash2 for single-chat Qwen4 starts (-30% to -36% latency resident, +87% under spill, 100% lossless).
+    Explicit non-Battlemage Intel archs (Alchemist acm-*/arc_a, Skylake, Xe3) stay on MTP/plain."""
+    if str(backend or "").strip().lower() != "sycl":
+        return False
+    cards = [archs] if isinstance(archs, str) else list(archs or ())
+    low = [str(c).strip().lower() for c in cards if str(c).strip()]
+    if low and any(a.startswith(("acm-", "arc_a", "skl-", "xe3", "ptl")) for a in low):
+        return False
+    return bool(ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs) and engine_reads_qwen4_dflash2(engine))
+
+
 def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = None, backend: str | None = None, archs: Any = None,
               args: list[Any] | None = None, vram_mib: float | None = None, canonical: bool | None = None,
               pack: str | Path | None = None, engine: str | os.PathLike[str] | None = None) -> str:
@@ -2253,6 +2265,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     if asked == "mtp":
         return "mtp"
     if pack is None and is_qwen4_model(model_name, family, args=args):
+        if asked == "auto" and qwen4_sycl_auto_dflash2(backend, archs, engine=engine):
+            return "dflash2"
         if asked != "dflash2":
             return "off" if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"
         return "dflash2" if (ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs)
@@ -2294,6 +2308,9 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         if asked in ("mtp", "dflash2") and qwen4_sycl_nofit(backend, model_name, vram_mib, asked):
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)       # Intel Arc: the build does not fit the card with that drafter: plain + lookup, and the person is told
         if asked != "dflash2":
+            if asked == "auto" and qwen4_sycl_auto_dflash2(backend, archs, engine=engine) and not blocked and vocab_here and qwen4_pack_ready(data_dir, engine):
+                q4_pack = qwen4_pack_path(data_dir, engine, vram_mib=vram_mib, backend=backend, archs=archs)
+                return Decision(asked, "dflash2", flags=engine_flags(q4_pack, tap=tap or QWEN4_TAP, engine=engine))
             if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib):
                 return Decision(asked, "off", qwen4_plain_note(backend, model_name, vram_mib))
             return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
@@ -2623,17 +2640,17 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = False                                    # Intel Arc: the build does not fit the card with the drafter the person named: plain + lookup, never a drafter that changes the answers
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)
-        if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
+        if (asked == "dflash2" or (asked == "auto" and qwen4_sycl_auto_dflash2(backend, archs, engine=engine))) and is_qwen4_model(name, family, args=args, cfg=cfg):
             data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
             form = engine_form(engine)
             vocab = vocab_path(args, data)
             if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
                 vocab = None
             clean_args = strip_draft_flags(args)
-            blocked_q4 = blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend) or form == FORM_NONE
+            blocked_q4 = blocked_by(clean_args, split=split, slots=slots, named=asked == "dflash2", backend=backend) or form == FORM_NONE
             q4_mtp_here = True if cfg.get("qwen4_mtp") else mtp_ready(args)
             tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP
-            decision = decide("dflash2", model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
+            decision = decide(asked, model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
                               mtp_here=q4_mtp_here, blocked=blocked_q4, vocab_here=vocab is not None,
                               args=strip_mtp_flags(clean_args), vram_mib=vram_mib, tap=tap, engine=engine)
             if decision.drafter == "dflash2" and data is not None:
@@ -2663,6 +2680,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["args"] = clean_args
             if decision.drafter == "off":
                 cfg["mtp"] = False
+                cfg["args"] = strip_mtp_flags(clean_args)
             return decision
         if asked == "dflash2":
             cfg["args"] = strip_draft_flags(args)

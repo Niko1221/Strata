@@ -24,6 +24,7 @@
 #include "../../../src/prefill/mmq_resident_sort.hpp"
 #include "../../../src/prefill/wmma_gemm.h"
 #include "strata/core/mtp.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
 #if defined(STRATA_HAVE_Q4S)
@@ -4204,6 +4205,21 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
+                core::WeightRef wd_q8_view, wu_q8_view;
+                if (wd->data == nullptr && wd->hc_q8 != nullptr) {
+                    const uint16_t* p = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
+                    if (!p) { err = "prefill: STRATA_HC_Q8 view unavailable for " + sd; return false; }
+                    wd_q8_view = *wd;
+                    wd_q8_view.data = const_cast<uint16_t*>(p);
+                    wd = &wd_q8_view;
+                }
+                if (wu->data == nullptr && wu->hc_q8 != nullptr) {
+                    const uint16_t* p = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
+                    if (!p) { err = "prefill: STRATA_HC_Q8 view unavailable for " + su; return false; }
+                    wu_q8_view = *wu;
+                    wu_q8_view.data = const_cast<uint16_t*>(p);
+                    wu = &wu_q8_view;
+                }
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
@@ -5179,13 +5195,16 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             !strata::prefill::i8::battlemage(m.cs) || !strata::prefill::i8::available(m.cs))
                             return false;
                         const auto& f = lay.fmt[size_t(l)];
-                        auto ok_gu_t = [](int t) {
+                        const bool kq_i8 = strata::prefill::i8::kq_i8_enabled();
+                        auto ok_gu_t = [kq_i8](int t) {
                             return t == 12 || t == 13 || t == 14 || t == 23 || t == 8 || t == 7 ||
-                                   t == 21 || t == 18 || t == 22;
+                                   t == 21 || t == 18 || t == 22 ||
+                                   (kq_i8 && (t == 10 || t == 11 || t == 42));
                         };
-                        auto ok_dn_t = [](int t) {
+                        auto ok_dn_t = [kq_i8](int t) {
                             return t == 12 || t == 13 || t == 14 || t == 23 || t == 8 || t == 7 ||
-                                   t == 20 || t == 42;
+                                   t == 20 || t == 42 ||
+                                   (kq_i8 && (t == 10 || t == 11));
                         };
                         if (f.tail_off || (f.up_off & 3) || (f.down_off & 3) ||
                             !ok_gu_t(f.gu_type) || !ok_dn_t(f.d_type)) return false;
@@ -6469,6 +6488,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // held group of staged experts as above
                         const int i8m = i8_mode(m.cs);
                         const auto& f_i8 = lay.fmt[(size_t) l];
+                        const bool kq_i8 = strata::prefill::i8::kq_i8_enabled();
                         const bool ok_i8_fmt = strata::core::kCompiledGeometry.n_embd == 2560
                             ? ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 ||
                                 (f_i8.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled())) &&
@@ -6476,8 +6496,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                f_i8.n_ff == 640 && f_i8.n_embd == 2560)
                             : ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 || f_i8.gu_type == 23 ||
                                 (f_i8.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled()) ||
+                                (kq_i8 && (f_i8.gu_type == 10 || f_i8.gu_type == 11 || f_i8.gu_type == 42)) ||
                                 f_i8.gu_type == 12 || f_i8.gu_type == 13 || f_i8.gu_type == 14 || f_i8.gu_type == 8 || f_i8.gu_type == 7) &&
                                (f_i8.d_type == 20 || f_i8.d_type == 42 || f_i8.d_type == 23 ||
+                                (kq_i8 && (f_i8.d_type == 10 || f_i8.d_type == 11)) ||
                                 f_i8.d_type == 12 || f_i8.d_type == 13 || f_i8.d_type == 14 || f_i8.d_type == 8 || f_i8.d_type == 7) &&
                                f_i8.n_ff >= 256 && f_i8.n_ff % 256 == 0 &&
                                f_i8.n_embd >= 256 && f_i8.n_embd % 256 == 0);

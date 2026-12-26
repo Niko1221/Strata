@@ -27,6 +27,7 @@
 #endif
 
 #include "strata/core/native_head.hpp"
+#include "strata/core/native_dense.hpp"
 #include "strata/core/on_device.hpp"
 #if defined(STRATA_HAVE_Q4S)
 #include "strata/core/q4s_header.hpp"
@@ -862,6 +863,15 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
     if (!hc() || !verify(cs_->get_device()) || g_->hc_lr != hc_up_columns ||
         g_->hc != hc_streams || g_->hc * g_->n_embd != hc_up_rows) return;
     if (const char* env = std::getenv("STRATA_SYCL_QWEN4_HC_PACK"); env && env[0] == '0') return;
+    if (NativeDense::hc_q8_requested() && g_->n_layers > 0) {
+        const LayerView v0(*wt_, 0);
+        const WeightRef* d0 = v0.get("hc_attn_down.weight");
+        const WeightRef* u0 = v0.get("hc_attn_up.weight");
+        if (d0 && u0 && d0->hc_q8 && u0->hc_q8) {
+            std::fprintf(stderr, "strata verify: STRATA_HC_Q8=1 dual-Q8_0 HC active; skipping redundant packed HC slabs\n");
+            return;
+        }
+    }
 
     struct Matrix {
         const char* attn;
@@ -878,15 +888,12 @@ void Verifier::pack_qwen4_hc_weights(size_t reserve_bytes, bool owned_prefill) {
         size_t free_bytes = 0, total_bytes = 0;
         dpct::get_current_device().get_memory_info(free_bytes, total_bytes);
         size_t keep = reserve_bytes + late_workspace;
-#if defined(__linux__)
-        // Owned prefill, KV, verifier and drafter are already allocated at this
-        // call site. The smaller Q8 copy can use the existing reserve for
-        // first-use workspace instead of keeping a second 512 MiB allowance.
-        if (format == Format::DownQ8 && owned_prefill)
+        // Owned prefill, KV, verifier and drafter are already allocated at this call site, and when
+        // Qwen4 Battlemage packed dense bytes were deducted before expert cache sizing, the reserve
+        // already covers first-use workspace without requiring a duplicate 512 MiB allowance.
+        if ((format == Format::DownQ8 && owned_prefill) || qwen4_bmg::resident())
             keep = std::max(reserve_bytes, late_workspace);
-#else
         (void)owned_prefill;
-#endif
         if (free_bytes < keep || bytes > free_bytes - keep) {
             if (format == Format::DownQ8)
                 std::fprintf(stderr, "strata verify: Qwen4 Q8 HC down/inject skipped: %zu MiB free, "

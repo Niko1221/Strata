@@ -85,6 +85,8 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/kernels/kv_q4.hpp"
 #include "../bmg_window_session.hpp"
 #include "../qwen4_bmg.hpp"
+#include "../qwen4_hc.hpp"
+#include "strata/core/sycl_hc_q8.hpp"
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/split_rules.hpp"
@@ -2593,13 +2595,13 @@ int main(int argc, char **argv) try {
         static const bool alchemist = [] {
             try {
                 // PCI device ids, the same table setup_intel.py uses: 56a0 A770, 56a1 A750, 56a2 A580, 56a5 A380,
-                // 56a6 A310, 5690 A770M
+                // 56a6 A310, 5690 A770M, 56be A750E (#9178)
                 const unsigned id = dpct::get_current_device().get_info<sycl::ext::intel::info::device::device_id>();
                 // Only a card with room for an expert cache past 4 GiB can hit it: on an 8 GB A750 the cache was 0.34 GiB
                 // and the own-buffers reservation cost experts (prompt 72 -> 52 tok/s, decode -6%, 4K prompt, 4 rounds)
                 if (dpct::get_current_device().get_info<sycl::info::device::global_mem_size>() < (12ull << 30)) return false;
                 switch (id & 0xffffu) {
-                case 0x56a0: case 0x56a1: case 0x56a2: case 0x56a5: case 0x56a6: case 0x5690: return true;
+                case 0x56a0: case 0x56a1: case 0x56a2: case 0x56a5: case 0x56a6: case 0x5690: case 0x56be: return true;
                 default: return false;
                 }
             } catch (...) { return false; }
@@ -3297,6 +3299,14 @@ int main(int argc, char **argv) try {
             return 1;
         }
         if (native_pack) skip.insert("token_embd.weight");
+        // X1-Arc (STRATA_HC_Q8=1): skip loading canonical BF16 copies for dual-Q8_0 HC pairs (down + up both
+        // stored natively as Q8_0 in the GGUF), saving ~300 MiB net VRAM; prefill/fallback use hc_bf16_view().
+        if (!o.native_dense_gguf.empty() && strata::core::NativeDense::hc_q8_requested()) {
+            if (!strata::core::sycl_add_hc_skip(o.native_dense_gguf, o.pack, skip, err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
+        }
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
     // Without this each card keeps a full copy (~3.4 GB for the Coder) that its stage never reads - VRAM the
@@ -5360,6 +5370,73 @@ int main(int argc, char **argv) try {
         // the predicate a local `borrow` was here, hoisted above so both cache-size branches read the same one)
         int64_t prefill_mib = owned_prefill_mib();
         const int64_t mtp_bind = drafter_bind_bytes();
+        // U3 remainder: deduct Qwen4 Battlemage packed dense copies (HC Q6/Q8 + shared expert / GDN Q8_0 decode
+        // packs, 460 MiB - 1.28 GiB) BEFORE sizing the expert cache so partial-VRAM Battlemage GPUs (B580/B60)
+        // never silently skip packing or oversubscribe WDDM VRAM.
+        const auto qwen4_bmg_packed_bytes = [&]() -> int64_t {
+            if (multi_gpu || o.batch || o.vram_elastic || !qwen4_gguf_experts() ||
+                !strata::qwen4_bmg::verify(dpct::get_in_order_queue().get_device()))
+                return 0;
+            auto env_enabled = [](const char* name) {
+                const char* v = std::getenv(name);
+                return !v || v[0] != '0';
+            };
+            int64_t total = 0;
+            const bool hc_q8_skip = strata::core::NativeDense::hc_q8_requested() && g.n_layers > 0 && [&] {
+                const strata::core::LayerView v0(wt, 0);
+                const auto* d0 = v0.get("hc_attn_down.weight");
+                const auto* u0 = v0.get("hc_attn_up.weight");
+                return d0 && u0 && d0->hc_q8 && u0->hc_q8;
+            }();
+            if (!hc_q8_skip && env_enabled("STRATA_SYCL_QWEN4_HC") && env_enabled("STRATA_SYCL_QWEN4_HC_PACK") &&
+                g.hc_lr == (int64_t) strata::qwen4_bmg::hc_up_columns &&
+                g.hc == (int64_t) strata::qwen4_bmg::hc_streams &&
+                g.hc * g.n_embd == (int64_t) strata::qwen4_bmg::hc_up_rows) {
+                const size_t up_stride = env_enabled("STRATA_SYCL_QWEN4_IQ4")
+                    ? strata::qwen4_bmg::hc_up_elements
+                    : strata::qwen4_bmg::hc_up_packed_bytes;
+                const size_t down_stride = strata::qwen4_bmg::hc_down_inject_q8_bytes;
+                total += (int64_t) (size_t(2 * g.n_layers) * (up_stride + down_stride));
+            }
+            if (!strata::kernels::native_q8_0_packed_enabled()) {
+                const char* shared_stream = std::getenv("STRATA_SH_STREAM");
+                const bool want_moe = env_enabled("STRATA_SYCL_QWEN4_MOE_DOWN") && (!shared_stream || shared_stream[0] == '0');
+                const bool want_gdn = env_enabled("STRATA_SYCL_QWEN4_DENSE_GDN");
+                auto add_q8 = [&](const strata::core::WeightRef* w) {
+                    if (w && w->native_data && w->native_type == 8 &&
+                        strata::kernels::native_q8_0_packed_eligible((int) w->ne0, (int) w->ne1))
+                        total += (int64_t) strata::kernels::native_mmvq_weight_bytes(8, (int) w->ne0, (int) w->ne1);
+                };
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const strata::core::LayerView lv(wt, l);
+                    if (want_moe) {
+                        add_q8(lv.get("ffn_gate_shexp.weight"));
+                        add_q8(lv.get("ffn_up_shexp.weight"));
+                        add_q8(lv.get("ffn_down_shexp.weight"));
+                    }
+                    if (want_gdn) {
+                        const auto* qkv = lv.get("attn_qkv.weight");
+                        const auto* gate = lv.get("attn_gate.weight");
+                        if (qkv && gate && qkv->native_type == 8 && gate->native_type == 8) {
+                            add_q8(qkv);
+                            add_q8(gate);
+                        }
+                    }
+                }
+            }
+            return total;
+        };
+        const char* bmg_partial_env_sz = std::getenv("STRATA_SYCL_QWEN4_BMG_PARTIAL");
+        const bool bmg_partial_sz = bmg_partial_env_sz && bmg_partial_env_sz[0] == '1';
+        const int64_t bmg_packed_cand = qwen4_bmg_packed_bytes();
+        const int64_t base_reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+        const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+        // Deduct packed dense bytes when partial-VRAM BMG fused mode is enabled, OR whenever all experts
+        // still fit with the packed copies accounted for (prevents silent WDDM oversubscription on B60/B70).
+        const int64_t slots_with_packed = ((int64_t) free_b - (base_reserve + bmg_packed_cand)) / blob;
+        const bool deduct_bmg_packed = bmg_packed_cand > 0 &&
+            (bmg_partial_sz || (!profile.empty() && slots_with_packed >= (int64_t) profile.size()));
+        const int64_t bmg_packed_b = deduct_bmg_packed ? bmg_packed_cand : 0;
 #if defined(STRATA_Q4S_BMG_AOT)
         // Weights and session KV are allocated. Leave the head binding and
         // verifier/first-use workspace outside the configured VRAM reserve.
@@ -5371,14 +5448,19 @@ int main(int argc, char **argv) try {
         q4s_late_bytes = std::max<int64_t>(512 << 20, mtp_bind + (256 << 20));
 #endif
 #endif
-        const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
-        const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
+        const int64_t reserve = base_reserve + bmg_packed_b;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
-        std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
-                             "draft head) -> %d slots\n",
-                     (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
+        if (bmg_packed_b > 0)
+            std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
+                                 "draft head, +%lld MiB for packed dense) -> %d slots\n",
+                         (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20),
+                         (long long) (bmg_packed_b >> 20), o.expert_cache);
+        else
+            std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
+                                 "draft head) -> %d slots\n",
+                         (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
         // --vram-reserve-floor-mib: a card that holds every expert of the profile once the reserve is cut to the floor runs the
         // zero-doorbell window graph (no host round trip per layer: Arc Pro B70, Coder IQ1_M, 4 K context: decode +13% at the
         // default window, +35% for one-token steps).  What is allocated after the cache (the prompt path's own buffers, the draft
@@ -5411,10 +5493,10 @@ int main(int argc, char **argv) try {
             ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + 128 : 1;
         if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
             // the largest reserve (in MiB) that still leaves min_slots
-            const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
+            const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - bmg_packed_b - min_slots * blob) / (1 << 20) - prefill_mib;
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
-                int64_t s2 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first)) / blob;
+                int64_t s2 = ((int64_t) free_b - ((((int64_t) r + prefill_mib) << 20) + mtp_bind + pipe_first + bmg_packed_b)) / blob;
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
                 std::fprintf(stderr, "strata generate: expert cache auto: the %d MiB reserve leaves too few slots on "
                                      "this card (a working cache needs %lld): a %d MiB reserve instead -> %lld slots\n",

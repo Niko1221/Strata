@@ -1,11 +1,11 @@
 #!/bin/sh
-# Build the Strata CUDA engine for an NVIDIA DGX Spark (GB10, sm_121, arm64 Linux) into a ready-made engine folder.
+# Build the Strata CUDA engine for arm64 Linux — NVIDIA DGX Spark (GB10, sm_121) and Jetson AGX Thor (sm_110) — into a ready-made engine folder.
 #
-# Runs on arm64 Linux with a CUDA 13 toolkit (13.0 is the release toolkit), on the Spark itself.
+# Runs on arm64 Linux with a CUDA 13 toolkit (13.0 is the release toolkit), on the Spark or Thor itself.
 #
-#   engine/spark/build_engine.sh                    # engine + picture reader -> ./out-spark/engine
+#   engine/spark/build_engine.sh                    # engine + picture reader -> ./out-spark/engine (sm_110 + sm_121)
 #   BUILD_VISION=0 engine/spark/build_engine.sh     # text only (faster)
-#   ARCHS="121" OUT=/tmp/eng JOBS=8 engine/spark/build_engine.sh
+#   ARCHS="110;121" OUT=/tmp/eng JOBS=8 engine/spark/build_engine.sh
 #   SHAPE=q4_lite engine/spark/build_engine.sh      # the engine of a model shape (tools/packaging/shape_build.sh)
 #   SHAPE=nemochonk engine/spark/build_engine.sh    # standalone NemoChonk-Nano-95B-A7B CUDA engine (strata-nemochonk)
 #   STRATA_CMAKE_EXTRA="-DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp"   more configure arguments for the engine build
@@ -17,7 +17,7 @@
 # host's, and both programs find the CUDA libraries beside themselves ($ORIGIN), never the toolkit they were built with.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-archs=${ARCHS:-121}
+archs=${ARCHS:-110;121}
 out=${OUT:-$repo/out-spark/engine}
 build=${BUILD:-$repo/build-spark}
 vision_dir=${BUILD_VISION_DIR:-$repo/build-vision-spark}

@@ -851,10 +851,20 @@ def select_engine(packages, hardware: dict) -> tuple[EnginePackage | None, list[
         never does.  Only a tie-break after the version: the newest version still wins; among equal versions the build that runs on every card goes before the one that needs the newer driver."""
         return p.backend != "cuda" or not cards or all(ec.arch_covers(p.archs, [card]) for card in cards)
 
+    intel_here = [str(a) for a in (hardware.get("intel_archs") or ())]
+
+    def sycl_card_specific(p) -> bool:
+        """U6: at equal versions, prefer a SYCL package built specifically for this PC's Intel card (e.g. bmg-g21/bmg-g31 AOT + sycl-tla)
+        over the generic portable `intel-arc` JIT package."""
+        if p.backend != "sycl" or not intel_here:
+            return False
+        built = [a for a in p.archs if a.startswith(("bmg-", "acm-"))]
+        return bool(built) and any(a in built for a in intel_here)
+
     best = max(fitting, key=lambda p: (version_key(p.version), every_card(p), ec._version_key(p.min_driver.get("nvidia", "0")),
                                        ec.hip_covers_main(p.archs, hardware.get("gfx_main") or "") if p.backend == "hip" else 1,
                                        ec.hip_preference(p.archs) if p.backend == "hip" else 1,
-                                       ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else False))
+                                       ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else sycl_card_specific(p)))
     kept = str(hardware.get("installed_variant") or "")
     first = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0"))))
     if best.backend == "cuda" and first.backend == "cuda" and first.variant != best.variant and version_key(first.version) == version_key(best.version) and not every_card(first):
