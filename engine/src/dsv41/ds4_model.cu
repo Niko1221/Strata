@@ -1567,6 +1567,9 @@ struct Model::Impl {
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    bool route384 = std::getenv("DS4_ROUTE384") != nullptr && std::atoi(std::getenv("DS4_ROUTE384")) == 1;
+#endif
     int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 8;   // windows up to this (DS4_ASYNC_T=16 is Project Maya #608: windows of 9-16 rows on the async path too; not made the default - the logits test on p620 (phaseA-tests/maya-port/A2) still showed window-size dependence)
     // lookahead: while layer L runs, the device guesses the next layer's picks (its gate on L's FFN input, the same
     // choice) and publishes them with L's routing; the CPU lane asks for the guessed experts it will read from the files
@@ -14982,9 +14985,23 @@ struct Model::Impl {
                 route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                 na[a - 1] = m;
             }
-            route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
-                          d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
-                          na[1]);
+            bool grouped = false;
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+            // The lead owns the slot assignment for the entire TP group. No host or staging
+            // slots may be present: the fused router uses expert IDs to group the table entries.
+            if (route384 && wp.nrow == 0 && wp.vl == 0 && !L0.mtp && !L0.cpu_only && D == 5120 &&
+                l.n_exp == 384 && l.k_exp == 6 && L0.n_vram == 384 && L0.n_main == 384 &&
+                l.vram_tab != nullptr && lane_class(l.il) < 0) {
+                grouped = route_window384(d.glog, l.gate_bias, T, g.route_scale, l.vram_tab, d.ridx, d.rw, d.plan_ptr,
+                                          d.grp_ptr, d.grp_start, d.grp_ent, d.n_groups, lead ? reqs + slot : nullptr,
+                                          sq, na[0], na[1], s);
+            }
+#endif
+            if (!grouped) {
+                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
+                              d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
+                              na[1]);
+            }
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
@@ -15056,7 +15073,7 @@ struct Model::Impl {
                 mw.grp_start = d.grp_start;
                 mw.grp_ent = d.grp_ent;
                 mw.n_groups = d.n_groups;
-                gf::moe_win_group(mw, s);
+                if (!grouped) gf::moe_win_group(mw, s);
                 x3::WinArgs wa;
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
