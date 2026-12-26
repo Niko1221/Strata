@@ -27,7 +27,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
-URL = "http://127.0.0.1:8080/v1/chat/completions"
+URL = os.environ.get("STRATA_BENCH_URL", "http://localhost:8080/v1/chat/completions")
 
 WORDS = (
     "the quick brown fox jumps over lazy dog while strata engine streams experts through pcie "

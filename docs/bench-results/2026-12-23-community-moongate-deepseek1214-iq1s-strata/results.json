@@ -1,7 +1,7 @@
 {
  "meta": {
   "model": "moongate/deepseek",
-  "url": "http://127.0.0.1:8080/v1/chat/completions",
+  "url": "http://localhost:8080/v1/chat/completions",
   "reps": 2,
   "max_tokens": 400,
   "chars_per_token": 4.8,
