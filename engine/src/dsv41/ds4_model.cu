@@ -775,6 +775,45 @@ struct Dev {
     uint8_t* mstage = nullptr;
 };
 
+// Restores Dev::pre / Dev::f_pre on scope exit so per-layer pointer swaps remain invariant across odd layer counts,
+// multi-GPU splits, CUDA graph replay, and early error returns.
+struct PrePtrGuard {
+    static constexpr size_t kInline = 16;
+    Dev* devs = nullptr;
+    size_t n = 0;
+    float* pre[kInline] = {};
+    float* f_pre[kInline] = {};
+    std::vector<std::pair<float*, float*>> extra;
+    explicit PrePtrGuard(Dev& d) : devs(&d), n(1) {
+        pre[0] = d.pre;
+        f_pre[0] = d.f_pre;
+    }
+    explicit PrePtrGuard(std::vector<Dev>& v) : devs(v.data()), n(v.size()) {
+        const size_t k = std::min(n, kInline);
+        for (size_t i = 0; i < k; ++i) {
+            pre[i] = devs[i].pre;
+            f_pre[i] = devs[i].f_pre;
+        }
+        if (n > kInline) {
+            extra.resize(n - kInline);
+            for (size_t i = kInline; i < n; ++i) extra[i - kInline] = {devs[i].pre, devs[i].f_pre};
+        }
+    }
+    PrePtrGuard(const PrePtrGuard&) = delete;
+    PrePtrGuard& operator=(const PrePtrGuard&) = delete;
+    ~PrePtrGuard() {
+        const size_t k = std::min(n, kInline);
+        for (size_t i = 0; i < k; ++i) {
+            devs[i].pre = pre[i];
+            devs[i].f_pre = f_pre[i];
+        }
+        for (size_t i = kInline; i < n; ++i) {
+            devs[i].pre = extra[i - kInline].first;
+            devs[i].f_pre = extra[i - kInline].second;
+        }
+    }
+};
+
 // the chunked prompt path's buffers on a device: a chunk of C tokens through a layer at once (the attention in slabs of
 // A queries, the indexer in slabs of AI), its GEMMs through FP16 reconstructions of the weights and cuBLAS
 // DS4_PRED_DUMP: a fixed +-1 random projection of the router input (D -> 256), one block a token
@@ -6414,9 +6453,10 @@ struct Model::Impl {
         for (auto& t : wt) t.join();
         if (nw > 0 && nw * 100 >= warm.size() * 95) {
             mmap_warm_all = true;
-            // All CPU-lane experts are already resident in OS page cache (cpu_experts_iq skips os::prefetch too),
-            // so per-layer router lookahead does redundant GPU gemv/route_ahead + PCIe work unless explicitly requested.
-            if (std::getenv("DS4_AHEAD") == nullptr && !disk_skip_auto) ahead_mode = 0;
+            // Only disable default router lookahead when every CPU-lane expert is warmed in OS page cache and no
+            // ExpertStore prefetch is active (preserving lookahead for remaining cold experts and store->prefetch).
+            if (std::getenv("DS4_AHEAD") == nullptr && !disk_skip_auto && store_gb() <= 0.0 && nw == warm.size())
+                ahead_mode = 0;
         }
         if (o.verbose && nw > 0)
             std::fprintf(stderr, "ds4: %zu CPU-lane experts read ahead (%.1f GB) in %.1f s\n", nw,
@@ -11649,6 +11689,7 @@ struct Model::Impl {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
         const int64_t p0 = pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
+        PrePtrGuard pre_guard(devs);
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
@@ -11700,7 +11741,6 @@ struct Model::Impl {
         }
         cudaSetDevice(d.id);
         hc_pre_norm(d.h, d.pre, nullptr, D, H, T, g.eps, d.x, d.st);   // (the confidence head reads it before the norm)
-        if (g.n_mtp & 1) std::swap(d.pre, d.f_pre);   // keep d.pre / d.f_pre pointer parity invariant across rounds
         Dev& hd = devs[(size_t) head_dev];
         // (through the host to the head's device, and to the head group's other members - the drafter's device can be
         // the head group's lead itself, a group of every GPU)
@@ -11874,6 +11914,7 @@ struct Model::Impl {
                 dp.rseq[r] = sv[c];
                 dp.rpos[r] = sqs[(size_t) sv[c]].pos + t;
             }
+        PrePtrGuard pre_guard(devs);
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
@@ -11912,7 +11953,6 @@ struct Model::Impl {
         Dev& dl = devs[(size_t) cur];   // the last block's device: the drafts' rows
         cudaSetDevice(dl.id);
         hc_pre_norm(dl.h, dl.pre, nullptr, D, H, NR, g.eps, dl.x, dl.st);   // (the confidence head reads it before the norm)
-        if (cur == d_dev && (g.n_mtp & 1)) std::swap(dl.pre, dl.f_pre);   // keep pre/f_pre pointer parity invariant across rounds
         Dev& hd = devs[(size_t) head_dev];
         const size_t nx = (size_t) NR * D * 4;
         if (cur != head_dev || groups[(size_t) hd.grp].mem.size() > 1) {
@@ -14103,8 +14143,8 @@ struct Model::Impl {
         const bool has_ahead = ahead_mode > 0 &&
                                (ahead_layer(l, 1) != nullptr || (ahead_mode >= 2 && ahead_layer(l, 2) != nullptr));
         return l.n_vram == l.n_exp && l.vram_tab != nullptr && !has_ahead &&
-               (l.mtp || (trace_f == nullptr && (o.profile.empty() || o.profile_readonly) && l.rc_n == 0 &&
-                          !store && disk_skip_w <= 0.0f && ram_skip_w <= 0.0f));
+               (o.profile.empty() || o.profile_readonly) &&
+               (l.mtp || (trace_f == nullptr && l.rc_n == 0 && !store && disk_skip_w <= 0.0f && ram_skip_w <= 0.0f));
     }
 
     void plan_window(int64_t p0, int T, WinPlan& wp) {
@@ -14338,6 +14378,7 @@ struct Model::Impl {
                std::all_of(ln_layer.begin(), ln_layer.end(), [](int c) { return c < 0; }) && win_graphs.warm(T);
     }
     bool forward_serial(int64_t p0, int T, std::string& err) {
+        PrePtrGuard pre_guard(devs);
         const int D = g.dim, H = g.hc;
         int cur = L[0].dev;
         if (ds4_dbg("DS4_SYNC_WIN")) cudaDeviceSynchronize();
@@ -14451,6 +14492,7 @@ struct Model::Impl {
 
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Dev& d = devs[(size_t) di];
+        PrePtrGuard pre_guard(d);
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
