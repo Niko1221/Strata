@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT
+// qwen4_xe2_w3.hpp - Cleanroom A/B-gated Wave-3 Intel Arc Pro B70 (Xe2 / BMG) adapter for Qwen4-35B-A3B.
+//
+// All hooks are strictly opt-in behind env switches (default OFF until real-silicon B70 benchmarks,
+// 0 B spill checks, and 64/64 lossless DFlash-2 parity verify net wins):
+//   STRATA_B70_W3=1               Master opt-in for verified Wave-3 Qwen4 hooks (individual =0 overrides)
+//   STRATA_B70_W3_MOE=1           Single-launch raw-GGUF masked grouped MoE + fused router (xe2_moe3 + xe2_router)
+//   STRATA_B70_W3_GDN=1           1-launch fused Qwen4 GDN step + compact-WY BF16-split XMX prefill (xe2_gdn)
+//   STRATA_B70_W3_IQ_DPAS=1       Fast shared-unpack IQ2/IQ3 raw-GGUF prefill DPAS (xe2_iqx)
+//   STRATA_B70_W3_RMSNORM_Q81=1   1-pass fused residual + RMSNorm + Q8_1 (xe2_norm3)
+//   STRATA_B70_W3_QKV_ROPE_KV=1   1-launch fused Q/K/V RoPE + KV pack (xe2_kvpack)
+//   STRATA_B70_W3_L0_REPLAY=1     Level-Zero recorded command-list replay + 64B Mailbox (xe2_replay)
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace strata::kernels {
+
+bool qwen4_xe2_w3_compiled() noexcept;
+bool qwen4_xe2_w3_supported(void* stream) noexcept;
+
+bool qwen4_xe2_w3_moe_enabled(void* stream) noexcept;
+bool qwen4_xe2_w3_gdn_enabled(void* stream) noexcept;
+bool qwen4_xe2_w3_iq_dpas_enabled(void* stream) noexcept;
+bool qwen4_xe2_w3_rmsnorm_q81_enabled(void* stream) noexcept;
+bool qwen4_xe2_w3_kvpack_enabled(void* stream) noexcept;
+bool qwen4_xe2_w3_l0_replay_enabled(void* stream) noexcept;
+
+/// True if Wave-3 single-launch raw-GGUF grouped MoE handles this (gu_type, d_type) pair on Qwen4 shapes.
+bool qwen4_xe2_w3_moe_pair_supported(int gu_type, int d_type) noexcept;
+
+struct Qwen4W3MoeLayerDesc {
+    int gu_type = -1;
+    int d_type = -1;
+    size_t up_off = 0;
+    size_t down_off = 0;
+};
+
+/// Pre-allocate all Wave-3 MoE device tables, expert pointer tables, and workspace OUTSIDE graph capture.
+/// Safe to call repeatedly; returns true when ready for zero-allocation replay inside graph capture.
+bool qwen4_xe2_w3_prewarm_moe(int n_layers, int n_expert, int top_k, int n_embd, int n_ff, int max_t,
+                              const Qwen4W3MoeLayerDesc* layers, const int32_t* h_res,
+                              const uint8_t* cache_base, const uint64_t* slot_off, int64_t blob_stride,
+                              void* stream) noexcept;
+
+/// Re-upload expert device pointers if any resident slot moved (e.g. after refresh_ar() returns to 100% resident).
+/// Zero-cost no-op when h_res is unchanged; safe without graph re-capture because dexperts pointers stay fixed.
+void qwen4_xe2_w3_refresh_moe_slots(const int32_t* h_res, const uint8_t* cache_base,
+                                    const uint64_t* slot_off, int64_t blob_stride, void* stream) noexcept;
+
+/// True if Wave-3 MoE is prewarmed and ready for this layer/shape (O(1) query for skipping redundant router/plan).
+bool qwen4_xe2_w3_layer_ready(int layer, int gu_type, int d_type, int n_tok, int n_embd, int n_ff,
+                              int n_expert, int top_k, void* stream) noexcept;
+
+/// Release prewarmed Wave-3 MoE buffers (call before queue teardown).
+void qwen4_xe2_w3_release() noexcept;
+
+/// Execute a full all-resident Qwen4 MoE layer in Wave-3 fused launches:
+///   quantize2 -> router<Given> -> moe3<FmtRaw, FmtDownRaw> -> [optional shared_join_event barrier] -> add_shared
+/// Writes `[n][n_embd]` FP32 directly into `out_bo` (= routed_weighted_sum + shared [+ optional sh_gate]).
+/// Returns false cleanly if any precondition is not met (caller falls through to existing SYCL path).
+bool qwen4_xe2_w3_try_moe_layer(int layer, int gu_type, int d_type, int n_tok, int n_embd, int n_ff,
+                                int n_expert, int top_k, const float* router_logits, const float* xm,
+                                const float* shared_out, const float* shared_gate, float* out_bo,
+                                void* stream, void* shared_join_event = nullptr) noexcept;
+
+/// Fast Wave-3 shared-unpack raw-GGUF IQ2/IQ3 matrix product (`y[M][N] = W_raw * x[M][K]`).
+/// Supports IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ2_XXS (16) with M >= 64, K % 256 == 0.
+bool qwen4_xe2_w3_try_iq_gemm(int quant_type, const uint8_t* w_raw, const float* x_f32, float* y_f32,
+                              int M, int N, int K, void* stream) noexcept;
+
+/// Same as above taking FP16 activations (`x_f16[M][K]`) directly from prefill `Gemm::native()`.
+bool qwen4_xe2_w3_try_iq_gemm_f16(int quant_type, const uint8_t* w_raw, const uint16_t* x_f16, float* y_f32,
+                                  int M, int N, int K, void* stream) noexcept;
+
+/// 1-pass fused residual add + RMSNorm + GGUF Q8_1 (36 B/32) quantization.
+/// Updates `x` in place (`x += add0` when `add0 != nullptr`), optionally writes FP32 normalized rows to `v_out`,
+/// and writes 36-byte Q8_1 blocks to `q8_1_out`.
+bool qwen4_xe2_w3_try_rmsnorm_q8_1(float* x_inout, const float* add0, const float* weight,
+                                   float* v_out, void* q8_1_out, int M, int K, float eps,
+                                   void* stream) noexcept;
+
+/// Check whether Level-Zero recorded command-list replay (`xe2::Replay`) is usable on this queue.
+bool qwen4_xe2_w3_replay_supported(void* stream, bool may_change, std::string* why = nullptr) noexcept;
+
+}  // namespace strata::kernels

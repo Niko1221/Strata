@@ -43,6 +43,7 @@
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/core/short_cache.hpp"
 #include "strata/core/uma.hpp"
 #include "strata/core/conversation_snapshot.hpp"
@@ -16272,6 +16273,7 @@ int main(int argc, char **argv) try {
     // Level Zero runtime (#5159 / #5161).
     for (auto &s : slot_mtp) if (s) s->release();
     mtp.release();
+    strata::kernels::qwen4_xe2_w3_release();
     strata::core::qsa_release_elastic_pools();   // #11285: free VMM KV pools before dpct::dev_mgr tears down Level Zero
     return 0;
 }

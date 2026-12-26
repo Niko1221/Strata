@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: MIT
+// qwen4_xe2_w3_stub.cpp - No-op stubs for non-Xe2 / STRATA_I8_NO_ESIMD SYCL builds.
+#include "strata/kernels/qwen4_xe2_w3.hpp"
+
+namespace strata::kernels {
+
+bool qwen4_xe2_w3_compiled() noexcept { return false; }
+bool qwen4_xe2_w3_supported(void*) noexcept { return false; }
+
+bool qwen4_xe2_w3_moe_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w3_gdn_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w3_iq_dpas_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w3_rmsnorm_q81_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w3_kvpack_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w3_l0_replay_enabled(void*) noexcept { return false; }
+
+bool qwen4_xe2_w3_moe_pair_supported(int, int) noexcept { return false; }
+
+bool qwen4_xe2_w3_prewarm_moe(int, int, int, int, int, int, const Qwen4W3MoeLayerDesc*,
+                              const int32_t*, const uint8_t*, const uint64_t*, int64_t,
+                              void*) noexcept {
+    return false;
+}
+
+void qwen4_xe2_w3_refresh_moe_slots(const int32_t*, const uint8_t*, const uint64_t*, int64_t, void*) noexcept {}
+
+bool qwen4_xe2_w3_layer_ready(int, int, int, int, int, int, int, int, void*) noexcept { return false; }
+
+void qwen4_xe2_w3_release() noexcept {}
+
+bool qwen4_xe2_w3_try_moe_layer(int, int, int, int, int, int, int, int, const float*,
+                                const float*, const float*, const float*, float*, void*, void*) noexcept {
+    return false;
+}
+
+bool qwen4_xe2_w3_try_iq_gemm(int, const uint8_t*, const float*, float*, int, int, int, void*) noexcept {
+    return false;
+}
+
+bool qwen4_xe2_w3_try_iq_gemm_f16(int, const uint8_t*, const uint16_t*, float*, int, int, int, void*) noexcept {
+    return false;
+}
+
+bool qwen4_xe2_w3_try_rmsnorm_q8_1(float*, const float*, const float*, float*, void*, int, int, float,
+                                   void*) noexcept {
+    return false;
+}
+
+bool qwen4_xe2_w3_replay_supported(void*, bool, std::string* why) noexcept {
+    if (why) *why = "Wave-3 Xe2 kernels not compiled in this build";
+    return false;
+}
+
+}  // namespace strata::kernels

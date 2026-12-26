@@ -53,6 +53,7 @@
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/kernels/vhead_bitplane_sycl.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -698,6 +699,7 @@ Verifier::~Verifier() {
         if (arena_b_) sycl::free(arena_b_, dpct::get_in_order_queue());
         if (h_commitb_) sycl::free(h_commitb_, dpct::get_in_order_queue());
         if (qcnt_) sycl::free(qcnt_, dpct::get_in_order_queue());
+        strata::kernels::qwen4_xe2_w3_release();
         // (a verifier whose init stopped before it made its own queues still holds the process's default queue in all three (cs_, sh_cs_, copy_): that one is never ours to destroy -
         // destroying it took the next verifier's wait down with a SIGSEGV in urQueueFinish when a start was refused for lack of VRAM)
         if (cs_ && cs_ != ext_stream_ && cs_ != &dpct::get_in_order_queue()) dpct::get_current_device().destroy_queue(
@@ -1377,6 +1379,25 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     // Resident Qwen4 serving first reserves any packed decode copies from
     // the canonical GGUF blocks. Repacking the remaining tensors follows.
     if (!qwen4_bmg::resident()) strata::kernels::b60_build_dense_q8_caches();
+    if (all_resident_ && !ep_on() && strata::kernels::cpu::expert_layout().native &&
+        strata::kernels::qwen4_xe2_w3_moe_enabled(cs_)) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        if ((int64_t) lay.fmt.size() >= g.n_layers) {
+            std::vector<strata::kernels::Qwen4W3MoeLayerDesc> w3_descs((size_t) g.n_layers);
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                w3_descs[(size_t) l] = {lay.fmt[(size_t) l].gu_type, lay.fmt[(size_t) l].d_type,
+                                        (size_t) lay.fmt[(size_t) l].up_off, (size_t) lay.fmt[(size_t) l].down_off};
+            }
+            strata::kernels::qwen4_xe2_w3_prewarm_moe((int) g.n_layers, (int) g.n_expert, (int) g.top_k,
+                                                      (int) g.n_embd, (int) g.n_ff, max_t, w3_descs.data(),
+                                                      hits.h_res, hits.cache_base, hits.slot_off, hits.blob, cs_);
+        }
+    }
+    if (strata::kernels::qwen4_xe2_w3_l0_replay_enabled(cs_)) {
+        std::string w3_why;
+        const bool ok_fixed = strata::kernels::qwen4_xe2_w3_replay_supported(cs_, false, &w3_why);
+        std::fprintf(stderr, "strata xe2-w3: L0 replay probe fixed=%d (%s)\n", ok_fixed ? 1 : 0, w3_why.c_str());
+    }
     if (last_stage() && head_ != nullptr && head_->loaded() &&
         strata::kqp_b70::subfeature(cs_->get_device(), "STRATA_B70_VHEAD") &&
         (head_->type() == 8 ||
@@ -2211,8 +2232,17 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
+        const bool w3_moe_on = [&]() {
+            if (!ar_on() || ep_on() || batch_rec_ || remote_opt_) return false;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
+            const auto& f = lay.fmt[(size_t) l];
+            if (f.had_gu || f.had_d) return false;
+            return qwen4_xe2_w3_layer_ready((int) l, f.gu_type, f.d_type, n, (int) N, (int) g.n_ff, (int) NE, (int) K, cs);
+        }();
+        const bool w3_skip_old_plan = w3_moe_on && !expert_usage_counts_d_ && g_route_prior() <= 0.0f;
         const bool fuse_route = qwen4_bmg::moe();
-        const bool route_planned = fuse_route && (n == 1 || (dec_batch && n <= 8)) && NE == 256 && K == 8 &&
+        const bool route_planned = !w3_skip_old_plan && fuse_route && (n == 1 || (dec_batch && n <= 8)) && NE == 256 && K == 8 &&
             ar_on() && !ep_on() && w_router && m_plan_err_ && native_router_enabled() &&
             qwen4_bmg::verify(cs->get_device()) && !resident_plan_has_aux(hits_.d_res + l * NE) &&
             !std::getenv("STRATA_RESIDENT_PLAN_COMPACT");
@@ -2220,7 +2250,22 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             return {hits_.d_res + l * NE, hits_.cache_base, slot_off_d_, (long long)hits_.blob,
                     plan_ + size_t(grp) * (plan_i32_ + 16), (long long)max_t_ * K, m_plan_err_};
         };
-        if (route_planned && n == 1) {
+        if (w3_skip_old_plan && w_router != nullptr) {
+            try {
+                if (n == 1) {
+                    project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
+                                          logits_ + tb * NE, N, NE, cs);
+                } else {
+                    if (w_sgi != nullptr)
+                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                 logits_ + tb * NE, NE, N, NE, n,
+                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (!sg_ready)
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                                  NE, n, cs);
+                }
+            } catch (const std::exception& e) { err = "verify router w3: " + std::string(e.what()); return false; }
+        } else if (route_planned && n == 1) {
             project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
                                   logits_ + tb * NE, N, NE, cs);
             native_router_plan_one(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, resident_route_plan(), cs);
@@ -2272,7 +2317,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                              (long long) hits_.blob, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16),
                              (long long) max_t_ * K, cs, m_plan_err_);
         } else if (ar_on()) {
-            if (!route_planned) resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+            if (!route_planned && !w3_skip_old_plan) resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
         } else {
@@ -2341,7 +2386,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             try {
                 merged_down[grp] = {};
                 const auto& layout = strata::kernels::cpu::expert_layout();
-                if (merge_down_env && ar_on() && !ep_on() && G == 1 && !batch_rec_ && !remote_opt_ && !sh_fork && !sg_ready &&
+                if (!w3_moe_on && merge_down_env && ar_on() && !ep_on() && G == 1 && !batch_rec_ && !remote_opt_ && !sh_fork && !sg_ready &&
                     !b60_layout_requested() && !env_on("STRATA_SYCL_EXPERT_STAGE") && qdedup && layout.native &&
                     N == 2048 && K == 8 && g.n_ff == 512 && dec_batch && native_moe_combine_enabled() &&
                     shared_expert_native_bf16_enabled() && nsw.gate_type == 8 && nsw.up_type == 8 && nsw.down_type == 8) {
@@ -2385,7 +2430,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #endif
                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
                 quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
-            } else if (!qdedup && !q8_ffn) {
+            } else if (!qdedup && !q8_ffn && !w3_skip_old_plan) {
                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             }
         } else
@@ -2496,9 +2541,24 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs);
             }
         };
+        bool w3_moe_done = false;
+        const bool wait_sh_join = sh_stream_on() && !merge_down_env && !prof_on_ && !g_stepped &&
+                                  sh_cs_ != &dpct::get_in_order_queue() && ev_fork_ != nullptr &&
+                                  ev_join_ != nullptr;
         if (ar_on()) {
             stamp(l, 19, grp);
-            if (merged_down[grp].codes) {
+            if (!ep_on() && !batch_rec_ && !remote_opt_ && !merged_down[grp].codes && lay.native &&
+                (size_t) l < lay.fmt.size() && !lay.fmt[(size_t) l].had_gu && !lay.fmt[(size_t) l].had_d) {
+                const auto& f = lay.fmt[(size_t) l];
+                w3_moe_done = qwen4_xe2_w3_try_moe_layer(
+                    (int) l, f.gu_type, f.d_type, n, (int) N, (int) g.n_ff, (int) NE, (int) K,
+                    logits_ + tb * NE, mixed_ + tb * N, shared_ + tb * N,
+                    sg_gated_[grp] ? (sh_g_ + tb) : nullptr, bo_ + tb * N, cs,
+                    wait_sh_join ? (void*) ev_join_ : nullptr);
+            }
+            if (w3_moe_done) {
+                // Wave-3 single-launch router + grouped MoE + shared add already wrote bo_ + tb * N.
+            } else if (merged_down[grp].codes) {
                 const auto& f = lay.fmt[size_t(l)];
                 const auto shape = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                 const bool scatter = qwen4_bmg::iq4();
@@ -2568,12 +2628,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
-        if (sh_stream_on() && !merge_down_env && !prof_on_ && !g_stepped &&
-            sh_cs_ != &dpct::get_in_order_queue() && ev_fork_ != nullptr &&
-            ev_join_ != nullptr) {
+        if (!w3_moe_done && wait_sh_join) {
             cs->ext_oneapi_submit_barrier({*ev_join_});
         }
-        if (!merged_down[grp].codes) {
+        if (!w3_moe_done && !merged_down[grp].codes) {
             if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
                 try {
                     native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
@@ -2825,6 +2883,9 @@ void Verifier::refresh_ar() {
         std::fprintf(stderr, "strata verify: layers [%lld, %lld) %s\n", (long long) lb_, (long long) (le_ < 0 ? g_->n_layers : le_),
                      off ? "have experts out of VRAM (a prompt loan, a shrink or a swap): the doorbell graph runs the windows"
                          : "are 100% VRAM resident again: the zero-doorbell graph");
+        if (!off && !ep_on() && cs_ != nullptr && strata::kernels::qwen4_xe2_w3_moe_enabled(cs_)) {
+            strata::kernels::qwen4_xe2_w3_refresh_moe_slots(h_res_, hits_.cache_base, hits_.slot_off, hits_.blob, cs_);
+        }
     }
 }
 
