@@ -122,6 +122,35 @@ In Peer-Direct the primary card runs every dense layer, holds the KV cache, take
 
 ---
 
+### 4. SSD conversation cache for NCX packs
+
+With prefix reuse and the RAM conversation cache enabled, `ncx serve` can save evicted or
+oversized conversations to SSD. Use a dedicated, private directory for each model family.
+Snapshots contain prompt token IDs and model state. Startup cleanup can remove inactive
+cache directories for other fingerprints under the same root.
+
+```sh
+ncx serve --model "$MODEL" --conversation-cache-mib 4096 \
+  --conversation-spill-dir "$HOME/.cache/strata/ncx" --conversation-spill-mib 8192 \
+  --conversation-spill-persist --conversation-spill-idle-s 20
+```
+
+- Without an explicit directory, packs at `<data>/packs/<tag>/<file>` use
+  `<data>/conversation-spill`. For other layouts, set `--conversation-spill-dir`.
+- Omit the size for automatic sizing (25% of available space, up to 32 GiB).
+  `--session-min-free-mib` reserves 4096 MiB by default. A budget below 64 MiB
+  disables the tier. Set `--conversation-spill-mib 0` to disable it explicitly.
+- By default the cache is temporary. With `--conversation-spill-persist`, NCX saves
+  eligible conversations on idle and orderly shutdown. An idle interval of zero
+  disables idle writes. If another process owns the persistent folder, NCX uses a
+  temporary folder. `--conversation-spill-peer` reads a compatible peer root.
+- NCX validates the model, configuration and snapshot layout before reuse. A KV format
+  change requires a new cache. The engine can skip snapshots whose estimated SSD
+  round trip costs more than repeating prefill.
+
+On a CUDA host, run `python3 engine/tests/cuda/ncx_spill_smoke.py /path/to/ncx "$MODEL"`
+from the repository root to check eviction, prefix reuse, and restart.
+
 ## Verification & Quality Gates
 
 - **Unit tests (`nc_unit_test`)**: **33/33 suites PASS** across MXFP4, GDP Householder-3 + exact FP32 WY chunked prefill (`cos=1.0000000`), tiled `cp.async` + BF16 `mma.sync` MQA prefill (`cos=1.0000000`), DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, BF16/F16 prefill parity, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), `T<=6` fused Q8_1 epilogues (7 kernels, `0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), AVX2 `f32->bf16` Peer staging (`bad=0`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.81x` on RTX 3090), DSA Indexer WMMA TC (`2.95x`), Dense BF16 prefill cache, DSA KV quant parity, MTP speculative sampling, Tekken v15 normalization, HTTP UTF-8 JSON sanitization, and `mmproj` guard.
