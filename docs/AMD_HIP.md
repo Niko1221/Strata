@@ -418,7 +418,7 @@ Windows or other ROCm versions.
 
 | Case | Workaround in the server JSON `env` |
 | --- | --- |
-| Paged host allocations (two R9700, ROCm 7.2, #750) | `"HSA_USERPTR_FOR_PAGED_MEM": "0"` |
+| Paged host allocations (two R9700, ROCm 7.2 / 10.2+, #750, #5949) | `"HSA_USERPTR_FOR_PAGED_MEM": "0", "HSA_SVM_FOR_PAGED_MEM": "0"` |
 | `--mmap-experts` (RX 6800, ROCm 7.2.4, 31 GiB RAM, #920) | `"GPU_PINNED_MIN_XFER_SIZE": "1048576"` |
 
 Merge the field into the existing config (this is not a complete run config), change one setting at a time, restart the
@@ -432,11 +432,13 @@ followed by segfaults and, in the reported case, a kernel oops and a frozen mach
 `GPU_PINNED_MIN_XFER_SIZE` by default on discrete gfx103x under Linux (pageable copies go through the runtime's staging buffers
 instead of becoming userptr mappings), which keeps most fresh copies off the SVM DMA-map path; the registered expert arena
 itself is still a userptr by design. If the flood still appears, boot with `iommu=pt` (IOMMU Passthrough): it was clean for a
-full day of the same load on the reported RX 6650 XT (62 GiB RAM, Ubuntu 24.04, kernel 7.0.0-44). `HSA_USERPTR_FOR_PAGED_MEM=0`
-is the in-process fallback; it cost about 8-11% decode throughput on that machine (44.7 against 48.7-50.1 tok/s) with
-`iommu=pt` already on, so it is not the default. One RX 6650 XT is one machine; gfx1032 has no other report yet. If you see
-the `failed -12` flood, send the kernel log excerpt, `dmesg | grep -i iommu`, and whether `iommu=pt` or
-`HSA_USERPTR_FOR_PAGED_MEM=0` cleared it.
+full day of the same load on the reported RX 6650 XT (62 GiB RAM, Ubuntu 24.04, kernel 7.0.0-44). Setting both
+`HSA_USERPTR_FOR_PAGED_MEM=0` and `HSA_SVM_FOR_PAGED_MEM=0` (always pair both on ROCm 10.2+: setting
+`HSA_USERPTR_FOR_PAGED_MEM=0` alone routes paged allocations through SVM and caused stale H2D copies in 24 of 48 runs,
+#5949 / rocm-systems#16457) is the in-process fallback; it cost about 8-11% decode throughput on that machine
+(44.7 against 48.7-50.1 tok/s) with `iommu=pt` already on, so it is not the default. One RX 6650 XT is one machine;
+gfx1032 has no other report yet. If you see the `failed -12` flood, send the kernel log excerpt, `dmesg | grep -i iommu`,
+and whether `iommu=pt` or `HSA_USERPTR_FOR_PAGED_MEM=0` + `HSA_SVM_FOR_PAGED_MEM=0` cleared it.
 
 ## RDNA4 (gfx1201)
 

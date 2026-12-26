@@ -57,15 +57,28 @@ cd "$SRC" || exit 1
 . "$SRC/tools/packaging/shape_build.sh"; shape_setup "$SRC"
 . "$SRC/tools/packaging/symbols_build.sh"
 if [ -z "${VISION_ONLY:-}" ]; then
+  # X3: enable Strix Halo Qwen4 paths (STRATA_HALO_Q4_BUILD=ON) on Linux q4_lite halo/gfx1151 packages so Linux matches Windows.
+  HALO_Q4_CMAKE=""
+  if [ "${SHAPE:-}" = q4_lite ] && { [ "$V" = halo ] || [[ ";$ARCHS;" == *";gfx1151;"* ]]; }; then
+    HALO_Q4_CMAKE="-DSTRATA_HALO_Q4_BUILD=ON"
+    st "halo_q4: enabling -DSTRATA_HALO_Q4_BUILD=ON for $V ($ARCHS)"
+  fi
   # STRATA_CMAKE_EXTRA: more configure arguments for the engine build, e.g. -DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp (a new model shape)
   # shellcheck disable=SC2086
   cmake -G Ninja -S engine -B "$OUT/b" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=OFF \
     "-DCMAKE_HIP_ARCHITECTURES=$ARCHS" "${HIPDEFS[@]}" -DSTRATA_PORTABLE=ON \
-    "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,'\$ORIGIN' -Wl,--enable-new-dtags -Wl,--build-id=sha1" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake > "$OUT/cfg.log" 2>&1
+    "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,'\$ORIGIN' -Wl,--enable-new-dtags -Wl,--build-id=sha1" $HALO_Q4_CMAKE ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake > "$OUT/cfg.log" 2>&1
   chk $? "engine configured"
   nice -n 10 cmake --build "$OUT/b" --target strata -j "$JOBS" > "$OUT/build.log" 2>&1
   chk $? "engine built"
   [ -x "$OUT/b/strata" ] || { st "ABORT no strata"; exit 1; }
+  # X6 (#10250): automated HIP VGPR-spill gate (fails packaging on new/grown VGPR spills; STRATA_HIP_SPILL_GATE=0 disables).
+  if [ "${STRATA_HIP_SPILL_GATE:-1}" != 0 ]; then
+    python3 "$SRC/tools/check_hip_spills.py" "$OUT/b/strata" --rocm "$HP" >> "$OUT/spills.log" 2>&1
+    src_sp=$?
+    st "hip spill gate rc=$src_sp: $(tail -n 1 "$OUT/spills.log")"
+    [ "$src_sp" = 0 ] || [ "$src_sp" = 77 ] || { st "ABORT hip VGPR spill violation"; tail -n 25 "$OUT/spills.log" >> "$S"; exit 1; }
+  fi
 fi
 # SHAPE=q4_lite: the package carries `strata` ALONE (built above at -DSTRATA_GEOMETRY=q4_lite): one engine on AMD too (owner 2026-12-16, release 0.2.34), every Qwen4 .strata tier runs on it and
 # package_engine.py refuses strata-q4-lite in any package (Q4LITE_PACKAGE_BACKENDS is empty).  Until 0.2.33 this script also built the standalone host (its own CMake project, Q4LITE_HIP=ON) as `strata-q4-lite`.

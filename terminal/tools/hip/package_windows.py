@@ -102,6 +102,14 @@ def main() -> int:
 
     for p in PROGRAMS:
         shutil.copy2(a.build / p, stage / p)
+    # X6 (#10250): automated HIP VGPR-spill gate during Windows packaging (STRATA_HIP_SPILL_GATE=0 disables).
+    if os.environ.get("STRATA_HIP_SPILL_GATE", "1") != "0":
+        spill_script = ROOT.parent / "tools" / "check_hip_spills.py"
+        if spill_script.is_file():
+            sr = subprocess.run([sys.executable, str(spill_script), str(stage / "strata.exe"), "--rocm", str(a.rocm)],
+                                check=False)
+            if sr.returncode not in (0, 77):
+                sys.exit(f"HIP VGPR-spill gate failed on {stage / 'strata.exe'} (rc={sr.returncode})")
     extras: list[tuple[Path, str]] = [(src, src.name) for src in (a.vision_cpu, a.vision_hip) if src is not None]
     split2 = a.split_2
     if split2 is None:
