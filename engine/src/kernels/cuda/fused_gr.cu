@@ -5558,6 +5558,199 @@ gr_up_q8_soa128_fp32_kernel(GrMulti m, const float* __restrict__ part, const flo
     }
 }
 
+static bool hc_tc_sm75_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HC_TC_SM75");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+#if !defined(__HIPCC__)
+// Turing (sm_75) INT8 Tensor Core hc_up kernel over existing SoA128 (kind=3) weights (zero repack!).
+// Dispatched opt-in (STRATA_HC_TC_SM75=1) for T=4..8: uses mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32
+// across all 8 rows/warp and all 8 tokens simultaneously (quantizing SiLU(lo) to per-32 Q8 in shared memory).
+template <int T>
+__global__ void __launch_bounds__(UP_SOA_THREADS, 1)
+gr_up_q8_soa128_tc_sm75_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    if constexpr (T >= 4 && T <= 8 && N == 2048 && HC == 4 && LR == 256) {
+    constexpr int NB_UP = LR / 32;  // 8
+    __shared__ __align__(16) uint32_t s_wq[UP_SOA_WARPS][8][NB_UP][8];   // 32,768 B
+    __shared__ __align__(16) int8_t lo_q[8][LR];                          //  2,048 B
+    __shared__ float lo_d[8][NB_UP];                                      //    256 B
+    __shared__ float rsS[T][HC];                                          //    128 B
+    __shared__ float g[T][HC][UP_SOA_COLS];                               //  4,096 B
+
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * UP_SOA_COLS;
+    const int bl = lane >> 3, sub = lane & 7;
+    const int gid = lane >> 2, tig = lane & 3;
+
+    // Issue coalesced SoA128 weight loads up front to overlap with rsS + lo quantization.
+    const uint4* q_base = reinterpret_cast<const uint4*>(m.a[0].q8_up) + (((size_t) blockIdx.x * UP_SOA_WARPS + warp) * 4) * 32;
+    const uint16_t* d_base = reinterpret_cast<const uint16_t*>(m.a[0].q8_up + (size_t) HC * N * LR) +
+                             ((size_t) blockIdx.x * UP_SOA_WARPS + warp) * 64;
+    const uint4 pair0 = hc_soa_ld_u4_cs(q_base + lane);
+    const uint4 pair1 = hc_soa_ld_u4_cs(q_base + 32 + lane);
+    const uint4 pair2 = hc_soa_ld_u4_cs(q_base + 64 + lane);
+    const uint4 pair3 = hc_soa_ld_u4_cs(q_base + 96 + lane);
+    const float my_d0 = q8_half(hc_soa_ld_u16_cs(d_base + lane));
+    const float my_d1 = q8_half(hc_soa_ld_u16_cs(d_base + 32 + lane));
+
+    if (t < T * HC) {
+        const int k = t / HC, c = t - k * HC;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
+        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        rsS[k][c] = r;
+        if (blockIdx.x == 0) m.a[k].rs[c] = r;
+    }
+    // Stage this warp's 8 rows x 8 blocks into shared memory (each uint32 holds 4 contiguous int8 codes).
+    s_wq[warp][0][bl][sub]     = pair0.x;
+    s_wq[warp][0][4 + bl][sub] = pair0.y;
+    s_wq[warp][1][bl][sub]     = pair0.z;
+    s_wq[warp][1][4 + bl][sub] = pair0.w;
+    s_wq[warp][2][bl][sub]     = pair1.x;
+    s_wq[warp][2][4 + bl][sub] = pair1.y;
+    s_wq[warp][3][bl][sub]     = pair1.z;
+    s_wq[warp][3][4 + bl][sub] = pair1.w;
+    s_wq[warp][4][bl][sub]     = pair2.x;
+    s_wq[warp][4][4 + bl][sub] = pair2.y;
+    s_wq[warp][5][bl][sub]     = pair2.z;
+    s_wq[warp][5][4 + bl][sub] = pair2.w;
+    s_wq[warp][6][bl][sub]     = pair3.x;
+    s_wq[warp][6][4 + bl][sub] = pair3.y;
+    s_wq[warp][7][bl][sub]     = pair3.z;
+    s_wq[warp][7][4 + bl][sub] = pair3.w;
+    __syncthreads();
+
+    // Reduce part -> SiLU(sum / HC) -> warp-level per-32 Q8 quantization into lo_q/lo_d.
+    for (int kb = warp; kb < T * NB_UP; kb += UP_SOA_WARPS) {
+        const int k = kb / NB_UP;
+        const int b = kb - k * NB_UP;
+        const int r = b * 32 + lane;
+        float sum = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            float p = 0.0f;
+#pragma unroll
+            for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + r];
+            sum = fmaf(rsS[k][c], p, sum);
+        }
+        const float x = sum / (float) HC;
+        const float xv = x / (1.0f + __expf(-x));
+        float amax = fabsf(xv);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float dx = amax * (1.0f / 127.0f);
+        const bool ok_d = isfinite(dx) && dx > 0.0f;
+        const float inv = ok_d ? (1.0f / dx) : 0.0f;
+        int qv = (ok_d && isfinite(xv)) ? __float2int_rn(xv * inv) : 0;
+        qv = max(-127, min(127, qv));
+        lo_q[k][r] = (int8_t) qv;
+        if (lane == 0) lo_d[k][b] = ok_d ? dx : 0.0f;
+    }
+    if constexpr (T < 8) {
+        for (int i = t; i < (8 - T) * LR; i += UP_SOA_THREADS) {
+            const int k = T + i / LR;
+            const int r = i % LR;
+            lo_q[k][r] = 0;
+            if (r < NB_UP) lo_d[k][r] = 0.0f;
+        }
+    }
+    if (blockIdx.x == 0 && t < T * HC) {
+        const int k = t / HC, ir = t - k * HC;
+        if (m.a[k].w_inject != nullptr || m.a[k].q8_inject != nullptr) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                float p = 0.0f;
+#pragma unroll
+                for (int j = 0; j < Q8_CPS; ++j) p += part[((size_t) k * Q8_NKC + c * Q8_CPS + j) * PR + LR + ir];
+                sum = fmaf(rsS[k][c], p, sum);
+            }
+            m.a[k].inject_out[ir] = sum;
+        }
+    }
+    __syncthreads();
+
+    // Compute 8 output rows x 8 tokens using sm_75 INT8 Tensor Core mma.sync.aligned.m8n8k16.
+    const int d_lane_base = (gid & 3) * 8;
+    const int t0 = 2 * tig;
+    const int t1 = t0 + 1;
+    float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+    for (int b = 0; b < NB_UP; ++b) {
+        const uint32_t a0 = s_wq[warp][gid][b][tig];
+        const uint32_t a1 = s_wq[warp][gid][b][4 + tig];
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&lo_q[gid][b * 32 + 4 * tig]);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&lo_q[gid][b * 32 + 16 + 4 * tig]);
+        int c0 = 0, c1 = 0;
+        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                     : "+r"(c0), "+r"(c1) : "r"(a0), "r"(b0));
+        asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                     : "+r"(c0), "+r"(c1) : "r"(a1), "r"(b1));
+        const float wd0 = __shfl_sync(0xffffffffu, my_d0, d_lane_base + b);
+        const float wd1 = __shfl_sync(0xffffffffu, my_d1, d_lane_base + b);
+        const float wd = (gid < 4) ? wd0 : wd1;
+        acc0 = fmaf((float) c0, wd * lo_d[t0][b], acc0);
+        acc1 = fmaf((float) c1, wd * lo_d[t1][b], acc1);
+    }
+
+    const int r = warp + gid * UP_SOA_WARPS;
+    const int c = r / UP_SOA_COLS;
+    const int dd = r - c * UP_SOA_COLS;
+    const int idx = c * N + d0 + dd;
+    auto write_tok = [&](int tk, float val) {
+        if (tk >= T) return;
+        const FusedGrArgs& a = m.a[tk];
+        float rv = a.R[idx];
+        if (a.apply) {
+            rv = fmaf(a.bo_prev[d0 + dd], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
+            a.R_out[idx] = rv;
+        }
+        g[tk][c][dd] = (rv * a.w_norm[idx] * rsS[tk][c]) * sigmoidf_(val);
+    };
+    write_tok(t0, acc0);
+    write_tok(t1, acc1);
+
+    __syncthreads();
+    const bool want_q8 = (m.a[0].q8_mixed != nullptr);
+    for (int i = t; i < T * UP_SOA_COLS; i += UP_SOA_THREADS) {
+        const int k = i >> 5, col = i & 31;
+        float sum = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) sum += g[k][cc][col];
+        const float mv = sum / (float) HC;
+        m.a[k].mixed[d0 + col] = mv;
+        if (want_q8) g[k][0][col] = mv;
+    }
+    if (want_q8) {
+        __syncthreads();
+        if (warp < T) {
+            const float xi = g[warp][0][lane];
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float d = q8_1_finite(q81_div(amax, 127.0f));
+            const int8_t q = q8_1_quant(xi, d, amax);
+            GrQ81* y = reinterpret_cast<GrQ81*>(m.a[warp].q8_mixed) + d0 / 32;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+    }
+#else
+    (void) m; (void) part; (void) ssg;
+    __trap();
+#endif
+}
+#endif
+
 // K1b Winner: UP_COLS=4 (512 CTAs, 4 warps = 128 threads), MINBLK=4, SoA16_DIRECT (0 weight SMEM),
 // EVICT=1 (__ldcs before pdl_wait), LO_CACHE=0 (direct L2 read of mid_* after pdl_wait),
 // + 8-CTA DSM cluster Q8_1 epilogue (or 4-warp fallback). 0-ULP bitwise identical to gr_up_q8_tc_kernel.
@@ -6043,6 +6236,12 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
             gr_down_q8_soa128_kernel<T><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            if constexpr (T >= 4 && T <= 8 && N == 2048 && HC == 4 && LR == 256) {
+                if (hc_tc_sm75_enabled()) {
+                    gr_up_q8_soa128_tc_sm75_kernel<T><<<UP_SOA_BLOCKS, UP_SOA_THREADS, 0, st>>>(m, part, ssg);
+                    return;
+                }
+            }
             gr_up_q8_soa128_fp32_kernel<T><<<UP_SOA_BLOCKS, UP_SOA_THREADS, 0, st>>>(m, part, ssg);
             return;
         }

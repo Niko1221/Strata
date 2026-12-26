@@ -22262,6 +22262,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_TC_SM75",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5563,
+     "backend": "cuda-hip",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-26",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in sm_75 INT8 Tensor Core m8n8k16 hc_up kernel over SoA128 kind=3 weights (T=4..8, per-32 INT8 SiLU(lo)).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_UPMIX",
    "backends": [
     "cuda-hip",
