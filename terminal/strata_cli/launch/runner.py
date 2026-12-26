@@ -731,6 +731,8 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     engine refuses to start when the slots' sessions do not fit (#5239: 3 slots planned at 128K on a 24 GB card, 5.56 GiB each, the start
     failed after the download): there setup's own rule for that model and context decides (own_path_parallel_recommend; 0 = one at a time),
     never more than the table's number."""
+    if s.family == "nemochonk":
+        return 1  # batching is opt-in
     table = S.fit_parallel(vram_gb)
     if s.family == "qwen4-35b-a3b":
         if str(backend or "").lower() == "sycl":
@@ -1759,7 +1761,7 @@ class Runner:
         return self.s.family == ling32_family.FAMILY
 
     def is_nemochonk(self) -> bool:
-        """The chosen model is Mistral 5 NemoChonk-Nano-95B-A7B: native .strata v1.2 / v3.1 packs (Ultra, Compact) on strata-nemochonk, memory tiers A / B / C, the DMTP5 drafter shard (on by default), pictures, 1..8 slots."""
+        """The chosen model is Mistral 5 NemoChonk-Nano-95B-A7B: native .strata v1.2 / v3.1 packs (Ultra, Compact) on strata-nemochonk, memory tiers A / B / C, the DMTP5 drafter shard (on by default), pictures, up to 4 slots on one CUDA card."""
         from strata_control import nemochonk_family
         return self.s.family == nemochonk_family.FAMILY
 
@@ -3386,6 +3388,8 @@ class Runner:
         from strata_control import profiles
         name = self.profile
         parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
+        if self.is_nemochonk():
+            parallel = self.s.parallel
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
         if self.is_qwen4():

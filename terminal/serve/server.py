@@ -1040,7 +1040,7 @@ class StrataEngine:
         self.inkling_engine = inkling or inkling_kind.is_inkling_exe(exe)   # #6984: the config's arch (the model) says it too, not the exe name alone
         self._shape_inkling = inkling   # restart() and the retries below build again from this instance
         self.ling32_engine = ling32_kind.is_ling32_exe(exe)      # Ling-3.2-Air (serve/ling32_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties
-        self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): one request at a time, a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
+        self.nemochonk_engine = nemochonk_kind.is_nemochonk_exe(exe)   # NemoChonk-Nano-95B-A7B (serve/nemochonk_kind.py): a memory tier, no logprobs, no logit bias, no penalties; min_p is taken
         self.muse_engine = muse or muse_kind.is_muse_exe(exe)   # Muse Glimmer 30B (serve/muse_kind.py): the arch or program name says it
         self.dsv41_engine = dsv41_kind.is_dsv41_exe(exe)        # DeepSeek-V4.1-Flash-1214 (serve/dsv41_kind.py): direct GGUF + Engram + DSpark-3 + Vision
         self.dsv41_multi = 0                                     # READY ... multi=N: the engine's concurrent conversations (GEN needs rid=<id>)
@@ -2559,8 +2559,8 @@ class StrataEngine:
         return bool(getattr(self, "muse_engine", False) or (getattr(self, "info", None) or {}).get("arch") == "muse-glimmer")
 
     def _supports_byield(self) -> bool:
-        """#10851: strata-glimmer does not implement BYIELD and replies ERR unknown command."""
-        return not self._is_glimmer_engine()
+        """Glimmer and ncx accept BSTOP but have no BYIELD command."""
+        return not self._is_glimmer_engine() and not getattr(self, "nemochonk_engine", False)
 
     _side_note_said = False      # the "--parallel 2 keeps it" line is printed once per server run
 
@@ -2610,7 +2610,8 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        has_muse_images = bool(getattr(self, "muse_engine", False) and (sampling or {}).get("strata_hy4_images"))
+        ncx = getattr(self, "nemochonk_engine", False)
+        exclusive_images = bool((ncx or getattr(self, "muse_engine", False)) and (sampling or {}).get("strata_hy4_images"))
         keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
@@ -2676,8 +2677,8 @@ class StrataEngine:
                     lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
-                if has_muse_images:
-                    # Glimmer rejects image-bearing BGEN: block _may_go_solo() while draining active slots
+                if exclusive_images:
+                    # Glimmer and ncx reject image-bearing BGEN: block _may_go_solo() while draining active slots
                     # and holding ctl (preventing new BGEN admissions), then run an exclusive solo GEN.
                     if not image_drain_held:
                         with self.slot_cv:
@@ -2698,6 +2699,8 @@ class StrataEngine:
                             self.slot_cv.wait(timeout=wait_t)
                         yield None
                     solo = True
+                elif ncx:
+                    solo = False  # start in a slot so a later request can join without replaying this one
                 elif getattr(self, "inkling_engine", False) and self.batch > 1:
                     solo = alone and left > 1 and not embeddings and self._inkling_route(prompt) == 0
                 else:
@@ -2755,15 +2758,15 @@ class StrataEngine:
                         if clamped > 0 and (self.progress is None or clamped > self.progress[0]):
                             self.progress = (clamped, ptotal)
 
-                    for x in self._control(cancel, arrived, stop_when=None if has_muse_images else others,
-                                           on_quiet=None if has_muse_images else give_way,
+                    for x in self._control(cancel, arrived, stop_when=None if exclusive_images else others,
+                                           on_quiet=None if exclusive_images else give_way,
                                            want_lp=want_lp, lines_q=lines_q, on_progress=solo_progress):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
-                            if not has_muse_images:
+                            if not exclusive_images:
                                 give_way()
                             yield None
                     phase = "none"                          # its DONE is read
@@ -2773,7 +2776,7 @@ class StrataEngine:
                         yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
-                    if has_muse_images:
+                    if exclusive_images:
                         return
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
@@ -2896,7 +2899,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if COALESCE_PREFILL > 1 and not embeddings and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
+                    if COALESCE_PREFILL > 1 and not embeddings and not ncx and not getattr(self, "muse_engine", False) and not getattr(cancel, "_strata_co", False):
                         self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None

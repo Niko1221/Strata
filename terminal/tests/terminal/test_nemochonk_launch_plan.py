@@ -57,10 +57,23 @@ class Which(unittest.TestCase):
             cat.strata.setup_module.return_value = mock.Mock(FAMILIES={"qwen": {}}, NEMOCHONK_FAMILIES={"nemochonk": {"title": "Mistral 5 Nano NemoChonk"}}, HY4_FAMILIES={}, INKLING_FAMILIES={}, LING32_FAMILIES={}, QWEN4_FAMILIES={})
             self.assertEqual(runner_for("nemochonk").model_title(), "Mistral 5 Nano NemoChonk")
 
-    def test_maximum_parallel_is_one_request(self):
-        self.assertEqual(S.max_parallel("nemochonk"), 1)
-        notes = S.check_parallel(S.LaunchSettings(family="nemochonk", parallel=4), vram_gb=24, ram_gb=64)
-        self.assertTrue(any("one request at a time" in n.text for n in notes))
+    def test_parallel_is_opt_in_for_ncx_on_one_cuda_card(self):
+        settings = S.LaunchSettings(family="nemochonk", parallel=4)
+        self.assertEqual(R.fit_parallel_for(None, settings, 48, "cuda"), 1)
+        self.assertEqual(S.max_parallel("nemochonk", "nvidia"), 4)
+        for vendor in ("amd", "apple", "intel"):
+            self.assertEqual(S.max_parallel("nemochonk", vendor), 1)
+        notes = S.check_parallel(settings, vram_gb=24, ram_gb=64, vendor="nvidia")
+        self.assertTrue(any("turn off drafting" in n.text for n in notes))
+
+    def test_each_slot_needs_state_and_context_space(self):
+        from strata_control import nemochonk_fit as fit
+        one = fit.plan("Ultra", [24], 96, ctx=65536, vision=False, dmtp5="off")
+        four = fit.plan("Ultra", [24], 96, ctx=65536, vision=False, slots=4, dmtp5="on")
+        self.assertEqual((four["slots"], four["dmtp5"]), (4, False))
+        self.assertLess(four["experts_vram_gib"], one["experts_vram_gib"])
+        self.assertEqual(fit.plan("Ultra", [24], 96, slots=4, backend="hip")["slots"], 1)
+        self.assertEqual(fit.plan("Ultra", [24, 24], 96, slots=4)["slots"], 1)
 
 
 class ApplyChoices(unittest.TestCase):

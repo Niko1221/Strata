@@ -467,10 +467,26 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
+    overrides = [str(a) for a in mine]
+    args = _pack_keys(args, cfg, overrides)
+    explicit = _flag_value(args, "--parallel") or _flag_value(args, "--batch")
+    slots = int(explicit if explicit is not None else cfg.get("parallel") or 1)
+    if slots not in nemochonk_family.PARALLEL_CHOICES:
+        raise ValueError(f"NemoChonk --parallel must be between 1 and {nemochonk_family.PARALLEL_MAX}")
+    if slots > 1:
+        if (str(cfg.get("backend") or "cuda").lower() != "cuda" or not _is_ncx_model(_flag_value(args, "--model") or "")
+                or len(_gpu_indices(cfg)) != 1 or "--peer-device" in args):
+            raise ValueError("NemoChonk --parallel needs an ncx pack on one NVIDIA GPU")
+        if explicit is None:
+            args.extend(["--parallel", str(slots)])
+        # Reserve memory for the active contexts only. Leave the saved drafter choice intact.
+        args = _drop(_drop(args, "--dmtp5"), "--spec")
+        if announce:
+            print(f"[strata] NemoChonk runs up to {slots} text requests together. Drafting and conversation parking are off.", flush=True)
+    out = memory_args(args, cfg, overrides, exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
-    if announce:
+    if announce and slots == 1:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:
             print(f"[strata] {note}", flush=True)

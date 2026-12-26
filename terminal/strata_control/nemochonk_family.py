@@ -214,8 +214,8 @@ GDP_STATE_MIB_PER_SLOT = 15.09
 DEFAULT_CONTEXT = 131_072
 MAX_CONTEXT = 1_048_576
 CONTEXTS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
-PARALLEL_CHOICES = (1,)
-PARALLEL_MAX = 1                # the PR engine has no slot flag: one request at a time until the engine batches (then raise this and fit.ENGINE_FLAGS["slots"])
+PARALLEL_CHOICES = (1, 2, 3, 4)  # one CUDA card, ncx text decode only
+PARALLEL_MAX = max(PARALLEL_CHOICES)
 DEFAULT_PARALLEL = 1
 
 # ---- Tekken v15 control tokens, from the model's own tekken.json ----
