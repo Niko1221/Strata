@@ -503,7 +503,24 @@ void test_mtp_top4_prob_64cta() {
     }
     check(std::abs(f_p[0] - f_mp0) < 1e-6f, "fused cond top-1 matches m_prob");
 
-    // 2) mtp_greedy_select_prob fused top-4 (with dvocab remap)
+    // 2) mtp_greedy_select_prob_cond fused top-4 (with dvocab remap, all geometries)
+    ck(cudaMemset(d_t4, 0, 4 * sizeof(int32_t)), "z t4 dv");
+    ck(cudaMemset(d_p4, 0, 4 * sizeof(float)), "z p4 dv");
+    const bool cond_dv_ok = mtp_greedy_select_prob_cond(
+        d_lg, V, d_dvocab, nullptr, 0, nullptr, nullptr, d_out_id, d_out_pr, nullptr,
+        d_m_out, 0, d_m_pr, d_arg_scr, nullptr, nullptr, d_t4, d_p4, d_scr);
+    check(cond_dv_ok, "mtp_greedy_select_prob_cond dvocab fused top4 supported");
+    ck(cudaDeviceSynchronize(), "sync fused cond dv");
+    ck(cudaMemcpy(f_t, d_t4, sizeof f_t, cudaMemcpyDeviceToHost), "d2h ft dv");
+    ck(cudaMemcpy(f_p, d_p4, sizeof f_p, cudaMemcpyDeviceToHost), "d2h fp dv");
+    check(f_t[0] == 101234 && f_t[1] == 109876 && f_t[2] == 122222 && f_t[3] == 100042,
+          "fused cond top-4 exact dvocab-remapped ids");
+    for (int k = 0; k < 4; ++k) {
+        check(std::abs((double) f_p[k] - exp_p[k]) < 1e-4, "fused cond dvocab top-4 exact prob");
+    }
+
+#if defined(STRATA_Q4_OPT)
+    // 3) mtp_greedy_select_prob fused top-4 (with dvocab remap; q4_lite / STRATA_Q4_OPT builds)
     ck(cudaMemset(d_t4, 0, 4 * sizeof(int32_t)), "z t4 2");
     ck(cudaMemset(d_p4, 0, 4 * sizeof(float)), "z p4 2");
     mtp_greedy_select_prob(
@@ -517,6 +534,7 @@ void test_mtp_top4_prob_64cta() {
     for (int k = 0; k < 4; ++k) {
         check(std::abs((double) f_p[k] - exp_p[k]) < 1e-4, "fused pick top-4 exact prob");
     }
+#endif
 
     cudaFree(d_arg_scr); cudaFree(d_out_id); cudaFree(d_out_pr);
     cudaFree(d_m_out); cudaFree(d_m_pr); cudaFree(d_dvocab);
