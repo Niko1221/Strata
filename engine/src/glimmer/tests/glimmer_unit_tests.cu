@@ -4185,6 +4185,93 @@ static void check_zero_ulp_bits(const std::vector<float>& ref, const std::vector
     }
 }
 
+static void test_vision_cuda_q8_0(const cudaDeviceProp& prop) {
+    if (prop.major < 8) {
+        std::printf("[SKIP] test_vision_cuda_q8_0 (requires sm_80+)\n");
+        return;
+    }
+    using namespace strata::glimmer::vision_detail;
+    // Three distinct layers force reuse of the first streaming slot. Each row
+    // has multiple Q8_0 blocks, including the rectangular FFN and projector.
+    constexpr int H = 64, I = 96, L = 3, grid = 8;
+    SplitMix64 rng(0x8142u);
+    std::vector<float> x(grid * grid * H), ones(H, 1.0f), zeros(I, 0.0f);
+    for (float& v : x) v = rng.uniform(-1.0f, 1.0f);
+    std::vector<std::vector<uint8_t>> packed;
+    std::vector<std::vector<float>> expanded;
+    auto matrix = [&](int in, int out, TensorView& q8, TensorView& f32) {
+        packed.push_back(make_matrix_bytes(8, in, out, rng));
+        const auto& raw = packed.back();
+        expanded.push_back(cpu_dequant_q8_0_mat(raw, out, in));
+        q8 = {raw.data(), 8, in, out, raw.size() / out};
+        f32 = {reinterpret_cast<const uint8_t*>(expanded.back().data()), 0, in, out, in * sizeof(float)};
+    };
+    LayerView qlayers[L], flayers[L];
+    for (int i = 0; i < L; ++i) {
+        auto& q = qlayers[i];
+        auto& f = flayers[i];
+        q.ln1_w = q.ln2_w = ones.data();
+        q.ln1_b = q.ln2_b = q.q_b = q.k_b = q.v_b = q.out_b = q.ffn_up_b = q.ffn_down_b = zeros.data();
+        f = q;
+        matrix(H, H, q.q_w, f.q_w);
+        matrix(H, H, q.k_w, f.k_w);
+        matrix(H, H, q.v_w, f.v_w);
+        matrix(H, H, q.out_w, f.out_w);
+        matrix(H, I, q.ffn_up_w, f.ffn_up_w);
+        matrix(I, H, q.ffn_down_w, f.ffn_down_w);
+    }
+    ModelView q8;
+    q8.n_embd = H;
+    q8.n_ff = I;
+    q8.n_layers = L;
+    q8.n_head = 2;
+    q8.merge_size = 2;
+    q8.proj_dim = H;
+    q8.pre_ln_w = q8.post_ln_w = ones.data();
+    q8.pre_ln_b = q8.post_ln_b = zeros.data();
+    ModelView f32 = q8;
+    q8.layers = qlayers;
+    f32.layers = flayers;
+    matrix(4 * H, I, q8.mm0, f32.mm0);
+    matrix(I, I, q8.mm1, f32.mm1);
+    matrix(I, H, q8.mm2, f32.mm2);
+
+    auto encode = [&](const ModelView& model, VisionGpuMode mode) {
+        CudaVisionStatePtr state;
+        GpuResult result;
+        std::string err;
+        CHECK_TRUE(cuda_vision_encode(model, x.data(), grid, grid, mode, true, state, result, err), err);
+        return result;
+    };
+    for (auto mode : {VisionGpuMode::Stream2Slot, VisionGpuMode::Resident}) {
+        const auto ref = encode(f32, mode);
+        const auto got = encode(q8, mode);
+        CHECK_EQ(got.proj_out.size(), grid * grid / 4 * H, "Q8_0 projector output size");
+        check_all_finite(got.proj_out, "Q8_0 vision");
+        check_zero_ulp_bits(ref.layer0_out, got.layer0_out, "Q8_0 vision first layer");
+        check_zero_ulp_bits(ref.final_out, got.final_out, "Q8_0 vision last layer");
+        check_zero_ulp_bits(ref.proj_out, got.proj_out, "Q8_0 vision projector");
+    }
+
+    auto reject = [&](const char* expected) {
+        CudaVisionStatePtr state;
+        GpuResult result;
+        std::string err;
+        CHECK_TRUE(!cuda_vision_encode(q8, x.data(), grid, grid, VisionGpuMode::Stream2Slot,
+                                       false, state, result, err), "accepted malformed Q8_0 tensor");
+        CHECK_TRUE(err.find(expected) != std::string::npos, err);
+    };
+    --q8.mm2.row_bytes;
+    reject("mm.2.weight");
+    ++q8.mm2.row_bytes;
+    ++qlayers[0].q_w.n_in;  // A partial block even though the stride still fits two whole blocks.
+    reject("attn_q.weight");
+    --qlayers[0].q_w.n_in;
+    --qlayers[1].ffn_up_w.n_out;
+    reject("layer weight shape mismatch");
+    std::printf("[PASS] test_vision_cuda_q8_0 (streaming and resident vs expanded F32)\n");
+}
+
 static void test_q4k_gm_zero_ulp(const cudaDeviceProp& prop) {
     if (prop.major < 8) {
         std::printf("[SKIP] test_q4k_gm_zero_ulp (requires sm_80+)\n");
@@ -4967,6 +5054,7 @@ int main(int argc, char** argv) {
         };
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
+        run_if("test_vision_cuda_q8_0", [&]() { test_vision_cuda_q8_0(prop); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
         run_if("test_gather_embed_superblock", [&]() { test_gather_embed_superblock(); });
         run_if("test_dp4a_t16_and_pp_parity", [&]() { test_dp4a_t16_and_pp_parity(prop); });
