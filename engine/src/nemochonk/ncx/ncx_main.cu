@@ -2991,7 +2991,13 @@ void Engine::setup_experts() {
         // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
         // Always cap pinned RAM to 85% of that limit (even when --ram-gib is passed by serve.server) so hipHostMalloc
         // never thrashes swap/compaction for minutes; the remaining experts spill cleanly into the pageable RAM tier.
-        if (ram_budget_gib > 0.0 && !std::getenv("NCX_NO_TTM_CAP")) {
+        const char* no_ttm_env = std::getenv("NCX_NO_TTM_CAP");
+        const bool no_ttm_cap = no_ttm_env != nullptr && no_ttm_env[0] != '\0' &&
+            std::strcmp(no_ttm_env, "0") != 0 &&
+            std::strcmp(no_ttm_env, "false") != 0 &&
+            std::strcmp(no_ttm_env, "FALSE") != 0 &&
+            std::strcmp(no_ttm_env, "False") != 0;
+        if (ram_budget_gib > 0.0 && !no_ttm_cap) {
             std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
             uint64_t pages = 0;
             if (tf >> pages && pages > 0 && pages < (1ull << 48)) {
