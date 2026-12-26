@@ -285,6 +285,10 @@ int main(int argc, char** argv) {
     {
         ncx::NcxCpuExpertPool pool(std::min(16, std::max(1, (int)std::thread::hardware_concurrency())), pk.e8p);
         std::printf("default ISA: %s\n", pool.isa());
+        if (pool.force_isa("avx2") && pool.set_int8(true) && pool.force_isa("avx512") && pool.int8()) {
+            std::fprintf(stderr, "AVX-512 retained the AVX2 int8 kernel\n");
+            ++fails;
+        }
         std::printf("\n== accuracy vs double reference (rel L2 = ||y-ref||/||ref|| pooled; max per expert) ==\n");
         std::printf("%-7s %-8s %4s %12s %12s %12s\n", "isa", "pair", "n", "max_abs", "relL2_pool", "relL2_max");
         for (const char* isa : isas) {
