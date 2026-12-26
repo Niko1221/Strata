@@ -845,10 +845,13 @@ class VerifierRegressionTests(unittest.TestCase):
         def _i32_arr(vals: list[int]) -> bytes:
             return struct.pack("<IQ", 5, len(vals)) + struct.pack(f"<{len(vals)}i", *vals)
 
-        def _make_compact_dfly_v2(mat_type: int, *, block_size: int = 8) -> bytes:
+        def _u32_arr(vals: list[int]) -> bytes:
+            return struct.pack("<IQ", 4, len(vals)) + struct.pack(f"<{len(vals)}I", *vals)
+
+        def _make_dfly_v2(mat_type: int, *, block_size: int = 8, compact: bool = True,
+                          include_schema_key: bool = True) -> bytes:
             kv = [
                 ("general.architecture", 8, _gstr("hy_v4_next_dfly")),
-                ("hy_v4_next_dfly.schema_version", 4, struct.pack("<I", 2)),
                 ("hy_v4_next_dfly.block_size", 4, struct.pack("<I", block_size)),
                 ("hy_v4_next_dfly.block_count", 4, struct.pack("<I", 5)),
                 ("hy_v4_next_dfly.logit_correction_rank", 4, struct.pack("<I", 128)),
@@ -856,12 +859,15 @@ class VerifierRegressionTests(unittest.TestCase):
                 ("hy_v4_next_dfly.has_confidence_head", 7, struct.pack("<?", True)),
                 ("hy_v4_next_dfly.mtp_fusion", 8, _gstr("fuse012")),
                 ("hy_v4_next_dfly.rope_layout", 8, _gstr("norm_adjacent")),
-                # Intentionally use ARR[I32] (type 5) and omit logit_correction_length,
-                # logit_correction_num_slots, has_logit_correction, confidence_head_with_lc, sample_from_anchor!
-                ("hy_v4_next_dfly.target_kv_layers", 9, _i32_arr([25, 29, 33, 37, 41])),
-                ("hy_v4_next_dfly.target_index_layers", 9, _i32_arr([25, 29, 33, 37, 41])),
+                # Compact GSQ-RCO uses ARR[I32] (type 5); standard AngelSlim uses ARR[U32] (type 4).
+                ("hy_v4_next_dfly.target_kv_layers", 9, _i32_arr([25, 29, 33, 37, 41]) if compact else _u32_arr([25, 29, 33, 37, 41])),
+                ("hy_v4_next_dfly.target_index_layers", 9, _i32_arr([25, 29, 33, 37, 41]) if compact else _u32_arr([25, 29, 33, 37, 41])),
                 ("tokenizer.ggml.tokens", 9, _str_arr(["a", "b"])),
             ]
+            if include_schema_key:
+                kv.insert(1, ("hy_v4_next_dfly.schema_version", 4, struct.pack("<I", 2)))
+            prefix = "dfly_correction" if compact else "dfly_logit_correction"
+            scale_name = "dfly_correction_scale.weight" if compact else "dfly_logit_correction_slot_scale.weight"
             tensors = [
                 ("output_norm.weight", (32,), 0),
                 ("dfly_fusion_enorm.weight", (32,), 0),
@@ -870,13 +876,13 @@ class VerifierRegressionTests(unittest.TestCase):
                 ("dfly_fusion_gate.weight", (32,), 0),
                 ("dfly_fusion_gate1.weight", (32,), 0),
                 ("dfly_fusion_gate2.weight", (32,), 0),
-                ("dfly_correction_hnorm.weight", (32,), 0),
-                ("dfly_correction_enorm.weight", (32,), 0),
-                ("dfly_correction_gate.weight", (32, 64), mat_type),
-                ("dfly_correction_up.weight", (32, 64), mat_type),
-                ("dfly_correction_down.weight", (64, 32), mat_type),
-                ("dfly_correction_out.weight", (128, 32), mat_type),
-                ("dfly_correction_scale.weight", (block_size - 1,), 0),
+                (f"{prefix}_hnorm.weight", (32,), 0),
+                (f"{prefix}_enorm.weight", (32,), 0),
+                (f"{prefix}_gate.weight", (32, 64), mat_type),
+                (f"{prefix}_up.weight", (32, 64), mat_type),
+                (f"{prefix}_down.weight", (64, 32), mat_type),
+                (f"{prefix}_out.weight", (128, 32), mat_type),
+                (scale_name, (block_size - 1,), 0),
                 ("dfly_confidence.weight", (160,), 0),
                 ("dfly_confidence.bias", (1,), 0),
                 ("blk.0.ffn_gate.weight", (32, 32), mat_type),
@@ -884,28 +890,32 @@ class VerifierRegressionTests(unittest.TestCase):
             ]
             return _make_gguf(kv, tensors)
 
-        for fname, mat_tid, mat_name, bs, want_max_k in (
-            ("dfly-Q8_0.gguf", 8, "Q8_0", 8, 7),
-            ("dfly-BF16.gguf", 30, "BF16", 8, 7),
-            ("dfly-BF16.gguf", 30, "BF16", 6, 5),
+        for fname, mat_tid, mat_name, bs, want_max_k, is_compact, with_schema_key in (
+            ("dfly-Q8_0.gguf", 8, "Q8_0", 8, 7, True, True),
+            ("dfly-BF16.gguf", 30, "BF16", 8, 7, True, True),
+            ("dfly-BF16.gguf", 30, "BF16", 6, 5, True, True),
+            ("Hy4.1-flash-DFly2.1-Q8_0.gguf", 8, "Q8_0", 8, 7, False, True),
+            # Standard AngelSlim `dfly_logit_correction_*` names under a generic filename & omitted schema_version
+            ("dfly-standard-v2.gguf", 8, "Q8_0", 6, 5, False, False),
         ):
-            with self.subTest(fname=fname, bs=bs), tempfile.TemporaryDirectory() as d:
+            with self.subTest(fname=fname, bs=bs, compact=is_compact), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 trunk = root / "2.25.gguf"
                 trunk.write_bytes(make_hy41_trunk((41, 16, 17, 22, 18)))
                 ngram = root / "ngram.gguf"
                 ngram.write_bytes(make_engram_gguf(30))
                 dfly = root / fname
-                dfly.write_bytes(_make_compact_dfly_v2(mat_tid, block_size=bs))
+                dfly.write_bytes(_make_dfly_v2(mat_tid, block_size=bs, compact=is_compact, include_schema_key=with_schema_key))
 
-                # 1) GGUFFile + gguf_preflight + hy4_gguf.inspect_dfly_gguf parse ARR[I32] & omitted keys cleanly
+                # 1) GGUFFile + gguf_preflight + hy4_gguf.inspect_dfly_gguf parse ARR[I32]/ARR[U32] & omitted keys cleanly
                 gf = gguf_reader.GGUFFile(dfly)
                 self.assertEqual(gf.metadata["hy_v4_next_dfly.target_kv_layers"], [25, 29, 33, 37, 41])
                 pf = gguf_preflight.inspect_metadata(dfly)
                 self.assertEqual(pf["architecture"], "hy_v4_next_dfly")
                 info = hy4_gguf.inspect_dfly_gguf(dfly)
                 self.assertIsNotNone(info)
-                self.assertTrue(info["compact_v2"])
+                self.assertEqual(info["compact_v2"], is_compact)
+                self.assertEqual(info["standard_v2"], not is_compact)
                 self.assertTrue(info["is_dfly21"])
                 self.assertEqual(info["schema_version"], 2)
                 self.assertEqual(info["max_drafts"], want_max_k)

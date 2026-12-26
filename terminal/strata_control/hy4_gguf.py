@@ -556,7 +556,7 @@ def is_dfly_gguf_name(name: str) -> bool:
 def inspect_dfly_gguf(path: str | os.PathLike) -> dict | None:
     """Inspect a Hy4.1 DFly drafter GGUF header without loading tensor payloads.
 
-    Supports DFly2.0 (schema v1), AngelSlim DFly2.1 (schema v2 with `dfly_lc_*` tensors), and compact GSQ-RCO
+    Supports DFly2.0 (schema v1), AngelSlim DFly2.1 (schema v2 with `dfly_logit_correction_*` tensors), and compact GSQ-RCO
     DFly2.1 (`dfly-Q8_0.gguf` / `dfly-BF16.gguf`, schema v2 with `dfly_correction_*` + `dfly_correction_scale.weight`,
     omitted shape-inferable metadata keys, and `ARR[I32]` / `ARR[U32]` / `ARR[I64]` / `ARR[U64]` layer arrays).
     Returns None if the file is not a valid Hy4.1 DFly GGUF.
@@ -581,8 +581,8 @@ def inspect_dfly_gguf(path: str | os.PathLike) -> dict | None:
             if not isinstance(vals, list) or any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in vals):
                 return None
     tmap = {t.name: t for t in draft.tensors}
-    compact_v2 = ("dfly_correction_out.weight" in tmap and "dfly_lc_out.weight" not in tmap)
-    standard_v2 = ("dfly_lc_out.weight" in tmap)
+    standard_v2 = ("dfly_logit_correction_out.weight" in tmap)
+    compact_v2 = ("dfly_correction_out.weight" in tmap and not standard_v2)
     schema_raw = draft.metadata.get("hy_v4_next_dfly.schema_version")
     if schema_raw is not None:
         try:
@@ -611,9 +611,9 @@ def inspect_dfly_gguf(path: str | os.PathLike) -> dict | None:
         or "dfly21" in low
     )
     max_drafts = min(block_size - 1, 7) if block_size is not None else (7 if is_dfly21 else 5)
-    # Infer shape-derived v2 metadata safely when omitted by compact GSQ-RCO exports.
-    corr_gate = tmap.get("dfly_correction_gate.weight") if compact_v2 else tmap.get("dfly_lc_gate.weight")
-    corr_scale = tmap.get("dfly_correction_scale.weight") if compact_v2 else tmap.get("dfly_lc_slot_scale.weight")
+    # Infer shape-derived v2 metadata safely when omitted by compact GSQ-RCO or AngelSlim exports.
+    corr_gate = tmap.get("dfly_correction_gate.weight") if compact_v2 else tmap.get("dfly_logit_correction_gate.weight")
+    corr_scale = tmap.get("dfly_correction_scale.weight") if compact_v2 else tmap.get("dfly_logit_correction_slot_scale.weight")
     lc_len = draft.metadata.get("hy_v4_next_dfly.logit_correction_length")
     if lc_len is None and corr_gate is not None and len(corr_gate.shape) >= 2:
         lc_len = int(corr_gate.shape[1])
@@ -625,6 +625,7 @@ def inspect_dfly_gguf(path: str | os.PathLike) -> dict | None:
         "arch": arch,
         "schema_version": schema_version,
         "compact_v2": compact_v2,
+        "standard_v2": standard_v2,
         "is_dfly21": is_dfly21,
         "block_size": block_size,
         "max_drafts": max_drafts,
