@@ -8,7 +8,6 @@
 //   - NCSY_XE2_GDN    : xe2_gated_deltanet (1-launch gdn_step + compact-WY gdn_prefill + zero-copy gdn_rewind)
 //   - NCSY_XE2_ROUTER : xe2_fused_router_topk_permute (1-launch F32 gate GEMV + sigmoid+bias + top-10 * 3.16f)
 //   - NCSY_XE2_NORM3  : xe2_fused_residual_rmsnorm_q8_1 (1-launch RMSNorm + Q8_K batch quantize)
-//   - NCSY_XE2_PROBE  : xe2_l0_graph_replay Level-Zero mutable command-list readiness probe
 // =============================================================================
 #include "ncsy_iq.hpp"
 
@@ -112,9 +111,6 @@ struct Xe2State {
     bool fused_router_f32(sycl::queue& q, const float* gate_w, const float* x, const float* bias,
                           float* logits_buf, int32_t* idx_out, float* wts_out,
                           int M, int E, int D, int top, float scale);
-
-    // Level-Zero recorded command-list probe
-    static bool probe_l0_replay(sycl::queue& q, std::string* why_out = nullptr);
 };
 
 }  // namespace ncsy

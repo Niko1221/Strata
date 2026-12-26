@@ -39,7 +39,7 @@ else()
 endif()
 
 set(_srcs ncsy_main.cpp ncsy_engine.cpp ncsy_moe.cpp ncsy_mtp.cpp ncsy_serve.cpp ncsy_iq_esimd.cpp
-  ncsy_xe2_iqx.cpp ncsy_xe2_router.cpp xe2/xe2_gdn.dp.cpp xe2/xe2_norm3.dp.cpp xe2/xe2_replay.dp.cpp
+  ncsy_xe2_iqx.cpp ncsy_xe2_router.cpp xe2/xe2_gdn.dp.cpp xe2/xe2_norm3.dp.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../../ncx/ncx_pack.cpp)
 if(NCSY_WITH_PACK_KERNELS)
   foreach(k core k_gdp k_dsa k_moe_xmx k_spec)

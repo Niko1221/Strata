@@ -12,7 +12,6 @@
 #include "xe2/xe2_norm3_api.hpp"
 #include "xe2/xe2_raw_iq2.hpp"
 #include "xe2/xe2_raw_iq3.hpp"
-#include "xe2/xe2_replay.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -234,13 +233,9 @@ void Xe2State::init(sycl::queue& q, int max_chunk, bool is_gguf) {
 
     q.wait();
 
-    if (env_on("NCSY_XE2_PROBE", false) || iqx_on || gdn_on || router_on || norm3_on) {
-        std::string why;
-        const bool rep_ok = probe_l0_replay(q, &why);
-        std::fprintf(stderr, "[ncsy-xe2] Wave-3 Xe2 (%d Xe-cores): iqx=%d gdn=%d router=%d norm3=%d l0_replay=%s%s%s\n",
-                     xe_cores, (int) iqx_on, (int) gdn_on, (int) router_on, (int) norm3_on,
-                     rep_ok ? "READY" : "NO",
-                     rep_ok ? "" : " (", rep_ok ? "" : (why + ")").c_str());
+    if (iqx_on || gdn_on || router_on || norm3_on) {
+        std::fprintf(stderr, "[ncsy-xe2] Wave-3 Xe2 (%d Xe-cores): iqx=%d gdn=%d router=%d norm3=%d (graph=sycl_command_graph)\n",
+                     xe_cores, (int) iqx_on, (int) gdn_on, (int) router_on, (int) norm3_on);
     }
 }
 
@@ -331,7 +326,18 @@ static bool run_iq_cached(Xe2State& st, sycl::queue& q, int xe2_code, const uint
     if (it != st.plan_cache.end()) {
         p = {static_cast<x2::IqPlan::Kernel>(it->second.kernel), it->second.tokens, it->second.share, it->second.rows, it->second.split};
     } else {
-        p = x2::plan_iq<Tiles>(M, N, K, st.xe_cores);
+        // Real-silicon B70 Wave-3 ledger gate: on packed IQ2_XS / IQ2_S, iqx wins at M=128..256 (+6..29%)
+        // while gemm2 wins at M<=64 and M>=512 (+3..10%); keep gemm2 outside [128, 256] for packed IQ2_XS/IQ2_S.
+        if constexpr (std::is_same_v<Tiles, x2::IQ2_XS> || std::is_same_v<Tiles, x2::IQ2_S>) {
+            if (M >= 128 && M <= 256) {
+                p = x2::plan_iq<Tiles>(M, N, K, st.xe_cores);
+            } else {
+                const x2::Plan2 p2 = x2::plan_gemm2<Tiles>(M, N, K, st.xe_cores);
+                p = {x2::IqPlan::Gemm2, p2.tokens, 1, p2.rows, p2.split};
+            }
+        } else {
+            p = x2::plan_iq<Tiles>(M, N, K, st.xe_cores);
+        }
         if (lock_bits) p.split = 1;
         st.plan_cache.emplace(key, Xe2State::PlanEntry{static_cast<int>(p.kernel), p.tokens, p.share, p.rows, p.split});
     }
@@ -464,10 +470,6 @@ void Xe2State::gdn_rewind_all(int drop_n) {
         x2::gdn_rewind(cur, drop_n);
         gdn_cur[i] = {cur.pos, cur.base};
     }
-}
-
-bool Xe2State::probe_l0_replay(sycl::queue& q, std::string* why_out) {
-    return x2::Replay::possible(q, true, why_out);
 }
 
 }  // namespace ncsy
