@@ -4361,6 +4361,10 @@ class NemochonkOutputParser(JsonOutputParser):
         self.wrap_up = nemochonk_dialect.WRAP_UP                     # what closes the thinking when its budget is spent
         self.wrap_up_short = nemochonk_dialect.WRAP_UP_SHORT
 
+    def open_thinking(self) -> None:
+        """The prompt ended with `[THINK]` (nemochonk_dialect.THINK_FIRST): the reply starts inside the block."""
+        self._dialect.state = "think"
+
     @property
     def reasoning_now(self) -> bool:
         """The model is inside a `[THINK]` block (the base parser's own state stays "content": the reasoning is a channel here)."""
