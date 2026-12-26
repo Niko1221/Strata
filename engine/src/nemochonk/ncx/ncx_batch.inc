@@ -128,6 +128,7 @@ struct NcxBatch {
         s.parked = false;
         const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         const int quantum = std::min(512, e.Tmax);
+        const int window_cap = std::max(quantum, e.pp_max);
         if (!reused && !stopped()) {
             s.prefix.clear();
             s.turn.toks.clear();
@@ -147,15 +148,17 @@ struct NcxBatch {
         e.prefill_slot = i;
         e.pos = reused;
         while (e.pos < n && !stopped()) {
-            // Grow only to this boundary. A cancelled request releases even the first VMM chunk.
-            const int chunk = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, quantum, e.Tmax, false, 0, e.Tmax);
-            if (!e.ensure_kv_for(e.pos + chunk, i)) {
+            // Borrow scratch for one GEN window, never its multi-window super-batch.
+            // Check KV first so exhaustion rejects this request before pp_begin.
+            const int window = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, window_cap, quantum, false, 0, window_cap);
+            if (!e.ensure_kv_for(e.pos + window, i)) {
                 e.prefill_slot = 0;
                 discard(i);
                 std::printf("ERR context_memory\n");
                 std::fflush(stdout);
                 return;
             }
+            const int chunk = window > quantum ? e.pp_begin(window, quantum) : window;
             e.forward(ids.data() + e.pos, chunk);
             if (e.pos == pre_tail && !stopped()) {
                 s.turn.toks.assign(ids.begin(), ids.begin() + e.pos);
@@ -165,7 +168,8 @@ struct NcxBatch {
                         (e.pos - reused) / std::max(1.e-9, now_s() - start));
             std::fflush(stdout);
             if (e.pos == n && limit) e.logits(chunk - 1, 1);
-            else if (e.pos < n) {
+            if (e.pp_on) e.pp_end();  // restore the decode workspace before stepping another slot or yielding
+            if (e.pos < n) {
                 if (running) step();
                 if (yield_for[i].load() == seq && !stopped()) {
                     s.parked = true;

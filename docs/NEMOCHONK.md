@@ -12,13 +12,18 @@ strata launch --family nemochonk --model Ultra --parallel 4
 ```
 
 Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
-While the engine reads a long prompt, active replies advance between chunks of up to 512 tokens.
+While the engine reads a long prompt, active replies advance between chunks of up to 4,096 tokens.
+When the engine can borrow memory from the expert cache, it reads larger chunks.
+This can speed up long prompts and increase the pause between tokens in other replies.
+Set `NCX_PP_CHUNK=512` to limit those chunks. Changing the chunk size can change the generated text.
 If a slot is free, a waiting prompt at most half as long can start at a chunk boundary.
 The long prompt resumes where it stopped. It can give way twice before it finishes reading.
 Picture requests wait for all text slots to finish and run alone.
 
 With two or more slots, ncx disables speculative decoding and conversation parking.
-A slot can reuse its own previous prefix. Choose one slot to keep drafting and parking available.
+A slot can reuse its own previous prefix, even when the next turn omits an empty thinking block.
+That checkpoint uses about 27 MiB of system memory per slot on Nano.
+Choose one slot to keep drafting and parking available.
 The setting applies to ncx packs on a single CUDA GPU with virtual memory support.
 Other NemoChonk backends and multi-GPU runs still use one request.
 

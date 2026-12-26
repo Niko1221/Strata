@@ -18,6 +18,8 @@ struct Engine {
     std::atomic<uint64_t>* interrupt = nullptr;
     uint64_t interrupt_seq = 0;
     int batch_slots = NCX_MAX_SLOTS, pos = 0, prefill_slot = 0, Tmax = 512, max_ctx = 1024;
+    int pp_max = 0, borrowed = 0;
+    bool pp_on = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{}, unavailable = -1;
     float d_logits[NCX_MAX_SLOTS * VOCAB]{};
     bool batch_decode = false, decoded = false;
@@ -32,8 +34,15 @@ struct Engine {
         return true;
     }
     void clear_slot(int i) { history[i].clear(); ++resets[i]; }
+    int pp_begin(int n, int tmax) {
+        assert(!pp_on && n <= pp_max && mapped[prefill_slot] >= pos + n);
+        pp_on = true;
+        return borrowed = std::max(n, tmax);
+    }
+    void pp_end() { assert(pp_on); pp_on = false; borrowed = 0; }
     void forward(const int* ids, int n) {
-        assert(n > 0 && n <= Tmax);
+        assert(n > 0 && n <= (pp_on ? borrowed : Tmax));
+        assert(!batch_decode || !pp_on);
         decoded = batch_decode;
         if (batch_decode) widths.push_back(n);
         for (int r = 0; r < n; ++r) {
@@ -195,4 +204,25 @@ int main() {
     const int uncached = e.forwarded[2];
     b.admit(2, ++seq, stop, chat, 1, 0, 1, 0, 0, std::mt19937_64(123), {}, false);
     assert(e.forwarded[2] - uncached == (int)chat.size());
+
+    // Lend prompt scratch for at most one window, including when a larger
+    // workspace is offered. An active decoder needs the original scratch.
+    e.max_ctx = 16384;
+    e.pp_max = 8192;
+    start(2, {67}, 4);
+    std::vector<int> ledger(10000, 41);
+    ledger.back() = 50;
+    e.interrupt = &pause[3];
+    e.interrupt_seq = seq + 1;
+    start(3, ledger, 1);
+    assert(e.history[3].size() == 4096 && e.mapped[3] == 4096 && !e.pp_on);
+    assert(b.slots[2].last == 69 && !b.slots[3].emitted);
+    start(3, ledger, 1);
+    assert(e.history[3] == ledger && b.slots[3].last == 51 && !e.pp_on);
+    b.step();
+    assert(!b.running && b.slots[2].last == 71);
+    e.interrupt = &cancel[1];
+    e.interrupt_seq = seq + 1;
+    start(1, ledger, 1);
+    assert(!e.pp_on && e.mapped[1] == 0 && !b.slots[1].emitted);
 }
