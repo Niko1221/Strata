@@ -23,7 +23,8 @@ NativeHead::~NativeHead() {
 }
 
 bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
-                      int64_t n_out, std::string &err, int peer_device) try {
+                      int64_t n_out, std::string &err, int peer_device,
+                      bool defer_packed) try {
     (void) peer_device;
     if (loaded()) { err = "native head is already loaded"; return false; }
     if (n_in <= 0 || n_out <= 0 || n_in > INT_MAX || n_out > INT_MAX || n_in % 256) {
@@ -83,8 +84,14 @@ bool NativeHead::load(const std::vector<std::string> &shards, int64_t n_in,
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
-            strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+        deferred_q6_pack_ = false;
+        if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
+            if (defer_packed && host_ == nullptr) {
+                deferred_q6_pack_ = true;
+            } else {
+                strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
+            }
+        }
         if (type_ == 14 && !strata::kernels::native_q6_k_packed_enabled() && strata::kernels::native_q6_k_planar_enabled())   // STRATA_Q6_PLANAR: stored as planes (same bytes)
             weights_ = strata::kernels::native_q6_k_planar_adopt(weights_, n_in_, n_out_, "output head");
         return true;
@@ -97,6 +104,15 @@ catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
+}
+
+void NativeHead::materialize_packed_decode(bool all_experts_resident, uint64_t reserve_bytes) {
+    (void) reserve_bytes;
+    if (!deferred_q6_pack_) return;
+    deferred_q6_pack_ = false;
+    if (weights_ == nullptr || host_ != nullptr || type_ != 14 ||
+        !strata::kernels::native_q6_k_packed_enabled() || !all_experts_resident) return;
+    strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
 }
 
 bool NativeHead::run(const float *mixed, float *logits, void *stream,
