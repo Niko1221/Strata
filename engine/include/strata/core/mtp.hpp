@@ -21,6 +21,7 @@
 
 #include "strata/core/layer.hpp"
 #include "strata/core/mtp_head_rule.hpp"
+#include "strata/core/mtp_rows.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/shared_kv_pool.hpp"
@@ -70,6 +71,8 @@ public:
     int expert_d_type() const { return expert_layout_.d_type; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
+    /// Next mid-prompt checkpoint boundary (0 = none; mtp_rows::next_checkpoint), so prefill() keeps the window's cells before it.
+    void set_next_checkpoint(int64_t pos) { next_ckpt_ = pos; }
     /// R9700 Phase-3 Breakthrough B: feed Target Layer 39 QSA selected cell IDs so blk.40 attends to
     /// <= 512 cells (top-K sparse + local window) constant from 4K to 128K instead of scanning 32K dense KV.
     void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
@@ -282,10 +285,14 @@ public:
     QsaState& kv_state_rw() { drain_pending_const(); return st_; }
     /// The first cell whose K/V the draft layer can still read: the window's start for this prompt, and never below
     /// the KVA floor (cells built from approximated rows are not read, so they are not built either).
-    int64_t first_needed() const {
-        const int64_t w = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
-        return std::max<int64_t>(w, cell_floor_);
+    int64_t first_needed() const { return mtp_rows::first_needed(window_, prompt_len_, cell_floor_); }
+    /// ... for the chunk [cell0, cell0 + n), with the cells a conversation restored from the next checkpoint reads (mtp_rows.hpp)
+    int64_t first_needed_for(int64_t cell0, int64_t n) const {
+        return mtp_rows::first_needed_for(window_, prompt_len_, cell_floor_, next_ckpt_, cell0, n);
     }
+    /// The most rows one prompt chunk can have (the Metal prompt path's chunk size; 0 elsewhere): generate.cpp's bound on where
+    /// a tail checkpoint can be (mtp_rows::next_checkpoint)
+    int64_t prompt_chunk_max() const;
     /// The cells the draft layer attends to (0 = every cell), as load() settled it.
     int64_t window() const { return window_; }
     /// KVA: call before load().  The draft layer's attention then reads its cell range through a floor, which stays 0
@@ -486,6 +493,7 @@ private:
     int mtp_sparse_k_ = 256;
     int mtp_local_win_ = 256;
     int64_t prompt_len_ = 0;
+    int64_t next_ckpt_ = 0;
     const int32_t* rr_res_ = nullptr;
     float rr_margin_ = 0.0f;
     int rr_lo_ = 6, rr_hi_ = 9;
