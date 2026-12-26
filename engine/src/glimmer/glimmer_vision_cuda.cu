@@ -735,11 +735,29 @@ __device__ __forceinline__ float dev_gelu_f32(float x) {
     return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
 }
 
-bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, std::string& err) {
+constexpr size_t kQ8BlockElems = 32;
+constexpr size_t kQ8BlockBytes = sizeof(uint16_t) + kQ8BlockElems;
+
+bool validate_weight_type(const TensorView& t, const char* label, std::string& err) {
     if (!t.data || t.n_in <= 0 || t.n_out <= 0) {
-        err = std::string("glimmer_vision_cuda: invalid tensor view for ") + label;
+        err = std::string("glimmer_vision_cuda: invalid weight tensor for ") + label;
         return false;
     }
+    if (t.type == 8) {
+        if (t.n_in % kQ8BlockElems != 0 || t.row_bytes != (t.n_in / kQ8BlockElems) * kQ8BlockBytes) {
+            err = std::string("glimmer_vision_cuda: invalid Q8_0 row layout for ") + label;
+            return false;
+        }
+    } else if (t.type != 30 && t.type != 0 && t.type != 1) {
+        err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32/Q8_0 matmul weights for ") +
+              label + " (got tensor type " + std::to_string(t.type) + ")";
+        return false;
+    }
+    return true;
+}
+
+bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, std::string& err) {
+    if (!validate_weight_type(t, label, err)) return false;
     const size_t elems = static_cast<size_t>(t.n_in) * static_cast<size_t>(t.n_out);
     if (t.type == 30) {
         std::memcpy(dst, t.data, elems * sizeof(uint16_t));
@@ -759,20 +777,17 @@ bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, st
         }
         return true;
     }
-    err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32 matmul weights for ") +
-          label + " (got tensor type " + std::to_string(t.type) + ")";
-    return false;
-}
-
-bool validate_weight_type(const TensorView& t, const char* label, std::string& err) {
-    if (!t.data || t.n_in <= 0 || t.n_out <= 0) {
-        err = std::string("glimmer_vision_cuda: invalid weight tensor for ") + label;
-        return false;
-    }
-    if (t.type != 30 && t.type != 0 && t.type != 1) {
-        err = std::string("glimmer_vision_cuda: GLIMMER_VISION_GPU_FAST requires BF16/F16/F32 matmul weights for ") +
-              label + " (got tensor type " + std::to_string(t.type) + ")";
-        return false;
+    // Q8_0: expand each FP16 scale and 32 signed bytes directly into the existing
+    // BF16 staging buffer. Round only after scaling, as for an expanded F32 file.
+    for (size_t i = 0; i < elems; i += kQ8BlockElems) {
+        const uint8_t* block = t.data + (i / kQ8BlockElems) * kQ8BlockBytes;
+        uint16_t scale_bits;
+        std::memcpy(&scale_bits, block, sizeof(scale_bits));
+        const float scale = host_f16_to_f32(scale_bits);
+        const auto* values = reinterpret_cast<const int8_t*>(block + sizeof(scale_bits));
+        for (size_t j = 0; j < kQ8BlockElems; ++j) {
+            dst[i + j] = host_f32_to_bf16_rn(scale * static_cast<float>(values[j]));
+        }
     }
     return true;
 }
@@ -1418,6 +1433,15 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
             !validate_weight_type(lv.out_w, "attn_out.weight", err) ||
             !validate_weight_type(lv.ffn_up_w, "ffn_up.weight", err) ||
             !validate_weight_type(lv.ffn_down_w, "ffn_down.weight", err)) {
+            return false;
+        }
+        // The staging offsets are based on the model geometry, not the file's tensor sizes.
+        const auto matches = [](const TensorView& w, int in, int out) {
+            return w.n_in == in && w.n_out == out;
+        };
+        if (!matches(lv.q_w, H, H) || !matches(lv.k_w, H, H) || !matches(lv.v_w, H, H) ||
+            !matches(lv.out_w, H, H) || !matches(lv.ffn_up_w, H, I) || !matches(lv.ffn_down_w, I, H)) {
+            err = "glimmer_vision_cuda: layer weight shape mismatch";
             return false;
         }
     }
