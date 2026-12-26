@@ -5047,6 +5047,10 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     gl = gpu_list(cfg)
     args = cfg.get("args") or []
     if len(gl) >= 2 and "--peer-device" in args and gpu_roles_active(cfg):
+        roles = cfg.get("gpu_roles") or {}
+        mains = [g for g in gl if roles.get(str(g)) == "main"]
+        if len(mains) == 1:
+            return [mains[0]] + [g for g in gl if g != mains[0]]
         return [gl[-1]] + gl[:-1]
     if len(gl) < 2 or cfg.get("gpu_order") == "as_given" or gpu_roles_active(cfg):
         return gl

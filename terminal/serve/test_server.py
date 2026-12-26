@@ -3452,6 +3452,16 @@ class PeerDevice(unittest.TestCase):
         })
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "2,1")
 
+    def test_peer_device_with_gpu_roles_keeps_main_first(self):
+        from serve.server import child_env
+        env = child_env({
+            "args": ["--peer-device", "1"],
+            "gpu": [2, 1],
+            "gpu_order": "as_given",
+            "gpu_roles": {"0": "off", "1": "helper", "2": "main"},
+        })
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "2,1")
+
 
 class LearnedProfile(unittest.TestCase):
     """#477: "expert_profile_save" in the config: the engine saves its learned profile there, and the next start
