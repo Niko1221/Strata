@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-24: NVIDIA TITAN RTX 24 GB (sm_75, PCIe 3.0 x16), Xeon E5-2680 v4, 70.6 GiB RAM, Linux](bench-results/2026-12-24-community-titan-rtx-nemochonk-nano-95b-a7b-ultra/README.md):
+  stock `v0.2.41` (`b931c3063`, engine `0.1.93`, CUDA 13.0.88 `sm_75-real` source build), `NemoChonk-Nano-95B-A7B-Ultra` at `262,144`-token context (`--ram-gib 42.2 --cpu-experts 14 --spec 0`, 38% experts in VRAM / 23.17 GiB GPU used, 10 GiB host-RAM conversation cache); `tools/strata_bench.py --long`: short chat decode 48.5 tok/s (0.64 s TTFT), fresh 4K / 16K / 32K prompt 682.6 / 686.4 / 645.8 tok/s, 5-turn agent session 55.5 tok/s decode and 70.4% cache hit.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
