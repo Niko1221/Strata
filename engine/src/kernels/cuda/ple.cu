@@ -547,8 +547,9 @@ bool ple_vram_init(const uint8_t* host_data, uint64_t n_rows, int primary_dev, i
     if (free0 < bytes0 + pri_res_b) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
-                      "need %.1f MiB on GPU %d (+%.0f MiB reserve), free %.1f MiB (peer free %.1f MiB)",
-                      (double) bytes0 / 1048576.0, primary_dev, (double) pri_reserve_mib,
+                      "need %.1f MiB + %.0f MiB reserve = %.1f MiB on GPU %d, free %.1f MiB (peer free %.1f MiB)",
+                      (double) bytes0 / 1048576.0, (double) pri_reserve_mib,
+                      (double) (bytes0 + pri_res_b) / 1048576.0, primary_dev,
                       (double) free0 / 1048576.0, (double) free1 / 1048576.0);
         err = buf;
         (void) cudaSetDevice(prev_dev);

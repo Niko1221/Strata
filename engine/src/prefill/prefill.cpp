@@ -8198,6 +8198,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             attn_peer_done = true;
                         }
                     }
+                    if (attn_peer_ok && !attn_peer_done) {
+                        PeerPrefill& P = *m.pp;
+                        {
+                            const core::OnDevice od(P.dev);
+                            cudaEventRecord(P.ev_tp_done, P.s);
+                        }
+                        cudaStreamWaitEvent(m.cs, P.ev_tp_done, 0);
+                    }
                     if (!gated && !pruned_rows && !attn_peer_done && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.attn, T, m.cs)))
 #if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
