@@ -450,6 +450,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     };
     const int hp = hp_;
     int gi = 0, qi = 0;
+    std::vector<int> pcuts;
     for (int l = 0; l < G_NL; ++l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
         hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
@@ -605,6 +606,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const uint32_t nh = (uint32_t) nT * NFF;
         D(P_(b.lib, "swiglu_h"), {mtl::Arg::B(b.gsh), mtl::Arg::B(b.ush), mtl::Arg::B(b.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256, 1, false);
         rot16(b.hh, NFF);
+        if (sx_stream_) pcuts.push_back((int) ds.size());
         if (sx_on_) {
             // Qwen4 .strata routed experts for the chunk: pair kernels (q4m_moe.metal) on the router's ids / weights, the weighted sum into yr;
             // the shared expert and moe_out below are the GGUF path's
@@ -866,7 +868,16 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     // the allowance.  Cleared right after, so every later step keeps the ordinary limit.
     static const bool graph_on = !(std::getenv("STRATA_PROMPT_GRAPH") && std::string(std::getenv("STRATA_PROMPT_GRAPH")) == "0");
     strata::core::progress_allow(30 + nT / 8);
-    const double g = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
+    double g = 0.0;
+    if (sx_stream_ && !pcuts.empty()) {
+        struct PcutCtx { Window* w; const int32_t* ids; int n; } pctx{this, b.ids.as<int32_t>(), nT * TOPK};
+        g = cx_->run_graph_seg(ds, pcuts, [](void* u, int s) {
+            auto* c = (PcutCtx*) u;
+            c->w->sx_st_->ensure_layer(s, c->ids, c->n, c->w->sxd_.as<strata_metal::SxDescH>());
+        }, &pctx);
+    } else {
+        g = graph_on ? cx_->run_graph(ds) : cx_->run(ds);
+    }
     strata::core::progress_allow(0);   // the ordinary limit again, and a beat
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
@@ -905,7 +916,7 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
         if (e) return std::max(64, std::min(8192, std::atoi(e)));
         uint64_t phys = 0; size_t plen = sizeof(phys);
         sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
-        return (kqp_metal_on_ && m5_layout() && phys >= (64ull << 30)) ? 1024 : 2048;
+        return sx_stream_ ? 512 : ((kqp_metal_on_ && m5_layout() && phys >= (64ull << 30)) ? 1024 : 2048);
     }();
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
