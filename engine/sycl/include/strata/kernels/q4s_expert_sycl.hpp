@@ -14,6 +14,12 @@
 namespace strata::kernels {
 
 #ifdef STRATA_Q4S_BMG_AOT
+// Only the serving trunk stores panelled experts. Draft experts and
+// the source mappings retain their native Q4S headers and offsets.
+bool q4s_prepare_panel_cache(sycl::queue& queue, const uint8_t* const* slots, int count);
+bool q4s_panels_active();
+void q4s_publish_rotated(sycl::queue& queue, const float* x, float* rotated, int rows, const int32_t* ids,
+                         const int32_t* slots, float* host, int32_t* host_ids, uint32_t* sequence);
 struct FusedGrArgs;
 namespace q4s_hc {
 // BF16 exponent packing for the verifier only. Keep the source BF16 image for wide exponent groups.
@@ -142,7 +148,7 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr,
                         float* out_f32,
                         int64_t n_embd,
                         int64_t n_ff,
-                        void* stream);
+                        void* stream, bool trunk = false);
 
 /// Grouped prompt/prefill kernel for Q4S (.strata Section 4) experts.
 ///   grp_ptr_dev[n_groups]:     device array of pointers to each expert's [Q4sBlobHeader | body]
@@ -167,7 +173,7 @@ void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
                          int64_t n_embd,
                          int64_t n_ff,
                          void* stream,
-                         bool force_exact = false);
+                         bool force_exact = false, const int32_t* tiles = nullptr, int tile_count = 0);
 
 #if defined(STRATA_Q4S_BMG_AOT) || defined(STRATA_HAS_QWEN4_GDN_C16)
 // Per-layer cache offsets in 64-byte units. The prompt path checks residency

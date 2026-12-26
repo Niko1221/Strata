@@ -84,6 +84,7 @@ public:
 #if defined(STRATA_HAVE_Q4S)
     // Called once before graph capture, after all required allocations.
     void prepare_q4s_hc(size_t spare_bytes);
+    void prepare_workspace_hc(void* storage, size_t bytes);
 #endif
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
@@ -293,6 +294,8 @@ public:
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
+    /// True if the CPU must publish each plan before the verifier can read an expert.
+    bool q4s_host_plan() const { return !all_resident_ && !device_plan_ && !ep_on() && !remote_opt_; }
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
@@ -610,8 +613,11 @@ private:
     float* nat_xr_ = nullptr;     // APR: the Hadamard-rotated expert input (the shared expert and the CPU keep xm); nullptr
                                   // unless some layer's gate/up is folded
 #if defined(STRATA_HAVE_Q4S)
+    friend struct Q4sWorkspaceTest;
     bool q4s_hc_mixed_ = false;
     uint8_t* q4s_hc_ = nullptr; // Optional lossless verifier image. Prefill keeps using the BF16 projections.
+    std::vector<const uint16_t*> q4s_hc_sources_;
+    uint64_t q4s_hc_epoch_ = 0;
     float* q4s_xr_ = nullptr;     // Q4S (.strata): FWHT-128 rotated float expert input [max_t, n_embd]
     float* q4s_gu_ = nullptr;     // Q4S (.strata): gate+up scratch [max_t * top_k, 2 * n_ff]
     float* q4s_act_ = nullptr;    // Q4S (.strata): SwiGLU/S_xd + FWHT-128 scratch [max_t * top_k, n_ff]

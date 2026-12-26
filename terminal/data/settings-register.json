@@ -96808,6 +96808,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SYCL_Q4S_PARTIAL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 381,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/INTEL.md:84"
+   ],
+   "status": "research",
+   "owner": "",
+   "note": "Off by default. Set to 1 for native Qwen4 Q4S with a partial expert cache on one Battlemage GPU. Use --aux-cpus auto for stager-assisted return of borrowed slots.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SYCL_QSA_CHUNK_DOWN",
    "backends": [
     "sycl"
