@@ -339,6 +339,224 @@ class MaxTokens(unittest.TestCase):
         self.assertTrue(all("usage" not in chunk for chunk in chunks[:-1]))
         self.assertTrue(raw.endswith("data: [DONE]\n\n"))
 
+    def test_legacy_completions_token_id_prompt_logprobs_and_spec_usage(self):
+        import math
+        from serve.server_parts.openai_api import LPLines
+
+        tok = self.svc.tok
+        eos_id = next(iter(self.svc.stop_ids))
+        prompt_ids = list(tok.encode("hello", parse_special=True))
+        out_ids = list(tok.encode("ok", parse_special=True))
+        utf8_ids = list(tok.encode("🙂", parse_special=True))
+
+        class _LPEngine:
+            max_context = CTX
+            batch = 0
+            info = {}
+
+            def __init__(self, seq, emit_lp=True):
+                self.seq = seq
+                self.emit_lp = emit_lp
+                self.last = {}
+                self.last_prompt = None
+                self.lp_lines = None
+
+            def alive(self):
+                return True
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                self.last_prompt = list(ids)
+                self.lp_lines = LPLines(cancel)
+                allowed = (sampling or {}).get("allowed_token_ids") or []
+                try:
+                    for tid in self.seq[:max_new]:
+                        if self.emit_lp:
+                            if allowed:
+                                alts = " ".join(f"{a}:-2.300000" for a in allowed if a != tid)
+                                self.lp_lines.append((tid, f"LP -0.100000 {alts}".rstrip()))
+                            else:
+                                self.lp_lines.append((tid, f"LP -0.100000 {tid}:-0.100000 1:-2.300000"))
+                        yield tid
+                    if max_new > len(self.seq):
+                        if self.emit_lp:
+                            self.lp_lines.append((eos_id, f"LP -0.050000 {eos_id}:-0.050000 1:-3.000000"))
+                        yield eos_id
+                finally:
+                    self.last = {
+                        "generated": len(self.seq) + 1, "prompt_tokens": len(ids),
+                        "prompt_ms": 12.5, "decode_ms": 8.0, "finish": "stop",
+                        "reused": 3, "drafts_offered": 10, "drafts_accepted": 7,
+                    }
+
+        eng = _LPEngine(out_ids)
+        with mock.patch.object(self.svc, "engine", eng):
+            for bad in ({"prompt": []}, {"prompt": [-1]}, {"prompt": [True]},
+                        {"prompt": "hi", "logprobs": -1}, {"prompt": "hi", "logprobs": "two"}):
+                with self.subTest(bad=bad):
+                    self.assertEqual(self.post("/v1/completions", {**bad, "max_tokens": 4})[0], 400)
+
+            with mock.patch.object(tok, "tokens", ["x"] * 256, create=True):
+                self.assertEqual(self.post("/v1/completions", {
+                    "prompt": "hi", "max_tokens": 4, "logprobs": 2, "allowed_token_ids": [256],
+                })[0], 400)
+                self.assertEqual(self.post("/v1/completions", {
+                    "prompt": [256], "max_tokens": 4, "echo": True,
+                })[0], 400)
+
+            body = {"model": "m", "prompt": prompt_ids, "max_tokens": 8, "temperature": 0,
+                    "return_token_ids": True, "logprobs": 2, "return_tokens_as_token_ids": True}
+            status, res = self.post("/v1/completions", body)
+            self.assertEqual(status, 200)
+            self.assertEqual(eng.last_prompt, prompt_ids)
+            self.assertEqual(res["choices"][0]["text"], "ok")
+            self.assertEqual(res["choices"][0]["token_ids"], out_ids)
+            self.assertEqual(res["usage"]["prompt_tokens_details"], {"cached_tokens": 3})
+            self.assertEqual(res["timings"]["draft_n"], 10)
+            self.assertEqual(res["metrics"]["speculative_decoding"],
+                             {"num_draft_tokens": 10, "num_accepted_draft_tokens": 7})
+            lp = res["choices"][0]["logprobs"]
+            self.assertEqual(lp["tokens"], [f"token_id:{t}" for t in out_ids] + [f"token_id:{eos_id}"])
+            self.assertEqual(len(lp["top_logprobs"]), len(out_ids) + 1)
+            self.assertIn(f"token_id:{eos_id}", lp["top_logprobs"][-1])
+
+            # echo=True with list[int] prompt + boolean logprobs=True + allowed_token_ids renormalisation.
+            status, echoed = self.post("/v1/completions", {
+                "model": "m", "prompt": prompt_ids, "max_tokens": 8, "temperature": 0,
+                "echo": True, "logprobs": True, "allowed_token_ids": [out_ids[0], 1],
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(echoed["choices"][0]["text"], "hellook")
+            lp_norm = echoed["choices"][0]["logprobs"]
+            self.assertEqual("".join(lp_norm["tokens"]), "ok")
+            self.assertAlmostEqual(sum(math.exp(v) for v in lp_norm["top_logprobs"][0].values()), 1.0, places=5)
+
+            req = urllib.request.Request(
+                self.base + "/v1/completions",
+                data=json.dumps({**body, "stream": True, "stream_options": {"include_usage": True}}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as response:
+                raw = response.read().decode()
+            chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+            self.assertEqual("".join(c["choices"][0]["text"] for c in chunks if c["choices"]), "ok")
+            streamed_ids = [t for c in chunks for ch in c["choices"] for t in (ch.get("token_ids") or [])]
+            self.assertEqual(streamed_ids, out_ids)
+            self.assertEqual(chunks[-1]["choices"], [])
+            self.assertEqual(chunks[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 3})
+            self.assertEqual(chunks[-1]["timings"]["draft_n_accepted"], 7)
+            self.assertEqual(chunks[-1]["metrics"]["speculative_decoding"],
+                             {"num_draft_tokens": 10, "num_accepted_draft_tokens": 7})
+
+            # Parallel engine refuses logprobs for max_tokens > 1 or omitted max_tokens, allows max_tokens=1.
+            eng.batch = 2
+            self.assertEqual(self.post("/v1/completions", {"prompt": "hi", "max_tokens": 4, "logprobs": 2})[0], 400)
+            self.assertEqual(self.post("/v1/completions", {"prompt": "hi", "logprobs": 2})[0], 400)
+            self.assertEqual(self.post("/v1/completions", {"prompt": "hi", "max_tokens": 1, "logprobs": 2})[0], 200)
+            eng.batch = 0
+
+        # Stop-string partial hold flushed at EOS still aligns text, token_ids, and logprobs.
+        held_ids = list(tok.encode("okEN", parse_special=True))
+        with mock.patch.object(self.svc, "engine", _LPEngine(held_ids)):
+            status, hres = self.post("/v1/completions", {
+                "model": "m", "prompt": "hi", "max_tokens": 8, "temperature": 0,
+                "stop": ["END"], "logprobs": 2, "return_token_ids": True,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(hres["choices"][0]["text"], "okEN")
+            self.assertEqual(hres["choices"][0]["token_ids"], held_ids)
+            self.assertEqual("".join(hres["choices"][0]["logprobs"]["tokens"]), "okEN")
+
+            req = urllib.request.Request(
+                self.base + "/v1/completions",
+                data=json.dumps({
+                    "model": "m", "prompt": "hi", "max_tokens": 8, "temperature": 0,
+                    "stop": ["END"], "logprobs": 2, "return_token_ids": True, "stream": True,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as response:
+                hraw = response.read().decode()
+            hchunks = [json.loads(line[6:]) for line in hraw.splitlines() if line.startswith("data: {")]
+            self.assertEqual("".join(c["choices"][0]["text"] for c in hchunks if c["choices"]), "okEN")
+            self.assertEqual(
+                "".join(t for c in hchunks for ch in c["choices"]
+                        for t in ((ch.get("logprobs") or {}).get("tokens") or [])),
+                "okEN",
+            )
+            self.assertEqual(
+                [t for c in hchunks for ch in c["choices"] for t in (ch.get("token_ids") or [])],
+                held_ids,
+            )
+
+            # Partial hold flushed at max_tokens length limit also keeps text/ids/logprobs aligned.
+            status, lres = self.post("/v1/completions", {
+                "model": "m", "prompt": "hi", "max_tokens": len(held_ids), "temperature": 0,
+                "stop": ["END"], "logprobs": 2, "return_token_ids": True,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(lres["choices"][0]["text"], "okEN")
+            self.assertEqual(lres["choices"][0]["token_ids"], held_ids)
+            self.assertEqual("".join(lres["choices"][0]["logprobs"]["tokens"]), "okEN")
+            self.assertEqual(lres["choices"][0]["finish_reason"], "length")
+
+        # Real stop-string match must drop the stop-sequence tokens from text, token_ids, and logprobs.
+        for raw_out, expected in (("okEND", "ok"), ("EEND", "E")):
+            seq_ids = list(tok.encode(raw_out, parse_special=True))
+            exp_ids = list(tok.encode(expected, parse_special=True))
+            with self.subTest(raw_out=raw_out), mock.patch.object(self.svc, "engine", _LPEngine(seq_ids)):
+                status, sres = self.post("/v1/completions", {
+                    "model": "m", "prompt": "hi", "max_tokens": 16, "temperature": 0,
+                    "stop": ["END"], "logprobs": 2, "return_token_ids": True,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(sres["choices"][0]["text"], expected)
+                self.assertEqual(sres["choices"][0]["token_ids"], exp_ids)
+                self.assertEqual("".join(sres["choices"][0]["logprobs"]["tokens"]), expected)
+                self.assertEqual(sres["choices"][0]["finish_reason"], "stop")
+
+                req = urllib.request.Request(
+                    self.base + "/v1/completions",
+                    data=json.dumps({
+                        "model": "m", "prompt": "hi", "max_tokens": 16, "temperature": 0,
+                        "stop": ["END"], "logprobs": 2, "return_token_ids": True, "stream": True,
+                    }).encode(),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    sraw = response.read().decode()
+                schunks = [json.loads(line[6:]) for line in sraw.splitlines() if line.startswith("data: {")]
+                self.assertEqual("".join(c["choices"][0]["text"] for c in schunks if c["choices"]), expected)
+                self.assertEqual(
+                    "".join(t for c in schunks for ch in c["choices"]
+                            for t in ((ch.get("logprobs") or {}).get("tokens") or [])),
+                    expected,
+                )
+                self.assertEqual(
+                    [t for c in schunks for ch in c["choices"] for t in (ch.get("token_ids") or [])],
+                    exp_ids,
+                )
+
+        # Multi-byte UTF-8 character split across tokens must spell choices[0].text without U+FFFD and skip EOS.
+        with mock.patch.object(self.svc, "engine", _LPEngine(utf8_ids)), \
+                mock.patch.object(tok, "token_bytes", lambda tid: bytes([tid]) if tid < 256 else b"", create=True):
+            status, ures = self.post("/v1/completions", {
+                "model": "m", "prompt": "hi", "max_tokens": 8, "temperature": 0, "logprobs": 2,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(ures["choices"][0]["text"], "🙂")
+            ulp = ures["choices"][0]["logprobs"]
+            self.assertEqual("".join(ulp["tokens"]), "🙂")
+            self.assertNotIn("\ufffd", "".join(ulp["tokens"]))
+            self.assertEqual(len(ulp["tokens"]), len(utf8_ids))
+
+        # Engine that ignores logprobs= leaves choices[0].logprobs as None.
+        with mock.patch.object(self.svc, "engine", _LPEngine(out_ids, emit_lp=False)):
+            status, nres = self.post("/v1/completions", {
+                "model": "m", "prompt": "hi", "max_tokens": 8, "temperature": 0, "logprobs": 2,
+            })
+            self.assertEqual(status, 200)
+            self.assertIsNone(nres["choices"][0]["logprobs"])
+
     def test_legacy_completions_stream_options_accepted_when_asked(self):
         # include_usage is the only field OpenAI defines for it; the stream's usage chunk is there anyway
         req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps({
