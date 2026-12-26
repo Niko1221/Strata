@@ -59,7 +59,7 @@ ELASTIC_KV_INIT_CTX = 16_384        # ncx CUDA elastic KV + VMM shrinkable pool:
 SECOND_CARD_RESERVE_GIB = F.ENGINE_VRAM_MARGIN_GIB     # the engine's margin, per card
 KV_LAYER_BYTES = {"bf16": 1280, "q8_0": 672, "q4_0": 416, "fp8": 640, "k8v4": 544}      # ncx_main.cu bf16: (ATT_HD 256 + ATT_HD 256 + IDX_HD 128) * 2 = 1280 B/layer; fp8 / k8v4 listed for reference
 DSA_LAYERS = 8
-SMALL_CARD_GIB = 12.0               # a card under this starts without the drafter unless asked: its head and extra KV layer take room the experts need
+SMALL_CARD_GIB = 11.5               # a card under this starts without the drafter unless asked: 12 GB cards like RTX 5070 report 11.94 GiB (P04)
 ELASTIC_ABOVE_CTX = 262_144
 MIN_CONTEXT = 4096
 VISION_SLACK_GIB = 1.0                # a 24 GB card shows 23.5 to 23.99 GiB: it is a 24 GB card for the picture rule
@@ -100,6 +100,27 @@ def _cc_tuple(gpu: dict) -> tuple[int, int]:
         return (sm_i // 10, sm_i % 10) if sm_i >= 10 else (0, 0)
     except (TypeError, ValueError):
         return (0, 0)
+
+
+def _total_vram_gib(gpu: dict | None) -> float | None:
+    """Physical total VRAM (GiB) of `gpu`, preferring `total_vram_gb` over free-adjusted `vram_gb` (P04)."""
+    if not isinstance(gpu, dict):
+        return None
+    for k in ("total_vram_gb", "vram_gb", "vram_gib", "memory_gb", "gb"):
+        v = gpu.get(k)
+        if v is not None:
+            try:
+                f = float(v)
+                if f > 0:
+                    return f
+            except (TypeError, ValueError):
+                pass
+    mb = gpu.get("vram_mib") or gpu.get("memory_mib") or 0
+    try:
+        f = float(mb) / 1024.0
+        return f if f > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _vram_gib(gpu: dict) -> float:
@@ -486,8 +507,9 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
             vram = max(0.0, vram - float(vram_reserve_gib))
         discrete = bool(used_cards)
     card_gib = (float(vram_budget_gib) if vram_budget_gib else used_cards[0]) if discrete else None          # the CARD decides the drafting default (as the picture rule), not what the person keeps back
+    draft_gib = (max(card_gib or 0.0, _total_vram_gib(card) or 0.0) or None) if (discrete and not vram_budget_gib) else card_gib   # P04: total VRAM (not desktop-reduced free VRAM) decides drafter eligibility
     word = dmtp5_word(dmtp5) if backend != "metal" else ("on" if str(dmtp5) == "on" else "off")
-    use_dmtp5 = dmtp5_wanted(dmtp5, card_gib, unified, backend, card)
+    use_dmtp5 = dmtp5_wanted(dmtp5, draft_gib, unified, backend, card)
     refused = word == "on" and not use_dmtp5                              # `--mtp on` on a card whose engine does not draft with DMTP-5: said, not loaded
     auto_on = word is None and use_dmtp5
     vdev = vision_device(vision_device_choice, card_gib, unified, build=build)       # the CARD decides, not what the person keeps back of it
@@ -720,7 +742,8 @@ def default_drafting(build: str, gpus: list[dict], ram_gib: float, *, backend: s
             return False
     if not gpus or lead is None:
         return False
-    if not F.default_dmtp5(backend, lead, vram_gib=_vram_gib(lead)):
+    lead_vram = _total_vram_gib(lead) or _vram_gib(lead)
+    if not F.default_dmtp5(backend, lead, vram_gib=lead_vram):
         return False
     try:
         return bool(plan(build if build in F.ALL_MODEL_FILES else F.DEFAULT_BUILD, [_vram_gib(g) for g in gpus], ram_gib, ctx=ctx, vision=vision, backend=backend, card=lead)["dmtp5"])

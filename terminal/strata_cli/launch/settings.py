@@ -148,14 +148,22 @@ def unnamed_hy4_gguf_name(s) -> str | None:
 def is_hy4_gguf(s) -> bool:
     if s.family != "hy4-flash":
         return False
+    from strata_control import hy4_gguf
+    gguf_model = bool(s.model and (hy4_gguf.is_build(s.model) or hy4_gguf.is_pending_build(s.model) or hy4_gguf.is_legacy_build(s.model)))
     if s.model_path:
         path = Path(s.model_path).expanduser()
         if path.is_dir():
-            if s.model and s.model != "Q4_K_M":
+            if s.model and not gguf_model:
                 return False
             return any(f for f in path.glob("*.gguf") if not f.name.lower().startswith("mmproj"))
         return path.suffix.lower() == ".gguf"
-    return s.model == "Q4_K_M"
+    return gguf_model
+
+
+def is_hy4_gguf_local(s) -> bool:
+    """True only when a Hy4-Flash GGUF launch targets explicit local files or a local engine (--model-path / --engine-path / --pack-path).
+    Fresh downloads (`strata launch --family hy4-flash --model IQ2_CH` or choosing Hy4.1-Flash in the TUI) use the shipped `strata-hy4` shape engine + setup.py."""
+    return is_hy4_gguf(s) and bool(s.model_path or s.engine_path or s.pack_path)
 
 
 @dataclass

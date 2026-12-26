@@ -51,10 +51,12 @@ struct ServeOpts {
     double cc_gib = 40.0;    // --conversation-cache-gib
     int cc_min = 1024;       // --conversation-cache-min-tokens
     int tail_skip = 0;  // opt-in only (0 = OFF by default)
-    std::string draft = "auto";  // auto = dfly2 when the file carries the drafter; off; dfly2 (error without it)
+    std::string draft = "auto";  // auto = dfly2.1/dfly2/mtp when available; off; dfly2; dfly2.1; mtp
+    std::string draft_model;     // optional external DFly2.1 GGUF path (--draft-model); auto-discovered for GGUF models
     std::string dfly_override;   // optional flat DFLYOVR1 or DFOV0001 binary overriding model.dfly_layers.* in VRAM
     SpecCfg spec;
-    std::string vision;                   // HY4-VISION: path of Hy4-Flash-Vision.strata (--vision); empty = text only, GENI is refused
+    std::string vision;                   // HY4-VISION: path of mmproj GGUF or Vision .strata (--vision); auto-discovered for GGUF models
+    VisionMode vision_mode = VisionMode::Auto;  // auto: CPU (0 VRAM) on discrete GPUs < 22 GiB, GPU on >= 22 GiB & UMA
     int64_t image_max_pixels = 4194304;
     int primary_gpu = 0;
     std::vector<int> peer_devs;
@@ -265,9 +267,12 @@ inline int hy4_serve_main(const ServeOpts& o) {
     size_t fr = 0, tot = 0;
     HCK(hipMemGetInfo(&fr, &tot));
     fprintf(stderr, "[gpu] %s %s free %.1f / %.1f GiB\n", p.name, gpu_arch(p), fr / 1073741824.0, tot / 1073741824.0);
+    std::string eff_vision = o.vision;
+    if (eff_vision.empty() && is_gguf_file(o.model)) eff_vision = find_companion_mmproj(o.model);
+    const bool vision_uses_gpu = !eff_vision.empty() && !VisionEncoder::should_use_cpu(o.vision_mode);
     GpuModel g;
     g.primary_gpu = o.primary_gpu;
-    g.has_vision = !o.vision.empty();
+    g.has_vision = vision_uses_gpu;
     g.draft_enabled = (o.draft != "off");
     g.vram_experts_gb_cap = o.vram_experts_gb;
     g.ram_experts_gb_cap = o.ram_experts_gb;
@@ -288,7 +293,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         expert_split = true;
     }
 #endif
-    const int serve_chunk = plan_memory(o.max_ctx, o.chunk, tot, o.model, expert_split, !o.vision.empty(), (int)o.peer_devs.size(), min_peer_tot, fr, o.draft != "off");
+    const int serve_chunk = plan_memory(o.max_ctx, o.chunk, tot, o.model, expert_split, vision_uses_gpu, (int)o.peer_devs.size(), min_peer_tot, fr, o.draft != "off");
     g.planned_chunk = serve_chunk;
     double t_load0 = now_s();
     if (!load_gpu_model(g, o.model, true)) {
@@ -319,21 +324,45 @@ inline int hy4_serve_main(const ServeOpts& o) {
     DFly2 df(r);
     bool use_spec = false;
     if (o.draft != "off") {
-        if (r.Tc < 8) {
-            if (o.draft == "dfly2") {
-                fprintf(stderr, "[dfly2] chunk %d < 8; starting without drafter\n", r.Tc);
-            }
+        if (r.Tc < 8 && o.draft != "mtp") {
+            fprintf(stderr, "[dfly2] chunk %d < 8; starting without drafter\n", r.Tc);
         } else {
             size_t df_fr = 0, df_tot = 0;
             HCK(hipMemGetInfo(&df_fr, &df_tot));
-            const size_t df_need = (size_t)512 << 20;
+            std::string df_path = o.draft_model;
+            if (df_path.empty() && g.is_gguf && o.draft != "mtp") df_path = find_companion_dfly21(o.model);
+            const size_t df_need = !df_path.empty() ? ((size_t)1280 << 20) : ((size_t)512 << 20);
             if (df_fr < df_need && r.vcache_nslots > 0) r.vcache_release_vram(df_need);
-            if (df.init(err)) {
+            if (o.draft == "mtp") {
+                if (df.init_mtp(o.model, err)) {
+                    use_spec = true;
+                    r.det_mix = true;
+                } else {
+                    fprintf(stderr, "[mtp] built-in blk.42 MTP unavailable (%s); continuing without drafter\n", err.c_str());
+                    err.clear();
+                }
+            } else if (!df_path.empty()) {
+                if (df.init_gguf(df_path, err)) {
+                    use_spec = true;
+                    r.det_mix = true;
+                } else {
+                    fprintf(stderr, "[dfly2.1] external drafter unavailable (%s)\n", err.c_str());
+                    err.clear();
+                }
+            } else if (df.init(err)) {
                 use_spec = true;
                 r.det_mix = true;
             } else {
-                fprintf(stderr, "[dfly2] drafter unavailable (%s); continuing without drafter\n", err.c_str());
                 err.clear();
+            }
+            if (!use_spec && o.draft == "auto" && g.is_gguf && g.has_mtp) {
+                if (df.init_mtp(o.model, err)) {
+                    use_spec = true;
+                    r.det_mix = true;
+                } else {
+                    fprintf(stderr, "[mtp] blk.42 fallback unavailable (%s); continuing without drafter\n", err.c_str());
+                    err.clear();
+                }
             }
         }
     }
@@ -352,22 +381,24 @@ inline int hy4_serve_main(const ServeOpts& o) {
     std::string base = o.model;
     size_t sl = base.find_last_of("/\\");
     if (sl != std::string::npos) base = base.substr(sl + 1);
-    // HY4-VISION: pictures need the Vision shard; probe it now (cheap, no GPU) so INFO tells serve the truth, and load it on the first picture request (not at start)
+    // HY4-VISION: pictures need the Vision mmproj/shard; probe it now (cheap, no GPU) so INFO tells serve the truth, and load it on the first picture request (not at start)
     bool images_ok = false;
     VisionEncoder venc;
     VisionCtx vctx;
-    if (!o.vision.empty()) {
+    if (!eff_vision.empty()) {
         std::string verr;
         VisionShardInfo vprobe;
-        if (vision_probe(o.vision, vprobe, verr)) images_ok = true;
+        if (vision_probe(eff_vision, vprobe, verr)) images_ok = true;
         else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
     }
     ConvCache cc;
     if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
     const bool reuse = o.session_reuse || cc.on;
     bool dirty = false;
-    proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
-          reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
+    proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d vision_mode=%s conversation_cache=%d",
+          g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V, r.Tc,
+          reuse ? 1 : 0, use_spec ? df.drafter_name() : "none", images_ok ? 1 : 0,
+          VisionEncoder::should_use_cpu(o.vision_mode) ? "cpu" : "gpu", cc.on ? cc.parked() : -1);
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -428,12 +459,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("ERR prefill=1 is not supported");
             continue;
         }
-        // HY4-VISION: encode the pictures now (loads the shard on first use); the runner hooks fill the prompt's image rows. No KV reuse across picture requests.
+        // HY4-VISION: encode the pictures now (loads the shard/mmproj on first use); the runner hooks fill the prompt's image rows. No KV reuse across picture requests.
         if (has_images) {
             std::string ierr;
             venc.cancel = &in.stop;
-            r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs for vision weights + encode scratch
-            if (!venc.load(o.vision, ierr) || !vctx.setup(venc, r.st, q.ids, recs, r.Tc, ierr)) {
+            if (!VisionEncoder::should_use_cpu(o.vision_mode))
+                r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs only when Vision runs on GPU
+            if (!venc.load(eff_vision, ierr, o.vision_mode) || !vctx.setup(venc, r.st, q.ids, recs, r.Tc, ierr)) {
                 venc.unload();
                 if (in.stop.load()) {
                     proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
@@ -443,11 +475,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 continue;
             }
             fprintf(stderr, "[vision] %zu picture(s), %d image rows, encoded in %.2f s%s\n", recs.size(), vctx.n_rows, vctx.t_encode, venc.cpu_mode ? " (CPU)" : "");
-            // On <= 12 GB GPUs (or whenever free VRAM < 4 GiB, or CPU fallback), always unload Vision weights immediately after encoding
+            // On <= 20 GB GPUs (or whenever free VRAM < 4 GiB, or CPU fallback), always unload Vision weights immediately after encoding
             // so hot MoE experts and elastic KV keep full VRAM headroom (#6528).
             size_t vf = 0, vt = 0;
             HCK(hipMemGetInfo(&vf, &vt));
-            if (venc.cpu_mode || vt < ((size_t)15 << 30) || vf < ((size_t)4 << 30)) venc.unload();
+            if (venc.cpu_mode || (!gpu_is_uma() && vt < ((size_t)22 << 30)) || vf < ((size_t)4 << 30)) venc.unload();
             r.vis = &vctx;
         }
         // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), or parked SSD sequence

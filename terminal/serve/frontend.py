@@ -85,7 +85,16 @@ class ChatTemplate:
         env.filters.setdefault("items", _mapping_items)             # Jinja < 3.1 can remain in older source installs.
         env.globals["raise_exception"] = raise_exception
         self.source = normalize_baked_chat_template(Path(path).read_text(encoding="utf-8"))
-        self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
+        self._is_hy4 = (
+            "<tool_calls{}>" in self.source
+            or "<\uff5creasoning_mode" in self.source
+            or "<\uff5chy_start:6124c78e\uff5c>" in self.source
+            or "<\uff5chy_start:opensource\uff5c>" in self.source
+            or "<tool_call:6124c78e>" in self.source
+            or "<tool_call:opensource>" in self.source
+        )
+        # Official Hy4.1-Flash chat_template.jinja strictly accepts only 'high' and 'no_think' (no 'max').
+        self._hy4_supports_max = self._is_hy4 and ("'max'" in self.source or '"max"' in self.source)
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         tool_format = _toolformat.tool_format(self.source)
@@ -126,9 +135,9 @@ class ChatTemplate:
                                                       and not m.get("content_blocks")
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls")
                                                       and not (self._is_nemochonk and (m.get("reasoning_content") or m.get("thinking"))))]     # (NemoChonk: a turn of reasoning only is a turn, `[THINK]..[/THINK]</s>`)
-        if self._is_hy4 and kwargs:
+        if self._is_hy4 and (kwargs or tools is not None):
             from serve import hy4_dialect
-            kwargs = hy4_dialect.template_kwargs(kwargs)
+            kwargs = hy4_dialect.template_kwargs(kwargs, tools=tools, allow_max=self._hy4_supports_max)
         elif self._is_inkling2:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
@@ -317,15 +326,17 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": dsml_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
-        if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
+        if self._is_hy4:      # Hy4-Flash / Hy4.1-Flash (serve/hy4_dialect.py): supports both :6124c78e (GGUF) and :opensource (HF base)
+            from serve import hy4_dialect as _hy4d
+            hytk_sfx = _hy4d.detect_suffix(self.source)
             def hy4_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
                 messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
                 messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
                 prompt = render(messages, tools)
-                return all(f"<tool_call:opensource>strata_caps_call_{i}<arg_key:opensource>arg</arg_key:opensource><arg_value:opensource>strata_caps_arg_{i}" in prompt
+                return all(f"<tool_call{hytk_sfx}>strata_caps_call_{i}<arg_key{hytk_sfx}>arg</arg_key{hytk_sfx}><arg_value{hytk_sfx}>strata_caps_arg_{i}" in prompt
                            and f"strata_caps_result_{i}" in prompt for i in range(count))
-            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<tool_calls:opensource>")),
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", f"<tool_calls{hytk_sfx}>")),
                     "supports_tool_calls": hy4_calls(1),
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),
@@ -466,11 +477,11 @@ def _flag(value) -> bool:
 
 
 def preserve_kwargs(chat_template_kwargs) -> dict:
-    """`preserve_thinking` / `preserve_reasoning` -> the template's kwargs, under BOTH names.
+    """`preserved_thinking` / `preserve_thinking` / `preserve_reasoning` -> the template's kwargs, under ALL THREE names.
 
-    Two names exist for one thing and the templates differ: the `--reasoning-preserve` /
-    `--no-reasoning-preserve` set `preserve_reasoning` (common/arg.cpp), while Qwen's own templates test
-    `preserve_thinking`; the fixed Qwen templates accept either.  Both are set to the same value, so a request
+    Multiple names exist for one thing and the templates differ: `--reasoning-preserve` / `--no-reasoning-preserve` set
+    `preserve_reasoning` (common/arg.cpp), Qwen's own templates test `preserve_thinking`, and Hy4.1-Flash's official
+    `chat_template.jinja` tests `preserved_thinking` (with a `d`). All three are set to the same value, so a request
     means the same thing whichever template the pack carries.
 
     False drops the reasoning of the turns BEFORE the current one and keeps the current turn's (the tool-call loop
@@ -478,10 +489,10 @@ def preserve_kwargs(chat_template_kwargs) -> dict:
     is also the standard default, so this only ever narrows."""
     if not isinstance(chat_template_kwargs, dict):
         return {}
-    for key in ("preserve_reasoning", "preserve_thinking"):
+    for key in ("preserved_thinking", "preserve_reasoning", "preserve_thinking"):
         if key in chat_template_kwargs:
             keep = _flag(chat_template_kwargs[key])
-            return {"preserve_thinking": keep, "preserve_reasoning": keep}
+            return {"preserve_thinking": keep, "preserve_reasoning": keep, "preserved_thinking": keep}
     return {}
 
 
@@ -996,7 +1007,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
 # Names the renderer or the thinking-level mapping already own (a client's `chat_template_kwargs` may not set them directly),
 # and the two history switches that change what the model sees of earlier turns: those are #4932's (and #5346's) to add.
 _RESERVED_TEMPLATE_KWARGS = frozenset({"messages", "tools", "add_generation_prompt", "enable_thinking", "reasoning_effort",
-                                       "thinking_mode", "preserve_thinking", "preserve_reasoning"})
+                                       "thinking_mode", "preserve_thinking", "preserve_reasoning", "preserved_thinking"})
 
 
 def custom_template_kwargs(ctk: dict) -> dict:

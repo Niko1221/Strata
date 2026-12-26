@@ -72,7 +72,7 @@ def supported_here(platform: str | None = None) -> bool:
 #: f-ink-b70 e3b494577a on devcloud2: all five packs identical); Qwen3.8-Flash-Next waits for QFN-B70's B70 gate (flip when it passes); Hy4-Flash only if a gated Windows Intel engine exists.  Linux is on for all.
 INKLING_SYCL_WINDOWS_SHIPPED = True
 QWEN_SYCL_WINDOWS_SHIPPED = True
-HY4_SYCL_WINDOWS_SHIPPED = False
+HY4_SYCL_WINDOWS_SHIPPED = True
 QWEN4_SYCL_WINDOWS_SHIPPED = True
 #: The Qwen packs that ship on Windows Intel, each with its drafting (QFN-B70's gates on the B70 with the shipping package, coordinator decision 2026-12-03): Coder IQ1_M is bit-identical to the first Windows build on
 #: 7 of 7 prompts with --spec 2 and with spec off, so it runs with --spec 2 and the suffix drafter on (True; 64 tok/s decode).  IQ2_XS and IQ3_S are deterministic (45-51 and 39-45 tok/s) but --spec 2 with the drafter

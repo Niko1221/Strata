@@ -156,7 +156,7 @@ test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and U
   assert.match(models, /!isHy4Selected \? <Btn icon="gauge"/);
   assert.match(guided, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);
   assert.match(settings, /HY4_HIDDEN_FIELDS/);
-  assert.match(settings, /isHy4 \? \['dfly2', 'off'\]/);
+  assert.match(settings, /isHy4 \? \['dfly2\.1', 'dfly2', 'mtp', 'off'\]/);
   assert.match(sidebar, /nativeFamily\?\.title \?\? nativeCurrent\?\.label/);
 });
 

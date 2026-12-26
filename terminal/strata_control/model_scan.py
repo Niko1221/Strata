@@ -256,7 +256,7 @@ def build_sets(setup=None) -> list[dict]:
                 from strata_control import hy4_family
                 fam = hy4_family.FAMILY
                 builds = list(mod.BUILDS)
-                names_of = lambda b: mod.files_of(b, True)
+                names_of = lambda b: mod.files_of(b, True, dfly=True)
             elif modname == "ling32_family":
                 builds = [mod.BUILD]
                 names_of = lambda b: mod.files_of(b)

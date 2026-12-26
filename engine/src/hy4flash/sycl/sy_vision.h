@@ -14,9 +14,48 @@
 
 #include "hy4_io.h"
 #include "hy4_vision.h"
+#include "strata/artifact/gguf_reader.hpp"
 #include "sy_common.h"
+#include "sy_vision_cpu.h"
 
 namespace hy4s {
+
+enum class VisionMode : int { Auto = 0, Cpu = 1, Gpu = 2 };
+
+inline bool vision_probe_any(const std::string& path, hy4::VisionShardInfo& vi, bool& is_gguf, std::string& err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    char magic[4] = {};
+    const bool looks_gguf = (f && std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "GGUF", 4) == 0);
+    if (f) std::fclose(f);
+    if (looks_gguf) {
+        try {
+            strata::GgufFile gf(path);
+            const auto* arch = gf.get("general.architecture");
+            const auto* proj = gf.get("clip.projector_type");
+            if (!arch || arch->s != "clip" || !proj || proj->s != "hy_v4_flash") {
+                err = "GGUF is not a Hy4.1-flash mmproj vision encoder";
+                return false;
+            }
+            if (const auto* v = gf.get("clip.vision.patch_size")) vi.c.patch = (int)v->u;
+            if (const auto* v = gf.get("clip.vision.embedding_length")) vi.c.hidden = (int)v->u;
+            if (const auto* v = gf.get("clip.vision.feed_forward_length")) vi.c.ffn = (int)v->u;
+            if (const auto* v = gf.get("clip.vision.block_count")) vi.c.layers = (int)v->u;
+            if (const auto* v = gf.get("clip.vision.attention.head_count")) vi.c.heads = (int)v->u;
+            if (const auto* v = gf.get("clip.vision.projection_dim")) vi.c.out_hidden = (int)v->u;
+            if (const auto* v = gf.get("clip.vision.spatial_merge_size")) vi.c.merge = (int)v->u;
+            if (const auto* v = gf.get("clip.vision.attention.layer_norm_epsilon")) vi.c.eps = (float)v->num();
+            vi.c.pos_edge = 128;
+            is_gguf = true;
+            return true;
+        } catch (const std::exception& e) {
+            err = std::string("mmproj GGUF probe failed: ") + e.what();
+            return false;
+        }
+    }
+    is_gguf = false;
+    return hy4::vision_probe(path, vi, err);
+}
+
 namespace vit {
 
 constexpr int VA_HD = 72;  // head dimension (1152 / 16)
@@ -55,6 +94,26 @@ inline void posemb(const half* tab, float* out, int gh, int gw, int edge, float 
         for (int c = (int)it.get_local_id(0); c < D; c += 256) {
             const float a = (float)t[((size_t)y0 * edge + x0) * D + c], b = (float)t[((size_t)y0 * edge + x1) * D + c];
             const float cc = (float)t[((size_t)y1 * edge + x0) * D + c], d = (float)t[((size_t)y1 * edge + x1) * D + c];
+            out[(size_t)p * D + c] = (1.f - ly) * ((1.f - lx) * a + lx * b) + ly * ((1.f - lx) * cc + lx * d);
+        }
+    });
+}
+// F32 position grid (NO leading CLS row — exact 128x128 = 16,384 rows from mmproj-Hy4.1-flash-bf16.gguf)
+inline void posemb_f32_nocls(const float* tab, float* out, int gh, int gw, int edge, float sy, float sx, int D) {
+    Q().parallel_for(NR((size_t)gh * gw, 256), [=](sycl::nd_item<1> it) {
+        const int p = (int)it.get_group(0);
+        const int y = p / gw, x = p % gw;
+        float fy = sy * ((float)y + 0.5f) - 0.5f, fx = sx * ((float)x + 0.5f) - 0.5f;
+        if (fy < 0.f) fy = 0.f;
+        if (fx < 0.f) fx = 0.f;
+        int y0 = (int)fy, x0 = (int)fx;
+        const int y1 = y0 < edge - 1 ? y0 + 1 : y0, x1 = x0 < edge - 1 ? x0 + 1 : x0;
+        if (y0 > edge - 1) y0 = edge - 1;
+        if (x0 > edge - 1) x0 = edge - 1;
+        const float ly = fy - (float)y0, lx = fx - (float)x0;
+        for (int c = (int)it.get_local_id(0); c < D; c += 256) {
+            const float a = tab[((size_t)y0 * edge + x0) * D + c], b = tab[((size_t)y0 * edge + x1) * D + c];
+            const float cc = tab[((size_t)y1 * edge + x0) * D + c], d = tab[((size_t)y1 * edge + x1) * D + c];
             out[(size_t)p * D + c] = (1.f - ly) * ((1.f - lx) * a + lx * b) + ly * ((1.f - lx) * cc + lx * d);
         }
     });
@@ -172,6 +231,84 @@ inline void gemm(const half* X, const half* W, const float* bias, half* Yh, floa
         });
     });
     return;
+    }
+#endif
+#ifdef HY4S_ENABLE_SG16_XMX
+    if (dev_caps().has_xmx_sg16) {
+        namespace xm = sycl::ext::oneapi::experimental::matrix;
+        // Xe2 SG16 XMX 8x16x16 DPAS: 8 SG16 waves/WG (128 threads) cover 64x64 output tile!
+        const int nbm = (M + 63) / 64, nbn = (N + 63) / 64;
+        Q().submit([&](sycl::handler& h) {
+            sycl::local_accessor<half, 1> sB(64 * 64, h);
+            sycl::local_accessor<float, 1> sE(8 * 8 * 16, h);
+            h.parallel_for(sycl::nd_range<1>((size_t)nbm * nbn * 128, 128), [=](sycl::nd_item<1> it) REQD_SG16 {
+                const int gid = (int)it.get_group(0);
+                const int bn = gid % nbn, bm = gid / nbn;
+                const int tid = (int)it.get_local_id(0);
+                auto sg = it.get_sub_group();
+                const int sgi = tid >> 4, lane = tid & 15;
+                const int m0 = bm * 64 + sgi * 8;
+                const bool active = m0 < M;
+                xm::joint_matrix<sycl::sub_group, half, xm::use::a, 8, 16, xm::layout::row_major> ma;
+                xm::joint_matrix<sycl::sub_group, half, xm::use::b, 16, 16, xm::layout::ext_intel_packed> mb;
+                xm::joint_matrix<sycl::sub_group, float, xm::use::accumulator, 8, 16> mc[4];
+                for (int j = 0; j < 4; ++j) xm::joint_matrix_fill(sg, mc[j], 0.0f);
+                half* sb_ptr = &sB[0];
+                auto sB_mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sb_ptr);
+                for (int k0 = 0; k0 < K; k0 += 64) {
+                    const int kl = sycl::min(64, K - k0);
+                    // 128 threads load 64 rows x 64 cols into VNNI-packed [kl/2][128]
+                    const int r_loc = tid >> 1;  // 0..63
+                    const int half_k = tid & 1;  // 0 or 1
+                    const int n_row = bn * 64 + r_loc;
+                    for (int kk = half_k * 32; kk < kl && kk < (half_k + 1) * 32; kk += 2) {
+                        if (n_row < N) {
+                            const half* wp = W + (size_t)n_row * K + k0 + kk;
+                            sb_ptr[(kk >> 1) * 128 + r_loc * 2 + 0] = wp[0];
+                            sb_ptr[(kk >> 1) * 128 + r_loc * 2 + 1] = wp[1];
+                        } else {
+                            sb_ptr[(kk >> 1) * 128 + r_loc * 2 + 0] = (half)0.f;
+                            sb_ptr[(kk >> 1) * 128 + r_loc * 2 + 1] = (half)0.f;
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (active) {
+                        for (int s = 0; s < (kl >> 4); ++s) {
+                            auto xp = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(const_cast<half*>(X + (size_t)m0 * K + k0 + s * 16));
+                            xm::joint_matrix_load(sg, ma, xp, (size_t)K);
+                            for (int j = 0; j < 4; ++j) {
+                                xm::joint_matrix_load(sg, mb, sB_mp + (size_t)(s * 8) * 128 + j * 32, (size_t)128);
+                                xm::joint_matrix_mad(sg, mc[j], ma, mb, mc[j]);
+                            }
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+                float* se = &sE[sgi * 128];
+                auto se_mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(se);
+                for (int j = 0; j < 4; ++j) {
+                    if (active) xm::joint_matrix_store(sg, mc[j], se_mp, (size_t)16, xm::layout::row_major);
+                    sycl::group_barrier(sg);
+                    const int n = bn * 64 + j * 16 + lane;
+                    if (active && n < N) {
+                        const float bv = bias ? bias[n] : 0.f;
+                        for (int i = 0; i < 8; ++i) {
+                            const int m = m0 + i;
+                            if (m >= M) continue;
+                            const float v = se[i * 16 + lane] + bv;
+                            if constexpr (EPI == EPI_H) Yh[(size_t)m * N + n] = (half)v;
+                            else if constexpr (EPI == EPI_GELU_TANH) Yh[(size_t)m * N + n] = (half)gelu_tanh_f(v);
+                            else if constexpr (EPI == EPI_GELU_ERF) Yh[(size_t)m * N + n] = (half)gelu_erf_f(v);
+                            else if constexpr (EPI == EPI_RES_ADD) Yf[(size_t)m * N + n] += v;
+                            else if constexpr (EPI == EPI_RES_SET_POS) Yf[(size_t)m * N + n] = v + pe[(size_t)m * N + n];
+                            else Yf[(size_t)(m + m / ow) * N + n] = v;
+                        }
+                    }
+                    sycl::group_barrier(sg);
+                }
+            });
+        });
+        return;
     }
 #endif
     // Portable SG32 tiled GEMM fallback (Xe2 Battlemage / Core Ultra iGPU)
@@ -358,10 +495,14 @@ inline void fix_pool(half* pooled, int g_lo, int n, float theta, RopeDev rd) {
 // =============================================================================================================================================================================
 struct VisionEncoder {
     hy4::VisionShardInfo vi;
-    uint8_t* h_w = nullptr;  // Section 1 of the shard in pinned host memory
+    uint8_t* h_w = nullptr;  // Section 1 of the shard (or converted GGUF mmproj FP16/F32 tensors) in pinned host memory
     uint8_t* arena = nullptr;
     size_t arena_cap = 0, arena_pos = 0;
     bool loaded = false;
+    bool is_gguf = false;
+    bool use_cpu = false;
+    VisionMode mode = VisionMode::Auto;
+    vit_cpu::CpuVisionEncoder cpu_enc;
     double t_load = 0;
     bool gelu_tanh_ffn = true;
     const std::atomic<bool>* cancel = nullptr;  // set by serve: STOP during the encode ends it at the next layer
@@ -387,22 +528,78 @@ struct VisionEncoder {
         fclose(f);
     }
 
-    bool load(const std::string& path, std::string& err) {
+    // Decide CPU (0 VRAM) vs GPU Vision according to explicit --vision-mode or auto VRAM threshold (< 22 GiB discrete -> CPU; >= 24 GiB / UMA -> GPU).
+    static bool choose_cpu_mode(VisionMode m) {
+        if (m == VisionMode::Cpu) return true;
+        if (m == VisionMode::Gpu) return false;
+        const size_t vram = dev_caps().global_mem;
+        return vram < (22ull << 30);
+    }
+
+    bool load(const std::string& path, std::string& err, VisionMode m = VisionMode::Auto) {
         if (loaded) return true;
-        if (!hy4::vision_probe(path, vi, err)) return false;
+        mode = m;
+        if (!vision_probe_any(path, vi, is_gguf, err)) return false;
+        use_cpu = is_gguf && choose_cpu_mode(mode);
+        if (use_cpu) {
+            const double t0 = vit::tnow();
+            if (!cpu_enc.load_gguf(path, err)) return false;
+            loaded = true;
+            t_load = vit::tnow() - t0;
+            fprintf(stderr, "[vision] mode=cpu (0 B VRAM, GPU VRAM %.1f GiB), loaded %s in %.2f s\n",
+                    dev_caps().global_mem / 1073741824.0, path.c_str(), t_load);
+            return true;
+        }
         gelu_tanh_ffn = vi.c.gelu_tanh_ffn;
         if (const char* g = std::getenv("HY4_VIT_GELU")) gelu_tanh_ffn = std::string(g) != "erf";
         const double t0 = vit::tnow();
-        h_w = halloc<uint8_t>(vi.sec1_len + 4096);
-        hy4::AlignedFile af;
-        if (!af.open(path, false)) { err = "cannot open the vision shard"; return false; }
-        if (af.read_at(vi.sec1_off, h_w, vi.sec1_len) < vi.sec1_len) { err = "short read of the vision shard"; af.close(); return false; }
-        af.close();
-        arena_cap = 96ull << 20;
+        if (is_gguf) {
+            // Load mmproj-Hy4.1-flash-bf16.gguf into pinned host memory, converting BF16 2D/4D matrices -> FP16 for fast XMX/SYCL GEMM!
+            try {
+                strata::GgufFile gf(path);
+                vi.T.clear();
+                size_t total_b = 0;
+                for (const auto& t : gf.tensors()) {
+                    size_t elems = 1;
+                    for (auto d : t.shape) elems *= (size_t)d;
+                    const size_t nb = (t.type == 0u) ? (elems * 4) : (elems * 2);
+                    hy4::VitTensor vt;
+                    vt.off = (total_b + 255u) & ~(size_t)255u;
+                    vt.bytes = nb;
+                    total_b = vt.off + nb;
+                    vi.T[t.name] = vt;
+                }
+                vi.sec1_len = total_b;
+                h_w = halloc<uint8_t>(total_b + 4096);
+                for (const auto& t : gf.tensors()) {
+                    const uint8_t* src = gf.tensor_data(t);
+                    const hy4::VitTensor& vt = vi.T[t.name];
+                    if (t.type == 0u || t.type == 1u) {
+                        std::memcpy(h_w + vt.off, src, vt.bytes);
+                    } else if (t.type == 30u) {
+                        const size_t elems = vt.bytes / 2;
+                        const uint16_t* sb = reinterpret_cast<const uint16_t*>(src);
+                        half* dh = reinterpret_cast<half*>(h_w + vt.off);
+                        for (size_t i = 0; i < elems; ++i) dh[i] = static_cast<half>(vit_cpu::bf16_to_f32(sb[i]));
+                    }
+                }
+            } catch (const std::exception& e) {
+                err = std::string("mmproj GPU load failed: ") + e.what();
+                return false;
+            }
+        } else {
+            h_w = halloc<uint8_t>(vi.sec1_len + 4096);
+            hy4::AlignedFile af;
+            if (!af.open(path, false)) { err = "cannot open the vision shard"; return false; }
+            if (af.read_at(vi.sec1_off, h_w, vi.sec1_len) < vi.sec1_len) { err = "short read of the vision shard"; af.close(); return false; }
+            af.close();
+        }
+        arena_cap = 128ull << 20;  // 128 MiB device staging arena (handles F32 16384*1152 = 75.5 MiB pos table cleanly!)
         arena = dalloc<uint8_t>(arena_cap);
         loaded = true;
         t_load = vit::tnow() - t0;
-        fprintf(stderr, "[vision] shard in pinned host memory: %.2f GB in %.2f s (device arena %.0f MiB)\n", vi.sec1_len / 1e9, t_load, arena_cap / 1048576.0);
+        fprintf(stderr, "[vision] mode=gpu (%s) in pinned host memory: %.2f GB in %.2f s (device arena %.0f MiB)\n",
+                is_gguf ? "mmproj-gguf" : "strata", vi.sec1_len / 1e9, t_load, arena_cap / 1048576.0);
         return true;
     }
     void arena_reset() { arena_pos = 0; }
@@ -436,6 +633,13 @@ struct VisionEncoder {
         if (!loaded) {
             err = "vision shard not loaded";
             return false;
+        }
+        if (use_cpu) {
+            std::vector<float> h_rows;
+            if (!cpu_enc.encode_host(rgb, h, w, h_rows, cancel, err)) return false;
+            h2d(rows_out, h_rows.data(), h_rows.size() * sizeof(float));
+            wait();
+            return true;
         }
         const hy4::VitCfg& c = vi.c;
         const int P = c.patch, D = c.hidden, NH = c.heads, FF = c.ffn, OD = c.out_hidden;
@@ -483,9 +687,14 @@ struct VisionEncoder {
         vit::patchify(d_rgb, d_pix, w, gw, N);
         arena_reset();
         const float sy = (float)(1.0 / (((double)gh + 0.1) / (double)c.pos_edge)), sx = (float)(1.0 / (((double)gw + 0.1) / (double)c.pos_edge));
-        vit::posemb(wh("vit.embeddings.position_embedding.weight"), d_pe, gh, gw, c.pos_edge, sy, sx, D);
-        arena_reset();  // (the position table is consumed by the kernel above before the next copy: in-order queue)
-        gemm(vit::EPI_RES_SET_POS, d_pix, wh("vit.embeddings.patch_embedding.weight"), wf("vit.embeddings.patch_embedding.bias"), nullptr, d_x, d_pe, N, D, 768);
+        if (is_gguf) {
+            vit::posemb_f32_nocls(wf("v.position_embd.weight"), d_pe, gh, gw, c.pos_edge, sy, sx, D);
+        } else {
+            vit::posemb(wh("vit.embeddings.position_embedding.weight"), d_pe, gh, gw, c.pos_edge, sy, sx, D);
+        }
+        arena_reset();
+        gemm(vit::EPI_RES_SET_POS, d_pix, wh(is_gguf ? "v.patch_embd.weight" : "vit.embeddings.patch_embedding.weight"),
+             wf(is_gguf ? "v.patch_embd.bias" : "vit.embeddings.patch_embedding.bias"), nullptr, d_x, d_pe, N, D, 768);
         if (!dump_dir.empty()) dump_x("emb0", d_x, N, D);
         const float scale = 1.0f / std::sqrt((float)(D / NH));
         for (int il = 0; il < c.layers; ++il) {
@@ -495,25 +704,25 @@ struct VisionEncoder {
                 return false;
             }
             arena_reset();
-            const std::string p = "vit.layers." + std::to_string(il) + ".";
-            vit::ln(d_x, wf(p + "input_layernorm.weight"), wf(p + "input_layernorm.bias"), d_h, D, c.eps, N);
-            gemm(vit::EPI_H, d_h, wh(p + "self_attn.q_proj.weight"), wf(p + "self_attn.q_proj.bias"), d_q, nullptr, nullptr, N, D, D);
-            gemm(vit::EPI_H, d_h, wh(p + "self_attn.k_proj.weight"), wf(p + "self_attn.k_proj.bias"), d_k, nullptr, nullptr, N, D, D);
-            gemm(vit::EPI_H, d_h, wh(p + "self_attn.v_proj.weight"), wf(p + "self_attn.v_proj.bias"), d_v, nullptr, nullptr, N, D, D);
+            const std::string p = is_gguf ? ("v.blk." + std::to_string(il) + ".") : ("vit.layers." + std::to_string(il) + ".");
+            vit::ln(d_x, wf(p + (is_gguf ? "ln1.weight" : "input_layernorm.weight")), wf(p + (is_gguf ? "ln1.bias" : "input_layernorm.bias")), d_h, D, c.eps, N);
+            gemm(vit::EPI_H, d_h, wh(p + (is_gguf ? "attn_q.weight" : "self_attn.q_proj.weight")), wf(p + (is_gguf ? "attn_q.bias" : "self_attn.q_proj.bias")), d_q, nullptr, nullptr, N, D, D);
+            gemm(vit::EPI_H, d_h, wh(p + (is_gguf ? "attn_k.weight" : "self_attn.k_proj.weight")), wf(p + (is_gguf ? "attn_k.bias" : "self_attn.k_proj.bias")), d_k, nullptr, nullptr, N, D, D);
+            gemm(vit::EPI_H, d_h, wh(p + (is_gguf ? "attn_v.weight" : "self_attn.v_proj.weight")), wf(p + (is_gguf ? "attn_v.bias" : "self_attn.v_proj.bias")), d_v, nullptr, nullptr, N, D, D);
             vit::attention(d_q, d_k, d_v, d_h, N, D, scale);
-            gemm(vit::EPI_RES_ADD, d_h, wh(p + "self_attn.o_proj.weight"), wf(p + "self_attn.o_proj.bias"), nullptr, d_x, nullptr, N, D, D);
-            vit::ln(d_x, wf(p + "post_attention_layernorm.weight"), wf(p + "post_attention_layernorm.bias"), d_h, D, c.eps, N);
-            gemm(gelu_tanh_ffn ? vit::EPI_GELU_TANH : vit::EPI_GELU_ERF, d_h, wh(p + "mlp.dense_h_to_4h.weight"), wf(p + "mlp.dense_h_to_4h.bias"), d_ff, nullptr, nullptr, N, FF, D);
-            gemm(vit::EPI_RES_ADD, d_ff, wh(p + "mlp.dense_4h_to_h.weight"), wf(p + "mlp.dense_4h_to_h.bias"), nullptr, d_x, nullptr, N, D, FF);
+            gemm(vit::EPI_RES_ADD, d_h, wh(p + (is_gguf ? "attn_out.weight" : "self_attn.o_proj.weight")), wf(p + (is_gguf ? "attn_out.bias" : "self_attn.o_proj.bias")), nullptr, d_x, nullptr, N, D, D);
+            vit::ln(d_x, wf(p + (is_gguf ? "ln2.weight" : "post_attention_layernorm.weight")), wf(p + (is_gguf ? "ln2.bias" : "post_attention_layernorm.bias")), d_h, D, c.eps, N);
+            gemm(gelu_tanh_ffn ? vit::EPI_GELU_TANH : vit::EPI_GELU_ERF, d_h, wh(p + (is_gguf ? "ffn_up.weight" : "mlp.dense_h_to_4h.weight")), wf(p + (is_gguf ? "ffn_up.bias" : "mlp.dense_h_to_4h.bias")), d_ff, nullptr, nullptr, N, FF, D);
+            gemm(vit::EPI_RES_ADD, d_ff, wh(p + (is_gguf ? "ffn_down.weight" : "mlp.dense_4h_to_h.weight")), wf(p + (is_gguf ? "ffn_down.bias" : "mlp.dense_4h_to_h.bias")), nullptr, d_x, nullptr, N, D, FF);
             if (!dump_dir.empty()) dump_x("L" + std::to_string(il), d_x, N, D);
         }
         // adapter
         arena_reset();
-        vit::rms_merge(d_x, wf("vit.perceive.norm.weight"), d_A, gw, D, c.eps, N);
-        gemm(vit::EPI_GELU_ERF, d_A, wh("vit.perceive.proj.0.weight"), wf("vit.perceive.proj.0.bias"), d_mid, nullptr, nullptr, M2, D * 4, D * 4);
+        vit::rms_merge(d_x, wf(is_gguf ? "mm.pre_norm.weight" : "vit.perceive.norm.weight"), d_A, gw, D, c.eps, N);
+        gemm(vit::EPI_GELU_ERF, d_A, wh(is_gguf ? "mm.0.weight" : "vit.perceive.proj.0.weight"), wf(is_gguf ? "mm.0.bias" : "vit.perceive.proj.0.bias"), d_mid, nullptr, nullptr, M2, D * 4, D * 4);
         arena_reset();
-        gemm(vit::EPI_F32_ROWMAP, d_mid, wh("vit.perceive.proj.2.weight"), wf("vit.perceive.proj.2.bias"), nullptr, rows_out, nullptr, M2, OD, D * 4, ow);
-        vit::fill_newline(rows_out, wf("vit.perceive.image_newline"), oh, ow, OD);
+        gemm(vit::EPI_F32_ROWMAP, d_mid, wh(is_gguf ? "mm.2.weight" : "vit.perceive.proj.2.weight"), wf(is_gguf ? "mm.2.bias" : "vit.perceive.proj.2.bias"), nullptr, rows_out, nullptr, M2, OD, D * 4, ow);
+        vit::fill_newline(rows_out, wf(is_gguf ? "v.image_newline" : "vit.perceive.image_newline"), oh, ow, OD);
         free_ws();
         return true;
     }

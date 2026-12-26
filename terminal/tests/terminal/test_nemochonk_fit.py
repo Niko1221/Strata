@@ -252,6 +252,7 @@ RTX5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "arch": "120", "vram_g
 PRO6000 = {"index": 0, "name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "arch": "120", "vram_gb": 95.0}
 RTX5080 = {"index": 0, "name": "NVIDIA GeForce RTX 5080", "arch": "120", "vram_gb": 15.5}
 RTX5070_12 = {"index": 0, "name": "NVIDIA GeForce RTX 5070", "arch": "120", "vram_gb": 11.5}
+RTX5060_8 = {"index": 0, "name": "NVIDIA GeForce RTX 5060 Ti", "arch": "120", "vram_gb": 7.9}
 RTX3090 = {"index": 0, "name": "NVIDIA GeForce RTX 3090", "arch": "86", "vram_gb": 23.6}
 RTX3060 = {"index": 0, "name": "NVIDIA GeForce RTX 3060", "arch": "86", "vram_gb": 11.8}
 RTX4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "arch": "89", "vram_gb": 23.5}
@@ -304,12 +305,20 @@ class DraftingDefault(unittest.TestCase):
         self.assertFalse(F.DEFAULT_DMTP5)                                   # unknown discrete card stays off
         self.assertEqual(F.DRAFT_HOLD_DMTP5_GIB, 0.35)
         self.assertEqual(N.DMTP5_VRAM_GIB, 0.35)
-        for backend, c in (("cuda", RTX5090), ("cuda", PRO6000), ("cuda", RTX5080), ("cuda", RTX4090), ("cuda", RTX3090), ("cuda", V100_16),
+        for backend, c in (("cuda", RTX5090), ("cuda", PRO6000), ("cuda", RTX5080), ("cuda", RTX5070_12), ("cuda", RTX4090), ("cuda", RTX3090), ("cuda", V100_16),
                            ("hip", R9700), ("rocm", R9700), ("hip", RX9070_16), ("hip", RX7900), ("hip", RX7900_XT), ("sycl", B70)):
             self.assertTrue(F.default_dmtp5(backend, c), (backend, c["name"]))
         # Sub-threshold VRAM / unsupported cards stay OFF by default
-        for backend, c in (("cuda", RTX3060), ("cuda", RTX5070_12), ("cuda", TITAN_V), ("cuda", RTX2080), ("hip", RX6700), ("sycl", B580), ("sycl", RTX5090), ("cuda", None)):
+        for backend, c in (("cuda", RTX3060), ("cuda", RTX5060_8), ("cuda", TITAN_V), ("cuda", RTX2080), ("hip", RX6700), ("sycl", B580), ("sycl", RTX5090), ("cuda", None)):
             self.assertFalse(F.default_dmtp5(backend, c), (backend, c and c["name"]))
+        # P04: busy-desktop cards decide drafter eligibility from total VRAM, not free VRAM
+        busy_5070 = {**RTX5070_12, "vram_gb": 10.2, "total_vram_gb": 11.94}
+        busy_4090 = {**RTX4090, "vram_gb": 19.5, "total_vram_gb": 23.5}
+        self.assertTrue(N.plan("GSQ-RCO-IQ2_S", [busy_5070["vram_gb"]], 64.0, card=busy_5070, backend="cuda")["dmtp5"])
+        self.assertTrue(N.plan("GSQ-RCO-IQ3_S", [busy_4090["vram_gb"]], 64.0, card=busy_4090, backend="cuda")["dmtp5"])
+        self.assertTrue(N.default_drafting("GSQ-RCO-IQ2_S", [busy_5070], 64.0, backend="cuda"))
+        self.assertTrue(N.default_drafting("GSQ-RCO-IQ3_S", [busy_4090], 64.0, backend="cuda"))
+        self.assertFalse(N.plan("GSQ-RCO-IQ2_XXS", [RTX5060_8["vram_gb"]], 64.0, card=RTX5060_8, backend="cuda")["dmtp5"])
         self.assertTrue(F.default_dmtp5("hip", STRIX_HALO, unified=True))
         self.assertTrue(F.default_dmtp5("hip", None, unified=True))         # Strix Halo unified pool
         self.assertTrue(F.default_dmtp5("cuda", GB10, unified=True))

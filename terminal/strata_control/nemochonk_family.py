@@ -114,11 +114,11 @@ BUILD_CREDIT = {
 }
 
 # ---- GSQ-RCO GGUF builds (official ISTA-DASLab non-uniform GGUFs; unified ncx runtime) ----
-#: Published at ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ 113bcf6123ac (URL pinned in data/nemochonk-sources.json).
+#: Published at ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ e91443894077 (URL pinned in data/nemochonk-sources.json).
 GSQRCO_RELEASED = True
 GSQRCO_SOURCE_BASE = ""
 GSQRCO_REPO = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
-GSQRCO_REVISION = "113bcf6123acaa456a3cba0e9427f029387358e4"
+GSQRCO_REVISION = "e91443894077fb5c48c426c242fe05e277bf9137"
 GSQRCO_SHOW_ENV = "STRATA_NEMOCHONK_GSQRCO_SHOW"
 GSQRCO_SOURCE_ENV = "STRATA_NEMOCHONK_GSQRCO_SOURCE"
 #: Recommended GGUFs for NemoChonk, ordered smartest (IQ3_S, 99.9%) -> smallest (IQ2_XXS, 26.21 GiB).
@@ -138,7 +138,7 @@ GSQRCO_MODEL_FILES = {
     "GSQ-RCO-IQ2_XS": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf",
     "GSQ-RCO-IQ2_XXS": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
 }
-#: Exact verified byte sizes & SHA-256 hashes from ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ 113bcf6123ac.
+#: Exact verified byte sizes & SHA-256 hashes from ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ e91443894077.
 GSQRCO_FILES = {
     "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf": (39_965_122_144, "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"),
     "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf": (37_009_231_456, "2cf406d8e2e4d1ac09012c77a5e47a0933ff91d2a80b174dffa053b067285276"),
@@ -268,8 +268,8 @@ METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the
 #:   windows-x86_64: cuda, hip        linux-x86_64: cuda, hip        linux-aarch64: cuda (DGX Spark)        macos-arm64: metal (no pictures: nemochonk_family.METAL_NO_PICTURES_WORDS)
 #: sycl (Intel Arc) is False on EVERY row in 0.2.35 and says SYCL_LATER_WORDS.
 SHIPPED_BACKENDS = {
-    "windows-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},       # 0.2.35: AMD (HIP, RDNA2-4 + Strix Halo) and Intel Arc B70 (SYCL, ncsy engine); each is still offered only where the feed has the engine row
-    "linux-x86_64": {"cuda": True, "hip": True, "sycl": False, "metal": False},        # 0.2.35: AMD (HIP) when the feed has the Linux row (engine_offered); Intel Arc on Linux is a later version
+    "windows-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},       # 0.2.35+: AMD (HIP, RDNA2-4 + Strix Halo) and Intel Arc B70 (SYCL, ncsy engine); each is still offered only where the feed has the engine row
+    "linux-x86_64": {"cuda": True, "hip": True, "sycl": True, "metal": False},         # 0.2.44 (P11): AMD (HIP) and Intel Arc (SYCL, ncsy engine) when the feed has the Linux row (engine_offered)
     "linux-aarch64": {"cuda": True, "hip": False, "sycl": False, "metal": False},      # DGX Spark (0.2.35: the GB10 row, golden-checked on the release build)
     "macos-arm64": {"cuda": False, "hip": False, "sycl": False, "metal": True},        # 0.2.35: Apple Silicon (Metal 4 kernels: macOS METAL_MIN_MACOS or newer)
 }
@@ -282,7 +282,7 @@ METAL_MIN_MACOS = 27
 METAL_WORKING_SET_FRACTION = 0.75
 METAL_HEADROOM_GIB = 3.0
 NOT_SHIPPED_WORDS = ("NemoChonk-Nano-95B-A7B has no engine for {backend} on {platform} in this release yet; it is coming in a later version. "
-                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows), a DGX Spark or an Apple Silicon Mac.")
+                     "It runs on an NVIDIA or AMD card (Windows or Linux), an Intel Arc B70 (Windows or Linux), a DGX Spark or an Apple Silicon Mac.")
 
 
 def platform_key(platform: str | None = None, machine: str | None = None) -> str:
@@ -392,7 +392,7 @@ DRAFT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4",
 DRAFT_DEFAULT_ARCHES = ("bw_big", "bw_small", "ada", "ampere", "volta", "gb10", "rdna4", "rdna3", "rdna35", "sycl")
 DRAFT_DEFAULT_MIN_VRAM_GIB = {
     "bw_big": 15.0,
-    "bw_small": 15.0,   # 16 GB+ Blackwell (RTX 5080 / 5070 Ti / 5060 Ti 16G)
+    "bw_small": 11.5,   # 12 GB+ Blackwell (RTX 5070 11.94 GiB / 5060 Ti 16G / 5070 Ti / 5080)
     "ada": 23.0,        # 24 GB+ Ada (RTX 4090 / RTX 6000 Ada)
     "ampere": 23.0,     # 24 GB+ Ampere (RTX 3090 / A6000)
     "volta": 15.0,      # 16 GB+ Volta (V100 / Quadro GV100)
@@ -429,11 +429,13 @@ def _arch_number(card: dict) -> int:
 def _card_vram(card: dict | None) -> float | None:
     if not isinstance(card, dict):
         return None
-    for k in ("vram_gb", "vram_gib", "memory_gb", "gb"):
+    for k in ("total_vram_gb", "vram_gb", "vram_gib", "memory_gb", "gb"):
         v = card.get(k)
         if v is not None:
             try:
-                return float(v)
+                f = float(v)
+                if f > 0:
+                    return f
             except (TypeError, ValueError):
                 pass
     return None

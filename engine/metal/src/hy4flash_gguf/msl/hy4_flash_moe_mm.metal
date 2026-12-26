@@ -56,14 +56,7 @@ static inline void mm_add(thread simdgroup_float8x8& acc, thread simdgroup_float
     a[1] += b[1];
 }
 
-// ---- 16 consecutive weights, dequantized in fp32 with ref_quant's arithmetic, stored as S ----------------------------
-template <typename S>
-static inline void mm_deq16_iq2xxs(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint* tab) {
-    device const uchar* b = row + (k0 >> 8) * 66;
-    float q[16];
-    const float db = deq<T_IQ2_XXS>(b, (k0 & 255) >> 4, q, tab);
-    for (int j = 0; j < 16; ++j) dst[j] = S(db * q[j]);
-}
+// ---- 16 consecutive weights, dequantized in fp32, stored as S -------------------------------------------------------
 static inline void mm_q4k_scale_min(int j, device const uchar* q, thread uint& d, thread uint& m) {
     if (j < 4) {
         d = q[j] & 63;
@@ -73,21 +66,79 @@ static inline void mm_q4k_scale_min(int j, device const uchar* q, thread uint& d
         m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
     }
 }
-// Q4_K: 64-chunks of a 256-block are 32 low nibbles then 32 high nibbles of the same 32 bytes
-template <typename S>
-static inline void mm_deq16_q4k(device const uchar* row, int k0, threadgroup S* dst) {
-    device const uchar* b = row + (k0 >> 8) * 144;
-    const int k = k0 & 255, c = k >> 6, hi = (k >> 5) & 1, l0 = k & 31;
-    const float d = float(*(device const half*)b), mn = float(*(device const half*)(b + 2));
-    uint s, m;
-    mm_q4k_scale_min(2 * c + hi, b + 4, s, m);
-    const float d1 = d * float(s), m1 = mn * float(m);
-    device const uchar* q = b + 16 + 32 * c + l0;
-    for (int j = 0; j < 16; ++j) {
-        const uint v = hi ? (q[j] >> 4) : (q[j] & 15);
-        dst[j] = S(d1 * float(v) - m1);
+
+template <int FMT, typename S> struct MmDeq16;
+
+template <typename S> struct MmDeq16<T_IQ2_XXS, S> {
+    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint* tab) {
+        device const uchar* b = row + (k0 >> 8) * 66;
+        float q[16];
+        const float db = deq<T_IQ2_XXS>(b, (k0 & 255) >> 4, q, tab);
+        for (int j = 0; j < 16; ++j) dst[j] = S(db * q[j]);
     }
-}
+};
+
+template <typename S> struct MmDeq16<T_IQ3_XXS, S> {
+    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint* tab) {
+        device const uchar* b = row + (k0 >> 8) * 98;
+        float q[16];
+        const float db = deq<T_IQ3_XXS>(b, (k0 & 255) >> 4, q, tab);
+        for (int j = 0; j < 16; ++j) dst[j] = S(db * q[j]);
+    }
+};
+
+// Q4_K: 64-chunks of a 256-block are 32 low nibbles then 32 high nibbles of the same 32 bytes
+template <typename S> struct MmDeq16<T_Q4_K, S> {
+    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint*) {
+        device const uchar* b = row + (k0 >> 8) * 144;
+        const int k = k0 & 255, c = k >> 6, hi = (k >> 5) & 1, l0 = k & 31;
+        const float d = float(*(device const half*)b), mn = float(*(device const half*)(b + 2));
+        uint s, m;
+        mm_q4k_scale_min(2 * c + hi, b + 4, s, m);
+        const float d1 = d * float(s), m1 = mn * float(m);
+        device const uchar* q = b + 16 + 32 * c + l0;
+        for (int j = 0; j < 16; ++j) {
+            const uint v = hi ? (q[j] >> 4) : (q[j] & 15);
+            dst[j] = S(d1 * float(v) - m1);
+        }
+    }
+};
+
+// Q6_K: 16 consecutive weights starting at a 16-aligned offset k0 share one 16-element sub-block scale
+template <typename S> struct MmDeq16<T_Q6_K, S> {
+    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint*) {
+        device const uchar* b = row + (k0 >> 8) * 210;
+        const int k = k0 & 255, n = k >> 7, p = (k >> 5) & 3, l0 = k & 31;
+        const int sc_idx = 8 * n + 2 * p + (l0 >> 4);
+        const float d1 = float(*(device const half*)(b + 208)) * float(int(as_type<char>(b[192 + sc_idx])));
+        device const uchar* ql = b + 64 * n + 32 * (p & 1) + l0;
+        device const uchar* qh = b + 128 + 32 * n + l0;
+        for (int j = 0; j < 16; ++j) {
+            const uint low4 = p < 2 ? (ql[j] & 15u) : (ql[j] >> 4);
+            const uint hi2 = (qh[j] >> (2 * p)) & 3u;
+            dst[j] = S(d1 * float(int(low4 + 16u * hi2) - 32));
+        }
+    }
+};
+
+// Q3_K: 16 consecutive weights starting at a 16-aligned offset k0 share one 16-element sub-block scale
+template <typename S> struct MmDeq16<T_Q3_K, S> {
+    static inline void run(device const uchar* row, int k0, threadgroup S* dst, threadgroup const uint*) {
+        device const uchar* b = row + (k0 >> 8) * 110;
+        const int e0 = k0 & 255, h = e0 >> 7, s = (e0 >> 5) & 3, l0 = e0 & 31, t = e0 >> 4, hs = e0 >> 5;
+        device const uchar* sc = b + 96;
+        const uint low4 = t < 8 ? (sc[t] & 15u) : (sc[t - 8] >> 4);
+        const uint hi2 = (sc[8 + (t & 3)] >> (2 * (t >> 2))) & 3u;
+        const float d1 = float(*(device const half*)(b + 108)) * float(int(low4 + 16u * hi2) - 32);
+        device const uchar* qs = b + 32 + 32 * h + l0;
+        device const uchar* hm = b + l0;
+        for (int j = 0; j < 16; ++j) {
+            const uint lo = (qs[j] >> (2 * s)) & 3u;
+            const uint hb = (hm[j] >> hs) & 1u;
+            dst[j] = S(d1 * float(hb ? int(lo) : int(lo) - 4));
+        }
+    }
+};
 
 // x rows of the tile: TM x TK, read as fp32 float4s, stored as S; rows past the tile's entries are zero
 template <int TM, typename S, int TK = HY4_FLASH_MM_TK>
@@ -127,20 +178,20 @@ static inline void mm_put8(thread simdgroup_float8x8& f, threadgroup float* scr,
 // instantiated.  Without it, an over-budget tile compiles and only fails when its pipeline is created.
 #define HY4_FLASH_MM_FITS(BYTES) static_assert((BYTES) <= 32768, "the tile's threadgroup memory is over 32 KB")
 
-template <int TM, int TN, int SGM, int SGN, typename S>
+template <int FMT, int TM, int TN, int SGM, int SGN, typename S>
 kernel void hy4_flash_mm_gu(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
                       device float* h [[buffer(2)]], device const int* plan [[buffer(3)]],
                       constant Hy4FlashMmArgs& a [[buffer(4)]], device const int2* tiles [[buffer(5)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TK = HY4_FLASH_MM_TK, NT = SGM * SGN * 32, MS = TM / SGM, NS = TN / SGN, MF = MS / 8, NF = NS / 8;
-    threadgroup uint tab[fmt<T_IQ2_XXS>::TAB];
-    HY4_FLASH_MM_FITS(sizeof(S) * (TM + 2 * TN) * TK + SGM * SGN * 256 + 4 * fmt<T_IQ2_XXS>::TAB);
+    threadgroup uint tab[fmt<FMT>::TAB];
+    HY4_FLASH_MM_FITS(sizeof(S) * (TM + 2 * TN) * TK + SGM * SGN * 256 + 4 * fmt<FMT>::TAB);
     threadgroup S xs[TM * TK];
     threadgroup S wg[TN * TK], wu[TN * TK];
     threadgroup float scr[SGM * SGN * 64];
     if (tg.y >= a.n_tile) return;
-    load_tab<T_IQ2_XXS>(tab, tid, NT);
+    load_tab<FMT>(tab, tid, NT);
     const int2 tl = tiles[tg.y];
     if (tl.x < 0) return;   // a padding entry of the tile list (the host fills the tail it did not use)
     const int g = tl.x, c = plan[a.off_gstart + g] + tl.y;
@@ -163,7 +214,7 @@ kernel void hy4_flash_mm_gu(device const uchar* W [[buffer(0)]], device const fl
             const int r = rem / (TK / 16), part = rem % (TK / 16);
             const int f = min(n0 + r, int(a.n_ff) - 1);
             device const uchar* row = E + (mat ? a.up_off : a.gate_off) + (ulong)f * a.gu_row;
-            mm_deq16_iq2xxs(row, k0 + 16 * part, (mat ? wu : wg) + r * TK + 16 * part, tab);
+            MmDeq16<FMT, S>::run(row, k0 + 16 * part, (mat ? wu : wg) + r * TK + 16 * part, tab);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 sgk[MF][NF], suk[MF][NF];
@@ -214,18 +265,20 @@ kernel void hy4_flash_mm_gu(device const uchar* W [[buffer(0)]], device const fl
 
 // ---- down, with the routing weight applied after the dot ------------------------------------------------------------
 // grid (ceil(n_latent / TN), n_tile); threads SGM * SGN * 32.
-template <int TM, int TN, int SGM, int SGN, typename S>
+template <int FMT, int TM, int TN, int SGM, int SGN, typename S>
 kernel void hy4_flash_mm_down(device const uchar* W [[buffer(0)]], device const float* h [[buffer(1)]],
                         device float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
                         constant Hy4FlashMmArgs& a [[buffer(4)]], device const int2* tiles [[buffer(5)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                         ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TK = HY4_FLASH_MM_TK, NT = SGM * SGN * 32, MS = TM / SGM, NS = TN / SGN, MF = MS / 8, NF = NS / 8;
-    HY4_FLASH_MM_FITS(sizeof(S) * (TM + TN) * TK + SGM * SGN * 256);
+    threadgroup uint tab[fmt<FMT>::TAB];
+    HY4_FLASH_MM_FITS(sizeof(S) * (TM + TN) * TK + SGM * SGN * 256 + 4 * fmt<FMT>::TAB);
     threadgroup S xs[TM * TK];
     threadgroup S wd[TN * TK];
     threadgroup float scr[SGM * SGN * 64];
     if (tg.y >= a.n_tile) return;
+    load_tab<FMT>(tab, tid, NT);
     const int2 tl = tiles[tg.y];
     if (tl.x < 0) return;   // a padding entry of the tile list (the host fills the tail it did not use)
     const int g = tl.x, c = plan[a.off_gstart + g] + tl.y;
@@ -242,7 +295,7 @@ kernel void hy4_flash_mm_down(device const uchar* W [[buffer(0)]], device const 
         for (int i = tid; i < TN * (TK / 16); i += NT) {
             const int r = i / (TK / 16), part = i % (TK / 16);
             const int d = min(n0 + r, int(a.n_latent) - 1);
-            mm_deq16_q4k(D + (ulong)d * a.d_row, k0 + 16 * part, wd + r * TK + 16 * part);
+            MmDeq16<FMT, S>::run(D + (ulong)d * a.d_row, k0 + 16 * part, wd + r * TK + 16 * part, tab);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_float8x8 sk[MF][NF];
@@ -276,16 +329,27 @@ kernel void hy4_flash_mm_down(device const uchar* W [[buffer(0)]], device const 
 // host name hy4_flash_mm_{gu,down}_TM_TN_SGM_SGN_{float,half}.  Threadgroup memory (gate/up, half): TM*64 + TN*128 + SG*256
 // + 2176 B; (float) twice the first two terms.
 #define HY4_FLASH_MMGU(M, N, A, B, T) template [[host_name("hy4_flash_mm_gu_" #M "_" #N "_" #A "_" #B "_" #T)]] \
-                               kernel decltype(hy4_flash_mm_gu<M, N, A, B, T>) hy4_flash_mm_gu<M, N, A, B, T>;
+                               kernel decltype(hy4_flash_mm_gu<T_IQ2_XXS, M, N, A, B, T>) hy4_flash_mm_gu<T_IQ2_XXS, M, N, A, B, T>;
 #define HY4_FLASH_MMDN(M, N, A, B, T) template [[host_name("hy4_flash_mm_down_" #M "_" #N "_" #A "_" #B "_" #T)]] \
-                               kernel decltype(hy4_flash_mm_down<M, N, A, B, T>) hy4_flash_mm_down<M, N, A, B, T>;
+                               kernel decltype(hy4_flash_mm_down<T_Q4_K, M, N, A, B, T>) hy4_flash_mm_down<T_Q4_K, M, N, A, B, T>;
 #define HY4_FLASH_MM(M, N, A, B, T) HY4_FLASH_MMGU(M, N, A, B, T) HY4_FLASH_MMDN(M, N, A, B, T)
+#define HY4_FLASH_MMGU_F_(F, M, N, A, B, T) template [[host_name("hy4_flash_mm_gu_f" #F "_" #M "_" #N "_" #A "_" #B "_" #T)]] \
+                               kernel decltype(hy4_flash_mm_gu<F, M, N, A, B, T>) hy4_flash_mm_gu<F, M, N, A, B, T>;
+#define HY4_FLASH_MMDN_F_(F, M, N, A, B, T) template [[host_name("hy4_flash_mm_down_f" #F "_" #M "_" #N "_" #A "_" #B "_" #T)]] \
+                               kernel decltype(hy4_flash_mm_down<F, M, N, A, B, T>) hy4_flash_mm_down<F, M, N, A, B, T>;
+#define HY4_FLASH_MMGU_F(F, M, N, A, B, T) HY4_FLASH_MMGU_F_(F, M, N, A, B, T)
+#define HY4_FLASH_MMDN_F(F, M, N, A, B, T) HY4_FLASH_MMDN_F_(F, M, N, A, B, T)
 // layouts where the simdgroups split N only
 HY4_FLASH_MM(32, 64, 1, 4, float) HY4_FLASH_MM(16, 64, 1, 4, half) HY4_FLASH_MM(8, 64, 1, 4, half) HY4_FLASH_MM(32, 64, 1, 4, half)
 // simdgroups split M: one dequantized weight serves TM entries
 HY4_FLASH_MM(64, 32, 4, 1, half) HY4_FLASH_MM(64, 64, 4, 2, half) HY4_FLASH_MM(128, 32, 8, 1, half) HY4_FLASH_MM(128, 64, 8, 2, half)
 HY4_FLASH_MM(64, 32, 2, 2, half) HY4_FLASH_MM(64, 64, 2, 2, half) HY4_FLASH_MM(128, 32, 4, 2, half) HY4_FLASH_MM(32, 32, 2, 2, half)
 HY4_FLASH_MM(64, 32, 4, 1, float) HY4_FLASH_MM(64, 64, 4, 2, float) HY4_FLASH_MM(128, 32, 8, 1, float)
+// additional formats: Q4_K / Q3_K gate+up, IQ3_XXS / Q6_K down
+HY4_FLASH_MMGU_F(T_Q4_K, 64, 32, 4, 1, half) HY4_FLASH_MMGU_F(T_Q4_K, 64, 64, 4, 2, float) HY4_FLASH_MMGU_F(T_Q4_K, 64, 32, 4, 1, float)
+HY4_FLASH_MMGU_F(T_Q3_K, 64, 32, 4, 1, half) HY4_FLASH_MMGU_F(T_Q3_K, 64, 64, 4, 2, float) HY4_FLASH_MMGU_F(T_Q3_K, 64, 32, 4, 1, float)
+HY4_FLASH_MMDN_F(T_IQ3_XXS, 64, 32, 4, 1, half) HY4_FLASH_MMDN_F(T_IQ3_XXS, 64, 64, 4, 2, float) HY4_FLASH_MMDN_F(T_IQ3_XXS, 64, 32, 4, 1, float)
+HY4_FLASH_MMDN_F(T_Q6_K, 64, 32, 4, 1, half) HY4_FLASH_MMDN_F(T_Q6_K, 64, 64, 4, 2, float) HY4_FLASH_MMDN_F(T_Q6_K, 64, 32, 4, 1, float)
 
 // ==== the same two kernels on Metal 4's matmul2d (MetalPerformancePrimitives) ========================================
 // The operands are staged exactly as above (fp32-dequantized weights and fp32 x, stored as S); matmul2d multiplies
@@ -293,19 +357,19 @@ HY4_FLASH_MM(64, 32, 4, 1, float) HY4_FLASH_MM(64, 64, 4, 2, float) HY4_FLASH_MM
 // destination, added to the running one); fc 60 = 1: one running sum (multiply_accumulate).  The finished tile is
 // written straight from the cooperative tensor, each element at its (row, column) from get_multidimensional_index,
 // only rows < ne.
-template <int TM, int TN, int SG, typename S, int TKP>
+template <int FMT, int TM, int TN, int SG, typename S, int TKP>
 kernel void hy4_flash_mm2_gu(device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]],
                        device float* h [[buffer(2)]], device const int* plan [[buffer(3)]],
                        constant Hy4FlashMmArgs& a [[buffer(4)]], device const int2* tiles [[buffer(5)]],
                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     using namespace mpp::tensor_ops;
     constexpr int TK = TKP, NT = SG * 32;
-    HY4_FLASH_MM_FITS(sizeof(S) * (TM + 2 * TN) * TK + 4 * fmt<T_IQ2_XXS>::TAB);
-    threadgroup uint tab[fmt<T_IQ2_XXS>::TAB];
+    HY4_FLASH_MM_FITS(sizeof(S) * (TM + 2 * TN) * TK + 4 * fmt<FMT>::TAB);
+    threadgroup uint tab[fmt<FMT>::TAB];
     threadgroup S xs[TM * TK];
     threadgroup S wg[TN * TK], wu[TN * TK];
     if (tg.y >= a.n_tile) return;
-    load_tab<T_IQ2_XXS>(tab, tid, NT);
+    load_tab<FMT>(tab, tid, NT);
     const int2 tl = tiles[tg.y];
     if (tl.x < 0) return;   // a padding entry of the tile list (the host fills the tail it did not use)
     const int g = tl.x, c = plan[a.off_gstart + g] + tl.y;
@@ -333,7 +397,7 @@ kernel void hy4_flash_mm2_gu(device const uchar* W [[buffer(0)]], device const f
             const int r = rem / (TK / 16), part = rem % (TK / 16);
             const int f = min(n0 + r, int(a.n_ff) - 1);
             device const uchar* row = E + (mat ? a.up_off : a.gate_off) + (ulong)f * a.gu_row;
-            mm_deq16_iq2xxs(row, k0 + 16 * part, (mat ? wu : wg) + r * TK + 16 * part, tab);
+            MmDeq16<FMT, S>::run(row, k0 + 16 * part, (mat ? wu : wg) + r * TK + 16 * part, tab);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (hy4_flash_mm_flat) {
@@ -357,17 +421,19 @@ kernel void hy4_flash_mm2_gu(device const uchar* W [[buffer(0)]], device const f
         }
 }
 
-template <int TM, int TN, int SG, typename S, int TKP>
+template <int FMT, int TM, int TN, int SG, typename S, int TKP>
 kernel void hy4_flash_mm2_down(device const uchar* W [[buffer(0)]], device const float* h [[buffer(1)]],
                          device float* ye [[buffer(2)]], device const int* plan [[buffer(3)]],
                          constant Hy4FlashMmArgs& a [[buffer(4)]], device const int2* tiles [[buffer(5)]],
                          uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     using namespace mpp::tensor_ops;
     constexpr int TK = TKP, NT = SG * 32;
-    HY4_FLASH_MM_FITS(sizeof(S) * (TM + TN) * TK);
+    HY4_FLASH_MM_FITS(sizeof(S) * (TM + TN) * TK + 4 * fmt<FMT>::TAB);
+    threadgroup uint tab[fmt<FMT>::TAB];
     threadgroup S xs[TM * TK];
     threadgroup S wd[TN * TK];
     if (tg.y >= a.n_tile) return;
+    load_tab<FMT>(tab, tid, NT);
     const int2 tl = tiles[tg.y];
     if (tl.x < 0) return;   // a padding entry of the tile list (the host fills the tail it did not use)
     const int g = tl.x, c = plan[a.off_gstart + g] + tl.y;
@@ -390,7 +456,7 @@ kernel void hy4_flash_mm2_down(device const uchar* W [[buffer(0)]], device const
         for (int i = tid; i < TN * (TK / 16); i += NT) {
             const int r = i / (TK / 16), part = i % (TK / 16);
             const int d = min(n0 + r, int(a.n_latent) - 1);
-            mm_deq16_q4k(D + (ulong)d * a.d_row, k0 + 16 * part, wd + r * TK + 16 * part);
+            MmDeq16<FMT, S>::run(D + (ulong)d * a.d_row, k0 + 16 * part, wd + r * TK + 16 * part, tab);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (hy4_flash_mm_flat) op_acc.run(tA, tB, acc);
@@ -412,11 +478,17 @@ kernel void hy4_flash_mm2_down(device const uchar* W [[buffer(0)]], device const
 
 // host name hy4_flash_mm2_{gu,down}_TM_TN_SG_{half,float}[_kTK] (TK 32 has no suffix)
 #define HY4_FLASH_MM2GU_(M, N, G, T, K, NM) template [[host_name("hy4_flash_mm2_gu_" #M "_" #N "_" #G "_" #T NM)]] \
-                                     kernel decltype(hy4_flash_mm2_gu<M, N, G, T, K>) hy4_flash_mm2_gu<M, N, G, T, K>;
+                                     kernel decltype(hy4_flash_mm2_gu<T_IQ2_XXS, M, N, G, T, K>) hy4_flash_mm2_gu<T_IQ2_XXS, M, N, G, T, K>;
 #define HY4_FLASH_MM2DN_(M, N, G, T, K, NM) template [[host_name("hy4_flash_mm2_down_" #M "_" #N "_" #G "_" #T NM)]] \
-                                     kernel decltype(hy4_flash_mm2_down<M, N, G, T, K>) hy4_flash_mm2_down<M, N, G, T, K>;
+                                     kernel decltype(hy4_flash_mm2_down<T_Q4_K, M, N, G, T, K>) hy4_flash_mm2_down<T_Q4_K, M, N, G, T, K>;
 #define HY4_FLASH_MM2(M, N, G, T) HY4_FLASH_MM2GU_(M, N, G, T, 32, "") HY4_FLASH_MM2DN_(M, N, G, T, 32, "")
 #define HY4_FLASH_MM2K(M, N, G, T, K) HY4_FLASH_MM2GU_(M, N, G, T, K, "_k" #K) HY4_FLASH_MM2DN_(M, N, G, T, K, "_k" #K)
+#define HY4_FLASH_MM2GU_F_(F, M, N, G, T, K, NM) template [[host_name("hy4_flash_mm2_gu_f" #F "_" #M "_" #N "_" #G "_" #T NM)]] \
+                                     kernel decltype(hy4_flash_mm2_gu<F, M, N, G, T, K>) hy4_flash_mm2_gu<F, M, N, G, T, K>;
+#define HY4_FLASH_MM2DN_F_(F, M, N, G, T, K, NM) template [[host_name("hy4_flash_mm2_down_f" #F "_" #M "_" #N "_" #G "_" #T NM)]] \
+                                     kernel decltype(hy4_flash_mm2_down<F, M, N, G, T, K>) hy4_flash_mm2_down<F, M, N, G, T, K>;
+#define HY4_FLASH_MM2GU_F(F, M, N, G, T) HY4_FLASH_MM2GU_F_(F, M, N, G, T, 32, "")
+#define HY4_FLASH_MM2DN_F(F, M, N, G, T) HY4_FLASH_MM2DN_F_(F, M, N, G, T, 32, "")
 HY4_FLASH_MM2(64, 32, 4, half) HY4_FLASH_MM2(64, 64, 4, half) HY4_FLASH_MM2(32, 32, 2, half) HY4_FLASH_MM2(16, 32, 1, half)
 HY4_FLASH_MM2(32, 64, 2, half) HY4_FLASH_MM2(128, 32, 4, half) HY4_FLASH_MM2(128, 64, 4, half) HY4_FLASH_MM2(64, 32, 2, half)
 HY4_FLASH_MM2(64, 32, 4, float) HY4_FLASH_MM2(64, 64, 4, float) HY4_FLASH_MM2(32, 32, 2, float) HY4_FLASH_MM2(128, 32, 4, float)
@@ -425,3 +497,20 @@ HY4_FLASH_MM2K(64, 32, 4, half, 64) HY4_FLASH_MM2K(64, 64, 4, half, 64) HY4_FLAS
 // TK 128 at TM 64 would declare 34,944 B of threadgroup memory for the gate/up (two weight tiles), over the 32 KB
 // limit, so the pipeline cannot be created.
 HY4_FLASH_MM2K(32, 32, 2, float, 64) HY4_FLASH_MM2K(32, 64, 2, half, 64)   // f32 gate/up at TM 64, TK 64: > 32 KB
+// additional Hy4.1 formats: IQ2_CH (IQ2_XXS + IQ3_XXS), Q4_K_M (Q4_K + Q4_K/Q6_K), Q3_K (Q3_K + Q4_K/Q6_K)
+HY4_FLASH_MM2GU_F(T_Q4_K, 64, 32, 4, half) HY4_FLASH_MM2GU_F(T_Q4_K, 64, 64, 4, half)
+HY4_FLASH_MM2GU_F(T_Q4_K, 64, 32, 4, float) HY4_FLASH_MM2GU_F(T_Q4_K, 64, 64, 4, float)
+HY4_FLASH_MM2GU_F(T_Q4_K, 32, 32, 2, half) HY4_FLASH_MM2GU_F(T_Q4_K, 32, 32, 2, float)
+HY4_FLASH_MM2GU_F(T_Q4_K, 128, 32, 4, half) HY4_FLASH_MM2GU_F(T_Q4_K, 128, 32, 4, float)
+HY4_FLASH_MM2GU_F(T_Q3_K, 64, 32, 4, half) HY4_FLASH_MM2GU_F(T_Q3_K, 64, 64, 4, half)
+HY4_FLASH_MM2GU_F(T_Q3_K, 64, 32, 4, float) HY4_FLASH_MM2GU_F(T_Q3_K, 64, 64, 4, float)
+HY4_FLASH_MM2GU_F(T_Q3_K, 32, 32, 2, half) HY4_FLASH_MM2GU_F(T_Q3_K, 32, 32, 2, float)
+HY4_FLASH_MM2GU_F(T_Q3_K, 128, 32, 4, half) HY4_FLASH_MM2GU_F(T_Q3_K, 128, 32, 4, float)
+HY4_FLASH_MM2DN_F(T_IQ3_XXS, 64, 32, 4, half) HY4_FLASH_MM2DN_F(T_IQ3_XXS, 64, 64, 4, half)
+HY4_FLASH_MM2DN_F(T_IQ3_XXS, 64, 32, 4, float) HY4_FLASH_MM2DN_F(T_IQ3_XXS, 64, 64, 4, float)
+HY4_FLASH_MM2DN_F(T_IQ3_XXS, 32, 32, 2, half) HY4_FLASH_MM2DN_F(T_IQ3_XXS, 32, 32, 2, float)
+HY4_FLASH_MM2DN_F(T_IQ3_XXS, 128, 32, 4, half) HY4_FLASH_MM2DN_F(T_IQ3_XXS, 128, 32, 4, float)
+HY4_FLASH_MM2DN_F(T_Q6_K, 64, 32, 4, half) HY4_FLASH_MM2DN_F(T_Q6_K, 64, 64, 4, half)
+HY4_FLASH_MM2DN_F(T_Q6_K, 64, 32, 4, float) HY4_FLASH_MM2DN_F(T_Q6_K, 64, 64, 4, float)
+HY4_FLASH_MM2DN_F(T_Q6_K, 32, 32, 2, half) HY4_FLASH_MM2DN_F(T_Q6_K, 32, 32, 2, float)
+HY4_FLASH_MM2DN_F(T_Q6_K, 128, 32, 4, half) HY4_FLASH_MM2DN_F(T_Q6_K, 128, 32, 4, float)

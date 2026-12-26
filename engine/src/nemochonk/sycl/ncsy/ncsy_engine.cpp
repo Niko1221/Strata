@@ -714,11 +714,22 @@ void Engine::load(const Opts& op) {
         for (size_t i = 0; i < ents.size(); ++i) if (!exp_dev[i]) order.push_back(static_cast<int>(i));
         std::stable_sort(order.begin(), order.end(), density_cmp);
 
+        std::atomic<int> read_fail{-1};
         auto fill_host_slab = [&](uint8_t* dst, int ei) {
             if (is_gguf) {
-                gpack->pread_expert(gpack->experts[static_cast<size_t>(ei)], dst);
+                if (!gpack->pread_expert(gpack->experts[static_cast<size_t>(ei)], dst)) {
+                    int expected = -1;
+                    read_fail.compare_exchange_strong(expected, ei);
+                }
             } else {
                 std::memcpy(dst, sec4 + ents[static_cast<size_t>(ei)].body_off, ents[static_cast<size_t>(ei)].body_bytes);
+            }
+        };
+        auto check_read_fail = [&](const char* tier_name) {
+            const int failed_ei = read_fail.load();
+            if (failed_ei >= 0) {
+                throw std::runtime_error(std::string("failed to read expert ") + std::to_string(failed_ei) +
+                                         " into " + tier_name + " RAM from model file");
             }
         };
 
@@ -731,7 +742,7 @@ void Engine::load(const Opts& op) {
             std::vector<std::pair<uint8_t*, int>> todo;
             for (; ord_pos < order.size(); ++ord_pos) {
                 const int i = order[ord_pos];
-                const size_t bb = ents[i].body_bytes;
+                const size_t bb = std::max<size_t>(ents[i].body_bytes, gpu_slab_bytes(i));
                 const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
                 if (ram_bytes + abb > bud) break;
                 if (!cur || used + abb > cap) {
@@ -749,6 +760,7 @@ void Engine::load(const Opts& op) {
             pool->run(static_cast<int>(todo.size()), [&](int k) {
                 fill_host_slab(todo[k].first, todo[k].second);
             });
+            check_read_fail("pinned");
             n_ram = static_cast<int>(todo.size());
         }
         if (page_budget > 0.1 && ord_pos < order.size()) {
@@ -759,7 +771,7 @@ void Engine::load(const Opts& op) {
             std::vector<std::pair<uint8_t*, int>> todo;
             for (; ord_pos < order.size(); ++ord_pos) {
                 const int i = order[ord_pos];
-                const size_t bb = ents[i].body_bytes;
+                const size_t bb = std::max<size_t>(ents[i].body_bytes, gpu_slab_bytes(i));
                 const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
                 if (page_bytes + abb > bud) continue;
                 if (!cur || used + abb > cap) {
@@ -780,6 +792,7 @@ void Engine::load(const Opts& op) {
             pool->run(static_cast<int>(todo.size()), [&](int k) {
                 fill_host_slab(todo[k].first, todo[k].second);
             });
+            check_read_fail("pageable");
             n_page = static_cast<int>(todo.size());
         }
         if (pp_arena && pp_arena_bytes > 0) {
@@ -800,7 +813,8 @@ void Engine::load(const Opts& op) {
                 std::vector<std::pair<uint8_t*, int>> todo;
                 for (; tpos < tail_exps.size(); ++tpos) {
                     const int i = tail_exps[tpos];
-                    const size_t abb = (ents[i].body_bytes + 15) & ~static_cast<size_t>(15);
+                    const size_t bb = std::max<size_t>(ents[i].body_bytes, gpu_slab_bytes(i));
+                    const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
                     if (ram_bytes + abb > pin_bud) break;
                     if (!cur || used + abb > cap) {
                         const size_t rem_bud = (pin_bud > ram_bytes) ? (pin_bud - ram_bytes) : 0;
@@ -818,6 +832,7 @@ void Engine::load(const Opts& op) {
                 pool->run(static_cast<int>(todo.size()), [&](int k) {
                     fill_host_slab(todo[k].first, todo[k].second);
                 });
+                check_read_fail("pinned shadow");
                 sh_pin = static_cast<int>(todo.size());
             }
             if (pg_bud > page_bytes && tpos < tail_exps.size()) {
@@ -827,7 +842,8 @@ void Engine::load(const Opts& op) {
                 std::vector<std::pair<uint8_t*, int>> todo;
                 for (; tpos < tail_exps.size(); ++tpos) {
                     const int i = tail_exps[tpos];
-                    const size_t abb = (ents[i].body_bytes + 15) & ~static_cast<size_t>(15);
+                    const size_t bb = std::max<size_t>(ents[i].body_bytes, gpu_slab_bytes(i));
+                    const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
                     if (page_bytes + abb > pg_bud) break;
                     if (!cur || used + abb > cap) {
                         const size_t rem_bud = (pg_bud > page_bytes) ? (pg_bud - page_bytes) : 0;
@@ -848,6 +864,7 @@ void Engine::load(const Opts& op) {
                 pool->run(static_cast<int>(todo.size()), [&](int k) {
                     fill_host_slab(todo[k].first, todo[k].second);
                 });
+                check_read_fail("pageable shadow");
                 sh_pg = static_cast<int>(todo.size());
             }
             if (!tail_exps.empty()) {
@@ -887,8 +904,13 @@ void Engine::load(const Opts& op) {
 #else
     const int default_stage_pinned = 1;
 #endif
-    const int stage_pinned = std::getenv("NCSY_STAGE_PINNED") ? std::atoi(std::getenv("NCSY_STAGE_PINNED")) : default_stage_pinned;
-    async_ok = uniform_flags && !ents.empty() && !std::getenv("NCSY_NO_ASYNC") && (!stage_pinned || std::getenv("NCSY_FORCE_ASYNC") != nullptr);
+    const char* env_stage_pinned = std::getenv("NCSY_STAGE_PINNED");
+    const int stage_pinned = env_stage_pinned ? std::atoi(env_stage_pinned) : default_stage_pinned;
+    const bool all_in_vram = !ents.empty() && (n_resident == static_cast<int>(ents.size()));
+    // On Linux, safely enable async_ok + graph replay when 100% of experts fit in VRAM (zero pinned-host PCIe reads);
+    // keep safe stage_pinned=1 default for mixed VRAM+pinned on Linux unless NCSY_FORCE_ASYNC is explicitly set.
+    async_ok = uniform_flags && !ents.empty() && !std::getenv("NCSY_NO_ASYNC") &&
+               (!stage_pinned || (all_in_vram && !env_stage_pinned) || std::getenv("NCSY_FORCE_ASYNC") != nullptr);
     for (size_t i = 0; async_ok && i < ents.size(); ++i) if (!exp_dev[i] && !exp_host[i]) async_ok = false;
     if (const char* cm = std::getenv("NCSY_CPU_MOE")) {
         cpu_moe_on = std::atoi(cm) != 0;
@@ -897,16 +919,17 @@ void Engine::load(const Opts& op) {
         cpu_moe_on = !async_ok;
     }
     if (is_gguf && async_ok) {
-        // Pre-transpose Tier-1 pinned slabs to 0-byte-overhead SOA-16 in-place so zero-sync PCIe GPU kernels read them directly!
+        // Pre-transpose Tier-1 pinned slabs to their active GPU layout (SOA-16 or R4_SOA16) in-place!
         std::vector<int> pin_ids;
         for (size_t i = 0; i < ents.size(); ++i) if (exp_host[i]) pin_ids.push_back(static_cast<int>(i));
         if (!pin_ids.empty()) {
             pool->run(static_cast<int>(pin_ids.size()), [&](int k) {
                 const int ei = pin_ids[static_cast<size_t>(k)];
                 const ExpertEntry& e = ents[static_cast<size_t>(ei)];
-                std::vector<uint8_t> tmp(e.body_bytes);
+                const size_t gbb = gpu_slab_bytes(ei);
+                std::vector<uint8_t> tmp(gbb);
                 gguf_transpose_expert(ei, exp_host[static_cast<size_t>(ei)], exp_host[static_cast<size_t>(ei)] + e.w2_off, tmp.data());
-                std::memcpy(exp_host[static_cast<size_t>(ei)], tmp.data(), e.body_bytes);
+                std::memcpy(exp_host[static_cast<size_t>(ei)], tmp.data(), gbb);
             });
         }
         exp_host_soa = true;
@@ -986,8 +1009,16 @@ void Engine::alloc_state() {
         scores_rows = static_cast<int>(std::min<size_t>(C, max_rows));
         scores = dalloc<float>(static_cast<size_t>(scores_rows) * static_cast<size_t>(o.max_ctx));
     }
-    dpart = dalloc<float>(16 * 32 * 258);
-    dsc = dalloc<float>(16 * 2048);
+    dpart = dalloc<float>(8 * 16 * 32 * 258);
+    dsc = dalloc<float>(8 * 16 * 2048);
+    topk_sc.hist = dalloc<uint32_t>(static_cast<size_t>(TopkScratch::MAX_ROWS) * TopkScratch::BINS);
+    topk_sc.meta = dalloc<int32_t>(static_cast<size_t>(TopkScratch::MAX_ROWS) * 8);
+    topk_sc.eq_k = dalloc<uint32_t>(static_cast<size_t>(TopkScratch::MAX_ROWS) * 2048);
+    topk_sc.wg_cgt = dalloc<int32_t>(static_cast<size_t>(TopkScratch::MAX_ROWS) * TopkScratch::MAX_G);
+    topk_sc.wg_ceq = dalloc<int32_t>(static_cast<size_t>(TopkScratch::MAX_ROWS) * TopkScratch::MAX_G);
+    topk_sc.wg_gt_off = dalloc<int32_t>(static_cast<size_t>(TopkScratch::MAX_ROWS) * TopkScratch::MAX_G);
+    topk_sc.wg_eq_off = dalloc<int32_t>(static_cast<size_t>(TopkScratch::MAX_ROWS) * TopkScratch::MAX_G);
+    topk_sc.gt_total = dalloc<int32_t>(static_cast<size_t>(TopkScratch::MAX_ROWS));
     cur = st_a; alt = st_b; st_m_base = st_m;
     std::fprintf(stderr, "[ncsy] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d, BF16 KV, scores_rows %d)\n",
                  tracked_bytes / 1073741824.0, o.max_ctx, CH, scores_rows);
@@ -1336,7 +1367,7 @@ void Engine::dsa_layer(int lid, int Tn) {
         for (int t0 = 0; t0 < Tn; t0 += scores_rows) {
             const int tn = std::min(scores_rows, Tn - t0);
             dsa_scores(q, qi + static_cast<size_t>(t0) * 512, wi + static_cast<size_t>(t0) * 4, ikc[di], scores, static_cast<size_t>(o.max_ctx), tn, past + t0);
-            dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d + static_cast<size_t>(t0) * 2048, tn, past + t0, 2048);
+            dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d + static_cast<size_t>(t0) * 2048, tn, past + t0, 2048, &topk_sc);
         }
         sel = sel_d;
     }
@@ -1346,11 +1377,8 @@ void Engine::dsa_layer(int lid, int Tn) {
     if (Tn == 1 && (abl2 & 64)) {}
     else if (Tn == 1 && !old_dsa) dsa_attn_decode2(q, qd, kc[di], vc[di], sel, 2048, ato, past, dsc, dpart);
     else if (Tn >= 2 && Tn <= 8 && !old_dsa) {
-        // Row-invariant bit-exact verify attention (matches T=1 dsa_attn_decode2 bit-for-bit!)
-        for (int t = 0; t < Tn; ++t) {
-            const int32_t* selt = (past + t + 1 > 2048 && sel) ? (sel + static_cast<size_t>(t) * 2048) : nullptr;
-            dsa_attn_decode2(q, qd + static_cast<size_t>(t) * 4096, kc[di], vc[di], selt, 2048, ato + static_cast<size_t>(t) * 4096, past + t, dsc, dpart);
-        }
+        // Single-launch multi-row bit-exact verify attention (matches T=1 dsa_attn_decode2 bit-for-bit!)
+        dsa_attn_verify2(q, qd, kc[di], vc[di], sel, 2048, ato, past, Tn, dsc, dpart);
     }
     else if (Tn == 1) dsa_attn_decode(q, qd, kc[di], vc[di], sel, 2048, ato, past, dpart);
     else dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);

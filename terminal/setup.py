@@ -882,7 +882,8 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
 from strata_control import custom_models, dsv41_family, dsv41_fit, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
-HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
+HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4.1-Flash GGUF builds, pinned to the commit hy4_gguf.FILES was read at
+HF_REVISIONS[hy4_gguf.COMPANION_REPO] = hy4_gguf.COMPANION_REVISION  # Strata's Hy4.1-Flash DFly2.1 + Vision companions
 HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
 HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
 HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
@@ -890,13 +891,13 @@ HF_REVISIONS[glimmer_family.KUJIRACHAN_GSQ_REPO] = glimmer_family.KUJIRACHAN_GSQ
 HF_REVISIONS[glimmer_family.KUJIRACHAN_UNSLOTH_REPO] = glimmer_family.KUJIRACHAN_UNSLOTH_REVISION
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
-        "title": hy4_family.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
-        "about": "a very large 220B-A12B mixture-of-experts model (12B active): runs from RAM and the SSD on a PC with 32 GB or more; the Engram file is read from the SSD",
-        "license": "Tencent's base model license: https://huggingface.co/tencent/Hy4-flash",
-        # the Strata-quantized `.strata` builds (their own engine program), then AngelSlim's GGUF builds (the Strata engine's Hy4-Flash GGUF engine, NVIDIA CUDA builds only:
-        # strata_control/hy4_gguf.py); "format" tells them apart, as for Inkling-2-Mini
-        "models": {**{b: {"about": hy4_family.BUILD_ABOUT[b], "ram_gb": int(-(-hy4_fit.BUILDS[b]["footprint_gb"] // 1)), "format": "strata"} for b in hy4_fit.ORDER[::-1]},
-                   **{b: {"about": hy4_gguf.BUILDS[b]["about"], "ram_gb": hy4_gguf.ram_need_gb(b), "format": "gguf"} for b in hy4_gguf.ORDER}},
+        "title": hy4_gguf.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
+        "about": "a very large 220B-A12B mixture-of-experts model (12B active) with 30x512 SWA ring KV (1.70 GiB @ 128K): AngelSlim Hy4.1-Flash GGUF across CUDA, HIP, Metal, and SYCL",
+        "license": "Tencent's base model license: https://huggingface.co/tencent/Hy4.1-flash",
+        # Public catalog: AngelSlim Hy4.1-Flash GGUF builds ONLY (IQ2_CH, IQ2_AH, Q4_K_M; no new .strata quants).
+        "models": {b: {"about": hy4_gguf.BUILDS[b]["about"], "ram_gb": hy4_gguf.ram_need_gb(b), "format": "gguf"} for b in hy4_gguf.ORDER},
+        # Legacy Hy4.0 .strata packs: read-only local compatibility only (never listed for fresh download).
+        "legacy_models": {b: {"about": hy4_family.BUILD_ABOUT[b], "ram_gb": int(-(-hy4_fit.BUILDS[b]["footprint_gb"] // 1)), "format": "strata"} for b in hy4_fit.ORDER[::-1]},
     }
 }
 INKLING_FAMILIES = {
@@ -1032,7 +1033,8 @@ REPO_PINS = {
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": QWEN36_FILES,
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": ORNITH_FILES,
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
-    hy4_gguf.REPO: hy4_gguf.pins(),                     # AngelSlim's Hy4-Flash GGUF builds (fetched at hy4_gguf.REVISION)
+    hy4_gguf.REPO: hy4_gguf.pins(),                     # AngelSlim's Hy4.1-Flash GGUF builds (fetched at hy4_gguf.REVISION)
+    hy4_gguf.COMPANION_REPO: hy4_gguf.COMPANION_FILES,  # Strata's Hy4.1-Flash DFly2.1 + Vision companions (fetched at hy4_gguf.COMPANION_REVISION)
     glimmer_family.GSQ_REPO: glimmer_family.GSQ_FILES,
     glimmer_family.UNSLOTH_REPO: glimmer_family.UNSLOTH_FILES,
     glimmer_family.COMPANION_REPO: glimmer_family.META_FILES,
@@ -11345,12 +11347,14 @@ def hy4_companion(a, name: str, folder: Path, data: Path) -> Path:
 
 
 def hy4_offered(a=None) -> bool:
-    """Is Hy4-Flash in the menu: a download source is configured (strata_control/hy4_family.py sources), or its files are already in the model folder.  The engine package is
-    fetched when the model is chosen (the signed feed); with no source and no file there is nothing to offer yet (the owner decides where the files are published)."""
+    """Is Hy4.1-Flash in the menu: offered on all 4 GPU vendors (CUDA, HIP, Metal, SYCL) via AngelSlim/Hy4.1-flash-GGUF,
+    or when legacy local Hy4.0 .strata files / sources exist on disk."""
     try:
+        if hy4_gguf.runs_here():
+            return True
         if hy4_family.sources():
             return True
-        return bool(a is not None and hy4_family.local_files(hy4_folder(a)))
+        return bool(a is not None and (hy4_family.local_files(hy4_folder(a)) or hy4_gguf.local_files(hy4_folder(a))))
     except Exception:                                  # noqa: BLE001 - the menu never fails on this
         return False
 
@@ -11373,6 +11377,19 @@ def hy4_menu_lines(vram_gib, ram_gib, unified, ctx=None, vision=hy4_family.DEFAU
     for r in hy4_fit.rows(vram_gib, ram_gib, unified, ctx, vision, extra_vram_gib=extra_vram_gib):
         out.append((r["build"], f"{r['build']:7s} {hy4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {words[r['mode']]}"
                     + ("   (recommended)" if r["build"] == rec else "")))
+    return out
+
+
+def hy4_gguf_menu_lines(vram_gib, ram_gib, unified, vision=hy4_family.DEFAULT_VISION, dfly=True) -> list:
+    """One line per published AngelSlim Hy4.1-Flash GGUF build for the interactive setup menu."""
+    rec = hy4_gguf.recommend(ram_gib, vram_gib, unified=unified)
+    out = []
+    for b in hy4_gguf.ORDER:
+        fit = hy4_gguf.fit_words(b, ram_gib, vram_gib, unified=unified)
+        fit_label = "fits in memory" if fit["level"] == "ok" else ("may run slower" if fit["level"] == "tight" else "check RAM")
+        dl = hy4_gguf.download_gb(b, vision, dfly=dfly)
+        out.append((b, f"{b:7s} {hy4_gguf.BUILDS[b]['about']}; download {dl:.0f} GB   <- {fit_label}"
+                    + ("   (recommended)" if b == rec else "")))
     return out
 
 
@@ -14829,13 +14846,37 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     and SHA-256, from the configured sources or already in the folder), the tokenizer from the model file, the config and the start script.  The engine places the experts itself
     (the numbers written into the config are the rank-cut plan of hy4_fit), so there is no pack, profile, drafter or RAM budget to choose."""
     fam = HY4_FAMILIES[family]
-    if hy4_gguf.canonical(getattr(a, "model", None)):  # AngelSlim's GGUF builds: the Strata engine's Hy4-Flash GGUF engine, not strata-hy4 (hy4_gguf.py)
+    if hy4_gguf.canonical(getattr(a, "model", None)):  # AngelSlim's GGUF builds: native Hy4.1-Flash GGUF engine (strata-hy4)
         return install_hy4_flash_gguf(a, family, hy4_gguf.canonical(a.model), gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if not getattr(a, "model", None) and not hy4_family.sources() and hy4_gguf.runs_here():
+        say()
+        say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+        ok(f"model: {fam['title']}")
+        say(f"  Its license: {fam['license']}  (the GGUF files: {hy4_gguf.LICENSE_URL})")
+        vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
+        vision = a.vision not in ("no", "none")
+        dfly_req = getattr(a, "drafter", None) not in ("off", "mtp") and getattr(a, "mtp", None) != "off"
+        lines = hy4_gguf_menu_lines(vram_gib, ram_gib, unified, vision=vision, dfly=dfly_req)
+        rec = hy4_gguf.recommend(ram_gib, vram_gib, unified=unified)
+        say()
+        order = [b for b, _ in lines]
+        for i, (_b, text) in enumerate(lines, 1):
+            say(f"  {i}) {text}")
+        say("  All builds share the Engram Shard 2 file (~63 GB, read from SSD, downloaded once).")
+        chosen = order[int(ask("Which size?", [str(i) for i in range(1, len(order) + 1)], str(order.index(rec) + 1), a.yes)) - 1]
+        if not getattr(a, "context", None):
+            ctxs = hy4_gguf.CONTEXTS
+            say()
+            say("  Context length = how much text the model can see at once (128K by default; 30x512 SWA ring KV uses < 1 GB Q8_0).")
+            for i, c in enumerate(ctxs, 1):
+                say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == hy4_gguf.DEFAULT_CONTEXT else ""))
+            a.context = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(hy4_gguf.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+        return install_hy4_flash_gguf(a, family, chosen, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     say()
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
     ok(f"model: {fam['title']}")
     say(f"  Its license: {fam['license']}")
-    names = list(fam["models"])
+    names = list(sizes_of_family(fam))
     if a.model and a.model not in names:
         fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
@@ -14993,15 +15034,34 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     return start(cfg_path, port)
 
 
-def hy4_gguf_fetch(a, name: str, folder: Path, own: bool) -> Path:
-    """One file of AngelSlim's Hy4-Flash GGUF repository in `folder`, whole and checked (size and SHA-256 pinned in hy4_gguf.FILES): there already, or downloaded (resumable,
-    a finished file keeps a .done mark so it is hashed once).  A folder the person owns (--gguf-dir) is only checked for the file and its size, never written to."""
+def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None = None) -> Path:
+    """One file of AngelSlim's Hy4.1-Flash GGUF repository or Strata's Hy4.1-Flash companion repository in `folder`,
+    whole and checked (size and full SHA-256 pinned in hy4_gguf.pins()): deduplicates Shard 2 across Hy4.1 quants on
+    disk (saving 59 GiB per extra quant) and strictly rejects Hy4.0's same-size Shard 2 (`ecd6a0ecd7f258...`)."""
     dst = folder / name
-    size, sha = hy4_gguf.FILES[name]
+    size, sha = hy4_gguf.pins()[name]
+    is_comp = name in hy4_gguf.COMPANION_FILES
+    is_s2 = hy4_gguf.is_shard2_name(name)
+    if is_s2 and build:
+        try:
+            deduped = hy4_gguf.deduplicate_shard2(folder, build, verify=not own)
+            if deduped is not None and dst.is_file():
+                ok(f"{name} ready (shared Hy4.1 Engram Shard 2 verified)")
+                return dst
+        except ValueError as exc:
+            fail(str(exc), "delete or move the incompatible Hy4.0 Shard 2 file and retry")
     if own:
         if not dst.is_file():
+            if is_comp:
+                warn(f"{name} not in {folder}: continuing without optional companion")
+                return dst
             fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
         have = dst.stat().st_size
+        if is_s2:
+            try:
+                hy4_gguf.verify_shard2(dst)
+            except ValueError as exc:
+                fail(str(exc), "replace the legacy Hy4.0 Shard 2 with Hy4.1-flash Shard 2")
         if have != size:
             warn(f"{name} is {have:,} bytes; the published file is {size:,}. It is used as it is; check a few answers before you rely on it")
         else:
@@ -15009,14 +15069,18 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool) -> Path:
         return dst
     download(hy4_gguf.url_of(name), dst, name)
     verify_sha256(dst, size, sha)
+    if is_s2:
+        try:
+            hy4_gguf.verify_shard2(dst)
+        except ValueError as exc:
+            fail(str(exc), "delete the corrupted/incompatible Shard 2 file and retry")
     return dst
 
 
 def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
-    """Steps 2-7 for AngelSlim's Hy4-Flash GGUF builds (strata_control/hy4_gguf.py): the Strata engine's own Hy4-Flash GGUF engine (the NVIDIA CUDA 13 build; one card, one request at a
-    time), the two GGUF shards and the picture reader downloaded from huggingface.co/AngelSlim/Hy4-flash-GGUF (size and SHA-256 pinned), the pack the engine reads prepared from the
-    first shard (tools/iq_pack.py), and a run config written by the launcher's own rules (strata_control/hy4_flash.py: 128K context by default, the expert pool sized for the card,
-    built-in MTP when the card holds it).  A computer that is not NVIDIA, or whose engine lacks the Hy4 GGUF engine, is refused with the reason before anything is downloaded."""
+    """Steps 2-7 for AngelSlim's Hy4.1-Flash GGUF builds (strata_control/hy4_gguf.py) across ALL 4 GPU vendors
+    (CUDA, HIP, Metal, SYCL): deduplicates shared 59 GiB Shard 2 by full SHA-256, wires companion DFly2.1 & Vision
+    (CPU default < 22 GB discrete GPU, GPU >= 22 GB / UMA, cleanly skipped if absent), and budgets 30x512 SWA ring KV."""
     from strata_control import hy4_flash
     from strata_cli.launch import settings as LS
     fam = HY4_FAMILIES[family]
@@ -15025,21 +15089,27 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     say(f"  {fam['title']} - {model} (GGUF): {build['about']}")
     ok(f"model: {fam['title']} {model} (GGUF)")
     say(f"  Its license: {fam['license']}  (the GGUF files: {hy4_gguf.LICENSE_URL})")
-    if hip or amd or sys.platform == "darwin" or getattr(a, "backend", None) == "sycl" or not gpu or not float(gpu.get("vram_gb") or 0):
-        fail(hy4_gguf.ENGINE_NOTE + " This computer has no usable NVIDIA GPU.", "pick another model, or use a computer with an NVIDIA card")
+    unified = bool((gpu or {}).get("uma") or (gpu or {}).get("unified_gb") or sys.platform == "darwin")
+    if not gpu or (not unified and not float(gpu.get("vram_gb") or 0)):
+        fail(hy4_gguf.ENGINE_NOTE + " This computer has no usable GPU.", "pick another model, or use a computer with a supported GPU")
     if len(multi) >= 2 or (getattr(a, "gpus", None) and len(str(a.gpus).split(",")) > 1):
-        warn("Hy4-Flash GGUF uses one card: the first one is used")
-    vision = a.vision not in ("no", "none")
+        warn("Hy4.1-Flash GGUF uses one card by default: the first one is used")
+    vision_req = a.vision not in ("no", "none")
     own = bool(getattr(a, "gguf_dir", None))
     folder = hy4_folder(a)
     ram_total = float(ram or 0)
-    fit = hy4_gguf.fit_words(model, ram_total, float(gpu.get("vram_gb") or 0))
+    vram_total = float(gpu.get("vram_gb") or 0)
+    fit = hy4_gguf.fit_words(model, ram_total, vram_total, unified=unified)
     if fit["text"]:
         warn(fit["text"])
-    files = hy4_gguf.files_of(model, vision)
+    shard2_present = hy4_gguf.find_existing_shard2(folder, verify=False) is not None
+    dfly_req = getattr(a, "drafter", None) not in ("off", "mtp") and getattr(a, "mtp", None) != "off"
+    files = hy4_gguf.files_of(model, vision_req, dfly=dfly_req, shard2_present=False)
     left = 0.0
     if not own:
         for n in files:
+            if hy4_gguf.is_shard2_name(n) and shard2_present:
+                continue
             p = folder / n
             if not (p.is_file() and p.stat().st_size == hy4_gguf.size_of(n) and not p.with_name(p.name + ".part").exists()):
                 part = p.with_name(p.name + ".part")
@@ -15048,24 +15118,28 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     left += 40.0                                       # the prepared pack beside the model data (dense weights, the expert index, the tokenizer)
     if free_gb(folder) < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free", "use --data-dir on a bigger drive")
-    ok(f"download: {hy4_gguf.download_gb(model, vision):.0f} GB in {folder} ({left - 40.0:.0f} GB still to fetch)")
+    ok(f"download: {hy4_gguf.download_gb(model, vision_req, dfly=dfly_req, shard2_present=shard2_present):.0f} GB in {folder} ({max(0.0, left - 40.0):.0f} GB still to fetch)")
 
     step(3, "Python packages")
     pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
 
-    step(4, "the Strata engine (it carries the Hy4-Flash GGUF engine)")
-    SHAPE_ENGINE.clear()                               # the Strata engine, not a shape's: the GGUF engine is built into the NVIDIA CUDA 13 engines
+    step(4, "the Strata engine (Hy4.1-Flash GGUF)")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = "hy4", fam.get("title")
     llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
     if meta.get("component") == "missing":
-        fail("no Strata engine is installed yet", "update the engine (the app: Settings, Engine; the Terminal: strata update), then set this model up again")
-    engine_program = Path(eng) / EXE
+        fail("no Strata Hy4.1-Flash engine is installed yet", "update the engine (the app: Settings, Engine; the Terminal: strata update), then set this model up again")
+    hy4_exe_name = "strata-hy4.exe" if os.name == "nt" else "strata-hy4"
+    engine_program = Path(eng) / hy4_exe_name
+    if not engine_program.is_file():
+        engine_program = Path(eng) / EXE
     why = hy4_flash.gguf_refusal(engine_program) if engine_program.is_file() else None
     if why:
         fail(why)
     ok(f"engine: {engine_program}")
 
     step(5, f"downloading {fam['title']} {model}")
-    paths = {n: hy4_gguf_fetch(a, n, folder, own) for n in files}
+    paths = {n: hy4_gguf_fetch(a, n, folder, own, build=model) for n in files}
     first = paths[hy4_gguf.first_shard_name(model)]
     ok(f"model file: {first}")
 
@@ -15081,19 +15155,27 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     ok(f"pack: {pack}")
 
     step(7, "writing the start script")
-    s = LS.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(first), pack_path=str(pack), data_dir=str(data),
-                          context=int(a.context) if getattr(a, "context", None) else None, vision="on" if vision else "off",
+    vision_local = hy4_gguf.find_local_companion(folder, hy4_gguf.VISION_FILE)
+    vision_active = vision_req and (vision_local is not None)
+    vmode = a.vision if getattr(a, "vision", None) in ("cpu", "gpu") else hy4_gguf.default_vision_mode(vram_total, unified=unified)
+    dfly_local = hy4_gguf.find_local_companion(folder, hy4_gguf.DFLY_FILE)
+    vendor = "apple" if sys.platform == "darwin" else ("amd" if (hip or amd) else ("intel" if getattr(a, "backend", None) == "sycl" else str(gpu.get("vendor") or "nvidia")))
+    s = LS.LaunchSettings(family="hy4-flash", model=model, model_path=str(first), pack_path=str(pack), data_dir=str(data),
+                          context=int(a.context) if getattr(a, "context", None) else None,
+                          vision=(vmode if vision_active else "off"),
                           kv=a.kv if getattr(a, "kv", None) in hy4_gguf.KV_CHOICES else None,
+                          dfly_model=str(dfly_local) if dfly_local and getattr(a, "drafter", None) != "off" and getattr(a, "mtp", None) != "off" else None,
                           gpus=[int(gpu.get("index") or 0)], engine_path=str(engine_program))
     if getattr(a, "kv", None) and s.kv is None:
         warn(f"--kv {a.kv} is not a Hy4-Flash format (int8 or fp16): the engine's default is used")
     if getattr(a, "mtp", None) == "off" or getattr(a, "drafter", None) == "off":
-        s.mtp, s.drafting = "off", "off"
+        s.mtp, s.drafting, s.dfly_model = "off", "off", None
     elif getattr(a, "mtp", None) == "on" or getattr(a, "drafter", None) == "mtp":
         s.mtp, s.drafting = "on", "mtp"
-    card = {"vendor": "nvidia", "index": int(gpu.get("index") or 0), "name": gpu_name(gpu), "vram_gb": float(gpu.get("vram_gb") or 0), "driver": True}
+    card = {"vendor": vendor, "index": int(gpu.get("index") or 0), "name": gpu_name(gpu), "vram_gb": vram_total,
+            "driver": True, "uma": unified, **({"unified_gb": ram_total} if unified else {})}
     try:
-        hy4_flash.defaults(s, types.SimpleNamespace(usable_gpus=[card]), ROOT)
+        hy4_flash.defaults(s, types.SimpleNamespace(usable_gpus=[card], engine_vendor=vendor), ROOT)
         cfg = hy4_flash.config(s, ROOT)
     except ValueError as e:
         fail(str(e))
@@ -16153,11 +16235,10 @@ def mac_control_setup(a) -> int:
 
 
 def mac_hy4_setup(a) -> int:
-    """Tencent Hy4-Flash on a Mac (Apple Silicon, Metal): unified memory, strata-hy4 Metal component, no Flash-Next repack."""
+    """Tencent Hy4.1-Flash on a Mac (Apple Silicon, Metal): unified memory, AngelSlim GGUF (IQ2_CH / IQ2_AH / Q4_K_M)
+    or read-only legacy local Hy4.0 .strata fallback."""
     from strata_control import mac_fit as MF
-    if hy4_gguf.canonical(getattr(a, "model", None)):
-        fail(hy4_gguf.ENGINE_NOTE + " This is a Mac.", "choose one of the Hy4-Flash SQ builds, or use a computer with an NVIDIA card")
-    say("Strata - Tencent Hy4-Flash 220B-A12B on a Mac (Apple Silicon, Metal)")
+    say("Strata - Tencent Hy4.1-Flash 220B-A12B on a Mac (Apple Silicon, Metal)")
     step(1, "checking your Mac")
     info = MF.mac_info()
     ram = float(info["ram_gb"] or ram_gb())
@@ -17044,7 +17125,8 @@ def nemochonk_cards(gpu, multi, hip=False, amd=None) -> tuple[list, bool, bool]:
         chosen = [g]
     cards = []
     for i, c in enumerate(chosen):
-        cards.append({**c, "index": int(c.get("index", i)), "vram_gb": effective_vram_gb(c) or float(c.get("vram_gb") or 0.0)})
+        total_vram = float(c.get("vram_gb") or 0.0)
+        cards.append({**c, "index": int(c.get("index", i)), "vram_gb": effective_vram_gb(c) or total_vram, "total_vram_gb": total_vram})
     return cards, False, False
 
 
@@ -17089,6 +17171,16 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     if backend == "metal":                              # the Mac engine reads no pictures: no Vision shard, no picture keys.  It drafts with the DMTP5 shard (on by default: DEFAULT_DMTP5_METAL; --mtp off leaves it out)
         vision = False
     folder = nemochonk_folder(a)
+    _gsq_short = {
+        "iq3_s": "GSQ-RCO-IQ3_S",
+        "iq3_xxs": "GSQ-RCO-IQ3_XXS",
+        "iq2_s": "GSQ-RCO-IQ2_S",
+        "iq2_xs": "GSQ-RCO-IQ2_XS",
+        "iq2_xxs": "GSQ-RCO-IQ2_XXS",
+    }
+    req_build = nemochonk_family.resolve_build(a.model) if a.model else None
+    if a.model and req_build not in nemochonk_family.ALL_BUILDS:
+        req_build = _gsq_short.get(str(a.model).strip().lower()) or req_build
     own = bool(getattr(a, "gguf_dir", None))
     local = None                                       # the person's own file: a pack of ours, a community GGUF or the safetensors folder
     if own:
@@ -17096,13 +17188,13 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         if p.is_file() and p.suffix.lower() in (".strata", ".gguf") and not nemochonk_family.is_companion_path(p):
             local = p
         elif p.is_dir():
-            cand = nemochonk_family.local_model_in(p, build=a.model)
+            cand = nemochonk_family.local_model_in(p, build=req_build or a.model)
             local = cand
         if local is not None and local.suffix.lower() == ".gguf" and not nemochonk_family.is_gsqrco_path(local):
             fail(nemochonk_family.gguf_unsupported_words(local), "install GSQ-RCO-IQ3_S..IQ2_XXS (.gguf) or Compact / Ultra (.strata) instead")
         if local is not None and local.suffix.lower() == ".strata":
             own_strata_check(local)
-    resolved_req = nemochonk_family.resolve_build(a.model) if a.model else None
+    resolved_req = req_build
     rec_fn = nemochonk_fit.recommend_gsqrco if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend
     model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.ALL_BUILDS else None) or (
         nemochonk_family.community_size(local) if local is not None else None) or rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
@@ -17376,7 +17468,7 @@ def main() -> int:
                                               and (not _peek("--family") or retired.is_name(_peek("--family")))):
         say("  " + retired.NOT_OFFERED)                # DeepSeek: no longer offered (strata_control/retired.py)
         return 2
-    _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in HY4_FAMILIES["hy4-flash"]["models"])
+    _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(HY4_FAMILIES["hy4-flash"]))
     _ink_ask = _peek("--family") in INKLING_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"]))
     _ling_ask = _peek("--family") in LING32_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(LING32_FAMILIES[ling32_family.FAMILY]))
     _nemo_ask = _peek("--family") in NEMOCHONK_FAMILIES                # (Ultra / Compact are Qwen4-35B-A3B sizes too: NemoChonk is asked for by --family only)
@@ -17402,10 +17494,11 @@ def main() -> int:
                          "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-IQ2_XS..IQ3_S / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K), "
                          "deepseek41 = DeepSeek-V4.1-Flash-1214 (GSQ-RCO-IQ1_S..IQ2_XXS 5-shard GGUF + Engram + DSpark-3 + Vision)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
-                                                                       for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
+                                                                       for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"]),
+                                                                       "IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS",
                                                                        *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in GLIMMER_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in DSV41_FAMILIES.values() for m in sizes_of_family(f))])))
@@ -17660,7 +17753,7 @@ def main() -> int:
     if a.inspect:                                      # headers only: nothing is installed
         sys.exit(subprocess.run([sys.executable, str(ROOT / "tools" / "strata_inspect.py"), *a.inspect[:2]]).returncode)
     if sys.platform == "darwin":
-        if a.family in HY4_FAMILIES or (not a.family and a.model in HY4_FAMILIES["hy4-flash"]["models"]):
+        if a.family in HY4_FAMILIES or (not a.family and a.model in sizes_of_family(HY4_FAMILIES["hy4-flash"])):
             return mac_hy4_setup(a)
         if a.family in INKLING_FAMILIES or (not a.family and a.model in sizes_of_family(INKLING_FAMILIES["inkling-2-mini"])):
             return mac_inkling_setup(a)

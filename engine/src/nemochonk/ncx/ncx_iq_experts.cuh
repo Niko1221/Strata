@@ -219,38 +219,59 @@ __global__ void __launch_bounds__(256) k_iq_w2_single(
     }
 }
 
+static int g_iq_dedup_default = 0;  // P10/P20: default OFF on fast-link CUDA; enabled selectively on slow-link IQ3_S or via NCX_IQ_DEDUP=1
+
 // ============================================================================
 // 2. Deduplicated T=2..8 Speculative Verify W1/W2 (100% bit-exact with T=1!)
 // ============================================================================
-__global__ void __launch_bounds__(32) k_group_verify_iq(
+// Parallel warp-cooperative grouping (up to MAX_VP=80 pairs -> groups of <=4 pairs per expert).
+__global__ void __launch_bounds__(128) k_group_verify_iq(
     const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl, int np,
     int* __restrict__ it_exp, int* __restrict__ it_cnt, int* __restrict__ it_p, int* __restrict__ n_it) {
-    if (threadIdx.x != 0) return;
-    __shared__ int exp_l[MAX_VP], cnt_l[MAX_VP], p_l[MAX_VP][4];
-    if (threadIdx.x != 0) return;
-    int n = 0;
-    for (int i = 0; i < np; ++i) {
-        const int p = pl ? pl[i] : i;
+    __shared__ int s_e[MAX_VP], s_p[MAX_VP], s_rank[MAX_VP], s_grp[MAX_VP];
+    __shared__ int s_n;
+    const int tid = threadIdx.x;
+    if (tid < np) {
+        const int p = pl ? pl[tid] : tid;
         const int e = ids[p];
-        if (tab[e].base == nullptr) continue;
-        int found = -1;
-        for (int k = 0; k < n; ++k) {
-            if (exp_l[k] == e && cnt_l[k] < 4) { found = k; break; }
-        }
-        if (found >= 0) {
-            p_l[found][cnt_l[found]++] = p;
+        s_p[tid] = p;
+        s_e[tid] = (tab[e].base != nullptr) ? e : -1;
+    }
+    if (tid == 0) s_n = 0;
+    __syncthreads();
+    // Each valid pair finds its occurrence index `occ` among earlier identical experts in parallel!
+    if (tid < np) {
+        const int e = s_e[tid];
+        if (e >= 0) {
+            int occ = 0;
+            for (int j = 0; j < tid; ++j) if (s_e[j] == e) ++occ;
+            s_rank[tid] = occ;
+            if ((occ & 3) == 0) s_grp[tid] = atomicAdd(&s_n, 1);
+            else s_grp[tid] = -1;
         } else {
-            exp_l[n] = e;
-            cnt_l[n] = 1;
-            p_l[n][0] = p;
-            ++n;
+            s_rank[tid] = -1;
+            s_grp[tid] = -1;
         }
     }
-    *n_it = n;
-    for (int k = 0; k < n; ++k) {
-        it_exp[k] = exp_l[k];
-        it_cnt[k] = cnt_l[k];
-        for (int q = 0; q < cnt_l[k]; ++q) it_p[k * 4 + q] = p_l[k][q];
+    __syncthreads();
+    const int n = s_n;
+    if (tid == 0) *n_it = n;
+    if (tid < n) it_cnt[tid] = 0;
+    __syncthreads();
+    if (tid < np && s_e[tid] >= 0) {
+        const int e = s_e[tid];
+        const int occ = s_rank[tid];
+        const int lead_occ = occ & ~3;
+        int g = s_grp[tid];
+        if (g < 0) {
+            for (int j = 0; j < tid; ++j) {
+                if (s_e[j] == e && s_rank[j] == lead_occ) { g = s_grp[j]; break; }
+            }
+        }
+        const int slot = occ & 3;
+        if (slot == 0) it_exp[g] = e;
+        it_p[g * 4 + slot] = s_p[tid];
+        atomicMax(&it_cnt[g], slot + 1);
     }
 }
 
@@ -1184,10 +1205,11 @@ inline void launch_iq_experts(
     }
 
     // 2. Speculative verify (T = 2..8): zero-sync on-device expert deduplication (100% bit-exact with T=1!)
-    static const int dedup_env = std::getenv("NCX_IQ_DEDUP") ? std::atoi(std::getenv("NCX_IQ_DEDUP")) : 1;
-    if (dedup_env != 0 && g_cur_T >= 2 && g_cur_T <= 8 && np >= 2 && np <= MAX_VP) {
+    static const int dedup_env = std::getenv("NCX_IQ_DEDUP") ? std::atoi(std::getenv("NCX_IQ_DEDUP")) : -1;
+    const bool dedup_on = (dedup_env >= 0) ? (dedup_env != 0) : (g_iq_dedup_default != 0);
+    if (dedup_on && g_cur_T >= 2 && g_cur_T <= 8 && np >= 2 && np <= MAX_VP) {
         if (VerifyBuf* vb = ensure_vbuf()) {
-            k_group_verify_iq<<<1, 32, 0, st>>>(tab, d_ids, d_pairs, np, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it);
+            k_group_verify_iq<<<1, 128, 0, st>>>(tab, d_ids, d_pairs, np, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it);
             if (g_expert_mode != 2) {
                 k_iq_w1_dedup<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, vb->it_exp, vb->it_cnt, vb->it_p, vb->n_it, sc.z, K10, clamp_scale, sc.aq);
             }
