@@ -24,7 +24,12 @@ class ElasticBuf {
 public:
     // chunk size = one hipMemCreate / hipMemMap unit. NCX_EKV_CHUNK overrides (bytes, a multiple of the 64 KiB granularity).
     static size_t chunk_size() {
-        static const size_t v = std::getenv("NCX_EKV_CHUNK") ? (std::atoll(std::getenv("NCX_EKV_CHUNK")) > 0 ? (size_t)std::atoll(std::getenv("NCX_EKV_CHUNK")) : 0u) : (size_t)(2u << 20);
+        static const size_t v = []() -> size_t {
+            const char* e = std::getenv("NCX_EKV_CHUNK");
+            if (!e) return (size_t)(2u << 20);
+            const long long x = std::atoll(e);
+            return x > 0 ? (size_t)x : 0u;
+        }();
         return v;
     }
 
@@ -141,13 +146,21 @@ public:
             h_[mapped_++] = h;
         }
         if (mapped_ > prev_mapped && prev_mapped < unmapped_hi_) flush_pending_ = true;
+        if (!ok) return false;
         const bool do_memset = (mapped_ > prev_mapped && std::getenv("NCX_EKV_MEMSET") != nullptr);
         if (flush_pending_) {
-            if (defer_flush && !do_memset) *defer_flush = true;
-            else if (flush_tlb()) mark_flushed();
+            if (defer_flush && !do_memset) {
+                *defer_flush = true;
+            } else {
+                if (!flush_tlb()) return false;
+                mark_flushed();
+            }
         }
-        if (do_memset) { hipMemset(base_ + prev_mapped * chunk_size(), 0, (mapped_ - prev_mapped) * chunk_size()); hipDeviceSynchronize(); }
-        return ok;
+        if (do_memset) {
+            if (hipMemset(base_ + prev_mapped * chunk_size(), 0, (mapped_ - prev_mapped) * chunk_size()) != hipSuccess ||
+                hipDeviceSynchronize() != hipSuccess) return false;
+        }
+        return true;
     }
 
     // give back everything above `bytes` (the stream must be idle)

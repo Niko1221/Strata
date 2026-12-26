@@ -985,7 +985,11 @@ struct Engine {
         for (size_t i = 0; i < ekv.size(); ++i) {
             if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()), &need_flush)) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
         }
-        if (need_flush && ncx::ElasticBuf::flush_tlb()) {
+        if (need_flush) {
+            if (!ncx::ElasticBuf::flush_tlb()) {
+                std::fprintf(stderr, "elastic KV: cannot flush GPU TLB after remap for %d tokens\n", upto_m);
+                std::exit(2);
+            }
             for (auto& b : ekv) b.mark_flushed();
         }
         size_t tot = 0;
