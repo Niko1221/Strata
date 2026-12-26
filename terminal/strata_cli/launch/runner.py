@@ -1155,15 +1155,18 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     if cfg.get("backend") == "sycl":                         # exactly two Arc B-series cards: --spec 2 (strata_control/intel_spec.py); the person's
         from strata_control import intel_spec                # own choices (user_args, an extra option below) come after it and win
         intel_spec.apply_for_launch(cfg)
-    # #6469: match app/host's --prompt-cache-spread default on Flash-Next/Gyro engines so all entry points agree and CLI/TUI gets spread cache compaction.
-    # #10827 / #11095 / #11110: shape engines (strata-glimmer / strata-muse / strata-dsv41, plus is_native_strata) do not take --prompt-cache-spread.
+    # #6469 / S3: match app/host's --prompt-cache-spread default on Flash-Next/Gyro AND Qwen4 main-engine runs so
+    # CLI/TUI/app all get spread cache compaction. Shape engines (strata-glimmer / strata-muse / strata-dsv41,
+    # hy4 / inkling / ling32 / nemochonk / retired strata-q4-lite) do not take --prompt-cache-spread.
     is_muse = (cfg.get("arch") == "muse-glimmer" or cfg.get("exe") in ("component:strata-glimmer", "component:strata-muse")
                or exe_low.startswith(("strata-glimmer", "strata-muse")) or s.family in ("muse-glimmer", "glimmer"))
     is_dsv41 = (cfg.get("arch") in ("deepseek41", "deepseek4", "deepseek-v4.1-flash")
                 or cfg.get("exe") == "component:strata-dsv41"
                 or exe_low.startswith("strata-dsv41")
                 or s.family in ("deepseek41", "deepseek-v4.1-flash"))
-    if not is_native_strata and not is_muse and not is_dsv41 and cfg.get("arch") != "hy4-flash" and isinstance(cfg.get("args"), list):
+    is_qwen4_standalone = is_qwen4 and (exe_low.startswith("strata-q4-lite") or str(cfg.get("exe") or "").endswith("/strata-q4-lite"))
+    allows_spread = (not is_native_strata or (is_qwen4 and not is_qwen4_standalone)) and not is_muse and not is_dsv41 and cfg.get("arch") != "hy4-flash"
+    if allows_spread and isinstance(cfg.get("args"), list):
         if cfg.get("prompt_cache_spread") is False:
             cfg["args"] = [a for a in cfg["args"] if a != "--prompt-cache-spread"]
         elif "--prompt-cache-spread" not in cfg["args"]:
@@ -1265,9 +1268,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
             cfg["args"] = cargs
         reader = cfg.get("vision")
-        if s.vision == "cpu" and isinstance(reader, dict) and reader.get("gpu"):
+        vis_dev = getattr(s, "vision_mode", None) or (s.vision if s.vision in ("cpu", "gpu") else None)
+        if vis_dev == "cpu" and isinstance(reader, dict):
             from strata_control import vision_reader
             cfg["vision"] = vision_reader.cpu_fallback(reader, same_program=True) or {**reader, "gpu": False}
+        elif vis_dev == "gpu" and isinstance(reader, dict):
+            cfg["vision"] = {**reader, "gpu": True}
     if is_nemochonk:                                         # NemoChonk-Nano-95B-A7B: reasoning effort (the model card's low / high / max; off = no [MODEL_SETTINGS] block), the DMTP5 shard, the engine flags of this launch
         from strata_control import nemochonk_family as _NF, nemochonk_fit as _NFIT
         cfg.pop("mtp", None)

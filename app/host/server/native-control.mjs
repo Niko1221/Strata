@@ -7,7 +7,7 @@ import { ling32ReserveArgs, isLing32, isLing32Family, ling32VisionShard, LING32_
 import { nemochonkRamKeepGib, nemochonkVramReserveMib, nemochonkOwnRamKeep, nemochonkVisionSync, nemochonkNormalized, nemochonkPictureArgs, nemochonkVisionDevice, nemochonkDraftingOn, nemochonkVisionPatch, nemochonkPicturesCard, isNemochonk, isNemochonkFamily, nemochonkMtpChoice, nemochonkMtpPatch, nemochonkVisionShard, NEMOCHONK_ARCH, NEMOCHONK_DMTP5_KEY, NEMOCHONK_DMTP5_FILE, NEMOCHONK_READY_S, NEMOCHONK_DRAIN_S, nemochonkEffortChoice, nemochonkEffortPatch } from './nemochonk.mjs';
 import { isGlimmer, GLIMMER_ARCH, GLIMMER_DRAFT_KEY, GLIMMER_DFLASH_FILE, GLIMMER_VISION_KEY, GLIMMER_VISION_DEVICE_KEY, glimmerVisionDevice, glimmerPicturesCard, glimmerVisionPatch, glimmerPictureArgs, glimmerMtpChoice, glimmerMtpPatch, glimmerEffortChoice, glimmerEffortPatch } from './glimmer.mjs';
 import { isDsv41, DSV41_ARCH, DSV41_DSPARK_KEY, DSV41_DSPARK_FILE, DSV41_VISION_KEY, DSV41_VISION_DEVICE_KEY, dsv41VisionDevice, dsv41PicturesCard, dsv41VisionPatch, dsv41PictureArgs, dsv41MtpChoice, dsv41MtpPatch, dsv41EffortChoice, dsv41EffortPatch } from './dsv41.mjs';
-import { isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4EffortPatch, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, qwen4WithoutStaleLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4ParallelFor, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S, qwen4RamReserveArgs, qwen4VramReserveArgs } from './qwen4.mjs';
+import { isQwen4, isQwen4Family, QWEN4_ARCH, QWEN4_MTP_KEY, QWEN4_MTP_FILE, QWEN4_MTP_MODE_KEY, qwen4MtpChoice, qwen4MtpPatch, qwen4EffortChoice, qwen4EffortPatch, qwen4LoopChoice, qwen4LoopPath, qwen4WithLoop, qwen4WithoutStaleLoop, QWEN4_LOOP_CHOICES, qwen4LoopReadyFor, qwen4ParallelFor, qwen4RunsOnMainEngine, qwen4ParallelPlan, qwen4MtpReadyFor, qwen4VisionReadyFor, withoutQwen4Vision, QWEN4_LOOP_MISSING, QWEN4_READY_S, QWEN4_DRAIN_S, qwen4RamReserveArgs, qwen4VramReserveArgs } from './qwen4.mjs';
 import { isNativeStrata, isNativeStrataFamily, nativeStrataVisionShard, withoutNativeStrataVision } from './native-strata.mjs';
 import { metricsPowerW, noteEnginePower } from './energy-meter.mjs';
 import { spawn } from 'node:child_process';
@@ -723,7 +723,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   /* Keep reasoning-effort overrides at the trailing turn (#458 / #7241) so switching thinking effort mid-chat never flushes the cached conversation prefix, and pin Inkling's shared system prefix across sessions. */
   if(cfg.effort_position===undefined)cfg.effort_position='end';
   if(isInkling(cfg)&&cfg.env?.STRATA_INKLING_SHARED_PREFIX===undefined)cfg.env={...(cfg.env??{}),STRATA_INKLING_SHARED_PREFIX:'1'};
-  if(isQwen4(cfg)&&cfg.parallel!==undefined){const slots=qwen4ParallelFor(cfg);if(slots===undefined)delete cfg.parallel;else cfg.parallel=slots;}   /* Qwen4 .strata: Concurrent requests only where the engine takes --parallel (off until it does) and never with Loop on (one request at a time) */
+  if(isQwen4(cfg)&&cfg.parallel!==undefined){const plan=qwen4RunsOnMainEngine(cfg)?qwen4ParallelPlan(cfg,snapshot.hardware,cfg.parallel):null;const slots=qwen4ParallelFor(cfg);if(slots===undefined)delete cfg.parallel;else cfg.parallel=plan?Math.min(slots,plan.maxSlots):slots;}   /* S3 (#10041): preserve saved Qwen4 parallel on main engine (clamped to VRAM fit), drop only when Loop is on or retired strata-q4-lite */
   if(parallelChoice){const applied=applyParallel(cfg,parallelChoice);for(const k of Object.keys(cfg))if(!(k in applied.cfg))delete cfg[k];Object.assign(cfg,applied.cfg);parallelNote=applied.note;}
   /* One slot: the engine parks the chat in host RAM before a helper request would overwrite it (#7620; slot-cache-policy.mjs). Serve passes it to an engine that has the option. */
   if(isInkling(cfg)){const mib=slotCacheMib({parallel:cfg.parallel,ramGb:snapshot.hardware?.ram_gb,configured:cfg.slot_cache_mib});if(mib>0)cfg.slot_cache_mib=mib;}
@@ -738,8 +738,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(isLing32(launch)&&Array.isArray(launch.args))launch.args=ling32ReserveArgs(launch,args.resourceProfile,snapshot.hardware);
   /* Apply the Work budget only to the launch copy, after the user's shared reserve. */
   if(args.resourceProfile&&Array.isArray(launch.args))launch.args=launchBudgetArgs(launch,args.resourceProfile);
-  /* #6469: keep prompt cache checkpoints spaced geometrically back through long agent chats on Flash-Next/Gyro models so compaction resumes near the cut. */
-  if(!isNativeStrata(launch)&&Array.isArray(launch.args)){
+  /* #6469 / S3: keep prompt cache checkpoints spaced geometrically back through long agent chats on Flash-Next/Gyro and Qwen4 main-engine models so compaction resumes near the cut. */
+  if((!isNativeStrata(launch)||qwen4RunsOnMainEngine(launch))&&Array.isArray(launch.args)){
    const spread=launch.prompt_cache_spread===false?false:launch.prompt_cache_spread===true?true:mine.includes('--prompt-cache-spread')?true:promptCacheSpread().enabled;
    if(spread)launch.args=withPromptCacheSpread(launch.args);
    else if(launch.prompt_cache_spread===false)launch.args=withoutPromptCacheSpread(launch.args);

@@ -148,7 +148,7 @@ def format_schema(response_format):
     return None
 
 
-def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True):
+def prepare_format(response_format, messages, with_tools=False, *, inject_prompt: bool = True, default_position: str = "system"):
     """The messages (with the format's directive written into the system turn) and the validator of the reply.  `inject_prompt=False` (a model that takes the schema natively, see
     format_schema): the format is checked and the validator built, the messages come back as they are."""
     if response_format is None:
@@ -217,7 +217,8 @@ def prepare_format(response_format, messages, with_tools=False, *, inject_prompt
     if response_format.get("repair_latex_escapes") is True:
         validator = _Repairing(validator)
     messages = [dict(message) for message in messages]
-    at_end = response_format.get("directive_position") == "end"
+    pos = response_format.get("directive_position") or default_position
+    at_end = pos == "end"
     if at_end and messages:
         # A23 (#8940): optional end-of-last-user-message placement improves schema adherence on Qwen4.
         target = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), None)

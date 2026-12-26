@@ -45,6 +45,7 @@ Progress = Callable[[str, int, int], None]    # (step in plain words, bytes done
 HF_DEFAULT = "https://huggingface.co"
 #: What a card of this kind needs for the picture reader (setup.py VISION): the images one picture becomes, and the CPU reader's thread cap.
 MAX_TOKENS = {"gpu": 1024, "cpu": 300}
+QWEN4_MAX_TOKENS = 1024
 THREADS_CAP = 16
 #: Room kept beyond the file itself: the download is written next to its final place and then renamed.
 SPARE_BYTES = 256 * 1024 * 1024
@@ -302,7 +303,7 @@ def threads(logical: int | None = None) -> int:
     return max(1, min((logical if logical is not None else (os.cpu_count() or 8)) // 2, THREADS_CAP))
 
 
-def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardware: dict | None = None, previous: dict | None = None) -> tuple[dict | None, str]:
+def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardware: dict | None = None, previous: dict | None = None, *, family: str | None = None) -> tuple[dict | None, str]:
     """The run config's ``vision`` section for this engine folder and card, and one plain note when it is not what was asked for.
     The same rule as setup (strata_control/vision_reader.py is the one place): the CPU reader under 24 GB of VRAM, the GPU reader from 24 GB; AMD and
     Intel Arc get their GPU reader with the CPU one behind it; a Mac has one program for both. (None, note) when the folder has no reader at all."""
@@ -337,7 +338,13 @@ def reader_section(engine_dir: Path, mmproj: Path, gguf: Path, asked: str, hardw
         return None, reader.note or WORDS["no_reader"]
     earlier = (previous or {}).get("max_tokens")
     same_device = bool((previous or {}).get("gpu")) == (reader.mode == "gpu")
-    tokens = int(earlier) if isinstance(earlier, int) and earlier > 0 and same_device else MAX_TOKENS[reader.mode]
+    is_qwen4 = (str(family or "").strip().lower() in ("qwen4", "qwen4-35b-a3b")
+                or "qwen4" in str(mmproj.name).lower() or "qwen4" in str(gguf.name).lower())
+    default_tokens = QWEN4_MAX_TOKENS if is_qwen4 else MAX_TOKENS[reader.mode]
+    if is_qwen4 and earlier == 300:
+        tokens = QWEN4_MAX_TOKENS                                # A22 (#7947): upgrade setup's old 300-token Qwen4 GGUF default once
+    else:
+        tokens = int(earlier) if isinstance(earlier, int) and earlier > 0 and same_device else default_tokens
     base = {"exe": str(reader.exe), "mmproj": str(mmproj), "model": str(gguf), "gpu": reader.mode == "gpu", "max_tokens": tokens}
     section = vision_reader.vision_section(reader, base)
     if reader.mode == "cpu":

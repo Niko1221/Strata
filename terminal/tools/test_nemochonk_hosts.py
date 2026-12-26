@@ -43,7 +43,7 @@ class Hosts(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(setup, "_NEMO_SAID", set()))
         env = {k: v for k, v in os.environ.items() if k not in ("STRATA_SOURCE", "MODELSCOPE_ENDPOINT", F.SOURCE_ENV, "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
         self.stack.enter_context(mock.patch.dict(os.environ, env, clear=True))
-        self.stack.enter_context(mock.patch.object(F, "sources", lambda env=None, cfg=None, shipped=None: [dict(s) for s in self.listed]))
+        self.stack.enter_context(mock.patch.object(F, "sources", lambda env=None, cfg=None, shipped=None, **kw: [dict(s) for s in self.listed]))
         self.listed = list(SHIPPED)
         self.measured = []
         self.paces = {}

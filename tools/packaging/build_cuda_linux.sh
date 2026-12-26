@@ -26,9 +26,10 @@ out=${OUT:-$repo/out-engine-$variant}
 build=${BUILD:-$repo/build-$variant}
 py=${PYTHON:-python3}
 cudafull=$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)
+# N2: match Windows toolkit policy — accept only pinned CUDA 12.9 (cuda12) and CUDA 13.0 (cuda13).
 case "$variant:$cudafull" in
-  cuda12:12.*|cuda13:13.*) ;;
-  *) echo "build_cuda_linux.sh: $variant needs the matching CUDA toolkit; nvcc here is ${cudafull:-missing}" >&2; exit 2 ;;
+  cuda12:12.9|cuda13:13.0) ;;
+  *) echo "build_cuda_linux.sh: $variant requires CUDA 12.9 (cuda12) or CUDA 13.0 (cuda13); nvcc here is ${cudafull:-missing}" >&2; exit 2 ;;
 esac
 
 real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}

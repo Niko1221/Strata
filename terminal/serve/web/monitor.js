@@ -86,7 +86,17 @@ function list() {
       b = document.createElement("button");
       b.className = "request";
       b.dataset.request = r.id;
-      b.innerHTML = '<span class="row"><span></span><span class="tag"></span></span><span class="endpoint"></span><span class="small"></span>';
+      const row = document.createElement("span");
+      row.className = "row";
+      const when = document.createElement("span");
+      const tag = document.createElement("span");
+      tag.className = "tag";
+      row.append(when, tag);
+      const endpoint = document.createElement("span");
+      endpoint.className = "endpoint";
+      const meta = document.createElement("span");
+      meta.className = "small";
+      b.append(row, endpoint, meta);
       b.setAttribute("aria-controls","selection");
       buttons.set(r.id, b);
     }

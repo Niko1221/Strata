@@ -145,11 +145,11 @@ def f16_values(values: np.ndarray, name: str) -> np.ndarray:
 class Model:
     """All shards of one model: name -> (GGUFFile, TensorInfo, memmap, shard path)."""
 
-    def __init__(self, first: pathlib.Path):
+    def __init__(self, first: pathlib.Path, *, single_shard: bool = False):
         import re
         m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", first.name)
         paths = [first]
-        if m:
+        if m and not single_shard:
             total = int(m.group(2))
             paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total))
                      for i in range(1, total + 1)]
@@ -159,7 +159,8 @@ class Model:
         self.paths = paths
         self.files = [G.GGUFFile(p) for p in paths]
         self.sizes = [p.stat().st_size for p in paths]
-        check_split(self.files)
+        if not single_shard:
+            check_split(self.files)
         self.where = {}
         for p, g in zip(paths, self.files):
             mm = np.memmap(p, dtype=np.uint8, mode="r")
@@ -276,16 +277,33 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
+MERGED_DIRECT_SUFFIXES = (
+    ".attn_qkv_gate.weight",
+    ".ssm_beta_alpha.weight",
+    ".hc_pre_down_inject.weight",
+    ".hc_post_down_inject.weight",
+    ".hc_res_down_inject.weight",
+)
+
+
+def _skip_direct_native(name: str) -> bool:
+    """C4 (#11090): tensors skipped from dense.bin when indexing an original unsplit Qwen4 GGUF directly
+    (the CUDA/HIP/SYCL loader splits merged tensors on load; blk.40 is the optional MTP draft block)."""
+    return name.startswith("blk.40.") or name.endswith(MERGED_DIRECT_SUFFIXES)
+
+
+def index_standalone(src, out, model: Model, compat_bf16: bool = False, *, direct_native: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
-    if any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
+    if not direct_native and any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
         print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
               "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
         return 1
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
+            continue
+        if direct_native and _skip_direct_native(t.name):
             continue
         if len(t.shape) > 3:
             print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
@@ -674,6 +692,9 @@ def main() -> int:
     ap.add_argument("--compat-bf16", action="store_true",
                     help="dequantize small non-native projections to BF16 for ordinary Qwen4Exp GGUFs "
                          "(rounds weights; leaves experts and the PLE table unchanged)")
+    ap.add_argument("--direct-native", action="store_true",
+                    help="index an original unsplit Qwen4 GGUF directly without a separate trunk copy "
+                         "(skips merged tensors the engine splits on load and blk.40 MTP tensors)")
     ap.add_argument("--experts-bin", action="store_true",
                     help="also write experts.bin (the engine otherwise reads the experts from the GGUF itself)")
     a = ap.parse_args()
@@ -692,7 +713,7 @@ def main() -> int:
 
     g = G.GGUFFile(src)
     mm = np.memmap(src, dtype=np.uint8, mode="r")
-    model = Model(src)
+    model = Model(src, single_shard=a.direct_native)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
     # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
@@ -778,7 +799,7 @@ def main() -> int:
         (out / "native_experts.txt").unlink(missing_ok=True)
         rc = index_from_base(a, src, base, out, g, {t.name: t for t in g.tensors}, mm)
     else:
-        rc = index_standalone(src, out, model, a.compat_bf16)
+        rc = index_standalone(src, out, model, a.compat_bf16, direct_native=a.direct_native)
     if rc:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():

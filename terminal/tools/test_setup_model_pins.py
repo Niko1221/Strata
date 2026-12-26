@@ -259,7 +259,12 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     'ep = (env.get("HF_ENDPOINT") or "").strip()',
                     # inkling_family._own_url: the address of OUR planned DFlash 2 copy (strata-engine/Inkling-2-Mini-DFlash2 at a pinned commit; empty until the upload and the
                     # owner's choice). Like DFLASH2_URL above it is only read by setup's and `strata drafting fetch`'s download, behind acquisition.require.
-                    'return f"https://huggingface.co/{DFLASH2_REPO}/resolve/{DFLASH2_OWN_COMMIT}/{file}" if (DFLASH2_OWN_COMMIT and DFLASH2_OWN_COPY == kind) else ""')
+                    'return f"https://huggingface.co/{DFLASH2_REPO}/resolve/{DFLASH2_OWN_COMMIT}/{file}" if (DFLASH2_OWN_COMMIT and DFLASH2_OWN_COPY == kind) else ""',
+                    'Accepts huggingface.co, hf.co, hf-mirror.com and any configured HF_ENDPOINT host; rejects path traversal."""',  # discovery.py URL validation docstring
+                    'is_hf = (host == "huggingface.co" or host.endswith(".huggingface.co")',                                      # discovery.py URL validation (opens nothing)
+                    'or host == "hf.co" or host.endswith(".hf.co")',                                                             # discovery.py URL validation (opens nothing)
+                    'or host == "hf-mirror.com" or host.endswith(".hf-mirror.com")',                                             # discovery.py URL validation (opens nothing)
+                    '`rehost`: applied only to shipped Hugging Face sources (e.g. setup.hf_rehost for HF_ENDPOINT, #11548); custom sources stay as written."""')  # nemochonk_family.py docstring
         found = []
         for folder in ("strata_cli", "serve", "strata_control"):
             for p in (ROOT / folder).rglob("*.py"):

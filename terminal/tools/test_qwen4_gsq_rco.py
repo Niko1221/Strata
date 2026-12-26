@@ -454,7 +454,10 @@ class OwnFiles(unittest.TestCase):
         sets = {(s["family"], s["model"]): s for s in model_scan.build_sets(setup)}
         for b in GSQ_OLD:
             slots = {sl["role"]: sl for sl in sets[(F.FAMILY, b)]["slots"]}
-            self.assertEqual({p["size"] for p in slots["shard2"]["pins"]}, {21_760_487_616, 40_960_917_696})
+            # C4 (#10943): GSQ-RCO builds download Q8_0 first and accept all three shared PLE tables (IQ4_NL, Q5_1, Q8_0) + BF16.
+            self.assertEqual(slots["shard2"]["pins"][0]["size"], 21_760_487_616)
+            self.assertEqual({p["size"] for p in slots["shard2"]["pins"]},
+                             {11_520_258_240, 15_360_344_256, 21_760_487_616, 40_960_917_696})
             self.assertEqual({p["source"] for p in slots["shard1"]["pins"]}, {"Hugging Face ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"})
             self.assertEqual(slots["shard1"]["pins"][0]["name"], F.GGUF_QUANTS[b]["shard1"][0])
         ud = {sl["role"]: sl for sl in sets[(F.FAMILY, "UD-IQ4_XS")]["slots"]}

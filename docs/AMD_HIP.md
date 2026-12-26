@@ -625,6 +625,7 @@ On a 16 GB card keep the defaults for `--pcie-frac` and `--adapt-every`; the 790
 
 The 16 GB card holds 6,310 expert slots at 16K context and 5,247 at 131,072.
 
+<a id="community-and-older-card-notes"></a>
 Other gfx103x and RDNA2-adjacent cards (community reports):
 
 | Card | Report |

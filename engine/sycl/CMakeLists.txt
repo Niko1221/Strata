@@ -1088,6 +1088,22 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
         set_tests_properties(native_expert_parity_new_${_g}_${_d} PROPERTIES TIMEOUT 600)
       endforeach()
     endforeach()
+    # N2: all 27 missing K-build (18) + Unsloth/other (9) + 2 C1 expert (gate/up, down) quant-pair tests at Qwen4 geometry (2048/512)
+    set(_strata_sycl_q4_missing_pairs
+        q2_0/q2_0 q2_0/q2_k q2_0/q3_k q2_0/q4_k
+        q2_k/q2_k q2_k/q3_k q2_k/iq4_xs
+        q3_k/q2_0 q3_k/q2_k q3_k/q3_k q3_k/q4_k q3_k/iq4_xs
+        q4_k/q4_k q4_k/iq4_xs
+        q5_k/q2_k
+        iq4_xs/q3_k iq4_xs/q4_k iq4_xs/iq4_xs
+        iq3_s/iq4_xs iq4_xs/q5_k q4_k/q5_k q4_k/q6_k q5_k/q5_k q5_k/q6_k q6_k/q6_k q8_0/q8_0 iq2_xxs/iq1_s
+        iq3_xxs/iq4_xs iq3_s/q4_k)
+    foreach(_pair ${_strata_sycl_q4_missing_pairs})
+      string(REPLACE "/" "_" _pname "${_pair}")
+      add_test(NAME native_expert_parity_q4k_${_pname} COMMAND native_expert_parity --synthetic ${_pair})
+      set_tests_properties(native_expert_parity_q4k_${_pname} PROPERTIES TIMEOUT 600
+                           ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
+    endforeach()
     # SYCL port: the same grouped native experts timed per mode on real GGUF rows at the decode window's shape
     # (G experts, T tokens), checked bit for bit against the reference mode.  The source was in the tree without a
     # target, so the numbers that decide the decode expert path could not be reproduced.

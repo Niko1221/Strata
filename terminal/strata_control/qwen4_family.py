@@ -537,12 +537,12 @@ _BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Ma
 
 def loop_source(build) -> str:
     """The Loop table's source of a build: "gguf" for UD-Q4_K_XL, "strata" for every other build."""
-    return "gguf" if build in GGUF_BUILDS else "strata"
+    return "gguf" if build in GGUF_QUANTS else "strata"
 
 
 def loop_ready(build, backend=None, *, env: dict | None = None, components=None) -> bool:
     """Does the engine support Loop for this build on this backend (LOOP_READY)?  An unknown build or backend is False; no backend means "cuda"."""
-    if build not in ALL_BUILDS:
+    if build not in ALL_BUILDS and build not in GGUF_QUANTS:
         return False
     be = str(backend or "cuda").lower()
     if uses_main_converter(build, be, env=env, components=components):
@@ -1514,7 +1514,7 @@ def mtp_ready(build, backend=None, *, env: dict | None = None, components=None) 
         return True
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["mtp"])
-    return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
+    return True if build in GGUF_QUANTS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
 
 
 def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
@@ -1522,7 +1522,7 @@ def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
     Offered on NVIDIA (`cuda`, `sm_75+`) and Intel Arc (`sycl`), gated on the capability reported by the installed engine binary
     (`strata-q4-lite --features` -> `dflash2=1` for .strata tiers; `strata` Qwen4 DF2P + `--draft-tap` for GGUF builds).
     When no engine component is installed yet, True on NVIDIA `sm_75+` and Intel `sycl` (the install fetches the current engine)."""
-    if build not in ALL_BUILDS:
+    if build not in ALL_BUILDS and build not in GGUF_QUANTS:
         return False
     from strata_control import drafting, engine_component as ec, shape_engine
     be = str(backend or "cuda").strip().lower()
@@ -1554,7 +1554,7 @@ DF2_REASON_OTHER = "DFlash2 isn't available on this card yet."
 
 def dflash2_reason(build, backend=None, archs=None, components=None) -> str | None:
     """Why DFlash2 cannot be chosen for this Qwen4 build on this PC, in one plain line; None where it can (dflash2_ready) or for a name that is not a Qwen4 build."""
-    if build not in ALL_BUILDS:
+    if build not in ALL_BUILDS and build not in GGUF_QUANTS:
         return None
     if dflash2_ready(build, backend, archs, components):
         return None
@@ -1597,7 +1597,7 @@ def vision_ready(build, backend=None, *, env: dict | None = None, components=Non
         return main_route_reads_pictures(backend, components)          # Intel Arc: only with a package that holds strata-vision (it declares "strata_vision")
     if sycl_tier(build, backend):
         return bool(STRATA_SYCL_READY["vision"])
-    return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
+    return True if build in GGUF_QUANTS else strata_vision_ready() if build in BUILDS else False
 
 
 
@@ -1806,24 +1806,20 @@ GGUF_QUANTS = {
         "vram_min_gib": 39.6, "extra_gb": 41.2, "ple": "Q8_0", "mtp_in_file": True, "backends": ("cuda",),
         "repo": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "revision": "c2fc3f679f1b67e461fb304a25985f73804dfbf5",
         "shard1": ("Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf", 38_232_744_224, "66e3792b6bfccd284bc29cf8d59f436e01962caef4c3bb77940f2a4e09c14e98"), "remote": "Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf"},
-    "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
+    "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 25.4, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
                    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")},
-    "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 20.0, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
+    "UD-IQ4_XS": {"title": "UD-IQ4_XS (Unsloth GGUF)", "hint": "faster, fits fully on a 24 GB card", "top1": 0.9705, "kl": 0.0207, "vram_min_gib": 21.4, "extra_gb": 23.0, "trunk_view": 20_000_000_000, "pack": 800_000_000,
                   "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832")},
-    "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "the smallest, for 12 to 16 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 16.0, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
+    "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "compact 3-bit Unsloth build, fits whole on 20 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 18.5, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
                    "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30")},
-    # 0.2.27 (Q4-UD): the Q5 / Q6 / Q8 quants.  trunk_view and pack are the sizes the install wrote (5090 box, 2026-12-04); extra_gb = trunk view + pack + about 2 GB for the drafter runtime.  top1 / kl (None = not run yet), vram_min_gib: see the notes.  An MoE: the trunk that does not fit
-    # the card streams from RAM / SSD, so vram_min_gib is only the "everything on the card" floor (a hint, never a block).  `ple` names the PLE table shard of the quant (GGUF_PLE_SHARDS: it is NOT the same file in every quant).
-    "UD-Q5_K_XL": {"title": "UD-Q5_K_XL (Unsloth GGUF)", "hint": "higher quality", "top1": 0.9792, "kl": 0.0128, "vram_min_gib": 31.0, "extra_gb": 30.0, "trunk_view": 27_130_969_216, "pack": 819_744_320, "ple": "Q5_1",
+    # 0.2.27 (Q4-UD) / C2: corrected real VRAM hints from GGUF metadata (Section 3: UD-Q5_K_XL 28.0, UD-Q6_K_XL 30.4, UD-Q8_K_XL 38.8, UD-Q4_K_M 24.3).
+    "UD-Q5_K_XL": {"title": "UD-Q5_K_XL (Unsloth GGUF)", "hint": "higher quality, fits whole on 32 GB cards", "top1": 0.9792, "kl": 0.0128, "vram_min_gib": 28.0, "extra_gb": 30.0, "trunk_view": 27_130_969_216, "pack": 819_744_320, "ple": "Q5_1",
                    "shard1": ("Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf", 27_838_636_640, "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3")},
-    "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 48.0, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
+    "UD-Q6_K_XL": {"title": "UD-Q6_K_XL (Unsloth GGUF)", "hint": "near-lossless, fits whole on 32-48 GB cards", "top1": 0.9783, "kl": 0.0122, "vram_min_gib": 30.4, "extra_gb": 32.5, "trunk_view": 29_535_837_312, "pack": 819_744_331, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf", 30_450_999_392, "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33")},
-    "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 60.0, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
+    "UD-Q8_K_XL": {"title": "UD-Q8_K_XL (Unsloth GGUF)", "hint": "the highest quality Unsloth publishes", "top1": 0.9797, "kl": 0.0120, "vram_min_gib": 38.8, "extra_gb": 44.5, "trunk_view": 38_811_802_752, "pack": 3_629_897_138, "ple": "Q8_0",
                    "shard1": ("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", 40_530_169_952, "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8")},
-    # UD-Q4_K_M (#7902): the same revision (252c8a4e; its 85a51187 shard 1 is in GGUF_FILES_EARLIER); shard 2 is the IQ4_NL table of the Q2-Q4 quants (the same LFS oid as UD-Q4_K_XL's).  Experts: gate/up Q4_K 24, Q5_K 9, IQ4_XS 8 layers, down Q5_K 33, Q6_K 8
-    # (tools/qwen4_intake.py: shape q4_lite, cuda / hip / sycl / metal ok).  trunk_view and pack are the sizes the install wrote (RTX 4070 12 GB, Control 0.1.78, 2026-12-08); extra_gb = trunk view + pack + about 2 GB for the drafter
-    # runtime; vram_min_gib scales UD-Q4_K_XL's by the trunk size (not measured: the card is 12 GB); top1 / kl not run.
-    "UD-Q4_K_M": {"title": "UD-Q4_K_M (Unsloth GGUF)", "hint": "a little smaller than UD-Q4_K_XL", "top1": None, "kl": None, "vram_min_gib": 21.0, "extra_gb": 26.0, "trunk_view": 23_070_448_768, "pack": 819_997_076,
+    "UD-Q4_K_M": {"title": "UD-Q4_K_M (Unsloth GGUF)", "hint": "a little smaller than UD-Q4_K_XL", "top1": None, "kl": None, "vram_min_gib": 24.3, "extra_gb": 26.0, "trunk_view": 23_070_448_768, "pack": 819_997_076,
                   "shard1": ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 23_664_328_800, "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433")},
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
     #   repo / revision / remote  where shard 1 is (ISTA's repo, the file in its root); shard 2, the picture reader stay Unsloth's (same bytes: the Q8_0 table, mmproj-BF16)
@@ -1860,7 +1856,7 @@ GGUF_QUANTS = {
     # GSQ-RCO-IQ3_S (ISTA's largest build, 3.50 bpw): gate/up IQ3_S 27, IQ3_XXS 7, IQ2_XXS 2, IQ2_S 2, IQ2_XS 1, IQ1_M 1; down IQ3_S 37, IQ3_XXS 2, IQ2_S 1; output Q6_K; no IQ1_S.  Every type is one of the
     # IQ2_S / IQ3_XXS files' (no new type pair for the kernels).  trunk_view = the header's trunk data 16,116,150,784 B + 11,012,928 B of header (as for the other two: an estimate until the first install measures it);
     # vram_min_gib / extra_gb scale from the IQ3_XXS measurement (15.2 GiB engine VRAM with all 10,240 experts; IQ3_S holds about 1.1 GiB more expert bytes).
-    "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.50 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
+    "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.50 bits per weight, with its own draft layer", "top1": None, "kl": 0.045, "vram_min_gib": 18.0, "extra_gb": 19.5,
                       "trunk_view": 16_127_163_712, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50,
                       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                       "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
@@ -1915,22 +1911,22 @@ GGUF_QUANTS = {
     # scale from the measured ISTA rows by trunk size; bpw is ISTA's own scale (linear in trunk size: it gives their IQ2_S / IQ3_XXS / IQ3_S labels exactly).  Expert types (gate+up / down): Q3_K_XXS Q2_K / Q2_0 /
     # Q3_K / Q4_K, Q3_K Q3_K / Q2_K / Q2_0 / Q4_K / Q5_K, Q3_K_XL Q3_K / IQ4_XS / Q2_K / Q4_K, Q4_K_S IQ4_XS / Q4_K / Q3_K / Q2_K.  CUDA, HIP and SYCL have kernels for every pair (tools/qwen4_intake.py's tables);
     # Metal: the Q2_K / Q3_K expert kernels were always there, the 0.2.32 Mac engine's host gate takes them (quants-0232 c54d8792fb; an older one refuses the file at load: ENGINE_FEATURE_MIN["metal_kquants"]).  `ple_options`: the PLE tables a person may choose instead of the row's own ("BF16": GGUF_PLE_OPTIONS).
-    "GSQ-RCO-Q3_K_XXS": {"title": "GSQ-RCO-Q3_K_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 3.0 bits per weight: small, for 16 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 16.5,
+    "GSQ-RCO-Q3_K_XXS": {"title": "GSQ-RCO-Q3_K_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 3.0 bits per weight: small, for 16 GB cards, with its own draft layer", "top1": None, "kl": 0.086, "vram_min_gib": 15.0, "extra_gb": 16.5, "maker": "ISTA-DASLab",
                          "trunk_view": 13_973_740_864, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.00, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                          "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                          "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", 14_460_526_880, "34b840dd43e0fe8a261718571c7e0d114a201cdf2369e2bdbe492ee292d1a6fe"),
                          "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf"},
-    "GSQ-RCO-Q3_K": {"title": "GSQ-RCO-Q3_K (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 3.5 bits per weight: a balance of size and quality for 16 to 24 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
+    "GSQ-RCO-Q3_K": {"title": "GSQ-RCO-Q3_K (ISTA-DASLab GGUF)", "hint": "the build ISTA recommends (3.5 bpw K-quant): balanced size and quality, with its own draft layer", "top1": None, "kl": 0.050, "vram_min_gib": 18.0, "extra_gb": 19.5, "maker": "ISTA-DASLab",
                      "trunk_view": 16_127_950_144, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                      "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                      "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16_614_736_160, "9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5"),
                      "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf"},
-    "GSQ-RCO-Q3_K_XL": {"title": "GSQ-RCO-Q3_K_XL (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 4.0 bits per weight: higher quality, for 24 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 20.0, "extra_gb": 21.5,
+    "GSQ-RCO-Q3_K_XL": {"title": "GSQ-RCO-Q3_K_XL (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 4.0 bits per weight: higher quality, for 20 to 24 GB cards, with its own draft layer", "top1": None, "kl": 0.034, "vram_min_gib": 20.0, "extra_gb": 21.5, "maker": "ISTA-DASLab",
                         "trunk_view": 18_285_919_552, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 4.00, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                         "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                         "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf", 18_772_705_568, "4e2eb154f46317735a9d6ab93e6dc20526b648d2e3840ce6e8e543e8dbd735ad"),
                         "remote": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf"},
-    "GSQ-RCO-Q4_K_S": {"title": "GSQ-RCO-Q4_K_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's K-quant build, 4.5 bits per weight: the best quality of their builds, for 24 GB cards or more, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 22.0, "extra_gb": 23.5,
+    "GSQ-RCO-Q4_K_S": {"title": "GSQ-RCO-Q4_K_S (ISTA-DASLab GGUF)", "hint": "ISTA's closest to the original (4.5 bpw K-quant): fits whole on 24 GB cards, with its own draft layer", "top1": None, "kl": 0.021, "vram_min_gib": 22.0, "extra_gb": 23.5, "maker": "ISTA-DASLab",
                        "trunk_view": 20_437_597_504, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 4.50, "repo": KQ_REPO, "revision": KQ_REVISION, "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                        "split_args": [], "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "ple_options": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                        "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 20_924_383_520, "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374"),
@@ -2798,12 +2794,69 @@ def kv_word(word, build, backend=None) -> tuple[str, str | None]:
 
 
 def is_gguf_build(build) -> bool:
-    return build in GGUF_BUILDS
+    return build in GGUF_QUANTS
 
 
 def _quant(build) -> str:
     """The quant a caller means: an unknown or empty build is the default GGUF build (the old single name)."""
     return build if build in GGUF_QUANTS else GGUF_BUILD
+
+
+def unsloth_has_post_dec7_blk40(path: str | os.PathLike, build: str | None = None) -> bool:
+    """A21 (#8486/#8618): True when an on-disk Unsloth GGUF shard 1 is a post-Dec-7 build whose embedded
+    `blk.40` draft layer can be extracted offline. Rejects pre-Dec-7 files listed in GGUF_FILES_EARLIER."""
+    p = Path(path)
+    if not p.is_file():
+        return False
+    # Check GGUF header for any blk.40. tensor name without reading the full multi-GB file.
+    has_blk40 = False
+    try:
+        with open(p, "rb") as f:
+            head = f.read(4 * 1024 * 1024)
+        if head[:4] != b"GGUF":
+            return False
+        has_blk40 = b"blk.40." in head
+    except OSError:
+        return False
+    if not has_blk40:
+        return False
+    q = _quant(build) if build else (build_of_gguf_file(p) or "")
+    row = GGUF_QUANTS.get(q)
+    if not row:
+        return True
+    name, expected_size, expected_sha = row["shard1"]
+    earlier = set(GGUF_FILES_EARLIER.get(name, ()))
+    # Check a sidecar .done / mark file first (fast path, avoids hashing 20-40 GB unnecessarily)
+    try:
+        mark = p.with_name(p.name + ".done")
+        if mark.is_file():
+            mtxt = mark.read_text(encoding="utf-8", errors="ignore")
+            if expected_sha and expected_sha in mtxt:
+                return True
+            if any(h in mtxt for h in earlier):
+                return False
+    except OSError:
+        pass
+    # If earlier pre-Dec-7 hashes exist for this filename and size matches, compute SHA-256 to be certain.
+    if earlier:
+        try:
+            st = p.stat()
+            if expected_size and st.st_size == expected_size:
+                import hashlib as _hl
+                h = _hl.sha256()
+                with open(p, "rb") as f:
+                    while True:
+                        chunk = f.read(8 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                digest = h.hexdigest()
+                if digest in earlier:
+                    return False
+                return not expected_sha or digest == expected_sha
+        except OSError:
+            return False
+    return True
 
 
 def gguf_files(build=None) -> dict:
@@ -2966,7 +3019,7 @@ RUN_ENV_KEYS = frozenset(k for _row in GGUF_QUANTS.values() for k in (_row.get("
 def build_for_shard1(name: str, size: int | None = None):
     """The GGUF build whose published shard 1 is this file: its name, and its pinned size when both are known. The install
     flow already pins every shard; an adopted folder is matched against the same pins instead of a second table."""
-    for build in GGUF_BUILDS:
+    for build in GGUF_QUANTS:
         try:
             shard1 = gguf_files(build)["shard1"]
         except Exception:                                         # noqa: BLE001 - a build without a pin is simply not a match
@@ -3064,7 +3117,7 @@ def gguf_hint(build, backend=None) -> str | None:
 def build_of_gguf_file(path) -> str | None:
     """"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" (or the trunk view of a quant) -> "UD-IQ4_XS"; shard 2 and the picture reader name no quant; None for anything else."""
     name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
-    for b in GGUF_BUILDS:
+    for b in GGUF_QUANTS:
         if name == GGUF_QUANTS[b]["shard1"][0] or name == gguf_trunk_view(b):
             return b
     return None
@@ -3244,21 +3297,191 @@ KV_RESIDENT_MIN_CTX = 65536
 
 def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16", backend=None, parallel: int = 1) -> list[str]:
     """Q4-ELASTIC + universal multi-slot KV spill: on a discrete card with at least 16 GB of RAM the older KV pages
-    of a long context (C1 >= 64K) or high-concurrency multi-slot run (C8/C16/C32) stream to pinned RAM
-    (`--kv-resident N`), so VRAM stays with the hot MoE expert cache across CUDA, HIP, and Intel SYCL.
+    of a long context (C1 >= 64K) or high-concurrency multi-slot run stream to pinned RAM (`--kv-resident N`), so VRAM
+    stays with the hot MoE expert cache across CUDA, HIP, and Intel SYCL.
+    S4-serve: on >= 2 chats and >= 24 GB VRAM, drop `--kv-resident` so the shared K/V pool stays on GPU.
     Nothing when the card or the RAM is unknown, on a unified-memory PC, or for C1 below 64K."""
     p = max(1, int(parallel or 1))
     if not vram_gb or not ram_gb or not ctx or (p <= 1 and int(ctx) < KV_RESIDENT_MIN_CTX):
+        return []
+    if p >= 2 and float(vram_gb) >= 24.0:
         return []
     from strata_control import gpu_fit
     n = gpu_fit.unsloth_kv_resident_default(float(vram_gb), float(ram_gb), int(ctx), kv=kv, uma=bool(unified), parallel=p)
     return ["--kv-resident", str(int(n))] if n else []
 
 
-def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None) -> list[str]:
-    """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on,
-    and --kv-resident N (the elastic KV) when the card and the RAM are given and the context is 64K or more (kv_resident_args).  `--kv` is left out on a Mac (`backend` "metal": the Metal engine stores int8 only and ignores the flag)."""
-    out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
+#: C3 (#9232/#9817): valid tensor counts for Qwen4-35B-A3B GGUF files (882 trunk-only, 911 2-shard w/ blk.40, 912 single-file bundle w/ PLE).
+VALID_GGUF_TENSOR_COUNTS = frozenset({882, 911, 912})
+
+
+def validate_gguf_header_before_copy(path: str | os.PathLike, backend: str = "cuda") -> dict:
+    """C3 (#9232/#9817/#11171): inspect a Qwen4 GGUF header BEFORE copying 13-39 GB.
+
+    Checks:
+    - valid GGUF magic & header
+    - qwen4exp / q4_lite geometry when metadata is present
+    - supports 882 (trunk-only), 911 (standard 2-shard + blk.40), and 912 (single-file bundle w/ PLE) tensor counts
+    - refuses any layer where `ffn_gate_exps` and `ffn_up_exps` differ in quant type (#11171) BEFORE copying
+    Returns a dict: `{"ok", "error", "errors", "tensor_count", "single_file_bundle", "has_blk40", "mixed_gate_up_layers", "known_tensor_layout", "path"}`.
+    """
+    import re as _re
+    p = Path(path)
+    info: dict = {
+        "ok": False, "error": None, "errors": [], "path": str(p),
+        "tensor_count": 0, "tensors": 0, "single_file_bundle": False,
+        "has_blk40": False, "mixed_gate_up_layers": [], "known_tensor_layout": False,
+    }
+    if not p.is_file():
+        info["errors"] = [f"{p} does not exist"]
+        info["error"] = info["errors"][0]
+        return info
+    try:
+        tools_dir = Path(__file__).resolve().parents[1] / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import gguf_reader as G  # noqa: E402
+        with open(p, "rb") as f:
+            if f.read(4) != b"GGUF":
+                info["errors"] = [f"{p.name} is not a valid GGUF file"]
+                info["error"] = info["errors"][0]
+                return info
+        hdr = G.GGUFFile(p)
+    except Exception as exc:  # noqa: BLE001
+        info["errors"] = [f"could not read GGUF header of {p.name}: {exc}"]
+        info["error"] = info["errors"][0]
+        return info
+
+    errors: list[str] = []
+    md = dict(getattr(hdr, "metadata", None) or {})
+    tensors = list(getattr(hdr, "tensors", None) or [])
+    info["tensors"] = len(tensors)
+    info["tensor_count"] = len(tensors)
+    arch = str(md.get("general.architecture") or "").strip().lower()
+    if arch and arch != "qwen4exp":
+        errors.append(f"unexpected GGUF architecture {arch!r} (expected 'qwen4exp')")
+    per_layer: dict[int, dict[str, tuple[int, str]]] = {}
+    for t in tensors:
+        name = str(getattr(t, "name", ""))
+        ty = int(getattr(t, "type_id", getattr(t, "type", -1)))
+        tn = str(getattr(t, "type_name", None) or getattr(G, "TYPES", {}).get(ty, str(ty)))
+        if name == "per_layer_token_embd.weight":
+            info["single_file_bundle"] = True
+        if name.startswith("blk.40."):
+            info["has_blk40"] = True
+        m = _re.match(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$", name)
+        if m:
+            layer_idx = int(m.group(1))
+            if layer_idx < 40:
+                per_layer.setdefault(layer_idx, {})[m.group(2)] = (ty, tn)
+    mixed: list[int] = []
+    for lidx, roles in sorted(per_layer.items()):
+        g = roles.get("gate")
+        u = roles.get("up")
+        if g is not None and u is not None and g[0] != u[0]:
+            mixed.append(lidx)
+            errors.append(
+                f"blk.{lidx}: ffn_gate_exps ({g[1]}) and ffn_up_exps ({u[1]}) have unequal quant types "
+                f"(#11171; refused before copying)"
+            )
+    info["mixed_gate_up_layers"] = mixed
+    info["known_tensor_layout"] = len(tensors) in VALID_GGUF_TENSOR_COUNTS
+    info["errors"] = errors
+    info["ok"] = len(errors) == 0
+    info["error"] = "; ".join(errors) if errors else None
+    return info
+
+
+def supports_direct_native(backend: str | None) -> bool:
+    """C4 (#11090): CUDA, HIP, and SYCL engines split merged GGUF tensors on load (gguf_reader.hpp:582-644),
+    avoiding the 14-39 GB duplicate trunk copy. Metal keeps the split copy."""
+    return str(backend or "cuda").strip().lower() in ("cuda", "hip", "sycl")
+
+
+def link_or_use_ple(src_ple: str | os.PathLike, dst_ple: str | os.PathLike) -> Path:
+    """C4 (#11090/#11305): hard-link an existing PLE table beside the model (0 extra disk bytes); if hard linking
+    fails (cross-drive or filesystem without hard links), use `src_ple` in-place instead of copying 11.5-21.8 GB."""
+    src, dst = Path(src_ple), Path(dst_ple)
+    if dst.is_file():
+        return dst
+    if src.resolve() == dst.resolve():
+        return src
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return src
+
+
+def find_reusable_ple_table(search_dirs, preferred_kind: str | None = None, *, preferred_name: str | None = None, verify_hash: bool = False) -> Path | None:
+    """C4 (#11305/#10943): locate any existing pinned PLE table (IQ4_NL, Q5_1, Q8_0, BF16) across model folders
+    by pinned size (and optional SHA-256) so 11.5-21.8 GB is never downloaded twice."""
+    order = []
+    if preferred_name:
+        for v in (*GGUF_PLE_SHARDS.values(), *GGUF_PLE_EXTRA.values()):
+            if v[0] == preferred_name:
+                order.append(v[:3])
+    if preferred_kind and preferred_kind in GGUF_PLE_SHARDS:
+        if GGUF_PLE_SHARDS[preferred_kind][:3] not in order:
+            order.append(GGUF_PLE_SHARDS[preferred_kind][:3])
+    for k, v in GGUF_PLE_SHARDS.items():
+        if v[:3] not in order:
+            order.append(v[:3])
+    for v in GGUF_PLE_EXTRA.values():
+        if v[:3] not in order:
+            order.append(v[:3])
+    by_size = {int(sz): (name, sha) for name, sz, sha in order if sz}
+    candidates: list[Path] = []
+    for d in search_dirs or ():
+        if not d:
+            continue
+        base = Path(d)
+        if not base.is_dir():
+            continue
+        for sub in (base, base / "ngram"):
+            if not sub.is_dir():
+                continue
+            try:
+                for p in sub.iterdir():
+                    if p.is_file() and p.suffix.lower() == ".gguf":
+                        st_sz = p.stat().st_size
+                        if st_sz in by_size:
+                            candidates.append(p)
+            except OSError:
+                continue
+    if not candidates:
+        return None
+    # Prefer matching preferred_kind size first
+    pref_sz = int(GGUF_PLE_SHARDS[preferred_kind][1]) if preferred_kind in GGUF_PLE_SHARDS else None
+    candidates.sort(key=lambda p: (0 if (pref_sz and p.stat().st_size == pref_sz) else 1, p.name.lower()))
+    if not verify_hash:
+        return candidates[0]
+    import hashlib as _hl
+    for p in candidates:
+        exp_sha = by_size[p.stat().st_size][1]
+        h = _hl.sha256()
+        with open(p, "rb") as f:
+            while True:
+                blk = f.read(8 * 1024 * 1024)
+                if not blk:
+                    break
+                h.update(blk)
+        if h.hexdigest() == exp_sha:
+            return p
+    return None
+
+
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None, parallel: int = 1, direct_native: bool = False, dense_gguf=None) -> list[str]:
+    """The engine's arguments of the GGUF build: `--native <model>` (plus `--native-dense-gguf` when using a split trunk view
+    or explicit W1 light dense file; C4 drops `--native-dense-gguf` when `direct_native=True` and `dense_gguf is None`),
+    `--ple-gguf <shard 2>`, `--mtp <rt> --spec K`, and `--kv-resident N` (dropped on >=2 chats & >=24 GB per S4)."""
+    out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk)]
+    if dense_gguf is not None:
+        out += ["--native-dense-gguf", str(dense_gguf)]
+    elif not direct_native:
+        out += ["--native-dense-gguf", str(trunk)]
+    out += ["--ple-gguf", str(ple_shard)]
     if profile:
         out += ["--expert-profile", str(profile)]
     out += gguf_run_args(backend)
@@ -3271,7 +3494,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     if ctx:
         out += ["--max-context", str(int(ctx))]
         if not gguf_kv_grow(backend):          # R9700-DEC: where the K/V grows on the card (--kv-grow), it is not streamed to RAM: the engine turns --kv-grow off beside --kv-resident N
-            out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend)
+            out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend, parallel=parallel)
     return out
 
 #: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
@@ -3379,7 +3602,7 @@ def total_bytes(names) -> int:
 
 def model_key(build: str = DEFAULT_BUILD) -> str:
     """"Compact" -> the lower-case model id in a config's model_name: qwen4-35b-a3b-compact."""
-    if build not in ALL_BUILDS:
+    if build not in ALL_BUILDS and build not in GGUF_QUANTS:
         raise KeyError(build)
     return TAG + build.lower()
 
@@ -3389,7 +3612,7 @@ def build_of_model_name(model_name: str | None) -> str | None:
     low = str(model_name or "").lower()
     if low == FAMILY:
         return DEFAULT_BUILD
-    for b in ALL_BUILDS:
+    for b in (*ALL_BUILDS, *(g for g in GGUF_QUANTS if g not in ALL_BUILDS)):
         if low == TAG + b.lower():
             return b
     return None
@@ -3762,12 +3985,43 @@ def local_gguf_files(folder: str | os.PathLike) -> dict[str, Path]:
 RAM_RESERVE_FLAG = {"strata": "--ram-reserve-mib", "gguf": None}
 RAM_RESERVE_SYSTEM_MIB = 2048                      # "Full performance": the system keeps 2 GiB
 RAM_RESERVE_WORK_FRACTION = 0.20                   # "Leave room for my work": 20 % of the physical RAM
-#: The VIDEO memory "Leave room for my work" keeps free on a display GPU (`<= 16 GB`; 1024 MiB above 16 GB,
-#: 0 on headless / UMA / Metal, #10666 / #10791). Passed via the main `strata` engine's `--vram-reserve-mib`.
-#: server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it (the host test pins the two).
+#: The VIDEO memory "Leave room for my work" keeps free on a display GPU: scaled by card size
+#: (A8: engine WDDM floor 640 / 960 / 1280 MiB + 256 MiB = 896 / 1216 / 1536 MiB on 8 / 12 / 16 GB cards,
+#: 1024 MiB above 16 GB, 1024 MiB floor on Windows Radeon (#11304/#8221), 0 on headless / UMA / Metal, #10666 / #10791).
+#: Passed via the main `strata` engine's `--vram-reserve-mib`.
+#: VRAM_RESERVE_WORK_MIB stays 1536 (the 16 GB / unknown-card ceiling); server/qwen4.mjs QWEN4_VRAM_RESERVE_WORK_MIB mirrors it.
 VRAM_RESERVE_WORK_MIB = 1536
+VRAM_RESERVE_WORK_LARGE_MIB = 1024
+VRAM_RESERVE_WORK_OVERHEAD_MIB = 256
+VRAM_RESERVE_WORK_WIN_HIP_MIN_MIB = 1024
 RAM_RESERVE_PROFILES = ("work", "performance")
 RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of the Computer use choice
+
+
+def qwen4_vram_reserve_work_mib(vram_gib=None, *, backend=None, windows: bool | None = None) -> int:
+    """A8: display-card VRAM reserve (MiB) scaled by card size instead of flat 1,536 MiB.
+
+    Uses the engine's WDDM floor (640 / 960 / 1280 MiB for <=8 / <=12 / <=16 GB) + 256 MiB
+    (896 / 1216 / 1536 MiB), 1024 MiB above 16 GB, and keeps a 1024 MiB floor on Windows Radeon
+    until #11304/#8221 are proven clean. Unknown/missing VRAM keeps VRAM_RESERVE_WORK_MIB (1536).
+    """
+    be = str(backend or "").strip().lower()
+    if be == "metal":
+        return 0
+    try:
+        gib = float(vram_gib) if vram_gib is not None else 0.0
+    except (TypeError, ValueError):
+        gib = 0.0
+    if gib <= 0.0:
+        return VRAM_RESERVE_WORK_MIB
+    if gib > 16.0:
+        return VRAM_RESERVE_WORK_LARGE_MIB
+    floor = wddm_reserve_floor_mib(gib) or 640
+    mib = int(floor) + VRAM_RESERVE_WORK_OVERHEAD_MIB
+    is_win = (os.name == "nt") if windows is None else bool(windows)
+    if be == "hip" and is_win:
+        mib = max(mib, VRAM_RESERVE_WORK_WIN_HIP_MIN_MIB)
+    return mib
 #: Does the engine take the flag yet?  False until INT merges ELASTIC's commit: while False NOTHING is added to any engine argv (the engines end an unknown flag with exit 2).
 STRATA_BUILD_FLAG_READY["ram_reserve"] = False
 VISION_RESERVE_FLAG = "--vision-reserve-mib"           # 0.1.75 and newer (ENGINE_FEATURE_MIN["vision"]): VRAM kept free of experts for the picture reader (-1 auto: its weights + one picture; 0 nothing, the reader goes to the card at the first picture if it fits, else the CPU encoder)
