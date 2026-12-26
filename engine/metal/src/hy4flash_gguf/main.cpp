@@ -246,7 +246,8 @@ void usage(const char* exe) {
         "\n"
         "  %s --native MODEL-00001-of-00002.gguf [--pack DIR] [--context N] [--dry-run]\n"
         "\n"
-        "  --native, --model PATH   the model's shard 1; the other shards are found beside it\n"
+        "  --native, --model PATH   the model's shard 1 (or single-file trunk); sibling shards / ngram.gguf are found beside it\n"
+        "  --engram PATH            standalone Engram table GGUF (overrides shard-2 / sibling ngram.gguf discovery)\n"
         "  --pack DIR               the pack from tools/iq_pack.py.  The engine reads engram_token_map.bin\n"
         "                           from it, so it is a run-time dependency of the forward pass\n"
         "  --context N              positions to reserve (default %d, this build's limit %d)\n"
@@ -446,7 +447,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (const std::string err = strata::hy4_flash::open(m, path, context, want_mtp); !err.empty()) {
+    const std::string engram_path = flag_value(argc, argv, "--engram") ? flag_value(argc, argv, "--engram") : "";
+    if (const std::string err = strata::hy4_flash::open(m, path, context, want_mtp, engram_path); !err.empty()) {
         std::fprintf(stderr, "strata_hy4_flash_metal: %s: %s\n", path, err.c_str());
         return 2;
     }

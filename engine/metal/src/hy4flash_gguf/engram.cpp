@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "gguf_lite.h"
+#include "own_quant.h"
 #include "strata/ngram/ple_reader.hpp"   // ReaderStats - engram_io.hpp only forward-declares it
 
 namespace strata::hy4_flash {
@@ -166,8 +167,9 @@ std::string verify_engram_shard(const Model& m) {
             if (r > 0) fp.update(chunk.data(), (size_t) r);
         }
         const std::string fph = fp.hex().substr(0, 16);
-        std::fprintf(stderr, "strata_hy4_flash_metal: engram shard %s (%.2f GiB, fp=%s)\n", m.engram_path.c_str(),
-                     (double) fsz / (1024.0 * 1024.0 * 1024.0), fph.c_str());
+        std::fprintf(stderr, "strata_hy4_flash_metal: engram shard %s (%.2f GiB, type=%s, row=%u B, fp=%s)\n",
+                     m.engram_path.c_str(), (double) fsz / (1024.0 * 1024.0 * 1024.0),
+                     hy4q::type_name((int) m.engram_type), m.engram_row_bytes, fph.c_str());
     }
 
     const char* v_env = std::getenv("STRATA_VERIFY_ENGRAM_SHA");
@@ -190,7 +192,9 @@ std::string verify_engram_shard(const Model& m) {
         ::close(fd);
         if (s1_is_41 && got == kHy40Shard2Sha256)
             return "Engram Shard-2 SHA-256 matches Hy4.0 (" + got + "), NOT Hy4.1 (" + std::string(kHy41Shard2Sha256) + ")";
-        if (s1_is_41 && got != kHy41Shard2Sha256)
+        // Only enforce the AngelSlim 63.36 GB FP8 Shard-2 digest for F8_E4M3 Engram tables; BF16/IQ4_NL/Q8_0
+        // sidecar tables (e.g. ngram.gguf) carry different sizes and digests.
+        if (s1_is_41 && m.engram_type == hy4q::F8_E4M3 && got != kHy41Shard2Sha256)
             return "Engram Shard-2 SHA-256 mismatch: got " + got + ", expected Hy4.1 " + std::string(kHy41Shard2Sha256);
         std::fprintf(stderr, "strata_hy4_flash_metal: engram shard SHA-256 verified (%s)\n", got.c_str());
         return {};
@@ -230,6 +234,13 @@ EngramSupply::Table* EngramSupply::find(int block_id) const {
 std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
     if (m.geo.engram_tables.empty()) return "this model declares no Engram tables";
     if (m.engram_row_bytes == 0) return "the Engram table's row size is not known (an unsupported element type)";
+    switch (m.engram_type) {
+        case hy4q::F8_E4M3: case hy4q::BF16: case hy4q::IQ4_NL: case hy4q::Q8_0: case hy4q::F16: case hy4q::F32:
+            break;
+        default:
+            return std::string("unsupported Engram table type ") + hy4q::type_name((int) m.engram_type) + " (" +
+                   std::to_string(m.engram_type) + "); supported: F8_E4M3, BF16, IQ4_NL, Q8_0, F16, F32";
+    }
     if (const std::string verr = verify_engram_shard(m); !verr.empty()) return verr;
     columns_ = m.geo.engram_heads;
     row_bytes_ = m.engram_row_bytes;

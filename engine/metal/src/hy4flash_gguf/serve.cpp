@@ -269,7 +269,8 @@ int run(int argc, char** argv) {
     mtl::Context cx;
     cx.lock_safe_math();
     strata::hy4_flash::Model m;
-    if (const std::string err = strata::hy4_flash::open(m, path, context, want_mtp); !err.empty()) {
+    const std::string engram_path = flag_value(argc, argv, "--engram") ? flag_value(argc, argv, "--engram") : "";
+    if (const std::string err = strata::hy4_flash::open(m, path, context, want_mtp, engram_path); !err.empty()) {
         std::fprintf(stderr, "strata hy4_flash: %s: %s\n", path, err.c_str());
         return 2;
     }

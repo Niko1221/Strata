@@ -178,15 +178,15 @@ target_include_directories(hy4_g3g4_test PRIVATE src/hy4flash_gguf ${STRATA_ROOT
 target_link_libraries(hy4_g3g4_test PRIVATE mtl_rt_core)
 add_test(NAME hy4_g3g4 COMMAND hy4_g3g4_test)
 
-# hy4_quant_gpu_test: every format of the hy4-flash library (msl/hy4_flash_quant.metal, _units, _gemv) through the dense GEMV
-# on the golden vectors, against a float64 dot product.  Needs a Metal device; no model.
-add_executable(hy4_quant_gpu_test tests/hy4_quant_gpu_test.cpp src/hy4flash_gguf/own_quant.cpp
-               src/hy4flash_gguf/gguf_geometry_own.cpp)
+# hy4_quant_gpu_test: every format of the hy4-flash library (dense GEMV/MM, MoE GEMV/split/MM, multi-format Engram,
+# and single-file trunk + sibling ngram.gguf / --engram loader) verified on Metal against float64 oracles.
+add_executable(hy4_quant_gpu_test tests/hy4_quant_gpu_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
 target_include_directories(hy4_quant_gpu_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl)
 target_compile_definitions(hy4_quant_gpu_test PRIVATE
   HY4_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_format_vectors"
   STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
-target_link_libraries(hy4_quant_gpu_test PRIVATE mtl_rt_core)
+target_link_libraries(hy4_quant_gpu_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_quant_gpu COMMAND hy4_quant_gpu_test)
 endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------

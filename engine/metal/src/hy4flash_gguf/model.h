@@ -56,7 +56,8 @@ struct Model {
     std::string engram_path;             ///< the shard that holds per_layer_token_embd.weight (shard 2 here)
     uint64_t engram_offset = 0;          ///< row 0's byte offset in `engram_path` (data_start + the tensor's)
     uint64_t engram_rows = 0;            ///< the merged table's row count
-    uint32_t engram_row_bytes = 0;       ///< one row in the file (102 for Q8_0 x 96; F8_E4M3 differs)
+    uint32_t engram_row_bytes = 0;       ///< one row in the file (96 F8_E4M3, 192 BF16, 54 IQ4_NL, 102 Q8_0)
+    uint32_t engram_type = 0;            ///< GGUF type id of per_layer_token_embd.weight (43, 30, 20, 8, 1, 0)
     gguf::File tensors;                  ///< SHARD 1 only (see the header comment)
     std::vector<ExpertSlices> experts;   ///< geo.n_expert_ordinals() entries, indexed by ordinal
     std::vector<std::string> skipped;    ///< the MTP block's tensors, by name (and the on_file ones below)
@@ -84,7 +85,11 @@ struct Model {
 ///
 /// `with_mtp` keeps the MTP block's DENSE tensors resident (238 MB of BF16 here); its routed experts
 /// stay out either way - they are `*_exps` and the MTP module reads them itself (mtp.h).
-std::string open(Model& m, const std::string& shard1, int32_t max_context, bool with_mtp = false);
+/// `engram_override` (optional `--engram PATH`) points directly at a standalone Engram GGUF (e.g. `ngram.gguf`);
+/// when empty and `per_layer_token_embd.weight` is absent from `shard1` (single-file trunks without `split.count`),
+/// a sibling `ngram.gguf` beside `shard1` is discovered automatically.
+std::string open(Model& m, const std::string& shard1, int32_t max_context, bool with_mtp = false,
+                 const std::string& engram_override = "");
 
 /// Reads the dense tensors into one resident buffer (F_NOCACHE preads on 4 threads) and rewrites their offsets.
 /// Must run after `open`.  Returns "" or the problem.
