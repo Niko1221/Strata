@@ -8,8 +8,8 @@ Measured on 2026-12-24 with `tools/strata_bench.py` (suite 1, 3 runs per test, m
 - CPU: Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz (14 cores, 28 threads); installed RAM: 70.6 GiB; storage: nvme0n1 Samsung SSD 970 EVO 500GB nvme
 - OS: Linux 7.0.0-48-generic; GPU driver: 595.112.07; CUDA (driver supports up to): 13.2
 - Strata: v0.2.41 (`b931c3063`, engine `0.1.93`), source build (CUDA 13.0.88, GCC 14.4.0, `-DCMAKE_CUDA_ARCHITECTURES=75-real`, Release)
-- GPU detail (after the run, near idle): power_limit_w=280.00, power_draw_w=270.69, pcie=gen3 x16, pstate=P2, temp_c=73
-- Background workloads: none (dedicated GPU/CPU; 280 W stock power limit)
+- GPU detail (sampled by `strata_bench.py` immediately after the final 32K prompt, before P-state/power cooldown): power_limit_w=280.00, power_draw_w=270.69, pcie=gen3 x16, pstate=P2, temp_c=73 (not a background workload; true idle on this TITAN RTX is 18.00 W, P8, 24 C, 0% util, 1 MiB VRAM)
+- Background workloads: none (dedicated GPU/CPU; 280 W stock power limit; `270.69 W` above reflects immediate post-32K-prompt load decay because `strata_bench.py` queries `nvidia-smi` right after `suite.run()` with no cooldown)
 
 ## Model and configuration
 
