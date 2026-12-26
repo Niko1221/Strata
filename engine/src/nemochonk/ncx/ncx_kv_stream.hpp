@@ -1,4 +1,5 @@
-// ncx_kv_stream.hpp - Flash-Next-style --kv-resident streamed host-pinned DSA KV + bulk prompt DMA unstage for NemoChonk.
+// ncx_kv_stream.hpp - Flash-Next-style --kv-resident streamed host-pinned DSA KV + lazy host pinning + hot-selected-page
+// VRAM cache/ring + bulk prompt DMA unstage for NemoChonk.
 //
 // Because NemoChonk has only 8 sparse DSA attention layers (32 GDP layers are constant-size 15 MiB total) and each
 // decode/verify query attends to at most top-k = 2048 selected positions, keeping 128K-1M tokens of KV pinned in VRAM
@@ -7,8 +8,13 @@
 // With --kv-resident <cells> (auto-engaged OOTB on tight cards at >= 128K context):
 //   1. Authoritative full-context K, V, and indexer keys live in pinned, device-mapped host RAM (respecting Windows
 //      pin ceilings, Linux cgroup v1/v2 memory.stat, and AMDGPU ttm.pages_limit, with graceful non-fatal fallback).
-//   2. A compact VRAM resident cache (floored at kKvResidentMin = 4096 cells = 2x top-k=2048 verify window) serves
-//      all short chats (<= resident_cells) at 100% VRAM bandwidth with zero PCIe traffic.
+//      With STRATA_KV_HOST_LAZY=1 (default ON), only a contiguous host VA range is reserved upfront; physical host RAM
+//      is committed & pinned lazily in 8192-cell chunks as context grows, and tail chunks are unpinned on reset().
+//   2. A compact VRAM resident buffer (floored at kKvResidentMinCells = 4096 cells = 2x top-k=2048) serves:
+//        - Prefix mode (p0 + T <= resident_cells): 100% VRAM bandwidth with zero extra launches or PCIe traffic.
+//        - Hot-selected-page VRAM cache/ring (p0 + T > resident_cells): pins sink [0, 64) + clock/ring [64, resident_cells)
+//          on-GPU with zero host syncs; only missed pages among DSA top-2048 cross PCIe into d_res_kc/d_res_vc, and
+//          attention reads 100% from VRAM with bit-exact parity.
 //   3. Prompt append (T > 1) writes into a tiny one-layer VRAM staging pool and flushes to pinned host RAM via a
 //      single stream-ordered bulk DMA per array (kv_unstage_to_host, CUDA ON by default, HIP opt-in via NCX_KV_HOST_DMA=1).
 //
@@ -24,6 +30,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -33,17 +40,29 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace ncx {
 
 inline constexpr int kKvResidentMinCells = 4096;  // 2x DSA_TOPK (2048) verify window floor
+inline constexpr int kKvHotSinkSlots = 64;        // attention sink positions [0, 64) pinned in hot cache
+inline constexpr int kKvLazyChunkCells = 8192;    // lazy host pin growth granule (exact 4 KiB multiple for all kv_rb)
 
 /// Switch for bulk stream-ordered prompt DMA unstage (NCX_KV_HOST_DMA=1|0; default ON on CUDA, OFF on HIP).
 inline bool kv_host_dma_on(const char* env, bool backend_default) {
     if (env != nullptr && env[0] == '1') return true;
     if (env != nullptr && env[0] == '0') return false;
     return backend_default;
+}
+
+/// Switch for lazy host pinning (STRATA_KV_HOST_LAZY=1|0; default ON).
+inline bool kv_host_lazy_on() {
+    const char* v = std::getenv("STRATA_KV_HOST_LAZY");
+    if (v != nullptr && v[0] == '0') return false;
+    return true;
 }
 
 /// Safe host pinned-memory ceiling in bytes respecting Windows GlobalMemoryStatusEx, Linux cgroup v1/v2 memory.stat,
@@ -176,8 +195,18 @@ inline KvStreamDecision kv_stream_plan(double budget_gib, int max_ctx, size_t kv
     return d;
 }
 
-/// Per-DSA-layer streamed KV buffers: full authoritative arrays in pinned device-mapped host RAM
-/// plus compact VRAM resident prefix cache for [0, resident_cells).
+/// GPU-side metadata for the hot-selected-page VRAM cache/ring (zero host sync during decode/verify).
+struct KvHotCacheMeta {
+    int32_t cursor;        // clock hand in [kKvHotSinkSlots, res_cells)
+    uint32_t epoch;        // monotonically increasing epoch
+    int32_t n_misses;      // miss count of the current plan launch
+    int32_t pad;
+    uint64_t total_hits;   // cumulative VRAM cache hits
+    uint64_t total_misses; // cumulative PCIe cache misses
+};
+
+/// Per-DSA-layer streamed KV buffers: full authoritative arrays in pinned device-mapped host RAM (lazily pinned by
+/// default via STRATA_KV_HOST_LAZY=1) plus compact VRAM hot-selected-page cache/ring of `res_cells` slots.
 struct KvStreamLayer {
     void* h_kc = nullptr;
     void* h_vc = nullptr;
@@ -188,9 +217,198 @@ struct KvStreamLayer {
     void* d_res_kc = nullptr;
     void* d_res_vc = nullptr;
     void* d_res_ikc = nullptr;
+
+    // Hot-selected-page VRAM cache/ring GPU tables
+    int32_t* d_tok_to_slot = nullptr;   // [max_ctx]: token -> VRAM slot in [0, res_cells), or -1
+    int32_t* d_slot_tok = nullptr;      // [res_cells]: VRAM slot -> token, or -1
+    uint32_t* d_slot_epoch = nullptr;   // [res_cells]: epoch when slot was last pinned
+    int32_t* d_remapped_topk = nullptr; // [8 * 2048]: remapped VRAM slot indices for attention
+    int32_t* d_miss_tok = nullptr;      // [8 * 2048]: missed host token indices to fetch
+    int32_t* d_miss_slot = nullptr;     // [8 * 2048]: destination VRAM slot indices
+    KvHotCacheMeta* d_hot_meta = nullptr;
+
     size_t kv_rb = 0;
+    size_t va_kc_bytes = 0;
+    size_t va_ikc_bytes = 0;
     int max_ctx = 0;
     int res_cells = 0;
+    int pinned_cells = 0;
+    int base_pinned_cells = 0;
+    int prefix_written = 0;
+    bool lazy_host = false;
+    bool hot_cache_ready = false;
+    bool hot_cache_engaged = false;
+
+    struct LazyChunk {
+        size_t kc_off, kc_len;
+        size_t ikc_off, ikc_len;
+        int cells_end;
+    };
+    std::vector<LazyChunk> lazy_chunks;
+
+    static size_t page_align(size_t n) {
+        const size_t pg = 4096u;
+        return (n + pg - 1u) & ~(pg - 1u);
+    }
+
+    static void* va_reserve(size_t bytes) {
+        const size_t sz = page_align(bytes);
+#if defined(_WIN32)
+        return VirtualAlloc(nullptr, sz, MEM_RESERVE, PAGE_NOACCESS);
+#else
+        void* p = mmap(nullptr, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return p == MAP_FAILED ? nullptr : p;
+#endif
+    }
+
+    static bool va_commit(void* base, size_t off, size_t len) {
+        void* p = static_cast<uint8_t*>(base) + off;
+#if defined(_WIN32)
+        return VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+        return mprotect(p, len, PROT_READ | PROT_WRITE) == 0;
+#endif
+    }
+
+    static void va_decommit(void* base, size_t off, size_t len) {
+        void* p = static_cast<uint8_t*>(base) + off;
+#if defined(_WIN32)
+        (void)VirtualFree(p, len, MEM_DECOMMIT);
+#else
+        (void)madvise(p, len, MADV_DONTNEED);
+        (void)mprotect(p, len, PROT_NONE);
+#endif
+    }
+
+    static void va_free(void* base, size_t bytes) {
+        if (!base) return;
+#if defined(_WIN32)
+        (void)VirtualFree(base, 0, MEM_RELEASE);
+#else
+        (void)munmap(base, page_align(bytes));
+#endif
+    }
+
+    bool init_lazy_host(int ctx, size_t kv_row_bytes) {
+        va_kc_bytes = page_align((size_t)ctx * kv_row_bytes);
+        va_ikc_bytes = page_align((size_t)ctx * 256u);
+        h_kc = va_reserve(va_kc_bytes);
+        h_vc = va_reserve(va_kc_bytes);
+        h_ikc = va_reserve(va_ikc_bytes);
+        if (!h_kc || !h_vc || !h_ikc) {
+            va_free(h_kc, va_kc_bytes);
+            va_free(h_vc, va_kc_bytes);
+            va_free(h_ikc, va_ikc_bytes);
+            h_kc = h_vc = h_ikc = nullptr;
+            return false;
+        }
+        lazy_host = true;
+        d_kc_host = h_kc;
+        d_vc_host = h_vc;
+        d_ikc_host = h_ikc;
+        pinned_cells = 0;
+        const int init_cells = std::min(ctx, std::max(kKvLazyChunkCells, ((res_cells + kKvLazyChunkCells - 1) / kKvLazyChunkCells) * kKvLazyChunkCells));
+        if (!ensure_host_pinned(init_cells, /*verify_uva=*/true)) {
+            release_host_only();
+            return false;
+        }
+        base_pinned_cells = pinned_cells;
+        return true;
+    }
+
+    bool ensure_host_pinned(int cells, bool verify_uva = false) {
+        if (!lazy_host) return true;
+        if (cells > max_ctx) cells = max_ctx;
+        if (cells <= pinned_cells) return true;
+        const int target = std::min(max_ctx, ((cells + kKvLazyChunkCells - 1) / kKvLazyChunkCells) * kKvLazyChunkCells);
+        const unsigned rflags = cudaHostRegisterMapped | cudaHostRegisterPortable;
+        while (pinned_cells < target) {
+            const int c0 = pinned_cells;
+            const int c1 = std::min(max_ctx, c0 + kKvLazyChunkCells);
+            const size_t kc_off = (size_t)c0 * kv_rb;
+            const size_t kc_len = page_align((size_t)(c1 - c0) * kv_rb);
+            const size_t ikc_off = (size_t)c0 * 256u;
+            const size_t ikc_len = page_align((size_t)(c1 - c0) * 256u);
+            if ((kc_off & 4095u) != 0u || (ikc_off & 4095u) != 0u ||
+                kc_off + kc_len > va_kc_bytes || ikc_off + ikc_len > va_ikc_bytes) {
+                return false;
+            }
+            if (!va_commit(h_kc, kc_off, kc_len) ||
+                !va_commit(h_vc, kc_off, kc_len) ||
+                !va_commit(h_ikc, ikc_off, ikc_len)) {
+                return false;
+            }
+            uint8_t* pk = static_cast<uint8_t*>(h_kc) + kc_off;
+            uint8_t* pv = static_cast<uint8_t*>(h_vc) + kc_off;
+            uint8_t* pik = static_cast<uint8_t*>(h_ikc) + ikc_off;
+            if (cudaHostRegister(pk, kc_len, rflags) != cudaSuccess) {
+                (void)cudaGetLastError();
+                va_decommit(h_kc, kc_off, kc_len);
+                va_decommit(h_vc, kc_off, kc_len);
+                va_decommit(h_ikc, ikc_off, ikc_len);
+                return false;
+            }
+            if (cudaHostRegister(pv, kc_len, rflags) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaHostUnregister(pk);
+                va_decommit(h_kc, kc_off, kc_len);
+                va_decommit(h_vc, kc_off, kc_len);
+                va_decommit(h_ikc, ikc_off, ikc_len);
+                return false;
+            }
+            if (cudaHostRegister(pik, ikc_len, rflags) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaHostUnregister(pk);
+                (void)cudaHostUnregister(pv);
+                va_decommit(h_kc, kc_off, kc_len);
+                va_decommit(h_vc, kc_off, kc_len);
+                va_decommit(h_ikc, ikc_off, ikc_len);
+                return false;
+            }
+            void *dk = nullptr, *dv = nullptr, *dik = nullptr;
+            if (cudaHostGetDevicePointer(&dk, pk, 0) != cudaSuccess ||
+                cudaHostGetDevicePointer(&dv, pv, 0) != cudaSuccess ||
+                cudaHostGetDevicePointer(&dik, pik, 0) != cudaSuccess ||
+                (verify_uva && (dk != pk || dv != pv || dik != pik)) ||
+                dk != static_cast<uint8_t*>(d_kc_host) + kc_off ||
+                dv != static_cast<uint8_t*>(d_vc_host) + kc_off ||
+                dik != static_cast<uint8_t*>(d_ikc_host) + ikc_off) {
+                (void)cudaGetLastError();
+                (void)cudaHostUnregister(pk);
+                (void)cudaHostUnregister(pv);
+                (void)cudaHostUnregister(pik);
+                va_decommit(h_kc, kc_off, kc_len);
+                va_decommit(h_vc, kc_off, kc_len);
+                va_decommit(h_ikc, ikc_off, ikc_len);
+                return false;
+            }
+            lazy_chunks.push_back({kc_off, kc_len, ikc_off, ikc_len, c1});
+            pinned_cells = c1;
+        }
+        return true;
+    }
+
+    size_t reset_host_tail() {
+        if (!lazy_host) return 0;
+        size_t freed = 0;
+        while (lazy_chunks.size() > 1) {
+            const LazyChunk c = lazy_chunks.back();
+            lazy_chunks.pop_back();
+            (void)cudaHostUnregister(static_cast<uint8_t*>(h_kc) + c.kc_off);
+            (void)cudaHostUnregister(static_cast<uint8_t*>(h_vc) + c.kc_off);
+            (void)cudaHostUnregister(static_cast<uint8_t*>(h_ikc) + c.ikc_off);
+            va_decommit(h_kc, c.kc_off, c.kc_len);
+            va_decommit(h_vc, c.kc_off, c.kc_len);
+            va_decommit(h_ikc, c.ikc_off, c.ikc_len);
+            freed += 2 * c.kc_len + c.ikc_len;
+        }
+        pinned_cells = lazy_chunks.empty() ? 0 : lazy_chunks.back().cells_end;
+        return freed;
+    }
+
+    size_t pinned_host_bytes() const {
+        return (size_t)pinned_cells * (2u * kv_rb + 256u);
+    }
 
     bool init(int ctx, int resident_cells, size_t kv_row_bytes, size_t* vram_acct, size_t* host_acct) {
         release();
@@ -199,17 +417,28 @@ struct KvStreamLayer {
         kv_rb = kv_row_bytes;
         const size_t kc_b = (size_t)ctx * kv_rb;
         const size_t ikc_b = (size_t)ctx * 256u;
-        const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
-        if (cudaHostAlloc(&h_kc, kc_b, flags) != cudaSuccess ||
-            cudaHostAlloc(&h_vc, kc_b, flags) != cudaSuccess ||
-            cudaHostAlloc(&h_ikc, ikc_b, flags) != cudaSuccess ||
-            cudaHostGetDevicePointer(&d_kc_host, h_kc, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer(&d_vc_host, h_vc, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer(&d_ikc_host, h_ikc, 0) != cudaSuccess) {
-            (void)cudaGetLastError();
-            release();
-            return false;
+
+        bool host_ok = false;
+        if (kv_host_lazy_on() && ctx > kKvLazyChunkCells) {
+            host_ok = init_lazy_host(ctx, kv_row_bytes);
         }
+        if (!host_ok) {
+            lazy_host = false;
+            const unsigned flags = cudaHostAllocMapped | cudaHostAllocPortable;
+            if (cudaHostAlloc(&h_kc, kc_b, flags) != cudaSuccess ||
+                cudaHostAlloc(&h_vc, kc_b, flags) != cudaSuccess ||
+                cudaHostAlloc(&h_ikc, ikc_b, flags) != cudaSuccess ||
+                cudaHostGetDevicePointer(&d_kc_host, h_kc, 0) != cudaSuccess ||
+                cudaHostGetDevicePointer(&d_vc_host, h_vc, 0) != cudaSuccess ||
+                cudaHostGetDevicePointer(&d_ikc_host, h_ikc, 0) != cudaSuccess) {
+                (void)cudaGetLastError();
+                release();
+                return false;
+            }
+            pinned_cells = ctx;
+            base_pinned_cells = ctx;
+        }
+
         const size_t r_kc_b = (size_t)res_cells * kv_rb;
         const size_t r_ikc_b = (size_t)res_cells * 256u;
         if (cudaMalloc(&d_res_kc, r_kc_b) != cudaSuccess ||
@@ -219,20 +448,99 @@ struct KvStreamLayer {
             release();
             return false;
         }
-        if (vram_acct) *vram_acct += 2 * r_kc_b + r_ikc_b;
-        if (host_acct) *host_acct += 2 * kc_b + ikc_b;
+        size_t hot_meta_bytes = 0;
+        const size_t tts_b = (size_t)ctx * sizeof(int32_t);
+        const size_t st_b = (size_t)res_cells * sizeof(int32_t);
+        const size_t se_b = (size_t)res_cells * sizeof(uint32_t);
+        const size_t rm_b = (size_t)8 * 2048u * sizeof(int32_t);
+        if (cudaMalloc(&d_tok_to_slot, tts_b) == cudaSuccess &&
+            cudaMalloc(&d_slot_tok, st_b) == cudaSuccess &&
+            cudaMalloc(&d_slot_epoch, se_b) == cudaSuccess &&
+            cudaMalloc(&d_remapped_topk, rm_b) == cudaSuccess &&
+            cudaMalloc(&d_miss_tok, rm_b) == cudaSuccess &&
+            cudaMalloc(&d_miss_slot, rm_b) == cudaSuccess &&
+            cudaMalloc(&d_hot_meta, sizeof(KvHotCacheMeta)) == cudaSuccess) {
+            hot_cache_ready = true;
+            hot_meta_bytes = tts_b + st_b + se_b + 3u * rm_b + sizeof(KvHotCacheMeta);
+            (void)cudaMemset(d_tok_to_slot, 0xFF, tts_b);
+            (void)cudaMemset(d_slot_tok, 0xFF, st_b);
+            (void)cudaMemset(d_slot_epoch, 0, se_b);
+            KvHotCacheMeta z{};
+            z.cursor = kKvHotSinkSlots < res_cells ? kKvHotSinkSlots : 0;
+            (void)cudaMemcpy(d_hot_meta, &z, sizeof(z), cudaMemcpyHostToDevice);
+        } else {
+            (void)cudaGetLastError();
+            free_hot_meta();
+        }
+        if (vram_acct) *vram_acct += 2 * r_kc_b + r_ikc_b + hot_meta_bytes;
+        if (host_acct) *host_acct += pinned_host_bytes();
         return true;
     }
 
+    void reset_hot_cache(cudaStream_t st) {
+        prefix_written = 0;
+        hot_cache_engaged = false;
+        if (!hot_cache_ready) return;
+        (void)cudaMemsetAsync(d_tok_to_slot, 0xFF, (size_t)max_ctx * sizeof(int32_t), st);
+        (void)cudaMemsetAsync(d_slot_tok, 0xFF, (size_t)res_cells * sizeof(int32_t), st);
+        (void)cudaMemsetAsync(d_slot_epoch, 0, (size_t)res_cells * sizeof(uint32_t), st);
+        KvHotCacheMeta z{};
+        z.cursor = kKvHotSinkSlots < res_cells ? kKvHotSinkSlots : 0;
+        (void)cudaMemcpyAsync(d_hot_meta, &z, sizeof(z), cudaMemcpyHostToDevice, st);
+    }
+
+    void read_hot_stats(uint64_t& hits, uint64_t& misses) const {
+        hits = misses = 0;
+        if (!hot_cache_ready || !d_hot_meta) return;
+        KvHotCacheMeta m{};
+        if (cudaMemcpy(&m, d_hot_meta, sizeof(m), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            hits = m.total_hits;
+            misses = m.total_misses;
+        }
+    }
+
+    void free_hot_meta() {
+        if (d_tok_to_slot) { cudaFree(d_tok_to_slot); d_tok_to_slot = nullptr; }
+        if (d_slot_tok) { cudaFree(d_slot_tok); d_slot_tok = nullptr; }
+        if (d_slot_epoch) { cudaFree(d_slot_epoch); d_slot_epoch = nullptr; }
+        if (d_remapped_topk) { cudaFree(d_remapped_topk); d_remapped_topk = nullptr; }
+        if (d_miss_tok) { cudaFree(d_miss_tok); d_miss_tok = nullptr; }
+        if (d_miss_slot) { cudaFree(d_miss_slot); d_miss_slot = nullptr; }
+        if (d_hot_meta) { cudaFree(d_hot_meta); d_hot_meta = nullptr; }
+        hot_cache_ready = false;
+        hot_cache_engaged = false;
+    }
+
+    void release_host_only() {
+        if (lazy_host) {
+            for (const auto& c : lazy_chunks) {
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_kc) + c.kc_off);
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_vc) + c.kc_off);
+                (void)cudaHostUnregister(static_cast<uint8_t*>(h_ikc) + c.ikc_off);
+            }
+            lazy_chunks.clear();
+            va_free(h_kc, va_kc_bytes);
+            va_free(h_vc, va_kc_bytes);
+            va_free(h_ikc, va_ikc_bytes);
+            h_kc = h_vc = h_ikc = nullptr;
+            va_kc_bytes = va_ikc_bytes = 0;
+            lazy_host = false;
+        } else {
+            if (h_kc) { cudaFreeHost(h_kc); h_kc = nullptr; }
+            if (h_vc) { cudaFreeHost(h_vc); h_vc = nullptr; }
+            if (h_ikc) { cudaFreeHost(h_ikc); h_ikc = nullptr; }
+        }
+        d_kc_host = d_vc_host = d_ikc_host = nullptr;
+        pinned_cells = base_pinned_cells = 0;
+    }
+
     void release() {
+        free_hot_meta();
         if (d_res_kc) { cudaFree(d_res_kc); d_res_kc = nullptr; }
         if (d_res_vc) { cudaFree(d_res_vc); d_res_vc = nullptr; }
         if (d_res_ikc) { cudaFree(d_res_ikc); d_res_ikc = nullptr; }
-        if (h_kc) { cudaFreeHost(h_kc); h_kc = nullptr; }
-        if (h_vc) { cudaFreeHost(h_vc); h_vc = nullptr; }
-        if (h_ikc) { cudaFreeHost(h_ikc); h_ikc = nullptr; }
-        d_kc_host = d_vc_host = d_ikc_host = nullptr;
-        max_ctx = res_cells = 0;
+        release_host_only();
+        max_ctx = res_cells = prefix_written = 0;
         kv_rb = 0;
     }
 };
@@ -266,7 +574,7 @@ struct KvStreamStage {
     bool valid() const { return d_kc != nullptr && d_vc != nullptr && d_ikc != nullptr && cap_rows > 0; }
 
     /// Stream-ordered bulk DMA unstage from one-layer VRAM stage [0, T) to authoritative pinned host [p0, p0 + T),
-    /// plus D2D mirror of any rows within [0, resident_cells) into the compact VRAM resident cache.
+    /// plus D2D mirror of any rows within [0, resident_cells) while in prefix mode (!hot_cache_engaged).
     void unstage_to_host(const KvStreamLayer& dst, int p0, int T, cudaStream_t st) const {
         const size_t kb = (size_t)T * kv_rb;
         const size_t ikb = (size_t)T * 256u;
@@ -275,7 +583,7 @@ struct KvStreamStage {
         cudaMemcpyAsync(static_cast<uint8_t*>(dst.h_kc) + off_k, d_kc, kb, cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(static_cast<uint8_t*>(dst.h_vc) + off_k, d_vc, kb, cudaMemcpyDeviceToHost, st);
         cudaMemcpyAsync(static_cast<uint8_t*>(dst.h_ikc) + off_ik, d_ikc, ikb, cudaMemcpyDeviceToHost, st);
-        if (p0 < dst.res_cells) {
+        if (!dst.hot_cache_engaged && p0 < dst.res_cells) {
             const int rT = std::min(T, dst.res_cells - p0);
             const size_t rkb = (size_t)rT * kv_rb;
             const size_t rikb = (size_t)rT * 256u;

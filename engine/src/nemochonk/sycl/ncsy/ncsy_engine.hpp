@@ -7,6 +7,7 @@
 #include "ncsy_kernels.hpp"
 #include "ncsy_iq_esimd.hpp"
 #include "ncsy_xe2.hpp"
+#include "ncsy_kv_stream.hpp"
 #include "ncsy_xmx.hpp"
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_cpu_moe.hpp"
@@ -139,6 +140,8 @@ struct Opts {
     bool spec = false;            // speculative decoding with Fast Partial-MTP (auto-enabled when --dmtp5 is given unless --spec 0)
     int mtp_depth = 0;            // chained MTP depth 1..3 (0 = default 3)
     float dcut = -1.f;            // confidence threshold for chaining depth 2..3 (<0 = default 0.45)
+    int kv_resident = -1;         // --kv-resident <cells>: -1=auto, 0=off, >0=VRAM resident hot window (floor 4096)
+    int kv_grow = -1;             // --kv-grow (1) / --no-kv-grow (0) / auto (-1): elastic growable VRAM DSA KV
 };
 
 struct Prof {
@@ -353,6 +356,21 @@ public:
     uint64_t cache_tick = 1;
     bool dyn_cache = true;
     long n_promotions = 0;
+    struct SavedVramSlot {
+        uint32_t cls_key = 0;
+        int slot_idx = -1;
+        size_t off = 0;
+        int orig_owner = -1;
+    };
+    struct ExpPoolChunk {
+        uint8_t* ptr = nullptr;
+        size_t bytes = 0;
+        bool trimmed = false;
+        std::vector<SavedVramSlot> saved_slots;
+    };
+    std::vector<ExpPoolChunk> exp_pool_chunks;
+    bool trim_one_expert_chunk();
+    void restore_trimmed_expert_chunks();
     uint32_t slab_class(int i) const {
         const uint32_t bb = is_gguf ? layer_gpu_bytes[static_cast<size_t>(i / 512)] : ents[static_cast<size_t>(i)].body_bytes;
         return static_cast<uint32_t>((bb + 15u) & ~15u);
@@ -429,6 +447,32 @@ public:
     std::vector<float*> gdp_S, gdp_prev;
     std::vector<uint16_t*> kc, vc, ikc;  // BF16 per DSA layer (10 KiB/tok -> 5 GiB @ 512K, 10 GiB @ 1M)
     std::unordered_map<int, int> gdp_idx, dsa_idx;
+
+    // Streamed host-pinned DSA KV (--kv-resident) & elastic growable VRAM KV (--kv-grow)
+    bool kv_stream_on = false;
+    bool kv_host_dma = true;
+    bool kv_host_lazy = true;
+    int kv_resident_cells = 0;
+    int kv_stream_high = 0;
+    uint64_t kv_host_pin_cap = 0;
+    size_t kv_stream_host_bytes = 0;
+    size_t kv_stream_vram_bytes = 0;
+    std::vector<KvStreamLayer> kv_stream;
+    KvStreamStage kv_stage;
+
+    bool kv_grow_on = false;
+    bool kv_grow_paused_async = false;
+    bool kv_grow_prev_cpu_moe = false;
+    int kv_cap_cells = 0;
+    int kv_grow_init_cells = kKvGrowMinCells;
+    size_t kv_vram_bytes = 0;
+    std::vector<int> kv_k_cap, kv_v_cap, kv_ik_cap;
+
+    bool kv_ensure_capacity(int need_cells);
+    bool kv_stream_ensure_host(int need_cells);
+    bool kv_grow_ensure(int need_cells);
+    void kv_grow_shrink_reset();
+    void kv_stream_rewind(int new_past);
 
     // Fast Partial-MTP (DMTP-5) state & unrotated final hidden buffer
     MtpState mtp;

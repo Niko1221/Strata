@@ -196,11 +196,16 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     }
     size_t n_dsa = 0;
     for (const auto& l : e.L) if (l.mixer == 2) ++n_dsa;
-    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const bool use_planar = e.sm120_kv_planar;
+    const size_t kv_rb = use_planar ? (size_t)ATT_HD : nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const size_t sc_rb = use_planar ? ((e.kv_type == NcKvType::FP8) ? sizeof(float) : (size_t)(ATT_HD / 32) * 2u) : 0u;
     const size_t kc_b = (size_t)len * kv_rb;
     const size_t vc_b = kc_b;
+    const size_t ks_b = (size_t)len * sc_rb;
+    const size_t vs_b = ks_b;
     const size_t ikc_b = (size_t)len * IDX_HD * 2;
-    const size_t lb = kc_b + vc_b + ikc_b;
+    const size_t ikc16_b = e.sm120_idx_on ? ikc_b : 0u;
+    const size_t lb = kc_b + vc_b + ikc_b + ks_b + vs_b + ikc16_b;
     p.dsa_kv.resize(n_dsa * lb);
     size_t off = 0;
     for (const auto& l : e.L) {
@@ -209,6 +214,15 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
         CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
         CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+        size_t xoff = kc_b + vc_b + ikc_b;
+        if (use_planar && l.dsa.ks && l.dsa.vs) {
+            CK(cudaMemcpyAsync(b + xoff, l.dsa.ks, ks_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + xoff + ks_b, l.dsa.vs, vs_b, cudaMemcpyDeviceToHost, e.st));
+            xoff += ks_b + vs_b;
+        }
+        if (ikc16_b > 0 && l.dsa.ikc_f16) {
+            CK(cudaMemcpyAsync(b + xoff, l.dsa.ikc_f16, ikc16_b, cudaMemcpyDeviceToHost, e.st));
+        }
         off += lb;
     }
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
@@ -247,15 +261,24 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
             return false;
         }
     }
+    if (e.kv_stream_on) e.ensure_kv_host_for(pc);
     e.kv_ensure(pc);
-    const size_t kv_rb = nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const bool use_planar = e.sm120_kv_planar;
+    const size_t kv_rb = use_planar ? (size_t)ATT_HD : nc_kv_row_bytes(ATT_HD, e.kv_type);
+    const size_t sc_rb = use_planar ? ((e.kv_type == NcKvType::FP8) ? sizeof(float) : (size_t)(ATT_HD / 32) * 2u) : 0u;
     const size_t saved_kc_b = (size_t)p.saved_len * kv_rb;
     const size_t saved_vc_b = saved_kc_b;
+    const size_t saved_ks_b = (size_t)p.saved_len * sc_rb;
+    const size_t saved_vs_b = saved_ks_b;
     const size_t saved_ikc_b = (size_t)p.saved_len * IDX_HD * 2;
-    const size_t saved_lb = saved_kc_b + saved_vc_b + saved_ikc_b;
+    const size_t saved_ikc16_b = e.sm120_idx_on ? saved_ikc_b : 0u;
+    const size_t saved_lb = saved_kc_b + saved_vc_b + saved_ikc_b + saved_ks_b + saved_vs_b + saved_ikc16_b;
     const size_t copy_kc_b = (size_t)pc * kv_rb;
     const size_t copy_vc_b = copy_kc_b;
+    const size_t copy_ks_b = (size_t)pc * sc_rb;
+    const size_t copy_vs_b = copy_ks_b;
     const size_t copy_ikc_b = (size_t)pc * IDX_HD * 2;
+    const size_t copy_ikc16_b = e.sm120_idx_on ? copy_ikc_b : 0u;
     size_t h2d_bytes = 0;
     size_t off = 0;
     for (auto& l : e.L) {
@@ -264,6 +287,17 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
         CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
         CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
+        size_t xoff = saved_kc_b + saved_vc_b + saved_ikc_b;
+        if (use_planar && l.dsa.ks && l.dsa.vs) {
+            CK(cudaMemcpyAsync(l.dsa.ks, b + xoff, copy_ks_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.vs, b + xoff + saved_ks_b, copy_vs_b, cudaMemcpyHostToDevice, e.st));
+            h2d_bytes += copy_ks_b + copy_vs_b;
+            xoff += saved_ks_b + saved_vs_b;
+        }
+        if (copy_ikc16_b > 0 && l.dsa.ikc_f16) {
+            CK(cudaMemcpyAsync(l.dsa.ikc_f16, b + xoff, copy_ikc16_b, cudaMemcpyHostToDevice, e.st));
+            h2d_bytes += copy_ikc16_b;
+        }
         if (e.kv_stream_on && l.dsa.kv_stream.d_res_kc) {
             const int rpc = std::min(pc, l.dsa.kv_stream.res_cells);
             const size_t rkc_b = (size_t)rpc * kv_rb;
@@ -271,6 +305,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
             CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_kc, b, rkc_b, cudaMemcpyHostToDevice, e.st));
             CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_vc, b + saved_kc_b, rkc_b, cudaMemcpyHostToDevice, e.st));
             CK(cudaMemcpyAsync(l.dsa.kv_stream.d_res_ikc, b + saved_kc_b + saved_vc_b, rikc_b, cudaMemcpyHostToDevice, e.st));
+            l.dsa.kv_stream.prefix_written = rpc;
             h2d_bytes += 2 * rkc_b + rikc_b;
         }
         h2d_bytes += copy_kc_b + copy_vc_b + copy_ikc_b;

@@ -275,4 +275,14 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
                         __nv_bfloat16* dst, int T, cudaStream_t st);
+
+// Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
+struct KvHotCacheMeta;
+void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st);
+void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                         const void* d_kc_host, const void* d_vc_host,
+                         void* d_res_kc, void* d_res_vc, size_t kv_rb,
+                         int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                         int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                         int res_cells, int sink_slots, cudaStream_t st);
 }  // namespace ncx
