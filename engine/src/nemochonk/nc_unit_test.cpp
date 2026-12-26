@@ -109,6 +109,60 @@ static bool test_mxfp4_cpu_gpu_parity() {
     return cos_sim > 0.99999;
 }
 
+#if !defined(STRATA_USE_HIP)
+static bool test_gdp_batch_slots() {
+    // Compare compact rows against separate convolution, recurrence and normalization
+    // launches. Slot 1 is idle. Slot 3 supplies the first row, not the last.
+    constexpr int H = 4, Q = H * 128, K = Q * 3, V = H * 64 * 3, G = H * 64;
+    constexpr int C = Q + K + V, stride = C + G + 4 * H, state = G * 128;
+    const NcGdpRows rows{3, stride, {3, 0, 2}};
+    constexpr int conv = 4 * C * 3, outputs = 4 * G, ssm = 4 * state;
+    std::mt19937 rng(943);
+    std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+    std::vector<uint16_t> data(conv + outputs + 3 * stride + 4 * C + G);
+    std::vector<float> recurrent(ssm + 2 * H);
+    for (auto& x : data) x = f32_to_bf16(dist(rng));
+    for (auto& x : recurrent) x = dist(rng);
+
+    __nv_bfloat16* buf = nullptr;
+    float* mem = nullptr;
+    if (cudaMalloc(&buf, (data.size() + C + G) * 2) != cudaSuccess) return false;
+    if (cudaMalloc(&mem, recurrent.size() * sizeof(float)) != cudaSuccess) { cudaFree(buf); return false; }
+    auto qs = buf, ks = qs + 4 * Q * 3, vs = ks + 4 * K * 3, out = buf + conv;
+    auto x = out + outputs, w = x + 3 * stride, norm = w + 4 * C, tmp = norm + G;
+    auto a = mem + ssm, bias = a + H;
+    std::vector<uint16_t> reference(conv + outputs), actual(conv + outputs);
+    std::vector<float> ref_state(ssm), got_state(ssm);
+    auto run = [&](bool batch, std::vector<uint16_t>& y, std::vector<float>& s) {
+        if (cudaMemcpy(buf, data.data(), data.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(mem, recurrent.data(), recurrent.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        if (batch) {
+            nc_gdp_t1_fused(x, qs, w, x + Q, ks, w + 4 * Q, x + Q + K, vs, w + 4 * (Q + K),
+                            x + C + G, x + C + G + H, a, bias, mem, x + C, norm, out, H, -1e30f, 1e-5f, nullptr, rows);
+        } else {
+            for (int r = 0; r < rows.count; ++r) {
+                const int i = rows.slot[r];
+                auto p = x + r * stride;
+                nc_gdp_conv1d_silu_qkv(p, tmp, qs + i * Q * 3, w, Q,
+                                       p + Q, tmp + Q, ks + i * K * 3, w + 4 * Q, K,
+                                       p + Q + K, tmp + Q + K, vs + i * V * 3, w + 4 * (Q + K), V, 1, nullptr);
+                nc_gdp_recurrence(tmp, tmp + Q, tmp + Q + K, p + C + G, p + C + G + H, a, bias, mem + i * state,
+                                  tmp + C, 1, H, 128, 64, 3, -1e30f, nullptr);
+                nc_gdp_o_norm_gated(tmp + C, p + C, norm, out + r * G, 1, H, 64, 1e-5f, nullptr);
+            }
+        }
+        return cudaMemcpy(y.data(), buf, y.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess &&
+               cudaMemcpy(s.data(), mem, s.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    bool ok = run(false, reference, ref_state) && run(true, actual, got_state);
+    cudaFree(mem);
+    cudaFree(buf);
+    ok = ok && reference == actual && ref_state == got_state;
+    std::printf("[%s] GDP compact rows vs independent slots (output, convolution and recurrent state)\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+#endif
+
 static bool test_gdp_recurrence_parity() {
     // Compare GPU k_gdp_recurrence_128x16 against exact FP32 CPU reference on T=5, H=24, dk=128, dv=64, hh=3
     const int T = 5, H = 24, dk = 128, dv = 64, hh = 3;
@@ -3163,6 +3217,9 @@ int main() {
     ok &= test_grouped_gpu_vs_cpu_mxfp4();
     ok &= test_gdp_recurrence_parity();
     ok &= test_gdp_warp_fast_paths();
+#if !defined(STRATA_USE_HIP)
+    ok &= test_gdp_batch_slots();
+#endif
     ok &= test_gdp_wy_prefill_parity();
     ok &= test_dsa_radix_topk_and_mqa();
     ok &= test_fp8_block32_linear();

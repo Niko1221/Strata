@@ -12,7 +12,7 @@ strata launch --family nemochonk --model Ultra --parallel 4
 ```
 
 Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
-While the engine reads a long prompt, active replies advance between chunks of up to 256 tokens.
+While the engine reads a long prompt, active replies advance between chunks of up to 512 tokens.
 If a slot is free, a waiting prompt at most half as long can start at a chunk boundary.
 The long prompt resumes where it stopped. It can give way twice before it finishes reading.
 Picture requests wait for all text slots to finish and run alone.

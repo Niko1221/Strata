@@ -952,13 +952,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // If the prompt ends with trailing [THINK] (34) / [/THINK] (35) tokens (e.g. reasoning_effort=none),
         // split right before them so we save a checkpoint at [/INST]: multi-turn follow-ups omit the empty
         // thinking block on historical turns and would otherwise miss the end-of-prompt checkpoint by 1-2 tokens.
-        int pre_tail = -1;
-        if (prefix_cache && !has_new_img_tokens && n >= 18) {
-            int pt = n;
-            if (pt > 0 && ids[(size_t)(pt - 1)] == 35) --pt;
-            if (pt > 0 && ids[(size_t)(pt - 1)] == 34) --pt;
-            if (pt < n && pt > reused && pt >= 16) pre_tail = pt;
-        }
+        const int pre_tail = prefix_cache && !has_new_img_tokens
+            ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
 #if defined(STRATA_USE_HIP)
         static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
