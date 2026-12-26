@@ -318,11 +318,12 @@ bool parse_gguf_shard2_header(const std::string& path, uint64_t& data_start_out,
             }
             if (gtype == 43)      { ef = ENGRAM_FMT_FP8_E4M3; rb = ENGRAM_ROW_BYTES_FP8; }
             else if (gtype == 30) { ef = ENGRAM_FMT_BF16;     rb = ENGRAM_ROW_BYTES_BF16; }
+            else if (gtype == 1)  { ef = ENGRAM_FMT_F16;      rb = ENGRAM_ROW_BYTES_F16; }
             else if (gtype == 8)  { ef = ENGRAM_FMT_Q8_0;     rb = ENGRAM_ROW_BYTES_Q8_0; }
             else if (gtype == 20) { ef = ENGRAM_FMT_IQ4_NL;   rb = ENGRAM_ROW_BYTES_IQ4_NL; }
             else {
                 std::fclose(f);
-                err = "Engram per_layer_token_embd.weight must be BF16(30), F8_E4M3(43), Q8_0(8), or IQ4_NL(20), got type=" + std::to_string(gtype);
+                err = "Engram per_layer_token_embd.weight must be BF16(30), F16(1), F8_E4M3(43), Q8_0(8), or IQ4_NL(20), got type=" + std::to_string(gtype);
                 return false;
             }
             found = true;
@@ -805,6 +806,7 @@ bool EngramIO::open(const std::string& shard, const uint8_t* sec2, size_t sec2_b
         sec4_off_ = 0;
         total_pages_ = (fsz + ENGRAM_PAGE - 1u) / ENGRAM_PAGE;
         const char* fnm = (ef == ENGRAM_FMT_BF16) ? "BF16" :
+                          (ef == ENGRAM_FMT_F16) ? "F16" :
                           (ef == ENGRAM_FMT_FP8_E4M3) ? "F8_E4M3" :
                           (ef == ENGRAM_FMT_Q8_0) ? "Q8_0" : "IQ4_NL";
         std::fprintf(stderr, "[engram] opened GGUF Engram (%s, %zu B/row, %llu rows, %.2f GB)\n",

@@ -2166,7 +2166,7 @@ inline void dfly_cand_score_gguf(hipStream_t s, int fmt, const void* W, int K, c
 }
 
 // =================================================================================================
-// 7. Multi-Format GGUF Engram Row Decode + RMSNorm Kernels (BF16=192B, Q8_0=102B, IQ4_NL=54B)
+// 7. Multi-Format GGUF Engram Row Decode + RMSNorm Kernels (BF16/F16=192B, Q8_0=102B, IQ4_NL=54B)
 // =================================================================================================
 __global__ void k_engram_rows_bf16(const uint8_t* __restrict__ raw, const float* __restrict__ lnw /*[16][96]*/,
                                    const uint8_t* __restrict__ valid /*[T][16]*/, __half* __restrict__ r) {
@@ -2177,6 +2177,24 @@ __global__ void k_engram_rows_bf16(const uint8_t* __restrict__ raw, const float*
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         v[j] = bf16_f32(ld16u(row + (size_t)(lane + 32 * j) * 2));
+        ss += v[j] * v[j];
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o);
+    const float inv = rsqrtf(ss / 96.0f + 1.1920929e-7f);
+    const float vm = valid[(size_t)t * 16 + c] ? 1.0f : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) r[(size_t)t * 1536 + c * 96 + lane + 32 * j] = __float2half(v[j] * inv * lnw[c * 96 + lane + 32 * j] * vm);
+}
+
+__global__ void k_engram_rows_f16(const uint8_t* __restrict__ raw, const float* __restrict__ lnw /*[16][96]*/,
+                                  const uint8_t* __restrict__ valid /*[T][16]*/, __half* __restrict__ r) {
+    const int t = blockIdx.x, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* row = raw + ((size_t)t * 16 + c) * 192;
+    float v[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        v[j] = fp16_f32(ld16u(row + (size_t)(lane + 32 * j) * 2));
         ss += v[j] * v[j];
     }
     for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o);
@@ -2230,6 +2248,7 @@ inline void engram_rows_dispatch(hipStream_t s, int engram_fmt, const uint8_t* r
     switch (engram_fmt) {
         case 43: hipLaunchKernelGGL(k_engram_rows_fp8,    dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
         case 30: hipLaunchKernelGGL(k_engram_rows_bf16,   dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
+        case 1:  hipLaunchKernelGGL(k_engram_rows_f16,    dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
         case 8:  hipLaunchKernelGGL(k_engram_rows_q8_0,   dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
         case 20: hipLaunchKernelGGL(k_engram_rows_iq4_nl, dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
         default: hipLaunchKernelGGL(k_engram_rows,        dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;

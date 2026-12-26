@@ -929,6 +929,7 @@ int main() {
         struct EngCase { const char* name; uint32_t gtype; EngramFmt ef; size_t rb; };
         const EngCase ecases[] = {
             {"BF16",    30, ENGRAM_FMT_BF16,     ENGRAM_ROW_BYTES_BF16},
+            {"F16",     1,  ENGRAM_FMT_F16,      ENGRAM_ROW_BYTES_F16},
             {"F8_E4M3", 43, ENGRAM_FMT_FP8_E4M3, ENGRAM_ROW_BYTES_FP8},
             {"Q8_0",    8,  ENGRAM_FMT_Q8_0,     ENGRAM_ROW_BYTES_Q8_0},
             {"IQ4_NL",  20, ENGRAM_FMT_IQ4_NL,   ENGRAM_ROW_BYTES_IQ4_NL},
@@ -961,6 +962,8 @@ int main() {
                 for (size_t b = 0; b < ec.rb; ++b) p[b] = rng.u8();
                 if (ec.ef == ENGRAM_FMT_BF16) {
                     for (int j = 0; j < 96; ++j) { uint16_t v = rng.nice_bf16(); std::memcpy(p + j * 2, &v, 2); }
+                } else if (ec.ef == ENGRAM_FMT_F16) {
+                    for (int j = 0; j < 96; ++j) { uint16_t v = rng.nice_fp16(); std::memcpy(p + j * 2, &v, 2); }
                 } else if (ec.ef == ENGRAM_FMT_FP8_E4M3) {
                     for (int j = 0; j < 96; ++j) { if ((p[j] & 0x7Fu) == 0x7Fu) p[j] = 0x38u; }
                 } else if (ec.ef == ENGRAM_FMT_Q8_0) {
@@ -1025,6 +1028,7 @@ int main() {
                     double ss = 0.0;
                     for (int j = 0; j < 96; ++j) {
                         if (ec.ef == ENGRAM_FMT_BF16) vals[j] = gcpu::bf16_to_f32(gcpu::ld16(rp + j * 2));
+                        else if (ec.ef == ENGRAM_FMT_F16) vals[j] = gcpu::fp16_to_f32(gcpu::ld16(rp + j * 2));
                         else if (ec.ef == ENGRAM_FMT_FP8_E4M3) vals[j] = fp8_e4m3_host(rp[j]);
                         else if (ec.ef == ENGRAM_FMT_Q8_0) vals[j] = host_decode_elem(FMT_G_Q8_0, rp, j);
                         else vals[j] = host_decode_elem(FMT_G_IQ4_NL, rp, j);
@@ -1049,7 +1053,7 @@ int main() {
         HCK(hipFree(d_lnw)); HCK(hipFree(d_raw)); HCK(hipFree(d_val)); HCK(hipFree(d_out));
         std::error_code ec_rm;
         std::filesystem::remove_all(tmpdir, ec_rm);
-        std::printf("PASS [6/7] Multi-format Engram (BF16/F8_E4M3/Q8_0/IQ4_NL) + sibling ngram.gguf discovery\n");
+        std::printf("PASS [6/7] Multi-format Engram (BF16/F16/F8_E4M3/Q8_0/IQ4_NL) + sibling ngram.gguf discovery\n");
     }
 
     // -------------------------------------------------------------------------

@@ -27,7 +27,13 @@ __global__ void k_hy4_arch_probe(int* p) {
 #endif
 
 #ifndef HY4_VERSION
-#define HY4_VERSION "0.1.95"
+#if defined(STRATA_VERSION_STR)
+#define HY4_VERSION STRATA_VERSION_STR
+#elif defined(STRATA_VERSION)
+#define HY4_VERSION STRATA_VERSION
+#else
+#define HY4_VERSION "0.1.96"
+#endif
 #endif
 
 // `strata-hy4 --export-tokenizer FILE.{strata|gguf} DIR`: exports tokenizer + chat_template to DIR.
