@@ -500,14 +500,15 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         raise ValueError(f"NemoChonk --parallel must be between 1 and {nemochonk_family.PARALLEL_MAX}")
     args = _drop(_drop(args, "--parallel"), "--batch")
     if slots > 1:
-        multi = any(g[0] in ("--peer-device", "--peer-auto", "--peer-pool")
-                    or (g[0] == "--gpus" and g[1:] != ["1"])
-                    or (g[0] == "--gpu-ids" and (len(g) != 2 or not g[1].isdigit()))
-                    for g in user_args.groups(args))
+        cards = _gpu_indices(cfg)
+        peer_pool = "--peer-pool" in args
+        peer_flag = peer_pool or "--peer-device" in args or "--peer-auto" in args
+        one_gpu = len(cards) == 1 and not peer_flag
+        two_gpu_pool = peer_pool and len(cards) == 2 and ("--peer-device" in args or "--peer-auto" in args)
         if (str(cfg.get("backend") or "cuda").lower() != "cuda" or not _is_ncx_model(_flag_value(args, "--model") or "")
-                or multi or len(_gpu_indices(cfg)) != 1 or cfg.get("gpu") == []
+                or not (one_gpu or two_gpu_pool) or cfg.get("gpu") == []
                 or cfg.get("unified") or cfg.get("unified_gb") or cfg.get("uma")):
-            raise ValueError("NemoChonk --parallel needs an ncx pack on one NVIDIA GPU")
+            raise ValueError("NemoChonk --parallel needs an ncx pack on one NVIDIA GPU, or two GPUs with --peer-device/--peer-auto and --peer-pool")
         args.extend(["--parallel", str(slots)])
         # Reserve memory for the active contexts only. Leave the saved drafter choice intact.
         args = _drop(_drop(args, "--dmtp5"), "--spec")

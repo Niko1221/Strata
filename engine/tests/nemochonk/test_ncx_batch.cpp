@@ -11,7 +11,7 @@
 #include <functional>
 #include <vector>
 
-constexpr int NCX_MAX_SLOTS = 4, VOCAB = 128;
+constexpr int NCX_MAX_SLOTS = 8, VOCAB = 128;
 static double clock_s = 0;
 static double now_s() { return clock_s; }
 
@@ -306,4 +306,14 @@ int main() {
     native.borrow_limit = 512;
     read(turn);
     assert(e.prefill_widths == std::vector<int>({512, 512, 512, 193, 2}));
+
+    // Eight simultaneous decode rows across all slots (the requested maximum).
+    for (int i = 0; i < e.batch_slots; ++i) b.discard(i);
+    for (int i = 0; i < 8; ++i) start(i, {100 + i}, 3);
+    b.step();
+    assert(e.widths.back() == 8 && b.running == 8);
+    for (int i = 0; i < 8; ++i) assert(b.slots[i].last == 102 + i);
+    b.step();
+    assert(!b.running);
+    for (int i = 0; i < 8; ++i) assert(b.slots[i].last == 103 + i);
 }

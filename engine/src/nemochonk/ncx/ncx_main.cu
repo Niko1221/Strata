@@ -307,7 +307,7 @@ struct QLin {
     bool is_iq() const { return ncx::code_is_gguf_iq(code); }
 };
 
-constexpr int NCX_MAX_SLOTS = 4;
+constexpr int NCX_MAX_SLOTS = 8;
 struct GdpState {
     bf16 *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr;
     float* ssm = nullptr;
@@ -6032,8 +6032,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ncx: parallel requests require the CUDA engine\n");
         return 2;
 #endif
-        if ((cmd != "serve" && cmd != "plan") || peer_dev_arg != -1 || ctx < slots || tmax < slots) {
-            std::fprintf(stderr, "ncx: --parallel needs single-GPU serve or plan, with ctx and tmax >= slots\n");
+#if !defined(STRATA_USE_HIP)
+        const bool peer_pool_ok = peer_dev_arg >= 0 && peer_pool_arg;
+#else
+        const bool peer_pool_ok = false;
+#endif
+        if ((cmd != "serve" && cmd != "plan") || (peer_dev_arg != -1 && !peer_pool_ok) || ctx < slots || tmax < slots) {
+            std::fprintf(stderr, "ncx: --parallel needs single-GPU serve or plan, or --peer-pool with a peer expert shard, with ctx and tmax >= slots\n");
             return 2;
         }
         std::fprintf(stderr, "[ncx] %d request slots, drafting and conversation parking off\n", slots);

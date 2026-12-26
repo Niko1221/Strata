@@ -214,7 +214,7 @@ GDP_STATE_MIB_PER_SLOT = 15.09
 DEFAULT_CONTEXT = 131_072
 MAX_CONTEXT = 1_048_576
 CONTEXTS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
-PARALLEL_CHOICES = (1, 2, 3, 4)  # one CUDA card, ncx text decode only
+PARALLEL_CHOICES = tuple(range(1, 9))  # one CUDA card or two cards with --peer-pool, ncx text decode only
 PARALLEL_MAX = max(PARALLEL_CHOICES)
 DEFAULT_PARALLEL = 1
 

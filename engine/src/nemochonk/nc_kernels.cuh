@@ -199,7 +199,7 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
 struct NcGdpRows {
     int count = 0;
     int input_stride = 0;
-    int slot[4]{};
+    int slot[8]{};
 };
 
 void nc_gdp_t1_fused(const __nv_bfloat16* q_in, __nv_bfloat16* q_st, const __nv_bfloat16* q_w,
