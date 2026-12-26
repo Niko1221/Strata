@@ -354,7 +354,7 @@ class ForceEffortAndBudgetTest(unittest.TestCase):
         old = frontend._FAMILY, dict(frontend.EFFORT), dict(frontend._OFF_KWARGS)
         try:
             frontend.use_family("muse")
-            self.assertEqual(frontend.effort_kwargs("none"), {"reasoning_effort": "low"})
+            self.assertEqual(frontend.effort_kwargs("none"), {"reasoning_effort": "low", "enable_thinking": False})
             self.assertEqual(frontend.effort_kwargs("low"), {"reasoning_effort": "low"})
             self.assertEqual(frontend.effort_kwargs("medium"), {"reasoning_effort": "medium"})
             self.assertEqual(frontend.effort_kwargs("high"), {"reasoning_effort": "high"})
@@ -960,6 +960,39 @@ class UnclosedTagBoundaryTest(unittest.TestCase):
         """#11555: normal budget wrap must include <|start|>assistant to match the template on turn N+1."""
         self.assertEqual(D.WRAP_UP, "<|eom|><|start|>assistant to=user<|message|>")
         self.assertEqual(D.WRAP_UP_SHORT, "<|eom|> to=user<|message|>")
+
+    def test_render_prompt_thinking_off_opens_user_channel(self):
+        from serve import server
+
+        class _Tpl:
+            source = "{{ prompt }} to={{ role }}" + MSG + "<atem:function_calls>"
+            def render(self, messages, tools=None, **kwargs):
+                return "<|start|>user<|message|>hi<|eot|><|start|>assistant"
+
+        eng = type("E", (), {"muse_engine": True, "batch": 0, "max_context": 4096, "info": {}})()
+        tok = type("Tok", (), {
+            "eos_token_id": 200001,
+            "encode": lambda self, text, parse_special=False: [ord(c) for c in text],
+        })()
+        svc = server.Service(eng, tok, _Tpl(), model_name="muse-glimmer")
+        svc.muse = True
+
+        # Without tools and enable_thinking=False -> opens user channel and disables thinking in prepare().
+        p_off = svc.render_prompt([{"role": "user", "content": "hi"}], None, D.effort_kwargs("none"))
+        self.assertTrue(p_off.endswith("<|start|>assistant to=user<|message|>"))
+        _, thinking_no_tools, _ = svc.prepare([{"role": "user", "content": "hi"}], None, D.effort_kwargs("none"))
+        self.assertFalse(thinking_no_tools)
+
+        # With reasoning enabled -> leaves generation prefix untouched.
+        p_low = svc.render_prompt([{"role": "user", "content": "hi"}], None, D.effort_kwargs("low"))
+        self.assertTrue(p_low.endswith("<|start|>assistant"))
+
+        # With tools -> does not force to=user AND keeps thinking=True in prepare() for wrap-up/budget.
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {}}}]
+        p_tools = svc.render_prompt([{"role": "user", "content": "hi"}], tools, D.effort_kwargs("none"))
+        self.assertTrue(p_tools.endswith("<|start|>assistant"))
+        _, thinking_with_tools, _ = svc.prepare([{"role": "user", "content": "hi"}], tools, D.effort_kwargs("none"))
+        self.assertTrue(thinking_with_tools)
 
 
 if __name__ == "__main__":
