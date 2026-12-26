@@ -390,6 +390,46 @@ add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
 
+# Wave-3 Intel Arc Pro B70 (Xe2 / BMG) ESIMD kernels (GRF128, 0 B spills, /fp:precise).
+# Opt-in at runtime behind STRATA_B70_W3* until verified on real B70 silicon; stubbed on non-Xe2 AOT builds.
+set(_xe2_w3_enabled OFF)
+if(_i8_esimd AND (NOT _sycl_aot_devs OR _sycl_aot_devs MATCHES "bmg"))
+  set(_xe2_w3_enabled ON)
+endif()
+if(_xe2_w3_enabled)
+  set(_xe2_w3_srcs
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_gdn.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_norm3.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_kvpack.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_replay.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_router_qwen4.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_moe3_raw.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/xe2_iqx_raw.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3.dp.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_gdn.dp.cpp)
+  add_library(strata_xe2_w3 STATIC ${_xe2_w3_srcs})
+  target_include_directories(strata_xe2_w3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/xe2)
+  target_link_libraries(strata_xe2_w3 PUBLIC strata_core)
+  if(WIN32)
+    target_compile_options(strata_xe2_w3 PRIVATE /fp:precise)
+  else()
+    target_compile_options(strata_xe2_w3 PRIVATE -ffp-model=precise)
+  endif()
+  add_executable(qwen4_xe2_w3_bench EXCLUDE_FROM_ALL
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench_gdn.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_bench_kv.cpp)
+  target_include_directories(qwen4_xe2_w3_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/xe2)
+  target_link_libraries(qwen4_xe2_w3_bench PRIVATE strata_xe2_w3 strata_core)
+  target_link_options(qwen4_xe2_w3_bench PRIVATE ${_sycl_link})
+  message(STATUS "Strata SYCL: Wave-3 Xe2 B70 kernels compiled (strata_xe2_w3, GRF128)")
+else()
+  add_library(strata_xe2_w3 STATIC ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/xe2/qwen4_xe2_w3_stub.cpp)
+  target_link_libraries(strata_xe2_w3 PUBLIC strata_core)
+  message(STATUS "Strata SYCL: Wave-3 Xe2 B70 kernels stubbed (non-BMG target)")
+endif()
+target_link_libraries(strata_kernels PUBLIC strata_xe2_w3)
+
 strata_resolve(_engine src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
                        src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp
                        src/core/mtp.cpp src/core/conversation_snapshot.cpp src/core/conversation_state.cpp
