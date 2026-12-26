@@ -110,6 +110,26 @@ for (const [label, after, expected] of [
   });
 }
 
+test('a download on a repeated load updates the running instance without restarting it', async () => {
+  const f = fixture({ plan: (options, state) => (state.fetches ? here() : missing('dflash2'))(options, state) });
+  try {
+    await f.native.refresh(true);
+    const values = { drafting: 'dflash2' };
+    await load(f, { values });
+    await load(f, { values });
+    const starts = f.state.starts;
+    assert.equal(offerOf(f).kind, 'dflash2');
+    const job = await load(f, { values, downloadDrafter: true });
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.state.fetches, 1);
+    assert.equal(f.state.starts, starts);
+    const instance = f.native.state().instances[0];
+    assert.equal(instance.drafterOffer ?? null, null);
+    assert.equal(instance.drafterMissing ?? null, null);
+    assert.equal(instance.drafterReadyKind, 'dflash2');
+  } finally { f.cleanup(); }
+});
+
 for (const available of [true, false]) {
   test('download button rechecks an existing offer: ' + (available ? 'installed' : 'plan unavailable'), async () => {
     let plan = missing('dflash2');

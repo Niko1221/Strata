@@ -1076,7 +1076,15 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const drafterOffer=drafterOfferOf(drafts,config,args),drafterMissing=drafterOfferOf(drafts,config,args,true);
   const fingerprint=createHash('sha256').update(JSON.stringify({...cfg,api_key:undefined,port:undefined})).digest('hex');
   const placement=Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu];const matching=[...instances.values()].find(i=>i.model===args.model&&JSON.stringify(i.gpus)===JSON.stringify(placement));
-  if(matching?.status==='ready'&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1))return {summary:`${matching.label} is already ready.`,instanceId:matching.id};
+  if(matching?.status==='ready'&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1)){
+   // A reused engine still has its original drafter until it is loaded again.
+   if(fetched){
+    matching.drafterOffer=drafterOffer;matching.drafterMissing=drafterMissing;
+    if(drafts.needed!==true&&drafts.mtp_needed!==true){matching.drafterReady=true;matching.drafterReadyKind='dflash2';}
+    emit();
+   }
+   return {summary:`${matching.label} is already ready.`,instanceId:matching.id};
+  }
   const wasDefault=matching?.id===defaultId;
   const id=matching?.id??randomUUID();let apiModelId=matching?.apiModelId??args.model,suffix=1;while(!matching&&[...instances.values()].some(i=>i.apiModelId===apiModelId))apiModelId=`${args.model}--${++suffix}`;
   cfg.aliases=[...new Set([...(Array.isArray(cfg.aliases)?cfg.aliases:typeof cfg.aliases==='string'?cfg.aliases.split(',').map(s=>s.trim()).filter(Boolean):[]),apiModelId])];
