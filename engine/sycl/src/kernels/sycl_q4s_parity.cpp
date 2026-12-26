@@ -658,7 +658,7 @@ static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) 
         return ptr;
     };
     std::vector<uint8_t*> blobs;
-    std::vector<int32_t> prefix{0}, tokens, dest, verify_start{0}, verify_dst, verify_tok;
+    std::vector<int32_t> prefix{0}, tokens, dest, tiles, verify_start{0}, verify_dst, verify_tok;
     for (int g = 0; g < groups; ++g) {
         auto& b = weights[g].blob;
         blobs.push_back(memory.operator()<uint8_t>(b.size()));
@@ -666,6 +666,8 @@ static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) 
         const int start = prefix.back(), end = start + counts[g];
         prefix.push_back(end);
         for (int r = start; r < end; ++r) tokens.push_back((g + r) % 71);
+        for (int r = start; r < end; r += 32)
+            tiles.push_back(g | (r << 8) | (std::min(end - r, 32) << 23));
         for (int i = g; i < 16; i += groups) {
             verify_tok.push_back(i / 8);
             verify_dst.push_back(i);
@@ -682,7 +684,7 @@ static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) 
         return p;
     };
     auto** ptr = upload(blobs);
-    auto *begin = upload(prefix), *src = upload(tokens), *dst = upload(dest);
+    auto *begin = upload(prefix), *src = upload(tokens), *dst = upload(dest), *map = upload(tiles);
     auto *vb = upload(verify_start), *vs = upload(verify_tok), *vd = upload(verify_dst);
     int32_t active = groups;
     auto* size = memory.operator()<int32_t>(1);
@@ -691,14 +693,15 @@ static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) 
     auto* gu = memory.operator()<float>(q4s_gu_scratch_floats(n, kI));
     auto* act = memory.operator()<float>(q4s_act_scratch_floats(n, kI));
     auto* out = memory.operator()<float>(size_t(n) * kD);
-    auto evaluate = [&](bool decode, bool exact) {
+    auto evaluate = [&](bool decode, bool exact, bool mapped) {
         std::vector<float> result((decode ? 16 : n) * kD);
         q.memset(out, 0xa5, result.size() * sizeof(float));
         if (decode) {
             q4s_expert_grouped(reinterpret_cast<const unsigned long long*>(ptr), vb, size, vd, vs, groups, 16, input,
                                gu, act, out, kD, kI, &q, true);
         } else {
-            q4s_prefill_grouped(ptr, begin, src, dst, groups, n, 71, input, gu, act, out, kD, kI, &q, exact);
+            q4s_prefill_grouped(ptr, begin, src, dst, groups, n, 71, input, gu, act, out, kD, kI, &q,
+                                exact, mapped ? map : nullptr, mapped ? int(tiles.size()) : 0);
         }
         q.memcpy(result.data(), out, result.size() * sizeof(float)).wait_and_throw();
         return result;
@@ -706,9 +709,9 @@ static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) 
     // Each case needs the original reader even after an earlier case
     // initialized the process-wide panel cache.
     strata::qwen4_bmg::partial_q4s_serving.store(false, std::memory_order_relaxed);
-    const auto verify = evaluate(true, false);
-    const auto prompt = evaluate(false, false);
-    const auto exact = evaluate(false, true);
+    const auto verify = evaluate(true, false, false);
+    const auto prompt = evaluate(false, false, false);
+    const auto exact = evaluate(false, true, false);
     // Exercise both scale orders within each tile. Include zero blocks,
     // exponents around the lower fast-path bound, and very small rows.
     auto tail = x;
@@ -718,7 +721,7 @@ static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) 
         tail[i] = (group % 13 == 0) ? 0.f : std::ldexp(tail[i], shifts[group % 8]);
     }
     q.memcpy(input, tail.data(), tail.size() * sizeof(float));
-    const auto tiny = evaluate(false, false);
+    const auto tiny = evaluate(false, false, false);
     q.memcpy(input, x.data(), x.size() * sizeof(float));
     strata::qwen4_bmg::partial_q4s_serving.store(true, std::memory_order_relaxed);
     bool ok = q4s_prepare_panel_cache(q, blobs.data(), groups);
@@ -748,13 +751,14 @@ static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) 
         }
         return true;
     };
-    ok &= same("q4s_partial_mixed_verify", evaluate(true, false), verify);
-    ok &= same("q4s_partial_panels", evaluate(false, false), prompt);
+    ok &= same("q4s_partial_mixed_verify", evaluate(true, false, false), verify);
+    ok &= same("q4s_partial_tiles", evaluate(false, false, true), prompt);
+    ok &= same("q4s_partial_panels", evaluate(false, false, false), prompt);
     if (n / groups < 4) ok &= restored();  // Check before force_exact can restore the blobs.
     q.memcpy(input, tail.data(), tail.size() * sizeof(float));
-    ok &= same("q4s_partial_exponents", evaluate(false, false), tiny);
+    ok &= same("q4s_partial_exponents", evaluate(false, false, true), tiny);
     q.memcpy(input, x.data(), x.size() * sizeof(float));
-    ok &= same("q4s_partial_exact", evaluate(false, true), exact);
+    ok &= same("q4s_partial_exact", evaluate(false, true, true), exact);
     ok &= restored();
     for (auto* p : allocated) sycl::free(p, q);
     std::printf("Partial Q4S S_K layout, %d rows in %d groups: %s\n", n, groups, ok ? "PASS" : "FAIL");

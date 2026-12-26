@@ -208,28 +208,36 @@ SYCL_ESIMD_FUNCTION inline void project_tile(int lane, int valid, int first, int
 
 template<bool Down>
 void projection(sycl::queue& q, const uint8_t* const* ptr, const int32_t* start, const int32_t* tokens, const int32_t* dst,
-                int count, int n, const float* x, float* out, const uint32_t* magnitudes) {
+                int count, int n, const float* x, float* out, const uint32_t* magnitudes, const int32_t* tiles,
+                int tile_count) {
     constexpr int rows = Down ? 2048 : 1024, W = WG * 16, cols = rows / W;
-    const int grid = (n / M + count) * cols;
+    const int grid = (tiles ? tile_count : n / M + count) * cols;
     q.submit([&](sycl::handler& h) {
         h.parallel_for(sycl::nd_range<1>(size_t(grid) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             slm_init<260 * M * 2>();
             int bid = it.get_group(0), tile = bid / cols, lane = it.get_local_id(0);
-            int g = 0;
-            // floor(start[g] / M) + g assigns disjoint tile ranges,
-            // including a possible empty last tile at a group boundary.
-            int hi = count;
-            while (g + 1 < hi) {
-                int mid = (g + hi) / 2;
-                if (start[mid] / M + mid <= tile)
-                    g = mid;
-                else
-                    hi = mid;
+            int g = 0, first, valid;
+            if (tiles) {
+                const unsigned entry = unsigned(tiles[tile]);
+                g = entry & 255;
+                first = (entry >> 8) & 32767;
+                valid = entry >> 23;
+            } else {
+                // floor(start[g] / M) + g assigns disjoint tile ranges,
+                // including a possible empty last tile at a group boundary.
+                int hi = count;
+                while (g + 1 < hi) {
+                    int mid = (g + hi) / 2;
+                    if (start[mid] / M + mid <= tile)
+                        g = mid;
+                    else
+                        hi = mid;
+                }
+                first = start[g] + (tile - g - start[g] / M) * M;
+                int nr = start[g + 1] - first;
+                valid = nr < M ? nr : M;
+                if (valid <= 0) return;
             }
-            const int first = start[g] + (tile - g - start[g] / M) * M;
-            int nr = start[g + 1] - first;
-            const int valid = nr < M ? nr : M;
-            if (valid <= 0) return;
             const auto* slab = ptr[g];
             const auto* hdr = reinterpret_cast<const Q4sBlobHeader*>(slab);
             const int code = Down ? hdr->dn_code : hdr->gu_code;
