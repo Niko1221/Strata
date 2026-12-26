@@ -12,7 +12,7 @@ strata launch --family nemochonk --model Ultra --parallel 4
 ```
 
 Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
-When a read reaches the next 4,096-token checkpoint, active replies normally advance between
+When a read crosses a 4,096-token checkpoint, active replies normally advance between
 chunks of up to 512 tokens. Shorter turns can use the same prefill window as a single request.
 If a slot is free, a waiting prompt can start at a chunk boundary when it needs at most half
 as much reading as the current prompt has left. A cached conversation counts only its new tokens.
@@ -26,7 +26,7 @@ for a yield or cancellation between steps and starts no extra step after 32 ms.
 With multiple slots and vision off, the engine normally reserves workspace for up to 512 rows.
 Loading a vision pack keeps the card's usual size because picture requests use that workspace
 directly. An explicit `--tmax` or `NCX_TMAX` still sets the size, subject to memory limits.
-For a turn that fits before the next checkpoint, the engine can borrow space from the expert
+For a turn that fits up to the next checkpoint, the engine can borrow space from the expert
 cache to read the turn in one window. This avoids extra splits that can change the generated
 text. Set `NCX_PP_CHUNK=512` to limit those pauses or `NCX_PP_CHUNK=4096` to allow larger
 windows on long reads too. A larger window can delay other requests. The engine returns the

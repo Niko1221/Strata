@@ -297,6 +297,10 @@ int main() {
     };
     read(turn);
     assert(e.prefill_widths == std::vector<int>({1729, 2}));
+    std::vector<int> page(4094, 53);
+    page.insert(page.end(), {34, 35});
+    read(page);
+    assert(e.prefill_widths == std::vector<int>({4094, 2}));
     read(std::vector<int>(8192, 57));
     assert(e.prefill_widths == std::vector<int>(16, 512));
     native.borrow_limit = 512;

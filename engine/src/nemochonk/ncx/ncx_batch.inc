@@ -149,10 +149,13 @@ struct NcxBatch {
         }
         const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         const int quantum = std::min(ncx::BATCH_PREFILL_ROWS, e.Tmax);
-        // Preserve GEN's prefill cut when the turn fits between two checkpoints.
-        // Across a checkpoint keep the interactive bound, including after BYIELD.
-        const bool one_window = !s.parked && reused / ncx::SERVE_CHECKPOINT_ROWS == n / ncx::SERVE_CHECKPOINT_ROWS;
-        const int automatic = one_window && n - reused <= e.pp_max ? n - reused : quantum;
+        // Match GEN's main read up to and including the checkpoint. Its
+        // thinking suffix is a separate forward. Longer reads keep the
+        // interactive bound, including after BYIELD.
+        const int main_rows = (pre_tail > reused ? pre_tail : n) - reused;
+        const int to_checkpoint = ncx::SERVE_CHECKPOINT_ROWS - reused % ncx::SERVE_CHECKPOINT_ROWS;
+        const bool one_window = !s.parked && main_rows <= std::min(e.pp_max, to_checkpoint);
+        const int automatic = one_window ? main_rows : quantum;
         const int window_cap = std::max(quantum, borrow_limit < 0 ? automatic : borrow_limit);
         s.parked = false;
         if (!reused && !stopped()) {
