@@ -1,6 +1,7 @@
 // available_host_bytes(): MemAvailable, the cgroup limits above this process, and the operator's cap, on fixture
 // directories standing in for /proc/meminfo, /proc/self/cgroup and /sys/fs/cgroup.  CPU only, no GPU.
 #include "strata/core/conversation_memory.hpp"
+#include "strata/core/ple_residency.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -599,12 +600,16 @@ int main() {
 #endif
         };
         check(!mem_guard_subtract_ple(nullptr) && !mem_guard_subtract_ple("") &&
-                  !mem_guard_subtract_ple("0") && !mem_guard_subtract_ple("off") &&
-                  !mem_guard_subtract_ple("OFF") && !mem_guard_subtract_ple("false") &&
-                  !mem_guard_subtract_ple("FALSE"),
-              "STRATA_MEM_GUARD_SUBTRACT_PLE: off values parse false");
-        check(mem_guard_subtract_ple("1") && mem_guard_subtract_ple("true") && mem_guard_subtract_ple("on"),
-              "STRATA_MEM_GUARD_SUBTRACT_PLE: truthy values parse true");
+                  !mem_guard_subtract_ple("0") && !mem_guard_subtract_ple("00") &&
+                  !mem_guard_subtract_ple(" 0") && !mem_guard_subtract_ple("0 ") &&
+                  !mem_guard_subtract_ple("off") && !mem_guard_subtract_ple("OFF") && !mem_guard_subtract_ple("Off") &&
+                  !mem_guard_subtract_ple("false") && !mem_guard_subtract_ple("FALSE") && !mem_guard_subtract_ple("False") &&
+                  !mem_guard_subtract_ple("no") && !mem_guard_subtract_ple("NO") && !mem_guard_subtract_ple("2"),
+              "STRATA_MEM_GUARD_SUBTRACT_PLE: falsy and non-allowlisted values parse false");
+        check(mem_guard_subtract_ple("1") && mem_guard_subtract_ple("true") && mem_guard_subtract_ple("TRUE") &&
+                  mem_guard_subtract_ple("on") && mem_guard_subtract_ple("ON") &&
+                  mem_guard_subtract_ple("yes") && mem_guard_subtract_ple("YES"),
+              "STRATA_MEM_GUARD_SUBTRACT_PLE: allowlisted truthy values parse true");
         check(unlocked_ple_bytes() == 0, "unlocked PLE bytes default to 0");
         const uint64_t ple = 38 * GiB;
         check(adjust_available_for_unlocked_ple(90 * GiB, ple, false) == 90 * GiB, "subtract disabled leaves available unchanged");
@@ -612,6 +617,13 @@ int main() {
         check(adjust_available_for_unlocked_ple(90 * GiB, ple, true) == 52 * GiB, "subtracts unlocked PLE bytes");
         check(adjust_available_for_unlocked_ple(ple, ple, true) == 0, "exact match yields 0");
         check(adjust_available_for_unlocked_ple(20 * GiB, ple, true) == 0, "underflow saturates to 0");
+        check(adjust_available_for_unlocked_ple(UINT64_MAX, 1, true) == UINT64_MAX - 1 &&
+                  adjust_available_for_unlocked_ple(1, UINT64_MAX, true) == 0,
+              "UINT64_MAX boundary subtracts without overflow");
+        // #4518 policy unlock guard: unlocking PLE while STRATA_MEM_GUARD_SUBTRACT_PLE=1 yields 0 B auto-cache gain
+        set_env_var("STRATA_MEM_GUARD_SUBTRACT_PLE", "1");
+        check(ple_lock_blocks_cache(std::optional<uint64_t>{5 * GiB}, ple, 4096) && mem_guard_subtract_ple_enabled(),
+              "policy unlock guard detects STRATA_MEM_GUARD_SUBTRACT_PLE=1 so mlock is not dropped for 0 B gain");
 
         Fixture f;
         f.meminfo(176 * GiB, 90 * GiB);

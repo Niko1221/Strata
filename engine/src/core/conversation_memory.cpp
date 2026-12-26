@@ -79,9 +79,9 @@ bool mem_credit_inactive_only(const char* env_value) {
 
 bool mem_guard_subtract_ple(const char* env_value) {
     if (env_value == nullptr || env_value[0] == '\0') return false;
-    return !(env_value[0] == '0' && env_value[1] == '\0') &&
-           std::strcmp(env_value, "off") != 0 && std::strcmp(env_value, "OFF") != 0 &&
-           std::strcmp(env_value, "false") != 0 && std::strcmp(env_value, "FALSE") != 0;
+    return std::strcmp(env_value, "1") == 0 || std::strcmp(env_value, "true") == 0 || std::strcmp(env_value, "TRUE") == 0 ||
+           std::strcmp(env_value, "on") == 0 || std::strcmp(env_value, "ON") == 0 ||
+           std::strcmp(env_value, "yes") == 0 || std::strcmp(env_value, "YES") == 0;
 }
 
 bool mem_guard_subtract_ple_enabled() {
