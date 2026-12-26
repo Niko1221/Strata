@@ -859,6 +859,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    if(job.state==='running'){drafterDownloadStart(job,drafts);emit();}
    await control.draftingFetch({configPath:probe,mode:cfg.drafting??'auto',...(noSplit?{noSplit:true}:{}),...(unloadsRunning(args)?{unloading:true}:{}),signal:job.engineAbort.signal,onEvent:drafterProgress(job,emit)});
    if(job.state==='running'){job.summary='Loading the model…';job.details=undefined;emit();}
+   return true;
   }catch(error){if(job.state==='running'){job.drafterNote=error.message;job.summary=drafts.mtp_here===false?'The DFlash2 drafter could not be downloaded, so the model starts without a drafter. Loading the model…':'The DFlash2 drafter could not be downloaded. The model starts with the draft layer instead. Loading the model…';emit();}}
   finally{try{rmSync(probe,{force:true});}catch{/* best effort */}}
  }
@@ -882,7 +883,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   rememberSetting(configFile,'ui_drafter_offer',null);   /* a request later always works: the person asked, so the earlier "not now" is gone */
   const own={model:args.model,multiple:true,...(args.vision!==undefined?{vision:args.vision}:{})};
   const drafts=await draftPlan(own,configFile);
-  if(!drafts||(drafts.needed!==true&&drafts.mtp_needed!==true))return {summary:'The draft layer is already on this computer.'};
+  if(!drafts)throw new Error('Could not check whether the drafter is installed. Try again.');
+  if(drafts.needed!==true&&drafts.mtp_needed!==true){
+   for(const instance of instances.values())if(instance.model===args.model){instance.drafterOffer=null;instance.drafterMissing=null;}
+   emit();
+   return {summary:'The draft layer is already on this computer.'};
+  }
   let got=false;
   if(drafts.mtp_needed===true)got=await installMtpLayer(job,own,config,{keepRunning:true});
   else{config=readJson(configFile);got=await fetchAutoDrafter(job,own,configFile,{...drafts,needed:true},{after:'Downloading the drafter…'})||await (async()=>{try{await prepareDrafter(job,{...own,values:{drafting:config.drafting??null},downloadDrafter:true},config,configFile,drafts);return true;}catch{return false;}})();}
@@ -1062,9 +1068,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    if(drafts?.split===true&&drafts.mtp_needed===true){noSplit=true;job.drafterNote=job.drafterNote??'The MTP drafter could not be downloaded.';job.summary='Loading the model…';emit();drafts=await draftPlan(args,configFile,{noSplit:true});}}
   /* A plain load (the Models screen's own Load carries its choice and fetches below): Auto on a set that has the tuned drafter fetches it now, so the start uses it. Not on this computer and not reachable: the MTP or the stock drafter runs as before. */
   if(args.downloadDrafter===true&&args.values?.drafting===undefined&&drafts?.needed===true){const got=await fetchAutoDrafter(job,args,configFile,drafts,{noSplit,after:'Loading the model…'});if(job.state!=='running')return;if(got){drafts=await draftPlan(args,configFile,{noSplit});if(job.drafterNote===MTP_OFFLINE_NOTE){job.drafterNote=undefined;emit();}}}
-  const drafterOffer=drafterOfferOf(drafts,config,args),drafterMissing=drafterOfferOf(drafts,config,args,true);const {cfg,resources,visionPreferences,parallelChoice,parallelNote:chosenNote}=buildConfig(args,config,drafts?.choice??null);/* (a drafter that is not here and will not be fetched by this load: the MTP runs, and the request slots stay) */
+  const {cfg,resources,visionPreferences,parallelChoice,parallelNote:chosenNote}=buildConfig(args,config,drafts?.choice??null);/* (a drafter that is not here and will not be fetched by this load: the MTP runs, and the request slots stay) */
   let parallelNote=chosenNote;
-  await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});if(job.state!=='running')return;
+  const fetched=await prepareDrafter(job,args,cfg,configFile,drafts,{noSplit});if(job.state!=='running')return;
+  // An explicit download can change which pack is missing. Keep the last plan if Control cannot check again.
+  if(fetched){drafts=await draftPlan(args,configFile,{noSplit})??drafts;if(job.state!=='running')return;}
+  const drafterOffer=drafterOfferOf(drafts,config,args),drafterMissing=drafterOfferOf(drafts,config,args,true);
   const fingerprint=createHash('sha256').update(JSON.stringify({...cfg,api_key:undefined,port:undefined})).digest('hex');
   const placement=Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu];const matching=[...instances.values()].find(i=>i.model===args.model&&JSON.stringify(i.gpus)===JSON.stringify(placement));
   if(matching?.status==='ready'&&matching.fingerprint===fingerprint&&(args.multiple||instances.size===1))return {summary:`${matching.label} is already ready.`,instanceId:matching.id};
