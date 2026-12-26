@@ -896,6 +896,15 @@ int main() {
             std::fprintf(stderr, "FAIL [cpu-mix] init_gguf: %s\n", cerr.c_str());
             return 1;
         }
+        for (int e = 0; e < NE; ++e) {
+            const CpuExpertView v = cpu.view(0, e);
+            if (!v.body || v.gu_code != tab[e].gu_code || v.up_code != tab[e].up_code || v.dn_code != tab[e].dn_code) {
+                std::filesystem::remove(tmp_exp);
+                std::fprintf(stderr, "FAIL [cpu-view] e=%d: got gu=%d up=%d dn=%d expected %d/%d/%d\n",
+                             e, v.gu_code, v.up_code, v.dn_code, tab[e].gu_code, tab[e].up_code, tab[e].dn_code);
+                return 1;
+            }
+        }
         std::vector<float> cpu_out(MOE_D, 0.0f);
         cpu.submit(0, 1, h_zf.data(), h_idx.data(), h_w.data(), nullptr, cpu_out.data(), false);
         cpu.wait();
@@ -1224,7 +1233,34 @@ int main() {
             }
         }
         HCK(hipFree(dH)); HCK(hipFree(dCand)); HCK(hipFree(dOut)); HCK(hipFree(dSc));
-        std::printf("PASS [7/7] Compact GSQ-RCO DFly2.1 v2 (dfly-Q8_0 & dfly-BF16 aliases, ARR[I32], inferred meta, rank-128 GPU parity)\n");
+        // Also verify 42-layer single-file GSQ-RCO trunk (omitted nextn_predict_layers) keeps all 42 layers (blk.0..blk.41)
+        // and 43-layer trunk (omitted nextn_predict_layers) infers default_mtp = 1 -> 42 trunk layers.
+        for (uint64_t bc : {42ull, 43ull}) {
+            GgufDoc doc;
+            GgufKV kv_arch; kv_arch.vtype = GGUF_VT_STRING; kv_arch.str = "hy_v4_flash";
+            doc.kv["general.architecture"] = kv_arch;
+            GgufKV kv_bc; kv_bc.vtype = GGUF_VT_U32; kv_bc.u64 = bc;
+            doc.kv["hy_v4_flash.block_count"] = kv_bc;
+            GgufKV kv_swa; kv_swa.vtype = GGUF_VT_ARRAY; kv_swa.arr_u64.assign(42, 1ull);
+            for (int l : {5, 9, 13, 17, 21, 25, 29, 33, 37, 41}) kv_swa.arr_u64[l] = 0ull;
+            doc.kv["hy_v4_flash.attention.sliding_window_pattern"] = kv_swa;
+            GgufKV kv_hd; kv_hd.vtype = GGUF_VT_ARRAY; kv_hd.arr_u64.assign(42, 32ull);
+            doc.kv["hy_v4_flash.attention.head_count"] = kv_hd;
+            Manifest m;
+            std::vector<GgufExpertLoc> elocs;
+            std::vector<GgufTrunkCopy> tcopies;
+            uint64_t tb = 0, eb = 0;
+            bool has_mtp = true;
+            std::string perr;
+            // Populate stops on first missing tensor AFTER resolving c.n_layers and c.is_swa.
+            (void)populate_manifest_from_gguf(doc, m, elocs, tcopies, tb, eb, has_mtp, perr);
+            if (m.c.n_layers != 42 || (int)m.c.is_swa.size() != 42 || has_mtp) {
+                std::fprintf(stderr, "FAIL [single-file-layers bc=%llu]: got n_layers=%d is_swa=%zu has_mtp=%d (err=%s)\n",
+                             (unsigned long long)bc, m.c.n_layers, m.c.is_swa.size(), (int)has_mtp, perr.c_str());
+                return 1;
+            }
+        }
+        std::printf("PASS [7/7] Compact GSQ-RCO DFly2.1 v2 + 42-layer single-file trunk nextn_predict_layers default=0\n");
     }
 
     std::printf("ALL 7/7 GSQ-RCO HIP REAL-SILICON PARITY SUITES PASSED!\n");

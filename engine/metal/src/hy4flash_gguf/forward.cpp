@@ -744,7 +744,7 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
 
     if (const std::string e = resolve(); !e.empty()) return e;
     if (const std::string e = alloc(); !e.empty()) return e;
-    if (!mm.no_engram && !pack.empty()) {
+    if (!mm.no_engram) {
         if (const std::string e = eng.open(mm, pack); !e.empty()) return "Engram: " + e;
         eng_ready = true;
     }
@@ -1942,7 +1942,7 @@ std::string Forward::Impl::prepare_window(const int32_t* all_tokens, int p0_, in
         }
     }
     if (!need_engram) return {};
-    if (!eng_ready) return "a block with an Engram table was asked for, but --pack was not given (ADR §3)";
+    if (!eng_ready) return "a block with an Engram table was asked for, but Engram was not initialized";
     const int np = m->geo.engram_predecessors();
     std::vector<int32_t> prev((size_t) T * (size_t) std::max(np, 1), 0);
     for (int t = 0; t < T; ++t)

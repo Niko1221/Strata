@@ -5,7 +5,13 @@
 #include <cstring>
 
 #ifndef STRATA_ENGINE_VERSION
-#define STRATA_ENGINE_VERSION "0.1.95"
+#if defined(STRATA_VERSION_STR)
+#define STRATA_ENGINE_VERSION STRATA_VERSION_STR
+#elif defined(STRATA_VERSION)
+#define STRATA_ENGINE_VERSION STRATA_VERSION
+#else
+#define STRATA_ENGINE_VERSION "0.1.96"
+#endif
 #endif
 
 int main(int argc, char** argv) {

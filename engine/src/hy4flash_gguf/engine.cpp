@@ -1377,8 +1377,12 @@ int run_impl(int argc, char** argv) {
     // Reserve VRAM for companion DFly2.1 drafter weights + capture buffers before prepare_experts()
     // sizes the expert tier, preventing tight 11-12 GB cards from starving layer-major staging or
     // OOMing at 128K when DFly loads afterwards. Cleared once DFly is loaded in --serve mode.
-    if (const char* dk = flag_value(argc, argv, "--draft");
-        dk != nullptr && (std::strcmp(dk, "dfly") == 0 || std::strcmp(dk, "dfly+suffix") == 0)) {
+    const auto is_dfly_draft = [](const char* dk) {
+        return dk != nullptr && (std::strcmp(dk, "dfly") == 0 || std::strcmp(dk, "dfly2") == 0 ||
+                                 std::strcmp(dk, "dfly21") == 0 || std::strcmp(dk, "dfly2.1") == 0 ||
+                                 std::strcmp(dk, "dfly+suffix") == 0);
+    };
+    if (const char* dk = flag_value(argc, argv, "--draft"); is_dfly_draft(dk)) {
         const char* dm = flag_value(argc, argv, "--draft-model");
         const char* dmax = flag_value(argc, argv, "--draft-max");
         if (!dmax) dmax = flag_value(argc, argv, "--draft-tokens");
@@ -2234,7 +2238,10 @@ int run_impl(int argc, char** argv) {
     DflyWindow draft_window = DflyWindow::fixed;
     if (draft_kind != nullptr) {
         const std::string dk(draft_kind);
-        if (dk == "dfly") {
+        if (dk == "off" || dk == "none") {
+            draft_kind = nullptr;
+            draft_max = 0;
+        } else if (dk == "dfly" || dk == "dfly2" || dk == "dfly21" || dk == "dfly2.1") {
             draft_has_dfly = true;
             const char* sfx_env = std::getenv("STRATA_HY4_FLASH_SUFFIX_DRAFT");
             draft_enable_suffix = (sfx_env != nullptr && std::atoi(sfx_env) != 0);
@@ -2246,50 +2253,52 @@ int run_impl(int argc, char** argv) {
             draft_has_dfly = true;
             draft_enable_suffix = true;
         } else {
-            std::fprintf(stderr, "\nhy4_flash: --draft %s: supported values are dfly, suffix, or dfly+suffix\n", draft_kind);
+            std::fprintf(stderr, "\nhy4_flash: --draft %s: supported values are dfly, dfly2, dfly21, dfly2.1, suffix, dfly+suffix, off, or none\n", draft_kind);
             return 2;
         }
-        if (has_flag(argc, argv, "--mtp")) {
-            std::fprintf(stderr, "\nhy4_flash: --draft %s and --mtp are two drafters; choose one\n", draft_kind);
-            return 2;
-        }
-        if (draft_has_dfly) {
-            const char* dm = flag_value(argc, argv, "--draft-model");
-            if (dm == nullptr) {
-                std::fprintf(stderr, "\nhy4_flash: --draft %s needs --draft-model PATH (the Q8_0 drafter)\n", draft_kind);
+        if (draft_kind != nullptr) {
+            if (has_flag(argc, argv, "--mtp")) {
+                std::fprintf(stderr, "\nhy4_flash: --draft %s and --mtp are two drafters; choose one\n", draft_kind);
                 return 2;
             }
-            if (kv_format(cache) == kKvF32) {
-                std::fprintf(stderr, "hy4_flash: --draft %s requires F16 or Q8_0 KV\n", draft_kind);
+            if (draft_has_dfly) {
+                const char* dm = flag_value(argc, argv, "--draft-model");
+                if (dm == nullptr) {
+                    std::fprintf(stderr, "\nhy4_flash: --draft %s needs --draft-model PATH (the Q8_0 drafter)\n", draft_kind);
+                    return 2;
+                }
+                if (kv_format(cache) == kKvF32) {
+                    std::fprintf(stderr, "hy4_flash: --draft %s requires F16 or Q8_0 KV\n", draft_kind);
+                    return 2;
+                }
+                draft_model = dm;
+            }
+            const char* dm_val = flag_value(argc, argv, "--draft-max");
+            if (!dm_val) dm_val = flag_value(argc, argv, "--draft-tokens");
+            if (const char* v = dm_val) {
+                char* end = nullptr;
+                const long k = std::strtol(v, &end, 10);
+                const int lim = draft_has_dfly ? DflyDrafter::kMaxK : 32;
+                if (end == v || *end != '\0' || k < 0 || k > lim) {
+                    std::fprintf(stderr, "\nhy4_flash: --draft-max %s: must be an integer in 0..%d\n", v, lim);
+                    return 2;
+                }
+                draft_max = (int) k;
+                draft_max_explicit = true;
+            }
+            if (const char* v = flag_value(argc, argv, "--draft-window")) {
+                if (!dfly_window_parse(v, draft_window)) {
+                    std::fprintf(stderr, "\nhy4_flash: --draft-window %s: fixed or confidence\n", v);
+                    return 2;
+                }
+            } else if (has_flag(argc, argv, "--draft-window")) {
+                std::fprintf(stderr, "\nhy4_flash: --draft-window needs fixed or confidence\n");
                 return 2;
             }
-            draft_model = dm;
-        }
-        const char* dm_val = flag_value(argc, argv, "--draft-max");
-        if (!dm_val) dm_val = flag_value(argc, argv, "--draft-tokens");
-        if (const char* v = dm_val) {
-            char* end = nullptr;
-            const long k = std::strtol(v, &end, 10);
-            const int lim = draft_has_dfly ? DflyDrafter::kMaxK : 32;
-            if (end == v || *end != '\0' || k < 0 || k > lim) {
-                std::fprintf(stderr, "\nhy4_flash: --draft-max %s: must be an integer in 0..%d\n", v, lim);
-                return 2;
-            }
-            draft_max = (int) k;
-            draft_max_explicit = true;
-        }
-        if (const char* v = flag_value(argc, argv, "--draft-window")) {
-            if (!dfly_window_parse(v, draft_window)) {
-                std::fprintf(stderr, "\nhy4_flash: --draft-window %s: fixed or confidence\n", v);
-                return 2;
-            }
-        } else if (has_flag(argc, argv, "--draft-window")) {
-            std::fprintf(stderr, "\nhy4_flash: --draft-window needs fixed or confidence\n");
-            return 2;
         }
     } else if (flag_value(argc, argv, "--draft-model") != nullptr || flag_value(argc, argv, "--draft-max") != nullptr ||
                has_flag(argc, argv, "--draft-window")) {
-        std::fprintf(stderr, "\nhy4_flash: --draft-model / --draft-max / --draft-window need --draft dfly|suffix|dfly+suffix\n");
+        std::fprintf(stderr, "\nhy4_flash: --draft-model / --draft-max / --draft-window need --draft dfly|dfly2.1|suffix|dfly+suffix\n");
         return 2;
     }
     // Plan 2 E4: optional OpenAI `prediction` token sequence for suffix seeding.

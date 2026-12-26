@@ -22,7 +22,7 @@
 namespace strata::hy4_flash::own {
 
 struct PeerDev {
-    static constexpr int kMaxPeerPools = 8;
+    static constexpr int kMaxPeerPools = 32;
     static constexpr int kMaxGroup = 128;
 
     struct PeerPool {

@@ -628,7 +628,8 @@ inline bool populate_manifest_from_gguf(const GgufDoc& doc, Manifest& m,
     const std::string P = "hy_v4_flash.";
     Cfg& c = m.c;
     const int total_blocks = (int)doc.u64_or(P + "block_count", 43);
-    const int n_mtp = (int)doc.u64_or(P + "nextn_predict_layers", 1);
+    const int default_mtp = (total_blocks > 42) ? (total_blocks - 42) : 0;
+    const int n_mtp = (int)doc.u64_or(P + "nextn_predict_layers", (uint64_t)default_mtp);
     c.n_layers = total_blocks - n_mtp;
     has_mtp_out = (n_mtp > 0 && doc.get_tensor("blk." + std::to_string(c.n_layers) + ".nextn.eh_proj.weight") != nullptr);
     c.hidden = (int)doc.u64_or(P + "embedding_length", 3072);

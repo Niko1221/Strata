@@ -1513,6 +1513,12 @@ static void test_dfly21_compact_schema_and_bf16() {
     CHECK(canonical_dfly21_tensor_name("dfly_correction_out.weight")   == "dfly_logit_correction_out.weight",   "compact out alias");
     CHECK(canonical_dfly21_tensor_name("dfly_correction_scale.weight") == "dfly_logit_correction_slot_scale.weight", "compact scale alias");
 
+    // 1b. DFly2.1 sample_from_anchor slot mapping: v2 (true) reads Hf[0..K-1], legacy v1 (false) reads Hf[1..K]
+    for (int j = 1; j <= 7; ++j) {
+        CHECK(dfly_hidden_slot_index(j, true) == static_cast<size_t>(j - 1), "sample_from_anchor=true maps j -> j-1");
+        CHECK(dfly_hidden_slot_index(j, false) == static_cast<size_t>(j), "sample_from_anchor=false maps j -> j");
+    }
+
     // 2. Compact GSQ-RCO dfly-Q8_0.gguf (ARR[I32], omitted inferable metadata, 2D [conf_dim, 1] weight)
     {
         const std::string p = (tmp_dir / "dfly-Q8_0.gguf").string();

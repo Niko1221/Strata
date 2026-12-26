@@ -14,10 +14,12 @@
 //   hy4_quant_gpu_test [vector_dir]      exit 0 = all passed
 #include "dfly.h"
 #include "dispatch.h"
+#include "engram.h"
 #include "hy4_flash_kernels.h"
 #include "model.h"
 #include "mtl_rt.h"
 #include "own_quant.h"
+#include "strata/hy4flash_gguf/engram.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -675,7 +677,7 @@ void write_trunk_gguf(const std::string& path) {
     w.u32(0x46554747u);
     w.u32(3);
     w.u64(specs.size());
-    w.u64(31);   // KV count
+    w.u64(33);   // KV count
     w.kv_str("general.architecture", "hy_v4_flash");
     w.kv_u32("hy_v4_flash.block_count", n_blk);
     w.kv_u32("hy_v4_flash.embedding_length", 256);
@@ -707,6 +709,10 @@ void write_trunk_gguf(const std::string& path) {
     w.kv_u64_arr("hy_v4_flash.ple.head_offsets", {0, 4});
     w.kv_u64_arr("hy_v4_flash.ple.head_vocab_sizes", {4, 4});
     w.kv_u64_arr("hy_v4_flash.ple.layer_multipliers", {3, 5});
+    w.kv_u32("hy_v4_flash.engram.pad_token_id", 2);
+    std::vector<int32_t> tmap(32);
+    for (int i = 0; i < 32; ++i) tmap[(size_t) i] = (i * 7 + 3) % 32;
+    w.kv_i32_arr("hy_v4_flash.engram.token_map", tmap);
 
     uint64_t off = 0;
     for (const auto& t : specs) {
@@ -766,6 +772,16 @@ void test_single_trunk_and_engram_discovery() {
         }
         const gguf::Tensor* outw = m.find("output.weight");
         check(outw != nullptr && outw->type == hy4q::IQ3_S, "output.weight IQ3_S");
+        // Verify pure-GGUF EngramSupply::open() works with EMPTY pack_dir (reads hy_v4_flash.engram.token_map directly!)
+        std::vector<int32_t> tmap_loaded;
+        std::string tm_err;
+        check(strata::hy4_flash::engram_token_map_load_or_gguf("", m.shard1_path, tmap_loaded, tm_err) &&
+                  tmap_loaded.size() == 32 && tmap_loaded[0] == 3 && tmap_loaded[1] == 10,
+              "engram_token_map_load_or_gguf without --pack");
+        strata::hy4_flash::EngramSupply esup;
+        const std::string eopen_err = esup.open(m, "");
+        check(eopen_err.empty() && esup.ready() && esup.n_tables() == 1 && esup.row_bytes() == 192u,
+              "EngramSupply::open without --pack (pure GGUF + sibling ngram.gguf)");
         std::printf("loader sibling ngram.gguf: type=%s row=%u B, ord0=%s/%s/%s, ord1=%s/%s/%s\n",
                     hy4q::type_name((int) m.engram_type), m.engram_row_bytes,
                     hy4q::type_name(m.experts[0].type[0]), hy4q::type_name(m.experts[0].type[1]),
