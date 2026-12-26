@@ -13,6 +13,14 @@ import check_isa_guard as G  # noqa: E402
 
 
 class WideInstruction(unittest.TestCase):
+    def test_strip_insn_prefix_catches_vex_vpdpbusd(self):
+        mn, ops = G.strip_insn_prefix("{vex} vpdpbusd %ymm10,%ymm1,%ymm2")
+        self.assertEqual(mn, "vpdpbusd")
+        self.assertTrue(G.is_wide(0xC4, mn, ops))
+        mn2, ops2 = G.strip_insn_prefix("data16 {evex} vpdpwssd %zmm0,%zmm1,%zmm2")
+        self.assertEqual(mn2, "vpdpwssd")
+        self.assertTrue(G.is_wide(0x62, mn2, ops2))
+
     def test_evex_prefix_is_wide(self):
         self.assertTrue(G.is_wide(0x62, "vmovups", "zmm0, zmmword ptr [rcx]"))
         self.assertTrue(G.is_wide(0x62, "vpmullq", "xmm0, xmm0, xmm6"))      # EVEX with xmm0-15 operands only
@@ -28,6 +36,16 @@ class WideInstruction(unittest.TestCase):
 
 
 class Policy(unittest.TestCase):
+    def test_ncx_rows_stay_in_their_dispatched_objects(self):
+        for name, obj in (("rows_dot_avx512", "ncx_cpu_expert_avx512.cpp.o"),
+                          ("rows_dot_m_avx512", "ncx_cpu_expert_avx512.cpp.o"),
+                          ("post128_avx512", "ncx_cpu_expert_avx512.cpp.o"),
+                          ("rows_dot_q_avx512vnni", "ncx_cpu_expert_avx512vnni.cpp.o")):
+            symbol = "ncx::cpux::" + name + "(int)"
+            self.assertIsNone(G.judge(symbol, obj, "", False, False, True))
+            self.assertIsNotNone(G.judge(symbol, "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
+            self.assertIsNotNone(G.judge(symbol, obj, "", False, True, True))
+
     def test_kernel_in_an_anonymous_namespace_of_a_wide_file_is_fine(self):
         self.assertIsNone(G.judge("??$gu_rows@$0BA@$00@?A0xa1d599f5@cpu@kernels@strata@@YAXXZ",
                                   "strata_kernels_cpu:iq_avx512.cpp.obj", "", False, False, False))
