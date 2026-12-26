@@ -20,6 +20,10 @@
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/cpu/expert_layout.hpp"
+#include "strata/hy4flash_gguf/cpu_experts.hpp"
+#include "strata/hy4flash_gguf/model_file.hpp"
+#include "strata/hy4flash_gguf/quant_advisor.hpp"
+#include "strata/hy4flash_gguf/remote_peer.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
@@ -41,6 +45,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -474,26 +479,36 @@ int dfly_check(int argc, char** argv, const char* draft_path, const char* path, 
 
 namespace {
 
-/// Use the same DFly request loop for CLI generation and serving.
+/// Use the same DFly/Suffix request loop for CLI generation and serving.
 int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const std::vector<int32_t>& tokens,
                  const ForwardOptions& fo, DenseResidency& dense, KvCache& cache, const SamplerConfig& sc,
                  const std::vector<int32_t>& stop_ids, int max_new, const std::string& draft_model, int draft_max,
-                 DflyWindow window) {
-    std::printf("  draft          dfly, k <= %d, window %s, %s\n", draft_max, dfly_window_name(window),
-                draft_model.c_str());
+                 DflyWindow window, bool enable_suffix = false, const std::vector<int32_t>* prediction = nullptr) {
+    if (draft_model.empty()) {
+        std::printf("  draft          suffix (zero-VRAM copy drafter, k <= %d%s)\n",
+                    draft_max, (prediction && !prediction->empty()) ? ", prediction seeded" : "");
+    } else {
+        std::printf("  draft          dfly%s, k <= %d, window %s, %s\n",
+                    enable_suffix ? "+suffix" : "", draft_max, dfly_window_name(window),
+                    draft_model.c_str());
+    }
     std::fflush(stdout);
     std::string err;
     DflyRuntime rt;
-    if (!dfly_runtime_init(rt, g, err)) { std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str()); return 2; }
+    if (!draft_model.empty()) {
+        if (!dfly_runtime_init(rt, g, err)) { std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str()); return 2; }
+    }
     const char* dir = std::getenv("HY4_FLASH_LOGITS_DIR");
     const int64_t vocab = g.vocab_size;
     int step = 0;
     bool write_failed = false;
     DflyRequest req;
     req.prompt = &tokens;
+    req.prediction = prediction;
     req.max_new = max_new;
     req.k_max = draft_max;
     req.window = window;
+    req.enable_suffix = enable_suffix;
     req.stop_tokens = &stop_ids;
     req.sampler = sc;
     req.draft_path = draft_model;
@@ -517,6 +532,10 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
                 dfly_finish_name(fin), st.rounds, st.offered, st.accepted,
                 st.rounds > 0 ? std::to_string((double) st.round_outputs / (double) st.rounds).c_str() : "undefined",
                 st.ar_steps, st.fallbacks);
+    if (st.suffix_proposed > 0)
+        std::printf("                 suffix proposed %ld, accepted %ld (%.1f%%)\n",
+                    st.suffix_proposed, st.suffix_accepted,
+                    100.0 * double(st.suffix_accepted) / double(st.suffix_proposed));
     if (window != DflyWindow::fixed)
         std::printf("                 drafted %ld, verify cut in %ld rounds, none verified in %ld\n", st.drafted,
                     st.gated, st.kv0_chosen);
@@ -541,6 +560,78 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
     if (write_failed) return 2;
     std::fprintf(stderr, "\nhy4_flash: %s\n", err.empty() ? dfly_finish_name(fin) : err.c_str());
     return fin == DflyFinish::restart_worker ? 3 : 2;
+}
+
+/// Plan 3 X2/X3 standalone out-of-process peer expert worker (`--peer-worker ipc://... | tcp://...`).
+int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std::string& spec) {
+    try {
+        ModelFile mf(model_gguf);
+        const int n_blocks = (int)g.layers.size() - g.n_mtp_blocks;
+        const int n_expert = g.n_experts;
+        const char* roles[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+        struct LayerInfo {
+            bool valid = false;
+            cpu::NativeFmt fmt{};
+            uint64_t base[3] = {};
+            std::size_t stride[3] = {};
+        };
+        std::vector<LayerInfo> layers((std::size_t)n_blocks);
+        for (int il = 0; il < n_blocks; ++il) {
+            if (g.layers[(std::size_t)il].expert_ordinal < 0) continue;
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            const TensorInfo* ti[3] = {mf.info(pfx + roles[0]), mf.info(pfx + roles[1]), mf.info(pfx + roles[2])};
+            if (!ti[0] || !ti[1] || !ti[2]) continue;
+            auto& li = layers[(std::size_t)il];
+            std::string why;
+            if (!CpuExperts::make_format(ti[0]->type, ti[1]->type, ti[2]->type,
+                                         ti[0]->shape[0], ti[0]->shape[1], g.swiglu_clamp, li.fmt, why, true))
+                continue;
+            for (int r = 0; r < 3; ++r) {
+                li.base[r] = mf.data_start() + ti[r]->offset;
+                li.stride[r] = (std::size_t)(tensor_payload_bytes(*ti[r]) / (uint64_t)n_expert);
+            }
+            li.valid = true;
+        }
+        const int hw = std::max(4, (int)std::thread::hardware_concurrency() / 2);
+        CpuExperts cpu(hw);
+        RemotePeerServer srv;
+        std::atomic<bool> stop{false};
+        std::string serr;
+        std::fprintf(stderr, "HY4_FLASH_PEER_WORKER listening on %s (threads=%d, blocks=%d)\n",
+                     spec.c_str(), hw, n_blocks);
+        const bool ok = srv.listen_and_serve(
+            spec,
+            [&](int block, const int32_t* ids, int count, int dim, const float* input, float* outputs) -> bool {
+                if (block < 0 || block >= n_blocks || !layers[(std::size_t)block].valid || count <= 0 || count > 16)
+                    return false;
+                const auto& li = layers[(std::size_t)block];
+                if (dim != (int)li.fmt.n_embd) return false;
+                const uint8_t* gates[16] = {};
+                const uint8_t* ups[16] = {};
+                const uint8_t* downs[16] = {};
+                int ranks[16] = {};
+                for (int i = 0; i < count; ++i) {
+                    const int id = ids[i];
+                    if (id < 0 || id >= n_expert) return false;
+                    ranks[i] = i;
+                    gates[i] = static_cast<const uint8_t*>(mf.at(li.base[0] + (uint64_t)id * li.stride[0], li.stride[0]));
+                    ups[i]   = static_cast<const uint8_t*>(mf.at(li.base[1] + (uint64_t)id * li.stride[1], li.stride[1]));
+                    downs[i] = static_cast<const uint8_t*>(mf.at(li.base[2] + (uint64_t)id * li.stride[2], li.stride[2]));
+                    if (!gates[i] || !ups[i] || !downs[i]) return false;
+                }
+                std::string cerr;
+                return cpu.compute(li.fmt, gates, ups, downs, ranks, count, input, outputs, cerr);
+            },
+            &stop, serr);
+        if (!ok) {
+            std::fprintf(stderr, "HY4_FLASH_PEER_WORKER error: %s\n", serr.c_str());
+            return 2;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "HY4_FLASH_PEER_WORKER fatal: %s\n", e.what());
+        return 2;
+    }
 }
 
 }  // namespace
@@ -715,6 +806,9 @@ int run_impl(int argc, char** argv) {
             }
         }
     }
+    if (const char* rp = flag_value(argc, argv, "--remote-peer")) {
+        fo.remote_peer_spec = rp;
+    }
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {
         std::fprintf(stderr, "hy4_flash: remove --expert-host / STRATA_HY4_FLASH_EXPERT_HOST_GIB; "
@@ -769,6 +863,29 @@ int run_impl(int argc, char** argv) {
     if (!guard.empty()) {
         std::fprintf(stderr, "\nhy4_flash: %s: %s\n", path, guard.c_str());
         return 2;
+    }
+    // Plan 3 V4 + W3: startup RAM x VRAM quant advisory and desktop VRAM hint.
+    {
+        HostMemory hm{};
+        const double ram_gib = host_available_memory(hm) ? double(hm.available) / double(1ull << 30) : 0.0;
+        std::size_t vf = 0, vt = 0;
+        double vt_gib = 0.0, vf_gib = 0.0;
+        if (own::mem_info(&vf, &vt) == cudaSuccess) {
+            vt_gib = double(vt) / double(1ull << 30);
+            vf_gib = double(vf) / double(1ull << 30);
+        }
+        const QuantRecommendation rec = recommend_hy41_quant(ram_gib, vt_gib, true);
+        if (has_flag(argc, argv, "--recommend-quant")) {
+            std::printf("  recommend      %s (mode=%s, tier=%s, ~%.1f GiB experts, ref KL=%.4f, top1=%.1f%%)\n"
+                        "                 %s\n",
+                        rec.quant_name, rec.mode, quality_tier_name(rec.tier), rec.expert_gib,
+                        rec.ref_kl, rec.ref_top1_pct, rec.note);
+            return 0;
+        }
+        log_startup_quant_advisory(ram_gib, vt_gib, vf_gib, 0.0);
+    }
+    if (const char* pw = flag_value(argc, argv, "--peer-worker")) {
+        return run_peer_worker(path, g, pw);
     }
 
     // --pack DIR is optional: when omitted, the engine runs directly from the GGUF shards
@@ -991,7 +1108,8 @@ int run_impl(int argc, char** argv) {
     // Reserve VRAM for companion DFly2.1 drafter weights + capture buffers before prepare_experts()
     // sizes the expert tier, preventing tight 11-12 GB cards from starving layer-major staging or
     // OOMing at 128K when DFly loads afterwards. Cleared once DFly is loaded in --serve mode.
-    if (const char* dk = flag_value(argc, argv, "--draft"); dk != nullptr && std::strcmp(dk, "dfly") == 0) {
+    if (const char* dk = flag_value(argc, argv, "--draft");
+        dk != nullptr && (std::strcmp(dk, "dfly") == 0 || std::strcmp(dk, "dfly+suffix") == 0)) {
         const char* dm = flag_value(argc, argv, "--draft-model");
         const char* dmax = flag_value(argc, argv, "--draft-max");
         if (!dmax) dmax = flag_value(argc, argv, "--draft-tokens");
@@ -1837,39 +1955,55 @@ int run_impl(int argc, char** argv) {
         return 0;
     }
 
-    // The CLI and server use the same DFly generation loop.
+    // The CLI and server use the same DFly / Zero-VRAM Suffix generation loop (Plan 2 E2-E4).
     const char* draft_kind = flag_value(argc, argv, "--draft");
     std::string draft_model;
     int draft_max = 3;
     bool draft_max_explicit = false;
+    bool draft_has_dfly = false;
+    bool draft_enable_suffix = false;
     DflyWindow draft_window = DflyWindow::fixed;
     if (draft_kind != nullptr) {
-        if (std::string(draft_kind) != "dfly") {
-            std::fprintf(stderr, "\nhy4_flash: --draft %s: only dfly is supported\n", draft_kind);
+        const std::string dk(draft_kind);
+        if (dk == "dfly") {
+            draft_has_dfly = true;
+            const char* sfx_env = std::getenv("STRATA_HY4_FLASH_SUFFIX_DRAFT");
+            draft_enable_suffix = (sfx_env != nullptr && std::atoi(sfx_env) != 0);
+        } else if (dk == "suffix") {
+            draft_has_dfly = false;
+            draft_enable_suffix = true;
+            draft_max = 16; // Plan 2 E3: up to 16-32 copy verify tokens
+        } else if (dk == "dfly+suffix") {
+            draft_has_dfly = true;
+            draft_enable_suffix = true;
+        } else {
+            std::fprintf(stderr, "\nhy4_flash: --draft %s: supported values are dfly, suffix, or dfly+suffix\n", draft_kind);
             return 2;
         }
         if (has_flag(argc, argv, "--mtp")) {
-            std::fprintf(stderr, "\nhy4_flash: --draft dfly and --mtp are two drafters; choose one\n");
+            std::fprintf(stderr, "\nhy4_flash: --draft %s and --mtp are two drafters; choose one\n", draft_kind);
             return 2;
         }
-        const char* dm = flag_value(argc, argv, "--draft-model");
-        if (dm == nullptr) {
-            std::fprintf(stderr, "\nhy4_flash: --draft dfly needs --draft-model PATH (the Q8_0 drafter)\n");
-            return 2;
+        if (draft_has_dfly) {
+            const char* dm = flag_value(argc, argv, "--draft-model");
+            if (dm == nullptr) {
+                std::fprintf(stderr, "\nhy4_flash: --draft %s needs --draft-model PATH (the Q8_0 drafter)\n", draft_kind);
+                return 2;
+            }
+            if (kv_format(cache) == kKvF32) {
+                std::fprintf(stderr, "hy4_flash: --draft %s requires F16 or Q8_0 KV\n", draft_kind);
+                return 2;
+            }
+            draft_model = dm;
         }
-        if (kv_format(cache) == kKvF32) {
-            std::fprintf(stderr, "hy4_flash: --draft dfly requires F16 or Q8_0 KV\n");
-            return 2;
-        }
-        draft_model = dm;
         const char* dm_val = flag_value(argc, argv, "--draft-max");
         if (!dm_val) dm_val = flag_value(argc, argv, "--draft-tokens");
         if (const char* v = dm_val) {
             char* end = nullptr;
             const long k = std::strtol(v, &end, 10);
-            if (end == v || *end != '\0' || k < 0 || k > DflyDrafter::kMaxK) {
-                std::fprintf(stderr, "\nhy4_flash: --draft-max %s: must be an integer in 0..%d\n", v,
-                             DflyDrafter::kMaxK);
+            const int lim = draft_has_dfly ? DflyDrafter::kMaxK : 32;
+            if (end == v || *end != '\0' || k < 0 || k > lim) {
+                std::fprintf(stderr, "\nhy4_flash: --draft-max %s: must be an integer in 0..%d\n", v, lim);
                 return 2;
             }
             draft_max = (int) k;
@@ -1886,8 +2020,29 @@ int run_impl(int argc, char** argv) {
         }
     } else if (flag_value(argc, argv, "--draft-model") != nullptr || flag_value(argc, argv, "--draft-max") != nullptr ||
                has_flag(argc, argv, "--draft-window")) {
-        std::fprintf(stderr, "\nhy4_flash: --draft-model / --draft-max / --draft-window need --draft dfly\n");
+        std::fprintf(stderr, "\nhy4_flash: --draft-model / --draft-max / --draft-window need --draft dfly|suffix|dfly+suffix\n");
         return 2;
+    }
+    // Plan 2 E4: optional OpenAI `prediction` token sequence for suffix seeding.
+    std::vector<int32_t> prediction_tokens;
+    if (const char* pred_arg = flag_value(argc, argv, "--prediction")) {
+        for (const char* p = pred_arg; *p != '\0';) {
+            char* end = nullptr;
+            const long v = std::strtol(p, &end, 10);
+            if (end == p) break;
+            prediction_tokens.push_back((int32_t) v);
+            p = *end == ',' ? end + 1 : end;
+        }
+    } else if (const char* pf = flag_value(argc, argv, "--prediction-file")) {
+        std::ifstream ifs(pf);
+        std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        for (const char* p = txt.c_str(); *p != '\0';) {
+            char* end = nullptr;
+            const long v = std::strtol(p, &end, 10);
+            if (end == p) break;
+            prediction_tokens.push_back((int32_t) v);
+            p = (*end == ',' || *end == ' ' || *end == '\n' || *end == '\r') ? end + 1 : end;
+        }
     }
     VisionMode vision_mode = VisionMode::Auto;
     if (const char* vm = flag_value(argc, argv, "--vision-mode")) {
@@ -1953,31 +2108,41 @@ int run_impl(int argc, char** argv) {
             catch (const std::exception& e) { std::fprintf(stderr,"hy4-flash MTP: %s\n",e.what()); return 2; }
             ss.mtp = mtp.get(); ss.draft_tokens = draft;
         }
+        if (const char* sdir = flag_value(argc, argv, "--session-cache-dir")) {
+            ss.session_cache_dir = sdir;
+        } else if (const char* sdir_env = std::getenv("STRATA_HY4_FLASH_SESSION_DIR")) {
+            ss.session_cache_dir = sdir_env;
+        }
+        ss.enable_suffix = draft_enable_suffix;
         // The drafter is read and checked here, before READY, so a wrong file fails the start and not the
         // first request; it is bound to the target after the first pass with logits (dfly_generate).
         DflyRuntime dfly_rt;
         if (draft_kind != nullptr && draft_max > 0) {
-            std::string derr;
-            if (!dfly_runtime_init(dfly_rt, g, derr) || !dfly_rt.drafter.load(draft_model, g, derr)) {
-                std::fprintf(stderr, "\nhy4_flash: --draft dfly: %s\n", derr.c_str());
-                return 2;
+            if (draft_has_dfly) {
+                std::string derr;
+                if (!dfly_runtime_init(dfly_rt, g, derr) || !dfly_rt.drafter.load(draft_model, g, derr)) {
+                    std::fprintf(stderr, "\nhy4_flash: --draft %s: %s\n", draft_kind, derr.c_str());
+                    return 2;
+                }
+                fo.draft_vram_reserve = 0;
+                if (!draft_max_explicit && dfly_rt.drafter.schema_version() >= 2) {
+                    draft_max = DflyDrafter::kMaxK;
+                }
+                std::printf("  draft          dfly v2.%d%s, k <= %d, window %s, %s; every request, sample-and-match\n",
+                            dfly_rt.drafter.schema_version() >= 2 ? 1 : 0,
+                            draft_enable_suffix ? "+suffix" : "",
+                            draft_max, dfly_window_name(draft_window), draft_model.c_str());
+            } else {
+                std::printf("  draft          suffix (zero-VRAM copy drafter, k <= %d); every request, sample-and-match\n",
+                            draft_max);
             }
-            // Drafter weights and capture buffers are now live in VRAM; clear the pre-load reserve
-            // so a lazy open_expert_tier (full-host mode) does not double-count them.
-            fo.draft_vram_reserve = 0;
-            if (!draft_max_explicit && dfly_rt.drafter.schema_version() >= 2) {
-                draft_max = DflyDrafter::kMaxK;
-            }
-            std::printf("  draft          dfly v2.%d, k <= %d, window %s, %s; every request, sample-and-match\n",
-                        dfly_rt.drafter.schema_version() >= 2 ? 1 : 0, draft_max, dfly_window_name(draft_window),
-                        draft_model.c_str());
             std::fflush(stdout);
             ss.dfly = &dfly_rt;
-            ss.dfly_model = &draft_model;
+            ss.dfly_model = draft_has_dfly ? &draft_model : nullptr;
             ss.dfly_k_max = draft_max;
             ss.dfly_window = draft_window;
         } else if (draft_kind != nullptr) {
-            std::printf("  draft          dfly OFF: --draft-max 0; plain decoding\n");
+            std::printf("  draft          %s OFF: --draft-max 0; plain decoding\n", draft_kind);
         }
         return serve_loop(ss);
     }
@@ -1986,8 +2151,7 @@ int run_impl(int argc, char** argv) {
                     (unsigned long long) sampler.seed());
     if (draft_kind != nullptr) {
         if (draft_max > 0) {
-            // Auto-promote default draft_max to 7 for DFly2.1 (schema_version >= 2) in CLI mode too.
-            if (!draft_max_explicit) {
+            if (draft_has_dfly && !draft_max_explicit) {
                 try {
                     const GgufFile df(draft_model);
                     if (const MetaValue* sv = df.get("dfly.schema_version"); sv && sv->u >= 2) {
@@ -1995,14 +2159,13 @@ int run_impl(int argc, char** argv) {
                     }
                 } catch (...) {}
             }
-            // The seed the plain path resolved (a random one when none was given), so the Dfly loop's sampler
-            // draws the same numbers the plain loop below would.
             SamplerConfig dsc = sc;
             dsc.seed = sampler.seed();
             return run_dfly_cli(path, g, pack, tokens, fo, dense, cache, dsc, stop_ids, max_new, draft_model,
-                                draft_max, draft_window);
+                                draft_max, draft_window, draft_enable_suffix,
+                                prediction_tokens.empty() ? nullptr : &prediction_tokens);
         }
-        std::printf("  draft          dfly OFF for this run: --draft-max 0; plain decoding\n");
+        std::printf("  draft          %s OFF for this run: --draft-max 0; plain decoding\n", draft_kind);
     }
 
     std::vector<int32_t> history = tokens;   // the Engram hash needs the whole sequence, not one step of it

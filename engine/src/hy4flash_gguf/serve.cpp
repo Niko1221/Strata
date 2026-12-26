@@ -88,7 +88,7 @@ double ms_since(const std::chrono::steady_clock::time_point& t) {
 /// `GEN <max_new> [key=value ...] <id,id,...>`. The ids are the LAST field, so the keys are everything
 /// between that and max_new - which is the main engine's grammar, not a convenience of this one.
 bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& keep_turn, bool& reuse_prompt, bool& ignore_eos,
-               std::vector<std::int32_t>& ids,
+               std::vector<std::int32_t>& ids, std::vector<std::int32_t>& prediction_ids,
                std::string& err) {
     std::vector<std::string> f;
     for (std::size_t i = 0; i < line.size();) {
@@ -100,6 +100,7 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
     if (f.size() < 3) { err = "GEN needs a token count and ids"; return false; }
     max_new = std::atoi(f[1].c_str());
     if (max_new < 1) { err = "GEN max_new must be at least 1"; return false; }
+    prediction_ids.clear();
     for (std::size_t i = 2; i + 1 < f.size(); ++i) {
         const std::size_t eq = f[i].find('=');
         if (eq == std::string::npos) continue;   // an unknown positional field: ignored, as the main engine does
@@ -111,6 +112,16 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
         else if (k == "ignore_eos") ignore_eos = v == "1";
         else if (k == "ckpt") keep_turn = std::atoi(v.c_str()) != 0;
         else if (k == "seed") sc.seed = std::strtoull(v.c_str(), nullptr, 10);
+        else if (k == "prediction") {
+            // Plan 2 E4: OpenAI `prediction` field tokenized into comma-separated IDs for zero-VRAM suffix drafting.
+            for (std::size_t p = 0; p < v.size();) {
+                const std::size_t c = v.find(',', p);
+                const std::string t = v.substr(p, c == std::string::npos ? std::string::npos : c - p);
+                if (!t.empty()) prediction_ids.push_back((std::int32_t) std::strtol(t.c_str(), nullptr, 10));
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+        }
         // every other key is the main engine's and not this one's: ignored rather than refused, so a
         // server that sends one does not lose the request.
     }
@@ -178,10 +189,26 @@ int serve_loop(const ServeState& s) {
         }
         std::fprintf(stderr,"HY4_FLASH_MTP enabled draft_tokens=%d verification=sample_and_match\n",s.draft_tokens);
     }
-    ConversationCache conversations(s.conversation_cache_mib, s.conversation_cache_slots);
+    std::string disk_dir = s.session_cache_dir;
+    if (disk_dir.empty()) {
+        if (const char* sd = std::getenv("STRATA_HY4_FLASH_SESSION_DIR")) disk_dir = sd;
+    }
+    ConversationCache conversations(s.conversation_cache_mib, s.conversation_cache_slots, disk_dir);
     if (s.conversation_cache_mib > 0 && s.conversation_cache_slots > 0)
         std::printf("INFO conversation_cache_mib=%d conversation_cache_slots=%d\n",
                     s.conversation_cache_mib, s.conversation_cache_slots);
+    if (conversations.disk_enabled())
+        std::printf("INFO session_disk_parking=%s\n", disk_dir.c_str());
+    // Standalone zero-VRAM suffix runtime when no DFly/MTP drafter is configured (Plan 2 E2-E4).
+    const bool suffix_env = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_SUFFIX_DRAFT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    const bool suffix_enabled = s.enable_suffix || suffix_env;
+    std::unique_ptr<DflyRuntime> suffix_only_rt;
+    if (s.dfly == nullptr && s.mtp == nullptr && suffix_enabled) {
+        suffix_only_rt = std::make_unique<DflyRuntime>();
+    }
     std::printf("INFO hy4_flash_raw_completion=1\n");
     std::printf("READY %d stop\n", s.max_context);
     std::fflush(stdout);
@@ -211,10 +238,11 @@ int serve_loop(const ServeState& s) {
         int max_new = 1;
         SamplerConfig sc = s.sampler;
         std::vector<std::int32_t> ids;
+        std::vector<std::int32_t> prediction_ids;
         std::string err;
         bool keep_turn = true;
         bool reuse_prompt = true, ignore_eos = false;
-        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, ids, err)) {
+        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, ids, prediction_ids, err)) {
             std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
             continue;
@@ -356,17 +384,20 @@ int serve_loop(const ServeState& s) {
         long dfly_drafted = 0, dfly_gated = 0;
         double dfly_propose_ms = 0, dfly_verify_ms = 0;
         std::string dfly_k_hist;
-        if (s.dfly != nullptr && !picture) {
-            // Run the shared DFly loop for requests with an external drafter.
-            s.dfly->trusted = true;
+        DflyRuntime* active_dfly = s.dfly ? s.dfly : ((suffix_enabled || !prediction_ids.empty()) && s.mtp == nullptr ? (suffix_only_rt ? suffix_only_rt.get() : (suffix_only_rt = std::make_unique<DflyRuntime>()).get()) : nullptr);
+        if (active_dfly != nullptr && !picture) {
+            // Run the shared DFly / zero-VRAM Suffix loop.
+            active_dfly->trusted = true;
             DflyRequest req;
             req.prompt = &ids;
             req.max_new = max_new;
-            req.k_max = s.dfly_k_max;
+            req.k_max = s.dfly ? s.dfly_k_max : DflyDrafter::kMaxK;
             req.window = s.dfly_window;
-            req.stop_tokens = &s.stop_tokens;
+            req.stop_tokens = &stop_tokens;
             req.sampler = sc;
-            req.draft_path = *s.dfly_model;
+            if (s.dfly && s.dfly_model) req.draft_path = *s.dfly_model;
+            req.enable_suffix = suffix_enabled || !prediction_ids.empty() || !s.dfly;
+            if (!prediction_ids.empty()) req.prediction = &prediction_ids;
             req.tail_last_row_only = true;   // run_target's prompt rule: the last row's logits only
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
             req.device_logits = gpu_sampler != nullptr;
@@ -397,11 +428,11 @@ int serve_loop(const ServeState& s) {
             std::string derr;
             DflyFinish fin = DflyFinish::error;
             try {
-                fin = dfly_generate(*s.gguf, *s.g, *s.pack, *s.fo, *s.fo->dense, *s.cache, *s.dfly, req, out, st, derr);
+                fin = dfly_generate(*s.gguf, *s.g, *s.pack, *s.fo, *s.fo->dense, *s.cache, *active_dfly, req, out, st, derr);
             } catch (const std::exception& e) {
                 // Thrown from inside a pass or a pick: the device may be ahead of the host, so reset the target
                 // as the loop's own failures do.
-                s.dfly->trusted = false;
+                active_dfly->trusted = false;
                 std::string e2;
                 const bool clean = dfly_abort_reset(*s.fo->dense, *s.cache, e2) == DflyResetResult::clean;
                 derr = std::string("dfly: ") + e.what() + (clean ? " (the target was reset)" : "; the reset failed too (" + e2 + ")");
@@ -617,6 +648,13 @@ int serve_loop(const ServeState& s) {
         } else if (keep_turn) {
             history.resize(std::min(history.size(), size_t(s.cache->len)));
             cached = std::move(history);
+            if (conversations.disk_enabled() && !cached.empty()) {
+                try {
+                    (void) conversations.park_live_to_disk(s, hidden.p, cached);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "hy4-flash session disk park skipped: %s\n", e.what());
+                }
+            }
         } else {
             cached.clear();
         }

@@ -1,6 +1,10 @@
 // Standalone unit test for Hy4.1-flash support in Strata (own_rows + Engram FP8/IQ4_NL + 15-format pgemm/dense_gemm).
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
+#include "strata/hy4flash_gguf/session_disk.hpp"
+#include "strata/hy4flash_gguf/quant_advisor.hpp"
+#include "strata/hy4flash_gguf/remote_peer.hpp"
+#include "strata/hy4flash_gguf/ssd_store.hpp"
 #if defined(STRATA_HY41_TEST_PGEMM)
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "pgemm/dense_gemm.hpp"
@@ -9,13 +13,132 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 #include <vector>
 
-int main() {
+namespace {
+
+int run_ssd_bench(const char* path, int total_mb) {
+    using namespace strata::hy4_flash;
+    DirectIoFile f;
+    if (!f.open(path, true)) {
+        std::fprintf(stderr, "SSD_BENCH: cannot open %s\n", path);
+        return 2;
+    }
+    const uint64_t fsz = f.file_size();
+    const std::size_t chunk = 1400u * 1024u; // ~1.4 MB (1 expert plane)
+    const uint64_t max_chunks = fsz > (64ull << 20) ? ((fsz - (64ull << 20)) / chunk) : (fsz / chunk);
+    if (max_chunks < 64) {
+        std::fprintf(stderr, "SSD_BENCH: file too small (%llu bytes)\n", (unsigned long long)fsz);
+        return 2;
+    }
+    const int n_reads = std::max(64, std::min<int>((int)max_chunks, (total_mb * 1024) / 1400));
+    std::vector<uint64_t> offs((std::size_t)n_reads);
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    for (int i = 0; i < n_reads; ++i) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        // Include unaligned offsets (+513 bytes) to match real GGUF tensor layout.
+        offs[(std::size_t)i] = (rng % max_chunks) * chunk + 513ull;
+    }
+    const double total_gb = double(n_reads) * double(chunk) / 1e9;
+    std::printf("SSD_BENCH file=%s direct_ok=%d reads=%d chunk_kb=%.0f total_gb=%.3f\n",
+                path, (int)f.direct_ok(), n_reads, chunk / 1024.0, total_gb);
+    std::fflush(stdout);
+
+    // 1. DirectIoQueue (O_DIRECT / FILE_FLAG_NO_BUFFERING, QD=16 and QD=32)
+    for (int qd : {16, 32}) {
+        for (bool use_uring : {false, true}) {
+            DirectIoQueue q(qd, use_uring);
+            const std::size_t slab_stride = (std::size_t)ssd_align_up(chunk + 2 * kSsdPlaneSlack);
+            void* arena = ssd_alloc_aligned((std::size_t)qd * slab_stride);
+            if (!arena) continue;
+            std::atomic<int> left{0};
+            std::atomic<bool> bad{false};
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int base = 0; base < n_reads; base += qd) {
+                const int cnt = std::min(qd, n_reads - base);
+                left.store(cnt, std::memory_order_release);
+                std::vector<DirectIoQueue::Job> jobs((std::size_t)cnt);
+                for (int k = 0; k < cnt; ++k) {
+                    uint8_t* slot = static_cast<uint8_t*>(arena) + (std::size_t)k * slab_stride;
+                    jobs[(std::size_t)k].file = &f;
+                    jobs[(std::size_t)k].off = offs[(std::size_t)(base + k)];
+                    jobs[(std::size_t)k].len = chunk;
+                    jobs[(std::size_t)k].dst = slot;
+                    jobs[(std::size_t)k].keep = nullptr;
+                    jobs[(std::size_t)k].exact = false;
+                    jobs[(std::size_t)k].left = &left;
+                    jobs[(std::size_t)k].bad = &bad;
+                }
+                q.push(jobs.data(), cnt, false);
+                while (left.load(std::memory_order_acquire) > 0) q.wait_any(1000);
+            }
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("SSD_BENCH mode=%-22s qd=%2d time_s=%.3f throughput=%.2f GB/s bad=%d direct_mb=%.1f\n",
+                        q.backend_name(), qd, sec, total_gb / sec, (int)bad.load(),
+                        double(q.direct_bytes()) / 1048576.0);
+            std::fflush(stdout);
+            ssd_free_aligned(arena, (std::size_t)qd * slab_stride);
+            if (std::strcmp(q.backend_name(), "pread_direct_pool") == 0 && use_uring) break;
+        }
+    }
+
+#ifndef _WIN32
+    // 2. Cold mmap random baseline (evict only the benchmarked ranges so we don't spend 20s walking 60 GiB)
+    {
+        int mfd = ::open(path, O_RDONLY);
+        if (mfd >= 0) {
+            const int m_reads = std::min(n_reads, 512);
+            for (int i = 0; i < m_reads; ++i) {
+                const off_t a0 = static_cast<off_t>(ssd_align_down(offs[(std::size_t)i]));
+                const off_t al = static_cast<off_t>(ssd_direct_span(offs[(std::size_t)i], chunk));
+                (void)::posix_fadvise(mfd, a0, al, POSIX_FADV_DONTNEED);
+            }
+            void* mp = ::mmap(nullptr, (size_t)fsz, PROT_READ, MAP_PRIVATE, mfd, 0);
+            if (mp != MAP_FAILED) {
+                (void)::madvise(mp, (size_t)fsz, MADV_RANDOM);
+                std::vector<uint8_t> sink(chunk);
+                uint64_t checksum = 0;
+                const auto t0 = std::chrono::steady_clock::now();
+                int done = 0;
+                for (; done < m_reads; ++done) {
+                    std::memcpy(sink.data(), static_cast<const uint8_t*>(mp) + offs[(std::size_t)done], chunk);
+                    checksum += sink[0] + sink[chunk - 1];
+                    if (done >= 32 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 8.0) {
+                        ++done;
+                        break;
+                    }
+                }
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const double mgb = double(done) * double(chunk) / 1e9;
+                std::printf("SSD_BENCH mode=mmap_random_cold       qd= 1 reads=%d time_s=%.3f throughput=%.2f GB/s (chk=%llu)\n",
+                            done, sec, mgb / sec, (unsigned long long)checksum);
+                std::fflush(stdout);
+                ::munmap(mp, (size_t)fsz);
+            }
+            ::close(mfd);
+        }
+    }
+#endif
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--bench-ssd") == 0) {
+        const int mb = argc >= 4 ? std::atoi(argv[3]) : 2048;
+        return run_ssd_bench(argv[2], mb);
+    }
     namespace rows = strata::hy4_flash::cpu::own_rows;
     int fails = 0;
     auto check = [&](bool ok, const char* msg) {
@@ -250,8 +373,145 @@ int main() {
     }
 #endif
 
+    // Plan 2 G5 + Plan 3 S10: Disk-backed atomic checked session parking tests.
+    {
+        namespace fs = std::filesystem;
+        using namespace strata::hy4_flash;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path sdir = fs::temp_directory_path() / ("strata_g5_test_" + std::to_string(stamp));
+        SessionDiskStore store(sdir.string(), 64ull << 20, 8);
+        check(store.enabled(), "G5 enabled");
+        const uint64_t mkey = session_hash_string("hy41-flash-iq2_ch");
+        const uint64_t gkey = session_hash_string("geom_42_512_64");
+        const uint32_t kvfmt = 2;
+
+        SessionDiskRecord saved{};
+        saved.kv_format = kvfmt;
+        saved.model_key = mkey;
+        saved.geometry_key = gkey;
+        saved.ring_min_pos = 0;
+        saved.ids = {1, 2, 3, 4, 5, 6, 7, 8};
+        saved.rows = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+        saved.rings = {0xAA, 0xBB, 0xCC};
+        saved.heat.assign(20992, 0);
+        saved.heat[0] = 42;
+        saved.heat[12345] = 999;
+
+        std::string saved_path;
+        check(store.save(saved, &saved_path) && !saved_path.empty(), "G5 atomic save");
+        SessionDiskRecord loaded{};
+        int matched = 0;
+        const std::vector<int32_t> query = {1, 2, 3, 4, 5, 6, 7, 8, 99};
+        check(store.find_best_and_load(mkey, gkey, kvfmt, query, 4, 0, loaded, matched) && matched == 8,
+              "G5 find_best_and_load prefix match");
+        check(loaded.ids == saved.ids && loaded.rows == saved.rows &&
+              loaded.rings == saved.rings && loaded.heat == saved.heat,
+              "G5 round-trip bit-exact incl. 42 KB S10 heat");
+
+        // Model/KV-format mismatch must be rejected cleanly.
+        check(!SessionDiskStore::load_verified(saved_path, mkey, gkey, kvfmt + 1, loaded),
+              "G5 rejects KV format mismatch");
+        check(!SessionDiskStore::load_verified(saved_path, mkey ^ 1ull, gkey, kvfmt, loaded),
+              "G5 rejects model mismatch");
+
+        // Corrupt a payload byte -> checksum must reject cleanly.
+        {
+            std::fstream f(saved_path, std::ios::binary | std::ios::in | std::ios::out);
+            f.seekg(-1, std::ios::end);
+            char b = 0; f.read(&b, 1);
+            b ^= 0x01;
+            f.seekp(-1, std::ios::end);
+            f.write(&b, 1);
+        }
+        check(!SessionDiskStore::load_verified(saved_path, mkey, gkey, kvfmt, loaded),
+              "G5 rejects corrupted payload checksum");
+
+        // Truncated file -> rejected cleanly.
+        fs::resize_file(saved_path, 16);
+        check(!SessionDiskStore::load_verified(saved_path, mkey, gkey, kvfmt, loaded),
+              "G5 rejects truncated file");
+
+        std::error_code ec;
+        fs::remove_all(sdir, ec);
+    }
+
+    // Plan 3 V4 + V5: RAM x VRAM Quant Advisor & Quality Gate checks.
+    {
+        using namespace strata::hy4_flash;
+        const auto r128 = recommend_hy41_quant(128.0, 24.0);
+        check(std::strcmp(r128.quant_name, "Q4_K_M") == 0 && !r128.needs_ssd_store, "V4 128GB -> Q4_K_M full");
+        const auto r96 = recommend_hy41_quant(96.0, 16.0);
+        check(std::strcmp(r96.quant_name, "IQ4_XS") == 0 && r96.tier == QuantQualityTier::Normal, "V4 96GB -> IQ4_XS Normal");
+        const auto r64_32 = recommend_hy41_quant(64.0, 32.0);
+        check(std::strcmp(r64_32.quant_name, "IQ3_S") == 0, "V4 64GB+32GB -> IQ3_S split");
+        const auto r64_16 = recommend_hy41_quant(64.0, 16.0);
+        check(std::strcmp(r64_16.quant_name, "IQ2_M") == 0 && !r64_16.needs_ssd_store, "V4 64GB+16GB -> IQ2_M zero-SSD");
+        const auto r32 = recommend_hy41_quant(32.0, 16.0);
+        check(std::strcmp(r32.quant_name, "IQ2_CH") == 0 && r32.needs_ssd_store, "V4 32GB -> IQ2_CH S2");
+        check(quality_gate_limits(QuantQualityTier::Normal).max_kl <= 0.025, "V5 Normal KL <= 0.025");
+    }
+
+    // Plan 3 X2 (IPC) & X3 (TCP) Remote Peer RPC round-trip & 6 KB / 43 KB RTT probe!
+    {
+        using namespace strata::hy4_flash;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const uint16_t port = static_cast<uint16_t>(39000 + (stamp % 10000));
+        std::vector<std::string> endpoints;
+#ifndef _WIN32
+        endpoints.push_back("ipc:///tmp/strata_x2_test_" + std::to_string(stamp) + ".sock");
+#else
+        endpoints.push_back("ipc://strata_x2_test_" + std::to_string(stamp));
+#endif
+        endpoints.push_back("tcp://127.0.0.1:" + std::to_string(port));
+
+        for (const auto& ep : endpoints) {
+            std::atomic<bool> stop{false}, ready{false};
+            std::string srv_err;
+            std::thread srv_thr([&] {
+                RemotePeerServer srv;
+                (void)srv.listen_and_serve(
+                    ep,
+                    [](int block, const int32_t* ids, int count, int dim, const float* in, float* out) {
+                        for (int i = 0; i < count; ++i) {
+                            const float scale = float(block * 1000 + ids[i]) * 0.001f + 1.0f;
+                            for (int d = 0; d < dim; ++d) out[i * dim + d] = in[d] * scale;
+                        }
+                        return true;
+                    },
+                    &stop, srv_err, &ready);
+            });
+            for (int w = 0; w < 200 && !ready.load(std::memory_order_acquire); ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+            RemotePeerClient cli;
+            std::string cerr;
+            const bool conn_ok = cli.connect(ep, cerr, 2000);
+            check(conn_ok, ("X2/X3 connect " + ep).c_str());
+            if (conn_ok) {
+                double rtt_ms = 999.0;
+                check(cli.probe_rtt_ms(11, rtt_ms), ("X2/X3 RTT probe " + ep).c_str());
+                std::printf("X2_X3_LOOPBACK endpoint=%s median_rtt_ms=%.4f\n", ep.c_str(), rtt_ms);
+                constexpr int dim = 1536, cnt = 4;
+                std::vector<float> in(dim), out(cnt * dim, 0.f);
+                for (int d = 0; d < dim; ++d) in[d] = float(d % 17) * 0.25f - 2.0f;
+                int32_t ids[cnt] = {3, 19, 102, 511};
+                check(cli.compute_experts(7, ids, cnt, dim, in.data(), out.data()), ("X2/X3 compute " + ep).c_str());
+                bool exact = true;
+                for (int i = 0; i < cnt; ++i) {
+                    const float scale = float(7 * 1000 + ids[i]) * 0.001f + 1.0f;
+                    for (int d = 0; d < dim; ++d)
+                        if (out[i * dim + d] != in[d] * scale) exact = false;
+                }
+                check(exact, ("X2/X3 compute bit-exact " + ep).c_str());
+                cli.send_shutdown();
+            }
+            stop.store(true, std::memory_order_release);
+            if (srv_thr.joinable()) srv_thr.join();
+        }
+    }
+
     if (fails == 0) {
-        std::printf("hy41_unit_test: PASS (14 own_rows + IQ4_NL + F8_E4M3 + 15 pgemm/dense_gemm GPU formats + elastic VMM)\n");
+        std::printf("hy41_unit_test: PASS (14 own_rows + IQ4_NL + F8_E4M3 + 15 pgemm/dense_gemm + elastic VMM + G5 + V4/V5 + X2/X3)\n");
         return 0;
     }
     std::printf("hy41_unit_test: FAIL (%d error(s))\n", fails);
