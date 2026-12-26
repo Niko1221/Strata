@@ -132,6 +132,8 @@ struct ForwardOptions {
     int gpu_mode = 0;
     /// Optional layer-split specification (e.g. "auto" or "21,21").
     std::string layer_split_spec;
+    /// Optional out-of-process IPC (X2) or remote-PC TCP (X3) peer worker endpoint (ipc://... or tcp://host:port).
+    std::string remote_peer_spec;
     /// Load-time BF16 -> Q8_0 dense trunk compression (-1 = auto on tight VRAM < 20 GiB or --expert-vram <= 16 GiB, 0 = off, 1 = force on).
     int dense_q8 = -1;
     /// Extra VRAM headroom reserved before open_expert_tier when a companion drafter (e.g. DFly2.1)
@@ -188,10 +190,16 @@ int prefill_chunk_max();
 // Borrow a device weight already owned by the target residency (embedding/head).
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
 struct IndexerCache* forward_indexer(DenseResidency& dense);
+struct IndexerCache* forward_ensure_indexer(DenseResidency& dense, const Geometry& g, int n_blocks, int max_tokens);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const struct RoundVerdict& verdict);
 /// Record expert cache heat only for the `accepted_rows` accepted after speculative window verification.
 void forward_observe_window_heat(DenseResidency& dense, int accepted_rows);
+/// Plan 3 S10 / X1: export/import compact uint16_t expert heat scores (~42 KB) for session parking & warm restart.
+void forward_export_heat(const DenseResidency& dense, std::vector<uint16_t>& out);
+void forward_import_heat(DenseResidency& dense, const std::vector<uint16_t>& in);
+/// Plan 3 S11: true when the Direct-IO SSD expert store is actively backing misses from disk.
+bool forward_ssd_active(const DenseResidency& dense);
 // Experimental bounded GPU loop. False without error means not warmed/supported;
 // it has queued no work and the caller may use the normal serving path.
 bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,

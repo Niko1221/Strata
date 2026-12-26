@@ -31,6 +31,12 @@ struct WindowExperts {
     const float* cpu_parts=nullptr;
     void* scratch=nullptr;
     int tokens=0;
+    // Plan 3 T3: optional second group half (B) for staggered dual-group verify.
+    WindowMailbox* mailbox_b=nullptr;
+    int32_t* index_b=nullptr;
+    float* cpu_input_b=nullptr;
+    const float* cpu_parts_b=nullptr;
+    int stagger_mid=0;   ///< 0 = single group (default), >0 = group A is [0..stagger_mid), group B is [stagger_mid..tokens)
 };
 
 // CPU context for draft experts placed in host RAM.

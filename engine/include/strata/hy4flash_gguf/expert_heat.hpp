@@ -31,6 +31,7 @@ public:
     static constexpr uint32_t fast_weight = 6;
     static constexpr int sample_slots = 32;
     void reset(std::size_t keys) { entries_.assign(keys, {}); tokens_ = 0; }
+    std::size_t size() const noexcept { return entries_.size(); }
     void advance_tokens(uint64_t count) { tokens_ += count; }
     uint16_t score(std::size_t key) {
         Entry& e = entries_[key];
@@ -45,6 +46,23 @@ public:
         refresh(e);
         if (e.slow != std::numeric_limits<uint16_t>::max()) ++e.slow;
         if (e.fast != std::numeric_limits<uint16_t>::max()) ++e.fast;
+    }
+    /// Export decayed heat scores (Plan 3 S10 / Plan 2 G5: 2 bytes/expert, ~42 KB for Hy4.1).
+    void export_scores(std::vector<uint16_t>& out) {
+        out.resize(entries_.size());
+        for (std::size_t i = 0; i < entries_.size(); ++i) out[i] = score(i);
+    }
+    /// Import persisted heat scores as warm slow-timescale priors (clamped to current table size).
+    void import_scores(const std::vector<uint16_t>& in) {
+        const std::size_t n = std::min(entries_.size(), in.size());
+        const uint64_t es = tokens_ / decay_tokens;
+        const uint64_t ef = tokens_ / decay_fast;
+        for (std::size_t i = 0; i < n; ++i) {
+            entries_[i].slow = in[i];
+            entries_[i].fast = 0;
+            entries_[i].epoch_slow = es;
+            entries_[i].epoch_fast = ef;
+        }
     }
     // Return a pool-local victim only if admission beats its frequency. Never
     // touch ownership, CLOCK bits, or the current group's protected readers.
