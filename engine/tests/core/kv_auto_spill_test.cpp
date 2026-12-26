@@ -275,6 +275,43 @@ void test_4tier_host_ram_wddm_ttm_and_uma_guards() {
     }
 }
 
+void test_10908_ram_delta_monotonic_boundary() {
+    // #10908 regression: crossing `full_arena_need = later_host_bytes + os_reserve` by +0.6 GiB
+    // MUST NEVER collapse `compute_host_kv_pin_ceiling()` or flip KV streaming off!
+    kas::HostKvCeilingInput h{};
+    h.host_mem_known = true;
+    h.total_phys_ram = 32ull * GiB;
+    h.later_host_bytes = 16ull * GiB;  // full_arena_need = 16 + 4 = 20 GiB
+    h.is_windows = false;
+
+    uint64_t prev = 0;
+    for (uint64_t mib = 16 * 1024; mib <= 28 * 1024; mib += 128) {
+        h.avail_host_ram = mib * MiB;
+        const uint64_t cur = kas::compute_host_kv_pin_ceiling(h);
+        CHECK(cur >= prev);
+        prev = cur;
+    }
+
+    // Exact +0.6 GiB step across the 20 GiB full_arena_need boundary:
+    h.avail_host_ram = 19ull * GiB + 819ull * MiB;   // 19.8 GiB (just below 20 GiB)
+    const uint64_t below = kas::compute_host_kv_pin_ceiling(h);
+    h.avail_host_ram = 20ull * GiB + 410ull * MiB;   // 20.4 GiB (+0.6 GiB, just above 20 GiB)
+    const uint64_t above = kas::compute_host_kv_pin_ceiling(h);
+    CHECK(below > 4ull * GiB);
+    CHECK(above >= below);
+
+    // End-to-end plan_auto_kv_spill across the same +0.6 GiB boundary: KV streaming must stay ON!
+    auto in_lo = make_q4_case(8, 131072, 0, 19, 32, 16, false, false);
+    in_lo.host_ceiling.avail_host_ram = 19ull * GiB + 819ull * MiB;
+    auto in_hi = in_lo;
+    in_hi.host_ceiling.avail_host_ram = 20ull * GiB + 410ull * MiB;
+    const auto res_lo = kas::plan_auto_kv_spill(in_lo, [&](int64_t w) { return mock_q4lite_total_sessions(131072, w, 0); });
+    const auto res_hi = kas::plan_auto_kv_spill(in_hi, [&](int64_t w) { return mock_q4lite_total_sessions(131072, w, 0); });
+    CHECK(res_lo.auto_enabled && res_hi.auto_enabled);
+    CHECK(res_hi.chosen_kv_resident == res_lo.chosen_kv_resident);
+    CHECK(res_hi.chosen_expert_slots == res_lo.chosen_expert_slots);
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +319,7 @@ int main() {
     test_24gb_32gb_c8_c16_c32_and_512k_1m();
     test_dflash2_stream_opt_floor();
     test_4tier_host_ram_wddm_ttm_and_uma_guards();
+    test_10908_ram_delta_monotonic_boundary();
     std::printf("kv_auto_spill_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -1243,10 +1243,12 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             uint64_t limit = cap;
             std::string limit_why;
 #ifdef _WIN32
-            // #243 (opt-in, STRATA_ARENA_PIN_GIB=auto): not up to the driver's refusal but below the shared-memory
-            // budget, for a PC where the full sliced pin leaves WDDM refusing later allocations.  Not the default: a
-            // 64 GB PC pins 30 GiB past that budget without trouble, and capping it at 26 cost ~20% prompt speed.
-            if (!capped && env_gib == -2) limited = sliced_pin_limit(limit, limit_why);
+            // #243 (opt-in, STRATA_ARENA_PIN_GIB=auto) & #11321 (tight-RAM <=36 GiB Windows PCs after whole-arena
+            // registration already failed): cap fallback slices to WDDM's shared-memory budget so low-VRAM/16-32 GB
+            // PCs (e.g. RTX 2060 6 GB) do not stall for minutes thrashing WDDM commit and pagefile during load.
+            // 64 GB PCs keep full sliced pinning unchanged.
+            if (sliced_fallback_needs_wddm_cap(true, capped, env_gib, strata::platform::total_physical_memory(), bytes))
+                limited = sliced_pin_limit(limit, limit_why);
 #elif defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
             if (!capped && ttm_fallback_cap > 0) {
                 limited = true;
@@ -1376,7 +1378,15 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
         (void) cudaGetLastError();
     };
     bool capped = false;
-    for (const auto& rg : ranges) {
+    // #11321: bound synchronous cudaHostRegister calls on Windows WDDM so fragmented ByNeed sets on 6-8 GB GPUs
+    // cannot stall startup with thousands of per-expert registration syscalls (unregistered tail stays resident).
+#ifdef _WIN32
+    const auto bounded_ranges = coalesce_by_need_ranges(ranges);
+    const auto& reg_ranges = bounded_ranges;
+#else
+    const auto& reg_ranges = ranges;
+#endif
+    for (const auto& rg : reg_ranges) {
         if (none) break;
         if (rg.second == 0 || rg.first >= bytes) continue;
         // INWARD: a registered page holds no byte of an unpinned neighbour blob (a copy that STARTS in a registered page

@@ -209,4 +209,9 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
 
+/// A24.1 (#8706): decode null-expert guard diagnostics. Returns and resets the number of null
+/// `grp_ptr[g] == 0` entries safely intercepted (zeroed instead of faulting with GPU IMA) on the
+/// current device since the last call.
+uint32_t native_expert_null_hits_take() noexcept;
+
 }  // namespace strata::kernels

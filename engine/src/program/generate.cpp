@@ -3,6 +3,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/core/p2p_safe.hpp"
 #include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -4510,7 +4511,7 @@ int main(int argc, char** argv) {
 #else
                 "cuda";
 #endif
-            std::printf("{\"version\":\"%s\",\"geometry\":\"%s\",\"backend\":\"%s\",\"verify_max_t\":%d,\"window_max_t\":%d,\"kv_stream_chunk_guard\":1}\n",
+            std::printf("{\"version\":\"%s\",\"geometry\":\"%s\",\"backend\":\"%s\",\"verify_max_t\":%d,\"window_max_t\":%d,\"kv_stream_chunk_guard\":true}\n",
                         STRATA_VERSION, strata::core::kGeometryName, backend,
                         (int) strata::kernels::kVerifyMaxT, (int) strata::kernels::kWindowMaxT);
             return 0;
@@ -10741,9 +10742,27 @@ int main(int argc, char** argv) {
     const bool g3_auto_piped_mtp = !batch_mtp_off_explicit && !piped_mtp_off_explicit && !batch_df2_wanted &&
                                    !stages.empty() && o.serve && !o.mtp.empty() && o.spec >= 2 &&
                                    o.batch >= 2 && o.batch <= 4 && !split_same;
+    // S4.5 (v0.2.45): solo-GPU CUDA per-chat MTP drafts auto-on for 2 chats (>=14 GiB: +16.2% A4000, +31.5% RTX 4090)
+    // and 2..4 chats (>=22 GiB: +12.2% at 4 chats on RTX 4090; 100% bit-exact parity). Off at >=8 chats; STRATA_BATCH_MTP=0 disables;
+    // slot_drafter_fit() below automatically drops per-slot drafters if VRAM is tight.
+    bool s45_auto_solo_batch_mtp = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (!batch_mtp_off_explicit && !batch_df2_wanted && !strata::qwen_defaults_026() &&
+        stages.empty() && !multi_gpu && o.serve && !o.mtp.empty() && o.spec >= 2 &&
+        o.batch >= 2 && o.batch <= 4 && !split_same && !(o.draft == "dflash2" && !o.draft_auto)) {
+        cudaDeviceProp s45_dp{};
+        if (cudaGetDeviceProperties(&s45_dp, 0) == cudaSuccess) {
+            const uint64_t vram0 = (uint64_t) s45_dp.totalGlobalMem;
+            if (vram0 >= (22ULL << 30) || (vram0 >= (14ULL << 30) && o.batch == 2))
+                s45_auto_solo_batch_mtp = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     bool kqp_ring_batch_mtp = false;
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') ||
-                     batch_df2_wanted || g3_auto_piped_mtp;
+                     batch_df2_wanted || g3_auto_piped_mtp || s45_auto_solo_batch_mtp;
     if (!batch_mtp_off_explicit && !batch_df2_wanted &&
         strata::core::kqp_parallel_or_amd_batch() && strata::core::kqp_parallel_spec_batch() &&
         (batch_mtp || !strata::core::kqp_strix_active()) &&
@@ -13016,10 +13035,13 @@ int main(int argc, char** argv) {
             if (use_avg && avg_blob > 0 && avg_blob < max_blob)
                 blob = avg_blob;
         }
-        // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
-        // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
+        // #496 + A24.8 (#11074): the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
+        // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top.
+        // For streamed KV (kv_mode == 1), price the startup KV staging at max(kv_resident, 4096) cells, not full max_context.
+        const int64_t kv_stage_min_cells = (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
+            ? std::min<int64_t>(o.max_context, std::max<int64_t>(o.kv_resident, 4096)) : 0;
         int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
-            ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + g_lend_keep : 1;
+            ? ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256, true, -1, kv_stage_min_cells) + blob - 1) / blob + g_lend_keep : 1;
         // #4474 / #6128: what the load allocates after the cache that no setting prices (cuBLAS, DEQUANT_SIDE, 12-tok
         // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
         // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
@@ -17725,10 +17747,20 @@ int main(int argc, char** argv) {
                                                      (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
         };
         auto on_part_device = [](int dev) { return strata::core::OnDevice(dev); };
+        // A24.8 (#11074): for streamed KV (kv_mode == 1) with borrowed prompt buffers, startup only needs KV staging
+        // sized to max(kv_resident, chunk) rather than full max_context (e.g. 20 MiB vs 536-1056 MiB at 512K-1M);
+        // lend() dynamically relayouts to each prompt's actual end position (`kv_stage_end`).
+        auto kv_stage_init_for = [&](const strata::core::SessionState& ses, int64_t c) -> int64_t {
+            if (g.n_qsa_layers() <= 0 || ses.qsa_states[ses.qsa_primary()].kv_mode != 1) return 0;
+            const int64_t base_cells = std::max<int64_t>(o.kv_resident, std::max<int64_t>(c, 4096));
+            return std::min<int64_t>(o.max_context, base_cells);
+        };
         // `tail` (>= 0): the lent fused layout's MMQ tail in tokens (loan_rules.hpp); -1: today's floor - 1
-        auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1) -> int64_t {
+        // `kv_stage_cells` (> 0, A24.8 #11074): prompt-sized KV staging cells for streamed KV (0 = startup default)
+        auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1, int64_t kv_stage_cells = 0) -> int64_t {
+            const int64_t kvc = kv_stage_cells > 0 ? kv_stage_cells : kv_stage_init_for(*p.ses, c);
             return cache_slots_for(*p.cache, strata::program::split_part_figure(on_part_device, p.dev, [&] {
-                return strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr, tail);
+                return strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr, tail, kvc);
             }));
         };
         auto part_bytes = [&](const PfPart& p, int32_t first) -> uint64_t {
@@ -18422,7 +18454,7 @@ int main(int argc, char** argv) {
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
                 st.sp.bind_compiled_engine(compiled_engine);
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
-                                err, sb, sbb, o.prefill_head_alias)) {
+                                err, sb, sbb, o.prefill_head_alias, sb ? kv_stage_init_for(st.ss, o.prefill_chunk) : 0)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
                     return err.find("do not fit") != std::string::npos ? 2 : 1;
                 }
@@ -18436,7 +18468,7 @@ int main(int argc, char** argv) {
             sp.set_ring_room(room_here ? mtp_room_slots : 0);
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
-                         o.prefill_head_alias))
+                         o.prefill_head_alias, borrow ? kv_stage_init_for(ss, o.prefill_chunk) : 0))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
             if (mtp_room_slots > 0 && room_path == nullptr)   // the drafter's card holds none of the prompt paths
                 std::fprintf(stderr, "strata serve: prompt room: no prompt path runs on CUDA%d, the drafter's card: the "
@@ -18745,7 +18777,8 @@ int main(int argc, char** argv) {
                     const char* v = ::strata::program::RuntimeConfig::value("STRATA_P2P_HANDOFF");
                     return v != nullptr && v[0] != '\0' && v[0] != '0';
                 }();
-                if (p2p_handoff && !split_same && dev_from != dev_to) {
+                if (p2p_handoff && !split_same && dev_from != dev_to &&
+                    strata::core::p2p_topology_safe(dev_from, dev_to)) {
                     int can01 = 0, can10 = 0;
                     if (cudaDeviceCanAccessPeer(&can01, dev_from, dev_to) == cudaSuccess &&
                         cudaDeviceCanAccessPeer(&can10, dev_to, dev_from) == cudaSuccess && can01 && can10) {
@@ -18754,11 +18787,13 @@ int main(int argc, char** argv) {
                             const strata::core::OnDevice on0(dev_from);
                             e0 = cudaDeviceEnablePeerAccess(dev_to, 0);
                             if (e0 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e0 = cudaSuccess; }
+                            else if (e0 != cudaSuccess) { (void) cudaGetLastError(); }
                         }
                         {
                             const strata::core::OnDevice on1(dev_to);
                             e1 = cudaDeviceEnablePeerAccess(dev_from, 0);
                             if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
+                            else if (e1 != cudaSuccess) { (void) cudaGetLastError(); }
                         }
                         if (e0 == cudaSuccess && e1 == cudaSuccess) {
                             const strata::core::OnDevice on_dst(dev_to);
@@ -18769,6 +18804,8 @@ int main(int argc, char** argv) {
                                 if (h != nullptr) { cudaFree(h); h = nullptr; }
                             }
                         }
+                    } else {
+                        (void) cudaGetLastError();
                     }
                 }
                 if (!p2p_allocated) {
@@ -30739,8 +30776,12 @@ int main(int argc, char** argv) {
             if (use_df2 && !r97_tdump_inited) { r97_tdump.init((int) df2.tap_layers().size(), (int) g.n_embd); r97_tdump_inited = true; }
             if (use_df2) {   // the drafter's ring goes on from the live conversation, or starts over (a parked or edited one)
                 std::vector<int32_t> idv(ids.begin(), ids.end());
+                std::vector<strata::core::Dflash2Drafter::ImageKey> df2_imgs;
+                df2_imgs.reserve(req_imgs.size());
+                for (const auto& im : req_imgs) df2_imgs.push_back({im.start, im.hash});
                 bool cold = false;
-                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold);
+                df2.begin_request(idv.data(), (int64_t) idv.size(), reread_to > 0 ? 0 : resume, &cold,
+                                  df2_imgs.data(), df2_imgs.size());
                 if (df2.last_rebuilt > 0)
                     std::fprintf(stderr, "strata serve: DFlash2: %s%lld context rows of the window rebuilt from the drafter's log in %.1f ms%s\n",
                                  df2.last_swapped ? "a parked conversation came back: " : "", (long long) df2.last_rebuilt, df2.last_ms,
@@ -31334,7 +31375,7 @@ int main(int argc, char** argv) {
             };
             bool itl_lent_capped = false;
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
-            auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+            auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t kv_stage_end = 0) -> bool {
                 seg_lend = 0;
                 itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
@@ -31393,18 +31434,26 @@ int main(int argc, char** argv) {
                                      !o.prefill_head_alias && o.batch <= 1;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
+                    // A24.8 (#11074): for streamed KV (kv_mode == 1), size the borrowed KV staging buffer to this
+                    // prompt's end position (`kv_stage_end`) instead of full `max_context` (saves up to ~1 GiB of
+                    // expert-cache slots on 1M-context / 30K-prompt runs: 434 -> 1,650 tok/s).
+                    const bool part_kv_streamed = p.ses != nullptr && g.n_qsa_layers() > 0 &&
+                                                  p.ses->qsa_states[p.ses->qsa_primary()].kv_mode == 1;
+                    const int64_t kv_stage_p = (part_kv_streamed && kv_stage_end > 0)
+                        ? std::min<int64_t>(o.max_context, kv_stage_end) : 0;
+                    const bool kv_stage_ok = !part_kv_streamed || kv_stage_p == 0 ||
+                                             p.sp->kv_stage_cells() >= kv_stage_p;
                     if (!p.lent.empty()) {
-                        // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
-                        // chunk needs when it is read in the loan's own chunks
+                        // its current loan already covers this: the chunk, the prompt-sized KV stage, and (a fused layout) the tail
 #ifdef STRATA_RTX30_CUDA
                         const bool rtx30_need_relend = Prefill::rtx30_lm_auto() && p.cache == &xcache &&
                                                        (tokens > p.lent_chunk || tokens >= 8192) &&
                                                        !p.sp->lm_borrow_fits(std::min<int64_t>(32768, ((tokens + p.lent_chunk - 1) / std::max<int64_t>(p.lent_chunk, 1)) * p.lent_chunk), p.lent_chunk);
-                        if (!rtx30_need_relend && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                        if (kv_stage_ok && !rtx30_need_relend && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
                                                                                 : want <= p.lent_chunk)) continue;
 #else  // not STRATA_RTX30_CUDA: the base text
-                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                         : want <= p.lent_chunk) continue;
+                        if (kv_stage_ok && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                         : want <= p.lent_chunk)) continue;
 #endif  // STRATA_RTX30_CUDA
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
@@ -31434,7 +31483,7 @@ int main(int argc, char** argv) {
                             return lr::next_tail(p.sp->chunk(), p.sp->layout_tail(), w, lr::segment_tail(tokens, w, floor_t), floor_t);
                         };
                         tail_p = tail_for(want_p);
-                        int64_t need_p = part_slots(p, want_p, tail_p);
+                        int64_t need_p = part_slots(p, want_p, tail_p, kv_stage_p);
                         const int64_t min_first_eff =
                             kvg.slot_borrow && p.cache == &xcache ? std::max<int64_t>(min_first, kvg.top) : min_first;
                         const int64_t lendable = (int64_t) p.cache->slots() - min_first_eff;
@@ -31448,7 +31497,7 @@ int main(int argc, char** argv) {
                             for (int64_t try_t : {lm_t_cap, (int64_t) 2048, (int64_t) 1024}) {
                                 if (try_t <= 0 || try_t > p.sp->chunk_max() || tokens < 2 * try_t) continue;
                                 const int64_t try_s = std::min<int64_t>(32768, ((tokens + try_t - 1) / try_t) * try_t);
-                                const uint64_t base_b = Prefill::bytes_needed(g, *p.ses, try_t, srcp != nullptr, -1);
+                                const uint64_t base_b = Prefill::bytes_needed(g, *p.ses, try_t, srcp != nullptr, -1, kv_stage_p);
                                 const uint64_t lm_b = Prefill::lm_device_bytes(try_s, try_t, /*r_dev=*/true, /*fused_act=*/true);
                                 const int64_t need_lm = cache_slots_for(*p.cache, base_b + lm_b);
                                 if (need_lm > 0 && need_lm <= lendable) {
@@ -31465,7 +31514,7 @@ int main(int argc, char** argv) {
                         if (pf_declined_eq > 0 && want == want_full) {
                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
                             const int64_t eq_tail = tail_for(eq_w);
-                            const int64_t eq_need = part_slots(p, eq_w, eq_tail);
+                            const int64_t eq_need = part_slots(p, eq_w, eq_tail, kv_stage_p);
                             if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, lendable)) {
                                 std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: the old cut's "
                                              "buffers do not fit the slots that can be lent, the equal cut's do\n",
@@ -31480,7 +31529,7 @@ int main(int argc, char** argv) {
                         while ((need_p <= 0 || need_p > lendable) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
-                            need_p = part_slots(p, want_p, tail_p);
+                            need_p = part_slots(p, want_p, tail_p, kv_stage_p);
                         }
                         if (need_p <= 0 || need_p > lendable) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
@@ -31499,7 +31548,7 @@ int main(int argc, char** argv) {
                         // with a second session, partition, alias, or a paged cache lender.
                         if (resolved_policy.memory.partial_loan && tail_ok && p.cache == &xcache && !kvg.slot_borrow && srcp &&
                             p.cache->slots() == g.n_layers * g.n_expert && want_p >= 16384) {
-                            const uint64_t need = Prefill::bytes_needed(g, *p.ses, want_p, true, tail_p);
+                            const uint64_t need = Prefill::bytes_needed(g, *p.ses, want_p, true, tail_p, kv_stage_p);
                             const strata::execution::ExecutionBudget budget{strata::kernels::kVerifyMaxT,SIZE_MAX,
                                 size_t(std::max(1536,o.vram_reserve_mib))*strata::memory::MiB};
                             const uint64_t owned = p.sp->prepare_residency(want_p,budget);
@@ -31516,9 +31565,10 @@ int main(int argc, char** argv) {
                         }
                         first = (int32_t) (p.cache->slots() - need_p);
                     }
-                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail())) {
+                    if (want_p != p.sp->chunk() || first != p.first_now || (tail_p >= 0 && tail_p != p.sp->layout_tail()) ||
+                        !kv_stage_ok) {
                         const auto t_rl = Clock::now();
-                        if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p)) return false;
+                        if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e, tail_p, kv_stage_p)) return false;
                         p.first_now = first;
                         if (tail_p >= 0) {
                             static bool said = false;
@@ -33086,7 +33136,7 @@ int main(int argc, char** argv) {
                     int64_t max_single_pf = 0;
                     for (int i = 0; i < K; ++i)
                         max_single_pf = std::max<int64_t>(max_single_pf, (int64_t) cohort[(size_t) i].ids.size() - 1);
-                    bool co_ok = lend(kqp_coalesce_stacked ? total_pf_toks : max_single_pf, err, 0);
+                    bool co_ok = lend(kqp_coalesce_stacked ? total_pf_toks : max_single_pf, err, 0, max_single_pf);
                     if (co_ok) {
                         std::vector<CoReq> co_prot_reqs((size_t) K);
                         CoFollowers co_prot;
@@ -33489,7 +33539,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (!win && !lend(scratch_rows, err, plan_lend)) {
+                if (!win && !lend(scratch_rows, err, plan_lend, to)) {
                     exit_if_gpu_fatal(err);
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     std::fflush(stdout);

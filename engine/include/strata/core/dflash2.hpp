@@ -121,8 +121,20 @@ public:
     ///     overwrote (the ring wraps every 2064 positions) are rebuilt from the log;
     ///   - a parked lineage (kept in the stash when another conversation took over) agrees: it is swapped in and the window rebuilt from its log;
     ///   - neither: the ring starts over and `*cold` is set (the drafts are poor for the first rounds, never wrong: the verify decides).
+    /// A24.5 (#10884): image content key in a prompt (starting token position + content/grid FNV-1a hash) so two
+    /// multimodal prompts with identical `<|image_pad|>` token IDs but different images never cross-match DFlash2 logs.
+    struct ImageKey {
+        int64_t pos = 0;
+        uint64_t hash = 0;
+    };
+    /// Pure prefix-LCP helper matching both token IDs and sorted image keys up to `resume`.
+    static int64_t prefix_lcp_with_images(const int32_t* hist, size_t hist_n,
+                                          const ImageKey* hist_imgs, size_t hist_n_imgs,
+                                          const int32_t* ids, int64_t resume,
+                                          const ImageKey* req_imgs, size_t req_n_imgs) noexcept;
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
-    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold);
+    bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+                       const ImageKey* imgs = nullptr, size_t n_imgs = 0);
     /// RING LOG (STRATA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
     /// layers are computed from (the int8 codes and block scales after hidden_norm)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the
@@ -448,6 +460,7 @@ private:
     struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [kLogChunk][N_], scales [kLogChunk][N_ / 32], row logged
     struct Lineage {
         std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
+        std::vector<ImageKey> imgs;                       ///< sorted image keys (pos, hash) for multimodal prefix disambiguation (#10884)
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;
         uint64_t bytes() const;

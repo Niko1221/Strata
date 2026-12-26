@@ -67,23 +67,22 @@ inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcep
         ? h.os_reserve_bytes
         : ((h.total_phys_ram > 0 && h.total_phys_ram <= 34ull * kGiB) ? 4ull * kGiB : 6ull * kGiB);
 
-    // 4-tier spill aware RAM room:
-    // If full expert arena fits in RAM alongside os_res, account for it so KV doesn't evict the pinned expert arena.
-    // Otherwise experts already use bounded RAM LRU / pageable / SSD fallback: reserve os_res + 2 GiB bounce floor.
+    // 4-tier spill aware RAM room (#10908 monotonic boundary):
+    // Compute both the full-arena headroom (`avail - (later_host_bytes + os_res)`) and the bounded
+    // 4-tier spill share (`min(avail - (os_res + 2 GiB), 40% * (avail - os_res))`) and take the max.
+    // This guarantees `ram_cap` is strictly monotonic non-decreasing in `avail_host_ram` — a slight
+    // increase in free RAM crossing `full_arena_need` can never collapse `ram_cap` and flip KV
+    // streaming off unexpectedly.
     const uint64_t full_arena_need = kve3_auto::saturating_add(h.later_host_bytes, os_res);
-    uint64_t ram_cap = 0;
-    if (h.avail_host_ram > full_arena_need) {
-        ram_cap = h.avail_host_ram - full_arena_need;
-    } else {
-        const uint64_t spill_floor = kve3_auto::saturating_add(os_res, 2ull * kGiB);
-        if (h.avail_host_ram > spill_floor) {
-            ram_cap = h.avail_host_ram - spill_floor;
-            // Cap KV to at most 40% of remaining non-OS RAM when host is already spilling experts to SSD/pageable,
-            // so the OS page cache / bounce ring retains healthy headroom.
-            const uint64_t share_cap = (h.avail_host_ram - os_res) * 2ull / 5ull;
-            if (ram_cap > share_cap) ram_cap = share_cap;
-        }
+    const uint64_t full_cap = h.avail_host_ram > full_arena_need ? (h.avail_host_ram - full_arena_need) : 0;
+    uint64_t spill_cap = 0;
+    const uint64_t spill_floor = kve3_auto::saturating_add(os_res, 2ull * kGiB);
+    if (h.avail_host_ram > spill_floor) {
+        spill_cap = h.avail_host_ram - spill_floor;
+        const uint64_t share_cap = (h.avail_host_ram - os_res) * 2ull / 5ull;
+        if (spill_cap > share_cap) spill_cap = share_cap;
     }
+    uint64_t ram_cap = full_cap > spill_cap ? full_cap : spill_cap;
 
     // Windows commit limit guard (#1607): never exceed available RAM + pagefile minus OS reserve.
     if (h.is_windows && h.commit_avail > 0 && h.commit_avail != ~uint64_t{0}) {
