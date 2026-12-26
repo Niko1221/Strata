@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-23: NVIDIA RTX 5060 Ti 16 GB (sm_120) and AMD RX 9070 XT 16 GB (gfx1201), Windows 11](bench-results/2026-12-23-community-glimmer-15-30b/README.md):
+  **Muse-Glimmer 1.5 30B GSQ-RCO-IQ3_XXS** (14.7 GB) on `strata-glimmer` **0.1.91 and 0.1.93** across both cards, with mainline llama.cpp b13531 on the 5060 Ti for comparison. 131,072-token context, MTP drafting, vision projector and drafter in system RAM (0 VRAM for vision), ~13.7 GB VRAM and ~3.1 GB RAM at 131K. Against llama.cpp: **2.31× prefill and 16.2× decode** on CUDA (20.6× at 28K down to 9.3× at 107K); HIP reaches ~76% of CUDA decode at 28K and ~42% of its prefill. **0.2.41's Glimmer speedup did not reproduce** on either card — 0.1.91 and 0.1.93 measured identical prefill and noise-level decode through the same bridge path. Real-work pass on the TORCHLIGHT dungeon build: 225 s (CUDA) and 415 s (HIP) versus 974 s on llama.cpp.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
