@@ -45,6 +45,21 @@ inline int64_t busy_piece_cap(int64_t chunk, double target_ms, double tok_s, int
     return std::min(c, chunk);
 }
 
+struct BusyReadPiece {
+    int64_t chunk;
+    bool loan_capped;
+
+    template <class Cap, class Relend>
+    int64_t next(bool decoding, int64_t remaining, Cap cap, Relend relend) {
+        if (decoding) return cap(chunk);
+        if (loan_capped && remaining > chunk) {
+            loan_capped = false;
+            chunk = relend(remaining);
+        }
+        return chunk;
+    }
+};
+
 /// What a configuration has that keeps the concurrent read (STRATA_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
     bool prefill_help = false;      ///< STRATA_PREFILL_HELP: the idle stage's help allocates on the read's thread

@@ -1,5 +1,6 @@
 // batch_read.hpp: the pieces of a --batch prompt read, where the concurrent read runs (synthetic: no model, no GPU).
 #include "strata/program/batch_read.hpp"
+#include "strata/program/prefill_plan.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -7,6 +8,7 @@
 
 using strata::program::batch_read_piece;
 using strata::program::busy_piece_cap;
+using strata::program::BusyReadPiece;
 using strata::program::concurrent_read_off;
 using strata::program::ConcurrentReadSetup;
 using strata::program::piped_decode_budget_ms;
@@ -97,6 +99,35 @@ int main() {
             const int64_t x = busy_piece_cap(c, t, 18000.0, 512, 256);
             CHECK(x >= 512 && x <= c && (x == c || x % 256 == 0));
         }
+    {
+        auto cap = [](int64_t c) { return busy_piece_cap(c, 100.0, 10240.0, 512, 256); };
+        int loans = 0;
+        auto relend = [&](int64_t remaining) {
+            ++loans;
+            CHECK(remaining == 9216);
+            return strata::program::prefill_plan::balanced_chunk(remaining, 6144, 3072);
+        };
+        BusyReadPiece read{cap(6144), true};
+        int64_t q = 137;
+        const int64_t end = q + 2 * 1024 + 9216;
+        for (int writers : {2, 1, 0, 0, 0}) {
+            const int64_t pc = read.next(writers > 0, end - q, cap, relend);
+            CHECK(pc == (writers ? 1024 : 3072));
+            CHECK(loans == (writers ? 0 : 1));
+            q += pc;
+        }
+        CHECK(q == end);
+        CHECK(read.next(true, 4096, cap, relend) == 1024);
+        CHECK(read.next(false, 4096, cap, relend) == 3072);
+        BusyReadPiece short_tail{1024, true}, uncapped{2048, false};
+        CHECK(short_tail.next(false, 1024, cap, relend) == 1024);
+        CHECK(uncapped.next(false, 4096, cap, relend) == 2048);
+        CHECK(loans == 1);
+        BusyReadPiece failed{1024, true};
+        CHECK(failed.next(false, 4096, cap, [](int64_t n) {
+            return strata::program::prefill_plan::balanced_chunk(n, 0, 0);
+        }) == 0);
+    }
     if (fails == 0) std::printf("batch_read_test: ok\n");
     return fails == 0 ? 0 : 1;
 }
