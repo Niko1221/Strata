@@ -56,6 +56,22 @@ def _effort(value: str) -> str:
     return got
 
 
+def _kv_resident(value: str) -> int:
+    raw = str(value).strip().lower().replace(" ", "").replace("_", "").replace(",", "")
+    if raw in ("0", "off", "none"):
+        return 0
+    try:
+        return S.parse_context(raw)
+    except ValueError:
+        try:
+            n = int(raw)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"'{value}' is not a KV resident cell count. Use 0 (off) or a token count such as 16k, 32k, 32768.") from None
+        if n < 0:
+            raise argparse.ArgumentTypeError("--kv-resident must be 0 or a positive number of tokens.")
+        return n
+
+
 def _context(value: str) -> int:
     try:
         return S.parse_context(value)
@@ -157,6 +173,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "
                         "where they are and stay usable, and the new folder gets the new downloads")
     g.add_argument("--context", type=_context, metavar="SIZE", help="how much text it remembers at once: 32k, 64k, 128k, 256k or a number of tokens")
+    g.add_argument("--kv-resident", type=_kv_resident, metavar="CELLS", help="tokens of KV cache kept resident in VRAM (0 = off, or e.g. 16k, 32k; auto-engaged on tight VRAM at 128K+)")
+    g.add_argument("--kv-grow", action=argparse.BooleanOptionalAction, default=None, help="elastic VMM KV cache growth (--kv-grow / --no-kv-grow) for Qwen4 and NemoChonk")
     g.add_argument("--kv", type=_choice("a memory format", S.KV_MODES), metavar="FORMAT", help="conversation memory format: int8 (default), q4_0 (half the memory), k8v4, fp16 (Inkling-2-Mini: fp16, fp8; CUDA also k8v8, k8v4)")
     g.add_argument("--vision", type=_choice("a picture setting", S.VISION_MODES), metavar="off|on|gpu|cpu",
                    help="let the model read pictures. Default: on when the model can read pictures and the engine has the picture reader. "
@@ -339,7 +357,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.draft_tokens = None
     elif s.dfly_model and (a.drafting not in (None, "dfly") or (a.mtp == "on" and a.drafting is None)):
         s.dfly_model = s.drafting = s.draft_tokens = s.mtp = None
-    for key in ("engine_path", "pack_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model"):
+    for key in ("engine_path", "pack_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model", "kv_resident", "kv_grow"):
         value = getattr(a, key, None)
         if value is not None:
             setattr(s, key, value)

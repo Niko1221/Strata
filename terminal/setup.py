@@ -2168,9 +2168,36 @@ def effective_vram_gb(g) -> float:
     return total
 
 
-def gpu_drives_display(g) -> bool:
-    """#779: True when nvidia-smi says this card has a display attached (display_active Enabled, or >400 MiB used
-    on Windows #4641): its desktop needs VRAM too, and a full expert cache beside it has crashed laptops."""
+def linux_amd_drives_display(g, *, sysfs: str = "/sys") -> bool | None:
+    """#11485: Linux DRM display check for an AMD GPU where active connected/enabled DRM connectors take strict
+    precedence over stale `boot_vga`. Returns True/False when matched, None when unknown."""
+    try:
+        from tools import strata_mcp
+        drm = strata_mcp.linux_drm_display_map(sysfs=sysfs)
+    except Exception:  # noqa: BLE001
+        return None
+    bus = str(g.get("pci_bus") or g.get("bus") or "").strip().lower()
+    if bus and bus in drm["by_bus"]:
+        return bool(drm["by_bus"][bus])
+    rmin = g.get("render_minor")
+    if isinstance(rmin, int) and rmin in drm["by_render"]:
+        return bool(drm["by_render"][rmin])
+    pid = g.get("pci_id")
+    if isinstance(pid, int) and (0x1002, pid) in drm["by_dev"]:
+        return bool(drm["by_dev"][(0x1002, pid)])
+    return None
+
+
+def gpu_drives_display(g, *, sysfs: str = "/sys") -> bool:
+    """#779 / #11485: True when this card drives an active display (nvidia-smi on NVIDIA, or Linux DRM connectors with
+    strict precedence over `boot_vga` on AMD Linux): its desktop needs VRAM too, and a full expert cache beside it has
+    crashed laptops."""
+    if isinstance(g, dict) and (g.get("vendor") == "amd" or str(g.get("arch") or "").startswith("gfx")):
+        if os.name != "nt" or sysfs != "/sys":
+            res = linux_amd_drives_display(g, sysfs=sysfs)
+            if res is not None:
+                return res
+        return False
     text = out(["nvidia-smi", "-i", str(g.get("index", 0)), "--query-gpu=display_active,memory.used",
                 "--format=csv,noheader,nounits"])
     parts = [x.strip() for x in text.strip().split(",")]
@@ -12343,7 +12370,7 @@ def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = F
 
 
 def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vision: bool = True, mtp: bool = True, loop: bool = False, disk_free_gb=None, kv: str | None = None, build: str | None = None,
-                      ple: str | None = None, mac: bool = False) -> dict:
+                      ple: str | None = None, mac: bool = False, ple_locked: bool = False) -> dict:
     """Where a GGUF build (default UD-Q4_K_XL) lives on this PC, the same answer as qwen4_fit.advise gives for the other builds (the rule never recommends these builds): the trunk on the card, what does not fit
     in RAM, the PLE table (shard 2) in RAM or in the one pool.  Estimates (qwen4_fit.GGUF_*) where a file has no pin."""
     F = qwen4_fit
@@ -12361,10 +12388,13 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
     if mode == "drive":
         warnings.append(f"{build} needs about {ram_need:.0f} GiB of memory in all (video memory and RAM together); this PC has less, so it may not load or may be very slow. A smaller build is better here.")
     elif not unified and vram_gib and vram_gib < F.gguf_vram_min_gib(build):
-        slots = F.gguf_expert_slots(vram_gib)
+        slots = F.gguf_expert_slots(vram_gib, build=build)
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of {build}" + (f" (about {slots} of the {F.GGUF_EXPERT_SLOTS_TOTAL} expert slots)" if slots else "") + "; the rest of the model is read from RAM, which is slower.")
-    if not unified and ram_gib is not None and float(ram_gib) < F.GGUF_RAM_NEED_GIB and mode != "drive":
-        warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the 10.7 GiB PLE table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
+    ram_warn_gib = F.gguf_ram_warn_gib(vram_gib, build=build, ple=choice, ctx=ctx, mtp=mtp, loop=loop, kv=kv or qwen4_family.kv_default(build), ple_locked=ple_locked)
+    if not unified and ram_gib is not None and float(ram_gib) < ram_warn_gib and mode != "drive":
+        ple_gib = F.gguf_ple_bytes(build, choice) / F.GIB
+        detail = f"the experts that do not fit the card and the {ple_gib:.1f} GiB locked PLE table are held there" if ple_locked else "the experts that do not fit the card are held there"
+        warnings.append(f"{build} runs best with about {ram_warn_gib:.0f} GiB of RAM ({detail}); this PC has {float(ram_gib):.0f} GiB, so it may be slow.")
     if ple_note:
         warnings.append(ple_note)
     dl = qwen4_gguf_download_gb(vision, mtp, loop, build, ple=choice)
@@ -14934,6 +14964,21 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     return start(cfg_path, port)
 
 
+def qwen4_pick_gguf_build(vram_gib, ram_gib, *, unified: bool = False, ctx=None, parallel: int = 1,
+                          backend: str = "cuda", preference: str = "auto") -> dict:
+    """C2: clean memory-fit GGUF picker delegating to qwen4_fit.pick_gguf_for_memory."""
+    picked = qwen4_fit.pick_gguf_for_memory(
+        vram_gib, ram_gib, unified=unified,
+        ctx=int(ctx or qwen4_family.DEFAULT_CONTEXT),
+        parallel=max(1, int(parallel or 1)),
+        backend=backend, preference=preference,
+    )
+    cand = picked.get("build")
+    if cand and not qwen4_family.gsq_hidden(cand, backend):
+        return picked
+    return {**picked, "build": qwen4_family.default_build_for(backend)}
+
+
 def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     """Steps 2-7 for Qwen Qwen4-35B-A3B (QWEN4_FAMILIES): the build (recommended by strata_control/qwen4_fit.py for this PC's video memory and RAM, any build can be chosen), the PLE table
     (Q4, or Q8_0 when the RAM allows; --ple), the context, the engine of the shape q4_lite (component strata-q4-lite, fetched through the signed feed like a model shape's), the files
@@ -14961,8 +15006,13 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     ple_asked = qwen4_ple_choice(a)
     rec = qwen4_fit.recommend(vram_gib, ram_gib, unified=unified, backend=backend)
     offered = qwen4_family.offered_builds(backend, ram_gb=ram_gib)        # the builds this backend's engine package can run: the .strata tiers where it holds their program (`strata` on cuda / sycl / metal, `strata-q4-lite` on hip)
-    if rec["build"] not in offered or backend == "sycl":                  # Intel Arc: UD-Q4_K_XL is the recommendation even when the tiers are offered (they are an option)
-        rec = {**rec, "build": qwen4_family.default_build_for(backend)}
+    if rec["build"] not in offered or backend == "sycl":                  # C2: pick best memory-fitting GGUF when falling back to GGUF or on tight Intel Arc cards
+        if backend == "sycl" and (vram_gib is None or float(vram_gib) >= 23.0):
+            rec = {**rec, "build": qwen4_family.default_build_for(backend)}
+        else:
+            picked_gguf = qwen4_pick_gguf_build(vram_gib, ram_gib, unified=unified, ctx=getattr(a, "context", None), backend=backend)
+            pick_b = picked_gguf["build"]
+            rec = {**rec, "build": pick_b if (pick_b in offered or pick_b in qwen4_family.GGUF_BUILDS) else qwen4_family.default_build_for(backend)}
     model = a.model
     if model and model not in qwen4_family.ALL_BUILDS and model not in qwen4_family.GGUF_QUANTS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))

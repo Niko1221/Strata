@@ -29,14 +29,14 @@ export const KNOWN_KEYS = new Set([
   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
   'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'think_eos_ban', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
-  'thinking', 'engine_ready_s', 'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec', 'qwen4_mtp_min_p', 'qwen4_mtp_q4', 'qwen4_draft_vocab', 'qwen4_ple', 'qwen4_mtp_sidecar',  /* qwen4_ple: the word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control 0.1.81+, read by setup and the Models screen); qwen4_mtp_sidecar: the draft layer's own sidecar file */  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
+  'thinking', 'engine_ready_s', 'engine_quit_wait_s', 'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec', 'qwen4_mtp_min_p', 'qwen4_mtp_q4', 'qwen4_draft_vocab', 'qwen4_ple', 'qwen4_mtp_sidecar',  /* qwen4_ple: the word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control 0.1.81+, read by setup and the Models screen); qwen4_mtp_sidecar: the draft layer's own sidecar file */  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
   'family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier', 'glimmer_mmproj', 'glimmer_draft', 'glimmer_vision_device',
   'dsv41_engram', 'dsv41_dspark', 'dsv41_mmproj', 'dsv41_vision_device', 'opencc',
-  'hy4_gguf_build', 'hy4_engram', 'hy4_vision', 'hy4_dfly', 'vision_mode',
+  'hy4_gguf_build', 'hy4_engram', 'hy4_vision', 'hy4_dfly', 'vision_mode', 'kv_resident', 'kv_grow',
 ]);
 
-const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'think_eos_ban', 'reasoning_loop_recovery', 'inkling_budget_cap']);
-const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
+const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'think_eos_ban', 'inkling_budget_cap', 'kv_grow']);
+const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7], engine_quit_wait_s: [1, 600], kv_resident: [0, 1048576] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const INKLING_REASONING = ['low', 'medium', 'high', 'none', 'off'];   // Inkling-2-Mini thinks (0.2.21): the same levels as the other local models; none / off turn it off
 const HY4_REASONING = ['none', 'off', 'no_think', 'high', 'max'];
@@ -139,6 +139,8 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       }
     } else if (BOOLS.has(key)) {
       if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
+    } else if (key === 'reasoning_loop_recovery') {
+      if (typeof value !== 'boolean' && !['off', 'stop', 'recover'].includes(value)) add('error', 'choice', key, { key, choices: 'true, false, off, stop, recover', value: show(value) }, `"reasoning_loop_recovery" must be true, false, off, stop or recover, not ${show(value)}.`);
     } else if (key in NUMBERS) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);

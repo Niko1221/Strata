@@ -756,7 +756,7 @@ test('parallel requests on the .strata builds (0.2.27): one table in the Python,
   assert.equal(qwen4ParallelFor({ ...cfg, parallel: undefined }, ON), undefined);
   assert.equal(qwen4ParallelFor({ ...cfg, qwen4_loop: 'x/Loop.safetensors' }, ON), undefined, 'Loop on: one request at a time');
   assert.equal(qwen4ParallelFor({ ...cfg, model_name: 'qwen4-35b-a3b-ud-q4_k_xl' }, ON), undefined, 'the GGUF build');
-  assert.match(src('server/native-control.mjs'), /isQwen4\(cfg\)&&cfg\.parallel!==undefined\)\{const slots=qwen4ParallelFor\(cfg\)/);
+  assert.match(src('server/native-control.mjs'), /isQwen4\(cfg\)&&cfg\.parallel!==undefined\)\{.*const slots=qwen4ParallelFor\(cfg\)/);
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /q4ParallelOffered = ownQuant4 && qwen4ParallelOffered\(q4Size\?\.model, q4Size\?\.qwen4\?\.backend\)/);
   assert.match(settings, /q4ParallelLocked = q4ParallelOffered && values\.q4_loop === 'on'/);
@@ -816,4 +816,40 @@ test('qwen4 opt-in DFlash2 choice is gated on dflash2_ready and round-trips clea
   assert.match(settings, /dflash2Ready=\{q4Size\?\.qwen4\?\.dflash2_ready === true\}/);
   assert.match(src('src/lib/native.ts'), /dflash2_ready\?:boolean;/);
   assert.match(src('server/native-control.mjs'), /next\.drafting='off'/, 'switching away from DFlash2 restores setup default');
+});
+
+test('C1 backend sync + #10318: all 15 C1 Unsloth builds are known in backend qwen4.mjs and qwen4exp local profiles keep Qwen4 effort levels', async () => {
+  const q4 = await import('../server/qwen4.mjs');
+  const { buildProfile, connectionReasoningEfforts, isQwen4ModelId, QWEN4_EFFORT_API_LEVELS } = await import('../server/agent/profile.mjs');
+  const expectedC1 = [
+    'UD-IQ1_S', 'UD-IQ1_M', 'UD-IQ2_XXS', 'UD-IQ2_XS', 'UD-IQ2_S', 'UD-IQ2_M',
+    'UD-Q2_K_XL', 'UD-IQ3_S', 'UD-Q3_K_XL', 'UD-IQ4_NL', 'UD-Q4_K_S',
+    'UD-Q5_K_S', 'UD-Q5_K_M', 'UD-Q6_K', 'Q8_0',
+  ];
+  assert.deepEqual([...q4.QWEN4_GGUF_EXTRA_BUILDS], expectedC1);
+  assert.equal(q4.QWEN4_GGUF_CATALOG_BUILDS.length, q4.QWEN4_GGUF_BUILDS.length + expectedC1.length);
+  for (const b of expectedC1) {
+    assert.equal(q4.qwen4GgufExtraBuildOf(b), b, b);
+    assert.equal(q4.qwen4AnyGgufBuildOf(b), b, b);
+    assert.equal(q4.isQwen4CatalogGgufBuild(b), true, b);
+    assert.equal(q4.qwen4BuildOfConfig({ model_name: `qwen4-35b-a3b-${b.toLowerCase()}` }), b, b);
+    assert.equal(q4.qwen4MtpReady(b, 'cuda'), true, `MTP ready for ${b}`);
+    assert.equal(q4.qwen4VisionReady(b, 'cuda'), true, `Vision ready for ${b}`);
+  }
+  assert.equal(q4.qwen4BuildOfConfig({ args: ['--native', '/m/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf'] }), 'Q8_0');
+  assert.equal(q4.qwen4BuildOfConfig({ args: ['--native', '/m/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf'] }), 'UD-IQ4_NL');
+
+  // #10318: local agent profile with arch='qwen4exp' or Qwen/Qwen4 model ID preserves Qwen4 effort levels
+  assert.equal(isQwen4ModelId('Qwen/Qwen4-35B-A3B'), true);
+  assert.equal(isQwen4ModelId('qwen4exp'), true);
+  const prof = buildProfile({
+    local: [{ id: 'q4', baseUrl: 'http://127.0.0.1:18599/v1', modelId: 'custom-gguf', arch: 'qwen4exp', context: 65536 }],
+  });
+  assert.match(prof.patch, /xhigh/, 'qwen4exp local profile emits xhigh reasoning effort');
+  assert.doesNotMatch(prof.patch, /medium:\s*medium/, 'qwen4exp local profile maps medium to high');
+  const explicitEffort = connectionReasoningEfforts(
+    { protocol: 'openai-chat', reasoningFormat: 'effort', baseUrl: 'http://127.0.0.1:18599/v1' },
+    { id: 'Qwen4-35B-A3B-Q4_K_S', reasoning: true },
+  );
+  assert.deepEqual(explicitEffort, QWEN4_EFFORT_API_LEVELS);
 });

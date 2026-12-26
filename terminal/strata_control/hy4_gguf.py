@@ -22,6 +22,16 @@ REVISION = "6e4532ba75ed34cb38480222dc72836f37a4693e"
 BASE = f"https://huggingface.co/{REPO}/resolve/{REVISION}"
 LICENSE_URL = f"https://huggingface.co/{REPO}/blob/main/LICENSE"
 
+# Xylolabs public Hy4.1-Flash GGUF catalog (Plan 3 V1/V4, live-verified unauthenticated HTTP 206):
+# shares a single IQ4_NL Engram Shard 2 (35,640,346,656 B = 33.19 GiB) across IQ2_M / IQ3_XXS / IQ3_S / IQ4_XS.
+XYLOLABS_REPO = "Xylolabs/Hy4.1-flash-GGUF"
+XYLOLABS_REVISION = "294459af476c7b05bf34aff01ce934d2f1cf25d5"
+XYLOLABS_BASE = f"https://huggingface.co/{XYLOLABS_REPO}/resolve/{XYLOLABS_REVISION}"
+XYLOLABS_SHARD2_BYTES = 35_640_346_656
+XYLOLABS_SHARD2_SHA256 = "8162019e0e7ed4ee74157c704f2179a333ffc55ea8a1b0afdc9fe0efebe552e9"
+XYLOLABS_ORDER = ("IQ2_M", "IQ3_XXS", "IQ3_S", "IQ4_XS")
+ALL_ORDER = ("IQ2_CH", "IQ2_AH", "Q4_K_M", *XYLOLABS_ORDER)
+
 SUPPORTED_BACKENDS = ("cuda", "hip", "metal", "sycl")
 SUPPORTED_VENDORS = ("nvidia", "amd", "apple", "intel")
 TUNING_VERSION = "hy41-v1"
@@ -73,6 +83,86 @@ FILES: dict[str, tuple[int, str]] = {
     "Hy4.1-flash-IQ2_AH-00002-of-00002.gguf": (SHARD2_BYTES, SHARD2_SHA256),
     "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf": (104_986_517_536, "90a97ef815fa7373dc49783c30a3eaaaddc397e561904dc72ed07498047de111"),
     "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf": (SHARD2_BYTES, SHARD2_SHA256),
+}
+
+#: Xylolabs public Hy4.1-Flash GGUF files (Plan 3 V1/V4; pinned commit XYLOLABS_REVISION, HTTP 206 verified)
+XYLOLABS_FILES: dict[str, tuple[int, str]] = {
+    "Hy4.1-flash-IQ2_M-00001-of-00002.gguf": (56_261_024_768, "57e57de1b63b2c0392377abe67aa7a721e5cfc95503545994714ac5103c553ac"),
+    "Hy4.1-flash-IQ2_M-00002-of-00002.gguf": (XYLOLABS_SHARD2_BYTES, XYLOLABS_SHARD2_SHA256),
+    "Hy4.1-flash-IQ3_XXS-00001-of-00002.gguf": (64_886_610_944, "1c9241ef21b96a192b790d1af110e3cf7f11544cb67bcc65d0032612199e0cb7"),
+    "Hy4.1-flash-IQ3_XXS-00002-of-00002.gguf": (XYLOLABS_SHARD2_BYTES, XYLOLABS_SHARD2_SHA256),
+    "Hy4.1-flash-IQ3_S-00001-of-00002.gguf": (72_238_177_280, "1f7946114c3d1c31c5fcee4c3c3d2e734ff3a6a1d3b7f3d1f77e110f901a95a3"),
+    "Hy4.1-flash-IQ3_S-00002-of-00002.gguf": (XYLOLABS_SHARD2_BYTES, XYLOLABS_SHARD2_SHA256),
+    "Hy4.1-flash-IQ4_XS-00001-of-00002.gguf": (86_941_309_952, "69dafb70a892266aa5ba7dbe7216636fea349a03fa6b58d16ec4f4e721a2a835"),
+    "Hy4.1-flash-IQ4_XS-00002-of-00002.gguf": (XYLOLABS_SHARD2_BYTES, XYLOLABS_SHARD2_SHA256),
+}
+
+#: Xylolabs Hy4.1-Flash GGUF builds (Plan 3 V1/V4/V5: smaller mixed-layer quants + 33.19 GiB IQ4_NL Engram)
+XYLOLABS_BUILDS: dict[str, dict] = {
+    "IQ2_M": {
+        "about": "Xylolabs IQ2_M (44.9 GiB experts, KL 0.1084, top-1 93.6%): fits zero-SSD in 64 GB RAM + 16 GB VRAM or 48 GB RAM + 32 GB VRAM split",
+        "ram_need_gb": 64,
+        "routed_gib": 44.9,
+        "shard1_gib": 52.40,
+        "shard2_gib": 33.19,
+        "total_gib": 85.59,
+        "dense_gib": 7.5,
+        "expert_types": ("IQ2_XXS", "IQ2_S", "IQ3_XXS", "Q2_K", "Q3_K", "BF16"),
+        "ref_kl": 0.1084,
+        "ref_top1_pct": 93.6,
+        "quality_tier": "warning",
+        "repo": XYLOLABS_REPO,
+        "revision": XYLOLABS_REVISION,
+        "label": "Xylolabs IQ2_M (2.5-bit)",
+    },
+    "IQ3_XXS": {
+        "about": "Xylolabs IQ3_XXS (53.0 GiB experts, KL 0.0437, top-1 95.6%): fits zero-SSD in 64 GB RAM + 24 GB VRAM split",
+        "ram_need_gb": 64,
+        "routed_gib": 53.0,
+        "shard1_gib": 60.43,
+        "shard2_gib": 33.19,
+        "total_gib": 93.62,
+        "dense_gib": 7.5,
+        "expert_types": ("IQ3_XXS", "IQ3_S", "IQ2_S", "Q3_K", "Q4_K", "BF16"),
+        "ref_kl": 0.0437,
+        "ref_top1_pct": 95.6,
+        "quality_tier": "less-memory",
+        "repo": XYLOLABS_REPO,
+        "revision": XYLOLABS_REVISION,
+        "label": "Xylolabs IQ3_XXS (3-bit compact)",
+    },
+    "IQ3_S": {
+        "about": "Xylolabs IQ3_S (59.8 GiB experts, KL 0.0268, top-1 96.7%): 1.36–1.43x faster than Q4_K_M; fits zero-SSD in 64 GB RAM + 32 GB VRAM split",
+        "ram_need_gb": 64,
+        "routed_gib": 59.8,
+        "shard1_gib": 67.28,
+        "shard2_gib": 33.19,
+        "total_gib": 100.47,
+        "dense_gib": 7.5,
+        "expert_types": ("IQ3_XXS", "IQ3_S", "IQ4_XS", "Q3_K", "Q4_K", "Q5_K", "BF16"),
+        "ref_kl": 0.0268,
+        "ref_top1_pct": 96.7,
+        "quality_tier": "less-memory",
+        "repo": XYLOLABS_REPO,
+        "revision": XYLOLABS_REVISION,
+        "label": "Xylolabs IQ3_S (3-bit fast)",
+    },
+    "IQ4_XS": {
+        "about": "Xylolabs IQ4_XS (73.5 GiB experts, KL 0.0229, top-1 96.8%): Normal quality tier (KL <= 0.025), 1.12–1.16x faster than Q4_K_M; fits full in 96 GB RAM",
+        "ram_need_gb": 96,
+        "routed_gib": 73.5,
+        "shard1_gib": 80.97,
+        "shard2_gib": 33.19,
+        "total_gib": 114.16,
+        "dense_gib": 7.5,
+        "expert_types": ("IQ4_XS", "IQ4_NL", "Q4_K", "Q5_K", "Q6_K", "BF16"),
+        "ref_kl": 0.0229,
+        "ref_top1_pct": 96.8,
+        "quality_tier": "normal",
+        "repo": XYLOLABS_REPO,
+        "revision": XYLOLABS_REVISION,
+        "label": "Xylolabs IQ4_XS (4-bit normal)",
+    },
 }
 
 #: Published Hy4.1-Flash GGUF builds (30x512 SWA ring KV = 1.70 GiB FP16 / <1.0 GiB Q8_0 @ 128K)
@@ -199,7 +289,11 @@ def runs_here() -> bool:
 
 
 def is_build(name: object) -> bool:
-    return isinstance(name, str) and name in BUILDS
+    return isinstance(name, str) and (name in BUILDS or name in XYLOLABS_BUILDS)
+
+
+def is_xylolabs_build(name: object) -> bool:
+    return isinstance(name, str) and name in XYLOLABS_BUILDS
 
 
 def is_pending_build(name: object) -> bool:
@@ -211,9 +305,13 @@ def is_legacy_build(name: object) -> bool:
 
 
 def canonical(name: object) -> str | None:
-    """The published Hy4.1 GGUF build a typed name means (any case), else None."""
+    """The published Hy4.1 GGUF build a typed name means (AngelSlim or Xylolabs, any case), else None."""
     low = str(name or "").strip().lower()
-    return next((b for b in BUILDS if b.lower() == low), None)
+    for catalog in (BUILDS, XYLOLABS_BUILDS):
+        hit = next((b for b in catalog if b.lower() == low), None)
+        if hit is not None:
+            return hit
+    return None
 
 
 def shard_names(build: str) -> list[str]:
@@ -274,12 +372,12 @@ def files_of(build: str, vision: bool = True, *, dfly: bool = True, shard2_prese
 
 
 def size_of(name: str) -> int | None:
-    got = FILES.get(name) or COMPANION_FILES.get(name)
+    got = FILES.get(name) or XYLOLABS_FILES.get(name) or COMPANION_FILES.get(name)
     return got[0] if got else None
 
 
 def sha256_of(name: str) -> str | None:
-    got = FILES.get(name) or COMPANION_FILES.get(name)
+    got = FILES.get(name) or XYLOLABS_FILES.get(name) or COMPANION_FILES.get(name)
     return got[1] if got else None
 
 
@@ -288,12 +386,14 @@ def url_of(name: str, env: dict | None = None, shipped: Path | None = None) -> s
         c_url = companion_url_of(name, env=env, shipped=shipped)
         if c_url:
             return c_url
+    if name in XYLOLABS_FILES:
+        return f"{XYLOLABS_BASE}/{name}"
     return f"{BASE}/{name}"
 
 
 def pins() -> dict[str, tuple[int, str]]:
-    """The (bytes, sha256) of every pinned file (shards + verified Phase 0 companions), for setup's download check."""
-    return {**FILES, **COMPANION_FILES}
+    """The (bytes, sha256) of every pinned file (AngelSlim + Xylolabs shards + verified Phase 0 companions), for setup's download check."""
+    return {**FILES, **XYLOLABS_FILES, **COMPANION_FILES}
 
 
 def download_gb(build: str, vision: bool = True, *, dfly: bool = True, shard2_present: bool = False) -> float:
@@ -301,12 +401,13 @@ def download_gb(build: str, vision: bool = True, *, dfly: bool = True, shard2_pr
 
 
 def model_gb(build: str) -> float:
-    """The first shard, which is what sits in RAM and VRAM (the 59 GiB Engram shard streams from SSD on demand)."""
+    """The first shard, which is what sits in RAM and VRAM (the Engram shard streams from SSD on demand)."""
     return round((size_of(first_shard_name(build)) or 0) / 1e9, 1)
 
 
 def ram_need_gb(build: str) -> int:
-    return int(BUILDS[build]["ram_need_gb"])
+    meta = BUILDS.get(build) or XYLOLABS_BUILDS[build]
+    return int(meta["ram_need_gb"])
 
 
 def model_key(build: str) -> str:
@@ -423,6 +524,95 @@ def find_local_companion(folder: str | os.PathLike, filename: str) -> Path | Non
     except OSError:
         return None
     return None
+
+
+def recommend_v4(ram_gb: float | None, vram_gb: float | None = None, *, unified: bool = False,
+                 ssd_store_available: bool = True) -> dict:
+    """Plan 3 V4 RAM x VRAM quant advisor (mirrors engine/include/strata/hy4flash_gguf/quant_advisor.hpp).
+    Reserves 16 GiB host RAM for OS/buffers/dense+KV and prefers zero-SSD fits before invoking S2.
+    Returns dict: build, mode ('full'|'split'|'ssd_store'), tier ('normal'|'less-memory'|'warning'),
+    expert_gib, ref_kl, ref_top1_pct, needs_ssd_store, resident_experts, source, note."""
+    ram = float(ram_gb or 0.0)
+    vram = float(vram_gb or 0.0) if vram_gb is not None else (ram if unified else 0.0)
+    if unified:
+        if ram >= 120.0:
+            return {"build": "Q4_K_M", "mode": "full", "tier": "normal", "expert_gib": 83.4,
+                    "ref_kl": 0.0136, "ref_top1_pct": 97.5, "needs_ssd_store": False,
+                    "resident_experts": False, "source": "angelslim",
+                    "note": "All experts fit in unified memory; IQ3_S optional for ~1.36-1.43x higher tok/s"}
+        if ram >= 90.0:
+            return {"build": "IQ4_XS", "mode": "full", "tier": "normal", "expert_gib": 73.5,
+                    "ref_kl": 0.0229, "ref_top1_pct": 96.8, "needs_ssd_store": False,
+                    "resident_experts": False, "source": "xylolabs",
+                    "note": "IQ4_XS fits unified memory at Normal quality tier (KL <= 0.025)"}
+        if ram >= 60.0:
+            return {"build": "IQ2_M", "mode": "full", "tier": "warning", "expert_gib": 44.9,
+                    "ref_kl": 0.1084, "ref_top1_pct": 93.6, "needs_ssd_store": False,
+                    "resident_experts": False, "source": "xylolabs",
+                    "note": "IQ2_M fits 64 GB unified memory without SSD reads (IQ2_AH also supported)"}
+        return {"build": "IQ2_CH", "mode": "ssd_store" if ssd_store_available else "full",
+                "tier": "warning", "expert_gib": 41.5, "ref_kl": 0.2742, "ref_top1_pct": 88.6,
+                "needs_ssd_store": bool(ssd_store_available), "resident_experts": False, "source": "angelslim",
+                "note": "Tight unified pool: IQ2_CH with SSD store (S2)"}
+
+    if ram >= 120.0:
+        return {"build": "Q4_K_M", "mode": "full", "tier": "normal", "expert_gib": 83.4,
+                "ref_kl": 0.0136, "ref_top1_pct": 97.5, "needs_ssd_store": False,
+                "resident_experts": False, "source": "angelslim",
+                "note": "All experts fit in RAM; IQ3_S optional for ~1.36-1.43x higher tok/s"}
+    if ram >= 90.0:
+        note = ("IQ4_XS fits full in RAM (or Q4_K_M in --resident-experts split mode)"
+                if vram >= 22.0 else "IQ4_XS fits full in RAM with Normal quality tier (KL <= 0.025)")
+        return {"build": "IQ4_XS", "mode": "full", "tier": "normal", "expert_gib": 73.5,
+                "ref_kl": 0.0229, "ref_top1_pct": 96.8, "needs_ssd_store": False,
+                "resident_experts": False, "source": "xylolabs", "note": note}
+    if ram >= 60.0:
+        if vram >= 30.0:
+            return {"build": "IQ3_S", "mode": "split", "tier": "less-memory", "expert_gib": 59.8,
+                    "ref_kl": 0.0268, "ref_top1_pct": 96.7, "needs_ssd_store": False,
+                    "resident_experts": True, "source": "xylolabs",
+                    "note": "IQ3_S fits cleanly in 32 GB VRAM + 64 GB RAM split with zero SSD reads"}
+        if vram >= 22.0:
+            return {"build": "IQ3_XXS", "mode": "split", "tier": "less-memory", "expert_gib": 53.0,
+                    "ref_kl": 0.0437, "ref_top1_pct": 95.6, "needs_ssd_store": False,
+                    "resident_experts": True, "source": "xylolabs",
+                    "note": "IQ3_XXS split fits zero-SSD (IQ3_S also viable with Direct-IO SSD store)"}
+        return {"build": "IQ2_M", "mode": "full", "tier": "warning", "expert_gib": 44.9,
+                "ref_kl": 0.1084, "ref_top1_pct": 93.6, "needs_ssd_store": False,
+                "resident_experts": False, "source": "xylolabs",
+                "note": ("IQ2_M fits zero-SSD; IQ3_S available via Direct-IO SSD store for lower KL"
+                         if ssd_store_available else "IQ2_M fits in 64 GB RAM without SSD reads")}
+    if ram >= 44.0:
+        if vram >= 30.0:
+            return {"build": "IQ2_M", "mode": "split", "tier": "warning", "expert_gib": 44.9,
+                    "ref_kl": 0.1084, "ref_top1_pct": 93.6, "needs_ssd_store": False,
+                    "resident_experts": True, "source": "xylolabs",
+                    "note": "IQ2_M fits in 32 GB VRAM + 48 GB RAM split"}
+        if vram >= 22.0:
+            return {"build": "IQ2_CH", "mode": "split", "tier": "warning", "expert_gib": 41.5,
+                    "ref_kl": 0.2742, "ref_top1_pct": 88.6, "needs_ssd_store": False,
+                    "resident_experts": True, "source": "angelslim",
+                    "note": "IQ2_CH split fits zero-SSD (IQ2_M available with Direct-IO SSD store)"}
+        return {"build": "IQ2_M", "mode": "ssd_store", "tier": "warning", "expert_gib": 44.9,
+                "ref_kl": 0.1084, "ref_top1_pct": 93.6, "needs_ssd_store": True,
+                "resident_experts": False, "source": "xylolabs",
+                "note": "IQ2_M with Direct-IO SSD store (S2)"}
+    return {"build": "IQ2_CH", "mode": "ssd_store", "tier": "warning", "expert_gib": 41.5,
+            "ref_kl": 0.2742, "ref_top1_pct": 88.6, "needs_ssd_store": True,
+            "resident_experts": False, "source": "angelslim",
+            "note": "32 GB RAM: IQ2_CH with Direct-IO SSD store (do not use Q4_K_M on 32 GB RAM)"}
+
+
+def v4_advisor_table(*, ssd_store_available: bool = True) -> list[dict]:
+    """Return the Plan 3 V4 RAM x VRAM matrix rows (filtering out S2-only entries when ssd_store_available=False)."""
+    rows: list[dict] = []
+    for ram in (32, 48, 64, 96, 128):
+        for vram in (16, 24, 32):
+            rec = recommend_v4(ram, vram, ssd_store_available=ssd_store_available)
+            if not ssd_store_available and rec["needs_ssd_store"]:
+                continue
+            rows.append({"ram_gb": ram, "vram_gb": vram, **rec})
+    return rows
 
 
 def recommend(ram_gb: float | None, vram_gb: float | None = None, *, unified: bool = False) -> str:

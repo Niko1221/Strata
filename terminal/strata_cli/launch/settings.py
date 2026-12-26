@@ -180,6 +180,8 @@ class LaunchSettings:
     pack_path: str | None = None
     expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
     resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
+    kv_resident: int | None = None             # --kv-resident N: resident KV cells in VRAM (0=off, >0=cells; Qwen4, NemoChonk, Hy4.1)
+    kv_grow: bool | None = None                # --kv-grow / --no-kv-grow: elastic VMM KV cache growth (Qwen4, NemoChonk)
     dfly_model: str | None = None             # external hy4-flash draft GGUF
     draft_tokens: int | None = None            # hy4-flash speculative tokens per verify window (1..7)
     data_dir: str | None = None                # where model files are stored (None: the Strata default)
@@ -989,6 +991,12 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
                 parts.append(f'--{key.replace("_", "-")} "{value}"')
         if s.resident_experts:
             parts.append("--resident-experts")
+        if s.kv_resident is not None:
+            parts.append(f"--kv-resident {s.kv_resident}")
+        if s.kv_grow is True:
+            parts.append("--kv-grow")
+        elif s.kv_grow is False:
+            parts.append("--no-kv-grow")
         if s.context:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:

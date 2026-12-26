@@ -1306,10 +1306,13 @@ class GgufRamAndSlots(unittest.TestCase):
 
     def test_the_ram_recommendation(self):
         self.assertEqual(qwen4_fit.GGUF_RAM_NEED_GIB, 64.0)
-        low = setup.qwen4_gguf_advise(24.0, 32.0)
-        self.assertTrue(any("about 64 GB of RAM" in w for w in low["warnings"]), low["warnings"])
-        self.assertFalse(any("about 64 GB of RAM" in w for w in setup.qwen4_gguf_advise(24.0, 64.0)["warnings"]))
-        self.assertFalse(any("about 64 GB of RAM" in w for w in setup.qwen4_gguf_advise(None, 16.0, unified=True)["warnings"]))     # a unified pool has its own rule
+        # #9055: count the PLE word table ONLY when locked in RAM, and never false-warn on a 64 GB PC (~61.5 GiB usable).
+        self.assertFalse(any("runs best with about" in w for w in setup.qwen4_gguf_advise(24.0, 61.5)["warnings"]))
+        self.assertFalse(any("runs best with about" in w for w in setup.qwen4_gguf_advise(24.0, 64.0)["warnings"]))
+        # Locking the PLE table adds its size to the RAM threshold and warns when a hybrid PC is below it.
+        low_locked = setup.qwen4_gguf_advise(12.0, 33.0, ple_locked=True)
+        self.assertTrue(any("locked PLE table" in w for w in low_locked["warnings"]), low_locked["warnings"])
+        self.assertFalse(any("runs best with about" in w for w in setup.qwen4_gguf_advise(None, 16.0, unified=True)["warnings"]))     # a unified pool has its own rule
 
     def test_the_slots_by_card(self):
         for gib, n in ((32.0, 10240), (31.5, 5800), (16.0, 5800), (12.0, 3800), (10.0, 2700), (8.0, 1500)):

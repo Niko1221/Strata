@@ -2065,7 +2065,8 @@ class Strata:
                 if g.get("uma") and g.get("usable"):
                     g["usable"], g["problem"] = False, "integrated graphics: Strata uses the NVIDIA card in this computer"
         try:                                            # does the card drive a display?  (the app keeps less VRAM free on one that does not, #3215)
-            mark_display(nv + amd, nvidia_display_active() if nv else {}, windows_desktop_adapters() if WIN and (amd or nv) else [])
+            mark_display(nv + amd, nvidia_display_active() if nv else {}, windows_desktop_adapters() if WIN and (amd or nv) else [],
+                         linux_drm=linux_drm_display_map() if (not WIN and (amd or nv)) else None)
         except Exception:                               # noqa: BLE001 - unknown stays unknown: the app then keeps its safety default
             pass
         try:                                            # the reserve setup writes for this chip when a run config names none (strata_control/setup_config.py UMA_WIN_RESERVE_MIB, G16):
@@ -3282,11 +3283,124 @@ def windows_desktop_adapters() -> list:
     return out
 
 
-def mark_display(gpus: list, nvidia_active: dict, desktop_pnp: list) -> None:
-    """Sets g["drives_display"] (True / False) on the cards that can be told, from nvidia-smi (NVIDIA) and the Windows adapters that have a desktop
-    resolution (AMD and Intel, matched by PCI device id; two cards of one model are not told apart: left unknown).  A card left without the key is
-    unknown, and the app treats an unknown card as one that drives a display."""
-    desk = [str(p).upper() for p in desktop_pnp]
+def linux_drm_display_map(sysfs: str = "/sys") -> dict:
+    """#11485: Linux DRM display probe with strict connector precedence over stale `boot_vga`.
+
+    For each `/sys/class/drm/cardN`:
+    - Inspect all connector subdirs `cardN-*`: a connector is actively driving a display when `status == "connected"`
+      and (`enabled == "enabled"` or no `enabled` file exists).
+    - If ANY connector files exist on `cardN`, their live state strictly overrides `boot_vga` (so a card with
+      `boot_vga=1` and all connectors `disconnected` reports `False`, and a second card with a connected/enabled
+      connector reports `True`).
+    - Only if NO connector status files exist at all does `boot_vga == "1"` serve as a fallback.
+
+    Returns `{"by_bus": {pci_bus: bool}, "by_render": {render_minor: bool}, "by_dev": {(vendor_hex, pci_id): bool}}`.
+    `by_dev` includes only PCI IDs unique within their vendor so identical twin cards are never misattributed.
+    """
+    drm = Path(sysfs) / "class" / "drm"
+    by_bus: dict[str, bool] = {}
+    by_render: dict[int, bool] = {}
+    dev_entries: list[tuple[tuple[int, int], bool]] = []
+    if not drm.is_dir():
+        return {"by_bus": by_bus, "by_render": by_render, "by_dev": {}}
+    try:
+        entries = sorted(drm.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {"by_bus": by_bus, "by_render": by_render, "by_dev": {}}
+    cards = [p for p in entries if re.fullmatch(r"card\d+", p.name)]
+    for card in cards:
+        dev = card / "device"
+        connectors = [p for p in entries if p.name.startswith(card.name + "-")]
+        saw_status = False
+        active_conn = False
+        for conn in connectors:
+            st_file = conn / "status"
+            if not st_file.is_file():
+                continue
+            try:
+                st = st_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+            except OSError:
+                continue
+            saw_status = True
+            if st == "connected":
+                en_file = conn / "enabled"
+                if en_file.is_file():
+                    try:
+                        en = en_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+                    except OSError:
+                        en = "enabled"
+                    if en == "enabled":
+                        active_conn = True
+                else:
+                    active_conn = True
+        if saw_status:
+            drives: bool | None = active_conn
+        else:
+            bv_file = dev / "boot_vga"
+            drives = None
+            if bv_file.is_file():
+                try:
+                    bv = bv_file.read_text(encoding="utf-8", errors="replace").strip()
+                    if bv in ("0", "1"):
+                        drives = (bv == "1")
+                except OSError:
+                    pass
+        if drives is None:
+            continue
+        # PCI slot name
+        bus = ""
+        uev = dev / "uevent"
+        if uev.is_file():
+            try:
+                for line in uev.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("PCI_SLOT_NAME="):
+                        bus = line.split("=", 1)[1].strip().lower()
+                        break
+            except OSError:
+                pass
+        if not bus:
+            try:
+                cand = os.path.basename(os.path.realpath(str(dev))).lower()
+                if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]", cand):
+                    bus = cand
+            except OSError:
+                pass
+        if bus:
+            by_bus[bus] = drives
+        # renderD<N> minor
+        dev_drm = dev / "drm"
+        if dev_drm.is_dir():
+            try:
+                for sub in dev_drm.iterdir():
+                    m = re.fullmatch(r"renderD(\d+)", sub.name)
+                    if m:
+                        by_render[int(m.group(1))] = drives
+            except OSError:
+                pass
+        # vendor + device PCI IDs
+        try:
+            vend = int((dev / "vendor").read_text(encoding="utf-8").strip(), 0)
+            did = int((dev / "device").read_text(encoding="utf-8").strip(), 0)
+            dev_entries.append(((vend, did), drives))
+        except (OSError, ValueError):
+            pass
+    counts: dict[tuple[int, int], int] = {}
+    for key, _ in dev_entries:
+        counts[key] = counts.get(key, 0) + 1
+    by_dev = {key: val for key, val in dev_entries if counts.get(key) == 1}
+    return {"by_bus": by_bus, "by_render": by_render, "by_dev": by_dev}
+
+
+def mark_display(gpus: list, nvidia_active: dict, desktop_pnp: list, linux_drm: dict | None = None) -> None:
+    """Sets g["drives_display"] (True / False) on the cards that can be told, from nvidia-smi (NVIDIA), Linux DRM
+    connectors (AMD/Intel on Linux with strict connector precedence over `boot_vga`, #11485), and the Windows adapters
+    that have a desktop resolution (AMD and Intel, matched by PCI device id; two cards of one model are not told apart:
+    left unknown).  A card left without the key is unknown, and the app treats an unknown card as one that drives a display."""
+    desk = [str(p).upper() for p in (desktop_pnp or ())]
+    drm_bus = (linux_drm or {}).get("by_bus") or {}
+    drm_render = (linux_drm or {}).get("by_render") or {}
+    drm_dev = (linux_drm or {}).get("by_dev") or {}
+    vendor_hex = {"amd": 0x1002, "nvidia": 0x10DE, "intel": 0x8086}
     for g in gpus:
         if g.get("vendor") == "nvidia" and g.get("index") in nvidia_active:
             # #4641: On Windows, nvidia-smi display_active reports Disabled even for cards driving displays.
@@ -3301,6 +3415,18 @@ def mark_display(gpus: list, nvidia_active: dict, desktop_pnp: list) -> None:
                         continue
                 continue
             g["drives_display"] = nvidia_active[g["index"]]
+        elif linux_drm is not None and g.get("vendor") in ("amd", "intel"):
+            bus = str(g.get("pci_bus") or g.get("bus") or "").strip().lower()
+            rmin = g.get("render_minor")
+            vh = vendor_hex.get(str(g.get("vendor") or "").lower())
+            if bus and bus in drm_bus:
+                g["drives_display"] = bool(drm_bus[bus])
+            elif isinstance(rmin, int) and rmin in drm_render:
+                g["drives_display"] = bool(drm_render[rmin])
+            elif vh is not None and isinstance(g.get("pci_id"), int) and (vh, g["pci_id"]) in drm_dev:
+                twins = [x for x in gpus if x.get("vendor") == g.get("vendor") and x.get("pci_id") == g["pci_id"]]
+                if len(twins) == 1:
+                    g["drives_display"] = bool(drm_dev[(vh, g["pci_id"])])
         elif g.get("vendor") == "amd" and isinstance(g.get("pci_id"), int) and desktop_pnp is not None and desktop_pnp:
             tag = f"DEV_{g['pci_id']:04X}"
             twins = [x for x in gpus if x.get("vendor") == "amd" and x.get("pci_id") == g["pci_id"]]
@@ -3344,7 +3470,8 @@ def kfd_gpus(sysfs: str = "/sys") -> list:
         if ver == 0 or simd == 0:
             continue
         arch = f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}"
-        dev = Path(sysfs) / f"class/drm/renderD{props.get('drm_render_minor', '').strip()}/device"
+        rmin_raw = props.get("drm_render_minor", "").strip()
+        dev = Path(sysfs) / f"class/drm/renderD{rmin_raw}/device"
         try:
             vram = int((dev / "mem_info_vram_total").read_text()) / 2 ** 30
         except (OSError, ValueError):
@@ -3353,9 +3480,23 @@ def kfd_gpus(sysfs: str = "/sys") -> list:
             name = (dev / "product_name").read_text().strip() or f"AMD Radeon ({arch})"
         except OSError:
             name = f"AMD Radeon ({arch})"
+        extra: dict = {}
+        if rmin_raw.isdigit():
+            extra["render_minor"] = int(rmin_raw)
+        try:
+            for uline in (dev / "uevent").read_text(encoding="utf-8", errors="replace").splitlines():
+                if uline.startswith("PCI_SLOT_NAME="):
+                    extra["pci_bus"] = uline.split("=", 1)[1].strip().lower()
+                    break
+        except OSError:
+            pass
+        try:
+            extra["pci_id"] = int((dev / "device").read_text(encoding="utf-8").strip(), 0)
+        except (OSError, ValueError):
+            pass
         ok = arch in KFD_SUPPORTED
         out.append({"index": len(out), "name": name, "vram_gb": round(vram, 1), "arch": arch, "driver": "amdgpu", "vendor": "amd",
-                    "usable": ok, "problem": None if ok else f"not supported - Strata's AMD backend does not list {arch}"})
+                    "usable": ok, "problem": None if ok else f"not supported - Strata's AMD backend does not list {arch}", **extra})
     return out
 
 

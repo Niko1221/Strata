@@ -2293,6 +2293,25 @@ def declared_type(prop, depth: int = 0):
 _SKIP = object()          # #5493: coerce_value's "leave this parameter out"
 
 
+def sanitize_json_value(value):
+    """#11177: recursively replace non-finite floats (NaN, Infinity, -Infinity) inside containers with None (JSON null)
+    so serialized tool arguments are always valid RFC 8259 JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [sanitize_json_value(v) for v in value]
+    return value
+
+
+def safe_json_dumps(value, *, ensure_ascii: bool = False, **kw) -> str:
+    """#11177: json.dumps with allow_nan=False after sanitizing any NaN/Infinity floats to null."""
+    return json.dumps(sanitize_json_value(value), ensure_ascii=ensure_ascii, allow_nan=False, **kw)
+
+
 def _declares(declared, kind: str) -> bool:
     return declared == kind or (isinstance(declared, list) and kind in declared)
 
@@ -2329,12 +2348,14 @@ def coerce_value(value: str, declared, notes: list | None = None):
             return value
         if notes is not None:
             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
-        return v
+        return sanitize_json_value(v)
     if isinstance(v, float) and not math.isfinite(v):
         return value
+    if isinstance(v, (dict, list)):
+        v = sanitize_json_value(v)
     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
         try:
-            return json.loads(v)
+            return sanitize_json_value(json.loads(v))
         except ValueError:
             return coerce_value(v, declared, notes)
     return v
@@ -2592,7 +2613,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
         raise ValueError("malformed tool call: no readable parameter: " + body[:80])
     if recover and unwrap_arguments(args, props):
         args, written = args["arguments"], {}
-    repaired = repair_arguments(args, schema, notes)
+    repaired = sanitize_json_value(repair_arguments(args, schema, notes))
     if repaired != args:
         written = {k: t for k, t in written.items() if k in repaired and repaired[k] == args.get(k)}
         args = repaired
@@ -2602,7 +2623,7 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
 def _template_json(value) -> str | None:
     """How the chat templates write a non-string argument: transformers' tojson (ChatTemplate's own filter)."""
     try:
-        return json.dumps(value, ensure_ascii=False)
+        return safe_json_dumps(value, ensure_ascii=False)
     except (TypeError, ValueError):
         return None
 
@@ -2811,6 +2832,7 @@ class OutputParser:
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._force_think_end = False   # server-injected </think> (reasoning_close_retry / wrap-up): never a quoted tag
         self._special_think_tail: int | None = None   # distance from end of self.buf for a dedicated special </think> token (Qwen4 248069)
+        self.strict_think_end = False   # #10440: when True (tokenizer has a dedicated </think> token ID), literal non-special </think> text never ends thinking
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
         self._call_open = CALL_START # the opener text consumed when entering call/json/invoke (restored if cut off or invalid)
         self._reset_scan()
@@ -3532,11 +3554,11 @@ class OutputParser:
             held = held["arguments"]
         # #6285: the held parameters are the ones a repair can change (a plain string streams as it is), so the call
         # streamed to the client is the call the final event carries
-        held = repair_arguments(held, self.schemas.get(self.scall.name))
+        held = sanitize_json_value(repair_arguments(held, self.schemas.get(self.scall.name)))
         for k, v in held.items():               # #5493: the non-string parameters, each once, the later write
             if self.display_filter is not None:
                 v = self.display_filter.convert_value(k, v)
-            tail += ("" if self.sfirst else ",") + json.dumps(k) + ":" + json.dumps(v, ensure_ascii=False)
+            tail += ("" if self.sfirst else ",") + json.dumps(k) + ":" + safe_json_dumps(v, ensure_ascii=False)
             self.sfirst = False
         self.sheld = {}
         tail += "}"
@@ -3785,7 +3807,9 @@ class OutputParser:
                             return out
                         self.state, self.rkind = "rcall", dialect[1]
                         self.rfc = dialect[1] == "fc"
-                    elif self.buf.startswith(THINK_END):
+                    elif self.buf.startswith(THINK_END) and (
+                            not self.strict_think_end or self._force_think_end
+                            or (self._special_think_tail is not None and len(self.buf) == self._special_think_tail)):
                         out += self._release(True)
                     elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf) \
                             or (self.recover and self.schemas and (
@@ -3842,7 +3866,10 @@ class OutputParser:
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
                 is_special_end = self._special_think_tail is not None and (len(self.buf) - i) == self._special_think_tail
-                quoted = False if (self._force_think_end or is_special_end) else self._quoted_think_end(i)
+                if self.strict_think_end and not (self._force_think_end or is_special_end):
+                    quoted = True                    # #10440: tokenizer has a dedicated </think> token ID; literal text </think> stays in reasoning
+                else:
+                    quoted = False if (self._force_think_end or is_special_end) else self._quoted_think_end(i)
                 if quoted is None:                   # held like a partial tag until the character after it is here
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))

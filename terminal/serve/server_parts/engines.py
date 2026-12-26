@@ -448,7 +448,9 @@ def btrace(*a):
 # the process may stay alive and even print DONE, but it must not take another request.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
-                  "ERR verify: the GPU stopped waiting")
+                  "ERR verify: the GPU stopped waiting",
+                  "ERR pinned-memory-exhausted", "ERR pinned memory exhausted",
+                  "ERR fatal GPU error: pinned-memory-exhausted")
 
 
 def parse_engine_stage_line(line: str) -> list[dict] | None:
@@ -698,13 +700,28 @@ class VisionNoRoom(RuntimeError):
         self.room = room
 
 
+def _uses_main_first_order(cfg: dict) -> bool:
+    """#8540: engines that do NOT use `--layer-split` (peer-device / non-split multi-GPU) load the model on ordinal 0
+    (Main) and use ordinal 1+ as Helper/Peer. Layer-split engines place Main LAST (output head + drafter stage)."""
+    arch = str(cfg.get("arch") or "").lower()
+    args = [str(a) for a in (cfg.get("args") or ())]
+    if arch in ("nemochonk", "muse-glimmer", "hy4-flash", "qwen35moe"):
+        return True
+    return "--peer-device" in args or "--hy4-peer-device" in args
+
+
 def gpu_list(cfg: dict) -> list[int]:
     """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
     numbers them; [] when it names none."""
     roles, _ = gpu_roles.saved_roles(cfg)       # "gpu_roles" (Main / Helper / Off per card) wins unless "gpu" was edited by hand
     if roles is not None:
         legacy = _gpu_numbers(cfg.get("gpu"))
-        return legacy if legacy else gpu_roles.engine_order(roles)     # Main LAST; Off cards left out; [] when every card is Off
+        cards = legacy if legacy else gpu_roles.engine_order(roles)     # Main LAST; Off cards left out; [] when every card is Off
+        if len(cards) > 1 and _uses_main_first_order(cfg):
+            main_id = next((i for i, r in roles.items() if r == "main"), None)
+            if main_id is not None and main_id in cards and cards[0] != main_id:
+                cards = [main_id] + [i for i in cards if i != main_id]
+        return cards
     return _gpu_numbers(cfg.get("gpu"))
 
 
@@ -819,11 +836,12 @@ def layer_split_value(cfg: dict) -> str:
 
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
-    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
-    NemoChonk (ncx) never uses --layer-split (#10329)."""
-    if str(cfg.get("arch") or "").lower() in ("nemochonk", "muse-glimmer"):
+    --peer-device / --hy4-peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
+    NemoChonk (ncx), Muse-Glimmer, and Hy4.1-Flash never use --layer-split (#10329)."""
+    if str(cfg.get("arch") or "").lower() in ("nemochonk", "muse-glimmer", "hy4-flash"):
         return False
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+    args = cfg.get("args") or ()
+    return len(gpu_list(cfg)) > 1 and "--peer-device" not in args and "--hy4-peer-device" not in args
 
 
 def own_path_context_warning(cfg: dict, args: list, vram_mib: float | None) -> str | None:
