@@ -14,8 +14,8 @@
 // n_embd -> n_vocab, on the final mixer's output that the head reads): its slot follows the layers' (LoraTarget).
 // Several files are summed: their ranks are stacked,
 // each B already multiplied by its own s.  A and B stay fp32 on every device that runs the layer (tens of MB), the
-// products are fp32.  Off unless an adapter is loaded; a loaded one is switched per request through a device flag,
-// so the captured graphs are the same either way.  With the flag off the projection's output is untouched: the
+// products are fp32.  Off unless an adapter is loaded; the kernels read a device on/off flag (on once uploaded;
+// --serve does not switch it per request), so the captured graphs are the same either way.  With the flag off the projection's output is untouched: the
 // result is bit-identical to the engine without an adapter.  The MTP draft layer never has one (it drafts; the
 // verified tokens are the adapted model's).
 #pragma once
