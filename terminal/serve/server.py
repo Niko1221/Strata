@@ -7964,6 +7964,8 @@ class Service:
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         loop_wrap = False       # a loop closed like the budget (no effort sentence to swap)
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        want_raw_meta = bool(raw and ((sampling or {}).get("return_token_ids") or top_logprobs(sampling or {}) is not None))
+        held_raw = []                                   # (token_id, piece_len) buffered while stops.held is non-empty
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -8162,6 +8164,14 @@ class Service:
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
+                                    if want_raw_meta:
+                                        if stops is not None and stops.hit is None and stops.held:
+                                            tail_txt = stops.flush()
+                                            emit_ids = [tid for tid, _ in held_raw]
+                                            held_raw.clear()
+                                            if tail_txt or emit_ids:
+                                                yield "raw_token", {"ids": emit_ids, "text": tail_txt, "eos": False}
+                                        yield "raw_token", {"ids": [t], "text": "", "eos": True}
                                     break
                                 raw_ids.append(t)
                                 seg.append(t)
@@ -8187,12 +8197,51 @@ class Service:
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
-                                    yield "event", ev
-                                if evs:
-                                    last_out = time.perf_counter()
-                                elif time.perf_counter() - last_out >= KEEPALIVE_S:
-                                    last_out = time.perf_counter()
-                                    yield "ping", None
+                                    if not want_raw_meta:
+                                        yield "event", ev
+                                if want_raw_meta:
+                                    raw_txt = "".join(ev.text or "" for ev in evs if ev.kind in ("content", "reasoning"))
+                                    if raw_txt:
+                                        answered = True
+                                    if stops is None:
+                                        yield "raw_token", {"ids": [t], "text": raw_txt, "eos": False}
+                                        last_out = time.perf_counter()
+                                    else:
+                                        held_raw.append((t, len(piece)))
+                                        if stops.hit is not None:
+                                            # Keep only tokens contributing to pre-stop raw_txt; drop stop-sequence tokens.
+                                            emit_ids, consumed = [], 0
+                                            while held_raw and consumed < len(raw_txt):
+                                                ht, hlen = held_raw.pop(0)
+                                                emit_ids.append(ht)
+                                                consumed += hlen
+                                            held_raw.clear()
+                                            if raw_txt or emit_ids:
+                                                yield "raw_token", {"ids": emit_ids, "text": raw_txt, "eos": False}
+                                                last_out = time.perf_counter()
+                                        elif not stops.held:
+                                            emit_ids = [tid for tid, _ in held_raw]
+                                            held_raw.clear()
+                                            yield "raw_token", {"ids": emit_ids, "text": raw_txt, "eos": False}
+                                            last_out = time.perf_counter()
+                                        elif raw_txt:
+                                            emit_ids, consumed = [], 0
+                                            while held_raw and consumed < len(raw_txt):
+                                                ht, hlen = held_raw.pop(0)
+                                                emit_ids.append(ht)
+                                                consumed += hlen
+                                            if raw_txt or emit_ids:
+                                                yield "raw_token", {"ids": emit_ids, "text": raw_txt, "eos": False}
+                                                last_out = time.perf_counter()
+                                        elif time.perf_counter() - last_out >= KEEPALIVE_S:
+                                            last_out = time.perf_counter()
+                                            yield "ping", None
+                                else:
+                                    if evs:
+                                        last_out = time.perf_counter()
+                                    elif time.perf_counter() - last_out >= KEEPALIVE_S:
+                                        last_out = time.perf_counter()
+                                        yield "ping", None
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
@@ -8752,8 +8801,15 @@ class Service:
                 rejected.append(entry)
         if stops is not None and stops.hit is None and stops.held:
             # the held tail was not a stop string after all
-            for ev in hold.push([Event("content", stops.flush())]):
-                yield "event", ev
+            tail_txt = stops.flush()
+            if want_raw_meta:
+                emit_ids = [tid for tid, _ in held_raw]
+                held_raw.clear()
+                if tail_txt or emit_ids:
+                    yield "raw_token", {"ids": emit_ids, "text": tail_txt, "eos": False}
+            else:
+                for ev in hold.push([Event("content", tail_txt)]):
+                    yield "event", ev
         if image_prompt_tokens > len(ids):
             prompt_total = image_prompt_tokens
         else:
@@ -10496,16 +10552,22 @@ def make_handler(svc: Service):
             """OpenAI legacy text completions over a caller-tokenized prompt (no chat template)."""
             req = svc.with_shared(req, "openai")
             prompt = req.get("prompt")
-            if not isinstance(prompt, str):
-                raise ValueError("prompt must be a string")
+            if isinstance(prompt, str):
+                prompt_is_ids = False
+            elif isinstance(prompt, list) and prompt and all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in prompt):
+                prompt_is_ids = True
+            else:
+                raise ValueError("prompt must be a string or a non-empty list of token ids")
             for key in ("n", "best_of"):
                 value = req.get(key, 1)
                 if value != 1:
                     raise ValueError(f"{key} must be 1 (the server generates one sequence at a time)")
             if req.get("suffix") not in (None, ""):
                 raise ValueError("suffix is not supported")
-            if req.get("logprobs") is not None:
-                raise ValueError("logprobs are not supported")
+            req_lp = req.get("logprobs")
+            want_lp = top_logprobs(req) is not None
+            if req_lp is not None and req_lp is not False and not want_lp:
+                raise ValueError("logprobs must be a boolean or an integer in 0..20")
             stream_options = req.get("stream_options")
             if stream_options is not None:
                 if not isinstance(stream_options, dict) or set(stream_options) - {"include_usage"}:
@@ -10520,9 +10582,9 @@ def make_handler(svc: Service):
             if isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "disabled":
                 thinking = False
             # Raw clients may be resuming content after an already closed reasoning block.
-            thinking = thinking and prompt.rfind("<think>") > prompt.rfind(THINK_END)
+            thinking = (not prompt_is_ids) and thinking and prompt.rfind("<think>") > prompt.rfind(THINK_END)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
-            ids = svc.tok.encode(prompt, parse_special=True)
+            ids = list(prompt) if prompt_is_ids else svc.tok.encode(prompt, parse_special=True)
             try:
                 max_new = token_limit(req.get("max_tokens"), "max_tokens") or 0
             except (TypeError, ValueError):
@@ -10535,6 +10597,21 @@ def make_handler(svc: Service):
             self._watch_client(cancel)
             svc.validate_loop_request(req)
             svc.load()
+            refuse_for_split(svc.engine, req)
+            if want_lp and batch_slots_on(svc.engine) and max_new != 1:
+                raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
+                                 'run the server without "--parallel" for longer replies')
+            n_vocab = len(getattr(svc.tok, "tokens", ())) or None
+            if prompt_is_ids and n_vocab:
+                bad_prompt = [i for i in prompt if i >= n_vocab]
+                if bad_prompt:
+                    raise ValueError(f"prompt: token id {bad_prompt[0]} is outside the vocabulary "
+                                     f"(0..{n_vocab - 1})")
+            if want_lp and n_vocab:
+                bad = [i for i in allowed_ids(req) if i >= n_vocab]
+                if bad:
+                    raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
+                                     f"(0..{n_vocab - 1})")
             model = svc.model_for(req)
             cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
             max_new = max_new if max_new > 0 else None
@@ -10553,15 +10630,38 @@ def make_handler(svc: Service):
                     raise ValueError(f"request exceeds the context window: prompt + max_tokens exceeds context "
                                      f"(at most {room} tokens here)")
                 max_new = room
+            return_token_ids = bool(req.get("return_token_ids"))
+            as_tok_ids = bool(req.get("return_tokens_as_token_ids"))
+            lp_reader = (
+                LogprobEntries(svc, allowed_ids(req), cancel, as_token_ids=as_tok_ids, include_stop=as_tok_ids)
+                if want_lp else None
+            )
 
             def chunks():
                 try:
                     if req.get("echo"):
+                        echo_txt = svc.tok.decode(ids) if prompt_is_ids else prompt
                         yield {"id": cid, "object": "text_completion", "created": created, "model": model,
-                               "choices": [{"text": prompt, "index": 0, "logprobs": None, "finish_reason": None}]}
+                               "choices": [{"text": echo_txt, "index": 0, "logprobs": None, "finish_reason": None}]}
                     for kind, value in svc.run(ids, thinking, None, max_new, req, cancel, raw=True):
                         if kind == "ping":
                             yield None
+                        elif kind == "raw_token":
+                            tids, txt, is_eos = value["ids"], value["text"], value["eos"]
+                            lp_obj = (
+                                LogprobEntries.to_completions(lp_reader.take(svc.engine, limit=len(tids)))
+                                if lp_reader is not None and tids else None
+                            )
+                            if is_eos:
+                                if lp_obj is not None:
+                                    yield {"id": cid, "object": "text_completion", "created": created, "model": model,
+                                           "choices": [{"text": "", "index": 0, "logprobs": lp_obj, "finish_reason": None}]}
+                                continue
+                            choice = {"text": txt, "index": 0, "logprobs": lp_obj, "finish_reason": None}
+                            if return_token_ids:
+                                choice["token_ids"] = list(tids)
+                            yield {"id": cid, "object": "text_completion", "created": created, "model": model,
+                                   "choices": [choice]}
                         elif kind == "event":
                             if value.kind in ("content", "reasoning") and value.text:
                                 yield {"id": cid, "object": "text_completion", "created": created, "model": model,
@@ -10569,11 +10669,26 @@ def make_handler(svc: Service):
                                                     "finish_reason": None}]}
                         elif kind == "done":
                             completion_tokens = value["completion_tokens"]
-                            yield {"id": cid, "object": "text_completion", "created": created, "model": model,
-                                   "choices": [{"text": "", "index": 0, "logprobs": None,
-                                                "finish_reason": {"cancel": "stop"}.get(value["finish"], value["finish"])}],
-                                   "usage": {"prompt_tokens": len(ids), "completion_tokens": completion_tokens,
-                                             "total_tokens": len(ids) + completion_tokens}}
+                            timings = value.get("timings")
+                            usage = {"prompt_tokens": len(ids), "completion_tokens": completion_tokens,
+                                     "total_tokens": len(ids) + completion_tokens,
+                                     "prompt_tokens_details": {"cached_tokens": int(value.get("reused") or 0)}}
+                            end_chunk = {
+                                "id": cid, "object": "text_completion", "created": created, "model": model,
+                                "choices": [{"text": "", "index": 0, "logprobs": None,
+                                             "finish_reason": {"cancel": "stop"}.get(value["finish"], value["finish"])}],
+                                "usage": usage,
+                            }
+                            if isinstance(timings, dict):
+                                end_chunk["timings"] = timings
+                                if timings.get("draft_n") is not None:
+                                    end_chunk["metrics"] = {
+                                        "speculative_decoding": {
+                                            "num_draft_tokens": int(timings["draft_n"]),
+                                            "num_accepted_draft_tokens": int(timings.get("draft_n_accepted") or 0),
+                                        }
+                                    }
+                            yield end_chunk
                 finally:
                     cancel.set() if self.watch_done is None else None
 
@@ -10581,17 +10696,29 @@ def make_handler(svc: Service):
             stream = bool(req.get("stream"))
             if not stream:
                 text = []
+                out_ids = []
+                lp_acc = {"tokens": [], "token_logprobs": [], "top_logprobs": []} if want_lp else None
                 last = None
                 for item in stream_chunks:
                     if item is not None:
                         if "usage" in item:
                             last = item
                         else:
-                            text.append(item["choices"][0]["text"])
+                            ch0 = item["choices"][0]
+                            text.append(ch0["text"])
+                            if return_token_ids and ch0.get("token_ids"):
+                                out_ids.extend(ch0["token_ids"])
+                            if lp_acc is not None and isinstance(ch0.get("logprobs"), dict):
+                                for k in ("tokens", "token_logprobs", "top_logprobs"):
+                                    lp_acc[k].extend(ch0["logprobs"].get(k) or [])
                 result = last or {"id": cid, "object": "text_completion", "created": created, "model": model,
                                   "choices": [{"index": 0, "text": "", "logprobs": None, "finish_reason": "length"}],
                                   "usage": {"prompt_tokens": len(ids), "completion_tokens": 0, "total_tokens": len(ids)}}
                 result["choices"][0]["text"] = "".join(text)
+                if return_token_ids:
+                    result["choices"][0]["token_ids"] = out_ids
+                if lp_acc is not None and lp_acc["tokens"]:
+                    result["choices"][0]["logprobs"] = lp_acc
                 self._json(200, result)
                 return
             self._sse()
@@ -10600,7 +10727,7 @@ def make_handler(svc: Service):
                     if item is None:
                         self.wfile.write(b": keep-alive\n\n")
                     elif stream_options and stream_options.get("include_usage") and "usage" in item:
-                        head = {k: v for k, v in item.items() if k != "usage"}
+                        head = {k: v for k, v in item.items() if k not in ("usage", "timings", "metrics")}
                         tail = {**item, "choices": []}
                         for part in (head, tail):
                             self.wfile.write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
