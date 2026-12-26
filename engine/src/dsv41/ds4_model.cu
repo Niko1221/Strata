@@ -1586,6 +1586,12 @@ struct Model::Impl {
     std::mutex pf_mu;
     std::condition_variable pf_cv;
     std::vector<std::pair<const void*, size_t>> pf_q;
+    // cross-token file-expert prefetch (DS4_TOK_PF=1, opt-in; see token_prefetch): state owned by the service thread
+    // alone (serve_lane and the cpu_experts_* it calls); the prefetch thread only sees pf_q under pf_mu
+    std::vector<std::pair<int, int>> tp_prev, tp_cur;    // previous / current decode token's file-expert picks (layer, expert)
+    std::vector<std::vector<uint32_t>> tp_mark;          // [layer][expert]: tp_tok of the token that prefetched it at its start
+    uint32_t tp_tok = 0;                                 // serial of the decode token being served (0 before the first)
+    int tp_last_layer = -1;                              // last layer index served in this token (-1: no token open)
     // the expert cache: swaps prepared on threads of their own (DS4_CACHE_THREADS, 1 by default - 4 measured no faster
     // on one V100 - more for a PC to try: each its staging buffers and
     // copy streams), switched between windows
@@ -8942,9 +8948,15 @@ struct Model::Impl {
         const float lim = g.lim;
         if (!mmap_warm_all) {
             std::vector<std::pair<const void*, size_t>> want;
+            static const bool tp_ack = std::getenv("DS4_TOK_PF") != nullptr && std::atoi(std::getenv("DS4_TOK_PF")) != 0;
             for (const Ent& en : ents)
-                if (!store && (l.ram.empty() || l.ram[(size_t) en.e] < 0))
+                if (!store && (l.ram.empty() || l.ram[(size_t) en.e] < 0)) {
+                    // (already handed to the background prefetch thread at this token's start: don't walk it again here)
+                    if (tp_ack && tp_tok != 0 && (size_t) l.il < tp_mark.size() && (size_t) en.e < tp_mark[(size_t) l.il].size() &&
+                        tp_mark[(size_t) l.il][(size_t) en.e] == tp_tok)
+                        continue;
                     for (int r = 0; r < 3; ++r) want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
+                }
             static const bool pf_all = std::getenv("DS4_IQ_PF_COLD") == nullptr || std::atoi(std::getenv("DS4_IQ_PF_COLD")) == 0;
 #if defined(__APPLE__)
             if (pf_all && ds4_dbg("DS4_CPU_LOG")) {
@@ -10178,6 +10190,63 @@ struct Model::Impl {
         pf_cv.notify_one();
     }
 
+    // Cross-token file-expert prefetch (DS4_TOK_PF=1, default off).  On RAM-tight hosts where CPU-lane experts stream from
+    // the model files (store == nullptr, as for cpu_experts_iq's prefetch), the per-layer prefetch in cpu_experts_iq asks for
+    // a layer's experts only once that layer's routing is known: the page walks (PrefetchVirtualMemory / madvise) run on the
+    // critical lane thread and each cold matrix gets only about a layer's compute time to arrive.  Consecutive tokens of one
+    // sequence reuse much of their routing, and unlike a gate guess the previous token's picks are exact: at the first
+    // CPU-lane request of a decode token (its layer index wraps to <= the previous request's), queue the previous token's
+    // file experts to the background prefetch thread, which already walks them with os::prefetch_cold off the critical path,
+    // and skip them in cpu_experts_iq's synchronous prefetch.  Only OS page residency changes; outputs are unaffected.
+    void token_prefetch(int li, const Req& r, int T) {
+        static const bool on = std::getenv("DS4_TOK_PF") != nullptr && std::atoi(std::getenv("DS4_TOK_PF")) != 0;
+        if (!on) return;
+        if (T != 1 || store != nullptr) {   // prompt/spec windows and RAM-store setups keep their own read-ahead paths
+            tp_prev.clear();
+            tp_cur.clear();
+            tp_last_layer = -1;
+            return;
+        }
+        if (tp_mark.empty()) {
+            tp_mark.resize(L.size());
+            for (size_t i = 0; i < L.size(); ++i) tp_mark[i].assign((size_t) L[i].n_exp, 0);
+        }
+        if (tp_last_layer < 0 || li <= tp_last_layer) {   // first served layer of a new token (layers strictly increase within one)
+            ++tp_tok;
+            if (tp_tok == 0) {   // wrap of the 32-bit serial: restart marks cleanly
+                for (auto& m : tp_mark) std::fill(m.begin(), m.end(), 0);
+                tp_tok = 1;
+            }
+            tp_prev.swap(tp_cur);
+            tp_cur.clear();
+            std::vector<std::pair<const void*, size_t>> want;
+            for (const auto& pv : tp_prev) {
+                const int pl = pv.first, e = pv.second;
+                if (pl < 0 || pl >= (int) L.size()) continue;
+                const Layer& l = L[(size_t) pl];
+                if (e < 0 || e >= l.n_exp || e >= (int) l.slot.size() || !file_read(l, e)) continue;
+                uint32_t& mk = tp_mark[(size_t) pl][(size_t) e];
+                if (mk == tp_tok) continue;   // already queued for this token
+                mk = tp_tok;
+                for (int q = 0; q < 3; ++q) want.push_back({mx_mat(l, e, q), mx_part_bytes(l, q)});
+            }
+            if (!want.empty()) {
+                {
+                    std::lock_guard<std::mutex> lk(pf_mu);
+                    pf_q.insert(pf_q.end(), want.begin(), want.end());
+                }
+                pf_cv.notify_one();
+            }
+        }
+        const Layer& lc = L[(size_t) li];
+        for (int i = 0; i < lc.k_exp; ++i) {
+            const int e = r.ids[0][i];
+            if (e >= 0 && e < lc.n_exp && e < (int) lc.slot.size() && file_read(lc, e))
+                tp_cur.push_back({li, e});
+        }
+        tp_last_layer = li;
+    }
+
     // the decode path's host side: each published routing in turn - its CPU lane experts (if any) into the answer's
     // part, then the answer's seq.  Spins while requests come (a token's 40 layers), naps after 2 ms without one.
     void serve_lane() {
@@ -10215,6 +10284,7 @@ struct Model::Impl {
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0;
             if (li >= 0 && li < (int) L.size()) {
                 Layer& l = L[(size_t) li];
+                token_prefetch(li, r, T);
                 uint32_t* pr = prof.data() + (size_t) li * g.n_exp;
                 ents.clear();
                 if (store && li > 0 && li < g.nl) store->cancel_stale(li - 1);   // (guesses for layers the token has passed: dropped unread)
