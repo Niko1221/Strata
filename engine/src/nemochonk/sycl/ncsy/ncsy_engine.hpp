@@ -6,6 +6,7 @@
 // =============================================================================
 #include "ncsy_kernels.hpp"
 #include "ncsy_iq_esimd.hpp"
+#include "ncsy_xe2.hpp"
 #include "ncsy_xmx.hpp"
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_cpu_moe.hpp"
@@ -215,6 +216,7 @@ public:
     bool has_e8p = false;
     bool exp_host_soa = false;          // true when GGUF Tier-1 pinned exp_host slabs are pre-transposed to SOA-16
     IqTables iq_tbl{};                  // 33 KB device USM GGUF IQ* codebook tables
+    Xe2State xe2{};                     // Wave-3 Intel Arc Pro B70/B580 ESIMD adapters (strictly A/B-gated)
     Q81Blk* iq_qraw = nullptr;          // quantized activations for ESIMD IQ* decode/verify MoE
     Q81Tile8* iq_qt8 = nullptr;         // 8-row XMX tiles for ESIMD IQ* dense + bucketed prefill MoE (aliases iq_qraw arena)
     Q81Tile8Split* iq_qsp8 = nullptr;   // unused (in-register in_halves DPAS)
@@ -257,8 +259,12 @@ public:
     bool pf_early_active = false;
     float *y1 = nullptr, *xall = nullptr;
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
-    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: ESIMD Xe2 INT8 XMX for GGUF IQ*/R4, XMX (int8/fp16 DPAS) for .strata prefill, vectorized GEMV for .strata decode
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: Wave-3 Xe2 IQX/IQA, Wave-2 ESIMD Xe2 INT8 XMX, XMX (int8/fp16 DPAS), vectorized GEMV
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (is_xe2_iq(code)) {
+            if (xe2.iq_gemm(q, code, W, X, Y, M, N, K)) return;
+            throw std::runtime_error("xe2 iq_gemm failed for code " + std::to_string(code));
+        }
         if (is_r4_soa(code) || is_native_soa(code)) {
             if (M == 1) {
                 iq_quant_x(q, X, 1, K, iq_qraw, nullptr, nullptr);
@@ -463,10 +469,24 @@ public:
 
     template <class T>
     T* dalloc(size_t n) {
-        void* p = sycl::malloc_device(n * sizeof(T), q);
-        if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(n * sizeof(T) / 1048576) + " MiB)");
-        tracked_bytes += n * sizeof(T);
+        const size_t bytes = n * sizeof(T);
+        void* p = bytes > 0 ? sycl::aligned_alloc_device(64, bytes, q) : sycl::malloc_device(64, q);
+        if (!p) throw std::runtime_error("device allocation failed (" + std::to_string(bytes / 1048576) + " MiB)");
+        tracked_bytes += bytes;
         return static_cast<T*>(p);
+    }
+
+    // 1-launch Wave-3 fused F32 router (when NCSY_XE2_ROUTER=1) or standard 2-launch gate + moe_route
+    void route_moe(const std::string& pf, const float* x_in, int Tn) {
+        const Tensor& tg = T(pf + "gate.weight");
+        const float* bias_d = reinterpret_cast<const float*>(T(pf + "router_biases").dev);
+        if (xe2.router_on && tg.code == C_F32 && !tg.fwht &&
+            xe2.fused_router_f32(q, reinterpret_cast<const float*>(tg.dev), x_in, bias_d, glog, idx_d, wts,
+                                 Tn, tg.rows, tg.cols, 10, 3.16f)) {
+            return;
+        }
+        mm(tg.code, tg.dev, tg.rows, tg.cols, x_in, glog, Tn);
+        moe_route(q, glog, bias_d, idx_d, wts, Tn, 3.16f);
     }
 
     size_t tracked_bytes = 0;  // device bytes allocated through dalloc

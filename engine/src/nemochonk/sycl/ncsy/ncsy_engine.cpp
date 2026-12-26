@@ -38,7 +38,9 @@ Engine::Engine()
     trunk_graph_on = std::getenv("NCSY_NO_TRUNK_GRAPH") == nullptr;
 }
 
-Engine::~Engine() = default;
+Engine::~Engine() {
+    xe2.free_all(q);
+}
 
 static double sigm(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
@@ -244,12 +246,13 @@ void Engine::load(const Opts& op) {
     }
     // upload the trunk (everything except what the host reads itself) into one device arena
     const double t0 = now_s();
-    // S8_K and S4_K trunk matrices are repacked into C_S8R / C_S4R; GGUF IQ*/Q4_K/Q8_0 trunk matrices into SOA-16 / lossless R4_SOA16
+    xe2.init(q, CH, is_gguf);
+    // S8_K and S4_K trunk matrices are repacked into C_S8R / C_S4R; GGUF IQ*/Q4_K/Q8_0 trunk matrices into Wave-3 Xe2 IQ tiles or SOA-16 / lossless R4_SOA16
     const bool allow_s8r = !std::getenv("NCSY_NO_S8R");
     const bool allow_s4r = !std::getenv("NCSY_NO_S4R");
     const bool allow_r4_trunk = is_gguf && !std::getenv("NCSY_NO_R4") && !(o.vram_gib > 0.0 && o.vram_gib <= 14.0);
     std::unordered_map<std::string, int> wire_codes;
-    int n_s4r = 0, n_r4_trunk = 0, n_soa_trunk = 0;
+    int n_s4r = 0, n_r4_trunk = 0, n_soa_trunk = 0, n_xe2_trunk = 0;
     for (auto& kv : tens) {
         Tensor& t = kv.second;
         if (kv.first == "tok_embeddings.weight" || t.rows <= 0 || (t.cols % 256) != 0) continue;
@@ -265,9 +268,14 @@ void Engine::load(const Opts& op) {
         } else if (is_gguf && is_gguf_iq(t.code)) {
             const int wc = t.code;
             wire_codes[kv.first] = wc;
+            const int x2c = xe2.iqx_on ? xe2_iq_code_for(wc) : -1;
             const int r4c = allow_r4_trunk ? r4_code_for(wc) : -1;
             t.repack = true;
-            if (r4c >= 0) {
+            if (x2c >= 0) {
+                t.code = x2c;
+                t.bytes = Xe2State::iq_packed_bytes(x2c, t.rows, t.cols);
+                ++n_xe2_trunk;
+            } else if (r4c >= 0) {
                 t.code = r4c;
                 t.bytes = iq_mat_bytes(r4c, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
                 ++n_r4_trunk;
@@ -303,6 +311,7 @@ void Engine::load(const Opts& op) {
             tmp.resize(t.bytes);
             if (t.code == C_S8R) repack_s8k(t.host, t.rows, t.cols, tmp.data());
             else if (t.code == C_S4R) repack_s4k(t.host, t.rows, t.cols, tmp.data());
+            else if (is_xe2_iq(t.code)) xe2.iq_pack_weights(t.code, t.host, tmp.data(), t.rows, t.cols, nth_repack);
             else if (is_r4_soa(t.code)) iq_repack_mat_r4_soa16(wire_codes.at(kv.first), t.host, t.rows, t.cols, tmp.data(), nth_repack);
             else if (is_native_soa(t.code)) iq_transpose_mat_soa16(wire_codes.at(kv.first), t.host, t.rows, t.cols, tmp.data(), nth_repack);
             srcp = tmp.data();
@@ -322,8 +331,8 @@ void Engine::load(const Opts& op) {
     }
     if (is_gguf) {
         iq_tbl = iq_alloc_tables(q);
-        std::fprintf(stderr, "[ncsy] GGUF trunk %.2f GiB uploaded in %.1fs (%zu tensors: %d R4_SOA16, %d SOA-16)\n",
-                     total / 1073741824.0, now_s() - t0, tens.size(), n_r4_trunk, n_soa_trunk);
+        std::fprintf(stderr, "[ncsy] GGUF trunk %.2f GiB uploaded in %.1fs (%zu tensors: %d Xe2-IQ, %d R4_SOA16, %d SOA-16)\n",
+                     total / 1073741824.0, now_s() - t0, tens.size(), n_xe2_trunk, n_r4_trunk, n_soa_trunk);
     } else {
         std::fprintf(stderr, "[ncsy] trunk %.2f GiB uploaded in %.1fs (%zu tensors, %d native S4_K)\n",
                      total / 1073741824.0, now_s() - t0, tens.size(), n_s4r);
@@ -981,9 +990,21 @@ void Engine::alloc_state() {
         if (is_gdp_layer(lid)) gdp_idx[lid] = gi++;
         else if (has(pf + "attention.wq.weight")) dsa_idx[lid] = di++;
     }
-    for (int i = 0; i < gi; ++i) {
-        gdp_S.push_back(dalloc<float>(24 * 64 * 128));
-        gdp_prev.push_back(dalloc<float>(3 * 16896));
+    if (xe2.gdn_on) {
+        xe2.init_gdn(q, gi, CH);
+        for (int lid : lids) {
+            if (!is_gdp_layer(lid)) continue;
+            const std::string pf = "layers." + std::to_string(lid) + ".attention.";
+            const Tensor& wc = T(pf + "w_conv1d.weight");
+            const Tensor& al = T(pf + "decay.A_log");
+            xe2.upload_gdn_layer(q, gdp_idx.at(lid), wc.host, wc.code == C_F32, reinterpret_cast<const float*>(al.host));
+        }
+        tracked_bytes += xe2.gdn_work_nbytes + static_cast<size_t>(gi) * (xe2.gdn_state_nbytes + 4u * 16896u * 4u + 24u * 4u);
+    } else {
+        for (int i = 0; i < gi; ++i) {
+            gdp_S.push_back(dalloc<float>(24 * 64 * 128));
+            gdp_prev.push_back(dalloc<float>(3 * 16896));
+        }
     }
     for (int i = 0; i < di; ++i) {
         kc.push_back(dalloc<uint16_t>(static_cast<size_t>(o.max_ctx) * 256));
@@ -1039,8 +1060,12 @@ void Engine::reset() {
     pending_promos.clear();
     past = 0;
     mtp.reset_ring(0);
-    for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
-    for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
+    if (xe2.gdn_on) {
+        xe2.gdn_reset_all(q);
+    } else {
+        for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
+        for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
+    }
     q.wait();
     for (int r = 0; r < kVring; ++r) vring_used[r] = false;
     vbank_used[0] = vbank_used[1] = false;
@@ -1273,9 +1298,16 @@ void Engine::gdp_layer(int lid, int Tn) {
         static const char* const kParts[6] = {"wq.weight", "wk.weight", "wv.weight", "wgate.weight", "wdecay.weight", "wbeta.weight"};
         static const int kOffs[6] = {0, 3072, 12288, 16896, 18432, 18456};
         bool quantized = false;
+        bool xe2_quantized = false;
         auto run_part = [&](int p, float* dst) {
             const Tensor& t = T(pf + kParts[p]);
-            if (is_r4_soa(t.code) || is_native_soa(t.code)) {
+            if (is_xe2_iq(t.code)) {
+                if (!xe2_quantized) {
+                    xe2.quantize_q8k(q, xa, Tn, t.cols);
+                    xe2_quantized = true;
+                }
+                xe2.iq_gemm_prequant(q, t.code, t.dev, dst, Tn, t.rows, t.cols);
+            } else if (is_r4_soa(t.code) || is_native_soa(t.code)) {
                 if (Tn == 1) {
                     if (!quantized) {
                         iq_quant_x(q, xa, 1, t.cols, iq_qraw, nullptr, nullptr);
@@ -1303,20 +1335,25 @@ void Engine::gdp_layer(int lid, int Tn) {
     tick("gdp_in", tt); tt = now_s();
     static const int abl = std::getenv("NCSY_ABL") ? std::atoi(std::getenv("NCSY_ABL")) : 0;  // timing experiments only (wrong output)
     if (!(Tn == 1 && (abl & 16))) {
-        const Tensor& wc = T(pf + "w_conv1d.weight");
-        const bool rec = record_hist && mtp.loaded && Tn <= MtpState::HIST_SLOTS;
-        if (rec) {
-            if (wc.code == C_F32) gdp_conv_hist_f32(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
-            else gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
-            gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
-            gdp_scan_hist_esimd(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
-        } else {
-            if (wc.code == C_F32) gdp_conv_f32(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
-            else gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
-            gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
-            tick("gdp_conv_prep", tt); tt = now_s();
-            gdp_scan_esimd(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
+        if (xe2.gdn_on) {
+            xe2.gdn_run(q, gi, proj, reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), gout, Tn);
             tick("gdp_scan", tt); tt = now_s();
+        } else {
+            const Tensor& wc = T(pf + "w_conv1d.weight");
+            const bool rec = record_hist && mtp.loaded && Tn <= MtpState::HIST_SLOTS;
+            if (rec) {
+                if (wc.code == C_F32) gdp_conv_hist_f32(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
+                else gdp_conv_hist(q, proj, 18528, gdp_prev[gi], mtp.gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
+                gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+                gdp_scan_hist_esimd(q, gdp_S[gi], mtp.gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
+            } else {
+                if (wc.code == C_F32) gdp_conv_f32(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const float*>(wc.dev), co, Tn, 16896);
+                else gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(wc.dev), co, Tn, 16896);
+                gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+                tick("gdp_conv_prep", tt); tt = now_s();
+                gdp_scan_esimd(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
+                tick("gdp_scan", tt); tt = now_s();
+            }
         }
         gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
     }
@@ -1330,8 +1367,15 @@ void Engine::dsa_layer(int lid, int Tn) {
     double tt = now_s();
     // xa holds the raw normalized input; wq only needs a rotated copy if fwht is set
     bool xa_quantized = false;
+    bool xa_xe2_quantized = false;
     auto run_xa_proj = [&](const Tensor& t, float* dst) {
-        if (!t.fwht && (is_r4_soa(t.code) || is_native_soa(t.code))) {
+        if (!t.fwht && is_xe2_iq(t.code)) {
+            if (!xa_xe2_quantized) {
+                xe2.quantize_q8k(q, xa, Tn, t.cols);
+                xa_xe2_quantized = true;
+            }
+            xe2.iq_gemm_prequant(q, t.code, t.dev, dst, Tn, t.rows, t.cols);
+        } else if (!t.fwht && (is_r4_soa(t.code) || is_native_soa(t.code))) {
             if (Tn == 1) {
                 if (!xa_quantized) {
                     iq_quant_x(q, xa, 1, t.cols, iq_qraw, nullptr, nullptr);
@@ -1409,8 +1453,7 @@ void Engine::moe_layer_simple(int lid, int Tn) {
     int slot = 0;
     for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
     double t0 = now_s();
-    { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
-    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+    route_moe(pf, xa, Tn);
     { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
     std::vector<int32_t> idx(static_cast<size_t>(Tn) * 10);
     q.memcpy(idx.data(), idx_d, idx.size() * 4).wait();
@@ -1631,8 +1674,7 @@ void Engine::run_block(int bi, int Tn, int) {
         float sa[3];
         for (int s = 0; s < 3; ++s) sa[s] = hc_read(pf + "shortcut_moe_reader.read_logit", s);
         wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
-        { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
-        moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+        route_moe(pf, xa, Tn);
         { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
         ev_pf_route = q.memcpy(idx_h, idx_d, static_cast<size_t>(Tn) * 10 * sizeof(int32_t));
         pf_early_active = true;
@@ -1844,7 +1886,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     alt = st_b;
     st_m = st_m_base;
     static const bool trace = std::getenv("NCSY_TRACE") != nullptr;
-    if (async_ok && trunk_graph_on && !o.prof && !trace && !all_cb && !g_abl && want_logits && nlog == n && n >= 1 && n <= 8) {
+    if (async_ok && trunk_graph_on && !xe2.gdn_on && !o.prof && !trace && !all_cb && !g_abl && want_logits && nlog == n && n >= 1 && n <= 8) {
         if (prefill_chunk_graphed(ids, n)) return;
         cur = st_a;
         alt = st_b;
