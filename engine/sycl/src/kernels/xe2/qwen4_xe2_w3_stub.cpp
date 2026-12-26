@@ -10,6 +10,7 @@ bool qwen4_xe2_w3_supported(void*) noexcept { return false; }
 bool qwen4_xe2_w3_moe_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_gdn_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_iq_dpas_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w3_gemm_jobs_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_rmsnorm_q81_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_kvpack_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_l0_replay_enabled(void*) noexcept { return false; }
@@ -43,6 +44,17 @@ bool qwen4_xe2_w3_try_iq_gemm_f16(int, const uint8_t*, const uint16_t*, float*, 
 
 bool qwen4_xe2_w3_try_rmsnorm_q8_1(float*, const float*, const float*, float*, void*, int, int, float,
                                    void*) noexcept {
+    return false;
+}
+
+bool qwen4_xe2_w3_try_gemm_jobs(int, const Qwen4W3GemmJob*, int, const float*, int, int, void*) noexcept {
+    return false;
+}
+
+bool qwen4_xe2_w3_prewarm_kvpack(int, double, int, void*) noexcept { return false; }
+
+bool qwen4_xe2_w3_try_kvpack_q(const float*, int, int, const float*, float*, int, int, int, int, float,
+                               const int32_t*, void*) noexcept {
     return false;
 }
 

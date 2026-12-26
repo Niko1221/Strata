@@ -53,6 +53,25 @@ template <class F, int G> sycl::event run_gemm2(sycl::queue& q, const Gemm2Args&
     });
 }
 
+template <class F, int G> struct Gemm2JobsKernel {
+    static constexpr bool kTogether = true;
+    Gemm2Jobs l;
+    Slm slm;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        gemm2_job_thread<F, G>(l, (int) it.get_group(0), (int) it.get_local_id(0), slm);
+    }
+};
+
+template <class F, int G> sycl::event run_gemm2_jobs(sycl::queue& q, int width, const Gemm2Jobs& l, int groups, const Deps& deps) {
+    const size_t local = (size_t) width;
+    const size_t global = (size_t) groups * local;
+    const int slm_bytes = width * G * 512;
+    return q.submit([&](sycl::handler& h) {
+        h.depends_on(deps);
+        h.parallel_for(sycl::nd_range<1>(global, local), Gemm2JobsKernel<F, G>{l, Slm::of(h, slm_bytes)});
+    });
+}
+
 }  // namespace
 
 template <class F> sycl::event iqx(sycl::queue& q, int tokens, const IqxArgs& a, const Deps& deps) {
@@ -89,9 +108,26 @@ template <class F> sycl::event gemm2(sycl::queue& q, int tokens, const Gemm2Args
     switch (tokens) {
         case 8: return run_gemm2<F, 1>(q, a, deps);
         case 16: return run_gemm2<F, 2>(q, a, deps);
-        case 32: return run_gemm2<F, 4>(q, a, deps);
-        default: throw std::invalid_argument("xe2 gemm2: unsupported tokens per thread");
+        case 32:
+            if constexpr (!std::is_same_v<F, RawQ8_0>) return run_gemm2<F, 4>(q, a, deps);
+            break;
+        default: break;
     }
+    throw std::invalid_argument("xe2 gemm2: unsupported tokens per thread");
+}
+
+template <class F> sycl::event gemm2_jobs(sycl::queue& q, JobPlan2 p, const Gemm2Jobs& l, int groups, const Deps& deps) {
+    if (groups < 1 || p.width < 1 || p.width > 32 || !l.jobs || !l.place)
+        throw std::invalid_argument("xe2 gemm2_jobs: invalid groups/width/descriptors");
+    switch (p.tokens) {
+        case 8: return run_gemm2_jobs<F, 1>(q, p.width, l, groups, deps);
+        case 16: return run_gemm2_jobs<F, 2>(q, p.width, l, groups, deps);
+        case 32:
+            if constexpr (!std::is_same_v<F, RawQ8_0>) return run_gemm2_jobs<F, 4>(q, p.width, l, groups, deps);
+            break;
+        default: break;
+    }
+    throw std::invalid_argument("xe2 gemm2_jobs: unsupported tokens per thread");
 }
 
 template sycl::event iqx<RawIQ2_XS>(sycl::queue&, int, const IqxArgs&, const Deps&);
@@ -107,5 +143,17 @@ template sycl::event gemm2<RawIQ2_S>(sycl::queue&, int, const Gemm2Args&, const 
 template sycl::event gemm2<RawIQ2_XXS>(sycl::queue&, int, const Gemm2Args&, const Deps&);
 template sycl::event gemm2<RawQ4_K>(sycl::queue&, int, const Gemm2Args&, const Deps&);
 template sycl::event gemm2<RawIQ4_NL_Q4>(sycl::queue&, int, const Gemm2Args&, const Deps&);
+template sycl::event gemm2<RawQ4_0>(sycl::queue&, int, const Gemm2Args&, const Deps&);
+template sycl::event gemm2<RawQ8_0>(sycl::queue&, int, const Gemm2Args&, const Deps&);
+
+template sycl::event gemm2_jobs<RawIQ2_XS>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ3_XXS>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ3_S>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ2_S>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ2_XXS>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawQ4_K>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ4_NL_Q4>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawQ4_0>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawQ8_0>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
 
 }  // namespace strata::xe2
