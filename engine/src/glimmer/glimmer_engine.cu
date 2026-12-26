@@ -38,6 +38,7 @@
 #include "glimmer_tiles70.hpp"
 #include "glimmer_v70.hpp"
 #include "glimmer_vision.hpp"
+#include "glimmer_session_cache.cuh"
 #include "nc_image_ids.hpp"
 #include "nc_kernels.cuh"
 
@@ -1610,6 +1611,8 @@ struct GlimmerEngine::Impl {
         kv_corrupted = true;
     }
 
+    std::unique_ptr<GlimmerSessions> sessions;
+
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
         return ((w.sm_major > 7) || (w.sm_major == 7 && w.sm_minor >= 5)) && !disable_tc16;
     }
@@ -2871,6 +2874,10 @@ struct GlimmerEngine::Impl {
         rt_info.suffix_enabled = use_suffix;
         rt_info.fp8_prefill_active = use_fp8_prefill;
         rt_info.paged_batch_active = paged_batch_active;
+        if (options.conversation_cache_mib > 0 && model.num_gpus == 1 && !paged_batch_active && !elastic) {
+            sessions = register_glimmer_sessions(*this, kv_row_bytes_for_mode);
+            rt_info.conversation_cache_mib = options.conversation_cache_mib;
+        }
         rt_info.host_ffn_bytes = host_ffn_bytes;
         for (int d = 0; d < model.num_gpus; ++d) {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
@@ -8166,6 +8173,7 @@ void GlimmerEngine::invalidate_cache() {
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
                                        const std::function<int(int)>& clamp_fn) const {
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) return 0;
+    if (impl_->sessions) impl_->sessions->resume({expanded_ids, reuse_prefix, clamp_fn});
     int matched = match_target_prefix_ids(
         impl_->cached_prompt, expanded_ids,
         !impl_->kv_corrupted && reuse_prefix, clamp_fn,
@@ -8257,6 +8265,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo prefill_tokens while batch slots are active");
     }
+    if (pos0 == 0 && impl_->sessions) impl_->sessions->park();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -8307,6 +8316,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
         throw std::runtime_error("Cannot run solo ingest_embeddings while batch slots are active");
     }
+    if (pos0 == 0 && impl_->sessions) impl_->sessions->park();
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
     if (pos0 == 0) {
@@ -8535,6 +8545,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
         cached = match_cached_prefix(prompt_ids, true);
+    } else if (pos0_override < 0 && impl_->sessions) {
+        impl_->sessions->park();
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
