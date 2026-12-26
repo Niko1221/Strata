@@ -4613,6 +4613,27 @@ void fused_gr_q8_0_split_host(const uint8_t* blocks, uint8_t* out, int64_t rows,
         }
 }
 
+void fused_gr_dequant_q8_0_split(const uint8_t* split_q8, uint16_t* bf16_out, int64_t elements, void* stream) {
+    if (!split_q8 || !bf16_out || elements <= 0 || (elements & 31) != 0) return;
+    dpct::queue_ptr q = strata::q_of(stream);
+    const int8_t* qs = reinterpret_cast<const int8_t*>(split_q8);
+    const sycl::half* ds = reinterpret_cast<const sycl::half*>(split_q8 + (size_t) elements);
+    constexpr size_t kWg = 256;
+    const size_t n = (size_t) elements;
+    const size_t global = ((n + kWg - 1) / kWg) * kWg;
+    strata::kprof::kp(q, __FILE__, __func__, __LINE__)->parallel_for<class gr_dequant_q8_0_split_bf16>(
+        sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(kWg)),
+        [=](sycl::nd_item<1> it) {
+            const size_t idx = it.get_global_linear_id();
+            if (idx >= n) return;
+            const float val = (float) qs[idx] * (float) ds[idx >> 5];
+            uint32_t bits = sycl::bit_cast<uint32_t>(val);
+            if ((bits & 0x7fffffffu) > 0x7f800000u) bits |= 0x00400000u;
+            else bits += 0x7fffu + ((bits >> 16) & 1u);
+            bf16_out[idx] = static_cast<uint16_t>(bits >> 16);
+        });
+}
+
 void fused_gr_set_fused(int on) { gr_fused::g_override.store(on < 0 ? -1 : (on != 0 ? 1 : 0)); }
 
 // one partials buffer per queue (the verifier's and the drafter's launches never share a queue; within a queue the
@@ -5208,8 +5229,11 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
     for (int t = 0; t < n_tok; ++t) {
         m.a[t] = a[t];
         const FusedGrArgs& x = a[t];
-        if (!x.R || !x.w_norm || !x.w_down || !x.w_up || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
+        const bool have_down = x.w_down != nullptr || x.q8_down != nullptr;
+        const bool have_up = x.w_up != nullptr || x.q8_up != nullptr;
+        if (!x.R || !x.w_norm || !have_down || !have_up || !x.lo || !x.rs || !x.mixed || (x.w_inject && !x.inject_out) ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
+            x.q8_down != a[0].q8_down || x.q8_up != a[0].q8_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm) {
             std::fprintf(stderr, "fused_gr_read_multi: invalid arguments for token %d\n", t);
             std::exit(1);
@@ -5584,7 +5608,9 @@ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
 }
 
 void fused_gr_read(const FusedGrArgs& a, void* stream) {
-    if (!a.R || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs || !a.mixed ||
+    const bool have_down = a.w_down != nullptr || a.q8_down != nullptr;
+    const bool have_up = a.w_up != nullptr || a.q8_up != nullptr;
+    if (!a.R || !a.w_norm || !have_down || !have_up || !a.lo || !a.rs || !a.mixed ||
         (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev || !a.R_out)) ||
         (a.apply && a.inj_prev == a.inject_out)) {
         std::fprintf(stderr, "fused_gr_read: invalid arguments\n");
@@ -5595,7 +5621,8 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     // window's token would differ in its last bits from this kernel's. The header promises "every token's outputs
     // are bitwise fused_gr_read(a[t])" (gr_parity checks it): with those paths on, the single read IS the multi read
     // of one token (each token's sums run in the same order whatever the window size).
-    if (kDownXnTooBig || gr_down_sliced() || gr_norm_split() || gr_down_direct()) {
+    if (kDownXnTooBig || gr_down_sliced() || gr_norm_split() || gr_down_direct() ||
+        (a.q8_down != nullptr && a.q8_up != nullptr)) {
         static std::mutex mu;
         static std::unordered_map<sycl::queue*, float*> xn;
         float* scratch;
