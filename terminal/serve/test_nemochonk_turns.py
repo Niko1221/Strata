@@ -90,6 +90,27 @@ class TurnsAgainstMistralCommon(unittest.TestCase):
         text = t2.render([{"role": "user", "content": "U1"}, {"role": "user", "content": "U2"}], reasoning_effort="high")
         self.assertIn("[INST]U1[/INST][INST]U2[/INST]", text)                            # not the pinned template: no merge
 
+    def test_assistant_image_single_merged_thinking_calls_and_prefill(self):
+        img = {"type": "image", "source": "data:image/png;base64,AST_IMG"}
+        calls = [{"function": {"name": "f", "arguments": "{}"}}]
+        # D10: single assistant image in history
+        single = self.t.render([{"role": "user", "content": "q"}, {"role": "assistant", "content": [img]}, {"role": "user", "content": "next"}], reasoning_effort="high")
+        self.assertIn("[INST]q[/INST][IMG]</s>[INST]next[/INST]", single)
+        self.assertNotIn("AST_IMG", single)
+        # D11 + D12: consecutive assistant text -> image -> text + thinking + tool_calls
+        merged_msgs = [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "A", "reasoning_content": "R1"},
+            {"role": "assistant", "content": [img]},
+            {"role": "assistant", "content": "B", "tool_calls": calls},
+            {"role": "tool", "content": "ok"},
+        ]
+        merged = self.t.render(merged_msgs, reasoning_effort="high")
+        self.assertIn("[THINK]R1[/THINK]A[IMG]B[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS]", merged)
+        # D13: trailing assistant image prefill keeps finish_prompt() EOS stripping
+        prefill = self.t.render([{"role": "user", "content": "q"}, {"role": "assistant", "content": [{"type": "text", "text": "Here:"}, img]}], reasoning_effort="high")
+        self.assertTrue(prefill.endswith("[INST]q[/INST]Here:[IMG]"), prefill)
+
 
 class EffortWords(unittest.TestCase):
     """tekken.json declares low / high / max; every way a client or the config says `medium` is `high`, and the word never reaches the prompt."""
