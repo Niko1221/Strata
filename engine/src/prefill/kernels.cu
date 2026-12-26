@@ -1163,6 +1163,167 @@ __global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r
     }
 }
 #endif
+#if defined(__HIPCC__)
+// E1178 (opt-in STRATA_HC_QF=1, HIP): the hyper-connection read's norm, the int8 quantization of its FP16 image for the
+// down projection, and the inject projection, in one pass - xn16 is not written (nothing else reads it).
+//  - one block per token, its 4 rows normed in turn with gr_norm_rs_kernel's mapping (d = tid + 256 k), sum order and
+//    block_sum (WRITE: gr_write_norm_rs_kernel's write first): the same rs and FP16 values (act16), kept in LDS;
+//  - the rotated quantization of the 8192-value row is dense_i8.cu's quant_rows_v3<128, D/1024> over those values (the
+//    same rot_block, max, scale and pack4): quant_rows_v2's bytes and scales;
+//  - the inject (D -> 4) is FP16 x FP16 (bf16_to_f16_rows' weight image) summed in FP32 and rounded to FP16 like the
+//    FP16 GEMM's output it replaces, in another order: not bitwise.
+// TPB tokens a block, one after another (the inject weight is read from L2 for each).
+__device__ __forceinline__ void qf_rot128(const __half* s, int b, int lane, float (&v)[4]) {   // rot_block<128>
+    const __half* p = s + b * 128 + lane * 4;
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const uint32_t w[2] = {u.x, u.y};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&w[j]);
+        v[2 * j] = __low2float(h2);
+        v[2 * j + 1] = __high2float(h2);
+    }
+#pragma unroll
+    for (int h = 1; h < 4; h <<= 1)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (!(j & h)) {
+                const float a = v[j], c = v[j + h];
+                v[j] = a + c;
+                v[j + h] = a - c;
+            }
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const bool up = (lane & m) != 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float p2 = __shfl_xor(v[j], m, 32);
+            v[j] = up ? (p2 - v[j]) : (v[j] + p2);
+        }
+    }
+    const float nrm = rsqrtf(128.0f);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= nrm;
+}
+__device__ __forceinline__ int32_t qf_pack4(float a, float b, float c, float d, float inv) {   // dense_i8.cu's pack4
+    auto q = [inv](float v) {
+        int x = __float2int_rn(v * inv);
+        x = x > 127 ? 127 : (x < -127 ? -127 : x);
+        return (uint32_t) (x & 0xff);
+    };
+    return (int32_t) (q(a) | (q(b) << 8) | (q(c) << 16) | (q(d) << 24));
+}
+template <bool WRITE, int TPB>
+__global__ void __launch_bounds__(256) gr_norm_qf_kernel(float* R, const float* __restrict__ bo, const float* inj_in, int64_t inj_ld,
+                                                         const float* __restrict__ w, float eps, float* __restrict__ rs_out,
+                                                         int8_t* __restrict__ q, float* __restrict__ qs,
+                                                         const uint16_t* __restrict__ wi, float* inj_out,
+                                                         uint16_t* __restrict__ xdbg, int64_t dbg_rows, int64_t T) {
+    static_assert(D % 1024 == 0 && D / 1024 <= 12, "the quantization takes D = 1024 * PW");
+    constexpr int PW = D / 1024, NI = D / 512;   // NI: the inject's column pairs a thread
+    __shared__ __half hx[D];
+    __shared__ float sh[32];
+    __shared__ float red[8];
+    __shared__ float isum[8][HC];
+    const int tid = threadIdx.x, lane = tid & 31, wv = tid >> 5;
+    const uint32_t* wi2 = reinterpret_cast<const uint32_t*>(wi);   // BF16 pairs; column pair p = tid + 256 i
+#pragma unroll 1
+    for (int tt = 0; tt < TPB; ++tt) {
+        const int64_t t = (int64_t) blockIdx.x * TPB + tt;
+        if (t >= T) break;   // the whole block
+        float sc[HC];
+        if (WRITE) {
+#pragma unroll
+            for (int c = 0; c < HC; ++c) sc[c] = 2.0f * sigm(inj_in[t * inj_ld + c] / (float) HC);
+        }
+#pragma unroll 1
+        for (int c = 0; c < HC; ++c) {
+            float* r = R + (t * HC + c) * N;
+            float v[GRW_PER];
+            float ss = 0.0f;
+            int k = 0;
+#pragma unroll
+            for (int d = tid; d < N; d += 256, ++k) {
+                float x;
+                if (WRITE) {
+                    x = fmaf(bo[t * N + d], sc[c], r[d]);
+                    r[d] = x;
+                } else {
+                    x = r[d];
+                }
+                v[k] = x;
+                // the sum as each kernel it replaces is compiled (E1178: -ffp-contract=fast fuses an unrolled
+                // `0 + a*a + b*b` with b*b rounded first, gr_norm_rs's rolled loop is an fma chain from 0):
+                // WRITE keeps gr_write_norm_rs_kernel's expression and unrolling, the norm alone an explicit chain
+                if (WRITE) ss += x * x;
+                else ss = fmaf(x, x, ss);
+            }
+            const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+            if (tid == 0) rs_out[t * HC + c] = rs;
+            k = 0;
+#pragma unroll
+            for (int d = tid; d < N; d += 256, ++k) {
+                const float x = v[k] * rs * w[c * N + d];
+                const uint16_t h = act16(x);
+                hx[c * N + d] = __ushort_as_half(h);
+                if (xdbg != nullptr && t < dbg_rows) xdbg[t * D + c * N + d] = h;
+            }
+        }
+        __syncthreads();
+        float qv[PW][4];
+        float m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < PW; ++i) {
+            qf_rot128(hx, wv * PW + i, lane, qv[i]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) m = fmaxf(m, fabsf(qv[i][j]));
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+        if (lane == 0) red[wv] = m;
+        float a[HC];
+#pragma unroll
+        for (int c2 = 0; c2 < HC; ++c2) a[c2] = 0.0f;
+#pragma unroll 4
+        for (int i = 0; i < NI; ++i) {
+            const __half2 x2 = *reinterpret_cast<const __half2*>(&hx[2 * tid + 512 * i]);
+            const float x0 = __low2float(x2), x1 = __high2float(x2);
+#pragma unroll
+            for (int c2 = 0; c2 < HC; ++c2) {
+                const uint32_t u = wi2[(int64_t) c2 * (D / 2) + tid + 256 * i];   // bf16_to_f16_rows' FP16 image
+                float f0 = __uint_as_float(u << 16), f1 = __uint_as_float(u & 0xffff0000u);
+                f0 = __half2float(__float2half(isnan(f0) ? f0 : fminf(fmaxf(f0, -65504.0f), 65504.0f)));
+                f1 = __half2float(__float2half(isnan(f1) ? f1 : fminf(fmaxf(f1, -65504.0f), 65504.0f)));
+                a[c2] = fmaf(x0, f0, a[c2]);
+                a[c2] = fmaf(x1, f1, a[c2]);
+            }
+        }
+#pragma unroll
+        for (int c2 = 0; c2 < HC; ++c2) a[c2] = warp_sum(a[c2]);
+        if (lane == 0) {
+#pragma unroll
+            for (int c2 = 0; c2 < HC; ++c2) isum[wv][c2] = a[c2];
+        }
+        __syncthreads();
+        m = red[0];
+#pragma unroll
+        for (int i = 1; i < 8; ++i) m = fmaxf(m, red[i]);
+        const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+        if (tid == 0) qs[t] = m / 127.0f;
+        int8_t* dq = q + t * D;
+#pragma unroll
+        for (int i = 0; i < PW; ++i)
+            *reinterpret_cast<int32_t*>(dq + (wv * PW + i) * 128 + lane * 4) = qf_pack4(qv[i][0], qv[i][1], qv[i][2], qv[i][3], inv);
+        if (tid < HC) {
+            float s = 0.0f;
+#pragma unroll
+            for (int w2 = 0; w2 < 8; ++w2) s += isum[w2][tid];
+            inj_out[t * HC + tid] = __half2float(__float2half_rn(s));
+        }
+        __syncthreads();   // hx, red and isum are the next token's
+    }
+}
+#endif
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write, its control vector and the next half's norm in one
 // pass over R (was gr_write + cvec_apply + gr_norm_rs: three).  The write is gr_write_kernel's, the vector
 // cvec_kernel's (the same per-thread dot order over d = tid + 256 k, the same two-level xor reduction), the norm
@@ -5978,6 +6139,35 @@ bool gr_combine_f32_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* D
         inj_next_out, D, xn_fp8, xn_sf, T, T_al_up);
     check("gr_combine_f32_write_norm_rs_r16_inject_xnfp8");
     return true;
+#endif
+}
+bool gr_norm_qf(float* R, const float* bo, const float* inj_in, int64_t inj_ld, const float* w_norm, float eps, float* rs,
+                int8_t* q, float* qs, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream, uint16_t* xdbg,
+                int64_t dbg_rows) {
+#if defined(__HIPCC__)
+    if (T <= 0) return true;
+    static const int tpb = [] {   // STRATA_HC_QF_TPB=1|2|4|8 (default 1): tokens a block
+        const char* e = std::getenv("STRATA_HC_QF_TPB");
+        const int v = e ? std::atoi(e) : 1;
+        return (v == 1 || v == 2 || v == 4 || v == 8) ? v : 1;
+    }();
+    const cudaStream_t st = (cudaStream_t) stream;
+    const unsigned g = (unsigned) ((T + tpb - 1) / tpb);
+#define QF_GO(W, P) gr_norm_qf_kernel<W, P><<<g, 256, 0, st>>>(R, bo, inj_in, inj_ld, w_norm, eps, rs, q, qs, w_inj, inj_out, xdbg, dbg_rows, T)
+    const bool wr = bo != nullptr;
+    switch (tpb) {
+        case 2: if (wr) QF_GO(true, 2); else QF_GO(false, 2); break;
+        case 8: if (wr) QF_GO(true, 8); else QF_GO(false, 8); break;
+        case 4: if (wr) QF_GO(true, 4); else QF_GO(false, 4); break;
+        default: if (wr) QF_GO(true, 1); else QF_GO(false, 1); break;
+    }
+#undef QF_GO
+    check(wr ? "gr_norm_qf (write)" : "gr_norm_qf");
+    return true;
+#else
+    (void) R; (void) bo; (void) inj_in; (void) inj_ld; (void) w_norm; (void) eps; (void) rs; (void) q; (void) qs;
+    (void) w_inj; (void) inj_out; (void) T; (void) stream; (void) xdbg; (void) dbg_rows;
+    return false;
 #endif
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,

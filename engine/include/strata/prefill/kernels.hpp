@@ -113,6 +113,13 @@ bool gr_combine_f32_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* D
                                                    const float* inj, int64_t inj_ld, const float* w_norm_next,
                                                    const uint16_t* w_inj_next, float eps, float* rs, uint8_t* xn_fp8,
                                                    uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream);
+/// E1178 (opt-in STRATA_HC_QF=1, HIP): gr_norm_rs (bo == nullptr) or gr_write_norm_rs (bo given: R += bo * 2 sigm(inj_in/4)
+/// first) over each token's 4 rows, then the rotated int8 quantization of the FP16 image for the down projection
+/// (q: T x D, row stride D; qs: T scales; quant_rows_v2's bytes) and the inject projection into inj_out (T x 4; may be
+/// inj_in) - xn16 is not written (xdbg: the FP16 image of the first dbg_rows tokens, for a check).  false off HIP.
+bool gr_norm_qf(float* R, const float* bo, const float* inj_in, int64_t inj_ld, const float* w_norm, float eps, float* rs,
+                int8_t* q, float* qs, const uint16_t* w_inj, float* inj_out, int64_t T, void* stream,
+                uint16_t* xdbg = nullptr, int64_t dbg_rows = 0);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.

@@ -63,4 +63,8 @@ bool qsa_prompt_attn_matrix_cores_requested();
 /// has the matrix-core attention on by default on Windows) keeps the 96-slot ring of 0.2.10.
 bool qsa_prompt_attn_matrix_cores_gfx12();
 
+// PORT q4dec-pa8 entry (impl in qsa_decode_attn.cu, HIP-only; guarded at the call sites)
+bool qsa_prompt_attn_rdna2(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream,
+                           void* q16_scratch, size_t q16_bytes);
 }  // namespace strata::kernels
