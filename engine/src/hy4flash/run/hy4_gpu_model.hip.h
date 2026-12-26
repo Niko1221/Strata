@@ -42,13 +42,19 @@ inline double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-inline bool gpu_is_uma() {
-    static int cached = -1;
-    if (cached < 0) {
-        hipDeviceProp_t dp{};
-        cached = (hipGetDeviceProperties(&dp, 0) == hipSuccess && dp.integrated != 0) ? 1 : 0;
+inline bool gpu_is_uma(int dev = -1) {
+    static std::atomic<signed char> cached[64] = {};
+    if (dev < 0) {
+        if (hipGetDevice(&dev) != hipSuccess) dev = 0;
     }
-    return cached != 0;
+    if (dev < 0 || dev >= 64) dev = 0;
+    signed char v = cached[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        hipDeviceProp_t dp{};
+        v = (hipGetDeviceProperties(&dp, dev) == hipSuccess && dp.integrated != 0) ? 2 : 1;
+        cached[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
 }
 
 inline void gpu_mem_avail(size_t& fr, size_t& tot) {
@@ -135,6 +141,17 @@ struct PeerGpu {
     uint8_t* d_sec4 = nullptr;
     uint64_t vram_bytes = 0, n_experts = 0;
     std::vector<ExpertRef> experts;  // [41*512], tier=0 on this peer, tier=4 elsewhere
+    // L4: per-card adaptive VRAM expert cache slabs on peer GPU
+    std::vector<uint8_t*> vcache_slabs;
+    int vcache_slots_per_slab = 0;
+    size_t vcache_slot_bytes = 0;
+    int vcache_nslots = 0;
+    uint8_t* vcache_slot_ptr(int s) const {
+        return vcache_slabs[(size_t)(s / vcache_slots_per_slab)] + (size_t)(s % vcache_slots_per_slab) * vcache_slot_bytes;
+    }
+    uint64_t vcache_slot_off(int s) const {
+        return (uint64_t)(uintptr_t)vcache_slot_ptr(s) - (uint64_t)(uintptr_t)d_sec4;
+    }
 };
 
 struct GpuModel {
@@ -516,10 +533,12 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         return arena + c * 0.195e6 / GB + 0.22 + 30.0 * (512.0 + c) * kv_row_b / GB;
     };
     if (chunk <= 0) {
-        // #6614: on 16 GB discrete cards (tot < 20 GB), default chunk = 2048 saves ~0.8 GB VRAM (~300 hot experts) vs 4096 while keeping fast prefill.
+        // L1: with zero-copy pinned-RAM prefill (HY4_PF_BOUNCE=0), 4096 chunks on 16+ GB cards and 8192 on 32+ GB cards
+        // amortize PCIe/stream overhead (especially on x4/x8 links), while est_work_gb steps down cleanly at 256K-1M ctx (#6744).
         int c = (multi_gpu && max_ctx >= 98304 && tot < 40.0) ? 2048
               : (tot >= 44.0 ? ((max_ctx >= 8192) ? 8192 : 4096)
-              : (tot >= 20.0 ? 4096 : (tot >= 11.5 ? 2048 : (tot >= 7.0 ? 1024 : 512))));
+              : (tot >= 28.0 ? ((max_ctx >= 8192 && max_ctx <= 65536) ? 8192 : 4096)
+              : (tot >= 15.0 ? 4096 : (tot >= 11.5 ? 2048 : (tot >= 7.0 ? 1024 : 512)))));
         if (multi_gpu && min_card_gb < 14.0 && c > 4096) c = 4096;
         if (multi_gpu && min_card_gb < 10.0 && c > 2048) c = 2048;
         const double work_cap = (tot >= 15.0) ? 0.22 : (tot >= 7.0 ? 0.16 : 0.14);
@@ -569,12 +588,21 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
         hy4_setenv("HY4_HOST_NEED_GB", b, 1);
     }
     if (!getenv("HY4_RESERVE_GB")) {
-        // Reserve full --max-context KV+IndexPool on >= 30 GB cards (e.g. 32/48/96 GB) so KV growth never starves VRAM or OOMs (#6693);
-        // on smaller cards with elastic KV, reserve initial KV (kv_grow_to reclaims vcache slabs on demand).
+        // L3: Extend elastic growing KV reserve to 32 GB cards (total < 44 GiB, matching init_slots above) so idle KV
+        // never starves hot experts on 4-32 GB cards; load_experts_tiered ensures reclaimable vcache slabs cover KV growth
+        // and kv_grow_to() spills cleanly to host RAM if context reaches 1M (#6693).
         const double full_kv_gb = rows + pivg;
+        const bool elastic_kv_vram = !(mask & 1) && !dev_pos && (init_slots < max_ctx) && (total < (44ull << 30));
         const double kv_res = (mask & 1) ? 0.0
                             : (dev_pos ? (dev_pos * per_pos / GB)
-                            : ((init_slots < max_ctx && tot < 30.0) ? kv_init_gb : full_kv_gb));
+                            : (elastic_kv_vram ? kv_init_gb : full_kv_gb));
+        if (elastic_kv_vram && full_kv_gb > kv_init_gb) {
+            char bg[32];
+            snprintf(bg, sizeof bg, "%.2f", std::max(0.0, full_kv_gb - kv_init_gb));
+            hy4_setenv("HY4_KV_GROW_DELTA_GB", bg, 1);
+        } else {
+            hy4_setenv("HY4_KV_GROW_DELTA_GB", "0", 1);
+        }
         // Compact double-buffered d_scratch[0..1]: 2x96 MiB on 8 GB, 2x160 MiB on 10-12 GB, 2x256 MiB on 16 GB, 2x384 MiB on 24-48 GB!
         const double pf_res = (mask != 0 || tot >= 64.0) ? 0.0
                             : (tot >= 21.5 ? 0.82 : (tot >= 14.5 ? 0.56 : (tot >= 10.0 ? 0.34 : 0.22)));
@@ -915,41 +943,17 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         fprintf(stderr, "[load] host experts %.1f GB exceed safe RAM budget %.1f GB (avail %.1f / %.1f GiB); auto-enabling 4-tier CPU + SSD cold-expert streaming\n",
                 est_host_need / 1e9, ram_budget_gb, avail_gb, lim_gb);
     }
-    double dyn_frac = (ng == 1) ? 1.0 : 0.0;
-    if (ng == 1) {
-        if (getenv("HY4_VCACHE_FRAC")) {
-            dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
-        } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
-            const uint64_t overflow = all_al_bytes - ram_budget_bytes;
-            const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
-            dyn_frac = std::max(0.25, 1.0 - static_share);
-        } else if (cpu_mode && N > 0 && vram_budget >= (3ull << 30)) {
-            // #6614: Mixed-precision SQ packs (e.g. SQ-64: S6/S8 hot experts 3.7 MB vs avg 2.67 MB) waste ~25-39% VRAM when 100% uniform-slot vcache is used.
-            // Lowering the threshold from 12 GiB to 3 GiB enables tight static VRAM (65%, 0% padding) + compact adaptive vcache slabs (35%, sized to tier-2 max)
-            // on 16 GB discrete cards like RX 9070 XT (~6-8 GiB expert VRAM), adding ~25% more VRAM-resident experts and eliminating cold-start misses on rank 0..N.
-            const double avg_body_sz = (double)all_al_bytes / (double)N;
-            if ((double)max_body_sz > 1.20 * avg_body_sz) dyn_frac = 0.35;
-        }
-    }
-    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
-    size_t static_budget = vram_budget;
-    int dyn_slots = 0;
-    size_t dyn_bytes = 0;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
-        size_t want_dyn = (size_t)((double)vram_budget * dyn_frac);
-        dyn_slots = (int)(want_dyn / max_body_sz);
-        dyn_bytes = (size_t)dyn_slots * max_body_sz;
-        static_budget = vram_budget - dyn_bytes;
-    }
-    vcap[0] = static_budget;
+    std::vector<uint64_t> tot_vcap(ng, 0);
+    tot_vcap[0] = vram_budget;
     std::vector<bool> peer_p2p(g.peer_devs.size(), false);
+    size_t preserve = (size_t)1024 << 20;
 #if HY4_CUDA || HY4_HIP_PEERS
     const bool force_no_p2p = getenv("HY4_PEER_NO_P2P") && atoi(getenv("HY4_PEER_NO_P2P")) != 0;
     // Per-peer reserve covers exact moe_ws_bytes(Tc) + z_h/idx/w/zout + 41-layer CUDA Graph capture + driver context headroom
     const size_t chunk_ws = (size_t)std::max(g.planned_chunk, 1024) * 16ull * 1536ull * 6ull +
                             (size_t)std::max(g.planned_chunk, 1024) * 1536ull * 10ull + (512ull << 20);
     const char* reserve_mb = getenv("HY4_PEER_RESERVE_MB");
-    const size_t preserve = (reserve_mb && atoi(reserve_mb) > 0)
+    preserve = (reserve_mb && atoi(reserve_mb) > 0)
         ? ((size_t)atoi(reserve_mb) << 20)
         : std::max<size_t>((size_t)1024 << 20, chunk_ws);
     for (size_t p = 0; p < g.peer_devs.size(); ++p) {
@@ -957,8 +961,8 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         HCK(hipSetDevice(pd));
         size_t pfr = 0, ptot = 0;
         HCK(hipMemGetInfo(&pfr, &ptot));
-        vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
-        if (vcap[1 + p] == 0) {
+        tot_vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
+        if (tot_vcap[1 + p] == 0) {
             fprintf(stderr, "[load] peer GPU%d free %.2f GiB <= required reserve %.2f GiB (chunk=%d); placing 0 experts on GPU%d\n",
                     pd, pfr / 1073741824.0, preserve / 1073741824.0, g.planned_chunk, pd);
         }
@@ -1006,20 +1010,79 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     if (g.vram_experts_gb_cap >= 0.0) {
         const uint64_t total_cap_b = (uint64_t)(g.vram_experts_gb_cap * 1073741824.0);
         uint64_t sum_vcap = 0;
-        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += vcap[gi];
+        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += tot_vcap[gi];
         if (sum_vcap > total_cap_b) {
             const double scale = sum_vcap > 0 ? ((double)total_cap_b / (double)sum_vcap) : 0.0;
             for (size_t gi = 0; gi < ng; ++gi) {
-                vcap[gi] = (uint64_t)((double)vcap[gi] * scale);
+                tot_vcap[gi] = (uint64_t)((double)tot_vcap[gi] * scale);
             }
             fprintf(stderr, "[load] --vram-experts-gb %.2f cap applied across %zu GPU(s):", g.vram_experts_gb_cap, ng);
             for (size_t gi = 0; gi < ng; ++gi) {
                 const int dev = gi == 0 ? g.primary_gpu : g.peer_devs[gi - 1];
-                fprintf(stderr, " GPU%d<=%.2fGiB", dev, vcap[gi] / 1073741824.0);
+                fprintf(stderr, " GPU%d<=%.2fGiB", dev, tot_vcap[gi] / 1073741824.0);
             }
             fprintf(stderr, "\n");
         }
+        vram_budget = (size_t)tot_vcap[0];
     }
+    uint64_t sum_vram_budget = 0;
+    for (size_t gi = 0; gi < ng; ++gi) sum_vram_budget += tot_vcap[gi];
+
+    // L4: Enable per-card adaptive VRAM expert cache on BOTH single-GPU AND multi-GPU whenever experts spill to host RAM!
+    // If all experts already fit 100% in static multi-GPU VRAM (all_al_bytes <= sum_vram_budget), keep dyn_frac=0 (zero padding waste).
+    double dyn_frac = 1.0;
+    if (getenv("HY4_VCACHE_FRAC")) {
+        dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
+    } else if (ng >= 2) {
+        if (!cpu_mode || all_al_bytes <= sum_vram_budget) {
+            dyn_frac = 0.0;  // 100% VRAM-resident across GPUs: no host misses to adaptively promote
+        } else {
+            const double avg_body_sz = N > 0 ? ((double)all_al_bytes / (double)N) : (double)max_body_sz;
+            if (all_al_bytes > ram_budget_bytes && sum_vram_budget > 0) {
+                const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+                const double static_share = std::min(0.75, (double)overflow / (double)sum_vram_budget);
+                dyn_frac = std::max(0.25, 1.0 - static_share);
+            } else if ((double)max_body_sz > 1.20 * avg_body_sz) {
+                dyn_frac = 0.35;  // mixed-precision SQ pack: tight static hot core + 35% adaptive vcache per GPU
+            } else {
+                dyn_frac = 0.50;  // uniform pack: 50% static hot core + 50% adaptive vcache per GPU
+            }
+        }
+    } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
+        const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+        const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
+        dyn_frac = std::max(0.25, 1.0 - static_share);
+    } else if (cpu_mode && N > 0 && vram_budget >= (3ull << 30)) {
+        // #6614: Mixed-precision SQ packs (e.g. SQ-64: S6/S8 hot experts 3.7 MB vs avg 2.67 MB) waste ~25-39% VRAM when 100% uniform-slot vcache is used.
+        // Lowering the threshold from 12 GiB to 3 GiB enables tight static VRAM (65%, 0% padding) + compact adaptive vcache slabs (35%, sized to tier-2 max)
+        // on 16 GB discrete cards like RX 9070 XT (~6-8 GiB expert VRAM), adding ~25% more VRAM-resident experts and eliminating cold-start misses on rank 0..N.
+        const double avg_body_sz = (double)all_al_bytes / (double)N;
+        if ((double)max_body_sz > 1.20 * avg_body_sz) dyn_frac = 0.35;
+    }
+    // L3: When elastic growing KV is active on a 4-32 GB single card, guarantee reclaimable dynamic vcache slabs cover
+    // at least the KV growth delta (up to 95% of vram_budget) so kv_grow_to() can smoothly shed slabs without OOM (#6693).
+    if (ng == 1 && cpu_mode && !uma_pool && vram_budget > 0 && !getenv("HY4_VCACHE_FRAC")) {
+        const double kv_delta_gb = getenv("HY4_KV_GROW_DELTA_GB") ? std::max(0.0, atof(getenv("HY4_KV_GROW_DELTA_GB"))) : 0.0;
+        if (kv_delta_gb > 0.05) {
+            const double need_frac = std::min(0.95, (kv_delta_gb * 1e9) / (double)vram_budget);
+            if (dyn_frac < need_frac) dyn_frac = need_frac;
+        }
+    }
+    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
+    std::vector<int> dyn_slots_gpu(ng, 0);
+    std::vector<size_t> dyn_bytes_gpu(ng, 0);
+    for (size_t gi = 0; gi < ng; ++gi) {
+        size_t s_bud = (size_t)tot_vcap[gi];
+        if (cpu_mode && dyn_frac > 0.01 && tot_vcap[gi] >= 2 * max_body_sz && max_body_sz > 0) {
+            const size_t want_dyn = (size_t)((double)tot_vcap[gi] * dyn_frac);
+            dyn_slots_gpu[gi] = (int)(want_dyn / max_body_sz);
+            dyn_bytes_gpu[gi] = (size_t)dyn_slots_gpu[gi] * max_body_sz;
+            s_bud = (size_t)tot_vcap[gi] - dyn_bytes_gpu[gi];
+        }
+        vcap[gi] = s_bud;
+    }
+    int dyn_slots = dyn_slots_gpu[0];
+    size_t dyn_bytes = dyn_bytes_gpu[0];
     // Compute optional --layer-split auto|K1,K2,... layer ownership across GPUs so each layer's experts stay contiguous
     // on one GPU (eliminating per-layer cross-EPYC-root synchronization barriers on non-NVLink / unequal multi-GPU rigs!).
     g.layer_split_counts.clear();
@@ -1140,15 +1203,24 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         }
     }
     uint64_t vb = vb_gpu[0];
-    // Size adaptive vcache slots to the largest remaining non-VRAM (tier != 0) expert so static S6/S8 hot experts do not bloat dynamic slot stride!
+    // Size adaptive vcache slots to the largest remaining non-VRAM (tier != 0 && tier != 4) expert so static S6/S8 hot experts do not bloat dynamic slot stride!
     size_t vcache_slot_sz = max_body_sz;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb) {
+    if (cpu_mode && dyn_frac > 0.01) {
         size_t t2_max = 0;
         for (size_t i = 0; i < N; ++i)
-            if (tier[i] != 0) t2_max = std::max<size_t>(t2_max, (size_t)al(dir[i].body_bytes));
+            if (tier[i] != 0 && tier[i] != 4) t2_max = std::max<size_t>(t2_max, (size_t)al(dir[i].body_bytes));
         if (t2_max > 0 && t2_max < vcache_slot_sz) vcache_slot_sz = t2_max;
-        dyn_slots = vcache_slot_sz > 0 ? (int)((vram_budget - vb) / vcache_slot_sz) : 0;
-        dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
+        for (size_t gi = 0; gi < ng; ++gi) {
+            if (tot_vcap[gi] > vb_gpu[gi] && vcache_slot_sz > 0) {
+                dyn_slots_gpu[gi] = (int)((tot_vcap[gi] - vb_gpu[gi]) / vcache_slot_sz);
+                dyn_bytes_gpu[gi] = (size_t)dyn_slots_gpu[gi] * vcache_slot_sz;
+            } else {
+                dyn_slots_gpu[gi] = 0;
+                dyn_bytes_gpu[gi] = 0;
+            }
+        }
+        dyn_slots = dyn_slots_gpu[0];
+        dyn_bytes = dyn_bytes_gpu[0];
     }
     uint64_t n_v = nv_gpu[0], n_h = 0, n_cold = 0, cold_bytes = 0;
     for (size_t i = 0; i < N; ++i) {
@@ -1231,6 +1303,29 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         g.peers[p].experts.assign(41 * 512, ExpertRef{0, 0, 0, 0, 4});
         HCK(hipSetDevice(g.peer_devs[p]));
         HCK(hipMalloc((void**)&g.peers[p].d_sec4, vb_gpu[1 + p] ? vb_gpu[1 + p] : 4096));
+        // L4: allocate per-card dynamic vcache slabs on peer GPU p (respecting peer reserve!)
+        g.peers[p].vcache_slabs.clear();
+        g.peers[p].vcache_slot_bytes = vcache_slot_sz;
+        const int want_pdyn = dyn_slots_gpu[1 + p];
+        if (want_pdyn > 0 && vcache_slot_sz > 0) {
+            size_t pf_s = 0, pt_s = 0;
+            HCK(hipMemGetInfo(&pf_s, &pt_s));
+            const size_t pslab_b = (pt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
+            g.peers[p].vcache_slots_per_slab = std::max(1, (int)(pslab_b / vcache_slot_sz));
+            int p_act = 0;
+            while (p_act < want_pdyn) {
+                const int take = std::min(g.peers[p].vcache_slots_per_slab, want_pdyn - p_act);
+                const size_t sb = (size_t)take * vcache_slot_sz;
+                size_t cur_fr = 0, cur_tot = 0;
+                if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + preserve) break;
+                uint8_t* sl = nullptr;
+                if (hipMalloc((void**)&sl, sb) != hipSuccess) { (void)hipGetLastError(); break; }
+                g.peers[p].vcache_slabs.push_back(sl);
+                p_act += take;
+            }
+            g.peers[p].vcache_nslots = p_act;
+            g.peers[p].vram_bytes += (uint64_t)p_act * vcache_slot_sz;
+        }
     }
     HCK(hipSetDevice(g.primary_gpu));
     uint8_t* hbase = nullptr;
@@ -1333,11 +1428,12 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
                 (unsigned long long)n_v, vb / 1e9, dyn_slots, dyn_bytes / 1e9, total_vram_arena / 1e9, (unsigned long long)n_h,
                 cpu_mode ? "RAM (CPU)" : "pinned host (GPU)", ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
     } else {
-        uint64_t tot_vram_b = vb, tot_vram_n = n_v;
-        for (const auto& pr : g.peers) { tot_vram_b += pr.vram_bytes; tot_vram_n += pr.n_experts; }
+        uint64_t tot_vram_b = total_vram_arena, tot_vram_n = n_v + (uint64_t)dyn_slots;
+        for (const auto& pr : g.peers) { tot_vram_b += pr.vram_bytes; tot_vram_n += pr.n_experts + (uint64_t)pr.vcache_nslots; }
         const double ram_gb_shown = (double)(g.sec4_bytes > tot_vram_b + cold_bytes ? g.sec4_bytes - tot_vram_b - cold_bytes : 0) / 1e9;
-        fprintf(stderr, "[load] multi-GPU experts (%zu GPUs): total %llu in VRAM (%.2f GB: GPU%d=%llu/%.2fGB", ng, (unsigned long long)tot_vram_n, tot_vram_b / 1e9, g.primary_gpu, (unsigned long long)n_v, vb / 1e9);
-        for (const auto& pr : g.peers) fprintf(stderr, ", GPU%d=%llu/%.2fGB", pr.dev, (unsigned long long)pr.n_experts, pr.vram_bytes / 1e9);
+        fprintf(stderr, "[load] multi-GPU experts (%zu GPUs): total %llu in VRAM (%.2f GB: GPU%d=%llu+%ddyn/%.2fGB",
+                ng, (unsigned long long)tot_vram_n, tot_vram_b / 1e9, g.primary_gpu, (unsigned long long)n_v, dyn_slots, total_vram_arena / 1e9);
+        for (const auto& pr : g.peers) fprintf(stderr, ", GPU%d=%llu+%ddyn/%.2fGB", pr.dev, (unsigned long long)pr.n_experts, pr.vcache_nslots, pr.vram_bytes / 1e9);
         fprintf(stderr, "), %llu in RAM (%.2f GB), %llu on SSD (%.2f GB), %.1f s\n", (unsigned long long)n_h, ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
     }
     return true;
@@ -1408,41 +1504,22 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
                 est_host_need / 1e9, ram_budget_gb);
     }
 
-    double dyn_frac = (ng == 1) ? 1.0 : 0.0;
-    if (ng == 1) {
-        if (getenv("HY4_VCACHE_FRAC")) {
-            dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
-        } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
-            const uint64_t overflow = all_al_bytes - ram_budget_bytes;
-            const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
-            dyn_frac = std::max(0.25, 1.0 - static_share);
-        }
-    }
-    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
-    size_t static_budget = vram_budget;
-    int dyn_slots = 0;
-    size_t dyn_bytes = 0;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget >= 2 * max_body_sz && max_body_sz > 0) {
-        const size_t want_dyn = (size_t)((double)vram_budget * dyn_frac);
-        dyn_slots = (int)(want_dyn / max_body_sz);
-        dyn_bytes = (size_t)dyn_slots * max_body_sz;
-        static_budget = vram_budget - dyn_bytes;
-    }
-    vcap[0] = static_budget;
-
+    std::vector<uint64_t> tot_vcap(ng, 0);
+    tot_vcap[0] = vram_budget;
     std::vector<bool> peer_p2p(g.peer_devs.size(), false);
+    size_t preserve = (size_t)1024 << 20;
 #if HY4_CUDA || HY4_HIP_PEERS
     const bool force_no_p2p = getenv("HY4_PEER_NO_P2P") && atoi(getenv("HY4_PEER_NO_P2P")) != 0;
     const size_t chunk_ws = (size_t)std::max(g.planned_chunk, 1024) * 16ull * 1536ull * 6ull +
                             (size_t)std::max(g.planned_chunk, 1024) * 1536ull * 10ull + (512ull << 20);
     const char* reserve_mb = getenv("HY4_PEER_RESERVE_MB");
-    const size_t preserve = (reserve_mb && atoi(reserve_mb) > 0) ? ((size_t)atoi(reserve_mb) << 20) : std::max<size_t>((size_t)1024 << 20, chunk_ws);
+    preserve = (reserve_mb && atoi(reserve_mb) > 0) ? ((size_t)atoi(reserve_mb) << 20) : std::max<size_t>((size_t)1024 << 20, chunk_ws);
     for (size_t p = 0; p < g.peer_devs.size(); ++p) {
         const int pd = g.peer_devs[p];
         HCK(hipSetDevice(pd));
         size_t pfr = 0, ptot = 0;
         HCK(hipMemGetInfo(&pfr, &ptot));
-        vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
+        tot_vcap[1 + p] = pfr > preserve ? (uint64_t)(pfr - preserve) : 0;
         int can01 = 0, can10 = 0;
         if (!force_no_p2p &&
             hipDeviceCanAccessPeer(&can01, g.primary_gpu, pd) == hipSuccess && can01 &&
@@ -1464,12 +1541,57 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     if (g.vram_experts_gb_cap >= 0.0) {
         const uint64_t total_cap_b = (uint64_t)(g.vram_experts_gb_cap * 1073741824.0);
         uint64_t sum_vcap = 0;
-        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += vcap[gi];
+        for (size_t gi = 0; gi < ng; ++gi) sum_vcap += tot_vcap[gi];
         if (sum_vcap > total_cap_b && sum_vcap > 0) {
             const double scale = (double)total_cap_b / (double)sum_vcap;
-            for (size_t gi = 0; gi < ng; ++gi) vcap[gi] = (uint64_t)((double)vcap[gi] * scale);
+            for (size_t gi = 0; gi < ng; ++gi) tot_vcap[gi] = (uint64_t)((double)tot_vcap[gi] * scale);
+        }
+        vram_budget = (size_t)tot_vcap[0];
+    }
+    uint64_t sum_vram_budget = 0;
+    for (size_t gi = 0; gi < ng; ++gi) sum_vram_budget += tot_vcap[gi];
+
+    // L4: Enable per-card adaptive VRAM expert cache on BOTH single-GPU AND multi-GPU for GGUF models too!
+    double dyn_frac = 1.0;
+    if (getenv("HY4_VCACHE_FRAC")) {
+        dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
+    } else if (ng >= 2) {
+        if (!cpu_mode || all_al_bytes <= sum_vram_budget) {
+            dyn_frac = 0.0;
+        } else if (all_al_bytes > ram_budget_bytes && sum_vram_budget > 0) {
+            const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+            const double static_share = std::min(0.75, (double)overflow / (double)sum_vram_budget);
+            dyn_frac = std::max(0.25, 1.0 - static_share);
+        } else {
+            dyn_frac = 0.50;
+        }
+    } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
+        const uint64_t overflow = all_al_bytes - ram_budget_bytes;
+        const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
+        dyn_frac = std::max(0.25, 1.0 - static_share);
+    }
+    if (ng == 1 && cpu_mode && !uma_pool && vram_budget > 0 && !getenv("HY4_VCACHE_FRAC")) {
+        const double kv_delta_gb = getenv("HY4_KV_GROW_DELTA_GB") ? std::max(0.0, atof(getenv("HY4_KV_GROW_DELTA_GB"))) : 0.0;
+        if (kv_delta_gb > 0.05) {
+            const double need_frac = std::min(0.95, (kv_delta_gb * 1e9) / (double)vram_budget);
+            if (dyn_frac < need_frac) dyn_frac = need_frac;
         }
     }
+    dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
+    std::vector<int> dyn_slots_gpu(ng, 0);
+    std::vector<size_t> dyn_bytes_gpu(ng, 0);
+    for (size_t gi = 0; gi < ng; ++gi) {
+        size_t s_bud = (size_t)tot_vcap[gi];
+        if (cpu_mode && dyn_frac > 0.01 && tot_vcap[gi] >= 2 * max_body_sz && max_body_sz > 0) {
+            const size_t want_dyn = (size_t)((double)tot_vcap[gi] * dyn_frac);
+            dyn_slots_gpu[gi] = (int)(want_dyn / max_body_sz);
+            dyn_bytes_gpu[gi] = (size_t)dyn_slots_gpu[gi] * max_body_sz;
+            s_bud = (size_t)tot_vcap[gi] - dyn_bytes_gpu[gi];
+        }
+        vcap[gi] = s_bud;
+    }
+    int dyn_slots = dyn_slots_gpu[0];
+    size_t dyn_bytes = dyn_bytes_gpu[0];
 
     uint64_t hb = 0;
     const size_t n_moe = N / 512;
@@ -1500,9 +1622,18 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
 
     uint64_t vb = vb_gpu[0];
     size_t vcache_slot_sz = max_body_sz;
-    if (ng == 1 && cpu_mode && dyn_frac > 0.01 && vram_budget > vb && vcache_slot_sz > 0) {
-        dyn_slots = (int)((vram_budget - vb) / vcache_slot_sz);
-        dyn_bytes = (size_t)dyn_slots * vcache_slot_sz;
+    if (cpu_mode && dyn_frac > 0.01 && vcache_slot_sz > 0) {
+        for (size_t gi = 0; gi < ng; ++gi) {
+            if (tot_vcap[gi] > vb_gpu[gi]) {
+                dyn_slots_gpu[gi] = (int)((tot_vcap[gi] - vb_gpu[gi]) / vcache_slot_sz);
+                dyn_bytes_gpu[gi] = (size_t)dyn_slots_gpu[gi] * vcache_slot_sz;
+            } else {
+                dyn_slots_gpu[gi] = 0;
+                dyn_bytes_gpu[gi] = 0;
+            }
+        }
+        dyn_slots = dyn_slots_gpu[0];
+        dyn_bytes = dyn_bytes_gpu[0];
     }
     uint64_t n_v = nv_gpu[0], n_h = 0, n_cold = 0, cold_bytes = 0;
     for (size_t i = 0; i < N; ++i) {
@@ -1662,6 +1793,28 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         g.peers[p].experts.assign(N, ExpertRef{0, 0, 0, 0, 4});
         HCK(hipSetDevice(g.peer_devs[p]));
         HCK(hipMalloc((void**)&g.peers[p].d_sec4, vb_gpu[1 + p] ? vb_gpu[1 + p] : 4096));
+        g.peers[p].vcache_slabs.clear();
+        g.peers[p].vcache_slot_bytes = vcache_slot_sz;
+        const int want_pdyn = dyn_slots_gpu[1 + p];
+        if (want_pdyn > 0 && vcache_slot_sz > 0) {
+            size_t pf_s = 0, pt_s = 0;
+            HCK(hipMemGetInfo(&pf_s, &pt_s));
+            const size_t pslab_b = (pt_s <= (size_t)(13.5 * 1073741824.0)) ? (64ull << 20) : (384ull << 20);
+            g.peers[p].vcache_slots_per_slab = std::max(1, (int)(pslab_b / vcache_slot_sz));
+            int p_act = 0;
+            while (p_act < want_pdyn) {
+                const int take = std::min(g.peers[p].vcache_slots_per_slab, want_pdyn - p_act);
+                const size_t sb = (size_t)take * vcache_slot_sz;
+                size_t cur_fr = 0, cur_tot = 0;
+                if (hipMemGetInfo(&cur_fr, &cur_tot) == hipSuccess && cur_fr <= sb + preserve) break;
+                uint8_t* sl = nullptr;
+                if (hipMalloc((void**)&sl, sb) != hipSuccess) { (void)hipGetLastError(); break; }
+                g.peers[p].vcache_slabs.push_back(sl);
+                p_act += take;
+            }
+            g.peers[p].vcache_nslots = p_act;
+            g.peers[p].vram_bytes += (uint64_t)p_act * vcache_slot_sz;
+        }
     }
     HCK(hipSetDevice(g.primary_gpu));
 

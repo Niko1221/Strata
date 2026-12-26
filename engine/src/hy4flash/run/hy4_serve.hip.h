@@ -392,13 +392,19 @@ inline int hy4_serve_main(const ServeOpts& o) {
         else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
     }
     ConvCache cc;
-    if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
-    const bool reuse = o.session_reuse || cc.on;
+    if (!o.cc_dir.empty()) {
+        if (!cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model))
+            fprintf(stderr, "[convcache] SSD dir %s unavailable; falling back to RAM rewind/parking\n", o.cc_dir.c_str());
+    }
+    if (!cc.rewind_on && o.session_reuse) {
+        cc.init_ram(r, -1.0, o.cc_min, o.model);
+    }
+    const bool reuse = o.session_reuse || cc.on || cc.rewind_on;
     bool dirty = false;
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d vision_mode=%s conversation_cache=%d",
           g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V, r.Tc,
           reuse ? 1 : 0, use_spec ? df.drafter_name() : "none", images_ok ? 1 : 0,
-          VisionEncoder::should_use_cpu(o.vision_mode) ? "cpu" : "gpu", cc.on ? cc.parked() : -1);
+          VisionEncoder::should_use_cpu(o.vision_mode) ? "cpu" : "gpu", cc.on ? cc.parked() : (cc.rewind_on ? 0 : -1));
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -482,13 +488,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
             if (venc.cpu_mode || (!gpu_is_uma() && vt < ((size_t)22 << 30)) || vf < ((size_t)4 << 30)) venc.unload();
             r.vis = &vctx;
         }
-        // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), or parked SSD sequence
+        // KV reuse: pure extension, resident rewind (live or prompt-end ring copy in RAM — no SSD dir required!), or parked RAM/SSD sequence
         int start = 0;
         bool from_ck = false;
         if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
             const int n = ConvCache::common(tok.data(), fwd, q.ids);
             if (n == fwd && fwd < T0) start = fwd;
-            else if (cc.on && n > 0) {
+            else if (cc.rewind_on && n > 0) {
                 const int s_live = cc.start_for(n, fwd, T0);
                 const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
                 if (s_live > 0 && s_live >= s_ck) start = s_live;
@@ -504,11 +510,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
             if (pk.ent < 0 || pk.start <= start + 256) pk = ConvCache::Pick();
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
-        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.ent >= 0 || !same_conv)) {
-            cc.park(r, tok, fwd);
+        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.id != 0 || !same_conv)) {
+            cc.park(r, tok, fwd, pk.id);  // protect pk.id from eviction; restore() resolves by stable pk.id
             dirty = false;
         }
-        if (pk.ent >= 0) {
+        if (pk.id != 0 || pk.ent >= 0) {
             std::string cerr;
             if (cc.restore(r, pk, cerr)) {
                 start = pk.start;
@@ -522,9 +528,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
         } else if (from_ck) {
             cc.restore_checkpoint(r);
         }
-        if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
+        if (start == 0 || pk.id != 0) cc.ck_pos = -1;
         tok.assign(q.ids.begin(), q.ids.end());
-        fwd = 0;
+        fwd = start;
         if (start > 0) proto("RESUME %d", start);
         std::mt19937_64 rng(q.s.seed ? q.s.seed : std::random_device{}());
         const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
@@ -550,7 +556,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             fwd = done;
-            if (last && !has_images) cc.checkpoint(r, T0);
+            if (last && !has_images && cc.rewind_on) cc.checkpoint(r, T0);
             if (!last && in.stop.load()) {
                 cancelled = true;
                 break;
@@ -565,8 +571,15 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const char* finish = "length";
         const double t1 = now_s();
         if (cancelled) {
-            proto("DONE 0 %d %.1f 0.0 cancel", T0, prompt_ms);
-            fwd = 0;
+            // Plan 2 G2 / L2: preserve resident KV [0..fwd) after Stop so the next turn resumes without re-reading the completed chunks!
+            if (reuse && !has_images && fwd > 0) {
+                tok.resize((size_t)fwd);
+                if (cc.rewind_on) cc.checkpoint(r, fwd);
+                dirty = true;
+            } else {
+                fwd = 0;
+            }
+            proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d", T0, prompt_ms, start);
             continue;
         }
         const int room = max_ctx - T0 - 1;

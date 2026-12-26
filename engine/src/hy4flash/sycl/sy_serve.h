@@ -305,7 +305,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         const size_t gx_reserve = (!g.is_gguf && o.gx_mb > 0) ? ((size_t)o.gx_mb * 2 / 3 + 220) * (1ull << 20) : 0;
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(o.gx_mb, 0) << 20) + (640ull << 20);
         if (g.is_gguf) {
-            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400)) {
+            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400, o.peer_devs)) {
                 proto("ERR gguf-experts: %s", err.c_str());
                 return 1;
             }
@@ -337,18 +337,19 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         if (use_spec) {
             SpecCfg sc = o.spec;
             if (df.is_v21 && !o.spec_k_explicit) {
-                // RAM/SSD expert offload: K=3 avoids multiplying CPU/SSD miss I/O; VRAM-resident (>=70%): K=7!
-                const bool offload_heavy = gexp.active() && (gexp.vram_slots() * 10 < 7 * 41 * 512);
+                // RAM/SSD expert offload: K=3 avoids multiplying CPU/SSD miss I/O; VRAM-resident (>=70% across primary+peers): K=7!
+                const bool offload_heavy = gexp.active() && ((gexp.vram_slots() + gexp.peer_slots()) * 10 < 7 * 41 * 512);
                 sc.K = offload_heavy ? 3 : 7;
             }
             eff_k = sc.K;
             spec.reset(new Spec(r, df, sc));
             spec_set_batch_invariant();
         }
+        const std::string peer_desc = peers.active() ? peers.describe() : gexp.peer_describe();
         fprintf(stderr, "[load] total %.1f s, GPU%d allocated %.2f GiB of %.2f GiB%s%s\n", now_s() - t_load0,
                 o.primary_gpu,
                 (dev_bytes_allocated() + (r.gx ? gxe.device_bytes() : 0)) / 1073741824.0, dev_caps().global_mem / 1073741824.0,
-                peers.active() ? ", peers: " : "", peers.active() ? peers.describe().c_str() : "");
+                !peer_desc.empty() ? ", peers: " : "", peer_desc.c_str());
         // pictures need the Vision shard (mmproj-Hy4.1-flash-bf16.gguf or Hy4-Flash-Vision.strata): probe it now (cheap, no GPU)
         bool images_ok = false;
         VisionEncoder venc;

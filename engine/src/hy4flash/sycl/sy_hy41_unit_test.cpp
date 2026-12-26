@@ -170,6 +170,35 @@ static void test_trunk_bf16_to_q8_compression() {
     printf("[PASS] BF16 -> Q8_0 tight-VRAM trunk compression (cos=%.6f)\n", cos_sim);
 }
 
+static void test_m1_m3_policies() {
+    // M1: STRATA_HY4_PEER_XMX defaults ON when unset, respects explicit "0" opt-out and "1" opt-in
+    hy4s_setenv("STRATA_HY4_PEER_XMX", "", 1);
+    CHECK(peer_xmx_overlap_on(), "M1: peer_xmx_overlap_on() true when empty/non-zero");
+    hy4s_setenv("STRATA_HY4_PEER_XMX", "0", 1);
+    CHECK(!peer_xmx_overlap_on(), "M1: peer_xmx_overlap_on() false when STRATA_HY4_PEER_XMX=0");
+    hy4s_setenv("STRATA_HY4_PEER_XMX", "1", 1);
+    CHECK(peer_xmx_overlap_on(), "M1: peer_xmx_overlap_on() true when STRATA_HY4_PEER_XMX=1");
+
+    // M3: Level Zero reported global_mem_size thresholds across Arc B70 / B60 / A770 / B580
+    const size_t b70 = static_cast<size_t>(31.16 * 1073741824.0);
+    const size_t b60 = static_cast<size_t>(22.80 * 1073741824.0);  // 24 GB B60 real Level Zero size
+    const size_t a770 = static_cast<size_t>(15.20 * 1073741824.0);
+    const size_t b580 = static_cast<size_t>(11.60 * 1073741824.0);
+    CHECK(default_kv_host_above_for_vram(b70) == 131072, "M3: B70 31.16 GiB keeps 128K KV in VRAM");
+    CHECK(default_kv_host_above_for_vram(b60) == 131072, "M3: B60 22.80 GiB keeps 128K KV in VRAM");
+    CHECK(default_kv_host_above_for_vram(a770) == 24000, "M3: A770 15.20 GiB spills KV > 24K to host");
+    CHECK(default_kv_host_above_for_vram(b580) == 24000, "M3: B580 11.60 GiB spills KV > 24K to host");
+    CHECK(default_chunk_for_vram(b70) == 4096, "M3: B70 chunk=4096");
+    CHECK(default_chunk_for_vram(b60) == 4096, "M3: B60 chunk=4096");
+    CHECK(default_chunk_for_vram(a770) == 4096, "M3: A770 chunk=4096");
+    CHECK(default_chunk_for_vram(b580) == 2048, "M3: B580 11.60 GiB uses chunk=2048 to preserve VRAM");
+    CHECK(!default_vision_cpu_for_vram(b70), "M3: B70 Vision defaults GPU");
+    CHECK(!default_vision_cpu_for_vram(b60), "M3: B60 22.80 GiB Vision defaults GPU");
+    CHECK(default_vision_cpu_for_vram(a770), "M3: A770 15.20 GiB Vision defaults CPU");
+    CHECK(default_vision_cpu_for_vram(b580), "M3: B580 11.60 GiB Vision defaults CPU");
+    printf("[PASS] M1 peer XMX default-ON + M3 Arc B70/B60/A770/B580 VRAM tier guards\n");
+}
+
 int main() {
     test_sha256();
     test_fp8_e4m3();
@@ -177,6 +206,7 @@ int main() {
     test_engram_carry();
     test_iq_tables();
     test_trunk_bf16_to_q8_compression();
+    test_m1_m3_policies();
     if (g_fail == 0) {
         printf("ALL HY4.1 SYCL UNIT TESTS PASSED!\n");
         return 0;

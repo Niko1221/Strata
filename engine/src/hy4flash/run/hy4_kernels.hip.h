@@ -549,7 +549,7 @@ __global__ void __launch_bounds__(32) k_router_topk_w32(const float* __restrict_
             for (int j = 0; j < 16; ++j)
                 if (j == win_j) { wp = p[j]; v[j] = -3.0e38f; }
         }
-        wp = __shfl(wp, win_lane);
+        wp = __shfl(wp, win_lane, 32);
         chosen[k] = bi;
         cp[k] = wp;
     }

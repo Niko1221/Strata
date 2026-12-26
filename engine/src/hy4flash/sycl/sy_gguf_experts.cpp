@@ -14,6 +14,7 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -371,7 +372,136 @@ struct SyGgufExperts::Impl {
     size_t vram_bytes_total = 0;
     bool adaptive_vram = true;
 
-    // Tier 3: Host RAM resident raw GGUF expert arena (for experts not in VRAM)
+    // Multi-GPU Peer Expert Pools (M1: dual Arc Pro B70 / dual B60 async grouped-XMX overlap + concurrent decode)
+    struct PeerPool {
+        int dev_idx = -1;
+        std::string name;
+        size_t global_mem = 0;
+        size_t vram_bytes = 0;
+        bool p2p_ok = false;
+        bool use_xe2 = false;
+        sycl::queue* q = nullptr;
+        std::vector<VramSlab> slabs;
+        std::vector<VramSlot> slots;
+        // Decode scratch (on peer device + pinned host + GPU 0 receive buffer)
+        xe2::MoeJob* d_jobs = nullptr;
+        xe2::MoeJob* h_jobs = nullptr;
+        gguf_kern::PortableMoePair* d_ppairs = nullptr;
+        gguf_kern::PortableMoePair* h_ppairs = nullptr;
+        float* d_z = nullptr;
+        uint8_t* d_act_in = nullptr;
+        uint8_t* d_h_act = nullptr;
+        float* d_hmid_f = nullptr;
+        float* d_zout = nullptr;
+        float* h_zout = nullptr;
+        float* d_zpeer0 = nullptr;
+        // Prefill scratch (lazy-allocated on peer when T > 16)
+        xe2::GroupedMoeItem* d_pf_items = nullptr;
+        int32_t* d_pf_ptok = nullptr;
+        int32_t* d_pf_tcnt = nullptr;
+        int32_t* d_pf_tidx = nullptr;
+        float* d_pf_tw = nullptr;
+        float* d_pf_zin = nullptr;
+        float* d_pf_z = nullptr;
+        float* d_pf_h = nullptr;
+        float* d_pf_y = nullptr;
+        float* d_pf_zout = nullptr;
+        float* h_pf_zout = nullptr;
+        float* d_pf_zpeer0 = nullptr;
+        uint8_t* d_pf_act = nullptr;
+        size_t pf_act_bytes = 0;
+        int pf_max_pairs = 0;
+        int pf_max_tok = 0;
+        bool pf_launched = false;
+        bool dec_launched = false;
+
+        void ensure_pf_scratch(int T, int P, int D, int F, int gu_fmt, int dn_fmt) {
+            if (!q) return;
+            const size_t need_act = std::max(
+                static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(gu_fmt), D),
+                static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(dn_fmt), F));
+            if (P > pf_max_pairs) {
+                q->wait();
+                if (d_pf_items) sycl::free(d_pf_items, *q);
+                if (d_pf_ptok) sycl::free(d_pf_ptok, *q);
+                if (d_pf_z) sycl::free(d_pf_z, *q);
+                if (d_pf_h) sycl::free(d_pf_h, *q);
+                if (d_pf_y) sycl::free(d_pf_y, *q);
+                pf_max_pairs = std::max(P, 2048);
+                d_pf_items = sycl::malloc_device<xe2::GroupedMoeItem>(Impl::NE, *q);
+                d_pf_ptok = sycl::malloc_device<int32_t>(pf_max_pairs, *q);
+                d_pf_z = sycl::malloc_device<float>(static_cast<size_t>(pf_max_pairs) * D, *q);
+                d_pf_h = sycl::malloc_device<float>(static_cast<size_t>(pf_max_pairs) * F, *q);
+                d_pf_y = sycl::malloc_device<float>(static_cast<size_t>(pf_max_pairs) * D, *q);
+            }
+            if (T > pf_max_tok) {
+                q->wait();
+                if (d_pf_tcnt) sycl::free(d_pf_tcnt, *q);
+                if (d_pf_tidx) sycl::free(d_pf_tidx, *q);
+                if (d_pf_tw) sycl::free(d_pf_tw, *q);
+                if (d_pf_zin) sycl::free(d_pf_zin, *q);
+                if (d_pf_zout) sycl::free(d_pf_zout, *q);
+                if (h_pf_zout) sycl::free(h_pf_zout, *q);
+                if (d_pf_zpeer0) { wait(); dfree(d_pf_zpeer0); }
+                pf_max_tok = std::max(T, 1024);
+                d_pf_tcnt = sycl::malloc_device<int32_t>(pf_max_tok, *q);
+                d_pf_tidx = sycl::malloc_device<int32_t>(static_cast<size_t>(pf_max_tok) * 16, *q);
+                d_pf_tw = sycl::malloc_device<float>(static_cast<size_t>(pf_max_tok) * 16, *q);
+                d_pf_zin = sycl::malloc_device<float>(static_cast<size_t>(pf_max_tok) * D, *q);
+                d_pf_zout = sycl::malloc_device<float>(static_cast<size_t>(pf_max_tok) * D, *q);
+                h_pf_zout = sycl::malloc_host<float>(static_cast<size_t>(pf_max_tok) * D, *q);
+                d_pf_zpeer0 = dalloc<float>(static_cast<size_t>(pf_max_tok) * D);
+            }
+            if (need_act > pf_act_bytes) {
+                q->wait();
+                if (d_pf_act) sycl::free(d_pf_act, *q);
+                pf_act_bytes = std::max(need_act, static_cast<size_t>(16u << 20));
+                d_pf_act = sycl::malloc_device<uint8_t>(pf_act_bytes, *q);
+            }
+        }
+
+        void release() {
+            if (q) {
+                try { q->wait(); } catch (...) {}
+                for (auto& s : slabs) if (s.d) sycl::free(s.d, *q);
+                if (d_jobs) sycl::free(d_jobs, *q);
+                if (h_jobs) sycl::free(h_jobs, *q);
+                if (d_ppairs) sycl::free(d_ppairs, *q);
+                if (h_ppairs) sycl::free(h_ppairs, *q);
+                if (d_z) sycl::free(d_z, *q);
+                if (d_act_in) sycl::free(d_act_in, *q);
+                if (d_h_act) sycl::free(d_h_act, *q);
+                if (d_hmid_f) sycl::free(d_hmid_f, *q);
+                if (d_zout) sycl::free(d_zout, *q);
+                if (h_zout) sycl::free(h_zout, *q);
+                if (d_pf_items) sycl::free(d_pf_items, *q);
+                if (d_pf_ptok) sycl::free(d_pf_ptok, *q);
+                if (d_pf_tcnt) sycl::free(d_pf_tcnt, *q);
+                if (d_pf_tidx) sycl::free(d_pf_tidx, *q);
+                if (d_pf_tw) sycl::free(d_pf_tw, *q);
+                if (d_pf_zin) sycl::free(d_pf_zin, *q);
+                if (d_pf_z) sycl::free(d_pf_z, *q);
+                if (d_pf_h) sycl::free(d_pf_h, *q);
+                if (d_pf_y) sycl::free(d_pf_y, *q);
+                if (d_pf_zout) sycl::free(d_pf_zout, *q);
+                if (h_pf_zout) sycl::free(h_pf_zout, *q);
+                if (d_pf_act) sycl::free(d_pf_act, *q);
+                delete q;
+                q = nullptr;
+            }
+            if (d_zpeer0) { dfree(d_zpeer0); d_zpeer0 = nullptr; }
+            if (d_pf_zpeer0) { dfree(d_pf_zpeer0); d_pf_zpeer0 = nullptr; }
+            slabs.clear();
+            slots.clear();
+        }
+    };
+    std::vector<PeerPool> peers;
+    std::vector<int8_t> peer_owner;   // [NL * NE] -> peer ordinal 0..P-1 or -1
+    std::vector<int32_t> peer_slot;   // [NL * NE] -> slot index in peers[owner].slots or -1
+    int total_peer_slots = 0;
+    size_t total_peer_vram_bytes = 0;
+
+    // Tier 3: Host RAM resident raw GGUF expert arena (for experts not in VRAM or peers)
     struct RamLoc {
         uint8_t* gate = nullptr;
         uint8_t* up = nullptr;
@@ -412,6 +542,8 @@ struct SyGgufExperts::Impl {
     GgufExpertStats st;
 
     ~Impl() {
+        for (auto& pr : peers) pr.release();
+        peers.clear();
         for (auto& s : vram_slabs) if (s.d) dfree(s.d);
         if (d_jobs) dfree(d_jobs);
         if (h_jobs) dfree(h_jobs);
@@ -652,7 +784,8 @@ SyGgufExperts::~SyGgufExperts() = default;
 bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                          double vram_budget_gb, double ram_budget_gb,
                          size_t vram_reserve_bytes, size_t host_overhead_bytes,
-                         std::string& err, size_t slab_mb) {
+                         std::string& err, size_t slab_mb,
+                         const std::vector<int>& peer_devs) {
     im_->layers = info.expert_layers;
     im_->shard1_path = info.shard1_path;
     im_->swiglu_clamp = info.swiglu_clamp;
@@ -675,6 +808,8 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
 
     const int NL = static_cast<int>(im_->layers.size());
     im_->vram_map.assign(static_cast<size_t>(NL) * Impl::NE, -1);
+    im_->peer_owner.assign(static_cast<size_t>(NL) * Impl::NE, -1);
+    im_->peer_slot.assign(static_cast<size_t>(NL) * Impl::NE, -1);
     im_->hit_cnt.assign(static_cast<size_t>(NL) * Impl::NE, 0);
     im_->freq_score.assign(static_cast<size_t>(NL) * Impl::NE, 0.0f);
     im_->prev_hot_exp.assign(static_cast<size_t>(NL) * 16, -1);
@@ -788,6 +923,162 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
         wait();
     }
 
+    // 2b. M1: Populate Multi-GPU Peer VRAM Expert Pools (dual Arc Pro B70 / dual B60)
+    if (!peer_devs.empty()) {
+        auto all_devs = enum_gpu_devices();
+        if (all_devs.size() >= 2) {
+            const size_t max_act_str_p = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, 1536),
+                                                  xe2::act_tok_stride(xe2::ActKind::Q8_K, 1536));
+            size_t raw_gu_max = 0, raw_dn_max = 0;
+            size_t xe2_gu_max = 0, xe2_dn_max = 0;
+            for (int L = 0; L < NL; ++L) {
+                const auto& d = im_->layers[L];
+                raw_gu_max = std::max(raw_gu_max, std::max(d.gate_exp_bytes, d.up_exp_bytes));
+                raw_dn_max = std::max(raw_dn_max, d.down_exp_bytes);
+                if (xe2::pack_supported(d.gu_fmt, d.dim) && xe2::pack_supported(d.dn_fmt, d.ff)) {
+                    xe2_gu_max = std::max(xe2_gu_max, xe2::packed_bytes(d.gu_fmt, d.ff, d.dim));
+                    xe2_dn_max = std::max(xe2_dn_max, xe2::packed_bytes(d.dn_fmt, d.dim, d.ff));
+                }
+            }
+            const sycl::device primary_dev = Q().get_device();
+            for (int pd_idx : peer_devs) {
+                if (pd_idx < 0 || pd_idx >= static_cast<int>(all_devs.size())) continue;
+                if (all_devs[pd_idx] == primary_dev) continue;
+                bool dup = false;
+                for (const auto& ep : im_->peers) if (ep.dev_idx == pd_idx) { dup = true; break; }
+                if (dup) continue;
+
+                Impl::PeerPool pp;
+                pp.dev_idx = pd_idx;
+                pp.name = all_devs[pd_idx].get_info<sycl::info::device::name>();
+                pp.global_mem = all_devs[pd_idx].get_info<sycl::info::device::global_mem_size>();
+                pp.use_xe2 = device_is_xe2_plus(all_devs[pd_idx]);
+                try {
+                    pp.q = new sycl::queue(all_devs[pd_idx], sycl::property_list{sycl::property::queue::in_order()});
+                } catch (const sycl::exception& e) {
+                    std::fprintf(stderr, "[gguf-peer] GPU%d queue failed: %s\n", pd_idx, e.what());
+                    continue;
+                }
+                pp.p2p_ok = probe_peer_p2p(Q(), *pp.q);
+                const size_t p_gu = ((pp.use_xe2 && xe2_gu_max > 0 ? xe2_gu_max : raw_gu_max) + 63) & ~size_t(63);
+                const size_t p_dn = ((pp.use_xe2 && xe2_dn_max > 0 ? xe2_dn_max : raw_dn_max) + 63) & ~size_t(63);
+                const size_t p_stride = p_gu * 2 + p_dn;
+                const size_t p_safe = static_cast<size_t>(static_cast<double>(pp.global_mem) * 0.88);
+                const size_t p_ws_res = 512ull << 20;
+                size_t p_budget = (p_safe > p_ws_res) ? (p_safe - p_ws_res) : 0;
+                if (vram_budget_gb >= 0.0) {
+                    const size_t cap_b = static_cast<size_t>(vram_budget_gb * 1073741824.0);
+                    p_budget = std::min(p_budget, cap_b);
+                }
+
+                // Count remaining unplaced experts across all layers
+                size_t unplaced = 0;
+                for (size_t k = 0; k < static_cast<size_t>(NL) * Impl::NE; ++k) {
+                    if (im_->vram_map[k] < 0 && im_->peer_owner[k] < 0) ++unplaced;
+                }
+                const size_t p_max_slots = std::min(unplaced, p_stride ? (p_budget / p_stride) : 0);
+                const size_t p_slab_cap = std::max<size_t>(p_stride, slab_mb << 20);
+                size_t p_rem = p_max_slots;
+                while (p_rem > 0) {
+                    const size_t take = std::min(p_rem, p_slab_cap / p_stride);
+                    if (take == 0) break;
+                    const size_t bytes = take * p_stride;
+                    uint8_t* mem = sycl::malloc_device<uint8_t>(bytes, *pp.q);
+                    if (!mem) break;
+                    pp.slabs.push_back({mem, bytes});
+                    pp.vram_bytes += bytes;
+                    for (size_t i = 0; i < take; ++i) {
+                        uint8_t* base = mem + i * p_stride;
+                        pp.slots.push_back({base, base + p_gu, base + 2 * p_gu, -1, -1, 0});
+                    }
+                    p_rem -= take;
+                }
+                if (pp.slots.empty()) {
+                    pp.release();
+                    continue;
+                }
+
+                // Allocate tiny peer decode scratch
+                pp.d_jobs = sycl::malloc_device<xe2::MoeJob>(16 * 16, *pp.q);
+                pp.h_jobs = sycl::malloc_host<xe2::MoeJob>(16 * 16, *pp.q);
+                pp.d_ppairs = sycl::malloc_device<gguf_kern::PortableMoePair>(16 * 16, *pp.q);
+                pp.h_ppairs = sycl::malloc_host<gguf_kern::PortableMoePair>(16 * 16, *pp.q);
+                pp.d_z = sycl::malloc_device<float>(16 * 1536, *pp.q);
+                pp.d_act_in = sycl::malloc_device<uint8_t>(16 * max_act_str_p, *pp.q);
+                pp.d_h_act = sycl::malloc_device<uint8_t>(16 * 16 * 4 * max_act_str_p, *pp.q);
+                pp.d_hmid_f = sycl::malloc_device<float>(16 * 16 * 1536, *pp.q);
+                pp.d_zout = sycl::malloc_device<float>(16 * 1536, *pp.q);
+                pp.h_zout = sycl::malloc_host<float>(16 * 1536, *pp.q);
+                pp.d_zpeer0 = dalloc<float>(16 * 1536);
+
+                // Warm peer codebook tables on peer device
+                (void)gguf_dev_tables(*pp.q);
+
+                const int peer_ord = static_cast<int>(im_->peers.size());
+                std::vector<InitTask> ptasks;
+                ptasks.reserve(pp.slots.size());
+                for (int e = 0; e < Impl::NE && ptasks.size() < pp.slots.size(); ++e) {
+                    for (int L = 0; L < NL && ptasks.size() < pp.slots.size(); ++L) {
+                        const size_t key = static_cast<size_t>(L) * Impl::NE + e;
+                        if (im_->vram_map[key] >= 0 || im_->peer_owner[key] >= 0) continue;
+                        ptasks.push_back({static_cast<int>(ptasks.size()), L, e});
+                    }
+                }
+                for (size_t b0 = 0; b0 < ptasks.size(); b0 += kBatch) {
+                    const size_t bn = std::min(kBatch, ptasks.size() - b0);
+                    std::atomic<size_t> next_i{0};
+                    im_->pool.run([&](int) {
+                        std::vector<uint8_t> gbuf, ubuf, dbuf;
+                        for (;;) {
+                            const size_t bi = next_i.fetch_add(1, std::memory_order_relaxed);
+                            if (bi >= bn) break;
+                            const auto& tk = ptasks[b0 + bi];
+                            const auto& d = im_->layers[tk.L];
+                            if (!im_->load_raw_expert_host(tk.L, tk.e, gbuf, ubuf, dbuf)) {
+                                init_ok.store(false, std::memory_order_relaxed);
+                                return;
+                            }
+                            if (pp.use_xe2 && xe2::pack_supported(d.gu_fmt, d.dim) && xe2::pack_supported(d.dn_fmt, d.ff)) {
+                                const size_t pg = xe2::packed_bytes(d.gu_fmt, d.ff, d.dim);
+                                const size_t pd = xe2::packed_bytes(d.dn_fmt, d.dim, d.ff);
+                                b_pg[bi].resize(pg); b_pu[bi].resize(pg); b_pd[bi].resize(pd);
+                                xe2::pack_weights_host(d.gu_fmt, gbuf.data(), b_pg[bi].data(), d.ff, d.dim);
+                                xe2::pack_weights_host(d.gu_fmt, ubuf.data(), b_pu[bi].data(), d.ff, d.dim);
+                                xe2::pack_weights_host(d.dn_fmt, dbuf.data(), b_pd[bi].data(), d.dim, d.ff);
+                            } else {
+                                b_pg[bi] = std::move(gbuf);
+                                b_pu[bi] = std::move(ubuf);
+                                b_pd[bi] = std::move(dbuf);
+                            }
+                        }
+                    });
+                    if (!init_ok.load()) {
+                        pp.release();
+                        err = "SyGgufExperts: short read warming peer VRAM slot";
+                        return false;
+                    }
+                    for (size_t bi = 0; bi < bn; ++bi) {
+                        const auto& tk = ptasks[b0 + bi];
+                        auto& sl = pp.slots[tk.si];
+                        pp.q->memcpy(sl.gate, b_pg[bi].data(), b_pg[bi].size());
+                        pp.q->memcpy(sl.up, b_pu[bi].data(), b_pu[bi].size());
+                        pp.q->memcpy(sl.down, b_pd[bi].data(), b_pd[bi].size());
+                        sl.layer = tk.L;
+                        sl.exp = tk.e;
+                        sl.last_use = 0;
+                        const size_t key = static_cast<size_t>(tk.L) * Impl::NE + tk.e;
+                        im_->peer_owner[key] = static_cast<int8_t>(peer_ord);
+                        im_->peer_slot[key] = tk.si;
+                    }
+                    pp.q->wait();
+                }
+                im_->total_peer_slots += static_cast<int>(pp.slots.size());
+                im_->total_peer_vram_bytes += pp.vram_bytes;
+                im_->peers.push_back(std::move(pp));
+            }
+        }
+    }
+
     // 3. Populate Tier-3 Safe Pageable RAM pool with remaining experts up to safe OS/cgroup RAM budget
     uint64_t ram_budget = 0;
     if (ram_budget_gb >= 0.0) {
@@ -810,7 +1101,8 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                               ((d.up_exp_bytes + 63) & ~size_t(63)) +
                               ((d.down_exp_bytes + 63) & ~size_t(63));
         for (int e = 0; e < Impl::NE; ++e) {
-            if (im_->vram_map[static_cast<size_t>(L) * Impl::NE + e] >= 0) continue;
+            const size_t key = static_cast<size_t>(L) * Impl::NE + e;
+            if (im_->vram_map[key] >= 0 || im_->peer_owner[key] >= 0) continue;
             if (ram_used + ebytes > ram_budget) {
                 ++im_->n_ssd;
                 continue;
@@ -851,19 +1143,38 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
     im_->d_zout_gpu = dalloc<float>(16 * 1536);
 
     im_->ready = true;
+    const std::string pdesc = peer_describe();
     std::fprintf(stderr,
-        "[gguf-experts] quant=%s (%s GPU + %s CPU %d thr): %zu VRAM slots (%.2f GiB, %.1f%%), %d RAM (%.2f GiB), %d SSD\n",
+        "[gguf-experts] quant=%s (%s GPU + %s CPU %d thr): %zu VRAM slots (%.2f GiB, %.1f%%)%s%s, %d RAM (%.2f GiB), %d SSD%s\n",
         info.quant_label.c_str(), im_->use_xe2 ? "Xe2-ESIMD-DPAS" : "Portable-SG32",
         im_->isa_name.c_str(), im_->nth,
         im_->slots.size(), im_->vram_bytes_total / 1073741824.0,
         100.0 * static_cast<double>(im_->slots.size()) / static_cast<double>(NL * Impl::NE),
-        im_->n_ram, im_->ram_bytes_total / 1073741824.0, im_->n_ssd);
+        !pdesc.empty() ? ", peers: " : "", pdesc.c_str(),
+        im_->n_ram, im_->ram_bytes_total / 1073741824.0, im_->n_ssd,
+        !im_->peers.empty() ? (peer_xmx_overlap_on() ? " [peer-xmx=ON]" : " [peer-xmx=OFF]") : "");
     return true;
 }
 
 bool SyGgufExperts::active() const { return im_->ready; }
 int SyGgufExperts::vram_slots() const { return static_cast<int>(im_->slots.size()); }
+int SyGgufExperts::peer_slots() const { return im_->total_peer_slots; }
 size_t SyGgufExperts::vram_bytes() const { return im_->vram_bytes_total; }
+size_t SyGgufExperts::peer_vram_bytes() const { return im_->total_peer_vram_bytes; }
+std::string SyGgufExperts::peer_describe() const {
+    if (im_->peers.empty()) return "";
+    std::string s;
+    for (const auto& pr : im_->peers) {
+        if (!s.empty()) s += ", ";
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "GPU%d(%s, %zu exp, %.2f GiB, %s, %s)",
+                      pr.dev_idx, pr.name.c_str(), pr.slots.size(),
+                      pr.vram_bytes / 1073741824.0, pr.p2p_ok ? "p2p" : "pinned",
+                      pr.use_xe2 ? "Xe2" : "SG32");
+        s += buf;
+    }
+    return s;
+}
 size_t SyGgufExperts::ram_bytes() const { return im_->ram_bytes_total; }
 int SyGgufExperts::ram_experts() const { return im_->n_ram; }
 int SyGgufExperts::ssd_experts() const { return im_->n_ssd; }
@@ -887,6 +1198,13 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         std::vector<std::tuple<int, int, float>> cpu_jobs;
         std::vector<std::vector<std::pair<int, float>>> gpu_by_exp(Impl::NE);
         std::vector<std::vector<std::pair<int, float>>> miss_by_exp(Impl::NE);
+        const size_t npeers = im_->peers.size();
+        std::vector<std::vector<std::vector<std::pair<int, float>>>> peer_by_exp(npeers);
+        std::vector<int> peer_P(npeers, 0);
+        for (size_t pi = 0; pi < npeers; ++pi) {
+            im_->peers[pi].pf_launched = false;
+            if (im_->peers[pi].use_xe2) peer_by_exp[pi].resize(Impl::NE);
+        }
         int P_gpu = 0;
         const bool stream_misses_to_gpu = (T >= 64);
         for (int t = 0; t < T; ++t) {
@@ -898,17 +1216,111 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                 ++im_->hit_cnt[key];
                 im_->freq_score[key] += 0.25f;
                 const int si = im_->vram_map[key];
+                const int po = im_->peer_owner[key];
                 if (si >= 0) {
                     im_->slots[si].last_use = im_->step_clock;
                     gpu_by_exp[e].emplace_back(t, w);
                     ++P_gpu;
                     ++im_->st.vram_hits;
+                } else if (po >= 0 && im_->peers[po].use_xe2) {
+                    peer_by_exp[po][e].emplace_back(t, w);
+                    ++peer_P[po];
+                    ++im_->st.peer_vram_hits;
                 } else if (stream_misses_to_gpu) {
                     miss_by_exp[e].emplace_back(t, w);
                 } else {
                     cpu_jobs.emplace_back(t, e, w);
                 }
             }
+        }
+
+        // M1: Launch async grouped-XMX peer prefill BEFORE GPU 0 Pass 1 so dual-B70 / dual-B60 overlap 100%!
+        auto launch_peer_pf = [&](size_t pi) {
+            auto& pr = im_->peers[pi];
+            const int P_p = peer_P[pi];
+            if (P_p <= 0 || !pr.use_xe2 || !pr.q) return;
+            pr.ensure_pf_scratch(T, P_p, D, F, d.gu_fmt, d.dn_fmt);
+            std::vector<xe2::GroupedMoeItem> h_items;
+            std::vector<int32_t> h_ptok(P_p);
+            std::vector<int32_t> h_tcnt(T, 0);
+            std::vector<int32_t> h_tidx(static_cast<size_t>(T) * 16, 0);
+            std::vector<float> h_tw(static_cast<size_t>(T) * 16, 0.0f);
+            int pcur = 0;
+            for (int e = 0; e < Impl::NE; ++e) {
+                if (peer_by_exp[pi][e].empty()) continue;
+                const int psi = im_->peer_slot[static_cast<size_t>(moe_layer) * Impl::NE + e];
+                xe2::GroupedMoeItem it{};
+                it.gate = pr.slots[psi].gate;
+                it.up = pr.slots[psi].up;
+                it.down = pr.slots[psi].down;
+                it.pbase = pcur;
+                it.ntok = static_cast<int>(peer_by_exp[pi][e].size());
+                h_items.push_back(it);
+                for (const auto& [tok, w] : peer_by_exp[pi][e]) {
+                    h_ptok[pcur] = tok;
+                    const int slot_k = h_tcnt[tok]++;
+                    if (slot_k < 16) {
+                        h_tidx[static_cast<size_t>(tok) * 16 + slot_k] = pcur;
+                        h_tw[static_cast<size_t>(tok) * 16 + slot_k] = w;
+                    }
+                    ++pcur;
+                }
+            }
+            const int nitems = static_cast<int>(h_items.size());
+            sycl::queue& pq = *pr.q;
+            if (pr.p2p_ok) {
+                wait();  // ensure z_dev on GPU 0 is ready before peer reads it
+                pq.memcpy(pr.d_pf_zin, z_dev, nz * sizeof(float));
+            } else {
+                pq.memcpy(pr.d_pf_zin, z_host, nz * sizeof(float));
+            }
+            pq.memcpy(pr.d_pf_items, h_items.data(), static_cast<size_t>(nitems) * sizeof(xe2::GroupedMoeItem));
+            pq.memcpy(pr.d_pf_ptok, h_ptok.data(), static_cast<size_t>(P_p) * sizeof(int32_t));
+            pq.memcpy(pr.d_pf_tcnt, h_tcnt.data(), static_cast<size_t>(T) * sizeof(int32_t));
+            pq.memcpy(pr.d_pf_tidx, h_tidx.data(), static_cast<size_t>(T) * 16 * sizeof(int32_t));
+            pq.memcpy(pr.d_pf_tw, h_tw.data(), static_cast<size_t>(T) * 16 * sizeof(float)).wait();
+
+            const int32_t* ptok_d = pr.d_pf_ptok;
+            const float* zin_d = pr.d_pf_zin;
+            float* pf_z_d = pr.d_pf_z;
+            pq.parallel_for(NR(P_p, 256), [=](sycl::nd_item<1> it) {
+                const int p = static_cast<int>(it.get_group(0));
+                const int tok = ptok_d[p];
+                const float* src = zin_d + static_cast<size_t>(tok) * D;
+                float* dst = pf_z_d + static_cast<size_t>(p) * D;
+                for (int k = static_cast<int>(it.get_local_id(0)); k < D; k += 256) dst[k] = src[k];
+            });
+            const bool ok = xe2::moe_prefill_grouped(pq, d.gu_fmt, d.dn_fmt, pr.d_pf_items, nitems, P_p,
+                                                     pr.d_pf_z, pr.d_pf_h, pr.d_pf_y,
+                                                     pr.d_pf_act, pr.pf_act_bytes, D, F, im_->swiglu_clamp);
+            if (!ok) return;
+            const int32_t* tcnt_d = pr.d_pf_tcnt;
+            const int32_t* tidx_d = pr.d_pf_tidx;
+            const float* tw_d = pr.d_pf_tw;
+            const float* pf_y_d = pr.d_pf_y;
+            float* zout_p = pr.d_pf_zout;
+            pq.parallel_for(NR(T, 256), [=](sycl::nd_item<1> it) {
+                const int t = static_cast<int>(it.get_group(0));
+                const int cnt = tcnt_d[t];
+                const int32_t* pids = tidx_d + static_cast<size_t>(t) * 16;
+                const float* pws = tw_d + static_cast<size_t>(t) * 16;
+                float* out = zout_p + static_cast<size_t>(t) * D;
+                for (int k = static_cast<int>(it.get_local_id(0)); k < D; k += 256) {
+                    float acc = 0.0f;
+                    for (int j = 0; j < cnt; ++j) acc += pf_y_d[static_cast<size_t>(pids[j]) * D + k] * pws[j];
+                    out[k] = acc;
+                }
+            });
+            if (pr.p2p_ok) {
+                pq.memcpy(pr.d_pf_zpeer0, pr.d_pf_zout, nz * sizeof(float));
+            } else {
+                pq.memcpy(pr.h_pf_zout, pr.d_pf_zout, nz * sizeof(float));
+            }
+            pr.pf_launched = true;
+        };
+        const bool overlap_peers = peer_xmx_overlap_on();
+        if (overlap_peers) {
+            for (size_t pi = 0; pi < npeers; ++pi) launch_peer_pf(pi);
         }
         auto run_gpu_wave = [&](const std::vector<xe2::GroupedMoeItem>& h_items,
                                 const std::vector<int32_t>& h_ptok,
@@ -1076,11 +1488,21 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                 im_->st.ssd_bytes += static_cast<double>(ssd_b.load());
             }
             if (!zout_inited) dzero(zout_dev, nz * sizeof(float));
+            if (!overlap_peers) {
+                for (size_t pi = 0; pi < npeers; ++pi) launch_peer_pf(pi);
+            }
+            for (size_t pi = 0; pi < npeers; ++pi) {
+                auto& pr = im_->peers[pi];
+                if (!pr.pf_launched) continue;
+                pr.q->wait();
+                if (!pr.p2p_ok) h2d(pr.d_pf_zpeer0, pr.h_pf_zout, nz * sizeof(float));
+                Impl::add_dev(zout_dev, pr.d_pf_zpeer0, nz);
+            }
             im_->st.gpu_seconds += wall_s() - tg0;
             return;
         }
 
-        // Small prefill (17 <= T < 64): concurrently execute CPU misses alongside Pass 1 GPU!
+        // Small prefill (17 <= T < 64): concurrently execute CPU misses alongside Pass 1 GPU + Peers!
         std::vector<float> cpu_tmp_vec;
         float* cpu_out = zout_host_tmp;
         if (!cpu_out && !cpu_jobs.empty()) {
@@ -1106,16 +1528,32 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         } else if (!zout_inited) {
             dzero(zout_dev, nz * sizeof(float));
         }
+        if (!overlap_peers) {
+            for (size_t pi = 0; pi < npeers; ++pi) launch_peer_pf(pi);
+        }
+        for (size_t pi = 0; pi < npeers; ++pi) {
+            auto& pr = im_->peers[pi];
+            if (!pr.pf_launched) continue;
+            pr.q->wait();
+            if (!pr.p2p_ok) h2d(pr.d_pf_zpeer0, pr.h_pf_zout, nz * sizeof(float));
+            Impl::add_dev(zout_dev, pr.d_pf_zpeer0, nz);
+        }
         if (!zout_host_tmp && !cpu_jobs.empty()) wait();
         im_->st.gpu_seconds += wall_s() - tg0;
         return;
     }
 
-    // Decode / Verify Path (T <= 16): split routed (token, expert) pairs into GPU VRAM hits vs CPU misses (deterministic ascending expert_id)
+    // Decode / Verify Path (T <= 16): split routed (token, expert) pairs into GPU 0 VRAM hits, Peer GPU hits, and CPU misses (deterministic ascending expert_id)
     std::vector<std::tuple<int, int, float>> cpu_jobs;
     std::unordered_map<int, int> exp_to_job;
     int job_exp[256];
     int njobs = 0, npairs_gpu = 0;
+
+    const size_t npeers = im_->peers.size();
+    std::vector<std::unordered_map<int, int>> peer_exp_to_job(npeers);
+    std::vector<std::array<int, 256>> peer_job_exp(npeers);
+    std::vector<int> peer_njobs(npeers, 0), peer_npairs(npeers, 0);
+    for (size_t pi = 0; pi < npeers; ++pi) im_->peers[pi].dec_launched = false;
 
     for (int t = 0; t < T; ++t) {
         // Sort this token's 16 experts by ascending expert_id for deterministic summation order
@@ -1133,6 +1571,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             im_->freq_score[key] += 1.0f;
             if (t == 0 && k < 16) im_->prev_hot_exp[static_cast<size_t>(moe_layer) * 16 + k] = e;
             const int si = im_->vram_map[key];
+            const int po = im_->peer_owner[key];
             if (si >= 0 && T <= 16) {
                 im_->slots[si].last_use = im_->step_clock;
                 im_->h_ppairs[npairs_gpu++] = {im_->slots[si].gate, im_->slots[si].up, im_->slots[si].down, t, w};
@@ -1158,12 +1597,38 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                     }
                 }
                 ++im_->st.vram_hits;
+            } else if (po >= 0 && T <= 16) {
+                auto& pr = im_->peers[po];
+                const int psi = im_->peer_slot[key];
+                pr.h_ppairs[peer_npairs[po]++] = {pr.slots[psi].gate, pr.slots[psi].up, pr.slots[psi].down, t, w};
+                if (T <= xe2::kMaxTok) {
+                    auto it = peer_exp_to_job[po].find(e);
+                    if (it == peer_exp_to_job[po].end()) {
+                        const int ji = peer_njobs[po]++;
+                        peer_exp_to_job[po][e] = ji;
+                        peer_job_exp[po][ji] = e;
+                        xe2::MoeJob& jb = pr.h_jobs[ji];
+                        jb = xe2::MoeJob{};
+                        jb.gate = pr.slots[psi].gate;
+                        jb.up = pr.slots[psi].up;
+                        jb.down = pr.slots[psi].down;
+                        jb.ntok = 1;
+                        jb.tok[0] = t;
+                        jb.p[0] = w;
+                    } else {
+                        xe2::MoeJob& jb = pr.h_jobs[it->second];
+                        const int pos = jb.ntok++;
+                        jb.tok[pos] = t;
+                        jb.p[pos] = w;
+                    }
+                }
+                ++im_->st.peer_vram_hits;
             } else {
                 cpu_jobs.emplace_back(t, e, w);
             }
         }
     }
-    // Sort GPU jobs by ascending expert_id so multi-token verify (T=2..8) sums experts in the EXACT
+    // Sort GPU 0 & Peer jobs by ascending expert_id so multi-token verify (T=2..8) sums experts in the EXACT
     // same floating-point order as single-token decode (T=1) -> 100% bit-exact Plain == DFly2.1 parity!
     if (njobs > 1) {
         int jord[256];
@@ -1173,9 +1638,54 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         for (int i = 0; i < njobs; ++i) sorted_jobs[i] = im_->h_jobs[jord[i]];
         std::memcpy(im_->h_jobs, sorted_jobs, static_cast<size_t>(njobs) * sizeof(xe2::MoeJob));
     }
+    for (size_t pi = 0; pi < npeers; ++pi) {
+        const int pnj = peer_njobs[pi];
+        if (pnj > 1) {
+            int jord[256];
+            std::iota(jord, jord + pnj, 0);
+            std::sort(jord, jord + pnj, [&](int a, int b) { return peer_job_exp[pi][a] < peer_job_exp[pi][b]; });
+            xe2::MoeJob sorted_jobs[256];
+            for (int i = 0; i < pnj; ++i) sorted_jobs[i] = im_->peers[pi].h_jobs[jord[i]];
+            std::memcpy(im_->peers[pi].h_jobs, sorted_jobs, static_cast<size_t>(pnj) * sizeof(xe2::MoeJob));
+        }
+    }
 
-    // Launch GPU VRAM hits asynchronously while CPU computes misses concurrently!
+    // Launch Peer GPUs + GPU 0 VRAM hits asynchronously while CPU computes misses concurrently!
     const double tg0 = wall_s();
+    bool any_peer_p2p = false;
+    for (size_t pi = 0; pi < npeers; ++pi) {
+        if (peer_npairs[pi] > 0 && im_->peers[pi].p2p_ok) { any_peer_p2p = true; break; }
+    }
+    if (any_peer_p2p) wait();
+    for (size_t pi = 0; pi < npeers; ++pi) {
+        if (peer_npairs[pi] <= 0) continue;
+        auto& pr = im_->peers[pi];
+        sycl::queue& pq = *pr.q;
+        if (pr.p2p_ok) pq.memcpy(pr.d_z, z_dev, nz * sizeof(float));
+        else pq.memcpy(pr.d_z, z_host, nz * sizeof(float));
+        bool p_ran = false;
+        const int pnj = peer_njobs[pi];
+        if (pr.use_xe2 && T <= xe2::kMaxTok && pnj > 0 &&
+            xe2::pack_supported(d.gu_fmt, D) && xe2::pack_supported(d.dn_fmt, F)) {
+            int max_ntok = 1;
+            for (int j = 0; j < pnj; ++j) max_ntok = std::max(max_ntok, pr.h_jobs[j].ntok);
+            pq.memcpy(pr.d_jobs, pr.h_jobs, static_cast<size_t>(pnj) * sizeof(xe2::MoeJob));
+            xe2::quantize_act_tokens(pq, xe2::act_kind_for(d.gu_fmt), pr.d_z, pr.d_act_in, T, D);
+            p_ran = xe2::moe_decode_fused(pq, d.gu_fmt, d.dn_fmt, pr.d_jobs, pnj, max_ntok,
+                                          pr.d_act_in, pr.d_h_act, pr.d_zout, T, D, F, im_->swiglu_clamp);
+        }
+        if (!p_ran) {
+            pq.memcpy(pr.d_ppairs, pr.h_ppairs, static_cast<size_t>(peer_npairs[pi]) * sizeof(gguf_kern::PortableMoePair));
+            p_ran = gguf_kern::moe_gguf_portable(d.gu_fmt, d.dn_fmt, pr.d_ppairs, peer_npairs[pi],
+                                                 pr.d_z, pr.d_hmid_f, pr.d_zout, T, D, F, im_->swiglu_clamp, pq);
+        }
+        if (p_ran) {
+            if (pr.p2p_ok) pq.memcpy(pr.d_zpeer0, pr.d_zout, nz * sizeof(float));
+            else pq.memcpy(pr.h_zout, pr.d_zout, nz * sizeof(float));
+            pr.dec_launched = true;
+        }
+    }
+
     bool gpu_ran = false;
     if (npairs_gpu > 0) {
         if (im_->use_xe2 && T <= xe2::kMaxTok && njobs > 0 &&
@@ -1203,14 +1713,14 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             const int pe = im_->prev_hot_exp[static_cast<size_t>(next_l) * 16 + k];
             if (pe < 0 || pe >= Impl::NE) continue;
             const size_t pk = static_cast<size_t>(next_l) * Impl::NE + pe;
-            if (im_->vram_map[pk] >= 0 || im_->ram_map[pk].gate != nullptr) continue;
+            if (im_->vram_map[pk] >= 0 || im_->peer_owner[pk] >= 0 || im_->ram_map[pk].gate != nullptr) continue;
             im_->file.advise_willneed(nd.gate_off + static_cast<uint64_t>(pe) * nd.gate_exp_bytes, nd.gate_exp_bytes);
             im_->file.advise_willneed(nd.up_off + static_cast<uint64_t>(pe) * nd.up_exp_bytes, nd.up_exp_bytes);
             im_->file.advise_willneed(nd.down_off + static_cast<uint64_t>(pe) * nd.down_exp_bytes, nd.down_exp_bytes);
         }
     }
 
-    // Execute CPU misses in parallel with GPU queue!
+    // Execute CPU misses in parallel with GPU queue + Peer queues!
     std::vector<float> cpu_tmp_vec;
     float* cpu_out = zout_host_tmp;
     if (!cpu_out && !cpu_jobs.empty()) {
@@ -1221,18 +1731,30 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         im_->run_cpu_misses(moe_layer, T, z_host, cpu_jobs, cpu_out);
     }
 
-    // Combine GPU hits + CPU misses into zout_dev
-    if (gpu_ran && !cpu_jobs.empty()) {
+    // Combine GPU 0 hits + Peer GPU hits + CPU misses into zout_dev in deterministic order
+    bool z_has = false;
+    if (gpu_ran) {
         d2d(zout_dev, im_->d_zout_gpu, nz * sizeof(float));
-        h2d(im_->d_zout_gpu, cpu_out, nz * sizeof(float));
-        Impl::add_dev(zout_dev, im_->d_zout_gpu, nz);
-    } else if (gpu_ran) {
-        d2d(zout_dev, im_->d_zout_gpu, nz * sizeof(float));
-    } else if (!cpu_jobs.empty()) {
-        h2d(zout_dev, cpu_out, nz * sizeof(float));
-    } else {
-        dzero(zout_dev, nz * sizeof(float));
+        z_has = true;
     }
+    for (size_t pi = 0; pi < npeers; ++pi) {
+        auto& pr = im_->peers[pi];
+        if (!pr.dec_launched) continue;
+        pr.q->wait();
+        if (!pr.p2p_ok) h2d(pr.d_zpeer0, pr.h_zout, nz * sizeof(float));
+        if (z_has) Impl::add_dev(zout_dev, pr.d_zpeer0, nz);
+        else { d2d(zout_dev, pr.d_zpeer0, nz * sizeof(float)); z_has = true; }
+    }
+    if (!cpu_jobs.empty()) {
+        if (z_has) {
+            h2d(im_->d_zout_gpu, cpu_out, nz * sizeof(float));
+            Impl::add_dev(zout_dev, im_->d_zout_gpu, nz);
+        } else {
+            h2d(zout_dev, cpu_out, nz * sizeof(float));
+            z_has = true;
+        }
+    }
+    if (!z_has) dzero(zout_dev, nz * sizeof(float));
     im_->st.gpu_seconds += wall_s() - tg0;
 }
 
@@ -1252,7 +1774,7 @@ void SyGgufExperts::commit_adapt(int n_committed, int next_pos) {
         float best_score = 2.0f;
         for (int e = 0; e < Impl::NE; ++e) {
             const size_t key = static_cast<size_t>(L) * Impl::NE + e;
-            if (im_->vram_map[key] >= 0) continue;
+            if (im_->vram_map[key] >= 0 || im_->peer_owner[key] >= 0) continue;
             const bool in_ram = (im_->ram_map[key].gate != nullptr);
             // Slight bonus for zero-SSD-stall RAM promotion; hot SSD experts still promote when freq_score is high!
             const float sc = im_->freq_score[key] * (in_ram ? 1.15f : 1.0f);

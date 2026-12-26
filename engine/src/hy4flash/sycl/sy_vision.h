@@ -528,12 +528,15 @@ struct VisionEncoder {
         fclose(f);
     }
 
-    // Decide CPU (0 VRAM) vs GPU Vision according to explicit --vision-mode or auto VRAM threshold (< 22 GiB discrete -> CPU; >= 24 GiB / UMA -> GPU).
-    static bool choose_cpu_mode(VisionMode m) {
+    // Decide CPU (0 VRAM) vs GPU Vision according to explicit --vision-mode or auto VRAM threshold
+    // (M3: < 21 GiB discrete -> CPU so 24 GB Arc Pro B60 reporting ~22.8-23.5 GiB stays on GPU; 12 GB B580 / 16 GB A770 default CPU).
+    static bool choose_cpu_mode_for_vram(VisionMode m, size_t vram) {
         if (m == VisionMode::Cpu) return true;
         if (m == VisionMode::Gpu) return false;
-        const size_t vram = dev_caps().global_mem;
-        return vram < (22ull << 30);
+        return default_vision_cpu_for_vram(vram);
+    }
+    static bool choose_cpu_mode(VisionMode m) {
+        return choose_cpu_mode_for_vram(m, dev_caps().global_mem);
     }
 
     bool load(const std::string& path, std::string& err, VisionMode m = VisionMode::Auto) {

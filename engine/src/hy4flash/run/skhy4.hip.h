@@ -26,10 +26,20 @@
 namespace hy4 {
 
 namespace skd {
-// tuning knob: M <= lin_gemv_max_m() (valid up to 16) uses the bandwidth GEMV, whose per-row result does not depend on M (speculative verify windows, DFly2)
+// tuning knob: M <= lin_gemv_max_m() (valid up to 16) uses the bandwidth GEMV, whose per-row result does not depend on M (speculative verify windows, DFly2).
+// Stored per active device so mixed WMMA + non-WMMA --gpus pairs tune independently (PR #7351 + L5).
 inline int& lin_gemv_max_m() {
-    static int v = (!HY4_MMA || hy4_is_rdna2()) ? 16 : 4;
-    return v;
+    static int v[64];
+    static bool init[64] = {};
+    int dev = 0;
+#if !HY4_CUDA
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
+#endif
+    if (!init[dev]) {
+        v[dev] = (!HY4_MMA || hy4_no_wmma(dev)) ? 16 : 4;
+        init[dev] = true;
+    }
+    return v[dev];
 }
 #if HY4_CUDA && HY4_MMA
 // 0 = FP16 mma_16816 (default until parity/speed verified), 1 = INT8 mma_16832 (1-term Q8_1), 2 = INT8 mma_16832 (2-term HI)
