@@ -21,6 +21,11 @@ class WideInstruction(unittest.TestCase):
         self.assertEqual(mn2, "vpdpwssd")
         self.assertTrue(G.is_wide(0x62, mn2, ops2))
 
+    def test_extra_prefixes_do_not_hide_avx_vnni(self):
+        for prefix in ("{vex2}", "addr32", "repe", "repne"):
+            mn, ops = G.strip_insn_prefix(prefix + " vpdpbusd %ymm10,%ymm1,%ymm2")
+            self.assertTrue(G.is_wide(0xc4, mn, ops))
+
     def test_evex_prefix_is_wide(self):
         self.assertTrue(G.is_wide(0x62, "vmovups", "zmm0, zmmword ptr [rcx]"))
         self.assertTrue(G.is_wide(0x62, "vpmullq", "xmm0, xmm0, xmm6"))      # EVEX with xmm0-15 operands only
@@ -38,6 +43,8 @@ class WideInstruction(unittest.TestCase):
 class Policy(unittest.TestCase):
     def test_ncx_rows_stay_in_their_dispatched_objects(self):
         for name, obj in (("rows_dot_avx512", "ncx_cpu_expert_avx512.cpp.o"),
+                          ("rows_dot_iq_avx512", "ncx_cpu_expert_iq_avx512.cpp.o"),
+                          ("rows_dot_iq_m_avx512", "ncx_cpu_expert_iq_avx512.cpp.o"),
                           ("rows_dot_m_avx512", "ncx_cpu_expert_avx512.cpp.o"),
                           ("post128_avx512", "ncx_cpu_expert_avx512.cpp.o"),
                           ("rows_dot_q_avx512vnni", "ncx_cpu_expert_avx512vnni.cpp.o")):
@@ -45,6 +52,11 @@ class Policy(unittest.TestCase):
             self.assertIsNone(G.judge(symbol, obj, "", False, False, True))
             self.assertIsNotNone(G.judge(symbol, "ncx_cpu_expert_avx2q.cpp.o", "", False, False, True))
             self.assertIsNotNone(G.judge(symbol, obj, "", False, True, True))
+
+    def test_wide_object_must_match_the_whole_basename(self):
+        sym = "ncx::cpux::(anonymous namespace)::kernel()"
+        for obj in ("ncx_cpu_expert_iq_avx2.cpp.o", "out/not_expert.cpp.o", r"lib:a\iq_avx512.cpp.extra.obj"):
+            self.assertIsNotNone(G.judge(sym, obj, "", False, False, True))
 
     def test_kernel_in_an_anonymous_namespace_of_a_wide_file_is_fine(self):
         self.assertIsNone(G.judge("??$gu_rows@$0BA@$00@?A0xa1d599f5@cpu@kernels@strata@@YAXXZ",

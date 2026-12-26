@@ -613,7 +613,7 @@ _ASSISTANT_PART_NEW = (
     '                    {{- "[THINK]" + part["thinking"] + "[/THINK]" -}}\n'
     '                {%- elif part["type"] == "text" -%}\n'
     '                    {{- part["text"] -}}\n'
-    '                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}\n'
+    '                {%- elif part["type"] == "image" or part["type"] == "image_url" or part["type"] == "input_image" -%}\n'
     '                    {{- "[IMG]" -}}\n'
     '                {%- endif -%}'
 )
@@ -636,7 +636,7 @@ _TOOL_CONTENT_NEW = (
     '            {%- for part in msg["_tool_parts"] -%}\n'
     '                {%- if part["type"] == "text" -%}\n'
     '                    {{- part["text"] -}}\n'
-    '                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}\n'
+    '                {%- elif part["type"] == "image" or part["type"] == "image_url" or part["type"] == "input_image" -%}\n'
     '                    {{- "[IMG]" -}}\n'
     '                {%- endif -%}\n'
     '            {%- endfor -%}\n'
@@ -687,7 +687,7 @@ def canonical_tools(tools) -> list | None:
 
 
 _TEXT_TYPES = (None, "text", "input_text")
-_IMAGE_TYPES = ("image", "image_url")
+_IMAGE_TYPES = ("image", "image_url", "input_image")
 
 
 def _is_image_part(part) -> bool:

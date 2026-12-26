@@ -433,6 +433,8 @@ class MultimodalToolTemplateTest(unittest.TestCase):
         img_a = {"type": "image", "source": "data:image/png;base64,SECRET_A"}
         img_u = {"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRET_U"}}
         cases = [
+            ([{"type": "input_image", "image_url": "data:image/png;base64,SECRET_INPUT"}],
+             "[TOOL_RESULTS][IMG][/TOOL_RESULTS]"),
             ([img_a], "[TOOL_RESULTS][IMG][/TOOL_RESULTS]"),
             ([img_u], "[TOOL_RESULTS][IMG][/TOOL_RESULTS]"),
             ([{"type": "text", "text": "A"}, img_a], "[TOOL_RESULTS][IMG]A[/TOOL_RESULTS]"),
