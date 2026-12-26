@@ -1232,6 +1232,22 @@ if(STRATA_NATIVE_EXPERTS)
                              ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
       endforeach()
     endforeach()
+    # N2: all 27 missing K-build (18) + Unsloth/other (9) + 2 C1 expert (gate/up, down) quant-pair tests at Qwen4 geometry (2048/512)
+    set(_strata_q4_missing_pairs
+        q2_0/q2_0 q2_0/q2_k q2_0/q3_k q2_0/q4_k
+        q2_k/q2_k q2_k/q3_k q2_k/iq4_xs
+        q3_k/q2_0 q3_k/q2_k q3_k/q3_k q3_k/q4_k q3_k/iq4_xs
+        q4_k/q4_k q4_k/iq4_xs
+        q5_k/q2_k
+        iq4_xs/q3_k iq4_xs/q4_k iq4_xs/iq4_xs
+        iq3_s/iq4_xs iq4_xs/q5_k q4_k/q5_k q4_k/q6_k q5_k/q5_k q5_k/q6_k q6_k/q6_k q8_0/q8_0 iq2_xxs/iq1_s
+        iq3_xxs/iq4_xs iq3_s/q4_k)
+    foreach(_pair ${_strata_q4_missing_pairs})
+      string(REPLACE "/" "_" _pname "${_pair}")
+      add_test(NAME native_expert_parity_q4k_${_pname} COMMAND native_expert_parity --synthetic ${_pair})
+      set_tests_properties(native_expert_parity_q4k_${_pname} PROPERTIES TIMEOUT 300
+                           ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
+    endforeach()
     add_executable(native_dense_types_parity src/kernels/native_dense_types_parity.cpp)
     target_include_directories(native_dense_types_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_dense_types_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})

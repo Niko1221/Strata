@@ -89,3 +89,79 @@ def machine(key: str) -> Machine:
 
 def model_set(key: str) -> ModelSet:
     return next(s for s in MODEL_SETS if s.key == key)
+
+
+#: N3: Qwen4-35B-A3B per-card launch snapshot matrix covering the 6 required discrete GPU classes
+#: (RTX 3060, 4090, 5070 Ti, RX 6800 XT, 7800 XT, 9070 XT) and 5 builds (Q3_K, Q4_K_S, IQ3_XXS, UD-IQ4_XS, UD-Q4_K_XL).
+#: Kept separate from `MACHINES` / `MODEL_SETS` so existing golden snapshots stay untouched.
+QWEN4_MACHINES: tuple[Machine, ...] = (
+    Machine("rtx_3060", "NVIDIA GeForce RTX 3060 (12 GB, sm_86)", "linux", "x86_64", "cuda", ("sm_86",),
+            "NVIDIA GeForce RTX 3060", "nvidia", 12.0, 32.0, arch_field=86),
+    Machine("rtx_4090", "NVIDIA GeForce RTX 4090 (24 GB, sm_89)", "linux", "x86_64", "cuda", ("sm_89",),
+            "NVIDIA GeForce RTX 4090", "nvidia", 24.0, 64.0, arch_field=89),
+    Machine("rtx_5070_ti", "NVIDIA GeForce RTX 5070 Ti (16 GB, sm_120)", "linux", "x86_64", "cuda", ("sm_120",),
+            "NVIDIA GeForce RTX 5070 Ti", "nvidia", 16.0, 64.0, arch_field=120),
+    Machine("rx_6800_xt", "AMD Radeon RX 6800 XT (16 GB, gfx1030)", "windows", "x86_64", "hip", ("gfx1030",),
+            "AMD Radeon RX 6800 XT", "amd", 16.0, 64.0, arch_field="gfx1030"),
+    Machine("rx_7800_xt", "AMD Radeon RX 7800 XT (16 GB, gfx1101)", "linux", "x86_64", "hip", ("gfx1101",),
+            "AMD Radeon RX 7800 XT", "amd", 16.0, 64.0, arch_field="gfx1101"),
+    Machine("rx_9070_xt", "AMD Radeon RX 9070 XT (16 GB, gfx1201)", "windows", "x86_64", "hip", ("gfx1201",),
+            "AMD Radeon RX 9070 XT", "amd", 16.0, 64.0, arch_field="gfx1201"),
+)
+
+QWEN4_MODEL_SETS: tuple[ModelSet, ...] = (
+    ModelSet("q3_k", "qwen4-35b-a3b", "GSQ-RCO-Q3_K", "qwen4-35b-a3b-gsq-rco-q3_k",
+             ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf")),
+    ModelSet("q4_k_s", "qwen4-35b-a3b", "GSQ-RCO-Q4_K_S", "qwen4-35b-a3b-gsq-rco-q4_k_s",
+             ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf")),
+    ModelSet("iq3_xxs", "qwen4-35b-a3b", "GSQ-RCO-IQ3_XXS", "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+             ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf")),
+    ModelSet("ud_iq4_xs", "qwen4-35b-a3b", "UD-IQ4_XS", "qwen4-35b-a3b-ud-iq4_xs",
+             ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf")),
+    ModelSet("ud_q4_k_xl", "qwen4-35b-a3b", "UD-Q4_K_XL", "qwen4-35b-a3b-ud-q4_k_xl",
+             ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf")),
+)
+
+
+def qwen4_launch_snapshot() -> dict:
+    """N3: deterministic CPU snapshot of Qwen4 launch args, VRAM reserve, and default env across
+    `QWEN4_MACHINES` x `QWEN4_MODEL_SETS`, catching default-switch & 16 GB budget regressions (#9911, #11588)."""
+    from strata_control import qwen4_family as q4, qwen4_fit as fit, tune_knobs as tk
+    from serve import qwen4_card_env as card_env
+    rows = {}
+    for m in QWEN4_MACHINES:
+        win = m.os == "windows"
+        plat = "win32" if win else ("darwin" if m.os == "macos" else "linux")
+        reserve = q4.qwen4_vram_reserve_work_mib(m.vram_gb, backend=m.backend, windows=win)
+        arch_str = str(m.arch_field or "")
+        for s in QWEN4_MODEL_SETS:
+            need_gib = fit.gguf_need_gib(s.model, card_vram_gb=m.vram_gb)
+            args = q4.gguf_engine_args(
+                f"/m/{s.shards[0]}", f"/m/{s.shards[1]}",
+                pack="/p", profile="/p/profile.bin",
+                vram_gb=m.vram_gb, ram_gb=m.ram_gb, unified=m.unified, backend=m.backend,
+            )
+            env_defaults = card_env.safe_card_env(
+                {"backend": m.backend, "args": list(args)},
+                existing_env={},
+                platform=plat,
+                archs=list(m.archs),
+                vram_gib=m.vram_gb,
+                ram_gib=m.ram_gb,
+                streaming_experts=need_gib > m.vram_gb,
+                is_gguf=True,
+            )
+            ctx = tk.Context(
+                backend=m.backend, family="qwen4", vram_mib=int(m.vram_mib), ram_gib=int(m.ram_gb),
+                arch=arch_str if m.backend == "hip" else None, base_args=list(args),
+            )
+            faults = tk.check_env_against_faults(env_defaults, ctx, windows=win)
+            rows[f"{m.key}:{s.key}"] = {
+                "reserve_mib": reserve,
+                "need_gib": need_gib,
+                "env": dict(sorted(env_defaults.items())),
+                "kv_resident": [args[i + 1] for i, x in enumerate(args[:-1]) if x == "--kv-resident"],
+                "prefill": [args[i + 1] for i, x in enumerate(args[:-1]) if x == "--prefill"],
+                "faults": faults,
+            }
+    return rows

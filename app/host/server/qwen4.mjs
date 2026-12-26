@@ -262,9 +262,40 @@ export function qwen4ParallelDefault(build, vramGb, ctx = undefined, loopOn = fa
   if (w === undefined || !(v > 0)) return 1;
   return Math.max(1, Math.min(QWEN4_PARALLEL_DEFAULT_CAP, 1 + Math.floor((v - w - QWEN4_PARALLEL_ENGINE_FLOOR_GIB) / qwen4ParallelSlotGib(ctx))));
 }
-/** The run config's number of requests for a Qwen4 start: the saved `parallel` (the Settings field, the Terminal's --parallel) clamped to 1..PARALLEL_MAX where the .strata build runs slots and Loop is off; undefined (= remove the key) otherwise, so one request at a time. */
+/** Main-engine Qwen4 config (GGUF or main-route converted tier, NOT retired strata-q4-lite): supports --batch multi-chat and --prompt-cache-spread (S3, #10041). */
+export const qwen4RunsOnMainEngine = config => isQwen4(config) && !qwen4StandaloneHost(qwen4ModelArg(config) ?? config?.model_name, config?.backend);
+/** S3 (#10041): compute multi-chat slot plan mirroring serve/server_parts/engines.py parallel_plan().
+ *  Keeps 1 as default, estimates per-chat K/V room from card VRAM, and refuses counts that do not fit. */
+export function qwen4ParallelPlan(config, hardware = null, requested = undefined) {
+  if (!qwen4RunsOnMainEngine(config) || qwen4LoopChoice(config) === 'on') {
+    return { offered: false, maxSlots: 1, defaultSlots: 1, roomPerChatK: 0, allowed: [1] };
+  }
+  const backend = String(config?.backend ?? 'cuda').toLowerCase();
+  const placed = qwen4PlacedGpus(config, hardware);
+  const totalVramGb = placed.reduce((acc, g) => acc + Math.max(0, Number(g?.vram_gb || g?.unified_gb) || 0), 0);
+  const maxByBackend = backend === 'metal' ? 16 : 64;
+  // Rough per-build weight floor (GiB) to estimate free K/V room for concurrent chats.
+  const build = String(qwen4BuildOfConfig(config) ?? '').toLowerCase();
+  const weightGib = build.includes('q3_k_xxs') ? 14.5 : build.includes('q3_k_xl') ? 18.8 : build.includes('q3_k') ? 16.6 : build.includes('q4_k_s') ? 20.9 : build.includes('q4_k_xl') ? 24.7 : build.includes('compact') ? 11.0 : build.includes('balanced') ? 18.2 : build.includes('ultra') ? 23.3 : 17.0;
+  const freeKvGib = totalVramGb > 0 ? Math.max(0, totalVramGb - weightGib - 1.5) : 0;
+  const allowed = [1];
+  for (const n of QWEN4_PARALLEL_CHOICES) {
+    if (n <= 1 || n > maxByBackend) continue;
+    if (totalVramGb <= 0 || (freeKvGib / n) >= 0.08) allowed.push(n);
+  }
+  const maxSlots = allowed[allowed.length - 1];
+  const nReq = Math.floor(Number(requested ?? config?.parallel));
+  const chosen = Number.isFinite(nReq) && nReq >= 1 ? Math.min(nReq, maxSlots) : 1;
+  // ~10.7 MiB per 1K tokens of int8 K/V -> ~93.5K tokens per GiB.
+  const roomPerChatK = totalVramGb > 0 ? Math.max(0, Math.floor((freeKvGib / chosen) / 0.0107)) : 0;
+  return { offered: maxSlots > 1, maxSlots, defaultSlots: 1, roomPerChatK, allowed };
+}
+/** The run config's number of requests for a Qwen4 start: on the main `strata` engine (GGUF & main-route tiers, S3 #10041) the saved `parallel`
+ *  clamped to 1..PARALLEL_MAX is preserved when Loop is off; on retired strata-q4-lite it stays gated on qwen4ParallelOffered(build, backend, table). */
 export function qwen4ParallelFor(config, table = QWEN4_STRATA_READY) {
-  if (!qwen4ParallelOffered(qwen4BuildOfConfig(config), config?.backend, table) || qwen4LoopChoice(config) === 'on') return undefined;
+  if (qwen4LoopChoice(config) === 'on') return undefined;
+  const mainOk = table === QWEN4_STRATA_READY && qwen4RunsOnMainEngine(config);
+  if (!mainOk && !qwen4ParallelOffered(qwen4BuildOfConfig(config), config?.backend, table)) return undefined;
   const n = Math.floor(Number(config?.parallel));
   return Number.isFinite(n) && n >= 1 ? Math.min(n, QWEN4_PARALLEL_MAX) : undefined;        // an explicit 1 stays (one request at a time); nothing saved = the measured default at the start
 }
@@ -300,16 +331,33 @@ export function qwen4RamReserveArgs(config, profile, ramGib, userGib = null, rea
   return [...out, QWEN4_RAM_RESERVE_FLAG, String(mib)];
 }
 
-/** Display-aware video memory reserve for Qwen4 (#10666 / #10791):
- *  - "Leave room for my work" holds back 1536 MiB on <= 16 GB display GPUs (1024 MiB above 16 GB; 0 on headless, UMA, or Metal).
- *  - On <= 16 GB display AMD HIP GPUs (e.g. RX 9070 Wayland, #10791), keep at least 1536 MiB even on default auto-fit unless the user typed their own number.
+/** Display-aware video memory reserve for Qwen4 (A8, #10666 / #10791):
+ *  - "Leave room for my work" scales by card size using the engine's floor (640 / 960 / 1280 MiB) + 256 MiB:
+ *    896 MiB on <= 8 GB, 1216 MiB on <= 12 GB, 1536 MiB on <= 16 GB, 1024 MiB above 16 GB (0 on headless, UMA, or Metal).
+ *  - On Windows Radeon (HIP), keeps a 1024 MiB floor on <= 8 GB cards (#11304 / #8221).
+ *  - On <= 16 GB display AMD HIP GPUs (e.g. RX 9070 Wayland, #10791), applies the scaled floor even on default auto-fit unless the user typed their own number.
  *  - The person's own "GPU memory for other apps" number always wins.
  *  - Stale strata-q4-lite `--vram-reserve` is always stripped so the main `strata` engine never sees an unknown flag.
- *  Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB = 1536 (the host test pins the two). */
+ *  Mirrors qwen4_family.py VRAM_RESERVE_WORK_MIB = 1536 and qwen4_vram_reserve_work_mib (the host test pins the two). */
 export const QWEN4_VRAM_RESERVE_WORK_MIB = 1536;
 export const QWEN4_VRAM_RESERVE_WORK_LARGE_MIB = 1024;
+export const QWEN4_VRAM_RESERVE_WORK_OVERHEAD_MIB = 256;
+export const QWEN4_VRAM_RESERVE_WORK_WIN_HIP_MIN_MIB = 1024;
 export const QWEN4_VRAM_RESERVE_FLAG = '--vram-reserve-mib';
 export const QWEN4_STALE_VRAM_RESERVE_FLAG = '--vram-reserve';
+export function qwen4VramReserveWorkMib(vramGb, { backend = '', platform = process.platform } = {}) {
+  const be = String(backend ?? '').toLowerCase();
+  if (be === 'metal') return 0;
+  const gb = Number(vramGb);
+  if (!Number.isFinite(gb) || gb <= 0) return QWEN4_VRAM_RESERVE_WORK_MIB;
+  if (gb > 16) return QWEN4_VRAM_RESERVE_WORK_LARGE_MIB;
+  const floor = gb >= 15 ? 1280 : gb >= 9.5 ? 960 : 640;
+  let mib = floor + QWEN4_VRAM_RESERVE_WORK_OVERHEAD_MIB;
+  if (be === 'hip' && String(platform ?? '').toLowerCase().startsWith('win')) {
+    mib = Math.max(mib, QWEN4_VRAM_RESERVE_WORK_WIN_HIP_MIN_MIB);
+  }
+  return mib;
+}
 function qwen4PlacedGpus(config, hardware) {
   const gpus = Array.isArray(hardware?.gpus) ? hardware.gpus : [];
   if (!gpus.length) return [];
@@ -318,7 +366,7 @@ function qwen4PlacedGpus(config, hardware) {
   const matched = gpus.filter(g => g && placement.includes(g.index));
   return matched.length ? matched : gpus.filter(g => g && g.usable !== false);
 }
-export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, config = null) => {
+export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, config = null, platform = process.platform) => {
   const user = Number(userMib);
   if (userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0) return Math.round(user);
   const backend = String(config?.backend ?? '').toLowerCase();
@@ -330,10 +378,10 @@ export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, co
   const mem = placed.map(g => Number(g?.vram_gb)).filter(n => Number.isFinite(n) && n > 0);
   const minVram = mem.length ? Math.min(...mem) : null;
   if (String(profile ?? '').toLowerCase() === 'work') {
-    return minVram !== null && minVram > 16 ? QWEN4_VRAM_RESERVE_WORK_LARGE_MIB : QWEN4_VRAM_RESERVE_WORK_MIB;
+    return qwen4VramReserveWorkMib(minVram, { backend, platform });
   }
   if (backend === 'hip' && minVram !== null && minVram <= 16) {
-    return QWEN4_VRAM_RESERVE_WORK_MIB;
+    return qwen4VramReserveWorkMib(minVram, { backend, platform });
   }
   return 0;
 };

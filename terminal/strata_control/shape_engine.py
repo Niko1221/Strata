@@ -395,14 +395,168 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
     mine = [p for p in feed.shape_engines if p.shape == shape]
     if not mine:
         return None, [f"the feed lists no engine for {shown(shape, title)}"]
+    # N8: filter out versions listed in the signed feed's withdrawn list (never install or offer them).
+    withdrawn_reasons: list[str] = []
+    allowed = []
+    comp = component_id(shape)
+    for p in mine:
+        w = feedmod.withdrawn_reason(getattr(feed, "withdrawn", ()), version=p.version, component=comp, shape=shape)
+        if w:
+            withdrawn_reasons.append(f"{p.label} was withdrawn in the signed feed ({w})")
+        else:
+            allowed.append(p)
+    if not allowed:
+        return None, withdrawn_reasons or [f"the feed lists no non-withdrawn engine for {shown(shape, title)}"]
+    mine = allowed
     if shape in CUDA13_ONLY_ON_BLACKWELL and blackwell_card(hardware):         # an old driver must not turn the pick into the CUDA 12 package (28 tok/s against 249 on an RTX 5090)
         kept = [p for p in mine if not (p.backend == "cuda" and str(p.variant or "").lower().startswith("cuda12"))]
         if len(kept) != len(mine):
             if not kept:
-                return None, [BLACKWELL_CUDA12_REASON]
+                return None, withdrawn_reasons + [BLACKWELL_CUDA12_REASON]
             picked, reasons = feedmod.select_engine(kept, hardware)
-            return picked, reasons + ([BLACKWELL_CUDA12_REASON] if picked is None else [])
-    return feedmod.select_engine(mine, hardware)
+            return picked, withdrawn_reasons + reasons + ([BLACKWELL_CUDA12_REASON] if picked is None else [])
+    picked, reasons = feedmod.select_engine(mine, hardware)
+    return picked, withdrawn_reasons + reasons
+
+
+# ---------------------------------------------------------------------------------------------- N8: unproven promotion, auto-rollback, withdrawn check
+
+#: N8 (#10724/#11502): shapes that stay marked `unproven` after install/update until they complete a real answer
+#: to a prompt longer than `2 * prefill_chunk` tokens (e.g., > 8,192 tokens at 4,096 chunk).
+UNPROVEN_PROMOTION_SHAPES = frozenset({"q4_lite"})
+
+
+def _shape_state_path(shape: str, components: Path | None = None) -> Path:
+    return root(shape, components) / ec.UPDATE_STATE
+
+
+def _read_shape_state(shape: str, components: Path | None = None) -> dict:
+    import json
+    p = _shape_state_path(shape, components)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_shape_state(shape: str, data: dict, components: Path | None = None) -> None:
+    import json
+    from strata_control import atomic
+    p = _shape_state_path(shape, components)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    atomic.write_text(p, json.dumps(data, indent=2) + "\n")
+
+
+def mark_unproven(shape: str, folder: str, version: str, *, previous_folder: str | None = None,
+                  components: Path | None = None) -> dict:
+    """N8 (#10724/#11502): record a newly installed/updated shape engine as unproven until a real >2-chunk prompt completes."""
+    data = _read_shape_state(shape, components)
+    eng = dict(data.get("engine") or {})
+    eng["unproven"] = {"folder": str(folder), "version": str(version)}
+    if previous_folder:
+        eng["previous"] = str(previous_folder)
+    # Installing a newer candidate clears any previous Strata-owned auto-rollback pin so the candidate runs.
+    if eng.get("auto_rollback"):
+        eng.pop("pinned", None)
+        eng["auto_rollback"] = False
+    data["engine"] = eng
+    _write_shape_state(shape, data, components)
+    return eng
+
+
+def unproven_info(shape: str, components: Path | None = None) -> dict | None:
+    """Return `{"folder", "version"}` if `shape` currently has an unproven engine awaiting >2-chunk promotion."""
+    eng = (_read_shape_state(shape, components).get("engine") or {})
+    info = eng.get("unproven")
+    return dict(info) if isinstance(info, dict) and info.get("folder") else None
+
+
+def mark_proven(shape: str, *, prompt_tokens: int, prefill_chunk: int = 4096,
+                folder: str | None = None, components: Path | None = None) -> bool:
+    """N8 (#10724): promote an unproven `shape:q4_lite` engine ONLY after a real answer completes to a prompt
+    strictly longer than 2 prefill chunks (`prompt_tokens > 2 * prefill_chunk`, e.g. > 8192 at chunk 4096).
+    Returns True if promoted, False if prompt was too short or no unproven engine was pending."""
+    chunk = max(1, int(prefill_chunk or 4096))
+    if int(prompt_tokens or 0) <= 2 * chunk:
+        return False
+    data = _read_shape_state(shape, components)
+    eng = dict(data.get("engine") or {})
+    unp = eng.get("unproven")
+    if not isinstance(unp, dict) or not unp.get("folder"):
+        return False
+    if folder and unp.get("folder") != str(folder):
+        return False
+    eng.pop("unproven", None)
+    eng["proven_folder"] = unp["folder"]
+    eng["proven_version"] = unp.get("version")
+    eng["proven_prompt_tokens"] = int(prompt_tokens)
+    data["engine"] = eng
+    _write_shape_state(shape, data, components)
+    return True
+
+
+def rollback_unproven(shape: str, *, reason: str = "", oom: bool = False,
+                      components: Path | None = None) -> dict:
+    """N8 (#10724/#11502/#11075): if an unproven shape engine crashes (and NOT due to OOM), roll back automatically
+    to `engine.previous` and set a Strata-owned pin (`auto_rollback: True`) so the next newer release is still tried."""
+    if oom:
+        return {"rolled_back": False, "reason": "oom_excluded"}
+    data = _read_shape_state(shape, components)
+    eng = dict(data.get("engine") or {})
+    unp = eng.get("unproven")
+    if not isinstance(unp, dict) or not unp.get("folder"):
+        return {"rolled_back": False, "reason": "already_proven"}
+    prev = eng.get("previous")
+    place = root(shape, components)
+    if not prev or not (ec.engine_dir(place) / str(prev) / ec.MANIFEST).is_file():
+        return {"rolled_back": False, "reason": "no_previous_folder"}
+    failed_list = list(eng.get("failed_unproven") or [])
+    bad_ver = str(unp.get("version") or "")
+    if bad_ver and bad_ver not in failed_list:
+        failed_list.append(bad_ver)
+    eng.pop("unproven", None)
+    eng["pinned"] = str(prev)
+    eng["auto_rollback"] = True
+    eng["auto_rollback_reason"] = str(reason or "unproven engine crashed before completing a >2-chunk prompt")
+    eng["failed_unproven"] = failed_list
+    data["engine"] = eng
+    _write_shape_state(shape, data, components)
+    return {
+        "rolled_back": True,
+        "from_folder": unp["folder"],
+        "from_version": bad_ver,
+        "to_folder": str(prev),
+        "auto_rollback": True,
+        "reason": eng["auto_rollback_reason"],
+    }
+
+
+def failed_unproven_versions(shape: str, components: Path | None = None) -> set[str]:
+    """Versions of `shape` previously auto-rolled back before passing the >2-chunk promotion check."""
+    eng = (_read_shape_state(shape, components).get("engine") or {})
+    raw = eng.get("failed_unproven") or []
+    return {str(v) for v in raw if isinstance(v, str) and v}
+
+
+def is_auto_rollback_pin(shape: str, components: Path | None = None) -> bool:
+    """True when the current pin on `shape` was set by Strata's unproven auto-rollback (so a newer version is still tried)."""
+    eng = (_read_shape_state(shape, components).get("engine") or {})
+    return bool(eng.get("auto_rollback") and eng.get("pinned"))
+
+
+def withdrawn_version_reason(shape: str, version: str, *, components: Path | None = None, feed=None) -> str | None:
+    """N8: check if `(shape, version)` is listed as withdrawn in `feed` (or in the cached verified feed on disk)."""
+    from strata_control import feed as feedmod
+    if feed is None:
+        try:
+            from strata_control import feed_models
+            feed = feed_models.cached_feed(components)
+        except Exception:  # noqa: BLE001
+            feed = None
+    if feed is None:
+        return None
+    return feedmod.withdrawn_reason(getattr(feed, "withdrawn", ()), version=version, component=component_id(shape), shape=shape)
 
 
 _PLANNED: dict = {}
@@ -585,11 +739,18 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     if pkg is None:
         result.update(status="none-for-this-pc", note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
         return result
+    # N8: if a version failed unproven promotion and was auto-rolled back, do not re-install that same version
+    # (unless --force), while STILL allowing any strictly newer release to be tried.
+    if not getattr(ctx, "force", False) and pkg.version in failed_unproven_versions(shape, ctx.components):
+        result["note"] = f"Engine for {name} {pkg.version} previously failed unproven startup and was rolled back; waiting for a newer version."
+        return result
     # a launch (automatic) does not check the files: seconds of hashing at every start, and a download each time when a virus scanner keeps taking the same file
     if not newer_or_other_build(shape, ctx.components, pkg, have, check_files=not ctx.automatic):
         result["note"] = WORDS["current"].format(model=name)
         return result
     place = root(shape, ctx.components)
+    prev_items = installed(shape, ctx.components)
+    prev_folder_name = prev_items[-1].root.name if prev_items else None
     target = ec.engine_dir(place) / updater.folder_name(pkg)
     not_in_use(target, name, pkg.version)
     updater._free_space_check(place, pkg.size + pkg.installed_bytes, ctx, pkg.sha256, comp)
@@ -627,6 +788,10 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
             if old is not None:
                 updater._move_dir(old, target)                     # the repair did not work: the folder is as it was
             raise
+        # N8 (#10724/#11502): record unproven state (and updated `previous` folder) BEFORE pruning so `_prune`
+        # keeps only the newest KEEP_VERSIONS packages plus the active rollback target.
+        if shape in UNPROVEN_PROMOTION_SHAPES:
+            mark_unproven(shape, target.name, pkg.version, previous_folder=prev_folder_name if prev_folder_name != target.name else None, components=ctx.components)
         removed = _prune(place, shape, target.name)
         archive.unlink(missing_ok=True)
         same_version = bool(have) and feedmod.version_key(have) == feedmod.version_key(pkg.version)

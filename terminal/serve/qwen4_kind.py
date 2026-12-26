@@ -496,6 +496,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     from serve import kqp_default
     args = _with_a2_prefill_default(cfg, args, announce=announce)
+    from strata_control import user_args as _ua
+    args = drop_multi_chat_kv_resident(cfg, args, mine=_ua.capture(cfg))
     args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
     return with_windows_vram_rule(cfg, args, announce=announce)
 
@@ -717,18 +719,54 @@ def ram_keep_for(cfg: dict, args: list, *, ram_gib: float | None = None, windows
     return qwen4_family.ram_keep_gib(ram_gib)
 
 
+RESIDENT_HEADROOM_ENV = "STRATA_RESIDENT_HEADROOM_GIB"
+PREFILL_CPU_SHARE_ENV = "STRATA_PREFILL_CPU_SHARE"
+LINUX_PREFILL_CPU_SHARE_FLOOR_GIB = 1.5
+LINUX_PREFILL_CPU_SHARE_ENGINE_MARGIN_GIB = 3.5
+
+
 def with_ram_keep_env(cfg: dict, args: list, env: dict, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None, announce: bool = True) -> dict:
     """`env` with STRATA_RAM_KEEP_GIB for a Windows start of the GGUF build that has none (the engine loads its pinned expert arena only if that much RAM stays free after it, else it keeps the hottest
-    experts in RAM and reads the rest from the drive: slower, never a failed start).  A value already in `env` (the person's, or the app's) is left as it is."""
+    experts in RAM and reads the rest from the drive: slower, never a failed start).  A value already in `env` (the person's, or the app's) is left as it is.
+    A9 (#8820): when setting 7 GiB on a 32 GB Windows PC for a K/Unsloth GGUF build, also pass STRATA_RESIDENT_HEADROOM_GIB=6 so the fallback RAM copy keeps ~2 GiB more experts out of SSD."""
     from strata_control import qwen4_family
-    if qwen4_family.RAM_KEEP_ENV in env:
-        return env
+    win = _is_windows() if windows is None else windows
     keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
-    if keep <= 0:
+    if qwen4_family.RAM_KEEP_ENV not in env and keep > 0:
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
+        env[qwen4_family.RAM_KEEP_ENV] = str(keep)
+    if win and keep == 7 and _is_gguf_program(cfg) and RESIDENT_HEADROOM_ENV not in env:
+        env[RESIDENT_HEADROOM_ENV] = "6"
+    return env
+
+
+def with_linux_prefill_cpu_share_env(cfg: dict, args: list, env: dict, *, avail_ram_gib: float | None = None, linux: bool | None = None, announce: bool = False) -> dict:
+    """A9 (#8393): Linux prefill CPU-share floor lowered from the engine's 3.3 GiB margin to 1.5 GiB.
+
+    When a Linux Qwen4 GGUF start has between 1.5 GiB and 3.5 GiB of available RAM and neither the user nor
+    config set STRATA_PREFILL_CPU_SHARE, pass STRATA_PREFILL_CPU_SHARE=auto so short follow-up prompts
+    continue to benefit from CPU expert assistance instead of stalling on PCIe.
+    """
+    is_lin = sys.platform.startswith("linux") if linux is None else bool(linux)
+    if not is_lin or not _is_gguf_program(cfg) or PREFILL_CPU_SHARE_ENV in env:
         return env
-    if announce:
-        print(f"[strata] Qwen4-35B-A3B: {RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
-    env[qwen4_family.RAM_KEEP_ENV] = str(keep)
+    if any(str(a) == "--prefill-cpu-share" for a in (args or ())):
+        return env
+    if avail_ram_gib is None:
+        try:
+            from strata_control import conversation_cache_size
+            avail_ram_gib = conversation_cache_size.host_ram_mib()[1] / 1024.0
+        except Exception:  # noqa: BLE001
+            return env
+    try:
+        avail = float(avail_ram_gib)
+    except (TypeError, ValueError):
+        return env
+    if LINUX_PREFILL_CPU_SHARE_FLOOR_GIB <= avail < LINUX_PREFILL_CPU_SHARE_ENGINE_MARGIN_GIB:
+        env[PREFILL_CPU_SHARE_ENV] = "auto"
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: Linux RAM headroom {avail:.1f} GiB >= {LINUX_PREFILL_CPU_SHARE_FLOOR_GIB:g} GiB floor; keeping prefill CPU share on ({PREFILL_CPU_SHARE_ENV}=auto)", flush=True)
     return env
 
 
@@ -807,15 +845,21 @@ SLOT_KV_ENV = "STRATA_SLOT_KV_ELASTIC"
 SLOT_KV_ENV_NAMES = (SLOT_KV_ENV, "STRATA_SHARED_KV_POOL")
 
 
-def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = True) -> dict:
-    """env for a main-route Qwen4 start (a `.strata` tier converted for the main `strata` engine, NVIDIA) with several requests at once: STRATA_SLOT_KV_ELASTIC=1, so each batch slot maps K/V only for the cells its
-    chat reaches (the engine otherwise reserves the whole --max-context for every slot: 1.55 GiB a slot at 128K, which at 3 or 4 slots takes the experts' room on a 24 GB card and decode falls 4x; ONE-ENG/PAR 2026-12-14,
-    docs/QWEN4_35B.md).  Called with the config's own env already in `env`: a name of the engine's slot-K/V switches there (from the person's shell or the config, =0 too) leaves it alone.  Nothing for one request,
-    for strata-q4-lite (its slots grow on demand already), the GGUF build, a Mac or another backend."""
+def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = True, vram_gib: float | None = None) -> dict:
+    """env for a main-route Qwen4 start with several requests at once:
+    - converted `.strata` tier on NVIDIA: STRATA_SLOT_KV_ELASTIC=1 (slots grow K/V on demand).
+    - S4-serve: >= 2 chats on >= 24 GB VRAM (any Qwen4 build): STRATA_KV_AUTO_RESIDENT=0 so the shared K/V pool stays on GPU."""
     from strata_control import qwen4_family
-    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or not qwen4_family.is_main_converted_config(cfg, args):
+    if not is_qwen4(cfg):
         return env
     asked = _requested_parallel([str(a) for a in args], cfg)
+    if asked and asked >= 2:
+        if vram_gib is None:
+            vram_gib = windows_card_gib(cfg)
+        if vram_gib is not None and float(vram_gib) >= 24.0 and "STRATA_KV_AUTO_RESIDENT" not in env:
+            env["STRATA_KV_AUTO_RESIDENT"] = "0"
+    if str(cfg.get("backend") or "cuda").lower() != "cuda" or not qwen4_family.is_main_converted_config(cfg, args):
+        return env
     if not asked or asked < 2 or any(name in env for name in SLOT_KV_ENV_NAMES):
         return env
     env[SLOT_KV_ENV] = "1"
@@ -824,17 +868,60 @@ def with_batch_slot_env(cfg: dict, args: list, env: dict, *, announce: bool = Tr
     return env
 
 
+def drop_multi_chat_kv_resident(cfg: dict, args: list, *, vram_gib: float | None = None, mine=None) -> list:
+    """S4-serve: drop `--kv-resident N` on >= 2 chats and >= 24 GB VRAM unless explicitly set by the user in user_args."""
+    if not is_qwen4(cfg):
+        return args
+    out = [str(a) for a in (args or ())]
+    asked = _requested_parallel(out, cfg)
+    if not asked or asked < 2 or "--kv-resident" not in out:
+        return out
+    if mine and "--kv-resident" in [str(a) for a in mine]:
+        return out
+    if vram_gib is None:
+        vram_gib = windows_card_gib(cfg)
+    if vram_gib is None or float(vram_gib) < 24.0:
+        return out
+    res: list[str] = []
+    i = 0
+    while i < len(out):
+        if out[i] == "--kv-resident":
+            i += 2 if i + 1 < len(out) and not out[i + 1].startswith("--") else 1
+            continue
+        res.append(out[i])
+        i += 1
+    return res
+
+
 DENSE_ARENA_ENV = "STRATA_NATIVE_DENSE_ARENA"
 
 
+def _is_single_gpu_cfg(cfg: dict, args: list) -> bool:
+    if any(str(a) in ("--layer-split", "--peer-device") for a in (args or ())):
+        return False
+    if (cfg or {}).get("layer_split"):
+        return False
+    for key in ("gpu", "gpus"):
+        v = (cfg or {}).get(key)
+        if isinstance(v, (list, tuple)) and len(v) > 1:
+            return False
+    roles = (cfg or {}).get("gpu_roles")
+    if isinstance(roles, dict) and sum(1 for r in roles.values() if str(r).strip().lower() != "off") > 1:
+        return False
+    return True
+
+
 def with_dense_arena_env(cfg: dict, args: list, env: dict) -> dict:
-    """env for a main-route Qwen4 start on NVIDIA: STRATA_NATIVE_DENSE_ARENA=1, so the converted dense projections sit in one VRAM slab instead of one
-    allocation each (492 matrices; the driver's 2 MiB granule cost 574 MiB on the 12 GB RTX 3060: 1771 MiB of weights took 2364).  The slab gives the expert
-    cache that room: 5763 -> 6274 slots (6.67 -> 7.23 GiB) on v3 Compact, decode even (67.9 / 71.1 / 69.3 vs 65.8 / 72.4 / 68.5 tok/s at d0 / 4K / 16K),
-    the same weights byte for byte (ONE-ENG 2026-12-14).  A name of the person's (the shell or the config, =0 too) is kept.  Nothing for strata-q4-lite,
-    the GGUF build, a Mac or another backend."""
+    """env for a main-route Qwen4 start on NVIDIA (converted `.strata` tier OR single-GPU GGUF build, A8 part 1):
+    STRATA_NATIVE_DENSE_ARENA=1 packs dense projections into one VRAM slab instead of one 2 MiB-aligned allocation
+    each (+~405-590 expert slots on 8-16 GB cards).  A name of the person's (the shell or the config, =0 too) is kept.
+    Nothing for strata-q4-lite, multi-GPU splits, a Mac or another backend."""
     from strata_control import qwen4_family
-    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda" or not qwen4_family.is_main_converted_config(cfg, args):
+    if not is_qwen4(cfg) or str(cfg.get("backend") or "cuda").lower() != "cuda":
+        return env
+    is_main_tier = qwen4_family.is_main_converted_config(cfg, args)
+    is_single_gguf = _is_gguf_program(cfg) and _is_single_gpu_cfg(cfg, args)
+    if not (is_main_tier or is_single_gguf):
         return env
     if DENSE_ARENA_ENV not in env:
         env[DENSE_ARENA_ENV] = "1"

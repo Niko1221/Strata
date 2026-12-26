@@ -290,6 +290,48 @@ def previous_folder(root: Path | None = None) -> str | None:
     return None
 
 
+def _cached_withdrawn_entries(root: Path | None = None) -> tuple[dict, ...]:
+    """N8: read the signed withdrawn-versions list from the cached verified feed on disk (no network)."""
+    try:
+        from strata_control import feed_models
+        f = feed_models.cached_feed(root)
+        return tuple(getattr(f, "withdrawn", ()) or ()) if f is not None else ()
+    except Exception:  # noqa: BLE001
+        return ()
+
+
+def _update_state_engine(root: Path | None = None) -> dict:
+    try:
+        data = json.loads(((root or components_dir()) / UPDATE_STATE).read_text(encoding="utf-8-sig"))
+        eng = data.get("engine") if isinstance(data, dict) else None
+        return eng if isinstance(eng, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def older_engine_warning(picked: EngineComponent, found: list[EngineComponent], base: Path,
+                         reasons: list[str]) -> str | None:
+    """N8 (#11075): return a clear warning string when `picked` is older than the newest package on disk, stating why."""
+    if not found:
+        return None
+    newest = max(found, key=lambda item: _version_key(item.version))
+    if _version_key(picked.version) >= _version_key(newest.version):
+        return None
+    eng_state = _update_state_engine(base)
+    pin = pinned_folder(base)
+    if pin and picked.root.name == pin:
+        if eng_state.get("auto_rollback"):
+            why = eng_state.get("auto_rollback_reason") or "previous candidate failed before completing a >2-chunk prompt"
+            reason = f"auto-rolled back to {pin} ({why})"
+        else:
+            reason = f"pinned to {pin} (run `strata components use newest` to unpin)"
+    else:
+        matching = [r for r in reasons if newest.version in r]
+        reason = "; ".join(matching[:2]) if matching else f"newer package {newest.version} ({newest.root.name}) did not qualify"
+    return (f"warning: running older engine {picked.version} ({picked.root.name}) while {newest.version} "
+            f"({newest.root.name}) is installed on disk: {reason}")
+
+
 def pinned_folder(root: Path | None = None) -> str | None:
     """The package folder a manual rollback pinned, or None. Read-only; a missing or damaged state file means no pin."""
     try:
@@ -1407,6 +1449,16 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             reasons.append(f"{label}: {exc}")
             broken.append(f"{label}: {exc}")
             continue
+        # N8: never start an engine version listed in the signed feed's withdrawn list.
+        try:
+            from strata_control import feed as _feedmod
+            _w_entries = _cached_withdrawn_entries(base.parents[1] if item.shape and len(base.parents) >= 2 else base)
+            _w_why = _feedmod.withdrawn_reason(_w_entries, version=item.version, component=item.id, shape=item.shape)
+            if _w_why:
+                reasons.append(f"{label}: withdrawn in the signed feed ({_w_why})")
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         if program and not program_path(item.exe, program).is_file():       # a run config that names a sibling program: only a package that holds it can start that config.
             reasons.append(f"{label} has no {program} program")            # After the checks: a package the manifest says holds it and no longer does is damage, not a missing program.
             program_blocked.append(item)
@@ -1451,6 +1503,9 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
                                                        hip_covers_main(item.hip_archs, hip_main), hip_preference(item.hip_archs),
                                                        arch_native(item.cuda_archs, archs_here)))
         if not full:
+            warn_line = older_engine_warning(picked, found, base, reasons)
+            if warn_line:
+                picked.older_engine_notice = warn_line
             return picked
         try:                                      # every file of the engine that will run is hashed, once; the copies that were not picked are not (#7622: 13 copies took 13 s per start)
             verify(picked, full=True)
@@ -1460,6 +1515,11 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             broken.append(f"{label}: {exc}")
             usable.remove(picked)                 # the next best copy is picked and checked the same way
             continue
+        warn_line = older_engine_warning(picked, found, base, reasons)
+        if warn_line:
+            picked.older_engine_notice = warn_line
+            import sys as _sys
+            print(warn_line, file=_sys.stderr, flush=True)
         return picked
 
 

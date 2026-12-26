@@ -8764,7 +8764,7 @@ def choices_from_config(cfg_path: Path) -> dict:
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
                 "vision": ("yes" if (cfg.get(dsv41_family.VISION_CONFIG_KEY) or "--mmproj" in a) else "none") if d.get("dsv41") else ("yes" if (cfg.get(glimmer_family.VISION_CONFIG_KEY) or "--mmproj" in a) else "none") if d.get("glimmer") else ("yes" if (cfg.get(nemochonk_family.VISION_CONFIG_KEY) or "--vision" in a) else "none") if d.get("nemochonk") else ("yes" if ("--vision" in a or "--vision-shard" in a) else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32") or d.get("qwen4")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
-                "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
+                "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": cfg.get("layer_split"),
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
                 **({"mtp": "on" if cfg.get(ling32_family.MTP_CONFIG_KEY) else "off"} if d.get("ling32") else {}),
                 **({"mtp": "on" if cfg.get(nemochonk_family.DMTP5_CONFIG_KEY) else "off"} if d.get("nemochonk") else {}),
@@ -9465,11 +9465,63 @@ def move_over_old_layout() -> list:
 
 
 
+def _refresh_qwen4_gguf_in_place(cfg_path: Path, cfg: dict, ch: dict) -> bool:
+    """A21 (#10987): refresh an untouched Qwen4 GGUF config in-process using gguf_engine_args and gguf_run_env,
+    preserving user_args and all user settings, then stamp state_epoch — never failing due to a child process
+    that does not know the install folder."""
+    model = str(ch.get("model") or "")
+    if not qwen4_family.is_gguf_build(model):
+        return False
+    old_args = [str(x) for x in (cfg.get("args") or [])]
+
+    def _fval(flag: str):
+        return old_args[old_args.index(flag) + 1] if flag in old_args[:-1] else None
+
+    trunk = _fval("--native")
+    ple_shard = _fval("--ple-gguf")
+    if not trunk or not ple_shard:
+        return False
+    pack = _fval("--pack")
+    profile = _fval("--expert-profile")
+    backend = str(cfg.get("backend") or "cuda").lower()
+    ctx = ch.get("context") or qwen4_family.DEFAULT_CONTEXT
+    kv = ch.get("kv") or qwen4_family.kv_default(model)
+    vision = bool(cfg.get("vision") or ("--vision" in old_args))
+    loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY) or _fval("--loop-adapter")
+    parallel = int(cfg.get("parallel") or 1)
+    vram_gib = None
+    ram_gib = None
+    try:
+        ram_gib = float(ram_gb())
+    except Exception:  # noqa: BLE001
+        pass
+    new_args = qwen4_family.gguf_engine_args(
+        trunk, ple_shard, pack=pack, profile=profile, vision=vision, loop=loop,
+        ctx=int(ctx), kv=str(kv), vram_gb=vram_gib, ram_gb=ram_gib,
+        unified=backend == "metal", backend=backend, parallel=parallel,
+    )
+    updated = dict(cfg)
+    mine = user_args.capture(cfg)
+    updated["args_written"] = list(new_args)
+    updated["args"] = user_args.merge(list(new_args), mine)
+    run_env = qwen4_family.gguf_run_env(model)
+    if run_env:
+        cur_env = dict(updated.get("env") or {})
+        for k, v in run_env.items():
+            cur_env.setdefault(k, v)
+        updated["env"] = cur_env
+    state_epoch.stamp(updated)
+    cfg_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+    return not state_epoch.is_stale(updated)
+
+
 def refresh_untouched_config(cfg_path: Path, cfg: dict, a=None) -> bool:
     """Re-plan an untouched stale run config with the current Strata defaults without downloading anything.
     Runs ONLY when state_epoch.needs_auto_refresh(cfg) is True (stale epoch and args == args_written).
     Hand-edited configs and custom builds are never modified. Preserves user_args, context choice, vision choice,
-    backend, GPU selection, data folder, and all user keys via write_setup_config/carry_over."""
+    backend, GPU selection, data folder, and all user keys via write_setup_config/carry_over.
+    A21 (#10987): Qwen4 GGUF configs rebuild in-process with gguf_engine_args + gguf_run_env; child-process
+    refreshes (.strata tiers & other families) receive STRATA_CONTROL_INSTALL=1 and STRATA_INSTALL_DIR."""
     if not state_epoch.needs_auto_refresh(cfg) or custom_models.is_custom_cfg(cfg):
         return False
     try:
@@ -9478,6 +9530,12 @@ def refresh_untouched_config(cfg_path: Path, cfg: dict, a=None) -> bool:
         return False
     if not ch.get("family") or not ch.get("model"):
         return False
+    if ch.get("family") in QWEN4_FAMILIES and qwen4_family.is_gguf_build(ch.get("model")):
+        try:
+            if _refresh_qwen4_gguf_in_place(cfg_path, cfg, ch):
+                return True
+        except Exception:  # noqa: BLE001 - fall back to child process below
+            pass
     cmd = [sys.executable, str(Path(__file__).resolve()), "--setup", "--yes", "--no-start",
            "--family", str(ch["family"]), "--model", str(ch["model"])]
     if ch.get("context"):
@@ -9516,7 +9574,12 @@ def refresh_untouched_config(cfg_path: Path, cfg: dict, a=None) -> bool:
             cmd += ["--data-dir", str(a.data_dir)]
         if getattr(a, "models_dir", None):
             cmd += ["--models-dir", str(a.models_dir)]
-    env = {**os.environ, acquisition.ENV: "1"}
+    env = {
+        **os.environ,
+        acquisition.ENV: "1",
+        "STRATA_CONTROL_INSTALL": "1",
+        "STRATA_INSTALL_DIR": str(cfg_path.parent),
+    }
     try:
         res = subprocess.run(cmd, cwd=str(cfg_path.parent), env=env, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.SubprocessError):
@@ -12664,12 +12727,37 @@ def prepared_again(path: Path, tool: str) -> bool:
     return True
 
 
-def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None) -> Path:
-    """Step 6 of a GGUF build: the 40-block trunk view (tools/qwen4_split_gguf.py writes it beside the shards; its own name per quant, qwen4_family.gguf_trunk_view), then the pack (tools/iq_pack.py: the experts
-    as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
+def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None = None, *, backend: str | None = None, direct_native: bool = False) -> Path:
+    """Step 6 of a GGUF build: validate the GGUF header before copying (C3, #11171), then prepare the pack.
+    On CUDA/HIP/SYCL when `direct_native=True` and the build needs no extra split args (C4, #11090), index
+    `shard1` directly without writing a 14-39 GB duplicate trunk copy; otherwise write the 40-block trunk view
+    (`tools/qwen4_split_gguf.py`) and pack it (`tools/iq_pack.py`). Each is skipped when current. Returns the
+    GGUF file passed to the engine (`shard1` for direct-native, else `trunk`)."""
+    # C3 (#11171/#9232/#9817): validate GGUF header (tensor count 911/912/882, gate/up pair support) before copying.
+    try:
+        with open(shard1, "rb") as _fh:
+            _is_gguf = _fh.read(4) == b"GGUF"
+    except OSError:
+        _is_gguf = False
+    if _is_gguf:
+        hdr = qwen4_family.validate_gguf_header_before_copy(shard1, backend or "cuda")
+        if not hdr.get("ok"):
+            fail(str(hdr.get("error") or f"invalid Qwen4 GGUF header in {shard1.name}"),
+                 "choose a supported Qwen4 GGUF build or check the downloaded file")
     trunk = folder / qwen4_family.gguf_trunk_view(build)
-    prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
     split_args = qwen4_family.gguf_split_args(build)       # the row's extra split arguments are part of the stamp: other arguments, another trunk (made again)
+    if direct_native and not split_args and not trunk.is_file():
+        prepared_again(pack, "iq_pack")
+        pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
+        pack_from = prepared_files.source_state(pack, shard1, ["--direct-native"]) if pack_there else "unknown"
+        if not pack_there or pack_from == "changed":
+            say("  Indexing the model file directly (no duplicate copy on disk) ...")
+            run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shard1), "--out", str(pack), "--compat-bf16", "--direct-native"])
+            prepared_files.stamp(pack, "iq_pack", source=prepared_files.source_identity(shard1, ["--direct-native"]))
+        elif pack_from == "unknown":
+            prepared_files.stamp(pack, "iq_pack", version=prepared_files.version_of(pack), source=prepared_files.source_identity(shard1, ["--direct-native"]))
+        return shard1
+    prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
     split = False
     if not prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args):        # by what the trunk was made from (size and a digest of the shard's ends), not by two file times (#8476)
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
@@ -13340,7 +13428,9 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
         if strata is None:
             return None
     else:
-        strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, trunk, extra_dirs, "MTP")
+        strata = qwen4_family.find_file(qwen4_family.MTP_FILE, trunk, [folder, *extra_dirs])
+        if strata is None:
+            strata = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, trunk, extra_dirs, "MTP")
         if strata is None:
             return None
     mdir = Path(prep) / "mtp"
@@ -13366,15 +13456,33 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if ready else None
 
 
-def qwen4_card_keys(a, gpu) -> dict:
+def qwen4_card_keys(a, gpu, *, multi=None) -> dict:
     """The card keys of a Qwen4 run config, the same for the GGUF builds and the .strata tiers on the main route: the roles of the cards (the Cards
-    step), else `"gpu": N` + `"gpus_asked"` when the PC has more than one card or the person named one (--gpu N), else none (one card: the engine's
-    own).  0.2.34: the main-route tier config was written without them, so `--gpu 1` on a PC with two cards started on card 0 (on AMD with an engine
-    built for the other card: "not an architecture this Strata engine was compiled for")."""
+    step), else `"gpu": [0, 1, ...]` + `"layer_split"` + `"gpus_asked"` when `--gpus` / `multi` names 2+ cards (G1, #8011), else `"gpu": N` + `"gpus_asked"`
+    when the PC has more than one card or the person named one (--gpu N), else none (one card: the engine's own)."""
     if isinstance(getattr(a, "_roles", None), dict):
         from strata_control import gpu_roles as GR
         rcards = getattr(a, "_roles_cards", None) or [gpu]
-        return {**GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards), "gpus_asked": True}
+        out = {**GR.mirror(GR.parse_saved(a._roles) or a._roles, rcards), "gpus_asked": True}
+        if isinstance(out.get("gpu"), list) and len(out["gpu"]) > 1:
+            out["layer_split"] = getattr(a, "layer_split", None) or "auto"
+        return out
+    multi_ids: list[int] = []
+    if isinstance(multi, (list, tuple)):
+        for item in multi:
+            if isinstance(item, dict) and "index" in item:
+                multi_ids.append(int(item["index"]))
+            elif isinstance(item, int) and not isinstance(item, bool):
+                multi_ids.append(int(item))
+    elif isinstance(getattr(a, "gpus", None), str) and a.gpus.strip():
+        for part in a.gpus.split(","):
+            part = part.strip()
+            if part.isdigit():
+                multi_ids.append(int(part))
+    if len(multi_ids) > 1:
+        out = {"gpu": multi_ids, "gpus_asked": True}
+        out["layer_split"] = str(getattr(a, "layer_split", None) or "auto")
+        return out
     if (gpu or {}).get("count", 1) > 1 or getattr(a, "gpu", None) is not None:
         if not getattr(a, "_card_named", getattr(a, "gpu", None) is not None):
             picked = qwen4_hip_card_for_package(gpu)
@@ -13382,6 +13490,28 @@ def qwen4_card_keys(a, gpu) -> dict:
                 return picked
         return {"gpu": gpu["index"], "gpus_asked": True}
     return {}
+
+
+def qwen4_multi_vram_gib(multi_cards: list[dict], fallback_vram_gib: float, *, named: bool = False) -> tuple[float, list[dict]]:
+    """G1 (#8011): combined VRAM for multi-GPU Qwen4 setup (sum minus 1.7 GiB per additional card).
+
+    Cards with <= 8 GB VRAM are excluded unless explicitly named via `--gpus` / `--gpu-roles` (gpu_roles rule).
+    Single-card setups return `(fallback_vram_gib, multi_cards)` unchanged.
+    """
+    if not multi_cards or len(multi_cards) <= 1:
+        return fallback_vram_gib, list(multi_cards or [])
+    kept = list(multi_cards)
+    if not named:
+        has_bigger = any(float(c.get("vram_gb") or 0.0) > 8.0 for c in kept)
+        if has_bigger:
+            kept = [c for c in kept if float(c.get("vram_gb") or 0.0) > 8.0]
+    if len(kept) <= 1:
+        v = float(kept[0].get("vram_gb") or fallback_vram_gib) if kept else fallback_vram_gib
+        return v, kept
+    total = sum(float(c.get("vram_gb") or 0.0) for c in kept)
+    overhead = 1.7 * (len(kept) - 1)
+    effective = max(max(float(c.get("vram_gb") or 0.0) for c in kept), total - overhead)
+    return effective, kept
 
 
 def qwen4_hip_card_for_package(gpu) -> dict | None:
@@ -13418,7 +13548,7 @@ def qwen4_gguf_install_folder(a, folder: Path, own: bool, data: Path, build: str
     return qwen4_prepared_folder(a, folder, own, data, build)
 
 
-def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
+def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None, multi=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
     qwen4_family.gguf_engine_args (the same for every quant)."""
@@ -13468,7 +13598,17 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         sidecar_kind, sidecar_err = qwen4_family.validate_mtp_sidecar(sidecar_path, gguf=True, metal=mac_gguf)
         if sidecar_err:
             fail(sidecar_err, f"pass a valid --mtp-sidecar path, unset {qwen4_family.MTP_SIDECAR_ENV}, or use --mtp off")
-    defer_mtp = mtp_mode != "off" and sidecar_path is None and not qwen4_family.gguf_mtp_in_file(model) and qwen4_defer_drafter(a, mtp_mode, main_here)          # (a draft layer that is in the model file or supplied as an explicit sidecar is never fetched, so never deferred)
+    # A21 (#8486/#8618): on-disk Unsloth builds under Auto fetch the 1.72 GB (0.38 GB Mac) MTP draft layer when
+    # Auto means MTP on this card — or offline extract post-Dec-7 blk.40 from shard 1 when online fetch is unavailable.
+    _auto_wants_mtp = (mtp_mode == "auto" and qwen4_fit.mtp_auto_on(
+        vram_gib, unified, model, (gpu or {}).get("name") if isinstance(gpu, dict) else None, backend))
+    defer_mtp = (
+        mtp_mode != "off"
+        and sidecar_path is None
+        and not qwen4_family.gguf_mtp_in_file(model)
+        and qwen4_defer_drafter(a, mtp_mode, main_here)
+        and not _auto_wants_mtp
+    )
     for r in roles:
         base = files[r][0].rsplit("/", 1)[-1]
         p = mapped_own.get(r) or (folder / base)
@@ -13489,8 +13629,16 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             prep_need += qwen4_fit.gguf_mtp_bytes(model) / 1e9       # packed locally from the explicit standalone sidecar (no remote BF16 tensor fetch)
     elif mtp_mode != "off" and not defer_mtp and drafter_source.state(rt_home / mtp_rt_name, model) in ("missing", "old"):
         prep_need += (qwen4_fit.gguf_mtp_fetch_bytes(model) + qwen4_fit.gguf_mtp_bytes(model)) / 1e9      # the draft layer is built at install: the fetched tensors (temporary; none for a build with its draft layer in its file) and the runtime
+    # C4 (#11090): CUDA/HIP/SYCL can load the original unsplit GGUF directly without a 14-39 GB duplicate copy
+    # when the build needs no extra split transforms (Metal keeps the split trunk view).
+    use_direct_native = (
+        qwen4_family.supports_direct_native(backend)
+        and not qwen4_family.gguf_split_args(model)
+        and os.environ.get("STRATA_QWEN4_DIRECT_GGUF", "1").strip().lower() not in ("0", "false", "no", "off")
+        and not (prep / qwen4_family.gguf_trunk_view(model)).is_file()
+    )
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
-    if not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
+    if not use_direct_native and not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
         prep_need += extra_gb                                        # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
         say(f"  The install also writes about {extra_gb:.0f} GB of prepared files to {prep}" + (" (not in your folder)." if prep != folder else " beside the download."))
     if prep != folder and prep_need:
@@ -13526,7 +13674,40 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if tied and shard1 == shard1_was and prepared_files.source_state(trunk_was, shard1, split_was) == "changed" and model in qwen4_family.GSQ_BUILDS and _shard_is_pinned(shard1, model):
         # only the draft layer (blk.40, which the trunk view leaves out) changed in a GSQ-RCO file that was brought to the new draft layer: the trunk view is still exactly what it was cut from
         prepared_files.stamp(trunk_was, "qwen4_split_gguf", version=prepared_files.version_of(trunk_was), source=prepared_files.source_identity(shard1, split_was))
-    shard2 = explicit_ple_path if explicit_ple_path is not None else qwen4_gguf_fetch(a, ple_role, folder, own, model)          # the PLE table: an explicit on-disk --ple-gguf (#10702), the build's own (shard 2), or the one the person chose
+    # C3 (#9232/#9817): a 912-tensor single-file bundle already contains the PLE table inside shard 1.
+    _shard1_single_ple = False
+    try:
+        with open(shard1, "rb") as _fh:
+            _s1_gguf = _fh.read(4) == b"GGUF"
+    except OSError:
+        _s1_gguf = False
+    if _s1_gguf and explicit_ple_path is None:
+        _s1_hdr = qwen4_family.validate_gguf_header_before_copy(shard1, backend or "cuda")
+        if not _s1_hdr.get("ok"):
+            fail(str(_s1_hdr.get("error") or f"invalid Qwen4 GGUF header in {shard1.name}"),
+                 "choose a supported Qwen4 GGUF build or check the downloaded file")
+        _shard1_single_ple = bool(_s1_hdr.get("single_file_bundle"))
+    if explicit_ple_path is not None:
+        shard2 = explicit_ple_path
+    elif _shard1_single_ple:
+        shard2 = shard1
+        ok(f"single-file Qwen4 bundle detected ({shard1.name} includes the PLE table; no separate shard 2 needed)")
+    else:
+        # C4 (#11305/#10943): reuse / hard-link an existing pinned PLE table already on disk across model folders
+        # so we never store a second 10.7-21.4 GB copy.
+        _ple_want_name = files[ple_role][0].rsplit("/", 1)[-1]
+        _ple_target = folder / _ple_want_name
+        if not own and not qwen4_gguf_have(a, _ple_target, files[ple_role][1]):
+            _ple_search = [folder, qwen4_strata_folder(a), data0 / "models" / qwen4_family.FAMILY]
+            _reused_ple = qwen4_family.find_reusable_ple_table(_ple_search, preferred_name=_ple_want_name)
+            if _reused_ple is not None and _reused_ple.resolve() != _ple_target.resolve():
+                _linked = qwen4_family.link_or_use_ple(_reused_ple, _ple_target)
+                ok(f"reusing shared PLE table {_reused_ple.name} ({'hard-linked' if _linked == _ple_target else 'in-place'}, 0 extra GB)")
+                shard2 = _linked
+            else:
+                shard2 = qwen4_gguf_fetch(a, ple_role, folder, own, model)
+        else:
+            shard2 = qwen4_gguf_fetch(a, ple_role, folder, own, model)          # the PLE table: an explicit on-disk --ple-gguf (#10702), the build's own (shard 2), or the one the person chose
     if qwen4_family.gguf_ple_options(model):
         other_role = "shard2" if ple_role != "shard2" else qwen4_family.gguf_ple_role(model, "bf16")
         other = folder / files[other_role][0].rsplit("/", 1)[-1] if other_role in files else None
@@ -13548,7 +13729,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if prep != folder:
         prep.mkdir(parents=True, exist_ok=True)                  # ONE stable folder per build under Strata's models folder (not a new one per attempt)
         ok(f"prepared files go to {prep} (your folder is not written to)")
-    trunk = qwen4_gguf_prepare(prep, shard1, pack, model)
+    trunk = qwen4_gguf_prepare(prep, shard1, pack, model, backend=backend, direct_native=use_direct_native)
     ok(f"model prepared: {trunk}")
     tokdir = pack / "tokenizer"
     if not (tokdir / "vocab.json").is_file():
@@ -13578,6 +13759,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1, own)
         else:
             mtp_rt = qwen4_gguf_mtp_rt(rt_home, model)
+            if mtp_rt is None and qwen4_family.unsloth_has_post_dec7_blk40(shard1, model):
+                say("  Using the post-Dec-7 draft layer (blk.40) inside the on-disk model file (offline fallback) ...")
+                mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1, own)
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (on: the engine drafts with it on this card)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
@@ -13593,7 +13777,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
         mmproj = None
     spec_k = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))                  # K = 3 on every card (Q4-SMALL's matrix), a per-card override in qwen4_fit.MTP_SPEC_BY_CARD
-    args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
+    args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend, direct_native=(trunk == shard1 and use_direct_native))         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            **qwen4_family.effort_keys(effort)}
@@ -13615,20 +13799,35 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     cfg_path = home() / f"strata-{tag.lower()}.json"
     adopted_cfg = adopted if adopted is not None and adopted.name == cfg_path.name else None
     if mmproj is not None:
+        from strata_control import vision_reader
         earlier_cfg = cfg_path if cfg_path.is_file() else adopted_cfg
         saved_vision = saved_vision_section(earlier_cfg)
         asked_vis = getattr(a, "vision_mode", None) or getattr(a, "vision", None)
         _vis_vram = float((gpu or {}).get("vram_gb") or 0.0)
-        # A22: default Qwen4 GGUF vision encoder to GPU on >= 24 GB VRAM (discrete CUDA) and 1024 image tokens on CPU and GPU.
-        use_gpu = (
-            backend == "cuda"
-            and asked_vis != "cpu"
-            and (
-                asked_vis == "gpu"
-                or (saved_vision is not None and saved_vision.get("gpu") is True)
-                or (saved_vision is None and _vis_vram >= 24.0)
+        reader_exe = reader
+        reader_cpu_fallback = None
+        # A22 (#7947, #8880): default Qwen4 GGUF vision encoder to GPU on >= 24 GB discrete or UMA,
+        # CPU (0 VRAM) on < 24 GB discrete, with explicit --vision-mode cpu|gpu override and 1,024 image tokens.
+        if backend == "hip":
+            asked_hip = vision_reader.wanted(asked_vis, _vis_vram, "amd", unified=unified)
+            if asked_vis is None and saved_vision is not None and saved_vision.get("gpu") is True:
+                asked_hip = "gpu"
+            chosen_vis = vision_reader.choose(eng, asked_hip, windows=WIN, gpu_arch=str(gpu.get("arch") or "") if isinstance(gpu, dict) else "", archs=meta.get("vision_archs") or meta.get("archs"))
+            if chosen_vis.mode != "none" and chosen_vis.exe is not None:
+                reader_exe = chosen_vis.exe
+                reader_cpu_fallback = chosen_vis.cpu_exe
+                use_gpu = chosen_vis.mode == "gpu"
+            else:
+                use_gpu = False
+        else:
+            use_gpu = (
+                asked_vis != "cpu"
+                and (
+                    asked_vis == "gpu"
+                    or (saved_vision is not None and saved_vision.get("gpu") is True)
+                    or (saved_vision is None and (unified or _vis_vram >= 24.0))
+                )
             )
-        )
         _asked_vt = getattr(a, "vision_tokens", None)
         if _asked_vt is None and saved_vision is not None and saved_vision.get("max_tokens") == 300:
             _vt = 1024                                                 # A22: upgrade setup's old 300-token GGUF default once
@@ -13637,20 +13836,22 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         else:
             _vt = vision_tokens(None, "gpu", saved_vision)
         cfg["vision"] = {
-            "exe": str(reader),
+            "exe": str(reader_exe),
             "mmproj": str(mmproj),
             "model": str(trunk),
             "gpu": use_gpu,
             "max_tokens": _vt,
             "threads": vision_threads(),
         }
+        if reader_cpu_fallback is not None:
+            cfg["vision"]["cpu_exe"] = str(reader_cpu_fallback)
     if mtp_rt is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = spec_k
         if sidecar_path is not None:
             cfg[qwen4_family.MTP_SIDECAR_CONFIG_KEY] = str(sidecar_path)
-    cfg.update(qwen4_card_keys(a, gpu))
+    cfg.update(qwen4_card_keys(a, gpu, multi=multi))
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -13710,7 +13911,8 @@ def _explicit_ple_gguf(a, earlier=()) -> Path | None:
             sources.append([str(x) for x in ea])
     except Exception:  # noqa: BLE001
         pass
-    for p in earlier:
+    earlier_items = (earlier,) if isinstance(earlier, (str, Path)) else (earlier or ())
+    for p in earlier_items:
         try:
             data = json.loads(Path(p).read_text(encoding="utf-8")) if p is not None and Path(p).is_file() else {}
             ua = data.get("user_args")
@@ -14548,7 +14750,7 @@ def qwen4_main_engine_gate(eng, meta: dict | None, model: str, backend: str) -> 
         )
 
 
-def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, mtp_mode, effort, ple_asked, kv, vision=False, loop_on=False):
+def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, mtp_mode, effort, ple_asked, kv, vision=False, loop_on=False, multi=None):
     """Prepare a `.strata` tier for the main engine. Stop with the specific error if preparation cannot proceed."""
     adv = qwen4_fit.advise(vram_gib if not unified else None, ram_gib, unified=unified, ctx=ctx, build=model, ple=ple_asked, vision=vision, mtp=mtp_mode != "off", loop=loop_on, backend=backend, kv=kv,
                            kv_auto=not getattr(a, "kv", None), on_main=True)
@@ -14703,7 +14905,7 @@ def install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if vision_ok:
         rkind = "gpu" if vision_gpu else "cpu"
         cfg["vision"] = qwen4_family.main_vision_section(reader, mp, qwen4_main_vision_tokens(getattr(a, "vision_tokens", None), qwen4_saved_vision(tag, adopted), rkind), gpu=vision_gpu, cpu_exe=reader_cpu_fallback)
-    cfg.update(qwen4_card_keys(a, gpu))                   # the card the person chose (--gpu N): without it a mixed-card PC started on card 0
+    cfg.update(qwen4_card_keys(a, gpu, multi=multi))                   # G1 (#8011): persist all selected GPUs & layer_split
     if a.host:
         cfg["host"] = a.host
     if a.api_key:
@@ -14739,6 +14941,12 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if first is not None:
         gpu = first[4]
     vram_gib, ram_gib, unified = hy4_pc(gpu, ram)
+    multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not unified else []
+    named_multi = bool(getattr(a, "gpus", None) or getattr(a, "_roles", None))
+    vram_gib, multi_cards = qwen4_multi_vram_gib(multi_cards, vram_gib, named=named_multi)
+    q4_multi = [int(c["index"]) for c in multi_cards] if len(multi_cards) > 1 else None
+    if q4_multi:
+        say(f"  Multi-GPU pool: {len(multi_cards)} cards ({', '.join(str(i) for i in q4_multi)}), effective VRAM ~{vram_gib:.1f} GiB.")
     vision = qwen4_vision_wanted(a)
     mtp_mode = qwen4_mtp_mode(a)
     effort = qwen4_effort(a)
@@ -14824,7 +15032,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     own = bool(getattr(a, "gguf_dir", None))
     if qwen4_family.is_gguf_build(model):              # the fourth build: Unsloth's GGUF, prepared at install (its own steps 2-7 below)
         return install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib,
-                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked, kv=kv)
+                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked, kv=kv, multi=q4_multi)
     if qwen4_family.uses_metal_converter(model, backend):         # a .strata tier on a Mac: converted at install, runs on `strata` (Q4-METAL's flow: install_qwen4_metal)
         return install_qwen4_metal(a, family, fam, gpu, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, vram_gib=vram_gib, ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode,
                                    effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on)
@@ -14832,7 +15040,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     tier_bytes = tier_now.stat().st_size if (tier_now is not None and tier_now.is_file()) else None
     if qwen4_family.uses_main_converter(model, backend, vram_gib=0.0 if unified else vram_gib, ctx=ctx, model_bytes=tier_bytes, ram_gib=ram_gib, pictures=vision):          # a .strata tier on CUDA/SYCL main `strata` (STRATA_QWEN4_ON_MAIN=1/0 forces; else the default rule: it does not fit the card and the engine declares strata_on_main): falls back cleanly to strata-q4-lite when disk is short
         return install_qwen4_main(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib,
-                                  ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode, effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on)
+                                  ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode, effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on, multi=q4_multi)
     fail(f"{fam['title']} {model} has no engine for this card ({backend})", "the .strata builds run on NVIDIA, AMD, Intel Arc and Apple GPUs")      # (0.2.34: the standalone strata-q4-lite install that stood here is gone; no route reached it)
 
 

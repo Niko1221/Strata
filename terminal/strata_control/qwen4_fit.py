@@ -46,7 +46,7 @@ GGUF_MTP_BYTES = 923 * 2 ** 20            # the BF16-route drafter runtime (#777
 #: install reads by range requests from the public Qwen repo at the pinned revision.  They are temporary; the runtime built from them is GGUF_MTP_BYTES (experts.bin 855,638,016 + dense.bin 69,106,688 = 924,744,704 B, the "882 MiB" of the scratch folder).
 GGUF_MTP_DOWNLOAD_BYTES = 1_717_000_000      # what the install FETCHES for the draft layer of a UD GGUF build: the figure of the label and the plan
 GGUF_MTP_FETCH_BYTES = GGUF_MTP_DOWNLOAD_BYTES
-GGUF_VRAM_MIN_GIB = 22.0                   # ESTIMATE: same floor as Balanced (a 24 GB card holds the trunk)
+GGUF_VRAM_MIN_GIB = 25.4                   # C2: measured/metadata need for UD-Q4_K_XL (was 22.0)
 
 # ---- THE table of the build rule: the video memory a card needs for each build (GiB, as the driver reports it: a 24 GB card shows about 23.99, a 32 GB card about 31.8) ----
 #: ESTIMATE until a lane measures: Balanced (22.64 GB = 21.1 GiB) and Ultra (28.08 GB = 26.2 GiB) plus the engine's working memory and the K/V cache of the default context.
@@ -609,6 +609,99 @@ def main_spilled_expert_gib(build: str, vram_gib: float | None, ctx: int | None 
     return max(0.0, need - float(vram_gib or 0.0))
 
 
+def gguf_need_gib(
+    build: str,
+    *,
+    ctx: int = DEFAULT_CONTEXT,
+    parallel: int = 1,
+    kv: str = "int8",
+    card_vram_gb: float | None = None,
+    mtp: bool = True,
+) -> float:
+    """C2: VRAM need (GiB) for a Qwen4 GGUF build as a function of context, chat count, and card class.
+
+    Base table holds 32K GPU-resident K/V + draft layer (0.56 in-file / 0.90 fetched). Full 128K on-card K/V
+    adds 1.1 GiB, additional chats add per-slot K/V, and 16 GB class applies the -0.6 GiB calibration offset.
+    """
+    from strata_control import qwen4_family as F
+    row = F.GGUF_QUANTS.get(build) or F.GGUF_QUANTS[F.GGUF_BUILD]
+    base = float(row.get("vram_min_gib") or GGUF_VRAM_MIN_GIB)
+    if not mtp:
+        base -= 0.56 if row.get("mtp_in_file") else 0.90
+    if card_vram_gb is not None and 14.0 <= float(card_vram_gb) <= 17.0:
+        base = max(1.0, base - 0.6)
+    c = max(8192, int(ctx or DEFAULT_CONTEXT))
+    extra_ctx_gib = max(0.0, (c - 32768) * kv_bytes_per_token(kv) / GIB) if c > 32768 else 0.0
+    p = max(1, int(parallel or 1))
+    extra_chats_gib = (p - 1) * (0.105 + max(0.078, (c * kv_bytes_per_token(kv) / GIB)))
+    return round(base + extra_ctx_gib + extra_chats_gib, 2)
+
+
+def suggest_smaller_context(build: str, vram_gib: float | None, ctx: int, *, kv: str = "int8") -> int | None:
+    """C2: offer a smaller context when fewer than 1,000 experts (~1.0 GiB of expert slots) would stay on the card."""
+    if not vram_gib or float(vram_gib) <= 0 or int(ctx or 0) <= 32768:
+        return None
+    v = float(vram_gib)
+    # Dense + work + draft take ~4.3 GiB on K/Unsloth builds; remaining room holds KV + experts.
+    kv_now = int(ctx) * kv_bytes_per_token(kv) / GIB
+    avail_for_experts = v - 4.3 - kv_now
+    if avail_for_experts >= 1.2:
+        return None
+    for cand in (65536, 32768, 8192):
+        if cand < int(ctx) and (v - 4.3 - (cand * kv_bytes_per_token(kv) / GIB)) >= 1.2:
+            return cand
+    return 32768 if int(ctx) > 32768 else None
+
+
+def pick_gguf_for_memory(
+    vram_gib: float | None,
+    ram_gib: float | None = None,
+    *,
+    unified: bool = False,
+    ctx: int = DEFAULT_CONTEXT,
+    parallel: int = 1,
+    backend: str = "cuda",
+    preference: str = "auto",
+) -> dict:
+    """C2: clean memory-fit picker following Section 3's card table (best build that fits whole, IQ3_XXS <= 16 GB).
+
+    `preference`: "auto" (best overall), "k" (ISTA K build), "unsloth" (Unsloth UD build).
+    Returns `{"build", "need_gib", "fits_whole", "smaller_ctx"}`.
+    """
+    pool = float((vram_gib if not unified else (vram_gib or ram_gib)) or 0.0)
+    pref = str(preference or "auto").strip().lower()
+    if pref == "k":
+        if pool >= 23.0:
+            pick = "GSQ-RCO-Q4_K_S"
+        elif pool >= 19.0:
+            pick = "GSQ-RCO-Q3_K_XL"
+        else:
+            pick = "GSQ-RCO-Q3_K"
+    elif pref == "unsloth":
+        if pool >= 42.0:
+            pick = "UD-Q6_K_XL"
+        elif pool >= 29.0:
+            pick = "UD-Q5_K_XL"
+        elif pool >= 22.5:
+            pick = "UD-IQ4_XS"
+        else:
+            pick = "UD-IQ3_XXS"
+    else:
+        if pool >= 42.0:
+            pick = "UD-Q6_K_XL"
+        elif pool >= 29.0:
+            pick = "UD-Q5_K_XL"
+        elif pool >= 22.5:
+            pick = "UD-IQ4_XS"
+        elif pool >= 19.0:
+            pick = "UD-IQ3_XXS"
+        else:
+            pick = "GSQ-RCO-IQ3_XXS"
+    need = gguf_need_gib(pick, ctx=ctx, parallel=parallel, card_vram_gb=None if unified else pool)
+    smaller = suggest_smaller_context(pick, None if unified else pool, ctx)
+    return {"build": pick, "need_gib": need, "fits_whole": pool >= need, "smaller_ctx": smaller}
+
+
 def recommend_build(
     vram_gib: float | None,
     ram_gib: float,
@@ -618,19 +711,19 @@ def recommend_build(
     backend: str | None = None,
     on_main: bool = False,
     spill_gguf: bool | None = None,
+    prefer_gguf: bool = False,
+    parallel: int = 1,
+    preference: str = "auto",
     env: dict | None = None,
     gpu_cap_gib: float | None = None,
     ple_on_ssd: bool = False,
 ) -> dict:
-    """Extended recommendation rule supporting the main-engine `.strata` route (`on_main=True`) and the §3.2
-    spill stopgap (`STRATA_QWEN4_SPILL_GGUF=1` / `spill_gguf=True`).
-
-    - When `on_main=False` and `spill_gguf` is off (the default): returns the exact result of `recommend(...)`.
-    - When `on_main=True`: spilled `.strata` experts live in the RAM page cache (`RAM >= spilled_expert_bytes + OS_RESERVE_GIB`)
-      and run on the CPU pool instead of PCIe thrashing; returns `{"build", "ple", "mode", "on_main": True, "spilled_gib"}`.
-    - When `on_main=False` and `spill_gguf` is on: if a discrete CUDA/HIP card in the 12-16 GB spill band would spill `.strata`
-      experts off VRAM, recommends `UD-Q4_K_XL` (when RAM >= 32 GiB) or `GSQ-RCO-IQ3_S` (tighter RAM/16 GB card); cards where
-      the `.strata` build fits completely keep `.strata`."""
+    """Extended recommendation rule supporting the main-engine `.strata` route (`on_main=True`),
+    C2's clean GGUF memory-fit picker (`prefer_gguf=True`), and the §3.2 spill stopgap (`STRATA_QWEN4_SPILL_GGUF=1`)."""
+    if prefer_gguf:
+        picked = pick_gguf_for_memory(vram_gib, ram_gib, unified=unified, ctx=int(ctx or DEFAULT_CONTEXT),
+                                      parallel=parallel, backend=str(backend or "cuda"), preference=preference)
+        return {**picked, "ple": "default"}
     rec = recommend(vram_gib, ram_gib, unified=unified, ctx=ctx, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=ple_on_ssd)
     if on_main:
         b = rec["build"]

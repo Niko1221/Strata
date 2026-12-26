@@ -103,7 +103,7 @@ follow it whether a person or an agent writes the text. The short version:
   measurements (reporting both decode and prefill).
 - Build every backend a file touches (CUDA, HIP, SYCL, Metal) before asking for review, or keep the PR as Draft and
   name what was not built or run on hardware.
-- Numerics and quantization changes need full Golden-36 KLD/top-1 and lossless greedy/speculative parity results.
+- Numerics and quantization changes need quality and parity proof using the public contributor suites (`terminal/tools/quant_quality.py run` with `--gpu-experts auto`, `terminal/tools/force_check.py gate` on neutral text where `"inconclusive"` is not a pass, or the 454-question paired suite — pass `--env STRATA_VHEAD_BITPLANE=0` on `>= 22 GB` NVIDIA cards) plus greedy/speculative lossless parity (maintainers also run Golden-36 before changing defaults).
 - Never submit measurements, logs or reproduction steps you did not produce. Mark a finding from reading code as
   unconfirmed static analysis.
 - A report from hardware the maintainers do not have is welcome. Follow
@@ -127,8 +127,8 @@ below without exception:
 - **Sanity-check and flag odd numbers before posting.** Compare reported speeds against the GPU's memory bandwidth and
   check run-to-run variance. Report outliers, regressions, and decode numbers alongside prefill — never cherry-pick one
   peak run.
-- **Never claim ABBA, Golden-36 KLD, parity, or hardware tests passed without verifiable output** tied to exact baseline
-  and candidate commit SHAs, hardware/OS, and exact commands. Keep compilation separate from real-GPU execution, and
+- **Never claim ABBA, `quant_quality.py`, `force_check.py gate`, 454-question, Golden-36 KLD, parity, or hardware tests passed without verifiable output** tied to exact baseline
+  and candidate commit SHAs, hardware/OS, and exact commands (`"inconclusive"` from `force_check.py gate` is not a pass). Keep compilation separate from real-GPU execution, and
   keep the PR as Draft if any touched backend or target GPU was not run.
 - **Enforce 100% cleanroom and clean git hygiene.** Zero `ggml`, `llama.cpp`, `MMQ`, copied codebooks, or `MITNC-1.0`
   code (verify with `python tools/check_no_ggml.py --sources` and `python tools/check_no_mmq.py <binary>`). Never edit

@@ -299,9 +299,51 @@ class Feed:
     #: the engines of model shapes (feed member ``shape_engines``, EnginePackage with ``shape``): a separate component for each shape, fetched when a model of that shape is
     #: chosen (strata_control/shape_engine.py). Kept out of ``engine`` so that `strata update` never picks one as THE engine. Older Controls ignore the member.
     shape_engines: tuple[EnginePackage, ...] = ()
+    #: N8: signed list of withdrawn engine versions (feed member ``withdrawn``). Each entry is a dict with
+    #: {"version": str, "component": str, "shape": str, "reason": str}. Withdrawn versions are neither installed nor started.
+    withdrawn: tuple[dict, ...] = ()
 
     def url(self, ref: str) -> str:
         return transfer.resolve_ref(transfer.base_of(self.source), ref)
+
+
+def parse_withdrawn(raw) -> tuple[dict, ...]:
+    """N8: parse optional signed `withdrawn` member of strata-feed.json."""
+    if raw is None:
+        return ()
+    items = raw.get("versions") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise FeedError("the feed's withdrawn member must be a list or {\"versions\": [...]}")
+    out: list[dict] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            raise FeedError("an entry in the feed's withdrawn member is not an object")
+        version = _need(entry, "version", str, "withdrawn entry")
+        version_key(version)
+        shape = str(entry.get("shape") or "").strip()
+        comp = str(entry.get("component") or (shape_engine.component_id(shape) if shape else "")).strip()
+        reason = str(entry.get("reason") or "withdrawn by maintainer").strip()
+        out.append({"version": version, "component": comp, "shape": shape, "reason": reason})
+    return tuple(out)
+
+
+def withdrawn_reason(withdrawn, *, version: str, component: str = "", shape: str = "") -> str | None:
+    """N8: return the withdrawal reason if `(version, component/shape)` is in the signed withdrawn list, else None."""
+    if not withdrawn or not version:
+        return None
+    ver = str(version).strip()
+    comp = str(component or "").strip()
+    sh = str(shape or "").strip()
+    for entry in withdrawn:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("version") or "").strip() != ver:
+            continue
+        ec = str(entry.get("component") or "").strip()
+        es = str(entry.get("shape") or "").strip()
+        if (not ec and not es) or (comp and ec == comp) or (sh and es == sh):
+            return str(entry.get("reason") or "withdrawn in the signed feed")
+    return None
 
 
 # ---------------------------------------------------------------------------------------------- parsing
@@ -632,9 +674,11 @@ def parse(payload: bytes, *, source: str, key_id: str) -> Feed:
         if len({d.name for d in drafters}) != len(drafters):
             raise FeedError("the feed lists a drafter twice")
     models, models_dropped = _models_member(data.get("models"))
+    withdrawn = parse_withdrawn(data.get("withdrawn"))
     return Feed(sequence=sequence, channel=channel, generated_at=generated, expires_at=expires, app=app,
                 control=tuple(control), engine=tuple(engine), source=source, key_id=key_id, raw=payload,
-                skipped=tuple(skipped), drafters=tuple(drafters), models=tuple(models), models_dropped=tuple(models_dropped), shape_engines=tuple(shapes))
+                skipped=tuple(skipped), drafters=tuple(drafters), models=tuple(models), models_dropped=tuple(models_dropped),
+                shape_engines=tuple(shapes), withdrawn=withdrawn)
 
 
 def _expired_words(expires_at: str, now: dt.datetime, server_now: dt.datetime | None) -> str:
