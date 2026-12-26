@@ -72,18 +72,18 @@ bool env_flag_default_off(const char* name) {
 }
 
 bool sm120_pdl_enabled() {
-    static const bool on = env_flag_default_on("STRATA_HY4_FLASH_SM120_PDL");
+    static const bool on = env_flag_default_off("STRATA_HY4_FLASH_SM120_PDL");
     return on;
+}
+
+bool sm120_q8_act_enabled() {
+    static const bool on = env_flag_default_off("STRATA_HY4_FLASH_SM120_Q8");
+    return on && sm120_dense_enabled();
 }
 
 bool sm120_q8_f32_enabled() {
     static const bool on = env_flag_default_off("STRATA_HY4_FLASH_SM120_Q8_F32");
     return on && sm120_dense_enabled();
-}
-
-bool sm120_bf16_only_enabled() {
-    static const bool on = env_flag_default_off("STRATA_HY4_FLASH_SM120_BF16_ONLY");
-    return on;
 }
 
 bool is_device_blackwell(int dev) {
@@ -423,7 +423,7 @@ bool sm120_bf16_gemv(const float* x, const std::uint16_t* w, float* y,
 
 bool sm120_dense_q8_f32(const void* w, const float* x, float* y,
                         int n_in, int n_out, int ncols, void* stream) {
-    if (!sm120_q8_f32_enabled() || sm120_bf16_only_enabled() || !x || !w || !y || !stream) return false;
+    if (!sm120_q8_f32_enabled() || !x || !w || !y || !stream) return false;
     if (ncols < 1 || n_in < 256 || (n_in & 255) != 0 || n_out < 1) return false;
     if (!aligned16(w) || !aligned16(x)) return false;
     DevState* st = get_dev_state();
@@ -445,7 +445,7 @@ bool sm120_dense_q8_f32(const void* w, const float* x, float* y,
 bool sm120_dense_f32(const float* w, const float* x, float* y,
                      int n_in, int n_out, int ncols, void* stream) {
     static const bool router_on = env_flag_default_off("STRATA_HY4_FLASH_SM120_ROUTER");
-    if (!sm120_dense_enabled() || !router_on || sm120_bf16_only_enabled() || !x || !w || !y || !stream) return false;
+    if (!sm120_dense_enabled() || !router_on || !x || !w || !y || !stream) return false;
     if (ncols < 1 || ncols > kMaxColsScratch || n_in < 256 || (n_in & 255) != 0 || n_out < 1) return false;
     if (!aligned16(w) || !aligned16(x)) return false;
     DevState* st = get_dev_state();
@@ -457,7 +457,7 @@ bool sm120_dense_f32(const float* w, const float* x, float* y,
 
 bool sm120_dense_q8_act(int type, const void* w, const void* x_own_q8, float* y,
                         int n_in, int n_out, int ncols, void* stream) {
-    if (!sm120_dense_enabled() || sm120_bf16_only_enabled() || !w || !x_own_q8 || !y || !stream) return false;
+    if (!sm120_q8_act_enabled() || !w || !x_own_q8 || !y || !stream) return false;
     if (type != kTypeQ8_0 && type != kTypeQ6_K && type != kTypeIQ4_XS) return false;
     if (ncols < 1 || n_in < 256 || (n_in & 255) != 0 || n_in > kMaxK || n_out < 1) return false;
     // Route only large DRAM-bound dense matrices (>= 16M elements, e.g. attn_gate/attn_o/q_b_swa/dense_ffn/engram_kv/dfly_mlp)
