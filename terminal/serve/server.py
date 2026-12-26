@@ -5625,7 +5625,7 @@ class _PrefixTokenMemo:
     def forget(self, ids: list[int]) -> None:
         target = tuple(ids)
         with self._lock:
-            drop_keys = [k for k, (val, is_pref, _ch) in self._entries.items() if not is_pref and val == target]
+            drop_keys = [k for k, (val, _is_pref, _ch) in self._entries.items() if val == target]
             for k in drop_keys:
                 ev_ids, ev_is_prefix, ev_ch = self._entries.pop(k)
                 self._total_tokens = max(0, self._total_tokens - len(ev_ids))

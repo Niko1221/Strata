@@ -18,19 +18,12 @@ from serve import server as srv  # noqa: E402
 
 class _FakeTokenizer:
     def __init__(self, specials: dict[str, int] | None = None, *, nfc: bool = False):
-        self.special_tokens = specials or {
-            "<|system|>": 900,
-            "<|user|>": 901,
-            "<|assistant|>": 902,
-            "<|end|>": 903,
-        }
+        self.special_tokens = specials or {"<|system|>": 900, "<|user|>": 901, "<|assistant|>": 902, "<|end|>": 903}
         self.control_tokens = set(self.special_tokens)
         self.max_special_len = max(len(k) for k in self.special_tokens)
         self.nfc = nfc
         self.encode_calls = 0
-        self._pat = re.compile(
-            "|".join(re.escape(k) for k in sorted(self.special_tokens, key=len, reverse=True))
-        )
+        self._pat = re.compile("|".join(re.escape(k) for k in sorted(self.special_tokens, key=len, reverse=True)))
 
     def encode_marked(self, text: str, parse_special: bool = True, plain=()):
         self.encode_calls += 1
@@ -108,13 +101,7 @@ class PrefixTokenMemoTests(unittest.TestCase):
     def test_prefix_and_substring_special_overlap_guards_are_bit_exact(self):
         # "<|a|>" is a prefix of "<|a|>extra"; "<|end|>" is a substring of "X<|end|>Y".
         # Neither may be treated as split-safe because an appended suffix could change matching.
-        tok = _FakeTokenizer({
-            "<|a|>": 910,
-            "<|a|>extra": 911,
-            "<|end|>": 912,
-            "X<|end|>Y": 913,
-            "<|safe|>": 914,
-        })
+        tok = _FakeTokenizer({"<|a|>": 910, "<|a|>extra": 911, "<|end|>": 912, "X<|end|>Y": 913, "<|safe|>": 914})
         memo = srv._PrefixTokenMemo(tok)
         self.assertNotIn("<|a|>", memo._safe_specials)
         self.assertNotIn("<|end|>", memo._safe_specials)
@@ -154,10 +141,7 @@ class PrefixTokenMemoTests(unittest.TestCase):
         lit_msgs = [{"role": "user", "content": "literal <|end|> token inside text"}]
         hits_before = (svc._prefix_memo.full_hits, svc._prefix_memo.prefix_hits, svc._prefix_memo.misses)
         lit_ids = svc.encode_prompt(lit_msgs, None, {})
-        self.assertEqual(
-            (svc._prefix_memo.full_hits, svc._prefix_memo.prefix_hits, svc._prefix_memo.misses),
-            hits_before,
-        )
+        self.assertEqual((svc._prefix_memo.full_hits, svc._prefix_memo.prefix_hits, svc._prefix_memo.misses), hits_before)
         self.assertNotIn(tok.special_tokens["<|end|>"], lit_ids[1:-1])
 
         # forget_prompt drops the cached full entry for an overflowed prompt.
@@ -168,9 +152,32 @@ class PrefixTokenMemoTests(unittest.TestCase):
         svc.encode_prompt(msgs, None, {})
         self.assertGreater(len(svc._prefix_memo._entries), 0)
         self.assertEqual(svc.unload(), "unloaded")
-        self.assertEqual(len(svc._prefix_memo._entries), 0)
-        self.assertEqual(svc._prefix_memo._total_tokens, 0)
-        self.assertEqual(svc._prefix_memo._prefix_lens, {})
+        self.assertEqual((len(svc._prefix_memo._entries), svc._prefix_memo._total_tokens, svc._prefix_memo._prefix_lens), (0, 0, {}))
+
+    def test_forget_removes_exact_prefix_entry_and_overflow_cleanup(self):
+        tok = _FakeTokenizer()
+        memo = srv._PrefixTokenMemo(tok)
+        s = "a" * 80 + "<|user|>"
+        memo.encode(tok, s + "tail")
+        ids = memo.encode(tok, s)
+        self.assertEqual((memo.full_hits, tok.encode_calls), (1, 1))
+        memo.forget(ids)
+        self.assertNotIn(len(s), memo._prefix_lens)
+        self.assertNotIn(len(s), memo._prefix_end_chars)
+        self.assertEqual(memo.encode(tok, s), ids)
+        self.assertEqual((memo.full_hits, tok.encode_calls), (1, 2))
+
+        eng = _FakeEngine()
+        svc = srv.Service(eng, tok, _FakeTemplate(), "test-model")
+        short_msgs = [{"role": "user", "content": "a" * 80}]
+        long_msgs = short_msgs + [{"role": "assistant", "content": "tail"}]
+        svc.encode_prompt(long_msgs, None, {})
+        eng.max_context = 50
+        with self.assertRaises(srv.ContextOverflow):
+            svc.prepare(short_msgs, None, {})
+        hits, calls = svc._prefix_memo.full_hits, tok.encode_calls
+        svc.encode_prompt(short_msgs, None, {})
+        self.assertEqual((svc._prefix_memo.full_hits, tok.encode_calls), (hits, calls + 1))
 
     def test_lru_eviction_and_concurrent_encode_thread_safety(self):
         tok = _FakeTokenizer()
