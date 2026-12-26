@@ -474,6 +474,9 @@ struct Engine {
         if (st) (void)cudaStreamSynchronize(st);
 #if defined(STRATA_USE_HIP)
         ncx::hip_iq_dump_w2_zstat();
+        for (uint8_t* p : d_hip_colw2_layers) { if (p) (void)cudaFree(p); }
+        d_hip_colw2_layers.clear();
+        if (d_hip_colw2_ptrs) { (void)cudaFree(d_hip_colw2_ptrs); d_hip_colw2_ptrs = nullptr; }
 #endif
         if (arch_ready) (void)cudaDeviceSynchronize();
     }
@@ -525,6 +528,33 @@ struct Engine {
     const uint8_t** d_sm120_w1_ptrs = nullptr;
     const uint8_t** d_sm120_w2_ptrs = nullptr;
     std::vector<uint8_t*> d_sm120_zs_layers;
+#if defined(STRATA_USE_HIP)
+    bool hip_colw2_on = false;      // P24 surplus-VRAM column-ordered lossless W2 zero-skip (NCX_W2_COLSKIP=0|1)
+    std::vector<uint8_t> hip_colw2_layer_on;
+    std::vector<uint8_t*> d_hip_colw2_layers;  // split per-layer hipMalloc (~804-828 MiB each, never >1 GiB)
+    const uint8_t** d_hip_colw2_ptrs = nullptr;
+    size_t hip_colw2_bytes = 0;
+    const uint8_t* const* hip_colw2_layer_ptrs(int ms) const {
+        if (!hip_colw2_on || !d_hip_colw2_ptrs || ms < 0 ||
+            (size_t)ms >= hip_colw2_layer_on.size() || !hip_colw2_layer_on[(size_t)ms])
+            return nullptr;
+        return d_hip_colw2_ptrs + (size_t)ms * NEXP;
+    }
+    void evict_hip_colw2() {
+        if (!hip_colw2_on) return;
+        CK(cudaStreamSynchronize(st));
+        if (st2) CK(cudaStreamSynchronize(st2));
+        for (uint8_t*& p : d_hip_colw2_layers) { if (p) { (void)cudaFree(p); p = nullptr; } }
+        d_hip_colw2_layers.clear();
+        if (d_hip_colw2_ptrs) { (void)cudaFree(d_hip_colw2_ptrs); d_hip_colw2_ptrs = nullptr; }
+        std::fill(hip_colw2_layer_on.begin(), hip_colw2_layer_on.end(), 0);
+        bytes_experts = (bytes_experts >= hip_colw2_bytes) ? (bytes_experts - hip_colw2_bytes) : 0;
+        const double freed_gib = hip_colw2_bytes / 1073741824.0;
+        hip_colw2_bytes = 0;
+        hip_colw2_on = false;
+        std::fprintf(stderr, "[kv] evicted HIP P24 col-W2 cache (freed %.2f GiB VRAM; fell back to row-major W2)\n", freed_gib);
+    }
+#endif
     void evict_r4_extra() {
         if (!r4_extra_active || !d_r4_extra) return;
         CK(cudaStreamSynchronize(st));
@@ -2646,6 +2676,65 @@ void Engine::setup_experts() {
             } else {
                 d_sec4 = dalloc<uint8_t>((size_t)total_alloc, &bytes_experts);
             }
+            // P24 (HIP): Surplus-VRAM per-layer split column-ordered W2 zero-skip (RDNA4 / RDNA3.5 / RDNA3).
+            // Never allocates a monolithic slab (>1 GiB) and never evicts a single expert; respects WDDM / AMDGPU ttm.pages_limit.
+            const char* col_env_s = std::getenv("NCX_W2_COLSKIP");
+            const bool col_default_arch = (arch.cls == ncx::ArchClass::RDNA4 ||
+                                           arch.cls == ncx::ArchClass::RDNA35 ||
+                                           arch.cls == ncx::ArchClass::RDNA3);
+            const bool want_colw2 = col_env_s ? (std::atoi(col_env_s) != 0) : col_default_arch;
+            int col_layers_ok = 0;
+            std::vector<size_t> col_exp_bytes((size_t)n_moe, 0);
+            hip_colw2_layer_on.assign((size_t)n_moe, 0);
+            d_hip_colw2_layers.assign((size_t)n_moe, nullptr);
+            if (want_colw2 && r4_sides_cnt == 0) {
+                size_t fb_now = 0, tb_now = 0;
+                ncx_mem_info(&fb_now, &tb_now);
+                const size_t col_guard = arch.integrated ? (3ull << 30) : (1536ull << 20);
+                const size_t avail_left = (avail > total_alloc + col_guard) ? (avail - total_alloc - col_guard) : 0;
+                const size_t fb_left = (fb_now > col_guard + post_alloc_reserve) ? (fb_now - col_guard - post_alloc_reserve) : 0;
+                size_t col_budget = std::min(avail_left, fb_left);
+                int max_col_layers = n_moe;
+                if (const char* lim = std::getenv("NCX_W2_COLSKIP_LAYERS")) {
+                    const int v = std::atoi(lim);
+                    if (v >= 0) max_col_layers = std::min(max_col_layers, v);
+                }
+                std::vector<int> layer_ord((size_t)n_moe);
+                std::iota(layer_ord.begin(), layer_ord.end(), 0);
+                std::stable_sort(layer_ord.begin(), layer_ord.end(), [&](int a, int b) {
+                    const float wa = layer_slot_weight(a), wb = layer_slot_weight(b);
+                    return (wa != wb) ? (wa > wb) : (a < b);
+                });
+                size_t col_used = 0;
+                for (int ms : layer_ord) {
+                    if (col_layers_ok >= max_col_layers) break;
+                    const int c2 = pack.experts[(size_t)ms * NEXP].c2;
+                    const size_t eb = ncx::hip_colw2_expert_bytes(c2);
+                    if (eb == 0) continue;
+                    bool same = true;
+                    for (int e = 1; e < NEXP; ++e) {
+                        if (pack.experts[(size_t)ms * NEXP + (size_t)e].c2 != c2) { same = false; break; }
+                    }
+                    if (!same) continue;
+                    const size_t lb = eb * (size_t)NEXP;
+                    if (col_used + lb > col_budget) continue;
+                    uint8_t* pl = nullptr;
+                    if (cudaMalloc(&pl, lb) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        break;
+                    }
+                    d_hip_colw2_layers[(size_t)ms] = pl;
+                    hip_colw2_layer_on[(size_t)ms] = 1;
+                    col_exp_bytes[(size_t)ms] = eb;
+                    col_used += lb;
+                    ++col_layers_ok;
+                }
+                if (col_layers_ok > 0) {
+                    hip_colw2_bytes = col_used;
+                    bytes_experts += col_used;
+                    planned_bytes += col_used;
+                }
+            }
             const int NT = 4;
             std::vector<std::thread> th;
             std::atomic<size_t> next{0};
@@ -2662,6 +2751,7 @@ void Engine::setup_experts() {
                         const size_t i = next.fetch_add(1);
                         if (i >= total_experts) break;
                         const int ms = (int)(i / NEXP);
+                        const int ex = (int)(i % NEXP);
                         const auto& x = pack.experts[i];
                         if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "gguf expert read failed\n"); std::exit(8); }
                         uint8_t* dst = d_sec4 + dst_off[i];
@@ -2676,6 +2766,11 @@ void Engine::setup_experts() {
                             ncx::launch_repack_iq_to_r4_hip(x.c2, d_tmp + x.w2off, dst + tab[i].w2off, (768LL * 4096LL) >> 8, s2);
                         } else {
                             CK(cudaMemcpyAsync(dst + tab[i].w2off, hb + x.w2off, x.w2_raw_bytes, cudaMemcpyHostToDevice, s2));
+                            if (hip_colw2_layer_on[(size_t)ms] && d_hip_colw2_layers[(size_t)ms]) {
+                                ncx::launch_repack_iq_to_colw2_hip(
+                                    x.c2, dst + tab[i].w2off,
+                                    d_hip_colw2_layers[(size_t)ms] + (size_t)ex * col_exp_bytes[(size_t)ms], s2);
+                            }
                         }
                         CK(cudaStreamSynchronize(s2));
                     }
@@ -2687,6 +2782,20 @@ void Engine::setup_experts() {
             for (size_t i = 0; i < total_experts; ++i) tab[i].base = d_sec4 + dst_off[i];
             d_exp = dalloc<ncx::ExpDesc>(tab.size());
             CK(cudaMemcpy(d_exp, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            if (col_layers_ok > 0) {
+                std::vector<const uint8_t*> h_col_ptrs(total_experts, nullptr);
+                for (int ms = 0; ms < n_moe; ++ms) {
+                    if (!hip_colw2_layer_on[(size_t)ms]) continue;
+                    for (int ex = 0; ex < NEXP; ++ex)
+                        h_col_ptrs[(size_t)ms * NEXP + (size_t)ex] =
+                            d_hip_colw2_layers[(size_t)ms] + (size_t)ex * col_exp_bytes[(size_t)ms];
+                }
+                d_hip_colw2_ptrs = dalloc<const uint8_t*>(total_experts);
+                CK(cudaMemcpy(d_hip_colw2_ptrs, h_col_ptrs.data(), total_experts * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+                hip_colw2_on = true;
+                std::fprintf(stderr, "[ncx] hip-colw2: %d/%d MoE layers (split per-layer, +%.2f GiB VRAM) enabled (P24 zero-skip)\n",
+                             col_layers_ok, n_moe, hip_colw2_bytes / 1073741824.0);
+            }
             if (r4_sides_cnt > 0)
                 std::fprintf(stderr, "[ncx] experts: FULL + HIP lossless R4 repack (%d/%d MoE sides, +%.2f GiB) = %.2f GiB in VRAM, %.1fs\n",
                              r4_sides_cnt, n_moe * 2, r4_extra_bytes / 1073741824.0, bytes_experts / 1073741824.0, now_s() - t0);
@@ -3002,6 +3111,50 @@ void Engine::setup_experts() {
     // Exact-size packing: the hot slots are as large as the slab of the expert seeded into them (the pack mixes slab sizes from
     // 1680 to 3264 KiB), the scratch slots used by prefill batches stay uniform at the largest size.
     size_t pool_bytes = avail & ~(size_t)16383;
+#if defined(STRATA_USE_HIP)
+    // Explicit override (NCX_W2_COLSKIP=1) in POOL mode: strictly OPT-IN (OOTB never evicts hot experts!).
+    // Allocates per-layer split col-W2 buffers for A/B & parity verification on cards where the model runs in POOL mode.
+    std::vector<size_t> pool_col_exp_bytes;
+    int pool_col_layers_ok = 0;
+    if (pack.is_gguf && !peer) {
+        const char* col_env_s = std::getenv("NCX_W2_COLSKIP");
+        if (col_env_s && std::atoi(col_env_s) > 0) {
+            const int n_moe = (int)pack.moe_ids.size();
+            const int req_layers = std::getenv("NCX_W2_COLSKIP_LAYERS")
+                ? std::max(0, std::atoi(std::getenv("NCX_W2_COLSKIP_LAYERS")))
+                : 4;
+            const size_t max_col_budget = pool_bytes / 2;  // keep >= 50% of VRAM for the hot expert pool
+            hip_colw2_layer_on.assign((size_t)n_moe, 0);
+            d_hip_colw2_layers.assign((size_t)n_moe, nullptr);
+            pool_col_exp_bytes.assign((size_t)n_moe, 0);
+            size_t col_used = 0;
+            for (int ms = 0; ms < n_moe && pool_col_layers_ok < req_layers; ++ms) {
+                const int c2 = pack.experts[(size_t)ms * NEXP].c2;
+                const size_t eb = ncx::hip_colw2_expert_bytes(c2);
+                if (eb == 0) continue;
+                bool same = true;
+                for (int e = 1; e < NEXP; ++e) {
+                    if (pack.experts[(size_t)ms * NEXP + (size_t)e].c2 != c2) { same = false; break; }
+                }
+                if (!same) continue;
+                const size_t lb = eb * (size_t)NEXP;
+                if (col_used + lb > max_col_budget) break;
+                uint8_t* pl = nullptr;
+                if (cudaMalloc(&pl, lb) != cudaSuccess) { (void)cudaGetLastError(); break; }
+                d_hip_colw2_layers[(size_t)ms] = pl;
+                hip_colw2_layer_on[(size_t)ms] = 1;
+                pool_col_exp_bytes[(size_t)ms] = eb;
+                col_used += lb;
+                ++pool_col_layers_ok;
+            }
+            if (pool_col_layers_ok > 0) {
+                hip_colw2_bytes = col_used;
+                bytes_experts += col_used;
+                pool_bytes = (pool_bytes > col_used ? (pool_bytes - col_used) : 0) & ~(size_t)16383;
+            }
+        }
+    }
+#endif
     std::vector<int> order(total_experts);
     std::iota(order.begin(), order.end(), 0);
     // Traffic-density + layer-priority sorting (p_hit * layer_slot_weight / slab_bytes): packs more expected hits per byte of VRAM, pinned RAM, and pageable RAM.
@@ -3585,6 +3738,52 @@ void Engine::setup_experts() {
     if (tier.clock <= (uint64_t)n_seed + 1) tier.clock = (uint64_t)n_seed + 2;
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     CK(cudaStreamSynchronize(st));
+#if defined(STRATA_USE_HIP)
+    if (pool_col_layers_ok > 0) {
+        const int n_moe = (int)pack.moe_ids.size();
+        uint8_t* hb = nullptr;
+        uint8_t* d_tmp = nullptr;
+        CK(cudaMallocHost(&hb, (size_t)max_slab));
+        CK(cudaMalloc(&d_tmp, (size_t)max_slab));
+        std::vector<const uint8_t*> h_col_ptrs(total_experts, nullptr);
+        for (int ms = 0; ms < n_moe; ++ms) {
+            if (!hip_colw2_layer_on[(size_t)ms]) continue;
+            const size_t eb = pool_col_exp_bytes[(size_t)ms];
+            for (int ex = 0; ex < NEXP; ++ex) {
+                const int g = ms * NEXP + ex;
+                const auto& x = pack.experts[(size_t)g];
+                const uint8_t* w2_dev = nullptr;
+                if (tier.res[(size_t)g] >= 0) {
+                    w2_dev = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]] + x.w2off;
+                } else {
+                    if (!tier.pin_off.empty() && tier.pin_off[(size_t)g] >= 0) {
+                        CK(cudaMemcpyAsync(d_tmp, tier.h_pin + tier.pin_off[(size_t)g] + x.w2off, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
+                    } else if (!tier.pageable_off.empty() && tier.pageable_off[(size_t)g] >= 0) {
+                        std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g] + x.w2off, x.w2_raw_bytes);
+                        CK(cudaMemcpyAsync(d_tmp, hb, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
+                    } else {
+                        if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "colw2 pool expert read failed\n"); std::exit(8); }
+                        CK(cudaMemcpyAsync(d_tmp, hb + x.w2off, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
+                    }
+                    w2_dev = d_tmp;
+                }
+                uint8_t* dst_col = d_hip_colw2_layers[(size_t)ms] + (size_t)ex * eb;
+                ncx::launch_repack_iq_to_colw2_hip(x.c2, w2_dev, dst_col, st);
+                if (w2_dev == d_tmp || (ex & 31) == 31) CK(cudaStreamSynchronize(st));
+                h_col_ptrs[(size_t)g] = dst_col;
+            }
+        }
+        CK(cudaStreamSynchronize(st));
+        CK(cudaFree(d_tmp));
+        CK(cudaFreeHost(hb));
+        d_hip_colw2_ptrs = dalloc<const uint8_t*>(total_experts);
+        CK(cudaMemcpy(d_hip_colw2_ptrs, h_col_ptrs.data(), total_experts * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+        hip_colw2_on = true;
+        planned_bytes += hip_colw2_bytes;
+        std::fprintf(stderr, "[ncx] hip-colw2 (pool opt-in): %d/%d MoE layers (split per-layer, +%.2f GiB VRAM) enabled\n",
+                     pool_col_layers_ok, n_moe, hip_colw2_bytes / 1073741824.0);
+    }
+#endif
     tier.ssd_reads = 0;
     tier.fetch_bytes = 0;
     const size_t n_moe_layers = total_experts / NEXP;
@@ -4802,7 +5001,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
 #if defined(STRATA_USE_HIP)
     if (pack.is_gguf) {
         const auto& dm = h_tab_meta[(size_t)base_g];
-        ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+        ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, hip_colw2_layer_ptrs(base_g / NEXP));
     }
 #endif
     ncx::set_expert_rows(T);
@@ -4865,7 +5064,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 #if defined(STRATA_USE_HIP)
             if (pack.is_gguf) {
                 const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
-                ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+                ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, hip_colw2_layer_ptrs(l.moe_slot));
             }
 #endif
             ncx::set_expert_rows(T);
@@ -5781,7 +5980,7 @@ void Engine::forward(const int* ids, int T) {
 #if defined(STRATA_USE_HIP)
                 if (pack.is_gguf) {
                     const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
-                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2, hip_colw2_layer_ptrs(l.moe_slot));
                 }
 #endif
                 bool ran_sm120 = false;
@@ -6575,6 +6774,167 @@ int main(int argc, char** argv) {
     if (cmd == "tprof") return cmd_tprof(e, prompts, gen > 0 ? gen : 1);
     if (cmd == "ident2") return cmd_ident2(e, prompts, first, gen > 0 ? gen : 60);
     if (cmd == "spec2") return cmd_spec2(e, prompts, first, max_prompts, gen > 0 ? gen : 128, predict_arg, no_mtp_arg, no_look_arg, no_pred_arg);
+#if defined(STRATA_USE_HIP)
+    if (cmd == "colw2bench") {
+        // Real-weight HIP P24 column-ordered W2 zero-skip kernel A/B & bit-exact parity benchmark.
+        // Tests every unique (c1, c2) GGUF MoE layer on T=1, 2, 4, 8 with realistic ~87.5% sparse W1 activations.
+        if (!e.pack.is_gguf) { std::fprintf(stderr, "colw2bench requires a GGUF model\n"); return 1; }
+        std::vector<int> uniq_layers;
+        std::vector<std::pair<int, int>> seen;
+        const int n_moe = (int)e.pack.moe_ids.size();
+        for (int ms = 0; ms < n_moe; ++ms) {
+            const auto& x0 = e.pack.expert(ms, 0);
+            if (ncx::hip_colw2_expert_bytes(x0.c2) == 0) continue;
+            std::pair<int, int> key{x0.c1, x0.c2};
+            if (std::find(seen.begin(), seen.end(), key) == seen.end()) {
+                seen.push_back(key);
+                uniq_layers.push_back(ms);
+            }
+        }
+        std::printf("COLW2BENCH model=%s arch=%s unique_layer_types=%zu\n", e.pack.path.c_str(), e.arch.name.c_str(), uniq_layers.size());
+        for (int ms : uniq_layers) {
+            const auto& x0 = e.pack.expert(ms, 0);
+            const size_t col_eb = ncx::hip_colw2_expert_bytes(x0.c2);
+            const int NUSE = 256;  // 256 distinct experts (~320-410 MB > L3 cache!) for cold-VRAM timing
+            size_t raw_tot = 0;
+            std::vector<size_t> offs(NUSE);
+            for (int ex = 0; ex < NUSE; ++ex) {
+                offs[ex] = raw_tot;
+                raw_tot += (e.pack.expert(ms, ex).bytes + 255u) & ~size_t{255};
+            }
+            uint8_t* d_raw = nullptr;
+            uint8_t* d_col = nullptr;
+            ncx::ExpDesc* d_tab = nullptr;
+            const uint8_t** d_cptrs = nullptr;
+            CK(cudaMalloc(&d_raw, raw_tot));
+            CK(cudaMalloc(&d_col, (size_t)NUSE * col_eb));
+            CK(cudaMalloc(&d_tab, (size_t)NEXP * sizeof(ncx::ExpDesc)));
+            CK(cudaMalloc(&d_cptrs, (size_t)NEXP * sizeof(const uint8_t*)));
+            std::vector<ncx::ExpDesc> h_tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+            std::vector<const uint8_t*> h_cptrs((size_t)NEXP, nullptr);
+            std::vector<uint8_t> hb;
+            for (int ex = 0; ex < NUSE; ++ex) {
+                const auto& x = e.pack.expert(ms, ex);
+                hb.resize(x.bytes);
+                if (!e.pack.pread_expert(x, hb.data())) { std::fprintf(stderr, "colw2bench read failed\n"); return 1; }
+                CK(cudaMemcpy(d_raw + offs[ex], hb.data(), x.bytes, cudaMemcpyHostToDevice));
+                h_tab[ex] = e.h_tab_meta[(size_t)ms * NEXP + (size_t)ex];
+                h_tab[ex].base = d_raw + offs[ex];
+                h_cptrs[ex] = d_col + (size_t)ex * col_eb;
+                ncx::launch_repack_iq_to_colw2_hip(x.c2, d_raw + offs[ex] + x.w2off, d_col + (size_t)ex * col_eb, e.st);
+            }
+            CK(cudaMemcpy(d_tab, h_tab.data(), (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_cptrs, h_cptrs.data(), (size_t)NEXP * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+            CK(cudaStreamSynchronize(e.st));
+
+            // Prepare realistic 87.5% sparse NemoChonk W1 outputs (matching measured 87.5%-88.0% ReLU^2 zeros)
+            // and rotate expert IDs across 256 experts so timing measures true VRAM bandwidth (not L2/L3 cache!).
+            std::vector<float> y_t1_col(10 * 768, 0.0f);
+            for (int Tk : {1, 2, 4, 8}) {
+                const int np = Tk * TOPK;
+                const int NROT = 32;  // 32 rotating ID sets cycling through all 256 experts
+                int32_t* d_rot_ids = nullptr;
+                CK(cudaMalloc(&d_rot_ids, (size_t)NROT * (size_t)np * 4));
+                std::vector<int32_t> h_rot((size_t)NROT * (size_t)np);
+                for (int r = 0; r < NROT; ++r)
+                    for (int i = 0; i < np; ++i) h_rot[(size_t)r * np + i] = (r * 37 + i * 3) % NUSE;
+                CK(cudaMemcpy(d_rot_ids, h_rot.data(), h_rot.size() * 4, cudaMemcpyHostToDevice));
+
+                std::vector<bf16> z((size_t)Tk * LAT);
+                for (int t = 0; t < Tk; ++t)
+                    for (int k = 0; k < LAT; ++k) {
+                        uint16_t b = f2bf(0.25f * std::sin(0.37f * (float)k + 0.13f * (float)t));
+                        std::memcpy(&z[(size_t)t * LAT + k], &b, 2);
+                    }
+                CK(cudaMemcpy(e.d_latent, z.data(), z.size() * 2, cudaMemcpyHostToDevice));
+                ncx::set_expert_rows(Tk);
+                ncx::launch_expert_prep(e.d_latent, Tk, e.xs, e.st);
+
+                // Run real W1 (fills xs.h with quantized ReLU^2 activations), then mask to exact 87.5% independent Bernoulli sparsity!
+                ncx::g_expert_mode = 1;
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, nullptr);
+                ncx::launch_expert_pairs(d_tab, d_rot_ids, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+
+                std::vector<float> h_hbuf((size_t)np * 4096);
+                CK(cudaMemcpy(h_hbuf.data(), e.xs.h, h_hbuf.size() * 4, cudaMemcpyDeviceToHost));
+                size_t zcnt = 0, tot = (size_t)np * 4096;
+                for (int p = 0; p < np; ++p) {
+                    int8_t* aq = reinterpret_cast<int8_t*>(h_hbuf.data() + (size_t)p * 4096);
+                    uint32_t rng = 0x9E3779B9u ^ static_cast<uint32_t>(p * 2654435761u + ms * 17u);
+                    for (int k = 0; k < 4096; ++k) {
+                        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                        if ((rng & 7u) != 0u) aq[k] = 0;  // exact 87.5% independent zero mask (1.00x clustering ratio!)
+                        else if (aq[k] == 0) aq[k] = static_cast<int8_t>(1 + (rng >> 25));
+                        if (aq[k] == 0) ++zcnt;
+                    }
+                }
+                CK(cudaMemcpy(e.xs.h, h_hbuf.data(), h_hbuf.size() * 4, cudaMemcpyHostToDevice));
+                const double zpct = 100.0 * (double)zcnt / (double)tot;
+
+                // Parity check: dense W2 vs colw2 W2 on exact same xs.h
+                ncx::g_expert_mode = 2;
+                std::vector<float> y_dense((size_t)np * 768), y_col((size_t)np * 768);
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, nullptr);
+                ncx::launch_expert_pairs(d_tab, d_rot_ids, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaMemcpy(y_dense.data(), e.xs.y, y_dense.size() * 4, cudaMemcpyDeviceToHost));
+
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, d_cptrs);
+                ncx::launch_expert_pairs(d_tab, d_rot_ids, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaStreamSynchronize(e.st));
+                CK(cudaMemcpy(y_col.data(), e.xs.y, y_col.size() * 4, cudaMemcpyDeviceToHost));
+
+                double max_abs = 0.0, nd = 0.0, nr = 0.0;
+                for (size_t i = 0; i < y_dense.size(); ++i) {
+                    const double d = std::fabs((double)y_dense[i] - (double)y_col[i]);
+                    if (d > max_abs) max_abs = d;
+                    nd += d * d;
+                    nr += (double)y_dense[i] * (double)y_dense[i];
+                }
+                const double rel_l2 = std::sqrt(nd / std::max(1e-30, nr));
+                double t1_t4_diff = 0.0;
+                if (Tk == 1) y_t1_col.assign(y_col.begin(), y_col.begin() + 10 * 768);
+                else if (Tk == 4) {
+                    for (size_t i = 0; i < 10 * 768; ++i)
+                        t1_t4_diff = std::max(t1_t4_diff, std::fabs((double)y_t1_col[i] - (double)y_col[i]));
+                }
+
+                // Cold-VRAM rotating benchmark (64 iterations cycling across 256 experts > 320 MB!)
+                cudaEvent_t a, b;
+                CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
+                const int it = 64;
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, nullptr);
+                for (int w = 0; w < 8; ++w) ncx::launch_expert_pairs(d_tab, d_rot_ids + (size_t)(w % NROT) * np, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaEventRecord(a, e.st));
+                for (int w = 0; w < it; ++w) ncx::launch_expert_pairs(d_tab, d_rot_ids + (size_t)(w % NROT) * np, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaEventRecord(b, e.st));
+                CK(cudaEventSynchronize(b));
+                float ms_dense = 0; CK(cudaEventElapsedTime(&ms_dense, a, b));
+
+                ncx::set_gguf_iq_layer_codes(x0.c1, x0.c2, d_cptrs);
+                for (int w = 0; w < 8; ++w) ncx::launch_expert_pairs(d_tab, d_rot_ids + (size_t)(w % NROT) * np, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaEventRecord(a, e.st));
+                for (int w = 0; w < it; ++w) ncx::launch_expert_pairs(d_tab, d_rot_ids + (size_t)(w % NROT) * np, nullptr, np, TOPK, CLAMP, e.d_e8p, e.xs, e.st);
+                CK(cudaEventRecord(b, e.st));
+                CK(cudaEventSynchronize(b));
+                float ms_col = 0; CK(cudaEventElapsedTime(&ms_col, a, b));
+                CK(cudaEventDestroy(a)); CK(cudaEventDestroy(b));
+                CK(cudaFree(d_rot_ids));
+                ncx::g_expert_mode = 0;
+
+                const double us_d = 1000.0 * ms_dense / it;
+                const double us_c = 1000.0 * ms_col / it;
+                std::printf("  layer=%2d c1=%2d c2=%2d T=%d zeros=%.1f%% | dense=%.1f us colw2=%.1f us (%.2fx, save %.2f ms/28L) | vs_dense max=%.2e relL2=%.2e%s\n",
+                            ms, (int)x0.c1, (int)x0.c2, Tk, zpct, us_d, us_c, us_d / std::max(1e-3, us_c),
+                            (us_d - us_c) * 28.0 / 1000.0, max_abs, rel_l2,
+                            Tk == 4 ? (t1_t4_diff == 0.0 ? " | T1==T4 EXACT(0)" : " | T1!=T4 DRIFT!") : "");
+            }
+            CK(cudaFree(d_raw)); CK(cudaFree(d_col)); CK(cudaFree(d_tab)); CK(cudaFree(d_cptrs));
+        }
+        return 0;
+    }
+#endif
     if (cmd == "kbench") {
         // kbench: time launch_expert_pairs for T tokens x 10 experts of one codec pair class (all layers' slabs are resident in FULL mode)
         if (!e.tier.full) {
