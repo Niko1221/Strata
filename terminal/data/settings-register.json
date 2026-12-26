@@ -89358,6 +89358,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SCORES_MULTI_F16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4341,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": "",
+   "last_commit": "",
+   "last_date": "2026-12-26",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in 8-lane packed-FP16 multi-query QSA decode block scorer on float* pooled for HIP (Wave32/64 lockstep reduction)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SCORES_THREAD",
    "backends": [
     "cuda-hip"
