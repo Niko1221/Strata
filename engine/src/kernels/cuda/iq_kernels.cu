@@ -3596,9 +3596,9 @@ __device__ __forceinline__ void ed_gu_rows(const uint8_t* const* wr, const int4*
 // is one too, so a pass is whole or absent for the entire block).  Group stride as native_gu_multi_kernel.
 template<int TG, int R, int MINB>
 #if defined(__HIPCC__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
-__global__ void __launch_bounds__(256, (MINB == 4 && R == 2) ? 4 : MINB * 2) expdec_gu_kernel(
+__global__ void __launch_bounds__(256, (MINB == 4) ? 4 : MINB * 2) expdec_gu_kernel(
 #elif defined(__HIPCC__)
-__global__ void __launch_bounds__(256, MINB * 2) expdec_gu_kernel(
+__global__ void __launch_bounds__(256, (MINB == 4 && TG == 16) ? 6 : MINB * 2) expdec_gu_kernel(
 #else
 __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
 #endif
