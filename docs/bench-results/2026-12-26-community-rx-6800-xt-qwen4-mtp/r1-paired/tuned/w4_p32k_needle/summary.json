@@ -1,0 +1,23 @@
+{
+ "label": "m022-tuned-w4_p32k_needle",
+ "n": 2,
+ "errors": 0,
+ "w4_p32k_needle": {
+  "n_ok": 2,
+  "ttft_s": {
+   "median": 17.71,
+   "min": 17.67,
+   "max": 17.759
+  },
+  "decode_tok_s": {
+   "median": 100.9,
+   "min": 99.7,
+   "max": 102.1
+  },
+  "total_s": {
+   "median": 18.23,
+   "min": 18.07,
+   "max": 18.39
+  }
+ }
+}

@@ -1,0 +1,23 @@
+{
+ "label": "m022-baseline-w6_greedy",
+ "n": 3,
+ "errors": 0,
+ "w6_greedy": {
+  "n_ok": 3,
+  "ttft_s": {
+   "median": 0.39,
+   "min": 0.392,
+   "max": 0.441
+  },
+  "decode_tok_s": {
+   "median": 70.1,
+   "min": 69.4,
+   "max": 70.4
+  },
+  "total_s": {
+   "median": 4.04,
+   "min": 4.03,
+   "max": 4.13
+  }
+ }
+}

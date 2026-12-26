@@ -1,0 +1,345 @@
+{
+ "format": "m022-r1-paired-comparison",
+ "schema_note": "machine-readable consolidation of the R1 paired custom-workload results; per-request records in r1-paired/<arm>/<workload>/workloads.jsonl",
+ "date_utc": "2026-12-26",
+ "measurement_window_utc": "2026-12-26T02:53:31Z - 2026-12-26T03:16:03Z",
+ "method": {
+  "script": "m020_bench.py (MISSION-020 evidence script; identical invocation for both arms; --only <full-workload-name> --reps N --out DIR)",
+  "cache_bust": "unique nonce per request (cache_bust field in workloads.jsonl); cached_tokens=0 verified across all 46 measured requests in both arms",
+  "pairing": "same machine, same day, identical script/prompts/params; fixed baseline->tuned order (documented limitation; order effect not separately quantified)",
+  "timing": "decode tok/s from engine-side generation timing; TTFT client-measured; see per-request records",
+  "warmup": "6 warm-up requests per config (1 per workload family), excluded from measurement; r1-warmup/"
+ },
+ "software": {
+  "strata": "v0.2.42 (commit 64056e7d70b1a39ab2a69bb5bb33896e881a7bfd)",
+  "engine": "Q4 Lite 0.1.94 custom linux-x86_64-hip-rx6000 build (release)",
+  "container": "strata:0242cand-q4lite-0.1.94-rocm102-gfx1030 (sha256:5a26d2c001f1c1dbcd15bce3b240fc26207ba8608e7ee7c83f35569d234d6853)"
+ },
+ "model": {
+  "id": "qwen4-35b-a3b-ud-iq4_xs",
+  "quantization": "UD-IQ4_XS",
+  "gguf": "trunk40-UD-IQ4_XS.gguf",
+  "gguf_sha256": "2d1d1cd54a2020ada6740f8b629ab2a82348f710751d67750ba477958e6fe7f7",
+  "source": "unsloth/Qwen4-35B-A3B-GGUF rev 252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c"
+ },
+ "hardware": {
+  "gpu": "AMD Radeon RX 6800 XT (gfx1030), 16 GiB VRAM",
+  "cpu": "Intel Xeon W-2133 @ 3.60GHz",
+  "ram": "62 GiB (67069198336 bytes)",
+  "os_host": "Fedora 45 (kernel 7.3.9-300.fc45 per reproduction notes; 7.3.11-300.fc45 as reported during the runs)",
+  "os_container": "Ubuntu 24.04.5 LTS base",
+  "rocm": "Core SDK 10.2 (custom TheRock toolchain), HIP runtime 7.17.26434",
+  "storage": "not measured (runner did not report)",
+  "background_workloads": "none declared; production service stopped for the measurement window (~21 min, authorized)"
+ },
+ "arms": {
+  "baseline": {
+   "run_config_sha256": "ac23eacd3c5a3b81cf867ec64ccb083f83b9246a2020b5ad59d379db9ed584b5",
+   "run_config_note": "no qwen4_mtp key (pre-M020 / M015-identical production config)",
+   "engine_drafter": "--spec 2 (suffix drafting only); no --mtp",
+   "engine_start_utc": "2026-12-26T02:56:49Z"
+  },
+  "tuned": {
+   "run_config_sha256": "eabe079809ffca28cef5158951c5a21cd506bc38e9226202a14af943dac0bac5",
+   "run_config_note": "baseline config + \"qwen4_mtp\": \"<mtp-rt-dir>\" (single-variable delta at run-config level)",
+   "engine_drafter": "--mtp <mtp-rt-dir> --spec 3 --spec-min-p 0.5 (draft layer native Q8_0/Q8_0, 926 MiB)",
+   "engine_start_utc": "2026-12-26T03:07:56Z"
+  }
+ },
+ "workloads": {
+  "w1_short": {
+   "baseline": {
+    "label": "m022-baseline-w1_short",
+    "n": 10,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 71.7,
+     "min": 70.3,
+     "max": 72.7
+    },
+    "ttft_s": {
+     "median": 0.38,
+     "min": 0.361,
+     "max": 0.414
+    },
+    "total_s": {
+     "median": 5.12,
+     "min": 3.36,
+     "max": 6.41
+    }
+   },
+   "tuned": {
+    "label": "m022-tuned-w1_short",
+    "n": 10,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 100.2,
+     "min": 93.1,
+     "max": 107.7
+    },
+    "ttft_s": {
+     "median": 0.36,
+     "min": 0.346,
+     "max": 0.394
+    },
+    "total_s": {
+     "median": 2.87,
+     "min": 2.19,
+     "max": 4.71
+    }
+   },
+   "delta_decode_pct_from_medians": 39.7,
+   "report_table_delta_pct": 39.7,
+   "note": "report table values rounded to 0.1 from medians; see raw summaries for exact values"
+  },
+  "w2_p4k": {
+   "baseline": {
+    "label": "m022-baseline-w2_p4k",
+    "n": 3,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 69.5,
+     "min": 64.8,
+     "max": 71.4
+    },
+    "ttft_s": {
+     "median": 2.33,
+     "min": 2.326,
+     "max": 2.361
+    },
+    "total_s": {
+     "median": 3.57,
+     "min": 3.54,
+     "max": 3.77
+    }
+   },
+   "tuned": {
+    "label": "m022-tuned-w2_p4k",
+    "n": 3,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 96.0,
+     "min": 85.8,
+     "max": 97.5
+    },
+    "ttft_s": {
+     "median": 2.37,
+     "min": 2.361,
+     "max": 2.406
+    },
+    "total_s": {
+     "median": 3.63,
+     "min": 3.53,
+     "max": 3.85
+    }
+   },
+   "delta_decode_pct_from_medians": 38.1,
+   "report_table_delta_pct": 38.1,
+   "note": "report table values rounded to 0.1 from medians; see raw summaries for exact values"
+  },
+  "w3_p16k": {
+   "baseline": {
+    "label": "m022-baseline-w3_p16k",
+    "n": 3,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 67.1,
+     "min": 66.4,
+     "max": 67.9
+    },
+    "ttft_s": {
+     "median": 8.65,
+     "min": 8.631,
+     "max": 8.701
+    },
+    "total_s": {
+     "median": 10.03,
+     "min": 9.84,
+     "max": 10.97
+    }
+   },
+   "tuned": {
+    "label": "m022-tuned-w3_p16k",
+    "n": 3,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 96.1,
+     "min": 93.8,
+     "max": 98.7
+    },
+    "ttft_s": {
+     "median": 8.8,
+     "min": 8.787,
+     "max": 8.84
+    },
+    "total_s": {
+     "median": 9.81,
+     "min": 9.79,
+     "max": 9.9
+    }
+   },
+   "delta_decode_pct_from_medians": 43.2,
+   "report_table_delta_pct": 43.2,
+   "note": "report table values rounded to 0.1 from medians; see raw summaries for exact values"
+  },
+  "w4_p32k_needle": {
+   "baseline": {
+    "label": "m022-baseline-w4_p32k_needle",
+    "n": 2,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 100.15,
+     "min": 95.8,
+     "max": 104.5
+    },
+    "ttft_s": {
+     "median": 17.39,
+     "min": 17.297,
+     "max": 17.474
+    },
+    "total_s": {
+     "median": 17.73,
+     "min": 17.56,
+     "max": 17.9
+    }
+   },
+   "tuned": {
+    "label": "m022-tuned-w4_p32k_needle",
+    "n": 2,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 100.9,
+     "min": 99.7,
+     "max": 102.1
+    },
+    "ttft_s": {
+     "median": 17.71,
+     "min": 17.67,
+     "max": 17.759
+    },
+    "total_s": {
+     "median": 18.23,
+     "min": 18.07,
+     "max": 18.39
+    }
+   },
+   "delta_decode_pct_from_medians": 0.7,
+   "report_table_delta_pct": 0.7,
+   "note": "report table values rounded to 0.1 from medians; see raw summaries for exact values"
+  },
+  "w5_longgen": {
+   "baseline": {
+    "label": "m022-baseline-w5_longgen",
+    "n": 2,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 71.0,
+     "min": 70.4,
+     "max": 71.6
+    },
+    "ttft_s": {
+     "median": 0.58,
+     "min": 0.524,
+     "max": 0.633
+    },
+    "total_s": {
+     "median": 29.41,
+     "min": 29.11,
+     "max": 29.72
+    }
+   },
+   "tuned": {
+    "label": "m022-tuned-w5_longgen",
+    "n": 2,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 84.05,
+     "min": 84.0,
+     "max": 84.1
+    },
+    "ttft_s": {
+     "median": 0.65,
+     "min": 0.584,
+     "max": 0.725
+    },
+    "total_s": {
+     "median": 25.02,
+     "min": 24.96,
+     "max": 25.08
+    }
+   },
+   "delta_decode_pct_from_medians": 18.4,
+   "report_table_delta_pct": 18.4,
+   "note": "report table values rounded to 0.1 from medians; see raw summaries for exact values"
+  },
+  "w6_greedy": {
+   "baseline": {
+    "label": "m022-baseline-w6_greedy",
+    "n": 3,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 70.1,
+     "min": 69.4,
+     "max": 70.4
+    },
+    "ttft_s": {
+     "median": 0.39,
+     "min": 0.392,
+     "max": 0.441
+    },
+    "total_s": {
+     "median": 4.04,
+     "min": 4.03,
+     "max": 4.13
+    }
+   },
+   "tuned": {
+    "label": "m022-tuned-w6_greedy",
+    "n": 3,
+    "errors": 0,
+    "decode_tok_s": {
+     "median": 101.9,
+     "min": 100.7,
+     "max": 106.1
+    },
+    "ttft_s": {
+     "median": 0.4,
+     "min": 0.377,
+     "max": 0.438
+    },
+    "total_s": {
+     "median": 2.92,
+     "min": 2.81,
+     "max": 2.95
+    }
+   },
+   "delta_decode_pct_from_medians": 45.4,
+   "report_table_delta_pct": 45.4,
+   "note": "report table values rounded to 0.1 from medians; see raw summaries for exact values"
+  }
+ },
+ "totals": {
+  "measured_requests": 46,
+  "errors": 0,
+  "timeouts": 0,
+  "warmup_requests": 12,
+  "cached_tokens_max_r1": 0,
+  "mtp_acceptance_tuned": {
+   "mtp_drafts_accepted_of_total": "9128/16969",
+   "pct": 53.8,
+   "suffix_drafts_accepted_of_total": "581/947",
+   "suffix_pct": 61.4,
+   "source": "tuned engine log, run window (chronological correlation; no run-ID tagging)"
+  },
+  "vram_free_mib": {
+   "min": 781,
+   "median": 818,
+   "samples": 217,
+   "interval_s": 5,
+   "provenance": "MOTHER-side monitor records (originals retained on MOTHER); local pre-check 780.6 MiB free before runs; local monitor copy (242 samples) gives min free 797 MiB under a 16 GiB total assumption - direction and magnitude consistent"
+  },
+  "ram_avail_min": ">= 33.7 GB (raw ram_avail_mb samples)",
+  "container_restarts": 0,
+  "oom_events": 0
+ }
+}

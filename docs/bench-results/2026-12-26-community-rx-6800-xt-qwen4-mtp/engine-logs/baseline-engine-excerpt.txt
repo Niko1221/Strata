@@ -1,0 +1,13 @@
+# Baseline engine log excerpt (R1/R2 baseline arm)
+# Source: m022-bench/baseline-data/state/strata/launch/docker.engine.log (435 lines; verbatim copies in the original mission evidence)
+# Key facts: engine start command (NO --mtp flag); NO 'draft layer loaded' line; suffix-drafting acceptance only.
+
+[strata] 2026-12-26 02:56:49 engine started: /opt/strata/components/shapes/q4_lite/engine/0.1.94-linux-x86_64-hip-rx6000/strata --serve --pack /data/Strata-data/packs/qwen4-35b-a3b-ud-iq4_xs --native /data/Strata-data/models/qwen4-35b-a3b/prepared/UD-IQ4_XS/trunk40-UD-IQ4_XS.gguf --native-dense-gguf /data/Strata-data/models/qwen4-35b-a3b/prepared/UD-IQ4_XS/trunk40-UD-IQ4_XS.gguf --ple-gguf /models-cand/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf --expert-profile /data/Strata-data/models/qwen4-35b-a3b/prepared/UD-IQ4_XS/expert-profile-40x256.bin --expert-cache auto --prefill 4096 --vram-reserve-mib 512 --kv int8 --vision --spec 2 --max-context 524288 --kv-resident 32768 --conversation-cache-mib 9472
+
+--- MTP/draft-layer lines (expect NONE) ---
+strata mtp: lines = 0
+--- sample suffix-draft acceptance lines ---
+strata serve: suffix drafts: 5 windows, 8 of 14 drafts accepted
+strata serve: suffix drafts: 5 windows, 4 of 15 drafts accepted
+strata serve: suffix drafts: 6 windows, 7 of 18 drafts accepted
+strata serve: suffix drafts: 6 windows, 15 of 18 drafts accepted

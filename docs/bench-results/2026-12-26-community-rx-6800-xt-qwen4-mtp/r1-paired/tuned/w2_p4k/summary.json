@@ -1,0 +1,23 @@
+{
+ "label": "m022-tuned-w2_p4k",
+ "n": 3,
+ "errors": 0,
+ "w2_p4k": {
+  "n_ok": 3,
+  "ttft_s": {
+   "median": 2.37,
+   "min": 2.361,
+   "max": 2.406
+  },
+  "decode_tok_s": {
+   "median": 96.0,
+   "min": 85.8,
+   "max": 97.5
+  },
+  "total_s": {
+   "median": 3.63,
+   "min": 3.53,
+   "max": 3.85
+  }
+ }
+}

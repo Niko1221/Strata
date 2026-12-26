@@ -1,0 +1,23 @@
+{
+ "label": "m022-baseline-w4_p32k_needle",
+ "n": 2,
+ "errors": 0,
+ "w4_p32k_needle": {
+  "n_ok": 2,
+  "ttft_s": {
+   "median": 17.39,
+   "min": 17.297,
+   "max": 17.474
+  },
+  "decode_tok_s": {
+   "median": 100.15,
+   "min": 95.8,
+   "max": 104.5
+  },
+  "total_s": {
+   "median": 17.73,
+   "min": 17.56,
+   "max": 17.9
+  }
+ }
+}

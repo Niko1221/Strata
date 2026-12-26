@@ -1,0 +1,23 @@
+{
+ "label": "m022-baseline-w5_longgen",
+ "n": 2,
+ "errors": 0,
+ "w5_longgen": {
+  "n_ok": 2,
+  "ttft_s": {
+   "median": 0.58,
+   "min": 0.524,
+   "max": 0.633
+  },
+  "decode_tok_s": {
+   "median": 71.0,
+   "min": 70.4,
+   "max": 71.6
+  },
+  "total_s": {
+   "median": 29.41,
+   "min": 29.11,
+   "max": 29.72
+  }
+ }
+}

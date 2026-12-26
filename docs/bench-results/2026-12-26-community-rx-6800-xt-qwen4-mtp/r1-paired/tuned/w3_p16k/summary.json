@@ -1,0 +1,23 @@
+{
+ "label": "m022-tuned-w3_p16k",
+ "n": 3,
+ "errors": 0,
+ "w3_p16k": {
+  "n_ok": 3,
+  "ttft_s": {
+   "median": 8.8,
+   "min": 8.787,
+   "max": 8.84
+  },
+  "decode_tok_s": {
+   "median": 96.1,
+   "min": 93.8,
+   "max": 98.7
+  },
+  "total_s": {
+   "median": 9.81,
+   "min": 9.79,
+   "max": 9.9
+  }
+ }
+}

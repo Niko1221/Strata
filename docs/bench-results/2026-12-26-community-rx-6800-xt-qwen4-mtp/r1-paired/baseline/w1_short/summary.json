@@ -1,0 +1,23 @@
+{
+ "label": "m022-baseline-w1_short",
+ "n": 10,
+ "errors": 0,
+ "w1_short": {
+  "n_ok": 10,
+  "ttft_s": {
+   "median": 0.38,
+   "min": 0.361,
+   "max": 0.414
+  },
+  "decode_tok_s": {
+   "median": 71.7,
+   "min": 70.3,
+   "max": 72.7
+  },
+  "total_s": {
+   "median": 5.12,
+   "min": 3.36,
+   "max": 6.41
+  }
+ }
+}
