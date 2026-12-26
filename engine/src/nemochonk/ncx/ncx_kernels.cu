@@ -2646,4 +2646,164 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
     const int tot = n0 + n1 + n2 + n3 + n4 + n5;
     k_pack_6_bf16<<<dim3((tot + 255) / 256, T), 256, 0, st>>>(a0, n0, a1, n1, a2, n2, a3, n3, a4, n4, a5, n5, dst, T);
 }
+
+// ============================================================================
+// Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
+// ============================================================================
+struct KvHotCacheMeta {
+    int32_t cursor;
+    uint32_t epoch;
+    int32_t n_misses;
+    int32_t pad;
+    uint64_t total_hits;
+    uint64_t total_misses;
+};
+
+__global__ void k_kv_hot_init_prefix(int32_t* __restrict__ tok_to_slot, int32_t* __restrict__ slot_tok, int n_prefix) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_prefix) {
+        tok_to_slot[i] = i;
+        slot_tok[i] = i;
+    }
+}
+
+__global__ void k_kv_hot_plan(const int32_t* __restrict__ topk_in,
+                              int32_t* __restrict__ topk_out,
+                              int n_indices,
+                              int32_t* __restrict__ tok_to_slot,
+                              int32_t* __restrict__ slot_tok,
+                              uint32_t* __restrict__ slot_epoch,
+                              int32_t* __restrict__ miss_tok,
+                              int32_t* __restrict__ miss_slot,
+                              KvHotCacheMeta* __restrict__ meta,
+                              int res_cells, int sink_slots) {
+    __shared__ uint32_t s_epoch;
+    __shared__ uint32_t s_hits;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        const uint32_t ep = meta->epoch + 1u;
+        meta->epoch = ep;
+        s_epoch = ep;
+        s_hits = 0u;
+    }
+    __syncthreads();
+    const uint32_t ep = s_epoch;
+
+    // Pass 1: parallel hit probe + epoch pin so active hits are never evicted during Pass 2.
+    uint32_t local_hits = 0u;
+    for (int i = tid; i < n_indices; i += blockDim.x) {
+        const int32_t tok = topk_in[i];
+        if (tok < 0) {
+            topk_out[i] = -1;
+        } else {
+            const int32_t s = tok_to_slot[tok];
+            if (s >= 0) {
+                slot_epoch[s] = ep;
+                topk_out[i] = s;
+                ++local_hits;
+            } else {
+                topk_out[i] = -2;
+            }
+        }
+    }
+    if (local_hits > 0u) atomicAdd(&s_hits, local_hits);
+    __syncthreads();
+
+    // Pass 2: single-thread clock eviction & unique miss allocation (zero races, deduplicates repeated tokens).
+    if (tid == 0) {
+        const int eff_sink = sink_slots < res_cells ? sink_slots : 0;
+        int32_t cur = meta->cursor;
+        if (cur < eff_sink || cur >= res_cells) cur = eff_sink;
+        const int ring_len = res_cells - eff_sink;
+        int32_t n_miss = 0;
+        uint32_t hits = s_hits;
+
+        for (int i = 0; i < n_indices; ++i) {
+            if (topk_out[i] != -2) continue;
+            const int32_t tok = topk_in[i];
+            const int32_t existing = tok_to_slot[tok];
+            if (existing >= 0) {
+                slot_epoch[existing] = ep;
+                topk_out[i] = existing;
+                ++hits;
+                continue;
+            }
+            int32_t found = -1;
+            for (int step = 0; step < ring_len; ++step) {
+                if (slot_epoch[cur] != ep) {
+                    found = cur;
+                    cur = (cur + 1 >= res_cells) ? eff_sink : (cur + 1);
+                    break;
+                }
+                cur = (cur + 1 >= res_cells) ? eff_sink : (cur + 1);
+            }
+            if (found < 0) {
+                // Defensive fallback if caller ever passes > ring_len unique tokens: evict current cursor.
+                found = cur;
+                cur = (cur + 1 >= res_cells) ? eff_sink : (cur + 1);
+            }
+            const int32_t old_tok = slot_tok[found];
+            if (old_tok >= 0) tok_to_slot[old_tok] = -1;
+            slot_tok[found] = tok;
+            tok_to_slot[tok] = found;
+            slot_epoch[found] = ep;
+            miss_tok[n_miss] = tok;
+            miss_slot[n_miss] = found;
+            topk_out[i] = found;
+            ++n_miss;
+        }
+        meta->cursor = cur;
+        meta->n_misses = n_miss;
+        meta->total_hits += (uint64_t)hits;
+        meta->total_misses += (uint64_t)n_miss;
+    }
+}
+
+__global__ void k_kv_hot_copy(const void* __restrict__ d_kc_host,
+                              const void* __restrict__ d_vc_host,
+                              void* __restrict__ d_res_kc,
+                              void* __restrict__ d_res_vc,
+                              const int32_t* __restrict__ miss_tok,
+                              const int32_t* __restrict__ miss_slot,
+                              const KvHotCacheMeta* __restrict__ meta,
+                              size_t kv_rb) {
+    const int n_misses = meta->n_misses;
+    if (n_misses <= 0) return;
+    const int row_u4 = (int)(kv_rb >> 4);
+    const int tid = threadIdx.x;
+    const uint8_t* kc_h = static_cast<const uint8_t*>(d_kc_host);
+    const uint8_t* vc_h = static_cast<const uint8_t*>(d_vc_host);
+    uint8_t* kc_r = static_cast<uint8_t*>(d_res_kc);
+    uint8_t* vc_r = static_cast<uint8_t*>(d_res_vc);
+    for (int idx = blockIdx.x; idx < n_misses; idx += gridDim.x) {
+        const size_t h_off = (size_t)miss_tok[idx] * kv_rb;
+        const size_t r_off = (size_t)miss_slot[idx] * kv_rb;
+        if (tid < row_u4) {
+            reinterpret_cast<uint4*>(kc_r + r_off)[tid] = reinterpret_cast<const uint4*>(kc_h + h_off)[tid];
+        } else if (tid >= 64 && (tid - 64) < row_u4) {
+            const int j = tid - 64;
+            reinterpret_cast<uint4*>(vc_r + r_off)[j] = reinterpret_cast<const uint4*>(vc_h + h_off)[j];
+        }
+    }
+}
+
+void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st) {
+    if (n_prefix <= 0) return;
+    k_kv_hot_init_prefix<<<(n_prefix + 255) / 256, 256, 0, st>>>(d_tok_to_slot, d_slot_tok, n_prefix);
+}
+
+void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_indices,
+                         const void* d_kc_host, const void* d_vc_host,
+                         void* d_res_kc, void* d_res_vc, size_t kv_rb,
+                         int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
+                         int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
+                         int res_cells, int sink_slots, cudaStream_t st) {
+    if (n_indices <= 0) return;
+    k_kv_hot_plan<<<1, 256, 0, st>>>(d_topk_in, d_topk_out, n_indices,
+                                     d_tok_to_slot, d_slot_tok, d_slot_epoch,
+                                     d_miss_tok, d_miss_slot, d_meta,
+                                     res_cells, sink_slots);
+    k_kv_hot_copy<<<128, 128, 0, st>>>(d_kc_host, d_vc_host, d_res_kc, d_res_vc,
+                                       d_miss_tok, d_miss_slot, d_meta, kv_rb);
+}
 }  // namespace ncx
