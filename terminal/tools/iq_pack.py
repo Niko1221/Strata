@@ -476,7 +476,8 @@ def expert_layout(model: Model, src: pathlib.Path):
     n_expert = int(T[routers[0]].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T[n].shape[1]) != n_expert for n in routers):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
-    layout, lines, offset, n_split = [], [], 0, 0
+    allow_mixed_gu = meta.get("general.architecture") == "hy_v4_flash"
+    layout, lines, offset, split_layers, mixed_gu_layers = [], [], 0, [], []
     for b in blocks:
         # `l` is this block's EXPERT ORDINAL - the line's first column, which the engine requires contiguous
         # from 0 - while `b` is its block, which names its tensors. The two are equal for a model where every
@@ -488,11 +489,19 @@ def expert_layout(model: Model, src: pathlib.Path):
         ts = [T[n] for n in names]
         if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != n_expert for t in ts):
             return "%s %d: an expert tensor is not [*, *, %d] of whole blocks" % (noun, b, n_expert)
+        if tuple(int(d) for d in ts[0].shape[:2]) != tuple(int(d) for d in ts[1].shape[:2]):
+            return "%s %d: gate and up differ in shape" % (noun, b)
         per = [t.expected_bytes() // n_expert for t in ts]
-        if per[0] != per[1] or ts[0].type_name != ts[1].type_name:
-            return "%s %d: gate and up differ in type" % (noun, b)
+        if any(p <= 0 for p in per):
+            return "%s %d: empty expert tensor" % (noun, b)
+        mixed_gu = ts[0].type_id != ts[1].type_id
+        if mixed_gu:
+            if not allow_mixed_gu:
+                return "%s %d: gate and up differ in type" % (noun, b)
+            mixed_gu_layers.append(l)
+        gu_col = "%d,%d" % (ts[0].type_id, ts[1].type_id) if mixed_gu else str(ts[0].type_id)
         blob = per[0] + per[1] + per[2]
-        nvfp4 = ts[0].type_name == "NVFP4" or ts[2].type_name == "NVFP4"
+        nvfp4 = any(t.type_name == "NVFP4" for t in ts)
         if nvfp4:
             # NVFP4 (ModelOpt) carries one F32 weight_scale_2 per expert and projection, which the block format has
             # no room for. Each blob gets a 16-byte tail {s_gate, s_up, s_down, 0} so every consumer that already
@@ -506,25 +515,30 @@ def expert_layout(model: Model, src: pathlib.Path):
         ws = [model.where[n] for n in names]
         files = ["" if w[3] == src else w[3].name for w in ws]
         column = files[0] if len(set(files)) == 1 else ",".join(files)
-        n_split += len(set(files)) != 1
+        if len(set(files)) != 1:
+            split_layers.append(l)
         if nvfp4:   # no GGUF offsets: experts.bin is the only source that carries the scale tails
-            lines.append("%d %d %d %d %d" % (l, ts[0].type_id, ts[2].type_id, offset, blob))
+            lines.append("%d %s %d %d %d" % (l, gu_col, ts[2].type_id, offset, blob))
             offset += blob * n_expert
             continue
-        line = "%d %d %d %d %d %d %d %d" % (l, ts[0].type_id, ts[2].type_id, offset, blob,
+        line = "%d %s %d %d %d %d %d %d" % (l, gu_col, ts[2].type_id, offset, blob,
                                             *[w[0].data_start + w[1].offset for w in ws])
         lines.append(line + ("" if not column else " " + column))
         offset += blob * n_expert
-    if n_split:
-        head = ("# strata native experts v4: layer gu_type d_type offset blob_bytes gate_off up_off down_off "
+    gu_hdr = "gu_type|gate_type,up_type" if mixed_gu_layers else "gu_type"
+    if mixed_gu_layers:
+        print("%d layer(s) have distinct gate/up quant types: gate_type,up_type column for %s"
+              % (len(mixed_gu_layers), ", ".join(str(l) for l in mixed_gu_layers)))
+    if split_layers:
+        head = ("# strata native experts v4: layer %s d_type offset blob_bytes gate_off up_off down_off "
                 "[shard | gate,up,down] (n_expert %d, total %d; absolute offsets in %s, or in the named shard "
-                "beside it - per role where the column is gate,up,down)\n" % (n_expert, offset, src.name))
+                "beside it - per role where the column is gate,up,down)\n" % (gu_hdr, n_expert, offset, src.name))
         print("%d layer(s) have their gate/up/down in different shards: native_experts.txt v4, per-role shard "
-              "column for %s" % (n_split, ", ".join(str(l) for l, *_ in layout if "," in lines[l])))
+              "column for %s" % (len(split_layers), ", ".join(str(l) for l in split_layers)))
     else:
-        head = ("# strata native experts v3: layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard] "
+        head = ("# strata native experts v3: layer %s d_type offset blob_bytes gate_off up_off down_off [shard] "
                 "(n_expert %d, total %d; absolute offsets in %s, or in the named shard beside it)\n"
-                % (n_expert, offset, src.name))
+                % (gu_hdr, n_expert, offset, src.name))
     return layout, head + "".join(line + "\n" for line in lines), n_expert, offset
 
 
@@ -585,7 +599,11 @@ def hadamard_spec(meta: dict, layout, n_embd: int, n_ff: int):
     for l, r in enumerate(roles):
         if bool(r & 1) != bool(r & 2):
             return "layer %d: prism.hadamard folds only one of gate/up (they share one input)" % l
-        if r and 42 in (layout[l][1] if r & 3 else -1, layout[l][2] if r & 4 else -1):
+        ts = layout[l][5]
+        gt = ts[0].type_id if ts is not None else layout[l][1]
+        ut = ts[1].type_id if ts is not None else layout[l][1]
+        dt = ts[2].type_id if ts is not None else layout[l][2]
+        if r and 42 in (gt if r & 1 else -1, ut if r & 2 else -1, dt if r & 4 else -1):
             return "layer %d: a Hadamard-folded Q2_0 expert (the engine's Q2_0 rows cannot rotate)" % l
     lines = ["# strata hadamard v1: prism.hadamard (normalized-sylvester-walsh-hadamard, input-last-dimension, "
              "sign_mode %s), written by tools/iq_pack.py" % mode, "block %d" % block]

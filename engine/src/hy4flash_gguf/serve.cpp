@@ -269,6 +269,7 @@ int serve_loop(const ServeState& s) {
             }
         }
         s.cache->len = (int) reuse;
+        if (s.cache->elastic) kv_cache_shrink(*s.cache, (int) std::max<std::size_t>(256, reuse));
         if (reuse > 0) {
             std::printf("RESUME %zu\n", reuse);
             std::fflush(stdout);

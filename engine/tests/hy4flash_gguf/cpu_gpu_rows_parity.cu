@@ -121,14 +121,79 @@ void test_quant(cudaStream_t st) {
     std::printf("quantiser: device image = host rows\n");
 }
 
+std::vector<std::uint8_t> make_row_ext(int type, std::int64_t k, Rng& r, int hstyle, int edge) {
+    if (type == rows::kTypeQ8_0 || type == rows::kTypeQ4_K || type == rows::kTypeQ6_K)
+        return make_row(type, k, r, hstyle, edge);
+    const std::size_t bb = rows::block_bytes(type), nb = static_cast<std::size_t>(k / rows::block_elems(type));
+    std::vector<std::uint8_t> row(nb * bb);
+    for (std::size_t b = 0; b < nb; ++b) {
+        std::uint8_t* p = row.data() + b * bb;
+        for (std::size_t i = 0; i < bb; ++i) p[i] = static_cast<std::uint8_t>(r.next());
+        if (edge == 1) std::memset(p, 0x00, bb);
+        else if (edge == 2) std::memset(p, 0xFF, bb);
+        else if (edge == 3) {
+            for (std::size_t i = 0; i < bb; ++i) p[i] = (i & 1) ? 0xAAu : 0x55u;
+        }
+        const std::uint16_t d = make_half(r, hstyle + static_cast<int>(b));
+        const std::uint16_t d2 = make_half(r, hstyle + static_cast<int>(b) + 3);
+        auto put = [&](std::size_t at, std::uint16_t h) { p[at] = h & 255; p[at + 1] = h >> 8; };
+        switch (type) {
+            case rows::kTypeQ2_K:   put(80, d); put(82, d2); break;
+            case rows::kTypeQ3_K:   put(108, d); break;
+            case rows::kTypeQ5_K:   put(0, d); put(2, d2); break;
+            case rows::kTypeIQ2_XXS:
+            case rows::kTypeIQ2_XS:
+            case rows::kTypeIQ2_S:
+            case rows::kTypeIQ3_XXS:
+            case rows::kTypeIQ3_S:
+            case rows::kTypeIQ4_XS: put(0, d); break;
+            case rows::kTypeMXFP4: {
+                static constexpr std::uint8_t kSafeExp[6] = {127, 0, 1, 2, 140, 118};
+                const int s = (hstyle + static_cast<int>(b)) % 6;
+                p[0] = (s == 0) ? static_cast<std::uint8_t>(118 + (r.next() % 20)) : kSafeExp[s];
+                break;
+            }
+            case rows::kTypeNVFP4: {
+                static constexpr std::uint8_t kEdgeSc[6] = {0x38, 0x05, 0x7F, 0xFF, 0x7E, 0xB8};
+                for (int j = 0; j < 4; ++j) {
+                    const int s = (hstyle + static_cast<int>(b) + j) % 6;
+                    p[j] = (edge <= 0 && s == 0) ? static_cast<std::uint8_t>(r.next()) : kEdgeSc[s];
+                }
+                break;
+            }
+            default: break;
+        }
+    }
+    return row;
+}
+
 void test_rows(cudaStream_t st) {
     struct Case { int type, K, n_out; };
-    const Case cases[] = {{rows::kTypeQ4_K, 1536, 48}, {rows::kTypeQ4_K, 3072, 24}, {rows::kTypeQ4_K, 256, 16},
-                          {rows::kTypeQ6_K, 1536, 48}, {rows::kTypeQ6_K, 3072, 24}, {rows::kTypeQ6_K, 256, 16},
-                          {rows::kTypeQ8_0, 3072, 48}, {rows::kTypeQ8_0, 1536, 48}, {rows::kTypeQ8_0, 96, 16}, {rows::kTypeQ8_0, 288, 16}};
+    const Case cases[] = {
+        {rows::kTypeQ4_K, 1536, 48}, {rows::kTypeQ4_K, 3072, 24}, {rows::kTypeQ4_K, 256, 16},
+        {rows::kTypeQ6_K, 1536, 48}, {rows::kTypeQ6_K, 3072, 24}, {rows::kTypeQ6_K, 256, 16},
+        {rows::kTypeQ8_0, 3072, 48}, {rows::kTypeQ8_0, 1536, 48}, {rows::kTypeQ8_0, 96, 16}, {rows::kTypeQ8_0, 288, 16},
+        {rows::kTypeIQ2_S, 256, 16}, {rows::kTypeIQ2_S, 768, 24}, {rows::kTypeIQ2_S, 1536, 48},
+        {rows::kTypeIQ3_S, 256, 16}, {rows::kTypeIQ3_S, 768, 24}, {rows::kTypeIQ3_S, 1536, 48},
+        {rows::kTypeIQ4_XS, 256, 16}, {rows::kTypeIQ4_XS, 768, 24}, {rows::kTypeIQ4_XS, 1536, 48},
+        {rows::kTypeQ5_K, 256, 16}, {rows::kTypeQ5_K, 768, 24}, {rows::kTypeQ5_K, 1536, 48},
+        {rows::kTypeIQ2_XXS, 256, 16}, {rows::kTypeIQ2_XXS, 1536, 32},
+        {rows::kTypeIQ2_XS, 256, 16}, {rows::kTypeIQ2_XS, 1536, 32},
+        {rows::kTypeIQ3_XXS, 256, 16}, {rows::kTypeIQ3_XXS, 1536, 32},
+        {rows::kTypeQ2_K, 256, 16}, {rows::kTypeQ2_K, 1536, 32},
+        {rows::kTypeQ3_K, 256, 16}, {rows::kTypeQ3_K, 1536, 32},
+        {rows::kTypeMXFP4, 32, 16}, {rows::kTypeMXFP4, 96, 16}, {rows::kTypeMXFP4, 1536, 32},
+        {rows::kTypeNVFP4, 64, 16}, {rows::kTypeNVFP4, 192, 16}, {rows::kTypeNVFP4, 1536, 32}, {rows::kTypeNVFP4, 2112, 24},
+    };
     std::vector<rows::Tier> tiers = {rows::Tier::Scalar};
     if (rows::available(rows::Tier::Avx2)) tiers.push_back(rows::Tier::Avx2);
     if (rows::available(rows::Tier::Vnni)) tiers.push_back(rows::Tier::Vnni);
+    for (rows::Tier tier : tiers) {
+        CHECK(rows::kernels(tier).for_type(rows::kTypeIQ4_NL) != nullptr,
+              "tier %s: for_type(IQ4_NL=20) must be supported", rows::kernels(tier).name);
+        CHECK(rows::kernels(tier).for_type(99) == nullptr,
+              "tier %s: for_type(99) must return nullptr", rows::kernels(tier).name);
+    }
     Rng rng{23};
     long long compared = 0;
     for (const Case& c : cases) {
@@ -138,7 +203,7 @@ void test_rows(cudaStream_t st) {
                     const size_t rb = rows::row_bytes(c.type, c.K);
                     std::vector<std::uint8_t> w(rb * c.n_out);
                     for (int r = 0; r < c.n_out; ++r) {
-                        auto row = make_row(c.type, c.K, rng, r + family, edge);
+                        auto row = make_row_ext(c.type, c.K, rng, r + family, edge);
                         std::memcpy(w.data() + r * rb, row.data(), rb);
                     }
                     std::vector<float> x;
@@ -155,6 +220,9 @@ void test_rows(cudaStream_t st) {
                     const auto gy = dy.get();
                     for (rows::Tier tier : tiers) {
                         const rows::Kernels& k = rows::kernels(tier);
+                        const rows::DotRowsFn fn = k.for_type_tier(c.type);
+                        CHECK(fn != nullptr, "type %d tier %s: for_type_tier returned nullptr", c.type, k.name);
+                        if (!fn) continue;
                         std::vector<std::vector<own::ActBlock>> act(ncols, std::vector<own::ActBlock>(c.K / 32));
                         std::vector<const void*> ap(ncols);
                         std::vector<std::vector<float>> out(ncols, std::vector<float>(c.n_out));
@@ -164,7 +232,7 @@ void test_rows(cudaStream_t st) {
                             ap[t] = act[t].data();
                             op[t] = out[t].data();
                         }
-                        k.for_type(c.type)(w.data(), rb, c.K, ap.data(), ncols, 0, c.n_out, op.data());
+                        fn(w.data(), rb, c.K, ap.data(), ncols, 0, c.n_out, op.data());
                         int bad = 0;
                         for (int t = 0; t < ncols; ++t)
                             for (int r = 0; r < c.n_out; ++r) {

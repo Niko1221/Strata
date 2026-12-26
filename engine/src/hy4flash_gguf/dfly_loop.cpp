@@ -250,6 +250,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // vs full K=k_max (5..7) when experts fit in VRAM, and throttle down if acceptance drops.
     double ema_accept = 1.0;
     int backoff_cap = offload_verify ? std::min(req.k_max, 3) : req.k_max;
+    int low_streak = 0;
+    int pause_left = 0;
+    int pause_len = 16;
     for (;;) {
         if (req.should_stop && req.should_stop()) { st.decode_ms = ms_since(t_dec); return DflyFinish::cancel; }
         if (cache.len != a || (int) history.size() != a + 1 || ctx.source_pos != a - 1)
@@ -258,6 +261,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const int remaining = req.max_new - (int) produced.size();
         const int eff_max = offload_verify ? std::min(req.k_max, backoff_cap) : req.k_max;
         int cap = std::min(eff_max, remaining - 1);
+        // Plan 3 T2: 0-cost prose backoff — skip proposing entirely while paused and re-probe periodically.
+        const bool t2_paused = offload_verify && req.window == DflyWindow::fixed && kseq.ks.empty() && pause_left > 0;
+        if (t2_paused) {
+            cap = 0;
+            --pause_left;
+        }
         // One indexer plan for the whole window; otherwise shorten it (a = 2047 drafts nothing).
         while (cap > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
                               indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, cap + 1).engaged)
@@ -357,8 +366,22 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             ++st.kr[{kv, r}];
             ema_accept = 0.85 * ema_accept + 0.15 * ((double) r / (double) kv);
             if (offload_verify && req.window == DflyWindow::fixed) {
-                if (ema_accept < 0.25 && backoff_cap > 1) --backoff_cap;
-                else if (ema_accept > 0.55 && backoff_cap < req.k_max) ++backoff_cap;
+                if (r > 0) {
+                    low_streak = 0;
+                    pause_len = 16;
+                }
+                if (ema_accept < 0.25 && backoff_cap > 1) {
+                    --backoff_cap;
+                    low_streak = 0;
+                } else if (ema_accept < 0.15 && backoff_cap == 1 && r == 0) {
+                    if (++low_streak >= 4) {
+                        pause_left = pause_len;
+                        pause_len = std::min(pause_len * 2, 64);
+                        low_streak = 0;
+                    }
+                } else if (ema_accept > 0.55 && backoff_cap < req.k_max) {
+                    ++backoff_cap;
+                }
             }
             for (int i = 0; i < std::min(kv, m); ++i) {
                 ++st.reach[(std::size_t) i];

@@ -24553,6 +24553,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_3STREAM_DMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4246,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Enable 3-stream bidirectional plane DMA overlap in transfer_pinned_group on any CUDA card (default 0; RTX 4090 48G auto-enables via legacy path).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_ASYNC_COMPACT_MISS",
    "backends": [
     "cuda-hip"
@@ -24792,6 +24820,39 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_ATTN_FUSE_DECODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 421,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in bit-exact decode attention kernel fusions (q_a_norm+quant, kv_norm+rope, gather_heads+quant, sigmoid_gate+quant, add+rms_norm) in attention.cu (default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25276,6 +25337,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_CPU_IQ_SIMD",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/cpu/own_rows.cpp",
+     "line": 855,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in AVX2 and AVX-512 VNNI CPU row kernels for Q2_K/Q3_K/Q5_K/IQ2/IQ3/IQ4/MXFP4/NVFP4 expert formats in cpu/own_rows.cpp (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_CPU_MISS_MAX",
    "backends": [
     "cuda-hip"
@@ -25311,6 +25405,39 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_CPU_PCIE_GUARD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/cpu_split_fit.hpp",
+     "line": 17,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in PCIe-vs-CPU self-calibration guard in CpuSplitFit (cpu_split_fit.hpp) that suppresses CPU split when PCIe beats CPU (default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25701,6 +25828,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_DFLY_DRAFT_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly.cu",
+     "line": 109,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in CUDA graph capture and replay for DFly2.1 draft rounds in dfly.cu (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_DFLY_FUSE_LC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/dfly.cu",
+     "line": 101,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in fused DFly2.1 logit correction, backbone norm+quant, and parallel mla_gate fork in dfly.cu (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_DFLY_GATE",
    "backends": [
     "cuda-hip"
@@ -26037,6 +26230,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_DIRECT_SWAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 1117,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Use direct DMA between registered/pinned resident RAM slots and VRAM without bounce copies or per-expert syncs (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_ENGRAM_IO",
    "backends": [
     "cuda-hip"
@@ -26272,6 +26493,111 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_FUSED_GU_SWIGLU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/attention.cu",
+     "line": 52,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/own/decode_mv.cu",
+     "line": 2027,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in bit-exact fused gate+up+SwiGLU+Rule-E activation quantisation kernel in own/decode_mv.cu and MoE call sites (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_FUSED_LAUNCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/own/rms_norm.cu",
+     "line": 132,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in bit-exact launch collapsing for batched embed_tokens (head.cu) and strided Engram rms_norm (engram_layer.cu) (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_FUSED_NORM_QUANT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/own/rms_norm.cu",
+     "line": 124,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in bit-exact fused rms_norm+quantize_act and skipping dead quantize_act on F32/BF16 weights in own/rms_norm.cu, ihc.cu, head.cu, engram_layer.cu, forward.cu (default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26542,6 +26868,39 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_IDX_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/indexer.cu",
+     "line": 273,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in bit-exact warp-shuffle score_fast_k, 4-pass radix select_fast_k, and 1-token pool commit in indexer.cu (default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26965,6 +27324,39 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_OWN_PDL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/hy4flash_gguf/own.hpp",
+     "line": 118,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in programmatic dependent launch (PDL) on sm_90+ inside captured graphs for strata_hy4_flash_own kernels (default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27994,6 +28386,46 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HY4_FLASH_SKIP_IDLE_MISS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 2001,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/window_kernels.inc",
+     "line": 168,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/window_supply.inc",
+     "line": 284,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Skip empty-miss consumer waits and conditional wait kernels in verify windows and publish empty async miss phases early (default 0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HY4_FLASH_SPLIT_CHECK",
    "backends": [
     "cuda-hip"
@@ -28056,6 +28488,39 @@
    "status": "unsure",
    "owner": "hy4-flash",
    "note": "added with the Hy4-Flash GGUF engine (f-hy4-e2e); not classified yet",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HY4_FLASH_UNIFIED_STARTUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/hy4flash_gguf/forward.cu",
+     "line": 4290,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-24",
+   "status": "opt-in",
+   "owner": "hy4-flash",
+   "note": "Opt-in offset-sorted multi-threaded unified startup pass with double-buffered pinned H2D ring and overlapped RAM complement reads (default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -103834,5 +104299,6 @@
     "terminal/strata_control/glimmer_fit.py": "\"vision_mode\": \"--vision-mode\""
    }
   }
- ]
+ ],
+ "count": 2597
 }

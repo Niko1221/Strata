@@ -5,6 +5,25 @@ target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DI
 target_compile_options(strata_hy4_flash_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  set(_hy4_sm120a_archs "")
+  foreach(_entry IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    if("${_entry}" MATCHES "^(12[01])a?(-real|-virtual)?$")
+      list(APPEND _hy4_sm120a_archs "${CMAKE_MATCH_1}a${CMAKE_MATCH_2}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _hy4_sm120a_archs)
+  if(_hy4_sm120a_archs)
+    add_library(strata_hy4_flash_sm120 STATIC src/hy4flash_gguf/own/sm120_backend.cu)
+    set_target_properties(strata_hy4_flash_sm120 PROPERTIES CUDA_ARCHITECTURES "${_hy4_sm120a_archs}")
+    target_include_directories(strata_hy4_flash_sm120 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(strata_hy4_flash_sm120 PRIVATE STRATA_HY4_FLASH_HAVE_SM120=1)
+    target_compile_options(strata_hy4_flash_sm120 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+    target_link_libraries(strata_hy4_flash_sm120 PUBLIC CUDA::cudart)
+    target_compile_definitions(strata_hy4_flash_own PUBLIC STRATA_HY4_FLASH_HAVE_SM120=1)
+    target_link_libraries(strata_hy4_flash_own PRIVATE strata_hy4_flash_sm120)
+  endif()
+endif()
+if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   # Strata own tensor-core MLA attention (strata/kernels/mla_latent_attn.hpp); replaces the third-party-derived kernel
   target_sources(strata_kernels PRIVATE src/kernels/cuda/mla_latent_attn.cu)
 endif()
@@ -42,7 +61,7 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/engram.cpp src/hy4flash_gguf/attention.cu
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp
-                                  src/hy4flash_gguf/forward.cu src/hy4flash_gguf/kv_cache.cu
+                                  src/hy4flash_gguf/forward.cu src/hy4flash_gguf/peer_tier.cu src/hy4flash_gguf/kv_cache.cu
                                   src/hy4flash_gguf/prefill_moe.cu src/hy4flash_gguf/indexer.cu
                                   src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/mtp.cu
                                   src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)
@@ -57,7 +76,18 @@ target_link_libraries(strata PRIVATE strata_hy4_flash)
 target_compile_definitions(strata PRIVATE STRATA_HAVE_HY4_FLASH=1 STRATA_HY4_FLASH_RUNS=1)
 add_executable(hy4_flash_verify_rows EXCLUDE_FROM_ALL ../tools/hy4_flash/verify_rows.cpp)
 target_link_libraries(hy4_flash_verify_rows PRIVATE strata_hy4_flash)
+add_executable(hy41_unit_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/hy41_unit_test.cpp)
+target_include_directories(hy41_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
+target_link_libraries(hy41_unit_test PRIVATE strata_hy4_flash_cpu)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  target_sources(hy41_unit_test PRIVATE src/hy4flash_gguf/kv_cache.cu)
+  target_link_libraries(hy41_unit_test PRIVATE strata_hy4_flash_own strata_kernels CUDA::cudart)
+  target_compile_definitions(hy41_unit_test PRIVATE STRATA_HY41_TEST_PGEMM=1)
+endif()
+if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  if(MSVC)
+    target_compile_options(strata_hy4_flash PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>)
+  endif()
   target_sources(strata_hy4_flash PRIVATE src/hy4flash_gguf/vision_gguf.cu src/hy4flash_gguf/vision_cpu.cpp)
   if(STRATA_CPU_X86 AND NOT STRATA_ISA_FLOOR)
     if(MSVC)
