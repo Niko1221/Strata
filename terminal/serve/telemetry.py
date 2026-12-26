@@ -1275,7 +1275,7 @@ class _Zes:
 
 class _Intel:
     """#5353: an Intel Arc card's readings from sysfs, for every route that starts serve/server.py (the packaged Terminal and app,
-    the container), not only sycl/serve/server_intel.py. The discrete Intel cards in sysfs order (as setup numbers them): the xe
+    the container), not only sycl/serve/server_intel.py. The discrete Intel cards in numeric DRM-card order: the xe
     driver's (a tile0 folder) and the i915 driver's (an Arc A-series has a hwmon; an integrated Intel GPU has neither, so a UHD
     iGPU beside the card is not taken for it). Temperature (xe's "pkg" sensor, else temp1), power (from the energy counter between
     two readings), power limit and the PCIe link are world-readable sysfs. #5988 (PR #5994, Rob Riggs): VRAM and PCIe traffic from
@@ -1657,35 +1657,47 @@ class _IntelWin:
         return out
 
 
-def gpu_reader(index=0, amd=False):
+def gpu_reader(index=0, amd=False, intel=False):
     """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
     IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
-    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353);
-    on Windows without NVML, an Intel Arc card's DXGI VRAM readings (_IntelWin)."""
+    tests' AMD trees are read on a Mac too.  `intel`: the SYCL backend's cards (#2001) - the Intel cards in numeric
+    DRM-card order (card2 before card10, _Intel's list), the order the engine's `--gpu N` and ZE_AFFINITY_MASK name
+    them on a machine with fewer than ten DRM cards.  On a PC with
+    an NVIDIA card beside the Arcs the SYCL engine runs on the Arc, so NVML must not answer for it: without this the
+    Monitor read the GeForce as GPU 0 and the SECOND Arc as GPU 1, and summed the two into the VRAM and power totals
+    (#9823 - the rule sycl/serve/server_intel.py's install_xe_reader already followed, now on the shared route).
+    An Intel reader with nothing to read (a container with no /sys/class/drm, an old driver) keeps the reader of the
+    other backends, as sycl/serve/server_intel.py's install_xe_reader does.
+    On Linux without NVML, an Intel Arc card's sysfs readings (#5353); on Windows without NVML, an Intel Arc card's
+    DXGI VRAM readings (_IntelWin)."""
     if amd:
         return _Amd(index)
     if sys.platform == "darwin":
         return _Metal(index)
+    if intel:
+        arc = _IntelWin(index) if (os.name == "nt" and sys.platform == "win32") else _Intel(index)
+        if arc.ok():
+            return arc
     nv = _Nvml(index)
     if not nv.ok() and sys.platform.startswith("linux"):
-        intel = _Intel(index)
-        if intel.ok():
-            return intel
+        arc = _Intel(index)
+        if arc.ok():
+            return arc
     if not nv.ok() and os.name == "nt" and sys.platform == "win32":
-        intel = _IntelWin(index)
-        if intel.ok():
-            return intel
+        arc = _IntelWin(index)
+        if arc.ok():
+            return arc
     return nv
 
 
-def monitor_reader(index=0, amd=False, hip_names=None):
+def monitor_reader(index=0, amd=False, hip_names=None, intel=False):
     """The Monitor's reader (Telemetry): gpu_reader's, except that with the AMD backend on Windows, where the amdgpu sysfs reader
     has nothing to read, the driver's ADL2 (#4884), and on a Mac the Apple Silicon temperature and power when STRATA_MACOS_SENSORS=1
     (AppleSensors: private calls, so only here, never in the server's VRAM checks or the drafter's sizing).  Every other caller keeps
     gpu_reader, so their decisions are unchanged.  `hip_names`: the cards the HIP runtime itself enumerates, in its own order,
     when the server could ask the engine package (server.hip_device_names), so the ADL2 reader's number lines up with the
-    engine's (#7900XTX + RX 550)."""
-    g = gpu_reader(index, amd)
+    engine's (#7900XTX + RX 550).  `intel`: the SYCL backend's card (gpu_reader)."""
+    g = gpu_reader(index, amd, intel)
     if sys.platform == "darwin" and not amd and hasattr(g, "attach_sensors"):
         sensors = apple_sensors()                    # None unless STRATA_MACOS_SENSORS=1
         if sensors is not None:
@@ -1942,10 +1954,11 @@ def windows_amd_cards(adapters=None, hip_names=None, exe=None) -> list:
     return _align_amd_cards_to_hip(cards, hip_names)
 
 
-def free_vram_mib(index=0, amd=False):
+def free_vram_mib(index=0, amd=False, intel=False):
     """Free VRAM of a card in MiB, or None when it cannot be read.  An integrated Intel GPU (#6448) has no VRAM of its own: its
-    free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold."""
-    g = gpu_reader(index, amd)
+    free memory is what the system can still give it (_Intel.shared_free), not the size less what the engine's own clients hold.
+    `amd` / `intel`: the card the engine of that backend runs on (gpu_reader)."""
+    g = gpu_reader(index, amd, intel)
     if not g.ok():
         return None
     if isinstance(g, _Intel) and g.integrated:
@@ -2096,7 +2109,7 @@ class Telemetry:
     ACTIVE_INTERVAL_S = 1.0
     IDLE_AFTER_S = 15.0
     IDLE_INTERVAL_S = 10.0
-    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, hip_names=None):
+    def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, hip_names=None, intel=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -2104,13 +2117,14 @@ class Telemetry:
         card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
         AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301).  `hip_names`: the card names the HIP runtime
         enumerates in its own order, so the Windows ADL2 reader lines its number up with the engine's
-        (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates only the XTX)."""
+        (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates only the XTX).  `intel`: the SYCL
+        backend runs on the Intel cards, so the Intel reader is asked first, even where an NVIDIA card answers NVML (#9823)."""
         self.extra = extra
         self.lock = threading.Lock()
         self.now: dict = {}
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
-        readers = [(i, monitor_reader(i, amd, hip_names)) for i in idx]
+        readers = [(i, monitor_reader(i, amd, hip_names, intel)) for i in idx]
         self.gpus = [(i, g) for i, g in readers if g.ok()] or readers[:1]
         self.gpu = self.gpus[0][1]
         try:

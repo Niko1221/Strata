@@ -7264,7 +7264,7 @@ class MacTelemetry(unittest.TestCase):
         from serve import telemetry
         t = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
         try:
-            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False: self._reader()):
+            with mock.patch.object(telemetry, "gpu_reader", lambda index=0, amd=False, intel=False: self._reader()):
                 t2 = telemetry.Telemetry(extra=lambda: {"tok_s": 1.0})
                 try:
                     self.assertEqual(t2.static["gpu_name"], "Apple M1 Max")

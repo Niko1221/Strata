@@ -3917,12 +3917,12 @@ class StrataEngine:
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
 
 
-def card_free_mib(index: int | None, amd: bool = False) -> int | None:
-    """Free memory of one card in MiB, from the backend's reader (NVML, the amdgpu files; an integrated Intel GPU: what the system can still give
-    it, #6448) through telemetry.free_vram_mib; None when it cannot be read (nothing is refused for that)."""
+def card_free_mib(index: int | None, amd: bool = False, intel: bool = False) -> int | None:
+    """Free memory of one card in MiB, from the backend's reader (NVML, the amdgpu files; an Intel card, an integrated Intel GPU:
+    what the system can still give it, #6448) through telemetry.free_vram_mib; None when it cannot be read (nothing is refused for that)."""
     try:
         from serve.telemetry import free_vram_mib
-        return free_vram_mib(int(index or 0), amd=amd)
+        return free_vram_mib(int(index or 0), amd=amd, intel=intel)
     except Exception:                                  # noqa: BLE001
         return None
 
@@ -4089,23 +4089,28 @@ class Vision:
     def no_room_note(self, room) -> str:
         """The sentence for the person when the card had no room for the reader and the processor reads instead: which card (as nvidia-smi numbers it), what
         the reader needed, what is free now that it is gone."""
-        amd, visible = self.visible_cards()
+        amd, intel, visible = self.visible_cards()
         card = reader_room.physical_card(room.device, visible)
         need = reader_room.whole_need_mib(room.need_mib, getattr(self, "max_tokens", None))       # the reader's whole need at its limit, not the one allocation that failed
-        return reader_room.on_processor(card, need, card_free_mib(card, amd) if card is not None else None)
+        return reader_room.on_processor(card, need, card_free_mib(card, amd, intel=intel) if card is not None else None)
 
     def not_started_note(self) -> str:
         """The sentence for the person when the GPU reader did not start for any other reason and the processor reads instead: the card it would have used
         (the first one it is shown), and where the reason is (the engine log, which is the reader's stderr)."""
-        _amd, visible = self.visible_cards()
+        _amd, _intel, visible = self.visible_cards()
         card = None if sys.platform == "darwin" else reader_room.physical_card(0, visible)       # a Mac has no numbered cards
         return reader_room.not_started_on_processor(card, getattr(self.spawn[1], "name", None))
 
     def visible_cards(self):
-        """(is it the AMD reader, the cards its environment shows it: CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES or None)."""
+        """(is it the AMD reader, is it the SYCL reader, the cards its environment shows it: HIP_VISIBLE_DEVICES /
+        ZE_AFFINITY_MASK / CUDA_VISIBLE_DEVICES or None). The SYCL flag keeps the free-VRAM read on the Intel card,
+        never the NVIDIA card NVML answers first (#9823)."""
         args, _log, env = self.spawn
-        amd = "hip" in Path(str(args[0])).name.lower()
-        return amd, (env if env is not None else os.environ).get("HIP_VISIBLE_DEVICES" if amd else "CUDA_VISIBLE_DEVICES")
+        name = Path(str(args[0])).name.lower()
+        amd = "hip" in name
+        intel = "sycl" in name
+        key = "HIP_VISIBLE_DEVICES" if amd else "ZE_AFFINITY_MASK" if intel else "CUDA_VISIBLE_DEVICES"
+        return amd, intel, (env if env is not None else os.environ).get(key)
 
     def use_cpu(self) -> bool:
         """The next start is the CPU reader's (the card has no room for the GPU one): False when there is no CPU reader to use."""
@@ -4686,10 +4691,10 @@ def drafting_vram_mib(cfg: dict, backend: str | None, archs) -> float | None:
             return None
         if backend == "sycl":                                # Intel Arc: an iGPU that shares the computer's memory counts as "not known" (Auto then starts plain, qwen4_fit.mtp_auto_off_build)
             from serve.telemetry import gpu_reader
-            g = gpu_reader((gl or [0])[0], amd=False)
+            g = gpu_reader((gl or [0])[0], amd=False, intel=True)   # the Arc, never the NVIDIA card that answers NVML first (#9823)
             if g.ok() and (g.read() or {}).get("unified"):
                 return None
-        got = gpu_vram_mib(gl or [0], hip=(backend == "hip"))
+        got = gpu_vram_mib(gl or [0], hip=(backend == "hip"), intel=(backend == "sycl"))
         return float(next(iter(got.values()))) if got else None
     except Exception:                                        # noqa: BLE001 - an unreadable card keeps the plain 0.35, never stops a start
         return None
@@ -5016,15 +5021,15 @@ def hip_gpu_archs(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, 
     return out or None
 
 
-def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None:
-    """Total VRAM of each card in MiB (NVML / amdgpu sysfs); None when any of them cannot be read."""
+def gpu_vram_mib(indices: list[int], hip: bool = False, intel: bool = False) -> dict[int, int] | None:
+    """Total VRAM of each card in MiB (NVML / amdgpu sysfs / the Intel sysfs and Level Zero files); None when any of them cannot be read."""
     try:
         from serve.telemetry import gpu_reader
     except ImportError:
         return None
     out = {}
     for i in indices:
-        g = gpu_reader(i, amd=hip)
+        g = gpu_reader(i, amd=hip, intel=intel)
         if not g.ok():
             return None
         total = g.read().get("mem_total")
@@ -5077,7 +5082,7 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     # the decision itself (5% rule #1760, faster card last #1352, VRAM guard #1576) is strata_control/gpu_roles.speed_stage_order, which `strata launch --plan`
     # calls too (gpu_roles.from_legacy), so the plan names the same Main card as this start
     out, why, seen = gpu_roles.speed_stage_order(
-        gl, sc, vrams if vrams is not None else (None if scores is not None else (lambda: gpu_vram_mib(gl, hip))))
+        gl, sc, vrams if vrams is not None else (None if scores is not None else (lambda: gpu_vram_mib(gl, hip, intel=(cfg.get("backend") == "sycl")))))
     if why == "kept-vram":
         print(f"[strata] layer split: keeping card order {','.join(map(str, gl))} - the faster card has "
               f"less VRAM than the one the split ends on ({seen[0]} vs {seen[1]} MiB, #1576)",
@@ -6308,7 +6313,8 @@ class Service:
         telemetry.free_vram_mib; None when it can't be read (then nothing is refused)."""
         try:
             from serve.telemetry import free_vram_mib
-            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0), amd=getattr(self, "backend", None) == "hip")
+            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0), amd=getattr(self, "backend", None) == "hip",
+                                 intel=getattr(self, "backend", None) == "sycl")
         except Exception:
             return None
 
@@ -6728,6 +6734,7 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             amd = getattr(self, "backend", None) == "hip"
+            intel = getattr(self, "backend", None) == "sycl"      # the Intel cards, never the NVIDIA card NVML answers first (#9823, the #2001 rule)
             # The cards the HIP runtime itself enumerates, asked of the engine package, so the Windows ADL2 reader's card
             # number lines up with the engine's (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates
             # only the XTX).  None before the engine starts, or off Windows: the reader keeps the registry's list.
@@ -6738,7 +6745,8 @@ class Service:
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=amd,
-                                       hip_names=hip_names)
+                                       hip_names=hip_names,
+                                       intel=intel)
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
                 # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)
