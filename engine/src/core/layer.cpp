@@ -37,6 +37,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_flash_attn.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/gfx906_wide.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
@@ -499,6 +500,13 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     const LayerView v(tables, layer);
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }
+#if defined(STRATA_HIP_GFX906)
+    if (n > 8 && gfx906_wide_router(x, (const uint16_t*) w_router->data, logits, nullptr, nullptr, (int) g.n_embd,
+                                    (int) g.n_expert, n, stream)) {
+        router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
+        return true;
+    }
+#endif
     if (std::getenv("STRATA_ROUTE_PROJ_PER_TOKEN"))
         for (int t = 0; t < n; ++t)
             bf16_gemv_fp32_mmvf(x + t * g.n_embd, (const uint16_t*) w_router->data, logits + t * g.n_expert, g.n_embd,

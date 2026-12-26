@@ -10,6 +10,7 @@
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
+#include "strata/kernels/gfx906_wide.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "../../backends/cuda/dense.hpp"
 #include <stdexcept>
@@ -11274,6 +11275,15 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs* a,int n_tok,
                           float* xn_scratch,void* stream,unsigned long long* stamp_buf,int stamp_i0) {
     (void)schedule;
+#if defined(STRATA_HIP_GFX906)
+    if (N == 2048 && HC == 4 && LR == 256 && a != nullptr && xn_scratch != nullptr) {
+        bool q8_w = false;
+        if (gfx906_wide_hc_read(a, n_tok, xn_scratch, stream, &q8_w)) {
+            if (stamp_buf) { gpu_stamp(stamp_buf, stamp_i0, stream); gpu_stamp(stamp_buf, stamp_i0 + 1, stream); }
+            return q8_w;
+        }
+    }
+#endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= kFusedGrWideT && a != nullptr && xn_scratch != nullptr &&
         (strata::core::r9700_q4_hc_wmma() || strata::core::r9700_q4_hc_fp16x2())) {

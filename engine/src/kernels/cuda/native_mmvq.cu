@@ -32,6 +32,7 @@
 #endif  // STRATA_RTX30_CUDA
 #include "strata/kernels/q8_tc_exact_v2_contract.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/kernels/gfx906_wide.hpp"
 #include <atomic>
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -6288,6 +6289,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         }
         return;
     }
+#if defined(STRATA_HIP_GFX906)
+    if (gfx906_wide_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        launch_check();
+        strata::dispatch::kernel(strata::dispatch::kDense, 31, ggml_type, n_in, n_out, ncols);
+        return;
+    }
+#endif
     // more columns than one launch takes: ceil(ncols / MAX_NCOLS) passes over the same weights.  Every column of a
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a

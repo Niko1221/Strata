@@ -318,6 +318,12 @@ public:
 
     /// The window sizes a lookup or chained window may use, as a bit mask (bit t = size t; bit 1 is always kept).
     void set_sizes(uint64_t mask, uint64_t mask_hi = 0);
+    /// How long a copy must have held before a lookup may open a wide window: a proposal whose match is shorter than `m16` tokens takes at
+    /// most 8 rows, one shorter than `mfull` at most 16, a longer one any allowed size.  After a miss the match starts again from the last
+    /// tokens, so the window falls back at once and widens as the next copy holds.  0, 0 (the default): no limit.
+    /// STRATA_LOOKUP_HOLD=m16,mfull wins over it (0 = no limit).
+    static void set_hold_default(int m16, int mfull);
+    static int hold_rows(int match);       // the widest lookup window for a match of that length
     void disable(int t);                   // drop one size (its window graph did not fit)
     bool allowed(int t) const {
         if (t < 1 || t > max_t_) return false;

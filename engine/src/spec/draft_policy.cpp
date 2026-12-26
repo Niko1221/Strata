@@ -2,6 +2,7 @@
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -613,10 +614,31 @@ double DraftPolicy::mtp_tokens(int t) const {
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
+namespace {
+int g_hold16 = 0, g_hold_full = 0;   // set_hold_default (the engine, at start)
+}
+void DraftPolicy::set_hold_default(int m16, int mfull) { g_hold16 = m16; g_hold_full = mfull; }
+int DraftPolicy::hold_rows(int match) {
+    struct Env { bool set = false; int a = 0, b = 0; };
+    static const Env env = [] {
+        Env e;
+        if (const char* v = std::getenv("STRATA_LOOKUP_HOLD"); v != nullptr && v[0] != '\0') {
+            e.set = true;
+            e.a = std::max(0, std::atoi(v));
+            const char* c = std::strchr(v, ',');
+            e.b = c != nullptr ? std::max(0, std::atoi(c + 1)) : e.a;
+        }
+        return e;
+    }();
+    const int a = env.set ? env.a : g_hold16, b = env.set ? env.b : g_hold_full;
+    return match < a ? 8 : match < b ? 16 : kMaxT;
+}
+
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, int pad_cap) const {
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0) return p;
+    lookup_k = std::min(lookup_k, hold_rows(match) - 1);
     if (learning_ && !fixed_) {   // a learning stretch measures the sizes it has too few rounds of, when a proposal is long enough for one
         const int s = explore_size(lookup_k, pad_cap);
         if (s > 0) {

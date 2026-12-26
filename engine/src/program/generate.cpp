@@ -6104,6 +6104,14 @@ int main(int argc, char** argv) {
         ld.metal_build = !strata::core::kqp_metal_enabled();
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
+#if defined(STRATA_HIP_GFX906)
+        // gfx906 wide build (STRATA_WINDOW_MAX_T=16..64): windows up to the build's rows on the wide tile kernels
+        ld.narrow_window = true;
+        if (strata::core::default_lookup_max_t(ld) > 0) {
+            o.lookup_max_t = (int) strata::kernels::kVerifyMaxT;
+            if (o.lookup_sizes.empty()) o.lookup_sizes = "8,16,32,64";
+        }
+#endif
     }
     // #6747: STRATA_GDN_SPLIT=1 (the sm_70 table's) holds kVerifyMaxT rows and has no batched commit, so it cannot run a lookup window past
     // kVerifyMaxT: the 12-token default of the 8-row build ended the engine on the first request.  Drop the table's switch, or (a user's own
@@ -6154,6 +6162,11 @@ int main(int argc, char** argv) {
                      o.lookup_max_t, (int) strata::kernels::kVerifyMaxT);
         o.lookup_max_t = (int) strata::kernels::kVerifyMaxT;
     }
+#endif
+#if defined(STRATA_HIP_GFX906)
+    // a window past 8 rows only once the copy has held (DraftPolicy::hold_rows): 12 matched tokens for 16 rows, 32 for the full width
+    if (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT)
+        strata::spec::DraftPolicy::set_hold_default(12, 32);
 #endif
     if (o.lookup_max_t > 0 && o.suffix_draft > 0 && o.spec >= 2) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
@@ -29723,6 +29736,12 @@ int main(int argc, char** argv) {
                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
                     // one whose graph finds no VRAM is dropped as in decode
                     if (!batch_direct_slot && o.lookup_max_t > 0) {
+#if defined(STRATA_HIP_GFX906)
+                        // the wide windows' tile kernels sum in another order (gfx906_wide.cu): the prompt keeps the narrow kernels' bits, so a
+                        // reply that never copies is the narrow window's.  STRATA_GFX906_WIDE_PROMPT=1: short prompts and prompt tails in wide windows
+                        static const bool wide_prompt = [] { const char* v = std::getenv("STRATA_GFX906_WIDE_PROMPT"); return v != nullptr && v[0] == '1'; }();
+                        if (!wide_prompt && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT) T = std::min(T, (int) strata::kernels::kVerifyNarrowT);
+#endif
                         T = graph_fits(policy.fit(T), q);
                         if (T < 0) { e = err; return false; }
                     }

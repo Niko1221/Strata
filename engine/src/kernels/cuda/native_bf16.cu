@@ -1,6 +1,7 @@
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/wide_lfuse_16.hpp"
+#include "strata/kernels/gfx906_wide.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/nv8211.hpp"
@@ -2223,6 +2224,9 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     if (n_tok < 1 || n_tok > STRATA_VERIFY_MAX_T || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 ||
         x == nullptr || w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 rows (16 in a wide build), even n_in/ldx, aligned pointers");
+#if defined(STRATA_HIP_GFX906)
+    if (n_tok > 8 && gfx906_wide_bf16(x, ldx, w, y, ldy, n_in, n_out, n_tok, stream)) return;
+#endif
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (strata::core::r9700_q4_bf16_wmma() &&
         n_tok >= strata::core::r9700_q4_dense_wmma_min_t() && n_tok <= 64 &&
