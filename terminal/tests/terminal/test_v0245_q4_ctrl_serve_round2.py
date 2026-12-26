@@ -173,11 +173,15 @@ class TestA21A22A23(unittest.TestCase):
 
 class TestS3S4Z1G1(unittest.TestCase):
     def test_s4_drop_kv_resident_multichat_24gb(self):
+        # A7.5 (#11370): 24 GB+ single-chat no longer forces --kv-resident 32768; 16 GB still streams KV.
+        args_16 = q4.gguf_engine_args("/m/s1.gguf", "/m/s2.gguf", pack="/p", profile="/p/p.bin",
+                                      ctx=131072, vram_gb=16.0, ram_gb=64.0, backend="cuda", parallel=1)
         args_1 = q4.gguf_engine_args("/m/s1.gguf", "/m/s2.gguf", pack="/p", profile="/p/p.bin",
                                      ctx=131072, vram_gb=24.0, ram_gb=64.0, backend="cuda", parallel=1)
         args_2 = q4.gguf_engine_args("/m/s1.gguf", "/m/s2.gguf", pack="/p", profile="/p/p.bin",
                                      ctx=131072, vram_gb=24.0, ram_gb=64.0, backend="cuda", parallel=2)
-        self.assertIn("--kv-resident", args_1)
+        self.assertIn("--kv-resident", args_16)
+        self.assertNotIn("--kv-resident", args_1)
         self.assertNotIn("--kv-resident", args_2)
         # qwen4_kind drops --kv-resident and sets STRATA_KV_AUTO_RESIDENT=0 on >=2 chats & >=24 GB
         cfg = {"backend": "cuda", "exe": "component:strata-q4-lite", "arch": q4.ARCH, "parallel": 2,
