@@ -64,17 +64,24 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("conditional", b"window conditional body capture failed"),
                 ("vision", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
                 ("vision", b"arch=hy4flash-vision format=gguf"),
+                ("vision", b"arch=hy4flash_vision format=gguf"),
                 ("vision", b"images=1 version="),
                 ("kv_q8", b"HY4_FLASH_KV_Q8 enabled"),
+                ("kv_q8", b"HY4_KV_Q8"),
+                ("kv_q8", b"kv=fp16,q8_0"),
                 # the engine's own text, present only in a build with the Hy4-Flash GGUF engine (CUDA: -DSTRATA_BUILD_HY4_FLASH=ON,
                 # Metal: -DSTRATA_BUILD_HY4_FLASH_METAL=ON, HIP: hy4_main.hip.cpp, SYCL: sy_main.cpp); a build without it has none
                 ("gguf", b"HY4_FLASH_EXPERT_HOST mode="),
                 ("gguf", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
                 ("gguf", b"arch=hy4flash format=gguf"),
                 ("gguf", b"formats=gguf"),
+                ("gguf", b"strata-hy4-sycl"),
+                ("sycl", b"backend=sycl"),
+                ("sycl", b"strata-hy4-sycl"),
                 ("metal", b"STRATA_METAL_ARENA_GB"),
                 ("dfly5", b"dfly: --draft-max exceeds the GGUF block size minus the anchor"),
                 ("dfly21", b"dfly2.1"),
+                ("dfly21", b"dfly21"),
                 ("dfly", b"--draft dfly requires F16 or Q8_0 KV"),
             ) if data.find(marker) >= 0}
     except (OSError, ValueError):
@@ -341,15 +348,50 @@ def vision_shard(s) -> Path:
 
 
 def dfly_companion_file(s) -> Path | None:
-    """Auto-discover companion `Hy4.1-flash-DFly2.1-Q8_0.gguf` beside the model shard when present on disk."""
+    """Auto-discover companion DFly drafter (`Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`, `dfly-BF16.gguf`)
+    beside the model shard when present on disk."""
     from strata_control import hy4_gguf
     if not s.model_path:
         return None
     try:
-        folder = Path(model_file(s.model_path)).parent
+        model = Path(model_file(s.model_path))
     except (ValueError, TypeError, OSError):
         return None
-    return hy4_gguf.find_local_companion(folder, hy4_gguf.DFLY_FILE)
+    return hy4_gguf.find_local_dfly(model.parent, exclude=model)
+
+
+def engram_companion_file(s) -> Path | None:
+    """Resolve an explicit `--engram <path>` OR auto-discover a sibling Engram GGUF (such as `ngram.gguf` in BF16)
+    beside a single-file Hy4.1-Flash GGUF trunk (e.g. GSQ-RCO `2.25.gguf` / `2.75.gguf` / `3.0.gguf` / `3.5.gguf`).
+
+    - Accepts valid `BF16`, `IQ4_NL`, `Q8_0`, `F16`, and Hy4.1 `F8_E4M3` Engram GGUFs without requiring them to
+      match AngelSlim's FP8 Shard-2 SHA-256.
+    - Strictly rejects legacy Hy4.0 FP8 Shard-2 SHAs (`ecd6a0ecd7f258...` / `e0d56c25696e2f...`).
+    - Numbered 2-shard AngelSlim/Xylolabs pairs (`*-00001-of-00002.gguf` + `*-00002-of-00002.gguf`) return None
+      unless an explicit `--engram` was configured (the engines already open sibling shard 2 automatically).
+    """
+    from strata_control import hy4_gguf
+    from strata_control.models import SHARD
+
+    explicit = getattr(s, "engram_path", None) or (getattr(s, "extra", None) or {}).get("--engram")
+    if explicit:
+        path = Path(str(explicit)).expanduser().absolute()
+        if not path.is_file():
+            raise ValueError(f"Missing hy4-flash Engram GGUF: {path}")
+        hy4_gguf.verify_engram_gguf(path)
+        return path
+    if not getattr(s, "model_path", None):
+        return None
+    try:
+        model = Path(model_file(s.model_path))
+    except (ValueError, TypeError, OSError):
+        return None
+    m = SHARD.fullmatch(model.name)
+    if m and int(m.group(3)) >= 2:
+        sib2 = model.with_name(f"{m.group(1)}-00002-of-{int(m.group(3)):05d}.gguf")
+        if sib2.is_file():
+            return None
+    return hy4_gguf.find_local_engram(model.parent, model_path=model, verify=True, raise_on_hy40=True)
 
 
 def resolve_vision_mode(s, card: dict | None) -> str:
@@ -382,7 +424,11 @@ def defaults(s, computer, src: Path | None = None):
         if "vision" not in caps:
             raise ValueError("hy4-flash pictures require an engine built with mmproj GGUF vision support.")
         vision_shard(s)
-    # Auto-attach companion Hy4.1-flash-DFly2.1-Q8_0.gguf when present on disk and drafting is default/auto/dfly2.1
+    # Auto-discover / validate separate Engram GGUF (e.g. GSQ-RCO `ngram.gguf` in BF16 beside a single-file trunk)
+    found_engram = engram_companion_file(s)
+    if found_engram is not None:
+        s.engram_path = str(found_engram)
+    # Auto-attach companion DFly drafter (`Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`, `dfly-BF16.gguf`) when present
     if not s.dfly_model and s.mtp != "on" and s.drafting in (None, "auto", "dfly2.1"):
         found_dfly = dfly_companion_file(s)
         if found_dfly is not None:
@@ -390,6 +436,7 @@ def defaults(s, computer, src: Path | None = None):
             draft_caps = runtime_capabilities(str(exe)) if exe else set()
             if not exe or "dfly" in draft_caps or "dfly21" in draft_caps:
                 s.dfly_model = str(found_dfly)
+    dfly_is_v21 = False
     if s.dfly_model:
         if s.mtp == "on" or s.drafting not in (None, "auto", "dfly", "dfly2.1"):
             raise ValueError("--dfly-model selects the external drafter; remove the conflicting drafting choice")
@@ -397,21 +444,20 @@ def defaults(s, computer, src: Path | None = None):
         draft_caps = runtime_capabilities(str(exe)) if exe else set()
         if exe and "dfly" not in draft_caps and "dfly21" not in draft_caps:
             raise ValueError("--dfly-model requires an engine built with hy4-flash DFly and Q8_0 KV support")
-        from tools.gguf_reader import GGUFFile
+        from strata_control import hy4_gguf
         path = Path(s.dfly_model).expanduser().resolve()
         if not path.is_file():
             raise ValueError(f"Missing hy4-flash Dfly GGUF: {path}")
-        draft = GGUFFile(path)
-        arch_d = draft.metadata.get("general.architecture")
-        if (arch_d not in ("hy_v4_next_dfly", "hy_v4_flash_dfly21")
-                or not draft.tensors or any(t.type_id not in (0, 8, 30) for t in draft.tensors)):
+        dfly_info = hy4_gguf.inspect_dfly_gguf(path)
+        if dfly_info is None:
             raise ValueError("--dfly-model needs a hy_v4_next_dfly / DFly2.1 GGUF (Q8_0 or BF16 matrices)")
         s.dfly_model = str(path)
-        is_dfly21 = (arch_d == "hy_v4_flash_dfly21" or int(draft.metadata.get("hy_v4_next_dfly.block_size", 6)) >= 8
-                     or "dfly2.1" in path.name.lower() or "dfly21" in path.name.lower())
-        max_k = 7 if (is_dfly21 or "dfly21" in draft_caps) else 5
+        is_dfly21 = bool(dfly_info["is_dfly21"])
+        dfly_is_v21 = is_dfly21
+        cap_max_k = 7 if (is_dfly21 or "dfly21" in draft_caps) else 5
+        max_k = min(int(dfly_info["max_drafts"]), cap_max_k) if dfly_info.get("block_size") is not None else cap_max_k
         if s.draft_tokens is None:
-            s.draft_tokens = 5 if is_dfly21 else 3
+            s.draft_tokens = min(5, max_k) if is_dfly21 else min(3, max_k)
         if not 1 <= s.draft_tokens <= max_k:
             raise ValueError(f"hy4-flash Dfly --draft-tokens must be 1..{max_k}")
         if not is_dfly21 and s.draft_tokens > 3 and "dfly5" not in draft_caps and "dfly21" not in draft_caps:
@@ -440,7 +486,7 @@ def defaults(s, computer, src: Path | None = None):
         raise ValueError("Remove STRATA_HY4_FLASH_EXPERT_HOST_GIB and select the hy4-flash storage mode with --resident-experts.")
     advanced = {"--temp", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last", "--seed", "--greedy",
                 "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode", "--draft-window",
-                "--kv-resident"}
+                "--kv-resident", "--engram"}
     for flag in s.extra:
         if flag.startswith("--") and flag not in advanced:
             raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
@@ -506,7 +552,7 @@ def defaults(s, computer, src: Path | None = None):
         s.kv_resident = kv_res
     s.vision, s.mtp, s.drafting, s.split_engine = (vmode if (pictures and s.vision in ("cpu", "gpu")) else ("on" if pictures else "off")), "on" if mtp else "off", "mtp" if mtp else "off", "off"
     if s.dfly_model:
-        s.drafting = "dfly2.1" if ("dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()) else "dfly"
+        s.drafting = "dfly2.1" if dfly_is_v21 else "dfly"
     ada_draft = mtp and is_48g_4090(card) and supported
     if mtp and s.draft_tokens is None:
         cpu_window = (int(s.extra.get("STRATA_HY4_FLASH_CPU_MISS_MAX", environment()["STRATA_HY4_FLASH_CPU_MISS_MAX"]) or 0) > 0
@@ -537,7 +583,11 @@ def defaults(s, computer, src: Path | None = None):
 
 
 def _metal_defaults(s, src: Path | None) -> None:
-    """The Apple-silicon choices: 30x512 SWA ring KV lifts the old 33,792 cap to 128K-256K+; supports DFly2.1 & Vision."""
+    """The Apple-silicon choices: 30x512 SWA ring KV lifts the old 33,792 cap to 128K-256K+; supports DFly2.1, Vision, and --engram."""
+    if not getattr(s, "engram_path", None):
+        found_engram = engram_companion_file(s)
+        if found_engram is not None:
+            s.engram_path = str(found_engram)
     pictures = s.vision in ("on", "gpu", "cpu")
     if pictures:
         exe = find_engine(s, src or Path(__file__).resolve().parents[1])
@@ -560,8 +610,13 @@ def _metal_defaults(s, src: Path | None) -> None:
     s.parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     s.vision = (s.vision if s.vision in ("cpu", "gpu") else "on") if pictures else "off"
     if s.dfly_model:
+        from strata_control import hy4_gguf
+        info_d = hy4_gguf.inspect_dfly_gguf(s.dfly_model)
+        is_v21_m = bool(info_d["is_dfly21"]) if info_d is not None else (
+            "dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()
+        )
         s.mtp = "off"
-        s.drafting = "dfly2.1" if ("dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()) else "dfly"
+        s.drafting = "dfly2.1" if is_v21_m else "dfly"
     else:
         s.mtp, s.drafting = ("on", "mtp") if mtp else ("off", "off")
     s.split_engine = "off"
@@ -571,7 +626,7 @@ def _metal_defaults(s, src: Path | None) -> None:
 
 def _source_builds(src: Path) -> list[Path]:
     """The engine programs a source checkout may hold (the names carry .exe on Windows, and a Visual Studio build sits in Release/)."""
-    names = ("strata-hy4.exe", "strata-hy4", "strata.exe", "strata") if os.name == "nt" else ("strata-hy4", "strata")
+    names = ("strata-hy4.exe", "strata-hy4", "strata-hy4-sycl.exe", "strata-hy4-sycl", "strata.exe", "strata") if os.name == "nt" else ("strata-hy4", "strata-hy4-sycl", "strata")
     folders = (src.parent / "engine/build", src.parent / "build", src / "build", src / "build/Release",
                src.parent / "engine/build/Release", src / "build-4090", src / "build-local-h20")
     return [folder / name for folder in folders for name in names]
@@ -630,13 +685,23 @@ def engine_path(s, src: Path) -> Path:
 
 def model_file(path: str) -> Path:
     # Preserve shard filenames in symlinked snapshots for sibling discovery.
+    from strata_control import hy4_gguf
     p = Path(path).expanduser().absolute()
     if p.is_dir():
         candidates = sorted(p.glob("*.gguf"))
-        candidates = [f for f in candidates if not f.name.startswith("mmproj")]
+        candidates = [
+            f for f in candidates
+            if not f.name.lower().startswith("mmproj")
+            and not hy4_gguf.is_engram_gguf_name(f.name)
+            and not hy4_gguf.is_dfly_gguf_name(f.name)
+        ]
         from strata_control.models import SHARD
         candidates = [f for f in candidates if not SHARD.fullmatch(f.name) or
                       int(SHARD.fullmatch(f.name).group(2)) == 1]
+        if len(candidates) > 1:
+            non_engram = [f for f in candidates if hy4_gguf.inspect_engram_gguf(f) is None]
+            if len(non_engram) == 1:
+                candidates = non_engram
         if len(candidates) != 1:
             raise ValueError("For hy4-flash, pass --model-path to one GGUF file when the folder contains several models.")
         p = candidates[0]
@@ -660,14 +725,23 @@ _BUILD_FROM_NAME_RE = re.compile(r"hy4\.?1-flash-([A-Za-z0-9_.-]+?)(?:-000\d\d-o
 
 
 def detect_build(s) -> str | None:
-    """Canonical Hy4.1-Flash GGUF build name (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`, ...) from `s.model` or shard filename, else None."""
+    """Canonical Hy4.1-Flash GGUF build name (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`, `GSQ-RCO-2.25`, ...) from `s.model` or filename, else None."""
     from strata_control import hy4_gguf
-    cand = hy4_gguf.canonical(getattr(s, "model", None))
+    cand = hy4_gguf.canonical(getattr(s, "model", None)) or hy4_gguf.canonical_gsq_rco(getattr(s, "model", None))
     if cand:
         return cand
     mp = getattr(s, "model_path", None)
     if mp:
-        m = _BUILD_FROM_NAME_RE.search(Path(str(mp)).name)
+        p = Path(str(mp))
+        if p.is_dir():
+            try:
+                p = model_file(str(p))
+            except (ValueError, OSError):
+                pass
+        gsq = hy4_gguf.gsq_rco_build_of_path(p)
+        if gsq:
+            return gsq
+        m = _BUILD_FROM_NAME_RE.search(p.name)
         if m:
             cand = hy4_gguf.canonical(m.group(1))
             if cand:
@@ -758,6 +832,10 @@ VRAM_MARGIN_GIB = 0.25
 MIN_EXPERT_VRAM_GIB = 2.0
 # Routed expert bank sizes (GiB) for B1 cost-based MTP vs no-draft decision.
 EXPERT_BANK_GIB: dict[str, float] = {
+    "GSQ-RCO-2.25": 34.86,
+    "GSQ-RCO-2.75": 43.58,
+    "GSQ-RCO-3.0": 47.88,
+    "GSQ-RCO-3.5": 56.55,
     "IQ2_CH": 53.0,
     "IQ2_AH": 61.5,
     "IQ2_M": 44.9,
@@ -919,6 +997,10 @@ def preferred_prefill_chunk(available_gib: float) -> int:
 # - Q4_K_M stores the dense trunk quantized (7.45 GiB).
 # - Unknown/generic model paths keep the legacy 9.65 GiB conservative baseline.
 DENSE_TRUNK_GIB: dict[str, float] = {
+    "GSQ-RCO-2.25": 6.50,
+    "GSQ-RCO-2.75": 6.80,
+    "GSQ-RCO-3.0": 7.00,
+    "GSQ-RCO-3.5": 7.40,
     "IQ2_CH": 10.01,
     "IQ2_AH": 10.01,
     "IQ2_M": 7.50,
@@ -1019,8 +1101,9 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     so the engine's own default stands unless a person names one.
     """
     chunk = int(s.extra.get("HY4_FLASH_PREFILL_CHUNK", METAL_PREFILL_CHUNK))
-    args = ["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
-            "--prefill-chunk", str(chunk), "--serve"]
+    engram = engram_companion_file(s)
+    args = ["--native", str(model), *(["--engram", str(engram)] if engram else []), "--pack", str(pack),
+            "--context", str(s.context or DEFAULT_CONTEXT), "--prefill-chunk", str(chunk), "--serve"]
     # terminal/serve/server.py selects Hy4FlashPictures on `--vision-shard` being in these args, so this is also what
     # turns pictures on for the server side.
     if s.vision in ("on", "gpu", "cpu"):
@@ -1029,8 +1112,8 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
         if vmode in ("cpu", "gpu"):
             args += ["--vision-mode", vmode]
     if s.dfly_model:
-        draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
-        args += ["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5)]
+        draft_kind = "dfly21" if s.drafting == "dfly2.1" else "dfly"
+        args += ["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-tokens", str(s.draft_tokens or 5)]
     elif mtp:
         args.append("--mtp")
         if s.draft_tokens is not None:
@@ -1048,6 +1131,7 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     return {"exe": str(engine_path(s, src)), "cwd": str(src), "arch": "hy4-flash", "backend": "metal",
             "model_name": mname, "tokenizer": str(pack / "tokenizer"),
             **({"hy4_gguf_build": build} if build else {}),
+            **({"hy4_engram": str(engram)} if engram else {}),
             "header_fingerprint": header_fingerprint(model),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args, "env": env, "kv": s.kv or "fp16",
@@ -1256,20 +1340,32 @@ def config(s, src: Path) -> dict:
     draft_bytes = mtp_weight_bytes(model, host_experts=mtp_host_experts(s)) if mtp else 0
     env = serving_environment(mtp or bool(s.dfly_model))
     exe = str(engine_path(s, src))
+    engram = engram_companion_file(s)
     pictures_on = s.vision in ("on", "gpu", "cpu")
     vision_args = ["--vision-shard", str(vision_shard(s))] if pictures_on else []
     vmode = s.extra.get("--vision-mode") or (s.vision if s.vision in ("cpu", "gpu") else None)
     if pictures_on and vmode in ("cpu", "gpu"):
         vision_args += ["--vision-mode", vmode]
-    draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
+    caps = runtime_capabilities(exe)
     backend = "cuda"
-    try:
-        from strata_control import engine_component as ec
-        det = ec.detect_backend()[0]
-        if det in ("cuda", "hip", "metal", "sycl"):
-            backend = det
-    except Exception:  # noqa: BLE001
-        pass
+    if "sycl" in caps or "sycl" in Path(exe).name.lower():
+        backend = "sycl"
+    else:
+        try:
+            from strata_control import engine_component as ec
+            det = ec.detect_backend()[0]
+            if det in ("cuda", "hip", "metal", "sycl"):
+                backend = det
+        except Exception:  # noqa: BLE001
+            pass
+    if backend == "sycl":
+        draft_kind = "dfly21"
+    elif backend == "hip":
+        draft_kind = "dfly2.1"
+    else:
+        # CUDA `strata-hy4` / `strata` (`engine/src/hy4flash_gguf/engine.cpp`) strictly accepts `--draft dfly`
+        # (or `suffix` / `dfly+suffix`) for both DFly2.0 and DFly2.1 schema v2 GGUF drafters.
+        draft_kind = "dfly"
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     kv_res = getattr(s, "kv_resident", None)
     if kv_res is None and isinstance(getattr(s, "extra", None), dict) and "--kv-resident" in s.extra:
@@ -1281,7 +1377,9 @@ def config(s, src: Path) -> dict:
         if kv_res is not None:
             print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
         kv_res = None
-    args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
+    args = (["--native", str(model)] +
+            (["--engram", str(engram)] if engram is not None else []) +
+            ["--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
             (["--kv-resident", str(int(kv_res))] if kv_res is not None else []) +
             (["--hy4-peer-device", "1"] if backend == "cuda" and s.gpus and len(s.gpus) == 2 else []) +
@@ -1298,6 +1396,7 @@ def config(s, src: Path) -> dict:
     return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": backend,
             "model_name": mname, "tokenizer": str(pack / "tokenizer"),
             **({"hy4_gguf_build": build} if build else {}),
+            **({"hy4_engram": str(engram)} if engram is not None else {}),
             **({"kv_resident": int(kv_res)} if kv_res is not None else {}),
             "header_fingerprint": header_fingerprint(model),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
@@ -1307,4 +1406,4 @@ def config(s, src: Path) -> dict:
             "kv": s.kv or "fp16",
             **({"vision_mode": vmode} if pictures_on and vmode in ("cpu", "gpu") else {}),
             "gpu": s.gpus or [0], "parallel": parallel, "mtp": mtp, "mtp_resident_bytes": draft_bytes,
-            "drafting": draft_kind if s.dfly_model else "mtp" if mtp else "off", "split_engine": "off"}
+            "drafting": (s.drafting if s.drafting in ("dfly", "dfly2.1") else draft_kind) if s.dfly_model else ("mtp" if mtp else "off"), "split_engine": "off"}

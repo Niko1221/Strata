@@ -5206,6 +5206,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if mine:
         args = user_args.merge(args, mine)
     if cfg.get("arch") == "hy4-flash":
+        engram = hy4_kind.resolve_engram_arg(cfg, args)
+        if engram:
+            args += ["--engram", engram]
         parallel = cfg.get("parallel")
         if isinstance(parallel, int) and not isinstance(parallel, bool) and parallel > 1 and "--parallel" not in args:
             args += ["--parallel", str(parallel)]
@@ -12616,7 +12619,7 @@ def _autocorrect_shape_config(cfg: dict) -> None:
             cfg["arch"] = dsv41_kind.ARCH
         if generic_exe:
             cfg["exe"] = dsv41_kind.REFERENCE
-    elif hy4_kind.is_hy4_model_path(model_val) or "--engram" in args:
+    elif hy4_kind.is_hy4_model_path(model_val) or ("--engram" in args and cfg.get("arch") != "hy4-flash" and not base.endswith(".gguf")):
         if cfg.get("arch") != hy4_kind.ARCH:
             cfg["arch"] = hy4_kind.ARCH
         if generic_exe:
