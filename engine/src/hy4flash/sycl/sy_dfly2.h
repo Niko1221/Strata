@@ -246,8 +246,12 @@ inline void dfly_gather_base_scores(const float* logits, const int32_t* cand, fl
         }
     });
 }
-// DFly2.1 confidence head with logit_correction: conf = sigmoid(dot(Hf_j[3072], cw[0..3071]) + dot(lc[128], cw[3072..3199]) + cb[0])
-inline void dfly_lc_conf(const float* Hf_j, const float* lc_f, const float* cw, const float* cb, half* lc_h, float* conf, int rank) {
+// DFly2.1 confidence head with logit_correction:
+//   conf = sigmoid(dot(Hf_j[3072], cw[0..3071]) + dot(slot_scale[slot_idx] * lc[rank], cw[3072..3072+rank-1]) + cb[0])
+// Also converts unscaled lc_f -> lc_h for full-vocab fallback (rv == 0, where dfly_lc_add_full applies slot_scale).
+inline void dfly_lc_conf(const float* Hf_j, const float* lc_f, const float* slot_scale, int slot_idx,
+                         const float* cw, const float* cb, half* lc_h, float* conf,
+                         int rank, bool conf_with_lc) {
     Q().parallel_for(NR(1, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* sh = lmem<float, 32>(it);
         const int tid = (int)it.get_local_id(0);
@@ -256,7 +260,10 @@ inline void dfly_lc_conf(const float* Hf_j, const float* lc_f, const float* cw, 
         if (tid < rank) {
             const float lv = lc_f[tid];
             if (lc_h) lc_h[tid] = (half)lv;
-            dot += lv * cw[HID + tid];
+            if (conf_with_lc) {
+                const float sc = slot_scale ? slot_scale[slot_idx] : 1.0f;
+                dot += (lv * sc) * cw[HID + tid];
+            }
         }
         dot = wg_sum(it, dot, sh);
         if (tid == 0) *conf = 1.0f / (1.0f + sycl::exp(-(dot + cb[0])));
@@ -559,7 +566,12 @@ struct DFly2 {
     const hy4::Cfg& c;
     bool ok = false;
     bool is_v21 = false;
+    bool compact_v2 = false;
+    int dfly_ff = 9216;
     int lc_rank = 128;
+    int lc_len = HID;
+    int lc_slots = DFLY_KMAX;
+    bool conf_with_lc = true;
     int block_size = 8;
     int mask_id = DFLY_MASK_ID;
     int target_layers[5] = {25, 29, 33, 37, 41};
@@ -659,16 +671,19 @@ struct DFly2 {
     void alloc_common_ws() {
         r.dfly_capture_alloc();
         const size_t B = DFLY_BMAX;
+        const size_t ff_cap = (size_t)std::max(16384, dfly_ff);
+        const size_t mlp_cap = (size_t)std::max(9216, dfly_ff);
+        const size_t corr_cap = (size_t)std::max(HID, lc_len);
         H = al<float>(B * HID);
         Hf = al<float>(B * HID);
-        F1 = al<float>(B * 16384);
-        F2 = al<float>(B * 16384);
-        F3 = al<float>(B * 16384);
-        F4 = al<float>(B * 16384);
+        F1 = al<float>(B * ff_cap);
+        F2 = al<float>(B * ff_cap);
+        F3 = al<float>(B * ff_cap);
+        F4 = al<float>(B * ff_cap);
         Ec = al<float>(HID);
         Dn = al<float>(HID);
-        G = al<float>(HID);
-        U = al<float>(HID);
+        G = al<float>(corr_cap);
+        U = al<float>(corr_cap);
         d_conf = al<float>(16);
         hprev_f = al<float>(HID);
         Hf_h = al<half>(B * HID);
@@ -677,9 +692,9 @@ struct DFly2 {
         qa_h = al<half>(B * 32 * 576);
         ctx_h = al<half>(B * 32 * 512);
         o_h = al<half>(B * 8192);
-        mlp_h = al<half>(B * 9216);
+        mlp_h = al<half>(B * mlp_cap);
         hcin = al<half>(2 * HID);
-        act = al<half>(HID);
+        act = al<half>(corr_cap);
         hc_h = al<half>(HID);
         hprev_h = al<half>(HID);
         d_bids = al<int32_t>(16);
@@ -701,29 +716,26 @@ struct DFly2 {
     }
 
     // Initialize Hy4.1 DFly2.1 drafter from standalone GGUF v3 (schema_version=2, 96 tensors, Q8_0 or BF16).
+    // Supports BOTH AngelSlim (`dfly_logit_correction_*`) and compact GSQ-RCO (`dfly_correction_*` + `dfly_correction_scale.weight`).
     bool init_gguf(const std::string& dfly_path, std::string& err) {
         try {
             strata::GgufFile gf(dfly_path);
-            const auto* arch = gf.get("general.architecture");
-            if (!arch || arch->s != "hy_v4_next_dfly") {
-                err = "DFly2.1 GGUF general.architecture must be 'hy_v4_next_dfly'";
-                return false;
-            }
-            const auto* sv = gf.get("hy_v4_next_dfly.schema_version");
-            if (!sv || sv->u != 2) {
-                err = "DFly2.1 GGUF requires hy_v4_next_dfly.schema_version == 2";
-                return false;
-            }
-            if (const auto* bs = gf.get("hy_v4_next_dfly.block_size")) block_size = (int)bs->u;
-            if (const auto* lr = gf.get("hy_v4_next_dfly.logit_correction_rank")) lc_rank = (int)lr->u;
-            if (const auto* mk = gf.get("tokenizer.ggml.mask_token_id")) mask_id = (int)mk->u;
-            if (const auto* tl = gf.get("hy_v4_next_dfly.target_kv_layers"); tl && tl->items.size() == 5) {
-                for (int i = 0; i < 5; ++i) target_layers[i] = (int)tl->items[i].u;
-            }
+            Dfly21GgufMeta meta;
+            if (!parse_dfly21_gguf_meta(gf, meta, err)) return false;
+            compact_v2 = meta.compact_v2;
+            block_size = meta.block_size;
+            dfly_ff = meta.dfly_ff;
+            lc_rank = meta.lc_rank;
+            lc_len = meta.lc_len;
+            lc_slots = meta.lc_slots;
+            conf_with_lc = meta.conf_with_lc;
+            mask_id = meta.mask_id;
+            for (int i = 0; i < 5; ++i) target_layers[i] = meta.target_layers[i];
 
             const bool use_xe2 = xe2::esimd_enabled();
             struct DItem {
                 const strata::TensorInfo* gt = nullptr;
+                std::string cname;
                 int fmt = 0, rows = 0, cols = 0;
                 uint64_t raw_bytes = 0, dev_bytes = 0;
                 bool pack_xe2 = false;
@@ -733,29 +745,31 @@ struct DFly2 {
             for (const auto& t : gf.tensors()) {
                 DItem it;
                 it.gt = &t;
+                it.cname = canonical_dfly21_tensor_name(t.name);
                 it.fmt = gguf_type_to_fmt((int)t.type);
                 it.raw_bytes = gguf_tensor_byte_size(t);
                 if (t.shape.size() == 2) { it.cols = (int)t.shape[0]; it.rows = (int)t.shape[1]; }
                 else if (t.shape.size() == 1) { it.rows = (int)t.shape[0]; it.cols = 1; }
                 else if (t.shape.size() == 3) { it.cols = (int)t.shape[0]; it.rows = (int)(t.shape[1] * t.shape[2]); }
-                const bool is_kvb = (t.name.find("attn_k_b") != std::string::npos || t.name.find("attn_v_b") != std::string::npos);
-                const bool is_lc_out = (t.name == "dfly_logit_correction_out.weight");
-                // Keep attn_k_b, attn_v_b, and dfly_logit_correction_out.weight raw for direct MLA/candidate gather!
-                it.pack_xe2 = !is_kvb && !is_lc_out && t.shape.size() == 2 && use_xe2 && xe2::pack_supported(it.fmt, it.cols);
+                const bool is_kvb = (it.cname.find("attn_k_b") != std::string::npos || it.cname.find("attn_v_b") != std::string::npos);
+                const bool is_lc_out = (it.cname == "dfly_logit_correction_out.weight");
+                // Keep attn_k_b, attn_v_b, and dfly_logit_correction_out.weight (or compact dfly_correction_out.weight) raw for direct MLA/candidate gather!
+                it.pack_xe2 = !is_kvb && !is_lc_out && t.shape.size() == 2 && it.rows > 1 && it.cols > 1 &&
+                              use_xe2 && xe2::pack_supported(it.fmt, it.cols);
                 const uint64_t db = it.pack_xe2 ? xe2::packed_bytes(it.fmt, it.rows, it.cols) : it.raw_bytes;
                 it.dev_bytes = (db + 255ull) & ~255ull;
                 total_dev += it.dev_bytes;
                 max_pack = std::max(max_pack, it.dev_bytes);
 
                 hy4::TInfo ti_e;
-                ti_e.name = t.name;
+                ti_e.name = it.cname;
                 ti_e.fmt = it.fmt;
                 ti_e.bytes = it.raw_bytes;
                 if (t.shape.size() == 2) ti_e.shape = {it.rows, it.cols};
                 else if (t.shape.size() == 1) ti_e.shape = {it.rows};
                 else for (auto d : t.shape) ti_e.shape.push_back((int64_t)d);
-                v21_ti[t.name] = ti_e;
-                items.push_back(it);
+                v21_ti[it.cname] = ti_e;
+                items.push_back(std::move(it));
             }
             uint8_t* slab = dalloc<uint8_t>(total_dev);
             v21_slabs.push_back(slab);
@@ -772,11 +786,11 @@ struct DFly2 {
                     const size_t pb = xe2::packed_bytes(it.fmt, it.rows, it.cols);
                     xe2::pack_weights_host(it.fmt, src, pbuf, it.rows, it.cols);
                     Q().memcpy(slab + pos, pbuf, pb).wait();
-                    v21_xe2.insert(it.gt->name);
+                    v21_xe2.insert(it.cname);
                 } else {
                     Q().memcpy(slab + pos, src, it.raw_bytes).wait();
                 }
-                v21_ptr[it.gt->name] = slab + pos;
+                v21_ptr[it.cname] = slab + pos;
                 pos += it.dev_bytes;
             }
             if (pbuf) sycl::free(pbuf, Q());
@@ -784,8 +798,9 @@ struct DFly2 {
             alloc_common_ws();
             wait();
             ok = true;
-            fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB VRAM, %zu tensors, %zu Xe2-packed, block_size=%d, lc_rank=%d, mask_id=%d)\n",
-                    dfly_path.c_str(), total_dev / 1048576.0, items.size(), v21_xe2.size(), block_size, lc_rank, mask_id);
+            fprintf(stderr, "[dfly2.1] loaded %s (%s, %.1f MiB VRAM, %zu tensors, %zu Xe2-packed, block_size=%d, lc_rank=%d, lc_len=%d, lc_slots=%d, conf_lc=%d, mask_id=%d)\n",
+                    dfly_path.c_str(), compact_v2 ? "compact-v2" : "v2", total_dev / 1048576.0,
+                    items.size(), v21_xe2.size(), block_size, lc_rank, lc_len, lc_slots, conf_with_lc ? 1 : 0, mask_id);
             return true;
         } catch (const std::exception& e) {
             err = std::string("DFly2.1 init_gguf failed: ") + e.what();
@@ -891,7 +906,7 @@ struct DFly2 {
                 rms_rows(H, wf(p + "ffn_norm.weight"), nullptr, hn, HID, c.rms_eps, B, 256);
                 dlin(p + "ffn_gate.weight", hn, F1, B);
                 dlin(p + "ffn_up.weight", hn, F2, B);
-                swiglu_h(F1, F2, mlp_h, (size_t)B * 9216);
+                swiglu_h(F1, F2, mlp_h, (size_t)B * dfly_ff);
                 dlin(p + "ffn_down.weight", mlp_h, F3, B);
                 add_inplace(H, F3, (size_t)B * HID);
             }
@@ -973,23 +988,25 @@ struct DFly2 {
             const void* out_w = v21_w("dfly_logit_correction_out.weight");
             const float* slot_scale = wf("dfly_logit_correction_slot_scale.weight");
             for (int j = 1; j <= K; ++j) {
+                const int slot_idx = std::min(j - 1, std::max(1, lc_slots) - 1);
                 embed_rows_dispatch(d_chain + (j - 1), Ec, 1);
                 dfly_cat2(Hf + (size_t)j * HID, wf("dfly_logit_correction_hnorm.weight"),
                           Ec, wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
                 dlin("dfly_logit_correction_gate.weight", hcin, G, 1);
                 dlin("dfly_logit_correction_up.weight", hcin, U, 1);
-                swiglu_h(G, U, act, (size_t)HID);
+                swiglu_h(G, U, act, (size_t)lc_len);
                 dlin("dfly_logit_correction_down.weight", act, d_lc_f, 1);
-                dfly_lc_conf(Hf + (size_t)j * HID, d_lc_f, wf("dfly_confidence.weight"), wf("dfly_confidence.bias"), d_lc_h, d_conf + j, lc_rank);
+                dfly_lc_conf(Hf + (size_t)j * HID, d_lc_f, slot_scale, slot_idx,
+                             wf("dfly_confidence.weight"), wf("dfly_confidence.bias"), d_lc_h, d_conf + j, lc_rank, conf_with_lc);
                 if (N > 0) {
                     dfly_lc_cand_score(out_t.fmt, out_w, d_cand + (size_t)(j - 1) * N,
-                                       d_base_cscore + (size_t)(j - 1) * N, d_lc_f, slot_scale, j - 1, d_cscore, N, lc_rank);
+                                       d_base_cscore + (size_t)(j - 1) * N, d_lc_f, slot_scale, slot_idx, d_cscore, N, lc_rank);
                     dfly_cand_argmax(d_cscore, d_cand + (size_t)(j - 1) * N, N, d_chain + j);
                 } else {
                     if (!d_lc_full) d_lc_full = al<float>((size_t)V);
                     lm_head_dispatch(Hf_h + (size_t)j * HID, r.logits, 1);
                     dlin("dfly_logit_correction_out.weight", d_lc_h, d_lc_full, 1);
-                    dfly_lc_add_full(r.logits, d_lc_full, slot_scale, j - 1, V);
+                    dfly_lc_add_full(r.logits, d_lc_full, slot_scale, slot_idx, V);
                     argmax_row(r.logits, V, d_chain + j);
                 }
             }
@@ -1092,6 +1109,7 @@ struct DFly2 {
         embed_rows_dispatch(d_prev_one, Ec, 1);
 
         if (is_v21) {
+            const int slot_idx = std::min(j - 1, std::max(1, lc_slots) - 1);
             const auto& out_t = v21_info("dfly_logit_correction_out.weight");
             const void* out_w = v21_w("dfly_logit_correction_out.weight");
             const float* slot_scale = wf("dfly_logit_correction_slot_scale.weight");
@@ -1099,12 +1117,13 @@ struct DFly2 {
                       Ec, wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
             dlin("dfly_logit_correction_gate.weight", hcin, G, 1);
             dlin("dfly_logit_correction_up.weight", hcin, U, 1);
-            swiglu_h(G, U, act, (size_t)HID);
+            swiglu_h(G, U, act, (size_t)lc_len);
             dlin("dfly_logit_correction_down.weight", act, d_lc_f, 1);
-            dfly_lc_conf(Hf + (size_t)j * HID, d_lc_f, wf("dfly_confidence.weight"), wf("dfly_confidence.bias"), d_lc_h, d_conf, lc_rank);
+            dfly_lc_conf(Hf + (size_t)j * HID, d_lc_f, slot_scale, slot_idx,
+                         wf("dfly_confidence.weight"), wf("dfly_confidence.bias"), d_lc_h, d_conf, lc_rank, conf_with_lc);
             if (N > 0) {
                 dfly_lc_cand_score(out_t.fmt, out_w, d_cand + (size_t)(j - 1) * N,
-                                   d_base_cscore + (size_t)(j - 1) * N, d_lc_f, slot_scale, j - 1, d_cscore, N, lc_rank);
+                                   d_base_cscore + (size_t)(j - 1) * N, d_lc_f, slot_scale, slot_idx, d_cscore, N, lc_rank);
                 d2h(h_cscore, d_cscore, (size_t)N * 4);
                 d2h(h_conf, d_conf, 4);
                 wait();
@@ -1112,7 +1131,7 @@ struct DFly2 {
                 if (!d_lc_full) d_lc_full = al<float>((size_t)c.vocab);
                 lm_head_dispatch(Hf_h + (size_t)j * HID, r.logits, 1);
                 dlin("dfly_logit_correction_out.weight", d_lc_h, d_lc_full, 1);
-                dfly_lc_add_full(r.logits, d_lc_full, slot_scale, j - 1, c.vocab);
+                dfly_lc_add_full(r.logits, d_lc_full, slot_scale, slot_idx, c.vocab);
                 full_lg.resize((size_t)c.vocab);
                 d2h(full_lg.data(), r.logits, (size_t)c.vocab * 4);
                 d2h(h_conf, d_conf, 4);

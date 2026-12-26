@@ -1112,6 +1112,128 @@ static void test_all_17_quant_gpu_parity_and_moe() {
     }
     printf("[PASS] Live GPU mixed-format MoE decode & grouped prefill parity vs CPU (4 mixed GSQ triples)\n");
 
+    // 2b. Live SyGgufExperts::run_layer end-to-end test for T=1, T=6, T=10, T=16, T=20 on Xe2-packed VRAM slots!
+    // Regression-tests 5 <= T <= 16 (short prompts & DFly2.1 K=4..7 verify) with mixed Q1_0 + IQ2_XS + IQ3_XXS!
+    {
+        namespace fs = std::filesystem;
+        constexpr int SD = 256, SF = 256, SNE = 512;
+        const int gfmt = FMT_GGUF_Q1_0, ufmt = FMT_GGUF_IQ2_XS, dfmt = FMT_GGUF_IQ3_XXS;
+        const size_t gb = static_cast<size_t>(SF) * gguf_row_bytes(gfmt, SD);
+        const size_t ub = static_cast<size_t>(SF) * gguf_row_bytes(ufmt, SD);
+        const size_t db = static_cast<size_t>(SD) * gguf_row_bytes(dfmt, SF);
+
+        // Generate 16 distinct experts and tile them across 512 slots in a compact temporary expert bank file (~27 MB)
+        std::vector<std::vector<uint8_t>> eg(16), eu(16), ed(16);
+        for (int e = 0; e < 16; ++e) {
+            eg[e] = make_test_gguf_matrix(gfmt, SF, SD, 31000u + static_cast<uint32_t>(e), false);
+            eu[e] = make_test_gguf_matrix(ufmt, SF, SD, 32000u + static_cast<uint32_t>(e), false);
+            ed[e] = make_test_gguf_matrix(dfmt, SD, SF, 33000u + static_cast<uint32_t>(e), false);
+        }
+        const std::string bank_path = "hy4_sycl_xe2_t6_t10_bank.bin";
+        const uint64_t g_off = 0;
+        const uint64_t u_off = static_cast<uint64_t>(SNE) * gb;
+        const uint64_t d_off = u_off + static_cast<uint64_t>(SNE) * ub;
+        {
+            FILE* f = std::fopen(bank_path.c_str(), "wb");
+            CHECK(f != nullptr, "open synthetic expert bank");
+            for (int e = 0; e < SNE; ++e) std::fwrite(eg[e & 15].data(), 1, gb, f);
+            for (int e = 0; e < SNE; ++e) std::fwrite(eu[e & 15].data(), 1, ub, f);
+            for (int e = 0; e < SNE; ++e) std::fwrite(ed[e & 15].data(), 1, db, f);
+            std::fclose(f);
+        }
+        GgufModelInfo minfo{};
+        minfo.shard1_path = bank_path;
+        minfo.swiglu_clamp = 10.0f;
+        minfo.quant_label = "MIXED(Q1_0/IQ2_XS/IQ3_XXS)";
+        GgufExpertLayerDesc ld{};
+        ld.layer_id = 1;
+        ld.gate_fmt = gfmt; ld.up_fmt = ufmt; ld.dn_fmt = dfmt; ld.gu_fmt = gfmt;
+        ld.gate_off = g_off; ld.up_off = u_off; ld.down_off = d_off;
+        ld.gate_exp_bytes = gb; ld.up_exp_bytes = ub; ld.down_exp_bytes = db;
+        ld.n_experts = SNE; ld.dim = SD; ld.ff = SF;
+        minfo.expert_layers.push_back(ld);
+
+        SyGgufExperts pool_exp;
+        std::string perr;
+        // Put ~256 experts in Xe2-packed VRAM slots (0..255) and ~256 in RAM (256..511) to test VRAM+CPU mix simultaneously!
+        const size_t one_slot = ((xe2::packed_bytes(gfmt, SF, SD) + 63) & ~size_t(63)) +
+                                ((xe2::packed_bytes(ufmt, SF, SD) + 63) & ~size_t(63)) +
+                                ((xe2::packed_bytes(dfmt, SD, SF) + 63) & ~size_t(63));
+        const double vram_gb = static_cast<double>(256ull * one_slot + 1024ull) / 1073741824.0;
+        CHECK(pool_exp.init(minfo, 4, vram_gb, 0.25, 0, 0, perr), "SyGgufExperts::init synthetic T=6/T=10");
+        CHECK(pool_exp.vram_slots() >= 256 && pool_exp.vram_slots() < 260 && pool_exp.ram_experts() > 0,
+              "SyGgufExperts loaded 256..259 Xe2-packed VRAM slots + CPU RAM misses");
+
+        constexpr int T_MAX = 20;
+        std::vector<float> hz(static_cast<size_t>(T_MAX) * SD);
+        std::vector<int32_t> hidx(static_cast<size_t>(T_MAX) * 16);
+        std::vector<float> hw(static_cast<size_t>(T_MAX) * 16);
+        for (int t = 0; t < T_MAX; ++t) {
+            for (int k = 0; k < SD; ++k) hz[static_cast<size_t>(t) * SD + k] = std::sin(static_cast<float>(t * 97 + k) * 0.053f) * 0.6f;
+            for (int k = 0; k < 16; ++k) {
+                // Mix 12 VRAM hits (experts 0..255) + 4 CPU RAM misses (experts 256..511) per token!
+                hidx[static_cast<size_t>(t) * 16 + k] = (k < 12) ? ((t * 7 + k * 5) % 200) : (260 + ((t * 3 + k) % 100));
+                hw[static_cast<size_t>(t) * 16 + k] = 0.05f + 0.01f * static_cast<float>(k);
+            }
+        }
+
+        // Exact CPU oracle for all 20 tokens via gguf_cpu_expert_eval_mixed
+        std::vector<float> ref_all(static_cast<size_t>(T_MAX) * SD, 0.0f);
+        for (int t = 0; t < T_MAX; ++t) {
+            std::vector<float> y_e(SD);
+            for (int k = 0; k < 16; ++k) {
+                const int e = hidx[static_cast<size_t>(t) * 16 + k] & 15;
+                const float w = hw[static_cast<size_t>(t) * 16 + k];
+                gguf_cpu_expert_eval_mixed(gfmt, ufmt, dfmt, eg[e].data(), eu[e].data(), ed[e].data(),
+                                           hz.data() + static_cast<size_t>(t) * SD, y_e.data(), SD, SF, 10.0f);
+                for (int d = 0; d < SD; ++d) ref_all[static_cast<size_t>(t) * SD + d] += y_e[d] * w;
+            }
+        }
+
+        float* dz = dalloc<float>(static_cast<size_t>(T_MAX) * SD);
+        float* dzo = dalloc<float>(static_cast<size_t>(T_MAX) * SD);
+        std::vector<float> hzo_tmp(static_cast<size_t>(T_MAX) * SD);
+        h2d(dz, hz.data(), hz.size() * sizeof(float));
+        wait();
+
+        // Single-token T=1 reference across all 16 tokens
+        std::vector<float> t1_out(static_cast<size_t>(16) * SD);
+        for (int t = 0; t < 16; ++t) {
+            pool_exp.run_layer(0, 1, dz + static_cast<size_t>(t) * SD, hz.data() + static_cast<size_t>(t) * SD,
+                               hidx.data() + static_cast<size_t>(t) * 16, hw.data() + static_cast<size_t>(t) * 16,
+                               dzo, hzo_tmp.data());
+            d2h(t1_out.data() + static_cast<size_t>(t) * SD, dzo, SD * sizeof(float));
+            wait();
+        }
+        std::vector<float> ref16(ref_all.begin(), ref_all.begin() + 16 * SD);
+        CHECK(vec_cosine(t1_out, ref16) > 0.998, "SyGgufExperts T=1 cosine > 0.998 vs CPU oracle");
+
+        // Test T=6, T=10, T=16 (wave-chunked Xe2 decode) -> MUST be 0-ULP bit-exact vs T=1 AND match CPU oracle!
+        for (int Ttest : {6, 10, 16}) {
+            pool_exp.run_layer(0, Ttest, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo_tmp.data());
+            std::vector<float> got(static_cast<size_t>(Ttest) * SD);
+            d2h(got.data(), dzo, got.size() * sizeof(float));
+            wait();
+            std::vector<float> ref_t(ref_all.begin(), ref_all.begin() + static_cast<size_t>(Ttest) * SD);
+            CHECK(vec_cosine(got, ref_t) > 0.998, "SyGgufExperts T=6/10/16 cosine > 0.998 vs CPU oracle");
+            CHECK(std::memcmp(got.data(), t1_out.data(), got.size() * sizeof(float)) == 0,
+                  "SyGgufExperts T=6/10/16 0-ULP bit-exact vs T=1 on Xe2-packed VRAM slots");
+        }
+        // Also test T=20 (grouped Xe2 prefill path)
+        {
+            pool_exp.run_layer(0, 20, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo_tmp.data());
+            std::vector<float> got20(20 * SD);
+            d2h(got20.data(), dzo, got20.size() * sizeof(float));
+            wait();
+            CHECK(vec_cosine(got20, ref_all) > 0.998, "SyGgufExperts T=20 grouped prefill cosine > 0.998 vs CPU oracle");
+        }
+        CHECK(pool_exp.stats().vram_hits > 0 && pool_exp.stats().cpu_ram_hits > 0,
+              "SyGgufExperts exercised both Xe2-packed VRAM hits and CPU RAM misses");
+        dfree(dz); dfree(dzo);
+        std::remove(bank_path.c_str());
+        printf("[PASS] Live GPU SyGgufExperts::run_layer Xe2-packed VRAM T=1/6/10/16 (0-ULP vs T=1) + T=20 parity\n");
+    }
+
     // 3. Live GPU MLA (attn_k_b IQ4_NL + attn_v_b IQ4_XS/Q5_K) & Embed (IQ4_XS) parity
     {
         // Embed IQ4_XS
@@ -1278,6 +1400,264 @@ static void test_engram_multiformat_and_discovery() {
     printf("[PASS] Multi-format Engram (BF16 192B / F8_E4M3 96B / IQ4_NL 54B / Q8_0 102B) + sibling ngram.gguf discovery\n");
 }
 
+// Write a minimal valid GGUF v3 DFly2.1 file (96 tensors, AngelSlim or compact GSQ-RCO v2, Q8_0 or BF16, I32 or U32 layer arrays).
+static bool write_synthetic_dfly21_gguf(const std::string& path, bool compact_v2, uint32_t mat_gtype,
+                                        bool i32_layers, bool omit_inferable_meta, bool conf_2d,
+                                        bool neg_layer = false, bool drop_lc_out = false) {
+    struct TSpec { std::string name; std::vector<uint64_t> shape; uint32_t gtype; };
+    std::vector<TSpec> specs;
+    const uint64_t E = 64, FF = 128, H = 32, QL = 64, KVL = 64, NROT = 64, KMLA = 128, VMLA = 64, LC_R = 128, LC_L = 128, V = 64, SLOTS = 7;
+    for (int d = 0; d < 5; ++d) {
+        const std::string p = "blk." + std::to_string(d) + ".";
+        specs.push_back({p + "attn_norm.weight", {E}, 0});
+        specs.push_back({p + "attn_q_a.weight", {E, QL}, mat_gtype});
+        specs.push_back({p + "attn_q_a_norm.weight", {QL}, 0});
+        specs.push_back({p + "attn_q_b.weight", {QL, H * KMLA}, mat_gtype});
+        specs.push_back({p + "attn_kv_a_mqa.weight", {E, KVL + NROT}, mat_gtype});
+        specs.push_back({p + "attn_kv_a_norm.weight", {KVL}, 0});
+        specs.push_back({p + "attn_k_b.weight", {KMLA - NROT, KVL, H}, mat_gtype});
+        specs.push_back({p + "attn_v_b.weight", {KVL, VMLA, H}, mat_gtype});
+        specs.push_back({p + "attn_sinks.weight", {H}, 0});
+        specs.push_back({p + "attn_gate.weight", {E, H * VMLA}, mat_gtype});
+        specs.push_back({p + "attn_output.weight", {H * VMLA, E}, mat_gtype});
+        specs.push_back({p + "post_attention_norm.weight", {E}, 0});
+        specs.push_back({p + "ffn_norm.weight", {E}, 0});
+        specs.push_back({p + "ffn_gate.weight", {E, FF}, mat_gtype});
+        specs.push_back({p + "ffn_up.weight", {E, FF}, mat_gtype});
+        specs.push_back({p + "ffn_down.weight", {FF, E}, mat_gtype});
+    }
+    specs.push_back({"output_norm.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_enorm.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_hnorm.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_eh.weight", {2 * E, E}, mat_gtype});
+    specs.push_back({"dfly_fusion_gate.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_gate1.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_gate2.weight", {E}, 0});
+    specs.push_back({compact_v2 ? "dfly_correction_hnorm.weight" : "dfly_logit_correction_hnorm.weight", {E}, 0});
+    specs.push_back({compact_v2 ? "dfly_correction_enorm.weight" : "dfly_logit_correction_enorm.weight", {E}, 0});
+    specs.push_back({compact_v2 ? "dfly_correction_gate.weight" : "dfly_logit_correction_gate.weight", {2 * E, LC_L}, mat_gtype});
+    specs.push_back({compact_v2 ? "dfly_correction_up.weight" : "dfly_logit_correction_up.weight", {2 * E, LC_L}, mat_gtype});
+    specs.push_back({compact_v2 ? "dfly_correction_down.weight" : "dfly_logit_correction_down.weight", {LC_L, LC_R}, mat_gtype});
+    if (!drop_lc_out) specs.push_back({compact_v2 ? "dfly_correction_out.weight" : "dfly_logit_correction_out.weight", {LC_R, V}, mat_gtype});
+    specs.push_back({compact_v2 ? "dfly_correction_scale.weight" : "dfly_logit_correction_slot_scale.weight", {SLOTS}, 0});
+    if (conf_2d) specs.push_back({"dfly_confidence.weight", {E + LC_R, 1}, 0});
+    else         specs.push_back({"dfly_confidence.weight", {E + LC_R}, 0});
+    specs.push_back({"dfly_confidence.bias", {1}, 0});
+
+    std::vector<uint8_t> buf;
+    auto put_u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) buf.push_back((uint8_t)(v >> (8 * i))); };
+    auto put_i32 = [&](int32_t v) { put_u32(static_cast<uint32_t>(v)); };
+    auto put_u64 = [&](uint64_t v) { for (int i = 0; i < 8; ++i) buf.push_back((uint8_t)(v >> (8 * i))); };
+    auto put_str = [&](const std::string& s) { put_u64(s.size()); buf.insert(buf.end(), s.begin(), s.end()); };
+    auto kv_str = [&](const std::string& k, const std::string& v) { put_str(k); put_u32(8); put_str(v); };
+    auto kv_u32 = [&](const std::string& k, uint32_t v) { put_str(k); put_u32(4); put_u32(v); };
+    auto kv_bool = [&](const std::string& k, bool v) { put_str(k); put_u32(7); buf.push_back(v ? 1 : 0); };
+    auto kv_arr = [&](const std::string& k, const std::vector<int32_t>& vals) {
+        put_str(k); put_u32(9); put_u32(i32_layers ? 5u : 4u); put_u64(vals.size());
+        for (int32_t x : vals) { if (i32_layers) put_i32(x); else put_u32((uint32_t)x); }
+    };
+
+    const uint64_t n_kv = omit_inferable_meta ? 6ull : 12ull;
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    put_u32(3); put_u64(specs.size()); put_u64(n_kv);
+    kv_str("general.architecture", "hy_v4_next_dfly");
+    kv_u32("hy_v4_next_dfly.schema_version", 2);
+    kv_u32("hy_v4_next_dfly.block_size", 8);
+    kv_u32("tokenizer.ggml.mask_token_id", 120009);
+    std::vector<int32_t> ly = {25, 29, 33, 37, neg_layer ? -1 : 41};
+    kv_arr("hy_v4_next_dfly.target_kv_layers", ly);
+    kv_arr("hy_v4_next_dfly.target_index_layers", ly);
+    if (!omit_inferable_meta) {
+        kv_u32("hy_v4_next_dfly.embedding_length", (uint32_t)E);
+        kv_u32("hy_v4_next_dfly.feed_forward_length", (uint32_t)FF);
+        kv_u32("hy_v4_next_dfly.logit_correction_rank", (uint32_t)LC_R);
+        kv_u32("hy_v4_next_dfly.logit_correction_length", (uint32_t)LC_L);
+        kv_u32("hy_v4_next_dfly.logit_correction_num_slots", (uint32_t)SLOTS);
+        kv_bool("hy_v4_next_dfly.confidence_head_with_lc", true);
+    }
+
+    uint64_t off = 0;
+    for (const auto& s : specs) {
+        put_str(s.name);
+        put_u32((uint32_t)s.shape.size());
+        for (uint64_t d : s.shape) put_u64(d);
+        put_u32(s.gtype);
+        put_u64(off);
+        strata::TensorInfo ti; ti.name = s.name; ti.shape = s.shape; ti.type = s.gtype;
+        const uint64_t nb = gguf_tensor_byte_size(ti);
+        off += (nb + 31ull) & ~31ull;
+    }
+    while (buf.size() % 32 != 0) buf.push_back(0);
+    buf.resize(buf.size() + (size_t)off, 0);
+
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    const bool ok = (std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size());
+    std::fclose(fp);
+    return ok;
+}
+
+static void test_dfly21_compact_schema_and_bf16() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "strata_hy41_sycl_dfly21_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    // 1. Canonical name mapping for all 7 compact GSQ-RCO v2 tensors
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_hnorm.weight") == "dfly_logit_correction_hnorm.weight", "compact hnorm alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_enorm.weight") == "dfly_logit_correction_enorm.weight", "compact enorm alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_gate.weight")  == "dfly_logit_correction_gate.weight",  "compact gate alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_up.weight")    == "dfly_logit_correction_up.weight",    "compact up alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_down.weight")  == "dfly_logit_correction_down.weight",  "compact down alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_out.weight")   == "dfly_logit_correction_out.weight",   "compact out alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_scale.weight") == "dfly_logit_correction_slot_scale.weight", "compact scale alias");
+
+    // 2. Compact GSQ-RCO dfly-Q8_0.gguf (ARR[I32], omitted inferable metadata, 2D [conf_dim, 1] weight)
+    {
+        const std::string p = (tmp_dir / "dfly-Q8_0.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(p, true, 8u, true, true, true), "write compact dfly-Q8_0.gguf");
+        strata::GgufFile gf(p);
+        Dfly21GgufMeta m; std::string err;
+        CHECK(parse_dfly21_gguf_meta(gf, m, err), "parse compact dfly-Q8_0.gguf");
+        CHECK(m.compact_v2 && m.n_embd == 64 && m.dfly_ff == 128 && m.lc_rank == 128 && m.lc_len == 128 && m.lc_slots == 7,
+              "compact dfly-Q8_0 inferred dimensions");
+        CHECK(m.has_lc && m.conf_with_lc && m.sample_from_anchor && m.target_layers[0] == 25 && m.target_layers[4] == 41,
+              "compact dfly-Q8_0 ARR[I32] layers & flags");
+    }
+
+    // 3. Compact GSQ-RCO dfly-BF16.gguf (BF16 type 30 matrices, ARR[I32], omitted metadata)
+    {
+        const std::string p = (tmp_dir / "dfly-BF16.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(p, true, 30u, true, true, false), "write compact dfly-BF16.gguf");
+        strata::GgufFile gf(p);
+        Dfly21GgufMeta m; std::string err;
+        CHECK(parse_dfly21_gguf_meta(gf, m, err), "parse compact dfly-BF16.gguf");
+        CHECK(m.compact_v2 && m.lc_rank == 128 && m.lc_len == 128 && m.lc_slots == 7 && m.conf_with_lc,
+              "compact dfly-BF16 inferred metadata");
+    }
+
+    // 4. Backward-compatible AngelSlim v2 (dfly_logit_correction_*, ARR[U32], full metadata)
+    {
+        const std::string p = (tmp_dir / "Hy4.1-flash-DFly2.1-Q8_0.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(p, false, 8u, false, false, false), "write AngelSlim v2 gguf");
+        strata::GgufFile gf(p);
+        Dfly21GgufMeta m; std::string err;
+        CHECK(parse_dfly21_gguf_meta(gf, m, err), "parse AngelSlim v2 gguf");
+        CHECK(!m.compact_v2 && m.lc_rank == 128 && m.lc_slots == 7 && m.conf_with_lc, "AngelSlim v2 metadata");
+    }
+
+    // 5. Negative schema checks: negative I32 layer index & missing correction_out tensor rejected cleanly
+    {
+        const std::string pneg = (tmp_dir / "dfly-bad-neg.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(pneg, true, 30u, true, true, false, true, false), "write bad neg-layer gguf");
+        strata::GgufFile gf(pneg);
+        Dfly21GgufMeta m; std::string err;
+        CHECK(!parse_dfly21_gguf_meta(gf, m, err), "negative ARR[I32] target_kv_layers rejected");
+
+        const std::string pmiss = (tmp_dir / "dfly-bad-miss.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(pmiss, true, 30u, true, true, false, false, true), "write bad missing-out gguf");
+        strata::GgufFile gf2(pmiss);
+        CHECK(!parse_dfly21_gguf_meta(gf2, m, err), "missing dfly_correction_out.weight rejected");
+    }
+
+    // 6. Live GPU BF16 DFly2.1 matrix & MLA parity on Arc Pro B70 (K=128/3072/6144 + MLA attn_k_b/attn_v_b BF16)
+    bool has_gpu = false;
+    try { (void)Q(); has_gpu = true; } catch (...) { has_gpu = false; }
+    if (has_gpu) {
+        const std::pair<int, int> bf_shapes[] = {{128, 3072}, {256, 128}, {256, 6144}};
+        for (auto [N, K] : bf_shapes) {
+            std::vector<uint8_t> w = make_test_gguf_matrix(FMT_GGUF_BF16, N, K, 9100u + (uint32_t)N + (uint32_t)K, true);
+            std::vector<half> xh(2 * K);
+            std::vector<float> xf(2 * K);
+            for (int i = 0; i < 2 * K; ++i) {
+                xf[i] = std::sin(static_cast<float>(i * 19 + N) * 0.041f) * 0.5f;
+                xh[i] = static_cast<half>(xf[i]);
+                xf[i] = static_cast<float>(xh[i]);
+            }
+            std::vector<float> ref(2 * N, 0.0f);
+            const size_t rb = gguf_row_bytes(FMT_GGUF_BF16, K);
+            for (int m = 0; m < 2; ++m) {
+                for (int r = 0; r < N; ++r) {
+                    const uint8_t* row = w.data() + static_cast<size_t>(r) * rb;
+                    double s = 0.0;
+                    for (int k = 0; k < K; ++k) s += static_cast<double>(host_dequant_elem(FMT_GGUF_BF16, row, k)) * xf[static_cast<size_t>(m) * K + k];
+                    ref[static_cast<size_t>(m) * N + r] = static_cast<float>(s);
+                }
+            }
+            uint8_t* dw = dalloc<uint8_t>(w.size());
+            half* dxh = dalloc<half>(xh.size());
+            float* dy = dalloc<float>(ref.size());
+            h2d(dw, w.data(), w.size());
+            h2d(dxh, xh.data(), xh.size() * sizeof(half));
+            gguf_kern::linear_gguf_auto(FMT_GGUF_BF16, dw, N, K, dxh, dy, 2, false);
+            std::vector<float> got(ref.size());
+            d2h(got.data(), dy, got.size() * sizeof(float));
+            wait();
+            dfree(dw); dfree(dxh); dfree(dy);
+            CHECK(vec_cosine(got, ref) > 0.99999, "DFly2.1 BF16 linear GPU cosine > 0.99999");
+        }
+
+        // BF16 MLA attn_k_b (mla_prep_q_gguf) & attn_v_b (mla_vup_gguf)
+        const int NH = 2;
+        std::vector<uint8_t> wkb = make_test_gguf_matrix(FMT_GGUF_BF16, NH * MLA_KV_LORA, MLA_NOPE, 9301u, true);
+        std::vector<float> hqb(NH * MLA_QHEAD);
+        for (size_t i = 0; i < hqb.size(); ++i) hqb[i] = std::sin(static_cast<float>(i) * 0.07f) * 0.5f;
+        uint8_t* dwkb = dalloc<uint8_t>(wkb.size());
+        float* dqb = dalloc<float>(hqb.size());
+        half* dqa = dalloc<half>(NH * MLA_ROW);
+        h2d(dwkb, wkb.data(), wkb.size());
+        h2d(dqb, hqb.data(), hqb.size() * sizeof(float));
+        mla_prep_q_gguf(FMT_GGUF_BF16, dwkb, dqb, dqa, 1, NH, 7, nullptr, true, 10000000.0f);
+        std::vector<half> got_qa(NH * MLA_ROW);
+        d2h(got_qa.data(), dqa, got_qa.size() * sizeof(half));
+        wait();
+        dfree(dwkb); dfree(dqb); dfree(dqa);
+        float max_kb_err = 0.0f;
+        for (int h = 0; h < NH; ++h) {
+            for (int c = 0; c < MLA_KV_LORA; ++c) {
+                const uint8_t* row = wkb.data() + static_cast<size_t>(h * MLA_KV_LORA + c) * gguf_row_bytes(FMT_GGUF_BF16, MLA_NOPE);
+                double s = 0.0;
+                for (int k = 0; k < MLA_NOPE; ++k) s += static_cast<double>(host_dequant_elem(FMT_GGUF_BF16, row, k)) * hqb[h * MLA_QHEAD + k];
+                max_kb_err = std::max(max_kb_err, std::fabs(static_cast<float>(got_qa[h * MLA_ROW + c]) - static_cast<float>(static_cast<half>(s))));
+            }
+        }
+        CHECK(max_kb_err <= 1e-2f, "DFly2.1 BF16 mla_prep_q_gguf exact parity");
+
+        std::vector<uint8_t> wvb = make_test_gguf_matrix(FMT_GGUF_BF16, NH * 256, 512, 9302u, true);
+        std::vector<half> hctx(NH * 512);
+        std::vector<float> hgt(NH * 256);
+        for (size_t i = 0; i < hctx.size(); ++i) hctx[i] = static_cast<half>(std::sin(static_cast<float>(i) * 0.05f) * 0.4f);
+        for (size_t i = 0; i < hgt.size(); ++i) hgt[i] = std::cos(static_cast<float>(i) * 0.09f) * 0.7f;
+        uint8_t* dwvb = dalloc<uint8_t>(wvb.size());
+        half* dctx = dalloc<half>(hctx.size());
+        float* dgt = dalloc<float>(hgt.size());
+        half* do_b = dalloc<half>(NH * 256);
+        h2d(dwvb, wvb.data(), wvb.size());
+        h2d(dctx, hctx.data(), hctx.size() * sizeof(half));
+        h2d(dgt, hgt.data(), hgt.size() * sizeof(float));
+        mla_vup_gguf(FMT_GGUF_BF16, dwvb, dctx, dgt, do_b, 1, NH);
+        std::vector<half> got_ob(NH * 256);
+        d2h(got_ob.data(), do_b, got_ob.size() * sizeof(half));
+        wait();
+        dfree(dwvb); dfree(dctx); dfree(dgt); dfree(do_b);
+        float max_vb_err = 0.0f;
+        for (int h = 0; h < NH; ++h) {
+            for (int v = 0; v < 256; ++v) {
+                const uint8_t* row = wvb.data() + static_cast<size_t>(h * 256 + v) * gguf_row_bytes(FMT_GGUF_BF16, 512);
+                double s = 0.0;
+                for (int k = 0; k < 512; ++k) s += static_cast<double>(host_dequant_elem(FMT_GGUF_BF16, row, k)) * static_cast<float>(hctx[h * 512 + k]);
+                const float g = 1.0f / (1.0f + std::exp(-hgt[h * 256 + v]));
+                max_vb_err = std::max(max_vb_err, std::fabs(static_cast<float>(got_ob[h * 256 + v]) - static_cast<float>(static_cast<half>(s * g))));
+            }
+        }
+        CHECK(max_vb_err <= 5e-3f, "DFly2.1 BF16 mla_vup_gguf exact parity");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+    printf("[PASS] Compact GSQ-RCO DFly2.1 v2 schema (dfly-Q8_0 + dfly-BF16 + ARR[I32] + shape inference) & live GPU BF16 parity\n");
+}
+
 int main() {
     test_sha256();
     test_fp8_e4m3();
@@ -1290,6 +1670,7 @@ int main() {
     test_g3_g4_session_reuse();
     test_all_17_quant_gpu_parity_and_moe();
     test_engram_multiformat_and_discovery();
+    test_dfly21_compact_schema_and_bf16();
     if (g_fail == 0) {
         printf("ALL HY4.1 SYCL UNIT TESTS PASSED!\n");
         return 0;

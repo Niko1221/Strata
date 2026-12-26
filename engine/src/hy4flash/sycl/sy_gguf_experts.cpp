@@ -1664,16 +1664,22 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         return;
     }
 
-    // Decode / Verify Path (T <= 16): split routed (token, expert) pairs into GPU 0 VRAM hits, Peer GPU hits, and CPU misses (deterministic ascending expert_id)
+    // Decode / Verify / Short-Prompt Path (T <= 16): split routed (token, expert) pairs into GPU 0 VRAM hits,
+    // Peer GPU hits, and CPU misses (deterministic ascending expert_id).
+    // CRITICAL: When VRAM slots hold Xe2-packed tiles (use_xe2 && layer_xe2_packable), chunk ANY 1 <= T <= 16
+    // into <= 4-token Xe2 decode waves so moe_gguf_portable_mixed NEVER reads Xe2-packed tiles as raw GGUF!
+    struct HitRec {
+        int tok = 0;
+        int exp = 0;
+        int slot = 0;
+        float weight = 0.0f;
+    };
     std::vector<std::tuple<int, int, float>> cpu_jobs;
-    std::unordered_map<int, int> exp_to_job;
-    int job_exp[256];
-    int njobs = 0, npairs_gpu = 0;
+    std::vector<HitRec> gpu_hits;
+    gpu_hits.reserve(static_cast<size_t>(std::min(T, 16)) * 16);
 
     const size_t npeers = im_->peers.size();
-    std::vector<std::unordered_map<int, int>> peer_exp_to_job(npeers);
-    std::vector<std::array<int, 256>> peer_job_exp(npeers);
-    std::vector<int> peer_njobs(npeers, 0), peer_npairs(npeers, 0);
+    std::vector<std::vector<HitRec>> peer_hits(npeers);
     for (size_t pi = 0; pi < npeers; ++pi) im_->peers[pi].dec_launched = false;
 
     for (int t = 0; t < T; ++t) {
@@ -1695,121 +1701,147 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             const int po = im_->peer_owner[key];
             if (si >= 0 && T <= 16) {
                 im_->slots[si].last_use = im_->step_clock;
-                im_->h_ppairs[npairs_gpu++] = {im_->slots[si].gate, im_->slots[si].up, im_->slots[si].down, t, w};
-                if (T <= xe2::kMaxTok) {
-                    auto it = exp_to_job.find(e);
-                    if (it == exp_to_job.end()) {
-                        const int ji = njobs++;
-                        exp_to_job[e] = ji;
-                        job_exp[ji] = e;
-                        xe2::MoeJob& jb = im_->h_jobs[ji];
-                        jb = xe2::MoeJob{};
-                        jb.gate = im_->slots[si].gate;
-                        jb.up = im_->slots[si].up;
-                        jb.down = im_->slots[si].down;
-                        jb.ntok = 1;
-                        jb.tok[0] = t;
-                        jb.p[0] = w;
-                    } else {
-                        xe2::MoeJob& jb = im_->h_jobs[it->second];
-                        const int pos = jb.ntok++;
-                        jb.tok[pos] = t;
-                        jb.p[pos] = w;
-                    }
-                }
+                gpu_hits.push_back({t, e, si, w});
                 ++im_->st.vram_hits;
             } else if (po >= 0 && T <= 16) {
-                auto& pr = im_->peers[po];
                 const int psi = im_->peer_slot[key];
-                pr.h_ppairs[peer_npairs[po]++] = {pr.slots[psi].gate, pr.slots[psi].up, pr.slots[psi].down, t, w};
-                if (T <= xe2::kMaxTok) {
-                    auto it = peer_exp_to_job[po].find(e);
-                    if (it == peer_exp_to_job[po].end()) {
-                        const int ji = peer_njobs[po]++;
-                        peer_exp_to_job[po][e] = ji;
-                        peer_job_exp[po][ji] = e;
-                        xe2::MoeJob& jb = pr.h_jobs[ji];
-                        jb = xe2::MoeJob{};
-                        jb.gate = pr.slots[psi].gate;
-                        jb.up = pr.slots[psi].up;
-                        jb.down = pr.slots[psi].down;
-                        jb.ntok = 1;
-                        jb.tok[0] = t;
-                        jb.p[0] = w;
-                    } else {
-                        xe2::MoeJob& jb = pr.h_jobs[it->second];
-                        const int pos = jb.ntok++;
-                        jb.tok[pos] = t;
-                        jb.p[pos] = w;
-                    }
-                }
+                peer_hits[po].push_back({t, e, psi, w});
                 ++im_->st.peer_vram_hits;
             } else {
                 cpu_jobs.emplace_back(t, e, w);
             }
         }
     }
-    // Sort GPU 0 & Peer jobs by ascending expert_id so multi-token verify (T=2..8) sums experts in the EXACT
-    // same floating-point order as single-token decode (T=1) -> 100% bit-exact Plain == DFly2.1 parity!
-    if (njobs > 1) {
-        int jord[256];
-        std::iota(jord, jord + njobs, 0);
-        std::sort(jord, jord + njobs, [&](int a, int b) { return job_exp[a] < job_exp[b]; });
-        xe2::MoeJob sorted_jobs[256];
-        for (int i = 0; i < njobs; ++i) sorted_jobs[i] = im_->h_jobs[jord[i]];
-        std::memcpy(im_->h_jobs, sorted_jobs, static_cast<size_t>(njobs) * sizeof(xe2::MoeJob));
-    }
-    for (size_t pi = 0; pi < npeers; ++pi) {
-        const int pnj = peer_njobs[pi];
-        if (pnj > 1) {
-            int jord[256];
-            std::iota(jord, jord + pnj, 0);
-            std::sort(jord, jord + pnj, [&](int a, int b) { return peer_job_exp[pi][a] < peer_job_exp[pi][b]; });
-            xe2::MoeJob sorted_jobs[256];
-            for (int i = 0; i < pnj; ++i) sorted_jobs[i] = im_->peers[pi].h_jobs[jord[i]];
-            std::memcpy(im_->peers[pi].h_jobs, sorted_jobs, static_cast<size_t>(pnj) * sizeof(xe2::MoeJob));
+
+    const bool layer_packable = Impl::layer_xe2_packable(d);
+    const xe2::ActKind g_ak = xe2::act_kind_for(d.gate_fmt);
+    const xe2::ActKind u_ak = xe2::act_kind_for(d.up_fmt);
+    const size_t g_astr = xe2::act_tok_stride(g_ak, D);
+    const size_t u_astr = xe2::act_tok_stride(u_ak, D);
+
+    // Helper: run 1 <= T <= 16 VRAM hits on Xe2-packed slots in <= 4-token waves (0-ULP invariant across T=1..16!)
+    auto run_xe2_waves = [&](sycl::queue& q, const std::vector<HitRec>& hits,
+                             const std::vector<Impl::VramSlot>& vslots,
+                             xe2::MoeJob* h_jobs_buf, xe2::MoeJob* d_jobs_buf,
+                             const float* z_in, uint8_t* d_act_g, uint8_t* d_act_u,
+                             auto&& ensure_mix_fn, float*& d_mix_gu_ref,
+                             uint8_t* d_h_act_buf, float* d_zout_buf) {
+        struct WaveDesc { int off; int nj; int max_ntok; int t0; int tw; };
+        WaveDesc waves[4];
+        int nwaves = 0, total_jobs = 0;
+        size_t max_mix_need = 0;
+
+        for (int t0 = 0; t0 < T; t0 += xe2::kMaxTok) {
+            const int tw = std::min(xe2::kMaxTok, T - t0);
+            const int w_off = total_jobs;
+            std::unordered_map<int, int> exp_to_j;
+            int w_exp[64];
+            int w_nj = 0;
+            for (const auto& hr : hits) {
+                if (hr.tok < t0 || hr.tok >= t0 + tw) continue;
+                const int lt = hr.tok - t0;
+                auto it = exp_to_j.find(hr.exp);
+                if (it == exp_to_j.end()) {
+                    const int ji = w_nj++;
+                    exp_to_j[hr.exp] = ji;
+                    w_exp[ji] = hr.exp;
+                    xe2::MoeJob& jb = h_jobs_buf[w_off + ji];
+                    jb = xe2::MoeJob{};
+                    jb.gate = vslots[hr.slot].gate;
+                    jb.up = vslots[hr.slot].up;
+                    jb.down = vslots[hr.slot].down;
+                    jb.ntok = 1;
+                    jb.tok[0] = lt;
+                    jb.p[0] = hr.weight;
+                } else {
+                    xe2::MoeJob& jb = h_jobs_buf[w_off + it->second];
+                    const int pos = jb.ntok++;
+                    jb.tok[pos] = lt;
+                    jb.p[pos] = hr.weight;
+                }
+            }
+            // Sort wave jobs by ascending expert_id for 0-ULP bit-exact Plain == DFly2.1 summation order!
+            if (w_nj > 1) {
+                int jord[64];
+                std::iota(jord, jord + w_nj, 0);
+                std::sort(jord, jord + w_nj, [&](int a, int b) { return w_exp[a] < w_exp[b]; });
+                xe2::MoeJob sorted_w[64];
+                for (int i = 0; i < w_nj; ++i) sorted_w[i] = h_jobs_buf[w_off + jord[i]];
+                std::memcpy(h_jobs_buf + w_off, sorted_w, static_cast<size_t>(w_nj) * sizeof(xe2::MoeJob));
+            }
+            int w_max_ntok = 1;
+            for (int i = 0; i < w_nj; ++i) w_max_ntok = std::max(w_max_ntok, h_jobs_buf[w_off + i].ntok);
+            if (d.gate_fmt != d.up_fmt && w_nj > 0) {
+                const int R_eff = std::max(w_max_ntok, tw);
+                const int R = (R_eff <= 1) ? 1 : (R_eff <= 2) ? 2 : 4;
+                max_mix_need = std::max(max_mix_need, static_cast<size_t>(2) * w_nj * R * F);
+            }
+            waves[nwaves++] = {w_off, w_nj, w_max_ntok, t0, tw};
+            total_jobs += w_nj;
         }
-    }
+
+        if (total_jobs > 0) {
+            q.memcpy(d_jobs_buf, h_jobs_buf, static_cast<size_t>(total_jobs) * sizeof(xe2::MoeJob));
+            xe2::quantize_act_tokens(q, g_ak, z_in, d_act_g, T, D);
+            const uint8_t* act_u_ptr = d_act_g;
+            if (u_ak != g_ak) {
+                xe2::quantize_act_tokens(q, u_ak, z_in, d_act_u, T, D);
+                act_u_ptr = d_act_u;
+            }
+            if (max_mix_need > 0) ensure_mix_fn(max_mix_need);
+            for (int wi = 0; wi < nwaves; ++wi) {
+                const auto& wv = waves[wi];
+                float* z_dst = d_zout_buf + static_cast<size_t>(wv.t0) * D;
+                if (wv.nj <= 0) {
+                    q.memset(z_dst, 0, static_cast<size_t>(wv.tw) * D * sizeof(float));
+                    continue;
+                }
+                const bool ok = xe2::moe_decode_fused_mixed(
+                    q, d.gate_fmt, d.up_fmt, d.dn_fmt,
+                    d_jobs_buf + wv.off, wv.nj, wv.max_ntok,
+                    d_act_g + static_cast<size_t>(wv.t0) * g_astr,
+                    act_u_ptr + static_cast<size_t>(wv.t0) * u_astr,
+                    d_mix_gu_ref, d_h_act_buf, z_dst, wv.tw, D, F, im_->swiglu_clamp);
+                if (!ok) {
+                    std::fprintf(stderr, "[hy4-sycl] FATAL: xe2::moe_decode_fused_mixed failed on Xe2-packed VRAM slots (T=%d, wv.tw=%d, wv.nj=%d)\n",
+                                 T, wv.tw, wv.nj);
+                    std::abort();
+                }
+            }
+        } else {
+            q.memset(d_zout_buf, 0, static_cast<size_t>(T) * D * sizeof(float));
+        }
+    };
 
     // Launch Peer GPUs + GPU 0 VRAM hits asynchronously while CPU computes misses concurrently!
     const double tg0 = wall_s();
     bool any_peer_p2p = false;
     for (size_t pi = 0; pi < npeers; ++pi) {
-        if (peer_npairs[pi] > 0 && im_->peers[pi].p2p_ok) { any_peer_p2p = true; break; }
+        if (!peer_hits[pi].empty() && im_->peers[pi].p2p_ok) { any_peer_p2p = true; break; }
     }
     if (any_peer_p2p) wait();
     for (size_t pi = 0; pi < npeers; ++pi) {
-        if (peer_npairs[pi] <= 0) continue;
+        if (peer_hits[pi].empty()) continue;
         auto& pr = im_->peers[pi];
         sycl::queue& pq = *pr.q;
         if (pr.p2p_ok) pq.memcpy(pr.d_z, z_dev, nz * sizeof(float));
         else pq.memcpy(pr.d_z, z_host, nz * sizeof(float));
         bool p_ran = false;
-        const int pnj = peer_njobs[pi];
-        if (pr.use_xe2 && T <= xe2::kMaxTok && pnj > 0 && Impl::layer_xe2_packable(d)) {
-            int max_ntok = 1;
-            for (int j = 0; j < pnj; ++j) max_ntok = std::max(max_ntok, pr.h_jobs[j].ntok);
-            pq.memcpy(pr.d_jobs, pr.h_jobs, static_cast<size_t>(pnj) * sizeof(xe2::MoeJob));
-            const xe2::ActKind g_ak = xe2::act_kind_for(d.gate_fmt);
-            const xe2::ActKind u_ak = xe2::act_kind_for(d.up_fmt);
-            xe2::quantize_act_tokens(pq, g_ak, pr.d_z, pr.d_act_in, T, D);
-            const uint8_t* act_u_ptr = pr.d_act_in;
-            if (u_ak != g_ak) {
-                xe2::quantize_act_tokens(pq, u_ak, pr.d_z, pr.d_act_in_u, T, D);
-                act_u_ptr = pr.d_act_in_u;
+        if (pr.use_xe2 && layer_packable) {
+            // Peer slots hold Xe2-packed tiles: NEVER fall through to raw portable kernel!
+            run_xe2_waves(pq, peer_hits[pi], pr.slots, pr.h_jobs, pr.d_jobs,
+                          pr.d_z, pr.d_act_in, pr.d_act_in_u,
+                          [&](size_t need) { pr.ensure_mixed_dec_tmp(need); }, pr.d_mix_gu,
+                          pr.d_h_act, pr.d_zout);
+            p_ran = true;
+        } else {
+            const int np = static_cast<int>(peer_hits[pi].size());
+            for (int i = 0; i < np; ++i) {
+                const auto& hr = peer_hits[pi][i];
+                pr.h_ppairs[i] = {pr.slots[hr.slot].gate, pr.slots[hr.slot].up, pr.slots[hr.slot].down, hr.tok, hr.weight};
             }
-            if (d.gate_fmt != d.up_fmt) {
-                const int R_eff = std::max(max_ntok, T);
-                const int R = (R_eff <= 1) ? 1 : (R_eff <= 2) ? 2 : 4;
-                pr.ensure_mixed_dec_tmp(static_cast<size_t>(2) * pnj * R * F);
-            }
-            p_ran = xe2::moe_decode_fused_mixed(pq, d.gate_fmt, d.up_fmt, d.dn_fmt, pr.d_jobs, pnj, max_ntok,
-                                                pr.d_act_in, act_u_ptr, pr.d_mix_gu,
-                                                pr.d_h_act, pr.d_zout, T, D, F, im_->swiglu_clamp);
-        }
-        if (!p_ran) {
-            pq.memcpy(pr.d_ppairs, pr.h_ppairs, static_cast<size_t>(peer_npairs[pi]) * sizeof(gguf_kern::PortableMoePair));
-            p_ran = gguf_kern::moe_gguf_portable_mixed(d.gate_fmt, d.up_fmt, d.dn_fmt, pr.d_ppairs, peer_npairs[pi],
+            pq.memcpy(pr.d_ppairs, pr.h_ppairs, static_cast<size_t>(np) * sizeof(gguf_kern::PortableMoePair));
+            p_ran = gguf_kern::moe_gguf_portable_mixed(d.gate_fmt, d.up_fmt, d.dn_fmt, pr.d_ppairs, np,
                                                        pr.d_z, pr.d_gmid_f, pr.d_hmid_f, pr.d_zout, T, D, F, im_->swiglu_clamp, pq);
         }
         if (p_ran) {
@@ -1820,31 +1852,22 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
     }
 
     bool gpu_ran = false;
-    if (npairs_gpu > 0) {
-        if (im_->use_xe2 && T <= xe2::kMaxTok && njobs > 0 && Impl::layer_xe2_packable(d)) {
-            int max_ntok = 1;
-            for (int j = 0; j < njobs; ++j) max_ntok = std::max(max_ntok, im_->h_jobs[j].ntok);
-            h2d(im_->d_jobs, im_->h_jobs, static_cast<size_t>(njobs) * sizeof(xe2::MoeJob));
-            const xe2::ActKind g_ak = xe2::act_kind_for(d.gate_fmt);
-            const xe2::ActKind u_ak = xe2::act_kind_for(d.up_fmt);
-            xe2::quantize_act_tokens(Q(), g_ak, z_dev, im_->d_act_in, T, D);
-            const uint8_t* act_u_ptr = im_->d_act_in;
-            if (u_ak != g_ak) {
-                xe2::quantize_act_tokens(Q(), u_ak, z_dev, im_->d_act_in_u, T, D);
-                act_u_ptr = im_->d_act_in_u;
+    if (!gpu_hits.empty()) {
+        if (im_->use_xe2 && layer_packable) {
+            // GPU 0 slots hold Xe2-packed tiles: NEVER fall through to raw portable kernel!
+            run_xe2_waves(Q(), gpu_hits, im_->slots, im_->h_jobs, im_->d_jobs,
+                          z_dev, im_->d_act_in, im_->d_act_in_u,
+                          [&](size_t need) { im_->ensure_mixed_dec_tmp(need); }, im_->d_mix_gu,
+                          im_->d_h_act, im_->d_zout_gpu);
+            gpu_ran = true;
+        } else {
+            const int np = static_cast<int>(gpu_hits.size());
+            for (int i = 0; i < np; ++i) {
+                const auto& hr = gpu_hits[i];
+                im_->h_ppairs[i] = {im_->slots[hr.slot].gate, im_->slots[hr.slot].up, im_->slots[hr.slot].down, hr.tok, hr.weight};
             }
-            if (d.gate_fmt != d.up_fmt) {
-                const int R_eff = std::max(max_ntok, T);
-                const int R = (R_eff <= 1) ? 1 : (R_eff <= 2) ? 2 : 4;
-                im_->ensure_mixed_dec_tmp(static_cast<size_t>(2) * njobs * R * F);
-            }
-            gpu_ran = xe2::moe_decode_fused_mixed(Q(), d.gate_fmt, d.up_fmt, d.dn_fmt, im_->d_jobs, njobs, max_ntok,
-                                                  im_->d_act_in, act_u_ptr, im_->d_mix_gu,
-                                                  im_->d_h_act, im_->d_zout_gpu, T, D, F, im_->swiglu_clamp);
-        }
-        if (!gpu_ran) {
-            h2d(im_->d_ppairs, im_->h_ppairs, static_cast<size_t>(npairs_gpu) * sizeof(gguf_kern::PortableMoePair));
-            gpu_ran = gguf_kern::moe_gguf_portable_mixed(d.gate_fmt, d.up_fmt, d.dn_fmt, im_->d_ppairs, npairs_gpu,
+            h2d(im_->d_ppairs, im_->h_ppairs, static_cast<size_t>(np) * sizeof(gguf_kern::PortableMoePair));
+            gpu_ran = gguf_kern::moe_gguf_portable_mixed(d.gate_fmt, d.up_fmt, d.dn_fmt, im_->d_ppairs, np,
                                                          z_dev, im_->d_gmid_f, im_->d_hmid_f, im_->d_zout_gpu, T, D, F, im_->swiglu_clamp);
         }
     }
