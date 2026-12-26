@@ -27,5 +27,6 @@ struct ServeOpts {
 // returns the process exit code
 int run_serve(Engine& e, const ServeOpts& so);
 int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& so);
+int run_serve_multi(Engine& e0, Engine* e1, const ServeOpts& so, int num_slots);
 
 }  // namespace ncsy

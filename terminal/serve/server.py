@@ -1153,7 +1153,7 @@ class StrataEngine:
                             n = int(tok[6:])
                         except ValueError:
                             n = 0
-                        if self.dsv41_engine and n > 1:
+                        if (self.dsv41_engine or self.nemochonk_engine) and n > 1:
                             self.dsv41_multi = n
                 break
         loading.set()

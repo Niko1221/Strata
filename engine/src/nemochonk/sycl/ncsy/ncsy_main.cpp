@@ -709,6 +709,7 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
         else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
+        else if (a == "--parallel") o.parallel = std::max(1, std::min(Engine::kMaxParallel, std::atoi(nx().c_str())));
         else if (a == "--dmtp5") { o.dmtp5 = nx(); o.spec = true; spec_set = true; }
         else if (a == "--spec") { o.spec = std::atoi(nx().c_str()) != 0; spec_set = true; }
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
@@ -743,11 +744,14 @@ static int strata_entry(int argc, char** argv) {
                          gpus[1].get_info<sycl::info::device::name>().c_str(), split);
             E0.load(o0);
             E1.load(o1);
+            const int eff_slots = std::min(E0.num_slots, E1.num_slots);
+            if (eff_slots > 1) return run_serve_multi(E0, &E1, so, eff_slots);
             return run_serve_dual(E0, E1, so);
         }
         Engine E;
         std::fprintf(stderr, "[ncsy] device %s\n", E.q.get_device().get_info<sycl::info::device::name>().c_str());
         E.load(o);
+        if (E.num_slots > 1) return run_serve_multi(E, nullptr, so, E.num_slots);
         return run_serve(E, so);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ncsy error: %s\n", e.what());
