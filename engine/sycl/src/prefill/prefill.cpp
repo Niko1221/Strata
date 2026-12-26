@@ -1067,6 +1067,9 @@ static int64_t attn_batch_for(size_t T) {
 // expert pool sees these extra copies. The two host banks are reused
 // only after the ordered copy queue has consumed the previous contents.
 struct Q4sStaging {
+    static constexpr size_t max_rows = 4096, max_routes = 8 * max_rows;
+    static constexpr size_t words = 512 + 528 + 2 * max_routes;
+    static constexpr size_t tiles = max_routes / 32 + 256;
     static constexpr size_t host_bytes = 192 * q4s_prompt::MiB;
     bool enabled = false, attempted = false, pending = false;
     uint64_t published = 0;
@@ -1075,19 +1078,81 @@ struct Q4sStaging {
     q4s_prompt::PromptSlots slots;
     int layer = -1, bank = 0;
     std::optional<sycl::event> consumed[2], stage_read;
-    // Keep the ordinary ring available if the pinned allocation fails.
+    float *host_input = nullptr, *host_output = nullptr;
+    int32_t *tokens = nullptr, *rows = nullptr, *descriptors = nullptr, *tile_map = nullptr;
+
+    // Upload one contiguous description per group of experts. A tile
+    // word packs the expert index (8 bits), first row (15 bits) and valid
+    // rows (6 bits). The lookup avoids binary searches and empty groups.
+    template<class M> bool describe(M& m, size_t p0, size_t s0, size_t e0, size_t ng, size_t ne,
+                                     int32_t*& device_tiles, int& count) {
+        if (!enabled || p0 + ng > 256 || s0 + ng + 1 > 513 || e0 + ne > max_routes) return false;
+        auto* ptr = reinterpret_cast<const uint8_t**>(descriptors) + p0;
+        auto* start = descriptors + 512 + s0;
+        auto* dst = descriptors + 512 + 528 + e0;
+        auto* tok = dst + max_routes;
+        auto* p = m.q4s_ptr_dev + p0;
+        auto* s = m.q4s_start_dev + s0;
+        auto* d = m.q4s_dst_dev + e0;
+        auto* t = m.q4s_tok_dev + e0;
+        std::copy_n(m.q4s_h_ptrs.data() + p0, ng, ptr);
+        std::copy_n(m.q4s_h_starts.data() + s0, ng + 1, start);
+        std::copy_n(m.q4s_h_dsts.data() + e0, ne, dst);
+        std::copy_n(m.q4s_h_toks.data() + e0, ne, tok);
+        // Each group adds at most one partial tile. Earlier batches
+        // therefore end at or before this offset, without synchronization.
+        const size_t offset = e0 / 32 + p0;
+        auto* map = descriptors + words + offset;
+        auto* tile = tile_map + offset;
+        int ntiles = 0;
+        for (int i = 0; i < int(ng); ++i)
+            for (int row = start[i]; row < start[i + 1]; row += 32)
+                map[ntiles++] = i | (row << 8) | (std::min(32, start[i + 1] - row) << 23);
+        m.cs->parallel_for(sycl::range<1>(std::max(ng + 1, ne)), [=](sycl::id<1> index) {
+            const size_t j = index[0];
+            if (j < ng) p[j] = ptr[j];
+            if (j <= ng) s[j] = start[j];
+            if (j < size_t(ntiles)) tile[j] = map[j];
+            if (j < ne) { d[j] = dst[j]; t[j] = tok[j]; }
+        });
+        device_tiles = tile;
+        count = ntiles;
+        return true;
+    }
+
+    // Keep the original staging ring available if a host allocation
+    // cannot be pinned. Do not retain a partially allocated workspace.
     template<class M> bool prepare(M& m) {
-        if (attempted) return storage != nullptr;
+        if (attempted) return storage && descriptors && tile_map && host_input && host_output && tokens && rows;
         attempted = true;
+        const size_t first = m.owned.size();
+        auto keep = [&](auto* ptr) {
+            if (!ptr) throw std::bad_alloc();
+            m.owned.push_back(ptr);
+            return ptr;
+        };
         try {
-            m.owned.reserve(m.owned.size() + 1);
-            storage = sycl::malloc_host<uint8_t>(host_bytes * 2, *m.cs);
-            if (storage) m.owned.push_back(storage);
+            m.owned.reserve(first + 7);
+            storage = keep(sycl::malloc_host<uint8_t>(host_bytes * 2, *m.cs));
+            descriptors = keep(sycl::malloc_host<int32_t>(words + tiles, *m.cs));
+            tile_map = keep(sycl::malloc_device<int32_t>(tiles, *m.cs));
+            host_input = keep(sycl::malloc_host<float>(max_rows * 2048, *m.cs));
+            host_output = keep(sycl::malloc_host<float>(max_rows * 2048, *m.cs));
+            tokens = keep(sycl::malloc_host<int32_t>(max_rows, *m.cs));
+            rows = keep(sycl::malloc_host<int32_t>(max_rows, *m.cs));
+            return true;
         } catch (const sycl::exception& e) {
             if (e.code() != sycl::errc::memory_allocation) throw;
         } catch (const std::bad_alloc&) {
         }
-        return storage != nullptr;
+        while (m.owned.size() > first) {
+            sycl::free(m.owned.back(), *m.cs);
+            m.owned.pop_back();
+        }
+        storage = nullptr;
+        descriptors = tile_map = tokens = rows = nullptr;
+        host_input = host_output = nullptr;
+        return false;
     }
 
     template<class M> void begin(M& m) {
@@ -5424,6 +5489,22 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pt.mark(kPfRouter, cs);
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     route(m.logits, m.ids, out_w, T, m.g->n_expert, m.cs);
+                    // The host needs only the router IDs. Publish those on
+                    // the in-order queue before the shared projections.
+                    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+                    std::optional<sycl::event> route_ids, scratch_free;
+#ifdef STRATA_HAVE_Q4S
+                    if (m.q4s_stage.enabled && m.q4s_stage.slots.active() && is_q4s_layer(lay, l) &&
+                        !write_pair && !pt.on &&
+                        T >= 512 && T <= 2048 && m.grp_host && m.grp_dev && m.q4s_xr && m.mixed &&
+                        m.shared != m.mixed && !stream_all) {
+                        const auto* src = reinterpret_cast<const sycl::int4*>(m.ids);
+                        auto* dst = reinterpret_cast<sycl::int4*>(m.grp_dev);
+                        route_ids = m.cs->parallel_for(sycl::range<1>(size_t(T) * K / 4),
+                            [=](sycl::id<1> i) { dst[i[0]] = src[i[0]]; });
+                        strata::kernels::q4s_fwht128(m.mixed, m.q4s_xr, int(T), int(N), m.cs);
+                    }
+#endif
                     // the shared expert and its scalar gate
                     if (!native_proj(m, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                     if (!native_proj(m, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
@@ -5434,6 +5515,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     m.gemm.bf16(m.mixed_bf, (const uint16_t*)wgi->data, out_sg, T, 1, N);
                     if (m.mixed_bf_lo)
                         m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*)wgi->data, out_sg, T, 1, N, 0, 1.0f);
+                    if (route_ids) scratch_free = m.cs->ext_oneapi_submit_barrier();
                     // #136: STRATA_PF_FUSED=1 - the Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
                     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
                     // the streamed walk, in which every non-resident expert of the layer comes through the ring in id
@@ -5441,7 +5523,6 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     // activations in Xq, the int8 H in H, the grouping tables in GU).  Chunks below stream_all_min()
                     // keep MMQ; without the variable nothing here runs.  A native pack's layer takes the native kernels
                     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
-                    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
                     const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                     // APR (prism.hadamard): folded gate/up take H (s * x) on the gathered fp16 rows, folded down H (s * h) on
                     // the fp16 SwiGLU output, both rotated in fp16 storage with fp32 arithmetic (as the CUDA FP16 path does).
@@ -5715,7 +5796,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
                         int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
                         int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
-                        if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+                        if (grp_mapped) {
+                            if (!route_ids) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+                        }
                         /*
                         DPCT1124: cudaMemcpyAsync is migrated to
                         asynchronous memcpy API. While the origin API might be
@@ -5733,7 +5816,8 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         // work), not the host: the watchdog's report says so (only its text changes)
                         core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                                           l, p0);
-                        m.cs->wait();
+                        if (route_ids) route_ids->wait_and_throw();
+                        else m.cs->wait();
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         pt.fold();
                         if (pe.on) {   // the peer's marks so far are done: the primary waited for its last rows
@@ -5869,7 +5953,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
 #endif
                         if (grp_mapped) {
                             copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
-                            copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
+                            if (!route_ids) copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
                         } else {
                             /*
                             DPCT1124: cudaMemcpyAsync is migrated to
@@ -5898,7 +5982,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             // Q4S (.strata Section 4) prompt branch: FWHT-128 once per layer + grouped resident &
                             // Stager-streamed batches via q4s_prefill_grouped (Xe2 XMX / 0-ULP SG32) + STRATA_PREFILL_CPU_SHARE.
                             pt.mark(kPfGather, cs);
-                            strata::kernels::q4s_fwht128(m.mixed, m.q4s_xr, (int) T, (int) N, m.cs);
+                            if (!route_ids) strata::kernels::q4s_fwht128(m.mixed, m.q4s_xr, (int) T, (int) N, m.cs);
 
                             std::vector<int32_t> res_exps, nonres_exps;
                             res_exps.reserve(order.size());
@@ -5980,16 +6064,20 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 m.q4s_h_starts.push_back(ent_rel);
                                 const size_t ng = exps.size();
                                 const size_t ne = (size_t) ent_rel;
-                                m.cs->memcpy(m.q4s_ptr_dev + p0, m.q4s_h_ptrs.data() + p0, ng * sizeof(const uint8_t*));
-                                m.cs->memcpy(m.q4s_start_dev + s0, m.q4s_h_starts.data() + s0, (ng + 1) * sizeof(int32_t));
-                                m.cs->memcpy(m.q4s_tok_dev + e0, m.q4s_h_toks.data() + e0, ne * sizeof(int32_t));
-                                m.cs->memcpy(m.q4s_dst_dev + e0, m.q4s_h_dsts.data() + e0, ne * sizeof(int32_t));
+                                int32_t* tiles = nullptr;
+                                int tile_count = 0;
+                                if (!m.q4s_stage.describe(m, p0, s0, e0, ng, ne, tiles, tile_count)) {
+                                    m.cs->memcpy(m.q4s_ptr_dev + p0, m.q4s_h_ptrs.data() + p0, ng * sizeof(const uint8_t*));
+                                    m.cs->memcpy(m.q4s_start_dev + s0, m.q4s_h_starts.data() + s0, (ng + 1) * sizeof(int32_t));
+                                    m.cs->memcpy(m.q4s_tok_dev + e0, m.q4s_h_toks.data() + e0, ne * sizeof(int32_t));
+                                    m.cs->memcpy(m.q4s_dst_dev + e0, m.q4s_h_dsts.data() + e0, ne * sizeof(int32_t));
+                                }
                                 pt.mark(kPfGemmGU, cs);
                                 strata::kernels::q4s_prefill_grouped(
                                     m.q4s_ptr_dev + p0, m.q4s_start_dev + s0,
                                     m.q4s_tok_dev + e0, m.q4s_dst_dev + e0,
                                     (int) ng, (int) ne, max_rows,
-                                    m.q4s_xr, m.GU, m.q4s_act, m.Dm, N, kFF, m.cs, exact);
+                                    m.q4s_xr, m.GU, m.q4s_act, m.Dm, N, kFF, m.cs, exact, tiles, tile_count);
                             };
 
                             // Preserve the loan's precision choices without evicting weights.
@@ -6072,19 +6160,68 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 }
                             }
                             // Launch CPU share concurrently after copying FWHT-rotated activations to host
+                            auto& stage = m.q4s_stage;
+                            bool pinned = false;
+                            bool cpu_err = false;
                             std::thread cpu_thr;
                             struct JoinWorker {
                                 std::thread& worker;
                                 ~JoinWorker() { if (worker.joinable()) worker.join(); }
                             } join_worker{cpu_thr};
-                            bool cpu_err = false;
                             if (!cpu_exps.empty()) {
-                                m.q4s_cpu_xr.resize((size_t) T * (size_t) N);
-                                m.cs->memcpy(m.q4s_cpu_xr.data(), m.q4s_xr, (size_t) T * (size_t) N * sizeof(float)).wait();
                                 int64_t cpu_rows = 0;
                                 for (int32_t e : cpu_exps) cpu_rows += m.cnt[(size_t) e];
-                                m.q4s_cpu_out.resize((size_t) cpu_rows * (size_t) N);
-                                cpu_thr = std::thread([&, l_cur = l] {
+                                const bool compact = qwen4_bmg::partial_q4s() && cpu_rows > 0 &&
+                                    cpu_rows * 2 < T && T >= 256;
+                                const float* rotated = m.q4s_xr;
+                                const size_t input_rows = size_t(compact ? cpu_rows : T);
+                                pinned = local && stage.enabled && input_rows <= stage.max_rows &&
+                                         size_t(cpu_rows) <= stage.max_rows;
+                                const bool separate = pinned && route_ids && compact && m.gemm.scratch() &&
+                                    size_t(m.gemm.scratch_elems()) >= size_t(cpu_rows) * N * 2;
+                                if (compact) {
+                                    // The grouped launches below reuse these buffers only after
+                                    // the blocking host copy. Keep expert and rank order intact.
+                                    auto& rows = m.q4s_h_toks;
+                                    for (int32_t e : cpu_exps) {
+                                        const int32_t begin = m.off[size_t(e)];
+                                        rows.insert(rows.end(), src_h + begin, src_h + begin + m.cnt[size_t(e)]);
+                                    }
+                                    const int32_t* list = m.q4s_tok_dev;
+                                    if (pinned) std::copy(rows.begin(), rows.end(), stage.tokens);
+                                    if (pinned && route_ids) list = stage.tokens;
+                                    else m.cs->memcpy(m.q4s_tok_dev, pinned ? stage.tokens : rows.data(),
+                                                      rows.size() * sizeof(int32_t));
+                                    // Dm can be overwritten immediately by resident results.
+                                    // A copy on the blitter uses its own scratch prefix instead.
+                                    float* gather = separate ? reinterpret_cast<float*>(m.gemm.scratch()) : m.Dm;
+                                    strata::kernels::gather_rows(reinterpret_cast<const uint8_t*>(m.q4s_xr),
+                                        N * sizeof(float), list, cpu_rows, reinterpret_cast<uint8_t*>(gather), m.cs);
+                                    rotated = gather;
+                                }
+                                if (!pinned) {
+                                    m.q4s_cpu_xr.resize(input_rows * N);
+                                    m.q4s_cpu_out.resize(size_t(cpu_rows) * N);
+                                }
+                                float* cpu_input = pinned ? stage.host_input : m.q4s_cpu_xr.data();
+                                float* cpu_output = pinned ? stage.host_output : m.q4s_cpu_out.data();
+                                if (separate) {
+                                    m.copy->ext_oneapi_submit_barrier({m.cs->ext_oneapi_submit_barrier()});
+                                    scratch_free.reset();  // the copy queue now orders both uses
+                                }
+                                auto input = (separate ? m.copy : m.cs)->memcpy(cpu_input, rotated, input_rows * N * sizeof(float));
+                                if (!pinned) input.wait_and_throw();
+                                if (compact) {
+                                    static std::once_flag announced;
+                                    std::call_once(announced, [] { std::fputs("strata prefill: Q4S CPU row gather active\n", stderr); });
+                                    m.q4s_h_toks.clear();
+                                }
+                                cpu_thr = std::thread([&, compact, pinned, l_cur = l, cpu_input, cpu_output, input]() mutable {
+                                    if (pinned) {
+                                        strata::aux_cpus::pin_current_thread();
+                                        try { input.wait_and_throw(); }
+                                        catch (const sycl::exception&) { cpu_err = true; return; }
+                                    }
                                     using namespace strata::kernels::cpu;
                                     std::vector<ExpertJobMulti> jobs;
                                     jobs.reserve(cpu_exps.size());
@@ -6104,8 +6241,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                         if (jb.blob == nullptr) { cpu_err = true; return; }
                                         jb.nt = c;
                                         for (int32_t r = 0; r < c; ++r) {
-                                            jb.nact[r] = m.q4s_cpu_xr.data() + (size_t) src_h[(size_t) (o + r)] * (size_t) N;
-                                            jb.out[r] = m.q4s_cpu_out.data() + (size_t) (row_at + r) * (size_t) N;
+                                            const int64_t row = compact ? row_at + r : src_h[size_t(o + r)];
+                                            jb.nact[r] = cpu_input + size_t(row) * N;
+                                            jb.out[r] = cpu_output + (size_t) (row_at + r) * (size_t) N;
                                         }
                                         row_at += c;
                                         jobs.push_back(jb);
@@ -6140,6 +6278,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             }
 
                             if (local && (ahead.small || ahead.wide)) {
+                                if (scratch_free) m.copy->ext_oneapi_submit_barrier({*scratch_free});
                                 batches.upload(m, lay, int(l), ahead, nonres_exps, batch_cap);
                                 if (ahead.small && batches.complete && l + 1 < LE) {
                                     // All current inputs are queued. Only the next layer can
@@ -6296,10 +6435,23 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 int64_t row_at = 0;
                                 for (int32_t e : cpu_exps) {
                                     const int32_t o = m.off[(size_t) e], c = m.cnt[(size_t) e];
-                                    m.cs->memcpy(m.Dm + (size_t) o * (size_t) N,
-                                                 m.q4s_cpu_out.data() + (size_t) row_at * (size_t) N,
-                                                 (size_t) c * (size_t) N * sizeof(float));
+                                    if (pinned) {
+                                        for (int j = 0; j < c; ++j) stage.rows[row_at + j] = o + j;
+                                    } else {
+                                        m.cs->memcpy(m.Dm + size_t(o) * N, m.q4s_cpu_out.data() + size_t(row_at) * N,
+                                                     size_t(c) * N * sizeof(float));
+                                    }
                                     row_at += c;
+                                }
+                                if (pinned) {
+                                    const auto* dst = stage.rows;
+                                    const auto* from = reinterpret_cast<const sycl::float4*>(stage.host_output);
+                                    auto* to = reinterpret_cast<sycl::float4*>(m.Dm);
+                                    constexpr int width = 2048 / 4;
+                                    m.cs->parallel_for(sycl::range<1>(row_at * width), [=](sycl::id<1> i) {
+                                        const size_t j = i[0];
+                                        to[size_t(dst[j / width]) * width + j % width] = from[j];
+                                    });
                                 }
                                 stats_.experts_cpu += (int64_t) cpu_exps.size();
                             }

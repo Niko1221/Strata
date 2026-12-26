@@ -2407,7 +2407,7 @@ void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
                          int64_t n_embd,
                          int64_t n_ff,
                          void* stream,
-                         bool force_exact) {
+                         bool force_exact, const int32_t* tiles, int tile_count) {
     if (n_groups <= 0 || n_entries <= 0 || max_group_rows <= 0 || n_embd <= 0 || n_ff <= 0) return;
     sycl::queue& q = *strata::q_of(stream);
     const uint32_t* e8p = get_e8p_table(q);
@@ -2422,10 +2422,10 @@ void q4s_prefill_grouped(const uint8_t* const* grp_ptr_dev,
         if (!force_exact && n_entries / n_groups >= 4) {
             q4s_bmg::prepare_panels<false>(q, grp_ptr_dev, n_groups);
             q4s_bmg::prompt::projection<false>(q, grp_ptr_dev, grp_start_dev, ent_tok_dev, ent_dst_dev,
-                                                n_groups, n_entries, xr_f32, gu_scratch, e8p + 512);
+                                                n_groups, n_entries, xr_f32, gu_scratch, e8p + 512, tiles, tile_count);
             q4s_bmg::prompt_activation(q, grp_ptr_dev, grp_start_dev, n_groups, n_entries, gu_scratch, act_scratch);
             q4s_bmg::prompt::projection<true>(q, grp_ptr_dev, grp_start_dev, ent_tok_dev, ent_dst_dev,
-                                               n_groups, n_entries, act_scratch, out_f32, e8p + 512);
+                                               n_groups, n_entries, act_scratch, out_f32, e8p + 512, tiles, tile_count);
             return;
         }
         q4s_bmg::prepare_panels<true>(q, grp_ptr_dev, n_groups);
