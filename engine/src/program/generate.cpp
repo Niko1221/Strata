@@ -10619,9 +10619,23 @@ int main(int argc, char** argv) {
                             strata::core::vmm_available() &&
                             // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
                             o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+#if defined(STRATA_USE_HIP)
+            // #11426: clear o.kv_grow when elastic K/V is declined (e.g. --kv-resident N --kv-grow or Windows HIP
+            // where VMM is unavailable) so downstream prompt-buffer sizing does not treat --kv-grow as active and
+            // borrow expert cache slots when free VRAM is available.
+            o.kv_grow = on;
+            if (asked && !on) {
+                const char* why = o.kv_resident > 0
+                                      ? "--kv-resident is active"
+                                      : (!strata::core::vmm_available() ? "HIP VMM unavailable on this platform"
+                                                                        : "requires one GPU, a profile, whole K/V in VRAM, every expert in RAM, no --batch/--vram-elastic/--peer-device");
+                std::fprintf(stderr, "strata generate: --kv-grow is off (%s)\n", why);
+            }
+#else
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+#endif
             const char* iv = ::strata::program::RuntimeConfig::value("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
@@ -16292,7 +16306,17 @@ int main(int argc, char** argv) {
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
     // cells and a longer prompt wrote past them (an illegal memory access).
     auto kvg_start = [&](int64_t top) {
+#if defined(STRATA_USE_HIP)
+        // #11426 / #8367: on HIP, enforce a safe minimum expert-cache floor (>= 25% of initial slots, at least 128)
+        // for both GGUF and Q4S (.strata) models so elastic KV growth never evicts nearly all hot VRAM experts;
+        // STRATA_KV_GROW_FLOOR still overrides.
 #if defined(STRATA_HAVE_Q4S)
+        const bool kvg_sk = strata::kernels::cpu::expert_layout().sk;
+#endif
+        if (xcache.slots() > 0) {
+            kvg.floor = std::min<int64_t>(top > 0 ? top : xcache.slots(), std::max<int64_t>(128, xcache.slots() / 4));
+        }
+#elif defined(STRATA_HAVE_Q4S)
         // #8367: for Q4S (.strata), enforce a safe minimum expert-cache floor (>= 25% of initial slots, at least 128)
         // so elastic KV growth never silently evicts 100% of VRAM experts; STRATA_KV_GROW_FLOOR still overrides.
         const bool kvg_sk = strata::kernels::cpu::expert_layout().sk;
@@ -16547,7 +16571,23 @@ int main(int argc, char** argv) {
                 return u * 1048576.0f - (float) rank[(size_t) i];
             };
             const auto& lay = strata::kernels::cpu::expert_layout();
-#if defined(STRATA_HAVE_Q4S)
+#if defined(STRATA_USE_HIP)
+            // #11426: allocate elastic KV growth from free VRAM above reserve BEFORE evicting hot expert cache slots
+            // for all HIP models (GGUF + Q4S), not only Q4S.
+            int64_t need_from_cache = need;
+            {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    const uint64_t keep_b = std::max<uint64_t>((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib), 960ULL) * 1048576ULL + G;
+                    if (free_b > keep_b) {
+                        const int64_t fresh_avail = (int64_t) ((free_b - keep_b) / G);
+                        need_from_cache = std::max<int64_t>(0, need - fresh_avail);
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+#elif defined(STRATA_HAVE_Q4S)
             int64_t need_from_cache = need;
             if (lay.sk) {
                 size_t free_b = 0, total_b = 0;
@@ -16567,7 +16607,7 @@ int main(int argc, char** argv) {
                 for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
                 return k;
             };
-#if defined(STRATA_HAVE_Q4S)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HAVE_Q4S)
             while ((int64_t) kvg.spare.size() + freeable() < need_from_cache && kvg.lo > kvg.floor) {
 #else
             while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {

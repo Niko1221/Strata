@@ -6901,10 +6901,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                         !strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
                                                HC, m.lo, inj_cur, T, D, m.cs)) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                        // Heterogeneous AMD multi-GPU (e.g. RDNA3 gfx1100 + RDNA2 gfx1031): GPU 0 enables
+                        // STRATA_PF_HCDOWN=1 process-wide, while a non-WMMA secondary stage declines it and falls
+                        // back cleanly to the stock HC projection path below.
+                        hcd = false;
+#else
                         err = "prefill: STRATA_PF_HCDOWN could not run the hyper-connection projections";
                         return false;
+#endif
+                    } else {
+                        hcd = true;
                     }
-                    hcd = true;
                 }
                 bool hdown_silu = false;
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
@@ -12284,10 +12292,15 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                 !strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
                                        HC, m.lo, inj_out, T_s, D, cs)) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+                hcd = false;
+#else
                 err = "prefill (suffix batch): STRATA_PF_HCDOWN failed";
                 return false;
+#endif
+            } else {
+                hcd = true;
             }
-            hcd = true;
         }
         if (!hcd && !hdown &&
             !hc_f16_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T_s, LR, D, ldx != D ? ldx : 0, xf16) &&

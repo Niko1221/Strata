@@ -33,6 +33,11 @@ void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void*
 /// host memory) dequantized to fp32, `n_embd` per row (a multiple of 256).
 void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok,
                    int64_t n_embd, float* out, void* stream);
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(__HIPCC__)
+/// Prewarm the iq_kernels HIP code object outside stream capture so the first captured iq_embed_rows launch
+/// does not trigger lazy module loading inside hipStreamBeginCapture (#11418).
+void iq_embed_prewarm_hip();
+#endif
 /// One expert's gate and up matrices (n_ff rows of n_embd each) into the interleaved fp16 layout the prompt path
 /// uses: row 2r = gate row r, row 2r+1 = up row r.  `tail` (device, NVFP4 only): the blob's {s_gate, s_up,
 /// s_down, 0}; gate rows are scaled by s_gate and up rows by s_up (s_down goes on the down matrix: folded into up,

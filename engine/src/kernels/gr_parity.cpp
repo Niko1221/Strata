@@ -28,6 +28,9 @@
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/pdl.hpp"
 #endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/core/r9700_q4.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -702,12 +705,10 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             std::printf("  fused GR Q8_0 multi PDL+graph replay+DSM q8_1, T 1..8: %s\n", q8g_bad ? "FAIL" : "pass");
             bad += q8g_bad;
         }
-#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
         // Default AoS path (STRATA_HC_SOA128=0, STRATA_HC_Q8_FAST=0): the T=1 serial read must be bit-identical to
-        // token 0 of every T=2..8 window. Each token of a window is computed independently, so any per-field diff
-        // here is contraction drift between gr_down_q8_fast_kernel<1, 1, true> and the <T, 4, true> instantiations
-        // in one process (CUDA 13.2/13.3 flipped only T=1 by an ulp in rs). Runs every T and both qinj to
-        // completion, so one width cannot hide the rest.
+        // token 0 of every T=2..8 window (and wider windows up to kFusedGrWideT on HIP/wide builds, N2.3). Each token
+        // of a window is computed independently, so any per-field diff here is contraction drift between T=1 and wider
+        // instantiations in one process. Runs every T and both qinj to completion, so one width cannot hide the rest.
         {
             int t1_bad = 0;
             const char* prev_soa_x = std::getenv("STRATA_HC_SOA128");
@@ -733,6 +734,14 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             set_soa_x("0");
             set_fast_x("0");
             const size_t q1_bytes = (size_t) (N / 32) * 36;   // one token's q8_1 image
+            auto fnv64_bytes = [](const void* data, size_t nbytes, uint64_t h) {
+                const uint8_t* p = static_cast<const uint8_t*>(data);
+                for (size_t i = 0; i < nbytes; ++i) {
+                    h ^= (uint64_t) p[i];
+                    h *= 1099511628211ull;
+                }
+                return h;
+            };
             auto max_diff_x = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
                 float md = 0.0f;
                 for (size_t i = 0; i < n; ++i) md = (std::max)(md, std::fabs(a[i] - b[i]));
@@ -761,33 +770,169 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 }
                 return std::make_pair(std::move(s), std::move(q));
             };
+            std::vector<int> wide_ts;
+            if constexpr (kFusedGrWideT > T) {
+                for (int wt : {9, 12, 16, kFusedGrWideT}) {
+                    if (wt > T && wt <= kFusedGrWideT && (wide_ts.empty() || wide_ts.back() != wt)) wide_ts.push_back(wt);
+                }
+            }
+            const int max_wt = wide_ts.empty() ? T : wide_ts.back();
+            float *dw_r = nullptr, *dw_ro = nullptr, *dw_bo = nullptr, *dw_inj = nullptr;
+            float *dw_lo = nullptr, *dw_rs = nullptr, *dw_io = nullptr, *dw_mx = nullptr, *dw_xn = nullptr;
+            uint8_t* dw_q = nullptr;
+            std::vector<float> wr, wbo, winj;
+            if (max_wt > T) {
+                wr.resize((size_t) max_wt * D);
+                wbo.resize((size_t) max_wt * N);
+                winj.resize((size_t) max_wt * HC);
+                std::memcpy(wr.data(), r.data(), r.size() * sizeof(float));
+                std::memcpy(wbo.data(), bo.data(), bo.size() * sizeof(float));
+                std::memcpy(winj.data(), inj.data(), inj.size() * sizeof(float));
+                for (int t = T; t < max_wt; ++t) {
+                    const int src = t % T;
+                    std::memcpy(wr.data() + (size_t) t * D, r.data() + (size_t) src * D, (size_t) D * sizeof(float));
+                    std::memcpy(wbo.data() + (size_t) t * N, bo.data() + (size_t) src * N, (size_t) N * sizeof(float));
+                    std::memcpy(winj.data() + (size_t) t * HC, inj.data() + (size_t) src * HC, (size_t) HC * sizeof(float));
+                }
+                check(cudaMalloc(&dw_r, wr.size() * sizeof(float)), "t1w R");
+                check(cudaMalloc(&dw_ro, wr.size() * sizeof(float)), "t1w Ro");
+                check(cudaMalloc(&dw_bo, wbo.size() * sizeof(float)), "t1w bo");
+                check(cudaMalloc(&dw_inj, winj.size() * sizeof(float)), "t1w inj");
+                check(cudaMalloc(&dw_lo, (size_t) max_wt * LR * sizeof(float)), "t1w lo");
+                check(cudaMalloc(&dw_rs, (size_t) max_wt * HC * sizeof(float)), "t1w rs");
+                check(cudaMalloc(&dw_io, (size_t) max_wt * HC * sizeof(float)), "t1w io");
+                check(cudaMalloc(&dw_mx, (size_t) max_wt * N * sizeof(float)), "t1w mx");
+                check(cudaMalloc(&dw_xn, (size_t) max_wt * D * sizeof(float)), "t1w xn");
+                check(cudaMalloc(&dw_q, (size_t) max_wt * q1_bytes), "t1w q");
+                check(cudaMemcpy(dw_bo, wbo.data(), wbo.size() * sizeof(float), cudaMemcpyHostToDevice), "t1w cp bo");
+                check(cudaMemcpy(dw_inj, winj.data(), winj.size() * sizeof(float), cudaMemcpyHostToDevice), "t1w cp inj");
+            }
             for (int qinj = 0; qinj < 2; ++qinj) {
                 auto base = run_read_x(1, qinj);
-                for (int tt = 2; tt <= T; ++tt) {
-                    auto win = run_read_x(tt, qinj);
-                    const bool d_ro = std::memcmp(base.first.r_out.data(), win.first.r_out.data(), (size_t) D * 4) != 0;
-                    const bool d_rs = std::memcmp(base.first.rs.data(), win.first.rs.data(), (size_t) HC * 4) != 0;
-                    const bool d_inj = std::memcmp(base.first.inject.data(), win.first.inject.data(), (size_t) HC * 4) != 0;
-                    const bool d_mx = std::memcmp(base.first.mixed.data(), win.first.mixed.data(), (size_t) N * 4) != 0;
-                    const bool d_qimg = std::memcmp(base.second.data(), win.second.data(), q1_bytes) != 0;
+                uint64_t t1_hash = 14695981039346656037ull;
+                t1_hash = fnv64_bytes(base.first.r_out.data(), (size_t) D * 4, t1_hash);
+                t1_hash = fnv64_bytes(base.first.rs.data(), (size_t) HC * 4, t1_hash);
+                t1_hash = fnv64_bytes(base.first.inject.data(), (size_t) HC * 4, t1_hash);
+                t1_hash = fnv64_bytes(base.first.mixed.data(), (size_t) N * 4, t1_hash);
+                t1_hash = fnv64_bytes(base.second.data(), q1_bytes, t1_hash);
+                std::printf("  fused GR AoS default T=1 hash (qinj=%d): 0x%016llx\n", qinj, (unsigned long long) t1_hash);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                const bool r97_wmma_qinj = (qinj == 1) &&
+                                           (strata::core::r9700_q4_hc_wmma() || strata::core::r9700_q4_hc_fp16x2());
+                const int r97_wmma_min_t = strata::core::r9700_q4_dense_wmma_min_t();
+#else
+                const bool r97_wmma_qinj = false;
+                const int r97_wmma_min_t = 999999;
+#endif
+                bool have_wmma_base = false;
+                std::vector<float> wb_ro, wb_rs, wb_io, wb_mx;
+                std::vector<uint8_t> wb_q;
+                auto check_tok0 = [&](int tt, const std::vector<float>& ro, const std::vector<float>& rs_v,
+                                      const std::vector<float>& io, const std::vector<float>& mx,
+                                      const std::vector<uint8_t>& qv, bool wrote_q8, const char* tag) {
+                    if (r97_wmma_qinj && tt >= r97_wmma_min_t) {
+                        if (!have_wmma_base) {
+                            const float md_ro = max_diff_x(base.first.r_out, ro, (size_t) D);
+                            const float md_rs = max_diff_x(base.first.rs, rs_v, (size_t) HC);
+                            const float md_io = max_diff_x(base.first.inject, io, (size_t) HC);
+                            const float md_mx = max_diff_x(base.first.mixed, mx, (size_t) N);
+                            if (md_ro != 0.0f || md_rs > 1e-4f || md_io > 5e-2f || md_mx > 5e-2f) {
+                                std::printf("    *** R9700 fast WMMA %s T=%d qinj=%d exceeds tol vs T=1: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e ***\n",
+                                            tag, tt, qinj, md_ro, md_rs, md_io, md_mx);
+                                ++t1_bad;
+                            }
+                            wb_ro.assign(ro.begin(), ro.begin() + D);
+                            wb_rs.assign(rs_v.begin(), rs_v.begin() + HC);
+                            wb_io.assign(io.begin(), io.begin() + HC);
+                            wb_mx.assign(mx.begin(), mx.begin() + N);
+                            wb_q.assign(qv.begin(), qv.begin() + q1_bytes);
+                            have_wmma_base = true;
+                        } else {
+                            const bool d_ro = std::memcmp(wb_ro.data(), ro.data(), (size_t) D * 4) != 0;
+                            const bool d_rs = std::memcmp(wb_rs.data(), rs_v.data(), (size_t) HC * 4) != 0;
+                            const bool d_inj = std::memcmp(wb_io.data(), io.data(), (size_t) HC * 4) != 0;
+                            const bool d_mx = std::memcmp(wb_mx.data(), mx.data(), (size_t) N * 4) != 0;
+                            const bool d_qimg = wrote_q8 && (std::memcmp(wb_q.data(), qv.data(), q1_bytes) != 0);
+                            if (d_ro || d_rs || d_inj || d_mx || d_qimg) {
+                                std::printf("    *** R9700 fast WMMA %s T=%d qinj=%d token 0 DIFFER vs T=%d: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                            tag, tt, qinj, r97_wmma_min_t,
+                                            max_diff_x(wb_ro, ro, (size_t) D), max_diff_x(wb_rs, rs_v, (size_t) HC),
+                                            max_diff_x(wb_io, io, (size_t) HC), max_diff_x(wb_mx, mx, (size_t) N),
+                                            (int) d_qimg);
+                                ++t1_bad;
+                            }
+                        }
+                        return;
+                    }
+                    const bool d_ro = std::memcmp(base.first.r_out.data(), ro.data(), (size_t) D * 4) != 0;
+                    const bool d_rs = std::memcmp(base.first.rs.data(), rs_v.data(), (size_t) HC * 4) != 0;
+                    const bool d_inj = std::memcmp(base.first.inject.data(), io.data(), (size_t) HC * 4) != 0;
+                    const bool d_mx = std::memcmp(base.first.mixed.data(), mx.data(), (size_t) N * 4) != 0;
+                    const bool d_qimg = wrote_q8 && (std::memcmp(base.second.data(), qv.data(), q1_bytes) != 0);
                     if (d_ro || d_rs || d_inj || d_mx || d_qimg) {
-                        std::printf("    *** AoS default T=1 vs T=%d qinj=%d token 0 DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
-                                    tt, qinj,
-                                    max_diff_x(base.first.r_out, win.first.r_out, (size_t) D),
-                                    max_diff_x(base.first.rs, win.first.rs, (size_t) HC),
-                                    max_diff_x(base.first.inject, win.first.inject, (size_t) HC),
-                                    max_diff_x(base.first.mixed, win.first.mixed, (size_t) N),
-                                    d_qimg);
+                        std::printf("    *** AoS default %s T=1 vs T=%d qinj=%d token 0 DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                    tag, tt, qinj,
+                                    max_diff_x(base.first.r_out, ro, (size_t) D),
+                                    max_diff_x(base.first.rs, rs_v, (size_t) HC),
+                                    max_diff_x(base.first.inject, io, (size_t) HC),
+                                    max_diff_x(base.first.mixed, mx, (size_t) N),
+                                    (int) d_qimg);
                         ++t1_bad;
                     }
+                };
+                for (int tt = 2; tt <= T; ++tt) {
+                    auto win = run_read_x(tt, qinj);
+                    check_tok0(tt, win.first.r_out, win.first.rs, win.first.inject, win.first.mixed, win.second, true, "narrow");
                 }
+                for (int wt : wide_ts) {
+                    std::vector<FusedGrArgs> qa((size_t) wt);
+                    for (int t = 0; t < wt; ++t) {
+                        auto& a = qa[(size_t) t];
+                        a.R = dw_r + (size_t) t * D;
+                        a.R_out = dw_ro + (size_t) t * D;
+                        a.apply = true;
+                        a.bo_prev = dw_bo + (size_t) t * N;
+                        a.inj_prev = dw_inj + (size_t) t * HC;
+                        a.w_norm = d_norm;
+                        a.w_down = d_down;
+                        a.w_up = d_up;
+                        a.w_inject = qinj ? nullptr : d_inject;
+                        a.eps = eps;
+                        a.lo = dw_lo + (size_t) t * LR;
+                        a.rs = dw_rs + (size_t) t * HC;
+                        a.inject_out = dw_io + (size_t) t * HC;
+                        a.mixed = dw_mx + (size_t) t * N;
+                        a.q8_down = d_qd;
+                        a.q8_up = d_qu;
+                        a.q8_inject = qinj ? d_qi : nullptr;
+                        a.q8_mixed = dw_q + (size_t) t * q1_bytes;
+                        a.q8_cnt = d_cnt;
+                    }
+                    check(cudaMemcpyAsync(dw_r, wr.data(), (size_t) wt * D * sizeof(float), cudaMemcpyHostToDevice, stream), "t1w cp R");
+                    check(cudaMemsetAsync(dw_q, 0x5a, (size_t) wt * q1_bytes, stream), "t1w q poison");
+                    const bool wrote = fused_gr_read_multi(qa.data(), wt, dw_xn, stream);
+                    check(cudaStreamSynchronize(stream), "t1w sync");
+                    std::vector<float> w_ro((size_t) D), w_rs((size_t) HC), w_io((size_t) HC), w_mx((size_t) N);
+                    std::vector<uint8_t> w_q(q1_bytes);
+                    check(cudaMemcpy(w_ro.data(), dw_ro, (size_t) D * 4, cudaMemcpyDeviceToHost), "t1w rd ro");
+                    check(cudaMemcpy(w_rs.data(), dw_rs, (size_t) HC * 4, cudaMemcpyDeviceToHost), "t1w rd rs");
+                    check(cudaMemcpy(w_io.data(), dw_io, (size_t) HC * 4, cudaMemcpyDeviceToHost), "t1w rd io");
+                    check(cudaMemcpy(w_mx.data(), dw_mx, (size_t) N * 4, cudaMemcpyDeviceToHost), "t1w rd mx");
+                    check(cudaMemcpy(w_q.data(), dw_q, q1_bytes, cudaMemcpyDeviceToHost), "t1w rd q");
+                    check_tok0(wt, w_ro, w_rs, w_io, w_mx, w_q, wrote, "wide");
+                }
+            }
+            if (max_wt > T) {
+                cudaFree(dw_r); cudaFree(dw_ro); cudaFree(dw_bo); cudaFree(dw_inj);
+                cudaFree(dw_lo); cudaFree(dw_rs); cudaFree(dw_io); cudaFree(dw_mx);
+                cudaFree(dw_xn); cudaFree(dw_q);
             }
             set_soa_x(prev_soa_x ? saved_soa_x.c_str() : nullptr);
             set_fast_x(prev_fast_x ? saved_fast_x.c_str() : nullptr);
-            std::printf("  fused GR AoS default T=1 vs T=2..8 token 0, both qinj: %s\n", t1_bad ? "FAIL" : "pass");
+            std::printf("  fused GR AoS default T=1 vs T=2..%d%s token 0, both qinj: %s\n",
+                        T, wide_ts.empty() ? "" : "+wide", t1_bad ? "FAIL" : "pass");
             bad += t1_bad;
         }
-#endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
         // Opt-in STRATA_HC_SOA128=1 parity:
         //   1. fused_gr_dequant_q8_0 bijection (0-ULP vs AoS for both q8_down and q8_up)
