@@ -46,6 +46,8 @@ constexpr int kSimdSlots = 240;   // 60 CUs x 4 SIMDs (gfx906)
 #define STRATA_QSA_CAS __attribute__((address_space(4)))
 typedef float qsa_f4 __attribute__((ext_vector_type(4)));
 typedef float qsa_f8 __attribute__((ext_vector_type(8)));
+typedef uint32_t qsa_u8 __attribute__((ext_vector_type(8)));
+typedef uint32_t qsa_u16 __attribute__((ext_vector_type(16)));
 
 __device__ __forceinline__ float wave_max64(float v) {
 #pragma unroll
@@ -69,7 +71,7 @@ __device__ __forceinline__ float wave_sum64(float v) {
 // ---------------------------------------------------------------------------------------------------------------------
 // e kernel: scores and chunk softmax
 // ---------------------------------------------------------------------------------------------------------------------
-template <int BW>
+template <int BW, bool FAST = false>
 __global__ void __launch_bounds__(64 * BW) e_kernel(
     const float* __restrict__ q, const int8_t* __restrict__ k_q, const uint16_t* __restrict__ k_scale,
     const int32_t* __restrict__ page_table, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
@@ -160,8 +162,9 @@ __global__ void __launch_bounds__(64 * BW) e_kernel(
 #pragma unroll
                         for (int h = 0; h < kG; ++h) grp[h] = fmaf(kd, qb[h][d], grp[h]);
                     }
-                    // keep the prefetch loads ahead of this block's FMAs
-                    asm volatile("" ::: "memory");
+                    // keep the prefetch loads ahead of this block's FMAs (baseline schedule; FAST lets the
+                    // scheduler pipeline across blocks)
+                    if constexpr (!FAST) asm volatile("" ::: "memory");
                 }
             }
 #pragma unroll
@@ -171,15 +174,202 @@ __global__ void __launch_bounds__(64 * BW) e_kernel(
     float* e_kv = e_base + (long long) qi * stride + (long long) kvh * n_keys * kG;
     const bool valid = row >= 0;
     float ev[kG];
+    if constexpr (!FAST) {
 #pragma unroll
-    for (int h = 0; h < kG; ++h) {
-        const float x = valid ? tot[h] * scale : -FLT_MAX;
-        const float mx = wave_max64(x);
-        const float e = (valid && mx != -FLT_MAX) ? __expf(x - mx) : 0.0f;
-        const float sum = wave_sum64(e);
-        ev[h] = e;
-        if (l == 0) *reinterpret_cast<float2*>(ml_kv + h * mstep + wv * 2) = make_float2(mx, sum);
+        for (int h = 0; h < kG; ++h) {
+            const float x = valid ? tot[h] * scale : -FLT_MAX;
+            const float mx = wave_max64(x);
+            const float e = (valid && mx != -FLT_MAX) ? __expf(x - mx) : 0.0f;
+            const float sum = wave_sum64(e);
+            ev[h] = e;
+            if (l == 0) *reinterpret_cast<float2*>(ml_kv + h * mstep + wv * 2) = make_float2(mx, sum);
+        }
+    } else {
+        // interleave the 8 heads through the max and sum shuffle trees (same per-head arithmetic order,
+        // hides shuffle latency; bit-identical to the sequential epilogue)
+        float x[kG], mx[kG], sum[kG];
+#pragma unroll
+        for (int h = 0; h < kG; ++h) x[h] = valid ? tot[h] * scale : -FLT_MAX;
+#pragma unroll
+        for (int h = 0; h < kG; ++h) mx[h] = x[h];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+            for (int h = 0; h < kG; ++h) mx[h] = fmaxf(mx[h], __shfl_xor(mx[h], o, 64));
+#pragma unroll
+        for (int h = 0; h < kG; ++h) ev[h] = (valid && mx[h] != -FLT_MAX) ? __expf(x[h] - mx[h]) : 0.0f;
+#pragma unroll
+        for (int h = 0; h < kG; ++h) sum[h] = ev[h];
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+            for (int h = 0; h < kG; ++h) sum[h] += __shfl_xor(sum[h], o, 64);
+#pragma unroll
+        for (int h = 0; h < kG; ++h)
+            if (l == 0) *reinterpret_cast<float2*>(ml_kv + h * mstep + wv * 2) = make_float2(mx[h], sum[h]);
     }
+    float* ep = e_kv + (long long) cell * kG;
+    *reinterpret_cast<float4*>(ep) = make_float4(ev[0], ev[1], ev[2], ev[3]);
+    *reinterpret_cast<float4*>(ep + 4) = make_float4(ev[4], ev[5], ev[6], ev[7]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// q8 e path (STRATA_GFX906_QSA_PA_Q8=1): symmetric INT8 q per 64-dim group, transposed for 64-byte scalar
+// loads, scores via V_DOT4_I32_I8 (non-bitwise: q quantization error ~1e-2 rms on the score).  One wave per
+// (query, KV head, 64-cell chunk), 4 waves/SIMD (40-64 VGPR, 92-100 SGPR, no spills).
+// ---------------------------------------------------------------------------------------------------------------------
+__global__ void __launch_bounds__(64) quantize_q8_kernel(const float* __restrict__ q, uint32_t* __restrict__ q8_words,
+                                                         float* __restrict__ qscale, long long stride) {
+    const int l = (int) threadIdx.x;
+    const int h = (int) blockIdx.x;
+    const int kvh = (int) blockIdx.y;
+    const int qi = (int) blockIdx.z;
+    const int d0 = l * 4;
+    const float4 qv = *reinterpret_cast<const float4*>(q + ((long long) qi * (kKV * kG) + kvh * kG + h) * kHD + d0);
+    float m = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) m = fmaxf(m, __shfl_xor(m, o, 64));
+    const float inv = m > 0.0f ? 127.0f / m : 0.0f;
+    const float scale = m > 0.0f ? m / 127.0f : 0.0f;
+    auto qc = [&](float v) -> uint32_t {
+        if (m <= 0.0f) return 0u;
+        int iv = __float2int_rn(v * inv);
+        iv = iv > 127 ? 127 : (iv < -127 ? -127 : iv);
+        return (uint32_t) (uint8_t) (int8_t) iv;
+    };
+    const uint32_t word = qc(qv.x) | (qc(qv.y) << 8) | (qc(qv.z) << 16) | (qc(qv.w) << 24);
+    const int hg = l >> 3;
+    const int j = l & 7;
+    const long long base = (long long) qi * stride;
+    q8_words[base + (long long) kvh * (kG * kHD / 4) + hg * 64 + h * 8 + j] = word;
+    if ((l & 15) == 0) qscale[base + (long long) kvh * (kG * kNSC) + (long long) h * kNSC + (l >> 4)] = scale;
+}
+
+template <int BW, int PFD = 3>
+__global__ void __launch_bounds__(64 * BW) __attribute__((amdgpu_waves_per_eu(4, 4))) e_kernel_q8(
+    const uint32_t* __restrict__ q8_words, const float* __restrict__ qscale,
+    const int8_t* __restrict__ k_q, const uint16_t* __restrict__ k_scale,
+    const int32_t* __restrict__ page_table, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+    float* __restrict__ e_base, float* __restrict__ ml_base, int32_t* __restrict__ row_base,
+    int n_chunks, int n_keys, int cap, long long stride, float scale) {
+    const int l = (int) (threadIdx.x & 63);
+    const int wv = (int) (blockIdx.x * BW + (threadIdx.x >> 6));
+    if (wv >= n_chunks) return;
+    const int kvh = (int) blockIdx.y;
+    const int qi = (int) blockIdx.z;
+    const int32_t* strow = steps + (long long) qi * kStepCount;
+    const int n_ids = *(const STRATA_QSA_CAS int32_t*) (strow + kStepWidth);
+    const int c0 = wv * kCH;
+    const int cell = c0 + l;
+    float* ml_kv = ml_base + (long long) qi * stride + (long long) kvh * kG * n_chunks * 2;
+    const long long mstep = (long long) n_chunks * 2;
+    if (c0 >= n_ids) {
+        if (l == 0) {
+#pragma unroll
+            for (int h = 0; h < kG; ++h) *reinterpret_cast<float2*>(ml_kv + h * mstep + wv * 2) = make_float2(-FLT_MAX, 0.0f);
+        }
+        return;
+    }
+    long long row = -1;
+    if (cell < n_ids) {
+        const int32_t* idrow = ids + (long long) qi * cap;
+        const int id = idrow[cell];
+        const long long page = (long long) page_table[id >> 2];
+        if (page >= 0) row = (page * kKV + kvh) * 4 + (id & 3);
+    }
+    int32_t* rows_kv = row_base + (long long) qi * stride + (long long) kvh * n_keys;
+    rows_kv[cell] = row >= 0 ? (int32_t) (row * kHD) : 0;
+    float tot[kG];
+#pragma unroll
+    for (int h = 0; h < kG; ++h) tot[h] = 0.0f;
+    if (row >= 0) {
+        const uint2 sraw = *reinterpret_cast<const uint2*>(k_scale + row * kNSC);
+        const float sc[4] = {__half2float(__ushort_as_half((uint16_t) (sraw.x & 0xffffu))),
+                             __half2float(__ushort_as_half((uint16_t) (sraw.x >> 16))),
+                             __half2float(__ushort_as_half((uint16_t) (sraw.y & 0xffffu))),
+                             __half2float(__ushort_as_half((uint16_t) (sraw.y >> 16)))};
+        const uint8_t* krow = reinterpret_cast<const uint8_t*>(k_q + row * kHD);
+        const STRATA_QSA_CAS uint32_t* qw_base =
+            (const STRATA_QSA_CAS uint32_t*) (q8_words + (long long) qi * stride + (long long) kvh * (kG * kHD / 4));
+        const STRATA_QSA_CAS float* qsp =
+            (const STRATA_QSA_CAS float*) (qscale + (long long) qi * stride + (long long) kvh * (kG * kNSC));
+        constexpr int R = PFD + 1;
+        uint32_t raw[R][8];
+#pragma unroll
+        for (int p = 0; p < PFD; ++p) {
+            const int hbn = p * 32;
+            const uint4 r0 = *reinterpret_cast<const uint4*>(krow + hbn + 0);
+            const uint4 r1 = *reinterpret_cast<const uint4*>(krow + hbn + 16);
+            raw[p][0] = r0.x; raw[p][1] = r0.y; raw[p][2] = r0.z; raw[p][3] = r0.w;
+            raw[p][4] = r1.x; raw[p][5] = r1.y; raw[p][6] = r1.z; raw[p][7] = r1.w;
+        }
+        int dot[kG];
+#pragma unroll
+        for (int h = 0; h < kG; ++h) dot[h] = 0;
+#pragma unroll
+        for (int hg = 0; hg < 8; ++hg) {
+            const int nbg = hg + PFD;
+            if (nbg < 8) {
+                const int hbn = nbg * 32;
+                const uint4 r0 = *reinterpret_cast<const uint4*>(krow + hbn + 0);
+                const uint4 r1 = *reinterpret_cast<const uint4*>(krow + hbn + 16);
+                uint32_t* rr = raw[nbg % R];
+                rr[0] = r0.x; rr[1] = r0.y; rr[2] = r0.z; rr[3] = r0.w;
+                rr[4] = r1.x; rr[5] = r1.y; rr[6] = r1.z; rr[7] = r1.w;
+            }
+            uint32_t qw[kG][8];
+#pragma unroll
+            for (int p = 0; p < kG / 2; ++p) {
+                const qsa_u16 v = *(const STRATA_QSA_CAS qsa_u16*) (qw_base + hg * 64 + p * 16);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    qw[2 * p][j] = v[j];
+                    qw[2 * p + 1][j] = v[8 + j];
+                }
+            }
+            const uint32_t* kr = raw[hg % R];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t kw = kr[w];
+#pragma unroll
+                for (int h = 0; h < kG; ++h)
+                    dot[h] = __builtin_amdgcn_sdot4((int) kw, (int) qw[h][w], dot[h], false);
+            }
+            if (hg & 1) {
+                const int g = hg >> 1;
+                float qs[kG];
+#pragma unroll
+                for (int h = 0; h < kG; ++h) qs[h] = qsp[h * kNSC + g];
+#pragma unroll
+                for (int h = 0; h < kG; ++h) {
+                    tot[h] = fmaf((float) dot[h] * qs[h], sc[g], tot[h]);
+                    dot[h] = 0;
+                }
+            }
+        }
+    }
+    float* e_kv = e_base + (long long) qi * stride + (long long) kvh * n_keys * kG;
+    const bool valid = row >= 0;
+    float x[kG], mx[kG], sum[kG], ev[kG];
+#pragma unroll
+    for (int h = 0; h < kG; ++h) x[h] = valid ? tot[h] * scale : -FLT_MAX;
+#pragma unroll
+    for (int h = 0; h < kG; ++h) mx[h] = x[h];
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+        for (int h = 0; h < kG; ++h) mx[h] = fmaxf(mx[h], __shfl_xor(mx[h], o, 64));
+#pragma unroll
+    for (int h = 0; h < kG; ++h) ev[h] = (valid && mx[h] != -FLT_MAX) ? __expf(x[h] - mx[h]) : 0.0f;
+#pragma unroll
+    for (int h = 0; h < kG; ++h) sum[h] = ev[h];
+#pragma unroll
+    for (int o = 32; o > 0; o >>= 1)
+#pragma unroll
+        for (int h = 0; h < kG; ++h) sum[h] += __shfl_xor(sum[h], o, 64);
+#pragma unroll
+    for (int h = 0; h < kG; ++h)
+        if (l == 0) *reinterpret_cast<float2*>(ml_kv + h * mstep + wv * 2) = make_float2(mx[h], sum[h]);
     float* ep = e_kv + (long long) cell * kG;
     *reinterpret_cast<float4*>(ep) = make_float4(ev[0], ev[1], ev[2], ev[3]);
     *reinterpret_cast<float4*>(ep + 4) = make_float4(ev[4], ev[5], ev[6], ev[7]);
@@ -401,6 +591,14 @@ inline bool try_launch(const float* q, const QsaAttnPools& p, const int32_t* ids
         const char* v = std::getenv("STRATA_GFX906_QSA_PA_MIN_NQ");
         return (v && v[0]) ? std::atoi(v) : 8;
     }();
+    static const bool e_fast = [] {
+        const char* v = std::getenv("STRATA_GFX906_QSA_PA_E_FAST");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    static const bool q8_env = [] {
+        const char* v = std::getenv("STRATA_GFX906_QSA_PA_Q8");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
     if (n_q < min_nq || n_q > 65535) return false;
     if (s.head_dim != kHD || s.n_head != kKV * kG || s.n_head_kv != kKV || s.page_size != 4) return false;
     if (!p.k_q || !p.v_q || !p.k_scale || !p.v_scale || !p.page_table) return false;
@@ -412,8 +610,19 @@ inline bool try_launch(const float* q, const QsaAttnPools& p, const int32_t* ids
     const long long base_used = (long long) kKV * ((long long) n_keys * kG + (long long) kG * n_chunks * 2 +
                                                    (long long) (n_chunks + 1) * kG + n_keys);
     const long long part_one = (long long) kKV * kG * kHD;
-    if (stride - base_used < part_one) return false;
-    const int max_splits = (int) std::min<long long>(32, (stride - base_used) / part_one);
+    constexpr long long kQ8Words = (long long) kKV * kG * (kHD / 4);
+    constexpr long long kQScaleFloats = (long long) kKV * kG * kNSC;
+    // quantized-q path needs 64-byte alignment for the 64-byte scalar q loads; scratch stride is a multiple of
+    // 16 floats (chunks * 4128 + 64) and base_used is a multiple of 16 floats, so both regions are 64-byte aligned.
+    const bool use_q8 = q8_env && (stride % 16 == 0);
+    long long part_off = base_used;
+    long long q8_off = base_used;
+    if (use_q8) {
+        q8_off = (base_used + 15) & ~15LL;
+        part_off = (q8_off + kQ8Words + kQScaleFloats + 15) & ~15LL;
+    }
+    if (stride - part_off < part_one) return false;
+    const int max_splits = (int) std::min<long long>(32, (stride - part_off) / part_one);
     int best_s = 1;
     long long best_cost = 1LL << 60;
     // the v kernel runs 3 waves per SIMD (71 VGPR, 32 SGPR), so a round holds 3x the SIMD count in waves
@@ -434,10 +643,26 @@ inline bool try_launch(const float* q, const QsaAttnPools& p, const int32_t* ids
     float* wd_base = ml_base + (long long) kKV * kG * n_chunks * 2;
     int32_t* row_base = reinterpret_cast<int32_t*>(wd_base + (long long) kKV * (n_chunks + 1) * kG);
     float* part_base = reinterpret_cast<float*>(row_base + (long long) kKV * n_keys);
+    if (use_q8) part_base = scratch + part_off;
     constexpr int BW = 3;
     const dim3 egrid((unsigned) ((n_chunks + BW - 1) / BW), (unsigned) kKV, (unsigned) n_q);
-    e_kernel<BW><<<egrid, dim3(64 * BW), 0, st>>>(q, p.k_q, p.k_scale, p.page_table, ids, steps, e_base, ml_base,
-                                                 row_base, n_chunks, n_keys, (int) cap, stride, scale);
+    if (use_q8) {
+        uint32_t* q8_words = reinterpret_cast<uint32_t*>(scratch + q8_off);
+        float* qscale = scratch + q8_off + kQ8Words;
+        const dim3 qgrid((unsigned) kG, (unsigned) kKV, (unsigned) n_q);
+        quantize_q8_kernel<<<qgrid, dim3(64), 0, st>>>(q, q8_words, qscale, stride);
+        e_kernel_q8<BW><<<egrid, dim3(64 * BW), 0, st>>>(q8_words, qscale, p.k_q, p.k_scale, p.page_table, ids,
+                                                        steps, e_base, ml_base, row_base, n_chunks, n_keys,
+                                                        (int) cap, stride, scale);
+    } else if (e_fast) {
+        e_kernel<BW, true><<<egrid, dim3(64 * BW), 0, st>>>(q, p.k_q, p.k_scale, p.page_table, ids, steps, e_base,
+                                                           ml_base, row_base, n_chunks, n_keys, (int) cap, stride,
+                                                           scale);
+    } else {
+        e_kernel<BW, false><<<egrid, dim3(64 * BW), 0, st>>>(q, p.k_q, p.k_scale, p.page_table, ids, steps, e_base,
+                                                            ml_base, row_base, n_chunks, n_keys, (int) cap, stride,
+                                                            scale);
+    }
     const unsigned wrows = (unsigned) (n_q * (kKV * kG));
     w_kernel<<<wrows, dim3(64), 0, st>>>(ml_base, wd_base, n_chunks, stride);
     const dim3 vgrid((unsigned) best_s, (unsigned) kKV, (unsigned) n_q);
