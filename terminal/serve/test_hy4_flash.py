@@ -416,8 +416,9 @@ def test_hy4_flash_does_not_run_qwen_argument_rewriters():
     with mock.patch("serve.server.drafting.apply", side_effect=AssertionError("Qwen drafter")), \
          mock.patch("serve.server.vram_fit.fit_start", side_effect=AssertionError("Qwen fit")):
         assert engine_args(cfg) == cfg["args"]
-    with pytest.raises(ValueError, match="one inference slot"):
-        engine_args({**cfg, "parallel": 2})
+        # Plan-2 G1: multi-slot hy4-flash configs are accepted (no stale single-slot ValueError)
+        # and still bypass Qwen argument rewriters.
+        assert engine_args({**cfg, "parallel": 2})[:2] == cfg["args"]
 
 
 def png(size, color):

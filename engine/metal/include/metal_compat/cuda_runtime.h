@@ -144,6 +144,10 @@ inline cudaError_t cudaDeviceGetP2PAttribute(int* v, cudaDeviceP2PAttr, int, int
 }
 
 // ---- memory and copies
+// Deferred command buffer batched by mtl_rt for strata_ds4: commit before host read/copy.
+extern "C" void ds4_metal_flush();
+extern "C" void ds4_metal_kick();
+
 template <class T> inline cudaError_t cudaMalloc(T** p, size_t n) { return strata::gpu::malloc_device(p, n); }
 inline cudaError_t cudaFree(void* p) { return strata::gpu::free_device(p); }
 template <class T> inline cudaError_t cudaHostAlloc(T** p, size_t n, unsigned f) { return strata::gpu::host_alloc(p, n, f); }

@@ -19,10 +19,10 @@ test('the web page sets dir=rtl for Hebrew only', () => {
 
 test('the send arrow is mirrored in a right-to-left page, in the app and on the web page', () => {
   const app = read('../src/styles/app.css');
-  const web = read('../../../terminal/serve/web/app.css');
+  const webHtml = read('../../../terminal/serve/web/index.html');
   assert.match(app, /\[dir="rtl"\]\s+\.st-icon:has\(> use\[href\$="#i-send"\]\)\s*\{\s*transform:\s*scaleX\(-1\);?\s*\}/);
-  assert.match(web, /\[dir="rtl"\]\s+\.st-btn--send\s+\.st-icon\s*\{\s*transform:\s*scaleX\(-1\);?\s*\}/);
   // nothing mirrors it for left-to-right pages
   assert.equal([...app.matchAll(/i-send[^{]*\{[^}]*scaleX\(-1\)/g)].length, 1, 'one rule in the app, the right-to-left one');
-  assert.equal([...web.matchAll(/\.st-btn--send[^{]*\{[^}]*scaleX\(-1\)/g)].length, 1, 'one rule on the web page, the right-to-left one');
+  // The redesigned standalone web UI uses the symmetric vertical #i-arrow-up icon on #send-btn (direction-neutral in RTL/LTR).
+  assert.match(webHtml, /id="send-btn"[\s\S]*?#i-arrow-up/);
 });

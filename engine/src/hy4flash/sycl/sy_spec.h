@@ -9,6 +9,7 @@
 #include <functional>
 
 #include "sy_dfly2.h"
+#include "sy_mtp42.h"
 
 namespace hy4s {
 
@@ -122,6 +123,7 @@ public:
 
     bool plain_step(std::vector<int32_t>& tok, int a, int& nx, std::string& err, const SampleOpts* samp = nullptr, std::mt19937_64* rng = nullptr) {
         if (!r.forward_chunk(tok.data(), a, 1, err)) return false;
+        if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), a + 1);
         r.head(1, 0);
         d.snap_h(0);
         nx = sample_host_row0(samp, tok, rng);
@@ -237,6 +239,10 @@ public:
             if (is_branched) ++S.tree_steps;
 
             // Verify tree (or linear fast path when !is_branched)
+            // Save 30x512 SWA ring slots + Engram 2-token carry BEFORE verify writes so rejected tail slots
+            // roll back 100% bit-exact even across 511/512/513 SWA wrap boundaries!
+            r.swa_journal.save(r.kcache, a, T);
+            const EngramCarry eng_carry_saved = r.gguf_engram_ready ? r.gguf_eng.save_carry() : EngramCarry{};
             const double tv0 = now_s();
             std::vector<std::pair<std::string, std::vector<float>>> wtap;
             const bool dfly_cap_saved = r.dfly_cap;
@@ -328,6 +334,11 @@ public:
             }
             d.snap_h(u);
             if (is_branched) r.commit_tree_path(a, path, n);
+            // Restore any overwritten SWA ring slots beyond the accepted prefix [a .. a + n]
+            r.swa_journal.rollback(r.kcache, n + 1);
+            if (r.gguf_engram_ready) {
+                if (n + 1 < T) r.gguf_eng.restore_carry(eng_carry_saved);
+            }
 
             // Calibrate confidence buckets on primary accepted/rejected children along the traversed path
             for (int depth = 1; depth <= n; ++depth) {
@@ -399,6 +410,7 @@ public:
             fwd = a + 1 + n;
             bool alive = true;
             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
+            if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), a + 1 + n);
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int)tok.size());
             const double itms = (now_s() - ti0) * 1000.0;

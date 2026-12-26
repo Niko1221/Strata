@@ -14,7 +14,7 @@
  *   - it never implements Stop by killing the Harness (that would cancel every other chat);
  *   - it never holds a secret outside the environment of the agent process it starts.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -657,7 +657,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const isQwen4Route = route.kind === 'local' && (/^qwen4-35b-a3b/i.test(String(route.modelId ?? '')) || route.arch === 'qwen4exp_q4_lite');   // Qwen4-35B-A3B: four levels (profile.mjs QWEN4_LOCAL_EFFORTS), High is its own default
     const isNemoRoute = route.kind === 'local' && (/^nemochonk/i.test(String(route.modelId ?? '')) || route.arch === 'nemochonk');   // NemoChonk-Nano-95B-A7B: three levels (profile.mjs NEMOCHONK_LOCAL_EFFORTS), High is its own default
     const isGlimmerRoute = route.kind === 'local' && (/^(?:muse-glimmer|glimmer-)/i.test(String(route.modelId ?? '')) || route.arch === 'muse-glimmer');   // Meta Muse-Glimmer 1.5: four levels (low/medium/high/xhigh), X-High is its own default
-    const rawLevel = effortOf(thinking ?? (isGlimmerRoute ? 'X-High' : isNemoRoute || isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
+    const isDsv41Route = route.kind === 'local' && (/^deepseek(?:-v4\.1-flash|41)/i.test(String(route.modelId ?? '')) || /^deepseek/i.test(String(route.arch ?? '')));   // DeepSeek-V4.1-Flash-1214: High is its own default (thinking ON)
+    const rawLevel = effortOf(thinking ?? (isGlimmerRoute ? 'X-High' : isDsv41Route || isNemoRoute || isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
     const level = (isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
     // Response settings the Harness cannot send itself (the thinking budget, the Expert sampling) go through this host's forwarding
     // endpoint, on a copy of the route; with every setting at its default the route is used directly, as before.
@@ -2285,15 +2286,33 @@ ${note.text}
     if (r) { r.events?.close(); r.gw.close(); await r.hp.stop(); }
   }
 
+  function removeHarnessSessionDir(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId || sessionId.includes('..') || !/^[A-Za-z0-9._-]+$/.test(sessionId)) return;
+    const sessionsRoot = join(home, 'sessions');
+    if (!existsSync(sessionsRoot)) return;
+    const targetName = `session-${sessionId}`;
+    let entries;
+    try { entries = readdirSync(sessionsRoot, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const candidate = join(sessionsRoot, entry.name, targetName);
+      try {
+        if (existsSync(candidate)) rmSync(candidate, { recursive: true, force: true });
+      } catch { /* best-effort cleanup (e.g. Windows file locks) */ }
+    }
+  }
+
   /** Let go of a chat's Harness session mapping (a task starts every run in a session of its own). */
   function forget(chatId) {
     if (chats.get(chatId)?.turn) return;
+    const sessionId = sessionMap[chatId]?.sessionId ?? null;
     chats.get(chatId)?.wake?.close();
     const li = lastLru.indexOf(chatId);
     if (li >= 0) lastLru.splice(li, 1);
     delete sessionMap[chatId];
     chats.delete(chatId);
     persist();
+    if (sessionId) removeHarnessSessionDir(sessionId);
     scheduleIdleReap();
   }
 

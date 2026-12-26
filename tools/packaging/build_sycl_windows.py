@@ -124,7 +124,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--oneapi", required=True, help="the Intel oneAPI folder (setvars.bat, compiler/latest/bin; DPC++ icx 2026.x)")
     ap.add_argument("--vcvars", required=True, help="vcvars64.bat of Visual Studio")
-    ap.add_argument("--aot", default="bmg-g31", help="the AOT device list of the GPU code, e.g. bmg-g31 (Arc Pro B70); the Windows package has no SPIR-V fallback")
+    ap.add_argument("--aot", default="bmg-g31,bmg-g21", help="the AOT device list of the GPU code, e.g. bmg-g31,bmg-g21 (Arc Pro B70 + Arc B580); the Windows package has no SPIR-V fallback")
     ap.add_argument("--exe", type=Path, default=None, help="package this strata.exe instead of building (its build must be the Windows no-oneMKL one)")
     ap.add_argument("--build-dir", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)

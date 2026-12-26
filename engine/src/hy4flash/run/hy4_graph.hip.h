@@ -1350,7 +1350,7 @@ public:
 #if HY4_MMA && !HY4_CUDA
         static const bool allow_w16 = !getenv("HY4_NO_W16") && skd::is_gfx12_device();
         // On RDNA4 (gfx12), dequant S_K -> FP16 once when the FP16 weight fits in the 64 MB Infinity Cache (<= 48 MiB)
-        if (allow_w16 && w16 && M >= 256 && t.fmt != FMT_Q8ROW && skd::int8_wmma_mode() == 0 && (size_t)t.rows() * t.cols() * 2 <= (48ull << 20)) {
+        if (allow_w16 && w16 && M >= 256 && !is_gguf_fmt(t.fmt) && t.fmt != FMT_F32 && t.fmt != FMT_Q8ROW && skd::int8_wmma_mode() == 0 && (size_t)t.rows() * t.cols() * 2 <= (48ull << 20)) {
             linear_h_dequant_f16(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M, w16);
             return;
         }
@@ -1384,6 +1384,12 @@ public:
         const char* e = getenv("HY4_TUNE");
         tune = e ? atoi(e) : TUNE_DEFAULT;
         if (tune == 0) return;
+        if (g.is_gguf) {
+            // GGUF weights use dedicated GGUF decode/prefill kernels (not S_K LinMulti / S_K TN_ROUTE).
+            tune &= ~(TN_ROUTE | TN_ENG);
+            fprintf(stderr, "[tune] GGUF mode: HY4_TUNE=%d (arch=%s)\n", tune, gq::hip_arch_label(gq::hip_device_arch()));
+            return;
+        }
         slot_rec = dalloc<ExpertDev>(16);
         HCK(hipMemset(moe_ws_dec, 0, moe_ws_bytes(8)));  // the one-token expert kernels keep their column tickets in the (otherwise unused) `fill` table of the workspace
         if (engram_ready && emeta.layers.size() >= 4) {
@@ -1448,6 +1454,7 @@ public:
     }
 
     bool init(const std::string& engram_path, std::string& err) {
+        skd::moe_gguf_mode() = g.is_gguf ? 1 : 0;
         HCK(hipStreamCreate(&st));
         int T = Tc;
         d_ids = dalloc<int32_t>(T);
@@ -1575,7 +1582,11 @@ public:
             d_zcpu_dirty = false;
             HCK(hipEventCreateWithFlags(&ev_hyb, hipEventDisableTiming));
             int nth = getenv("HY4_CPU_THREADS") ? atoi(getenv("HY4_CPU_THREADS")) : CpuExperts::default_threads();
-            if (!cpu.init(g.path, nth, &g.cpu_mask, err)) return false;
+            if (g.is_gguf) {
+                if (!cpu.init_gguf(g.path, nth, g.gguf_expert_locs, &g.cpu_mask, err)) return false;
+            } else {
+                if (!cpu.init(g.path, nth, &g.cpu_mask, err)) return false;
+            }
             if (!g.cold_mask.empty()) {
 #if HY4_COLD_API
                 if (!cpu.set_cold_experts(g.cold_mask, err)) return false;
@@ -1669,8 +1680,35 @@ public:
             wv_layer = dalloc<__half>((size_t)max_NH * 256 * 512);
         }
         // engram
-        if (!load_engram_meta_file(g.path, emeta, err)) return false;
-        if (!engram_path.empty()) {
+        if (g.is_gguf) {
+            emeta = EngramMeta{};
+            const EngramCfg& ec = g.man.e;
+            emeta.n_mod = ec.n_mod;
+            emeta.n_gram = ec.n_gram;
+            emeta.n_head = ec.n_head;
+            emeta.layers = ec.layers;
+            emeta.pad_id = ec.pad_id;
+            emeta.token_map.resize(ec.token_map.size());
+            for (size_t i = 0; i < ec.token_map.size(); ++i) emeta.token_map[i] = (int32_t)ec.token_map[i];
+            if (emeta.pad_id >= 0 && (size_t)emeta.pad_id < emeta.token_map.size())
+                emeta.pad_cid = emeta.token_map[(size_t)emeta.pad_id];
+            if (ec.mult.size() >= 12 && ec.primes.size() >= 64 && ec.offs.size() >= 64) {
+                int64_t tot_r = 0;
+                for (int a = 0; a < 4; ++a) {
+                    for (int b = 0; b < 3; ++b) emeta.mult[a][b] = ec.mult[(size_t)a * 3 + b];
+                    for (int h = 0; h < 16; ++h) {
+                        emeta.primes[a][h] = ec.primes[(size_t)a * 16 + h];
+                        emeta.offsets[a][h] = ec.offs[(size_t)a * 16 + h];
+                        tot_r += (int64_t)emeta.primes[a][h];
+                    }
+                }
+                emeta.total_rows = tot_r;
+            }
+        } else {
+            if (!load_engram_meta_file(g.path, emeta, err)) return false;
+        }
+        const std::string eff_engram = engram_path.empty() ? g.gguf_shard2_path : engram_path;
+        if (!eff_engram.empty()) {
             // seed bound to the shard: pass the Section 2 bytes; scale default LRU cache down on tight RAM hosts
             size_t lru_rows = ENGRAM_DEFAULT_LRU_ROWS;
             if (const char* ecm = getenv("HY4_ENGRAM_CACHE_MIB")) {
@@ -1685,7 +1723,7 @@ public:
                 fprintf(stderr, "[engram] auto cache %.0f MiB (RAM %.0f GiB) -> %zu LRU rows\n",
                         lru_rows * 116.0 / 1048576.0, rlim, lru_rows);
             }
-            if (!eio.open(engram_path, g.seed.data(), g.seed.size(), lru_rows, 16, 8, err)) return false;
+            if (!eio.open(eff_engram, g.seed.data(), g.seed.size(), lru_rows, 16, 8, err)) return false;
             engram_ready = true;
         }
         for (int mo = 0; mo < 4; ++mo) {
@@ -1697,20 +1735,28 @@ public:
             e.egate = dalloc<float>(4 * HID);
             e.pre_gamma = dalloc<float>(HID);
             e.hcs = dalloc<float>(4 * HID);
-            for (int ch = 0; ch < 16; ++ch)
-                HCK(hipMemcpy(e.lnw + ch * 96, tw(p + ".lookup_per_head_norms." + std::to_string(ch) + ".weight"), 96 * 4, hipMemcpyDeviceToDevice));
-            for (int j = 0; j < 4; ++j) {
-                HCK(hipMemcpy(e.kvb + j * HID, tw(p + ".key_projs." + std::to_string(j) + ".bias"), HID * 4, hipMemcpyDeviceToDevice));
-                HCK(hipMemcpy(e.hcs + j * HID, tw(p + ".unified_per_hc_scales." + std::to_string(j)), HID * 4, hipMemcpyDeviceToDevice));
-                // egate = norm_key * norm_query: computed on host
-                std::vector<float> nk(HID), nq(HID), gg(HID);
-                HCK(hipMemcpy(nk.data(), tw(p + ".norm_key." + std::to_string(j) + ".weight"), HID * 4, hipMemcpyDeviceToHost));
-                HCK(hipMemcpy(nq.data(), tw(p + ".norm_query." + std::to_string(j) + ".weight"), HID * 4, hipMemcpyDeviceToHost));
-                for (int d = 0; d < HID; ++d) gg[d] = nk[d] * nq[d];
-                HCK(hipMemcpy(e.egate + j * HID, gg.data(), HID * 4, hipMemcpyHostToDevice));
+            if (g.is_gguf) {
+                HCK(hipMemcpy(e.lnw, tw(p + ".engram_lookup_norm.weight"), 16 * 96 * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.kvb, tw(p + ".engram_kv_b.weight"), 5 * HID * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.egate, tw(p + ".engram_gate.weight"), 4 * HID * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.hcs, tw(p + ".engram_hc_scale.weight"), 4 * HID * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.pre_gamma, tw(p + ".unified_pre_gamma"), HID * 4, hipMemcpyDeviceToDevice));
+            } else {
+                for (int ch = 0; ch < 16; ++ch)
+                    HCK(hipMemcpy(e.lnw + ch * 96, tw(p + ".lookup_per_head_norms." + std::to_string(ch) + ".weight"), 96 * 4, hipMemcpyDeviceToDevice));
+                for (int j = 0; j < 4; ++j) {
+                    HCK(hipMemcpy(e.kvb + j * HID, tw(p + ".key_projs." + std::to_string(j) + ".bias"), HID * 4, hipMemcpyDeviceToDevice));
+                    HCK(hipMemcpy(e.hcs + j * HID, tw(p + ".unified_per_hc_scales." + std::to_string(j)), HID * 4, hipMemcpyDeviceToDevice));
+                    // egate = norm_key * norm_query: computed on host
+                    std::vector<float> nk(HID), nq(HID), gg(HID);
+                    HCK(hipMemcpy(nk.data(), tw(p + ".norm_key." + std::to_string(j) + ".weight"), HID * 4, hipMemcpyDeviceToHost));
+                    HCK(hipMemcpy(nq.data(), tw(p + ".norm_query." + std::to_string(j) + ".weight"), HID * 4, hipMemcpyDeviceToHost));
+                    for (int d = 0; d < HID; ++d) gg[d] = nk[d] * nq[d];
+                    HCK(hipMemcpy(e.egate + j * HID, gg.data(), HID * 4, hipMemcpyHostToDevice));
+                }
+                HCK(hipMemcpy(e.kvb + 4 * HID, tw(p + ".value_proj.bias"), HID * 4, hipMemcpyDeviceToDevice));
+                HCK(hipMemcpy(e.pre_gamma, tw(p + ".unified_pre_gamma"), HID * 4, hipMemcpyDeviceToDevice));
             }
-            HCK(hipMemcpy(e.kvb + 4 * HID, tw(p + ".value_proj.bias"), HID * 4, hipMemcpyDeviceToDevice));
-            HCK(hipMemcpy(e.pre_gamma, tw(p + ".unified_pre_gamma"), HID * 4, hipMemcpyDeviceToDevice));
             d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * 100);
             d_evalid[mo] = dalloc<uint8_t>((size_t)Tc * 16);
         }
@@ -1785,10 +1831,23 @@ public:
     EPrep* ep_rest = nullptr;
     EPrep ep[2];
     int ep_next = 0;
+    EngramCarry engram_carry;
     const int32_t* pf_eng_tok = nullptr;  // upfront whole-prompt Engram prefetch: kicks next chunk at Layer 11 while GPU runs Layers 11..41
     int pf_eng_total = 0;
     double t_engram_wait = 0, t_eng_issue = 0, t_eng_prep = 0;
     int n_eng_dec = 0;
+
+    // Cleanly cancel/drain any in-flight speculative Engram SSD prefetch and restore 2-token chunk carry on draft rewind.
+    void cancel_engram_prefetch(const int32_t* tok_history = nullptr, int committed_pos = -1) {
+        ep_rest = nullptr;
+        for (int s = 0; s < 2; ++s) {
+            if (ep[s].fut.valid()) ep[s].fut.wait();
+            ep[s].pending = false;
+            ep[s].p0 = -1;
+            ep[s].T = 0;
+        }
+        if (committed_pos >= 0) engram_carry.sync_from_history(tok_history, committed_pos);
+    }
 
     void ep_alloc() {
         for (int s = 0; s < 2; ++s) {
@@ -1800,6 +1859,7 @@ public:
     void ep_compute(EPrep* e, const int32_t* tok_all, int p0, int T) {
         std::string err;
         e->ok = true;
+        const size_t rb = eio.row_bytes();
         auto hash_mo = [&](int mo, uint64_t* dst_ids, uint8_t* dst_val) {
             if (e->tree.M > 0) engram_hash_tree(emeta, mo, tok_all, p0, e->tree.tok, e->tree.parent, T, dst_ids, dst_val);
             else engram_hash(emeta, mo, tok_all, p0, p0 + T, dst_ids, dst_val);
@@ -1811,9 +1871,9 @@ public:
                 auto fetch_modules = [&](int m0, int m1) -> bool {
                     std::vector<uint64_t> ids((size_t)(m1 - m0) * per);
                     for (int mo = m0; mo < m1; ++mo) hash_mo(mo, ids.data() + (size_t)(mo - m0) * per, e->valid + (size_t)mo * Tc * 16);
-                    std::vector<uint8_t> tmp(ids.size() * 100);
+                    std::vector<uint8_t> tmp(ids.size() * rb);
                     if (!eio.fetch_raw(ids.data(), ids.size(), tmp.data(), err)) return false;
-                    for (int mo = m0; mo < m1; ++mo) std::memcpy(e->raw + (size_t)mo * Tc * 16 * 100, tmp.data() + (size_t)(mo - m0) * per * 100, per * 100);
+                    for (int mo = m0; mo < m1; ++mo) std::memcpy(e->raw + (size_t)mo * Tc * 16 * rb, tmp.data() + (size_t)(mo - m0) * per * rb, per * rb);
                     return true;
                 };
                 if (!fetch_modules(0, 1)) { e->ok = false; e->err = err; e->ok_rest = false; e->pm0.set_value(); return; }
@@ -1828,7 +1888,7 @@ public:
                 e->pm0.set_value();
                 for (int mo = 1; mo < 4; ++mo) {
                     hash_mo(mo, ids.data(), e->valid + (size_t)mo * Tc * 16);
-                    if (!eio.fetch_raw(ids.data(), ids.size(), e->raw + (size_t)mo * Tc * 16 * 100, err)) {
+                    if (!eio.fetch_raw(ids.data(), ids.size(), e->raw + (size_t)mo * Tc * 16 * rb, err)) {
                         e->ok_rest = false; e->err = err; return;
                     }
                 }
@@ -1839,20 +1899,20 @@ public:
             const size_t per = (size_t)T * 16;
             std::vector<uint64_t> ids(4 * per);
             for (int mo = 0; mo < 4; ++mo) hash_mo(mo, ids.data() + mo * per, e->valid + (size_t)mo * Tc * 16);
-            std::vector<uint8_t> tmp(4 * per * 100);
+            std::vector<uint8_t> tmp(4 * per * rb);
             if (!eio.fetch_raw(ids.data(), ids.size(), tmp.data(), err)) {
                 e->ok = false;
                 e->err = err;
                 return;
             }
-            for (int mo = 0; mo < 4; ++mo) std::memcpy(e->raw + (size_t)mo * Tc * 16 * 100, tmp.data() + mo * per * 100, per * 100);
+            for (int mo = 0; mo < 4; ++mo) std::memcpy(e->raw + (size_t)mo * Tc * 16 * rb, tmp.data() + mo * per * rb, per * rb);
             return;
         }
         for (int mo = 0; mo < 4; ++mo) {
             std::vector<uint64_t> ids((size_t)T * 16);
             uint8_t* valid = e->valid + (size_t)mo * Tc * 16;
             hash_mo(mo, ids.data(), valid);
-            uint8_t* raw = e->raw + (size_t)mo * Tc * 16 * 100;
+            uint8_t* raw = e->raw + (size_t)mo * Tc * 16 * rb;
             if (!eio.fetch_raw(ids.data(), ids.size(), raw, err)) {
                 e->ok = false;
                 e->err = err;
@@ -1881,6 +1941,7 @@ public:
     }
     bool engram_prep(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
         double t0 = now_s();
+        const size_t rb = eio.row_bytes();
         EPrep* e = nullptr;
         for (int s = 0; s < 2; ++s)
             if (ep[s].pending && ep[s].p0 == p0 && ep[s].T == T && (ep[s].tree.M == (tree ? tree->M : 0))) e = &ep[s];
@@ -1891,7 +1952,7 @@ public:
                 err = e->err;
                 return false;
             }
-            HCK(hipMemcpyAsync(d_eraw[0], e->raw, (size_t)T * 16 * 100, hipMemcpyHostToDevice, st));
+            HCK(hipMemcpyAsync(d_eraw[0], e->raw, (size_t)T * 16 * rb, hipMemcpyHostToDevice, st));
             HCK(hipMemcpyAsync(d_evalid[0], e->valid, (size_t)T * 16, hipMemcpyHostToDevice, st));
             HCK(hipEventRecord(e->used, st));
             ep_rest = e;
@@ -1917,7 +1978,7 @@ public:
             return false;
         }
         for (int mo = 0; mo < 4; ++mo) {
-            HCK(hipMemcpyAsync(d_eraw[mo], e->raw + (size_t)mo * Tc * 16 * 100, (size_t)T * 16 * 100, hipMemcpyHostToDevice, st));
+            HCK(hipMemcpyAsync(d_eraw[mo], e->raw + (size_t)mo * Tc * 16 * rb, (size_t)T * 16 * rb, hipMemcpyHostToDevice, st));
             HCK(hipMemcpyAsync(d_evalid[mo], e->valid + (size_t)mo * Tc * 16, (size_t)T * 16, hipMemcpyHostToDevice, st));
         }
         HCK(hipEventRecord(e->used, st));
@@ -1936,8 +1997,9 @@ public:
             err = e->err;
             return false;
         }
+        const size_t rb = eio.row_bytes();
         for (int mo = 1; mo < 4; ++mo) {
-            HCK(hipMemcpyAsync(d_eraw[mo], e->raw + (size_t)mo * Tc * 16 * 100, (size_t)e->T * 16 * 100, hipMemcpyHostToDevice, st));
+            HCK(hipMemcpyAsync(d_eraw[mo], e->raw + (size_t)mo * Tc * 16 * rb, (size_t)e->T * 16 * rb, hipMemcpyHostToDevice, st));
             HCK(hipMemcpyAsync(d_evalid[mo], e->valid + (size_t)mo * Tc * 16, (size_t)e->T * 16, hipMemcpyHostToDevice, st));
         }
         HCK(hipEventRecord(e->used, st));
@@ -1957,7 +2019,8 @@ public:
     void engram_layer(int mo, int il, int T) {
         const std::string p = L(il) + ".engram_layer";
         EngramDev& e = eng_dev[mo];
-        hipLaunchKernelGGL(k_engram_rows, dim3(T), dim3(512), 0, st, d_eraw[mo], e.lnw, d_evalid[mo], er_h);
+        if (eio.is_fp8()) hipLaunchKernelGGL(k_engram_rows_fp8, dim3(T), dim3(512), 0, st, d_eraw[mo], e.lnw, d_evalid[mo], er_h);
+        else hipLaunchKernelGGL(k_engram_rows, dim3(T), dim3(512), 0, st, d_eraw[mo], e.lnw, d_evalid[mo], er_h);
         if (T == 1 && (tune & TN_ENG) && lm_eng[mo].d_jobs) {  // the 5 projections of one token in ONE launch (outputs at kv_f + j * HID, as below)
             linear_h_multi(st, lm_eng[mo], er_h, 1);
         } else
@@ -1966,7 +2029,8 @@ public:
             const TInfo& t = ti(nm);
             linear_h(st, t.fmt, tw(nm), (int)t.rows(), (int)t.cols(), er_h, kv_f + (size_t)j * T * HID, T);
         }
-        hipLaunchKernelGGL(k_engram_apply, dim3(T, 4), dim3(256), 0, st, x, kv_f, e.kvb, e.egate, e.pre_gamma, e.hcs, d_evalid[mo], T);
+        const float kq_eps = g.is_gguf ? 0.0078125f : 1.1920929e-7f;  // Hy4.1 norm_key/norm_query bf16 eps (2^-7) vs legacy .strata
+        hipLaunchKernelGGL(k_engram_apply, dim3(T, 4), dim3(256), 0, st, x, kv_f, e.kvb, e.egate, e.pre_gamma, e.hcs, d_evalid[mo], T, kq_eps);
     }
 
     float* hcacc = nullptr;
@@ -2060,6 +2124,12 @@ public:
 
     void dequant_kvb_layer(int il) {
         const int NH = heads(il);
+        if (g.is_gguf) {
+            const std::string nkb = L(il) + ".self_attn.attn_k_b.weight";
+            const std::string nvb = L(il) + ".self_attn.attn_v_b.weight";
+            gq::dequant_gguf_kvb(st, ti(nkb).fmt, tw(nkb), ti(nvb).fmt, tw(nvb), wk_layer, wv_layer, NH, HY4_CUDA != 0);
+            return;
+        }
         const std::string nm = L(il) + ".self_attn.kv_b_proj.weight";
         const TInfo& t = ti(nm);
         const uint8_t* W = (const uint8_t*)tw(nm);
@@ -2119,12 +2189,17 @@ public:
           if (p0d) mla_write_kv_d(st, kv_a_out, (const float*)tw(pa + ".kv_a_layernorm.weight"), cache, cslots, T, p0d, swa ? ring : 0, (float)theta(il), c.rms_eps, tpd, kv_q8);
           else mla_write_kv(st, kv_a_out, (const float*)tw(pa + ".kv_a_layernorm.weight"), cache, cslots, T, p0, swa ? ring : 0, (float)theta(il), c.rms_eps, tp, kv_q8); }
         const bool dec = T <= 8;
-        const int kvfmt = ti(pa + ".kv_b_proj.weight").fmt;
         if (!dec) { PS _q(this, "dequant_kvb"); dequant_kvb_layer(il); }
         { PS _q(this, "mla_prep_q");
           if (dec) {
-              if (p0d) mla_prep_q_dec_d(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0d, (float)theta(il), tpd);
-              else mla_prep_q_dec(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0, (float)theta(il), tp);
+              if (g.is_gguf) {
+                  const std::string nkb = pa + ".attn_k_b.weight";
+                  gq::mla_prep_q_dec_gguf(st, ti(nkb).fmt, tw(nkb), F2, qa_h, T, NH, p0, (float)theta(il), tp.n, tp.depth, p0d);
+              } else {
+                  const int kvfmt = ti(pa + ".kv_b_proj.weight").fmt;
+                  if (p0d) mla_prep_q_dec_d(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0d, (float)theta(il), tpd);
+                  else mla_prep_q_dec(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0, (float)theta(il), tp);
+              }
           } else {
 #if !HY4_CUDA
               mla_prep_q_t(st, F2, wk_layer, qa_h, T, NH, p0, (float)theta(il));
@@ -2179,7 +2254,15 @@ public:
         if (!capturing) ensure_mla_ws(mla_workspace_bytes(a));
         if (dec) {
             { PS _q(this, "mla_attend"); mla_attend(st, qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), (__half*)ctx_ws, a, mla_ws, mla_ws_bytes); }
-            { PS _q(this, "mla_vup"); mla_vup_dec(st, kvfmt, tw(pa + ".kv_b_proj.weight"), (const __half*)ctx_ws, gate_buf, o_h, T, NH); }
+            { PS _q(this, "mla_vup");
+              if (g.is_gguf) {
+                  const std::string nvb = pa + ".attn_v_b.weight";
+                  gq::mla_vup_dec_gguf(st, ti(nvb).fmt, tw(nvb), (const __half*)ctx_ws, gate_buf, o_h, T, NH);
+              } else {
+                  const int kvfmt = ti(pa + ".kv_b_proj.weight").fmt;
+                  mla_vup_dec(st, kvfmt, tw(pa + ".kv_b_proj.weight"), (const __half*)ctx_ws, gate_buf, o_h, T, NH);
+              }
+            }
             if (dump && il == dump_layer) {
                 dump_half("in_cur_h", cur_h, (size_t)T * HID, T);
                 maybe_dump("in_qb", T, NH * 256, F2);
@@ -2720,7 +2803,7 @@ public:
                 else hipLaunchKernelGGL(k_f32_gemm, dim3(8, (T + 63) / 64), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
             }
             const bool expert_peers = has_expert_peers();
-            route_now = (tune & TN_ROUTE) && T == 1 && !hyb && !expert_peers;
+            route_now = !g.is_gguf && (tune & TN_ROUTE) && T == 1 && !hyb && !expert_peers;
             {
                 PS _q(this, "router_topk");
                 const uint4* exl = route_now ? (const uint4*)(d_experts + (size_t)(il - 1) * 512) : nullptr;
@@ -3060,6 +3143,12 @@ public:
         hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3_dec, H1, nz);
         lin(pm + ".shared_experts.down_proj.weight", H1, F3_dec, T);
     }
+    void emit_embed_hc(int T) {
+        const TInfo& te = ti("model.embed_tokens.weight");
+        if (is_gguf_fmt(te.fmt)) gq::embed_hc_gguf(st, te.fmt, tw("model.embed_tokens.weight"), d_ids, x, T);
+        else hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+    }
+
     bool forward_chunk_graph(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
         const bool is_tree = tree != nullptr && tree->M > 0;
         const int end_pos = is_tree ? (p0 + tree->max_depth() + 1) : (p0 + T);
@@ -3094,7 +3183,7 @@ public:
         key.score_grid = score_grid;
         key.dfly_cap = dfly_cap ? 1 : 0;
         const bool split_experts = has_expert_peers();
-        key.route_now = ((tune & TN_ROUTE) && T == 1 && !hyb && !split_experts) ? 1 : 0;
+        key.route_now = (!g.is_gguf && (tune & TN_ROUTE) && T == 1 && !hyb && !split_experts) ? 1 : 0;
         key.nof = (T <= 4 && (tune & TN_NOF2H) && !hyb && !split_experts) ? 1 : 0;
         key.kv_is_host = kv_is_host ? 1 : 0;
         key.kv_q8 = kv_q8 ? 1 : 0;
@@ -3146,7 +3235,7 @@ public:
             if (!hyb && !split_experts) {
                 if (!engram_ready) {
                     ent->g_l0 = cg_capture_one([&] {
-                        hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+                        emit_embed_hc(T);
                         for (int il = 0; il < c.n_layers; ++il) {
                             attention_layer(il, p0, T, tree);
                             mlp_layer(il, T);
@@ -3155,7 +3244,7 @@ public:
                 } else {
                     const int l_mid = emeta.layers[1];
                     ent->g_l0 = cg_capture_one([&] {
-                        hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+                        emit_embed_hc(T);
                         attention_layer(0, p0, T, tree);
                         mlp_layer(0, T);
                     });
@@ -3181,7 +3270,7 @@ public:
             } else if (!hyb && split_experts) {
                 // Multi-GPU / distributed segmented graphs: GPU 0 segments + per-peer moe_experts graphs (zero host sync!)
                 ent->g_l0 = cg_capture_one([&] {
-                    hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+                    emit_embed_hc(T);
                     attention_layer(0, p0, T, tree);
                     mlp_layer(0, T);
                 });
@@ -3199,7 +3288,7 @@ public:
             } else {
                 // Hybrid segmented graphs (works for both single-GPU hybrid AND multi-GPU hybrid!)
                 ent->g_l0 = cg_capture_one([&] {
-                    hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+                    emit_embed_hc(T);
                     attention_layer(0, p0, T, tree);
                     mlp_layer(0, T);
                 });
@@ -3410,7 +3499,7 @@ public:
             return forward_chunk_graph(tok_all, p0, T, err, tree);
 #endif
         HCK(hipMemcpyAsync(d_ids, is_tree ? tree->tok : (tok_all + p0), (size_t)T * 4, hipMemcpyHostToDevice, st));
-        hipLaunchKernelGGL(k_embed_hc, dim3(T), dim3(256), 0, st, (const uint8_t*)tw("model.embed_tokens.weight"), d_ids, x, T);
+        emit_embed_hc(T);
         if (!is_tree && vis) vis->embed(st, x, p0, T);  // HY4-VISION hook: image rows replace the embeddings of the image-pad tokens
         const bool defer_eng = engram_ready;
         const bool pf_pipe = pf_active(T) && !pf_use_gather(T);
@@ -3455,6 +3544,7 @@ public:
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (il == 0 ? p_mlp0 : p_moe) += tb - ta; }
         }
         if (T >= 16 && vcache_nslots > 0 && !vcache_frozen) vcache_rebalance_prefill();
+        if (!is_tree && tok_all) engram_carry.sync_from_history(tok_all, p0 + T);
         return true;
     }
     bool prof = false;

@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer", "deepseek41")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -129,6 +129,11 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
         from strata_control import glimmer_family
         target = Path(folder)
         found = glimmer_family.local_model_in(target)
+        return [found] if found is not None else []
+    if family == "deepseek41":                               # DeepSeek-V4.1-Flash-1214: direct GSQ-RCO GGUF (excluding engram/dspark/mmproj companions)
+        from strata_control import dsv41_family
+        target = Path(folder)
+        found = dsv41_family.local_model_in(target)
         return [found] if found is not None else []
     if family == "ling-3.2-air":                             # Ling-3.2-Air: the one .strata (the Vision shard is not a model)
         target = Path(folder)
@@ -302,24 +307,25 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         return cfg, []
     if family == "nemochonk":
         from strata_control import nemochonk_family, nemochonk_fit
+        resolved_model = nemochonk_family.resolve_build(model) or model
         shards = model_files(model_dir, family, family_def)
         if not shards:
-            cand = Path(model_dir) / nemochonk_family.build_file(model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+            cand = Path(model_dir) / nemochonk_family.build_file(resolved_model if resolved_model in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD)
             if cand.is_file():
                 shards = [cand]
         if not shards:
-            return None, [f"the NemoChonk-Nano-95B-A7B .strata file is not in {model_dir}"]
+            return None, [f"the NemoChonk-Nano-95B-A7B model file is not in {model_dir}"]
         native = shards[0]
-        if native.suffix.lower() == ".gguf":
-            return None, [nemochonk_family.GGUF_UNSUPPORTED_WORDS]
-        tag = (pack_name or (nemochonk_family.TAG + model)).lower()
+        if native.suffix.lower() == ".gguf" and not nemochonk_family.is_gsqrco_path(native):
+            return None, [nemochonk_family.gguf_unsupported_words(native)]
+        tag = (pack_name or (nemochonk_family.TAG + resolved_model)).lower()
         tokenizer = (nemochonk_family.tokenizer_dir_of(native) or nemochonk_family.tokenizer_dir_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x")      # beside the pack, else Strata's own copy (setup fetches it there for a pack in the person's folder)
                      or (Path(data_dir) / "packs" / tag / "tokenizer"))
-        if native.suffix.lower() == ".strata" and not (tokenizer / "tokenizer.json").is_file():
+        if nemochonk_family.is_ncx_model_path(native) and not (tokenizer / "tokenizer.json").is_file():
             problems.append(f"the tokenizer {tokenizer} is missing")
         if problems:
             return None, problems
-        build = nemochonk_family.build_of_file(native) or (model if model in nemochonk_family.BUILDS else nemochonk_family.DEFAULT_BUILD)
+        build = nemochonk_family.build_of_file(native) or (resolved_model if resolved_model in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD)
         dm = nemochonk_family.companion_of(native, nemochonk_family.DMTP5_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.DMTP5_FILE)
         vis = nemochonk_family.companion_of(native, nemochonk_family.VISION_FILE) or nemochonk_family.companion_of(Path(data_dir) / "models" / nemochonk_family.FAMILY / "x", nemochonk_family.VISION_FILE)
         gpus = [{"index": 0, "vram_gb": float(vram_gb or 0.0)}] if vram_gb else []
@@ -327,7 +333,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         word = str(drafting or "").strip().lower()
         pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend="metal" if mac else "cuda", ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
                                        dmtp5=("on" if word in ("on", "mtp") else "off" if (word == "off" or not mac) else None), dmtp5_path=dm, vision_path=vis)
-        serve_tok = nemochonk_family.serve_tokenizer_dir(tokenizer, data_dir=data_dir) if (native.suffix.lower() == ".strata" and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
+        serve_tok = nemochonk_family.serve_tokenizer_dir(tokenizer, data_dir=data_dir) if (nemochonk_family.is_ncx_model_path(native) and tokenizer.name == nemochonk_family.TOKENIZER_DIR) else tokenizer
         cfg = {"exe": f"component:{nemochonk_family.COMPONENT}", "args": ["--model", str(native), *pl["args"]], "cwd": str(src), "tokenizer": str(serve_tok),
                "model_name": model_name, "arch": nemochonk_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "family": nemochonk_family.FAMILY}
         if mac:
@@ -368,6 +374,39 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if vis is not None and "--mmproj" in args:
             cfg[glimmer_family.VISION_CONFIG_KEY] = str(vis)
             cfg[glimmer_family.VISION_DEVICE_KEY] = glimmer_family.vision_device(vram_gb, unified=is_uma)
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "deepseek41":
+        from strata_control import dsv41_family, dsv41_fit
+        shards = model_files(model_dir, family, family_def)
+        if not shards:
+            return None, [f"no DeepSeek-V4.1-Flash-1214 GGUF file found in {model_dir}"]
+        native = shards[0]
+        build = dsv41_family.build_of_file(native) or dsv41_family.resolve_build(model) or dsv41_family.DEFAULT_BUILD
+        tag = (pack_name or (dsv41_family.TAG + build)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        eg, _eg_fmt = dsv41_family.engram_sidecar(native, data_dir)
+        ds = dsv41_family.dspark_sidecar(native, data_dir)
+        vis = dsv41_family.mmproj_sidecar(native, data_dir)
+        is_uma = str(backend or "").lower() == "metal"
+        word = str(drafting or "").strip().lower()
+        dspark_choice = False if word == "off" else True
+        args = dsv41_fit.launch_plan(
+            native, float(vram_gb or 0.0), float(ram_gb or 64.0), build=build, context=context,
+            is_uma=is_uma, engram_path=eg, dspark_path=ds, mmproj_path=vis, dspark=dspark_choice,
+            vision=vis is not None, data_dir=data_dir,
+        )
+        cfg = {"exe": f"component:{dsv41_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": dsv41_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "auto" if dspark_choice else "off", "family": dsv41_family.FAMILY, "sampling": dict(dsv41_family.SAMPLING_DEFAULTS)}
+        if eg is not None:
+            cfg[dsv41_family.ENGRAM_CONFIG_KEY] = str(eg)
+        if ds is not None and dspark_choice:
+            cfg[dsv41_family.DSPARK_CONFIG_KEY] = str(ds)
+        if vis is not None and "--mmproj" in args:
+            cfg[dsv41_family.VISION_CONFIG_KEY] = str(vis)
+            cfg[dsv41_family.VISION_DEVICE_KEY] = dsv41_family.vision_device(vram_gb, unified=is_uma)
         if backend:
             cfg["backend"] = backend
         return cfg, []

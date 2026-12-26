@@ -42,7 +42,7 @@ class PicturesOff(unittest.TestCase):
 
     def test_the_picture_branch_still_stops_before_reading_the_file(self):
         code = (WEB / "app.js").read_text("utf-8")
-        branch = re.search(r'if \(f\.type\.startsWith\("image/"\)\) \{\n\s+if \(!health\.images\) \{(.*?)\}\n', code, re.S)
+        branch = re.search(r'if \(picture\) \{\n\s+if \(!health\.images\) \{(.*?)\}\n', code, re.S)
         self.assertIsNotNone(branch)
         self.assertIn("continue;", branch.group(1))
         self.assertNotIn("FileReader", branch.group(1))

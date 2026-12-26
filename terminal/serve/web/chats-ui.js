@@ -25,61 +25,178 @@ let chats = [], chat = null, chatId = "";
 let sidebarQuery = "", sidebarOpen = true;
 let undoState = null;                // one change, in memory until a new question, another chat or a reload
 let panel = null;                    // the open "Rewind to here" panel or answer editor: {kind, index, el}
-const chatStore = StrataChatStore.createChatStore({
-  onProblem(kind) {
-    toast("warn", tr("store.title", "Chat list not saved"), kind === "memory"
-      ? tr("store.memory", "This browser will not keep the chat list. It stays in memory until you close the page.")
-      : kind === "quota" ? tr("store.quota", "This browser cannot keep more. The chats on the screen are still there.")
-      : tr("store.failed", "The chat list could not be saved. The chats on the screen are still there."), 6000);
-  },
+let chatsLoading = true, openedChats = false;
+const drafts = new WeakMap();             // live draft contents stay in this tab, including attachment data
+const failures = new Map();
+let singleChanged = false, migratingChat = "", singleSnapshot;
+function readSingle() {
+  try { return localStorage.getItem("strata.chat"); } catch { return undefined; }
+}
+function saveSingle(clean) {
+  // A background tab may wake before its queued storage event is delivered.
+  if (singleChanged || readSingle() !== singleSnapshot) return warnStorage(failures.get("") || "conflict");
+  if (!store.set("chat", clean)) return warnStorage("failed");
+  singleSnapshot = readSingle();
+  if (failures.delete("")) storageWarning();
+}
+// New tabs use the last global selection. A reload in an existing tab resumes its own chat.
+function lastChatId() {
+  try {
+    const id = sessionStorage.getItem("strata.chatId");
+    if (id) return id;
+  } catch {}
+  return store.get("chatId", "");
+}
+function rememberChat() {
+  if (!chatStore.usable) return;
+  store.set("chatId", chatId);
+  try { sessionStorage.setItem("strata.chatId", chatId); } catch {}
+}
+function newestChat() {
+  return chats.reduce((latest, c) => !latest || c.time > latest.time ? c : latest, null);
+}
+const unreadable = () => tr("store.unreadable", "Some saved messages couldn’t be read. The original data is still in this browser.");
+const validItems = (items) => items == null || (Array.isArray(items) && items.every(i => i && typeof i === "object"));
+const readableTurns = (items) => Array.isArray(items) && items.every(m => m && (m.role === "user" || m.role === "assistant") &&
+  (m.text == null || typeof m.text === "string") && (m.reasoning == null || typeof m.reasoning === "string") &&
+  validItems(m.files) && validItems(m.images) && validItems(m.tools));
+window.addEventListener("storage", (e) => {
+  if (e.storageArea === localStorage && (e.key === "strata.chat" || e.key === null)) singleChanged = true;
 });
+function warnStorage(kind, id) {
+  const key = kind === "memory" ? "*" : id || "";
+  if (failures.get(key) === kind) return;
+  failures.set(key, kind);
+  storageWarning();
+}
+function storageWarning() {
+  if (listOn) renderSidebarFoot();
+  const kind = failures.get(listOn ? chatId : "") || (listOn && failures.get("*"));
+  let notice = $("storage-warning");
+  if (!kind) { notice?.remove(); return; }
+  const title = tr("store.title", "Chat list not saved");
+  const saveWarning = kind === "memory" ? tr("store.memory", "This browser will not keep the chat list. It stays in memory until you close the page.")
+    : kind === "unreadable" ? unreadable()
+    : kind === "quota" ? tr("store.quota", "This browser cannot keep more. The chats on the screen are still there.")
+    : kind === "conflict" ? tr("store.conflict", "This chat changed in another tab. Export this copy before reloading.")
+    : tr("store.unsaved", "Not saved. Export a copy before closing this page.");
 
-// the open chat's messages are the page's `messages`; with the list on they are also the chat's, the same array
+  if (!notice) {
+    notice = node("div", "history-undo storage-warning");
+    notice.id = "storage-warning";
+    notice.setAttribute("role", "alert");
+    const exportCopy = node("button", "st-btn st-btn--secondary", tr("composer.saveLabel", "Save this chat"));
+    exportCopy.type = "button";
+    exportCopy.onclick = () => $("export-btn").click();
+    notice.append(node("span"), exportCopy);
+    $("composer-notices").append(notice);
+  }
+  notice.firstChild.textContent = saveWarning;
+  notice.title = title;
+}
+const chatStore = StrataChatStore.createChatStore({onProblem: warnStorage});
+
+function didWrite(id) {
+  if (id === migratingChat && chatStore.usable) {
+    if (store.get("chatMigration", "") === id) store.set("chatMigration", "");
+    migratingChat = "";
+  }
+  if (failures.delete(id)) storageWarning();
+}
+function persist(c) {
+  sidebarCache = null;
+  const id = c.id;
+  return chatStore.put(c).then((ok) => { if (ok) didWrite(id); });
+}
+
+// The open chat owns this array. Never use an incomplete or delayed read to replace it during a turn.
 function setMessages(next) {
   messages = next;
   if (chat) chat.messages = next;
 }
-function saveChat() {
-  if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }   // off: one chat, as before
-  chat.time = Date.now();
-  chatStore.put(H.cleanChat(chat));
-  renderSidebar();
-}
-function stillWriting() { toast("warn", tr("busy.stillWriting", "Still writing"), tr("busy.stopFirst", "Stop the answer first.")); }
-
-// ------------------------------------------------------------------ the saved-chats list (#1787)
-// Turning the list on: the chat on the screen becomes the first record. Only when the switch is flipped in this visit: on a page
-// load the list is the list, so a fresh chat stays empty and the single chat of before ("strata.chat") is read once, when the
-// store is empty.
-async function openChats(fromScreen) {
-  await chatStore.start();
-  chats = await chatStore.all();
-  if (!chats.length) {
-    const old = fromScreen ? messages : store.get("chat", []);
-    if (old.length) {
-      const c = {...H.newChat(), messages: old, time: old[old.length - 1].time || Date.now()};
-      chats = [c];
-      chatStore.put(H.cleanChat(c));                    // the migrated chat is a record like the others
+function saveChat({interrupted = false} = {}) {
+  if (chatsLoading) return;
+  const clean = H.cleanMessages(messages);
+  if (interrupted && busy && busy.msg === messages.at(-1)) {
+    const m = clean.at(-1);
+    if (!m.text && !m.reasoning && !m.tools?.length) clean.pop();
+    else {
+      m.stopped = m.interrupted = true;
+      m.meta = tr("chat.interrupted", "Interrupted");
+      if (m.tools) m.tools = m.tools.map((t) => t.state === "running" || t.state === "writing" ? {...t, state: m.meta} : t);
     }
   }
-  chat = chats.find((c) => c.id === store.get("chatId", "")) || chats[0] || H.newChat();
+  if (!listOn) return saveSingle(clean);
+  chat.time = Date.now();
+  persist({...chat, messages: clean});
+  if (!interrupted) renderSidebar();
+}
+function stillWriting() {
+  if (busy?.image) toast("info", tr("image.working", "Creating image…"), tr("model.imageBusy", "An image is generating. It finishes on its own."));
+  else toast("warn", tr("busy.stillWriting", "Still writing"), tr("busy.stopFirst", "Stop the answer first."));
+}
+function canSwitch() {
+  if (chatsLoading || !listOn) return false;
+  if (busy) { stillWriting(); return false; }
+  if (panel) { toast("warn", tr("hist.finishFirst", "Finish what is open first"), tr("hist.finishFirstText", "Save it or press Cancel.")); return false; }
+  return true;
+}
+
+// When re-enabling the list, retain the current single-chat transcript even if a different history already exists.
+// A new single-chat edit becomes a separate entry rather than silently replacing either transcript.
+async function openChats(fromScreen) {
+  if (!openedChats) {
+    await chatStore.start();
+    const rows = await chatStore.all();
+    chats = rows.filter(c => typeof c?.id === "string" && (c.title == null || typeof c.title === "string") && readableTurns(c.messages));
+    if (chats.length !== rows.length) toast("warn", tr("sidebar.title", "Chats"), unreadable(), 9000);
+    openedChats = true;
+  }
+  const lastId = chatId || lastChatId();
+  let c = chats.find((x) => x.id === lastId);
+  // If the previous transfer was interrupted, the original single chat still exists in local storage.
+  const resume = !fromScreen && store.get("chatMigration", "");
+  const transferred = resume && chats.find(x => x.id === resume);
+  if (transferred) { c = transferred; store.set("chatMigration", ""); }
+  const old = fromScreen || (resume && !transferred) || (!chats.length && !lastId) ? messages : [];
+  const hasDraft = fromScreen && ($("input").value || attachments.length || imageMode);
+  if (old.length || hasDraft) {
+    const same = c && JSON.stringify(H.cleanMessages(c.messages)) === JSON.stringify(H.cleanMessages(old));
+    if (!same) {
+      c = {...H.newChat(), messages: old, time: old.at(-1)?.time || Date.now()};
+      chats.push(c);
+      if (old.length && !singleChanged && !failures.has("")) {
+        migratingChat = c.id;
+        store.set("chatMigration", migratingChat);
+      }
+      await persist(H.cleanChat(c));
+    }
+  }
+  chat = c || newestChat() || H.newChat();
   if (!chats.includes(chat)) chats.push(chat);
   chatId = chat.id;
+  rememberChat();
   setMessages(chat.messages);
 }
 async function setChatList(on, fromScreen) {
-  listOn = on;
-  $("sidebar").hidden = !on;
-  $("new-btn").hidden = on;                              // the list has its own New chat
-  if (!on) {                                             // off writes the single chat, so a reload shows the chat you were in
-    if (chat) messages = chat.messages;
-    chat = null;
-    store.set("chat", H.cleanMessages(messages));
+  if (chatsLoading || busy || panel) return;
+  chatsLoading = true;
+  try {
+    if (pending) releasePending();
+    clearUndo();
+    if (on) await openChats(fromScreen);
+    else {
+      // Single-chat sends append to their own array. Preserve the saved version until explicitly updated.
+      messages = messages.slice();
+      chat = null;
+      saveSingle(H.cleanMessages(messages));
+    }
+    listOn = on;
+    storageWarning();
+    $("sidebar").hidden = !on;
+    $("new-btn").hidden = on;
     renderChat();
-    return;
-  }
-  await openChats(fromScreen);
-  renderChat();
+  } finally { chatsLoading = false; }
 }
 
 function groupName(key) {
@@ -95,86 +212,175 @@ function chatItem(c) {
     `<button class="st-btn st-btn--icon" data-rename aria-label="${esc(tr("sidebar.rename", "Rename this chat"))}" title="${esc(tr("sidebar.renameShort", "Rename"))}">${icon("edit")}</button>` +
     `<button class="st-btn st-btn--icon" data-delete aria-label="${esc(tr("sidebar.delete", "Delete this chat"))}" title="${esc(tr("sidebar.deleteShort", "Delete"))}">${icon("trash")}</button>` +
     `</span>`;
+  if (c.id === chatId) row.querySelector("[data-open-chat]").setAttribute("aria-current", "true");
   return row;
+}
+const sidebarPage = 80;
+let sidebarLimit = sidebarPage, queryTimer, sidebarCache;
+function markCurrent(row, on) {
+  if (!row) return;
+  row.classList.toggle("on", on);
+  const title = row.querySelector("[data-open-chat]");
+  if (on) title.setAttribute("aria-current", "true");
+  else title.removeAttribute("aria-current");
 }
 function renderSidebar() {
   if (!listOn) return;
-  // the search reads every chat's message text, so the whole store is in memory after the first load
-  const list = H.filterChats(chats, sidebarQuery, untitled());
   const box = $("sidebar-list");
-  box.innerHTML = "";
+  if (box.querySelector(".chat-item__input")) return; // a reply finishing must not dismiss a rename
+  clearTimeout(queryTimer);
+  // A switch changes only two rows. Don't rescan every message or replace a focused list on each selection.
+  const day = new Date().toDateString(), lang = document.documentElement.lang;
+  const old = sidebarCache;
+  if (old && old.count === chats.length && old.day === day && old.lang === lang &&
+      old.query === sidebarQuery && old.limit === sidebarLimit) {
+    if (old.active !== chatId) {
+      markCurrent(old.byId.get(old.active), false);
+      markCurrent(old.byId.get(chatId), true);
+      old.active = chatId;
+    }
+    return;
+  }
+  const byId = new Map();
+  const list = H.filterChats(chats, sidebarQuery, untitled());
+  const fragment = document.createDocumentFragment();
   if (!list.length) {
-    box.appendChild(node("p", "muted small sidebar-empty", sidebarQuery.trim() ? tr("sidebar.noMatch", "No chat matches") : tr("sidebar.none", "No chats yet")));
+    fragment.appendChild(node("p", "muted small sidebar-empty", sidebarQuery.trim() ? tr("sidebar.noMatch", "No chat matches") : tr("sidebar.none", "No chats yet")));
   } else {
     let group = "";
-    for (const c of list) {
+    for (const c of list.slice(0, sidebarLimit)) {
       const g = H.groupKey(c.time);
-      if (g !== group) { group = g; box.appendChild(node("p", "sidebar-group", groupName(g))); }
-      box.appendChild(chatItem(c));
+      if (g !== group) { group = g; fragment.appendChild(node("p", "sidebar-group", groupName(g))); }
+      const row = chatItem(c);
+      byId.set(c.id, row);
+      fragment.appendChild(row);
+    }
+    if (list.length > sidebarLimit) {
+      const more = node("button", "st-btn st-btn--secondary", tr("sidebar.more", "Show more chats"));
+      more.type = "button";
+      more.onclick = () => {
+        const firstNew = sidebarLimit;
+        sidebarLimit += sidebarPage;
+        renderSidebar();
+        box.querySelectorAll("[data-open-chat]")[firstNew]?.focus();
+      };
+      fragment.appendChild(more);
     }
   }
-  $("sidebar-foot").textContent = tr("sidebar.foot", {one: "{n} chat · kept in this browser", other: "{n} chats · kept in this browser"}, {n: chats.length});
+  box.replaceChildren(fragment);
+  sidebarCache = {byId, active:chatId, count:chats.length, day, lang, query:sidebarQuery, limit:sidebarLimit};
+  renderSidebarFoot();
+}
+function renderSidebarFoot() {
+  const unsaved = failures.size > (failures.has("") ? 1 : 0);
+  $("sidebar-foot").textContent = unsaved ? tr("store.title", "Chat list not saved") : tr("sidebar.foot", {one: "{n} chat · kept in this browser", other: "{n} chats · kept in this browser"}, {n: chats.length});
 }
 
 function showChat(c) {
+  // A read must never become a write. Switching a stale tab back to a chat used to overwrite its newer history.
+  releasePending();
   clearUndo();
+  clearToolMedia();
+  const input = $("input");
+  if (input.value || attachments.length || imageMode) drafts.set(chat, {text: input.value, attachments, image:imageDraft()});
+  else drafts.delete(chat);
+  const draft = drafts.get(c);
+  input.value = draft?.text || "";
+  attachments = draft?.attachments || [];
+  resetImageDraft(draft?.image);
+  drafts.delete(c);
   chat = c; chatId = c.id; messages = c.messages;
-  store.set("chatId", chatId);
-  chatStore.put(H.cleanChat(chat));       // renderChat renders the list, so the write here does not render it again
+  rememberChat();
+  renderAttachments(); autosize();
+  storageWarning();
   renderChat();
+  document.dispatchEvent(new Event("strata-chat-change"));
 }
 function openChat(id) {
-  if (busy) { stillWriting(); return; }
+  if (!canSwitch()) return;
   const c = chats.find((x) => x.id === id);
-  if (!c || c === chat) return;
-  releasePending();
-  closePanel();
+  if (!c) return;
+  if (c === chat) { document.dispatchEvent(new Event("strata-chat-change")); return; }
   showChat(c);
 }
-function startChat() {
-  if (busy) { stillWriting(); return; }
-  if (!messages.length && !chat.parent) { $("input").focus(); return; }          // already a fresh chat
-  releasePending();
-  closePanel();
-  const prev = chatId, c = H.newChat();
+function addChat(c) {
   chats.push(c);
+  persist(H.cleanChat(c));
+}
+function startChat() {
+  if (!canSwitch()) return;
+  if (!messages.length && !chat.parent && !$("input").value && !attachments.length && !pending && !imageMode) {
+    document.dispatchEvent(new Event("strata-chat-change"));
+    $("input").focus();
+    return;
+  }
+  const prev = chatId, c = H.newChat();
+  addChat(c);
   showChat(c);
   $("input").focus();
   toast("info", tr("chat.newToast", "New chat"), tr("chat.newToastText", "The one you were in is in the list on the left."), 6000,
         {label: tr("undo", "Undo"), run: () => openChat(prev)});
 }
-// bring a saved chat back: a file the composer's save wrote (or any .md in that shape) becomes a chat in the list
-function importChats(files) {
-  for (const file of files || []) {
-    if (busy) { stillWriting(); return; }
-    file.text().then((text) => {
-      const c = H.parseChatMarkdown(text);
-      if (!c) { toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), tr("sidebar.importFailedText", "This file has no chat turns in it. Choose a file saved with “Save this chat as Markdown”."), 6000); return; }
-      c.title = file.name.replace(/\.(md|markdown|txt)$/i, "");
-      chats.push(c);
-      showChat(c);
-      toast("info", tr("sidebar.imported", "Chat brought back"), file.name, 6000);
-    }, () => toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), file.name, 6000));
+// Read imports in picker order. A delayed file must not navigate away from another turn or replace a stream's target.
+async function importChats(files) {
+  if (!canSwitch()) return;
+  const original = chat, turns = messages, before = messages.length, draft = draftStamp();
+  let last;
+  for (const file of Array.from(files || [])) {
+    let text;
+    try { text = await file.text(); }
+    catch { toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), file.name, 6000); continue; }
+    if (!listOn || chatsLoading) return;
+    const c = H.parseChatMarkdown(text);
+    if (!c) { toast("warn", tr("sidebar.importFailed", "Nothing to bring back"), tr("sidebar.importFailedText", "This file has no chat turns in it. Choose a file saved with “Save this chat as Markdown”."), 6000); continue; }
+    c.title = file.name.replace(/\.(md|markdown|txt)$/i, "");
+    addChat(c);
+    last = c;
+    toast("info", tr("sidebar.imported", "Chat brought back"), file.name, 6000);
   }
+  if (last && chat === original && messages === turns && messages.length === before && sameDraft(draft) &&
+      !busy && !pending && !panel) showChat(last);
+  else renderSidebar();
+}
+function draftStamp() {
+  return {text:$("input").value, files:attachments.slice(), image:imageDraft()};
+}
+function sameDraft(stamp) {
+  const image = imageDraft();
+  return stamp.text === $("input").value && stamp.files.length === attachments.length &&
+    stamp.files.every((item,i) => item === attachments[i]) &&
+    stamp.image?.size === image?.size && stamp.image?.seed === image?.seed;
 }
 function deleteChat(c) {
-  if (busy && c.id === chatId) { stillWriting(); return; }
+  if (chatsLoading || !listOn) return;
   const i = chats.indexOf(c), wasOpen = c.id === chatId;
-  if (i < 0) return;                                // the list only ever passes a chat it holds
+  if (i < 0 || (wasOpen && !canSwitch())) return;
   chats.splice(i, 1);
-  chatStore.remove(c.id);                           // the record; the Undo puts it back
+  sidebarCache = null;
+  const deleted = chatStore.remove(c.id);
+  let replacement, unchanged;
+  const placeholder = !chats.length;
   if (wasOpen) {
-    releasePending();
-    closePanel();
-    const next = chats[0] || H.newChat();
-    if (!chats.includes(next)) chats.push(next);
-    showChat(next);
+    replacement = newestChat() || H.newChat();
+    if (placeholder) chats.push(replacement);
+    showChat(replacement);
+    const turns = messages, count = turns.length, draft = draftStamp(), title = replacement.title;
+    unchanged = () => messages === turns && messages.length === count && replacement.title === title && sameDraft(draft);
   } else renderSidebar();
-  toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled()), 6000, {label: tr("undo", "Undo"), run: () => {
-    if (chats.includes(c)) return;                  // already put back
-    chats.splice(Math.min(i, chats.length), 0, c);  // the display is sorted by time, so only the index matters
-    if (wasOpen) showChat(c); else { chatStore.put(H.cleanChat(c)); renderSidebar(); }
-  }});
+  const restore = (undo) => {
+    if (chats.includes(c)) return;
+    chats.splice(Math.min(i, chats.length), 0, c);
+    if (undo) persist(H.cleanChat(c));
+    sidebarCache = null;
+    if (wasOpen && chat === replacement && listOn && !busy && !panel && !pending && !chatsLoading && unchanged()) {
+      // Deleting the only chat creates a temporary empty row. Undo should not leave it behind.
+      if (placeholder) chats.splice(chats.indexOf(replacement), 1);
+      showChat(c);
+    } else renderSidebar();
+  };
+  deleted.then((ok) => { if (!ok) restore(false); else didWrite(c.id); });
+  toast("info", tr("chat.deleted", "Chat deleted"), H.chatTitle(c, untitled()), 6000,
+        {label: tr("undo", "Undo"), run: () => restore(true)});
 }
 // rename: the row turns into a field; Enter or a click outside keeps the name, Escape gives it up
 function renameChat(row, c) {
@@ -188,14 +394,26 @@ function renameChat(row, c) {
   const finish = (keep) => {
     if (done) return;
     done = true;
-    if (keep) { c.title = input.value.trim(); chatStore.put(H.cleanChat(c)); }
-    renderSidebar();
+    if (keep) {
+      c.title = input.value.trim();
+      if (busy && c === chat) saveChat({interrupted:true});
+      else persist(H.cleanChat(c));
+    }
+    const restore = document.activeElement === input;
+    title.textContent = title.title = H.chatTitle(c, untitled());
+    input.replaceWith(title);
+    // On blur keep the target of an in-progress click or Tab navigation alive.
+    if (restore) {
+      renderSidebar();
+      const current = Array.from($("sidebar-list").querySelectorAll(".chat-item")).find((item) => item.dataset.id === c.id);
+      (current?.querySelector("[data-rename]") || $("sidebar-search")).focus();
+    }
   };
   const imeKey = StrataIme.watch(input);              // Enter and Escape inside an IME conversion are the IME's (#5071)
   input.addEventListener("keydown", (e) => {
     if (imeKey(e)) return;
     if (e.key === "Enter") { e.preventDefault(); finish(true); }
-    else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(false); }
   });
   input.addEventListener("blur", () => finish(true));
 }
@@ -239,7 +457,7 @@ function renderUndoBar() {
     el.setAttribute("role", "status");
     el.innerHTML = "<span></span><button type=\"button\" class=\"st-btn st-btn--secondary\"></button>";
     el.querySelector("button").onclick = undoHistory;
-    $("composer").before(el);
+    $("composer-notices").prepend(el);
   }
   el.querySelector("span").textContent = undoState.text;
   el.querySelector("button").textContent = tr("undo", "Undo");
@@ -257,9 +475,10 @@ function undoHistory() {
   if (!settings.chatEdit || !undoState || historyLocked()) return false;
   const u = undoState;
   setMessages(u.messages);
-  if (u.inserted !== undefined && $("input").value === u.inserted && u.draftBefore) {   // the box still holds what the rewind put there
+  if (u.inserted && sameDraft(u.inserted) && u.draftBefore) {
     $("input").value = u.draftBefore.text;
     attachments = u.draftBefore.attachments;
+    resetImageDraft(u.draftBefore.image);
     renderAttachments(); autosize();
   }
   undoState = null;
@@ -271,7 +490,7 @@ function undoHistory() {
 const hiddenText = (n) => tr("hist.hidden", {one: "{n} message hidden", other: "{n} messages hidden"}, {n});
 
 function msgActions(m, i) {
-  if (!settings.chatEdit) return null;
+  if (!settings.chatEdit || m.imageTask) return null;
   if (busy && busy.msg === m) return null;              // the answer being written has no buttons until it is done
   const row = node("div", "history-actions");
   const lock = historyLocked();
@@ -413,6 +632,7 @@ function openRewind(i) {
   return true;
 }
 function fillBox(draft) {
+  resetImageDraft();
   $("input").value = draft.text;
   attachments = [...draft.images, ...draft.files];
   renderAttachments();
@@ -423,10 +643,10 @@ function rewindHere(i) {
   if (!settings.chatEdit || busy || pending || !panel || panel.kind !== "rewind") return false;     // called from the open panel
   const plan = H.rewind(messages, i);
   if (!plan) return false;
-  const draftBefore = {text: $("input").value, attachments: attachments.slice()};
+  const draftBefore = {text: $("input").value, attachments, image:imageDraft()};
   closePanel();
   const u = commit(plan.keep, plan.hidden ? hiddenText(plan.hidden) : tr("hist.nothingHidden", "Back at this message"));
-  if (plan.draft) { u.draftBefore = draftBefore; fillBox(plan.draft); u.inserted = $("input").value; }
+  if (plan.draft) { u.draftBefore = draftBefore; fillBox(plan.draft); u.inserted = draftStamp(); }
   $("input").focus();
   return true;
 }
@@ -437,7 +657,7 @@ function branchHere(i) {
   closePanel();
   const prev = chatId;
   const c = H.branch(chat, plan.keep, plan.keep.length, tr("branch.title", "Branch of {title}", {title: H.chatTitle(chat, untitled())}));
-  chats.push(c);
+  addChat(c);
   showChat(c);
   if (plan.draft) fillBox(plan.draft);
   $("input").focus();
@@ -448,11 +668,26 @@ function branchHere(i) {
 
 // ------------------------------------------------------------------ wiring (called once by app.js)
 function initChats() {
-  $("sidebar-toggle").onclick = () => setSidebar(!sidebarOpen, true);
+  chatsLoading = false;
+  singleSnapshot = readSingle();
+  if (!readableTurns(messages) || (!messages.length && singleSnapshot != null && store.get("chat", null) === null)) {
+    // Don't automatically overwrite a damaged single-chat record when starting a new conversation.
+    messages = [];
+    singleChanged = true;
+    warnStorage("unreadable");
+  }
+  $("sidebar-toggle").onclick = () => setSidebar(!sidebarOpen, !matchMedia("(max-width: 760px)").matches);
   $("sidebar-new").onclick = startChat;
   $("sidebar-import").onclick = () => $("sidebar-import-file").click();
   $("sidebar-import-file").addEventListener("change", (e) => { importChats(e.target.files); e.target.value = ""; });
-  $("sidebar-search").addEventListener("input", () => { sidebarQuery = $("sidebar-search").value; renderSidebar(); });
+  $("sidebar-search").addEventListener("input", () => {
+    sidebarQuery = $("sidebar-search").value;
+    sidebarLimit = sidebarPage;
+    $("sidebar-list").scrollTop = 0;
+    clearTimeout(queryTimer);
+    if (sidebarQuery && chats.length > sidebarPage) queryTimer = setTimeout(renderSidebar, 90);
+    else renderSidebar();
+  });
   $("sidebar-list").addEventListener("click", (e) => {
     // a click inside the rename field is caret placement, not a click on the row: the row's handler would open the chat,
     // which re-renders the list and takes the field away mid-click

@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "hy4_gguf_loader.h"
 #include "hy4_json.h"
 #include "strata/artifact/strata_reader.hpp"
 
@@ -43,16 +44,33 @@ struct VitCfg {
     bool gelu_tanh_ffn = true;                         // bias_activation_fusion: the encoder FFN uses the tanh GELU; the projector's GELU is the exact (erf) one
 };
 
+enum class VisionMode : int {
+    Auto = 0,  // CPU (0 VRAM) on discrete GPUs < 22 GiB; GPU on >= 22 GiB discrete & UMA (Strix Halo)
+    Cpu  = 1,  // Always CPU (0 VRAM)
+    Gpu  = 2,  // Prefer GPU (fallback to CPU only on OOM)
+};
+
+inline bool parse_vision_mode(const std::string& s, VisionMode& out) {
+    if (s == "auto") { out = VisionMode::Auto; return true; }
+    if (s == "cpu")  { out = VisionMode::Cpu;  return true; }
+    if (s == "gpu")  { out = VisionMode::Gpu;  return true; }
+    return false;
+}
+
 struct VitTensor {
     bool f16 = true;
+    uint32_t gtype = 0;  // raw GGUF type when loaded from mmproj GGUF (0=F32, 1=F16, 30=BF16)
     std::vector<int64_t> shape;
-    uint64_t off = 0, bytes = 0;  // relative to Section 1
+    uint64_t off = 0, bytes = 0;  // relative to Section 1 (.strata) or absolute file offset / packed buffer offset (GGUF)
+    uint64_t file_off = 0, file_bytes = 0;  // original GGUF file offset & byte length
 };
 
 struct VisionShardInfo {
     VitCfg c;
     std::unordered_map<std::string, VitTensor> T;
     uint64_t sec1_off = 0, sec1_len = 0;
+    bool is_gguf = false;
+    bool pos_has_cls = true;  // true for legacy .strata (16385 rows), false for mmproj GGUF (16384 rows, CLS dropped)
     std::string path;
     const VitTensor& get(const std::string& n) const {
         auto it = T.find(n);
@@ -64,8 +82,113 @@ struct VisionShardInfo {
     }
 };
 
-// Opens the Vision shard, checks profile 3 and the tensor set (441 tensors). No GPU. Used by --info / serve start and by the encoder.
+// Map canonical mmproj-Hy4.1-flash-bf16.gguf tensor names (441 tensors) to internal VisionEncoder names.
+inline std::string map_mmproj_gguf_name(const std::string& gn) {
+    if (gn == "v.patch_embd.weight") return "vit.embeddings.patch_embedding.weight";
+    if (gn == "v.patch_embd.bias") return "vit.embeddings.patch_embedding.bias";
+    if (gn == "v.position_embd.weight") return "vit.embeddings.position_embedding.weight";
+    if (gn == "mm.pre_norm.weight") return "vit.perceive.norm.weight";
+    if (gn == "mm.0.weight") return "vit.perceive.proj.0.weight";
+    if (gn == "mm.0.bias") return "vit.perceive.proj.0.bias";
+    if (gn == "mm.2.weight") return "vit.perceive.proj.2.weight";
+    if (gn == "mm.2.bias") return "vit.perceive.proj.2.bias";
+    if (gn == "v.image_newline") return "vit.perceive.image_newline";
+    if (gn.rfind("v.blk.", 0) == 0) {
+        const size_t dot = gn.find('.', 6);
+        if (dot != std::string::npos) {
+            const std::string idx = gn.substr(6, dot - 6);
+            const std::string tail = gn.substr(dot + 1);
+            const std::string p = "vit.layers." + idx + ".";
+            if (tail == "ln1.weight") return p + "input_layernorm.weight";
+            if (tail == "ln1.bias") return p + "input_layernorm.bias";
+            if (tail == "ln2.weight") return p + "post_attention_layernorm.weight";
+            if (tail == "ln2.bias") return p + "post_attention_layernorm.bias";
+            if (tail == "attn_q.weight") return p + "self_attn.q_proj.weight";
+            if (tail == "attn_q.bias") return p + "self_attn.q_proj.bias";
+            if (tail == "attn_k.weight") return p + "self_attn.k_proj.weight";
+            if (tail == "attn_k.bias") return p + "self_attn.k_proj.bias";
+            if (tail == "attn_v.weight") return p + "self_attn.v_proj.weight";
+            if (tail == "attn_v.bias") return p + "self_attn.v_proj.bias";
+            if (tail == "attn_out.weight") return p + "self_attn.o_proj.weight";
+            if (tail == "attn_out.bias") return p + "self_attn.o_proj.bias";
+            if (tail == "ffn_up.weight") return p + "mlp.dense_h_to_4h.weight";
+            if (tail == "ffn_up.bias") return p + "mlp.dense_h_to_4h.bias";
+            if (tail == "ffn_down.weight") return p + "mlp.dense_4h_to_h.weight";
+            if (tail == "ffn_down.bias") return p + "mlp.dense_4h_to_h.bias";
+        }
+    }
+    return "";
+}
+
+// Opens a GGUF mmproj (mmproj-Hy4.1-flash-bf16.gguf) or legacy .strata Vision shard, checks metadata & tensor set (441 tensors). No GPU.
 inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::string& err) {
+    vi = VisionShardInfo{};
+    if (is_gguf_file(path)) {
+        GgufDoc doc;
+        if (!parse_gguf_file(path, doc, err, false)) return false;
+        const std::string arch = doc.str_or("general.architecture", "");
+        const std::string ptype = doc.str_or("clip.projector_type", "");
+        if (arch != "clip" || (ptype != "hy_v4_flash" && ptype != "rmsnorm_mlp_adapter")) {
+            err = "not a Hy4.1 Vision mmproj GGUF (arch=" + arch + ", projector_type=" + ptype + ")";
+            return false;
+        }
+        VitCfg& c = vi.c;
+        c.hidden = (int)doc.i64_or("clip.vision.embedding_length", 1152);
+        c.heads = (int)doc.i64_or("clip.vision.attention.head_count", 16);
+        c.ffn = (int)doc.i64_or("clip.vision.feed_forward_length", 4304);
+        c.layers = (int)doc.i64_or("clip.vision.block_count", 27);
+        c.patch = (int)doc.i64_or("clip.vision.patch_size", 16);
+        c.merge = (int)doc.i64_or("clip.vision.spatial_merge_size", 2);
+        c.out_hidden = (int)doc.i64_or("clip.vision.projection_dim", 3072);
+        c.pos_edge = (int)doc.i64_or("clip.vision.image_size", 2048) / std::max(1, c.patch);
+        c.eps = (float)doc.f64_or("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        if (c.hidden % c.heads != 0 || c.merge != 2) {
+            err = "unsupported vision mmproj config";
+            return false;
+        }
+        vi.is_gguf = true;
+        vi.pos_has_cls = false;
+        uint64_t packed_off = 0;
+        for (const auto& t : doc.tensors) {
+            const std::string nm = map_mmproj_gguf_name(t.name);
+            if (nm.empty()) continue;
+            if (t.gtype != 0 && t.gtype != 1 && t.gtype != 30) {
+                err = "unsupported mmproj tensor dtype " + std::to_string(t.gtype) + " for " + t.name;
+                return false;
+            }
+            VitTensor vt;
+            vt.gtype = t.gtype;
+            // All 1D biases / norms / image_newline stay F32; 2D+ weight matrices + position_embedding pack to FP16 for uniform ViT kernels.
+            const bool is_1d = (t.ndim == 1);
+            vt.f16 = !is_1d;
+            uint64_t ne = 1;
+            for (int d = (int)t.ndim - 1; d >= 0; --d) {
+                vt.shape.push_back((int64_t)t.dims[d]);
+                ne *= t.dims[d];
+            }
+            if (nm == "vit.embeddings.position_embedding.weight" && !vt.shape.empty()) {
+                vi.pos_has_cls = (vt.shape[0] == (int64_t)c.pos_edge * c.pos_edge + 1);
+            }
+            packed_off = (packed_off + 255ull) & ~255ull;
+            vt.off = packed_off;
+            vt.bytes = is_1d ? (ne * 4ull) : (ne * 2ull);
+            vt.file_off = t.abs_off;
+            vt.file_bytes = t.nbytes;
+            packed_off += vt.bytes;
+            vi.T[nm] = vt;
+        }
+        vi.sec1_off = doc.data_start;
+        vi.sec1_len = packed_off;
+        vi.path = path;
+        const char* need[] = {"vit.embeddings.patch_embedding.weight", "vit.embeddings.position_embedding.weight", "vit.perceive.norm.weight", "vit.perceive.proj.0.weight",
+                              "vit.perceive.proj.2.weight", "vit.perceive.image_newline", "vit.layers.26.mlp.dense_4h_to_h.weight"};
+        for (const char* n : need)
+            if (!vi.T.count(n)) {
+                err = std::string("mmproj GGUF lacks ") + n;
+                return false;
+            }
+        return true;
+    }
     strata::artifact::StrataFileReader rd;
     if (!rd.open(path, err)) return false;
     if (rd.header().profile != strata::artifact::StrataProfile::VisionShard) {
@@ -112,6 +235,8 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
     }
     vi.sec1_off = rd.header().sections[1].file_offset;
     vi.sec1_len = rd.header().sections[1].byte_length;
+    vi.is_gguf = false;
+    vi.pos_has_cls = true;
     vi.path = path;
     // sanity: the tensors every layer needs
     const char* need[] = {"vit.embeddings.patch_embedding.weight", "vit.embeddings.position_embedding.weight", "vit.perceive.norm.weight", "vit.perceive.proj.0.weight",

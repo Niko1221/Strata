@@ -38,6 +38,8 @@ public:
     /// `wscratch` holds `wscratch_elems` fp16 values (the dequantised rows), `workspace` is cuBLAS's. Both are the caller's.
     bool init_external(void* stream, void* wscratch, std::int64_t wscratch_elems, void* workspace, std::size_t ws_bytes,
                        std::string& err);
+    /// Rebind the existing cuBLAS handle to a different CUDA stream without destroying/recreating it.
+    bool set_stream(void* stream);
     /// x16: [T][n_in] fp16 token-major. y: [T][n_out] float32. Returns false when it cannot run (type, scratch smaller than one row).
     bool native(const std::uint16_t* x16, int type, const void* w, float* y, int T, std::int64_t n_out, std::int64_t n_in);
 

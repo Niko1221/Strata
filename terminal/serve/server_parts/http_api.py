@@ -668,7 +668,7 @@ def check_request_sampling(req) -> None:
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "hy_v4_flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b", "nemochonk": "nemochonk-nano-95b-a7b", "muse-glimmer": "muse-glimmer", "deepseek41": "deepseek-v4.1-flash-1214"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -681,9 +681,13 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
     "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
                   "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
-    # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
+    # Hy4-Flash / Hy4.1-Flash: official model-card & generation_config.json defaults (temperature=0.9, top_p=1.0, top_k=-1)
     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+    "hy4-flash": {"thinking": {"temperature": 0.9, "top_p": 1.0, "top_k": -1},
+                  "instruct": {"temperature": 0.9, "top_p": 1.0, "top_k": -1}},
+    "hy_v4_flash": {"thinking": {"temperature": 0.9, "top_p": 1.0, "top_k": -1},
+                    "instruct": {"temperature": 0.9, "top_p": 1.0, "top_k": -1}},
     # Ling-3.2-Air: the sampling of the engine's run mode (tools/ling32_tokenizer.py SAMPLING_DEFAULTS, P1-RESULTS.md): temperature 0.6, top_p 0.95, top_k 20, both thinking states
     "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
                "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
@@ -699,6 +703,16 @@ MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top
 # engine keeps its own top_k 64 / top_p 1.0.  Before, a request that named nothing got the engine's temperature 0 (greedy), which can loop.
 MODEL_CARD_SAMPLING.update({arch: {"thinking": {"temperature": 1.0}, "instruct": {"temperature": 1.0}}
                             for arch in ("inkling2_loop", "inkling2", "inkling2_loop_text")})
+# Meta Muse-Glimmer 1.5 30B (strata_control/glimmer_family.py SAMPLING_DEFAULTS): temperature 1.0, top_p 0.95, top_k 64.
+MODEL_CARD_SAMPLING["muse-glimmer"] = {
+    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+    "instruct": {"temperature": 1.0, "top_p": 0.95, "top_k": 64},
+}
+# DeepSeek-V4.1-Flash-1214 (strata_control/dsv41_family.py SAMPLING_DEFAULTS): official temperature 1.0, top_p 1.0.
+MODEL_CARD_SAMPLING["deepseek41"] = {
+    "thinking": {"temperature": 1.0, "top_p": 1.0},
+    "instruct": {"temperature": 1.0, "top_p": 1.0},
+}
 
 
 # The card's penalties: a greedy request must not get them (see model_card_sampling)

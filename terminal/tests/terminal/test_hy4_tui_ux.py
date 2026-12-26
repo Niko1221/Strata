@@ -84,7 +84,7 @@ class Hy4TuiWalkTests(unittest.TestCase):
                 self.assertIn("cards", qwen_flow)
 
     def test_keystroke_walk_hy4_builds_at_110x40_and_80x24(self) -> None:
-        for build in ("SQ-64", "SQ-96", "SQ-128"):
+        for build in ("IQ2_CH", "IQ2_AH", "Q4_K_M"):
             for size in ((110, 40), (80, 24)):
                 with self.subTest(build=build, size=size):
                     async def case(app, pilot, ctx):
@@ -96,7 +96,7 @@ class Hy4TuiWalkTests(unittest.TestCase):
                         app.screen.paint()
                         await settle(pilot, 2)
                         head = flat(app)
-                        self.assertIn("Tencent Hy4-Flash", head)
+                        self.assertIn("Tencent Hy4.1-Flash", head)
                         self.assertIn("Step 1 of 7: Model", head)
 
                         # Step 1 -> Step 2 (Cards on multi-GPU HW_2X16)
@@ -136,7 +136,7 @@ class Hy4TuiWalkTests(unittest.TestCase):
                         self.assertNotIn("not available on Intel Arc", pic_text)
                         self.assertEqual(app.screen.menu().current.key, "on")
                         if size[1] >= 30:
-                            self.assertIn("Hy4-Flash-Vision.strata", pic_text)
+                            self.assertIn("mmproj-Hy4.1-flash-bf16.gguf", pic_text)
 
                         # Step 5 -> Step 6 (Access) - skips Drafting, Parallel, Tuning, Advanced!
                         await pilot.press("enter")
@@ -151,9 +151,9 @@ class Hy4TuiWalkTests(unittest.TestCase):
                         self.assertEqual(app.current, "save")
                         save_text = flat(app)
                         self.assertIn("Step 7 of 7: Save", save_text)
-                        self.assertIn(f"Tencent Hy4-Flash {build}", save_text)
+                        self.assertIn(f"Tencent Hy4.1-Flash {build}", save_text)
                         self.assertIn("Pictures on", save_text)
-                        self.assertIn("DFly2", save_text)
+                        self.assertIn("DFly2.1", save_text)
                         self.assertNotIn("Parallel", save_text)
                         self.assertNotIn("Tuning", save_text)
                         self.assertNotIn("memory int8", save_text)
@@ -185,7 +185,7 @@ class Hy4TuiWalkTests(unittest.TestCase):
                         ),
                     ):
                         cat = catalog(hw)
-                        # Qwen disables pictures on SYCL without reader, while Hy4-Flash keeps native pictures ON!
+                        # Qwen disables pictures on SYCL without reader, while Hy4.1-Flash keeps native pictures ON!
                         if backend == "sycl":
                             self.assertTrue(cat.pictures_not_on_card("qwen"))
                         self.assertFalse(cat.pictures_not_on_card("hy4-flash"))
@@ -195,7 +195,7 @@ class Hy4TuiWalkTests(unittest.TestCase):
                             app.screen.menu().select(("new", None))
                             await pilot.press("enter")
                             await settle(pilot)
-                            app.screen.menu().select(("hy4-flash", "SQ-64"))
+                            app.screen.menu().select(("hy4-flash", "IQ2_CH"))
                             await pilot.press("enter")  # -> folder
                             await settle(pilot)
                             await pilot.press("enter")  # -> context

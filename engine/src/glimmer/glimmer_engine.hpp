@@ -72,7 +72,7 @@ struct GlimmerEngineOptions {
     int host_selector = -1;                 // -1 = auto (ON <= 16 GiB), 0 = GPU, 1 = Host RAM (saves 197.3 MiB)
     int cpu_ffn_groups = -1;                // -1 = auto from planner (0 on >=12-16G, 16..36 on 8-10G), 0..78 explicit
     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
-    int draft_offer_k = 15;                 // 4, 8, or 15 proposals verified per DFlash-2 round
+    int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
     bool fast_exp2 = false;
@@ -151,10 +151,33 @@ public:
 
     // Encode a PNG/JPEG/BMP image file using --mmproj and inject into KV cache.
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
-                                 const std::function<bool(int done, int total)>& on_chunk = nullptr);
+                                 const std::function<bool(int done, int total)>& on_chunk = nullptr,
+                                 const std::function<bool()>& should_cancel = nullptr);
 
     // Invalidate cached prompt prefix.
     void invalidate_cache();
+
+#if !defined(STRATA_GLIMMER_SYCL)
+    // Match longest cached prefix against expanded text/multimodal token IDs.
+    int match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                            const std::function<int(int)>& clamp_fn = nullptr) const;
+
+    // Single-snapshot image preparation: hashes raw file bytes, hits RAM/disk cache or encodes to canonical BF16.
+    bool prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
+                       std::vector<uint16_t>* out_bf16, std::string& err,
+                       const std::function<bool()>& should_cancel = nullptr);
+
+    // Solo generation retaining an explicit expanded prefix (used for multimodal prefix caching).
+    std::vector<int32_t> generate_with_prefix_cache(
+        const std::vector<int32_t>& prompt_ids, int max_tokens,
+        const SampleOptions& opts, bool reuse_prefix,
+        RunStats& stats,
+        const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+        int pos0_override,
+        const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
+        const std::vector<int32_t>* penalty_prompt_override,
+        const std::vector<int32_t>* cache_prefix_override);
+#endif
 
     // Solo generation (C1: supports DFlash-2, standalone adaptive Suffix Lookahead, hybrid CPU+GPU FFN, CUDA Graphs).
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
