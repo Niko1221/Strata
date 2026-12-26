@@ -435,13 +435,26 @@ def _header_ok(b: str) -> bool:
     return h == "" or "to=".startswith(h) or h.startswith("to=") or "assistant".startswith(h) or h.startswith("assistant")
 
 
+def _finite_number(text: str) -> float:
+    """ValueError for NaN, Infinity and 1e999: written back they are not JSON."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"{text} is not a finite number")
+    return number
+
+
+def _strict_json(text: str):
+    """`json.loads`, but ValueError for a number that is not finite, at any depth."""
+    return json.loads(text, parse_float=_finite_number, parse_constant=_finite_number)
+
+
 def _is_whole_json(value: str, declared_type: str) -> bool:
     """`value` is a complete JSON array or object, as declared.  Other types cannot show that they are complete."""
     expected = {"array": list, "object": dict}.get(declared_type)
     if expected is None:
         return False
     try:
-        return isinstance(json.loads(value), expected)
+        return isinstance(_strict_json(value), expected)
     except (ValueError, RecursionError):
         return False
 
