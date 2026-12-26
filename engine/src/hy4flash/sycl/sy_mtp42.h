@@ -279,14 +279,18 @@ struct SyMtp42 {
     }
 };
 
-// Auto-discover companion DFly2.1 GGUF in the same directory as Shard 1.
+// Auto-discover companion DFly2.1 GGUF in the same directory as trunk GGUF.
 inline std::string discover_dfly21_gguf(const std::string& shard1_path) {
     const std::filesystem::path dir = std::filesystem::path(shard1_path).parent_path();
     for (const char* name : {
              "Hy4.1-flash-DFly2.1-Q8_0.gguf",
              "Hy4.1-flash-DFly2.1-BF16.gguf",
              "Hy4.1-flash-DFly2.1-q8_0.gguf",
-             "Hy4.1-flash-DFly2.1-bf16.gguf"}) {
+             "Hy4.1-flash-DFly2.1-bf16.gguf",
+             "dfly-Q8_0.gguf",
+             "dfly-BF16.gguf",
+             "dfly-q8_0.gguf",
+             "dfly-bf16.gguf"}) {
         const std::filesystem::path p = dir / name;
         if (std::filesystem::exists(p)) return p.string();
     }

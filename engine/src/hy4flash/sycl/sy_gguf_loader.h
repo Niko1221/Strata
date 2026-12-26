@@ -32,7 +32,7 @@ inline bool is_gguf_file(const std::string& path) {
     return n == 4 && std::memcmp(magic, "GGUF", 4) == 0;
 }
 
-// Auto-discover companion Shard 2 (`*-00002-of-00002.gguf`) from Shard 1 (`*-00001-of-00002.gguf`) if --engram omitted.
+// Auto-discover companion Engram file (`*-00002-of-00002.gguf` or sibling `ngram.gguf`) from trunk GGUF if --engram omitted.
 inline std::string discover_gguf_shard2(const std::string& shard1_path) {
     const std::string needle = "-00001-of-00002.gguf";
     const size_t pos = shard1_path.rfind(needle);
@@ -40,9 +40,12 @@ inline std::string discover_gguf_shard2(const std::string& shard1_path) {
         std::string cand = shard1_path.substr(0, pos) + "-00002-of-00002.gguf";
         if (std::filesystem::exists(cand)) return cand;
     }
-    // Also check deduplicated shared Hy4.1 shard 2 in the same directory
+    // Check sibling un-numbered Engram table (GSQ-RCO `ngram.gguf`) and deduplicated shared Hy4.1 shard 2
     const std::filesystem::path dir = std::filesystem::path(shard1_path).parent_path();
     for (const char* name : {
+             "ngram.gguf",
+             "engram.gguf",
+             "Hy4.1-flash-ngram.gguf",
              "Hy4.1-flash-Engram-00002-of-00002.gguf",
              "Hy4.1-flash-IQ2_CH-00002-of-00002.gguf",
              "Hy4.1-flash-IQ2_AH-00002-of-00002.gguf",
@@ -52,6 +55,29 @@ inline std::string discover_gguf_shard2(const std::string& shard1_path) {
         if (std::filesystem::exists(p)) return p.string();
     }
     return {};
+}
+
+inline const char* gguf_fmt_name(int fmt) {
+    switch (fmt) {
+        case FMT_GGUF_F32:     return "F32";
+        case FMT_GGUF_F16:     return "F16";
+        case FMT_GGUF_Q8_0:    return "Q8_0";
+        case FMT_GGUF_Q1_0:    return "Q1_0";
+        case FMT_GGUF_Q2_K:    return "Q2_K";
+        case FMT_GGUF_Q3_K:    return "Q3_K";
+        case FMT_GGUF_Q4_K:    return "Q4_K";
+        case FMT_GGUF_Q5_K:    return "Q5_K";
+        case FMT_GGUF_Q6_K:    return "Q6_K";
+        case FMT_GGUF_IQ2_XXS: return "IQ2_XXS";
+        case FMT_GGUF_IQ2_XS:  return "IQ2_XS";
+        case FMT_GGUF_IQ2_S:   return "IQ2_S";
+        case FMT_GGUF_IQ3_XXS: return "IQ3_XXS";
+        case FMT_GGUF_IQ3_S:   return "IQ3_S";
+        case FMT_GGUF_IQ4_NL:  return "IQ4_NL";
+        case FMT_GGUF_IQ4_XS:  return "IQ4_XS";
+        case FMT_GGUF_BF16:    return "BF16";
+        default:               return "UNKNOWN";
+    }
 }
 
 // GGUF-specific Engram metadata parsed from Shard 1 `hy_v4_flash.ple.*` & `hy_v4_flash.engram.*` KV keys.
@@ -69,12 +95,15 @@ struct GgufEngramMeta {
     bool valid = false;
 };
 
-// Descriptor for one routed expert bank layer `blk.{L}.ffn_{gate,up,down}_exps.weight` in Shard 1.
+// Descriptor for one routed expert bank layer `blk.{L}.ffn_{gate,up,down}_exps.weight` in trunk GGUF.
+// Supports arbitrary per-layer mixed (gate_fmt, up_fmt, dn_fmt) quant assignments (e.g. GSQ-RCO packs).
 struct GgufExpertLayerDesc {
     int layer_id = 0;           // 1..41 (or 42 for MTP)
-    int gu_fmt = 0;             // FMT_GGUF_Q4_K / FMT_GGUF_IQ2_XXS / FMT_GGUF_Q3_K / FMT_GGUF_BF16
-    int dn_fmt = 0;             // FMT_GGUF_Q6_K / FMT_GGUF_Q4_K / FMT_GGUF_IQ3_XXS / FMT_GGUF_Q3_K / FMT_GGUF_BF16
-    uint64_t gate_off = 0;      // absolute file byte offset in Shard 1
+    int gate_fmt = 0;           // FMT_GGUF_* for ffn_gate_exps.weight
+    int up_fmt = 0;             // FMT_GGUF_* for ffn_up_exps.weight (may differ from gate_fmt!)
+    int dn_fmt = 0;             // FMT_GGUF_* for ffn_down_exps.weight
+    int gu_fmt = 0;             // legacy alias == gate_fmt
+    uint64_t gate_off = 0;      // absolute file byte offset in trunk GGUF
     uint64_t up_off = 0;
     uint64_t down_off = 0;
     size_t gate_exp_bytes = 0;  // bytes per single expert [1536, 1536]
@@ -210,7 +239,8 @@ inline bool parse_gguf_hy41_geometry(const strata::GgufFile& f, hy4::Manifest& m
 
     auto& c = man.c;
     const int block_count = static_cast<int>(get_u("hy_v4_flash.block_count", 43));
-    const int n_mtp = static_cast<int>(get_u("hy_v4_flash.nextn_predict_layers", 1));
+    const int default_mtp = (block_count > 42) ? (block_count - 42) : 0;
+    const int n_mtp = static_cast<int>(get_u("hy_v4_flash.nextn_predict_layers", static_cast<uint64_t>(default_mtp)));
     c.n_layers = block_count - n_mtp;  // 42 target layers
     c.hidden = static_cast<int>(get_u("hy_v4_flash.embedding_length", 3072));
     c.vocab = static_cast<int>(get_u("hy_v4_flash.vocab_size", 120832));
@@ -294,29 +324,38 @@ inline bool parse_gguf_hy41_geometry(const strata::GgufFile& f, hy4::Manifest& m
         }
         GgufExpertLayerDesc d;
         d.layer_id = il;
-        d.gu_fmt = gguf_type_to_fmt(static_cast<int>(tg->type));
+        d.gate_fmt = gguf_type_to_fmt(static_cast<int>(tg->type));
+        d.up_fmt = gguf_type_to_fmt(static_cast<int>(tu->type));
         d.dn_fmt = gguf_type_to_fmt(static_cast<int>(td->type));
+        d.gu_fmt = d.gate_fmt;
         d.gate_off = data_start + tg->offset;
         d.up_off = data_start + tu->offset;
         d.down_off = data_start + td->offset;
         d.dim = static_cast<int>(tg->shape.size() >= 1 ? tg->shape[0] : 1536);
         d.ff = static_cast<int>(tg->shape.size() >= 2 ? tg->shape[1] : 1536);
         d.n_experts = static_cast<int>(tg->shape.size() >= 3 ? tg->shape[2] : 512);
-        d.gate_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gu_fmt, d.dim);
-        d.up_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gu_fmt, d.dim);
+        d.gate_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gate_fmt, d.dim);
+        d.up_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.up_fmt, d.dim);
         d.down_exp_bytes = static_cast<size_t>(d.dim) * gguf_row_bytes(d.dn_fmt, d.ff);
         info.expert_layers.push_back(d);
     }
 
     // Classify quant tier label for user-facing INFO/stderr logs
     if (!info.expert_layers.empty()) {
-        const int gu0 = info.expert_layers[0].gu_fmt;
-        const int dn0 = info.expert_layers[0].dn_fmt;
-        if (gu0 == FMT_GGUF_IQ2_XXS && dn0 == FMT_GGUF_IQ3_XXS) info.quant_label = "IQ2_CH";
-        else if (gu0 == FMT_GGUF_IQ2_XXS && dn0 == FMT_GGUF_Q4_K) info.quant_label = "IQ2_AH";
-        else if (gu0 == FMT_GGUF_Q4_K) info.quant_label = "Q4_K_M";
-        else if (gu0 == FMT_GGUF_Q3_K) info.quant_label = "Q3_K";
-        else info.quant_label = strata::gguf_type_name(static_cast<uint32_t>(fmt_to_gguf_type(gu0)));
+        const int g0 = info.expert_layers[0].gate_fmt;
+        const int u0 = info.expert_layers[0].up_fmt;
+        const int d0 = info.expert_layers[0].dn_fmt;
+        bool uniform = (g0 == u0);
+        for (const auto& el : info.expert_layers) {
+            if (el.gate_fmt != g0 || el.up_fmt != u0 || el.dn_fmt != d0) { uniform = false; break; }
+        }
+        if (!uniform) {
+            info.quant_label = std::string("MIXED(") + gguf_fmt_name(g0) + "/" + gguf_fmt_name(d0) + ")";
+        } else if (g0 == FMT_GGUF_IQ2_XXS && d0 == FMT_GGUF_IQ3_XXS) info.quant_label = "IQ2_CH";
+        else if (g0 == FMT_GGUF_IQ2_XXS && d0 == FMT_GGUF_Q4_K) info.quant_label = "IQ2_AH";
+        else if (g0 == FMT_GGUF_Q4_K) info.quant_label = "Q4_K_M";
+        else if (g0 == FMT_GGUF_Q3_K) info.quant_label = "Q3_K";
+        else info.quant_label = gguf_fmt_name(g0);
     }
 
     // Check blk.42 built-in MTP
@@ -328,16 +367,18 @@ inline bool parse_gguf_hy41_geometry(const strata::GgufFile& f, hy4::Manifest& m
             info.has_blk42_mtp = true;
             auto& d = info.blk42_experts;
             d.layer_id = 42;
-            d.gu_fmt = gguf_type_to_fmt(static_cast<int>(tg->type));
+            d.gate_fmt = gguf_type_to_fmt(static_cast<int>(tg->type));
+            d.up_fmt = gguf_type_to_fmt(static_cast<int>(tu->type));
             d.dn_fmt = gguf_type_to_fmt(static_cast<int>(td->type));
+            d.gu_fmt = d.gate_fmt;
             d.gate_off = data_start + tg->offset;
             d.up_off = data_start + tu->offset;
             d.down_off = data_start + td->offset;
             d.dim = static_cast<int>(tg->shape[0]);
             d.ff = static_cast<int>(tg->shape[1]);
             d.n_experts = static_cast<int>(tg->shape[2]);
-            d.gate_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gu_fmt, d.dim);
-            d.up_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gu_fmt, d.dim);
+            d.gate_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.gate_fmt, d.dim);
+            d.up_exp_bytes = static_cast<size_t>(d.ff) * gguf_row_bytes(d.up_fmt, d.dim);
             d.down_exp_bytes = static_cast<size_t>(d.dim) * gguf_row_bytes(d.dn_fmt, d.ff);
         }
     }
@@ -434,10 +475,14 @@ inline std::string map_gguf_trunk_name(const std::string& gname) {
     return {};
 }
 
-// Compute exact byte size of a GGUF tensor given shape and type.
+// Compute exact byte size of a GGUF tensor given shape and type (supports Q1_0 type 41 & all cleanroom formats).
 inline uint64_t gguf_tensor_byte_size(const strata::TensorInfo& t) {
-    int elems = 0, bytes = 0;
-    if (!strata::block_geometry(t.type, elems, bytes) || elems <= 0) return 0;
+    const int fmt = gguf_type_to_fmt(static_cast<int>(t.type));
+    int elems = gguf_block_elems(fmt);
+    int bytes = gguf_block_bytes(fmt);
+    if (elems <= 0 || bytes <= 0) {
+        if (!strata::block_geometry(t.type, elems, bytes) || elems <= 0) return 0;
+    }
     uint64_t total = 1;
     for (uint64_t d : t.shape) total *= d;
     return (total / static_cast<uint64_t>(elems)) * static_cast<uint64_t>(bytes);

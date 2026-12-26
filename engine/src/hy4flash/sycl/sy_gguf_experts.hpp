@@ -3,7 +3,7 @@
 //   Tier 1: Hot VRAM Expert Pool (multi-slab <= 1.4 GiB/slab, Xe2 16-row packed DPAS tiles on bmg-g31/bmg-g21,
 //           raw GGUF bytes on Alchemist acm-g10 / spir64, dynamic LRU RAM<->VRAM promotion between steps!)
 //   Tier 2: Concurrent CPU Miss Execution (AVX-512 VNNI / AVX2 / scalar via cleanroom strata::quant for
-//           IQ2_XXS, IQ3_XXS, Q4_K, Q6_K, Q3_K, Q8_0, BF16 — runs in parallel with GPU VRAM hits!)
+//           Q1_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS, BF16, F16, F32 — runs in parallel with GPU VRAM hits!)
 //   Tier 3: Safe Pageable RAM Overflow (respects Windows GlobalMemoryStatusEx & Linux cgroup v1/v2 memory.stat!)
 //   Tier 4: SSD Streaming Fallback (direct ReadFile / pread from Shard 1 for cold experts overflowing RAM!)
 //   Prefill (T >= 16): Batched GPU grouped prefill GEMM (zero PCIe copy for VRAM hits + double-buffered staging for misses).
@@ -77,7 +77,12 @@ private:
     std::unique_ptr<Impl> im_;
 };
 
-// Direct single-expert / multi-token cleanroom CPU dot-product helper (also exposed for unit tests & hy4s_cpuexp).
+// Direct single-expert / multi-token cleanroom CPU dot-product helpers (also exposed for unit tests & hy4s_cpuexp).
+bool gguf_cpu_expert_eval_mixed(int gate_fmt, int up_fmt, int dn_fmt,
+                                const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
+                                const float* x_in, float* y_out,
+                                int dim, int ff, float swiglu_clamp = 10.0f);
+
 bool gguf_cpu_expert_eval(int gu_fmt, int dn_fmt,
                           const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
                           const float* x_in, float* y_out,

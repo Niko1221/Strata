@@ -252,6 +252,7 @@ public:
     SwaRingJournal swa_journal;
     int kv_fmt = KV_FP16;
     bool gguf_engram_ready = false;
+    size_t engram_row_bytes_ = 100u;
     int max_ctx, Tc;
     int expert_act = 1;
     GpuExperts* gx = nullptr;
@@ -718,7 +719,7 @@ public:
         wv_tmp = dalloc<half>((size_t)64 * 256 * 512);
         register_dq_scratch(dq_buf, DQ_HALVES);
 
-        // Engram (native GGUF Shard 2 FP8 E4M3 with SHA-256 verification OR legacy .strata)
+        // Engram (native GGUF Shard 2 / sibling ngram.gguf: F8_E4M3, BF16, IQ4_NL, Q8_0 OR legacy .strata)
         if (tr) fprintf(stderr, "[trace] init:2 engram is_gguf=%d engram_path='%s' s2='%s'\n", (int)g.is_gguf, engram_path.c_str(), g.gguf.shard2_path.c_str());
         if (g.is_gguf) {
             emeta.layers.resize(4);
@@ -730,6 +731,7 @@ public:
                 engram_ready = true;
                 gguf_engram_ready = true;
             }
+            engram_row_bytes_ = gguf_engram_ready ? gguf_eng.row_bytes() : 100u;
             if (tr) fprintf(stderr, "[trace] init:3 engram tensors\n");
             auto ensure_f32 = [&](const std::string& nm, size_t n_elems) -> float* {
                 const hy4::TInfo& info = ti(nm);
@@ -763,10 +765,11 @@ public:
                     e.pre_gamma = ensure_f32(p + ".engram_pre_gamma.weight", HID);
                     e.hcs = ensure_f32(p + ".engram_hc_scale.weight", 4 * HID);
                 }
-                d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * 100);
+                d_eraw[mo] = dalloc<uint8_t>((size_t)Tc * 16 * engram_row_bytes_);
                 d_evalid[mo] = dalloc<uint8_t>((size_t)Tc * 16);
             }
         } else {
+            engram_row_bytes_ = 100u;
             if (!hy4::load_engram_meta_file(g.path, emeta, err)) return false;
             if (!engram_path.empty()) {
                 if (!eio.open(engram_path, g.seed.data(), g.seed.size(), hy4::ENGRAM_DEFAULT_LRU_ROWS, 16, 8, err)) return false;
@@ -834,7 +837,7 @@ public:
     int ep_next = 0;
     void ep_alloc() {
         for (int s = 0; s < 3; ++s) {
-            ep[s].raw.resize((size_t)4 * Tc * 16 * 100);
+            ep[s].raw.resize((size_t)4 * Tc * 16 * engram_row_bytes_);
             ep[s].valid.resize((size_t)4 * Tc * 16);
         }
     }
@@ -852,7 +855,7 @@ public:
                 if (use_tree) engram_hash_gguf_tree(gguf_eng.meta(), mo, tok_all, p0, tree->tok, tree->parent, T, &carry_snap, ids.data(), valid);
                 else engram_hash_gguf(gguf_eng.meta(), mo, tok_all, p0, T, &carry_snap, ids.data(), valid);
                 if (!use_tree && vis) vis->mask_engram(valid, p0, T);
-                uint8_t* raw = e->raw.data() + (size_t)mo * Tc * 16 * 96;
+                uint8_t* raw = e->raw.data() + (size_t)mo * Tc * 16 * engram_row_bytes_;
                 if (!gguf_eng.fetch_rows(ids.data(), ids.size(), raw, err, gen_snap)) {
                     e->ok = false;
                     e->err = err;
@@ -862,7 +865,7 @@ public:
                 if (use_tree) hy4::engram_hash_tree(emeta, mo, tok_all, p0, tree->tok, tree->parent, T, ids.data(), valid);
                 else hy4::engram_hash(emeta, mo, tok_all, p0, p0 + T, ids.data(), valid);
                 if (!use_tree && vis) vis->mask_engram(valid, p0, T);
-                uint8_t* raw = e->raw.data() + (size_t)mo * Tc * 16 * 100;
+                uint8_t* raw = e->raw.data() + (size_t)mo * Tc * 16 * engram_row_bytes_;
                 if (!eio.fetch_raw(ids.data(), ids.size(), raw, err)) {
                     e->ok = false;
                     e->err = err;
@@ -911,7 +914,7 @@ public:
             return false;
         }
         sycl::event last;
-        const size_t row_b = gguf_engram_ready ? 96u : 100u;
+        const size_t row_b = engram_row_bytes_;
         for (int mo = 0; mo < 4; ++mo) {
             Q().memcpy(d_eraw[mo], e->raw.data() + (size_t)mo * Tc * 16 * row_b, (size_t)T * 16 * row_b);
             last = Q().memcpy(d_evalid[mo], e->valid.data() + (size_t)mo * Tc * 16, (size_t)T * 16);
@@ -1020,7 +1023,7 @@ public:
         const std::string p = L(il) + ".engram_layer";
         EngramDev& e = eng_dev[mo];
         if (gguf_engram_ready) {
-            engram_rows_fp8(d_eraw[mo], e.lnw, d_evalid[mo], er_h, T);
+            engram_rows_gguf(gguf_eng.table_type(), d_eraw[mo], e.lnw, d_evalid[mo], er_h, T);
             lin(p + ".engram_kv.weight", er_h, kv_f, T);
             engram_apply_gguf(x, kv_f, e.kvb, e.egate, e.pre_gamma, e.hcs, d_evalid[mo], T);
             return;
