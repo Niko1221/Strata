@@ -1,0 +1,23 @@
+{
+ "label": "m022-tuned-w5_longgen",
+ "n": 2,
+ "errors": 0,
+ "w5_longgen": {
+  "n_ok": 2,
+  "ttft_s": {
+   "median": 0.65,
+   "min": 0.584,
+   "max": 0.725
+  },
+  "decode_tok_s": {
+   "median": 84.05,
+   "min": 84.0,
+   "max": 84.1
+  },
+  "total_s": {
+   "median": 25.02,
+   "min": 24.96,
+   "max": 25.08
+  }
+ }
+}

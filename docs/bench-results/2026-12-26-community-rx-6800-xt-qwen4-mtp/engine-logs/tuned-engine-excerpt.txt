@@ -1,0 +1,19 @@
+# Tuned engine log excerpt (R1/R2 tuned arm)
+# Source: m022-bench/tuned-data/state/strata/launch/docker.engine.log (435 lines; verbatim copies in the original mission evidence)
+# Key facts: engine start command WITH --mtp/--spec 3/--spec-min-p 0.5; draft layer loaded (native Q8_0/Q8_0, 926 MiB);
+#   one benign warning: 'cannot open .../draft_vocab.bin' (MTP loads without a separate draft vocab; draft layer loaded successfully).
+
+[strata] 2026-12-26 03:07:56 engine started: /opt/strata/components/shapes/q4_lite/engine/0.1.94-linux-x86_64-hip-rx6000/strata --serve --pack /data/Strata-data/packs/qwen4-35b-a3b-ud-iq4_xs --native /data/Strata-data/models/qwen4-35b-a3b/prepared/UD-IQ4_XS/trunk40-UD-IQ4_XS.gguf --native-dense-gguf /data/Strata-data/models/qwen4-35b-a3b/prepared/UD-IQ4_XS/trunk40-UD-IQ4_XS.gguf --ple-gguf /models-cand/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf --expert-profile /data/Strata-data/models/qwen4-35b-a3b/prepared/UD-IQ4_XS/expert-profile-40x256.bin --expert-cache auto --prefill 4096 --vram-reserve-mib 512 --kv int8 --vision --max-context 524288 --kv-resident 32768 --conversation-cache-mib 9472 --mtp /data/Strata-data/packs/mtp/rt --spec 3 --spec-min-p 0.5
+
+--- MTP load lines ---
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 926 MiB of VRAM (experts 816, dense 66), files read in 0.46 s (1913 MiB/s)
+strata mtp: cannot open /data/Strata-data/packs/mtp/rt/draft_vocab.bin
+
+--- sample MTP acceptance lines ---
+strata serve: prompt 23 tokens = 0 reused + 23 read in 195 ms (117.8 tok/s), 1 generated in 17 ms (58.4 tok/s), drafts accepted 0 of 0, 1 checkpoints
+strata serve: prompt 58 tokens = 0 reused + 58 read in 465 ms (124.6 tok/s), 395 generated in 4190 ms (94.3 tok/s), drafts accepted 216 of 341, 1 checkpoints
+strata serve: prompt 4096 tokens = 0 reused + 4096 read in 2439 ms (1679.6 tok/s), 135 generated in 1503 ms (89.8 tok/s), drafts accepted 72 of 124, 1 checkpoints
+strata serve: prompt 16246 tokens = 0 reused + 16246 read in 8697 ms (1868.0 tok/s), 157 generated in 1547 ms (101.5 tok/s), drafts accepted 91 of 132, 1 checkpoints
+strata serve: suffix drafts: 6 windows, 10 of 15 drafts accepted
+strata serve: suffix drafts: 4 windows, 5 of 8 drafts accepted
+strata serve: suffix drafts: 1 windows, 2 of 4 drafts accepted

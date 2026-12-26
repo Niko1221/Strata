@@ -1,0 +1,13 @@
+# MTP acceptance telemetry aggregate (tuned arm, run window)
+# Source: tuned engine log, run-window lines (chronological correlation to the run window; no per-run ID tagging -
+# documented limitation). Baseline arm: suffix drafting only (no MTP pack loaded); its per-request "drafts accepted"
+# lines are suffix-draft acceptances.
+
+MTP drafts (per-request "drafts accepted A of B" lines, 54 lines):
+  accepted 9128 / 16969 = 53.8%
+Suffix drafts ("suffix drafts: N windows, A of B" lines, 48 lines):
+  accepted 581 / 947 = 61.4%
+
+Report consistency: MISSION-022 final report states 9,128/16,969 = 53.8% (MTP) and 581/947 = 61.4% (suffix);
+recomputed from the preserved log: 9128/16969 and 581/947 - exact match.
+Context: within MISSION-020's 53-64% acceptance band for this model/pack.

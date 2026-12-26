@@ -1,0 +1,23 @@
+{
+ "label": "m022-tuned-w6_greedy",
+ "n": 3,
+ "errors": 0,
+ "w6_greedy": {
+  "n_ok": 3,
+  "ttft_s": {
+   "median": 0.4,
+   "min": 0.377,
+   "max": 0.438
+  },
+  "decode_tok_s": {
+   "median": 101.9,
+   "min": 100.7,
+   "max": 106.1
+  },
+  "total_s": {
+   "median": 2.92,
+   "min": 2.81,
+   "max": 2.95
+  }
+ }
+}

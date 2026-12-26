@@ -1,0 +1,23 @@
+{
+ "label": "m022-baseline-w2_p4k",
+ "n": 3,
+ "errors": 0,
+ "w2_p4k": {
+  "n_ok": 3,
+  "ttft_s": {
+   "median": 2.33,
+   "min": 2.326,
+   "max": 2.361
+  },
+  "decode_tok_s": {
+   "median": 69.5,
+   "min": 64.8,
+   "max": 71.4
+  },
+  "total_s": {
+   "median": 3.57,
+   "min": 3.54,
+   "max": 3.77
+  }
+ }
+}

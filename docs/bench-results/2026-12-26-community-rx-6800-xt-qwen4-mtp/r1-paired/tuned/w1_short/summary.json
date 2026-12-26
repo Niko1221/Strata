@@ -1,0 +1,23 @@
+{
+ "label": "m022-tuned-w1_short",
+ "n": 10,
+ "errors": 0,
+ "w1_short": {
+  "n_ok": 10,
+  "ttft_s": {
+   "median": 0.36,
+   "min": 0.346,
+   "max": 0.394
+  },
+  "decode_tok_s": {
+   "median": 100.2,
+   "min": 93.1,
+   "max": 107.7
+  },
+  "total_s": {
+   "median": 2.87,
+   "min": 2.19,
+   "max": 4.71
+  }
+ }
+}

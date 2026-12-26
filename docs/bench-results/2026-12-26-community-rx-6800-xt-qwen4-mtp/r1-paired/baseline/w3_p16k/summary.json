@@ -1,0 +1,23 @@
+{
+ "label": "m022-baseline-w3_p16k",
+ "n": 3,
+ "errors": 0,
+ "w3_p16k": {
+  "n_ok": 3,
+  "ttft_s": {
+   "median": 8.65,
+   "min": 8.631,
+   "max": 8.701
+  },
+  "decode_tok_s": {
+   "median": 67.1,
+   "min": 66.4,
+   "max": 67.9
+  },
+  "total_s": {
+   "median": 10.03,
+   "min": 9.84,
+   "max": 10.97
+  }
+ }
+}

@@ -1,0 +1,113 @@
+{
+ "label": "m022-tuned-warmup",
+ "n": 6,
+ "errors": 0,
+ "w1_short": {
+  "n_ok": 1,
+  "ttft_s": {
+   "median": 0.49,
+   "min": 0.49,
+   "max": 0.49
+  },
+  "decode_tok_s": {
+   "median": 94.6,
+   "min": 94.6,
+   "max": 94.6
+  },
+  "total_s": {
+   "median": 4.66,
+   "min": 4.66,
+   "max": 4.66
+  }
+ },
+ "w2_p4k": {
+  "n_ok": 1,
+  "ttft_s": {
+   "median": 2.46,
+   "min": 2.46,
+   "max": 2.46
+  },
+  "decode_tok_s": {
+   "median": 90.7,
+   "min": 90.7,
+   "max": 90.7
+  },
+  "total_s": {
+   "median": 3.95,
+   "min": 3.95,
+   "max": 3.95
+  }
+ },
+ "w3_p16k": {
+  "n_ok": 1,
+  "ttft_s": {
+   "median": 8.73,
+   "min": 8.731,
+   "max": 8.731
+  },
+  "decode_tok_s": {
+   "median": 102.4,
+   "min": 102.4,
+   "max": 102.4
+  },
+  "total_s": {
+   "median": 10.26,
+   "min": 10.26,
+   "max": 10.26
+  }
+ },
+ "w4_p32k_needle": {
+  "n_ok": 1,
+  "ttft_s": {
+   "median": 17.54,
+   "min": 17.543,
+   "max": 17.543
+  },
+  "decode_tok_s": {
+   "median": 107.9,
+   "min": 107.9,
+   "max": 107.9
+  },
+  "total_s": {
+   "median": 17.88,
+   "min": 17.88,
+   "max": 17.88
+  }
+ },
+ "w5_longgen": {
+  "n_ok": 1,
+  "ttft_s": {
+   "median": 0.75,
+   "min": 0.754,
+   "max": 0.754
+  },
+  "decode_tok_s": {
+   "median": 90.1,
+   "min": 90.1,
+   "max": 90.1
+  },
+  "total_s": {
+   "median": 23.47,
+   "min": 23.47,
+   "max": 23.47
+  }
+ },
+ "w6_greedy": {
+  "n_ok": 1,
+  "ttft_s": {
+   "median": 0.41,
+   "min": 0.412,
+   "max": 0.412
+  },
+  "decode_tok_s": {
+   "median": 99.9,
+   "min": 99.9,
+   "max": 99.9
+  },
+  "total_s": {
+   "median": 2.97,
+   "min": 2.97,
+   "max": 2.97
+  }
+ }
+}
