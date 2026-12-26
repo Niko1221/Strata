@@ -624,6 +624,7 @@ TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", 
 LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
+_LITERAL_ESC = "\U000F0E00"  # escapes any pre-existing sentinel PUA char in message text before marking
 
 
 def literal_tags(controls) -> dict[str, str]:
@@ -637,19 +638,38 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
-def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
+def _escape_sentinels(text: str, sentinels: frozenset[str]) -> str:
+    """Prefix pre-existing sentinel PUA characters in user/tool text with `_LITERAL_ESC` so `unmark_think_literals`
+    restores them verbatim instead of expanding them into a literal tag."""
+    if not text or text.isascii():
+        return text
+    if _LITERAL_ESC in text:
+        text = text.replace(_LITERAL_ESC, _LITERAL_ESC + _LITERAL_ESC)
+    if any(ch in text for ch in sentinels):
+        out = []
+        for ch in text:
+            if ch in sentinels:
+                out.append(_LITERAL_ESC)
+            out.append(ch)
+        return "".join(out)
+    return text
+
+
+def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str] | None = None) -> str:
+    if sentinels:
+        text = _escape_sentinels(text, sentinels)
     for tag, mark in tags.items():
         text = text.replace(tag, mark)
     return text
 
 
-def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
+def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, sentinels: frozenset[str] | None = None):
     if isinstance(v, str):
-        return _mark(v, tags)
+        return _mark(v, tags, sentinels)
     if isinstance(v, dict):
-        return {k: _mark_deep(x, tags) for k, x in v.items()}
+        return {k: _mark_deep(x, tags, sentinels) for k, x in v.items()}
     if isinstance(v, list):
-        return [_mark_deep(x, tags) for x in v]
+        return [_mark_deep(x, tags, sentinels) for x in v]
     return v
 
 
@@ -666,7 +686,7 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
 
 
-def _keep_tool_result_wrap(content, tags: dict[str, str]):
+def _keep_tool_result_wrap(content, tags: dict[str, str], sentinels: frozenset[str] | None = None):
     """A user message whose whole text is <tool_response>...</tool_response> (a client that formats a tool result the way
     the template does for a tool message) keeps that outer pair as the markers - the template tells such a turn from a
     real question by exactly that pair - and only the text inside is marked.  None: not such a message."""
@@ -675,9 +695,9 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     def wrap(text: str, first: bool, last: bool) -> str:
         i = text.index(o) + len(o) if first else 0
         j = text.rindex(c) if last else len(text)
-        head = _mark(text[:i - len(o)], tags) + o if first else ""
-        tail = c + _mark(text[j + len(c):], tags) if last else ""
-        return head + _mark(text[i:j], tags) + tail
+        head = _mark(text[:i - len(o)], tags, sentinels) + o if first else ""
+        tail = c + _mark(text[j + len(c):], tags, sentinels) if last else ""
+        return head + _mark(text[i:j], tags, sentinels) + tail
 
     if isinstance(content, str):
         body = content.strip()
@@ -697,13 +717,15 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     if len(content) == 1:
         return [{**content[0], "text": wrap(texts[0], True, True)}]
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
-            [_mark_deep(x, tags) for x in content[1:-1]] +
+            [_mark_deep(x, tags, sentinels) for x in content[1:-1]] +
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
-def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
+def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS, *, force: bool = False):
     """(value, changed): a JSON structure (a tool list, a response schema) with every literal control tag marked in its string VALUES and in its dict KEYS.  mark_think_literals marks
     values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
+    sentinels = frozenset(tags.values())
+
     def has(v):
         if isinstance(v, str):
             return any(tag in v for tag in tags)
@@ -715,25 +737,27 @@ def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
 
     def mark(v):
         if isinstance(v, str):
-            return _mark(v, tags)
+            return _mark(v, tags, sentinels)
         if isinstance(v, dict):
             return {mark(k): mark(x) for k, x in v.items()}
         if isinstance(v, list):
             return [mark(x) for x in v]
         return v
-    return (mark(value), True) if has(value) else (value, False)
+    return (mark(value), True) if (force or has(value)) else (value, False)
 
 
-def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
+def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS,
+                        *, force: bool = False):
     """#537: (messages, tools) with every literal <think> / </think> (#554: and vision marker) in their text swapped for
     LITERAL_TAGS' marks (or `tags`': literal_tags() adds the control tokens' texts), and
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before. An assistant's thinking is a field a client reads
     back as text, so its tool tags are marked like any other role's."""
-    if not _has_tag(messages, tags) and not _has_tag(tools, tags):
+    if not force and not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
+    sentinels = frozenset(tags.values())
     own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
     for m in messages:
         m = dict(m)
@@ -744,18 +768,20 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
             if k == "role":
                 continue
             # (its thinking is private text: a tag in it is what the model wrote about, never markup)
-            m[k] = _mark_deep(v, tags if assistant and k == "reasoning_content" else mine)
+            m[k] = _mark_deep(v, tags if assistant and k == "reasoning_content" else mine, sentinels)
         if m.get("role") == "user":
-            kept = _keep_tool_result_wrap(content, tags)
+            kept = _keep_tool_result_wrap(content, tags, sentinels)
             if kept is not None:
                 m["content"] = kept
         if m.get("role") == "assistant" and isinstance(content, str) and content.lstrip().startswith("<think>") \
                 and "</think>" in content:
             i, j = content.index("<think>") + len("<think>"), content.index("</think>")
-            m["content"] = (content[:i] + _mark(content[i:j], own) + "</think>" +
-                            _mark(content[j + len("</think>"):], own))
+            # Inside inline <think>...</think> apply the full `tags` map (matching `reasoning_content`);
+            # keep `own` after `</think>` so raw tool-call replay stays intact.
+            m["content"] = (_escape_sentinels(content[:i], sentinels) + _mark(content[i:j], tags, sentinels)
+                            + "</think>" + _mark(content[j + len("</think>"):], own, sentinels))
         out.append(m)
-    return out, _mark_deep(tools, tags), True
+    return out, _mark_deep(tools, tags, sentinels), True
 
 
 _THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
@@ -765,15 +791,24 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
     marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    if _LITERAL_ESC in prompt:
+        mark_pat = re.escape(_LITERAL_ESC) + "(.)|" + "|".join(map(re.escape, marks))
+        mark_re = re.compile(mark_pat, re.S)
+    else:
+        mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
         n += m.start() - pos
-        tag = marks[m.group(0)]
-        out.append(tag)
-        spans.append((n, n + len(tag)))
-        n += len(tag)
+        esc = m.group(1) if m.lastindex else None
+        if esc is not None:
+            out.append(esc)
+            n += len(esc)
+        else:
+            tag = marks[m.group(0)]
+            out.append(tag)
+            spans.append((n, n + len(tag)))
+            n += len(tag)
         pos = m.end()
     out.append(prompt[pos:])
     return "".join(out), spans

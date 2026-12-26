@@ -7100,14 +7100,24 @@ class Service:
 
     def _encode_prompt(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
         """Return prompt IDs and whether the template already closed reasoning."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
-            marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
-            changed = changed or keys_changed
-            if kwargs.get("json_schema") is not None:
-                schema, schema_changed = mark_json_literals(kwargs["json_schema"], self.literals)
-                if schema_changed:
-                    kwargs, changed = {**kwargs, "json_schema": schema}, True
+            marked_tools, keys_changed = mark_json_literals(tools, self.literals)
+            schema = kwargs.get("json_schema")
+            schema_changed = False
+            if schema is not None:
+                schema, schema_changed = mark_json_literals(schema, self.literals)
+            marked, _, msg_changed = mark_think_literals(messages, None, self.literals,
+                                                         force=keys_changed or schema_changed)
+            changed = msg_changed or keys_changed or schema_changed
+            if changed:
+                if not keys_changed and tools is not None:
+                    marked_tools, _ = mark_json_literals(tools, self.literals, force=True)
+                if not schema_changed and schema is not None:
+                    schema, _ = mark_json_literals(schema, self.literals, force=True)
+                if schema is not None:
+                    kwargs = {**kwargs, "json_schema": schema}
+        else:
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = (self.render_continuation(marked, marked_tools, kwargs) if continuation_of(messages)
                   else self.render_prompt(marked, marked_tools, kwargs))
         # Check before restoring literal tags from user text and before tokenization.

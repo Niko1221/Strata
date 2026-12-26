@@ -195,6 +195,103 @@ class Dsv41LiteralSpecialTagsTests(unittest.TestCase):
         self.assertEqual(ids.count(259), 1)
         self.assertEqual(ids.count(260), 0)
 
+    def test_preexisting_pua_sentinels_and_escape_char_round_trip_verbatim(self):
+        """Pre-existing PUA sentinel chars (e.g. U+F0E0B, U+F0E00) survive verbatim alongside literal tags."""
+        for hf_style in (False, True):
+            tok = _make_dsv41_tokenizer(hf_style=hf_style)
+            dsml_id = tok.special_tokens[DSML]
+            think_id = tok.special_tokens["<think>"]
+            svc = server.Service(_StubDsv41Engine(), tok, _Dsv41Template(), model_name="dsv41")
+            samples = [
+                "a\U000F0E0Bb <think>",
+                "a\U000F0E00b",
+                "a\U000F0E0Bb",
+                "x\U000F0E00\U000F0E0B\U000F0E0C\U000F0E0D\U000F0E01y <think> </think>",
+                f"\U000F0E0B before {DSML} after \U000F0E00",
+            ]
+            for text in samples:
+                with self.subTest(hf_style=hf_style, text=text):
+                    ids = svc.encode_prompt([{"role": "user", "content": text}], None, {}, store=False)
+                    # Only the generation prompt's trailing `<think>` is special; 0 DSML special IDs.
+                    self.assertEqual(ids.count(think_id), 1)
+                    self.assertEqual(ids.count(dsml_id), 0)
+                    decoded = tok.decode(ids)
+                    self.assertIn(text, decoded)
+
+    def test_nemochonk_json_literals_do_not_double_escape_or_corrupt_sentinels(self):
+        """Marking both JSON keys/values and messages escapes pre-existing sentinels once without double-escaping."""
+        tok = _make_dsv41_tokenizer(hf_style=False)
+
+        class _JsonTemplate:
+            source = ""
+
+            def render(self, messages, tools=None, **kwargs):
+                parts = [BOS]
+                if tools:
+                    parts.append(json.dumps(tools, ensure_ascii=False))
+                if kwargs.get("json_schema") is not None:
+                    parts.append(json.dumps(kwargs["json_schema"], ensure_ascii=False))
+                for m in messages:
+                    parts.append(f"{USR}{m.get('content', '')}")
+                return "".join(parts)
+
+        svc = server.Service(_StubDsv41Engine(), tok, _JsonTemplate(), model_name="dsv41")
+        svc.nemochonk = True
+        tools = [{
+            "name": "f",
+            "description": f"val {DSML} and \U000F0E0B",
+            "parameters": {"properties": {f"key_{DSML}": {"type": "string"}}},
+        }]
+        msgs = [{"role": "user", "content": "msg \U000F0E0B \U000F0E00"}]
+        schema = {"properties": {"p": {"description": "schema \U000F0E0B"}}}
+        ids = svc.encode_prompt(msgs, tools, {"json_schema": schema}, store=False)
+        self.assertEqual(ids.count(tok.special_tokens[DSML]), 0)
+        decoded = tok.decode(ids)
+        self.assertIn(f"val {DSML} and \U000F0E0B", decoded)
+        self.assertIn(f"key_{DSML}", decoded)
+        self.assertIn("msg \U000F0E0B \U000F0E00", decoded)
+        self.assertIn("schema \U000F0E0B", decoded)
+
+        # Reverse direction: literal tag only in messages, raw sentinels in tools and schema.
+        ids2 = svc.encode_prompt(
+            [{"role": "user", "content": "quote <think>"}],
+            [{"name": "f", "description": "tool \U000F0E0B"}],
+            {"json_schema": schema},
+            store=False,
+        )
+        decoded2 = tok.decode(ids2)
+        self.assertIn("quote <think>", decoded2)
+        self.assertIn("tool \U000F0E0B", decoded2)
+        self.assertIn("schema \U000F0E0B", decoded2)
+
+    def test_assistant_inline_think_block_marks_dsml_plain_while_preserving_post_think_replay(self):
+        """Inline `<think>...</think>` inside assistant content applies full tag map; post-think replay stays special."""
+        for hf_style in (False, True):
+            tok = _make_dsv41_tokenizer(hf_style=hf_style)
+            dsml_id = tok.special_tokens[DSML]
+            think_id = tok.special_tokens["<think>"]
+            think_end_id = tok.special_tokens["</think>"]
+            svc = server.Service(_StubDsv41Engine(), tok, _Dsv41Template(), model_name="dsv41")
+
+            inline_text = (
+                f"<think>considering <{DSML} invoke name=\"inner\"/> and \U000F0E0B</think>"
+                f"<{DSML} calls><{DSML} invoke name=\"outer\"/></{DSML} calls>"
+            )
+            msgs = [
+                {"role": "user", "content": "run outer"},
+                {"role": "assistant", "content": inline_text},
+                {"role": "user", "content": "done"},
+            ]
+            ids = svc.encode_prompt(msgs, None, {}, store=False)
+            # Outer inline <think> (1) + generation prompt <think> (1) = 2; outer </think> = 1.
+            self.assertEqual(ids.count(think_id), 2)
+            self.assertEqual(ids.count(think_end_id), 1)
+            # Inner DSML inside inline <think> stays plain (0); post-</think> replay keeps its 3 special DSML IDs.
+            self.assertEqual(ids.count(dsml_id), 3)
+            decoded = tok.decode(ids)
+            self.assertIn(f"considering <{DSML} invoke name=\"inner\"/> and \U000F0E0B", decoded)
+            self.assertIn(f"<{DSML} calls><{DSML} invoke name=\"outer\"/></{DSML} calls>", decoded)
+
 
 if __name__ == "__main__":
     unittest.main()
