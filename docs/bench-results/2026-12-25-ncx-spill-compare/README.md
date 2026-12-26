@@ -41,16 +41,20 @@ Binaries are not committed. SHA-256 of the local builds: see `versus.sha256`.
 
 Same 32,768-token restore after a chat switch and 32,769 after restart on both
 matched-base builds; all 15 matched-base requests produced identical token IDs.
-Full averages, caveats and the per-request log are in `comparison-summary.md`,
-`versus.md`, `versus.csv`/`versus.log` and `compare.md`/`compare.csv`/`compare.log`.
+Full averages, caveats and per-request tables are in `comparison-summary.md`,
+`versus.md` and `compare.md`; `versus.csv` and `compare.csv` carry the parsed
+per-request rows.
 
-`long.log` is the GPU end-to-end check at 32K, 64K, 128K and 256K
+`long.sh` runs the GPU end-to-end check at 32K, 64K, 128K and 256K
 (`--long-switches`): pinned spill under a protected restore and RAM eviction
 both passed at every size.
 
 ## Notes
 
-- `compare.log` first line records the exact command lines used.
+- Raw run logs (`versus.log`, `compare.log`, `long.log`, `test.log`) stay
+  local by repository convention (`*.log` is ignored); the scripts regenerate
+  them with `tee` on every run, and `compare.sh` logs its exact command lines
+  on the first line.
 - The original #10580 build matched 10/15 token IDs, but three differing
   requests had zero reuse; that comparison cannot attribute the difference to
   the cache.
