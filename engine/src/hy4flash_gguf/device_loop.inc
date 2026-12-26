@@ -65,7 +65,7 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
     const std::function<bool()>& cancel,const std::function<void(int32_t)>& emit,DeviceLoopState& result,std::string& error) {
 #if CUDART_VERSION >= 13000 && defined(STRATA_HY4_FLASH_GPU_SAMPLER)
     const int T=draft_tokens+1,base=cache.len;
-    if(!dense.work||T<2||T>8||g.idx_kpool!=4||g.engram_ngram_size!=3||remaining<T||remaining>8192)return false;
+    if(!dense.work||!dense.file||dense.file->no_engram||T<2||T>8||g.idx_kpool!=4||g.engram_ngram_size!=3||remaining<T||remaining>8192)return false;
     auto& w=*dense.work;auto& gg=dense.file->gg;
     if(!w.idx||w.window_generation!=w.sc.generation||!w.slices.drain_window()||!w.slices.drain_async())return false;
     for(int c=0;c<4;++c)if(!w.window_graph[T][c].source)return false;

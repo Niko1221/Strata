@@ -8,9 +8,17 @@
 
 namespace strata::hy4_flash::own {
 
+/// Pure architecture gate for the discrete Blackwell sm_120a Wave-2 backend.
+/// Accepts ONLY discrete sm_120 (RTX 50xx / RTX PRO 6000); strictly excludes DGX Spark GB10
+/// (sm_121, minor != 0, or integrated UMA) so GB10 never uses discrete BW_BIG (RTX 5090) tables
+/// or attempts to launch sm_120a-only cubins when sm_121a is omitted.
+inline constexpr bool sm120_device_supported(int cc_major, int cc_minor, bool integrated) noexcept {
+    return cc_major == 12 && cc_minor == 0 && !integrated;
+}
+
 #if defined(STRATA_HY4_FLASH_HAVE_SM120) && STRATA_HY4_FLASH_HAVE_SM120
 
-/// True when running on a Blackwell GPU (cc >= 120) and STRATA_HY4_FLASH_SM120 != 0.
+/// True when running on a discrete Blackwell sm_120 GPU (cc == 12.0, !integrated) and STRATA_HY4_FLASH_SM120 != 0.
 bool sm120_enabled() noexcept;
 /// Sub-gates:
 ///   - sm120_dense_enabled(): default ON when sm120_enabled() (set STRATA_HY4_FLASH_SM120_DENSE=0 to disable).

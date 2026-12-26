@@ -127,11 +127,23 @@ bool sm120_tables_v2_enabled() {
     return on;
 }
 
+__global__ void sm120_image_probe_k() {}
+
 bool is_device_blackwell(int dev) {
     if (dev < 0 || dev >= kMaxDevs) return false;
     cudaDeviceProp p{};
     if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
-    return p.major >= 12;
+    if (!sm120_device_supported(p.major, p.minor, p.integrated != 0)) return false;
+    // Also verify this binary actually contains an executable cubin/PTX image for sm120_backend.cu.
+    int cur_dev = -1;
+    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev == dev) {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, sm120_image_probe_k) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+    }
+    return true;
 }
 
 // ============================================================================
@@ -220,6 +232,11 @@ DevState* get_dev_state() {
         return nullptr;
     }
     st.arch_tuning = detect_arch_tuning(dev);
+    if (st.arch_tuning.arch != GpuArch::BlackwellBig && st.arch_tuning.arch != GpuArch::BlackwellSmall) {
+        sm::models::release_device(&st.dev);
+        st.state.store(-1, std::memory_order_release);
+        return nullptr;
+    }
 
     // Unpack Strata's real GGUF codebooks into flat magnitude arrays & register with verified Wave 0 units.
     std::vector<std::uint8_t> m_iq2xxs(256 * 8), m_iq2xs(512 * 8), m_iq2s(1024 * 8);

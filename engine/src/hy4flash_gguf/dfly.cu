@@ -1097,39 +1097,79 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         const auto key = [&](const std::string& k) { return f.get(k); };
         const std::string A = "hy_v4_next_dfly.";
         std::vector<std::string> bad;
-        const auto u = [&](const std::string& k, MetaType want = MetaType::U32) -> uint64_t {
+        const auto is_int_type = [](MetaType t) {
+            return t == MetaType::U32 || t == MetaType::I32 ||
+                   t == MetaType::U64 || t == MetaType::I64 ||
+                   t == MetaType::U16 || t == MetaType::I16 ||
+                   t == MetaType::U8  || t == MetaType::I8;
+        };
+        const auto is_signed_int = [](MetaType t) {
+            return t == MetaType::I32 || t == MetaType::I64 ||
+                   t == MetaType::I16 || t == MetaType::I8;
+        };
+        const auto u_req = [&](const std::string& k) -> uint64_t {
             const strata::MetaValue* v = key(k);
             if (v == nullptr) { bad.push_back("missing key " + k); return 0; }
-            if (v->type != want) { bad.push_back("key " + k + " has the wrong type"); return 0; }
+            if (!is_int_type(v->type)) { bad.push_back("key " + k + " has the wrong type"); return 0; }
+            if (is_signed_int(v->type) && static_cast<int64_t>(v->u) < 0) {
+                bad.push_back("key " + k + " is negative");
+                return 0;
+            }
             return v->u;
         };
-        const auto fl = [&](const std::string& k) -> float {
+        const auto u_opt = [&](const std::string& k, uint64_t fallback) -> uint64_t {
             const strata::MetaValue* v = key(k);
-            if (v == nullptr || v->type != MetaType::F32) { bad.push_back("missing or non-f32 key " + k); return 0.f; }
+            if (v == nullptr) return fallback;
+            if (!is_int_type(v->type)) { bad.push_back("key " + k + " has the wrong type"); return 0; }
+            if (is_signed_int(v->type) && static_cast<int64_t>(v->u) < 0) {
+                bad.push_back("key " + k + " is negative");
+                return 0;
+            }
+            return v->u;
+        };
+        const auto bool_opt = [&](const std::string& k, bool fallback) -> bool {
+            const strata::MetaValue* v = key(k);
+            if (v == nullptr) return fallback;
+            if (v->type == MetaType::BOOL || is_int_type(v->type)) return v->u != 0;
+            bad.push_back("key " + k + " has the wrong type");
+            return false;
+        };
+        const auto fl_opt = [&](const std::string& k, float fallback) -> float {
+            const strata::MetaValue* v = key(k);
+            if (v == nullptr) return fallback;
+            if (v->type != MetaType::F32 && v->type != MetaType::F64) {
+                bad.push_back("non-float key " + k);
+                return 0.f;
+            }
             return (float) v->f;
         };
-        const auto str = [&](const std::string& k) -> std::string {
+        const auto str_opt = [&](const std::string& k, const std::string& fallback) -> std::string {
             const strata::MetaValue* v = key(k);
-            if (v == nullptr || v->type != MetaType::STRING) { bad.push_back("missing or non-string key " + k); return ""; }
+            if (v == nullptr) return fallback;
+            if (v->type != MetaType::STRING) { bad.push_back("non-string key " + k); return ""; }
             return v->s;
         };
-        const auto arr = [&](const std::string& k) -> std::vector<uint64_t> {
+        const auto arr_opt = [&](const std::string& k, const std::vector<uint64_t>& fallback) -> std::vector<uint64_t> {
             const strata::MetaValue* v = key(k);
+            if (v == nullptr) return fallback;
             std::vector<uint64_t> r;
-            const bool int_elem = v != nullptr && (v->elem == MetaType::U32 || v->elem == MetaType::I32 ||
-                                                   v->elem == MetaType::U64 || v->elem == MetaType::I64);
-            if (v == nullptr || v->type != MetaType::ARRAY || !int_elem || v->count != v->items.size()) {
-                bad.push_back("missing or non-int-array key " + k);
+            const bool int_elem = is_int_type(v->elem);
+            if (v->type != MetaType::ARRAY || !int_elem || v->count != v->items.size()) {
+                bad.push_back("non-int-array key " + k);
                 return r;
             }
             for (const auto& it : v->items) {
-                if ((v->elem == MetaType::I32 || v->elem == MetaType::I64) && static_cast<int64_t>(it.u) < 0) {
+                if (is_signed_int(v->elem) && static_cast<int64_t>(it.u) < 0) {
                     bad.push_back("negative entry in " + k);
                     return r;
                 }
                 r.push_back(it.u);
             }
             return r;
+        };
+        const auto shape_dim = [&](const std::string& name, std::size_t idx, uint64_t def) -> uint64_t {
+            const strata::TensorInfo* t = f.find(name);
+            return (t != nullptr && idx < t->shape.size() && t->shape[idx] > 0) ? t->shape[idx] : def;
         };
         {
             const strata::MetaValue* arch = key("general.architecture");
@@ -1138,55 +1178,63 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                 return false;
             }
         }
-        const uint64_t schema = u(A + "schema_version"), block_size = u(A + "block_size"),
-                       n_layer = u(A + "block_count"), n_embd = u(A + "embedding_length"),
-                       n_ff = u(A + "feed_forward_length"), n_head = u(A + "attention.head_count"),
-                       n_head_kv = u(A + "attention.head_count_kv"), q_lora = u(A + "attention.q_lora_rank"),
-                       kv_lora = u(A + "attention.kv_lora_rank"), key_len = u(A + "attention.key_length"),
-                       val_len = u(A + "attention.value_length"), k_mla = u(A + "attention.key_length_mla"),
-                       v_mla = u(A + "attention.value_length_mla"), n_rot = u(A + "rope.dimension_count"),
-                       top_k = u(A + "target_index_top_k"),
-                       mask = u("tokenizer.ggml.mask_token_id");
+        const uint64_t schema = u_req(A + "schema_version");
         const bool is_v2 = (schema == dfly_schema::kSchemaV2_Dfly21);
         const bool compact_v2 = is_v2 && f.find("dfly_correction_out.weight") != nullptr &&
                                 f.find(dfly_schema::kV2LcOut) == nullptr;
         const char* const* gnames = is_v2 ? (compact_v2 ? kGlobalNamesV2Compact : kGlobalNamesV2) : kGlobalNamesV1;
-        const auto u_opt = [&](const std::string& k, uint64_t fallback, MetaType want = MetaType::U32) -> uint64_t {
-            const strata::MetaValue* v = key(k);
-            if (v == nullptr) return fallback;
-            if (v->type != want) { bad.push_back("key " + k + " has the wrong type"); return 0; }
-            return v->u;
-        };
-        uint64_t infer_corr = 0;
-        if (const strata::TensorInfo* cg_t = f.find(gnames[G_C_GATE]); cg_t != nullptr && cg_t->shape.size() >= 2)
-            infer_corr = cg_t->shape[1];
-        uint64_t infer_slots = 0;
-        if (is_v2) {
-            if (const strata::TensorInfo* sc_t = f.find(gnames[G_LC_SLOT_SCALE]);
-                sc_t != nullptr && !sc_t->shape.empty())
-                infer_slots = sc_t->shape[0];
-        }
-        const uint64_t lc_rank = is_v2 ? u(A + "logit_correction_rank") : 0;
+
+        const uint64_t def_heads = g.layers.size() > 25 ? (uint64_t) g.layers[25].n_heads : 32u;
+        const uint64_t block_size = u_opt(A + "block_size", is_v2 ? (uint64_t) dfly_schema::kDfly21BlockSize : 6u);
+        const uint64_t n_layer = u_opt(A + "block_count", (uint64_t) dfly_schema::kDfly21Layers);
+        const uint64_t n_embd = u_opt(A + "embedding_length", shape_dim("output_norm.weight", 0, (uint64_t) g.hidden_dim));
+        const uint64_t n_ff = u_opt(A + "feed_forward_length", shape_dim("blk.0.ffn_gate.weight", 1, 9216u));
+        const uint64_t n_head = u_opt(A + "attention.head_count", shape_dim("blk.0.attn_sinks.weight", 0, def_heads));
+        const uint64_t n_head_kv = u_opt(A + "attention.head_count_kv", 1u);
+        const uint64_t q_lora = u_opt(A + "attention.q_lora_rank",
+                                      shape_dim("blk.0.attn_q_a.weight", 1, (uint64_t) g.q_lora_rank));
+        const uint64_t kv_lora = u_opt(A + "attention.kv_lora_rank",
+                                       shape_dim("blk.0.attn_kv_a_norm.weight", 0, (uint64_t) g.kv_lora_rank));
+        const uint64_t n_rot = u_opt(A + "rope.dimension_count", (uint64_t) g.rope_dim);
+        const uint64_t key_len = u_opt(A + "attention.key_length",
+                                       shape_dim("blk.0.attn_kv_a_mqa.weight", 1, kv_lora + n_rot));
+        const uint64_t val_len = u_opt(A + "attention.value_length", kv_lora);
+        const uint64_t def_nope = shape_dim("blk.0.attn_k_b.weight", 0,
+                                            g.qk_head_dim > g.rope_dim ? (uint64_t) (g.qk_head_dim - g.rope_dim) : 192u);
+        const uint64_t k_mla = u_opt(A + "attention.key_length_mla", def_nope + n_rot);
+        const uint64_t v_mla = u_opt(A + "attention.value_length_mla",
+                                     shape_dim("blk.0.attn_v_b.weight", 1, (uint64_t) g.v_head_dim));
+        const uint64_t top_k = u_opt(A + "target_index_top_k", (uint64_t) g.idx_top_k);
+        const uint64_t mask = u_opt("tokenizer.ggml.mask_token_id", (uint64_t) dfly_schema::kDfly21MaskTokenId);
+
+        const uint64_t infer_lc_rank = is_v2
+            ? shape_dim(gnames[G_LC_OUT], 0, shape_dim(gnames[G_C_DOWN], 1, 0u))
+            : 0u;
+        const uint64_t infer_corr = shape_dim(gnames[G_C_GATE], 1, 0u);
+        const uint64_t infer_slots = is_v2
+            ? shape_dim(gnames[G_LC_SLOT_SCALE], 0, block_size >= 2 ? block_size - 1 : 0u)
+            : 0u;
+        const uint64_t lc_rank = is_v2 ? u_opt(A + "logit_correction_rank", infer_lc_rank) : 0u;
         const uint64_t n_corr = is_v2
-            ? (infer_corr > 0 ? u_opt(A + "logit_correction_length", infer_corr) : u(A + "logit_correction_length"))
-            : u(A + "hidden_correction_length");
-        const uint64_t lc_slots = is_v2
-            ? (infer_slots > 0 ? u_opt(A + "logit_correction_num_slots", infer_slots) : u(A + "logit_correction_num_slots"))
-            : 0;
-        const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
-        const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
+            ? u_opt(A + "logit_correction_length", infer_corr)
+            : u_opt(A + "hidden_correction_length", infer_corr);
+        const uint64_t lc_slots = is_v2 ? u_opt(A + "logit_correction_num_slots", infer_slots) : 0u;
+        const bool causal = bool_opt(A + "attention.causal", true);
+        const bool infer_has_conf = f.find(gnames[G_CONF_W]) != nullptr && f.find(gnames[G_CONF_B]) != nullptr;
+        const bool has_conf = bool_opt(A + "has_confidence_head", infer_has_conf);
         const bool infer_has_lc = is_v2 && (f.find(gnames[G_LC_OUT]) != nullptr) && lc_rank > 0;
-        const bool has_lc = is_v2 ? (u_opt(A + "has_logit_correction", infer_has_lc ? 1u : 0u, MetaType::BOOL) != 0) : false;
-        bool infer_conf_lc = false;
-        if (const strata::TensorInfo* cw_t = f.find(gnames[G_CONF_W]); cw_t != nullptr && !cw_t->shape.empty())
-            infer_conf_lc = (cw_t->shape[0] == n_embd + lc_rank);
-        const bool conf_with_lc = is_v2 ? (u_opt(A + "confidence_head_with_lc", infer_conf_lc ? 1u : 0u, MetaType::BOOL) != 0) : false;
-        const strata::MetaValue* sfa_mv = key(A + "sample_from_anchor");
-        const bool sample_from_anchor = (sfa_mv != nullptr && sfa_mv->type == MetaType::BOOL) ? (sfa_mv->u != 0) : is_v2;
-        const float rope_base = fl(A + "rope.freq_base"), eps = fl(A + "attention.layer_norm_rms_epsilon");
-        const std::string fusion = str(A + "mtp_fusion"), rope_layout = str(A + "rope_layout");
-        const std::vector<uint64_t> kv_layers = arr(A + "target_kv_layers"),
-                                    ix_layers = arr(A + "target_index_layers");
+        const bool has_lc = is_v2 ? bool_opt(A + "has_logit_correction", infer_has_lc) : false;
+        const bool infer_conf_lc = (shape_dim(gnames[G_CONF_W], 0, 0u) == n_embd + lc_rank);
+        const bool conf_with_lc = is_v2 ? bool_opt(A + "confidence_head_with_lc", infer_conf_lc) : false;
+        const bool sample_from_anchor = bool_opt(A + "sample_from_anchor", is_v2);
+        const float rope_base = fl_opt(A + "rope.freq_base", g.rope_theta_sparse);
+        const float eps = fl_opt(A + "attention.layer_norm_rms_epsilon",
+                                 g.rms_norm_eps > 0.f ? g.rms_norm_eps : 1e-5f);
+        const std::string fusion = str_opt(A + "mtp_fusion", is_v2 ? "fuse012" : "slot0");
+        const std::string rope_layout = str_opt(A + "rope_layout", "norm_adjacent");
+        const std::vector<uint64_t> default_layers = {25, 29, 33, 37, 41};
+        const std::vector<uint64_t> kv_layers = arr_opt(A + "target_kv_layers", default_layers);
+        const std::vector<uint64_t> ix_layers = arr_opt(A + "target_index_layers", kv_layers);
         const strata::MetaValue* toks = key("tokenizer.ggml.tokens");
         if (!bad.empty()) { err = P + bad.front(); return false; }
 
@@ -1226,8 +1274,10 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         need(g.idx_kpool == 4 && g.idx_select_tail, "the target's indexer must have kpool 4 and the forced tail");
         need(rope_base == g.rope_theta_sparse, "rope.freq_base differs from the target's sparse layers");
         need(mask < (uint64_t) g.vocab_size, "mask_token_id outside the target vocab");
-        need(toks != nullptr && toks->type == MetaType::ARRAY && toks->count == (uint64_t) g.vocab_size,
-             "tokenizer.ggml.tokens count differs from the target vocab");
+        if (toks != nullptr) {
+            need(toks->type == MetaType::ARRAY && toks->count == (uint64_t) g.vocab_size,
+                 "tokenizer.ggml.tokens count differs from the target vocab");
+        }
         for (uint64_t l : kv_layers) {
             if ((int) l >= n_trunk) { need(false, "target layer " + std::to_string(l) + " is not a trunk block"); continue; }
             const LayerSpec& ls = g.layers[(std::size_t) l];

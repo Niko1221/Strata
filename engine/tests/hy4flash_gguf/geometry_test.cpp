@@ -214,6 +214,17 @@ void check_external_engram_and_q1_0(const fs::path& root) {
             if (ptr[i] != fixture::pattern(engram_cust.seed, i))
                 throw std::runtime_error("explicit engram payload mismatch");
     }
+    // 3. --no-engram suppresses both auto-discovered sibling ngram.gguf and explicit path.
+    {
+        strata::hy4_flash::ModelFile model(trunk.string(), "", /*no_engram=*/true);
+        if (!model.engram_path().empty() || model.info(engram_sib.name) != nullptr)
+            throw std::runtime_error("no_engram=true failed to suppress sibling ngram.gguf");
+    }
+    {
+        strata::hy4_flash::ModelFile model(trunk.string(), custom.string(), /*no_engram=*/true);
+        if (!model.engram_path().empty() || model.info(engram_cust.name) != nullptr)
+            throw std::runtime_error("no_engram=true failed to suppress explicit engram");
+    }
 }
 
 void check_fp8() {

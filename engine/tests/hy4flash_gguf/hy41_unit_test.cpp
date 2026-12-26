@@ -1,9 +1,11 @@
 // Standalone unit test for Hy4.1-flash support in Strata (own_rows + Engram FP8/BF16/F16/IQ4_NL + 16-format pgemm/dense_gemm + per-arch tuning).
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
 #include "strata/hy4flash_gguf/expert_heat.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
+#include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/session_disk.hpp"
 #include "strata/hy4flash_gguf/quant_advisor.hpp"
 #include "strata/hy4flash_gguf/remote_peer.hpp"
@@ -371,10 +373,18 @@ int main(int argc, char** argv) {
         check(bw_small.arch == GpuArch::BlackwellSmall && bw_small.sm120_q1_0_specialized &&
               bw_small.mmvq_q1_0_min_warps == 768 && bw_small.mmvq_q1_0_min_warps != bw_big.mmvq_q1_0_min_warps,
               "arch BW_SMALL != BW_BIG Q1_0 profile");
-        check(gb10.arch == GpuArch::Gb10 && gb10.unified_memory && gb10.sm120_q1_0_specialized &&
-              gb10.sm120_q1_0_rows == 2 && gb10.sm120_q1_0_rows != bw_big.sm120_q1_0_rows &&
+        check(gb10.arch == GpuArch::Gb10 && gb10.unified_memory && !gb10.sm120_q1_0_specialized &&
+              gb10.mmvq_rows_q1_0 == 2 && gb10.mmvq_rows_q1_0 != bw_big.mmvq_rows_q1_0 &&
               gb10.pgemm_q1_0_max_cfg == 1,
               "arch GB10 UMA != BW_BIG/BW_SMALL Q1_0 profile");
+#if defined(STRATA_HY41_TEST_PGEMM)
+        check(own::sm120_device_supported(12, 0, false), "sm120_device_supported accepts discrete sm_120");
+        check(!own::sm120_device_supported(12, 1, true), "sm120_device_supported excludes GB10 sm_121 UMA");
+        check(!own::sm120_device_supported(12, 1, false), "sm120_device_supported excludes sm_121");
+        check(!own::sm120_device_supported(12, 0, true), "sm120_device_supported excludes integrated sm_120 UMA");
+        check(!own::sm120_device_supported(8, 9, false), "sm120_device_supported excludes Ada sm_89");
+        check(!own::sm120_device_supported(8, 6, false), "sm120_device_supported excludes Ampere sm_86");
+#endif
         check(hopper.arch == GpuArch::Hopper && !hopper.sm120_q1_0_specialized &&
               hopper.mmvq_q1_0_min_warps == 1280 && hopper.pgemm_q1_0_max_cfg == 2,
               "arch HOPPER Q1_0 profile");
@@ -1308,6 +1318,147 @@ int main(int argc, char** argv) {
                 cudaStreamDestroy(st_bf);
                 check(bf_exact, "sm120_bf16_gemv M=1 vs M=4 vs M=8 0-ULP bit-exact on Hy4.1 shapes (3072x1024, 3072x1536)");
             }
+        }
+
+        // Verify compact GSQ-RCO DFly2.1 v2 GGUF with all optional/shape-inferable metadata omitted,
+        // I32 scalar/array types, compact dfly_correction_* tensor names, and BF16 matrices.
+        {
+            namespace fs = std::filesystem;
+            using namespace strata::hy4_flash;
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            const fs::path tmp_ok = fs::temp_directory_path() / ("strata_dfly_compact_ok_" + std::to_string(stamp) + ".gguf");
+            const fs::path tmp_bad = fs::temp_directory_path() / ("strata_dfly_compact_bad_" + std::to_string(stamp) + ".gguf");
+
+            auto write_compact_dfly = [](const fs::path& p, bool inject_non_causal) {
+                std::vector<uint8_t> out;
+                auto pu8 = [&](uint8_t v) { out.push_back(v); };
+                auto pu32 = [&](uint32_t v) {
+                    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+                };
+                auto pi32 = [&](int32_t v) { pu32(static_cast<uint32_t>(v)); };
+                auto pu64 = [&](uint64_t v) {
+                    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+                };
+                auto pstr = [&](const std::string& s) {
+                    pu64(s.size());
+                    out.insert(out.end(), s.begin(), s.end());
+                };
+                struct TSpec { std::string name; uint32_t type; std::vector<uint64_t> shape; };
+                constexpr uint64_t E = 64, FF = 64, H = 2, QL = 32, KVL = 32, NR = 16, KMLA = 48, VMLA = 32;
+                constexpr uint64_t NC = 64, LCR = 32, LCS = 7, V = 64;
+                std::vector<TSpec> ts;
+                for (int i = 0; i < 5; ++i) {
+                    const std::string b = "blk." + std::to_string(i) + ".";
+                    ts.push_back({b + "attn_norm.weight", 0, {E}});
+                    ts.push_back({b + "attn_q_a.weight", 30, {E, QL}});
+                    ts.push_back({b + "attn_q_a_norm.weight", 0, {QL}});
+                    ts.push_back({b + "attn_q_b.weight", 30, {QL, H * KMLA}});
+                    ts.push_back({b + "attn_kv_a_mqa.weight", 30, {E, KVL + NR}});
+                    ts.push_back({b + "attn_kv_a_norm.weight", 0, {KVL}});
+                    ts.push_back({b + "attn_k_b.weight", 30, {KMLA - NR, KVL, H}});
+                    ts.push_back({b + "attn_v_b.weight", 30, {KVL, VMLA, H}});
+                    ts.push_back({b + "attn_sinks.weight", 0, {H}});
+                    ts.push_back({b + "attn_gate.weight", 30, {E, H * VMLA}});
+                    ts.push_back({b + "attn_output.weight", 30, {H * VMLA, E}});
+                    ts.push_back({b + "post_attention_norm.weight", 0, {E}});
+                    ts.push_back({b + "ffn_norm.weight", 0, {E}});
+                    ts.push_back({b + "ffn_gate.weight", 30, {E, FF}});
+                    ts.push_back({b + "ffn_up.weight", 30, {E, FF}});
+                    ts.push_back({b + "ffn_down.weight", 30, {FF, E}});
+                }
+                ts.push_back({"output_norm.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_enorm.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_hnorm.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_eh.weight", 30, {2 * E, E}});
+                ts.push_back({"dfly_fusion_gate.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_gate1.weight", 0, {E}});
+                ts.push_back({"dfly_fusion_gate2.weight", 0, {E}});
+                ts.push_back({"dfly_correction_hnorm.weight", 0, {E}});
+                ts.push_back({"dfly_correction_enorm.weight", 0, {E}});
+                ts.push_back({"dfly_correction_gate.weight", 30, {2 * E, NC}});
+                ts.push_back({"dfly_correction_up.weight", 30, {2 * E, NC}});
+                ts.push_back({"dfly_correction_down.weight", 30, {NC, LCR}});
+                ts.push_back({"dfly_correction_out.weight", 30, {LCR, V}});
+                ts.push_back({"dfly_correction_scale.weight", 0, {LCS}});
+                ts.push_back({"dfly_confidence.weight", 0, {E + LCR}});
+                ts.push_back({"dfly_confidence.bias", 0, {1}});
+
+                out.insert(out.end(), {'G', 'G', 'U', 'F'});
+                pu32(3);
+                pu64(ts.size());
+                pu64(inject_non_causal ? 5u : 4u);
+
+                // Minimal KVs only: omit logit_correction_rank, target_index_layers, tokenizer.ggml.tokens,
+                // attention.causal, has_confidence_head, mtp_fusion, rope_layout, and all shape-inferable dims!
+                pstr("general.architecture"); pu32(8); pstr("hy_v4_next_dfly");
+                pstr("hy_v4_next_dfly.schema_version"); pu32(5); pi32(2);  // I32
+                pstr("tokenizer.ggml.mask_token_id"); pu32(5); pi32(3);    // I32
+                pstr("hy_v4_next_dfly.target_kv_layers"); pu32(9); pu32(5); pu64(5);  // ARR[I32]
+                for (int32_t l : {25, 29, 33, 37, 41}) pi32(l);
+                if (inject_non_causal) {
+                    pstr("hy_v4_next_dfly.attention.causal"); pu32(7); pu8(0);
+                }
+
+                uint64_t off = 0;
+                for (const auto& t : ts) {
+                    pstr(t.name);
+                    pu32(static_cast<uint32_t>(t.shape.size()));
+                    uint64_t elems = 1;
+                    for (uint64_t d : t.shape) { pu64(d); elems *= d; }
+                    pu32(t.type);
+                    pu64(off);
+                    const uint64_t nb = elems * (t.type == 0 ? 4ull : 2ull);
+                    off = (off + nb + 31ull) & ~31ull;
+                }
+                while ((out.size() & 31u) != 0) out.push_back(0);
+                out.resize(out.size() + static_cast<std::size_t>(off), 0);
+                std::ofstream ofs(p, std::ios::binary);
+                ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+            };
+
+            write_compact_dfly(tmp_ok, false);
+            write_compact_dfly(tmp_bad, true);
+
+            Geometry g{};
+            g.block_count = 42;
+            g.trunk_blocks = 42;
+            g.n_mtp_blocks = 0;
+            g.hidden_dim = 64;
+            g.q_lora_rank = 32;
+            g.kv_lora_rank = 32;
+            g.rope_dim = 16;
+            g.qk_head_dim = 48;
+            g.v_head_dim = 32;
+            g.idx_top_k = 64;
+            g.idx_kpool = 4;
+            g.idx_select_tail = true;
+            g.rope_theta_sparse = 10000.0f;
+            g.rms_norm_eps = 1e-5f;
+            g.vocab_size = 64;
+            g.layers.resize(42);
+            for (int l : {25, 29, 33, 37, 41}) {
+                g.layers[l].block_id = l;
+                g.layers[l].attention = Attention::Sparse;
+                g.layers[l].has_indexer = true;
+                g.layers[l].n_heads = 2;
+            }
+
+            DflyDrafter d_ok;
+            std::string derr;
+            const bool loaded = d_ok.load(tmp_ok.string(), g, derr);
+            if (!loaded) std::fprintf(stderr, "compact dfly load err: %s\n", derr.c_str());
+            check(loaded && d_ok.loaded() && d_ok.schema_version() == 2 && d_ok.max_drafts() == 7 &&
+                  d_ok.mask_id() == 3 && d_ok.vocab() == 64,
+                  "DflyDrafter::load accepts minimal compact GSQ-RCO v2 GGUF (omitted optional KVs, I32 scalars/arrays, BF16)");
+
+            DflyDrafter d_bad;
+            std::string berr;
+            check(!d_bad.load(tmp_bad.string(), g, berr) && !berr.empty(),
+                  "DflyDrafter::load still rejects explicit attention.causal=false");
+
+            std::error_code ec;
+            fs::remove(tmp_ok, ec);
+            fs::remove(tmp_bad, ec);
         }
     }
 #endif

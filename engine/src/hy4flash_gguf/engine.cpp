@@ -980,8 +980,11 @@ int run_impl(int argc, char** argv) {
     if (const char* sm = flag_value(argc, argv, "--ssd-mirror")) {
         fo.ssd_mirror_spec = sm;
     }
-    if (const char* eg = flag_value(argc, argv, "--engram")) {
-        fo.engram_path = eg;
+    fo.no_engram = has_flag(argc, argv, "--no-engram");
+    if (!fo.no_engram) {
+        if (const char* eg = flag_value(argc, argv, "--engram")) {
+            fo.engram_path = eg;
+        }
     }
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {
@@ -997,16 +1000,16 @@ int run_impl(int argc, char** argv) {
     const bool verify_shard2_flag = has_flag(argc, argv, "--verify-shard2");
 
     std::string guard, shape, resolved_engram;
-    const bool explicit_engram = !fo.engram_path.empty();
+    const bool explicit_engram = !fo.no_engram && !fo.engram_path.empty();
     Geometry g;
     try {
         const GgufModel model = GgufModel::open(path);
         const GgufFile& meta = model.meta();
         guard = check_architecture(meta);
         if (guard.empty()) {
-            const TensorInfo* et = model.find("per_layer_token_embd.weight");
+            const TensorInfo* et = fo.no_engram ? nullptr : model.find("per_layer_token_embd.weight");
             std::unique_ptr<GgufFile> ext_engram;
-            if (explicit_engram || et == nullptr) {
+            if (!fo.no_engram && (explicit_engram || et == nullptr)) {
                 resolved_engram = resolve_engram_path(path, fo.engram_path);
                 if (!resolved_engram.empty()) {
                     ext_engram = std::make_unique<GgufFile>(resolved_engram);
@@ -1027,7 +1030,7 @@ int run_impl(int argc, char** argv) {
                 return 2;
             }
             shape = describe(g);
-            if (verify_shard2_flag) {
+            if (verify_shard2_flag && !fo.no_engram) {
                 if (ext_engram) {
                     std::string verr;
                     if (!verify_engram_shard2(ext_engram->path(), true, verr)) {
@@ -1055,7 +1058,9 @@ int run_impl(int argc, char** argv) {
     }
 
     print_status(path, guard, shape);
-    if (!resolved_engram.empty()) {
+    if (fo.no_engram) {
+        std::printf("  engram file    disabled (--no-engram)\n");
+    } else if (!resolved_engram.empty()) {
         std::printf("  engram file    %s (%s)\n", resolved_engram.c_str(),
                     explicit_engram ? "--engram" : "auto sibling");
     }

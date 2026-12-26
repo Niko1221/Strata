@@ -79,8 +79,11 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.mmvq_rows_q1_0 = 2;
         t.mmvq_min_warps = 768;
         t.mmvq_q1_0_min_warps = 768;
-        t.sm120_q1_0_specialized = true;
-        t.sm120_q1_0_rows = 2;
+        // DGX Spark GB10 (sm_121 UMA) stays off the discrete sm_120a backend (prevents
+        // BW_BIG RTX 5090 table misclassification and sm_120a-only cubin crashes) and
+        // uses the dedicated GB10 decode_mv.cu / pgemm tuning (R=2, 768w, 64x64 tile).
+        t.sm120_q1_0_specialized = false;
+        t.sm120_q1_0_rows = 0;
         t.pgemm_use_mma = true;
         t.pgemm_max_cfg = 2;
         t.pgemm_q1_0_max_cfg = 1;         // 64x64 tile keeps UMA L2 pressure low

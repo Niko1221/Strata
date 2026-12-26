@@ -442,7 +442,8 @@ __global__ void quantize_bf16_to_q8_0_k(const uint16_t* __restrict__ src, uint8_
 class Gguf {
 public:
     /// Keep the read-only GGUF mapping alive for all tensor views into it.
-    explicit Gguf(const std::string& path, const std::string& engram_path = "") : meta_(path, engram_path) {}
+    explicit Gguf(const std::string& path, const std::string& engram_path = "", bool no_engram = false)
+        : meta_(path, engram_path, no_engram) {}
     const std::string& engram_path() const noexcept { return meta_.engram_path(); }
     ~Gguf() {
         // DenseResidency tears down Work, workers and captured graphs before its Open/Gguf.
@@ -4882,7 +4883,9 @@ struct DenseResidency::Slot {
 /// that is not an optimisation but a correctness condition for the warm page cache.
 struct DenseResidency::Open {
     Gguf gg;
-    explicit Open(const std::string& path, const std::string& engram_path = "") : gg(path, engram_path) {}
+    bool no_engram = false;
+    explicit Open(const std::string& path, const std::string& engram_path = "", bool no_eg = false)
+        : gg(path, engram_path, no_eg), no_engram(no_eg) {}
 };
 
 /// What a pass needs that is neither a weight nor the file: its device scratch and its expert fetcher.
@@ -5678,7 +5681,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         return false;
     }
     auto& res = *opt.dense;
-    res.file = new DenseResidency::Open(path, opt.engram_path);
+    res.file = new DenseResidency::Open(path, opt.engram_path, opt.no_engram);
     auto& file = res.file->gg;
     if (!file.ok()) {
         err = "cannot open the expert GGUF";
@@ -7662,7 +7665,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::unique_ptr<Gguf> own_gg;
     std::unique_ptr<DenseResidency::Work> own_work;
     if (res != nullptr) {
-        if (res->file == nullptr) res->file = new DenseResidency::Open(gguf_path, opt.engram_path);
+        if (res->file == nullptr) res->file = new DenseResidency::Open(gguf_path, opt.engram_path, opt.no_engram);
         if (res->work == nullptr) res->work = new DenseResidency::Work();
         if ((int) res->work->attn_graph.size() != n_blocks)
             res->work->attn_graph.assign((std::size_t) n_blocks, nullptr);
@@ -7676,7 +7679,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
         }
     } else {
-        own_gg.reset(new Gguf(gguf_path, opt.engram_path));
+        own_gg.reset(new Gguf(gguf_path, opt.engram_path, opt.no_engram));
         own_work.reset(new DenseResidency::Work());
     }
     Gguf& gg = res != nullptr ? res->file->gg : *own_gg;
@@ -8089,7 +8092,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 int sparse=0;for(const auto& l:g.layers)if(l.attention!=Attention::Sliding)++sparse;
                 need+=(std::size_t)sparse*g.idx_key_dim*4*((kv_stride+g.idx_kpool-1)/g.idx_kpool+1+2*g.idx_kpool);
             }
-            if(async_option)for(int il=0;il<n_blocks;++il)if(g.layers[il].engram_table>=0){
+            if(async_option && !opt.no_engram && !(res != nullptr && res->file != nullptr && res->file->no_engram))
+                for(int il=0;il<n_blocks;++il)if(g.layers[il].engram_table>=0){
                 const std::size_t rows=(std::size_t)g.engram_heads*g.engram_head_dim*ct*4,valid=(std::size_t)g.engram_heads*ct*4;
                 const auto rc=il<(int)wk.async_engram_rows_cap.size()?wk.async_engram_rows_cap[il]:0;
                 const auto vc=il<(int)wk.async_engram_valid_cap.size()?wk.async_engram_valid_cap[il]:0;
@@ -8227,7 +8231,26 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         cudaStreamSynchronize(stream);
     }
 
-    // ---- the Engram token map, for the blocks that have a table (supports direct GGUF without --pack)
+    // ---- the Engram token map & rows, for the blocks that have a table (skipped when --no-engram is set)
+    const bool use_engram = !opt.no_engram && !(res != nullptr && res->file != nullptr && res->file->no_engram);
+    const int head_dim = g.engram_head_dim, columns = g.engram_heads;
+    const TensorInfo* table = nullptr;
+    int row_bytes = 0;
+    const auto dequant_engram_row = [&](const uint8_t* src, float* dst) {
+        if (table->type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
+        else if (table->type == 30) dequant_bf16_row(src, head_dim, dst);
+        else if (table->type == 1) dequant_f16_row(src, head_dim, dst);
+        else if (table->type == 20) dequant_iq4_nl_row(src, head_dim, dst);
+        else dequant_q8_0_row(src, head_dim, dst);
+    };
+    std::vector<std::vector<float>> engram_rows((std::size_t) n_blocks);
+    std::vector<std::vector<float>> engram_valid((std::size_t) n_blocks);
+    std::array<std::vector<uint8_t>, EngramRows::kMaxPrioritySlots> engram_async_raw{};
+    std::array<int, EngramRows::kMaxPrioritySlots> engram_slot_block{{-1, -1, -1, -1}};
+    std::vector<int> engram_block_slot((std::size_t) n_blocks, -1);
+    bool engram_deferred_wait = false;
+
+    if (use_engram) {
     std::vector<int32_t> own_tmap;
     auto load_tmap = [&](std::vector<int32_t>& dst) -> bool {
         if (engram_token_map_load_or_gguf(pack_dir, gguf_path, dst, err)) return true;
@@ -8247,25 +8270,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         return false;
     }
     const std::vector<int32_t>& tmap = res != nullptr ? res->token_map : own_tmap;
-    const TensorInfo* table = gg.info("per_layer_token_embd.weight");
+    table = gg.info("per_layer_token_embd.weight");
     if (table == nullptr) {
-        err = "forward_prefill: the Engram table is missing from the model (pass --engram ngram.gguf or place ngram.gguf beside the model)";
+        err = "forward_prefill: the Engram table is missing from the model (pass --engram ngram.gguf, place ngram.gguf beside the model, or pass --no-engram)";
         return false;
     }
     const uint64_t table_base = gg.data_start() + table->offset;
-    const int row_bytes = engram_encoding_row_bytes(table->type, g.engram_head_dim);
+    row_bytes = engram_encoding_row_bytes(table->type, g.engram_head_dim);
     if (!engram_encoding_supported(table->type) || row_bytes <= 0) {
         err = "forward_prefill: unsupported Engram encoding (" + std::to_string(table->type) + ")";
         return false;
     }
-    const int head_dim = g.engram_head_dim, columns = g.engram_heads;
-    const auto dequant_engram_row = [&](const uint8_t* src, float* dst) {
-        if (table->type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
-        else if (table->type == 30) dequant_bf16_row(src, head_dim, dst);
-        else if (table->type == 1) dequant_f16_row(src, head_dim, dst);
-        else if (table->type == 20) dequant_iq4_nl_row(src, head_dim, dst);
-        else dequant_q8_0_row(src, head_dim, dst);
-    };
 
     // Collect Engram row requests for every table before running the first block.
     auto engram_ids_for = [&](int il, std::vector<int64_t>& ids, std::vector<float>& valid,
@@ -8304,12 +8319,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         return engram_row_ids(hp, tokens.data(), pos.data(), prev.data(), mask, nt, ids, valid, e);
     };
     // Read the four blocks' rows concurrently in priority order (1 -> 11 -> 21 -> 31).
-    std::vector<std::vector<float>> engram_rows((std::size_t) n_blocks);
-    std::vector<std::vector<float>> engram_valid((std::size_t) n_blocks);
-    std::array<std::vector<uint8_t>, EngramRows::kMaxPrioritySlots> engram_async_raw{};
-    std::array<int, EngramRows::kMaxPrioritySlots> engram_slot_block{{-1, -1, -1, -1}};
-    std::vector<int> engram_block_slot((std::size_t) n_blocks, -1);
-    bool engram_deferred_wait = false;
     {
         struct Job { int il; int t; int c; int64_t id; };
         std::vector<Job> jobs;
@@ -8469,10 +8478,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     if (!g_engram_seen.insert((uint64_t) j.id).second) ++g_engram_recur;
         }
     }
+    }  // if (use_engram)
 
     // Upload all four Engram inputs before any GPU expert wait can execute. Each table owns a
     // stable buffer: no default-stream pageable memcpy occurs between asynchronous MoE graphs.
-    if(async_option || verify_prepare) {
+    if(use_engram && (async_option || verify_prepare)) {
         if(!wk.slices.drain_async()){err="async Engram upload drain";return false;}
         if(wk.async_engram_rows.size()!=(std::size_t)n_blocks) {
             wk.async_engram_rows.resize(n_blocks);wk.async_engram_valid.resize(n_blocks);
@@ -9031,7 +9041,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
         // --- Engram first, where the reference puts it: it writes into the streams BEFORE the attention
         // pre-mix reads them, so a table block's input is engram(previous l_out).
-        if (spec.engram_table >= 0) {
+        if (use_engram && spec.engram_table >= 0) {
             if (engram_deferred_wait && wk.engram && engram_block_slot[(std::size_t) il] >= 0) {
                 const int s = engram_block_slot[(std::size_t) il];
                 std::string e;

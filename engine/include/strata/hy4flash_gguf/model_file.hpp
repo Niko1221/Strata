@@ -79,7 +79,8 @@ inline std::string resolve_engram_path(const std::string& model_path,
 // while keeping positioned pread_at() / physical() functional for any cold metadata/dense read.
 class ModelFile {
 public:
-    explicit ModelFile(const std::string& path, const std::string& extra_engram_path = "") {
+    explicit ModelFile(const std::string& path, const std::string& extra_engram_path = "",
+                       bool no_engram = false) {
         // Validate shard set, duplicate tensor names, and bounds (including Q1_0 type 41).
         std::vector<std::string> shard_paths;
         uint64_t base = 0;
@@ -106,11 +107,14 @@ public:
                 base += file.file_size();
             }
         }
-        // Attach an explicit --engram GGUF or automatic sibling ngram.gguf when the trunk omits it.
+        // Attach an explicit --engram GGUF or automatic sibling ngram.gguf when the trunk omits it,
+        // unless --no-engram explicitly suppresses Engram loading.
         const bool trunk_has_engram = (tensors_.find("per_layer_token_embd.weight") != tensors_.end());
-        const std::string engram_src = !extra_engram_path.empty()
-            ? extra_engram_path
-            : (!trunk_has_engram ? resolve_engram_path(path, "") : std::string{});
+        const std::string engram_src = no_engram
+            ? std::string{}
+            : (!extra_engram_path.empty()
+                   ? extra_engram_path
+                   : (!trunk_has_engram ? resolve_engram_path(path, "") : std::string{}));
         if (!engram_src.empty()) {
             bool already_loaded = false;
             std::error_code ec;
