@@ -22,6 +22,8 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
 #ifdef STRATA_Q4S_BMG_AOT
+#include "../q4s_bmg_pack.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "../core/q4s_hybrid_sum.hpp"
 #include "../qwen4_bmg.hpp"
 #include "b60_mtp_q8_cache.hpp"
@@ -527,6 +529,149 @@ static bool check_device_groups(sycl::queue& q, int tokens) {
 }
 #endif
 
+#ifdef STRATA_Q4S_BMG_AOT
+// Exercise every supported gate/down pair, both native and panelled slots
+// in one verify call, and restoration for the exact prompt path.
+static bool check_panel_case(sycl::queue& q, const std::array<int, 12>& counts) {
+    using namespace strata::kernels;
+    constexpr int groups = 12;
+    std::mt19937 rng(13917);
+    std::vector<SynthExpert> weights;
+    for (int up : {3, 4, 7}) {
+        for (int down : {3, 4, 5, 7}) {
+            auto e = make_synthetic_expert(rng, up, down, true);
+            e.hdr.body_bytes += 7168;
+            e.blob.resize(e.blob.size() + 7168, 0xb3);
+            std::memcpy(e.blob.data(), &e.hdr, sizeof(e.hdr));
+            if (!q4s_bmg::supports_panels(e.hdr)) return false;
+            weights.push_back(std::move(e));
+        }
+    }
+    auto unsupported = weights[0].hdr;
+    unsupported.gu_code = 1;
+    if (q4s_bmg::supports_panels(unsupported)) return false;
+    std::vector<void*> allocated;
+    auto memory = [&]<class T>(size_t n) {
+        auto* ptr = sycl::aligned_alloc_device<T>(256, n, q);
+        if (!ptr) throw std::bad_alloc();
+        allocated.push_back(ptr);
+        return ptr;
+    };
+    std::vector<uint8_t*> blobs;
+    std::vector<int32_t> prefix{0}, tokens, dest, verify_start{0}, verify_dst, verify_tok;
+    for (int g = 0; g < groups; ++g) {
+        auto& b = weights[g].blob;
+        blobs.push_back(memory.operator()<uint8_t>(b.size()));
+        q.memcpy(blobs.back(), b.data(), b.size());
+        const int start = prefix.back(), end = start + counts[g];
+        prefix.push_back(end);
+        for (int r = start; r < end; ++r) tokens.push_back((g + r) % 71);
+        for (int i = g; i < 16; i += groups) {
+            verify_tok.push_back(i / 8);
+            verify_dst.push_back(i);
+        }
+        verify_start.push_back(int(verify_dst.size()));
+    }
+    const int n = int(tokens.size());
+    for (int i = n; i > 0; --i) dest.push_back(i - 1);
+    std::vector<float> x(71 * kD);
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-0.125f, 0.125f)(rng);
+    auto upload = [&]<class T>(const std::vector<T>& host) {
+        auto* p = memory.operator()<T>(host.size());
+        q.memcpy(p, host.data(), host.size() * sizeof(T));
+        return p;
+    };
+    auto** ptr = upload(blobs);
+    auto *begin = upload(prefix), *src = upload(tokens), *dst = upload(dest);
+    auto *vb = upload(verify_start), *vs = upload(verify_tok), *vd = upload(verify_dst);
+    int32_t active = groups;
+    auto* size = memory.operator()<int32_t>(1);
+    q.memcpy(size, &active, sizeof(active));
+    auto* input = upload(x);
+    auto* gu = memory.operator()<float>(q4s_gu_scratch_floats(n, kI));
+    auto* act = memory.operator()<float>(q4s_act_scratch_floats(n, kI));
+    auto* out = memory.operator()<float>(size_t(n) * kD);
+    auto evaluate = [&](bool decode, bool exact) {
+        std::vector<float> result((decode ? 16 : n) * kD);
+        q.memset(out, 0xa5, result.size() * sizeof(float));
+        if (decode) {
+            q4s_expert_grouped(reinterpret_cast<const unsigned long long*>(ptr), vb, size, vd, vs, groups, 16, input,
+                               gu, act, out, kD, kI, &q, true);
+        } else {
+            q4s_prefill_grouped(ptr, begin, src, dst, groups, n, 71, input, gu, act, out, kD, kI, &q, exact);
+        }
+        q.memcpy(result.data(), out, result.size() * sizeof(float)).wait_and_throw();
+        return result;
+    };
+    // Each case needs the original reader even after an earlier case
+    // initialized the process-wide panel cache.
+    strata::qwen4_bmg::partial_q4s_serving.store(false, std::memory_order_relaxed);
+    const auto verify = evaluate(true, false);
+    const auto prompt = evaluate(false, false);
+    const auto exact = evaluate(false, true);
+    // Exercise both scale orders within each tile. Include zero blocks,
+    // exponents around the lower fast-path bound, and very small rows.
+    auto tail = x;
+    constexpr int shifts[] = {-110, -82, -44, -43, -42, -41, -32, 0};
+    for (size_t i = 0; i < tail.size(); ++i) {
+        const size_t group = i / 64;
+        tail[i] = (group % 13 == 0) ? 0.f : std::ldexp(tail[i], shifts[group % 8]);
+    }
+    q.memcpy(input, tail.data(), tail.size() * sizeof(float));
+    const auto tiny = evaluate(false, false);
+    q.memcpy(input, x.data(), x.size() * sizeof(float));
+    strata::qwen4_bmg::partial_q4s_serving.store(true, std::memory_order_relaxed);
+    bool ok = q4s_prepare_panel_cache(q, blobs.data(), groups);
+    for (int g = 0; g < groups; ++g) {
+        auto& e = weights[g];
+        const size_t bytes = e.blob.size();
+        if (cpu::cpu_avx2_ok()) {
+            auto* packed = sycl::aligned_alloc_host<uint8_t>(64, bytes, q);
+            if (!packed) throw std::bad_alloc();
+            std::vector<uint8_t> actual(bytes);
+            q.memcpy(actual.data(), blobs[g], bytes).wait_and_throw();
+            ok &= q4s_bmg::pack_avx2(e.hdr, e.body(), packed);
+            ok &= std::memcmp(actual.data(), packed, bytes) == 0;
+            sycl::free(packed, q);
+        }
+        if ((g % 3) == 0) q.memcpy(blobs[g], e.blob.data(), bytes);
+    }
+    auto same = [&](const char* name, const auto& got, const auto& expected) {
+        return check_exact(name, got, expected) &&
+               std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)) == 0;
+    };
+    auto restored = [&] {
+        for (int g = 0; g < groups; ++g) {
+            std::vector<uint8_t> bytes(weights[g].blob.size());
+            q.memcpy(bytes.data(), blobs[g], bytes.size()).wait_and_throw();
+            if (bytes != weights[g].blob) return false;
+        }
+        return true;
+    };
+    ok &= same("q4s_partial_mixed_verify", evaluate(true, false), verify);
+    ok &= same("q4s_partial_panels", evaluate(false, false), prompt);
+    if (n / groups < 4) ok &= restored();  // Check before force_exact can restore the blobs.
+    q.memcpy(input, tail.data(), tail.size() * sizeof(float));
+    ok &= same("q4s_partial_exponents", evaluate(false, false), tiny);
+    q.memcpy(input, x.data(), x.size() * sizeof(float));
+    ok &= same("q4s_partial_exact", evaluate(false, true), exact);
+    ok &= restored();
+    for (auto* p : allocated) sycl::free(p, q);
+    std::printf("Partial Q4S S_K layout, %d rows in %d groups: %s\n", n, groups, ok ? "PASS" : "FAIL");
+    return ok;
+}
+static bool check_partial_panels(sycl::queue& q) {
+    // Cover the scalar restore path, all three XMX density thresholds
+    // and partial 8/16/24/32-row fragments at irregular group boundaries.
+    bool ok = check_panel_case(q, {1, 2, 3, 4, 2, 3, 4, 1, 2, 3, 4, 7});
+    ok &= check_panel_case(q, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 6});
+    ok &= check_panel_case(q, {1, 4, 7, 8, 9, 10, 12, 15, 16, 17, 20, 25});
+    ok &= check_panel_case(q, {1, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 71});
+    ok &= check_panel_case(q, {31, 32, 33, 47, 48, 49, 55, 56, 57, 63, 64, 71});
+    return ok;
+}
+#endif
+
 int main(int argc, char** argv) {
     const bool resident = argc == 2 && !std::strcmp(argv[1], "--resident");
     const bool partial = argc == 2 && !std::strcmp(argv[1], "--partial");
@@ -991,6 +1136,9 @@ int main(int argc, char** argv) {
         sycl::free(d_out, *q);
     }
 
+#ifdef STRATA_Q4S_BMG_AOT
+    if (partial) all_ok &= check_partial_panels(*q);
+#endif
     if (!all_ok) {
         std::fprintf(stderr, "sycl_q4s_parity: FAILED\n");
         return 1;
