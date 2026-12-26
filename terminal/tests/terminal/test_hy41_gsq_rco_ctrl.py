@@ -838,6 +838,132 @@ class VerifierRegressionTests(unittest.TestCase):
                         self.assertEqual(sel["model"], want_model, (fname, label, sel))
                         self.assertEqual(Path(sel["engram_path"]).resolve(), ngram.resolve())
 
+    def test_compact_gsq_rco_dfly_v2_schema_i32_arrays_and_4backend_draft_flags(self):
+        """Real GSQ-RCO `dfly-Q8_0.gguf` and `dfly-BF16.gguf` use `general.architecture=hy_v4_next_dfly`,
+        `schema_version=2`, compact `dfly_correction_*` tensors, omitted shape-inferable metadata keys,
+        and `ARR[I32]` layer arrays. Verify Python inspection, discovery, scan, import, and 4-backend flags."""
+        def _i32_arr(vals: list[int]) -> bytes:
+            return struct.pack("<IQ", 5, len(vals)) + struct.pack(f"<{len(vals)}i", *vals)
+
+        def _make_compact_dfly_v2(mat_type: int, *, block_size: int = 8) -> bytes:
+            kv = [
+                ("general.architecture", 8, _gstr("hy_v4_next_dfly")),
+                ("hy_v4_next_dfly.schema_version", 4, struct.pack("<I", 2)),
+                ("hy_v4_next_dfly.block_size", 4, struct.pack("<I", block_size)),
+                ("hy_v4_next_dfly.block_count", 4, struct.pack("<I", 5)),
+                ("hy_v4_next_dfly.logit_correction_rank", 4, struct.pack("<I", 128)),
+                ("hy_v4_next_dfly.attention.causal", 7, struct.pack("<?", True)),
+                ("hy_v4_next_dfly.has_confidence_head", 7, struct.pack("<?", True)),
+                ("hy_v4_next_dfly.mtp_fusion", 8, _gstr("fuse012")),
+                ("hy_v4_next_dfly.rope_layout", 8, _gstr("norm_adjacent")),
+                # Intentionally use ARR[I32] (type 5) and omit logit_correction_length,
+                # logit_correction_num_slots, has_logit_correction, confidence_head_with_lc, sample_from_anchor!
+                ("hy_v4_next_dfly.target_kv_layers", 9, _i32_arr([25, 29, 33, 37, 41])),
+                ("hy_v4_next_dfly.target_index_layers", 9, _i32_arr([25, 29, 33, 37, 41])),
+                ("tokenizer.ggml.tokens", 9, _str_arr(["a", "b"])),
+            ]
+            tensors = [
+                ("output_norm.weight", (32,), 0),
+                ("dfly_fusion_enorm.weight", (32,), 0),
+                ("dfly_fusion_hnorm.weight", (32,), 0),
+                ("dfly_fusion_eh.weight", (32, 32), mat_type),
+                ("dfly_fusion_gate.weight", (32,), 0),
+                ("dfly_fusion_gate1.weight", (32,), 0),
+                ("dfly_fusion_gate2.weight", (32,), 0),
+                ("dfly_correction_hnorm.weight", (32,), 0),
+                ("dfly_correction_enorm.weight", (32,), 0),
+                ("dfly_correction_gate.weight", (32, 64), mat_type),
+                ("dfly_correction_up.weight", (32, 64), mat_type),
+                ("dfly_correction_down.weight", (64, 32), mat_type),
+                ("dfly_correction_out.weight", (128, 32), mat_type),
+                ("dfly_correction_scale.weight", (block_size - 1,), 0),
+                ("dfly_confidence.weight", (160,), 0),
+                ("dfly_confidence.bias", (1,), 0),
+                ("blk.0.ffn_gate.weight", (32, 32), mat_type),
+                ("blk.0.ffn_down.weight", (32, 32), mat_type),
+            ]
+            return _make_gguf(kv, tensors)
+
+        for fname, mat_tid, mat_name, bs, want_max_k in (
+            ("dfly-Q8_0.gguf", 8, "Q8_0", 8, 7),
+            ("dfly-BF16.gguf", 30, "BF16", 8, 7),
+            ("dfly-BF16.gguf", 30, "BF16", 6, 5),
+        ):
+            with self.subTest(fname=fname, bs=bs), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                trunk = root / "2.25.gguf"
+                trunk.write_bytes(make_hy41_trunk((41, 16, 17, 22, 18)))
+                ngram = root / "ngram.gguf"
+                ngram.write_bytes(make_engram_gguf(30))
+                dfly = root / fname
+                dfly.write_bytes(_make_compact_dfly_v2(mat_tid, block_size=bs))
+
+                # 1) GGUFFile + gguf_preflight + hy4_gguf.inspect_dfly_gguf parse ARR[I32] & omitted keys cleanly
+                gf = gguf_reader.GGUFFile(dfly)
+                self.assertEqual(gf.metadata["hy_v4_next_dfly.target_kv_layers"], [25, 29, 33, 37, 41])
+                pf = gguf_preflight.inspect_metadata(dfly)
+                self.assertEqual(pf["architecture"], "hy_v4_next_dfly")
+                info = hy4_gguf.inspect_dfly_gguf(dfly)
+                self.assertIsNotNone(info)
+                self.assertTrue(info["compact_v2"])
+                self.assertTrue(info["is_dfly21"])
+                self.assertEqual(info["schema_version"], 2)
+                self.assertEqual(info["max_drafts"], want_max_k)
+                self.assertEqual(info["logit_correction_length"], 64)
+                self.assertEqual(info["logit_correction_num_slots"], bs - 1)
+                self.assertEqual(info["matrix_types"], [mat_name])
+
+                # 2) plan_import & model_scan classify it as DFly companion (mtp) without error
+                with mock.patch.object(models, "hy4_gguf_runs_here", return_value=True):
+                    plan = models.plan_import(str(root))
+                    self.assertEqual(plan["issues"], [])
+                    self.assertEqual(plan["candidate_selection"]["model"], "GSQ-RCO-2.25")
+                    scan_res = model_scan.scan(root)
+                    roles = {f["name"]: f["role"] for f in scan_res["files"]}
+                    self.assertEqual(roles[fname], "mtp")
+                    b_roles = {f["role"]: Path(f["path"]).name for f in scan_res["builds"][0]["files"]}
+                    self.assertEqual(b_roles["mtp"], fname)
+
+                # 3) All 4 backends accept the compact drafter, mark drafting=dfly2.1, default K=5, and emit exact CLI flag!
+                backend_specs = (
+                    ("cuda", "nvidia", "strata-hy4", b"\0HY4_FLASH_EXPERT_HOST mode=\0--draft dfly requires F16 or Q8_0 KV\0HY4_FLASH_KV_Q8 enabled\0dfly2.1\0", "dfly", "--draft-max"),
+                    ("hip", "amd", "strata-hy4", b"\0arch=hy4flash format=gguf\0HY4_KV_Q8\0dfly2.1\0", "dfly2.1", "--draft-max"),
+                    ("sycl", "intel", "strata-hy4-sycl", b"\0strata-hy4-sycl\0backend=sycl\0formats=gguf\0kv=fp16,q8_0\0dfly21\0", "dfly21", "--draft-max"),
+                    ("metal", "apple", "strata-hy4", b"\0STRATA_METAL_ARENA_GB\0HY4_FLASH_EXPERT_HOST mode=\0HY4_FLASH_KV_Q8 enabled\0dfly21\0", "dfly21", "--draft-tokens"),
+                )
+                pack = root / "pack"
+                pack.mkdir(exist_ok=True)
+                (pack / "tokenizer.json").write_text("{}", encoding="utf-8")
+                (pack / "config.json").write_text("{}", encoding="utf-8")
+                for bname, vendor, exename, marker, want_flag, want_k_flag in backend_specs:
+                    bdir = root / f"bin_{bname}"
+                    bdir.mkdir(exist_ok=True)
+                    exe = bdir / exename
+                    exe.write_bytes(marker)
+                    exe.chmod(0o755)
+                    gpu = {"index": 0, "vendor": vendor, "vram_gb": 0.0 if bname == "metal" else 32.0,
+                           "usable": True, "uma": bname == "metal"}
+                    if bname == "metal":
+                        gpu["unified_gb"] = 128.0
+                    comp = Computer(ram_gb=128.0, engine_vendor=vendor, gpus=[gpu])
+                    st = S.LaunchSettings(family="hy4-flash", model_path=str(root), pack_path=str(pack),
+                                          engine_path=str(exe), vision="off")
+                    with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+                         mock.patch.object(hy4_flash, "available_vram_gib", return_value=30.0), \
+                         mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+                         mock.patch.object(ec, "detect_backend", return_value=(bname, "test")):
+                        hy4_flash.defaults(st, comp, HERE)
+                        self.assertEqual(st.drafting, "dfly2.1", (fname, bs, bname))
+                        self.assertEqual(st.draft_tokens, 5, (fname, bs, bname))
+                        cfg = hy4_flash.config(st, HERE)
+                    self.assertEqual(cfg["drafting"], "dfly2.1")
+                    self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], want_flag, (fname, bname, cfg["args"]))
+                    self.assertEqual(cfg["args"][cfg["args"].index(want_k_flag) + 1], "5", (fname, bname, cfg["args"]))
+                    self.assertEqual(Path(cfg["args"][cfg["args"].index("--draft-model") + 1]).resolve(), dfly.resolve())
+                    srv_args = server.engine_args(cfg, str(exe), announce=False)
+                    self.assertEqual(srv_args[srv_args.index("--draft") + 1], want_flag)
+                    self.assertEqual(Path(srv_args[srv_args.index("--draft-model") + 1]).resolve(), dfly.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -436,6 +436,7 @@ def defaults(s, computer, src: Path | None = None):
             draft_caps = runtime_capabilities(str(exe)) if exe else set()
             if not exe or "dfly" in draft_caps or "dfly21" in draft_caps:
                 s.dfly_model = str(found_dfly)
+    dfly_is_v21 = False
     if s.dfly_model:
         if s.mtp == "on" or s.drafting not in (None, "auto", "dfly", "dfly2.1"):
             raise ValueError("--dfly-model selects the external drafter; remove the conflicting drafting choice")
@@ -443,21 +444,20 @@ def defaults(s, computer, src: Path | None = None):
         draft_caps = runtime_capabilities(str(exe)) if exe else set()
         if exe and "dfly" not in draft_caps and "dfly21" not in draft_caps:
             raise ValueError("--dfly-model requires an engine built with hy4-flash DFly and Q8_0 KV support")
-        from tools.gguf_reader import GGUFFile
+        from strata_control import hy4_gguf
         path = Path(s.dfly_model).expanduser().resolve()
         if not path.is_file():
             raise ValueError(f"Missing hy4-flash Dfly GGUF: {path}")
-        draft = GGUFFile(path)
-        arch_d = draft.metadata.get("general.architecture")
-        if (arch_d not in ("hy_v4_next_dfly", "hy_v4_flash_dfly21")
-                or not draft.tensors or any(t.type_id not in (0, 1, 8, 30) for t in draft.tensors)):
+        dfly_info = hy4_gguf.inspect_dfly_gguf(path)
+        if dfly_info is None:
             raise ValueError("--dfly-model needs a hy_v4_next_dfly / DFly2.1 GGUF (Q8_0 or BF16 matrices)")
         s.dfly_model = str(path)
-        is_dfly21 = (arch_d == "hy_v4_flash_dfly21" or int(draft.metadata.get("hy_v4_next_dfly.block_size", 6)) >= 8
-                     or "dfly2.1" in path.name.lower() or "dfly21" in path.name.lower())
-        max_k = 7 if (is_dfly21 or "dfly21" in draft_caps) else 5
+        is_dfly21 = bool(dfly_info["is_dfly21"])
+        dfly_is_v21 = is_dfly21
+        cap_max_k = 7 if (is_dfly21 or "dfly21" in draft_caps) else 5
+        max_k = min(int(dfly_info["max_drafts"]), cap_max_k) if dfly_info.get("block_size") is not None else cap_max_k
         if s.draft_tokens is None:
-            s.draft_tokens = 5 if is_dfly21 else 3
+            s.draft_tokens = min(5, max_k) if is_dfly21 else min(3, max_k)
         if not 1 <= s.draft_tokens <= max_k:
             raise ValueError(f"hy4-flash Dfly --draft-tokens must be 1..{max_k}")
         if not is_dfly21 and s.draft_tokens > 3 and "dfly5" not in draft_caps and "dfly21" not in draft_caps:
@@ -552,7 +552,7 @@ def defaults(s, computer, src: Path | None = None):
         s.kv_resident = kv_res
     s.vision, s.mtp, s.drafting, s.split_engine = (vmode if (pictures and s.vision in ("cpu", "gpu")) else ("on" if pictures else "off")), "on" if mtp else "off", "mtp" if mtp else "off", "off"
     if s.dfly_model:
-        s.drafting = "dfly2.1" if ("dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()) else "dfly"
+        s.drafting = "dfly2.1" if dfly_is_v21 else "dfly"
     ada_draft = mtp and is_48g_4090(card) and supported
     if mtp and s.draft_tokens is None:
         cpu_window = (int(s.extra.get("STRATA_HY4_FLASH_CPU_MISS_MAX", environment()["STRATA_HY4_FLASH_CPU_MISS_MAX"]) or 0) > 0
@@ -610,8 +610,13 @@ def _metal_defaults(s, src: Path | None) -> None:
     s.parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     s.vision = (s.vision if s.vision in ("cpu", "gpu") else "on") if pictures else "off"
     if s.dfly_model:
+        from strata_control import hy4_gguf
+        info_d = hy4_gguf.inspect_dfly_gguf(s.dfly_model)
+        is_v21_m = bool(info_d["is_dfly21"]) if info_d is not None else (
+            "dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()
+        )
         s.mtp = "off"
-        s.drafting = "dfly2.1" if ("dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()) else "dfly"
+        s.drafting = "dfly2.1" if is_v21_m else "dfly"
     else:
         s.mtp, s.drafting = ("on", "mtp") if mtp else ("off", "off")
     s.split_engine = "off"
@@ -1107,8 +1112,8 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
         if vmode in ("cpu", "gpu"):
             args += ["--vision-mode", vmode]
     if s.dfly_model:
-        draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
-        args += ["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5)]
+        draft_kind = "dfly21" if s.drafting == "dfly2.1" else "dfly"
+        args += ["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-tokens", str(s.draft_tokens or 5)]
     elif mtp:
         args.append("--mtp")
         if s.draft_tokens is not None:
@@ -1358,7 +1363,9 @@ def config(s, src: Path) -> dict:
     elif backend == "hip":
         draft_kind = "dfly2.1"
     else:
-        draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
+        # CUDA `strata-hy4` / `strata` (`engine/src/hy4flash_gguf/engine.cpp`) strictly accepts `--draft dfly`
+        # (or `suffix` / `dfly+suffix`) for both DFly2.0 and DFly2.1 schema v2 GGUF drafters.
+        draft_kind = "dfly"
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     kv_res = getattr(s, "kv_resident", None)
     if kv_res is None and isinstance(getattr(s, "extra", None), dict) and "--kv-resident" in s.extra:
@@ -1399,4 +1406,4 @@ def config(s, src: Path) -> dict:
             "kv": s.kv or "fp16",
             **({"vision_mode": vmode} if pictures_on and vmode in ("cpu", "gpu") else {}),
             "gpu": s.gpus or [0], "parallel": parallel, "mtp": mtp, "mtp_resident_bytes": draft_bytes,
-            "drafting": draft_kind if s.dfly_model else "mtp" if mtp else "off", "split_engine": "off"}
+            "drafting": (s.drafting if s.drafting in ("dfly", "dfly2.1") else draft_kind) if s.dfly_model else ("mtp" if mtp else "off"), "split_engine": "off"}

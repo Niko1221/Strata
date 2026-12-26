@@ -553,6 +553,88 @@ def is_dfly_gguf_name(name: str) -> bool:
     return base.lower() in {f.lower() for f in DFLY_ALT_FILES} or bool(_DFLY_NAME_RE.match(base))
 
 
+def inspect_dfly_gguf(path: str | os.PathLike) -> dict | None:
+    """Inspect a Hy4.1 DFly drafter GGUF header without loading tensor payloads.
+
+    Supports DFly2.0 (schema v1), AngelSlim DFly2.1 (schema v2 with `dfly_lc_*` tensors), and compact GSQ-RCO
+    DFly2.1 (`dfly-Q8_0.gguf` / `dfly-BF16.gguf`, schema v2 with `dfly_correction_*` + `dfly_correction_scale.weight`,
+    omitted shape-inferable metadata keys, and `ARR[I32]` / `ARR[U32]` / `ARR[I64]` / `ARR[U64]` layer arrays).
+    Returns None if the file is not a valid Hy4.1 DFly GGUF.
+    """
+    p = Path(path)
+    if not p.is_file() or p.suffix.lower() != ".gguf":
+        return None
+    try:
+        from tools.gguf_reader import GGUFFile
+        draft = GGUFFile(p)
+    except Exception:                                    # noqa: BLE001
+        return None
+    arch = draft.metadata.get("general.architecture")
+    if arch not in ("hy_v4_next_dfly", "hy_v4_flash_dfly21"):
+        return None
+    if not draft.tensors or any(t.type_id not in (0, 1, 8, 30) for t in draft.tensors):
+        return None
+    # Validate integer layer arrays if present (accepts ARR[I32]/ARR[U32]/ARR[I64]/ARR[U64], rejects negatives).
+    for arr_key in ("hy_v4_next_dfly.target_kv_layers", "hy_v4_next_dfly.target_index_layers"):
+        vals = draft.metadata.get(arr_key)
+        if vals is not None:
+            if not isinstance(vals, list) or any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in vals):
+                return None
+    tmap = {t.name: t for t in draft.tensors}
+    compact_v2 = ("dfly_correction_out.weight" in tmap and "dfly_lc_out.weight" not in tmap)
+    standard_v2 = ("dfly_lc_out.weight" in tmap)
+    schema_raw = draft.metadata.get("hy_v4_next_dfly.schema_version")
+    if schema_raw is not None:
+        try:
+            schema_version = int(schema_raw)
+        except (TypeError, ValueError):
+            return None
+    else:
+        schema_version = 2 if (compact_v2 or standard_v2 or arch == "hy_v4_flash_dfly21") else 1
+    bs_raw = draft.metadata.get("hy_v4_next_dfly.block_size")
+    block_size: int | None = None
+    if bs_raw is not None:
+        try:
+            block_size = int(bs_raw)
+        except (TypeError, ValueError):
+            return None
+        if block_size < 2:
+            return None
+    low = p.name.lower()
+    is_dfly21 = bool(
+        arch == "hy_v4_flash_dfly21"
+        or schema_version >= 2
+        or (block_size is not None and block_size >= 8)
+        or compact_v2
+        or standard_v2
+        or "dfly2.1" in low
+        or "dfly21" in low
+    )
+    max_drafts = min(block_size - 1, 7) if block_size is not None else (7 if is_dfly21 else 5)
+    # Infer shape-derived v2 metadata safely when omitted by compact GSQ-RCO exports.
+    corr_gate = tmap.get("dfly_correction_gate.weight") if compact_v2 else tmap.get("dfly_lc_gate.weight")
+    corr_scale = tmap.get("dfly_correction_scale.weight") if compact_v2 else tmap.get("dfly_lc_slot_scale.weight")
+    lc_len = draft.metadata.get("hy_v4_next_dfly.logit_correction_length")
+    if lc_len is None and corr_gate is not None and len(corr_gate.shape) >= 2:
+        lc_len = int(corr_gate.shape[1])
+    lc_slots = draft.metadata.get("hy_v4_next_dfly.logit_correction_num_slots")
+    if lc_slots is None and corr_scale is not None and corr_scale.shape:
+        lc_slots = int(corr_scale.shape[0])
+    return {
+        "path": str(p),
+        "arch": arch,
+        "schema_version": schema_version,
+        "compact_v2": compact_v2,
+        "is_dfly21": is_dfly21,
+        "block_size": block_size,
+        "max_drafts": max_drafts,
+        "logit_correction_length": int(lc_len) if lc_len is not None else None,
+        "logit_correction_num_slots": int(lc_slots) if lc_slots is not None else None,
+        "matrix_types": sorted({t.type_name for t in draft.tensors if t.type_id in (1, 8, 30)}),
+        "tensor_count": len(draft.tensors),
+    }
+
+
 def inspect_engram_gguf(path: str | os.PathLike) -> dict | None:
     """Read a GGUF header (bounded, zero weight reads) and return Engram metadata if `path` is a valid standalone
     Hy4.1 Engram GGUF (`per_layer_token_embd.weight` in BF16/F16/IQ4_NL/Q8_0/F8_E4M3, with no trunk `blk.*` tensors),
