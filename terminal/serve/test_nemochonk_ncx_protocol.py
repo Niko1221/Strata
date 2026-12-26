@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 
@@ -11,13 +13,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import nemochonk_kind
 from serve import server
+from serve.test_parallel import FakeEngineCase
 
 NCX_INFO = ("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=262144 chunk=512 vram_experts=9120/14336 expert_slots=9120 experts=14336 "
             "expert_cache_mib=26000 mtp=0 images=0 prefix_cache=1")
 NCX_DONE = "DONE 37 812 143.50 512.25 stop 0 0 700 8123 9456"
 
 
+class Requests(FakeEngineCase):
+    def test_first_request_stays_in_its_slot_as_more_arrive(self):
+        self.start(4)
+        self.engine.nemochonk_engine = True
+        self.assertFalse(self.engine._supports_byield())
+        ready = threading.Barrier(4)
+
+        def generate(i):
+            stream = self.engine.generate(list(f"LONGREPLY {i}".encode()), 20, {}, threading.Event())
+            ready.wait(timeout=5)
+            return bytes(t for t in stream if t is not None)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(generate, range(4))), [(b"ok, " + b"la " * 6)[:20]] * 4)
+        lines = [line.split() for line in self.log.read_text().splitlines()]
+        self.assertEqual([row[0] for row in lines], ["BGEN"] * 4)
+        self.assertEqual({row[1] for row in lines}, {"0", "1", "2", "3"})
+
+    def test_image_uses_exclusive_gen_and_next_text_can_batch(self):
+        self.start(2)
+        self.engine.nemochonk_engine = True
+        for sampling in ({"strata_hy4_images": ["test.ppm"]}, {}):
+            tokens = self.engine.generate(list(b"hello!"), 3, sampling, threading.Event())
+            self.assertEqual(bytes(t for t in tokens if t is not None), b"ok,")
+        self.assertEqual([line.split()[0] for line in self.log.read_text().splitlines()], ["GEN", "BGEN"])
+
+
 class Done(unittest.TestCase):
+    def test_parallel_is_explicit_and_skips_the_drafter(self):
+        cfg = {"args": ["--model", "Ultra.strata"], "backend": "cuda", "nemochonk_dmtp5": "DMTP5.strata"}
+        def args(**kw):
+            return nemochonk_kind.engine_args({**cfg, **kw}, announce=False)
+        self.assertNotIn("--parallel", args())
+        for n in (2, 3, 4):
+            flags = args(parallel=n)
+            self.assertEqual(flags[flags.index("--parallel") + 1], str(n))
+            self.assertNotIn("--dmtp5", flags)
+        self.assertIn("--dmtp5", args(parallel=1))
+        for overrides in ({"backend": "hip"}, {"backend": "metal"}, {"gpu": [0, 1]}, {"args": ["--model", "other.gguf"]}):
+            with self.assertRaises(ValueError):
+                args(parallel=2, **overrides)
+        with self.assertRaises(ValueError):
+            args(parallel=5)
+
     def test_eleven_field_done(self):
         eng = object.__new__(server.StrataEngine)
         eng.last = {}
