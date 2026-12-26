@@ -6256,6 +6256,16 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
     bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
     nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+    // The indexer projections depend only on the input row. Project the compact
+    // batch once if any sequence needs sparse attention, ignoring dense rows below.
+    const bool sparse = batch_decode
+        ? std::any_of(row_pos, row_pos + T, [](int pos) { return pos >= DSA_TOPK; })
+        : p0 + T > DSA_TOPK;
+    if (sparse) {
+        bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
+        nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
+        bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
+    }
     if (batch_decode) {
         for (int r = 0; r < T; ++r) attend(d, d.cache(row_slot[r]), row_pos[r], 1, r);
     } else {
@@ -6266,7 +6276,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 
 // The cache, position and sparse selection belong to one sequence. Scratch is reused in stream order.
 void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
-    bf16* normed = d_normed + row * H;
+    const bf16* idx_q = d_idx_q + (size_t)row * IDX_HEADS * IDX_HD;
+    const bf16* idx_w = d_idx_w + (size_t)row * IDX_HEADS;
     bf16* query = d_dsa_q + row * ATT_HEADS * ATT_HD;
     bf16* output = d_dsa_o + row * ATT_HEADS * ATT_HD;
     bf16* key = d_dsa_k + row * ATT_HD;
@@ -6393,11 +6404,8 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
     }
     const int32_t* sparse = nullptr;
     if (p0 + T > DSA_TOPK) {
-        bf16_linear(normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
-        nc_layernorm_bf16(normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
-        bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
         const bool did_sm120_idx = sm120_idx_on && cache.ikc_f16 != nullptr && (T == 1 || T == 4 || T == 8) &&
-                                   ncx::sm120::index_topk_fp16(d_idx_q, d_idx_w, cache.ikc_f16, p0, T, DSA_TOPK, max_ctx, d_idx_topk, st);
+                                   ncx::sm120::index_topk_fp16(idx_q, idx_w, cache.ikc_f16, p0, T, DSA_TOPK, max_ctx, d_idx_topk, st);
         if (!did_sm120_idx) {
             static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
             const bool det_topk = topk_fast || (p0 + T <= 8192);
@@ -6414,7 +6422,7 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
             for (int t0 = 0; t0 < T; t0 += dyn_tile) {
                 const int tc = std::min(dyn_tile, T - t0);
                 if (det_topk && idx_fast && tc >= 16 && p0 + t0 + tc >= 65536 &&
-                    ncx::launch_dsa_indexer_topk_filtered(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                    ncx::launch_dsa_indexer_topk_filtered(idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, idx_w + (size_t)t0 * IDX_HEADS,
                                                           eff_ikc, d_idx_scores, idx_scores_elems,
                                                           d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st)) {
                     continue;
@@ -6422,10 +6430,10 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
                 // Never issue cp.async.cg.shared.global (k_dsa_indexer_scores_fast, tc >= 32) against host-mapped sysmem;
                 // T <= 8 uses k_dsa_indexer_scores_window with plain coalesced loads (safe on host memory).
                 const bool did_fast_idx = det_topk && idx_fast && !(eff_ikc_is_host && tc > 8) &&
-                    ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS,
+                    ncx::launch_dsa_indexer_scores_fast(idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, idx_w + (size_t)t0 * IDX_HEADS,
                                                         eff_ikc, d_idx_scores, p0 + t0, tc, IDX_HEADS, IDX_HD, smv, st);
                 if (!did_fast_idx) {
-                    nc_dsa_indexer_topk(d_idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, d_idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
+                    nc_dsa_indexer_topk(idx_q + (size_t)t0 * IDX_HEADS * IDX_HD, idx_w + (size_t)t0 * IDX_HEADS, eff_ikc, d_idx_scores,
                                         d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch,
                                         !eff_ikc_is_host && smv >= 80, det_topk);
                 }
@@ -6441,7 +6449,7 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
         sparse = d_idx_topk;
     }
     pmark("dsa_idx");
-    if (sub_cb) { sub_cb("dsa_q", query, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
+    if (sub_cb) { sub_cb("dsa_q", query, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
 
     // Hot-selected-page VRAM cache/ring for --kv-resident when context exceeds res_cells (and no 1-layer VRAM mirror is active):
     // keeps active DSA top-2048 pages cached in VRAM d_res_kc/d_res_vc with zero host syncs & bit-exact parity.
