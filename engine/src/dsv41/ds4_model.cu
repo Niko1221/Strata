@@ -8919,20 +8919,56 @@ struct Model::Impl {
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH;
         const int ne = (int) ents.size();
+        static const bool cpu_fast = [] {   // DS4_CPU_FAST=1 (opt-in): block sizes aimed at the pool's worker count
+            const char* v = std::getenv("DS4_CPU_FAST");   // (each expert a whole wave) and the per-layer format
+            return v != nullptr && std::atoi(v) != 0;      // (iq_cpu_fmt) cached instead of re-derived on every call
+        }();
         gg::IqCpu fm;
-        std::string ferr;
-        if (!gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, ferr) ||
-            fm.act_bytes > (size_t) E * 4 || fm.h_bytes > (size_t) E * 4) {
-            // (a layer that cannot be computed here and has no GPU kernel is refused at load: if one gets here anyway,
-            // stop rather than answer zeros; Project Maya #620)
-            std::fprintf(stderr, "ds4: layer %d's CPU-lane experts: %s (cannot compute them; aborting)\n", l.il,
-                         ferr.empty() ? "activation rows too large" : ferr.c_str());
-            std::fflush(stderr);
-            std::abort();
+        bool fmt_ok = false;
+        static thread_local std::vector<gg::IqCpu> fm_cache;
+        static thread_local std::vector<char> fm_ok;
+        if (cpu_fast && l.il >= 0) {
+            if ((int) fm_cache.size() <= l.il) {
+                fm_cache.resize((size_t) l.il + 1);
+                fm_ok.resize((size_t) l.il + 1, 0);
+            }
+            if (fm_ok[(size_t) l.il]) {
+                fm = fm_cache[(size_t) l.il];
+                fmt_ok = true;
+            }
+        }
+        if (!fmt_ok) {
+            std::string ferr;
+            fmt_ok = gg::iq_cpu_fmt(gg::expert_type(l.lay, 0), gg::expert_type(l.lay, 2), E, FF, fm, ferr);
+            if (!fmt_ok || fm.act_bytes > (size_t) E * 4 || fm.h_bytes > (size_t) E * 4) {
+                // (a layer that cannot be computed here and has no GPU kernel is refused at load: if one gets here anyway,
+                // stop rather than answer zeros; Project Maya #620)
+                std::fprintf(stderr, "ds4: layer %d's CPU-lane experts: %s (cannot compute them; aborting)\n", l.il,
+                             !fmt_ok && !ferr.empty() ? ferr.c_str() : "activation rows too large");
+                std::fflush(stderr);
+                std::abort();
+            }
+            if (cpu_fast && l.il >= 0) {
+                fm_cache[(size_t) l.il] = fm;
+                fm_ok[(size_t) l.il] = 1;
+            }
         }
         // Finer 32-row blocks for 16-row Q1_0 LUT kernels eliminate tail load imbalance across cores on 1-4 missed experts.
-        const int RB_G = (fm.tg == gg::kTypeQ1_0) ? 32 : 64;
-        const int RB_D = (fm.td == gg::kTypeQ1_0) ? 32 : 64;
+        // DS4_CPU_FAST: blocks of about (rows / workers) make one expert one wave over the pool, instead of 32/64-row
+        // blocks whose tail wave runs on a fraction of the workers.
+        const int64_t rows_g = (int64_t) std::max(1, (int) FFh), rows_d = (int64_t) std::max(1, (int) Eh);
+        const int pool_w = (!pools.empty() && pools[0]) ? std::max(1, pools[0]->size()) : 1;
+        auto block_rows = [&](int64_t rows, bool q10) -> int {
+            int rb = q10 ? 32 : 64;
+            if (cpu_fast) {
+                rb = (int) ((rows + pool_w - 1) / pool_w);
+                if (q10) rb = ((rb + 31) / 32) * 32;
+                rb = std::max(rb, q10 ? 32 : 64);
+            }
+            return rb;
+        };
+        const int RB_G = block_rows(rows_g, fm.tg == gg::kTypeQ1_0);
+        const int RB_D = block_rows(rows_d, fm.td == gg::kTypeQ1_0);
         const int GB = (FFh + RB_G - 1) / RB_G, DB = (Eh + RB_D - 1) / RB_D;
         static double t_pre = 0, t_q1 = 0, t_r1 = 0, t_q2 = 0, t_r2 = 0; static long n_calls = 0; static bool reg = false;
         if (ds4_dbg("DS4_CPU_LOG") && !reg) { reg = true; std::atexit([] { std::fprintf(stderr, "cpu_experts_iq phases (ms over %ld calls): prefetch %.1f, quant1 %.1f, gate_up %.1f, quant2 %.1f, down %.1f\n", n_calls, t_pre, t_q1, t_r1, t_q2, t_r2); }); }
@@ -8941,7 +8977,8 @@ struct Model::Impl {
         double tp0 = now_ms();
         const float lim = g.lim;
         if (!mmap_warm_all) {
-            std::vector<std::pair<const void*, size_t>> want;
+            static thread_local std::vector<std::pair<const void*, size_t>> want;
+            want.clear();
             for (const Ent& en : ents)
                 if (!store && (l.ram.empty() || l.ram[(size_t) en.e] < 0))
                     for (int r = 0; r < 3; ++r) want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
@@ -15033,11 +15070,26 @@ struct Model::Impl {
                     m2.plan_ptr = LD.plan2;
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
-                if (lead) wait_seq(&resps[slot].seq, sq, s);
-                const double m2 = tlog2 ? now_ms() : 0.0;
-                prof_mark(d, 4);
-                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
-                else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                // DS4_DOWN_FIRST=1 (opt-in): the VRAM experts' down runs before wait_seq, while the CPU lane
+                // computes its part; the sum (which reads that part) waits for the flag on the device as before.
+                static const bool down_first = [] {
+                    const char* v = std::getenv("DS4_DOWN_FIRST");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                double m2;
+                if (down_first && mx) {
+                    gg::moe_down_pre(ma, d.xg, s);
+                    m2 = tlog2 ? now_ms() : 0.0;
+                    if (lead) wait_seq(&resps[slot].seq, sq, s);
+                    prof_mark(d, 4);
+                    gg::moe_down_combine(ma, d.sh_out, d.moe_out, s);
+                } else {
+                    if (lead) wait_seq(&resps[slot].seq, sq, s);
+                    m2 = tlog2 ? now_ms() : 0.0;
+                    prof_mark(d, 4);
+                    if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                    else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                }
                 if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this

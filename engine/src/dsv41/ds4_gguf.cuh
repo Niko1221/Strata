@@ -76,6 +76,11 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s);
 /// roles' types in lay.K, see expert_type).
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
+/// The two halves of moe_down, for a caller that waits for the CPU lane's part between the VRAM experts' down and the
+/// sum: moe_down_pre (h's quantisation and the plan's down into the stream's scratch) then moe_down_combine (the plan's
+/// weighted sum + the CPU lane's part when *cpu_flag + sh_out).  Same kernels, same order, the same bits as moe_down.
+void moe_down_pre(const x3::MoeArgs& a, const float* h, cudaStream_t s);
+void moe_down_combine(const x3::MoeArgs& a, const float* sh_out, float* out, cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s);
