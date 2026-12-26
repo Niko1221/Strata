@@ -90,6 +90,12 @@ class LiteralTagPlanTests(unittest.TestCase):
         self.assertIsNone(frontend._tags_plan(empty_key).tags_re)
         self.assertEqual(frontend._mark_deep("a<think>b", empty_key), _ref_mark("a<think>b", empty_key))
 
+        # Empty replacement mark can collapse surrounding chars into another tag ("cabd" -> "cd" -> "X").
+        empty_mark = {"ab": "", "cd": "X"}
+        self.assertFalse(frontend._tags_plan(empty_mark).re_safe)
+        self.assertEqual(frontend._mark_deep("cabd", empty_mark), _ref_mark("cabd", empty_mark))
+        self.assertEqual(frontend._mark_deep("cabd", empty_mark), "X")
+
     def test_mark_and_unmark_exact_parity_across_roles_tools_and_controls(self):
         tags = frontend.literal_tags([
             "<|im_start|>", "<|im_end|>", "<|endoftext|>",

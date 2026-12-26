@@ -642,7 +642,7 @@ class _TagsPlan:
 
 def _is_re_safe(keys: tuple[str, ...], vals: tuple[str, ...]) -> bool:
     """True when single-pass regex substitution matches sequential str.replace for every input string."""
-    if not keys or any(not k for k in keys):
+    if not keys or any(not k for k in keys) or any(not v for v in vals):
         return False
     for i, a in enumerate(keys):
         la = len(a)
