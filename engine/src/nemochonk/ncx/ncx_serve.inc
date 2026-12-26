@@ -744,6 +744,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     NcxBatch batch(e, row, q.cancel, q.yield_for);
     // Keep the interactive bound unless the caller explicitly requested larger prefill chunks.
     if (std::getenv("NCX_PP_CHUNK")) batch.borrow_limit = e.pp_max;
+    if (const char* steps = std::getenv("NCX_BATCH_BURST")) {
+        if (!std::strcmp(steps, "2") || !std::strcmp(steps, "4")) batch.decode_steps = steps[0] - '0';
+    }
     uint64_t gen_seq = 0;
     for (;;) {
         std::string line;

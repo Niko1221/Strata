@@ -18,6 +18,10 @@ as much reading as the current prompt has left. A cached conversation counts onl
 The long prompt resumes where it stopped. It can give way twice before it finishes reading.
 Picture requests wait for all text slots to finish and run alone.
 
+Each active reply normally gets one step between chunks. To try two or four steps, set
+`NCX_BATCH_BURST=2` or `NCX_BATCH_BURST=4`. This can delay the long prompt. The engine checks
+for a yield or cancellation between steps and starts no extra step after 32 ms.
+
 With multiple slots the engine normally reserves workspace for up to 512 rows. An explicit
 `--tmax` or `NCX_TMAX` still sets the workspace size, subject to memory limits.
 To try larger reads, set `NCX_PP_CHUNK=4096` before starting the server. If the engine can borrow

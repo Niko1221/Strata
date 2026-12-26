@@ -12,7 +12,8 @@
 #include <vector>
 
 constexpr int NCX_MAX_SLOTS = 4, VOCAB = 128;
-static double now_s() { return 0; }
+static double clock_s = 0;
+static double now_s() { return clock_s; }
 
 struct Engine {
     int mapped[NCX_MAX_SLOTS]{}, high_water[NCX_MAX_SLOTS]{};
@@ -22,6 +23,7 @@ struct Engine {
     int borrowed = 0, budget = 1 << 20;
     struct { uint64_t hits = 0, misses = 0; } tier;
     std::function<bool(int)> reclaim_idle;
+    std::function<void()> on_decode;
     bool pp_on = false;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{}, unavailable = -1;
     float d_logits[NCX_MAX_SLOTS * VOCAB]{};
@@ -64,6 +66,7 @@ struct Engine {
             history[i].push_back(ids[r]);
         }
         pos += n;
+        if (batch_decode && on_decode) on_decode();
         if (!batch_decode && interrupt) {
             interrupt->store(interrupt_seq);
             interrupt = nullptr;
@@ -257,4 +260,24 @@ int main() {
     start(0, prompt, 1);
     assert(e.history[0] == prompt && b.slots[0].last == 43);
     assert(!e.mapped[3]);
+
+    // Extra steps advance the decoder, never the reading slot. A slow
+    // step or a cancellation during decode ends the burst early.
+    e.budget = 1 << 20;
+    b.decode_steps = 4;
+    start(1, {70}, 32);
+    start(2, prompt, 1);
+    assert(b.slots[1].last == 75 && e.history[2] == prompt);
+    e.on_decode = [] { clock_s += 0.020; };
+    start(2, prompt, 1);
+    assert(b.slots[1].last == 77 && e.history[2] == prompt);
+    e.on_decode = [&] { pause[2] = seq; };
+    start(2, prompt, 1);
+    assert(b.slots[1].last == 78 && b.slots[2].parked && e.history[2].size() == 512);
+    e.on_decode = [&] { cancel[2] = seq; };
+    start(2, ledger, 1);
+    assert(b.slots[1].last == 79 && !e.mapped[2] && !b.slots[2].emitted);
+    e.on_decode = [&] { cancel[1] = seq; };
+    start(2, prompt, 1);
+    assert(!b.running && !e.mapped[1] && b.slots[1].last == 79 && e.history[2] == prompt);
 }

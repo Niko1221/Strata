@@ -23,6 +23,7 @@ struct NcxBatch {
     Slot slots[NCX_MAX_SLOTS];
     int running = 0;
     int borrow_limit = 0;  // larger windows trade more time between admissions for faster prefill
+    int decode_steps = 1;
 
     NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop, std::atomic<uint64_t>* pause)
         : e(eng), scratch(row), cancelled(stop), yield_for(pause) {
@@ -194,7 +195,15 @@ struct NcxBatch {
             if (e.pos == n && limit) e.logits(chunk - 1, 1);
             if (e.pp_on) e.pp_end();  // restore the decode workspace before stepping another slot or yielding
             if (e.pos < n) {
-                if (running) step();
+                // Give every live decoder one turn. Extra steps share a soft 32 ms
+                // budget and must not delay an incoming yield or cancellation.
+                if (running && !stopped()) {
+                    const double deadline = decode_steps > 1 ? now_s() + 0.032 : 0;
+                    step();
+                    for (int j = 1; j < decode_steps && running && !stopped() &&
+                         yield_for[i].load() != seq && now_s() < deadline; ++j)
+                        step();
+                }
                 if (yield_for[i].load() == seq && !stopped()) {
                     s.parked = true;
                     std::printf("YIELDED %d %d\n", i, e.pos);
