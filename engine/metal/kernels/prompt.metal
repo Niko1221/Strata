@@ -261,19 +261,18 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup const float* otp = ot;
 #else
-    constexpr int TK = 32, SA = TK + 8;
+    constexpr int TK = 16, SA = TK + 4;
     constexpr int NB = TN / 32, NT = (TM / 32) * NB;
-    constexpr bool USE_TG = (TM * SA + TN * SA) * 2 <= TM * TN * 4 && NT == SG;
+    constexpr int STAGE = (TM + TN) * SA;
+    constexpr bool USE_DB16 = (STAGE * 2 * 2) <= TM * TN * 4 && NT == SG;
     threadgroup union {
         float ot[TM * TN];
-        half sm[USE_TG ? (TM + TN) * SA : 1];
+        half sm[USE_DB16 ? STAGE * 2 : 1];
     } u;
     const int m0_blk = int(tg.y) * TM, n0_blk = int(tg.x) * TN;
     const int mv = min(TM, max(0, g.M - m0_blk)), nv = min(TN, max(0, g.N - n0_blk));
     const ushort sg = ushort(tid >> 5), lane = ushort(tid & 31);
-    if (USE_TG && mv == TM && nv == TN && (g.K & 31) == 0) {
-        threadgroup half* As = u.sm;
-        threadgroup half* Bs = u.sm + TM * SA;
+    if (USE_DB16 && mv == TM && nv == TN && (g.K & 15) == 0 && g.K > 0) {
         device const half* ap = A + ulong(m0_blk) * g.K;
         device const half* bp = B + ulong(n0_blk) * g.K;
         const int m0 = (int(sg) / NB) * 32, n0 = (int(sg) % NB) * 32;
@@ -282,16 +281,33 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
             for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         constexpr int NTH = SG * 32;
         constexpr int A_VEC = (TM * TK) / 4, B_VEC = (TN * TK) / 4;
+        // Preload k0 = 0 into stage 0 (10 KiB total inside u.ot's 16 KiB union -> zero extra TG mem)
+        for (int idx = tid; idx < A_VEC; idx += NTH) {
+            const int r = idx >> 2, c4 = (idx & 3) << 2;
+            *(threadgroup half4*)(u.sm + r * SA + c4) = *(device const half4*)(ap + ulong(r) * g.K + c4);
+        }
+        for (int idx = tid; idx < B_VEC; idx += NTH) {
+            const int r = idx >> 2, c4 = (idx & 3) << 2;
+            *(threadgroup half4*)(u.sm + TM * SA + r * SA + c4) = *(device const half4*)(bp + ulong(r) * g.K + c4);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int st = 0;
         for (int k0 = 0; k0 < g.K; k0 += TK) {
-            for (int idx = tid; idx < A_VEC; idx += NTH) {
-                const int r = idx >> 3, c4 = (idx & 7) << 2;
-                *(threadgroup half4*)(As + r * SA + c4) = *(device const half4*)(ap + r * g.K + k0 + c4);
+            const int nk = k0 + TK, nst = st ^ 1;
+            if (nk < g.K) {
+                threadgroup half* As_n = u.sm + nst * STAGE;
+                threadgroup half* Bs_n = As_n + TM * SA;
+                for (int idx = tid; idx < A_VEC; idx += NTH) {
+                    const int r = idx >> 2, c4 = (idx & 3) << 2;
+                    *(threadgroup half4*)(As_n + r * SA + c4) = *(device const half4*)(ap + ulong(r) * g.K + nk + c4);
+                }
+                for (int idx = tid; idx < B_VEC; idx += NTH) {
+                    const int r = idx >> 2, c4 = (idx & 3) << 2;
+                    *(threadgroup half4*)(Bs_n + r * SA + c4) = *(device const half4*)(bp + ulong(r) * g.K + nk + c4);
+                }
             }
-            for (int idx = tid; idx < B_VEC; idx += NTH) {
-                const int r = idx >> 3, c4 = (idx & 7) << 2;
-                *(threadgroup half4*)(Bs + r * SA + c4) = *(device const half4*)(bp + r * g.K + k0 + c4);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup const half* As = u.sm + st * STAGE;
+            threadgroup const half* Bs = As + TM * SA;
 #pragma clang loop unroll(full)
             for (int kk = 0; kk < TK; kk += 8) {
                 simdgroup_half8x8 ma[4], mb[4];
@@ -300,8 +316,10 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
                 for (int i = 0; i < 4; ++i)
                     for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (nk < g.K) threadgroup_barrier(mem_flags::mem_threadgroup);
+            st = nst;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int i = 0; i < 4; ++i)
             for (int j = 0; j < 4; ++j)
                 simdgroup_store(acc[i][j], u.ot + (m0 + 8 * i) * TN + n0 + 8 * j, TN);
@@ -327,3 +345,81 @@ kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]
 template [[host_name("gemm_hc_up_64_64_4")]] kernel decltype(gemm_hc_up<64, 64, 4>) gemm_hc_up<64, 64, 4>;
 template [[host_name("gemm_hc_up_64_32_4")]] kernel decltype(gemm_hc_up<64, 32, 4>) gemm_hc_up<64, 32, 4>;
 template [[host_name("gemm_hc_up_32_64_4")]] kernel decltype(gemm_hc_up<32, 64, 4>) gemm_hc_up<32, 64, 4>;
+
+// Fused Q8_0 HC-up GEMM + epilogue (eliminates dq_f16_8 on hc_up + DRAM write/read round-trip per chunk).
+// Reads unpermuted Q8_0 W[hc * n_embd][LR] directly using interleaved row src_r = (col % hc) * n_embd + (col / hc),
+// double-buffered at TK=32 inside the exact 16 KiB u.ot union (zero extra threadgroup memory, 2 TGs/core on M4).
+kernel void qmm_hc_up_q8_64_64_4(device const half* A [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                                 device const half* xnh [[buffer(2)]], device float* mixed [[buffer(3)]],
+                                 device half* mixh [[buffer(4)]], constant QmmArgs& g [[buffer(5)]],
+                                 constant EpiArgs& e [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
+                                 ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int TM = 64, TN = 64, TK = 32, SA = 32, STAGE = (TM + TN) * SA;
+    threadgroup union {
+        float ot[TM * TN];
+        half sm[STAGE * 2];
+    } u;
+    const int m0_blk = int(tg.y) * TM, n0_blk = int(tg.x) * TN;
+    const ushort sg = ushort(tid >> 5);
+    const int r = int(tid) >> 1, p = int(tid) & 1, c16 = p << 4;
+    const int m0 = (int(sg) / 2) * 32, n0 = (int(sg) % 2) * 32;
+    const int hc = int(e.hc), n = int(e.n_embd);
+    const int col = n0_blk + r;
+    const int src_r = (col % hc) * n + (col / hc);
+    device const half* a_row = A + ulong(m0_blk + r) * g.K + c16;
+    device const uchar* w_row = W + ulong(src_r) * g.row_bytes;
+
+    simdgroup_float8x8 acc[4][4];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    {
+        device const ulong2* asrc = (device const ulong2*)a_row;
+        threadgroup ulong2* adst = (threadgroup ulong2*)(u.sm + r * SA + c16);
+        adst[0] = asrc[0];
+        adst[1] = asrc[1];
+        qmm_unpack_q8_16(w_row, p, u.sm + TM * SA + r * SA + c16);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int st = 0;
+    for (int k0 = 0; k0 < g.K; k0 += TK) {
+        const int nk = k0 + TK, nst = st ^ 1;
+        if (nk < g.K) {
+            threadgroup half* As_n = u.sm + nst * STAGE;
+            threadgroup half* Bs_n = As_n + TM * SA;
+            device const ulong2* asrc = (device const ulong2*)(a_row + nk);
+            threadgroup ulong2* adst = (threadgroup ulong2*)(As_n + r * SA + c16);
+            adst[0] = asrc[0];
+            adst[1] = asrc[1];
+            qmm_unpack_q8_16(w_row + ulong(nk >> 5) * 34u, p, Bs_n + r * SA + c16);
+        }
+        threadgroup const half* As = u.sm + st * STAGE;
+        threadgroup const half* Bs = As + TM * SA;
+#pragma clang loop unroll(full)
+        for (int kk = 0; kk < TK; kk += 8) {
+            simdgroup_half8x8 ma[4], mb[4];
+            for (int i = 0; i < 4; ++i) simdgroup_load(ma[i], As + (m0 + 8 * i) * SA + kk, SA);
+            for (int j = 0; j < 4; ++j) simdgroup_load(mb[j], Bs + (n0 + 8 * j) * SA + kk, SA, ulong2(0, 0), true);
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);
+        }
+        if (nk < g.K) threadgroup_barrier(mem_flags::mem_threadgroup);
+        st = nst;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            simdgroup_store(acc[i][j], u.ot + (m0 + 8 * i) * TN + n0 + 8 * j, TN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int DPT = TN / hc;
+    const int t0 = m0_blk, d0 = int(tg.x) * DPT;
+    for (int idx = tid; idx < TM * DPT; idx += 128) {
+        const int m = idx / DPT, dd = idx - m * DPT, t = t0 + m;
+        float s = 0.0f;
+        for (int c = 0; c < hc; ++c)
+            s = fma(float(xnh[ulong(t) * hc * n + c * n + d0 + dd]), 1.0f / (1.0f + exp(-u.ot[m * TN + dd * hc + c])), s);
+        s = s / float(hc);
+        mixed[ulong(t) * n + d0 + dd] = s;
+        mixh[ulong(t) * n + d0 + dd] = half(s);
+    }
+}
