@@ -4,6 +4,7 @@
 #include "strata/hy4flash_gguf/engram_io.hpp"
 
 #include "strata/hy4flash_gguf/host_memory.hpp"
+#include "strata/hy4flash_gguf/ssd_store.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/ngram/ple_reader.hpp"
 
@@ -439,6 +440,11 @@ struct EngramRows::Impl {
     std::mutex cache_mu;
     RowClockCache row_cache;
 
+    // Plan 3 S7: optional shared DirectIoQueue from SsdExpertStore (avoids 2 readers fighting on 1 NVMe).
+    std::atomic<DirectIoQueue*> shared_io{nullptr};
+    DirectIoFile shared_file;
+    std::mutex shared_file_mu;
+
 #ifdef _WIN32
     HANDLE hFile = INVALID_HANDLE_VALUE;
     HANDLE hIocp = nullptr;
@@ -511,11 +517,42 @@ struct EngramRows::Impl {
         std::vector<PageRun> runs;
         build_coalesced_pages(misses, row_bytes, runs);
         std::vector<std::vector<uint8_t>> bufs;
+        DirectIoQueue* sq = shared_io.load(std::memory_order_acquire);
+        bool read_via_shared = false;
+        if (sq != nullptr && !runs.empty()) {
+            bool sf_ok = false;
+            {
+                std::lock_guard<std::mutex> lk(shared_file_mu);
+                if (!shared_file.is_open() && !path.empty()) shared_file.open(path, true);
+                sf_ok = shared_file.is_open();
+            }
+            if (sf_ok) {
+                bufs.resize(runs.size());
+                std::atomic<int> left{static_cast<int>(runs.size())};
+                std::atomic<bool> bad{false};
+                std::vector<DirectIoQueue::Job> jobs(runs.size());
+                for (std::size_t i = 0; i < runs.size(); ++i) {
+                    bufs[i].resize(runs[i].byte_len);
+                    jobs[i].file = &shared_file;
+                    jobs[i].off = runs[i].page_off;
+                    jobs[i].len = runs[i].byte_len;
+                    jobs[i].dst = bufs[i].data();
+                    jobs[i].exact = true;
+                    jobs[i].left = &left;
+                    jobs[i].bad = &bad;
+                }
+                sq->push(jobs.data(), static_cast<int>(jobs.size()), false);
+                while (left.load(std::memory_order_acquire) > 0) sq->wait_any(500);
+                if (!bad.load(std::memory_order_acquire)) read_via_shared = true;
+            }
+        }
+        if (!read_via_shared) {
 #ifdef _WIN32
-        if (!read_runs_win_overlapped(hFile, hIocp, runs, bufs, err)) return false;
+            if (!read_runs_win_overlapped(hFile, hIocp, runs, bufs, err)) return false;
 #else
-        if (!read_runs_posix_pread(fd, runs, bufs, err)) return false;
+            if (!read_runs_posix_pread(fd, runs, bufs, err)) return false;
 #endif
+        }
         if (expected_gen != 0 && generation.load(std::memory_order_acquire) != expected_gen) return true;
 
         // Scatter coalesced page bytes into destination rows and populate the clock cache.
@@ -740,6 +777,11 @@ void EngramRows::cancel_all() {
         }
     }
     impl_->cv_done.notify_all();
+}
+
+void EngramRows::attach_shared_queue(DirectIoQueue* q) {
+    if (!impl_) return;
+    impl_->shared_io.store(q, std::memory_order_release);
 }
 
 const ngram::ReaderStats* EngramRows::stats() const {

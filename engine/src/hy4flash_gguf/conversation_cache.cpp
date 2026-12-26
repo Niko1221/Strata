@@ -22,6 +22,34 @@ int shared_prefix(const std::vector<int32_t>& ids, const std::vector<int32_t>& p
     return int(std::mismatch(ids.begin(), ids.begin() + end, prompt.begin()).first - ids.begin());
 }
 
+/// Plan 2 G4: restrict shared prefix length so that any image span overlapping [0, common)
+/// matches in exact (start, rows, content_hash). Never reuse past the start of a differing image!
+int image_safe_prefix(int common, const std::vector<ImageSpanHash>& a, const std::vector<ImageSpanHash>& b) {
+    if (a.empty() && b.empty()) return common;
+    int limit = common;
+    std::size_t ia = 0, ib = 0;
+    while (ia < a.size() || ib < b.size()) {
+        const bool have_a = ia < a.size() && a[ia].start < limit;
+        const bool have_b = ib < b.size() && b[ib].start < limit;
+        if (!have_a && !have_b) break;
+        if (have_a && have_b && a[ia] == b[ib]) {
+            // Matching image: do not stop mid-image (either reuse the whole image or stop before it).
+            if (a[ia].start + a[ia].rows > limit) {
+                limit = a[ia].start;
+                break;
+            }
+            ++ia;
+            ++ib;
+            continue;
+        }
+        const int first_diff = have_a && have_b ? std::min(a[ia].start, b[ib].start)
+                               : have_a ? a[ia].start : b[ib].start;
+        limit = std::min(limit, first_diff);
+        break;
+    }
+    return std::max(0, limit);
+}
+
 struct Region {
     void* device;
     size_t bytes_per_group;
@@ -124,11 +152,13 @@ void ConversationCache::clear() {
 }
 
 int ConversationCache::resume(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
-                              const std::vector<int32_t>& prompt, bool keep_turn) {
+                              const std::vector<int32_t>& prompt, bool keep_turn,
+                              const std::vector<ImageSpanHash>& live_images,
+                              const std::vector<ImageSpanHash>& prompt_images) {
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     auto aligned = [group](int n) { return n - n % group; };
     const int available = std::min(int(live.size()), s.cache->len);
-    const int common = shared_prefix(live, prompt, available);
+    const int common = image_safe_prefix(shared_prefix(live, prompt, available), live_images, prompt_images);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
     const bool has_rings = s.cache->has_rings();
     const int rcap = has_rings ? ring_capacity(*s.cache) : 0;
@@ -156,17 +186,18 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-        const int n = aligned(shared_prefix(it->ids, prompt, last));
+        const int raw = shared_prefix(it->ids, prompt, last);
+        const int n = aligned(image_safe_prefix(raw, it->image_hashes, prompt_images));
         if (n > best && swa_can_reuse(*s.cache, it->ring_min_pos, int(it->ids.size()), n)) {
             best = n;
             donor = it;
         }
     }
     // Plan 2 G5: if disk session parking is enabled, check whether a verified disk-parked
-    // session offers a strictly longer aligned prefix match than live RAM entries.
+    // session offers a strictly longer aligned prefix match than live RAM entries (text-only prompts).
     SessionDiskRecord disk_donor;
     bool use_disk_donor = false;
-    if (disk_.enabled()) {
+    if (disk_.enabled() && prompt_images.empty()) {
         int disk_best = 0;
         const uint64_t mkey = compute_model_key(s);
         const uint64_t gkey = compute_geometry_key(s);
@@ -181,10 +212,11 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     int capture = aligned(available);
     if (keep_turn && donor == entries_.end() && !use_disk_donor && common >= capture) capture = 0;
     if (capture > 0 && has_rings && !swa_can_reuse(*s.cache, live_ring_min, s.cache->len, capture)) capture = 0;
-    // Skip re-parking when an identical prefix image is already parked.
+    // Skip re-parking when an identical prefix image (same tokens AND same image hashes) is already parked.
     if (capture > 0) {
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (int(it->ids.size()) == capture && it->ring_min_pos <= live_ring_min &&
+                it->image_hashes == live_images &&
                 std::equal(it->ids.begin(), it->ids.end(), live.begin())) {
                 if (it != donor) entries_.splice(entries_.end(), entries_, it);
                 capture = 0;
@@ -247,6 +279,9 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             image.bytes = need;
             image.ring_min_pos = live_ring_min;
             image.ids.assign(live.begin(), live.begin() + capture);
+            for (const auto& ih : live_images) {
+                if (ih.start + ih.rows <= capture) image.image_hashes.push_back(ih);
+            }
             if (s.fo && s.fo->dense) forward_export_heat(*s.fo->dense, image.heat);
             if (groups * group_bytes > 0) {
                 image.rows.reset(new unsigned char[groups * group_bytes]);
@@ -271,7 +306,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                     dst += ring.bytes;
                 }
             }
-            if (park_disk) {
+            if (park_disk && live_images.empty()) {
                 SessionDiskRecord rec;
                 rec.kv_format = static_cast<uint32_t>(kv_format(*s.cache));
                 rec.model_key = compute_model_key(s);

@@ -14,6 +14,7 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/act_quant.cuh"
+#include "own/sm120_backend.hpp"
 #include "pgemm/dense_gemm.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
@@ -60,11 +61,22 @@ struct ScopedDev {
 };
 
 inline uint32_t load_acq(const volatile uint32_t* p) {
+#if defined(_MSC_VER)
+    const uint32_t v = *p;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return v;
+#else
     return __atomic_load_n(const_cast<const uint32_t*>(reinterpret_cast<const volatile uint32_t*>(p)),
                            __ATOMIC_ACQUIRE);
+#endif
 }
 inline void store_rel(volatile uint32_t* p, uint32_t v) {
+#if defined(_MSC_VER)
+    std::atomic_thread_fence(std::memory_order_release);
+    *p = v;
+#else
     __atomic_store_n(const_cast<uint32_t*>(reinterpret_cast<volatile uint32_t*>(p)), v, __ATOMIC_RELEASE);
+#endif
 }
 
 inline std::size_t align256(std::size_t n) { return (n + 255u) & ~std::size_t(255u); }
@@ -346,12 +358,10 @@ __global__ void __launch_bounds__(256) peer_copy_f4_k(
     float4* __restrict__ d4 = reinterpret_cast<float4*>(dst);
     const int stride = gridDim.x * 256;
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n4; i += stride) d4[i] = s4[i];
-    __threadfence_system();
 }
 
 __global__ void __launch_bounds__(32) peer_sig_done_k(PeerSignalMailbox* m) {
     if (threadIdx.x == 0) {
-        __threadfence_system();
         const uint32_t r = m->request;
         peer_st_rel_sys(&m->ready, r);
     }
@@ -382,7 +392,6 @@ __global__ void __launch_bounds__(512) peer_store_f4_signal_k(
 __global__ void __launch_bounds__(32) peer_wo_sig_and_wait_gate_k(
     PeerSignalMailbox* wo_mb, PeerSignalMailbox* gate_mb) {
     if (threadIdx.x == 0) {
-        __threadfence_system();
         const uint32_t wnext = wo_mb->request + 1u;
         peer_st_rel_sys(&wo_mb->request, wnext);
         const uint32_t gwant = gate_mb->request;
@@ -457,6 +466,70 @@ __global__ void __launch_bounds__(512) peer_wo_receive_post_rms_k(
         const float4 vb = b4[i];
         const float4 v = make_float4(__fadd_rn(va.x, vb.x), __fadd_rn(va.y, vb.y),
                                      __fadd_rn(va.z, vb.z), __fadd_rn(va.w, vb.w));
+        rv[k++] = v;
+        acc = __fmaf_rn(v.x, v.x, acc);
+        acc = __fmaf_rn(v.y, v.y, acc);
+        acc = __fmaf_rn(v.z, v.z, acc);
+        acc = __fmaf_rn(v.w, v.w, acc);
+    }
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if (lane == 0) s_wsum[wid] = acc;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) tot = __fadd_rn(tot, s_wsum[i]);
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot, static_cast<float>(hidden)), eps)));
+
+    const float p0 = __ldg(post + 0), p1 = __ldg(post + 1), p2 = __ldg(post + 2), p3 = __ldg(post + 3);
+    const float4* r0 = reinterpret_cast<const float4*>(residual);
+    const float4* r1 = reinterpret_cast<const float4*>(residual + hidden);
+    const float4* r2 = reinterpret_cast<const float4*>(residual + 2 * hidden);
+    const float4* r3 = reinterpret_cast<const float4*>(residual + 3 * hidden);
+    float4* o0 = reinterpret_cast<float4*>(out);
+    float4* o1 = reinterpret_cast<float4*>(out + hidden);
+    float4* o2 = reinterpret_cast<float4*>(out + 2 * hidden);
+    float4* o3 = reinterpret_cast<float4*>(out + 3 * hidden);
+    k = 0;
+    for (int i = tid; i < n4; i += 512) {
+        float4 v = rv[k++];
+        v.x = __fmul_rn(v.x, inv); v.y = __fmul_rn(v.y, inv);
+        v.z = __fmul_rn(v.z, inv); v.w = __fmul_rn(v.w, inv);
+        if (w4) {
+            const float4 ww = __ldg(w4 + i);
+            v.x = __fmul_rn(v.x, ww.x); v.y = __fmul_rn(v.y, ww.y);
+            v.z = __fmul_rn(v.z, ww.z); v.w = __fmul_rn(v.w, ww.w);
+        }
+        auto add_s = [](float4 r, float4 yv, float p) {
+            return make_float4(r.x + yv.x * p, r.y + yv.y * p, r.z + yv.z * p, r.w + yv.w * p);
+        };
+        o0[i] = add_s(__ldg(r0 + i), v, p0);
+        o1[i] = add_s(__ldg(r1 + i), v, p1);
+        o2[i] = add_s(__ldg(r2 + i), v, p2);
+        o3[i] = add_s(__ldg(r3 + i), v, p3);
+    }
+}
+
+/// GPU 0: Post-Task-20 AllReduce RMSNorm (* pan) + 4-stream hc_post over already-summed wo_sum (0-ULP!).
+__global__ void __launch_bounds__(512) peer_wo_post_rms_only_k(
+    const float* __restrict__ wo_sum, const float* __restrict__ norm_w,
+    const float* __restrict__ residual, const float* __restrict__ post,
+    float* __restrict__ out, int hidden, float eps) {
+    __shared__ float s_wsum[16];
+    const int tid = threadIdx.x;
+    const int n4 = hidden >> 2;
+    const float4* __restrict__ a4 = reinterpret_cast<const float4*>(wo_sum);
+    const float4* __restrict__ w4 = norm_w ? reinterpret_cast<const float4*>(norm_w) : nullptr;
+    float4 rv[2];
+    int k = 0;
+    float acc = 0.0f;
+    for (int i = tid; i < n4; i += 512) {
+        const float4 v = __ldg(a4 + i);
         rv[k++] = v;
         acc = __fmaf_rn(v.x, v.x, acc);
         acc = __fmaf_rn(v.y, v.y, acc);
@@ -748,6 +821,9 @@ struct PeerExpertTier::Impl {
 
     // LM Head 50/50 split state
     bool lm_tp_active = false;
+    // Task 20: Dual-Blackwell fused AllReduce channel (opt-in STRATA_HY4_FLASH_SM120_ALLREDUCE=1)
+    own::Sm120AllReduce sm120_ar;
+    bool sm120_ar_active = false;
     int vocab = 0;
     int vocab0 = 0;
     int vocab1 = 0;
@@ -880,10 +956,12 @@ struct PeerExpertTier::Impl {
     std::thread stream_thread;
     int stream_thread_slot = -1;  // 0, 1 for prefetch; 2 for restore; -1 idle
     std::atomic<bool> stream_ok{true};
+    std::atomic<bool> restore_ok{true};
     ExpertGroup stream_grp[2]{};
     int stream_types[2][3] = {};
     int stream_block[2] = {-1, -1};
     bool restore_in_flight = false;
+    bool restore_failed = false;
     std::mutex stream_mtx;
 
     // Persistent GPU 1 MoE submission thread: keeps latent_moe_experts_mmq's 4-byte max_rows readback
@@ -1038,20 +1116,29 @@ struct PeerExpertTier::Impl {
     }
 
     bool wait_restore_impl() {
-        if (!restore_in_flight) return true;
+        if (!restore_in_flight) {
+            return !restore_failed && !(borrowed_dirty[0] || borrowed_dirty[1] || borrowed_dirty[2]);
+        }
         join_stream_thread();
-        bool ok = stream_ok.load(std::memory_order_acquire);
+        bool ok = restore_ok.load(std::memory_order_acquire);
         if (ok && stream_copy_stream) {
             ScopedDev dg(peer_dev);
             if (cudaStreamSynchronize(stream_copy_stream) != cudaSuccess) ok = false;
         }
         restore_in_flight = false;
-        borrowed_dirty[0] = borrowed_dirty[1] = borrowed_dirty[2] = false;
-        if (borrowed_prefill_held) {
-            borrowed_prefill_held = false;
-            leave_prefill();
+        if (ok) {
+            borrowed_dirty[0] = borrowed_dirty[1] = borrowed_dirty[2] = false;
+            restore_failed = false;
+            stream_ok.store(true, std::memory_order_release);
+            if (borrowed_prefill_held) {
+                borrowed_prefill_held = false;
+                leave_prefill();
+            }
+            return true;
         }
-        return ok;
+        // Preserve dirty flags and keep the peer decode worker paused until a retry succeeds.
+        restore_failed = true;
+        return false;
     }
 
     std::vector<LayerSlot> layers;
@@ -1415,8 +1502,14 @@ struct PeerExpertTier::Impl {
         peer_sigmoid_gate_quant_warp_k<<<nblk_q1, 256, 0, decode_stream>>>(
             ab.d1_wo_in, d1_gate_buf + ab.half0, static_cast<char*>(d1_q8_wo), ab.half1, own::row_dsz(ab.half1));
         own::mmvq(ab.wo_type, ab.d1_wo1, d1_q8_wo, d1_wo_out_dev, ab.half1, n_embd, 1, decode_stream);
-        peer_store_f4_signal_k<<<1, 512, 0, decode_stream>>>(
-            ab.d1_wo_mb, d1_wo_out_dev, ab.d1_wo_out, n_embd);
+        if (sm120_ar_active) {
+            (void) sm120_ar.launch(1, d1_wo_out_dev, nullptr, nullptr, nullptr, nullptr,
+                                   1, n_embd, 1e-6f, decode_stream, false);
+            peer_sig_done_k<<<1, 32, 0, decode_stream>>>(ab.d1_wo_mb);
+        } else {
+            peer_store_f4_signal_k<<<1, 512, 0, decode_stream>>>(
+                ab.d1_wo_mb, d1_wo_out_dev, ab.d1_wo_out, n_embd);
+        }
     }
 
     void emit_shexp_decode_ops(ShexpSlot& sh, int si) {
@@ -1964,6 +2057,10 @@ struct PeerExpertTier::Impl {
         stop_moe_thread();
         join_stream_thread();
         if (worker.joinable()) worker.join();
+        if (sm120_ar_active) {
+            sm120_ar.destroy();
+            sm120_ar_active = false;
+        }
         for (int i = 0; i < 2; ++i) {
             if (h_stream_pin[i]) { cudaFreeHost(h_stream_pin[i]); h_stream_pin[i] = nullptr; }
         }
@@ -2092,6 +2189,14 @@ struct PeerExpertTier::Impl {
         lm_served = 0;
         prefill_cap_tok = 0;
         pf_attn_cap_tok = 0;
+        borrowed_scratch_active = false;
+        borrowed_dirty[0] = borrowed_dirty[1] = borrowed_dirty[2] = false;
+        borrowed_prefill_held = false;
+        prefill_busy_cnt.store(0, std::memory_order_release);
+        restore_in_flight = false;
+        restore_failed = false;
+        restore_ok.store(true, std::memory_order_release);
+        stream_ok.store(true, std::memory_order_release);
     }
 
     ~Impl() { cleanup(); }
@@ -2204,7 +2309,7 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
     const std::size_t dense_pf_reserve = do_attn_tp ? (96u << 20) : 0u;   // DenseGemm 80M (attn pf buffers alias mmq_1k!)
     const std::size_t reserve_mib = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_PEER_RESERVE_MIB");
-        return v ? static_cast<std::size_t>(std::max(128, std::atoi(v))) : std::size_t(448);
+        return v ? static_cast<std::size_t>(std::max(128, std::atoi(v))) : std::size_t(220);
     }();
     const std::size_t reserve_b = mmq_1k + dense_pf_reserve + (reserve_mib << 20);
     std::size_t budget = free_b > (reserve_b + d1_dense_need) ? (free_b - reserve_b - d1_dense_need) : 0u;
@@ -2749,6 +2854,14 @@ bool PeerExpertTier::init(int peer_dev, int primary_dev, const PeerReadFn& reade
         std::fprintf(stderr, "HY4_FLASH_PEER_TIER warning: 1024-token MoE prefill scratch prealloc failed\n");
     }
 
+    if (do_attn_tp && own::sm120_allreduce_enabled()) {
+        if (p_->sm120_ar.init(primary_dev, peer_dev, /*max_rows=*/8, /*try_peer=*/true)) {
+            p_->sm120_ar_active = true;
+            std::fprintf(stderr, "HY4_FLASH_PEER_SM120_AR active: dev0=%d dev1=%d transport=%s\n",
+                         primary_dev, peer_dev, p_->sm120_ar.using_peer() ? "peer" : "pinned");
+        }
+    }
+
     p_->stop_flag.store(false, std::memory_order_relaxed);
     p_->worker = std::thread([impl = p_.get()] { impl->worker_loop(); });
 
@@ -2886,8 +2999,15 @@ void PeerExpertTier::attn_wo_decode_fused(int block, const float* kqv_d0, const 
     // 3. GPU 0 9/16 slice of attn_output (runs 100% in parallel with GPU 1's 7/16 slice!)
     own::mmvq(ab.wo_type, ab.d0_wo0, q8_wo0_d0, attn_out_d0, ab.half0, p_->n_embd, 1, stream0);
     // 4. Fused spin-wait wo1 (0us wait!) + (wo0 + wo1) + 1-sync RMS norm (* pan) + 4-stream hc_post!
-    peer_wo_receive_post_rms_k<<<1, 512, 0, st0>>>(
-        ab.d0_wo_mb, attn_out_d0, ab.d0_wo_out, pan_d0, residual_d0, post_d0, next_d0, p_->n_embd, rms_eps);
+    if (p_->sm120_ar_active) {
+        (void) p_->sm120_ar.launch(0, attn_out_d0, nullptr, pan_d0, attn_out_d0, nullptr,
+                                   1, p_->n_embd, rms_eps, stream0, false);
+        peer_wo_post_rms_only_k<<<1, 512, 0, st0>>>(
+            attn_out_d0, pan_d0, residual_d0, post_d0, next_d0, p_->n_embd, rms_eps);
+    } else {
+        peer_wo_receive_post_rms_k<<<1, 512, 0, st0>>>(
+            ab.d0_wo_mb, attn_out_d0, ab.d0_wo_out, pan_d0, residual_d0, post_d0, next_d0, p_->n_embd, rms_eps);
+    }
 }
 
 bool PeerExpertTier::attn_gate_prefill_begin(int block, const float* reduced_d0, const void* /*cur_q8_d0*/,
@@ -3142,7 +3262,8 @@ bool PeerExpertTier::can_overlap_moe_attn() const noexcept {
 
 bool PeerExpertTier::begin_prefill_borrow(int super_tok) {
     if (!p_ || !active() || p_->layers.size() < 4 || super_tok <= 0) return false;
-    p_->wait_restore_impl();
+    if (p_->restore_in_flight && !p_->wait_restore_impl()) return false;
+    if (p_->restore_failed) return false;
     p_->sync_decode_if_dirty();
     const int cap = std::max(super_tok, 1024);
     const std::size_t full_mmq_b = latent_moe_mmq_scratch_bytes(
@@ -3183,7 +3304,12 @@ bool PeerExpertTier::has_borrowed_scratch() const noexcept {
 }
 
 bool PeerExpertTier::has_borrowed_dirty() const noexcept {
-    return p_ != nullptr && (p_->borrowed_dirty[0] || p_->borrowed_dirty[1] || p_->borrowed_dirty[2] || p_->restore_in_flight);
+    return p_ != nullptr && (p_->borrowed_dirty[0] || p_->borrowed_dirty[1] || p_->borrowed_dirty[2] ||
+                             p_->restore_in_flight || p_->restore_failed);
+}
+
+bool PeerExpertTier::borrowed_restore_failed() const noexcept {
+    return p_ != nullptr && p_->restore_failed;
 }
 
 bool PeerExpertTier::is_stream_slot_dirty(int slot_idx) const noexcept {
@@ -3285,8 +3411,10 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
     if (p_->restore_in_flight) return true;
     p_->wait_moe_submit_all();
     p_->join_stream_thread();
-    if (!p_->stream_ok.load(std::memory_order_acquire)) return false;
-    if (p_->layers.size() < 4 || !p_->ensure_stream_hw()) return false;
+    if (p_->layers.size() < 4 || !p_->ensure_stream_hw()) {
+        p_->restore_failed = true;
+        return false;
+    }
 
     // Detach borrowed MMQ scratch pointer BEFORE overwriting layers[N-1] back to its decode weights!
     if (p_->d_pf_mmq_borrowed) {
@@ -3316,6 +3444,11 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
         });
     }
     if (items.empty()) {
+        if (p_->borrowed_dirty[0] || p_->borrowed_dirty[1] || p_->borrowed_dirty[2]) {
+            p_->restore_failed = true;
+            return false;
+        }
+        p_->restore_failed = false;
         if (p_->borrowed_prefill_held) {
             p_->borrowed_prefill_held = false;
             p_->leave_prefill();
@@ -3324,6 +3457,7 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
     }
     const bool wait_pf = p_->pf_ever_ran;
     const int last_evi = p_->pf_last_done_slot;
+    p_->restore_ok.store(true, std::memory_order_release);
     p_->restore_in_flight = true;
     p_->stream_thread_slot = 2;
     Impl* self = p_.get();
@@ -3331,7 +3465,7 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
         cudaSetDevice(self->peer_dev);
         if (wait_pf && self->prefill_done[last_evi] &&
             cudaStreamWaitEvent(self->stream_copy_stream, self->prefill_done[last_evi], 0) != cudaSuccess) {
-            self->stream_ok.store(false, std::memory_order_release);
+            self->restore_ok.store(false, std::memory_order_release);
             return;
         }
         int bi = 0;
@@ -3348,7 +3482,7 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
         for (int i = 0; i < 2; ++i) {
             if (in_fl[i] && cudaEventSynchronize(self->stream_pin_ev[i]) != cudaSuccess) ok = false;
         }
-        if (!ok) self->stream_ok.store(false, std::memory_order_release);
+        if (!ok) self->restore_ok.store(false, std::memory_order_release);
     });
     return true;
 }
@@ -3356,6 +3490,136 @@ bool PeerExpertTier::restore_borrowed_layers_async(const BorrowedHostSource& src
 bool PeerExpertTier::wait_restore_borrowed_layers() {
     if (!p_) return true;
     return p_->wait_restore_impl();
+}
+
+bool run_peer_borrow_restore_self_test(std::string& err) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
+        err = "no CUDA device available";
+        return false;
+    }
+    PeerExpertTier tier;
+    auto& impl = *tier.p_;
+    impl.peer_dev = 0;
+    impl.primary_dev = 0;
+    impl.n_blocks = 4;
+    impl.n_expert = 1;
+    impl.top_k = 1;
+    impl.expert_dim = 16;
+    impl.expert_ff = 16;
+    impl.block_to_slot.assign(4, -1);
+
+    constexpr std::size_t kPartBytes = 4096;
+    constexpr std::size_t kSlotBytes = 3 * kPartBytes;
+    const std::size_t total_bytes = 4 * kSlotBytes;
+    if (cudaMalloc(&impl.d_weight_arena, total_bytes) != cudaSuccess) {
+        err = "cudaMalloc for synthetic weight arena failed";
+        return false;
+    }
+    std::vector<uint8_t> good_buf(total_bytes, 0xA5);
+    std::vector<uint8_t> scratch_buf(kSlotBytes, 0x5A);
+    if (cudaMemcpy(impl.d_weight_arena, good_buf.data(), total_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "cudaMemcpy initial weights failed";
+        return false;
+    }
+    impl.layers.resize(4);
+    for (int i = 0; i < 4; ++i) {
+        auto& ls = impl.layers[static_cast<std::size_t>(i)];
+        auto* base = static_cast<char*>(impl.d_weight_arena) + static_cast<std::size_t>(i) * kSlotBytes;
+        ls.block = i;
+        ls.gate_per = ls.up_per = ls.down_per = kPartBytes;
+        ls.gate_off = static_cast<uint64_t>(i) * kSlotBytes;
+        ls.up_off = ls.gate_off + kPartBytes;
+        ls.down_off = ls.up_off + kPartBytes;
+        ls.slot_bytes = kSlotBytes;
+        ls.d_gate = base;
+        ls.d_up = base + kPartBytes;
+        ls.d_down = base + 2 * kPartBytes;
+        impl.block_to_slot[static_cast<std::size_t>(i)] = i;
+    }
+    if (!impl.ensure_stream_hw()) {
+        err = "ensure_stream_hw failed";
+        return false;
+    }
+
+    // Overwrite tail slots [1..3] with scratch data and mark them dirty with prefill held.
+    for (int i = 1; i <= 3; ++i) {
+        if (cudaMemcpy(impl.layers[static_cast<std::size_t>(i)].d_gate, scratch_buf.data(), kSlotBytes,
+                       cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "cudaMemcpy scratch overwrite failed";
+            return false;
+        }
+    }
+    impl.borrowed_dirty[0] = impl.borrowed_dirty[1] = impl.borrowed_dirty[2] = true;
+    impl.borrowed_prefill_held = true;
+    impl.enter_prefill();
+
+    // Phase 1: forced restore failure must preserve dirty/failed flags and pause decode worker.
+    PeerExpertTier::BorrowedHostSource fail_src{};
+    fail_src.pread_at = [](uint64_t, void*, std::size_t) { return false; };
+    if (!tier.restore_borrowed_layers_async(fail_src)) {
+        err = "forced-failure restore_borrowed_layers_async failed to launch";
+        return false;
+    }
+    if (tier.wait_restore_borrowed_layers()) {
+        err = "forced-failure wait_restore_borrowed_layers unexpectedly succeeded";
+        return false;
+    }
+    if (!tier.has_borrowed_dirty()) {
+        err = "has_borrowed_dirty cleared after failed restore";
+        return false;
+    }
+    if (!tier.borrowed_restore_failed()) {
+        err = "borrowed_restore_failed not set after failed restore";
+        return false;
+    }
+    if (tier.wait_restore_borrowed_layers()) {
+        err = "subsequent wait_restore_borrowed_layers unexpectedly succeeded after failed restore";
+        return false;
+    }
+    if (impl.prefill_busy_cnt.load(std::memory_order_acquire) <= 0) {
+        err = "prefill_busy_cnt released despite failed restore";
+        return false;
+    }
+    if (tier.begin_prefill_borrow(1024)) {
+        err = "begin_prefill_borrow succeeded despite failed restore";
+        return false;
+    }
+
+    // Phase 2: retry with valid host source must clear state and restore every byte bit-for-bit.
+    PeerExpertTier::BorrowedHostSource good_src{};
+    good_src.pread_at = [&good_buf](uint64_t off, void* dst, std::size_t bytes) {
+        if (off + bytes > good_buf.size()) return false;
+        std::memcpy(dst, good_buf.data() + off, bytes);
+        return true;
+    };
+    if (!tier.restore_borrowed_layers_async(good_src)) {
+        err = "recovery restore_borrowed_layers_async failed to launch";
+        return false;
+    }
+    if (!tier.wait_restore_borrowed_layers()) {
+        err = "recovery wait_restore_borrowed_layers failed";
+        return false;
+    }
+    if (tier.has_borrowed_dirty() || tier.borrowed_restore_failed()) {
+        err = "dirty/failed flags still set after successful restore";
+        return false;
+    }
+    if (impl.prefill_busy_cnt.load(std::memory_order_acquire) != 0) {
+        err = "prefill_busy_cnt not released after successful restore";
+        return false;
+    }
+    std::vector<uint8_t> readback(total_bytes, 0);
+    if (cudaMemcpy(readback.data(), impl.d_weight_arena, total_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "cudaMemcpy readback failed";
+        return false;
+    }
+    if (std::memcmp(readback.data(), good_buf.data(), total_bytes) != 0) {
+        err = "restored peer weights do not match original bytes";
+        return false;
+    }
+    tier.shutdown();
+    return true;
 }
 
 void PeerExpertTier::report_stats() const {

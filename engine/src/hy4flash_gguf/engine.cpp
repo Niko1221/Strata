@@ -24,6 +24,7 @@
 #include "strata/hy4flash_gguf/model_file.hpp"
 #include "strata/hy4flash_gguf/quant_advisor.hpp"
 #include "strata/hy4flash_gguf/remote_peer.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
@@ -562,8 +563,11 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
     return fin == DflyFinish::restart_worker ? 3 : 2;
 }
 
-/// Plan 3 X2/X3 standalone out-of-process peer expert worker (`--peer-worker ipc://... | tcp://...`).
-int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std::string& spec) {
+/// Plan 3 X2/X3 standalone out-of-process peer expert worker (`--peer-worker` / `--hy4-remote-peer-server`).
+/// Supports BOTH CUDA GPU execution (`--peer-worker-device <dev>`, default 0 when a CUDA device is present)
+/// so heterogeneous/older GPUs (e.g. Tesla P40 in a second process) run experts on GPU, AND CPU fallback (`--peer-worker-cpu`)!
+int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std::string& spec,
+                    int gpu_dev = 0) {
     try {
         ModelFile mf(model_gguf);
         const int n_blocks = (int)g.layers.size() - g.n_mtp_blocks;
@@ -572,6 +576,7 @@ int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std:
         struct LayerInfo {
             bool valid = false;
             cpu::NativeFmt fmt{};
+            int type[3] = {0, 0, 0};
             uint64_t base[3] = {};
             std::size_t stride[3] = {};
         };
@@ -587,6 +592,7 @@ int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std:
                                          ti[0]->shape[0], ti[0]->shape[1], g.swiglu_clamp, li.fmt, why, true))
                 continue;
             for (int r = 0; r < 3; ++r) {
+                li.type[r] = (int)ti[r]->type;
                 li.base[r] = mf.data_start() + ti[r]->offset;
                 li.stride[r] = (std::size_t)(tensor_payload_bytes(*ti[r]) / (uint64_t)n_expert);
             }
@@ -594,11 +600,171 @@ int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std:
         }
         const int hw = std::max(4, (int)std::thread::hardware_concurrency() / 2);
         CpuExperts cpu(hw);
+
+        // X2 CUDA GPU worker context: caches as many (block, expert) blobs in VRAM as fit in 80% free VRAM,
+        // with a 1-expert dynamic staging slot for uncached overflow experts so ALL experts run on GPU!
+        struct GpuWorkerCtx {
+            bool active = false;
+            int dev = -1;
+            cudaStream_t st = nullptr;
+            void* d_in = nullptr;
+            void* d_x_q8 = nullptr;
+            float* d_gate = nullptr;
+            float* d_up = nullptr;
+            void* d_ff_q8 = nullptr;
+            float* d_out = nullptr;
+            uint8_t* d_stage = nullptr;
+            std::size_t stage_cap = 0;
+            uint8_t* d_arena = nullptr;
+            std::size_t arena_bytes = 0;
+            std::vector<uint8_t*> vram_ptr;  // [n_blocks * n_expert] -> device blob [gate|up|down] or nullptr
+            std::size_t cached_count = 0;
+            std::size_t total_experts = 0;
+
+            bool init(int device, const ModelFile& mf, const std::vector<LayerInfo>& layers,
+                      int n_blocks, int n_expert, int dim, int ff) {
+                if (device < 0) return false;
+                int ndev = 0;
+                if (cudaGetDeviceCount(&ndev) != cudaSuccess || device >= ndev) return false;
+                if (cudaSetDevice(device) != cudaSuccess) return false;
+                if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
+                std::size_t max_exp_b = 0;
+                for (int il = 0; il < n_blocks; ++il) {
+                    if (!layers[(std::size_t)il].valid) continue;
+                    const auto& li = layers[(std::size_t)il];
+                    const std::size_t eb = ((li.stride[0] + 15) & ~std::size_t(15)) +
+                                           ((li.stride[1] + 15) & ~std::size_t(15)) +
+                                           ((li.stride[2] + 15) & ~std::size_t(15));
+                    max_exp_b = std::max(max_exp_b, eb);
+                    total_experts += (std::size_t)n_expert;
+                }
+                if (max_exp_b == 0) return false;
+                stage_cap = max_exp_b;
+                const std::size_t x_q8_b = own::act_size(dim, 1);
+                const std::size_t ff_q8_b = own::act_size(ff, 1);
+                if (cudaMalloc(&d_in, (std::size_t)dim * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&d_x_q8, x_q8_b) != cudaSuccess ||
+                    cudaMalloc(&d_gate, (std::size_t)ff * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&d_up, (std::size_t)ff * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&d_ff_q8, ff_q8_b) != cudaSuccess ||
+                    cudaMalloc(&d_out, (std::size_t)dim * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc(&d_stage, stage_cap) != cudaSuccess) {
+                    cleanup();
+                    return false;
+                }
+                std::size_t vfree = 0, vtot = 0;
+                if (cudaMemGetInfo(&vfree, &vtot) == cudaSuccess && vfree > (512u << 20)) {
+                    std::size_t budget = static_cast<std::size_t>(double(vfree - (384u << 20)) * 0.85);
+                    if (const char* cap = std::getenv("STRATA_HY4_FLASH_PEER_WORKER_VRAM_GIB")) {
+                        const double gib = std::atof(cap);
+                        if (gib >= 0.0) budget = std::min(budget, static_cast<std::size_t>(gib * double(1ull << 30)));
+                    }
+                    if (budget >= max_exp_b && cudaMalloc(&d_arena, budget) == cudaSuccess) {
+                        arena_bytes = budget;
+                        vram_ptr.assign((std::size_t)n_blocks * (std::size_t)n_expert, nullptr);
+                        std::size_t off = 0;
+                        std::vector<uint8_t> tmp(max_exp_b);
+                        for (int il = 0; il < n_blocks; ++il) {
+                            if (!layers[(std::size_t)il].valid) continue;
+                            const auto& li = layers[(std::size_t)il];
+                            const std::size_t s0 = (li.stride[0] + 15) & ~std::size_t(15);
+                            const std::size_t s1 = (li.stride[1] + 15) & ~std::size_t(15);
+                            const std::size_t s2 = (li.stride[2] + 15) & ~std::size_t(15);
+                            const std::size_t eb = s0 + s1 + s2;
+                            for (int e = 0; e < n_expert && off + eb <= arena_bytes; ++e) {
+                                const void* p0 = mf.at(li.base[0] + (uint64_t)e * li.stride[0], li.stride[0]);
+                                const void* p1 = mf.at(li.base[1] + (uint64_t)e * li.stride[1], li.stride[1]);
+                                const void* p2 = mf.at(li.base[2] + (uint64_t)e * li.stride[2], li.stride[2]);
+                                if (!p0 || !p1 || !p2) break;
+                                std::memcpy(tmp.data(), p0, li.stride[0]);
+                                std::memcpy(tmp.data() + s0, p1, li.stride[1]);
+                                std::memcpy(tmp.data() + s0 + s1, p2, li.stride[2]);
+                                if (cudaMemcpyAsync(d_arena + off, tmp.data(), eb, cudaMemcpyHostToDevice, st) != cudaSuccess)
+                                    break;
+                                vram_ptr[(std::size_t)il * (std::size_t)n_expert + (std::size_t)e] = d_arena + off;
+                                off += eb;
+                                ++cached_count;
+                            }
+                        }
+                        (void) cudaStreamSynchronize(st);
+                    }
+                }
+                dev = device;
+                active = true;
+                return true;
+            }
+            bool compute(int block, const LayerInfo& li, const ModelFile& mf, int n_expert,
+                         const int32_t* ids, int count, int dim, float clamp,
+                         const float* input, float* outputs) {
+                if (!active) return false;
+                if (cudaSetDevice(dev) != cudaSuccess) return false;
+                if (cudaMemcpyAsync(d_in, input, (std::size_t)dim * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess)
+                    return false;
+                own::quantize_act(static_cast<const float*>(d_in), d_x_q8, dim, 1, st);
+                const int ff = (int)li.fmt.n_ff;
+                const std::size_t s0 = (li.stride[0] + 15) & ~std::size_t(15);
+                const std::size_t s1 = (li.stride[1] + 15) & ~std::size_t(15);
+                for (int i = 0; i < count; ++i) {
+                    const int id = ids[i];
+                    if (id < 0 || id >= n_expert) return false;
+                    const std::size_t key = (std::size_t)block * (std::size_t)n_expert + (std::size_t)id;
+                    const uint8_t* blob = (!vram_ptr.empty() && key < vram_ptr.size()) ? vram_ptr[key] : nullptr;
+                    if (!blob) {
+                        const void* p0 = mf.at(li.base[0] + (uint64_t)id * li.stride[0], li.stride[0]);
+                        const void* p1 = mf.at(li.base[1] + (uint64_t)id * li.stride[1], li.stride[1]);
+                        const void* p2 = mf.at(li.base[2] + (uint64_t)id * li.stride[2], li.stride[2]);
+                        if (!p0 || !p1 || !p2) return false;
+                        if (cudaMemcpyAsync(d_stage, p0, li.stride[0], cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                            cudaMemcpyAsync(d_stage + s0, p1, li.stride[1], cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                            cudaMemcpyAsync(d_stage + s0 + s1, p2, li.stride[2], cudaMemcpyHostToDevice, st) != cudaSuccess)
+                            return false;
+                        blob = d_stage;
+                    }
+                    own::mmvq(li.type[0], blob, d_x_q8, d_gate, dim, ff, 1, st);
+                    own::mmvq(li.type[1], blob + s0, d_x_q8, d_up, dim, ff, 1, st);
+                    if (clamp > 0.0f)
+                        own::swiglu_clamp_quantize_act(d_gate, d_up, d_ff_q8, ff, 1, clamp, st);
+                    else
+                        own::swiglu_quantize_act(d_gate, d_up, d_ff_q8, ff, 1, st);
+                    own::mmvq(li.type[2], blob + s0 + s1, d_ff_q8, d_out, ff, dim, 1, st);
+                    if (cudaMemcpyAsync(outputs + (std::size_t)i * dim, d_out,
+                                        (std::size_t)dim * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess)
+                        return false;
+                }
+                return cudaStreamSynchronize(st) == cudaSuccess;
+            }
+            void cleanup() {
+                if (dev >= 0) (void) cudaSetDevice(dev);
+                if (st) { cudaStreamSynchronize(st); cudaStreamDestroy(st); st = nullptr; }
+                if (d_in)    { cudaFree(d_in); d_in = nullptr; }
+                if (d_x_q8)  { cudaFree(d_x_q8); d_x_q8 = nullptr; }
+                if (d_gate)  { cudaFree(d_gate); d_gate = nullptr; }
+                if (d_up)    { cudaFree(d_up); d_up = nullptr; }
+                if (d_ff_q8) { cudaFree(d_ff_q8); d_ff_q8 = nullptr; }
+                if (d_out)   { cudaFree(d_out); d_out = nullptr; }
+                if (d_stage) { cudaFree(d_stage); d_stage = nullptr; }
+                if (d_arena) { cudaFree(d_arena); d_arena = nullptr; }
+                vram_ptr.clear();
+                active = false;
+            }
+            ~GpuWorkerCtx() { cleanup(); }
+        } gpu;
+
+        if (gpu_dev >= 0) {
+            (void) gpu.init(gpu_dev, mf, layers, n_blocks, n_expert, g.expert_dim, g.expert_ff);
+        }
+
         RemotePeerServer srv;
         std::atomic<bool> stop{false};
         std::string serr;
-        std::fprintf(stderr, "HY4_FLASH_PEER_WORKER listening on %s (threads=%d, blocks=%d)\n",
-                     spec.c_str(), hw, n_blocks);
+        if (gpu.active) {
+            std::fprintf(stderr, "HY4_FLASH_PEER_WORKER mode=cuda dev=%d listening=%s cached_experts=%zu/%zu vram_mib=%.1f blocks=%d\n",
+                         gpu.dev, spec.c_str(), gpu.cached_count, gpu.total_experts,
+                         gpu.arena_bytes / 1048576.0, n_blocks);
+        } else {
+            std::fprintf(stderr, "HY4_FLASH_PEER_WORKER mode=cpu listening=%s threads=%d blocks=%d\n",
+                         spec.c_str(), hw, n_blocks);
+        }
         const bool ok = srv.listen_and_serve(
             spec,
             [&](int block, const int32_t* ids, int count, int dim, const float* input, float* outputs) -> bool {
@@ -606,6 +772,8 @@ int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std:
                     return false;
                 const auto& li = layers[(std::size_t)block];
                 if (dim != (int)li.fmt.n_embd) return false;
+                if (gpu.active && gpu.compute(block, li, mf, n_expert, ids, count, dim, g.swiglu_clamp, input, outputs))
+                    return true;
                 const uint8_t* gates[16] = {};
                 const uint8_t* ups[16] = {};
                 const uint8_t* downs[16] = {};
@@ -809,6 +977,9 @@ int run_impl(int argc, char** argv) {
     if (const char* rp = flag_value(argc, argv, "--remote-peer")) {
         fo.remote_peer_spec = rp;
     }
+    if (const char* sm = flag_value(argc, argv, "--ssd-mirror")) {
+        fo.ssd_mirror_spec = sm;
+    }
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {
         std::fprintf(stderr, "hy4_flash: remove --expert-host / STRATA_HY4_FLASH_EXPERT_HOST_GIB; "
@@ -884,8 +1055,14 @@ int run_impl(int argc, char** argv) {
         }
         log_startup_quant_advisory(ram_gib, vt_gib, vf_gib, 0.0);
     }
-    if (const char* pw = flag_value(argc, argv, "--peer-worker")) {
-        return run_peer_worker(path, g, pw);
+    const char* pw = flag_value(argc, argv, "--peer-worker");
+    if (!pw) pw = flag_value(argc, argv, "--hy4-remote-peer-server");
+    if (pw) {
+        int worker_dev = has_flag(argc, argv, "--peer-worker-cpu") ? -1 : 0;
+        if (const char* wd = flag_value(argc, argv, "--peer-worker-device")) {
+            worker_dev = std::atoi(wd);
+        }
+        return run_peer_worker(path, g, pw, worker_dev);
     }
 
     // --pack DIR is optional: when omitted, the engine runs directly from the GGUF shards
@@ -999,11 +1176,21 @@ int run_impl(int argc, char** argv) {
     int kv_fmt = kv_cache_format_default();
     if (const char* kv_arg = flag_value(argc, argv, "--kv")) {
         if (!kv_cache_parse_format(kv_arg, kv_fmt)) {
-            std::fprintf(stderr, "\nhy4_flash: --kv %s is not q8_0, q5_0, q4_0, nvfp4, f16 or f32\n", kv_arg);
+            std::fprintf(stderr, "\nhy4_flash: --kv %s is not q8_0, q5_0, q4_0, nvfp4, fp8, f16 or f32\n", kv_arg);
             return 2;
         }
     }
     const bool elastic_kv = has_flag(argc, argv, "--elastic") || kv_cache_elastic_default();
+    int kv_resident_cells = 0;
+    if (const char* kr = flag_value(argc, argv, "--kv-resident")) {
+        kv_resident_cells = std::atoi(kr);
+        if (kv_resident_cells < 0) {
+            std::fprintf(stderr, "\nhy4_flash: --kv-resident requires a nonnegative cell count\n");
+            return 2;
+        }
+    } else if (const char* kre = std::getenv("STRATA_HY4_FLASH_KV_RESIDENT")) {
+        kv_resident_cells = std::max(0, std::atoi(kre));
+    }
     // Auto-select Q8_0 KV cache (saves 41.7% KV VRAM while keeping 100% lossless DFly2.1 support)
     // when the user did not pin --kv / STRATA_HY4_FLASH_KV and F16 KV would crowd out the dense trunk or
     // exceed one third of total VRAM (e.g. 128K on 11-12 GB GPUs, 1M context on 32 GB GPUs).
@@ -1028,14 +1215,37 @@ int run_impl(int argc, char** argv) {
             }
         }
     }
+    // Auto-engage --kv-resident on tight VRAM at 128K-1M context (alongside --elastic VMM) when even
+    // quantized full-VRAM KV would crowd out the dense trunk!
+    if (kv_resident_cells == 0 && reserve >= 131072 &&
+        flag_value(argc, argv, "--kv-resident") == nullptr &&
+        std::getenv("STRATA_HY4_FLASH_KV_RESIDENT") == nullptr) {
+        std::size_t vfree = 0, vtotal = 0;
+        if (own::mem_info(&vfree, &vtotal) == cudaSuccess && vtotal > 0) {
+            cudaDeviceProp prop{};
+            const bool integrated = (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.integrated != 0);
+            const KvResidentDecision rp = kv_resident_plan(
+                double(vtotal) / (1024.0 * 1024.0 * 1024.0),
+                double(vfree) / (1024.0 * 1024.0 * 1024.0),
+                reserve, n_blocks - n_swa_blocks, g.kv_lora_rank, g.rope_dim, kv_fmt,
+                integrated, kv_resident_cells, elastic_kv);
+            if (rp.enabled && rp.resident_cells > 0) {
+                kv_resident_cells = rp.resident_cells;
+                std::fprintf(stderr,
+                             "HY4_FLASH_KV_RESIDENT_AUTO engaged resident_cells=%d/%d (vram=%.1f MiB, pinned_host=%.1f MiB, reason=%s)\n",
+                             rp.resident_cells, reserve,
+                             rp.vram_res_bytes / 1048576.0, rp.full_host_bytes / 1048576.0, rp.reason);
+            }
+        }
+    }
     KvCache cache;
     if (!kv_cache_init_swa(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_fmt,
-                           sliding_mask, g.sliding_window, err, elastic_kv)) {
+                           sliding_mask, g.sliding_window, err, elastic_kv, kv_resident_cells)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }
     const int cfmt = kv_format(cache);
-    std::printf("  kv cache       %d positions x %d blocks (%d SWA ring + %d sparse) x %d latent = %.1f MiB (%s%s)%s\n",
+    std::printf("  kv cache       %d positions x %d blocks (%d SWA ring + %d sparse) x %d latent = %.1f MiB (%s%s)%s%s\n",
                 reserve, n_blocks, cache.has_rings() ? n_swa_blocks : 0,
                 cache.has_rings() ? (n_blocks - n_swa_blocks) : n_blocks, g.kv_lora_rank + g.rope_dim,
                 (double) kv_cache_bytes_swa(n_blocks, cache.has_rings() ? n_swa_blocks : 0, g.sliding_window,
@@ -1043,12 +1253,13 @@ int run_impl(int argc, char** argv) {
                     (1024.0 * 1024.0),
                 kv_format_name(cfmt),
                 (cfmt == kKvQ8 || cfmt == kKvQ5 || cfmt == kKvQ4 || cfmt == kKvNvfp4) ? " latent, F16 rope" : "",
-                cache.elastic ? " [elastic VMM]" : "");
+                cache.elastic ? " [elastic VMM]" : "",
+                cache.resident_streaming ? (" [resident " + std::to_string(cache.resident_cells) + " cells + pinned host]").c_str() : "");
 
 
-    // Optionally log selected expert IDs per step and block.
-    struct RouteDump { std::FILE* f; int step; };
-    static RouteDump rd{nullptr, 0};
+    // Optionally log selected expert IDs (top-16, Plan 3 Y1 top-32 with scores, and Y1 early next-layer forecast).
+    struct RouteDump { std::FILE* f; std::FILE* f32; std::FILE* fearly; int step; };
+    static RouteDump rd{nullptr, nullptr, nullptr, 0};
     if (const char* p = std::getenv("HY4_FLASH_ROUTING_DUMP")) {
         rd.f = std::fopen(p, "w");
         if (rd.f == nullptr) { std::fprintf(stderr, "\nhy4_flash: cannot write %s\n", p); return 2; }
@@ -1059,6 +1270,31 @@ int run_impl(int argc, char** argv) {
             std::fprintf(rd.f, "%d %d", rd.step, block);
             for (int i = 0; i < k; ++i) std::fprintf(rd.f, " %d", host[i]);
             std::fputc('\n', rd.f);
+        };
+    }
+    if (const char* p = std::getenv("HY4_FLASH_ROUTING_TOP32")) {
+        rd.f32 = std::fopen(p, "w");
+        if (rd.f32 == nullptr) { std::fprintf(stderr, "\nhy4_flash: cannot write %s\n", p); return 2; }
+        fo.on_routing_top32 = [](int block, const int32_t* ids32, const float* scores32, void*) {
+            int32_t h_ids[32];
+            float h_sc[32];
+            if (cudaMemcpy(h_ids, ids32, 32 * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(h_sc, scores32, 32 * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                return;
+            std::fprintf(rd.f32, "%d %d", rd.step, block);
+            for (int i = 0; i < 32; ++i) std::fprintf(rd.f32, " %d:%.6f", h_ids[i], (double)h_sc[i]);
+            std::fputc('\n', rd.f32);
+        };
+    }
+    if (const char* p = std::getenv("HY4_FLASH_EARLY_ROUTING_DUMP")) {
+        rd.fearly = std::fopen(p, "w");
+        if (rd.fearly == nullptr) { std::fprintf(stderr, "\nhy4_flash: cannot write %s\n", p); return 2; }
+        fo.on_early_routing = [](int block, int next_block, const int32_t* ids16, void*) {
+            int32_t h_ids[16];
+            if (cudaMemcpy(h_ids, ids16, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+            std::fprintf(rd.fearly, "%d %d %d", rd.step, block, next_block);
+            for (int i = 0; i < 16; ++i) std::fprintf(rd.fearly, " %d", h_ids[i]);
+            std::fputc('\n', rd.fearly);
         };
     }
     if (const char* v = std::getenv("STRATA_POISON_SCRATCH")) fo.poison_scratch = std::atoi(v) != 0;
@@ -2154,7 +2390,7 @@ int run_impl(int argc, char** argv) {
             if (draft_has_dfly && !draft_max_explicit) {
                 try {
                     const GgufFile df(draft_model);
-                    if (const MetaValue* sv = df.get("dfly.schema_version"); sv && sv->u >= 2) {
+                    if (const MetaValue* sv = df.get("hy_v4_next_dfly.schema_version"); sv && sv->u >= 2) {
                         draft_max = DflyDrafter::kMaxK;
                     }
                 } catch (...) {}

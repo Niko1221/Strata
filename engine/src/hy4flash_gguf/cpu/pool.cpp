@@ -684,6 +684,31 @@ void restore_thread_affinity(const ThreadAffinity& previous) {
 #endif
 }
 
+bool should_pin_service_threads() {
+    if (const char* env = std::getenv("STRATA_HY4_FLASH_PIN_THREADS")) {
+        return std::atoi(env) != 0;
+    }
+    // Plan 3 R1: never pin service threads when running under a Linux cgroup CPU quota!
+    const double quota = container_cpu_quota();
+    if (quota > 0.0) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "HY4_FLASH_PIN_THREADS auto-disabled: container CPU quota=%.2f detected\n", quota);
+        }
+        return false;
+    }
+    return true;
+}
+
+int service_thread_core(int slot) {
+    if (slot < 0 || !should_pin_service_threads()) return -1;
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    if (hw < 4) return -1;
+    const int offset = slot + 1;
+    if (offset >= hw) return -1;
+    return hw - offset;
+}
+
 namespace {
 std::atomic<const ExpertPool*> g_diag_pool{nullptr};
 void diag_active_pool(std::FILE* f) {

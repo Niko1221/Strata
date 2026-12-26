@@ -1,5 +1,6 @@
 // Standalone unit test for Hy4.1-flash support in Strata (own_rows + Engram FP8/IQ4_NL + 15-format pgemm/dense_gemm).
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "strata/hy4flash_gguf/expert_heat.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
 #include "strata/hy4flash_gguf/session_disk.hpp"
 #include "strata/hy4flash_gguf/quant_advisor.hpp"
@@ -7,9 +8,13 @@
 #include "strata/hy4flash_gguf/ssd_store.hpp"
 #if defined(STRATA_HY41_TEST_PGEMM)
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
+#include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/sm120_backend.hpp"
 #include "pgemm/dense_gemm.hpp"
 #include "pgemm/prompt_gemm.hpp"
 #include "own/act_format.hpp"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #endif
 
@@ -54,42 +59,72 @@ int run_ssd_bench(const char* path, int total_mb) {
                 path, (int)f.direct_ok(), n_reads, chunk / 1024.0, total_gb);
     std::fflush(stdout);
 
-    // 1. DirectIoQueue (O_DIRECT / FILE_FLAG_NO_BUFFERING, QD=16 and QD=32)
-    for (int qd : {16, 32}) {
-        for (bool use_uring : {false, true}) {
-            DirectIoQueue q(qd, use_uring);
-            const std::size_t slab_stride = (std::size_t)ssd_align_up(chunk + 2 * kSsdPlaneSlack);
-            void* arena = ssd_alloc_aligned((std::size_t)qd * slab_stride);
-            if (!arena) continue;
-            std::atomic<int> left{0};
-            std::atomic<bool> bad{false};
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int base = 0; base < n_reads; base += qd) {
-                const int cnt = std::min(qd, n_reads - base);
-                left.store(cnt, std::memory_order_release);
-                std::vector<DirectIoQueue::Job> jobs((std::size_t)cnt);
-                for (int k = 0; k < cnt; ++k) {
-                    uint8_t* slot = static_cast<uint8_t*>(arena) + (std::size_t)k * slab_stride;
-                    jobs[(std::size_t)k].file = &f;
-                    jobs[(std::size_t)k].off = offs[(std::size_t)(base + k)];
-                    jobs[(std::size_t)k].len = chunk;
-                    jobs[(std::size_t)k].dst = slot;
-                    jobs[(std::size_t)k].keep = nullptr;
-                    jobs[(std::size_t)k].exact = false;
-                    jobs[(std::size_t)k].left = &left;
-                    jobs[(std::size_t)k].bad = &bad;
-                }
-                q.push(jobs.data(), cnt, false);
-                while (left.load(std::memory_order_acquire) > 0) q.wait_any(1000);
+    // 1. DirectIoQueue (O_DIRECT / FILE_FLAG_NO_BUFFERING) — Plan 3 S1 A/B:
+    //    Compare Direct-IO throughput WITH an active mmap over the same file (triggers OS cache-coherency flush!)
+    //    vs AFTER unmapping (pure Direct-IO NVMe bandwidth)!
+    auto run_direct_pass = [&](const char* tag, int qd, bool use_uring) {
+        DirectIoQueue q(qd, use_uring);
+        const std::size_t slab_stride = (std::size_t)ssd_align_up(chunk + 2 * kSsdPlaneSlack);
+        void* arena = ssd_alloc_aligned((std::size_t)qd * slab_stride);
+        if (!arena) return;
+        std::atomic<int> left{0};
+        std::atomic<bool> bad{false};
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int base = 0; base < n_reads; base += qd) {
+            const int cnt = std::min(qd, n_reads - base);
+            left.store(cnt, std::memory_order_release);
+            std::vector<DirectIoQueue::Job> jobs((std::size_t)cnt);
+            for (int k = 0; k < cnt; ++k) {
+                uint8_t* slot = static_cast<uint8_t*>(arena) + (std::size_t)k * slab_stride;
+                jobs[(std::size_t)k].file = &f;
+                jobs[(std::size_t)k].off = offs[(std::size_t)(base + k)];
+                jobs[(std::size_t)k].len = chunk;
+                jobs[(std::size_t)k].dst = slot;
+                jobs[(std::size_t)k].keep = nullptr;
+                jobs[(std::size_t)k].exact = false;
+                jobs[(std::size_t)k].left = &left;
+                jobs[(std::size_t)k].bad = &bad;
             }
-            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::printf("SSD_BENCH mode=%-22s qd=%2d time_s=%.3f throughput=%.2f GB/s bad=%d direct_mb=%.1f\n",
-                        q.backend_name(), qd, sec, total_gb / sec, (int)bad.load(),
-                        double(q.direct_bytes()) / 1048576.0);
-            std::fflush(stdout);
-            ssd_free_aligned(arena, (std::size_t)qd * slab_stride);
-            if (std::strcmp(q.backend_name(), "pread_direct_pool") == 0 && use_uring) break;
+            q.push(jobs.data(), cnt, false);
+            while (left.load(std::memory_order_acquire) > 0) q.wait_any(1000);
         }
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::printf("SSD_BENCH tag=%-18s mode=%-20s qd=%2d time_s=%.3f throughput=%.2f GB/s bad=%d direct_mb=%.1f\n",
+                    tag, q.backend_name(), qd, sec, total_gb / sec, (int)bad.load(),
+                    double(q.direct_bytes()) / 1048576.0);
+        std::fflush(stdout);
+        ssd_free_aligned(arena, (std::size_t)qd * slab_stride);
+    };
+#ifndef _WIN32
+    // S1 Proof A: open a concurrent mmap (and touch a few pages into page cache, mimicking GGUF mmap before S1 unmap!)
+    {
+        int mfd = ::open(path, O_RDONLY);
+        if (mfd >= 0) {
+            void* mp = ::mmap(nullptr, (size_t)fsz, PROT_READ, MAP_PRIVATE, mfd, 0);
+            if (mp != MAP_FAILED) {
+                // Touch first 64 chunks into page cache to trigger Linux O_DIRECT <-> page-cache coherency flush.
+                volatile uint8_t sink_b = 0;
+                for (int i = 0; i < std::min(n_reads, 64); ++i) {
+                    const uint8_t* p = static_cast<const uint8_t*>(mp) + offs[(std::size_t)i];
+                    for (std::size_t o = 0; o < chunk; o += 4096) sink_b ^= p[o];
+                }
+                (void)sink_b;
+                run_direct_pass("S1_WITH_MMAP", 32, true);
+                ::munmap(mp, (size_t)fsz);
+                // Evict touched pages and re-measure AFTER unmap (S1 fix!).
+                for (int i = 0; i < n_reads; ++i) {
+                    (void)::posix_fadvise(mfd, static_cast<off_t>(ssd_align_down(offs[(std::size_t)i])),
+                                          static_cast<off_t>(ssd_direct_span(offs[(std::size_t)i], chunk)),
+                                          POSIX_FADV_DONTNEED);
+                }
+            }
+            ::close(mfd);
+        }
+    }
+#endif
+    for (int qd : {16, 32}) {
+        run_direct_pass("S1_UNMAPPED", qd, false);
+        run_direct_pass("S1_UNMAPPED", qd, true);
     }
 
 #ifndef _WIN32
@@ -510,8 +545,500 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Plan 3 Y2: ExpertHeat fractional per-token decay + drafting (slow+3*fast vs slow+6*fast) + near-miss bonus.
+    {
+        using namespace strata::hy4_flash;
+        ExpertHeat h;
+        h.reset(64);
+        h.observe(0);
+        // After 3 tokens, legacy integer right-shift collapsed fast=1 >> 3 == 0; fractional decay keeps fast > 0!
+        h.advance_tokens(3);
+        const float s3 = h.score_f(0);
+        check(s3 > 2.5f && h.score(0) > 160, "Y2 fractional decay preserves fast heat at token 3");
+        // Verify drafting weight (slow + 3*fast) < plain weight (slow + 6*fast) when fast > 0.
+        h.set_drafting(false);
+        const float plain_s = h.score_f(0);
+        h.set_drafting(true);
+        const float draft_s = h.score_f(0);
+        check(plain_s > draft_s + 0.5f, "Y2 drafting uses slow+3*fast vs plain slow+6*fast");
+        h.set_drafting(false);
+        // Verify near-miss bonus (ranks 17..32) raises unseen expert above untouched expert but below routed expert.
+        h.observe_near_miss(1);
+        check(h.score_f(1) > h.score_f(2) && h.score_f(1) < h.score_f(0),
+              "Y2 near-miss bonus orders cold < near-miss < routed");
+    }
+
+    // Plan 3 S9: Multi-drive / mirror SSD shard path striping verification.
+    {
+        using namespace strata::hy4_flash;
+        namespace fs = std::filesystem;
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path p0 = fs::temp_directory_path() / ("strata_s9_pri_" + std::to_string(stamp) + ".bin");
+        const fs::path p1 = fs::temp_directory_path() / ("strata_s9_mir_" + std::to_string(stamp) + ".bin");
+        constexpr std::size_t kStride = 4096;
+        constexpr int kExp = 8;
+        std::vector<uint8_t> blob(3 * kExp * kStride);
+        for (std::size_t i = 0; i < blob.size(); ++i) blob[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+        {
+            std::ofstream f0(p0, std::ios::binary), f1(p1, std::ios::binary);
+            f0.write(reinterpret_cast<const char*>(blob.data()), (std::streamsize)blob.size());
+            f1.write(reinterpret_cast<const char*>(blob.data()), (std::streamsize)blob.size());
+        }
+        SsdExpertStore store;
+        SsdExpertStore::Config cfg{};
+        cfg.budget_bytes = 64u << 20;
+        cfg.io_threads = 2;
+        cfg.allow_direct = false;  // tempfs/small file safe
+        cfg.mirror_paths = {p1.string()};
+        SsdExpertStore::LayerSpec ls{};
+        ls.block = 0; ls.n_expert = kExp; ls.size_class = 0;
+        for (int r = 0; r < 3; ++r) {
+            ls.file_idx[r] = 0;
+            ls.file_off[r] = (uint64_t)r * kExp * kStride;
+            ls.stride[r] = kStride;
+        }
+        std::string serr;
+        const bool ok_init = store.init(cfg, {p0.string()}, {ls}, serr);
+        check(ok_init && store.has_mirror(), "S9 SsdExpertStore mirror init");
+        if (ok_init) {
+            int32_t ids[4] = {0, 1, 5, 6};
+            SsdExpertStore::LayerHandle lh;
+            store.begin_layer(0, ids, 4, lh);
+            int rem = 4;
+            bool exact = true;
+            while (rem > 0) {
+                int ridx[4];
+                const int got = store.wait_next_ready(lh, ridx, 4);
+                if (got <= 0) { exact = false; break; }
+                for (int g = 0; g < got; ++g) {
+                    const int i = ridx[g];
+                    for (int r = 0; r < 3; ++r) {
+                        const uint8_t* ptr = store.plane_ptr(lh, i, r);
+                        const std::size_t exp_off = (std::size_t)r * kExp * kStride + (std::size_t)ids[i] * kStride;
+                        if (!ptr || std::memcmp(ptr, blob.data() + exp_off, kStride) != 0) exact = false;
+                    }
+                }
+                rem -= got;
+            }
+            store.release_layer(lh);
+            store.shutdown();
+            check(exact, "S9 mirror striped reads 100% byte-exact");
+        }
+        std::error_code ec;
+        fs::remove(p0, ec);
+        fs::remove(p1, ec);
+    }
+
+#if defined(STRATA_HY41_TEST_PGEMM)
+    // `--kv-resident` + `--kv fp8` + planar Q8_0 bit-exact parity vs full-VRAM KV!
+    {
+        using namespace strata::hy4_flash;
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            constexpr int n_blk = 2, lora = 512, rot = 64, max_tok = 64, res_cells = 16;
+            const std::vector<uint8_t> no_swa(n_blk, 0);
+            for (int fmt : {kKvF16, kKvQ8, kKvFp8}) {
+                KvCache full_c, res_c;
+                std::string kerr;
+                check(kv_cache_init_swa(full_c, n_blk, lora, rot, max_tok, fmt, no_swa, 0, kerr, false, 0),
+                      "kv_resident: full VRAM init");
+                check(kv_cache_init_swa(res_c, n_blk, lora, rot, max_tok, fmt, no_swa, 0, kerr, false, res_cells),
+                      "kv_resident: resident+pinned init");
+                check(res_c.resident_streaming && res_c.resident_cells == res_cells,
+                      "kv_resident: streaming flag & cell count");
+                // Append 12 tokens (within resident window), then 20 more tokens (crossing resident_cells = 16!).
+                const int nt1 = 12, nt2 = 20;
+                std::vector<float> h_lat((std::size_t)(nt1 + nt2) * lora);
+                std::vector<float> h_pe((std::size_t)(nt1 + nt2) * rot);
+                for (std::size_t i = 0; i < h_lat.size(); ++i) h_lat[i] = std::sin(float(i) * 0.013f) * 1.5f;
+                for (std::size_t i = 0; i < h_pe.size(); ++i)  h_pe[i]  = std::cos(float(i) * 0.029f) * 0.9f;
+                float *d_lat = nullptr, *d_pe = nullptr;
+                cudaMalloc(&d_lat, h_lat.size() * sizeof(float));
+                cudaMalloc(&d_pe, h_pe.size() * sizeof(float));
+                cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_pe, h_pe.data(), h_pe.size() * sizeof(float), cudaMemcpyHostToDevice);
+                for (int b = 0; b < n_blk; ++b) {
+                    check(kv_cache_append(full_c, b, 0, d_lat, d_pe, nt1, kerr, nullptr), "kv_resident: full append 1");
+                    check(kv_cache_append(res_c,  b, 0, d_lat, d_pe, nt1, kerr, nullptr), "kv_resident: res append 1");
+                }
+                cudaDeviceSynchronize();
+                // Check active_ptrs uses VRAM for len <= res_cells and pinned host for len > res_cells.
+                const void *ak = nullptr, *ape = nullptr;
+                int astr = 0;
+                kv_cache_active_ptrs(res_c, 0, nt1, ak, ape, astr);
+                check(ak == res_c.res_kv_cmpr[0] && astr == res_cells, "kv_resident: VRAM window active <= resident_cells");
+                for (int b = 0; b < n_blk; ++b) {
+                    check(kv_cache_append(full_c, b, nt1, d_lat + nt1 * lora, d_pe + nt1 * rot, nt2, kerr, nullptr), "kv_resident: full append 2");
+                    check(kv_cache_append(res_c,  b, nt1, d_lat + nt1 * lora, d_pe + nt1 * rot, nt2, kerr, nullptr), "kv_resident: res append 2");
+                }
+                cudaDeviceSynchronize();
+                kv_cache_active_ptrs(res_c, 0, nt1 + nt2, ak, ape, astr);
+                check(ak == res_c.kv_cmpr[0] && astr == max_tok, "kv_resident: pinned host active > resident_cells");
+                // Bit-exact byte comparison of all 32 appended rows across both blocks!
+                const std::size_t lat_rb = kv_cache_lat_row_bytes(lora, fmt, rot);
+                const std::size_t pe_rb  = kv_cache_pe_row_bytes(rot, fmt);
+                std::vector<uint8_t> g_full((std::size_t)(nt1 + nt2) * lat_rb), g_res((std::size_t)(nt1 + nt2) * lat_rb);
+                std::vector<uint8_t> p_full((std::size_t)(nt1 + nt2) * pe_rb),  p_res((std::size_t)(nt1 + nt2) * pe_rb);
+                bool eq = true;
+                for (int b = 0; b < n_blk; ++b) {
+                    cudaMemcpy(g_full.data(), full_c.kv_cmpr[b], g_full.size(), cudaMemcpyDeviceToHost);
+                    std::memcpy(g_res.data(), res_c.host_kv_cmpr[b], g_res.size());
+                    cudaMemcpy(p_full.data(), full_c.k_pe[b], p_full.size(), cudaMemcpyDeviceToHost);
+                    std::memcpy(p_res.data(), res_c.host_k_pe[b], p_res.size());
+                    if (g_full != g_res || p_full != p_res) eq = false;
+                }
+                check(eq, fmt == kKvFp8 ? "kv_resident FP8 100% bit-exact vs full VRAM"
+                          : (fmt == kKvQ8 ? "kv_resident Q8_0 100% bit-exact vs full VRAM"
+                                          : "kv_resident F16 100% bit-exact vs full VRAM"));
+                cudaFree(d_lat); cudaFree(d_pe);
+            }
+        }
+    }
+
+    // Blackwell sm_120 Wave-2 live tests (Task 22 v2 tables, Task 18 FP8 MLA w/ sinks, Task 18c Q8 planar MLA w/ sinks,
+    // sm120_moe_gu contiguous [gate; up], Task 14b prefill GEMM, Task 20 AllReduce local & dual-GPU!).
+    {
+        using namespace strata::hy4_flash;
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0 && own::sm120_enabled()) {
+            own::sm120_prepare_device();
+            // 1. Task 22 v2 table adapter self-test
+            const int v2_hits = own::sm120_v2_table_self_test();
+            std::printf("SM120_V2_TABLE_HITS=%d\n", v2_hits);
+            check(v2_hits >= 5, "sm120 Task 22 v2 table adapter hits >= 5");
+
+            // 2. Task 18 (FP8 MLA) & Task 18c (Q8 planar MLA) with non-zero Hy4.1 sinks vs exact FP32 reference!
+            {
+                constexpr int n_head = 16, n_tok = 1, n_kv = 64, lora = 512, rot = 64, dim = 576;
+                const float scale = 1.0f / std::sqrt(256.0f);
+                std::vector<float> q_lat(n_head * lora), q_pe(n_head * rot), sinks(n_head);
+                std::vector<float> kv_f32(n_kv * dim);
+                for (int i = 0; i < (int)q_lat.size(); ++i) q_lat[i] = std::sin(float(i) * 0.017f) * 0.5f;
+                for (int i = 0; i < (int)q_pe.size(); ++i)  q_pe[i]  = std::cos(float(i) * 0.031f) * 0.5f;
+                for (int h = 0; h < n_head; ++h)            sinks[h] = 1.25f + 0.15f * float(h);
+                for (int i = 0; i < (int)kv_f32.size(); ++i) kv_f32[i] = std::sin(float(i) * 0.011f + 0.3f) * 0.7f;
+
+                // Exact FP32 reference over the same KV values with Hy4.1 sinks[h]
+                auto compute_ref = [&](const std::vector<float>& kv_dec, std::vector<float>& out_ref) {
+                    out_ref.assign(n_head * lora, 0.0f);
+                    for (int h = 0; h < n_head; ++h) {
+                        std::vector<float> sc(n_kv);
+                        float mx = sinks[h];
+                        for (int j = 0; j < n_kv; ++j) {
+                            float dot = 0.0f;
+                            for (int d = 0; d < lora; ++d) dot += q_lat[h * lora + d] * kv_dec[j * dim + d];
+                            for (int r = 0; r < rot; ++r)  dot += q_pe[h * rot + r] * kv_dec[j * dim + lora + r];
+                            sc[j] = dot * scale;
+                            mx = std::max(mx, sc[j]);
+                        }
+                        float den = std::exp(sinks[h] - mx);
+                        for (int j = 0; j < n_kv; ++j) den += std::exp(sc[j] - mx);
+                        for (int j = 0; j < n_kv; ++j) {
+                            const float w = std::exp(sc[j] - mx) / den;
+                            for (int d = 0; d < lora; ++d) out_ref[h * lora + d] += w * kv_dec[j * dim + d];
+                        }
+                    }
+                };
+                std::vector<float> ref_f32;
+                compute_ref(kv_f32, ref_f32);
+
+                float *d_ql = nullptr, *d_qp = nullptr, *d_sk = nullptr, *d_out = nullptr;
+                cudaMalloc(&d_ql, q_lat.size() * 4);
+                cudaMalloc(&d_qp, q_pe.size() * 4);
+                cudaMalloc(&d_sk, sinks.size() * 4);
+                cudaMalloc(&d_out, n_head * lora * 4);
+                cudaMemcpy(d_ql, q_lat.data(), q_lat.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_qp, q_pe.data(), q_pe.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_sk, sinks.data(), sinks.size() * 4, cudaMemcpyHostToDevice);
+
+                // Task 18 FP8 E4M3 via KvCache kKvFp8 append + sm120_mla_attention_fp8
+                KvCache fp8c;
+                std::string kerr;
+                const std::vector<uint8_t> no_swa(1, 0);
+                check(kv_cache_init_swa(fp8c, 1, lora, rot, n_kv, kKvFp8, no_swa, 0, kerr), "sm120 Task 18 fp8 cache init");
+                std::vector<float> kv_l(n_kv * lora), kv_p(n_kv * rot);
+                for (int j = 0; j < n_kv; ++j) {
+                    std::memcpy(kv_l.data() + j * lora, kv_f32.data() + j * dim, lora * 4);
+                    std::memcpy(kv_p.data() + j * rot, kv_f32.data() + j * dim + lora, rot * 4);
+                }
+                float *d_kvl = nullptr, *d_kvp = nullptr;
+                cudaMalloc(&d_kvl, kv_l.size() * 4);
+                cudaMalloc(&d_kvp, kv_p.size() * 4);
+                cudaMemcpy(d_kvl, kv_l.data(), kv_l.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_kvp, kv_p.data(), kv_p.size() * 4, cudaMemcpyHostToDevice);
+                check(kv_cache_append(fp8c, 0, 0, d_kvl, d_kvp, n_kv, kerr, nullptr), "sm120 Task 18 fp8 append");
+                cudaStream_t st = nullptr;
+                cudaStreamCreate(&st);
+                const bool ok_fp8 = own::sm120_mla_attention_fp8(
+                    d_ql, d_qp, static_cast<const uint8_t*>(fp8c.kv_cmpr[0]), static_cast<const float*>(fp8c.k_pe[0]),
+                    d_sk, n_head, n_tok, n_kv, 0, scale, nullptr, nullptr, 0, d_out, st);
+                cudaStreamSynchronize(st);
+                check(ok_fp8, "sm120 Task 18 sm120_mla_attention_fp8 launch");
+                std::vector<float> got_fp8(n_head * lora);
+                cudaMemcpy(got_fp8.data(), d_out, got_fp8.size() * 4, cudaMemcpyDeviceToHost);
+                float max_err_fp8 = 0.0f;
+                for (std::size_t i = 0; i < got_fp8.size(); ++i)
+                    max_err_fp8 = std::max(max_err_fp8, std::fabs(got_fp8[i] - ref_f32[i]));
+                std::printf("SM120_TASK18_FP8_MLA max_abs_err=%.5f\n", max_err_fp8);
+                check(max_err_fp8 < 0.025f, "sm120 Task 18 FP8 MLA w/ Hy4.1 sinks accuracy");
+
+                // Task 18c Planar Q8_0 MLA with sinks
+                std::vector<int8_t> q8_c(n_kv * dim);
+                std::vector<uint16_t> q8_s(n_kv * (dim / 32));
+                for (int j = 0; j < n_kv; ++j) {
+                    for (int b = 0; b < dim / 32; ++b) {
+                        float amax = 0.0f;
+                        for (int t = 0; t < 32; ++t) amax = std::max(amax, std::fabs(kv_f32[j * dim + b * 32 + t]));
+                        const __half hs = __float2half(amax > 0.f ? amax / 127.0f : 0.0f);
+                        const float sf = __half2float(hs);
+                        q8_s[j * (dim / 32) + b] = *reinterpret_cast<const uint16_t*>(&hs);
+                        for (int t = 0; t < 32; ++t) {
+                            int qv = sf > 0.f ? (int)std::lrint(kv_f32[j * dim + b * 32 + t] / sf) : 0;
+                            q8_c[j * dim + b * 32 + t] = static_cast<int8_t>(std::max(-127, std::min(127, qv)));
+                        }
+                    }
+                }
+                int8_t* d_q8c = nullptr;
+                void* d_q8s = nullptr;
+                cudaMalloc(&d_q8c, q8_c.size());
+                cudaMalloc(&d_q8s, q8_s.size() * 2);
+                cudaMemcpy(d_q8c, q8_c.data(), q8_c.size(), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_q8s, q8_s.data(), q8_s.size() * 2, cudaMemcpyHostToDevice);
+                if (own::sm120_kv_q8_enabled()) {
+                    const bool ok_q8 = own::sm120_mla_attention_q8_planar(
+                        d_ql, d_qp, d_q8c, d_q8s, d_sk, n_head, n_tok, n_kv, 0, scale,
+                        nullptr, nullptr, 0, d_out, st);
+                    cudaStreamSynchronize(st);
+                    check(ok_q8, "sm120 Task 18c planar Q8 MLA launch");
+                    std::vector<float> got_q8(n_head * lora);
+                    cudaMemcpy(got_q8.data(), d_out, got_q8.size() * 4, cudaMemcpyDeviceToHost);
+                    float max_err_q8 = 0.0f;
+                    for (std::size_t i = 0; i < got_q8.size(); ++i)
+                        max_err_q8 = std::max(max_err_q8, std::fabs(got_q8[i] - ref_f32[i]));
+                    std::printf("SM120_TASK18C_Q8_MLA max_abs_err=%.5f\n", max_err_q8);
+                    check(max_err_q8 < 0.005f, "sm120 Task 18c planar Q8 MLA w/ Hy4.1 sinks accuracy");
+                }
+                cudaFree(d_q8c); cudaFree(d_q8s);
+                cudaFree(d_kvl); cudaFree(d_kvp);
+                cudaFree(d_ql); cudaFree(d_qp); cudaFree(d_sk); cudaFree(d_out);
+                cudaStreamDestroy(st);
+            }
+
+            // 3. Task 20: Sm120AllReduce local (+ dual-GPU when >= 2 Blackwell GPUs are present!)
+            {
+                constexpr int M = 1, D = 3072;
+                const float eps = 1e-6f;
+                std::vector<float> p0(D), p1(D), res(D), gam(D), ref_h(D);
+                for (int i = 0; i < D; ++i) {
+                    p0[i]  = std::sin(float(i) * 0.019f);
+                    p1[i]  = std::cos(float(i) * 0.023f);
+                    res[i] = std::sin(float(i) * 0.007f) * 0.5f;
+                    gam[i] = 1.0f + 0.1f * std::cos(float(i) * 0.011f);
+                    ref_h[i] = (p0[i] + p1[i]) + res[i];
+                }
+                float *dp0 = nullptr, *dp1 = nullptr, *dres = nullptr, *dgam = nullptr, *dhid = nullptr;
+                cudaMalloc(&dp0, D * 4); cudaMalloc(&dp1, D * 4); cudaMalloc(&dres, D * 4);
+                cudaMalloc(&dgam, D * 4); cudaMalloc(&dhid, D * 4);
+                cudaMemcpy(dp0, p0.data(), D * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dp1, p1.data(), D * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dres, res.data(), D * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dgam, gam.data(), D * 4, cudaMemcpyHostToDevice);
+                cudaStream_t s0 = nullptr;
+                cudaStreamCreate(&s0);
+                own::Sm120AllReduce ar_loc;
+                check(ar_loc.launch_local(dp0, dp1, dres, dgam, dhid, nullptr, M, D, eps, s0, false),
+                      "sm120 Task 20 launch_local");
+                cudaStreamSynchronize(s0);
+                std::vector<float> got_h(D);
+                cudaMemcpy(got_h.data(), dhid, D * 4, cudaMemcpyDeviceToHost);
+                float max_d = 0.0f;
+                for (int i = 0; i < D; ++i) max_d = std::max(max_d, std::fabs(got_h[i] - ref_h[i]));
+                check(max_d < 1e-6f, "sm120 Task 20 launch_local exact hidden sum");
+
+                // Dual-Blackwell P2P/Pinned AllReduce test & micro-benchmark when ndev >= 2!
+                if (ndev >= 2) {
+                    own::Sm120AllReduce ar2;
+                    if (ar2.init(0, 1, 8, true)) {
+                        cudaSetDevice(1);
+                        float *d1_p1 = nullptr, *d1_res = nullptr, *d1_gam = nullptr, *d1_hid = nullptr;
+                        cudaStream_t s1 = nullptr;
+                        cudaMalloc(&d1_p1, D * 4); cudaMalloc(&d1_res, D * 4);
+                        cudaMalloc(&d1_gam, D * 4); cudaMalloc(&d1_hid, D * 4);
+                        cudaStreamCreate(&s1);
+                        cudaMemcpy(d1_p1, p1.data(), D * 4, cudaMemcpyHostToDevice);
+                        cudaMemcpy(d1_res, res.data(), D * 4, cudaMemcpyHostToDevice);
+                        cudaMemcpy(d1_gam, gam.data(), D * 4, cudaMemcpyHostToDevice);
+
+                        cudaSetDevice(0);
+                        check(ar2.launch(0, dp0, dres, dgam, dhid, nullptr, M, D, eps, s0, false),
+                              "sm120 Task 20 dual-GPU rank 0 launch");
+                        check(ar2.launch(1, d1_p1, d1_res, d1_gam, d1_hid, nullptr, M, D, eps, s1, false),
+                              "sm120 Task 20 dual-GPU rank 1 launch");
+                        cudaSetDevice(0); cudaStreamSynchronize(s0);
+                        cudaSetDevice(1); cudaStreamSynchronize(s1);
+                        check(ar2.status_ok(), "sm120 Task 20 dual-GPU status_ok");
+                        std::vector<float> h0(D), h1(D);
+                        cudaSetDevice(0); cudaMemcpy(h0.data(), dhid, D * 4, cudaMemcpyDeviceToHost);
+                        cudaSetDevice(1); cudaMemcpy(h1.data(), d1_hid, D * 4, cudaMemcpyDeviceToHost);
+                        bool bit_eq = (h0 == h1);
+                        float max_e2 = 0.0f;
+                        for (int i = 0; i < D; ++i) max_e2 = std::max(max_e2, std::fabs(h0[i] - ref_h[i]));
+                        check(bit_eq && max_e2 < 1e-6f, "sm120 Task 20 dual-GPU bit-exact rank0==rank1");
+
+                        // 200-iteration latency benchmark on 2x Blackwell!
+                        constexpr int kIters = 200;
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int it = 0; it < kIters; ++it) {
+                            ar2.launch(0, dp0, dres, dgam, dhid, nullptr, M, D, eps, s0, false);
+                            ar2.launch(1, d1_p1, d1_res, d1_gam, d1_hid, nullptr, M, D, eps, s1, false);
+                        }
+                        cudaSetDevice(0); cudaStreamSynchronize(s0);
+                        cudaSetDevice(1); cudaStreamSynchronize(s1);
+                        const double ar_us = std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - t0).count() / kIters;
+                        std::printf("SM120_TASK20_DUAL_AR transport=%s D=%d iters=%d avg_us=%.2f status_ok=%d bit_eq=%d\n",
+                                    ar2.using_peer() ? "peer" : "pinned", D, kIters, ar_us,
+                                    (int)ar2.status_ok(), (int)bit_eq);
+
+                        cudaSetDevice(1);
+                        cudaStreamDestroy(s1);
+                        cudaFree(d1_p1); cudaFree(d1_res); cudaFree(d1_gam); cudaFree(d1_hid);
+                        cudaSetDevice(0);
+                        ar2.destroy();
+                    }
+                }
+                cudaStreamDestroy(s0);
+                cudaFree(dp0); cudaFree(dp1); cudaFree(dres); cudaFree(dgam); cudaFree(dhid);
+            }
+
+            // 4. Task 15: Sm120OverlapMoe (expert_overlap_sm120.cuh) partial-residency graph parity & latency bench!
+            {
+                constexpr int kLayers = 2, kExperts = 512, kDim = 1536, kFf = 1536;
+                constexpr int kUpType = 16;   // IQ2_XXS
+                constexpr int kDnType = 18;   // IQ3_XXS
+                const std::size_t up_row_b = (std::size_t) (kDim / 256) * 66u;
+                const std::size_t dn_row_b = (std::size_t) (kFf  / 256) * 98u;
+                const std::size_t b1 = ((std::size_t) (2 * kFf) * up_row_b + 15u) & ~std::size_t(15u);
+                const std::size_t b2 = ((std::size_t) kDim * dn_row_b + 15u) & ~std::size_t(15u);
+                const std::size_t blob_b = (b1 + b2 + 255u) & ~std::size_t(255u);
+                // 32 synthetic blobs (aliased across all 512 experts to keep unit-test memory ~12 MiB!)
+                constexpr int kPoolBlobs = 32;
+                const std::size_t pool_b = (std::size_t) kPoolBlobs * blob_b;
+                uint8_t* h_blobs = nullptr;
+                uint8_t* d_blobs = nullptr;
+                cudaHostAlloc(&h_blobs, pool_b, cudaHostAllocMapped);
+                cudaMalloc(&d_blobs, pool_b);
+                for (std::size_t i = 0; i < pool_b; ++i) h_blobs[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+                // Keep fp16 superblock scales finite & small so SwiGLU outputs never overflow.
+                for (int b = 0; b < kPoolBlobs; ++b) {
+                    uint8_t* p = h_blobs + (std::size_t) b * blob_b;
+                    for (int r = 0; r < 2 * kFf; ++r) {
+                        uint8_t* row = p + (std::size_t) r * up_row_b;
+                        for (int sb = 0; sb < kDim / 256; ++sb) {
+                            const uint16_t d16 = 0x2400u; // ~0.015625
+                            std::memcpy(row + sb * 66, &d16, 2);
+                        }
+                    }
+                    for (int r = 0; r < kDim; ++r) {
+                        uint8_t* row = p + b1 + (std::size_t) r * dn_row_b;
+                        for (int sb = 0; sb < kFf / 256; ++sb) {
+                            const uint16_t d16 = 0x2400u;
+                            std::memcpy(row + sb * 98, &d16, 2);
+                        }
+                    }
+                }
+                cudaMemcpy(d_blobs, h_blobs, pool_b, cudaMemcpyHostToDevice);
+
+                // Tables: all-resident reference vs 50%-resident / 50%-PCIe-pull candidate!
+                std::vector<const uint8_t*> tbl_all_res(kLayers * kExperts);
+                std::vector<const uint8_t*> tbl_half_res(kLayers * kExperts);
+                std::vector<const uint8_t*> tbl_host(kLayers * kExperts);
+                for (int i = 0; i < kLayers * kExperts; ++i) {
+                    const std::size_t off = (std::size_t) (i % kPoolBlobs) * blob_b;
+                    tbl_host[i] = h_blobs + off;
+                    tbl_all_res[i] = d_blobs + off;
+                    tbl_half_res[i] = (i & 1) ? (d_blobs + off) : nullptr; // 8 hits + 8 misses per layer!
+                }
+
+                std::vector<float> h_logits(kExperts), h_bias(kLayers * kExperts, 0.0f), h_x(kDim);
+                for (int e = 0; e < kExperts; ++e) h_logits[e] = std::sin(float(e) * 0.37f) * 2.0f;
+                for (int i = 0; i < kDim; ++i) h_x[i] = std::cos(float(i) * 0.013f) * 0.5f;
+                float *d_logits = nullptr, *d_bias = nullptr, *d_x = nullptr, *d_out_ref = nullptr, *d_out_ov = nullptr;
+                void* d_xq = nullptr;
+                cudaMalloc(&d_logits, kExperts * 4);
+                cudaMalloc(&d_bias, kLayers * kExperts * 4);
+                cudaMalloc(&d_x, kDim * 4);
+                cudaMalloc(&d_out_ref, kDim * 4);
+                cudaMalloc(&d_out_ov, kDim * 4);
+                cudaMalloc(&d_xq, own::act_size(kDim, 1));
+                cudaMemcpy(d_logits, h_logits.data(), kExperts * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_bias, h_bias.data(), kLayers * kExperts * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_x, h_x.data(), kDim * 4, cudaMemcpyHostToDevice);
+
+                cudaStream_t st15 = nullptr;
+                cudaStreamCreate(&st15);
+                own::quantize_act(d_x, d_xq, kDim, 1, st15);
+                cudaStreamSynchronize(st15);
+
+                own::Sm120OverlapMoe ov_ref, ov_part;
+                const bool ok_init = ov_ref.init(kLayers, kUpType, kDnType, 1.0f, h_blobs, pool_b, st15) &&
+                                     ov_part.init(kLayers, kUpType, kDnType, 1.0f, h_blobs, pool_b, st15);
+                check(ok_init, "sm120 Task 15 Sm120OverlapMoe init");
+                if (ok_init) {
+                    ov_ref.set_bias(d_bias);
+                    ov_part.set_bias(d_bias);
+                    check(ov_ref.set_tables(st15, tbl_all_res.data(), tbl_host.data()), "sm120 Task 15 set_tables ref");
+                    check(ov_part.set_tables(st15, tbl_half_res.data(), tbl_host.data()), "sm120 Task 15 set_tables 50pct");
+
+                    auto capture_and_run = [&](own::Sm120OverlapMoe& ov, float* d_out, int iters, double& avg_us) -> bool {
+                        cudaGraph_t gr = nullptr;
+                        cudaGraphExec_t ex = nullptr;
+                        if (cudaStreamBeginCapture(st15, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+                        bool ok = ov.begin(st15);
+                        for (int l = 0; ok && l < kLayers; ++l)
+                            ok = ov.layer(st15, l, d_logits, d_xq, d_out);
+                        if (cudaStreamEndCapture(st15, &gr) != cudaSuccess || !ok) { if (gr) cudaGraphDestroy(gr); return false; }
+                        if (cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0) != cudaSuccess) { cudaGraphDestroy(gr); return false; }
+                        cudaGraphDestroy(gr);
+                        ok = ov.launch_step(ex, st15) && cudaStreamSynchronize(st15) == cudaSuccess && ov.healthy();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        for (int it = 0; ok && it < iters; ++it) ok = ov.launch_step(ex, st15);
+                        if (ok) ok = cudaStreamSynchronize(st15) == cudaSuccess && ov.healthy();
+                        avg_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+                                 (double) (iters * kLayers);
+                        cudaGraphExecDestroy(ex);
+                        return ok;
+                    };
+
+                    double ref_us = 0.0, part_us = 0.0;
+                    const bool run_ref = capture_and_run(ov_ref, d_out_ref, 50, ref_us);
+                    const bool run_part = capture_and_run(ov_part, d_out_ov, 50, part_us);
+                    check(run_ref && run_part, "sm120 Task 15 captured graph launch_step healthy");
+                    std::vector<float> o_ref(kDim), o_part(kDim);
+                    cudaMemcpy(o_ref.data(), d_out_ref, kDim * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(o_part.data(), d_out_ov, kDim * 4, cudaMemcpyDeviceToHost);
+                    bool all_fin = true;
+                    float max_diff15 = 0.0f;
+                    for (int i = 0; i < kDim; ++i) {
+                        if (!std::isfinite(o_ref[i]) || !std::isfinite(o_part[i])) all_fin = false;
+                        max_diff15 = std::max(max_diff15, std::fabs(o_ref[i] - o_part[i]));
+                    }
+                    std::printf("SM120_TASK15_OVERLAP res100_us=%.2f res50_pcie_us=%.2f max_diff=%.6g bit_eq=%d healthy=%d\n",
+                                ref_us, part_us, max_diff15, (int)(o_ref == o_part), (int)(ov_ref.healthy() && ov_part.healthy()));
+                    check(all_fin && o_ref == o_part, "sm120 Task 15 50pct PCIe-pull bit-exact vs 100pct resident");
+                    ov_ref.destroy();
+                    ov_part.destroy();
+                }
+                cudaStreamDestroy(st15);
+                cudaFree(d_logits); cudaFree(d_bias); cudaFree(d_x); cudaFree(d_out_ref); cudaFree(d_out_ov); cudaFree(d_xq);
+                cudaFree(d_blobs); cudaFreeHost(h_blobs);
+            }
+        }
+    }
+#endif
+
     if (fails == 0) {
-        std::printf("hy41_unit_test: PASS (14 own_rows + IQ4_NL + F8_E4M3 + 15 pgemm/dense_gemm + elastic VMM + G5 + V4/V5 + X2/X3)\n");
+        std::printf("hy41_unit_test: PASS (14 own_rows + IQ4_NL + F8_E4M3 + 15 pgemm/dense_gemm + elastic VMM + kv-resident + Y2 + S9 + G5 + V4/V5 + X2/X3 + sm120)\n");
         return 0;
     }
     std::printf("hy41_unit_test: FAIL (%d error(s))\n", fails);

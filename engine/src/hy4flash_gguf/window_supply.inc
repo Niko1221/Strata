@@ -141,6 +141,11 @@ void stop_window() {
         window_exec.windows,window_exec.entries,window_exec.unique,window_exec.transfers,window_exec.bytes,window_exec.stagger_mid);
 }
 void window_cpu_loop() {
+    struct ScopedWinCpuPin {
+        cpu::ThreadAffinity prev;
+        explicit ScopedWinCpuPin(int core) : prev(core >= 0 ? cpu::pin_current_thread(core) : cpu::ThreadAffinity{}) {}
+        ~ScopedWinCpuPin() { cpu::restore_thread_affinity(prev); }
+    } pin_guard(cpu::service_thread_core(4));
     auto& c=*window_exec.cpu;
     try {
         for (;;) {
@@ -803,6 +808,11 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
 }
 
 void window_loop() {
+    struct ScopedWinPin {
+        cpu::ThreadAffinity prev;
+        explicit ScopedWinPin(int core) : prev(core >= 0 ? cpu::pin_current_thread(core) : cpu::ThreadAffinity{}) {}
+        ~ScopedWinPin() { cpu::restore_thread_affinity(prev); }
+    } pin_guard(cpu::service_thread_core(3));
     if(cudaSetDevice(window_exec.device)!=cudaSuccess){window_fail("worker device");window_exec.started.store(true);return;}
     window_exec.started.store(true);
     std::size_t cursor=0;

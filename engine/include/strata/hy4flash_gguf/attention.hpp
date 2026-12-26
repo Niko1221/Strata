@@ -71,8 +71,14 @@ std::size_t mla_absorb_scratch_bytes(int nope, int n_tok, int n_head);
 std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int n_tok, int n_kv,
                                        int max_sel = 0, bool per_query = false);
 
-/// `kv_cmpr` and `k_pe` are the cache's rows in `kv_format` (a KvFormat, kv_cache.hpp): F32, F16, or a Q8_0
-/// latent with an F16 rope key. A `bool` still means F32 / F16 (KvCache::fp16).
+/// Optional Blackwell (sm_120) planar Q8_0 KV mirror (Task 18c: kv_fp16_q8_sm120.cuh).
+struct MlaSm120PlanarQ8 {
+    const std::int8_t* codes = nullptr;  ///< [cap, kv_lora + n_rot] int8
+    const void* scales = nullptr;        ///< [cap, (kv_lora + n_rot) / 32] __half
+};
+
+/// `kv_cmpr` and `k_pe` are the cache's rows in `kv_format` (a KvFormat, kv_cache.hpp): F32, F16, Q8_0,
+/// Q5_0, Q4_0, NVFP4, or FP8 E4M3 (`kKvFp8`). A `bool` still means F32 / F16 (KvCache::fp16).
 void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cmpr, const void* k_pe,
                    int kv_format,
                    const float* sinks, const void* wv_b, int wv_b_type, int kv_lora, int n_rot, int v_head,
@@ -85,7 +91,9 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                    const int32_t* sel = nullptr, int n_sel = 0, int max_sel = 0,
                    /// See `MlaPerQuery`. Then `n_kv` is only the largest of the per-query counts and
                    /// `d_n_kv` is unused; the scratch must come from the `per_query` sizing.
-                   const MlaPerQuery* per_query = nullptr);
+                   const MlaPerQuery* per_query = nullptr,
+                   /// Optional Blackwell planar Q8_0 mirror for Task 18c (`kv_fp16_q8_sm120.cuh`).
+                   const MlaSm120PlanarQ8* sm120_q8 = nullptr);
 
 /// Apply the attention gate, output projection and post-attention normalization.
 std::size_t mla_output_scratch_bytes(int n_embd, int attn_width, int n_tok);
@@ -126,6 +134,9 @@ struct ExpertGroup {
     std::size_t gate_stride = 0;
     const void* up = nullptr;
     std::size_t up_stride = 0;
+    /// Optional contiguous [gate; up] weight plane per slot (2 * expert_ff rows, for Blackwell sm120_moe_gu).
+    const void* gate_up = nullptr;
+    std::size_t gate_up_stride = 0;
     const void* down = nullptr;
     std::size_t down_stride = 0;
     const int32_t* index = nullptr;   ///< device, k entries; nullptr means group j is at offset j
@@ -167,10 +178,13 @@ struct ExpertAsyncGroup {
 
 struct PeerLayerHandle;
 struct PeerShexpHandle;
+namespace own { struct Sm120OverlapMoe; }
 
 struct LatentMoeWeights {
     const PeerLayerHandle* peer_gpu = nullptr;
     const PeerShexpHandle* peer_shexp = nullptr;
+    own::Sm120OverlapMoe* sm120_overlap = nullptr;
+    int sm120_overlap_layer = -1;
     const float* hc_residual = nullptr;
     const float* hc_post = nullptr;
     float* hc_out = nullptr;
@@ -230,6 +244,8 @@ struct LatentMoeWeights {
     const int32_t* resident_slot_of = nullptr;   ///< device, `n_expert` entries, expert -> slot
     /// For full residency, block_base locates the layer's first pool-local slot.
     int resident_base = -1;
+    /// Plan 3 Y1/Y2: also compute top-32 router ids & scores into LatentMoeTrace::ids32/scores32.
+    bool want_top32 = false;
 };
 
 /// Optional scratch views for comparing intermediate expert results.
@@ -243,12 +259,26 @@ struct LatentMoeTrace {
     const float* logits = nullptr;      ///< [n_expert, n_tok] - the router's input scores
     const float* first_gate = nullptr;  ///< [expert_ff] - gate_e . routed_in for (token 0, slot 0)
     const float* first_up = nullptr;    ///< [expert_ff] - the same expert's up projection
+    const int32_t* ids32 = nullptr;     ///< [32, n_tok] when want_top32 is true
+    const float* scores32 = nullptr;    ///< [32, n_tok] when want_top32 is true
 };
 
 void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim, int expert_ff,
                 int n_expert, int k, int n_tok, float routed_scale, float swiglu_clamp, float rms_eps,
                 float* out, void* scratch, void* stream, LatentMoeTrace* trace = nullptr,
                 const MatIn& cur_in = {});
+
+/// Plan 3 T3 true half-layer stagger helpers: split Group A/B router+CPU-input publication from GPU expert collection
+/// so Group B's Attention/Dense overlaps Group A's PCIe/CPU misses and Group A's MoE overlaps Group B's misses!
+void latent_moe_window_issue_group(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim,
+                                   int n_expert, int k, int nt_grp, int group_id, float routed_scale,
+                                   float* routed_in_out, float* rw_out, void* scratch, void* stream,
+                                   const MatIn& cur_in = {});
+
+void latent_moe_window_collect_group(const float* cur, const float* routed_in, const float* rw,
+                                     const LatentMoeWeights& w, int n_embd, int expert_dim, int expert_ff,
+                                     int k, int nt_grp, int group_id, float swiglu_clamp, float rms_eps,
+                                     float* out, void* scratch, void* stream, const MatIn& cur_in = {});
 
 /// 0-ULP split of latent_moe for superchunk-wide batched MoE prefill:
 /// prepare computes router (ids, rw), routed_down (routed_in), and shared_expert (shexp).

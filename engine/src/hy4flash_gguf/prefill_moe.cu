@@ -3,6 +3,7 @@
 
 #include "pgemm/prompt_gemm.hpp"
 #include "own/host_alloc.hpp"
+#include "own/sm120_backend.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -669,9 +670,55 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
     // Run SwiGLU and the down projection only for rows present in this batch.
     swiglu_clamp_rows_k<<<grid_for((long long) (n_row * (std::size_t) expert_ff)), kBlock, 0, st>>>(
         g_out, u_out, h_out, (long long) (n_row * (std::size_t) expert_ff), swiglu_clamp);
-    MMQ::quantize(h_out, nullptr, hq, down_type, expert_ff, expert_ff, n_row, st);
-    product(static_cast<const char*>(grp.down) + base_d, down_type,
-            expert_dim, expert_ff, grp.down_stride, hq, d_out);
+    // Task 14b (opt-in STRATA_HY4_FLASH_SM120_PREFILL=1): route busy Hy4.1 experts (M_e >= 32)
+    // through Blackwell TMA INT8 prefill_sm120.cuh on the down projection [1536, 1536] when all
+    // active experts qualify, falling back seamlessly to pgemm for sparse/small-M batches.
+    bool sm120_down_done = false;
+    if (own::sm120_prefill_enabled() && expert_dim == 1536 && expert_ff == 1536 &&
+        plan == nullptr && !by_slot && max_rows >= 32 && max_rows <= 2048) {
+        if (mc->pinned_cnt_cap < n_idx) {
+            if (mc->pinned_cnt) { cudaFreeHost(mc->pinned_cnt); mc->pinned_cnt = nullptr; mc->pinned_cnt_cap = 0; }
+            if (cudaHostAlloc((void**)&mc->pinned_cnt, (std::size_t) n_idx * sizeof(int32_t),
+                              strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess)
+                mc->pinned_cnt_cap = n_idx;
+        }
+        if (mc->pinned_cnt != nullptr &&
+            cudaMemcpyAsync(mc->pinned_cnt, cnt, (std::size_t) n_idx * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+            cudaStreamSynchronize(st) == cudaSuccess) {
+            bool all_big = true;
+            int n_active = 0;
+            for (int e = 0; e < n_idx; ++e) {
+                const int ce = mc->pinned_cnt[e];
+                if (ce > 0) {
+                    ++n_active;
+                    if (ce < 32 || ce > 2048) { all_big = false; break; }
+                }
+            }
+            if (all_big && n_active > 0) {
+                bool ok14b = true;
+                int pos = 0;
+                const char* d_base = static_cast<const char*>(grp.down) + base_d;
+                for (int e = 0; e < n_idx && ok14b; ++e) {
+                    const int ce = mc->pinned_cnt[e];
+                    if (ce <= 0) continue;
+                    ok14b = own::sm120_prefill_single_expert(
+                        down_type, /*is_gate_up=*/false,
+                        d_base + static_cast<std::size_t>(e) * grp.down_stride,
+                        h_out + static_cast<std::size_t>(pos) * expert_ff,
+                        d_out + static_cast<std::size_t>(pos) * expert_dim,
+                        ce, st);
+                    pos += ce;
+                }
+                sm120_down_done = ok14b;
+            }
+        }
+    }
+    if (!sm120_down_done) {
+        MMQ::quantize(h_out, nullptr, hq, down_type, expert_ff, expert_ff, n_row, st);
+        product(static_cast<const char*>(grp.down) + base_d, down_type,
+                expert_dim, expert_ff, grp.down_stride, hq, d_out);
+    }
 
     // ---- back to token order. `parts_out` means the caller will run the original combine itself once
     // every batch has scattered; see `moe_scatter_parts_k` on why that is not optional.

@@ -173,6 +173,15 @@ struct ThreadAffinity {
 ThreadAffinity pin_current_thread(int core);
 void restore_thread_affinity(const ThreadAffinity& previous);
 
+/// Plan 3 R1: true when pinning engine service threads (async_loop, cpu_loop, window_loop, window_cpu_loop,
+/// peer_loop) is safe and enabled. Checks STRATA_HY4_FLASH_PIN_THREADS (explicit 0/1 override) and
+/// automatically disables pinning inside Linux cgroup CPU-quota containers where pinning hurts scheduling.
+bool should_pin_service_threads();
+
+/// Plan 3 R1: distinct reserved logical core for service thread slot 0..4 (async, cpu, window, window_cpu, peer),
+/// or -1 when pinning is disabled or the machine has too few logical CPUs.
+int service_thread_core(int slot);
+
 /// STRATA_NUMA_SPLIT's decision for a pool (see `ExpertPool`'s NodeSync).  `1` splits on the real NUMA nodes of
 /// the pinned threads (Linux, exactly 2 nodes); `test` splits by thread index (thread j -> slice j % 2) with no real
 /// node, for the parity test.

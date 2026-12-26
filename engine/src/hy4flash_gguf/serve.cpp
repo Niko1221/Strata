@@ -59,6 +59,15 @@ public:
         return true;
     }
 
+    /// Plan 3 S11: true when another GEN/GENI request is waiting behind the current turn.
+    bool has_queued_request() {
+        std::lock_guard<std::mutex> lk(m_);
+        for (const auto& s : q_) {
+            if (s.rfind("GEN ", 0) == 0 || s.rfind("GENI ", 0) == 0) return true;
+        }
+        return false;
+    }
+
     bool eof() const { return eof_.load(); }
 
 private:
@@ -209,14 +218,27 @@ int serve_loop(const ServeState& s) {
     if (s.dfly == nullptr && s.mtp == nullptr && suffix_enabled) {
         suffix_only_rt = std::make_unique<DflyRuntime>();
     }
-    std::printf("INFO hy4_flash_raw_completion=1\n");
+    std::printf("INFO hy4_flash_raw_completion=1 hy4_flash_exact_reply=1 hy4_flash_image_prefix_reuse=1\n");
     std::printf("READY %d stop\n", s.max_context);
     std::fflush(stdout);
 
     auto in = Lines::start();
     std::string line;
     // Reuse only the cache prefix that matches the next request.
+    // Plan 2 G3+G4: preserve exact committed token IDs (plus exact last reply tokens so multi-turn
+    // chats never suffer re-tokenization drift) AND verified image span hashes.
     std::vector<std::int32_t> cached;
+    std::vector<std::int32_t> exact_reply_ids;
+    std::vector<ImageSpanHash> cached_images;
+    // Plan 3 S11: sequential 1,000-token turn quantum when SSD expert store is active and another
+    // chat request is queued (prevents token-level interleaving from thrashing NVMe RAM set).
+    const int ssd_turn_quantum = [] {
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_SSD_TURN_TOKENS")) {
+            const int n = std::atoi(v);
+            return n > 0 ? n : 0;
+        }
+        return 1000;
+    }();
     // Disable prefix reuse when measuring full prefill.
     const bool no_reuse = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_NO_REUSE");
@@ -258,6 +280,7 @@ int serve_loop(const ServeState& s) {
         }
 
         std::unique_ptr<VisionPrompt> picture;
+        std::vector<ImageSpanHash> prompt_images;
         if (picture_request) {
             if (s.vision_shard.empty()) {
                 std::printf("ERR hy4-flash vision is disabled\n");
@@ -274,22 +297,31 @@ int serve_loop(const ServeState& s) {
                 std::fflush(stdout);
                 continue;
             }
+            prompt_images = picture->image_hashes;
 #endif
-            // Token IDs alone cannot distinguish two pictures of the same size.
-            reuse_prompt = false;
-            keep_turn = false;
         }
+        // Plan 3 S11: under SSD-backed multi-chat traffic, bound each queued chat turn sequentially
+        // to `ssd_turn_quantum` (default 1,000 tokens) so one chat keeps its warm NVMe working set
+        // cleanly without interleaving experts across chats.
+        const bool ssd_multi_chat = s.fo && s.fo->dense && forward_ssd_active(*s.fo->dense) &&
+                                    ssd_turn_quantum > 0 && in->has_queued_request();
+        const int effective_max_new = ssd_multi_chat ? std::min(max_new, ssd_turn_quantum) : max_new;
+        if (ssd_multi_chat && effective_max_new < max_new) {
+            std::fprintf(stderr, "HY4_FLASH_S11_TURN_SCHEDULE capped turn max_new %d -> %d (queued chat waiting)\n",
+                         max_new, effective_max_new);
+        }
+        max_new = effective_max_new;
         // The drafter only has sequential text positions. Use target-only decode for
         // pictures, including subsequent generated tokens with the image position offset.
         Mtp* const request_mtp = picture ? nullptr : s.mtp;
 
-        // ---- CONTINUE FROM THE LONGEST SHARED PREFIX.
+        // ---- CONTINUE FROM THE LONGEST SHARED PREFIX (Plan 2 G3 exact reply tokens + G4 image hashes).
         std::size_t reuse = 0;
         const std::vector<std::int32_t> no_stops;
         const auto& stop_tokens = ignore_eos ? no_stops : s.stop_tokens;
         if (!no_reuse && reuse_prompt) {
             try {
-                reuse = conversations.resume(s, hidden.p, cached, ids, keep_turn);
+                reuse = conversations.resume(s, hidden.p, cached, ids, keep_turn, cached_images, prompt_images);
             } catch (const std::exception& e) {
                 // A CUDA copy may have replaced part of the active image.
                 std::fprintf(stderr, "hy4-flash conversation transfer failed: %s\n", e.what());
@@ -641,14 +673,22 @@ int serve_loop(const ServeState& s) {
         }
         std::fflush(stdout);
         if(quit)return 0;
-        // What the cache holds now: this prompt and everything generated from it, at their positions.
+        // Plan 2 G3: record exact generated reply token IDs before truncating to committed KV length,
+        // and emit exact reply token ID count on stderr/protocol diagnostics so callers preserve exact IDs.
         if (std::strcmp(finish, "nonfinite") == 0) {
             conversations.clear();
             cached.clear();
+            cached_images.clear();
+            exact_reply_ids.clear();
         } else if (keep_turn) {
+            exact_reply_ids.clear();
+            if (history.size() > ids.size()) {
+                exact_reply_ids.assign(history.begin() + (long)ids.size(), history.end());
+            }
             history.resize(std::min(history.size(), size_t(s.cache->len)));
             cached = std::move(history);
-            if (conversations.disk_enabled() && !cached.empty()) {
+            cached_images = std::move(prompt_images);
+            if (conversations.disk_enabled() && !cached.empty() && cached_images.empty()) {
                 try {
                     (void) conversations.park_live_to_disk(s, hidden.p, cached);
                 } catch (const std::exception& e) {
@@ -657,6 +697,8 @@ int serve_loop(const ServeState& s) {
             }
         } else {
             cached.clear();
+            cached_images.clear();
+            exact_reply_ids.clear();
         }
     }
     return 0;

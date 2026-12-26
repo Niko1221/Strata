@@ -13,6 +13,7 @@
 #include "own/act_quant.cuh"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
+#include "own/sm120_backend.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -2164,11 +2165,214 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     if (e != cudaSuccess) throw std::runtime_error(std::string("mla_attention: ") + cudaGetErrorString(e));
 }
 
+__device__ __forceinline__ float decode_e4m3_dev(uint8_t c) {
+    const int sign = (c >> 7) & 1;
+    const int exp  = (c >> 3) & 0xF;
+    const int mant = c & 0x7;
+    if (exp == 15 && mant == 7) return 0.0f;
+    float v;
+    if (exp == 0) {
+        v = ldexpf(static_cast<float>(mant), -9);
+    } else {
+        v = ldexpf(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
+    }
+    return sign ? -v : v;
+}
+
+/// Scalar/portable fallback MLA attention over FP8 E4M3 cache (`kv_cmpr[j][kv_lora+n_rot]`, `k_pe[j]` float scale).
+/// Used on pre-Blackwell GPUs or when Blackwell `kv_fp8_sm120.cuh` declines (e.g., multi-token sparse prefill).
+__global__ void __launch_bounds__(256) mla_fp8_attend_fallback_k(
+    const float* __restrict__ q_absorbed, const float* __restrict__ q_pe,
+    const uint8_t* __restrict__ kv_codes, const float* __restrict__ kv_scales,
+    const float* __restrict__ sinks, int kv_lora, int n_rot, int n_head, int n_tok,
+    int n_kv_cap, const int32_t* __restrict__ d_n_kv,
+    const int32_t* __restrict__ q_pos, const int32_t* __restrict__ kv_pos,
+    int causal_window, float kq_scale,
+    const int32_t* __restrict__ sel_list, int n_sel, float* __restrict__ latent) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= n_head * n_tok) return;
+    const int h = row / n_tok;
+    const int t = row - h * n_tok;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_kv_live = d_n_kv != nullptr ? min(d_n_kv[0], n_kv_cap) : n_kv_cap;
+    const int qp = q_pos ? q_pos[t] : (n_kv_live - n_tok + t);
+    const float* ql = q_absorbed + (static_cast<std::size_t>(h) * n_tok + t) * kv_lora;
+    const float* qr = q_pe + (static_cast<std::size_t>(t) * n_head + h) * n_rot;
+    const int row_dim = kv_lora + n_rot;
+
+    __shared__ float s_dot[8];
+    __shared__ float s_scale_old;
+    __shared__ float s_w;
+    __shared__ float s_m;
+    __shared__ float s_l;
+
+    // Accumulate latent[kv_lora] across 256 threads (2 elems/thread for kv_lora == 512).
+    float acc0 = 0.0f, acc1 = 0.0f;
+    float acc2 = 0.0f, acc3 = 0.0f;
+    if (tid == 0) {
+        s_m = sinks != nullptr ? sinks[h] : -1e30f;
+        s_l = sinks != nullptr ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+
+    const int count = (sel_list != nullptr && n_sel > 0) ? n_sel : n_kv_live;
+    for (int i = 0; i < count; ++i) {
+        const int j = (sel_list != nullptr && n_sel > 0) ? sel_list[t * n_sel + i] : i;
+        if (j < 0 || j >= n_kv_live) continue;
+        const int kp = kv_pos ? kv_pos[j] : j;
+        if (kp > qp) continue;
+        if (causal_window > 0 && (qp - kp) >= causal_window) continue;
+
+        const uint8_t* crow = kv_codes + static_cast<std::size_t>(j) * row_dim;
+        const float sc = kv_scales[j];
+        float part = 0.0f;
+        for (int d = tid; d < kv_lora; d += blockDim.x) {
+            part = fmaf(ql[d], decode_e4m3_dev(crow[d]) * sc, part);
+        }
+        for (int r = tid; r < n_rot; r += blockDim.x) {
+            part = fmaf(qr[r], decode_e4m3_dev(crow[kv_lora + r]) * sc, part);
+        }
+        // Warp + block reduction
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) part += __shfl_xor_sync(0xffffffffu, part, o);
+        if ((tid & 31) == 0) s_dot[tid >> 5] = part;
+        __syncthreads();
+        if (tid == 0) {
+            float dot = 0.0f;
+            for (int w = 0; w < 8; ++w) dot += s_dot[w];
+            const float score = dot * kq_scale;
+            const float m_new = fmaxf(s_m, score);
+            const float alpha = (s_l > 0.0f) ? expf(s_m - m_new) : 0.0f;
+            const float w = expf(score - m_new);
+            s_l = s_l * alpha + w;
+            s_m = m_new;
+            s_scale_old = alpha;
+            s_w = w;
+        }
+        __syncthreads();
+        const float alpha = s_scale_old;
+        const float w_sc = s_w * sc;
+        if (tid < kv_lora)             acc0 = fmaf(w_sc, decode_e4m3_dev(crow[tid]), acc0 * alpha);
+        if (tid + 256 < kv_lora)       acc1 = fmaf(w_sc, decode_e4m3_dev(crow[tid + 256]), acc1 * alpha);
+        if (tid + 512 < kv_lora)       acc2 = fmaf(w_sc, decode_e4m3_dev(crow[tid + 512]), acc2 * alpha);
+        if (tid + 768 < kv_lora)       acc3 = fmaf(w_sc, decode_e4m3_dev(crow[tid + 768]), acc3 * alpha);
+        __syncthreads();
+    }
+    const float inv_l = (s_l > 0.0f) ? (1.0f / s_l) : 0.0f;
+    float* dst = latent + (static_cast<std::size_t>(h) * n_tok + t) * kv_lora;
+    if (tid < kv_lora)       dst[tid] = acc0 * inv_l;
+    if (tid + 256 < kv_lora) dst[tid + 256] = acc1 * inv_l;
+    if (tid + 512 < kv_lora) dst[tid + 512] = acc2 * inv_l;
+    if (tid + 768 < kv_lora) dst[tid + 768] = acc3 * inv_l;
+}
+
+/// Shared wv_b projection + scatter_heads_k epilogue used by Blackwell Task 18/18c & FP8 fallback paths.
+void mla_project_values_epilogue(const float* latent, const void* wv_b, int wv_b_type,
+                                 int kv_lora, int v_head, int n_head, int n_tok,
+                                 float* head_out, void* q8, void* vsc, float* out,
+                                 void* stream, const MlaPerQuery* pq) {
+    if (wv_b_type != 30) quantize_cols(latent, q8, kv_lora, n_head * n_tok, stream);
+    const std::size_t head_stride = wv_b_type == 30 ? (std::size_t) kv_lora * v_head * 2
+                                                    : own::mmvq_weight_bytes(wv_b_type, kv_lora, v_head);
+    const std::size_t q8_col = own::act_size(kv_lora, 1);
+    const std::size_t vq = grouped_mmq_scratch_bytes(wv_b_type, kv_lora, n_head, n_tok);
+    const std::size_t vq_cap = std::max(grouped_mmq_scratch_bytes(12, kv_lora, n_head, n_tok),
+                                        grouped_mmq_scratch_bytes(30, kv_lora, n_head, n_tok));
+    const bool wv_batched =
+        pq == nullptr && vq != 0 && vq <= vq_cap &&
+        grouped_product_mmq(wv_b, wv_b_type, head_stride, latent, kv_lora, v_head, n_head, n_tok, head_out,
+                            vsc, vq, stream);
+    if (wv_batched) {
+        // done
+    } else if (pq != nullptr) {
+        if (wv_b_type == 30)
+            own::bf16_gemv_grouped(latent, wv_b, head_stride, head_out, kv_lora, v_head, n_head, n_tok, stream);
+        else
+            per_query_heads_product(wv_b_type, wv_b, head_stride, q8, q8_col, head_out, kv_lora, v_head,
+                                    n_head, n_tok, pq->head_of, stream);
+    } else if (verify_heads(wv_b_type, n_tok)) {
+        auto* ids = static_cast<int32_t*>(vsc);
+        verify_heads_product(wv_b_type, wv_b, head_stride, q8, q8_col, head_out, kv_lora, v_head, n_head, n_tok, ids,
+                             stream, "v_b");
+    } else if (wv_b_type == 30) {
+        own::bf16_gemv_grouped(latent, wv_b, head_stride, head_out, kv_lora, v_head, n_head, n_tok, stream);
+    } else if (own::mmvq_grouped_supported(wv_b_type, n_tok)) {
+        own::mmvq_grouped(wv_b_type, wv_b, head_stride, q8, n_tok * q8_col, head_out, kv_lora,
+                          v_head, n_head, stream);
+    } else {
+        for (int h = 0; h < n_head; ++h)
+            own::mmvq(wv_b_type, static_cast<const char*>(wv_b) + (std::size_t) h * head_stride,
+                      static_cast<const char*>(q8) + (std::size_t) h * n_tok * q8_col,
+                      head_out + (std::size_t) h * v_head * n_tok, kv_lora, v_head, n_tok, stream);
+    }
+    launch_pdl(scatter_heads_k, grid_for((long long) v_head * n_tok * n_head), kBlock, 0,
+               static_cast<cudaStream_t>(stream), head_out, out, v_head, n_head, n_tok);
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("mla_attention: ") + cudaGetErrorString(e));
+}
+
 void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cmpr, const void* k_pe,
                    int kv_format, const float* sinks, const void* wv_b, int wv_b_type, int kv_lora, int n_rot,
                    int v_head, int n_head, int n_tok, int n_kv, const int32_t* q_pos, const int32_t* kv_pos,
                    int causal_window, float kq_scale, float* out, void* scratch, void* stream,
-                   int kv_stride, const int32_t* d_n_kv, const int32_t* sel, int n_sel, int max_sel, const MlaPerQuery* per_query) {
+                   int kv_stride, const int32_t* d_n_kv, const int32_t* sel, int n_sel, int max_sel,
+                   const MlaPerQuery* per_query, const MlaSm120PlanarQ8* sm120_q8) {
+    // Task 18 (--kv fp8) & Task 18c (opt-in Blackwell planar Q8_0): dispatch through Blackwell Wave-2 MLA kernels!
+    const bool want_fp8 = (kv_format == kKvFp8);
+    const bool want_sm120_q8 = (kv_format == kKvQ8 && sm120_q8 != nullptr && sm120_q8->codes != nullptr &&
+                                sm120_q8->scales != nullptr && own::sm120_kv_q8_enabled() &&
+                                kv_lora == 512 && n_rot == 64 && per_query == nullptr);
+    if (want_fp8 || want_sm120_q8) {
+        const int eff_stride = kv_stride > 0 ? kv_stride : n_kv;
+        const int n_kv_cap = d_n_kv != nullptr ? eff_stride : n_kv;
+        char* p = static_cast<char*>(scratch);
+        auto take = [&p](std::size_t bytes) {
+            void* at = p;
+            p += (bytes + 15) & ~(std::size_t) 15;
+            return at;
+        };
+        if (attn_prob_needed(kv_lora)) (void) take((std::size_t) n_head * n_tok * eff_stride * sizeof(float));
+        float* latent = static_cast<float*>(take((std::size_t) kv_lora * n_tok * n_head * sizeof(float)));
+        float* head_out = static_cast<float*>(take((std::size_t) v_head * n_tok * n_head * sizeof(float)));
+        int32_t* sel_list = nullptr;
+        if (sel != nullptr && n_sel > 0) {
+            const int cap_sel = max_sel > 0 ? max_sel : n_sel;
+            sel_list = static_cast<int32_t*>(take((std::size_t) n_tok * cap_sel * sizeof(int32_t)));
+            sel_slots(sel, n_sel, n_tok, kv_pos, n_kv_cap, sel_list, stream, d_n_kv, nullptr);
+        }
+        void* q8 = take((std::size_t) n_head * n_tok * own::act_size(kv_lora, 1));
+        void* vsc = static_cast<void*>(p);
+
+        bool sm120_done = false;
+        if (want_fp8 && kv_lora == 512 && n_rot == 64 && per_query == nullptr) {
+            sm120_done = own::sm120_mla_attention_fp8(
+                q_absorbed, q_pe, static_cast<const uint8_t*>(kv_cmpr), static_cast<const float*>(k_pe),
+                sinks, n_head, n_tok, n_kv_cap, causal_window, kq_scale,
+                d_n_kv, sel_list, n_sel, latent, stream);
+        } else if (want_sm120_q8) {
+            sm120_done = own::sm120_mla_attention_q8_planar(
+                q_absorbed, q_pe, sm120_q8->codes, sm120_q8->scales,
+                sinks, n_head, n_tok, n_kv_cap, causal_window, kq_scale,
+                d_n_kv, sel_list, n_sel, latent, stream);
+        }
+        if (sm120_done) {
+            mla_project_values_epilogue(latent, wv_b, wv_b_type, kv_lora, v_head, n_head, n_tok,
+                                        head_out, q8, vsc, out, stream, per_query);
+            return;
+        }
+        if (want_fp8) {
+            // Portable FP8 E4M3 fallback kernel (pre-Blackwell GPUs or multi-token sparse prefill).
+            mla_fp8_attend_fallback_k<<<static_cast<unsigned>(n_head * n_tok), 256, 0,
+                                        static_cast<cudaStream_t>(stream)>>>(
+                q_absorbed, q_pe, static_cast<const uint8_t*>(kv_cmpr), static_cast<const float*>(k_pe),
+                sinks, kv_lora, n_rot, n_head, n_tok, n_kv_cap, d_n_kv, q_pos, kv_pos,
+                causal_window, kq_scale, sel_list, n_sel, latent);
+            mla_project_values_epilogue(latent, wv_b, wv_b_type, kv_lora, v_head, n_head, n_tok,
+                                        head_out, q8, vsc, out, stream, per_query);
+            return;
+        }
+        // If want_sm120_q8 declined (e.g. multi-token sparse), fall through to standard KvQ8 path below.
+    }
     if (kv_format == kKvQ8) {
         if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q8_0 latent needs kv_lora % 32 == 0");
         mla_attention_t<KvQ8>(q_absorbed, q_pe, static_cast<const KvQ8*>(kv_cmpr),
@@ -3146,6 +3350,7 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     b += (std::size_t) k * n_tok * sizeof(int32_t);              // ids
     b += (std::size_t) k * n_tok * sizeof(int32_t);              // the resident path's ids -> slots
     b += (std::size_t) k * n_tok * f;                            // weights
+    b += (std::size_t) 32 * n_tok * (sizeof(int32_t) + f);       // Y1/Y2 top-32 router ids + scores
     b += (std::size_t) expert_dim * n_tok * f;                   // routed_in
     b += (std::size_t) expert_dim * k * n_tok * f;               // the parts
     b += (std::size_t) expert_dim * n_tok * f;                   // the combined latent
@@ -3223,6 +3428,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     int32_t* ids = (int32_t*) take((std::size_t) k * n_tok * sizeof(int32_t));
     int32_t* slots = (int32_t*) take((std::size_t) k * n_tok * sizeof(int32_t));
     float* rw = (float*) take((std::size_t) k * n_tok * f);
+    int32_t* ids32 = (int32_t*) take((std::size_t) 32 * n_tok * sizeof(int32_t));
+    float* scores32 = (float*) take((std::size_t) 32 * n_tok * f);
     float* routed_in = (float*) take((std::size_t) expert_dim * n_tok * f);
     float* parts = (float*) take((std::size_t) expert_dim * k * n_tok * f);
     // Keep the original scratch reservation and every subsequent offset unchanged.
@@ -3383,6 +3590,9 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if(device_epoch && (!w.async_group->device_slot_of || n_tok!=1 || !own::router_sigmoid_supported(n_expert,k)))
         throw std::runtime_error("latent_moe: invalid device-epoch descriptor");
     own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    if (w.want_top32 && trace != nullptr && n_expert >= 32) {
+        own::router_sigmoid_top32(logits, w.exp_probs_b, ids32, scores32, n_expert, n_tok, stream);
+    }
     // Async uses only preallocated resources, with a later fork after the routing doorbell.
     // It must not execute the product's lazy TLS shared branch as well.
     if(windowed) {
@@ -3484,6 +3694,12 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                 throw std::runtime_error("latent_moe: peer GPU prefill_end failed");
         }
         batched = true;
+    }
+    if (!batched && w.sm120_overlap != nullptr && n_tok == 1 && w.sm120_overlap_layer >= 0) {
+        own::quantize_act(routed_in, w_xq, expert_dim, 1, stream);
+        if (w.sm120_overlap->layer(stream, w.sm120_overlap_layer, logits, w_xq, latent)) {
+            batched = true;
+        }
     }
     if(windowed) {
         window_experts(routed_in,parts,w,expert_dim,expert_ff,n_tok,swiglu_clamp,stream);
@@ -3881,13 +4097,24 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         static const bool resident_pair_gu=[] {
             const char* e=std::getenv("STRATA_HY4_FLASH_RESIDENT_PAIR_GU");return e&&std::atoi(e)!=0;
         }();
+        // Contiguous [gate; up] Blackwell Wave-2 path (sm120_moe_gu): when TierPool provides a packed
+        // [2*expert_ff, expert_dim] plane and STRATA_HY4_FLASH_SM120_MOE_GU=1, execute gate+up+SwiGLU+Q8
+        // in one Blackwell grouped GEMV + fused quantize!
+        const bool sm120_gu_done = (grp.gate_up != nullptr && grp.gate_up_stride != 0 &&
+            own::sm120_moe_gu_enabled() && trace == nullptr &&
+            w.gate_exps_type == w.up_exps_type && ctx_n_tok == 1 &&
+            !(compact_miss && phase == 1) &&
+            own::sm120_moe_gate_up_swiglu(
+                w.gate_exps_type, grp.gate_up, grp.gate_up_stride, q8_in, 0,
+                e_gate, q8_ff, expert_dim, expert_ff, k, swiglu_clamp, grp.index,
+                asynchronous && (!single_phase || w.async_group->cpu_parts != nullptr), stream));
         // Separate opt-in for the resident half of the two-phase partial-cache path.
         // Single-phase and fully resident paths retain their original PDL dispatch.
-        const bool fused_routed = fused_gu_swiglu_on() && trace == nullptr &&
+        const bool fused_routed = sm120_gu_done || (fused_gu_swiglu_on() && trace == nullptr &&
             w.gate_exps_type == w.up_exps_type && ctx_n_tok == 1 &&
             try_fused_gu_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up, grp.up_stride,
                                       q8_in, 0, q8_ff, expert_dim, expert_ff, k, swiglu_clamp,
-                                      grp.index, stream);
+                                      grp.index, stream));
         if (!fused_routed) {
             const bool pair_requested=(compact_pair_gu && compact_miss && phase==1) ||
                 (resident_pair_gu && asynchronous && !single_phase && phase==0);
@@ -3982,6 +4209,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         trace->logits = logits;
         trace->first_gate = trace_gate;
         trace->first_up = trace_up;
+        trace->ids32 = w.want_top32 ? ids32 : nullptr;
+        trace->scores32 = w.want_top32 ? scores32 : nullptr;
     }
 
     // ---- JOIN, before `shexp` is read.
@@ -4036,6 +4265,119 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         }
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe: ") + cudaGetErrorString(e));
+}
+
+void latent_moe_window_issue_group(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim,
+                                   int n_expert, int k, int nt_grp, int group_id, float routed_scale,
+                                   float* routed_in_out, float* rw_out, void* scratch, void* stream,
+                                   const MatIn& cur_in) {
+    if (!w.window || nt_grp <= 0 || k != kWindowTopK)
+        throw std::invalid_argument("latent_moe_window_issue_group: invalid window descriptor");
+    char* p = static_cast<char*>(scratch);
+    auto take = [&p](std::size_t bytes) { void* at = p; p += (bytes + 15) & ~(std::size_t) 15; return at; };
+    float* logits = (float*) take((std::size_t) n_expert * nt_grp * sizeof(float));
+    int32_t* ids = (int32_t*) take((std::size_t) k * nt_grp * sizeof(int32_t));
+    void* q8 = take(own::act_size(n_embd, nt_grp));
+    MatIn cur_im = cur_in;
+    if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, nt_grp, stream, kSiteRoutedDn);
+    if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, nt_grp, stream))
+        mat_f32(w.gate_inp, cur, logits, n_embd, n_expert, nt_grp, stream);
+    own::router_sigmoid(logits, w.exp_probs_b, ids, rw_out, n_expert, k, nt_grp, routed_scale, stream);
+    WindowMailbox* mb = (group_id == 0) ? w.window->mailbox : w.window->mailbox_b;
+    float* cpu_in = (group_id == 0) ? w.window->cpu_input : w.window->cpu_input_b;
+    auto s = static_cast<cudaStream_t>(stream);
+    window_publish_k<<<1, 128, 0, s>>>(mb, ids, nt_grp * k);
+    mat_apply(cur_im, w.routed_down_type, w.routed_down, routed_in_out, n_embd, expert_dim, nt_grp, stream,
+              kSiteRoutedDn);
+    if (cpu_in != nullptr)
+        window_cpu_input_k<<<1, 256, 0, s>>>(mb, routed_in_out, cpu_in, nt_grp * expert_dim);
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe_window_issue_group: ") + cudaGetErrorString(e));
+}
+
+void latent_moe_window_collect_group(const float* cur, const float* routed_in, const float* rw,
+                                     const LatentMoeWeights& w, int n_embd, int expert_dim, int expert_ff,
+                                     int k, int nt_grp, int group_id, float swiglu_clamp, float rms_eps,
+                                     float* out, void* scratch, void* stream, const MatIn& cur_in) {
+    if (!w.window || nt_grp <= 0 || k != kWindowTopK)
+        throw std::invalid_argument("latent_moe_window_collect_group: invalid window descriptor");
+    auto& d = *w.window;
+    const int n = nt_grp * kWindowTopK;
+    auto s = static_cast<cudaStream_t>(stream);
+    // Use Group A's or Group B's disjoint half of d.scratch so Group A and B never collide.
+    const int mid = d.stagger_mid > 0 ? d.stagger_mid : nt_grp;
+    const int total_n = kWindowEntries;
+    char* wp = static_cast<char*>(d.scratch);
+    auto wtake = [&](std::size_t b) { void* q = wp; wp += (b + 15) & ~std::size_t(15); return q; };
+    float* wx = (float*) wtake((std::size_t) total_n * expert_dim * 4);
+    float* wgate = (float*) wtake((std::size_t) total_n * expert_ff * 4);
+    float* wup = (float*) wtake((std::size_t) total_n * expert_ff * 4);
+    const auto xb = own::act_size(expert_dim, 1), hb = own::act_size(expert_ff, 1);
+    void* wxq = wtake(total_n * xb);
+    void* whq = wtake(total_n * hb);
+    const int entry_off = (group_id == 0) ? 0 : (mid * kWindowTopK);
+
+    char* p = static_cast<char*>(scratch);
+    auto take = [&p](std::size_t bytes) { void* at = p; p += (bytes + 15) & ~(std::size_t) 15; return at; };
+    float* parts = (float*) take((std::size_t) expert_dim * n * sizeof(float));
+    float* latent = (float*) take((std::size_t) expert_dim * nt_grp * sizeof(float));
+    float* shexp = (float*) take((std::size_t) n_embd * nt_grp * sizeof(float));
+    float* sh_gate = (float*) take((std::size_t) expert_ff * nt_grp * sizeof(float));
+    float* sh_up = (float*) take((std::size_t) expert_ff * nt_grp * sizeof(float));
+    void* q8 = take(own::act_size(n_embd > expert_ff ? n_embd : expert_ff, nt_grp));
+    void* q8_sh = take(own::act_size(expert_ff, nt_grp));
+
+    float* gx = wx + (std::size_t) entry_off * expert_dim;
+    void* gxq = (char*) wxq + (std::size_t) entry_off * xb;
+    float* ggate = wgate + (std::size_t) entry_off * expert_ff;
+    float* gup = wup + (std::size_t) entry_off * expert_ff;
+    void* ghq = (char*) whq + (std::size_t) entry_off * hb;
+
+    window_repeat_k<<<grid_for((long long) n * expert_dim), kBlock, 0, s>>>(routed_in, gx, expert_dim, n);
+    own::quantize_act(gx, gxq, expert_dim, n, stream);
+    WindowMailbox* mb = (group_id == 0) ? d.mailbox : d.mailbox_b;
+    int32_t* dev_idx = (group_id == 0) ? d.index : d.index_b;
+    const float* cpu_parts = (group_id == 0) ? d.cpu_parts : d.cpu_parts_b;
+    window_experts_collect_group(mb, dev_idx, cpu_parts, parts, d, w, gxq, ggate, gup, ghq,
+                                 expert_dim, expert_ff, nt_grp, kWindowStage / 2, swiglu_clamp, stream);
+    own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, nt_grp, stream);
+
+    // routed_up + shared_expert + add + post_norm (+ optional fused hc_post)
+    const MatIn lat = mat_stage(cur_in.mc, latent, q8, expert_dim, nt_grp, stream, kSiteRoutedUp);
+    mat_apply(lat, w.routed_up_type, w.routed_up, out, expert_dim, n_embd, nt_grp, stream, kSiteRoutedUp);
+    MatIn cur_im = cur_in;
+    if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, nt_grp, stream, kSiteShexpGU);
+    if (mat_gemm_path(cur_im.mc, nt_grp, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
+        !own::mmvq_pair(w.gate_shexp_type, w.gate_shexp, w.up_shexp, cur_im.q8, sh_gate,
+                        sh_up, n_embd, expert_ff, nt_grp, stream)) {
+        mat_apply(cur_im, w.gate_shexp_type, w.gate_shexp, sh_gate, n_embd, expert_ff, nt_grp, stream, kSiteShexpGU);
+        mat_apply(cur_im, w.up_shexp_type, w.up_shexp, sh_up, n_embd, expert_ff, nt_grp, stream, kSiteShexpGU);
+    }
+    if (w.down_shexp_type == 30 || w.down_shexp_type == 0 || mat_gemm_path(cur_im.mc, nt_grp, kSiteShexpDn)) {
+        launch_pdl(swiglu_plain_k, grid_for((long long) expert_ff * nt_grp), kBlock, 0, s,
+                   sh_gate, sh_up, (long long) expert_ff * nt_grp);
+        const MatIn h = (w.down_shexp_type == 30 || w.down_shexp_type == 0)
+                            ? mat_staged(cur_im.mc, sh_gate, q8_sh, expert_ff, nt_grp, stream, kSiteShexpDn)
+                            : mat_stage(cur_im.mc, sh_gate, q8_sh, expert_ff, nt_grp, stream, kSiteShexpDn);
+        mat_apply(h, w.down_shexp_type, w.down_shexp, shexp, expert_ff, n_embd, nt_grp, stream, kSiteShexpDn);
+    } else {
+        own::swiglu_quantize_act(sh_gate, sh_up, q8_sh, expert_ff, nt_grp, stream);
+        mat_apply(mat_staged(cur_im.mc, sh_gate, q8_sh, expert_ff, nt_grp, stream), w.down_shexp_type,
+                  w.down_shexp, shexp, expert_ff, n_embd, nt_grp, stream, kSiteShexpDn);
+    }
+    const bool fused_hc_out = w.hc_out != nullptr && w.hc_residual != nullptr && w.hc_post != nullptr &&
+                              w.hc_streams == 4 && nt_grp >= 1 && nt_grp <= 16 && (n_embd & 3) == 0 && n_embd <= 4096;
+    if (fused_hc_out) {
+        add_post_rms_streams_k<<<static_cast<unsigned>(nt_grp), 512, 0, s>>>(
+            out, shexp, w.post_norm, w.hc_residual, w.hc_post, w.hc_out, n_embd, rms_eps);
+    } else {
+        launch_pdl(add_inplace_k, grid_for((long long) n_embd * nt_grp), kBlock, 0, s,
+                   out, shexp, (long long) n_embd * nt_grp);
+        own::rms_norm_weighted_wide(out, w.post_norm, nt_grp, n_embd, rms_eps, stream);
+    }
+    window_done_k<<<1, 32, 0, s>>>(mb);
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe_window_collect_group: ") + cudaGetErrorString(e));
 }
 
 void latent_moe_prepare(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim,
