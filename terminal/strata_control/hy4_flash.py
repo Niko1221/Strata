@@ -229,12 +229,12 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
             else:
                 env.pop(key, None)
     selected = s.gpus or [0]
-    card = next((c for c in computer.usable_gpus if len(selected) == 1
+    card = next((c for c in computer.usable_gpus if len(selected) in (1, 2)
                  and int(c.get("index", -1)) == selected[0] and c.get("vendor") == "nvidia"), None)
     h20 = card is not None and re.search(r"\bH20\b", card.get("name", ""), re.I) is not None
     ada_4090 = card is not None and is_48g_4090(card)
-    # Feature defaults follow what the engine build supports, on any single CUDA card.
-    caps = runtime_capabilities(cfg.get("exe", "")) if len(selected) == 1 and cfg.get("backend") == "cuda" else set()
+    # Feature defaults follow what the engine build supports, on one CUDA card or primary + peer.
+    caps = runtime_capabilities(cfg.get("exe", "")) if len(selected) in (1, 2) and cfg.get("backend") == "cuda" else set()
     auto = {}
     def default(key: str, enabled: bool):
         if key in s.extra:
@@ -429,15 +429,18 @@ def defaults(s, computer, src: Path | None = None):
         raise ValueError("hy4-flash keeps its latent KV cache as int8 (Q8_0) or fp16; use --kv int8 or --kv fp16.")
     if s.tune != "skip" or s.split_engine not in (None, "off") or s.gpu_roles:
         raise ValueError("hy4-flash does not use the Qwen tuner or GPU roles; use --gpu N --tune skip --split-engine off.")
-    if s.gpus and len(s.gpus) != 1:
-        raise ValueError("hy4-flash currently uses one GPU; specify one index with --gpu N.")
+    if s.gpus and len(s.gpus) > 2:
+        raise ValueError("hy4-flash supports one GPU or two NVIDIA GPUs (primary + peer); specify --gpu N or --gpu N,M.")
+    if s.gpus and len(set(s.gpus)) != len(s.gpus):
+        raise ValueError("hy4-flash --gpu indices must be distinct.")
     if "--expert-host" in s.extra:
         raise ValueError("The saved hy4-flash expert-host budget has been retired. Choose --resident-experts "
                          "for split GPU/RAM storage or --no-resident-experts for a full host copy.")
     if "STRATA_HY4_FLASH_EXPERT_HOST_GIB" in s.extra or "STRATA_HY4_FLASH_EXPERT_HOST_GIB" in os.environ:
         raise ValueError("Remove STRATA_HY4_FLASH_EXPERT_HOST_GIB and select the hy4-flash storage mode with --resident-experts.")
     advanced = {"--temp", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last", "--seed", "--greedy",
-                "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode", "--draft-window"}
+                "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode", "--draft-window",
+                "--kv-resident"}
     for flag in s.extra:
         if flag.startswith("--") and flag not in advanced:
             raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
@@ -457,6 +460,12 @@ def defaults(s, computer, src: Path | None = None):
     card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[0]), None)
     if card is None:
         raise ValueError(f"hy4-flash GPU {s.gpus[0]} is not an available GPU.")
+    if len(s.gpus) == 2:
+        peer_card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[1]), None)
+        if peer_card is None:
+            raise ValueError(f"hy4-flash peer GPU {s.gpus[1]} is not an available GPU.")
+        if card.get("vendor") != "nvidia" or peer_card.get("vendor") != "nvidia":
+            raise ValueError("hy4-flash dual-GPU peer mode requires two NVIDIA CUDA GPUs.")
     if card.get("vendor") == "apple":
         _metal_defaults(s, src)
         return
@@ -491,6 +500,10 @@ def defaults(s, computer, src: Path | None = None):
             mtp = (not mtp_host_experts(s) and
                    mtp_worth_enabling(pool_no_mtp, pool_with_mtp, build=build, expert_count=expert_count))
     s.parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
+    kv_res = resolve_kv_resident(s, vram, unified=bool(card.get("uma") or card.get("unified_gb")),
+                                 backend=VENDOR_TO_BACKEND.get(str(card.get("vendor") or "").lower(), "cuda"))
+    if kv_res is not None:
+        s.kv_resident = kv_res
     s.vision, s.mtp, s.drafting, s.split_engine = (vmode if (pictures and s.vision in ("cpu", "gpu")) else ("on" if pictures else "off")), "on" if mtp else "off", "mtp" if mtp else "off", "off"
     if s.dfly_model:
         s.drafting = "dfly2.1" if ("dfly2.1" in Path(s.dfly_model).name.lower() or "dfly21" in Path(s.dfly_model).name.lower()) else "dfly"
@@ -747,9 +760,63 @@ MIN_EXPERT_VRAM_GIB = 2.0
 EXPERT_BANK_GIB: dict[str, float] = {
     "IQ2_CH": 53.0,
     "IQ2_AH": 61.5,
+    "IQ2_M": 44.9,
+    "IQ3_XXS": 53.0,
+    "IQ3_S": 59.8,
+    "IQ4_XS": 73.5,
     "Q3_K": 71.0,
     "Q4_K_M": 95.0,
 }
+
+
+def recommend_quant(ram_gib: float | None, vram_gib: float | None = None, *, unified: bool = False,
+                    ssd_store_available: bool = True) -> dict:
+    """Plan 3 V4 RAM x VRAM quant advisor for the Hy4.1-Flash launcher."""
+    from strata_control import hy4_gguf
+    return hy4_gguf.recommend_v4(ram_gib, vram_gib, unified=unified, ssd_store_available=ssd_store_available)
+
+
+def auto_kv_resident(vram_gib: float | None, ctx: int | None, *, unified: bool = False,
+                     backend: str = "cuda", explicit: int | None = None) -> int | None:
+    """Compute --kv-resident cells for Hy4.1-Flash:
+    - Apple Metal UMA does not implement --kv-resident (returns None even when explicitly requested, warning cleanly).
+    - Explicit value always wins on non-Metal backends (0 = off, >0 = resident cells).
+    - Auto-wires on tight discrete VRAM at 128K+ context (16384 on <=12.5 GiB, 32768 on <=16.5 GiB at >=128K
+      or <=24.5 GiB at >=256K). Returns None on UMA or when VRAM has ample headroom."""
+    is_metal = str(backend or "").strip().lower() == "metal"
+    if explicit is not None:
+        val = int(explicit)
+        if val < 0:
+            raise ValueError("--kv-resident must be 0 or a positive token count.")
+        if is_metal:
+            print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
+            return None
+        return val
+    if unified or is_metal or vram_gib is None:
+        return None
+    v = float(vram_gib)
+    c = int(ctx or DEFAULT_CONTEXT)
+    if c < 131072:
+        return None
+    if v <= 12.5:
+        return min(c, 16384)
+    if v <= 16.5:
+        return min(c, 32768)
+    if c >= 262144 and v <= 24.5:
+        return min(c, 32768)
+    return None
+
+
+def resolve_kv_resident(s, vram_gib: float | None, *, unified: bool = False, backend: str = "cuda") -> int | None:
+    """Resolve --kv-resident from LaunchSettings.kv_resident, --set --kv-resident=N, or auto tight-VRAM policy."""
+    raw = getattr(s, "kv_resident", None)
+    if raw is None and isinstance(getattr(s, "extra", None), dict) and "--kv-resident" in s.extra:
+        val = str(s.extra["--kv-resident"]).strip()
+        try:
+            raw = int(val)
+        except ValueError as e:
+            raise ValueError(f"--kv-resident must be a whole number of tokens, not {val!r}") from e
+    return auto_kv_resident(vram_gib, getattr(s, "context", None), unified=unified, backend=backend, explicit=raw)
 
 
 def mtp_worth_enabling(pool_no_mtp: float, pool_with_mtp: float, *,
@@ -854,6 +921,10 @@ def preferred_prefill_chunk(available_gib: float) -> int:
 DENSE_TRUNK_GIB: dict[str, float] = {
     "IQ2_CH": 10.01,
     "IQ2_AH": 10.01,
+    "IQ2_M": 7.50,
+    "IQ3_XXS": 7.50,
+    "IQ3_S": 7.50,
+    "IQ4_XS": 7.50,
     "Q4_K_M": 7.45,
 }
 DENSE_TRUNK_Q8_COMPRESSED_GIB = 4.80
@@ -906,10 +977,12 @@ def environment() -> dict[str, str]:
         STRATA_CPU_Q81_VECTOR_QUANT STRATA_CPU_Q81_PAIR_GU STRATA_HY4_FLASH_PREFILL_PIPELINE
         STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ STRATA_HY4_FLASH_PREFILL_ROW_PLAN STRATA_HY4_FLASH_PREFILL_ROW_SCATTER
         STRATA_HY4_FLASH_PREFILL_QUANT_REUSE STRATA_HY4_FLASH_PREFILL_HOST_ASYNC STRATA_HY4_FLASH_PREFILL_DIRECT_DMA
-        STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR"""
+        STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR
+        STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST STRATA_HY4_FLASH_CPU_IQ_SIMD
+        HY4_FLASH_ASYNC_PARALLEL_PIPELINE"""
     off = """STRATA_HY4_FLASH_ASYNC_MAP_SYNC_ONCE STRATA_HY4_FLASH_ASYNC_SHARED_EARLY STRATA_HY4_FLASH_ASYNC_SINGLE_PHASE
-        HY4_FLASH_ASYNC_PARALLEL_PIPELINE HY4_FLASH_ASYNC_STAGE_PIPELINE
-        STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K
+        HY4_FLASH_ASYNC_STAGE_PIPELINE
+        STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K
         STRATA_HY4_FLASH_PREFILL_BORROW"""
     env = {k: "1" for k in on.split()}
     env.update({k: "0" for k in off.split()})
@@ -966,7 +1039,9 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     if parallel > 1:
         args += ["--parallel", str(parallel)]
     env = {k: str(v) for k, v in s.extra.items() if not k.startswith("--")}
-    user_args = _extract_user_args(s)
+    if getattr(s, "kv_resident", None) is not None or "--kv-resident" in (getattr(s, "extra", None) or {}):
+        print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
+    user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"})
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash-metal"
@@ -984,7 +1059,7 @@ TUNING_VERSION = "hy41-v1"
 
 #: Flags controlled by Strata's Hy4.1-Flash auto-tuner vs explicit user overrides.
 _AUTO_TUNED_FLAGS = frozenset({
-    "--context", "--expert-vram", "--vision-mode", "--draft", "--draft-model", "--draft-max",
+    "--context", "--expert-vram", "--kv-resident", "--vision-mode", "--draft", "--draft-model", "--draft-max",
     "--draft-window", "--mtp", "--draft-tokens", "--resident-experts", "--prefill-chunk",
 })
 
@@ -1196,22 +1271,34 @@ def config(s, src: Path) -> dict:
     except Exception:  # noqa: BLE001
         pass
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
+    kv_res = getattr(s, "kv_resident", None)
+    if kv_res is None and isinstance(getattr(s, "extra", None), dict) and "--kv-resident" in s.extra:
+        try:
+            kv_res = int(str(s.extra["--kv-resident"]).strip())
+        except ValueError:
+            kv_res = None
+    if backend == "metal":
+        if kv_res is not None:
+            print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
+        kv_res = None
     args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
+            (["--kv-resident", str(int(kv_res))] if kv_res is not None else []) +
+            (["--hy4-peer-device", "1"] if backend == "cuda" and s.gpus and len(s.gpus) == 2 else []) +
             (["--parallel", str(parallel)] if parallel > 1 else []) +
-            (["--hy4-peer-device", "1"] if s.gpus and len(s.gpus) >= 2 else []) +
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
             (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
               "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
-    user_args = _extract_user_args(s)
+    user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"}) if backend == "metal" else _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash"
     return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": backend,
             "model_name": mname, "tokenizer": str(pack / "tokenizer"),
             **({"hy4_gguf_build": build} if build else {}),
+            **({"kv_resident": int(kv_res)} if kv_res is not None else {}),
             "header_fingerprint": header_fingerprint(model),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args,

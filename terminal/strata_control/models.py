@@ -1332,14 +1332,37 @@ def plan_import(raw_path: str) -> dict:
             messages.append(nemochonk_family.gguf_unsupported_words(shards[0] if shards else None))
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
-        if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
-            candidate = {"family": "hy4-flash", "model": "Q4_K_M", "expected_expert_types": ["Q4_K", "Q6_K", "Q8_0", "BF16"]}
-        elif observed_experts and observed_experts <= {"IQ2_XXS", "IQ3_XXS", "BF16"} and "IQ3_XXS" in observed_experts:
+        _hy4_valid = {"IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL",
+                      "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"}
+        _shard_name = shards[0].name if shards else ""
+        _m_name = re.search(r"hy4\.?1-flash-([A-Za-z0-9_.-]+?)(?:-000\d\d-of-000\d\d)?\.gguf$", _shard_name, re.I)
+        _named_build = _m_name.group(1) if _m_name else ""
+        _named_up = _named_build.upper()
+        if observed_experts and observed_experts <= {"Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"} and ("Q4_K" in observed_experts or "Q5_K" in observed_experts):
+            candidate = {"family": "hy4-flash", "model": "Q4_K_M", "expected_expert_types": sorted(observed_experts | {"Q4_K", "Q5_K", "Q6_K", "Q8_0", "BF16"})}
+        elif observed_experts and observed_experts <= {"IQ2_XXS", "IQ3_XXS", "BF16"} and "IQ3_XXS" in observed_experts and _named_up != "IQ2_M":
             candidate = {"family": "hy4-flash", "model": "IQ2_CH", "expected_expert_types": ["IQ2_XXS", "IQ3_XXS", "BF16"]}
         elif observed_experts and observed_experts <= {"Q4_K", "IQ2_XXS", "BF16"} and "IQ2_XXS" in observed_experts:
             candidate = {"family": "hy4-flash", "model": "IQ2_AH", "expected_expert_types": ["Q4_K", "IQ2_XXS", "BF16"]}
-        elif observed_experts and observed_experts <= {"Q3_K", "Q4_K", "BF16"} and "Q3_K" in observed_experts:
+        elif observed_experts and observed_experts <= {"Q3_K", "Q4_K", "BF16"} and "Q3_K" in observed_experts and _named_up not in ("IQ3_S", "IQ3_XXS", "IQ2_M"):
             candidate = {"family": "hy4-flash", "model": "Q3_K", "expected_expert_types": ["Q3_K", "Q4_K", "BF16"]}
+        elif observed_experts and observed_experts <= _hy4_valid:
+            # Plan 3 V1/V4: Xylolabs & mixed-layer Hy4.1-Flash GGUFs (IQ4_XS, IQ3_S, IQ3_XXS, IQ2_M, Q4_K_M with Q5_K)
+            if _named_up in ("IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_M", "Q4_K_M", "Q3_K_M", "Q4_K_S", "Q5_K_M", "Q6_K", "Q8_0"):
+                inferred = _named_up
+            elif "IQ4_XS" in observed_experts:
+                inferred = "IQ4_XS"
+            elif "IQ3_S" in observed_experts:
+                inferred = "IQ3_S"
+            elif "IQ3_XXS" in observed_experts and ("IQ2_S" in observed_experts or "IQ2_XXS" in observed_experts):
+                inferred = "IQ2_M" if "IQ2_S" in observed_experts else "IQ3_XXS"
+            elif "IQ2_S" in observed_experts or "IQ2_XXS" in observed_experts or "Q2_K" in observed_experts:
+                inferred = "IQ2_M"
+            elif "IQ3_XXS" in observed_experts:
+                inferred = "IQ3_XXS"
+            else:
+                inferred = "Q4_K_M"
+            candidate = {"family": "hy4-flash", "model": inferred, "expected_expert_types": sorted(_hy4_valid)}
         if candidate is not None and not hy4_gguf_runs_here():
             candidate = None
             issues.append("hy4_flash_gguf_needs_nvidia")

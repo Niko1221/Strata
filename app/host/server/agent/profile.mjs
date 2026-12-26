@@ -245,8 +245,9 @@ export const NEMOCHONK_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'low', me
 /** Meta Muse-Glimmer 1.5 has four ATEM reasoning levels: low (8), medium (32), high (256), xhigh (512, default). */
 export const GLIMMER_LOCAL_EFFORTS = Object.freeze({ off: 'low', low: 'low', medium: 'medium', high: 'high', max: 'xhigh' });
 export const DSV41_LOCAL_EFFORTS = Object.freeze({ off: 'none', low: 'low', medium: 'medium', high: 'high', max: 'max' });
-export const isQwen4ModelId = id => /^qwen4-35b-a3b/i.test(String(id ?? ''));
+export const isQwen4ModelId = id => /^(?:qwen\/)?qwen4(?:-35b-a3b|exp)?(?:[-_.]|$)/i.test(String(id ?? ''));
 export const QWEN4_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'low', medium: 'high', high: 'high', max: 'xhigh' });
+export const QWEN4_EFFORT_API_LEVELS = Object.freeze({ ...QWEN4_LOCAL_EFFORTS, off: 'none' });
 /** The menu's words to the Harness's level names. */
 export const EFFORT_LEVEL = Object.freeze({ off: 'off', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', max: 'max' });
 /**
@@ -275,7 +276,7 @@ export function connectionReasoningEfforts(conn, model) {
     case 'strata': return isQwen4ModelId(model.id) ? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS;
     case 'openrouter': return OPENROUTER_EFFORTS;
     case 'deepseek': return DEEPSEEK_EFFORTS;
-    case 'effort': return EFFORT_API_LEVELS;
+    case 'effort': return conn.reasoningFormat === 'effort' && isQwen4ModelId(model.id) ? QWEN4_EFFORT_API_LEVELS : EFFORT_API_LEVELS;
     default: return null;
   }
 }
@@ -380,7 +381,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     const isInklingModel = inst.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(inst.modelId ?? ''));
     const isHy4Model = inst.arch === 'hy4flash' || /^hy4-flash/i.test(String(inst.modelId ?? ''));
     const isLingModel = inst.arch === 'ling32' || /^ling-3\.2-air/i.test(String(inst.modelId ?? ''));
-    const isQwen4Model = inst.arch === 'qwen4exp_q4_lite' || isQwen4ModelId(inst.modelId);
+    const isQwen4Model = ['qwen4exp_q4_lite', 'qwen4exp', 'qwen4'].includes(String(inst.arch ?? '').toLowerCase()) || isQwen4ModelId(inst.modelId);
     const isNemoModel = inst.arch === 'nemochonk' || /^nemochonk/i.test(String(inst.modelId ?? ''));
     const isGlimmerModel = inst.arch === 'muse-glimmer' || /^(?:muse-glimmer|glimmer-)/i.test(String(inst.modelId ?? ''));
     const isDsv41Model = /^deepseek/i.test(String(inst.arch ?? '')) || /^deepseek(?:-v4\.1-flash|41)/i.test(String(inst.modelId ?? ''));

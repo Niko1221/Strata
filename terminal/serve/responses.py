@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 
-from serve.frontend import Event, WRITTEN_CALLS, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs
+from serve.frontend import Event, WRITTEN_CALLS, _late_system_to_user, _name_tool_results, _parts_of, cut_arguments, declared_parameters, effort_kwargs, safe_json_dumps
 
 ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -882,12 +882,12 @@ class Assembler:
                 out += self._open(self._call_item(ev))
                 item = self.item
                 if item["type"] == "function_call":
-                    item["arguments"] = json.dumps(ev.call.arguments, ensure_ascii=False)
+                    item["arguments"] = safe_json_dumps(ev.call.arguments, ensure_ascii=False)
                     out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                           output_index=self.index, delta=item["arguments"]))
             if item["type"] == "custom_tool_call":
                 value = ev.call.arguments.get("input") if isinstance(ev.call.arguments, dict) else None
-                item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
+                item["input"] = value if isinstance(value, str) else safe_json_dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
             elif item["type"] == "tool_search_call":    # the client reads an object, sent whole: no argument deltas

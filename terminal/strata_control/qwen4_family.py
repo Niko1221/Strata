@@ -993,14 +993,45 @@ def is_strix_halo(backend=None, *, env: dict | None = None, archs=None) -> bool:
 #: inside the band as the switch off (see STRATA_HALO_Q4_EXACT / STRATA_RDNA23_EXACT in docs/SETTINGS.md); the engine itself stays opt-in for a bare command line.
 HALO_EXACT_ENV = {"STRATA_HALO_Q4": "1", "STRATA_HALO_Q4_EXACT": "1"}
 RDNA23_EXACT_ENV = {"STRATA_RDNA23": "1", "STRATA_RDNA23_EXACT": "1"}
-RDNA3_EXACT_ARCH = "gfx1100"      # gfx1101 / gfx1102 (RX 7800 / 7700 / 7600) and RDNA2 are not measured: nothing for them
+XTX_Q4_ENV = {"STRATA_XTX_Q4": "1"}
+RDNA3_EXACT_ARCH = "gfx1100"
+RDNA2_GGUF_EXACT_ARCHS = ("gfx1030", "gfx1031")  # X5: RX 6700-6950 XT (Navi 21/22); now safely decoupled from R4 in C++
 
 
-def exact_default_env(backend=None, *, env: dict | None = None, archs=None, components=None) -> dict[str, str]:
-    """The engine environment a .strata build gets by default: {STRATA_HALO_Q4, STRATA_HALO_Q4_EXACT} = 1 on a matched Strix Halo, {STRATA_RDNA23, STRATA_RDNA23_EXACT} = 1 when every HIP card is a supported gfx1100 (RX 7900 XT / XTX, excluding RX 7900 GRE #10593),
-    {} everywhere else (CUDA, Metal, SYCL, gfx1101 / gfx1102 / gfx1201 / gfx1031, a mixed set of cards, a card the Control cannot read), and {} without an installed engine >= ENGINE_FEATURE_MIN["exact_defaults"].
-    env is the environment the start already has (the process's and the config's): a name of the pair in it, whatever its value (STRATA_HALO_Q4=0 included), is the person's choice and the pair is left alone.
-    Never raises."""
+def _is_rx7900_xtx_card() -> bool:
+    """True when the detected HIP gfx1100 card is specifically an RX 7900 XTX (96 CUs / 48 WGPs / >=22 GiB)."""
+    try:
+        from strata_control import engine_component as ec
+        if _on_windows():
+            adapters = [a for a in ec.windows_display_adapters() if a.get("vendor") == "1002"]
+            for a in adapters:
+                name = str(a.get("name") or "").lower()
+                if "7900 xtx" in name:
+                    return True
+            return False
+        cards = ec.hip_cards_present()
+        if not cards:
+            return False
+        for c in cards:
+            if str(c.get("arch") or "").lower().split(":", 1)[0] != RDNA3_EXACT_ARCH:
+                continue
+            name = str(c.get("name") or "").lower()
+            cus = int(c.get("cus") or 0)
+            vram = float(c.get("vram_gb") or 0.0)
+            if "7900 xtx" in name or (cus in (48, 96) and vram >= 22.0):
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def exact_default_env(backend=None, *, env: dict | None = None, archs=None, components=None, is_gguf: bool = False) -> dict[str, str]:
+    """The engine environment a Qwen4 build gets by default on HIP (engine >= ENGINE_FEATURE_MIN["exact_defaults"]):
+    - Matched Strix Halo (`gfx1151`): `{STRATA_HALO_Q4: "1", STRATA_HALO_Q4_EXACT: "1"}`
+    - RX 7900 XTX (`gfx1100`) on GGUF (X5): `{STRATA_XTX_Q4: "1"}`
+    - RX 7900 XT (`gfx1100`, excluding RX 7900 GRE #10593): `{STRATA_RDNA23: "1", STRATA_RDNA23_EXACT: "1"}`
+    - RDNA2 (`gfx1030`/`gfx1031`, RX 6700-6950 XT) on GGUF (X5): `{STRATA_RDNA23: "1", STRATA_RDNA23_EXACT: "1"}`
+    User-provided keys in `env` (`=0` included) always win. Never raises."""
     try:
         if str(backend or "").strip().lower() != "hip" or not engine_has("exact_defaults", components):
             return {}
@@ -1010,8 +1041,15 @@ def exact_default_env(backend=None, *, env: dict | None = None, archs=None, comp
             return {}
         if all(a == STRIX_HALO_ARCH for a in detected):
             return {} if any(k in have for k in HALO_EXACT_ENV) or not _strix_halo_cards_ok() else dict(HALO_EXACT_ENV)
+        rdna_names = (*RDNA23_EXACT_ENV, *XTX_Q4_ENV)
         if all(a == RDNA3_EXACT_ARCH for a in detected):
-            return {} if any(k in have for k in RDNA23_EXACT_ENV) or not _rdna3_exact_cards_ok() else dict(RDNA23_EXACT_ENV)
+            if any(k in have for k in rdna_names) or not _rdna3_exact_cards_ok():
+                return {}
+            if is_gguf and _is_rx7900_xtx_card():
+                return dict(XTX_Q4_ENV)
+            return dict(RDNA23_EXACT_ENV)
+        if is_gguf and all(a in RDNA2_GGUF_EXACT_ARCHS for a in detected):
+            return {} if any(k in have for k in rdna_names) else dict(RDNA23_EXACT_ENV)
         return {}
     except Exception:                                        # noqa: BLE001
         return {}

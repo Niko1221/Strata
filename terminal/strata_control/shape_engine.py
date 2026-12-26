@@ -907,7 +907,11 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     have = newest_version(shape, components)
     name = shown(shape, title)
     no_auto_raw = os.environ.get("STRATA_NO_AUTO_UPDATE")
-    in_container = Path("/.dockerenv").is_file() or str(os.environ.get("STRATA_CONTAINER") or "").strip().lower() in ("1", "true", "yes")
+    in_container = (
+        Path("/.dockerenv").is_file()
+        or str(os.environ.get("STRATA_CONTAINER") or "").strip().lower() in ("1", "true", "yes")
+        or str(os.environ.get("STRATA_IN_DOCKER") or "").strip().lower() in ("1", "true", "yes")
+    )
     no_auto = (str(no_auto_raw).strip().lower() in ("1", "true", "yes")) if no_auto_raw is not None and str(no_auto_raw).strip() != "" else in_container
     if automatic and have and no_auto:
         # #10274 / A25 (#8839): opt-out (and default inside container images) keeps the bundled engine version.

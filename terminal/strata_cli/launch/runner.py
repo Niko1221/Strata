@@ -416,12 +416,23 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
         cfg["args"] = args
         return cfg
     model_arg = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
-    if str(model_arg).lower().endswith(".strata"):             # one of our packs: ncx's flags (nemochonk_fit.PACK_ENGINE_FLAGS); an earlier build's PR-engine flags go
+    if str(model_arg).lower().endswith(".strata") or NF.is_gsqrco_path(model_arg):             # one of our packs or GSQ-RCO GGUFs: ncx's flags (nemochonk_fit.PACK_ENGINE_FLAGS); an earlier build's PR-engine flags go
         pf = NFIT.PACK_ENGINE_FLAGS
         for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--cpu-threads"):
             drop(gone)
         if s.context:
             put(pf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
+        if getattr(s, "kv_resident", None) is not None:
+            put(pf["kv_resident"], str(int(s.kv_resident)))
+            cfg["kv_resident"] = int(s.kv_resident)
+        if getattr(s, "kv_grow", None) is True:
+            args[:] = [a for a in args if a not in (pf["kv_grow"], pf["no_kv_grow"])]
+            args.append(pf["kv_grow"])
+            cfg["kv_grow"] = True
+        elif getattr(s, "kv_grow", None) is False:
+            args[:] = [a for a in args if a not in (pf["kv_grow"], pf["no_kv_grow"])]
+            args.append(pf["no_kv_grow"])
+            cfg["kv_grow"] = False
         if s.tier not in (None, ""):
             if NFIT.tier_flag(s.tier) != "auto":
                 cfg["nemochonk_tier"] = NFIT.tier_flag(s.tier)    # ncx plans the tiers itself: the word is the plan's and serve's, never a flag
@@ -569,10 +580,21 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
                     del args[at:at + (2 if at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
         elif s.vision in ("gpu", "cpu") and "--vision" in args:
             put("--vision-device", s.vision)
+        if getattr(s, "kv_resident", None) is not None:
+            put("--kv-resident", str(int(s.kv_resident)))
+        if getattr(s, "kv_grow", None) is True:
+            args[:] = [a for a in args if a not in ("--kv-grow", "--no-kv-grow")]
+            args.append("--kv-grow")
+        elif getattr(s, "kv_grow", None) is False:
+            args[:] = [a for a in args if a not in ("--kv-grow", "--no-kv-grow")]
+            args.append("--no-kv-grow")
         cfg["args"] = args
         return cfg
     if s.context:
         put("--context" if cfg.get("arch") == "hy4-flash" else "--max-context", str(int(s.context)))
+    if getattr(s, "kv_resident", None) is not None:
+        put("--kv-resident", str(int(s.kv_resident)))
+        cfg["kv_resident"] = int(s.kv_resident)
     if "--engram" in args or s.family == "inkling-2-mini" or str(cfg.get("arch") or "").lower() == "inkling2_loop":  # native .strata engines (strata-hy4, strata-inkling): context + Vision shard (--vision <file>)
         if s.vision == "off" and "--vision" in args:
             at = args.index("--vision")
@@ -673,14 +695,24 @@ def apply_cards(cfg: dict, gpus: "list[int] | dict | None") -> None:
                  or exe_low.startswith(("strata-hy4", "strata-inkling")))
     q36 = cfg.get("arch") == "qwen35moe"               # its own engine path (OWN_PATH_FAMILIES): --peer-device, not --layer-split
     hy4f = cfg.get("arch") == "hy4-flash"              # Hy4.1-Flash direct-GGUF: --hy4-peer-device 1, not --layer-split
+    non_split_multi = q36 or hy4f or cfg.get("arch") in ("nemochonk", "muse-glimmer")
     if isinstance(gpus, dict):
         for k in ("gpu", "gpu_order", "gpu_none", "gpu_roles", "gpu_cards"):
             cfg.pop(k, None)
         cfg.update(gpus)
         cfg["gpus_asked"] = True
         cfg.pop("hip_ordinal", None)
-        on = gpus.get("gpu")
-        if isinstance(on, list) and len(on) > 1 and not native_ep and not q36 and not hy4f:
+        on = cfg.get("gpu")
+        # #8540: gpu_roles.mirror orders [helper, ..., main] for --layer-split (Main last).
+        # Engines without --layer-split (peer-device / non-split) run the model on ordinal 0, so Main goes FIRST.
+        if non_split_multi and isinstance(on, list) and len(on) > 1 and isinstance(cfg.get("gpu_roles"), dict):
+            main_key = next((k for k, r in cfg["gpu_roles"].items() if str(r).lower() == "main"), None)
+            if main_key is not None and str(main_key).isdigit():
+                main_id = int(main_key)
+                if main_id in on and on[0] != main_id:
+                    on = [main_id] + [i for i in on if i != main_id]
+                    cfg["gpu"] = on
+        if isinstance(on, list) and len(on) > 1 and not native_ep and not non_split_multi:
             cfg["layer_split"] = cfg.get("layer_split") or "auto"
         else:
             cfg.pop("layer_split", None)

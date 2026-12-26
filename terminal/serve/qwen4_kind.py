@@ -443,13 +443,19 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3 for GGUF, 2 for main-route tiers)
             if main_conv and spec_k == 2:
                 spec_k = None                                                       # setup writes 2 into every main-route config (the old default): the main route's own depth rule decides (MAIN_SPEC_DEEP)
-            if gguf:
-                from strata_control import user_args
-                # Only an explicit depth overrides the sidecar. The generated plain --spec 2 is not a choice.
-                for group in user_args.groups(user_args.capture(cfg)):
-                    if group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
-                        spec_k = int(group[1])
             min_p = cfg.get(qwen4_family.MTP_MIN_P_CONFIG_KEY)                      # the config's --spec-min-p (gguf_spec_args falls back to 0.5 unless it is a number in [0, 1])
+            from strata_control import user_args
+            # #7970: preserve explicit user --spec-min-p (just like --spec) instead of overwriting with 0.5
+            for group in user_args.groups(user_args.capture(cfg)):
+                if gguf and group[0] == "--spec" and len(group) == 2 and group[1].isdecimal():
+                    spec_k = int(group[1])
+                elif group[0] == "--spec-min-p" and len(group) == 2:
+                    try:
+                        parsed_min_p = float(group[1])
+                    except ValueError:
+                        parsed_min_p = None
+                    if parsed_min_p is not None and 0.0 <= parsed_min_p <= 1.0:
+                        min_p = parsed_min_p
             mtp_q4 = cfg.get(qwen4_family.MTP_Q4_CONFIG_KEY)                        # the config's --mtp-q4 word (head | proj | all), if any
             resolved_exe = _resolve_exe_path(exe, cfg) if main_conv else None
             main_deep = (qwen4_family.main_spec_deep_backend(be, archs=engine_card_archs(cfg) if be == "hip" else None, exe=resolved_exe)
@@ -781,13 +787,16 @@ def with_linux_prefill_cpu_share_env(cfg: dict, args: list, env: dict, *, avail_
 
 
 def with_exact_default_env(cfg: dict, env: dict, *, archs=None, announce: bool = True) -> dict:
-    """env with the EXACT switches of the card for a .strata build (Compact / Balanced / Ultra on the main engine, HIP, engine >= 0.1.76): STRATA_HALO_Q4=1 + STRATA_HALO_Q4_EXACT=1 on a matched Strix Halo,
-    STRATA_RDNA23=1 + STRATA_RDNA23_EXACT=1 on a gfx1100 (qwen4_family.exact_default_env).  Called after the config's own env entries went into env: a name of either pair in env, from the person's shell or the
-    config (STRATA_HALO_Q4=0 included), leaves the pair alone.  Nothing for the GGUF build, another backend or another card."""
-    if not is_strata_build(cfg):
+    """env with the EXACT switches of the card for Qwen4 builds (both `.strata` and GGUF, HIP, engine >= 0.1.76; X5):
+    - Strix Halo (`gfx1151`): `STRATA_HALO_Q4=1` + `STRATA_HALO_Q4_EXACT=1`
+    - RX 7900 XTX (`gfx1100`, GGUF): `STRATA_XTX_Q4=1`
+    - RX 7900 XT (`gfx1100`, non-GRE) & GGUF RDNA2 (`gfx1030`/`gfx1031`, RX 6700-6950 XT): `STRATA_RDNA23=1` + `STRATA_RDNA23_EXACT=1`
+    Called after the config's own env entries went into env: any name already present in env (from the person's shell or
+    the config, `=0` included) leaves the pair alone."""
+    if not is_qwen4(cfg):
         return env
     from strata_control import qwen4_family
-    add = qwen4_family.exact_default_env(cfg.get("backend"), env=env, archs=archs)
+    add = qwen4_family.exact_default_env(cfg.get("backend"), env=env, archs=archs, is_gguf=not is_strata_build(cfg))
     if add:
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {EXACT_DEFAULT_NOTE.format(names=' '.join(sorted(add)))}", flush=True)

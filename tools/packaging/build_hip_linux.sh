@@ -173,6 +173,42 @@ for f in "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip"; do
 done
 symbols_keep elf "$SRC" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$PKGVER-linux-x86_64-hip-$V" "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip" >> "$S" 2>&1; chk $? "symbols kept"   # (owner decision 2026-11-25: outside the package)
 if [ -n "${SHAPE:-}" ]; then shape_check "$STAGE/strata" >> "$S" 2>&1; chk $? "shape $SHAPE"; fi
+# A5 (#11491): populate BUILD.json verify_max_t and kv_stream_chunk_guard from `strata --build-info`.
+BINFO=$(env LD_LIBRARY_PATH="$STAGE" "$STAGE/strata" --build-info 2>/dev/null || true)
+python3 - "$STAGE/BUILD.json" "${SHAPE:-}" "$BINFO" <<'PY'
+import json, sys
+p, shape, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+meta = json.load(open(p, encoding="utf-8"))
+probed = None
+for line in raw.splitlines():
+    line = line.strip()
+    if line.startswith("{") and line.endswith("}"):
+        try:
+            d = json.loads(line)
+            if isinstance(d, dict):
+                probed = d
+                break
+        except ValueError:
+            pass
+wmax = None
+kv_guard = False
+if isinstance(probed, dict):
+    v = probed.get("verify_max_t")
+    if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+        wmax = v
+        meta["verify_max_t"] = v
+    g = probed.get("kv_stream_chunk_guard")
+    kv_guard = (g is True) or (isinstance(g, int) and not isinstance(g, bool) and g >= 1) or (
+        isinstance(g, str) and g.strip().lower() in ("1", "true", "yes", "on")
+    )
+    if kv_guard:
+        meta["kv_stream_chunk_guard"] = True
+if shape == "q4_lite" and wmax is not None and wmax > 8 and not kv_guard:
+    sys.stderr.write(f"build_hip_linux.sh: q4_lite wide-window package (verify_max_t={wmax}) requires kv_stream_chunk_guard=1 from --build-info\n")
+    sys.exit(1)
+open(p, "w", encoding="utf-8").write(json.dumps(meta) + "\n")
+PY
+chk $? "build-info propagated"
 # the hipBLASLt version of this ROCm into BUILD.json, and the tuning tables of terminal/tools/hip that match it (architecture and version) into tuning/
 python3 tools/packaging/stage_tuning.py --stage "$STAGE" --archs "$ARCHLIST" --rocm "$HP" >> "$OUT/stage_tuning.log" 2>&1
 trc=$?; st "tuning tables rc=$trc: $(tail -n 1 "$OUT/stage_tuning.log")"; [ "$trc" = 0 ] || { st "ABORT tuning tables"; exit 1; }

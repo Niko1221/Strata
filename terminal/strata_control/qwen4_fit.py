@@ -307,14 +307,49 @@ GGUF_EXPERT_SLOTS_TOTAL = 10240
 GGUF_EXPERT_SLOTS_BY_VRAM = ((32.0, 10240), (16.0, 5800), (12.0, 3800), (10.0, 2700), (8.0, 1500))
 
 
-def gguf_expert_slots(vram_gib: float | None) -> int | None:
-    """About how many of the 10240 expert slots a discrete card of `vram_gib` holds (the largest row of GGUF_EXPERT_SLOTS_BY_VRAM it reaches); None below 8 GB or unknown.  Informational."""
+def gguf_expert_slots(vram_gib: float | None, build: str | None = None) -> int | None:
+    """About how many of the 10240 expert slots a discrete card of `vram_gib` holds.
+    #9055: scales by `build`'s own expert bytes when `build` is provided (exact table for UD-Q4_K_XL / build=None).
+    Returns None below 8 GB or when `vram_gib` is unknown. Informational."""
     if not vram_gib:
         return None
+    v = float(vram_gib)
+    if build is not None:
+        try:
+            if v >= gguf_vram_min_gib(build):
+                return GGUF_EXPERT_SLOTS_TOTAL
+        except Exception:  # noqa: BLE001
+            pass
+    base = None
     for floor, slots in GGUF_EXPERT_SLOTS_BY_VRAM:
-        if float(vram_gib) >= floor:
-            return slots
-    return None
+        if v >= floor:
+            base = slots
+            break
+    if base is None:
+        return None
+    if build is None:
+        return base
+    try:
+        ref_exp = max(1, GGUF_TRUNK_BYTES - STRATA_TRUNK_BYTES)
+        own_exp = max(1, gguf_trunk_bytes(build) - STRATA_TRUNK_BYTES)
+        if own_exp == ref_exp:
+            return base
+        scaled = int(round((base * (ref_exp / own_exp)) / 100.0)) * 100
+        return max(100, min(GGUF_EXPERT_SLOTS_TOTAL, scaled))
+    except Exception:  # noqa: BLE001
+        return base
+
+
+def gguf_ram_warn_gib(vram_gib: float | None, *, build: str | None = None, ple: str | None = None,
+                      ctx: int | None = None, mtp: bool = True, loop: bool = False,
+                      kv: str | None = None, ple_locked: bool = False) -> float:
+    """#9055: RAM threshold (GiB) below which setup warns for a discrete-card GGUF install.
+    Counts the PLE word table ONLY when locked in RAM (default: read/mapped from SSD) and uses
+    this build's own expert spill, avoiding false warnings on 64 GB PCs (which report ~61-63.9 GiB usable)."""
+    need = (gguf_trunk_bytes(build) + (gguf_mtp_bytes(build) if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
+    spill = max(0.0, need - float(vram_gib or 0.0))
+    ple_need = (gguf_ple_bytes(build, ple) / GIB) if ple_locked else 0.0
+    return spill + ple_need + ENGINE_RAM_RESERVE_GIB
 
 
 def strata_floor(build: str, backend: str | None = None) -> float | None:

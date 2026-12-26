@@ -2238,6 +2238,22 @@ def intel_plain(backend: str | None, model_name: str | None) -> bool:
                 and INTEL_PLAIN_PACKS.match(str(model_name or "").strip().lower()))
 
 
+def qwen4_r9700_win_split_blocks_df2(backend: str | None, archs: Any, args: list[Any] | None = None, *,
+                                     split: bool = False, platform: str | None = None) -> bool:
+    """#10020: Dual-R9700 (gfx1201) under Windows with DFlash2 + --layer-split crashes on the first request,
+    while MTP works. Check --layer-split in args (or split=True), never card count (idle cards appear in archs)."""
+    plat = _host_platform() if platform is None else platform
+    if not str(plat or "").lower().startswith("win"):
+        return False
+    if str(backend or "").strip().lower() != "hip":
+        return False
+    items = [str(a) for a in (args or ())]
+    if not (split or "--layer-split" in items):
+        return False
+    cards = [archs] if isinstance(archs, str) else list(archs or ())
+    return any(str(a).strip().lower() == "gfx1201" for a in cards)
+
+
 def qwen4_sycl_auto_dflash2(backend: str | None, archs: Any = None, *, engine: str | os.PathLike[str] | None = None) -> bool:
     """U1 (Intel Arc Battlemage): Auto enables DFlash2 for single-chat Qwen4 starts (-30% to -36% latency resident, +87% under spill, 100% lossless).
     Explicit non-Battlemage Intel archs (Alchemist acm-*/arc_a, Skylake, Xe3) stay on MTP/plain."""
@@ -2269,6 +2285,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
             return "dflash2"
         if asked != "dflash2":
             return "off" if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"
+        if qwen4_r9700_win_split_blocks_df2(backend, archs, args):
+            return "mtp"
         return "dflash2" if (ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs)
                              and engine_reads_qwen4_dflash2(engine)) else "mtp"
     if asked == "auto" and intel_plain(backend, model_name):
@@ -2316,6 +2334,8 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
             return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
         if not qwen4_arch_ok(backend, archs):
             return Decision(asked, "mtp", NOT_THIS_CARD) if have_mtp else Decision(asked, "off", NONE_HERE)
+        if qwen4_r9700_win_split_blocks_df2(backend, archs, args):
+            return Decision(asked, "mtp", NOT_HERE) if have_mtp else Decision(asked, "off", NONE_HERE)
         if not (ENGINE_SERVES_DFLASH2 and engine_reads_qwen4_dflash2(engine)):
             return Decision(asked, "mtp", NOT_SERVED) if have_mtp else Decision(asked, "off", NONE_HERE)
         reason = NOT_HERE if (blocked or not vocab_here) else NOT_DOWNLOADED if not qwen4_pack_ready(data_dir, engine) else ""
@@ -2647,7 +2667,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
                 vocab = None
             clean_args = strip_draft_flags(args)
-            blocked_q4 = blocked_by(clean_args, split=split, slots=slots, named=asked == "dflash2", backend=backend) or form == FORM_NONE
+            blocked_q4 = (blocked_by(clean_args, split=split, slots=slots, named=asked == "dflash2", backend=backend)
+                          or qwen4_r9700_win_split_blocks_df2(backend, archs, clean_args, split=split)
+                          or form == FORM_NONE)
             q4_mtp_here = True if cfg.get("qwen4_mtp") else mtp_ready(args)
             tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP
             decision = decide(asked, model_name=name, family=family, data_dir=data, backend=backend, archs=archs,

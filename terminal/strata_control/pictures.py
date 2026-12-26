@@ -114,7 +114,7 @@ def family_of(cfg: dict, gguf: Path | None, asked: str | None = None) -> str | N
         return "inkling-2-mini"
     if arch == "ling32" or "strata-ling32" in str(cfg.get("exe") or "").lower():
         return "ling-3.2-air"
-    if arch == "qwen4exp_q4_lite" or "strata-q4-lite" in str(cfg.get("exe") or "").lower():
+    if arch in ("qwen4exp", "qwen4exp_q4_lite") or "strata-q4-lite" in str(cfg.get("exe") or "").lower():
         return "qwen4-35b-a3b"
     if arch == "nemochonk" or "strata-nemochonk" in str(cfg.get("exe") or "").lower():
         return "nemochonk"

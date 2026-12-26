@@ -24,9 +24,8 @@ NVIDIA CARD CLASSES (NV_KQP_DEFAULT_ON / NV_KQP_MIN_MIB): one line per class (sm
   the W=8 SYCL packages and the switch stays off there, whatever the package says; a later Linux W=128 package needs a deliberate change here.  Same W=128 package rule.
   STRATA_KQP_B70_BURST_ADMIT is never set here (the engine
   has it off unless a person sets it).
-* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more) - ON from 0.2.34 X5 with a kqp_fix package (R9700_DEFAULT_ON; X4: dormant, the 3090 C16 crash is a
-  stale MtpDrafter prefill graph-exec handle in host code under the slim batch-MTP drafter that kqp_parallel_or_amd_batch() enables (generate.cpp), and STRATA_KQP_R9700 reaches the
-  same path; the kqp_fix packages carry the fix).  When on: STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
+* Radeon AI PRO R9700 (HIP, every card gfx1201, discrete, 30 GiB or more) - OFF by default (`R9700_DEFAULT_ON = False`, opt-in via `STRATA_KQP_R9700=1`), because release checks for the default did not pass.
+  When opted in or flipped on with a kqp_fix package: STRATA_KQP_R9700=1 + STRATA_KQP_R9700_EXACT=1, only for a K-quant GGUF tier
   (GGUF_TIERS_ON) and only with "parallel" 2 or more; the .strata tiers are listed in STRATA_TIERS_ON["r9700"], empty until KQP-AMD
   measures them (Ultra C1 was 12-27% slower).  The release rx9070 package is W=64 already: "verify_max_t" 64 or more when the key is there, else the engine version
   (ENGINE_FEATURE_MIN["kqp_r9700"]).
@@ -152,6 +151,8 @@ B70_SLOT_CAP = 16
 
 DEFAULT_NOTE = ("{what} runs the wide-window kernels for parallel chats by default ({names}; the exact mode); set {first}=0 in the run config's env "
                 "(or the environment) to turn it off")
+DEFAULT_NOTE_NVIDIA = ("{what} runs the wide-window kernels for parallel chats by default ({names}); set {first}=0 in the run config's env "
+                       "(or the environment) to turn it off")
 CAP_NOTE = ('"parallel": {n} - this {gb:.0f} GB card runs at most {cap} requests together with the wide windows (more ran it out of VRAM for window graphs); '
             "it will use {cap}. Set STRATA_KQP_PARALLEL=1 in the environment to ask for more, or =0 to turn the wide windows off")
 
@@ -415,7 +416,8 @@ def with_kqp_default_env(cfg: dict, args, env: dict, *, announce: bool = True, *
     env.update(dec.env)
     if announce:
         what = {"nvidia": "this NVIDIA card", "b70": "this Intel Arc Pro B70", "r9700": "this Radeon AI PRO R9700"}[dec.family]
-        print(f"[strata] Qwen4-35B-A3B: {DEFAULT_NOTE.format(what=what, names=' '.join(f'{k}={v}' for k, v in dec.env.items()), first=next(iter(dec.env)))}", flush=True)
+        note_tmpl = DEFAULT_NOTE_NVIDIA if dec.family == "nvidia" else DEFAULT_NOTE
+        print(f"[strata] Qwen4-35B-A3B: {note_tmpl.format(what=what, names=' '.join(f'{k}={v}' for k, v in dec.env.items()), first=next(iter(dec.env)))}", flush=True)
     return env
 
 

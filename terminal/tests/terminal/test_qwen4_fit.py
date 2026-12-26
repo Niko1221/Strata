@@ -552,10 +552,11 @@ class MtpSpecK(unittest.TestCase):
             self.assertEqual(QF.mtp_spec_k("NVIDIA GeForce RTX 4060 Ti"), 3)
 
     def test_the_elastic_kv_of_the_gguf_build(self):
-        # Q4-ELASTIC: --kv-resident (the Unsloth rule, gpu_fit.unsloth_kv_resident_default) when the card and the RAM are known and the context is 64K or more
+        # Q4-ELASTIC + A7.5 (#11370): --kv-resident applies on <= 16 GB (and 20 GB at >= 128K), NOT forced on >= 24 GB single-chat
         g = F.gguf_engine_args("/t/trunk", "/t/s2", ctx=131072, vram_gb=12, ram_gb=32)
         self.assertEqual(g[g.index("--kv-resident") + 1], "16384")
-        self.assertEqual(F.kv_resident_args(24, 64, 131072), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(16, 64, 131072), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(24, 64, 131072), [])                     # A7.5 (#11370): >= 24 GB single-chat does not force --kv-resident 32768
         self.assertEqual(F.kv_resident_args(12, 32, 8192), [])                      # a short context stays on the card
         self.assertEqual(F.kv_resident_args(12, 32, 32768), [])                     # 32K: the KV is 0.67 GiB, streaming it cost 17 % of the prefill (measured)
         self.assertEqual(F.kv_resident_args(12, 8, 131072), [])                     # no room in RAM

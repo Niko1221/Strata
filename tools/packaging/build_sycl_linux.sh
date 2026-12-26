@@ -118,7 +118,8 @@ if [ -n "${SYMBOLS_DIR:-}" ] && [ -f "$SYMBOLS_DIR/$pkg_sym/symbols.json" ]; the
   "$py" -c 'import hashlib, json, pathlib, sys; sj = pathlib.Path(sys.argv[1]); st = pathlib.Path(sys.argv[2]); d = json.loads(sj.read_text(encoding="utf-8")); [r.__setitem__("sha256", hashlib.sha256((st / r["file"]).read_bytes()).hexdigest()) for r in (d if isinstance(d, list) else d.get("files", [])) if (st / r.get("file", "")).is_file()]; sj.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")' "$SYMBOLS_DIR/$pkg_sym/symbols.json" "$stage"
 fi
 shape_check "$stage/strata"
-# A5 (#11491): populate BUILD.json verify_max_t from `strata --build-info` (falling back to STRATA_CMAKE_EXTRA for older binaries).
+# A5 (#11491): populate BUILD.json verify_max_t and kv_stream_chunk_guard from `strata --build-info`
+# (falling back to STRATA_CMAKE_EXTRA for verify_max_t on older binaries).
 binfo=$(env -i "$stage/strata" --build-info 2>/dev/null || true)
 wmax=$("$py" -c 'import json, sys
 try:
@@ -127,9 +128,26 @@ try:
     print(v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else "")
 except Exception:
     print("")' "$binfo")
+kv_guard=$("$py" -c 'import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    g = d.get("kv_stream_chunk_guard")
+    ok = (g is True) or (isinstance(g, int) and not isinstance(g, bool) and g >= 1) or (isinstance(g, str) and g.strip().lower() in ("1", "true", "yes", "on"))
+    print("1" if ok else "0")
+except Exception:
+    print("0")' "$binfo")
 [ -n "$wmax" ] || wmax=$(printf '%s\n' ${STRATA_CMAKE_EXTRA:-} | sed -n 's/^-DSTRATA_WINDOW_MAX_T\(:STRING\)\{0,1\}=\([0-9][0-9]*\)$/\2/p' | tail -1)
+if [ "${SHAPE:-}" = q4_lite ] && [ "${wmax:-0}" -lt 128 ]; then
+  echo "build_sycl_linux.sh: q4_lite SYCL package requires verify_max_t >= 128 (got ${wmax:-unset})" >&2
+  exit 1
+fi
+if [ "${SHAPE:-}" = q4_lite ] && [ "${wmax:-0}" -gt 8 ] && [ "${kv_guard:-0}" != "1" ]; then
+  echo "build_sycl_linux.sh: q4_lite wide-window package (verify_max_t=${wmax}) requires kv_stream_chunk_guard=1 from --build-info" >&2
+  exit 1
+fi
 window_json=""
 [ -z "$wmax" ] || window_json=", \"verify_max_t\": $wmax"
+[ "${kv_guard:-0}" != "1" ] || window_json="$window_json, \"kv_stream_chunk_guard\": true"
 # the KQP fixes the source carries (tools/packaging/kqp_fix.py, found in the code): the Control's KQP default needs "kqp_fix" too
 fix=$("$py" tools/packaging/kqp_fix.py sycl --repo "$repo") || { echo "build_sycl_linux.sh: kqp_fix.py failed" >&2; exit 1; }
 [ -z "$fix" ] || window_json="$window_json, \"kqp_fix\": $fix"

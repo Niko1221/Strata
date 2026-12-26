@@ -81,6 +81,47 @@ def crt_dir() -> Path | None:
     return hits[-1] if hits else None
 
 
+def _query_build_info(exe: Path, rocm_bin: Path, stage: Path) -> dict | None:
+    """A5 (#11491): ask `strata.exe --build-info` for verify_max_t / kv_stream_chunk_guard JSON."""
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join([str(stage), str(rocm_bin), env.get("PATH", "")])
+    try:
+        r = subprocess.run([str(exe), "--build-info"], capture_output=True, text=True, env=env, errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                data = json.loads(line)
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+    return None
+
+
+def _propagate_build_info(meta: dict, probed: dict | None, shape: str | None = None) -> None:
+    """Propagate verify_max_t and strict JSON boolean kv_stream_chunk_guard into BUILD.json meta."""
+    wmax = None
+    kv_guard = False
+    if isinstance(probed, dict):
+        v = probed.get("verify_max_t")
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            wmax = v
+            meta["verify_max_t"] = v
+        g = probed.get("kv_stream_chunk_guard")
+        kv_guard = (g is True) or (isinstance(g, int) and not isinstance(g, bool) and g >= 1) or (
+            isinstance(g, str) and g.strip().lower() in ("1", "true", "yes", "on")
+        )
+        if kv_guard:
+            meta["kv_stream_chunk_guard"] = True
+    if shape == "q4_lite" and wmax is not None and wmax > 8 and not kv_guard:
+        sys.exit(f"package_windows.py: q4_lite wide-window package (verify_max_t={wmax}) requires kv_stream_chunk_guard=1 from --build-info")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build", required=True, type=Path)
@@ -213,6 +254,9 @@ def main() -> int:
     fix = kqp_fix.level("hip", ROOT.parent)
     if fix is not None:                                 # the source carries the KQP fixes: the Control's R9700 KQP default needs the mark
         meta[kqp_fix.KEY] = fix
+    # A5 (#11491): propagate verify_max_t and strict JSON boolean kv_stream_chunk_guard from `strata.exe --build-info`.
+    probed = _query_build_info(stage / "strata.exe", stage / "rocm" / "bin", stage) if (stage / "strata.exe").is_file() else None
+    _propagate_build_info(meta, probed, shape=os.environ.get("SHAPE") or None)
     (stage / "BUILD.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     # the hipBLASLt tuning tables of tools/hip for these archs and exactly this hipBLASLt version, in tuning/ (strata_control/hipblaslt_tuning.py):
     # the engine start points STRATA_HIPBLASLT_TUNING at the one for the card; an arch without a table keeps plain hipBLAS
