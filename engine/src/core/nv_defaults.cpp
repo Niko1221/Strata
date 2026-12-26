@@ -100,6 +100,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
+            {"STRATA_PF_FUSED_KQD", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
@@ -149,12 +150,21 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_HC_BF16TC", "1"});
             t.push_back({"STRATA_K256_CPASYNC", "1"});
             // #10804: STRATA_PF_GEMM_W8A8=1 breaks 128K deep-context needle recall on sm_86 (4/5 vs 5/5); keep opt-in only.
+            t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
+            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
             t.push_back({"STRATA_PA_I8_TR", "1"});
             t.push_back({"STRATA_DQ_FAST", "1"});
             t.push_back({"STRATA_Q8_V70", "1"});
             t.push_back({"STRATA_MMVQ_IL_86Q", "1"});
             t.push_back({"STRATA_ATTN_PF", "1"});
             t.push_back({"STRATA_UC_SWZ", "1"});
+#if defined(_WIN32)
+            // R3: bring Windows CUDA >=64-SM cards (RTX 3080/3090/A6000) to Linux GDN_TC parity (+4.4..+5.7%, R2 20/20 needles).
+            if (main_sm_count >= 64) {
+                t.push_back({"STRATA_GDN_TC", "1"});
+                t.push_back({"STRATA_GDN_CONVL2", "2"});
+            }
+#endif
             if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
@@ -207,6 +217,13 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         }
 #endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
+#if defined(_WIN32)
+        // R3: bring Windows CUDA >=64-SM Ada cards (RTX 4080/4090/L40S; excludes <64-SM 4060/4070) to Linux GDN_TC parity.
+        if (main_sm_count >= 64) {
+            t.push_back({"STRATA_GDN_TC", "1"});
+            t.push_back({"STRATA_GDN_CONVL2", "2"});
+        }
+#endif
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::Hopper) {
@@ -222,6 +239,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_LFUSE", "1"},
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_PF_FUSED_KQ", "1"},
+            {"STRATA_PF_FUSED_KQD", "1"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_HC_BF16TC", "1"},
             {"STRATA_K256_CPASYNC", "1"},
@@ -313,7 +332,21 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_PF_PRUNE_39", "1"});
             // CUDA 13.0 sm_120 (170 SMs): double-stage fused GDN conv+scan (strictly guarded by qualify_schedule).
             if (cudart_version >= 13000) t.push_back({"STRATA_PF_GDN_DOUBLE_STAGE", "1"});
+        } else if (!bw_big) {
+            // BW_SMALL (RTX 5080 / 5070 Ti / 5070 / 5060 Ti / PRO 5000, < 160 SMs): strictly separate from BW_BIG.
+            // R3 RTX 5080 silicon-verified (+3.6..+4.3% at 4K/16K on Q3_K_XXS and UD-IQ4_XS, lower KL vs FP16, 0 extra VRAM);
+            // PF_MXFP8 / PF_MXFP8_MOE stay OFF on BW_SMALL (slower at 4K + 3 GiB VRAM cost on 16 GB cards).
+            t.push_back({"STRATA_PF_R16", "1"});
+            t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
+            t.push_back({"STRATA_PF_FUSE_INJECT", "1"});
         }
+#if defined(_WIN32)
+        // R3: bring Windows CUDA >=64-SM Blackwell cards (RTX 5070 Ti/5080/5090/PRO 5000/6000) to Linux GDN_TC parity.
+        if (main_sm_count >= 64) {
+            t.push_back({"STRATA_GDN_TC", "1"});
+            t.push_back({"STRATA_GDN_CONVL2", "2"});
+        }
+#endif
 #ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_Q4_D_PDL", "1"});
@@ -338,7 +371,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::Turing) {
-        // Turing with FP16 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75).
+        // Turing with FP16/INT8 tensor cores (RTX 20 / TITAN RTX / Quadro RTX / Tesla T; sm_75, excludes GTX 16).
+        // R4: #9285 fused IMMA downs (+16% @ 4K / +5.4% @ 16K vs FP16 TC and +38..+40% vs int8 on UD-IQ3_XXS, lower KL);
+        // Q2_K/Q3_K stay on HMMA_GROUPED FP16 TC (EXPERT_I8_KQUANTS=2 measured 2.2x slower at 16K on RTX 2080 Ti).
         if (!sm75_tensor_cores || off("STRATA_SM75_PERF") || defaults026) return t;
         t = {
             {"STRATA_BF16_TC", "1"},
@@ -347,6 +382,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_DQ_FAST", "1"},
             {"STRATA_Q8_V70", "1"},
             {"STRATA_HMMA_GROUPED", "1"},
+            {"STRATA_PF_FUSED", "1"},
+            {"STRATA_PF_FUSED_SM75", "1"},
+            {"STRATA_PF_FUSED_KQ", "1"},
         };
     } else if (ac == NvArchClass::Volta) {
         // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70).
@@ -405,13 +443,18 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PLE_COMPACT", "1"},
             {"STRATA_PASCAL_DP4A", "1"},
             {"STRATA_DQ_FAST", "1"},
+            {"STRATA_EXPERT_I8_KQUANTS", "2"},
         };
     } else if (ac == NvArchClass::Gb10) {
-        // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory, sm_121).
+        // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory, sm_121): strictly separate from BW_BIG/BW_SMALL.
+        // U5 + R5: tile-3 int8 experts (bit-exact +2%) and fused KQ downs (Q4_K/Q5_K/Q6_K + R5c IQ3_S/Q4_K, IQ4_XS/Q5_K).
+        // EXPERT_I8_KQUANTS=2 and PF_GEMM_W8A8=1 stay opt-in (FP16 TC beat dp4a at 16K on Blackwell without KQP; R2 KL gate on W8A8).
         if (off("STRATA_SM121_PERF") || defaults026) return t;
         t = {
             {"STRATA_PF_FUSED", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
+            {"STRATA_PF_FUSED_KQD", "1"},
+            {"STRATA_I8_TM", "3"},
             {"STRATA_HC_UPMIX", "1"},
             {"STRATA_SIDE_MIXER", "2"},
             {"STRATA_SPEC_COST", "1"},

@@ -2202,6 +2202,7 @@ struct Prefill::Impl {
         float *mixed = nullptr, *acc = nullptr, *inj = nullptr, *R = nullptr, *w = nullptr;
         uint16_t* mixed_h = nullptr;         // the FFN half's FP16 rows (the FP16 path's inputs, port 2026-10-24)
         uint8_t* xa = nullptr;               // the FFN half's int8 rows per token (fused::quantize_act_native), when a layer's groups run fused
+        void* i8_xq = nullptr;               // the FFN half's q8_1 rows per token (native_expert_i8_quantize), when a layer's groups run int8 (may alias xa)
         float* xr = nullptr;                 // Q4S (.strata): FWHT-128 rotated FFN input rows [S, N]
         int32_t *ids = nullptr, *tab = nullptr;
         size_t tab_n = 0;
@@ -11463,11 +11464,14 @@ constexpr int64_t kLmDefaultOnTokens = 32768;
 // u_rows (rows) | u_w (rows), E = the most entries a layer can split into
 int64_t lm_entries_max(int64_t rows, int64_t G) { return NE + rows / std::max<int64_t>(G, 1) + 2; }
 int64_t lm_table_ints(int64_t rows, int64_t G) { return 5 * rows + 3 * lm_entries_max(rows, G); }
-uint64_t lm_dev_bytes_calc(int64_t s, int64_t T, int64_t G, bool r_dev, bool fz, bool q4s = false) {
+uint64_t lm_dev_bytes_calc(int64_t s, int64_t T, int64_t G, bool r_dev, bool fz, bool q4s = false, bool i8 = false) {
     const uint64_t per = (uint64_t) (2 * N + HC + 2 * K) * 4 + (uint64_t) N * 2 + (r_dev ? (uint64_t) D * 4 : 0) +
                          (q4s ? (uint64_t) N * 4 : 0);
+    const uint64_t act_b = std::max<uint64_t>(
+        fz ? (uint64_t) fused::act_bytes(s, N) : 0ULL,
+        i8 ? (uint64_t) s * (uint64_t) (N / 32) * 36ULL : 0ULL);
     return (uint64_t) s * per + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
-           (r_dev ? 0 : (uint64_t) T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0) +
+           (r_dev ? 0 : (uint64_t) T * D * 4 + 256) + (act_b > 0 ? act_b + 256 : 0) +
            (q4s ? 256 : 0);
 }
 #ifdef STRATA_RTX30_CUDA
@@ -11495,6 +11499,26 @@ bool lm_fused_layer(int64_t l, bool group_scratch) {
     if (!mp.layer[(size_t) l] && !((!mmq::built() || fp8_ok) && mp.any && mp.fo[(size_t) l])) return false;
     return fused::native_supported(f.gu_type, f.d_type) || fp8_ok;
 #endif
+}
+// R4: layer-major spill int8 path (native_expert_i8) for layers not taken by Q4S or fused native kernels.
+bool lm_i8_layer(int64_t l, bool group_scratch) {
+    static const bool group_env = [] {
+        const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (group_scratch || !group_env) return false;
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || l < 0 || l >= (int64_t) lay.fmt.size()) return false;
+    const auto& f = lay.fmt[(size_t) l];
+#if defined(STRATA_HAVE_Q4S)
+    if (f.gu_type == strata::core::kNativeTypeQ4s || f.d_type == strata::core::kNativeTypeQ4s) return false;
+#endif
+    if (f.had_gu || f.had_d || f.tail_off || f.n_embd != N || f.n_ff != kFF) return false;
+    if (lm_fused_layer(l, group_scratch)) return false;
+    if (strata::kernels::native_expert_i8_floor_gated()) return false;   // P100 unset default keeps FP16 from stream_all_min up
+    const strata::kernels::NativeExpertLayout i8_L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+    if (i8_L.up_off != f.up_off || i8_L.down_off != f.down_off || i8_L.bytes != f.bytes) return false;
+    return strata::kernels::native_expert_i8_prompt(i8_L, strata::kernels::kI8MinGroupEntries);
 }
 }  // namespace
 
@@ -11528,6 +11552,7 @@ void Prefill::lm_release() {
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R2 = nullptr;
     m.lm.mixed_h = nullptr;
     m.lm.xa = nullptr;
+    m.lm.i8_xq = nullptr;
     m.lm.xr = nullptr;
     m.lm.ids = m.lm.tab = nullptr;
     m.lm.S = 0;
@@ -11578,9 +11603,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     }
     const MmqPlan& mp = mmq_plan();
     if ((int64_t) mp.layer.size() < g.n_layers) { why = "the expert plan has fewer layers than the model"; return 0; }
-    // Classify each layer: Q4S (.strata), fused native, MMQ, or FP16 dequant, and validate required scratch buffers.
+    // Classify each layer: Q4S (.strata), fused native, int8 (R4), MMQ, or FP16 dequant, and validate required scratch buffers.
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
-    int64_t n_q4s = 0, n_fz = 0, n_mmq = 0, n_fp16 = 0;
+    int64_t n_q4s = 0, n_fz = 0, n_i8 = 0, n_mmq = 0, n_fp16 = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) { why = "a layer needs the WMMA tiles"; return 0; }
         bool is_q4s = false;
@@ -11600,20 +11625,29 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
             ++n_q4s;
         } else if (lm_fused_layer(l, m.group_cap > 0)) {
             ++n_fz;
+        } else if (lm_i8_layer(l, m.group_cap > 0)) {
+            ++n_i8;
         } else if (mp.layer[(size_t) l]) {
             ++n_mmq;
         } else {
             ++n_fp16;
         }
     }
-    if (m.fused_bufs && (n_mmq > 0 || n_fp16 > 0 || n_q4s > 0)) { why = "the fused expert layout with non-fused layers"; return 0; }
+    if (m.fused_bufs && (n_mmq > 0 || n_fp16 > 0 || n_q4s > 0 || n_i8 > 0)) { why = "the fused expert layout with non-fused layers"; return 0; }
     if (n_mmq > 0 && (!m.grp_gu || !m.grp_d || !m.Xq || !m.H || !m.Hq || !m.ids_identity)) { why = "the MMQ buffers are missing"; return 0; }
+    if (n_i8 > 0 && !m.ids_identity) { why = "the int8 expert identity table is missing"; return 0; }
     if (n_fp16 > 0) {
         bool dq_ok = true;
         for (int i = 0; i < DQ; ++i) dq_ok = dq_ok && m.dq_gu[i] && m.dq_d[i];
         if (!m.Xs || !m.Hh || !dq_ok) { why = "the FP16 expert path's buffers are missing"; return 0; }
     }
     if (!m.GU || !m.Dm || ((n_q4s > 0 || n_fz > 0) && !m.H)) { why = "the MoE buffers are missing"; return 0; }
+    if (n_i8 > 0 && m.i8_rec == nullptr && cudaMalloc((void**) &m.i8_rec, strata::prefill::i8grp::kRecBytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        m.i8_rec = nullptr;
+        why = "no memory for the int8 group record";
+        return 0;
+    }
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)
     if (n < min_s) { why = "a short prompt"; return 0; }
@@ -11638,6 +11672,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     // the MoE scratch caps a group's rows (STRATA_PF_GROUP_SCRATCH: GU/H/Hq hold group_cap rows, not T*K)
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
     const bool fz = n_fz > 0;
+    const bool i8 = n_i8 > 0;
     const bool q4s = n_q4s > 0;
 #if defined(STRATA_HAVE_Q4S)
     const bool q4s_tc_prep = q4s && strata::kernels::q4s_prefill_tc_available(m.device);
@@ -11648,7 +11683,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         return q4s_tc_prep ? (uint64_t) s * (uint64_t) N * 4u + (4ULL << 20) : 0ULL;
     };
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
-        return lm_dev_bytes_calc(s, m.T, G, r_dev, fz, q4s);
+        return lm_dev_bytes_calc(s, m.T, G, r_dev, fz, q4s, i8);
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
@@ -11786,7 +11821,12 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     lb.tab = (int32_t*) carve_b(tab * 4);
     lb.tab_n = tab;
     lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
-    lb.xa = fz ? carve_b(fused::act_bytes(s_use, N)) : nullptr;
+    const size_t lm_act_bytes = std::max<size_t>(
+        fz ? (size_t) fused::act_bytes(s_use, N) : 0,
+        i8 ? (size_t) s_use * (size_t) (N / 32) * 36 : 0);
+    uint8_t* lm_act_buf = lm_act_bytes > 0 ? carve_b(lm_act_bytes) : nullptr;
+    lb.xa = fz ? lm_act_buf : nullptr;
+    lb.i8_xq = i8 ? (void*) lm_act_buf : nullptr;
     lb.xr = q4s ? (float*) carve_b((size_t) s_use * N * 4) : nullptr;
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t* e : {&lb.ev_in[b], &lb.ev_done[b], &lb.ev_out[b]})
@@ -12858,7 +12898,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         Stager* st;
         ~StagerStop() { if (st) st->finish(); }   // an early return in a layer's attention halves
     } stager_stop{m.stager.get()};
-    int64_t lm_streamed = 0, lm_resident = 0, lm_groups = 0, lm_supers = 0, lm_groups_f16 = 0, lm_groups_fz = 0;
+    int64_t lm_streamed = 0, lm_resident = 0, lm_groups = 0, lm_supers = 0, lm_groups_f16 = 0, lm_groups_i8 = 0, lm_groups_fz = 0;
     uint64_t lm_bytes = 0;
     // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most (STRATA_PF_GROUP_SCRATCH: the scratch's cap)
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
@@ -12898,10 +12938,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool q4s_l = false;
 #endif
         const bool fz_l = !q4s_l && lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
-        // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
+        const bool i8_l = !q4s_l && !fz_l && lb.i8_xq != nullptr && m.i8_rec != nullptr && m.ids_identity != nullptr && lm_i8_layer(l, m.group_cap > 0);
+        // a layer MMQ / int8 / fused do not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
-        const bool fp16_l = !q4s_l && !mmq_plan().layer[(size_t) l] && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
+        const bool fp16_l = !q4s_l && !mmq_plan().layer[(size_t) l] && !fz_l && !i8_l;   // (fz_l/i8_l without an MMQ layer: a build without MMQ)
         for (int32_t e = 0; e < NEr; ++e) off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
         // ---- the routed experts: partition by readiness tier (Tier 0 VRAM resident -> Tier 1 pinned host RAM ->
         // Tier 2 unpinned/file stager) so all VRAM-resident experts compute immediately while `m.copy` double-buffers
@@ -12911,7 +12952,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (cnt[(size_t) e] > 0) uniq.push_back(e);
         auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0; };
         const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
-        if (!fp16_l && !fz_l && !q4s_l && detail::mmq_tier_sort_requested()) {
+        if (!fp16_l && !fz_l && !i8_l && !q4s_l && detail::mmq_tier_sort_requested()) {
             std::vector<char> layer_pin;
             if (m.src != nullptr) {
                 layer_pin.assign((size_t) NEr, 0);
@@ -13000,8 +13041,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return v == nullptr || std::atoi(v) != 0;
         }();
         constexpr int kQ4sLmGroupMax = 64;
-        const bool group_lm = lm_group_env && !q4s_l && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
-        const bool need_grp = q4s_l || fz_l || group_lm;
+        const bool group_lm = lm_group_env && !q4s_l && !fz_l && !i8_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
+        const bool need_grp = q4s_l || fz_l || i8_l || group_lm;
         const int want_stage = q4s_l ? std::max(stage_grp(), 128)
                                      : (need_grp ? std::max(stage_grp(), 64) : std::max(STAGE, 32));
         const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
@@ -13129,8 +13170,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             lm_bytes += (uint64_t) bb;
             return true;
         };
-        const size_t mmq_gub = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
-        const size_t mmq_db = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
+        const size_t mmq_gub = (fp16_l || q4s_l || i8_l) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
+        const size_t mmq_db = (fp16_l || q4s_l || i8_l) ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
         const bool stream_ahead = stream_ahead_enabled();
         const size_t lookahead = (size_t) strata::core::lm_lookahead(need_grp, stage_n, max_grp_staged);
         const size_t max_pending = (size_t) stage_n;
@@ -13167,6 +13208,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (lm_fp4) fp4_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
             else if (lm_fp8) fp8_mxf_tc::quantize_act(lb.mixed, Sn, N, lb.xa, cs);
             else fused::quantize_act_native(lb.mixed, Sn, N, lb.xa, cs);
+        }
+        // R4: layer-major spill int8 (native_expert_i8): quantize the super-chunk's rows once per layer, launch per group directly from resident/ring blobs
+        strata::kernels::NativeExpertLayout i8_L{};
+        const uint8_t* i8_blob[MMQ_GROUP] = {};
+        int32_t i8_start[MMQ_GROUP + 1] = {};
+        int i8_rel[MMQ_GROUP] = {};
+        int i8_nrel = 0, i8_wait = -1;
+        if (i8_l) {
+            const auto& f = lay.fmt[(size_t) l];
+            i8_L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+            strata::kernels::native_expert_i8_quantize(lb.mixed, Sn, N, lb.i8_xq, cs);
         }
         mmq::GatherGroup gg;
         int gg_slots[MMQ_GROUP];
@@ -13324,6 +13376,54 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu, lb.acc, cs);
                 ++lm_groups;
                 ++lm_groups_fz;
+                ++gi;
+                core::progress_beat();
+                continue;
+            }
+            if (i8_l) {   // R4: layer-major int8 dot-product kernels on resident/staged blobs directly
+                i8_blob[q] = blob_dev;
+                i8_start[q] = ents[j].r0 - gp.r0;
+                if (stage_of[u] >= 0) {
+                    i8_wait = stage_of[u];
+                    if (j == last_ent[u]) i8_rel[i8_nrel++] = stage_of[u];
+                }
+                if (j + 1 < gp.j1) continue;
+                if (i8_wait >= 0) {
+                    pt.mark(kPfWaitCopy, cs);
+                    cudaStreamWaitEvent(cs, m.copied[i8_wait], 0);
+                }
+                const int ngx = (int) (gp.j1 - gp.j0);
+                uint8_t rec_h[strata::prefill::i8grp::kRecBytes] = {};
+                for (int i = 0; i < ngx; ++i) {
+                    const unsigned long long ptr = (unsigned long long) (uintptr_t) i8_blob[i];
+                    std::memcpy(rec_h + 8 * (size_t) i, &ptr, 8);
+                    std::memcpy(rec_h + strata::prefill::i8grp::kRecStart + 4 * (size_t) i, &i8_start[i], 4);
+                }
+                const int32_t s_end = (int32_t) gp.nr;
+                std::memcpy(rec_h + strata::prefill::i8grp::kRecStart + 4 * (size_t) ngx, &s_end, 4);
+                std::memcpy(rec_h + strata::prefill::i8grp::kRecN, &ngx, 4);
+                pt.mark(kPfGemmGU, cs);
+                if (!strata::kernels::native_expert_i8_put_record(m.i8_rec, rec_h, strata::prefill::i8grp::kRecBytes, cs)) {
+                    err = "prefill (layer-major): int8 expert group record upload failed";
+                    return false;
+                }
+                strata::kernels::native_expert_i8(
+                    i8_L, (const unsigned long long*) m.i8_rec,
+                    (const int32_t*) (m.i8_rec + strata::prefill::i8grp::kRecStart),
+                    (const int32_t*) (m.i8_rec + strata::prefill::i8grp::kRecN),
+                    m.ids_identity, d_row_tok + gp.r0, ngx, gp.nr, lb.i8_xq, (void*) m.GU, m.Dm, cs);
+                if (i8_nrel > 0) {
+                    const int rel = i8_rel[i8_nrel - 1];
+                    cudaEventRecord(m.used[rel], cs);
+                    for (int i = 0; i < i8_nrel; ++i) m.used_of[i8_rel[i]] = rel;
+                    if (pending >= (size_t) i8_nrel) pending -= (size_t) i8_nrel;
+                }
+                i8_nrel = 0;
+                i8_wait = -1;
+                pt.mark(kPfCombine, cs);
+                moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu, lb.acc, cs);
+                ++lm_groups;
+                ++lm_groups_i8;
                 ++gi;
                 core::progress_beat();
                 continue;
@@ -13992,13 +14092,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     }
     stats_.ms_total += ms_since(t_start);
     std::fprintf(stderr, "strata prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "
-                         "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld fused); %.0f ms (host: "
+                         "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld int8, %lld fused); %.0f ms (host: "
                          "enqueueing the attention halves %.0f, the experts %.0f: waiting for the attention halves "
                          "%.0f, the routing tables %.0f)\n",
                  (long long) LB, (long long) LE, (long long) n, (long long) lm_supers, (long long) S,
                  lb.r_dev ? "VRAM" : "pinned RAM", (long long) lb.free_mib,
                  (long long) lm_streamed, (double) lm_bytes / 1e6, (long long) lm_resident, (long long) lm_groups,
-                 (long long) lm_groups_f16, (long long) lm_groups_fz, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
+                 (long long) lm_groups_f16, (long long) lm_groups_i8, (long long) lm_groups_fz, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
     if (pt.on) {
         pt.fold();
         double total = 0.0;

@@ -3411,7 +3411,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
                                                                     const float* __restrict__ q_idx,
                                                                     const int32_t* __restrict__ steps, int64_t nq,
                                                                     int64_t max_blocks, int64_t reach,
-                                                                    float* __restrict__ out) {
+                                                                    float* __restrict__ out, int br) {
     __shared__ __align__(16) float4 ks[TS_KB][IDX_DIM / 4];
     __shared__ float so[TS_Q][TS_KB + 1];
     __shared__ int64_t s_nbid[TS_Q];
@@ -3435,8 +3435,8 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
     __syncthreads();
     int64_t top = -1;   // the largest n_bid of the CTA's queries: blocks at or past it are never written here
     for (int i = 0; i < TS_Q; ++i) top = s_nbid[i] > top ? s_nbid[i] : top;
-    const int64_t b_lo = (int64_t) blockIdx.x * TS_BR;
-    int64_t b_hi = b_lo + TS_BR;
+    const int64_t b_lo = (int64_t) blockIdx.x * br;   // br key blocks a CTA (scores_thread_br, #9295): bitwise identical
+    int64_t b_hi = b_lo + br;
     if (b_hi > reach) b_hi = reach;
     if (b_hi > top) b_hi = top;
     if (b_hi > max_blocks) b_hi = max_blocks;
@@ -4361,6 +4361,34 @@ static SelectorDevice selector_device() {
     return facts;
 }
 
+#if !defined(__HIPCC__)
+// Key blocks a CTA of block_scores_thread_kernel scores (a multiple of TS_KB, #9295): picked per call to keep ~4 CTAs/SM
+// within 128..512 so medium contexts fill Turing/Volta SMs while large calls keep 512. Bitwise identical for every range.
+static int scores_thread_br(int64_t nq, int64_t reach) {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_SCORES_THREAD_BR");
+        if (v == nullptr || v[0] == '\0') return 0;
+        int x = std::atoi(v);
+        x = x < TS_KB ? TS_KB : x > 4096 ? 4096 : x;
+        return (x / TS_KB) * TS_KB;
+    }();
+    if (env > 0) return env;
+    static int sms[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return TS_BR; }
+    if (sms[dev] == 0) {
+        int n = 0;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) { cudaGetLastError(); n = 1; }
+        sms[dev] = n;
+    }
+    const int64_t rows = (nq + TS_Q - 1) / TS_Q;
+    const int64_t cols = (4 * (int64_t) sms[dev] + rows - 1) / rows;
+    int64_t br = (reach + cols - 1) / cols;
+    br = (br + TS_KB - 1) / TS_KB * TS_KB;
+    return (int) (br < 128 ? 128 : br > TS_BR ? TS_BR : br);
+}
+#endif
+
 bool scores_thread_on(const ::strata::operations::SelectorOp& op) {
     return op.thread>=0 ? op.thread!=0 : op.score_defaults(selector_device().effective_cc);
 }
@@ -4486,9 +4514,10 @@ void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, c
     // prompt calls (an active-block count): the thread-per-head kernel, the same bits (opt-in: scores_thread_on); else the
     // warp kernel below
     if (active_blocks > 0 && scores_thread_on(dispatch_policy)) {
-        const dim3 tgrid((unsigned) ((reach + TS_BR - 1) / TS_BR), (unsigned) ((nq + TS_Q - 1) / TS_Q));
+        const int br = scores_thread_br(nq, reach);
+        const dim3 tgrid((unsigned) ((reach + br - 1) / br), (unsigned) ((nq + TS_Q - 1) / TS_Q));
         block_scores_thread_kernel<<<tgrid, 256, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq, max_blocks, reach,
-                                                                             scores);
+                                                                             scores, br);
         block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores thread: %s\n", cudaGetErrorString(e)); std::exit(1); }
