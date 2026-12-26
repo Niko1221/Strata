@@ -88,6 +88,17 @@ class RefuseTest(unittest.TestCase):
         K.refuse(engine, {"logprobs": False, "logit_bias": {}})
         K.refuse(type("E", (), {"muse_engine": False})(), {"logprobs": True})
 
+    def test_logprobs_allowed_when_engine_advertises_support(self):
+        from serve.server import StrataEngine
+        engine = type("E", (), {"muse_engine": True, "info": {"logprobs": "1"}})()
+        K.refuse(engine, {"logprobs": True, "top_logprobs": 5})
+        K.refuse(engine, {"logprobs": 20})
+        with self.assertRaises(ValueError):
+            K.refuse(engine, {"logit_bias": {"1": 2}})
+        keys = StrataEngine.sampling_keys({"logprobs": 5, "allowed_token_ids": [10, 20]}, muse=True)
+        self.assertIn("logprobs=5", keys)
+        self.assertIn("allowed=10,20", keys)
+
 
 class ServeParityTest(unittest.TestCase):
     def test_default_model_name_and_prefix(self):

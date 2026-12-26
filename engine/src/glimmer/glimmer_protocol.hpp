@@ -194,6 +194,8 @@ struct WireSampleOptions {
     int penalty_last_n = 0;
     int pen_from = -1;
     bool ignore_eos = false;
+    int logprobs_k = -1;
+    std::vector<int32_t> allowed_token_ids;
 
     constexpr bool penalties_active() const noexcept {
         return penalty_last_n != 0 &&
@@ -315,6 +317,18 @@ inline bool parse_gen_command(const std::string& line, GenCommand& r, std::strin
             r.images.push_back(std::move(decoded));
         } else if (k == "seed") {
             if (!parse_strict_u64(v, r.smp.seed)) { err = "invalid seed"; return false; }
+        } else if (k == "logprobs") {
+            int iv = 0;
+            if (!parse_strict_int(v, iv) || iv < 0 || iv > 20) {
+                err = "invalid logprobs (must be 0..20)";
+                return false;
+            }
+            r.smp.logprobs_k = iv;
+        } else if (k == "allowed") {
+            if (!parse_strict_csv_ids(v, r.smp.allowed_token_ids, err)) {
+                err = "invalid allowed token ids: " + err;
+                return false;
+            }
         }
     }
     if (!parse_strict_csv_ids(f.back(), r.ids, err)) {
@@ -921,6 +935,53 @@ inline const char* validate_explicit_continuation(int pos0, int64_t end64, int m
         }
     }
     return nullptr;
+}
+
+// Raw-logit log-softmax LP line so serve can renormalise allowed_token_ids itself.
+inline std::string format_lp_line(const float* logits, int vocab, int32_t token,
+                                  int k, const std::vector<int32_t>& allowed,
+                                  std::vector<int32_t>& ord) {
+    if (!logits || vocab <= 0 || token < 0 || token >= vocab) {
+        return "LP nan";
+    }
+    float mx = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < vocab; ++i) {
+        if (logits[i] > mx) mx = logits[i];
+    }
+    if (!std::isfinite(mx)) {
+        return "LP nan";
+    }
+    double se = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        se += std::exp(static_cast<double>(logits[i]) - static_cast<double>(mx));
+    }
+    const double lse = static_cast<double>(mx) + std::log(se);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "LP %.6f", static_cast<double>(logits[token]) - lse);
+    std::string out(buf);
+    if (!allowed.empty()) {
+        for (int32_t id : allowed) {
+            if (id == token || id < 0 || id >= vocab) continue;
+            std::snprintf(buf, sizeof(buf), " %d:%.6f", static_cast<int>(id),
+                          static_cast<double>(logits[id]) - lse);
+            out += buf;
+        }
+        return out;
+    }
+    const int kk = std::min(k, vocab);
+    if (kk > 0) {
+        ord.resize(static_cast<std::size_t>(vocab));
+        for (int i = 0; i < vocab; ++i) ord[static_cast<std::size_t>(i)] = static_cast<int32_t>(i);
+        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
+                          [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+        for (int j = 0; j < kk; ++j) {
+            const int32_t id = ord[static_cast<std::size_t>(j)];
+            std::snprintf(buf, sizeof(buf), " %d:%.6f", static_cast<int>(id),
+                          static_cast<double>(logits[id]) - lse);
+            out += buf;
+        }
+    }
+    return out;
 }
 
 } // namespace strata::glimmer

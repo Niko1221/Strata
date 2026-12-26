@@ -36,7 +36,7 @@ using namespace strata::glimmer;
 #endif
 static constexpr const char* kStrataGlimmerVersion = GLIMMER_VERSION;
 
-static SampleOptions to_sample_options(const WireSampleOptions& w) noexcept {
+static SampleOptions to_sample_options(const WireSampleOptions& w) {
     SampleOptions out;
     out.temperature = w.temperature;
     out.top_k = w.top_k;
@@ -47,6 +47,8 @@ static SampleOptions to_sample_options(const WireSampleOptions& w) noexcept {
     out.penalty_freq = w.penalty_freq;
     out.penalty_present = w.penalty_present;
     out.penalty_last_n = w.penalty_last_n;
+    out.logprobs_k = w.logprobs_k;
+    out.allowed_token_ids = w.allowed_token_ids;
     return out;
 }
 
@@ -344,7 +346,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1"
+#if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
+                " logprobs=1"
+#endif
+                "\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -496,6 +502,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     std::printf("RESUME %d\n", reused);
                 }
                 std::printf("T %d\n", static_cast<int>(first_tok));
+#if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
+                if (r.smp.logprobs_k >= 0) {
+                    const std::string& lp = engine.last_lp_line();
+                    if (!lp.empty()) std::printf("%s\n", lp.c_str());
+                }
+#endif
                 emit_done8(1, r.ids.size(), prompt_ms, 0.0, finish_str, 0, 0, reused);
                 if (finished_now) {
                     std::printf("BADM %d 0\n", bg.slot);
@@ -967,6 +979,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 }
                 for (int32_t id : delta) {
                     std::printf("T %d\n", static_cast<int>(id));
+#if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
+                    if (r.smp.logprobs_k >= 0 && delta.size() == 1u) {
+                        const std::string& lp = engine.last_lp_line();
+                        if (!lp.empty()) std::printf("%s\n", lp.c_str());
+                    }
+#endif
                     ++produced;
                     if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
                         hit_eos = true;

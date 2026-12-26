@@ -20,6 +20,8 @@ struct SampleOptions {
     float penalty_freq = 0.0f;
     float penalty_present = 0.0f;
     int penalty_last_n = 0;
+    int logprobs_k = -1;
+    std::vector<int32_t> allowed_token_ids;
     bool penalties_active() const {
         return penalty_last_n != 0 &&
                (penalty_repeat != 1.0f || penalty_freq != 0.0f || penalty_present != 0.0f);
@@ -156,6 +158,10 @@ public:
 
     // Invalidate cached prompt prefix.
     void invalidate_cache();
+
+#if !defined(STRATA_GLIMMER_SYCL) && !defined(STRATA_GLIMMER_HIP) && !defined(STRATA_GLIMMER_METAL)
+    const std::string& last_lp_line() const;
+#endif
 
 #if !defined(STRATA_GLIMMER_SYCL)
     // Match longest cached prefix against expanded text/multimodal token IDs.
