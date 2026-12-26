@@ -30,6 +30,7 @@ const modes: {
 ];
 const efforts = ['Off', 'Low', 'Medium', 'High', 'Max'];
 const hy4Efforts = ['Off', 'High', 'Max'];
+const hy41Efforts = ['Off', 'Low', 'High', 'Max'];
 /** Ling-3.2-Air has no thinking levels (any level thinks): Off, or On (sent as High). It does not think in a chat that never chose. */
 const lingEfforts = ['Off', 'High'];
 /** NemoChonk-Nano-95B-A7B has three effort levels, low / high / max (its tekken.json settings), and an Off that leaves the setting out. A chat that never chose starts on High, the model's own default. */
@@ -106,17 +107,18 @@ export function ComposerControls({ session, onPreview, onAttach, onAttachFile, o
     // A model on an API takes a reasoning effort when its provider says it can think (OpenRouter's model list); otherwise the provider decides.
     const apiOnlyDefault = !!apiModel && apiModel.thinks !== true;
     const pictures = pictureStatus(native, remoteModel, providers);
-    const isHy4Active = (!remoteModel && !!nativeModel && (nativeModel.arch === 'hy4flash' || nativeModel.arch === 'hy4-flash' || /^hy4(?:\.1)?-flash/i.test(nativeModel.model) || /^hy4(?:\.1)?-flash/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^hy4(?:\.1)?-flash/i.test(apiModel.id));
+    const isHy41Active = (!remoteModel && !!nativeModel && (nativeModel.arch === 'hy4-flash' || /^hy4\.1-flash/i.test(nativeModel.model) || /^hy4\.1-flash/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^hy4\.1-flash/i.test(apiModel.id));
+    const isHy4Active = !isHy41Active && ((!remoteModel && !!nativeModel && (nativeModel.arch === 'hy4flash' || /^hy4-flash/i.test(nativeModel.model) || /^hy4-flash/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^hy4-flash/i.test(apiModel.id)));
     const isInklingActive = (!remoteModel && !!nativeModel && (nativeModel.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(nativeModel.model) || /^inkling-2-mini/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^inkling-2-mini/i.test(apiModel.id));   // Inkling's default level is Low (0.2.21)
     const isLingActive = (!remoteModel && !!nativeModel && (nativeModel.arch === 'ling32' || /^ling-3\.2-air/i.test(nativeModel.model) || /^ling-3\.2-air/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^ling-3\.2-air/i.test(apiModel.id));
     const isQwen4Active = (!remoteModel && !!nativeModel && (isQwen4Model(nativeModel.arch, nativeModel.model) || isQwen4Model(null, nativeModel.apiModelId))) || (!!apiModel && /^qwen4-35b-a3b/i.test(apiModel.id));
     const isNemoActive = (!remoteModel && !!nativeModel && (nativeModel.arch === 'nemochonk' || /^nemochonk/i.test(nativeModel.model) || /^nemochonk/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^nemochonk/i.test(apiModel.id));
     const isGlimmerActive = (!remoteModel && !!nativeModel && (nativeModel.arch === 'muse-glimmer' || /^(?:muse-glimmer|glimmer-)/i.test(nativeModel.model) || /^(?:muse-glimmer|glimmer-)/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^(?:muse-glimmer|glimmer-)/i.test(apiModel.id));
-    const activeEfforts = isGlimmerActive ? GLIMMER_EFFORT_MENU : isNemoActive ? nemoEfforts : isHy4Active ? hy4Efforts : isLingActive ? lingEfforts : isQwen4Active ? qwen4Efforts : efforts;
+    const activeEfforts = isGlimmerActive ? GLIMMER_EFFORT_MENU : isNemoActive ? nemoEfforts : isHy41Active ? hy41Efforts : isHy4Active ? hy4Efforts : isLingActive ? lingEfforts : isQwen4Active ? qwen4Efforts : efforts;
     const mode = modes.find(m => m.value === (session?.preferences?.mode ?? defaultMode)) ?? modes.find(m => m.value === 'manual') ?? modes[0];
     const selectedThinking = (isQwen4Active || isGlimmerActive) && !session ? defaultThinking : session?.preferences?.thinking;
     const mappedThinking = (isQwen4Active || isGlimmerActive) && selectedThinking === 'Max' ? 'X-High' : selectedThinking;
-    const effort = mappedThinking && activeEfforts.includes(mappedThinking) ? mappedThinking : (isGlimmerActive ? GLIMMER_DEFAULT_EFFORT_MENU : isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isNemoActive ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
+    const effort = mappedThinking && activeEfforts.includes(mappedThinking) ? mappedThinking : (isGlimmerActive ? GLIMMER_DEFAULT_EFFORT_MENU : isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isNemoActive ? 'High' : isHy41Active ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
     const budget = session?.preferences?.thinkingBudget ?? 0;
     const shortcut = MOD === '⌘' ? '⌘⇧A' : 'Ctrl+Shift+A';
     async function openFile(selected: File | undefined) {

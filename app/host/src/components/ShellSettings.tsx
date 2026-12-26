@@ -108,16 +108,19 @@ export function AutoChatTitleSetting() {
 
 /** How the desktop window is drawn (#11733, #7254): Automatic, Graphics card, or Processor. Applies the next time Strata starts. */
 export function WindowDrawingSetting({ shell, save }: { shell: ShellState; save: (patch: { windowDrawing: WindowDrawing }) => Promise<string | null> }) {
-    return <Select
-        ariaLabel={tr("Window drawing")}
-        value={shell.windowDrawing ?? 'auto'}
-        options={[
-            { value: 'auto', label: 'Automatic' },
-            { value: 'gpu', label: 'Graphics card' },
-            { value: 'cpu', label: 'Processor' },
-        ]}
-        onChange={value => void save({ windowDrawing: value as WindowDrawing })}
-    />;
+    return <span className="stack">
+        <Select
+            ariaLabel={tr("Window drawing")}
+            value={shell.windowDrawing ?? 'auto'}
+            options={[
+                { value: 'auto', label: 'Automatic' },
+                { value: 'gpu', label: 'Graphics card' },
+                { value: 'cpu', label: 'Processor' },
+            ]}
+            onChange={value => void save({ windowDrawing: value as WindowDrawing })}
+        />
+        {shell.windowDrawingFallback ? <span className="xs muted" role="status">{tr("Switched to processor drawing automatically after a display error. Choose a mode above to try again.")}</span> : null}
+    </span>;
 }
 
 /** The port the app's window and local address use (#3402). Empty lets Strata choose; the choice applies the next time Strata starts. */

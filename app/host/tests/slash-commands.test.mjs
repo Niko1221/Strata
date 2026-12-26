@@ -46,7 +46,7 @@ test('the slash menu lists /time-skip, /goal and /loop with plain descriptions, 
 test('the store sends /loop to the loop and /time-skip to a real job when a local model is ready', async () => {
   const store = await readFile('src/lib/store.ts', 'utf8');
   assert.match(store, /parseLoop\(text\.trim\(\)\)/);
-  assert.match(store, /startTimeSkipReal\(demoPrompt\)/);
+  assert.match(store, /startTimeSkipReal\(demoPrompt(?:, sessionId)?\)/);
   assert.match(store, /nativeState\(\)\?\.instances\.some\(i => i\.status === 'ready'\)/);
   assert.match(store, /!m\.timeSkipId && !m\.local/, 'notes from the app and trial turns are not sent back to the model');
 });

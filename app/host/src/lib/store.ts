@@ -2232,8 +2232,9 @@ function timeSkipEnding(job: TimeSkipJob, files: TimeSkipFile[]): string {
   return isForkJob(job) ? tr('Both versions are ready. Compare A and B, then keep one.') : TS_READY();
 }
 
-async function startTimeSkipReal(prompt: string) {
-  const sessionId = state.activeSession ?? newSession().id;
+async function startTimeSkipReal(prompt: string, targetSessionId?: string | null) {
+  const sessionId = targetSessionId ?? state.activeSession ?? newSession().id;
+  const target = state.sessions.find(s => s.id === sessionId);
   const run: TimeSkipRun = { id: uid('ts'), prompt, startedAt: Date.now(),
     job: { id: '', phase: 'queued', attempts: [], checkpoints: [], selectedCheckpoint: null, decision: null, needsUserReview: false, error: null } };
   const at = new Date().toISOString();
@@ -2247,10 +2248,12 @@ async function startTimeSkipReal(prompt: string) {
       { id: uid('m'), role: 'assistant', at, timeSkipId: run.id, content: TS_WORKING() },
     ],
   }));
-  go('chat', sessionId);
+  if (!targetSessionId || state.activeSession === sessionId) go('chat', sessionId);
   markTurn(sessionId, { abort: new AbortController(), agent: false });
+  const tsRemote = target ? (target.preferences?.remoteModel ?? null) : state.remoteModel;
+  const tsWorkspace = target?.workspaceId ?? state.activeWorkspace;
   try {
-    const started = await api.post<{ run: TimeSkipJob }>('/api/timeskip/start', { prompt, sessionId, workspaceId: state.activeWorkspace, attempts: 1, ...(state.remoteModel ? { remoteModel: state.remoteModel } : {}) });
+    const started = await api.post<{ run: TimeSkipJob }>('/api/timeskip/start', { prompt, sessionId, workspaceId: tsWorkspace, attempts: 1, ...(tsRemote ? { remoteModel: tsRemote } : {}) });
     patchRun(sessionId, run.id, r => ({ ...r, job: started.run }));
     void followTimeSkip(sessionId, run.id);
   } catch (e) {
@@ -2325,9 +2328,9 @@ export async function keepTimeSkip(sessionId: string, runId: string, version: Ti
   }
 }
 
-function startTimeSkipDemo(prompt: string) {
+function startTimeSkipDemo(prompt: string, targetSessionId?: string | null) {
   if (!prompt) { pushToast('info', 'Add a prompt after /time-skip', 'For example: /time-skip Make a launch plan for my app'); return; }
-  const sessionId = state.activeSession ?? newSession().id;
+  const sessionId = targetSessionId ?? state.activeSession ?? newSession().id;
   const run: TimeSkipRun = { id: uid('ts'), prompt, startedAt: Date.now() };
   const at = new Date().toISOString();
   patchSession(sessionId, s => ({ ...s,
@@ -2340,7 +2343,7 @@ function startTimeSkipDemo(prompt: string) {
     ],
   }));
   scheduleTimeSkip(sessionId, run);
-  go('chat', sessionId);
+  if (!targetSessionId || state.activeSession === sessionId) go('chat', sessionId);
 }
 
 function markTurn(sessionId: string, turn: { abort: AbortController; agent: boolean } | null) {
@@ -2392,7 +2395,7 @@ export async function retryLast(messageId?: string) {
   const user = source.messages.slice(0, end + 1).reverse().find(m => m.role === 'user');
   if (!user) return;
   // Compaction runs on the current Harness session. A branch has no such session yet.
-  if (/^\/compact$/i.test(user.content.trim())) return sendMessage('/compact');
+  if (/^\/compact$/i.test(user.content.trim())) return sendMessage('/compact', { sessionId: source.id });
   // #8594 / #11428: retrying after a failed reply stays in the same chat instead of spawning "(branch)" copies.
   const failed = failedExchange();
   if (failed && end === source.messages.length - 1) {
@@ -2402,11 +2405,12 @@ export async function retryLast(messageId?: string) {
     return;
   }
   const prompt = rewindTo(user.id);
-  if (prompt !== null) {
+  const branchId = state.activeSession;
+  if (prompt !== null && branchId) {
     // Retry sends immediately; only Edit should leave the prompt in the composer.
-    sessionStorage.setItem(`strata.chat-draft.${state.activeSession}`, '');
-    await folderCopied(state.activeSession);
-    await sendMessage(prompt);
+    sessionStorage.setItem(`strata.chat-draft.${branchId}`, '');
+    await folderCopied(branchId);
+    await sendMessage(prompt, { sessionId: branchId });
   }
 }
 
@@ -2429,9 +2433,10 @@ function dropFailedExchange(sessionId: string) {
  * the newest message as it is), so it is not sent a second time: a large one twice would not fit either.
  */
 export async function summarizeAndContinue() {
-  if (!failedExchange()) return;
-  await sendMessage('/compact');
-  await sendMessage('Please answer my last message now.');
+  const failed = failedExchange();
+  if (!failed) return;
+  await sendMessage('/compact', { sessionId: failed.sessionId });
+  await sendMessage('Please answer my last message now.', { sessionId: failed.sessionId });
 }
 
 /**
@@ -2690,9 +2695,9 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
   if (loopCommand) { await runLoopCommand(loopCommand); return; }
   const demoPrompt = resume || planStart || reattach ? null : timeSkipPrompt(text.trim());
   if (demoPrompt !== null) {
-    if (demoPrompt && (turnRemoteModel || nativeState()?.instances.some(i => i.status === 'ready'))) void startTimeSkipReal(demoPrompt); else if (state.connection === 'live' && demoPrompt) pushToast('info', 'Load a model first', 'Time-skip works on a loaded model. Choose one on the Models tab, then try again.');
+    if (demoPrompt && (turnRemoteModel || nativeState()?.instances.some(i => i.status === 'ready'))) void startTimeSkipReal(demoPrompt, sessionId); else if (state.connection === 'live' && demoPrompt) pushToast('info', 'Load a model first', 'Time-skip works on a loaded model. Choose one on the Models tab, then try again.');
     else if (state.connection === 'connecting' && demoPrompt) pushToast('info', 'Still starting up', 'Time-skip needs the app to finish starting. Try again in a moment.');
-    else startTimeSkipDemo(demoPrompt);
+    else startTimeSkipDemo(demoPrompt, sessionId);
     return;
   }
   // Whatever sent this (the box, a loop, a plan): with no model to answer, say so in plain words and start nothing.

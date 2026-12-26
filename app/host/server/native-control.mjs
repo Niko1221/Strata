@@ -1,7 +1,7 @@
 /** Native Strata control plane. All user actions are explicit; opening the UI only reads state. */
 import {missingFilesError,missingNames} from './missing-files.mjs';
 import { createJobStore } from './native-job-store.mjs';
-import { HY4_ARCH, HY4_GGUF_ARCH, isHy4, isHy4Family, isHy4Gguf, isHy4GgufModel, hy4VisionShard, withoutHy4Vision, withoutHy4GgufDrafting } from './hy4.mjs';
+import { HY4_ARCH, HY4_GGUF_ARCH, isHy4, isHy4Family, isHy4Gguf, isHy4GgufModel, hy4VisionShard, hy4VisionMode, withoutHy4Vision, withoutHy4GgufDrafting } from './hy4.mjs';
 import { isInkling, isInklingFamily, inklingVisionShard, withoutInklingVision } from './inkling.mjs';
 import { ling32ReserveArgs, isLing32, isLing32Family, ling32VisionShard, LING32_ARCH, LING32_MTP_KEY, LING32_MTP_FILE, LING32_MTP_MODE_KEY, ling32MtpChoice, ling32MtpPatch, ling32SkipChoice, ling32WithSkip, withoutLing32Skip, LING32_SKIP_FLAG, LING32_SKIP_MEDIUM, LING32_SKIP_CHOICES, LING32_READY_S, LING32_DRAIN_S } from './ling32.mjs';
 import { nemochonkRamKeepGib, nemochonkVramReserveMib, nemochonkOwnRamKeep, nemochonkVisionSync, nemochonkNormalized, nemochonkPictureArgs, nemochonkVisionDevice, nemochonkDraftingOn, nemochonkVisionPatch, nemochonkPicturesCard, isNemochonk, isNemochonkFamily, nemochonkMtpChoice, nemochonkMtpPatch, nemochonkVisionShard, NEMOCHONK_ARCH, NEMOCHONK_DMTP5_KEY, NEMOCHONK_DMTP5_FILE, NEMOCHONK_READY_S, NEMOCHONK_DRAIN_S, nemochonkEffortChoice, nemochonkEffortPatch } from './nemochonk.mjs';
@@ -938,10 +938,8 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    const pictureFamily=isLing32(config)?'ling-3.2-air':isNemochonk(config)?'nemochonk':isGlimmer(config)?'glimmer':isDsv41(config)?'deepseek41':isQwen4(config)?'qwen4-35b-a3b':isInkling(config)?'inkling-2-mini':'hy4-flash';
    const shard=nativeStrataVisionShard(config),asked=askedPictures(args.vision);
    if(shard&&!missing&&existsSync(resolve(repo(),shard)))return keep;
-   /* A Hy4-Flash GGUF: its picture reader (mmproj) came with the download when pictures were on; there is no separate fetch for it, so a missing one means pictures off until the model is set up again. */
-   if(isHy4Gguf(config))return asked||shard?{config,args:{...args,vision:'no',visionUnavailable:true},note:PICTURES_WORDS.gone}:keep;
    if(!asked){const none={...args,vision:'no',visionUnavailable:true};return shard?{config,args:none,note:PICTURES_WORDS.gone}:keep;}
-   if(typeof control.picturesFetch!=='function')return {config,args:{...args,vision:'no',visionUnavailable:true},note:PICTURES_WORDS.gone};
+   if(typeof control.picturesFetch!=='function'){if(strict)throw new Error('The picture files could not be downloaded. Try again.');return {config,args:{...args,vision:'no',visionUnavailable:true},note:PICTURES_WORDS.gone};}
    job.abort=new AbortController();job.summary=PICTURES_WORDS.download;job.details=undefined;emit();
    try{
     const engine=await control.engine().catch(()=>null),engineDir=engine?.engine?.root??'';
@@ -953,9 +951,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
       else{job.summary=PICTURES_WORDS.download;if(total>0)job.result={install:{download:{file:'picture reader',done_gb:done/1e9,total_gb:total/1e9,remaining_gb:Math.max(0,total-done)/1e9,percent:Math.min(99,Math.floor(100*done/total))}}};}
       emit();}});
     if(job.state!=='running')return keep;
+    if(!got?.mmproj)throw new Error('The picture files could not be downloaded. Try again.');
     const device=isDsv41(config)?dsv41VisionDevice(dsv41PicturesCard(snapshot.hardware),['cpu','gpu'].includes(args.vision)?args.vision:config[DSV41_VISION_DEVICE_KEY]):isGlimmer(config)?glimmerVisionDevice(glimmerPicturesCard(snapshot.hardware),['cpu','gpu'].includes(args.vision)?args.vision:config[GLIMMER_VISION_DEVICE_KEY]):isNemochonk(config)?nemochonkVisionDevice(nemochonkPicturesCard(snapshot.hardware),['cpu','gpu'].includes(args.vision)?args.vision:config.nemochonk_vision_device):null;
-    const nextArgs=isDsv41(config)?[...withoutNativeStrataVision(config,config.args),...dsv41PictureArgs(got.mmproj,device)]:isGlimmer(config)?[...withoutNativeStrataVision(config,config.args),...glimmerPictureArgs(got.mmproj,device)]:[...withoutNativeStrataVision(config,config.args),...(isNemochonk(config)?nemochonkPictureArgs(config,got.mmproj,device):['--vision',got.mmproj])];
-    const next={...config,...(isDsv41(config)?{[DSV41_VISION_KEY]:got.mmproj,[DSV41_VISION_DEVICE_KEY]:device}:isGlimmer(config)?{[GLIMMER_VISION_KEY]:got.mmproj,[GLIMMER_VISION_DEVICE_KEY]:device}:isNemochonk(config)?{nemochonk_vision:got.mmproj,nemochonk_vision_device:device}:{}),args:nextArgs,...(Array.isArray(config.args_written)?{args_written:[...nextArgs]}:{})};
+    const hy4Mode=isHy4Gguf(config)?(['cpu','gpu'].includes(args.vision)?args.vision:(hy4VisionMode(config)||(['cpu','gpu'].includes(config.vision_mode)?config.vision_mode:null))):null;
+    const nextArgs=isDsv41(config)?[...withoutNativeStrataVision(config,config.args),...dsv41PictureArgs(got.mmproj,device)]:isGlimmer(config)?[...withoutNativeStrataVision(config,config.args),...glimmerPictureArgs(got.mmproj,device)]:[...withoutNativeStrataVision(config,config.args),...(isNemochonk(config)?nemochonkPictureArgs(config,got.mmproj,device):isHy4Gguf(config)?['--vision-shard',got.mmproj,...(hy4Mode?['--vision-mode',hy4Mode]:[])]:['--vision',got.mmproj])];
+    const next={...config,...(isDsv41(config)?{[DSV41_VISION_KEY]:got.mmproj,[DSV41_VISION_DEVICE_KEY]:device}:isGlimmer(config)?{[GLIMMER_VISION_KEY]:got.mmproj,[GLIMMER_VISION_DEVICE_KEY]:device}:isNemochonk(config)?{nemochonk_vision:got.mmproj,nemochonk_vision_device:device}:isHy4Gguf(config)?{hy4_vision:got.mmproj,...(hy4Mode?{vision_mode:hy4Mode}:{})}:{}),args:nextArgs,...(Array.isArray(config.args_written)?{args_written:[...nextArgs]}:{})};
     writeModelConfig(configFile,next);
     if(got.note)append(args.model,`Picture files: ${got.note}`);
     job.result=null;job.summary=PICTURES_WORDS.loading;job.details=undefined;emit();
@@ -1012,8 +1012,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const nativeShard=nativeStrataVisionShard(config);
   if(qwen4ReadsWithASection(config)){if(config.vision&&!entry.picturesMissing&&!pictureFileGone(config))return {summary:'The picture files are ready.'};throw new Error('The picture files are not on this computer. Prepare the model again to download them.');}
   if(isNativeStrata(config)?(nativeShard&&!entry.picturesMissing&&existsSync(resolve(repo(),nativeShard))):(config.vision&&!entry.picturesMissing&&!pictureFileGone(config)))return {summary:'The picture files are ready.'};
-  await ensurePictures(job,{...args,vision:askedPictures(args.vision)?args.vision:'yes'},configFile,config,{strict:true,missing:entry.picturesMissing===true});
+  const fetched=await ensurePictures(job,{...args,vision:askedPictures(args.vision)?args.vision:'yes'},configFile,config,{strict:true,missing:entry.picturesMissing===true});
   if(job.state!=='running')return;
+  if(fetched?.args?.visionUnavailable===true||fetched?.note)throw new Error(fetched.note||'The picture files could not be downloaded. Try again.');
+  const updatedConfig=fetched?.config??config;
+  const updatedShard=isNativeStrata(updatedConfig)?nativeStrataVisionShard(updatedConfig):null;
+  if(isNativeStrata(updatedConfig)?(!updatedShard||!existsSync(resolve(repo(),updatedShard))):pictureFileGone(updatedConfig))throw new Error('The picture files could not be downloaded. Try again.');
   await refresh(true);
   return {summary:'The picture files are ready.'};
  }
@@ -1084,7 +1088,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(job.state!=='running')return;
   await refreshDraftLayer(job,args,configFile,config);if(job.state!=='running')return;   /* the engines this load replaces are stopped now: Qwen's new draft layer goes in before this model starts (never while its engine runs) */
   writeFileSync(configPath,JSON.stringify(cfg,null,2),{mode:0o600});
-  const shapeCompOf=c=>{const m=/^component:([^/\\]+)/.exec(String(c?.exe??''));if(m&&m[1]!=='strata-engine')return m[1];if(isQwen4(c))return 'strata-q4-lite';if(isNemochonk(c))return 'strata-nemochonk';if(isGlimmer(c))return 'strata-glimmer';if(isDsv41(c))return 'strata-dsv41';if(isLing32(c))return 'strata-ling32';if(isInkling(c))return 'strata-inkling';if(isHy4(c))return 'strata-hy4';return null;};
+  const shapeCompOf=c=>{const m=/^component:([^/\\]+)/.exec(String(c?.exe??''));if(m&&m[1]!=='strata-engine')return m[1];if(isQwen4(c))return 'strata-q4-lite';if(isNemochonk(c))return 'strata-nemochonk';if(isGlimmer(c))return 'strata-glimmer';if(isDsv41(c))return 'strata-dsv41';if(isLing32(c))return 'strata-ling32';if(isInkling(c))return 'strata-inkling';if(isHy4(c)&&!isHy4Gguf(c))return 'strata-hy4';return null;};
   const shapeComp=shapeCompOf(cfg);
   const instanceEngineVersion=(shapeComp&&snapshot.engine?.shapes?.find(s=>s.component===shapeComp&&s.version)?.version)||engineVersionOfExe(cfg.exe)||snapshot.engine?.version||snapshot.installed?.engine?.version||null;
   const instance={id,apiModelId,fingerprint,...(instanceEngineVersion?{engineVersion:instanceEngineVersion}:{}),...(drafterOffer?{drafterOffer}:{}),...(drafterMissing?{drafterMissing}:{}),drafter:cfg.drafting??(cfg.mtp===false?'off':'auto'),reasoningLoopRecovery:cfg.reasoning_loop_recovery===true||cfg.reasoning_loop_recovery==='recover'||cfg.reasoning_loop_recovery==='stop',loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4Gguf(cfg)?HY4_GGUF_ARCH:isHy4(cfg)?HY4_ARCH:isInkling(cfg)?'inkling2_loop':isDsv41(cfg)?DSV41_ARCH:isGlimmer(cfg)?GLIMMER_ARCH:isNemochonk(cfg)?NEMOCHONK_ARCH:isLing32(cfg)?LING32_ARCH:isQwen4(cfg)?QWEN4_ARCH:(cfg.arch??null),vision:isNativeStrata(cfg)&&!qwen4ReadsWithASection(cfg)?!!nativeStrataVisionShard(cfg):!!cfg.vision,...(isQwen4(cfg)?{visionReady:qwen4VisionReadyFor(cfg,undefined,controlPictures(args.model))}:{}),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};

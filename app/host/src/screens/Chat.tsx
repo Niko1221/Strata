@@ -614,9 +614,11 @@ export function ChatScreen() {
                 const sent = queuedPhotos.length ? Promise.resolve(false) : steerMessage(id, out);
                 void sent.then(delivered => {
                     if (!delivered) parkMessage(id, out);
-                    if (sessionStorage.getItem(key) === rawDraft || actions.getDraft() === rawDraft) {
+                    clearChatAttachments(id);
+                    const stillOnTarget = getState().activeSession === id;
+                    if (sessionStorage.getItem(key) === rawDraft || (stillOnTarget && actions.getDraft() === rawDraft)) {
                         sessionStorage.removeItem(key);
-                        if (getState().activeSession === id) { actions.setDraft(''); actions.clearAttachments(); }
+                        if (stillOnTarget) actions.setDraft('');
                     }
                     if (getState().quotes[id] === quotes) clearQuotes(id);
                 }, error => {
@@ -626,8 +628,9 @@ export function ChatScreen() {
             }
             const draftStorageKey = `strata.chat-draft.${session.id}`;
             const restoreTargetDraft = () => {
+                if (!rawDraft) return;
                 if (activeSessionRef.current === session.id && getState().activeSession === session.id) {
-                    actions.setDraft(text);
+                    if (!actions.getDraft()) actions.setDraft(rawDraft);
                 } else {
                     try { if (!sessionStorage.getItem(draftStorageKey)) sessionStorage.setItem(draftStorageKey, rawDraft); } catch { /* ignore */ }
                 }

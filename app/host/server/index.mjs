@@ -267,7 +267,7 @@ const visualBrowser = createVisualBrowserManager({
     ...(shellBridgePort ? [shellBridgePort] : []),
   ],
   publish: view => hub.send('browser-view', view),
-  isSessionActive: sid => activeVisualTurns.has(sid),
+  isSessionActive: sid => activeVisualTurns.has(sid) || agent.isRunning(sid),
 });
 const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
@@ -2892,6 +2892,14 @@ async function api(req, res, path, method, url) {
         if (endpoint) {
           if (servingEntry) serving.mark(servingEntry.id, { state: 'generating' });
           const applied = selectSkills(skillState, message, workspaceId);
+          const standaloneTurnCtx = {
+            sessionId: chatId,
+            workspacePath: turnCwd,
+            mode: typeof body.mode === 'string' ? body.mode : 'manual',
+            history: Array.isArray(body.history) ? body.history : [],
+            vision: !!endpoint.vision,
+          };
+          activeVisualTurns.set(chatId, standaloneTurnCtx);
           try {
             const out = await runVisualBrowserTurn({
               visualBrowser,
@@ -2922,6 +2930,8 @@ async function api(req, res, path, method, url) {
             if (!res.writableEnded && !res.destroyed && !turnSignal.aborted) {
               res.write(`${JSON.stringify({ type: 'error', message: msg, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
             }
+          } finally {
+            if (activeVisualTurns.get(chatId) === standaloneTurnCtx) activeVisualTurns.delete(chatId);
           }
           res.end();
           return undefined;

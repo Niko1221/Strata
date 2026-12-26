@@ -101,10 +101,17 @@ async function startHost(extraEnv) {
     cwd: root, stdio: 'ignore',
     env: { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'models'), STRATA_PORT: String(port), STRATA_SHARE_PORT: String(await freePort()), STRATA_TUNNEL_PORT: String(await freePort()), STRATA_NO_ACQUIRE: '1', STRATA_NO_BUNDLED_ENGINE: '1', ...extraEnv },
   });
-  let up = false;
-  for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
-  assert.ok(up, 'the host answers');
   const exited = new Promise(resolve => host.on('exit', code => resolve(code)));
+  try {
+    let up = false;
+    for (let i = 0; i < 150 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
+    assert.ok(up, 'the host answers');
+  } catch (err) {
+    host.kill('SIGKILL');
+    await exited.catch(() => {});
+    await rm(home, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
   return { port, host, exited, home, base: `http://127.0.0.1:${port}` };
 }
 

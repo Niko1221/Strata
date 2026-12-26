@@ -7,8 +7,12 @@
 export const HY4_ARCH = 'hy4flash';
 export const HY4_GGUF_ARCH = 'hy4-flash';
 export const HY4_FAMILY = 'hy4-flash';
-/** Published AngelSlim Hy4.1-Flash GGUF builds (terminal/strata_control/hy4_gguf.py). */
-export const HY4_GGUF_MODELS = ['IQ2_CH', 'IQ2_AH', 'Q4_K_M'];
+/** Published AngelSlim, Xylolabs, and GSQ-RCO Hy4.1-Flash GGUF builds (terminal/strata_control/hy4_gguf.py). */
+export const HY4_GGUF_MODELS = [
+  'IQ2_CH', 'IQ2_AH', 'Q4_K_M',
+  'IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS',
+  'GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5',
+];
 /** Legacy Hy4.0 GGUF builds kept for read-only recognition of older local run configs. */
 export const HY4_GGUF_LEGACY_MODELS = ['Q4_K_M_MTP_Q8_0', 'Q4_K_M_MTP_Q8_0_Prune25'];
 /** 30x512 SWA ring KV cache footprint at 128K context (GiB): 1.70 GiB FP16 / 0.99 GiB Q8_0 (down from 5.91 GiB). */
@@ -21,14 +25,17 @@ export const HY4_MAX_CONTEXT = 1048576;
 export const HY4_DEFAULT_PARALLEL = 1;
 export const HY4_PARALLEL_CHOICES = [1, 2, 4, 8];
 export const HY4_DRAFTERS = ['dfly2.1', 'mtp', 'off'];
-/** Official Hy4.1-Flash chat_template.jinja strictly accepts ONLY 'high' and 'no_think' (never 'none'/'low'/'medium'). */
-export const HY41_EFFORTS = ['no_think', 'high'];
+/** Official Hy4.1-Flash GGUF chat_template.jinja supports 'no_think', 'low', 'high', and 'max'. */
+export const HY41_EFFORTS = ['no_think', 'low', 'high', 'max'];
 export const HY4_EFFORTS = ['no_think', 'high', 'max'];
-/** Clamp any UI/client reasoning_effort into valid Hy4.1-Flash template values ('high' | 'no_think'). */
-export function hy4NormalizeEffort(value, allowMax = false) {
+/** Normalize any UI/client reasoning_effort into valid Hy4.1-Flash / Hy4-Flash template values ('no_think' | 'low' | 'high' | 'max'). */
+export function hy4NormalizeEffort(value, opts = true) {
+  const allowMax = typeof opts === 'boolean' ? opts : opts?.allowMax !== false;
+  const allowLow = typeof opts === 'boolean' ? true : opts?.allowLow !== false;
   if (value === false) return 'no_think';
   const k = String(value ?? 'high').trim().toLowerCase();
   if (k === 'none' || k === 'off' || k === 'no_think' || k === 'disabled' || k === 'false') return 'no_think';
+  if (k === 'low' && allowLow) return 'low';
   if ((k === 'max' || k === 'xhigh' || k === 'maximum') && allowMax) return 'max';
   return 'high';
 }

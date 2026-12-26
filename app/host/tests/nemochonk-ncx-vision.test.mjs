@@ -27,7 +27,7 @@ test('a .strata pack is told --vision FILE --vision-mode cpu|gpu, a GGUF --mmpro
   assert.deepEqual(nemochonkPictureArgs(pack(), V, null), ['--vision', V]);
   assert.deepEqual(nemochonkPictureArgs(gguf(), '/m/mmproj-x.gguf', 'cpu'), ['--mmproj', '/m/mmproj-x.gguf']);
   const control = src('server/native-control.mjs');
-  assert.match(control, /\.\.\.\(isNemochonk\(config\)\?nemochonkPictureArgs\(config,got\.mmproj,device\):\['--vision',got\.mmproj\]\)/, 'a fetched shard is written in the engine\'s own form');
+  assert.match(control, /\.\.\.\(isNemochonk\(config\)\?nemochonkPictureArgs\(config,got\.mmproj,device\):(?:isHy4Gguf\(config\)\?\['--vision-shard',got\.mmproj,\.\.\.\(hy4Mode\?\['--vision-mode',hy4Mode\]:\[\]\)\]:)?\['--vision',got\.mmproj\]\)/, 'a fetched shard is written in the engine\'s own form');
   assert.doesNotMatch(control, /isNemochonk\(config\)\?'--mmproj':'--vision'/, 'no longer --mmproj for a pack');
   assert.match(control, /nemochonk_vision:got\.mmproj,nemochonk_vision_device:device/, 'the keys follow');
 });

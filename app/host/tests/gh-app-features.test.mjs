@@ -82,8 +82,8 @@ test('shell prefs: defaults, a valid port, automatic, a refused port, the tray, 
   try {
     const file = join(dir, 'sub', 'shell-prefs.json');
     assert.deepEqual(readShellPrefs(file), DEFAULTS);
-    assert.deepEqual(writeShellPrefs({ port: 47900 }, file), { port: 47900, tray: false, language: 'en' });
-    assert.deepEqual(writeShellPrefs({ tray: true, language: 'de' }, file), { port: 47900, tray: true, language: 'de' });
+    assert.deepEqual(writeShellPrefs({ port: 47900 }, file), { port: 47900, tray: false, language: 'en', windowDrawing: 'auto' });
+    assert.deepEqual(writeShellPrefs({ tray: true, language: 'de' }, file), { port: 47900, tray: true, language: 'de', windowDrawing: 'auto' });
     assert.throws(() => writeShellPrefs({ port: 80 }, file), /between 1024 and 65535/);
     assert.throws(() => writeShellPrefs({ port: 70000 }, file), /between 1024 and 65535/);
     assert.equal(readShellPrefs(file).port, 47900, 'a refused port changes nothing');
@@ -91,7 +91,7 @@ test('shell prefs: defaults, a valid port, automatic, a refused port, the tray, 
     assert.equal(writeShellPrefs({ language: 'xx' }, file).language, 'de', 'an unknown language is ignored');
     writeFileSync(file, '{ not json');
     assert.deepEqual(readShellPrefs(file), DEFAULTS);
-    assert.deepEqual(cleanPrefs({ port: '47831', tray: 'yes', language: 'ko' }), { port: 0, tray: false, language: 'ko' });
+    assert.deepEqual(cleanPrefs({ port: '47831', tray: 'yes', language: 'ko' }), { port: 0, tray: false, language: 'ko', windowDrawing: 'auto' });
     assert.ok(validPort(1024) && validPort(65535) && !validPort(1023) && !validPort(65536) && !validPort(47.5));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
