@@ -318,5 +318,22 @@ class ServeParityTest(unittest.TestCase):
                 else:
                     os.environ["TEMP"] = old_temp
 
+    def test_sampling_keys_ignore_eos_and_prompt_cache_env(self):
+        import os
+        from serve.server import StrataEngine
+        old = os.environ.get("STRATA_PROMPT_CACHE")
+        try:
+            os.environ.pop("STRATA_PROMPT_CACHE", None)
+            self.assertNotIn("cache_prompt=0", StrataEngine.sampling_keys({"temperature": 0}, muse=True))
+            self.assertIn("ignore_eos=1", StrataEngine.sampling_keys({"ignore_eos": True}, muse=True))
+            self.assertNotIn("ignore_eos=1", StrataEngine.sampling_keys({"ignore_eos": False}, muse=True))
+            os.environ["STRATA_PROMPT_CACHE"] = "0"
+            self.assertIn("cache_prompt=0", StrataEngine.sampling_keys({"temperature": 0}, muse=True))
+        finally:
+            if old is None:
+                os.environ.pop("STRATA_PROMPT_CACHE", None)
+            else:
+                os.environ["STRATA_PROMPT_CACHE"] = old
+
 if __name__ == "__main__":
     unittest.main()

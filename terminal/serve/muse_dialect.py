@@ -68,11 +68,11 @@ def flat_tools(tools: list[dict]) -> bool:
 
 
 # The pack's template takes one of low / medium / high / xhigh (Reasoning strength 8 / 32 / 256 / 512).
-# It has no off switch: the closest request is low.
-EFFORT = {"none": "low", "off": "low", "minimal": "low", "disabled": "low", "false": "low",
+# "none"/"off" uses low + enable_thinking=False so render_prompt opens ` to=user<|message|>` directly.
+EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
           "max": "xhigh", "maximum": "xhigh"}
-OFF_KWARGS = {"reasoning_effort": "low"}
+OFF_KWARGS = {"reasoning_effort": "low", "enable_thinking": False}
 # What closes the reasoning channel and opens the answer channel when its budget is spent.
 WRAP_UP = EOM + LEAD + "user" + MSG
 WRAP_UP_SHORT = WRAP_UP
@@ -82,7 +82,8 @@ def effort_kwargs(value) -> dict:
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or xhigh")
-    return {"reasoning_effort": EFFORT[key]}
+    level = EFFORT[key]
+    return dict(OFF_KWARGS) if level is None else {"reasoning_effort": level}
 
 
 def force_text(force):
