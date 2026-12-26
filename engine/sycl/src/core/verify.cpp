@@ -1908,7 +1908,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                             (int) HK, (int) HV, t - first, nullptr, cs, 0);
                     }
                 } else {
-                    const bool qwen4_gdn_q8 = qwen4_bmg::dense_gdn() && !g_qfuse();
+                    const bool qwen4_gdn_q8 =
+                        (qwen4_bmg::dense_gdn() || qwen4_bmg::a770_gdn16(cs->get_device())) && !g_qfuse();
                     if (qwen4_gdn_q8 && !self_commit && tb == 0)
                         quantized_gdn_output = gdn_try_qwen4_readonly_norm(
                             state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
@@ -3605,8 +3606,9 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         if (wmode == 1 || (wmode == 2 && first_or_gap)) dpct::get_current_device().queues_wait_and_throw();
     }
     // STRATA_VERIFY_STEPPED (Arc A-series): the doorbell window runs as segments with the CPU experts served at the
-    // queue boundaries between them (no mid-kernel host signalling); the all-resident graph gets its one flag (the PLE
-    // rows are in place) before launch.
+    // queue boundaries between them (no mid-kernel host signalling); the all-resident graph (and #7869 device-planned
+    // STRATA_VERIFY_NO_HOST host-mirror windows, which skip the host loop below) get their PLE rows and initial flag
+    // raised here before launch.
     const bool stepped_run = g_stepped && !ar_on() && !verify_eager_on() && !seg_[T].empty();
     const bool stepped_ar = g_stepped && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
     static const bool nh_pre = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
@@ -3620,24 +3622,6 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
         }
         *(volatile uint32_t*) h_flag_ = 1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
-    }
-    // #7869 (Bug 2): a device-planned window with STRATA_VERIFY_NO_HOST and a host mirror
-    // (not all resident) skips the host loop below, so nothing gathered this window's PLE rows before layer 1
-    // copies them. Gather them now and raise the flag layer 1 waits on (see the #6357 wait), before launch.
-    {
-        static const bool nh_early = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
-        const bool mirror_no_host = nh_early && device_plan_ && !stepped_run && !stepped_ar && !ar_on();
-        if (mirror_no_host) {
-            if (do_ple) {
-                const Clock::time_point tp = Clock::now();
-                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                _mm_sfence();
-                ms_host += ms_since(tp);
-            }
-            *(volatile uint32_t*) h_flag_ = 1;
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-        }
     }
     dpct::err0 le = 0;
     if (stepped_run) {

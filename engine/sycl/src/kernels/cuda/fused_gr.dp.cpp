@@ -1349,6 +1349,7 @@ void launch_gr_down_more_sg(dpct::queue_ptr st, const GrMulti& m) {
 }
 template <bool BIG, int Tokens = 0, int Local = THREADS>
 void launch_gr_down_more(dpct::queue_ptr st, const GrMulti& m) {
+    if constexpr (Local == THREADS) if (a770_gr16(st)) { launch_gr_down_more_sg<BIG, 16>(st, m); return; }
     strata::kprof::kp(st, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> tl(sycl::range<1>(size_t(Tokens ? Tokens : kFusedGrMaxT) * GRS_COLS), cgh);
         const sycl::nd_range<3> nr(sycl::range(1, 1, GRS_SLICES * gr_row_blocks<Local>) * sycl::range(1, 1, Local), sycl::range(1, 1, Local));

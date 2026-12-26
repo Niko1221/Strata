@@ -3017,6 +3017,56 @@ int main(int argc, char **argv) try {
                          strata::kernels::cpu::hadamard_spec().block);
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
+    {   // #5914 / #11614 (Q4-13): log the GPU, Intel runtime files (with Level Zero loader version), adapter
+        // switches, and check device code BEFORE the first large GPU allocation (PCIe probe, native embedding,
+        // weight arena, session state, drafter, native head) so error-44 / OOM start failures immediately show
+        // the exact Level Zero loader and compute-runtime combination that ran.
+        int dev = 0;
+        dpct::device_info p{};
+        const bool named =
+            DPCT_CHECK_ERROR(dev = dpct::get_current_device_id()) == 0 &&
+            DPCT_CHECK_ERROR(dpct::get_device(dev).get_device_info(p)) == 0;
+        const char *name =
+            named && p.get_name()[0] ? p.get_name() : "(an unnamed GPU)";
+#if defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "strata generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
+#if defined(_WIN32)
+        if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
+            char path[MAX_PATH] = {};
+            if (GetModuleFileNameA(h, path, MAX_PATH) > 0)
+                std::fprintf(stderr, "strata generate: HIP runtime %s\n", path);
+        }
+#endif
+#else
+        std::fprintf(
+            stderr, "strata generate: GPU %d: %s, compute capability %d.%d%s\n",
+            dev, name,
+            strata::cc_major_of(p.get_major_version()),
+            strata::cc_minor_of(p.get_minor_version()),
+            strata::emulated_cc()
+                ? " (STRATA_EMULATE_CC: a test mode, the card is emulated)"
+                : "");
+        {
+            const std::string files = strata::intel_runtime_files_line();
+            const char* v2 = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
+            const char* ur_v2 = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+            std::fprintf(stderr, "strata generate: Intel runtime files: %s; SYCL_UR_USE_LEVEL_ZERO_V2=%s UR_LOADER_USE_LEVEL_ZERO_V2=%s\n",
+                         files.empty() ? "(none found)" : files.c_str(),
+                         v2 != nullptr ? v2 : "(unset)",
+                         ur_v2 != nullptr ? ur_v2 : "(unset)");
+        }
+#endif
+        const std::string e = strata::core::device_code_error();
+        if (!e.empty()) {
+            std::fprintf(
+                stderr,
+                "strata generate: this engine has no code for %s (sm_%d%d): %s "
+                "- rebuild it for this "
+                "card (setup does: START-HERE.bat --setup)\n",
+                name, p.get_major_version(), p.get_minor_version(), e.c_str());
+            return 1;
+        }
+    }
     // STRATA_EARLY_REMOTE_CONTEXTS=1: create EVERY secondary context here, like CUDA1's.  Under WSL2 the driver's
     // pinned/mapped host budget (dxg gpadl, ~1 GiB) is spent by CUDA0's weights and MTP before the later loop runs,
     // and a new context then fails with cudaErrorMemoryAllocation (CUDA2: "cudaSetDevice(2) failed: out of memory").
@@ -5078,68 +5128,6 @@ int main(int argc, char **argv) try {
     // CUDA error left set by the failed `cudaHostRegister` and read later by `gr_read`'s launch check.  See the
     // note in `pinned.cu`.
     strata::core::FileExpertSource src;
-    {   // the card, and whether this build has code for it (a binary built for other GPUs fails at its first kernel
-        // otherwise, after the whole expert arena has loaded) - before the arena starts loading
-        int dev = 0;
-        dpct::device_info p{};
-        const bool named =
-            DPCT_CHECK_ERROR(dev = dpct::get_current_device_id()) == 0 &&
-            DPCT_CHECK_ERROR(dpct::get_device(dev).get_device_info(p)) == 0;
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use
-        the error codes. The cudaGetLastError function call was replaced with 0.
-        You need to rewrite this code.
-        */
-        if (!named) 0;
-        const char *name =
-            named && p.get_name()[0] ? p.get_name() : "(an unnamed GPU)";
-#if defined(STRATA_USE_HIP)
-        std::fprintf(stderr, "strata generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
-#if defined(_WIN32)
-        // #468 #461: which HIP runtime was loaded - the bundled one beside the exe, or an AMD driver's System32 copy
-        if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
-            char path[MAX_PATH] = {};
-            if (GetModuleFileNameA(h, path, MAX_PATH) > 0)
-                std::fprintf(stderr, "strata generate: HIP runtime %s\n", path);
-        }
-#endif
-#else
-        std::fprintf(
-            stderr, "strata generate: GPU %d: %s, compute capability %d.%d%s\n",
-            dev, name,
-            /*
-            DPCT1005: The SYCL device version is different from CUDA
-            Compute Compatibility. You may need to rewrite this code.
-            */
-            strata::cc_major_of(p.get_major_version()),
-            strata::cc_minor_of(p.get_minor_version()),
-            strata::emulated_cc()
-                ? " (STRATA_EMULATE_CC: a test mode, the card is emulated)"
-                : "");
-// (the CUDA runtime/headers mismatch warning, #542, lives in src/program/generate.cpp; a SYCL port has no CUDA runtime to mismatch; sycl/tools/fixups.py keeps this block out)
-        {   // #5914: which Level Zero loader, Unified Runtime adapter and SYCL runtime files this process uses (the device
-            // query above loaded them), and the adapter switch, so a report shows the combination that ran
-            const std::string files = strata::intel_runtime_files_line();
-            const char* v2 = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
-            std::fprintf(stderr, "strata generate: Intel runtime files: %s; SYCL_UR_USE_LEVEL_ZERO_V2=%s\n",
-                         files.empty() ? "(none found)" : files.c_str(), v2 != nullptr ? v2 : "(unset)");
-        }
-#endif
-        const std::string e = strata::core::device_code_error();
-        if (!e.empty()) {
-            std::fprintf(
-                stderr,
-                "strata generate: this engine has no code for %s (sm_%d%d): %s "
-                "- rebuild it for this "
-                /*
-                DPCT1005: The SYCL device version is different from CUDA
-                Compute Compatibility. You may need to rewrite this code.
-                */
-                "card (setup does: START-HERE.bat --setup)\n",
-                name, p.get_major_version(), p.get_minor_version(), e.c_str());
-            return 1;
-        }
-    }
     strata::core::ArenaExpertSource arena_src;
     strata::core::GgufExpertSource gguf_src;
 #if defined(STRATA_HAVE_Q4S)
