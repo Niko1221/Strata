@@ -265,24 +265,27 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         s.s0 = s.s1 = ls - 32;
         s.d = h2f(b);
     } else if constexpr (T == kIQ1_S) {   // d, qs[32] (4 a 32-value sub-block), qh[8] u16: 11-bit grid, 3-bit scale, delta
-        const uint8_t* qs = b + 2;
+        const uint32_t i4 = ld2(b + 2 + 4 * ib);   // (50-byte blocks: even, so ld2's 2-byte alignment)
         const uint16_t qh = ((const uint16_t*) (b + 34))[ib];
         const bool neg = (qh & 0x8000u) != 0;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint32_t g = tab[qs[4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8)];
+            const uint32_t g = tab[((i4 >> (8 * l)) & 255u) | (((qh >> (3 * l)) & 7u) << 8)];
             s.q[2 * l] = (int) iq1_codes(g & 0x0F0F0F0Fu, neg);
             s.q[2 * l + 1] = (int) iq1_codes((g >> 4) & 0x0F0F0F0Fu, neg);
         }
         s.s0 = s.s1 = 2 * (int) ((qh >> 12) & 7u) + 1;
         s.d = h2f(b) * 0.125f;
     } else if constexpr (T == kIQ1_M) {   // qs[32], qh[16], scales[8]: no d field; 11-bit grid, two 3-bit scales a 32
-        const uint8_t* qs = b + 4 * ib;
-        const uint8_t qh0 = b[32 + 2 * ib], qh1 = b[33 + 2 * ib];
+        const uint32_t i4 = ld4(b + 4 * ib);   // (56-byte blocks: 4-byte aligned)
+        const uint16_t qh = *(const uint16_t*) (b + 32 + 2 * ib);
+        const uint8_t qh0 = (uint8_t) (qh & 0xffu), qh1 = (uint8_t) (qh >> 8);
         const uint16_t sc = ((const uint16_t*) (b + 48))[ib >> 1];
         const int sh = 6 * (ib & 1);
-        const uint32_t ii[4] = {qs[0] | ((uint32_t) (qh0 << 8) & 0x700u), qs[1] | ((uint32_t) (qh0 << 4) & 0x700u),
-                                qs[2] | ((uint32_t) (qh1 << 8) & 0x700u), qs[3] | ((uint32_t) (qh1 << 4) & 0x700u)};
+        const uint32_t ii[4] = {(i4 & 255u) | ((uint32_t) (qh0 << 8) & 0x700u),
+                                ((i4 >> 8) & 255u) | ((uint32_t) (qh0 << 4) & 0x700u),
+                                ((i4 >> 16) & 255u) | ((uint32_t) (qh1 << 8) & 0x700u),
+                                (i4 >> 24) | ((uint32_t) (qh1 << 4) & 0x700u)};
         const bool neg[4] = {(qh0 & 0x08u) != 0, (qh0 & 0x80u) != 0, (qh1 & 0x08u) != 0, (qh1 & 0x80u) != 0};
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -671,59 +674,81 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
     __shared__ __align__(16) uint32_t tab[kTabWords<T>];
-    __shared__ int es[NE], xr[NE];
     bool loaded = false;   // (the codebook once a block, when its first live item comes: a block of empty groups leaves at once)
-    const int lane32 = threadIdx.x & 31;
+    const int lane32 = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const int row_off = wp * RW + lane32 / LPR, lane = lane32 % LPR;
+    const int ib0 = lane & (kBPS - 1), blk0 = lane / kBPS;
     const size_t rb = row_bytes_t<T>(a.n_embd);
     const int nsb = a.n_embd / 32, nblk = nsb / kBPS;
     const int ntile = a.n_ff / (kWarps * RW);
-    for (int item = kPersist<T> ? blockIdx.x : 0; item < (kPersist<T> ? groups * ntile : 1); item += kPersist<T> ? gridDim.x : 1) {
-    const int grp = kPersist<T> ? item / ntile : blockIdx.y, tile = kPersist<T> ? item % ntile : blockIdx.x;
-    const uint8_t* blob;
-    int m0, m1;
-    if (!group(a, grp, blob, m0, m1)) continue;   // (uniform)
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
-    for (int mm = m0; mm < m1; mm += NE) {
-        const int ne = min(NE, m1 - mm);
-        __syncthreads();
-        if ((int) threadIdx.x < ne) {
-            const int e = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
-            es[threadIdx.x] = e;
-            xr[threadIdx.x] = a.grp_ptr != nullptr ? e >> 3 : 0;
+    const int ng = a.grp_ptr != nullptr ? *a.n_groups : groups;
+    const int total = kPersist<T> ? ng * ntile : 1;
+    for (int item = kPersist<T> ? blockIdx.x : 0; item < total; item += kPersist<T> ? gridDim.x : 1) {
+        const int grp = kPersist<T> ? item / ntile : blockIdx.y, tile = kPersist<T> ? item % ntile : blockIdx.x;
+        const uint8_t* blob;
+        int m0, m1;
+        if (!group(a, grp, blob, m0, m1)) continue;   // (uniform)
+        if (!loaded) {
+            load_tab_fast<T>(tab);
+            __syncthreads();
+            loaded = true;
         }
-        __syncthreads();
-        {
-            const int row = (tile * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR, lane = lane32 % LPR;
-            const int ib0 = lane & (kBPS - 1), blk0 = lane / kBPS;
-            const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
-            const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
-            float ag[NE], au[NE];
+        const int row = tile * (kWarps * RW) + row_off;
+        const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
+        const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
+        for (int mm = m0; mm < m1; mm += NE) {
+            const int ne = min(NE, m1 - mm);
+            if (NE == 1 || ne == 1) {
+                const int e = a.grp_ptr != nullptr ? a.grp_ent[mm] : mm;
+                const int xr0 = a.grp_ptr != nullptr ? e >> 3 : 0;
+                float ag0 = 0.0f, au0 = 0.0f;
+                for (int blk = blk0; blk < nblk; blk += kStep) {
+                    const int kb = blk * kBPS + ib0;
+                    Sub sg, su;
+                    decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
+                    decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+                    const int4* xp = (const int4*) (a.xq + (size_t) xr0 * a.n_embd + (size_t) kb * 32);
+                    const int4 xa = xp[0], xb = xp[1];
+                    const float dx = a.xd[(size_t) xr0 * nsb + kb];
+                    ag0 = fmaf(dx, sub_dot<T>(sg, xa, xb), ag0);
+                    au0 = fmaf(dx, sub_dot<T>(su, xa, xb), au0);
+                }
+                const float gv = lanes_sum<RW>(ag0), uv = lanes_sum<RW>(au0);
+                if (lane == 0) a.h[(size_t) e * a.n_ff + row] = swiglu(gv, uv, a.limit);
+                continue;
+            }
+            if constexpr (NE > 1) {
+                int es[NE];
 #pragma unroll
-            for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
-            // a lane's sub-blocks: kb = lane + LPR j = 8 blk + ib with ib fixed (the 32-value types: blk = kb)
-            for (int blk = blk0; blk < nblk; blk += kStep) {
-                const int kb = blk * kBPS + ib0;
-                Sub sg, su;
-                decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
-                decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+                for (int i = 0; i < NE; ++i)
+                    es[i] = i < ne ? (a.grp_ptr != nullptr ? a.grp_ent[mm + i] : mm + i) : 0;
+                float ag[NE], au[NE];
+#pragma unroll
+                for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
+                for (int blk = blk0; blk < nblk; blk += kStep) {
+                    const int kb = blk * kBPS + ib0;
+                    Sub sg, su;
+                    decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
+                    decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+#pragma unroll
+                    for (int i = 0; i < NE; ++i)
+                        if (i < ne) {
+                            const int xr = a.grp_ptr != nullptr ? es[i] >> 3 : 0;
+                            const int4* xp = (const int4*) (a.xq + (size_t) xr * a.n_embd + (size_t) kb * 32);
+                            const int4 xa = xp[0], xb = xp[1];
+                            const float dx = a.xd[(size_t) xr * nsb + kb];
+                            ag[i] = fmaf(dx, sub_dot<T>(sg, xa, xb), ag[i]);
+                            au[i] = fmaf(dx, sub_dot<T>(su, xa, xb), au[i]);
+                        }
+                }
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
-                        const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
-                        const int4 xa = xp[0], xb = xp[1];
-                        const float dx = a.xd[(size_t) xr[i] * nsb + kb];
-                        ag[i] = fmaf(dx, sub_dot<T>(sg, xa, xb), ag[i]);
-                        au[i] = fmaf(dx, sub_dot<T>(su, xa, xb), au[i]);
+                        const float gv = lanes_sum<RW>(ag[i]), uv = lanes_sum<RW>(au[i]);
+                        if (lane == 0) a.h[(size_t) es[i] * a.n_ff + row] = swiglu(gv, uv, a.limit);
                     }
             }
-#pragma unroll
-            for (int i = 0; i < NE; ++i)
-                if (i < ne) {
-                    const float gv = lanes_sum<RW>(ag[i]), uv = lanes_sum<RW>(au[i]);
-                    if (lane == 0) a.h[(size_t) es[i] * a.n_ff + row] = swiglu(gv, uv, a.limit);
-                }
         }
-    }
     }
 }
 
@@ -734,49 +759,72 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
     __shared__ __align__(16) uint32_t tab[kTabWords<T>];
-    __shared__ int es[NE];
     bool loaded = false;
-    const int lane32 = threadIdx.x & 31;
+    const int lane32 = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const int row_off = wp * RW + lane32 / LPR, lane = lane32 % LPR;
+    const int ib0 = lane & (kBPS - 1), blk0 = lane / kBPS;
+    const size_t rb = row_bytes_t<T>(a.n_ff);
     const int nsb = a.n_ff / 32, nblk = nsb / kBPS;
     const int ntile = a.n_embd / (kWarps * RW);
-    for (int item = kPersist<T> ? blockIdx.x : 0; item < (kPersist<T> ? groups * ntile : 1); item += kPersist<T> ? gridDim.x : 1) {
-    const int grp = kPersist<T> ? item / ntile : blockIdx.y, tile = kPersist<T> ? item % ntile : blockIdx.x;
-    const uint8_t* blob;
-    int m0, m1;
-    if (!group(a, grp, blob, m0, m1)) continue;
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
-    for (int mm = m0; mm < m1; mm += NE) {
-        const int ne = min(NE, m1 - mm);
-        __syncthreads();
-        if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
-        __syncthreads();
-        {
-            const int row = (tile * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR, lane = lane32 % LPR;
-            const int ib0 = lane & (kBPS - 1), blk0 = lane / kBPS;
-            const uint8_t* d = blob + a.tr[2] + (size_t) row * row_bytes_t<T>(a.n_ff);
-            float ad[NE];
+    const int ng = a.grp_ptr != nullptr ? *a.n_groups : groups;
+    const int total = kPersist<T> ? ng * ntile : 1;
+    for (int item = kPersist<T> ? blockIdx.x : 0; item < total; item += kPersist<T> ? gridDim.x : 1) {
+        const int grp = kPersist<T> ? item / ntile : blockIdx.y, tile = kPersist<T> ? item % ntile : blockIdx.x;
+        const uint8_t* blob;
+        int m0, m1;
+        if (!group(a, grp, blob, m0, m1)) continue;
+        if (!loaded) {
+            load_tab_fast<T>(tab);
+            __syncthreads();
+            loaded = true;
+        }
+        const int row = tile * (kWarps * RW) + row_off;
+        const uint8_t* d = blob + a.tr[2] + (size_t) row * rb;
+        for (int mm = m0; mm < m1; mm += NE) {
+            const int ne = min(NE, m1 - mm);
+            if (NE == 1 || ne == 1) {
+                const int e = a.grp_ptr != nullptr ? a.grp_ent[mm] : mm;
+                float ad0 = 0.0f;
+                for (int blk = blk0; blk < nblk; blk += kStep) {
+                    const int kb = blk * kBPS + ib0;
+                    Sub sd;
+                    decode_fast_b<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                    const int4* hp = (const int4*) (a.hq + (size_t) e * a.n_ff + (size_t) kb * 32);
+                    const int4 ha = hp[0], hb = hp[1];
+                    ad0 = fmaf(a.hd[(size_t) e * nsb + kb], sub_dot<T>(sd, ha, hb), ad0);
+                }
+                const float v = lanes_sum<RW>(ad0);
+                if (lane == 0) a.part[(size_t) e * a.n_embd + row] = v;
+                continue;
+            }
+            if constexpr (NE > 1) {
+                int es[NE];
 #pragma unroll
-            for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
-            for (int blk = blk0; blk < nblk; blk += kStep) {
-                const int kb = blk * kBPS + ib0;
-                Sub sd;
-                decode_fast_b<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                for (int i = 0; i < NE; ++i)
+                    es[i] = i < ne ? (a.grp_ptr != nullptr ? a.grp_ent[mm + i] : mm + i) : 0;
+                float ad[NE];
+#pragma unroll
+                for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
+                for (int blk = blk0; blk < nblk; blk += kStep) {
+                    const int kb = blk * kBPS + ib0;
+                    Sub sd;
+                    decode_fast_b<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+#pragma unroll
+                    for (int i = 0; i < NE; ++i)
+                        if (i < ne) {
+                            const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) kb * 32);
+                            const int4 ha = hp[0], hb = hp[1];
+                            ad[i] = fmaf(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb), ad[i]);
+                        }
+                }
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
-                        const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) kb * 32);
-                        const int4 ha = hp[0], hb = hp[1];
-                        ad[i] = fmaf(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T>(sd, ha, hb), ad[i]);
+                        const float v = lanes_sum<RW>(ad[i]);
+                        if (lane == 0) a.part[(size_t) es[i] * a.n_embd + row] = v;
                     }
             }
-#pragma unroll
-            for (int i = 0; i < NE; ++i)
-                if (i < ne) {
-                    const float v = lanes_sum<RW>(ad[i]);
-                    if (lane == 0) a.part[(size_t) es[i] * a.n_embd + row] = v;
-                }
         }
-    }
     }
 }
 
@@ -1452,16 +1500,14 @@ void launch_dn(const Args& a, int groups, cudaStream_t s) {
 template <int T>
 void gu_ne(const Args& a, int groups, int ne, cudaStream_t s) {
     if (ne <= 1) launch_gu<T, 1>(a, groups, s);
-    else if (ne <= 4) launch_gu<T, 4>(a, groups, s);
-    else if (ne <= 8) launch_gu<T, 8>(a, groups, s);
-    else launch_gu<T, 16>(a, groups, s);
+    else if (ne <= 8) launch_gu<T, 4>(a, groups, s);
+    else launch_gu<T, 8>(a, groups, s);
 }
 template <int T>
 void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
     if (ne <= 1) launch_dn<T, 1>(a, groups, s);
-    else if (ne <= 4) launch_dn<T, 4>(a, groups, s);
-    else if (ne <= 8) launch_dn<T, 8>(a, groups, s);
-    else launch_dn<T, 16>(a, groups, s);
+    else if (ne <= 8) launch_dn<T, 4>(a, groups, s);
+    else launch_dn<T, 8>(a, groups, s);
 }
 #include "ds4_iq_hip.inc"
 template <int T, bool GU>
