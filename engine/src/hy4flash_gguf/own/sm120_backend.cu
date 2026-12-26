@@ -10,6 +10,7 @@
 
 #include "own/sm120_backend.hpp"
 #include "own/act_quant.cuh"
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 
@@ -67,6 +68,7 @@ constexpr int kPrefillMaxM = 2048;
 struct DevState {
     std::atomic<int> state{0};  // 0=uninit, 1=ready, -1=unavailable
     sm::models::Device dev{};
+    ArchTuning arch_tuning{};
     sm::prefill::Books pf_books{};
     // Pre-allocated, graph-capturable adapter buffers
     const std::uint8_t** d_ptrs = nullptr;  // [kMaxGroups]
@@ -217,6 +219,7 @@ DevState* get_dev_state() {
         st.state.store(-1, std::memory_order_release);
         return nullptr;
     }
+    st.arch_tuning = detect_arch_tuning(dev);
 
     // Unpack Strata's real GGUF codebooks into flat magnitude arrays & register with verified Wave 0 units.
     std::vector<std::uint8_t> m_iq2xxs(256 * 8), m_iq2xs(512 * 8), m_iq2s(1024 * 8);
@@ -614,9 +617,9 @@ bool run_dense_exact(const DevState& st, const std::uint8_t* w, Act x_base, std:
     }
     if (ncols == 4) {
         const sm::dense::Config cfgm = resolve_dense_cfg<F, Act>(st, ncols, n_out, n_in, 1, true, pdl);
-        const bool same_order = (cfgm.ahead == cfg1.ahead) &&
-                                ((cfgm.plain && cfg1.plain) ||
-                                 (!cfgm.plain && !cfg1.plain && cfgm.split == cfg1.split && cfgm.lane_rows == cfg1.lane_rows));
+        const bool same_order = (cfgm.ahead == cfg1.ahead) && (cfgm.plain == cfg1.plain) &&
+                                (cfgm.split == cfg1.split) &&
+                                (cfg1.plain || cfgm.lane_rows == cfg1.lane_rows);
         if (same_order) {
             sm::GroupedGemv<Act> g{};
             g.experts.count = 1; g.dense = w; g.x = x_base; g.y = y;
@@ -665,6 +668,11 @@ bool sm120_enabled() noexcept {
 
 bool sm120_dense_enabled() noexcept {
     static const bool on = env_flag_default_on("STRATA_HY4_FLASH_SM120_DENSE");
+    return on && sm120_enabled();
+}
+
+bool sm120_q1_0_enabled() noexcept {
+    static const bool on = env_flag_default_on("STRATA_HY4_FLASH_SM120_Q1_0");
     return on && sm120_enabled();
 }
 
@@ -845,6 +853,293 @@ bool sm120_dense_q8_act(int type, const void* w, const void* x_own_q8, float* y,
                     return false;
             }
         }
+    }
+    return true;
+}
+
+// ============================================================================
+// Dedicated Blackwell sm_120a / sm_121a Software-Pipelined Q1_0 Decode GEMV
+// Separate BW_BIG / BW_SMALL / GB10 UMA tuning configs; 0-ULP bit-exact with
+// decode_mv.cu and CPU own_rows (lane = 4*(b&7)+g, xor butterfly 16,8,4,2,1).
+// ============================================================================
+namespace {
+
+struct Sm120Q1Args {
+    const char* w0;
+    std::size_t ws0;
+    const char* w1;
+    std::size_t ws1;
+    const std::int32_t* idx;
+    const char* x;
+    std::size_t xs;
+    std::size_t rowb;
+    float* y0;
+    float* y1;
+    int n_in, n_out, ncols, items, n_group;
+};
+
+__device__ __forceinline__ unsigned sm120_ld_u16(const char* p) {
+    return __ldg(reinterpret_cast<const unsigned short*>(p));
+}
+__device__ __forceinline__ unsigned sm120_ld_u32_h(const char* p) {
+    return sm120_ld_u16(p) | (sm120_ld_u16(p + 2) << 16);
+}
+__device__ __forceinline__ int sm120_q1_nibble_pm1(unsigned nib) {
+    const unsigned z = (~nib) & 0x0Fu;
+    const unsigned z01 = (z * 0x00204081u) & 0x01010101u;
+    return static_cast<int>((z01 * 0xFEu) | 0x01010101u);
+}
+__device__ __forceinline__ int sm120_q1_dot32(unsigned m32, const int4& xa0, const int4& xa1) {
+    int isum = __dp4a(sm120_q1_nibble_pm1(m32), xa0.x, 0);
+    isum = __dp4a(sm120_q1_nibble_pm1(m32 >> 4), xa0.y, isum);
+    isum = __dp4a(sm120_q1_nibble_pm1(m32 >> 8), xa0.z, isum);
+    isum = __dp4a(sm120_q1_nibble_pm1(m32 >> 12), xa0.w, isum);
+    isum = __dp4a(sm120_q1_nibble_pm1(m32 >> 16), xa1.x, isum);
+    isum = __dp4a(sm120_q1_nibble_pm1(m32 >> 20), xa1.y, isum);
+    isum = __dp4a(sm120_q1_nibble_pm1(m32 >> 24), xa1.z, isum);
+    isum = __dp4a(sm120_q1_nibble_pm1(m32 >> 28), xa1.w, isum);
+    return isum;
+}
+__device__ __forceinline__ float sm120_q1_butterfly(float v) {
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 16));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 8));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return v;
+}
+
+template <int S>
+__device__ __forceinline__ void sm120_q1_load_stage(
+    const char* const (&wr)[S], int b, bool valid, int lane, int g,
+    float (&dw)[S], unsigned (&m32)[S]) {
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+        const char* blk = wr[s] + static_cast<std::size_t>(b) * 18u;
+        const float ds = (valid && g == 0)
+            ? __half2float(__ushort_as_half(static_cast<unsigned short>(sm120_ld_u16(blk))))
+            : 0.0f;
+        dw[s] = __shfl_sync(0xffffffffu, ds, lane & ~3);
+        m32[s] = valid ? sm120_ld_u32_h(blk + 2 + 4 * g) : 0u;
+    }
+}
+
+template <int NC, bool PAIR, int MODE, int R>
+__global__ void __launch_bounds__(128, (PAIR && NC >= 4) ? 5 : 2) sm120_q1_0_mv_k(const Sm120Q1Args a) {
+    own_pdl_trigger();
+    constexpr int S = PAIR ? 2 * R : R;
+    const int lane = threadIdx.x & 31;
+    const int g = lane & 3;
+    const int b_off = lane >> 2;
+    const int nchunk = (a.ncols + NC - 1) / NC;
+    const int chunk = MODE == 0 ? static_cast<int>(blockIdx.x % nchunk) : 0;
+    const int rblk = MODE == 0 ? static_cast<int>(blockIdx.x / nchunk) : static_cast<int>(blockIdx.x);
+    const int row0 = (rblk * 4 + (threadIdx.x >> 5)) * R;
+    if (row0 >= a.n_out) return;
+    const int nb = a.n_in / 128;
+    const std::size_t wrow_bytes = static_cast<std::size_t>(nb) * 18u;
+    own_pdl_wait();
+
+    for (int item = static_cast<int>(blockIdx.y); item < a.items; item += static_cast<int>(gridDim.y)) {
+        int grp, nc;
+        const char* xb;
+        std::size_t cs, yoff;
+        if (MODE == 0) {
+            grp = item;
+            const int c0 = chunk * NC;
+            nc = min(NC, a.ncols - c0);
+            xb = a.x + static_cast<std::size_t>(grp) * a.xs + static_cast<std::size_t>(c0) * a.rowb;
+            cs = a.rowb;
+            yoff = (static_cast<std::size_t>(grp) * static_cast<std::size_t>(a.ncols) + static_cast<std::size_t>(c0)) *
+                   static_cast<std::size_t>(a.n_out);
+        } else {
+            grp = item;
+            const int id = a.idx[grp];
+            if (id < 0) continue;
+            int pos = 0;
+            while (grp - 1 - pos >= 0 && a.idx[grp - 1 - pos] == id) ++pos;
+            if (pos % NC != 0) continue;
+            nc = 1;
+            while (nc < NC && grp + nc < a.n_group && a.idx[grp + nc] == id) ++nc;
+            xb = a.x + static_cast<std::size_t>(grp) * a.xs;
+            cs = a.xs;
+            yoff = static_cast<std::size_t>(grp) * static_cast<std::size_t>(a.n_out);
+        }
+        const int mi = a.idx != nullptr ? a.idx[grp] : grp;
+        if (mi < 0) continue;
+
+        const char* wr[S];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const std::size_t rr = static_cast<std::size_t>(min(row0 + r, a.n_out - 1)) * wrow_bytes;
+            wr[r] = a.w0 + static_cast<std::size_t>(mi) * a.ws0 + rr;
+            if constexpr (PAIR) wr[R + r] = a.w1 + static_cast<std::size_t>(mi) * a.ws1 + rr;
+        }
+        float acc[S][NC];
+#pragma unroll
+        for (int s = 0; s < S; ++s)
+#pragma unroll
+            for (int j = 0; j < NC; ++j) acc[s][j] = 0.0f;
+
+        // 2-stage software-pipelined Q1_0 loop: prefetches next 8-block stage while executing dp4a + FMA.
+        float d_cur[S], d_nxt[S];
+        unsigned m_cur[S], m_nxt[S];
+        sm120_q1_load_stage<S>(wr, b_off, b_off < nb, lane, g, d_cur, m_cur);
+#pragma unroll 1
+        for (int b0 = 0; b0 < nb; b0 += 8) {
+            const int b = b0 + b_off;
+            const int b_next = b0 + 8 + b_off;
+            if (b0 + 8 < nb) sm120_q1_load_stage<S>(wr, b_next, b_next < nb, lane, g, d_nxt, m_nxt);
+            if (b < nb) {
+                const std::size_t blk_i = static_cast<std::size_t>(4 * b + g);
+                const char* x_blk = xb + blk_i * 32u;
+                const std::size_t d_off = static_cast<std::size_t>(a.n_in) + blk_i * 4u;
+                if constexpr (NC == 1) {
+                    const int4 xa0 = __ldg(reinterpret_cast<const int4*>(x_blk));
+                    const int4 xa1 = __ldg(reinterpret_cast<const int4*>(x_blk + 16));
+                    const float da = __ldg(reinterpret_cast<const float*>(xb + d_off));
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        const int isum = sm120_q1_dot32(m_cur[s], xa0, xa1);
+                        acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d_cur[s], da), acc[s][0]);
+                    }
+                } else {
+                    int wp[S][8];
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        const unsigned mv = m_cur[s];
+                        wp[s][0] = sm120_q1_nibble_pm1(mv);
+                        wp[s][1] = sm120_q1_nibble_pm1(mv >> 4);
+                        wp[s][2] = sm120_q1_nibble_pm1(mv >> 8);
+                        wp[s][3] = sm120_q1_nibble_pm1(mv >> 12);
+                        wp[s][4] = sm120_q1_nibble_pm1(mv >> 16);
+                        wp[s][5] = sm120_q1_nibble_pm1(mv >> 20);
+                        wp[s][6] = sm120_q1_nibble_pm1(mv >> 24);
+                        wp[s][7] = sm120_q1_nibble_pm1(mv >> 28);
+                    }
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        if (c < nc) {
+                            const int4 xa0 = __ldg(reinterpret_cast<const int4*>(x_blk + static_cast<std::size_t>(c) * cs));
+                            const int4 xa1 = __ldg(reinterpret_cast<const int4*>(x_blk + static_cast<std::size_t>(c) * cs + 16));
+                            const float da = __ldg(reinterpret_cast<const float*>(xb + static_cast<std::size_t>(c) * cs + d_off));
+#pragma unroll
+                            for (int s = 0; s < S; ++s) {
+                                int isum = __dp4a(wp[s][0], xa0.x, 0);
+                                isum = __dp4a(wp[s][1], xa0.y, isum);
+                                isum = __dp4a(wp[s][2], xa0.z, isum);
+                                isum = __dp4a(wp[s][3], xa0.w, isum);
+                                isum = __dp4a(wp[s][4], xa1.x, isum);
+                                isum = __dp4a(wp[s][5], xa1.y, isum);
+                                isum = __dp4a(wp[s][6], xa1.z, isum);
+                                isum = __dp4a(wp[s][7], xa1.w, isum);
+                                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d_cur[s], da), acc[s][c]);
+                            }
+                        }
+                    }
+                }
+            }
+            if (b0 + 8 < nb) {
+#pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    d_cur[s] = d_nxt[s];
+                    m_cur[s] = m_nxt[s];
+                }
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < S; ++s)
+#pragma unroll
+            for (int j = 0; j < NC; ++j) acc[s][j] = sm120_q1_butterfly(acc[s][j]);
+        if (lane == 0) {
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const int row = row0 + (s % R);
+                float* y = (PAIR && s >= R) ? a.y1 : a.y0;
+                if (row < a.n_out) {
+#pragma unroll
+                    for (int j = 0; j < NC; ++j)
+                        if (j < nc) y[yoff + static_cast<std::size_t>(j) * static_cast<std::size_t>(a.n_out) + row] = acc[s][j];
+                }
+            }
+        }
+    }
+}
+
+template <int NC, bool PAIR, int MODE, int R>
+void sm120_q1_launch(const Sm120Q1Args& a, int grid_cap, cudaStream_t s) {
+    const int cap = std::min(grid_cap, 65535);
+    const int rows_per_block = 4 * R;
+    const int nchunk = MODE == 0 ? (a.ncols + NC - 1) / NC : 1;
+    const dim3 grid(static_cast<unsigned>(((a.n_out + rows_per_block - 1) / rows_per_block) * nchunk),
+                    static_cast<unsigned>(std::max(1, std::min(a.items, cap))), 1);
+    own_launch_pdl(sm120_q1_0_mv_k<NC, PAIR, MODE, R>, grid, dim3(128), 0, s, a);
+}
+
+template <int NC, bool PAIR, int MODE, int RMAX>
+void sm120_q1_launch_r(const ArchTuning& at, const Sm120Q1Args& a, int grid_cap, int rows_override, cudaStream_t s) {
+    int r = RMAX;
+    if (rows_override > 0) {
+        r = rows_override < RMAX ? rows_override : RMAX;
+    } else {
+        // Strict per-tier Blackwell separation: BW_BIG (R=4, min_warps=1536) != BW_SMALL (R=4, min_warps=768) != GB10 (R=2, min_warps=768).
+        const int tier_cap = at.sm120_q1_0_rows > 0 ? at.sm120_q1_0_rows : at.mmvq_rows_q1_0;
+        const int eff_cap = PAIR ? std::max(1, tier_cap >> 1) : tier_cap;
+        if (eff_cap < r) r = eff_cap;
+        const int min_warps = at.mmvq_q1_0_min_warps > 0 ? at.mmvq_q1_0_min_warps : 768;
+        while (r > 1 && static_cast<long long>((a.n_out + r - 1) / r) * a.items * ((a.ncols + NC - 1) / NC) < min_warps)
+            r >>= 1;
+    }
+    if constexpr (RMAX >= 4) {
+        if (r >= 4) return sm120_q1_launch<NC, PAIR, MODE, 4>(a, grid_cap, s);
+    }
+    if constexpr (RMAX >= 2) {
+        if (r >= 2) return sm120_q1_launch<NC, PAIR, MODE, 2>(a, grid_cap, s);
+    }
+    sm120_q1_launch<NC, PAIR, MODE, 1>(a, grid_cap, s);
+}
+
+template <bool PAIR, int MODE>
+void sm120_q1_launch_nc(const ArchTuning& at, int nc_max, const Sm120Q1Args& a, int grid_cap, int rows_override, cudaStream_t s) {
+    if (nc_max <= 1) sm120_q1_launch_r<1, PAIR, MODE, PAIR ? 2 : 4>(at, a, grid_cap, rows_override, s);
+    else if (nc_max <= 2) sm120_q1_launch_r<2, PAIR, MODE, PAIR ? 2 : 4>(at, a, grid_cap, rows_override, s);
+    else if (nc_max <= 4) sm120_q1_launch_r<4, PAIR, MODE, PAIR ? 1 : 4>(at, a, grid_cap, rows_override, s);
+    else sm120_q1_launch_r<8, PAIR, MODE, PAIR ? 1 : 2>(at, a, grid_cap, rows_override, s);
+}
+
+}  // namespace
+
+bool sm120_q1_0_mv(const void* w0, std::size_t ws0, const void* w1, std::size_t ws1,
+                   const std::int32_t* idx, const void* x_own_q8, std::size_t xs,
+                   float* y0, float* y1, int n_in, int n_out, int ncols, int n_group,
+                   int mode, int nc_max, int grid_cap, int rows_override, void* stream) {
+    if (!sm120_q1_0_enabled() || !w0 || !x_own_q8 || !y0 || !stream) return false;
+    if (n_in <= 0 || (n_in % 128) != 0 || n_out <= 0 || ncols < 1 || n_group < 1) return false;
+    DevState* st = get_dev_state();
+    if (!st || !st->arch_tuning.sm120_q1_0_specialized) return false;
+    Sm120Q1Args a{};
+    a.w0 = static_cast<const char*>(w0);
+    a.ws0 = ws0;
+    a.w1 = static_cast<const char*>(w1);
+    a.ws1 = ws1;
+    a.idx = idx;
+    a.x = static_cast<const char*>(x_own_q8);
+    a.xs = xs;
+    a.rowb = act_row_size(n_in);
+    a.y0 = y0;
+    a.y1 = y1;
+    a.n_in = n_in;
+    a.n_out = n_out;
+    a.ncols = ncols;
+    a.n_group = n_group;
+    a.items = n_group;
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (mode == 0) {
+        if (w1 != nullptr) sm120_q1_launch_nc<true, 0>(st->arch_tuning, nc_max, a, grid_cap, rows_override, s);
+        else sm120_q1_launch_nc<false, 0>(st->arch_tuning, nc_max, a, grid_cap, rows_override, s);
+    } else {
+        if (w1 != nullptr) sm120_q1_launch_nc<true, 1>(st->arch_tuning, nc_max, a, grid_cap, rows_override, s);
+        else sm120_q1_launch_nc<false, 1>(st->arch_tuning, nc_max, a, grid_cap, rows_override, s);
     }
     return true;
 }

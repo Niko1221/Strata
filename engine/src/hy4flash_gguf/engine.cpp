@@ -594,7 +594,7 @@ int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std:
             for (int r = 0; r < 3; ++r) {
                 li.type[r] = (int)ti[r]->type;
                 li.base[r] = mf.data_start() + ti[r]->offset;
-                li.stride[r] = (std::size_t)(tensor_payload_bytes(*ti[r]) / (uint64_t)n_expert);
+                li.stride[r] = (std::size_t)(hy4_tensor_payload_bytes(*ti[r]) / (uint64_t)n_expert);
             }
             li.valid = true;
         }
@@ -980,6 +980,9 @@ int run_impl(int argc, char** argv) {
     if (const char* sm = flag_value(argc, argv, "--ssd-mirror")) {
         fo.ssd_mirror_spec = sm;
     }
+    if (const char* eg = flag_value(argc, argv, "--engram")) {
+        fo.engram_path = eg;
+    }
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {
         std::fprintf(stderr, "hy4_flash: remove --expert-host / STRATA_HY4_FLASH_EXPERT_HOST_GIB; "
@@ -993,15 +996,31 @@ int run_impl(int argc, char** argv) {
     }
     const bool verify_shard2_flag = has_flag(argc, argv, "--verify-shard2");
 
-    std::string guard, shape;
+    std::string guard, shape, resolved_engram;
+    const bool explicit_engram = !fo.engram_path.empty();
     Geometry g;
     try {
         const GgufModel model = GgufModel::open(path);
         const GgufFile& meta = model.meta();
         guard = check_architecture(meta);
         if (guard.empty()) {
+            const TensorInfo* et = model.find("per_layer_token_embd.weight");
+            std::unique_ptr<GgufFile> ext_engram;
+            if (explicit_engram || et == nullptr) {
+                resolved_engram = resolve_engram_path(path, fo.engram_path);
+                if (!resolved_engram.empty()) {
+                    ext_engram = std::make_unique<GgufFile>(resolved_engram);
+                    const TensorInfo* ext_t = ext_engram->find("per_layer_token_embd.weight");
+                    if (explicit_engram && ext_t == nullptr) {
+                        std::fprintf(stderr, "hy4_flash: --engram %s lacks per_layer_token_embd.weight\n",
+                                     resolved_engram.c_str());
+                        return 2;
+                    }
+                    if (ext_t != nullptr) et = ext_t;
+                }
+            }
             // 0: take the file's own context_length until the engine has a budget to size a limit from.
-            const std::string err = read_geometry(meta, g, 0, model.find("per_layer_token_embd.weight"));
+            const std::string err = read_geometry(meta, g, 0, et);
             if (!err.empty()) {
                 print_status(path, guard, {});
                 std::fprintf(stderr, "\nhy4_flash: %s: %s\n", path, err.c_str());
@@ -1009,8 +1028,13 @@ int run_impl(int argc, char** argv) {
             }
             shape = describe(g);
             if (verify_shard2_flag) {
-                const TensorInfo* et = model.find("per_layer_token_embd.weight");
-                if (et != nullptr) {
+                if (ext_engram) {
+                    std::string verr;
+                    if (!verify_engram_shard2(ext_engram->path(), true, verr)) {
+                        std::fprintf(stderr, "\nhy4_flash: %s\n", verr.c_str());
+                        return 2;
+                    }
+                } else if (et != nullptr) {
                     for (std::size_t si = 0; si < model.size(); ++si) {
                         const std::string& sp = model.shard(si).path();
                         if (sp.find("00002") != std::string::npos || (model.size() > 1 && si > 0)) {
@@ -1031,6 +1055,10 @@ int run_impl(int argc, char** argv) {
     }
 
     print_status(path, guard, shape);
+    if (!resolved_engram.empty()) {
+        std::printf("  engram file    %s (%s)\n", resolved_engram.c_str(),
+                    explicit_engram ? "--engram" : "auto sibling");
+    }
     if (!guard.empty()) {
         std::fprintf(stderr, "\nhy4_flash: %s: %s\n", path, guard.c_str());
         return 2;

@@ -141,6 +141,8 @@ struct ForwardOptions {
     std::string remote_peer_spec;
     /// Plan 3 S9: optional mirror/secondary-drive shard path (or comma-separated paths) for NVMe read striping.
     std::string ssd_mirror_spec;
+    /// Optional external un-numbered Engram GGUF path (--engram <path>); empty enables automatic sibling ngram.gguf discovery.
+    std::string engram_path;
     /// Load-time BF16 -> Q8_0 dense trunk compression (-1 = auto on tight VRAM < 20 GiB or --expert-vram <= 16 GiB, 0 = off, 1 = force on).
     int dense_q8 = -1;
     /// Extra VRAM headroom reserved before open_expert_tier when a companion drafter (e.g. DFly2.1)

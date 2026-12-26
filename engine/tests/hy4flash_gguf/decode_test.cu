@@ -98,6 +98,7 @@ Fmt fmt_of(int type) {
         case own::kTypeIQ4_XS:  return {256, 136};
         case own::kTypeMXFP4:   return {32, 17};
         case own::kTypeNVFP4:   return {64, 36};
+        case own::kTypeQ1_0:    return {128, 18};
         default:                return {256, 210};
     }
 }
@@ -119,6 +120,7 @@ const char* type_name(int type) {
         case own::kTypeIQ4_XS:  return "IQ4_XS";
         case own::kTypeMXFP4:   return "MXFP4";
         case own::kTypeNVFP4:   return "NVFP4";
+        case own::kTypeQ1_0:    return "Q1_0";
         default:                return "UNKNOWN";
     }
 }
@@ -311,6 +313,10 @@ void parts_ref(int type, const uint8_t* row, int K, std::vector<double>& wq, std
                     wq[64 * b + 16 * s16 + 8 + j] = d * kvalues_fp4[q[j] >> 4];
                 }
             }
+        } else if (type == own::kTypeQ1_0) {
+            const double d = half_d(p[0] | (p[1] << 8));
+            for (int j = 0; j < 128; ++j)
+                wq[128 * b + j] = ((p[2 + (j >> 3)] >> (j & 7)) & 1u) ? d : -d;
         } else {
             const uint8_t *ql = p, *qh = p + 128;
             const int8_t* sc = reinterpret_cast<const int8_t*>(p + 192);
@@ -543,7 +549,7 @@ void test_dequant_synthetic() {
                          own::kTypeQ2_K, own::kTypeQ3_K, own::kTypeQ5_K,
                          own::kTypeIQ2_XXS, own::kTypeIQ2_XS, own::kTypeIQ2_S,
                          own::kTypeIQ3_XXS, own::kTypeIQ3_S, own::kTypeIQ4_XS,
-                         own::kTypeMXFP4, own::kTypeNVFP4, own::kTypeIQ4_NL};
+                         own::kTypeMXFP4, own::kTypeNVFP4, own::kTypeIQ4_NL, own::kTypeQ1_0};
     for (int type : types) {
         const int K = 512, rows = 5;
         auto w = make_weights(type, K, rows, 99 + type, true);
@@ -569,6 +575,10 @@ void test_dequant_synthetic() {
                     p[208] = d & 255; p[209] = d >> 8;
                 } else if (type == own::kTypeQ8_0) {
                     for (int i = 0; i < 32; ++i) p[2 + i] = (i % 3 == 0) ? 0x80 : (r ? 0x7f : 0x81);
+                    const uint16_t d = b ? 0x7bff : 0x0001;
+                    p[0] = d & 255; p[1] = d >> 8;
+                } else if (type == own::kTypeQ1_0) {
+                    for (int i = 0; i < 16; ++i) p[2 + i] = r ? 0xff : (b & 1 ? 0xaa : 0x00);
                     const uint16_t d = b ? 0x7bff : 0x0001;
                     p[0] = d & 255; p[1] = d >> 8;
                 }
@@ -610,7 +620,7 @@ void test_dequant_synthetic() {
                       type_name(type), c, r, y[(size_t) c * rows + r], d.v, d.mag);
             }
     }
-    std::printf("PASS synthetic edge blocks and dequant_f32 bit-exact across all 15 quant formats\n");
+    std::printf("PASS synthetic edge blocks and dequant_f32 bit-exact across all 16 quant formats\n");
 }
 
 // One matrix, n columns: oracle bound on sampled rows, and T-column == T single-column bitwise.
@@ -698,11 +708,12 @@ void test_mmvq_new_types() {
     const int new_types[] = {own::kTypeQ2_K, own::kTypeQ3_K, own::kTypeQ5_K,
                              own::kTypeIQ2_XXS, own::kTypeIQ2_XS, own::kTypeIQ2_S,
                              own::kTypeIQ3_XXS, own::kTypeIQ3_S, own::kTypeIQ4_XS,
-                             own::kTypeMXFP4, own::kTypeNVFP4};
+                             own::kTypeMXFP4, own::kTypeNVFP4, own::kTypeQ1_0};
     for (int type : new_types) {
         std::vector<int> ks = {256, 768, 1536};
         if (type == own::kTypeMXFP4) ks = {32, 64, 256, 768, 1536};
         else if (type == own::kTypeNVFP4) ks = {64, 128, 256, 768, 1536};
+        else if (type == own::kTypeQ1_0) ks = {128, 256, 384, 768, 1536};
         for (int K : ks)
             for (int n_out : {1, 16, 67})
                 for (int ncols : {1, 2, 4, 8, 11}) {
@@ -1107,7 +1118,7 @@ void test_graph() {
 void test_fused_gu_swiglu() {
     const int f0 = g_fail;
     const int types[] = {own::kTypeQ4_K, own::kTypeQ6_K, own::kTypeQ8_0,
-                         own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS, own::kTypeQ5_K};
+                         own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS, own::kTypeQ5_K, own::kTypeQ1_0};
     for (int type : types) {
         const int K = 512, n_out = 128, slots = 10, n_group = 18;
         const size_t wstride = row_bytes(type, K) * n_out;
@@ -1247,7 +1258,7 @@ void test_fused_norm_and_launch() {
         dids.put(ids);
         const int types[] = {own::kTypeQ8_0, own::kTypeQ4_K, own::kTypeQ6_K,
                              own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS,
-                             own::kTypeQ5_K, own::kTypeMXFP4, own::kTypeNVFP4};
+                             own::kTypeQ5_K, own::kTypeMXFP4, own::kTypeNVFP4, own::kTypeQ1_0};
         for (int type : types) {
             const auto w = make_weights(type, K, vocab, 4500 + type);
             Dev dw(w.size());
@@ -1300,12 +1311,12 @@ int main(int argc, char** argv) {
     for (int type : {own::kTypeQ2_K, own::kTypeQ3_K, own::kTypeQ5_K,
                      own::kTypeIQ2_XXS, own::kTypeIQ2_XS, own::kTypeIQ2_S,
                      own::kTypeIQ3_XXS, own::kTypeIQ3_S, own::kTypeIQ4_XS,
-                     own::kTypeMXFP4, own::kTypeNVFP4}) {
+                     own::kTypeMXFP4, own::kTypeNVFP4, own::kTypeQ1_0}) {
         test_grouped(type, 512, 37, 12);
     }
     for (int ov : {1, 2, 4}) {
         set_ov(ov);
-        for (int type : {own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS, own::kTypeQ5_K})
+        for (int type : {own::kTypeIQ2_S, own::kTypeIQ3_S, own::kTypeIQ4_XS, own::kTypeQ5_K, own::kTypeQ1_0})
             test_grouped(type, 512, 37, 12);
     }
     set_ov(0);

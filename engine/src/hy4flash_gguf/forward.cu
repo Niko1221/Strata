@@ -442,7 +442,8 @@ __global__ void quantize_bf16_to_q8_0_k(const uint16_t* __restrict__ src, uint8_
 class Gguf {
 public:
     /// Keep the read-only GGUF mapping alive for all tensor views into it.
-    explicit Gguf(const std::string& path) : meta_(path) {}
+    explicit Gguf(const std::string& path, const std::string& engram_path = "") : meta_(path, engram_path) {}
+    const std::string& engram_path() const noexcept { return meta_.engram_path(); }
     ~Gguf() {
         // DenseResidency tears down Work, workers and captured graphs before its Open/Gguf.
         if (dense_arena_.p != nullptr) {
@@ -813,11 +814,11 @@ public:
     std::size_t dense_effective_bytes(const std::string& name, const strata::TensorInfo& t, int* eff_type = nullptr) const {
         if (dense_q8_ && should_quantize_dense_bf16(name, t)) {
             if (eff_type) *eff_type = 8;
-            const std::size_t elems = (std::size_t) (tensor_payload_bytes(t) / 2);
+            const std::size_t elems = (std::size_t) (hy4_tensor_payload_bytes(t) / 2);
             return (elems / 32) * 34;
         }
         if (eff_type) *eff_type = (int) t.type;
-        return (std::size_t) tensor_payload_bytes(t);
+        return (std::size_t) hy4_tensor_payload_bytes(t);
     }
 
     int dense_type(const std::string& name) const {
@@ -907,7 +908,7 @@ public:
             total += (std::size_t) raw; payload += (std::size_t) raw;
             if (etype == 8 && (int) t->type == 30) {
                 ++q8_count;
-                q8_bf16_bytes += (std::size_t) tensor_payload_bytes(*t);
+                q8_bf16_bytes += (std::size_t) hy4_tensor_payload_bytes(*t);
                 q8_out_bytes += (std::size_t) raw;
             }
             // MMQ may load the final partial K tile beyond the last tensor row. Its padded
@@ -966,7 +967,7 @@ public:
                 const std::string& nm = valid_names[idx];
                 const TensorInfo* t = info(nm);
                 const int etype = types.at(nm);
-                const std::size_t src_bytes = (std::size_t) tensor_payload_bytes(*t);
+                const std::size_t src_bytes = (std::size_t) hy4_tensor_payload_bytes(*t);
                 if ((etype == 8 && (int) t->type == 30) || src_bytes > kParCap || dense_threads <= 1) {
                     if (batch.empty()) { batch.push_back(idx++); }
                     break;
@@ -981,7 +982,7 @@ public:
                 for (std::size_t bi = 0; bi < batch.size(); ++bi) {
                     const std::string& nm = valid_names[batch[bi]];
                     const TensorInfo* t = info(nm);
-                    const std::size_t src_bytes = (std::size_t) tensor_payload_bytes(*t);
+                    const std::size_t src_bytes = (std::size_t) hy4_tensor_payload_bytes(*t);
                     const uint64_t file_offset = data_start() + t->offset;
                     bufs[bi].resize(src_bytes);
                     workers.emplace_back([&, bi, file_offset, src_bytes]() {
@@ -1013,7 +1014,7 @@ public:
                 const std::string& name = valid_names[batch[0]];
                 const TensorInfo* t = info(name);
                 const int etype = types.at(name);
-                const std::size_t src_bytes = (std::size_t) tensor_payload_bytes(*t);
+                const std::size_t src_bytes = (std::size_t) hy4_tensor_payload_bytes(*t);
                 const std::size_t dst_bytes = dense_effective_bytes(name, *t);
                 const uint64_t file_offset = data_start() + t->offset;
                 if (file_offset < data_start()) return fail("dense arena GGUF offset overflow");
@@ -1082,7 +1083,7 @@ public:
         const strata::TensorInfo* t = info(name);
         if (t == nullptr) return Buf();
         int etype = (int) t->type;
-        const std::size_t src_bytes = (std::size_t) strata::tensor_payload_bytes(*t);
+        const std::size_t src_bytes = (std::size_t) hy4_tensor_payload_bytes(*t);
         const std::size_t dst_bytes = dense_effective_bytes(name, *t, &etype);
         Buf b(dst_bytes);
         if (b.p == nullptr) return Buf();
@@ -1343,7 +1344,7 @@ struct ExpertSlices {
     std::size_t ram_pinned_bytes = 0;      // Plan 3 R4: bytes of ram_pool actually page-locked
     std::size_t ram_total_bytes = 0;
     std::size_t tier_capacity = 0;
-    static constexpr int kMaxPools = 8;
+    static constexpr int kMaxPools = 32;
     struct TierPool {
         std::size_t bytes_r[3] = {0, 0, 0};    ///< per-expert payload bytes per role (aligned)
         std::size_t stride_r[3] = {0, 0, 0};   ///< bytes between one expert and the next, per role
@@ -1538,7 +1539,7 @@ struct ExpertSlices {
             for (int r = 0; r < 3; ++r) {
                 const TensorInfo* ti = file.info(blk(il) + roles[r]);
                 if (!ti) { ok_layer = false; break; }
-                const std::size_t tbytes = (std::size_t)tensor_payload_bytes(*ti);
+                const std::size_t tbytes = (std::size_t)hy4_tensor_payload_bytes(*ti);
                 const std::size_t per = tbytes / (std::size_t)experts;
                 std::string sp;
                 uint64_t foff = 0;
@@ -3264,7 +3265,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                 for(int r=0;r<3;++r) {
                     const TensorInfo* ti=file.info("blk."+std::to_string(block_id)+"."+roles[r]);
                     if(!ti || ti->shape.size()<3 || ti->shape[2]!=(uint64_t)n_expert)return false;
-                    a->base[r]=file.data_start()+ti->offset;a->stride[r]=(std::size_t)tensor_payload_bytes(*ti)/n_expert;
+                    a->base[r]=file.data_start()+ti->offset;a->stride[r]=(std::size_t)hy4_tensor_payload_bytes(*ti)/n_expert;
                     a->destination[r]=static_cast<char*>(tier.p)+pools[pi].plane[r];a->destination_stride[r]=pools[pi].stride_r[r];
                     a->host_plane[r]=a->host_stride;a->host_stride+=a->stride[r];
                 }
@@ -4394,7 +4395,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                 if (t == nullptr) { bad = true; break; }
                 const uint64_t ne = t->shape.size() > 2 ? t->shape[2] : 1;
                 if (ne == 0 || (int) ne != n_expert) { bad = true; break; }
-                const std::size_t per = (std::size_t) (tensor_payload_bytes(*t) / ne);
+                const std::size_t per = (std::size_t) (hy4_tensor_payload_bytes(*t) / ne);
                 if (per == 0 || per > q.stride_r[r]) { bad = true; break; }
                 const uint64_t src0 = g.data_start() + t->offset;
                 char* dst0 = tbase + q.plane[r] +
@@ -4521,7 +4522,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
             // ne2 is the expert count, so one expert is the payload divided by it.
             const uint64_t n_expert = t->shape.size() > 2 ? t->shape[2] : 1;
             if (n_expert == 0) return false;
-            stride[r] = (std::size_t) (tensor_payload_bytes(*t) / n_expert);
+            stride[r] = (std::size_t) (hy4_tensor_payload_bytes(*t) / n_expert);
             for (int w = 0; w < kWays; ++w) {
                 // Size slots by bytes because expert quantization can vary by layer.
                 if (pin_bytes[w][r] < stride[r]) {
@@ -4881,7 +4882,7 @@ struct DenseResidency::Slot {
 /// that is not an optimisation but a correctness condition for the warm page cache.
 struct DenseResidency::Open {
     Gguf gg;
-    explicit Open(const std::string& path) : gg(path) {}
+    explicit Open(const std::string& path, const std::string& engram_path = "") : gg(path, engram_path) {}
 };
 
 /// What a pass needs that is neither a weight nor the file: its device scratch and its expert fetcher.
@@ -5205,8 +5206,8 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 const auto* c=gg.info(blk(il)+"ffn_down_exps.weight");
                 if(!a||!b||!c){err="prefill borrow: expert metadata missing";return false;}
                 experts=(int)a->shape[2];ExpertSlices::BlockSizes bs{il,{}};
-                bs.per[0]=tensor_payload_bytes(*a)/experts;bs.per[1]=tensor_payload_bytes(*b)/experts;
-                bs.per[2]=tensor_payload_bytes(*c)/experts;sizes.push_back(bs);
+                bs.per[0]=hy4_tensor_payload_bytes(*a)/experts;bs.per[1]=hy4_tensor_payload_bytes(*b)/experts;
+                bs.per[2]=hy4_tensor_payload_bytes(*c)/experts;sizes.push_back(bs);
                 smallest=std::min(smallest,bs.per[0]+bs.per[1]+bs.per[2]);
             }
             std::array<std::size_t,Scratch::kCount> plan{};std::size_t need=0,scratch_need=0,layer_need=0;
@@ -5338,7 +5339,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                     const int prior=es.slot_of[key];
                     if(prior>=0){es.key_of[q.g0+prior]=-1;es.used[q.g0+prior]=0;}
                     for(int r=0;r<3;++r){
-                        const auto* ti=gg.info(blk(il)+names[r]);const std::size_t per=tensor_payload_bytes(*ti)/experts;
+                        const auto* ti=gg.info(blk(il)+names[r]);const std::size_t per=hy4_tensor_payload_bytes(*ti)/experts;
                         const void* src=gg.at(gg.data_start()+ti->offset+(uint64_t)e*per,per);
                         void* dst=static_cast<char*>(es.tier.p)+q.plane[r]+(std::size_t)slot*q.stride_r[r];
                         if(!src||gg.copy_expert_async(dst,src,per,es.copy)!=cudaSuccess){
@@ -5359,7 +5360,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                         auto& q=es.pools[pi];int& slot=free_at[pi];
                         while(slot<q.n-q.overflow && es.key_of[q.g0+slot]>=0)++slot;
                         if(slot>=q.n-q.overflow)continue;
-                        for(int r=0;r<3;++r){const auto* ti=gg.info(blk(il)+names[r]);const auto per=tensor_payload_bytes(*ti)/experts;
+                        for(int r=0;r<3;++r){const auto* ti=gg.info(blk(il)+names[r]);const auto per=hy4_tensor_payload_bytes(*ti)/experts;
                             const void* src=gg.at(gg.data_start()+ti->offset+(uint64_t)e*per,per);
                             void* dst=static_cast<char*>(es.tier.p)+q.plane[r]+(std::size_t)slot*q.stride_r[r];
                             if(!src||gg.copy_expert_async(dst,src,per,es.copy)!=cudaSuccess){err="prefill borrow: return admission failed";return false;}
@@ -5407,7 +5408,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                     if(slot>=q.n-q.overflow)continue;
                     if(es.key_of[q.g0+slot]!=(int)key){err="prefill borrow: inverse map mismatch";return false;}
                     for(int r=0;r<3;++r){
-                        const auto* ti=gg.info(blk(il)+names[r]);const auto per=tensor_payload_bytes(*ti)/experts;
+                        const auto* ti=gg.info(blk(il)+names[r]);const auto per=hy4_tensor_payload_bytes(*ti)/experts;
                         const void* expected=gg.at(gg.data_start()+ti->offset+(uint64_t)e*per,per);
                         const void* actual=static_cast<const char*>(es.tier.p)+q.plane[r]+(std::size_t)slot*q.stride_r[r];
                         image.resize(per);
@@ -5488,9 +5489,9 @@ static bool init_peer_tier(std::unique_ptr<PeerExpertTier>& peer, const std::str
         sp.gate_off = gg.data_start() + tg->offset;
         sp.up_off = gg.data_start() + tu->offset;
         sp.down_off = gg.data_start() + td->offset;
-        sp.gate_per = (std::size_t) (tensor_payload_bytes(*tg) / ne);
-        sp.up_per = (std::size_t) (tensor_payload_bytes(*tu) / ne);
-        sp.down_per = (std::size_t) (tensor_payload_bytes(*td) / ne);
+        sp.gate_per = (std::size_t) (hy4_tensor_payload_bytes(*tg) / ne);
+        sp.up_per = (std::size_t) (hy4_tensor_payload_bytes(*tu) / ne);
+        sp.down_per = (std::size_t) (hy4_tensor_payload_bytes(*td) / ne);
         cands.push_back(sp);
     }
     PeerLmHeadSpec lm_spec{};
@@ -5500,7 +5501,7 @@ static bool init_peer_tier(std::unique_ptr<PeerExpertTier>& peer, const std::str
         lm_spec.vocab = (int) ow->shape[1];
         lm_spec.type = (int) ow->type;
         lm_spec.off = gg.data_start() + ow->offset;
-        lm_spec.bytes = (std::size_t) tensor_payload_bytes(*ow);
+        lm_spec.bytes = (std::size_t) hy4_tensor_payload_bytes(*ow);
         has_lm = true;
     }
     std::vector<PeerDenseBlockSpec> attn_specs;
@@ -5514,10 +5515,10 @@ static bool init_peer_tier(std::unique_ptr<PeerExpertTier>& peer, const std::str
         ds.attn_width = (int) ag->shape[1];
         ds.gate_type = (int) ag->type;
         ds.gate_off = gg.data_start() + ag->offset;
-        ds.gate_bytes = (std::size_t) tensor_payload_bytes(*ag);
+        ds.gate_bytes = (std::size_t) hy4_tensor_payload_bytes(*ag);
         ds.wo_type = (int) wo->type;
         ds.wo_off = gg.data_start() + wo->offset;
-        ds.wo_bytes = (std::size_t) tensor_payload_bytes(*wo);
+        ds.wo_bytes = (std::size_t) hy4_tensor_payload_bytes(*wo);
         attn_specs.push_back(ds);
     }
     std::vector<PeerShexpSpec> shexp_specs;
@@ -5533,9 +5534,9 @@ static bool init_peer_tier(std::unique_ptr<PeerExpertTier>& peer, const std::str
         sp.gate_off = gg.data_start() + gs->offset;
         sp.up_off = gg.data_start() + us->offset;
         sp.down_off = gg.data_start() + ds->offset;
-        sp.gate_bytes = (std::size_t) tensor_payload_bytes(*gs);
-        sp.up_bytes = (std::size_t) tensor_payload_bytes(*us);
-        sp.down_bytes = (std::size_t) tensor_payload_bytes(*ds);
+        sp.gate_bytes = (std::size_t) hy4_tensor_payload_bytes(*gs);
+        sp.up_bytes = (std::size_t) hy4_tensor_payload_bytes(*us);
+        sp.down_bytes = (std::size_t) hy4_tensor_payload_bytes(*ds);
         shexp_specs.push_back(sp);
     }
     PeerReadFn reader = [&gg](uint64_t off, void* dst, std::size_t bytes) {
@@ -5569,7 +5570,7 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
         if (ne == 0) continue;
         experts = (int) ne;
         const auto per = [ne](const TensorInfo* t) {
-            return (std::size_t) (tensor_payload_bytes(*t) / ne);
+            return (std::size_t) (hy4_tensor_payload_bytes(*t) / ne);
         };
         // Size each block's pool for its own expert geometry.
         sizes.push_back({il, {per(tg), per(tu), per(td)}});
@@ -5677,7 +5678,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         return false;
     }
     auto& res = *opt.dense;
-    res.file = new DenseResidency::Open(path);
+    res.file = new DenseResidency::Open(path, opt.engram_path);
     auto& file = res.file->gg;
     if (!file.ok()) {
         err = "cannot open the expert GGUF";
@@ -5719,14 +5720,14 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 const auto* t = file.info(blk(il) + role);
                 if (!t) { err = "missing trunk expert tensor: " + blk(il) + role; return false; }
                 tensors.push_back(t);
-                pin_ranges.emplace_back(file.data_start() + t->offset, (std::size_t) tensor_payload_bytes(*t));
+                pin_ranges.emplace_back(file.data_start() + t->offset, (std::size_t) hy4_tensor_payload_bytes(*t));
             }
         }
         // Plan 3 S6 ORDERING FIX: compute available RAM and `skip_warm` BEFORE `pin_expert_ranges()`
         // so Linux skips `STRATA_HY4_FLASH_PIN_EXPERT_MMAP` when expert weights exceed available RAM!
         std::sort(tensors.begin(), tensors.end(), [](auto* a, auto* b) { return a->offset < b->offset; });
         std::size_t total_expert_bytes = 0;
-        for (const auto* t : tensors) total_expert_bytes += (std::size_t) tensor_payload_bytes(*t);
+        for (const auto* t : tensors) total_expert_bytes += (std::size_t) hy4_tensor_payload_bytes(*t);
         bool skip_warm = false;
         uint64_t avail_ram = 0;
         if (file.mapped() && total_expert_bytes > 0) {
@@ -5762,14 +5763,14 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         if (file.mapped()) {
             for (const auto* t : tensors) {
                 const uint64_t from = file.data_start() + t->offset;
-                const size_t size = tensor_payload_bytes(*t);
+                const size_t size = hy4_tensor_payload_bytes(*t);
                 if (!file.is_shadow_pinned(from, size)) unpinned_warm_bytes += size;
             }
         }
         std::vector<uint8_t> scratch;
         for (const auto* t : tensors) {
             const uint64_t from = file.data_start() + t->offset;
-            const size_t size = tensor_payload_bytes(*t);
+            const size_t size = hy4_tensor_payload_bytes(*t);
             if (file.mapped()) {
                 if (file.is_shadow_pinned(from, size) || skip_warm) {
                     res.host_bytes += size;
@@ -5980,7 +5981,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
             for (int r = 0; r < 3; ++r) {
                 const auto* tensor = file.info(prefixes[il] + roles[r]);
                 if (!tensor) { err = "missing trunk expert tensor: " + prefixes[il] + roles[r]; return false; }
-                const size_t per = tensor_payload_bytes(*tensor) / s.n_expert;
+                const size_t per = hy4_tensor_payload_bytes(*tensor) / s.n_expert;
                 if (per == 0 || per > q.stride_r[r]) { err = "invalid expert plane size in unified startup"; return false; }
                 if (per > max_per) max_per = per;
                 tasks.push_back({il, r, file.data_start() + tensor->offset, per});
@@ -6139,7 +6140,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
             }
             for (int r = 0; r < 3; ++r) {
                 const auto* tensor = file.info(prefixes[il] + roles[r]);
-                const size_t per = tensor_payload_bytes(*tensor) / s.n_expert;
+                const size_t per = hy4_tensor_payload_bytes(*tensor) / s.n_expert;
                 for (int e = 0; e < s.n_expert; ++e) {
                     const uint64_t from = file.data_start() + tensor->offset + uint64_t(e)*per;
                     const int key = il*s.n_expert + e, slot = s.slot_of[key];
@@ -6303,7 +6304,7 @@ static void lm_start_prefetch(LayerMajorCall& lm, Gguf& gg, DenseResidency::Work
     if (!nts[0] || !nts[1] || !nts[2]) return;
     std::size_t nper[3], noff[3], nbytes = 0;
     for (int r = 0; r < 3; ++r) {
-        nper[r] = tensor_payload_bytes(*nts[r]) / n_expert;
+        nper[r] = hy4_tensor_payload_bytes(*nts[r]) / n_expert;
         noff[r] = nbytes;
         nbytes += nper[r] * n_expert;
     }
@@ -6435,8 +6436,8 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
         return false;
     }
     if (!wk.borrowed_layer) {
-        const std::size_t total_b = tensor_payload_bytes(*ti_ge) + tensor_payload_bytes(*ti_ue)
-                                  + tensor_payload_bytes(*ti_de);
+        const std::size_t total_b = hy4_tensor_payload_bytes(*ti_ge) + hy4_tensor_payload_bytes(*ti_ue)
+                                  + hy4_tensor_payload_bytes(*ti_de);
         if (lm.weight_capacity < total_b) {
             lm.weights.reset();
             const auto status = cudaMalloc(&lm.weights.p, total_b);
@@ -6478,7 +6479,7 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
         const TensorInfo* ts[3] = {ti_ge, ti_ue, ti_de};
         std::size_t plane_bytes[3] = {};
         for (int r = 0; r < 3; ++r) {
-            per[r] = tensor_payload_bytes(*ts[r]) / n_expert;
+            per[r] = hy4_tensor_payload_bytes(*ts[r]) / n_expert;
             plane_bytes[r] = per[r] * (std::size_t)n_expert;
             off[r] = bytes;
             bytes += plane_bytes[r];
@@ -6542,7 +6543,7 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
     if (!used_prefetch) {
         const TensorInfo* ts[3] = {ti_ge, ti_ue, ti_de};
         for (int r = 0; r < 3; ++r) {
-            per[r] = tensor_payload_bytes(*ts[r]) / n_expert;
+            per[r] = hy4_tensor_payload_bytes(*ts[r]) / n_expert;
             off[r] = bytes;
             bytes += per[r] * n_expert;
         }
@@ -6979,9 +6980,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     if (!tge || !tue || !tde) break;
                     if (!moe_mmq_usable((int)tge->type, (int)tue->type, (int)tde->type, g.expert_dim, g.expert_ff, eff_super))
                         break;
-                    const std::size_t gp = tensor_payload_bytes(*tge) / g.n_experts;
-                    const std::size_t up = tensor_payload_bytes(*tue) / g.n_experts;
-                    const std::size_t dp = tensor_payload_bytes(*tde) / g.n_experts;
+                    const std::size_t gp = hy4_tensor_payload_bytes(*tge) / g.n_experts;
+                    const std::size_t up = hy4_tensor_payload_bytes(*tue) / g.n_experts;
+                    const std::size_t dp = hy4_tensor_payload_bytes(*tde) / g.n_experts;
                     PipeLayer pl{};
                     pl.il = blk_i;
                     pl.gate_off = gg_p.data_start() + tge->offset;
@@ -7164,9 +7165,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             };
                             if (!ti[0] || !ti[1] || !ti[2]) continue;
                             const std::size_t per[3] = {
-                                tensor_payload_bytes(*ti[0]) / (std::size_t)g.n_experts,
-                                tensor_payload_bytes(*ti[1]) / (std::size_t)g.n_experts,
-                                tensor_payload_bytes(*ti[2]) / (std::size_t)g.n_experts
+                                hy4_tensor_payload_bytes(*ti[0]) / (std::size_t)g.n_experts,
+                                hy4_tensor_payload_bytes(*ti[1]) / (std::size_t)g.n_experts,
+                                hy4_tensor_payload_bytes(*ti[2]) / (std::size_t)g.n_experts
                             };
                             for (int e = 0; e < g.n_experts; ++e) {
                                 while (slot < q.n - q.overflow && es_pw.key_of[q.g0 + slot] >= 0) ++slot;
@@ -7661,7 +7662,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::unique_ptr<Gguf> own_gg;
     std::unique_ptr<DenseResidency::Work> own_work;
     if (res != nullptr) {
-        if (res->file == nullptr) res->file = new DenseResidency::Open(gguf_path);
+        if (res->file == nullptr) res->file = new DenseResidency::Open(gguf_path, opt.engram_path);
         if (res->work == nullptr) res->work = new DenseResidency::Work();
         if ((int) res->work->attn_graph.size() != n_blocks)
             res->work->attn_graph.assign((std::size_t) n_blocks, nullptr);
@@ -7675,7 +7676,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
         }
     } else {
-        own_gg.reset(new Gguf(gguf_path));
+        own_gg.reset(new Gguf(gguf_path, opt.engram_path));
         own_work.reset(new DenseResidency::Work());
     }
     Gguf& gg = res != nullptr ? res->file->gg : *own_gg;
@@ -7918,7 +7919,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             for (const char* role : roles) {
                 const TensorInfo* t = gg.info(blk(il) + role);
                 if (!t) { err = "pin expert mmap: missing expert tensor"; return false; }
-                tensors.emplace_back(gg.data_start() + t->offset, (std::size_t) tensor_payload_bytes(*t));
+                tensors.emplace_back(gg.data_start() + t->offset, (std::size_t) hy4_tensor_payload_bytes(*t));
             }
         }
         // After the ordinary file warmup, but before the initial prompt computation. Failures
@@ -8022,7 +8023,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 for(const char* role:{"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"}){
                     const auto* ti=gg.info(blk(il)+role);
                     if(!ti){err="automatic chunk: missing expert tensor";return false;}
-                    bytes+=tensor_payload_bytes(*ti);
+                    bytes+=hy4_tensor_payload_bytes(*ti);
                 }
                 layer_bytes=std::max(layer_bytes,bytes);
             }
@@ -8228,26 +8229,43 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // ---- the Engram token map, for the blocks that have a table (supports direct GGUF without --pack)
     std::vector<int32_t> own_tmap;
+    auto load_tmap = [&](std::vector<int32_t>& dst) -> bool {
+        if (engram_token_map_load_or_gguf(pack_dir, gguf_path, dst, err)) return true;
+        if (!gg.engram_path().empty()) {
+            std::string e2;
+            if (engram_token_map_load_or_gguf("", gg.engram_path(), dst, e2)) {
+                err.clear();
+                return true;
+            }
+        }
+        return false;
+    };
     if (res != nullptr) {
-        if (res->token_map.empty() && !engram_token_map_load_or_gguf(pack_dir, gguf_path, res->token_map, err))
+        if (res->token_map.empty() && !load_tmap(res->token_map))
             return false;
-    } else if (!engram_token_map_load_or_gguf(pack_dir, gguf_path, own_tmap, err)) {
+    } else if (!load_tmap(own_tmap)) {
         return false;
     }
     const std::vector<int32_t>& tmap = res != nullptr ? res->token_map : own_tmap;
     const TensorInfo* table = gg.info("per_layer_token_embd.weight");
     if (table == nullptr) {
-        err = "forward_prefill: the Engram table is missing from the model";
+        err = "forward_prefill: the Engram table is missing from the model (pass --engram ngram.gguf or place ngram.gguf beside the model)";
         return false;
     }
     const uint64_t table_base = gg.data_start() + table->offset;
-    const int row_bytes = table->type == 43 ? g.engram_head_dim :
-                          table->type == 20 ? g.engram_head_dim / 32 * 18 :
-                                              g.engram_head_dim / 32 * 34;
-    if (table->type != 8 && table->type != 20 && table->type != 43) {
-        err = "forward_prefill: unsupported Engram encoding"; return false;
+    const int row_bytes = engram_encoding_row_bytes(table->type, g.engram_head_dim);
+    if (!engram_encoding_supported(table->type) || row_bytes <= 0) {
+        err = "forward_prefill: unsupported Engram encoding (" + std::to_string(table->type) + ")";
+        return false;
     }
     const int head_dim = g.engram_head_dim, columns = g.engram_heads;
+    const auto dequant_engram_row = [&](const uint8_t* src, float* dst) {
+        if (table->type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
+        else if (table->type == 30) dequant_bf16_row(src, head_dim, dst);
+        else if (table->type == 1) dequant_f16_row(src, head_dim, dst);
+        else if (table->type == 20) dequant_iq4_nl_row(src, head_dim, dst);
+        else dequant_q8_0_row(src, head_dim, dst);
+    };
 
     // Collect Engram row requests for every table before running the first block.
     auto engram_ids_for = [&](int il, std::vector<int64_t>& ids, std::vector<float>& valid,
@@ -8324,9 +8342,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const Job& j = jobs[i];
             float* dst = engram_rows[(std::size_t) j.il].data() +
                 (std::size_t) (j.t * columns + j.c) * head_dim;
-            if (table->type == 43) dequant_f8_e4m3_row(src, head_dim, dst);
-            else if (table->type == 20) dequant_iq4_nl_row(src, head_dim, dst);
-            else dequant_q8_0_row(src, head_dim, dst);
+            dequant_engram_row(src, dst);
         };
 
         // Use the persistent async/direct SSD reader (keeps Shard 2 on SSD unless surplus RAM >= 192 GiB).
@@ -8339,7 +8355,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 const uint64_t n_table_rows = table->shape.size() > 1 ? table->shape[1] : 0;
                 std::string table_path;
                 uint64_t physical_base = 0;
-                if (!gg.physical(table_base, (std::size_t) tensor_payload_bytes(*table), table_path, physical_base))
+                if (!gg.physical(table_base, (std::size_t) hy4_tensor_payload_bytes(*table), table_path, physical_base))
                     e = "Engram table is outside the GGUF shards";
                 else if (!wk.engram->open(table_path, physical_base, n_table_rows, (uint32_t) row_bytes, e))
                     e = "EngramRows: " + e;
@@ -8384,9 +8400,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             const uint8_t* rawp = engram_async_raw[(std::size_t) s].data();
                             float* dst_base = engram_rows[(std::size_t) il].data();
                             for (std::size_t ri = 0; ri < n_rows_slot; ++ri) {
-                                if (table->type == 43) dequant_f8_e4m3_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
-                                else if (table->type == 20) dequant_iq4_nl_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
-                                else dequant_q8_0_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
+                                dequant_engram_row(rawp + ri * (std::size_t) row_bytes, dst_base + ri * (std::size_t) head_dim);
                             }
                         }
                         read = true;
@@ -8902,9 +8916,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             const auto* td = gg.info(blk(il) + "ffn_down_exps.weight");
             if (!tg || !tu || !td) { uniform = false; break; }
             const int ne_i = (int) (tg->shape.size() > 2 ? tg->shape[2] : 1);
-            const std::size_t gb = tensor_payload_bytes(*tg) / (std::size_t) ne_i;
-            const std::size_t ub = tensor_payload_bytes(*tu) / (std::size_t) ne_i;
-            const std::size_t db = tensor_payload_bytes(*td) / (std::size_t) ne_i;
+            const std::size_t gb = hy4_tensor_payload_bytes(*tg) / (std::size_t) ne_i;
+            const std::size_t ub = hy4_tensor_payload_bytes(*tu) / (std::size_t) ne_i;
+            const std::size_t db = hy4_tensor_payload_bytes(*td) / (std::size_t) ne_i;
             if ((int) tg->type != (int) tu->type || gb != ub) { uniform = false; break; }
             if (n_moe_layers == 0) {
                 up_t = (int) tg->type; dn_t = (int) td->type; ne_ov = ne_i;
@@ -9029,9 +9043,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 const uint8_t* rawp = engram_async_raw[(std::size_t) s].data();
                 float* dst_base = engram_rows[(std::size_t) il].data();
                 for (std::size_t ri = 0; ri < n_rows_slot; ++ri) {
-                    if (table->type == 43) dequant_f8_e4m3_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
-                    else if (table->type == 20) dequant_iq4_nl_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
-                    else dequant_q8_0_row(rawp + ri * (std::size_t) row_bytes, head_dim, dst_base + ri * (std::size_t) head_dim);
+                    dequant_engram_row(rawp + ri * (std::size_t) row_bytes, dst_base + ri * (std::size_t) head_dim);
                 }
             }
             const std::vector<float>& rows = engram_rows[(std::size_t) il];

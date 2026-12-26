@@ -1,5 +1,6 @@
 // Read model geometry from GGUF metadata.
 #include "strata/hy4flash_gguf/geometry.hpp"
+#include "strata/hy4flash_gguf/model_file.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 
@@ -208,7 +209,7 @@ std::string read_geometry(const GgufFile& f, Geometry& g, int32_t max_context,
     // Validate the stored Engram row type and size before addressing the merged table.
     if (const TensorInfo* t = engram_tensor ? engram_tensor : f.find("per_layer_token_embd.weight")) {
         int elems = 0, bytes = 0;
-        if (!block_geometry(t->type, elems, bytes))
+        if (!hy4_block_geometry(t->type, elems, bytes))
             return std::string("per_layer_token_embd.weight has type ") + t->type_name() +
                    ", whose block geometry this engine does not know";
         if (elems <= 0 || g.engram_head_dim % elems != 0)

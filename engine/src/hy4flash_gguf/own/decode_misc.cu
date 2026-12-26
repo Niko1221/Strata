@@ -359,6 +359,14 @@ __device__ __forceinline__ float dequant_elem(int type, const unsigned char* blo
             v = __fmul_rn(d, (float) q);
             break;
         }
+        case kTypeQ1_0: {
+            const unsigned char* b = blocks + (r * (cols / 128) + c / 128) * 18;
+            const int i = c & 127;
+            const float d = half_bits(b[0] | (b[1] << 8));
+            const unsigned bit = (b[2 + (i >> 3)] >> (i & 7)) & 1u;
+            v = bit ? d : -d;
+            break;
+        }
         case kTypeBF16: {
             const unsigned short* h = reinterpret_cast<const unsigned short*>(blocks) + r * cols + c;
             v = __uint_as_float(((unsigned) *h) << 16);
@@ -410,6 +418,7 @@ int dequant_block_elems(int type) {
         case kTypeIQ4_NL:
         case kTypeMXFP4:  return 32;
         case kTypeNVFP4:  return 64;
+        case kTypeQ1_0:   return 128;
         case kTypeQ2_K:
         case kTypeQ3_K:
         case kTypeQ4_K:
