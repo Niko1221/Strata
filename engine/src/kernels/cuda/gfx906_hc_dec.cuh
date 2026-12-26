@@ -17,12 +17,15 @@
 //     (the last rg group: the HC bf16 inject rows); a logical warp owns 2 rows, each read as 4 uint4 a lane
 //     (512 bytes a warp instruction) and issued before the xs staging so the weight loads overlap the staging
 //     and its barrier; the chunk partials go to g906_part[k][chunk][row].
-//   g906_up_kernel<T>: grid N / UPC = 128 blocks, 256 threads.  Every block builds lo[T][256] in shared memory
-//     from g906_part (swizzled float4), block 0 also writes a.lo and a.inject_out; then a logical warp owns 8
-//     of the block's 64 up rows (HC * UPC), prefetches the next row's uint4 and epilogue inputs while the
-//     current row dots lo and reduces over the warp, and the block writes mixed = mean_c gs.
-// Same arithmetic per value as the staged read, another summation order (not bitwise); g906::check() compares
-// it against the plain read with the 1e-4 tolerance at startup (direct call and captured graph).
+//   g906_up_kernel: grid N / UPC = 256 blocks, 256 threads, UPC = 8 (32 rows a block, one row a group, 84
+//     VGPRs, 3 blocks a CU; the 64-row block was 124 VGPRs, 2 blocks a CU, 120 slots for 128 blocks).
+//     Every block builds lo[T][256] in shared memory from g906_part (swizzled float4), block 0 also writes a.lo
+//     and a.inject_out; then a logical warp owns 8 of the block's 32 up rows (HC * UPC) and dots lo, and the
+//     block writes mixed = mean_c gs.
+// T == 1 fuses the norm into the down block (the same rs and xn bitwise), so the read is two kernels; T >= 2
+// keeps the separate gr_norm_split_fast_kernel (its per-block stream reads are cheaper than repeating the norm
+// in all 136 down blocks).  Every path is bitwise the same as the 1204 gfx906 read; g906::check() still
+// compares the read against the plain read with the 1e-4 tolerance at startup (direct call and captured graph).
 
 #if defined(STRATA_HIP_GFX906)
 
@@ -38,9 +41,8 @@ constexpr int RB = 16;                    // down rows per block (2 a logical wa
 constexpr int RG = LR / RB;               // 16 row groups + 1 for the inject rows
 constexpr int NFC4 = KC / 4;              // 256 float4 per chunk
 constexpr int NQ = KC / 8 / 32;           // 4 uint4 a lane a row chunk
-constexpr int UPC = 16;                   // output columns per up block
-constexpr int UB = N / UPC;               // 128 up blocks
-constexpr int RPW = HC * UPC / 8;         // 8 up rows a logical warp
+constexpr int UPC = 8;                    // output columns per up block (32 rows a block: 3 blocks a CU, 256 blocks)
+constexpr int UB = N / UPC;               // 256 up blocks
 
 __device__ float g906_part[kFusedGrMaxT * PR * NKC];   // chunk partials [token][row][chunk], 66.6 KB
 
@@ -55,9 +57,14 @@ bool enabled() {
 }
 void mark_bad() { bad() = true; }
 
-template <int T>
+// FUSE_NORM (T == 1 only): the block computes its stream's rs and xn itself with the same elements and order as
+// gr_norm_split_fast_kernel (rs and xn bitwise the same), so the separate norm kernel and its launch gap go; for
+// T >= 2 the redundant per-block stream reads cost more than the norm kernel, so run_norm stays.
+template <int T, bool FUSE_NORM>
 __global__ void __launch_bounds__(256) g906_down_kernel(GrMulti m) {
     __shared__ __align__(16) float4 xs[T][NFC4];
+    __shared__ float n_part[T][8];
+    __shared__ float n_rs[T];
     const int tid = threadIdx.x, lane = tid & 31, lwarp = tid >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y;
     const int col0 = kc * KC;
@@ -77,13 +84,70 @@ __global__ void __launch_bounds__(256) g906_down_kernel(GrMulti m) {
             for (int q = 0; q < NQ; ++q) wb[q] = __ldg(pb + lane + 32 * q);
         }
     }
-    {
+    if (!FUSE_NORM) {
         const int i4 = tid;
 #pragma unroll
         for (int k = 0; k < T; ++k)
             xs[k][swz(i4)] = reinterpret_cast<const float4*>(m.xn + (size_t) k * D + col0)[i4];
+        __syncthreads();
+    } else {
+        // the chunk's stream and half: N / KC = 2 chunks a stream
+        const int c = col0 / N;
+        const int sb = c * N;
+        const int half = (col0 - sb) / (N / 2);
+        float ss[T];
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+            const int i0 = sb + 4 * tid, i1 = i0 + 1024;
+            float4 r0 = *reinterpret_cast<const float4*>(a.R + i0);
+            float4 r1 = *reinterpret_cast<const float4*>(a.R + i1);
+            if (a.apply) {
+                const float4 b0 = *reinterpret_cast<const float4*>(a.bo_prev + 4 * tid);
+                const float4 b1 = *reinterpret_cast<const float4*>(a.bo_prev + 1024 + 4 * tid);
+                r0.x = fmaf(b0.x, gw, r0.x); r0.y = fmaf(b0.y, gw, r0.y);
+                r0.z = fmaf(b0.z, gw, r0.z); r0.w = fmaf(b0.w, gw, r0.w);
+                r1.x = fmaf(b1.x, gw, r1.x); r1.y = fmaf(b1.y, gw, r1.y);
+                r1.z = fmaf(b1.z, gw, r1.z); r1.w = fmaf(b1.w, gw, r1.w);
+            }
+            float s = 0.0f;
+            s += r0.x * r0.x + r0.y * r0.y + r0.z * r0.z + r0.w * r0.w;
+            s += r1.x * r1.x + r1.y * r1.y + r1.z * r1.z + r1.w * r1.w;
+            ss[k] = s;
+        }
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float v = warp_sum(ss[k]);
+            if (lane == 0) n_part[k][lwarp] = v;
+        }
+        __syncthreads();
+        if (tid < T) {
+            float s = 0.0f;
+            for (int w = 0; w < 8; ++w) s += n_part[tid][w];
+            const float rs = rsqrtf(s / (float) N + m.a[tid].eps);
+            n_rs[tid] = rs;
+            if (rg == 0 && half == 0) m.a[tid].rs[c] = rs;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const FusedGrArgs& a = m.a[k];
+            const float rs = n_rs[k];
+            const int i = sb + 4 * tid + half * KC;
+            float4 r = *reinterpret_cast<const float4*>(a.R + i);
+            if (a.apply) {
+                const float gw = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+                const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + 4 * tid + half * KC);
+                r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
+                r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+            }
+            const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+            r.x *= g.x; r.y *= g.y; r.z *= g.z; r.w *= g.w;
+            xs[k][swz(tid)] = make_float4(r.x * rs, r.y * rs, r.z * rs, r.w * rs);
+        }
+        __syncthreads();
     }
-    __syncthreads();
     if (!active) return;
     const int prow_a = inj ? LR + lwarp : row_a;
     // one token at a time: the activation registers of one token (4 chunks) stay live instead of all T
@@ -116,11 +180,9 @@ __device__ __forceinline__ float xor8(float v) {
 #endif
     return v;
 }
-// 8 lanes a row (lane j holds chunks j, j+8, j+16, j+24), two rows a group, both rows dotted inside one token
-// pass so each lo chunk read is shared by the two rows (a[0..3], b[0..3] are scalars), epilogue inputs loaded in
-// the epilogue: 124 VGPRs, no spills. (Forcing <= 84 VGPRs with __launch_bounds__(256, 3) spills 20-60 slots and
-// is 10-25% slower; a 16-lane shape fits 84 with no hot-loop spills but its 4-row shuffle tree and epilogue cost
-// more than the occupancy gains - see the notes.)
+// 8 lanes a row (lane j holds chunks j, j+8, j+16, j+24), one row a group (32 rows a block), 84 VGPRs, 3 blocks
+// a CU: 256 blocks instead of 128 (the 64-row block was 124 VGPRs, 2 blocks a CU, 120 slots for 128 blocks: an
+// 8-block second round; measured up 18.1 -> 15.5 us at T 1 on the bench, bitwise the same rows).
 __global__ void __launch_bounds__(256) g906_up_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
     __shared__ float gs[kFusedGrMaxT][HC][UPC];
@@ -131,13 +193,11 @@ __global__ void __launch_bounds__(256) g906_up_kernel(GrMulti m) {
     const bool apply = j < T && m.a[j < T ? j : 0].apply;
     const int b4 = 2 * j;
     const int ca = grp / UPC, dda = grp - ca * UPC, ia = ca * N + d0 + dda;
-    const int rb = grp + 32, cb = rb / UPC, ddb = rb - cb * UPC, ib = cb * N + d0 + ddb;
-    uint4 w[2][4];
+    uint4 w[4];
     {
         const uint4* w4a = reinterpret_cast<const uint4*>(wbase + (size_t) ia * LR);
-        const uint4* w4b = reinterpret_cast<const uint4*>(wbase + (size_t) ib * LR);
 #pragma unroll
-        for (int q = 0; q < 4; ++q) { w[0][q] = __ldg(w4a + j + 8 * q); w[1][q] = __ldg(w4b + j + 8 * q); }
+        for (int q = 0; q < 4; ++q) w[q] = __ldg(w4a + j + 8 * q);
     }
     if (t < LR) {
         const int r = t, r4 = swz(r >> 2) * 4 + (r & 3);
@@ -162,40 +222,28 @@ __global__ void __launch_bounds__(256) g906_up_kernel(GrMulti m) {
         }
     }
     __syncthreads();
-    float mine[2] = {0.0f, 0.0f};
+    float mine = 0.0f;
 #pragma unroll
     for (int k = 0; k < kFusedGrMaxT; ++k) {
         if (k >= T) break;
         const float4* l4 = reinterpret_cast<const float4*>(lo[k]);
-        float a[4], b[4];
+        float a[4];
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const float4 x0 = l4[swz(b4 + 16 * q)], x1 = l4[swz(b4 + 16 * q + 1)];
-            a[q] = dot8u(unpack8(w[0][q]), x0, x1);
-            b[q] = dot8u(unpack8(w[1][q]), x0, x1);
+            a[q] = dot8u(unpack8(w[q]), x0, x1);
         }
         const float sa = xor8((a[0] + a[2]) + (a[1] + a[3]));
-        const float sb = xor8((b[0] + b[2]) + (b[1] + b[3]));
-        if (j == k) { mine[0] = sa; mine[1] = sb; }
+        if (j == k) mine = sa;
     }
     if (j < T) {
         const FusedGrArgs& a = m.a[j];
-        {
-            float x0 = a.R[ia];
-            if (apply) {
-                x0 = fmaf(a.bo_prev[d0 + dda], 2.0f * sigmoidf_(a.inj_prev[ca] / (float) HC), x0);
-                a.R_out[ia] = x0;
-            }
-            gs[j][ca][dda] = x0 * a.w_norm[ia] * a.rs[ca] * sigmoidf_(mine[0]);
+        float x0 = a.R[ia];
+        if (apply) {
+            x0 = fmaf(a.bo_prev[d0 + dda], 2.0f * sigmoidf_(a.inj_prev[ca] / (float) HC), x0);
+            a.R_out[ia] = x0;
         }
-        {
-            float x0 = a.R[ib];
-            if (apply) {
-                x0 = fmaf(a.bo_prev[d0 + ddb], 2.0f * sigmoidf_(a.inj_prev[cb] / (float) HC), x0);
-                a.R_out[ib] = x0;
-            }
-            gs[j][cb][ddb] = x0 * a.w_norm[ib] * a.rs[cb] * sigmoidf_(mine[1]);
-        }
+        gs[j][ca][dda] = x0 * a.w_norm[ia] * a.rs[ca] * sigmoidf_(mine);
     }
     __syncthreads();
     if (t < T * UPC) {
@@ -218,17 +266,18 @@ bool try_read(const GrMulti& m, cudaStream_t st, unsigned long long* stamp_buf, 
     const FusedGrArgs& a0 = m.a[0];
     if (a0.s_down != nullptr || a0.s_up != nullptr || a0.q8_mixed != nullptr) return false;
     if (a0.w_down == nullptr || a0.w_up == nullptr) return false;
-    run_norm(m, st);
+    // T == 1: the down block does the norm itself (one kernel less, the stamp is kept where it was)
+    if (m.T != 1) run_norm(m, st);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     switch (m.T) {
-        case 1: g906_down_kernel<1><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
-        case 2: g906_down_kernel<2><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
-        case 3: g906_down_kernel<3><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
-        case 4: g906_down_kernel<4><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
-        case 5: g906_down_kernel<5><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
-        case 6: g906_down_kernel<6><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
-        case 7: g906_down_kernel<7><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
-        default: g906_down_kernel<8><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
+        case 1: g906_down_kernel<1, true><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
+        case 2: g906_down_kernel<2, false><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
+        case 3: g906_down_kernel<3, false><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
+        case 4: g906_down_kernel<4, false><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
+        case 5: g906_down_kernel<5, false><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
+        case 6: g906_down_kernel<6, false><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
+        case 7: g906_down_kernel<7, false><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
+        default: g906_down_kernel<8, false><<<dim3(RG + 1, NKC), 256, 0, st>>>(m); break;
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
     g906_up_kernel<<<UB, 256, 0, st>>>(m);
