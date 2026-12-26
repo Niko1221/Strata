@@ -72,7 +72,8 @@ def q4_lite_build_info_problems(fname: str, entry, archive_path: Path) -> list[s
 
     Refuses:
       - CUDA / SYCL x86_64 q4_lite packages with missing or `< 128` `verify_max_t`;
-      - ANY q4_lite package with `verify_max_t > 8` missing a truthy `kv_stream_chunk_guard` (A3 guard).
+      - Non-Metal (CUDA / HIP / SYCL) q4_lite packages with `verify_max_t > 8` missing a truthy
+        `kv_stream_chunk_guard` (A3 guard). Apple Metal UMA does not stream KV and is exempt.
     """
     if getattr(entry, "shape", None) != "q4_lite":
         return []
@@ -89,7 +90,7 @@ def q4_lite_build_info_problems(fname: str, entry, archive_path: Path) -> list[s
         if wmax_int is None or wmax_int < 128:
             bad.append("%s: %s (q4_lite %s %s) has verify_max_t=%r < 128 (A5 release gate requires >= 128)" % (
                 fname, label, plat, backend, wmax))
-    if wmax_int is not None and wmax_int > 8:
+    if backend != "metal" and wmax_int is not None and wmax_int > 8:
         guard = info.get("kv_stream_chunk_guard")
         guard_ok = (guard is True) or (isinstance(guard, int) and not isinstance(guard, bool) and guard >= 1) or (
             isinstance(guard, str) and guard.strip().lower() in ("1", "true", "yes", "on")

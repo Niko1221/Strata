@@ -544,3 +544,12 @@ in stderr. A bit mismatch disables the kernel for that GEMM instance and reruns 
 the library. A successful shape check covers only the inputs checked. Both modes leave decoding alone.
 
 For SYCL GGUF tuning, see [Qwen4-35B-A3B GGUF on Battlemage](INTEL.md#qwen4-35b-a3b-gguf-on-battlemage).
+
+## 18. Optional AMD Ryzen X3D CCD Pinning (Hybrid CPU/GPU Offload, `#9433`)
+
+On dual-CCD AMD Ryzen X3D CPUs (such as Ryzen 9 7950X3D / 9950X3D), only one CCD carries the 3D V-Cache L3 stack and cross-CCD Infinity Fabric traffic adds latency when running spilled MoE experts on the CPU. Pinning Strata's server/engine process to the 3D V-Cache CCD (typically CCD0, logical CPUs `0-7` / physical cores `0-7` depending on SMT) is an optional user-side tuning step that can improve hybrid CPU-miss decode throughput without changing outputs:
+
+- **Linux (`taskset` / `numactl`):** run `taskset -c 0-7 strata serve ...` (or `numactl --physcpubind=0-7 strata serve ...` — inspect your cache topology with `lscpu -e=CPU,CORE,L3` to confirm which cores share the larger 96 MB L3 cache).
+- **Windows (`start /affinity`):** launch Strata pinned to the first 8 physical cores (CCD0, e.g. `start /affinity 0x00FF ...` for 8 threads or `0xFFFF` for 16 logical threads on CCD0; verify with Task Manager / `coreinfo` which logical processors belong to the 3D V-Cache CCD).
+
+Strata leaves OS CPU scheduling untouched by default so single-CCD and non-X3D systems are unaffected; use CCD pinning only when running hybrid GPU+RAM offload on a dual-CCD X3D system.

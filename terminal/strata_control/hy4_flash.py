@@ -779,15 +779,20 @@ def recommend_quant(ram_gib: float | None, vram_gib: float | None = None, *, uni
 def auto_kv_resident(vram_gib: float | None, ctx: int | None, *, unified: bool = False,
                      backend: str = "cuda", explicit: int | None = None) -> int | None:
     """Compute --kv-resident cells for Hy4.1-Flash:
-    - Explicit value always wins (0 = off, >0 = resident cells).
+    - Apple Metal UMA does not implement --kv-resident (returns None even when explicitly requested, warning cleanly).
+    - Explicit value always wins on non-Metal backends (0 = off, >0 = resident cells).
     - Auto-wires on tight discrete VRAM at 128K+ context (16384 on <=12.5 GiB, 32768 on <=16.5 GiB at >=128K
-      or <=24.5 GiB at >=256K). Returns None on UMA/Metal or when VRAM has ample headroom."""
+      or <=24.5 GiB at >=256K). Returns None on UMA or when VRAM has ample headroom."""
+    is_metal = str(backend or "").strip().lower() == "metal"
     if explicit is not None:
         val = int(explicit)
         if val < 0:
             raise ValueError("--kv-resident must be 0 or a positive token count.")
+        if is_metal:
+            print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
+            return None
         return val
-    if unified or str(backend or "").strip().lower() == "metal" or vram_gib is None:
+    if unified or is_metal or vram_gib is None:
         return None
     v = float(vram_gib)
     c = int(ctx or DEFAULT_CONTEXT)
@@ -1034,7 +1039,9 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     if parallel > 1:
         args += ["--parallel", str(parallel)]
     env = {k: str(v) for k, v in s.extra.items() if not k.startswith("--")}
-    user_args = _extract_user_args(s)
+    if getattr(s, "kv_resident", None) is not None or "--kv-resident" in (getattr(s, "extra", None) or {}):
+        print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
+    user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"})
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash-metal"
@@ -1270,6 +1277,10 @@ def config(s, src: Path) -> dict:
             kv_res = int(str(s.extra["--kv-resident"]).strip())
         except ValueError:
             kv_res = None
+    if backend == "metal":
+        if kv_res is not None:
+            print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
+        kv_res = None
     args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
             (["--kv-resident", str(int(kv_res))] if kv_res is not None else []) +
@@ -1280,7 +1291,7 @@ def config(s, src: Path) -> dict:
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
             (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
               "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
-    user_args = _extract_user_args(s)
+    user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"}) if backend == "metal" else _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash"

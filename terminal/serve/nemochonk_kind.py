@@ -450,7 +450,8 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
-    if "--kv-resident" not in args and "--kv-grow" not in args and not _amd_apu(cfg) and not cfg.get("unified"):
+    if ("--kv-resident" not in args and "--kv-grow" not in args
+            and cfg.get("kv_resident") != 0 and not _amd_apu(cfg) and not cfg.get("unified")):
         try:
             ctx_val = int(_flag_value(args, "--ctx") or nemochonk_family.DEFAULT_CONTEXT)
         except ValueError:

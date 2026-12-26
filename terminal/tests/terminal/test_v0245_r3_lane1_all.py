@@ -291,20 +291,65 @@ class TestA5PackagingGates(unittest.TestCase):
             probs2 = mod.q4_lite_build_info_problems("noguard.tar.gz", entry, p2)
             self.assertTrue(any("kv_stream_chunk_guard" in p for p in probs2), probs2)
 
-            # Valid 128 + guard -> passes
+            # Valid 128 + guard -> passes (also accepts legacy integer 1)
             p3 = make_tar(root, "good.tar.gz", {"verify_max_t": 128, "kv_stream_chunk_guard": True})
-            probs3 = mod.q4_lite_build_info_problems("good.tar.gz", entry, p3)
-            self.assertEqual(probs3, [])
+            self.assertEqual(mod.q4_lite_build_info_problems("good.tar.gz", entry, p3), [])
+            p3_int = make_tar(root, "good_int.tar.gz", {"verify_max_t": 128, "kv_stream_chunk_guard": 1})
+            self.assertEqual(mod.q4_lite_build_info_problems("good_int.tar.gz", entry, p3_int), [])
 
-    def test_cuda_windows_and_linux_scripts_sync(self):
+            # SYCL x86_64: narrow refused, missing guard refused, 128 + guard passes
+            sycl_e = types.SimpleNamespace(
+                shape="q4_lite", backend="sycl", variant="bmg", platform="linux-x86_64", url="strata-q4-lite-sycl.tar.gz",
+            )
+            self.assertTrue(any("128" in p for p in mod.q4_lite_build_info_problems("sycl_n.tar.gz", sycl_e, p1)))
+            self.assertTrue(any("kv_stream_chunk_guard" in p for p in mod.q4_lite_build_info_problems("sycl_ng.tar.gz", sycl_e, p2)))
+            self.assertEqual(mod.q4_lite_build_info_problems("sycl_ok.tar.gz", sycl_e, p3), [])
+
+            # HIP: wide without guard refused, wide with guard passes
+            hip_e = types.SimpleNamespace(
+                shape="q4_lite", backend="hip", variant="rdna4", platform="linux-x86_64", url="strata-q4-lite-hip.tar.gz",
+            )
+            self.assertTrue(any("kv_stream_chunk_guard" in p for p in mod.q4_lite_build_info_problems("hip_ng.tar.gz", hip_e, p2)))
+            self.assertEqual(mod.q4_lite_build_info_problems("hip_ok.tar.gz", hip_e, p3), [])
+
+            # Apple Metal UMA does not stream KV and is exempt from kv_stream_chunk_guard
+            metal_e = types.SimpleNamespace(
+                shape="q4_lite", backend="metal", variant="metal", platform="macos-arm64", url="strata-q4-lite-metal.tar.gz",
+            )
+            self.assertEqual(mod.q4_lite_build_info_problems("metal_ok.tar.gz", metal_e, p2), [])
+
+    def test_cuda_sycl_hip_packaging_scripts_sync_and_bool_coercion(self):
+        import importlib.util
         win_py = (REPO / "tools/packaging/build_cuda_windows.py").read_text(encoding="utf-8")
         lin_sh = (REPO / "tools/packaging/build_cuda_linux.sh").read_text(encoding="utf-8")
-        self.assertIn("--build-info", win_py)
-        self.assertIn("kv_stream_chunk_guard", win_py)
-        self.assertNotIn("\r", lin_sh)
+        sycl_sh = (REPO / "tools/packaging/build_sycl_linux.sh").read_text(encoding="utf-8")
+        sycl_py = (REPO / "tools/packaging/build_sycl_windows.py").read_text(encoding="utf-8")
+        hip_sh = (REPO / "tools/packaging/build_hip_linux.sh").read_text(encoding="utf-8")
+        hip_py = (REPO / "terminal/tools/hip/package_windows.py").read_text(encoding="utf-8")
+        for label, txt in (("cuda_win", win_py), ("cuda_lin", lin_sh), ("sycl_lin", sycl_sh),
+                           ("sycl_win", sycl_py), ("hip_lin", hip_sh), ("hip_win", hip_py)):
+            self.assertIn("--build-info", txt, label)
+            self.assertIn("kv_stream_chunk_guard", txt, label)
+        for label, sh in (("cuda_lin", lin_sh), ("sycl_lin", sycl_sh), ("hip_lin", hip_sh)):
+            self.assertNotIn("\r", sh, label)
         self.assertIn("12.9", lin_sh)
         self.assertIn("13.0", lin_sh)
-        self.assertIn("kv_stream_chunk_guard", lin_sh)
+
+        # Verify strict JSON boolean coercion (int 1 -> Python True) in SYCL & HIP Windows packagers
+        sp = importlib.util.spec_from_file_location("build_sycl_windows", REPO / "tools/packaging/build_sycl_windows.py")
+        sycl_mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(sycl_mod)
+        wmax, guard = sycl_mod.verify_build_info_contract("q4_lite", [], {"verify_max_t": 128, "kv_stream_chunk_guard": 1})
+        self.assertEqual(wmax, 128)
+        self.assertIs(guard, True)
+
+        hp = importlib.util.spec_from_file_location("hip_package_windows", REPO / "terminal/tools/hip/package_windows.py")
+        hip_mod = importlib.util.module_from_spec(hp)
+        hp.loader.exec_module(hip_mod)
+        meta: dict = {}
+        hip_mod._propagate_build_info(meta, {"verify_max_t": 128, "kv_stream_chunk_guard": 1}, shape="q4_lite")
+        self.assertEqual(meta["verify_max_t"], 128)
+        self.assertIs(meta["kv_stream_chunk_guard"], True)
 
 
 # --------------------------------------------------------------------------- Item 6: A24 (ALL 12)
@@ -497,13 +542,56 @@ class TestHy41AndKvResidentLauncher(unittest.TestCase):
                 self.assertIn("--kv-resident", auto_args)
                 self.assertEqual(auto_args[auto_args.index("--kv-resident") + 1], "16384")
 
-        # Hy4.1 auto-wires --kv-resident on tight VRAM at 128K+
+        # Explicit --kv-resident 0 stays OFF in nemochonk_fit.plan / launch_plan and is NEVER overridden by nemochonk_kind
+        p_off = nemochonk_fit.plan("Compact", [12.0], 64.0, ctx=131072, kv_resident=0)
+        self.assertEqual(p_off["kv_resident"], 0)
+        lp_off = nemochonk_fit.launch_plan("Compact", [{"index": 0, "vram_gb": 12.0}], 64.0, ctx=131072, kv_resident=0)
+        self.assertEqual(lp_off["kv_resident"], 0)
+        self.assertIn("--kv-resident", lp_off["args"])
+        self.assertEqual(lp_off["args"][lp_off["args"].index("--kv-resident") + 1], "0")
+        with mock.patch.object(nemochonk_kind, "_ram_now", return_value=(64.0, 48.0)), \
+             mock.patch.object(nemochonk_kind, "_card_gib", return_value=12.0):
+            off_args = nemochonk_kind.engine_args(
+                {"backend": "cuda", "kv_resident": 0, "args": ["--model", "m.strata", "--ctx", "131072"]},
+                announce=False,
+            )
+            self.assertEqual(off_args[off_args.index("--kv-resident") + 1], "0")
+            mem_only = nemochonk_kind.memory_args(
+                ["--model", "m.strata", "--ctx", "131072"],
+                {"backend": "cuda", "kv_resident": 0}, [],
+            )
+            self.assertNotIn("--kv-resident", mem_only)
+
+        # Hy4.1 auto-wires --kv-resident on tight VRAM at 128K+, never on Apple Metal UMA
         self.assertEqual(hy4_flash.auto_kv_resident(12.0, 131072), 16384)
         self.assertIsNone(hy4_flash.auto_kv_resident(32.0, 131072))
+        self.assertIsNone(hy4_flash.auto_kv_resident(64.0, 131072, backend="metal", explicit=16384))
         s_exp = launch_settings.LaunchSettings(family="hy4-flash", context=131072, kv_resident=8192)
         self.assertEqual(hy4_flash.resolve_kv_resident(s_exp, 32.0), 8192)
+        self.assertIsNone(hy4_flash.resolve_kv_resident(s_exp, 64.0, backend="metal"))
         s_off = launch_settings.LaunchSettings(family="hy4-flash", context=131072, kv_resident=0)
         self.assertEqual(hy4_flash.resolve_kv_resident(s_off, 8.0), 0)
+        with tempfile.TemporaryDirectory() as mtd:
+            mp = Path(mtd)
+            exe = mp / "strata-metal"
+            exe.write_bytes(b"STRATA_METAL_ARENA_GB")
+            m = mp / "Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"
+            m.touch()
+            (mp / "Hy4.1-flash-Q4_K_M-00002-of-00002.gguf").touch()
+            pack = mp / "pack"
+            (pack / "tokenizer").mkdir(parents=True)
+            s_metal = launch_settings.LaunchSettings(
+                family="hy4-flash", model="Q4_K_M", model_path=str(m), engine_path=str(exe),
+                context=131072, kv_resident=16384, extra={"--kv-resident": "16384"},
+            )
+            with mock.patch.object(hy4_flash, "pack_path", return_value=pack), \
+                 mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+                 mock.patch.object(hy4_flash, "header_fingerprint", return_value="fp"):
+                mcfg = hy4_flash.config(s_metal, mp)
+            self.assertEqual(mcfg["backend"], "metal")
+            self.assertNotIn("--kv-resident", mcfg["args"])
+            self.assertNotIn("--kv-resident", mcfg["user_args"])
+            self.assertNotIn("kv_resident", mcfg)
 
         # CLI settings parser accepts --kv-resident and --kv-grow / --no-kv-grow
         import argparse
@@ -569,6 +657,14 @@ class TestItem9TelemetryDockerPowerAndOpenIssues(unittest.TestCase):
         self.assertEqual(agg["copies_declined"], 3)
         self.assertEqual(agg["cpu_experts"], 5)
         self.assertEqual(agg["drafter"], "mtp")
+
+    def test_a10_x3d_ccd_pinning_doc_present(self):
+        doc = (REPO / "docs/QWEN4_35B.md").read_text(encoding="utf-8")
+        self.assertIn("X3D", doc)
+        self.assertIn("#9433", doc)
+        self.assertIn("taskset", doc)
+        self.assertIn("numactl", doc)
+        self.assertIn("affinity", doc.lower())
 
     def test_z1_laptop_battery_guard(self):
         self.assertTrue(server.idle_warmup_default_enabled({"STRATA_IDLE_WARMUP": "1", "STRATA_POWER_SOURCE": "battery"}))
