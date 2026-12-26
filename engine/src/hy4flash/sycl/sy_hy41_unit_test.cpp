@@ -15,10 +15,12 @@
 
 #include "sy_common.h"
 #include "sy_engram_gguf.h"
+#include "sy_kv_resident.h"
 #include "sy_model.h"
 #include "sy_xe2_esimd.hpp"
 #include "sy_gguf_experts.hpp"
 #include "sy_gguf_tables.hpp"
+#include "hy4_session_g3g4.h"
 
 using namespace hy4s;
 
@@ -199,6 +201,258 @@ static void test_m1_m3_policies() {
     printf("[PASS] M1 peer XMX default-ON + M3 Arc B70/B60/A770/B580 VRAM tier guards\n");
 }
 
+static bool write_synthetic_gguf_sycl(const std::string& path, const std::string& tok_model,
+                                      const std::vector<std::string>& tokens, const std::vector<int32_t>& types) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto wr = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+    auto wr_str = [&](const std::string& s) {
+        uint64_t n = s.size();
+        return wr(&n, 8) && (n == 0 || wr(s.data(), n));
+    };
+    uint32_t magic = 0x46554747u, ver = 3u;
+    uint64_t n_tensors = 0, n_kv = 3;
+    bool ok = wr(&magic, 4) && wr(&ver, 4) && wr(&n_tensors, 8) && wr(&n_kv, 8);
+    uint32_t t_str = 8, t_arr = 9, t_i32 = 5;
+    ok = ok && wr_str("tokenizer.ggml.model") && wr(&t_str, 4) && wr_str(tok_model);
+    uint64_t cnt = tokens.size();
+    ok = ok && wr_str("tokenizer.ggml.tokens") && wr(&t_arr, 4) && wr(&t_str, 4) && wr(&cnt, 8);
+    for (const auto& s : tokens) ok = ok && wr_str(s);
+    uint64_t tcnt = types.size();
+    ok = ok && wr_str("tokenizer.ggml.token_type") && wr(&t_arr, 4) && wr(&t_i32, 4) && wr(&tcnt, 8);
+    if (!types.empty()) ok = ok && wr(types.data(), types.size() * 4);
+    std::fclose(f);
+    return ok;
+}
+
+static void test_kv_resident_sycl_planner_and_gpu() {
+    const uint64_t live_cap = sy_host_pin_ceiling_bytes();
+    CHECK(live_cap > (1ull << 30), "SYCL host pin ceiling > 1 GiB");
+    const uint64_t cap_32g = 32ull << 30;
+    const uint64_t cap_512m = 512ull << 20;
+
+    const size_t b70  = static_cast<size_t>(31.16 * 1073741824.0);
+    const size_t b60  = static_cast<size_t>(22.80 * 1073741824.0);
+    const size_t a770 = static_cast<size_t>(15.20 * 1073741824.0);
+    const size_t b580 = static_cast<size_t>(11.60 * 1073741824.0);
+
+    // 12 GB B580 auto-engages 8192 cells at 128K; 16 GB A770 auto-engages 16384 at 128K
+    auto d_b580 = plan_sy_kv_resident(b580, 131072, KV_FP16, 12, cap_32g, -1, -1);
+    CHECK(d_b580.enabled && d_b580.resident_cells == 8192, "B580 @ 128K auto-engages 8192 cells");
+    auto d_a770 = plan_sy_kv_resident(a770, 131072, KV_FP16, 12, cap_32g, -1, -1);
+    CHECK(d_a770.enabled && d_a770.resident_cells == 16384, "A770 @ 128K auto-engages 16384 cells");
+    // 24 GB B60 & 32 GB B70 keep full VRAM at 128K, auto-engage at >= 256K/512K when >= 18% VRAM
+    auto d_b60_128 = plan_sy_kv_resident(b60, 131072, KV_FP16, 12, cap_32g, -1, -1);
+    CHECK(!d_b60_128.enabled, "B60 @ 128K keeps full VRAM KV");
+    auto d_b70_128 = plan_sy_kv_resident(b70, 131072, KV_FP16, 12, cap_32g, -1, -1);
+    CHECK(!d_b70_128.enabled, "B70 @ 128K keeps full VRAM KV");
+    auto d_b70_512 = plan_sy_kv_resident(b70, 524288, KV_FP16, 12, cap_32g, -1, -1);
+    CHECK(d_b70_512.enabled && d_b70_512.resident_cells == 16384, "B70 @ 512K auto-engages 16384 cells");
+    // Explicit --kv-resident 4096 engages on B70 @ 128K; --kv-resident 0 disables on B580
+    auto d_b70_exp = plan_sy_kv_resident(b70, 131072, KV_FP16, 12, cap_32g, 4096, -1);
+    CHECK(d_b70_exp.enabled && d_b70_exp.resident_cells == 4096, "B70 explicit --kv-resident 4096");
+    auto d_b580_off = plan_sy_kv_resident(b580, 131072, KV_FP16, 12, cap_32g, 0, -1);
+    CHECK(!d_b580_off.enabled, "B580 --kv-resident 0 disables auto");
+    // Explicit --kv-host-above defers auto unless --kv-resident explicit
+    auto d_kha = plan_sy_kv_resident(b580, 131072, KV_FP16, 12, cap_32g, -1, 24000);
+    CHECK(!d_kha.enabled, "explicit --kv-host-above defers auto --kv-resident");
+    // Tight host pin cap guards against overcommit
+    auto d_tight = plan_sy_kv_resident(b580, 131072, KV_FP16, 12, cap_512m, -1, -1);
+    CHECK(!d_tight.enabled, "tight host pin ceiling blocks auto --kv-resident");
+    printf("[PASS] SYCL --kv-resident planner matrix (B580/A770/B60/B70, cap=%.2f GiB)\n", live_cap / 1073741824.0);
+
+    // Live GPU dual-tier Host USM + hot VRAM window 0-ULP parity test (FP16 & Q8_0)
+    try {
+        set_primary_gpu_index(0);
+        (void)Q();
+    } catch (...) {
+        printf("[SKIP] No SYCL GPU visible for live --kv-resident kernel parity\n");
+        return;
+    }
+    for (int kv_fmt : {KV_FP16, KV_Q8_0}) {
+        constexpr int RES_CELLS = 256;
+        constexpr int MAX_POS = 512;
+        constexpr int FULL_SLOTS = ((MAX_POS + 8 + 15) / 16) * 16;
+        constexpr int RES_SLOTS = ((RES_CELLS + 8 + 15) / 16) * 16;
+        constexpr int NH = 32;
+        const size_t sb = mla_slot_bytes(kv_fmt);
+
+        uint8_t* ref_kv = dalloc<uint8_t>(mla_cache_bytes_fmt(FULL_SLOTS, kv_fmt));
+        uint8_t* res_kv = dalloc<uint8_t>(mla_cache_bytes_fmt(RES_SLOTS, kv_fmt));
+        uint8_t* host_kv = sycl::malloc_host<uint8_t>(mla_cache_bytes_fmt(FULL_SLOTS, kv_fmt), Q());
+        CHECK(host_kv != nullptr, "sycl::malloc_host full KV");
+        dzero(ref_kv, mla_cache_bytes_fmt(FULL_SLOTS, kv_fmt));
+        dzero(res_kv, mla_cache_bytes_fmt(RES_SLOTS, kv_fmt));
+        std::memset(host_kv, 0, mla_cache_bytes_fmt(FULL_SLOTS, kv_fmt));
+
+        // Sentinel right after RES_CELLS in res_kv
+        std::vector<uint8_t> sentinel(sb, 0xA5);
+        h2d(res_kv + static_cast<size_t>(RES_CELLS) * sb, sentinel.data(), sb);
+
+        std::vector<float> h_norm(512), h_sinks(NH);
+        for (int i = 0; i < 512; ++i) h_norm[i] = 0.85f + 0.1f * std::sin(static_cast<float>(i) * 0.21f);
+        for (int i = 0; i < NH; ++i) h_sinks[i] = -1.2f + 0.1f * std::cos(static_cast<float>(i));
+        float* d_norm = dalloc<float>(512);
+        float* d_sinks = dalloc<float>(NH);
+        h2d(d_norm, h_norm.data(), 512 * sizeof(float));
+        h2d(d_sinks, h_sinks.data(), NH * sizeof(float));
+        StepParams* d_step = dalloc<StepParams>(1);
+
+        auto push_chunk = [&](int p0, int T, bool use_dstep) {
+            std::vector<float> h_kva(static_cast<size_t>(T) * MLA_ROW);
+            for (size_t i = 0; i < h_kva.size(); ++i)
+                h_kva[i] = std::sin(static_cast<float>((p0 + 1) * 131 + static_cast<int>(i)) * 0.0173f);
+            float* d_kva = dalloc<float>(h_kva.size());
+            h2d(d_kva, h_kva.data(), h_kva.size() * sizeof(float));
+            StepParams sp{};
+            sp.p0 = p0;
+            h2d(d_step, &sp, sizeof(StepParams));
+            const StepParams* dsp = use_dstep ? d_step : nullptr;
+
+            mla_write_kv_quant(kv_fmt, d_kva, d_norm, ref_kv, T, p0, dsp, false, 0, 1e7f, 1e-6f);
+            const bool use_res = (p0 + T) <= RES_CELLS;
+            uint8_t* act = use_res ? res_kv : host_kv;
+            mla_write_kv_quant(kv_fmt, d_kva, d_norm, act, T, p0, dsp, false, 0, 1e7f, 1e-6f);
+            if (use_res) {
+                kv_mirror_rows_sycl(host_kv, res_kv, p0, dsp, T, sb, 0);
+            } else if (dsp || p0 < RES_CELLS) {
+                kv_mirror_rows_sycl(res_kv, host_kv, p0, dsp, T, sb, RES_CELLS);
+            }
+            wait();
+            dfree(d_kva);
+        };
+
+        // Prefill bulk (T>8 -> Q().memcpy), decode small (T<=8 -> REQD_SG32 kernel), and boundary-straddling with d_step!
+        push_chunk(0, 240, false);
+        push_chunk(240, 8, true);
+        push_chunk(248, 16, true);   // straddles RES_CELLS=256 with d_step!
+        push_chunk(264, 248, false); // fills through 512 on Host USM tier!
+
+        std::vector<uint8_t> got_sent(sb);
+        d2h(got_sent.data(), res_kv + static_cast<size_t>(RES_CELLS) * sb, sb);
+        std::vector<uint8_t> h_ref_kv(static_cast<size_t>(MAX_POS) * sb);
+        std::vector<uint8_t> h_res_kv(static_cast<size_t>(RES_CELLS) * sb);
+        d2h(h_ref_kv.data(), ref_kv, h_ref_kv.size());
+        d2h(h_res_kv.data(), res_kv, h_res_kv.size());
+        wait();
+        CHECK(got_sent == sentinel, "SYCL boundary-straddling kv_mirror_rows_sycl never overflows RES_CELLS");
+        CHECK(std::memcmp(h_ref_kv.data(), host_kv, h_ref_kv.size()) == 0, "SYCL all 512 KV rows bit-exact in Host USM");
+        CHECK(std::memcmp(h_ref_kv.data(), h_res_kv.data(), h_res_kv.size()) == 0, "SYCL first 256 KV rows bit-exact in VRAM window");
+
+        // Attend at p0=200 (VRAM tier) and p0=511 (Host USM tier, BOTH MLA_CAUSAL & MLA_LIST!) and prove 0-ULP bit-exactness vs full-VRAM ref!
+        std::vector<half> h_qa(static_cast<size_t>(NH) * MLA_ROW);
+        for (size_t i = 0; i < h_qa.size(); ++i) h_qa[i] = static_cast<half>(0.25f * std::cos(static_cast<float>(i) * 0.031f));
+        half* d_qa = dalloc<half>(h_qa.size());
+        half* d_ctx_ref = dalloc<half>(static_cast<size_t>(NH) * 512);
+        half* d_ctx_dual = dalloc<half>(static_cast<size_t>(NH) * 512);
+        h2d(d_qa, h_qa.data(), h_qa.size() * sizeof(half));
+
+        std::vector<int32_t> h_keys(256);
+        for (int g = 0; g < 64; ++g) {
+            const int base = (g * 2) % (MAX_POS / 4);
+            for (int u = 0; u < 4; ++u) h_keys[static_cast<size_t>(g * 4 + u)] = base * 4 + u;
+        }
+        int32_t h_nk = 256;
+        int32_t* d_keys = dalloc<int32_t>(256);
+        int32_t* d_nk = dalloc<int32_t>(1);
+        h2d(d_keys, h_keys.data(), 256 * sizeof(int32_t));
+        h2d(d_nk, &h_nk, sizeof(int32_t));
+
+        struct AttendCase { int p0; int mode; };
+        for (AttendCase tc : {AttendCase{200, MLA_CAUSAL}, AttendCase{511, MLA_CAUSAL}, AttendCase{511, MLA_LIST}}) {
+            MlaAttnArgs a{};
+            a.M = 1; a.NH = NH; a.p0 = tc.p0; a.mode = tc.mode; a.scale = 0.0625f;
+            if (tc.mode == MLA_LIST) { a.keys = d_keys; a.nkeys = d_nk; a.kmax = 256; }
+            a.cache_slots = FULL_SLOTS;
+            const size_t ws_b = std::max<size_t>(4096, mla_workspace_bytes(a));
+            void* d_ws = dalloc<uint8_t>(ws_b);
+            mla_attend_quant(kv_fmt, d_qa, ref_kv, d_sinks, d_ctx_ref, a, nullptr, false, d_ws, ws_b);
+            const bool use_res = (tc.p0 + 1) <= RES_CELLS;
+            a.cache_slots = use_res ? RES_SLOTS : FULL_SLOTS;
+            mla_attend_quant(kv_fmt, d_qa, use_res ? res_kv : host_kv, d_sinks, d_ctx_dual, a, nullptr, false, d_ws, ws_b);
+            std::vector<uint16_t> cref(static_cast<size_t>(NH) * 512), cdual(static_cast<size_t>(NH) * 512);
+            d2h(cref.data(), d_ctx_ref, cref.size() * 2);
+            d2h(cdual.data(), d_ctx_dual, cdual.size() * 2);
+            wait();
+            CHECK(cref == cdual, "SYCL dual-tier --kv-resident mla_attend 0-ULP bit-exact vs full VRAM");
+            dfree(d_ws);
+        }
+
+        dfree(d_keys); dfree(d_nk);
+        dfree(d_qa); dfree(d_ctx_ref); dfree(d_ctx_dual);
+        dfree(d_norm); dfree(d_sinks); dfree(d_step);
+        dfree(ref_kv); dfree(res_kv);
+        sycl::free(host_kv, Q());
+        printf("[PASS] SYCL live GPU --kv-resident 0-ULP bit-exact parity (kv_fmt=%s)\n", kv_fmt == KV_FP16 ? "FP16" : "Q8_0");
+    }
+}
+
+static void test_g3_g4_session_reuse() {
+    // G3: GGUF v3 vocab loader + GPT-2/SPM decode + ReplyTokenLedger drift splice & edit protection
+    const std::vector<std::string> raw_toks = {
+        "<bos>", "<eos>", "Hello", "\xC4\xA0world", "Hel", "lo", "\xC4\xA0wo", "rld", "\xC4\x8A", "<0x21>", "<|eot|>"
+    };
+    const std::vector<int32_t> raw_types = {3, 3, 1, 1, 1, 1, 1, 1, 1, 6, 3};
+    const std::string tmp_gguf = "hy4_sycl_vocab_test.gguf";
+    CHECK(write_synthetic_gguf_sycl(tmp_gguf, "gpt2", raw_toks, raw_types), "G3 write synthetic GGUF");
+    hy4::VocabTable vt;
+    CHECK(vt.load_from_gguf(tmp_gguf), "G3 VocabTable::load_from_gguf");
+    std::remove(tmp_gguf.c_str());
+    CHECK(vt.pieces[2] == "Hello" && vt.pieces[3] == " world" && vt.pieces[8] == "\n" && vt.pieces[9] == "!",
+          "G3 GPT-2 BPE decode exact");
+
+    hy4::ReplyTokenLedger ledger;
+    const int32_t VOCAB_SZ = 120500;
+    std::vector<int32_t> p1 = {0, 2};
+    std::vector<int32_t> r1 = {4, 5, 6, 7, 10};
+    ledger.record(p1, r1.data(), r1.size(), 1, 10, vt);
+    std::vector<int32_t> t2_m = {0, 2, 2, 3, 10, 8};
+    std::vector<int32_t> t2_k = t2_m;
+    int rep = 0;
+    CHECK(ledger.canonicalize(t2_m, t2_k, vt, VOCAB_SZ, &rep) == 1 && rep == 2 &&
+              t2_m == std::vector<int32_t>({0, 2, 4, 5, 6, 7, 10, 8}) && t2_m == t2_k,
+          "G3 reply-token drift canonicalized cleanly");
+    std::vector<int32_t> ed_m = {0, 2, 2, 9, 10};
+    std::vector<int32_t> ed_k = ed_m;
+    CHECK(ledger.canonicalize(ed_m, ed_k, vt, VOCAB_SZ) == 0 && ed_m == std::vector<int32_t>({0, 2, 2, 9, 10}),
+          "G3 edited reply untouched");
+
+    // G4: All 4 image-hash prefix reuse cases + SYCL 4-alignment clamp
+    hy4::VitCfg vc{};
+    const int IMG_TOK = 120120;
+    auto mk_img = [](const std::string& p, int h, int w, uint8_t s) {
+        hy4::ImageRec r;
+        r.file = p; r.h = h; r.w = w;
+        r.rgb.resize(static_cast<size_t>(h) * w * 3);
+        for (size_t i = 0; i < r.rgb.size(); ++i) r.rgb[i] = static_cast<uint8_t>((i * 29u + s) & 0xFFu);
+        return r;
+    };
+    hy4::ImageRec ia1 = mk_img("tmp-rand-1.png", 64, 64, 11);
+    hy4::ImageRec ia2 = mk_img("tmp-rand-2.png", 64, 64, 11);
+    hy4::ImageRec ib  = mk_img("tmp-rand-3.png", 64, 64, 11); ib.rgb[77] ^= 1u;
+    hy4::ImageRec ic  = mk_img("tmp-rand-4.png", 96, 64, 11);
+
+    const uint64_t ha1 = hy4::hash_image_rec(ia1, vc, 1003520);
+    const uint64_t ha2 = hy4::hash_image_rec(ia2, vc, 1003520);
+    const uint64_t hb  = hy4::hash_image_rec(ib,  vc, 1003520);
+    const uint64_t hc  = hy4::hash_image_rec(ic,  vc, 1003520);
+    CHECK(ha1 == ha2 && ha1 != hb && ha1 != hc, "G4 image hash invariance + sensitivity");
+
+    std::vector<int32_t> p_a = {10, 20, 30, IMG_TOK, IMG_TOK, IMG_TOK, IMG_TOK, IMG_TOK, IMG_TOK, 40, 50};
+    std::vector<int32_t> k_a1, k_a2, k_b;
+    std::vector<hy4::ImageSpan> sp_a1, sp_a2, sp_b;
+    hy4::RopePos pos_a1, pos_a2, pos_b;
+    std::string err;
+    CHECK(hy4::build_prefix_key_ids(p_a, IMG_TOK, {ia1}, {ha1}, VOCAB_SZ, k_a1, sp_a1, pos_a1, err), "G4 build a1");
+    CHECK(hy4::build_prefix_key_ids(p_a, IMG_TOK, {ia2}, {ha2}, VOCAB_SZ, k_a2, sp_a2, pos_a2, err), "G4 build a2");
+    CHECK(hy4::build_prefix_key_ids(p_a, IMG_TOK, {ib},  {hb},  VOCAB_SZ, k_b,  sp_b,  pos_b,  err), "G4 build b");
+    CHECK(k_a1 == k_a2 && pos_a1.delta == pos_a2.delta, "G4 same image different path -> identical prefix keys + delta");
+    CHECK(k_a1[3] >= VOCAB_SZ && k_a1[3] != k_b[3], "G4 different same-size image diverges at span.start");
+    CHECK(hy4::count_uncached_images(sp_a2, 9) == 0 && hy4::count_uncached_images(sp_b, 3) == 1, "G4 uncached image count");
+    CHECK(hy4::align_prefix_for_images(10, sp_a1, static_cast<int>(p_a.size()), 4) == 0, "G4 4-aligned SYCL rewind never splits image");
+    printf("[PASS] G3 exact reply-token preservation + G4 image-hash prefix reuse\n");
+}
+
 int main() {
     test_sha256();
     test_fp8_e4m3();
@@ -207,6 +461,8 @@ int main() {
     test_iq_tables();
     test_trunk_bf16_to_q8_compression();
     test_m1_m3_policies();
+    test_kv_resident_sycl_planner_and_gpu();
+    test_g3_g4_session_reuse();
     if (g_fail == 0) {
         printf("ALL HY4.1 SYCL UNIT TESTS PASSED!\n");
         return 0;

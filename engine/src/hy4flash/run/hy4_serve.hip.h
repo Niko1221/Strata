@@ -37,6 +37,7 @@
 #include "hy4_graph.hip.h"
 #include "hy4_spec.hip.h"
 #include "hy4_convcache.h"
+#include "hy4_session_g3g4.h"
 
 namespace hy4 {
 
@@ -62,6 +63,7 @@ struct ServeOpts {
     std::vector<int> peer_devs;
     double vram_experts_gb = -1.0;
     double ram_experts_gb = -1.0;
+    int kv_resident = -1;    // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
     std::string layer_split;
 #ifdef STRATA_HY4_DISTRIBUTED
     RemoteExperts* remote_experts = nullptr;
@@ -133,6 +135,8 @@ struct GenReq {
     SampleOpts s;
     std::vector<int32_t> ids;
     bool prefill_only = false;
+    bool cache_prompt = true;
+    bool preserve_reply = true;       // G3: preserve exact generated reply tokens across BPE re-tokenization (default ON)
     std::vector<std::string> images;  // HY4-VISION: image=<path> keys (percent-decoded), one per picture in prompt order (protocol 1.6b)
 };
 
@@ -179,6 +183,8 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.s.last_n = (int)d;
         else if (key == "seed") r.s.seed = (uint64_t)strtoull(val.c_str(), nullptr, 10);
         else if (key == "prefill") r.prefill_only = d != 0;
+        else if (key == "cache_prompt") r.cache_prompt = (val != "0");
+        else if (key == "preserve_reply") r.preserve_reply = (val != "0");
         else if (key == "image") r.images.push_back(pct_decode(val));  // HY4-VISION
         else if (key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;  // tuning keys of the Strata engine: not ours
         else {
@@ -293,7 +299,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         expert_split = true;
     }
 #endif
-    const int serve_chunk = plan_memory(o.max_ctx, o.chunk, tot, o.model, expert_split, vision_uses_gpu, (int)o.peer_devs.size(), min_peer_tot, fr, o.draft != "off");
+    const int serve_chunk = plan_memory(o.max_ctx, o.chunk, tot, o.model, expert_split, vision_uses_gpu, (int)o.peer_devs.size(), min_peer_tot, fr, o.draft != "off", o.kv_resident);
     g.planned_chunk = serve_chunk;
     double t_load0 = now_s();
     if (!load_gpu_model(g, o.model, true)) {
@@ -313,6 +319,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     r.index_topk = o.index_topk;
     r.index_on = o.no_index ? 0 : 1;
     r.tail_skip = o.tail_skip;
+    r.kv_resident_req = o.kv_resident;
 #ifdef STRATA_HY4_DISTRIBUTED
     r.remote_experts = o.remote_experts;
 #endif
@@ -373,7 +380,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
 #endif
     const int V = r.c.vocab, EOS = r.c.eos, EOT = 120008;
     std::vector<int32_t> tok;
-    tok.reserve((size_t)max_ctx + 16);  // a stable host buffer: the Engram prefetch thread reads it
+    tok.reserve((size_t)max_ctx + 16);  // real model token IDs [0, V): the Engram prefetch thread reads it
+    std::vector<int32_t> key_tok;       // G4 prefix-matching keys: text tokens verbatim, image positions = synthetic hash IDs >= V
+    key_tok.reserve((size_t)max_ctx + 16);
     int fwd = 0;                        // positions whose KV is resident (tok[0, fwd) went through forward_chunk)
     std::vector<float> hl((size_t)V);
     size_t f2 = 0, t2 = 0;
@@ -381,14 +390,21 @@ inline int hy4_serve_main(const ServeOpts& o) {
     std::string base = o.model;
     size_t sl = base.find_last_of("/\\");
     if (sl != std::string::npos) base = base.substr(sl + 1);
+    // G3: load lightweight token_id -> decoded byte piece table from model file for exact reply-token preservation
+    VocabTable vocab;
+    ReplyTokenLedger reply_ledger;
+    const bool g3_env_on = exact_reply_tokens_env_on();
+    if (g3_env_on && vocab.load_from_model_file(o.model)) {
+        fprintf(stderr, "[g3] exact reply-token preservation ready (%d vocab pieces)\n", vocab.size());
+    }
     // HY4-VISION: pictures need the Vision mmproj/shard; probe it now (cheap, no GPU) so INFO tells serve the truth, and load it on the first picture request (not at start)
     bool images_ok = false;
+    VisionShardInfo vprobe_info;
     VisionEncoder venc;
     VisionCtx vctx;
     if (!eff_vision.empty()) {
         std::string verr;
-        VisionShardInfo vprobe;
-        if (vision_probe(eff_vision, vprobe, verr)) images_ok = true;
+        if (vision_probe(eff_vision, vprobe_info, verr)) images_ok = true;
         else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
     }
     ConvCache cc;
@@ -401,10 +417,11 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     const bool reuse = o.session_reuse || cc.on || cc.rewind_on;
     bool dirty = false;
-    proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d vision_mode=%s conversation_cache=%d",
+    proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d vision_mode=%s conversation_cache=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
           g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V, r.Tc,
           reuse ? 1 : 0, use_spec ? df.drafter_name() : "none", images_ok ? 1 : 0,
-          VisionEncoder::should_use_cpu(o.vision_mode) ? "cpu" : "gpu", cc.on ? cc.parked() : (cc.rewind_on ? 0 : -1));
+          VisionEncoder::should_use_cpu(o.vision_mode) ? "cpu" : "gpu", cc.on ? cc.parked() : (cc.rewind_on ? 0 : -1),
+          r.kv_resident_on ? r.kv_resident_cells : 0, (g3_env_on && vocab.ready()) ? 1 : 0);
     proto("READY %d stop", max_ctx);
 
     LineInput in;
@@ -425,7 +442,12 @@ inline int hy4_serve_main(const ServeOpts& o) {
         vctx.release();
         const bool has_images = !q.images.empty();
         const double t_req = now_s();
+        const VitCfg active_vcfg = images_ok ? vprobe_info.c : VitCfg();
         std::vector<ImageRec> recs;
+        std::vector<uint64_t> img_hashes;
+        std::vector<int32_t> key_ids;
+        std::vector<ImageSpan> req_spans;
+        RopePos req_pos;
         if (has_images) {
             std::string ierr;
             if (!images_ok) {
@@ -435,22 +457,45 @@ inline int hy4_serve_main(const ServeOpts& o) {
             bool bad = false;
             for (const std::string& f : q.images) {
                 ImageRec rc;
-                if (!prepare_picture(f, VitCfg().min_pixels, o.image_max_pixels, rc, ierr)) {
+                if (!prepare_picture(f, active_vcfg.min_pixels, o.image_max_pixels, rc, ierr)) {
                     bad = true;
                     break;
                 }
+                img_hashes.push_back(hash_image_rec(rc, active_vcfg, o.image_max_pixels));
                 recs.push_back(std::move(rc));
             }
             std::vector<int32_t> ex;
-            if (bad || !expand_image_pads(q.ids, VitCfg().image_token, recs, ex, ierr)) {
+            if (bad || !expand_image_pads(q.ids, active_vcfg.image_token, recs, ex, ierr)) {
                 proto("ERR image: %s", ierr.c_str());
                 continue;
             }
             q.ids.swap(ex);
+            if (!build_prefix_key_ids(q.ids, active_vcfg.image_token, recs, img_hashes, V, key_ids, req_spans, req_pos, ierr)) {
+                proto("ERR image: %s", ierr.c_str());
+                continue;
+            }
             for (size_t i = 0; i < recs.size(); ++i) proto("IMG %zu %d", i + 1, image_token_count(recs[i].h, recs[i].w));
-        } else if (std::find(q.ids.begin(), q.ids.end(), (int32_t)VitCfg().image_token) != q.ids.end()) {
-            proto("ERR image: 0 files for %d image placeholders", (int)std::count(q.ids.begin(), q.ids.end(), (int32_t)VitCfg().image_token));
-            continue;
+        } else {
+            if (std::find(q.ids.begin(), q.ids.end(), (int32_t)active_vcfg.image_token) != q.ids.end()) {
+                proto("ERR image: 0 files for %d image placeholders", (int)std::count(q.ids.begin(), q.ids.end(), (int32_t)active_vcfg.image_token));
+                continue;
+            }
+            key_ids = q.ids;
+        }
+        // G3: canonicalize any re-tokenized assistant replies back to their exact original generated tokens BEFORE prefix matching!
+        if (g3_env_on && q.preserve_reply && vocab.ready()) {
+            int replaced_toks = 0;
+            const int splices = reply_ledger.canonicalize(q.ids, key_ids, vocab, V, &replaced_toks);
+            if (splices > 0) {
+                fprintf(stderr, "[g3] preserved exact reply tokens (%d span(s), %d re-tokenized tokens canonicalized)\n", splices, replaced_toks);
+                if (has_images) {
+                    std::string ierr;
+                    if (!build_prefix_key_ids(q.ids, active_vcfg.image_token, recs, img_hashes, V, key_ids, req_spans, req_pos, ierr)) {
+                        proto("ERR image: %s", ierr.c_str());
+                        continue;
+                    }
+                }
+            }
         }
         const int T0 = (int)q.ids.size();
         if (T0 == 0) {
@@ -465,53 +510,36 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("ERR prefill=1 is not supported");
             continue;
         }
-        // HY4-VISION: encode the pictures now (loads the shard/mmproj on first use); the runner hooks fill the prompt's image rows. No KV reuse across picture requests.
-        if (has_images) {
-            std::string ierr;
-            venc.cancel = &in.stop;
-            if (!VisionEncoder::should_use_cpu(o.vision_mode))
-                r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs only when Vision runs on GPU
-            if (!venc.load(eff_vision, ierr, o.vision_mode) || !vctx.setup(venc, r.st, q.ids, recs, r.Tc, ierr)) {
-                venc.unload();
-                if (in.stop.load()) {
-                    proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
-                    continue;
-                }
-                proto("ERR image: %s", ierr.c_str());
-                continue;
-            }
-            fprintf(stderr, "[vision] %zu picture(s), %d image rows, encoded in %.2f s%s\n", recs.size(), vctx.n_rows, vctx.t_encode, venc.cpu_mode ? " (CPU)" : "");
-            // On <= 20 GB GPUs (or whenever free VRAM < 4 GiB, or CPU fallback), always unload Vision weights immediately after encoding
-            // so hot MoE experts and elastic KV keep full VRAM headroom (#6528).
-            size_t vf = 0, vt = 0;
-            HCK(hipMemGetInfo(&vf, &vt));
-            if (venc.cpu_mode || (!gpu_is_uma() && vt < ((size_t)22 << 30)) || vf < ((size_t)4 << 30)) venc.unload();
-            r.vis = &vctx;
-        }
-        // KV reuse: pure extension, resident rewind (live or prompt-end ring copy in RAM — no SSD dir required!), or parked RAM/SSD sequence
+        // G4 + L2 KV reuse: works for BOTH text-only AND multimodal (picture) chats using `key_tok` vs `key_ids`!
+        // Reuses text before the first picture immediately, reuses identical pictures (pixel+grid hash match),
+        // and rejects different same-size pictures, resized pictures, or text-vs-image mismatches.
         int start = 0;
         bool from_ck = false;
-        if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
-            const int n = ConvCache::common(tok.data(), fwd, q.ids);
-            if (n == fwd && fwd < T0) start = fwd;
+        const bool allow_reuse = reuse && q.cache_prompt;
+        if (allow_reuse && fwd > 0 && (int)key_tok.size() >= fwd) {
+            const int n = ConvCache::common(key_tok.data(), fwd, key_ids);
+            if (n == fwd && fwd < T0) start = clamp_prefix_for_images(fwd, req_spans, T0);
             else if (cc.rewind_on && n > 0) {
                 const int s_live = cc.start_for(n, fwd, T0);
                 const int s_ck = (cc.ck_pos > 0 && cc.ck_pos <= fwd) ? cc.start_for(n, cc.ck_pos, T0) : -1;
-                if (s_live > 0 && s_live >= s_ck) start = s_live;
+                if (s_live > 0 && s_live >= s_ck) start = clamp_prefix_for_images(s_live, req_spans, T0);
                 else if (s_ck > 0) {
-                    start = s_ck;
-                    from_ck = true;
+                    start = clamp_prefix_for_images(s_ck, req_spans, T0);
+                    from_ck = (start > 0);
                 }
             }
         }
         ConvCache::Pick pk;
-        if (cc.on && !has_images) {
-            pk = cc.best(q.ids);
-            if (pk.ent < 0 || pk.start <= start + 256) pk = ConvCache::Pick();
+        if (cc.on && q.cache_prompt) {
+            pk = cc.best(key_ids);
+            if (pk.ent >= 0) {
+                pk.start = clamp_prefix_for_images(pk.start, req_spans, T0);
+                if (pk.start <= start + 256) pk = ConvCache::Pick();
+            }
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
         if (cc.on && dirty && fwd >= cc.min_tokens && (pk.id != 0 || !same_conv)) {
-            cc.park(r, tok, fwd, pk.id);  // protect pk.id from eviction; restore() resolves by stable pk.id
+            cc.park(r, key_tok, fwd, pk.id);  // protect pk.id from eviction; restore() resolves by stable pk.id
             dirty = false;
         }
         if (pk.id != 0 || pk.ent >= 0) {
@@ -529,7 +557,53 @@ inline int hy4_serve_main(const ServeOpts& o) {
             cc.restore_checkpoint(r);
         }
         if (start == 0 || pk.id != 0) cc.ck_pos = -1;
+        // G4 Vision setup AFTER `start` is chosen: encode ONLY pictures ending strictly after `start` (0 ms ViT when cached!),
+        // while ALWAYS loading full 3D mRoPE `d_tab` & `pos.delta` so post-image text & decode positions remain 100% exact!
+        if (has_images) {
+            std::string ierr;
+            const int need_enc = count_uncached_images(req_spans, start);
+            if (need_enc > 0) {
+                venc.cancel = &in.stop;
+                if (!VisionEncoder::should_use_cpu(o.vision_mode))
+                    r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs only when Vision runs on GPU
+                if (!venc.load(eff_vision, ierr, o.vision_mode)) {
+                    venc.unload();
+                    if (pk.id != 0 || from_ck) { fwd = 0; key_tok.clear(); }
+                    if (in.stop.load()) {
+                        proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
+                        continue;
+                    }
+                    proto("ERR image: %s", ierr.c_str());
+                    continue;
+                }
+            }
+            int encoded_pics = 0;
+            if (!vctx.setup_for_resume(need_enc > 0 ? &venc : nullptr, r.st, q.ids, recs, start, r.Tc, active_vcfg.image_token, ierr, &encoded_pics)) {
+                if (need_enc > 0) venc.unload();
+                if (pk.id != 0 || from_ck) { fwd = 0; key_tok.clear(); }
+                if (in.stop.load()) {
+                    proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
+                    continue;
+                }
+                proto("ERR image: %s", ierr.c_str());
+                continue;
+            }
+            if (encoded_pics > 0) {
+                fprintf(stderr, "[vision] %d/%zu picture(s) encoded (%d image rows, %zu cached) in %.2f s%s\n",
+                        encoded_pics, recs.size(), vctx.n_rows, recs.size() - (size_t)encoded_pics, vctx.t_encode, venc.cpu_mode ? " (CPU)" : "");
+                // On <= 20 GB GPUs (or whenever free VRAM < 4 GiB, or CPU fallback), always unload Vision weights immediately after encoding
+                // so hot MoE experts and elastic KV keep full VRAM headroom (#6528).
+                size_t vf = 0, vt = 0;
+                HCK(hipMemGetInfo(&vf, &vt));
+                if (venc.cpu_mode || (!gpu_is_uma() && vt < ((size_t)22 << 30)) || vf < ((size_t)4 << 30)) venc.unload();
+            } else {
+                fprintf(stderr, "[vision] G4 reused all %zu picture(s) from KV prefix (RESUME %d, pos.delta=%d, 0 ms ViT)\n",
+                        recs.size(), start, vctx.pos.delta);
+            }
+            r.vis = &vctx;
+        }
         tok.assign(q.ids.begin(), q.ids.end());
+        key_tok.assign(key_ids.begin(), key_ids.end());
         fwd = start;
         if (start > 0) proto("RESUME %d", start);
         std::mt19937_64 rng(q.s.seed ? q.s.seed : std::random_device{}());
@@ -556,7 +630,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             fwd = done;
-            if (last && !has_images && cc.rewind_on) cc.checkpoint(r, T0);
+            if (last && cc.rewind_on) cc.checkpoint(r, T0);
             if (!last && in.stop.load()) {
                 cancelled = true;
                 break;
@@ -571,13 +645,16 @@ inline int hy4_serve_main(const ServeOpts& o) {
         const char* finish = "length";
         const double t1 = now_s();
         if (cancelled) {
-            // Plan 2 G2 / L2: preserve resident KV [0..fwd) after Stop so the next turn resumes without re-reading the completed chunks!
-            if (reuse && !has_images && fwd > 0) {
+            // Plan 2 G2 / L2 / G4: preserve resident KV [0..fwd) (and key_tok) after Stop so the next turn resumes without re-reading completed chunks!
+            if (reuse && q.cache_prompt && fwd > 0) {
                 tok.resize((size_t)fwd);
+                key_tok.resize((size_t)fwd);
                 if (cc.rewind_on) cc.checkpoint(r, fwd);
                 dirty = true;
             } else {
                 fwd = 0;
+                key_tok.clear();
+                dirty = false;
             }
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d", T0, prompt_ms, start);
             continue;
@@ -590,9 +667,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
         bool first = true;
         const bool spec_path = use_spec && limit > 0;
         if (spec_path) {
-            // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted
+            // DFly2 lossless greedy + exact probabilistic rejection sampling: tokens are emitted as they are accepted.
+            // On picture turns (pos.delta != 0), keep linear verify (tree=false) so vis->fix_k / vis->fix_q apply exact 3D mRoPE pos.delta!
+            const bool saved_tree = spec->cfg.tree;
+            if (has_images) spec->cfg.tree = false;
             std::string fin, e2;
             fwd = spec->run(tok, limit, max_ctx, EOS, EOT, [&](int t) { proto("T %d", t); return !in.stop.load(); }, fin, e2, made, &q.s, &rng);
+            spec->cfg.tree = saved_tree;
             if (fin == "error") {
                 proto("ERR spec: %s", e2.c_str());
                 return 1;
@@ -644,12 +725,24 @@ inline int hy4_serve_main(const ServeOpts& o) {
             return 1;
         }
         if (nonfinite) finish = "nonfinite";
-        if (!reuse || has_images) fwd = 0;
+        // Sync key_tok with newly generated reply tokens and record exact reply tokens in G3 ledger!
+        if (!nonfinite && (int)tok.size() > T0) {
+            key_tok.insert(key_tok.end(), tok.begin() + T0, tok.end());
+            if (g3_env_on && q.preserve_reply && vocab.ready() && made > 0) {
+                std::vector<int32_t> prompt_key(key_tok.begin(), key_tok.begin() + T0);
+                reply_ledger.record(prompt_key, tok.data() + T0, (size_t)(tok.size() - (size_t)T0), EOS, EOT, vocab);
+            }
+        }
+        if (!reuse || !q.cache_prompt || nonfinite) {
+            fwd = 0;
+            key_tok.clear();
+            dirty = false;
+        }
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
     }
-    if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, tok, fwd);
+    if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, key_tok, fwd);
     HCK(hipDeviceSynchronize());
     return 0;
 }

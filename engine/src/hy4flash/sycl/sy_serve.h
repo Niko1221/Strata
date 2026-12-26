@@ -21,9 +21,57 @@
 #include <thread>
 #include <unordered_map>
 
+#include "hy4_session_g3g4.h"
 #include "sy_spec.h"
 
 namespace hy4s {
+
+// Lightweight zero-VRAM RAM SWA-ring prompt-end checkpoint for SYCL (mirrors HIP ConvCache RAM rewind):
+// saves all 30 SWA rings at prompt-end `ck_pos` so long replies or client edits never force a full RESUME 0!
+struct SySwaCheckpoint {
+    int ring = 0, window = 512, kv_fmt = KV_FP16, ck_pos = -1;
+    std::vector<int> swa_layers;
+    std::vector<uint8_t> buf;
+
+    void init(const Runner& r) {
+        ring = r.ring;
+        window = r.c.window;
+        kv_fmt = r.kv_fmt;
+        ck_pos = -1;
+        swa_layers.clear();
+        for (int il = 0; il < r.c.n_layers; ++il)
+            if (r.c.is_swa[il]) swa_layers.push_back(il);
+        const size_t ring_b = mla_cache_bytes_fmt(ring, kv_fmt);
+        buf.resize(swa_layers.size() * ring_b);
+    }
+    bool ready() const { return !swa_layers.empty() && !buf.empty(); }
+    int rewind_limit() const { return std::max(0, ring - window - 32); }
+    int start_for(int lcp, int P, int T0, const std::vector<hy4::ImageSpan>& spans) const {
+        if (P <= 0 || lcp <= 0) return -1;
+        int s = hy4::align_prefix_for_images(std::min(lcp, P), spans, T0, 4);
+        if (s <= 0 || P - s > rewind_limit()) return -1;
+        return s;
+    }
+    void save(const Runner& r, int pos) {
+        if (!ready()) return;
+        wait();
+        const size_t ring_b = mla_cache_bytes_fmt(ring, kv_fmt);
+        for (size_t k = 0; k < swa_layers.size(); ++k) {
+            d2h(buf.data() + k * ring_b, r.kcache[swa_layers[k]], ring_b);
+        }
+        wait();
+        ck_pos = pos;
+    }
+    void restore(Runner& r) const {
+        if (!ready()) return;
+        wait();
+        const size_t ring_b = mla_cache_bytes_fmt(ring, kv_fmt);
+        for (size_t k = 0; k < swa_layers.size(); ++k) {
+            h2d(r.kcache[swa_layers[k]], buf.data() + k * ring_b, ring_b);
+        }
+        wait();
+    }
+};
 
 struct ServeOpts {
     std::string model, engram, draft_model;
@@ -33,6 +81,8 @@ struct ServeOpts {
     int threads = 6;
     int gx_mb = 384;
     int kv_host_above = 24000;
+    int kv_host_above_cli = -1;
+    int kv_resident = -1;  // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
     int kv_fmt = KV_FP16;
     double vram_experts_gb = -1.0;  // < 0: auto from free VRAM
     double ram_experts_gb = -1.0;   // < 0: auto from RAM budget
@@ -110,6 +160,8 @@ struct GenReq {
     std::vector<int32_t> ids;
     std::vector<std::string> images;
     bool prefill_only = false;
+    bool cache_prompt = true;
+    bool preserve_reply = true;  // G3: exact reply-token preservation across BPE re-tokenization (default ON)
 };
 
 inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
@@ -151,6 +203,8 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.s.last_n = (int)d;
         else if (key == "seed") r.s.seed = (uint64_t)strtoull(val.c_str(), nullptr, 10);
         else if (key == "prefill") r.prefill_only = d != 0;
+        else if (key == "cache_prompt") r.cache_prompt = (val != "0");
+        else if (key == "preserve_reply") r.preserve_reply = (val != "0");
         else if (key == "image") r.images.push_back(hy4::pct_decode(val));
         else if (key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;  // tuning keys of the Strata engine: not ours
         else {
@@ -277,6 +331,8 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         r.index_topk = o.index_topk;
         r.index_on = o.no_index ? 0 : 1;
         r.kv_host_above = o.kv_host_above;
+        r.kv_host_above_cli = o.kv_host_above_cli;
+        r.kv_resident_req = o.kv_resident;
         r.kv_fmt = o.kv_fmt;
         r.expert_act = 1;
         if (!r.init(o.no_engram ? std::string("__NONE__") : o.engram, err)) {
@@ -350,30 +406,42 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 o.primary_gpu,
                 (dev_bytes_allocated() + (r.gx ? gxe.device_bytes() : 0)) / 1073741824.0, dev_caps().global_mem / 1073741824.0,
                 !peer_desc.empty() ? ", peers: " : "", peer_desc.c_str());
+        // G3: load lightweight token_id -> decoded byte piece table for exact reply-token preservation
+        hy4::VocabTable vocab;
+        hy4::ReplyTokenLedger reply_ledger;
+        const bool g3_env_on = hy4::exact_reply_tokens_env_on();
+        if (g3_env_on && vocab.load_from_model_file(o.model)) {
+            fprintf(stderr, "[g3] exact reply-token preservation ready (%d vocab pieces)\n", vocab.size());
+        }
         // pictures need the Vision shard (mmproj-Hy4.1-flash-bf16.gguf or Hy4-Flash-Vision.strata): probe it now (cheap, no GPU)
         bool images_ok = false;
+        hy4::VisionShardInfo vprobe_info;
         VisionEncoder venc;
         VisionCtx vctx;
         if (!o.vision.empty()) {
             std::string verr;
-            hy4::VisionShardInfo vprobe;
             bool vis_is_gguf = false;
-            if (vision_probe_any(o.vision, vprobe, vis_is_gguf, verr)) images_ok = true;
+            if (vision_probe_any(o.vision, vprobe_info, vis_is_gguf, verr)) images_ok = true;
             else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
         }
+        SySwaCheckpoint swa_ck;
+        if (o.session_reuse) swa_ck.init(r);
         const int V = r.c.vocab, EOS = r.c.eos, EOT = 120008;
         std::vector<int32_t> tok;
-        tok.reserve((size_t)max_ctx + 16);  // a stable host buffer: the Engram prefetch thread reads it
-        int fwd = 0;                        // positions whose KV is resident (tok[0, fwd) went through forward_chunk)
+        tok.reserve((size_t)max_ctx + 16);      // real model token IDs [0, V): the Engram prefetch thread reads it
+        std::vector<int32_t> key_tok;           // G4 prefix-matching keys: text tokens verbatim, image positions = synthetic hash IDs >= V
+        key_tok.reserve((size_t)max_ctx + 16);
+        int fwd = 0;                            // positions whose KV is resident (tok[0, fwd) went through forward_chunk)
         std::vector<float> hl((size_t)V);
         std::string base = o.model;
         size_t sl = base.find_last_of("/\\");
         if (sl != std::string::npos) base = base.substr(sl + 1);
         const char* drafter_name = use_spec ? (df.is_v21 ? "dfly2.1" : "dfly2") : (use_mtp ? "mtp42" : "off");
         const int draft_win = use_spec ? eff_k : (use_mtp ? 1 : 0);
-        proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s draft_window=%d images=%d",
+        proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s draft_window=%d images=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
               g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V,
-              r.Tc, o.session_reuse ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0);
+              r.Tc, o.session_reuse ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0,
+              r.kv_resident_on ? r.kv_resident_cells : 0, (g3_env_on && vocab.ready()) ? 1 : 0);
         proto("READY %d stop", max_ctx);
 
         LineInput in;
@@ -394,7 +462,12 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             vctx.release();
             const bool has_images = !q.images.empty();
             const double t_req = now_s();
+            const hy4::VitCfg active_vcfg = images_ok ? vprobe_info.c : hy4::VitCfg();
             std::vector<hy4::ImageRec> recs;
+            std::vector<uint64_t> img_hashes;
+            std::vector<int32_t> key_ids;
+            std::vector<hy4::ImageSpan> req_spans;
+            hy4::RopePos req_pos;
             if (has_images) {
                 std::string ierr;
                 if (!images_ok) {
@@ -404,22 +477,45 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 bool bad = false;
                 for (const std::string& f : q.images) {
                     hy4::ImageRec rc;
-                    if (!hy4::prepare_picture(f, hy4::VitCfg().min_pixels, o.image_max_pixels, rc, ierr)) {
+                    if (!hy4::prepare_picture(f, active_vcfg.min_pixels, o.image_max_pixels, rc, ierr)) {
                         bad = true;
                         break;
                     }
+                    img_hashes.push_back(hy4::hash_image_rec(rc, active_vcfg, o.image_max_pixels));
                     recs.push_back(std::move(rc));
                 }
                 std::vector<int32_t> ex;
-                if (bad || !hy4::expand_image_pads(q.ids, hy4::VitCfg().image_token, recs, ex, ierr)) {
+                if (bad || !hy4::expand_image_pads(q.ids, active_vcfg.image_token, recs, ex, ierr)) {
                     proto("ERR image: %s", ierr.c_str());
                     continue;
                 }
                 q.ids.swap(ex);
+                if (!hy4::build_prefix_key_ids(q.ids, active_vcfg.image_token, recs, img_hashes, V, key_ids, req_spans, req_pos, ierr)) {
+                    proto("ERR image: %s", ierr.c_str());
+                    continue;
+                }
                 for (size_t i = 0; i < recs.size(); ++i) proto("IMG %zu %d", i + 1, hy4::image_token_count(recs[i].h, recs[i].w));
-            } else if (std::find(q.ids.begin(), q.ids.end(), (int32_t)hy4::VitCfg().image_token) != q.ids.end()) {
-                proto("ERR image: 0 files for %d image placeholders", (int)std::count(q.ids.begin(), q.ids.end(), (int32_t)hy4::VitCfg().image_token));
-                continue;
+            } else {
+                if (std::find(q.ids.begin(), q.ids.end(), (int32_t)active_vcfg.image_token) != q.ids.end()) {
+                    proto("ERR image: 0 files for %d image placeholders", (int)std::count(q.ids.begin(), q.ids.end(), (int32_t)active_vcfg.image_token));
+                    continue;
+                }
+                key_ids = q.ids;
+            }
+            // G3: canonicalize re-tokenized assistant replies back to exact original generated tokens BEFORE prefix matching!
+            if (g3_env_on && q.preserve_reply && vocab.ready()) {
+                int replaced_toks = 0;
+                const int splices = reply_ledger.canonicalize(q.ids, key_ids, vocab, V, &replaced_toks);
+                if (splices > 0) {
+                    fprintf(stderr, "[g3] preserved exact reply tokens (%d span(s), %d re-tokenized tokens canonicalized)\n", splices, replaced_toks);
+                    if (has_images) {
+                        std::string ierr;
+                        if (!hy4::build_prefix_key_ids(q.ids, active_vcfg.image_token, recs, img_hashes, V, key_ids, req_spans, req_pos, ierr)) {
+                            proto("ERR image: %s", ierr.c_str());
+                            continue;
+                        }
+                    }
+                }
             }
             const int T0 = (int)q.ids.size();
             if (T0 == 0) {
@@ -434,11 +530,47 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 proto("ERR prefill=1 is not supported");
                 continue;
             }
-            // encode the pictures now (reads the shard on first use); the runner hooks fill the prompt's image rows. No KV reuse across picture requests.
+            // G4 KV reuse: works for BOTH text-only AND multimodal (picture) chats using `key_tok` vs `key_ids`!
+            // Supports pure extension, 4-token IndexPool-aligned live rewind, AND prompt-end SWA ring checkpoint rewind.
+            int start = 0;
+            bool from_ck = false;
+            if (o.session_reuse && q.cache_prompt && fwd > 0 && (int)key_tok.size() >= fwd) {
+                int lcp = 0;
+                const int lim = std::min(fwd, T0);
+                while (lcp < lim && key_tok[lcp] == key_ids[lcp]) ++lcp;
+                if (lcp == fwd && fwd < T0) {
+                    start = hy4::clamp_prefix_for_images(fwd, req_spans, T0);
+                    if (start < fwd) start = hy4::align_prefix_for_images(start, req_spans, T0, 4);
+                } else if (lcp >= 4) {
+                    const int s_live_cand = hy4::align_prefix_for_images(lcp, req_spans, T0, 4);
+                    const int s_live = (s_live_cand > 0 && std::max(0, s_live_cand - r.c.window + 1) >= std::max(0, fwd - r.ring)) ? s_live_cand : -1;
+                    const int s_ck = (swa_ck.ready() && swa_ck.ck_pos > 0 && swa_ck.ck_pos <= fwd)
+                                         ? swa_ck.start_for(lcp, swa_ck.ck_pos, T0, req_spans)
+                                         : -1;
+                    if (s_live > 0 && s_live >= s_ck) start = s_live;
+                    else if (s_ck > 0) {
+                        start = s_ck;
+                        from_ck = true;
+                    }
+                }
+            }
+            // G4 Vision setup AFTER `start` is chosen: skip ViT encoding for already-cached pictures while preserving 3D mRoPE `pos.delta`!
             if (has_images) {
                 std::string ierr;
-                venc.cancel = &in.stop;
-                if (!venc.load(o.vision, ierr, o.vision_mode) || !vctx.setup(venc, q.ids, recs, r.Tc, ierr)) {
+                const int need_enc = hy4::count_uncached_images(req_spans, start);
+                if (need_enc > 0) {
+                    venc.cancel = &in.stop;
+                    if (!venc.load(o.vision, ierr, o.vision_mode)) {
+                        if (in.stop.load()) {
+                            proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
+                            continue;
+                        }
+                        proto("ERR image: %s", ierr.c_str());
+                        continue;
+                    }
+                }
+                int encoded_pics = 0;
+                if (!vctx.setup_for_resume(need_enc > 0 ? &venc : nullptr, q.ids, recs, start, r.Tc, active_vcfg.image_token, ierr, &encoded_pics)) {
                     if (in.stop.load()) {
                         proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
                         continue;
@@ -446,24 +578,20 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                     proto("ERR image: %s", ierr.c_str());
                     continue;
                 }
-                fprintf(stderr, "[vision] %zu picture(s), %d image rows, encoded in %.2f s\n", recs.size(), vctx.n_rows, vctx.t_encode);
+                if (encoded_pics > 0) {
+                    fprintf(stderr, "[vision] %d/%zu picture(s) encoded (%d image rows, %zu cached) in %.2f s\n",
+                            encoded_pics, recs.size(), vctx.n_rows, recs.size() - (size_t)encoded_pics, vctx.t_encode);
+                } else {
+                    fprintf(stderr, "[vision] G4 reused all %zu picture(s) from KV prefix (RESUME %d, pos.delta=%d, 0 ms ViT)\n",
+                            recs.size(), start, vctx.pos.delta);
+                }
                 r.vis = &vctx;
             }
-            // KV reuse: pure extension OR LCP prefix rollback (4-token IndexPool-aligned, within SWA ring safety bound)
-            int start = 0;
-            if (!has_images && o.session_reuse && fwd > 0 && (int)tok.size() >= fwd) {
-                int lcp = 0;
-                const int lim = std::min(fwd, T0);
-                while (lcp < lim && tok[lcp] == q.ids[lcp]) ++lcp;
-                if (lcp == fwd && fwd < T0) {
-                    start = fwd;  // exact pure extension: zero wasted tokens
-                } else if (lcp >= 4) {
-                    const int s = std::min(lcp, T0 - 1) & ~3;  // align to 4-token IndexPool group so ivg rebuilds cleanly
-                    if (s > 0 && std::max(0, s - r.c.window + 1) >= std::max(0, fwd - r.ring)) start = s;
-                }
-            }
+            if (from_ck) swa_ck.restore(r);
+            if (start == 0) swa_ck.ck_pos = -1;
             tok.assign(q.ids.begin(), q.ids.end());
-            fwd = 0;
+            key_tok.assign(key_ids.begin(), key_ids.end());
+            fwd = start;
             if (r.gguf_engram_ready) {
                 r.gguf_eng.cancel_all();
                 r.gguf_eng.advance_carry(tok.data(), start);
@@ -493,6 +621,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 const double ms = (now_s() - t0) * 1000.0;
                 proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
                 fwd = done;
+                if (last && swa_ck.ready()) swa_ck.save(r, T0);
                 if (!last && in.stop.load()) {
                     cancelled = true;
                     break;
@@ -507,19 +636,32 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             const char* finish = "length";
             const double t1 = now_s();
             if (cancelled) {
-                proto("DONE 0 %d %.1f 0.0 cancel", T0, prompt_ms);
-                fwd = 0;
+                // Preserve completed prefill chunks in resident KV + SWA checkpoint so next turn resumes cleanly!
+                if (o.session_reuse && q.cache_prompt && fwd > 0) {
+                    tok.resize((size_t)fwd);
+                    key_tok.resize((size_t)fwd);
+                    if (swa_ck.ready()) swa_ck.save(r, fwd);
+                } else {
+                    fwd = 0;
+                    key_tok.clear();
+                    swa_ck.ck_pos = -1;
+                }
+                proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d", T0, prompt_ms, start);
                 continue;
             }
             const int room = max_ctx - T0 - 1;
             const int limit = std::min(q.max_new, std::max(0, room));
             bool nonfinite = false;
             const bool greedy_fast = q.s.greedy() && !q.s.penalties();
-            const bool spec_path = use_spec && limit > 0 && !has_images;  // lossless for both greedy AND probabilistic (temperature/penalties)!
+            // G4: keep lossless speculative drafting ON even for picture chats (linear verify when has_images && kv_fmt==KV_FP16 so vis->fixk/fixq apply exact pos.delta!)
+            const bool spec_path = use_spec && limit > 0 && (!has_images || r.kv_fmt == KV_FP16);
             long acc0 = spec ? spec->S.accepted : 0, off0 = spec ? spec->S.drafted : 0;
             if (spec_path) {
+                const bool saved_tree = spec->cfg.tree;
+                if (has_images) spec->cfg.tree = false;
                 std::string fin, e2;
                 fwd = spec->run(tok, limit, max_ctx, EOS, EOT, [&](int t) { proto("T %d", t); return !in.stop.load(); }, fin, e2, made, &q.s, &rng);
+                spec->cfg.tree = saved_tree;
                 if (fin == "error") {
                     proto("ERR spec: %s", e2.c_str());
                     return 1;
@@ -571,7 +713,19 @@ inline int hy4s_serve_main(const ServeOpts& o) {
                 return 1;
             }
             if (nonfinite) finish = "nonfinite";
-            if (!o.session_reuse || has_images) fwd = 0;
+            // Sync key_tok with generated reply tokens and record exact reply tokens in G3 ledger!
+            if (!nonfinite && (int)tok.size() > T0) {
+                key_tok.insert(key_tok.end(), tok.begin() + T0, tok.end());
+                if (g3_env_on && q.preserve_reply && vocab.ready() && made > 0) {
+                    std::vector<int32_t> prompt_key(key_tok.begin(), key_tok.begin() + T0);
+                    reply_ledger.record(prompt_key, tok.data() + T0, (size_t)(tok.size() - (size_t)T0), EOS, EOT, vocab);
+                }
+            }
+            if (!o.session_reuse || !q.cache_prompt || nonfinite) {
+                fwd = 0;
+                key_tok.clear();
+                swa_ck.ck_pos = -1;
+            }
             r.vis = nullptr;
             const double decode_ms = (now_s() - t1) * 1000.0;
             proto("DONE %d %d %.1f %.1f %s %ld %ld %d", made, T0, prompt_ms, decode_ms, finish, spec ? spec->S.accepted - acc0 : 0L, spec ? spec->S.drafted - off0 : 0L, start);

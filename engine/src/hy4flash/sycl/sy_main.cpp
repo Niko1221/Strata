@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
     std::string vision_path;
     int64_t image_max_pixels = 1048576;
     double vram_experts_gb = -1.0, ram_experts_gb = -1.0;
-    int kv_host_above = -1, gx_mb = 256, gx_min_t = 32, gen = 0, max_ctx = 0, chunk = 0, index_topk = 2048, threads = (int)std::max(2u, std::thread::hardware_concurrency() / 2), expert_act = 1, parallel_slots = 1;
+    int kv_host_above = -1, kv_resident_arg = -1, gx_mb = 256, gx_min_t = 32, gen = 0, max_ctx = 0, chunk = 0, index_topk = 2048, threads = (int)std::max(2u, std::thread::hardware_concurrency() / 2), expert_act = 1, parallel_slots = 1;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--serve") serve = true;
     for (int i = 1; i < argc; ++i) {
@@ -229,6 +229,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-experts") gx_mb = atoi(nxt().c_str());
         else if (a == "--gx-min-t") gx_min_t = atoi(nxt().c_str());
         else if (a == "--kv-host-above") kv_host_above = atoi(nxt().c_str());
+        else if (a == "--kv-resident") kv_resident_arg = atoi(nxt().c_str());
         else if (a == "--load-only") load_only = true;
         else if (a == "--dump") dump = true;
         else if (a == "--dbg-layers") dbg = true;
@@ -300,6 +301,8 @@ int main(int argc, char** argv) {
         so.threads = threads;
         so.gx_mb = gx_mb;
         so.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(dev_caps().global_mem);
+        so.kv_host_above_cli = kv_host_above;
+        so.kv_resident = kv_resident_arg;
         so.kv_fmt = kv_fmt;
         so.vram_experts_gb = vram_experts_gb;
         so.ram_experts_gb = ram_experts_gb;
@@ -320,7 +323,7 @@ int main(int argc, char** argv) {
     }
     if (draft.empty()) draft = "off";
     if (model.empty()) {
-        fprintf(stderr, "usage: strata-hy4-sycl --model SQ32.strata --engram Engram-Q8.strata --tokens ids.txt [--gen N] [--chunk N] [--ctx N] [--threads N] [--expert-act 0|1] [--warm] [--dump] [--all-logits] [--out dir]\n       strata-hy4-sycl --serve --native SQ.strata --engram ENG.strata [--max-context N] [--draft off|dfly2|auto]   (engine line protocol)\n       strata-hy4-sycl --info FILE.strata | --version | --export-tokenizer FILE.strata DIR\n");
+        fprintf(stderr, "usage: strata-hy4-sycl --model SQ32.strata --engram Engram-Q8.strata --tokens ids.txt [--gen N] [--chunk N] [--ctx N] [--kv-resident N] [--threads N] [--expert-act 0|1] [--warm] [--dump] [--all-logits] [--out dir]\n       strata-hy4-sycl --serve --native SQ.strata --engram ENG.strata [--max-context N] [--kv-resident N] [--draft off|dfly2|auto]   (engine line protocol)\n       strata-hy4-sycl --info FILE.strata | --version | --export-tokenizer FILE.strata DIR\n");
         return 2;
     }
     try {
@@ -366,6 +369,8 @@ int main(int argc, char** argv) {
         r.expert_act = expert_act;
         r.kv_fmt = kv_fmt;
         r.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(caps.global_mem);
+        r.kv_host_above_cli = kv_host_above;
+        r.kv_resident_req = kv_resident_arg;
         const bool trace_init = std::getenv("HY4S_TRACE_INIT") != nullptr;
         if (trace_init) fprintf(stderr, "[trace] before r.init (T0=%d max_ctx=%d Tc=%d)\n", T0, max_ctx, Tc);
         if (!r.init(no_engram ? std::string("__NONE__") : engram, err)) {

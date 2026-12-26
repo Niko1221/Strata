@@ -28,6 +28,7 @@
 #include "sy_gpuexp.h"
 #include "sy_indexer.h"
 #include "sy_kernels.h"
+#include "sy_kv_resident.h"
 #include "sy_linear.h"
 #include "sy_mla.h"
 #include "sy_model.h"
@@ -256,7 +257,17 @@ public:
     GpuExperts* gx = nullptr;
     int gx_min_T = 32;
     int kv_host_above = 24000;
+    int kv_host_above_cli = -1;
+    int kv_resident_req = -1;  // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
+    bool kv_resident_on = false;
+    bool kv_using_res = false;
+    int kv_resident_cells = 0;
+    int kv_res_slots = 0;
+    int kv_full_slots = 0;
     size_t kv_host_bytes = 0;
+    size_t kv_vram_bytes = 0;
+    std::vector<half*> kcache_host;
+    std::vector<half*> kcache_res;
     int iring = 0;
     int score_rows = 256;
 
@@ -348,11 +359,12 @@ public:
 
 #if HY4S_HAS_GRAPH
     struct GraphKey {
-        int T = 0, use_list = 0, dfly_cap = 0, engram_on = 0, is_tree = 0;
+        int T = 0, use_list = 0, dfly_cap = 0, engram_on = 0, is_tree = 0, kv_tier = 0;
         int swa_TK = 0, swa_S = 0, swa_tps = 0;
         int sp_TK = 0, sp_S = 0, sp_tps = 0;
         bool operator==(const GraphKey& o) const {
             return T == o.T && use_list == o.use_list && dfly_cap == o.dfly_cap && engram_on == o.engram_on && is_tree == o.is_tree &&
+                   kv_tier == o.kv_tier &&
                    swa_TK == o.swa_TK && swa_S == o.swa_S && swa_tps == o.swa_tps &&
                    sp_TK == o.sp_TK && sp_S == o.sp_S && sp_tps == o.sp_tps;
         }
@@ -438,6 +450,7 @@ public:
                         d2d(base + (size_t)dslot * sb, base + (size_t)sslot * sb, sb);
                     }
                 }
+                if (!swa && kv_resident_on) kv_mirror_sparse_(il, p0, nullptr, m);
             }
             if (!swa && index_on) {
                 if (need_compact) idx::compact_ivg(ivg[il], p0, src, iring);
@@ -582,25 +595,97 @@ public:
         mla_ws_bytes = (size_t)8 * 4 * 16 * (16 * 512 + 32) * sizeof(float);  // ~17 MB (covers up to M=8, NH=64, S=16)
         mla_ws = dalloc<uint8_t>(mla_ws_bytes);
 
-        // KV caches (supports FP16, Q8_0, Q4_0 latent compression + 30x512 SWA ring rollback journal)
+        // KV caches (supports dual-tier --kv-resident Host USM + hot VRAM window, FP16/Q8_0/Q4_0 latent compression, + 30x512 SWA ring rollback journal)
         ring = ((512 + Tc + 15) / 16) * 16;
-        slots_sparse = ((max_ctx + 8 + 15) / 16) * 16;
-        kcache.resize(c.n_layers);
+        kv_full_slots = ((max_ctx + 8 + 15) / 16) * 16;
+        slots_sparse = kv_full_slots;
+        int eff_kv_res_arg = kv_resident_req;
+        if (eff_kv_res_arg < 0) {
+            if (const char* kr = std::getenv("HY4S_KV_RESIDENT")) eff_kv_res_arg = std::atoi(kr);
+            else if (const char* kr2 = std::getenv("HY4_KV_RESIDENT")) eff_kv_res_arg = std::atoi(kr2);
+        }
+        int n_sparse_layers = 0;
+        for (int il = 0; il < c.n_layers; ++il) if (!c.is_swa[il]) ++n_sparse_layers;
+        const uint64_t host_pin_cap = sy_host_pin_ceiling_bytes();
+        const SyKvResidentDecision krd = plan_sy_kv_resident(
+            dev_caps().global_mem, max_ctx, kv_fmt, n_sparse_layers, host_pin_cap, eff_kv_res_arg, kv_host_above_cli);
+        kv_resident_on = false;
+        kv_using_res = false;
+        kv_resident_cells = 0;
+        kv_res_slots = 0;
+        kv_host_bytes = 0;
+        kv_vram_bytes = 0;
+        kcache.assign(c.n_layers, nullptr);
+        kcache_host.assign(c.n_layers, nullptr);
+        kcache_res.assign(c.n_layers, nullptr);
         size_t kvbytes = 0;
-        for (int il = 0; il < c.n_layers; ++il) {
-            const int slots = c.is_swa[il] ? ring : slots_sparse;
-            const size_t by = mla_cache_bytes_fmt(slots, kv_fmt);
-            // Put sparse KV in VRAM if card has >= 14 GiB and max_ctx fits comfortably; otherwise host-mapped for > kv_host_above
-            const bool host_kv = !c.is_swa[il] && max_ctx > kv_host_above;
-            if (host_kv) {
-                kcache[il] = (half*)halloc<uint8_t>(by);
-                std::memset(kcache[il], 0, by);
-                kv_host_bytes += by;
-            } else {
-                kcache[il] = (half*)dalloc<uint8_t>(by);
-                dzero(kcache[il], by);
+        if (krd.enabled) {
+            kv_resident_cells = krd.resident_cells;
+            kv_res_slots = ((kv_resident_cells + 8 + 15) / 16) * 16;
+            const size_t full_by = mla_cache_bytes_fmt(kv_full_slots, kv_fmt);
+            const size_t res_by = mla_cache_bytes_fmt(kv_res_slots, kv_fmt);
+            bool ok_res = true;
+            for (int il = 0; il < c.n_layers; ++il) {
+                if (c.is_swa[il]) {
+                    const size_t by = mla_cache_bytes_fmt(ring, kv_fmt);
+                    kcache[il] = (half*)dalloc<uint8_t>(by);
+                    dzero(kcache[il], by);
+                    kv_vram_bytes += by;
+                    kvbytes += by;
+                } else {
+                    uint8_t* hp = sycl::malloc_host<uint8_t>(full_by, Q());
+                    if (!hp) { ok_res = false; break; }
+                    std::memset(hp, 0, full_by);
+                    kcache_host[il] = reinterpret_cast<half*>(hp);
+                    kcache_res[il] = reinterpret_cast<half*>(dalloc<uint8_t>(res_by));
+                    dzero(kcache_res[il], res_by);
+                    kcache[il] = kcache_res[il];
+                    kv_host_bytes += full_by;
+                    kv_vram_bytes += res_by;
+                    kvbytes += res_by;
+                }
             }
-            kvbytes += by;
+            if (ok_res) {
+                kv_resident_on = true;
+                kv_using_res = true;
+                slots_sparse = kv_res_slots;
+                fprintf(stderr, "[runner] --kv-resident active (%s): %d VRAM cells (%.1f MiB VRAM) + %d full ctx Host USM (%.2f GiB RAM, pin cap %.1f GiB) -> saved %.2f GiB VRAM\n",
+                        krd.reason, kv_resident_cells, kv_vram_bytes / 1048576.0, max_ctx,
+                        kv_host_bytes / 1073741824.0, host_pin_cap / 1073741824.0,
+                        (double)(krd.full_host_bytes > krd.vram_res_bytes ? (krd.full_host_bytes - krd.vram_res_bytes) : 0) / 1073741824.0);
+            } else {
+                // Non-fatal fallback: release any partial sparse allocations and fall back to standard path
+                for (int il = 0; il < c.n_layers; ++il) {
+                    if (c.is_swa[il]) continue;
+                    if (kcache_host[il]) { sycl::free(kcache_host[il], Q()); kcache_host[il] = nullptr; }
+                    if (kcache_res[il]) { dfree(kcache_res[il]); kcache_res[il] = nullptr; }
+                    kcache[il] = nullptr;
+                }
+                kv_resident_cells = 0;
+                kv_res_slots = 0;
+                kv_host_bytes = 0;
+                fprintf(stderr, "[runner] --kv-resident host USM allocation failed; falling back to standard KV path\n");
+            }
+        }
+        if (!kv_resident_on) {
+            slots_sparse = kv_full_slots;
+            for (int il = 0; il < c.n_layers; ++il) {
+                if (kcache[il] != nullptr) continue;  // SWA already allocated in partial fallback
+                const int slots = c.is_swa[il] ? ring : slots_sparse;
+                const size_t by = mla_cache_bytes_fmt(slots, kv_fmt);
+                // Put sparse KV in VRAM if card has >= 14 GiB and max_ctx fits comfortably; otherwise host-mapped for > kv_host_above
+                const bool host_kv = !c.is_swa[il] && max_ctx > kv_host_above;
+                if (host_kv) {
+                    kcache[il] = (half*)halloc<uint8_t>(by);
+                    std::memset(kcache[il], 0, by);
+                    kv_host_bytes += by;
+                } else {
+                    kcache[il] = (half*)dalloc<uint8_t>(by);
+                    dzero(kcache[il], by);
+                    kv_vram_bytes += by;
+                }
+                kvbytes += by;
+            }
         }
         swa_journal.init(c.is_swa, ring, kv_fmt);
 
@@ -1082,6 +1167,31 @@ public:
         }
     }
 
+    // ---- Dual-tier --kv-resident <cells> tier switcher & mirror (hot VRAM <-> authoritative Host USM) ----
+    void kv_select_tier(int max_needed_pos) {
+        if (!kv_resident_on) return;
+        const bool want_res = (max_needed_pos <= kv_resident_cells);
+        if (want_res == kv_using_res) return;
+        wait();
+        kv_using_res = want_res;
+        slots_sparse = want_res ? kv_res_slots : kv_full_slots;
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (c.is_swa[il]) continue;
+            kcache[il] = want_res ? kcache_res[il] : kcache_host[il];
+        }
+    }
+
+    void kv_mirror_sparse_(int il, int p0, const StepParams* dp, int T) {
+        if (!kv_resident_on) return;
+        const size_t rb = mla_slot_bytes(kv_fmt);
+        if (kv_using_res) {
+            kv_mirror_rows_sycl(kcache_host[il], kcache_res[il], p0, dp, T, rb, 0);
+        } else if (dp || p0 < kv_resident_cells) {
+            // Keep hot VRAM prefix [0, kv_resident_cells) fresh if chunk/window straddles boundary!
+            kv_mirror_rows_sycl(kcache_res[il], kcache_host[il], p0, dp, T, rb, kv_resident_cells);
+        }
+    }
+
     // Core attention kernels (works for both eager host-p0 and command_graph device-p0, linear and Tree-8!)
     void attention_layer_core(int il, int p0, int T, const StepParams* dp, bool force_use_list,
                               int g_TK, int g_S, int g_tps, bool is_tree = false, TreePos tp = {}) {
@@ -1139,6 +1249,7 @@ public:
             if (kv_fmt == KV_FP16) vis->fixk(fz ? kva2 : F1, cache, T, p0, swa ? ring : 0, (float)theta(il));
             vis->fixq(F2, qa_h, T, NH, p0, (float)theta(il));
         }
+        if (!swa && kv_resident_on) kv_mirror_sparse_(il, p0, dp, T);
 
         bool use_list = false;
         if (!swa && index_on) {
@@ -1457,6 +1568,7 @@ public:
         k.dfly_cap = dfly_cap ? 1 : 0;
         k.engram_on = engram_ready ? 1 : 0;
         k.is_tree = is_tree ? 1 : 0;
+        k.kv_tier = (kv_resident_on && kv_using_res) ? 1 : 0;
         mla_choose_splits(a_swa, k.swa_TK, k.swa_S, k.swa_tps);
         mla_choose_splits(a_sp, k.sp_TK, k.sp_S, k.sp_tps);
         ensure_mla_ws(std::max(mla_workspace_bytes(a_swa), mla_workspace_bytes(a_sp)));
@@ -1583,6 +1695,7 @@ public:
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
         cur_p0 = p0;
         const bool is_tree = tree != nullptr && tree->M > 0;
+        if (kv_resident_on) kv_select_tier(p0 + T);
 #if HY4S_HAS_GRAPH
         if (graph_enabled && T <= 8 && !dump && !tap && !prof && !prof2 && !d_hash && vis == nullptr && force_route_dir.empty()) {
             if (forward_chunk_graphed(tok_all, p0, T, err, tree)) return true;

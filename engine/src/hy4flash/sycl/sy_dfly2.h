@@ -592,10 +592,10 @@ struct DFly2 {
 
 #if HY4S_HAS_GRAPH
     struct DraftGraphKey {
-        int K = 0, rv = 0, list_mask = 0, bb_only = 0;
+        int K = 0, rv = 0, list_mask = 0, bb_only = 0, kv_tier = 0;
         int TK[5] = {}, S[5] = {}, tps[5] = {};
         bool operator==(const DraftGraphKey& o) const {
-            if (K != o.K || rv != o.rv || list_mask != o.list_mask || bb_only != o.bb_only) return false;
+            if (K != o.K || rv != o.rv || list_mask != o.list_mask || bb_only != o.bb_only || kv_tier != o.kv_tier) return false;
             for (int d = 0; d < 5; ++d)
                 if (TK[d] != o.TK[d] || S[d] != o.S[d] || tps[d] != o.tps[d]) return false;
             return true;
@@ -831,6 +831,7 @@ struct DFly2 {
 
     bool can_draft(int a, int K) const {
         if (!ok || K < 1 || K > DFLY_KMAX) return false;
+        if (r.kv_resident_on) r.kv_select_tier(a + K + 2);
         if (a + K + 1 > r.slots_sparse) return false;
         if (r.cap_p0 < 0) return false;
         const int row = a - 1 - r.cap_p0;
@@ -1038,6 +1039,7 @@ struct DFly2 {
         if (r.graph_enabled && !r.prof2 && !r.dump && !r.tap) {
             DraftGraphKey dk;
             dk.K = K; dk.rv = N; dk.list_mask = 0; dk.bb_only = 1;
+            dk.kv_tier = (r.kv_resident_on && r.kv_using_res) ? 1 : 0;
             size_t max_ws = 0;
             for (int d = 0; d < 5; ++d) {
                 if (r.cap_list[d]) dk.list_mask |= (1 << d);
@@ -1295,6 +1297,7 @@ struct DFly2 {
         if (r.graph_enabled && !r.prof2 && !r.dump && !r.tap) {
             DraftGraphKey dk;
             dk.K = K; dk.rv = std::min(rv, 1024); dk.list_mask = 0; dk.bb_only = 0;
+            dk.kv_tier = (r.kv_resident_on && r.kv_using_res) ? 1 : 0;
             size_t max_ws = 0;
             for (int d = 0; d < 5; ++d) {
                 if (r.cap_list[d]) dk.list_mask |= (1 << d);
