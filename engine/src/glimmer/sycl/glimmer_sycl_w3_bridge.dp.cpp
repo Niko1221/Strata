@@ -46,6 +46,14 @@ template <class F, int G> struct W3Gemm2Split {
         gemm2_thread<F, G, true>(a, static_cast<int>(it.get_group(0)), static_cast<int>(it.get_local_id(0)), slm);
     }
 };
+template <class F, int G> struct W3Gemm2Jobs {
+    static constexpr bool kTogether = true;
+    Gemm2Jobs l;
+    Slm slm;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        gemm2_job_thread<F, G>(l, static_cast<int>(it.get_group(0)), static_cast<int>(it.get_local_id(0)), slm);
+    }
+};
 template <class F, int G> struct W3Iqx {
     static constexpr bool kTogether = true;
     IqxArgs a;
@@ -75,6 +83,16 @@ template <class F, int G> sycl::event run_g2(sycl::queue& q, const Gemm2Args& a,
     });
 }
 
+template <class F, int G> sycl::event run_g2_jobs(sycl::queue& q, JobPlan2 p, const Gemm2Jobs& l, int groups, const Deps& deps) {
+    const size_t local = static_cast<size_t>(p.width);
+    const size_t global = static_cast<size_t>(groups) * local;
+    const int slm_bytes = p.width * G * 512;
+    return q.submit([&](sycl::handler& h) {
+        h.depends_on(deps);
+        h.parallel_for(sycl::nd_range<1>(global, local), W3Gemm2Jobs<F, G>{l, Slm::of(h, slm_bytes)});
+    });
+}
+
 template <class F, int G> sycl::event run_iqx(sycl::queue& q, const IqxArgs& a, const Deps& deps) {
     const size_t local = static_cast<size_t>(iqx_threads(a));
     const size_t global = static_cast<size_t>(iqx_groups<8 * G>(a)) * local;
@@ -93,6 +111,15 @@ template <class F> sycl::event gemm2(sycl::queue& q, int tokens, const Gemm2Args
         case 16: return run_g2<F, 2>(q, a, deps);
         case 32: return run_g2<F, 4>(q, a, deps);
         default: throw std::invalid_argument("xe2 w3 gemm2: invalid tokens");
+    }
+}
+
+template <class F> sycl::event gemm2_jobs(sycl::queue& q, JobPlan2 p, const Gemm2Jobs& l, int groups, const Deps& deps) {
+    switch (p.tokens) {
+        case 8:  return run_g2_jobs<F, 1>(q, p, l, groups, deps);
+        case 16: return run_g2_jobs<F, 2>(q, p, l, groups, deps);
+        case 32: return run_g2_jobs<F, 4>(q, p, l, groups, deps);
+        default: throw std::invalid_argument("xe2 w3 gemm2_jobs: invalid tokens");
     }
 }
 
@@ -122,6 +149,12 @@ template sycl::event gemm2<RawIQ2_XS>(sycl::queue&, int, const Gemm2Args&, const
 template sycl::event gemm2<RawIQ2_S>(sycl::queue&, int, const Gemm2Args&, const Deps&);
 template sycl::event gemm2<RawIQ3_XXS>(sycl::queue&, int, const Gemm2Args&, const Deps&);
 template sycl::event gemm2<RawIQ3_S>(sycl::queue&, int, const Gemm2Args&, const Deps&);
+template sycl::event gemm2_jobs<RawQ4_K>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ2_XXS>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ2_XS>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ2_S>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ3_XXS>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
+template sycl::event gemm2_jobs<RawIQ3_S>(sycl::queue&, JobPlan2, const Gemm2Jobs&, int, const Deps&);
 template sycl::event iqx<RawIQ2_XXS>(sycl::queue&, int, const IqxArgs&, const Deps&);
 template sycl::event iqx<RawIQ2_XS>(sycl::queue&, int, const IqxArgs&, const Deps&);
 template sycl::event iqx<RawIQ2_S>(sycl::queue&, int, const IqxArgs&, const Deps&);
@@ -158,6 +191,41 @@ struct QueueW3State {
 
     // Codebooks for IQ2_XXS(0), IQ2_XS(1), IQ2_S(2), IQ3_XXS(3), IQ3_S(4)
     uint8_t* iq_tables[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+
+    // Cached device Gemm2Job / Gemm2Place descriptors for zero-copy & graph-safe gemm2_jobs replay.
+    struct CachedJobList {
+        strata::xe2::Gemm2Job* d_jobs = nullptr;
+        strata::xe2::Gemm2Place* d_place = nullptr;
+        strata::xe2::JobPlan2 plan{8, 16};
+        int groups = 0;
+    };
+    struct JobListKey {
+        int qtype = 0, M = 0, K = 0, n_jobs = 0;
+        const void* act = nullptr;
+        const void* w[8] = {};
+        float* y[8] = {};
+        int N[8] = {};
+        bool operator==(const JobListKey& o) const noexcept {
+            if (qtype != o.qtype || M != o.M || K != o.K || n_jobs != o.n_jobs || act != o.act) return false;
+            for (int i = 0; i < n_jobs; ++i) {
+                if (w[i] != o.w[i] || y[i] != o.y[i] || N[i] != o.N[i]) return false;
+            }
+            return true;
+        }
+    };
+    struct JobListKeyHash {
+        size_t operator()(const JobListKey& k) const noexcept {
+            size_t h = static_cast<size_t>(k.qtype) * 1315423911u ^ static_cast<size_t>(k.M * 31 + k.K) ^
+                       (static_cast<size_t>(k.n_jobs) << 24) ^ reinterpret_cast<uintptr_t>(k.act);
+            for (int i = 0; i < k.n_jobs; ++i) {
+                h = h * 1099511628211ull ^ reinterpret_cast<uintptr_t>(k.w[i]);
+                h = h * 1099511628211ull ^ reinterpret_cast<uintptr_t>(k.y[i]);
+                h = h * 1099511628211ull ^ static_cast<size_t>(k.N[i]);
+            }
+            return h;
+        }
+    };
+    std::unordered_map<JobListKey, CachedJobList, JobListKeyHash> job_lists;
 };
 
 std::mutex g_w3_mu;
@@ -519,6 +587,106 @@ bool launch_raw_gemm(sycl::queue& q, int qtype, const void* W_raw, const void* a
         case 22: return dispatch_iq(strata::xe2::RawIQ2_S{});
         case 18: return dispatch_iq(strata::xe2::RawIQ3_XXS{});
         case 21: return dispatch_iq(strata::xe2::RawIQ3_S{});
+        default: return false;
+    }
+}
+
+// ---- 4. One-Launch Split-K Narrow GEMV List (`xe2_splitk_narrow_gemv` / `gemm2_jobs`) ----
+
+bool launch_raw_gemm_jobs(sycl::queue& q, int qtype, const void* act2_buf, int M, int K,
+                          const RawJobSpec* jobs, int n_jobs) {
+    if (!has_feature(kW3Gemm2Jobs) || !supports_raw_qtype(qtype)) return false;
+    if (!act2_buf || !jobs || n_jobs < 2 || n_jobs > 8) return false;
+    if (M < 1 || M > 32 || K < 256 || (K & 255) != 0) return false;
+
+    auto row_bytes_of = [&](int qt) -> size_t {
+        switch (qt) {
+            case 12: return static_cast<size_t>(K / 256) * 144u;
+            case 16: return static_cast<size_t>(K / 256) * 66u;
+            case 17: return static_cast<size_t>(K / 256) * 74u;
+            case 22: return static_cast<size_t>(K / 256) * 82u;
+            case 18: return static_cast<size_t>(K / 256) * 98u;
+            case 21: return static_cast<size_t>(K / 256) * 110u;
+            default: return 0u;
+        }
+    };
+    const size_t rb = row_bytes_of(qtype);
+    if (rb == 0u) return false;
+
+    QueueW3State::JobListKey key{};
+    key.qtype = qtype;
+    key.M = M;
+    key.K = K;
+    key.n_jobs = n_jobs;
+    key.act = act2_buf;
+    for (int i = 0; i < n_jobs; ++i) {
+        if (!jobs[i].w_raw || !jobs[i].y_f32 || jobs[i].N < 1) return false;
+        if ((reinterpret_cast<uintptr_t>(jobs[i].w_raw) & 3u) != 0u) return false;
+        if (static_cast<size_t>(jobs[i].N) * rb > 0xFFFFFFFFull) return false;
+        key.w[i] = jobs[i].w_raw;
+        key.y[i] = jobs[i].y_f32;
+        key.N[i] = jobs[i].N;
+    }
+
+    const uint8_t* tbl = (qtype == 12) ? nullptr : ensure_iq_table(q, qtype);
+    if (qtype != 12 && !tbl) return false;
+
+    QueueW3State::CachedJobList cached{};
+    {
+        std::lock_guard<std::mutex> lk(g_w3_mu);
+        auto& st = g_w3_states[&q];
+        auto it = st.job_lists.find(key);
+        if (it != st.job_lists.end()) {
+            cached = it->second;
+        } else {
+            // Cap cache entries per queue so unit tests with dynamic pointers never leak unboundedly.
+            if (st.job_lists.size() >= 1024u) {
+                q.wait();
+                for (auto& kv : st.job_lists) {
+                    if (kv.second.d_jobs) sycl::free(kv.second.d_jobs, q);
+                    if (kv.second.d_place) sycl::free(kv.second.d_place, q);
+                }
+                st.job_lists.clear();
+            }
+            const int cores = xe_cores_of(q);
+            std::vector<strata::xe2::Gemm2Job> hj(static_cast<size_t>(n_jobs));
+            for (int i = 0; i < n_jobs; ++i) {
+                hj[static_cast<size_t>(i)] = strata::xe2::Gemm2Job{
+                    static_cast<const uint8_t*>(jobs[i].w_raw),
+                    static_cast<const uint8_t*>(act2_buf),
+                    jobs[i].y_f32,
+                    M, jobs[i].N, K, 1, 1, {0, 0, 0, 0, 0}
+                };
+            }
+            const strata::xe2::JobPlan2 plan = strata::xe2::plan_jobs2(hj.data(), n_jobs, cores);
+            const int groups = strata::xe2::gemm2_place(hj.data(), n_jobs, plan.tokens, nullptr);
+            if (groups <= 0) return false;
+            std::vector<strata::xe2::Gemm2Place> hp(static_cast<size_t>(groups));
+            strata::xe2::gemm2_place(hj.data(), n_jobs, plan.tokens, hp.data());
+
+            auto* dj = sycl::aligned_alloc_device<strata::xe2::Gemm2Job>(64, static_cast<size_t>(n_jobs), q);
+            auto* dp = sycl::aligned_alloc_device<strata::xe2::Gemm2Place>(64, static_cast<size_t>(groups), q);
+            if (!dj || !dp) {
+                if (dj) sycl::free(dj, q);
+                if (dp) sycl::free(dp, q);
+                return false;
+            }
+            q.memcpy(dj, hj.data(), static_cast<size_t>(n_jobs) * sizeof(strata::xe2::Gemm2Job));
+            q.memcpy(dp, hp.data(), static_cast<size_t>(groups) * sizeof(strata::xe2::Gemm2Place));
+            q.wait();
+            cached = QueueW3State::CachedJobList{dj, dp, plan, groups};
+            st.job_lists.emplace(key, cached);
+        }
+    }
+
+    const strata::xe2::Gemm2Jobs args{cached.d_jobs, cached.d_place, tbl};
+    switch (qtype) {
+        case 12: strata::xe2::gemm2_jobs<strata::xe2::RawQ4_K>(q, cached.plan, args, cached.groups); return true;
+        case 16: strata::xe2::gemm2_jobs<strata::xe2::RawIQ2_XXS>(q, cached.plan, args, cached.groups); return true;
+        case 17: strata::xe2::gemm2_jobs<strata::xe2::RawIQ2_XS>(q, cached.plan, args, cached.groups); return true;
+        case 22: strata::xe2::gemm2_jobs<strata::xe2::RawIQ2_S>(q, cached.plan, args, cached.groups); return true;
+        case 18: strata::xe2::gemm2_jobs<strata::xe2::RawIQ3_XXS>(q, cached.plan, args, cached.groups); return true;
+        case 21: strata::xe2::gemm2_jobs<strata::xe2::RawIQ3_S>(q, cached.plan, args, cached.groups); return true;
         default: return false;
     }
 }

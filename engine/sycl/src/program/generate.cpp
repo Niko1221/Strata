@@ -90,6 +90,8 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/split_rules.hpp"
+#include "strata/program/telemetry_format.hpp"
+#include "strata/prefill/esimd_moe.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
@@ -185,6 +187,9 @@ static const void* memmem(const void* h, size_t hn, const void* n, size_t nn) {
 #endif
 
 namespace {
+#if defined(_WIN32)
+class WddmVramKeepaliveTouch;
+#endif
 bool sycl_mirror_adapt() {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_SYCL_MIRROR_ADAPT");
@@ -9946,6 +9951,58 @@ int main(int argc, char **argv) try {
           std::exit(1);
         }
         };
+        // #11528 (A770 --stream-experts mirror keep): recycle mirror buffers freed by swapped-in experts to hold
+        // evicted experts without extra RAM. Default ON on Alchemist (ACM != BMG), opt-in (=1) on Battlemage.
+        struct KeepRec { int32_t layer, in, out; uint8_t* buf; };
+        std::vector<KeepRec> keep_recs;
+        std::vector<std::pair<int32_t, int32_t>> keep_lost;
+        std::vector<std::unique_ptr<uint8_t[]>> keep_src;
+        std::vector<unsigned long long> keep_tab;
+        long long keep_n = 0, keep_none = 0, keep_repaired = 0, keep_bad = 0, keep_checked = 0;
+        const char* keep_env = std::getenv("STRATA_A770_MIRROR_KEEP");
+        if (keep_env == nullptr) keep_env = std::getenv("STRATA_SYCL_MIRROR_KEEP");
+        const bool keep_is_alch =
+            strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Alchemist;
+        const bool keep_want = (keep_env != nullptr && keep_env[0] != '\0') ? (keep_env[0] != '0') : keep_is_alch;
+        const bool keep_on = keep_want && !sycl_mirror_adapt() && srcp == &gguf_src &&
+                             gguf_src.mirrored_bytes() > 0 && !multi_gpu && stages.empty() &&
+                             !o.pipeline_windows && adapt_stream->is_in_order() && gguf_src.keep_possible();
+        const bool keep_check = [] {
+            const char* e = std::getenv("STRATA_A770_MIRROR_CHECK");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (keep_on || keep_env != nullptr)
+            std::fprintf(stderr, "strata serve: mirror keep %s%s%s\n",
+                         keep_on ? "on" : "OFF (not applicable)",
+                         (keep_on && keep_env == nullptr) ? " (Alchemist default)" : "",
+                         keep_check ? ", checking every byte" : "");
+        auto keep_land = [&]() {
+            if (keep_recs.empty()) return;
+            for (const KeepRec& k : keep_recs) {
+                gguf_src.keep_commit(k.layer, k.in, k.out, k.buf);
+                if (k.buf == nullptr) { ++keep_none; keep_lost.emplace_back(k.layer, k.out); }
+                else if (k.in >= 0) ++keep_n;
+                else ++keep_repaired;
+                if (keep_check && k.buf != nullptr) {
+                    ++keep_checked;
+                    if (!gguf_src.keep_verify(k.layer, k.out)) {
+                        ++keep_bad;
+                        std::fprintf(stderr, "strata serve: MIRROR CHECK FAILED layer %d expert %d\n", k.layer, k.out);
+                    }
+                }
+            }
+            keep_recs.clear();
+            keep_src.clear();
+            if (mirror_table_d != nullptr) {
+                keep_tab.assign((size_t) (g.n_layers * g.n_expert), 0ull);
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (gguf_src.pinned(l, e))
+                            keep_tab[(size_t) (l * g.n_expert + e)] = (unsigned long long) gguf_src.device_alias(l, e);
+                dpct::get_in_order_queue().memcpy(mirror_table_d, keep_tab.data(),
+                                                  keep_tab.size() * sizeof(unsigned long long)).wait();
+            }
+        };
         auto apply_pending = [&](bool wait) {
             try {
         if (peer.valid()) peer.apply_pending(wait);
@@ -9971,6 +10028,7 @@ int main(int argc, char **argv) try {
             }
             pending.clear();
             pending_age = 0;
+            keep_land();
             res_upload();
         }
         catch (sycl::exception const &exc) {
@@ -10119,6 +10177,14 @@ int main(int argc, char **argv) try {
                 const Swap& s = swaps[si];
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
+                if (keep_on && slot >= 0) {   // #11528: copy evicted expert to RAM mirror before overwriting VRAM slot
+                    const bool out_held = gguf_src.pinned(s.layer, s.out);
+                    uint8_t* spare = out_held ? nullptr : gguf_src.keep_spare(s.layer);
+                    if (spare != nullptr)
+                        adapt_stream->memcpy(spare, xcache.device_slot(slot),
+                                             (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+                    if (!out_held) keep_recs.push_back({s.layer, s.in, s.out, spare});
+                }
 #if defined(STRATA_HAVE_Q4S)
                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
@@ -10141,13 +10207,23 @@ int main(int argc, char **argv) try {
                     pending.emplace_back((int32_t) in, slot);
                     continue;
                 }
-                const uint8_t* b = srcp->blob(s.layer, s.in);
+                const uint8_t* b = nullptr;
+                if (keep_on && !gguf_src.pinned(s.layer, s.in)) {
+                    const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    keep_src.emplace_back(new uint8_t[nb]);
+                    if (gguf_src.read_into(s.layer, s.in, keep_src.back().get(), nb)) b = keep_src.back().get();
+                } else b = srcp->blob(s.layer, s.in);
                 if (dma_mode != 0 && slot >= 0 && b != nullptr) {
                     cp_dst.push_back(xcache.device_slot(slot));
                     cp_src.push_back(b);
                     cp_bytes.push_back(eb);
 #else
-                const uint8_t* b = srcp->blob(s.layer, s.in);
+                const uint8_t* b = nullptr;
+                if (keep_on && !gguf_src.pinned(s.layer, s.in)) {
+                    const size_t nb = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    keep_src.emplace_back(new uint8_t[nb]);
+                    if (gguf_src.read_into(s.layer, s.in, keep_src.back().get(), nb)) b = keep_src.back().get();
+                } else b = srcp->blob(s.layer, s.in);
                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
                 const strata::core::OnDevice on(gs ? gs->dev : -1);
@@ -10221,6 +10297,21 @@ int main(int argc, char **argv) try {
                 return false;
             }
             if (!swaps.empty()) dpct::sync_barrier(adapt_ev, adapt_stream);
+            if (keep_on && !swaps.empty() && !keep_lost.empty()) {
+                const Clock::time_point k0 = Clock::now();
+                while (!keep_lost.empty() && std::chrono::duration<double, std::milli>(Clock::now() - k0).count() < 2.0) {
+                    const auto [kl, ke] = keep_lost.back();
+                    keep_lost.pop_back();
+                    if (host_res[(size_t) kl * g.n_expert + ke] >= 0 || gguf_src.pinned(kl, ke)) continue;
+                    bool busy = false;
+                    for (const Swap& w : swaps) busy = busy || (w.layer == kl && w.in == ke);
+                    if (busy) continue;
+                    uint8_t* buf = gguf_src.keep_spare(kl);
+                    if (buf == nullptr) { keep_lost.insert(keep_lost.begin(), {kl, ke}); break; }
+                    if (!gguf_src.read_into(kl, ke, buf, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(kl))) return false;
+                    keep_recs.push_back({kl, -1, ke, buf});
+                }
+            }
             (void) main_live;
             for (auto& st : stages)
                 if (st->adapt_live) {
@@ -10654,9 +10745,120 @@ int main(int argc, char **argv) try {
             st->eof = true;
             st->cv.notify_one();
         }).detach();
+        // #11372: Windows WDDM VidMm evicts idle dedicated VRAM allocations after ~60-90 s of GPU inactivity,
+        // causing 5-14 s page-in stalls on the next request. While idle in next_line(), pulse 1 tiny (<0.05 ms)
+        // touch kernel every STRATA_SYCL_VRAM_KEEPALIVE_S seconds (default 20 s on _WIN32 discrete GPUs, 0 disables)
+        // reading 1 uint32 across each resident allocation slab so WDDM keeps VRAM resident.
+#if defined(_WIN32)
+        struct WddmKeepalive {
+            sycl::queue* q = nullptr;
+            uint64_t* d_ptrs = nullptr;
+            uint32_t* d_sink = nullptr;
+            size_t count = 0;
+            int interval_s = 0;
+            uint64_t pulses = 0;
+            ~WddmKeepalive() {
+                if (q) {
+                    if (d_ptrs) sycl::free(d_ptrs, *q);
+                    if (d_sink) sycl::free(d_sink, *q);
+                }
+            }
+            void init(sycl::queue& q_in, const std::vector<uint64_t>& ptrs, int sec) {
+                if (sec <= 0 || ptrs.empty()) return;
+                q = &q_in;
+                count = ptrs.size();
+                interval_s = sec;
+                d_ptrs = sycl::malloc_device<uint64_t>(count, *q);
+                d_sink = sycl::malloc_device<uint32_t>(1, *q);
+                if (!d_ptrs || !d_sink) {
+                    if (d_ptrs) sycl::free(d_ptrs, *q);
+                    if (d_sink) sycl::free(d_sink, *q);
+                    d_ptrs = nullptr; d_sink = nullptr; count = 0; interval_s = 0; q = nullptr;
+                    return;
+                }
+                q->memcpy(d_ptrs, ptrs.data(), count * sizeof(uint64_t));
+                q->memset(d_sink, 0, sizeof(uint32_t)).wait();
+                std::fprintf(stderr, "strata serve: Windows WDDM idle VRAM keepalive active (interval=%ds, %zu spans)\n",
+                             interval_s, count);
+            }
+            void pulse() {
+                if (!q || !d_ptrs || !d_sink || count == 0) return;
+                const uint64_t* ptrs = d_ptrs;
+                uint32_t* sink = d_sink;
+                const size_t n = count;
+                try {
+                    q->submit([&](sycl::handler& h) {
+                        h.parallel_for<WddmVramKeepaliveTouch>(
+                            sycl::nd_range<1>(32, 32),
+                            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                                const size_t lid = it.get_local_id(0);
+                                uint32_t acc = 0u;
+                                for (size_t i = lid; i < n; i += 32)
+                                    acc ^= *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(ptrs[i]));
+                                auto sg = it.get_sub_group();
+                                for (int off = 16; off > 0; off >>= 1) acc ^= sycl::shift_group_left(sg, acc, off);
+                                if (lid == 0) *sink = acc;
+                            });
+                    }).wait();
+                    ++pulses;
+                } catch (...) {
+                }
+            }
+        } wddm_keepalive;
+        if (!strata::core::device_unified_memory()) {
+            const char* ke = std::getenv("STRATA_SYCL_VRAM_KEEPALIVE_S");
+            const int ka_s = (ke != nullptr && ke[0] != '\0') ? std::atoi(ke) : 20;
+            if (ka_s > 0) {
+                std::vector<uint64_t> spans;
+                auto add_ptr = [&](const void* p) {
+                    if (!p) return;
+                    const uint64_t addr = (uint64_t) reinterpret_cast<uintptr_t>(p);
+                    if ((addr & 3u) == 0u) spans.push_back(addr);
+                };
+                const int64_t nslots = (int64_t) xcache.slots();
+                uint64_t next_off = 0;
+                constexpr uint64_t kTouchStep = 128ull << 20;
+                for (int64_t s_idx = 0; s_idx < nslots; ++s_idx) {
+                    const uint64_t off = xcache.slot_offset(s_idx);
+                    if (s_idx == 0 || off >= next_off || s_idx == nslots - 1) {
+                        add_ptr(xcache.device_slot((int32_t) s_idx));
+                        next_off = off + kTouchStep;
+                    }
+                }
+                add_ptr(ss.gdn_state);
+                for (int64_t qi = 0; ss.qsa_states != nullptr && qi < g.n_qsa_layers(); ++qi) {
+                    const auto& qs = ss.qsa_states[qi];
+                    add_ptr(qs.k_pool); add_ptr(qs.v_pool);
+                    add_ptr(qs.k_q);    add_ptr(qs.v_q);
+                    add_ptr(qs.k_q4);   add_ptr(qs.v_q4);
+                }
+                if (const auto* w_emb = wt.find("token_embd.weight")) add_ptr(w_emb->data);
+                if (const auto* w_q0 = wt.find("blk.0.attn_q.weight")) add_ptr(w_q0->native_data ? w_q0->native_data : w_q0->data);
+                if (native_head.loaded()) add_ptr(native_head.weights());
+                wddm_keepalive.init(dpct::get_in_order_queue(), spans, ka_s);
+            }
+        }
+#endif
+        std::function<bool()> keepalive_is_busy;
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
+#if defined(_WIN32)
+            while (in_lines.empty() && !in_eof) {
+                if (wddm_keepalive.interval_s > 0) {
+                    const bool ready = in_cv.wait_for(lk, std::chrono::seconds(wddm_keepalive.interval_s),
+                                                      [&] { return !in_lines.empty() || in_eof; });
+                    if (!ready && in_lines.empty() && !in_eof && (!keepalive_is_busy || !keepalive_is_busy())) {
+                        lk.unlock();
+                        wddm_keepalive.pulse();
+                        lk.lock();
+                    }
+                } else {
+                    in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+                }
+            }
+#else
             in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+#endif
             if (in_lines.empty()) return false;
             out = std::move(in_lines.front());
             in_lines.pop_front();
@@ -10758,6 +10960,61 @@ int main(int argc, char **argv) try {
                         o.batch > 0 ? (" batch_slots=" + std::to_string(o.batch) +
                                        " batch_groups=" + std::to_string(o.batch_groups > 0 ? o.batch_groups : 1) +
                                        " slot_cache=" + std::to_string(o.prompt_cache > 0 ? 1 : 0)).c_str() : "");
+            // N7: structured start summary + health warnings (stderr, immediately before READY).
+            {
+                const std::string real_drafter = use_df2 ? "dflash2" : use_mtp ? "mtp" :
+                                                 (o.suffix_draft > 0 || o.lookup_chain > 0) ? "lookup" : "none";
+                const int64_t kv_res_cells = g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
+                                                 ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : o.max_context;
+                const std::string kv_mode_str =
+                    (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) ? "streamed" : "vram";
+                const int64_t total_experts_all = (int64_t) (g.n_layers * g.n_expert);
+                const int64_t planned_slots_all = auto_cache ? slots_all : std::max<int64_t>(slots_all, o.expert_cache);
+                strata::program::telemetry::StartSummary stsum;
+                stsum.engine = std::string(stages.empty() ? "sycl-single-gpu" : "sycl-layer-split") + "@" STRATA_VERSION;
+                stsum.file = !o.native_dense_gguf.empty() ? std::filesystem::path(o.native_dense_gguf.front()).filename().string()
+                           : !o.pack.empty() ? std::filesystem::path(o.pack).filename().string() : "unknown";
+                stsum.verify_max_t = (int) strata::kernels::kVerifyMaxT;
+                stsum.window_max_t = (int) strata::kernels::kWindowMaxT;
+                stsum.prompt_fused_layers = strata::prefill::i8::available(&dpct::get_in_order_queue()) ? (int) g.n_layers : 0;
+                stsum.total_layers = g.n_layers;
+                stsum.drafter = real_drafter;
+                std::string sw;
+                auto add_sw = [&](const char* k) {
+                    if (!sw.empty()) sw.push_back(',');
+                    sw += k;
+                };
+                if (strata::kernels::qwen4_xe2_w3_moe_enabled(&dpct::get_in_order_queue())) add_sw("W3_MOE");
+                if (strata::kernels::qwen4_xe2_w3_gdn_enabled(&dpct::get_in_order_queue())) add_sw("W3_GDN");
+                if (strata::kernels::qwen4_xe2_w3_iq_dpas_enabled(&dpct::get_in_order_queue())) add_sw("W3_IQ_DPAS");
+                if (strata::kernels::qwen4_xe2_w3_gemm_jobs_enabled(&dpct::get_in_order_queue())) add_sw("W3_JOBS");
+                if (strata::kernels::qwen4_xe2_w3_rmsnorm_q81_enabled(&dpct::get_in_order_queue())) add_sw("W3_NORM3");
+                if (strata::kernels::qwen4_xe2_w3_kvpack_enabled(&dpct::get_in_order_queue())) add_sw("W3_KVPACK");
+                if (keep_on) add_sw("MIRROR_KEEP");
+                stsum.switches = sw.empty() ? "none" : sw;
+                stsum.vram_free_mib = (int64_t) (free_b >> 20);
+                stsum.slots_planned = planned_slots_all;
+                stsum.slots_opened = slots_all;
+                stsum.slots_total = total_experts_all;
+                stsum.reserve_mib = o.vram_reserve_mib;
+                stsum.reserve_source = o.vram_reserve_given ? "flag" : reserve_adapted ? "adapted" : "auto";
+                stsum.kv_format = o.kv;
+                stsum.kv_cells = kv_res_cells;
+                stsum.kv_mode = kv_mode_str;
+                const uint64_t ram_exp_b = (srcp == &gguf_src) ? gguf_src.mirrored_bytes()
+                                         : (o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total);
+                const uint64_t tot_exp_b = strata::kernels::cpu::expert_layout().total;
+                stsum.experts_ram_gib = (double) ram_exp_b / 1073741824.0;
+                stsum.experts_ssd_gib = tot_exp_b > ram_exp_b ? (double) (tot_exp_b - ram_exp_b) / 1073741824.0 : 0.0;
+                stsum.pcie_frac = o.pcie_frac;
+                stsum.link_gbps = o.pcie_probe_gbps;
+                stsum.expected_link_gbps = (!strata::core::device_unified_memory() && o.pcie_probe_gbps > 0.0) ? 16.0 : 0.0;
+                stsum.pool_cores = pool.workers();
+                stsum.file_has_draft_layer = (!o.mtp.empty() || !o.draft_model.empty() || wt.find("blk.40.ffn_gate_inp.weight") != nullptr);
+                std::fprintf(stderr, "%s\n", strata::program::telemetry::format_start_summary(stsum).c_str());
+                for (const std::string& warn : strata::program::telemetry::start_warnings(stsum))
+                    std::fprintf(stderr, "%s\n", warn.c_str());
+            }
         }
         // issue #29: a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on
         // a flag nobody will raise - end the engine with where it was, so the server starts it again instead of the
@@ -11006,6 +11263,10 @@ int main(int argc, char **argv) try {
             bool partial = false, partial_from0 = false;
             // B70 zero-VRAM per-slot incremental Suffix Automaton (allocated only when STRATA_KQP_B70=1).
             std::unique_ptr<strata::spec::SuffixDrafter> sfx;
+            // N7 per-slot telemetry counters
+            int64_t rounds = 0;
+            double draft_ms = 0.0;
+            int64_t cache_hits0 = 0, cache_look0 = 0, copies_declined0 = 0;
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         static const bool b70_batch_sfx = [] {
@@ -11036,6 +11297,20 @@ int main(int argc, char **argv) try {
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         long long admit_max_new = 0;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+        keepalive_is_busy = batch_on;
+        auto bdone_telemetry_text = [&](const BSlot& sl) -> std::string {
+            strata::program::telemetry::RequestTelemetry rt;
+            rt.drafter = batch_mtp ? "mtp" : (o.suffix_draft > 0 ? "lookup" : "none");
+            rt.list = "none";
+            rt.rounds = sl.rounds;
+            rt.draft_ms = sl.draft_ms;
+            rt.kv_in_vram = (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) ? 0 : 1;
+            rt.copies_declined = std::max<int64_t>(0, drive.d.cache_refused - sl.copies_declined0);
+            rt.cache_hits = std::max<int64_t>(0, drive.d.cache_hits - sl.cache_hits0);
+            const int64_t look_now = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
+            rt.cache_lookups = std::max<int64_t>(0, look_now - sl.cache_look0);
+            return strata::program::telemetry::format_done_telemetry(rt);
+        };
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
@@ -11422,6 +11697,7 @@ int main(int argc, char **argv) try {
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
+                ++sl.rounds;
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
@@ -11433,7 +11709,8 @@ int main(int argc, char **argv) try {
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
+                        std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms,
+                                    bdone_telemetry_text(sl).c_str());
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img;
                         if (!sl.cached && !bslot_ss.empty() && bslot_ss[0][(size_t) b] &&
@@ -11446,6 +11723,7 @@ int main(int argc, char **argv) try {
                     sl.p += 1;
                 }
                 if (batch_mtp && sl.active) {
+                    const Clock::time_point td0 = Clock::now();
                     // the final residuals of the last stage (ver.final_R_all() follows the chain): with a layer split on
                     // the last stage's GPU, where the drafters are
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
@@ -11460,6 +11738,7 @@ int main(int argc, char **argv) try {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                         return false;
                     }
+                    sl.draft_ms += msd(td0, Clock::now());
                     sl.draft_ready = true;
                 }
             }
@@ -11532,6 +11811,7 @@ int main(int argc, char **argv) try {
                     const int32_t y = outb[t];
                     std::printf("BT %d %d\n", gi * GS + t, (int) y);
                     ++sl.produced;
+                    ++sl.rounds;
                     ++bt_rows;
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
                     const char* fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
@@ -11539,7 +11819,8 @@ int main(int argc, char **argv) try {
                     sl.ids.push_back(sl.x);
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-                        std::printf("BDONE %d %lld %s %.1f\n", gi * GS + t, (long long) sl.produced, fin, ms);
+                        std::printf("BDONE %d %lld %s %.1f%s\n", gi * GS + t, (long long) sl.produced, fin, ms,
+                                    bdone_telemetry_text(sl).c_str());
                         sl.active = false;
                         sl.cached = false;   // the pipeline's pad rows: a pipelined slot is not reused as a cache
                     } else {
@@ -11813,8 +12094,21 @@ int main(int argc, char **argv) try {
                             const char* fin = eos ? "stop" : "length";
                             const bool cont = !eos && it.max_new > 1 && (int64_t) it.ids32.size() + 1 < o.max_context;
                             std::printf("T %d\n", (int) y0);
-                            std::printf("DONE 1 %lld %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %lld 0\n",
-                                        (long long) it.ids32.size(), pf_each, tv_each, fin, (long long) it.ids32.size());
+                            {
+                                strata::program::telemetry::RequestTelemetry rt;
+                                rt.drafter = batch_mtp ? "mtp" : (o.suffix_draft > 0 ? "lookup" : "none");
+                                rt.list = "none";
+                                rt.rounds = 1;
+                                rt.draft_ms = 0.0;
+                                rt.kv_in_vram = (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) ? 0 : 1;
+                                rt.copies_declined = 0;
+                                rt.cache_hits = 0;
+                                rt.cache_lookups = 0;
+                                const std::string tel = strata::program::telemetry::format_done_telemetry(rt);
+                                std::printf("DONE 1 %lld %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %lld 0%s\n",
+                                            (long long) it.ids32.size(), pf_each, tv_each, fin, (long long) it.ids32.size(),
+                                            tel.c_str());
+                            }
                             if (cont) {
                                 BSlot& sl = bs[(size_t) it.slot];
                                 sl = BSlot{};
@@ -11829,6 +12123,9 @@ int main(int argc, char **argv) try {
                                 sl.reply0 = it.reply0;
                                 sl.cvec = true;
                                 sl.img = false;
+                                sl.cache_hits0 = drive.d.cache_hits;
+                                sl.cache_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
+                                sl.copies_declined0 = drive.d.cache_refused;
                                 init_slot_sfx(sl, y0);
                             } else if (o.prompt_cache == 0 && bslot_ss[0][(size_t) it.slot]->shared_kv) {
                                 strata::core::shared_kv_truncate(*bslot_ss[0][(size_t) it.slot], 0, nullptr);
@@ -13447,6 +13744,8 @@ int main(int argc, char **argv) try {
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
             const uint64_t file_bytes0 = src.file_read_bytes();
             const int64_t decode_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
+            const int64_t decode_refused0 = drive.d.cache_refused;
+            const int64_t decode_cpu0 = drive.d.multi_misses;
             const int64_t offload0 = drive.d.offload_entries;   // #588
             if (cancelled) finish = "cancel";
             // ======== --pipeline-windows 2: the decode windows with the two cards overlapped ========
@@ -14801,6 +15100,8 @@ int main(int argc, char **argv) try {
             }
             const int64_t req_hits = drive.d.cache_hits - decode_hits0;
             const int64_t req_look = (drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused) - decode_look0;
+            const int64_t req_refused = std::max<int64_t>(0, drive.d.cache_refused - decode_refused0);
+            const int64_t req_cpu_experts = std::max<int64_t>(0, drive.d.multi_misses - decode_cpu0);
             const int64_t req_offload = drive.d.offload_entries - offload0;
             // #471: the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a
             // cancel stopped it part-way (a cancelled request used to be logged and counted as having read them all)
@@ -14818,13 +15119,24 @@ int main(int argc, char **argv) try {
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s\n",
+            strata::program::telemetry::RequestTelemetry rt;
+            rt.drafter = use_df2 ? "dflash2" : use_mtp ? "mtp" : (o.suffix_draft > 0 || o.lookup_chain > 0 ? "lookup" : "none");
+            rt.list = "none";
+            rt.rounds = dec_windows;
+            rt.draft_ms = dt_draft;
+            rt.kv_in_vram = (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) ? 0 : 1;
+            rt.copies_declined = req_refused;
+            rt.cache_hits = req_hits;
+            rt.cache_lookups = req_look;
+            rt.cpu_experts = req_cpu_experts;
+            const std::string tel = strata::program::telemetry::format_done_telemetry(rt);
+            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s%s\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
-                        (long long) req_offload, chain_txt);
+                        (long long) req_offload, chain_txt, tel.c_str());
             std::fflush(stdout);
             strata::uc_probe("after-request");
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
@@ -14848,6 +15160,9 @@ int main(int argc, char **argv) try {
                     sl.max_new = admit_max_new;
                     sl.t0 = Clock::now();
                     sl.ids = live;
+                    sl.cache_hits0 = drive.d.cache_hits;
+                    sl.cache_look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
+                    sl.copies_declined0 = drive.d.cache_refused;
                     init_slot_sfx(sl, sl.x);
                     {   // the penalty window of the slot's decode: the reply, from the last prompt token (the first window fed it), as the solo loop counts it
                         const bool slot_pen = req_sp.penalty_last_n > 0 && (req_sp.penalty_repeat != 1.0f || req_sp.penalty_freq != 0.0f || req_sp.penalty_present != 0.0f);

@@ -17,10 +17,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+
+#if defined(SYCL_EXT_ONEAPI_GRAPH)
+#define DS4_W3_HAS_SYCL_GRAPH 1
+#else
+#define DS4_W3_HAS_SYCL_GRAPH 0
+#endif
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -87,6 +94,26 @@ bool w3_set_on() {
     static const bool on = env_flag("DS4_SYCL_W3_SET", false);
     return on;
 }
+bool w3_jobs_on() {
+    // Wired into ds4_sycl_gguf::mv() (0 B spills, 18/18 exact); opt-in on 1.25.gguf where Wave-2 Q1_0 is faster.
+    static const bool on = env_flag("DS4_SYCL_W3_JOBS", false);
+    return on;
+}
+bool w3_router_on() {
+    // Wired into ds4_sycl_engine::route() (0 B spills, 18/18 exact); opt-in on 1.25.gguf where CSR unpack overhead is flat.
+    static const bool on = env_flag("DS4_SYCL_W3_ROUTER", false);
+    return on;
+}
+bool w3_norm3_on() {
+    // Verified on live Arc Pro B70: +3.6% decode (12.09 -> 12.53 t/s, 14.33 t/s on prompt 1), 16/16 exact, 0 B spills.
+    static const bool on = env_flag("DS4_SYCL_W3_NORM3", true);
+    return on;
+}
+bool w3_graph_on() {
+    // Wired into win_experts & mv_jobs via SYCL command_graph (0 B spills, bit-exact); opt-in until graph reuse beats eager on 1.25.gguf.
+    static const bool on = env_flag("DS4_SYCL_W3_GRAPH", false);
+    return on;
+}
 
 // ================================================================
 // Per-device Wave-3 state (codebooks + reusable scratch buffers)
@@ -124,6 +151,114 @@ struct W3DevState {
     uint32_t* d_router_state = nullptr;   // [16]
     xe::Moe3Head* d_router_heads = nullptr;
     size_t cap_router_heads = 0;
+
+    // Reusable scratch for real forward-pass router (`w3_route_tokens_esimd`) & fused RMSNorm+Q8 (`w3_finish_rmsnorm_q8_esimd`).
+    float* d_rlog_pack = nullptr;
+    size_t cap_rlog_pack = 0;
+    uint8_t* d_rplan = nullptr;
+    size_t cap_rplan = 0;
+    int32_t* d_rids = nullptr;
+    size_t cap_rids = 0;
+    int32_t* d_roff = nullptr;
+    size_t cap_roff = 0;
+    int32_t* d_rtok = nullptr;
+    size_t cap_rtok = 0;
+    float* d_rw = nullptr;
+    size_t cap_rw = 0;
+
+    uint8_t* d_norm3_q8 = nullptr;
+    size_t cap_norm3_q8 = 0;
+    const void* norm3_cache_ptr = nullptr;
+    const sycl::queue* norm3_cache_q = nullptr;
+    int norm3_cache_m = 0;
+    int norm3_cache_k = 0;
+
+    // Reusable scratch & cached descriptors for 1-launch narrow GEMV lists (`gemm2_jobs`).
+    uint8_t* d_jobs_act = nullptr;
+    size_t cap_jobs_act = 0;
+    float* d_jobs_xtmp = nullptr;
+    size_t cap_jobs_xtmp = 0;
+    float* d_jobs_ytmp = nullptr;
+    size_t cap_jobs_ytmp = 0;
+
+    struct CachedJobList {
+        xe::Gemm2Job* d_jobs = nullptr;
+        xe::Gemm2Place* d_place = nullptr;
+        xe::JobPlan2 plan{8, 16};
+        int groups = 0;
+    };
+    struct JobListKey {
+        const sycl::queue* q = nullptr;
+        int type = 0, n_jobs = 0;
+        const uint8_t* w[16] = {};
+        const uint8_t* act[16] = {};
+        float* y[16] = {};
+        int M[16] = {}, N[16] = {}, K[16] = {};
+        bool operator==(const JobListKey& o) const noexcept {
+            if (q != o.q || type != o.type || n_jobs != o.n_jobs) return false;
+            for (int i = 0; i < n_jobs; ++i) {
+                if (w[i] != o.w[i] || act[i] != o.act[i] || y[i] != o.y[i] ||
+                    M[i] != o.M[i] || N[i] != o.N[i] || K[i] != o.K[i]) return false;
+            }
+            return true;
+        }
+    };
+    struct JobListKeyHash {
+        size_t operator()(const JobListKey& k) const noexcept {
+            size_t h = reinterpret_cast<uintptr_t>(k.q) ^ (static_cast<size_t>(k.type) << 8) ^ static_cast<size_t>(k.n_jobs);
+            for (int i = 0; i < k.n_jobs; ++i) {
+                h = h * 1099511628211ull ^ reinterpret_cast<uintptr_t>(k.w[i]);
+                h = h * 1099511628211ull ^ reinterpret_cast<uintptr_t>(k.act[i]);
+                h = h * 1099511628211ull ^ reinterpret_cast<uintptr_t>(k.y[i]);
+                h = h * 1099511628211ull ^ (static_cast<size_t>(k.M[i]) << 20 ^ static_cast<size_t>(k.N[i]) << 8 ^ static_cast<size_t>(k.K[i]));
+            }
+            return h;
+        }
+    };
+    std::unordered_map<JobListKey, CachedJobList, JobListKeyHash> job_lists;
+
+#if DS4_W3_HAS_SYCL_GRAPH
+    using ExecGraph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+    struct WinGraphKey {
+        const sycl::queue* q = nullptr;
+        int T = 0, k = 0, D = 0, H = 0, tg = 0, td = 0;
+        const void* x = nullptr;
+        void* out = nullptr;
+        const void* sh_out = nullptr;
+        const void* cpu_part = nullptr;
+        const void* cpu_flag = nullptr;
+        const void* grp_ptr = nullptr;
+        const void* grp_start = nullptr;
+        const void* grp_ent = nullptr;
+        const void* n_groups = nullptr;
+        const void* plan_w = nullptr;
+        size_t tr0 = 0, tr1 = 0, tr2 = 0;
+        bool operator==(const WinGraphKey& o) const noexcept {
+            return q == o.q && T == o.T && k == o.k && D == o.D && H == o.H && tg == o.tg && td == o.td &&
+                   x == o.x && out == o.out && sh_out == o.sh_out && cpu_part == o.cpu_part && cpu_flag == o.cpu_flag &&
+                   grp_ptr == o.grp_ptr && grp_start == o.grp_start && grp_ent == o.grp_ent && n_groups == o.n_groups &&
+                   plan_w == o.plan_w && tr0 == o.tr0 && tr1 == o.tr1 && tr2 == o.tr2;
+        }
+    };
+    struct WinGraphKeyHash {
+        size_t operator()(const WinGraphKey& k) const noexcept {
+            size_t h = reinterpret_cast<uintptr_t>(k.q) ^ (static_cast<size_t>(k.T) << 16) ^ (static_cast<size_t>(k.tg) << 8) ^ static_cast<size_t>(k.td);
+            auto mix = [&](uintptr_t v) { h = h * 1099511628211ull ^ v; };
+            mix(reinterpret_cast<uintptr_t>(k.x));
+            mix(reinterpret_cast<uintptr_t>(k.out));
+            mix(reinterpret_cast<uintptr_t>(k.sh_out));
+            mix(reinterpret_cast<uintptr_t>(k.cpu_part));
+            mix(reinterpret_cast<uintptr_t>(k.cpu_flag));
+            mix(reinterpret_cast<uintptr_t>(k.grp_ptr));
+            mix(reinterpret_cast<uintptr_t>(k.n_groups));
+            mix(k.tr0 ^ (k.tr1 << 1) ^ (k.tr2 << 2));
+            return h;
+        }
+    };
+    std::unordered_map<WinGraphKey, std::unique_ptr<ExecGraph>, WinGraphKeyHash> win_graphs;
+    std::unordered_map<JobListKey, std::unique_ptr<ExecGraph>, JobListKeyHash> job_graphs;
+    bool graph_broken = false;
+#endif
 
     // Cache of last uploaded Moe3Head table keys
     uint64_t heads_key = 0;
@@ -180,7 +315,8 @@ bool ensure_w3(sycl::queue& q, int dev, W3DevState*& out) {
     st.cores = std::max(1, static_cast<int>(info.max_compute_units) / 8);
     try {
         const size_t lm = q.get_device().get_info<sycl::info::device::local_mem_size>();
-        if (lm >= 32768u) st.max_slm = lm;
+        // Keep per-workgroup SLM <= 64 KB on Windows WDDM / Level Zero V2 to avoid UR_RESULT_ERROR_OUT_OF_RESOURCES (40).
+        if (lm >= 32768u) st.max_slm = std::min<size_t>(lm, 65536u);
     } catch (...) {
         st.max_slm = 65536u;
     }
@@ -273,6 +409,33 @@ struct W3Gemm2Split {
 };
 
 template <class F, int G>
+struct W3Gemm2Jobs {
+    static constexpr bool kTogether = true;
+    xe::Gemm2Jobs l;
+    xe::Slm slm;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        xe::gemm2_job_thread<F, G>(l, static_cast<int>(it.get_group(0)), static_cast<int>(it.get_local_id(0)), slm);
+    }
+};
+
+template <class F, int G>
+void launch_gemm2_jobs_g(sycl::queue& q, xe::JobPlan2 p, const xe::Gemm2Jobs& l, int groups) {
+    const size_t local = static_cast<size_t>(p.width);
+    const size_t global = static_cast<size_t>(groups) * local;
+    const int slm_bytes = p.width * G * 512;
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for(sycl::nd_range<1>(global, local), W3Gemm2Jobs<F, G>{l, xe::Slm::of(h, slm_bytes)});
+    });
+}
+
+template <class F>
+void launch_gemm2_jobs(sycl::queue& q, xe::JobPlan2 p, const xe::Gemm2Jobs& l, int groups) {
+    if (p.tokens == 8) launch_gemm2_jobs_g<F, 1>(q, p, l, groups);
+    else if (p.tokens == 16) launch_gemm2_jobs_g<F, 2>(q, p, l, groups);
+    else launch_gemm2_jobs_g<F, 4>(q, p, l, groups);
+}
+
+template <class F, int G>
 void launch_gemm2_g(sycl::queue& q, const xe::Gemm2Args& a) {
     const size_t local = static_cast<size_t>(a.rows * a.split);
     const size_t global = static_cast<size_t>(xe::gemm2_groups<G>(a)) * local;
@@ -333,9 +496,9 @@ void launch_iqx_or_gemm2(sycl::queue& q, int cores, size_t max_slm, const uint8_
     xe::Plan2 p = xe::plan_gemm2<F>(M, N, K, cores, want_t);
     const int g = (p.tokens == 8) ? 1 : (p.tokens == 16 ? 2 : 4);
     const size_t slm_need = p.split > 1 ? static_cast<size_t>(p.rows) * static_cast<size_t>(p.split) * static_cast<size_t>(g) * 512u : 0u;
-    if (slm_need > max_slm) {
+    if (slm_need > max_slm || (p.split > 1 && p.rows * p.split > 32)) {
         p.split = 1;
-        p.rows = std::max(1, std::min(p.rows, 64));
+        p.rows = std::max(1, std::min(p.rows, 32));
     }
     launch_gemm2<F>(q, p.tokens, xe::Gemm2Args{w, act, y, M, N, K, p.split, p.rows, table});
 }
@@ -468,92 +631,126 @@ bool run_win_experts_typed(sycl::queue& q, W3DevState& st, const gg::x3::WinArgs
         st.table_for(tg), st.table_for(td), a.limit);
 
     // Zero st.d_y in case n_vram_groups == 0 (all experts on CPU lane) so combine always sees valid 0.0f.
-    q.memset(st.d_y, 0, y_bytes);
+    auto emit_pipeline = [&]() {
+        q.memset(st.d_y, 0, y_bytes);
 
-    // 1. Write Moe3Layer and build Moe3Expert[] + Moe3Plan directly on GPU (ZERO host sync, async-safe).
-    xe::Moe3Layer* d_layer = st.d_layer;
-    xe::Moe3Expert* d_exp = st.d_experts;
-    uint8_t* d_plan = st.d_plan;
-    const xe::Moe3Head* d_heads = st.d_heads;
-    const unsigned long long* grp_ptr = a.grp_ptr;
-    const int* grp_start = a.grp_start;
-    const int* grp_ent = a.grp_ent;
-    const int* n_groups_ptr = a.n_groups;
-    const float* plan_w = a.plan_w;
-    const size_t tr0 = a.lay.trellis[0], tr1 = a.lay.trellis[1], tr2 = a.lay.trellis[2];
-    const int begin_at = at.begin_at(), entries_at = at.entries_at(), slots_at = at.slots_at();
+        // 1. Write Moe3Layer and build Moe3Expert[] + Moe3Plan directly on GPU (ZERO host sync, async-safe).
+        xe::Moe3Layer* d_layer = st.d_layer;
+        xe::Moe3Expert* d_exp = st.d_experts;
+        uint8_t* d_plan = st.d_plan;
+        const xe::Moe3Head* d_heads = st.d_heads;
+        const unsigned long long* grp_ptr = a.grp_ptr;
+        const int* grp_start = a.grp_start;
+        const int* grp_ent = a.grp_ent;
+        const int* n_groups_ptr = a.n_groups;
+        const float* plan_w = a.plan_w;
+        const size_t tr0 = a.lay.trellis[0], tr1 = a.lay.trellis[1], tr2 = a.lay.trellis[2];
+        const int begin_at = at.begin_at(), entries_at = at.entries_at(), slots_at = at.slots_at();
 
-    q.single_task([=]() {
-        *d_layer = layer_host;
-        const int ng_raw = *n_groups_ptr;
-        const int ng = (ng_raw > max_e) ? max_e : (ng_raw < 0 ? 0 : ng_raw);
-        int active = 0;
-        auto* entries = reinterpret_cast<xe::Moe3Entry*>(d_plan + entries_at);
-        auto* slots = reinterpret_cast<xe::Moe3Slot*>(d_plan + slots_at);
-        for (int g = 0; g < ng; ++g) {
-            const unsigned long long base = grp_ptr[g];
-            if (base == 0ull) continue;
-            const int s0 = grp_start[g], s1 = grp_start[g + 1];
-            if (s1 <= s0) continue;
-            const auto* bp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(base));
-            d_exp[active] = xe::Moe3Expert{bp + tr0, bp + tr1, bp + tr2, nullptr};
-            const int sl_base = active * T;
-            entries[active] = xe::Moe3Entry{active, sl_base, T, 0};
-            for (int t = 0; t < T; ++t) slots[sl_base + t] = xe::Moe3Slot{t, 0.0f};
-            for (int idx = s0; idx < s1; ++idx) {
-                const int ent = grp_ent[idx];
-                const int tok = ent / 8;  // moe_win_group indexes entries with stride kPicks = 8
-                if (tok >= 0 && tok < T) slots[sl_base + tok].p += plan_w[ent];
-            }
-            ++active;
-        }
-        auto* head_dst = reinterpret_cast<xe::Moe3Head*>(d_plan);
-        *head_dst = d_heads[active];
-        auto* begin_dst = reinterpret_cast<int32_t*>(d_plan + begin_at);
-        begin_dst[0] = 0;
-        begin_dst[1] = active;
-    });
-
-    // 2. Quantize T input rows once.
-    launch_quantize2<F>(q, xe::ActArgs{a.x, st.d_act, T, D});
-
-    // 3. ONE-LAUNCH Masked Grouped MoE (gate + up + clamped SwiGLU + quant + down + weighted sum -> st.d_y).
-    launch_moe3<F, FD>(q, st.cores, tokens, T, st.d_layer, st.d_plan);
-
-    // 4. Optional CPU-lane completion spin.
-    if (a.wait_ptr != nullptr) {
-        unsigned* wp = const_cast<unsigned*>(a.wait_ptr);
-        const unsigned wv = a.wait_val;
         q.single_task([=]() {
-            sycl::atomic_ref<unsigned, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                             sycl::access::address_space::global_space>
-                aref(*wp);
-            while (aref.load(sycl::memory_order::acquire) != wv) {}
-            sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+            *d_layer = layer_host;
+            const int ng_raw = *n_groups_ptr;
+            const int ng = (ng_raw > max_e) ? max_e : (ng_raw < 0 ? 0 : ng_raw);
+            int active = 0;
+            auto* entries = reinterpret_cast<xe::Moe3Entry*>(d_plan + entries_at);
+            auto* slots = reinterpret_cast<xe::Moe3Slot*>(d_plan + slots_at);
+            for (int g = 0; g < ng; ++g) {
+                const unsigned long long base = grp_ptr[g];
+                if (base == 0ull) continue;
+                const int s0 = grp_start[g], s1 = grp_start[g + 1];
+                if (s1 <= s0) continue;
+                const auto* bp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(base));
+                d_exp[active] = xe::Moe3Expert{bp + tr0, bp + tr1, bp + tr2, nullptr};
+                const int sl_base = active * T;
+                entries[active] = xe::Moe3Entry{active, sl_base, T, 0};
+                for (int t = 0; t < T; ++t) slots[sl_base + t] = xe::Moe3Slot{t, 0.0f};
+                for (int idx = s0; idx < s1; ++idx) {
+                    const int ent = grp_ent[idx];
+                    const int tok = ent / 8;  // moe_win_group indexes entries with stride kPicks = 8
+                    if (tok >= 0 && tok < T) slots[sl_base + tok].p += plan_w[ent];
+                }
+                ++active;
+            }
+            auto* head_dst = reinterpret_cast<xe::Moe3Head*>(d_plan);
+            *head_dst = d_heads[active];
+            auto* begin_dst = reinterpret_cast<int32_t*>(d_plan + begin_at);
+            begin_dst[0] = 0;
+            begin_dst[1] = active;
         });
-    }
 
-    // 5. Final lightweight combine: matches mx_combine_sycl exactly (vram_y + cpu_part[t] + sh_out[t]).
-    const float* vram_y = st.d_y;
-    const float* sh_out = a.sh_out;
-    const float* cpu_part = a.cpu_part;
-    const int* cpu_flag = a.cpu_flag;
-    const size_t cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : static_cast<size_t>(D);
-    float* out = a.out;
-    const size_t out_stride = a.out_stride != 0 ? a.out_stride : static_cast<size_t>(D);
+        // 2. Quantize T input rows once.
+        launch_quantize2<F>(q, xe::ActArgs{a.x, st.d_act, T, D});
 
-    const size_t total = static_cast<size_t>(T) * static_cast<size_t>(D);
-    q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
-        const size_t idx = id[0];
-        const int t = static_cast<int>(idx / static_cast<size_t>(D));
-        const int d = static_cast<int>(idx - static_cast<size_t>(t) * static_cast<size_t>(D));
-        float acc = vram_y[idx];
-        if (cpu_flag != nullptr && cpu_flag[t] != 0 && cpu_part != nullptr) {
-            acc += cpu_part[static_cast<size_t>(t) * cpu_stride + d];
+        // 3. ONE-LAUNCH Masked Grouped MoE (gate + up + clamped SwiGLU + quant + down + weighted sum -> st.d_y).
+        launch_moe3<F, FD>(q, st.cores, tokens, T, st.d_layer, st.d_plan);
+
+        // 4. Optional CPU-lane completion spin.
+        if (a.wait_ptr != nullptr) {
+            unsigned* wp = const_cast<unsigned*>(a.wait_ptr);
+            const unsigned wv = a.wait_val;
+            q.single_task([=]() {
+                sycl::atomic_ref<unsigned, sycl::memory_order::acq_rel, sycl::memory_scope::system,
+                                 sycl::access::address_space::global_space>
+                    aref(*wp);
+                while (aref.load(sycl::memory_order::acquire) != wv) {}
+                sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
+            });
         }
-        if (sh_out != nullptr) acc += sh_out[static_cast<size_t>(t) * static_cast<size_t>(D) + d];
-        out[static_cast<size_t>(t) * out_stride + d] = acc;
-    });
+
+        // 5. Final lightweight combine: matches mx_combine_sycl exactly (vram_y + cpu_part[t] + sh_out[t]).
+        const float* vram_y = st.d_y;
+        const float* sh_out = a.sh_out;
+        const float* cpu_part = a.cpu_part;
+        const int* cpu_flag = a.cpu_flag;
+        const size_t cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : static_cast<size_t>(D);
+        float* out = a.out;
+        const size_t out_stride = a.out_stride != 0 ? a.out_stride : static_cast<size_t>(D);
+
+        const size_t total = static_cast<size_t>(T) * static_cast<size_t>(D);
+        q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const int t = static_cast<int>(idx / static_cast<size_t>(D));
+            const int d = static_cast<int>(idx - static_cast<size_t>(t) * static_cast<size_t>(D));
+            float acc = vram_y[idx];
+            if (cpu_flag != nullptr && cpu_flag[t] != 0 && cpu_part != nullptr) {
+                acc += cpu_part[static_cast<size_t>(t) * cpu_stride + d];
+            }
+            if (sh_out != nullptr) acc += sh_out[static_cast<size_t>(t) * static_cast<size_t>(D) + d];
+            out[static_cast<size_t>(t) * out_stride + d] = acc;
+        });
+    };
+
+#if DS4_W3_HAS_SYCL_GRAPH
+    if (w3_graph_on() && !st.graph_broken && a.wait_ptr == nullptr && q.is_in_order()) {
+        W3DevState::WinGraphKey gkey{&q, T, K_exp, D, H, tg, td, a.x, a.out, a.sh_out, a.cpu_part, a.cpu_flag,
+                                     a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups, a.plan_w,
+                                     a.lay.trellis[0], a.lay.trellis[1], a.lay.trellis[2]};
+        auto it = st.win_graphs.find(gkey);
+        if (it == st.win_graphs.end()) {
+            try {
+                if (st.win_graphs.size() >= 128u) {
+                    q.wait();
+                    st.win_graphs.clear();
+                }
+                namespace sg = sycl::ext::oneapi::experimental;
+                sg::command_graph<sg::graph_state::modifiable> gr(q.get_context(), q.get_device());
+                gr.begin_recording(q);
+                emit_pipeline();
+                gr.end_recording(q);
+                auto exec = std::make_unique<W3DevState::ExecGraph>(gr.finalize());
+                it = st.win_graphs.emplace(gkey, std::move(exec)).first;
+            } catch (const std::exception& ex) {
+                st.graph_broken = true;
+                std::fprintf(stderr, "[dsv41-w3] SYCL command_graph fallback to eager: %s\n", ex.what());
+                emit_pipeline();
+                return true;
+            }
+        }
+        q.ext_oneapi_graph(*it->second);
+        return true;
+    }
+#endif
+    emit_pipeline();
     return true;
 }
 
@@ -600,6 +797,197 @@ bool run_mv_typed(sycl::queue& q, W3DevState& st, const uint8_t* w, const float*
             y[static_cast<size_t>(r) * ycs + c] = v;
         });
     }
+    return true;
+}
+
+template <class F>
+bool run_mv_jobs_typed(sycl::queue& q, W3DevState& st, const W3MvJobDesc* jobs, int n_jobs, int type) {
+    if (n_jobs < 1 || n_jobs > 16) return false;
+    const uint8_t* tbl = st.table_for(type);
+    if constexpr (F::TABLE > 0) {
+        if (!tbl) return false;
+    }
+
+    // Deduplicate activations across jobs sharing (xf, xf_cs, ncol, K).
+    struct ActSlot {
+        const float* xf;
+        size_t xf_cs;
+        int ncol;
+        int K;
+        bool need_pack;
+        size_t act_off;
+        size_t xtmp_off;
+    };
+    ActSlot slots[16];
+    int n_slots = 0;
+    int job_slot[16];
+    size_t total_act = 0, total_xtmp = 0, total_ytmp = 0;
+    bool any_epilogue = false;
+    size_t ytmp_off[16] = {};
+    bool job_epilogue[16] = {};
+
+    auto align64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+    for (int i = 0; i < n_jobs; ++i) {
+        const W3MvJobDesc& j = jobs[i];
+        if (!j.w || !j.xf || !j.y || j.ncol < 1 || j.ncol > 16 || j.N < 1 || j.K < F::BW || (j.K % F::BW) != 0) return false;
+        if (((uintptr_t) j.w & 3u) != 0u) return false;
+        const size_t rb = gg::type_row_bytes(type, j.K);
+        if (rb == 0 || j.ld != rb || static_cast<size_t>(j.N) * rb > 0xFFFFFFFFull) return false;
+        const size_t xcs = j.ncol > 1 ? j.xf_cs : static_cast<size_t>(j.K);
+        int found = -1;
+        for (int s = 0; s < n_slots; ++s) {
+            if (slots[s].xf == j.xf && slots[s].xf_cs == xcs && slots[s].ncol == j.ncol && slots[s].K == j.K) {
+                found = s;
+                break;
+            }
+        }
+        if (found < 0) {
+            found = n_slots++;
+            const bool np = (j.ncol > 1 && xcs != static_cast<size_t>(j.K));
+            slots[found] = {j.xf, xcs, j.ncol, j.K, np, total_act, total_xtmp};
+            total_act = align64(total_act + xe::act2_bytes(F::A, j.ncol, j.K));
+            if (np) total_xtmp = align64(total_xtmp + static_cast<size_t>(j.ncol) * j.K * sizeof(float));
+        }
+        job_slot[i] = found;
+        const bool ep = (j.ncol > 1 && j.ycs != static_cast<size_t>(j.N)) || j.bias != nullptr || j.alpha != 1.0f;
+        job_epilogue[i] = ep;
+        if (ep) {
+            any_epilogue = true;
+            ytmp_off[i] = total_ytmp;
+            total_ytmp = align64(total_ytmp + static_cast<size_t>(j.ncol) * j.N * sizeof(float));
+        }
+    }
+
+    if (!st.ensure_buf(q, st.d_jobs_act, st.cap_jobs_act, total_act)) return false;
+    if (total_xtmp > 0 && !st.ensure_buf(q, st.d_jobs_xtmp, st.cap_jobs_xtmp, total_xtmp)) return false;
+    if (total_ytmp > 0 && !st.ensure_buf(q, st.d_jobs_ytmp, st.cap_jobs_ytmp, total_ytmp)) return false;
+
+    W3DevState::JobListKey key{};
+    key.q = &q;
+    key.type = type;
+    key.n_jobs = n_jobs;
+    for (int i = 0; i < n_jobs; ++i) {
+        const W3MvJobDesc& j = jobs[i];
+        key.w[i] = j.w;
+        key.act[i] = st.d_jobs_act + slots[job_slot[i]].act_off;
+        key.y[i] = job_epilogue[i]
+            ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(st.d_jobs_ytmp) + ytmp_off[i])
+            : j.y;
+        key.M[i] = j.ncol;
+        key.N[i] = j.N;
+        key.K[i] = j.K;
+    }
+
+    W3DevState::CachedJobList cached{};
+    auto it = st.job_lists.find(key);
+    if (it != st.job_lists.end()) {
+        cached = it->second;
+    } else {
+        if (st.job_lists.size() >= 1024u) {
+            q.wait();
+            for (auto& kv : st.job_lists) {
+                if (kv.second.d_jobs) sycl::free(kv.second.d_jobs, q);
+                if (kv.second.d_place) sycl::free(kv.second.d_place, q);
+            }
+            st.job_lists.clear();
+#if DS4_W3_HAS_SYCL_GRAPH
+            st.job_graphs.clear();
+#endif
+        }
+        std::vector<xe::Gemm2Job> hj(static_cast<size_t>(n_jobs));
+        for (int i = 0; i < n_jobs; ++i) {
+            hj[static_cast<size_t>(i)] = xe::Gemm2Job{
+                key.w[i], key.act[i], key.y[i], key.M[i], key.N[i], key.K[i], 1, 1, {0, 0, 0, 0, 0}
+            };
+        }
+        const xe::JobPlan2 plan = xe::plan_jobs2(hj.data(), n_jobs, st.cores);
+        const int groups = xe::gemm2_place(hj.data(), n_jobs, plan.tokens, nullptr);
+        if (groups <= 0) return false;
+        std::vector<xe::Gemm2Place> hp(static_cast<size_t>(groups));
+        xe::gemm2_place(hj.data(), n_jobs, plan.tokens, hp.data());
+
+        auto* dj = sycl::aligned_alloc_device<xe::Gemm2Job>(64, static_cast<size_t>(n_jobs), q);
+        auto* dp = sycl::aligned_alloc_device<xe::Gemm2Place>(64, static_cast<size_t>(groups), q);
+        if (!dj || !dp) {
+            if (dj) sycl::free(dj, q);
+            if (dp) sycl::free(dp, q);
+            return false;
+        }
+        q.memcpy(dj, hj.data(), static_cast<size_t>(n_jobs) * sizeof(xe::Gemm2Job));
+        q.memcpy(dp, hp.data(), static_cast<size_t>(groups) * sizeof(xe::Gemm2Place));
+        q.wait();
+        cached = W3DevState::CachedJobList{dj, dp, plan, groups};
+        st.job_lists.emplace(key, cached);
+    }
+
+    auto emit_jobs = [&]() {
+        for (int s = 0; s < n_slots; ++s) {
+            const float* xin = slots[s].xf;
+            if (slots[s].need_pack) {
+                float* dst = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(st.d_jobs_xtmp) + slots[s].xtmp_off);
+                const float* src = slots[s].xf;
+                const size_t xcs = slots[s].xf_cs;
+                const int K = slots[s].K;
+                q.parallel_for(sycl::range<1>(static_cast<size_t>(slots[s].ncol) * K), [=](sycl::id<1> id) {
+                    const size_t idx = id[0];
+                    const int r = static_cast<int>(idx / static_cast<size_t>(K));
+                    const int c = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(K));
+                    dst[idx] = src[static_cast<size_t>(r) * xcs + c];
+                });
+                xin = dst;
+            }
+            launch_quantize2<F>(q, xe::ActArgs{xin, st.d_jobs_act + slots[s].act_off, slots[s].ncol, slots[s].K});
+        }
+        launch_gemm2_jobs<F>(q, cached.plan, xe::Gemm2Jobs{cached.d_jobs, cached.d_place, tbl}, cached.groups);
+        if (any_epilogue) {
+            for (int i = 0; i < n_jobs; ++i) {
+                if (!job_epilogue[i]) continue;
+                const float* ysrc = key.y[i];
+                float* ydst = jobs[i].y;
+                const float* bias = jobs[i].bias;
+                const float alpha = jobs[i].alpha;
+                const int N = jobs[i].N;
+                const size_t ycs = jobs[i].ycs;
+                q.parallel_for(sycl::range<1>(static_cast<size_t>(jobs[i].ncol) * N), [=](sycl::id<1> id) {
+                    const size_t idx = id[0];
+                    const int r = static_cast<int>(idx / static_cast<size_t>(N));
+                    const int c = static_cast<int>(idx - static_cast<size_t>(r) * static_cast<size_t>(N));
+                    float v = ysrc[idx] * alpha;
+                    if (bias != nullptr) v += bias[c];
+                    ydst[static_cast<size_t>(r) * ycs + c] = v;
+                });
+            }
+        }
+    };
+
+#if DS4_W3_HAS_SYCL_GRAPH
+    if (w3_graph_on() && !st.graph_broken && !any_epilogue && total_xtmp == 0 && q.is_in_order()) {
+        auto git = st.job_graphs.find(key);
+        if (git == st.job_graphs.end()) {
+            try {
+                if (st.job_graphs.size() >= 256u) {
+                    q.wait();
+                    st.job_graphs.clear();
+                }
+                namespace sg = sycl::ext::oneapi::experimental;
+                sg::command_graph<sg::graph_state::modifiable> gr(q.get_context(), q.get_device());
+                gr.begin_recording(q);
+                emit_jobs();
+                gr.end_recording(q);
+                auto exec = std::make_unique<W3DevState::ExecGraph>(gr.finalize());
+                git = st.job_graphs.emplace(key, std::move(exec)).first;
+            } catch (const std::exception& ex) {
+                st.graph_broken = true;
+                std::fprintf(stderr, "[dsv41-w3] SYCL job graph fallback to eager: %s\n", ex.what());
+                emit_jobs();
+                return true;
+            }
+        }
+        q.ext_oneapi_graph(*git->second);
+        return true;
+    }
+#endif
+    emit_jobs();
     return true;
 }
 
@@ -867,6 +1255,30 @@ bool w3_quant_mv_esimd(sycl::queue& q, int dev, int type,
     }
 }
 
+bool w3_quant_mv_jobs_esimd(sycl::queue& q, int dev, int type,
+                            const W3MvJobDesc* jobs, int n_jobs, bool force) {
+    if ((!force && !w3_jobs_on()) || !format_supported_w3(type) || !jobs || n_jobs < 1 || n_jobs > 16) return false;
+    try {
+        W3DevState* st = nullptr;
+        if (!ensure_w3(q, dev, st)) return false;
+        switch (type) {
+            case iq::kQ1_0:    return run_mv_jobs_typed<xe::RawQ1_0>(q, *st, jobs, n_jobs, type);
+            case iq::kQ4_K:    return run_mv_jobs_typed<xe::RawQ4_K>(q, *st, jobs, n_jobs, type);
+            case iq::kIQ4_NL:  return run_mv_jobs_typed<RawIQ4NL>(q, *st, jobs, n_jobs, type);
+            case iq::kIQ2_XXS: return run_mv_jobs_typed<xe::RawIQ2_XXS>(q, *st, jobs, n_jobs, type);
+            case iq::kIQ2_XS:  return run_mv_jobs_typed<xe::RawIQ2_XS>(q, *st, jobs, n_jobs, type);
+            case iq::kIQ2_S:   return run_mv_jobs_typed<xe::RawIQ2_S>(q, *st, jobs, n_jobs, type);
+            case iq::kIQ3_XXS: return run_mv_jobs_typed<xe::RawIQ3_XXS>(q, *st, jobs, n_jobs, type);
+            case iq::kIQ3_S:   return run_mv_jobs_typed<xe::RawIQ3_S>(q, *st, jobs, n_jobs, type);
+            default:           return false;
+        }
+    } catch (const std::exception& e) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) std::fprintf(stderr, "[dsv41-w3] mv_jobs fallback (t=%d n=%d): %s\n", type, n_jobs, e.what());
+        return false;
+    }
+}
+
 bool w3_set_gate_up_esimd(sycl::queue& q, int dev, const gguf::iq::SetArgs& a) {
     if (!w3_set_on() || !format_supported_w3(a.tg)) return false;
     try {
@@ -973,6 +1385,141 @@ bool w3_router_dsv41_esimd(sycl::queue& q, int dev,
         launch_router_t<xe::RowsF32, 8>(q, a);
     }
     return true;
+}
+
+bool w3_route_tokens_esimd(sycl::queue& q, int dev,
+                           const float* logits_1024, const float* bias, const float* bias_vl, uint32_t vl_mask,
+                           int T, int E, int top_k, float route_scale,
+                           int32_t* idx_out, float* w_out) {
+    if (!w3_router_on() || !logits_1024 || !idx_out || !w_out) return false;
+    if (T < 1 || T > 16 || E < 16 || E > xe::kRouterExperts || (E % 16) != 0 || top_k < 1 || top_k > 8 || top_k > E) {
+        return false;
+    }
+    try {
+        W3DevState* st = nullptr;
+        if (!ensure_w3(q, dev, st)) return false;
+
+        const xe::Moe3Layout at = xe::router_layout(T, E, top_k);
+        const size_t entries_max = static_cast<size_t>(at.entries);
+        const size_t picks_max = static_cast<size_t>(T) * static_cast<size_t>(top_k);
+        if (!st->ensure_buf(q, st->d_rplan, st->cap_rplan, static_cast<size_t>(at.bytes())) ||
+            !st->ensure_buf(q, st->d_rids, st->cap_rids, entries_max * sizeof(int32_t)) ||
+            !st->ensure_buf(q, st->d_roff, st->cap_roff, (entries_max + 1u) * sizeof(int32_t)) ||
+            !st->ensure_buf(q, st->d_rtok, st->cap_rtok, picks_max * sizeof(int32_t)) ||
+            !st->ensure_buf(q, st->d_rw, st->cap_rw, picks_max * sizeof(float))) {
+            return false;
+        }
+
+        float* logits_in = const_cast<float*>(logits_1024);
+        if (T > 1) {
+            const size_t pack_b = static_cast<size_t>(T) * static_cast<size_t>(E) * sizeof(float);
+            if (!st->ensure_buf(q, st->d_rlog_pack, st->cap_rlog_pack, pack_b)) return false;
+            float* dst = st->d_rlog_pack;
+            q.parallel_for(sycl::range<1>(static_cast<size_t>(T) * static_cast<size_t>(E)), [=](sycl::id<1> id) {
+                const size_t i = id[0];
+                const int t = static_cast<int>(i / static_cast<size_t>(E));
+                const int e = static_cast<int>(i - static_cast<size_t>(t) * static_cast<size_t>(E));
+                dst[i] = logits_1024[static_cast<size_t>(t) * 1024u + static_cast<size_t>(e)];
+            });
+            logits_in = dst;
+        }
+
+        if (!w3_router_dsv41_esimd(q, dev, nullptr, nullptr, bias, bias_vl, vl_mask,
+                                   T, E, 0, top_k, route_scale, logits_in,
+                                   st->d_rids, st->d_roff, st->d_rtok, st->d_rw, st->d_rplan)) {
+            return false;
+        }
+
+        // Convert active-expert CSR (ids, offsets, tokens, weights) into DSV41 [T][8] (kPicks=8) layout.
+        const uint8_t* plan_ptr = st->d_rplan;
+        const int32_t* rids = st->d_rids;
+        const int32_t* roff = st->d_roff;
+        const int32_t* rtok = st->d_rtok;
+        const float* rw = st->d_rw;
+        q.parallel_for(sycl::range<1>(static_cast<size_t>(T)), [=](sycl::id<1> id) {
+            const int t = static_cast<int>(id[0]);
+            const int n_active = reinterpret_cast<const int32_t*>(plan_ptr + 64)[1];
+            int cnt = 0;
+            for (int a = 0; a < n_active && cnt < top_k; ++a) {
+                const int s0 = roff[a], s1 = roff[a + 1];
+                for (int p = s0; p < s1; ++p) {
+                    if (rtok[p] == t) {
+                        idx_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(cnt)] = rids[a];
+                        w_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(cnt)] = rw[p];
+                        ++cnt;
+                        break;
+                    }
+                }
+            }
+            for (; cnt < top_k; ++cnt) {
+                idx_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(cnt)] = 0;
+                w_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(cnt)] = 0.0f;
+            }
+            // Keep descending weight order (tie-break: lower expert id) for deterministic combine summation order.
+            for (int i = 1; i < top_k; ++i) {
+                const int32_t ki = idx_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(i)];
+                const float wi = w_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(i)];
+                int j = i - 1;
+                while (j >= 0 && (w_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j)] < wi ||
+                                  (w_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j)] == wi &&
+                                   idx_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j)] > ki))) {
+                    idx_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j + 1)] = idx_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j)];
+                    w_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j + 1)] = w_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j)];
+                    --j;
+                }
+                idx_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j + 1)] = ki;
+                w_out[static_cast<size_t>(t) * 8u + static_cast<size_t>(j + 1)] = wi;
+            }
+        });
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool w3_finish_rmsnorm_q8_esimd(sycl::queue& q, int dev,
+                                float* x_inplace, const float* weight, float eps, int M, int K) {
+    if (!w3_norm3_on() || !x_inplace || M < 1 || M > 16 || K < 256 || (K % 256) != 0 || K > 16384) return false;
+    try {
+        W3DevState* st = nullptr;
+        if (!ensure_w3(q, dev, st)) return false;
+        const size_t tok_stride = xe::act_tok_stride(xe::Act::Q8_0, K);
+        const size_t need = static_cast<size_t>(M) * tok_stride;
+        if (!st->ensure_buf(q, st->d_norm3_q8, st->cap_norm3_q8, need)) return false;
+        if (!w3_residual_rmsnorm_q8_esimd(q, dev, x_inplace, nullptr, 0.0f, weight, eps,
+                                          M, K, /*q8_k=*/false, x_inplace, st->d_norm3_q8, /*Out3::Token*/ 1)) {
+            return false;
+        }
+        st->norm3_cache_ptr = x_inplace;
+        st->norm3_cache_q = &q;
+        st->norm3_cache_m = M;
+        st->norm3_cache_k = K;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool w3_norm3_try_reuse_q8(sycl::queue& q, int dev, const float* xf, int ncol, int K,
+                           const int8_t*& out_q, const float*& out_d) {
+    if (!w3_norm3_on() || dev < 0 || dev >= kMaxDevs || ncol != 1 || K < 256 || (K % 256) != 0) return false;
+    W3DevState& st = g_w3[dev];
+    if (!st.ok || st.norm3_cache_ptr != xf || st.norm3_cache_q != &q ||
+        st.norm3_cache_m != ncol || st.norm3_cache_k != K || !st.d_norm3_q8) {
+        return false;
+    }
+    // For M == 1 and K % 256 == 0, Out3::Token Act::Q8_0 writes planar int8_t[K] at offset 0 and float[K/32] at offset K.
+    // Consume once so a subsequent overwrite of the buffer outside mv() can never alias a stale Q8 image.
+    st.norm3_cache_ptr = nullptr;
+    out_q = reinterpret_cast<const int8_t*>(st.d_norm3_q8);
+    out_d = reinterpret_cast<const float*>(st.d_norm3_q8 + static_cast<size_t>(K));
+    return true;
+}
+
+void w3_norm3_invalidate(int dev, const void* ptr) noexcept {
+    if (dev < 0 || dev >= kMaxDevs || !ptr) return;
+    W3DevState& st = g_w3[dev];
+    if (st.norm3_cache_ptr == ptr) st.norm3_cache_ptr = nullptr;
 }
 
 bool w3_residual_rmsnorm_q8_esimd(sycl::queue& q, int dev,

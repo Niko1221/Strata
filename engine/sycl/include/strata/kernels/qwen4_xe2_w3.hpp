@@ -7,6 +7,7 @@
 //   STRATA_B70_W3_MOE=1           Single-launch raw-GGUF masked grouped MoE + fused router (xe2_moe3 + xe2_router)
 //   STRATA_B70_W3_GDN=1           1-launch fused Qwen4 GDN step + compact-WY BF16-split XMX prefill (xe2_gdn)
 //   STRATA_B70_W3_IQ_DPAS=1       Fast shared-unpack IQ2/IQ3 raw-GGUF prefill DPAS (xe2_iqx)
+//   STRATA_B70_W3_JOBS=1          Batched narrow-N raw-GGUF split-K GEMV (`xe2::gemm2_jobs`)
 //   STRATA_B70_W3_RMSNORM_Q81=1   1-pass fused residual + RMSNorm + Q8_1 (xe2_norm3)
 //   STRATA_B70_W3_QKV_ROPE_KV=1   1-launch fused Q/K/V RoPE + KV pack (xe2_kvpack)
 //   STRATA_B70_W3_L0_REPLAY=1     Level-Zero recorded command-list replay + 64B Mailbox (xe2_replay)
@@ -24,6 +25,7 @@ bool qwen4_xe2_w3_supported(void* stream) noexcept;
 bool qwen4_xe2_w3_moe_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_gdn_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_iq_dpas_enabled(void* stream) noexcept;
+bool qwen4_xe2_w3_gemm_jobs_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_rmsnorm_q81_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_kvpack_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_l0_replay_enabled(void* stream) noexcept;
@@ -81,6 +83,26 @@ bool qwen4_xe2_w3_try_iq_gemm_f16(int quant_type, const uint8_t* w_raw, const ui
 bool qwen4_xe2_w3_try_rmsnorm_q8_1(float* x_inout, const float* add0, const float* weight,
                                    float* v_out, void* q8_1_out, int M, int K, float eps,
                                    void* stream) noexcept;
+
+struct Qwen4W3GemmJob {
+    const uint8_t* w_raw = nullptr;
+    float* y_f32 = nullptr;
+    int N = 0;
+};
+
+/// Batched narrow-N raw-GGUF GEMV (`y_i[M][N_i] = W_i * x[M][K]`) via `xe2::gemm2_jobs` (1 launch for all jobs).
+/// Graph-capture-safe: caches descriptor arrays on a dedicated setup queue so recording queues never block.
+bool qwen4_xe2_w3_try_gemm_jobs(int quant_type, const Qwen4W3GemmJob* jobs, int n_jobs,
+                                const float* x_f32, int M, int K, void* stream) noexcept;
+
+/// Pre-upload double-precision NeoX RoPE fine/coarse tables for `xe2::kvpack` outside graph capture.
+bool qwen4_xe2_w3_prewarm_kvpack(int n_rot, double rope_base, int max_ctx, void* stream) noexcept;
+
+/// 1-launch fused Q split + per-head RMSNorm + NeoX-RoPE (`q_in[M][H][q_head] -> q_out[M][H][Dk]`) via `xe2::kvpack`.
+/// Graph-capture-safe (uses prewarmed RoPE tables and device per-token `pos_dev[M]`).
+bool qwen4_xe2_w3_try_kvpack_q(const float* q_in, int q_tok, int q_head, const float* qw,
+                               float* q_out, int M, int H, int Dk, int n_rot, float eps,
+                               const int32_t* pos_dev, void* stream) noexcept;
 
 /// Check whether Level-Zero recorded command-list replay (`xe2::Replay`) is usable on this queue.
 /// NOTE: Disabled on Windows WDDM (uses SYCL `command_graph` instead; raw L0 ImmediateAppendExp hangs WDDM).

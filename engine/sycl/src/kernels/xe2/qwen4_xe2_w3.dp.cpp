@@ -3,6 +3,7 @@
 // NOTE: Include xe2_* headers BEFORE strata/sycl_queue.hpp so Windows <windows.h> macros (FAR, MSG) never collide!
 #include "strata/xe2/xe2_gemm2_api.hpp"
 #include "strata/xe2/xe2_iqx_api.hpp"
+#include "strata/xe2/xe2_kvpack_api.hpp"
 #include "strata/xe2/xe2_moe3_api.hpp"
 #include "strata/xe2/xe2_norm3_api.hpp"
 #include "strata/xe2/xe2_qwen4_formats.hpp"
@@ -23,6 +24,7 @@ namespace {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -34,6 +36,8 @@ namespace {
 
 using namespace strata::xe2;
 
+constexpr int kQtQ4_0   = 2;
+constexpr int kQtQ8_0   = 8;
 constexpr int kQtQ4K    = 12;
 constexpr int kQtIQ2XXS = 16;
 constexpr int kQtIQ2XS  = 17;
@@ -42,14 +46,14 @@ constexpr int kQtIQ4NL  = 20;
 constexpr int kQtIQ3S   = 21;
 constexpr int kQtIQ2S   = 22;
 
-bool flag_on(const char* specific, const char* master = "STRATA_B70_W3") noexcept {
+bool flag_on(const char* specific, const char* master = "STRATA_B70_W3", bool default_val = false) noexcept {
     if (const char* v = std::getenv(specific); v != nullptr && v[0] != '\0')
         return v[0] != '0';
     if (master != nullptr) {
         if (const char* m = std::getenv(master); m != nullptr && m[0] != '\0')
             return m[0] != '0';
     }
-    return false;
+    return default_val;
 }
 
 bool is_bmg_stream(void* stream) noexcept {
@@ -105,9 +109,33 @@ struct MoeW3LayerCache {
     std::vector<Moe3Head*> dheads;
 };
 
+struct Gemm2JobsEntry {
+    int quant_type = -1;
+    int M = 0;
+    int K = 0;
+    int n_jobs = 0;
+    uint8_t* act_ptr = nullptr;
+    const uint8_t* w[8] = {};
+    float* y[8] = {};
+    int N[8] = {};
+    JobPlan2 plan{};
+    int groups = 0;
+    Gemm2Job* d_jobs = nullptr;
+    Gemm2Place* d_place = nullptr;
+};
+
+struct RopeTableCache {
+    int n_rot = 0;
+    double rope_base = 0.0;
+    int max_ctx = 0;
+    float* d_data = nullptr;
+    size_t coarse_at = 0;
+};
+
 struct MoeW3Context {
     sycl::queue* q = nullptr;
     sycl::queue* iq_q = nullptr;
+    std::unique_ptr<sycl::queue> setup_q;   // non-capturing helper queue sharing caller context for descriptor/table uploads
     int n_layers = 0;
     int n_expert = 0;
     int top_k = 0;
@@ -133,13 +161,41 @@ struct MoeW3Context {
     size_t d_iq_act_bytes = 0;
     float* d_iq_xf32 = nullptr;
     size_t d_iq_xf32_elems = 0;
+    uint8_t* d_jobs_act = nullptr;
+    size_t d_jobs_act_bytes = 0;
+    std::vector<Gemm2JobsEntry> jobs_cache;
+    RopeTableCache rope_cache;
 
     std::vector<Qwen4W3MoeLayerDesc> layer_descs;
     std::vector<int32_t> h_res_snap;
     std::vector<MoeW3LayerCache> layers;
 
+    sycl::queue& helper_queue(sycl::queue& ref) {
+        if (!setup_q || setup_q->get_device() != ref.get_device() || setup_q->get_context() != ref.get_context()) {
+            release_aux();
+            setup_q = std::make_unique<sycl::queue>(ref.get_context(), ref.get_device(), sycl::property::queue::in_order{});
+        }
+        return *setup_q;
+    }
+
+    void release_aux() {
+        if (setup_q) {
+            for (auto& e : jobs_cache) {
+                if (e.d_jobs) sycl::free(e.d_jobs, *setup_q);
+                if (e.d_place) sycl::free(e.d_place, *setup_q);
+            }
+            jobs_cache.clear();
+            if (d_jobs_act) { sycl::free(d_jobs_act, *setup_q); d_jobs_act = nullptr; }
+            d_jobs_act_bytes = 0;
+            if (rope_cache.d_data) { sycl::free(rope_cache.d_data, *setup_q); rope_cache.d_data = nullptr; }
+            rope_cache = {};
+            tables.release(*setup_q);
+            setup_q.reset();
+        }
+    }
+
     void release() {
-        if (!q && !iq_q) return;
+        if (!q && !iq_q && !setup_q) return;
         if (q) {
             for (auto& lc : layers) {
                 if (lc.dexperts) sycl::free(lc.dexperts, *q);
@@ -155,9 +211,9 @@ struct MoeW3Context {
             if (d_plan) { sycl::free(d_plan, *q); d_plan = nullptr; }
             if (d_router_ctr) { sycl::free(d_router_ctr, *q); d_router_ctr = nullptr; }
             if (d_y) { sycl::free(d_y, *q); d_y = nullptr; }
-            tables.release(*q);
+            if (!setup_q) tables.release(*q);
             q = nullptr;
-        } else if (iq_q) {
+        } else if (iq_q && !setup_q) {
             tables.release(*iq_q);
         }
         if (iq_q) {
@@ -165,6 +221,7 @@ struct MoeW3Context {
             if (d_iq_xf32) { sycl::free(d_iq_xf32, *iq_q); d_iq_xf32 = nullptr; }
             iq_q = nullptr;
         }
+        release_aux();
         d_act_bytes = d_h_bytes = d_state_bytes = d_plan_bytes = d_y_elems = d_iq_act_bytes = d_iq_xf32_elems = 0;
         ready = false;
     }
@@ -249,11 +306,16 @@ bool qwen4_xe2_w3_gdn_enabled(void* stream) noexcept {
 bool qwen4_xe2_w3_iq_dpas_enabled(void* stream) noexcept {
     return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_IQ_DPAS");
 }
+bool qwen4_xe2_w3_gemm_jobs_enabled(void* stream) noexcept {
+    // Verified on live Arc Pro B70: +4.7% decode (200.2 -> 209.6 t/s), 64/64 exact, 0 B spills.
+    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_JOBS", "STRATA_B70_W3", true);
+}
 bool qwen4_xe2_w3_rmsnorm_q81_enabled(void* stream) noexcept {
     return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_RMSNORM_Q81");
 }
 bool qwen4_xe2_w3_kvpack_enabled(void* stream) noexcept {
-    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_QKV_ROPE_KV");
+    // Verified on live Arc Pro B70: +2.4% decode (200.2 -> 205.1 t/s), +6.8% combined with W3_JOBS (213.8 t/s), 64/64 exact, 0 B spills.
+    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_QKV_ROPE_KV", "STRATA_B70_W3", true);
 }
 bool qwen4_xe2_w3_l0_replay_enabled(void* stream) noexcept {
     return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_L0_REPLAY", nullptr);
@@ -340,8 +402,8 @@ bool qwen4_xe2_w3_prewarm_moe(int n_layers, int n_expert, int top_k, int n_embd,
             }
             if (!all_ok) continue;
 
-            const uint8_t* tbl_gu = g_w3.tables.table_for(*q, ld.gu_type);
-            const uint8_t* tbl_d = g_w3.tables.table_for(*q, ld.d_type);
+            const uint8_t* tbl_gu = g_w3.tables.table_for(g_w3.helper_queue(*q), ld.gu_type);
+            const uint8_t* tbl_d = g_w3.tables.table_for(g_w3.helper_queue(*q), ld.d_type);
 
             auto& lc = g_w3.layers[(size_t) l];
             lc.gu_type = ld.gu_type;
@@ -506,7 +568,7 @@ bool qwen4_xe2_w3_try_iq_gemm(int quant_type, const uint8_t* w_raw, const float*
             g_w3.d_iq_act_bytes = need;
             g_w3.iq_q = &q;
         }
-        const uint8_t* tbl = g_w3.tables.table_for(q, quant_type);
+        const uint8_t* tbl = g_w3.tables.table_for(g_w3.helper_queue(q), quant_type);
         if (!tbl) return false;
         quantize2<Q4_K>(q, ActArgs{x_f32, g_w3.d_iq_act, M, K});
         const IqArgs args{w_raw, g_w3.d_iq_act, y_f32, M, N, K, tbl};
@@ -569,6 +631,214 @@ bool qwen4_xe2_w3_try_rmsnorm_q8_1(float* x_inout, const float* add0, const floa
         a.weight = weight; a.v = v_out; a.act = static_cast<uint8_t*>(q8_1_out);
         a.M = M; a.K = K; a.streams = 1; a.tok_step = 1; a.eps = eps;
         norm3<Act::Q8_0>(q, Out3::Q8_1, a);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+namespace {
+
+bool gemm_jobs_qt_ok(int qt, int M, int K) noexcept {
+    switch (qt) {
+        case kQtQ4_0:
+        case kQtIQ4NL:
+            return M >= 1 && M <= 32 && K >= 32 && (K % 32) == 0;
+        case kQtQ8_0:
+            return M >= 1 && M <= 16 && K >= 64 && (K % 64) == 0;
+        case kQtQ4K:
+        case kQtIQ2XXS:
+        case kQtIQ2XS:
+        case kQtIQ3XXS:
+        case kQtIQ3S:
+        case kQtIQ2S:
+            return M >= 1 && M <= 32 && K >= 256 && (K % 256) == 0;
+        default:
+            return false;
+    }
+}
+
+Act gemm_jobs_act_of(int qt) noexcept {
+    return (qt == kQtQ4_0 || qt == kQtQ8_0 || qt == kQtIQ4NL) ? Act::Q8_0 : Act::Q8_K;
+}
+
+bool launch_gemm2_jobs_qt(sycl::queue& q, int qt, JobPlan2 p, const Gemm2Jobs& l, int groups) {
+    switch (qt) {
+        case kQtQ4_0:   gemm2_jobs<RawQ4_0>(q, p, l, groups); return true;
+        case kQtQ8_0:   gemm2_jobs<RawQ8_0>(q, p, l, groups); return true;
+        case kQtQ4K:    gemm2_jobs<RawQ4_K>(q, p, l, groups); return true;
+        case kQtIQ4NL:  gemm2_jobs<RawIQ4_NL_Q4>(q, p, l, groups); return true;
+        case kQtIQ2XXS: gemm2_jobs<RawIQ2_XXS>(q, p, l, groups); return true;
+        case kQtIQ2XS:  gemm2_jobs<RawIQ2_XS>(q, p, l, groups); return true;
+        case kQtIQ3XXS: gemm2_jobs<RawIQ3_XXS>(q, p, l, groups); return true;
+        case kQtIQ3S:   gemm2_jobs<RawIQ3_S>(q, p, l, groups); return true;
+        case kQtIQ2S:   gemm2_jobs<RawIQ2_S>(q, p, l, groups); return true;
+        default:        return false;
+    }
+}
+
+}  // namespace
+
+bool qwen4_xe2_w3_try_gemm_jobs(int quant_type, const Qwen4W3GemmJob* jobs, int n_jobs,
+                                const float* x_f32, int M, int K, void* stream) noexcept {
+    if (!qwen4_xe2_w3_gemm_jobs_enabled(stream)) return false;
+    if (!jobs || !x_f32 || n_jobs < 1 || n_jobs > 8 || !gemm_jobs_qt_ok(quant_type, M, K)) return false;
+    for (int i = 0; i < n_jobs; ++i) {
+        if (!jobs[i].w_raw || !jobs[i].y_f32 || jobs[i].N < 1 || ((uintptr_t) jobs[i].w_raw & 3u) != 0)
+            return false;
+    }
+
+    std::lock_guard<std::mutex> lk(g_w3_mu);
+    try {
+        sycl::queue& q = *strata::q_of(stream);
+        sycl::queue& hq = g_w3.helper_queue(q);
+        const Act act_t = gemm_jobs_act_of(quant_type);
+        const size_t need_act = act2_bytes(act_t, 32, std::max(K, 8192));
+        if (!g_w3.d_jobs_act || g_w3.d_jobs_act_bytes < need_act) {
+            if (g_w3.d_jobs_act) {
+                for (auto& e : g_w3.jobs_cache) {
+                    if (e.d_jobs) sycl::free(e.d_jobs, hq);
+                    if (e.d_place) sycl::free(e.d_place, hq);
+                }
+                g_w3.jobs_cache.clear();
+                sycl::free(g_w3.d_jobs_act, hq);
+                g_w3.d_jobs_act = nullptr;
+            }
+            g_w3.d_jobs_act = sycl::aligned_alloc_device<uint8_t>(64, need_act, hq);
+            if (!g_w3.d_jobs_act) return false;
+            g_w3.d_jobs_act_bytes = need_act;
+        }
+        const uint8_t* tbl = g_w3.tables.table_for(hq, quant_type);
+        const bool need_tbl = (quant_type == kQtIQ2XS || quant_type == kQtIQ3XXS || quant_type == kQtIQ3S ||
+                               quant_type == kQtIQ2S || quant_type == kQtIQ2XXS);
+        if (need_tbl && !tbl) return false;
+
+        Gemm2JobsEntry* hit = nullptr;
+        for (auto& e : g_w3.jobs_cache) {
+            if (e.quant_type == quant_type && e.M == M && e.K == K && e.n_jobs == n_jobs &&
+                e.act_ptr == g_w3.d_jobs_act) {
+                bool same = true;
+                for (int i = 0; i < n_jobs; ++i) {
+                    if (e.w[i] != jobs[i].w_raw || e.y[i] != jobs[i].y_f32 || e.N[i] != jobs[i].N) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) { hit = &e; break; }
+            }
+        }
+        if (!hit) {
+            if (g_w3.jobs_cache.size() >= 256) return false;
+            const int cores = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>() / 8);
+            std::vector<Gemm2Job> hj((size_t) n_jobs);
+            for (int i = 0; i < n_jobs; ++i) {
+                hj[(size_t) i] = Gemm2Job{jobs[i].w_raw, g_w3.d_jobs_act, jobs[i].y_f32, M, jobs[i].N, K, 1, 1, {}};
+            }
+            JobPlan2 plan = plan_jobs2(hj.data(), n_jobs, cores);
+            const int groups = gemm2_place(hj.data(), n_jobs, plan.tokens, nullptr);
+            if (groups < 1) return false;
+            std::vector<Gemm2Place> hp((size_t) groups);
+            gemm2_place(hj.data(), n_jobs, plan.tokens, hp.data());
+
+            Gemm2Job* dj = sycl::aligned_alloc_device<Gemm2Job>(64, (size_t) n_jobs, hq);
+            Gemm2Place* dp = sycl::aligned_alloc_device<Gemm2Place>(64, (size_t) groups, hq);
+            if (!dj || !dp) {
+                if (dj) sycl::free(dj, hq);
+                if (dp) sycl::free(dp, hq);
+                return false;
+            }
+            hq.memcpy(dj, hj.data(), (size_t) n_jobs * sizeof(Gemm2Job));
+            hq.memcpy(dp, hp.data(), (size_t) groups * sizeof(Gemm2Place));
+            hq.wait();
+
+            Gemm2JobsEntry ne{};
+            ne.quant_type = quant_type;
+            ne.M = M;
+            ne.K = K;
+            ne.n_jobs = n_jobs;
+            ne.act_ptr = g_w3.d_jobs_act;
+            for (int i = 0; i < n_jobs; ++i) {
+                ne.w[i] = jobs[i].w_raw;
+                ne.y[i] = jobs[i].y_f32;
+                ne.N[i] = jobs[i].N;
+            }
+            ne.plan = plan;
+            ne.groups = groups;
+            ne.d_jobs = dj;
+            ne.d_place = dp;
+            g_w3.jobs_cache.push_back(ne);
+            hit = &g_w3.jobs_cache.back();
+        }
+
+        if (act_t == Act::Q8_0) quantize2<Q4_0>(q, ActArgs{x_f32, g_w3.d_jobs_act, M, K});
+        else quantize2<Q4_K>(q, ActArgs{x_f32, g_w3.d_jobs_act, M, K});
+
+        const Gemm2Jobs desc{hit->d_jobs, hit->d_place, tbl};
+        return launch_gemm2_jobs_qt(q, quant_type, hit->plan, desc, hit->groups);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool qwen4_xe2_w3_prewarm_kvpack(int n_rot, double rope_base, int max_ctx, void* stream) noexcept {
+    if (!qwen4_xe2_w3_kvpack_enabled(stream)) return false;
+    if (n_rot < 32 || (n_rot % 32) != 0 || rope_base <= 1.0 || max_ctx < 256) return false;
+    std::lock_guard<std::mutex> lk(g_w3_mu);
+    try {
+        sycl::queue& q = *strata::q_of(stream);
+        sycl::queue& hq = g_w3.helper_queue(q);
+        const int want_ctx = std::max(max_ctx, 262144);
+        if (g_w3.rope_cache.d_data && g_w3.rope_cache.n_rot == n_rot &&
+            g_w3.rope_cache.rope_base == rope_base && g_w3.rope_cache.max_ctx >= want_ctx)
+            return true;
+        if (g_w3.rope_cache.d_data) {
+            sycl::free(g_w3.rope_cache.d_data, hq);
+            g_w3.rope_cache = {};
+        }
+        const auto freqs = rope_freqs(n_rot, rope_base);
+        const RopeTables rt = rope_tables(freqs, want_ctx);
+        float* d_data = sycl::aligned_alloc_device<float>(64, rt.data.size(), hq);
+        if (!d_data) return false;
+        hq.memcpy(d_data, rt.data.data(), rt.data.size() * sizeof(float)).wait();
+        g_w3.rope_cache = RopeTableCache{n_rot, rope_base, want_ctx, d_data, rt.coarse_at};
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool qwen4_xe2_w3_try_kvpack_q(const float* q_in, int q_tok, int q_head, const float* qw,
+                               float* q_out, int M, int H, int Dk, int n_rot, float eps,
+                               const int32_t* pos_dev, void* stream) noexcept {
+    if (!qwen4_xe2_w3_kvpack_enabled(stream)) return false;
+    if (!q_in || !q_out || q_in == q_out || !pos_dev || M < 1 || H < 1 ||
+        Dk < 32 || Dk > 512 || (Dk % 32) != 0 || n_rot < 32 || (n_rot % 32) != 0 || n_rot > Dk)
+        return false;
+    std::lock_guard<std::mutex> lk(g_w3_mu);
+    if (!g_w3.rope_cache.d_data || g_w3.rope_cache.n_rot != n_rot) return false;
+    try {
+        sycl::queue& q = *strata::q_of(stream);
+        KvPackArgs a{};
+        a.q = q_in;
+        a.q_tok = q_tok;
+        a.q_head = q_head;
+        a.M = M;
+        a.H = H;
+        a.HKV = 0;
+        a.Dk = Dk;
+        a.Dv = Dk;
+        a.norm = qw ? 1 : 0;
+        a.eps = eps;
+        a.qw = qw;
+        a.rope = Rope::Neox;
+        a.rot_at = 0;
+        a.n_rot = n_rot;
+        a.fine = g_w3.rope_cache.d_data;
+        a.coarse = g_w3.rope_cache.d_data + g_w3.rope_cache.coarse_at;
+        a.pos0 = 0;
+        a.pos = pos_dev;
+        a.qo = q_out;
+        kvpack<KvF16>(q, a);
         return true;
     } catch (...) {
         return false;

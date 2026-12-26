@@ -164,7 +164,10 @@ inline bool g_lfuse_gate() { static const bool on = [] { const char* v = std::ge
 inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_qdedup(sycl::queue* queue) {
     static const char* v = std::getenv("STRATA_VERIFY_QDEDUP");
-    return v ? std::atoi(v) != 0 : strata::qwen4_bmg::moe() && strata::qwen4_bmg::verify(queue->get_device());
+    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    // #11647: Alchemist (Arc A770, ACM != BMG) defaults STRATA_VERIFY_QDEDUP=1.
+    if (queue != nullptr && strata::intel_gpu_gen(queue->get_device()) == strata::IntelGpuGen::Alchemist) return true;
+    return strata::qwen4_bmg::moe() && strata::qwen4_bmg::verify(queue->get_device());
 }
 #ifdef STRATA_Q4S_BMG_AOT
 inline bool default_gr() {
@@ -715,7 +718,7 @@ Verifier::~Verifier() {
         if (ev_join_) dpct::destroy_event(ev_join_);
         if (tap_dev_) sycl::free(tap_dev_, dpct::get_in_order_queue());
         if (arena_) sycl::free(arena_, dpct::get_in_order_queue());
-        void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+        void* hosts[] = {h_tok_, h_step_, h_pos_, h_tok_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                          h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_wrec_};
         for (void* h : hosts)
             if (h) strata::host_free_polled(h, dpct::get_in_order_queue());
@@ -1057,6 +1060,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
+              mapped(T * 4, (void**) &h_tok_pos_, (void**) &m_tok_pos_) &&
               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
               mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
@@ -1132,7 +1136,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
-        pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
+        pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); tok_pos_ = b.take<int32_t>(T); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
@@ -1418,6 +1422,12 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                                                       std::min(max_t, 16), gdn_descs.data(), cs_);
         }
     }
+    if (strata::kernels::qwen4_xe2_w3_kvpack_enabled(cs_) && g.n_qsa_layers() > 0 &&
+        strata::kernels::rope_scaling().type == strata::kernels::RopeScalingType::None) {
+        const auto& rs = strata::kernels::rope_scaling();
+        const int max_ctx = (int) std::max<double>(262144.0, rs.orig_ctx);
+        strata::kernels::qwen4_xe2_w3_prewarm_kvpack((int) g.n_rot, rs.freq_base, max_ctx, cs_);
+    }
     if (strata::kernels::qwen4_xe2_w3_l0_replay_enabled(cs_)) {
         std::string w3_why;
         const bool ok_fixed = strata::kernels::qwen4_xe2_w3_replay_supported(cs_, false, &w3_why);
@@ -1523,6 +1533,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     copy_i32_from_mapped(tok_, m_tok_, T, cs);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, cs);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
+    copy_i32_from_mapped(tok_pos_, m_tok_pos_, T, cs);
     if (batch_rec_ && b70_indirect_batch_) {
         copy_i32_from_mapped(d_brow_, m_brow_, T, cs);
         copy_i32_from_mapped(d_gslot_, m_gslot_, T, cs);
@@ -1776,6 +1787,16 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #if defined(STRATA_Q4S_BMG_AOT)
                 paired = pair_q8(wqkv, wg, qkv + size_t(tb) * C, z_ + size_t(tb) * ZV, int(C), int(ZV));
 #endif
+                if (!paired && !prof_on_ && wqkv->native_type == wg->native_type &&
+                    !(wqkv->native_type == 8 && (strata::kernels::b60_has_mtp_q8_cache(wqkv->native_data) ||
+                                                 strata::kernels::b60_has_mtp_q8_cache(wg->native_data))) &&
+                    qwen4_xe2_w3_gemm_jobs_enabled(cs)) {
+                    const Qwen4W3GemmJob gdn_jobs[2] = {
+                        {static_cast<const uint8_t*>(wqkv->native_data), qkv + (size_t) tb * C, (int) C},
+                        {static_cast<const uint8_t*>(wg->native_data), z_ + (size_t) tb * ZV, (int) ZV},
+                    };
+                    paired = qwen4_xe2_w3_try_gemm_jobs(wqkv->native_type, gdn_jobs, 2, xm, n, (int) N, cs);
+                }
                 // The dummy GDN output is idle during these two projections.
                 float* gdn_scratch = y_dummy_ + size_t(tb) * ZV;
                 const bool prepared_q5 = !paired && wqkv->native_type == 13 && wg->native_type == 13 &&
@@ -1944,6 +1965,16 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
 #if defined(STRATA_Q4S_BMG_AOT)
                 kv_paired = pair_q8(wk, wv, k_rows, v_rows, int(NKV * HD), int(NKV * HD));
 #endif
+                if (!kv_paired && !prof_on_ && wk->native_type == wv->native_type &&
+                    !(wk->native_type == 8 && (strata::kernels::b60_has_mtp_q8_cache(wk->native_data) ||
+                                               strata::kernels::b60_has_mtp_q8_cache(wv->native_data))) &&
+                    qwen4_xe2_w3_gemm_jobs_enabled(cs)) {
+                    const Qwen4W3GemmJob kv_jobs[2] = {
+                        {static_cast<const uint8_t*>(wk->native_data), k_rows, (int) (NKV * HD)},
+                        {static_cast<const uint8_t*>(wv->native_data), v_rows, (int) (NKV * HD)},
+                    };
+                    kv_paired = qwen4_xe2_w3_try_gemm_jobs(wk->native_type, kv_jobs, 2, xm, n, (int) N, cs);
+                }
                 if (!kv_paired && !(qwen4_bmg::qsa() && wk->native_type == 8 && wv->native_type == 8 &&
                       native_q8_0_packed_pair(wk->native_data, wv->native_data, xq_, k_rows, v_rows,
                                               (int)N, (int)(NKV * HD), n, cs))) {
@@ -2041,34 +2072,43 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 stamp(l, 9, grp);
                 native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
                             n, cs);
+                const bool w3_kvpack_q =
+                    !prof_on_ && qwen4_xe2_w3_kvpack_enabled(cs) &&
+                    rope_scaling().type == RopeScalingType::None &&
+                    qwen4_xe2_w3_try_kvpack_q(qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD), (int) (2 * HD),
+                                              (const float*) wqn->data, qcur_ + tb * NH * HD, n, (int) NH, (int) HD,
+                                              (int) s.n_rot, EPS, tok_pos_ + tb, cs);
                 if (qb) {
-                    if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
-                        native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
-                                                 qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS,
-                                                 rope_scaling(), pos_ + tb * NH, cs);
-                    } else {
-                    /*
-                    DPCT1124: cudaMemcpy2DAsync is migrated to asynchronous
-                    memcpy API. While the origin API might be synchronous, it
-                    depends on the type of operand memory, so you may need to
-                    call wait() on event return by memcpy API to ensure
-                    synchronization behavior.
-                    */
-                    if (DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
-                            qcur_ + tb * NH * HD, (size_t)HD * 4,
-                            qfull_ + tb * NH * 2 * HD, (size_t)HD * 2 * 4,
-                            (size_t)HD * 4, (size_t)(n * NH),
-                            dpct::device_to_device, *cs)) != 0) {
-                        err = "verify: the q/gate split failed";
-                        return false;
-                    }
-                    norm_rope(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH);
+                    if (!w3_kvpack_q) {
+                        if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
+                            native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
+                                                     qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS,
+                                                     rope_scaling(), pos_ + tb * NH, cs);
+                        } else {
+                        /*
+                        DPCT1124: cudaMemcpy2DAsync is migrated to asynchronous
+                        memcpy API. While the origin API might be synchronous, it
+                        depends on the type of operand memory, so you may need to
+                        call wait() on event return by memcpy API to ensure
+                        synchronization behavior.
+                        */
+                        if (DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
+                                qcur_ + tb * NH * HD, (size_t)HD * 4,
+                                qfull_ + tb * NH * 2 * HD, (size_t)HD * 2 * 4,
+                                (size_t)HD * 4, (size_t)(n * NH),
+                                dpct::device_to_device, *cs)) != 0) {
+                            err = "verify: the q/gate split failed";
+                            return false;
+                        }
+                        norm_rope(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH);
+                        }
                     }
                     if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
                                               N, IQ * ID, n, cs);
                     norm_rope(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ);
                 } else {
+                if (!w3_kvpack_q) {
                 for (int t = tb; t < te; ++t) {
                     float* qc = qcur_ + t * NH * HD;
                     if (fuse_nr) {
@@ -2091,7 +2131,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     }
                     norm_rope(qc, wqn, (int) NH, (int) HD, pos_ + t * NH);
                     }
-                    if (st.kv_rot) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
+                }
+                }
+                if (st.kv_rot) {
+                    for (int t = tb; t < te; ++t)
+                        fwht256_inplace_cuda(qcur_ + t * NH * HD, NH, cs);   // <Hq, Hk> = <q, k>
                 }
                 for (int t = tb; t < te; ++t) {
                     float* qx = qidx_ + t * IQ * ID;
@@ -2511,9 +2555,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
     };
 
     // ---------------------------------------------------------------- post(l, group): experts, combine
-    static const bool fuse_head_gr_env = [] {
+    const bool fuse_head_gr_env = [&] {
         const char* e = std::getenv("STRATA_FUSE_HEAD_GR");
-        return e && e[0] == '1';
+        if (e != nullptr && e[0] != '\0') return e[0] == '1';
+        // #11647: Alchemist (Arc A770, ACM != BMG) defaults STRATA_FUSE_HEAD_GR=1.
+        return strata::intel_gpu_gen(cs->get_device()) == strata::IntelGpuGen::Alchemist;
     }();
     const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
@@ -3384,6 +3430,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
         const int32_t pos_t = (int32_t) (pos0 + t);
+        h_tok_pos_[t] = pos_t;
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
@@ -4950,6 +4997,7 @@ bool Verifier::stage_batch(const int *rows, int S, int hbase,
     int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
+        h_tok_pos_[t] = (int32_t) pos[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos[t];
@@ -4958,6 +5006,7 @@ bool Verifier::stage_batch(const int *rows, int S, int hbase,
     if (use_b70_ind) {
         for (int t = S; t < B; ++t) {
             h_tok_[t] = 0;
+            h_tok_pos_[t] = 0;
             qsa_step_fill(h_step_ + t * kStepCount, 0, s);
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = 0;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = 0;

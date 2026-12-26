@@ -13,6 +13,7 @@
 #include "glimmer_host_dequant.hpp"
 #include "glimmer_model.hpp"
 #include "glimmer_sycl_kernels.hpp"
+#include "glimmer_sycl_w3.hpp"
 #include "glimmer_sycl_sampling.hpp"
 #include "glimmer_sycl_tables.hpp"
 #include "sycl_rt.hpp"
@@ -1429,6 +1430,93 @@ void test_solo_attention(sycl::queue& q) {
     }
 }
 
+void test_w3_gemm2_jobs(sycl::queue& q) {
+    if (!sycl_kernels::w3::has_feature(sycl_kernels::w3::kW3Gemm2Jobs)) {
+        report("w3_gemm2_jobs_skip", true, "non-BMG or disabled");
+        return;
+    }
+    constexpr int K = 6656;
+    constexpr int Ns[4] = {4096, 256, 256, 4096};
+    const int qtypes[4] = {12, 21, 16, 17};  // RawQ4_K, RawIQ3_S, RawIQ2_XXS, RawIQ2_XS
+    const char* qnames[4] = {"w3_gemm2_jobs_q4k", "w3_gemm2_jobs_iq3s", "w3_gemm2_jobs_iq2xxs", "w3_gemm2_jobs_iq2xs"};
+
+    std::mt19937 rng(20261226);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+    std::vector<float> hx(16 * K);
+    for (float& v : hx) v = dist(rng);
+
+    const size_t act_cap = sycl_kernels::w3::raw_act2_bytes(16, K);
+    auto* d_x = sycl::aligned_alloc_device<float>(64, hx.size(), q);
+    auto* d_act = sycl::aligned_alloc_device<uint8_t>(64, act_cap, q);
+    q.memcpy(d_x, hx.data(), hx.size() * sizeof(float)).wait();
+
+    float* d_y_jobs[4] = {};
+    float* d_y_ref[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        d_y_jobs[i] = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(16) * Ns[i], q);
+        d_y_ref[i] = sycl::aligned_alloc_device<float>(64, static_cast<size_t>(16) * Ns[i], q);
+    }
+
+    for (int qi = 0; qi < 4; ++qi) {
+        const int qt = qtypes[qi];
+        uint8_t* d_w[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            std::vector<uint8_t> hw;
+            fill_random_quant_weights(qt, Ns[i], K, hw, 700 + qi * 10 + i);
+            d_w[i] = sycl::aligned_alloc_device<uint8_t>(64, hw.size() + 64u, q);
+            q.memcpy(d_w[i], hw.data(), hw.size());
+        }
+        q.wait();
+
+        bool ok = true;
+        double worst_rel = 0.0;
+        std::vector<float> row0_m1[4];
+        for (int M : {1, 16}) {
+            ok &= sycl_kernels::w3::launch_raw_quantize_q8k(q, d_x, d_act, act_cap, M, K);
+            sycl_kernels::w3::RawJobSpec specs[4];
+            for (int i = 0; i < 4; ++i) specs[i] = {d_w[i], d_y_jobs[i], Ns[i]};
+            ok &= sycl_kernels::w3::launch_raw_gemm_jobs(q, qt, d_act, M, K, specs, 4);
+            for (int i = 0; i < 4; ++i) {
+                ok &= sycl_kernels::w3::launch_raw_gemm(q, qt, d_w[i], d_act, d_y_ref[i], M, Ns[i], K);
+            }
+            q.wait_and_throw();
+
+            for (int i = 0; i < 4; ++i) {
+                const size_t n = static_cast<size_t>(M) * Ns[i];
+                std::vector<float> got(n), ref(n);
+                q.memcpy(got.data(), d_y_jobs[i], n * sizeof(float));
+                q.memcpy(ref.data(), d_y_ref[i], n * sizeof(float));
+                q.wait();
+                double num = 0.0, den = 0.0;
+                for (size_t k = 0; k < n; ++k) {
+                    const double d = static_cast<double>(got[k]) - static_cast<double>(ref[k]);
+                    num += d * d;
+                    den += static_cast<double>(ref[k]) * static_cast<double>(ref[k]);
+                }
+                const double rel = std::sqrt(num / std::max(den, 1e-30));
+                worst_rel = std::max(worst_rel, rel);
+                ok &= (rel < 1e-5);
+                if (M == 1) {
+                    row0_m1[i].assign(got.begin(), got.begin() + Ns[i]);
+                } else {
+                    ok &= (std::memcmp(row0_m1[i].data(), got.data(), static_cast<size_t>(Ns[i]) * sizeof(float)) == 0);
+                }
+            }
+        }
+        for (int i = 0; i < 4; ++i) sycl::free(d_w[i], q);
+        char det[96];
+        std::snprintf(det, sizeof(det), "worst_rel_l2=%.2e, M1==M16[0] bit-exact", worst_rel);
+        report(qnames[qi], ok, det);
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        sycl::free(d_y_jobs[i], q);
+        sycl::free(d_y_ref[i], q);
+    }
+    sycl::free(d_act, q);
+    sycl::free(d_x, q);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1468,6 +1556,7 @@ int main(int argc, char** argv) {
     test_bmg_kv_prefill(q);
     test_bmg_conversions(q);
     test_solo_attention(q);
+    test_w3_gemm2_jobs(q);
 
     if (do_spills) {
         const size_t total_spill = sycl_rt::audit_all_bundle_spills(0, true);

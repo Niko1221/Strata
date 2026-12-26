@@ -1415,6 +1415,44 @@ struct GlimmerEngine::Impl {
         if (qt >= 0 && qt < 64) record(qtype_stats[qt]);
     }
 
+    // One-launch Wave-3 split-K narrow GEMV list (`xe2_splitk_narrow_gemv` / `gemm2_jobs`) for raw GGUF matrices
+    // sharing the same FP32 input activations (e.g. target QKV+Gate, target K+V, target Gate+Up, draft QKV/K+V).
+    bool try_project_raw_jobs(SyclDeviceWorkspace& w, const float* x_f32, int T, bool reuse_act,
+                              const GpuMatrix* const* mats, float* const* ys, int n_jobs) {
+        if (!x_f32 || T < 1 || T > 32 || n_jobs < 2 || n_jobs > 8) return false;
+        if (!sycl_kernels::w3::has_feature(sycl_kernels::w3::kW3Gemm2Jobs)) return false;
+        const int qt = mats[0]->qtype;
+        const int K = mats[0]->n_in;
+        if (!sycl_kernels::w3::supports_raw_qtype(qt) || K < 256 || (K & 255) != 0) return false;
+        const size_t act_b = sycl_kernels::w3::raw_act2_bytes(T, K);
+        if (act_b == 0u || act_b > w.tile_deq_bytes) return false;
+
+        sycl_kernels::w3::RawJobSpec specs[8];
+        size_t total_bytes = 0;
+        for (int i = 0; i < n_jobs; ++i) {
+            const GpuMatrix& m = *mats[i];
+            if (!m.d_ptr || !ys[i] || m.qtype != qt || m.n_in != K || m.n_out < 1) return false;
+            if (m.qtype == 40 && m.nvfp4_scale != 1.0f) return false;
+            if (repacked_ptrs_.count(m.d_ptr) > 0) return false;
+            specs[i] = {m.d_ptr, ys[i], m.n_out};
+            total_bytes += m.bytes;
+        }
+
+        const double t0 = projection_start(w, T);
+        bool act_ok = reuse_act && w.w2_q8k_valid && w.w2_q8k_src == x_f32 && w.w2_q8k_t == T && w.w2_q8k_k == K;
+        if (!act_ok) {
+            act_ok = sycl_kernels::w3::launch_raw_quantize_q8k(*w.q, x_f32, w.tile_deq_buf, w.tile_deq_bytes, T, K);
+            w.w2_q8k_valid = act_ok;
+            w.w2_q8k_src = act_ok ? x_f32 : nullptr;
+            w.w2_q8k_t = act_ok ? T : 0;
+            w.w2_q8k_k = act_ok ? K : 0;
+        }
+        if (!act_ok) return false;
+        if (!sycl_kernels::w3::launch_raw_gemm_jobs(*w.q, qt, w.tile_deq_buf, T, K, specs, n_jobs)) return false;
+        projection_end(w, t0, qt, total_bytes, n_jobs);
+        return true;
+    }
+
     // ---- Universal Linear Projection Dispatcher ----
     void project(SyclDeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                  int T, bool reuse_act, VerifyWindow verify = {}) {
@@ -1682,8 +1720,12 @@ struct GlimmerEngine::Impl {
         }
 
         const bool reuse_ffn_act = w.q8_1_valid || w.x_f16_fmt == ActBufFormat::Bf16;
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_act, verify);
-        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, verify);
+        const GpuMatrix* ffn_mats[2] = {&lw.wffn_gate, &lw.wffn_up};
+        float* ffn_ys[2] = {w.ffn_g, w.ffn_u};
+        if (!try_project_raw_jobs(w, w.x_norm, T, reuse_ffn_act, ffn_mats, ffn_ys, 2)) {
+            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_act, verify);
+            project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, verify);
+        }
 
         const bool can_fuse_dn = ((ff_dim & 31) == 0) && will_use_q8_1_proj(lw.wffn_down, T);
         const bool down_bf16 = T > 64 && T <= 1024 && ff_dim == 19968 &&
@@ -1996,20 +2038,26 @@ struct GlimmerEngine::Impl {
                     w.q8_1, w.q8_1_tiles, w.q8_1_split, w.q_buf, w.k_buf, w.v_buf, w.attn_gate, T);
                 projection_end(w, t0, 12, lw.wq.bytes + lw.wk.bytes + lw.wv.bytes + lw.wgate.bytes, 4);
             } else {
-                project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_act, verify);
-                if (T > 64 && T <= 1024 && kv_dim == 256 && can_group_qkvg(lw) &&
-                    !sycl_kernels::w2_prefill_active() &&
-                    w.x_f16_fmt == ActBufFormat::Bf16 && sycl_rt::device_info(w.dev).is_bmg) {
-                    const double t0 = projection_start(w, T);
-                    sycl_kernels::launch_bmg_q4k_kv_prefill(*w.q, lw.wk.d_ptr, lw.wv.d_ptr, w.x_f16,
-                                                           w.tile_deq_buf, w.k_buf, T);
-                    projection_end(w, t0, 12, lw.wk.bytes + lw.wv.bytes, 2);
-                    kv_stacked = true;
-                } else {
-                    project(w, lw.wk, w.x_norm, w.k_buf, T, true, verify);
-                    project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
+                const GpuMatrix* qkvg_mats[4] = {&lw.wq, &lw.wk, &lw.wv, &lw.wgate};
+                float* qkvg_ys[4] = {w.q_buf, w.k_buf, w.v_buf, w.attn_gate};
+                if (!try_project_raw_jobs(w, w.x_norm, T, reuse_act, qkvg_mats, qkvg_ys, 4)) {
+                    project(w, lw.wq, w.x_norm, w.q_buf, T, reuse_act, verify);
+                    const GpuMatrix* kv_mats[2] = {&lw.wk, &lw.wv};
+                    float* kv_ys[2] = {w.k_buf, w.v_buf};
+                    if (T > 64 && T <= 1024 && kv_dim == 256 && can_group_qkvg(lw) &&
+                        !sycl_kernels::w2_prefill_active() &&
+                        w.x_f16_fmt == ActBufFormat::Bf16 && sycl_rt::device_info(w.dev).is_bmg) {
+                        const double t0 = projection_start(w, T);
+                        sycl_kernels::launch_bmg_q4k_kv_prefill(*w.q, lw.wk.d_ptr, lw.wv.d_ptr, w.x_f16,
+                                                               w.tile_deq_buf, w.k_buf, T);
+                        projection_end(w, t0, 12, lw.wk.bytes + lw.wv.bytes, 2);
+                        kv_stacked = true;
+                    } else if (!try_project_raw_jobs(w, w.x_norm, T, true, kv_mats, kv_ys, 2)) {
+                        project(w, lw.wk, w.x_norm, w.k_buf, T, true, verify);
+                        project(w, lw.wv, w.x_norm, w.v_buf, T, true, verify);
+                    }
+                    project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
                 }
-                project(w, lw.wgate, w.x_norm, w.attn_gate, T, true, verify);
             }
 
             const bool time_attn = prof_ops_active && w.dev == 0 && T == prof_op_t_filter;
@@ -2320,8 +2368,12 @@ struct GlimmerEngine::Impl {
 
         for (int l = 0; l < dc.n_layers; ++l) {
             const auto& dl = model.df_layers[static_cast<size_t>(l)];
-            project(w, dl.wk, w.df_ctx, w.k_buf, T, l > 0);
-            project(w, dl.wv, w.df_ctx, w.v_buf, T, true);
+            const GpuMatrix* dkv_mats[2] = {&dl.wk, &dl.wv};
+            float* dkv_ys[2] = {w.k_buf, w.v_buf};
+            if (!try_project_raw_jobs(w, w.df_ctx, T, l > 0, dkv_mats, dkv_ys, 2)) {
+                project(w, dl.wk, w.df_ctx, w.k_buf, T, l > 0);
+                project(w, dl.wv, w.df_ctx, w.v_buf, T, true);
+            }
             sycl_kernels::launch_qk_norm_rope_kv(
                 *w.q, KvCacheFmt::Fp16, nullptr, w.k_buf, w.v_buf, false,
                 dl.q_norm.d_ptr, dl.k_norm.d_ptr, w.df_cache_k[static_cast<size_t>(l)], w.df_cache_v[static_cast<size_t>(l)],
@@ -2359,7 +2411,13 @@ struct GlimmerEngine::Impl {
             for (int l = 0; l < dc.n_layers; ++l) {
                 const auto& dl = model.df_layers[static_cast<size_t>(l)];
                 project(w, dl.attn_conv_proj, w.df_norm, w.df_delta, M, false);
-                const bool qkv_quant = !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
+                const bool qkv_raw_jobs = sycl_kernels::w3::has_feature(sycl_kernels::w3::kW3Gemm2Jobs) &&
+                                          sycl_kernels::w3::supports_raw_qtype(dl.wq.qtype) &&
+                                          dl.wk.qtype == dl.wq.qtype && dl.wv.qtype == dl.wq.qtype &&
+                                          repacked_ptrs_.count(dl.wq.d_ptr) == 0 &&
+                                          repacked_ptrs_.count(dl.wk.d_ptr) == 0 &&
+                                          repacked_ptrs_.count(dl.wv.d_ptr) == 0 && ((H & 255) == 0);
+                const bool qkv_quant = !qkv_raw_jobs && !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
                                        !is_float_qtype(dl.wv.qtype) && ((H & 31) == 0);
                 sycl_kernels::launch_dflash_conv_q8_1(
                     *w.q, w.df_norm, w.df_delta, dl.attn_conv_base.d_ptr,
@@ -2367,9 +2425,13 @@ struct GlimmerEngine::Impl {
                     qkv_quant ? w.q8_1 : nullptr, M, H, 0);
                 if (qkv_quant) { w.q8_1_valid = true; w.x_f16_fmt = ActBufFormat::Invalid; }
 
-                project(w, dl.wq, w.df_prep, w.q_buf, M, qkv_quant);
-                project(w, dl.wk, w.df_prep, w.k_buf, M, true);
-                project(w, dl.wv, w.df_prep, w.v_buf, M, true);
+                const GpuMatrix* dqkv_mats[3] = {&dl.wq, &dl.wk, &dl.wv};
+                float* dqkv_ys[3] = {w.q_buf, w.k_buf, w.v_buf};
+                if (!qkv_raw_jobs || !try_project_raw_jobs(w, w.df_prep, M, false, dqkv_mats, dqkv_ys, 3)) {
+                    project(w, dl.wq, w.df_prep, w.q_buf, M, qkv_quant);
+                    project(w, dl.wk, w.df_prep, w.k_buf, M, true);
+                    project(w, dl.wv, w.df_prep, w.v_buf, M, true);
+                }
 
                 sycl_kernels::launch_qk_norm_rope_kv(
                     *w.q, KvCacheFmt::Fp16, w.q_buf, w.k_buf, w.v_buf, false,

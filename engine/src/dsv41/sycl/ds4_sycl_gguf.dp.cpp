@@ -1669,6 +1669,9 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     int n_qcache = 0;
     auto get_q8 = [&](const float* xf, size_t ldx, int ncol, int k, int slot_i,
                       const int8_t*& out_q, const float*& out_d) -> bool {
+        if (sycl_w3::w3_norm3_try_reuse_q8(sq, sycl_rt::device_from_stream(s), xf, ncol, k, out_q, out_d)) {
+            return true;
+        }
         for (int c = 0; c < n_qcache; ++c) {
             if (qcache[c].xf == xf && qcache[c].ldx == ldx && qcache[c].ncol == ncol && qcache[c].k == k) {
                 out_q = qcache[c].mq;
@@ -1686,8 +1689,44 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         return true;
     };
 
+    const int dev_all = sycl_rt::device_from_stream(s);
+    // Wave-3 xe2_splitk_narrow_gemv (`gemm2_jobs`): fuse multi-matrix or narrow-N raw-GGUF batches
+    // (e.g. wq_a+wkv+c_wkv+c_wgate, wo_a[0..7], s1+s3) into one ESIMD launch (+ SYCL command_graph).
+    bool handled_w3_jobs[x3::kMaxMvJobs] = {};
     for (int i = 0; i < n; ++i) {
+        if (handled_w3_jobs[i]) continue;
+        const x3::MvJob& qi = jobs[i];
+        const x3::Mat& mi = *qi.m;
+        if (mi.fmt != kFmtGG || !mi.raw || !qi.xf || !qi.y || qi.ncol < 1 || qi.ncol > x3::kMaxMvCols || mi.k > kMaxQK) continue;
+        int idxs[x3::kMaxMvJobs];
+        sycl_w3::W3MvJobDesc descs[x3::kMaxMvJobs];
+        int nb = 0;
+        bool has_narrow = false;
+        for (int j = i; j < n && nb < 16; ++j) {
+            if (handled_w3_jobs[j]) continue;
+            const x3::MvJob& qj = jobs[j];
+            const x3::Mat& mj = *qj.m;
+            if (mj.fmt != kFmtGG || mj.K != mi.K || !mj.raw || !qj.xf || !qj.y ||
+                qj.ncol < 1 || qj.ncol > x3::kMaxMvCols || mj.k > kMaxQK) continue;
+            idxs[nb] = j;
+            descs[nb] = {static_cast<const uint8_t*>(mj.raw), row_stride_of(mj),
+                         qj.xf, qj.ncol > 1 ? qj.xf_cs : static_cast<size_t>(mj.k),
+                         qj.y, qj.y_cs, qj.bias, qj.alpha, mj.n, mj.k, qj.ncol};
+            if (mj.n <= 2048) has_narrow = true;
+            ++nb;
+        }
+        if ((nb >= 2 || has_narrow) && sycl_w3::w3_quant_mv_jobs_esimd(sq, dev_all, mi.K, descs, nb)) {
+            for (int b = 0; b < nb; ++b) {
+                handled_w3_jobs[idxs[b]] = true;
+                sycl_w3::w3_norm3_invalidate(dev_all, jobs[idxs[b]].y);
+            }
+        }
+    }
+
+    for (int i = 0; i < n; ++i) {
+        if (handled_w3_jobs[i]) continue;
         const x3::MvJob& q = jobs[i];
+        sycl_w3::w3_norm3_invalidate(dev_all, q.y);
         const x3::Mat& m = *q.m;
         if (m.fmt == kFmtGG) {
             if (!m.raw || !q.xf || !q.y || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k > kMaxQK) return false;

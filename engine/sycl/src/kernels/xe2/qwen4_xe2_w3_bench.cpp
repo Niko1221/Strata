@@ -275,6 +275,129 @@ bool test_iq_dpas(sycl::queue& q) {
     return ok;
 }
 
+bool test_gemm2_jobs(sycl::queue& q) {
+    const int cores = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>() / 8);
+    constexpr int K = 2048, N0 = 512, N1 = 512;
+    auto run_pair = [&](auto tag, const char* name, int M, const std::vector<uint8_t>& w0,
+                        const std::vector<uint8_t>& w1, const std::vector<uint8_t>& htbl) -> bool {
+        using F = decltype(tag);
+        std::mt19937 rng(701 + M);
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> hx((size_t) M * K);
+        for (float& v : hx) v = dist(rng);
+        uint8_t *dw0 = dev_alloc<uint8_t>(q, w0.size() + 64), *dw1 = dev_alloc<uint8_t>(q, w1.size() + 64);
+        uint8_t* dtbl = htbl.empty() ? nullptr : dev_alloc<uint8_t>(q, htbl.size());
+        uint8_t* dact = dev_alloc<uint8_t>(q, act2_bytes(F::A, M, K));
+        float *dx = dev_alloc<float>(q, hx.size()),
+              *dy0_j = dev_alloc<float>(q, (size_t) M * N0), *dy1_j = dev_alloc<float>(q, (size_t) M * N1),
+              *dy0_r = dev_alloc<float>(q, (size_t) M * N0), *dy1_r = dev_alloc<float>(q, (size_t) M * N1);
+        q.memcpy(dw0, w0.data(), w0.size());
+        q.memcpy(dw1, w1.data(), w1.size());
+        if (dtbl) q.memcpy(dtbl, htbl.data(), htbl.size());
+        q.memcpy(dx, hx.data(), hx.size() * 4).wait();
+
+        if constexpr (F::A == Act::Q8_0) quantize2<Q4_0>(q, ActArgs{dx, dact, M, K});
+        else quantize2<Q4_K>(q, ActArgs{dx, dact, M, K});
+
+        std::vector<Gemm2Job> hj = {
+            Gemm2Job{dw0, dact, dy0_j, M, N0, K, 1, 1, {}},
+            Gemm2Job{dw1, dact, dy1_j, M, N1, K, 1, 1, {}},
+        };
+        const JobPlan2 plan = plan_jobs2(hj.data(), 2, cores);
+        const int groups = gemm2_place(hj.data(), 2, plan.tokens, nullptr);
+        std::vector<Gemm2Place> hp((size_t) groups);
+        gemm2_place(hj.data(), 2, plan.tokens, hp.data());
+        Gemm2Job* dj = dev_alloc<Gemm2Job>(q, 2);
+        Gemm2Place* dp = dev_alloc<Gemm2Place>(q, (size_t) groups);
+        q.memcpy(dj, hj.data(), 2 * sizeof(Gemm2Job));
+        q.memcpy(dp, hp.data(), (size_t) groups * sizeof(Gemm2Place)).wait();
+
+        const Gemm2Jobs desc{dj, dp, dtbl};
+        gemm2_jobs<F>(q, plan, desc, groups);
+        gemm2<F>(q, plan.tokens, Gemm2Args{dw0, dact, dy0_r, M, N0, K, 1, 1, dtbl});
+        gemm2<F>(q, plan.tokens, Gemm2Args{dw1, dact, dy1_r, M, N1, K, 1, 1, dtbl}).wait();
+
+        std::vector<float> g0((size_t) M * N0), g1((size_t) M * N1), r0((size_t) M * N0), r1((size_t) M * N1);
+        q.memcpy(g0.data(), dy0_j, g0.size() * 4); q.memcpy(g1.data(), dy1_j, g1.size() * 4);
+        q.memcpy(r0.data(), dy0_r, r0.size() * 4); q.memcpy(r1.data(), dy1_r, r1.size() * 4).wait();
+        const double err = std::max(rel_l2(g0, r0), rel_l2(g1, r1));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 60; ++i) gemm2_jobs<F>(q, plan, desc, groups);
+        q.wait();
+        const double us_j = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 60.0;
+
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 60; ++i) {
+            gemm2<F>(q, plan.tokens, Gemm2Args{dw0, dact, dy0_r, M, N0, K, 1, 1, dtbl});
+            gemm2<F>(q, plan.tokens, Gemm2Args{dw1, dact, dy1_r, M, N1, K, 1, 1, dtbl});
+        }
+        q.wait();
+        const double us_r = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / 60.0;
+
+        const bool ok = all_finite(g0) && all_finite(g1) && err < 1e-4;
+        std::printf("W3 Gemm2Jobs<%-10s> [512,512]x2048 M=%2d: rel_l2=%.3e | 2xGemm2=%.1f us -> Jobs=%.1f us (%.2fx) | %s\n",
+                    name, M, err, us_r, us_j, us_r / std::max(us_j, 1e-6), ok ? "PASS" : "FAIL");
+        sycl::free(dw0, q); sycl::free(dw1, q); if (dtbl) sycl::free(dtbl, q);
+        sycl::free(dact, q); sycl::free(dx, q); sycl::free(dy0_j, q); sycl::free(dy1_j, q);
+        sycl::free(dy0_r, q); sycl::free(dy1_r, q); sycl::free(dj, q); sycl::free(dp, q);
+        return ok;
+    };
+
+    bool ok = true;
+    // RawQ8_0 (34 B / 32)
+    {
+        const size_t bytes = (size_t) N0 * (K / 32) * 34;
+        std::vector<uint8_t> w0(bytes, 0), w1(bytes, 0);
+        for (size_t b = 0; b < bytes / 34; ++b) {
+            const uint16_t d = 0x2800;
+            std::memcpy(&w0[b * 34], &d, 2); std::memcpy(&w1[b * 34], &d, 2);
+            for (int i = 0; i < 32; ++i) {
+                w0[b * 34 + 2 + i] = (uint8_t) (int8_t) (((b * 7 + i * 5) % 91) - 45);
+                w1[b * 34 + 2 + i] = (uint8_t) (int8_t) (((b * 11 + i * 3) % 91) - 45);
+            }
+        }
+        ok &= run_pair(RawQ8_0{}, "RawQ8_0", 1, w0, w1, {});
+        ok &= run_pair(RawQ8_0{}, "RawQ8_0", 8, w0, w1, {});
+    }
+    // RawQ4_K (144 B / 256)
+    {
+        const size_t bytes = (size_t) N0 * (K / 256) * sizeof(BenchBlockQ4K);
+        std::vector<uint8_t> w0(bytes, 0), w1(bytes, 0);
+        auto fill = [&](std::vector<uint8_t>& buf, uint32_t seed) {
+            auto* blks = reinterpret_cast<BenchBlockQ4K*>(buf.data());
+            for (size_t b = 0; b < bytes / sizeof(BenchBlockQ4K); ++b) {
+                blks[b].d = 0x2800; blks[b].dmin = 0x2000;
+                for (int i = 0; i < 12; ++i) blks[b].scales[i] = (uint8_t) ((b + i + seed) & 0x3F);
+                for (int i = 0; i < 128; ++i) blks[b].qs[i] = (uint8_t) ((b * 7 + i * 13 + seed) & 0xFF);
+            }
+        };
+        fill(w0, 1); fill(w1, 17);
+        ok &= run_pair(RawQ4_K{}, "RawQ4_K", 1, w0, w1, {});
+        ok &= run_pair(RawQ4_K{}, "RawQ4_K", 8, w0, w1, {});
+    }
+    // RawIQ3_S (110 B / 256)
+    {
+        const size_t bytes = (size_t) N0 * (K / 256) * sizeof(BenchBlockIQ3S);
+        std::vector<uint8_t> w0(bytes, 0), w1(bytes, 0), htbl(IQ3_S::TABLE, 0);
+        IQ3_S::make_table(htbl.data(), iq3s_grid);
+        auto fill = [&](std::vector<uint8_t>& buf, uint32_t seed) {
+            auto* blks = reinterpret_cast<BenchBlockIQ3S*>(buf.data());
+            for (size_t b = 0; b < bytes / sizeof(BenchBlockIQ3S); ++b) {
+                blks[b].d = 0x2800;
+                for (int i = 0; i < 64; ++i) blks[b].qs[i] = (uint8_t) ((b * 5 + i * 11 + seed) & 0xFF);
+                for (int i = 0; i < 8; ++i) blks[b].qh[i] = (uint8_t) ((b + i + seed) & 0xFF);
+                for (int i = 0; i < 32; ++i) blks[b].signs[i] = (uint8_t) ((b * 3 + i + seed) & 0xFF);
+                for (int i = 0; i < 4; ++i) blks[b].scales[i] = 0x33;
+            }
+        };
+        fill(w0, 3); fill(w1, 29);
+        ok &= run_pair(RawIQ3_S{}, "RawIQ3_S", 1, w0, w1, htbl);
+        ok &= run_pair(RawIQ3_S{}, "RawIQ3_S", 8, w0, w1, htbl);
+    }
+    return ok;
+}
+
 bool test_replay_probe(sycl::queue& q) {
 #if defined(_WIN32)
     (void) q;
@@ -304,6 +427,7 @@ int main() {
         ok &= bench_test_kvpack_qsa(q);
         ok &= test_router_moe3_q4k(q);
         ok &= test_iq_dpas(q);
+        ok &= test_gemm2_jobs(q);
         ok &= test_replay_probe(q);
         std::printf("qwen4_xe2_w3_bench: %s\n", ok ? "ALL PASS" : "FAILED");
         return ok ? 0 : 1;

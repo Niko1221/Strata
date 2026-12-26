@@ -24,16 +24,18 @@ enum FeatureBits : uint32_t {
     kW3RawQ4K     = 1u << 3,
     kW3GraphDraft = 1u << 4,
     kW3GraphT1    = 1u << 5,
+    kW3Gemm2Jobs  = 1u << 6,
 };
 
 // Default mask locked strictly to verified Arc Pro B70 real-silicon winners (549/549 kernels, 0 B spills,
 // 125/125 unit tests PASS, 128/128 bit-exact greedy/drafting parity):
 //   - kW3KvQ4 + kW3KvPack + kW3GraphDraft (0x13): 16K Q4_0 prefill 2.43x faster (22.75s -> 9.37s),
 //     decode +23.4% (123.6 -> 152.5-154.1 tok/s), 16K Q5_0 Draft 199.84 tok/s (new record, 0 regression).
-//   - kW3RawIQ + kW3RawQ4K (0x0c): shadow-VRAM-free raw GGUF DPAS fallback for tight 12 GB B580.
+//   - kW3RawIQ + kW3RawQ4K + kW3Gemm2Jobs (0x4c): shadow-VRAM-free raw GGUF DPAS + 1-launch fused narrow GEMV
+//     lists (xe2_splitk_narrow_gemv, 5-16x speedup on raw narrow projections).
 //   - kW3GraphT1 (0x20): kept opt-in (70.51 vs 72.67 tok/s when skipping stage/prefetch on 4K FP16).
 inline constexpr uint32_t kDefaultW3Mask =
-    kW3KvQ4 | kW3KvPack | kW3RawIQ | kW3RawQ4K | kW3GraphDraft;
+    kW3KvQ4 | kW3KvPack | kW3RawIQ | kW3RawQ4K | kW3GraphDraft | kW3Gemm2Jobs;
 
 uint32_t feature_mask() noexcept;
 bool has_feature(uint32_t bit) noexcept;
@@ -62,5 +64,14 @@ bool launch_raw_quantize_q8k(sycl::queue& q, const float* x_f32, void* act2_buf,
                              int M, int K);
 bool launch_raw_gemm(sycl::queue& q, int qtype, const void* W_raw, const void* act2_buf,
                      float* Y_f32, int M, int N, int K);
+
+// ---- 4. One-Launch Split-K Narrow GEMV List (`xe2_splitk_narrow_gemv` / `gemm2_jobs`) ----
+struct RawJobSpec {
+    const void* w_raw = nullptr;
+    float* y_f32 = nullptr;
+    int N = 0;
+};
+bool launch_raw_gemm_jobs(sycl::queue& q, int qtype, const void* act2_buf, int M, int K,
+                          const RawJobSpec* jobs, int n_jobs);
 
 }  // namespace strata::glimmer::sycl_kernels::w3

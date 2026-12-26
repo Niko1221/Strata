@@ -4318,8 +4318,11 @@ bool on() {
     if (o >= 0) return o != 0;
     static const bool v = [] {
         const char* e = std::getenv("STRATA_GR_FUSED");
-        const bool f = e != nullptr && e[0] != '\0' && e[0] != '0';
-        if (f) std::fprintf(stderr, "strata: STRATA_GR_FUSED=1: the two-kernel hyper-connection read (another summation order)\n");
+        const bool is_alch = strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Alchemist;
+        // #11647: Alchemist (Arc A770, ACM != BMG) defaults STRATA_GR_FUSED=1; Battlemage stays opt-in.
+        const bool f = (e != nullptr && e[0] != '\0') ? (e[0] != '0') : is_alch;
+        if (f) std::fprintf(stderr, "strata: STRATA_GR_FUSED=1: the two-kernel hyper-connection read (another summation order%s)\n",
+                            (e == nullptr || e[0] == '\0') ? ", Alchemist default" : "");
         return f;
     }();
     return v;
