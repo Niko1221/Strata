@@ -3968,9 +3968,11 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             const int Tc = chunks[(size_t)c].len;
             d_streams = d_lm_streams + (size_t)off * R * H;
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
-            nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
+            nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st,
+                           peer ? bf16_f32_scratch(l.gate, Tc, NEXP, H, false) : nullptr);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
-            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st,
+                           peer ? bf16_f32_scratch(l.down, Tc, LAT, H, true) : nullptr);
             if (peer) peer->dispatch(l.moe_slot, Tc, d_lm_ids + (size_t)off * TOPK, d_lm_latent + (size_t)off * LAT, CLAMP, st);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -4038,7 +4040,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             d_streams = d_lm_streams + (size_t)off * R * H;
             ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st,
+                           peer ? bf16_f32_scratch(l.up, Tc, H, LAT, true) : nullptr);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
