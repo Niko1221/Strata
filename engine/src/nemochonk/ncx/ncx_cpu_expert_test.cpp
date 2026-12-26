@@ -3,6 +3,7 @@
 // through launch_expert_pairs (ncx_kernels.cu).
 //   ncx_cpu_expert_test <pack.strata> [--n-acc 60] [--n-bench 480] [--threads 1,8,16] [--iters 3] [--gpu] [--seed 1]
 #include "ncx_cpu_expert.hpp"
+#include "ncx_iq_codec.cuh"
 #include "ncx_kernels.hpp"
 #include "ncx_pack.hpp"
 
@@ -132,6 +133,7 @@ void acc_err(Err& e, const float* y, const double* r) {
     e.maxrel_l2 = std::max(e.maxrel_l2, d > 0 ? std::sqrt(n / d) : 0.0);
 }
 
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 // "avx512q" = avx512 + int8 activations
 bool select_isa(ncx::NcxCpuExpertPool& pool, const char* isa) {
     if (!std::strcmp(isa, "avx512q")) return pool.force_isa("avx512") && pool.set_int8(true);
@@ -140,7 +142,199 @@ bool select_isa(ncx::NcxCpuExpertPool& pool, const char* isa) {
     return pool.force_isa(isa);
 }
 
-double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static uint16_t f32_to_fp16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    uint32_t s = (u >> 16) & 0x8000u;
+    int e = (int)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = (u >> 13) & 0x3FFu;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7C00u);
+    return (uint16_t)(s | ((uint32_t)e << 10) | m);
+}
+
+static void fill_iq_matrix(int code, uint8_t* dst, int rows, int cols, std::mt19937_64& rng) {
+    const int nsb = cols / 256;
+    const int sbb = ncx::iq_sb_bytes(code);
+    std::uniform_int_distribution<int> ub(0, 255);
+    const float dmax = (code == ncx::DC_IQ4_XS) ? 0.0005f : (code == ncx::DC_Q8_0 || code == ncx::DC_IQ3_S) ? 0.002f : 0.008f;
+    std::uniform_real_distribution<float> fd(-dmax, dmax);
+    for (int r = 0; r < rows; ++r) {
+        for (int s = 0; s < nsb; ++s) {
+            uint8_t* sb = dst + ((size_t)r * nsb + s) * (size_t)sbb;
+            for (int k = 0; k < sbb; ++k) sb[k] = (uint8_t)ub(rng);
+            uint16_t d16 = f32_to_fp16(fd(rng));
+            if (code == ncx::DC_IQ1_M) {
+                uint16_t scw[4];
+                std::memcpy(scw, sb + 48, 8);
+                scw[0] = (uint16_t)((scw[0] & 0x0FFFu) | ((d16 & 0x000Fu) << 12));
+                scw[1] = (uint16_t)((scw[1] & 0x0FFFu) | ((d16 & 0x00F0u) << 8));
+                scw[2] = (uint16_t)((scw[2] & 0x0FFFu) | ((d16 & 0x0F00u) << 4));
+                scw[3] = (uint16_t)((scw[3] & 0x0FFFu) | (d16 & 0xF000u));
+                std::memcpy(sb + 48, scw, 8);
+            } else if (code == ncx::DC_Q4_K) {
+                uint16_t dm16 = f32_to_fp16(std::fabs(fd(rng)) * 0.25f);
+                std::memcpy(sb, &d16, 2);
+                std::memcpy(sb + 2, &dm16, 2);
+            } else if (code == ncx::DC_Q8_0) {
+                for (int ib = 0; ib < 8; ++ib) {
+                    uint16_t bd = f32_to_fp16(fd(rng));
+                    std::memcpy(sb + ib * 34, &bd, 2);
+                }
+            } else {
+                std::memcpy(sb, &d16, 2);
+            }
+        }
+    }
+}
+
+static int run_iq_self_test(const std::vector<int>& thr, int iters, int seed) {
+    struct Cfg { int code; const char* name; };
+    const Cfg cfgs[] = {
+        {ncx::DC_IQ1_S,   "IQ1_S"},
+        {ncx::DC_IQ1_M,   "IQ1_M"},
+        {ncx::DC_IQ2_XXS, "IQ2_XXS"},
+        {ncx::DC_IQ2_XS,  "IQ2_XS"},
+        {ncx::DC_IQ2_S,   "IQ2_S"},
+        {ncx::DC_IQ3_XXS, "IQ3_XXS"},
+        {ncx::DC_IQ3_S,   "IQ3_S"},
+        {ncx::DC_IQ4_XS,  "IQ4_XS"},
+        {ncx::DC_Q4_K,    "Q4_K"},
+        {ncx::DC_Q8_0,    "Q8_0"},
+    };
+    uint8_t dummy_e8p[2048] = {};
+    std::mt19937_64 rng((uint64_t)seed * 2654435761ull + 13u);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    int fails = 0;
+
+    std::printf("== synthetic GGUF IQ* / Q4_K / Q8_0 accuracy + bit-exact avxvnni vs avx2 ==\n");
+    const int NE = 4, MT = 4;
+    std::vector<float> z((size_t)MT * L);
+    for (auto& v : z) v = bf16_round(nd(rng));
+
+    ncx::NcxCpuExpertPool pool(std::min(10, std::max(1, (int)std::thread::hardware_concurrency())), dummy_e8p);
+    std::printf("default ISA: %s\n", pool.isa());
+
+    for (const auto& c : cfgs) {
+        const size_t sbb = (size_t)ncx::iq_sb_bytes(c.code);
+        const size_t w1b = (size_t)I4 * (L / 256) * sbb;
+        const size_t w2b = (size_t)L * (I4 / 256) * sbb;
+        const size_t stride = ((w1b + w2b) + 63u) & ~63ull;
+        std::vector<uint8_t> slabs(stride * NE);
+        for (int e = 0; e < NE; ++e) {
+            fill_iq_matrix(c.code, slabs.data() + e * stride, I4, L, rng);
+            fill_iq_matrix(c.code, slabs.data() + e * stride + w1b, L, I4, rng);
+        }
+        for (int M : {1, MT}) {
+            const int NJ = NE * M;
+            auto make = [&](float* out) {
+                std::vector<ncx::NcxCpuExpertJob> js((size_t)NJ);
+                for (int t = 0; t < M; ++t)
+                    for (int e = 0; e < NE; ++e) {
+                        int q = t * NE + e;
+                        js[(size_t)q] = {slabs.data() + e * stride, (uint32_t)w1b, (uint8_t)c.code, (uint8_t)c.code, 0,
+                                         z.data() + (size_t)t * L, nullptr, out + (size_t)q * L};
+                    }
+                return js;
+            };
+            std::vector<float> yref((size_t)NJ * L), y2((size_t)NJ * L), yv((size_t)NJ * L);
+            pool.set_grouping(true);
+            select_isa(pool, "scalar");
+            auto jref = make(yref.data());
+            pool.run(jref.data(), NJ);
+            std::vector<double> dref(yref.begin(), yref.end());
+
+            if (select_isa(pool, "avx2")) {
+                auto j2 = make(y2.data());
+                pool.run(j2.data(), NJ);
+                Err er;
+                for (int q = 0; q < NJ; ++q) acc_err(er, y2.data() + (size_t)q * L, dref.data() + (size_t)q * L);
+                double rl = std::sqrt(er.num / er.den);
+                bool ok = std::isfinite(rl) && er.maxrel_l2 < 2.5e-2;
+                std::printf("  %-8s M=%d avx2    relL2=%.4e max=%.4e %s\n", c.name, M, rl, er.maxrel_l2, ok ? "PASS" : "FAIL");
+                if (!ok) ++fails;
+            }
+            if (select_isa(pool, "avxvnni")) {
+                auto jv = make(yv.data());
+                pool.run(jv.data(), NJ);
+                size_t diff = 0;
+                for (size_t i = 0; i < yv.size(); ++i) if (std::memcmp(&yv[i], &y2[i], 4) != 0) ++diff;
+                bool ok = (diff == 0);
+                std::printf("  %-8s M=%d avxvnni vs avx2 bit-exact: %zu / %zu differ %s\n", c.name, M, diff, yv.size(), ok ? "PASS" : "FAIL");
+                if (!ok) ++fails;
+            }
+        }
+    }
+
+    std::printf("\n== synthetic IQ* speed benchmark (64 cold experts x M=1 and 16 experts x M=4) ==\n");
+    std::printf("%-8s %3s %-8s %2s %10s %10s %10s\n", "codec", "thr", "isa", "M", "ms/run", "experts/s", "GiB/s");
+    for (const auto& c : cfgs) {
+        const size_t sbb = (size_t)ncx::iq_sb_bytes(c.code);
+        const size_t w1b = (size_t)I4 * (L / 256) * sbb;
+        const size_t w2b = (size_t)L * (I4 / 256) * sbb;
+        const size_t stride = ((w1b + w2b) + 63u) & ~63ull;
+        const int NB = 64;
+        std::vector<uint8_t> slabs(stride * NB);
+        for (int e = 0; e < NB; ++e) {
+            fill_iq_matrix(c.code, slabs.data() + e * stride, I4, L, rng);
+            fill_iq_matrix(c.code, slabs.data() + e * stride + w1b, L, I4, rng);
+        }
+        std::vector<float> zb((size_t)NB * L), yb((size_t)NB * L);
+        for (auto& v : zb) v = bf16_round(nd(rng));
+        for (int T : thr) {
+            ncx::NcxCpuExpertPool bpool(T, dummy_e8p);
+            for (int M : {1, 4}) {
+                const int E = M == 1 ? NB : NB / 4;
+                const int NJ = E * M;
+                std::vector<ncx::NcxCpuExpertJob> js((size_t)NJ);
+                for (int t = 0; t < M; ++t)
+                    for (int e = 0; e < E; ++e) {
+                        int q = t * E + e;
+                        js[(size_t)q] = {slabs.data() + e * stride, (uint32_t)w1b, (uint8_t)c.code, (uint8_t)c.code, 0,
+                                         zb.data() + (size_t)t * L, nullptr, yb.data() + (size_t)q * L};
+                    }
+                const double bytes = (double)E * (double)(w1b + w2b);
+                for (const char* isa : {"avx2", "avxvnni"}) {
+                    if (!select_isa(bpool, isa)) continue;
+                    bpool.set_grouping(true);
+                    bpool.run(js.data(), NJ);  // warmup
+                    double best = 1e30;
+                    for (int it = 0; it < iters; ++it) {
+                        const double a = now_s();
+                        bpool.run(js.data(), NJ);
+                        best = std::min(best, now_s() - a);
+                    }
+                    std::printf("%-8s %3d %-8s %2d %10.2f %10.0f %10.2f\n", c.name, T, isa, M, best * 1e3, NJ / best, bytes / best / 1073741824.0);
+                }
+            }
+            if (T > 1) {
+                // Realistic decode latency (row-split mode): n=1 and n=4 miss experts per call
+                std::vector<ncx::NcxCpuExpertJob> js((size_t)NB);
+                for (int e = 0; e < NB; ++e)
+                    js[(size_t)e] = {slabs.data() + e * stride, (uint32_t)w1b, (uint8_t)c.code, (uint8_t)c.code, 0,
+                                     zb.data() + (size_t)e * L, nullptr, yb.data() + (size_t)e * L};
+                for (int nper : {1, 4}) {
+                    const int runs = NB / nper;
+                    for (const char* isa : {"avx2", "avxvnni"}) {
+                        if (!select_isa(bpool, isa)) continue;
+                        bpool.set_grouping(true);
+                        bpool.run(js.data(), nper);
+                        double best = 1e30;
+                        for (int it = 0; it < iters; ++it) {
+                            const double a = now_s();
+                            for (int r = 0; r < runs; ++r) bpool.run(js.data() + (size_t)r * nper, nper);
+                            best = std::min(best, (now_s() - a) / runs);
+                        }
+                        char m[16]; std::snprintf(m, sizeof m, "n%d", nper);
+                        std::printf("%-8s %3d %-8s %2s %10.3f %10.0f %10.2f\n", c.name, T, isa, m, best * 1e3, nper / best, (double)nper * (double)(w1b + w2b) / best / 1073741824.0);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("\nIQ SELF-TEST RESULT: %s\n", fails ? "FAIL" : "PASS");
+    return fails ? 1 : 0;
+}
 
 std::string pair_name(int c1, int c2) {
     auto n = [](int c) { return c == 7 ? std::string("E8P") : c == 3 ? std::string("S3K") : c == 9 ? std::string("MX4") : std::to_string(c); };
@@ -152,7 +346,24 @@ std::string pair_name(int c1, int c2) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: %s <pack.strata> [--n-acc N] [--n-bench N] [--threads 1,8,16] [--iters N] [--gpu]\n", argv[0]); return 1; }
+    if (argc >= 2 && !std::strcmp(argv[1], "--iq-test")) {
+        int iters = 5, seed = 1;
+        std::vector<int> thr = {1, 10};
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            auto nx = [&]() { return i + 1 < argc ? argv[++i] : (char*)"0"; };
+            if (a == "--iters") iters = std::atoi(nx());
+            else if (a == "--seed") seed = std::atoi(nx());
+            else if (a == "--threads") {
+                thr.clear();
+                std::string s = nx();
+                size_t p = 0;
+                while (p < s.size()) { size_t q = s.find(',', p); if (q == std::string::npos) q = s.size(); thr.push_back(std::atoi(s.substr(p, q - p).c_str())); p = q + 1; }
+            }
+        }
+        return run_iq_self_test(thr, iters, seed);
+    }
+    if (argc < 2) { std::fprintf(stderr, "usage: %s <pack.strata|--iq-test> [--n-acc N] [--n-bench N] [--threads 1,8,16] [--iters N] [--gpu]\n", argv[0]); return 1; }
     std::string path = argv[1];
     int n_acc = 60, n_bench = 480, iters = 3, seed = 1;
     bool gpu = false, indep = false;
