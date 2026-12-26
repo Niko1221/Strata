@@ -1605,7 +1605,7 @@ class Strata:
                 "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or self.context_arg(cfg, val)),
                 "kv": val("--kv") or (cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
                 else ("gpu" if hy4_flash_shard
-                      else (((val("--vision-mode") if val("--vision-mode") in ("cpu", "gpu") else "on") if val("--mmproj") else "off") if cfg.get("arch") == "deepseek41"
+                      else (self.dsv41_images(cfg) if cfg.get("arch") == "deepseek41"
                       else "on" if val("--vision") else "off")),
                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
                 "gpu": cfg.get("gpu"), "gpu_roles": cfg.get("gpu_roles"), "api_key_set": bool(cfg.get("api_key")),
@@ -1621,6 +1621,30 @@ class Strata:
                 "move": self.route_move_of(cfg),         # a Qwen4 .strata config that runs on strata-q4-lite and that the route rule now sends to the main engine: {build, minutes, ok, reason, note, ...}; the app's first Load runs the move
                 "last_used": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)),
                 **self.custom_fields(cfg)}
+
+    @staticmethod
+    def dsv41_images(cfg: dict) -> str:
+        """DeepSeek-V4.1-Flash's pictures as the server decides them (#10826): its picture reader comes from --mmproj, the
+        config's dsv41_mmproj, a mmproj*.gguf beside the model or a --pack with a vision tower, and the server accepts pictures
+        only when DsPictures.from_config makes a reader and the engine's own arguments (dsv41_kind.engine_args) still carry
+        the tower and no `--vision off`.  The same calls here, so the description cannot drift from the server.
+        -> "cpu" | "gpu" (the --vision-mode the engine gets), "on" (no mode: a pack's tower), or "off"."""
+        try:
+            from serve import ds_pictures, dsv41_kind
+        except ImportError:                             # noqa: BLE001 - no serve package beside this one: the saved arguments only
+            a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+            mode = a[a.index("--vision-mode") + 1] if "--vision-mode" in a[:-1] else None
+            return (mode if mode in ("cpu", "gpu") else "on") if "--mmproj" in a else "off"
+        try:
+            if ds_pictures.DsPictures.from_config(cfg) is None:
+                return "off"
+            eff = dsv41_kind.engine_args(cfg, announce=False)
+        except Exception:                               # noqa: BLE001 - a config the server could not start either
+            return "off"
+        if not (ds_pictures.vision_wanted(eff) and any(f in eff for f in ("--mmproj", "--pack"))):
+            return "off"
+        mode = ds_pictures.args_after(eff, "--vision-mode")
+        return mode if mode in ("cpu", "gpu") else "on"
 
     @staticmethod
     def route_move_of(cfg: dict) -> dict | None:
