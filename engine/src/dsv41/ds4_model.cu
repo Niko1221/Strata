@@ -26,6 +26,7 @@
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_q10_cpu.hpp"
 #include "ds4_kernels.cuh"
+#include "ds4_router_rule.hpp"
 #include "ds4_os.hpp"
 #include "ds4_pcie.cuh"
 #include "ds4_pcie.hpp"
@@ -729,7 +730,7 @@ struct Dev {
           *sh_out = nullptr, *cpu_part = nullptr, *eg_x = nullptr, *eg_kv = nullptr, *logits = nullptr,
           *freqs_win = nullptr, *freqs_comp = nullptr, *xe = nullptr, *xg = nullptr, *xu = nullptr, *xhh = nullptr,
           *ed = nullptr;
-    float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows 1024 apart)
+    float* glog_a = nullptr;   // lookahead: the next two layers' gate logits on this layer's FFN input (rows kRouteLogitStride apart)
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *tok = nullptr;
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
     uint8_t* eg_rows = nullptr;
@@ -1568,7 +1569,8 @@ struct Model::Impl {
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    bool route384 = std::getenv("DS4_ROUTE384") != nullptr && std::atoi(std::getenv("DS4_ROUTE384")) == 1;
+    bool route384 = route384_enabled(std::getenv("DS4_ROUTE384"));
+    std::once_flag route384_logged;
 #endif
     int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 8;   // windows up to this (DS4_ASYNC_T=16 is Project Maya #608: windows of 9-16 rows on the async path too; not made the default - the logits test on p620 (phaseA-tests/maya-port/A2) still showed window-size dependence)
     // lookahead: while layer L runs, the device guesses the next layer's picks (its gate on L's FFN input, the same
@@ -3561,7 +3563,7 @@ struct Model::Impl {
                       dalloc(d, d.mix, W * 32, err) && dalloc(d, d.a_pre, W * 8, err) && dalloc(d, d.a_post, W * 8, err) &&
                       dalloc(d, d.a_comb, W * 64, err) && dalloc(d, d.f_pre, W * 8, err) &&
                       dalloc(d, d.f_post, W * 8, err) && dalloc(d, d.f_comb, W * 64, err) && dalloc(d, d.pre, W * 8, err) &&
-                      dalloc(d, d.glog, W * 1024, err) && dalloc(d, d.glog_a, 2 * W * 1024, err) &&
+                      dalloc(d, d.glog, W * kRouteLogitStride, err) && dalloc(d, d.glog_a, 2 * W * kRouteLogitStride, err) &&
                       dalloc(d, d.rw, W * kPicks, err) &&
                       dalloc(d, d.ridx, W * kPicks, err) && dalloc(d, d.ridx_a, 2 * kPicks, err) && dalloc(d, d.rw_a, 2 * kPicks, err) &&
                       dalloc(d, d.moe_out, W * D, err) &&
@@ -4303,7 +4305,7 @@ struct Model::Impl {
             put(c.ext, ((size_t) g.win + Z) * HD), put(c.iw, Z * 64), put(c.topk, Z * topk_stride());
             put(c.cand, Z * cand_stride()), put(c.mix, Z * 32), put(c.a_pre, Z * 8), put(c.a_post, Z * 8);
             put(c.a_comb, Z * 64), put(c.f_pre, Z * 8), put(c.f_post, Z * 8), put(c.f_comb, Z * 64), put(c.pre, Z * 8);
-            put(c.glog, Z * 1024), put(c.ridx, Z * kPicks), put(c.rw, Z * kPicks), put(c.row_tok, Z * kPicks);
+            put(c.glog, Z * kRouteLogitStride), put(c.ridx, Z * kPicks), put(c.rw, Z * kPicks), put(c.row_tok, Z * kPicks);
             put(c.pos, Z * kPicks), put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, (Z + kH16Pad) * FF);
             put(c.y, Z * D);
             if (c.has_first) put(c.emb, Z * D);
@@ -12463,12 +12465,12 @@ struct Model::Impl {
 #endif
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
-        gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+        gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, kRouteLogitStride, s);   // (F32 x: the token path's bits)
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
             VlBits vb;
             const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
-            route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
+            route(c.glog + (size_t) r0 * kRouteLogitStride, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
         const int n_vs = L0.pv_n + (int) L0.host_list.size();
@@ -12501,7 +12503,7 @@ struct Model::Impl {
             std::vector<float> gl((size_t) T * l.n_exp), gb((size_t) l.n_exp);
             CK(cudaMemcpy(ri.data(), c.ridx, np * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(rt.data(), c.row_tok, nk * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy2D(gl.data(), (size_t) l.n_exp * 4, c.glog, 1024 * 4, (size_t) l.n_exp * 4, (size_t) T,
+            CK(cudaMemcpy2D(gl.data(), (size_t) l.n_exp * 4, c.glog, kRouteLogitStride * 4, (size_t) l.n_exp * 4, (size_t) T,
                             cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(gb.data(), l.gate_bias, gb.size() * 4, cudaMemcpyDeviceToHost));
             std::lock_guard<std::mutex> lk(dump_mu);
@@ -12523,7 +12525,7 @@ struct Model::Impl {
                 strata_ds4_launch(pred_proj_k, T, 256, 0, s, c.x, (int) D, dp);
                 std::vector<float> hp((size_t) T * 256), hl((size_t) T * l.n_exp);
                 CK(cudaMemcpyAsync(hp.data(), dp, hp.size() * 4, cudaMemcpyDeviceToHost, s));
-                CK(cudaMemcpy2DAsync(hl.data(), (size_t) l.n_exp * 4, c.glog, 1024 * 4, (size_t) l.n_exp * 4, (size_t) T,
+                CK(cudaMemcpy2DAsync(hl.data(), (size_t) l.n_exp * 4, c.glog, kRouteLogitStride * 4, (size_t) l.n_exp * 4, (size_t) T,
                                      cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
                 CK(cudaFree(dp));
@@ -14970,7 +14972,7 @@ struct Model::Impl {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, kRouteLogitStride, s);
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
@@ -14979,8 +14981,8 @@ struct Model::Impl {
                 const Layer* nx = ahead_layer(L0, a);
                 if (nx == nullptr) break;
                 const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
-                float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
-                gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
+                float* gl = d.glog_a + (size_t) (a - 1) * kWin * kRouteLogitStride;
+                gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, kRouteLogitStride, s);   // (normed with the next layer's FFN
                                                                          // weights instead: the same hit rate)
                 route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                 na[a - 1] = m;
@@ -14989,12 +14991,15 @@ struct Model::Impl {
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
             // The lead owns the slot assignment for the entire TP group. No host or staging
             // slots may be present: the fused router uses expert IDs to group the table entries.
-            if (route384 && wp.nrow == 0 && wp.vl == 0 && !L0.mtp && !L0.cpu_only && D == 5120 &&
-                l.n_exp == 384 && l.k_exp == 6 && L0.n_vram == 384 && L0.n_main == 384 &&
-                l.vram_tab != nullptr && lane_class(l.il) < 0) {
+            if (use_route384(route384, T, D, wp, L0, l, lane_class(l.il))) {
                 grouped = route_window384(d.glog, l.gate_bias, T, g.route_scale, l.vram_tab, d.ridx, d.rw, d.plan_ptr,
                                           d.grp_ptr, d.grp_start, d.grp_ent, d.n_groups, lead ? reqs + slot : nullptr,
                                           sq, na[0], na[1], s);
+                if (grouped && lead && o.verbose) {
+                    std::call_once(route384_logged, [&] {
+                        std::fprintf(stderr, "ds4: route384 fused dispatch layer=%d rows=%d\n", l.il, T);
+                    });
+                }
             }
 #endif
             if (!grouped) {
@@ -15122,7 +15127,7 @@ struct Model::Impl {
         static const bool metal_gpu_only = std::getenv("DS4_METAL_NO_GPU_ONLY") == nullptr;
         if (metal_gpu_only && l.n_vram == l.n_exp && l.lay.fmt == gg::kFmtMXFP4 && l.vram_tab != nullptr &&
             dump_s == nullptr && !ds4_dbg("DS4_PHASES") && !ds4_dbg("DS4_DBG_MOE")) {
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, kRouteLogitStride, s);
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, 0, 0);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
@@ -15185,11 +15190,11 @@ struct Model::Impl {
             return true;
         }
 #endif
-        // (glog rows are 1024 apart: route reads them so)
+        // (glog rows are kRouteLogitStride apart: route reads them so)
         static const bool phases = ds4_dbg("DS4_PHASES");   // debugging: where a decode layer's host time goes
         static double ph[8] = {0}, ph_prev = 0; static long ph_n = 0;
         const double ph0 = phases ? now_ms() : 0.0;
-        gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+        gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, kRouteLogitStride, s);
         VlBits vb = {};
         vb.w[0] = l.mtp ? 0u : wp.vl;
         route(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
@@ -15208,8 +15213,8 @@ struct Model::Impl {
                 if (il >= g.nl) break;
                 const Layer& nx = L[(size_t) il];
                 if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || nx.gate_w == nullptr) break;
-                gemv_f32(nx.gate_w, d.x, nx.n_exp, D, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, 1024, s);
-                route(d.glog_a + (size_t) (a - 1) * kWin * 1024, nx.gate_bias, nx.n_exp, nx.k_exp, 1, g.route_scale, d.ridx_a + (a - 1) * kPicks,
+                gemv_f32(nx.gate_w, d.x, nx.n_exp, D, 1, d.glog_a + (size_t) (a - 1) * kWin * kRouteLogitStride, kRouteLogitStride, s);
+                route(d.glog_a + (size_t) (a - 1) * kWin * kRouteLogitStride, nx.gate_bias, nx.n_exp, nx.k_exp, 1, g.route_scale, d.ridx_a + (a - 1) * kPicks,
                       d.rw_a + (a - 1) * kPicks, s, nullptr, nullptr);
                 CK(cudaMemcpyAsync(h_idx_a + (a - 1) * kPicks, d.ridx_a + (a - 1) * kPicks, (size_t) kPicks * 4, cudaMemcpyDeviceToHost, s));
                 la_n = a;
@@ -15226,7 +15231,7 @@ struct Model::Impl {
         CK(cudaEventSynchronize(d.ev));
         st.gpu_wait_ms += now_ms() - tw;
         const double ph2 = phases ? now_ms() : 0.0;
-        dump_sub(d, "glog", l.il, p0, T, d.glog, (size_t) T * 1024 * 4);
+        dump_sub(d, "glog", l.il, p0, T, d.glog, (size_t) T * kRouteLogitStride * 4);
         dump_sub_host("ridx", l.il, p0, T, h_idx, (size_t) T * kPicks * 4);
         dump_sub_host("rw", l.il, p0, T, h_w, (size_t) T * kPicks * 4);
         dump_sub(d, "sh_out", l.il, p0, T, d.sh_out, (size_t) T * D * 4);

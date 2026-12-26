@@ -185,6 +185,15 @@ if(MSVC)
 endif()
 
 # Host unit tests (build and run with zero GPU required).
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_router_rule_test.cpp")
+  if(_dsv41_standalone)
+    enable_testing()
+  endif()
+  add_executable(ds4_router_rule_test "${_dsv41_tests_dir}/ds4_router_rule_test.cpp")
+  target_include_directories(ds4_router_rule_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME ds4_router_rule_test COMMAND ds4_router_rule_test)
+endif()
+
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_q10_test.cpp")
   if(_dsv41_standalone)
     enable_testing()

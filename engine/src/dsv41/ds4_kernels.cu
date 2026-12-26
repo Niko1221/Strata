@@ -536,7 +536,7 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
     __shared__ int bi[32];
     __shared__ int pick[16];
     const int t = blockIdx.x;
-    logits += (size_t) t * 1024;
+    logits += (size_t) t * kRouteLogitStride;
     if (bias_vl != nullptr && ((vl.w[t >> 5] >> (t & 31)) & 1u)) bias = bias_vl;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float l = logits[i];
@@ -1641,13 +1641,14 @@ __global__ void __launch_bounds__(384) route384_kernel(const float* __restrict__
         unsigned long long* grouped, int* starts, int* entries, int* ngroups, Req* req) {
     constexpr unsigned full = 0xffffffffu;
     const int i = threadIdx.x, lane = i & 31, t = i >> 5;
+    static_assert(kRouteLogitStride >= 384 && kPicks >= 6);
     __shared__ float raw[T][384];
     __shared__ unsigned long long masks[384];
     __shared__ int keys[T * 6], offset[T * 6], first_groups, first_size;
     masks[i] = 0;
     #pragma unroll
     for (int j = 0; j < T; ++j) {
-        const float z = logits[j * 1024 + i];
+        const float z = logits[j * kRouteLogitStride + i];
         raw[j][i] = sqrtf(z > 20.f ? z : log1pf(expf(z)));
     }
     __syncthreads();
@@ -1742,7 +1743,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     __shared__ int pick[16];
     __shared__ int on_cpu;
     const int t = blockIdx.x;
-    logits += (size_t) t * 1024;
+    logits += (size_t) t * kRouteLogitStride;
     if (bias_vl != nullptr && ((vl >> t) & 1u)) bias = bias_vl;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float l = logits[i];
@@ -1807,7 +1808,7 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
     __shared__ float bv[32];
     __shared__ int bi[32];
     const int t = blockIdx.x;
-    logits += (size_t) t * 1024;
+    logits += (size_t) t * kRouteLogitStride;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float l = logits[i];
         const float sp = l > 20.0f ? l : log1pf(expf(l));

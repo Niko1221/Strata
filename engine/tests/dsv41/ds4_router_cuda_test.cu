@@ -24,7 +24,7 @@ void check(cudaError_t e) {
 }
 
 struct Input {
-    float logits[6][1024], bias[384];
+    float logits[6][kRouteLogitStride], bias[384];
     unsigned long long table[384];
 };
 struct Output {
