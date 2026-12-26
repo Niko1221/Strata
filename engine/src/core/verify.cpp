@@ -4795,8 +4795,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (lay_ac.native) {
                         const auto& f_ac = lay_ac.fmt[(size_t) l];
                         if (!f_ac.had_d && f_ac.n_embd == 2048 && f_ac.n_ff == 512 &&
-                            (f_ac.d_type == 21 || f_ac.d_type == 18 || f_ac.d_type == 22) &&
-                            (f_ac.gu_type == 16 || f_ac.gu_type == 17 || f_ac.gu_type == 18 ||
+                            (f_ac.d_type == 10 || f_ac.d_type == 11 || f_ac.d_type == 12 || f_ac.d_type == 13 ||
+                             f_ac.d_type == 21 || f_ac.d_type == 18 || f_ac.d_type == 22 || f_ac.d_type == 23) &&
+                            (f_ac.gu_type == 8 || f_ac.gu_type == 10 || f_ac.gu_type == 11 || f_ac.gu_type == 12 || f_ac.gu_type == 13 ||
+#ifdef STRATA_Q6K_EXPERTS
+                             f_ac.gu_type == 14 ||
+#endif
+                             f_ac.gu_type == 16 || f_ac.gu_type == 17 || f_ac.gu_type == 18 ||
                              f_ac.gu_type == 21 || f_ac.gu_type == 22 || f_ac.gu_type == 23 || f_ac.gu_type == 29)) {
                             want_moe_ac = true;
                         }

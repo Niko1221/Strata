@@ -45,6 +45,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <set>
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 // The HIP compatibility shim maps CUDA shuffle spellings to Strata helpers.
@@ -455,7 +456,9 @@ struct HipLtState {
     std::map<HipLtCallKey, HipLtCachedAlgo> bf16_out_cache;
     uint64_t lt_launches = 0;
     uint64_t fallbacks = 0;
+    std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> tuned_shapes;
     std::set<std::tuple<strata::prefill::hipblaslt::InputType, int, int, int, int>> fallback_shapes;
+    bool summary_logged = false;
 
     ~HipLtState() {
         if (std::getenv("STRATA_HIPBLASLT_VERBOSE")) {
@@ -598,13 +601,15 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
 #endif
 
     if (from_package) {
-        // Unset or "auto": gfx11 matrix-core parts (RX 7000 discrete RDNA3 + Strix Halo / 780M / 890M gfx1150) take a matching
-        // packaged tuning table automatically unless STRATA_GFX11_DEFAULTS=0 (on RX 7900 XTX, 128K prompt +82%: 926 -> 1,687 tok/s);
-        // gfx12 parts keep the opt-in STRATA_HIPBLASLT_TABLE=on rule.
+        // Unset or "auto": gfx11 matrix-core parts (RX 7000 discrete RDNA3 + Strix Halo / 780M / 890M gfx1150) and
+        // gfx12 parts (RX 9070 / RX 9060 / R9700) take a matching packaged tuning table automatically unless their
+        // architecture default switch (STRATA_GFX11_DEFAULTS=0 / STRATA_GFX12_DEFAULTS=0) or STRATA_HIPBLASLT_TABLE=off disables it.
         const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
         const bool g11_auto = !(off11 != nullptr && off11[0] == '0') && strata::kernels::gfx_arch_is_gfx11_wmma(arch.c_str());
+        const char* off12 = std::getenv("STRATA_GFX12_DEFAULTS");
+        const bool g12_auto = !(off12 != nullptr && off12[0] == '0') && strata::kernels::gfx_arch_is_gfx12(arch.c_str());
         const bool r9700_auto = strata::core::r9700_pf_fast(device) && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_LT", true);
-        if (!table_forced && arch != "gfx1151" && !g11_auto && !r9700_auto) return nullptr;
+        if (!table_forced && arch != "gfx1151" && !g11_auto && !g12_auto && !r9700_auto) return nullptr;
         if (!table_forced && !cwsr_safe) {
             std::fprintf(stderr, "prefill gemm: gfx1103 hipBLASLt tuning table skipped because amdgpu.cwsr_enable is not 0 "
                                  "(#6132/#6574); add amdgpu.cwsr_enable=0 to kernel cmdline or set STRATA_HIPBLASLT_TABLE=on "
@@ -775,6 +780,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
                                                    state->workspace_bytes, (hipStream_t) stream);
     if (status == HIPBLAS_STATUS_SUCCESS) {
         ++state->lt_launches;
+        state->tuned_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
         return true;
     }
 
@@ -895,6 +901,9 @@ struct RocBlasState {
     std::map<std::tuple<int, int, int, int>, Pick> cache;   // (T, N, K, ldy) -> the solution to run, or the default
     uint64_t tuned_launches = 0;
     uint64_t fallbacks = 0;
+    std::set<std::tuple<int, int, int, int>> tuned_shapes;
+    std::set<std::tuple<int, int, int, int>> fallback_shapes;
+    bool summary_logged = false;
 
     ~RocBlasState() {
         if (std::getenv("STRATA_ROCBLAS_VERBOSE")) {
@@ -992,7 +1001,11 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
         }
         it = state->cache.emplace(key, pick).first;
     }
-    if (!it->second.tuned) return false;
+    if (!it->second.tuned) {
+        ++state->fallbacks;
+        state->fallback_shapes.insert(key);
+        return false;
+    }
     const float one = 1.0f, zero = 0.0f;
     const rocblas_status status = rocblas_gemm_ex(
         state->handle, rocblas_operation_transpose, rocblas_operation_none, (int) N, (int) T, (int) K, &one, W,
@@ -1001,12 +1014,14 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
         rocblas_gemm_algo_solution_index, it->second.solution, 0);
     if (status == rocblas_status_success) {
         ++state->tuned_launches;
+        state->tuned_shapes.insert(key);
         return true;
     }
     // A refusal writes nothing (the default kernel runs now).  The first one can be rocBLAS still setting up for the
     // kernel (its device workspace: seen as invalid_value once, success after); a solution refused three times is
     // dropped for this shape.
     ++state->fallbacks;
+    state->fallback_shapes.insert(key);
     if (++it->second.refusals >= 3) {
         std::fprintf(stderr, "prefill gemm: rocBLAS solution %d refused (status %d) for T=%lld N=%lld K=%lld ldy=%lld "
                              "three times; the default kernel runs for this shape\n", it->second.solution, (int) status,
@@ -1156,7 +1171,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 void Gemm::invalidate_x_cache() {
     ++x_epoch_;
 #ifdef STRATA_RTX30_CUDA
@@ -1638,6 +1653,7 @@ bool rdna2_sgemm_on(int64_t N) {
     }
     return v == 1;
 }
+
 // `have`, `want`: FP32 elements (the buffers are the instance's 2-byte tc_ buffers, sized in 2-byte elements)
 bool rdna2_grow(uint16_t*& p, int64_t& have_u16, int64_t want_f32) {
     const int64_t want = 2 * want_f32;
@@ -1649,17 +1665,67 @@ bool rdna2_grow(uint16_t*& p, int64_t& have_u16, int64_t want_f32) {
     have_u16 = want;
     return true;
 }
+// the same for a count of 16-bit elements (the FP16 copies: two bytes each)
+bool rdna2_grow_u16(uint16_t*& p, int64_t& have_u16, int64_t want) {
+    if (have_u16 >= want) return true;
+    if (p) cudaFree(p);
+    p = nullptr;
+    have_u16 = 0;
+    if (cudaMalloc((void**) &p, (size_t) want * 2) != cudaSuccess) { (void) cudaGetLastError(); p = nullptr; return false; }
+    have_u16 = want;
+    return true;
+}
 constexpr int64_t kRdna2SliceF32 = 32ll << 20;   // 128 MiB of FP32 activations per slice
 }  // namespace
+
+void Gemm::log_tuning_summary_once() {
+#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+    if (auto* st = static_cast<HipLtState*>(hipblaslt_state_); st != nullptr && !st->summary_logged) {
+        const size_t n_tuned = st->tuned_shapes.size();
+        const size_t n_fall = st->fallback_shapes.size();
+        const size_t n_tot = n_tuned + n_fall;
+        if (n_tot > 0) {
+            st->summary_logged = true;
+            std::fprintf(stderr,
+                         "prefill gemm: hipBLASLt tuning: %zu of %zu shapes tuned (%zu fallback shapes, %llu tuned launches, %llu fallbacks)\n",
+                         n_tuned, n_tot, n_fall, (unsigned long long) st->lt_launches, (unsigned long long) st->fallbacks);
+        }
+    }
+#endif
+#if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
+    if (auto* st = static_cast<RocBlasState*>(rocblas_state_); st != nullptr && !st->summary_logged) {
+        const size_t n_tuned = st->tuned_shapes.size();
+        const size_t n_fall = st->fallback_shapes.size();
+        const size_t n_tot = n_tuned + n_fall;
+        if (n_tot > 0) {
+            st->summary_logged = true;
+            std::fprintf(stderr,
+                         "prefill gemm: rocBLAS tuning: %zu of %zu shapes tuned (%zu fallback shapes, %llu tuned launches, %llu fallbacks)\n",
+                         n_tuned, n_tot, n_fall, (unsigned long long) st->tuned_launches, (unsigned long long) st->fallbacks);
+        }
+    }
+#endif
+}
 
 // Y^T[N, T] (+)= W[N, K] . X^T[K, T] as SGEMMs on FP32 copies; false: not this card / shape, or no buffers (the caller
 // runs its native GEMM, nothing was written)
 bool Gemm::hip_sgemm_copy(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                          float beta, bool bf16) {
-    if (K <= 0) return false;
+                          float beta, bool bf16, bool force) {
+    if (K <= 0 || T <= 0 || N <= 0) return false;
     const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(T, kRdna2SliceF32 / K));
-    // growing frees a buffer an earlier GEMM on this stream may still read (as the sm_60 FP32 route does)
-    if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * rows * K) (void) hipStreamSynchronize((hipStream_t) stream_);
+    const bool grow_w = tc_w_elems_ < 2 * N * K;
+    const bool grow_x = tc_x_elems_ < 2 * rows * K;
+    if (grow_w || grow_x) {
+        if (force) {
+            const int64_t w_more = grow_w ? (2 * N * K - tc_w_elems_) * 2 : 0;
+            const int64_t x_more = grow_x ? (2 * rows * K - tc_x_elems_) * 2 : 0;
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+            if ((int64_t) free_b < w_more + x_more + (16ll << 20)) return false;
+        }
+        // growing frees a buffer an earlier GEMM on this stream may still read (as the sm_60 FP32 route does)
+        (void) hipStreamSynchronize((hipStream_t) stream_);
+    }
     if (!rdna2_grow(tc_w_, tc_w_elems_, N * K) || !rdna2_grow(tc_x_, tc_x_elems_, rows * K)) return false;
     float* const wf = reinterpret_cast<float*>(tc_w_);
     float* const xf = reinterpret_cast<float*>(tc_x_);
@@ -1669,17 +1735,75 @@ bool Gemm::hip_sgemm_copy(const uint16_t* X, const uint16_t* W, float* Y, int64_
         const int64_t n = std::min<int64_t>(rows, T - t0);
         rdna2_widen(X + t0 * K, xf, n * K, bf16, (cudaStream_t) stream_);
         // every slice is a disjoint block of Y, so each gets the caller's beta
-        ck(hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf,
-                        (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
-           "hipblasSgemm (FP32 copy)");
+        const hipblasStatus_t st = hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n,
+                                                (int) K, &alpha, wf, (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy);
+        if (st != HIPBLAS_STATUS_SUCCESS) {
+            if (force && t0 == 0) return false;
+            ck(st, "hipblasSgemm (FP32 copy)");
+        }
     }
     return true;
 }
 
 bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                       float beta, bool bf16) {
-    if (K <= 0 || !rdna2_sgemm_on(N)) return false;
-    return hip_sgemm_copy(X, W, Y, T, N, K, ldy, beta, bf16);
+                       float beta, bool bf16, bool force) {
+    if (K <= 0 || T <= 0 || N <= 0 || !(force || rdna2_sgemm_on(N))) return false;
+    return hip_sgemm_copy(X, W, Y, T, N, K, ldy, beta, bf16, force);
+}
+
+bool Gemm::bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                          int64_t ldy, float beta, int64_t ldx) {
+    if (f16_io_ || (ldx != 0 && ldx != K)) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    return rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, true, true);
+}
+
+bool Gemm::bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                         int64_t ldy, int64_t ldx) {
+    if (f16_io_ || (ldx != 0 && ldx != K)) return false;
+    if (T <= 0 || N <= 0 || K <= 0) return false;
+    if (ldy <= 0) ldy = N;
+    if (ldy < N) return false;
+    const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(T, kRdna2SliceF32 / K));
+    const bool grow_w = tc_w_elems_ < N * K;
+    const bool grow_x = tc_x_elems_ < rows * K;
+    if (grow_w || grow_x) {
+        const int64_t w_more = grow_w ? (N * K - tc_w_elems_) * 2 : 0;
+        const int64_t x_more = grow_x ? (rows * K - tc_x_elems_) * 2 : 0;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        if ((int64_t) free_b < w_more + x_more + (16ll << 20)) return false;
+        (void) hipStreamSynchronize((hipStream_t) stream_);
+    }
+    if (!rdna2_grow_u16(tc_w_, tc_w_elems_, N * K) || !rdna2_grow_u16(tc_x_, tc_x_elems_, rows * K)) return false;
+    bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W, reinterpret_cast<__half*>(tc_w_), N * K);
+    for (int64_t t0 = 0; t0 < T; t0 += rows) {
+        const int64_t n = std::min<int64_t>(rows, T - t0);
+        bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(X + t0 * K, reinterpret_cast<__half*>(tc_x_), n * K);
+        f16_inplace(tc_x_, tc_w_, Y + t0 * ldy, n, N, K, ldy);
+    }
+    return true;
+}
+
+void Gemm::release_sgemm_scratch() {
+    if (tc_w_ == nullptr && tc_x_ == nullptr) return;
+    (void) hipStreamSynchronize((hipStream_t) stream_);
+    if (tc_w_ != nullptr) { (void) cudaFree(tc_w_); tc_w_ = nullptr; tc_w_elems_ = 0; }
+    if (tc_x_ != nullptr) { (void) cudaFree(tc_x_); tc_x_ = nullptr; tc_x_elems_ = 0; }
+}
+#else
+void Gemm::log_tuning_summary_once() {}
+bool Gemm::bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                          int64_t ldy, float beta, int64_t ldx) {
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) ldx;
+    return false;
+}
+void Gemm::release_sgemm_scratch() {}
+bool Gemm::bf16_f16o_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                         int64_t ldy, int64_t ldx) {
+    (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) ldx;
+    return false;
 }
 #endif
 
@@ -2524,7 +2648,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         float* x_sc_ptr = nullptr;
         constexpr size_t kMaxW8A8XCache = 48ull << 20;
         if (x_need <= kMaxW8A8XCache) {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
             const uint64_t cur_epoch = x_epoch_;
 #else
             const uint64_t cur_epoch = 0;

@@ -1273,9 +1273,9 @@ bool gdn_conv_recurrence_fused_aux(float* history, const float* qkv, const float
                                    int64_t qkv_ld = 0, int64_t z_ld = 0, bool qkv_bf16 = false, bool z_bf16 = false);
 namespace {
 #endif
-// STRATA_PF_SG_DOT (CUDA opt-in =1, default 0): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg.
+// STRATA_PF_SG_DOT (CUDA & HIP wave32 opt-in =1, default 0): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg (#9039 piece 12).
 [[maybe_unused]] inline bool pf_sg_dot() {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #ifdef STRATA_RTX30_CUDA
     static const int env = [] {
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -2020,6 +2020,7 @@ struct Prefill::Impl {
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
     uint16_t* attn_h = nullptr;
+    int16_t* q_lo = nullptr;
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
     PinnedUpload steps_up;
@@ -3704,6 +3705,9 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
             m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         }
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+        m.q_lo = strata::kernels::qsa_prompt_attn_rdna2_enabled() ? b.take<int16_t>(T * kQW, ok) : nullptr;
+#endif
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -5135,6 +5139,59 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
     if (transient_w) gm.set_bf16_nocache(false);
     return true;
+}
+inline bool gfx906_hc_f32() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] { const char* e = std::getenv("STRATA_GFX906_HC_F32"); return e != nullptr && e[0] == '1'; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool hc_sgemm_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, const uint16_t* X_lo, float* Y,
+                          int64_t T, int64_t N, int64_t K, int64_t ldx, bool x_f16) {
+    if (T < 2560) return false;
+    if (!gfx906_hc_f32() || X_lo != nullptr || x_f16) return false;
+    if (w->q8_scale != nullptr || w->kind != core::WeightKind::Bf16InF32 || !w->data || w->ne1 != N || w->ne0 != K) return false;
+    if (ldx != 0 && ldx != K) return false;
+    return gm.bf16_sgemm_f32(X, (const uint16_t*) w->data, Y, T, N, K, 0, 0.0f, ldx);
+}
+inline bool gfx906_hc_f16() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] { const char* e = std::getenv("STRATA_GFX906_HC_F16"); return e != nullptr && e[0] == '1'; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool hc_f16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, const uint16_t* X_lo, float* Y,
+                        int64_t T, int64_t N, int64_t K, int64_t ldx, bool x_f16) {
+    if (T < 64) return false;
+    if (!gfx906_hc_f16() || X_lo != nullptr || x_f16) return false;
+    if (w->q8_scale != nullptr || w->kind != core::WeightKind::Bf16InF32 || !w->data || w->ne1 != N || w->ne0 != K) return false;
+    if (ldx != 0 && ldx != K) return false;
+    return gm.bf16_f16o_f32(X, (const uint16_t*) w->data, Y, T, N, K, 0, ldx);
+}
+inline bool gfx906_hc_inject() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool on = [] { const char* e = std::getenv("STRATA_GFX906_HC_INJECT"); return e != nullptr && e[0] == '1'; }();
+    return on;
+#else
+    return false;
+#endif
+}
+inline bool hc_inject4_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, const uint16_t* X_lo, float* Y,
+                            int64_t T, int64_t ldx, bool x_f16, void* stream) {
+    (void) gm;
+#if defined(STRATA_HIP_GFX906)
+    if (!gfx906_hc_inject() || X_lo != nullptr || x_f16) return false;
+    if (w->q8_scale != nullptr || w->kind != core::WeightKind::Bf16InF32 || !w->data || w->ne0 != D || w->ne1 != HC) return false;
+    if (ldx < D) return false;
+    return gr_inject4(X, ldx, (const uint16_t*) w->data, Y, T, stream);
+#else
+    (void) w; (void) X; (void) X_lo; (void) Y; (void) T; (void) ldx; (void) x_f16; (void) stream;
+    return false;
+#endif
 }
 
 }  // namespace
@@ -6863,7 +6920,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
 #endif
                 if (!hdown_silu) {
-                    if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                    if (!hcd && !hdown &&
+                        !hc_f16_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T, LR, D, ldx != D ? ldx : 0, xf16) &&
+                        !hc_sgemm_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T, LR, D, ldx != D ? ldx : 0, xf16) &&
+                        !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                     gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 }
                 pt.mark(kPfHcUp, cs);
@@ -6970,7 +7030,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                if (!upmixed &&
+                    !hc_f16_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T, D, LR, 0, false) &&
+                    !hc_sgemm_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T, D, LR, 0, false) &&
+                    !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
@@ -7008,7 +7071,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     inj_ready = status == Gemm::Inject::ready;
                 }
 #endif
-                if (!hcd && !inj_ready && !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd && !inj_ready &&
+                    !hc_inject4_proj(m.gemm, wi, m.xn16, m.xn16_lo, inj_cur, T, ldx, xf16, m.cs) &&
+                    !bf16_proj(m.gemm, wi, m.xn16, inj_cur, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 inj_ready = false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
@@ -7892,24 +7957,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          qsa_fuse_nr() ? "on" : "off", gated ? "on" : "off");
                         }
                     }
-                    // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
-                    // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
-                    // queries a batch in the same scratch; any refusal or launch failure runs the loop below
-                    if (!gated && !pruned_rows && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.attn, T, m.cs)))
-#if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
-                        if (!(strata::kernels::pattn_mode() != 0 &&
-                              strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
-                                                               (uint64_t) m.attn_batch *
-                                                                   strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
-                                                               m.attn, T, m.cs)))
+                    // STRATA_PATTN_SM60=1 (or STRATA_PATTN_GATED=1 on HIP RDNA2, #10133) + STRATA_RDNA2_PA_I8=1 (#11425 INT8 prompt attn)
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+                    const bool rdna2_attn = m.q_lo && !gated && !pruned_rows && !old_attn && !st.kv_rot && !st.kv_hybrid &&
+                        strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, m.q_lo, pools, m.sel_ids, m.steps_dev,
+                                                               m.cap, s, m.attn, T, m.cs);
+#else
+                    constexpr bool rdna2_attn = false;
 #endif
-                        for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
-                            const int64_t nb = std::min(m.attn_batch, T - t0);
-                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
-                                                                   m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
-                                                                   s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
+                    if (!gated && !pruned_rows && !rdna2_attn && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                                        m.attn, T, m.cs))) {
+                        bool pattn_done = false;
+#if !defined(STRATA_GPU_METAL)   // qsa_pattn.cu is in the CUDA / HIP kernel library only
+                        if (strata::kernels::pattn_mode() != 0) {
+                            const uint64_t sc_f = (uint64_t) m.attn_batch *
+                                                  strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s);
+                            if (!st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                                strata::kernels::qsa_pattn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                       m.attn_scratch, sc_f, m.Qf, false, m.attn_h,
+                                                                       ld_a > 0 ? ld_a : ZV, T, m.cs)) {
+                                pattn_done = true;
+                                gated = true;
+                            } else if (strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                        m.attn_scratch, sc_f, m.attn, T, m.cs)) {
+                                pattn_done = true;
+                            }
                         }
+#endif
+                        if (!pattn_done) {
+                            for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
+                                const int64_t nb = std::min(m.attn_batch, T - t0);
+                                strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
+                                                                       m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
+                                                                       s, m.attn_scratch, m.attn + t0 * kQW, nb, m.cs);
+                            }
+                        }
+                    }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
@@ -11396,6 +11479,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         std::fprintf(stderr, "strata prefill: GDN_HASH %s\n", line.c_str());
     }
+    m.gemm.log_tuning_summary_once();
+    if (gfx906_hc_f32() || gfx906_hc_f16()) m.gemm.release_sgemm_scratch();
     return true;
 }
 
@@ -12164,7 +12249,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             }
             hcd = true;
         }
-        if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T_s, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
+        if (!hcd && !hdown &&
+            !hc_f16_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T_s, LR, D, ldx != D ? ldx : 0, xf16) &&
+            !hc_sgemm_proj(m.gemm, wd, m.xn16, m.xn16_lo, m.lo, T_s, LR, D, ldx != D ? ldx : 0, xf16) &&
+            !bf16_proj(m.gemm, wd, m.xn16, m.lo, T_s, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
             return false;
         gr_silu(m.lo, m.lo16, T_s, cs, m.lo16_lo);
         bool upmixed = false;
@@ -12174,8 +12262,13 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, R_s, m.grs, (const float*) wn->data,
                                mixed_out, mixed_bf_out, mixed_h_out, T_s, cs);
         }
-        if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T_s, su, err, 0, m.lo16_lo, 0, cs)) return false;
-        if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, inj_out, T_s, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
+        if (!upmixed &&
+            !hc_f16_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T_s, D, LR, 0, false) &&
+            !hc_sgemm_proj(m.gemm, wu, m.lo16, m.lo16_lo, m.gated, T_s, D, LR, 0, false) &&
+            !bf16_proj(m.gemm, wu, m.lo16, m.gated, T_s, su, err, 0, m.lo16_lo, 0, cs)) return false;
+        if (!hcd &&
+            !hc_inject4_proj(m.gemm, wi, m.xn16, m.xn16_lo, inj_out, T_s, ldx, xf16, cs) &&
+            !bf16_proj(m.gemm, wi, m.xn16, inj_out, T_s, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
             return false;
         if (!upmixed) {
             if (gr_unfused()) gr_mix(m.xn, m.gated, mixed_out, mixed_bf_out, T_s, cs, mixed_h_out, mixed_bf_lo_out);

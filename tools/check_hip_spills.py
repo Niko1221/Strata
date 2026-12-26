@@ -323,7 +323,14 @@ def main(argv: list[str] | None = None) -> int:
 
     objdump = find_llvm_tool("llvm-objdump", args.rocm, args.objdump)
     readelf = find_llvm_tool("llvm-readelf", args.rocm, args.readelf)
-    cxxfilt = find_llvm_tool("llvm-cxxfilt", args.rocm, args.cxxfilt) or shutil.which("c++filt")
+    exe = ".exe" if os.name == "nt" else ""
+    cxxfilt = find_llvm_tool("llvm-cxxfilt", args.rocm, args.cxxfilt)
+    if not cxxfilt and readelf:
+        sibling = Path(readelf).parent / f"llvm-cxxfilt{exe}"
+        if sibling.is_file():
+            cxxfilt = str(sibling)
+    if not cxxfilt:
+        cxxfilt = shutil.which("c++filt")
     if not readelf:
         print("check_hip_spills: llvm-readelf not found (set --rocm or --readelf); skipping", file=sys.stderr)
         return 77
@@ -393,11 +400,20 @@ def main(argv: list[str] | None = None) -> int:
     hot_re = re.compile(r"(attn_chunk|native_gu|native_down|fused_gr|rdna_gr|gr_down|gr_up|moe_|prompt_attn|qsa_)")
     violations: list[tuple[dict, int]] = []
     known = 0
+    sibling_arch = {
+        "gfx1030": "gfx1031", "gfx1032": "gfx1031",
+        "gfx1101": "gfx1100", "gfx1102": "gfx1100", "gfx1103": "gfx1100",
+        "gfx1150": "gfx1151", "gfx1152": "gfx1151",
+        "gfx1200": "gfx1201",
+    }
     for r in final_rows:
         if args.allow_hot_only and not hot_re.search(r["demangled"]):
             continue
         allowed = args.max_vgpr_spill
-        arch_base = baseline.get(r["arch"], {})
+        arch_base = baseline.get(r["arch"])
+        if arch_base is None and r["arch"] in sibling_arch:
+            arch_base = baseline.get(sibling_arch[r["arch"]], {})
+        arch_base = arch_base or {}
         if r["demangled"] in arch_base:
             allowed = max(allowed, int(arch_base[r["demangled"]]))
         if r["vgpr_spill"] > allowed:
