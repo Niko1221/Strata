@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <climits>
+#include <type_traits>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -534,7 +536,7 @@ __global__ void __launch_bounds__(512) route_kernel(const float* __restrict__ lo
     __shared__ int bi[32];
     __shared__ int pick[16];
     const int t = blockIdx.x;
-    logits += (size_t) t * 1024;
+    logits += (size_t) t * kRouteLogitStride;
     if (bias_vl != nullptr && ((vl.w[t >> 5] >> (t & 31)) & 1u)) bias = bias_vl;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float l = logits[i];
@@ -1621,6 +1623,114 @@ __global__ void combine_kernel(const float* __restrict__ ed, const float* __rest
     out[(size_t) t * dim + e] = a;
 }
 
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+__device__ __forceinline__ int route_warp_max(int value) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffu, value);
+#else
+    for (int d = 16; d; d >>= 1) value = max(value, __shfl_xor_sync(0xffffffffu, value, d));
+    return value;
+#endif
+}
+
+// One block selects the whole window's top six, then groups in first-occurrence order.
+// Each resident expert has a distinct slot, so its ID is also a key for the grouping.
+template<int T>
+__global__ void __launch_bounds__(384) route384_kernel(const float* __restrict__ logits, const float* bias,
+        float scale, const unsigned long long* table, int* ids, float* weights, unsigned long long* plan,
+        unsigned long long* grouped, int* starts, int* entries, int* ngroups, Req* req) {
+    constexpr unsigned full = 0xffffffffu;
+    const int i = threadIdx.x, lane = i & 31, t = i >> 5;
+    static_assert(kRouteLogitStride >= 384 && kPicks >= 6);
+    __shared__ float raw[T][384];
+    __shared__ unsigned long long masks[384];
+    __shared__ int keys[T * 6], offset[T * 6], first_groups, first_size;
+    masks[i] = 0;
+    #pragma unroll
+    for (int j = 0; j < T; ++j) {
+        const float z = logits[j * kRouteLogitStride + i];
+        raw[j][i] = sqrtf(z > 20.f ? z : log1pf(expf(z)));
+    }
+    __syncthreads();
+    if (t < T) {
+        int score[12], chosen[6];
+        float sum = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 12; ++j) {
+            const int e = j * 32 + lane;
+            const float v = raw[t][e] + bias[e];
+            // Signed integer order for a warp max. Tie both zeros and exclude NaNs and -inf.
+            const int b = v == 0.f ? 0 : __float_as_int(v);
+            score[j] = v >= -FLT_MAX ? (b < 0 ? b ^ 0x7fffffff : b) : INT_MIN;
+        }
+        #pragma unroll 1
+        for (int j = 0; j < 6; ++j) {
+            int best = INT_MIN, id = INT_MAX;
+            #pragma unroll
+            for (int a = 0; a < 12; ++a)
+                if (score[a] > best) best = score[a], id = 32 * a + lane;
+            const int high = route_warp_max(best);
+            int pick = -route_warp_max(best == high ? -id : -INT_MAX);
+            if (pick >= 384) {
+                if (lane == 0) pick = route_fallback_pick(chosen, j, 384);
+                pick = __shfl_sync(full, pick, 0);
+            }
+            chosen[j] = pick;
+            sum += raw[t][pick];
+            #pragma unroll
+            for (int a = 0; a < 12; ++a)
+                if (32 * a + lane == pick) score[a] = __float_as_int(-FLT_MAX) ^ 0x7fffffff;
+        }
+        if (lane < 6) {
+            const int id = chosen[lane], p = t * 6 + lane, e = t * kPicks + lane;
+            const float weight = raw[t][id] / (sum + 1e-20f) * scale;
+            ids[e] = id;
+            weights[e] = weight;
+            plan[e] = table[id];
+            if (req != nullptr) {
+                req->ids[t][lane] = id;
+                req->w[t][lane] = weight;
+            }
+            keys[p] = id;
+            atomicOr(&masks[id], 1ull << p);
+        }
+    }
+    __syncthreads();
+
+    // A bit per dense [T,6] position. Only the first occurrence contributes to the
+    // prefix sums. At most 36 entries span two warps, with lane 63 writing the totals.
+    const unsigned long long matches = i < 6 * T ? masks[keys[i]] : 0;
+    const int first = __ffsll(matches) - 1, n = __popcll(matches);
+    const bool leader = i == first;
+    const unsigned leaders = __ballot_sync(full, leader);
+    int before = __popc(leaders & ((1u << lane) - 1)), end = leader ? n : 0;
+    #pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        const int other = __shfl_up_sync(full, end, d);
+        if (lane >= d) end += other;
+    }
+    if (i == 31) {
+        first_groups = __popc(leaders);
+        first_size = end;
+    }
+    __syncthreads();
+    if (t == 1) {
+        before += first_groups;
+        end += first_size;
+    }
+    if (leader) {
+        grouped[before] = table[keys[i]];
+        starts[before] = offset[i] = end - n;
+    }
+    if (i == 63) {
+        *ngroups = before;
+        starts[before] = end;
+    }
+    __syncthreads();
+    if (matches) entries[offset[first] + __popcll(matches & ((1ull << i) - 1))] = (i / 6) * kPicks + i % 6;
+}
+#endif
+
 __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restrict__ logits,
                                                             const float* __restrict__ bias, int n, int k,
                                                             float route_scale, const unsigned long long* __restrict__ vram,
@@ -1633,7 +1743,7 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     __shared__ int pick[16];
     __shared__ int on_cpu;
     const int t = blockIdx.x;
-    logits += (size_t) t * 1024;
+    logits += (size_t) t * kRouteLogitStride;
     if (bias_vl != nullptr && ((vl >> t) & 1u)) bias = bias_vl;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float l = logits[i];
@@ -1698,7 +1808,7 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
     __shared__ float bv[32];
     __shared__ int bi[32];
     const int t = blockIdx.x;
-    logits += (size_t) t * 1024;
+    logits += (size_t) t * kRouteLogitStride;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float l = logits[i];
         const float sp = l > 20.0f ? l : log1pf(expf(l));
@@ -2183,6 +2293,28 @@ attnsplit::AttnSplitScratch split_scratch(cudaStream_t s, int heads) {
     return sc;
 }
 }  // namespace
+
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+bool route_window384(const float* logits, const float* bias, int rows, float scale, const unsigned long long* table,
+                     int* ids, float* weights, unsigned long long* plan, unsigned long long* grouped, int* starts,
+                     int* entries, int* ngroups, Req* req, unsigned seq, int na0, int na1, cudaStream_t s) {
+    auto run = [&](auto count) {
+        constexpr int T = decltype(count)::value;
+        strata_ds4_launch(route384_kernel<T>, 1, 384, 0, s, logits, bias, scale, table, ids, weights, plan, grouped,
+                          starts, entries, ngroups, req);
+    };
+    switch (rows) {
+        case 2: run(std::integral_constant<int, 2>{}); break;
+        case 3: run(std::integral_constant<int, 3>{}); break;
+        case 4: run(std::integral_constant<int, 4>{}); break;
+        case 5: run(std::integral_constant<int, 5>{}); break;
+        case 6: run(std::integral_constant<int, 6>{}); break;
+        default: return false;
+    }
+    if (req != nullptr) strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, rows, seq, na0, na1);
+    return true;
+}
+#endif
 
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,

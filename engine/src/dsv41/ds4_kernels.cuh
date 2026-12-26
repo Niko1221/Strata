@@ -15,6 +15,7 @@
 
 namespace strata::ds4 {
 
+constexpr int kRouteLogitStride = 1024;  // floats between gate rows, independent of the expert count
 constexpr int kWin = 16;      // tokens a window takes at most (the EXL3 GEMV's activations per job)
 constexpr int kPicks = 8;     // routed experts a token can take at most
 
@@ -96,7 +97,7 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 /// the token, window and chunk paths get the same bits.
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
 
-/// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows 1024 apart), the top `k` of scores + bias;
+/// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows kRouteLogitStride apart), the top `k` of scores + bias;
 /// weights from the unbiased scores, normalized to sum 1 (+1e-20) and times route_scale -> idx[t][i], w[t][i] (rows
 /// kPicks apart).  Rows of image tokens (bit t of vl) take bias_vl instead (training's noaux_tc_for_vl).
 constexpr int kVlRows = 8192;
@@ -239,6 +240,13 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0);
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+/// CUDA top-6 and grouping for 384 distinct, resident expert slots. Returns false without launching
+/// outside 2..6 rows. As in route_publish, only the lead device publishes to the mailbox.
+bool route_window384(const float* logits, const float* bias, int rows, float scale, const unsigned long long* table,
+                     int* ids, float* weights, unsigned long long* plan, unsigned long long* grouped, int* starts,
+                     int* entries, int* ngroups, Req* req, unsigned seq, int na0, int na1, cudaStream_t s);
+#endif
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
