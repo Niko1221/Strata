@@ -2705,8 +2705,12 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_f16_s8_ke
     const int sub_id = (threadIdx.x >> 3);
     const int sl = threadIdx.x & 7;
     const int64_t bstride = (int64_t) gridDim.x * (SCORE_WARPS * 4);
-    for (int64_t b = (int64_t) blockIdx.x * (SCORE_WARPS * 4) + sub_id; b <= top && b < max_blocks; b += bstride) {
-        const float* p = pooled + b * IDX_DIM + sl * 16;
+    const int64_t b_limit = top < max_blocks ? top + 1 : max_blocks;
+    for (int64_t b_base = (int64_t) blockIdx.x * (SCORE_WARPS * 4); b_base < b_limit; b_base += bstride) {
+        const int64_t b = b_base + sub_id;
+        const bool b_valid = b < b_limit;
+        const int64_t b_load = b_valid ? b : 0;
+        const float* p = pooled + b_load * IDX_DIM + sl * 16;
         const float4 f0 = *reinterpret_cast<const float4*>(p);
         const float4 f1 = *reinterpret_cast<const float4*>(p + 4);
         const float4 f2 = *reinterpret_cast<const float4*>(p + 8);
@@ -2719,9 +2723,25 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_f16_s8_ke
         };
         for (int qi = 0; qi < nq; ++qi) {
             const int64_t n_bid = s_nbid[qi];
-            if (b > n_bid) continue;
+            const bool active = b_valid && b <= n_bid;
+            const bool is_dead = active && b == n_bid;
             float score = 0.0f;
-            if (b == n_bid) {
+            const __half2* qh = qs_h + qi * IDX_HEADS * (IDX_DIM / 2) + sl * 8;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const __half2* qhp = qh + h * (IDX_DIM / 2);
+                __half2 p0 = __hfma2(kp[1], qhp[1], __hmul2(kp[0], qhp[0]));
+                __half2 p1 = __hfma2(kp[3], qhp[3], __hmul2(kp[2], qhp[2]));
+                p0 = __hfma2(kp[5], qhp[5], __hfma2(kp[4], qhp[4], p0));
+                p1 = __hfma2(kp[7], qhp[7], __hfma2(kp[6], qhp[6], p1));
+                const __half2 pp = __hadd2(p0, p1);
+                float d = __half2float(__low2half(pp)) + __half2float(__high2half(pp));
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+                score += d > 0.0f ? d : 0.0f;
+            }
+            if (__any_sync(0xffffffffu, is_dead)) {
+                float dead_score = 0.0f;
                 const float* qf = q_idx + qi * IDX_HEADS * IDX_DIM + sl * 16;
                 const float* df = dead + sl * 16;
 #pragma unroll
@@ -2731,26 +2751,12 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_f16_s8_ke
                     for (int k = 0; k < 16; ++k) d += df[k] * qf[h * IDX_DIM + k];
 #pragma unroll
                     for (int o = 4; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-                    score += d > 0.0f ? d : 0.0f;
+                    dead_score += d > 0.0f ? d : 0.0f;
                 }
-                if (sl == 0 && s_nkv[qi] % R != 0) score += 1e9f;
-            } else {
-                const __half2* qh = qs_h + qi * IDX_HEADS * (IDX_DIM / 2) + sl * 8;
-#pragma unroll
-                for (int h = 0; h < IDX_HEADS; ++h) {
-                    const __half2* qhp = qh + h * (IDX_DIM / 2);
-                    __half2 p0 = __hfma2(kp[1], qhp[1], __hmul2(kp[0], qhp[0]));
-                    __half2 p1 = __hfma2(kp[3], qhp[3], __hmul2(kp[2], qhp[2]));
-                    p0 = __hfma2(kp[5], qhp[5], __hfma2(kp[4], qhp[4], p0));
-                    p1 = __hfma2(kp[7], qhp[7], __hfma2(kp[6], qhp[6], p1));
-                    const __half2 pp = __hadd2(p0, p1);
-                    float d = __half2float(__low2half(pp)) + __half2float(__high2half(pp));
-#pragma unroll
-                    for (int o = 4; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
-                    score += d > 0.0f ? d : 0.0f;
-                }
+                if (sl == 0 && s_nkv[qi] % R != 0) dead_score += 1e9f;
+                if (is_dead) score = dead_score;
             }
-            if (sl == 0) out[qi * max_blocks + b] = score;
+            if (active && sl == 0) out[qi * max_blocks + b] = score;
         }
     }
 }
