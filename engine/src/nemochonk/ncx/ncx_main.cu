@@ -25,6 +25,10 @@
 #include "ncx_sm120.hpp"
 #include "ncx_vision.hpp"
 #include "nc_pdl.cuh"
+#if !defined(STRATA_USE_HIP)
+#include <cublasLt.h>
+#endif
+#include <type_traits>
 
 #ifndef NCX_VERSION
 #define NCX_VERSION "0.2.35-ncx"
@@ -522,6 +526,8 @@ struct Engine {
         for (uint8_t* p : d_hip_colw2_layers) { if (p) (void)cudaFree(p); }
         d_hip_colw2_layers.clear();
         if (d_hip_colw2_ptrs) { (void)cudaFree(d_hip_colw2_ptrs); d_hip_colw2_ptrs = nullptr; }
+#else
+        if (prefill_lt) (void)cublasLtDestroy(prefill_lt);
 #endif
         if (arch_ready) (void)cudaDeviceSynchronize();
     }
@@ -559,6 +565,9 @@ struct Engine {
     cudaEvent_t ev_da = nullptr, ev_db = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
     cublasHandle_t cb = nullptr;
+#if !defined(STRATA_USE_HIP)
+    cublasLtHandle_t prefill_lt = nullptr;
+#endif
     std::vector<Layer> L;
     QLin lm_head;
     bf16 *final_norm = nullptr, *ones768 = nullptr;
@@ -1436,10 +1445,42 @@ struct Engine {
 #endif
         return nullptr;
     }
+#if !defined(STRATA_USE_HIP)
+    // With split K, changing the number of prompt rows can change how partial
+    // dot products are rounded, even for token zero. Exclude all such reductions
+    // for reproducibility runs. The layouts describe W^T X in column-major order.
+    void prefill_projection(const bf16* x, const bf16* w, void* y, cudaDataType_t out, int M, int N, int K) {
+        cublasLtMatrixLayoutOpaque_t weights, input, output;
+        cublasLtMatmulDescOpaque_t op;
+        cublasLtMatmulPreferenceOpaque_t pref;
+        cublasLtMatmulHeuristicResult_t plan;
+        const cublasOperation_t transpose = CUBLAS_OP_T;
+        const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+        const float one = 1.f, zero = 0.f;
+        int count = 0;
+        auto check = [&](cublasStatus_t status) {
+            if (status != CUBLAS_STATUS_SUCCESS) {
+                std::fprintf(stderr, "[ncx] no-split prefill failed (M=%d N=%d K=%d, cuBLASLt status %d)\n", M, N, K, (int)status);
+                std::exit(2);
+            }
+        };
+        check(cublasLtMatrixLayoutInit(&weights, CUDA_R_16BF, K, N, K));
+        check(cublasLtMatrixLayoutInit(&input, CUDA_R_16BF, K, M, K));
+        check(cublasLtMatrixLayoutInit(&output, out, N, M, N));
+        check(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        check(cublasLtMatmulDescSetAttribute(&op, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)));
+        check(cublasLtMatmulPreferenceInit(&pref));
+        check(cublasLtMatmulPreferenceSetAttribute(&pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask)));
+        check(cublasLtMatmulAlgoGetHeuristic(prefill_lt, &op, &weights, &input, &output, &output, &pref, 1, &plan, &count));
+        if (!count) check(CUBLAS_STATUS_NOT_SUPPORTED);
+        check(cublasLtMatmul(prefill_lt, &op, &one, w, &weights, x, &input, &zero, y, &output, y, &output,
+                             &plan.algo, nullptr, 0, st));
+    }
+#endif
     void bf16_linear(const bf16* x, const bf16* w, bf16* y, int M, int N, int K) {
 #if defined(STRATA_USE_HIP)
         static const bool hip_f16_bf = !(std::getenv("NCX_F16_TRUNK") && std::atoi(std::getenv("NCX_F16_TRUNK")) == 0);
-        if (hip_f16_bf && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
+        if (hip_f16_bf && w != d_wscratch && arch.cls == ncx::ArchClass::RDNA2 && M > 8 && M <= Tcap && xs.h && (K & 7) == 0 && (size_t)N * (size_t)K <= wscratch_elems) {
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)N * (size_t)K));
             const size_t h_cap = (size_t)Tcap * TOPK * IDIM;
             const size_t a16_off = ((((size_t)M * (size_t)K + 1u) / 2u) + 15u) & ~(size_t)15u;
@@ -1465,10 +1506,15 @@ struct Engine {
                 }
             }
         }
+#else
+        if (prefill_lt && M > 8) return prefill_projection(x, w, y, CUDA_R_16BF, M, N, K);
 #endif
         nc_bf16_linear(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, true));
     }
     void bf16_linear(const bf16* x, const bf16* w, float* y, int M, int N, int K) {
+#if !defined(STRATA_USE_HIP)
+        if (prefill_lt && M > 8) return prefill_projection(x, w, y, CUDA_R_32F, M, N, K);
+#endif
         nc_bf16_linear_f32(cb, x, w, y, M, N, K, st, bf16_f32_scratch(w, M, N, K, false));
     }
 
@@ -1597,7 +1643,7 @@ struct Engine {
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
             if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
             ncx::launch_dequant_qsub(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, d_wscratch, st);
-            nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
+            bf16_linear(x, d_wscratch, y, M, w.N, w.K);
             return;
         }
         if (w.q && dp4a_ready(M, w.K)) {
@@ -1618,7 +1664,7 @@ struct Engine {
 #endif
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
             ncx::launch_dequant_q8(w.q, w.sc, w.N, w.K, w.fwht, d_wscratch, st);
-            nc_bf16_linear(cb, x, d_wscratch, y, M, w.N, w.K, st);
+            bf16_linear(x, d_wscratch, y, M, w.N, w.K);
         }
     }
     // y = W relu2(x): the activation of the shared / dense expert middle layer fused into the GEMV when possible
@@ -2256,6 +2302,18 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_emb_done, cudaEventDisableTiming));
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "cublasCreate failed\n"); return false; }
+    if (const char* no_split = std::getenv("NCX_PREFILL_NO_SPLIT_K"); no_split && std::atoi(no_split)) {
+#if !defined(STRATA_USE_HIP)
+        if (arch.sm < 80 || cublasLtCreate(&prefill_lt) != CUBLAS_STATUS_SUCCESS) {
+            std::fprintf(stderr, "[ncx] NCX_PREFILL_NO_SPLIT_K needs cuBLASLt on sm_80 or newer\n");
+            return false;
+        }
+        std::fprintf(stderr, "[ncx] BF16 prefill projections use cuBLASLt without split K\n");
+#else
+        std::fprintf(stderr, "[ncx] NCX_PREFILL_NO_SPLIT_K requires CUDA\n");
+        return false;
+#endif
+    }
     cublasSetStream(cb, st);
     CK(cudaMalloc(&d_cublas_ws, 32u << 20));
     cublasSetWorkspace(cb, d_cublas_ws, 32u << 20);
@@ -5057,9 +5115,9 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             const int Tc = chunks[(size_t)c].len;
             d_streams = d_lm_streams + (size_t)off * R * H;
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
-            nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
+            bf16_linear(d_shortcut, l.gate, d_router, Tc, NEXP, H);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
-            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            bf16_linear(d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                 if (l.mixer == 1) {
@@ -5146,7 +5204,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             d_streams = d_lm_streams + (size_t)off * R * H;
             ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            bf16_linear(d_znorm, l.up, d_routed_out, Tc, H, LAT);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);

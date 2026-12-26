@@ -33,6 +33,15 @@ windows on long reads too. A larger window can delay other requests. The engine 
 space before it runs another slot. Different memory limits and prefill boundaries can still
 produce different replies.
 
+When comparing the same prefix in prompts of different lengths, set
+`NCX_PREFILL_NO_SPLIT_K=1` on an NVIDIA Ampere or newer GPU. Set it for both runs.
+This keeps each cuBLASLt dot product in a single reduction during BF16 prefill.
+Splitting the sum can change rounding when the prompt length changes. The option applies
+to single and concurrent requests and to `ncx golden`. Kernels for eight or fewer rows
+stay the same.
+The option is off by default. It can change the generated text and does not guarantee
+identical results across different chunk boundaries, GPU models or CUDA versions.
+
 With two or more slots, ncx disables speculative decoding and conversation parking.
 A slot can reuse its own previous prefix, even when the next turn omits an empty thinking block.
 That checkpoint uses about 27 MiB of system memory per slot on Nano.
