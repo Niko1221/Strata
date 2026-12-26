@@ -13548,8 +13548,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         for (int64_t c = 0; c < nc; ++c) if (subs[(size_t) c].seg == 0) last_seg0 = c;
         ++lm_supers;
         lm_mid_ = true;
+        static const bool lm_kv_skip = [] {
+            const char* e = std::getenv("STRATA_LM_KV_SKIP");
+            return e == nullptr || e[0] == '\0' || e[0] != '0';
+        }();
         for (int64_t l = LB; l <= LE; ++l) {
             const auto ta = Clock::now();
+            int64_t kv_staged_seg = -1;
+            int64_t kv_staged_end = -1;
             if (l < LE && !lm_prefetch(l)) return false;
             // host mode: sub-chunk c's rows go up on the copy stream into buffer c % 2 (issued one sub-chunk ahead)
             auto r_buf = [&](int64_t c) { return (c & 1) ? lb.R2 : R_chunk; };
@@ -13869,11 +13875,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                         const bool staged = st.kv_mode == 1;
                         if (staged) {
-                            pt.mark(kPfKvStage, cs);
-                            strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
-                                                                core::qsa_kv_format(st),
-                                                                (p0 + s.page_size - 1) / s.page_size, s, cs);
-                            pt.mark(kPfQsa, cs);
+                            // S5: in layer-major prefill, consecutive sub-chunks of the same segment at the same QSA
+                            // layer leave m.stage populated with [0, p0) after the previous sub-chunk's kv_append.
+                            // Skip redundant H2D re-upload of [0, p0) (cuts 21.5 GB -> 2.1 GB at 128K when <45% resident).
+                            const bool already_staged = lm_kv_skip && kv_staged_seg == sub.seg && kv_staged_end == p0 && p0 > 0;
+                            if (!already_staged) {
+                                pt.mark(kPfKvStage, cs);
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st.storage), st.host,
+                                                                    core::qsa_kv_format(st),
+                                                                    (p0 + s.page_size - 1) / s.page_size, s, cs);
+                                pt.mark(kPfQsa, cs);
+                            }
+                            kv_staged_seg = sub.seg;
+                            kv_staged_end = p0 + T;
                         }
 #if defined(STRATA_USE_HIP)
                         static const bool kv_host_dma = [] { const char* e = std::getenv("STRATA_KV_HOST_DMA"); return e && e[0] == '1'; }();

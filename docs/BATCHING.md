@@ -659,6 +659,8 @@ this; it can emit a wrong token from time to time and is listed for later.
 
 ## Exactness
 
+For the full single-chat and spilled-card determinism promises — including unified `--deterministic` / `STRATA_REPEATABLE=1` and the per-card lossless-drafting table — see [DETERMINISM.md](DETERMINISM.md).
+
 A batch row's arithmetic is the single-token window's, so with greedy decoding **every conversation of a batch
 produces exactly the tokens it produces alone** - verified token by token for 8 concurrent conversations of 150
 tokens, with and without the pipeline (`terminal/tools/batch_test.py`), and on one RTX 5070 for 4 conversations, for a long
