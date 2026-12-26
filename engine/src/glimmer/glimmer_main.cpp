@@ -1529,6 +1529,7 @@ void print_usage() {
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
+              << "                 [--adaptive-verify] (dual-GPU solo greedy, draft-k 15)\n"
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
@@ -1668,6 +1669,8 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 opts.draft_offer_k = dk;
+            } else if (a == "--adaptive-verify") {
+                opts.adaptive_verify = true;
             } else if (a == "--prefill-fp8" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.prefill_fp8)) {

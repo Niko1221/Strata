@@ -4931,6 +4931,24 @@ static void test_gather_embed_superblock() {
     std::printf("[PASS] test_gather_embed_superblock (Q2_K, Q4_K, Q6_K, IQ3_XXS)\n");
 }
 
+void test_adaptive_verify() {
+    CHECK_TRUE(!GlimmerEngineOptions{}.adaptive_verify, "opt-in only");
+    AdaptiveVerify v;
+    CHECK_EQ(v.width, 16, "start wide");
+    for (int i = 0; i < 3; ++i) v.observe(16, 4, 0.08);
+    CHECK_EQ(v.width, 8, "probe narrow");
+    for (int i = 0; i < 3; ++i) v.observe(8, 4, 0.06);
+    CHECK_EQ(v.width, 8, "prefer higher throughput");
+    v.observe(8, 8, 0.06);
+    CHECK_EQ(v.width, 8, "one full round");
+    v.observe(8, 8, 0.06);
+    CHECK_EQ(v.width, 16, "probe wide after two full rounds");
+    AdaptiveVerify w;
+    for (int i = 0; i < 3; ++i) w.observe(16, 6, 0.08);
+    for (int i = 0; i < 3; ++i) w.observe(8, 4, 0.06);
+    CHECK_EQ(w.width, 16, "more tokens per second despite slower rounds");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4965,6 +4983,7 @@ int main(int argc, char** argv) {
             ++ran;
             fn();
         };
+        run_if("test_adaptive_verify", test_adaptive_verify);
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });

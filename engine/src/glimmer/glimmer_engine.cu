@@ -73,6 +73,35 @@ namespace strata::glimmer {
 
 namespace {
 
+// Per-request measurements exclude suffix proposals and incomplete tail rounds.
+struct AdaptiveVerify {
+    struct Sample {
+        int rounds = 0;
+        int tokens = 0;
+        double seconds = 0;
+    };
+    Sample narrow, wide;
+    int width = 16;
+    int full_narrow = 0;
+
+    void observe(int rows, int committed, double seconds) {
+        if ((rows != 8 && rows != 16) || seconds <= 0) return;
+        Sample& s = rows == 8 ? narrow : wide;
+        ++s.rounds;
+        s.tokens += committed;
+        s.seconds += seconds;
+        full_narrow = rows == 8 && committed == 8 ? full_narrow + 1 : 0;
+
+        // Probe each width three times before comparing committed tokens per second.
+        if (wide.rounds == 3 && !narrow.rounds) width = 8;
+        if (wide.rounds < 3 || narrow.rounds < 3) return;
+        const double rate8 = narrow.tokens / narrow.seconds;
+        const double rate16 = wide.tokens / wide.seconds;
+        if (rate8 > rate16 * 1.04) width = 8;
+        if (rate16 > rate8 * 1.04 || full_narrow >= 2 || committed > 8) width = 16;
+    }
+};
+
 inline double now_sec() {
     using clk = std::chrono::steady_clock;
     return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
@@ -1439,6 +1468,7 @@ struct GlimmerEngine::Impl {
     bool use_suffix = true;
     bool use_ze_spec = false;
     int draft_offer_k = 15;
+    bool adaptive_verify = false;
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
@@ -1824,6 +1854,7 @@ struct GlimmerEngine::Impl {
           draft_offer_k((opts.draft_offer_k == 4 || opts.draft_offer_k == 7 || opts.draft_offer_k == 8 || opts.draft_offer_k == 15)
                             ? opts.draft_offer_k
                             : 15),
+          adaptive_verify(opts.adaptive_verify),
           prof_ops(opts.profile_ops || flags.profile_ops),
           prof_rounds(opts.profile_rounds || flags.profile) {
 
@@ -8781,6 +8812,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             !impl_->paged_batch_active && df_verify_w == condloop::kBlockSize &&
             !prof && !impl_->prof_ops_active &&
             condloop::draft_ring_cap_valid(impl_->draft_kv_ring_cap, impl_->draft_sw_win, impl_->max_ctx);
+        const bool adaptive = impl_->adaptive_verify && greedy_fast && df_verify_w == 16 &&
+                              impl_->model.num_gpus == 2 && impl_->parallel_slots == 1;
+        AdaptiveVerify verify;
         int suffix_miss_streak = 0;
 
         while (static_cast<int>(generated.size()) < max_tokens &&
@@ -8794,7 +8828,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 continue;
             }
 
-            const double t0 = prof ? now_sec() : 0.0;
+            const double t0 = (prof || adaptive) ? now_sec() : 0.0;
             std::vector<int32_t> draft_ids;
             bool from_suffix = false;
             SuffixPeekResult sp{};
@@ -8953,8 +8987,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
             if (!from_suffix) {
                 draft_ids = impl_->draft_propose(tok, pos);
-                if (static_cast<int>(draft_ids.size()) > df_verify_w) {
-                    draft_ids.resize(static_cast<size_t>(df_verify_w));
+                const int limit = adaptive ? verify.width : df_verify_w;
+                if (static_cast<int>(draft_ids.size()) > limit) {
+                    draft_ids.resize(static_cast<size_t>(limit));
                 }
             }
             const int W = static_cast<int>(draft_ids.size());
@@ -9038,6 +9073,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 } else {
                     impl_->suffix.tick_dflash_round();
                     ++suffix_miss_streak;
+                }
+            }
+            if (adaptive) {
+                if (from_suffix) {
+                    if (accepted >= 8) verify.width = 16;
+                } else if (rem_gen >= W && !hit_eos) {
+                    verify.observe(W, commit_n, now_sec() - t0);
                 }
             }
             ++stats.rounds;
