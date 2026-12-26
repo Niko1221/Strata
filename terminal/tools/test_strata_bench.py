@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -418,13 +419,15 @@ class MachineDetailTests(unittest.TestCase):
                            ("Some header\n\nCUDA Version: 12.6\n", "12.6")):
             def fake(cmd, *a, _head=head, **k):
                 return self.ROW if self.queries(cmd) else _head
-            with mock.patch.object(B, "run_cmd", side_effect=fake):
+            with mock.patch.object(B, "run_cmd", side_effect=fake), \
+                 mock.patch.object(B, "hip_gpu_list", return_value=[]):   # an engine deployed beside the tool must not answer in a unit test
                 info = B.gpu_info_local()
             self.assertEqual((info["cuda"], info["gpus"][0]["power_limit_w"]), (want, "165.00"))
 
     def test_power_pcie_pstate_and_temperature_are_read(self):
         with mock.patch.object(B, "run_cmd",
-                               side_effect=lambda cmd, *a, **k: self.ROW if self.queries(cmd) else ""):
+                               side_effect=lambda cmd, *a, **k: self.ROW if self.queries(cmd) else ""), \
+             mock.patch.object(B, "hip_gpu_list", return_value=[]):       # an engine deployed beside the tool must not answer in a unit test
             g = B.gpu_info_local()["gpus"][0]
         self.assertEqual((g["name"], g["vram_mib"], g["driver"]), ("NVIDIA GeForce RTX 4060 Ti", 16380, "616.92"))
         self.assertEqual((g["power_limit_w"], g["pcie"], g["pstate"], g["temp_c"]), ("165.00", "gen4 x8", "P3", "45"))
@@ -485,6 +488,76 @@ class AgentCorpusLayoutTests(unittest.TestCase):
         ):
             with mock.patch.object(B, "try_json", return_value=bad):
                 self.assertFalse(B.is_strata("http://127.0.0.1:8080", ""), bad)
+
+
+class HipOrdinalTests(unittest.TestCase):
+    """Windows AMD has two card orders: the display-adapter list (Win32_VideoController) and the HIP runtime's
+    numbering, which is what a config's "gpu" indexes (#325).  The bench labels runs from the HIP order."""
+
+    DEV_OUT = ("device 0: AMD Radeon AI PRO R9700\n"
+               " arch gfx1201, 31.9 GiB\n"
+               "device 1: AMD Radeon RX 6800 XT\n"
+               " arch gfx1030, 16.0 GiB\n")
+
+    def test_hip_gpu_list_reads_both_engine_records_and_tolerates_a_bom(self):
+        """A component install carries engine-component.json and no BUILD.json, and a hand-edited record can carry
+        a UTF-8 BOM: both are still a HIP engine - the rule setup's hip_devices follows, now the bench's too."""
+        import types as _t
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "engine").mkdir()
+            (root / "engine" / ("strata-device.exe" if os.name == "nt" else "strata-device")).write_text("", encoding="utf-8")
+            for name, body in (("BUILD.json", '{"backend": "hip"}'),                    # the checkout's build record
+                               ("BUILD.json", '\ufeff{"backend": "hip"}'),              # the same record after a BOM editor
+                               ("engine-component.json", '{"backend": "hip"}'),         # component install: no BUILD.json at all
+                               ("engine-component.json", '\ufeff{"backend": "hip"}')):  # both gaps at once
+                for other in ("BUILD.json", "engine-component.json"):
+                    p = root / "engine" / other
+                    if p.exists():
+                        p.unlink()
+                (root / "engine" / name).write_text(body, encoding="utf-8")
+                with mock.patch.object(B, "ROOT", root), mock.patch.object(
+                        B.subprocess, "run", return_value=_t.SimpleNamespace(returncode=0, stdout=self.DEV_OUT)):
+                    gpus = B.hip_gpu_list()
+                self.assertEqual([g["name"] for g in gpus],
+                                 ["AMD Radeon AI PRO R9700", "AMD Radeon RX 6800 XT"], (name, body))     # HIP order kept
+                self.assertEqual([g["vram_mib"] for g in gpus], [32665, 16384])                           # the GiB line parsed
+            for other in ("BUILD.json", "engine-component.json"):                   # a CUDA build record alone: never probe
+                p = root / "engine" / other
+                if p.exists():
+                    p.unlink()
+            (root / "engine" / "BUILD.json").write_text('{"backend": "cuda"}', encoding="utf-8")
+            with mock.patch.object(B, "ROOT", root), mock.patch.object(B.subprocess, "run") as run:
+                self.assertEqual(B.hip_gpu_list(), [])
+                run.assert_not_called()                                                                   # a CUDA engine is never probed
+        with tempfile.TemporaryDirectory() as td:                                                         # no engine here at all
+            with mock.patch.object(B, "ROOT", Path(td)):
+                self.assertEqual(B.hip_gpu_list(), [])
+
+    def test_gpu_info_local_orders_the_cards_as_hip_numbers_them(self):
+        """The #325 PC reversed: the display list runs 6800 XT, R9700 while HIP numbers R9700=0, 6800 XT=1.
+        The bench's list comes back in HIP order (a config's "gpu" indexes it), each card keeping the driver
+        string the display list read for the card HIP names the same way."""
+        hip = [{"name": "AMD Radeon AI PRO R9700", "vram_mib": 32665, "driver": None},
+               {"name": "AMD Radeon RX 6800 XT", "vram_mib": 16384, "driver": None}]
+        tel = types.ModuleType("serve.telemetry")
+        tel.windows_amd_cards = lambda: [{"name": "AMD Radeon RX 6800 XT", "vram_bytes": 16384 << 20, "driver": "25.20"},
+                                         {"name": "AMD Radeon AI PRO R9700", "vram_bytes": 32665 << 20, "driver": "26.1"}]
+        serve_pkg = types.ModuleType("serve")
+        serve_pkg.telemetry = tel
+        with mock.patch.object(B, "run_cmd", return_value=""), \
+             mock.patch.dict(sys.modules, {"serve": serve_pkg, "serve.telemetry": tel}), \
+             mock.patch.object(B, "hip_gpu_list", return_value=hip):
+            info = B.gpu_info_local()
+        self.assertEqual([g["name"] for g in info["gpus"]], ["AMD Radeon AI PRO R9700", "AMD Radeon RX 6800 XT"])
+        if os.name == "nt":   # the display list only exists on Windows: there the driver strings ride along re-ordered
+            self.assertEqual([g["driver"] for g in info["gpus"]], ["26.1", "25.20"])
+
+    def test_gpu_selection_follows_the_hip_ordinal(self):
+        """The #325 config shape: display card 0 runs HIP card 1, recorded as "hip_ordinal"."""
+        self.assertEqual(B.gpu_selection({"gpu": 0, "hip_ordinal": 1}), [1])
+        self.assertEqual(B.gpu_selection({"gpu": 0, "hip_ordinal": 1}, "0"), [0])      # the bench's own --gpu wins
+        self.assertEqual(B.gpu_selection({"gpu": [1, 0], "hip_ordinal": 1}), [1, 0])   # a split: "gpu" already numbers HIP
 
 
 if __name__ == "__main__":
