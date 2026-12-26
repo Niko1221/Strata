@@ -86,6 +86,7 @@ struct GlimmerEngineOptions {
     std::string image_cache_dir;
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
+    bool adaptive_verify = false;           // Solo dual-GPU greedy DFlash, --draft-k 15
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
 };
 
