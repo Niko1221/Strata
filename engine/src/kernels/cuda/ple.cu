@@ -536,11 +536,21 @@ bool ple_vram_init(const uint8_t* host_data, uint64_t n_rows, int primary_dev, i
     compute_split(peer_res_b, rows0, rows1);
     uint64_t bytes0 = rows0 * (uint64_t) PLE_ROW_BYTES;
     if (free0 < bytes0 + pri_res_b && use_peer) {
-        const uint64_t min_peer_b = 1536ull << 20;
-        if (peer_res_b > min_peer_b) {
-            peer_res_b = min_peer_b;
-            compute_split(peer_res_b, rows0, rows1);
-            bytes0 = rows0 * (uint64_t) PLE_ROW_BYTES;
+        const char* pr_env = std::getenv("STRATA_PLE_PEER_RESERVE_MIB");
+        const bool pr_explicit = (pr_env != nullptr && pr_env[0] != '\0');
+        if (!pr_explicit) {
+            const uint64_t min_1536 = 1536ull << 20;
+            if (peer_res_b > min_1536) {
+                peer_res_b = min_1536;
+                compute_split(peer_res_b, rows0, rows1);
+                bytes0 = rows0 * (uint64_t) PLE_ROW_BYTES;
+            }
+            const uint64_t min_512 = 512ull << 20;
+            if (free0 < bytes0 + pri_res_b && peer_res_b > min_512) {
+                peer_res_b = min_512;
+                compute_split(peer_res_b, rows0, rows1);
+                bytes0 = rows0 * (uint64_t) PLE_ROW_BYTES;
+            }
         }
     }
     const uint64_t bytes1 = rows1 * (uint64_t) PLE_ROW_BYTES;
