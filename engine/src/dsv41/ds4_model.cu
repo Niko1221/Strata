@@ -5986,6 +5986,8 @@ struct Model::Impl {
         // region, slot-major - the room a run of chunks lays its buffers out in (its chunk size's bytes, at the region's
         // end), the experts' slots the rest of the time
         std::vector<int> n_tail(L.size(), 0);
+        const uint64_t pin_lim = hip_pin_limit_bytes();
+        uint64_t tail_pinned_total = 0;
         for (size_t di = 0; di < devs.size() && chunk > 0; ++di) {
             if (di >= chunks.size() || chunks[di] == nullptr || !chunks[di]->borrow) continue;
             Dev& d = devs[di];
@@ -6055,11 +6057,25 @@ struct Model::Impl {
                         d.tail_bak = p;
                         d.tail_bak_cap = cap;
                         d.tail_bak_valid_b0 = cap;
-                        cudaSetDevice(d.id);
-                        if (cudaHostRegister(p, cap, cudaHostRegisterPortable) == cudaSuccess) {
-                            d.tail_bak_pinned = true;
-                        } else {
-                            (void) cudaGetLastError();
+                        // Respect the HIP TTM / Windows WDDM pin ceiling and leave headroom for copied experts
+                        // (ram_chunks / zc_pin) when host_need > 0 or Windows WDDM pin_by_need() is active.
+                        const bool hip_pin_ok =
+                            pin_lim == ~uint64_t{0} ||
+                            ((double) tail_pinned_total + (double) cap + host_need <= (double) pin_lim);
+                        const bool win_pin_skip =
+#if defined(_WIN32)
+                            pin_by_need() && host_need > 0.0;
+#else
+                            false;
+#endif
+                        if (hip_pin_ok && !win_pin_skip) {
+                            cudaSetDevice(d.id);
+                            if (cudaHostRegister(p, cap, cudaHostRegisterPortable) == cudaSuccess) {
+                                d.tail_bak_pinned = true;
+                                tail_pinned_total += cap;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
                         }
                     }
                 }
