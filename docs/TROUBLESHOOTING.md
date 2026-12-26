@@ -354,6 +354,19 @@ in order, one at a time, and tell us what changed:
    after installing. If it started after a driver update, tell us both versions; going back one version is a fair
    test.
 
+**Windows: setup forgets a two-card split and writes a single card back into `strata-<model>.json`.**
+If `HIP_VISIBLE_DEVICES` is set as a Windows environment variable (User or System level - other tools like Ollama,
+LM Studio or ComfyUI often use it to hide an integrated GPU), setup's device probe used to inherit it, and the HIP
+runtime then hides the filtered cards and renumbers the rest: a saved split `"gpu": "0,2"` names a card that is no
+longer at 2, and setup falls back to one card. Setup probes with the variable cleared, so it always sees the
+runtime's own numbering; the server still sets it per model when it starts the engine. **You can keep the variable
+for your other software - Strata works with it set or unset.** Check with
+`[Environment]::GetEnvironmentVariable('HIP_VISIBLE_DEVICES','User')` in PowerShell: any value there is what setup's
+probe used to inherit. Measured on a Windows 11 PC (Radeon AI PRO R9700 + Radeon RX 6800 XT, engine 0.1.90), calling
+the same probe setup runs: with the variable set to `0` it returned one card (`GPU 0: AMD Radeon RX 6800 XT`) and a
+saved two-card split collapsed; with the probe cleared it returned both (`GPU 0: AMD Radeon RX 6800 XT`,
+`GPU 1: AMD Radeon AI PRO R9700`) and the split is kept.
+
 **Large pinned host allocations fail on ROCm although RAM is free.**
 See [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration): the mapped expert mode avoids the full pinned arena.
 

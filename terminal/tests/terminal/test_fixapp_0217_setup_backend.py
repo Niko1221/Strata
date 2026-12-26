@@ -48,7 +48,8 @@ class FeedUpdateGetsTheChosenMake(unittest.TestCase):
 
     def test_the_callers_name_their_family(self):
         src = (ROOT / "setup.py").read_text(encoding="utf-8")
-        self.assertIn('engine_from_feed(eng, updating, "hip")', src)
+        # the Windows split calls it with the card's gpu dict - the pin follows the call (the point of the test is the named family)
+        self.assertIn('engine_from_feed(eng, updating, "hip", gpu)', src)
         self.assertEqual(src.count('engine_from_feed(eng, updating, "cuda")'), 2)
         self.assertNotIn("engine_from_feed(eng, updating)", src)
 
