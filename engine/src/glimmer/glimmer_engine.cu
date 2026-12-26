@@ -59,7 +59,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include "strata/core/unified_cache.hpp"
+#include "strata/core/unified_session_cache.hpp"
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -1611,25 +1611,9 @@ struct GlimmerEngine::Impl {
         kv_corrupted = true;
     }
 
-    // ---- Conversation cache (--conversation-cache-mib) ----
-    // The card holds one conversation. One that has to leave it waits in host RAM with all its next turn needs: the rows of the
-    // full-attention layers, and the rings of the window layers and of the drafter as they were when it ended.
-    struct ParkedConversation {
-        std::vector<int32_t> ids;                  // prompt + reply: what the rows stand for
-        int64_t swa_oldest = 0;
-        int64_t df_oldest = 0;
-        int64_t df_valid_from = 0;
-    };
-    using Store = strata::core::UnifiedCache<ParkedConversation>;
-    std::unique_ptr<Store> parked;
-    uint64_t serial = 0;
-    static constexpr int kParkMinTokens = 1024;    // fewer are read again faster than they are worth keeping
-
-    bool can_park() const noexcept {
-        return options.conversation_cache_mib > 0 && model.num_gpus == 1 && !paged_batch_active && !elastic;
-    }
-
-    size_t parking_budget() const noexcept { return static_cast<size_t>(options.conversation_cache_mib) << 20; }
+    struct RingState { int64_t swa, draft, valid_from; };
+    using Sessions = strata::core::UnifiedSessionCache<RingState>;
+    std::unique_ptr<Sessions> sessions;
 
     // f(pointer, bytes) for every K/V block of a conversation of `len` tokens. A ring that never wrapped holds rows [0, len) in
     // place; one that did is taken whole.
@@ -1661,85 +1645,46 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    // The conversation on the card is about to be overwritten: keep a copy.
     void park_live() {
-        if (!can_park() || kv_corrupted || static_cast<int>(cached_prompt.size()) < kParkMinTokens) return;
-        bool duplicate = false;
-        parked->visit([&](uint64_t, const ParkedConversation& p) {
-            duplicate = p.ids == cached_prompt;
-            return false;
-        });
-        if (duplicate) return;
-        const double t0 = now_sec();
-        const int64_t len = static_cast<int64_t>(cached_prompt.size());
-        size_t row_bytes = 0;
-        each_kv_block(len, target_swa_oldest, draft_kv_oldest, [&](void*, size_t n) { row_bytes += n; });
-        const size_t metadata = cached_prompt.size() * sizeof(int32_t) + sizeof(ParkedConversation);
-        const bool accepted = parked->put(++serial, metadata, row_bytes, [&](ParkedConversation& p, uint8_t* at) {
+        if (!sessions || kv_corrupted) return;
+        const RingState rings{target_swa_oldest, draft_kv_oldest, draft_kv_valid_from};
+        sessions->park(cached_prompt, rings, [&] {
+            size_t bytes = 0;
+            each_kv_block(cached_prompt.size(), rings.swa, rings.draft, [&](void*, size_t n) { bytes += n; });
+            return bytes;
+        }, [&](uint8_t* dst) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-            each_kv_block(len, target_swa_oldest, draft_kv_oldest, [&](void* block, size_t n) {
-                GLIMMER_CUDA_CHECK(cudaMemcpy(at, block, n, cudaMemcpyDefault));   // (a layer's K/V can sit in host-mapped memory)
-                at += n;
+            each_kv_block(cached_prompt.size(), rings.swa, rings.draft, [&](void* block, size_t n) {
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst, block, n, cudaMemcpyDefault));
+                dst += n;
             });
-            p.ids = cached_prompt;
-            p.swa_oldest = target_swa_oldest;
-            p.df_oldest = draft_kv_oldest;
-            p.df_valid_from = draft_kv_valid_from;
             return true;
         });
-        if (!accepted) return;
-        std::fprintf(stderr, "[glimmer] conversation cache: parked %lld tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu\n",
-                     static_cast<long long>(len), (now_sec() - t0) * 1000.0, parked->size(), parked->resident(), parked->evictions());
     }
 
-    void restore(const ParkedConversation& p, const uint8_t* at) {
-        const double t0 = now_sec();
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-        kv_corrupted = true;
-        each_kv_block(static_cast<int64_t>(p.ids.size()), p.swa_oldest, p.df_oldest, [&](void* block, size_t n) {
-            GLIMMER_CUDA_CHECK(cudaMemcpy(block, at, n, cudaMemcpyDefault));
-            at += n;
-        });
-        cached_prompt = p.ids;
-        target_swa_oldest = p.swa_oldest;
-        draft_kv_oldest = p.df_oldest;
-        draft_kv_valid_from = p.df_valid_from;
-        kv_valid_end = static_cast<int>(cached_prompt.size());
-        kv_corrupted = false;
-        std::fprintf(stderr, "[glimmer] conversation cache: restored %zu tokens in %.1f ms; parked=%zu bytes=%zu\n",
-                     cached_prompt.size(), (now_sec() - t0) * 1000.0, parked->size(), parked->resident());
-    }
-
-    // Before a prompt is matched against the live conversation: the one it continues comes back to the card, the one that has to go
-    // is kept.
-    void switch_conversation(const std::vector<int32_t>& prompt, bool reuse_prefix, const std::function<int(int)>& clamp_fn) {
-        if (!can_park()) return;
-        const auto reusable = [&](const std::vector<int32_t>& ids, int64_t swa_oldest) {
-            return match_target_prefix_ids(ids, prompt, reuse_prefix, clamp_fn, target_sw_win, target_swa_ring_cap, swa_oldest);
+    void switch_conversation(const std::vector<int32_t>& prompt, bool reuse, const std::function<int(int)>& clamp) {
+        if (!sessions) return;
+        const auto match = [&](const std::vector<int32_t>& ids, RingState rings) {
+            return match_target_prefix_ids(ids, prompt, reuse, clamp, target_sw_win, target_swa_ring_cap, rings.swa);
         };
-        // A prompt that repeats at least half of a conversation is taken for its next turn: that one is not kept a second time.
-        const auto goes_on = [](int held, const std::vector<int32_t>& ids) { return static_cast<size_t>(held) * 2 >= ids.size(); };
-        const int live = kv_corrupted ? 0 : reusable(cached_prompt, target_swa_oldest);
-        int held = live + kParkMinTokens - 1;      // all of them share the chat template's start: only a clear gain is worth the copy
-        uint64_t best = 0;
-        parked->visit([&](uint64_t key, const ParkedConversation& p) {
-            const int n = reusable(p.ids, p.swa_oldest);
-            if (n > held) {
-                held = n;
-                best = key;
-            }
-            return true;
+        const int live = kv_corrupted ? 0 : match(cached_prompt, {target_swa_oldest, draft_kv_oldest, draft_kv_valid_from});
+        sessions->resume(cached_prompt.size(), live, match, [this] { park_live(); },
+                         [&](const std::vector<int32_t>& ids, RingState rings, const uint8_t* src) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+            kv_corrupted = true;
+            each_kv_block(ids.size(), rings.swa, rings.draft, [&](void* block, size_t n) {
+                GLIMMER_CUDA_CHECK(cudaMemcpy(block, src, n, cudaMemcpyDefault));
+                src += n;
+            });
+            cached_prompt = ids;
+            target_swa_oldest = rings.swa;
+            draft_kv_oldest = rings.draft;
+            draft_kv_valid_from = rings.valid_from;
+            kv_valid_end = static_cast<int>(ids.size());
+            kv_corrupted = false;
         });
-        auto next = best ? parked->get(best) : Store::Handle{};
-        if (!next) {
-            if (!goes_on(live, cached_prompt)) park_live();
-            return;
-        }
-        if (goes_on(held, next.index->ids)) parked->erase(best);
-        park_live(); // next remains charged through the host-to-device copy
-        restore(*next.index, next.data.get());
     }
 
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
@@ -3003,19 +2948,13 @@ struct GlimmerEngine::Impl {
         rt_info.suffix_enabled = use_suffix;
         rt_info.fp8_prefill_active = use_fp8_prefill;
         rt_info.paged_batch_active = paged_batch_active;
-        if (can_park()) {
-            parked = std::make_unique<Store>(parking_budget(), [this](size_t bytes) {
-                const uint64_t floor = uint64_t(options.conversation_cache_min_free_mib) << 20;
-                return probe_host_ram_budget().usable_budget_bytes >= floor + bytes;
-            });
-            if (options.conversation_cache_disk_mib > 0 && !options.conversation_cache_dir.empty()) {
-                std::string error;
-                if (!parked->enable_disk(options.conversation_cache_dir,
-                                         size_t(options.conversation_cache_disk_mib) << 20, error))
-                    std::fprintf(stderr, "[glimmer] SSD cache disabled: %s\n", error.c_str());
-            }
+        if (options.conversation_cache_mib > 0 && model.num_gpus == 1 && !paged_batch_active && !elastic) {
+            const uint64_t floor = uint64_t(options.conversation_cache_min_free_mib) << 20;
+            sessions = std::make_unique<Sessions>(size_t(options.conversation_cache_mib) << 20, 1024,
+                [floor](size_t n) { return probe_host_ram_budget().usable_budget_bytes >= floor + n; },
+                options.conversation_cache_dir, size_t(options.conversation_cache_disk_mib) << 20);
+            rt_info.conversation_cache_mib = options.conversation_cache_mib;
         }
-        rt_info.conversation_cache_mib = can_park() ? options.conversation_cache_mib : 0;
         rt_info.host_ffn_bytes = host_ffn_bytes;
         for (int d = 0; d < model.num_gpus; ++d) {
             rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;

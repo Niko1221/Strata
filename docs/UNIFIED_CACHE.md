@@ -48,6 +48,23 @@ mismatch invalidates the entry. Checksums live in memory. Restart discards
 session files. Use a dedicated, private directory because snapshots contain
 conversation data. There is no cross-process sharing or persistent codec yet.
 
+## Shared session policy
+
+`strata/core/unified_session_cache.hpp` provides an optional
+`UnifiedSessionCache<Descriptor>` layer over the opaque store. A descriptor
+holds fixed-size backend metadata. The session layer owns the token index,
+keys, duplicate suppression, minimum reuse gain, branch retention and the
+lifetime of the incoming handle while saving the outgoing session.
+
+- `park(ids, descriptor, measure, capture)` calls the size probe after
+  filtering short or duplicate sessions. Capture runs only after admission.
+- `resume(live_size, live_match, match, park_live, restore)` asks the backend
+  to score each candidate, selects the largest valid gain and pins that
+  snapshot through restore. A miss leaves the live state untouched.
+
+The backend determines which tokens are safe to reuse. Neither shared
+header imports a device runtime or knows a model's KV layout.
+
 ## Glimmer
 
 For single-GPU CUDA serve with one slot and elastic mode off, append
