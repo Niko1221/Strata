@@ -647,6 +647,14 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   # Host-only: a GPU wait on the host that runs out fails its window (window_wait.hpp; #5160). --legacy replays the old
   # protocol (a wait that runs out just returns) and must fail.
   find_package(Threads REQUIRED)
+  if(STRATA_NATIVE_EXPERTS AND STRATA_HAVE_Q4S_BUILD)
+    add_executable(q4s_short_rows_test ${STRATA_ROOT}/tests/core/q4s_short_rows_test.cpp)
+    target_include_directories(q4s_short_rows_test PRIVATE ${STRATA_ROOT}/src/q4lite ${STRATA_ROOT}/src/kernels/cpu)
+    target_link_libraries(q4s_short_rows_test PRIVATE strata_kernels_cpu)
+    add_test(NAME q4s_short_rows_test COMMAND q4s_short_rows_test)
+    set_tests_properties(q4s_short_rows_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
   add_executable(aux_cpus_test ${STRATA_ROOT}/tests/platform/aux_cpus_test.cpp)
   target_include_directories(aux_cpus_test PRIVATE ${STRATA_ROOT}/include)
   target_link_libraries(aux_cpus_test PRIVATE strata_core Threads::Threads)
@@ -1067,6 +1075,9 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
       add_test(NAME sycl_q4s_parity COMMAND sycl_q4s_parity)
       set_tests_properties(sycl_q4s_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       if(_q4s_gdn_c16)
+        target_link_libraries(sycl_q4s_parity PRIVATE strata_engine strata_prefill strata_spec)
+        add_test(NAME sycl_q4s_partial_parity COMMAND sycl_q4s_parity --partial)
+        set_tests_properties(sycl_q4s_partial_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
         add_test(NAME sycl_q4s_resident_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_Q4S_XMX_1PASS=1
                  $<TARGET_FILE:sycl_q4s_parity> --resident)
         set_tests_properties(sycl_q4s_resident_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

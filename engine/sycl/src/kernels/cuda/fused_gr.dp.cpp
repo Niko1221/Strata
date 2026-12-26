@@ -5132,6 +5132,119 @@ void up(sycl::queue* q, const FusedGrArgs& a, const float* xn, const float* part
     });
 }
 
+// Two tokens, fully packed HC only. Each group computes two rows and
+// writes SiLU directly, so the up projection needs no activation pass.
+void down_pair(sycl::queue* q, const FusedGrArgs& a, const float* xn, const uint8_t* packed) {
+    constexpr int T = 2, rows = 2, lanes = 4, threads = lanes * GRS_SLICES / rows;
+    static_assert(GRS_SLICES % rows == 0 && GRS_ROWS % rows == 0);
+    auto* inject = a.inject_out;
+    auto* activated = a.lo;
+    strata::kprof::kp(q, __FILE__, "q4s_hc_down_pair", __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partial(rows * T * GRS_SLICES, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(GRS_ROWS / rows) * threads, threads},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int id = it.get_local_linear_id(), lane = id % lanes;
+                const int first = it.get_group_linear_id() * rows;
+#pragma unroll
+                for (int half = 0; half < rows; ++half) {
+                    const int slice = id / lanes + half * (GRS_SLICES / rows);
+                    const int column = slice * GRS_COLS;
+#pragma unroll
+                    for (int offset = 0; offset < rows; ++offset) {
+                        const int row = first + offset;
+                        sycl::uint4 wv[4];
+                        if (row < LR)
+                            qwen4_hc_down_weights<hc_up_elements, false>(
+                                packed, nullptr, row, slice, it.get_sub_group(), wv);
+                        else
+                            qwen4_hc_down_weights<hc_inject_elements, false>(
+                                packed + hc_down_packed_bytes, nullptr, row - LR, slice, it.get_sub_group(), wv);
+#pragma unroll
+                        for (int k = 0; k < T; ++k) {
+                            const auto* x = xn + k * D + column;
+                            float sum = 0.f;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) sum += dot8(wv[j], x + 8 * (lane + lanes * j));
+                            sum += sycl::permute_group_by_xor(it.get_sub_group(), sum, 1);
+                            sum += sycl::permute_group_by_xor(it.get_sub_group(), sum, 2);
+                            if (!lane) partial[(offset * T + k) * GRS_SLICES + slice] = sum;
+                        }
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (id < rows * T) {
+                    const int row = first + id / T, token = id % T;
+                    float sum = 0.f;
+#pragma unroll
+                    for (int s = 0; s < GRS_SLICES; ++s) sum += partial[id * GRS_SLICES + s];
+                    if (row >= LR) {
+                        inject[token * HC + row - LR] = sum;
+                    } else {
+                        const float x = (0.f + sum) / float(HC);
+                        activated[token * LR + row] = x / (1.f + sycl::native::exp(-x));
+                    }
+                }
+            });
+    });
+}
+
+// The in-order queue makes the activated rows visible to all up groups.
+void up_pair(sycl::queue* q, const FusedGrArgs& a, const float* xn, const uint8_t* packed) {
+    constexpr int T = 2, width = 16, threads = 256, columns = 32;
+    auto* mixed = a.mixed;
+    const auto* lo = a.lo;
+    auto* quant = reinterpret_cast<Q81Block*>(a.q8_mixed);
+    strata::kprof::kp(q, __FILE__, "q4s_hc_up_pair", __LINE__)->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> weighted(T * HC * columns, h);
+        h.parallel_for(sycl::nd_range<1>{size_t(N / columns) * threads, threads},
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int tid = it.get_local_linear_id(), lane = tid % width;
+                const int column = it.get_group_linear_id() * columns;
+                auto sg = it.get_sub_group();
+                for (int r = tid / width; r < HC * columns; r += threads / width) {
+                    const int index = r / columns * N + column + r % columns;
+                    const size_t base = size_t(index) * (LR / 8);
+                    sycl::uint4 wa, wb;
+                    qwen4_hc_up_weights<false>(packed + hc_down_inject_packed_bytes, nullptr, base, lane, sg, wa, wb);
+                    float mine = 0.f;
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        const auto* x = lo + k * LR;
+                        float sum = dot8(wa, x + lane * 8);
+                        sum += dot8(wb, x + (lane + width) * 8);
+#pragma unroll
+                        for (int off = width / 2; off; off /= 2) sum += sycl::permute_group_by_xor(sg, sum, off);
+                        if (lane == k) mine = sum;
+                    }
+                    if (lane < T) weighted[lane * HC * columns + r] = xn[lane * D + index] * sigmoidf_(mine);
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const int t = tid / width;
+                if (t >= T) return;
+                auto mix = [&](int d) {
+                    float sum = 0.f;
+                    for (int c = 0; c < HC; ++c) sum += weighted[(t * HC + c) * columns + d];
+                    return sum / float(HC);
+                };
+                const float low = mix(lane), high = mix(lane + width);
+                mixed[t * N + column + lane] = low;
+                mixed[t * N + column + lane + width] = high;
+                float sum = low + high;
+                float peak = sycl::fmax(sycl::fabs(low), sycl::fabs(high));
+#pragma unroll
+                for (int off = width / 2; off; off /= 2) {
+                    sum += sycl::permute_group_by_xor(sg, sum, off);
+                    peak = sycl::fmax(peak, sycl::permute_group_by_xor(sg, peak, off));
+                }
+                const float scale = q8_1_finite(peak / 127.f);
+                auto& block = quant[(t * N + column) / columns];
+                block.qs[lane] = q8_1_quant(low, scale, peak);
+                block.qs[lane + width] = q8_1_quant(high, scale, peak);
+                if (!lane) block.ds = q8_1_ds(scale, sum);
+            });
+    });
+}
+
 bool read(const FusedGrArgs& a, int rows, float* xn, sycl::queue* q, const uint8_t* packed, bool has_raw_groups) {
     if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
     if (rows < 1 || rows > 16 || !xn || !a.w_down || !a.w_up || !a.w_inject || !a.w_norm ||
@@ -5149,6 +5262,13 @@ bool read(const FusedGrArgs& a, int rows, float* xn, sycl::queue* q, const uint8
             if constexpr (T <= 3) up<T, true, true>(q, a, xn, part, packed);
             else up<T, false>(q, a, xn, part, nullptr);
         } else if (packed) {
+            if constexpr (T == 2) {
+                if (qwen4_bmg::partial_q4s()) {
+                    down_pair(q, a, xn, packed);
+                    up_pair(q, a, xn, packed);
+                    return;
+                }
+            }
             down<T, true>(q, a, xn, part, packed);
             up<T, true>(q, a, xn, part, packed);
         } else {
