@@ -31,7 +31,7 @@ import { DeliverableTracker, ActivityGroups, FolderClaims } from './deliverables
 import { SkillsUsed, skillInfoFrom } from './skills-used.mjs';
 import { turnEngineSpeed } from './engine-speed.mjs';
 import { engineKeepsTurnAlive } from './engine-progress.mjs';
-import { TurnGuard, GoalGuard, guardNote, GUARD_NOTES } from './turn-guard.mjs';
+import { TurnGuard, GoalGuard, guardNote, GUARD_NOTES, BACKGROUND_JOB_NOTE, CONTINUATION_PROMPTS, BackgroundJobTracker, endsWithAnnouncementColon, formatTurnGuardLog } from './turn-guard.mjs';
 import { ProgressGuard } from './progress-guard.mjs';
 import { requirementOf, StepEvidence } from './plan-brief.mjs';
 import { cutNotice, cutNudge } from './reply-cut.mjs';
@@ -158,7 +158,7 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
  * @param {string} [options.nodePath]                   the Node runtime that runs the Harness
  * @param {(line:string)=>void} [options.log]
  */
-export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
+export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000, jobSettleGraceMs = 1_500 }) {
   const boundedRpc = (runtime, method, args, signal = null) => {
     const deadline = AbortSignal.timeout(controlRpcMs);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -246,7 +246,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   const hasActiveWakeWatches = () => [...chats.values()].some(c => c.wake && c.wake.active !== false);
   const hasActiveIdleHelpers = () => [...chats.values()].some(c => c.idleHelpers && [...c.idleHelpers.values()].some(h => !h.done));
 
-  const chat = id => { let c = chats.get(id); if (!c) { c = { id, turn: null, route: null, routeGeneration: -1 }; chats.set(id, c); } return c; };
+  const chat = id => { let c = chats.get(id); if (!c) { c = { id, turn: null, route: null, routeGeneration: -1, openJobs: new BackgroundJobTracker() }; chats.set(id, c); } return c; };
   // A cancel with no confirmation may leave work running on the old session.
   // Keep its durable history and seed the next request from the visible chat.
   function retireSession(c, sessionId) {
@@ -571,20 +571,37 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       c.startFinished.resolve();
     }
   }
+  /** Fallback resume when `job/settled` arrives for an idle chat and Harness did not auto-start a follow-up turn (#10992). */
+  async function startSettledJobTurn(c, event) {
+    c.openJobs?.observe(event);
+    if (updatePaused || c.turn || c.starting || !c.wakeOptions || c.openJobs?.hasOpen) return;
+    clearIdleReap();
+    c.starting = true; c.startAbort = new AbortController(); c.startFinished = deferred();
+    const requestId = `wake-${randomUUID()}`;
+    try { await runTurnInner(c, { ...c.wakeOptions, chatId: c.id, message: CONTINUATION_PROMPTS['job-settled'], onFrame: () => {}, requestId, wakeOrigin: true }); }
+    catch (e) { log(`agent · background-job resume could not start: ${e?.message ?? e}`); }
+    finally {
+      c.starting = false;
+      c.startAbort = null;
+      if (c.holding) { c.holding = false; notifyIdle(); } else scheduleIdleReap();
+      c.startFinished.resolve();
+    }
+  }
   function armWake(c, runtime, sessionId, after) {
     c.wake?.close();
     if (updatePaused) return;
     // `after`: the last event our turn saw, so a turn that began before the watch's first snapshot still wakes the chat (#6070 review)
-    const watch = watchForWake({ gw: runtime.gw, sessionId, after, onWake: seq => { c.wake = null; void startWakeTurn(c, seq); }, onClose: () => { if (c.wake === watch) { c.wake = null; scheduleIdleReap(); } } });
+    const watch = watchForWake({ gw: runtime.gw, sessionId, after, settleGraceMs: jobSettleGraceMs, onWake: seq => { c.wake = null; void startWakeTurn(c, seq); }, onJobSettled: event => { c.wake = null; void startSettledJobTurn(c, event); }, onClose: () => { if (c.wake === watch) { c.wake = null; scheduleIdleReap(); } } });
     c.wake = watch;
   }
 
-  async function runTurnInner(c, { chatId, message, workspacePath, choice = null, mode = null, history = [], onFrame, requestId = `req-${randomUUID()}`, signal, goal = null, thinking = null, thinkingBudget = 0, images = [], planTask = null, planRun = null, researchTopic = null, adopt = null }) {
+  async function runTurnInner(c, { chatId, message, workspacePath, choice = null, mode = null, history = [], onFrame, requestId = `req-${randomUUID()}`, signal, goal = null, thinking = null, thinkingBudget = 0, images = [], planTask = null, planRun = null, researchTopic = null, adopt = null, wakeOrigin = false }) {
     // FIX-APP A6: every page that follows this turn is a subscriber: the one that started it and each one that takes it over (a second window on the same chat, a page that reloaded).
     // They all get every frame from the moment they joined; a page that leaves (its connection closed) drops out alone. Before, a page that took the turn over replaced the one
     // that had it, so the other window got nothing but the heartbeat until the turn ended (soak 11-18: the "stuck chats" whose frames had gone to the driver's page check).
-    // A turn the agent started by itself (adopt) has nobody to begin with.
-    const subscribers = new Set(); if (!adopt) subscribers.add(onFrame);
+    // A turn the agent started by itself (adopt or settled-job wake) has nobody to begin with.
+    const isWakeTurn = Boolean(adopt || wakeOrigin);
+    const subscribers = new Set(); if (!isWakeTurn) subscribers.add(onFrame);
     const isAttached = () => subscribers.size > 0;
     // A research run gathers first; what the assistant writes while gathering is notes, not the answer, so it is not shown.
     let hideDeltas = !!researchTopic;
@@ -592,11 +609,18 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // What the assistant itself wrote in this run (not our own step lines): a plan turn reads its plan from it, a step reads its summary.
     const written = { all: '', step: '', reasoning: '' };
     const progress = new ProgressGuard();
+    const openJobs = c.openJobs ?? (c.openJobs = new BackgroundJobTracker());
     let finalAnswer = false;
+    let announcementColonStop = false;
+    let lastAssistantBlocks = [];
+    let lastAssistantText = '';
     // TOOLCALL-B: the texts this turn sent the assistant (a marker whose request carries one is this turn's), the time of its newest own event
     // (a marker from before it is not about the reply that just ended), and the corrections asked for in a row.
     const fix = { texts: new Set(), since: Date.now(), count: 0, waiting: false, ended: null };
     let recoveryPrompts = 0;
+    let continuationCount = 0;
+    let thinkingLoopRecoveries = 0;
+    let serverLoopDeferred = false;
     // The frame that closed the turn, kept with the turn's text for a page that comes back after it ended (attach).
     let terminal = null;
     // The turn guard (turn-guard.mjs): counts failing searches, searches, plan rewrites and a nearly full context. Set up once the route is known.
@@ -651,7 +675,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     // The model and the chat's thinking level (the Reasoning menu) are sent to the Harness when either changed. A level the route does
     // not have (an API model with its own vocabulary) is dropped and the model's own default stands: never an error for the person.
-    const isHy4Route = route.kind === 'local' && /^hy4-flash/i.test(String(route.modelId ?? '')) || (route.kind === 'local' && route.arch === 'hy4flash');
+    const isHy4Route = route.kind === 'local' && /^hy4-flash/i.test(String(route.modelId ?? '')) || (route.kind === 'local' && (route.arch === 'hy4flash' || route.arch === 'hy4-flash' || /^hy4\.1-flash/i.test(String(route.modelId ?? ''))));
+    const isHy41Route = route.kind === 'local' && (route.arch === 'hy4-flash' || /^hy4\.1-flash/i.test(String(route.modelId ?? '')));
     const isInklingRoute = route.kind === 'local' && (/^inkling-2-mini/i.test(String(route.modelId ?? '')) || route.arch === 'inkling2_loop');
     const isLingRoute = route.kind === 'local' && (/^ling-3\.2-air/i.test(String(route.modelId ?? '')) || route.arch === 'ling32');   // Ling-3.2-Air thinks only when asked: its default level is Off
     const isQwen4Route = route.kind === 'local' && (/^qwen4-35b-a3b/i.test(String(route.modelId ?? '')) || route.arch === 'qwen4exp_q4_lite');   // Qwen4-35B-A3B: four levels (profile.mjs QWEN4_LOCAL_EFFORTS), High is its own default
@@ -659,7 +684,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const isGlimmerRoute = route.kind === 'local' && (/^(?:muse-glimmer|glimmer-)/i.test(String(route.modelId ?? '')) || route.arch === 'muse-glimmer');   // Meta Muse-Glimmer 1.5: four levels (low/medium/high/xhigh), X-High is its own default
     const isDsv41Route = route.kind === 'local' && (/^deepseek(?:-v4\.1-flash|41)/i.test(String(route.modelId ?? '')) || /^deepseek/i.test(String(route.arch ?? '')));   // DeepSeek-V4.1-Flash-1214: High is its own default (thinking ON)
     const rawLevel = effortOf(thinking ?? (isGlimmerRoute ? 'X-High' : isDsv41Route || isNemoRoute || isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
-    const level = (isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
+    const level = (isHy41Route ? (rawLevel === 'medium' || rawLevel === 'minimal' ? 'high' : rawLevel) : isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
     // Response settings the Harness cannot send itself (the thinking budget, the Expert sampling) go through this host's forwarding
     // endpoint, on a copy of the route; with every setting at its default the route is used directly, as before.
     const budget = level === 'off' ? 0 : nearestBudget(thinkingBudget);
@@ -717,7 +742,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       children: new Map(), subagentCalls: new Map(), parentOpen: false, stopping: false, settleTimer: null, mode: appliedMode,
       pendingSteers: new Map(), steerAdmissions: new Set(), followUps: [],
       plan: null, advancing: false, goalRun: false, lastActivity: Date.now(), heard: Date.now(), engineMark: null, watchdog: null,
-      research: researchTopic ? { phase: 'gather', nudged: false, waitingStart: false } : null, wake: !!adopt, fix,
+      research: researchTopic ? { phase: 'gather', nudged: false, waitingStart: false } : null, wake: isWakeTurn, fix,
     };
     c.turn = turn; c.holding = false;
     turn.updateSnapshot = () => ({
@@ -734,6 +759,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       emit({ type: 'agent-follow-up', message: entry.message });
     }
     if (adopt) { log(`agent · ${chatId}: the agent started a turn by itself (a background job finished); following it as ${requestId}`); onWake(chatId, requestId); }
+    else if (wakeOrigin) { log(`agent · ${chatId}: resuming after a background command settled as ${requestId}`); onWake(chatId, requestId); }
     if (workspacePath) folderClaims.begin(workspacePath, chatId);
     /**
      * A page that comes back (a reload, a new window) takes the running turn over again. Everything that was said while no page was there is
@@ -813,6 +839,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       for (const [k, v] of pending) if (v.sessionId === sessionId) pending.delete(k);
       clearTimeout(turn.settleTimer);
       clearTimeout(turn.stopDeadline);
+      clearTimeout(turn.loopCancelTimer);
       clearInterval(turn.watchdog);
       turn.follow?.close();
       for (const child of turn.children.values()) {
@@ -845,10 +872,15 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       }
       const emptyCompletion = projector.ended?.kind === 'error' && projector.ended.error?.code === 'EMPTY_RESPONSE';
+      if (turn.backgroundJobOpen && !noteReason && !failure && !turn.stopping) {
+        noteReason = 'background-job';
+        extra.push({ type: 'delta', own: true, text: `\n\n${BACKGROUND_JOB_NOTE}`, noteReason: 'background-job' });
+      }
       if (!noteReason && !cutEnd && guard && !failure && !turn.stopping && !turn.goalRun && !emptyCompletion) {
         noteReason = guard.silent({ ended: projector.ended, wrote: finalAnswer, acted: projector.tools.size > 0 });
       }
       if (noteReason && !extra.some(f => f.type === 'plan' && f.event === 'proposed')) { const note = guardNote(noteReason); if (note) extra.push(note); }
+      if (noteReason && noteReason !== turn.guard) logTurnGuard(noteReason, `ended=${projector.ended?.kind ?? 'none'}`);
       for (const f of extra) emit(f);
       // The answer speed of a turn on this computer is the engine's own (tokens it produced over its decode time, as the Monitor shows it).
       const engine = !failure && route.kind === 'local' ? await engineSpeedOf(route, projector) : null;
@@ -867,7 +899,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       for (const f of frames.slice(-1)) emit(f);
       c.turn = null;
       // What a page that was away needs to show the end of this turn (attach, below).
-      c.last = { wake: !!adopt, taken: isAttached(), replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), terminal };
+      c.last = { wake: isWakeTurn, taken: isAttached(), replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), terminal };
       // every reply the agent started by itself that no page took is kept, not only the last one: two background commands that finish while the app is closed both reach the chat
       if (c.last.wake && !c.last.taken) c.woken = [...(c.woken ?? []).filter(w => !w.taken), c.last].slice(-WOKEN_KEPT);
       noteRetainedLast(chatId);
@@ -887,6 +919,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
     turn.follow = runtime.gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
       onItem: item => {
         if (item.type === 'snapshot') {
+          if (turn.lastSeq < 0) openJobs.reconcileFromRecords(item.records);
           for (const record of item.records ?? []) {
             if (record.type === 'event' && record.event.type === 'subagent/catalog') {
               const entry = record.event.data;
@@ -916,12 +949,51 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       void finishTurn(`The agent lost the session stream: ${message}`);
     }
 
+    function logTurnGuard(reason, extra = '') {
+      log(formatTurnGuardLog({
+        reason,
+        model: route?.name ?? route?.modelId ?? 'unknown',
+        drafter: route?.drafter ?? 'unknown',
+        lastBlocks: lastAssistantBlocks,
+        openCommands: openJobs.count,
+        extra,
+      }));
+    }
+
     /** The guard says stop: end the turn the way Stop does, but as a normal end with a plain message (finishTurn). */
     function trip(reason) {
       if (!reason || turn.guard || turn.finished || turn.stopping) return;
       turn.guard = reason;
-      log(`agent · turn guard: ${reason} (searches ${guard?.searches ?? 0}, failed in a row ${guard?.failedInARow ?? 0}, plan rewrites ${guard?.rewrites ?? 0})`);
+      logTurnGuard(reason, `searches=${guard?.searches ?? 0}, failedInARow=${guard?.failedInARow ?? 0}, planRewrites=${guard?.rewrites ?? 0}`);
       void stop(chatId).catch(() => {});
+    }
+
+    /** #7979/#9225: stop a looping reasoning stream and send 1 recovery nudge (defer first loop when server-side reasoning_loop_recovery is enabled; end on 2nd loop). */
+    function handleRepeatedThinking() {
+      if (turn.guard || turn.finished || turn.stopping || turn.loopRecovering || turn.loopRecoveryWaiting) return;
+      if (thinkingLoopRecoveries === 0 && route?.reasoningLoopRecovery === true && !serverLoopDeferred) {
+        serverLoopDeferred = true;
+        progress.resetThinking();
+        logTurnGuard('repeated-thinking-deferred', 'serverRecovery=on');
+        return;
+      }
+      if (!turn.goalRun && !turn.research && !planTask && thinkingLoopRecoveries < 1 && recoveryPrompts < MAX_RECOVERY_PROMPTS) {
+        thinkingLoopRecoveries += 1;
+        recoveryPrompts += 1;
+        turn.loopRecovering = true;
+        turn.loopRecoveryWaiting = true;
+        progress.resetThinking();
+        logTurnGuard('repeated-thinking-recover', `attempt=${thinkingLoopRecoveries}`);
+        emit({ type: 'delta', own: true, text: '\n\nThe reasoning repeated itself; asking the assistant to move to the next step.\n\n', noteReason: 'repeated-thinking-recover' });
+        reporter.set({ phase: 'waiting', code: 'recovering-loop', text: 'Asking the assistant to move to the next step…', urgent: true });
+        void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
+        clearTimeout(turn.loopCancelTimer);
+        turn.loopCancelTimer = after(4_000, () => {
+          if (!turn.finished && turn.loopRecovering) { turn.parentOpen = false; armSettle(); }
+        });
+        return;
+      }
+      trip('repeated-thinking');
     }
 
     function handle(item) {
@@ -930,6 +1002,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         const e = item.event;
         if (e.seq <= turn.lastSeq) return;
         turn.lastSeq = e.seq;
+        if (e.type === 'job/registered' || e.type === 'job/settled') openJobs.observe(e);
         // The turn is ours from the user message that carries our request id. Until then an older,
         // detached turn on the same session may still be finishing; its events are not ours.
         if (!turn.live) {
@@ -946,16 +1019,26 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         const event = item.event;
         if (event.type === 'assistant/message') {
           const blocks = event.data?.message?.content ?? [];
-          finalAnswer = !hideDeltas && !blocks.some(block => block.type === 'tool-call')
-            && blocks.some(block => block.type === 'text' && block.text?.trim());
-        } else if (event.type === 'turn/start') finalAnswer = false;
+          lastAssistantBlocks = blocks.map(block => String(block?.type ?? 'unknown'));
+          lastAssistantText = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('');
+          const hasToolCall = blocks.some(block => block.type === 'tool-call');
+          finalAnswer = !hideDeltas && !hasToolCall && !!lastAssistantText.trim();
+          announcementColonStop = !hideDeltas && !hasToolCall && endsWithAnnouncementColon(lastAssistantText);
+        } else if (event.type === 'turn/start') {
+          finalAnswer = false;
+          announcementColonStop = false;
+          lastAssistantBlocks = [];
+          lastAssistantText = '';
+        }
         turn.plan?.evidence?.observe(event);
         watchParent(event);
         const stalled = progress.observe(event);
         // Waiting for a helper to report is legitimate work. Its own guard is independent.
         if (stalled && ![...turn.children.values()].some(child => !child.done)) trip(stalled);
       } else if (item.type === 'assistant-stream' && ![...turn.children.values()].some(child => !child.done)) {
-        trip(progress.observeStream(item.frame));
+        const streamReason = progress.observeStream(item.frame);
+        if (streamReason === 'repeated-thinking') handleRepeatedThinking();
+        else if (streamReason) trip(streamReason);
       }
     }
 
@@ -1090,6 +1173,8 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
           turn.parentOpen = true;
           if (turn.research) turn.research.waitingStart = false;
           turn.cutWaiting = false;
+          turn.continuationWaiting = false;
+          turn.loopRecoveryWaiting = false;
           fix.waiting = false;
           clearTimeout(turn.settleTimer);
           // After Stop, a helper's report would start a new turn that nobody asked for.
@@ -1327,6 +1412,23 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
               }
             }
           }
+          // Thinking-loop recovery (#7979/#9225): the looping generation was cancelled; send 1 recovery nudge now that the parent is idle.
+          if (turn.loopRecovering) {
+            clearTimeout(turn.loopCancelTimer);
+            turn.loopRecovering = false;
+            const nudge = CONTINUATION_PROMPTS['repeated-thinking'];
+            fix.texts.add(nudge); fix.since = Date.now();
+            turn.loopRecoverySentAt = Date.now();
+            try { await runtime.gw.rpc('session/prompt', { request: { requestId: `loop-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: nudge }] } }); }
+            catch { turn.loopRecoveryWaiting = false; turn.guard = 'repeated-thinking'; finishTurn(null); return; }
+            turn.settleTimer = after(500, armSettle);
+            return;
+          }
+          if (turn.loopRecoveryWaiting) {
+            if (Date.now() - (turn.loopRecoverySentAt ?? 0) < 15_000) { turn.settleTimer = after(300, armSettle); return; }
+            turn.loopRecoveryWaiting = false;
+            if (!turn.guard && projector.ended?.kind !== 'completed') turn.guard = 'repeated-thinking';
+          }
           // A reply the length limit cut (AGENT-LOST): the agent lost what it was writing. Say so in the chat and ask it to carry on in smaller pieces, twice at most.
           if (turn.cutWaiting) { turn.settleTimer = after(300, armSettle); return; }
           if (projector.ended?.kind === 'max-tokens' && !turn.goalRun && !turn.stopping && recoveryPrompts < MAX_RECOVERY_PROMPTS) {
@@ -1347,6 +1449,35 @@ ${note.text}
             fix.texts.add(nudge); fix.since = Date.now();
             try { await runtime.gw.rpc('session/prompt', { request: { requestId: `cut-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: nudge }] } }); }
             catch { turn.cutWaiting = false; finishTurn(null); return; }
+            turn.settleTimer = after(500, armSettle);
+            return;
+          }
+          // Background command awareness (#10992): while any background command is open, never nudge or report "stopped without a final answer".
+          if (!turn.goalRun && !turn.research && !planTask && !turn.stopping && !turn.guard && projector.ended?.kind === 'completed' && openJobs.hasOpen && (!finalAnswer || announcementColonStop)) {
+            turn.backgroundJobOpen = true;
+            finishTurn(null);
+            return;
+          }
+          // Premature stop auto-continuation (#10356, #7979, #9225, #7761): 3rd recovery case inside MAX_RECOVERY_PROMPTS.
+          // When a normal turn ends with no final answer OR ends on an announcement with a trailing colon (:) and no tool call, send 1 concise nudge.
+          if (turn.continuationWaiting) {
+            if (Date.now() - (turn.continuationSentAt ?? 0) < 15_000) { turn.settleTimer = after(300, armSettle); return; }
+            turn.continuationWaiting = false;
+          }
+          const hadInterruptedHelper = open.some(h => h.cp.status === 'failed' || h.cp.status === 'cancelled');
+          if (!turn.goalRun && !turn.research && !planTask && !turn.stopping && !turn.guard && !hadInterruptedHelper && projector.ended?.kind === 'completed' && !openJobs.hasOpen && (!finalAnswer || announcementColonStop) && continuationCount < 1 && recoveryPrompts < MAX_RECOVERY_PROMPTS) {
+            const why = announcementColonStop ? 'announcement-colon' : (projector.tools.size > 0 ? 'work-only' : 'empty');
+            continuationCount += 1;
+            recoveryPrompts += 1;
+            logTurnGuard(`continue-${why}`);
+            emit({ type: 'delta', own: true, text: '\n\nAsking the assistant to finish…\n\n', noteReason: 'continue' });
+            reporter.set({ phase: 'waiting', code: 'continuing-turn', text: 'Asking the assistant to finish…', urgent: true });
+            const nudge = announcementColonStop ? CONTINUATION_PROMPTS.announcement : CONTINUATION_PROMPTS.silent;
+            turn.continuationWaiting = true;
+            turn.continuationSentAt = Date.now();
+            fix.texts.add(nudge); fix.since = Date.now();
+            try { await runtime.gw.rpc('session/prompt', { request: { requestId: `cont-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: nudge }] } }); }
+            catch { turn.continuationWaiting = false; finishTurn(null); return; }
             turn.settleTimer = after(500, armSettle);
             return;
           }
@@ -1728,7 +1859,7 @@ ${note.text}
   /** Forget the chat's agent session (not its plan): the next turn starts a fresh one in the same folder. */
   function resetSession(chatId) {
     if (chats.get(chatId)?.turn || chats.get(chatId)?.starting) throw new AgentUnavailable('This chat is still working.', 'turn-active');
-    const c = chats.get(chatId); c?.wake?.close(); if (c) c.wake = null;
+    const c = chats.get(chatId); c?.wake?.close(); if (c) { c.wake = null; c.openJobs?.clear(); }
     delete sessionMap[chatId]; persist();
   }
 
@@ -2324,7 +2455,7 @@ ${note.text}
       ?? null;
   }
 
-  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, chatIdOfSession: chatOfSession, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
 }
 
 /** A goal that stopped by itself, in words. */

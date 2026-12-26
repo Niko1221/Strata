@@ -140,3 +140,55 @@ test('a chat file the host cannot read is listed over HTTP, and its delete clear
     assert.deepEqual(await readdir(join(home, 'data', 'chats')), ['index.json', 's_next.json', 's_ok.json'], 'the file is unlinked');
   } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
 });
+
+test('ALL-07 HTTP API: rich GET /api/chats index, GET /api/chats/search, PATCH /api/chats/:id/message, unloaded stub 400, and POST /api/agent/chat/reset', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'strata-chats-all07-'));
+  const h = await startHost(home);
+  try {
+    const c1 = { ...chat('s_one', 1, 8), title: 'GPU Kernel Tuning', pinned: true, archived: false, messages: [{ id: 'm1', role: 'user', content: 'Optimize flash attention.' }] };
+    const c2 = { ...chat('s_two', 1, 8), title: 'Old Archive', pinned: false, archived: true, archivedAt: '2026-11-05T00:00:00.000Z', messages: [{ id: 'm2', role: 'assistant', content: 'Contains SECRET_NEEDLE_7744.' }] };
+    assert.equal((await fetch(`${h.base}/api/chats/s_one`, { method: 'PUT', headers: named('w1'), body: JSON.stringify(c1) })).status, 200);
+    assert.equal((await fetch(`${h.base}/api/chats/s_two`, { method: 'PUT', headers: named('w1'), body: JSON.stringify(c2) })).status, 200);
+
+    // GET /api/chats carries rich index metadata
+    const list = await (await fetch(`${h.base}/api/chats`, { headers: named('w1') })).json();
+    const one = list.chats.find(c => c.id === 's_one');
+    const two = list.chats.find(c => c.id === 's_two');
+    assert.equal(one.pinned, true);
+    assert.equal(one.archived, false);
+    assert.equal(two.archived, true);
+    assert.equal(two.archivedAt, '2026-11-05T00:00:00.000Z');
+
+    // GET /api/chats/search requires x-strata-client and finds both title and content matches
+    assert.equal((await fetch(`${h.base}/api/chats/search?q=kernel`)).status, 403);
+    const titleHit = await (await fetch(`${h.base}/api/chats/search?q=Kernel`, { headers: named('w1') })).json();
+    assert.deepEqual(titleHit.ids, ['s_one']);
+    const archivedExcluded = await (await fetch(`${h.base}/api/chats/search?q=SECRET_NEEDLE_7744&includeArchived=0`, { headers: named('w1') })).json();
+    assert.deepEqual(archivedExcluded.ids, []);
+    const archivedIncluded = await (await fetch(`${h.base}/api/chats/search?q=SECRET_NEEDLE_7744`, { headers: named('w1') })).json();
+    assert.deepEqual(archivedIncluded.ids, ['s_two']);
+
+    // PUT /api/chats/:id refuses unloaded stub
+    const stubRes = await fetch(`${h.base}/api/chats/s_one`, { method: 'PUT', headers: named('w1'), body: JSON.stringify({ id: 's_one', title: 'GPU Kernel Tuning', unloaded: true, messages: [] }) });
+    assert.equal(stubRes.status, 400);
+    assert.equal((await stubRes.json()).code, 'unloaded-stub');
+
+    // PATCH /api/chats/:id/message writes side-file delta and GET merges it transparently
+    const patchRes = await fetch(`${h.base}/api/chats/s_one/message`, {
+      method: 'PATCH',
+      headers: named('w1', { 'content-type': 'application/json' }),
+      body: JSON.stringify({ baseRev: 1, message: { id: 'm1-reply', role: 'assistant', content: 'Delta streaming progress.' } }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal((await patchRes.json()).delta, true);
+    const readBack = await (await fetch(`${h.base}/api/chats/s_one`, { headers: named('w1') })).json();
+    assert.equal(readBack.session.messages.length, 2);
+    assert.equal(readBack.session.messages[1].content, 'Delta streaming progress.');
+
+    // POST /api/agent/chat/reset validates input and resets cleanly
+    assert.equal((await fetch(`${h.base}/api/agent/chat/reset`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 400);
+    const resetOk = await fetch(`${h.base}/api/agent/chat/reset`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ chatId: 's_one' }) });
+    assert.equal(resetOk.status, 200);
+    assert.deepEqual(await resetOk.json(), { ok: true });
+  } finally { await h.stop(); await rm(home, { recursive: true, force: true }).catch(() => {}); }
+});

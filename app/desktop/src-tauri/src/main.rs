@@ -1017,22 +1017,14 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     desktoplog::init_startup(self_test_path(&args).is_none());
     contain_app();
-    #[cfg(target_os = "linux")]
-    {
-        // WebKitGTK's DMA-BUF renderer shows a blank window on several NVIDIA + Wayland desktops (and some virtual GPUs); the plain
-        // renderer always works but paints on the CPU, which made typing and scrolling crawl on a 4K Radeon desktop (#5417). It
-        // is chosen only where it is needed (renderer_choice.rs). Anyone who set the variable themselves keeps their choice.
-        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && renderer_choice::disable_dmabuf_here(std::path::Path::new("/sys")) {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-    }
     if let Some(path) = self_test_path(&args) {
         let code = run_self_test(&path);
         std::process::exit(code);
     }
 
     // Linux: this executable is two programs. The shell (no GTK, no WebKit) owns the host and survives a crash of the window; the
-    // window process (`--window-child`) only shows the page. See supervisor.rs.
+    // window process (`--window-child`) only shows the page. Keep WEBKIT_DISABLE_DMABUF_RENDERER untouched in the supervisor so it
+    // knows whether the user explicitly set it and can retry once with CPU drawing after an early GPU crash (#11733, #5245).
     #[cfg(target_os = "linux")]
     {
         let options = supervisor::parse_args(&args, std::env::var("STRATA_UI").ok().as_deref());
@@ -1043,6 +1035,12 @@ fn main() {
         if !supervisor::started_by_shell(std::env::var(supervisor::SHELL_PID_ENV).ok().as_deref(), std::os::unix::process::parent_id()) {
             std::process::exit(supervisor::restart_after_update());
         }
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            let prefs = shell::read_prefs();
+            if renderer_choice::dmabuf_env_override_here(false, prefs.window_drawing, std::path::Path::new("/sys")) == Some(true) {
+                std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            }
+        }
         run_window_process();
     }
     #[cfg(not(target_os = "linux"))]
@@ -1052,6 +1050,16 @@ fn main() {
 /// Windows and macOS: one process owns the host and the window.
 #[cfg(not(target_os = "linux"))]
 fn run_embedded() {
+    #[cfg(target_os = "windows")]
+    {
+        let prefs = shell::read_prefs();
+        if let Some(args) = renderer_choice::webview2_browser_args(
+            std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok().as_deref(),
+            prefs.window_drawing,
+        ) {
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
+        }
+    }
     let builder = tauri::Builder::default();
     // macOS: WKWebView ends the page's web content process under memory pressure and leaves a blank window; the page is loaded again (#5079).
     #[cfg(target_os = "macos")]

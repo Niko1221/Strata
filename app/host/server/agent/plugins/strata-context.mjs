@@ -28,6 +28,17 @@ export const inject = ['tokenMeter', 'llm'];
 
 /** Real prompt measurements per session: { real, estimated } for the last answer the model server reported. */
 const samples = new WeakMap();
+const MAX_TRACKED_SESSIONS = 256;
+const setBounded = (map, key, value, max = MAX_TRACKED_SESSIONS) => {
+  if (!key) return;
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+};
 const bySessionId = new Map();
 const wrapped = new WeakSet();
 /** Densities that made a summary request fail on this server, per session id (the next request starts from a more careful one). */
@@ -59,8 +70,9 @@ export function apply(ctx, config = {}) {
   const meter = ctx.tokenMeter;
   const llm = ctx.llm;
   const optimizer = savedContextOptimizer(config.contextOptimizer);
-  let optimizing = false;
-  let lastOptimization = null;
+  /** Per-session optimizer state so concurrent chats never block or overwrite each other's optimizer telemetry. */
+  const optimizingSessions = new Set();
+  const lastOptimizationBySession = new Map();
   const log = (level, text) => { try { ctx.logger?.[level]?.(`strata-context: ${text}`); } catch { /* logging never blocks */ } };
 
   // 1. The measured size of the prompt, from the model server's own report for each answer.
@@ -82,8 +94,10 @@ export function apply(ctx, config = {}) {
         // The previous prompt was rendered for a different model or adapter.
         samples.delete(session);
         if (session.id) {
-          bySessionId.delete(String(session.id));
-          careful.delete(String(session.id));
+          const sid = String(session.id);
+          bySessionId.delete(sid);
+          careful.delete(sid);
+          lastOptimizationBySession.delete(sid);
         }
         return;
       }
@@ -98,7 +112,7 @@ export function apply(ctx, config = {}) {
         if (!(estimated > 0)) return;
         const sample = { real, estimated };
         samples.set(session, sample);
-        if (session.id) bySessionId.set(String(session.id), sample);
+        if (session.id) setBounded(bySessionId, String(session.id), sample);
       } catch (e) { log('warn', `could not record a measurement: ${e.message}`); }
     });
   }
@@ -171,7 +185,7 @@ export function apply(ctx, config = {}) {
           const config = session.requestHeader?.()?.config;
           let window = 0;
           if (config) window = (await llm.resolveModelInfo(config.provider, config.model))?.context?.contextWindow ?? 0;
-          const outcome = lastOptimization?.sessionId === session.id ? lastOptimization.outcome : null;
+          const outcome = lastOptimizationBySession.get(String(session.id)) ?? null;
           return { kind: 'success', text: JSON.stringify({ tokens, window, ...(outcome ? { optimizer: outcome } : {}) }) };
         } catch (e) { return { kind: 'error', text: `strata-context: ${e.message}` }; }
       },
@@ -192,20 +206,21 @@ export function apply(ctx, config = {}) {
   const refusedForSize = finish => finish?.kind === 'error' && isContextOverflow(finish.failure ?? finish);
 
   async function* summaryStream(options, original) {
-    if (optimizer.enabled && !optimizing) {
+    const optKey = String(options.sessionId ?? '');
+    if (optimizer.enabled && !optimizingSessions.has(optKey)) {
       const started = performance.now();
-      optimizing = true;
+      optimizingSessions.add(optKey);
       let result;
       try { result = await optimizeContext(optimizer, options); }
       catch { result = { reason: 'optimizer-failed' }; }
-      finally { optimizing = false; }
+      finally { optimizingSessions.delete(optKey); }
       if (paused()) throw new Error(pauseReason);
       options.signal?.throwIfAborted();
       const elapsed = Math.round(performance.now() - started);
       const outcome = result.text
         ? { state: 'selected', sourceBytes: result.sourceBytes, outputBytes: result.outputBytes, durationMs: elapsed }
         : { state: 'fallback', reason: result.reason, durationMs: elapsed };
-      lastOptimization = { sessionId: options.sessionId, outcome };
+      if (optKey) setBounded(lastOptimizationBySession, optKey, outcome);
       if (result.text) {
         log('info', `Context Optimizer selected excerpts (${result.sourceBytes} → ${result.outputBytes} bytes, ${elapsed} ms)`);
         yield { type: 'text-delta', index: 0, text: result.text };
@@ -234,7 +249,7 @@ export function apply(ctx, config = {}) {
       const first = await drain(original.call(this, options));
       if (!refusedForSize(first.finish)) { for (const chunk of first.chunks) yield chunk; return; }
       density = Math.min(MAX_DENSITY, density * 1.6);
-      careful.set(key, density);
+      setBounded(careful, key, density);
       log('warn', 'the summary request did not fit the window; asking in pieces');
     }
     // In pieces. The instruction is the last message; the system prompt, when there is one, the first.
@@ -267,7 +282,7 @@ export function apply(ctx, config = {}) {
       }
       if (!failed || attempt >= 3) throw Object.assign(new Error(failed?.failure?.message ?? 'the summary request does not fit the window'), { code: 'CONTEXT_WINDOW_EXCEEDED' });
       density = Math.min(MAX_DENSITY, density * 1.6);
-      careful.set(key, density);
+      setBounded(careful, key, density);
       budget = Math.max(1024, budget / 2);
       log('warn', `a piece did not fit; asking again with pieces of about ${Math.round(budget)} tokens`);
     }

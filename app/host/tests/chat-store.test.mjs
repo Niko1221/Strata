@@ -315,3 +315,88 @@ test('#7435: durable:false checkpoints skip fsync and index.json rewrites until 
     assert.equal(idx.chats.find(c => c.id === 's_cp')?.rev, 11);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('ALL-07: rich index fields, one-time legacy index upgrade, unloaded stub guard, streaming delta side-file, and host search', async () => {
+  const dir = scratch();
+  try {
+    const resolveWorkspaceId = ws => (ws === 'C:/wsA' ? 'ws_a' : ws === 'C:/wsB' ? 'ws_b' : null);
+    const store = createChatStore({ dir, resolveWorkspaceId });
+    await store.save('s_alpha', text(chat('s_alpha', 2, 10, {
+      title: 'Alpha shader work', defaultTitle: false, archived: false, pinned: true, workspace: 'C:/wsA', lastReadAt: '2026-11-04T10:00:05.000Z',
+    })));
+    await store.save('s_beta', text(chat('s_beta', 3, 10, {
+      title: 'Beta archived notes', archived: true, archivedAt: '2026-11-05T10:00:00.000Z', pinned: false, workspace: 'C:/wsB',
+      messages: [
+        { id: 'b0', role: 'user', content: 'How do we tune kv_cache_budget?' },
+        { id: 'b1', role: 'assistant', content: 'Set the unique needle ZEBRA_QUANT_99 in config.' },
+      ],
+    })));
+
+    // 1. Rich index entries carry archived, pinned, workspace, workspaceId, defaultTitle, lastReadAt, messageCount
+    const listed = store.list().chats;
+    const alpha = listed.find(c => c.id === 's_alpha');
+    const beta = listed.find(c => c.id === 's_beta');
+    assert.deepEqual([alpha.pinned, alpha.archived, alpha.workspace, alpha.workspaceId, alpha.messageCount], [true, false, 'C:/wsA', 'ws_a', 2]);
+    assert.deepEqual([beta.pinned, beta.archived, beta.archivedAt, beta.workspaceId, beta.messageCount], [false, true, '2026-11-05T10:00:00.000Z', 'ws_b', 2]);
+
+    // 2. Unloaded / partial stub save is refused with 400 unloaded-stub and leaves existing file intact
+    await assert.rejects(
+      store.save('s_alpha', text({ id: 's_alpha', title: 'Alpha', unloaded: true, messages: [] })),
+      e => e.status === 400 && e.code === 'unloaded-stub',
+    );
+    await assert.rejects(
+      store.save('s_alpha', text({ id: 's_alpha', title: 'Alpha', partial: true, messages: [] })),
+      e => e.status === 400 && e.code === 'unloaded-stub',
+    );
+    assert.equal((await readChat(store, 's_alpha')).session.messages.length, 2, 'existing full chat preserved');
+
+    // 3. Streaming side-file checkpoint (saveMessageDelta) merges on read() and cleans up on full save() / remove()
+    const deltaRes = await store.saveMessageDelta('s_alpha', {
+      baseRev: 1,
+      message: { id: 's_alpha-m2', role: 'assistant', content: 'Partial streamed answer chunk.' },
+      updatedAt: '2026-11-04T11:00:00.000Z',
+      tokensOut: 42,
+    });
+    assert.equal(deltaRes.delta, true);
+    assert.equal(existsSync(join(dir, 'chats', 's_alpha.delta.json')), true);
+    const merged = await readChat(store, 's_alpha');
+    assert.equal(merged.session.messages.length, 3);
+    assert.equal(merged.session.messages[2].content, 'Partial streamed answer chunk.');
+    assert.equal(merged.session.tokensOut, 42);
+    // Full save cleans up the delta side-file
+    await store.save('s_alpha', text(merged.session), { baseRev: 1 });
+    assert.equal(existsSync(join(dir, 'chats', 's_alpha.delta.json')), false);
+
+    // 4. Host-side search: title matches first, content search streams files, respects includeArchived & workspaceId
+    const s1 = await store.search({ query: 'ZEBRA_QUANT_99', includeArchived: false });
+    assert.deepEqual(s1.ids, [], 'archived chat excluded by default');
+    const s2 = await store.search({ query: 'ZEBRA_QUANT_99', includeArchived: true });
+    assert.deepEqual(s2.ids, ['s_beta']);
+    assert.equal(s2.matches[0].matchedIn, 'content');
+    const s3 = await store.search({ query: 'shader', workspaceId: 'ws_a' });
+    assert.deepEqual(s3.ids, ['s_alpha']);
+    assert.equal(s3.matches[0].matchedIn, 'title');
+    const s4 = await store.search({ query: 'shader', workspaceId: 'ws_b' });
+    assert.deepEqual(s4.ids, []);
+
+    // 5. Legacy index.json missing archived/pinned/workspaceId rebuilds once from files on startup
+    const legacyIndex = {
+      v: 1,
+      chats: [
+        { id: 's_alpha', rev: 2, createdAt: alpha.createdAt, updatedAt: alpha.updatedAt, bytes: statSync(join(dir, 'chats', 's_alpha.json')).size, title: alpha.title },
+        { id: 's_beta', rev: 1, createdAt: beta.createdAt, updatedAt: beta.updatedAt, bytes: statSync(join(dir, 'chats', 's_beta.json')).size, title: beta.title },
+      ],
+    };
+    const idxPath = join(dir, 'chats', 'index.json');
+    writeFileSync(idxPath, JSON.stringify(legacyIndex));
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(idxPath, future, future);
+    const upgraded = createChatStore({ dir, resolveWorkspaceId });
+    const upBeta = upgraded.list().chats.find(c => c.id === 's_beta');
+    assert.equal(upBeta.archived, true, 'legacy index rebuilt once to populate archived');
+    assert.equal(upBeta.workspaceId, 'ws_b', 'legacy index rebuilt once to populate workspaceId');
+    await drainChatStore(upgraded);
+    const persistedIdx = JSON.parse(readFileSync(idxPath, 'utf8'));
+    assert.equal(persistedIdx.chats.find(c => c.id === 's_beta').archived, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

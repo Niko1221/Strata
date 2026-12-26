@@ -336,6 +336,7 @@ export function createVisualBrowserManager({
   hostPort = () => 8787,
   forbiddenPorts = () => [],
   publish = () => {},
+  isSessionActive = () => false,
   findBrowserImpl = findBrowser,
   searcher = createDuckDuckGoSearch(),
   animationDelayMs = 560,
@@ -378,7 +379,10 @@ export function createVisualBrowserManager({
 
   function touchIdle(sess) {
     if (sess.idleTimer) clearTimeout(sess.idleTimer);
-    sess.idleTimer = setTimeout(() => { void closeSession(sess.sessionId); }, IDLE_TTL_MS);
+    sess.idleTimer = setTimeout(() => {
+      if (isSessionActive(sess.sessionId)) { touchIdle(sess); return; }
+      void closeSession(sess.sessionId);
+    }, IDLE_TTL_MS);
     sess.idleTimer.unref?.();
   }
 
@@ -543,9 +547,11 @@ export function createVisualBrowserManager({
     let sess = sessions.get(id);
     if (!sess) {
       while (sessions.size >= maxSessions) {
-        const oldest = [...sessions.values()].sort((a, b) => a.updatedAt - b.updatedAt)[0];
-        if (!oldest) break;
-        await closeSession(oldest.sessionId);
+        const evictable = [...sessions.values()]
+          .filter(s => s.sessionId !== id && !isSessionActive(s.sessionId))
+          .sort((a, b) => a.updatedAt - b.updatedAt);
+        if (!evictable.length) break;
+        await closeSession(evictable[0].sessionId);
       }
       const stageToken = randomBytes(16).toString('hex');
       sess = {

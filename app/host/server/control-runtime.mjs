@@ -12,16 +12,43 @@
  * installed, start a saved profile, stop it.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
+import { stateRoot } from './platform-paths.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PASSIVE_ENGINE_STATUS_MS = 45_000;
+/** Raised timeout fallback for `models list --installed` on PCs with many run configs / AMD packages (#11807). */
+export const INSTALLED_MODELS_TIMEOUT_MS = 120_000;
 
 export function bundledPython(dir, platform = process.platform) {
   return platform === 'win32' ? join(dir, 'python', 'python.exe') : join(dir, 'python', 'bin', 'python3');
+}
+
+/** The per-user downloads queue file written by Strata Control (`strata_control/download_service.py`). */
+export function downloadsQueueFile({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  return join(stateRoot(env, platform, home), 'downloads', 'queue.json');
+}
+
+function hasActiveDownload(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return true;
+  if (snapshot.worker === true) return true;
+  if (Array.isArray(snapshot.items)) {
+    return snapshot.items.some(item => ['queued', 'running', 'verifying'].includes(item?.state));
+  }
+  return Number(snapshot.active) > 0;
+}
+
+function queueFileStamp(file, statImpl) {
+  try {
+    const st = statImpl(file);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch (e) {
+    if (e?.code === 'ENOENT') return 'missing';
+    return null;
+  }
 }
 
 /** The per-user component folder, the same rule as strata_control/engine_component.py components_dir(). */
@@ -223,15 +250,20 @@ export function endChild(child) {
 }
 
 /** Operations the app uses. `run` is injectable so the host's tests need no Python; `log` (a line writer) makes every call write its start, its end and how long it took. */
-export function createControl({ control = findControl(), env = process.env, run = null, log = null, now = () => Date.now(), sleep = ms => new Promise(r => setTimeout(r, ms)), lockWaitMs = 30_000, lockPollMs = 1_000 } = {}) {
+export function createControl({ control = findControl(), env = process.env, run = null, log = null, now = () => Date.now(), sleep = ms => new Promise(r => setTimeout(r, ms)), lockWaitMs = 30_000, lockPollMs = 1_000, stat = statSync, platform = process.platform, home = homedir() } = {}) {
   if (!control) return null;
   const checksInFlight = new Map();
   let lastCheck = Promise.resolve();
   let passiveEngineSnapshot = null;
   let passiveEnginePromise = null;
+  let downloadsCache = null;
+  let downloadsInFlight = null;
   const invalidateEngineStatus = () => {
     passiveEngineSnapshot = null;
     passiveEnginePromise = null;
+  };
+  const invalidateDownloads = () => {
+    downloadsCache = null;
   };
   /* The Control programs this host started and that still run: a quit ends them (killChildren). A download or a pack that a closed app leaves running keeps writing to the disk. */
   const children = new Set();
@@ -290,6 +322,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       this.control = next;
       this.version = next.bundle?.version ?? null;
       invalidateEngineStatus();
+      invalidateDownloads();
       return true;
     },
     /**
@@ -388,7 +421,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       return pending;
     },
     async installedModels({ installDir = null } = {}) {
-      const result = await call(['models', 'list', '--installed', ...(installDir ? ['--install-dir', installDir] : []), '--output', 'json'], { timeoutMs: 60_000 });
+      const result = await call(['models', 'list', '--installed', ...(installDir ? ['--install-dir', installDir] : []), '--output', 'json'], { timeoutMs: INSTALLED_MODELS_TIMEOUT_MS });
       if (result.code !== 0 || !result.json) throw failure(result, 'The installed models could not be read.');
       return result.json;
     },
@@ -414,14 +447,33 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (run.json?.event === 'result') return run.json;
       throw failure(run, 'The files could not be checked.');
     },
-    /** The background downloads (`strata downloads list`): { items: [{id, title, state, percent, done_bytes, total_bytes, speed_bps, eta_s, phase, files: [...]}], active, worker }. */
+    /** The background downloads (`strata downloads list`): cached by queue.json mtimeMs+size while idle so polling never spawns Python every 8 s (#6928). */
     async downloadsList() {
-      const result = await call(['downloads', 'list', '--output', 'json'], { timeoutMs: 30_000 });
-      if (result.json?.ok) return result.json;
-      throw failure(result, 'The downloads could not be read.');
+      const queuePath = downloadsQueueFile({ env, platform, home });
+      const stamp = queueFileStamp(queuePath, stat);
+      if (downloadsCache && stamp !== null && downloadsCache.stamp === stamp && !hasActiveDownload(downloadsCache.value)) {
+        return downloadsCache.value;
+      }
+      if (downloadsInFlight) return downloadsInFlight;
+      const pending = (async () => {
+        const result = await call(['downloads', 'list', '--output', 'json'], { timeoutMs: 30_000 });
+        if (!result.json?.ok) throw failure(result, 'The downloads could not be read.');
+        const afterStamp = queueFileStamp(queuePath, stat);
+        if (afterStamp !== null && !hasActiveDownload(result.json)) {
+          downloadsCache = { stamp: afterStamp, value: result.json };
+        } else {
+          downloadsCache = null;
+        }
+        return result.json;
+      })().finally(() => {
+        if (downloadsInFlight === pending) downloadsInFlight = null;
+      });
+      downloadsInFlight = pending;
+      return pending;
     },
     /** Queue the files a scan says are missing (`strata downloads add PATH`): the worker is tied to this host (`--owner-pid`), so they stop when the app is closed and resume next time. */
     async downloadsAdd(path, { dest = null, optional = false, build = 0, ownerPid = process.pid } = {}) {
+      invalidateDownloads();
       const args = ['downloads', 'add', path, ...(dest ? ['--dest', dest] : []), ...(optional ? ['--optional'] : []), ...(build ? ['--build', String(build)] : []), ...(ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
       const result = await call(args, { timeoutMs: 120_000, acquire: true });
       if (result.json?.ok) return result.json.item;
@@ -429,12 +481,14 @@ export function createControl({ control = findControl(), env = process.env, run 
     },
     async downloadsAction(action, id, { discard = false, ownerPid = process.pid } = {}) {
       if (!['pause', 'resume', 'cancel'].includes(action) || !/^[\w.-]+$/.test(String(id))) throw new Error('This download action is not known.');
+      invalidateDownloads();
       const args = ['downloads', action, id, ...(action === 'cancel' && discard ? ['--discard'] : []), ...(action === 'resume' && ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
       const result = await call(args, { timeoutMs: 60_000, acquire: action === 'resume' });
       if (result.json?.ok) return result.json.item;
       throw failure(result, 'The download could not be changed.');
     },
     async downloadsClear() {
+      invalidateDownloads();
       const result = await call(['downloads', 'clear', '--output', 'json'], { timeoutMs: 30_000 });
       if (result.json?.ok) return result.json;
       throw failure(result, 'The list could not be cleared.');

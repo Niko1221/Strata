@@ -92,17 +92,45 @@ function write(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
-async function callHostTool(name, args) {
-  if (!API_BASE || !TOKEN) {
+function nonEmpty(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** Extract per-chat sessionId and workspacePath injected by strata-session-context without leaking internal keys to the host tool args. */
+export function extractCallContext(rawArgs = {}, meta = null, env = process.env) {
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? { ...rawArgs } : {};
+  const sessionId = nonEmpty(args.__strata_session_id)
+    ?? nonEmpty(meta?.sessionId)
+    ?? nonEmpty(meta?.strataSessionId)
+    ?? nonEmpty(args.sessionId)
+    ?? nonEmpty(args.session_id)
+    ?? nonEmpty(env?.STRATA_SESSION_ID);
+  const workspacePath = nonEmpty(args.__strata_workspace_path)
+    ?? nonEmpty(meta?.workspacePath)
+    ?? nonEmpty(meta?.strataWorkspacePath)
+    ?? nonEmpty(env?.STRATA_WORKSPACE_PATH);
+  delete args.__strata_session_id;
+  delete args.__strata_workspace_path;
+  return { args, sessionId, workspacePath };
+}
+
+export async function callHostTool(name, rawArgs, { apiBase = API_BASE, token = TOKEN, fetchImpl = fetch, meta = null, env = process.env } = {}) {
+  if (!apiBase || !token) {
     throw new Error('Strata cognitive memory bridge is not configured on this host.');
   }
-  const response = await fetch(`${API_BASE}/call`, {
+  const { args, sessionId, workspacePath } = extractCallContext(rawArgs, meta, env);
+  const response = await fetchImpl(`${apiBase}/call`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      authorization: `Bearer ${TOKEN}`,
+      authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ name, args: args ?? {} }),
+    body: JSON.stringify({
+      name,
+      args,
+      ...(sessionId ? { sessionId } : {}),
+      ...(workspacePath ? { workspacePath } : {}),
+    }),
     signal: AbortSignal.timeout(30_000),
   });
   const body = await response.json().catch(() => ({}));
@@ -156,8 +184,9 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
       if (req.method === 'tools/call') {
         const name = req.params?.name;
         const args = req.params?.arguments ?? {};
+        const meta = req.params?._meta ?? null;
         try {
-          const result = await callHostTool(name, args);
+          const result = await callHostTool(name, args, { meta });
           write({ jsonrpc: '2.0', id: req.id, result });
         } catch (err) {
           write({

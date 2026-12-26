@@ -47,6 +47,94 @@ export function guardNote(reason) {
   return text ? { type: 'delta', own: true, text: `\n\n${text}`, key: text, noteReason: reason } : null;
 }
 
+/** Plain line shown when a turn ends while a background command is still running (#10992). */
+export const BACKGROUND_JOB_NOTE = 'A command still runs in the background.';
+
+/** Concise model-facing continuation nudges (never shown as user messages). */
+export const CONTINUATION_PROMPTS = Object.freeze({
+  announcement: 'You announced your next step without calling a tool or finishing your answer. Carry out the step you announced, or write your final answer now.',
+  silent: 'You stopped without writing a final answer. Do the next step if work remains, or write your concise final answer now.',
+  'repeated-thinking': 'Your reasoning repeated itself, so I stopped that attempt. Do not repeat earlier thoughts — take the next concrete action or write your final answer concisely.',
+  'job-settled': 'The background command has finished. Review its output and continue or write your final answer.',
+});
+
+/** True when the last assistant text ends on an announcement with a trailing colon (e.g. "Fixing both:") and no tool call (#10356). */
+export function endsWithAnnouncementColon(text) {
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed || !/[\p{L}\p{N}]/u.test(trimmed)) return false;
+  if (!/(?::|：)$/.test(trimmed)) return false;
+  if (/(?:^|[\s(<"'])(?:https?|mailto|ftp):$/i.test(trimmed)) return false;
+  // Ignore colons inside an unclosed fenced code block (odd count of ``` markers).
+  const fences = trimmed.match(/^```/gm);
+  if (fences && fences.length % 2 === 1) return false;
+  const lastLine = trimmed.split(/\r?\n/).pop()?.trim() ?? '';
+  if (!lastLine || /^```/.test(lastLine)) return false;
+  return true;
+}
+
+/** Tracks open background commands per chat from Harness `job/registered` and `job/settled` session events (#10992). */
+export class BackgroundJobTracker {
+  constructor() {
+    this.open = new Map();
+  }
+
+  observe(event) {
+    if (!event || typeof event !== 'object') return false;
+    const d = event.data ?? {};
+    const rawId = d.jobId ?? d.id ?? d.job?.id ?? null;
+    const id = rawId != null && String(rawId).trim() ? String(rawId).trim() : null;
+    if (event.type === 'job/registered') {
+      const key = id ?? `seq:${event.seq ?? this.open.size + 1}`;
+      this.open.set(key, {
+        id: key,
+        label: String(d.label ?? d.command ?? '').slice(0, 120),
+        startedAt: event.time ?? Date.now(),
+      });
+      return true;
+    }
+    if (event.type === 'job/settled') {
+      if (id && this.open.has(id)) {
+        this.open.delete(id);
+        return true;
+      }
+      if (!id && this.open.size === 1) {
+        this.open.clear();
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  reconcileFromRecords(records) {
+    this.open.clear();
+    if (!Array.isArray(records)) return;
+    for (const r of records) {
+      if (r?.type === 'event' && (r.event?.type === 'job/registered' || r.event?.type === 'job/settled')) {
+        this.observe(r.event);
+      }
+    }
+  }
+
+  get count() { return this.open.size; }
+  get hasOpen() { return this.open.size > 0; }
+  ids() { return [...this.open.keys()]; }
+  clear() { this.open.clear(); }
+}
+
+/** Structured diagnostic line for turn-guard stops, recoveries, and closing notes (#10356, #10992, #7979, #9225). */
+export function formatTurnGuardLog({ reason, model = 'unknown', drafter = 'unknown', lastBlocks = [], openCommands = 0, extra = '' } = {}) {
+  const blocks = Array.isArray(lastBlocks) && lastBlocks.length ? lastBlocks.join(',') : 'none';
+  const parts = [
+    `model=${String(model || 'unknown')}`,
+    `drafter=${String(drafter || 'unknown')}`,
+    `lastBlocks=${blocks}`,
+    `openCommands=${Number.isFinite(openCommands) ? openCommands : 0}`,
+  ];
+  if (extra) parts.push(extra);
+  return `agent · turn guard: ${reason} (${parts.join(', ')})`;
+}
+
 export class TurnGuard {
   /**
    * @param {{plan?: boolean, limits?: Partial<typeof GUARD_LIMITS>}} [options]
