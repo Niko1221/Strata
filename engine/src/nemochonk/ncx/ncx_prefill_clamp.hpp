@@ -8,6 +8,9 @@
 
 namespace ncx {
 
+// Batch reads can borrow a larger workspace for one window, then give it back before decode.
+constexpr int BATCH_PREFILL_ROWS = 512;
+
 inline int clamp_prefill_tmax(int requested_tmax, int engine_tmax) {
     const int cap = std::max(1, engine_tmax);
     if (requested_tmax <= 0) return cap;

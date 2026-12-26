@@ -140,7 +140,7 @@ int main() {
     assert(!b.slots[3].active && b.slots[3].emitted == 2 && b.slots[3].last == 62);
     e.unavailable = 0;
     b.step();
-    assert(b.running == 0);
+    assert(b.running == 0 && !e.mapped[0] && b.slots[0].prefix.empty());
     start(0, {90}, 3);
     assert(!b.slots[0].active && b.running == 0);
     e.unavailable = -1;

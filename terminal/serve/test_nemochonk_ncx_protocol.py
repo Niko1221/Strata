@@ -83,6 +83,47 @@ class Requests(FakeEngineCase):
         rows = self.log.read_text().splitlines()
         self.assertEqual([r.split()[1] for r in rows if r.startswith("BGEN")], ["0", "1", "0"])
 
+    def _admit_during_read(self, at, waiting):
+        e = self.engine
+        e.nemochonk_engine = True
+        e.info["byield"] = "1"
+        reached = threading.Event()
+
+        def long_read():
+            for token in e.generate([70] * 2048, 1, {}, threading.Event()):
+                if token is None and e.progress and e.progress[0] >= at:
+                    reached.set()
+
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(long_read)
+            self.assertTrue(reached.wait(5))
+            list(e.generate(waiting, 1, {}, threading.Event()))
+            first.result(timeout=5)
+        return [r.split()[1] for r in self.log.read_text().splitlines() if r.startswith("BGEN")]
+
+    def test_yield_counts_only_the_new_turn_on_a_free_slot(self):
+        self.start(2)
+        history = [73] * 1500
+        self.engine.slot_held[1] = history + [34, 35]
+        self.engine.slot_turn[1] = len(history)
+        self.assertEqual(self._admit_during_read(256, history + [81] * 26), ["0", "1", "0"])
+
+    def test_no_yield_for_a_cold_prompt_larger_than_the_unread_tail(self):
+        self.start(2)
+        self.assertEqual(self._admit_during_read(1536, [76] * 768), ["0", "1"])
+
+    def test_decode_context_exhaustion_reports_failure_and_releases_the_slot(self):
+        fake = test_parallel.FAKE_BATCH.replace("nonfinite{BDONE_MS}", "context_memory{BDONE_MS}")
+        with mock.patch.object(test_parallel, "FAKE_BATCH", fake):
+            self.start(2)
+        e = self.engine
+        e.nemochonk_engine = True
+        with self.assertRaisesRegex(ValueError, "not enough GPU/system memory"):
+            list(e.generate(list(b"NFSLOT"), 12, {}, threading.Event()))
+        self.assertEqual(e.last["finish"], "context_memory")
+        self.assertFalse(any(e.slot_busy) or any(e.slot_held))
+        self.assertEqual([t for t in e.generate([83], 1, {}, threading.Event()) if t is not None], [ord("o")])
+
     def test_cancel_when_the_long_read_yields_releases_its_slot(self):
         self.start(2)
         engine = self.engine

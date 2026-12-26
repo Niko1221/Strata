@@ -7380,6 +7380,10 @@ int main(int argc, char** argv) {
         tmax = 512;
         if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_vram_rules(ac0, ai0, vram_cap); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; const double eff_v = vram_cap > 0 ? std::min((double)ai0.vram_bytes / 1073741824.0, vram_cap) : (double)ai0.vram_bytes / 1073741824.0; if (!std::getenv("NCX_TMAX") && eff_v < 10.0) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
     }
+    // Size permanent row buffers for ordinary batch reads, in both plan and serve.
+    // Explicit scratch settings still apply to exclusive GEN (including images).
+    if (slots > 1 && !tmax_arg_set && !std::getenv("NCX_TMAX"))
+        tmax = std::min(tmax, ncx::BATCH_PREFILL_ROWS);
     if (slots > 1) {
 #if defined(STRATA_USE_HIP)
         std::fprintf(stderr, "ncx: parallel requests require the CUDA engine\n");

@@ -2620,7 +2620,8 @@ class StrataEngine:
                 if line.startswith("BDONE "):
                     confirmed = True
                     reason = line.split()[3:4]
-                    if reason == ["nonfinite"] or (getattr(self, "nemochonk_engine", False) and reason == ["cancel"]):
+                    if reason == ["nonfinite"] or (getattr(self, "nemochonk_engine", False)
+                                                   and reason in (["cancel"], ["context_memory"])):
                         tail = []
                     break
             if not confirmed:
@@ -2883,8 +2884,13 @@ class StrataEngine:
             return None
         if ADMIT_SHORT_FIRST <= 0:
             return min(ordered, key=lambda e: e[1])
-        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
-                                           e[1]))
+        def priority(entry):
+            length, arrival = entry[:2]
+            short = length <= ADMIT_SHORT_FIRST or now - arrival >= ADMIT_MAX_WAIT_S
+            if not short and getattr(self, "nemochonk_engine", False) and len(entry) > 3:
+                short = self._waiting_work(length, entry[3]) <= ADMIT_SHORT_FIRST
+            return (not short, arrival)
+        return min(ordered, key=priority)
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -2994,13 +3000,27 @@ class StrataEngine:
                                                     self.slot_used[b]))
             return 0
 
+    def _waiting_work(self, length: int, prompt) -> int:
+        """Estimated ncx prefill under slot_cv. Never reserve a slot here. pick_slot checks again at admission."""
+        if prompt is None:
+            return length
+        agreed = {}
+        reused = max((self._slot_prefix(b, prompt, agreed) for b in range(self.batch)
+                      if not self.slot_busy[b]), default=0)
+        return length - reused
+
     def _shorter_waiting(self, plen: int) -> bool:
-        """Give way to a prompt at most half as long that can use a slot (#656, #9741)."""
+        """Give way when a waiting request can use a slot and has at most half the work (#656, #9741)."""
         with self.slot_cv:
             if getattr(self, "_image_draining", 0):
                 return False
             # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
             free = not all(self.slot_busy)
+            if getattr(self, "nemochonk_engine", False):
+                return free and any(
+                    not parked and not request.is_set() and not getattr(request, "_strata_exclusive_image", False)
+                    and (length * 2 <= plen or self._waiting_work(length, prompt) * 2 <= plen)
+                    for length, _, _, prompt, request, parked in self.wait_lens)
             return any(length * 2 <= plen and not getattr(request, "_strata_exclusive_image", False)
                        and (free or parked or getattr(request, "_strata_preslot", None) is not None)
                        for length, _, _, _, request, parked in self.wait_lens)
@@ -3057,8 +3077,10 @@ class StrataEngine:
         arrival = time.monotonic()
         if ncx and exclusive_images:
             cancel._strata_exclusive_image = True
+        # ncx can yield to an inexpensive next turn even when the rendered history is long.
+        waiting_prompt = prompt if ncx and not exclusive_images and not embeddings else None
         ok = yield from self._take_control(cancel, len(prompt), new=True, arrival=arrival,
-                                           prompt=prompt if (not embeddings and not getattr(self, "muse_engine", False)) else None)
+                                           prompt=waiting_prompt if ncx else prompt if (not embeddings and not getattr(self, "muse_engine", False)) else None)
         if not ok:
             self._release_preslot(cancel)
             return
@@ -3262,7 +3284,7 @@ class StrataEngine:
                                     self.admitting += 1
                                 if arrival is not None:
                                     # Keep first admissions in order while they give back the control lines.
-                                    self.__dict__.setdefault("_slot_waiters", {})[cancel] = [len(prompt), arrival, True, None, cancel, False]
+                                    self.__dict__.setdefault("_slot_waiters", {})[cancel] = [len(prompt), arrival, True, waiting_prompt, cancel, False]
                             if holding:
                                 self.progress, self.progress_ms = None, 0
                                 self.ctl.release()
@@ -3285,7 +3307,8 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None, arrival=arrival)
+                                ok = yield from self._take_control(cancel, len(prompt), new=arrival is not None,
+                                                                   arrival=arrival, prompt=waiting_prompt)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -3358,7 +3381,7 @@ class StrataEngine:
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
                         if (self._supports_byield() and not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._shorter_waiting(len(prompt) - live["prompt_read"] if ncx else len(prompt))):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
@@ -3469,9 +3492,11 @@ class StrataEngine:
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
-                        if ncx and f[3:4] == ["cancel"]:         # ncx discards the slot and its checkpoint
+                        if ncx and f[3:4] in (["cancel"], ["context_memory"]):
                             self.slot_held[slot] = []
                             self.slot_turn[slot] = 0
+                            if f[3] == "context_memory":
+                                raise ValueError(self._err_message(f[3]))
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
@@ -3596,7 +3621,8 @@ class StrataEngine:
                     held[slot] = list(prompt)
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    held[slot] = stream[:-1] if stream and not (ncx and bd.split()[3:4] == ["cancel"]) else []
+                    lost = ncx and bd.split()[3:4] in (["cancel"], ["context_memory"])
+                    held[slot] = stream[:-1] if stream and not lost else []
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)

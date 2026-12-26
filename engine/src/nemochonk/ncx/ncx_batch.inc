@@ -72,7 +72,8 @@ struct NcxBatch {
         Slot& s = slots[i];
         s.active = false;
         --running;
-        if (!s.cache || std::strcmp(reason, "cancel") == 0) discard(i);
+        if (!s.cache || std::strcmp(reason, "cancel") == 0 || std::strcmp(reason, "context_memory") == 0)
+            discard(i);
         std::printf("BDONE %d %d %s %.2f\n", i, s.emitted, reason, (now_s() - s.start) * 1000.);
     }
 
@@ -85,7 +86,7 @@ struct NcxBatch {
             if (!s.active) continue;
             if (cancelled[i].load() >= s.admission) { finish(i, "cancel"); continue; }
             const int pos = (int)s.prefix.size();
-            if (!e.ensure_kv_for(pos + 1, i)) { finish(i, "length"); continue; }
+            if (!e.ensure_kv_for(pos + 1, i)) { finish(i, "context_memory"); continue; }
             e.row_slot[n] = i;
             e.row_pos[n] = pos;
             ids[n++] = s.last;
@@ -145,7 +146,7 @@ struct NcxBatch {
         }
         s.parked = false;
         const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
-        const int quantum = std::min(512, e.Tmax);
+        const int quantum = std::min(ncx::BATCH_PREFILL_ROWS, e.Tmax);
         const int window_cap = std::max(quantum, borrow_limit);
         if (!reused && !stopped()) {
             s.prefix.clear();

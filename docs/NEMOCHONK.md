@@ -13,11 +13,14 @@ strata launch --family nemochonk --model Ultra --parallel 4
 
 Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
 While the engine reads a long prompt, active replies advance between chunks of up to 512 tokens.
-If a slot is free, a waiting prompt at most half as long can start at a chunk boundary.
+If a slot is free, a waiting prompt can start at a chunk boundary when it needs at most half
+as much reading as the current prompt has left. A cached conversation counts only its new tokens.
 The long prompt resumes where it stopped. It can give way twice before it finishes reading.
 Picture requests wait for all text slots to finish and run alone.
 
-For faster long reads, set `NCX_PP_CHUNK=4096` before starting the server. If the engine can borrow
+With multiple slots the engine normally reserves workspace for up to 512 rows. An explicit
+`--tmax` or `NCX_TMAX` still sets the workspace size, subject to memory limits.
+To try larger reads, set `NCX_PP_CHUNK=4096` before starting the server. If the engine can borrow
 memory from the expert cache, it reads up to 4,096 tokens at once. Other replies can pause longer,
 and a short request can miss its chance to start before a long read finishes. Changing the chunk
 size can change the generated text. To compare with a single request, use the same chunk setting
