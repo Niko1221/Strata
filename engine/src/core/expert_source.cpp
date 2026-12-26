@@ -6299,6 +6299,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r) {
             if (!d.remote[r]->begin(d.layers, x_f, ids, n_tok, k, kind, d.host_res, remote_error)) {
+                if (d.remote[r]->shm()) { d.remote[r]->drop_shm(remote_error); continue; }   // it claimed nothing: the rows stay the CPU's
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
@@ -6520,10 +6521,75 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
         else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
     }
+    const auto c3r = std::chrono::steady_clock::now();   // the pool's own work ends here: below, this thread waits for other cards
+    bool shm_helper = false;
+    for (int r = 0; r < d.remote_count; ++r) shm_helper = shm_helper || d.remote[r]->shm();
+    // the rows a lost helper process claimed in this layer, computed here from the experts in RAM (the jobs above have run)
+    auto compute_owned = [&](strata::core::RemoteExperts& helper) -> bool {
+        for (int64_t i = 0; i < n; ++i)
+            if (ids[i] >= 0 && ids[i] < d.n_expert) d.job_of[(size_t) ids[i]] = -1;
+        std::vector<int64_t> want_e;
+        for (int64_t i = 0; i < n; ++i)
+            if (helper.owns(i) && std::find(want_e.begin(), want_e.end(), (int64_t) ids[i]) == want_e.end()) want_e.push_back(ids[i]);
+        if (want_e.empty()) return true;
+        d.src->prefetch(d.layers, want_e.data(), (int64_t) want_e.size());
+        int nj = 0;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            bool quantized = false;
+            for (int64_t j = 0; j < k; ++j) {
+                const int64_t i = t * k + j, e = ids[i];
+                if (!helper.owns(i)) continue;
+                if (!quantized) {
+                    if (native && !strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))
+                        native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * kNativeActBytes);
+                    else if (native) act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                    else act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                    quantized = true;
+                }
+                int16_t& jo = d.job_of[(size_t) e];
+                if (jo < 0 || d.jobs_multi[(size_t) jo].nt == MAXT) {
+                    const uint8_t* b = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+                    const strata::core::Q4sBlobHeader* q4s_h = lay.sk ? d.src->q4s_header(d.layers, e) : nullptr;
+                    const uint8_t* q4s_b = q4s_h != nullptr ? d.src->q4s_body(d.layers, e) : nullptr;
+                    b = q4s_b != nullptr ? q4s_b : d.src->blob(d.layers, e);
+#else
+                    b = d.src->blob(d.layers, e);
+#endif
+                    if (b == nullptr) {
+                        d.failed = true; d.fail = "the expert source could not produce a blob"; d.fail_layer = d.layers; d.fail_expert = e;
+                        ++d.missing;
+                        return false;
+                    }
+                    jo = (int16_t) nj++;
+                    ExpertJobMulti& job = d.jobs_multi[(size_t) jo];
+                    job.blob = b;
+                    job.nt = 0;
+                    job.fmt = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+                    job.q4s = q4s_b != nullptr ? q4s_h : nullptr;
+#endif
+                }
+                ExpertJobMulti& job = d.jobs_multi[(size_t) jo];
+                job.act[job.nt] = &d.act_multi[(size_t) t];
+                job.nact[job.nt] = native ? d.nact_multi.data() + (size_t) t * kNativeActBytes : nullptr;
+                job.out[job.nt] = out + (size_t) i * H;
+                ++job.nt;
+            }
+        }
+        if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), nj, arithmetic);
+        else d.pool->run_split_multi(d.jobs_multi.data(), nj);
+        return true;
+    };
     if (d.remote_count > 0) {
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)
             if (!d.remote[r]->finish(out, remote_error)) {
+                if (d.remote[r]->shm()) {
+                    d.remote[r]->drop_shm(remote_error);
+                    if (!compute_owned(*d.remote[r])) return;
+                    continue;
+                }
                 d.failed = true; d.fail = remote_error.c_str(); d.fail_layer = d.layers; return;
             }
     }
@@ -6543,7 +6609,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_plan += ms(c0, c1);
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
-    d.ms_run += ms(c3, c4);
+    // With a helper process the pool's time is without the wait for it: the CPU / PCIe share is set from the time per missed expert, and
+    // most layers then have no CPU job at all, so the wait read as 1,300-2,700 us an expert against 58.  Without one: as before.
+    d.ms_run += ms(c3, shm_helper ? c3r : c4);
     for (int64_t i = 0; i < n_tok * k; ++i) {
         const int64_t e = ids[i];
         if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;

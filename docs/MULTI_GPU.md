@@ -212,6 +212,26 @@ for the next model, and explains a failed start on a card that is taken. Two mod
 Both loaded (33 s and 59 s with the files cached, 114 s the first time) and answered chats at about 60 tokens/s each. Unloading
 one left the other answering. The same app code drives NVIDIA cards, but two models on two NVIDIA cards were not run.
 
+## An expert helper on another vendor's card
+
+A layer split and the helper caches need cards of one make. For Flash-Next on Linux there is an opt-in third way: a second
+`strata` process on another card holds experts the main card has no room for and computes them. It may be another build, for
+example the AMD build beside an NVIDIA main card. The two processes share one block of RAM (`/dev/shm/NAME`), no driver.
+
+```sh
+# the helper first, with its own build, on its own card
+strata --remote-expert-serve qfn-helper --pack <pack folder> --native <model>-00001-of-00002.gguf
+# then the main engine, with its usual arguments and
+strata --serve ... --remote-expert-shm qfn-helper
+```
+
+- Both sides must load the same model. The main engine needs `--expert-profile`, its own expert cache and the expert pool.
+- `STRATA_RSHM_HOT=0.5` on the main engine gives the helper half of the most used experts and not only the rarely used rest.
+- Prompts are read by the main card alone, so only writing gets faster.
+- A helper that ends or stops answering (`STRATA_RSHM_TIMEOUT_MS`, 2 seconds) costs speed, not the answer: the main engine
+  computes those experts on the CPU, says `HELPER LOST` in its log, and starts without the helper until a new one runs.
+- Not together with `--layer-split`, `--peer-device`, `--remote-expert-opt` or `--expert-cache-device1..3`.
+
 ## Small cards: what a split gives up when it is short of memory
 
 Two 8 GB cards used to stop at the start ("expert cache: no room", "the GPU has too little free VRAM for the prompt path"): every card loads a copy of the

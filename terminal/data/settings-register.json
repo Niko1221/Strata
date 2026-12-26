@@ -88200,6 +88200,435 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_RSHM_BUFFERED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 1286,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e2d340cace",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "e2d340cace",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper: =1 reads the experts through the page cache instead of O_DIRECT.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_CPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 1345,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "12e1f8cfb9",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "12e1f8cfb9",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper: pins the helper serving thread to this CPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_DEVICE_HITS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 20021,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "fe5019f54f",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "fe5019f54f",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "program/generate",
+   "note": "Cross-process expert helper: =0 keeps the in-process helpers rule for planning VRAM hits on the host (unset: on-device planning when only shm helpers are attached).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_HOT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8420,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f32c6ee851",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "f32c6ee851",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "program/generate",
+   "note": "Cross-process expert helper (--remote-expert-shm): share 0..1 of every heat band of the expert profile placed on the helper first. Changes answers (other residency). Unset: 0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_LOAD_THREADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 987,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "12e1f8cfb9",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "12e1f8cfb9",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper: reader threads for the expert upload (default 16).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_LOAD_TIMEOUT_S",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 765,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "12e1f8cfb9",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "12e1f8cfb9",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper: how long the lead waits for the helper to load its experts, s (default 900).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_PIPE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 1117,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "f32c6ee851",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "f32c6ee851",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper: =0 turns off the in-kernel job handoff (wait-and-take kernel queued ahead); the host then launches each job.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_RESERVE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 1304,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "12e1f8cfb9",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "12e1f8cfb9",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper: VRAM the helper leaves free, MiB (default 512).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_SIGNAL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 951,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "fe5019f54f",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "fe5019f54f",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper (--remote-expert-serve): =0 copies the group table and queries the stream from the host instead of the mapped table and the in-stream done kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_SPIN_US",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 1355,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "12e1f8cfb9",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "12e1f8cfb9",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper: how long the helper host spins on the job line before it sleeps, us (default 20000).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_STAGE_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 986,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "12e1f8cfb9",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "12e1f8cfb9",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper: staging buffer for the expert upload, MiB (default 256).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_STRICT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 13906,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "12e1f8cfb9",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "12e1f8cfb9",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "program/generate",
+   "note": "Cross-process expert helper: =1 exits when the helper named by --remote-expert-shm cannot be reached (unset: runs alone).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RSHM_TIMEOUT_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/remote_experts.cpp",
+     "line": 754,
+     "backend": "cuda-hip",
+     "fn": "env_u32"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "12e1f8cfb9",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "12e1f8cfb9",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Cross-process expert helper (--remote-expert-shm): how long either side waits on the shared block before it gives up, ms (default 2000). Unset: 2000.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RSS_TRACE",
    "backends": [
     "cuda-hip",

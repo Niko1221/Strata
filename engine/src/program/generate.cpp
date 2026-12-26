@@ -1210,6 +1210,7 @@ struct Options {
     std::array<bool, 3> expert_cache_remote_auto{};
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
     std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3
+    std::string remote_expert_shm; ///< --remote-expert-shm NAME: an expert helper process (strata --remote-expert-serve NAME)
     bool expert_cache_cpu_order = false;
     /// **R4.2g.  ROUND 328 MEASURED THAT THE GLOBAL ADMISSION POLICY CANNOT WORK, AND THIS IS THE FIX.**
     /// The default policy hands out slots in arrival order from one counter shared by all 48 layers, so the
@@ -1799,6 +1800,9 @@ void usage() {
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
                  "  --remote-expert-opt   enable remote-expert decode optimizations (serve mode)\n"
+                 "  --remote-expert-shm NAME  use the expert helper process NAME on this PC: it may be another vendor's build on\n"
+                 "                       another card (docs/MULTI_GPU.md; Linux, opt-in)\n"
+                 "  --remote-expert-serve NAME --pack DIR --native GGUF [--device N]  be that helper: hold and compute experts only\n"
                  "  --expert-cache-remote-placement stripe|layer  distribute expert ranks or whole\n"
                  "                       layers across CUDA1..3 (default: stripe)\n"
                  "  --peer-device N      a second GPU as an adaptive expert-cache tier (rows over P2P; it also\n"
@@ -4201,6 +4205,9 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // the cross-process expert helper (remote_shm.hpp): a mode of its own, no model trunk, only the experts the lead hands it
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--remote-expert-serve") == 0) return strata::core::RemoteExperts::serve_shm_main(argc, argv);
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
@@ -4630,6 +4637,7 @@ int main(int argc, char** argv) {
             o.expert_cache_remote[r] = v == "auto" ? std::numeric_limits<int>::max() : std::atoi(v.c_str());
         }
         else if (a == "--remote-expert-opt") o.remote_expert_opt = true;
+        else if (a == "--remote-expert-shm") o.remote_expert_shm = next("--remote-expert-shm");
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
@@ -6362,6 +6370,12 @@ int main(int argc, char** argv) {
     }
     if (o.remote_expert_opt && !o.serve) {
         std::fprintf(stderr, "strata generate: --remote-expert-opt requires --serve\n");
+        return 2;
+    }
+    if (!o.remote_expert_shm.empty() && (o.remote_expert_opt || o.peer_device >= 1 || !o.layer_split.empty() ||
+                                         o.expert_cache_remote[0] > 0)) {
+        std::fprintf(stderr, "strata generate: --remote-expert-shm cannot be combined with --remote-expert-opt, --peer-device, "
+                             "--layer-split or --expert-cache-device1..3\n");
         return 2;
     }
     // the peer tier is the second card's only user: a layer split or a remote expert cache would put a second engine
@@ -8415,6 +8429,38 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
+    }
+    // A helper lost under a running engine (it died or stopped answering) must not keep a restarted one down, STRATA_RSHM_STRICT=1 or
+    // not: this start then runs, and places its experts, as one without --remote-expert-shm.  STRICT still refuses a helper never seen.
+    if (std::string why; !o.remote_expert_shm.empty() && strata::core::RemoteExperts::shm_lost(o.remote_expert_shm, why)) {
+        std::fprintf(stderr, "strata generate: HELPER LOST: %s (%s): this engine runs without it, on its own card and the CPU\n",
+                     o.remote_expert_shm.c_str(), why.c_str());
+        o.remote_expert_shm.clear();
+    }
+    // --remote-expert-shm placement, STRATA_RSHM_HOT=f (0 < f < 1; unset or 0: the helper takes what the primary does not hold,
+    // the colder ranks): a share f of every heat band of the profile goes to the helper first and the primary fills from the
+    // rest, so the second card computes hot experts beside the primary instead of only the cold tail.  The adaptive tier then
+    // keeps the two caches disjoint (STRATA_DISJOINT_ADAPT on unless set), or it would promote the hot experts back.
+    std::vector<std::pair<int32_t, int32_t>> shm_hot_first;
+    if (!o.remote_expert_shm.empty() && !profile.empty()) {
+        const char* hv = std::getenv("STRATA_RSHM_HOT");
+        const double f = hv != nullptr ? std::atof(hv) : 0.0;
+        if (f > 0.0 && f < 1.0) {
+            std::vector<std::pair<int32_t, int32_t>> keep;
+            double acc = 0.0;
+            for (const auto& pr : profile) {
+                acc += f;
+                if (acc >= 1.0) { acc -= 1.0; shm_hot_first.push_back(pr); }
+                else keep.push_back(pr);
+            }
+            profile = keep;
+            profile.insert(profile.end(), shm_hot_first.begin(), shm_hot_first.end());   // the primary may still reach them last
+            // the switches are read from the start-up snapshot (RuntimeConfig), which a setenv here no longer reaches
+            if (::strata::program::RuntimeConfig::value("STRATA_DISJOINT_ADAPT") == nullptr)
+                ::strata::program::RuntimeConfig::set_default("STRATA_DISJOINT_ADAPT", "1");
+            std::fprintf(stderr, "strata generate: helper placement STRATA_RSHM_HOT=%.2f: %zu of the profile's pairs (that share of every "
+                                 "heat band) go to the helper first; the adaptive tier keeps the caches disjoint\n", f, shm_hot_first.size());
+        }
     }
     // #477: the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
@@ -13912,6 +13958,43 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --remote-expert-shm NAME: the helper process's tier (remote_shm.hpp), filled like an auto-sized CUDA1 tier: the profile's
+    // ranked pairs the primary does not hold, then the unranked ones spread over the layers, as many as the helper offers VRAM for.
+    // A helper that cannot be reached leaves the engine as it would run without the option (STRATA_RSHM_STRICT=1: exit).
+    strata::core::RemoteExperts shm_experts;
+    if (!o.remote_expert_shm.empty()) {
+        const bool strict = [] { const char* v = std::getenv("STRATA_RSHM_STRICT"); return v != nullptr && std::atoi(v) != 0; }();
+        if (o.expert_cache <= 0 || profile.empty() || o.no_pool || srcp == nullptr) {
+            std::fprintf(stderr, "strata generate: --remote-expert-shm needs --expert-profile, a CUDA0 expert cache and the expert pool\n");
+            return 2;
+        }
+        std::vector<std::pair<int32_t, int32_t>> ranked = shm_hot_first;   // STRATA_RSHM_HOT: the helper's hot share first
+        ranked.insert(ranked.end(), profile.begin(), profile.end());
+        {
+            std::vector<uint8_t> seen((size_t) g.n_layers * (size_t) g.n_expert, 0);
+            for (const auto& pair : ranked)
+                if (pair.first >= 0 && pair.first < g.n_layers && pair.second >= 0 && pair.second < g.n_expert)
+                    seen[(size_t) pair.first * (size_t) g.n_expert + (size_t) pair.second] = 1;
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    if (!seen[(size_t) l * (size_t) g.n_expert + (size_t) e]) ranked.emplace_back((int32_t) l, (int32_t) e);
+        }
+        std::vector<uint8_t> claimed((size_t) g.n_layers * (size_t) g.n_expert, 0);
+        const auto th0 = Clock::now();
+        if (!shm_experts.open_shm(o.remote_expert_shm, std::numeric_limits<int>::max(), g.n_layers, g.n_expert, ranked, xcache,
+                                  claimed, err)) {
+            std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), strict ? "" : "; running without the helper");
+            if (strict) return 1;
+        } else {
+            std::fprintf(stderr, "strata generate: helper %s (%s): %lld experts, %.2f GiB (its upload %.1f s, %.1f s here); with the "
+                                 "primary's %lld that is %lld of %lld on the GPUs; results return through /dev/shm\n",
+                         o.remote_expert_shm.c_str(), shm_experts.shm_device(), (long long) shm_experts.resident(), shm_experts.gib(),
+                         shm_experts.shm_load_s(), std::chrono::duration<double>(Clock::now() - th0).count(),
+                         (long long) xcache.slots(), (long long) (shm_experts.resident() + xcache.slots()),
+                         (long long) (g.n_layers * g.n_expert));
+        }
+    }
+
     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
     strata::core::PeerExperts peer;
     if (peer_on(o)) {
@@ -13945,6 +14028,7 @@ int main(int argc, char** argv) {
     };
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
+    if (shm_experts.shm()) drive.d.remote[drive.d.remote_count++] = &shm_experts;
     drive.d.peer = peer.valid() ? &peer : nullptr;
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;
@@ -16622,7 +16706,8 @@ int main(int argc, char** argv) {
         // Everything else - the fallback's batched unbuffered reads, its pinned RAM copy, the prompt path's own
         // decisions - is forwarded unchanged.  Default off: the prompt path's source is srcp, exactly as before.
         std::vector<strata::core::RemoteExperts*> prefill_helpers;
-        for (int r = 0; r < drive.d.remote_count; ++r) prefill_helpers.push_back(drive.d.remote[r]);
+        for (int r = 0; r < drive.d.remote_count; ++r)
+            if (!drive.d.remote[r]->shm()) prefill_helpers.push_back(drive.d.remote[r]);   // no cache to read in this process
         std::unique_ptr<strata::core::RemotePrefillSource> prefill_helper_src;
         strata::core::ExpertSource* prefill_src = srcp;
         uint64_t helper_blobs_before = 0, helper_bytes_before = 0;
@@ -20158,8 +20243,14 @@ int main(int argc, char** argv) {
 #else
         constexpr bool rdna23_no_pcie = false;
 #endif
+        // --remote-expert-shm alone: the helper's rows land in the same host rows as the CPU pool's, so the VRAM hits may be planned
+        // on-device as without a helper (the PCIe admission stays off).  STRATA_RSHM_DEVICE_HITS=0 keeps the in-process helpers' rule.
+        const bool shm_helpers_only = fetch_off != nullptr && std::strcmp(fetch_off, "helper GPUs") == 0 && !remote_opt &&
+            drive.d.remote_count > 0 &&
+            std::all_of(drive.d.remote, drive.d.remote + drive.d.remote_count, [](const strata::core::RemoteExperts* r) { return r->shm(); }) &&
+            [] { const char* v = std::getenv("STRATA_RSHM_DEVICE_HITS"); return v == nullptr || std::atoi(v) != 0; }();
         const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
-                                               : (fetch_off == nullptr);
+                                               : (fetch_off == nullptr || shm_helpers_only);
         if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
@@ -27652,6 +27743,8 @@ int main(int argc, char** argv) {
                 begin_before[(size_t) r] = remote_experts[(size_t) r].ms_begin();
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
+            const int64_t shm_computed0 = shm_experts.computed(), shm_launched0 = shm_experts.launched_layers();
+            const double shm_begin0 = shm_experts.ms_begin(), shm_wait0 = shm_experts.ms_wait();
             cur = ids;
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
@@ -36479,6 +36572,12 @@ int main(int argc, char** argv) {
                              (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
                              remote_experts[(size_t) r].ms_begin() - begin_before[(size_t) r],
                              remote_experts[(size_t) r].ms_wait() - wait_before[(size_t) r]);
+            if (shm_experts.shm())
+                std::fprintf(stderr, "strata serve: helper %s: %lld expert entries, %lld layer-windows in this request; host %.0f ms "
+                                     "handing over, %.0f ms waiting for it (longest wait so far %.1f ms)%s\n", o.remote_expert_shm.c_str(),
+                             (long long) (shm_experts.computed() - shm_computed0), (long long) (shm_experts.launched_layers() - shm_launched0),
+                             shm_experts.ms_begin() - shm_begin0, shm_experts.ms_wait() - shm_wait0, shm_experts.shm_wait_max_ms(),
+                             shm_experts.shm_dropped() ? "; the helper is LOST" : "");
             if (prefill_helper_src) {
                 const uint64_t blobs = prefill_helper_src->helper_blobs(), bytes = prefill_helper_src->helper_bytes();
                 std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "

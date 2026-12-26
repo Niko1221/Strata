@@ -201,3 +201,129 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     return true;
 }
 } // namespace strata::core
+
+// --remote-expert-shm (remote_shm.hpp): the helper's last step of a job, in its stream: publish `v` on a line of the shared block
+// (mapped host memory) once the kernels before it are done, so neither process waits on a stream query
+namespace strata::core::rshm {
+namespace {
+__global__ void k_rshm_signal(uint32_t* flag, uint32_t v) {
+    __threadfence_system();
+#if defined(STRATA_USE_HIP)
+    __hip_atomic_store(flag, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(flag), "r"(v) : "memory");
+#endif
+}
+}  // namespace
+__device__ __forceinline__ uint32_t sys_load(const uint32_t* p) {
+#if defined(STRATA_USE_HIP)
+    return __hip_atomic_load(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#endif
+}
+// a plain read of mapped host memory inside a kernel that is already running can be served from a stale cache line (the job
+// block is rewritten at the same addresses every layer): every read of the block bypasses the caches at system scope
+__device__ __forceinline__ int32_t sys_read(const int32_t* p) {
+#if defined(STRATA_USE_HIP)
+    return __hip_atomic_load(const_cast<int32_t*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    int32_t v;
+    asm volatile("ld.relaxed.sys.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+#endif
+}
+__device__ __forceinline__ void sys_store(uint32_t* p, uint32_t v) {
+#if defined(STRATA_USE_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ void pipe_pause() {
+#if defined(STRATA_USE_HIP)
+    __builtin_amdgcn_s_sleep(1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(64);
+#endif
+}
+// skip values: 0 compute + done, 1 redo on the host, 2 cancelled (nothing published but passed)
+__global__ void __launch_bounds__(256) k_rshm_take(PipeView v, uint32_t n, int32_t want_class, int32_t cap_groups,
+                                                   const unsigned long long* __restrict__ slot_ptr, const int32_t* __restrict__ class_of,
+                                                   int32_t n_expert, PipeMeta meta, uint32_t* skip) {
+    __shared__ int st, layer, groups, rows;
+    if (threadIdx.x == 0) {
+        st = 0;
+        for (;;) {
+            if ((int32_t) (sys_load(v.job_seq) - n) >= 0) break;
+            if (sys_load(v.cancel) != 0) { st = 2; break; }
+            pipe_pause();
+        }
+        __threadfence_system();
+        if (st == 0) {
+            const int32_t r = sys_read(v.ring + (n & kRingMask));
+            if (r < 0) { st = 3; layer = -r - 1; groups = rows = 0; }
+            else {
+                layer = r; groups = sys_read(&v.job->groups); rows = sys_read(&v.job->rows);
+                const int32_t jl = sys_read(&v.job->layer);
+                if (jl != r) st = 1 | (1 << 8);
+                else if (want_class >= 0 && class_of[r] != want_class) st = 1 | (2 << 8);
+                else if (groups < 1 || groups > cap_groups) st = 1 | (3 << 8);
+                else if (rows < groups || rows > (int) v.cap) st = 1 | (4 << 8);
+            }
+        }
+    }
+    __syncthreads();
+    if (st == 0) {
+        const int32_t* ge = v.groups;
+        const int32_t* gs = v.groups + v.cap;
+        const int32_t* gd = v.groups + 2 * v.cap + 1;
+        const int32_t* gt = v.groups + 3 * v.cap + 1;
+        __shared__ int bad;
+        if (threadIdx.x == 0) bad = 0;
+        __syncthreads();
+        for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+            const int32_t e = sys_read(ge + g);
+            const unsigned long long p = (e >= 0 && e < n_expert) ? slot_ptr[(size_t) layer * (size_t) n_expert + (size_t) e] : 0ull;
+            if (p == 0ull) bad = 1;
+            meta.ptr[g] = p;
+        }
+        for (int i = threadIdx.x; i <= groups; i += blockDim.x) meta.start[i] = sys_read(gs + i);
+        for (int i = threadIdx.x; i < rows; i += blockDim.x) { meta.dst[i] = sys_read(gd + i); meta.tok[i] = sys_read(gt + i); }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            if (bad) st = 1 | (5 << 8);
+            *meta.count = bad ? 0 : groups;
+        }
+    } else if (threadIdx.x == 0) {
+        *meta.count = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *skip = st == 3 ? 0u : (uint32_t) st;
+    }
+}
+__global__ void k_rshm_give(PipeView v, uint32_t n, const uint32_t* skip) {
+    __threadfence_system();
+    const uint32_t k = *skip & 0xffu;
+    if (k == 0) sys_store(v.done, n);
+    else if (k == 1) sys_store(v.redo, n);   // not in the take: a host that sees it waits for `passed`, so this kernel must be queued
+    sys_store(v.passed, n);
+}
+cudaError_t take_async(const PipeView& v, uint32_t n, int32_t want_class, int32_t cap_groups, const unsigned long long* slot_ptr,
+                       const int32_t* class_of, int32_t n_expert, PipeMeta meta, uint32_t* skip, cudaStream_t s) {
+    k_rshm_take<<<1, 256, 0, s>>>(v, n, want_class, cap_groups, slot_ptr, class_of, n_expert, meta, skip);
+    return cudaGetLastError();
+}
+cudaError_t give_async(const PipeView& v, uint32_t n, const uint32_t* skip, cudaStream_t s) {
+    k_rshm_give<<<1, 1, 0, s>>>(v, n, skip);
+    return cudaGetLastError();
+}
+cudaError_t signal_async(uint32_t* dev_flag, uint32_t v, cudaStream_t s) {
+    k_rshm_signal<<<1, 1, 0, s>>>(dev_flag, v);
+    return cudaGetLastError();
+}
+}  // namespace strata::core::rshm
+
