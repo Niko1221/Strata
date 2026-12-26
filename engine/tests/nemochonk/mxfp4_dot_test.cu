@@ -1,5 +1,6 @@
 // No pack needed. From the repository root:
 // nvcc -O3 -std=c++17 -arch=sm_121a -Iengine/include engine/tests/nemochonk/mxfp4_dot_test.cu -o mxfp4_dot_test
+// nvcc -O3 -std=c++17 -arch=sm_121 -Iengine/include engine/tests/nemochonk/mxfp4_dot_test.cu -o mxfp4_dot_generic_test
 #include "../../src/nemochonk/ncx/ncx_codec.cuh"
 #include <cstdio>
 
@@ -26,8 +27,9 @@ int main() {
     if (err == cudaSuccess) err = cudaMemset(device, 0, sizeof(int));
     if (err == cudaSuccess) {
         compare_dots<<<4096, 256>>>(device);
-        err = cudaMemcpy(&mismatches, device, sizeof(int), cudaMemcpyDeviceToHost);
+        err = cudaGetLastError();
     }
+    if (err == cudaSuccess) err = cudaMemcpy(&mismatches, device, sizeof(int), cudaMemcpyDeviceToHost);
     cudaFree(device);
     if (err != cudaSuccess) {
         std::fprintf(stderr, "%s\n", cudaGetErrorString(err));
