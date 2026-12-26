@@ -41,13 +41,14 @@ struct GdnArgs {
     const float* b; int b_tok, b_head, b_sub; float beta_scale;
     const float* z; int z_tok;         // gate, [Hv * Dv] per token.  Null: no gate
     bool gate_sigmoid = false;         // false: silu(z) (default); true: sigmoid(z) (Qwen4 GDN)
+    bool key_mod = false;              // false: kh = h / (Hv/Hk) (GQA); true: kh = h % Hk (Qwen4 GDN)
     const float* weight; int weight_head; float eps_norm;                // [Dv] of the output norm, weight_head floats from one head's to the next one's (0: one for all).  Null: 1
     float* out;                        // [M][Hv * Dv], the result as floats.  With quantized output: work space, needed as well
     uint8_t* act;                      // the result quantized, out3_bytes(..., Hv * Dv).  Used by the launches with quantized output
     uint8_t* state;                    // gdn_state_bytes(s), zeros at the start of a sequence
     uint8_t* work; size_t work_bytes;  // prefill only, aligned to 64 bytes.  gdn_work_bytes(s, M) or less: then the tokens go in several passes.  Its contents do not matter; all layers can share it
     int pos = 0, base = 0, act0 = 0; bool fold = false, commit = false;  // set by the launchers: tokens so far; tokens that are in S; place of the first token in act; write S back before, after the new tokens
-    int ratio = 0, per = 0, chunks = 0, local = 0; float r_ratio = 0, r_nh = 0, r_parts = 0, r_dv = 0, r_items = 0;                  // set by gdn_ready.  Divisions by numbers known only at run time are calls on Xe2, and calls cost registers
+    int ratio = 0, per = 0, chunks = 0, local = 0; float r_ratio = 0, r_hk = 0, r_nh = 0, r_parts = 0, r_dv = 0, r_items = 0;                  // set by gdn_ready.  Divisions by numbers known only at run time are calls on Xe2, and calls cost registers
 };
 /// where a sequence stands in one layer, kept by the engine.  Tokens base .. pos - 1 are not in S yet, only in the rings.  Rejected draft tokens: pos back to any value from base on
 struct GdnCursor { int pos = 0, base = 0; };
@@ -68,7 +69,7 @@ constexpr int gdn_prep_items(const GdnShape& s) { return s.Hk + s.Hv * s.Dv / 32
 /// fills in what the kernels would have to divide for.  local: blocks of 8 columns per work-group
 constexpr GdnArgs gdn_ready(GdnArgs a, int local = 0) {
     a.ratio = gdn_ratio(a.s); a.per = gdn_per_chunk(a.s); a.chunks = gdn_chunks(a.s, a.M); a.local = local;
-    a.r_ratio = 1.0f / (float) a.ratio; a.r_nh = 1.0f / (float) a.s.nh; a.r_parts = 1.0f / (float) (1 + a.s.nh); a.r_dv = 1.0f / (float) a.s.Dv; a.r_items = 1.0f / (float) gdn_prep_items(a.s); return a;
+    a.r_ratio = 1.0f / (float) a.ratio; a.r_hk = 1.0f / (float) a.s.Hk; a.r_nh = 1.0f / (float) a.s.nh; a.r_parts = 1.0f / (float) (1 + a.s.nh); a.r_dv = 1.0f / (float) a.s.Dv; a.r_items = 1.0f / (float) gdn_prep_items(a.s); return a;
 }
 constexpr size_t gdn_chunk_bytes(const GdnShape& s) { return (size_t) s.Hk * kGdnTile + (size_t) s.Hv * (kGdnTab + (size_t) s.Dv * 64); }              // operands of the keys, coefficients, v after the convolution
 constexpr size_t gdn_work_bytes(const GdnShape& s, int M) { return (size_t) gdn_chunks(s, M) * gdn_chunk_bytes(s); }
@@ -167,6 +168,7 @@ template <int N> XE2_FN es::simd<float, N> log2_of(es::simd<float, N> x) { retur
 #endif
 /// i / n for r = 1.0f / n.  Exact up to i = 4 million: (i + 0.5) / n is never closer than 0.5 / n to a whole number
 XE2_FN int part_of(int i, float r) { return (int) (((float) i + 0.5f) * r); }
+XE2_FN int gdn_kh(const GdnArgs& a, int h) { return a.key_mod ? (h - part_of(h, a.r_hk) * a.s.Hk) : part_of(h, a.r_ratio); }
 XE2_FN int log2_blocks(const GdnShape& s) { return s.Dv == 64 ? 3 : s.Dv == 128 ? 4 : 5; }
 constexpr float kLog2e = 1.44269504f;
 template <int N> XE2_FN es::simd<float, N> sigmoid_of(es::simd<float, N> x) { es::simd<float, N> e = cap_at<N>(es::simd<float, N>(x * -kLog2e), 126.0f); e = es::simd<float, N>(es::exp2(e)) + 1.0f; return es::inv(e); }
@@ -235,13 +237,13 @@ XE2_FN uint8_t* gdn_block(const GdnArgs& a, int h, int cb) { return a.state + gd
 XE2_FN uint8_t* gdn_key(const GdnArgs& a, int kh, int slot, int sub) { return a.state + gdn_keys_at(a.s) + (((size_t) kh * kGdnRing + slot) * a.s.nh + sub) * kGdnKey * 4; }
 /// fetches what gdn_replay reads: the pairs of the tokens base .. pos - 1.  The threads of a group share the keys
 template <Prefetch To> XE2_FN void gdn_fetch(const GdnArgs& a, int h, int cb) {
-    const int kh = part_of(h, a.r_ratio); const uint8_t* d0 = gdn_block(a, h, cb) + 4096;
+    const int kh = gdn_kh(a, h); const uint8_t* d0 = gdn_block(a, h, cb) + 4096;
     for (int t = a.base; t < a.pos; ++t) for (int i = 0; i < a.s.nh; i += 2) pf<To, 16>(d0 + (size_t) ((t & (kGdnRing - 1)) * a.s.nh + i) * 32);
     for (int i = cb & (a.local - 1); i < (a.pos - a.base) * a.s.nh * 2; i += a.local) { const int e = i >> 1, t = part_of(e, a.r_nh); pf<To, 64>(gdn_key(a, kh, (a.base + t) & (kGdnRing - 1), e - t * a.s.nh) + (i & 1) * 256); }
 }
 /// the tokens base .. pos - 1 once more
 XE2_FN void gdn_replay(const GdnArgs& a, int h, int cb, Cols& S) {
-    const int kh = part_of(h, a.r_ratio); const uint8_t *d0 = gdn_block(a, h, cb) + 4096, *al = a.state + gdn_alpha_at(a.s) + (size_t) h * kGdnRing * 4;
+    const int kh = gdn_kh(a, h); const uint8_t *d0 = gdn_block(a, h, cb) + 4096, *al = a.state + gdn_alpha_at(a.s) + (size_t) h * kGdnRing * 4;
     for (int t = a.base; t < a.pos; ++t) {
         const int slot = t & (kGdnRing - 1); const float alpha = ld_cached<float, 1>(al + slot * 4)[0];
         if (alpha != 1.0f) S = S * alpha;
@@ -346,7 +348,8 @@ template <int NH> XE2_FN void gdn_prep_keys(const GdnArgs& a, int c, int kh) {
     if (a.unit) { rk = es::simd<float, 16>(es::inv(es::simd<float, 16>(es::sqrt(es::simd<float, 16>(sk + a.eps_unit))))) * a.k_scale; rq = es::simd<float, 16>(es::inv(es::simd<float, 16>(es::sqrt(es::simd<float, 16>(sq + a.eps_unit))))) * a.q_scale; }
     urange<16>([&](auto j) XE2_LAMBDA { const float f = rk[j]; kk.template select<16, 1>(16 * j) = es::simd<float, 16>(kk.template select<16, 1>(16 * j)) * rk * f; qk.template select<16, 1>(16 * j) = es::simd<float, 16>(qk.template select<16, 1>(16 * j)) * rq * f; });
     es::simd<float, 16> first(0.0f); first.merge(l.live, l.sub < 1);     // alpha belongs to the first pair of a token
-    for (int h = kh * a.ratio; h < (kh + 1) * a.ratio; ++h) {
+    for (int r = 0; r < a.ratio; ++r) {
+        const int h = a.key_mod ? (kh + r * a.s.Hk) : (kh * a.ratio + r);
         const Addr tok = Addr(es::simd<uint32_t, 16>(l.tok * (a.b_tok * 4))) + Addr(es::simd<uint32_t, 16>(l.sub * (a.b_sub * 4)));
         const es::simd<float, 16> beta = sigmoid_of<16>(ld_lanes(tok + (uint64_t) reinterpret_cast<uintptr_t>(a.b + (size_t) h * a.b_head))) * a.beta_scale * l.live;
         es::simd<float, 16> lg(0.0f);                                    // log2 of the product of all decays up to and including this lane
@@ -405,7 +408,7 @@ template <int C> XE2_FN es::simd<float, 16 * C> gdn_ld_piece(const uint8_t* p) {
 template <int C> XE2_FN void gdn_scan_thread(const GdnArgs& a, int h, int cb, int part, int lid, int threads, const GdnSlm& slm) {
     using F = es::simd<float, 16 * C>; using H16 = es::simd<uint16_t, 16 * C>;
     constexpr int PIECE = 64 * C, Ahead = C == 8 ? 3 : 4;                // bytes of the state per 16 key dimensions; pairs of units in registers: the one in use and those on their way
-    const int chunks = a.chunks, kh = part_of(h, a.r_ratio), col = cb * kGdnCols + part * C; const uint32_t mine = (uint32_t) (lid * 8 * PIECE); uint8_t* block = gdn_block(a, h, cb) + part * PIECE;
+    const int chunks = a.chunks, kh = gdn_kh(a, h), col = cb * kGdnCols + part * C; const uint32_t mine = (uint32_t) (lid * 8 * PIECE); uint8_t* block = gdn_block(a, h, cb) + part * PIECE;
     { Cols S; gdn_fetch<Prefetch::L1>(a, h, cb); gdn_load(gdn_block(a, h, cb), S); gdn_replay(a, h, cb, S);
       urange<8>([&](auto p) XE2_LAMBDA { if constexpr (C == 8) gdn_st_slm<C>(slm, mine + PIECE * p, F(S.template select<16 * C, 1>(128 * p))); else { if (part) gdn_st_slm<C>(slm, mine + PIECE * p, F(S.template select<16 * C, 1>(128 * p + 64))); else gdn_st_slm<C>(slm, mine + PIECE * p, F(S.template select<16 * C, 1>(128 * p))); } }); }
     const uint8_t *tile = gdn_tile(a, 0, kh), *back = tile + 16384, *tab = gdn_table(a, 0, h), *val = gdn_values(a, 0, h) + col * 64; const uint64_t to = reinterpret_cast<uintptr_t>(a.out + h * a.s.Dv + col);
@@ -539,11 +542,11 @@ XE2_FN float gdn_length(const GdnArgs& a, const GdnSlm& slm, int part, int m, fl
     es::simd<float, 1> r((float) q[0] + (float) q[1] + ((float) q[2] + (float) q[3]) + a.eps_unit); r = es::inv(es::simd<float, 1>(es::sqrt(r))); return (float) r[0] * scale;
 }
 template <Act T, Out3 O, bool Quant> XE2_FN void gdn_step_thread(const GdnArgs& a, int grp, int lid, const GdnSlm& slm) {
-    const GdnShape& s = a.s; const int lb = log2_blocks(s), M = a.M, N = 1 + s.nh, D = s.Hv * s.Dv, id = grp * a.local + lid, h = id >> lb, cb = id & ((1 << lb) - 1), kh = part_of(h, a.r_ratio);
+    const GdnShape& s = a.s; const int lb = log2_blocks(s), M = a.M, N = 1 + s.nh, D = s.Hv * s.Dv, id = grp * a.local + lid, h = id >> lb, cb = id & ((1 << lb) - 1), kh = gdn_kh(a, h);
     const uint32_t val_at = (uint32_t) (N * M * (kGdnKey * 4 + 32)), num_at = val_at + (uint32_t) (a.local * M * s.nh * 32), flag_at = num_at + (uint32_t) (M * N * 16);
     uint8_t *block = gdn_block(a, h, cb), *d0 = block + 4096, *alphas = a.state + gdn_alpha_at(s) + (size_t) h * kGdnRing * 4;
     gdn_fetch<Prefetch::L2>(a, h, cb);                                   // into L1 later: the inputs would push it out again
-    const bool owner = (grp * a.local) == ((kh * a.ratio) << lb);
+    const bool owner = (grp * a.local) == ((a.key_mod ? kh : kh * a.ratio) << lb);
     Cols S;                                                              // on its way from memory while q, k and v are made: in registers for up to 4 tokens, otherwise the rows need these registers
     if (M > 4) { urange<16>([&](auto i) XE2_LAMBDA { pf<Prefetch::L2, 64>(block + 256 * i); }); gdn_step_inputs<16>(a, lid, h, cb, kh, owner, slm); gdn_load(block, S); }
     else { gdn_load(block, S); gdn_step_inputs<4>(a, lid, h, cb, kh, owner, slm); }

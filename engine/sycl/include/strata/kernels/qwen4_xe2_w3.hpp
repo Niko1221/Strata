@@ -83,6 +83,50 @@ bool qwen4_xe2_w3_try_rmsnorm_q8_1(float* x_inout, const float* add0, const floa
                                    void* stream) noexcept;
 
 /// Check whether Level-Zero recorded command-list replay (`xe2::Replay`) is usable on this queue.
+/// NOTE: Disabled on Windows WDDM (uses SYCL `command_graph` instead; raw L0 ImmediateAppendExp hangs WDDM).
 bool qwen4_xe2_w3_replay_supported(void* stream, bool may_change, std::string* why = nullptr) noexcept;
+
+// --- Wave-3 Gated DeltaNet (`xe2_gdn`) for Qwen4-35B-A3B (`Hk=16, Hv=32, Dv=128, gate_sigmoid=true, key_mod=true`) ---
+
+struct Qwen4W3GdnLayerDesc {
+    const float* conv_w = nullptr;   // device [C][4] taps
+    const float* ssm_a = nullptr;    // device [Hv] negative rate (-exp(A_log))
+    const float* dt_bias = nullptr;  // device [Hv]
+    const float* norm_w = nullptr;   // device [Dv]
+};
+
+/// Pre-allocate Wave-3 GDN decode state rings, transposed [4][C] taps, and positive gain = -ssm_a OUTSIDE graph capture.
+bool qwen4_xe2_w3_prewarm_gdn(int n_gdn_layers, int Hk, int Hv, int Dv, int max_t,
+                              const Qwen4W3GdnLayerDesc* layers, void* stream) noexcept;
+
+/// Ensure Wave-3 decode GDN state rings match Strata's flat `ss.gdn_state` (O(1) no-op when already synced).
+void qwen4_xe2_w3_gdn_ensure_synced(float* ss_gdn_state, int64_t gdn_ord0, uint64_t gdn_floats,
+                                    int64_t pos0, void* stream) noexcept;
+
+/// Advance the synced position tracker after a commit (or 1-token self-commit).
+void qwen4_xe2_w3_gdn_note_commit(int64_t new_pos) noexcept;
+
+/// Flush Wave-3 decode GDN state rings back to Strata's flat `ss.gdn_state` (before multi-turn prefill or snapshot).
+void qwen4_xe2_w3_gdn_flush_to_flat(float* ss_gdn_state, int64_t gdn_ord0, uint64_t gdn_floats,
+                                    void* stream) noexcept;
+
+/// Graph-capture-safe 1-launch fused Qwen4 GDN decode/verify (`raw a,b` + `xe2::gdn_step<Act::Q8_0>(Out3::Q8_1)`).
+/// Writes Q8_1 blocks directly into `xq_out` (and FP32 scratch into `y_scratch`).
+bool qwen4_xe2_w3_try_gdn_decode(int gdn_idx, int n_tok, int n_embd, int Hk, int Hv, int Dv,
+                                 const float* xm, const uint16_t* wa_bf16, const uint16_t* wb_bf16,
+                                 const float* qkv, const float* z, float eps, bool self_commit,
+                                 float* y_scratch, void* xq_out, void* stream) noexcept;
+
+/// Graph-capture-safe single-launch commit of `commit_dev[0]` accepted draft tokens across all Wave-3 GDN layers.
+bool qwen4_xe2_w3_gdn_commit_all(const int32_t* commit_dev, void* stream) noexcept;
+
+/// Compact-WY BF16-split XMX GDN prefill (`xe2::gdn_prefill`) operating directly on Strata's flat
+/// `state_flat` (`[128][Hv][128]`) + `conv_flat` (`[C][3]`) and writing `[T][ld_y]` FP16 into `y_h`.
+bool qwen4_xe2_w3_try_gdn_prefill(int gdn_idx, int Hk, int Hv, int Dv, int T,
+                                  float* state_flat, float* conv_flat,
+                                  const float* qkv, const float* ab, const float* z,
+                                  const float* conv_w, const float* dt_bias, const float* ssm_a,
+                                  const float* norm_w, uint16_t* y_h, int ld_y, float eps,
+                                  void* stream) noexcept;
 
 }  // namespace strata::kernels

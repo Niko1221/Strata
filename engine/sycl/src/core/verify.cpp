@@ -1393,6 +1393,24 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                                                       hits.h_res, hits.cache_base, hits.slot_off, hits.blob, cs_);
         }
     }
+    if (strata::kernels::qwen4_xe2_w3_gdn_enabled(cs_) && lb_ == 0 && le_ == g.n_layers && g.ssm_d_conv == 4) {
+        std::vector<strata::kernels::Qwen4W3GdnLayerDesc> gdn_descs;
+        bool gdn_ok = true;
+        for (int64_t l = lb_; l < le_ && gdn_ok; ++l) {
+            if (is_qsa_layer(g, l)) continue;
+            const LayerView lv(*wt_, l);
+            const WeightRef *wc = lv.get("ssm_conv1d.weight"), *wsa = lv.get("ssm_a"),
+                            *wdt = lv.get("ssm_dt.bias"), *wnm = lv.get("ssm_norm.weight");
+            if (!wc || !wsa || !wdt || !wnm) { gdn_ok = false; break; }
+            gdn_descs.push_back({(const float*) wc->data, (const float*) wsa->data,
+                                 (const float*) wdt->data, (const float*) wnm->data});
+        }
+        if (gdn_ok && !gdn_descs.empty()) {
+            strata::kernels::qwen4_xe2_w3_prewarm_gdn((int) gdn_descs.size(), (int) g.ssm_k_heads,
+                                                      (int) g.ssm_v_heads, (int) g.ssm_state_size,
+                                                      std::min(max_t, 16), gdn_descs.data(), cs_);
+        }
+    }
     if (strata::kernels::qwen4_xe2_w3_l0_replay_enabled(cs_)) {
         std::string w3_why;
         const bool ok_fixed = strata::kernels::qwen4_xe2_w3_replay_supported(cs_, false, &w3_why);
@@ -1768,6 +1786,24 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 else if (!paired && !paired_q8)
                     native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
+                bool z_computed = paired || paired_q5 || paired_q8;
+                bool w3_gdn_done = false;
+                if (!batch_rec_ && tb == 0 && !prof_on_ && qwen4_xe2_w3_gdn_enabled(cs)) {
+                    if (!z_computed) {
+                        if (prepared_q5)
+                            native_qwen4_gdn_q5_mmvq(wg->native_data, gdn_scratch, z_ + size_t(tb) * ZV, ZV, n, cs);
+                        else
+                            native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                        z_computed = true;
+                    }
+                    w3_gdn_done = qwen4_xe2_w3_try_gdn_decode(
+                        (int) (gi - ss.gdn_ord0), n, (int) N, (int) HK, (int) HV, (int) g.ssm_state_size,
+                        xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                        qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, EPS, self_commit,
+                        y_ + (size_t) tb * ZV, (void*) xq_, cs);
+                }
+                bool quantized_gdn_output = w3_gdn_done;
+                if (!w3_gdn_done) {
                 if (batch_rec_ && b70_indirect_batch_) {
                     const SyclBatchMeta meta{d_brow_, d_gslot_, d_gfirst_, d_gntok_, d_ngrp_};
                     const int64_t gdn_off = (gi - ss.gdn_ord0) * (int64_t) gdn_floats;
@@ -1796,7 +1832,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                              (int) HV, n, cs);
                 stamp(l, 4, grp);
-                if (!paired && !paired_q5 && !paired_q8) {
+                if (!z_computed) {
                     if (prepared_q5)
                         native_qwen4_gdn_q5_mmvq(wg->native_data, gdn_scratch, z_ + size_t(tb) * ZV, ZV, n, cs);
                     else
@@ -1804,7 +1840,6 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }
                 stamp(l, 5, grp);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                bool quantized_gdn_output = false;
                 static const bool gdn_groups_on = [] {   // STRATA_BATCH_GDN_GROUPS=1, all slots in one launch
                     const char* e = std::getenv("STRATA_BATCH_GDN_GROUPS");
                     return e != nullptr && std::atoi(e) != 0;
@@ -1854,6 +1889,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_,
                                             (int) HK, (int) HV, te, self_commit ? one_ : nullptr, cs, tb,
                                             g_qfuse() ? (void*) xq_ : nullptr);
+                }
                 }
                 stamp(l, 6, grp);
                 if (!quantized_gdn_output && !g_qfuse())
@@ -3192,7 +3228,9 @@ bool Verifier::record_commit(dpct::queue_ptr cs, std::string &err) {
             return value && value[0] == '1';
         }();
         bool gdn_batched = false;
-        if (batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
+        if (strata::kernels::qwen4_xe2_w3_gdn_commit_all(commit_, cs_)) {
+            gdn_batched = true;
+        } else if (batch_commit && !state_only && g.ssm_d_conv == 4 && qwen4_bmg::dense_gdn() &&
             qwen4_bmg::verify(cs_->get_device())) {
             int n_gdn = 0;
             for (int64_t l = lb_; l < le_ && ok; ++l) {
@@ -3428,6 +3466,11 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     refresh_ar();
+    if (strata::kernels::qwen4_xe2_w3_gdn_enabled(cs_) && ss.gdn_state != nullptr) {
+        const uint64_t gf = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+        strata::kernels::qwen4_xe2_w3_gdn_ensure_synced(ss.gdn_state, ss.gdn_ord0, gf, pos0, cs_);
+    }
     if (!capture(T, err) || !capture_commit(err)) return false;
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
@@ -4238,11 +4281,13 @@ bool Verifier::commit(int n_keep, std::string &err) try {
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     if (last_t_ == 1 && one_token_self_commit() && !self_commit_off_) {
         // a one-token window has advanced the state itself (record_window): no commit graph
+        strata::kernels::qwen4_xe2_w3_gdn_note_commit(last_pos0_ + n_keep);
     } else {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const dpct::err0 le = sycl_no_graph_on()
             ? (record_commit(cs_, err) ? 0 : 1)
             : DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*commit_exec_));
+        strata::kernels::qwen4_xe2_w3_gdn_note_commit(last_pos0_ + n_keep);
         /*
         DPCT1009: SYCL reports errors using exceptions and does not use error
         codes. Please replace the "get_error_string_dummy(...)" with a real

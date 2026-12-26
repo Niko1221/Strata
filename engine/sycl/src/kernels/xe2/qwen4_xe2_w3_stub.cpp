@@ -51,4 +51,15 @@ bool qwen4_xe2_w3_replay_supported(void*, bool, std::string* why) noexcept {
     return false;
 }
 
+bool qwen4_xe2_w3_prewarm_gdn(int, int, int, int, int, const Qwen4W3GdnLayerDesc*, void*) noexcept { return false; }
+void qwen4_xe2_w3_gdn_ensure_synced(float*, int64_t, uint64_t, int64_t, void*) noexcept {}
+void qwen4_xe2_w3_gdn_note_commit(int64_t) noexcept {}
+void qwen4_xe2_w3_gdn_flush_to_flat(float*, int64_t, uint64_t, void*) noexcept {}
+bool qwen4_xe2_w3_try_gdn_decode(int, int, int, int, int, int, const float*, const uint16_t*, const uint16_t*,
+                                 const float*, const float*, float, bool, float*, void*, void*) noexcept { return false; }
+bool qwen4_xe2_w3_gdn_commit_all(const int32_t*, void*) noexcept { return false; }
+bool qwen4_xe2_w3_try_gdn_prefill(int, int, int, int, int, float*, float*, const float*, const float*, const float*,
+                                  const float*, const float*, const float*, const float*, uint16_t*, int, float,
+                                  void*) noexcept { return false; }
+
 }  // namespace strata::kernels

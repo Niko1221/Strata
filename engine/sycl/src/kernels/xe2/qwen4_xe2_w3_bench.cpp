@@ -168,7 +168,7 @@ bool test_gdn_qwen4(sycl::queue& q) {
     g.q_scale = (float) (1.0 / std::sqrt(128.0)); g.k_scale = 1.0f;
     g.a = da; g.a_tok = s.Hv; g.a_head = 1; g.gain = dgain; g.bias = dbias;
     g.b = db; g.b_tok = s.Hv; g.b_head = 1; g.b_sub = 0; g.beta_scale = 1.0f;
-    g.z = dz; g.z_tok = D; g.gate_sigmoid = true;
+    g.z = dz; g.z_tok = D; g.gate_sigmoid = true; g.key_mod = true;
     g.weight = dweight; g.weight_head = 0; g.eps_norm = 1e-6f;
     g.out = dout; g.state = dstate; g.work = dwork; g.work_bytes = work_b;
 
@@ -513,12 +513,18 @@ bool test_iq_dpas(sycl::queue& q) {
 }
 
 bool test_replay_probe(sycl::queue& q) {
+#if defined(_WIN32)
+    (void) q;
+    std::printf("W3 L0 Replay probe: SKIPPED on Windows WDDM (uses SYCL command_graph; raw L0 ImmediateAppendExp hangs WDDM)\n");
+    return true;
+#else
     std::string why_fixed, why_mut;
     const bool ok = Replay::possible(q, false, &why_fixed);
     const bool ok_mut = Replay::possible(q, true, &why_mut);
     std::printf("W3 L0 Replay probe: fixed=%d (%s) | mutable=%d (%s)\n",
                 ok ? 1 : 0, why_fixed.c_str(), ok_mut ? 1 : 0, why_mut.c_str());
     return true;
+#endif
 }
 
 }  // namespace

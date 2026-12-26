@@ -18,6 +18,7 @@
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/core/gguf_expert_source.hpp"
 #include "../../../src/prefill/mmq_resident_sort.hpp"
@@ -4410,8 +4411,25 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pfh("ab", m.ab, T, 2 * HV * 4);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool mixer = false;
+                    if (m.co_segs.empty() && !pfh_on && m.y != m.qkv &&
+                        strata::kernels::qwen4_xe2_w3_gdn_enabled(m.cs)) {
+                        if (gdn_index == ss.gdn_ord0)
+                            strata::kernels::qwen4_xe2_w3_gdn_flush_to_flat(ss.gdn_state, ss.gdn_ord0, gdn_floats, m.cs);
+                        if (strata::kernels::qwen4_xe2_w3_try_gdn_prefill(
+                                (int) gdn_index, (int) g.ssm_k_heads, (int) HV, (int) g.ssm_state_size, (int) T,
+                                state, conv, m.qkv, m.ab, m.z, (const float*) wc->data, (const float*) wdt->data,
+                                (const float*) wsa->data, (const float*) wnm->data, m.y_h, (int) (ld_y ? ld_y : ZV),
+                                EPS, m.cs)) {
+                            static std::once_flag w3_gdn_pf_log;
+                            std::call_once(w3_gdn_pf_log, [] {
+                                std::fprintf(stderr, "strata prefill: Wave-3 Xe2 GDN compact-WY active\n");
+                            });
+                            pt.mark(kPfGdnRec, cs);
+                            mixer = true;
+                        }
+                    }
 #ifdef STRATA_HAS_QWEN4_GDN_C16
-                    if (m.co_segs.empty()) {
+                    if (!mixer && m.co_segs.empty()) {
                         static const bool c16_requested = [] {
                             const char* value = std::getenv("STRATA_SYCL_QWEN4_GDN_C16");
                             return !value || value[0] != '0';
