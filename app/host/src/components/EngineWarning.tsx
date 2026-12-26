@@ -4,6 +4,7 @@ import type { NativeState } from '../lib/native';
 
 const SHAPE_BY_FAMILY: Record<string, string> = {
   'inkling-2-mini': 'inkling2',
+  'neutrino-2': 'inkling2',
   'hy4-flash': 'hy4',
   'ling-3.2-air': 'ling32',
   'nemochonk': 'nemochonk',

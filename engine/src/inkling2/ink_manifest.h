@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ink_fv51_source.h"
 #include "ink_gguf_loader.h"
 #include "ink_json.h"
 #include "ink_safetensors_loader.h"
@@ -429,6 +430,7 @@ enum class ModelSourceKind : uint8_t {
     Strata      = 0,  // Flagship native .strata v1.1 (default recommended)
     Safetensors = 1,  // Official HF thinkingmachines/Inkling-2-Mini (+ mtp.safetensors)
     Gguf        = 2,  // Community / Unsloth .gguf (single or multi-shard + optional dspark)
+    Fv51        = 3,  // Fermion-packed FV51 (Neutrino-2) + local sidecars (experimental)
 };
 
 inline const char* source_kind_name(ModelSourceKind k) noexcept {
@@ -436,6 +438,7 @@ inline const char* source_kind_name(ModelSourceKind k) noexcept {
         case ModelSourceKind::Strata:      return "strata";
         case ModelSourceKind::Safetensors: return "safetensors";
         case ModelSourceKind::Gguf:        return "gguf";
+        case ModelSourceKind::Fv51:        return "fv51";
         default:                           return "unknown";
     }
 }
@@ -448,6 +451,7 @@ struct InkModelFile {
     strata::artifact::StrataFileReader rd;
     std::unique_ptr<SafetensorsAdapter> st_adapter;
     std::unique_ptr<GgufAdapter> gguf_adapter;
+    std::unique_ptr<Fv51Adapter> fv51_adapter;
     InkManifest m;
     // Direct lookup: dir_index_of[phys_layer * n_experts + expert_id] -> index in expert_directory()
     std::vector<int> dir_index_of;
@@ -459,9 +463,16 @@ struct InkModelFile {
         path = file_path;
         st_adapter.reset();
         gguf_adapter.reset();
+        fv51_adapter.reset();
         dir_index_of.clear();
         vram_load_order.clear();
 
+        if (Fv51Adapter::is_fv51_path(file_path)) {
+            kind = ModelSourceKind::Fv51;
+            fv51_adapter = std::make_unique<Fv51Adapter>();
+            return fv51_adapter->open_into<InkManifest, TInfo>(
+                file_path, m, dir_index_of, vram_load_order, err, keep_tokenizer, explicit_dspark);
+        }
         if (SafetensorsAdapter::is_safetensors_path(file_path)) {
             kind = ModelSourceKind::Safetensors;
             st_adapter = std::make_unique<SafetensorsAdapter>();
@@ -521,18 +532,21 @@ struct InkModelFile {
     const std::vector<strata::artifact::StrataExpertEntry>& expert_directory() const {
         if (kind == ModelSourceKind::Safetensors && st_adapter) return st_adapter->expert_dir;
         if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->expert_dir;
+        if (kind == ModelSourceKind::Fv51 && fv51_adapter) return fv51_adapter->expert_dir;
         return rd.expert_directory();
     }
 
     bool read_section1(std::vector<uint8_t>& out, std::string& err) const {
         if (kind == ModelSourceKind::Safetensors && st_adapter) return st_adapter->read_section1(out, err);
         if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->read_section1(out, err);
+        if (kind == ModelSourceKind::Fv51 && fv51_adapter) return fv51_adapter->read_section1(out, err);
         return rd.read_section(1, out, err);
     }
 
     bool read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const {
         if (kind == ModelSourceKind::Safetensors && st_adapter) return st_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);
         if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);
+        if (kind == ModelSourceKind::Fv51 && fv51_adapter) return fv51_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);
         return rd.read_expert_body(dir_index, out, err);
     }
 

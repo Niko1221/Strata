@@ -2,7 +2,7 @@
 # MIT License - Copyright (c) 2026 Strata contributors
 cmake_minimum_required(VERSION 3.24)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  project(strata_inkling VERSION 0.1.83 LANGUAGES C CXX)
+  project(strata_inkling VERSION 0.1.96 LANGUAGES C CXX)
   set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   set(CMAKE_CXX_EXTENSIONS OFF)
@@ -118,6 +118,10 @@ add_library(strata_inkling_core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512_gate.cpp
   ${_ink_engine_root}/src/platform/vram_guard.cpp
 )
+option(STRATA_INK_EXPERIMENTAL_FV51 "Build the FV51 (Neutrino-2) native source adapter; the path itself stays opt-in at run time (STRATA_INK_EXPERIMENTAL_FV51=1), the Inkling-2-Mini default is unchanged" ON)
+if(STRATA_INK_EXPERIMENTAL_FV51)
+  target_sources(strata_inkling_core PRIVATE ink_fv51_directory.cpp ink_fv51_host.cpp ink_fv51_source.cpp)
+endif()
 target_include_directories(strata_inkling_core PUBLIC
   ${_ink_engine_root}/include
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -180,6 +184,10 @@ add_executable(strata-inkling
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_main.cpp
 )
 target_link_libraries(strata-inkling PRIVATE strata_inkling_core)
+target_compile_definitions(strata-inkling PRIVATE INKLING_VERSION="${PROJECT_VERSION}")
+if(STRATA_INK_EXPERIMENTAL_FV51)
+  target_compile_definitions(strata-inkling PRIVATE STRATA_INK_EXPERIMENTAL_FV51=1)
+endif()
 if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-inkling)
 endif()

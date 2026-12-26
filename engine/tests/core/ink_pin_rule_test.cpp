@@ -35,6 +35,13 @@ int main() {
     CHECK(std::strstr(ink_pin_rule(true, 1 * GiB, 64 * GiB, "0").why, "off") != nullptr);
     CHECK(std::strstr(ink_pin_rule(true, 20 * GiB, 64 * GiB, nullptr).why, "16 GiB") != nullptr);
     CHECK(std::strstr(ink_pin_rule(true, 10 * GiB, 17 * GiB, nullptr).why, "35%") != nullptr || std::strstr(ink_pin_rule(true, 10 * GiB, 17 * GiB, nullptr).why, "8 GiB") != nullptr);
+    // STRATA_INK_PIN_FLOOR_GB: replaces the 8 GiB "leave available" floor for small-RAM machines; never lifts the cap
+    CHECK(ink_pin_rule(true, 8 * GiB, 10 * GiB, "16", "2").pin);                  // floor 2: 10 >= 8+2 (default floor 8 would refuse: 10 < 16)
+    CHECK(!ink_pin_rule(true, 8 * GiB, 10 * GiB, "16").pin);                      // default floor: 10 < 8+8
+    CHECK(ink_pin_rule(true, 8 * GiB, 8 * GiB, "16", "0").pin);                   // floor 0: pins at exactly the arena size
+    CHECK(ink_pin_rule(true, 14 * GiB, 20 * GiB, "16", "1").pin);                 // floor 1: 20 >= 14+1 (default floor: 20 < 14+8)
+    CHECK(!ink_pin_rule(true, 20 * GiB, 64 * GiB, nullptr, "4").pin);             // the floor never lifts the 16 GiB cap: 20 > min(16, 22.4)
+    CHECK(!ink_pin_rule(false, 30 * GiB, 64 * GiB, nullptr, "2").pin);            // Linux: the floor does not apply (30 > 45% of 64 = 28.8)
     // Linux keeps its rule: under 45% of the available RAM, no size cap, no floor
     CHECK(ink_pin_rule(false, 20 * GiB, 64 * GiB, nullptr).pin);                  // 31% of 64
     CHECK(ink_pin_rule(false, 28 * GiB, 64 * GiB, nullptr).pin);                  // 43.75%

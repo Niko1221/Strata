@@ -9,6 +9,7 @@
 // with these flags, so even the gate must not live here) said yes.
 #include "ink_host_avx512.h"
 
+#include <cmath>
 #include <cstring>
 
 #if defined(INK_BUILD_HOST_AVX512) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
@@ -200,11 +201,121 @@ float dot_sk_sub64(const uint8_t* pl, int fmt, int g, const int8_t* qs, float x_
     }
 }
 
+// ---- Whole-row S_K kernels (AVX-512). Same group order, same sk_term/add_nofuse float ops and integer-exact madd dots as
+// host_avx2 (ink_host_avx2.cpp) -> bit-identical results; one 64-lane unpack + one madd chain per group instead of two 32-lane ones. ----
+namespace {
+
+// Same closing arithmetic as host_avx2's sk_term: the activation scale times the integer sum fused with the offset term,
+// then the weight scales multiplied in (written out so every compiler does the same thing).
+inline float sk_term_512(float eff, float x_d, int32_t isum, float cst, float x_s) noexcept {
+    return eff * std::fma(x_d, (float)isum, -(cst * x_s));
+}
+// a + b with no fusing of an earlier multiply into the add: keeps the group-order accumulation bit-identical
+inline float add_nofuse_512(float a, float b) noexcept {
+    return _mm_cvtss_f32(_mm_add_ss(_mm_set_ss(a), _mm_set_ss(b)));
+}
+// f16 Dsc of one super block (identical to host_avx2's f16_scale)
+inline float f16_scale_512(const uint8_t* b) noexcept {
+    uint16_t h;
+    std::memcpy(&h, b, 2);
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+}
+// 4 sub-group codes of an S_K payload group + the half-range offset constant (same values as host_avx2's sk_unpack_group)
+inline __m512i sk_unpack_group_512(int fmt, const uint8_t* pl, int g, float& cst) noexcept {
+    switch (fmt) {
+    case kFmtS2_K:
+        cst = 1.5f;
+        return unpack_2bit_16(pl + g * 16);
+    case kFmtS3_K:
+        cst = 3.5f;
+        return _mm512_or_si512(unpack_2bit_16(pl + g * 16), flag_bytes_8(pl + 64 + g * 8, 4));
+    case kFmtS4_K:
+        cst = 7.5f;
+        return unpack_nibbles_32(pl + g * 32);
+    case kFmtS5_K:
+        cst = 15.5f;
+        return _mm512_or_si512(unpack_nibbles_32(pl + g * 32), flag_bytes_8(pl + 128 + g * 8, 16));
+    case kFmtS6_K: {
+        cst = 31.5f;
+        const __m512i hi = _mm512_slli_epi32(unpack_2bit_16(pl + 128 + g * 16), 4);
+        return _mm512_or_si512(unpack_nibbles_32(pl + g * 32), hi);
+    }
+    default:
+        cst = 0.0f;
+        return _mm512_setzero_si512();
+    }
+}
+
+}  // namespace
+
+bool dot_sk_row_multi(const uint8_t* row, int fmt, int sb_bytes, int n_sb, const uint8_t* const* xq, int T, float* out) noexcept {
+    if (T < 1 || T > 16 || fmt == kFmtS8_K || fmt == kFmtS1_5) return false;
+    float acc[16];
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int s = 0; s < n_sb; ++s) {
+        const uint8_t* b = row + (size_t)s * sb_bytes;
+        // Two super blocks ahead: the row is a cold DRAM stream (~80 ns latency per miss), so the next misses are
+        // issued while this super block is unpacked and dotted. Prefetch never changes loaded values.
+        if (s + 2 < n_sb) _mm_prefetch(reinterpret_cast<const char*>(row + (size_t)(s + 2) * sb_bytes), _MM_HINT_T0);
+        const float Dsc = f16_scale_512(b);
+        for (int sg = 0; sg < 4; ++sg) {
+            float cst;
+            const __m512i u = sk_unpack_group_512(fmt, b + 6, sg, cst);
+            const float eff = Dsc * ((float)b[2 + sg] * (1.0f / 255.0f));
+            const int xg = s * 4 + sg;
+            for (int t = 0; t < T; ++t) {
+                const uint8_t* xb = xq[t] + (size_t)xg * 80;
+                float x_d, x_s;
+                std::memcpy(&x_d, xb + 64, 4);
+                std::memcpy(&x_s, xb + 68, 4);
+                const int32_t isum = dot_u8_i8_64(u, reinterpret_cast<const int8_t*>(xb));
+                acc[t] = add_nofuse_512(acc[t], sk_term_512(eff, x_d, isum, cst, x_s));
+            }
+        }
+    }
+    for (int t = 0; t < T; ++t) out[t] = acc[t];
+    return true;
+}
+
+bool dot_sk_pair_multi(const uint8_t* row, int fmt, int sb_bytes, const uint8_t* const* xq, int T, float* out0, float* out1) noexcept {
+    if (T < 1 || T > 16 || fmt == kFmtS8_K || fmt == kFmtS1_5) return false;
+    // 9 super blocks x 4 groups = 36 groups: groups 0..17 -> row 2r (activation blocks 0..17), groups 18..35 -> row 2r+1 (blocks 0..17).
+    // The 18 groups of a row are 4.5 super blocks: the middle super block (index 4) is split between the two rows.
+    float a0[16], a1[16];
+    for (int t = 0; t < T; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+    for (int s = 0; s < 9; ++s) {
+        const uint8_t* b = row + (size_t)s * sb_bytes;
+        // Two super blocks ahead (see dot_sk_row_multi): hides DRAM latency on the cold expert stream.
+        if (s + 2 < 9) _mm_prefetch(reinterpret_cast<const char*>(row + (size_t)(s + 2) * sb_bytes), _MM_HINT_T0);
+        const float Dsc = f16_scale_512(b);
+        for (int sg = 0; sg < 4; ++sg) {
+            const int sub_g = s * 4 + sg;
+            float cst;
+            const __m512i u = sk_unpack_group_512(fmt, b + 6, sg, cst);
+            const float eff = Dsc * ((float)b[2 + sg] * (1.0f / 255.0f));
+            const int xg = sub_g < 18 ? sub_g : sub_g - 18;
+            float* acc = sub_g < 18 ? a0 : a1;
+            for (int t = 0; t < T; ++t) {
+                const uint8_t* xb = xq[t] + (size_t)xg * 80;
+                float x_d, x_s;
+                std::memcpy(&x_d, xb + 64, 4);
+                std::memcpy(&x_s, xb + 68, 4);
+                const int32_t isum = dot_u8_i8_64(u, reinterpret_cast<const int8_t*>(xb));
+                acc[t] = add_nofuse_512(acc[t], sk_term_512(eff, x_d, isum, cst, x_s));
+            }
+        }
+    }
+    for (int t = 0; t < T; ++t) { out0[t] = a0[t]; out1[t] = a1[t]; }
+    return true;
+}
+
 #else
 
 float dot_sf4_row(const uint8_t*, const uint8_t*, float, const float*, int, const float*) noexcept { return 0.0f; }
 float dot_mx8_row(const uint8_t*, const uint8_t*, const float*, int, const float*, const float*) noexcept { return 0.0f; }
 float dot_sk_sub64(const uint8_t*, int, int, const int8_t*, float, float, float, const int8_t (*)[5]) noexcept { return 0.0f; }
+bool dot_sk_row_multi(const uint8_t*, int, int, int, const uint8_t* const*, int, float*) noexcept { return false; }
+bool dot_sk_pair_multi(const uint8_t*, int, int, const uint8_t* const*, int, float*, float*) noexcept { return false; }
 
 #endif
 

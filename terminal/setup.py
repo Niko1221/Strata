@@ -881,7 +881,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
-from strata_control import custom_models, dsv41_family, dsv41_fit, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
+from strata_control import custom_models, dsv41_family, dsv41_fit, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, neutrino2_family, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4.1-Flash GGUF builds, pinned to the commit hy4_gguf.FILES was read at
 HF_REVISIONS[hy4_gguf.COMPANION_REPO] = hy4_gguf.COMPANION_REVISION  # Strata's Hy4.1-Flash DFly2.1 + Vision companions
 HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
@@ -910,6 +910,17 @@ INKLING_FAMILIES = {
                       "credit": inkling_family.BUILD_CREDIT.get(b)} for b in inkling_fit.ORDER},
         # the Unsloth quants 0.2.22 offered: never listed for download, kept working for an install that has one (shown as installed, "no longer offered")
         "legacy_models": {b: {"about": inkling_family.LEGACY_BUILD_ABOUT[b], "ram_gb": int(-(-inkling_fit.BUILDS[b]["footprint_gb"] // 1)), "format": "gguf"} for b in inkling_fit.LEGACY_ORDER},
+    }
+}
+# Neutrino-2 (FV51 native source format): local files only, nothing is downloaded. The engine program is the Inkling-2 shape's
+# (strata-inkling, strata_control/neutrino2_family.py): the trunk on the graphics card, the experts in RAM or on the SSD, the KV cache
+# in fp8 with host offload. The installer is install_neutrino2 (its own steps 2-7, no download); see docs/NEUTRINO2.md.
+NEUTRINO2_FAMILIES = {
+    neutrino2_family.FAMILY: {
+        "title": neutrino2_family.TITLE, "by": neutrino2_family.BY, "tag": neutrino2_family.TAG, "name": neutrino2_family.FAMILY, "arch": neutrino2_family.ARCH, "neutrino2": True, "vision": False,
+        "about": "a mixture-of-experts model in Strata's FV51 native source format: local files only (a .weights file with its sidecars), the trunk on the graphics card, the experts in RAM or on the SSD",
+        "license": neutrino2_family.LICENSE_NOTE,
+        "models": {neutrino2_family.BUILD: {"about": "the FV51 build: the .weights file plus the -rotations.f16, -codebooks.f32 and -vocab.bf16 sidecars", "ram_gb": 7, "download_gb": 0.0, "format": "fv51"}},
     }
 }
 
@@ -970,6 +981,8 @@ def detect_inkling_source_format(path: str | os.PathLike) -> str | None:
             return "safetensors"
         if any(f.suffix.lower() == ".safetensors" and f.name != "mtp.safetensors" for f in p.iterdir() if f.is_file()):
             return "safetensors"
+        if any(f.suffix.lower() == neutrino2_family.WEIGHTS_SUFFIX for f in p.iterdir() if f.is_file()):
+            return "fv51"
         return None
     if not p.is_file():
         return None
@@ -985,6 +998,8 @@ def detect_inkling_source_format(path: str | os.PathLike) -> str | None:
                     return "gguf"
         except OSError:
             pass
+    if low.endswith(neutrino2_family.WEIGHTS_SUFFIX):
+        return "fv51"
     return None
 
 
@@ -8441,7 +8456,7 @@ def _drop_flags(cfg: dict, flags) -> list[str]:
 
 def qwen4_off_cleaner(a, loop_on: bool, *, sidecar_used: bool = False):
     """The `after_carry` of a Qwen4 setup run: what this run says is OFF is off in the file it writes.  carry_over keeps every key setup does not write, and setup writes the Loop and the draft-layer
-    keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter … --loop-passes 2` / `--mtp … --spec 3` from the stale keys and
+    keys only when they are on, so an earlier On came back after `--loop off` / `--mtp off`; the engine then started with `--loop-adapter â€¦ --loop-passes 2` / `--mtp â€¦ --spec 3` from the stale keys and
     from the Loop flags the app keeps in "user_args" (either spelling).  Said off here (or Loop asked for where the engine has none): the keys, the flags in "args" and in "user_args" go, and an explicit
     `--mtp off` also writes the app's own switch ("mtp": false), which serve reads at every start; a run with no --mtp word is Drafting Auto (the default) and clears that switch, so Off -> Auto works from a host that
     sends no word for Auto.  Loop is opt-in: a run that does not say `--loop on` leaves it off (the app passes `--loop on` for a person who has it on); the draft layer
@@ -8741,7 +8756,7 @@ def choices_from_config(cfg_path: Path) -> dict:
     tag = cfg_path.stem[len("strata-"):]
     if custom_models.is_custom_cfg(cfg):               # a custom build is read as the published size it is run as (base_family, base_model), whatever its own tag says
         tag = custom_models.FAMILY_TAGS.get(cfg["base_family"], "") + str(cfg.get("base_model") or "")
-    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES}
+    special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES, **NEUTRINO2_FAMILIES}
     own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"])), None)
     if own is not None:                                # Qwen3.6 / Hy4-Flash / Inkling-2-Mini: own sizes; no Flash-Next KV / projection settings
         d = special_fams[own]
@@ -8751,7 +8766,7 @@ def choices_from_config(cfg_path: Path) -> dict:
         ctx = a[a.index(ctx_flag) + 1] if ctx_flag in a and a.index(ctx_flag) + 1 < len(a) else None
         vis = cfg.get("vision")
         return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
-                "vision": ("yes" if (cfg.get(dsv41_family.VISION_CONFIG_KEY) or "--mmproj" in a) else "none") if d.get("dsv41") else ("yes" if (cfg.get(glimmer_family.VISION_CONFIG_KEY) or "--mmproj" in a) else "none") if d.get("glimmer") else ("yes" if (cfg.get(nemochonk_family.VISION_CONFIG_KEY) or "--vision" in a) else "none") if d.get("nemochonk") else ("yes" if ("--vision" in a or "--vision-shard" in a) else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32") or d.get("qwen4")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
+                "vision": ("yes" if (cfg.get(dsv41_family.VISION_CONFIG_KEY) or "--mmproj" in a) else "none") if d.get("dsv41") else ("yes" if (cfg.get(glimmer_family.VISION_CONFIG_KEY) or "--mmproj" in a) else "none") if d.get("glimmer") else ("yes" if (cfg.get(nemochonk_family.VISION_CONFIG_KEY) or "--vision" in a) else "none") if d.get("nemochonk") else ("yes" if ("--vision" in a or "--vision-shard" in a) else "none") if (d.get("hy4") or d.get("inkling") or d.get("ling32") or d.get("qwen4") or d.get("neutrino2")) else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
@@ -8784,7 +8799,7 @@ def choices_from_config(cfg_path: Path) -> dict:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(NEMOCHONK_FAMILIES) | set(QWEN4_FAMILIES) | set(GLIMMER_FAMILIES) | set(DSV41_FAMILIES)
+    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(INKLING_FAMILIES) | set(LING32_FAMILIES) | set(NEMOCHONK_FAMILIES) | set(QWEN4_FAMILIES) | set(GLIMMER_FAMILIES) | set(DSV41_FAMILIES) | set(NEUTRINO2_FAMILIES)
     have = [c for c in have if not config_is_custom(c)]      # a custom build is the person's own files: calibration would rewrite the settings of the official size it is run as
     if not (model or family):
         return [c for c in have if choices_from_config(c)["family"] not in skip]
@@ -9628,7 +9643,7 @@ def update_install(have: list, a) -> int:
             "the line above this one says why the engine was not fetched.")
         return 0
     for live_port in live_local_servers(have):
-        warn(f"A Strata server is still running on 127.0.0.1:{live_port} using the previous version — restart it to apply this update.")
+        warn(f"A Strata server is still running on 127.0.0.1:{live_port} using the previous version â€” restart it to apply this update.")
     ok("Strata is updated" + (f" (engine {'.'.join(map(str, ver))})" if any(ver) else "") +
        f". Start the model with {start} when you want it.")
     return 0
@@ -12375,7 +12390,7 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None, 
         mismatch = qwen4_ms_mismatch(role, build, sha)
         if mismatch:
             name = qwen4_family.gguf_files(build)[role][0]
-            warn(f"{name}: ModelScope's published SHA-256 ({mismatch[:12]}…) differs from the pinned file. "
+            warn(f"{name}: ModelScope's published SHA-256 ({mismatch[:12]}â€¦) differs from the pinned file. "
                  "Skipping that source. Update Strata if you need to download from ModelScope.")
             return [url for url in urls if url != ms], (), None
     if not automatic:
@@ -15830,6 +15845,126 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     return start(cfg_path, port)
 
 
+def neutrino2_offered(a=None) -> bool:
+    """Is Neutrino-2 in the menu: it has no download (the FV51 files are the person's own), so it is offered when its files are already
+    in the model folder (docs/NEUTRINO2.md); `--family neutrino-2` works whether or not the menu offers it."""
+    try:
+        data, _ = data_folder_for(a)
+        return bool(neutrino2_family.weights_in(data / "models" / neutrino2_family.FAMILY))
+    except Exception:                                  # noqa: BLE001 - the menu never fails on this
+        return False
+
+
+def neutrino2_folder(a) -> Path:
+    """Where the Neutrino-2 FV51 files live: --gguf-dir (the person's own folder or .weights file), else <models>/neutrino-2."""
+    if getattr(a, "gguf_dir", None):
+        p = Path(a.gguf_dir)
+        return p.parent if p.is_file() else p
+    data, _ = data_folder_for(a)
+    return data / "models" / neutrino2_family.FAMILY
+
+
+def install_neutrino2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for Neutrino-2 (NEUTRINO2_FAMILIES): the FV51 native source build - local files only, nothing is downloaded (a `.weights`
+    file beside its `-rotations.f16`, `-codebooks.f32` and `-vocab.bf16` sidecars) - on the Inkling-2 shape's engine (strata-inkling),
+    which places the trunk on the graphics card and the experts in RAM (or on the SSD).  See docs/NEUTRINO2.md."""
+    fam = NEUTRINO2_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    say(f"  Its license: {fam['license']}")
+    model = a.model or neutrino2_family.BUILD
+    if model != neutrino2_family.BUILD:
+        fail(f"{fam['title']} has no {a.model} build", "choose: " + neutrino2_family.BUILD)
+    ok(f"size: {model}")
+    backend = "hip" if hip else ("metal" if sys.platform == "darwin" else ("sycl" if getattr(a, "backend", None) == "sycl" else "cuda"))
+    tag = run_tag(a, family, fam, model)
+    say()
+    say("  The engine keeps the KV cache in fp8 with host offload, so a long context stays affordable on 4 GB of graphics memory and 16 GB of RAM.")
+    ctx = a.context or neutrino2_family.DEFAULT_CONTEXT
+    if not a.context:
+        ctxs = neutrino2_family.CONTEXTS
+        say()
+        say(f"  Context length = how much text the model can see at once ({neutrino2_family.DEFAULT_CONTEXT // 1024}K by default).")
+        for i, c in enumerate(ctxs, 1):
+            say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == neutrino2_family.DEFAULT_CONTEXT else ""))
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(neutrino2_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
+    ok(f"context: {ctx} tokens")
+    folder = neutrino2_folder(a)
+    native = None
+    if getattr(a, "gguf_dir", None):
+        picked = Path(a.gguf_dir)
+        native = picked if picked.is_file() else neutrino2_family.weights_in(picked)
+    if native is None:
+        native = neutrino2_family.weights_in(folder)
+    step(2, "the model files")
+    if native is None:
+        fail(f"no {neutrino2_family.WEIGHTS_SUFFIX} file in {folder}",
+             "put the FV51 build there (the .weights file with its -rotations.f16, -codebooks.f32 and -vocab.bf16 sidecars) or name it with --gguf-dir; see docs/NEUTRINO2.md")
+    missing = neutrino2_family.sidecars_missing(native)
+    if missing:
+        warn(f"beside {native.name} these sidecars are missing: " + ", ".join(missing) + " - the engine runs with its defaults for those (docs/NEUTRINO2.md)")
+    bytes_ = custom_weight_bytes(native)
+    ok(f"model file: {native}" + (f" ({bytes_ / 1e9:.1f} GB)" if bytes_ else ""))
+    step(3, "Python packages")
+    pip_install(runtime_packages(), "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, psutil, textual (the screens)")
+    step(4, "the Neutrino-2 engine")
+    SHAPE_ENGINE.clear()
+    SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = neutrino2_family.SHAPE, fam["title"]
+    llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
+    engine_program = Path(eng) / neutrino2_family.EXE
+    if meta.get("component") != "missing" and engine_program.is_file():
+        ok(f"engine: {engine_program}")
+    step(5, "the start script")
+    data, _ = data_folder_for(a)
+    tokdir = next((d for d in (folder, data / "models" / neutrino2_family.FAMILY) if (d / "tokenizer.json").is_file()), None)
+    if tokdir is None:
+        warn("no tokenizer.json beside the model yet: the engine reads the vocabulary from the -vocab.bf16 sidecar; "
+             "add tokenizer.json + chat_template.jinja and set up again for the chat pack")
+        tokdir = data / "packs" / tag.lower() / "tokenizer"
+    else:
+        ok(f"tokenizer: {tokdir}")
+    args = build_inkling_import_args(native, max_context=ctx, parallel=1, gpus=1)
+    cfg = {
+        "exe": engine_exe(eng),
+        "args": args,
+        "cwd": str(ROOT),
+        "tokenizer": str(tokdir),
+        "model_name": f"{fam['name']}-{model.lower()}",
+        "arch": fam["arch"],
+        "log": str(home() / f"strata-{tag.lower()}.log"),
+        "lib_dirs": lib_dirs,
+        "port": port,
+        "drafting": "off",
+        "parallel": 1,
+        "env": {"STRATA_INK_EXPERIMENTAL_FV51": "1"},   # the FV51 path is opt-in at run time (ink_fv51_source.cpp); the config carries it to the engine
+    }
+    if hip:
+        cfg["backend"] = "hip"
+    elif sys.platform == "darwin":
+        cfg["backend"] = "metal"
+    elif a.backend == "sycl":
+        cfg["backend"] = "sycl"
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    if a.no_start:
+        return 0
+    return start(cfg_path, port)
+
+
 def preview_family(a) -> int:
     """--family qwen36: a family setup knows but the engine does not run yet (PREVIEW_FAMILIES).  Downloads the chosen
     size (pinned revision, size and SHA-256 checked) and, with --vision, the image encoder - and says plainly that
@@ -16329,7 +16464,7 @@ DSV41_FAMILIES = {
         "dsv41": True,
         "vision": True,
         "about": "DeepSeek-V4.1-Flash-1214 MoE multimodal reasoning model (Engram IQ4_NL/Q8_0/MXFP8 safetensors, DSpark-3 MoE drafter, ViT vision, 1M YaRN context): "
-                 "GSQ-RCO IQ1_S / IQ1_M / IQ2_XXS (1.50–2.00 bpw, 5-shard GGUF) from 12 GB+ GPUs with automatic RAM overflow + hot expert VRAM pool",
+                 "GSQ-RCO IQ1_S / IQ1_M / IQ2_XXS (1.50â€“2.00 bpw, 5-shard GGUF) from 12 GB+ GPUs with automatic RAM overflow + hot expert VRAM pool",
         "license": dsv41_family.LICENSE_NOTE,
         "models": {b: {"about": dsv41_family.BUILD_ABOUT[b], "ram_gb": dsv41_fit.MIN_RAM_GIB, "format": "gguf",
                        "credit": dsv41_family.BUILD_CREDIT.get(b)} for b in dsv41_family.BUILDS},
@@ -17476,19 +17611,21 @@ def main() -> int:
     _dsv41_ask = _peek("--family") in DSV41_FAMILIES or bool(_peek("--model") and dsv41_family.resolve_build(_peek("--model")) in dsv41_family.BUILDS)
     _ink_ask = _ink_ask or _q4_ask                    # Qwen4-35B-A3B goes on below like Inkling-2-Mini (its own Mac path, mac_qwen4_setup)
     _ling_ask = _ling_ask or _nemo_ask or _dsv41_ask  # NemoChonk & DeepSeek-V4.1-Flash-1214 go on below like Ling-3.2-Air (their own Mac paths)
-    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
+    _n2_ask = _peek("--family") in NEUTRINO2_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in sizes_of_family(NEUTRINO2_FAMILIES[neutrino2_family.FAMILY]))
+    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ink_ask and not _ling_ask and not _n2_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode), Hy4-Flash and Inkling-2-Mini go on below.
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES}) \
+    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES, **NEUTRINO2_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
-                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES}.values())):
+                and not any(model_alias(_peek("--model")) in sizes_of_family(f) for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES, **NEUTRINO2_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(NEMOCHONK_FAMILIES) + list(QWEN4_FAMILIES) + list(GLIMMER_FAMILIES) + list(DSV41_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(INKLING_FAMILIES) + list(LING32_FAMILIES) + list(NEMOCHONK_FAMILIES) + list(QWEN4_FAMILIES) + list(GLIMMER_FAMILIES) + list(DSV41_FAMILIES) + list(NEUTRINO2_FAMILIES),
                     help="nemochonk = Mistral 5 Nano NemoChonk-Nano-95B-A7B (Ultra / Compact; --tier, --effort, --kv, --parallel), qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, qwen36 = Qwen3.6-35B-A3B (pictures with --vision, "
                          "several requests at once with --parallel; docs/QWEN36.md), ornith = Ornith-1.5-35B-A3B (the same engine path; Q4_K_M / Q5_K_M / Q6_K / Q8_0), hy4-flash = Tencent Hy4-Flash (SQ-64 / SQ-96 / SQ-128), "
                          "inkling-2-mini = Thinking Machines Inkling-2-Mini (SQ-20 / SQ-15 / SQ-10 / GSQ-RCO-IQ3_S / UD-Q4_K_XL), "
+                          "neutrino-2 = Neutrino-2 (FV51 local files: --gguf-dir a folder or .weights file; --model fv51; docs/NEUTRINO2.md), "
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
                          "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra; --ple, --thinking), "
                          "glimmer = Meta Muse-Glimmer 1.5 30B (GSQ-RCO-IQ2_XS..IQ3_S / NVFP4 / UD-Q4_K_XL..Q8_0 / INT4-Q4_K), "
@@ -17501,7 +17638,8 @@ def main() -> int:
                                                                        "IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS",
                                                                        *(m for f in QWEN4_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in GLIMMER_FAMILIES.values() for m in sizes_of_family(f)),
-                                                                       *(m for f in DSV41_FAMILIES.values() for m in sizes_of_family(f))])))
+                                                                       *(m for f in DSV41_FAMILIES.values() for m in sizes_of_family(f)),
+                                                                        *(m for f in NEUTRINO2_FAMILIES.values() for m in sizes_of_family(f))])))
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -17733,8 +17871,8 @@ def main() -> int:
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)
         say("  " + retired.NOT_OFFERED)
         return 2
-    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in NEMOCHONK_FAMILIES and a.family not in QWEN4_FAMILIES and a.family not in GLIMMER_FAMILIES and a.family not in DSV41_FAMILIES:
-        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES}.items()
+    if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in NEMOCHONK_FAMILIES and a.family not in QWEN4_FAMILIES and a.family not in GLIMMER_FAMILIES and a.family not in DSV41_FAMILIES and a.family not in NEUTRINO2_FAMILIES:
+        ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES, **NEUTRINO2_FAMILIES}.items()
                                                               if a.model in sizes_of_family(d)))
     if a.set_source:                                   # the Download source setting: kept beside settings.json (source_home(), tools/download_source.py); nothing is downloaded
         path = download_source.save(source_home(), a.set_source)
@@ -17828,7 +17966,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES}
+    _fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES, **NEUTRINO2_FAMILIES}
     say("Strata - " + (_fams[a.family]["title"] if a.family in _fams else "Qwen3.8-Flash-Next")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -18181,13 +18319,14 @@ def main() -> int:
                 *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")), *feed_late,
                 *(f for f in HY4_FAMILIES if hy4_offered(a)),
                 *(f for f in INKLING_FAMILIES if inkling_offered(a)),
+                *(f for f in NEUTRINO2_FAMILIES if neutrino2_offered(a)),
                 *(f for f in LING32_FAMILIES if ling32_offered(a)),
                 *(f for f in NEMOCHONK_FAMILIES if nemochonk_offered(a)),
                 *(f for f in QWEN4_FAMILIES if qwen4_offered(a)),
                 *(f for f in GLIMMER_FAMILIES if glimmer_offered(a)),
                 *(f for f in DSV41_FAMILIES if dsv41_offered(a))]
         for j, f in enumerate(rest, len(fams) + 1):    # families with an engine path of their own
-            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES}[f]
+            d = {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **NEMOCHONK_FAMILIES, **QWEN4_FAMILIES, **GLIMMER_FAMILIES, **DSV41_FAMILIES, **NEUTRINO2_FAMILIES}[f]
             say(f"  {j}) {cyan}{d['title']:20s}{reset} {d['by']} - {d['about']}   [new]" + (f"   ({FEED_UNAVAILABLE[f]['reason']})" if f in FEED_UNAVAILABLE else ""))
         for u in FEED_UNAVAILABLE.values():            # a feed model this engine does not run: said, never offered (unless the owner's rule allows it, above)
             if not u.get("allowed"):
@@ -18203,6 +18342,8 @@ def main() -> int:
         return install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in INKLING_FAMILIES:                     # Inkling-2-Mini: its own engine program (strata-inkling), its own files, its own steps 2-7
         return install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+    if family in NEUTRINO2_FAMILIES:                   # Neutrino-2: FV51 local files on the strata-inkling engine (the trunk on the card, the experts in RAM or on the SSD), its own steps 2-7
+        return install_neutrino2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in LING32_FAMILIES:                      # Ling-3.2-Air: its own engine program (strata-ling32), one file, the memory tier by the PC, its own steps 2-7
         return install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in NEMOCHONK_FAMILIES:                   # NemoChonk-Nano-95B-A7B: its own engine program (strata-nemochonk), Ultra or Compact, the memory tier by the PC, its own steps 2-7

@@ -285,6 +285,7 @@ inline const Sm120Row* ink_sm120_rows(int* n) {
         STRATA_ADA_ROW("3070", "RTX 3070", 44, 50, 7, 9, "RTX 3070 / 3070 Ti 8 GB", kAmpereSmallFast, kAdaExact, Sm120Fp8::None, Sm120C64::K8v4, 86),
         STRATA_ADA_ROW("3060ti", "RTX 3060 Ti", 36, 40, 7, 9, "RTX 3060 Ti 8 GB", kAmpereSmallFast, kAdaExact, Sm120Fp8::None, Sm120C64::K8v4, 86),
         STRATA_ADA_ROW_MEAS("3060", "RTX 3060", 26, 30, 11, 13, "RTX 3060 12 GB", kAmpereSmallFast, kAdaExact, Sm120Fp8::None, Sm120C64::K8v4, 86),
+        STRATA_ADA_ROW_MEAS("3050", "RTX 3050", 16, 25, 3, 7, "RTX 3050 Laptop 4 GB / desktop 6 GB (GA10x, 20-22 SMs): compact trunk (Q8_ROW attention) + hybrid experts, the adaptive tier takes the VRAM the trunk frees", kAmpereSmallFast, kAdaExact, Sm120Fp8::None, Sm120C64::K8v4, 86),
         STRATA_ADA_ROW("a4000", "RTX A4000", 44, 50, 15, 17, "RTX A4000 16 GB", kAmpereSmallFast16, kAdaExact, Sm120Fp8::None, Sm120C64::K8v4, 86),
         STRATA_ADA_ROW("a5000", "RTX A5000", 60, 66, 23, 25, "RTX A5000 24 GB", kAmpereBigFast, kAdaExact, Sm120Fp8::None, Sm120C64::Bspec, 86),
         STRATA_ADA_ROW("a6000", "RTX A6000", 80, 86, 47, 49, "RTX A6000 48 GB", kAmpereBigFast, kAdaExact, Sm120Fp8::None, Sm120C64::Bspec, 86),

@@ -20,6 +20,7 @@
 #include "../ink_cold_store.hpp"
 #include "../ink_elastic_sec4.hpp"
 #include "../ink_host_avx2.h"
+#include "../ink_fv51_source.h"
 #include "../ink_host_avx512.h"
 #include "strata/platform/commit.hpp"
 #include "strata/core/moe_wave_plan.hpp"
@@ -309,6 +310,19 @@ inline float dot_mx8_row_h(const uint8_t* w, const uint8_t* sc, const float* x, 
 
 // S_K codes with a whole-row SIMD kernel in ink_host_avx2.cpp (the 2/3/4/5/6-bit formats; S8 and the trit format use the per-group path)
 inline bool sk_fast(int code) noexcept { return host_avx2::available() && code >= FMT_S2_K && code <= FMT_S6_K; }
+
+// Whole-row S_K dot dispatch: the AVX-512 kernel when the CPU has one, else the AVX2 kernel. Both are bit-identical
+// (same group order, same sk_term/add_nofuse float ops, integer-exact madd dots), so this changes speed only, never results.
+inline bool dot_sk_row_multi_h(const uint8_t* row, int fmt, int sb_bytes, int n_sb, const uint8_t* const* xq, int T, float* out) noexcept {
+    if (host_use_avx512())
+        return host_avx512::dot_sk_row_multi(row, fmt, sb_bytes, n_sb, xq, T, out);
+    return host_avx2::dot_sk_row_multi(row, fmt, sb_bytes, n_sb, xq, T, out);
+}
+inline bool dot_sk_pair_multi_h(const uint8_t* row, int fmt, int sb_bytes, const uint8_t* const* xq, int T, float* out0, float* out1) noexcept {
+    if (host_use_avx512())
+        return host_avx512::dot_sk_pair_multi(row, fmt, sb_bytes, xq, T, out0, out1);
+    return host_avx2::dot_sk_pair_multi(row, fmt, sb_bytes, xq, T, out0, out1);
+}
 
 inline void quant_q8_1_h(const float* x, InkQ8_1_G64* out, int cols) noexcept {
     const int ng = cols >> 6;
@@ -688,8 +702,8 @@ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float
             const uint8_t* ur = gr + row_b;
             float g = 0.0f, u = 0.0f;
             if (fast) {   // SIMD unpack of the whole row (same sums, same order as the loop below)
-                host_avx2::dot_sk_row_multi(gr, em.gu_code, sb, 9, xqp, 1, &g);
-                host_avx2::dot_sk_row_multi(ur, em.gu_code, sb, 9, xqp, 1, &u);
+                dot_sk_row_multi_h(gr, em.gu_code, sb, 9, xqp, 1, &g);
+                dot_sk_row_multi_h(ur, em.gu_code, sb, 9, xqp, 1, &u);
             } else
             for (int s = 0; s < 9; ++s) {
                 const uint8_t* bg = gr + s * sb;
@@ -739,7 +753,7 @@ inline void eval_expert_f32_h(const InkHostExpertMeta& em, const float* x, float
             const uint8_t* blk0 = dn_base + (size_t)pr * pair_b;
             float y0 = 0.0f, y1 = 0.0f;
             if (fast) {
-                host_avx2::dot_sk_pair_multi(blk0, em.dn_code, sb, hqp, 1, &y0, &y1);
+                dot_sk_pair_multi_h(blk0, em.dn_code, sb, hqp, 1, &y0, &y1);
                 y_out[2 * pr]     = y0;
                 y_out[2 * pr + 1] = y1;
                 continue;
@@ -838,8 +852,8 @@ inline void eval_expert_batch_f32_h(
             const uint8_t* ur = gr + row_b;
             float g[MAX_T] = {}, u[MAX_T] = {};
             if (fastb) {
-                host_avx2::dot_sk_row_multi(gr, em.gu_code, sb, 9, xqpb, T, g);
-                host_avx2::dot_sk_row_multi(ur, em.gu_code, sb, 9, xqpb, T, u);
+                dot_sk_row_multi_h(gr, em.gu_code, sb, 9, xqpb, T, g);
+                dot_sk_row_multi_h(ur, em.gu_code, sb, 9, xqpb, T, u);
             } else
             for (int s = 0; s < 9; ++s) {
                 const uint8_t* bg = gr + s * sb;
@@ -901,7 +915,7 @@ inline void eval_expert_batch_f32_h(
             const uint8_t* blk0 = dn_base + (size_t)pr * pair_b;
             float y0[MAX_T] = {}, y1[MAX_T] = {};
             if (fastb) {
-                host_avx2::dot_sk_pair_multi(blk0, em.dn_code, sb, hqpb, T, y0, y1);
+                dot_sk_pair_multi_h(blk0, em.dn_code, sb, hqpb, T, y0, y1);
                 for (int t = 0; t < T; ++t) {
                     ys[t][2 * pr]     = y0[t];
                     ys[t][2 * pr + 1] = y1[t];
@@ -1038,8 +1052,8 @@ inline void expert_phase1(const InkHostExpertMeta& em, const uint8_t* body, cons
             const uint8_t* ur = gr + row_b;
             float g = 0.0f, u = 0.0f;
             if (fast) {
-                host_avx2::dot_sk_row_multi(gr, em.gu_code, sb, 9, xqp, 1, &g);
-                host_avx2::dot_sk_row_multi(ur, em.gu_code, sb, 9, xqp, 1, &u);
+                dot_sk_row_multi_h(gr, em.gu_code, sb, 9, xqp, 1, &g);
+                dot_sk_row_multi_h(ur, em.gu_code, sb, 9, xqp, 1, &u);
             } else {
                 for (int s = 0; s < 9; ++s) {
                     const uint8_t* bg = gr + s * sb;
@@ -1119,7 +1133,7 @@ inline void expert_phase2(const InkHostExpertMeta& em, const uint8_t* body, cons
             const uint8_t* blk0 = dn_base + (size_t)pr * pair_b;
             float y0 = 0.0f, y1 = 0.0f;
             if (fast) {
-                host_avx2::dot_sk_pair_multi(blk0, em.dn_code, sb, hqp, 1, &y0, &y1);
+                dot_sk_pair_multi_h(blk0, em.dn_code, sb, hqp, 1, &y0, &y1);
             } else {
                 for (int s = 0; s < 9; ++s) {
                     const uint8_t* blk = blk0 + s * sb;
@@ -1470,6 +1484,9 @@ struct InkHybridEngine {
     // Pinned or pageable host expert table (all 3072 experts; body != nullptr for RAM-resident, cold_ssd == true for GPU+SSD Only)
     // On Windows WDDM / tight RAM hosts (#6520), falls back cleanly to pageable VirtualAlloc/mmap + pinned bounce ring!
     std::vector<InkHostExpertMeta> host_meta;  // [24 * 128]
+    std::unique_ptr<ink2::Fv51ColdExperts> fv51_cold;
+    float fv51_gate_input[kInkHidden];
+    std::atomic<uint64_t> fv51_packed_jobs{0};
     uint8_t* h_sec4_pinned   = nullptr;
     uint8_t* h_sec4_pageable = nullptr;
     uint8_t* h_hot_pinned = nullptr;
@@ -1768,7 +1785,7 @@ struct InkHybridEngine {
 #endif
         // may the arena be page-locked? (core/ink_pin_rule.hpp: Windows min(16 GiB, 35% of the available RAM) and 8 GiB must stay available, Linux 45%;
         // STRATA_INK_PIN_GB=<n> sets the cap in GiB, =0 turns pinning off.) Whatever happens, the start continues on the pageable path.
-        const strata::InkPinRule pin_rule = strata::ink_pin_rule(kWindows, (uint64_t)bytes, avail, std::getenv("STRATA_INK_PIN_GB"));
+        const strata::InkPinRule pin_rule = strata::ink_pin_rule(kWindows, (uint64_t)bytes, avail, std::getenv("STRATA_INK_PIN_GB"), std::getenv("STRATA_INK_PIN_FLOOR_GB"));
         if (pin_rule.pin) {
             if (cudaHostAlloc(&h_sec4_pinned, bytes, cudaHostAllocDefault) == cudaSuccess) {
                 sec4_is_pinned = true;
@@ -2116,6 +2133,11 @@ struct InkHybridEngine {
         const int key = cur_layer * n_experts + cur_eid[j];
         const auto& hm = host_meta[key];
         float* ydst = const_cast<float*>(h_bell->y[cur_slot_k[j]]);
+        if (fv51_cold && fv51_cold->evaluate(cur_layer, cur_eid[j], fv51_gate_input,
+                                              ydst, kInkSituBeta, kInkSituLb)) {
+            fv51_packed_jobs.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (hm.body != nullptr) {
             host_eval::eval_expert_f32_h(hm, cur_x, ydst);
         } else if (hm.cold_ssd && cold_store && cur_cold_slot[j] >= 0 && cur_cold_ptr[j] != nullptr) {
@@ -2181,6 +2203,7 @@ struct InkHybridEngine {
         dec_share_user = dec_pcie_share;
         prof_on = std::getenv("STRATA_INK_CPU_PROF") != nullptr;
         if (const char* e = std::getenv("STRATA_INK_EXACT")) lane_pref = (e[0] != '0') ? 1 : 2;
+        if (fv51_cold) lane_pref = 2;
         set_lane(lane_pref == 1);
         if (lane_pref != 0)
             std::fprintf(stderr, "[InkHybrid] cold experts: %s\n", lane_pref == 1 ? "copied into the card and computed by its kernels (STRATA_INK_EXACT=1: the same bits wherever an expert lives)"
@@ -2321,8 +2344,9 @@ struct InkHybridEngine {
                     }
                 }
                 std::memcpy(cur_x, const_cast<const float*>(h_bell->x), kInkHidden * sizeof(float));
+                if (fv51_cold) fv51_cold->rotate_gate(cur_layer, cur_x, fv51_gate_input);
                 work_done.store(0, std::memory_order_relaxed);
-                if (plan_row_tasks()) {   // the experts' rows are shared by all the threads (the latency of a visit is its slowest chunk, not its slowest expert)
+                if (!fv51_cold && plan_row_tasks()) {   // the experts' rows are shared by all the threads (the latency of a visit is its slowest chunk, not its slowest expert)
                     const auto tq1 = std::chrono::steady_clock::now();
                     work_mode = 2;
                     work_gen.fetch_add(1, std::memory_order_release);
@@ -2590,6 +2614,8 @@ struct InkHybridEngine {
     // Plan the pool. key_bytes[key] = body bytes of the expert (0 = not eligible), order_keys = load order (most wanted first),
     // budget = bytes of the pool. Returns how many experts start in the card; sets tier_pool_bytes. Allocates nothing on the card.
     int tier_plan(const std::vector<size_t>& key_bytes, const std::vector<int>& order_keys, size_t budget, const std::vector<double>& key_w) {
+        // The per-class policy snapshots its swap cap in init(), before tier_alloc().
+        if (const char* e = std::getenv("STRATA_INK_TIER_SWAPS")) tier_swaps_per_round = std::max(1, std::atoi(e));
         tclass.clear();
         key_class.assign(key_bytes.size(), -1);
         key_local.assign(key_bytes.size(), -1);
@@ -2698,7 +2724,6 @@ struct InkHybridEngine {
         if (d_want_keys) { cudaFree(d_want_keys); d_want_keys = nullptr; }
         if (d_n_want) { cudaFree(d_n_want); d_n_want = nullptr; }
         if (const char* e = std::getenv("STRATA_INK_TIER_ROWS")) tier_round_rows = std::max(1, std::atoi(e));
-        if (const char* e = std::getenv("STRATA_INK_TIER_SWAPS")) tier_swaps_per_round = std::max(1, std::atoi(e));
         tier_log = std::getenv("STRATA_INK_TIER_LOG") != nullptr;
         tier_on = true;
         n_promo_slots = 0;
@@ -2877,6 +2902,11 @@ struct InkHybridEngine {
             for (auto& w : workers) if (w.joinable()) w.join();
             workers.clear();
             active = false;
+        }
+        if (fv51_cold) {
+            std::fprintf(stderr, "[FV51] packed CPU expert evaluations: %llu\n",
+                         (unsigned long long)fv51_packed_jobs.exchange(0, std::memory_order_relaxed));
+            fv51_cold.reset();
         }
         if (h_hot_pinned) {
             if (pf_dma_st) cudaStreamSynchronize(pf_dma_st);

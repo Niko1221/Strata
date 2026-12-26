@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer", "deepseek41")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b", "glimmer", "deepseek41", "neutrino-2")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -100,7 +100,7 @@ def _ensure_inkling_tokenizer(native: Path, folder: Path, data_dir: Path, src: P
 
 
 def model_files(folder: Path, family: str, family_def: dict | None = None) -> list[Path]:
-    """The model files plan() runs: Gyro's one file; a GGUF set's shards; Inkling-2-Mini's .gguf/.strata/.safetensors; Hy4-Flash's .strata/.safetensors; a feed model's shards or single GGUF."""
+    """The model files plan() runs: Gyro's one file; a GGUF set's shards; Inkling-2-Mini's .gguf/.strata/.safetensors; Hy4-Flash's .strata/.safetensors; Neutrino-2's .weights file (a folder or the file itself); a feed model's shards or single GGUF."""
     if family == "gyro":
         return find_single(folder)
     if family == "inkling-2-mini":
@@ -118,6 +118,13 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
         stratas = [p for p in sorted(target.glob("*.strata"))
                    if p.is_file() and "vision" not in p.name.lower() and "engram" not in p.name.lower()]
         return stratas[:1] if len(stratas) == 1 else []
+    if family == "neutrino-2":                                # Neutrino-2: the FV51 local files - one .weights file (a folder or the file itself); the sidecars are not models
+        from strata_control import neutrino2_family
+        target = Path(folder)
+        if target.is_file() and target.suffix.lower() == neutrino2_family.WEIGHTS_SUFFIX:
+            return [target]
+        found = neutrino2_family.weights_in(target)
+        return [found] if found is not None else []
     if family == "nemochonk":                                # NemoChonk-Nano-95B-A7B: one of the packs (the DMTP5 and Vision shards are not models), a community GGUF, or the original safetensors folder
         from strata_control import nemochonk_family
         target = Path(folder)
@@ -258,6 +265,30 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         cfg = {"exe": f"component:{inkling_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": inkling_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": mode, "parallel": inkling_family.DEFAULT_PARALLEL}
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "neutrino-2":                                # Neutrino-2: the FV51 local files on the strata-inkling engine (the trunk on the card, the experts in RAM or on the SSD); no download, no drafter, no pictures
+        from strata_control import neutrino2_family
+        files = model_files(model_dir, family, family_def)
+        if not files:
+            return None, [f"the Neutrino-2 FV51 files are not in {model_dir}: put the .weights file with its -rotations.f16, -codebooks.f32 and -vocab.bf16 sidecars there (docs/NEUTRINO2.md)"]
+        native = files[0]
+        folder = native.parent
+        missing = neutrino2_family.sidecars_missing(native)
+        if missing and notes is not None:
+            notes.append("beside " + native.name + " these sidecars are missing: " + ", ".join(missing) + " - the engine runs with its defaults for those")
+        tag = (pack_name or (neutrino2_family.TAG + model)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        if not (tokenizer / "vocab.json").is_file() and not (tokenizer / "tokenizer.json").is_file():
+            if (folder / "tokenizer.json").is_file():
+                tokenizer = folder
+            elif notes is not None:
+                notes.append("no tokenizer.json beside the model: the engine reads the vocabulary from the -vocab.bf16 sidecar; add tokenizer.json and chat_template.jinja for the chat pack")
+        args = ["--native", str(native), "--max-context", str(context)]
+        cfg = {"exe": f"component:{neutrino2_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": neutrino2_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "off", "parallel": 1, "env": {"STRATA_INK_EXPERIMENTAL_FV51": "1"}}
         if backend:
             cfg["backend"] = backend
         return cfg, []
