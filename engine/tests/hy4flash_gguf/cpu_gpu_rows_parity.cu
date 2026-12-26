@@ -146,6 +146,7 @@ std::vector<std::uint8_t> make_row_ext(int type, std::int64_t k, Rng& r, int hst
             case rows::kTypeIQ2_S:
             case rows::kTypeIQ3_XXS:
             case rows::kTypeIQ3_S:
+            case rows::kTypeIQ4_NL:
             case rows::kTypeIQ4_XS: put(0, d); break;
             case rows::kTypeMXFP4: {
                 static constexpr std::uint8_t kSafeExp[6] = {127, 0, 1, 2, 140, 118};
@@ -175,6 +176,7 @@ void test_rows(cudaStream_t st) {
         {rows::kTypeQ8_0, 3072, 48}, {rows::kTypeQ8_0, 1536, 48}, {rows::kTypeQ8_0, 96, 16}, {rows::kTypeQ8_0, 288, 16},
         {rows::kTypeIQ2_S, 256, 16}, {rows::kTypeIQ2_S, 768, 24}, {rows::kTypeIQ2_S, 1536, 48},
         {rows::kTypeIQ3_S, 256, 16}, {rows::kTypeIQ3_S, 768, 24}, {rows::kTypeIQ3_S, 1536, 48},
+        {rows::kTypeIQ4_NL, 32, 16}, {rows::kTypeIQ4_NL, 256, 24}, {rows::kTypeIQ4_NL, 1536, 32},
         {rows::kTypeIQ4_XS, 256, 16}, {rows::kTypeIQ4_XS, 768, 24}, {rows::kTypeIQ4_XS, 1536, 48},
         {rows::kTypeQ5_K, 256, 16}, {rows::kTypeQ5_K, 768, 24}, {rows::kTypeQ5_K, 1536, 48},
         {rows::kTypeIQ2_XXS, 256, 16}, {rows::kTypeIQ2_XXS, 1536, 32},
@@ -220,7 +222,7 @@ void test_rows(cudaStream_t st) {
                     const auto gy = dy.get();
                     for (rows::Tier tier : tiers) {
                         const rows::Kernels& k = rows::kernels(tier);
-                        const rows::DotRowsFn fn = k.for_type_tier(c.type);
+                        const rows::DotRowsFn fn = (c.type == rows::kTypeIQ4_NL) ? k.for_type(c.type) : k.for_type_tier(c.type);
                         CHECK(fn != nullptr, "type %d tier %s: for_type_tier returned nullptr", c.type, k.name);
                         if (!fn) continue;
                         std::vector<std::vector<own::ActBlock>> act(ncols, std::vector<own::ActBlock>(c.K / 32));
