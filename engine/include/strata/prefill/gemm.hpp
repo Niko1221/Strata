@@ -51,7 +51,7 @@ public:
 
     /// HIP (X4): log once after the first prompt how many unique GEMM shapes hit the loaded hipBLASLt / rocBLAS
     /// tuning table vs fell back ("N of M shapes tuned"). No-op off HIP or when no tuning table is loaded.
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     void log_tuning_summary_once();
 #else
     void log_tuning_summary_once() {}

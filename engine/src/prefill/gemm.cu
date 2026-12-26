@@ -1678,6 +1678,7 @@ bool rdna2_grow_u16(uint16_t*& p, int64_t& have_u16, int64_t want) {
 constexpr int64_t kRdna2SliceF32 = 32ll << 20;   // 128 MiB of FP32 activations per slice
 }  // namespace
 
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 void Gemm::log_tuning_summary_once() {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (auto* st = static_cast<HipLtState*>(hipblaslt_state_); st != nullptr && !st->summary_logged) {
@@ -1706,6 +1707,7 @@ void Gemm::log_tuning_summary_once() {
     }
 #endif
 }
+#endif
 
 // Y^T[N, T] (+)= W[N, K] . X^T[K, T] as SGEMMs on FP32 copies; false: not this card / shape, or no buffers (the caller
 // runs its native GEMM, nothing was written)

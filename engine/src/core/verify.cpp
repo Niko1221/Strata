@@ -6132,6 +6132,12 @@ bool Verifier::capture(int T, std::string& err) {
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
     strata::kernels::qwen4_sm120_prewarm();
 #endif
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    // #11418: report & clear any stale pre-capture HIP error and prewarm the iq_kernels code object outside
+    // stream capture so the first captured iq_embed_rows launch does not hit lazy module loading under WDDM/ROCm.
+    (void) strata::core::take_pending_cuda_error("the verify window's capture");
+    strata::kernels::iq_embed_prewarm_hip();
+#endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     strata::kernels::shared_expert_coop_init_r97();
     strata::kernels::gdn_mixer_coop_init_r97();

@@ -6885,17 +6885,35 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
 namespace {
 __global__ void embed_rows_kernel(int ty, const uint8_t* __restrict__ table, size_t row_bytes,
                                   const int32_t* __restrict__ tokens, int64_t n_embd, float* __restrict__ y) {
-    const int t = blockIdx.y;
-    const int64_t b = blockIdx.x;
-    const uint8_t* row = table + (size_t) tokens[t] * row_bytes;
-    dq_dispatch<float>(ty, row, b, y + (size_t) t * n_embd + b * QK_K, threadIdx.x);
+    const int64_t t = (int64_t) blockIdx.y;
+    const int64_t b = (int64_t) blockIdx.x;
+    const int64_t tok = (int64_t) tokens[t];
+    if (tok < 0) return;
+    const uint8_t* row = table + (size_t) tok * row_bytes;
+    dq_dispatch<float>(ty, row, b, y + (size_t) t * (size_t) n_embd + (size_t) b * (size_t) QK_K, threadIdx.x);
 }
 }  // namespace
+
+#if defined(__HIPCC__)
+void iq_embed_prewarm_hip() {
+    static std::atomic<bool> done{false};
+    if (done.load(std::memory_order_acquire)) return;
+    hipFuncAttributes attr{};
+    (void) hipFuncGetAttributes(&attr, (const void*) embed_rows_kernel);
+    (void) hipGetLastError();
+    done.store(true, std::memory_order_release);
+}
+#endif
 
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
     if (n_tok <= 0) return;
-    if (n_embd % 256 != 0 || !embed_type_supported(t)) { std::fprintf(stderr, "iq_embed_rows: bad arguments\n"); std::exit(1); }
+    if (table == nullptr || tokens == nullptr || out == nullptr || row_bytes == 0 ||
+        n_embd <= 0 || n_embd % 256 != 0 || !embed_type_supported(t)) {
+        std::fprintf(stderr, "iq_embed_rows: bad arguments (type=%d n_tok=%lld n_embd=%lld row_bytes=%zu)\n",
+                     t, (long long) n_tok, (long long) n_embd, row_bytes);
+        std::exit(1);
+    }
     // grid.y is at most 65535: one row per token failed the launch ("invalid configuration argument") for a longer token
     // list.  The prompt path keeps its chunks under that (generate.cpp, #2743), so this guards other callers: the list is
     // launched in pieces of at most 65535 rows.  n_tok <= 65535 is the one launch as before.
@@ -6904,8 +6922,8 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
         const int64_t nt = std::min<int64_t>(kMaxGridY, n_tok - t0);
         embed_rows_kernel<<<dim3((unsigned) (n_embd / 256), (unsigned) nt), 32, 0, (cudaStream_t) stream>>>(
             t, (const uint8_t*) table, row_bytes, tokens + t0, n_embd, out + (size_t) t0 * (size_t) n_embd);
+        check("iq_embed_rows");
     }
-    check("iq_embed_rows");
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {

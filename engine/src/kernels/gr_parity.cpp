@@ -28,6 +28,9 @@
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
 #include "strata/kernels/pdl.hpp"
 #endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "strata/core/r9700_q4.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -707,7 +710,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         // (9, 12, 16, kFusedGrWideT when compiled wider than 8). Each token of a window is computed independently,
         // so any per-field diff here is contraction drift between the T=1 instantiation and wider instantiations
         // in one process (CUDA 13.2/13.3 flipped only T=1 by an ulp in rs). Also emits deterministic rounding-order
-        // metadata and 64-bit FNV-1a hashes of the T=1 result for cross-run/cross-toolchain audit.
+        // metadata and 64-bit FNV-1a hashes of the T=1 result for cross-run/cross-toolchain audit, and verifies
+        // R9700 fast-WMMA tolerance/consistency when active on HIP.
         {
             int t1_bad = 0;
             const char* prev_soa_x = std::getenv("STRATA_HC_SOA128");
@@ -871,23 +875,74 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             for (int qinj = 0; qinj < 2; ++qinj) {
                 auto base = run_read_x(1, qinj);
                 t1_hash[qinj] = hash_t0(base.first, base.second);
-                for (int tt : test_widths) {
-                    auto win = run_read_x(tt, qinj);
-                    const bool d_ro = std::memcmp(base.first.r_out.data(), win.first.r_out.data(), (size_t) D * 4) != 0;
-                    const bool d_rs = std::memcmp(base.first.rs.data(), win.first.rs.data(), (size_t) HC * 4) != 0;
-                    const bool d_inj = std::memcmp(base.first.inject.data(), win.first.inject.data(), (size_t) HC * 4) != 0;
-                    const bool d_mx = std::memcmp(base.first.mixed.data(), win.first.mixed.data(), (size_t) N * 4) != 0;
-                    const bool d_qimg = std::memcmp(base.second.data(), win.second.data(), q1_bytes) != 0;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                const bool r97_wmma_qinj = (qinj == 1) &&
+                                           (strata::core::r9700_q4_hc_wmma() || strata::core::r9700_q4_hc_fp16x2());
+                const int r97_wmma_min_t = strata::core::r9700_q4_dense_wmma_min_t();
+#else
+                const bool r97_wmma_qinj = false;
+                const int r97_wmma_min_t = 999999;
+#endif
+                bool have_wmma_base = false;
+                std::vector<float> wb_ro, wb_rs, wb_io, wb_mx;
+                std::vector<uint8_t> wb_q;
+                auto check_tok0 = [&](int tt, const std::vector<float>& ro, const std::vector<float>& rs_v,
+                                      const std::vector<float>& io, const std::vector<float>& mx,
+                                      const std::vector<uint8_t>& qv, const char* tag) {
+                    if (r97_wmma_qinj && tt >= r97_wmma_min_t) {
+                        if (!have_wmma_base) {
+                            const float md_ro = max_diff_x(base.first.r_out, ro, (size_t) D);
+                            const float md_rs = max_diff_x(base.first.rs, rs_v, (size_t) HC);
+                            const float md_io = max_diff_x(base.first.inject, io, (size_t) HC);
+                            const float md_mx = max_diff_x(base.first.mixed, mx, (size_t) N);
+                            if (md_ro != 0.0f || md_rs > 1e-4f || md_io > 5e-2f || md_mx > 5e-2f) {
+                                std::printf("    *** R9700 fast WMMA %s T=%d qinj=%d exceeds tol vs T=1: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e ***\n",
+                                            tag, tt, qinj, md_ro, md_rs, md_io, md_mx);
+                                ++t1_bad;
+                            }
+                            wb_ro.assign(ro.begin(), ro.begin() + D);
+                            wb_rs.assign(rs_v.begin(), rs_v.begin() + HC);
+                            wb_io.assign(io.begin(), io.begin() + HC);
+                            wb_mx.assign(mx.begin(), mx.begin() + N);
+                            wb_q.assign(qv.begin(), qv.begin() + q1_bytes);
+                            have_wmma_base = true;
+                        } else {
+                            const bool d_ro = std::memcmp(wb_ro.data(), ro.data(), (size_t) D * 4) != 0;
+                            const bool d_rs = std::memcmp(wb_rs.data(), rs_v.data(), (size_t) HC * 4) != 0;
+                            const bool d_inj = std::memcmp(wb_io.data(), io.data(), (size_t) HC * 4) != 0;
+                            const bool d_mx = std::memcmp(wb_mx.data(), mx.data(), (size_t) N * 4) != 0;
+                            const bool d_qimg = std::memcmp(wb_q.data(), qv.data(), q1_bytes) != 0;
+                            if (d_ro || d_rs || d_inj || d_mx || d_qimg) {
+                                std::printf("    *** R9700 fast WMMA %s T=%d qinj=%d token 0 DIFFER vs T=%d: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                            tag, tt, qinj, r97_wmma_min_t,
+                                            max_diff_x(wb_ro, ro, (size_t) D), max_diff_x(wb_rs, rs_v, (size_t) HC),
+                                            max_diff_x(wb_io, io, (size_t) HC), max_diff_x(wb_mx, mx, (size_t) N),
+                                            (int) d_qimg);
+                                ++t1_bad;
+                            }
+                        }
+                        return;
+                    }
+                    const bool d_ro = std::memcmp(base.first.r_out.data(), ro.data(), (size_t) D * 4) != 0;
+                    const bool d_rs = std::memcmp(base.first.rs.data(), rs_v.data(), (size_t) HC * 4) != 0;
+                    const bool d_inj = std::memcmp(base.first.inject.data(), io.data(), (size_t) HC * 4) != 0;
+                    const bool d_mx = std::memcmp(base.first.mixed.data(), mx.data(), (size_t) N * 4) != 0;
+                    const bool d_qimg = std::memcmp(base.second.data(), qv.data(), q1_bytes) != 0;
                     if (d_ro || d_rs || d_inj || d_mx || d_qimg) {
-                        std::printf("    *** AoS default T=1 vs T=%d qinj=%d token 0 DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
-                                    tt, qinj,
-                                    max_diff_x(base.first.r_out, win.first.r_out, (size_t) D),
-                                    max_diff_x(base.first.rs, win.first.rs, (size_t) HC),
-                                    max_diff_x(base.first.inject, win.first.inject, (size_t) HC),
-                                    max_diff_x(base.first.mixed, win.first.mixed, (size_t) N),
-                                    d_qimg);
+                        std::printf("    *** AoS default %s T=1 vs T=%d qinj=%d token 0 DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                    tag, tt, qinj,
+                                    max_diff_x(base.first.r_out, ro, (size_t) D),
+                                    max_diff_x(base.first.rs, rs_v, (size_t) HC),
+                                    max_diff_x(base.first.inject, io, (size_t) HC),
+                                    max_diff_x(base.first.mixed, mx, (size_t) N),
+                                    (int) d_qimg);
                         ++t1_bad;
                     }
+                };
+                for (int tt : test_widths) {
+                    auto win = run_read_x(tt, qinj);
+                    check_tok0(tt, win.first.r_out, win.first.rs, win.first.inject, win.first.mixed, win.second,
+                               tt <= T ? "narrow" : "wide");
                 }
             }
             if (max_tw > T) {

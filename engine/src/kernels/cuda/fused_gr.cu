@@ -9346,6 +9346,7 @@ static void wide_gr_ensure_scratch(int dev) {
     } else {
         (void) cudaMemset(s.bar, 0, 64u * sizeof(uint32_t));
         (void) cudaMemset(s.bar_exact, 0, 64u * sizeof(uint32_t));
+        (void) cudaStreamSynchronize(nullptr);
     }
 }
 

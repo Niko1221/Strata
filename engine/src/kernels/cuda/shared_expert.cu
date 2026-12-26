@@ -1253,6 +1253,7 @@ static void rsh_coop_ensure_scratch(int dev) {
         (void) cudaGetLastError();
     } else {
         (void) cudaMemset(s.bar, 0, 64u * sizeof(uint32_t));
+        (void) cudaStreamSynchronize(nullptr);
     }
 }
 
