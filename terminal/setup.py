@@ -7065,9 +7065,6 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
     if older is not None:
         say(f"  Updating the ready-made engine ({older.get('version')} -> {'.'.join(map(str, MIN_ENGINE))} or newer) ...")
         info.replace(eng / "BUILD.json.prev")   # kept for the .previous copy
-    # only fetching one acquires: an engine compiled here or a current ready-made one is answered above, so a
-    # no-download refresh (refresh_untouched_config, STRATA_NO_ACQUIRE) of a model on either still runs
-    acquisition.require("the ready-made engine")
     if is_arm64() and sys.platform.startswith("linux"):
         # a DGX Spark: the release has no flat engine zip for it (and the CUDA 12 engine is x86). The signed feed has the linux-aarch64
         # package when the release carries one; without it the caller compiles (spark/build_engine.sh does the same by hand)

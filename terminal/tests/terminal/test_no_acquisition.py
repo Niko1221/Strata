@@ -304,6 +304,20 @@ class StartNeverAcquiresTests(unittest.TestCase):
             got = self._in_fixture(lambda: setup.get_prebuilt("https://example.invalid/", {"arch": "86"}, "none"))
         self.assertEqual(got, self.root / "engine")
 
+    def test_a_refused_update_keeps_the_installed_engines_build_json(self):
+        """The refusal comes before BUILD.json is renamed to BUILD.json.prev: an out-of-date engine stays installed."""
+        calls = (("cuda", [86], lambda: setup.get_prebuilt("https://example.invalid/", {"arch": "86"}, "none")),
+                 ("hip", ["gfx1100"], lambda: setup.get_prebuilt_hip("https://example.invalid/", {"arch": "gfx1100"})))
+        for backend, archs, call in calls:
+            with self.subTest(backend=backend):
+                meta = {"version": "0.0.1", "source": "prebuilt", "backend": backend, "archs": archs}
+                (self.root / "engine" / "BUILD.json.prev").unlink(missing_ok=True)
+                self._engine(meta)
+                with acquisition.forbidden(), self.assertRaises(acquisition.AcquisitionRefused):
+                    self._in_fixture(call)
+                self.assertEqual(json.loads((self.root / "engine" / "BUILD.json").read_text()), meta)
+                self.assertFalse((self.root / "engine" / "BUILD.json.prev").exists())
+
     def test_an_engine_already_built_for_this_pc_is_no_acquisition(self):
         self._engine({"version": "0.1.90", "source": "local", "archs": [86], "src": "S", "isa_floor": ""})
         with mock.patch.object(setup, "source_hash", lambda parts: "S"), \
