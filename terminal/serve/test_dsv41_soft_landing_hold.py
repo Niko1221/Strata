@@ -1,6 +1,7 @@
 """Tests for native hold=N:ID + hold_brake=M soft-landing thinking budget on strata-dsv41."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -9,6 +10,7 @@ import textwrap
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SERVE_DIR = Path(__file__).resolve().parent
 TERMINAL_DIR = SERVE_DIR.parent
@@ -187,7 +189,20 @@ class Dsv41SoftLandingHoldTests(unittest.TestCase):
                 "FAKE_HOLD_MULTI": str(multi_slots),
             }
             args = ["--model", "m.gguf"] + (["--parallel", str(multi_slots)] if multi_slots > 1 else [])
-            eng = server.StrataEngine(str(exe), args, str(d), None, env)
+            real_popen = server.popen
+
+            def _win_popen(what, cmd, role="engine", **kw):
+                if cmd and cmd[0] == str(exe):
+                    cmd = [sys.executable, *cmd]
+                return real_popen(what, cmd, role=role, **kw)
+
+            patch_popen = (
+                mock.patch.object(server, "popen", side_effect=_win_popen)
+                if os.name == "nt"
+                else contextlib.nullcontext()
+            )
+            with patch_popen:
+                eng = server.StrataEngine(str(exe), args, str(d), None, env)
             try:
                 self.assertTrue(eng.dsv41_engine)
                 self.assertTrue(eng.can_hold)
