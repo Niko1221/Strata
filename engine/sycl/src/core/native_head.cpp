@@ -169,6 +169,27 @@ NativeEmbed::~NativeEmbed() {
         strata::device_alloc_unregister((void *) dev_);
         sycl::free((void *) dev_, dpct::get_in_order_queue()); // the VRAM fallback below
     }
+    if (prefill_buffer_) {
+        strata::device_alloc_unregister(prefill_buffer_);
+        sycl::free(prefill_buffer_, dpct::get_in_order_queue());
+    }
+}
+
+bool NativeEmbed::map_for_prefill() {
+    if (!in_vram() || !bytes_ || prefill_buffer_) return false;
+    auto& q = dpct::get_in_order_queue();
+    void* mapped = nullptr;
+    try {
+        mapped = sycl::malloc_host(bytes_, q);
+        if (!mapped) return false;
+        q.memcpy(mapped, dev_, bytes_).wait_and_throw();
+    } catch (const sycl::exception&) {
+        if (mapped) sycl::free(mapped, q);
+        return false;
+    }
+    prefill_buffer_ = const_cast<void*>(dev_);
+    dev_ = host_ = mapped;
+    return true;
 }
 
 bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,

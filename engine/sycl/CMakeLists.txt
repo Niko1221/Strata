@@ -1075,6 +1075,7 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
       add_test(NAME sycl_q4s_parity COMMAND sycl_q4s_parity)
       set_tests_properties(sycl_q4s_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       if(_q4s_gdn_c16)
+        target_link_libraries(sycl_q4s_parity PRIVATE strata_engine strata_prefill strata_spec)
         add_test(NAME sycl_q4s_partial_parity COMMAND sycl_q4s_parity --partial)
         set_tests_properties(sycl_q4s_partial_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
         add_test(NAME sycl_q4s_resident_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_Q4S_XMX_1PASS=1

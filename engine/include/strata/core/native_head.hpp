@@ -107,8 +107,12 @@ public:
     int type() const { return type_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
+    // SYCL, called once on a single device before any serving graph is captured.
+    bool map_for_prefill();
+    void* prefill_buffer() const { return prefill_buffer_; }
 
 private:
+    void* prefill_buffer_ = nullptr;
     void* host_ = nullptr;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;
