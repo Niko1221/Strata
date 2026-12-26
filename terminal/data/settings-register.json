@@ -19300,6 +19300,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GR_RDNA_Q8_MODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/rdna_gr.cu",
+     "line": 737,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-22",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in RDNA fused_gr raw GGUF Q8_0 mode (0 = lossless W8A32 default; 1..3 = W8A8 sdot4 variants).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GR_REDUCE_ILP",
    "backends": [
     "sycl"
