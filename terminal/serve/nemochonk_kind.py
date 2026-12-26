@@ -193,19 +193,20 @@ def _pack_keys(args: list[str], cfg: dict, mine: list[str]) -> list[str]:
             args = _drop(_drop(args, "--dmtp5"), "--spec-pack")
             if isinstance(drafter, str) and drafter:
                 args = [*args, "--spec-pack", drafter]
-        return _drop(_drop(args, "--vision"), "--vision-mode")
-    if "--dmtp5" not in mine:
-        args = _drop(args, "--dmtp5")
-        if isinstance(drafter, str) and drafter:
-            args = [*args, "--dmtp5", drafter]
-    shard = cfg.get("nemochonk_vision")
-    if "--vision" not in mine:
-        args = _drop(args, "--vision")
-        if "--vision-mode" not in mine:
-            args = _drop(args, "--vision-mode")
-        if isinstance(shard, str) and shard:
-            device = _vision_device_cfg(cfg)
-            args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
+        args = _drop(_drop(args, "--vision"), "--vision-mode")
+    else:
+        if "--dmtp5" not in mine:
+            args = _drop(args, "--dmtp5")
+            if isinstance(drafter, str) and drafter:
+                args = [*args, "--dmtp5", drafter]
+        shard = cfg.get("nemochonk_vision")
+        if "--vision" not in mine:
+            args = _drop(args, "--vision")
+            if "--vision-mode" not in mine:
+                args = _drop(args, "--vision-mode")
+            if isinstance(shard, str) and shard:
+                device = _vision_device_cfg(cfg)
+                args = [*args, "--vision", shard, *(["--vision-mode", device] if ("--vision-mode" not in mine and device in ("cpu", "gpu")) else [])]
     if "--kv-resident" not in mine and cfg.get("kv_resident") is not None:
         args = _drop(args, "--kv-resident")
         try:

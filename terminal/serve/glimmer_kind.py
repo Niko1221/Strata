@@ -77,5 +77,5 @@ def end_ids(tokenizer) -> set[int]:
     return _mk.end_ids(tokenizer)
 
 
-def extra_prompt_tokens(paths) -> int:
-    return _mk.extra_prompt_tokens(paths)
+def extra_prompt_tokens(paths, *, patch_count: int, info: dict | None = None) -> int:
+    return _mk.extra_prompt_tokens(paths, patch_count=patch_count, info=info)

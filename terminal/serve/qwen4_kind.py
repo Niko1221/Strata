@@ -360,7 +360,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         # Never strip --kv-resident when multi-slot (--batch / parallel >= 2) or explicit --kv-resident 0 is requested!
         is_multi_slot = ("--batch" in args) or (int(cfg.get("parallel") or 1) >= 2)
         explicit_off = _explicit_kv_resident_off(cfg, args)
-        if not is_multi_slot and not explicit_off:
+        kr_explicit = isinstance(cfg.get("kv_resident"), int) and not isinstance(cfg.get("kv_resident"), bool) and cfg["kv_resident"] >= 0
+        if not is_multi_slot and not explicit_off and not kr_explicit:
             args = qwen4_family._with_kv_grow(_without(args, ("--kv-resident",)))
     on_strata = main_conv or not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be, **_route(renv))        # the program `strata` (the GGUF builds, Mac tiers, and CUDA/HIP/SYCL main-route tiers): `--vision` is a bare switch there and the reader is the config's "vision" section
     if on_strata and "--vision" in args:
@@ -542,10 +543,11 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     from serve import kqp_default
     args = _with_a2_prefill_default(cfg, args, announce=announce)
     from strata_control import user_args as _ua
-    args = drop_multi_chat_kv_resident(cfg, args, mine=_ua.capture(cfg))
+    mine = _ua.capture(cfg)
+    args = drop_multi_chat_kv_resident(cfg, args, mine=mine)
     kr_cfg = cfg.get("kv_resident")
-    if isinstance(kr_cfg, int) and not isinstance(kr_cfg, bool) and kr_cfg == 0 and "--kv-resident" not in args:
-        args = list(args) + ["--kv-resident", "0"]
+    if "--kv-resident" not in mine and isinstance(kr_cfg, int) and not isinstance(kr_cfg, bool) and kr_cfg >= 0:
+        args = _without(args, ("--kv-resident",)) + ["--kv-resident", str(kr_cfg)]
     args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
     return with_windows_vram_rule(cfg, args, announce=announce)
 

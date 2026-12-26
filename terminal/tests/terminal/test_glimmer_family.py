@@ -154,6 +154,11 @@ def test_primary_unsloth_quants_and_vision_device_rule():
     assert fam.vision_device(32, choice="cpu") == "cpu"
 
 
+def test_glimmer_kind_extra_prompt_tokens_forwards_patch_count_and_info():
+    from serve import glimmer_kind, muse_kind
+    assert glimmer_kind.extra_prompt_tokens([], patch_count=3, info=None) == muse_kind.extra_prompt_tokens([], patch_count=3, info=None)
+
+
 def test_mcp_catalog_pictures_and_cli_integration(tmp_path, monkeypatch):
     import importlib.util
     from strata_control import pictures

@@ -756,8 +756,9 @@ def _unpinned_models(rows: list[dict], problems: list[str] | None = None,
                     ep = Path(sel["engram_path"])
                     if ep.is_file():
                         files_list.append({"role": "engram", "name": ep.name, "path": str(ep), "bytes": ep.stat().st_size, "verified": "not_pinned"})
-                if mtp_rows:
-                    d0 = mtp_rows[0]
+                default_mtp_rows = [m for m in mtp_rows if hy4_gguf.is_default_dfly_candidate(m["path"])]
+                if default_mtp_rows:
+                    d0 = default_mtp_rows[0]
                     files_list.append({"role": "mtp", "name": d0["name"], "path": d0["path"], "bytes": d0["bytes"], "verified": d0["verified"]})
                 if mmproj_rows:
                     v0 = mmproj_rows[0]

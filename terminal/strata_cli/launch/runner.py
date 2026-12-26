@@ -403,15 +403,27 @@ def apply_nemochonk_choices(cfg: dict, args: list, s: S.LaunchSettings) -> dict:
             del args[at:at + (2 if takes_value and at + 1 < len(args) and not args[at + 1].startswith("--") else 1)]
 
     mtp_choice = S.nemochonk_mtp_choice(s)
-    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5]` (nemochonk_fit.METAL_ENGINE_FLAGS): nothing else is written
+    if str(cfg.get("backend") or "").lower() == "metal":      # the Mac engine takes `--model PACK --ctx N [--spec-pack DMTP5] [--kv-resident N] [--kv-grow|--no-kv-grow]` (nemochonk_fit.METAL_ENGINE_FLAGS)
+        mf = NFIT.METAL_ENGINE_FLAGS
         if s.context:
-            put(NFIT.METAL_ENGINE_FLAGS["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
+            put(mf["ctx"], str(max(NFIT.MIN_CONTEXT, min(int(s.context), NF.MAX_CONTEXT))))
         for gone in ("--mtp", "--mtp-depth", "--mtp-dir", "--mtp-gguf", "--mmproj", "--elastic", "--kv", "--gpus", "--gpu-ids", "--promote", "--dmtp5"):
             drop(gone)
         for key in (NF.VISION_CONFIG_KEY, NF.VISION_DEVICE_KEY, NF.VISION_RAM_KEY):
             cfg.pop(key, None)
+        if getattr(s, "kv_resident", None) is not None:
+            put(mf["kv_resident"], str(int(s.kv_resident)))
+            cfg["kv_resident"] = int(s.kv_resident)
+        if getattr(s, "kv_grow", None) is True:
+            args[:] = [a for a in args if a not in (mf["kv_grow"], mf["no_kv_grow"])]
+            args.append(mf["kv_grow"])
+            cfg["kv_grow"] = True
+        elif getattr(s, "kv_grow", None) is False:
+            args[:] = [a for a in args if a not in (mf["kv_grow"], mf["no_kv_grow"])]
+            args.append(mf["no_kv_grow"])
+            cfg["kv_grow"] = False
         if mtp_choice == "off":                               # drafting is on by default on a Mac (NF.DEFAULT_DMTP5_METAL): the key (serve writes --spec-pack from it) goes only when it is turned off
-            drop(NFIT.METAL_ENGINE_FLAGS["dmtp5"])
+            drop(mf["dmtp5"])
             cfg.pop(NF.DMTP5_CONFIG_KEY, None)
         cfg["args"] = args
         return cfg
@@ -582,6 +594,7 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
             put("--vision-device", s.vision)
         if getattr(s, "kv_resident", None) is not None:
             put("--kv-resident", str(int(s.kv_resident)))
+            cfg["kv_resident"] = int(s.kv_resident)
         if getattr(s, "kv_grow", None) is True:
             args[:] = [a for a in args if a not in ("--kv-grow", "--no-kv-grow")]
             args.append("--kv-grow")
@@ -624,11 +637,17 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         cfg["args"] = args
         return cfg
     kv = s.kv or ("int8" if (s.context or 32768) > 8192 else "fp16")
-    if cfg.get("arch") == "hy4-flash":                         # the engine reads its format from STRATA_HY4_FLASH_KV
+    if cfg.get("arch") == "hy4-flash":                         # the engine reads its format from STRATA_HY4_FLASH_KV (and --kv / HY4_KV_Q8 on HIP/SYCL)
         if s.kv:
             from strata_control.hy4_flash import KV_FORMATS
             cfg.setdefault("env", {})["STRATA_HY4_FLASH_KV"] = KV_FORMATS.get(s.kv, s.kv)
             cfg["kv"] = s.kv
+            be_h = str(cfg.get("backend") or "").strip().lower()
+            if be_h == "hip":
+                put("--kv", "q8" if s.kv == "int8" else "fp16")
+                cfg["env"]["HY4_KV_Q8"] = "1" if s.kv == "int8" else "0"
+            elif be_h == "sycl":
+                put("--kv", "q8_0" if s.kv == "int8" else "fp16")
     elif "--kv" in args or s.kv:
         put("--kv", kv)
     if cfg.get("arch") == "hy4-flash":

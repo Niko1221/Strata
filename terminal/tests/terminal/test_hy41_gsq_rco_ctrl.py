@@ -340,11 +340,11 @@ class FourBackendEngramWiringTests(unittest.TestCase):
                 root = Path(d)
                 trunk = root / "2.25.gguf"
                 ngram = root / "ngram.gguf"
-                dfly = root / ("dfly-BF16.gguf" if backend == "hip" else "dfly-Q8_0.gguf")
+                dfly = root / "dfly-Q8_0.gguf"
                 mmproj = root / "mmproj-Hy4.1-flash-bf16.gguf"
                 trunk.write_bytes(make_hy41_trunk((41, 16, 17, 22, 18)))
                 ngram.write_bytes(make_engram_gguf(30))
-                dfly.write_bytes(make_dfly_gguf(30 if backend == "hip" else 8))
+                dfly.write_bytes(make_dfly_gguf(8))
                 mmproj.write_bytes(make_mmproj_gguf())
                 exe = self._make_backend_exe(root, backend, exe_name=exe_name)
 
@@ -378,8 +378,11 @@ class FourBackendEngramWiringTests(unittest.TestCase):
                 self.assertEqual(cfg["args"][cfg["args"].index("--vision-mode") + 1], want_vmode)
                 if backend == "sycl":
                     self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], "dfly21")
+                    self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "q8_0")
                 elif backend == "hip":
                     self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], "dfly2.1")
+                    self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "q8")
+                    self.assertEqual(cfg["env"]["HY4_KV_Q8"], "1")
 
                 # _autocorrect_shape_config MUST NOT corrupt arch="hy4-flash" GGUF configs that carry --engram!
                 cfg_copy = json.loads(json.dumps(cfg))
@@ -408,6 +411,11 @@ class FourBackendEngramWiringTests(unittest.TestCase):
                     updated = apply_choices(cfg, S.LaunchSettings(family="hy4-flash", context=65536, kv="fp16", vision="off"))
                     self.assertEqual(updated["args"][updated["args"].index("--context") + 1], "65536")
                     self.assertEqual(updated["env"]["STRATA_HY4_FLASH_KV"], "f16")
+                    if backend == "hip":
+                        self.assertEqual(updated["args"][updated["args"].index("--kv") + 1], "fp16")
+                        self.assertEqual(updated["env"]["HY4_KV_Q8"], "0")
+                    elif backend == "sycl":
+                        self.assertEqual(updated["args"][updated["args"].index("--kv") + 1], "fp16")
                     self.assertNotIn("--vision-shard", updated["args"])
                     self.assertIn("--engram", updated["args"])
 
@@ -932,7 +940,11 @@ class VerifierRegressionTests(unittest.TestCase):
                     roles = {f["name"]: f["role"] for f in scan_res["files"]}
                     self.assertEqual(roles[fname], "mtp")
                     b_roles = {f["role"]: Path(f["path"]).name for f in scan_res["builds"][0]["files"]}
-                    self.assertEqual(b_roles["mtp"], fname)
+                    if mat_name == "Q8_0":
+                        self.assertEqual(b_roles["mtp"], fname)
+                    else:
+                        # Owner policy: never auto-attach dfly-BF16.gguf as default drafter
+                        self.assertNotIn("mtp", b_roles)
 
                 # 3) All 4 backends accept the compact drafter, mark drafting=dfly2.1, default K=5, and emit exact CLI flag!
                 backend_specs = (
@@ -956,8 +968,10 @@ class VerifierRegressionTests(unittest.TestCase):
                     if bname == "metal":
                         gpu["unified_gb"] = 128.0
                     comp = Computer(ram_gb=128.0, engine_vendor=vendor, gpus=[gpu])
+                    # Q8 drafters auto-discover; BF16 drafters require explicit --dfly-model (owner policy: never auto-select BF16).
                     st = S.LaunchSettings(family="hy4-flash", model_path=str(root), pack_path=str(pack),
-                                          engine_path=str(exe), vision="off")
+                                          engine_path=str(exe), vision="off",
+                                          dfly_model=(str(dfly) if mat_name != "Q8_0" else None))
                     with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
                          mock.patch.object(hy4_flash, "available_vram_gib", return_value=30.0), \
                          mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
@@ -973,6 +987,100 @@ class VerifierRegressionTests(unittest.TestCase):
                     srv_args = server.engine_args(cfg, str(exe), announce=False)
                     self.assertEqual(srv_args[srv_args.index("--draft") + 1], want_flag)
                     self.assertEqual(Path(srv_args[srv_args.index("--draft-model") + 1]).resolve(), dfly.resolve())
+
+    def test_q8_only_dfly_default_and_hip_sycl_set_flag_guards(self):
+        """Owner Q8-only DFly default + #95 P1-7 HIP/SYCL --set flag guard & translation."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            trunk = root / "2.25.gguf"
+            ngram = root / "ngram.gguf"
+            dfly_bf16 = root / "dfly-BF16.gguf"
+            trunk.write_bytes(make_hy41_trunk((41, 16, 17, 22, 18)))
+            ngram.write_bytes(make_engram_gguf(30))
+            dfly_bf16.write_bytes(make_dfly_gguf(30))
+
+            # Lone dfly-BF16.gguf is NEVER auto-selected (owner rule).
+            self.assertIsNone(hy4_gguf.find_local_dfly(root, exclude=trunk))
+            # Adding dfly-Q8_0.gguf auto-selects dfly-Q8_0.gguf (never dfly-BF16.gguf).
+            dfly_q8 = root / "dfly-Q8_0.gguf"
+            dfly_q8.write_bytes(make_dfly_gguf(8))
+            self.assertEqual(hy4_gguf.find_local_dfly(root, exclude=trunk).resolve(), dfly_q8.resolve())
+            # Companion download catalog only contains Q8_0 (never BF16).
+            self.assertEqual(hy4_gguf.DFLY_FILE, "Hy4.1-flash-DFly2.1-Q8_0.gguf")
+            self.assertFalse(any("bf16" in k.lower() and "dfly" in k.lower() for k in hy4_gguf.COMPANION_FILES))
+
+            # HIP --set flag translation (--temp -> --temperature, --conversation-cache-mib -> --conversation-cache-gib) and guard
+            hip_exe = root / "strata-hy4"
+            hip_exe.write_bytes(b"\0arch=hy4flash format=gguf\0HY4_KV_Q8\0dfly2.1\0")
+            hip_exe.chmod(0o755)
+            hip_comp = Computer(ram_gb=128.0, engine_vendor="amd", gpus=[{"index": 0, "vendor": "amd", "vram_gb": 32.0, "usable": True}])
+            s_hip = S.LaunchSettings(family="hy4-flash", model_path=str(trunk), engine_path=str(hip_exe),
+                                     extra={"--temp": "0.8", "--conversation-cache-mib": "2048"})
+            with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+                 mock.patch.object(hy4_flash, "available_vram_gib", return_value=30.0):
+                hy4_flash.defaults(s_hip, hip_comp, HERE)
+            self.assertNotIn("--temp", s_hip.extra)
+            self.assertEqual(s_hip.extra["--temperature"], "0.8")
+            self.assertNotIn("--conversation-cache-mib", s_hip.extra)
+            self.assertEqual(s_hip.extra["--conversation-cache-gib"], "2")
+
+            for bad_hip in ("--greedy", "--repeat-penalty", "--repeat-last", "--conversation-cache-slots"):
+                s_bad = S.LaunchSettings(family="hy4-flash", model_path=str(trunk), engine_path=str(hip_exe), extra={bad_hip: "1"})
+                with self.assertRaises(ValueError, msg=bad_hip):
+                    hy4_flash.defaults(s_bad, hip_comp, HERE)
+
+            # SYCL --set flag guard
+            sycl_exe = root / "strata-hy4-sycl"
+            sycl_exe.write_bytes(b"\0strata-hy4-sycl\0backend=sycl\0formats=gguf\0kv=fp16,q8_0\0dfly21\0")
+            sycl_exe.chmod(0o755)
+            sycl_comp = Computer(ram_gb=128.0, engine_vendor="intel", gpus=[{"index": 0, "vendor": "intel", "vram_gb": 32.0, "usable": True}])
+            for bad_sycl in ("--temp", "--top-k", "--greedy", "--repeat-penalty", "--conversation-cache-mib"):
+                s_bad = S.LaunchSettings(family="hy4-flash", model_path=str(trunk), engine_path=str(sycl_exe), extra={bad_sycl: "1"})
+                with self.assertRaises(ValueError, msg=bad_sycl):
+                    hy4_flash.defaults(s_bad, sycl_comp, HERE)
+
+            # Defense-in-depth in hy4_kind.engine_args for saved HIP/SYCL configs carrying legacy CUDA flags
+            hip_saved = {"arch": "hy4-flash", "backend": "hip", "exe": str(hip_exe),
+                         "args": ["--native", str(trunk), "--temp", "0.7", "--conversation-cache-mib", "3072", "--greedy", "--repeat-penalty", "1.1"]}
+            hip_out = server.engine_args(hip_saved, str(hip_exe), announce=False)
+            self.assertEqual(hip_out[hip_out.index("--temperature") + 1], "0.7")
+            self.assertEqual(hip_out[hip_out.index("--conversation-cache-gib") + 1], "3")
+            for gone in ("--temp", "--conversation-cache-mib", "--greedy", "--repeat-penalty"):
+                self.assertNotIn(gone, hip_out)
+
+            sycl_saved = {"arch": "hy4-flash", "backend": "sycl", "exe": str(sycl_exe),
+                          "args": ["--native", str(trunk), "--temp", "0.7", "--greedy", "--conversation-cache-mib", "2048"]}
+            sycl_out = server.engine_args(sycl_saved, str(sycl_exe), announce=False)
+            for gone in ("--temp", "--greedy", "--conversation-cache-mib"):
+                self.assertNotIn(gone, sycl_out)
+
+            # #105 P1-1: --family hy4-flash --model-path <2.25.gguf|IQ2_CH> detects actual quant (never forces Q4_K_M),
+            # and --custom-label preserves explicit --family.
+            parser = argparse.ArgumentParser()
+            launch_cmd.add_parsers(parser.add_subparsers())
+            ns_225 = parser.parse_args(["launch", "--family", "hy4-flash", "--model-path", str(trunk)])
+            s_225, _ = launch_cmd.settings_from_args(ns_225, catalog(root=root))
+            self.assertEqual(s_225.family, "hy4-flash")
+            self.assertEqual(s_225.model, "GSQ-RCO-2.25")
+            iq2_file = root / "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf"
+            iq2_file.write_bytes(make_hy41_trunk((16, 18)))
+            ns_iq2 = parser.parse_args(["launch", "--family", "hy4-flash", "--model-path", str(iq2_file)])
+            s_iq2, _ = launch_cmd.settings_from_args(ns_iq2, catalog(root=root))
+            self.assertEqual(s_iq2.model, "IQ2_CH")
+            ns_lbl = parser.parse_args(["launch", "--family", "hy4-flash", "--model-path", str(trunk), "--custom-label", "MyHy4"])
+            s_lbl, _ = launch_cmd.settings_from_args(ns_lbl, catalog(root=root))
+            self.assertEqual(s_lbl.family, "hy4-flash")
+            self.assertEqual(s_lbl.custom_label, "MyHy4")
+
+            # #105 P2-2: draft_tokens=None never emits '--draft-max None' (defaults to 5).
+            pack_d = root / "pack_p22"
+            pack_d.mkdir()
+            (pack_d / "tokenizer").mkdir()
+            s_none_k = S.LaunchSettings(family="hy4-flash", model_path=str(trunk), pack_path=str(pack_d),
+                                        engine_path=str(hip_exe), dfly_model=str(dfly_q8), draft_tokens=None, expert_vram=16.0)
+            with mock.patch.object(hy4_flash, "missing_pack", return_value=[]):
+                cfg_k = hy4_flash.config(s_none_k, HERE)
+            self.assertEqual(cfg_k["args"][cfg_k["args"].index("--draft-max") + 1], "5")
 
 
 if __name__ == "__main__":

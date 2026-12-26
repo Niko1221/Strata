@@ -39,18 +39,27 @@ def stamp(path: Path, tool: str, *, version: int | None = None, source: dict | N
 
 #: chunk size for streaming full-file SHA-256 (C3, #8719)
 IDENTITY_CHUNK = 8 << 20
-_IDENTITY_CACHE: dict[tuple[str, int, int], str] = {}
+#: files smaller than this are hashed directly instead of trusting stat metadata (guards same-size, same-mtime overwrites)
+_CACHE_MIN_BYTES = 64 << 20
+_IDENTITY_CACHE: dict[tuple[str, int, int, bytes, bytes], str] = {}
 
 
 def full_sha256(path: Path) -> str:
-    """Compute full SHA-256 of `path`, cached by `(abs_path, size, mtime_ns)` for repeat calls."""
+    """Compute full SHA-256 of `path`, caching large files (>= 64 MiB) by `(abs_path, size, mtime_ns, head4k, tail4k)`."""
     import hashlib
     p = Path(path)
     st = p.stat()
-    key = (str(p.resolve()), int(st.st_size), int(st.st_mtime_ns))
-    cached = _IDENTITY_CACHE.get(key)
-    if cached is not None:
-        return cached
+    size = int(st.st_size)
+    key = None
+    if size >= _CACHE_MIN_BYTES:
+        with open(p, "rb") as f:
+            head = f.read(4096)
+            f.seek(max(0, size - 4096))
+            tail = f.read(4096)
+        key = (str(p.resolve()), size, int(st.st_mtime_ns), head, tail)
+        cached = _IDENTITY_CACHE.get(key)
+        if cached is not None:
+            return cached
     h = hashlib.sha256()
     with open(p, "rb") as f:
         while True:
@@ -59,9 +68,10 @@ def full_sha256(path: Path) -> str:
                 break
             h.update(blk)
     digest = h.hexdigest()
-    if len(_IDENTITY_CACHE) > 256:
-        _IDENTITY_CACHE.clear()
-    _IDENTITY_CACHE[key] = digest
+    if key is not None:
+        if len(_IDENTITY_CACHE) > 256:
+            _IDENTITY_CACHE.clear()
+        _IDENTITY_CACHE[key] = digest
     return digest
 
 

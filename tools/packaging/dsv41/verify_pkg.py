@@ -173,6 +173,12 @@ def check(folder: Path, *, run: bool = True, notes: list[str] | None = None) -> 
         env = dict(os.environ)
         if os.name != "nt":
             env["LD_LIBRARY_PATH"] = str(folder) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+        else:
+            lib_dirs = ec.package_lib_dirs(folder)
+            rocm_bin = folder / "rocm" / "bin"
+            if rocm_bin.is_dir() and str(rocm_bin) not in lib_dirs:
+                lib_dirs.append(str(rocm_bin))
+            env["PATH"] = os.pathsep.join(lib_dirs + ([env["PATH"]] if env.get("PATH") else []))
         try:
             out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=60, env=env, cwd=folder, errors="replace")
             first = (out.stdout.strip().splitlines() or [""])[0]

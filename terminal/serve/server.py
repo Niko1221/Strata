@@ -5190,7 +5190,12 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                   "(set --spec in user_args or via `strata launch --set spec=...` to pin it)", flush=True)
         return args
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
-        return hy4_kind.engine_args(cfg, exe, announce=announce)
+        hy_args = hy4_kind.engine_args(cfg, exe, announce=announce)
+        if cfg.get("arch") == "hy4-flash" and str(cfg.get("backend") or "cuda").strip().lower() == "cuda":
+            engine_exe = exe or cfg.get("exe")
+            hy_args = conversation_cache_budget_args(hy_args, engine_exe, announce, cwd=cfg.get("cwd"), min_mib=0)
+            hy_args = conversation_cache_min_tokens_args(hy_args, engine_exe)
+        return hy_args
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
         return inkling_kind.engine_args(cfg, exe, announce=announce)
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
@@ -6273,11 +6278,15 @@ class Service:
                 self.parser_cls = hytk.HyOutputParser
                 self._force_text = hytk.to_hy_force
                 print(f"[strata] hy4-flash markers: suffix {suffix!r} (read from the chat template)", flush=True)
-            # The turn ends on the template's own hy_end, which is this model's eos. Named here rather than
-            # left to end_token_ids, which looks for Qwen's <|im_end|> and would not find one.
+            # The turn ends on the template's own hy_end, which is this model's eos (plus <｜hy_EOT｜> 120008 and tagged literals).
             eos = (getattr(self.tok, "special_ids", None) or {}).get("eos", None)
+            hy_ends = hy4_kind.end_ids(self.tok) if hasattr(self.tok, "encode") else set()
             if eos is not None:
-                self.stop_ids = (set(self.stop_ids) | {int(eos)}) if self.hy4 else {int(eos)}
+                self.stop_ids = (set(self.stop_ids) | {int(eos)} | hy_ends) if self.hy4 else ({int(eos)} | hy_ends)
+            elif hy_ends:
+                self.stop_ids = set(self.stop_ids) | hy_ends
+            if not self.hy4:
+                self.literals = literal_tags(list(getattr(self.tok, "control_tokens", ())) + hy4_kind.literal_tags(self.tok))
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
         if family == "deepseek41":                            # DeepSeek-V4.1-Flash-1214: parallel DSML tool calls, thinking ON, EOS id 1
@@ -6607,7 +6616,7 @@ class Service:
         if not self.strict_model:
             if any(n.startswith(asked_l + "-") for n in loaded_l):
                 return None
-            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l in nemochonk_kind.MODEL_IDS) or (getattr(self, "muse", False) and asked_l == muse_kind.ARCH):
+            if ((self.hy4 or getattr(self, "family", None) == "hy4-flash") and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l in nemochonk_kind.MODEL_IDS) or (getattr(self, "muse", False) and asked_l == muse_kind.ARCH):
                 return None
         is_strata_id = self.is_strata_model_id(asked_l)
         if not self.strict_model and not is_strata_id:
@@ -6666,7 +6675,8 @@ class Service:
                     if not any(flag in spawn[1] for flag in flags):
                         return False
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        hy4_inline = self.hy4 or (getattr(self, "model_arch", None) == "hy4-flash" and getattr(self, "backend", None) in ("hip", "sycl"))
+        return bool((hy4_inline or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -7508,11 +7518,12 @@ class Service:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
         self.shared = clean_shared_defaults(
             defaults,
-            hy4=self.hy4,
+            hy4=(self.hy4 or getattr(self, "model_arch", None) == "hy4-flash" or getattr(self, "family", None) == "hy4-flash"),
             qwen4=(getattr(self, "family", None) == "qwen4"),
             ling32=getattr(self, "ling32", False),
             nemochonk=getattr(self, "nemochonk", False),
             muse=getattr(self, "muse", False),
+            dsv41=(getattr(self, "dsv41", False) or getattr(self, "family", None) == "deepseek41"),
         )
         if self.shared_path:
             try:
@@ -8187,7 +8198,8 @@ class Service:
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         extra_img_tokens = 0
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
+        hy4_inline_images = (self.hy4 or (getattr(self, "model_arch", None) == "hy4-flash" and getattr(self, "backend", None) in ("hip", "sycl"))) and not isinstance(self.vision, Hy4FlashPictures)
+        if images and (hy4_inline_images or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else muse_kind if getattr(self, "muse", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
@@ -13318,7 +13330,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
-    if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
+    hy4_backend = str(cfg.get("backend") or "").strip().lower()
+    if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata" and hy4_backend not in ("hip", "sycl"):
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
     # Opt-in OpenCC Simplified<->Traditional output & tool-display filter: --opencc / config "opencc" / $STRATA_OPENCC / opencc.txt.
@@ -13459,7 +13472,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg["reasoning_effort"] = qwen4_kind.effort_default(cfg)
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
-            svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}, hy4=hy4_kind.is_hy4(cfg), qwen4=qwen4_kind.is_qwen4(cfg), ling32=ling32_kind.is_ling32(cfg), nemochonk=nemochonk_kind.is_nemochonk(cfg), muse=svc.muse).get("reasoning_effort")
+            svc.config_effort = clean_shared_defaults(
+                {"reasoning_effort": cfg["reasoning_effort"]},
+                hy4=(hy4_kind.is_hy4(cfg) or cfg.get("arch") == "hy4-flash" or svc.model_arch == "hy4-flash"),
+                qwen4=qwen4_kind.is_qwen4(cfg),
+                ling32=ling32_kind.is_ling32(cfg),
+                nemochonk=nemochonk_kind.is_nemochonk(cfg),
+                muse=svc.muse,
+                dsv41=(getattr(svc, "dsv41", False) or dsv41_kind.is_dsv41(cfg)),
+            ).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
     line = thinking_level_line(svc.config_effort, svc.inkling, level_source)
@@ -13638,11 +13659,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         svc.shared = load_shared_settings(
             svc.shared_path,
-            hy4=svc.hy4,
+            hy4=(svc.hy4 or svc.model_arch == "hy4-flash" or getattr(svc, "family", None) == "hy4-flash"),
             qwen4=(getattr(svc, "family", None) == "qwen4"),
             ling32=getattr(svc, "ling32", False),
             nemochonk=getattr(svc, "nemochonk", False),
             muse=svc.muse,
+            dsv41=(getattr(svc, "dsv41", False) or getattr(svc, "family", None) == "deepseek41" or dsv41_kind.is_dsv41(cfg)),
         )   # #4933/#11077: one unknown key no longer clears the rest; honor loaded model family levels
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +

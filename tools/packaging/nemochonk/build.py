@@ -151,11 +151,11 @@ def archs_without_kernels(rocm: Path, archs) -> list[str]:
 
 def engine_source(backend: str, src: Path, dialect: str | None, platform: str = "") -> tuple[Path, str | None]:
     """The CMake source folder and dialect of each backend's shipped engine:
-      cuda / hip / cpu - engine/src/nemochonk (the ncx runtime or the pack's strata-nemochonk, by cmake_dialect / cmake_target);
-      hip on Linux     - engine/src/nemochonk/hip (dialect "hip", target ncx) when the tree has it;
-      sycl             - engine/src/nemochonk/sycl/ncsy (dialect "ncsy", target ncsy) when the tree has it; the pack's NEMOCHONK_SYCL build otherwise (never shipped: its SYCL files are not
-                         the forward pass nc-sycl checked);
-      metal            - no CMake (engine/src/nemochonk/pack/metal/build_mac.sh).
+      cuda / cpu           - engine/src/nemochonk (the ncx runtime or the pack's strata-nemochonk, by cmake_dialect / cmake_target);
+      hip (Linux/Windows)  - engine/src/nemochonk/hip (dialect "hip", target ncx) when the tree has it;
+      sycl                 - engine/src/nemochonk/sycl/ncsy (dialect "ncsy", target ncsy) when the tree has it; the pack's NEMOCHONK_SYCL build otherwise (never shipped: its SYCL files are not
+                             the forward pass nc-sycl checked);
+      metal                - no CMake (engine/src/nemochonk/pack/metal/build_mac.sh).
     An explicit --dialect pack / pr keeps the old meaning (the root CMake) for every backend."""
     if backend == "sycl" and dialect in (None, "ncsy"):
         ncsy = ncsy_source(src)
@@ -164,10 +164,10 @@ def engine_source(backend: str, src: Path, dialect: str | None, platform: str = 
         if dialect == "ncsy":
             raise SystemExit(f"--dialect ncsy: no nc-sycl engine in {Path(src).joinpath(*NCSY_DIR)} (CMakeLists.txt with add_executable(ncsy ...))")
     if backend == "hip" and dialect in (None, "hip"):
-        if platform.startswith("linux") and has_option(Path(src) / HIP_DIR, "add_executable(ncx "):
+        if platform.startswith(("linux", "windows")) and has_option(Path(src) / HIP_DIR, "add_executable(ncx "):
             return Path(src) / HIP_DIR, "hip"
         if dialect == "hip":
-            raise SystemExit(f"--dialect hip: Linux only, and it needs {Path(src) / HIP_DIR} (CMakeLists.txt with add_executable(ncx ...))")
+            raise SystemExit(f"--dialect hip: Linux/Windows only, and it needs {Path(src) / HIP_DIR} (CMakeLists.txt with add_executable(ncx ...))")
     return src, dialect
 
 
@@ -393,6 +393,8 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         package_cmd += ["--tree"]
     build_json = {"version": ver, "source": "tools/packaging/nemochonk/build.py", "backend": backend, "variant": variant, "shape": SHAPE, "platform": platform, "archs": cmake_archs,
                   "manifest_archs": manifest_archs, "build_id": build_id, "model_family": MODEL_FAMILY, "toolkit": toolkit, "ptx_mxf4": bool(ptx_mxf4), "cmake_dialect": dialect, "commit": commit}
+    if platform.startswith("windows") and backend == "hip":
+        build_json["lib_dirs"] = ["rocm/bin"]
     return Plan(version=ver, platform=platform, backend=backend, variant=variant, program=exe, build_dir=str(build), out=str(outdir), configure=cfg, build=build_cmd,
                 package=package_cmd, manifest_archs=manifest_archs, cmake_archs=cmake_archs, min_driver=({"nvidia": MIN_DRIVER[variant]} if backend == "cuda" else {}),
                 build_id=build_id, commit=commit, target=target, built=built, source_dir=str(src), build_json=build_json, notes=notes, spark=spark, dialect=dialect, version_line_prefix=f"{PROGRAM} {ver}")
@@ -457,7 +459,7 @@ def stage_windows_hip_rocm(stage: Path, rocm: Path, archs: list[str], exe: Path)
     rocm_dlls = {p.name.lower(): p for p in rbin.glob("*.dll")}
     objdump = shutil.which("llvm-objdump") or shutil.which("objdump") or ""
     if not objdump:
-        for cand in (rocm / "llvm" / "bin" / "llvm-objdump.exe", rocm / "bin" / "llvm-objdump.exe"):
+        for cand in (rocm / "lib" / "llvm" / "bin" / "llvm-objdump.exe", rocm / "llvm" / "bin" / "llvm-objdump.exe", rocm / "bin" / "llvm-objdump.exe"):
             if cand.is_file():
                 objdump = str(cand)
                 break
@@ -520,7 +522,8 @@ def stage_windows_hip_rocm(stage: Path, rocm: Path, archs: list[str], exe: Path)
         kp_dst = stage / "rocm" / ".kpack"
         kp_dst.mkdir(parents=True, exist_ok=True)
         for arch in archs:
-            for f in sorted(kpack_src.glob(f"*_{arch}.kpack")):
+            matches = sorted(kpack_src.glob(f"blas_lib*_{arch}.kpack")) or sorted(kpack_src.glob(f"*_{arch}.kpack"))
+            for f in matches:
                 shutil.copy2(f, kp_dst / f.name)
 
 
@@ -575,17 +578,29 @@ def execute(plan: Plan, args) -> int:
             os.environ[key] = str(rocm)
         prefix = rocm.as_posix()
         if plan["dialect"] == "hip":          # AMD's clang for the host code too (g++ cannot compile ROCm 7.10's hip_bf16.h); the TheRock wheels need the device library path
-            if not shutil.which("patchelf"):
-                raise SystemExit("build.py: patchelf is not on PATH (a Linux HIP package gets RUNPATH $ORIGIN on every bundled library)")
-            missing = archs_without_kernels(rocm, plan["manifest_archs"])
-            if missing:
-                raise SystemExit(f"build.py: {rocm} has no rocBLAS kernels for {', '.join(missing)}: use the ROCm wheels of this card family")
             os.environ.setdefault("HIP_PLATFORM", "amd")      # the wheels' hip-config.cmake stops without it
-            clang = rocm / "llvm" / "bin"
-            plan["configure"] += [f"-DCMAKE_C_COMPILER={clang}/clang", f"-DCMAKE_CXX_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm}",
-                                  f"-DCMAKE_HIP_FLAGS=--rocm-path={rocm} --rocm-device-lib-path={rocm}/lib/llvm/amdgcn/bitcode"]
-            if (rocm / "lib" / "rocm_sysdeps").is_dir():
-                prefix += f";{prefix}/lib/rocm_sysdeps"
+            if plat.startswith("linux"):
+                if not shutil.which("patchelf"):
+                    raise SystemExit("build.py: patchelf is not on PATH (a Linux HIP package gets RUNPATH $ORIGIN on every bundled library)")
+                missing = archs_without_kernels(rocm, plan["manifest_archs"])
+                if missing:
+                    raise SystemExit(f"build.py: {rocm} has no rocBLAS kernels for {', '.join(missing)}: use the ROCm wheels of this card family")
+                clang = rocm / "llvm" / "bin"
+                plan["configure"] += [f"-DCMAKE_C_COMPILER={clang}/clang", f"-DCMAKE_CXX_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER={clang}/clang++", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm}",
+                                      f"-DCMAKE_HIP_FLAGS=--rocm-path={rocm} --rocm-device-lib-path={rocm}/lib/llvm/amdgcn/bitcode"]
+                if (rocm / "lib" / "rocm_sysdeps").is_dir():
+                    prefix += f";{prefix}/lib/rocm_sysdeps"
+            elif plat.startswith("windows"):
+                clang_dir = next((d for d in (rocm / "lib" / "llvm" / "bin", rocm / "llvm" / "bin", rocm / "bin") if (d / "clang++.exe").is_file()), rocm / "lib" / "llvm" / "bin")
+                os.environ["PATH"] = str(rocm / "bin") + os.pathsep + str(clang_dir) + os.pathsep + os.environ.get("PATH", "")
+                bitcode = rocm / "lib" / "llvm" / "amdgcn" / "bitcode"
+                plan["configure"] += [
+                    f"-DCMAKE_C_COMPILER={(clang_dir / 'clang.exe').as_posix()}",
+                    f"-DCMAKE_CXX_COMPILER={(clang_dir / 'clang++.exe').as_posix()}",
+                    f"-DCMAKE_HIP_COMPILER={(clang_dir / 'clang++.exe').as_posix()}",
+                    f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm.as_posix()}",
+                    f"-DCMAKE_HIP_FLAGS=--rocm-path={rocm.as_posix()} --rocm-device-lib-path={bitcode.as_posix()}",
+                ]
         plan["configure"] += [f"-DCMAKE_PREFIX_PATH={prefix}"]
     build = Path(plan["build_dir"])
     out = Path(plan["out"])
@@ -634,7 +649,7 @@ def execute(plan: Plan, args) -> int:
                     if f.is_file() and not f.is_symlink():
                         sh(["patchelf", "--set-rpath", "$ORIGIN", str(f)])
         elif plat.startswith("windows") and backend == "hip":
-            arch_list = [a for a in str(plan.get("cmake_archs") or "").split(";") if a]
+            arch_list = list(plan["manifest_archs"])
             stage_windows_hip_rocm(stage, rocm, arch_list, stage / plan["program"])
         first = version_line(stage, plan)
         words = first.split()

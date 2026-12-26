@@ -328,11 +328,12 @@ def plan_nemochonk(
     }
 
 
-#: The flags the Metal engine really parses (nc/metal nc_engine.mm main(), frozen 0048114509): --model PACK, --ctx N, --serve (serve puts it first) and the developer ones (--eos, --no-mps, --no-mpp, --no-pipe,
-#: --metallib FILE: the library is found beside the program).  Nothing else is written for a Mac: no --gpus / --promote / --elastic / --kv / --mtp* / --mmproj.  A start of the Mac engine is
-#: `strata-nemochonk-metal --serve --model PACK --ctx N [--spec-pack DMTP5.strata]`: since sp/metal (12-19) --serve drafts with the DMTP5 shard named by --spec-pack (greedy, lossless; on by default on
-#: a Mac: nemochonk_family.DEFAULT_DMTP5_METAL).
-METAL_ENGINE_FLAGS = {"model": "--model", "ctx": "--ctx", "eos": "--eos", "metallib": "--metallib", "dmtp5": "--spec-pack"}
+#: The flags the Metal engine really parses (nc/metal nc_engine.mm main()): --model PACK, --ctx N, --serve (serve puts it first), --spec-pack DMTP5,
+#: --kv-resident N, --kv-grow, --no-kv-grow, and the developer ones (--eos, --no-mps, --no-mpp, --no-pipe, --metallib FILE).
+METAL_ENGINE_FLAGS = {
+    "model": "--model", "ctx": "--ctx", "eos": "--eos", "metallib": "--metallib", "dmtp5": "--spec-pack",
+    "kv_resident": "--kv-resident", "kv_grow": "--kv-grow", "no_kv_grow": "--no-kv-grow",
+}
 
 
 def metal_args(ctx: int, dmtp5_path=None) -> list[str]:
@@ -445,8 +446,8 @@ def dmtp5_wanted(choice, vram_gib: float | None = None, unified: bool = False, b
 
 def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None, *, build: str | None = None) -> str:
     """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE);
-    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and >=40 GiB workstation cards default to gpu;
-    all <=32 GiB discrete cards (both GSQ-RCO GGUFs and .strata packs) default to cpu (0 VRAM) to prevent GPU vision activation OOMs in pool mode and maximize hot experts."""
+    with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and >=24 GiB cards (with VISION_SLACK_GIB=1.0 -> >=23 GiB) default to gpu;
+    discrete cards <23 GiB (8/12/16/20/22 GB) default to cpu (0 VRAM) to maximize hot experts and avoid tight-card GPU vision OOMs."""
     import os
     word = str(choice or "").strip().lower()
     if word not in ("cpu", "gpu"):
