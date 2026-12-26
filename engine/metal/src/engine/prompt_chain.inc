@@ -906,24 +906,28 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     return true;
 }
 
-// the prompt chain's upper-bound chunk size: STRATA_METAL_PROMPT_CHUNK rows (default 2048, 64..8192)
+// the prompt chain's upper-bound chunk size: STRATA_METAL_PROMPT_CHUNK rows (default 1024 on <=24 GB Macs, else 2048; 64..8192)
 static int prompt_chain_rows() {
     static const int C = [] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
-        return std::max(64, std::min(8192, e ? std::atoi(e) : 2048));
+        if (e) return std::max(64, std::min(8192, std::atoi(e)));
+        return metal_phys_bytes() <= (24ull << 30) ? 1024 : 2048;
     }();
     return C;
 }
 
 bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                     const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
-    static const int C = [&] {
+    static const bool chunk_env = std::getenv("STRATA_METAL_PROMPT_CHUNK") != nullptr;
+    static const uint64_t phys = metal_phys_bytes();
+    static const int C_cfg = [&] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
         if (e) return std::max(64, std::min(8192, std::atoi(e)));
-        uint64_t phys = 0; size_t plen = sizeof(phys);
-        sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+        if (phys <= (24ull << 30)) return 1024;   // #10839 / Q4-10: save ~1.5 GB peak on <=24 GB Macs
         return (kqp_metal_on_ && m5_layout() && phys >= (64ull << 30)) ? 1024 : 2048;
     }();
+    // #11473: a streaming native pack (prompt_run_rows) below 96 GB uses 1024 unless STRATA_METAL_PROMPT_CHUNK sets one
+    const int C = stream_ && phys < (96ull << 30) && !chunk_env ? 1024 : C_cfg;
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;
@@ -1414,8 +1418,8 @@ bool Window::prompt_multi(const std::vector<MultiSeg>& segs, std::string& err) {
     static const int C = [&] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
         if (e) return std::max(64, std::min(8192, std::atoi(e)));
-        uint64_t phys = 0; size_t plen = sizeof(phys);
-        sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
+        const uint64_t phys = metal_phys_bytes();
+        if (phys <= (24ull << 30)) return 1024;
         return (kqp_metal_on_ && m5_layout() && phys >= (64ull << 30)) ? 1024 : 2048;
     }();
     int64_t total = 0;
