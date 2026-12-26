@@ -112,8 +112,7 @@ bool lora_add_rows(LoraTarget dst, LoraTarget src, const std::vector<int32_t>& r
 /// device it runs on).  No-op without an adapter or when this device has them already.
 bool lora_replicate(std::string& err);
 
-/// The per-request switch, on every device that holds the adapter.  Synchronizes them when it changes, so call
-/// it between requests.
+/// Turns the loaded adapter on or off on every device that holds it.  Synchronizes them when it changes.
 void lora_set_enabled(bool on);
 bool lora_enabled();
 
