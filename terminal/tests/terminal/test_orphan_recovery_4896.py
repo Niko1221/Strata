@@ -360,6 +360,53 @@ class OrphanRecoveryTests(unittest.TestCase):
         self.assertEqual(len(folders), 1)
         self.assertEqual([p.name for p in folders[0].iterdir()], [self.state_path.name])
 
+    # 8) The lifecycle lock serializes recovery against a concurrent start (#4896 race audit).
+    def test_cleanup_heals_a_proven_orphan_under_the_lifecycle_lock(self):
+        self._write_state()
+        with self._proved_orphan():
+            result = runtime.cleanup(PROFILE)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["recovered"], "cleanup must heal the orphan record")
+        self.assertFalse(self.state_path.exists(), "the healed record is gone from the runtime dir")
+        self.assertEqual(len(self._filled_quarantine_dirs()), 1, "the record is quarantined exactly once")
+
+    def test_stop_lost_defers_to_an_owner_that_took_the_profile_under_the_lock(self):
+        self._write_state()
+        # First lease probe (before the lock): free. Re-check under the lock: an owner took the
+        # profile while this waited. Then the normal stop applies — None, and nothing is moved.
+        with mock.patch.object(runtime, "_host_lease_active", side_effect=[False, True]):
+            self.assertIsNone(runtime._stop_lost(PROFILE))
+        self.assertTrue(self.state_path.exists(), "a record with a live owner is never recovered over")
+        self.assertEqual(self._filled_quarantine_dirs(), [])
+
+    def test_two_lost_host_stops_at_once_heal_the_record_exactly_once(self):
+        self._write_state()
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def run():
+            barrier.wait(timeout=5)
+            try:
+                outcome = runtime.recover_lost(PROFILE)
+            except Exception as exc:          # a loser may refuse on the lease or hit the race window
+                outcome = exc
+            with lock:
+                outcomes.append(outcome)
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        with self._proved_orphan():
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+        self.assertEqual(len(outcomes), 2, "both recoveries must finish")
+        healed = [o for o in outcomes if isinstance(o, dict) and o.get("recovered")]
+        self.assertEqual(len(healed), 1, f"exactly one recovery may heal the record, got {outcomes!r}")
+        self.assertFalse(self.state_path.exists(), "the state file must be gone from the runtime dir")
+        filled = self._filled_quarantine_dirs()
+        self.assertEqual(len(filled), 1, "the record must be quarantined exactly once")
+
 
 if __name__ == "__main__":
     unittest.main()

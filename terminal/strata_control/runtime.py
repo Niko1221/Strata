@@ -105,6 +105,16 @@ def _unlock_file(descriptor: int) -> None:
         winproc.unlock(descriptor)
 
 
+def _runtime_lock_name(name: str) -> str:
+    """The one profile-wide lifecycle lock. Start, the lost-host stop recovery and cleanup all take it,
+    so they serialize against each other. The state file's own flock cannot do this job: a quarantine
+    rename moves the locked inode away, the path is free again, and the next creator locks a fresh
+    inode — two processes would hold independent leases over the same profile (#4896 race audit). The
+    lock file lives in the profile dir and is never moved, so its inode is stable for the whole
+    lifecycle."""
+    return "rt" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:24]
+
+
 def _supported() -> None:
     """Refuse only when no transport exists at all.
 
@@ -795,8 +805,7 @@ def _start_once(name: str, *, wait: float = 300, shutdown_timeout: float = 30,
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    lock_name = "rt" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:24]
-    with profiles._lock(lock_name):
+    with profiles._lock(_runtime_lock_name(name)):
         if expected_profile_revision is not None or expected_source_sha256 is not None:
             _check_start_candidate(name, expected_profile_revision, expected_source_sha256)
         procs.end_leftovers(profile=name)               # a server or engine a lost owner left behind (verified one by one)
@@ -959,7 +968,21 @@ def _stop_lost(name: str) -> dict | None:
     outcome = procs.end_leftovers(profile=name)
     recovered = False
     if state is not None:
-        recovered = _recover_stale(name, wait=20)
+        # The lifecycle lock, not the state file's flock, is what serializes this recovery against a
+        # concurrent start: the quarantine rename moves the locked inode away and frees the path, so
+        # the state flock alone cannot exclude the next runtime (which would lock a fresh inode).
+        # `_start_once` holds the same lock for its whole start; nothing calls `_stop_lost` while it
+        # is held, so this cannot nest into a deadlock.
+        with profiles._lock(_runtime_lock_name(name)):
+            try:
+                # Re-check under the lock: an owner may have taken the profile while this waited. Then
+                # the normal stop applies (return None) instead of `_recover_stale` refusing the now
+                # leased record with exit 6.
+                if _host_lease_active(name):
+                    return None
+            except FileNotFoundError:
+                pass                           # record vanished under the lock; recovery reports that below
+            recovered = _recover_stale(name, wait=20)
     if state is None and not any(outcome[key] for key in ("ended", "stuck", "unverifiable")):
         return None                                   # nothing recorded: the normal "not managed or is stopped"
     stuck = bool(outcome["stuck"] or outcome["unverifiable"])
@@ -983,8 +1006,11 @@ def cleanup(profile: str | None = None) -> dict:
     outcome = procs.end_leftovers(profile=profile)
     if profile is not None:
         try:
-            if _read_state(profile) is not None and not _host_lease_active(profile):
-                outcome["recovered"] = _recover_stale(profile, wait=20)
+            # Same lifecycle lock as `start` and `_stop_lost`: cleanup's recovery must not run against
+            # a record a concurrent start is mid-way through replacing (#4896 race audit).
+            with profiles._lock(_runtime_lock_name(profile)):
+                if _read_state(profile) is not None and not _host_lease_active(profile):
+                    outcome["recovered"] = _recover_stale(profile, wait=20)
         except (ProfileError, FileNotFoundError):
             pass
     stuck = bool(outcome["stuck"] or outcome["unverifiable"])
