@@ -471,11 +471,13 @@ set(_q4s_gdn_c16 OFF)
 if(STRATA_HAVE_Q4S_BUILD AND NOT _sycl_with_spir64 AND
    _sycl_aot_devs MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$")
   set(_q4s_gdn_c16 ON)
+  target_sources(strata_kernels_cpu PRIVATE src/prefill/q4s_pack_avx2.cpp)
+  set_source_files_properties(src/prefill/q4s_pack_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_property(SOURCE src/kernels/cuda/q4s_expert.dp.cpp src/program/generate.cpp src/core/native_dense.cpp
     src/core/verify.cpp src/kernels/cuda/native_mmvq.dp.cpp src/kernels/cuda/shared_expert.dp.cpp
     src/kernels/cuda/qsa_select.dp.cpp src/kernels/cuda/qsa_decode_attn.dp.cpp
     src/kernels/cuda/fused_gr.dp.cpp src/kernels/sycl_q4s_parity.cpp
-    src/kernels/cuda/dflash2.dp.cpp
+    src/kernels/cuda/dflash2.dp.cpp src/prefill/prefill.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS STRATA_Q4S_BMG_AOT=1)
   target_sources(strata_prefill PRIVATE src/prefill/qwen4_gdn_mixer.dp.cpp src/prefill/qwen4_hc_down.dp.cpp
     src/prefill/qwen4_qsa_prompt.dp.cpp
@@ -647,6 +649,14 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   # Host-only: a GPU wait on the host that runs out fails its window (window_wait.hpp; #5160). --legacy replays the old
   # protocol (a wait that runs out just returns) and must fail.
   find_package(Threads REQUIRED)
+  if(STRATA_NATIVE_EXPERTS AND STRATA_HAVE_Q4S_BUILD)
+    add_executable(q4s_short_rows_test ${STRATA_ROOT}/tests/core/q4s_short_rows_test.cpp)
+    target_include_directories(q4s_short_rows_test PRIVATE ${STRATA_ROOT}/src/q4lite ${STRATA_ROOT}/src/kernels/cpu)
+    target_link_libraries(q4s_short_rows_test PRIVATE strata_kernels_cpu)
+    add_test(NAME q4s_short_rows_test COMMAND q4s_short_rows_test)
+    set_tests_properties(q4s_short_rows_test PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+
   add_executable(aux_cpus_test ${STRATA_ROOT}/tests/platform/aux_cpus_test.cpp)
   target_include_directories(aux_cpus_test PRIVATE ${STRATA_ROOT}/include)
   target_link_libraries(aux_cpus_test PRIVATE strata_core Threads::Threads)
@@ -1067,6 +1077,8 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
       add_test(NAME sycl_q4s_parity COMMAND sycl_q4s_parity)
       set_tests_properties(sycl_q4s_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
       if(_q4s_gdn_c16)
+        add_test(NAME sycl_q4s_partial_parity COMMAND sycl_q4s_parity --partial)
+        set_tests_properties(sycl_q4s_partial_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
         add_test(NAME sycl_q4s_resident_parity COMMAND ${CMAKE_COMMAND} -E env STRATA_Q4S_XMX_1PASS=1
                  $<TARGET_FILE:sycl_q4s_parity> --resident)
         set_tests_properties(sycl_q4s_resident_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

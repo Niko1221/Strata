@@ -29,6 +29,9 @@
 #include "strata/core/q4s_header.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/q4s_expert_sycl.hpp"
+#ifdef STRATA_Q4S_BMG_AOT
+#include "../q4s_bmg_pack.hpp"
+#endif
 #ifdef STRATA_HAS_QWEN4_GDN_C16
 #include "b60_mtp_q8_cache.hpp"
 #include "strata/core/vmm.hpp"
@@ -603,6 +606,21 @@ struct Stager {
     struct Job {
         const uint8_t* src; size_t bytes; core::ExpertSource* from = nullptr; int32_t l = 0, e = 0;
         const core::GgufExpertSource* gsrc = nullptr;
+        bool panels = false;
+        bool supply(uint8_t* dst) const {
+#ifdef STRATA_Q4S_BMG_AOT
+            if (panels) {
+                core::BlobPart parts[4];
+                if (from->blob_parts(l, e, parts) == 2 && parts[0].at == 0 && parts[0].n == core::kQ4sHeaderBytes &&
+                    parts[1].at == parts[0].n && parts[1].n + parts[0].n == bytes && parts[0].p && parts[1].p) {
+                    core::Q4sBlobHeader header;
+                    std::memcpy(&header, parts[0].p, sizeof(header));
+                    if (header.body_bytes == parts[1].n && kernels::q4s_bmg::pack_avx2(header, parts[1].p, dst)) return true;
+                }
+            }
+#endif
+            return from->copy_blob(l, e, dst);
+        }
     };
     std::vector<uint8_t*> buf;
     std::vector<char> pinned;
@@ -762,7 +780,7 @@ struct Stager {
                     }
                 } else if (jb.from == nullptr) {
                     std::memcpy(buf[b], jb.src, jb.bytes);
-                } else if (!jb.from->copy_blob(jb.l, jb.e, buf[b])) {
+                } else if (!jb.supply(buf[b])) {
                     std::fprintf(stderr, "prefill: the expert source could not copy expert %d of layer %d\n", jb.e, jb.l);
                     std::abort();
                 }
@@ -1038,6 +1056,7 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false;
+    std::vector<int> q4s_layer_slot;
     dpct::queue_ptr cs = &dpct::get_in_order_queue(),
                     copy = &dpct::get_in_order_queue();
     std::unique_ptr<sycl::queue> copy_without_profiling;
@@ -3306,6 +3325,96 @@ struct StagerDone {
 #endif
 
 namespace strata::prefill {
+#if defined(STRATA_HAVE_Q4S) && defined(STRATA_XMX_SG16)
+bool Prefill::wait_q4s_layer(int64_t layer) const {
+    const auto& m = *impl_;
+    if (m.q4s_layer_slot.empty()) return true;
+    if (size_t(layer) >= m.q4s_layer_slot.size()) return false;
+    // The copy-only queue writes one host sequence per slot. All jobs fit
+    // in one ring, and it cannot be reused until finish_q4s_refill.
+    // Never submit a SYCL operation while the graph waits for its host plan.
+    const int last = m.q4s_layer_slot[size_t(layer)];
+    if (last < 0 || m.stager->buffer_free(last)) return true;
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!m.stager->buffer_free(last)) {
+        if (std::chrono::steady_clock::now() > limit) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+void Prefill::finish_q4s_refill() {
+    if (!impl_ || impl_->q4s_layer_slot.empty()) return;
+    impl_->copy->wait_and_throw();
+    impl_->q4s_layer_slot.clear();
+}
+
+bool Prefill::refill_q4s(core::ExpertCache& cache, int32_t first,
+                          const std::vector<std::pair<int32_t, int32_t>>& lent, bool& handled, std::string& err,
+                          bool touched_only, bool overlap, int32_t* device_map, const int32_t* next_map) try {
+    handled = false;
+    if (!impl_ || !impl_->stager || !impl_->copy || !impl_->copy->is_in_order() ||
+        impl_->cache != &cache || !impl_->src || !impl_->g || !impl_->borrowed ||
+        !cache.device_slot(first) || lent.empty() || lent.size() > 65535) return true;
+    auto& m = *impl_;
+    const auto& layout = kernels::cpu::expert_layout();
+    const int ne = int(m.g->n_expert);
+    if (!layout.sk || ne <= 0) return true;
+    handled = true;
+    const uint8_t* base = cache.device_slot(first);
+    std::vector<Stager::Job> jobs;
+    std::vector<int32_t> slots;
+    jobs.reserve(lent.size());
+    slots.reserve(lent.size());
+    for (const auto& [id, slot] : lent) {
+        const uint8_t* dest = cache.device_slot(slot);
+        const int l = id / ne, e = id % ne;
+        if (!dest || slot < first || id < 0 || l >= m.g->n_layers ||
+            layout.blob_bytes(l, e) > cache.slot_capacity(slot)) {
+            err = "Q4S refill outside a lent slot";
+            return false;
+        }
+        const size_t offset = size_t(dest - base);
+        if (touched_only && !borrow_slot_touched(offset, offset + cache.slot_capacity(slot))) continue;
+        jobs.push_back({nullptr, size_t(layout.blob_bytes(l, e)), m.src, l, e});
+#ifdef STRATA_Q4S_BMG_AOT
+        jobs.back().panels = kernels::q4s_panels_active();
+#endif
+        slots.push_back(slot);
+    }
+    if (jobs.empty()) return true;
+    overlap = overlap && !touched_only && strata::is_copy_engine_queue(m.copy) &&
+              slots.size() <= size_t(m.stager->kRing);
+    if (overlap) m.q4s_layer_slot.assign(m.g->n_layers, -1);
+    // The source assembles the header and body in the same host buffer.
+    // issued_one prevents its reuse until the copy queue has consumed it.
+    m.stager->start(std::move(jobs));
+    StagerDone done{m.stager.get()};
+    // Publish the map first. A mapped completion sequence guards each
+    // layer's actual use of the new slots by the CPU-planned verify graph.
+    if (device_map && next_map)
+        m.copy->memcpy(device_map, next_map, size_t(ne * m.g->n_layers) * sizeof(int32_t)).wait_and_throw();
+    for (int i = 0; i < int(slots.size()); ++i) {
+        const core::BlobPart blob{m.stager->wait(i), m.stager->jobs[size_t(i)].bytes, 0};
+        if (!cache.fill_slot_parts(slots[i], &blob, 1, m.copy, err)) {
+            m.copy->wait();
+            return false;
+        }
+        m.stager->issued_one(i, m.copy);
+        if (overlap) m.q4s_layer_slot[size_t(lent[i].first / ne)] = i;
+    }
+    if (overlap) {
+        static std::once_flag first;
+        std::call_once(first, [] { std::fputs("strata: Q4S layer refill active\n", stderr); });
+    } else m.copy->wait_and_throw();
+    static std::once_flag announced;
+    std::call_once(announced, [] { std::fputs("strata prefill: Q4S staged slot refill active\n", stderr); });
+    return true;
+} catch (const sycl::exception& ex) {
+    err = std::string("Q4S refill: ") + ex.what();
+    return false;
+}
+#endif
+
 bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                        std::string &err) try {
     err.clear();
