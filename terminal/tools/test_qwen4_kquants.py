@@ -112,7 +112,8 @@ class Offer(unittest.TestCase):
                 self.assertIn("needs engine 9.9.9", F.gsq_hidden("GSQ-RCO-Q4_K_S", "metal"))
             with engine(None):
                 self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "metal"))                            # GSQ-RCO-IQ3_S runs natively on Metal (IQ2_S/IQ2_XS/IQ2_XXS/IQ3_S down kernels)
-                self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))                  # IQ2_S still lacks IQ1_S gate/up on Metal
+                self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))                            # GSQ-RCO-IQ2_S runs on Metal via --iq1s-as-iq1m (U7)
+                self.assertIn("no kernels", F.gsq_hidden("GSQ-RCO-Q2_K_XL", "metal"))                # Q2_K_XL stays off Metal (IQ1_M down lacks a Metal kernel)
 
     def test_the_engine_and_app_versions(self):
         self.assertEqual((F.ENGINE_FEATURE_MIN["gsq_kq"], F.METAL_KQ_ENGINE), ("0.1.81", "0.1.81"))       # 0.2.32 ships Control and engine components 0.1.81 (0.2.31 shipped Control 0.1.80)

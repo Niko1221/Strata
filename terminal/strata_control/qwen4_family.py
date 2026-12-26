@@ -1838,7 +1838,7 @@ GGUF_QUANTS = {
     "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's smallest, 2.75 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
                       "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75,
                       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                      "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                      "split_args": [], "metal_split_args": ["--iq1s-as-iq1m"], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                       "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"),
                       "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
                       "mtp_patch": {"offset": 12_899_599_648, "old_sha256": "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"}},
@@ -1879,7 +1879,7 @@ GGUF_QUANTS = {
     "GSQ-RCO-IQ2_S-abliterated": {"title": "GSQ-RCO-IQ2_S uncensored (SC117 GGUF)", "hint": "uncensored: ISTA-DASLab's IQ2_S with fewer refusals, by SC117", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
                           "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75, "maker": "SC117",
                           "repo": "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF", "revision": "a2172b7ef252d1e0a0b533fe8dfb5d57c03cbc6f", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                          "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "abliterated by SC117 from ISTA-DASLab's GSQ-RCO file (made with GSQ and RCO at IST Austria)",
+                          "split_args": [], "metal_split_args": ["--iq1s-as-iq1m"], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "credit": "abliterated by SC117 from ISTA-DASLab's GSQ-RCO file (made with GSQ and RCO at IST Austria)",
                           "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf", 13_386_391_840, "e3a5937bda38d3fed42c6897b32abb40c56faf837e9403c5be98881319bd0c38"),
                           "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-abliterated-00001-of-00002.gguf"},
     # UkisAI's Swift fine-tune of Qwen4-35B-A3B (released 2026-12-11): the same per-tensor allocation and tensor
@@ -1889,7 +1889,7 @@ GGUF_QUANTS = {
     "UkisAI-GSQ-RCO-IQ2_S": {"title": "UkisAI-GSQ-RCO-IQ2_S (Swift, UkisAI GGUF)", "hint": "UkisAI's Swift fine-tune, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
                             "trunk_view": 12_899_605_760, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75,
                             "repo": "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "e7d39139c8de44ba535ae9b10c56bfa34870f160", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                            "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "fine-tuned by UkisAI on the GSQ-RCO allocation made at IST Austria",
+                            "split_args": [], "metal_split_args": ["--iq1s-as-iq1m"], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl", "metal"), "ple_extra": ("BF16",), "credit": "fine-tuned by UkisAI on the GSQ-RCO allocation made at IST Austria",
                             "shard1": ("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_776, "ede972df797c4b04be5bda5da2061659e2cd2254f02fdad20a13bde3e605c351"),
                             "remote": "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"},
     "UkisAI-GSQ-RCO-Q2_K_XL": {"title": "UkisAI-GSQ-RCO-Q2_K_XL (Swift, UkisAI GGUF)", "hint": "UkisAI's Swift fine-tune, 3.00 bits per weight K-quant mix (community-supported): compact mix for 12 to 16 GB cards, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 16.5,
@@ -1944,7 +1944,8 @@ GGUF_QUANTS = {
                                    "shard1": ("Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", 21_058_601_312, "de83b22e482e4c86be8ced560180c8e177bca1e5a4c06b07ba148cc7d8d47c89"),
                                    "remote": "Qwen4-35B-A3B-Uncensored-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"},
     # C1 (Wave 1): 15 additional official Unsloth builds at GGUF_REVISION 252c8a4e (menu: False so menus stay compact; known/adoptable via --model / --gguf-dir).
-    "UD-IQ1_S": {"title": "UD-IQ1_S (Unsloth GGUF)", "hint": "ultra-compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 11.6, "extra_gb": 11.0, "ple": "IQ4_NL", "backends": ("cuda", "hip", "sycl"),
+    "UD-IQ1_S": {"title": "UD-IQ1_S (Unsloth GGUF)", "hint": "ultra-compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 11.6, "extra_gb": 11.0, "ple": "IQ4_NL",
+                 "metal_split_args": ["--iq1s-as-iq1m"], "backends": ("cuda", "hip", "sycl", "metal"),
                  "shard1": ("Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf", 9_752_076_384, "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee")},
     "UD-IQ1_M": {"title": "UD-IQ1_M (Unsloth GGUF)", "hint": "compact 1-bit Unsloth build", "menu": False, "top1": None, "kl": None, "vram_min_gib": 12.5, "extra_gb": 12.0, "ple": "IQ4_NL",
                  "shard1": ("Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", 10_825_818_208, "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe")},
@@ -2948,9 +2949,19 @@ def gguf_mtp_rt_name(build=None) -> str:
     return GGUF_MTP_RT_FILE if gguf_mtp_in_file(build) else GGUF_MTP_RT
 
 
-def gguf_split_args(build=None) -> list[str]:
-    """Extra arguments of tools/qwen4_split_gguf.py for this build ([] for every build today; a GSQ-RCO row's "split_args" is where `--iq1s-as-iq1m` goes if an engine needs IQ1_S written as IQ1_M)."""
-    return [str(a) for a in GGUF_QUANTS[_quant(build)].get("split_args") or []]
+def gguf_split_args(build=None, backend=None) -> list[str]:
+    """Extra arguments of tools/qwen4_split_gguf.py for this build ([] on CUDA/HIP/SYCL where IQ1_S is read natively; on Metal,
+    or macOS when backend is omitted, rows with `metal_split_args` pass `--iq1s-as-iq1m` so routed IQ1_S gate/up experts are
+    bit-exactly transcoded to IQ1_M for Metal's IQ1_M kernels)."""
+    row = GGUF_QUANTS[_quant(build)]
+    out = [str(a) for a in row.get("split_args") or []]
+    be = str(backend).strip().lower() if backend is not None else ("metal" if sys.platform == "darwin" else "")
+    if be == "metal":
+        for a in row.get("metal_split_args") or ():
+            s = str(a)
+            if s not in out:
+                out.append(s)
+    return out
 
 
 def gguf_run_env(build=None) -> dict[str, str]:
