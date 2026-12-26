@@ -15,6 +15,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -95,6 +97,39 @@ inline size_t pick(const std::vector<Cand>& slots, const std::vector<int>& promp
         }
     }
     return best;
+}
+
+/// Uninitialized byte buffer for slot/prefix snapshots: avoids single-threaded zero-fill (`std::vector::assign(..., 0)`)
+/// before `slot_save_into()` overwrites every byte of a 100-280 MiB slot.
+class RawBuf {
+public:
+    bool resize_for_overwrite(size_t n) {
+        if (n > cap_) {
+            uint8_t* p = new (std::nothrow) uint8_t[n];
+            if (p == nullptr) return false;
+            data_.reset(p);
+            cap_ = n;
+        }
+        size_ = n;
+        return true;
+    }
+    uint8_t* data() { return data_.get(); }
+    const uint8_t* data() const { return data_.get(); }
+    size_t size() const { return size_; }
+
+private:
+    std::unique_ptr<uint8_t[]> data_;
+    size_t size_ = 0;
+    size_t cap_ = 0;
+};
+
+/// Decide whether the active in-VRAM conversation (`n_state` tokens) should be saved via `slot_put()` before transitioning
+/// to the next request.  Skips wasteful saves on small in-place rollbacks (e.g. reply retries discarding `< slot_min`
+/// tokens) while always preserving a long conversation when switching away or branching past `slot_min` tokens.
+inline bool should_save_before_restore(bool switching_state, size_t n_state, int64_t restore_pos, size_t slot_min) {
+    if (n_state < slot_min) return false;
+    if (switching_state || restore_pos < 0) return true;
+    return n_state > (size_t) restore_pos && (n_state - (size_t) restore_pos) >= slot_min;
 }
 
 }  // namespace strata::ds4::slotmeta
