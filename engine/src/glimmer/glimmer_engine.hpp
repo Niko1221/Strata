@@ -86,6 +86,7 @@ struct GlimmerEngineOptions {
     std::string image_cache_dir;
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
+    bool adaptive_verify = false;           // Solo dual-GPU greedy DFlash, --draft-k 15
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
     int slot_cache_mib = 0;                 // Host-RAM conversation slot KV cache budget in MiB (0 = off; #11341/#11286)
     int tp_mode = -1;                       // Dual-GPU mode: -1 = auto, 0 = layer-split, 1 = 2-GPU tensor parallel
