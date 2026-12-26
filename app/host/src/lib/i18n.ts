@@ -40,7 +40,7 @@ function ensureEnglish():Promise<void>{
   ids=new Map(Object.entries(merged).map(([id,value])=>[decode(value),id]));
   patterns=Object.entries(merged).filter(([,value])=>/\{\d+\}/.test(value)).map(([id,value])=>{
    const slots:number[]=[];let expression='',at=0;
-   for(const match of value.matchAll(/\{(\d+)\}/g)){expression+=escape(value.slice(at,match.index))+'([\\s\\S]*?)';slots.push(Number(match[1]));at=match.index!+match[0].length;}
+   for(const match of value.matchAll(/\{(\d+)\}/g)){const slot=Number(match[1]);const capture=numericTemplateSlots[id]?.includes(slot)?'(\\d(?:[\\d,.\'\\u00a0\\u202f\\-\\u2013]| (?=\\d))*)':'([\\s\\S]*?)';expression+=escape(value.slice(at,match.index))+capture;slots.push(slot);at=match.index!+match[0].length;}
    expression+=escape(value.slice(at));
    return{id,slots,pattern:new RegExp('^'+expression+'$'),specificity:value.replace(/\{\d+\}/g,'').length};
   }).sort((a,b)=>b.specificity-a.specificity);
@@ -67,6 +67,8 @@ export function setTranslationLanguage(value:Language):Promise<void>{language=va
 /** Resolves when the current language's strings are in. */
 export const translationsReady=()=>loadCatalog(language);
 const localizedTemplateSlots:Record<string,number[]>={s1242:[0],s2473:[1,2],s0825:[0,1],s2455:[0],s2456:[0],s7400:[1]};
+/** Count-unit templates whose regex fallback should only capture numeric counts, not arbitrary English prose (e.g. "Getting the model files" -> "Getting the model 个文件"). */
+const numericTemplateSlots:Record<string,number[]>={gf06:[0],r3_06:[0],s2462:[0],s2951:[0],s3081:[0],s8202:[0],s8203:[0],s8204:[0],s8225:[0]};
 
 /** Translate interface copy only. Non-string React children pass through unchanged. */
 export function tr<T>(value:T,values?:readonly unknown[]):T{
