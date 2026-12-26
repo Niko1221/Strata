@@ -22177,6 +22177,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_SOA128_SM75",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 11670,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in sm_75 FP32-exact coalesced SoA128 hyper-connection read (+0 MiB VRAM).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_SPLIT",
    "backends": [
     "cuda-hip",
