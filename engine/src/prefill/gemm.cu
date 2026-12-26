@@ -1793,7 +1793,6 @@ void Gemm::release_sgemm_scratch() {
     if (tc_x_ != nullptr) { (void) cudaFree(tc_x_); tc_x_ = nullptr; tc_x_elems_ = 0; }
 }
 #else
-void Gemm::log_tuning_summary_once() {}
 bool Gemm::bf16_sgemm_f32(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
                           int64_t ldy, float beta, int64_t ldx) {
     (void) X; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta; (void) ldx;

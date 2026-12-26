@@ -5427,10 +5427,12 @@ int main(int argc, char** argv) {
     const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
     bool auto_device_hits_env = false;
     (void) auto_device_hits_env;
+    bool kq_line_fused = false;
+    (void) kq_line_fused;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
-    bool kq_line_pending = false, kq_line_fused = false;
+    bool kq_line_pending = false;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const auto cuda_start = strata::cuda_provider::read_startup();
     if (cuda_start.malformed) {

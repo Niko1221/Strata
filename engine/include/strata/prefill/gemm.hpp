@@ -51,7 +51,11 @@ public:
 
     /// HIP (X4): log once after the first prompt how many unique GEMM shapes hit the loaded hipBLASLt / rocBLAS
     /// tuning table vs fell back ("N of M shapes tuned"). No-op off HIP or when no tuning table is loaded.
+#if defined(STRATA_USE_HIP)
     void log_tuning_summary_once();
+#else
+    void log_tuning_summary_once() {}
+#endif
 
     /// STRATA_GFX906_HC_F32: the BF16 product Y[T, N] = X[T, K] . W[N, K]^T as an FP32 SGEMM on widened copies
     /// (the RDNA2 route of gemm.cu, taken regardless of STRATA_RDNA2_SGEMM).
