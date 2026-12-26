@@ -24,13 +24,13 @@ holds the technical context behind the short [README](../README.md). Use [AI_SET
 
 ## Model families
 
-Treat these as the two top-level families. Coder, Swift, Gyro, NVFP4 and OrcaRouter are Flash-Next variants,
-not additional top-level families.
+The table covers selected model families. Coder, Swift, Gyro, NVFP4 and OrcaRouter are Flash-Next variants.
 
 | Family | Availability evidence | Catalog and limits |
 | --- | --- | --- |
 | Qwen3.8-Flash-Next | Catalog entries in [setup.py](../terminal/setup.py), model guides and backend documentation | [MODELS.md](MODELS.md), [QUANTS.md](QUANTS.md), [GYRO.md](GYRO.md), [NVFP4.md](NVFP4.md), [ORCA.md](ORCA.md). <!-- cap:summary:qwen38 -->Qwen3.8-Flash-Next runs in the desktop app and in the Terminal. Hardware: NVIDIA on Windows; NVIDIA on Linux; NVIDIA DGX Spark (GB10); AMD on Windows (RX 6000, 7000 and 9000, Ryzen AI Max); AMD on Linux (RX 6000, 7000 and 9000, Radeon AI PRO R9700, Ryzen AI Max); Intel Arc on Linux (Arc A-series and B-series); Apple silicon (M1 or newer, macOS 15 or newer). Package present but not tested: Intel Arc on Windows. Per-hardware limits and measurements: [CAPABILITIES.md](CAPABILITIES.md#qwen38).<!-- /cap --> |
 | Qwen3.6-35B-A3B | `qwen36` in `OWN_PATH_FAMILIES` in [setup.py](../terminal/setup.py) | [QWEN36.md](QWEN36.md). <!-- cap:summary:qwen36 -->Qwen3.6-35B-A3B runs in the desktop app and in the Terminal. Hardware: NVIDIA on Windows; NVIDIA on Linux; AMD on Windows; AMD on Linux. Package present but not tested: NVIDIA DGX Spark. Does not run on: Intel Arc on Linux, Intel Arc on Windows, Apple silicon. Per-hardware limits and measurements: [CAPABILITIES.md](CAPABILITIES.md#qwen36).<!-- /cap --> |
+| NemoChonk-Nano-95B-A7B | [Pack and backend list](../terminal/strata_control/nemochonk_family.py) | [NemoChonk](NEMOCHONK.md). The CUDA ncx engine in this branch can batch up to four text requests on one GPU. |
 
 A field this page does not state is
 **unknown**, not zero and not unsupported. DeepSeek Harness is a coding tool; its presence does not establish support
@@ -68,6 +68,7 @@ with the installed release's `strata launch --help` and a plan before a download
 | Qwen3.8-Flash-Next | NVFP4 | `nvfp4` | NVFP4, NVFP4-NVIDIA, NVFP4-QAD; NVIDIA only |
 | Qwen3.8-Flash-Next | OrcaRouter Uncensored | Manual conversion | IQ3_XXS; not an installer menu choice |
 | Qwen3.6-35B-A3B | Unsloth | `qwen36` | UD-Q4_K_XL, UD-Q6_K_XL, Q8_0 |
+| NemoChonk-Nano-95B-A7B | ISTA-DASLab GSQ-RCO and Strata packs | `nemochonk` | GSQ-RCO GGUF, Ultra, Compact |
 
 ## Hardware and sizing
 
