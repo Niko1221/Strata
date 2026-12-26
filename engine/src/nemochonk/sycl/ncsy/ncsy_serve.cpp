@@ -568,12 +568,36 @@ int run_serve(Engine& e, const ServeOpts& so) {
 }
 
 
-int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& /*so*/) {
-    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=2 blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=0 mtp=0 images=0 prefix_cache=0\n",
+int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& so) {
+    std::printf("INFO engine=ncsy-serve-0 arch=nemochonk backend=sycl gpus=2 blocks=%d vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=0 mtp=0 images=0 prefix_cache=%d\n",
                 static_cast<int>(e0.lids.size()), e1.V, e0.CH, e0.n_resident + e1.n_resident, static_cast<int>(e0.ents.size()),
-                e0.n_resident + e1.n_resident, static_cast<int>(e0.ents.size()));
+                e0.n_resident + e1.n_resident, static_cast<int>(e0.ents.size()), so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e0.o.max_ctx);
     std::fflush(stdout);
+    struct DualCkpt { Ckpt c0, c1; uint64_t used = 0; };
+    std::vector<DualCkpt> ckpts;
+    std::vector<int> live;
+    uint64_t tick = 0;
+    auto prune = [&]() {
+        ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [&](const DualCkpt& d) {
+            return d.c0.toks.size() > live.size() || lcp(d.c0.toks, live, d.c0.toks.size()) != d.c0.toks.size();
+        }), ckpts.end());
+    };
+    auto add_ckpt = [&]() {
+        if (!so.prefix_cache || live.empty()) return;
+        for (auto& d : ckpts) if (d.c0.toks.size() == live.size()) { d.used = ++tick; return; }
+        if (static_cast<int>(ckpts.size()) >= std::max(1, so.max_ckpts)) {
+            auto it = std::min_element(ckpts.begin(), ckpts.end(), [](const DualCkpt& a, const DualCkpt& b) { return a.used < b.used; });
+            ckpts.erase(it);
+        }
+        DualCkpt d;
+        d.c0.toks = live;
+        d.c1.toks = live;
+        d.used = ++tick;
+        ckpt_save(e0, d.c0, false);
+        ckpt_save(e1, d.c1, false);
+        ckpts.push_back(std::move(d));
+    };
     std::vector<float> h_stage(static_cast<size_t>(std::max(e0.CH, e1.CH)) * 3 * e0.D);
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -589,20 +613,46 @@ int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& /*so*/) {
         std::string item;
         while (std::getline(iss, item, ',')) if (!item.empty()) ids.push_back(std::atoi(item.c_str()));
         if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
-        e0.past = 0; e1.past = 0;
         const int n = static_cast<int>(ids.size());
+        int reused = 0;
+        if (so.prefix_cache && !ckpts.empty()) {
+            int best = -1;
+            size_t best_len = 0;
+            for (size_t i = 0; i < ckpts.size(); ++i) {
+                const size_t L = ckpts[i].c0.toks.size();
+                if (L < static_cast<size_t>(n) && lcp(ckpts[i].c0.toks, ids, L) == L && L > best_len) {
+                    best = static_cast<int>(i);
+                    best_len = L;
+                }
+            }
+            if (best >= 0) {
+                ckpts[static_cast<size_t>(best)].used = ++tick;
+                ckpt_restore(e0, ckpts[static_cast<size_t>(best)].c0);
+                ckpt_restore(e1, ckpts[static_cast<size_t>(best)].c1);
+                live.assign(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(best_len));
+                reused = static_cast<int>(best_len);
+                std::printf("RESUME %d\n", reused);
+                std::fflush(stdout);
+            }
+        }
+        if (reused == 0) { e0.past = 0; e1.past = 0; live.clear(); }
+        prune();
         const double t0 = now_s();
-        int done = 0;
+        int done = reused;
+        int next_cp = ((done / 4096) + 1) * 4096;
         while (done < n) {
             const int c = std::min(e0.CH, n - done);
             const bool last = (done + c == n);
             e0.forward_stage0(ids.data() + done, c, h_stage.data());
             e1.forward_stage1(h_stage.data(), c, nullptr, last ? 1 : 0, last);
+            live.insert(live.end(), ids.begin() + done, ids.begin() + done + c);
             done += c;
+            if (!last && done >= next_cp) { add_ckpt(); next_cp = ((done / 4096) + 1) * 4096; }
             const double ms = (now_s() - t0) * 1000.0;
-            std::printf("PP %d %d %.2f %.2f\n", done, n, ms, ms > 0 ? done * 1000.0 / ms : 0.0);
+            std::printf("PP %d %d %.2f %.2f\n", done, n, ms, ms > 0 ? (done - reused) * 1000.0 / ms : 0.0);
             std::fflush(stdout);
         }
+        add_ckpt();
         const double pp_ms = (now_s() - t0) * 1000.0;
         const double tg0 = now_s();
         int next = (max_new > 0) ? e1.next_token_greedy() : 2;
@@ -615,10 +665,12 @@ int run_serve_dual(Engine& e0, Engine& e1, const ServeOpts& /*so*/) {
             if (gen_cnt >= max_new || e0.past + 1 >= e0.o.max_ctx) { finish = "length"; break; }
             e0.forward_stage0(&next, 1, h_stage.data());
             e1.forward_stage1(h_stage.data(), 1, nullptr, 1, true);
+            live.push_back(next);
             next = e1.next_token_greedy();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
-        std::printf("DONE %d %d %.2f %.2f %s 0 0 0 0 0 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish);
+        add_ckpt();
+        std::printf("DONE %d %d %.2f %.2f %s 0 0 %d 0 0 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish, reused);
         std::fflush(stdout);
     }
     return 0;
