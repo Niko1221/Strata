@@ -11,11 +11,14 @@
 namespace strata::core {
 
 inline constexpr uint64_t kByNeedWinDefaultCapBytes = 29ull << 30;
+inline constexpr uint64_t kByNeedWin96GiBThreshold = 90ull << 30;   // <96 GB RAM PCs (16/32/48/64 GB) stay <= 29 GiB (#7016 / Q4-06)
+inline constexpr uint64_t kPinRefusalReleaseBytes = 2ull << 30;     // release 2 GiB headroom when driver refuses pinning (Q4-06)
 inline constexpr uint64_t kWinTightRamSlicedCapThreshold = 36ull << 30;
 inline constexpr size_t kByNeedMaxRegisterCalls = 256;
 
 struct ByNeedCapDecision {
-    uint64_t cap_bytes = 0;   // 0 = uncapped (or registration disabled)
+    uint64_t cap_bytes = 0;   // 0 = uncapped (unless skip_pin is true)
+    bool skip_pin = false;    // true = lock nothing (arena_none, or Windows pin ceiling is 0)
     std::string note;
 };
 
@@ -59,19 +62,27 @@ inline std::string format_pin_cap_gib(uint64_t bytes) {
     return buf;
 }
 
-/// True only when PinnedArena::ByNeed needs sliced_pin_limit() (Windows + STRATA_ARENA_PIN_GIB=auto + no caller cap).
+/// True when PinnedArena::ByNeed should query Windows' pin ceiling (sliced_pin_limit: WDDM shared budget & commit
+/// minus 4 GiB headroom). Applies on Windows whenever STRATA_ARENA_PIN_GIB is unset (-1) or explicit "auto" (-2)
+/// and the caller set no cap (Q4-06 / #7016: prevents 32 GB Windows PCs from pinning past ~13 GiB WDDM ceiling).
 inline bool by_need_needs_auto_limit(bool windows_host, bool arena_none, int env_gib, uint64_t max_pinned_bytes) {
-    return windows_host && !arena_none && max_pinned_bytes == 0 && env_gib == -2;
+    return windows_host && !arena_none && max_pinned_bytes == 0 && (env_gib == -1 || env_gib == -2);
 }
 
 /// Resolve the pin-by-need cap and a concise note describing the effective cap and its source.
-/// Keeps the exact cap semantics of PinnedArena::ByNeed across Windows and non-Windows hosts.
+/// Q4-06 / #7016 Windows rule (when unset or "auto"):
+///   - query Windows for the commit/WDDM pin ceiling keeping 4 GiB free (`auto_limit_bytes`);
+///   - if the limit is 0, lock nothing (`skip_pin = true`);
+///   - never lock more than 29 GiB on a PC below 96 GB of RAM (`total_phys_ram < 90 GiB`);
+///   - explicit `STRATA_ARENA_PIN_GIB=0` (uncapped), `=N`, `=none`, or caller `max_pinned_bytes` always win.
 inline ByNeedCapDecision resolve_by_need_cap(bool windows_host, bool arena_none, int env_gib,
                                              uint64_t max_pinned_bytes, bool auto_limit_ok,
-                                             uint64_t auto_limit_bytes, const std::string& auto_limit_why) {
+                                             uint64_t auto_limit_bytes, const std::string& auto_limit_why,
+                                             uint64_t total_phys_ram = 0) {
     ByNeedCapDecision d;
     if (arena_none) {
         d.cap_bytes = 0;
+        d.skip_pin = true;
         d.note = "registration disabled (STRATA_ARENA_PIN_GIB=none or UMA mode)";
         return d;
     }
@@ -97,32 +108,51 @@ inline ByNeedCapDecision resolve_by_need_cap(bool windows_host, bool arena_none,
         return d;
     }
     if (windows_host) {
-        if (env_gib == -2) {
-            if (auto_limit_ok && auto_limit_bytes > 0) {
-                d.cap_bytes = auto_limit_bytes;
-                d.note = "cap " + format_pin_cap_gib(d.cap_bytes) + " (STRATA_ARENA_PIN_GIB=auto: " +
-                         auto_limit_why + ")";
-            } else if (auto_limit_ok) {
-                d.cap_bytes = kByNeedWinDefaultCapBytes;
-                d.note = "cap " + format_pin_cap_gib(d.cap_bytes) +
-                         " (STRATA_ARENA_PIN_GIB=auto fell back to 29 GiB default; sliced_pin_limit returned 0.0 GiB" +
+        const char* src = env_gib == -2 ? "STRATA_ARENA_PIN_GIB=auto" : "Windows auto pin limit";
+        if (auto_limit_ok) {
+            if (auto_limit_bytes == 0) {
+                d.cap_bytes = 0;
+                d.skip_pin = true;
+                d.note = std::string("no pinning (") + src + " returned 0.0 GiB" +
                          (auto_limit_why.empty() ? ")" : " from " + auto_limit_why + ")");
-            } else {
-                d.cap_bytes = kByNeedWinDefaultCapBytes;
-                d.note = "cap " + format_pin_cap_gib(d.cap_bytes) +
-                         " (STRATA_ARENA_PIN_GIB=auto fell back to 29 GiB default; sliced_pin_limit failed" +
-                         (auto_limit_why.empty() ? ")" : ": " + auto_limit_why + ")");
+                return d;
             }
+            uint64_t eff = auto_limit_bytes;
+            const bool sub_96gb = (total_phys_ram > 0 && total_phys_ram < kByNeedWin96GiBThreshold);
+            const bool clamped = sub_96gb && eff > kByNeedWinDefaultCapBytes;
+            if (clamped) eff = kByNeedWinDefaultCapBytes;
+            d.cap_bytes = eff;
+            d.note = "cap " + format_pin_cap_gib(d.cap_bytes) + " (" + src + ": " + auto_limit_why +
+                     (clamped ? "; capped at 29.0 GiB on <96 GB RAM)" : ")");
             return d;
         }
         d.cap_bytes = kByNeedWinDefaultCapBytes;
-        d.note = "cap " + format_pin_cap_gib(d.cap_bytes) + " (unset default)";
+        if (env_gib == -2) {
+            d.note = "cap " + format_pin_cap_gib(d.cap_bytes) +
+                     " (STRATA_ARENA_PIN_GIB=auto fell back to 29 GiB default; sliced_pin_limit failed" +
+                     (auto_limit_why.empty() ? ")" : ": " + auto_limit_why + ")");
+        } else {
+            d.note = "cap " + format_pin_cap_gib(d.cap_bytes) + " (unset default)";
+        }
         return d;
     }
     d.cap_bytes = 0;
     d.note = env_gib == -2 ? "no cap (STRATA_ARENA_PIN_GIB=auto applies on Windows only)"
                            : "no cap (unset default)";
     return d;
+}
+
+/// Pure helper for Q4-06 driver-refusal backoff: given registered ranges (in registration order, hottest first)
+/// and target bytes to release (default 2 GiB), returns how many trailing ranges to unregister.
+inline size_t count_ranges_to_release_on_refusal(const std::vector<std::pair<uint64_t, uint64_t>>& reg_order,
+                                                 uint64_t target_release_bytes = kPinRefusalReleaseBytes) noexcept {
+    uint64_t released = 0;
+    size_t count = 0;
+    for (size_t i = reg_order.size(); i-- > 0 && released < target_release_bytes;) {
+        released += reg_order[i].second;
+        ++count;
+    }
+    return count;
 }
 
 }  // namespace strata::core

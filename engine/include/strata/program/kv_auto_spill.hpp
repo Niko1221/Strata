@@ -67,22 +67,29 @@ inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcep
         ? h.os_reserve_bytes
         : ((h.total_phys_ram > 0 && h.total_phys_ram <= 34ull * kGiB) ? 4ull * kGiB : 6ull * kGiB);
 
-    // 4-tier spill aware RAM room (#10908 monotonic boundary):
-    // Compute both the full-arena headroom (`avail - (later_host_bytes + os_res)`) and the bounded
-    // 4-tier spill share (`min(avail - (os_res + 2 GiB), 40% * (avail - os_res))`) and take the max.
-    // This guarantees `ram_cap` is strictly monotonic non-decreasing in `avail_host_ram` — a slight
-    // increase in free RAM crossing `full_arena_need` can never collapse `ram_cap` and flip KV
-    // streaming off unexpectedly.
-    const uint64_t full_arena_need = kve3_auto::saturating_add(h.later_host_bytes, os_res);
-    const uint64_t full_cap = h.avail_host_ram > full_arena_need ? (h.avail_host_ram - full_arena_need) : 0;
-    uint64_t spill_cap = 0;
-    const uint64_t spill_floor = kve3_auto::saturating_add(os_res, 2ull * kGiB);
-    if (h.avail_host_ram > spill_floor) {
-        spill_cap = h.avail_host_ram - spill_floor;
-        const uint64_t share_cap = (h.avail_host_ram - os_res) * 2ull / 5ull;
-        if (spill_cap > share_cap) spill_cap = share_cap;
+    // Unified expert-arena vs KV-spill RAM rule (#10908 + #11275 / Q4-74):
+    // - When full experts (+ explicit conversation cache) fit in available RAM alone (within ±1 GiB
+    //   measurement tolerance), KV gets only what remains beside them minus 2 GiB (or explicit OS reserve).
+    //   This guarantees KV spill never evicts a full expert arena on 48 GB PCs (#11275 -30% decode
+    //   regression) while still allowing 0.70 GiB KV on 32 GB laptops (#10908: 15 GiB experts, 18.4-19.0
+    //   GiB free -> 1.4-2.0 GiB KV room) with zero discontinuity across the full_arena_need boundary.
+    // - When full experts do NOT fit in RAM alone (4-tier spill to pageable/SSD), apply the bounded
+    //   40% share cap (`min(avail - (os_res + 2 GiB), 40% * (avail - os_res))`).
+    uint64_t ram_cap = 0;
+    if (h.later_host_bytes == 0) {
+        ram_cap = h.avail_host_ram > os_res ? (h.avail_host_ram - os_res) : 0;
+    } else if (kve3_auto::saturating_add(h.avail_host_ram, 1ull * kGiB) >= h.later_host_bytes) {
+        const uint64_t fit_reserve = h.os_reserve_bytes > 0 ? h.os_reserve_bytes : (2ull * kGiB);
+        const uint64_t need_with_res = kve3_auto::saturating_add(h.later_host_bytes, fit_reserve);
+        ram_cap = h.avail_host_ram > need_with_res ? (h.avail_host_ram - need_with_res) : 0;
+    } else {
+        const uint64_t spill_floor = kve3_auto::saturating_add(os_res, 2ull * kGiB);
+        if (h.avail_host_ram > spill_floor) {
+            ram_cap = h.avail_host_ram - spill_floor;
+            const uint64_t share_cap = (h.avail_host_ram - os_res) * 2ull / 5ull;
+            if (ram_cap > share_cap) ram_cap = share_cap;
+        }
     }
-    uint64_t ram_cap = full_cap > spill_cap ? full_cap : spill_cap;
 
     // Windows commit limit guard (#1607): never exceed available RAM + pagefile minus OS reserve.
     if (h.is_windows && h.commit_avail > 0 && h.commit_avail != ~uint64_t{0}) {

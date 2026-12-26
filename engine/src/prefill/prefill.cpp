@@ -1377,8 +1377,19 @@ inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
 // inject projections as one WMMA GEMM over xn16 (strata_pf_hcdown_bf16), xn16 written with token stride
 // 10240 + 64.  Rounding-level (another k order than hipBLASLt): quality-gated.
 inline bool pf_hcdown() {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] == '1'; }();
     return v;
+#else
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_PF_HCDOWN");
+        if (e && e[0] == '1') {
+            std::fprintf(stderr, "prefill: STRATA_PF_HCDOWN=1 is Radeon-only and ignored on this backend\n");
+        }
+        return false;
+    }();
+    return v;
+#endif
 }
 constexpr int64_t XN_PAD = 64;
 // S (opt-in STRATA_HCD_EXACT=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with

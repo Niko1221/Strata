@@ -393,6 +393,25 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PF_FUSED_SM75", "1"},
             {"STRATA_PF_FUSED_KQ", "1"},
         };
+#ifdef STRATA_Q4_OPT
+        // #9116 (Q4-26): 13 parity-verified decode/prefill switches for Qwen4 on RTX 20 / Quadro RTX (sm_75).
+        // Guarded under STRATA_Q4_OPT so Qwen3.8-Flash-Next stays untouched.
+        if (strata::core::q4_opt_enabled()) {
+            t.push_back({"STRATA_ADAPT_LAG", "2"});
+            t.push_back({"STRATA_CPU_IQ_ALL_EXACT1", "1"});
+            t.push_back({"STRATA_SIDE_MIXER", "2"});
+            t.push_back({"STRATA_ATTN_DAILY", "1"});
+            t.push_back({"STRATA_GR_UP75", "1"});
+            t.push_back({"STRATA_GU_SWIGLU", "1"});
+            t.push_back({"STRATA_QSA_ROWS", "1"});
+            t.push_back({"STRATA_DEQUANT_SIDE", "1"});
+            t.push_back({"STRATA_LFUSE", "1"});
+            t.push_back({"STRATA_PLE_COMPACT", "1"});
+            t.push_back({"STRATA_PLE_COPY_STREAM", "1"});
+            t.push_back({"STRATA_HC_UPMIX", "1"});
+            t.push_back({"STRATA_Q80_ROWS1", "1"});
+        }
+#endif
     } else if (ac == NvArchClass::Volta) {
         // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70).
         if (off("STRATA_SM70_PERF") || defaults026) return t;

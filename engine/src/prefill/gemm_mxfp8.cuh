@@ -369,7 +369,7 @@ struct State {
         return true;
     }
 
-    bool init(void* workspace, size_t workspace_bytes) {
+    bool init(void* workspace, size_t workspace_bytes, uint64_t min_reserve_bytes = 0) {
         if (lt != nullptr) return !failed;
         if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) {
             failed = true;
@@ -396,8 +396,8 @@ struct State {
             }
             if (budget > 0) {
                 size_t fb = 0, tb = 0;
-                // Keep 2 GiB headroom for verify buffers, CUDA graphs, and 1M/multi-slot KV allocations after prefill init().
-                const size_t reserve = 2ull << 30;
+                // Keep >= 2 GiB (or caller's --vram-reserve-mib, #10833) headroom for verify buffers, CUDA graphs, and KV allocations after prefill init().
+                const size_t reserve = std::max<size_t>(2ull << 30, (size_t) min_reserve_bytes);
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > reserve + (128ull << 20)) {
                     const size_t want = std::min<size_t>((size_t) budget, fb - reserve);
                     if (cudaMalloc((void**) &slab, want) == cudaSuccess) {

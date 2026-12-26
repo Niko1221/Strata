@@ -338,7 +338,12 @@ int main() {
         CHECK(!sm75_tensor_core_card(nullptr));
         CHECK(!sm75_tensor_core_card(""));
         const auto t75 = nv_default_env(7, 5, false, 0, 0, true);
-        CHECK(t75.size() == 10);
+#ifdef STRATA_Q4_OPT
+        const size_t kSm75Base = 10 + (q4 ? 13 : 0);
+#else
+        const size_t kSm75Base = 10;
+#endif
+        CHECK(t75.size() == kSm75Base);
         CHECK(find(t75, "STRATA_BF16_TC") && *find(t75, "STRATA_BF16_TC") == "1");
         CHECK(find(t75, "STRATA_SELECT_SIMT") && *find(t75, "STRATA_SELECT_SIMT") == "1");
         CHECK(find(t75, "STRATA_PA_V2T") && *find(t75, "STRATA_PA_V2T") == "1");
@@ -348,6 +353,15 @@ int main() {
         CHECK(find(t75, "STRATA_PF_FUSED_SM75") && *find(t75, "STRATA_PF_FUSED_SM75") == "1");
         CHECK(find(t75, "STRATA_PF_FUSED_KQ") && *find(t75, "STRATA_PF_FUSED_KQ") == "1");
         CHECK(!find(t75, "STRATA_EXPERT_I8_KQUANTS"));
+#ifdef STRATA_Q4_OPT
+        CHECK((find(t75, "STRATA_GR_UP75") != nullptr) == q4);
+        CHECK((find(t75, "STRATA_HC_UPMIX") != nullptr) == q4);
+        CHECK((find(t75, "STRATA_DEQUANT_SIDE") != nullptr) == q4);
+        CHECK((find(t75, "STRATA_PLE_COMPACT") != nullptr) == q4);
+        CHECK((find(t75, "STRATA_Q80_ROWS1") != nullptr) == q4);
+#else
+        CHECK(!find(t75, "STRATA_GR_UP75") && !find(t75, "STRATA_HC_UPMIX"));
+#endif
         CHECK(nv_default_env(7, 5, false, 0, 0, false).empty());
         CHECK(nv_default_env(7, 5, true, 0, 0, true).empty());
         put("STRATA_SM75_PERF", "0");
