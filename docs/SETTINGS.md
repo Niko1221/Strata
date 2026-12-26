@@ -440,6 +440,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_LOGPOS_TOPK` | number | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [README.md](bench-results/2026-10-03-v100-prompt-attn/README.md) |
 | `STRATA_MEGAKERNEL` | number | NVIDIA and AMD | - |
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_MEM_GUARD_SUBTRACT_PLE` | on / off | NVIDIA and AMD | - |
 | `STRATA_METAL_ARCHIVE_DIR` | on / off | Mac | - |
 | `STRATA_METAL_ARENA_ELASTIC` | on / off | Mac | - |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md), [README_MAC-Metal.md](hy4-flash/README_MAC-Metal.md) |

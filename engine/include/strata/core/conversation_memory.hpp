@@ -93,6 +93,20 @@ bool mem_credit_inactive_only(const char* env_value);
 void set_locked_own_file_bytes(uint64_t bytes);
 uint64_t locked_own_file_bytes();
 
+/// STRATA_MEM_GUARD_SUBTRACT_PLE=1: subtract unlocked RAM-mapped PLE file bytes from Linux MemAvailable before
+/// combining with cgroup/operator limits, so --conversation-cache-min-free-mib triggers before unlocked PLE pages are
+/// pushed out of the page cache (default OFF).
+bool mem_guard_subtract_ple(const char* env_value);
+bool mem_guard_subtract_ple_enabled();
+
+/// Unlocked file-backed PLE table bytes mapped in RAM (--ple-io ram when mlock failed, or --ple-io mmap; 0 = locked,
+/// direct I/O, or none).  Subtracted from MemAvailable only when STRATA_MEM_GUARD_SUBTRACT_PLE is enabled.
+void set_unlocked_ple_bytes(uint64_t bytes);
+uint64_t unlocked_ple_bytes();
+
+/// Saturating subtraction of unlocked RAM-mapped PLE bytes from an available-memory figure.
+uint64_t adjust_available_for_unlocked_ple(uint64_t available, uint64_t unlocked_ple, bool subtract_enabled);
+
 /// This process's resident file mappings that sit on the file lists: RssFile from a /proc/self/status text, less the
 /// locked bytes above (floor 0).  nullopt when the text has no readable RssFile line.
 std::optional<uint64_t> own_evictable_mapped_bytes(const std::string& status_text, uint64_t locked_file_bytes);

@@ -7929,6 +7929,14 @@ int main(int argc, char** argv) {
 #endif
         // the memory guard credits the process's own mapped file pages back only when they are not locked (conversation_memory.hpp)
         strata::core::set_locked_own_file_bytes(ple_table.locked() ? ple_table.table_bytes() : 0);
+        const uint64_t unlocked_ple_b = (pio.mode == strata::kernels::PleIo::Mmap && !ple_table.locked()) ? ple_table.table_bytes() : 0;
+        strata::core::set_unlocked_ple_bytes(unlocked_ple_b);
+#if defined(__linux__)
+        if (strata::core::mem_guard_subtract_ple_enabled() && unlocked_ple_b > 0)
+            std::fprintf(stderr, "strata generate: memory guard subtracting %.2f GiB unlocked PLE table from MemAvailable "
+                                 "(STRATA_MEM_GUARD_SUBTRACT_PLE=1)\n",
+                         (double) unlocked_ple_b / (double) (uint64_t(1) << 30));
+#endif
         if (pio.lock)
             std::fprintf(stderr, "strata generate: PLE table %s (%s) in %.1f s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
@@ -11777,6 +11785,7 @@ int main(int argc, char** argv) {
                 const uint64_t held = ple_table.table_bytes();
                 if (!ple_table.unlock()) return 0;
                 strata::core::set_locked_own_file_bytes(0);
+                strata::core::set_unlocked_ple_bytes(held);
                 ple_lock_by_policy = false;   // (given back: the conversation cache's give-back has nothing left to do)
                 return held;
             };
@@ -18515,11 +18524,14 @@ int main(int argc, char** argv) {
                 // #4518: the residency policy locked the PLE table before it knew what the rest of the load would take; if the lock is what
                 // leaves the automatic cache too little (or none), the lock is given back (the pages stay cached, the OS may reclaim them)
                 // and the cache is sized again.  --ple-io ram asked for by hand and --conversation-cache-mib N are never touched.
-                if (ple_lock_by_policy && ple_table.locked() &&
+                // Skip when STRATA_MEM_GUARD_SUBTRACT_PLE is enabled: unlocking would move PLE bytes into unlocked_ple_bytes()
+                // and subtract the same bytes back out of MemAvailable, losing mlock for 0 B of auto-cache gain.
+                if (ple_lock_by_policy && ple_table.locked() && !strata::core::mem_guard_subtract_ple_enabled() &&
                     strata::core::ple_lock_blocks_cache(cache_room, ple_table.table_bytes(), o.conversation_cache_min_free_mib)) {
                     const auto before = cache_room;
                     if (ple_table.unlock()) {
                         strata::core::set_locked_own_file_bytes(0);
+                        strata::core::set_unlocked_ple_bytes(ple_table.table_bytes());
                         cache_room = strata::core::available_host_bytes();
                         std::fprintf(stderr, "strata serve: PLE table lock given back: the lock left %.1f GiB of RAM for the conversation cache, "
                                              "%.1f GiB without it (the table stays cached; --conversation-cache-mib N and --ple-io ram are kept as asked)\n",
