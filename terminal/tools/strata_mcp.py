@@ -1622,19 +1622,27 @@ class Strata:
                 "last_used": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime)),
                 **self.custom_fields(cfg)}
 
-    @staticmethod
-    def dsv41_images(cfg: dict) -> str:
+    def dsv41_images(self, cfg: dict) -> str:
         """DeepSeek-V4.1-Flash's pictures as the server decides them (#10826): its picture reader comes from --mmproj, the
         config's dsv41_mmproj, a mmproj*.gguf beside the model or a --pack with a vision tower, and the server accepts pictures
         only when DsPictures.from_config makes a reader and the engine's own arguments (dsv41_kind.engine_args) still carry
         the tower and no `--vision off`.  The same calls here, so the description cannot drift from the server.
         -> "cpu" | "gpu" (the --vision-mode the engine gets), "on" (no mode: a pack's tower), or "off"."""
         try:
+            if str(self.src) not in sys.path:
+                sys.path.insert(0, str(self.src))       # serve/ and strata_control/ sit beside tools/
             from serve import ds_pictures, dsv41_kind
-        except ImportError:                             # noqa: BLE001 - no serve package beside this one: the saved arguments only
-            a = cfg.get("args") if isinstance(cfg.get("args"), list) else []
-            mode = a[a.index("--vision-mode") + 1] if "--vision-mode" in a[:-1] else None
-            return (mode if mode in ("cpu", "gpu") else "on") if "--mmproj" in a else "off"
+        except ImportError:                             # noqa: BLE001 - no serve package: the same rules on the saved config alone
+            a = [str(x) for x in cfg.get("args") or []] if isinstance(cfg.get("args"), list) else []
+
+            def after(flag):
+                return a[a.index(flag) + 1] if flag in a[:-1] else None
+            if cfg.get("ui_vision_enabled") is False or str(after("--vision") or "").strip().lower() in ("off", "no", "false", "0"):
+                return "off"
+            if not (cfg.get("dsv41_mmproj") or "--mmproj" in a):
+                return "off"
+            mode = after("--vision-mode") or cfg.get("dsv41_vision_device")
+            return mode if mode in ("cpu", "gpu") else "on"
         try:
             if ds_pictures.DsPictures.from_config(cfg) is None:
                 return "off"

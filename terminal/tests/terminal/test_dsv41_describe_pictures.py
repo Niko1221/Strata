@@ -11,7 +11,10 @@ DsPictures.from_config makes a reader and the engine arguments keep it: describe
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from strata_cli.launch import runner as R, settings as S
@@ -114,6 +117,32 @@ class Dsv41DescribePicturesTests(unittest.TestCase):
         for extra, keys in cases:
             with self.subTest(extra=extra, keys=keys):
                 self.assertEqual(self.describe(*extra, **keys)["images"] != "off", self.server_takes_pictures())
+
+    def cases_with_server_answer(self) -> list[tuple[dict, str]]:
+        m = str(self.home.base / "m" / "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S.gguf")
+        mm = str(self.mmproj)
+        return [({"args": ["--model", m]}, "off"),
+                ({"args": ["--model", m], "dsv41_mmproj": mm, "dsv41_vision_device": "gpu"}, "gpu"),
+                ({"args": ["--model", m, "--mmproj", mm, "--vision-mode", "cpu"]}, "cpu"),
+                ({"args": ["--model", m, "--mmproj", mm, "--vision", "off"]}, "off"),
+                ({"args": ["--model", m, "--mmproj", mm], "ui_vision_enabled": False}, "off")]
+
+    def test_run_as_a_script_from_tools(self) -> None:
+        # strata_mcp.py runs as a script (sys.path[0] = tools/): serve/ must still be found from self.src, not fall back
+        root = Path(__file__).resolve().parents[2]
+        code = ("import json,sys; sys.path[0] = sys.argv[1]; import strata_mcp; st = strata_mcp.Strata(sys.argv[2], src=sys.argv[3]); "
+                "print(json.dumps([st.dsv41_images(c) for c in json.loads(sys.argv[4])]))")
+        cases = self.cases_with_server_answer()
+        out = subprocess.run([sys.executable, "-c", code, str(root / "tools"), str(self.home.base), str(root), json.dumps([c for c, _ in cases])],
+                             cwd=str(self.home.base), capture_output=True, text=True, env={k: v for k, v in __import__("os").environ.items() if k != "PYTHONPATH"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout.strip().splitlines()[-1]), [want for _, want in cases])
+
+    def test_fallback_without_serve_follows_the_same_rules(self) -> None:
+        with mock.patch.dict(sys.modules, {"serve": None}):
+            for cfg, want in self.cases_with_server_answer():
+                with self.subTest(cfg=cfg):
+                    self.assertEqual(self.cat.strata.dsv41_images(cfg), want)
 
     def test_launch_no_longer_warns_when_the_reader_is_installed(self) -> None:
         for args, warned in ((("--mmproj", str(self.mmproj), "--vision-mode", "gpu"), False), ((), True)):
