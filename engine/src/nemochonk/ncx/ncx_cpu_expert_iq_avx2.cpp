@@ -331,7 +331,57 @@ template <int M>
 NCX_IQ_FN void rows_iq1s_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
     const size_t rowb = static_cast<size_t>(nsb) * 50u;
     const __m256i one8 = _mm256_set1_epi8(1);
-    for (int i = 0; i < nrows; ++i) {
+    auto dec_blk = [&](const uint8_t* sb, int ib, __m256i& gv, __m256i& sc, int& cb) {
+        const uint8_t* qs = sb + 2;
+        const uint16_t hw = iq_u16(sb + 34 + ib * 2);
+        const int scv = 2 * static_cast<int>((hw >> 12) & 7u) + 1;
+        const uint32_t i0 = qs[ib * 4 + 0] | ((static_cast<uint32_t>(hw) & 7u) << 8);
+        const uint32_t i1 = qs[ib * 4 + 1] | (((static_cast<uint32_t>(hw) >> 3) & 7u) << 8);
+        const uint32_t i2 = qs[ib * 4 + 2] | (((static_cast<uint32_t>(hw) >> 6) & 7u) << 8);
+        const uint32_t i3 = qs[ib * 4 + 3] | (((static_cast<uint32_t>(hw) >> 9) & 7u) << 8);
+        gv = _mm256_add_epi8(
+            _mm256_set_epi64x(static_cast<long long>(iqtab::iq1s_grid[i3]), static_cast<long long>(iqtab::iq1s_grid[i2]),
+                              static_cast<long long>(iqtab::iq1s_grid[i1]), static_cast<long long>(iqtab::iq1s_grid[i0])), one8);
+        sc = _mm256_set1_epi16(static_cast<short>(scv * 8));
+        cb = scv * ((hw & 0x8000u) ? 9 : 7);
+    };
+    int i = 0;
+    if constexpr (M == 1) {
+        const Q8KBlk* q0 = qx[0];
+        float* out0 = outs[0];
+        for (; i + 2 <= nrows; i += 2) {
+            const uint8_t* rp0 = base + static_cast<size_t>(r0 + i) * rowb;
+            const uint8_t* rp1 = rp0 + rowb;
+            __m256 af0 = _mm256_setzero_ps(), af1 = _mm256_setzero_ps();
+            for (int s = 0; s < nsb; ++s) {
+                const uint8_t nz = q0[s].nz32;
+                if (!nz) continue;
+                const uint8_t* sb0 = rp0 + static_cast<size_t>(s) * 50u;
+                const uint8_t* sb1 = rp1 + static_cast<size_t>(s) * 50u;
+                _mm_prefetch(reinterpret_cast<const char*>(sb0 + 2048), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(sb1 + 2048), _MM_HINT_T0);
+                __m256i ai0 = _mm256_setzero_si256(), ai1 = _mm256_setzero_si256();
+                int32_t b0 = 0, b1 = 0;
+                for (int ib = 0; ib < 8; ++ib) {
+                    if (!(nz & static_cast<uint8_t>(1u << ib))) continue;
+                    const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(q0[s].qs + ib * 32));
+                    const int16_t* bs = q0[s].bsums8 + ib * 4;
+                    const int32_t bsum = bs[0] + bs[1] + bs[2] + bs[3];
+                    __m256i g0, sc0, g1, sc1; int cb0, cb1;
+                    dec_blk(sb0, ib, g0, sc0, cb0); dec_blk(sb1, ib, g1, sc1, cb1);
+                    ai0 = iq_madd_acc(ai0, _mm256_maddubs_epi16(g0, xv), sc0); b0 += cb0 * bsum;
+                    ai1 = iq_madd_acc(ai1, _mm256_maddubs_epi16(g1, xv), sc1); b1 += cb1 * bsum;
+                }
+                const float sc0 = h2f_avx2(iq_u16(sb0)) * 0.125f * q0[s].d;
+                const float sc1 = h2f_avx2(iq_u16(sb1)) * 0.125f * q0[s].d;
+                af0 = _mm256_sub_ps(_mm256_fmadd_ps(_mm256_set1_ps(sc0), _mm256_cvtepi32_ps(ai0), af0), _mm256_setr_ps(sc0 * static_cast<float>(b0), 0, 0, 0, 0, 0, 0, 0));
+                af1 = _mm256_sub_ps(_mm256_fmadd_ps(_mm256_set1_ps(sc1), _mm256_cvtepi32_ps(ai1), af1), _mm256_setr_ps(sc1 * static_cast<float>(b1), 0, 0, 0, 0, 0, 0, 0));
+            }
+            out0[i] = hsum8_ps(af0);
+            out0[i + 1] = hsum8_ps(af1);
+        }
+    }
+    for (; i < nrows; ++i) {
         const uint8_t* rowp = base + static_cast<size_t>(r0 + i) * rowb;
         __m256 accf[M];
         for (int m = 0; m < M; ++m) accf[m] = _mm256_setzero_ps();
@@ -342,33 +392,18 @@ NCX_IQ_FN void rows_iq1s_m_avx2(const uint8_t* base, int nsb, int r0, int nrows,
             const uint8_t* sb = rowp + static_cast<size_t>(s) * 50u;
             _mm_prefetch(reinterpret_cast<const char*>(sb + 2048), _MM_HINT_T0);
             const float dx = h2f_avx2(iq_u16(sb)) * 0.125f;
-            const uint8_t* qs = sb + 2;
-            const uint8_t* qh = sb + 34;
             __m256i acci[M];
             int32_t bias[M];
             for (int m = 0; m < M; ++m) { acci[m] = _mm256_setzero_si256(); bias[m] = 0; }
             for (int ib = 0; ib < 8; ++ib) {
                 const uint8_t bit = static_cast<uint8_t>(1u << ib);
                 if (!(any_nz & bit)) continue;
-                const uint16_t hw = iq_u16(qh + ib * 2);
-                const int scv = 2 * static_cast<int>((hw >> 12) & 7u) + 1;
-                const uint32_t i0 = static_cast<uint32_t>(qs[ib * 4 + 0]) | ((static_cast<uint32_t>(hw) & 7u) << 8);
-                const uint32_t i1 = static_cast<uint32_t>(qs[ib * 4 + 1]) | (((static_cast<uint32_t>(hw) >> 3) & 7u) << 8);
-                const uint32_t i2 = static_cast<uint32_t>(qs[ib * 4 + 2]) | (((static_cast<uint32_t>(hw) >> 6) & 7u) << 8);
-                const uint32_t i3 = static_cast<uint32_t>(qs[ib * 4 + 3]) | (((static_cast<uint32_t>(hw) >> 9) & 7u) << 8);
-                const __m256i gv = _mm256_add_epi8(
-                    _mm256_set_epi64x(static_cast<long long>(iqtab::iq1s_grid[i3]),
-                                      static_cast<long long>(iqtab::iq1s_grid[i2]),
-                                      static_cast<long long>(iqtab::iq1s_grid[i1]),
-                                      static_cast<long long>(iqtab::iq1s_grid[i0])),
-                    one8);
-                const __m256i sc = _mm256_set1_epi16(static_cast<short>(scv * 8));
-                const int cb = scv * ((hw & 0x8000u) ? 9 : 7);
+                __m256i gv, sc; int cb;
+                dec_blk(sb, ib, gv, sc, cb);
                 for (int m = 0; m < M; ++m) {
                     if (!(qx[m][s].nz32 & bit)) continue;
                     const __m256i xv = _mm256_load_si256(reinterpret_cast<const __m256i*>(qx[m][s].qs + ib * 32));
-                    const __m256i p16 = _mm256_maddubs_epi16(gv, xv);
-                    acci[m] = iq_madd_acc(acci[m], p16, sc);
+                    acci[m] = iq_madd_acc(acci[m], _mm256_maddubs_epi16(gv, xv), sc);
                     const int16_t* bs = qx[m][s].bsums8 + ib * 4;
                     bias[m] += cb * (bs[0] + bs[1] + bs[2] + bs[3]);
                 }

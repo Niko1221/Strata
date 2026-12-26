@@ -21,6 +21,8 @@
 #define NCX_CPU_PAUSE() _mm_pause()
 #if defined(_MSC_VER)
 #include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
 #endif
 #else
 #define NCX_CPU_PAUSE() std::this_thread::yield()
@@ -179,7 +181,13 @@ bool cpu_has(const char* what) {
     if (!std::strcmp(what, "avx512"))  // F, BW, VL, DQ + BMI2 (pext)
         return avx2 && zmm && ((r7[1] >> 16) & 1) && ((r7[1] >> 30) & 1) && ((r7[1] >> 31) & 1) && ((r7[1] >> 17) & 1) &&
                ((r7[1] >> 8) & 1);
-    if (!std::strcmp(what, "avxvnni")) { int r71[4]; __cpuidex(r71, 7, 1); return avx2 && ((r71[0] >> 4) & 1); }
+    if (!std::strcmp(what, "avxvnni")) {
+        if (!avx2) return false;
+        int r0[4], r7_1[4]; __cpuid(r0, 0);
+        if (r0[0] < 7 || r7[0] < 1) return false;
+        __cpuidex(r7_1, 7, 1);
+        return ((r7_1[0] >> 4) & 1) != 0;
+    }
     if (!std::strcmp(what, "avx512vnni")) return cpu_has("avx512") && ((r7[2] >> 11) & 1) && ((r7[2] >> 1) & 1);
     return false;
 #elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
@@ -191,7 +199,14 @@ bool cpu_has(const char* what) {
         return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
                __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("avx2") &&
                __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
-    if (!std::strcmp(what, "avxvnni")) return cpu_has("avx2") && __builtin_cpu_supports("avxvnni");
+    if (!std::strcmp(what, "avxvnni")) {
+        if (!cpu_has("avx2") || __get_cpuid_max(0, nullptr) < 7) return false;
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        if (eax < 1) return false;
+        __cpuid_count(7, 1, eax, ebx, ecx, edx);
+        return ((eax >> 4) & 1u) != 0;
+    }
     if (!std::strcmp(what, "avx512vnni"))
         return cpu_has("avx512") && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vbmi");
     return false;
