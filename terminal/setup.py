@@ -17146,7 +17146,7 @@ def nemochonk_ram_available_gib(ram_gib: float) -> float | None:
 
 def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None) -> dict:
     """The plan of a NemoChonk start (strata_control/nemochonk_fit.py launch_plan): placement words and numbers, and the engine arguments the engine parses.  The model path is added by the caller."""
-    return nemochonk_fit.launch_plan(build, cards, ram_gib, backend=backend, ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
+    return nemochonk_fit.launch_plan(build, cards, ram_gib, backend=backend, slots=int(getattr(a, "parallel", None) or 1), ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
                                      vision_device_choice=getattr(a, "vision_mode", None) or getattr(a, "vision", None), dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
                                      cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib)
 
@@ -17216,6 +17216,9 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         warn(f"{ctx} tokens is beyond the {nemochonk_family.MAX_CONTEXT} the model was trained for")
     ok(f"context: {ctx} tokens")
     pack = model in nemochonk_family.ALL_BUILDS
+    slots = int(getattr(a, "parallel", None) or 1)
+    if slots not in nemochonk_family.PARALLEL_CHOICES or (slots > 1 and (backend != "cuda" or not pack or len(cards) > 1)):
+        fail("NemoChonk runs 2 to 4 concurrent text requests on one NVIDIA GPU with an ncx pack.", "Use --parallel 1 for other setups.")
     model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
     if local is not None and not pack:
         say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the official builds)")
@@ -17231,8 +17234,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         warn(w)
     if not plan["fits"]:
         warn(f"{plan['words']}: the engine will not start on this PC as it is")
-    if int(getattr(a, "parallel", None) or 1) > 1:
-        warn(f"{fam['title']} answers one request at a time with this engine: --parallel {a.parallel} is not used")
+    if slots > 1:
+        say(f"    up to {slots} text requests at once, drafting and conversation parking off")
     own_pack = bool(own and pack and local is not None and nemochonk_family.is_ncx_model_path(local))
     store = nemochonk_store(a) if own_pack else folder         # one of our packs/GSQ-RCO GGUFs from the person's folder (--gguf-dir / --model-path): what is not beside it (tokenizer, Vision, DMTP5) goes to Strata's own folder
     side = lambda n: folder if (own_pack and (folder / n).is_file()) else store     # where a shard is (or goes): beside the person's pack, else Strata's folder
@@ -17319,11 +17322,13 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "family": family}
     if backend != "cuda":
         cfg["backend"] = backend
+    if slots > 1:
+        cfg["parallel"] = slots
     if vis_path is not None:
         cfg[nemochonk_family.VISION_CONFIG_KEY] = str(vis_path)
     if dmtp5_path is not None:
         cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dmtp5_path)
-    if vis_path is not None:                                                  # where the picture encoder runs (owner rule: a card under 24 GB reads on the processor) and the RAM it takes
+    if vis_path is not None:                                                  # where the picture encoder runs (a card under 40 GB reads on the processor) and the RAM it takes
         cfg[nemochonk_family.VISION_DEVICE_KEY] = plan.get("vision_device") or "cpu"
         cfg[nemochonk_family.VISION_RAM_KEY] = plan.get("vision_ram_gib", 0.0)
     cfg["nemochonk_plan"] = {k: plan[k] for k in ("tier", "tier_mode", "words", "vram_use_gib", "ram_use_gib", "ssd_gib") if k in plan}      # what the launcher and the app say about the placement

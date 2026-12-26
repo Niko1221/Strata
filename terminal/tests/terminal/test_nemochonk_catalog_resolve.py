@@ -25,7 +25,9 @@ class Resolve(unittest.TestCase):
 
     def test_the_community_sizes_of_a_file_the_person_has(self):
         for s in F.COMMUNITY_SIZES:
-            self.assertEqual(self.cat.resolve(s.lower(), "nemochonk"), ("nemochonk", s))
+            # The official GSQ-RCO shorthands take precedence over same-named local quants.
+            expected = f"GSQ-RCO-{s}" if f"GSQ-RCO-{s}" in F.GSQRCO_BUILDS else s
+            self.assertEqual(self.cat.resolve(s.lower(), "nemochonk"), ("nemochonk", expected))
         self.assertEqual(self.cat.resolve("bf16-mxfp4", "nemochonk"), ("nemochonk", "BF16-MXFP4"))
 
     def test_an_unknown_size_is_still_an_error_with_the_offered_ones(self):
