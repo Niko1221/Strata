@@ -22,6 +22,7 @@ struct NcxBatch {
     NcxBatchSampler sampler;
     Slot slots[NCX_MAX_SLOTS];
     int running = 0;
+    int borrow_limit = 0;  // larger windows trade more time between admissions for faster prefill
 
     NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop, std::atomic<uint64_t>* pause)
         : e(eng), scratch(row), cancelled(stop), yield_for(pause) {}
@@ -128,7 +129,7 @@ struct NcxBatch {
         s.parked = false;
         const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         const int quantum = std::min(512, e.Tmax);
-        const int window_cap = std::max(quantum, e.pp_max);
+        const int window_cap = std::max(quantum, borrow_limit);
         if (!reused && !stopped()) {
             s.prefix.clear();
             s.turn.toks.clear();
