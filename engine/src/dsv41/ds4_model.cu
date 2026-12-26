@@ -775,6 +775,45 @@ struct Dev {
     uint8_t* mstage = nullptr;
 };
 
+// Restores Dev::pre / Dev::f_pre on scope exit so per-layer pointer swaps remain invariant across odd layer counts,
+// multi-GPU splits, CUDA graph replay, and early error returns.
+struct PrePtrGuard {
+    static constexpr size_t kInline = 16;
+    Dev* devs = nullptr;
+    size_t n = 0;
+    float* pre[kInline] = {};
+    float* f_pre[kInline] = {};
+    std::vector<std::pair<float*, float*>> extra;
+    explicit PrePtrGuard(Dev& d) : devs(&d), n(1) {
+        pre[0] = d.pre;
+        f_pre[0] = d.f_pre;
+    }
+    explicit PrePtrGuard(std::vector<Dev>& v) : devs(v.data()), n(v.size()) {
+        const size_t k = std::min(n, kInline);
+        for (size_t i = 0; i < k; ++i) {
+            pre[i] = devs[i].pre;
+            f_pre[i] = devs[i].f_pre;
+        }
+        if (n > kInline) {
+            extra.resize(n - kInline);
+            for (size_t i = kInline; i < n; ++i) extra[i - kInline] = {devs[i].pre, devs[i].f_pre};
+        }
+    }
+    PrePtrGuard(const PrePtrGuard&) = delete;
+    PrePtrGuard& operator=(const PrePtrGuard&) = delete;
+    ~PrePtrGuard() {
+        const size_t k = std::min(n, kInline);
+        for (size_t i = 0; i < k; ++i) {
+            devs[i].pre = pre[i];
+            devs[i].f_pre = f_pre[i];
+        }
+        for (size_t i = kInline; i < n; ++i) {
+            devs[i].pre = extra[i - kInline].first;
+            devs[i].f_pre = extra[i - kInline].second;
+        }
+    }
+};
+
 // the chunked prompt path's buffers on a device: a chunk of C tokens through a layer at once (the attention in slabs of
 // A queries, the indexer in slabs of AI), its GEMMs through FP16 reconstructions of the weights and cuBLAS
 // DS4_PRED_DUMP: a fixed +-1 random projection of the router input (D -> 256), one block a token
@@ -1423,10 +1462,13 @@ struct Model::Impl {
     unsigned mk_seq = 0;
     int d_dev = 0;                    // the drafter's first block's device
     bool spec_win = false;            // the window being run is a draft's verification (layer() keeps backups)
+    bool taps_on_dev = false;         // single-GPU async window wrote taps directly into d.xe (skips D2H+H2D bounce)
     float* h_taps = nullptr;          // pinned [kWin][targets][dim]: the last window's taps
     cudaEvent_t ev_seed = nullptr;    // the drafter's seeding read h_taps: the next window's taps wait for it
     float* d_confv = nullptr;         // on the head device
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
+    float* d_mk_pv = nullptr;         // [512] fused markov_add_q8_argmax block partial maxes (head_dev)
+    int* d_mk_pi = nullptr;           // [512] fused markov_add_q8_argmax block partial indices (head_dev)
     float conf_threshold = std::getenv("DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("DS4_DSPARK_CONF")) : 0.5f;
     // a sampled round's drafts: the distribution q each one was drawn from (its kept list, on the head device) for
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
@@ -2611,8 +2653,14 @@ struct Model::Impl {
             for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(s[i]));
             const float dd = amax > 0.0f ? amax / 127.0f : 0.0f;
             const uint16_t dh = strata::kernels::f16_from_f32(dd);
+#if (defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)) && !defined(STRATA_METAL)
+            // Split SoA on CUDA/HIP: int8 codes [0..n) followed by F16 scales [n..n+nb*2) — identical bytes, 32 B aligned.
+            std::memcpy(q.data() + n + b * 2, &dh, 2);
+            int8_t* o = (int8_t*) (q.data() + b * 32);
+#else
             std::memcpy(q.data() + b * 34, &dh, 2);
             int8_t* o = (int8_t*) (q.data() + b * 34 + 2);
+#endif
             for (int i = 0; i < 32; ++i) {
                 const float x = dd > 0.0f ? s[i] / dd : 0.0f;
                 o[i] = (int8_t) std::max(-127.0f, std::min(127.0f, std::round(x)));
@@ -3590,7 +3638,8 @@ struct Model::Impl {
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
-                (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+                (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err) ||
+                 !dalloc(d, d_mk_pv, 512, err) || !dalloc(d, d_mk_pi, 512, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
@@ -6402,7 +6451,13 @@ struct Model::Impl {
                 for (size_t i; (i = wi.fetch_add(1)) < nw;) read_mx(L[(size_t) warm[i].layer], warm[i].e, buf.data());
             });
         for (auto& t : wt) t.join();
-        if (nw > 0 && nw * 100 >= warm.size() * 95) mmap_warm_all = true;
+        if (nw > 0 && nw * 100 >= warm.size() * 95) {
+            mmap_warm_all = true;
+            // Only disable default router lookahead when every CPU-lane expert is warmed in OS page cache and no
+            // ExpertStore prefetch is active (preserving lookahead for remaining cold experts and store->prefetch).
+            if (std::getenv("DS4_AHEAD") == nullptr && !disk_skip_auto && store_gb() <= 0.0 && nw == warm.size())
+                ahead_mode = 0;
+        }
         if (o.verbose && nw > 0)
             std::fprintf(stderr, "ds4: %zu CPU-lane experts read ahead (%.1f GB) in %.1f s\n", nw,
                          nw * (double) L[0].blob / 1e9, (now_ms() - t0) / 1000.0);
@@ -11568,13 +11623,16 @@ struct Model::Impl {
             std::fwrite(h_taps + (size_t) row0 * nt * D, 4, (size_t) n * nt * D, dump_d);
             std::fflush(dump_d);
         }
+        const bool dev_taps = taps_on_dev && dump_d == nullptr && row0 + n <= kWin && nt <= kPicks;
         for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
             const int na = std::min(kWin, n - a);
-            CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
-                               cudaMemcpyHostToDevice, d.st));
-            if (!mv(d, {job(d_main_proj, d.xe, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
+            const float* src = dev_taps ? d.xe + (size_t) (row0 + a) * nt * D : d.xe;
+            if (!dev_taps)
+                CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
+                                   cudaMemcpyHostToDevice, d.st));
+            if (!mv(d, {job(d_main_proj, src, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
         }
-        CK(cudaEventRecord(ev_seed, d.st));
+        if (!dev_taps) CK(cudaEventRecord(ev_seed, d.st));
         Finish fm;
         fm.w = d_main_norm;
         fm.eps = g.eps;
@@ -11631,6 +11689,7 @@ struct Model::Impl {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
         const int64_t p0 = pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
+        PrePtrGuard pre_guard(devs);
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
@@ -11657,6 +11716,10 @@ struct Model::Impl {
         dp.async = !sync_decode && T <= async_max_t;
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
+            if (layer_gpu_only(L[(size_t) il])) {
+                dp.seq[il] = 0;
+                continue;
+            }
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
         }
@@ -11745,13 +11808,23 @@ struct Model::Impl {
                 sp.seed = dq_seed;
             }
             for (int i = 0; i < T; ++i) {   // the markov bias of the token before, then that position's draft
-                if (d_mk_head_q8 != nullptr) markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
-                else markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
                 if (drafts_q) {
+                    if (d_mk_head_q8 != nullptr) markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
+                    else markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
                     sp.counter = dq_counter + (uint64_t) i;
                     strata::dsv41k::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
-                } else
+                } else {
+#if (defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)) && !defined(STRATA_METAL)
+                    if (d_mk_head_q8 != nullptr && d_mk_pv != nullptr) {
+                        markov_add_q8_argmax(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R,
+                                             d_mk_pv, d_mk_pi, d_ints + i + 1, hd.st);
+                        continue;
+                    }
+#endif
+                    if (d_mk_head_q8 != nullptr) markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
+                    else markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
                     strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
+                }
             }
         }
         confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
@@ -11841,6 +11914,7 @@ struct Model::Impl {
                 dp.rseq[r] = sv[c];
                 dp.rpos[r] = sqs[(size_t) sv[c]].pos + t;
             }
+        PrePtrGuard pre_guard(devs);
         Dev& d = devs[(size_t) d_dev];
         cudaSetDevice(d.id);
         for (int r = 0; r < NR; ++r) std::memcpy(h_emb + (size_t) r * D, embed_pinned + (size_t) tk[r] * D, (size_t) D * 2);
@@ -11850,6 +11924,10 @@ struct Model::Impl {
         dp.async = par || !sync_decode;   // (a multi step's rows always on the async path)
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
+            if (layer_gpu_only(L[(size_t) il])) {
+                dp.seq[il] = 0;
+                continue;
+            }
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
         }
@@ -11940,6 +12018,12 @@ struct Model::Impl {
                 for (int i = 0; i < T; ++i) {
                     float* row = hd.logits + (size_t) (c * T + i) * V;
                     int* ic = d_ints + (size_t) c * W;
+#if (defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)) && !defined(STRATA_METAL)
+                    if (d_mk_head_q8 != nullptr && d_mk_pv != nullptr) {
+                        markov_add_q8_argmax(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, d_mk_pv, d_mk_pi, ic + i + 1, hd.st);
+                        continue;
+                    }
+#endif
                     if (d_mk_head_q8 != nullptr) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
                     strata::dsv41k::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
@@ -14007,6 +14091,7 @@ struct Model::Impl {
         cache_settle();
         warm_after(took);
         // (the drafter seeded from the run's last rows - when they went through every layer: not after a yield)
+        taps_on_dev = false;
         const int nr = std::min({T_last, tap_cap, a > 0 ? n - a : n});   // (the rows that went through every layer)
         if (took == n && !seed_drafter(pos - nr, nr, 0, err)) return false;
         if (took < n) return true;   // (a yield: no restore point reached, no checkpoint kept)
@@ -14052,6 +14137,16 @@ struct Model::Impl {
 
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
+    // A layer whose experts are 100% resident in VRAM and needs no host-side trace / profile / lookahead work can bypass
+    // the PCIe request/response mailbox altogether (zero __threadfence_system(), zero serve_lane wakeup, zero mx_wait spin).
+    bool layer_gpu_only(const Layer& l) const {
+        const bool has_ahead = ahead_mode > 0 &&
+                               (ahead_layer(l, 1) != nullptr || (ahead_mode >= 2 && ahead_layer(l, 2) != nullptr));
+        return l.n_vram == l.n_exp && l.vram_tab != nullptr && !has_ahead &&
+               (o.profile.empty() || o.profile_readonly) &&
+               (l.mtp || (trace_f == nullptr && l.rc_n == 0 && !store && disk_skip_w <= 0.0f && ram_skip_w <= 0.0f));
+    }
+
     void plan_window(int64_t p0, int T, WinPlan& wp) {
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows, and the
@@ -14079,8 +14174,12 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
             if (wp.async) {
-                wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                if (layer_gpu_only(l)) {
+                    wp.seq[il] = 0;
+                } else {
+                    wp.seq[il] = ++seq_issued;
+                    layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                }
             }
         }
     }
@@ -14174,6 +14273,12 @@ struct Model::Impl {
         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
         const int D = g.dim;
         cudaSetDevice(d.id);
+        // Single-GPU async windows write taps directly into unused d.xe (0 B extra VRAM, skips 736 KB/rd PCIe bounce).
+        if (devs.size() == 1 && peer_devs.empty() && wplan.async && dump_d == nullptr && T <= kWin && (int) nt <= kPicks) {
+            hc_mean(d.h, T, g.hc, D, d.xe + j * D, (long long) nt * D, d.st);
+            taps_on_dev = true;
+            return true;
+        }
         hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
         if (wait) CK(cudaStreamWaitEvent(d.st, ev_seed, 0));
         CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
@@ -14222,6 +14327,7 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
+        taps_on_dev = false;
         plan_window(p0, T, wplan);
         prof_window = prof_on && T == 1;
         n_logits = std::min(logits_rows, T);
@@ -14272,6 +14378,7 @@ struct Model::Impl {
                std::all_of(ln_layer.begin(), ln_layer.end(), [](int c) { return c < 0; }) && win_graphs.warm(T);
     }
     bool forward_serial(int64_t p0, int T, std::string& err) {
+        PrePtrGuard pre_guard(devs);
         const int D = g.dim, H = g.hc;
         int cur = L[0].dev;
         if (ds4_dbg("DS4_SYNC_WIN")) cudaDeviceSynchronize();
@@ -14385,6 +14492,7 @@ struct Model::Impl {
 
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Dev& d = devs[(size_t) di];
+        PrePtrGuard pre_guard(d);
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
@@ -14971,8 +15079,9 @@ struct Model::Impl {
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
+            const bool pub = lead && sq != 0;
             int na[2] = {0, 0};   // lookahead: the next layers' guesses (their gate on this FFN input), published below
-            for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
+            for (int a = 1; pub && a <= std::min(2, ahead_mode); ++a) {
                 const Layer* nx = ahead_layer(L0, a);
                 if (nx == nullptr) break;
                 const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
@@ -14983,7 +15092,7 @@ struct Model::Impl {
                 na[a - 1] = m;
             }
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
-                          d.plan_ptr, lead ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
+                          d.plan_ptr, pub ? reqs + slot : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, na[0],
                           na[1]);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
@@ -14994,8 +15103,8 @@ struct Model::Impl {
                 x3::MoeArgs ma;
                 ma.plan_ptr = d.plan_ptr;
                 ma.plan_w = d.rw;
-                ma.cpu_part = lead ? resps[slot].part[0] : nullptr;
-                ma.cpu_flag = lead ? &resps[slot].cpu[0] : nullptr;
+                ma.cpu_part = pub ? resps[slot].part[0] : nullptr;
+                ma.cpu_flag = pub ? &resps[slot].cpu[0] : nullptr;
                 ma.lay = lay;
                 ma.k = l.k_exp;
                 ma.n_embd = D;
@@ -15024,7 +15133,7 @@ struct Model::Impl {
                 // the PCIe lane (a layer that streams): the experts the host reads for it pulled into this GPU's slots as
                 // they land, into the plan, their gate / up - all while the CPU lane computes - their down with the VRAM
                 // ones' below
-                const int lc = lead && nm == 1 && mx ? lane_class(l.il) : -1;
+                const int lc = pub && nm == 1 && mx ? lane_class(l.il) : -1;
                 if (lc >= 0) {
                     const LaneDev& LD = ln_dev[(size_t) l.dev];
                     pcie::stream_fetch(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
@@ -15033,7 +15142,7 @@ struct Model::Impl {
                     m2.plan_ptr = LD.plan2;
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
-                if (lead) wait_seq(&resps[slot].seq, sq, s);
+                if (pub) wait_seq(&resps[slot].seq, sq, s);
                 const double m2 = tlog2 ? now_ms() : 0.0;
                 prof_mark(d, 4);
                 if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
@@ -15042,7 +15151,7 @@ struct Model::Impl {
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
                 // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
-                const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
+                const int lc = ln_win && T <= kWin && pub && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
                 if (lc >= 0) {
                     const LaneDev& LD = ln_dev[(size_t) l.dev];
                     pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
@@ -15064,10 +15173,10 @@ struct Model::Impl {
                 wa.n_groups = d.n_groups;
                 wa.plan_ptr = d.plan_ptr;
                 wa.plan_w = d.rw;
-                wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
+                wa.cpu_part = pub ? &resps[slot].part[0][0] : nullptr;
                 wa.cpu_stride = kMaxDim;
-                wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
-                wa.wait_ptr = lead ? &resps[slot].seq : nullptr;
+                wa.cpu_flag = pub ? resps[slot].cpu : nullptr;
+                wa.wait_ptr = pub ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
                 wa.x = d.x;
                 wa.x_stride = (size_t) D;
@@ -15091,7 +15200,7 @@ struct Model::Impl {
             if (nm > 1) allreduce(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s);
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
-            CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            std::swap(d.pre, d.f_pre);
             prof_mark(d, 5);
             return true;
         }
@@ -15164,7 +15273,7 @@ struct Model::Impl {
             hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);
-            CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+            std::swap(d.pre, d.f_pre);
             return true;
         }
 #endif
@@ -15409,7 +15518,7 @@ struct Model::Impl {
         std::swap(d.h, d.h2);
         dump_sub(d, "h_out", l.il, p0, T, d.h, (size_t) T * H * D * 4);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, l.il, p0, T);   // (post-layer residual, as the chunk path writes it)
-        CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+        std::swap(d.pre, d.f_pre);
         if (phases && T == 1) {
             const double ph4 = now_ms();
             ph[0] += ph2 - ph0; ph[1] += ph3 - ph2; ph[2] += ph4 - ph3; if (ph_prev > 0 && ph0 - ph_prev < 5.0) ph[3] += ph0 - ph_prev; ph_prev = ph4; ++ph_n;
@@ -15539,6 +15648,7 @@ struct Model::Impl {
         const int D = g.dim;
         for (int t = 0; t < T; ++t)
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
+        taps_on_dev = false;
         plan_window(0, T, wp);
         prof_window = false;
         n_logits = T;
