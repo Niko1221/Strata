@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import { effortWord } from '../server/effort-word.mjs';
 import {
-  isNemochonk, isNemochonkFamily, isNemochonkInstance, nemochonkVisionShard, withoutNemochonkVision, nemochonkEffortWord, nemochonkEffortChoice, nemochonkEffortPatch, nemochonkMtpChoice, nemochonkMtpPatch,
+  nemochonkParallelFor, isNemochonk, isNemochonkFamily, isNemochonkInstance, nemochonkVisionShard, withoutNemochonkVision, nemochonkEffortWord, nemochonkEffortChoice, nemochonkEffortPatch, nemochonkMtpChoice, nemochonkMtpPatch,
   NEMOCHONK_READY_S, NEMOCHONK_DRAIN_S, NEMOCHONK_MODELS, NEMOCHONK_FAMILY, NEMOCHONK_ARCH, NEMOCHONK_DMTP5_KEY, NEMOCHONK_VISION_KEY, NEMOCHONK_DMTP5_FILE, NEMOCHONK_VISION_FILE, NEMOCHONK_CONTEXTS,
   NEMOCHONK_DEFAULT_CONTEXT, NEMOCHONK_PARALLEL_MAX, NEMOCHONK_SAMPLING, NEMOCHONK_DEFAULT_DMTP5, NEMOCHONK_DMTP5_GIB, nemochonkDraftingOn,
 } from '../server/nemochonk.mjs';
@@ -276,4 +276,22 @@ test('a custom NemoChonk build is a version of its model, from .strata files', a
   assert.deepEqual([...CUSTOM_FILE_TYPES['nemochonk']], ['strata']);
   const out = withCustomBuilds([], [{ model: 'nemochonk-mine', custom: true, base_family: 'nemochonk', display_name: 'Mine', ready: true }]);
   assert.equal(out.find(g => g.family === 'nemochonk')?.title, 'NemoChonk-Nano-95B-A7B');
+});
+
+test('concurrent requests follow the selected GPU and the pack at load', () => {
+  const cfg = { backend: 'cuda', args: ['--model', 'Ultra.strata'], parallel: 8 };
+  const one = { gpus: [{ index: 0, vendor: 'nvidia' }] };
+  const two = { gpus: [...one.gpus, { index: 1, vendor: 'nvidia' }] };
+  assert.equal(nemochonkParallelFor(cfg, one), 4);
+  assert.equal(nemochonkParallelFor(cfg, two), 1);
+  assert.equal(nemochonkParallelFor({ ...cfg, gpu: [1], parallel: 3 }, two), 3);
+  assert.equal(nemochonkParallelFor({ ...cfg, parallel: -1 }, one), 1);
+  assert.equal(nemochonkParallelFor({ ...cfg, args: ['--model', 'NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf'] }, one), 4);
+  for (const hw of [{}, { gpus: [] }, { gpus: [{ index: 0, uma: true }] }, { gpus: [{ index: 0, vendor: 'amd' }] }]) {
+    assert.equal(nemochonkParallelFor(cfg, hw), 1);
+  }
+  for (const patch of [{ gpu: [0, 1] }, { backend: 'hip' }, { args: ['--model', 'legacy.gguf'] },
+    { args: [...cfg.args, '--peer-pool'] }, { args: [...cfg.args, '--gpu-ids', '0,1'] }]) {
+    assert.equal(nemochonkParallelFor({ ...cfg, ...patch }, one), 1);
+  }
 });

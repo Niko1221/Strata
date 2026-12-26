@@ -91,7 +91,8 @@ class Gate(unittest.TestCase):
     def args(self, **kw):
         return argparse.Namespace(**{"backend": None, "gguf_dir": None, "models_dir": tempfile.gettempdir() + "/nc-nowhere", **kw})
 
-    def test_setup_menu_offers_it_only_where_a_backend_ships(self):
+    @mock.patch.object(F, "platform_key", return_value="linux-x86_64")
+    def test_setup_menu_offers_it_only_where_a_backend_ships(self, _platform):
         with mock.patch.object(F, "backend_shipped", side_effect=lambda b, *a, **k: b == "cuda"):
             self.assertTrue(strata_setup.nemochonk_offered(self.args()))
             self.assertTrue(strata_setup.nemochonk_offered(self.args(backend="nvidia")))

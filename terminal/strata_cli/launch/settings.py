@@ -421,7 +421,7 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
         return INKLING_MAX_PARALLEL
     if family == "nemochonk":
         from strata_control import nemochonk_family
-        return nemochonk_family.PARALLEL_MAX if str(vendor or "nvidia").lower() in ("nvidia", "cuda") else 1
+        return nemochonk_family.PARALLEL_MAX if str(vendor or "").lower() in ("nvidia", "cuda") else 1
     if family in ("hy4-flash", "ling-3.2-air"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
@@ -521,7 +521,8 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
     return out
 
 
-def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None) -> list[Notice]:
+def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | None = None, ram_gb: float | None = None, vendor: str | None = None,
+                   cards: list[dict] | None = None) -> list[Notice]:
     out: list[Notice] = []
     if s.parallel is None:
         return out
@@ -544,6 +545,16 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
         return out
     if s.family == "nemochonk":
         cap = max_parallel(s.family, vendor)
+        if cards is None:
+            count = len(s.gpus) if s.gpus else int(bool(vram_gb))
+        else:
+            selected = [c for i, c in enumerate(cards) if c.get("usable", True)
+                        and (not s.gpus or c.get("index", i) in s.gpus)]
+            count = len(selected)
+            if _cards_unified(selected, vendor):
+                count = 0
+        if count != 1 or (s.gpus and len(s.gpus) != 1):
+            cap = 1
         if int(s.parallel) > cap:
             out.append(Notice("error", f"This NemoChonk setup supports up to {cap} concurrent requests.",
                               "Use 2 to 4 only with an ncx pack on one NVIDIA GPU."))
@@ -637,7 +648,7 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
         p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), slots=int(s.parallel or 1), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
                                vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
-                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
+                               dmtp5=nemochonk_mtp_choice(s), kv=(s.kv or nemochonk_family.DEFAULT_KV).lower(), tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")

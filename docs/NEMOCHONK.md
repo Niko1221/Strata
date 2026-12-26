@@ -2,10 +2,10 @@
 
 ## Concurrent text requests on one NVIDIA GPU
 
-Use the server and CUDA ncx engine built from this branch together. The default is one request.
+Use matching versions of the server and CUDA ncx engine that support concurrent requests. The default is one request.
 To let four clients generate at once, choose **Concurrent requests** in the app or use
 `--parallel 4` with an installed NemoChonk pack. The other choices are 1, 2 and 3.
-For example, with an Ultra pack already installed and this branch's engine selected, run
+With an Ultra pack installed and a compatible engine selected, run
 
 ```sh
 strata launch --family nemochonk --model Ultra --parallel 4
@@ -30,9 +30,16 @@ Choose one slot to keep drafting and parking available.
 The setting applies to ncx packs on a single CUDA GPU with virtual memory support.
 Other NemoChonk backends and multi-GPU runs still use one request.
 
-On CUDA, use `--kv bf16`, `--kv q8_0` or `--kv q4_0` to choose a cache format. Leave it out
+On CUDA and HIP, use `--kv bf16`, `--kv q8_0` or `--kv q4_0` to choose a cache format. Leave it out
 to let the engine choose. The memory plan includes the indexer keys in every format.
-The card maps memory in blocks as the prompt grows. Cancelling a read releases its blocks.
+On CUDA with virtual memory support, the card maps memory in blocks as the prompt grows.
+Cancelling a read releases its blocks. Under pressure the engine can also release cached
+prompts in idle slots. It keeps active and paused requests.
+
+To diagnose sampling, set `NCX_BATCH_SAMPLE=0` before launch to select sampled tokens
+one request at a time. Greedy decoding still selects tokens together. `NCX_GDP_FUSE=0`
+controls the single-stream recurrence. Batched CUDA decode always uses the fused
+recurrence so each row updates the state of its own slot.
 
 ## Engine overview
 

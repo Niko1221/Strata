@@ -315,7 +315,7 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
     const withCustom = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);        // the person's own builds are versions here too (#8588): the raw catalog does not know them
     const ownQuant4 = isQwen4 && !withCustom.some(f => f.sizes.some(s => s.id === model && s.custom));        // Loop (2 steps) is for Strata's own Qwen4 quantization only
     const q4Size = withCustom.flatMap(f => f.sizes).find(s => s.id === model);
-    const nemoParallel = isNemo && !q4Size?.custom && q4Size?.nemochonk?.backend === 'cuda' && (q4Size.nemochonk.cards ?? 1) === 1;
+    const nemoParallel = isNemo && !q4Size?.custom && q4Size?.nemochonk?.backend === 'cuda' && (q4Size.nemochonk.cards ?? 0) === 1;
     const q4MtpReady = !isQwen4 || qwen4MtpReady(q4Size?.model, undefined, q4Size?.qwen4?.backend);        // a .strata build: the engine takes no MTP yet (qwen4_family.STRATA_BUILD_FLAG_READY)
     const q4LoopReady = ownQuant4 && qwen4LoopReady(q4Size?.model, q4Size?.qwen4?.backend);        // Loop (2 steps) per build and backend (qwen4_family.LOOP_READY)
     const q4MtpPaused = q4LoopReady && values.q4_loop === 'on' && (isQwen4GgufBuild(q4Size?.model) || q4Size?.qwen4?.backend !== 'metal');

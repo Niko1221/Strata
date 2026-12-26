@@ -917,7 +917,7 @@ class Strata:
         metal = vendor == "apple" or mac
         backend = "metal" if metal else {"amd": "hip", "intel": "sycl"}.get(vendor, "cuda")
         kw = dict(unified=unified, mac=mac, vision=False if metal else vision, ram_available_gib=ram_available_gib,
-                  backend=backend, card=usable[0] if usable else None)
+                  backend=backend, card=max(usable, key=lambda c: float(c.get("vram_gb") or 0), default=None))
         p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, **kw)
         rec = nemochonk_fit.recommend_gsqrco(cards, ram_gib, **kw) if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend(cards, ram_gib, **kw)
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",

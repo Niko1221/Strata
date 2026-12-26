@@ -215,6 +215,7 @@ def pack_args(ctx: int, *, kv: str | None = None, vision_path=None, vision_devic
     """The arguments of a pack start (PACK_ENGINE_FLAGS), in this order; each optional one only when it is given."""
     f = PACK_ENGINE_FLAGS
     a = [f["ctx"], str(int(ctx))]
+    kv = str(kv or "").lower()
     if kv in F.KV_FORMATS:
         a += [f["kv"], kv]
     if vision_path:
@@ -510,6 +511,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     tier = tier_flag(tier)
     if backend == "metal":                              # the Mac engine: one pool, no pictures, the engine's own KV (nothing to choose); drafting ON unless said off (DEFAULT_DMTP5_METAL)
         unified, mac, vision, dmtp5 = True, True, False, ("on" if dmtp5_wanted_metal(dmtp5) else "off")
+    kv = str(kv or "").lower()
     if kv not in F.KV_FORMATS or mac or str(backend).lower() not in ("cuda", "hip"):
         kv = F.DEFAULT_KV
     slots = max(1, min(int(slots or 1), F.PARALLEL_MAX))
@@ -519,7 +521,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     embd_ram = embd_ram_gib(build)
     is_gsq = F.is_gsqrco_build(build)
     used_cards = pick_cards(cards, unified)
-    if slots > 1 and (mac or str(backend).lower() != "cuda" or len(used_cards) > 1):
+    if slots > 1 and (mac or unified or str(backend).lower() != "cuda" or len(used_cards) != 1):
         slots = 1
     if slots > 1:
         dmtp5 = "off"
@@ -554,7 +556,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     refused = word == "on" and not use_dmtp5                              # `--mtp on` on a card whose engine does not draft with DMTP-5: said, not loaded
     auto_on = word is None and use_dmtp5
     vdev = vision_device(vision_device_choice, card_gib, unified, build=build)       # the CARD decides, not what the person keeps back of it
-    hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete) else (F.DRAFT_HOLD_VISION_GIB if (vision_hold and discrete and vision and vdev == "gpu") else 0.0)
+    hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete) else (F.DRAFT_HOLD_VISION_GIB if (slots == 1 and vision_hold and discrete and vision and vdev == "gpu") else 0.0)
     if hold:
         vram = max(0.0, vram - hold)                  # a drafting start keeps DMTP-5's room (and the GPU picture reader's) free of experts: serve passes `--vram-gib` = the card less this
     want_ctx = max(MIN_CONTEXT, min(int(ctx or F.DEFAULT_CONTEXT), F.MAX_CONTEXT))
@@ -614,7 +616,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
                     ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, kv_resident=kv_resident, kv_grow=kv_grow)
-    if (not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
+    if (slots == 1 and not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
             and resident_pct * ENGINE_RESIDENT_FACTOR >= 100.0 * F.DRAFT_MIN_RESIDENT):
         # a plain start that keeps 40 % of the experts in VRAM turns the engine's speculative decoding on, whose state history is allocated after READY; with pictures on the card the engine's
         # pool had filled it and the picture reader then failed to allocate (live 0.2.35 engine, RTX 5090, 12-19): its 1.9 GiB are kept out of the budget too (serve's --vram-gib)

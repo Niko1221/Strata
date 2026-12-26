@@ -81,6 +81,25 @@ export const NEMOCHONK_CONTEXTS = Object.freeze([4096, 8192, 16384, 32768, 65536
 export const NEMOCHONK_DEFAULT_CONTEXT = 131072;
 /** Conversations at once (nemochonk_family.PARALLEL_MAX): opt-in text batching on a single CUDA card. */
 export const NEMOCHONK_PARALLEL_MAX = 4;
+
+/** Recheck saved settings after GPU selection. A single slot also overrides stale engine flags. */
+export function nemochonkParallelFor(config, hardware) {
+  const args = Array.isArray(config?.args) ? config.args.map(String) : [];
+  const at = Math.max(args.lastIndexOf('--parallel'), args.lastIndexOf('--batch'));
+  if (config?.parallel == null && at < 0) return undefined;
+  if (String(config.backend).toLowerCase() !== 'cuda' || !nemochonkIsPack(config)) return 1;
+  const selected = config.gpu == null ? null : [config.gpu].flat().map(Number);
+  if (selected && selected.length !== 1) return 1;
+  const cards = (hardware?.gpus ?? []).filter((g, i) => g && g.usable !== false &&
+    (!selected || selected.includes(Number(g.index ?? i))));
+  const card = cards[0];
+  if (cards.length !== 1 || card.unified || card.uma || card.unified_memory || card.unified_gb > 0 ||
+      !['nvidia', 'cuda'].includes(String(card.vendor ?? hardware?.engine_vendor ?? 'nvidia').toLowerCase())) return 1;
+  if (args.some((flag, i) => ['--peer-device', '--peer-auto', '--peer-pool'].includes(flag) ||
+      (flag === '--gpus' && args[i + 1] !== '1') || (flag === '--gpu-ids' && !/^[0-9]+$/.test(args[i + 1])))) return 1;
+  const n = Math.floor(Number(config.parallel ?? args[at + 1]));
+  return Number.isFinite(n) ? Math.max(1, Math.min(n, NEMOCHONK_PARALLEL_MAX)) : 1;
+}
 /** The model card's sampling contract: what a request that says nothing gets (the server applies it; the app only shows it). */
 export const NEMOCHONK_SAMPLING = Object.freeze({ temperature: 1.0, top_p: 1.0, min_p: 0.005 });
 export const isNemochonk = config => config?.arch === NEMOCHONK_ARCH || /(^|[\\/:])strata-nemochonk(\.exe)?$/i.test(String(config?.exe ?? '')) || config?.exe === 'component:strata-nemochonk';

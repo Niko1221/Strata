@@ -1197,7 +1197,7 @@ def dmtp5_default_note(base: dict, cfg: dict, s: S.LaunchSettings, dmtp5_default
         return ""
     args = [str(a) for a in cfg.get("args") or []]
     model = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
-    if not model.lower().endswith(".strata") or "--dmtp5" in args:
+    if not _NF.is_ncx_model_path(model) or "--dmtp5" in args:
         return ""
     return _NF.DRAFT_NOT_DOWNLOADED_WORDS
 
@@ -1427,7 +1427,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cargs_n = [str(a) for a in cfg.get("args") or []]
         model_n = cargs_n[cargs_n.index("--model") + 1] if "--model" in cargs_n[:-1] else None
         _fl = _NFIT.ENGINE_FLAGS
-        is_pack = bool(model_n) and str(model_n).lower().endswith(".strata")
+        is_pack = bool(model_n) and _NF.is_ncx_model_path(model_n)
         _nm_mtp = S.nemochonk_mtp_choice(s)
         if is_pack and str(cfg.get("backend") or "").lower() != "metal":     # one of our packs: the ncx flags (nemochonk_fit.PACK_ENGINE_FLAGS): --dmtp5 FILE only on `--mtp on` / `--drafting mtp`, --vision FILE --vision-mode cpu|gpu
             _pf = _NFIT.PACK_ENGINE_FLAGS
@@ -4787,6 +4787,8 @@ class Runner:
         if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_nemochonk():                              # drafting (the DMTP5 shard): on by default across all verified winning classes (nemochonk_family.default_dmtp5)
+            if int(self.s.parallel or 1) > 1:
+                return "Drafting: off (concurrent requests)"
             mtp_choice = S.nemochonk_mtp_choice(self.s)
             if self.nemochonk_on_mac():                      # the Mac: ON by default (nemochonk_family.DEFAULT_DMTP5_METAL), --mtp off leaves it out
                 return "Drafting: off (--mtp on turns it on)" if mtp_choice == "off" else "Drafting: DMTP5 (on by default on a Mac; downloads a 1 GiB file; --mtp off turns it off)"

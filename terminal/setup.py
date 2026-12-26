@@ -18457,7 +18457,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     if not a.context:
         ctxs = nemochonk_family.CONTEXTS
         say()
-        say(f"  Context length = how much text the model can see at once ({nemochonk_family.DEFAULT_CONTEXT // 1024}K by default; its memory cache is small, 9 KiB a token in bf16, half of it with --kv q8_0).")
+        say(f"  Context length = how much text the model can see at once ({nemochonk_family.DEFAULT_CONTEXT // 1024}K by default; its cache uses 10.0 KiB per token in bf16 and 6.25 KiB with --kv q8_0).")
         for i, c in enumerate(ctxs, 1):
             say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == nemochonk_family.DEFAULT_CONTEXT else ""))
         ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(nemochonk_family.DEFAULT_CONTEXT) + 1), a.yes)) - 1]
@@ -18466,7 +18466,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     ok(f"context: {ctx} tokens")
     pack = model in nemochonk_family.ALL_BUILDS
     slots = int(getattr(a, "parallel", None) or 1)
-    if slots not in nemochonk_family.PARALLEL_CHOICES or (slots > 1 and (backend != "cuda" or not pack or len(cards) > 1)):
+    if slots not in nemochonk_family.PARALLEL_CHOICES or (slots > 1 and (backend != "cuda" or not pack or unified or len(cards) != 1)):
         fail("NemoChonk runs 2 to 4 concurrent text requests on one NVIDIA GPU with an ncx pack.", "Use --parallel 1 for other setups.")
     model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
     if local is not None and not pack:
