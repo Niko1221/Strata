@@ -1850,5 +1850,33 @@ int main() {
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
     }
     gdsf_eviction_policy();
+    // #7749: the release API a client conversation tag (X-Strata-Conversation-Key) rides on: last_serial names the
+    // entry put() added, drop_serial frees it (idempotently), guarded names the borrow's donor.
+    {
+        ConversationCache cache(64 << 20, 4);
+        check(cache.last_serial() == 0, "#7749: nothing parked yet: no serial");
+        SavedConversation a = image({1, 2, 3});
+        a.client_key = "agent-7";
+        check(cache.put(std::move(a)), "#7749: the tagged conversation parks");
+        const uint64_t sa = cache.last_serial();
+        check(sa != 0 && cache.index_of(sa) == 0, "#7749: last_serial names the entry put() added");
+        check(cache.drop_serial(sa) > 0, "#7749: drop_serial gives the entry's bytes back");
+        check(cache.size() == 0 && cache.bytes() == 0, "#7749: the entry is gone");
+        check(cache.drop_serial(sa) == 0, "#7749: releasing twice is idempotent");
+        check(!cache.guarded(sa), "#7749: nothing guards a freed serial");
+
+        SavedConversation b = image({4, 5, 6});
+        b.client_key = "agent-7";
+        SavedConversation c = image({7, 8, 9});
+        c.client_key = "agent-8";
+        check(cache.put(std::move(b)), "#7749: a tagged conversation parks");
+        const uint64_t sb = cache.last_serial();
+        check(cache.put(std::move(c)), "#7749: a second tagged conversation parks beside it");
+        check(!cache.guarded(sb), "#7749: a parked entry is not guarded by default");
+        cache.guard(sb);
+        check(cache.guarded(sb) && !cache.guarded(cache.last_serial()), "#7749: guard names one entry");
+        cache.unguard();
+        check(!cache.guarded(sb), "#7749: unguard clears it");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }

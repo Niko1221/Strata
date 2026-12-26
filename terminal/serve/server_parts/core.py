@@ -194,6 +194,23 @@ def slot_save_dir(value, base: str | None = None) -> str:
     return path
 
 
+CONV_KEY_MAX = 128
+
+
+def conversation_key_problem(value) -> str | None:
+    """#7749: why a client conversation tag (X-Strata-Conversation-Key / "strata_conversation_key", and the key of
+    POST /v1/conversation/release and DELETE /v1/conversation/<key>) cannot be used (None when it can): a non-empty
+    string of at most CONV_KEY_MAX printable ASCII characters, no space (the engine's GEN keys are space-separated;
+    the tag rides one as `ckey=<tag>`)."""
+    if not isinstance(value, str) or not value:
+        return "must be a non-empty string"
+    if len(value) > CONV_KEY_MAX:
+        return f"is too long (at most {CONV_KEY_MAX} characters)"
+    if any(c < "!" or c > "~" for c in value):
+        return "must be printable ASCII without spaces"
+    return None
+
+
 def closest_declared(name: str, declared: list[str]) -> str | None:
     """#5904 / #5933: the declared tool name an undeclared one comes closest to (`read_file` -> `read`), for the hint in
     strata_rejected_tool_calls; None when none is clearly close.  The one declared name the written one contains or is

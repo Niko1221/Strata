@@ -17,6 +17,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -247,6 +248,10 @@ struct SavedConversation {
     uint32_t gdsf_hits = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+    // #7749: the client's conversation tag (X-Strata-Conversation-Key / "strata_conversation_key"), set on a park
+    // that carries one, so the tag index and the SSD tier's writer can find this entry again (RELEASE <key>).
+    // Runtime only: a session file does not carry it, and a restarted engine's cache holds no tags.
+    std::string client_key;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;
@@ -557,6 +562,20 @@ public:
         for (size_t i = 0; i < entries_.size(); ++i)
             if (serials_[i] == serial) return i;
         return SIZE_MAX;
+    }
+    // #7749 (POST /v1/conversation/release): the entry most recently put() (0: nothing parked yet), whether a
+    // borrow/restore is reading a given entry right now (guard()), and the removal a release asks for: the entry
+    // with this serial goes and its bytes are given back (0: it was already gone).  A release does not go through
+    // sink_ (the SSD tier) and is not an eviction: the client asked for its memory back.
+    uint64_t last_serial() const { return serials_.empty() ? 0 : serials_.back(); }
+    bool guarded(uint64_t serial) const { return guarded_ != 0 && guarded_ == serial; }
+    size_t drop_serial(uint64_t serial) {
+        const size_t i = index_of(serial);
+        if (i == SIZE_MAX) return 0;
+        const size_t n = entries_[i].bytes();
+        bytes_ -= n;
+        erase(i);
+        return n;
     }
     const SavedConversation* find(uint64_t serial) const {
         const size_t i = index_of(serial);
