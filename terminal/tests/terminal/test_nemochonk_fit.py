@@ -27,8 +27,11 @@ class Numbers(unittest.TestCase):
 
     def test_kv_per_token(self):
         self.assertAlmostEqual(N.kv_gib(1024 * 1024, "bf16", dmtp5=False), 8 * 1280 * 1048576 / 2 ** 30, places=3)       # 10 GiB for a million tokens in bf16 (ncx_main.cu)
-        self.assertLess(N.kv_gib(131072, "q8_0"), N.kv_gib(131072, "bf16"))
-        self.assertLess(N.kv_gib(131072, "q4_0"), N.kv_gib(131072, "q8_0"))
+        for fmt, gib in (("bf16", 5.0), ("q8_0", 3.125), ("q4_0", 2.125)):
+            p = N.launch_plan("Ultra", [card(0, 32)], 128, slots=4, ctx=131072, kv=fmt)
+            self.assertEqual(p["kv_max_gib"], gib)
+            self.assertEqual(p["args"][p["args"].index("--kv") + 1], fmt)
+        self.assertNotIn("--kv", N.launch_plan("Ultra", [card(0, 32)], 128)["args"])
         self.assertGreater(N.kv_gib(4096, "bf16", True), N.kv_gib(4096, "bf16", False))      # DMTP5 adds one DSA layer
 
     def test_fixed_part_follows_the_engines_plan_code(self):
@@ -464,8 +467,7 @@ class LaunchPlan(unittest.TestCase):
     def test_q8_kv_and_a_96gb_card(self):
         out = N.launch_plan("Compact", [{**card(0, 96, "12.0"), "name": "NVIDIA RTX PRO 6000 Blackwell"}], 128.0, kv="q8_0", dmtp5="on", dmtp5_path="/m/D.strata")
         a = out["args"]
-        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--dmtp5", "/m/D.strata"])
-        self.assertNotIn("--kv", a)                                     # ncx has no KV flag: it plans the KV itself
+        self.assertEqual(a, ["--ctx", str(F.DEFAULT_CONTEXT), "--kv", "q8_0", "--dmtp5", "/m/D.strata"])
         self.assertEqual(out["tier"], "vram")
 
     def test_unified_memory_and_no_card_have_no_gpu_flags_beyond_the_engines(self):
