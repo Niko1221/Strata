@@ -1044,9 +1044,12 @@ void gdn_tree_wy_norm(const float* state, const float* hbuf, int C, const float*
         !carve_done[dev].load(std::memory_order_acquire)) {
         int maj = 0;
         if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            strata::cc_major_of(maj) >= 8) {
+            strata::cc_major_of(maj) >= 7) {
+            // Volta sm_70 has 96 KiB unified L1/SMEM (75% = 72 KiB fits 7 CTAs x 9.2 KiB -> 1 wave on 80 SMs);
+            // Ampere+ uses 65% carveout.
+            const int pct = (strata::cc_major_of(maj) == 7) ? 75 : 65;
             (void) cudaFuncSetAttribute(gdn_tree_dfs_split8_kernel<2>,
-                                        cudaFuncAttributePreferredSharedMemoryCarveout, 65);
+                                        cudaFuncAttributePreferredSharedMemoryCarveout, pct);
             (void) cudaGetLastError();
         }
         carve_done[dev].store(true, std::memory_order_release);

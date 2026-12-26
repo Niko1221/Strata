@@ -114,6 +114,8 @@ public:
     static bool top2_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
     static constexpr int kTop4MaxSteps = 8;
+    void set_top4_enabled(bool on) { top4_on_ = on; }
+    bool top4_enabled() const { return top4_on_; }
     void last_top4(int step, int32_t tok4[4], float prob4[4]) const {
         if (h_top4_tok_ == nullptr || h_top4_prob_ == nullptr || step < 0 || step >= kTop4MaxSteps) {
             for (int k = 0; k < 4; ++k) { tok4[k] = 0; prob4[k] = 0.0f; }
@@ -379,6 +381,7 @@ private:
     int coupled_j_ = 0;
     int select_j_ = -1;
     bool fused_select_done_ = false;
+    bool fused_top4_done_ = false;
     strata::kernels::SamplerParams *h_cparams_ = nullptr, *m_cparams_ = nullptr, *cparams_ = nullptr;
     int32_t *h_chist_ = nullptr, *m_chist_ = nullptr, *cring_ = nullptr, *dinv_ = nullptr;
     int32_t *h_q_ = nullptr, *m_q_ = nullptr;   ///< STRATA_SPEC_PROB: the drafts' q lists (mapped, max_t_ rows)
@@ -468,6 +471,7 @@ private:
     int32_t *h_top4_tok_ = nullptr, *m_top4_tok_ = nullptr;
     float *h_top4_prob_ = nullptr, *m_top4_prob_ = nullptr;
     void* top4_scratch_ = nullptr;
+    bool top4_on_ = false;
     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
     uint8_t* dhead_ = nullptr;
     int32_t* dvocab_ = nullptr;

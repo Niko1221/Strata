@@ -228,12 +228,15 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
                                 const int32_t* res_layer, const uint8_t* cache_base,
                                 const unsigned long long* slot_off, long long blob, int32_t* plan,
                                 long long capx, uint32_t* plan_err, uint32_t* ctr, void* stream);
-/// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
+/// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select
+/// + optional fused top-4 token/probability extraction (single logits pass, zero extra launch).
 void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,
                             float* R_dst, int32_t* out_ids, float* out_probs,
                             int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
-                            void* scratch, void* stream);
+                            void* scratch, void* stream,
+                            int32_t* m_top4_tok = nullptr, float* m_top4_prob = nullptr,
+                            void* top4_scratch = nullptr);
 #endif
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,

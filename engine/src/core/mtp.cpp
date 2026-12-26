@@ -928,6 +928,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_)) &&
               (cudaMalloc(&top4_scratch_, strata::kernels::kMtpTop4ScratchBytes) == cudaSuccess);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
+    if (h_top4_tok_ != nullptr) std::memset(h_top4_tok_, 0, kTop4MaxSteps * 4 * sizeof(int32_t));
+    if (h_top4_prob_ != nullptr) std::memset(h_top4_prob_, 0, kTop4MaxSteps * 4 * sizeof(float));
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b, uint64_t carve_T, uint64_t carve_W) {
         const uint64_t carve_R2 = 2 * carve_T;
@@ -2303,12 +2305,20 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             const char* v = std::getenv("STRATA_MTP_FUSE_PICK");
             return v == nullptr || std::atoi(v) != 0;
         }();
+        const bool fuse_top4_want = m_top4_tok_ != nullptr && m_top4_prob_ != nullptr && top4_scratch_ != nullptr &&
+                                    select_j_ >= 0 && select_j_ < kTop4MaxSteps &&
+                                    (top4_on_ || strata::core::r9700_q4_draft_active());
+        int32_t* const fuse_t4_tok = fuse_top4_want ? (m_top4_tok_ + select_j_ * 4) : nullptr;
+        float* const fuse_t4_prob = fuse_top4_want ? (m_top4_prob_ + select_j_ * 4) : nullptr;
+        void* const fuse_t4_sc = fuse_top4_want ? top4_scratch_ : nullptr;
 #if defined(CUDART_VERSION)
         if (T == 1 && select_j_ >= 0 && cond_tail_.handle != 0ull && fuse_pick_env && arg_scratch_ != nullptr &&
             mtp_greedy_select_prob_cond(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
                                         R_, HC * N, row_ + 1, r_dst, out_ids_, probs_,
-                                        tok_, m_out_, select_j_, m_prob_, arg_scratch_, &cond_tail_, cs)) {
+                                        tok_, m_out_, select_j_, m_prob_, arg_scratch_, &cond_tail_, cs,
+                                        fuse_t4_tok, fuse_t4_prob, fuse_t4_sc)) {
             fused_select_done_ = true;
+            if (fuse_top4_want) fused_top4_done_ = true;
             cond_gate_fused_ = true;
             g_mp.stamp(15, cs);
         } else
@@ -2317,8 +2327,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (T == 1 && select_j_ >= 0 && strata::core::q4_opt_enabled() && fuse_pick_env && arg_scratch_ != nullptr) {
             mtp_greedy_select_prob(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
                                    R_, HC * N, row_ + 1, r_dst, out_ids_, probs_,
-                                   tok_, m_out_, select_j_, m_prob_, arg_scratch_, cs);
+                                   tok_, m_out_, select_j_, m_prob_, arg_scratch_, cs,
+                                   fuse_t4_tok, fuse_t4_prob, fuse_t4_sc);
             fused_select_done_ = true;
+            if (fuse_top4_want) fused_top4_done_ = true;
             g_mp.stamp(15, cs);
         } else
 #endif
@@ -2399,6 +2411,7 @@ bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::st
             d.coupled_rec_ = false;
             d.select_j_ = -1;
             d.fused_select_done_ = false;
+            d.fused_top4_done_ = false;
             d.kv_defer_rec_ = false;
             d.kv_pending_ = false;
             d.q_in_xq2_ = false;
@@ -2445,17 +2458,19 @@ bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::st
         coupled_j_ = 0;
         select_j_ = coupled ? -1 : 0;
         fused_select_done_ = false;
+        fused_top4_done_ = false;
         ok = record_rest(ra, cs, err);
         coupled_rec_ = false;
         select_j_ = -1;
     }
-    if (ok && m_top4_tok_ != nullptr && !coupled && strata::core::r9700_q4_draft_active()) {
+    if (ok && !fused_top4_done_ && m_top4_tok_ != nullptr && !coupled && (top4_on_ || strata::core::r9700_q4_draft_active())) {
         const bool sub_t4 = dhead_ != nullptr;
         mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
                       m_top4_tok_, m_top4_prob_, cs, top4_scratch_);
     }
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs, probs_, m_prob_);
     fused_select_done_ = false;
+    fused_top4_done_ = false;
     if (ok) g_mp.stamp(16, cs);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs);   // chain_launch: step 1's input
@@ -2470,6 +2485,7 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
             d.coupled_rec_ = false;
             d.select_j_ = -1;
             d.fused_select_done_ = false;
+            d.fused_top4_done_ = false;
             d.kv_defer_rec_ = false;
             d.kv_pending_ = false;
             d.q_in_xq2_ = false;
@@ -2487,6 +2503,7 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
     coupled_j_ = j;
     select_j_ = coupled ? -1 : j;
     fused_select_done_ = false;
+    fused_top4_done_ = false;
     kv_defer_rec_ = dual_stream_active();
     kv_pending_ = false;
     q_in_xq2_ = false;
@@ -2495,13 +2512,14 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
     kv_defer_rec_ = false;
     coupled_rec_ = false;
     select_j_ = -1;
-    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps && strata::core::r9700_q4_draft_active()) {
+    if (ok && !fused_top4_done_ && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps && (top4_on_ || strata::core::r9700_q4_draft_active())) {
         const bool sub_t4 = dhead_ != nullptr;
         mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
                       m_top4_tok_ + j * 4, m_top4_prob_ + j * 4, cs, top4_scratch_);
     }
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs, probs_, m_prob_);
     fused_select_done_ = false;
+    fused_top4_done_ = false;
     if (ok) g_mp.stamp(16, cs);
     g_mp.base = -1;
     if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs);   // chain_launch: step j+1's input
@@ -3083,7 +3101,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             n = j + 1;
             prefetch_ple(dj);
         }
-        if (cond_missing || top2_env()) {
+        if (cond_missing || top2_env() || top4_on_) {
             if (cudaStreamSynchronize(cs_) != cudaSuccess) {
                 err = std::string("mtp draft (cond): ") + cudaGetErrorString(cudaGetLastError());
                 return false;

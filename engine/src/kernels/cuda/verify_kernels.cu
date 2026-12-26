@@ -4848,6 +4848,69 @@ struct MtpPickScratch {
 };
 static_assert(sizeof(MtpPickScratch) <= sizeof(ArgRow), "MtpPickScratch must fit in argmax_rows_scratch_bytes(1)");
 
+struct MtpPickTop4 {
+    float v0, v1, v2, v3;
+    int   i0, i1, i2, i3;
+};
+struct MtpPickTop4Scratch {
+    MtpPickTop4 b[kMtpPickBlocks];
+};
+static_assert(kMtpPickBlocks == 32, "32-lane warp grid merge requires kMtpPickBlocks == 32");
+static_assert(sizeof(MtpPickTop4Scratch) <= 64 * 48, "MtpPickTop4Scratch must fit in kMtpTop4ScratchBytes");
+
+__device__ __forceinline__ MtpPickTop4 pick_top4_init(float ninf, int none) {
+    return MtpPickTop4{ninf, ninf, ninf, ninf, none, none, none, none};
+}
+
+__device__ __forceinline__ void pick_top4_store_volatile(MtpPickTop4* dst, const MtpPickTop4& s) {
+    volatile float* vf = reinterpret_cast<volatile float*>(dst);
+    volatile int*   vi = reinterpret_cast<volatile int*>(dst) + 4;
+    vf[0] = s.v0; vf[1] = s.v1; vf[2] = s.v2; vf[3] = s.v3;
+    vi[0] = s.i0; vi[1] = s.i1; vi[2] = s.i2; vi[3] = s.i3;
+}
+
+__device__ __forceinline__ MtpPickTop4 pick_top4_load_volatile(const MtpPickTop4* src) {
+    const volatile float* vf = reinterpret_cast<const volatile float*>(src);
+    const volatile int*   vi = reinterpret_cast<const volatile int*>(src) + 4;
+    return MtpPickTop4{vf[0], vf[1], vf[2], vf[3], vi[0], vi[1], vi[2], vi[3]};
+}
+
+__device__ __forceinline__ void pick_top4_insert(MtpPickTop4& a, float x, int idx, int none) {
+    if (idx >= none) return;
+    if (!(x > a.v3 || (x == a.v3 && idx < a.i3))) return;
+    if (x > a.v0 || (x == a.v0 && idx < a.i0)) {
+        a.v3 = a.v2; a.i3 = a.i2;
+        a.v2 = a.v1; a.i2 = a.i1;
+        a.v1 = a.v0; a.i1 = a.i0;
+        a.v0 = x;    a.i0 = idx;
+    } else if (x > a.v1 || (x == a.v1 && idx < a.i1)) {
+        a.v3 = a.v2; a.i3 = a.i2;
+        a.v2 = a.v1; a.i2 = a.i1;
+        a.v1 = x;    a.i1 = idx;
+    } else if (x > a.v2 || (x == a.v2 && idx < a.i2)) {
+        a.v3 = a.v2; a.i3 = a.i2;
+        a.v2 = x;    a.i2 = idx;
+    } else {
+        a.v3 = x;    a.i3 = idx;
+    }
+}
+
+__device__ __forceinline__ void pick_top4_merge(MtpPickTop4& a, const MtpPickTop4& b, int none) {
+    pick_top4_insert(a, b.v0, b.i0, none);
+    pick_top4_insert(a, b.v1, b.i1, none);
+    pick_top4_insert(a, b.v2, b.i2, none);
+    pick_top4_insert(a, b.v3, b.i3, none);
+}
+
+__device__ __forceinline__ MtpPickTop4 pick_top4_shfl_down(const MtpPickTop4& a, int off) {
+    MtpPickTop4 o;
+    o.v0 = __shfl_down_sync(0xffffffffu, a.v0, off); o.i0 = __shfl_down_sync(0xffffffffu, a.i0, off);
+    o.v1 = __shfl_down_sync(0xffffffffu, a.v1, off); o.i1 = __shfl_down_sync(0xffffffffu, a.i1, off);
+    o.v2 = __shfl_down_sync(0xffffffffu, a.v2, off); o.i2 = __shfl_down_sync(0xffffffffu, a.i2, off);
+    o.v3 = __shfl_down_sync(0xffffffffu, a.v3, off); o.i3 = __shfl_down_sync(0xffffffffu, a.i3, off);
+    return o;
+}
+
 __device__ __forceinline__ void merge_pick(float& av, int& ai, float& as,
                                            float ov, int oi, float os, int none) {
     if (oi >= none) return;
@@ -4885,7 +4948,11 @@ __device__ __forceinline__ void copy_r_and_publish(const float* __restrict__ R_s
                                                    int32_t* __restrict__ out_ids, float* __restrict__ out_probs,
                                                    int32_t* __restrict__ tok_dst, int32_t* __restrict__ m_out,
                                                    int j, float* __restrict__ m_prob,
-                                                   int32_t raw_tok, float prob, int t, int nt) {
+                                                   int32_t raw_tok, float prob, int t, int nt,
+                                                   int32_t* __restrict__ m_top4_tok = nullptr,
+                                                   float* __restrict__ m_top4_prob = nullptr,
+                                                   const MtpPickTop4* top4_res = nullptr,
+                                                   float inv_sum = 0.0f) {
     if (R_src != nullptr && R_dst != nullptr && row_dev != nullptr && R_stride > 0) {
         const int row = *row_dev;
         const float* src_row = R_src + (size_t) row * (size_t) R_stride;
@@ -4905,6 +4972,19 @@ __device__ __forceinline__ void copy_r_and_publish(const float* __restrict__ R_s
         if (out_probs != nullptr) out_probs[0] = prob;
         if (tok_dst != nullptr) *tok_dst = tok;
         if (m_prob != nullptr) ((volatile float*) m_prob)[j] = prob;
+        if (m_top4_tok != nullptr && m_top4_prob != nullptr && top4_res != nullptr) {
+            const float max_v = top4_res->v0;
+            const int raw_i[4] = {top4_res->i0, top4_res->i1, top4_res->i2, top4_res->i3};
+            const float raw_v[4] = {top4_res->v0, top4_res->v1, top4_res->v2, top4_res->v3};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const bool ok_k = raw_i[k] >= 0 && raw_i[k] < n_vocab;
+                const int32_t tk = ok_k ? (dvocab != nullptr ? dvocab[raw_i[k]] : raw_i[k]) : -1;
+                const float pk = (ok_k && inv_sum > 0.0f) ? (__expf(raw_v[k] - max_v) * inv_sum) : 0.0f;
+                ((volatile int32_t*) m_top4_tok)[k] = tk;
+                ((volatile float*) m_top4_prob)[k] = pk;
+            }
+        }
         __threadfence_system();
         if (m_out != nullptr) ((volatile int32_t*) m_out)[j] = tok;
     }
@@ -5008,6 +5088,7 @@ mtp_greedy_select_prob_cluster_kernel(const float* __restrict__ logits, int n_vo
 #endif
 }
 
+template <bool kTop4>
 __global__ void mtp_greedy_select_prob_kernel(const float* __restrict__ logits, int n_vocab,
                                               const int32_t* __restrict__ dvocab,
                                               const float* __restrict__ R_src, int64_t R_stride,
@@ -5016,41 +5097,63 @@ __global__ void mtp_greedy_select_prob_kernel(const float* __restrict__ logits, 
                                               int32_t* __restrict__ out_ids, float* __restrict__ out_probs,
                                               int32_t* __restrict__ tok_dst, int32_t* __restrict__ m_out,
                                               int j, float* __restrict__ m_prob,
-                                              MtpPickScratch* __restrict__ sc) {
+                                              MtpPickScratch* __restrict__ sc,
+                                              int32_t* __restrict__ m_top4_tok, float* __restrict__ m_top4_prob,
+                                              MtpPickTop4Scratch* __restrict__ t4sc) {
     const int b = (int) blockIdx.x;
     const int t = (int) threadIdx.x;
     const int tid = b * kMtpPickThreads + t;
     constexpr int kStride = kMtpPickBlocks * kMtpPickThreads;
-    float bv = __int_as_float(0xff800000);
+    const float ninf = __int_as_float(0xff800000);
+    float bv = ninf;
     int bi = n_vocab;
     float bs = 0.0f;
-    for (int i = tid; i < n_vocab; i += kStride) scan_elem(logits[i], i, n_vocab, bv, bi, bs);
+    MtpPickTop4 t4 = pick_top4_init(ninf, n_vocab);
+    for (int i = tid; i < n_vocab; i += kStride) {
+        const float x = logits[i];
+        scan_elem(x, i, n_vocab, bv, bi, bs);
+        if constexpr (kTop4) pick_top4_insert(t4, x, i, n_vocab);
+    }
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, bv, off);
         const int oi = __shfl_down_sync(0xffffffffu, bi, off);
         const float os = __shfl_down_sync(0xffffffffu, bs, off);
         merge_pick(bv, bi, bs, ov, oi, os, n_vocab);
+        if constexpr (kTop4) {
+            const MtpPickTop4 ot4 = pick_top4_shfl_down(t4, off);
+            pick_top4_merge(t4, ot4, n_vocab);
+        }
     }
     __shared__ float sv[8];
     __shared__ int si[8];
     __shared__ float ss[8];
+    __shared__ MtpPickTop4 st4[kTop4 ? 8 : 1];
     const int warp = t >> 5, lane = t & 31;
-    if (lane == 0) { sv[warp] = bv; si[warp] = bi; ss[warp] = bs; }
+    if (lane == 0) {
+        sv[warp] = bv; si[warp] = bi; ss[warp] = bs;
+        if constexpr (kTop4) st4[warp] = t4;
+    }
     __syncthreads();
     if (warp == 0) {
-        bv = lane < 8 ? sv[lane] : __int_as_float(0xff800000);
+        bv = lane < 8 ? sv[lane] : ninf;
         bi = lane < 8 ? si[lane] : n_vocab;
         bs = lane < 8 ? ss[lane] : 0.0f;
+        if constexpr (kTop4) t4 = lane < 8 ? st4[lane] : pick_top4_init(ninf, n_vocab);
         for (int off = 4; off > 0; off >>= 1) {
             const float ov = __shfl_down_sync(0xffffffffu, bv, off);
             const int oi = __shfl_down_sync(0xffffffffu, bi, off);
             const float os = __shfl_down_sync(0xffffffffu, bs, off);
             merge_pick(bv, bi, bs, ov, oi, os, n_vocab);
+            if constexpr (kTop4) {
+                const MtpPickTop4 ot4 = pick_top4_shfl_down(t4, off);
+                pick_top4_merge(t4, ot4, n_vocab);
+            }
         }
     }
     __shared__ bool last;
     if (t == 0) {
         sc->v[b] = bv; sc->idx[b] = bi; sc->sum[b] = bs;
+        if constexpr (kTop4) pick_top4_store_volatile(&t4sc->b[b], t4);
         __threadfence();
         last = atomicAdd(&sc->counter, 1u) == (unsigned) (kMtpPickBlocks - 1);
     }
@@ -5061,21 +5164,29 @@ __global__ void mtp_greedy_select_prob_kernel(const float* __restrict__ logits, 
         bv = ((volatile const float*) sc->v)[lane];
         bi = ((volatile const int*) sc->idx)[lane];
         bs = ((volatile const float*) sc->sum)[lane];
+        if constexpr (kTop4) t4 = pick_top4_load_volatile(&t4sc->b[lane]);
         for (int off = 16; off > 0; off >>= 1) {
             const float ov = __shfl_down_sync(0xffffffffu, bv, off);
             const int oi = __shfl_down_sync(0xffffffffu, bi, off);
             const float os = __shfl_down_sync(0xffffffffu, bs, off);
             merge_pick(bv, bi, bs, ov, oi, os, n_vocab);
+            if constexpr (kTop4) {
+                const MtpPickTop4 ot4 = pick_top4_shfl_down(t4, off);
+                pick_top4_merge(t4, ot4, n_vocab);
+            }
         }
         if (lane == 0) {
             sc->counter = 0;
             si[0] = bi < n_vocab ? bi : 0;
             ss[0] = (bi < n_vocab && bs > 0.0f) ? (1.0f / bs) : 0.0f;
+            if constexpr (kTop4) st4[0] = t4;
         }
     }
     __syncthreads();
     copy_r_and_publish(R_src, R_stride, row_dev, R_dst, n_vocab, dvocab, out_ids, out_probs, tok_dst,
-                       m_out, j, m_prob, si[0], ss[0], t, kMtpPickThreads);
+                       m_out, j, m_prob, si[0], ss[0], t, kMtpPickThreads,
+                       kTop4 ? m_top4_tok : nullptr, kTop4 ? m_top4_prob : nullptr,
+                       kTop4 ? &st4[0] : nullptr, ss[0]);
 }
 
 bool mtp_pick_cluster_ok(cudaStream_t stream, cudaLaunchConfig_t& cfg, cudaLaunchAttribute (&at)[1]) {
@@ -5115,12 +5226,14 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
                             const float* R_src, int64_t R_stride, const int32_t* row_dev,
                             float* R_dst, int32_t* out_ids, float* out_probs,
                             int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
-                            void* scratch, void* stream) {
+                            void* scratch, void* stream,
+                            int32_t* m_top4_tok, float* m_top4_prob, void* top4_scratch) {
     if (n_vocab <= 0 || logits == nullptr || scratch == nullptr) return;
     cudaStream_t s = (cudaStream_t) stream;
+    const bool want_top4 = (m_top4_tok != nullptr && m_top4_prob != nullptr && top4_scratch != nullptr);
     cudaLaunchConfig_t cfg{};
     cudaLaunchAttribute at[1];
-    if (mtp_pick_cluster_ok(s, cfg, at)) {
+    if (!want_top4 && mtp_pick_cluster_ok(s, cfg, at)) {
         const cudaError_t e = cudaLaunchKernelEx(
             &cfg, mtp_greedy_select_prob_cluster_kernel, logits, n_vocab, dvocab, R_src, R_stride, row_dev,
             R_dst, out_ids, out_probs, tok_dst, m_out, j, m_prob);
@@ -5130,9 +5243,17 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
         }
         return;
     }
-    mtp_greedy_select_prob_kernel<<<kMtpPickBlocks, kMtpPickThreads, 0, s>>>(
-        logits, n_vocab, dvocab, R_src, R_stride, row_dev, R_dst, out_ids, out_probs,
-        tok_dst, m_out, j, m_prob, (MtpPickScratch*) scratch);
+    if (want_top4) {
+        mtp_greedy_select_prob_kernel<true><<<kMtpPickBlocks, kMtpPickThreads, 0, s>>>(
+            logits, n_vocab, dvocab, R_src, R_stride, row_dev, R_dst, out_ids, out_probs,
+            tok_dst, m_out, j, m_prob, (MtpPickScratch*) scratch,
+            m_top4_tok, m_top4_prob, (MtpPickTop4Scratch*) top4_scratch);
+    } else {
+        mtp_greedy_select_prob_kernel<false><<<kMtpPickBlocks, kMtpPickThreads, 0, s>>>(
+            logits, n_vocab, dvocab, R_src, R_stride, row_dev, R_dst, out_ids, out_probs,
+            tok_dst, m_out, j, m_prob, (MtpPickScratch*) scratch,
+            nullptr, nullptr, nullptr);
+    }
     check("mtp_greedy_select_prob");
 }
 
@@ -5273,7 +5394,8 @@ bool router_gemv_and_plan_256x8(const float* x, int64_t ldx, const uint16_t* w, 
 #elif defined(STRATA_Q4_OPT)   // HIP: fused route_and_plan_256x8 on the R9700 (t1 + w64 LPT / vsort) and on the other wave32 cards
                                 // q4_opt_enabled() switches on (t1 / m4 / m8 / w64, as on CUDA); the router_gemv kernels are CUDA-only
 void mtp_greedy_select_prob(const float*, int, const int32_t*, const float*, int64_t, const int32_t*,
-                            float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*) {}
+                            float*, int32_t*, float*, int32_t*, int32_t*, int, float*, void*, void*,
+                            int32_t*, float*, void*) {}
 bool route_and_plan_256x8_supported() {
 #if !defined(STRATA_HIP_GFX906) && (STRATA_VERIFY_MAX_T >= 16)
     if (strata::core::r9700_q4_active()) return strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_ROUTE_PLAN", true);
