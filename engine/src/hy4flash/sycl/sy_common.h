@@ -193,6 +193,7 @@ struct DevCaps {
     bool has_graph = false;
     bool has_xmx_sg8 = false;
     bool has_xmx_sg16 = false;
+    bool is_xe2_plus = false;
 };
 
 inline const DevCaps& dev_caps() {
@@ -253,6 +254,31 @@ inline const DevCaps& dev_caps() {
                 if (d.has_sg8) d.has_xmx_sg8 = true;
                 else if (d.has_sg16) d.has_xmx_sg16 = true;
             }
+            // Detect Xe2+ (Battlemage bmg_g21/bmg_g31, Lunar Lake lnl_m, PVC) for GRF128 ESIMD XMX DPAS fast paths
+            bool xe2 = (d.name.find("Battlemage") != std::string::npos || d.name.find("BMG") != std::string::npos ||
+                        d.name.find("Pro B") != std::string::npos || d.name.find("Arc B") != std::string::npos ||
+                        d.name.find("B580") != std::string::npos || d.name.find("B570") != std::string::npos ||
+                        d.name.find("B60") != std::string::npos || d.name.find("B70") != std::string::npos ||
+                        d.name.find("140V") != std::string::npos || d.name.find("130V") != std::string::npos);
+#if defined(SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE)
+            try {
+                namespace exp = sycl::ext::oneapi::experimental;
+                const auto a = dev.get_info<exp::info::device::architecture>();
+                if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31 ||
+                    a == exp::architecture::intel_gpu_lnl_m || a == exp::architecture::intel_gpu_pvc ||
+                    a == exp::architecture::intel_gpu_pvc_vg) {
+                    xe2 = true;
+                }
+            } catch (...) {
+            }
+#endif
+            if (!xe2) {
+                if (const size_t b = d.name.find("[0x"); b != std::string::npos) {
+                    const unsigned long id = std::strtoul(d.name.c_str() + b + 1, nullptr, 16);
+                    if (id >= 0xE200 && id <= 0xE2FF) xe2 = true;
+                }
+            }
+            if (xe2 && d.has_sg16 && !d.has_sg8) d.is_xe2_plus = true;
         }
         return d;
     }();
@@ -283,14 +309,62 @@ inline void d2h(void* h, const void* d, size_t bytes) { Q().memcpy(h, d, bytes);
 inline void d2d(void* dst, const void* src, size_t bytes) { Q().memcpy(dst, src, bytes); }
 inline void dzero(void* d, size_t bytes) { Q().memset(d, 0, bytes); }
 
-// ---- weight formats (same ids as skgemm.hip.h Fmt, and as hy4_manifest.h WFmt)
-enum Fmt { FMT_S2 = 2, FMT_S3 = 3, FMT_S4 = 4, FMT_S5 = 5, FMT_S6 = 6, FMT_S8 = 8, FMT_Q8ROW = 100, FMT_F32 = 101 };
+// ---- weight formats (same ids as skgemm.hip.h Fmt, and as hy4_manifest.h WFmt; 200+ = native GGUF types)
+enum Fmt {
+    FMT_S2 = 2, FMT_S3 = 3, FMT_S4 = 4, FMT_S5 = 5, FMT_S6 = 6, FMT_S8 = 8,
+    FMT_Q8ROW = 100, FMT_F32 = 101,
+    FMT_GGUF_F32 = 200,
+    FMT_GGUF_F16 = 201,
+    FMT_GGUF_Q8_0 = 208,
+    FMT_GGUF_Q3_K = 211,
+    FMT_GGUF_Q4_K = 212,
+    FMT_GGUF_Q6_K = 214,
+    FMT_GGUF_IQ2_XXS = 216,
+    FMT_GGUF_IQ3_XXS = 218,
+    FMT_GGUF_BF16 = 230,
+    FMT_GGUF_F8_E4M3 = 243
+};
+
+constexpr bool is_gguf_fmt(int f) { return f >= 200; }
+constexpr int gguf_type_to_fmt(int t) { return 200 + t; }
+constexpr int fmt_to_gguf_type(int f) { return f >= 200 ? (f - 200) : -1; }
+
+constexpr int gguf_block_elems(int f) {
+    switch (f) {
+        case FMT_GGUF_F32: case FMT_GGUF_F16: case FMT_GGUF_BF16: case FMT_GGUF_F8_E4M3: return 1;
+        case FMT_GGUF_Q8_0: return 32;
+        case FMT_GGUF_Q3_K: case FMT_GGUF_Q4_K: case FMT_GGUF_Q6_K:
+        case FMT_GGUF_IQ2_XXS: case FMT_GGUF_IQ3_XXS: return 256;
+        default: return 0;
+    }
+}
+constexpr int gguf_block_bytes(int f) {
+    switch (f) {
+        case FMT_GGUF_F32: return 4;
+        case FMT_GGUF_F16: case FMT_GGUF_BF16: return 2;
+        case FMT_GGUF_F8_E4M3: return 1;
+        case FMT_GGUF_Q8_0: return 34;
+        case FMT_GGUF_Q3_K: return 110;
+        case FMT_GGUF_Q4_K: return 144;
+        case FMT_GGUF_Q6_K: return 210;
+        case FMT_GGUF_IQ2_XXS: return 66;
+        case FMT_GGUF_IQ3_XXS: return 98;
+        default: return 0;
+    }
+}
+constexpr size_t gguf_row_bytes(int f, int K) {
+    const int be = gguf_block_elems(f);
+    return be > 0 ? (size_t)(K / be) * (size_t)gguf_block_bytes(f) : 0;
+}
 
 constexpr int sk_sb_bytes(int f) {
     return f == FMT_S2 ? 70 : f == FMT_S3 ? 102 : f == FMT_S4 ? 134 : f == FMT_S5 ? 166 : f == FMT_S6 ? 198 : f == FMT_S8 ? 262 : 0;
 }
 constexpr size_t weight_bytes(int fmt, int N, int K) {
-    return fmt == FMT_Q8ROW ? (size_t)N * 4 + (size_t)N * K : fmt == FMT_F32 ? (size_t)N * K * 4 : (size_t)N * (K / 256) * sk_sb_bytes(fmt);
+    return is_gguf_fmt(fmt) ? (size_t)N * gguf_row_bytes(fmt, K)
+         : fmt == FMT_Q8ROW ? (size_t)N * 4 + (size_t)N * K
+         : fmt == FMT_F32 ? (size_t)N * K * 4
+         : (size_t)N * (K / 256) * sk_sb_bytes(fmt);
 }
 
 // ---- device-side helpers

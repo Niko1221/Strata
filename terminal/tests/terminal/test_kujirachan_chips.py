@@ -103,7 +103,7 @@ class KujirachanNemochonkTests(unittest.TestCase):
         data = json.loads(nemochonk_family.SOURCES_FILE.read_text(encoding="utf-8"))
         # Official ISTA-DASLab NemoChonk GSQ-RCO GGUFs are now public and released (0.2.42)
         self.assertIs(data["gsqrco_released"], True)
-        self.assertEqual(len(data["gsqrco_sources"]), 1)
+        self.assertEqual(len(data["gsqrco_sources"]), 2)
         self.assertIn("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF", data["gsqrco_sources"][0]["base"])
         self.assertTrue(nemochonk_family.gsqrco_released())
         self.assertTrue(nemochonk_family.gsqrco_shown(env={}))

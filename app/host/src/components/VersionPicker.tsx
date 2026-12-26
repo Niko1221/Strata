@@ -25,7 +25,7 @@ export function versionName(v: CatalogVersion): string {
 
 /** Who made a version (Details only): the family name of the quantization, a proper name in every language. */
 const MAKERS: Record<string, string> = { qwen: 'GSQ-RCO', coder: 'GSQ-RCO', swift: 'Swift', unsloth: 'Unsloth', gyro: 'Gyro', nvfp4: 'NVFP4', qwen36: 'Unsloth', ornith: 'Ornith AI' };
-const makerOf = (v: CatalogVersion): string | undefined => v.custom ? 'Local files' : (v.sourceFamily === 'inkling-2-mini' ? (/^UD-/i.test(v.model) ? 'Unsloth GGUF' : /^GSQ-RCO-/i.test(v.model) ? 'GSQ-RCO GGUF' : 'Strata') : v.sourceFamily === 'nemochonk' ? (isNemochonkGsqrcoModel(v.model) || /^GSQ-RCO-/i.test(v.model) ? 'ISTA-DASLab GSQ-RCO' : /^CHiPS-/i.test(v.model) ? 'Kujirachan CHiPS' : 'Strata') : MAKERS[v.sourceFamily]);
+const makerOf = (v: CatalogVersion): string | undefined => v.custom ? 'Local files' : (v.sourceFamily === 'inkling-2-mini' ? (/^UD-/i.test(v.model) ? 'Unsloth GGUF' : /^GSQ-RCO-/i.test(v.model) ? 'GSQ-RCO GGUF' : 'Strata') : v.sourceFamily === 'nemochonk' ? (isNemochonkGsqrcoModel(v.model) || /^GSQ-RCO-/i.test(v.model) ? 'ISTA-DASLab GSQ-RCO' : /^CHiPS-/i.test(v.model) ? 'Kujirachan CHiPS' : 'Strata') : v.sourceFamily === 'hy4-flash' ? (v.format === 'gguf' ? 'AngelSlim GGUF' : 'Strata (legacy)') : MAKERS[v.sourceFamily]);
 
 const gb = (n: number) => `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
 const whole = (n: number) => `${Math.round(n)} GB`;
@@ -34,6 +34,11 @@ function plainVersionHint(v: CatalogVersion): string {
   if (note) return note;
   if (v.custom) return 'Local files';
   const m = v.model.toUpperCase();
+  if (v.sourceFamily === 'hy4-flash') {
+    if (m === 'IQ2_CH') return 'Compact · 12–24 GB GPU / 64 GB RAM';
+    if (m === 'IQ2_AH') return 'Balanced · 64–96 GB Mac / 24–32 GB GPU';
+    if (m === 'Q4_K_M') return 'Full quality · 128 GB+ RAM / 32–96 GB GPU';
+  }
   if (v.sourceFamily === 'inkling-2-mini' && /^UD-/i.test(m)) return 'Unsloth GGUF · High accuracy';
   if (v.sourceFamily === 'inkling-2-mini' && /^GSQ-RCO-/i.test(m)) return 'GSQ-RCO GGUF · Balanced speed & quality';
   if (v.sourceFamily === 'nemochonk') return nemochonkVersionHint(v.model) ?? (/^ULTRA\b/.test(m) ? 'Highest quality Strata pack' : 'Smaller memory footprint');

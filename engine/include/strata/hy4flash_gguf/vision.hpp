@@ -7,6 +7,16 @@
 
 namespace strata::hy4_flash {
 
+enum class VisionMode : int {
+    Auto = 0,   // CPU (0 VRAM) on discrete GPUs < 22 GiB; GPU on >= 24 GiB / UMA
+    Cpu  = 1,   // Always run SigLIP2 vision encoder on CPU (0 VRAM for weights & ViT)
+    Gpu  = 2,   // Always run SigLIP2 vision encoder on GPU
+};
+
+const char* vision_mode_name(VisionMode m);
+bool parse_vision_mode(const char* s, VisionMode& out);
+VisionMode resolve_vision_mode(VisionMode requested);
+
 // The KV and causal positions stay sequential. Only the RoPE angles use these
 // three device planes, with a constant position offset after the prompt.
 struct ImageRope {
@@ -24,6 +34,17 @@ struct VisionPrompt {
 
 bool probe_vision(const std::string& shard, std::string& error);
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& file,
-    const std::vector<int32_t>& ids, std::string& error);
+    const std::vector<int32_t>& ids, std::string& error, VisionMode mode = VisionMode::Auto);
+
+// Internal CPU SigLIP2 vision encoder entry point (0 VRAM).
+struct CpuPictureInput {
+    int width = 0;
+    int height = 0;
+    const unsigned char* rgb = nullptr;
+    int rows() const { return (height / 32) * (width / 32 + 1); }
+};
+
+bool encode_pictures_cpu(const std::string& shard, const std::vector<CpuPictureInput>& images,
+                         std::vector<float>& out_rows, std::string& error);
 
 }  // namespace strata::hy4_flash

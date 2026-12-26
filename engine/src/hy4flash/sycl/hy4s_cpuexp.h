@@ -33,6 +33,11 @@ void plan_from_floats(const float* x /*[1536]*/, ActPlan& out);  // quantize_q8_
 // Supported codes: 0 (S1.25), 2 (S2_K), 3 (S3_K). Buffers must be readable 8 bytes past the last row (padding).  Returns false for another code.
 bool cx_rows_q8(int code, const uint8_t* W, int nrows, const ActPlan* const* acts, int M, float* out, size_t ldo);
 
+// Native GGUF CPU miss-expert row dot-product helper (AVX-512 VNNI / AVX2 / scalar via cleanroom strata::quant):
+// Supports gguf_type in {8 (Q8_0), 11 (Q3_K), 12 (Q4_K), 14 (Q6_K), 16 (IQ2_XXS), 18 (IQ3_XXS), 30 (BF16)}.
+bool hy4s_gguf_cpu_dot_rows(int gguf_type, const uint8_t* W, int nrows, int K,
+                            const float* x_f32, float* out);
+
 struct CpuExpertStats {
     double seconds = 0;     // wall time inside run()
     uint64_t calls = 0;

@@ -62,6 +62,27 @@ __global__ __launch_bounds__(kBlock) void rows_normed_k(const float* rows_,
         o[i] = r[i] * lookup_norm[(long long) c * head_dim + i] * vmask;
 }
 
+/// Copy the interleaved [n_embd, hc+1, n_tok] kv buffer into contiguous nk [n_embd, hc, n_tok]
+/// and nv [n_embd, n_tok] so RMS normalization runs in 2 batched launches instead of 2*n_tok launches.
+__global__ __launch_bounds__(kBlock) void split_engram_kv_k(const float* __restrict__ kv,
+                                                            float* __restrict__ nk,
+                                                            float* __restrict__ nv,
+                                                            int n_embd, int hc, int n_tok) {
+    const long long total = (long long) n_embd * (hc + 1) * n_tok;
+    const long long stride_t = (long long) n_embd * (hc + 1);
+    const long long nk_stride_t = (long long) n_embd * hc;
+    for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long t = i / stride_t;
+        const long long rem = i - t * stride_t;
+        const int s = (int) (rem / n_embd);
+        const int c = (int) (rem - (long long) s * n_embd);
+        const float v = kv[i];
+        if (s < hc) nk[t * nk_stride_t + (long long) s * n_embd + c] = v;
+        else nv[t * n_embd + c] = v;
+    }
+}
+
 /// kv += kv_b, broadcast over tokens: kv is [n_embd, hc+1, n_tok], kv_b is [n_embd, hc+1].
 __global__ __launch_bounds__(kBlock) void add_kv_bias_k(float* kv_,
                                                         const float* __restrict__ kv_b, int n_embd, int slices,
@@ -279,15 +300,18 @@ void engram_layer(const float* x, const float* rows, const float* valid, const E
     launch_pdl(add_kv_bias_k, grid_for((long long) n_embd * (hc + 1) * n_tok), kBlock, 0,
                static_cast<cudaStream_t>(stream), kv, w.kv_b, n_embd, hc + 1, n_tok);
 
-    // x is [n_embd, hc, n_tok] and its rows are contiguous, so one call covers them. The key and the
-    // value are slices of kv, which is [n_embd, hc + 1, n_tok]: a token's hc key rows ARE contiguous but
-    // the next token's are a slice away, so that one is a call a token (n_tok is 1 decoding and at most 8).
+    // x is [n_embd, hc, n_tok] and its rows are contiguous, so one call covers them.
+    // For n_tok > 1 (prefill), split kv into contiguous nk/nv in one launch and normalize in 2 batched
+    // launches instead of 2*n_tok per-token launches (100% bit-exact identical row reductions).
     own::rms_norm_block(x, nullptr, nx, (long long) hc * n_tok, n_embd, kEngramEps, stream);
-    for (int t = 0; t < n_tok; ++t) {
-        own::rms_norm_block(kv + (std::size_t) t * (hc + 1) * n_embd, nullptr,
-                                nk + (std::size_t) t * hc * n_embd, hc, n_embd, kEngramEps, stream);
-        own::rms_norm_block(kv + ((std::size_t) t * (hc + 1) + hc) * n_embd, nullptr,
-                                nv + (std::size_t) t * n_embd, 1, n_embd, kEngramEps, stream);
+    if (n_tok == 1) {
+        own::rms_norm_block(kv, nullptr, nk, hc, n_embd, kEngramEps, stream);
+        own::rms_norm_block(kv + (std::size_t) hc * n_embd, nullptr, nv, 1, n_embd, kEngramEps, stream);
+    } else {
+        launch_pdl(split_engram_kv_k, grid_for((long long) n_embd * (hc + 1) * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), kv, nk, nv, n_embd, hc, n_tok);
+        own::rms_norm_block(nk, nullptr, nk, (long long) hc * n_tok, n_embd, kEngramEps, stream);
+        own::rms_norm_block(nv, nullptr, nv, (long long) n_tok, n_embd, kEngramEps, stream);
     }
     static const bool reference_sum = [] {
         const char* value = std::getenv("STRATA_HY4_FLASH_REFERENCE_ENGRAM");

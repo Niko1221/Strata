@@ -1,5 +1,5 @@
 {
- "note": "Download sources for NemoChonk-Nano-95B-A7B (ISTA-DASLab GSQ-RCO GGUF builds IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS / IQ2_XXS, Strata Ultra / Compact / DMTP5 / Vision .strata, Kujirachan CHiPS-Abliterated .strata packs, and tokenizer/*). THE RELEASE SWITCH for .strata packs is `released`: true (0.2.35, flipped for the release). `chips_released` gates Kujirachan's public CHiPS-Abliterated .strata packs (CHiPS-Ultra / CHiPS-Compact, sharing official DMTP5 / Vision / tokenizer). THE RELEASE SWITCH for the 5 official ISTA-DASLab GSQ-RCO GGUF builds (GSQ-RCO-IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS / IQ2_XXS) is `gsqrco_released`: true (0.2.42, published at ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ 113bcf6123ac). Size and SHA-256 of every file are pinned in strata_control/nemochonk_family.py and checked whichever host served it. Never the owner's R2 bucket or private staging repos.",
+ "note": "Download sources for NemoChonk-Nano-95B-A7B (ISTA-DASLab GSQ-RCO GGUF builds IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS / IQ2_XXS, Strata Ultra / Compact / DMTP5 / Vision .strata, Kujirachan CHiPS-Abliterated .strata packs, and tokenizer/*). THE RELEASE SWITCH for .strata packs is `released`: true (0.2.35, flipped for the release). `chips_released` gates Kujirachan's public CHiPS-Abliterated .strata packs (CHiPS-Ultra / CHiPS-Compact, sharing official DMTP5 / Vision / tokenizer). THE RELEASE SWITCH for the 5 official ISTA-DASLab GSQ-RCO GGUF builds (GSQ-RCO-IQ3_S / IQ3_XXS / IQ2_S / IQ2_XS / IQ2_XXS) is `gsqrco_released`: true (0.2.44, published at ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF @ e91443894077). Size and SHA-256 of every file are pinned in strata_control/nemochonk_family.py and checked whichever host served it. Never the owner's R2 bucket or private staging repos.",
  "released": true,
  "sources": [
   {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata/resolve/main"},
@@ -12,6 +12,7 @@
  ],
  "gsqrco_released": true,
  "gsqrco_sources": [
-  {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/113bcf6123acaa456a3cba0e9427f029387358e4"}
+  {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/e91443894077fb5c48c426c242fe05e277bf9137"},
+  {"kind": "http", "site": "huggingface.co", "base": "https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/resolve/main"}
  ]
 }

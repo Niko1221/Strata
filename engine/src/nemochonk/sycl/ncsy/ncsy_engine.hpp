@@ -438,6 +438,7 @@ public:
     // activation buffers
     int CH = 1024;
     int scores_rows = 1;
+    TopkScratch topk_sc{};
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
     float *kd_tmp = nullptr, *vd_tmp = nullptr, *ik_tmp = nullptr;
     float *st_a, *st_b, *st_m, *st_m_base = nullptr, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
