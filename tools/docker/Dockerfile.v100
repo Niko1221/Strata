@@ -135,7 +135,7 @@ RUN set -e; \
     done
 
 # Qwen4-35B-A3B (.strata, shape q4_lite): the feed has no engine for this shape, so build and install it here.
-# Both programs use the same AVX floor as the main engine: no AVX2 requirement on this Xeon E5-2690.
+# Uses the same AVX floor as the main engine: no AVX2 requirement on this Xeon E5-2690.
 RUN set -e; \
     last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
     real=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}; \
@@ -150,22 +150,17 @@ RUN set -e; \
         "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
     /venv/bin/cmake --build build-q4 --target strata -j "$(nproc)"; \
     LD_LIBRARY_PATH=build-q4 build-q4/strata --geometry | grep -qx q4_lite; \
-    /venv/bin/cmake -G Ninja -S engine/src/q4lite -B build-q4lite -DCMAKE_BUILD_TYPE=Release \
-        "-DQ4LITE_CUDA_ARCH=$CUDA_ARCHITECTURES" -DQ4LITE_VENDORED_ZSTD=ON -DSTRATA_ISA_FLOOR=avx \
-        -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 \
-        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN'; \
-    /venv/bin/cmake --build build-q4lite --target strata-q4-lite -j "$(nproc)"; \
     mkdir -p /stage-q4 /shapes/q4_lite/engine; \
-    cp build-q4/strata build-q4lite/strata-q4-lite /stage-q4/; \
+    cp build-q4/strata /stage-q4/; \
+    cp /stage/strata-vision /stage-q4/ 2>/dev/null || true; \
     cp /stage/BUILD.json /stage-q4/BUILD.json; \
     cp -a /stage/licenses /stage-q4/ 2>/dev/null || true; \
     python3 tools/packaging/collect_libs.py --binary build-q4/strata --search /usr/local/cuda/lib64 --out /stage-q4 --also 'libcublasLt.so*'; \
-    python3 tools/packaging/collect_libs.py --binary build-q4lite/strata-q4-lite --search /usr/local/cuda/lib64 --out /stage-q4; \
     arch_args=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done; \
     python3 tools/packaging/package_engine.py --src /stage-q4 --backend cuda --shape q4_lite --version "$ver" --out /shapes/q4_lite/engine $arch_args \
         --arch "compute_$last" --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 \
         --build-id "docker-source-${ver}-cuda${cudafull}-q4_lite" \
-        --include SYSTEM-LIBS.txt --include strata-q4-lite --include 'licenses/*'; \
+        --include SYSTEM-LIBS.txt --include strata-vision --include 'licenses/*'; \
     python3 tools/packaging/package_engine.py --verify /shapes/q4_lite/engine/*/; \
     python3 tools/packaging/binary_deps.py /shapes/q4_lite/engine/*/
 
