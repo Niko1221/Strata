@@ -132,6 +132,7 @@ class OnDemandReaderWhoseFileIsGone(unittest.TestCase):
             exe.unlink()
             cpu.write_bytes(b"r")
             self.assertIsNone(vision_reader.missing_file({**section, "cpu_exe": str(cpu)}))          # the CPU reader reads the pictures then
+            self.assertEqual(vision_reader.missing_file({**section, "gpu": False, "cpu_exe": str(cpu)}), str(exe))   # without the GPU nothing falls back on it
             self.assertIsNone(vision_reader.missing_file({}))
 
     def test_main_checks_it_where_a_failure_means_text_only(self):

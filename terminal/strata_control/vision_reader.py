@@ -207,7 +207,8 @@ def missing_file(vision_cfg: dict) -> str | None:
     """The file of a "vision" section without which no picture can be read: the reader program (the CPU one counts when the GPU one has it to
     fall back on) or the mmproj; None when they are there.  An on-demand reader starts with the first picture, so without this check the
     server said "images on" and refused every picture."""
-    exe, cpu, mmproj = (vision_cfg.get(k) for k in ("exe", "cpu_exe", "mmproj"))
+    exe, mmproj = (vision_cfg.get(k) for k in ("exe", "mmproj"))
+    cpu = (cpu_fallback(vision_cfg) or {}).get("exe")               # None for a CPU-only section: nothing starts its cpu_exe
     if exe and not Path(exe).is_file() and not (cpu and Path(cpu).is_file()):
         return str(exe)
     if mmproj and not Path(mmproj).is_file():
