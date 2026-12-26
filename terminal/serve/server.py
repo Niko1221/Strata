@@ -7101,8 +7101,11 @@ class Service:
 
     def _encode_prompt(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
         """Return prompt IDs and whether the template already closed reasoning."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
+        source = nemochonk_dialect.coalesce_adjacent_text(messages) if getattr(self, "nemochonk", False) else messages
+        marked, marked_tools, changed = mark_think_literals(source, tools, self.literals)
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
+            marked, tool_keys_changed = nemochonk_dialect.mark_tool_json_keys(marked, self.literals, mark_json_literals)
+            changed = changed or tool_keys_changed
             marked_tools, keys_changed = mark_json_literals(marked_tools, self.literals)
             changed = changed or keys_changed
             if kwargs.get("json_schema") is not None:
@@ -7251,7 +7254,11 @@ class Service:
                             if getattr(self, "muse", False):
                                 muse_kind.normalize_image(raw_bytes)
                             else:
-                                Vision.normalize(raw_bytes)
+                                normalized = Vision.normalize(raw_bytes)
+                                if getattr(self, "nemochonk", False):
+                                    w, h = nemochonk_images.image_size(normalized)
+                                    if w <= 0 or h <= 0 or w * h > nemochonk_images.MAX_PIXELS:
+                                        raise ValueError(f"unreadable or oversized picture ({w}x{h})")
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:

@@ -150,6 +150,28 @@ class DialectTest(unittest.TestCase):
             for got in self.each_way('[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}', reason):
                 self.assertEqual(got, ([], '[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}'), reason)
 
+    def test_brackets_inside_strings_are_not_repaired(self):
+        raw = '{"code": "x = [1, 2}", "b": "]}"}'
+        self.assertEqual(chunks("[TOOL_CALLS]run[ARGS]" + raw), [("content", whole("run", raw))])
+
+    def test_a_call_still_open_at_the_next_call_is_text_and_the_next_call_runs(self):
+        bad = '{"list": [{"items": ["a"], {"phase": "b"}]}'                  # not repairable: a `{` where a key belongs, and one `}` short
+        got = chunks("[TOOL_CALLS]todo[ARGS]" + bad + '[TOOL_CALLS]read[ARGS]{"path": "/work"}')
+        self.assertEqual([t for k, t in got if t.startswith("<tool_call>")], [whole("read", '{"path": "/work"}')])
+        self.assertEqual("".join(t for k, t in got if not t.startswith("<tool_call>")), "[TOOL_CALLS]todo[ARGS]" + bad)
+        for size in (1, 3, 7):
+            self.assertEqual(chunks("[TOOL_CALLS]todo[ARGS]" + bad + '[TOOL_CALLS]read[ARGS]{"path": "/work"}', size), got, size)
+
+    def test_the_next_call_inside_unclosed_arguments_ends_the_broken_call(self):
+        text = '[TOOL_CALLS]f[ARGS]{"a": [1, 2[TOOL_CALLS]read[ARGS]{"path": "/w"}'
+        want = [("content", '[TOOL_CALLS]f[ARGS]{"a": [1, 2'), ("content", whole("read", '{"path": "/w"}'))]
+        self.assertEqual(chunks(text), want)
+        for size in (1, 3, 7):
+            self.assertEqual(chunks(text, size), want, size)
+
+    def test_a_closer_without_any_opener_of_its_kind_stays_text(self):
+        self.assertEqual(chunks('[TOOL_CALLS]f[ARGS]{"a": 1]]'), [("content", '[TOOL_CALLS]f[ARGS]{"a": 1]]')])
+
     def test_the_array_form_the_guide_documents_is_read_too(self):
         text = '[TOOL_CALLS][{"name": "a", "arguments": {"p": 1}}, {"name": "b", "arguments": "{\\"q\\": 2}"}]'
         self.assertEqual(chunks(text), [("content", whole("a", '{"p": 1}')), ("content", whole("b", '{"q": 2}'))])
@@ -388,6 +410,156 @@ class TemplateTest(unittest.TestCase):
         calls = [e.call for e in evs2 if e.kind == "tool_call"]
         self.assertEqual([c.arguments["path"] for c in calls], ["a.txt", "b.txt"])
         self.assertNotEqual(calls[0].id, calls[1].id)
+
+
+class MultimodalToolTemplateTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        frontend.use_family("nemochonk")
+        cls.t = ChatTemplate(TEMPLATE)
+
+    @classmethod
+    def tearDownClass(cls):
+        frontend.use_family(None)
+
+    def render_tool(self, content, *, extra_kw=None):
+        msgs = [{"role": "user", "content": "q"},
+                {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_image", "arguments": "{}"}}]},
+                {"role": "tool", "content": content}]
+        return self.t.render(msgs, **(extra_kw or {}))
+
+    def test_tool_image_layouts_and_v15_trailing_single_image_rule(self):
+        img_a = {"type": "image", "source": "data:image/png;base64,SECRET_A"}
+        img_u = {"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRET_U"}}
+        cases = [
+            ([img_a], "[TOOL_RESULTS][IMG][/TOOL_RESULTS]"),
+            ([img_u], "[TOOL_RESULTS][IMG][/TOOL_RESULTS]"),
+            ([{"type": "text", "text": "A"}, img_a], "[TOOL_RESULTS][IMG]A[/TOOL_RESULTS]"),
+            ([{"type": "text", "text": "A"}, {"type": "text", "text": "B"}, img_a], "[TOOL_RESULTS][IMG]AB[/TOOL_RESULTS]"),
+            ([img_a, {"type": "text", "text": "A"}], "[TOOL_RESULTS][IMG]A[/TOOL_RESULTS]"),
+            ([{"type": "text", "text": "A"}, img_a, {"type": "text", "text": "B"}], "[TOOL_RESULTS]A[IMG]B[/TOOL_RESULTS]"),
+            ([{"type": "text", "text": "A"}, img_a, img_u], "[TOOL_RESULTS]A[IMG][IMG][/TOOL_RESULTS]"),
+        ]
+        for content, want in cases:
+            out = self.render_tool(content)
+            self.assertIn(want, out, content)
+            self.assertNotIn("SECRET_A", out)
+            self.assertNotIn("SECRET_U", out)
+
+    def test_non_image_tool_results_and_mixed_json_fallback(self):
+        self.assertIn("[TOOL_RESULTS]plain[/TOOL_RESULTS]", self.render_tool("plain"))
+        self.assertIn('[TOOL_RESULTS][{"type": "npc", "hp": 10}][/TOOL_RESULTS]', self.render_tool([{"type": "npc", "hp": 10}]))
+        self.assertIn('[TOOL_RESULTS]["a", 1, {"k": true}][/TOOL_RESULTS]', self.render_tool(["a", 1, {"k": True}]))
+        mixed = [{"type": "npc", "hp": 10}, {"type": "image", "source": "data:image/png;base64,LEAK"}, "metadata"]
+        out = self.render_tool(mixed)
+        self.assertIn('[TOOL_RESULTS][{"type": "npc", "hp": 10}, "[IMG]", "metadata"][/TOOL_RESULTS]', out)
+        self.assertNotIn("LEAK", out)
+
+    def test_schema_with_tool_image_immutability_and_custom_template_boundary(self):
+        img = {"type": "image", "source": "data:image/png;base64,ABC"}
+        msgs = [{"role": "user", "content": "q"}, {"role": "tool", "content": [{"type": "text", "text": "ok"}, img]}]
+        snap = json.dumps(msgs)
+        schema = {"type": "object", "properties": {"color": {"type": "string"}}}
+        r1 = self.t.render(msgs, reasoning_effort="high", json_schema=schema)
+        r2 = self.t.render(msgs, reasoning_effort="high", json_schema=schema)
+        self.assertEqual(r1, r2)
+        self.assertEqual(json.dumps(msgs), snap)
+        self.assertIn('"json_schema"', r1)
+        self.assertIn("[TOOL_RESULTS][IMG]ok[/TOOL_RESULTS]", r1)
+        self.assertNotIn("ABC", r1)
+        plain_msgs = [{"role": "user", "content": "a"}, {"role": "tool", "content": "b"}]
+        self.assertIs(D.prepare_messages(plain_msgs), plain_msgs)
+        self.assertIsNotNone(D.pinned_template(TEMPLATE.read_text(encoding="utf-8").replace("\n", "\r\n")))
+        self.assertIsNone(D.pinned_template(TEMPLATE.read_text(encoding="utf-8").replace("[TOOL_RESULTS]", "[TOOL_RESULTS] ")))
+        # Control-token dict keys inside tool JSON are marked while preserving real image parts
+        tags = frontend.literal_tags(["[IMG]", "[TOOL_RESULTS]"])
+        key_msgs = [{"role": "tool", "content": [{"[IMG]": 1}, {"type": "image", "source": "x"}]}]
+        marked, changed = D.mark_tool_json_keys(key_msgs, tags, frontend.mark_json_literals)
+        self.assertTrue(changed)
+        rendered = self.t.render(marked)
+        unmarked, spans = frontend.unmark_think_literals(rendered, tags)
+        self.assertEqual(len(spans), 1)
+        self.assertIn('{"[IMG]": 1}, "[IMG]"', unmarked)
+
+    def test_coalesce_adjacent_text_covers_all_roles_and_preserves_mixed_json_arrays(self):
+        tags = frontend.literal_tags(["[IMG]"])
+        img = {"type": "image", "source": "img.png"}
+        # P1-1: split literal with extra keys or type=None is coalesced and marked across user, assistant, and standard tool
+        for role in ("user", "assistant", "tool"):
+            msgs = [{"role": role, "content": [
+                {"type": "text", "text": "[IM", "cache_control": {"type": "ephemeral"}},
+                {"type": None, "text": "G]"},
+                img,
+            ]}]
+            pre = D.coalesce_adjacent_text(msgs)
+            marked, _, changed = frontend.mark_think_literals(pre, None, tags)
+            self.assertTrue(changed, role)
+            rendered = self.t.render(marked)
+            # Only the single real image placeholder stays unescaped before unmarking
+            self.assertEqual(rendered.count("[IMG]"), 1, (role, rendered))
+            _, spans = frontend.unmark_think_literals(rendered, tags)
+            self.assertEqual(len(spans), 1, role)
+        # P1-2: mixed JSON tool array keeps adjacent text dicts distinct and works with images_of()
+        mixed_msgs = [{"role": "tool", "content": [
+            {"type": "text", "text": "a"}, {"type": "text", "text": "b"},
+            {"type": "npc", "hp": 10}, img, "metadata",
+        ]}]
+        self.assertIs(D.coalesce_adjacent_text(mixed_msgs), mixed_msgs)
+        self.assertEqual(frontend.images_of(mixed_msgs), ["img.png"])
+        out = self.t.render(mixed_msgs)
+        self.assertIn('[{"type": "text", "text": "a"}, {"type": "text", "text": "b"}, {"type": "npc", "hp": 10}, "[IMG]", "metadata"]', out)
+
+    def test_premature_root_close_is_not_repaired(self):
+        # Premature root-close repair followed by `,` must abort instead of silently dropping remaining params
+        bad = '[TOOL_CALLS]delete[ARGS]{"files": ["a.py", "b.py"}, "dry_run": true}'
+        evs = chunks(bad)
+        self.assertEqual([t for k, t in evs if "<tool_call>" in t], [])
+        self.assertIn("dry_run", "".join(t for _, t in evs))
+        # Chunk-streamed across `}` and `,`
+        evs_c = chunks(bad, 1)
+        self.assertEqual([t for k, t in evs_c if "<tool_call>" in t], [])
+        self.assertIn("dry_run", "".join(t for _, t in evs_c))
+
+        # Valid unbalanced repair at EOF or before next [TOOL_CALLS] still repairs
+        good_eof = '[TOOL_CALLS]delete[ARGS]{"files": ["a.py", "b.py"}'
+        self.assertEqual(len([t for _, t in chunks(good_eof, 1) if "<tool_call>" in t]), 1)
+        good_next = '[TOOL_CALLS]delete[ARGS]{"files": ["a.py", "b.py"}[TOOL_CALLS]ping[ARGS]{}'
+        self.assertEqual(len([t for _, t in chunks(good_next, 1) if "<tool_call>" in t]), 2)
+
+        # Non-finite JSON constants (NaN / Infinity) must be rejected as text, not emitted as tool calls
+        for bad_const in ('[TOOL_CALLS]fn[ARGS]{"x":[NaN}', '[TOOL_CALLS]fn[ARGS]{"x":Infinity}', '[TOOL_CALLS]fn[ARGS]{"x":-Infinity}', '[TOOL_CALLS]fn[ARGS]{"x":1e999}', '[TOOL_CALLS][{"name":"fn","arguments":{"x":1e999}}]'):
+            evs_nf = chunks(bad_const, 1)
+            self.assertEqual([t for _, t in evs_nf if "<tool_call>" in t], [], bad_const)
+
+    def test_array_call_invalid_string_arguments_aborts_to_text(self):
+        raw = '[TOOL_CALLS][{"name":"ok","arguments":{"a":1}},{"name":"bad","arguments":"{not json"}]'
+        evs = chunks(raw, 4)
+        self.assertEqual([t for _, t in evs if "<tool_call>" in t], [], evs)
+        joined = "".join(t for k, t in evs if k == "content")
+        self.assertIn("not json", joined)
+
+    def test_mark_tool_json_keys_marks_added_tools_on_all_roles(self):
+        tags = frontend.literal_tags(["[IMG]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]"])
+        tool_def = {"type": "function", "function": {"name": "fn", "parameters": {"type": "object", "properties": {"[IMG]": {"type": "string"}, "[/AVAILABLE_TOOLS]": {"type": "string"}}}}}
+        raw_block = "<tools>\n" + json.dumps(tool_def) + "\n</tools>"
+        msgs = [
+            {"role": "system", "content": raw_block, "added_tools": [tool_def]},
+            {"role": "user", "content": raw_block, "added_tools": [tool_def]},
+            {"role": "tool", "content": [{"[IMG]": 1}], "added_tools": [tool_def]},
+        ]
+        pre = D.prepare_messages(msgs)
+        marked, _, _ = frontend.mark_think_literals(pre, None, tags)
+        marked, changed = D.mark_tool_json_keys(marked, tags, frontend.mark_json_literals)
+        self.assertTrue(changed)
+        # Verify added_tools keys are marked on all roles (system, user, tool) without leaving unmarked literals
+        for m in marked:
+            if m.get("added_tools"):
+                self.assertNotIn('"[IMG]"', json.dumps(m["added_tools"]))
+                self.assertNotIn('"[/AVAILABLE_TOOLS]"', json.dumps(m["added_tools"]))
+        rendered = self.t.render(marked)
+        unmarked, spans = frontend.unmark_think_literals(rendered, tags)
+        self.assertNotIn("<tools>", unmarked)
+        self.assertTrue(spans)
 
 
 if __name__ == "__main__":
