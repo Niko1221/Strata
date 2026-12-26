@@ -332,6 +332,8 @@ struct LayerMajorCall {
                 return false;
             if (!bank_done[b] && cudaEventCreateWithFlags(&bank_done[b], cudaEventDisableTiming) != cudaSuccess)
                 return false;
+            if (!slot_done_ev[b] && cudaEventCreateWithFlags(&slot_done_ev[b], cudaEventDisableTiming) != cudaSuccess)
+                return false;
         }
         return true;
     }
@@ -405,6 +407,10 @@ struct LayerMajorCall {
             if (cudaEventRecord(bank_done[active_bank], compute_stream) == cudaSuccess)
                 bank_done_set[active_bank] = true;
         }
+        if (loaded == il && !stream_experts && compute_stream != nullptr && slot_done_ev[active_slot] != nullptr) {
+            if (cudaEventRecord(slot_done_ev[active_slot], compute_stream) == cudaSuccess)
+                slot_done_rec[active_slot] = true;
+        }
     }
     void release_weights() {
         join_prefetch();
@@ -419,6 +425,7 @@ struct LayerMajorCall {
         weight_capacity[0] = weight_capacity[1] = 0;
         bank_layer[0] = bank_layer[1] = -1;
         bank_done_set[0] = bank_done_set[1] = false;
+        slot_done_rec[0] = slot_done_rec[1] = false;
         prefetched_layer = -1;
         loaded = -1;
         ping_pong = false;
@@ -920,8 +927,8 @@ public:
         return t ? (int) t->type : 0;
     }
 
-    /// Estimate total device bytes needed for all dense trunk weights (respecting dense_q8_).
-    std::size_t estimate_dense_bytes(int n_blocks) const {
+    /// Estimate total device bytes needed for GPU 0 dense trunk weights (respecting dense_q8_ and PeerDenseTP offload).
+    std::size_t estimate_dense_bytes(int n_blocks, bool skip_lm_w = false, bool skip_attn_w = false) const {
         static const char* const top[] = {
             "output.weight", "output_hc_base.weight", "output_hc_fn.weight",
             "output_hc_scale.weight", "output_norm.weight", "token_embd.weight"
@@ -945,11 +952,16 @@ public:
             "post_attention_norm.weight", "post_ffw_norm.weight"
         };
         std::size_t bytes = 0;
-        for (const char* name : top)
+        for (const char* name : top) {
+            if (skip_lm_w && std::strcmp(name, "output.weight") == 0) continue;
             if (const TensorInfo* t = info(name)) bytes += dense_effective_bytes(name, *t);
+        }
         for (int il = 0; il < n_blocks; ++il) {
             const std::string pfx = "blk." + std::to_string(il) + ".";
             for (const char* sfx : suffixes) {
+                if (skip_attn_w && (std::strcmp(sfx, "attn_gate.weight") == 0 ||
+                                    std::strcmp(sfx, "attn_output.weight") == 0))
+                    continue;
                 const std::string nm = pfx + sfx;
                 if (const TensorInfo* t = info(nm)) bytes += dense_effective_bytes(nm, *t);
             }
@@ -1298,15 +1310,17 @@ private:
 
 /// Leave enough device memory for forward scratch (and any still-unloaded dense weights)
 /// when admitting weights to the expert cache.
-bool room_for(std::size_t bytes, std::size_t extra_reserve = 0) {
+bool room_for(std::size_t bytes, std::size_t extra_reserve = 0, std::size_t headroom_override = 0) {
     std::size_t free_b = 0, total_b = 0;
     strata::hy4_flash::own::mem_info(&free_b, &total_b);
-    const std::size_t headroom = extra_reserve > 0
-        ? (total_b <= (std::size_t(18) << 30)
-               ? (std::size_t(1024) << 20)
-               : std::min<std::size_t>((std::size_t) 3584 << 20,
-                                       std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8)))
-        : ((std::size_t) 5 << 30);
+    const std::size_t headroom = headroom_override > 0
+        ? headroom_override
+        : (extra_reserve > 0
+               ? (total_b <= (std::size_t(18) << 30)
+                      ? (std::size_t(1024) << 20)
+                      : std::min<std::size_t>((std::size_t) 3584 << 20,
+                                              std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8)))
+               : ((std::size_t) 5 << 30));
     const auto budget = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), headroom);
     return budget.free_b > bytes + extra_reserve + budget.reserve_b;   // a failed query leaves free_b at 0: no room, as before
 }
@@ -2701,7 +2715,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
     /// Cap the expert tier at the available device budget. Zero disables caching.
     void open_tier(std::size_t budget, int n_block, int experts, int k,
                    const std::vector<BlockSizes>& sizes, std::size_t reserve_bytes = 0, Buf reuse = {},
-                   std::size_t extra_reserve = 0) {
+                   std::size_t extra_reserve = 0, const std::vector<TierPool>* exact_pools = nullptr) {
         n_expert = experts;
         pool_of.assign((std::size_t) (n_block > 0 ? n_block : 0), -1);
         block_base.assign((std::size_t) (n_block > 0 ? n_block : 0), -1);
@@ -2796,22 +2810,44 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
         // Step down by a tenth, not by half: the full tier for this model is 85.5 GiB on a 95.6 GiB card,
         // so halving on the first refusal throws away 42 GiB that was there.
         reserve_bytes = std::min(reserve_bytes, want);
+        bool restored_exact = false;
+        if (reuse.p && exact_pools != nullptr && (int) exact_pools->size() == n_pools) {
+            bool ok_exact = true;
+            std::size_t exact_total = 0;
+            for (int p = 0; p < n_pools; ++p) {
+                const int en = (*exact_pools)[(std::size_t) p].n;
+                if (en < pools[p].overflow || en > full[(std::size_t) p]) { ok_exact = false; break; }
+                exact_total += (std::size_t) en * pools[p].slot_bytes;
+            }
+            if (ok_exact && exact_total <= reserve_bytes) {
+                for (int p = 0; p < n_pools; ++p) pools[p].n = (*exact_pools)[(std::size_t) p].n;
+                restored_exact = true;
+            }
+        }
         const char* pt_env_r = std::getenv("STRATA_HY4_FLASH_PEER_TIER");
         const bool peer_dense_offloaded = (own::peer_device() >= 0) && (!pt_env_r || std::atoi(pt_env_r) != 0);
         const std::size_t peer_extra = (extra_reserve == 0 && !peer_dense_offloaded) ? (std::size_t(2048) << 20) : std::size_t(0);
         const std::size_t eff_extra = extra_reserve + peer_extra;
+        std::size_t tier_hr = 0;
         if (!reuse.p && want > 0) {
             std::size_t free_b = 0, total_b = 0;
             if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
-                const std::size_t hr = peer_dense_offloaded
-                    ? (std::size_t(3950) << 20)
+                // When extra_reserve > 0, unloaded_dense already covers GPU 0 dense weights + indexer + draft reserve,
+                // so headroom only needs scratch + CUDA graphs (avoid double-counting the dense trunk).
+                const char* da_env_t = std::getenv("STRATA_HY4_FLASH_DENSE_ARENA");
+                const bool da_on_t = (da_env_t != nullptr && std::atoi(da_env_t) != 0);
+                tier_hr = peer_dense_offloaded
+                    ? (extra_reserve > 0 ? (da_on_t ? (std::size_t(1536) << 20) : (std::size_t(2560) << 20))
+                                         : (std::size_t(3950) << 20))
                     : (eff_extra > 0
                            ? (total_b <= (std::size_t(18) << 30)
                                   ? (std::size_t(1024) << 20)
-                                  : std::min<std::size_t>((std::size_t) 3584 << 20,
-                                                          std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8)))
+                                  : ((prefill_borrow_on() && da_on_t)
+                                         ? (std::size_t(2048) << 20)
+                                         : std::min<std::size_t>((std::size_t) 3584 << 20,
+                                                                 std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8))))
                            : ((std::size_t) 5 << 30));
-                const auto db = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), hr);
+                const auto db = strata::hy4_flash::own::device_budget(strata::hy4_flash::own::engine_device(), tier_hr);
                 const std::size_t keep = eff_extra + db.reserve_b;
                 if (db.free_b > keep) {
                     const std::size_t avail = db.free_b - keep;
@@ -2825,9 +2861,11 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                 }
             }
         }
-        while ((reuse.p ? total() > reserve_bytes : !room_for(std::max(total(), reserve_bytes), eff_extra)) && !at_minimum()) {
-            f *= 0.97;
-            rescale(f);
+        if (!restored_exact) {
+            while ((reuse.p ? total() > reserve_bytes : !room_for(std::max(total(), reserve_bytes), eff_extra, tier_hr)) && !at_minimum()) {
+                f *= 0.97;
+                rescale(f);
+            }
         }
         tier_capacity = std::max(total(), reserve_bytes);
         tier = reuse.p ? std::move(reuse) : Buf(tier_capacity);
@@ -4343,7 +4381,9 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             Buf arena=std::move(wk.slices.tier);
             wk.borrow_failed=true; // a failed refill must never submit logits on the next call
             wk.slices.~ExpertSlices();new (&wk.slices) ExpertSlices();
-            wk.slices.open_tier(phase?reserve-need:opt.expert_vram_bytes,n_blocks,experts,g.top_k,sizes,reserve,std::move(arena));
+            wk.slices.open_tier(phase ? (reserve - need) : std::min(opt.expert_vram_bytes, reserve),
+                                n_blocks, experts, g.top_k, sizes, reserve, std::move(arena), 0,
+                                (!phase && !wk.decode_pools.empty()) ? &wk.decode_pools : nullptr);
             if(!phase && !wk.decode_pools.empty()){
                 if(wk.slices.n_pools!=(int)wk.decode_pools.size()){err="prefill borrow: decode pool count changed";return false;}
                 for(int pi=0;pi<wk.slices.n_pools;++pi)if(wk.slices.pools[pi].n!=wk.decode_pools[pi].n){
@@ -4655,9 +4695,12 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
     }
     // Account for dense trunk weights that have not yet been uploaded to GPU so auto-sizing
     // leaves guaranteed headroom for dense weights + prefill scratch + indexer + CUDA graphs.
+    const bool skip_lm_w = (peer != nullptr && peer->has_lm_head_tp());
+    const bool skip_attn_w = (peer != nullptr && peer->has_attn_tp());
+    const bool peer_dense_tp = skip_lm_w || skip_attn_w;
     std::size_t unloaded_dense = 0;
     if (!gg.dense_arena_ready()) {
-        const std::size_t est = gg.estimate_dense_bytes(n_blocks);
+        const std::size_t est = gg.estimate_dense_bytes(n_blocks, skip_lm_w, skip_attn_w);
         const std::size_t loaded = opt.dense ? opt.dense->bytes : 0;
         unloaded_dense = est > loaded ? est - loaded : 0;
     }
@@ -4676,7 +4719,9 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
     // ensure headroom covers one full layer-major staging buffer (e.g. ~2.1 GiB for Q4_K_M so Q4_K_M stays
     // on full layer-major instead of falling back to streamed_experts=1) and, for 20-46 GiB IQ2_CH runs,
     // a second ping-pong bank (~1.03 GiB) so next-layer H2D overlaps compute.
-    if (!sizes.empty() && experts > 0) {
+    // Under PREFILL_BORROW or dual-GPU PeerDenseTP, layer-major prefill borrows staging from the tier/peer arena
+    // instead of needing a separate external layer bank reserved out of decode expert VRAM.
+    if (!sizes.empty() && experts > 0 && !prefill_borrow_on() && !peer_dense_tp) {
         std::size_t fb = 0, tb = 0;
         if (strata::hy4_flash::own::mem_info(&fb, &tb) == cudaSuccess &&
             (opt.expert_vram_bytes == 0 || opt.expert_vram_bytes >= tb) &&
@@ -5184,6 +5229,16 @@ static bool cancel_prefill_restore(const Geometry& g, const ForwardOptions& opt,
         }
     }
     return true;
+}
+
+__global__ void fill_chunk_pos_meta_k(int32_t* __restrict__ d_pos, int32_t* __restrict__ d_len,
+                                      int32_t base_pos, int32_t cache_len, int32_t nt) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < nt) d_pos[i] = base_pos + i;
+    if (d_len != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+        d_len[0] = cache_len;
+        d_len[1] = cache_len + nt;
+    }
 }
 
 // Wave 10 Stage 10B: Superchunk-wide (e.g. 4096-tok) 0-ULP bit-exact MoE helpers.
@@ -5696,7 +5751,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         std::size_t unloaded_bytes = opt.draft_vram_reserve;
         if (opt.dense && (!opt.dense->work || !opt.dense->work->warm)) {
             if (opt.dense->file && !opt.dense->file->gg.dense_arena_ready()) {
-                const std::size_t est = opt.dense->file->gg.estimate_dense_bytes(nb);
+                const PeerExpertTier* p_est = opt.dense->work ? opt.dense->work->peer.get() : nullptr;
+                const std::size_t est = opt.dense->file->gg.estimate_dense_bytes(
+                    nb, p_est && p_est->has_lm_head_tp(), p_est && p_est->has_attn_tp());
                 if (est > opt.dense->bytes) unloaded_bytes += est - opt.dense->bytes;
             } else if (!opt.dense->file) {
                 unloaded_bytes += std::size_t(5) << 30;
@@ -6653,21 +6710,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     std::vector<int32_t> pos((std::size_t) nt);
     for (int i = 0; i < nt; ++i) pos[(std::size_t) i] = base_pos + i;
     S d_pos = sc_pool.get(Scratch::kPos, (std::size_t) nt * 4);
-    if (wk.pos_pin_cap < nt) {
-        if (wk.pos_pin != nullptr) { cudaFreeHost(wk.pos_pin); wk.pos_pin = nullptr; wk.pos_pin_cap = 0; }
-        const int want = std::max(nt, 512);
-        if (cudaHostAlloc((void**) &wk.pos_pin, (std::size_t) want * sizeof(int32_t),
-                          strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess) {
-            wk.pos_pin_cap = want;
-        } else {
-            cudaGetLastError();
+    if (g_layer_major == nullptr) {
+        if (wk.pos_pin_cap < nt) {
+            if (wk.pos_pin != nullptr) { cudaFreeHost(wk.pos_pin); wk.pos_pin = nullptr; wk.pos_pin_cap = 0; }
+            const int want = std::max(nt, 512);
+            if (cudaHostAlloc((void**) &wk.pos_pin, (std::size_t) want * sizeof(int32_t),
+                              strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess) {
+                wk.pos_pin_cap = want;
+            } else {
+                cudaGetLastError();
+            }
         }
-    }
-    if (wk.pos_pin != nullptr) {
-        std::memcpy(wk.pos_pin, pos.data(), pos.size() * 4);
-        cudaMemcpyAsync(d_pos.p, wk.pos_pin, pos.size() * 4, cudaMemcpyHostToDevice, stream);
-    } else {
-        cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+        if (wk.pos_pin != nullptr) {
+            std::memcpy(wk.pos_pin, pos.data(), pos.size() * 4);
+            cudaMemcpyAsync(d_pos.p, wk.pos_pin, pos.size() * 4, cudaMemcpyHostToDevice, stream);
+        } else {
+            cudaMemcpy(d_pos.p, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+        }
     }
 
     // Cached positions are absolute. Initialize the position table once to capacity.
@@ -6691,19 +6750,30 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // keys there now are. On the device so a captured graph can read them instead of baking them.
         const int32_t meta[2] = {(int32_t) opt.cache->len, (int32_t) (opt.cache->len + nt)};
         d_len = sc_pool.get(Scratch::kLen, 2 * sizeof(int32_t));
-        if (wk.meta_pin == nullptr) {
-            if (cudaHostAlloc((void**) &wk.meta_pin, 2 * sizeof(int32_t),
-                              strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
-                cudaGetLastError();
-                wk.meta_pin = nullptr;
+        if (g_layer_major == nullptr) {
+            if (wk.meta_pin == nullptr) {
+                if (cudaHostAlloc((void**) &wk.meta_pin, 2 * sizeof(int32_t),
+                                  strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
+                    cudaGetLastError();
+                    wk.meta_pin = nullptr;
+                }
+            }
+            if (wk.meta_pin != nullptr) {
+                wk.meta_pin[0] = meta[0];
+                wk.meta_pin[1] = meta[1];
+                cudaMemcpyAsync(d_len.p, wk.meta_pin, sizeof meta, cudaMemcpyHostToDevice, stream);
+            } else {
+                cudaMemcpy(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice);
             }
         }
-        if (wk.meta_pin != nullptr) {
-            wk.meta_pin[0] = meta[0];
-            wk.meta_pin[1] = meta[1];
-            cudaMemcpyAsync(d_len.p, wk.meta_pin, sizeof meta, cudaMemcpyHostToDevice, stream);
-        } else {
-            cudaMemcpy(d_len.p, meta, sizeof meta, cudaMemcpyHostToDevice);
+    }
+    if (g_layer_major != nullptr) {
+        fill_chunk_pos_meta_k<<<(unsigned)((nt + 255) / 256), 256, 0, stream>>>(
+            d_pos.as<int32_t>(), opt.cache != nullptr ? d_len.as<int32_t>() : nullptr,
+            (int32_t) base_pos, opt.cache != nullptr ? (int32_t) opt.cache->len : 0, (int32_t) nt);
+        if (cudaGetLastError() != cudaSuccess) {
+            err = "forward_prefill: layer-major position metadata launch failed";
+            return false;
         }
     }
 
@@ -7018,12 +7088,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // no earlier GPU computation in this call has consumed them.
         if(sc_pool.generation!=before){
         d_pos=sc_pool.get(Scratch::kPos,(std::size_t)nt*4);
-        if(cudaMemcpyAsync(d_pos.p,pos.data(),pos.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: position upload failed";return false;}
         d_kv_pos=sc_pool.get(Scratch::kKvPos,(std::size_t)kv_stride*4);
         if(!res->kv_pos_filled){std::vector<int32_t> kp(kv_stride);for(int i=0;i<kv_stride;++i)kp[i]=i;
             if(cudaMemcpyAsync(d_kv_pos.p,kp.data(),kp.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: KV positions failed";return false;}res->kv_pos_filled=true;}
-        d_len=sc_pool.get(Scratch::kLen,8);const int32_t meta[2]={base_pos,base_pos+nt};
-        if(cudaMemcpyAsync(d_len.p,meta,8,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: metadata upload failed";return false;}
+        d_len=sc_pool.get(Scratch::kLen,8);
+        if (g_layer_major != nullptr) {
+            fill_chunk_pos_meta_k<<<(unsigned)((nt + 255) / 256), 256, 0, stream>>>(
+                d_pos.as<int32_t>(), d_len.as<int32_t>(),
+                (int32_t) base_pos, (int32_t) base_pos, (int32_t) nt);
+            if (cudaGetLastError() != cudaSuccess) {
+                err = "prefill borrow: layer-major position metadata launch failed";
+                return false;
+            }
+        } else {
+            if(cudaMemcpyAsync(d_pos.p,pos.data(),pos.size()*4,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: position upload failed";return false;}
+            const int32_t meta[2]={base_pos,base_pos+nt};
+            if(cudaMemcpyAsync(d_len.p,meta,8,cudaMemcpyHostToDevice,stream)!=cudaSuccess){err="prefill borrow: metadata upload failed";return false;}
+        }
         }
     }
     // Allocate only after dense/tier setup and the prefill loan transition. The outer owner
@@ -7542,8 +7623,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }();
     // Keep whole-pass async token_graph opt-in via STRATA_HY4_FLASH_TOKEN_GRAPH=1 (requires
     // explicit single-phase mailbox sync), while per-layer attn_graph, verify_graph, and window_graph
-    // follow --decode-graphs out of the box.
-    const bool token_graph_option = !peer_active && (token_graph_env > 0);
+    // follow --decode-graphs out of the box. Active PeerExpertTier (wk.peer->active()) uses
+    // device-side mailbox signaling for nt==1 decode and supports token_graph cleanly.
+    const bool peer_tier_active = (wk.peer != nullptr && wk.peer->active());
+    const bool token_graph_option = (!peer_active || peer_tier_active) && (token_graph_env > 0);
     const bool window_graph_option = !peer_active && (window_graph_env >= 0 ? (window_graph_env != 0) : opt.decode_graphs);
     // The fallback attention loop bakes each query's host length. Capture only geometries that
     // use the merged, device-length implementation in every block.
@@ -8507,7 +8590,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     // whole-layer buffer (crucial for 2.1 GiB Q4_K_M layers and tight 11-12 GB cards).
                     std::size_t lm0_rem = opt.draft_vram_reserve;
                     if (!wk.warm && !gg.dense_arena_ready()) {
-                        const std::size_t est = gg.estimate_dense_bytes(n_blocks);
+                        const std::size_t est = gg.estimate_dense_bytes(
+                            n_blocks, wk.peer && wk.peer->has_lm_head_tp(), wk.peer && wk.peer->has_attn_tp());
                         const std::size_t loaded = res ? res->bytes : 0;
                         if (est > loaded) lm0_rem += est - loaded;
                     }
@@ -8551,7 +8635,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         std::size_t free_b = 0, total_b = 0;
                         std::size_t rem_dense = opt.draft_vram_reserve;
                         if (!wk.warm && !gg.dense_arena_ready()) {
-                            const std::size_t est = gg.estimate_dense_bytes(n_blocks);
+                            const std::size_t est = gg.estimate_dense_bytes(
+                                n_blocks, wk.peer && wk.peer->has_lm_head_tp(), wk.peer && wk.peer->has_attn_tp());
                             const std::size_t loaded = res ? res->bytes : 0;
                             if (est > loaded) rem_dense += est - loaded;
                         }
@@ -8631,7 +8716,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         const std::size_t slot_b = slices.pool_i >= 0 ? slices.pools[slices.pool_i].slot_bytes : (std::size_t(2) << 20);
                         std::size_t keep_b = (std::size_t(384) << 20) + opt.draft_vram_reserve;
                         if (!wk.warm && !gg.dense_arena_ready()) {
-                            const std::size_t est = gg.estimate_dense_bytes(n_blocks);
+                            const std::size_t est = gg.estimate_dense_bytes(
+                                n_blocks, wk.peer && wk.peer->has_lm_head_tp(), wk.peer && wk.peer->has_attn_tp());
                             const std::size_t loaded = res ? res->bytes : 0;
                             if (est > loaded) keep_b += est - loaded;
                         }

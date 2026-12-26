@@ -853,7 +853,7 @@ DotRowsFn nvfp4_rows_fn() { return nvfp4_rows_scalar; }
 bool iq_simd_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_HY4_FLASH_CPU_IQ_SIMD");
-        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
     }();
     return on;
 }

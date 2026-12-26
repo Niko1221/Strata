@@ -1986,7 +1986,7 @@ int run_impl(int argc, char** argv) {
             if (!draft_max_explicit) {
                 try {
                     const GgufFile df(draft_model);
-                    if (const MetaValue* sv = df.get("dfly.schema_version"); sv && sv->u >= 2) {
+                    if (const MetaValue* sv = df.get("hy_v4_next_dfly.schema_version"); sv && sv->u >= 2) {
                         draft_max = DflyDrafter::kMaxK;
                     }
                 } catch (...) {}

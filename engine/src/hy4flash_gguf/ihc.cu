@@ -271,6 +271,88 @@ __global__ void __launch_bounds__(512) hc_pre_finish_norm_q8_k(
     }
 }
 
+constexpr int kHcReduceMaxHidden = 4096;
+constexpr int kHcReduceRegs = kHcReduceMaxHidden / 512;
+static_assert(kHcReduceRegs == 8, "hc_reduce_norm_q8_k expects 8 scalar registers per thread");
+
+/// 0-ULP bit-exact fusion of reduce_streams_gated + rms_norm_quant_reg_k<16, 12> for nt=1, hc=4, 2048 < hidden <= 4096.
+__global__ void __launch_bounds__(512) hc_reduce_norm_q8_k(
+    const float* __restrict__ x, const float* __restrict__ mixes,
+    const float* __restrict__ scale, const float* __restrict__ base,
+    const float* __restrict__ norm_w,
+    float* __restrict__ post_out, float* __restrict__ reduced_out, char* __restrict__ q8_out,
+    int hidden, int n_out, float rms_eps, float hc_eps, float magnitude, size_t dsz) {
+    __shared__ float s_pre[4];
+    __shared__ float s_wsum[16];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (hidden > kHcReduceMaxHidden) return;
+    if (tid < 4) {
+        const float p = __fadd_rn(__fmul_rn(mixes[tid], scale[0]), base[tid]);
+        s_pre[tid] = __fdividef(1.f, 1.f + __expf(-p)) + hc_eps;
+        if (post_out != nullptr && n_out >= 8) {
+            const float q = __fadd_rn(__fmul_rn(mixes[4 + tid], scale[1]), base[4 + tid]);
+            post_out[tid] = __fdividef(1.f, 1.f + __expf(-q)) * magnitude + hc_eps;
+        }
+    }
+    __syncthreads();
+    const float pr[4] = {s_pre[0], s_pre[1], s_pre[2], s_pre[3]};
+    const int nblk = hidden >> 5;
+    float rv[kHcReduceRegs];
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kHcReduceRegs; ++k) {
+        const int b = wid + k * 16;
+        if (b < nblk) {
+            const int c = (b << 5) + lane;
+            float v = 0.f;
+#pragma unroll
+            for (int ih = 0; ih < 4; ++ih) v += __ldg(x + (long long) ih * hidden + c) * pr[ih];
+            rv[k] = v;
+            acc = __fmaf_rn(v, v, acc);
+        }
+    }
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if (lane == 0) s_wsum[wid] = acc;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) tot = __fadd_rn(tot, s_wsum[i]);
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot, (float) hidden), rms_eps)));
+#pragma unroll
+    for (int k = 0; k < kHcReduceRegs; ++k) {
+        const int b = wid + k * 16;
+        if (b < nblk) {
+            const int c = (b << 5) + lane;
+            float v = __fmul_rn(rv[k], inv);
+            if (norm_w != nullptr) v = __fmul_rn(v, __ldg(norm_w + c));
+            reduced_out[c] = v;
+            float amax = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const bool live = amax >= own::kActFlush;
+            const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+            float rf = own::round_half_away_dev(__fmul_rn(v, id));
+            rf = fminf(127.0f, fmaxf(-127.0f, rf));
+            const int qi = static_cast<int>(rf);
+            int sum_q = qi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+            q8_out[c] = static_cast<char>(qi);
+            if (lane == 0) {
+                const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+                reinterpret_cast<float*>(q8_out + hidden)[b] = d;
+                reinterpret_cast<float*>(q8_out + hidden + dsz)[b] = __fmul_rn(d, static_cast<float>(sum_q));
+            }
+        }
+    }
+}
+
 constexpr int kPostRmsMaxHidden = 4096;
 constexpr int kPostRmsRegs = kPostRmsMaxHidden / 512;
 static_assert(kPostRmsRegs == 8, "post_rms_streams_k expects 8 scalar registers per thread");
@@ -405,13 +487,12 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     // The norm in F32, then the activation image from it. Under STRATA_HY4_FLASH_FUSED_NORM_QUANT=1:
     // - F32 (0) / BF16 (30) hc_*_fn never reads q8 (mat.cu), eliminating 85 dead quantize_act(12288) launches/tok.
     // - Quantised hc_*_fn fuses RMS norm + Rule-E quantisation into a single 0-ULP bit-exact launch.
-    if (own::fused_norm_quant_enabled()) {
-        if (fn_type == 0 || fn_type == 30) {
-            hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
-            q8 = nullptr;
-        } else {
-            own::rms_norm_quantize_act(x, nullptr, norm, q8, n_tok, hc_width, rms_eps, stream);
-        }
+    // F32 (0) / BF16 (30) hc_*_fn never reads q8 (mat.cu), so skipping the dead quantize_act is 0-ULP identical.
+    if (fn_type == 0 || fn_type == 30) {
+        hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+        q8 = nullptr;
+    } else if (own::fused_norm_quant_enabled()) {
+        own::rms_norm_quantize_act(x, nullptr, norm, q8, n_tok, hc_width, rms_eps, stream);
     } else {
         hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
         own::quantize_act(norm, q8, hc_width, n_tok, stream);
@@ -455,6 +536,27 @@ void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const fl
             x, partials, scale, base, norm_w, mixes, post, reduced, static_cast<char*>(q8_out),
             hidden, hc, n_out, rms_eps, hc_eps, magnitude, own::row_dsz(hidden));
         launched("hc_pre_norm_q8");
+        return;
+    }
+    if (n_tok == 1 && hc == 4 && n_out == 8 && (hidden & 31) == 0 &&
+        hidden > 2048 && hidden <= kHcReduceMaxHidden) {
+        float* norm = static_cast<float*>(scratch);
+        void* q8 = static_cast<void*>(norm + (std::size_t) hc_width);
+        if (fn_type == 0 || fn_type == 30) {
+            hc_flat_rms(x, norm, hc_width, 1, rms_eps, stream);
+            q8 = nullptr;
+        } else if (own::fused_norm_quant_enabled()) {
+            own::rms_norm_quantize_act(x, nullptr, norm, q8, 1, hc_width, rms_eps, stream);
+        } else {
+            hc_flat_rms(x, norm, hc_width, 1, rms_eps, stream);
+            own::quantize_act(norm, q8, hc_width, 1, stream);
+        }
+        const MatIn flat = mat_staged(mc, norm, q8, hc_width, 1, stream, kSiteMixes);
+        mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, 1, stream, kSiteMixes);
+        hc_reduce_norm_q8_k<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+            x, mixes, scale, base, norm_w, post, reduced, static_cast<char*>(q8_out),
+            hidden, n_out, rms_eps, hc_eps, magnitude, own::row_dsz(hidden));
+        launched("hc_reduce_norm_q8");
         return;
     }
     hc_pre(x, fn, scale, base, hidden, hc, n_tok, n_out, rms_eps, hc_eps, magnitude, scratch,
