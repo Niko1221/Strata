@@ -416,12 +416,20 @@ enum Fmt {
     FMT_GGUF_F32 = 200,
     FMT_GGUF_F16 = 201,
     FMT_GGUF_Q8_0 = 208,
+    FMT_GGUF_Q2_K = 210,
     FMT_GGUF_Q3_K = 211,
     FMT_GGUF_Q4_K = 212,
+    FMT_GGUF_Q5_K = 213,
     FMT_GGUF_Q6_K = 214,
     FMT_GGUF_IQ2_XXS = 216,
+    FMT_GGUF_IQ2_XS = 217,
     FMT_GGUF_IQ3_XXS = 218,
+    FMT_GGUF_IQ4_NL = 220,
+    FMT_GGUF_IQ3_S = 221,
+    FMT_GGUF_IQ2_S = 222,
+    FMT_GGUF_IQ4_XS = 223,
     FMT_GGUF_BF16 = 230,
+    FMT_GGUF_Q1_0 = 241,
     FMT_GGUF_F8_E4M3 = 243
 };
 
@@ -432,9 +440,11 @@ constexpr int fmt_to_gguf_type(int f) { return f >= 200 ? (f - 200) : -1; }
 constexpr int gguf_block_elems(int f) {
     switch (f) {
         case FMT_GGUF_F32: case FMT_GGUF_F16: case FMT_GGUF_BF16: case FMT_GGUF_F8_E4M3: return 1;
-        case FMT_GGUF_Q8_0: return 32;
-        case FMT_GGUF_Q3_K: case FMT_GGUF_Q4_K: case FMT_GGUF_Q6_K:
-        case FMT_GGUF_IQ2_XXS: case FMT_GGUF_IQ3_XXS: return 256;
+        case FMT_GGUF_Q8_0: case FMT_GGUF_IQ4_NL: return 32;
+        case FMT_GGUF_Q1_0: return 128;
+        case FMT_GGUF_Q2_K: case FMT_GGUF_Q3_K: case FMT_GGUF_Q4_K: case FMT_GGUF_Q5_K: case FMT_GGUF_Q6_K:
+        case FMT_GGUF_IQ2_XXS: case FMT_GGUF_IQ2_XS: case FMT_GGUF_IQ2_S:
+        case FMT_GGUF_IQ3_XXS: case FMT_GGUF_IQ3_S: case FMT_GGUF_IQ4_XS: return 256;
         default: return 0;
     }
 }
@@ -444,11 +454,19 @@ constexpr int gguf_block_bytes(int f) {
         case FMT_GGUF_F16: case FMT_GGUF_BF16: return 2;
         case FMT_GGUF_F8_E4M3: return 1;
         case FMT_GGUF_Q8_0: return 34;
+        case FMT_GGUF_IQ4_NL: return 18;
+        case FMT_GGUF_Q1_0: return 18;
+        case FMT_GGUF_Q2_K: return 84;
         case FMT_GGUF_Q3_K: return 110;
         case FMT_GGUF_Q4_K: return 144;
+        case FMT_GGUF_Q5_K: return 176;
         case FMT_GGUF_Q6_K: return 210;
         case FMT_GGUF_IQ2_XXS: return 66;
+        case FMT_GGUF_IQ2_XS: return 74;
+        case FMT_GGUF_IQ2_S: return 82;
         case FMT_GGUF_IQ3_XXS: return 98;
+        case FMT_GGUF_IQ3_S: return 110;
+        case FMT_GGUF_IQ4_XS: return 136;
         default: return 0;
     }
 }

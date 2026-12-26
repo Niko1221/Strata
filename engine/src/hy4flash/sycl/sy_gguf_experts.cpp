@@ -211,11 +211,48 @@ void cpu_dot_rows(int fmt, const uint8_t* w, size_t rb, int K,
         }
         return;
     }
+    if (fmt == FMT_GGUF_F16) {
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = w + static_cast<size_t>(r) * rb;
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) acc += h2f_bits(ld16(row + static_cast<size_t>(k) * 2)) * x_f32[k];
+            out[r] = acc;
+        }
+        return;
+    }
     if (fmt == FMT_GGUF_F32) {
         for (int r = r0; r < r1; ++r) {
             const float* row = reinterpret_cast<const float*>(w + static_cast<size_t>(r) * rb);
             float acc = 0.0f;
             for (int k = 0; k < K; ++k) acc += row[k] * x_f32[k];
+            out[r] = acc;
+        }
+        return;
+    }
+    if (fmt == FMT_GGUF_Q1_0) {
+        const int nb = K / 128;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = w + static_cast<size_t>(r) * rb;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + static_cast<size_t>(b) * 18;
+                const float d = h2f_bits(ld16(blk));
+                const float* xb = x_f32 + static_cast<size_t>(b) * 128;
+                float s = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t bits = blk[2 + j];
+                    const float* x8 = xb + j * 8;
+                    s += ((bits & 0x01u) ? x8[0] : -x8[0])
+                       + ((bits & 0x02u) ? x8[1] : -x8[1])
+                       + ((bits & 0x04u) ? x8[2] : -x8[2])
+                       + ((bits & 0x08u) ? x8[3] : -x8[3])
+                       + ((bits & 0x10u) ? x8[4] : -x8[4])
+                       + ((bits & 0x20u) ? x8[5] : -x8[5])
+                       + ((bits & 0x40u) ? x8[6] : -x8[6])
+                       + ((bits & 0x80u) ? x8[7] : -x8[7]);
+                }
+                acc += d * s;
+            }
             out[r] = acc;
         }
         return;
@@ -242,7 +279,7 @@ void cpu_dot_rows(int fmt, const uint8_t* w, size_t rb, int K,
 }
 
 void cpu_quantize_act(int fmt, const float* x, int K, std::vector<uint8_t>& buf) {
-    if (fmt == FMT_GGUF_BF16 || fmt == FMT_GGUF_F32) return;
+    if (fmt == FMT_GGUF_BF16 || fmt == FMT_GGUF_F16 || fmt == FMT_GGUF_F32 || fmt == FMT_GGUF_Q1_0) return;
     const CachedCpuType& ct = cpu_type_kernels(fmt_to_gguf_type(fmt));
     if (!ct.act || !ct.act->fn || ct.act_blk_elems == 0) return;
     const size_t nbytes = (static_cast<size_t>(K) / ct.act_blk_elems) * ct.act_blk_bytes;
@@ -318,22 +355,35 @@ struct CpuPool {
 
 }  // namespace
 
-bool gguf_cpu_expert_eval(int gu_fmt, int dn_fmt,
-                          const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
-                          const float* x_in, float* y_out,
-                          int dim, int ff, float swiglu_clamp) {
+bool gguf_cpu_expert_eval_mixed(int gate_fmt, int up_fmt, int dn_fmt,
+                                const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
+                                const float* x_in, float* y_out,
+                                int dim, int ff, float swiglu_clamp) {
     if (!gate_w || !up_w || !down_w || !x_in || !y_out) return false;
-    std::vector<uint8_t> act_gu, act_dn;
-    cpu_quantize_act(gu_fmt, x_in, dim, act_gu);
+    std::vector<uint8_t> act_g, act_u, act_dn;
+    cpu_quantize_act(gate_fmt, x_in, dim, act_g);
+    const void* act_u_ptr = act_g.data();
+    if (up_fmt != gate_fmt) {
+        cpu_quantize_act(up_fmt, x_in, dim, act_u);
+        act_u_ptr = act_u.data();
+    }
     std::vector<float> g(ff), u(ff), h(ff);
-    const size_t rb_gu = gguf_row_bytes(gu_fmt, dim);
+    const size_t rb_g = gguf_row_bytes(gate_fmt, dim);
+    const size_t rb_u = gguf_row_bytes(up_fmt, dim);
     const size_t rb_dn = gguf_row_bytes(dn_fmt, ff);
-    cpu_dot_rows(gu_fmt, gate_w, rb_gu, dim, x_in, act_gu.data(), g.data(), 0, ff);
-    cpu_dot_rows(gu_fmt, up_w, rb_gu, dim, x_in, act_gu.data(), u.data(), 0, ff);
+    cpu_dot_rows(gate_fmt, gate_w, rb_g, dim, x_in, act_g.data(), g.data(), 0, ff);
+    cpu_dot_rows(up_fmt, up_w, rb_u, dim, x_in, act_u_ptr, u.data(), 0, ff);
     for (int i = 0; i < ff; ++i) h[i] = clamped_swiglu_scalar(g[i], u[i], swiglu_clamp);
     cpu_quantize_act(dn_fmt, h.data(), ff, act_dn);
     cpu_dot_rows(dn_fmt, down_w, rb_dn, ff, h.data(), act_dn.data(), y_out, 0, dim);
     return true;
+}
+
+bool gguf_cpu_expert_eval(int gu_fmt, int dn_fmt,
+                          const uint8_t* gate_w, const uint8_t* up_w, const uint8_t* down_w,
+                          const float* x_in, float* y_out,
+                          int dim, int ff, float swiglu_clamp) {
+    return gguf_cpu_expert_eval_mixed(gu_fmt, gu_fmt, dn_fmt, gate_w, up_w, down_w, x_in, y_out, dim, ff, swiglu_clamp);
 }
 
 struct SyGgufExperts::Impl {
@@ -390,8 +440,12 @@ struct SyGgufExperts::Impl {
         gguf_kern::PortableMoePair* h_ppairs = nullptr;
         float* d_z = nullptr;
         uint8_t* d_act_in = nullptr;
+        uint8_t* d_act_in_u = nullptr;
         uint8_t* d_h_act = nullptr;
+        float* d_gmid_f = nullptr;
         float* d_hmid_f = nullptr;
+        float* d_mix_gu = nullptr;
+        size_t mix_cap = 0;
         float* d_zout = nullptr;
         float* h_zout = nullptr;
         float* d_zpeer0 = nullptr;
@@ -404,6 +458,7 @@ struct SyGgufExperts::Impl {
         float* d_pf_zin = nullptr;
         float* d_pf_z = nullptr;
         float* d_pf_h = nullptr;
+        float* d_pf_u = nullptr;
         float* d_pf_y = nullptr;
         float* d_pf_zout = nullptr;
         float* h_pf_zout = nullptr;
@@ -415,17 +470,28 @@ struct SyGgufExperts::Impl {
         bool pf_launched = false;
         bool dec_launched = false;
 
-        void ensure_pf_scratch(int T, int P, int D, int F, int gu_fmt, int dn_fmt) {
+        void ensure_mixed_dec_tmp(size_t need_floats) {
+            if (!q || need_floats <= mix_cap) return;
+            q->wait();
+            if (d_mix_gu) sycl::free(d_mix_gu, *q);
+            mix_cap = std::max(need_floats, static_cast<size_t>(512) * 1536);
+            d_mix_gu = sycl::malloc_device<float>(mix_cap, *q);
+        }
+
+        void ensure_pf_scratch(int T, int P, int D, int F, int gate_fmt, int up_fmt, int dn_fmt) {
             if (!q) return;
-            const size_t need_act = std::max(
-                static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(gu_fmt), D),
-                static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(dn_fmt), F));
+            const size_t need_act = std::max({
+                static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(gate_fmt), D),
+                static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(up_fmt), D),
+                static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(dn_fmt), F)
+            });
             if (P > pf_max_pairs) {
                 q->wait();
                 if (d_pf_items) sycl::free(d_pf_items, *q);
                 if (d_pf_ptok) sycl::free(d_pf_ptok, *q);
                 if (d_pf_z) sycl::free(d_pf_z, *q);
                 if (d_pf_h) sycl::free(d_pf_h, *q);
+                if (d_pf_u) { sycl::free(d_pf_u, *q); d_pf_u = nullptr; }
                 if (d_pf_y) sycl::free(d_pf_y, *q);
                 pf_max_pairs = std::max(P, 2048);
                 d_pf_items = sycl::malloc_device<xe2::GroupedMoeItem>(Impl::NE, *q);
@@ -433,6 +499,9 @@ struct SyGgufExperts::Impl {
                 d_pf_z = sycl::malloc_device<float>(static_cast<size_t>(pf_max_pairs) * D, *q);
                 d_pf_h = sycl::malloc_device<float>(static_cast<size_t>(pf_max_pairs) * F, *q);
                 d_pf_y = sycl::malloc_device<float>(static_cast<size_t>(pf_max_pairs) * D, *q);
+            }
+            if (gate_fmt != up_fmt && !d_pf_u) {
+                d_pf_u = sycl::malloc_device<float>(static_cast<size_t>(pf_max_pairs) * F, *q);
             }
             if (T > pf_max_tok) {
                 q->wait();
@@ -470,8 +539,11 @@ struct SyGgufExperts::Impl {
                 if (h_ppairs) sycl::free(h_ppairs, *q);
                 if (d_z) sycl::free(d_z, *q);
                 if (d_act_in) sycl::free(d_act_in, *q);
+                if (d_act_in_u) sycl::free(d_act_in_u, *q);
                 if (d_h_act) sycl::free(d_h_act, *q);
+                if (d_gmid_f) sycl::free(d_gmid_f, *q);
                 if (d_hmid_f) sycl::free(d_hmid_f, *q);
+                if (d_mix_gu) sycl::free(d_mix_gu, *q);
                 if (d_zout) sycl::free(d_zout, *q);
                 if (h_zout) sycl::free(h_zout, *q);
                 if (d_pf_items) sycl::free(d_pf_items, *q);
@@ -482,6 +554,7 @@ struct SyGgufExperts::Impl {
                 if (d_pf_zin) sycl::free(d_pf_zin, *q);
                 if (d_pf_z) sycl::free(d_pf_z, *q);
                 if (d_pf_h) sycl::free(d_pf_h, *q);
+                if (d_pf_u) sycl::free(d_pf_u, *q);
                 if (d_pf_y) sycl::free(d_pf_y, *q);
                 if (d_pf_zout) sycl::free(d_pf_zout, *q);
                 if (h_pf_zout) sycl::free(h_pf_zout, *q);
@@ -518,8 +591,12 @@ struct SyGgufExperts::Impl {
     gguf_kern::PortableMoePair* d_ppairs = nullptr;
     gguf_kern::PortableMoePair* h_ppairs = nullptr;
     uint8_t* d_act_in = nullptr;
+    uint8_t* d_act_in_u = nullptr;
     uint8_t* d_h_act = nullptr;
+    float* d_gmid_f = nullptr;
     float* d_hmid_f = nullptr;
+    float* d_mix_gu = nullptr;
+    size_t mix_cap = 0;
     float* d_zout_gpu = nullptr;
     // Prefill staging buffers (VRAM grouped MoE prefill + 32-expert GPU-streamed misses via Xe2 ESIMD XMX DPAS)
     uint8_t* d_pf_stage = nullptr;
@@ -532,6 +609,7 @@ struct SyGgufExperts::Impl {
     float* d_pf_tw = nullptr;
     float* d_pf_z = nullptr;
     float* d_pf_h = nullptr;
+    float* d_pf_u = nullptr;
     float* d_pf_y = nullptr;
     uint8_t* d_pf_act = nullptr;
     size_t pf_act_bytes = 0;
@@ -550,8 +628,11 @@ struct SyGgufExperts::Impl {
         if (d_ppairs) dfree(d_ppairs);
         if (h_ppairs) dfree(h_ppairs);
         if (d_act_in) dfree(d_act_in);
+        if (d_act_in_u) dfree(d_act_in_u);
         if (d_h_act) dfree(d_h_act);
+        if (d_gmid_f) dfree(d_gmid_f);
         if (d_hmid_f) dfree(d_hmid_f);
+        if (d_mix_gu) dfree(d_mix_gu);
         if (d_zout_gpu) dfree(d_zout_gpu);
         if (d_pf_stage) dfree(d_pf_stage);
         if (h_pf_stage) dfree(h_pf_stage);
@@ -562,8 +643,17 @@ struct SyGgufExperts::Impl {
         if (d_pf_tw) dfree(d_pf_tw);
         if (d_pf_z) dfree(d_pf_z);
         if (d_pf_h) dfree(d_pf_h);
+        if (d_pf_u) dfree(d_pf_u);
         if (d_pf_y) dfree(d_pf_y);
         if (d_pf_act) dfree(d_pf_act);
+    }
+
+    void ensure_mixed_dec_tmp(size_t need_floats) {
+        if (need_floats <= mix_cap) return;
+        wait();
+        if (d_mix_gu) dfree(d_mix_gu);
+        mix_cap = std::max(need_floats, static_cast<size_t>(512) * 1536);
+        d_mix_gu = dalloc<float>(mix_cap);
     }
 
     void ensure_pf_stage(size_t need_bytes) {
@@ -576,16 +666,19 @@ struct SyGgufExperts::Impl {
         h_pf_stage = halloc<uint8_t>(pf_stage_bytes);
     }
 
-    void ensure_pf_scratch(int T, int P, int D, int F, int gu_fmt, int dn_fmt) {
-        const size_t need_act = std::max(
-            static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(gu_fmt), D),
-            static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(dn_fmt), F));
+    void ensure_pf_scratch(int T, int P, int D, int F, int gate_fmt, int up_fmt, int dn_fmt) {
+        const size_t need_act = std::max({
+            static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(gate_fmt), D),
+            static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(up_fmt), D),
+            static_cast<size_t>(P) * xe2::act_tok_stride(xe2::act_kind_for(dn_fmt), F)
+        });
         if (P > pf_max_pairs) {
             wait();
             if (d_pf_items) dfree(d_pf_items);
             if (d_pf_ptok) dfree(d_pf_ptok);
             if (d_pf_z) dfree(d_pf_z);
             if (d_pf_h) dfree(d_pf_h);
+            if (d_pf_u) { dfree(d_pf_u); d_pf_u = nullptr; }
             if (d_pf_y) dfree(d_pf_y);
             pf_max_pairs = std::max(P, 2048);
             d_pf_items = dalloc<xe2::GroupedMoeItem>(Impl::NE);
@@ -593,6 +686,9 @@ struct SyGgufExperts::Impl {
             d_pf_z = dalloc<float>(static_cast<size_t>(pf_max_pairs) * D);
             d_pf_h = dalloc<float>(static_cast<size_t>(pf_max_pairs) * F);
             d_pf_y = dalloc<float>(static_cast<size_t>(pf_max_pairs) * D);
+        }
+        if (gate_fmt != up_fmt && !d_pf_u) {
+            d_pf_u = dalloc<float>(static_cast<size_t>(pf_max_pairs) * F);
         }
         if (T > pf_max_tok) {
             wait();
@@ -612,10 +708,18 @@ struct SyGgufExperts::Impl {
         }
     }
 
+    static bool layer_xe2_packable(const GgufExpertLayerDesc& d) {
+        return xe2::pack_supported(d.gate_fmt, d.dim) &&
+               xe2::pack_supported(d.up_fmt, d.dim) &&
+               xe2::pack_supported(d.dn_fmt, d.ff);
+    }
+
     size_t vram_slot_bytes(int L) const {
         const auto& d = layers[L];
-        if (use_xe2 && xe2::pack_supported(d.gu_fmt, d.dim) && xe2::pack_supported(d.dn_fmt, d.ff)) {
-            return xe2::packed_bytes(d.gu_fmt, d.ff, d.dim) * 2 + xe2::packed_bytes(d.dn_fmt, d.dim, d.ff);
+        if (use_xe2 && layer_xe2_packable(d)) {
+            return xe2::packed_bytes(d.gate_fmt, d.ff, d.dim) +
+                   xe2::packed_bytes(d.up_fmt, d.ff, d.dim) +
+                   xe2::packed_bytes(d.dn_fmt, d.dim, d.ff);
         }
         return d.gate_exp_bytes + d.up_exp_bytes + d.down_exp_bytes;
     }
@@ -643,14 +747,15 @@ struct SyGgufExperts::Impl {
                         std::vector<uint8_t>& pack_tmp) {
         const auto& d = layers[L];
         auto& sl = slots[si];
-        if (use_xe2 && xe2::pack_supported(d.gu_fmt, d.dim) && xe2::pack_supported(d.dn_fmt, d.ff)) {
-            const size_t pg = xe2::packed_bytes(d.gu_fmt, d.ff, d.dim);
+        if (use_xe2 && layer_xe2_packable(d)) {
+            const size_t pg = xe2::packed_bytes(d.gate_fmt, d.ff, d.dim);
+            const size_t pu = xe2::packed_bytes(d.up_fmt, d.ff, d.dim);
             const size_t pd = xe2::packed_bytes(d.dn_fmt, d.dim, d.ff);
-            pack_tmp.resize(std::max(pg, pd));
-            xe2::pack_weights_host(d.gu_fmt, raw_g, pack_tmp.data(), d.ff, d.dim);
+            pack_tmp.resize(std::max({pg, pu, pd}));
+            xe2::pack_weights_host(d.gate_fmt, raw_g, pack_tmp.data(), d.ff, d.dim);
             Q().memcpy(sl.gate, pack_tmp.data(), pg).wait();
-            xe2::pack_weights_host(d.gu_fmt, raw_u, pack_tmp.data(), d.ff, d.dim);
-            Q().memcpy(sl.up, pack_tmp.data(), pg).wait();
+            xe2::pack_weights_host(d.up_fmt, raw_u, pack_tmp.data(), d.ff, d.dim);
+            Q().memcpy(sl.up, pack_tmp.data(), pu).wait();
             xe2::pack_weights_host(d.dn_fmt, raw_d, pack_tmp.data(), d.dim, d.ff);
             Q().memcpy(sl.down, pack_tmp.data(), pd).wait();
         } else {
@@ -669,22 +774,26 @@ struct SyGgufExperts::Impl {
     }
 
     // Run CPU misses grouped by unique expert_id so each cold SSD/RAM expert is read ONCE per layer!
-    // For T <= 16 (decode/verify), writes into per-pair deterministic buffer and sums in ascending expert_id
-    // order so Plain == DFly2.1 stays 100% bit-exact. For T > 16 (prefill), accumulates with 64-stripe mutexes
-    // for zero extra host memory even at T = 4096.
+    // Supports arbitrary mixed (gate_fmt, up_fmt, dn_fmt) per layer.
     void run_cpu_misses(int L, int T, const float* z_host,
                         const std::vector<std::tuple<int, int, float>>& cpu_jobs,
                         float* zout_cpu) {
         const double t0 = wall_s();
         const auto& d = layers[L];
-        const size_t rb_gu = gguf_row_bytes(d.gu_fmt, d.dim);
+        const size_t rb_g = gguf_row_bytes(d.gate_fmt, d.dim);
+        const size_t rb_u = gguf_row_bytes(d.up_fmt, d.dim);
         const size_t rb_dn = gguf_row_bytes(d.dn_fmt, d.ff);
         std::memset(zout_cpu, 0, static_cast<size_t>(T) * d.dim * sizeof(float));
         if (cpu_jobs.empty()) return;
 
-        // Pre-quantize input activations once per token
-        std::vector<std::vector<uint8_t>> x_act(T);
-        for (int t = 0; t < T; ++t) cpu_quantize_act(d.gu_fmt, z_host + static_cast<size_t>(t) * d.dim, d.dim, x_act[t]);
+        // Pre-quantize input activations once per token (and separately for up_fmt if different)
+        std::vector<std::vector<uint8_t>> x_act_g(T), x_act_u;
+        for (int t = 0; t < T; ++t) cpu_quantize_act(d.gate_fmt, z_host + static_cast<size_t>(t) * d.dim, d.dim, x_act_g[t]);
+        const bool sep_u_act = (d.up_fmt != d.gate_fmt);
+        if (sep_u_act) {
+            x_act_u.resize(T);
+            for (int t = 0; t < T; ++t) cpu_quantize_act(d.up_fmt, z_host + static_cast<size_t>(t) * d.dim, d.dim, x_act_u[t]);
+        }
 
         // Group jobs by unique expert_id (ascending order)
         struct ExpGrp {
@@ -739,8 +848,8 @@ struct SyGgufExperts::Impl {
                 }
                 for (const auto& [tok, w, orig_ji] : grp.items) {
                     const float* xt = z_host + static_cast<size_t>(tok) * d.dim;
-                    cpu_dot_rows(d.gu_fmt, gw, rb_gu, d.dim, xt, x_act[tok].data(), g.data(), 0, d.ff);
-                    cpu_dot_rows(d.gu_fmt, uw, rb_gu, d.dim, xt, x_act[tok].data(), u.data(), 0, d.ff);
+                    cpu_dot_rows(d.gate_fmt, gw, rb_g, d.dim, xt, x_act_g[tok].data(), g.data(), 0, d.ff);
+                    cpu_dot_rows(d.up_fmt, uw, rb_u, d.dim, xt, (sep_u_act ? x_act_u[tok].data() : x_act_g[tok].data()), u.data(), 0, d.ff);
                     for (int i = 0; i < d.ff; ++i) h[i] = clamped_swiglu_scalar(g[i], u[i], swiglu_clamp);
                     cpu_quantize_act(d.dn_fmt, h.data(), d.ff, h_act);
                     float* dst_y = det_small ? (partial.data() + static_cast<size_t>(orig_ji) * d.dim) : y.data();
@@ -830,20 +939,23 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
     }
 
     // Uniform max slot size across layers so dynamic promotion can swap any layer's expert into any slot safely!
-    size_t max_gu_bytes = 0, max_dn_bytes = 0;
+    size_t max_gate_bytes = 0, max_up_bytes = 0, max_dn_bytes = 0;
     for (int L = 0; L < NL; ++L) {
         const auto& d = im_->layers[L];
-        if (im_->use_xe2 && xe2::pack_supported(d.gu_fmt, d.dim) && xe2::pack_supported(d.dn_fmt, d.ff)) {
-            max_gu_bytes = std::max(max_gu_bytes, xe2::packed_bytes(d.gu_fmt, d.ff, d.dim));
+        if (im_->use_xe2 && Impl::layer_xe2_packable(d)) {
+            max_gate_bytes = std::max(max_gate_bytes, xe2::packed_bytes(d.gate_fmt, d.ff, d.dim));
+            max_up_bytes = std::max(max_up_bytes, xe2::packed_bytes(d.up_fmt, d.ff, d.dim));
             max_dn_bytes = std::max(max_dn_bytes, xe2::packed_bytes(d.dn_fmt, d.dim, d.ff));
         } else {
-            max_gu_bytes = std::max(max_gu_bytes, std::max(d.gate_exp_bytes, d.up_exp_bytes));
+            max_gate_bytes = std::max(max_gate_bytes, d.gate_exp_bytes);
+            max_up_bytes = std::max(max_up_bytes, d.up_exp_bytes);
             max_dn_bytes = std::max(max_dn_bytes, d.down_exp_bytes);
         }
     }
-    const size_t gu_aligned = (max_gu_bytes + 63) & ~size_t(63);
+    const size_t gate_aligned = (max_gate_bytes + 63) & ~size_t(63);
+    const size_t up_aligned = (max_up_bytes + 63) & ~size_t(63);
     const size_t dn_aligned = (max_dn_bytes + 63) & ~size_t(63);
-    const size_t slot_stride = gu_aligned * 2 + dn_aligned;
+    const size_t slot_stride = gate_aligned + up_aligned + dn_aligned;
 
     const size_t max_slots = std::min<size_t>(static_cast<size_t>(NL) * Impl::NE, slot_stride ? (vram_budget / slot_stride) : 0);
     const size_t slab_cap = std::max<size_t>(slot_stride, slab_mb << 20);
@@ -859,7 +971,7 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
         im_->vram_bytes_total += bytes;
         for (size_t i = 0; i < take; ++i) {
             uint8_t* base = mem + i * slot_stride;
-            im_->slots.push_back({base, base + gu_aligned, base + 2 * gu_aligned, -1, -1, 0});
+            im_->slots.push_back({base, base + gate_aligned, base + gate_aligned + up_aligned, -1, -1, 0});
         }
         rem_slots -= take;
     }
@@ -891,12 +1003,13 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                     init_ok.store(false, std::memory_order_relaxed);
                     return;
                 }
-                if (im_->use_xe2 && xe2::pack_supported(d.gu_fmt, d.dim) && xe2::pack_supported(d.dn_fmt, d.ff)) {
-                    const size_t pg = xe2::packed_bytes(d.gu_fmt, d.ff, d.dim);
+                if (im_->use_xe2 && Impl::layer_xe2_packable(d)) {
+                    const size_t pg = xe2::packed_bytes(d.gate_fmt, d.ff, d.dim);
+                    const size_t pu = xe2::packed_bytes(d.up_fmt, d.ff, d.dim);
                     const size_t pd = xe2::packed_bytes(d.dn_fmt, d.dim, d.ff);
-                    b_pg[bi].resize(pg); b_pu[bi].resize(pg); b_pd[bi].resize(pd);
-                    xe2::pack_weights_host(d.gu_fmt, gbuf.data(), b_pg[bi].data(), d.ff, d.dim);
-                    xe2::pack_weights_host(d.gu_fmt, ubuf.data(), b_pu[bi].data(), d.ff, d.dim);
+                    b_pg[bi].resize(pg); b_pu[bi].resize(pu); b_pd[bi].resize(pd);
+                    xe2::pack_weights_host(d.gate_fmt, gbuf.data(), b_pg[bi].data(), d.ff, d.dim);
+                    xe2::pack_weights_host(d.up_fmt, ubuf.data(), b_pu[bi].data(), d.ff, d.dim);
                     xe2::pack_weights_host(d.dn_fmt, dbuf.data(), b_pd[bi].data(), d.dim, d.ff);
                 } else {
                     b_pg[bi] = std::move(gbuf);
@@ -929,14 +1042,16 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
         if (all_devs.size() >= 2) {
             const size_t max_act_str_p = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, 1536),
                                                   xe2::act_tok_stride(xe2::ActKind::Q8_K, 1536));
-            size_t raw_gu_max = 0, raw_dn_max = 0;
-            size_t xe2_gu_max = 0, xe2_dn_max = 0;
+            size_t raw_g_max = 0, raw_u_max = 0, raw_dn_max = 0;
+            size_t xe2_g_max = 0, xe2_u_max = 0, xe2_dn_max = 0;
             for (int L = 0; L < NL; ++L) {
                 const auto& d = im_->layers[L];
-                raw_gu_max = std::max(raw_gu_max, std::max(d.gate_exp_bytes, d.up_exp_bytes));
+                raw_g_max = std::max(raw_g_max, d.gate_exp_bytes);
+                raw_u_max = std::max(raw_u_max, d.up_exp_bytes);
                 raw_dn_max = std::max(raw_dn_max, d.down_exp_bytes);
-                if (xe2::pack_supported(d.gu_fmt, d.dim) && xe2::pack_supported(d.dn_fmt, d.ff)) {
-                    xe2_gu_max = std::max(xe2_gu_max, xe2::packed_bytes(d.gu_fmt, d.ff, d.dim));
+                if (Impl::layer_xe2_packable(d)) {
+                    xe2_g_max = std::max(xe2_g_max, xe2::packed_bytes(d.gate_fmt, d.ff, d.dim));
+                    xe2_u_max = std::max(xe2_u_max, xe2::packed_bytes(d.up_fmt, d.ff, d.dim));
                     xe2_dn_max = std::max(xe2_dn_max, xe2::packed_bytes(d.dn_fmt, d.dim, d.ff));
                 }
             }
@@ -960,9 +1075,10 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                     continue;
                 }
                 pp.p2p_ok = probe_peer_p2p(Q(), *pp.q);
-                const size_t p_gu = ((pp.use_xe2 && xe2_gu_max > 0 ? xe2_gu_max : raw_gu_max) + 63) & ~size_t(63);
+                const size_t p_g = ((pp.use_xe2 && xe2_g_max > 0 ? xe2_g_max : raw_g_max) + 63) & ~size_t(63);
+                const size_t p_u = ((pp.use_xe2 && xe2_u_max > 0 ? xe2_u_max : raw_u_max) + 63) & ~size_t(63);
                 const size_t p_dn = ((pp.use_xe2 && xe2_dn_max > 0 ? xe2_dn_max : raw_dn_max) + 63) & ~size_t(63);
-                const size_t p_stride = p_gu * 2 + p_dn;
+                const size_t p_stride = p_g + p_u + p_dn;
                 const size_t p_safe = static_cast<size_t>(static_cast<double>(pp.global_mem) * 0.88);
                 const size_t p_ws_res = 512ull << 20;
                 size_t p_budget = (p_safe > p_ws_res) ? (p_safe - p_ws_res) : 0;
@@ -989,7 +1105,7 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                     pp.vram_bytes += bytes;
                     for (size_t i = 0; i < take; ++i) {
                         uint8_t* base = mem + i * p_stride;
-                        pp.slots.push_back({base, base + p_gu, base + 2 * p_gu, -1, -1, 0});
+                        pp.slots.push_back({base, base + p_g, base + p_g + p_u, -1, -1, 0});
                     }
                     p_rem -= take;
                 }
@@ -1005,7 +1121,9 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                 pp.h_ppairs = sycl::malloc_host<gguf_kern::PortableMoePair>(16 * 16, *pp.q);
                 pp.d_z = sycl::malloc_device<float>(16 * 1536, *pp.q);
                 pp.d_act_in = sycl::malloc_device<uint8_t>(16 * max_act_str_p, *pp.q);
+                pp.d_act_in_u = sycl::malloc_device<uint8_t>(16 * max_act_str_p, *pp.q);
                 pp.d_h_act = sycl::malloc_device<uint8_t>(16 * 16 * 4 * max_act_str_p, *pp.q);
+                pp.d_gmid_f = sycl::malloc_device<float>(16 * 16 * 1536, *pp.q);
                 pp.d_hmid_f = sycl::malloc_device<float>(16 * 16 * 1536, *pp.q);
                 pp.d_zout = sycl::malloc_device<float>(16 * 1536, *pp.q);
                 pp.h_zout = sycl::malloc_host<float>(16 * 1536, *pp.q);
@@ -1038,12 +1156,13 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                                 init_ok.store(false, std::memory_order_relaxed);
                                 return;
                             }
-                            if (pp.use_xe2 && xe2::pack_supported(d.gu_fmt, d.dim) && xe2::pack_supported(d.dn_fmt, d.ff)) {
-                                const size_t pg = xe2::packed_bytes(d.gu_fmt, d.ff, d.dim);
+                            if (pp.use_xe2 && Impl::layer_xe2_packable(d)) {
+                                const size_t pg = xe2::packed_bytes(d.gate_fmt, d.ff, d.dim);
+                                const size_t pu = xe2::packed_bytes(d.up_fmt, d.ff, d.dim);
                                 const size_t pd = xe2::packed_bytes(d.dn_fmt, d.dim, d.ff);
-                                b_pg[bi].resize(pg); b_pu[bi].resize(pg); b_pd[bi].resize(pd);
-                                xe2::pack_weights_host(d.gu_fmt, gbuf.data(), b_pg[bi].data(), d.ff, d.dim);
-                                xe2::pack_weights_host(d.gu_fmt, ubuf.data(), b_pu[bi].data(), d.ff, d.dim);
+                                b_pg[bi].resize(pg); b_pu[bi].resize(pu); b_pd[bi].resize(pd);
+                                xe2::pack_weights_host(d.gate_fmt, gbuf.data(), b_pg[bi].data(), d.ff, d.dim);
+                                xe2::pack_weights_host(d.up_fmt, ubuf.data(), b_pu[bi].data(), d.ff, d.dim);
                                 xe2::pack_weights_host(d.dn_fmt, dbuf.data(), b_pd[bi].data(), d.dim, d.ff);
                             } else {
                                 b_pg[bi] = std::move(gbuf);
@@ -1130,7 +1249,7 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
     if (!cur_chunk.empty()) im_->ram_chunks.push_back(std::move(cur_chunk));
     im_->ram_bytes_total = static_cast<size_t>(ram_used);
 
-    // 4. Allocate decode/verify device scratch (tiny: ~4 MB total)
+    // 4. Allocate decode/verify device scratch (tiny: ~5.5 MB total)
     im_->d_jobs = dalloc<xe2::MoeJob>(16 * 16);
     im_->h_jobs = halloc<xe2::MoeJob>(16 * 16);
     im_->d_ppairs = dalloc<gguf_kern::PortableMoePair>(16 * 16);
@@ -1138,7 +1257,9 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
     const size_t max_act_str = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, 1536),
                                         xe2::act_tok_stride(xe2::ActKind::Q8_K, 1536));
     im_->d_act_in = dalloc<uint8_t>(16 * max_act_str);
+    im_->d_act_in_u = dalloc<uint8_t>(16 * max_act_str);
     im_->d_h_act = dalloc<uint8_t>(16 * 16 * 4 * max_act_str);
+    im_->d_gmid_f = dalloc<float>(16 * 16 * 1536);
     im_->d_hmid_f = dalloc<float>(16 * 16 * 1536);
     im_->d_zout_gpu = dalloc<float>(16 * 1536);
 
@@ -1192,8 +1313,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
     // Fast Prefill Path (T > 16): run VRAM-resident experts via Xe2 ESIMD Grouped MoE GEMM on GPU,
     // AND for T >= 64 stream non-VRAM RAM/SSD miss experts in 32-expert Xe2-packed DMA waves onto GPU
     // (turning CPU-bound ~53 ppts prefill into GPU XMX DPAS ~200-350+ ppts!).
-    if (T > 16 && im_->use_xe2 &&
-        xe2::pack_supported(d.gu_fmt, D) && xe2::pack_supported(d.dn_fmt, F)) {
+    if (T > 16 && im_->use_xe2 && Impl::layer_xe2_packable(d)) {
         const double tg0 = wall_s();
         std::vector<std::tuple<int, int, float>> cpu_jobs;
         std::vector<std::vector<std::pair<int, float>>> gpu_by_exp(Impl::NE);
@@ -1239,7 +1359,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             auto& pr = im_->peers[pi];
             const int P_p = peer_P[pi];
             if (P_p <= 0 || !pr.use_xe2 || !pr.q) return;
-            pr.ensure_pf_scratch(T, P_p, D, F, d.gu_fmt, d.dn_fmt);
+            pr.ensure_pf_scratch(T, P_p, D, F, d.gate_fmt, d.up_fmt, d.dn_fmt);
             std::vector<xe2::GroupedMoeItem> h_items;
             std::vector<int32_t> h_ptok(P_p);
             std::vector<int32_t> h_tcnt(T, 0);
@@ -1290,9 +1410,9 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                 float* dst = pf_z_d + static_cast<size_t>(p) * D;
                 for (int k = static_cast<int>(it.get_local_id(0)); k < D; k += 256) dst[k] = src[k];
             });
-            const bool ok = xe2::moe_prefill_grouped(pq, d.gu_fmt, d.dn_fmt, pr.d_pf_items, nitems, P_p,
-                                                     pr.d_pf_z, pr.d_pf_h, pr.d_pf_y,
-                                                     pr.d_pf_act, pr.pf_act_bytes, D, F, im_->swiglu_clamp);
+            const bool ok = xe2::moe_prefill_grouped_mixed(pq, d.gate_fmt, d.up_fmt, d.dn_fmt, pr.d_pf_items, nitems, P_p,
+                                                           pr.d_pf_z, pr.d_pf_h, pr.d_pf_u, pr.d_pf_y,
+                                                           pr.d_pf_act, pr.pf_act_bytes, D, F, im_->swiglu_clamp);
             if (!ok) return;
             const int32_t* tcnt_d = pr.d_pf_tcnt;
             const int32_t* tidx_d = pr.d_pf_tidx;
@@ -1329,7 +1449,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                                 const std::vector<float>& h_tw,
                                 int P_wave, bool accumulate) -> bool {
             if (P_wave <= 0 || h_items.empty()) return false;
-            im_->ensure_pf_scratch(T, P_wave, D, F, d.gu_fmt, d.dn_fmt);
+            im_->ensure_pf_scratch(T, P_wave, D, F, d.gate_fmt, d.up_fmt, d.dn_fmt);
             const int nitems = static_cast<int>(h_items.size());
             h2d(im_->d_pf_items, h_items.data(), static_cast<size_t>(nitems) * sizeof(xe2::GroupedMoeItem));
             h2d(im_->d_pf_ptok, h_ptok.data(), static_cast<size_t>(P_wave) * sizeof(int32_t));
@@ -1346,9 +1466,9 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                 float* dst = pf_z_d + static_cast<size_t>(p) * D;
                 for (int k = static_cast<int>(it.get_local_id(0)); k < D; k += 256) dst[k] = src[k];
             });
-            const bool ok = xe2::moe_prefill_grouped(Q(), d.gu_fmt, d.dn_fmt, im_->d_pf_items, nitems, P_wave,
-                                                     im_->d_pf_z, im_->d_pf_h, im_->d_pf_y,
-                                                     im_->d_pf_act, im_->pf_act_bytes, D, F, im_->swiglu_clamp);
+            const bool ok = xe2::moe_prefill_grouped_mixed(Q(), d.gate_fmt, d.up_fmt, d.dn_fmt, im_->d_pf_items, nitems, P_wave,
+                                                           im_->d_pf_z, im_->d_pf_h, im_->d_pf_u, im_->d_pf_y,
+                                                           im_->d_pf_act, im_->pf_act_bytes, D, F, im_->swiglu_clamp);
             if (!ok) return false;
             const int32_t* tcnt_d = im_->d_pf_tcnt;
             const int32_t* tidx_d = im_->d_pf_tidx;
@@ -1410,9 +1530,10 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             }
             if (!miss_exps.empty()) {
                 constexpr int kWave = 32;
-                const size_t pg = (xe2::packed_bytes(d.gu_fmt, F, D) + 63) & ~size_t(63);
+                const size_t pg = (xe2::packed_bytes(d.gate_fmt, F, D) + 63) & ~size_t(63);
+                const size_t pu = (xe2::packed_bytes(d.up_fmt, F, D) + 63) & ~size_t(63);
                 const size_t pd = (xe2::packed_bytes(d.dn_fmt, D, F) + 63) & ~size_t(63);
-                const size_t estride = pg * 2 + pd;
+                const size_t estride = pg + pu + pd;
                 im_->ensure_pf_stage(static_cast<size_t>(kWave) * estride);
                 std::atomic<uint64_t> ram_h{0}, ssd_h{0}, ssd_b{0};
 
@@ -1440,9 +1561,9 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                                 ssd_b.fetch_add(d.gate_exp_bytes + d.up_exp_bytes + d.down_exp_bytes, std::memory_order_relaxed);
                             }
                             uint8_t* dst = im_->h_pf_stage + static_cast<size_t>(bi) * estride;
-                            xe2::pack_weights_host(d.gu_fmt, gw, dst, F, D);
-                            xe2::pack_weights_host(d.gu_fmt, uw, dst + pg, F, D);
-                            xe2::pack_weights_host(d.dn_fmt, dw, dst + 2 * pg, D, F);
+                            xe2::pack_weights_host(d.gate_fmt, gw, dst, F, D);
+                            xe2::pack_weights_host(d.up_fmt, uw, dst + pg, F, D);
+                            xe2::pack_weights_host(d.dn_fmt, dw, dst + pg + pu, D, F);
                         }
                     });
                     // Wait for prior GPU wave before overwriting d_pf_stage, then single coalesced pinned DMA -> GPU!
@@ -1464,7 +1585,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                         xe2::GroupedMoeItem it{};
                         it.gate = base;
                         it.up = base + pg;
-                        it.down = base + 2 * pg;
+                        it.down = base + pg + pu;
                         it.pbase = pcur;
                         it.ntok = static_cast<int>(miss_by_exp[e].size());
                         w_items.push_back(it);
@@ -1543,16 +1664,22 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         return;
     }
 
-    // Decode / Verify Path (T <= 16): split routed (token, expert) pairs into GPU 0 VRAM hits, Peer GPU hits, and CPU misses (deterministic ascending expert_id)
+    // Decode / Verify / Short-Prompt Path (T <= 16): split routed (token, expert) pairs into GPU 0 VRAM hits,
+    // Peer GPU hits, and CPU misses (deterministic ascending expert_id).
+    // CRITICAL: When VRAM slots hold Xe2-packed tiles (use_xe2 && layer_xe2_packable), chunk ANY 1 <= T <= 16
+    // into <= 4-token Xe2 decode waves so moe_gguf_portable_mixed NEVER reads Xe2-packed tiles as raw GGUF!
+    struct HitRec {
+        int tok = 0;
+        int exp = 0;
+        int slot = 0;
+        float weight = 0.0f;
+    };
     std::vector<std::tuple<int, int, float>> cpu_jobs;
-    std::unordered_map<int, int> exp_to_job;
-    int job_exp[256];
-    int njobs = 0, npairs_gpu = 0;
+    std::vector<HitRec> gpu_hits;
+    gpu_hits.reserve(static_cast<size_t>(std::min(T, 16)) * 16);
 
     const size_t npeers = im_->peers.size();
-    std::vector<std::unordered_map<int, int>> peer_exp_to_job(npeers);
-    std::vector<std::array<int, 256>> peer_job_exp(npeers);
-    std::vector<int> peer_njobs(npeers, 0), peer_npairs(npeers, 0);
+    std::vector<std::vector<HitRec>> peer_hits(npeers);
     for (size_t pi = 0; pi < npeers; ++pi) im_->peers[pi].dec_launched = false;
 
     for (int t = 0; t < T; ++t) {
@@ -1574,110 +1701,148 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             const int po = im_->peer_owner[key];
             if (si >= 0 && T <= 16) {
                 im_->slots[si].last_use = im_->step_clock;
-                im_->h_ppairs[npairs_gpu++] = {im_->slots[si].gate, im_->slots[si].up, im_->slots[si].down, t, w};
-                if (T <= xe2::kMaxTok) {
-                    auto it = exp_to_job.find(e);
-                    if (it == exp_to_job.end()) {
-                        const int ji = njobs++;
-                        exp_to_job[e] = ji;
-                        job_exp[ji] = e;
-                        xe2::MoeJob& jb = im_->h_jobs[ji];
-                        jb = xe2::MoeJob{};
-                        jb.gate = im_->slots[si].gate;
-                        jb.up = im_->slots[si].up;
-                        jb.down = im_->slots[si].down;
-                        jb.ntok = 1;
-                        jb.tok[0] = t;
-                        jb.p[0] = w;
-                    } else {
-                        xe2::MoeJob& jb = im_->h_jobs[it->second];
-                        const int pos = jb.ntok++;
-                        jb.tok[pos] = t;
-                        jb.p[pos] = w;
-                    }
-                }
+                gpu_hits.push_back({t, e, si, w});
                 ++im_->st.vram_hits;
             } else if (po >= 0 && T <= 16) {
-                auto& pr = im_->peers[po];
                 const int psi = im_->peer_slot[key];
-                pr.h_ppairs[peer_npairs[po]++] = {pr.slots[psi].gate, pr.slots[psi].up, pr.slots[psi].down, t, w};
-                if (T <= xe2::kMaxTok) {
-                    auto it = peer_exp_to_job[po].find(e);
-                    if (it == peer_exp_to_job[po].end()) {
-                        const int ji = peer_njobs[po]++;
-                        peer_exp_to_job[po][e] = ji;
-                        peer_job_exp[po][ji] = e;
-                        xe2::MoeJob& jb = pr.h_jobs[ji];
-                        jb = xe2::MoeJob{};
-                        jb.gate = pr.slots[psi].gate;
-                        jb.up = pr.slots[psi].up;
-                        jb.down = pr.slots[psi].down;
-                        jb.ntok = 1;
-                        jb.tok[0] = t;
-                        jb.p[0] = w;
-                    } else {
-                        xe2::MoeJob& jb = pr.h_jobs[it->second];
-                        const int pos = jb.ntok++;
-                        jb.tok[pos] = t;
-                        jb.p[pos] = w;
-                    }
-                }
+                peer_hits[po].push_back({t, e, psi, w});
                 ++im_->st.peer_vram_hits;
             } else {
                 cpu_jobs.emplace_back(t, e, w);
             }
         }
     }
-    // Sort GPU 0 & Peer jobs by ascending expert_id so multi-token verify (T=2..8) sums experts in the EXACT
-    // same floating-point order as single-token decode (T=1) -> 100% bit-exact Plain == DFly2.1 parity!
-    if (njobs > 1) {
-        int jord[256];
-        std::iota(jord, jord + njobs, 0);
-        std::sort(jord, jord + njobs, [&](int a, int b) { return job_exp[a] < job_exp[b]; });
-        xe2::MoeJob sorted_jobs[256];
-        for (int i = 0; i < njobs; ++i) sorted_jobs[i] = im_->h_jobs[jord[i]];
-        std::memcpy(im_->h_jobs, sorted_jobs, static_cast<size_t>(njobs) * sizeof(xe2::MoeJob));
-    }
-    for (size_t pi = 0; pi < npeers; ++pi) {
-        const int pnj = peer_njobs[pi];
-        if (pnj > 1) {
-            int jord[256];
-            std::iota(jord, jord + pnj, 0);
-            std::sort(jord, jord + pnj, [&](int a, int b) { return peer_job_exp[pi][a] < peer_job_exp[pi][b]; });
-            xe2::MoeJob sorted_jobs[256];
-            for (int i = 0; i < pnj; ++i) sorted_jobs[i] = im_->peers[pi].h_jobs[jord[i]];
-            std::memcpy(im_->peers[pi].h_jobs, sorted_jobs, static_cast<size_t>(pnj) * sizeof(xe2::MoeJob));
+
+    const bool layer_packable = Impl::layer_xe2_packable(d);
+    const xe2::ActKind g_ak = xe2::act_kind_for(d.gate_fmt);
+    const xe2::ActKind u_ak = xe2::act_kind_for(d.up_fmt);
+    const size_t g_astr = xe2::act_tok_stride(g_ak, D);
+    const size_t u_astr = xe2::act_tok_stride(u_ak, D);
+
+    // Helper: run 1 <= T <= 16 VRAM hits on Xe2-packed slots in <= 4-token waves (0-ULP invariant across T=1..16!)
+    auto run_xe2_waves = [&](sycl::queue& q, const std::vector<HitRec>& hits,
+                             const std::vector<Impl::VramSlot>& vslots,
+                             xe2::MoeJob* h_jobs_buf, xe2::MoeJob* d_jobs_buf,
+                             const float* z_in, uint8_t* d_act_g, uint8_t* d_act_u,
+                             auto&& ensure_mix_fn, float*& d_mix_gu_ref,
+                             uint8_t* d_h_act_buf, float* d_zout_buf) {
+        struct WaveDesc { int off; int nj; int max_ntok; int t0; int tw; };
+        WaveDesc waves[4];
+        int nwaves = 0, total_jobs = 0;
+        size_t max_mix_need = 0;
+
+        for (int t0 = 0; t0 < T; t0 += xe2::kMaxTok) {
+            const int tw = std::min(xe2::kMaxTok, T - t0);
+            const int w_off = total_jobs;
+            std::unordered_map<int, int> exp_to_j;
+            int w_exp[64];
+            int w_nj = 0;
+            for (const auto& hr : hits) {
+                if (hr.tok < t0 || hr.tok >= t0 + tw) continue;
+                const int lt = hr.tok - t0;
+                auto it = exp_to_j.find(hr.exp);
+                if (it == exp_to_j.end()) {
+                    const int ji = w_nj++;
+                    exp_to_j[hr.exp] = ji;
+                    w_exp[ji] = hr.exp;
+                    xe2::MoeJob& jb = h_jobs_buf[w_off + ji];
+                    jb = xe2::MoeJob{};
+                    jb.gate = vslots[hr.slot].gate;
+                    jb.up = vslots[hr.slot].up;
+                    jb.down = vslots[hr.slot].down;
+                    jb.ntok = 1;
+                    jb.tok[0] = lt;
+                    jb.p[0] = hr.weight;
+                } else {
+                    xe2::MoeJob& jb = h_jobs_buf[w_off + it->second];
+                    const int pos = jb.ntok++;
+                    jb.tok[pos] = lt;
+                    jb.p[pos] = hr.weight;
+                }
+            }
+            // Sort wave jobs by ascending expert_id for 0-ULP bit-exact Plain == DFly2.1 summation order!
+            if (w_nj > 1) {
+                int jord[64];
+                std::iota(jord, jord + w_nj, 0);
+                std::sort(jord, jord + w_nj, [&](int a, int b) { return w_exp[a] < w_exp[b]; });
+                xe2::MoeJob sorted_w[64];
+                for (int i = 0; i < w_nj; ++i) sorted_w[i] = h_jobs_buf[w_off + jord[i]];
+                std::memcpy(h_jobs_buf + w_off, sorted_w, static_cast<size_t>(w_nj) * sizeof(xe2::MoeJob));
+            }
+            int w_max_ntok = 1;
+            for (int i = 0; i < w_nj; ++i) w_max_ntok = std::max(w_max_ntok, h_jobs_buf[w_off + i].ntok);
+            if (d.gate_fmt != d.up_fmt && w_nj > 0) {
+                const int R_eff = std::max(w_max_ntok, tw);
+                const int R = (R_eff <= 1) ? 1 : (R_eff <= 2) ? 2 : 4;
+                max_mix_need = std::max(max_mix_need, static_cast<size_t>(2) * w_nj * R * F);
+            }
+            waves[nwaves++] = {w_off, w_nj, w_max_ntok, t0, tw};
+            total_jobs += w_nj;
         }
-    }
+
+        if (total_jobs > 0) {
+            q.memcpy(d_jobs_buf, h_jobs_buf, static_cast<size_t>(total_jobs) * sizeof(xe2::MoeJob));
+            xe2::quantize_act_tokens(q, g_ak, z_in, d_act_g, T, D);
+            const uint8_t* act_u_ptr = d_act_g;
+            if (u_ak != g_ak) {
+                xe2::quantize_act_tokens(q, u_ak, z_in, d_act_u, T, D);
+                act_u_ptr = d_act_u;
+            }
+            if (max_mix_need > 0) ensure_mix_fn(max_mix_need);
+            for (int wi = 0; wi < nwaves; ++wi) {
+                const auto& wv = waves[wi];
+                float* z_dst = d_zout_buf + static_cast<size_t>(wv.t0) * D;
+                if (wv.nj <= 0) {
+                    q.memset(z_dst, 0, static_cast<size_t>(wv.tw) * D * sizeof(float));
+                    continue;
+                }
+                const bool ok = xe2::moe_decode_fused_mixed(
+                    q, d.gate_fmt, d.up_fmt, d.dn_fmt,
+                    d_jobs_buf + wv.off, wv.nj, wv.max_ntok,
+                    d_act_g + static_cast<size_t>(wv.t0) * g_astr,
+                    act_u_ptr + static_cast<size_t>(wv.t0) * u_astr,
+                    d_mix_gu_ref, d_h_act_buf, z_dst, wv.tw, D, F, im_->swiglu_clamp);
+                if (!ok) {
+                    std::fprintf(stderr, "[hy4-sycl] FATAL: xe2::moe_decode_fused_mixed failed on Xe2-packed VRAM slots (T=%d, wv.tw=%d, wv.nj=%d)\n",
+                                 T, wv.tw, wv.nj);
+                    std::abort();
+                }
+            }
+        } else {
+            q.memset(d_zout_buf, 0, static_cast<size_t>(T) * D * sizeof(float));
+        }
+    };
 
     // Launch Peer GPUs + GPU 0 VRAM hits asynchronously while CPU computes misses concurrently!
     const double tg0 = wall_s();
     bool any_peer_p2p = false;
     for (size_t pi = 0; pi < npeers; ++pi) {
-        if (peer_npairs[pi] > 0 && im_->peers[pi].p2p_ok) { any_peer_p2p = true; break; }
+        if (!peer_hits[pi].empty() && im_->peers[pi].p2p_ok) { any_peer_p2p = true; break; }
     }
     if (any_peer_p2p) wait();
     for (size_t pi = 0; pi < npeers; ++pi) {
-        if (peer_npairs[pi] <= 0) continue;
+        if (peer_hits[pi].empty()) continue;
         auto& pr = im_->peers[pi];
         sycl::queue& pq = *pr.q;
         if (pr.p2p_ok) pq.memcpy(pr.d_z, z_dev, nz * sizeof(float));
         else pq.memcpy(pr.d_z, z_host, nz * sizeof(float));
         bool p_ran = false;
-        const int pnj = peer_njobs[pi];
-        if (pr.use_xe2 && T <= xe2::kMaxTok && pnj > 0 &&
-            xe2::pack_supported(d.gu_fmt, D) && xe2::pack_supported(d.dn_fmt, F)) {
-            int max_ntok = 1;
-            for (int j = 0; j < pnj; ++j) max_ntok = std::max(max_ntok, pr.h_jobs[j].ntok);
-            pq.memcpy(pr.d_jobs, pr.h_jobs, static_cast<size_t>(pnj) * sizeof(xe2::MoeJob));
-            xe2::quantize_act_tokens(pq, xe2::act_kind_for(d.gu_fmt), pr.d_z, pr.d_act_in, T, D);
-            p_ran = xe2::moe_decode_fused(pq, d.gu_fmt, d.dn_fmt, pr.d_jobs, pnj, max_ntok,
-                                          pr.d_act_in, pr.d_h_act, pr.d_zout, T, D, F, im_->swiglu_clamp);
-        }
-        if (!p_ran) {
-            pq.memcpy(pr.d_ppairs, pr.h_ppairs, static_cast<size_t>(peer_npairs[pi]) * sizeof(gguf_kern::PortableMoePair));
-            p_ran = gguf_kern::moe_gguf_portable(d.gu_fmt, d.dn_fmt, pr.d_ppairs, peer_npairs[pi],
-                                                 pr.d_z, pr.d_hmid_f, pr.d_zout, T, D, F, im_->swiglu_clamp, pq);
+        if (pr.use_xe2 && layer_packable) {
+            // Peer slots hold Xe2-packed tiles: NEVER fall through to raw portable kernel!
+            run_xe2_waves(pq, peer_hits[pi], pr.slots, pr.h_jobs, pr.d_jobs,
+                          pr.d_z, pr.d_act_in, pr.d_act_in_u,
+                          [&](size_t need) { pr.ensure_mixed_dec_tmp(need); }, pr.d_mix_gu,
+                          pr.d_h_act, pr.d_zout);
+            p_ran = true;
+        } else {
+            const int np = static_cast<int>(peer_hits[pi].size());
+            for (int i = 0; i < np; ++i) {
+                const auto& hr = peer_hits[pi][i];
+                pr.h_ppairs[i] = {pr.slots[hr.slot].gate, pr.slots[hr.slot].up, pr.slots[hr.slot].down, hr.tok, hr.weight};
+            }
+            pq.memcpy(pr.d_ppairs, pr.h_ppairs, static_cast<size_t>(np) * sizeof(gguf_kern::PortableMoePair));
+            p_ran = gguf_kern::moe_gguf_portable_mixed(d.gate_fmt, d.up_fmt, d.dn_fmt, pr.d_ppairs, np,
+                                                       pr.d_z, pr.d_gmid_f, pr.d_hmid_f, pr.d_zout, T, D, F, im_->swiglu_clamp, pq);
         }
         if (p_ran) {
             if (pr.p2p_ok) pq.memcpy(pr.d_zpeer0, pr.d_zout, nz * sizeof(float));
@@ -1687,20 +1852,23 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
     }
 
     bool gpu_ran = false;
-    if (npairs_gpu > 0) {
-        if (im_->use_xe2 && T <= xe2::kMaxTok && njobs > 0 &&
-            xe2::pack_supported(d.gu_fmt, D) && xe2::pack_supported(d.dn_fmt, F)) {
-            int max_ntok = 1;
-            for (int j = 0; j < njobs; ++j) max_ntok = std::max(max_ntok, im_->h_jobs[j].ntok);
-            h2d(im_->d_jobs, im_->h_jobs, static_cast<size_t>(njobs) * sizeof(xe2::MoeJob));
-            xe2::quantize_act_tokens(Q(), xe2::act_kind_for(d.gu_fmt), z_dev, im_->d_act_in, T, D);
-            gpu_ran = xe2::moe_decode_fused(Q(), d.gu_fmt, d.dn_fmt, im_->d_jobs, njobs, max_ntok,
-                                            im_->d_act_in, im_->d_h_act, im_->d_zout_gpu, T, D, F, im_->swiglu_clamp);
-        }
-        if (!gpu_ran) {
-            h2d(im_->d_ppairs, im_->h_ppairs, static_cast<size_t>(npairs_gpu) * sizeof(gguf_kern::PortableMoePair));
-            gpu_ran = gguf_kern::moe_gguf_portable(d.gu_fmt, d.dn_fmt, im_->d_ppairs, npairs_gpu,
-                                                   z_dev, im_->d_hmid_f, im_->d_zout_gpu, T, D, F, im_->swiglu_clamp);
+    if (!gpu_hits.empty()) {
+        if (im_->use_xe2 && layer_packable) {
+            // GPU 0 slots hold Xe2-packed tiles: NEVER fall through to raw portable kernel!
+            run_xe2_waves(Q(), gpu_hits, im_->slots, im_->h_jobs, im_->d_jobs,
+                          z_dev, im_->d_act_in, im_->d_act_in_u,
+                          [&](size_t need) { im_->ensure_mixed_dec_tmp(need); }, im_->d_mix_gu,
+                          im_->d_h_act, im_->d_zout_gpu);
+            gpu_ran = true;
+        } else {
+            const int np = static_cast<int>(gpu_hits.size());
+            for (int i = 0; i < np; ++i) {
+                const auto& hr = gpu_hits[i];
+                im_->h_ppairs[i] = {im_->slots[hr.slot].gate, im_->slots[hr.slot].up, im_->slots[hr.slot].down, hr.tok, hr.weight};
+            }
+            h2d(im_->d_ppairs, im_->h_ppairs, static_cast<size_t>(np) * sizeof(gguf_kern::PortableMoePair));
+            gpu_ran = gguf_kern::moe_gguf_portable_mixed(d.gate_fmt, d.up_fmt, d.dn_fmt, im_->d_ppairs, np,
+                                                         z_dev, im_->d_gmid_f, im_->d_hmid_f, im_->d_zout_gpu, T, D, F, im_->swiglu_clamp);
         }
     }
 

@@ -11,8 +11,17 @@
 
 using namespace hy4s;
 
+#ifndef STRATA_VERSION_STR
+#ifdef STRATA_VERSION
+#define STRATA_VERSION_STR STRATA_VERSION
+#elif defined(HY4_VERSION)
+#define STRATA_VERSION_STR HY4_VERSION
+#else
+#define STRATA_VERSION_STR "0.1.96"
+#endif
+#endif
 #ifndef HY4_VERSION
-#define HY4_VERSION "0.1.83"
+#define HY4_VERSION STRATA_VERSION_STR
 #endif
 
 // `strata-hy4 --export-tokenizer FILE.{strata,gguf} DIR`: export tokenizer_json and chat_template
@@ -53,7 +62,7 @@ static int export_tokenizer(const std::string& file, const std::string& dir) {
 // `strata-hy4 --info [FILE.{strata,gguf}]`: one line of key=value facts, no GPU needed.
 static int print_info(const std::string& file) {
     if (file.empty()) {
-        printf("arch=hy4flash engine=hy4-serve-sycl-0 backend=sycl formats=gguf,strata drafter=dfly2.1,dfly2,mtp42 spec_tree=1 spec_prob=1 lcp_resume=1 kv=fp16,q8_0,q4_0 images=1 version=%s\n", HY4_VERSION);
+        printf("arch=hy4flash engine=hy4-serve-sycl-0 backend=sycl formats=gguf,strata drafter=dfly2.1,dfly2,mtp42 spec_tree=1 spec_prob=1 lcp_resume=1 kv=fp16,q8_0,q4_0 images=1 version=%s\n", STRATA_VERSION_STR);
         return 0;
     }
     if (is_gguf_file(file)) {
@@ -159,7 +168,7 @@ int main(int argc, char** argv) {
             return std::string(argv[++i]);
         };
         if (a == "--version") {
-            printf("strata-hy4 %s\n", HY4_VERSION);
+            printf("strata-hy4 %s\n", STRATA_VERSION_STR);
             return 0;
         }
         if (a == "--info") {

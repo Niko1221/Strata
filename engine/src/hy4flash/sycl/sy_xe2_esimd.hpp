@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // sy_xe2_esimd.hpp - Wave-2 / Wave-3 Intel Xe2 Battlemage (bmg-g31 / bmg-g21) GRF128 0-spill ESIMD XMX DPAS API
-// for Hy4.1-Flash native GGUF formats: Q4_K(12), Q6_K(14), Q8_0(8), Q3_K(11), IQ2_XXS(16), IQ3_XXS(18), BF16(30).
+// for Hy4.1-Flash native GGUF formats: Q1_0(41), Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14), Q8_0(8),
+// IQ2_XXS(16), IQ2_XS(17), IQ2_S(22), IQ3_XXS(18), IQ3_S(21), IQ4_NL(20), IQ4_XS(23), BF16(30).
 // Every kernel targets GRF128 with 0 B register spills; older Arc (acm_g10 / spir64) routes to sy_gguf_portable.h.
 #pragma once
 #include <cstddef>
@@ -56,7 +57,7 @@ bool fused_rmsnorm_quant(sycl::queue& q, ActKind kind, const float* x, const flo
                          int M, int K, float eps);
 
 // Xe2 Packed-Tile GRF128 XMX DPAS Decode/Verify GEMV (M = 1..8, chunks into R=1..4; split-K S=4 for small N).
-// Supports: FMT_GGUF_Q4_K, FMT_GGUF_Q6_K, FMT_GGUF_Q8_0, FMT_GGUF_Q3_K, FMT_GGUF_IQ2_XXS, FMT_GGUF_IQ3_XXS.
+// Supports all 14 packed GGUF formats: Q1_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS.
 bool gemv_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t* act_tok,
                  float* y, int M, int N, int K);
 
@@ -85,9 +86,15 @@ struct alignas(64) MoeJob {
 };
 static_assert(sizeof(MoeJob) == 64, "xe2::MoeJob must be 64 B");
 
-// Fused MoE Decode/Verify (supports mixed gu_fmt != dn_fmt, e.g. IQ2_XXS+IQ3_XXS, IQ2_XXS+Q4_K, Q4_K+Q6_K, Q3_K+Q3_K!):
-// Phase 1: Gate + Up XMX DPAS + Hy4.1 clamped SwiGLU (gate <= clamp, up in [-clamp, +clamp]) + inline requant to dn_fmt's ActKind.
-// Phase 2: Down XMX DPAS + weighted accumulation across experts into y[M][D] (D = F = 1536 for Hy4.1 LatentMoE).
+// Fused MoE Decode/Verify supporting arbitrary mixed gate_fmt, up_fmt, dn_fmt across all 14 packed GGUF formats!
+// Fast path (gate_fmt == up_fmt): single fused Gate+Up+SwiGLU+Requant kernel + Down kernel.
+// Mixed path (gate_fmt != up_fmt): separate Gate & Up projections into d_gu_tmp[2 * njobs * R * F] + SwiGLU+Requant + Down.
+bool moe_decode_fused_mixed(sycl::queue& q, int gate_fmt, int up_fmt, int dn_fmt,
+                            const MoeJob* d_jobs, int njobs, int max_ntok,
+                            const uint8_t* d_act_gate, const uint8_t* d_act_up,
+                            float* d_gu_tmp, uint8_t* d_h_act,
+                            float* d_y, int M, int D, int F, float swiglu_clamp = 10.0f);
+
 bool moe_decode_fused(sycl::queue& q, int gu_fmt, int dn_fmt,
                       const MoeJob* d_jobs, int njobs, int max_ntok,
                       const uint8_t* d_act_in, uint8_t* d_h_act,
@@ -102,8 +109,14 @@ struct alignas(32) GroupedMoeItem {
     int32_t ntok;          // tokens routed to this expert
 };
 
-// Grouped Prefill MoE (gu_fmt, dn_fmt in {Q4_K, Q6_K, Q3_K, IQ2_XXS, IQ3_XXS, Q8_0}):
-// Runs all active experts in batched XMX DPAS prefill passes with Hy4.1 clamped SwiGLU (clamp = 10.0).
+// Grouped Prefill MoE supporting arbitrary mixed gate_fmt, up_fmt, dn_fmt across all 14 packed GGUF formats.
+// `d_u_buf` ([P, F]) is only required when gate_fmt != up_fmt.
+bool moe_prefill_grouped_mixed(sycl::queue& q, int gate_fmt, int up_fmt, int dn_fmt,
+                               const GroupedMoeItem* d_items, int nitems, int P,
+                               const float* d_z_packed, float* d_h_buf, float* d_u_buf,
+                               float* d_y_packed, uint8_t* d_act_scratch, size_t act_scratch_bytes,
+                               int D, int F, float swiglu_clamp = 10.0f);
+
 bool moe_prefill_grouped(sycl::queue& q, int gu_fmt, int dn_fmt,
                          const GroupedMoeItem* d_items, int nitems, int P,
                          const float* d_z_packed, float* d_h_buf, float* d_y_packed,

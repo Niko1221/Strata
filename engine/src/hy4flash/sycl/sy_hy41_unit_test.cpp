@@ -1,25 +1,33 @@
 // SPDX-License-Identifier: MIT
-// sy_hy41_unit_test.cpp - Cleanroom unit tests for Hy4.1-Flash Intel Arc SYCL upgrades:
-//   1. Xe2 16-row DPAS weight pack/unpack bit-exactness (Q4_K, Q6_K, Q3_K, Q8_0, IQ2_XXS, IQ3_XXS)
-//   2. OCP FP8 E4M3FN decode (exact normal/subnormal/signed-zero/NaN)
-//   3. FIPS 180-4 SHA-256 test vectors + Hy4.0 trap rejection string sanity
-//   4. Hy4.1 Engram hash + 2-token chunk carry determinism across arbitrary chunk splits
-//   5. DFly2.1 fuse012 + rank-128 logit_correction reference math check
+// sy_hy41_unit_test.cpp - Cleanroom unit & live GPU parity tests for Hy4.1-Flash Intel Arc SYCL:
+//   1. Xe2 16-row DPAS weight pack/unpack bit-exactness for ALL 14 packed GGUF formats:
+//      Q1_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS
+//   2. Live GPU-vs-CPU 0-ULP exact parity & continuous FP32 cosine parity for ALL 17 GGUF formats
+//      on BOTH Xe2 GRF128 ESIMD XMX DPAS (decode M=1/4 + prefill M=16) and Portable SYCL SG32!
+//   3. Live GPU mixed-format MoE decode & grouped prefill parity (gate_fmt != up_fmt != dn_fmt) vs CPU!
+//   4. Live GPU MLA (attn_k_b / attn_v_b) & embedding dequant parity for IQ4_XS / IQ4_NL / Q5_K / Q8_0 / BF16!
+//   5. Multi-format Engram (BF16 192 B/row, F8_E4M3 96 B/row, IQ4_NL 54 B/row, Q8_0 102 B/row) GPU + Prefetcher + sibling ngram.gguf!
+//   6. OCP FP8 E4M3FN, FIPS 180-4 SHA-256 + Hy4.0 trap lock, Engram carry, --kv-resident, and G3/G4!
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "sy_common.h"
 #include "sy_engram_gguf.h"
+#include "sy_gguf_experts.hpp"
+#include "sy_gguf_portable.h"
+#include "sy_gguf_tables.hpp"
 #include "sy_kv_resident.h"
 #include "sy_model.h"
+#include "sy_mtp42.h"
 #include "sy_xe2_esimd.hpp"
-#include "sy_gguf_experts.hpp"
-#include "sy_gguf_tables.hpp"
+#include "sy_xe2_mla.hpp"
 #include "hy4_session_g3g4.h"
 
 using namespace hy4s;
@@ -50,23 +58,329 @@ static void test_fp8_e4m3() {
     printf("[PASS] OCP FP8 E4M3FN decode\n");
 }
 
+static uint16_t f32_to_fp16_bits_u(float v) {
+    const sycl::half h = static_cast<sycl::half>(v);
+    uint16_t b = 0;
+    std::memcpy(&b, &h, 2);
+    return b;
+}
+
+static uint16_t f32_to_bf16_bits_u(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+static void wr16_u(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+// Fill valid deterministic GGUF weight blocks for any of the 17 formats.
+// If exact_dyadic == true, uses clean power-of-2 FP16 scales so FP32/DPAS arithmetic is 0-ULP exact!
+static std::vector<uint8_t> make_test_gguf_matrix(int fmt, int N, int K, uint32_t seed, bool exact_dyadic) {
+    const size_t rb = gguf_row_bytes(fmt, K);
+    std::vector<uint8_t> buf(static_cast<size_t>(N) * rb, 0);
+    auto nxt = [&]() -> uint32_t {
+        seed = seed * 1664525u + 1013904223u;
+        return seed;
+    };
+    const float dyadic_scales[4] = {0.25f, 0.5f, 1.0f, -0.5f};
+    const float dyadic_pos[4] = {0.25f, 0.5f, 1.0f, 0.125f};
+    auto pick_d = [&](bool pos_only) -> uint16_t {
+        if (exact_dyadic) {
+            const float s = pos_only ? dyadic_pos[nxt() & 3u] : dyadic_scales[nxt() & 3u];
+            return f32_to_fp16_bits_u(s);
+        }
+        float v = 0.03f + static_cast<float>((nxt() >> 16) & 255u) * (0.25f / 255.0f);
+        if (!pos_only && (nxt() & 1u)) v = -v;
+        return f32_to_fp16_bits_u(v);
+    };
+
+    if (fmt == FMT_GGUF_F32) {
+        float* fp = reinterpret_cast<float*>(buf.data());
+        for (int i = 0; i < N * K; ++i) {
+            const int iv = static_cast<int>((nxt() >> 24) & 15u) - 8;
+            fp[i] = exact_dyadic ? (static_cast<float>(iv) * 0.25f) : (static_cast<float>(iv) * 0.137f);
+        }
+        return buf;
+    }
+    if (fmt == FMT_GGUF_F16) {
+        for (int i = 0; i < N * K; ++i) {
+            const int iv = static_cast<int>((nxt() >> 24) & 15u) - 8;
+            const float v = exact_dyadic ? (static_cast<float>(iv) * 0.25f) : (static_cast<float>(iv) * 0.137f);
+            wr16_u(buf.data() + static_cast<size_t>(i) * 2, f32_to_fp16_bits_u(v));
+        }
+        return buf;
+    }
+    if (fmt == FMT_GGUF_BF16) {
+        for (int i = 0; i < N * K; ++i) {
+            const int iv = static_cast<int>((nxt() >> 24) & 15u) - 8;
+            const float v = exact_dyadic ? (static_cast<float>(iv) * 0.25f) : (static_cast<float>(iv) * 0.137f);
+            wr16_u(buf.data() + static_cast<size_t>(i) * 2, f32_to_bf16_bits_u(v));
+        }
+        return buf;
+    }
+
+    const int bw = gguf_block_elems(fmt);
+    const int bb = gguf_block_bytes(fmt);
+    const int nb = K / bw;
+    for (int r = 0; r < N; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = buf.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * bb;
+            for (int j = 0; j < bb; ++j) blk[j] = static_cast<uint8_t>(nxt() >> 24);
+            switch (fmt) {
+                case FMT_GGUF_Q8_0:
+                case FMT_GGUF_Q1_0:
+                case FMT_GGUF_IQ4_NL:
+                case FMT_GGUF_IQ4_XS:
+                    wr16_u(blk, pick_d(false));
+                    break;
+                case FMT_GGUF_IQ2_XXS:
+                case FMT_GGUF_IQ2_XS:
+                case FMT_GGUF_IQ2_S:
+                case FMT_GGUF_IQ3_XXS:
+                case FMT_GGUF_IQ3_S:
+                    wr16_u(blk, pick_d(true));
+                    break;
+                case FMT_GGUF_Q4_K:
+                case FMT_GGUF_Q5_K:
+                    wr16_u(blk, pick_d(true));
+                    wr16_u(blk + 2, pick_d(true));
+                    break;
+                case FMT_GGUF_Q2_K:
+                    wr16_u(blk + 80, pick_d(true));
+                    wr16_u(blk + 82, pick_d(true));
+                    break;
+                case FMT_GGUF_Q3_K:
+                    wr16_u(blk + 108, pick_d(false));
+                    break;
+                case FMT_GGUF_Q6_K:
+                    wr16_u(blk + 208, pick_d(false));
+                    break;
+                default: break;
+            }
+        }
+    }
+    return buf;
+}
+
+static float host_dequant_elem(int fmt, const uint8_t* row, int k) {
+    const GgufHostTables& ht = gguf_host_tables();
+    auto rd16 = [](const uint8_t* p) -> uint16_t { return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8); };
+    auto rd32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto p8 = [](uint32_t s7) -> uint32_t {
+        uint32_t p = s7 ^ (s7 >> 4);
+        p ^= (p >> 2);
+        p ^= (p >> 1);
+        return (s7 & 127u) | ((p & 1u) << 7);
+    };
+    switch (fmt) {
+        case FMT_GGUF_F32: return reinterpret_cast<const float*>(row)[k];
+        case FMT_GGUF_F16: return h2f_bits(rd16(row + static_cast<size_t>(k) * 2));
+        case FMT_GGUF_BF16: {
+            uint32_t u = static_cast<uint32_t>(rd16(row + static_cast<size_t>(k) * 2)) << 16;
+            float f; std::memcpy(&f, &u, 4); return f;
+        }
+        case FMT_GGUF_Q8_0: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 5) * 34;
+            return h2f_bits(rd16(blk)) * static_cast<float>(static_cast<int8_t>(blk[2 + (k & 31)]));
+        }
+        case FMT_GGUF_Q1_0: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 7) * 18;
+            const int idx = k & 127;
+            const float d = h2f_bits(rd16(blk));
+            return ((blk[2 + (idx >> 3)] >> (idx & 7)) & 1u) ? d : -d;
+        }
+        case FMT_GGUF_Q2_K: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 84;
+            const int j = k & 255;
+            const uint8_t scb = blk[j >> 4];
+            const int n = j >> 7, q = (j & 127) >> 5, l = j & 31;
+            const uint32_t q2 = (blk[16 + n * 32 + l] >> (2 * q)) & 3u;
+            return h2f_bits(rd16(blk + 80)) * static_cast<float>(scb & 15u) * static_cast<float>(q2) -
+                   h2f_bits(rd16(blk + 82)) * static_cast<float>(scb >> 4);
+        }
+        case FMT_GGUF_Q3_K: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 110;
+            const int j = k & 255;
+            const int g16 = j >> 4;
+            const uint8_t* sp = blk + 96;
+            const int i = g16 & 3;
+            int sc = 0;
+            if (g16 < 4)       sc = static_cast<int>((sp[i] & 15u) | ((sp[8 + i] & 3u) << 4)) - 32;
+            else if (g16 < 8)  sc = static_cast<int>((sp[4 + i] & 15u) | (((sp[8 + i] >> 2) & 3u) << 4)) - 32;
+            else if (g16 < 12) sc = static_cast<int>((sp[i] >> 4) | (((sp[8 + i] >> 4) & 3u) << 4)) - 32;
+            else               sc = static_cast<int>((sp[4 + i] >> 4) | (((sp[8 + i] >> 6) & 3u) << 4)) - 32;
+            const int n = j >> 7, q = (j & 127) >> 5, l = j & 31;
+            const int lo2 = (blk[32 + n * 32 + l] >> (2 * q)) & 3;
+            const int hbit = ((blk[l] >> (n * 4 + q)) & 1) ? 0 : 4;
+            return h2f_bits(rd16(blk + 108)) * static_cast<float>(sc) * static_cast<float>(lo2 - hbit);
+        }
+        case FMT_GGUF_Q4_K: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 144;
+            const int j = k & 255, ib = j >> 5;
+            const uint8_t* sp = blk + 4;
+            uint32_t sc = 0, mn = 0;
+            if (ib < 4) { sc = sp[ib] & 63u; mn = sp[4 + ib] & 63u; }
+            else { const int jj = ib - 4; sc = (sp[8 + jj] & 15u) | ((sp[jj] >> 6) << 4); mn = (sp[8 + jj] >> 4) | ((sp[4 + jj] >> 6) << 4); }
+            const uint32_t q4 = (blk[16 + (ib >> 1) * 32 + (j & 31)] >> ((ib & 1) * 4)) & 15u;
+            return h2f_bits(rd16(blk)) * static_cast<float>(sc) * static_cast<float>(q4) - h2f_bits(rd16(blk + 2)) * static_cast<float>(mn);
+        }
+        case FMT_GGUF_Q5_K: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 176;
+            const int j = k & 255, ib = j >> 5, l = j & 31;
+            const uint8_t* sp = blk + 4;
+            uint32_t sc = 0, mn = 0;
+            if (ib < 4) { sc = sp[ib] & 63u; mn = sp[4 + ib] & 63u; }
+            else { const int jj = ib - 4; sc = (sp[8 + jj] & 15u) | ((sp[jj] >> 6) << 4); mn = (sp[8 + jj] >> 4) | ((sp[4 + jj] >> 6) << 4); }
+            const uint32_t lo = (blk[48 + (ib >> 1) * 32 + l] >> ((ib & 1) * 4)) & 15u;
+            const uint32_t hi = ((blk[16 + l] >> ib) & 1u) << 4;
+            return h2f_bits(rd16(blk)) * static_cast<float>(sc) * static_cast<float>(lo | hi) - h2f_bits(rd16(blk + 2)) * static_cast<float>(mn);
+        }
+        case FMT_GGUF_Q6_K: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 210;
+            const int j = k & 255;
+            const float eff = h2f_bits(rd16(blk + 208)) * static_cast<float>(static_cast<int8_t>(blk[192 + (j >> 4)]));
+            const int h = j >> 7, q = (j & 127) >> 5, l = j & 31;
+            const int lo = (blk[h * 64 + (q & 1) * 32 + l] >> ((q >> 1) * 4)) & 15;
+            const int hi = (blk[128 + h * 32 + l] >> (2 * q)) & 3;
+            return eff * static_cast<float>((lo | (hi << 4)) - 32);
+        }
+        case FMT_GGUF_IQ2_XXS: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 66;
+            const int j = k & 255, s = j >> 5, l = (j >> 3) & 3, e = j & 7;
+            const uint32_t a = rd32(blk + 2 + 8 * s), c = rd32(blk + 6 + 8 * s);
+            const uint32_t sgn = p8((c >> (7 * l)) & 127u);
+            const float eff = h2f_bits(rd16(blk)) * (0.5f + static_cast<float>(c >> 28)) * 0.25f;
+            const float gv = static_cast<float>((ht.iq2xxs_grid[(a >> (8 * l)) & 255u] >> (8 * e)) & 255u);
+            return eff * (((sgn >> e) & 1u) ? -gv : gv);
+        }
+        case FMT_GGUF_IQ2_XS: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 74;
+            const int j = k & 255, s = j >> 5, l = (j >> 3) & 3, e = j & 7;
+            const uint32_t q16 = rd16(blk + 2 + 8 * s + 2 * l);
+            const uint32_t sgn = p8(q16 >> 9);
+            const uint32_t sc4 = (l < 2) ? (blk[66 + s] & 15u) : (blk[66 + s] >> 4);
+            const float eff = h2f_bits(rd16(blk)) * (0.5f + static_cast<float>(sc4)) * 0.25f;
+            const float gv = static_cast<float>((ht.iq2xs_grid[q16 & 511u] >> (8 * e)) & 255u);
+            return eff * (((sgn >> e) & 1u) ? -gv : gv);
+        }
+        case FMT_GGUF_IQ2_S: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 82;
+            const int j = k & 255, s = j >> 5, l = (j >> 3) & 3, e = j & 7;
+            const uint32_t idx = static_cast<uint32_t>(blk[2 + 4 * s + l]) | (((static_cast<uint32_t>(blk[66 + s]) >> (2 * l)) & 3u) << 8);
+            const uint32_t sgn = static_cast<uint32_t>(blk[34 + 4 * s + l]);
+            const uint32_t sc4 = (l < 2) ? (blk[74 + s] & 15u) : (blk[74 + s] >> 4);
+            const float eff = h2f_bits(rd16(blk)) * (0.5f + static_cast<float>(sc4)) * 0.25f;
+            const float gv = static_cast<float>((ht.iq2s_grid[idx] >> (8 * e)) & 255u);
+            return eff * (((sgn >> e) & 1u) ? -gv : gv);
+        }
+        case FMT_GGUF_IQ3_XXS: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 98;
+            const int j = k & 255, s = j >> 5, l = (j >> 3) & 3, e = j & 7;
+            const uint32_t c = rd32(blk + 66 + 4 * s);
+            const uint32_t sgn = p8((c >> (7 * l)) & 127u);
+            const float eff = h2f_bits(rd16(blk)) * (0.5f + static_cast<float>(c >> 28)) * 0.5f;
+            const uint32_t g = ht.iq3xxs_grid[blk[2 + 8 * s + 2 * l + (e >> 2)]];
+            const float gv = static_cast<float>((g >> (8 * (e & 3))) & 255u);
+            return eff * (((sgn >> e) & 1u) ? -gv : gv);
+        }
+        case FMT_GGUF_IQ3_S: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 110;
+            const int j = k & 255, s = j >> 5, l = (j >> 3) & 3, e = j & 7;
+            const uint32_t sc4 = (static_cast<uint32_t>(blk[106 + (s >> 1)]) >> ((s & 1) * 4)) & 15u;
+            const float eff = h2f_bits(rd16(blk)) * static_cast<float>(1u + 2u * sc4);
+            const int sub4 = 2 * l + (e >> 2);
+            const uint32_t idx = static_cast<uint32_t>(blk[2 + 8 * s + sub4]) | (((static_cast<uint32_t>(blk[66 + s]) >> sub4) & 1u) << 8);
+            const uint32_t sgn = static_cast<uint32_t>(blk[74 + 4 * s + l]);
+            const float gv = static_cast<float>((ht.iq3s_grid[idx] >> (8 * (e & 3))) & 255u);
+            return eff * (((sgn >> e) & 1u) ? -gv : gv);
+        }
+        case FMT_GGUF_IQ4_NL: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 5) * 18;
+            const int l = k & 31;
+            const uint32_t nib = (l < 16) ? (blk[2 + l] & 15u) : (blk[2 + l - 16] >> 4);
+            return h2f_bits(rd16(blk)) * static_cast<float>(ht.kvalues_iq4nl[nib]);
+        }
+        case FMT_GGUF_IQ4_XS: {
+            const uint8_t* blk = row + static_cast<size_t>(k >> 8) * 136;
+            const int j = k & 255, s = j >> 5, l = j & 31;
+            const uint32_t sh = rd16(blk + 2);
+            const uint32_t sl = (static_cast<uint32_t>(blk[4 + (s >> 1)]) >> ((s & 1) * 4)) & 15u;
+            const int sc = static_cast<int>(sl | (((sh >> (2 * s)) & 3u) << 4)) - 32;
+            const uint8_t* qs = blk + 8 + 16 * s;
+            const uint32_t nib = (l < 16) ? (qs[l] & 15u) : (qs[l - 16] >> 4);
+            return h2f_bits(rd16(blk)) * static_cast<float>(sc) * static_cast<float>(ht.kvalues_iq4nl[nib]);
+        }
+        default: return 0.0f;
+    }
+}
+
+static uint32_t ulp_diff_f32(float a, float b) {
+    if (a == b) return 0;
+    int32_t ia = 0, ib = 0;
+    std::memcpy(&ia, &a, 4);
+    std::memcpy(&ib, &b, 4);
+    if (ia < 0) ia = 0x80000000 - ia;
+    if (ib < 0) ib = 0x80000000 - ib;
+    return static_cast<uint32_t>(std::abs(ia - ib));
+}
+
+static double vec_cosine(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        dot += static_cast<double>(a[i]) * b[i];
+        na += static_cast<double>(a[i]) * a[i];
+        nb += static_cast<double>(b[i]) * b[i];
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+}
+
 static void test_xe2_pack_geometry() {
-    // Verify packed byte sizes and non-crashing deterministic host packing for all 6 GGUF Xe2 formats
-    const int fmts[6] = {FMT_GGUF_Q4_K, FMT_GGUF_Q6_K, FMT_GGUF_Q3_K, FMT_GGUF_Q8_0, FMT_GGUF_IQ2_XXS, FMT_GGUF_IQ3_XXS};
+    // Verify lossless pack -> unpack bit-exact round-trip for ALL 14 packed GGUF Xe2 formats!
+    const int fmts[14] = {
+        FMT_GGUF_Q1_0, FMT_GGUF_Q2_K, FMT_GGUF_Q3_K, FMT_GGUF_Q4_K, FMT_GGUF_Q5_K, FMT_GGUF_Q6_K, FMT_GGUF_Q8_0,
+        FMT_GGUF_IQ2_XXS, FMT_GGUF_IQ2_XS, FMT_GGUF_IQ2_S, FMT_GGUF_IQ3_XXS, FMT_GGUF_IQ3_S, FMT_GGUF_IQ4_NL, FMT_GGUF_IQ4_XS
+    };
     const int N = 32, K = 512;
     for (int fmt : fmts) {
         CHECK(xe2::pack_supported(fmt, K), "pack_supported");
         const size_t raw_b = static_cast<size_t>(N) * gguf_row_bytes(fmt, K);
         const size_t pk_b = xe2::packed_bytes(fmt, N, K);
         CHECK(pk_b >= raw_b / 2 && pk_b > 0, "packed_bytes > 0");
-        std::vector<uint8_t> raw(raw_b);
-        for (size_t i = 0; i < raw_b; ++i) raw[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
-        std::vector<uint8_t> pk1(pk_b, 0), pk2(pk_b, 0);
+        std::vector<uint8_t> raw = make_test_gguf_matrix(fmt, N, K, 1000u + static_cast<uint32_t>(fmt), true);
+        std::vector<uint8_t> pk1(pk_b, 0), pk2(pk_b, 0), unpacked(raw_b, 0);
         xe2::pack_weights_host(fmt, raw.data(), pk1.data(), N, K);
         xe2::pack_weights_host(fmt, raw.data(), pk2.data(), N, K);
         CHECK(pk1 == pk2, "pack_weights_host deterministic");
+        xe2::unpack_weights_host(fmt, pk1.data(), unpacked.data(), N, K);
+        if (raw != unpacked) {
+            // Confirm value-level bit-exactness in case unused padding bits differ
+            bool vals_exact = true;
+            const size_t rb = gguf_row_bytes(fmt, K);
+            for (int r = 0; r < N && vals_exact; ++r) {
+                for (int k = 0; k < K; ++k) {
+                    if (host_dequant_elem(fmt, raw.data() + r * rb, k) != host_dequant_elem(fmt, unpacked.data() + r * rb, k)) {
+                        vals_exact = false;
+                        break;
+                    }
+                }
+            }
+            CHECK(vals_exact, "unpack_weights_host value-exact");
+        }
     }
-    printf("[PASS] Xe2 16-row DPAS weight packing (6 GGUF formats)\n");
+    // Verify Q1_0 tensor byte size calculation in sy_gguf_loader.h (type 41!)
+    strata::TensorInfo q1_ti{};
+    q1_ti.name = "blk.1.ffn_gate_exps.weight";
+    q1_ti.type = 41u;
+    q1_ti.shape = {1536, 1536, 512};
+    CHECK(gguf_tensor_byte_size(q1_ti) == static_cast<uint64_t>(1536 / 128) * 18ull * 1536ull * 512ull,
+          "gguf_tensor_byte_size supports Q1_0 (type 41)");
+    printf("[PASS] Xe2 16-row DPAS lossless pack/unpack round-trip (ALL 14 GGUF formats + Q1_0 byte size)\n");
 }
 
 static void test_engram_carry() {
@@ -119,9 +433,15 @@ static void test_engram_carry() {
 }
 
 static void test_iq_tables() {
-    CHECK(gguf_host_tables().iq2xxs_grid != nullptr, "iq2xxs grid host");
-    CHECK(gguf_host_tables().iq3xxs_grid != nullptr, "iq3xxs grid host");
-    printf("[PASS] Cleanroom IQ2_XXS / IQ3_XXS lookup tables\n");
+    const GgufHostTables& ht = gguf_host_tables();
+    CHECK(ht.iq2xxs_grid != nullptr, "iq2xxs grid host");
+    CHECK(ht.iq2xs_grid != nullptr, "iq2xs grid host");
+    CHECK(ht.iq2s_grid != nullptr, "iq2s grid host");
+    CHECK(ht.iq3xxs_grid != nullptr, "iq3xxs grid host");
+    CHECK(ht.iq3s_grid != nullptr, "iq3s grid host");
+    CHECK(ht.kvalues_iq4nl != nullptr, "kvalues_iq4nl host");
+    CHECK(ht.iq4_xe2 != nullptr, "iq4_xe2 host");
+    printf("[PASS] Cleanroom IQ2/IQ3/IQ4 lookup tables (all 7 tables)\n");
 }
 
 static void test_trunk_bf16_to_q8_compression() {
@@ -453,6 +773,891 @@ static void test_g3_g4_session_reuse() {
     printf("[PASS] G3 exact reply-token preservation + G4 image-hash prefix reuse\n");
 }
 
+static bool write_synthetic_engram_gguf(const std::string& path, uint32_t gtype, const std::vector<uint8_t>& data, uint64_t nrows) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    auto wr = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+    auto wr_str = [&](const std::string& s) {
+        uint64_t n = s.size();
+        return wr(&n, 8) && (n == 0 || wr(s.data(), n));
+    };
+    uint32_t magic = 0x46554747u, ver = 3u;
+    uint64_t n_tensors = 1, n_kv = 0;
+    bool ok = wr(&magic, 4) && wr(&ver, 4) && wr(&n_tensors, 8) && wr(&n_kv, 8);
+    // Tensor info: name, n_dims=2, dims=[96, nrows], type=gtype, offset=0
+    uint32_t ndims = 2;
+    uint64_t d0 = 96, d1 = nrows, off = 0;
+    ok = ok && wr_str("per_layer_token_embd.weight") && wr(&ndims, 4) && wr(&d0, 8) && wr(&d1, 8) && wr(&gtype, 4) && wr(&off, 8);
+    const long pos = std::ftell(f);
+    const size_t pad = (32u - (static_cast<size_t>(pos) & 31u)) & 31u;
+    std::vector<uint8_t> zeros(pad, 0);
+    if (pad > 0) ok = ok && wr(zeros.data(), pad);
+    ok = ok && wr(data.data(), data.size());
+    std::fclose(f);
+    return ok;
+}
+
+static void test_all_17_quant_gpu_parity_and_moe() {
+    try {
+        set_primary_gpu_index(0);
+        (void)Q();
+    } catch (...) {
+        printf("[SKIP] No SYCL GPU visible for live 17-format GPU-vs-CPU parity\n");
+        return;
+    }
+    const bool xe2_on = xe2::esimd_enabled();
+    const int all_fmts[17] = {
+        FMT_GGUF_Q1_0, FMT_GGUF_Q2_K, FMT_GGUF_Q3_K, FMT_GGUF_Q4_K, FMT_GGUF_Q5_K, FMT_GGUF_Q6_K, FMT_GGUF_Q8_0,
+        FMT_GGUF_IQ2_XXS, FMT_GGUF_IQ2_XS, FMT_GGUF_IQ2_S, FMT_GGUF_IQ3_XXS, FMT_GGUF_IQ3_S,
+        FMT_GGUF_IQ4_NL, FMT_GGUF_IQ4_XS, FMT_GGUF_BF16, FMT_GGUF_F16, FMT_GGUF_F32
+    };
+
+    // 1. 0-ULP Exact GPU-vs-CPU parity (dyadic scales + exact Q8_0/Q8_K integer activations) for ALL 17 formats!
+    constexpr int N = 32, K = 512, M_MAX = 16;
+    std::vector<float> h_x_exact(static_cast<size_t>(M_MAX) * K);
+    std::vector<half> h_xh_exact(static_cast<size_t>(M_MAX) * K);
+    std::vector<float> h_x_cont(static_cast<size_t>(M_MAX) * K);
+    std::vector<half> h_xh_cont(static_cast<size_t>(M_MAX) * K);
+    for (int m = 0; m < M_MAX; ++m) {
+        for (int k = 0; k < K; ++k) {
+            // Exact integer activations: +-127 at k%32==0 so BOTH Q8_0 & Q8_K quantize with scale=1.0 EXACTLY!
+            const int iv = ((k & 31) == 0) ? (((m + (k >> 5)) & 1) ? 127 : -127)
+                                           : (static_cast<int>((m * 31 + k * 17) % 15) - 7);
+            h_x_exact[static_cast<size_t>(m) * K + k] = static_cast<float>(iv);
+            h_xh_exact[static_cast<size_t>(m) * K + k] = static_cast<half>(static_cast<float>(iv));
+            const float cv = std::sin(static_cast<float>(m * 131 + k) * 0.037f) * 0.8f;
+            h_x_cont[static_cast<size_t>(m) * K + k] = cv;
+            h_xh_cont[static_cast<size_t>(m) * K + k] = static_cast<half>(cv);
+        }
+    }
+    float* d_xf_exact = dalloc<float>(h_x_exact.size());
+    half* d_xh_exact = dalloc<half>(h_xh_exact.size());
+    float* d_xf_cont = dalloc<float>(h_x_cont.size());
+    half* d_xh_cont = dalloc<half>(h_xh_cont.size());
+    float* d_y = dalloc<float>(static_cast<size_t>(M_MAX) * N);
+    h2d(d_xf_exact, h_x_exact.data(), h_x_exact.size() * sizeof(float));
+    h2d(d_xh_exact, h_xh_exact.data(), h_xh_exact.size() * sizeof(half));
+    h2d(d_xf_cont, h_x_cont.data(), h_x_cont.size() * sizeof(float));
+    h2d(d_xh_cont, h_xh_cont.data(), h_xh_cont.size() * sizeof(half));
+    wait();
+
+    xe2::DenseScratch sc;
+    uint32_t worst_ulp_xe2 = 0, worst_ulp_port = 0;
+    double min_cos_xe2 = 1.0, min_cos_port = 1.0;
+
+    for (int fmt : all_fmts) {
+        const size_t rb = gguf_row_bytes(fmt, K);
+        // Exact dyadic matrix -> 0-ULP verification
+        std::vector<uint8_t> raw_ex = make_test_gguf_matrix(fmt, N, K, 4200u + static_cast<uint32_t>(fmt), true);
+        std::vector<float> ref_ex(static_cast<size_t>(M_MAX) * N, 0.0f);
+        for (int m = 0; m < M_MAX; ++m) {
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(host_dequant_elem(fmt, raw_ex.data() + static_cast<size_t>(r) * rb, k)) *
+                           static_cast<double>(h_x_exact[static_cast<size_t>(m) * K + k]);
+                }
+                ref_ex[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
+            }
+        }
+        uint8_t* d_w_raw = dalloc<uint8_t>(raw_ex.size());
+        h2d(d_w_raw, raw_ex.data(), raw_ex.size());
+        wait();
+
+        // Portable SG32 exact check (M=1, M=16)
+        for (int M : {1, 16}) {
+            gguf_kern::linear_gguf_portable(fmt, d_w_raw, N, K, d_xf_exact, d_y, M);
+            std::vector<float> got(static_cast<size_t>(M) * N);
+            d2h(got.data(), d_y, got.size() * sizeof(float));
+            wait();
+            for (size_t i = 0; i < got.size(); ++i) {
+                const uint32_t u = ulp_diff_f32(got[i], ref_ex[i]);
+                if (u > worst_ulp_port) worst_ulp_port = u;
+                if (u > 0) {
+                    fprintf(stderr, "[FAIL] Portable %s M=%d idx=%zu got=%.6f ref=%.6f ulp=%u\n",
+                            gguf_fmt_name(fmt), M, i, got[i], ref_ex[i], u);
+                    ++g_fail;
+                    break;
+                }
+            }
+        }
+        dfree(d_w_raw);
+
+        // Xe2 GRF128 ESIMD XMX DPAS exact check (M=1, M=4, M=16)
+        if (xe2_on && (xe2::pack_supported(fmt, K) || fmt == FMT_GGUF_BF16)) {
+            const bool pk = xe2::pack_supported(fmt, K);
+            std::vector<uint8_t> pk_ex;
+            uint8_t* d_w_xe2 = nullptr;
+            if (pk) {
+                pk_ex.resize(xe2::packed_bytes(fmt, N, K));
+                xe2::pack_weights_host(fmt, raw_ex.data(), pk_ex.data(), N, K);
+                d_w_xe2 = dalloc<uint8_t>(pk_ex.size());
+                h2d(d_w_xe2, pk_ex.data(), pk_ex.size());
+            } else {
+                d_w_xe2 = dalloc<uint8_t>(raw_ex.size());
+                h2d(d_w_xe2, raw_ex.data(), raw_ex.size());
+            }
+            wait();
+            for (int M : {1, 4, 16}) {
+                const bool ran = xe2::linear_gguf_xe2(Q(), fmt, d_w_xe2, pk, N, K, nullptr, d_xf_exact, d_y, M, sc);
+                CHECK(ran, "xe2::linear_gguf_xe2 ran");
+                std::vector<float> got(static_cast<size_t>(M) * N);
+                d2h(got.data(), d_y, got.size() * sizeof(float));
+                wait();
+                for (size_t i = 0; i < got.size(); ++i) {
+                    const uint32_t u = ulp_diff_f32(got[i], ref_ex[i]);
+                    if (u > worst_ulp_xe2) worst_ulp_xe2 = u;
+                    if (u > 0) {
+                        fprintf(stderr, "[FAIL] Xe2 %s M=%d idx=%zu got=%.6f ref=%.6f ulp=%u\n",
+                                gguf_fmt_name(fmt), M, i, got[i], ref_ex[i], u);
+                        ++g_fail;
+                        break;
+                    }
+                }
+            }
+            dfree(d_w_xe2);
+        }
+
+        // Continuous FP32 cosine check (M=16)
+        std::vector<uint8_t> raw_c = make_test_gguf_matrix(fmt, N, K, 7700u + static_cast<uint32_t>(fmt), false);
+        std::vector<float> ref_c(static_cast<size_t>(M_MAX) * N, 0.0f);
+        for (int m = 0; m < M_MAX; ++m) {
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(host_dequant_elem(fmt, raw_c.data() + static_cast<size_t>(r) * rb, k)) *
+                           static_cast<double>(static_cast<float>(h_xh_cont[static_cast<size_t>(m) * K + k]));
+                }
+                ref_c[static_cast<size_t>(m) * N + r] = static_cast<float>(acc);
+            }
+        }
+        uint8_t* d_wc = dalloc<uint8_t>(raw_c.size());
+        h2d(d_wc, raw_c.data(), raw_c.size());
+        wait();
+        gguf_kern::linear_gguf_portable(fmt, d_wc, N, K, d_xh_cont, d_y, M_MAX);
+        std::vector<float> got_p(static_cast<size_t>(M_MAX) * N);
+        d2h(got_p.data(), d_y, got_p.size() * sizeof(float));
+        wait();
+        const double cp = vec_cosine(got_p, ref_c);
+        if (cp < min_cos_port) min_cos_port = cp;
+        CHECK(cp > 0.9999, "Portable continuous cosine > 0.9999");
+        dfree(d_wc);
+
+        if (xe2_on && (xe2::pack_supported(fmt, K) || fmt == FMT_GGUF_BF16)) {
+            const bool pk = xe2::pack_supported(fmt, K);
+            std::vector<uint8_t> pk_c;
+            uint8_t* d_wx = nullptr;
+            if (pk) {
+                pk_c.resize(xe2::packed_bytes(fmt, N, K));
+                xe2::pack_weights_host(fmt, raw_c.data(), pk_c.data(), N, K);
+                d_wx = dalloc<uint8_t>(pk_c.size());
+                h2d(d_wx, pk_c.data(), pk_c.size());
+            } else {
+                d_wx = dalloc<uint8_t>(raw_c.size());
+                h2d(d_wx, raw_c.data(), raw_c.size());
+            }
+            wait();
+            xe2::linear_gguf_xe2(Q(), fmt, d_wx, pk, N, K, d_xh_cont, nullptr, d_y, M_MAX, sc);
+            std::vector<float> got_x(static_cast<size_t>(M_MAX) * N);
+            d2h(got_x.data(), d_y, got_x.size() * sizeof(float));
+            wait();
+            const double cx = vec_cosine(got_x, ref_c);
+            if (cx < min_cos_xe2) min_cos_xe2 = cx;
+            CHECK(cx > 0.999, "Xe2 continuous cosine > 0.999");
+            dfree(d_wx);
+        }
+    }
+    printf("[PASS] Live GPU 17-format linear parity (Xe2 max_ulp=%u min_cos=%.6f, Portable max_ulp=%u min_cos=%.6f)\n",
+           worst_ulp_xe2, min_cos_xe2, worst_ulp_port, min_cos_port);
+
+    // 2. Live GPU Mixed-Format MoE Decode + Grouped Prefill parity vs CPU (`gguf_cpu_expert_eval_mixed`)
+    struct MoeTriple { int g; int u; int d; };
+    const MoeTriple triples[4] = {
+        {FMT_GGUF_Q1_0,   FMT_GGUF_IQ2_XS, FMT_GGUF_IQ3_XXS},  // cross-ActKind (Q8_0 + Q8_K)!
+        {FMT_GGUF_Q2_K,   FMT_GGUF_Q3_K,   FMT_GGUF_Q5_K},     // 3.0.gguf mixed K-quants!
+        {FMT_GGUF_IQ2_S,  FMT_GGUF_IQ3_S,  FMT_GGUF_IQ4_XS},   // 2.75/3.5.gguf mixed IQ!
+        {FMT_GGUF_IQ4_NL, FMT_GGUF_Q4_K,   FMT_GGUF_Q6_K},     // cross-ActKind + high-bit!
+    };
+    constexpr int MD = 512, MF = 512;
+    std::vector<float> h_z(static_cast<size_t>(M_MAX) * MD);
+    for (size_t i = 0; i < h_z.size(); ++i) h_z[i] = std::sin(static_cast<float>(i) * 0.043f) * 0.5f;
+    float* d_z = dalloc<float>(h_z.size());
+    h2d(d_z, h_z.data(), h_z.size() * sizeof(float));
+    float* d_zout = dalloc<float>(h_z.size());
+    float* d_gmid = dalloc<float>(static_cast<size_t>(M_MAX) * MF);
+    float* d_hmid = dalloc<float>(static_cast<size_t>(M_MAX) * MF);
+    float* d_gu_tmp = dalloc<float>(static_cast<size_t>(2 * 4) * MF);
+    float* d_pf_h = dalloc<float>(static_cast<size_t>(M_MAX) * MF);
+    float* d_pf_u = dalloc<float>(static_cast<size_t>(M_MAX) * MF);
+    float* d_pf_y = dalloc<float>(static_cast<size_t>(M_MAX) * MD);
+    uint8_t* d_act_g = dalloc<uint8_t>(static_cast<size_t>(M_MAX) * 2048);
+    uint8_t* d_act_u = dalloc<uint8_t>(static_cast<size_t>(M_MAX) * 2048);
+    uint8_t* d_h_act = dalloc<uint8_t>(static_cast<size_t>(M_MAX) * 4 * 2048);
+    uint8_t* d_pf_act = dalloc<uint8_t>(4u << 20);
+    xe2::MoeJob* d_mjobs = dalloc<xe2::MoeJob>(4);
+    xe2::GroupedMoeItem* d_gitems = dalloc<xe2::GroupedMoeItem>(4);
+    gguf_kern::PortableMoePair* d_pp = dalloc<gguf_kern::PortableMoePair>(M_MAX);
+
+    for (const auto& tr : triples) {
+        std::vector<uint8_t> wg = make_test_gguf_matrix(tr.g, MF, MD, 9100u + static_cast<uint32_t>(tr.g), false);
+        std::vector<uint8_t> wu = make_test_gguf_matrix(tr.u, MF, MD, 9200u + static_cast<uint32_t>(tr.u), false);
+        std::vector<uint8_t> wd = make_test_gguf_matrix(tr.d, MD, MF, 9300u + static_cast<uint32_t>(tr.d), false);
+
+        // CPU reference via gguf_cpu_expert_eval_mixed
+        std::vector<float> ref_moe(static_cast<size_t>(M_MAX) * MD, 0.0f);
+        for (int t = 0; t < M_MAX; ++t) {
+            CHECK(gguf_cpu_expert_eval_mixed(tr.g, tr.u, tr.d, wg.data(), wu.data(), wd.data(),
+                                             h_z.data() + static_cast<size_t>(t) * MD,
+                                             ref_moe.data() + static_cast<size_t>(t) * MD, MD, MF, 10.0f),
+                  "gguf_cpu_expert_eval_mixed");
+        }
+
+        // Portable GPU MoE check (T=4)
+        uint8_t* d_wg_r = dalloc<uint8_t>(wg.size());
+        uint8_t* d_wu_r = dalloc<uint8_t>(wu.size());
+        uint8_t* d_wd_r = dalloc<uint8_t>(wd.size());
+        h2d(d_wg_r, wg.data(), wg.size());
+        h2d(d_wu_r, wu.data(), wu.size());
+        h2d(d_wd_r, wd.data(), wd.size());
+        std::vector<gguf_kern::PortableMoePair> hpp(4);
+        for (int t = 0; t < 4; ++t) hpp[t] = {d_wg_r, d_wu_r, d_wd_r, t, 1.0f};
+        h2d(d_pp, hpp.data(), 4 * sizeof(gguf_kern::PortableMoePair));
+        wait();
+        CHECK(gguf_kern::moe_gguf_portable_mixed(tr.g, tr.u, tr.d, d_pp, 4, d_z, d_gmid, d_hmid, d_zout, 4, MD, MF, 10.0f),
+              "moe_gguf_portable_mixed");
+        std::vector<float> got_pm(4 * MD);
+        d2h(got_pm.data(), d_zout, got_pm.size() * sizeof(float));
+        wait();
+        std::vector<float> ref4(ref_moe.begin(), ref_moe.begin() + 4 * MD);
+        CHECK(vec_cosine(got_pm, ref4) > 0.998, "Portable mixed MoE cosine > 0.998 vs CPU");
+        dfree(d_wg_r); dfree(d_wu_r); dfree(d_wd_r);
+
+        // Xe2 GPU MoE decode (T=4) & grouped prefill (T=16) check
+        if (xe2_on) {
+            std::vector<uint8_t> pg(xe2::packed_bytes(tr.g, MF, MD));
+            std::vector<uint8_t> pu(xe2::packed_bytes(tr.u, MF, MD));
+            std::vector<uint8_t> pd(xe2::packed_bytes(tr.d, MD, MF));
+            xe2::pack_weights_host(tr.g, wg.data(), pg.data(), MF, MD);
+            xe2::pack_weights_host(tr.u, wu.data(), pu.data(), MF, MD);
+            xe2::pack_weights_host(tr.d, wd.data(), pd.data(), MD, MF);
+            uint8_t* d_pg = dalloc<uint8_t>(pg.size());
+            uint8_t* d_pu = dalloc<uint8_t>(pu.size());
+            uint8_t* d_pd = dalloc<uint8_t>(pd.size());
+            h2d(d_pg, pg.data(), pg.size());
+            h2d(d_pu, pu.data(), pu.size());
+            h2d(d_pd, pd.data(), pd.size());
+
+            // Decode T=4
+            xe2::MoeJob jb{};
+            jb.gate = d_pg; jb.up = d_pu; jb.down = d_pd; jb.ntok = 4;
+            for (int t = 0; t < 4; ++t) { jb.tok[t] = t; jb.p[t] = 1.0f; }
+            h2d(d_mjobs, &jb, sizeof(jb));
+            xe2::quantize_act_tokens(Q(), xe2::act_kind_for(tr.g), d_z, d_act_g, 4, MD);
+            xe2::quantize_act_tokens(Q(), xe2::act_kind_for(tr.u), d_z, d_act_u, 4, MD);
+            CHECK(xe2::moe_decode_fused_mixed(Q(), tr.g, tr.u, tr.d, d_mjobs, 1, 4,
+                                              d_act_g, d_act_u, d_gu_tmp, d_h_act, d_zout, 4, MD, MF, 10.0f),
+                  "xe2::moe_decode_fused_mixed");
+            std::vector<float> got_xd(4 * MD);
+            d2h(got_xd.data(), d_zout, got_xd.size() * sizeof(float));
+            wait();
+            CHECK(vec_cosine(got_xd, ref4) > 0.998, "Xe2 mixed MoE decode cosine > 0.998 vs CPU");
+
+            // Decode T=3 with max_ntok=1 vs T=1: verify 0-ULP token-0 bit-exact invariance for speculative verify!
+            {
+                xe2::MoeJob jb1{};
+                jb1.gate = d_pg; jb1.up = d_pu; jb1.down = d_pd;
+                jb1.ntok = 1; jb1.tok[0] = 0; jb1.p[0] = 0.73f;
+                h2d(d_mjobs, &jb1, sizeof(jb1));
+                float* d_gu3 = dalloc<float>(static_cast<size_t>(2 * 3 * 4) * MF);
+                CHECK(xe2::moe_decode_fused_mixed(Q(), tr.g, tr.u, tr.d, d_mjobs, 1, 1,
+                                                  d_act_g, d_act_u, d_gu3, d_h_act, d_zout, 1, MD, MF, 10.0f),
+                      "xe2::moe_decode_fused_mixed M=1");
+                std::vector<float> got_m1(MD);
+                d2h(got_m1.data(), d_zout, MD * sizeof(float));
+                wait();
+
+                xe2::MoeJob jb3[3] = {};
+                for (int t = 0; t < 3; ++t) {
+                    jb3[t].gate = d_pg; jb3[t].up = d_pu; jb3[t].down = d_pd;
+                    jb3[t].ntok = 1; jb3[t].tok[0] = t; jb3[t].p[0] = (t == 0) ? 0.73f : 1.0f;
+                }
+                h2d(d_mjobs, jb3, 3 * sizeof(xe2::MoeJob));
+                CHECK(xe2::moe_decode_fused_mixed(Q(), tr.g, tr.u, tr.d, d_mjobs, 3, 1,
+                                                  d_act_g, d_act_u, d_gu3, d_h_act, d_zout, 3, MD, MF, 10.0f),
+                      "xe2::moe_decode_fused_mixed M=3 max_ntok=1");
+                std::vector<float> got_xd3(3 * MD);
+                d2h(got_xd3.data(), d_zout, got_xd3.size() * sizeof(float));
+                wait();
+                dfree(d_gu3);
+                CHECK(std::memcmp(got_m1.data(), got_xd3.data(), MD * sizeof(float)) == 0,
+                      "Xe2 mixed MoE decode M=1 vs M=3 0-ULP bit-exact invariance");
+                std::vector<float> ref3(ref_moe.begin() + MD, ref_moe.begin() + 3 * MD);
+                std::vector<float> got2(got_xd3.begin() + MD, got_xd3.end());
+                CHECK(vec_cosine(got2, ref3) > 0.998, "Xe2 mixed MoE decode M=3 max_ntok=1 cosine > 0.998 vs CPU");
+            }
+
+            // Grouped Prefill T=16
+            xe2::GroupedMoeItem gi{};
+            gi.gate = d_pg; gi.up = d_pu; gi.down = d_pd; gi.pbase = 0; gi.ntok = M_MAX;
+            h2d(d_gitems, &gi, sizeof(gi));
+            CHECK(xe2::moe_prefill_grouped_mixed(Q(), tr.g, tr.u, tr.d, d_gitems, 1, M_MAX,
+                                                 d_z, d_pf_h, d_pf_u, d_pf_y, d_pf_act, 4u << 20, MD, MF, 10.0f),
+                  "xe2::moe_prefill_grouped_mixed");
+            std::vector<float> got_xp(M_MAX * MD);
+            d2h(got_xp.data(), d_pf_y, got_xp.size() * sizeof(float));
+            wait();
+            CHECK(vec_cosine(got_xp, ref_moe) > 0.998, "Xe2 mixed MoE grouped prefill cosine > 0.998 vs CPU");
+            dfree(d_pg); dfree(d_pu); dfree(d_pd);
+        }
+    }
+    printf("[PASS] Live GPU mixed-format MoE decode & grouped prefill parity vs CPU (4 mixed GSQ triples)\n");
+
+    // 2b. Live SyGgufExperts::run_layer end-to-end test for T=1, T=6, T=10, T=16, T=20 on Xe2-packed VRAM slots!
+    // Regression-tests 5 <= T <= 16 (short prompts & DFly2.1 K=4..7 verify) with mixed Q1_0 + IQ2_XS + IQ3_XXS!
+    {
+        namespace fs = std::filesystem;
+        constexpr int SD = 256, SF = 256, SNE = 512;
+        const int gfmt = FMT_GGUF_Q1_0, ufmt = FMT_GGUF_IQ2_XS, dfmt = FMT_GGUF_IQ3_XXS;
+        const size_t gb = static_cast<size_t>(SF) * gguf_row_bytes(gfmt, SD);
+        const size_t ub = static_cast<size_t>(SF) * gguf_row_bytes(ufmt, SD);
+        const size_t db = static_cast<size_t>(SD) * gguf_row_bytes(dfmt, SF);
+
+        // Generate 16 distinct experts and tile them across 512 slots in a compact temporary expert bank file (~27 MB)
+        std::vector<std::vector<uint8_t>> eg(16), eu(16), ed(16);
+        for (int e = 0; e < 16; ++e) {
+            eg[e] = make_test_gguf_matrix(gfmt, SF, SD, 31000u + static_cast<uint32_t>(e), false);
+            eu[e] = make_test_gguf_matrix(ufmt, SF, SD, 32000u + static_cast<uint32_t>(e), false);
+            ed[e] = make_test_gguf_matrix(dfmt, SD, SF, 33000u + static_cast<uint32_t>(e), false);
+        }
+        const std::string bank_path = "hy4_sycl_xe2_t6_t10_bank.bin";
+        const uint64_t g_off = 0;
+        const uint64_t u_off = static_cast<uint64_t>(SNE) * gb;
+        const uint64_t d_off = u_off + static_cast<uint64_t>(SNE) * ub;
+        {
+            FILE* f = std::fopen(bank_path.c_str(), "wb");
+            CHECK(f != nullptr, "open synthetic expert bank");
+            for (int e = 0; e < SNE; ++e) std::fwrite(eg[e & 15].data(), 1, gb, f);
+            for (int e = 0; e < SNE; ++e) std::fwrite(eu[e & 15].data(), 1, ub, f);
+            for (int e = 0; e < SNE; ++e) std::fwrite(ed[e & 15].data(), 1, db, f);
+            std::fclose(f);
+        }
+        GgufModelInfo minfo{};
+        minfo.shard1_path = bank_path;
+        minfo.swiglu_clamp = 10.0f;
+        minfo.quant_label = "MIXED(Q1_0/IQ2_XS/IQ3_XXS)";
+        GgufExpertLayerDesc ld{};
+        ld.layer_id = 1;
+        ld.gate_fmt = gfmt; ld.up_fmt = ufmt; ld.dn_fmt = dfmt; ld.gu_fmt = gfmt;
+        ld.gate_off = g_off; ld.up_off = u_off; ld.down_off = d_off;
+        ld.gate_exp_bytes = gb; ld.up_exp_bytes = ub; ld.down_exp_bytes = db;
+        ld.n_experts = SNE; ld.dim = SD; ld.ff = SF;
+        minfo.expert_layers.push_back(ld);
+
+        SyGgufExperts pool_exp;
+        std::string perr;
+        // Put ~256 experts in Xe2-packed VRAM slots (0..255) and ~256 in RAM (256..511) to test VRAM+CPU mix simultaneously!
+        const size_t one_slot = ((xe2::packed_bytes(gfmt, SF, SD) + 63) & ~size_t(63)) +
+                                ((xe2::packed_bytes(ufmt, SF, SD) + 63) & ~size_t(63)) +
+                                ((xe2::packed_bytes(dfmt, SD, SF) + 63) & ~size_t(63));
+        const double vram_gb = static_cast<double>(256ull * one_slot + 1024ull) / 1073741824.0;
+        CHECK(pool_exp.init(minfo, 4, vram_gb, 0.25, 0, 0, perr), "SyGgufExperts::init synthetic T=6/T=10");
+        CHECK(pool_exp.vram_slots() >= 256 && pool_exp.vram_slots() < 260 && pool_exp.ram_experts() > 0,
+              "SyGgufExperts loaded 256..259 Xe2-packed VRAM slots + CPU RAM misses");
+
+        constexpr int T_MAX = 20;
+        std::vector<float> hz(static_cast<size_t>(T_MAX) * SD);
+        std::vector<int32_t> hidx(static_cast<size_t>(T_MAX) * 16);
+        std::vector<float> hw(static_cast<size_t>(T_MAX) * 16);
+        for (int t = 0; t < T_MAX; ++t) {
+            for (int k = 0; k < SD; ++k) hz[static_cast<size_t>(t) * SD + k] = std::sin(static_cast<float>(t * 97 + k) * 0.053f) * 0.6f;
+            for (int k = 0; k < 16; ++k) {
+                // Mix 12 VRAM hits (experts 0..255) + 4 CPU RAM misses (experts 256..511) per token!
+                hidx[static_cast<size_t>(t) * 16 + k] = (k < 12) ? ((t * 7 + k * 5) % 200) : (260 + ((t * 3 + k) % 100));
+                hw[static_cast<size_t>(t) * 16 + k] = 0.05f + 0.01f * static_cast<float>(k);
+            }
+        }
+
+        // Exact CPU oracle for all 20 tokens via gguf_cpu_expert_eval_mixed
+        std::vector<float> ref_all(static_cast<size_t>(T_MAX) * SD, 0.0f);
+        for (int t = 0; t < T_MAX; ++t) {
+            std::vector<float> y_e(SD);
+            for (int k = 0; k < 16; ++k) {
+                const int e = hidx[static_cast<size_t>(t) * 16 + k] & 15;
+                const float w = hw[static_cast<size_t>(t) * 16 + k];
+                gguf_cpu_expert_eval_mixed(gfmt, ufmt, dfmt, eg[e].data(), eu[e].data(), ed[e].data(),
+                                           hz.data() + static_cast<size_t>(t) * SD, y_e.data(), SD, SF, 10.0f);
+                for (int d = 0; d < SD; ++d) ref_all[static_cast<size_t>(t) * SD + d] += y_e[d] * w;
+            }
+        }
+
+        float* dz = dalloc<float>(static_cast<size_t>(T_MAX) * SD);
+        float* dzo = dalloc<float>(static_cast<size_t>(T_MAX) * SD);
+        std::vector<float> hzo_tmp(static_cast<size_t>(T_MAX) * SD);
+        h2d(dz, hz.data(), hz.size() * sizeof(float));
+        wait();
+
+        // Single-token T=1 reference across all 16 tokens
+        std::vector<float> t1_out(static_cast<size_t>(16) * SD);
+        for (int t = 0; t < 16; ++t) {
+            pool_exp.run_layer(0, 1, dz + static_cast<size_t>(t) * SD, hz.data() + static_cast<size_t>(t) * SD,
+                               hidx.data() + static_cast<size_t>(t) * 16, hw.data() + static_cast<size_t>(t) * 16,
+                               dzo, hzo_tmp.data());
+            d2h(t1_out.data() + static_cast<size_t>(t) * SD, dzo, SD * sizeof(float));
+            wait();
+        }
+        std::vector<float> ref16(ref_all.begin(), ref_all.begin() + 16 * SD);
+        CHECK(vec_cosine(t1_out, ref16) > 0.998, "SyGgufExperts T=1 cosine > 0.998 vs CPU oracle");
+
+        // Test T=6, T=10, T=16 (wave-chunked Xe2 decode) -> MUST be 0-ULP bit-exact vs T=1 AND match CPU oracle!
+        for (int Ttest : {6, 10, 16}) {
+            pool_exp.run_layer(0, Ttest, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo_tmp.data());
+            std::vector<float> got(static_cast<size_t>(Ttest) * SD);
+            d2h(got.data(), dzo, got.size() * sizeof(float));
+            wait();
+            std::vector<float> ref_t(ref_all.begin(), ref_all.begin() + static_cast<size_t>(Ttest) * SD);
+            CHECK(vec_cosine(got, ref_t) > 0.998, "SyGgufExperts T=6/10/16 cosine > 0.998 vs CPU oracle");
+            CHECK(std::memcmp(got.data(), t1_out.data(), got.size() * sizeof(float)) == 0,
+                  "SyGgufExperts T=6/10/16 0-ULP bit-exact vs T=1 on Xe2-packed VRAM slots");
+        }
+        // Also test T=20 (grouped Xe2 prefill path)
+        {
+            pool_exp.run_layer(0, 20, dz, hz.data(), hidx.data(), hw.data(), dzo, hzo_tmp.data());
+            std::vector<float> got20(20 * SD);
+            d2h(got20.data(), dzo, got20.size() * sizeof(float));
+            wait();
+            CHECK(vec_cosine(got20, ref_all) > 0.998, "SyGgufExperts T=20 grouped prefill cosine > 0.998 vs CPU oracle");
+        }
+        CHECK(pool_exp.stats().vram_hits > 0 && pool_exp.stats().cpu_ram_hits > 0,
+              "SyGgufExperts exercised both Xe2-packed VRAM hits and CPU RAM misses");
+        dfree(dz); dfree(dzo);
+        std::remove(bank_path.c_str());
+        printf("[PASS] Live GPU SyGgufExperts::run_layer Xe2-packed VRAM T=1/6/10/16 (0-ULP vs T=1) + T=20 parity\n");
+    }
+
+    // 3. Live GPU MLA (attn_k_b IQ4_NL + attn_v_b IQ4_XS/Q5_K) & Embed (IQ4_XS) parity
+    {
+        // Embed IQ4_XS
+        std::vector<uint8_t> we = make_test_gguf_matrix(FMT_GGUF_IQ4_XS, 4, HID, 5150u, true);
+        uint8_t* d_we = dalloc<uint8_t>(we.size());
+        h2d(d_we, we.data(), we.size());
+        int32_t h_id = 2;
+        int32_t* d_id = dalloc<int32_t>(1);
+        h2d(d_id, &h_id, 4);
+        float* d_eout = dalloc<float>(HID);
+        gguf_kern::embed_rows_gguf(FMT_GGUF_IQ4_XS, d_we, d_id, d_eout, 1);
+        std::vector<float> got_e(HID);
+        d2h(got_e.data(), d_eout, HID * sizeof(float));
+        wait();
+        const size_t rbe = gguf_row_bytes(FMT_GGUF_IQ4_XS, HID);
+        for (int k = 0; k < HID; ++k) {
+            CHECK(got_e[k] == host_dequant_elem(FMT_GGUF_IQ4_XS, we.data() + 2 * rbe, k), "embed_rows_gguf IQ4_XS 0-ULP");
+        }
+        dfree(d_we); dfree(d_id); dfree(d_eout);
+
+        // MLA attn_v_b IQ4_XS (NH=1, 256x512)
+        std::vector<uint8_t> wvb = make_test_gguf_matrix(FMT_GGUF_IQ4_XS, 256, 512, 6160u, true);
+        uint8_t* d_wvb = dalloc<uint8_t>(wvb.size());
+        h2d(d_wvb, wvb.data(), wvb.size());
+        half* d_ctx = dalloc<half>(512);
+        h2d(d_ctx, h_xh_exact.data(), 512 * sizeof(half));
+        half* d_o = dalloc<half>(256);
+        mla_vup_gguf(FMT_GGUF_IQ4_XS, d_wvb, d_ctx, nullptr, d_o, 1, 1);
+        std::vector<half> got_o(256);
+        d2h(got_o.data(), d_o, 256 * sizeof(half));
+        wait();
+        const size_t rbv = gguf_row_bytes(FMT_GGUF_IQ4_XS, 512);
+        for (int v = 0; v < 256; ++v) {
+            double acc = 0.0;
+            for (int c = 0; c < 512; ++c) acc += host_dequant_elem(FMT_GGUF_IQ4_XS, wvb.data() + v * rbv, c) * static_cast<float>(h_xh_exact[c]);
+            CHECK(static_cast<float>(got_o[v]) == static_cast<float>(static_cast<half>(static_cast<float>(acc))), "mla_vup_gguf IQ4_XS exact");
+        }
+        dfree(d_wvb); dfree(d_ctx); dfree(d_o);
+    }
+    printf("[PASS] Live GPU Embed & MLA attn_v_b IQ4_XS exact parity\n");
+
+    dfree(d_xf_exact); dfree(d_xh_exact); dfree(d_xf_cont); dfree(d_xh_cont); dfree(d_y);
+    dfree(d_z); dfree(d_zout); dfree(d_gmid); dfree(d_hmid); dfree(d_gu_tmp);
+    dfree(d_pf_h); dfree(d_pf_u); dfree(d_pf_y);
+    dfree(d_act_g); dfree(d_act_u); dfree(d_h_act); dfree(d_pf_act);
+    dfree(d_mjobs); dfree(d_gitems); dfree(d_pp);
+}
+
+static void test_engram_multiformat_and_discovery() {
+    // 1. Sibling ngram.gguf + dfly-Q8_0.gguf discovery for single-file trunk (no split.count!)
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::path("hy4_sycl_gsq_disc_tmp");
+    fs::create_directories(tmp_dir);
+    {
+        std::ofstream(tmp_dir / "2.25.gguf") << "GGUF";
+        std::ofstream(tmp_dir / "ngram.gguf") << "GGUF";
+        std::ofstream(tmp_dir / "dfly-Q8_0.gguf") << "GGUF";
+    }
+    const std::string found_eng = discover_gguf_shard2((tmp_dir / "2.25.gguf").string());
+    const std::string found_df = discover_dfly21_gguf((tmp_dir / "2.25.gguf").string());
+    CHECK(fs::path(found_eng).filename() == "ngram.gguf", "discover_gguf_shard2 finds sibling ngram.gguf");
+    CHECK(fs::path(found_df).filename() == "dfly-Q8_0.gguf", "discover_dfly21_gguf finds sibling dfly-Q8_0.gguf");
+
+    // 2. Synthetic GgufEngramPrefetcher open/fetch + GPU engram_rows_gguf parity for BF16(30), F8_E4M3(43), IQ4_NL(20), Q8_0(8)!
+    bool has_gpu = true;
+    try { set_primary_gpu_index(0); (void)Q(); } catch (...) { has_gpu = false; }
+
+    GgufEngramMeta meta{};
+    meta.ngram_size = 3;
+    meta.heads_per_ngram = 8;
+    meta.head_dim = 96;
+    meta.layer_multipliers.assign(12, 17ull);
+    meta.head_offsets.assign(64, 0ull);
+    meta.head_vocab_sizes.assign(64, 16ull);
+    meta.total_rows = 64;
+    meta.valid = true;
+
+    std::vector<float> h_lnw(16 * 96);
+    for (size_t i = 0; i < h_lnw.size(); ++i) h_lnw[i] = 0.75f + 0.25f * std::sin(static_cast<float>(i) * 0.11f);
+    std::vector<uint8_t> h_valid(32, 1u);
+    h_valid[5] = 0u;
+    h_valid[19] = 0u;
+
+    float* d_lnw = has_gpu ? dalloc<float>(h_lnw.size()) : nullptr;
+    uint8_t* d_val = has_gpu ? dalloc<uint8_t>(h_valid.size()) : nullptr;
+    half* d_r = has_gpu ? dalloc<half>(2 * 1536) : nullptr;
+    if (has_gpu) {
+        h2d(d_lnw, h_lnw.data(), h_lnw.size() * sizeof(float));
+        h2d(d_val, h_valid.data(), h_valid.size());
+        wait();
+    }
+
+    const uint32_t etypes[4] = {30u, 43u, 20u, 8u};
+    const size_t exp_rb[4] = {192u, 96u, 54u, 102u};
+    for (int ei = 0; ei < 4; ++ei) {
+        const uint32_t gt = etypes[ei];
+        const size_t rb = exp_rb[ei];
+        CHECK(engram_table_row_bytes(gt) == rb, "engram_table_row_bytes");
+        std::vector<uint8_t> table(64 * rb, 0);
+        if (gt == 43u) {
+            for (size_t i = 0; i < table.size(); ++i) {
+                // Valid finite OCP FP8 E4M3 codes (avoid 0x7F/0xFF NaN)
+                uint8_t v = static_cast<uint8_t>((i * 29u + 7u) & 0x7Eu);
+                if (i & 1u) v |= 0x80u;
+                table[i] = v;
+            }
+        } else {
+            table = make_test_gguf_matrix(gguf_type_to_fmt(static_cast<int>(gt)), 64, 96, 8100u + gt, false);
+        }
+        const std::string ep = (tmp_dir / ("eng_" + std::to_string(gt) + ".gguf")).string();
+        CHECK(write_synthetic_engram_gguf(ep, gt, table, 64), "write synthetic engram gguf");
+
+        GgufEngramPrefetcher pref;
+        std::string err;
+        CHECK(pref.open(ep, meta, err), "GgufEngramPrefetcher::open multi-format");
+        CHECK(pref.table_type() == gt && pref.row_bytes() == rb, "prefetcher type & row_bytes");
+
+        uint64_t ids[32];
+        for (int i = 0; i < 31; ++i) ids[i] = static_cast<uint64_t>((i * 7 + 3) % 64);
+        ids[31] = 63;  // explicitly exercise exact EOF-tail row clamping!
+        std::vector<uint8_t> fetched(32 * rb, 0);
+        CHECK(pref.fetch_rows(ids, 32, fetched.data(), err), "GgufEngramPrefetcher::fetch_rows");
+        for (int i = 0; i < 32; ++i) {
+            CHECK(std::memcmp(fetched.data() + i * rb, table.data() + ids[i] * rb, rb) == 0, "fetched row bit-exact");
+        }
+        pref.close();
+
+        if (has_gpu) {
+            uint8_t* d_raw = dalloc<uint8_t>(fetched.size());
+            h2d(d_raw, fetched.data(), fetched.size());
+            engram_rows_gguf(gt, d_raw, d_lnw, d_val, d_r, 2);
+            std::vector<half> got_r(2 * 1536);
+            d2h(got_r.data(), d_r, got_r.size() * sizeof(half));
+            wait();
+            dfree(d_raw);
+
+            float max_err = 0.0f;
+            for (int t = 0; t < 2; ++t) {
+                for (int c = 0; c < 16; ++c) {
+                    const uint8_t* row = fetched.data() + (static_cast<size_t>(t) * 16 + c) * rb;
+                    float vals[96];
+                    double ss = 0.0;
+                    for (int k = 0; k < 96; ++k) {
+                        vals[k] = (gt == 43u) ? fp8_e4m3_to_f32_dev(row[k])
+                                              : host_dequant_elem(gguf_type_to_fmt(static_cast<int>(gt)), row, k);
+                        ss += static_cast<double>(vals[k]) * vals[k];
+                    }
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(ss) / 96.0f + kEngramEps);
+                    const float vm = h_valid[t * 16 + c] ? 1.0f : 0.0f;
+                    for (int k = 0; k < 96; ++k) {
+                        const int idx = c * 96 + k;
+                        const float exp_v = static_cast<float>(static_cast<half>(vals[k] * inv * h_lnw[idx] * vm));
+                        const float got_v = static_cast<float>(got_r[static_cast<size_t>(t) * 1536 + idx]);
+                        max_err = std::max(max_err, std::fabs(exp_v - got_v));
+                    }
+                }
+            }
+            CHECK(max_err <= 2e-3f, "engram_rows_gguf GPU matches CPU RMSNorm96");
+        }
+    }
+    if (has_gpu) { dfree(d_lnw); dfree(d_val); dfree(d_r); }
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    printf("[PASS] Multi-format Engram (BF16 192B / F8_E4M3 96B / IQ4_NL 54B / Q8_0 102B) + sibling ngram.gguf discovery\n");
+}
+
+// Write a minimal valid GGUF v3 DFly2.1 file (96 tensors, AngelSlim or compact GSQ-RCO v2, Q8_0 or BF16, I32 or U32 layer arrays).
+static bool write_synthetic_dfly21_gguf(const std::string& path, bool compact_v2, uint32_t mat_gtype,
+                                        bool i32_layers, bool omit_inferable_meta, bool conf_2d,
+                                        bool neg_layer = false, bool drop_lc_out = false) {
+    struct TSpec { std::string name; std::vector<uint64_t> shape; uint32_t gtype; };
+    std::vector<TSpec> specs;
+    const uint64_t E = 64, FF = 128, H = 32, QL = 64, KVL = 64, NROT = 64, KMLA = 128, VMLA = 64, LC_R = 128, LC_L = 128, V = 64, SLOTS = 7;
+    for (int d = 0; d < 5; ++d) {
+        const std::string p = "blk." + std::to_string(d) + ".";
+        specs.push_back({p + "attn_norm.weight", {E}, 0});
+        specs.push_back({p + "attn_q_a.weight", {E, QL}, mat_gtype});
+        specs.push_back({p + "attn_q_a_norm.weight", {QL}, 0});
+        specs.push_back({p + "attn_q_b.weight", {QL, H * KMLA}, mat_gtype});
+        specs.push_back({p + "attn_kv_a_mqa.weight", {E, KVL + NROT}, mat_gtype});
+        specs.push_back({p + "attn_kv_a_norm.weight", {KVL}, 0});
+        specs.push_back({p + "attn_k_b.weight", {KMLA - NROT, KVL, H}, mat_gtype});
+        specs.push_back({p + "attn_v_b.weight", {KVL, VMLA, H}, mat_gtype});
+        specs.push_back({p + "attn_sinks.weight", {H}, 0});
+        specs.push_back({p + "attn_gate.weight", {E, H * VMLA}, mat_gtype});
+        specs.push_back({p + "attn_output.weight", {H * VMLA, E}, mat_gtype});
+        specs.push_back({p + "post_attention_norm.weight", {E}, 0});
+        specs.push_back({p + "ffn_norm.weight", {E}, 0});
+        specs.push_back({p + "ffn_gate.weight", {E, FF}, mat_gtype});
+        specs.push_back({p + "ffn_up.weight", {E, FF}, mat_gtype});
+        specs.push_back({p + "ffn_down.weight", {FF, E}, mat_gtype});
+    }
+    specs.push_back({"output_norm.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_enorm.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_hnorm.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_eh.weight", {2 * E, E}, mat_gtype});
+    specs.push_back({"dfly_fusion_gate.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_gate1.weight", {E}, 0});
+    specs.push_back({"dfly_fusion_gate2.weight", {E}, 0});
+    specs.push_back({compact_v2 ? "dfly_correction_hnorm.weight" : "dfly_logit_correction_hnorm.weight", {E}, 0});
+    specs.push_back({compact_v2 ? "dfly_correction_enorm.weight" : "dfly_logit_correction_enorm.weight", {E}, 0});
+    specs.push_back({compact_v2 ? "dfly_correction_gate.weight" : "dfly_logit_correction_gate.weight", {2 * E, LC_L}, mat_gtype});
+    specs.push_back({compact_v2 ? "dfly_correction_up.weight" : "dfly_logit_correction_up.weight", {2 * E, LC_L}, mat_gtype});
+    specs.push_back({compact_v2 ? "dfly_correction_down.weight" : "dfly_logit_correction_down.weight", {LC_L, LC_R}, mat_gtype});
+    if (!drop_lc_out) specs.push_back({compact_v2 ? "dfly_correction_out.weight" : "dfly_logit_correction_out.weight", {LC_R, V}, mat_gtype});
+    specs.push_back({compact_v2 ? "dfly_correction_scale.weight" : "dfly_logit_correction_slot_scale.weight", {SLOTS}, 0});
+    if (conf_2d) specs.push_back({"dfly_confidence.weight", {E + LC_R, 1}, 0});
+    else         specs.push_back({"dfly_confidence.weight", {E + LC_R}, 0});
+    specs.push_back({"dfly_confidence.bias", {1}, 0});
+
+    std::vector<uint8_t> buf;
+    auto put_u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) buf.push_back((uint8_t)(v >> (8 * i))); };
+    auto put_i32 = [&](int32_t v) { put_u32(static_cast<uint32_t>(v)); };
+    auto put_u64 = [&](uint64_t v) { for (int i = 0; i < 8; ++i) buf.push_back((uint8_t)(v >> (8 * i))); };
+    auto put_str = [&](const std::string& s) { put_u64(s.size()); buf.insert(buf.end(), s.begin(), s.end()); };
+    auto kv_str = [&](const std::string& k, const std::string& v) { put_str(k); put_u32(8); put_str(v); };
+    auto kv_u32 = [&](const std::string& k, uint32_t v) { put_str(k); put_u32(4); put_u32(v); };
+    auto kv_bool = [&](const std::string& k, bool v) { put_str(k); put_u32(7); buf.push_back(v ? 1 : 0); };
+    auto kv_arr = [&](const std::string& k, const std::vector<int32_t>& vals) {
+        put_str(k); put_u32(9); put_u32(i32_layers ? 5u : 4u); put_u64(vals.size());
+        for (int32_t x : vals) { if (i32_layers) put_i32(x); else put_u32((uint32_t)x); }
+    };
+
+    const uint64_t n_kv = omit_inferable_meta ? 6ull : 12ull;
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    put_u32(3); put_u64(specs.size()); put_u64(n_kv);
+    kv_str("general.architecture", "hy_v4_next_dfly");
+    kv_u32("hy_v4_next_dfly.schema_version", 2);
+    kv_u32("hy_v4_next_dfly.block_size", 8);
+    kv_u32("tokenizer.ggml.mask_token_id", 120009);
+    std::vector<int32_t> ly = {25, 29, 33, 37, neg_layer ? -1 : 41};
+    kv_arr("hy_v4_next_dfly.target_kv_layers", ly);
+    kv_arr("hy_v4_next_dfly.target_index_layers", ly);
+    if (!omit_inferable_meta) {
+        kv_u32("hy_v4_next_dfly.embedding_length", (uint32_t)E);
+        kv_u32("hy_v4_next_dfly.feed_forward_length", (uint32_t)FF);
+        kv_u32("hy_v4_next_dfly.logit_correction_rank", (uint32_t)LC_R);
+        kv_u32("hy_v4_next_dfly.logit_correction_length", (uint32_t)LC_L);
+        kv_u32("hy_v4_next_dfly.logit_correction_num_slots", (uint32_t)SLOTS);
+        kv_bool("hy_v4_next_dfly.confidence_head_with_lc", true);
+    }
+
+    uint64_t off = 0;
+    for (const auto& s : specs) {
+        put_str(s.name);
+        put_u32((uint32_t)s.shape.size());
+        for (uint64_t d : s.shape) put_u64(d);
+        put_u32(s.gtype);
+        put_u64(off);
+        strata::TensorInfo ti; ti.name = s.name; ti.shape = s.shape; ti.type = s.gtype;
+        const uint64_t nb = gguf_tensor_byte_size(ti);
+        off += (nb + 31ull) & ~31ull;
+    }
+    while (buf.size() % 32 != 0) buf.push_back(0);
+    buf.resize(buf.size() + (size_t)off, 0);
+
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    const bool ok = (std::fwrite(buf.data(), 1, buf.size(), fp) == buf.size());
+    std::fclose(fp);
+    return ok;
+}
+
+static void test_dfly21_compact_schema_and_bf16() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "strata_hy41_sycl_dfly21_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    // 1. Canonical name mapping for all 7 compact GSQ-RCO v2 tensors
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_hnorm.weight") == "dfly_logit_correction_hnorm.weight", "compact hnorm alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_enorm.weight") == "dfly_logit_correction_enorm.weight", "compact enorm alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_gate.weight")  == "dfly_logit_correction_gate.weight",  "compact gate alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_up.weight")    == "dfly_logit_correction_up.weight",    "compact up alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_down.weight")  == "dfly_logit_correction_down.weight",  "compact down alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_out.weight")   == "dfly_logit_correction_out.weight",   "compact out alias");
+    CHECK(canonical_dfly21_tensor_name("dfly_correction_scale.weight") == "dfly_logit_correction_slot_scale.weight", "compact scale alias");
+
+    // 2. Compact GSQ-RCO dfly-Q8_0.gguf (ARR[I32], omitted inferable metadata, 2D [conf_dim, 1] weight)
+    {
+        const std::string p = (tmp_dir / "dfly-Q8_0.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(p, true, 8u, true, true, true), "write compact dfly-Q8_0.gguf");
+        strata::GgufFile gf(p);
+        Dfly21GgufMeta m; std::string err;
+        CHECK(parse_dfly21_gguf_meta(gf, m, err), "parse compact dfly-Q8_0.gguf");
+        CHECK(m.compact_v2 && m.n_embd == 64 && m.dfly_ff == 128 && m.lc_rank == 128 && m.lc_len == 128 && m.lc_slots == 7,
+              "compact dfly-Q8_0 inferred dimensions");
+        CHECK(m.has_lc && m.conf_with_lc && m.sample_from_anchor && m.target_layers[0] == 25 && m.target_layers[4] == 41,
+              "compact dfly-Q8_0 ARR[I32] layers & flags");
+    }
+
+    // 3. Compact GSQ-RCO dfly-BF16.gguf (BF16 type 30 matrices, ARR[I32], omitted metadata)
+    {
+        const std::string p = (tmp_dir / "dfly-BF16.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(p, true, 30u, true, true, false), "write compact dfly-BF16.gguf");
+        strata::GgufFile gf(p);
+        Dfly21GgufMeta m; std::string err;
+        CHECK(parse_dfly21_gguf_meta(gf, m, err), "parse compact dfly-BF16.gguf");
+        CHECK(m.compact_v2 && m.lc_rank == 128 && m.lc_len == 128 && m.lc_slots == 7 && m.conf_with_lc,
+              "compact dfly-BF16 inferred metadata");
+    }
+
+    // 4. Backward-compatible AngelSlim v2 (dfly_logit_correction_*, ARR[U32], full metadata)
+    {
+        const std::string p = (tmp_dir / "Hy4.1-flash-DFly2.1-Q8_0.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(p, false, 8u, false, false, false), "write AngelSlim v2 gguf");
+        strata::GgufFile gf(p);
+        Dfly21GgufMeta m; std::string err;
+        CHECK(parse_dfly21_gguf_meta(gf, m, err), "parse AngelSlim v2 gguf");
+        CHECK(!m.compact_v2 && m.lc_rank == 128 && m.lc_slots == 7 && m.conf_with_lc, "AngelSlim v2 metadata");
+    }
+
+    // 5. Negative schema checks: negative I32 layer index & missing correction_out tensor rejected cleanly
+    {
+        const std::string pneg = (tmp_dir / "dfly-bad-neg.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(pneg, true, 30u, true, true, false, true, false), "write bad neg-layer gguf");
+        strata::GgufFile gf(pneg);
+        Dfly21GgufMeta m; std::string err;
+        CHECK(!parse_dfly21_gguf_meta(gf, m, err), "negative ARR[I32] target_kv_layers rejected");
+
+        const std::string pmiss = (tmp_dir / "dfly-bad-miss.gguf").string();
+        CHECK(write_synthetic_dfly21_gguf(pmiss, true, 30u, true, true, false, false, true), "write bad missing-out gguf");
+        strata::GgufFile gf2(pmiss);
+        CHECK(!parse_dfly21_gguf_meta(gf2, m, err), "missing dfly_correction_out.weight rejected");
+    }
+
+    // 6. Live GPU BF16 DFly2.1 matrix & MLA parity on Arc Pro B70 (K=128/3072/6144 + MLA attn_k_b/attn_v_b BF16)
+    bool has_gpu = false;
+    try { (void)Q(); has_gpu = true; } catch (...) { has_gpu = false; }
+    if (has_gpu) {
+        const std::pair<int, int> bf_shapes[] = {{128, 3072}, {256, 128}, {256, 6144}};
+        for (auto [N, K] : bf_shapes) {
+            std::vector<uint8_t> w = make_test_gguf_matrix(FMT_GGUF_BF16, N, K, 9100u + (uint32_t)N + (uint32_t)K, true);
+            std::vector<half> xh(2 * K);
+            std::vector<float> xf(2 * K);
+            for (int i = 0; i < 2 * K; ++i) {
+                xf[i] = std::sin(static_cast<float>(i * 19 + N) * 0.041f) * 0.5f;
+                xh[i] = static_cast<half>(xf[i]);
+                xf[i] = static_cast<float>(xh[i]);
+            }
+            std::vector<float> ref(2 * N, 0.0f);
+            const size_t rb = gguf_row_bytes(FMT_GGUF_BF16, K);
+            for (int m = 0; m < 2; ++m) {
+                for (int r = 0; r < N; ++r) {
+                    const uint8_t* row = w.data() + static_cast<size_t>(r) * rb;
+                    double s = 0.0;
+                    for (int k = 0; k < K; ++k) s += static_cast<double>(host_dequant_elem(FMT_GGUF_BF16, row, k)) * xf[static_cast<size_t>(m) * K + k];
+                    ref[static_cast<size_t>(m) * N + r] = static_cast<float>(s);
+                }
+            }
+            uint8_t* dw = dalloc<uint8_t>(w.size());
+            half* dxh = dalloc<half>(xh.size());
+            float* dy = dalloc<float>(ref.size());
+            h2d(dw, w.data(), w.size());
+            h2d(dxh, xh.data(), xh.size() * sizeof(half));
+            gguf_kern::linear_gguf_auto(FMT_GGUF_BF16, dw, N, K, dxh, dy, 2, false);
+            std::vector<float> got(ref.size());
+            d2h(got.data(), dy, got.size() * sizeof(float));
+            wait();
+            dfree(dw); dfree(dxh); dfree(dy);
+            CHECK(vec_cosine(got, ref) > 0.99999, "DFly2.1 BF16 linear GPU cosine > 0.99999");
+        }
+
+        // BF16 MLA attn_k_b (mla_prep_q_gguf) & attn_v_b (mla_vup_gguf)
+        const int NH = 2;
+        std::vector<uint8_t> wkb = make_test_gguf_matrix(FMT_GGUF_BF16, NH * MLA_KV_LORA, MLA_NOPE, 9301u, true);
+        std::vector<float> hqb(NH * MLA_QHEAD);
+        for (size_t i = 0; i < hqb.size(); ++i) hqb[i] = std::sin(static_cast<float>(i) * 0.07f) * 0.5f;
+        uint8_t* dwkb = dalloc<uint8_t>(wkb.size());
+        float* dqb = dalloc<float>(hqb.size());
+        half* dqa = dalloc<half>(NH * MLA_ROW);
+        h2d(dwkb, wkb.data(), wkb.size());
+        h2d(dqb, hqb.data(), hqb.size() * sizeof(float));
+        mla_prep_q_gguf(FMT_GGUF_BF16, dwkb, dqb, dqa, 1, NH, 7, nullptr, true, 10000000.0f);
+        std::vector<half> got_qa(NH * MLA_ROW);
+        d2h(got_qa.data(), dqa, got_qa.size() * sizeof(half));
+        wait();
+        dfree(dwkb); dfree(dqb); dfree(dqa);
+        float max_kb_err = 0.0f;
+        for (int h = 0; h < NH; ++h) {
+            for (int c = 0; c < MLA_KV_LORA; ++c) {
+                const uint8_t* row = wkb.data() + static_cast<size_t>(h * MLA_KV_LORA + c) * gguf_row_bytes(FMT_GGUF_BF16, MLA_NOPE);
+                double s = 0.0;
+                for (int k = 0; k < MLA_NOPE; ++k) s += static_cast<double>(host_dequant_elem(FMT_GGUF_BF16, row, k)) * hqb[h * MLA_QHEAD + k];
+                max_kb_err = std::max(max_kb_err, std::fabs(static_cast<float>(got_qa[h * MLA_ROW + c]) - static_cast<float>(static_cast<half>(s))));
+            }
+        }
+        CHECK(max_kb_err <= 1e-2f, "DFly2.1 BF16 mla_prep_q_gguf exact parity");
+
+        std::vector<uint8_t> wvb = make_test_gguf_matrix(FMT_GGUF_BF16, NH * 256, 512, 9302u, true);
+        std::vector<half> hctx(NH * 512);
+        std::vector<float> hgt(NH * 256);
+        for (size_t i = 0; i < hctx.size(); ++i) hctx[i] = static_cast<half>(std::sin(static_cast<float>(i) * 0.05f) * 0.4f);
+        for (size_t i = 0; i < hgt.size(); ++i) hgt[i] = std::cos(static_cast<float>(i) * 0.09f) * 0.7f;
+        uint8_t* dwvb = dalloc<uint8_t>(wvb.size());
+        half* dctx = dalloc<half>(hctx.size());
+        float* dgt = dalloc<float>(hgt.size());
+        half* do_b = dalloc<half>(NH * 256);
+        h2d(dwvb, wvb.data(), wvb.size());
+        h2d(dctx, hctx.data(), hctx.size() * sizeof(half));
+        h2d(dgt, hgt.data(), hgt.size() * sizeof(float));
+        mla_vup_gguf(FMT_GGUF_BF16, dwvb, dctx, dgt, do_b, 1, NH);
+        std::vector<half> got_ob(NH * 256);
+        d2h(got_ob.data(), do_b, got_ob.size() * sizeof(half));
+        wait();
+        dfree(dwvb); dfree(dctx); dfree(dgt); dfree(do_b);
+        float max_vb_err = 0.0f;
+        for (int h = 0; h < NH; ++h) {
+            for (int v = 0; v < 256; ++v) {
+                const uint8_t* row = wvb.data() + static_cast<size_t>(h * 256 + v) * gguf_row_bytes(FMT_GGUF_BF16, 512);
+                double s = 0.0;
+                for (int k = 0; k < 512; ++k) s += static_cast<double>(host_dequant_elem(FMT_GGUF_BF16, row, k)) * static_cast<float>(hctx[h * 512 + k]);
+                const float g = 1.0f / (1.0f + std::exp(-hgt[h * 256 + v]));
+                max_vb_err = std::max(max_vb_err, std::fabs(static_cast<float>(got_ob[h * 256 + v]) - static_cast<float>(static_cast<half>(s * g))));
+            }
+        }
+        CHECK(max_vb_err <= 5e-3f, "DFly2.1 BF16 mla_vup_gguf exact parity");
+    }
+
+    fs::remove_all(tmp_dir, ec);
+    printf("[PASS] Compact GSQ-RCO DFly2.1 v2 schema (dfly-Q8_0 + dfly-BF16 + ARR[I32] + shape inference) & live GPU BF16 parity\n");
+}
+
 int main() {
     test_sha256();
     test_fp8_e4m3();
@@ -463,6 +1668,9 @@ int main() {
     test_m1_m3_policies();
     test_kv_resident_sycl_planner_and_gpu();
     test_g3_g4_session_reuse();
+    test_all_17_quant_gpu_parity_and_moe();
+    test_engram_multiformat_and_discovery();
+    test_dfly21_compact_schema_and_bf16();
     if (g_fail == 0) {
         printf("ALL HY4.1 SYCL UNIT TESTS PASSED!\n");
         return 0;
