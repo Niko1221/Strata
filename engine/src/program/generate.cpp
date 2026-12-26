@@ -29988,14 +29988,13 @@ int main(int argc, char** argv) {
             const bool itl_eligible = itl_target_ms > 0.0 && o.batch > 0 && !piped && stages.empty() &&
                                       !o.prefill_head_alias && !(conc1 && o.no_prefill_borrow && ss.shared_kv == nullptr);
             auto itl_cap_chunk = [&](int64_t chunk) -> int64_t {
-                if (!itl_eligible || !batch_on()) return chunk;
                 const int64_t lo = itl_min_env > 0 ? itl_min_env
                                                    : std::max<int64_t>(512, strata::prefill::Prefill::stream_all_min_tokens());
                 return strata::program::busy_piece_cap(chunk, itl_target_ms, itl_rate > 0.0 ? itl_rate : kItlSeedTokS, lo, 256);
             };
             bool itl_lent_capped = false;
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
-            auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+            auto lend = [&](int64_t tokens, std::string& e, int64_t exact, bool grow_only = false) -> bool {
                 seg_lend = 0;
                 itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
@@ -30040,8 +30039,7 @@ int main(int argc, char** argv) {
                                                                                      : want_full;
                 // `exact`: a planned segment read on - the loan it was read with (what is left would size another)
                 const int64_t want_raw = exact > 0 ? std::min(exact, o.prefill_chunk) : want_seg;
-                const int64_t want = exact <= 0 ? itl_cap_chunk(want_raw) : want_raw;
-                itl_lent_capped = want < want_raw;
+                const int64_t want = exact <= 0 && itl_eligible && batch_on() ? itl_cap_chunk(want_raw) : want_raw;
                 if (want <= 0) {
                     e = "prefill: cannot lend buffers for an empty request segment";
                     return false;
@@ -30054,7 +30052,8 @@ int main(int argc, char** argv) {
                                      !o.prefill_head_alias && o.batch <= 1;
                 for (PfPart& p : pf_parts) {
                     if (p.first < 0) continue;
-                    if (!p.lent.empty()) {
+                    if (grow_only && want <= p.lent_chunk) continue;
+                    if (!grow_only && !p.lent.empty()) {
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
 #ifdef STRATA_RTX30_CUDA
@@ -30143,6 +30142,11 @@ int main(int argc, char** argv) {
                             tail_p = tail_for(want_p);
                             need_p = part_slots(p, want_p, tail_p);
                         }
+                        if (grow_only) {
+                            if (want_p <= p.lent_chunk || need_p <= 0 || need_p > lendable) continue;
+                            any = any || !p.lent.empty();
+                            if (!refill_one(p, e)) return false;
+                        }
                         if (need_p <= 0 || need_p > lendable) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
@@ -30209,8 +30213,15 @@ int main(int argc, char** argv) {
                 }
                 for (const PfPart& p : pf_parts)
                     if (p.first >= 0) seg_lend = std::max(seg_lend, p.lent_chunk);
-                if (any) res_upload();
-                if (itl_lent_capped) {
+                if (any) {
+                    const cudaError_t rc = res_upload();
+                    if (grow_only && rc != cudaSuccess) {
+                        e = std::string("prefill: updating residency after resizing the loan failed: ") + cudaGetErrorString(rc);
+                        return false;
+                    }
+                }
+                if (want < want_raw) {
+                    itl_lent_capped = seg_lend > 0 && seg_lend < want_raw;
                     int64_t n_lent = 0;
                     for (const PfPart& p : pf_parts) n_lent += (int64_t) p.lent.size();
                     std::fprintf(stderr, "strata batch: busy lend cap %lld -> %lld tokens (%lld cache slots lent, target %.0f ms)\n",
@@ -30940,12 +30951,12 @@ int main(int argc, char** argv) {
                 // stages still pipeline inside a piece, and every piece starts on the plan's grid)
                 const int64_t C = planned ? std::max<int64_t>(1, sp.chunk() / plan.chunk) * plan.chunk
                                           : std::max<int64_t>(sp.chunk(), 1);
-                const int64_t C_read = planned ? plan.chunk : C;   // what the yield test calls a chunk
                 // BYIELD <ys> with the read stopped at q (nothing in flight): the part read waits in slot ys and the
                 // read ends with e = "yield" (true); false when it cannot give way there (the read goes on).  Only
                 // where the rest is read the same way after it (more than a chunk and more than a short read left),
                 // text only, and into a slot that is not decoding.
                 auto give_way = [&](int ys, int64_t q, std::string& err) -> bool {
+                    const int64_t C_read = planned ? plan.chunk : std::max<int64_t>(sp.chunk(), 1);
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                      b0 - q > std::max<int64_t>(C_read, o.short_read);
@@ -31457,15 +31468,20 @@ int main(int argc, char** argv) {
                                      std::chrono::duration<double, std::milli>(Clock::now() - tl).count());
                     }
                 }
-                int64_t piece = piece_now();
+                const int64_t piece = piece_now();
                 if (piece <= 0) return prepare_piece(a0, b0, false) && run(a0, b0);
                 const bool itl_on = itl_eligible && !pr_on && !planned;
                 int64_t itl_pieces = 0, itl_min_seen = 0;
-                auto piece_for = [&]() -> int64_t {
-                    return itl_on ? itl_cap_chunk(piece) : piece;
+                strata::program::BusyReadPiece itl{piece, itl_lent_capped && !multi_gpu && !peer.valid()};
+                auto relend_tail = [&](int64_t remaining) -> int64_t {
+                    if (stop_req.load()) { e = "cancelled"; return 0; }
+                    if (!lend(remaining, e, 0, true)) { batch_fatal = true; return 0; }
+                    return sp.chunk();
                 };
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t pc = piece_for();
+                    const bool decoding = itl_on && batch_on();
+                    const int64_t pc = itl_on ? itl.next(decoding, b0 - q, itl_cap_chunk, relend_tail) : piece;
+                    if (pc <= 0) return false;
                     const int64_t r = std::min(b0, q + pc);
                     if (!prepare_piece(q, r, true)) return false;
                     const auto tq = Clock::now();
@@ -31477,12 +31493,12 @@ int main(int argc, char** argv) {
                         const double rate = 1000.0 * (double) piece_tokens / piece_ms;
                         itl_rate = itl_rate > 0.0 ? 0.5 * (itl_rate + rate) : rate;
                     }
-                    if (pc < piece || (itl_lent_capped && itl_on)) {   // a busy-capped piece (via lend or read_part)
+                    if (decoding && (pc < itl.chunk || itl_lent_capped)) {   // a busy-capped piece (via lend or read_part)
                         ++itl_pieces;
                         itl_min_seen = itl_min_seen > 0 ? std::min(itl_min_seen, pc) : pc;
                         if (itl_pieces == 1 || trace) {
                             std::fprintf(stderr, "strata batch: busy piece %lld of %lld tokens (chunk %lld, target %.0f ms) in %.0f ms; "
-                                                 "read rate now %.0f tok/s\n", (long long) piece_tokens, (long long) pc, (long long) piece,
+                                                 "read rate now %.0f tok/s\n", (long long) piece_tokens, (long long) pc, (long long) itl.chunk,
                                          itl_target_ms, piece_ms, itl_rate);
                             std::fflush(stderr);
                         }
