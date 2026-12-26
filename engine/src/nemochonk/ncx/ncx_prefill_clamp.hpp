@@ -10,6 +10,7 @@ namespace ncx {
 
 // Batch reads can borrow a larger workspace for one window, then give it back before decode.
 constexpr int BATCH_PREFILL_ROWS = 512;
+constexpr int SERVE_CHECKPOINT_ROWS = 4096;
 
 inline int clamp_prefill_tmax(int requested_tmax, int engine_tmax) {
     const int cap = std::max(1, engine_tmax);
@@ -35,7 +36,7 @@ inline int next_serve_prefill_chunk(int o, int n, int pre_tail, int ppc, int bas
     const int eff_ppc = std::min(std::max(1, ppc), hard_cap);
     int T = std::min(eff_ppc, rem);
     if (pre_tail > o && o + T > pre_tail) T = pre_tail - o;
-    const int to4k = 4096 - (o % 4096);
+    const int to4k = SERVE_CHECKPOINT_ROWS - (o % SERVE_CHECKPOINT_ROWS);
     if (to4k < T) T = to4k;
     if (pp_on && eff_ppc > base_tmax && T <= 8 && o + T < n && o + T != pre_tail && hard_cap >= 9) {
         T = std::min(rem, 9);

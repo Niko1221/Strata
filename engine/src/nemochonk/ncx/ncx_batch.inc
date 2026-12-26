@@ -22,7 +22,7 @@ struct NcxBatch {
     NcxBatchSampler sampler;
     Slot slots[NCX_MAX_SLOTS];
     int running = 0;
-    int borrow_limit = 0;  // larger windows trade more time between admissions for faster prefill
+    int borrow_limit = -1;  // automatic unless the caller set NCX_PP_CHUNK
     int decode_steps = 1;
 
     NcxBatch(Engine& eng, std::vector<float>& row, std::atomic<uint64_t>* stop, std::atomic<uint64_t>* pause)
@@ -34,6 +34,8 @@ struct NcxBatch {
                 const Slot& s = slots[j];
                 if (j == owner || s.active || s.reading || s.parked || s.prefix.empty()) continue;
                 discard(j, false);  // give this space to KV before restoring the hot pool
+                std::printf("BEVICT %d\n", j);
+                std::fflush(stdout);
                 return true;
             }
             return false;
@@ -145,17 +147,24 @@ struct NcxBatch {
             ncx_ckpt_restore(e, s.turn, false, i);
             reused = (int)turn.size();
         }
-        s.parked = false;
         const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         const int quantum = std::min(ncx::BATCH_PREFILL_ROWS, e.Tmax);
-        const int window_cap = std::max(quantum, borrow_limit);
+        // Preserve GEN's prefill cut when the turn fits between two checkpoints.
+        // Across a checkpoint keep the interactive bound, including after BYIELD.
+        const bool one_window = !s.parked && reused / ncx::SERVE_CHECKPOINT_ROWS == n / ncx::SERVE_CHECKPOINT_ROWS;
+        const int automatic = one_window && n - reused <= e.pp_max ? n - reused : quantum;
+        const int window_cap = std::max(quantum, borrow_limit < 0 ? automatic : borrow_limit);
+        s.parked = false;
         if (!reused && !stopped()) {
             s.prefix.clear();
             s.turn = {};
             e.trim_slot(i, std::min(n, quantum));
             e.clear_slot(i);
         }
-        if (reused) std::printf("RESUME %d\n", reused);
+        if (reused) {
+            std::printf("RESUME %d\n", reused);
+            std::fflush(stdout);  // the first forward can outlast the server's yield timer
+        }
         s.admission = seq;
         s.limit = limit;
         s.emitted = 0;

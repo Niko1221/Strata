@@ -20,7 +20,8 @@ struct Engine {
     std::atomic<uint64_t>* interrupt = nullptr;
     uint64_t interrupt_seq = 0;
     int batch_slots = NCX_MAX_SLOTS, pos = 0, prefill_slot = 0, Tmax = 512, max_ctx = 1024;
-    int borrowed = 0, budget = 1 << 20;
+    int borrowed = 0, budget = 1 << 20, pp_max = 0;
+    std::vector<int> prefill_widths;
     struct { uint64_t hits = 0, misses = 0; } tier;
     std::function<bool(int)> reclaim_idle;
     std::function<void()> on_decode;
@@ -58,6 +59,7 @@ struct Engine {
         ++tier.misses;
         decoded = batch_decode;
         if (batch_decode) widths.push_back(n);
+        else prefill_widths.push_back(n);
         for (int r = 0; r < n; ++r) {
             const int i = batch_decode ? row_slot[r] : prefill_slot;
             assert((int)history[i].size() == (batch_decode ? row_pos[r] : pos + r));
@@ -280,4 +282,24 @@ int main() {
     e.on_decode = [&] { cancel[1] = seq; };
     start(2, prompt, 1);
     assert(!b.running && !e.mapped[1] && b.slots[1].last == 79 && e.history[2] == prompt);
+
+    // A complete short turn fits the same forward as solo GEN. Splitting
+    // inside the turn changes the reduction order and can change greedy IDs.
+    e.on_decode = {};
+    e.pp_max = 4096;
+    NcxBatch native(e, scratch, cancel, pause);
+    std::vector<int> turn(1729, 52);
+    turn.insert(turn.end(), {34, 35});
+    auto read = [&](const std::vector<int>& ids) {
+        e.prefill_widths.clear();
+        native.admit(0, ++seq, stop, ids, 1, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+        assert(!e.pp_on && e.history[0] == ids);
+    };
+    read(turn);
+    assert(e.prefill_widths == std::vector<int>({1729, 2}));
+    read(std::vector<int>(8192, 57));
+    assert(e.prefill_widths == std::vector<int>(16, 512));
+    native.borrow_limit = 512;
+    read(turn);
+    assert(e.prefill_widths == std::vector<int>({512, 512, 512, 193, 2}));
 }

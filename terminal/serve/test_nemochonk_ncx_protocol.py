@@ -112,6 +112,99 @@ class Requests(FakeEngineCase):
         self.start(2)
         self.assertEqual(self._admit_during_read(1536, [76] * 768), ["0", "1"])
 
+    @mock.patch.object(server, "ADMIT_SHORT_FIRST", 0)
+    def test_yield_passes_control_to_the_request_that_can_use_it(self):
+        self.start(3)
+        e = self.engine
+        e.nemochonk_engine = True
+        e.info["byield"] = 1
+        # The older 1536-token waiter is already blocked on ctl when the
+        # 32-token request arrives. It must not take the latter's turn.
+        lock = e.ctl
+        older = threading.Event()
+        active = threading.Event()
+        local = threading.local()
+
+        def acquire(**kwargs):
+            if local.n == 1536:
+                older.set()
+            return lock.acquire(**kwargs)
+
+        def run(n):
+            local.n = n
+            for _ in e.generate([n // 32] * n, 1, {}, threading.Event()):
+                if n == 2048:
+                    active.set()
+
+        with mock.patch.object(e, "ctl", wraps=lock) as ctl, ThreadPoolExecutor(3) as pool:
+            ctl.acquire.side_effect = acquire
+            long = pool.submit(run, 2048)
+            self.assertTrue(active.wait(3))
+            medium = pool.submit(run, 1536)
+            self.assertTrue(older.wait(3))
+            short = pool.submit(run, 32)
+            for job in (long, medium, short):
+                job.result(timeout=6)
+        reads = [int(r.split()[2]) for r in self.log.read_text().splitlines() if r.startswith("BGEN")]
+        self.assertEqual(reads[:2], [2048, 32])
+
+    def test_cancel_waiter_after_two_nested_yields(self):
+        self.start(3)
+        e = self.engine
+        e.nemochonk_engine = True
+        e.info["byield"] = 1
+        lock = e.ctl
+        local = threading.local()
+        started = [threading.Event() for _ in range(3)]
+        cancels = [threading.Event() for _ in range(3)]
+        waiting, yielded = threading.Event(), threading.Event()
+
+        def acquire(**kwargs):
+            if local.i == 2:
+                waiting.set()
+                # The client leaves while blocked on admission.
+                self.assertTrue(yielded.wait(4))
+                return False
+            return lock.acquire(**kwargs)
+
+        def release():
+            lock.release()
+            if local.i == 0:
+                # Deschedule the first reader immediately after unlocking,
+                # until another reader owns ctl and has a waiter of its own.
+                self.assertTrue(waiting.wait(4))
+            elif local.i == 1:
+                cancels[2].set()
+                yielded.set()
+
+        def run(i, n):
+            local.i = i
+            result = []
+            for token in e.generate([71 + i] * n, 1, {}, cancels[i]):
+                started[i].set()
+                if token is not None:
+                    result.append(token)
+            return result
+
+        with mock.patch.object(e, "ctl", wraps=lock) as ctl, ThreadPoolExecutor(3) as pool:
+            ctl.acquire.side_effect = acquire
+            ctl.release.side_effect = release
+            try:
+                a = pool.submit(run, 0, 1536)
+                self.assertTrue(started[0].wait(3))
+                b = pool.submit(run, 1, 512)
+                self.assertTrue(started[1].wait(3))
+                c = pool.submit(run, 2, 32)
+                self.assertEqual(c.result(timeout=4), [])
+                self.assertEqual([a.result(timeout=4), b.result(timeout=4)], [[ord("o")]] * 2)
+                self.assertGreaterEqual(self.log.read_text().count("YIELD "), 2)
+                self.assertFalse(any(e.slot_busy))
+            finally:
+                for ev in cancels + [waiting, yielded]:
+                    ev.set()
+                with e.slot_cv:
+                    e.slot_cv.notify_all()
+
     def test_decode_context_exhaustion_reports_failure_and_releases_the_slot(self):
         fake = test_parallel.FAKE_BATCH.replace("nonfinite{BDONE_MS}", "context_memory{BDONE_MS}")
         with mock.patch.object(test_parallel, "FAKE_BATCH", fake):
@@ -199,6 +292,26 @@ class Requests(FakeEngineCase):
         for prompt in (list(b"no cache"), list(b"no cache + reply")):
             list(e.generate(prompt, 1, {}, threading.Event()))
         self.assertEqual([line.split()[1] for line in self.log.read_text().splitlines()], ["0", "1"])
+        self.assertFalse(any(row["held_tokens"] for row in e.slots_view()))
+
+    def test_pressure_eviction_changes_the_next_slot_pick(self):
+        # After a normal completion, the next prompt grows another slot's KV.
+        fake = test_parallel.FAKE_BATCH.replace('        f = line.split()\n        slot = int(f[1]) if',
+            '        if "99,99" in line: print("BEVICT 0", flush=True)\n        f = line.split()\n        slot = int(f[1]) if')
+        with mock.patch.object(test_parallel, "FAKE_BATCH", fake):
+            self.start(3)
+        e = self.engine
+        e.nemochonk_engine = True
+        history = [73] * 600
+        list(e.generate(history + [34, 35], 1, {}, threading.Event()))
+        e.slot_turn[0] = len(history)
+        self.assertEqual(e.slots_view()[0]["held_tokens"], 602)
+        list(e.generate([99, 99], 1, {}, threading.Event()))
+        follow = history + [81] * 26
+        self.assertEqual(e._waiting_work(len(follow), follow), len(follow))
+        self.assertEqual(e.slots_view()[0]["held_tokens"], 0)
+        list(e.generate(follow, 1, {}, threading.Event()))
+        self.assertEqual([r.split()[1] for r in self.log.read_text().splitlines() if r.startswith("BGEN")], ["0", "1", "2"])
 
     def test_image_erases_previous_slot_zero_history(self):
         self.start(2)

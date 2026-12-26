@@ -742,8 +742,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     };
 
     NcxBatch batch(e, row, q.cancel, q.yield_for);
-    // Keep the interactive bound unless the caller explicitly requested larger prefill chunks.
-    if (std::getenv("NCX_PP_CHUNK")) batch.borrow_limit = e.pp_max;
+    if (std::getenv("NCX_PP_CHUNK")) batch.borrow_limit = std::max(0, e.pp_max);
     if (const char* steps = std::getenv("NCX_BATCH_BURST")) {
         if (!std::strcmp(steps, "2") || !std::strcmp(steps, "4")) batch.decode_steps = steps[0] - '0';
     }
@@ -1139,7 +1138,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                     const int Tc = ncx::next_serve_prefill_chunk(cur, n, pre_tail, ppc, tmax, e.pp_on, e.Tcap, e.Tmax);
                     if (Tc <= 0 || round_tot + Tc > e.pp_super_T || cur + Tc > pp_main_end) break;
                     const int end_pos = cur + Tc;
-                    const bool want_ck = prefix_cache && (end_pos < n) && (end_pos % 4096 == 0 || end_pos == pre_tail);
+                    const bool want_ck = prefix_cache && (end_pos < n) && (end_pos % ncx::SERVE_CHECKPOINT_ROWS == 0 || end_pos == pre_tail);
                     rchunks.push_back(Engine::SuperChunk{round_tot, Tc, want_ck});
                     round_tot += Tc;
                     cur += Tc;
@@ -1265,7 +1264,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
             o += T;
             if (o == n) e.logits(T - 1, 1);
-            if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+            if (o < n && (o % ncx::SERVE_CHECKPOINT_ROWS == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {
                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -1422,6 +1421,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
+        if (e.pp_on) e.pp_end();
         if (batching) e.trim_slot(0);
         add_ckpt();  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's

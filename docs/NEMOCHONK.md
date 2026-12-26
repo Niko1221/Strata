@@ -12,7 +12,8 @@ strata launch --family nemochonk --model Ultra --parallel 4
 ```
 
 Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
-While the engine reads a long prompt, active replies advance between chunks of up to 512 tokens.
+When a read reaches the next 4,096-token checkpoint, active replies normally advance between
+chunks of up to 512 tokens. Shorter turns can use the same prefill window as a single request.
 If a slot is free, a waiting prompt can start at a chunk boundary when it needs at most half
 as much reading as the current prompt has left. A cached conversation counts only its new tokens.
 The long prompt resumes where it stopped. It can give way twice before it finishes reading.
@@ -25,11 +26,12 @@ for a yield or cancellation between steps and starts no extra step after 32 ms.
 With multiple slots and vision off, the engine normally reserves workspace for up to 512 rows.
 Loading a vision pack keeps the card's usual size because picture requests use that workspace
 directly. An explicit `--tmax` or `NCX_TMAX` still sets the size, subject to memory limits.
-To try larger reads, set `NCX_PP_CHUNK=4096` before starting the server. If the engine can borrow
-memory from the expert cache, it reads up to 4,096 tokens at once. Other replies can pause longer,
-and a short request can miss its chance to start before a long read finishes. Changing the chunk
-size can change the generated text. To compare with a single request, use the same chunk setting
-for both runs.
+For a turn that fits before the next checkpoint, the engine can borrow space from the expert
+cache to read the turn in one window. This avoids extra splits that can change the generated
+text. Set `NCX_PP_CHUNK=512` to limit those pauses or `NCX_PP_CHUNK=4096` to allow larger
+windows on long reads too. A larger window can delay other requests. The engine returns the
+space before it runs another slot. Different memory limits and prefill boundaries can still
+produce different replies.
 
 With two or more slots, ncx disables speculative decoding and conversation parking.
 A slot can reuse its own previous prefix, even when the next turn omits an empty thinking block.
