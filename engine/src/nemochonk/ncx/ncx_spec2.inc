@@ -225,6 +225,12 @@ struct Spec2 {
     int cn[9] = {0};
     char seen[9] = {0};
     int64_t last[9] = {0}, tick = 0;
+    // Keep confidence and acceptance feedback, but remove wall-clock jitter from
+    // window selection. Window changes also change CPU expert cache admission.
+    const bool stable_spec = [] {
+        const char* flag = std::getenv("NCX_STABLE_SPEC");
+        return flag && std::atoi(flag) != 0;
+    }();
     double mtp_draft_ms = 0.25;
     double mtp_step_ms = 0.20;
     // acceptance estimates: per source and bin = (accepted + prior*n0) / (drafted + n0)
@@ -515,7 +521,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         if (chain.back() == EOS || probs.back() < m.dcut) break;
         // Exact renewal-reward gate: include already-spent draft time in both denominators so we don't
         // under-draft when marginal verify + step cost is small relative to total cycle time.
-        const double spent_ms = 1e3 * (now_s() - t_chain0);
+        const double spent_ms = S.stable_spec ? d * S.mtp_step_ms : 1e3 * (now_s() - t_chain0);
         const double r_cur = E_cur / (S.cost(d + 1) + spent_ms);
         const double r_next = (E_cur + run_cur * q_hi) / (S.cost(d + 2) + spent_ms + S.mtp_step_ms);
         const bool probe_sz = !S.fresh(d + 2) && (run_cur >= 0.45);
@@ -523,7 +529,7 @@ static void mtp_chain(Spec2& S, int y_cur, int rem, std::vector<int>& chain, std
         const double ts = now_s();
         const int prev_tok = chain.back();
         const ncx::MtpProxyResult pr = e.mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
-        S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
+        if (!S.stable_spec) S.mtp_step_ms = 0.8 * S.mtp_step_ms + 0.2 * (1e3 * (now_s() - ts));
         chain.push_back(pr.tok);
         probs.push_back(pr.prob);
         const int bd = Spec2::prob_bin(pr.prob);
@@ -578,7 +584,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             std::vector<float> pr;
             const double t0 = now_s();
             mtp_chain(S, y_cur, budget, ch, pr);
-            const double dt = 1e3 * (now_s() - t0);
+            const double dt = S.stable_spec ? ch.size() * S.mtp_step_ms : 1e3 * (now_s() - t0);
             S.mtp_draft_ms = 0.8 * S.mtp_draft_ms + 0.2 * dt;
             mtp_cell_done = true;
             const int mtp_len = (int)ch.size();
@@ -702,7 +708,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
     if (K > 0) ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, e.st);
     e.pos = pos0 + n_acc + 1;  // the window advanced pos by K + 1: back to "after y_cur + the accepted drafts"
-    const double ms = 1e3 * (now_s() - tv0);
+    // Reuse the scheduler's initial plain-step and marginal-row estimates.
+    const double ms = S.stable_spec ? 7.5 * (1.0 + K * S.cfg.rho0) : 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
     S.measured(K + 1, ms);
     // emit: accepted drafts, then the bonus
