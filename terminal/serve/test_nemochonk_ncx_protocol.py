@@ -26,8 +26,14 @@ class Requests(FakeEngineCase):
         with mock.patch.object(test_parallel, "FAKE_BATCH", test_parallel.FAKE_BATCH.replace("257", "2")):
             self.start(2)
         self.engine.nemochonk_engine = True
-        with mock.patch.object(nemochonk_kind, "end_ids", return_value={2}):
-            server.Service(self.engine, self.svc.tok, self.svc.template)
+
+        class Tokenizer(test_parallel.ByteTokenizer):
+            def encode(self, text, parse_special=False, plain=()):
+                if parse_special and text == "</s>":
+                    return [2]
+                return super().encode(text, parse_special, plain)
+
+        server.Service(self.engine, Tokenizer(), self.svc.template)
         with mock.patch.object(self.engine, "_send", wraps=self.engine._send) as send:
             stream = self.engine.generate(list(b"hello"), 64, {}, threading.Event())
             for token in stream:
@@ -61,6 +67,37 @@ class Requests(FakeEngineCase):
         self.assertEqual([item[0] for item in replies.values()], ["ok, done."] * 2)
         rows = self.log.read_text().splitlines()
         self.assertEqual([r.split()[1] for r in rows if r.startswith("BGEN")], ["0", "1", "0"])
+
+    def test_cancel_when_the_long_read_yields_releases_its_slot(self):
+        self.start(2)
+        engine = self.engine
+        engine.nemochonk_engine = True
+        engine.info["byield"] = 1
+        cancel = threading.Event()
+        started = threading.Event()
+        parse = engine._parse_done
+
+        def cancel_on_yield(line):
+            if engine._yielded:
+                cancel.set()
+            parse(line)
+
+        def read_long():
+            for token in engine.generate(list(b"long " * 600), 4, {}, cancel):
+                started.set()
+                self.assertIsNone(token)
+
+        with mock.patch.object(engine, "_parse_done", side_effect=cancel_on_yield), \
+                mock.patch.object(engine, "_send", wraps=engine._send) as send, ThreadPoolExecutor(1) as pool:
+            long = pool.submit(read_long)
+            self.assertTrue(started.wait(5))
+            short = list(engine.generate(list(b"short"), 2, {}, threading.Event()))
+            long.result(timeout=5)
+            self.assertEqual(bytes(x for x in short if x is not None), b"ok")
+            self.assertTrue(cancel.is_set())
+            self.assertIn(mock.call("BSTOP 0"), send.call_args_list)
+            self.assertFalse(any(engine.slot_busy))
+            self.assertIsNone(engine._yielded)
 
     def test_first_request_stays_in_its_slot_as_more_arrive(self):
         self.start(4)

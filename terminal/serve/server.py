@@ -2887,7 +2887,6 @@ class StrataEngine:
                             )
                         self._yielded = None
                         yields += 1
-                        parked_read = ncx
                         self.progress, self.progress_ms = None, 0
                         self.ctl.release()
                         holding = False
@@ -2993,9 +2992,12 @@ class StrataEngine:
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if not cont:
                         self._raise_if_closed_under(self._done_finish(), cancel)   # #6055
-                    if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
-                        yielded_legs.append(self.last)
-                        continue                            # gave way: again once the shorter request is in
+                    if not cont and self._yielded is not None and self._yielded[0] == slot:
+                        parked_read = ncx
+                        if not cancel.is_set():
+                            yielded_legs.append(self.last)
+                            continue                        # gave way: again once the shorter request is in
+                        self._yielded = None
                     break
                 self.progress, self.progress_ms = None, 0
                 self.ctl.release()
@@ -3089,8 +3091,11 @@ class StrataEngine:
                     if line and line.startswith("BADM "):
                         admission_pending = line.split()[2:3] == ["1"]
                         immediate = ncx and not admission_pending and len(out) > adm_from
-                    if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
-                        phase = "slot"
+                        # A close can race YIELDED. Draining to BADM consumed the marker,
+                        # so let the slot owner discard any partial read before reuse.
+                        parked_read = ncx and asked and not admission_pending and len(out) == adm_from
+                        if admission_pending:
+                            phase = "slot"
                     elif line is None and self.gen == born and self.alive():
                         undrained = "BADM"
             except EngineDied:

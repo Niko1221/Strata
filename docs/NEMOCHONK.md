@@ -12,14 +12,19 @@ strata launch --family nemochonk --model Ultra --parallel 4
 ```
 
 Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
-The engine reads one new prompt at a time. While it reads a long prompt, it gives the active
-requests another decode step between chunks. A free slot can take a new request while others
-continue. Further requests wait. Picture requests wait for all text slots to finish and run alone.
+While the engine reads a long prompt, active replies advance between chunks of up to 256 tokens.
+If a slot is free, a waiting prompt at most half as long can start at a chunk boundary.
+The long prompt resumes where it stopped. It can give way twice before it finishes reading.
+Picture requests wait for all text slots to finish and run alone.
 
 With two or more slots, ncx disables speculative decoding and conversation parking.
 A slot can reuse its own previous prefix. Choose one slot to keep drafting and parking available.
 The setting applies to ncx packs on a single CUDA GPU with virtual memory support.
-Other engines and multi-GPU runs still use one request. This branch has no measured speedup yet.
+Other NemoChonk backends and multi-GPU runs still use one request.
+
+On CUDA, use `--kv bf16`, `--kv q8_0` or `--kv q4_0` to choose a cache format. Leave it out
+to let the engine choose. The memory plan includes the indexer keys in every format.
+The card maps memory in blocks as the prompt grows. Cancelling a read releases its blocks.
 
 ## Engine overview
 
