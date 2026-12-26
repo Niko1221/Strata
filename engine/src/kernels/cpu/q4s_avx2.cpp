@@ -17,6 +17,93 @@ namespace strata::kernels::cpu::q4s {
 
 namespace {
 #include "q4s_unpack.inl"
+
+static float q4s_reduce_avx2(const __m256* v) {
+    const __m256 v16_lo = _mm256_add_ps(v[0], v[2]);
+    const __m256 v16_hi = _mm256_add_ps(v[1], v[3]);
+    const __m256 v8 = _mm256_add_ps(v16_lo, v16_hi);
+    const __m128 v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps(v8, 1));
+    const __m128 v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+    const __m128 v1 = _mm_add_ss(v2, _mm_shuffle_ps(v2, v2, 1));
+    return _mm_cvtss_f32(v1);
+}
+
+// For one or two activations, unpack eight adjacent lanes directly into
+// registers. Lane l owns weights [8*l, 8*l+8) in the scalar reference.
+// Keep the eight FMAs, per-group scales and final butterfly in that order.
+template <int Code, int NT>
+static void dot_short(const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x,
+                      const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* book, float* out, int stride,
+                      int base) {
+    constexpr int sb = Code == 3 ? 102 : Code == 4 ? 134 : Code == 5 ? 166 : 70;
+    constexpr int bits = Code == 3 ? 2 : 4;
+    constexpr float half = Code == 3 ? 3.5f : Code == 4 ? 7.5f : 15.5f;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = wbase + size_t(r) * nsb * sb;
+        __m256 acc[NT][4]{};
+        for (int k = 0; k < nsb; ++k) {
+            const uint8_t* block = row + k * sb;
+            const auto* p = block + 6;
+            const auto dh = _mm_cvtsi32_si128(block[0] | block[1] << 8);
+            const float d = _mm_cvtss_f32(_mm_cvtph_ps(dh));
+            for (int g = 0; g < 4; ++g) {
+                __m256i lo, hi, low4, high4;
+                if constexpr (Code == 3 || Code == 7) {
+                    const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + g * 16));
+                    lo = _mm256_cvtepu16_epi32(words);
+                } else {
+                    lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + g * 32));
+                }
+                if constexpr (Code == 3 || Code == 5) {
+                    const auto* h = p + bits * 32 + g * 8;
+                    hi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(h)));
+                }
+                if constexpr (Code == 7) {
+                    // E8P has a codebook index and a sign mask per eight values.
+                    const auto ids = _mm256_and_si256(lo, _mm256_set1_epi32(255));
+                    low4 = _mm256_i32gather_epi32(reinterpret_cast<const int*>(book), ids, 8);
+                    high4 = _mm256_i32gather_epi32(reinterpret_cast<const int*>(book + 4), ids, 8);
+                }
+                const __m256 scale = _mm256_set1_ps(d * tab.div255[block[2 + g]]);
+                __m256 y[NT]{};
+#if defined(__clang__)
+#pragma unroll
+#endif
+                for (int j = 0; j < 8; ++j) {
+                    __m256 q;
+                    if constexpr (Code == 7) {
+                        const auto m = _mm256_and_si256(_mm256_srli_epi32(j < 4 ? low4 : high4, 8 * (j % 4)),
+                                                        _mm256_set1_epi32(255));
+                        // Bit j of the sign byte becomes bit 31. A zero control would
+                        // clear a positive magnitude in vpsignd, so set the low bit.
+                        const auto sign = _mm256_slli_epi32(lo, 23 - j);
+                        q = _mm256_cvtepi32_ps(_mm256_sign_epi32(m, _mm256_or_si256(sign, _mm256_set1_epi32(1))));
+                    } else {
+                        auto v = _mm256_and_si256(_mm256_srli_epi32(lo, bits * j), _mm256_set1_epi32((1 << bits) - 1));
+                        if constexpr (Code != 4) {
+                            const auto top = _mm256_and_si256(_mm256_srli_epi32(_mm256_slli_epi32(hi, bits), j),
+                                                              _mm256_set1_epi32(1 << bits));
+                            v = _mm256_or_si256(v, top);
+                        }
+                        q = _mm256_sub_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(half));
+                    }
+#if defined(__clang__)
+#pragma unroll
+#endif
+                    for (int t = 0; t < NT; ++t)
+                        y[t] = _mm256_fmadd_ps(q, _mm256_load_ps(x[t] + k * 256 + j * 32 + g * 8), y[t]);
+                }
+#if defined(__clang__)
+#pragma unroll
+#endif
+                for (int t = 0; t < NT; ++t)
+                    acc[t][g] = _mm256_fmadd_ps(scale, y[t], acc[t][g]);
+            }
+        }
+        for (int t = 0; t < NT; ++t)
+            out[size_t(t) * stride + (r - base)] = q4s_reduce_avx2(acc[t]);
+    }
+}
 }  // namespace
 
 void avx2_transpose_vec(const float* src, int K, float* dst) {
@@ -64,7 +151,23 @@ void avx2_transpose_vec(const float* src, int K, float* dst) {
 
 void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, int r1, int nsb, const float* const* x_t_ptrs,
                    int nt, const strata::q4lite::cpu::Rdna23Tables& tab, const uint8_t* e8p, float* out_base, int out_stride,
-                   int out_row_base) {
+                   int out_row_base, bool short_rows) {
+    if (short_rows && (nt == 1 || nt == 2)) {
+        auto run = [&]<int Code>() {
+            if (nt == 1) dot_short<Code, 1>(wbase, r0, r1, nsb, x_t_ptrs, tab, e8p, out_base, out_stride, out_row_base);
+            else dot_short<Code, 2>(wbase, r0, r1, nsb, x_t_ptrs, tab, e8p, out_base, out_stride, out_row_base);
+        };
+        switch (code) {
+        case 3:
+            return run.template operator()<3>();
+        case 4:
+            return run.template operator()<4>();
+        case 5:
+            return run.template operator()<5>();
+        case 7:
+            return run.template operator()<7>();
+        }
+    }
     const size_t row_bytes = static_cast<size_t>(nsb) * static_cast<size_t>(sbb);
     const bool has_half = (half != 0.0f);
     const __m256 vhalf = _mm256_set1_ps(half);
@@ -118,13 +221,7 @@ void avx2_dot_rows(int code, int sbb, float half, const uint8_t* wbase, int r0, 
             }
         }
         for (int t = 0; t < nt; ++t) {
-            const __m256 v16_lo = _mm256_add_ps(acc[t][0], acc[t][2]);
-            const __m256 v16_hi = _mm256_add_ps(acc[t][1], acc[t][3]);
-            const __m256 v8 = _mm256_add_ps(v16_lo, v16_hi);
-            const __m128 v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps(v8, 1));
-            const __m128 v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
-            const __m128 v1 = _mm_add_ss(v2, _mm_shuffle_ps(v2, v2, 1));
-            out_base[static_cast<size_t>(t) * out_stride + (r - out_row_base)] = _mm_cvtss_f32(v1);
+            out_base[static_cast<size_t>(t) * out_stride + (r - out_row_base)] = q4s_reduce_avx2(acc[t]);
         }
     }
 }
