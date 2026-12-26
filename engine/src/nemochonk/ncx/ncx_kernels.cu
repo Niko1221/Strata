@@ -693,6 +693,7 @@ void set_grouped_f16(bool) {}
 static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*, int, int, float, const uint8_t*, ExpertScratch&, cudaStream_t) { return false; }
 #else
 #include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
+#include "ncx_s60_decode.cuh"     // FP16 HFMA2 experts for sm_60 decode
 void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
@@ -868,6 +869,9 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
         if (g_probe) g_probe("x_w2");
         return;
     }
+#if !defined(STRATA_USE_HIP)
+    if (launch_expert_pairs_f16(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
+#endif
     if (g_expert_mode != 2) {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
