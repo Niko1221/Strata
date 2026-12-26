@@ -31,9 +31,32 @@ static int prefer_l0_gpu_selector(const sycl::device& d) {
     return 100;
 }
 
+std::vector<sycl::device> Engine::enumerate_l0_gpus() {
+    std::vector<sycl::device> l0, other;
+    for (const auto& plat : sycl::platform::get_platforms()) {
+        const bool is_l0 = (plat.get_backend() == sycl::backend::ext_oneapi_level_zero);
+        for (const auto& d : plat.get_devices()) {
+            if (!d.is_gpu()) continue;
+            if (is_l0) l0.push_back(d);
+            else other.push_back(d);
+        }
+    }
+    return !l0.empty() ? l0 : other;
+}
+
 Engine::Engine()
     : q(prefer_l0_gpu_selector, make_qprops()),
       qc(q.get_context(), q.get_device(), make_qprops()),
+      tgraphs(std::make_unique<TrunkGraphs>()) {
+    trunk_graph_on = std::getenv("NCSY_NO_TRUNK_GRAPH") == nullptr;
+}
+
+Engine::Engine(const sycl::device& dev, int dev_idx_, int layer_begin_, int layer_end_)
+    : q(sycl::context(dev), dev, make_qprops()),
+      dev_idx(dev_idx_),
+      layer_begin(layer_begin_),
+      layer_end(layer_end_),
+      qc(q.get_context(), dev, make_qprops()),
       tgraphs(std::make_unique<TrunkGraphs>()) {
     trunk_graph_on = std::getenv("NCSY_NO_TRUNK_GRAPH") == nullptr;
 }
@@ -130,6 +153,11 @@ void Engine::gguf_stage_expert_host(int ei, uint8_t* dst) const {
 
 void Engine::load(const Opts& op) {
     o = op;
+    dev_idx = op.dev_idx;
+    if (op.layer_begin != 0 || op.layer_end >= 0) {
+        layer_begin = op.layer_begin;
+        layer_end = op.layer_end;
+    }
     CH = o.chunk;
     // Open pack via ncx::Pack when --idx is not given (supports both .strata v3.1 and GGUF GSQ-RCO!)
     if (o.idx.empty()) {
@@ -599,6 +627,18 @@ void Engine::load(const Opts& op) {
         std::vector<int> vram_list;
         vram_list.reserve(ents.size());
         for (int i : order) {
+            if (layer_end >= 0) {
+                const int slot = i / 512;
+                bool owned = true;
+                if (slot >= 0 && slot < static_cast<int>(moe_lids.size())) {
+                    const int mlid = moe_lids[slot];
+                    owned = false;
+                    for (size_t bi = 0; bi < lids.size(); ++bi) {
+                        if (lids[bi] == mlid) { owned = owns_layer_idx(static_cast<int>(bi)); break; }
+                    }
+                }
+                if (!owned) continue;
+            }
             const size_t bb = gpu_slab_bytes(i);
             const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
             uint8_t* dst = nullptr;
@@ -742,6 +782,18 @@ void Engine::load(const Opts& op) {
             std::vector<std::pair<uint8_t*, int>> todo;
             for (; ord_pos < order.size(); ++ord_pos) {
                 const int i = order[ord_pos];
+                if (layer_end >= 0) {
+                    const int slot = i / 512;
+                    bool owned = true;
+                    if (slot >= 0 && slot < static_cast<int>(moe_lids.size())) {
+                        const int mlid = moe_lids[slot];
+                        owned = false;
+                        for (size_t bi = 0; bi < lids.size(); ++bi) {
+                            if (lids[bi] == mlid) { owned = owns_layer_idx(static_cast<int>(bi)); break; }
+                        }
+                    }
+                    if (!owned) continue;
+                }
                 const size_t bb = std::max<size_t>(ents[i].body_bytes, gpu_slab_bytes(i));
                 const size_t abb = (bb + 15) & ~static_cast<size_t>(15);
                 if (ram_bytes + abb > bud) break;
@@ -967,7 +1019,9 @@ void Engine::load(const Opts& op) {
 
 void Engine::alloc_state() {
     int gi = 0, di = 0;
-    for (int lid : lids) {
+    for (size_t bi = 0; bi < lids.size(); ++bi) {
+        if (!owns_layer_idx(static_cast<int>(bi))) continue;
+        const int lid = lids[bi];
         const std::string pf = "layers." + std::to_string(lid) + ".";
         if (is_gdp_layer(lid)) gdp_idx[lid] = gi++;
         else if (has(pf + "attention.wq.weight")) dsa_idx[lid] = di++;
@@ -1895,6 +1949,42 @@ void Engine::forward_prompt_mtp(const int32_t* ids, int n) {
     mtp_begin_request(*this, ids, n);
     if (borrowed) pp_borrow_end();
     else q.wait();
+}
+
+void Engine::forward_stage0(const int32_t* ids, int n, float* host_cur_out) {
+    cur = st_a;
+    alt = st_b;
+    st_m = st_m_base;
+    gather_embed(ids, n, emb);
+    spread3(q, emb, cur, n, D);
+    const int end_bi = (layer_end < 0) ? static_cast<int>(lids.size()) : std::min(layer_end, static_cast<int>(lids.size()));
+    for (int bi = layer_begin; bi < end_bi; ++bi) {
+        run_block(bi, n, past);
+    }
+    past += n;
+    q.memcpy(host_cur_out, cur, static_cast<size_t>(n) * 3 * D * sizeof(float)).wait();
+}
+
+void Engine::forward_stage1(const float* host_cur_in, int n, std::vector<float>* out, int nlog, bool want_logits) {
+    cur = st_a;
+    alt = st_b;
+    st_m = st_m_base;
+    q.memcpy(cur, host_cur_in, static_cast<size_t>(n) * 3 * D * sizeof(float));
+    const int end_bi = (layer_end < 0) ? static_cast<int>(lids.size()) : std::min(layer_end, static_cast<int>(lids.size()));
+    for (int bi = layer_begin; bi < end_bi; ++bi) {
+        run_block(bi, n, past);
+    }
+    past += n;
+    if (n <= 8) launch_pending_promos();
+    if (want_logits) {
+        run_readout_logits(n, std::min(nlog, std::min(n, 64)));
+    }
+    if (out) {
+        out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
+        q.memcpy(out->data(), logits, out->size() * 4).wait();
+    } else if (n > 8) {
+        q.wait();
+    }
 }
 
 void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {

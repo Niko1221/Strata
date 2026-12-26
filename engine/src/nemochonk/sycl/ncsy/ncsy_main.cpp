@@ -731,6 +731,20 @@ static int strata_entry(int argc, char** argv) {
         if (!found.empty()) { o.dmtp5 = found; o.spec = true; std::fprintf(stderr, "[ncsy] auto-detected drafter %s (DMTP-5 ON by default; pass --spec 0 to disable)\n", found.c_str()); }
     }
     try {
+        auto gpus = Engine::enumerate_l0_gpus();
+        if (gpus.size() >= 2 && std::getenv("NCSY_SINGLE_GPU") == nullptr) {
+            const int split = std::getenv("NCSY_SPLIT") ? std::atoi(std::getenv("NCSY_SPLIT")) : 20;
+            Opts o0 = o; o0.dev_idx = 0; o0.layer_begin = 0; o0.layer_end = split; o0.spec = false; o0.dmtp5.clear();
+            Opts o1 = o; o1.dev_idx = 1; o1.layer_begin = split; o1.layer_end = 40;
+            Engine E0(gpus[0], 0, 0, split);
+            Engine E1(gpus[1], 1, split, 40);
+            std::fprintf(stderr, "[ncsy] dual-GPU layer split: GPU0 %s [0..%d), GPU1 %s [%d..40)\n",
+                         gpus[0].get_info<sycl::info::device::name>().c_str(), split,
+                         gpus[1].get_info<sycl::info::device::name>().c_str(), split);
+            E0.load(o0);
+            E1.load(o1);
+            return run_serve_dual(E0, E1, so);
+        }
         Engine E;
         std::fprintf(stderr, "[ncsy] device %s\n", E.q.get_device().get_info<sycl::info::device::name>().c_str());
         E.load(o);
