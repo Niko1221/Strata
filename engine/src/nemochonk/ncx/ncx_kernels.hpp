@@ -252,11 +252,15 @@ void set_gguf_iq_experts(bool on);
 void set_iq_dedup(bool on);
 void prealloc_verify_scratch();
 #if defined(STRATA_USE_HIP)
-void set_gguf_iq_layer_codes(int c1, int c2);
+void set_gguf_iq_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs = nullptr);
 void hip_iq_init_act_buf();
 void hip_iq_dump_w2_zstat();
 int hip_r4_code_for_iq(int code);
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
+size_t hip_colw2_expert_bytes(int code);
+bool launch_repack_iq_to_colw2_hip(int code, const uint8_t* src, uint8_t* dst, cudaStream_t st);
+bool launch_colw2_hip(int code, const ExpDesc* tab, const uint8_t* const* colw2_ptrs,
+                      const int* d_ids, const int* d_pairs, int np, const float* hbuf, float* y, cudaStream_t st);
 #else
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st);
 #endif

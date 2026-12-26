@@ -1864,15 +1864,19 @@ __global__ void __launch_bounds__(256, 2) k_expert_iq_w2_r2_hip(
 #endif
 }
 
+#include "ncx_hip_colw2.cuh"
+
 // ============================================================================
 // 6. Host Dispatchers (per-layer compile-time code dispatch -> 0 runtime switch in kernels!)
 // ============================================================================
 static int g_iq_layer_c1 = 0;
 static int g_iq_layer_c2 = 0;
+static const uint8_t* const* g_iq_layer_colw2 = nullptr;
 
-inline void set_layer_codes(int c1, int c2) {
+inline void set_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs = nullptr) {
     g_iq_layer_c1 = c1;
     g_iq_layer_c2 = c2;
+    g_iq_layer_colw2 = colw2_ptrs;
 }
 
 template <int CODE>
@@ -2119,7 +2123,11 @@ inline bool try_launch_expert_pairs_iq_hip(
         }
         if (g_probe) g_probe("x_w1");
         if (mode != 1) {
-            NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_dedup_one, tab, np, sc.h, sc.y, st);
+            if (g_iq_layer_colw2 != nullptr && colw2::is_supported_code(c2)) {
+                colw2::launch_w2(c2, tab, g_iq_layer_colw2, d_ids, d_pairs, np, sc.h, sc.y, st);
+            } else {
+                NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_dedup_one, tab, np, sc.h, sc.y, st);
+            }
         }
         if (g_probe) g_probe("x_w2");
         return true;
@@ -2140,7 +2148,11 @@ inline bool try_launch_expert_pairs_iq_hip(
     if (g_probe) g_probe("x_w1");
     if (mode != 1) {
         if (g_act_buf.w2_zstat && np > 0) k_w2_zstat_hip<<<np, 256, 0, st>>>(tab, d_ids, d_pairs, sc.h, g_act_buf.w2_zstat);
-        NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_one, tab, d_ids, d_pairs, np, sc.h, sc.y, st);
+        if (g_iq_layer_colw2 != nullptr && cur_T <= 8 && colw2::is_supported_code(c2)) {
+            colw2::launch_w2(c2, tab, g_iq_layer_colw2, d_ids, d_pairs, np, sc.h, sc.y, st);
+        } else {
+            NCX_HIPIQ_SWITCH_ALL(c2, launch_w2_one, tab, d_ids, d_pairs, np, sc.h, sc.y, st);
+        }
     }
     if (g_probe) g_probe("x_w2");
     return true;

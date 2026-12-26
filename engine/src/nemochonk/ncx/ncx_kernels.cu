@@ -930,10 +930,18 @@ void launch_decode_iq_to_q8_64(int code, const uint8_t* src, int rows, int cols,
 }
 void set_iq_dedup(bool) {}
 void prealloc_verify_scratch() { (void)hipdedup::ensure_scratch(); }
-void set_gguf_iq_layer_codes(int c1, int c2) { hipiq::set_layer_codes(c1, c2); }
+void set_gguf_iq_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs) { hipiq::set_layer_codes(c1, c2, colw2_ptrs); }
 int hip_r4_code_for_iq(int code) { return hipiq::r4_code_for_iq(code); }
 int launch_repack_iq_to_r4_hip(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
     return hipiq::launch_repack_iq_to_r4(src_code, src, dst, total_blocks, st);
+}
+size_t hip_colw2_expert_bytes(int code) { return hipiq::colw2::expert_bytes(code); }
+bool launch_repack_iq_to_colw2_hip(int code, const uint8_t* src, uint8_t* dst, cudaStream_t st) {
+    return hipiq::colw2::launch_repack(code, src, dst, st);
+}
+bool launch_colw2_hip(int code, const ExpDesc* tab, const uint8_t* const* colw2_ptrs,
+                      const int* d_ids, const int* d_pairs, int np, const float* hbuf, float* y, cudaStream_t st) {
+    return hipiq::colw2::launch_w2(code, tab, colw2_ptrs, d_ids, d_pairs, np, hbuf, y, st);
 }
 #else
 #include "ncx_iq_experts.cuh"
