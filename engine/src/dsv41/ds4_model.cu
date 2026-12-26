@@ -75,6 +75,7 @@ extern "C" void ds4_busy_end();
 #include <numeric>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 
@@ -12932,10 +12933,11 @@ struct Model::Impl {
             const std::vector<int>* egs;
             size_t eg_per;
             int nk;
+            int dev_id;
             Slot sl[2];
 
-            EgPipe(Impl* m, Chunk* c_, const Run* r_, const std::vector<int>* e_, size_t ep, int nk_)
-                : self(m), cp(c_), rp(r_), egs(e_), eg_per(ep), nk(nk_) {
+            EgPipe(Impl* m, Chunk* c_, const Run* r_, const std::vector<int>* e_, size_t ep, int nk_, int dev_id_)
+                : self(m), cp(c_), rp(r_), egs(e_), eg_per(ep), nk(nk_), dev_id(dev_id_) {
                 for (int s = 0; s < 2; ++s) {
                     sl[s].batches.reserve(egs->size());
                     for (size_t i = 0; i < egs->size(); ++i) sl[s].batches.emplace_back(new EgBatch());
@@ -12957,6 +12959,13 @@ struct Model::Impl {
                 }
                 for (auto& bp : S.batches) {
                     if (bp && bp->live) {
+                        // A batch that threw inside eg_finish() after CAS'ing post 0->1 must not re-enter
+                        // eg_finish() (which spins until post == 2); wait for I/O completion and clear live instead.
+                        if (bp->post.load(std::memory_order_acquire) != 0) {
+                            try { self->eg_io.wait(*bp); } catch (...) {}
+                            bp->live = false;
+                            continue;
+                        }
                         try {
                             self->eg_finish(*bp);
                         } catch (...) {
@@ -12982,7 +12991,13 @@ struct Model::Impl {
                 try {
                     S.fut = std::async(std::launch::async, [this, &S, k, s] {
                         try {
-                            if (k >= 2) cudaEventSynchronize(cp->eg_ev[s]);
+                            if (k >= 2) {
+                                const cudaError_t sd = cudaSetDevice(dev_id);
+                                const cudaError_t ce = sd == cudaSuccess ? cudaEventSynchronize(cp->eg_ev[s]) : sd;
+                                if (ce != cudaSuccess)
+                                    throw std::runtime_error(std::string("cudaEventSynchronize failed: ") +
+                                                             cudaGetErrorString(ce));
+                            }
                             for (size_t idx = 0; idx < egs->size(); ++idx) {
                                 const int li = (*egs)[idx];
                                 self->eg_issue(rp->p0[(size_t) k], rp->T[(size_t) k], li,
@@ -13020,8 +13035,9 @@ struct Model::Impl {
                     ok = S.issued[idx] != 0;
                     if (!ok) ex = S.err;
                 }
+                const bool issued_ok = ok;
                 try {
-                    if (!ok) {
+                    if (!issued_ok) {
                         if (ex) std::rethrow_exception(ex);
                         out_err = "Engram prefetch failed";
                         return false;
@@ -13029,15 +13045,22 @@ struct Model::Impl {
                     self->eg_finish(*S.batches[idx]);
                 } catch (const std::exception& e) {
                     out_err = std::string("Engram prefetch failed: ") + e.what();
-                    return false;
+                    ok = false;
                 } catch (...) {
                     out_err = "Engram prefetch failed: unknown exception";
+                    ok = false;
+                }
+                if (!ok) {
+                    if (issued_ok && S.batches[idx] && S.batches[idx]->live) {
+                        try { self->eg_io.wait(*S.batches[idx]); } catch (...) {}
+                        S.batches[idx]->live = false;
+                    }
                     return false;
                 }
                 if (idx + 1 == egs->size() && k + 1 < nk && sl[(k + 1) & 1].k != k + 1) start(k + 1);
                 return true;
             }
-        } eg_pipe(this, &c, &run, &egs, eg_per, nk);
+        } eg_pipe(this, &c, &run, &egs, eg_per, nk, d.id);
         if (!egs.empty() && nk > 0) eg_pipe.start(0);
         for (int k = 0; k < nk; ++k) {
             if (run_yields) {
