@@ -1,9 +1,11 @@
 // hy4_gguf_quant.hip.h - Cleanroom GGUF quantization codecs and per-architecture AMD HIP / CUDA kernels for Hy4.1-Flash.
-// Supports: Q3_K(11), Q4_K(12), Q6_K(14), IQ2_XXS(16), IQ3_XXS(18), Q8_0(28), BF16(30), F16(31).
+// Supports ALL 16 GGUF weight formats: Q1_0(41), Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14),
+// IQ2_XXS(16), IQ2_XS(17), IQ3_XXS(18), IQ4_NL(20), IQ3_S(21), IQ2_S(22), IQ4_XS(23), Q8_0(28), BF16(30), F16(31),
+// plus F32(101) and multi-format Engram tables (BF16, F8_E4M3, Q8_0, IQ4_NL).
 // Strict per-architecture separation on AMD HIP:
-//   - RDNA4  (gfx120x: R9700 / RX 9070 XT) : native gfx12 Wave32 WMMA 16x16x16 (BF16-safe FP16 clamp)
-//   - RDNA3  (gfx110x: RX 7900 XT/XTX)     : native gfx11 Wave32 WMMA 16x16x16 (discrete VRAM tiling)
-//   - RDNA3.5(gfx115x: Strix Halo / 890M)  : native gfx11 Wave32 WMMA 16x16x16 (UMA bandwidth tiling)
+//   - RDNA4  (gfx120x: R9700 / RX 9070 XT) : native gfx12 Wave32 WMMA 16x16x16 (BM=64, BN=64, BF16-safe FP16 clamp)
+//   - RDNA3  (gfx110x: RX 7900 XT/XTX)     : native gfx11 Wave32 WMMA 16x16x16 (discrete VRAM BM=64, BN=64 + LDS IQ staging)
+//   - RDNA3.5(gfx115x: Strix Halo / 890M)  : native gfx11 Wave32 WMMA 16x16x16 (UMA BM=32, BN=64, low-LDS occupancy tiling)
 //   - RDNA2  (gfx103x: RX 6700/6800/6900XT) & older AMD: zero-WMMA Wave32 fdot2 LDS-tiled GEMM & grouped MoE
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
@@ -22,21 +24,30 @@ namespace hy4 {
 
 // Non-overlapping GGUF format IDs (fit in uint8_t alongside legacy .strata FMT_S1_25..FMT_S8, FMT_Q8ROW=100, FMT_F32=101).
 enum GgufFmt : int {
+    FMT_G_Q2_K    = 10,  // GGUF type 10: 256 elems,  84 B
     FMT_G_Q3_K    = 11,  // GGUF type 11: 256 elems, 110 B
     FMT_G_Q4_K    = 12,  // GGUF type 12: 256 elems, 144 B
+    FMT_G_Q5_K    = 13,  // GGUF type 13: 256 elems, 176 B
     FMT_G_Q6_K    = 14,  // GGUF type 14: 256 elems, 210 B
     FMT_G_IQ2_XXS = 16,  // GGUF type 16: 256 elems,  66 B
+    FMT_G_IQ2_XS  = 17,  // GGUF type 17: 256 elems,  74 B
     FMT_G_IQ3_XXS = 18,  // GGUF type 18: 256 elems,  98 B
+    FMT_G_IQ4_NL  = 20,  // GGUF type 20:  32 elems,  18 B
+    FMT_G_IQ3_S   = 21,  // GGUF type 21: 256 elems, 110 B
+    FMT_G_IQ2_S   = 22,  // GGUF type 22: 256 elems,  82 B
+    FMT_G_IQ4_XS  = 23,  // GGUF type 23: 256 elems, 136 B
     FMT_G_Q8_0    = 28,  // GGUF type  8:  32 elems,  34 B (mapped from 8 -> 28 to avoid colliding with legacy FMT_S8=8)
     FMT_G_BF16    = 30,  // GGUF type 30:   1 elem,    2 B
     FMT_G_F16     = 31,  // GGUF type  1:   1 elem,    2 B
+    FMT_G_Q1_0    = 41,  // GGUF type 41: 128 elems,  18 B
     FMT_G_F8_E4M3 = 43,  // GGUF type 43:   1 elem,    1 B (Engram Shard 2)
 };
 
 __host__ __device__ __forceinline__ bool is_gguf_fmt(int f) {
-    return f == FMT_G_Q3_K || f == FMT_G_Q4_K || f == FMT_G_Q6_K ||
-           f == FMT_G_IQ2_XXS || f == FMT_G_IQ3_XXS ||
-           f == FMT_G_Q8_0 || f == FMT_G_BF16 || f == FMT_G_F16;
+    return f == FMT_G_Q2_K || f == FMT_G_Q3_K || f == FMT_G_Q4_K || f == FMT_G_Q5_K || f == FMT_G_Q6_K ||
+           f == FMT_G_IQ2_XXS || f == FMT_G_IQ2_XS || f == FMT_G_IQ3_XXS ||
+           f == FMT_G_IQ4_NL || f == FMT_G_IQ3_S || f == FMT_G_IQ2_S || f == FMT_G_IQ4_XS ||
+           f == FMT_G_Q8_0 || f == FMT_G_BF16 || f == FMT_G_F16 || f == FMT_G_Q1_0;
 }
 
 inline int fmt_from_gguf_type(uint32_t gt) {
@@ -44,12 +55,20 @@ inline int fmt_from_gguf_type(uint32_t gt) {
         case 0:  return 101;  // FMT_F32
         case 1:  return FMT_G_F16;
         case 8:  return FMT_G_Q8_0;
+        case 10: return FMT_G_Q2_K;
         case 11: return FMT_G_Q3_K;
         case 12: return FMT_G_Q4_K;
+        case 13: return FMT_G_Q5_K;
         case 14: return FMT_G_Q6_K;
         case 16: return FMT_G_IQ2_XXS;
+        case 17: return FMT_G_IQ2_XS;
         case 18: return FMT_G_IQ3_XXS;
+        case 20: return FMT_G_IQ4_NL;
+        case 21: return FMT_G_IQ3_S;
+        case 22: return FMT_G_IQ2_S;
+        case 23: return FMT_G_IQ4_XS;
         case 30: return FMT_G_BF16;
+        case 41: return FMT_G_Q1_0;
         case 43: return FMT_G_F8_E4M3;
         default: return -1;
     }
@@ -57,14 +76,22 @@ inline int fmt_from_gguf_type(uint32_t gt) {
 
 __host__ __device__ __forceinline__ size_t gguf_row_bytes(int fmt, int K) {
     switch (fmt) {
+        case FMT_G_Q2_K:    return (size_t)(K / 256) * 84u;
         case FMT_G_Q3_K:    return (size_t)(K / 256) * 110u;
         case FMT_G_Q4_K:    return (size_t)(K / 256) * 144u;
+        case FMT_G_Q5_K:    return (size_t)(K / 256) * 176u;
         case FMT_G_Q6_K:    return (size_t)(K / 256) * 210u;
         case FMT_G_IQ2_XXS: return (size_t)(K / 256) * 66u;
+        case FMT_G_IQ2_XS:  return (size_t)(K / 256) * 74u;
         case FMT_G_IQ3_XXS: return (size_t)(K / 256) * 98u;
+        case FMT_G_IQ4_NL:  return (size_t)(K / 32)  * 18u;
+        case FMT_G_IQ3_S:   return (size_t)(K / 256) * 110u;
+        case FMT_G_IQ2_S:   return (size_t)(K / 256) * 82u;
+        case FMT_G_IQ4_XS:  return (size_t)(K / 256) * 136u;
         case FMT_G_Q8_0:    return (size_t)(K / 32)  * 34u;
         case FMT_G_BF16:    return (size_t)K * 2u;
         case FMT_G_F16:     return (size_t)K * 2u;
+        case FMT_G_Q1_0:    return (size_t)(K / 128) * 18u;
         case 101:           return (size_t)K * 4u;  // FMT_F32
         default:            return 0u;
     }
@@ -72,11 +99,19 @@ __host__ __device__ __forceinline__ size_t gguf_row_bytes(int fmt, int K) {
 
 __host__ __device__ __forceinline__ int gguf_block_elems(int fmt) {
     switch (fmt) {
+        case FMT_G_Q2_K:
         case FMT_G_Q3_K:
         case FMT_G_Q4_K:
+        case FMT_G_Q5_K:
         case FMT_G_Q6_K:
         case FMT_G_IQ2_XXS:
-        case FMT_G_IQ3_XXS: return 256;
+        case FMT_G_IQ2_XS:
+        case FMT_G_IQ3_XXS:
+        case FMT_G_IQ3_S:
+        case FMT_G_IQ2_S:
+        case FMT_G_IQ4_XS:  return 256;
+        case FMT_G_Q1_0:    return 128;
+        case FMT_G_IQ4_NL:
         case FMT_G_Q8_0:    return 32;
         case FMT_G_BF16:
         case FMT_G_F16:
@@ -190,29 +225,63 @@ inline const char* hip_arch_label(HipArch a) {
     }
 }
 
-// Per-architecture tuning table for GGUF kernels (distinct per GPU generation).
-struct ArchTuning {
-    int gemv_max_m;        // M <= gemv_max_m uses Wave32/sub-warp LDS-staged GEMV (exact M-independent)
-    int moe_dec_max_m;     // M <= moe_dec_max_m uses sub-warp MoE decode kernels
-    bool use_wmma_g12;     // RDNA4 gfx120x native WMMA
-    bool use_wmma_g11;     // RDNA3 / RDNA3.5 gfx11xx native WMMA
-    bool prefer_bm32_moe;  // RDNA3.5 UMA prefers tighter M-tiling for lower LDS/cache pressure
+// Per-architecture kernel path selection (strictly separated: RDNA4 != RDNA3 != RDNA3.5-UMA != RDNA2).
+enum class GgufGemmPath : int {
+    Rdna4Wmma    = 1,  // gfx120x: native gfx12 Wave32 WMMA 16x16x16 (BM=64, BN=64, BK=32)
+    Rdna3Wmma    = 2,  // gfx110x: native gfx11 Wave32 WMMA 16x16x16 discrete VRAM (BM=64, BN=64, BK=32)
+    Rdna35Uma    = 3,  // gfx115x (Strix Halo 128 GB UMA): native gfx11 Wave32 WMMA UMA-tuned (BM=32, BN=64, BK=32)
+    Rdna2Fdot2   = 4,  // gfx103x: zero-WMMA Wave32 fdot2 LDS-tiled (BM=64, BN=64, BK=32)
+    GenericFdot2 = 5,  // gfx9xx / gfx101x / CUDA fallback
 };
 
+// Per-architecture tuning table for GGUF kernels (distinct per GPU generation).
+struct ArchTuning {
+    GgufGemmPath gemm_path;
+    int gemv_max_m;           // M <= gemv_max_m uses Wave32/sub-warp LDS-staged GEMV (exact M-independent)
+    int moe_dec_max_m;        // M <= moe_dec_max_m uses sub-warp MoE decode kernels
+    int pf_gemm_bm;           // Dense prefill GEMM M-tile (64 on RDNA4/RDNA3/RDNA2, 32 on RDNA3.5 UMA)
+    int pf_moe_bm;            // Grouped MoE prefill M-tile
+    bool use_wmma_g12;        // RDNA4 gfx120x native WMMA
+    bool use_wmma_g11_rdna3;  // RDNA3 gfx110x discrete VRAM WMMA
+    bool use_wmma_g11_rdna35; // RDNA3.5 gfx115x Strix Halo UMA WMMA
+    bool use_wmma_g11;        // compatibility helper (true for RDNA3 or RDNA3.5)
+    bool prefer_bm32_moe;     // RDNA3.5 UMA prefers tighter tiling for lower LDS/cache pressure
+};
+
+inline bool gq_wmma_env_enabled() {
+#if HY4_CUDA || HY4_RDNA2
+    return false;
+#else
+    static const bool force_no_wmma = [] {
+        const char* e = std::getenv("HY4_FORCE_NO_WMMA");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return (HY4_MMA != 0) && !force_no_wmma;
+#endif
+}
+
 inline ArchTuning arch_tuning(HipArch a) {
-    const bool allow_wmma = hy4_has_wmma();
+    const bool allow_wmma = gq_wmma_env_enabled();
     switch (a) {
-        // M <= 8 dense verify/DFly2.1 backbone & M <= 16 sparse MoE (avg <= 0.5 tok/expert) are dramatically faster on
-        // bandwidth GEMV/decode than 64x64 / 32x64 WMMA prefill tiles (eliminates the M=4->M=5 +90ms cliff on Strix Halo!).
-        case HipArch::Rdna4:  return {allow_wmma ? 8 : 16, 16, allow_wmma, false,      false};
-        case HipArch::Rdna3:  return {allow_wmma ? 8 : 16, 16, false,      allow_wmma, false};
-        case HipArch::Rdna35: return {allow_wmma ? 8 : 16, 16, false,      allow_wmma, true};
-        case HipArch::Rdna2:  return {16, 16, false, false, false};
-        case HipArch::Rdna1:  return {16, 16, false, false, false};
-        case HipArch::Vega20: return {16, 16, false, false, false};
-        case HipArch::Cdna:   return {16, 16, false, false, false};
-        case HipArch::Vega10: return {16, 16, false, false, false};
-        default:              return {16, 16, false, false, false};
+        // Distinct per-arch tuning tables: RDNA4 != RDNA3 != RDNA3.5-UMA != RDNA2.
+        case HipArch::Rdna4:
+            return {allow_wmma ? GgufGemmPath::Rdna4Wmma : GgufGemmPath::Rdna2Fdot2,
+                    allow_wmma ? 8 : 16, 16, 64, 32, allow_wmma, false, false, false, false};
+        case HipArch::Rdna3:
+            return {allow_wmma ? GgufGemmPath::Rdna3Wmma : GgufGemmPath::Rdna2Fdot2,
+                    allow_wmma ? 8 : 16, 16, 64, 32, false, allow_wmma, false, allow_wmma, false};
+        case HipArch::Rdna35:
+            // Strix Halo 128 GB UMA (256 GB/s LPDDR5X): stays bandwidth-bound up to M=12 and uses BM=32 low-LDS WMMA.
+            return {allow_wmma ? GgufGemmPath::Rdna35Uma : GgufGemmPath::Rdna2Fdot2,
+                    allow_wmma ? 12 : 16, 16, 32, 32, false, false, allow_wmma, allow_wmma, true};
+        case HipArch::Rdna2:
+            return {GgufGemmPath::Rdna2Fdot2, 16, 16, 64, 32, false, false, false, false, false};
+        case HipArch::Rdna1:
+        case HipArch::Vega20:
+        case HipArch::Cdna:
+        case HipArch::Vega10:
+        default:
+            return {GgufGemmPath::GenericFdot2, 16, 16, 64, 32, false, false, false, false, false};
     }
 }
 
@@ -263,6 +332,84 @@ __device__ __forceinline__ int q3k_scale_at(const uint8_t* sc12, int is) {
     return (lo | (hi << 4)) - 32;
 }
 
+// Shared IQ codebook LDS staging (compile-time sized for dense kernels, union-sized 8 KiB max for MoE kernels).
+struct IqLdsUnion {
+    union {
+        uint64_t u64[1024];  // 8 KiB: holds iq2xxs(256), iq2xs(512), or iq2s(1024)
+        uint32_t u32[512];   // 2 KiB: holds iq3xxs(256) or iq3s(512)
+    };
+};
+
+__device__ __forceinline__ bool fmt_uses_iq64_lds(int code) {
+    return code == FMT_G_IQ2_XXS || code == FMT_G_IQ2_XS || code == FMT_G_IQ2_S;
+}
+
+__device__ __forceinline__ bool fmt_uses_iq32_lds(int code) {
+    return code == FMT_G_IQ3_XXS || code == FMT_G_IQ3_S;
+}
+
+__device__ __forceinline__ bool fmt_uses_iq_lds(int code) {
+    return fmt_uses_iq64_lds(code) || fmt_uses_iq32_lds(code);
+}
+
+__device__ __forceinline__ void load_iq_lds_runtime(int code, IqLdsUnion& s) {
+    const int tid = threadIdx.x;
+    if (code == FMT_G_IQ2_XXS) {
+        s.u64[tid] = gqtab::iq2xxs_grid[tid];
+    } else if (code == FMT_G_IQ2_XS) {
+        s.u64[tid] = gqtab::iq2xs_grid[tid];
+        s.u64[tid + 256] = gqtab::iq2xs_grid[tid + 256];
+    } else if (code == FMT_G_IQ2_S) {
+        s.u64[tid] = gqtab::iq2s_grid[tid];
+        s.u64[tid + 256] = gqtab::iq2s_grid[tid + 256];
+        s.u64[tid + 512] = gqtab::iq2s_grid[tid + 512];
+        s.u64[tid + 768] = gqtab::iq2s_grid[tid + 768];
+    } else if (code == FMT_G_IQ3_XXS) {
+        s.u32[tid] = gqtab::iq3xxs_grid[tid];
+    } else if (code == FMT_G_IQ3_S) {
+        s.u32[tid] = gqtab::iq3s_grid[tid];
+        s.u32[tid + 256] = gqtab::iq3s_grid[tid + 256];
+    }
+}
+
+template <int FMT>
+struct IqLdsConst {
+    static constexpr int N64 = (FMT == FMT_G_IQ2_XXS) ? 256 : (FMT == FMT_G_IQ2_XS) ? 512 : (FMT == FMT_G_IQ2_S) ? 1024 : 1;
+    static constexpr int N32 = (FMT == FMT_G_IQ3_XXS) ? 256 : (FMT == FMT_G_IQ3_S) ? 512 : 1;
+    static constexpr bool IS64 = (FMT == FMT_G_IQ2_XXS || FMT == FMT_G_IQ2_XS || FMT == FMT_G_IQ2_S);
+    static constexpr bool IS32 = (FMT == FMT_G_IQ3_XXS || FMT == FMT_G_IQ3_S);
+    union {
+        uint64_t u64[N64];
+        uint32_t u32[N32];
+    };
+    __device__ __forceinline__ void load_and_sync() {
+        const int tid = threadIdx.x;
+        if constexpr (FMT == FMT_G_IQ2_XXS) {
+            u64[tid] = gqtab::iq2xxs_grid[tid];
+            __syncthreads();
+        } else if constexpr (FMT == FMT_G_IQ2_XS) {
+            u64[tid] = gqtab::iq2xs_grid[tid];
+            u64[tid + 256] = gqtab::iq2xs_grid[tid + 256];
+            __syncthreads();
+        } else if constexpr (FMT == FMT_G_IQ2_S) {
+            u64[tid] = gqtab::iq2s_grid[tid];
+            u64[tid + 256] = gqtab::iq2s_grid[tid + 256];
+            u64[tid + 512] = gqtab::iq2s_grid[tid + 512];
+            u64[tid + 768] = gqtab::iq2s_grid[tid + 768];
+            __syncthreads();
+        } else if constexpr (FMT == FMT_G_IQ3_XXS) {
+            u32[tid] = gqtab::iq3xxs_grid[tid];
+            __syncthreads();
+        } else if constexpr (FMT == FMT_G_IQ3_S) {
+            u32[tid] = gqtab::iq3s_grid[tid];
+            u32[tid + 256] = gqtab::iq3s_grid[tid + 256];
+            __syncthreads();
+        }
+    }
+    __device__ __forceinline__ const uint64_t* p64() const { return IS64 ? u64 : nullptr; }
+    __device__ __forceinline__ const uint32_t* p32() const { return IS32 ? u32 : nullptr; }
+};
+
 // Decode a single weight at column `k` of row `rp` for any supported GGUF format.
 template <int FMT>
 __device__ __forceinline__ float decode_elem(const uint8_t* __restrict__ rp, int k) {
@@ -273,6 +420,22 @@ __device__ __forceinline__ float decode_elem(const uint8_t* __restrict__ rp, int
     } else if constexpr (FMT == FMT_G_Q8_0) {
         const uint8_t* blk = rp + (size_t)(k >> 5) * 34;
         return fp16_f32(ld16u(blk)) * (float)(int8_t)blk[2 + (k & 31)];
+    } else if constexpr (FMT == FMT_G_Q1_0) {
+        const uint8_t* blk = rp + (size_t)(k >> 7) * 18;
+        const int t = k & 127;
+        const float d = fp16_f32(ld16u(blk));
+        return ((blk[2 + (t >> 3)] >> (t & 7)) & 1u) ? d : -d;
+    } else if constexpr (FMT == FMT_G_Q2_K) {
+        const uint8_t* b = rp + (size_t)(k >> 8) * 84;
+        const int t = k & 255;
+        const int n = t >> 7;
+        const int rem = t & 127;
+        const int j = rem >> 5;
+        const int l = rem & 31;
+        const int is = 8 * n + 2 * j + (l >> 4);
+        const uint8_t scb = b[is];
+        const int q = (b[16 + 32 * n + l] >> (2 * j)) & 3;
+        return fp16_f32(ld16u(b + 80)) * (float)(scb & 0xFu) * (float)q - fp16_f32(ld16u(b + 82)) * (float)(scb >> 4);
     } else if constexpr (FMT == FMT_G_Q4_K) {
         const uint8_t* b = rp + (size_t)(k >> 8) * 144;
         const int t = k & 255;
@@ -283,6 +446,17 @@ __device__ __forceinline__ float decode_elem(const uint8_t* __restrict__ rp, int
         const uint8_t qb = b[16 + ((ib >> 1) << 5) + r];
         const int q = (ib & 1) ? (qb >> 4) : (qb & 0xF);
         return fp16_f32(ld16u(b)) * (float)sc * (float)q - fp16_f32(ld16u(b + 2)) * (float)mn;
+    } else if constexpr (FMT == FMT_G_Q5_K) {
+        const uint8_t* b = rp + (size_t)(k >> 8) * 176;
+        const int t = k & 255;
+        const int ib = t >> 5;
+        const int r = t & 31;
+        uint8_t sc, mn;
+        q4k_sc_min(ib, b + 4, sc, mn);
+        const uint8_t qb = b[48 + ((ib >> 1) << 5) + r];
+        const int qlo = (ib & 1) ? (qb >> 4) : (qb & 0xF);
+        const int qhi = ((b[16 + r] >> ib) & 1) << 4;
+        return fp16_f32(ld16u(b)) * (float)sc * (float)(qlo | qhi) - fp16_f32(ld16u(b + 2)) * (float)mn;
     } else if constexpr (FMT == FMT_G_Q6_K) {
         const uint8_t* b = rp + (size_t)(k >> 8) * 210;
         const int t = k & 255;
@@ -322,6 +496,28 @@ __device__ __forceinline__ float decode_elem(const uint8_t* __restrict__ rp, int
         const uint32_t sgn = ksigns_even8(aux >> (7 * l));
         const float mag = (float)((gval >> (8 * j)) & 0xFFu);
         return ((sgn >> j) & 1u) ? -db * mag : db * mag;
+    } else if constexpr (FMT == FMT_G_IQ2_XS) {
+        const uint8_t* b = rp + (size_t)(k >> 8) * 74;
+        const int t = k & 255;
+        const int ib = t >> 5, l = (t >> 3) & 3, j = t & 7;
+        const uint8_t sc_n = (l < 2) ? (b[66 + ib] & 0xFu) : (b[66 + ib] >> 4);
+        const float db = fp16_f32(ld16u(b)) * (0.5f + (float)sc_n) * 0.25f;
+        const uint16_t v = ld16u(b + 2 + (ib * 4 + l) * 2);
+        const uint64_t gval = gqtab::iq2xs_grid[v & 511u];
+        const uint32_t sgn = ksigns_even8(v >> 9);
+        const float mag = (float)((gval >> (8 * j)) & 0xFFu);
+        return ((sgn >> j) & 1u) ? -db * mag : db * mag;
+    } else if constexpr (FMT == FMT_G_IQ2_S) {
+        const uint8_t* b = rp + (size_t)(k >> 8) * 82;
+        const int t = k & 255;
+        const int ib = t >> 5, l = (t >> 3) & 3, j = t & 7;
+        const uint8_t sc_n = (l < 2) ? (b[74 + ib] & 0xFu) : (b[74 + ib] >> 4);
+        const float db = fp16_f32(ld16u(b)) * (0.5f + (float)sc_n) * 0.25f;
+        const uint32_t idx = (uint32_t)b[2 + ib * 4 + l] | (((uint32_t)b[66 + ib] << (8 - 2 * l)) & 0x300u);
+        const uint64_t gval = gqtab::iq2s_grid[idx];
+        const uint32_t sgn = (uint32_t)b[34 + ib * 4 + l];
+        const float mag = (float)((gval >> (8 * j)) & 0xFFu);
+        return ((sgn >> j) & 1u) ? -db * mag : db * mag;
     } else if constexpr (FMT == FMT_G_IQ3_XXS) {
         const uint8_t* b = rp + (size_t)(k >> 8) * 98;
         const int t = k & 255;
@@ -333,6 +529,32 @@ __device__ __forceinline__ float decode_elem(const uint8_t* __restrict__ rp, int
         const uint32_t g32 = gqtab::iq3xxs_grid[qidx];
         const float mag = (float)((g32 >> (8 * (j & 3))) & 0xFFu);
         return ((sgn >> j) & 1u) ? -db * mag : db * mag;
+    } else if constexpr (FMT == FMT_G_IQ3_S) {
+        const uint8_t* b = rp + (size_t)(k >> 8) * 110;
+        const int t = k & 255;
+        const int ib = t >> 5, l = (t >> 3) & 3, j = t & 7;
+        const int sc_n = (int)((b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu);
+        const float db = fp16_f32(ld16u(b)) * (float)(1 + 2 * sc_n);
+        const uint32_t qh = (uint32_t)b[66 + ib];
+        const uint32_t idx = (uint32_t)b[2 + ib * 8 + l * 2 + (j >> 2)] | ((qh << (8 - 2 * l - (j >> 2))) & 256u);
+        const uint32_t g32 = gqtab::iq3s_grid[idx];
+        const uint32_t sgn = (uint32_t)b[74 + ib * 4 + l];
+        const float mag = (float)((g32 >> (8 * (j & 3))) & 0xFFu);
+        return ((sgn >> j) & 1u) ? -db * mag : db * mag;
+    } else if constexpr (FMT == FMT_G_IQ4_NL) {
+        const uint8_t* blk = rp + (size_t)(k >> 5) * 18;
+        const int r = k & 31;
+        const uint8_t qb = (r < 16) ? (blk[2 + r] & 0xFu) : (blk[2 + r - 16] >> 4);
+        return fp16_f32(ld16u(blk)) * (float)gqtab::kvalues_iq4nl[qb];
+    } else if constexpr (FMT == FMT_G_IQ4_XS) {
+        const uint8_t* b = rp + (size_t)(k >> 8) * 136;
+        const int t = k & 255;
+        const int ib = t >> 5, r = t & 31;
+        const int ls = (int)((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | (int)(((ld16u(b + 2) >> (2 * ib)) & 3u) << 4);
+        const float dl = fp16_f32(ld16u(b)) * (float)(ls - 32);
+        const uint8_t* qp = b + 8 + ib * 16;
+        const uint8_t qb = (r < 16) ? (qp[r] & 0xFu) : (qp[r - 16] >> 4);
+        return dl * (float)gqtab::kvalues_iq4nl[qb];
     } else {
         return 0.0f;
     }
@@ -375,6 +597,34 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
             w[j]     = d * (float)(int8_t)((q0 >> (8 * j)) & 0xFFu);
             w[j + 4] = d * (float)(int8_t)((q1 >> (8 * j)) & 0xFFu);
         }
+    } else if constexpr (FMT == FMT_G_Q1_0) {
+        const uint8_t* blk = rp + (size_t)(sb_idx * 2 + (lane >> 4)) * 18;
+        const float d = fp16_f32(ld16u(blk));
+        const uint8_t bits = blk[2 + (lane & 15)];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            w[j] = ((bits >> j) & 1u) ? d : -d;
+        }
+    } else if constexpr (FMT == FMT_G_Q2_K) {
+        const uint8_t* b = rp + (size_t)sb_idx * 84;
+        const int n = ib >> 2;
+        const int j32 = ib & 3;
+        const int l0 = l * 8;
+        const int is = (ib << 1) | (l >> 1);
+        const uint8_t scb = b[is];
+        const float ds = fp16_f32(ld16u(b + 80)) * (float)(scb & 0xFu);
+        const float dm = fp16_f32(ld16u(b + 82)) * (float)(scb >> 4);
+        const uint8_t* qs = b + 16 + n * 32 + l0;
+        const uint32_t u0 = ld32u(qs);
+        const uint32_t u1 = ld32u(qs + 4);
+        const int sh = 2 * j32;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q0 = (int)((u0 >> (8 * j + sh)) & 3u);
+            const int q1 = (int)((u1 >> (8 * j + sh)) & 3u);
+            w[j]     = fmaf(ds, (float)q0, -dm);
+            w[j + 4] = fmaf(ds, (float)q1, -dm);
+        }
     } else if constexpr (FMT == FMT_G_Q4_K) {
         const uint8_t* b = rp + (size_t)sb_idx * 144;
         uint8_t sc, mn;
@@ -389,6 +639,24 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
         for (int j = 0; j < 4; ++j) {
             const int q0 = (int)((u0 >> (8 * j + sh)) & 0xFu);
             const int q1 = (int)((u1 >> (8 * j + sh)) & 0xFu);
+            w[j]     = fmaf(ds, (float)q0, -dm);
+            w[j + 4] = fmaf(ds, (float)q1, -dm);
+        }
+    } else if constexpr (FMT == FMT_G_Q5_K) {
+        const uint8_t* b = rp + (size_t)sb_idx * 176;
+        uint8_t sc, mn;
+        q4k_sc_min(ib, b + 4, sc, mn);
+        const float ds = fp16_f32(ld16u(b)) * (float)sc;
+        const float dm = fp16_f32(ld16u(b + 2)) * (float)mn;
+        const uint8_t* qs = b + 48 + ((ib >> 1) << 5) + l * 8;
+        const uint8_t* qh = b + 16 + l * 8;
+        const uint32_t u0 = ld32u(qs), u1 = ld32u(qs + 4);
+        const uint32_t h0 = ld32u(qh), h1 = ld32u(qh + 4);
+        const int sh = (ib & 1) ? 4 : 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q0 = (int)((u0 >> (8 * j + sh)) & 0xFu) | (int)(((h0 >> (8 * j + ib)) & 1u) << 4);
+            const int q1 = (int)((u1 >> (8 * j + sh)) & 0xFu) | (int)(((h1 >> (8 * j + ib)) & 1u) << 4);
             w[j]     = fmaf(ds, (float)q0, -dm);
             w[j + 4] = fmaf(ds, (float)q1, -dm);
         }
@@ -455,6 +723,38 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
             w[j]     = (((sgn >> j) & 1u)       ? -db : db) * m0;
             w[j + 4] = (((sgn >> (j + 4)) & 1u) ? -db : db) * m1;
         }
+    } else if constexpr (FMT == FMT_G_IQ2_XS) {
+        const uint8_t* b = rp + (size_t)sb_idx * 74;
+        const uint8_t sc_n = (l < 2) ? (b[66 + ib] & 0xFu) : (b[66 + ib] >> 4);
+        const float db = fp16_f32(ld16u(b)) * (0.5f + (float)sc_n) * 0.25f;
+        const uint16_t v = ld16u(b + 2 + (ib * 4 + l) * 2);
+        const uint64_t gval = iq2_tab ? iq2_tab[v & 511u] : gqtab::iq2xs_grid[v & 511u];
+        const uint32_t g0 = (uint32_t)gval;
+        const uint32_t g1 = (uint32_t)(gval >> 32);
+        const uint32_t sgn = ksigns_even8(v >> 9);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float m0 = (float)((g0 >> (8 * j)) & 0xFFu);
+            const float m1 = (float)((g1 >> (8 * j)) & 0xFFu);
+            w[j]     = (((sgn >> j) & 1u)       ? -db : db) * m0;
+            w[j + 4] = (((sgn >> (j + 4)) & 1u) ? -db : db) * m1;
+        }
+    } else if constexpr (FMT == FMT_G_IQ2_S) {
+        const uint8_t* b = rp + (size_t)sb_idx * 82;
+        const uint8_t sc_n = (l < 2) ? (b[74 + ib] & 0xFu) : (b[74 + ib] >> 4);
+        const float db = fp16_f32(ld16u(b)) * (0.5f + (float)sc_n) * 0.25f;
+        const uint32_t idx = (uint32_t)b[2 + ib * 4 + l] | (((uint32_t)b[66 + ib] << (8 - 2 * l)) & 0x300u);
+        const uint64_t gval = iq2_tab ? iq2_tab[idx] : gqtab::iq2s_grid[idx];
+        const uint32_t g0 = (uint32_t)gval;
+        const uint32_t g1 = (uint32_t)(gval >> 32);
+        const uint32_t sgn = (uint32_t)b[34 + ib * 4 + l];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float m0 = (float)((g0 >> (8 * j)) & 0xFFu);
+            const float m1 = (float)((g1 >> (8 * j)) & 0xFFu);
+            w[j]     = (((sgn >> j) & 1u)       ? -db : db) * m0;
+            w[j + 4] = (((sgn >> (j + 4)) & 1u) ? -db : db) * m1;
+        }
     } else if constexpr (FMT == FMT_G_IQ3_XXS) {
         const uint8_t* b = rp + (size_t)sb_idx * 98;
         const uint32_t aux = ld32u(b + 66 + ib * 4);
@@ -470,24 +770,132 @@ __device__ __forceinline__ void decode_8_f32(const uint8_t* __restrict__ rp, int
             w[j]     = (((sgn >> j) & 1u)       ? -db : db) * m0;
             w[j + 4] = (((sgn >> (j + 4)) & 1u) ? -db : db) * m1;
         }
+    } else if constexpr (FMT == FMT_G_IQ3_S) {
+        const uint8_t* b = rp + (size_t)sb_idx * 110;
+        const int sc_n = (int)((b[106 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu);
+        const float db = fp16_f32(ld16u(b)) * (float)(1 + 2 * sc_n);
+        const uint32_t qh = (uint32_t)b[66 + ib];
+        const uint16_t qpair = ld16u(b + 2 + ib * 8 + l * 2);
+        const uint32_t i1 = (uint32_t)(qpair & 0xFFu) | ((qh << (8 - 2 * l)) & 256u);
+        const uint32_t i2 = (uint32_t)(qpair >> 8)    | ((qh << (7 - 2 * l)) & 256u);
+        const uint32_t g0 = iq3_tab ? iq3_tab[i1] : gqtab::iq3s_grid[i1];
+        const uint32_t g1 = iq3_tab ? iq3_tab[i2] : gqtab::iq3s_grid[i2];
+        const uint32_t sgn = (uint32_t)b[74 + ib * 4 + l];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float m0 = (float)((g0 >> (8 * j)) & 0xFFu);
+            const float m1 = (float)((g1 >> (8 * j)) & 0xFFu);
+            w[j]     = (((sgn >> j) & 1u)       ? -db : db) * m0;
+            w[j + 4] = (((sgn >> (j + 4)) & 1u) ? -db : db) * m1;
+        }
+    } else if constexpr (FMT == FMT_G_IQ4_NL) {
+        const uint8_t* blk = rp + (size_t)(sb_idx * 8 + ib) * 18;
+        const float d = fp16_f32(ld16u(blk));
+        const uint8_t* qp = blk + 2 + (l & 1) * 8;
+        const int sh = (l >= 2) ? 4 : 0;
+        const uint32_t u0 = ld32u(qp), u1 = ld32u(qp + 4);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            w[j]     = d * (float)gqtab::kvalues_iq4nl[(u0 >> (8 * j + sh)) & 0xFu];
+            w[j + 4] = d * (float)gqtab::kvalues_iq4nl[(u1 >> (8 * j + sh)) & 0xFu];
+        }
+    } else if constexpr (FMT == FMT_G_IQ4_XS) {
+        const uint8_t* b = rp + (size_t)sb_idx * 136;
+        const int ls = (int)((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xFu) | (int)(((ld16u(b + 2) >> (2 * ib)) & 3u) << 4);
+        const float dl = fp16_f32(ld16u(b)) * (float)(ls - 32);
+        const uint8_t* qp = b + 8 + ib * 16 + (l & 1) * 8;
+        const int sh = (l >= 2) ? 4 : 0;
+        const uint32_t u0 = ld32u(qp), u1 = ld32u(qp + 4);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            w[j]     = dl * (float)gqtab::kvalues_iq4nl[(u0 >> (8 * j + sh)) & 0xFu];
+            w[j + 4] = dl * (float)gqtab::kvalues_iq4nl[(u1 >> (8 * j + sh)) & 0xFu];
+        }
     } else {
 #pragma unroll
         for (int j = 0; j < 8; ++j) w[j] = 0.0f;
     }
 }
 
+template <int FMT>
+__device__ __forceinline__ bool can_fast_decode8(int k0, int lk, int K) {
+    if (k0 + lk + 8 > K) return false;
+    if constexpr (FMT == FMT_G_BF16 || FMT == FMT_G_F16 || FMT == FMT_G_Q8_0 || FMT == FMT_G_IQ4_NL) return true;
+    else if constexpr (FMT == FMT_G_Q1_0) return ((k0 & ~127) + 128) <= K;
+    else return ((k0 & ~255) + 256) <= K;
+}
+
+struct F8 { float v[8]; };
+
+// Single-copy runtime-format 8-element decoder (noinline prevents 16x IR explosion across MoE/MTP/MLA kernels,
+// returns F8 in 8 VGPRs with zero stack/scratch spill and higher occupancy across all AMD RDNA archs).
+static __device__ __noinline__ F8 decode_8_f32_sw_val(int code, const uint8_t* rp, int sb_idx, int lane,
+                                                      const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
+    F8 out;
+    switch (code) {
+        case FMT_G_Q1_0:    decode_8_f32<FMT_G_Q1_0>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_Q2_K:    decode_8_f32<FMT_G_Q2_K>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_Q3_K:    decode_8_f32<FMT_G_Q3_K>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_Q4_K:    decode_8_f32<FMT_G_Q4_K>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_Q5_K:    decode_8_f32<FMT_G_Q5_K>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_Q6_K:    decode_8_f32<FMT_G_Q6_K>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_IQ2_XXS: decode_8_f32<FMT_G_IQ2_XXS>(rp, sb_idx, lane, out.v, iq2_tab, iq3_tab); break;
+        case FMT_G_IQ2_XS:  decode_8_f32<FMT_G_IQ2_XS>(rp, sb_idx, lane, out.v, iq2_tab, iq3_tab); break;
+        case FMT_G_IQ2_S:   decode_8_f32<FMT_G_IQ2_S>(rp, sb_idx, lane, out.v, iq2_tab, iq3_tab); break;
+        case FMT_G_IQ3_XXS: decode_8_f32<FMT_G_IQ3_XXS>(rp, sb_idx, lane, out.v, iq2_tab, iq3_tab); break;
+        case FMT_G_IQ3_S:   decode_8_f32<FMT_G_IQ3_S>(rp, sb_idx, lane, out.v, iq2_tab, iq3_tab); break;
+        case FMT_G_IQ4_NL:  decode_8_f32<FMT_G_IQ4_NL>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_IQ4_XS:  decode_8_f32<FMT_G_IQ4_XS>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_Q8_0:    decode_8_f32<FMT_G_Q8_0>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_BF16:    decode_8_f32<FMT_G_BF16>(rp, sb_idx, lane, out.v); break;
+        case FMT_G_F16:     decode_8_f32<FMT_G_F16>(rp, sb_idx, lane, out.v); break;
+        default:
+#pragma unroll
+            for (int i = 0; i < 8; ++i) out.v[i] = 0.f;
+            break;
+    }
+    return out;
+}
+
+__device__ __forceinline__ void decode_8_f32_sw(int code, const uint8_t* rp, int sb_idx, int lane, float (&w)[8],
+                                                const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
+    const F8 r = decode_8_f32_sw_val(code, rp, sb_idx, lane, iq2_tab, iq3_tab);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = r.v[i];
+}
+
+static __device__ __noinline__ float decode_elem_sw(int code, const uint8_t* rp, int k) {
+    switch (code) {
+        case FMT_G_Q1_0:    return decode_elem<FMT_G_Q1_0>(rp, k);
+        case FMT_G_Q2_K:    return decode_elem<FMT_G_Q2_K>(rp, k);
+        case FMT_G_Q3_K:    return decode_elem<FMT_G_Q3_K>(rp, k);
+        case FMT_G_Q4_K:    return decode_elem<FMT_G_Q4_K>(rp, k);
+        case FMT_G_Q5_K:    return decode_elem<FMT_G_Q5_K>(rp, k);
+        case FMT_G_Q6_K:    return decode_elem<FMT_G_Q6_K>(rp, k);
+        case FMT_G_IQ2_XXS: return decode_elem<FMT_G_IQ2_XXS>(rp, k);
+        case FMT_G_IQ2_XS:  return decode_elem<FMT_G_IQ2_XS>(rp, k);
+        case FMT_G_IQ2_S:   return decode_elem<FMT_G_IQ2_S>(rp, k);
+        case FMT_G_IQ3_XXS: return decode_elem<FMT_G_IQ3_XXS>(rp, k);
+        case FMT_G_IQ3_S:   return decode_elem<FMT_G_IQ3_S>(rp, k);
+        case FMT_G_IQ4_NL:  return decode_elem<FMT_G_IQ4_NL>(rp, k);
+        case FMT_G_IQ4_XS:  return decode_elem<FMT_G_IQ4_XS>(rp, k);
+        case FMT_G_Q8_0:    return decode_elem<FMT_G_Q8_0>(rp, k);
+        case FMT_G_BF16:    return decode_elem<FMT_G_BF16>(rp, k);
+        case FMT_G_F16:     return decode_elem<FMT_G_F16>(rp, k);
+        default: return 0.f;
+    }
+}
+
 // =================================================================================================
-// 1. Dense Linear GEMV (M <= 16, handles K multiple of 32 for Q8_0/BF16/F16 and K multiple of 256 for K/IQ)
+// 1. Dense Linear GEMV (M <= 16, handles K multiple of 32/128/256)
 // =================================================================================================
 template <int FMT, int MT>
 __global__ void __launch_bounds__(256) k_gguf_gemv(const uint8_t* __restrict__ W, int N, int K,
                                                     const __half* __restrict__ X, float* __restrict__ Y, int M) {
-    __shared__ uint64_t s_iq2[FMT == FMT_G_IQ2_XXS ? 256 : 1];
-    __shared__ uint32_t s_iq3[FMT == FMT_G_IQ3_XXS ? 256 : 1];
-    if constexpr (FMT == FMT_G_IQ2_XXS) { s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x]; __syncthreads(); }
-    if constexpr (FMT == FMT_G_IQ3_XXS) { s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x]; __syncthreads(); }
-    const uint64_t* iq2p = (FMT == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
-    const uint32_t* iq3p = (FMT == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
+    __shared__ IqLdsConst<FMT> s_iq;
+    s_iq.load_and_sync();
+    const uint64_t* iq2p = s_iq.p64();
+    const uint32_t* iq3p = s_iq.p32();
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + wave;
     if (row >= N) return;
@@ -522,7 +930,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemv(const uint8_t* __restrict__ W
         const int rem0 = nsb * 256;
         if (rem0 < K) {
             for (int k = rem0 + lane; k < K; k += 32) {
-                const float wv = decode_elem<FMT>(rp, k);
+                const float wv = decode_elem_sw(FMT, rp, k);
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     if (m0 + m < M) acc[m] += wv * __half2float(X[(size_t)(m0 + m) * K + k]);
@@ -540,9 +948,10 @@ __global__ void __launch_bounds__(256) k_gguf_gemv(const uint8_t* __restrict__ W
 }
 
 // =================================================================================================
-// 2. Dense Linear Prefill GEMM (M > 16): Strict Per-Architecture Paths
-//    - RDNA4  (gfx120x): native gfx12 Wave32 WMMA 16x16x16 (BF16-safe FP16 clamp)
-//    - RDNA3  (gfx110x) & RDNA3.5 (gfx115x): native gfx11 Wave32 WMMA 16x16x16
+// 2. Dense Linear Prefill GEMM (M > gemv_max_m): Strict Per-Architecture Paths
+//    - RDNA4  (gfx120x): native gfx12 Wave32 WMMA 16x16x16 (BM=64, BN=64, BF16-safe FP16 clamp)
+//    - RDNA3  (gfx110x): native gfx11 Wave32 WMMA 16x16x16 (BM=64, BN=64 discrete VRAM)
+//    - RDNA3.5(gfx115x): native gfx11 Wave32 WMMA 16x16x16 (BM=32, BN=64 Strix Halo UMA)
 //    - RDNA2  (gfx103x) & generic: Wave32 fdot2 LDS-tiled 64x64 GEMM (ZERO WMMA instructions)
 // =================================================================================================
 
@@ -552,12 +961,10 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_fdot2(const uint8_t* __restri
                                                           const __half* __restrict__ X, float* __restrict__ Y, int M) {
     __shared__ uint32_t As[16][65];
     __shared__ uint32_t Bs[16][65];
-    __shared__ uint64_t s_iq2[FMT == FMT_G_IQ2_XXS ? 256 : 1];
-    __shared__ uint32_t s_iq3[FMT == FMT_G_IQ3_XXS ? 256 : 1];
-    if constexpr (FMT == FMT_G_IQ2_XXS) { s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x]; __syncthreads(); }
-    if constexpr (FMT == FMT_G_IQ3_XXS) { s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x]; __syncthreads(); }
-    const uint64_t* iq2p = (FMT == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
-    const uint32_t* iq3p = (FMT == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
+    __shared__ IqLdsConst<FMT> s_iq;
+    s_iq.load_and_sync();
+    const uint64_t* iq2p = s_iq.p64();
+    const uint32_t* iq3p = s_iq.p32();
     const int tid = threadIdx.x;
     const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
     const int ty = tid >> 4, tx = tid & 15;
@@ -591,11 +998,10 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_fdot2(const uint8_t* __restri
         }
         if (bn && k0 + lk < K) {
             float wf[8];
-            if (k0 + lk + 8 <= K && ((FMT == FMT_G_BF16 || FMT == FMT_G_F16 || FMT == FMT_G_Q8_0) || ((k0 & ~255) + 256 <= K))) {
+            if (can_fast_decode8<FMT>(k0, lk, K)) {
                 decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
+                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem_sw(FMT, wp, k0 + lk + e) : 0.f;
             }
             ub.x = h2_pack(clamp_fp16_safe(wf[0]), clamp_fp16_safe(wf[1]));
             ub.y = h2_pack(clamp_fp16_safe(wf[2]), clamp_fp16_safe(wf[3]));
@@ -645,12 +1051,10 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g12(const uint8_t* __res
     constexpr int ST = 40;  // 32 + 8 bank-conflict pad (16-byte aligned)
     __shared__ __align__(16) _Float16 Xs[64][ST];
     __shared__ __align__(16) _Float16 Ws[64][ST];
-    __shared__ uint64_t s_iq2[FMT == FMT_G_IQ2_XXS ? 256 : 1];
-    __shared__ uint32_t s_iq3[FMT == FMT_G_IQ3_XXS ? 256 : 1];
-    if constexpr (FMT == FMT_G_IQ2_XXS) { s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x]; __syncthreads(); }
-    if constexpr (FMT == FMT_G_IQ3_XXS) { s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x]; __syncthreads(); }
-    const uint64_t* iq2p = (FMT == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
-    const uint32_t* iq3p = (FMT == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
+    __shared__ IqLdsConst<FMT> s_iq;
+    s_iq.load_and_sync();
+    const uint64_t* iq2p = s_iq.p64();
+    const uint32_t* iq3p = s_iq.p32();
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;  // 2x4 waves -> each wave does 2x1 tiles of 16x16 (32x16)
     const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
@@ -674,11 +1078,10 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g12(const uint8_t* __res
         }
         if (bn && k0 + lk < K) {
             float wf[8];
-            if (k0 + lk + 8 <= K && ((FMT == FMT_G_BF16 || FMT == FMT_G_F16 || FMT == FMT_G_Q8_0) || ((k0 & ~255) + 256 <= K))) {
+            if (can_fast_decode8<FMT>(k0, lk, K)) {
                 decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
+                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem_sw(FMT, wp, k0 + lk + e) : 0.f;
             }
 #pragma unroll
             for (int e = 0; e < 8; ++e) Ws[lr][lk + e] = (_Float16)clamp_fp16_safe(wf[e]);
@@ -713,21 +1116,18 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g12(const uint8_t* __res
 #endif
 }
 
-// RDNA3 (gfx110x) & RDNA3.5 (gfx115x Strix Halo) native WMMA 16x16x16 GEMM: 64x64 tile, BK=32, 8 waves (2x4), 256 threads.
+// RDNA3 (gfx110x discrete VRAM) native WMMA 16x16x16 GEMM: 64x64 tile, BK=32, 8 waves (2x4), 256 threads.
 template <int FMT>
-__global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11(const uint8_t* __restrict__ W, int N, int K,
-                                                             const __half* __restrict__ X, float* __restrict__ Y, int M) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+__global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11_rdna3(const uint8_t* __restrict__ W, int N, int K,
+                                                                   const __half* __restrict__ X, float* __restrict__ Y, int M) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
     constexpr int ST = 40;
     __shared__ __align__(16) _Float16 Xs[64][ST];
     __shared__ __align__(16) _Float16 Ws[64][ST];
-    __shared__ uint64_t s_iq2[FMT == FMT_G_IQ2_XXS ? 256 : 1];
-    __shared__ uint32_t s_iq3[FMT == FMT_G_IQ3_XXS ? 256 : 1];
-    if constexpr (FMT == FMT_G_IQ2_XXS) { s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x]; __syncthreads(); }
-    if constexpr (FMT == FMT_G_IQ3_XXS) { s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x]; __syncthreads(); }
-    const uint64_t* iq2p = (FMT == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
-    const uint32_t* iq3p = (FMT == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
+    __shared__ IqLdsConst<FMT> s_iq;
+    s_iq.load_and_sync();
+    const uint64_t* iq2p = s_iq.p64();
+    const uint32_t* iq3p = s_iq.p32();
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;
     const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
@@ -751,11 +1151,10 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11(const uint8_t* __res
         }
         if (bn && k0 + lk < K) {
             float wf[8];
-            if (k0 + lk + 8 <= K && ((FMT == FMT_G_BF16 || FMT == FMT_G_F16 || FMT == FMT_G_Q8_0) || ((k0 & ~255) + 256 <= K))) {
+            if (can_fast_decode8<FMT>(k0, lk, K)) {
                 decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
-#pragma unroll
-                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
+                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem_sw(FMT, wp, k0 + lk + e) : 0.f;
             }
 #pragma unroll
             for (int e = 0; e < 8; ++e) Ws[lr][lk + e] = (_Float16)clamp_fp16_safe(wf[e]);
@@ -789,7 +1188,77 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11(const uint8_t* __res
     (void)W; (void)N; (void)K; (void)X; (void)Y; (void)M;
 #endif
 }
-#endif  // !HY4_CUDA && HY4_MMA
+
+// RDNA3.5 (gfx115x Strix Halo 128 GB UMA) native WMMA 16x16x16 GEMM: BM=32, BN=64, BK=32, 8 waves (2x4 -> 1x1 tile/wave).
+// Halves Xs LDS & accumulator VGPR pressure vs discrete RDNA3 to boost occupancy over LPDDR5X UMA channels.
+template <int FMT>
+__global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11_rdna35(const uint8_t* __restrict__ W, int N, int K,
+                                                                    const __half* __restrict__ X, float* __restrict__ Y, int M) {
+#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+    constexpr int ST = 40;
+    __shared__ __align__(16) _Float16 Xs[32][ST];
+    __shared__ __align__(16) _Float16 Ws[64][ST];
+    __shared__ IqLdsConst<FMT> s_iq;
+    s_iq.load_and_sync();
+    const uint64_t* iq2p = s_iq.p64();
+    const uint32_t* iq3p = s_iq.p32();
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int m0 = blockIdx.y * 32, n0 = blockIdx.x * 64;
+    const size_t rb = gguf_row_bytes(FMT, K);
+
+    wmma_f8 acc = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int lr = tid >> 2, lk = (tid & 3) * 8;
+    const bool am = (lr < 32) && ((m0 + lr) < M);
+    const bool bn = (n0 + lr) < N;
+    const __half* xp = X + (size_t)(m0 + lr) * K;
+    const uint8_t* wp = W + (size_t)(n0 + lr) * rb;
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        if (lr < 32) {
+            if (am && k0 + lk + 8 <= K) {
+                *reinterpret_cast<uint4*>(&Xs[lr][lk]) = *reinterpret_cast<const uint4*>(xp + k0 + lk);
+            } else {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) Xs[lr][lk + e] = (am && k0 + lk + e < K) ? (_Float16)__half2float(xp[k0 + lk + e]) : (_Float16)0.0f;
+            }
+        }
+        if (bn && k0 + lk < K) {
+            float wf[8];
+            if (can_fast_decode8<FMT>(k0, lk, K)) {
+                decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
+            } else {
+                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem_sw(FMT, wp, k0 + lk + e) : 0.f;
+            }
+#pragma unroll
+            for (int e = 0; e < 8; ++e) Ws[lr][lk + e] = (_Float16)clamp_fp16_safe(wf[e]);
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) Ws[lr][lk + e] = (_Float16)0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const wmma_h16 af = *reinterpret_cast<const wmma_h16*>(&Xs[wm * 16 + l16][kk * 16]);
+            const wmma_h16 bf = *reinterpret_cast<const wmma_h16*>(&Ws[wn * 16 + l16][kk * 16]);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc);
+        }
+        __syncthreads();
+    }
+    const int col = n0 + wn * 16 + l16;
+    if (col < N) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int row = m0 + wm * 16 + 2 * q + hi;
+            if (row < M) Y[(size_t)row * N + col] = acc[q];
+        }
+    }
+#else
+    (void)W; (void)N; (void)K; (void)X; (void)Y; (void)M;
+#endif
+}
+#endif  // !HY4_CUDA
 
 template <int FMT>
 inline void launch_gguf_linear_t(hipStream_t s, const void* W, int N, int K, const __half* X, float* Y, int M) {
@@ -800,21 +1269,27 @@ inline void launch_gguf_linear_t(hipStream_t s, const void* W, int N, int K, con
         if (M <= 1)      hipLaunchKernelGGL((k_gguf_gemv<FMT, 1>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
         else if (M <= 2) hipLaunchKernelGGL((k_gguf_gemv<FMT, 2>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
         else if (M <= 4) hipLaunchKernelGGL((k_gguf_gemv<FMT, 4>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
-        else if (M <= 8) hipLaunchKernelGGL((k_gguf_gemv<FMT, 8>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
-        else             hipLaunchKernelGGL((k_gguf_gemv<FMT, 16>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
+        else             hipLaunchKernelGGL((k_gguf_gemv<FMT, 8>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
         return;
     }
-    dim3 grid((N + 63) / 64, (M + 63) / 64);
 #if !HY4_CUDA
     if (tun.use_wmma_g12) {
+        dim3 grid((N + 63) / 64, (M + 63) / 64);
         hipLaunchKernelGGL((k_gguf_gemm_wmma_g12<FMT>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
         return;
     }
-    if (tun.use_wmma_g11) {
-        hipLaunchKernelGGL((k_gguf_gemm_wmma_g11<FMT>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
+    if (tun.use_wmma_g11_rdna35) {
+        dim3 grid((N + 63) / 64, (M + 31) / 32);
+        hipLaunchKernelGGL((k_gguf_gemm_wmma_g11_rdna35<FMT>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
+        return;
+    }
+    if (tun.use_wmma_g11_rdna3) {
+        dim3 grid((N + 63) / 64, (M + 63) / 64);
+        hipLaunchKernelGGL((k_gguf_gemm_wmma_g11_rdna3<FMT>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
         return;
     }
 #endif
+    dim3 grid((N + 63) / 64, (M + 63) / 64);
     hipLaunchKernelGGL((k_gguf_gemm_fdot2<FMT>), grid, dim3(256), 0, s, (const uint8_t*)W, N, K, X, Y, M);
 }
 
@@ -855,11 +1330,19 @@ inline void linear_h_gguf(hipStream_t s, int fmt, const void* W, int N, int K, c
         return;
     }
     switch (fmt) {
+        case FMT_G_Q1_0:    launch_gguf_linear_t<FMT_G_Q1_0>(s, W, N, K, X, Y, M); break;
+        case FMT_G_Q2_K:    launch_gguf_linear_t<FMT_G_Q2_K>(s, W, N, K, X, Y, M); break;
         case FMT_G_Q3_K:    launch_gguf_linear_t<FMT_G_Q3_K>(s, W, N, K, X, Y, M); break;
         case FMT_G_Q4_K:    launch_gguf_linear_t<FMT_G_Q4_K>(s, W, N, K, X, Y, M); break;
+        case FMT_G_Q5_K:    launch_gguf_linear_t<FMT_G_Q5_K>(s, W, N, K, X, Y, M); break;
         case FMT_G_Q6_K:    launch_gguf_linear_t<FMT_G_Q6_K>(s, W, N, K, X, Y, M); break;
         case FMT_G_IQ2_XXS: launch_gguf_linear_t<FMT_G_IQ2_XXS>(s, W, N, K, X, Y, M); break;
+        case FMT_G_IQ2_XS:  launch_gguf_linear_t<FMT_G_IQ2_XS>(s, W, N, K, X, Y, M); break;
+        case FMT_G_IQ2_S:   launch_gguf_linear_t<FMT_G_IQ2_S>(s, W, N, K, X, Y, M); break;
         case FMT_G_IQ3_XXS: launch_gguf_linear_t<FMT_G_IQ3_XXS>(s, W, N, K, X, Y, M); break;
+        case FMT_G_IQ3_S:   launch_gguf_linear_t<FMT_G_IQ3_S>(s, W, N, K, X, Y, M); break;
+        case FMT_G_IQ4_NL:  launch_gguf_linear_t<FMT_G_IQ4_NL>(s, W, N, K, X, Y, M); break;
+        case FMT_G_IQ4_XS:  launch_gguf_linear_t<FMT_G_IQ4_XS>(s, W, N, K, X, Y, M); break;
         case FMT_G_Q8_0:    launch_gguf_linear_t<FMT_G_Q8_0>(s, W, N, K, X, Y, M); break;
         case FMT_G_BF16:    launch_gguf_linear_t<FMT_G_BF16>(s, W, N, K, X, Y, M); break;
         case FMT_G_F16:     launch_gguf_linear_t<FMT_G_F16>(s, W, N, K, X, Y, M); break;
@@ -870,85 +1353,67 @@ inline void linear_h_gguf(hipStream_t s, int fmt, const void* W, int N, int K, c
 }
 
 // =================================================================================================
-// 3. Embeddings (4-stream iHC & 1-stream DFly2.1/MTP) for Q8_0 / BF16 / F16
+// 3. Embeddings (4-stream iHC & 1-stream DFly2.1/MTP) for all GGUF formats
 // =================================================================================================
-template <int FMT, int STREAMS>
-__global__ void k_embed_gguf(const uint8_t* __restrict__ W, int K, const int32_t* __restrict__ ids, float* __restrict__ out, int T) {
+template <int STREAMS>
+__global__ void k_embed_gguf(int fmt, const uint8_t* __restrict__ W, int K, const int32_t* __restrict__ ids, float* __restrict__ out, int T) {
     const int t = blockIdx.x;
     if (t >= T) return;
     const int64_t id = ids[t];
-    const size_t rb = gguf_row_bytes(FMT, K);
+    const size_t rb = gguf_row_bytes(fmt, K);
     const uint8_t* rp = W + (size_t)id * rb;
     for (int d = threadIdx.x; d < K; d += blockDim.x) {
-        const float v = decode_elem<FMT>(rp, d);
+        const float v = decode_elem_sw(fmt, rp, d);
 #pragma unroll
         for (int h = 0; h < STREAMS; ++h) out[((size_t)t * STREAMS + h) * K + d] = v;
     }
 }
 
+template <int STREAMS>
+inline void embed_gguf_sw(hipStream_t s, int fmt, const void* W, int K, const int32_t* ids, float* out, int T) {
+    if (!is_gguf_fmt(fmt)) { fprintf(stderr, "embed_gguf_sw: unsupported fmt %d\n", fmt); exit(2); }
+    hipLaunchKernelGGL((k_embed_gguf<STREAMS>), dim3(T), dim3(256), 0, s, fmt, (const uint8_t*)W, K, ids, out, T);
+}
+
 inline void embed_hc_gguf(hipStream_t s, int fmt, const void* W, const int32_t* ids, float* x, int T, int K = 3072) {
-    switch (fmt) {
-        case FMT_G_Q8_0: hipLaunchKernelGGL((k_embed_gguf<FMT_G_Q8_0, 4>), dim3(T), dim3(256), 0, s, (const uint8_t*)W, K, ids, x, T); break;
-        case FMT_G_BF16: hipLaunchKernelGGL((k_embed_gguf<FMT_G_BF16, 4>), dim3(T), dim3(256), 0, s, (const uint8_t*)W, K, ids, x, T); break;
-        case FMT_G_F16:  hipLaunchKernelGGL((k_embed_gguf<FMT_G_F16,  4>), dim3(T), dim3(256), 0, s, (const uint8_t*)W, K, ids, x, T); break;
-        default: fprintf(stderr, "embed_hc_gguf: unsupported fmt %d\n", fmt); exit(2);
-    }
+    embed_gguf_sw<4>(s, fmt, W, K, ids, x, T);
 }
 
 inline void embed_rows_gguf(hipStream_t s, int fmt, const void* W, int K, const int32_t* ids, float* out, int T) {
-    switch (fmt) {
-        case FMT_G_Q8_0: hipLaunchKernelGGL((k_embed_gguf<FMT_G_Q8_0, 1>), dim3(T), dim3(256), 0, s, (const uint8_t*)W, K, ids, out, T); break;
-        case FMT_G_BF16: hipLaunchKernelGGL((k_embed_gguf<FMT_G_BF16, 1>), dim3(T), dim3(256), 0, s, (const uint8_t*)W, K, ids, out, T); break;
-        case FMT_G_F16:  hipLaunchKernelGGL((k_embed_gguf<FMT_G_F16,  1>), dim3(T), dim3(256), 0, s, (const uint8_t*)W, K, ids, out, T); break;
-        default: fprintf(stderr, "embed_rows_gguf: unsupported fmt %d\n", fmt); exit(2);
-    }
+    embed_gguf_sw<1>(s, fmt, W, K, ids, out, T);
 }
 
 // =================================================================================================
 // 4. GGUF MLA attn_k_b ([NH][512][192]) & attn_v_b ([NH][256][512]) Decode & Prefill Dequant
 // =================================================================================================
-template <int FMT>
-__global__ void __launch_bounds__(256) k_dequant_gguf_kb(const uint8_t* __restrict__ Wkb, __half* __restrict__ wk_out, int NH, bool transpose_to_nope_major) {
-    // Wkb: [NH][512][192] (row = c in 0..511, col = i in 0..191).
-    // On HIP, mla_prep_q_t expects [NH][512][192] (transpose_to_nope_major=false).
-    // On CUDA, mla_prep_q expects [NH][192][512] (transpose_to_nope_major=true).
+__global__ void __launch_bounds__(256) k_dequant_gguf_kb(int fmt, const uint8_t* __restrict__ Wkb, __half* __restrict__ wk_out, int NH, bool transpose_to_nope_major) {
     const int r = blockIdx.x;  // h*512 + c
     const int h = r >> 9, c = r & 511;
-    const size_t rb = gguf_row_bytes(FMT, 192);
+    const size_t rb = gguf_row_bytes(fmt, 192);
     const uint8_t* rp = Wkb + (size_t)r * rb;
     for (int i = threadIdx.x; i < 192; i += blockDim.x) {
-        const __half v = __float2half(clamp_fp16_safe(decode_elem<FMT>(rp, i)));
+        const __half v = __float2half(clamp_fp16_safe(decode_elem_sw(fmt, rp, i)));
         if (transpose_to_nope_major) wk_out[((size_t)h * 192 + i) * 512 + c] = v;
         else wk_out[((size_t)h * 512 + c) * 192 + i] = v;
     }
 }
 
-template <int FMT>
-__global__ void __launch_bounds__(256) k_dequant_gguf_vb(const uint8_t* __restrict__ Wvb, __half* __restrict__ wv_out, int NH) {
-    // Wvb: [NH][256][512] -> wv_out [NH][256][512] FP16.
+__global__ void __launch_bounds__(256) k_dequant_gguf_vb(int fmt, const uint8_t* __restrict__ Wvb, __half* __restrict__ wv_out, int NH) {
     const int r = blockIdx.x;  // h*256 + j
-    const size_t rb = gguf_row_bytes(FMT, 512);
+    const size_t rb = gguf_row_bytes(fmt, 512);
     const uint8_t* rp = Wvb + (size_t)r * rb;
     __half* dst = wv_out + (size_t)r * 512;
     for (int c = threadIdx.x; c < 512; c += blockDim.x) {
-        dst[c] = __float2half(clamp_fp16_safe(decode_elem<FMT>(rp, c)));
+        dst[c] = __float2half(clamp_fp16_safe(decode_elem_sw(fmt, rp, c)));
     }
 }
 
 inline void dequant_gguf_kvb(hipStream_t s, int kb_fmt, const void* Wkb, int vb_fmt, const void* Wvb,
                               __half* wk_layer, __half* wv_layer, int NH, bool transpose_k) {
-    switch (kb_fmt) {
-        case FMT_G_Q8_0: hipLaunchKernelGGL((k_dequant_gguf_kb<FMT_G_Q8_0>), dim3(NH * 512), dim3(192), 0, s, (const uint8_t*)Wkb, wk_layer, NH, transpose_k); break;
-        case FMT_G_BF16: hipLaunchKernelGGL((k_dequant_gguf_kb<FMT_G_BF16>), dim3(NH * 512), dim3(192), 0, s, (const uint8_t*)Wkb, wk_layer, NH, transpose_k); break;
-        case FMT_G_F16:  hipLaunchKernelGGL((k_dequant_gguf_kb<FMT_G_F16>),  dim3(NH * 512), dim3(192), 0, s, (const uint8_t*)Wkb, wk_layer, NH, transpose_k); break;
-        default: fprintf(stderr, "dequant_gguf_kvb kb_fmt=%d\n", kb_fmt); exit(2);
-    }
-    switch (vb_fmt) {
-        case FMT_G_Q8_0: hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_Q8_0>), dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
-        case FMT_G_BF16: hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_BF16>), dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
-        case FMT_G_F16:  hipLaunchKernelGGL((k_dequant_gguf_vb<FMT_G_F16>),  dim3(NH * 256), dim3(256), 0, s, (const uint8_t*)Wvb, wv_layer, NH); break;
-        default: fprintf(stderr, "dequant_gguf_kvb vb_fmt=%d\n", vb_fmt); exit(2);
-    }
+    if (!is_gguf_fmt(kb_fmt)) { fprintf(stderr, "dequant_gguf_kvb kb_fmt=%d\n", kb_fmt); exit(2); }
+    if (!is_gguf_fmt(vb_fmt)) { fprintf(stderr, "dequant_gguf_kvb vb_fmt=%d\n", vb_fmt); exit(2); }
+    hipLaunchKernelGGL(k_dequant_gguf_kb, dim3(NH * 512), dim3(192), 0, s, kb_fmt, (const uint8_t*)Wkb, wk_layer, NH, transpose_k);
+    hipLaunchKernelGGL(k_dequant_gguf_vb, dim3(NH * 256), dim3(256), 0, s, vb_fmt, (const uint8_t*)Wvb, wv_layer, NH);
 }
 
 __device__ __forceinline__ void gq_rope_pair(float x0, float x1, int pos, int i, float theta, float& o0, float& o1) {
@@ -961,8 +1426,8 @@ __device__ __forceinline__ void gq_rope_pair(float x0, float x1, int pos, int i,
 }
 
 // Decode Q-absorb + RoPE reading GGUF attn_k_b ([NH][512][192]) directly (grid: (NH, 32), block: 256 -> 8 waves x 2 latent cols = 16 cols/block).
-template <int FMT, int MT>
-__global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(const uint8_t* __restrict__ Wkb, const float* __restrict__ q_b,
+template <int MT>
+__global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(int fmt, const uint8_t* __restrict__ Wkb, const float* __restrict__ q_b,
                                                               __half* __restrict__ qa, int M, int NH, int p0, float theta,
                                                               int tp_n, uint8_t tp_d0, uint8_t tp_d1, uint8_t tp_d2, uint8_t tp_d3,
                                                               uint8_t tp_d4, uint8_t tp_d5, uint8_t tp_d6, uint8_t tp_d7,
@@ -975,7 +1440,7 @@ __global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(const uint8_t* __re
         qs[m][i] = (m < M) ? q_b[((size_t)m * NH + h) * 256 + i] : 0.f;
     }
     __syncthreads();
-    const size_t rb = gguf_row_bytes(FMT, 192);
+    const size_t rb = gguf_row_bytes(fmt, 192);
     const int c0 = cb * 16 + wave * 2;
 #pragma unroll
     for (int rr = 0; rr < 2; ++rr) {
@@ -985,7 +1450,7 @@ __global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(const uint8_t* __re
 #pragma unroll
         for (int m = 0; m < MT; ++m) acc[m] = 0.f;
         for (int i = lane; i < 192; i += 32) {
-            const float wv = decode_elem<FMT>(rp, i);
+            const float wv = decode_elem_sw(fmt, rp, i);
 #pragma unroll
             for (int m = 0; m < MT; ++m) acc[m] += wv * qs[m][i];
         }
@@ -1012,8 +1477,8 @@ __global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(const uint8_t* __re
 }
 
 // Decode V-up + sigmoid(gate) reading GGUF attn_v_b ([NH][256][512]) directly (grid: (NH, 16), block: 256 -> 8 waves x 2 rows).
-template <int FMT, int MT>
-__global__ void __launch_bounds__(256) k_mla_vup_dec_gguf(const uint8_t* __restrict__ Wvb, const __half* __restrict__ ctx,
+template <int MT>
+__global__ void __launch_bounds__(256) k_mla_vup_dec_gguf(int fmt, const uint8_t* __restrict__ Wvb, const __half* __restrict__ ctx,
                                                            const float* __restrict__ gate, __half* __restrict__ o, int M, int NH) {
     const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int j0 = (blockIdx.y * 8 + wave) * 2;
@@ -1023,25 +1488,23 @@ __global__ void __launch_bounds__(256) k_mla_vup_dec_gguf(const uint8_t* __restr
         xs[idx] = (m < M) ? *reinterpret_cast<const uint4*>(ctx + ((size_t)m * NH + h) * 512 + c8 * 8) : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
-    const size_t rb = gguf_row_bytes(FMT, 512);
-#pragma unroll
+    const size_t rb = gguf_row_bytes(fmt, 512);
     for (int rr = 0; rr < 2; ++rr) {
         const int j = j0 + rr;
         const uint8_t* rp = Wvb + ((size_t)h * 256 + j) * rb;
         float acc[MT];
 #pragma unroll
         for (int m = 0; m < MT; ++m) acc[m] = 0.f;
-#pragma unroll
         for (int s = 0; s < 2; ++s) {
-            float w[8];
-            decode_8_f32<FMT>(rp, s, lane, w);
+            const F8 wf = decode_8_f32_sw_val(fmt, rp, s, lane);
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 const uint4 xv = xs[m * 64 + s * 32 + lane];
                 float x0, x1, x2, x3, x4, x5, x6, x7;
                 h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
                 h2_unpack(xv.z, x4, x5); h2_unpack(xv.w, x6, x7);
-                acc[m] += w[0]*x0 + w[1]*x1 + w[2]*x2 + w[3]*x3 + w[4]*x4 + w[5]*x5 + w[6]*x6 + w[7]*x7;
+                acc[m] += wf.v[0]*x0 + wf.v[1]*x1 + wf.v[2]*x2 + wf.v[3]*x3 +
+                          wf.v[4]*x4 + wf.v[5]*x5 + wf.v[6]*x6 + wf.v[7]*x7;
             }
         }
 #pragma unroll
@@ -1058,118 +1521,52 @@ __global__ void __launch_bounds__(256) k_mla_vup_dec_gguf(const uint8_t* __restr
     }
 }
 
-template <int FMT>
-inline void launch_mla_prep_q_dec_gguf_t(hipStream_t s, const void* Wkb, const float* q_b, __half* qa, int M, int NH, int p0, float theta,
-                                         int tp_n, const uint8_t* tp_d, const int* p0_dev) {
+inline void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* Wkb, const float* q_b, __half* qa, int M, int NH, int p0, float theta,
+                                 int tp_n = 0, const uint8_t* tp_d = nullptr, const int* p0_dev = nullptr) {
+    if (!is_gguf_fmt(fmt)) { fprintf(stderr, "mla_prep_q_dec_gguf: unsupported fmt %d\n", fmt); exit(2); }
     const uint8_t d0 = tp_d ? tp_d[0] : 0, d1 = tp_d ? tp_d[1] : 0, d2 = tp_d ? tp_d[2] : 0, d3 = tp_d ? tp_d[3] : 0;
     const uint8_t d4 = tp_d ? tp_d[4] : 0, d5 = tp_d ? tp_d[5] : 0, d6 = tp_d ? tp_d[6] : 0, d7 = tp_d ? tp_d[7] : 0;
     dim3 g(NH, 32);
-    if (M <= 1)      hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<FMT, 1>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-    else if (M <= 2) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<FMT, 2>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-    else if (M <= 4) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<FMT, 4>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-    else if (M <= 6) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<FMT, 6>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-    else             hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<FMT, 8>), g, dim3(256), 0, s, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-}
-
-inline void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* Wkb, const float* q_b, __half* qa, int M, int NH, int p0, float theta,
-                                 int tp_n = 0, const uint8_t* tp_d = nullptr, const int* p0_dev = nullptr) {
-    switch (fmt) {
-        case FMT_G_Q8_0: launch_mla_prep_q_dec_gguf_t<FMT_G_Q8_0>(s, Wkb, q_b, qa, M, NH, p0, theta, tp_n, tp_d, p0_dev); break;
-        case FMT_G_BF16: launch_mla_prep_q_dec_gguf_t<FMT_G_BF16>(s, Wkb, q_b, qa, M, NH, p0, theta, tp_n, tp_d, p0_dev); break;
-        case FMT_G_F16:  launch_mla_prep_q_dec_gguf_t<FMT_G_F16>(s, Wkb, q_b, qa, M, NH, p0, theta, tp_n, tp_d, p0_dev); break;
-        default: fprintf(stderr, "mla_prep_q_dec_gguf: unsupported fmt %d\n", fmt); exit(2);
-    }
-}
-
-template <int FMT>
-inline void launch_mla_vup_dec_gguf_t(hipStream_t s, const void* Wvb, const __half* ctx, const float* gate, __half* o, int M, int NH) {
-    dim3 g(NH, 16);
-    if (M <= 1)      hipLaunchKernelGGL((k_mla_vup_dec_gguf<FMT, 1>), g, dim3(256), 0, s, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
-    else if (M <= 2) hipLaunchKernelGGL((k_mla_vup_dec_gguf<FMT, 2>), g, dim3(256), 0, s, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
-    else if (M <= 4) hipLaunchKernelGGL((k_mla_vup_dec_gguf<FMT, 4>), g, dim3(256), 0, s, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
-    else if (M <= 6) hipLaunchKernelGGL((k_mla_vup_dec_gguf<FMT, 6>), g, dim3(256), 0, s, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
-    else             hipLaunchKernelGGL((k_mla_vup_dec_gguf<FMT, 8>), g, dim3(256), 0, s, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
+    if (M <= 1)      hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<1>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
+    else if (M <= 2) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<2>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
+    else if (M <= 4) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<4>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
+    else if (M <= 6) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<6>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
+    else             hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<8>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
 }
 
 inline void mla_vup_dec_gguf(hipStream_t s, int fmt, const void* Wvb, const __half* ctx, const float* gate, __half* o, int M, int NH) {
-    switch (fmt) {
-        case FMT_G_Q8_0: launch_mla_vup_dec_gguf_t<FMT_G_Q8_0>(s, Wvb, ctx, gate, o, M, NH); break;
-        case FMT_G_BF16: launch_mla_vup_dec_gguf_t<FMT_G_BF16>(s, Wvb, ctx, gate, o, M, NH); break;
-        case FMT_G_F16:  launch_mla_vup_dec_gguf_t<FMT_G_F16>(s, Wvb, ctx, gate, o, M, NH); break;
-        default: fprintf(stderr, "mla_vup_dec_gguf: unsupported fmt %d\n", fmt); exit(2);
-    }
+    if (!is_gguf_fmt(fmt)) { fprintf(stderr, "mla_vup_dec_gguf: unsupported fmt %d\n", fmt); exit(2); }
+    dim3 g(NH, 16);
+    if (M <= 1)      hipLaunchKernelGGL((k_mla_vup_dec_gguf<1>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
+    else if (M <= 2) hipLaunchKernelGGL((k_mla_vup_dec_gguf<2>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
+    else if (M <= 4) hipLaunchKernelGGL((k_mla_vup_dec_gguf<4>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
+    else if (M <= 6) hipLaunchKernelGGL((k_mla_vup_dec_gguf<6>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
+    else             hipLaunchKernelGGL((k_mla_vup_dec_gguf<8>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
 }
 
 // =================================================================================================
-// 5. GGUF MoE Expert Decode + Grouped Prefill (IQ2_XXS, IQ3_XXS, Q3_K, Q4_K, Q6_K, Q8_0, BF16)
+// 5. GGUF MoE Expert Decode + Grouped Prefill (ALL 16 formats + mixed gate_code != up_code != dn_code)
 //    Body layout in sec4 arena: [1536 gate rows][1536 up rows][1536 down rows] (NO sq_xd_dn prefix).
+//    ExpertDev bytes: [0..7]=body_off, [8..11]=dn_off, [12]=gate_code, [13]=dn_code, [14]=pad, [15]=up_code (0=>gate_code).
 //    Exact Hy4.1 SwiGLU: min(silu(gate), 10.0) * clamp(up, -10.0, +10.0).
 // =================================================================================================
-template <int FMT, int MT>
-__device__ __forceinline__ void gguf_row_dot_1536(const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT],
-                                                  const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
-#pragma unroll
+template <int MT>
+__device__ __forceinline__ void gguf_row_dot_sw(int code, const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT],
+                                                const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
     for (int s = 0; s < 6; ++s) {
-        float w[8];
-        decode_8_f32<FMT>(rp, s, lane, w, iq2_tab, iq3_tab);
+        const F8 wf = decode_8_f32_sw_val(code, rp, s, lane, iq2_tab, iq3_tab);
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const uint4 xv = xs[m * 192 + s * 32 + lane];
             float x0, x1, x2, x3, x4, x5, x6, x7;
             h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
             h2_unpack(xv.z, x4, x5); h2_unpack(xv.w, x6, x7);
-            acc[m] += w[0]*x0 + w[1]*x1 + w[2]*x2 + w[3]*x3 + w[4]*x4 + w[5]*x5 + w[6]*x6 + w[7]*x7;
+            acc[m] += wf.v[0]*x0 + wf.v[1]*x1 + wf.v[2]*x2 + wf.v[3]*x3 +
+                      wf.v[4]*x4 + wf.v[5]*x5 + wf.v[6]*x6 + wf.v[7]*x7;
         }
     }
 }
 
-template <int MT>
-__device__ __forceinline__ void gguf_row_dot_sw(int code, const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT],
-                                                const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
-    switch (code) {
-        case FMT_G_IQ2_XXS: gguf_row_dot_1536<FMT_G_IQ2_XXS, MT>(rp, xs, lane, acc, iq2_tab, iq3_tab); break;
-        case FMT_G_IQ3_XXS: gguf_row_dot_1536<FMT_G_IQ3_XXS, MT>(rp, xs, lane, acc, iq2_tab, iq3_tab); break;
-        case FMT_G_Q3_K:    gguf_row_dot_1536<FMT_G_Q3_K, MT>(rp, xs, lane, acc); break;
-        case FMT_G_Q4_K:    gguf_row_dot_1536<FMT_G_Q4_K, MT>(rp, xs, lane, acc); break;
-        case FMT_G_Q6_K:    gguf_row_dot_1536<FMT_G_Q6_K, MT>(rp, xs, lane, acc); break;
-        case FMT_G_Q8_0:    gguf_row_dot_1536<FMT_G_Q8_0, MT>(rp, xs, lane, acc); break;
-        case FMT_G_BF16:    gguf_row_dot_1536<FMT_G_BF16, MT>(rp, xs, lane, acc); break;
-        case FMT_G_F16:     gguf_row_dot_1536<FMT_G_F16, MT>(rp, xs, lane, acc); break;
-        default: break;
-    }
-}
-
-__device__ __forceinline__ void decode_8_f32_sw(int code, const uint8_t* rp, int sb_idx, int lane, float (&w)[8],
-                                                const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
-    switch (code) {
-        case FMT_G_IQ2_XXS: decode_8_f32<FMT_G_IQ2_XXS>(rp, sb_idx, lane, w, iq2_tab, iq3_tab); break;
-        case FMT_G_IQ3_XXS: decode_8_f32<FMT_G_IQ3_XXS>(rp, sb_idx, lane, w, iq2_tab, iq3_tab); break;
-        case FMT_G_Q3_K:    decode_8_f32<FMT_G_Q3_K>(rp, sb_idx, lane, w); break;
-        case FMT_G_Q4_K:    decode_8_f32<FMT_G_Q4_K>(rp, sb_idx, lane, w); break;
-        case FMT_G_Q6_K:    decode_8_f32<FMT_G_Q6_K>(rp, sb_idx, lane, w); break;
-        case FMT_G_Q8_0:    decode_8_f32<FMT_G_Q8_0>(rp, sb_idx, lane, w); break;
-        case FMT_G_BF16:    decode_8_f32<FMT_G_BF16>(rp, sb_idx, lane, w); break;
-        case FMT_G_F16:     decode_8_f32<FMT_G_F16>(rp, sb_idx, lane, w); break;
-        default:
-#pragma unroll
-            for (int i = 0; i < 8; ++i) w[i] = 0.f;
-            break;
-    }
-}
-
-__device__ __forceinline__ float decode_elem_sw(int code, const uint8_t* rp, int k) {
-    switch (code) {
-        case FMT_G_IQ2_XXS: return decode_elem<FMT_G_IQ2_XXS>(rp, k);
-        case FMT_G_IQ3_XXS: return decode_elem<FMT_G_IQ3_XXS>(rp, k);
-        case FMT_G_Q3_K:    return decode_elem<FMT_G_Q3_K>(rp, k);
-        case FMT_G_Q4_K:    return decode_elem<FMT_G_Q4_K>(rp, k);
-        case FMT_G_Q6_K:    return decode_elem<FMT_G_Q6_K>(rp, k);
-        case FMT_G_Q8_0:    return decode_elem<FMT_G_Q8_0>(rp, k);
-        case FMT_G_BF16:    return decode_elem<FMT_G_BF16>(rp, k);
-        case FMT_G_F16:     return decode_elem<FMT_G_F16>(rp, k);
-        default: return 0.f;
-    }
-}
 
 __device__ __forceinline__ float hy4_swiglu_clamp(float g, float u) {
     // Official Hy4.1 routed-expert SwiGLU clamp: gate <= +10.0 (no lower bound), up in [-10.0, +10.0].
@@ -1178,7 +1575,7 @@ __device__ __forceinline__ float hy4_swiglu_clamp(float g, float u) {
     return (gc / (1.0f + expf(-gc))) * uc;
 }
 
-// GGUF MoE Decode GU + SwiGLU (grid: (192, min(512, P)), block: 256).
+// GGUF MoE Decode GU + SwiGLU (grid: (192, min(512, P)), block: 256). Supports gate_code != up_code!
 template <int MT>
 __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
                                                           const __half* __restrict__ z, const int* __restrict__ cnt, const int* __restrict__ off,
@@ -1188,14 +1585,13 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restri
     const int e = active[blockIdx.y];
     const int n = cnt[e], base = off[e];
     uint64_t body_off;
-    uint8_t gu_code;
     memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
-    gu_code = ex_raw[(size_t)e * 16 + 12];
+    const uint8_t gate_code = ex_raw[(size_t)e * 16 + 12];
+    const uint8_t up_raw = ex_raw[(size_t)e * 16 + 15];
+    const uint8_t up_code = up_raw ? up_raw : gate_code;
     __shared__ uint4 xs[MT * 192];
-    __shared__ uint64_t s_iq2[256];
-    __shared__ uint32_t s_iq3[256];
-    if (gu_code == FMT_G_IQ2_XXS) s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x];
-    else if (gu_code == FMT_G_IQ3_XXS) s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x];
+    __shared__ IqLdsUnion s_iq;
+    load_iq_lds_runtime(gate_code, s_iq);
     for (int i = threadIdx.x; i < MT * 192; i += 256) {
         const int m = i / 192, c = i - m * 192;
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
@@ -1212,19 +1608,31 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restri
         xs[i] = v;
     }
     __syncthreads();
-    const uint64_t* iq2p = (gu_code == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
-    const uint32_t* iq3p = (gu_code == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
+    const uint64_t* g_iq64 = fmt_uses_iq64_lds(gate_code) ? s_iq.u64 : nullptr;
+    const uint32_t* g_iq32 = fmt_uses_iq32_lds(gate_code) ? s_iq.u32 : nullptr;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + wave;
-    const size_t rb = gguf_row_bytes(gu_code, 1536);
-    const uint8_t* gu = sec4 + body_off;
+    const size_t gate_rb = gguf_row_bytes(gate_code, 1536);
+    const size_t up_rb = gguf_row_bytes(up_code, 1536);
+    const uint8_t* wg = sec4 + body_off;
+    const uint8_t* wu = wg + (size_t)1536 * gate_rb;
+    const bool swap_lds = (up_code != gate_code) && fmt_uses_iq_lds(up_code);
     auto run = [&](auto tag) {
         constexpr int MTE = decltype(tag)::value;
         float ag[MTE], au[MTE];
 #pragma unroll
         for (int m = 0; m < MTE; ++m) { ag[m] = 0.f; au[m] = 0.f; }
-        gguf_row_dot_sw<MTE>(gu_code, gu + (size_t)r * rb, xs, lane, ag, iq2p, iq3p);
-        gguf_row_dot_sw<MTE>(gu_code, gu + (size_t)(1536 + r) * rb, xs, lane, au, iq2p, iq3p);
+        gguf_row_dot_sw<MTE>(gate_code, wg + (size_t)r * gate_rb, xs, lane, ag, g_iq64, g_iq32);
+        const uint64_t* u_iq64 = (up_code == gate_code) ? g_iq64 : nullptr;
+        const uint32_t* u_iq32 = (up_code == gate_code) ? g_iq32 : nullptr;
+        if (swap_lds) {
+            __syncthreads();
+            load_iq_lds_runtime(up_code, s_iq);
+            __syncthreads();
+            u_iq64 = fmt_uses_iq64_lds(up_code) ? s_iq.u64 : nullptr;
+            u_iq32 = fmt_uses_iq32_lds(up_code) ? s_iq.u32 : nullptr;
+        }
+        gguf_row_dot_sw<MTE>(up_code, wu + (size_t)r * up_rb, xs, lane, au, u_iq64, u_iq32);
 #pragma unroll
         for (int m = 0; m < MTE; ++m) {
             float g = ag[m], u = au[m];
@@ -1253,22 +1661,19 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec(const uint8_t* __restri
     const int n = cnt[e], base = off[e];
     uint64_t body_off;
     uint32_t dn_off;
-    uint8_t dn_code;
     memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
     memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
-    dn_code = ex_raw[(size_t)e * 16 + 13];
+    const uint8_t dn_code = ex_raw[(size_t)e * 16 + 13];
     __shared__ uint4 xs[MT * 192];
-    __shared__ uint64_t s_iq2[256];
-    __shared__ uint32_t s_iq3[256];
-    if (dn_code == FMT_G_IQ2_XXS) s_iq2[threadIdx.x] = gqtab::iq2xxs_grid[threadIdx.x];
-    else if (dn_code == FMT_G_IQ3_XXS) s_iq3[threadIdx.x] = gqtab::iq3xxs_grid[threadIdx.x];
+    __shared__ IqLdsUnion s_iq;
+    load_iq_lds_runtime(dn_code, s_iq);
     for (int i = threadIdx.x; i < MT * 192; i += 256) {
         const int m = i / 192, c = i - m * 192;
         xs[i] = (m < n) ? *(const uint4*)(h2 + (size_t)(base + m) * 1536 + c * 8) : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
-    const uint64_t* iq2p = (dn_code == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
-    const uint32_t* iq3p = (dn_code == FMT_G_IQ3_XXS) ? s_iq3 : nullptr;
+    const uint64_t* iq64 = fmt_uses_iq64_lds(dn_code) ? s_iq.u64 : nullptr;
+    const uint32_t* iq32 = fmt_uses_iq32_lds(dn_code) ? s_iq.u32 : nullptr;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = (blockIdx.x * 8 + wave) * 2;
     const size_t rb = gguf_row_bytes(dn_code, 1536);
@@ -1280,7 +1685,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec(const uint8_t* __restri
             float a[MTE];
 #pragma unroll
             for (int m = 0; m < MTE; ++m) a[m] = 0.f;
-            gguf_row_dot_sw<MTE>(dn_code, dn + (size_t)r * rb, xs, lane, a, iq2p, iq3p);
+            gguf_row_dot_sw<MTE>(dn_code, dn + (size_t)r * rb, xs, lane, a, iq64, iq32);
 #pragma unroll
             for (int m = 0; m < MTE; ++m) {
                 float v = a[m];
@@ -1307,7 +1712,6 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_fdot2(const uint8_t* __rest
                                                             const int* __restrict__ cnt, const int* __restrict__ off,
                                                             const int* __restrict__ pairs, const int* __restrict__ active,
                                                             const int* __restrict__ nact, __half* __restrict__ h2_out, float* __restrict__ y_out) {
-    // grid: (1536 / 64 = 24, nact_bound, max_m_tiles)
     const int ai = blockIdx.y;
     if (ai >= *nact) return;
     const int e = active[ai];
@@ -1320,22 +1724,33 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_fdot2(const uint8_t* __rest
     uint32_t dn_off;
     memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
     memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
-    const int code = IS_GU ? (int)ex_raw[(size_t)e * 16 + 12] : (int)ex_raw[(size_t)e * 16 + 13];
-    const size_t rb = gguf_row_bytes(code, 1536);
+    const int gate_code = (int)ex_raw[(size_t)e * 16 + 12];
+    const int up_raw = (int)ex_raw[(size_t)e * 16 + 15];
+    const int up_code = up_raw ? up_raw : gate_code;
+    const int dn_code = (int)ex_raw[(size_t)e * 16 + 13];
+    const int code0 = IS_GU ? gate_code : dn_code;
+    const size_t rb0 = gguf_row_bytes(code0, 1536);
+    const size_t rb1 = IS_GU ? gguf_row_bytes(up_code, 1536) : 0u;
     const uint8_t* W0 = sec4 + body_off + (IS_GU ? 0u : (size_t)dn_off);
-    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb) : nullptr;
+    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb0) : nullptr;
 
     __shared__ uint32_t As[16][33];
     __shared__ uint32_t Bs0[16][65];
     __shared__ uint32_t Bs1[IS_GU ? 16 : 1][IS_GU ? 65 : 1];
     __shared__ int s_row[32];
+    __shared__ IqLdsUnion s_iq;
 
     const int tid = threadIdx.x;
     if (tid < 32) {
         const int ml = m0 + tid;
         s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
     }
+    load_iq_lds_runtime(code0, s_iq);
     __syncthreads();
+    const uint64_t* iq64_0 = fmt_uses_iq64_lds(code0) ? s_iq.u64 : nullptr;
+    const uint32_t* iq32_0 = fmt_uses_iq32_lds(code0) ? s_iq.u32 : nullptr;
+    const uint64_t* iq64_1 = (IS_GU && up_code == gate_code) ? iq64_0 : nullptr;
+    const uint32_t* iq32_1 = (IS_GU && up_code == gate_code) ? iq32_0 : nullptr;
 
     const int ty = tid >> 4;  // 0..15 -> 2 rows/thread
     const int tx = tid & 15;  // 0..15 -> 4 cols/thread
@@ -1357,17 +1772,17 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_fdot2(const uint8_t* __rest
         {
             const int sb = k0 >> 8;
             const int lane8 = ((k0 & 255) + lk) >> 3;
-            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb;
+            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb0;
             float wf[8];
-            decode_8_f32_sw(code, wp0, sb, lane8, wf);
+            decode_8_f32_sw(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
             const int kk0 = lk >> 1;
             Bs0[kk0 + 0][lr] = h2_pack(clamp_fp16_safe(wf[0]), clamp_fp16_safe(wf[1]));
             Bs0[kk0 + 1][lr] = h2_pack(clamp_fp16_safe(wf[2]), clamp_fp16_safe(wf[3]));
             Bs0[kk0 + 2][lr] = h2_pack(clamp_fp16_safe(wf[4]), clamp_fp16_safe(wf[5]));
             Bs0[kk0 + 3][lr] = h2_pack(clamp_fp16_safe(wf[6]), clamp_fp16_safe(wf[7]));
             if constexpr (IS_GU) {
-                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb;
-                decode_8_f32_sw(code, wp1, sb, lane8, wf);
+                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb1;
+                decode_8_f32_sw(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
                 Bs1[kk0 + 0][lr] = h2_pack(clamp_fp16_safe(wf[0]), clamp_fp16_safe(wf[1]));
                 Bs1[kk0 + 1][lr] = h2_pack(clamp_fp16_safe(wf[2]), clamp_fp16_safe(wf[3]));
                 Bs1[kk0 + 2][lr] = h2_pack(clamp_fp16_safe(wf[4]), clamp_fp16_safe(wf[5]));
@@ -1436,27 +1851,35 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
     uint32_t dn_off;
     memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
     memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
-    const int code = IS_GU ? (int)ex_raw[(size_t)e * 16 + 12] : (int)ex_raw[(size_t)e * 16 + 13];
-    const size_t rb = gguf_row_bytes(code, 1536);
+    const int gate_code = (int)ex_raw[(size_t)e * 16 + 12];
+    const int up_raw = (int)ex_raw[(size_t)e * 16 + 15];
+    const int up_code = up_raw ? up_raw : gate_code;
+    const int dn_code = (int)ex_raw[(size_t)e * 16 + 13];
+    const int code0 = IS_GU ? gate_code : dn_code;
+    const size_t rb0 = gguf_row_bytes(code0, 1536);
+    const size_t rb1 = IS_GU ? gguf_row_bytes(up_code, 1536) : 0u;
     const uint8_t* W0 = sec4 + body_off + (IS_GU ? 0u : (size_t)dn_off);
-    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb) : nullptr;
+    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb0) : nullptr;
 
     constexpr int ST = 40;
     __shared__ __align__(16) _Float16 Xs[32][ST];
     __shared__ __align__(16) _Float16 Ws0[64][ST];
     __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
     __shared__ int s_row[32];
-    __shared__ uint64_t s_iq2[256];
+    __shared__ IqLdsUnion s_iq;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
-    const int wm = warp >> 2, wn = warp & 3;  // 2x4 waves -> each wave does 1x1 tile of 16x16
+    const int wm = warp >> 2, wn = warp & 3;
     if (tid < 32) {
         const int ml = m0 + tid;
         s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
     }
-    if (code == FMT_G_IQ2_XXS) s_iq2[tid] = gqtab::iq2xxs_grid[tid];
+    load_iq_lds_runtime(code0, s_iq);
     __syncthreads();
-    const uint64_t* iq2p = (code == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
+    const uint64_t* iq64_0 = fmt_uses_iq64_lds(code0) ? s_iq.u64 : nullptr;
+    const uint32_t* iq32_0 = fmt_uses_iq32_lds(code0) ? s_iq.u32 : nullptr;
+    const uint64_t* iq64_1 = (IS_GU && up_code == gate_code) ? iq64_0 : nullptr;
+    const uint32_t* iq32_1 = (IS_GU && up_code == gate_code) ? iq32_0 : nullptr;
 
     wmma_f8 ag = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
     wmma_f8 au = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
@@ -1470,14 +1893,14 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
         {
             const int sb = k0 >> 8;
             const int lane8 = ((k0 & 255) + lk) >> 3;
-            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb;
+            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb0;
             float wf[8];
-            decode_8_f32_sw(code, wp0, sb, lane8, wf, iq2p);
+            decode_8_f32_sw(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
 #pragma unroll
             for (int q = 0; q < 8; ++q) Ws0[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             if constexpr (IS_GU) {
-                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb;
-                decode_8_f32_sw(code, wp1, sb, lane8, wf, iq2p);
+                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb1;
+                decode_8_f32_sw(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
 #pragma unroll
                 for (int q = 0; q < 8; ++q) Ws1[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             }
@@ -1510,15 +1933,14 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
 #endif
 }
 
-// RDNA3 (gfx110x) & RDNA3.5 (gfx115x) native WMMA grouped MoE prefill (BM=32, BN=64, BK=32, 8 waves = 2x4).
+// RDNA3 (gfx110x discrete VRAM) native WMMA grouped MoE prefill (BM=32, BN=64, BK=32 + LDS IQ codebook staging).
 template <bool IS_GU>
-__global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
-                                                               const __half* __restrict__ z_or_h2, const float* __restrict__ topk_w,
-                                                               const int* __restrict__ cnt, const int* __restrict__ off,
-                                                               const int* __restrict__ pairs, const int* __restrict__ active,
-                                                               const int* __restrict__ nact, __half* __restrict__ h2_out, float* __restrict__ y_out) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+__global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11_rdna3(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
+                                                                     const __half* __restrict__ z_or_h2, const float* __restrict__ topk_w,
+                                                                     const int* __restrict__ cnt, const int* __restrict__ off,
+                                                                     const int* __restrict__ pairs, const int* __restrict__ active,
+                                                                     const int* __restrict__ nact, __half* __restrict__ h2_out, float* __restrict__ y_out) {
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
     const int ai = blockIdx.y;
     if (ai >= *nact) return;
     const int e = active[ai];
@@ -1531,17 +1953,22 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __r
     uint32_t dn_off;
     memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
     memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
-    const int code = IS_GU ? (int)ex_raw[(size_t)e * 16 + 12] : (int)ex_raw[(size_t)e * 16 + 13];
-    const size_t rb = gguf_row_bytes(code, 1536);
+    const int gate_code = (int)ex_raw[(size_t)e * 16 + 12];
+    const int up_raw = (int)ex_raw[(size_t)e * 16 + 15];
+    const int up_code = up_raw ? up_raw : gate_code;
+    const int dn_code = (int)ex_raw[(size_t)e * 16 + 13];
+    const int code0 = IS_GU ? gate_code : dn_code;
+    const size_t rb0 = gguf_row_bytes(code0, 1536);
+    const size_t rb1 = IS_GU ? gguf_row_bytes(up_code, 1536) : 0u;
     const uint8_t* W0 = sec4 + body_off + (IS_GU ? 0u : (size_t)dn_off);
-    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb) : nullptr;
+    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb0) : nullptr;
 
     constexpr int ST = 40;
     __shared__ __align__(16) _Float16 Xs[32][ST];
     __shared__ __align__(16) _Float16 Ws0[64][ST];
     __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
     __shared__ int s_row[32];
-    __shared__ uint64_t s_iq2[256];
+    __shared__ IqLdsUnion s_iq;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;
@@ -1549,9 +1976,12 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __r
         const int ml = m0 + tid;
         s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
     }
-    if (code == FMT_G_IQ2_XXS) s_iq2[tid] = gqtab::iq2xxs_grid[tid];
+    load_iq_lds_runtime(code0, s_iq);
     __syncthreads();
-    const uint64_t* iq2p = (code == FMT_G_IQ2_XXS) ? s_iq2 : nullptr;
+    const uint64_t* iq64_0 = fmt_uses_iq64_lds(code0) ? s_iq.u64 : nullptr;
+    const uint32_t* iq32_0 = fmt_uses_iq32_lds(code0) ? s_iq.u32 : nullptr;
+    const uint64_t* iq64_1 = (IS_GU && up_code == gate_code) ? iq64_0 : nullptr;
+    const uint32_t* iq32_1 = (IS_GU && up_code == gate_code) ? iq32_0 : nullptr;
 
     wmma_f8 ag = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
     wmma_f8 au = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
@@ -1565,14 +1995,14 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __r
         {
             const int sb = k0 >> 8;
             const int lane8 = ((k0 & 255) + lk) >> 3;
-            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb;
+            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb0;
             float wf[8];
-            decode_8_f32_sw(code, wp0, sb, lane8, wf, iq2p);
+            decode_8_f32_sw(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
 #pragma unroll
             for (int q = 0; q < 8; ++q) Ws0[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             if constexpr (IS_GU) {
-                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb;
-                decode_8_f32_sw(code, wp1, sb, lane8, wf, iq2p);
+                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb1;
+                decode_8_f32_sw(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
 #pragma unroll
                 for (int q = 0; q < 8; ++q) Ws1[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             }
@@ -1604,13 +2034,109 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11(const uint8_t* __r
     (void)sec4; (void)ex_raw; (void)z_or_h2; (void)topk_w; (void)cnt; (void)off; (void)pairs; (void)active; (void)nact; (void)h2_out; (void)y_out;
 #endif
 }
-#endif  // !HY4_CUDA && HY4_MMA
+
+// RDNA3.5 (gfx115x Strix Halo 128 GB UMA) native WMMA grouped MoE prefill: low-LDS (12.6 KiB, no 8 KiB codebook copy)
+// to maximize workgroup concurrency across 40 CUs and hide LPDDR5X UMA read latency.
+template <bool IS_GU>
+__global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11_rdna35(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
+                                                                      const __half* __restrict__ z_or_h2, const float* __restrict__ topk_w,
+                                                                      const int* __restrict__ cnt, const int* __restrict__ off,
+                                                                      const int* __restrict__ pairs, const int* __restrict__ active,
+                                                                      const int* __restrict__ nact, __half* __restrict__ h2_out, float* __restrict__ y_out) {
+#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+    const int ai = blockIdx.y;
+    if (ai >= *nact) return;
+    const int e = active[ai];
+    const int n = cnt[e], base = off[e];
+    const int m0 = blockIdx.z * 32;
+    if (m0 >= n) return;
+    const int n0 = blockIdx.x * 64;
+
+    uint64_t body_off;
+    uint32_t dn_off;
+    memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
+    memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
+    const int gate_code = (int)ex_raw[(size_t)e * 16 + 12];
+    const int up_raw = (int)ex_raw[(size_t)e * 16 + 15];
+    const int up_code = up_raw ? up_raw : gate_code;
+    const int dn_code = (int)ex_raw[(size_t)e * 16 + 13];
+    const int code0 = IS_GU ? gate_code : dn_code;
+    const size_t rb0 = gguf_row_bytes(code0, 1536);
+    const size_t rb1 = IS_GU ? gguf_row_bytes(up_code, 1536) : 0u;
+    const uint8_t* W0 = sec4 + body_off + (IS_GU ? 0u : (size_t)dn_off);
+    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb0) : nullptr;
+
+    constexpr int ST = 40;
+    __shared__ __align__(16) _Float16 Xs[32][ST];
+    __shared__ __align__(16) _Float16 Ws0[64][ST];
+    __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
+    __shared__ int s_row[32];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int wm = warp >> 2, wn = warp & 3;
+    if (tid < 32) {
+        const int ml = m0 + tid;
+        s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
+    }
+    __syncthreads();
+
+    wmma_f8 ag = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    wmma_f8 au = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    const int lr = tid >> 2, lk = (tid & 3) * 8;
+
+    for (int k0 = 0; k0 < 1536; k0 += 32) {
+        if (lr < 32) {
+            if (s_row[lr] >= 0) *reinterpret_cast<uint4*>(&Xs[lr][lk]) = *reinterpret_cast<const uint4*>(z_or_h2 + (size_t)s_row[lr] * 1536 + k0 + lk);
+            else *reinterpret_cast<uint4*>(&Xs[lr][lk]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        {
+            const int sb = k0 >> 8;
+            const int lane8 = ((k0 & 255) + lk) >> 3;
+            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb0;
+            float wf[8];
+            decode_8_f32_sw(code0, wp0, sb, lane8, wf);
+#pragma unroll
+            for (int q = 0; q < 8; ++q) Ws0[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
+            if constexpr (IS_GU) {
+                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb1;
+                decode_8_f32_sw(up_code, wp1, sb, lane8, wf);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) Ws1[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const wmma_h16 af = *reinterpret_cast<const wmma_h16*>(&Xs[wm * 16 + l16][kk * 16]);
+            const wmma_h16 b0 = *reinterpret_cast<const wmma_h16*>(&Ws0[wn * 16 + l16][kk * 16]);
+            ag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b0, ag);
+            if constexpr (IS_GU) {
+                const wmma_h16 b1 = *reinterpret_cast<const wmma_h16*>(&Ws1[wn * 16 + l16][kk * 16]);
+                au = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b1, au);
+            }
+        }
+        __syncthreads();
+    }
+    const int col = n0 + wn * 16 + l16;
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int ml = m0 + wm * 16 + 2 * q + hi;
+        if (ml < n) {
+            const int pid = IS_GU ? (base + ml) : pairs[base + ml];
+            if constexpr (IS_GU) h2_out[(size_t)pid * 1536 + col] = __float2half(hy4_swiglu_clamp(ag[q], au[q]));
+            else y_out[(size_t)pid * 1536 + col] = ag[q] * topk_w[pid];
+        }
+    }
+#else
+    (void)sec4; (void)ex_raw; (void)z_or_h2; (void)topk_w; (void)cnt; (void)off; (void)pairs; (void)active; (void)nact; (void)h2_out; (void)y_out;
+#endif
+}
+#endif  // !HY4_CUDA
 
 // =================================================================================================
-// 6. DFly2.1 Candidate Scoring for GGUF lm_head / logit_correction.out_proj
+// 6. DFly2.1 Candidate Scoring for ALL GGUF lm_head / logit_correction.out_proj formats
 // =================================================================================================
-template <int FMT>
-__global__ void __launch_bounds__(256) k_dfly_cand_score_gguf(const uint8_t* __restrict__ W, int K,
+__global__ void __launch_bounds__(256) k_dfly_cand_score_gguf(int fmt, const uint8_t* __restrict__ W, int K,
                                                                const int32_t* __restrict__ cand,
                                                                const __half* __restrict__ h,
                                                                float* __restrict__ score, int N,
@@ -1618,11 +2144,11 @@ __global__ void __launch_bounds__(256) k_dfly_cand_score_gguf(const uint8_t* __r
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     const int k = blockIdx.x * 8 + wave;
     if (k >= N) return;
-    const size_t rb = gguf_row_bytes(FMT, K);
+    const size_t rb = gguf_row_bytes(fmt, K);
     const uint8_t* rp = W + (size_t)cand[k] * rb;
     float acc = 0.f;
     for (int i = lane; i < K; i += 32) {
-        acc += decode_elem<FMT>(rp, i) * __half2float(h[i]);
+        acc += decode_elem_sw(fmt, rp, i) * __half2float(h[i]);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
@@ -1634,12 +2160,98 @@ __global__ void __launch_bounds__(256) k_dfly_cand_score_gguf(const uint8_t* __r
 
 inline void dfly_cand_score_gguf(hipStream_t s, int fmt, const void* W, int K, const int32_t* cand,
                                   const __half* h, float* score, int N, float scale = 1.0f, bool add_to_existing = false) {
+    if (!is_gguf_fmt(fmt)) { fprintf(stderr, "dfly_cand_score_gguf: unsupported fmt %d\n", fmt); exit(2); }
     dim3 g((N + 7) / 8);
-    switch (fmt) {
-        case FMT_G_Q8_0: hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_Q8_0>), g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
-        case FMT_G_BF16: hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_BF16>), g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
-        case FMT_G_F16:  hipLaunchKernelGGL((k_dfly_cand_score_gguf<FMT_G_F16>),  g, dim3(256), 0, s, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing); break;
-        default: fprintf(stderr, "dfly_cand_score_gguf: unsupported fmt %d\n", fmt); exit(2);
+    hipLaunchKernelGGL(k_dfly_cand_score_gguf, g, dim3(256), 0, s, fmt, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing);
+}
+
+// =================================================================================================
+// 7. Multi-Format GGUF Engram Row Decode + RMSNorm Kernels (BF16/F16=192B, Q8_0=102B, IQ4_NL=54B)
+// =================================================================================================
+__global__ void k_engram_rows_bf16(const uint8_t* __restrict__ raw, const float* __restrict__ lnw /*[16][96]*/,
+                                   const uint8_t* __restrict__ valid /*[T][16]*/, __half* __restrict__ r) {
+    const int t = blockIdx.x, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* row = raw + ((size_t)t * 16 + c) * 192;
+    float v[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        v[j] = bf16_f32(ld16u(row + (size_t)(lane + 32 * j) * 2));
+        ss += v[j] * v[j];
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o);
+    const float inv = rsqrtf(ss / 96.0f + 1.1920929e-7f);
+    const float vm = valid[(size_t)t * 16 + c] ? 1.0f : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) r[(size_t)t * 1536 + c * 96 + lane + 32 * j] = __float2half(v[j] * inv * lnw[c * 96 + lane + 32 * j] * vm);
+}
+
+__global__ void k_engram_rows_f16(const uint8_t* __restrict__ raw, const float* __restrict__ lnw /*[16][96]*/,
+                                  const uint8_t* __restrict__ valid /*[T][16]*/, __half* __restrict__ r) {
+    const int t = blockIdx.x, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* row = raw + ((size_t)t * 16 + c) * 192;
+    float v[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        v[j] = fp16_f32(ld16u(row + (size_t)(lane + 32 * j) * 2));
+        ss += v[j] * v[j];
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o);
+    const float inv = rsqrtf(ss / 96.0f + 1.1920929e-7f);
+    const float vm = valid[(size_t)t * 16 + c] ? 1.0f : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) r[(size_t)t * 1536 + c * 96 + lane + 32 * j] = __float2half(v[j] * inv * lnw[c * 96 + lane + 32 * j] * vm);
+}
+
+__global__ void k_engram_rows_q8_0(const uint8_t* __restrict__ raw, const float* __restrict__ lnw /*[16][96]*/,
+                                   const uint8_t* __restrict__ valid /*[T][16]*/, __half* __restrict__ r) {
+    const int t = blockIdx.x, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* row = raw + ((size_t)t * 16 + c) * 102;
+    float v[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const uint8_t* blk = row + j * 34;
+        v[j] = fp16_f32(ld16u(blk)) * (float)(int8_t)blk[2 + lane];
+        ss += v[j] * v[j];
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o);
+    const float inv = rsqrtf(ss / 96.0f + 1.1920929e-7f);
+    const float vm = valid[(size_t)t * 16 + c] ? 1.0f : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) r[(size_t)t * 1536 + c * 96 + lane + 32 * j] = __float2half(v[j] * inv * lnw[c * 96 + lane + 32 * j] * vm);
+}
+
+__global__ void k_engram_rows_iq4_nl(const uint8_t* __restrict__ raw, const float* __restrict__ lnw /*[16][96]*/,
+                                     const uint8_t* __restrict__ valid /*[T][16]*/, __half* __restrict__ r) {
+    const int t = blockIdx.x, c = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint8_t* row = raw + ((size_t)t * 16 + c) * 54;
+    float v[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const uint8_t* blk = row + j * 18;
+        const uint8_t qb = (lane < 16) ? (blk[2 + lane] & 0xFu) : (blk[2 + lane - 16] >> 4);
+        v[j] = fp16_f32(ld16u(blk)) * (float)gqtab::kvalues_iq4nl[qb];
+        ss += v[j] * v[j];
+    }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o);
+    const float inv = rsqrtf(ss / 96.0f + 1.1920929e-7f);
+    const float vm = valid[(size_t)t * 16 + c] ? 1.0f : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) r[(size_t)t * 1536 + c * 96 + lane + 32 * j] = __float2half(v[j] * inv * lnw[c * 96 + lane + 32 * j] * vm);
+}
+
+inline void engram_rows_dispatch(hipStream_t s, int engram_fmt, const uint8_t* raw, const float* lnw,
+                                  const uint8_t* valid, __half* r, int T) {
+    switch (engram_fmt) {
+        case 43: hipLaunchKernelGGL(k_engram_rows_fp8,    dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
+        case 30: hipLaunchKernelGGL(k_engram_rows_bf16,   dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
+        case 1:  hipLaunchKernelGGL(k_engram_rows_f16,    dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
+        case 8:  hipLaunchKernelGGL(k_engram_rows_q8_0,   dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
+        case 20: hipLaunchKernelGGL(k_engram_rows_iq4_nl, dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
+        default: hipLaunchKernelGGL(k_engram_rows,        dim3(T), dim3(512), 0, s, raw, lnw, valid, r); break;
     }
 }
 

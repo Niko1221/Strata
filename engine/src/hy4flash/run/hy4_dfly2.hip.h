@@ -228,14 +228,14 @@ __global__ void k_dfly_fuse012(float* __restrict__ H, const float* __restrict__ 
 //   conf = sigmoid(dot(Hf_j[0..3071], cw[0..3071]) + dot(v[0..127], cw[3072..3199]) + cb[0])  (uses UNCORRECTED Hf_j)
 __global__ void k_dfly21_conf_lc(const float* __restrict__ Hf_j, const float* __restrict__ lc,
                                  const float* __restrict__ cw, const float* __restrict__ cb,
-                                 __half* __restrict__ lc_h, float* __restrict__ conf, int lc_rank, float slot_scale) {
+                                 __half* __restrict__ lc_h, float* __restrict__ conf, int lc_rank, float slot_scale, bool conf_with_lc) {
     __shared__ float sh[32];
     float dot = 0.f;
     for (int i = threadIdx.x; i < HID; i += blockDim.x) dot += Hf_j[i] * cw[i];
     for (int i = threadIdx.x; i < lc_rank; i += blockDim.x) {
         const float v = lc[i] * slot_scale;
         lc_h[i] = __float2half(v);
-        dot += v * cw[HID + i];
+        if (conf_with_lc) dot += v * cw[HID + i];
     }
     dot = block_sum(dot, sh);
     if (threadIdx.x == 0) *conf = 1.0f / (1.0f + expf(-(dot + cb[0])));
@@ -461,9 +461,11 @@ struct DFly2 {
     bool is_v21 = false;
     bool is_mtp = false;
     bool sample_from_anchor = false;
+    bool conf_with_lc = true;
     std::unique_ptr<MtpDraft> mtp;
     int mask_id = DFLY_MASK_ID;
     int lc_rank = 128;
+    int n_corr = HID;
     int target_kv_layers[5] = {25, 29, 33, 37, 41};
     float slot_scale_h[DFLY_KMAX] = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
     uint8_t* d_dfly_buf = nullptr;
@@ -559,8 +561,9 @@ struct DFly2 {
         F4 = al<float>(B * 16384);
         Ec = al<float>(HID);
         Dn = al<float>(HID);
-        G = al<float>(HID);
-        U = al<float>(HID);
+        const size_t n_corr_sz = (size_t)std::max(HID, n_corr);
+        G = al<float>(n_corr_sz);
+        U = al<float>(n_corr_sz);
         d_conf = al<float>(16);
         hprev_f = al<float>(HID);
         d_lc = al<float>(256);
@@ -573,7 +576,7 @@ struct DFly2 {
         o_h = al<__half>(B * 8192);
         mlp_h = al<__half>(B * 9216);
         hcin = al<__half>(2 * HID);
-        act = al<__half>(HID);
+        act = al<__half>(n_corr_sz);
         hc_h = al<__half>(HID);
         hprev_h = al<__half>(HID);
         d_lc_h = al<__half>(256);
@@ -596,33 +599,20 @@ struct DFly2 {
 #endif
     }
 
-    // Load external Hy4.1 DFly2.1 GGUF (Hy4.1-flash-DFly2.1-Q8_0.gguf / BF16, schema_version=2, 96 tensors).
+    // Load external Hy4.1 DFly2.1 GGUF (AngelSlim v2 OR compact GSQ-RCO dfly-Q8_0.gguf / dfly-BF16.gguf, schema_version=2, 96 tensors).
     bool init_gguf(const std::string& dfly_gguf_path, std::string& err) {
         GgufDoc doc;
         if (!parse_gguf_file(dfly_gguf_path, doc, err, false)) return false;
-        const std::string arch = doc.str_or("general.architecture", "");
-        const int64_t schema_ver = doc.i64_or("hy_v4_next_dfly.schema_version", 0);
-        if (arch != "hy_v4_next_dfly" || schema_ver != 2) {
-            err = "expected DFly2.1 GGUF (arch=hy_v4_next_dfly, schema_version=2), got arch=" + arch + " schema=" + std::to_string(schema_ver);
-            return false;
-        }
-        if (doc.i64_or("hy_v4_next_dfly.block_count", 5) != 5) {
-            err = "DFly2.1 block_count must be 5";
-            return false;
-        }
-        mask_id = (int)doc.i64_or("tokenizer.ggml.mask_token_id", DFLY_MASK_ID);
-        lc_rank = (int)doc.i64_or("hy_v4_next_dfly.logit_correction_rank", 128);
-        sample_from_anchor = doc.i64_or("hy_v4_next_dfly.sample_from_anchor", 1) != 0;
-        if (lc_rank <= 0 || lc_rank > 256) {
-            err = "unsupported DFly2.1 logit_correction_rank " + std::to_string(lc_rank);
-            return false;
-        }
-        if (const GgufKV* tkv = doc.get_kv("hy_v4_next_dfly.target_kv_layers")) {
-            if (tkv->arr_i64.size() == 5) {
-                for (int d = 0; d < 5; ++d) target_kv_layers[d] = (int)tkv->arr_i64[d];
-            }
-        }
-        // Compute total device buffer size (upcasting any 1D F16/BF16 norm/gate/scale/conf to F32).
+        Dfly21HeaderInfo hi;
+        if (!parse_dfly21_gguf_meta(doc, hi, err)) return false;
+        mask_id = hi.mask_id;
+        lc_rank = hi.lc_rank;
+        n_corr = hi.n_corr;
+        sample_from_anchor = hi.sample_from_anchor;
+        conf_with_lc = hi.conf_with_lc;
+        for (int d = 0; d < 5; ++d) target_kv_layers[d] = hi.target_kv_layers[d];
+
+        // Compute total device buffer size (upcasting any 1D or [N,1] F16/BF16 norm/gate/scale/conf to F32).
         uint64_t total_dev = 0;
         dfly_T.clear();
         for (const auto& t : doc.tensors) {
@@ -631,14 +621,15 @@ struct DFly2 {
                 err = "unsupported DFly2.1 tensor type " + std::to_string(t.gtype) + " for " + t.name;
                 return false;
             }
-            const bool upcast_1d = (t.ndim == 1) && (t.gtype == 1 || t.gtype == 30);
+            const bool is_vec = (t.ndim == 1) || (t.ndim == 2 && t.dims[1] == 1);
+            const bool upcast_1d = is_vec && (t.gtype == 1 || t.gtype == 30);
             const uint64_t nbytes = upcast_1d ? (t.dims[0] * 4ull) : t.nbytes;
             total_dev = (total_dev + 255ull) & ~255ull;
             TInfo ti;
             ti.fmt = upcast_1d ? FMT_F32 : fmt;
             ti.off = total_dev;
             ti.bytes = nbytes;
-            if (t.ndim == 1) {
+            if (is_vec) {
                 ti.shape = {(int64_t)t.dims[0]};
             } else if (t.ndim == 2) {
                 ti.shape = {(int64_t)t.dims[1], (int64_t)t.dims[0]};
@@ -647,25 +638,8 @@ struct DFly2 {
             } else {
                 ti.shape = {(int64_t)t.dims[3], (int64_t)t.dims[2], (int64_t)t.dims[1], (int64_t)t.dims[0]};
             }
-            dfly_T[t.name] = ti;
+            dfly_T[canonical_dfly21_name(t.name)] = ti;
             total_dev += nbytes;
-        }
-        // Verify required DFly2.1 tensors exist.
-        const char* req[] = {
-            "blk.0.attn_q_a.weight", "blk.0.attn_k_b.weight", "blk.0.attn_v_b.weight",
-            "blk.4.ffn_down.weight", "output_norm.weight",
-            "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight", "dfly_fusion_gate.weight",
-            "dfly_logit_correction_hnorm.weight", "dfly_logit_correction_enorm.weight",
-            "dfly_logit_correction_gate.weight", "dfly_logit_correction_up.weight",
-            "dfly_logit_correction_down.weight", "dfly_logit_correction_out.weight",
-            "dfly_logit_correction_slot_scale.weight",
-            "dfly_confidence.weight", "dfly_confidence.bias",
-        };
-        for (const char* rn : req) {
-            if (!dfly_T.count(rn)) {
-                err = std::string("DFly2.1 GGUF missing required tensor ") + rn;
-                return false;
-            }
         }
         size_t fr = 0, tot = 0;
         if (hipMemGetInfo(&fr, &tot) == hipSuccess) {
@@ -691,7 +665,8 @@ struct DFly2 {
         }
         std::vector<uint8_t> hbuf;
         for (const auto& t : doc.tensors) {
-            const TInfo& ti = dfly_T.at(t.name);
+            const std::string cname = canonical_dfly21_name(t.name);
+            const TInfo& ti = dfly_T.at(cname);
             hbuf.resize((size_t)t.nbytes);
 #ifdef _WIN32
             _fseeki64(f, (__int64)t.abs_off, SEEK_SET);
@@ -705,19 +680,20 @@ struct DFly2 {
                 err = "truncated read of DFly2.1 tensor " + t.name;
                 return false;
             }
-            const bool upcast_1d = (t.ndim == 1) && (t.gtype == 1 || t.gtype == 30);
+            const bool is_vec = (t.ndim == 1) || (t.ndim == 2 && t.dims[1] == 1);
+            const bool upcast_1d = is_vec && (t.gtype == 1 || t.gtype == 30);
             if (upcast_1d) {
                 std::vector<float> f32((size_t)t.dims[0]);
                 const uint16_t* src16 = reinterpret_cast<const uint16_t*>(hbuf.data());
                 for (size_t k = 0; k < f32.size(); ++k) {
                     f32[k] = (t.gtype == 30) ? gcpu::bf16_to_f32(src16[k]) : gcpu::fp16_to_f32(src16[k]);
                 }
-                if (t.name == "dfly_logit_correction_slot_scale.weight") {
+                if (cname == "dfly_logit_correction_slot_scale.weight") {
                     for (int k = 0; k < DFLY_KMAX && (size_t)k < f32.size(); ++k) slot_scale_h[k] = f32[k];
                 }
                 HCK(hipMemcpy(d_dfly_buf + ti.off, f32.data(), f32.size() * 4, hipMemcpyHostToDevice));
             } else {
-                if (t.name == "dfly_logit_correction_slot_scale.weight" && t.gtype == 0) {
+                if (cname == "dfly_logit_correction_slot_scale.weight" && t.gtype == 0) {
                     const float* sf = reinterpret_cast<const float*>(hbuf.data());
                     const size_t ns = (size_t)t.nbytes / 4;
                     for (int k = 0; k < DFLY_KMAX && (size_t)k < ns; ++k) slot_scale_h[k] = sf[k];
@@ -729,10 +705,11 @@ struct DFly2 {
         alloc_scratch();
         is_v21 = true;
         ok = true;
-        fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB, %zu tensors, rank=%d, mask=%d, fuse012=%d, sfa=%d, slot_scale=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]) in %.2f s\n",
-                dfly_gguf_path.c_str(), total_dev / 1048576.0, dfly_T.size(), lc_rank, mask_id,
+        fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB, %zu tensors, schema=%s, rank=%d, n_corr=%d, mask=%d, fuse012=%d, sfa=%d, conf_lc=%d, slot_scale=[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f]) in %.2f s\n",
+                dfly_gguf_path.c_str(), total_dev / 1048576.0, dfly_T.size(),
+                hi.compact_v2 ? "v2-compact" : "v2", lc_rank, n_corr, mask_id,
                 (int)(dfly_T.count("dfly_fusion_gate1.weight") && dfly_T.count("dfly_fusion_gate2.weight")),
-                (int)sample_from_anchor,
+                (int)sample_from_anchor, (int)conf_with_lc,
                 slot_scale_h[0], slot_scale_h[1], slot_scale_h[2], slot_scale_h[3], slot_scale_h[4], slot_scale_h[5], slot_scale_h[6],
                 now_s() - t0);
         return true;
@@ -1021,11 +998,11 @@ struct DFly2 {
                                dfly_wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
             dfly_lin("dfly_logit_correction_gate.weight", hcin, G, 1);
             dfly_lin("dfly_logit_correction_up.weight", hcin, U, 1);
-            hipLaunchKernelGGL(k_swiglu_h, dim3((HID + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)HID);
+            hipLaunchKernelGGL(k_swiglu_h, dim3((n_corr + 255) / 256), dim3(256), 0, st, (const float*)G, (const float*)U, act, (size_t)n_corr);
             dfly_lin("dfly_logit_correction_down.weight", act, d_lc, 1);
             const float sc = slot_scale_h[std::min(std::max(0, j - 1), DFLY_KMAX - 1)];
             hipLaunchKernelGGL(k_dfly21_conf_lc, dim3(1), dim3(256), 0, st, (const float*)(Hf + (size_t)h_idx * HID), (const float*)d_lc,
-                               dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"), d_lc_h, conf_dst, lc_rank, sc);
+                               dfly_wf("dfly_confidence.weight"), dfly_wf("dfly_confidence.bias"), d_lc_h, conf_dst, lc_rank, sc, conf_with_lc);
             const TInfo& lco = dfly_ti("dfly_logit_correction_out.weight");
             if (N > 0) {
                 const int32_t* cptr = d_cand + (size_t)(j - 1) * N;
