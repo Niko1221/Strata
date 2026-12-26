@@ -43,6 +43,32 @@ def is_hy4_exe(exe) -> bool:
     return _base(exe).startswith(EXE_PREFIX)
 
 
+def expert_placement(info: dict) -> dict:
+    """Project a complete Hy4 load into status (decimal GB) and the monitor (MiB)."""
+    keys = ("experts", "ram_experts", "ram_expert_bytes", "ssd_experts", "ssd_expert_bytes")
+    if any(not isinstance(info.get(k), int) or info[k] < 0 for k in keys):
+        return {}
+    per_device = {}
+    slots = size = 0
+    for card in str(info["expert_gpus"]).split(","):
+        parts = card.split(":")
+        if len(parts) != 3 or not all(p.isdecimal() and len(p) <= 20 for p in parts):
+            return {}
+        dev, count, nbytes = map(int, parts)
+        if str(dev) in per_device:
+            return {}
+        per_device[str(dev)] = {"experts": count, "gb": nbytes / 1e9}
+        slots += count
+        size += nbytes
+    if slots + info["ram_experts"] + info["ssd_experts"] != info["experts"]:
+        return {}
+    return {"expert_slots": slots, "expert_cache_mib": size // (1 << 20),
+            "vram": {"experts": info["experts"], "vram_experts": slots, "vram_gb": size / 1e9,
+                     "ram_experts": info["ram_experts"], "ram_gb": info["ram_expert_bytes"] / 1e9,
+                     "ssd_experts": info["ssd_experts"], "ssd_gb": info["ssd_expert_bytes"] / 1e9,
+                     "per_device": per_device}}
+
+
 def is_hy4_model_path(path) -> bool:
     """True when a model path names a Tencent Hy4-Flash `.strata` file (even if the run config's arch/exe was miswritten)."""
     name = _base(path)

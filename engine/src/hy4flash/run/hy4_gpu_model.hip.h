@@ -170,6 +170,8 @@ struct GpuModel {
     // expert tiering (load_experts_tiered): per directory index (layer*512 + rank) tier 0 = device arena, 1 = pinned host memory read by the GPU
     uint8_t* h_arena = nullptr;
     uint64_t vram_expert_bytes = 0, host_expert_bytes = 0, n_vram_experts = 0, n_host_experts = 0;
+    // Load-time placement excludes adaptive cache copies and includes CPU-resident experts.
+    uint64_t static_expert_bytes = 0, ram_expert_bytes = 0, ssd_expert_bytes = 0, n_ssd_experts = 0;
     std::vector<uint8_t> expert_tier;
     std::vector<int> expert_rank;              // [41*512] indexed by moe_layer*512 + expert_id -> hotness rank 0..511
     std::vector<std::vector<bool>> cpu_mask;   // [41][512] by expert id: tier-2 experts (resident in host RAM, computed by hy4_cpu_experts); empty when none
@@ -1156,6 +1158,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         if (tier[i] == 1) { off[i] = hb; hb += al(dir[i].body_bytes); ++n_h; }
         else if (tier[i] == 2) ++n_h;
     }
+    g.ram_expert_bytes = hb;
     if (cpu_mode) {
         // RAM budget for the host-resident experts: the cold tail (highest ranks, rank-major order) is not loaded and is read from the file on demand (SSD) instead
         uint64_t host_total = 0;
@@ -1178,6 +1181,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             fprintf(stderr, "[load] RAM budget %.1f GB for the host experts (%.1f GB wanted): %llu experts (%.2f GB, the coldest ranks) stay on the SSD\n", budget_gb, host_total / 1e9, (unsigned long long)n_cold,
                     cold_bytes / 1e9);
         }
+        g.ram_expert_bytes = host_total - cold_bytes;
     }
     HCK(hipSetDevice(g.primary_gpu));
     {
@@ -1257,6 +1261,9 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     g.host_expert_bytes = hb;
     g.n_vram_experts = n_v;
     g.n_host_experts = n_h;
+    g.static_expert_bytes = vb;
+    g.n_ssd_experts = n_cold;
+    g.ssd_expert_bytes = cold_bytes;
     g.expert_tier = tier;
     const int NT = 8;
     std::atomic<size_t> next{0};

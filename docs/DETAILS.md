@@ -441,6 +441,10 @@ API without the engine or the vision encoder. The first generation request or `P
 `application/json` and no foreign browser Origin, and return **409** while a request is active or queued). `/api/health`
 aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
 
+For Hy4-Flash on HIP and CUDA, `/v1/status` reports expert placement at load time under `vram` when available.
+`vram_experts`, `ram_experts` and `ssd_experts` add up to `experts`. The matching sizes are `vram_gb`, `ram_gb` and
+`ssd_gb` in decimal GB. `per_device` lists `experts` and `gb` by GPU ID. Adaptive cache copies are excluded.
+
 **Giving part of the VRAM back while it keeps serving** (opt-in, one NVIDIA GPU, [VRAM_ELASTIC.md](VRAM_ELASTIC.md)). With
 `"vram_elastic": true` (engine flag `--vram-elastic`) the expert cache is allocated in 512 MiB segments
 (`"vram_segment_mib"`). `POST /v1/vram` with `{"reserve_mib": 8000}` shrinks it between requests until that much VRAM is free;

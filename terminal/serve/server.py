@@ -1333,6 +1333,8 @@ class StrataEngine:
         for kv in line.split()[1:]:
             k, _, v = kv.partition("=")
             fields[k] = int(v) if v.lstrip("-").isdigit() else v
+        if fields.get("arch") == hy4_kind.ARCH and "expert_gpus" in fields:
+            fields.update(hy4_kind.expert_placement(fields))
         self.info.update(fields)
 
     def _route_dsv41_multi(self, line, slot_q, slot_busy, rids) -> bool:
