@@ -107,8 +107,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.arch = GpuArch::BlackwellSmall;
             t.name = "bw_small";
             t.mmvq_rows_q4k = 4;
-            t.mmvq_rows_iq = 2;
-            t.mmvq_rows_q8_0 = 2;
+            t.mmvq_rows_iq = 4;
+            t.mmvq_rows_q8_0 = 4;
             t.mmvq_min_warps = 768;
             t.pgemm_use_mma = true;
             t.pgemm_max_cfg = 2;
@@ -117,7 +117,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.prefetch_ahead_layers = 1;
             t.cpu_miss_worker_cap = 12;
             t.vision_gpu_min_vram_gib = 22.0;
-            t.engram_ram_promote_gib = 192.0;
+            t.engram_ram_promote_gib = 80.0;
             t.auto_mtp_q8 = true;
         }
         return t;

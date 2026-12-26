@@ -229,12 +229,12 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
             else:
                 env.pop(key, None)
     selected = s.gpus or [0]
-    card = next((c for c in computer.usable_gpus if len(selected) == 1
+    card = next((c for c in computer.usable_gpus if len(selected) in (1, 2)
                  and int(c.get("index", -1)) == selected[0] and c.get("vendor") == "nvidia"), None)
     h20 = card is not None and re.search(r"\bH20\b", card.get("name", ""), re.I) is not None
     ada_4090 = card is not None and is_48g_4090(card)
-    # Feature defaults follow what the engine build supports, on any single CUDA card.
-    caps = runtime_capabilities(cfg.get("exe", "")) if len(selected) == 1 and cfg.get("backend") == "cuda" else set()
+    # Feature defaults follow what the engine build supports, on one CUDA card or primary + peer.
+    caps = runtime_capabilities(cfg.get("exe", "")) if len(selected) in (1, 2) and cfg.get("backend") == "cuda" else set()
     auto = {}
     def default(key: str, enabled: bool):
         if key in s.extra:
@@ -429,8 +429,10 @@ def defaults(s, computer, src: Path | None = None):
         raise ValueError("hy4-flash keeps its latent KV cache as int8 (Q8_0) or fp16; use --kv int8 or --kv fp16.")
     if s.tune != "skip" or s.split_engine not in (None, "off") or s.gpu_roles:
         raise ValueError("hy4-flash does not use the Qwen tuner or GPU roles; use --gpu N --tune skip --split-engine off.")
-    if s.gpus and len(s.gpus) != 1:
-        raise ValueError("hy4-flash currently uses one GPU; specify one index with --gpu N.")
+    if s.gpus and len(s.gpus) > 2:
+        raise ValueError("hy4-flash supports one GPU or two NVIDIA GPUs (primary + peer); specify --gpu N or --gpu N,M.")
+    if s.gpus and len(set(s.gpus)) != len(s.gpus):
+        raise ValueError("hy4-flash --gpu indices must be distinct.")
     if "--expert-host" in s.extra:
         raise ValueError("The saved hy4-flash expert-host budget has been retired. Choose --resident-experts "
                          "for split GPU/RAM storage or --no-resident-experts for a full host copy.")
@@ -457,6 +459,12 @@ def defaults(s, computer, src: Path | None = None):
     card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[0]), None)
     if card is None:
         raise ValueError(f"hy4-flash GPU {s.gpus[0]} is not an available GPU.")
+    if len(s.gpus) == 2:
+        peer_card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[1]), None)
+        if peer_card is None:
+            raise ValueError(f"hy4-flash peer GPU {s.gpus[1]} is not an available GPU.")
+        if card.get("vendor") != "nvidia" or peer_card.get("vendor") != "nvidia":
+            raise ValueError("hy4-flash dual-GPU peer mode requires two NVIDIA CUDA GPUs.")
     if card.get("vendor") == "apple":
         _metal_defaults(s, src)
         return
@@ -906,10 +914,12 @@ def environment() -> dict[str, str]:
         STRATA_CPU_Q81_VECTOR_QUANT STRATA_CPU_Q81_PAIR_GU STRATA_HY4_FLASH_PREFILL_PIPELINE
         STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ STRATA_HY4_FLASH_PREFILL_ROW_PLAN STRATA_HY4_FLASH_PREFILL_ROW_SCATTER
         STRATA_HY4_FLASH_PREFILL_QUANT_REUSE STRATA_HY4_FLASH_PREFILL_HOST_ASYNC STRATA_HY4_FLASH_PREFILL_DIRECT_DMA
-        STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR"""
+        STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR
+        STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST STRATA_HY4_FLASH_CPU_IQ_SIMD
+        HY4_FLASH_ASYNC_PARALLEL_PIPELINE"""
     off = """STRATA_HY4_FLASH_ASYNC_MAP_SYNC_ONCE STRATA_HY4_FLASH_ASYNC_SHARED_EARLY STRATA_HY4_FLASH_ASYNC_SINGLE_PHASE
-        HY4_FLASH_ASYNC_PARALLEL_PIPELINE HY4_FLASH_ASYNC_STAGE_PIPELINE
-        STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K
+        HY4_FLASH_ASYNC_STAGE_PIPELINE
+        STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K
         STRATA_HY4_FLASH_PREFILL_BORROW"""
     env = {k: "1" for k in on.split()}
     env.update({k: "0" for k in off.split()})
@@ -1198,6 +1208,7 @@ def config(s, src: Path) -> dict:
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
+            (["--hy4-peer-device", "1"] if backend == "cuda" and s.gpus and len(s.gpus) == 2 else []) +
             (["--parallel", str(parallel)] if parallel > 1 else []) +
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +

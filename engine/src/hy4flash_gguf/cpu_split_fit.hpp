@@ -6,20 +6,48 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::hy4_flash {
+
+/// Opt-in self-calibration guard (`STRATA_HY4_FLASH_CPU_PCIE_GUARD=1`, default OFF) modeled on CpuMoeMissPool (#11104).
+inline bool cpu_pcie_guard_enabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_CPU_PCIE_GUARD");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+/// Self-calibration predicate comparing fitted PCIe DMA ms/expert (`model.g`) against fitted CPU ms/expert (`model.c`).
+/// Dimensionless ratio `c / g == link_gbs / cpu_gbs` mirrors CpuMoeMissPool (#10761, #11104):
+///   * Fast PCIe regime (`g <= 0.20 ms/exp`, typical >= 20 GB/s PCIe 4/5):
+///     fires when `c >= 1.35 * g`, or when CPU is below fast-CPU threshold (`c >= 0.14 ms/exp`) and `c >= 0.80 * g`.
+///   * Mid PCIe regime (`0.20 < g <= 0.50 ms/exp`, typical 10-20 GB/s PCIe 3.0 x16 / 4.0 x8):
+///     requires `c >= 1.50 * g` so competitive CPU pools remain hybrid (#11104).
+///   * Slow PCIe regime (`g > 0.50 ms/exp`, < 10 GB/s): never suppresses CPU offload.
+inline bool pcie_link_beats_cpu(const PcieModel& model) noexcept {
+    if (!model.ready() || !(model.g > 1e-6) || !(model.c > 0.0)) return false;
+    if (model.g > 0.50) return false;
+    if (model.g <= 0.20) {
+        return (model.c >= 1.35 * model.g) || (model.c >= 0.14 && model.c >= 0.80 * model.g);
+    }
+    return model.c >= 1.50 * model.g;
+}
 
 // A fit calibrated mostly at zero or one CPU expert cannot distinguish fixed
 // overhead from marginal cost. Occasionally measure a wider batch on a layer
 // where free GPU slots and the configured CPU cap actually permit it.
 struct CpuSplitProbe {
     bool enabled = false;
+    bool pcie_guard = cpu_pcie_guard_enabled();
     std::uint64_t trials = 0, overpredicted = 0;
 
     int choose(int planned, int capacity, const PcieModel& model) {
         pending = false;
         if (capacity < 2 || !model.ready()) return planned;
+        if (pcie_guard && planned == 0 && pcie_link_beats_cpu(model)) return planned;
         if (planned >= 2) {
             remaining = interval = 32;
             return planned;
@@ -52,7 +80,11 @@ private:
 // are observed immediately, even when the corresponding CPU sample is delayed.
 struct CpuSplitFit {
     enum class Mode { Ordinary, SkipFirst, Huber, Bounded };
+    static constexpr int kNarrowBatchMaxMiss = 8;
     Mode mode = Mode::Ordinary;
+    bool pcie_guard = cpu_pcie_guard_enabled();
+    mutable bool link_beats_cpu = false;
+    mutable std::uint64_t pcie_guard_trips = 0;
     std::uint64_t observed = 0, downweighted = 0;
     double first_ms = 0, first_weight = 0;
 
@@ -78,10 +110,14 @@ struct CpuSplitFit {
     void solve(PcieModel& model) const {
         if (mode != Mode::Bounded) {
             model.solve();
+            apply_pcie_guard(model);
             return;
         }
         model.solve_gpu();
-        if (model.ncpu < 8) return;
+        if (model.ncpu < 8) {
+            link_beats_cpu = false;
+            return;
+        }
 
         // Fit in coordinates (a, c-d, d) to enforce the cost bounds with the same ridge penalty.
         const double ridge = 1e-3 * model.A[0][0];
@@ -131,6 +167,7 @@ struct CpuSplitFit {
         model.a = best[0];
         model.c = best[1] + best[2];
         model.d = best[2];
+        apply_pcie_guard(model);
     }
 
     void sample(PcieModel& model, int cpu, int gpu, double cpu_ms, double gpu_ms) {
@@ -155,6 +192,17 @@ struct CpuSplitFit {
 
 private:
     static constexpr int size = 16;
+
+    void apply_pcie_guard(PcieModel& model) const {
+        link_beats_cpu = pcie_guard && pcie_link_beats_cpu(model);
+        if (!link_beats_cpu) return;
+        ++pcie_guard_trips;
+        // Raise only the solved fixed intercept `a` (leaving sufficient statistics A/B and marginal `c` intact):
+        // narrow single-token misses (<= kNarrowBatchMaxMiss) route 100% to PCIe DMA, periodic 1-in-64 exploration
+        // still re-measures CPU for automatic recovery, and wide batches (> kNarrowBatchMaxMiss) still use CPU.
+        const double floor_a = model.g0 + static_cast<double>(kNarrowBatchMaxMiss) * model.g;
+        if (model.a < floor_a) model.a = floor_a;
+    }
     struct Observation { int cpu, gpu; double ms; };
     std::array<Observation, size> batch{};
     int count = 0;

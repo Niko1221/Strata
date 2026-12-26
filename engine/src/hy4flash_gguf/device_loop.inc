@@ -74,7 +74,9 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
     // target graph while the service still plans that tail deadlocks on phase B.
     if(!w.slices.prepare_window(gg,T,g.expert_dim,g.expert_ff,g.swiglu_clamp))return false;
     const auto* te=gg.info("token_embd.weight");if(!te||te->type!=8)return false;
-    const auto* table=gg.info("per_layer_token_embd.weight");if(!table||table->type!=43)return false;
+    const auto* table=gg.info("per_layer_token_embd.weight");
+    if(!table||(table->type!=8&&table->type!=20&&table->type!=43))return false;
+    if((table->type==8||table->type==20)&&(g.engram_head_dim%32)!=0)return false;
     const int max_base=w.idx_engaged?cache.max_tokens:std::min(cache.max_tokens,g.idx_top_k-g.idx_kpool);
     if(base+T>max_base)return false;
     auto ck=[](cudaError_t e){if(e!=cudaSuccess)throw std::runtime_error(std::string("hy4-flash device loop: ")+cudaGetErrorString(e));};
@@ -91,8 +93,8 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
         const size_t row_count=(size_t)nb*T*cols*dim,valid_count=(size_t)nb*T*cols;
         ck(cudaHostAlloc((void**)&r.pinned,(row_count+valid_count)*4,strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)));
         result={base,remaining,history.back(),0,0,0,0,0,0};
-        ck(cudaMemcpy(state.p,&result,sizeof result,cudaMemcpyHostToDevice));
-        ck(cudaMemcpy(hist.p,history.data(),history.size()*4,cudaMemcpyHostToDevice));
+        ck(cudaMemcpyAsync(state.p,&result,sizeof result,cudaMemcpyHostToDevice,r.stream));
+        ck(cudaMemcpyAsync(hist.p,history.data(),history.size()*4,cudaMemcpyHostToDevice,r.stream));
         int embedding_type=0;const void* embedding=forward_weight(dense,"token_embd.weight",embedding_type);
         ck(cudaGraphCreate(&r.graph,0));
         cudaGraphConditionalHandle repeat;ck(cudaGraphConditionalHandleCreate(&repeat,r.graph,1,cudaGraphCondAssignDefault));
@@ -144,8 +146,12 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
                     if(!engram_row_ids(hp,r.host->token,pos,r.host->previous,nullptr,T,ids,valid,error))throw std::runtime_error(error);
                     auto* rows=r.pinned+(size_t)il*T*cols*dim;auto* val=r.pinned+row_count+(size_t)il*T*cols;
                     std::copy(valid.begin(),valid.end(),val);
-                    for(int j=0;j<T*cols;++j){const auto* raw=static_cast<const uint8_t*>(gg.at(gg.data_start()+table->offset+(uint64_t)ids[j]*dim,dim));
-                        if(!raw)throw std::runtime_error("loop Engram mapping unavailable");dequant_f8_e4m3_row(raw,dim,rows+j*dim);}
+                    const size_t engram_rb=(table->type==43)?size_t(dim):(table->type==20)?size_t(dim/32)*18:size_t(dim/32)*34;
+                    for(int j=0;j<T*cols;++j){const auto* raw=static_cast<const uint8_t*>(gg.at(gg.data_start()+table->offset+(uint64_t)ids[j]*engram_rb,engram_rb));
+                        if(!raw)throw std::runtime_error("loop Engram mapping unavailable");
+                        if(table->type==43)dequant_f8_e4m3_row(raw,dim,rows+j*dim);
+                        else if(table->type==20)dequant_iq4_nl_row(raw,dim,rows+j*dim);
+                        else dequant_q8_0_row(raw,dim,rows+j*dim);}
                     ck(cudaMemcpyAsync(w.async_engram_rows[il].p,rows,(size_t)T*cols*dim*4,cudaMemcpyHostToDevice,r.copy));
                     ck(cudaMemcpyAsync(w.async_engram_valid[il].p,val,(size_t)T*cols*4,cudaMemcpyHostToDevice,r.copy));
                 }

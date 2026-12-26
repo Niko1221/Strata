@@ -31,4 +31,16 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
             int n_tok, int n_out, float rms_eps, float hc_eps, float magnitude, void* scratch, float* mixes,
             float* pre, float* post, float* reduced, void* stream, MatCtx* mc = nullptr, int fn_type = 12);
 
+/// Fused hc_pre + RMS norm(reduced, norm_w) + Q8_1 quantisation of reduced.
+/// For decode (n_tok == 1, F32 fn, hc == 4, n_out == 8), collapses 5 kernels into 2.
+void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const float* base,
+                    const float* norm_w, int hidden, int hc, int n_tok, int n_out, float rms_eps,
+                    float hc_eps, float magnitude, void* scratch, float* mixes, float* pre,
+                    float* post, float* reduced, void* q8_out, void* stream, MatCtx* mc = nullptr,
+                    int fn_type = 12);
+
+/// Fused RMS norm(y, norm_w) + hc_post residual add into out. `out` may alias `residual`.
+void hc_post_rms(const float* y, const float* norm_w, const float* residual, const float* post,
+                 int hidden, int hc, int n_tok, float rms_eps, float* out, void* stream);
+
 }  // namespace strata::hy4_flash

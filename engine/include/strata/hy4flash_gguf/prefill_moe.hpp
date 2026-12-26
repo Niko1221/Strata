@@ -54,6 +54,15 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
                             void* stream, const int32_t* slot_of = nullptr, int n_slot = 0,
                             bool accumulate = false, float* parts_out = nullptr, const MoeBatchPlan* plan = nullptr);
 
+/// 0-ULP bit-exact sliced MMQ for large superchunk batches (e.g. 4096 tokens on peer GPU VRAM).
+/// Uses single-pass MMQ when n_tok*k <= row_cap, else partitions experts dynamically into
+/// contiguous slices <= row_cap, scatters into parts_buf, and combines in exact k=0..k-1 order.
+bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& grp,
+                                   int gate_type, int up_type, int down_type, int expert_dim, int expert_ff,
+                                   int n_expert, int k, int n_tok, const int32_t* ids, const float* rw,
+                                   float swiglu_clamp, float* latent, float* parts_buf, int row_cap,
+                                   void* scratch, std::size_t scratch_bytes, void* stream);
+
 // Batch the per-head attention projections over a prompt chunk.
 
 /// Whether the batched per-head path can run: MMQ covers the type, its tile fits `n_out` rows here, and

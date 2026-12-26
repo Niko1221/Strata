@@ -870,7 +870,7 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
         "hy_v4_flash.leading_dense_block_count", "hy_v4_flash.expert_count", "hy_v4_flash.expert_used_count",
         "hy_v4_flash.expert_latent_length", "hy_v4_flash.expert_feed_forward_length",
         "hy_v4_flash.expert_shared_count", "hy_v4_flash.expert_gating_func",
-        "hy_v4_flash.rope.dimension_count", "hy_v4_flash.nextn_predict_layers",
+        "hy_v4_flash.rope.dimension_count",
         "hy_v4_flash.embedding_length_per_layer_input", "hy_v4_flash.ple.ngram_size",
         "hy_v4_flash.ple.heads_per_ngram",
     };
@@ -896,7 +896,9 @@ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
 
     // One attention head count per layer, including the draft block where present.
     const uint64_t blocks = g.get("hy_v4_flash.block_count")->u;
-    const uint64_t mtp = g.get("hy_v4_flash.nextn_predict_layers")->u;
+    const MetaValue* mtp_v = g.get("hy_v4_flash.nextn_predict_layers");
+    if (mtp_v && !mtp_v->is_num()) return "hy_v4_flash.nextn_predict_layers is not a number";
+    const uint64_t mtp = mtp_v ? mtp_v->u : 0;
     if (mtp >= blocks) return "hy_v4_flash.nextn_predict_layers is not smaller than hy_v4_flash.block_count";
     const uint64_t columns = (g.get("hy_v4_flash.ple.ngram_size")->u - 1) *
                              g.get("hy_v4_flash.ple.heads_per_ngram")->u;

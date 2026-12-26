@@ -1,5 +1,6 @@
 // Gated MLA for hy4-flash.
 #include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/peer_tier.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
 
@@ -9,6 +10,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/act_quant.cuh"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
@@ -37,7 +39,51 @@
 #endif
 
 namespace strata::hy4_flash {
+namespace detail_fused_gu_fb {
+struct Any { template <class T> Any(const T&) noexcept {} };
+[[maybe_unused]] inline bool mmvq_pair_swiglu_quant(Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) noexcept { return false; }
+[[maybe_unused]] inline bool mmvq_grouped_pair_swiglu_quant(Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) noexcept { return false; }
+[[maybe_unused]] inline bool mmvq_window_pair_swiglu_quant(Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any, Any) noexcept { return false; }
+}  // namespace detail_fused_gu_fb
+
 namespace {
+
+bool fused_gu_swiglu_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_GU_SWIGLU");
+        return v != nullptr && *v != '\0' && *v != '0';
+    }();
+    return on;
+}
+
+inline bool try_fused_gu_pair(int type, const void* w_gate, const void* w_up, const void* x, void* y_q8,
+                              int n_in, int n_out, int ncols, float clamp, void* stream) {
+    using namespace strata::hy4_flash::own;
+    using namespace detail_fused_gu_fb;
+    return mmvq_pair_swiglu_quant(type, w_gate, w_up, x, y_q8, n_in, n_out, ncols, clamp, stream);
+}
+
+inline bool try_fused_gu_grouped_pair(int type, const void* w_gate, std::size_t gate_stride,
+                                      const void* w_up, std::size_t up_stride,
+                                      const void* x, std::size_t x_stride, void* y_q8,
+                                      int n_in, int n_out, int n_group, float clamp,
+                                      const int32_t* w_index, void* stream) {
+    using namespace strata::hy4_flash::own;
+    using namespace detail_fused_gu_fb;
+    return mmvq_grouped_pair_swiglu_quant(type, w_gate, gate_stride, w_up, up_stride,
+                                          x, x_stride, y_q8, n_in, n_out, n_group, clamp, w_index, stream);
+}
+
+inline bool try_fused_gu_window_pair(int type, const void* w_gate, std::size_t gate_stride,
+                                     const void* w_up, std::size_t up_stride,
+                                     const void* x, std::size_t x_stride, void* y_q8,
+                                     int n_in, int n_out, int entries, float clamp,
+                                     const int32_t* indices, int tokens, void* stream) {
+    using namespace strata::hy4_flash::own;
+    using namespace detail_fused_gu_fb;
+    return mmvq_window_pair_swiglu_quant(type, w_gate, gate_stride, w_up, up_stride,
+                                         x, x_stride, y_q8, n_in, n_out, entries, clamp, indices, tokens, stream);
+}
 
 /// Portable popcount (MSVC has no __builtin_popcount).
 inline int popcount_u32(uint32_t v) { int n = 0; while (v) { v &= v - 1; ++n; } return n; }
@@ -63,8 +109,20 @@ __device__ __forceinline__ float kv_at(const T* p, long long i) {
 struct KvQ8 {
     unsigned char b;
 };
+struct KvQ5 {
+    unsigned char b;
+};
+struct KvQ4 {
+    unsigned char b;
+};
+struct KvNvfp4 {
+    unsigned char b;
+};
 template <class T> struct kv_pe { using type = T; };
 template <> struct kv_pe<KvQ8> { using type = __half; };
+template <> struct kv_pe<KvQ5> { using type = __half; };
+template <> struct kv_pe<KvQ4> { using type = __half; };
+template <> struct kv_pe<KvNvfp4> { using type = __half; };
 template <class T> using kv_pe_t = typename kv_pe<T>::type;
 
 /// Token `j`'s latent row, `w` = kv_lora wide.
@@ -75,6 +133,18 @@ __device__ __forceinline__ const T* kv_row(const T* p, long long j, int w) {
 template <>
 __device__ __forceinline__ const KvQ8* kv_row<KvQ8>(const KvQ8* p, long long j, int w) {
     return p + j * (w + w / 16);
+}
+template <>
+__device__ __forceinline__ const KvQ5* kv_row<KvQ5>(const KvQ5* p, long long j, int w) {
+    return p + j * (w / 2 + w / 8 + w / 16);
+}
+template <>
+__device__ __forceinline__ const KvQ4* kv_row<KvQ4>(const KvQ4* p, long long j, int w) {
+    return p + j * (w / 2 + w / 16);
+}
+template <>
+__device__ __forceinline__ const KvNvfp4* kv_row<KvNvfp4>(const KvNvfp4* p, long long j, int w) {
+    return p + j * (w / 2 + w / 16);
 }
 
 /// Element `d` of one latent row. Dequantised in F32, where code x scale is exact (7 + 11 bits).
@@ -87,6 +157,38 @@ template <>
 __device__ __forceinline__ float kv_lat<KvQ8>(const KvQ8* row, int d, int w) {
     const int8_t* q = reinterpret_cast<const int8_t*>(row);
     return (float) q[d] * __half2float(reinterpret_cast<const __half*>(q + w)[d >> 5]);
+}
+template <>
+__device__ __forceinline__ float kv_lat<KvQ5>(const KvQ5* row, int d, int w) {
+    const unsigned char* raw = reinterpret_cast<const unsigned char*>(row);
+    const unsigned byte = raw[d >> 1];
+    const unsigned lo = (d & 1) ? (byte >> 4) : (byte & 0x0Fu);
+    const uint32_t hmask = reinterpret_cast<const uint32_t*>(raw + w / 2)[d >> 5];
+    const unsigned hi = (hmask >> (d & 31)) & 1u;
+    const int q = static_cast<int>(lo | (hi << 4)) - 16;
+    return static_cast<float>(q) * __half2float(reinterpret_cast<const __half*>(raw + w / 2 + w / 8)[d >> 5]);
+}
+template <>
+__device__ __forceinline__ float kv_lat<KvQ4>(const KvQ4* row, int d, int w) {
+    const unsigned char* raw = reinterpret_cast<const unsigned char*>(row);
+    const unsigned byte = raw[d >> 1];
+    const int q = static_cast<int>((d & 1) ? (byte >> 4) : (byte & 0x0Fu)) - 8;
+    return static_cast<float>(q) * __half2float(reinterpret_cast<const __half*>(raw + w / 2)[d >> 5]);
+}
+template <>
+__device__ __forceinline__ float kv_lat<KvNvfp4>(const KvNvfp4* row, int d, int w) {
+    static constexpr float kFp4Lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+    };
+    const unsigned char* raw = reinterpret_cast<const unsigned char*>(row);
+    const unsigned byte = raw[d >> 1];
+    const unsigned nib = (d & 1) ? (byte >> 4) : (byte & 0x0Fu);
+    const uint8_t sc_raw = raw[w / 2 + (d >> 4)];
+    const int e = (sc_raw >> 3) & 0x0Fu, m = sc_raw & 7;
+    const float sc = (e == 0) ? ldexpf(static_cast<float>(m), -9)
+                              : ((e == 15 && m == 7) ? 0.0f : ldexpf(1.0f + static_cast<float>(m) / 8.0f, e - 7));
+    return kFp4Lut[nib & 15u] * sc;
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -315,6 +417,204 @@ void quantize_cols(const float* x, void* out, int n_in, int n_cols, void* stream
     own::quantize_act(x, out, n_in, n_cols, stream);
 }
 
+bool attn_fuse_decode_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_ATTN_FUSE_DECODE");
+        return v != nullptr && *v != '\0' && *v != '0';
+    }();
+    return on;
+}
+
+/// Fused in-place weighted RMS norm + Rule-E decode quantization (0-ULP bit-exact with rms_norm_k + quantize_act).
+template <int kThreads>
+__global__ __launch_bounds__(kThreads) void rms_norm_quant_k(float* x_, const float* __restrict__ w,
+                                                             char* q8_out_, int cols, float eps,
+                                                             std::size_t row_bytes, std::size_t dsz) {
+    float* STRATA_PDL_RESTRICT x = x_;
+    char* STRATA_PDL_RESTRICT q8_out = q8_out_;
+    pdl_trigger();
+    pdl_wait();
+    extern __shared__ float sm[];
+    __shared__ float warp_sum[kThreads / 32];
+    const long long r = static_cast<long long>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    float* xr = x + r * cols;
+    float acc = 0.0f;
+    for (int c = tid; c < cols; c += kThreads) {
+        const float v = xr[c];
+        acc = __fmaf_rn(v, v, acc);
+    }
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if ((tid & 31) == 0) warp_sum[tid >> 5] = acc;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < (kThreads >> 5); ++i) total = __fadd_rn(total, warp_sum[i]);
+    const float mean = __fdiv_rn(total, static_cast<float>(cols));
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+    for (int c = tid; c < cols; c += kThreads) {
+        float v = __fmul_rn(xr[c], inv);
+        if (w != nullptr) v = __fmul_rn(v, w[c]);
+        xr[c] = v;
+        sm[c] = v;
+    }
+    __syncthreads();
+    const int nb = cols >> 5;
+    if (tid < nb) {
+        const float* sp = sm + 32 * tid;
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(sp[i]));
+        const bool live = amax >= own::kActFlush;
+        const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+        const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+        char* col = q8_out + static_cast<std::size_t>(r) * row_bytes;
+        int4* q_out = reinterpret_cast<int4*>(col + 32 * static_cast<std::size_t>(tid));
+        int sum_q = 0;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            int pw[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const int base = 16 * half + 4 * w;
+                unsigned word = 0;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    float rv = own::round_half_away_dev(__fmul_rn(sp[base + b], id));
+                    rv = fminf(127.0f, fmaxf(-127.0f, rv));
+                    const int qi = static_cast<int>(rv);
+                    sum_q += qi;
+                    word |= (static_cast<unsigned>(qi) & 0xffu) << (8 * b);
+                }
+                pw[w] = static_cast<int>(word);
+            }
+            q_out[half] = make_int4(pw[0], pw[1], pw[2], pw[3]);
+        }
+        reinterpret_cast<float*>(col + cols)[tid] = d;
+        reinterpret_cast<float*>(col + cols + dsz)[tid] = __fmul_rn(d, static_cast<float>(sum_q));
+    }
+}
+
+/// Fused gather_slice + weighted RMS norm on kv_cmpr + RoPE on k_pe (0-ULP bit-exact).
+template <int kThreads>
+__global__ __launch_bounds__(kThreads) void kv_norm_rope_k(const float* kv_pe_, const float* __restrict__ w,
+                                                           float* kv_cmpr_, float* k_pe_,
+                                                           const int32_t* __restrict__ positions,
+                                                           int kv_lora, int n_rot, float rms_eps,
+                                                           float theta_scale) {
+    const float* STRATA_PDL_RESTRICT kv_pe = kv_pe_;
+    float* STRATA_PDL_RESTRICT kv_cmpr = kv_cmpr_;
+    float* STRATA_PDL_RESTRICT k_pe = k_pe_;
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float warp_sum[kThreads / 32];
+    const long long t = static_cast<long long>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = kv_lora + n_rot;
+    const float* src = kv_pe + t * stride;
+    float* dst_lat = kv_cmpr + t * kv_lora;
+    float acc = 0.0f;
+    for (int c = tid; c < kv_lora; c += kThreads) {
+        const float v = src[c];
+        acc = __fmaf_rn(v, v, acc);
+    }
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if ((tid & 31) == 0) warp_sum[tid >> 5] = acc;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < (kThreads >> 5); ++i) total = __fadd_rn(total, warp_sum[i]);
+    const float mean = __fdiv_rn(total, static_cast<float>(kv_lora));
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, rms_eps)));
+    for (int c = tid; c < kv_lora; c += kThreads) {
+        float v = __fmul_rn(src[c], inv);
+        if (w != nullptr) v = __fmul_rn(v, w[c]);
+        dst_lat[c] = v;
+    }
+    const int half_rot = n_rot >> 1;
+    const int pos = positions[t];
+    float* dst_pe = k_pe + t * n_rot;
+    for (int j = tid; j < half_rot; j += kThreads) {
+        const float theta = static_cast<float>(pos) * __powf(theta_scale, static_cast<float>(j));
+        const float co = __cosf(theta), si = __sinf(theta);
+        const float x0 = src[kv_lora + 2 * j];
+        const float x1 = src[kv_lora + 2 * j + 1];
+        dst_pe[2 * j] = x0 * co - x1 * si;
+        dst_pe[2 * j + 1] = x0 * si + x1 * co;
+    }
+}
+
+/// Fused head-major gather + Rule-E decode quantization for mla_absorb (0-ULP bit-exact).
+template <bool VEC>
+__global__ __launch_bounds__(128) void gather_heads_quant_k(const float* q_, char* out_,
+                                                            int qk_head, int nope, int nb,
+                                                            int n_head, int n_tok,
+                                                            long long n_blocks, std::size_t row,
+                                                            std::size_t dsz) {
+    const float* STRATA_PDL_RESTRICT q = q_;
+    char* STRATA_PDL_RESTRICT out = out_;
+    pdl_trigger();
+    pdl_wait();
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_blocks) return;
+    const long long col = i / nb;
+    const int b = static_cast<int>(i - col * nb);
+    const int t = static_cast<int>(col % n_tok);
+    const int h = static_cast<int>(col / n_tok);
+    float v[32];
+    own::load32<VEC>(q + ((long long) t * n_head + h) * qk_head + 32 * b, v);
+    own::store_dec_block(out, i, nb, nope, row, dsz, v);
+}
+
+/// Fused sigmoid gate + Rule-E decode quantization for mla_output (0-ULP bit-exact).
+template <bool VEC, bool WRITE_X>
+__global__ __launch_bounds__(128) void sigmoid_gate_quant_k(float* x_, const float* g_, char* out_,
+                                                            long long n_blocks, int nb, int K,
+                                                            std::size_t row, std::size_t dsz) {
+    float* STRATA_PDL_RESTRICT x = x_;
+    const float* STRATA_PDL_RESTRICT g = g_;
+    char* STRATA_PDL_RESTRICT out = out_;
+    pdl_trigger();
+    pdl_wait();
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_blocks) return;
+    float vx[32];
+    if constexpr (VEC) {
+        const float4* xp = reinterpret_cast<const float4*>(x + i * 32);
+        const float4* gp = reinterpret_cast<const float4*>(g + i * 32);
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const float4 a = xp[w], b = gp[w];
+            vx[4 * w + 0] = a.x * __fdividef(1.f, 1.f + __expf(-b.x));
+            vx[4 * w + 1] = a.y * __fdividef(1.f, 1.f + __expf(-b.y));
+            vx[4 * w + 2] = a.z * __fdividef(1.f, 1.f + __expf(-b.z));
+            vx[4 * w + 3] = a.w * __fdividef(1.f, 1.f + __expf(-b.w));
+        }
+        if constexpr (WRITE_X) {
+            float4* xo = reinterpret_cast<float4*>(x + i * 32);
+#pragma unroll
+            for (int w = 0; w < 8; ++w)
+                xo[w] = make_float4(vx[4 * w + 0], vx[4 * w + 1], vx[4 * w + 2], vx[4 * w + 3]);
+        }
+    } else {
+#pragma unroll
+        for (int e = 0; e < 32; ++e) {
+            const float v = x[i * 32 + e] * __fdividef(1.f, 1.f + __expf(-g[i * 32 + e]));
+            vx[e] = v;
+            if constexpr (WRITE_X) x[i * 32 + e] = v;
+        }
+    }
+    own::store_dec_block(out, i, nb, K, row, dsz, vx);
+}
+
 }  // namespace
 
 void gather_slice(const float* src, float* out, int src_head_dim, int off, int n, int n_head, int n_tok,
@@ -380,10 +680,31 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     MatIn cur_im = cur_in;
     if (cur_im.q8 == nullptr)
         cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteQA);
-    mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
+    const bool fused_q_kv = (n_tok == 1 && wq_a_type == 8 && wkv_a_mqa_type == 8 &&
+                             cur_im.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok, kSiteQA) &&
+                             !mat_gemm_path(cur_in.mc, n_tok, kSiteKVA) &&
+                             own::mmvq_dual_q8(wq_a, wkv_a_mqa, cur_im.q8, out.q_resid, kv_pe,
+                                               n_embd, q_lora, kv_lora + n_rot, stream));
+    if (!fused_q_kv)
+        mat_apply(cur_im, wq_a_type, wq_a, out.q_resid, n_embd, q_lora, n_tok, stream, kSiteQA);
     // Apply weighted RMS normalization in place.
-    own::rms_norm_weighted_wide(out.q_resid, q_a_norm, n_tok, q_lora, rms_eps, stream);
-    own::quantize_act(out.q_resid, q8, q_lora, n_tok, stream);
+    const bool fuse_decode = attn_fuse_decode_on();
+    if (fuse_decode && q_lora <= 2048 && (q_lora % 32) == 0) {
+        const std::size_t smem = static_cast<std::size_t>(q_lora) * sizeof(float);
+        const std::size_t row = own::act_row_size(q_lora);
+        const std::size_t dsz = own::row_dsz(q_lora);
+        if (q_lora <= 256)
+            launch_pdl(rms_norm_quant_k<64>, dim3(static_cast<unsigned>(n_tok)), dim3(64), smem,
+                       static_cast<cudaStream_t>(stream), out.q_resid, q_a_norm, static_cast<char*>(q8),
+                       q_lora, rms_eps, row, dsz);
+        else
+            launch_pdl(rms_norm_quant_k<256>, dim3(static_cast<unsigned>(n_tok)), dim3(256), smem,
+                       static_cast<cudaStream_t>(stream), out.q_resid, q_a_norm, static_cast<char*>(q8),
+                       q_lora, rms_eps, row, dsz);
+    } else {
+        own::rms_norm_weighted_wide(out.q_resid, q_a_norm, n_tok, q_lora, rms_eps, stream);
+        own::quantize_act(out.q_resid, q8, q_lora, n_tok, stream);
+    }
     // Only stage the FP16 image here. The previous step already produced Q8_1.
     out.q_resid_q8 = cur_in.q8 != nullptr ? q8 : nullptr;
     const MatIn qr = mat_staged(cur_in.mc, out.q_resid, q8, q_lora, n_tok, stream, kSiteQB);
@@ -396,15 +717,31 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
 
     // ---- kv: one projection giving the latent and the rope part side by side. The same `cur` as the q
     // half, so the same Q8 - but `q8` now holds q_resid's, hence `curq` and not `q8`.
-    if (cur_in.q8 == nullptr)
-        cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteKVA);
-    mat_apply(cur_im, wkv_a_mqa_type, wkv_a_mqa, kv_pe, n_embd, kv_lora + n_rot, n_tok, stream, kSiteKVA);
+    if (!fused_q_kv) {
+        if (cur_in.q8 == nullptr)
+            cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteKVA);
+        mat_apply(cur_im, wkv_a_mqa_type, wkv_a_mqa, kv_pe, n_embd, kv_lora + n_rot, n_tok, stream, kSiteKVA);
+    }
     // The latent is the FIRST kv_lora channels; only it is normed. Gathered rather than normed in place
     // because the rope part shares the row and must not be touched by the norm.
-    gather_slice(kv_pe, out.kv_cmpr, kv_lora + n_rot, 0, kv_lora, 1, n_tok, stream);
-    own::rms_norm_weighted_wide(out.kv_cmpr, kv_a_norm, n_tok, kv_lora, rms_eps, stream);
-    rope_norm(kv_pe, out.k_pe, n_rot, n_rot, 1, n_tok, positions, rope_base, stream, kv_lora + n_rot,
-              kv_lora, image);
+    if (fuse_decode && !image.axes && (n_rot & 1) == 0 && rope_base > 0.f && kv_lora <= 2048) {
+        const float theta_scale = powf(rope_base, -2.0f / static_cast<float>(n_rot));
+        if (kv_lora <= 256)
+            launch_pdl(kv_norm_rope_k<64>, dim3(static_cast<unsigned>(n_tok)), dim3(64), 0,
+                       static_cast<cudaStream_t>(stream), kv_pe, kv_a_norm, out.kv_cmpr, out.k_pe,
+                       positions, kv_lora, n_rot, rms_eps, theta_scale);
+        else
+            launch_pdl(kv_norm_rope_k<256>, dim3(static_cast<unsigned>(n_tok)), dim3(256), 0,
+                       static_cast<cudaStream_t>(stream), kv_pe, kv_a_norm, out.kv_cmpr, out.k_pe,
+                       positions, kv_lora, n_rot, rms_eps, theta_scale);
+        const auto e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("mla_project: ") + cudaGetErrorString(e));
+    } else {
+        gather_slice(kv_pe, out.kv_cmpr, kv_lora + n_rot, 0, kv_lora, 1, n_tok, stream);
+        own::rms_norm_weighted_wide(out.kv_cmpr, kv_a_norm, n_tok, kv_lora, rms_eps, stream);
+        rope_norm(kv_pe, out.k_pe, n_rot, n_rot, 1, n_tok, positions, rope_base, stream, kv_lora + n_rot,
+                  kv_lora, image);
+    }
 }
 
 namespace {
@@ -501,9 +838,21 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
     void* gsc = static_cast<void*>(p);   // the batched per-head product's, sized above
 
     // Respect the query and weight strides when indexing the per-head projections.
-    launch_pdl(gather_heads_k, grid_for((long long) nope * n_head * n_tok), kBlock, 0,
-               static_cast<cudaStream_t>(stream), q, gathered, qk_head, 0, nope, n_head, n_tok);
-    if (wk_b_type != 30) quantize_cols(gathered, q8, nope, n_head * n_tok, stream);
+    const std::size_t gq = per_query == nullptr ? grouped_mmq_scratch_bytes(wk_b_type, nope, n_head, n_tok) : 0;
+    const bool fuse_decode = attn_fuse_decode_on();
+    if (fuse_decode && (nope % 32) == 0 && wk_b_type != 30 && (per_query != nullptr || gq == 0)) {
+        const int nb = nope / 32;
+        const long long n_blocks = (long long) n_head * n_tok * nb;
+        const bool vec = ((reinterpret_cast<std::uintptr_t>(q) & 15u) == 0) && ((qk_head & 3) == 0);
+        const unsigned grid = static_cast<unsigned>(std::max<long long>(1, (n_blocks + 127) / 128));
+        const auto k = vec ? gather_heads_quant_k<true> : gather_heads_quant_k<false>;
+        launch_pdl(k, dim3(grid), dim3(128), 0, static_cast<cudaStream_t>(stream), q, static_cast<char*>(q8),
+                   qk_head, nope, nb, n_head, n_tok, n_blocks, own::act_row_size(nope), own::row_dsz(nope));
+    } else {
+        launch_pdl(gather_heads_k, grid_for((long long) nope * n_head * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), q, gathered, qk_head, 0, nope, n_head, n_tok);
+        if (wk_b_type != 30) quantize_cols(gathered, q8, nope, n_head * n_tok, stream);
+    }
 
     const std::size_t head_stride = wk_b_type == 30 ? (std::size_t) nope * kv_lora * 2 :
         own::mmvq_weight_bytes(wk_b_type, nope, kv_lora);
@@ -524,7 +873,6 @@ void mla_absorb(const float* q, const void* wk_b, int wk_b_type, int qk_head, in
         return;
     }
     // Each head uses its own matrix and activation.
-    const std::size_t gq = grouped_mmq_scratch_bytes(wk_b_type, nope, n_head, n_tok);
     const std::size_t gq_cap = std::max(grouped_mmq_scratch_bytes(12, nope, n_head, n_tok),
                                         grouped_mmq_scratch_bytes(30, nope, n_head, n_tok));
     const bool grouped_batched =
@@ -1363,8 +1711,23 @@ void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe
         a.type = sk::MlaCacheType::kQ8_0;
         a.lat = kv_cmpr; a.lat_stride = kv_lora + kv_lora / 16;
         a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora; a.scale_stride = (kv_lora + kv_lora / 16) / 2;
+    } else if constexpr (std::is_same<KvT, KvQ5>::value) {
+        const int rb = kv_lora / 2 + kv_lora / 8 + kv_lora / 16;
+        a.type = sk::MlaCacheType::kQ5_0;
+        a.lat = kv_cmpr; a.lat_stride = rb;
+        a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora / 2 + kv_lora / 8; a.scale_stride = rb / 2;
+    } else if constexpr (std::is_same<KvT, KvQ4>::value) {
+        const int rb = kv_lora / 2 + kv_lora / 16;
+        a.type = sk::MlaCacheType::kQ4_0;
+        a.lat = kv_cmpr; a.lat_stride = rb;
+        a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora / 2; a.scale_stride = rb / 2;
+    } else if constexpr (std::is_same<KvT, KvNvfp4>::value) {
+        const int rb = kv_lora / 2 + kv_lora / 16;
+        a.type = sk::MlaCacheType::kNvfp4;
+        a.lat = kv_cmpr; a.lat_stride = rb;
+        a.lat_scales = reinterpret_cast<const char*>(kv_cmpr) + kv_lora / 2; a.scale_stride = rb / 2;
     } else {
-        throw std::runtime_error("mla_attention: the tensor-core kernel serves FP16 and Q8_0 latent rows only");
+        throw std::runtime_error("mla_attention: the tensor-core kernel serves FP16, Q8_0, Q5_0, Q4_0 and NVFP4 latent rows only");
     }
     a.pe = k_pe; a.pe_stride = n_rot;
     a.n_kv = n_kv;
@@ -1378,7 +1741,7 @@ void mma_launch(int prec, int max_kv, const float* q_absorbed, const float* q_pe
     a.n_split = n_split;
     a.bit_exact_per_query = per_query;
     a.precision = prec <= 1 ? sk::MlaPrecision::kTcFast : sk::MlaPrecision::kTcSplit;
-    a.use_pdl = true;
+    a.use_pdl = strata::kernels::pdl_scope();
     const cudaError_t e = sk::mla_latent_attn_partials(a, static_cast<cudaStream_t>(stream));
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("mla_attention: mla_latent_attn_partials failed: ") + cudaGetErrorString(e));
@@ -1813,6 +2176,24 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                               static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
                               v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
                               scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+    } else if (kv_format == kKvQ5) {
+        if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q5_0 latent needs kv_lora % 32 == 0");
+        mla_attention_t<KvQ5>(q_absorbed, q_pe, static_cast<const KvQ5*>(kv_cmpr),
+                              static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
+                              v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
+                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+    } else if (kv_format == kKvQ4) {
+        if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: a Q4_0 latent needs kv_lora % 32 == 0");
+        mla_attention_t<KvQ4>(q_absorbed, q_pe, static_cast<const KvQ4*>(kv_cmpr),
+                              static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
+                              v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
+                              scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
+    } else if (kv_format == kKvNvfp4) {
+        if (kv_lora % 32 != 0) throw std::invalid_argument("mla_attention: an NVFP4 latent needs kv_lora % 32 == 0");
+        mla_attention_t<KvNvfp4>(q_absorbed, q_pe, static_cast<const KvNvfp4*>(kv_cmpr),
+                                 static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
+                                 v_head, n_head, n_tok, n_kv, q_pos, kv_pos, causal_window, kq_scale, out,
+                                 scratch, stream, kv_stride, d_n_kv, sel, n_sel, max_sel, per_query);
     } else if (kv_format == kKvF16) {
         mla_attention_t<__half>(q_absorbed, q_pe, static_cast<const __half*>(kv_cmpr),
                                 static_cast<const __half*>(k_pe), sinks, wv_b, wv_b_type, kv_lora, n_rot,
@@ -1866,7 +2247,7 @@ void mla_gate(const void* w_gate, int w_gate_type, const MatIn& cur_in, int n_em
 void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gate_type, const void* wo,
                 int wo_type, const float* post_norm, int n_embd, int attn_width, int n_tok, float rms_eps,
                 float* out, void* scratch, void* stream, const MatIn& cur_in, void* gate_join) {
-    if (attn_kqv == nullptr || cur == nullptr || w_gate == nullptr || wo == nullptr || post_norm == nullptr ||
+    if (attn_kqv == nullptr || cur == nullptr || w_gate == nullptr || wo == nullptr ||
         out == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("mla_output: a stream and non-null buffers");
     if (n_embd <= 0 || attn_width <= 0 || n_tok <= 0)
@@ -1889,13 +2270,27 @@ void mla_output(float* attn_kqv, const float* cur, const void* w_gate, int w_gat
             cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteAttnGate);
         mat_apply(cur_im, w_gate_type, w_gate, gate, n_embd, attn_width, n_tok, stream, kSiteAttnGate);
     }
-    launch_pdl(sigmoid_gate_k, grid_for((long long) attn_width * n_tok), kBlock, 0,
-               static_cast<cudaStream_t>(stream), attn_kqv, gate, (long long) attn_width * n_tok);
-
-    // Apply the gate before projecting with wo.
-    const MatIn kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
+    MatIn kqv{};
+    if (attn_fuse_decode_on() && (attn_width % 32) == 0 && wo_type != 30 && wo_type != 0) {
+        const int nb = attn_width / 32;
+        const long long n_blocks = (long long) n_tok * nb;
+        const bool vec = ((reinterpret_cast<std::uintptr_t>(attn_kqv) | reinterpret_cast<std::uintptr_t>(gate)) & 15u) == 0;
+        const bool need_f32 = mat_gemm_path(cur_in.mc, n_tok, kSiteWO);
+        const unsigned grid = static_cast<unsigned>(std::max<long long>(1, (n_blocks + 127) / 128));
+        const auto k = need_f32
+            ? (vec ? sigmoid_gate_quant_k<true, true> : sigmoid_gate_quant_k<false, true>)
+            : (vec ? sigmoid_gate_quant_k<true, false> : sigmoid_gate_quant_k<false, false>);
+        launch_pdl(k, dim3(grid), dim3(128), 0, static_cast<cudaStream_t>(stream),
+                   attn_kqv, gate, static_cast<char*>(q8), n_blocks, nb, attn_width,
+                   own::act_row_size(attn_width), own::row_dsz(attn_width));
+        kqv = mat_staged(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
+    } else {
+        launch_pdl(sigmoid_gate_k, grid_for((long long) attn_width * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), attn_kqv, gate, (long long) attn_width * n_tok);
+        kqv = mat_stage(cur_in.mc, attn_kqv, q8, attn_width, n_tok, stream, kSiteWO);
+    }
     mat_apply(kqv, wo_type, wo, out, attn_width, n_embd, n_tok, stream, kSiteWO);
-    own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
+    if (post_norm != nullptr) own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("mla_output: ") + cudaGetErrorString(e));
@@ -1937,7 +2332,7 @@ bool f32_matvec_dequant(const void* w, int type, const float* x, float* y, int n
 void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* w_up, int w_up_type,
                const void* w_down, int w_down_type, const float* post_norm, int n_embd, int n_ff, int n_tok,
                float rms_eps, float* out, void* scratch, void* stream, const MatIn& x_in) {
-    if (x == nullptr || w_gate == nullptr || w_up == nullptr || w_down == nullptr || post_norm == nullptr ||
+    if (x == nullptr || w_gate == nullptr || w_up == nullptr || w_down == nullptr ||
         out == nullptr || scratch == nullptr || stream == nullptr)
         throw std::invalid_argument("dense_ffn: a stream and non-null buffers");
     if (n_embd <= 0 || n_ff <= 0 || n_tok <= 0) throw std::invalid_argument("dense_ffn: positive extents");
@@ -1956,23 +2351,31 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         f32 = f32_matvec_dequant(w_gate, w_gate_type, x, gate, n_embd, n_ff, n_tok, stream) &&
               f32_matvec_dequant(w_up, w_up_type, x, up, n_embd, n_ff, n_tok, stream);
     }
+    bool fused_gu = false;
     if (!f32) {
         // One staging of x serves both projections - and when the caller already made one (the same images
         // its router and shared expert read), none at all.
         MatIn xi = x_in;
         if (xi.q8 == nullptr) xi = mat_stage(x_in.mc, x, q8, n_embd, n_tok, stream, kSiteFFNGU);
+        if (fused_gu_swiglu_on() && !mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) &&
+            !mat_gemm_path(x_in.mc, n_tok, kSiteFFNDown) && w_gate_type == w_up_type &&
+            w_down_type != 30 && w_down_type != 0 && xi.q8 != q8) {
+            fused_gu = try_fused_gu_pair(w_gate_type, w_gate, w_up, xi.q8, q8, n_embd, n_ff, n_tok, 0.0f, stream);
+        }
         // w13: gate and up read the same activation and have the same shape, so one launch does both. The
         // GEMM has no such pair, so there it is two products over the one activation image - which costs
         // nothing extra, the weights being read once each either way.
-        if (mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) || w_gate_type != w_up_type ||
+        if (!fused_gu && (mat_gemm_path(xi.mc, n_tok, kSiteFFNGU) || w_gate_type != w_up_type ||
             !own::mmvq_pair(w_gate_type, w_gate, w_up, xi.q8, gate, up, n_embd, n_ff, n_tok,
-                                       stream)) {
+                                       stream))) {
             mat_apply(xi, w_gate_type, w_gate, gate, n_embd, n_ff, n_tok, stream, kSiteFFNGU);
             mat_apply(xi, w_up_type, w_up, up, n_embd, n_ff, n_tok, stream, kSiteFFNGU);
         }
     }
     // Fuse SwiGLU and Q8_1 quantization for the down projection.
-    if (f32) {
+    if (fused_gu) {
+        mat_apply(mat_q8_only(q8, n_ff), w_down_type, w_down, out, n_ff, n_embd, n_tok, stream, kSiteFFNDown);
+    } else if (f32) {
         launch_pdl(swiglu_plain_k, grid_for((long long) n_ff * n_tok), kBlock, 0,
                    static_cast<cudaStream_t>(stream), gate, up, (long long) n_ff * n_tok);
         if (!f32_matvec_dequant(w_down, w_down_type, gate, out, n_ff, n_embd, n_tok, stream)) {
@@ -1991,7 +2394,7 @@ void dense_ffn(const float* x, const void* w_gate, int w_gate_type, const void* 
         own::swiglu_quantize_act(gate, up, q8, n_ff, n_tok, stream);
         mat_apply(mat_staged(x_in.mc,gate,q8,n_ff,n_tok,stream),w_down_type,w_down,out,n_ff,n_embd,n_tok,stream,kSiteFFNDown);
     }
-    own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
+    if (post_norm != nullptr) own::rms_norm_weighted_wide(out, post_norm, n_tok, n_embd, rms_eps, stream);
 
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("dense_ffn: ") + cudaGetErrorString(e));
@@ -2120,6 +2523,63 @@ __global__ void expert_wait_miss_device_k(ExpertAsyncMailbox* m, int32_t* miss) 
 }
 // Ordinary launch: no PDL trigger before B. All expert indices/weight reads stay behind
 // DMA+map completion on a real miss; exact all-hit publication can return immediately.
+__global__ void peer_publish_k(PeerDecodeMailbox* m, const int32_t* ids, const float* rw,
+                               const float* routed_in, float* host_in, int width, int k) {
+    if (threadIdx.x < k) {
+        m->ids[threadIdx.x] = ids[threadIdx.x];
+        m->rw[threadIdx.x] = rw[threadIdx.x];
+    }
+    if ((width & 3) == 0) {
+        const int w4 = width >> 2;
+        const float4* __restrict__ src4 = reinterpret_cast<const float4*>(routed_in);
+        float4* __restrict__ dst4 = reinterpret_cast<float4*>(host_in);
+        for (int i = threadIdx.x; i < w4; i += blockDim.x) dst4[i] = src4[i];
+    } else {
+        for (int i = threadIdx.x; i < width; i += blockDim.x) host_in[i] = routed_in[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t next = m->request + 1u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&m->request), "r"(next) : "memory");
+#else
+        m->request = next;
+        __threadfence_system();
+#endif
+    }
+}
+
+__global__ void peer_receive_k(PeerDecodeMailbox* m, const float* host_out, float* latent, int width) {
+    __shared__ uint32_t failed;
+    if (threadIdx.x == 0) {
+        const uint32_t epoch = m->request;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        uint32_t rd = 0, er = 0;
+        do {
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(rd) : "l"(&m->ready) : "memory");
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(er) : "l"(&m->error) : "memory");
+            if (rd < epoch && !er) STRATA_HY4_NAP(32);
+        } while (rd < epoch && !er);
+        failed = er;
+#else
+        while (m->ready < epoch && !m->error) STRATA_HY4_NAP(32);
+        __threadfence_system();
+        failed = m->error;
+#endif
+    }
+    __syncthreads();
+    if (failed) return;
+    if ((width & 3) == 0) {
+        const int w4 = width >> 2;
+        const float4* __restrict__ src4 = reinterpret_cast<const float4*>(host_out);
+        float4* __restrict__ dst4 = reinterpret_cast<float4*>(latent);
+        for (int i = threadIdx.x; i < w4; i += blockDim.x) dst4[i] = src4[i];
+    } else {
+        for (int i = threadIdx.x; i < width; i += blockDim.x) latent[i] = host_out[i];
+    }
+}
+
 __global__ void expert_wait_all_device_k(ExpertAsyncMailbox* m, int32_t* complete_index) {
     unsigned fast=threadIdx.x==0 ? (m->fast_epoch==m->request && !m->error) : 0;
     fast=__shfl_sync(0xffffffffu,fast,0);
@@ -2358,7 +2818,131 @@ __global__ __launch_bounds__(kBlock) void add_inplace_k(float* out_,
         out[i] += add[i];
 }
 
+/// Fused out = rms_norm(out + add, w, eps) (0-ULP bit-exact with add_inplace_k + own::rms_norm_k).
+template <int kThreads>
+__global__ __launch_bounds__(kThreads) void add_rms_norm_k(float* out_, const float* add_,
+                                                           const float* __restrict__ w,
+                                                           int cols, float eps) {
+    float* STRATA_PDL_RESTRICT out = out_;
+    const float* STRATA_PDL_RESTRICT add = add_;
+    pdl_trigger();
+    pdl_wait();
+    __shared__ float warp_sum[kThreads / 32];
+    const long long r = static_cast<long long>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    float* orow = out + r * cols;
+    const float* arow = add + r * cols;
+    float acc = 0.0f;
+    for (int c = tid; c < cols; c += kThreads) {
+        const float v = __fadd_rn(orow[c], arow[c]);
+        acc = __fmaf_rn(v, v, acc);
+    }
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if ((tid & 31) == 0) warp_sum[tid >> 5] = acc;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < (kThreads >> 5); ++i) total = __fadd_rn(total, warp_sum[i]);
+    const float mean = __fdiv_rn(total, static_cast<float>(cols));
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean, eps)));
+    for (int c = tid; c < cols; c += kThreads) {
+        float v = __fmul_rn(__fadd_rn(orow[c], arow[c]), inv);
+        if (w != nullptr) v = __fmul_rn(v, w[c]);
+        orow[c] = v;
+    }
+}
+
 /// Multiply FP32 weights by the activation rows.
+constexpr int kAddPostRmsMaxHidden = 4096;
+constexpr int kAddPostRmsRegs = kAddPostRmsMaxHidden / 512;
+static_assert(kAddPostRmsRegs == 8, "add_post_rms_streams_k expects 8 scalar registers per thread");
+
+/// Fused add(out, shexp) + RMS norm(post_norm) + hc_post(residual, post) -> hc_out
+/// using scalar stride-512 order matching add_rms_norm_k<512> (0-ULP bit-exact for 2048 < hidden <= 4096).
+__global__ void __launch_bounds__(512) add_post_rms_streams_k(
+    const float* __restrict__ y, const float* __restrict__ shexp,
+    const float* __restrict__ norm_w, const float* __restrict__ residual,
+    const float* __restrict__ post, float* __restrict__ hc_out,
+    int hidden, float eps) {
+    __shared__ float s_wsum[16];
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (hidden > kAddPostRmsMaxHidden) return;
+    float rv[kAddPostRmsRegs];
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kAddPostRmsRegs; ++k) {
+        const int c = tid + k * 512;
+        if (c < hidden) {
+            const float v = __fadd_rn(__ldg(y + c), __ldg(shexp + c));
+            rv[k] = v;
+            acc = __fmaf_rn(v, v, acc);
+        }
+    }
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 4));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 2));
+    acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 1));
+    if (lane == 0) s_wsum[wid] = acc;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) tot = __fadd_rn(tot, s_wsum[i]);
+    const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot, (float) hidden), eps)));
+    const float p0 = __ldg(post + 0), p1 = __ldg(post + 1), p2 = __ldg(post + 2), p3 = __ldg(post + 3);
+    const float* r0 = residual;
+    const float* r1 = residual + hidden;
+    const float* r2 = residual + 2 * hidden;
+    const float* r3 = residual + 3 * hidden;
+    float* o0 = hc_out;
+    float* o1 = hc_out + hidden;
+    float* o2 = hc_out + 2 * hidden;
+    float* o3 = hc_out + 3 * hidden;
+#pragma unroll
+    for (int k = 0; k < kAddPostRmsRegs; ++k) {
+        const int c = tid + k * 512;
+        if (c < hidden) {
+            const float v = __fmul_rn(__fmul_rn(rv[k], inv), __ldg(norm_w + c));
+            o0[c] = __ldg(r0 + c) + v * p0;
+            o1[c] = __ldg(r1 + c) + v * p1;
+            o2[c] = __ldg(r2 + c) + v * p2;
+            o3[c] = __ldg(r3 + c) + v * p3;
+        }
+    }
+}
+
+__global__ __launch_bounds__(128, 8) void f32_mv_warp_k(const float* __restrict__ w,
+                                                        const float* x_, float* y_,
+                                                        int n_in, int n_out) {
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT y = y_;
+    pdl_trigger();
+    pdl_wait();
+    const int row = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int lane = threadIdx.x & 31;
+    const float4* w4 = reinterpret_cast<const float4*>(w + (long long) row * n_in);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const int n4 = n_in >> 2;
+    float acc = 0.0f;
+    for (int i = lane; i < n4; i += 32) {
+        const float4 a = __ldg(w4 + i), b = __ldg(x4 + i);
+        acc = __fmaf_rn(a.x, b.x, acc);
+        acc = __fmaf_rn(a.y, b.y, acc);
+        acc = __fmaf_rn(a.z, b.z, acc);
+        acc = __fmaf_rn(a.w, b.w, acc);
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, m);
+    if (lane == 0) y[row] = acc;
+}
+
 __global__ __launch_bounds__(kBlock) void f32_matvec_k(const float* __restrict__ w,
                                                        const float* x_, float* y_,
                                                        int n_in, int n_out, int n_tok) {
@@ -2521,6 +3105,12 @@ void latent_moe_route_sync_cost(double& secs, double& backlog, long& count) {
 }
 
 void mat_f32(const float* w, const float* x, float* y, int n_in, int n_out, int T, void* stream) {
+    if (T == 1 && n_out >= 64 && (n_in & 3) == 0 &&
+        ((reinterpret_cast<std::uintptr_t>(w) | reinterpret_cast<std::uintptr_t>(x)) & 15u) == 0) {
+        launch_pdl(f32_mv_warp_k, dim3((unsigned)((n_out + 3) / 4)), 128, 0,
+                   static_cast<cudaStream_t>(stream), w, x, y, n_in, n_out);
+        return;
+    }
     launch_pdl(f32_matvec_k, dim3((unsigned)(n_out*T)), kBlock, 0,
                static_cast<cudaStream_t>(stream), w, x, y, n_in, n_out, T);
 }
@@ -2604,7 +3194,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (cur == nullptr || out == nullptr || scratch == nullptr || stream == nullptr || w.gate_inp == nullptr ||
         w.routed_down == nullptr || w.routed_up == nullptr || w.gate_shexp == nullptr ||
         w.up_shexp == nullptr || w.down_shexp == nullptr || w.post_norm == nullptr ||
-        (!windowed && !fetched && !resident && !asynchronous && (w.gate_exps == nullptr || w.up_exps == nullptr || w.down_exps == nullptr)))
+        (!windowed && !fetched && !resident && !asynchronous && w.peer_gpu == nullptr && (w.gate_exps == nullptr || w.up_exps == nullptr || w.down_exps == nullptr)))
         throw std::invalid_argument("latent_moe: a stream and every weight (the expert tensors unless "
                                     "fetch_experts or resident is given)");
     if (n_embd <= 0 || expert_dim <= 0 || expert_ff <= 0 || n_expert <= 0 || k <= 0 || n_tok <= 0)
@@ -2713,6 +3303,17 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Compute the unclamped shared expert from the original hidden state.
     const auto shared_expert = [&](void* st, void* branch_q8) {
+        if (fused_gu_swiglu_on() && !mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) &&
+            !mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn) &&
+            w.gate_shexp_type == w.up_shexp_type &&
+            w.down_shexp_type != 30 && w.down_shexp_type != 0 &&
+            cur_im.q8 != branch_q8 &&
+            try_fused_gu_pair(w.gate_shexp_type, w.gate_shexp, w.up_shexp, cur_im.q8, branch_q8,
+                              n_embd, expert_ff, n_tok, 0.0f, st)) {
+            mat_apply(mat_staged(cur_im.mc,sh_gate,branch_q8,expert_ff,n_tok,st),w.down_shexp_type,
+                      w.down_shexp,shexp,expert_ff,n_embd,n_tok,st,kSiteShexpDn);
+            return;
+        }
         // w13: gate and up read the same images of `cur` and have the same shape. The GEMM has no pair, so
         // there it is two products over one activation image.
         if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
@@ -2739,18 +3340,22 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // Fork only when the caller supplies a separate Q8 copy of cur. The routed path
     // overwrites the fallback buffer while the shared stream would still be reading it.
     // Run the shared expert on exactly one branch to avoid adding its output twice.
+    const bool use_peer_shexp = (n_tok == 1 && w.peer_gpu == nullptr && w.peer_shexp != nullptr && cur_im.q8 != nullptr);
+    if (use_peer_shexp) {
+        w.peer_shexp->kick(w.peer_shexp->ctx, w.peer_shexp->block, cur_im.q8, stream);
+    }
     static const char* shared_stream_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM");
-    const bool fork_shared = asynchronous && cur_in.q8 != nullptr && shared_stream_flag &&
+    const bool fork_shared = !use_peer_shexp && asynchronous && cur_in.q8 != nullptr && shared_stream_flag &&
         std::atoi(shared_stream_flag) != 0 && w.async_group->shared_stream &&
         w.async_group->shared_fork_event && w.async_group->shared_join_event && w.async_group->shared_q8;
     static const char* early_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_EARLY");
-    const bool early_shared = !fork_shared && asynchronous && early_flag && std::atoi(early_flag) != 0;
+    const bool early_shared = !use_peer_shexp && !fork_shared && asynchronous && early_flag && std::atoi(early_flag) != 0;
     static const char* compact_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_COMPACT_MISS");
     const bool compact_miss = asynchronous && compact_flag && std::atoi(compact_flag) != 0;
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
-    if (!asynchronous && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
+    if (!use_peer_shexp && !asynchronous && w.peer_gpu == nullptr && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
     if (fork != nullptr) {
         if (cudaEventRecord(fork->fork, static_cast<cudaStream_t>(stream)) != cudaSuccess ||
@@ -2830,6 +3435,34 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                          : resident                        ? "per-token resident"
                          : w.fetch_experts != nullptr      ? "per-token fetch"
                                                            : "per-token direct");
+    }
+    bool peer_ran_shared = false;
+    if (w.peer_gpu != nullptr) {
+        const auto st = static_cast<cudaStream_t>(stream);
+        if (n_tok == 1) {
+            peer_publish_k<<<1, 256, 0, st>>>(w.peer_gpu->mailbox_dev0, ids, rw, routed_in,
+                                              w.peer_gpu->host_in_dev0, expert_dim, k);
+            if (fork == nullptr && !fork_shared && !early_shared) {
+                if (cur_in.q8 == nullptr)
+                    cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteShexpGU);
+                shared_expert(stream, q8_sh);
+                peer_ran_shared = true;
+            }
+            peer_receive_k<<<1, 256, 0, st>>>(w.peer_gpu->mailbox_dev0, w.peer_gpu->host_out_dev0,
+                                              latent, expert_dim);
+        } else {
+            if (!w.peer_gpu->prefill_begin(w.peer_gpu->ctx, w.peer_gpu->block, routed_in, ids, rw, n_tok, stream))
+                throw std::runtime_error("latent_moe: peer GPU prefill_begin failed");
+            if (fork == nullptr && !fork_shared && !early_shared) {
+                if (cur_in.q8 == nullptr)
+                    cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteShexpGU);
+                shared_expert(stream, q8_sh);
+                peer_ran_shared = true;
+            }
+            if (!w.peer_gpu->prefill_end(w.peer_gpu->ctx, latent, n_tok, stream))
+                throw std::runtime_error("latent_moe: peer GPU prefill_end failed");
+        }
+        batched = true;
     }
     if(windowed) {
         window_experts(routed_in,parts,w,expert_dim,expert_ff,n_tok,swiglu_clamp,stream);
@@ -3090,16 +3723,22 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         kernels::gather_rows(static_cast<const uint8_t*>(wq8_all), (int64_t) in_col, w_tok, G,
                              static_cast<uint8_t*>(wq8_rep), stream);
         ExpertGroup grp = *w.resident;
-        if (w.gate_exps_type != w.up_exps_type ||
-            !own::mmvq_window(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
-                                         we_gate, expert_dim, expert_ff, G, stream, w_idx,
-                                         grp.up, grp.up_stride, we_up)) {
-            own::mmvq_grouped_context(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
-                                                 we_gate, expert_dim, expert_ff, G, stream, w_idx, 1);
-            own::mmvq_grouped_context(w.up_exps_type, grp.up, grp.up_stride, wq8_rep, in_col, we_up,
-                                                 expert_dim, expert_ff, G, stream, w_idx, 1);
+        const bool fused_win = fused_gu_swiglu_on() && w.gate_exps_type == w.up_exps_type &&
+            try_fused_gu_window_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up, grp.up_stride,
+                                     wq8_rep, in_col, wq8_ff, expert_dim, expert_ff, G, swiglu_clamp,
+                                     w_idx, n_tok, stream);
+        if (!fused_win) {
+            if (w.gate_exps_type != w.up_exps_type ||
+                !own::mmvq_window(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
+                                             we_gate, expert_dim, expert_ff, G, stream, w_idx,
+                                             grp.up, grp.up_stride, we_up)) {
+                own::mmvq_grouped_context(w.gate_exps_type, grp.gate, grp.gate_stride, wq8_rep, in_col,
+                                                     we_gate, expert_dim, expert_ff, G, stream, w_idx, 1);
+                own::mmvq_grouped_context(w.up_exps_type, grp.up, grp.up_stride, wq8_rep, in_col, we_up,
+                                                     expert_dim, expert_ff, G, stream, w_idx, 1);
+            }
+            own::swiglu_clamp_quantize_act(we_gate, we_up, wq8_ff, expert_ff, G, swiglu_clamp, stream);
         }
-        own::swiglu_clamp_quantize_act(we_gate, we_up, wq8_ff, expert_ff, G, swiglu_clamp, stream);
         if (!own::mmvq_window(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col, wparts,
                                          expert_ff, expert_dim, G, stream, w_idx))
             own::mmvq_grouped_context(w.down_exps_type, grp.down, grp.down_stride, wq8_ff, q8_col,
@@ -3223,43 +3862,47 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         }();
         // Separate opt-in for the resident half of the two-phase partial-cache path.
         // Single-phase and fully resident paths retain their original PDL dispatch.
-        const bool pair_requested=(compact_pair_gu && compact_miss && phase==1) ||
-            (resident_pair_gu && asynchronous && !single_phase && phase==0);
-        const bool compact_paired=pair_requested && w.gate_exps_type==w.up_exps_type &&
-            own::mmvq_grouped_compact_pair(w.gate_exps_type,grp.gate,grp.gate_stride,
-                grp.up,grp.up_stride,q8_in,0,e_gate,e_up,expert_dim,expert_ff,k,stream,grp.index,ctx_n_tok);
-        // Report the first use of this path when tracing is enabled.
-        if (compact_paired) {
-            static int said = 0;
-            if (said++ == 0)
-                std::fprintf(stderr, "HY4_FLASH_PAIR_GU engaged: type %d, phase %d, %s\n", w.gate_exps_type, phase,
-                             asynchronous ? (single_phase ? "async single-phase" : "async two-phase")
-                                          : "synchronous");
+        const bool fused_routed = fused_gu_swiglu_on() && trace == nullptr &&
+            w.gate_exps_type == w.up_exps_type && ctx_n_tok == 1 &&
+            try_fused_gu_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up, grp.up_stride,
+                                      q8_in, 0, q8_ff, expert_dim, expert_ff, k, swiglu_clamp,
+                                      grp.index, stream);
+        if (!fused_routed) {
+            const bool pair_requested=(compact_pair_gu && compact_miss && phase==1) ||
+                (resident_pair_gu && asynchronous && !single_phase && phase==0);
+            const bool compact_paired=pair_requested && w.gate_exps_type==w.up_exps_type &&
+                own::mmvq_grouped_compact_pair(w.gate_exps_type,grp.gate,grp.gate_stride,
+                    grp.up,grp.up_stride,q8_in,0,e_gate,e_up,expert_dim,expert_ff,k,stream,grp.index,ctx_n_tok);
+            if (compact_paired) {
+                static int said = 0;
+                if (said++ == 0)
+                    std::fprintf(stderr, "HY4_FLASH_PAIR_GU engaged: type %d, phase %d, %s\n", w.gate_exps_type, phase,
+                                 asynchronous ? (single_phase ? "async single-phase" : "async two-phase")
+                                              : "synchronous");
+            }
+            if (!compact_paired && ((compact_miss && phase == 1) || w.gate_exps_type != w.up_exps_type ||
+                !own::mmvq_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up,
+                                                   grp.up_stride, q8_in, 0, e_gate, e_up, expert_dim,
+                                                   expert_ff, k, stream, grp.index, ctx_n_tok))) {
+                (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.gate_exps_type, grp.gate, grp.gate_stride, q8_in, 0,
+                                                     e_gate, expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
+                (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.up_exps_type, grp.up, grp.up_stride, q8_in, 0, e_up,
+                                                     expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
+            }
+            if (trace != nullptr && t == 0 && asynchronous) {
+                expert_trace_masked_k<<<grid_for(expert_ff),kBlock,0,static_cast<cudaStream_t>(stream)>>>(
+                    e_gate,e_up,trace_gate,trace_up,grp.index,expert_ff);
+            }
+            if (trace != nullptr && t == 0 && !asynchronous) {
+                cudaMemcpyAsync(trace_gate, e_gate, (std::size_t) expert_ff * sizeof(float),
+                                cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
+                cudaMemcpyAsync(trace_up, e_up, (std::size_t) expert_ff * sizeof(float),
+                                cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
+            }
+            if (asynchronous && (!single_phase || w.async_group->cpu_parts != nullptr))
+                own::swiglu_clamp_quantize_act_masked(e_gate,e_up,q8_ff,expert_ff,k,swiglu_clamp,grp.index,stream);
+            else own::swiglu_clamp_quantize_act(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
         }
-        if (!compact_paired && ((compact_miss && phase == 1) || w.gate_exps_type != w.up_exps_type ||
-            !own::mmvq_grouped_pair(w.gate_exps_type, grp.gate, grp.gate_stride, grp.up,
-                                               grp.up_stride, q8_in, 0, e_gate, e_up, expert_dim,
-                                               expert_ff, k, stream, grp.index, ctx_n_tok))) {
-            (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.gate_exps_type, grp.gate, grp.gate_stride, q8_in, 0,
-                                                 e_gate, expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
-            (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.up_exps_type, grp.up, grp.up_stride, q8_in, 0, e_up,
-                                                 expert_dim, expert_ff, k, stream, grp.index, ctx_n_tok);
-        }
-        if (trace != nullptr && t == 0 && asynchronous) {
-            expert_trace_masked_k<<<grid_for(expert_ff),kBlock,0,static_cast<cudaStream_t>(stream)>>>(
-                e_gate,e_up,trace_gate,trace_up,grp.index,expert_ff);
-        }
-        if (trace != nullptr && t == 0 && !asynchronous) {
-            // Save the first routed expert's projections before SwiGLU overwrites the gate.
-            cudaMemcpyAsync(trace_gate, e_gate, (std::size_t) expert_ff * sizeof(float),
-                            cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
-            cudaMemcpyAsync(trace_up, e_up, (std::size_t) expert_ff * sizeof(float),
-                            cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream));
-        }
-        // Fuse clamped SwiGLU and Q8_1 quantization across the selected experts.
-        if (asynchronous && (!single_phase || w.async_group->cpu_parts != nullptr))
-            own::swiglu_clamp_quantize_act_masked(e_gate,e_up,q8_ff,expert_ff,k,swiglu_clamp,grp.index,stream);
-        else own::swiglu_clamp_quantize_act(e_gate, e_up, q8_ff, expert_ff, k, swiglu_clamp, stream);
         // The parts are [expert_dim, k, n_tok]: token-major with the k experts contiguous, which is both
         // what the grouped kernel writes and what own::moe_combine_multi reads.
         (compact_miss && phase == 1 ? own::mmvq_grouped_compact_miss : own::mmvq_grouped_context)(w.down_exps_type, grp.down, grp.down_stride, q8_ff, q8_col,
@@ -3302,7 +3945,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     capture_probe(stream, "routed_up");
 
     // Start the shared expert here if it was not already dispatched to its own stream.
-    if (fork == nullptr && !fork_shared && !early_shared) {
+    if (!use_peer_shexp && fork == nullptr && !fork_shared && !early_shared && !peer_ran_shared) {
         if (cur_in.q8 == nullptr)
             cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteShexpGU);
         shared_expert(stream, q8_sh);
@@ -3329,9 +3972,34 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (fork_shared && cudaStreamWaitEvent(static_cast<cudaStream_t>(stream),
             static_cast<cudaEvent_t>(w.async_group->shared_join_event), 0) != cudaSuccess)
         throw std::runtime_error("latent_moe: async shared branch join");
-    launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
-               static_cast<cudaStream_t>(stream), out, shexp, (long long) n_embd * n_tok);
-    own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+    const bool fused_hc_out = w.hc_out != nullptr && w.hc_residual != nullptr && w.hc_post != nullptr &&
+                              w.hc_streams == 4 && n_tok == 1 && n_embd > 2048 && n_embd <= kAddPostRmsMaxHidden;
+    if (use_peer_shexp) {
+        if (fused_hc_out && trace == nullptr) {
+            w.peer_shexp->receive_post_rms(w.peer_shexp->ctx, w.peer_shexp->block, out, w.post_norm,
+                                           w.hc_residual, w.hc_post, w.hc_out, rms_eps, stream);
+        } else {
+            w.peer_shexp->receive_add_rms(w.peer_shexp->ctx, w.peer_shexp->block, out,
+                                          trace != nullptr ? shexp : nullptr, w.post_norm, rms_eps, stream);
+        }
+    } else if (fused_hc_out) {
+        add_post_rms_streams_k<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+            out, shexp, w.post_norm, w.hc_residual, w.hc_post, w.hc_out, n_embd, rms_eps);
+    } else if (attn_fuse_decode_on()) {
+        if (n_embd <= 256)
+            launch_pdl(add_rms_norm_k<64>, dim3(static_cast<unsigned>(n_tok)), dim3(64), 0,
+                       static_cast<cudaStream_t>(stream), out, shexp, w.post_norm, n_embd, rms_eps);
+        else if (n_embd <= 2048)
+            launch_pdl(add_rms_norm_k<256>, dim3(static_cast<unsigned>(n_tok)), dim3(256), 0,
+                       static_cast<cudaStream_t>(stream), out, shexp, w.post_norm, n_embd, rms_eps);
+        else
+            launch_pdl(add_rms_norm_k<512>, dim3(static_cast<unsigned>(n_tok)), dim3(512), 0,
+                       static_cast<cudaStream_t>(stream), out, shexp, w.post_norm, n_embd, rms_eps);
+    } else {
+        launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), out, shexp, (long long) n_embd * n_tok);
+        own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+    }
 
     if(windowed)window_done_k<<<1,32,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox);
     if (asynchronous) {
@@ -3340,6 +4008,65 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         }
     const auto e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe: ") + cudaGetErrorString(e));
+}
+
+void latent_moe_prepare(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim,
+                        int expert_ff, int n_expert, int k, int n_tok, float routed_scale,
+                        float* routed_in_out, int32_t* ids_out, float* rw_out, float* shexp_out,
+                        void* scratch, void* stream, const MatIn& cur_in) {
+    char* p = static_cast<char*>(scratch);
+    auto take = [&p](std::size_t bytes) {
+        void* at = p;
+        p += (bytes + 15) & ~(std::size_t) 15;
+        return at;
+    };
+    const std::size_t f = sizeof(float);
+    float* logits = (float*) take((std::size_t) n_expert * n_tok * f);
+    float* sh_gate = (float*) take((std::size_t) expert_ff * n_tok * f);
+    float* sh_up = (float*) take((std::size_t) expert_ff * n_tok * f);
+    void* q8 = take(own::act_size(n_embd > expert_ff ? n_embd : expert_ff, n_tok));
+    void* q8_sh = take(own::act_size(expert_ff, n_tok));
+    MatIn cur_im = cur_in;
+    if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteRoutedDn);
+    if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
+        mat_f32(w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream);
+    own::router_sigmoid(logits, w.exp_probs_b, ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
+    mat_apply(cur_im, w.routed_down_type, w.routed_down, routed_in_out, n_embd, expert_dim, n_tok, stream,
+              kSiteRoutedDn);
+    if (cur_in.q8 == nullptr)
+        cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteShexpGU);
+    if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpGU) || w.gate_shexp_type != w.up_shexp_type ||
+        !own::mmvq_pair(w.gate_shexp_type, w.gate_shexp, w.up_shexp, cur_im.q8, sh_gate,
+                        sh_up, n_embd, expert_ff, n_tok, stream)) {
+        mat_apply(cur_im, w.gate_shexp_type, w.gate_shexp, sh_gate, n_embd, expert_ff, n_tok, stream,
+                  kSiteShexpGU);
+        mat_apply(cur_im, w.up_shexp_type, w.up_shexp, sh_up, n_embd, expert_ff, n_tok, stream,
+                  kSiteShexpGU);
+    }
+    if (mat_gemm_path(cur_im.mc, n_tok, kSiteShexpDn)) {
+        launch_pdl(swiglu_plain_k, grid_for((long long) expert_ff * n_tok), kBlock, 0,
+                   static_cast<cudaStream_t>(stream), sh_gate, sh_up, (long long) expert_ff * n_tok);
+        const MatIn h = mat_stage(cur_im.mc, sh_gate, q8_sh, expert_ff, n_tok, stream, kSiteShexpDn);
+        mat_apply(h, w.down_shexp_type, w.down_shexp, shexp_out, expert_ff, n_embd, n_tok, stream, kSiteShexpDn);
+    } else {
+        own::swiglu_quantize_act(sh_gate, sh_up, q8_sh, expert_ff, n_tok, stream);
+        mat_apply(mat_staged(cur_im.mc, sh_gate, q8_sh, expert_ff, n_tok, stream), w.down_shexp_type,
+                  w.down_shexp, shexp_out, expert_ff, n_embd, n_tok, stream, kSiteShexpDn);
+    }
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe_prepare: ") + cudaGetErrorString(e));
+}
+
+void latent_moe_finish(const float* latent_in, const float* shexp_in, const LatentMoeWeights& w,
+                       int n_embd, int expert_dim, int n_tok, float rms_eps, float* out,
+                       void* scratch, void* stream, MatCtx* mc) {
+    const MatIn lat = mat_stage(mc, latent_in, scratch, expert_dim, n_tok, stream, kSiteRoutedUp);
+    mat_apply(lat, w.routed_up_type, w.routed_up, out, expert_dim, n_embd, n_tok, stream, kSiteRoutedUp);
+    launch_pdl(add_inplace_k, grid_for((long long) n_embd * n_tok), kBlock, 0,
+               static_cast<cudaStream_t>(stream), out, shexp_in, (long long) n_embd * n_tok);
+    own::rms_norm_weighted_wide(out, w.post_norm, n_tok, n_embd, rms_eps, stream);
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("latent_moe_finish: ") + cudaGetErrorString(e));
 }
 
 }  // namespace strata::hy4_flash

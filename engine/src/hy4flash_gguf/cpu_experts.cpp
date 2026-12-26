@@ -40,15 +40,17 @@ CpuExperts::CpuExperts(int workers) {
 }
 CpuExperts::~CpuExperts() = default;
 
-static bool make_base_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
+static bool make_base_format(int gate_type, int up_type, int down_type, int64_t dim, int64_t ff, float clamp,
                              cpu::NativeFmt& out, std::string& err) {
-    // Native Q4_K/Q6_K trunk rows, plus the Q8_0 rows the MTP draft block is stored in. Every plane type, width and
-    // buffer limit is checked by native_fmt, with a message; nothing is silently switched to another format.
+    // Native trunk/draft rows. Every plane type, width and buffer limit is checked by native_fmt,
+    // with a message; nothing is silently switched to another format.
     if (!std::isfinite(clamp) || clamp < 0.f) {
         err = "hy4-flash CPU experts: invalid SwiGLU clamp"; return false;
     }
     cpu::NativeFmt f{};
-    if (!cpu::native_fmt(gu_type, down_type, dim, ff, f, err)) { err = "hy4-flash CPU experts: " + err; return false; }
+    if (!cpu::native_fmt(gate_type, up_type, down_type, dim, ff, f, err)) {
+        err = "hy4-flash CPU experts: " + err; return false;
+    }
     f.swiglu_clamp = clamp;
     out = f;
     return true;
@@ -58,12 +60,17 @@ static bool make_base_format(int gu_type, int down_type, int64_t dim, int64_t ff
 // activation block), so there is no second mode any more.
 bool CpuExperts::make_format(int gu_type, int down_type, int64_t dim, int64_t ff, float clamp,
                              cpu::NativeFmt& out, std::string& err, bool /*gpu_compatible*/) {
-    return make_base_format(gu_type, down_type, dim, ff, clamp, out, err);
+    return make_base_format(gu_type, gu_type, down_type, dim, ff, clamp, out, err);
+}
+
+bool CpuExperts::make_format(int gate_type, int up_type, int down_type, int64_t dim, int64_t ff, float clamp,
+                             cpu::NativeFmt& out, std::string& err, bool /*gpu_compatible*/) {
+    return make_base_format(gate_type, up_type, down_type, dim, ff, clamp, out, err);
 }
 
 static bool validate_layer(const cpu::NativeFmt& layer, cpu::NativeFmt& f, std::string& err) {
-    if (!make_base_format(layer.gu_type, layer.d_type, layer.n_embd, layer.n_ff,
-                     layer.swiglu_clamp, f, err)) return false;
+    if (!make_base_format(layer.gu_type, layer.effective_up_type(), layer.d_type, layer.n_embd, layer.n_ff,
+                          layer.swiglu_clamp, f, err)) return false;
     // The adapter accepts the unrotated native hy4-flash layout, not a hidden Hadamard/scaled variant.
     if (layer.had_gu || layer.had_d) {
         err = "hy4-flash CPU experts: rotated/scaled layouts are unsupported"; return false;

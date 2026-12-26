@@ -10,6 +10,7 @@ namespace strata::hy4_flash {
 
 struct Geometry;
 struct DenseResidency;
+class PeerExpertTier;
 
 /// Wall-clock time per phase, including host work and waits.
 struct PhaseTime {
@@ -162,6 +163,7 @@ struct DflyTargetWeights {
     const void* output = nullptr;
     int output_type = 0;
     std::vector<int64_t> output_shape;
+    const PeerExpertTier* peer_lm = nullptr;
 };
 bool dfly_target_weights(const DenseResidency& res, DflyTargetWeights& out, std::string& err);
 

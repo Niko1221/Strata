@@ -8,6 +8,8 @@
 /// Gated MLA uses 192 unrotated and 64 rotary channels per query head.
 namespace strata::hy4_flash {
 
+class PeerExpertTier;
+
 /// Apply unscaled GGML normal RoPE to adjacent pairs. Channels beyond n_rot pass through.
 /// x is [head_dim, n_head, n_tok] and out may alias x. src_head_dim and src_off select a strided input slice.
 void rope_norm(const float* x, float* out, int head_dim, int n_rot, int n_head, int n_tok,
@@ -163,7 +165,16 @@ struct ExpertAsyncGroup {
     unsigned long long* split_stats = nullptr;
 };
 
+struct PeerLayerHandle;
+struct PeerShexpHandle;
+
 struct LatentMoeWeights {
+    const PeerLayerHandle* peer_gpu = nullptr;
+    const PeerShexpHandle* peer_shexp = nullptr;
+    const float* hc_residual = nullptr;
+    const float* hc_post = nullptr;
+    float* hc_out = nullptr;
+    int hc_streams = 0;
     const struct WindowExperts* window = nullptr;
     /// CPU execution context for host-resident MTP experts.
     const struct DraftExperts* draft_cpu = nullptr;
@@ -239,6 +250,18 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                 float* out, void* scratch, void* stream, LatentMoeTrace* trace = nullptr,
                 const MatIn& cur_in = {});
 
+/// 0-ULP split of latent_moe for superchunk-wide batched MoE prefill:
+/// prepare computes router (ids, rw), routed_down (routed_in), and shared_expert (shexp).
+void latent_moe_prepare(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim,
+                        int expert_ff, int n_expert, int k, int n_tok, float routed_scale,
+                        float* routed_in_out, int32_t* ids_out, float* rw_out, float* shexp_out,
+                        void* scratch, void* stream, const MatIn& cur_in = {});
+
+/// finish computes routed_up(latent_in) + shexp_in -> post_norm into out.
+void latent_moe_finish(const float* latent_in, const float* shexp_in, const LatentMoeWeights& w,
+                       int n_embd, int expert_dim, int n_tok, float rms_eps, float* out,
+                       void* scratch, void* stream, MatCtx* mc = nullptr);
+
 /// Look up each token embedding and initialize the hyper-connection residual streams.
 std::size_t embed_tokens_scratch_bytes(int n_embd, int n_tok);
 
@@ -255,6 +278,7 @@ void output_head(const float* x, const void* hc_fn, int hc_fn_type, const float*
                  int logits_rows = -1,
                  /// Optional: copy the LAST `export_rows` rows of the hidden (after `output_norm`, before the LM
                  /// head's quantisation) to this device pointer, `[export_rows, n_embd]`. nullptr: nothing.
-                 float* export_hidden = nullptr, int export_rows = 0);
+                 float* export_hidden = nullptr, int export_rows = 0,
+                 const PeerExpertTier* peer_lm = nullptr, bool peer_lm_decode = false);
 
 }  // namespace strata::hy4_flash
