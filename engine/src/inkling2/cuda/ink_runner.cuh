@@ -2101,7 +2101,11 @@ struct InkCudaModel {
         size_t max_body_all = 0;
         for (int di = 0; di < n_total; ++di) max_body_all = std::max<size_t>(max_body_all, eff_bytes[di]);
         const size_t pf_bytes = 2 * InkHybridEngine::pf_stage_size(max_body_all);
-        const size_t hyb_post_res = std::max(res0, (size_t)(1664ull << 20));
+        // Small cards get a 768 MiB hybrid floor instead of 1664 MiB: with the K/V off the card (host offload) only the
+        // O(1) workspace and the staging ring must stay on it. The 1664 MiB floor otherwise left a 4 GiB card no room
+        // for any VRAM expert at all (measured: experts=0 GPU0 on an RTX 3050 Laptop 4 GB with a 3.3 GiB trunk).
+        const size_t hyb_floor = (vf0 <= (6ull << 30)) ? (size_t)(768ull << 20) : (size_t)(1664ull << 20);
+        const size_t hyb_post_res = std::max(res0, hyb_floor);
         const size_t hyb_bud0 = (vf0 > hyb_post_res + pf_bytes + (64ull << 20)) ? (vf0 - hyb_post_res - pf_bytes - (64ull << 20)) : 0;
 
         n_vram_experts = 0; n_peer_experts = 0; n_host_experts = 0;

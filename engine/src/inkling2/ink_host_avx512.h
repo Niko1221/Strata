@@ -20,4 +20,9 @@ float dot_mx8_row(const uint8_t* w, const uint8_t* sc, const float* x, int cols,
 float dot_sk_sub64(const uint8_t* pl, int fmt, int g, const int8_t* qs, float x_d, float x_s,
                    float eff, const int8_t (*s15_lut)[5]) noexcept;
 
+// Whole-row S_K kernels (same signatures, group order, float ops and format codes as host_avx2 -> bit-identical results):
+// one weight row against T<=16 activation vectors; the pair variant covers two rows of one super-block pair layout.
+bool dot_sk_row_multi(const uint8_t* row, int fmt, int sb_bytes, int n_sb, const uint8_t* const* xq, int T, float* out) noexcept;
+bool dot_sk_pair_multi(const uint8_t* row, int fmt, int sb_bytes, const uint8_t* const* xq, int T, float* out0, float* out1) noexcept;
+
 }  // namespace strata::ink::host_avx512

@@ -3,8 +3,9 @@
 // staging, the PCIe streaming of prefill), a pageable one goes through a bounce ring and a CPU copy. Pure function, no GPU, tested by ink_pin_rule_test.
 //
 // Windows (owner decision 11-23): the cap is min(16 GiB, 35% of the available RAM); STRATA_INK_PIN_GB=<n> replaces it by n GiB, =0 turns pinning off;
-// whatever the cap, an arena that would leave less than 8 GiB of RAM available is not pinned (the desktop keeps its memory). Linux keeps its rule
-// (the arena is pinned when it is under 45% of the available RAM, no size cap, no floor); STRATA_INK_PIN_GB applies to it as the cap in GiB, =0 turns it off.
+// whatever the cap, an arena that would leave less than 8 GiB of RAM available is not pinned (the desktop keeps its memory).
+// STRATA_INK_PIN_FLOOR_GB=<f> replaces that 8 GiB floor by f GiB (f=0 pins at any size under the cap) for small-RAM machines; it never lifts the cap.
+// Linux keeps its rule (the arena is pinned when it is under 45% of the available RAM, no size cap, no floor); STRATA_INK_PIN_GB applies to it as the cap in GiB, =0 turns it off.
 // An unknown available RAM (0) pins up to 8 GiB on Windows and always on Linux, as before. The caller falls back to the pageable path with one INFO line
 // when this says no, or when the allocation fails.
 #include <algorithm>
@@ -19,9 +20,13 @@ struct InkPinRule {
     const char* why = "";      // the reason of a "no" / what decided a "yes"
 };
 
-inline InkPinRule ink_pin_rule(bool windows, uint64_t bytes, uint64_t avail, const char* env_gib) noexcept {
+inline InkPinRule ink_pin_rule(bool windows, uint64_t bytes, uint64_t avail, const char* env_gib, const char* env_floor_gib = nullptr) noexcept {
     constexpr uint64_t GiB = 1ull << 30;
-    constexpr uint64_t kFloor = 8 * GiB;   // available RAM that must remain after pinning (Windows)
+    uint64_t kFloor = 8 * GiB;   // available RAM that must remain after pinning (Windows); STRATA_INK_PIN_FLOOR_GB replaces it
+    if (env_floor_gib != nullptr && env_floor_gib[0] != 0) {
+        const double f = std::atof(env_floor_gib);
+        if (f >= 0.0) kFloor = (uint64_t)(f * (double)GiB);
+    }
     InkPinRule r;
     if (env_gib != nullptr && env_gib[0] != 0) {
         const double n = std::atof(env_gib);
