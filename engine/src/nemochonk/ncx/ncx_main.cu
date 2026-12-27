@@ -739,7 +739,8 @@ struct Engine {
         return IDX_TILE;
     }
     void alloc_row_scratch(size_t T);
-    int pp_begin(int n_tokens, int tmax, bool allow_super = false);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
+    // Return the prefill chunk size (Tmax if borrowing is not useful). Serve supplies the first uncached position for checkpoint cuts.
+    int pp_begin(int n_tokens, int tmax, bool allow_super = false, int serve_start = -1);
     void pp_end();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void fetch_prefill_readahead_gs(const int* gs, const int* slots, int count, cudaStream_t cs);
@@ -3407,7 +3408,7 @@ bool Engine::ensure_kv_for(int tokens) {
 
 // sp-pp-pool + Milestone 1 + P07/P15: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
-int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
+int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int serve_start) {
     if (pp_on) return pp_T;
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
@@ -3495,6 +3496,19 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         if (!lm_env) return fallback("NCX_PP_LM disabled");
         if (!use_multi) return fallback("multi-chunk scratch exceeds NCX_PP_LM_FRAC or NCX_PP_FRAC budget");
         if (nscr_total < 2) return fallback("need at least 2 scratch slots");
+        // Serve needs two adjacent chunks in one round. A short last chunk or a
+        // 4K checkpoint cut can still make that possible below two full chunks.
+        if (serve_start >= 0 && super_T - T < T) {
+            const int end = serve_start + n_tokens;  // excludes the thinking tail
+            int prev = 0, cur = serve_start;
+            while (cur < end) {
+                const int len = ncx::next_serve_prefill_chunk(cur, end, -1, T, tmax, true, T, Tmax);
+                if (prev && prev <= super_T - len) break;
+                prev = len;
+                cur += len;
+            }
+            if (cur == end) return fallback("no two serve chunks fit the super-batch cap");
+        }
     }
     const size_t lm_need = use_multi ? ((size_t)super_T * per_tok_lm + 4096) : (allow_super && lm_env ? zacc_s1_need : 0);
     const size_t need = row_need + extra + (allow_super && lm_env ? tab_need : 0) + lm_need;
