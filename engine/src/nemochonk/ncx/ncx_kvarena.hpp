@@ -84,19 +84,36 @@ public:
                 if (h == nullptr) {
                     // Map in gran_-sized chunks so shrink_with() can return handles back to PoolArena cleanly.
                     add = std::min(add, gran_);
-                    if (hipMemCreate(&h, add, &prop_, 0) != hipSuccess) return false;
+                    hipError_t ce = hipMemCreate(&h, add, &prop_, 0);
+                    if (ce != hipSuccess) {
+                        std::fprintf(stderr, "[kv] hipMemCreate(%.1f MiB) failed: %s\n", add / 1048576.0, hipGetErrorString(ce));
+                        return false;
+                    }
                 }
-                if (hipMemMap(r.va + r.mapped, add, 0, h, 0) != hipSuccess) { hipMemRelease(h); return false; }
+                hipError_t me = hipMemMap(r.va + r.mapped, add, 0, h, 0);
+                if (me != hipSuccess) {
+                    std::fprintf(stderr, "[kv] hipMemMap(%.1f MiB) failed: %s\n", add / 1048576.0, hipGetErrorString(me));
+                    hipMemRelease(h);
+                    return false;
+                }
                 hipMemAccessDesc d{};
                 d.location = prop_.location;
                 d.flags = hipMemAccessFlagsProtReadWrite;
-                if (hipMemSetAccess(r.va + r.mapped, add, &d, 1) != hipSuccess) {
+                hipError_t ae = hipMemSetAccess(r.va + r.mapped, add, &d, 1);
+                if (ae != hipSuccess) {
+                    std::fprintf(stderr, "[kv] hipMemSetAccess(%.1f MiB) failed: %s\n", add / 1048576.0, hipGetErrorString(ae));
                     hipMemUnmap(r.va + r.mapped, add);
                     hipMemRelease(h);
                     return false;
                 }
-                (void)hipMemset(r.va + r.mapped, 0, add);
-                (void)hipStreamSynchronize(nullptr);
+                hipError_t se = hipMemset(r.va + r.mapped, 0, add);
+                if (se == hipSuccess) se = hipStreamSynchronize(nullptr);
+                if (se != hipSuccess) {
+                    std::fprintf(stderr, "[kv] hipMemset/sync(%.1f MiB) failed: %s\n", add / 1048576.0, hipGetErrorString(se));
+                    hipMemUnmap(r.va + r.mapped, add);
+                    hipMemRelease(h);
+                    return false;
+                }
                 r.chunks.push_back({h, r.mapped, add});
                 r.mapped += add;
             }
@@ -316,7 +333,7 @@ public:
     }
 
     bool give_chunk(Handle h) {
-        if (!va_ || h == nullptr || mapped_ + gran_ > reserved_) return false;
+        if (!va_ || h == nullptr || chunk_ != gran_ || mapped_ + gran_ > reserved_) return false;
         if (hipMemMap(va_ + mapped_, gran_, 0, h, 0) != hipSuccess) return false;
         hipMemAccessDesc d{};
         d.location = prop_.location;

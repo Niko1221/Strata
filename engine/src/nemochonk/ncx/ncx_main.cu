@@ -454,21 +454,14 @@ static NcKvType parse_kv_type() {
 }
 static bool want_elastic_kv_budget(double budget_gib, int ctx, bool integrated = false) {
 #if defined(STRATA_USE_HIP)
-    if (const char* ek = std::getenv("NCX_ELASTIC_KV")) {
-        const int v = std::atoi(ek);
-#if defined(_WIN32)
-        return v >= 2;
-#else
-        return v >= 2 || (v == 1 && !integrated);
-#endif
-    }
-#if defined(_WIN32)
     (void)budget_gib; (void)ctx; (void)integrated;
+    // On HIP (Windows TheRock aliases VMM BOs; Linux ROCm AMDKFD fails to reclaim VRAM on hipMemUnmap/hipMemRelease,
+    // leaks ~48 MiB per reset(), hits hipMemCreate OOM at 64K/128K even after trimming 3.69 GiB from PoolArena,
+    // and faults with hipErrorIllegalAddress on reset/remap in ident2), keep OOTB on plain upfront hipMalloc KV
+    // (+ auto --kv-resident streamed host KV at large contexts: 8 GB @ 128K+, 12 GB @ 256K+, 16-24 GB @ 512K+).
+    // Explicit opt-in remains available via --kv-grow or NCX_ELASTIC_KV=2.
+    if (const char* ek = std::getenv("NCX_ELASTIC_KV")) return std::atoi(ek) >= 2;
     return false;
-#else
-    if (integrated) return false;
-    return (budget_gib > 0.0 && budget_gib <= 24.5) || ctx > 131072;
-#endif
 #else
     (void)integrated;
     if (const char* ek = std::getenv("NCX_ELASTIC_KV")) return std::atoi(ek) != 0;
@@ -6000,7 +5993,7 @@ void Engine::reset() {
     if (kv_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
         const size_t before = kv_arena.mapped_bytes();
         const size_t ret_before = kv_arena.returned_chunks();
-        if (pool_elastic && tier.nhot_active < tier.nhot) {
+        if (pool_elastic && tier.nhot_active < tier.nhot && pool_arena.chunk_size() == pool_arena.granule()) {
             kv_arena.shrink_with(0, [&](auto h) { return pool_arena.give_chunk(h); });
         } else {
             kv_arena.shrink(0);
