@@ -37,6 +37,7 @@ import collections
 import base64
 import hashlib
 import hmac
+import array
 import codecs
 import json
 import math
@@ -1313,6 +1314,28 @@ def prefill_yield_limit(value: str | None) -> int:
         return 2
     return limit if limit >= 0 else 2
 
+
+
+def _format_ids_csv(ids) -> str:
+    try:
+        from strata_tokenizer import format_ids_csv
+        return format_ids_csv(ids)
+    except ImportError:
+        return ",".join(str(int(t)) for t in ids)
+
+
+def _append_ids(base, *parts):
+    if isinstance(base, array.array):
+        out = array.array(base.typecode, base)
+        for part in parts:
+            if part:
+                out.extend(part)
+        return out
+    out = list(base)
+    for part in parts:
+        if part:
+            out.extend(part)
+    return out
 
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
@@ -3092,7 +3115,7 @@ class StrataEngine:
                 total += len(prompt)
                 picked.append((slot, prompt))
         for slot, prompt in picked:
-            self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+            self._send(f"BCO {slot} {_format_ids_csv(prompt)}")
         if picked:
             print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
@@ -3308,6 +3331,8 @@ class StrataEngine:
         with a much shorter prompt (#656: `BYIELD <slot>`; the part read waits in a slot and the read goes on after).
         A consumer that stops early leaves the engine in step: the solo request is STOPped and read to its DONE, an
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
+        if isinstance(ids, array.array):
+            ids = ids.tolist()
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         born = self.gen                                 # the engine process this request is sent to
@@ -3465,7 +3490,7 @@ class StrataEngine:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
-                    self._send(f"{self._with_rid(head)} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{self._with_rid(head)} {_format_ids_csv(prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -3694,7 +3719,7 @@ class StrataEngine:
                         self._coalesce(cancel, prompt)
                     self.progress, self.progress_ms, self.reused = None, 0, 0
                     self.prefill_tok_s_mean = None
-                    self._send(f"{self._with_rid(head)} {','.join(str(int(t)) for t in prompt)}")
+                    self._send(f"{self._with_rid(head)} {_format_ids_csv(prompt)}")
                     if deadline is not None:
                         cancel._strata_queue_deadline = None
                     started = getattr(cancel, "_strata_queue_started", None)
@@ -4210,7 +4235,7 @@ class StrataEngine:
                 if slot < len(held_slots):
                     held_slots[slot] = []
                 used[slot] = now
-            self._send_for(born, f"{head} {','.join(str(int(t)) for t in ids)}")
+            self._send_for(born, f"{head} {_format_ids_csv(ids)}")
             sent = True
             started = getattr(cancel, "_strata_queue_started", None)
             if started is not None:
@@ -4397,7 +4422,7 @@ class StrataEngine:
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
             head = "GEN 0 prefill=1"
-        id_text = ",".join(str(int(t)) for t in ids)      # (a bad id stays the request's own ValueError)
+        id_text = _format_ids_csv(ids)                    # (a bad id stays the request's own ValueError)
         line = f"{self._with_rid(head)} {id_text}\n"
         rid = self._rid_want                              # nothing is this request's before the engine repeated its id
         try:
@@ -8954,7 +8979,7 @@ class Service:
         prompts without adding or replacing one."""
         return self._encode_prompt(messages, tools, kwargs, store)[0]
 
-    def _encode_prompt(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
+    def _encode_prompt(self, messages, tools, kwargs, store=True, as_array: bool = False) -> tuple[list[int] | array.array, bool]:
         """Serialize rendering/tokenization across concurrent requests and track pending encodes (PR #11650)."""
         engine = getattr(self, "engine", None)
         owner = engine if engine is not None and hasattr(engine, "_encode_pending") else self
@@ -8965,12 +8990,12 @@ class Service:
             owner._encode_pending = getattr(owner, "_encode_pending", 0) + 1
         try:
             with self._encode_lock:
-                return self._encode_prompt_locked(messages, tools, kwargs, store)
+                return self._encode_prompt_locked(messages, tools, kwargs, store, as_array=as_array)
         finally:
             with lock:
                 owner._encode_pending = max(0, getattr(owner, "_encode_pending", 1) - 1)
 
-    def _encode_prompt_locked(self, messages, tools, kwargs, store=True) -> tuple[list[int], bool]:
+    def _encode_prompt_locked(self, messages, tools, kwargs, store=True, as_array: bool = False) -> tuple[list[int] | array.array, bool]:
         """Return prompt IDs and whether the template already closed reasoning."""
         if getattr(self, "nemochonk", False):                # a tool's or a schema's KEY spelled like a control token is text as well (mark_think_literals marks values only)
             marked_tools, keys_changed = mark_json_literals(tools, self.literals)
@@ -8998,7 +9023,13 @@ class Service:
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
+            if as_array and hasattr(self.prompts, "encode_array"):
+                return self.prompts.encode_array(prompt, plain, store), closed
             return self.prompts.encode(prompt, plain, store), closed
+        if as_array and hasattr(self.tok, "encode_array"):
+            ids = self.tok.encode_array(prompt, parse_special=True, plain=plain) if plain else \
+                self.tok.encode_array(prompt, parse_special=True)
+            return ids, closed
         ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
         return ids, closed
@@ -9199,7 +9230,9 @@ class Service:
         thread = self._restore_reasoning(messages, scope, preserve=keep_hist)
         if cancel is not None:
             cancel._strata_thread = thread
-        ids, closed = self._encode_prompt(messages, tools, kwargs)
+        use_arr = isinstance(self.engine, StrataEngine)
+        ids, closed = (self._encode_prompt(messages, tools, kwargs, as_array=True)
+                       if use_arr else self._encode_prompt(messages, tools, kwargs))
         encoded_ids = ids
         thinking = thinking_enabled(kwargs)
         if thinking and not continuation_of(messages):
@@ -9209,11 +9242,13 @@ class Service:
                 if isinstance(source, str) and "<think>" not in source and "[THINK]" not in source:
                     thinking = False
         if force and (not thinking or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
-            ids = ids + self.tok.encode(force, parse_special=True)
+            ids = _append_ids(ids, self.tok.encode(force, parse_special=True))
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
         had_images = bool(images)
+        if had_images and isinstance(ids, array.array):
+            ids = ids.tolist()
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
@@ -10443,7 +10478,7 @@ class Service:
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
-                                prompt = prompt + seg + extra
+                                prompt = _append_ids(prompt, seg, extra)
                                 finish = "length"
                                 continue
                         if (was_banned_step and seg and finish != "stop" and not (wrap or opens) and not cancel.is_set()
@@ -10451,7 +10486,7 @@ class Service:
                             # #5839/#9245: the 1-token banned step cleared the EOS position; resume unbiased
                             if parser.state not in ("reasoning", "rcall"):
                                 budget = st["thinking_budget"] = None
-                            prompt = prompt + seg
+                            prompt = _append_ids(prompt, seg)
                             finish = "length"
                             continue
                         if (not raw and ban_ids and thinking and finish == "stop" and not was_banned_step
@@ -10468,7 +10503,7 @@ class Service:
                             print(f"[strata] end token inside thinking ({think_eos_retries}/16): stepping one token "
                                   "with stop tokens banned (think_eos_ban)", flush=True)
                             ban_next_one = True
-                            prompt = prompt + seg
+                            prompt = _append_ids(prompt, seg)
                             finish = "length"
                             continue
                         if (not raw and self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -10498,7 +10533,7 @@ class Service:
                                             yield "event", ev
                                 finally:
                                     parser._force_think_end = False
-                                prompt = prompt + seg + extra
+                                prompt = _append_ids(prompt, seg, extra)
                                 if (sampling or {}).get(constrain.KEY) is not None:
                                     sampling[constrain.KEY].observe(extra)
                                 finish = "length"
@@ -10508,7 +10543,7 @@ class Service:
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
-                            prompt = prompt + seg
+                            prompt = _append_ids(prompt, seg)
                             continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
                                 and not cancel.is_set() and not repeated and not looped
@@ -10569,7 +10604,7 @@ class Service:
                                           "the reply's end again once (STRATA_TOOL_MARKUP_RETRY=0 turns this off)",
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
-                                    prompt = prompt + seg + extra
+                                    prompt = _append_ids(prompt, seg, extra)
                                     parser = (self.parser_cls(thinking=False, tools=None, stream_tools=True,
                                                               recover=False, declared_only=True, deferred=False,
                                                               parse_tools=False) if not parse_tools
@@ -10606,9 +10641,9 @@ class Service:
                                         yield "event", ev
                                 thought += len(extra)
                                 tail, ltail = "\n\n", ""
-                                prompt = prompt + seg + extra
+                                prompt = _append_ids(prompt, seg, extra)
                                 continue
-                            prompt = prompt + seg       # no room for the note: go on without it
+                            prompt = _append_ids(prompt, seg)       # no room for the note: go on without it
                             continue
                         if not (wrap or opens) or cancel.is_set():
                             break
@@ -10686,7 +10721,7 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        prompt = prompt + seg + extra
+                        prompt = _append_ids(prompt, seg, extra)
                         if (sampling or {}).get(constrain.KEY) is not None:
                             sampling[constrain.KEY].observe(extra)       # the wrap-up ends in </think>: the answer is constrained
                     if cancel.is_set():

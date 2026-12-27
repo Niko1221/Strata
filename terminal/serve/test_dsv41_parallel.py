@@ -258,5 +258,119 @@ class Dsv41ParallelService(unittest.TestCase):
         self.assertTrue(all(s["state"] == "idle" for s in live["slots"]))
 
 
+
+class ContinuationArrayIdsTests(unittest.TestCase):
+    """Regression proof: Service.run() multi-pass continuations and focused_recovery_prompt
+    must handle compact array('i') prompt IDs without TypeError and keep the array('i') fast path."""
+
+    def _make_service(self, passes: list[tuple[str, bool, str]]):
+        import array
+        import strata_tokenizer as ST
+        from serve.server import Service
+        from serve.frontend import ChatTemplate
+
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+        types = [1] * 256 + [3, 3, 4, 4]
+        tok = ST.Tokenizer(tokens, [], types, special_ids={"eos": 257})
+        encoded_passes = [(tok.encode(txt, parse_special=ps), fin) for txt, ps, fin in passes]
+        seen_prompts = []
+
+        class _PassEngine:
+            max_context = 4096
+            dsv41_multi = 4
+            batch = 4
+            can_hold = False
+            info = {"multi": 4}
+            last = {}
+
+            def alive(self):
+                return True
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                seen_prompts.append(ids)
+                idx = len(seen_prompts) - 1
+                toks, finish = encoded_passes[idx]
+                self.last = {"finish": finish, "prompt_tokens": len(ids), "reused": 0}
+                for t in toks:
+                    yield t
+
+        eng = _PassEngine()
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        tp = Path(td.name) / "t.jinja"
+        tp.write_text("{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n<think>\n", encoding="utf-8")
+        svc = Service(eng, tok, ChatTemplate(tp))
+        svc.prompts = ST.PromptEncoder(tok, keep=16)
+        return svc, tok, seen_prompts, array
+
+    def test_think_eos_ban_continuation_preserves_array_ids(self):
+        """Exercises server.py lines 8627 (think_eos_ban) and 8610 (was_banned_step) with array('i')."""
+        svc, tok, seen, array = self._make_service([
+            ("hmm <|im_end|>", True, "stop"),
+            ("x", False, "length"),
+            ("ok</think>final answer<|im_end|>", True, "stop"),
+        ])
+        svc._think_ban_ids = lambda: [257]
+        ids = svc.prompts.encode_array("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        self.assertIsInstance(ids, array.array)
+        cancel = threading.Event()
+        events = [ev for kind, ev in svc.run(ids, True, None, 128, {}, cancel) if kind == "event"]
+        self.assertEqual(len(seen), 3)
+        self.assertTrue(all(isinstance(p, array.array) and p.typecode == "i" for p in seen))
+        content = "".join(getattr(ev, "text", "") for ev in events if getattr(ev, "kind", None) == "content")
+        self.assertEqual(content, "final answer")
+
+    def test_reasoning_budget_wrap_continuation_preserves_array_ids(self):
+        """Exercises server.py line 8817 (thinking budget wrap-up prompt + seg + extra) with array('i')."""
+        svc, tok, seen, array = self._make_service([
+            ("long reasoning tokens here", False, "length"),
+            ("wrapped answer<|im_end|>", True, "stop"),
+        ])
+        ids = svc.prompts.encode_array("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        self.assertIsInstance(ids, array.array)
+        cancel = threading.Event()
+        events = [ev for kind, ev in svc.run(ids, True, None, 128, {"reasoning_budget_tokens": 4}, cancel) if kind == "event"]
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(isinstance(p, array.array) and p.typecode == "i" for p in seen))
+        content = "".join(getattr(ev, "text", "") for ev in events if getattr(ev, "kind", None) == "content")
+        self.assertEqual(content, "wrapped answer")
+
+    def test_reasoning_close_retry_continuation_preserves_array_ids(self):
+        """Exercises server.py line 8657 (reasoning_close_retry prompt + seg + extra) with array('i')."""
+        svc, tok, seen, array = self._make_service([
+            ("stopped early<|im_end|>", True, "stop"),
+            ("retried answer<|im_end|>", True, "stop"),
+        ])
+        svc._think_ban_ids = lambda: []  # bypass think_eos_ban so reasoning_close_retry fires
+        svc.reasoning_close_retry = True
+        ids = svc.prompts.encode_array("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n")
+        self.assertIsInstance(ids, array.array)
+        cancel = threading.Event()
+        events = [ev for kind, ev in svc.run(ids, True, None, 128, {}, cancel) if kind == "event"]
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(isinstance(p, array.array) and p.typecode == "i" for p in seen))
+        content = "".join(getattr(ev, "text", "") for ev in events if getattr(ev, "kind", None) == "content")
+        self.assertEqual(content, "retried answer")
+
+    def test_focused_recovery_prompt_supports_array_ids(self):
+        """Exercises server_parts.base.focused_recovery_prompt with array('i') prompt IDs."""
+        import array
+        import strata_tokenizer as ST
+        from serve.server_parts.base import HIGH_EFFORT, LOW_EFFORT, focused_recovery_prompt
+
+        tokens = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+        types = [1] * 256 + [3, 3, 4, 4]
+        tok = ST.Tokenizer(tokens, [], types)
+        text = f"<|im_start|>system\n{HIGH_EFFORT}<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+        ids_list = tok.encode(text, parse_special=True)
+        ids_arr = array.array("i", ids_list)
+        gen = tok.encode("partial", parse_special=False)
+        want = focused_recovery_prompt(tok, ids_list, gen)
+        got = focused_recovery_prompt(tok, ids_arr, gen)
+        self.assertIsNotNone(want)
+        self.assertIsInstance(got, array.array)
+        self.assertEqual(got.tolist(), want)
+        self.assertIn(LOW_EFFORT, tok.decode(got))
+
 if __name__ == "__main__":
     unittest.main()

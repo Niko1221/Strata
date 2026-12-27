@@ -127,3 +127,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# Compiled optional C++20 BPE accelerator (built via terminal/tools/bpe_cpp/build.sh)
+terminal/tools/libstrata_bpe.so

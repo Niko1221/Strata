@@ -323,25 +323,66 @@ def toy() -> ST.Tokenizer:
 
 class PieceCache(unittest.TestCase):
     def test_same_ids_cold_warm_and_off(self):
+        from unittest import mock
+        import os
         rng = random.Random(7)
         words = ["the", "and", "in", "on", "there", "other", "x" * 70, "你好", "def", "return", "\n\n", "  "]
         text = "".join(rng.choice(words) + rng.choice([" ", "", "\n", "\t"]) for _ in range(3000))
-        a = toy()
-        a.PIECE_CACHE_MAX = 0
-        want = a.encode(text)
-        b = toy()
-        cold = b.encode(text)
-        warm = b.encode(text)
+        with mock.patch.dict(os.environ, {"STRATA_BPE_CPP": "0"}):
+            a = toy()
+            a.PIECE_CACHE_MAX = 0
+            want = a.encode(text)
+            b = toy()
+            cold = b.encode(text)
+            warm = b.encode(text)
         self.assertEqual(cold, want)
         self.assertEqual(warm, want)
         self.assertGreater(len(b._piece_ids), 0)
         self.assertEqual(b.decode(warm), text)
 
     def test_the_cache_is_bounded(self):
-        t = toy()
-        t.PIECE_CACHE_MAX = 5
-        t.encode(" ".join("w%d" % i for i in range(100)))
+        from unittest import mock
+        import os
+        with mock.patch.dict(os.environ, {"STRATA_BPE_CPP": "0"}):
+            t = toy()
+            t.PIECE_CACHE_MAX = 5
+            t.encode(" ".join("w%d" % i for i in range(100)))
         self.assertLessEqual(len(t._piece_ids), 5)
+
+
+class NativeCppBPE(unittest.TestCase):
+    def test_format_ids_csv_parity(self):
+        import array
+        self.assertEqual(ST.format_ids_csv([]), "")
+        self.assertEqual(ST.format_ids_csv(array.array("i")), "")
+        cases = [
+            [0],
+            [42],
+            [-1, 0, 1, 2147483647, -2147483648],
+            list(range(0, 200_000, 3)),
+        ]
+        for seq in cases:
+            want = ",".join(map(str, seq))
+            self.assertEqual(ST.format_ids_csv(seq), want)
+            self.assertEqual(ST.format_ids_csv(array.array("i", seq)), want)
+        with self.assertRaises(ValueError):
+            ST.format_ids_csv(["bad"])
+
+    def test_encode_array_and_clear_caches_parity(self):
+        from unittest import mock
+        import os
+        text = "the and in on there other café 日本語 🙂\n\t  " * 40
+        with mock.patch.dict(os.environ, {"STRATA_BPE_CPP": "0"}):
+            py_tok = toy()
+            want_ids, want_marks = py_tok.encode_marked(text, parse_special=True)
+        tok = toy()
+        arr_ids = tok.encode_array(text, parse_special=True)
+        self.assertEqual(arr_ids.tolist(), want_ids)
+        m_ids, m_marks = tok.encode_marked_array(text, parse_special=True)
+        self.assertEqual(m_ids.tolist(), want_ids)
+        self.assertEqual(m_marks, want_marks)
+        tok.clear_caches()
+        self.assertEqual(tok.encode(text, parse_special=True), want_ids)
 
 
 class ByteCache(unittest.TestCase):

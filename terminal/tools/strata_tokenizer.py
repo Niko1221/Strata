@@ -20,8 +20,12 @@ if sys.platform == "win32":
     # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
     sys.modules["_wmi"] = None
 
+import array
 import bisect
+import codecs
+import ctypes
 import json
+import os
 import pathlib
 import sys
 import threading
@@ -192,6 +196,151 @@ def pre_tokenizer_kind(pre) -> str | None:
     return None
 
 
+# ------------------------------------------------------------------ optional GIL-free C++20 BPE engine
+_PRE_KIND_MAP = {
+    "qwen35":    0,
+    "deepseek3": 1,
+    "qwen2":     2,
+    "ling32":    3,
+    "o200k":     4,
+    "inkling2":  4,
+    "nemochonk": 5,
+}
+
+
+class _StrataEncodeResult(ctypes.Structure):
+    _fields_ = [
+        ("ids",     ctypes.c_void_p),
+        ("n_ids",   ctypes.c_size_t),
+        ("marks",   ctypes.c_void_p),
+        ("n_marks", ctypes.c_size_t),
+        ("status",  ctypes.c_int32),
+    ]
+
+
+_BPE_LIB_LOCK = threading.Lock()
+_BPE_LIB_CACHE: dict[str, ctypes.CDLL | None] = {}
+_INT32_ARRAY_OK = array.array("i").itemsize == 4
+
+
+def _cpp_enabled() -> bool:
+    v = os.environ.get("STRATA_BPE_CPP", "1").strip().lower()
+    return v not in ("0", "false", "off", "no")
+
+
+def _default_bpe_lib_path() -> pathlib.Path:
+    env_path = os.environ.get("STRATA_BPE_LIB", "").strip()
+    if env_path:
+        return pathlib.Path(env_path)
+    return pathlib.Path(__file__).resolve().parent / "libstrata_bpe.so"
+
+
+def _load_bpe_lib(so_path: str | pathlib.Path | None = None) -> ctypes.CDLL | None:
+    if not _INT32_ARRAY_OK or not _cpp_enabled():
+        return None
+    p = pathlib.Path(so_path) if so_path is not None else _default_bpe_lib_path()
+    key = str(p)
+    lib = _BPE_LIB_CACHE.get(key, False)
+    if lib is not False:
+        return lib
+    with _BPE_LIB_LOCK:
+        lib = _BPE_LIB_CACHE.get(key, False)
+        if lib is not False:
+            return lib
+        if not p.is_file():
+            _BPE_LIB_CACHE[key] = None
+            return None
+        try:
+            loaded = ctypes.CDLL(key)  # CDLL releases Python GIL across every C call
+            loaded.strata_bpe_create.argtypes = [
+                ctypes.c_int32,    # pre_kind
+                ctypes.c_int32,    # vocab_size
+                ctypes.c_int32,    # ignore_merges
+                ctypes.c_void_p,   # byte_to_id_256
+                ctypes.c_void_p,   # merge_lefts
+                ctypes.c_void_p,   # merge_rights
+                ctypes.c_void_p,   # merge_mergeds
+                ctypes.c_size_t,   # n_merges
+                ctypes.c_void_p,   # exact_blob
+                ctypes.c_void_p,   # exact_offsets
+                ctypes.c_void_p,   # exact_lens
+                ctypes.c_void_p,   # exact_ids
+                ctypes.c_size_t,   # n_exact
+                ctypes.c_void_p,   # sp_blob
+                ctypes.c_void_p,   # sp_offsets
+                ctypes.c_void_p,   # sp_lens
+                ctypes.c_void_p,   # sp_ids
+                ctypes.c_void_p,   # sp_types
+                ctypes.c_size_t,   # n_specials
+            ]
+            loaded.strata_bpe_create.restype = ctypes.c_void_p
+
+            loaded.strata_bpe_destroy.argtypes = [ctypes.c_void_p]
+            loaded.strata_bpe_destroy.restype = None
+
+            loaded.strata_bpe_set_tls_cache.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+            loaded.strata_bpe_set_tls_cache.restype = None
+
+            if hasattr(loaded, "strata_bpe_clear_caches"):
+                loaded.strata_bpe_clear_caches.argtypes = [ctypes.c_void_p]
+                loaded.strata_bpe_clear_caches.restype = None
+
+            loaded.strata_bpe_encode.argtypes = [
+                ctypes.c_void_p,                   # handle
+                ctypes.c_char_p,                   # utf8_data
+                ctypes.c_size_t,                   # utf8_len
+                ctypes.c_int32,                    # parse_special
+                ctypes.c_void_p,                   # plain_spans
+                ctypes.c_size_t,                   # n_plain_spans
+                ctypes.c_int32,                    # want_marks
+                ctypes.POINTER(_StrataEncodeResult),
+            ]
+            loaded.strata_bpe_encode.restype = None
+
+            if hasattr(loaded, "strata_ids_to_csv"):
+                loaded.strata_ids_to_csv.argtypes = [
+                    ctypes.c_void_p,  # ids (const int32_t*)
+                    ctypes.c_size_t,  # n
+                    ctypes.c_void_p,  # out (char*)
+                    ctypes.c_size_t,  # out_cap
+                ]
+                loaded.strata_ids_to_csv.restype = ctypes.c_size_t
+        except OSError:
+            _BPE_LIB_CACHE[key] = None
+            return None
+        _BPE_LIB_CACHE[key] = loaded
+        return loaded
+
+
+def format_ids_csv(ids) -> str:
+    """Format a sequence of token IDs as comma-separated ASCII decimals.
+
+    Uses GIL-free C++20 `std::to_chars` via `libstrata_bpe.so` when available
+    (<2 ms for 524K array('i') IDs instead of ~555 ms under the Python GIL),
+    falling back transparently to pure Python otherwise.
+    """
+    n = len(ids)
+    if n == 0:
+        return ""
+    lib = _load_bpe_lib()
+    if lib is not None and hasattr(lib, "strata_ids_to_csv"):
+        if isinstance(ids, array.array) and ids.typecode == "i":
+            arr = ids
+        else:
+            try:
+                arr = array.array("i", ids)
+            except (TypeError, OverflowError):
+                return ",".join(str(int(t)) for t in ids)
+        out_cap = 12 * n
+        out_buf = bytearray(out_cap)
+        out_view = (ctypes.c_char * out_cap).from_buffer(out_buf)
+        written = lib.strata_ids_to_csv(arr.buffer_info()[0], n, ctypes.addressof(out_view), out_cap)
+        del out_view
+        if written > 0:
+            return codecs.ascii_decode(memoryview(out_buf)[:written])[0]
+    return ",".join(str(int(t)) for t in ids)
+
+
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
                  pre: str = "qwen35", special_ids: dict[str, int] | None = None, normalizer: str | None = None,
@@ -293,6 +442,124 @@ class Tokenizer:
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
         self._has_nl_special = any("\n" in t for t in self.special_tokens)
+        self._native_lib = None
+        self._native_handle = None
+        self._init_native()
+
+    def _init_native(self) -> None:
+        kind_str = pre_tokenizer_kind(self.pre)
+        pre_kind = _PRE_KIND_MAP.get(kind_str)
+        if pre_kind is None:
+            return
+        lib = _load_bpe_lib()
+        if lib is None:
+            return
+        vocab_size = len(self.tokens)
+        ids = self.ids
+        b2id = array.array("i", (ids.get(BYTE_TO_UNICODE[b], -1) for b in range(256)))
+
+        ordered = sorted(self.ranks.items(), key=lambda kv: kv[1])
+        n_merges = len(ordered)
+        m_lefts = array.array("i")
+        m_rights = array.array("i")
+        m_mergeds = array.array("i")
+        synth_ids: dict[str, int] = {}
+        next_synth = vocab_size
+        for (p0, p1), _r in ordered:
+            i0 = ids.get(p0)
+            if i0 is None:
+                i0 = synth_ids.setdefault(p0, next_synth)
+                if i0 == next_synth:
+                    next_synth += 1
+            i1 = ids.get(p1)
+            if i1 is None:
+                i1 = synth_ids.setdefault(p1, next_synth)
+                if i1 == next_synth:
+                    next_synth += 1
+            cat = p0 + p1
+            im = ids.get(cat)
+            if im is None:
+                im = synth_ids.setdefault(cat, next_synth)
+                if im == next_synth:
+                    next_synth += 1
+            m_lefts.append(i0)
+            m_rights.append(i1)
+            m_mergeds.append(im)
+
+        ex_blob = array.array("B")
+        ex_offs = array.array("I")
+        ex_lens = array.array("I")
+        ex_ids = array.array("i")
+        if self.ignore_merges:
+            u2b = UNICODE_TO_BYTE
+            for tid, tok_str in enumerate(self.tokens):
+                if self.token_types and tid < len(self.token_types) and self.token_types[tid] in (3, 4):
+                    continue
+                raw = bytearray()
+                ok = True
+                for ch in tok_str:
+                    v = u2b.get(ch)
+                    if v is None:
+                        ok = False
+                        break
+                    raw.append(v)
+                if ok:
+                    ex_offs.append(len(ex_blob))
+                    ex_lens.append(len(raw))
+                    ex_ids.append(tid)
+                    ex_blob.frombytes(raw)
+        n_exact = len(ex_ids)
+
+        sp_blob = array.array("B")
+        sp_offs = array.array("I")
+        sp_lens = array.array("I")
+        sp_ids = array.array("i")
+        sp_types = array.array("B")
+        for lit, tid in self.special_tokens.items():
+            b = lit.encode("utf-8")
+            sp_offs.append(len(sp_blob))
+            sp_lens.append(len(b))
+            sp_ids.append(tid)
+            ty = self.token_types[tid] if (self.token_types and tid < len(self.token_types)) else 3
+            sp_types.append(ty)
+            sp_blob.frombytes(b)
+        n_sp = len(sp_ids)
+
+        handle = lib.strata_bpe_create(
+            pre_kind,
+            vocab_size,
+            1 if self.ignore_merges else 0,
+            b2id.buffer_info()[0],
+            m_lefts.buffer_info()[0] if n_merges else 0,
+            m_rights.buffer_info()[0] if n_merges else 0,
+            m_mergeds.buffer_info()[0] if n_merges else 0,
+            n_merges,
+            ex_blob.buffer_info()[0] if n_exact else 0,
+            ex_offs.buffer_info()[0] if n_exact else 0,
+            ex_lens.buffer_info()[0] if n_exact else 0,
+            ex_ids.buffer_info()[0] if n_exact else 0,
+            n_exact,
+            sp_blob.buffer_info()[0] if n_sp else 0,
+            sp_offs.buffer_info()[0] if n_sp else 0,
+            sp_lens.buffer_info()[0] if n_sp else 0,
+            sp_ids.buffer_info()[0] if n_sp else 0,
+            sp_types.buffer_info()[0] if n_sp else 0,
+            n_sp,
+        )
+        if handle:
+            lib.strata_bpe_set_tls_cache(handle, 1)
+            self._native_lib = lib
+            self._native_handle = handle
+
+    def __del__(self):
+        h = getattr(self, "_native_handle", None)
+        lib = getattr(self, "_native_lib", None)
+        if h and lib is not None:
+            try:
+                lib.strata_bpe_destroy(h)
+            except Exception:
+                pass
+            self._native_handle = None
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -436,6 +703,10 @@ class Tokenizer:
     def clear_caches(self) -> None:
         """Drop cached piece encodings when a model unloads."""
         self._piece_ids.clear()
+        h = getattr(self, "_native_handle", None)
+        lib = getattr(self, "_native_lib", None)
+        if h and lib is not None and hasattr(lib, "strata_bpe_clear_caches"):
+            lib.strata_bpe_clear_caches(h)
 
     def _encode_plain(self, text: str, marks: list | None = None, base_off: int = 0, base_toks: int = 0) -> list[int]:
         out: list[int] = []
@@ -521,6 +792,77 @@ class Tokenizer:
             out.extend(self._encode_plain(text[pos:], marks, pos, len(out)))
         return out
 
+    def _can_use_native(self, text: str, plain) -> bool:
+        if self._native_handle is None:
+            return False
+        if type(self)._encode_matching is not Tokenizer._encode_matching or type(self)._encode_plain is not Tokenizer._encode_plain:
+            return False
+        if self.nfc and not text.isascii():
+            return False
+        if plain and not isinstance(plain, (list, tuple)):
+            return False
+        return True
+
+    def _encode_native(self, text: str, parse_special: bool, plain=(), want_marks: bool = False,
+                       as_array: bool = False):
+        if not text:
+            empty = array.array("i") if as_array else []
+            return (empty, []) if want_marks else empty
+
+        raw = text.encode("utf-8")
+        plain_ptr = 0
+        n_plain = 0
+        plain_arr = None
+        if plain:
+            spans = sorted(plain)
+            n_plain = len(spans)
+            plain_arr = array.array("q")
+            for a, b in spans:
+                plain_arr.append(a)
+                plain_arr.append(b)
+            plain_ptr = plain_arr.buffer_info()[0]
+
+        res = _StrataEncodeResult()
+        self._native_lib.strata_bpe_encode(
+            self._native_handle,
+            raw,
+            len(raw),
+            1 if parse_special else 0,
+            plain_ptr,
+            n_plain,
+            1 if want_marks else 0,
+            ctypes.byref(res),
+        )
+        if res.status != 0:
+            pat = self._special_re if parse_special else self._always_re
+            marks_fb: list[tuple[int, int]] | None = [] if want_marks else None
+            out_fb = self._encode_matching(text, pat, plain, marks_fb)
+            if as_array:
+                out_fb = array.array("i", out_fb)
+            return (out_fb, marks_fb) if want_marks else out_fb
+
+        n_ids = res.n_ids
+        if as_array:
+            ids = array.array("i")
+            if n_ids:
+                ids.frombytes(memoryview((ctypes.c_ubyte * (n_ids * 4)).from_address(res.ids)))
+        else:
+            if n_ids:
+                ids = memoryview((ctypes.c_ubyte * (n_ids * 4)).from_address(res.ids)).cast("B").cast("i").tolist()
+            else:
+                ids = []
+
+        if not want_marks:
+            return ids
+
+        n_marks = res.n_marks
+        if n_marks:
+            m_raw = memoryview((ctypes.c_ubyte * (n_marks * 16)).from_address(res.marks)).cast("B").cast("q").tolist()
+            marks = [(m_raw[i], m_raw[i + 1]) for i in range(0, 2 * n_marks, 2)]
+        else:
+            marks = []
+        return ids, marks
+
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
         """Tokenize `text`.
 
@@ -529,12 +871,31 @@ class Tokenizer:
         `plain`: (start, end) spans of `text` that are ordinary text even where they spell a literal - a
         `</think>` quoted in a message (#537) - and are tokenized with the text around them.
         """
+        if self._can_use_native(text, plain):
+            return self._encode_native(text, parse_special=parse_special, plain=plain, want_marks=False, as_array=False)
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
 
     def encode_marked(self, text: str, parse_special: bool = False, plain=()) -> tuple[list[int], list[tuple[int, int]]]:
-        """encode() and its resume points: (end offset in `text`, ids so far) after every special-token match."""
+        """encode() and its resume points: (end offset in `text`, ids so far) after special-token matches and
+        (for long plain stretches) at pre-tokenizer boundaries that cannot merge across them."""
+        # With NFC normalization, the Python path suppresses the plain-stretch resume points; keep it for marks.
+        if not self.nfc and self._can_use_native(text, plain):
+            return self._encode_native(text, parse_special=parse_special, plain=plain, want_marks=True, as_array=False)
         marks: list[tuple[int, int]] = []
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain, marks), marks
+
+    def encode_array(self, text: str, parse_special: bool = False, plain=()) -> array.array:
+        """encode() returning compact int32 array('i') without boxing PyLong lists under the GIL."""
+        if self._can_use_native(text, plain):
+            return self._encode_native(text, parse_special=parse_special, plain=plain, want_marks=False, as_array=True)
+        return array.array("i", self.encode(text, parse_special=parse_special, plain=plain))
+
+    def encode_marked_array(self, text: str, parse_special: bool = False, plain=()) -> tuple[array.array, list[tuple[int, int]]]:
+        """encode_marked() returning compact int32 array('i') without boxing PyLong lists under the GIL."""
+        if not self.nfc and self._can_use_native(text, plain):
+            return self._encode_native(text, parse_special=parse_special, plain=plain, want_marks=True, as_array=True)
+        ids, marks = self.encode_marked(text, parse_special=parse_special, plain=plain)
+        return array.array("i", ids), marks
 
     def token_bytes(self, i: int) -> bytes:
         """The raw bytes of one token (a multi-byte character can be split across tokens)."""
@@ -622,31 +983,49 @@ class PromptEncoder:
     """
 
     def __init__(self, tok, keep: int = 4):
-        self.tok, self.keep = tok, keep
-        # (text, plain spans, ids, mark ends, mark counts)
-        self.entries: list[tuple[str, tuple, list[int], list[int], list[int]]] = []
-        self.lock = threading.Lock()
+        self.tok = tok
+        self.keep = max(int(keep), 1)
+        # Copy-on-write list (never mutated in place; replaced atomically on write for lock-free reads)
+        self.entries: list[tuple[str, tuple, array.array, list[int], list[int]]] = []
+        self.lock = threading.Lock()                    # serializes writers only; read path is lock-free
         self._cold_lock = threading.Lock()
         self.last_reused = 0                            # characters taken from an earlier prompt (for tests)
 
     def _find_best(self, entries, text: str, plain: tuple, margin: int):
-        src, cut_k = None, -1
+        src, cut_k, best_c = None, -1, -1
         n_text = len(text)
         # Early-exit on large prompts once a kept entry leaves <= 2048 chars to encode.
         good_enough = n_text - 2048 if n_text > 8192 else n_text
         for e in entries:
-            same = plain_agree_until(e[1], plain, common_prefix_len(e[0], text))
-            k = bisect.bisect_right(e[3], same - margin) - 1   # the last boundary c with c <= same - margin
-            if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
-                src, cut_k = e, k
-                if e[3][k] >= good_enough:
+            e_ends = e[3]
+            if not e_ends or e_ends[-1] <= best_c:
+                continue
+            e_text = e[0]
+            if text.startswith(e_text):
+                same = len(e_text)
+            elif text[:64] != e_text[:64]:
+                same = common_prefix_len(e_text[:64], text[:64])
+            else:
+                same = common_prefix_len(e_text, text)
+            if same - margin <= best_c or same - margin < e_ends[0]:
+                continue
+            same = plain_agree_until(e[1], plain, same)
+            k = bisect.bisect_right(e_ends, same - margin) - 1   # the last boundary c with c <= same - margin
+            if k >= 0 and e_ends[k] > best_c:
+                src, cut_k, best_c = e, k, e_ends[k]
+                if e_ends[k] >= good_enough:
                     break
         return src, cut_k
 
     def encode(self, text: str, plain=(), store: bool = True) -> list[int]:
+        return self._encode_core(text, plain=plain, store=store, as_array=False)
+
+    def encode_array(self, text: str, plain=(), store: bool = True) -> array.array:
+        return self._encode_core(text, plain=plain, store=store, as_array=True)
+
+    def _encode_core(self, text: str, plain=(), store: bool = True, as_array: bool = False):
         plain = tuple(sorted(plain))
-        with self.lock:
-            entries = self.entries                      # replaced, never changed in place
+        entries = self.entries                          # lock-free atomic snapshot read of immutable tuple
         margin = max(1, self.tok.max_special_len - 1)
         src, cut_k = self._find_best(entries, text, plain, margin)
         # If a large prompt misses (or leaves a large uncached suffix), serialize the cold prefix encode so
@@ -654,39 +1033,62 @@ class PromptEncoder:
         need_cold = len(text) > 8192 and (src is None or (len(text) - src[3][cut_k]) > 8192)
         if need_cold and store:
             with self._cold_lock:
-                with self.lock:
-                    entries = self.entries
+                entries = self.entries
                 src, cut_k = self._find_best(entries, text, plain, margin)
                 if src is None or (len(text) - src[3][cut_k]) > 8192:
-                    return self._encode_with(text, plain, store, src, cut_k)
-        return self._encode_with(text, plain, store, src, cut_k)
+                    return self._encode_with(text, plain, store, src, cut_k, as_array)
+        return self._encode_with(text, plain, store, src, cut_k, as_array)
 
-    def _encode_with(self, text: str, plain: tuple, store: bool, src, cut_k: int) -> list[int]:
+    def _encode_with(self, text: str, plain: tuple, store: bool, src, cut_k: int,
+                     as_array: bool = False):
+        use_arr = hasattr(self.tok, "encode_marked_array")
         if src is None:
-            ids, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
+            if use_arr:
+                ids_arr, marks = self.tok.encode_marked_array(text, parse_special=True, plain=plain)
+            else:
+                ids_list, marks = self.tok.encode_marked(text, parse_special=True, plain=plain)
+                ids_arr = array.array("i", ids_list)
             ends, counts = [m[0] for m in marks], [m[1] for m in marks]
             self.last_reused = 0
         else:
             c, n = src[3][cut_k], src[4][cut_k]
             rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
-            tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
-            ids = src[2][:n] + tail
+            if use_arr:
+                tail_arr, marks = self.tok.encode_marked_array(text[c:], parse_special=True, plain=rest)
+            else:
+                tail_list, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+                tail_arr = array.array("i", tail_list)
+            ids_arr = src[2][:n]
+            ids_arr.extend(tail_arr)
             ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
             counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
             self.last_reused = c
-        if not store:
-            return ids
-        # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
-        # prompts one conversation: only the entry whose text is mostly reused is replaced
-        old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
-        with self.lock:
-            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
-        return list(ids)
+        if store:
+            # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
+            # prompts one conversation: only the entry whose text is mostly reused is replaced
+            old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+            text_len = len(text)
+            new_entry = (text, plain, ids_arr, ends, counts)
+            with self.lock:
+                self.entries = [new_entry] + [
+                    e for e in self.entries
+                    if e is not old and not (len(e[0]) == text_len and e[1] == plain and e[0] == text)
+                ][:self.keep - 1]
+        if as_array:
+            return array.array("i", ids_arr) if store else ids_arr
+        return ids_arr.tolist()
 
-    def forget(self, ids: list[int]) -> None:
+    def forget(self, ids) -> None:
         """The prompt with these ids was refused: it is not kept."""
+        if isinstance(ids, array.array) and ids.typecode == "i":
+            arr = ids
+        else:
+            try:
+                arr = array.array("i", ids)
+            except (TypeError, OverflowError):
+                return
         with self.lock:
-            self.entries = [e for e in self.entries if e[2] != ids]
+            self.entries = [e for e in self.entries if e[2] != arr]
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
