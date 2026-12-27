@@ -4062,12 +4062,10 @@ html[data-streaming='true'] .main__head {
   }
 }
 
-/* Long transcripts: skip laying out turns that are far off screen. The
-   intrinsic size is a guess that keeps the scrollbar from jumping; it is
-   replaced by the real height as soon as a turn is near the viewport. */
+/* Keep every turn at its real height while the transcript scrolls. Off-screen
+   size estimates change scrollHeight as turns become visible, which makes the
+   scrollbar sticky; layout containment alone does not change that geometry. */
 .st-msg {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
   contain: layout style;
 }
 

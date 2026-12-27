@@ -434,15 +434,8 @@ export function ChatScreen() {
     /** When the reader last used the wheel, a finger, a key or the scrollbar on the transcript. */
     const readerInput = useRef(0);
     const seenMessages = useRef(0);
-    /**
-     * Scrolls to the newest message and stays there.
-     *
-     * `content-visibility: auto` means the transcript's height is an estimate
-     * until each turn renders, so a single `scrollTo(scrollHeight)` lands short
-     * and the reader ends up above the reply they asked to see. Re-aiming until
-     * the height stops growing settles it; the loop is bounded because a
-     * transcript that never settles must not spin.
-     */
+    /** Scroll to the newest message. Message heights are real, so this does not
+        need to compensate for off-screen size estimates. */
     const streamingRef = useRef(streaming);
     streamingRef.current = streaming;
     const scrollToLatest = useCallback((smooth = true) => {
@@ -467,15 +460,7 @@ export function ChatScreen() {
         const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
         el.scrollTo({ top: Math.max(0, el.scrollTop + (mr.top - vr.top) - topPad - 16), behavior: scrollBehavior() });
     }, []);
-    /**
-     * Keeps a pinned transcript pinned.
-     *
-     * With `content-visibility: auto`, an off-screen turn has an *estimated*
-     * height until it renders, so the scroll height grows as you approach the
-     * bottom and any single scroll lands short. Watching the content box and
-     * re-aiming while the reader is pinned is what makes the two compatible —
-     * and it fixes the same drift while a long reply streams in.
-     */
+    /** Keep a pinned transcript at the newest message as the reply grows. */
     useEffect(() => {
         const el = scroller.current;
         // The content, not the scroller's first child — which is the reading
