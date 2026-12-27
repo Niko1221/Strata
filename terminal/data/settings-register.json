@@ -6643,6 +6643,12 @@
      "line": 3117,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4356,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -7985,6 +7991,12 @@
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
      "line": 2780,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4357,
+     "backend": "sycl",
      "fn": "getenv"
     },
     {
@@ -15752,6 +15764,12 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4357,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/verify_kernels.dp.cpp",
      "line": 2193,
      "backend": "sycl",
@@ -16589,6 +16607,12 @@
      "line": 6082,
      "backend": "cuda-hip",
      "fn": "value"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4357,
+     "backend": "sycl",
+     "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/verify_kernels.dp.cpp",
@@ -66105,6 +66129,12 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4358,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
      "line": 5934,
      "backend": "sycl",
      "fn": "getenv"
@@ -94960,6 +94990,12 @@
      "line": 3385,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4359,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -95033,6 +95069,12 @@
     {
      "file": "engine/sycl/src/core/verify.cpp",
      "line": 245,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4358,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -96138,6 +96180,12 @@
     {
      "file": "engine/sycl/src/core/verify.cpp",
      "line": 3184,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4356,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -100950,6 +100998,12 @@
     {
      "file": "engine/sycl/src/core/verify.cpp",
      "line": 3828,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 4358,
      "backend": "sycl",
      "fn": "getenv"
     }

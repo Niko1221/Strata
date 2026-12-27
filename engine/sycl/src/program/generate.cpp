@@ -10582,6 +10582,11 @@ int main(int argc, char **argv) try {
             planar = kqp_b70_slots && strata::qwen4_bmg::dense_gdn();
 #endif
             strata::kernels::b60_build_dense_q8_caches(planar);
+            // Resident serving already excludes batch scheduling. With no
+            // draft or suffix proposals, each decode step commits one row.
+            const bool single = !use_df2 && !use_mtp && !o.suffix_draft;
+            if (use_df2 || single)
+                ver.prepare_qwen4_gdn(size_t(std::max(0, o.vram_reserve_mib)) << 20, single);
         }
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -

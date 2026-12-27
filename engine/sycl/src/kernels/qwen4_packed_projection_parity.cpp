@@ -10,6 +10,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -47,6 +48,187 @@ static bool check_gated_q8(sycl::queue& q, int heads, int dim, int tokens) {
     sycl::free(temp, q);
     sycl::free(gate, q);
     sycl::free(input, q);
+    return same;
+}
+
+// Compare the complete FP32 output and Q8_1 blocks with the independent
+// two-launch path. Include zero blocks and guards after the active rows.
+static bool check_gdn_wave2(sycl::queue& q) {
+    if (!strata::kqp_b70::enabled(q.get_device()) || !k::b70_wave2_enabled()) return true;
+    constexpr int size = 128, heads = 32, columns = size * heads, rows = 8;
+    constexpr int fields = 2 * columns, values = rows * columns + 32, bytes = values / 32 * 36;
+    std::mt19937 rng(537);
+    std::vector<void*> memory;
+    auto input = [&](int n, float scale) {
+        std::vector<float> host(n);
+        for (auto& x : host) x = (int(rng() % 8192) - 4096) * scale;
+        auto* p = sycl::malloc_device<float>(n, q);
+        memory.push_back(p);
+        q.memcpy(p, host.data(), host.size() * sizeof(float)).wait_and_throw();
+        return p;
+    };
+    auto* state = input(columns * size, 0.00004f);
+    auto* h = input(rows * fields, 0.00002f);
+    auto* z = input(rows * columns, 0.00025f);
+    auto* gate = input(rows * heads, 0.00010f);
+    auto* beta = input(rows * heads, 0.00005f);
+    auto* gamma = input(size, 0.00020f);
+    auto* output = sycl::malloc_device<float>(values, q);
+    auto* image = sycl::malloc_device<uint8_t>(bytes, q);
+    auto* panel = sycl::malloc_device<uint8_t>(4096 * 2048, q);
+    q.memset(panel, 0, 4096 * 2048);
+    q.memset(gamma, 0, 32 * sizeof(float));
+    std::vector<uint8_t> ref(bytes + values * sizeof(float)), got(ref.size());
+    constexpr int states = heads * size * size;
+    auto* temp = input(states, 0.f);
+    auto* keep = sycl::malloc_device<int>(1, q);
+    std::vector<float> before(states), after(states);
+    auto run = [&](int n, bool fused, std::vector<uint8_t>& buffer) {
+        q.memset(output, 0x97, values * sizeof(float));
+        q.memset(image, 0x13, bytes);
+        if (n == 1) q.memcpy(temp, state, states * sizeof(float));
+        if (!fused && n == 1) {
+            q.fill(keep, 1, 1);
+            k::gdn_step_norm_multi(temp, h, fields, gate, beta, z, gamma, 1.e-6f, output, 16, heads, 1, keep, &q);
+        } else if (!k::gdn_try_qwen4_norm(n == 1 ? temp : state, h, fields, gate, beta, z, gamma, 1.e-6f,
+                                          output, 16, heads, n, &q, fused ? image : nullptr, panel, fused, n == 1))
+            return false;
+        if (n == 1) q.memcpy(fused ? after.data() : before.data(), temp, states * sizeof(float));
+        if (!fused && !k::b70_esimd_quantize_q8_1(output, image, columns * n, &q)) return false;
+        q.memcpy(buffer.data(), image, bytes);
+        q.memcpy(buffer.data() + bytes, output, values * sizeof(float)).wait_and_throw();
+        return true;
+    };
+    bool same = true;
+    for (int n = 1; n <= rows; ++n) {
+        if (!run(n, false, ref) || !run(n, true, got) || ref != got ||
+            (n == 1 && std::memcmp(before.data(), after.data(), states * sizeof(float)))) {
+            std::fprintf(stderr, "GDN Wave-2 image or normalized values differ at width %d\n", n);
+            same = false;
+            break;
+        }
+    }
+    // Compare a chain of partial and full accepts, including exact fills,
+    // overflow, one-row commits and a drain before the next request.
+    auto* history = sycl::malloc_device<k::GdnDeferredHead>(heads, q);
+    auto* previous = sycl::malloc_device<int>(1, q);
+    auto* qkv = input(rows * fields, 0.0002f);
+    auto* filters = input(fields * 4, 0.0002f);
+    auto* conv = input(fields * 3, 0.0002f);
+    for (bool fused_conv : {false, true}) {
+        q.memcpy(temp, state, states * sizeof(float));
+        int live = 0;
+        // A one-row step leaves no queued deltas but still has to restore
+        // the session layout. Drain an exact fill separately from an overflow.
+        struct Step { int n, kept; bool drain = false; };
+        for (auto [n, take, drain] : {Step{8, 2}, {6, 6}, {3, 2}, {1, 1, true}, {8, 8, true},
+                                      {7, 4}, {5, 1}, {2, 2}, {4, 3, true}}) {
+            if (!live) k::gdn_qwen4_begin(temp, states, 1, &q);
+            if (fused_conv) k::gdn_conv_l2_multi(conv, qkv, filters, h, fields, heads, 1.e-6f, n, &q, 0, false);
+            auto step = [&](float* st, k::GdnDeferredHead* records, std::vector<uint8_t>& buffer) {
+                q.memset(output, 0x97, values * sizeof(float));
+                q.memset(image, 0x13, bytes);
+                k::Qwen4GdnConv local{};
+                if (fused_conv && records && n > 1) local = {conv, qkv, filters};
+                // Only the reference can see the normalized convolution rows.
+                // Accidentally reading the old buffer must fail this comparison.
+                const auto* input_h = local.qkv ? qkv : h;
+                if (!k::gdn_try_qwen4_norm(st, input_h, fields, gate, beta, z, gamma, 1.e-6f, output, 16, heads, n,
+                                            &q, image, panel, true, n == 1, records, previous, false, local))
+                    return false;
+                q.memcpy(buffer.data(), image, bytes);
+                q.memcpy(buffer.data() + bytes, output, values * sizeof(float)).wait_and_throw();
+                return true;
+            };
+            q.fill(previous, live, 1);
+            if (!step(state, nullptr, ref) || !step(temp, history, got) || ref != got) {
+                std::fprintf(stderr, "GDN replay mismatch at width %d after %d accepted rows, fused conv %d\n", n, live, fused_conv);
+                same = false;
+                break;
+            }
+            if (n == 1) {
+                live = 0;
+            } else {
+                q.fill(keep, take, 1);
+                k::gdn_commit_state_multi(state, h, fields, gate, beta, 16, heads, n, keep, &q);
+                live = (live + n > rows ? 0 : live) + take;
+            }
+            if (drain) {
+                k::gdn_qwen4_finish(temp, states, history, 1, live, &q);
+                q.memcpy(before.data(), state, states * sizeof(float));
+                q.memcpy(after.data(), temp, states * sizeof(float)).wait_and_throw();
+                if (std::memcmp(before.data(), after.data(), states * sizeof(float))) {
+                    std::fprintf(stderr, "GDN state differs after draining %d rows\n", live);
+                    same = false;
+                    break;
+                }
+                live = 0;
+            }
+        }
+        if (!same) break;
+    }
+    // Plain decode uses the same layout but commits every row without
+    // history. Check the first step, repeated steps, and a session read.
+    q.memcpy(temp, state, states * sizeof(float));
+    k::gdn_qwen4_begin(temp, states, 1, &q);
+    for (int i = 0; i < rows && same; ++i) {
+        auto single = [&](float* st, bool tiled, std::vector<uint8_t>& buffer) {
+            if (!k::gdn_try_qwen4_norm(st, h + i * fields, fields, gate + i * heads, beta + i * heads,
+                                       z + i * columns, gamma, 1.e-6f, output, 16, heads, 1, &q, image,
+                                       panel, true, true, nullptr, nullptr, tiled)) return false;
+            q.memcpy(buffer.data(), image, columns / 32 * 36);
+            q.memcpy(buffer.data() + bytes, output, columns * sizeof(float)).wait_and_throw();
+            return true;
+        };
+        if (!single(state, false, ref) || !single(temp, true, got) ||
+            std::memcmp(ref.data(), got.data(), columns / 32 * 36) ||
+            std::memcmp(ref.data() + bytes, got.data() + bytes, columns * sizeof(float))) {
+            std::fprintf(stderr, "GDN tiled single-row output differs at step %d\n", i);
+            same = false;
+        }
+    }
+    k::gdn_qwen4_finish(temp, states, nullptr, 1, 0, &q);
+    q.memcpy(before.data(), state, states * sizeof(float));
+    q.memcpy(after.data(), temp, states * sizeof(float)).wait_and_throw();
+    if (std::memcmp(before.data(), after.data(), states * sizeof(float))) {
+        std::fprintf(stderr, "GDN tiled single-row state differs after a session read\n");
+        same = false;
+    }
+    sycl::free(previous, q);
+    sycl::free(history, q);
+
+    // Uniform Q, K and V give every lane the same normalized value. A
+    // zero gate input z halves gamma. Exercise both signs of the Q8 ties
+    // and the adjacent floats in both halves of each 32-element block.
+    q.fill(state, 0.f, states);
+    q.fill(h, 1.f, rows * fields);
+    q.fill(gate, -128.f, rows * heads);
+    q.fill(beta, 1.f, rows * heads);
+    q.fill(z, 0.f, rows * columns);
+    float ties[size]{};
+    for (int j = 0; j < size; j += 16) {
+        ties[j] = 254.f;
+        for (int i = 0; i < 5; ++i) {
+            const float v = (i % 2 ? -1.f : 1.f) * float(2 * (j / 16 * 5 + i) + 1);
+            ties[j + 3 * i + 1] = std::nextafter(v, 0.f);
+            ties[j + 3 * i + 2] = v;
+            ties[j + 3 * i + 3] = std::nextafter(v, v * 2.f);
+        }
+    }
+    q.memcpy(gamma, ties, sizeof(ties));
+    for (int n : {1, 4, 8}) {
+        if (!run(n, false, ref) || !run(n, true, got) || ref != got) {
+            std::fprintf(stderr, "GDN Wave-2 half-step mismatch at width %d\n", n);
+            same = false;
+        }
+    }
+
+    q.wait_and_throw();
+    for (auto* p : memory) sycl::free(p, q);
+    sycl::free(keep, q);
+    sycl::free(panel, q);
+    sycl::free(image, q);
+    sycl::free(output, q);
     return same;
 }
 
@@ -180,6 +362,18 @@ static bool check_q8_soa(sycl::queue& q, int inner, int rows) {
         q.fill(out, 17.f, ref.size());
         k::b60_mtp_q8_multi_soa_probe(w, aligned, out, inner, rows, n, &q);
         q.memcpy(ref.data(), out, ref.size() * sizeof(float));
+#ifdef STRATA_Q4S_BMG_AOT
+        if (inner == 4096 && rows == 2048) {
+            q.fill(out, 17.f, got.size());
+            const auto* plane = reinterpret_cast<const float*>(w);
+            k::qwen4_project_to_hc(dense, aligned, out, n, {plane, plane + 65536, plane + 73728}, &q);
+            q.memcpy(got.data(), out, got.size() * sizeof(float)).wait_and_throw();
+            if (std::memcmp(ref.data(), got.data(), got.size() * sizeof(float))) {
+                std::fprintf(stderr, "Q8 output mismatch before HC, tokens %d\n", n);
+                same = false;
+            }
+        }
+#endif
         for (const void* input : {aligned, other + 4}) {
             q.fill(out, 17.f, got.size());
             k::native_q8_0_mmvq(dense, input, out, inner, rows, n, &q);
@@ -540,7 +734,7 @@ int main() {
     q.memcpy(reordered, packed.data(), weight_bytes);
     q.memcpy(x, input.data(), input.size() * sizeof(float));
     k::native_quantize_q8_1(x, quantized, width, columns, &q);
-    bool same = check_qwen4_quant_rows(q);
+    bool same = check_qwen4_quant_rows(q) && check_gdn_wave2(q);
     if (!q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu) && k::b60_mtp_q8_cache_requested()) {
         same = check_q8_soa(q, 4096, 2048) && same;
         same = check_q8_soa(q, 2048, 8192) && same;
@@ -698,7 +892,6 @@ int main() {
         }
     }
     sycl::free(bf16_x, q);
-    sycl::free(bf16_w, q);
     // The Q5_K verifier reuses integer input sums across rows. Compare against
     // the original single-column kernel with exactly the same quantized inputs.
     constexpr int q5_rows = 8192;
@@ -762,6 +955,38 @@ int main() {
             same = false;
         }
     }
+    constexpr int heads = 32, plane = heads * columns;
+    auto* params = sycl::malloc_shared<float>(2 * heads, q);
+    auto* ref_ab = sycl::malloc_shared<float>(2 * plane, q);
+    auto* got_ab = sycl::malloc_shared<float>(2 * plane, q);
+    for (int i = 0; i < heads; ++i) {
+        params[i] = (i % 3 == 0 ? 24.f : (i - 16) * .25f);
+        params[i + heads] = -(i + 1) * .0625f;
+    }
+    k::Qwen4GdnAB ab{x, bf16_w, bf16_w + width * heads, params, params + heads, got_ab, got_ab + plane};
+    for (int n = 1; n <= columns; ++n) {
+        std::memset(ref_ab, 0xa5, 2 * plane * sizeof(float));
+        std::memset(got_ab, 0xa5, 2 * plane * sizeof(float));
+        k::gdn_ab_multi(x, ab.alpha, ab.beta, ab.dt, ab.a, ref_ab, ref_ab + plane, width, heads, n, &q);
+        if (!k::native_qwen4_prepare_gdn_q5(quantized, scratch, scratch_bytes, width, q5_rows, gate_rows, n, &q)) return 1;
+        const size_t qkv_bytes = size_t(n) * q5_rows * sizeof(float);
+        const size_t gate_bytes = size_t(n) * gate_rows * sizeof(float);
+        q.memset(q5_out, 0xff, qkv_bytes);
+        q.memset(gate_out, 0xff, gate_bytes);
+        k::native_qwen4_gdn_q5_pair(q5_weights, q5_gate_weights, scratch, q5_out, gate_out, n, &q, ab);
+        q.memcpy(actual.data(), q5_out, qkv_bytes);
+        q.memcpy(actual_gate.data(), gate_out, gate_bytes).wait_and_throw();
+        if (std::memcmp(ref_ab, got_ab, 2 * plane * sizeof(float)) ||
+            std::memcmp(expected.data(), actual.data(), qkv_bytes) ||
+            std::memcmp(expected_gate.data(), actual_gate.data(), gate_bytes)) {
+            std::fprintf(stderr, "GDN Q5_K with decay and update projections differs at %d columns\n", n);
+            same = false;
+        }
+    }
+    sycl::free(bf16_w, q);
+    sycl::free(params, q);
+    sycl::free(ref_ab, q);
+    sycl::free(got_ab, q);
     sycl::free(gate_out, q);
     sycl::free(scratch, q);
     sycl::free(q5_weights, q);
