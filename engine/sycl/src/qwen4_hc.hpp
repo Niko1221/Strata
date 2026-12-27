@@ -89,6 +89,14 @@ inline bool pack_hc_up(const uint16_t* bf16, uint8_t* packed) {
 namespace strata::kernels {
 struct FusedGrArgs;
 struct Qwen4GdnQ5Input;
+// Device planes kept live between a complete resident expert projection
+// and the next layer's pending residual write.
+struct Qwen4RoutedTerms {
+    const int* counts = nullptr;
+    const float* partials = nullptr;
+    const float* weights = nullptr;
+    const float* gates = nullptr;
+};
 // A caller can lend the verifier's existing projection scratch for this
 // read only. A fallback leaves the ordinary conversion responsible for it.
 struct HcGdnOutput {
@@ -102,5 +110,6 @@ enum class HcUpLayout { Default, Q6Rows, Q6Columns };
 bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                 unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
                                 const uint8_t* packed_down = nullptr, HcUpLayout layout = HcUpLayout::Default,
-                                bool q8_down = false, HcGdnOutput* gdn = nullptr, const uint8_t* next_weights = nullptr);
+                                bool q8_down = false, HcGdnOutput* gdn = nullptr, const uint8_t* next_weights = nullptr,
+                                const Qwen4RoutedTerms* routed = nullptr);
 } // namespace strata::kernels

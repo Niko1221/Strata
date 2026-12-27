@@ -44,6 +44,15 @@ inline bool supported(const sycl::device& device) {
                   core::kCompiledGeometry.n_expert_used != 8) return false;
     return intel_gpu_gen(device) == IntelGpuGen::Battlemage && !intel_gpu_xe3(device);
 }
+// A ranked cache has an offset table even when all experts occupy exactly
+// one stride. Check the actual offsets, including any alignment padding.
+inline bool uniform_slots(const uint64_t* offsets, int64_t count, int64_t stride) {
+    if (!offsets || count <= 0 || stride <= 0) return false;
+    for (int64_t i = 0; i < count; ++i)
+        if (offsets[i] != uint64_t(i) * uint64_t(stride)) return false;
+    return true;
+}
+
 // Only the single-device serving path sets this after checking resident slots.
 inline std::atomic<bool> resident_serving{false};
 

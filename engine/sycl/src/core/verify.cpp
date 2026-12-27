@@ -1384,7 +1384,11 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                   DPCT_CHECK_ERROR(
                       dpct::get_in_order_queue().memset(skip_, 0, 64).wait()) ==
                       0;
-        if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
+        // The regular-stride plan uses the same slot addresses without a
+        // second dependent device read for every routed expert.
+        const bool direct = all_resident_ && qwen4_bmg::moe() &&
+            qwen4_bmg::uniform_slots(hits.slot_off, hits.n_slots, hits.blob);
+        if (ok2 && !direct && hits.slot_off != nullptr && hits.n_slots > 0) {
             ok2 = DPCT_CHECK_ERROR(
                       slot_off_d_ = sycl::malloc_device<unsigned long long>(
                           (size_t)hits.n_slots, dpct::get_in_order_queue())) ==
@@ -1516,6 +1520,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
     };
     const bool merge_down_env = qwen4_shared_packed_;
     Qwen4SharedDown merged_down[2]{};
+    Qwen4RoutedTerms routed{};
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
     if (!batch_rec_) groups_[T] = G;
     const int64_t nQall = g.n_qsa_layers();
@@ -1776,7 +1781,8 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
             }
             return fused_gr_read_multi_packed(fa, n, xn_ + (size_t) tb * HC * N, cs,
                 (prof_on_ && grp == 0) ? prof_ : nullptr, (int) (l * kProfPer + (half == 0 ? 27 : 30)),
-                packed_up, packed_down, layout, qwen4_hc_down_q8_, half == 0 ? &gdn_input : nullptr, next_weights);
+                packed_up, packed_down, layout, qwen4_hc_down_q8_, half == 0 ? &gdn_input : nullptr, next_weights,
+                half == 0 && routed.partials ? &routed : nullptr);
         };
         auto output_codes = [&](const WeightRef* w, int64_t input) -> const uint8_t* {
             if (prof_on_ || batch_rec_ || tb != 0 || n != T || n < 1 || n > 8 ||
@@ -1812,6 +1818,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
                                           nt * N, N, 1, n, cs);
         }
         stamp(l, 1, grp);
+        routed = {};
         float* xm = mixed_ + tb * N;
 #if defined(STRATA_Q4S_BMG_AOT)
         auto pair_q8 = [&](const WeightRef* a, const WeightRef* b, float* ya, float* yb,
@@ -2409,23 +2416,81 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
             return {hits_.d_res + l * NE, hits_.cache_base, slot_off_d_, (long long)hits_.blob,
                     plan_ + size_t(grp) * (plan_i32_ + 16), (long long)max_t_ * K, m_plan_err_};
         };
+        bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
+        const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
+                        *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
+        if (!wgi || !wsg || !wsu || !wsd) return false;
+        if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
+            !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
+            return false;
+        NativeSharedWeights nsw;
+        nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
+        nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
+        nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
+        nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
+        // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
+        // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
+        // native_quantize_q8_1 write the same bytes)
+        const bool qdedup_on = g_qdedup(cs) ||
+                               strata::kqp_b70::subfeature(cs->get_device(), "STRATA_VERIFY_QDEDUP");
+#if defined(STRATA_HAVE_Q4S)
+        const bool is_q4s = strata::kernels::cpu::expert_layout().native &&
+                            (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
+                            strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
+        qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
+#ifdef STRATA_Q4S_BMG_AOT
+        if (is_q4s && q8_ffn && !sh_fork) qdedup = true; // shared expert only; Q4S uses the rotated FP32 rows below
+#endif
+#else
+        qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native;
+#endif
+        merged_down[grp] = {};
+        const auto& layout = strata::kernels::cpu::expert_layout();
+        const bool merge_available = merge_down_env && ar_on() && !ep_on() && G == 1 && !batch_rec_ && !remote_opt_ && !sh_fork &&
+            !b60_layout_requested() && !env_on("STRATA_SYCL_EXPERT_STAGE") && qdedup && layout.native &&
+            N == 2048 && K == 8 && g.n_ff == 512 && dec_batch && native_moe_combine_enabled() &&
+            shared_expert_native_bf16_enabled() && nsw.gate_type == 8 && nsw.up_type == 8 && nsw.down_type == 8 &&
+            [&] {
+                const auto& fmt = layout.fmt[size_t(l)];
+                return !fmt.had_gu && !fmt.had_d && qwen4_merge_down_supported(
+                    native_expert_layout(fmt.gu_type, fmt.d_type, fmt.n_embd, fmt.n_ff), cs);
+            }();
+        auto project_shared_route = [&] {
+            // For a single resident window the HC read can supply both inputs.
+            // Keep the separate dispatch for an auxiliary gate override.
+            if (route_planned && merge_available && q8_ffn && !w_sgi && !prof_on_ &&
+                layout.fmt[size_t(l)].gu_type == 23 && layout.fmt[size_t(l)].d_type == 12) {
+                const Qwen4SharedRoute route{static_cast<const uint16_t*>(w_router->data), logits_ + tb * NE,
+                                             ids_ + tb * K, w_ + tb * K};
+                qwen4_route_shared_prepare(route, resident_route_plan(), xm,
+                    nat_xq_ + size_t(tb) * (N / 32) * 36, static_cast<const uint16_t*>(wgi->data),
+                    nsw.gate_data, nsw.up_data, nsw.down_data, sh_gate_ + size_t(tb) * g.n_ff,
+                    sh_up_ + size_t(tb) * g.n_ff, nsw.q8_1, sh_g_ + tb, n, merged_down[grp], cs);
+            }
+        };
         if (route_planned && n == 1) {
-            project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
-                                  logits_ + tb * NE, N, NE, cs);
-            native_router_plan_one(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, resident_route_plan(), cs);
+            if (native_router_enabled()) project_shared_route();
+            if (!merged_down[grp].codes) {
+                project_router_logits(xm, ss.moe.x_bf16, static_cast<const uint16_t*>(w_router->data),
+                                      logits_ + tb * NE, N, NE, cs);
+                native_router_plan_one(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, resident_route_plan(), cs);
+            }
         } else if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() &&
             native_router_topk_supported((int) NE, (int) K)) {
             try {   // SYCL port: the fused multi-token router for 256 experts (top-10 / top-8) as well
-                if (w_sgi != nullptr)
-                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                             logits_ + tb * NE, NE, N, NE, n,
-                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                if (!sg_ready)
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
-                if (route_planned) {
-                    native_router_plan_many(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, resident_route_plan(), cs);
-                } else native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                project_shared_route();
+                if (!merged_down[grp].codes) {
+                    if (w_sgi != nullptr)
+                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                 logits_ + tb * NE, NE, N, NE, n,
+                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (!sg_ready)
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                              NE, n, cs);
+                    if (route_planned) {
+                        native_router_plan_many(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, resident_route_plan(), cs);
+                    } else native_router_topk(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, (int) NE, (int) K, n, cs);
+                }
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (fuse_route && dec_batch && n > 1 && NE == 256 && K == 8 && qwen4_bmg::verify(cs->get_device())) {
             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
@@ -2493,54 +2558,17 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
             if (step_hook_ && !step_hook_(l, grp)) { if (err.empty()) err = "verify: stepped serve failed"; return false; }
         }
         stamp(l, 17, grp);
-        bool qdedup = false;   // STRATA_VERIFY_QDEDUP took effect: the experts' q8_1 image of xm is already made
         {
-            const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
-                            *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
-            if (!wgi || !wsg || !wsu || !wsd) return false;
-            if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
-                !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
-                return false;
-            NativeSharedWeights nsw;
-            nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
-            nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
-            nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
-            nsw.q8_1 = sh_fork ? sh_xq_ : xq_;
-            // STRATA_VERIFY_QDEDUP=1 (not with the forked shared-expert stream, which quantizes into its own buffer): the
-            // experts' q8_1 image of xm is made first and the shared expert's gate/up read it (quantize_q8_1_rows and
-            // native_quantize_q8_1 write the same bytes)
-            const bool qdedup_on = g_qdedup(cs) ||
-                                   strata::kqp_b70::subfeature(cs->get_device(), "STRATA_VERIFY_QDEDUP");
-#if defined(STRATA_HAVE_Q4S)
-            const bool is_q4s = strata::kernels::cpu::expert_layout().native &&
-                                (size_t) l < strata::kernels::cpu::expert_layout().fmt.size() &&
-                                strata::kernels::cpu::expert_layout().fmt[(size_t) l].gu_type == strata::core::kNativeTypeQ4s;
-            qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native && !is_q4s;
-#ifdef STRATA_Q4S_BMG_AOT
-            if (is_q4s && q8_ffn && !sh_fork) qdedup = true; // shared expert only; Q4S uses the rotated FP32 rows below
-#endif
-#else
-            qdedup = qdedup_on && !sh_fork && strata::kernels::cpu::expert_layout().native;
-#endif
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
-                merged_down[grp] = {};
-                const auto& layout = strata::kernels::cpu::expert_layout();
-                if (merge_down_env && ar_on() && !ep_on() && G == 1 && !batch_rec_ && !remote_opt_ && !sh_fork && !sg_ready &&
-                    !b60_layout_requested() && !env_on("STRATA_SYCL_EXPERT_STAGE") && qdedup && layout.native &&
-                    N == 2048 && K == 8 && g.n_ff == 512 && dec_batch && native_moe_combine_enabled() &&
-                    shared_expert_native_bf16_enabled() && nsw.gate_type == 8 && nsw.up_type == 8 && nsw.down_type == 8) {
-                    const auto& f = layout.fmt[size_t(l)];
-                    if (!f.had_gu && !f.had_d && qwen4_merge_down_supported(
-                            native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff), cs)) {
-                        qwen4_shared_prepare(xm, nat_xq_ + size_t(tb) * (N / 32) * 36, static_cast<const uint16_t*>(wgi->data),
-                            nsw.gate_data, nsw.up_data, nsw.down_data, sh_gate_ + size_t(tb) * g.n_ff,
-                            sh_up_ + size_t(tb) * g.n_ff, nsw.q8_1, sh_g_ + tb, n, merged_down[grp], cs);
-                    }
+                if (!merged_down[grp].codes && !sg_ready && merge_available) {
+                    qwen4_shared_prepare(xm, nat_xq_ + size_t(tb) * (N / 32) * 36, static_cast<const uint16_t*>(wgi->data),
+                        nsw.gate_data, nsw.up_data, nsw.down_data, sh_gate_ + size_t(tb) * g.n_ff,
+                        sh_up_ + size_t(tb) * g.n_ff, nsw.q8_1, sh_g_ + tb, n, merged_down[grp], cs);
                 }
                 if (!merged_down[grp].codes) {
                     int shared_mode = (sg_ready ? 1 : 0) | (lfuse_on(n) && g_lfuse_pair() ? 2 : 0);
@@ -2692,13 +2720,32 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
                 const auto shape = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                 const bool scatter = qwen4_bmg::iq4();
                 const bool iq4 = f.gu_type == 23 && f.d_type == 12;
-                if (scatter && n >= 4 && n <= 8 && iq4 && !f.had_gu && !f.had_d &&
+                const bool grouped_rows = !ep_on() && !batch_rec_ && strata::kqp_b70::enabled(cs->get_device());
+                if (scatter && n >= (grouped_rows ? 1 : 4) && n <= 8 && iq4 && !f.had_gu && !f.had_d &&
                     !env_on("STRATA_GROUPED_V1") && hits_.d_res) {
                   merged_down[grp].expert_ids = ids_ + tb * K;
                   merged_down[grp].resident_slots = hits_.d_res + l * NE;
                   merged_down[grp].direct_cache = hits_.cache_base;
                   merged_down[grp].slot_offsets = slot_off_d_;
                   merged_down[grp].blob_stride = hits_.blob;
+                  if (grouped_rows) merged_down[grp].partials = parts_out;
+#ifdef STRATA_Q4S_BMG_AOT
+                  // In one resident group post(l) is immediately followed by
+                  // pre(l+1). Taps, PLE and layer handoffs may need bo_ sooner.
+                  if (grouped_rows && default_gr() && !prof_on_ && !g_stepped && !dbgR_ && !qcnt_ &&
+                      !trace_m_ && G == 1 && tb == 0 && n == T && lb_ == 0 && le_ == g.n_layers &&
+                      N == 2048 && HC == 4 && g.hc_lr == 256 && qwen4_hc_columns_ && qwen4_hc_down_q8_ &&
+                      qwen4_bmg::resident() && qwen4_bmg::hc() && !lay.sk && l + 1 < le_ &&
+                      (l != 0 || !ple_on) && !cvec().covers(l) &&
+                      (!tap_on_ || tap_block_ || l >= int64_t(tap_slot_.size()) || tap_slot_[size_t(l)] < 0)) {
+                      merged_down[grp].to_hc = &routed;
+                      const auto* norm = LayerView(wt, l + 1).get("hc_attn_norm.weight");
+                      if (norm && norm->ne0 == N * HC) {
+                          merged_down[grp].next_norm = static_cast<const float*>(norm->data);
+                          merged_down[grp].next_inject = inj2_;
+                      }
+                  }
+#endif
                 }
                 qwen4_grouped_merge_down(shape, p_ptr, p_start, p_counts, p_dst, p_tok, n,
                     nat_xq_ + size_t(tb) * (N / 32) * 36, hit_scratch_, merged_down[grp], w_ + tb * K, bo_ + tb * N, cs);

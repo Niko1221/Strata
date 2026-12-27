@@ -31,7 +31,7 @@ inline float qwen4_column_sum(sycl::sub_group sg, float (&partial)[Count]) {
 // panel. A SIMD16 lane owns four adjacent columns. Accumulate the two pairs
 // separately so changing the lane assignment leaves the FP32 tree intact.
 // One work-group (128 work-items) projects one output across the token window.
-template <int Tokens>
+template <int Tokens, bool Distributed = false>
 inline void qwen4_bf16_project(sycl::nd_item<1> item, const float* input, int64_t input_pitch,
                               const uint16_t* weights, float* output, int64_t output_pitch,
                               sycl::local_accessor<float, 1> scratch) {
@@ -60,16 +60,30 @@ inline void qwen4_bf16_project(sycl::nd_item<1> item, const float* input, int64_
         }
     }
 
-    // Combine the two pair positions only after each has crossed
-    // all sixteen lanes. A single lane exports each stripe.
+    if constexpr (Distributed) {
+        // Adjacent lanes own the two pair positions of a token. Add them
+        // only after both SIMD16 reductions have finished.
+        float pairs[2 * Tokens];
 #pragma unroll
-    for (int t = 0; t < Tokens; ++t) {
-        auto v = dot[t];
-        v += sycl::permute_group_by_xor(sg, v, 8);
-        v += sycl::permute_group_by_xor(sg, v, 4);
-        v += sycl::permute_group_by_xor(sg, v, 2);
-        v += sycl::permute_group_by_xor(sg, v, 1);
-        if (!lane) scratch[stripe * Tokens + t] = v[0] + v[1];
+        for (int t = 0; t < Tokens; ++t) {
+            pairs[2 * t] = dot[t].x();
+            pairs[2 * t + 1] = dot[t].y();
+        }
+        float value = qwen4_column_sum(sg, pairs);
+        value += sycl::permute_group_by_xor(sg, value, 1);
+        if (lane < 2 * Tokens && !(lane & 1)) scratch[stripe * Tokens + lane / 2] = value;
+    } else {
+        // Combine the two pair positions only after each has crossed
+        // all sixteen lanes. A single lane exports each stripe.
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            auto v = dot[t];
+            v += sycl::permute_group_by_xor(sg, v, 8);
+            v += sycl::permute_group_by_xor(sg, v, 4);
+            v += sycl::permute_group_by_xor(sg, v, 2);
+            v += sycl::permute_group_by_xor(sg, v, 1);
+            if (!lane) scratch[stripe * Tokens + t] = v[0] + v[1];
+        }
     }
     item.barrier(sycl::access::fence_space::local_space);
 

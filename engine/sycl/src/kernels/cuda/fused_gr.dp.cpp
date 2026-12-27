@@ -533,9 +533,26 @@ __dpct_inline__ void gr_norm_bounds_port_kernel(GrMulti m) {
         *reinterpret_cast<sycl::float4*>(xn + i) = sycl::float4(x.x() * rs, x.y() * rs, x.z() * rs, x.w() * rs);
     }
 }
+// Join the eight routed terms in rank order. Each stream reads the
+// shared projection before it applies its own residual gate.
+inline sycl::float4 qwen4_routed_update(const Qwen4RoutedTerms& terms, int tokens, int tok, int idx,
+                                         sycl::float4 shared) {
+    if (terms.counts[1] != tokens * 8) return shared;
+    constexpr int vectors = N / 4;
+    const auto* weights = terms.weights + tok * 8;
+    const auto* parts = reinterpret_cast<const sycl::float4*>(terms.partials) + tok * 8 * vectors + idx;
+    const float gate = sigmoidf_(terms.gates[tok]);
+    sycl::float4 sum = parts[0] * weights[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i)
+        sum = sycl::fma(parts[i * vectors], sycl::float4(weights[i]), sum);
+    const sycl::float4 projection = shared * gate;
+    return sum + projection;
+}
 
-template<class Rows>
-void qwen4_normalize(sycl::queue* queue, float* xn, int tokens, Rows rows, const uint8_t* down = nullptr) {
+template<class Rows, class Update = std::nullptr_t>
+void qwen4_normalize(sycl::queue* queue, float* xn, int tokens, Rows rows, const uint8_t* down = nullptr,
+                      Update update = nullptr) {
     constexpr int Width = 32;
     const size_t groups = size_t(tokens) * HC;
     strata::kprof::kp(queue, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
@@ -572,6 +589,8 @@ void qwen4_normalize(sycl::queue* queue, float* xn, int tokens, Rows rows, const
                     auto r = in[idx];
                     if (a.apply) {
                         auto bo = reinterpret_cast<const sycl::float4*>(a.bo_prev)[idx];
+                        if constexpr (std::is_same_v<Update, Qwen4RoutedTerms>)
+                            bo = qwen4_routed_update(update, tokens, tok, idx, bo);
                         r = sycl::fma(bo, sycl::float4(gate), r);
                         reinterpret_cast<sycl::float4*>(a.R_out + stream * N)[idx] = r;
                     }
@@ -613,30 +632,33 @@ static bool qwen4_norm_strided(const GrMulti& m) {
     return true;
 }
 
-void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m, const uint8_t* down) {
+template<class Update = std::nullptr_t>
+void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m, const uint8_t* down, Update update = nullptr) {
     const auto& a = m.a[0];
-    // The initial layer and a completed PLE write have no pending update.
-    // Capture only the contiguous input planes in this case.
-    bool read_only = !a.apply && down && a.R && a.rs && a.w_norm;
-    for (int t = 1; read_only && t < m.T; ++t) {
-        const auto& b = m.a[t];
-        read_only = !b.apply && b.R == a.R + t * D && b.rs == a.rs + t * HC &&
-                    b.w_norm == a.w_norm && b.eps == a.eps;
-    }
-    if (read_only) {
-        qwen4_normalize(queue, m.xn, m.T, [R = a.R, norm = a.w_norm, rs = a.rs, eps = a.eps](int t) {
-            FusedGrArgs row{};
-            row.R = R + t * D;
-            row.w_norm = norm;
-            row.rs = rs + t * HC;
-            row.eps = eps;
-            return row;
-        }, down);
-        return;
-    }
-    if (!qwen4_norm_strided(m)) {
-        qwen4_normalize(queue, m.xn, m.T, [m](int t) -> const FusedGrArgs& { return m.a[t]; });
-        return;
+    if constexpr (std::is_same_v<Update, std::nullptr_t>) {
+        // The initial layer and a completed PLE write have no pending update.
+        // Capture only the contiguous input planes in this case.
+        bool read_only = !a.apply && down && a.R && a.rs && a.w_norm;
+        for (int t = 1; read_only && t < m.T; ++t) {
+            const auto& b = m.a[t];
+            read_only = !b.apply && b.R == a.R + t * D && b.rs == a.rs + t * HC &&
+                        b.w_norm == a.w_norm && b.eps == a.eps;
+        }
+        if (read_only) {
+            qwen4_normalize(queue, m.xn, m.T, [R = a.R, norm = a.w_norm, rs = a.rs, eps = a.eps](int t) {
+                FusedGrArgs row{};
+                row.R = R + t * D;
+                row.w_norm = norm;
+                row.rs = rs + t * HC;
+                row.eps = eps;
+                return row;
+            }, down);
+            return;
+        }
+        if (!qwen4_norm_strided(m)) {
+            qwen4_normalize(queue, m.xn, m.T, [m](int t) -> const FusedGrArgs& { return m.a[t]; });
+            return;
+        }
     }
     qwen4_normalize(queue, m.xn, m.T,
         [R = a.R, out = a.R_out, bo = a.bo_prev, inj = a.inj_prev, norm = a.w_norm, rs = a.rs, eps = a.eps](int t) {
@@ -650,7 +672,7 @@ void launch_qwen4_gr_norm(sycl::queue* queue, const GrMulti& m, const uint8_t* d
             row.rs = rs + t * HC;
             row.eps = eps;
             return row;
-        }, down);
+        }, down, update);
 }
 // Cached normalized product with the original optional pending write.
 __dpct_inline__ void gr_norm_cached_write_kernel(GrMulti m) {
@@ -5754,7 +5776,7 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                 unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
                                 const uint8_t* packed_down, HcUpLayout layout, bool q8_down,
-                                HcGdnOutput* gdn, const uint8_t* next_weights) {
+                                HcGdnOutput* gdn, const uint8_t* next_weights, const Qwen4RoutedTerms* routed) {
     if (gdn) gdn->prepared = false;
     const bool columns = layout == HcUpLayout::Q6Columns;
     strata::workload_trace::Scope trace("decode.gr_read_api", stream, n_tok, D, LR, HC, N, 30);
@@ -5788,6 +5810,20 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
     m.xn = xn_scratch;
     m.T = n_tok;
     dpct::queue_ptr st = strata::q_of(stream);
+    // The verifier passes routed terms only for an adjacent, in-place HC
+    // residual write. Consume the update exactly once before dispatch.
+    if (routed) {
+        // Only the verifier's contiguous residual and route planes can
+        // defer the combine. Reject invalid calls before touching either.
+        if (!qwen4_norm_strided(m) || !routed->partials || !routed->counts || !routed->weights ||
+            !routed->gates || !columns || !q8_down || !packed_down || N != 2048)
+            throw std::invalid_argument("invalid Qwen4 resident HC inputs");
+        launch_qwen4_gr_norm(st, m, packed_down, *routed);
+        for (int t = 0; t < n_tok; ++t) {
+            m.a[t].R = m.a[t].R_out;
+            m.a[t].apply = false;
+        }
+    }
     // STRATA_HC_Q8=1: the Q8_0 projections native_dense loaded (null otherwise: the BF16 read below, as before)
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr && gr_q8::read(m, st)) return false;
     // STRATA_GR_FUSED=1: the two-kernel BF16 read above (another summation order - opt-in; unset: the reads below)
@@ -5958,8 +5994,9 @@ bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scrat
         gr_reuse_safe(a, n_tok, xn_scratch) && gr_cached_norm_safe(a, n_tok, xn_scratch);
     {
         if (qwen4_read && !cached_norm && !g_gr_lo_once) {
-            launch_qwen4_gr_norm(st, m, columns && q8_down && strata::kqp_b70::enabled(st->get_device())
-                                       ? packed_down : nullptr);
+            if (!routed)
+                launch_qwen4_gr_norm(st, m, columns && q8_down && strata::kqp_b70::enabled(st->get_device())
+                                           ? packed_down : nullptr);
             // The up projection reads normalized residuals from xn. Any
             // pending residual was already written by normalization.
             for (int t = 0; t < n_tok; ++t) m.a[t].apply = false;
