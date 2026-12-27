@@ -165,6 +165,9 @@ private:
     int64_t w8a8_x_K_ = 0;
     uint64_t w8a8_x_epoch_ = 0;
     void* w8a8_x_stream_ = nullptr;
+#elif defined(STRATA_Q4_OPT)
+    void* i8_buf_ = nullptr;
+    size_t i8_bytes_ = 0;
 #endif
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
     int64_t w16_used_ = 0;
