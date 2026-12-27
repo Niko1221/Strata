@@ -10975,7 +10975,8 @@ int main(int argc, char **argv) try {
                     sw += k;
                 };
                 if (strata::kernels::qwen4_xe2_w3_moe_enabled(&dpct::get_in_order_queue())) add_sw("W3_MOE");
-                if (strata::kernels::qwen4_xe2_w3_gdn_enabled(&dpct::get_in_order_queue())) add_sw("W3_GDN");
+                if (strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(&dpct::get_in_order_queue())) add_sw("W3_GDN_DEC");
+                if (strata::kernels::qwen4_xe2_w3_gdn_prefill_enabled(&dpct::get_in_order_queue())) add_sw("W3_GDN_PF");
                 if (strata::kernels::qwen4_xe2_w3_iq_dpas_enabled(&dpct::get_in_order_queue())) add_sw("W3_IQ_DPAS");
                 if (strata::kernels::qwen4_xe2_w3_gemm_jobs_enabled(&dpct::get_in_order_queue())) add_sw("W3_JOBS");
                 if (strata::kernels::qwen4_xe2_w3_rmsnorm_q81_enabled(&dpct::get_in_order_queue())) add_sw("W3_NORM3");
@@ -11002,6 +11003,7 @@ int main(int argc, char **argv) try {
                 stsum.pool_cores = pool.workers();
                 stsum.file_has_draft_layer = (!o.mtp.empty() || !o.draft_model.empty() || wt.find("blk.40.ffn_gate_inp.weight") != nullptr);
                 std::fprintf(stderr, "%s\n", strata::program::telemetry::format_start_summary(stsum).c_str());
+                strata::kernels::qwen4_xe2_w3_print_startup_features(&dpct::get_in_order_queue());
                 for (const std::string& warn : strata::program::telemetry::start_warnings(stsum))
                     std::fprintf(stderr, "%s\n", warn.c_str());
             }
@@ -15306,6 +15308,7 @@ int main(int argc, char **argv) try {
             std::fflush(stderr);
             std::_Exit(1);
         }
+        strata::kernels::qwen4_xe2_w3_print_dispatch_stats();
         std::fflush(stdout);
         std::fflush(stderr);
         std::_Exit(0);

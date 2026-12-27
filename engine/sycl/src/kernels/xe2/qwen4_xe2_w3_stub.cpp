@@ -9,11 +9,15 @@ bool qwen4_xe2_w3_supported(void*) noexcept { return false; }
 
 bool qwen4_xe2_w3_moe_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_gdn_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w3_gdn_decode_enabled(void*) noexcept { return false; }
+bool qwen4_xe2_w3_gdn_prefill_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_iq_dpas_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_gemm_jobs_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_rmsnorm_q81_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_kvpack_enabled(void*) noexcept { return false; }
 bool qwen4_xe2_w3_l0_replay_enabled(void*) noexcept { return false; }
+void qwen4_xe2_w3_print_startup_features(void*) noexcept {}
+void qwen4_xe2_w3_print_dispatch_stats() noexcept {}
 
 bool qwen4_xe2_w3_moe_pair_supported(int, int) noexcept { return false; }
 
@@ -67,6 +71,7 @@ bool qwen4_xe2_w3_prewarm_gdn(int, int, int, int, int, const Qwen4W3GdnLayerDesc
 void qwen4_xe2_w3_gdn_ensure_synced(float*, int64_t, uint64_t, int64_t, void*) noexcept {}
 void qwen4_xe2_w3_gdn_note_commit(int64_t) noexcept {}
 void qwen4_xe2_w3_gdn_flush_to_flat(float*, int64_t, uint64_t, void*) noexcept {}
+void qwen4_xe2_w3_gdn_invalidate() noexcept {}
 bool qwen4_xe2_w3_try_gdn_decode(int, int, int, int, int, int, const float*, const uint16_t*, const uint16_t*,
                                  const float*, const float*, float, bool, float*, void*, void*) noexcept { return false; }
 bool qwen4_xe2_w3_gdn_commit_all(const int32_t*, void*) noexcept { return false; }

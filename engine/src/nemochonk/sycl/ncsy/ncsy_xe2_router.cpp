@@ -119,6 +119,7 @@ bool Xe2State::fused_router_f32(sycl::queue& q, const float* gate_w, const float
     na.wts_out = wts_out;
     if (M == 1) launch_ncsy_router<1>(q, na);
     else launch_ncsy_router<8>(q, na);
+    ++hits_router;
     return true;
 }
 

@@ -4429,8 +4429,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     pfh("ab", m.ab, T, 2 * HV * 4);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool mixer = false;
+                    if (gdn_index == ss.gdn_ord0)
+                        strata::kernels::qwen4_xe2_w3_gdn_invalidate();
                     if (m.co_segs.empty() && !pfh_on && m.y != m.qkv &&
-                        strata::kernels::qwen4_xe2_w3_gdn_enabled(m.cs)) {
+                        strata::kernels::qwen4_xe2_w3_gdn_prefill_enabled(m.cs)) {
                         if (strata::kernels::qwen4_xe2_w3_try_gdn_prefill(
                                 (int) gdn_index, (int) g.ssm_k_heads, (int) HV, (int) g.ssm_state_size, (int) T,
                                 state, conv, m.qkv, m.ab, m.z, (const float*) wc->data, (const float*) wdt->data,

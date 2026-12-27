@@ -24,11 +24,17 @@ bool qwen4_xe2_w3_supported(void* stream) noexcept;
 
 bool qwen4_xe2_w3_moe_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_gdn_enabled(void* stream) noexcept;
+bool qwen4_xe2_w3_gdn_decode_enabled(void* stream) noexcept;
+bool qwen4_xe2_w3_gdn_prefill_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_iq_dpas_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_gemm_jobs_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_rmsnorm_q81_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_kvpack_enabled(void* stream) noexcept;
 bool qwen4_xe2_w3_l0_replay_enabled(void* stream) noexcept;
+
+/// Print one-line startup feature banner (QWEN4_SYCL_ACTIVE_FEATURES ...) and runtime dispatch hit counters.
+void qwen4_xe2_w3_print_startup_features(void* stream) noexcept;
+void qwen4_xe2_w3_print_dispatch_stats() noexcept;
 
 /// True if Wave-3 single-launch raw-GGUF grouped MoE handles this (gu_type, d_type) pair on Qwen4 shapes.
 bool qwen4_xe2_w3_moe_pair_supported(int gu_type, int d_type) noexcept;
@@ -131,6 +137,9 @@ void qwen4_xe2_w3_gdn_note_commit(int64_t new_pos) noexcept;
 /// Flush Wave-3 decode GDN state rings back to Strata's flat `ss.gdn_state` (before multi-turn prefill or snapshot).
 void qwen4_xe2_w3_gdn_flush_to_flat(float* ss_gdn_state, int64_t gdn_ord0, uint64_t gdn_floats,
                                     void* stream) noexcept;
+
+/// Invalidate Wave-3 decode GDN ring cache after external writes to `ss.gdn_state` (prefill, reset, or checkpoint restore).
+void qwen4_xe2_w3_gdn_invalidate() noexcept;
 
 /// Graph-capture-safe 1-launch fused Qwen4 GDN decode/verify (`raw a,b` + `xe2::gdn_step<Act::Q8_0>(Out3::Q8_1)`).
 /// Writes Q8_1 blocks directly into `xq_out` (and FP32 scratch into `y_scratch`).

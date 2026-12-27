@@ -12,6 +12,7 @@
 #include "ncsy_iq.hpp"
 
 #include <sycl/sycl.hpp>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -77,7 +78,7 @@ struct Xe2State {
     bool initialized = false;
     bool iqx_on = false;         // NCSY_XE2_IQX=1 (opt-in; default OFF on B70 where R4_SOA16 decode wins +13.2%)
     bool gemm2_jobs_on = false;  // NCSY_XE2_GEMM2_JOBS=1 (opt-in for A/B on narrow GDP/DSA shared-input groups)
-    bool router_on = false;      // NCSY_XE2_ROUTER=1 (opt-in; 100% bit-exact)
+    bool router_on = false;      // NCSY_XE2_ROUTER=1 (default-ON on B70; +3.0% dec, 64/64 DMTP-5 exact)
     bool norm3_on = false;       // NCSY_XE2_NORM3=1 (opt-in with NCSY_XE2_IQX=1)
     int xe_cores = 20;
 
@@ -150,8 +151,15 @@ struct Xe2State {
     // 1-launch fused F32 router counter (64 B, zeroed once; every launch leaves it zero)
     uint32_t* d_router_state = nullptr;
 
+    // Runtime dispatch telemetry counters
+    uint64_t hits_iqx = 0;
+    uint64_t hits_gemm2_jobs = 0;
+    uint64_t hits_router = 0;
+    uint64_t hits_norm3 = 0;
+
     void init(sycl::queue& q, int max_chunk, bool is_gguf, bool force_jobs = false);
     void free_all(sycl::queue& q);
+    void print_dispatch_stats() const;
 
     // Tile packing & activation quantization helpers (ncsy_xe2_iqx.cpp)
     static size_t iq_packed_bytes(int xe2_code, int N, int K);

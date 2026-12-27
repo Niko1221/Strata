@@ -1069,7 +1069,7 @@ static void print_help() {
         "Environment switches (A/B & tuning):\n"
         "  NCSY_XE2_GEMM2_JOBS=1|0  Fused multi-matrix narrow GEMV job lists (default: 0)\n"
         "  NCSY_XE2_IQX=1|0         Wave-3 compact Xe2 IQ trunk kernels (default: 0)\n"
-        "  NCSY_XE2_ROUTER=1|0      Wave-3 1-launch fused F32 MoE router (default: 0)\n"
+        "  NCSY_XE2_ROUTER=1|0      Wave-3 1-launch fused F32 MoE router (default: 1)\n"
         "  NCSY_KV_RESIDENT=N       Override --kv-resident cells\n"
         "  NCSY_KV_GROW=1|0         Override --kv-grow\n"
         "  NCSY_KV_HOST_DMA=1|0     Bulk VRAM-staged D2H prompt unstage (default: 1)\n"

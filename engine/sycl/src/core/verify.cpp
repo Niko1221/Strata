@@ -1404,7 +1404,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
                                                       hits.h_res, hits.cache_base, hits.slot_off, hits.blob, cs_);
         }
     }
-    if (strata::kernels::qwen4_xe2_w3_gdn_enabled(cs_) && lb_ == 0 && le_ == g.n_layers && g.ssm_d_conv == 4) {
+    if (strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(cs_) && lb_ == 0 && le_ == g.n_layers && g.ssm_d_conv == 4) {
         std::vector<strata::kernels::Qwen4W3GdnLayerDesc> gdn_descs;
         bool gdn_ok = true;
         for (int64_t l = lb_; l < le_ && gdn_ok; ++l) {
@@ -1816,7 +1816,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 stamp(l, 2, grp);
                 bool z_computed = paired || paired_q5 || paired_q8;
                 bool w3_gdn_done = false;
-                if (!batch_rec_ && tb == 0 && !prof_on_ && qwen4_xe2_w3_gdn_enabled(cs)) {
+                if (!batch_rec_ && tb == 0 && !prof_on_ && qwen4_xe2_w3_gdn_decode_enabled(cs)) {
                     if (!z_computed) {
                         if (prepared_q5)
                             native_qwen4_gdn_q5_mmvq(wg->native_data, gdn_scratch, z_ + size_t(tb) * ZV, ZV, n, cs);
@@ -3521,7 +3521,7 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
     refresh_ar();
-    if (strata::kernels::qwen4_xe2_w3_gdn_enabled(cs_) && ss.gdn_state != nullptr) {
+    if (strata::kernels::qwen4_xe2_w3_gdn_decode_enabled(cs_) && ss.gdn_state != nullptr) {
         const uint64_t gf = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                             (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
         strata::kernels::qwen4_xe2_w3_gdn_ensure_synced(ss.gdn_state, ss.gdn_ord0, gf, pos0, cs_);

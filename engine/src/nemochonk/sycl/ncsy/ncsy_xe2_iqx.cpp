@@ -261,14 +261,14 @@ void Xe2State::init(sycl::queue& q, int max_chunk, bool is_gguf, bool force_jobs
     initialized = true;
     xe_cores = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>() / 8);
 
-    // Strictly opt-in for clean B70 A/B verification:
-    //   NCSY_XE2_IQX=1        : compact Wave-3 IQ tiles across trunk
-    //   NCSY_XE2_GEMM2_JOBS=1 : fused multi-matrix narrow projection job lists (GDP & DSA shared-input groups)
-    //   NCSY_XE2_ROUTER=1     : 1-launch fused F32 router
-    //   NCSY_XE2_NORM3=1      : 1-launch RMSNorm + Q8_K quantize (with NCSY_XE2_IQX=1)
+    // Real-silicon Arc Pro B70 A/B defaults (2.75.gguf, 32 GB B70 / 31.5 GB RAM):
+    //   NCSY_XE2_ROUTER=1     : PROMOTED DEFAULT-ON (+3.0% short dec 87.10->89.70, +1.9% 2K dec, +1.8% 4K dec, +0.6% DMTP-5, 64/64 exact, 0 B spills)
+    //   NCSY_XE2_GEMM2_JOBS=0 : KEPT OFF (regressed all metrics vs Wave-2 R4_SOA16: -1.2% dec, -2.8% DMTP-5, -1.9% 2K PP, -1.5% 4K PP)
+    //   NCSY_XE2_IQX=0        : KEPT OFF (even with M=1 K-split fix: -0.6% dec, -1.8% DMTP-5, -0.1% 2K/4K PP vs R4_SOA16)
+    //   NCSY_XE2_NORM3=0      : KEPT OFF (coupled to iqx_on; IQX+NORM3 regressed -3.3% DMTP-5 84.04->81.27)
     iqx_on        = is_gguf && env_on("NCSY_XE2_IQX", false);
     gemm2_jobs_on = force_jobs || (is_gguf && env_on("NCSY_XE2_GEMM2_JOBS", false));
-    router_on     = env_on("NCSY_XE2_ROUTER", false);
+    router_on     = env_on("NCSY_XE2_ROUTER", true);
     norm3_on      = iqx_on && env_on("NCSY_XE2_NORM3", false);
 
     if (iqx_on || gemm2_jobs_on) {
@@ -300,13 +300,25 @@ void Xe2State::init(sycl::queue& q, int max_chunk, bool is_gguf, bool force_jobs
 
     q.wait();
 
+    std::fprintf(stderr, "NCSY_SYCL_ACTIVE_FEATURES xe_cores=%d iqx=%d gemm2_jobs=%d router=%d norm3=%d graph=sycl_command_graph\n",
+                 xe_cores, (int) iqx_on, (int) gemm2_jobs_on, (int) router_on, (int) norm3_on);
     if (iqx_on || gemm2_jobs_on || router_on || norm3_on) {
         std::fprintf(stderr, "[ncsy-xe2] Wave-3 Xe2 (%d Xe-cores): iqx=%d gemm2_jobs=%d router=%d norm3=%d (graph=sycl_command_graph)\n",
                      xe_cores, (int) iqx_on, (int) gemm2_jobs_on, (int) router_on, (int) norm3_on);
     }
 }
 
+void Xe2State::print_dispatch_stats() const {
+    if (!initialized) return;
+    std::fprintf(stderr, "NCSY_SYCL_W3_DISPATCH_STATS iqx=%llu gemm2_jobs=%llu router=%llu norm3=%llu\n",
+                 (unsigned long long) hits_iqx,
+                 (unsigned long long) hits_gemm2_jobs,
+                 (unsigned long long) hits_router,
+                 (unsigned long long) hits_norm3);
+}
+
 void Xe2State::free_all(sycl::queue& q) {
+    print_dispatch_stats();
     for (int i = 0; i < 6; ++i) { if (d_tbl[i]) { sycl::free(d_tbl[i], q); d_tbl[i] = nullptr; } }
     if (d_act_q8k) { sycl::free(d_act_q8k, q); d_act_q8k = nullptr; act_q8k_bytes = 0; }
     if (d_act_q80) { sycl::free(d_act_q80, q); d_act_q80 = nullptr; act_q80_bytes = 0; }
@@ -398,16 +410,20 @@ void Xe2State::norm3_rms_q8k(sycl::queue& q, float* x, const float* weight, floa
     a.tok_step = 1;
     a.eps = eps;
     x2::norm3<x2::Act::Q8_K>(q, x2::Out3::Batch, a);
+    ++hits_norm3;
 }
 
 template <class Tiles>
 static bool run_iq_cached(Xe2State& st, sycl::queue& q, int xe2_code, const uint8_t* w_tiles,
                           float* y, int M, int N, int K, const uint8_t* tbl) {
-    // Force split=1 for M <= 8 so T=1 plain decode and T=2..8 DMTP-5 verify produce identical bits!
+    // Lock plan to M=1, T=8 for all M <= 8 so T=1 plain decode and T=2..8 DMTP-5 verify execute
+    // the exact same split-K cut and reduction order (100% bit-exact parity WITH full K-splitting!).
     const bool lock_bits = (M <= 8);
+    static const bool no_split_dec = env_on("NCSY_XE2_NO_SPLIT_DEC", false);
+    const int M_key = lock_bits ? 1 : M;
     const uint64_t key = ((uint64_t) (xe2_code & 0xFF) << 56) |
                          ((uint64_t) (lock_bits ? 1 : 0) << 55) |
-                         ((uint64_t) (M & 0x3FFF) << 40) |
+                         ((uint64_t) (M_key & 0x3FFF) << 40) |
                          ((uint64_t) (N & 0xFFFFF) << 20) |
                          (uint64_t) (K & 0xFFFFF);
     auto it = st.plan_cache.find(key);
@@ -417,7 +433,15 @@ static bool run_iq_cached(Xe2State& st, sycl::queue& q, int xe2_code, const uint
     } else {
         // Real-silicon B70 Wave-3 ledger gate: on packed IQ2_XS / IQ2_S, iqx wins at M=128..256 (+6..29%)
         // while gemm2 wins at M<=64 and M>=512 (+3..10%); keep gemm2 outside [128, 256] for packed IQ2_XS/IQ2_S.
-        if constexpr (std::is_same_v<Tiles, x2::IQ2_XS> || std::is_same_v<Tiles, x2::IQ2_S>) {
+        if (lock_bits) {
+            if constexpr (x2::IsPlaced<Tiles>::value) {
+                const x2::Plan2 p2 = x2::plan_iqa<Tiles>(1, N, K, st.xe_cores, 8);
+                p = {x2::IqPlan::Places, 8, 1, p2.rows, no_split_dec ? 1 : p2.split};
+            } else {
+                const x2::Plan2 p2 = x2::plan_gemm2<Tiles>(1, N, K, st.xe_cores, 8);
+                p = {x2::IqPlan::Gemm2, 8, 1, p2.rows, no_split_dec ? 1 : p2.split};
+            }
+        } else if constexpr (std::is_same_v<Tiles, x2::IQ2_XS> || std::is_same_v<Tiles, x2::IQ2_S>) {
             if (M >= 128 && M <= 256) {
                 p = x2::plan_iq<Tiles>(M, N, K, st.xe_cores);
             } else {
@@ -427,10 +451,10 @@ static bool run_iq_cached(Xe2State& st, sycl::queue& q, int xe2_code, const uint
         } else {
             p = x2::plan_iq<Tiles>(M, N, K, st.xe_cores);
         }
-        if (lock_bits) p.split = 1;
         st.plan_cache.emplace(key, Xe2State::PlanEntry{static_cast<int>(p.kernel), p.tokens, p.share, p.rows, p.split});
     }
     x2::iq_gemm<Tiles>(q, p, {w_tiles, st.d_act_q8k, y, M, N, K, tbl});
+    ++st.hits_iqx;
     return true;
 }
 
@@ -438,9 +462,11 @@ template <class F>
 static bool run_gemm2_cached(Xe2State& st, sycl::queue& q, int xe2_code, const uint8_t* w_tiles,
                              const uint8_t* act_ptr, float* y, int M, int N, int K, const uint8_t* tbl) {
     const bool lock_bits = (M <= 8);
+    static const bool no_split_dec = env_on("NCSY_XE2_NO_SPLIT_DEC", false);
+    const int M_key = lock_bits ? 1 : M;
     const uint64_t key = ((uint64_t) (xe2_code & 0xFF) << 56) |
                          ((uint64_t) (lock_bits ? 1 : 0) << 55) |
-                         ((uint64_t) (M & 0x3FFF) << 40) |
+                         ((uint64_t) (M_key & 0x3FFF) << 40) |
                          ((uint64_t) (N & 0xFFFFF) << 20) |
                          (uint64_t) (K & 0xFFFFF);
     auto it = st.plan_cache.find(key);
@@ -448,11 +474,12 @@ static bool run_gemm2_cached(Xe2State& st, sycl::queue& q, int xe2_code, const u
     if (it != st.plan_cache.end()) {
         p = {it->second.tokens, it->second.split, it->second.rows};
     } else {
-        p = x2::plan_gemm2<F>(M, N, K, st.xe_cores);
-        if (lock_bits) p.split = 1;
+        p = lock_bits ? x2::plan_gemm2<F>(1, N, K, st.xe_cores, 8) : x2::plan_gemm2<F>(M, N, K, st.xe_cores);
+        if (lock_bits && no_split_dec) p.split = 1;
         st.plan_cache.emplace(key, Xe2State::PlanEntry{0, p.tokens, 1, p.rows, p.split});
     }
     x2::gemm2<F>(q, p.tokens, {w_tiles, act_ptr, y, M, N, K, p.split, p.rows, tbl});
+    ++st.hits_iqx;
     return true;
 }
 
@@ -564,14 +591,14 @@ bool Xe2State::gemm2_jobs_prequant(sycl::queue& q, sycl::queue& qc, int xe2_code
                           static_cast<const x2::Gemm2Place*>(c.d_place),
                           tbl};
     switch (xe2_code) {
-        case C_XE2_IQ2_XXS: x2::gemm2_jobs<x2::IQ2_XXS>(q, p, l, c.groups); return true;
-        case C_XE2_IQ2_XS:  x2::gemm2_jobs<x2::IQ2_XS>(q, p, l, c.groups);  return true;
-        case C_XE2_IQ2_S:   x2::gemm2_jobs<x2::IQ2_S>(q, p, l, c.groups);   return true;
-        case C_XE2_IQ3_XXS: x2::gemm2_jobs<x2::IQ3_XXS>(q, p, l, c.groups); return true;
-        case C_XE2_IQ3_S:   x2::gemm2_jobs<x2::IQ3_S>(q, p, l, c.groups);   return true;
-        case C_XE2_IQ4_XS:  x2::gemm2_jobs<x2::IQ4_XS>(q, p, l, c.groups);  return true;
-        case C_XE2_Q4_K:    x2::gemm2_jobs<x2::Q4_K>(q, p, l, c.groups);    return true;
-        case C_XE2_Q8_0:    x2::gemm2_jobs<x2::Q8_0>(q, p, l, c.groups);    return true;
+        case C_XE2_IQ2_XXS: x2::gemm2_jobs<x2::IQ2_XXS>(q, p, l, c.groups); ++hits_gemm2_jobs; return true;
+        case C_XE2_IQ2_XS:  x2::gemm2_jobs<x2::IQ2_XS>(q, p, l, c.groups);  ++hits_gemm2_jobs; return true;
+        case C_XE2_IQ2_S:   x2::gemm2_jobs<x2::IQ2_S>(q, p, l, c.groups);   ++hits_gemm2_jobs; return true;
+        case C_XE2_IQ3_XXS: x2::gemm2_jobs<x2::IQ3_XXS>(q, p, l, c.groups); ++hits_gemm2_jobs; return true;
+        case C_XE2_IQ3_S:   x2::gemm2_jobs<x2::IQ3_S>(q, p, l, c.groups);   ++hits_gemm2_jobs; return true;
+        case C_XE2_IQ4_XS:  x2::gemm2_jobs<x2::IQ4_XS>(q, p, l, c.groups);  ++hits_gemm2_jobs; return true;
+        case C_XE2_Q4_K:    x2::gemm2_jobs<x2::Q4_K>(q, p, l, c.groups);    ++hits_gemm2_jobs; return true;
+        case C_XE2_Q8_0:    x2::gemm2_jobs<x2::Q8_0>(q, p, l, c.groups);    ++hits_gemm2_jobs; return true;
         default:            return false;
     }
 }

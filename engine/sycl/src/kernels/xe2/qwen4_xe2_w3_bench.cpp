@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // qwen4_xe2_w3_bench.cpp - Standalone Wave-3 Intel Arc Pro B70 parity & speed verifier on exact Qwen4-35B-A3B shapes.
+#include "strata/kernels/qwen4_xe2_w3.hpp"
 #include "strata/xe2/xe2_gemm2_api.hpp"
 #include "strata/xe2/xe2_iqx_api.hpp"
 #include "strata/xe2/xe2_moe3_api.hpp"
@@ -118,8 +119,8 @@ struct BenchBlockIQ3S {
 };
 static_assert(sizeof(BenchBlockIQ3S) == 110);
 
-bool test_router_moe3_q4k(sycl::queue& q) {
-    constexpr int D = 2048, H = 512, E = 256, top = 8, M = 8;
+bool test_router_moe3_q4k_m(sycl::queue& q, int M) {
+    constexpr int D = 2048, H = 512, E = 256, top = 8;
     const int cores = std::max(1, (int) q.get_device().get_info<sycl::info::device::max_compute_units>() / 8);
     const size_t gu_bytes = (size_t) H * (D / 256) * sizeof(BenchBlockQ4K);
     const size_t d_bytes = (size_t) D * (H / 256) * sizeof(BenchBlockQ4K);
@@ -213,14 +214,18 @@ bool test_router_moe3_q4k(sycl::queue& q) {
     const double us8 = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 30.0;
 
     const bool ok = gave_up == 0 && all_finite(got) && err < 2e-2;
-    std::printf("W3 Router+Moe3<RawQ4_K> (D=2048, H=512, E=256, K=8, M=8): rel_l2=%.3e | gave_up=%u | %.1f us/layer | %s\n",
-                err, gave_up, us8, ok ? "PASS" : "FAIL");
+    std::printf("W3 Router+Moe3<RawQ4_K> (D=2048, H=512, E=256, K=8, M=%d): rel_l2=%.3e | gave_up=%u | %.1f us/layer | %s\n",
+                M, err, gave_up, us8, ok ? "PASS" : "FAIL");
     sycl::free(dgu, q); sycl::free(dup, q); sycl::free(ddn, q); sycl::free(dexperts, q);
     sycl::free(dx, q); sycl::free(dlogits, q); sycl::free(dy, q); sycl::free(dy_ref, q);
     sycl::free(dheads, q); sycl::free(dact, q); sycl::free(dh, q); sycl::free(dplan, q);
     sycl::free(dstate, q); sycl::free(dctr, q); sycl::free(dg, q); sycl::free(du, q);
     sycl::free(dh_f, q); sycl::free(dh_q, q);
     return ok;
+}
+
+bool test_router_moe3_q4k(sycl::queue& q) {
+    return test_router_moe3_q4k_m(q, 1) && test_router_moe3_q4k_m(q, 8);
 }
 
 bool test_iq_dpas(sycl::queue& q) {
@@ -268,9 +273,26 @@ bool test_iq_dpas(sycl::queue& q) {
     q.wait();
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 40.0;
 
-    const bool ok = all_finite(got) && err < 1e-4;
-    std::printf("W3 IQ-DPAS<RawIQ3_S> (M=64, N=512, K=2048): rel_l2_vs_gemm2=%.3e | %.1f us | %s\n",
-                err, us, ok ? "PASS" : "FAIL");
+    const bool ok_raw = all_finite(got) && err < 1e-4;
+    // Also exercise the exact zero-env Qwen4 prefill Gemm::native adapter (qwen4_xe2_w3_try_iq_gemm_f16)
+    std::vector<uint16_t> hx_f16(hx.size());
+    for (size_t i = 0; i < hx.size(); ++i) {
+        const sycl::half h(hx[i]);
+        std::memcpy(&hx_f16[i], &h, 2);
+    }
+    uint16_t* dx_f16 = dev_alloc<uint16_t>(q, hx_f16.size());
+    float* dy_api = dev_alloc<float>(q, (size_t) M * N);
+    q.memcpy(dx_f16, hx_f16.data(), hx_f16.size() * 2).wait();
+    const bool api_dispatched = strata::kernels::qwen4_xe2_w3_try_iq_gemm_f16(
+        21 /*IQ3_S*/, dw, dx_f16, dy_api, M, N, K, &q);
+    q.wait();
+    std::vector<float> got_api((size_t) M * N);
+    q.memcpy(got_api.data(), dy_api, got_api.size() * 4).wait();
+    const double err_api = api_dispatched ? rel_l2(got_api, ref) : 1.0;
+    const bool ok = ok_raw && (!strata::kernels::qwen4_xe2_w3_iq_dpas_enabled(&q) || (api_dispatched && all_finite(got_api) && err_api < 5e-3));
+    std::printf("W3 IQ-DPAS<RawIQ3_S> (M=64, N=512, K=2048): rel_l2_vs_gemm2=%.3e | api_f16=%d rel_l2=%.3e | %.1f us | %s\n",
+                err, api_dispatched ? 1 : 0, err_api, us, ok ? "PASS" : "FAIL");
+    sycl::free(dx_f16, q); sycl::free(dy_api, q);
     sycl::free(dw, q); sycl::free(dtbl, q); sycl::free(dact, q); sycl::free(dx, q); sycl::free(dy_iqx, q); sycl::free(dy_g2, q);
     return ok;
 }
@@ -421,6 +443,7 @@ int main() {
         std::printf("qwen4_xe2_w3_bench on %s (CUs=%u)\n",
                     q.get_device().get_info<sycl::info::device::name>().c_str(),
                     q.get_device().get_info<sycl::info::device::max_compute_units>());
+        strata::kernels::qwen4_xe2_w3_print_startup_features(&q);
         bool ok = true;
         ok &= bench_test_gdn_qwen4(q);
         ok &= test_norm3_q81(q);
@@ -429,6 +452,7 @@ int main() {
         ok &= test_iq_dpas(q);
         ok &= test_gemm2_jobs(q);
         ok &= test_replay_probe(q);
+        strata::kernels::qwen4_xe2_w3_release();
         std::printf("qwen4_xe2_w3_bench: %s\n", ok ? "ALL PASS" : "FAILED");
         return ok ? 0 : 1;
     } catch (const std::exception& e) {

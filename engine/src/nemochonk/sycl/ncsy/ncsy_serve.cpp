@@ -573,6 +573,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
         std::fflush(stderr);
         std::_Exit(1);
     }
+    e.xe2.print_dispatch_stats();
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(0);  // the reader thread may sit in getline: leave without destructors

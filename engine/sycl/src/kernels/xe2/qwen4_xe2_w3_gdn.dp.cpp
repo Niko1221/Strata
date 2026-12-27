@@ -5,6 +5,7 @@
 #include "strata/sycl_queue.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -87,6 +88,9 @@ struct GdnW3Context {
 
 std::mutex g_gdn_mu;
 GdnW3Context g_gdn;
+std::atomic<uint64_t> g_w3_gdn_dec_hits{0};
+std::atomic<uint64_t> g_w3_gdn_pf_hits{0};
+std::atomic<uint64_t> g_w3_gdn_commit_hits{0};
 
 struct GdnPackFromFlatKernel {
     const float* state_flat;
@@ -312,9 +316,21 @@ void qwen4_xe2_w3_gdn_release_internal() noexcept {
     g_gdn.release();
 }
 
+void qwen4_xe2_w3_gdn_get_counts(uint64_t& dec_hits, uint64_t& pf_hits, uint64_t& commit_hits) noexcept {
+    dec_hits = g_w3_gdn_dec_hits.load(std::memory_order_relaxed);
+    pf_hits = g_w3_gdn_pf_hits.load(std::memory_order_relaxed);
+    commit_hits = g_w3_gdn_commit_hits.load(std::memory_order_relaxed);
+}
+
+void qwen4_xe2_w3_gdn_invalidate() noexcept {
+    std::lock_guard<std::mutex> lk(g_gdn_mu);
+    g_gdn.synced_pos = -1;
+    g_gdn.decode_dirty = false;
+}
+
 bool qwen4_xe2_w3_prewarm_gdn(int n_gdn_layers, int Hk, int Hv, int Dv, int max_t,
                               const Qwen4W3GdnLayerDesc* layers, void* stream) noexcept {
-    if (!qwen4_xe2_w3_gdn_enabled(stream)) return false;
+    if (!qwen4_xe2_w3_gdn_decode_enabled(stream)) return false;
     if (!layers || n_gdn_layers <= 0 || Hk <= 0 || Hv < Hk || (Hv % Hk) != 0 ||
         (Dv != 64 && Dv != 128 && Dv != 256) || max_t < 1 || max_t > kGdnMaxStep)
         return false;
@@ -431,7 +447,6 @@ void qwen4_xe2_w3_gdn_flush_to_flat(float* ss_gdn_state, int64_t gdn_ord0, uint6
                            GdnUnpackToFlatKernel{g_gdn.d_states[(size_t) gi], st_flat, cv_flat, s, 0});
         }
         g_gdn.decode_dirty = false;
-        g_gdn.synced_pos = -1;
     } catch (...) {
     }
 }
@@ -440,7 +455,7 @@ bool qwen4_xe2_w3_try_gdn_decode(int gdn_idx, int n_tok, int n_embd, int Hk, int
                                  const float* xm, const uint16_t* wa_bf16, const uint16_t* wb_bf16,
                                  const float* qkv, const float* z, float eps, bool self_commit,
                                  float* y_scratch, void* xq_out, void* stream) noexcept {
-    if (!qwen4_xe2_w3_gdn_enabled(stream)) return false;
+    if (!qwen4_xe2_w3_gdn_decode_enabled(stream)) return false;
     if (!xm || !wa_bf16 || !wb_bf16 || !qkv || !z || !y_scratch || !xq_out) return false;
     if (n_tok < 1 || n_tok > kGdnMaxStep || ((uintptr_t) qkv & 63u) != 0) return false;
 
@@ -479,6 +494,7 @@ bool qwen4_xe2_w3_try_gdn_decode(int gdn_idx, int n_tok, int n_embd, int Hk, int
             q.parallel_for(sycl::nd_range<1>(global, local),
                            GdnShiftConv1Kernel{g_gdn.d_states[(size_t) gdn_idx], s});
         }
+        g_w3_gdn_dec_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     } catch (...) {
         return false;
@@ -486,7 +502,7 @@ bool qwen4_xe2_w3_try_gdn_decode(int gdn_idx, int n_tok, int n_embd, int Hk, int
 }
 
 bool qwen4_xe2_w3_gdn_commit_all(const int32_t* commit_dev, void* stream) noexcept {
-    if (!qwen4_xe2_w3_gdn_enabled(stream) || !commit_dev) return false;
+    if (!qwen4_xe2_w3_gdn_decode_enabled(stream) || !commit_dev) return false;
     std::lock_guard<std::mutex> lk(g_gdn_mu);
     if (!g_gdn.ready || !g_gdn.q || g_gdn.q != strata::q_of(stream)) return false;
     try {
@@ -500,6 +516,7 @@ bool qwen4_xe2_w3_gdn_commit_all(const int32_t* commit_dev, void* stream) noexce
         const size_t global = ((n_conv + local - 1) / local) * local;
         q.parallel_for(sycl::nd_range<1>(global, local),
                        GdnCommitConvAllKernel{g_gdn.d_states_ptr, commit_dev, s, g_gdn.n_layers});
+        g_w3_gdn_commit_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     } catch (...) {
         return false;
@@ -513,7 +530,7 @@ bool qwen4_xe2_w3_try_gdn_prefill(int gdn_idx, int Hk, int Hv, int Dv, int T,
                                   const float* norm_w, uint16_t* y_h, int ld_y, float eps,
                                   void* stream) noexcept {
     (void) gdn_idx;
-    if (!qwen4_xe2_w3_gdn_enabled(stream)) return false;
+    if (!qwen4_xe2_w3_gdn_prefill_enabled(stream)) return false;
     if (!state_flat || !conv_flat || !qkv || !ab || !z || !conv_w || !dt_bias || !ssm_a || !norm_w || !y_h)
         return false;
     if (T < 1 || Hk <= 0 || Hv < Hk || (Hv % Hk) != 0 || (Dv != 64 && Dv != 128 && Dv != 256) ||
@@ -588,6 +605,7 @@ bool qwen4_xe2_w3_try_gdn_prefill(int gdn_idx, int Hk, int Hv, int Dv, int T,
         const size_t conv_global = ((out_elems + local - 1) / local) * local;
         q.parallel_for(sycl::nd_range<1>(conv_global, local),
                        F32ToF16StridedKernel{g_gdn.d_pf_out, y_h, T, D, ld_y});
+        g_w3_gdn_pf_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     } catch (...) {
         return false;

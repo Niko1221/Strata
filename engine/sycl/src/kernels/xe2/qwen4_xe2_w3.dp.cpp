@@ -21,6 +21,7 @@ namespace {
 }  // namespace
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,8 +32,15 @@ namespace {
 namespace strata::kernels {
 
 void qwen4_xe2_w3_gdn_release_internal() noexcept;
+void qwen4_xe2_w3_gdn_get_counts(uint64_t& dec_hits, uint64_t& pf_hits, uint64_t& commit_hits) noexcept;
 
 namespace {
+
+std::atomic<uint64_t> g_w3_moe_hits{0};
+std::atomic<uint64_t> g_w3_iq_dpas_hits{0};
+std::atomic<uint64_t> g_w3_norm3_hits{0};
+std::atomic<uint64_t> g_w3_jobs_hits{0};
+std::atomic<uint64_t> g_w3_kvpack_hits{0};
 
 using namespace strata::xe2;
 
@@ -298,13 +306,32 @@ bool qwen4_xe2_w3_compiled() noexcept { return true; }
 bool qwen4_xe2_w3_supported(void* stream) noexcept { return is_bmg_stream(stream); }
 
 bool qwen4_xe2_w3_moe_enabled(void* stream) noexcept {
-    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_MOE");
+    // Default OFF on Arc Pro B70: even with xe2_sync.hpp atomic-load fix, graph-captured strata.exe hits
+    // UR_RESULT_ERROR_DEVICE_LOST on Q4_K_S warmup; keep Wave-2 qwen4_grouped_merge_down default-ON.
+    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_MOE", "STRATA_B70_W3", false);
 }
 bool qwen4_xe2_w3_gdn_enabled(void* stream) noexcept {
-    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_GDN");
+    // Default OFF on Arc Pro B70: Qwen4 SYCL already ships default-ON Battlemage ESIMD dense_gdn() + qwen4_gdn_mixer_c16.
+    // Real-silicon Q4_K_S A/B proved W3_GDN_DEC regresses decode -5.7% plain (98.5->92.9) / -7.0% DF2 (125.6->116.8) /
+    // -20.3% partial-VRAM DF2 (62.7->50.0), and W3_GDN_PF regresses 2K PP -4.2% (5114.9->4900.7) + diverges at tok 1.
+    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_GDN", "STRATA_B70_W3", false);
+}
+bool qwen4_xe2_w3_gdn_decode_enabled(void* stream) noexcept {
+    if (!is_bmg_stream(stream)) return false;
+    if (const char* v = std::getenv("STRATA_B70_W3_GDN_DECODE"); v != nullptr && v[0] != '\0')
+        return v[0] != '0';
+    return flag_on("STRATA_B70_W3_GDN", "STRATA_B70_W3", false);
+}
+bool qwen4_xe2_w3_gdn_prefill_enabled(void* stream) noexcept {
+    if (!is_bmg_stream(stream)) return false;
+    if (const char* v = std::getenv("STRATA_B70_W3_GDN_PREFILL"); v != nullptr && v[0] != '\0')
+        return v[0] != '0';
+    return flag_on("STRATA_B70_W3_GDN", "STRATA_B70_W3", false);
 }
 bool qwen4_xe2_w3_iq_dpas_enabled(void* stream) noexcept {
-    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_IQ_DPAS");
+    // Promoted default-ON on Arc Pro B70: raw IQ2/IQ3 DPAS prefill (M>=64) delivers +35%..+84% (up to 126.3 TF),
+    // 0 B spills at GRF128, rel_l2 <= 3.7e-7, and 0 overhead on Q8_0-trunk models (4854.2 -> 4905.4 PP on Q3_K_XXS).
+    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_IQ_DPAS", "STRATA_B70_W3", true);
 }
 bool qwen4_xe2_w3_gemm_jobs_enabled(void* stream) noexcept {
     // Default OFF on Arc Pro B70: W3_JOBS regressed plain decode TG by -5.7% (98.3 -> 92.7 t/s) on 8K GSQ-RCO Q4_K_S,
@@ -312,14 +339,48 @@ bool qwen4_xe2_w3_gemm_jobs_enabled(void* stream) noexcept {
     return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_JOBS", "STRATA_B70_W3", false);
 }
 bool qwen4_xe2_w3_rmsnorm_q81_enabled(void* stream) noexcept {
-    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_RMSNORM_Q81");
+    // Promoted default-ON on Arc Pro B70: fused RMSNorm + Q8_1 quantize (0 B spills, rel_l2=6.4e-8, 7.8 us),
+    // verified +0.7% MTP decode (134.7 -> 135.7 t/s, identical 36/81 acceptance) on real B70 Q4_K_S.
+    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_RMSNORM_Q81", "STRATA_B70_W3", true);
 }
 bool qwen4_xe2_w3_kvpack_enabled(void* stream) noexcept {
     // Verified on live Arc Pro B70: +2.4% decode (200.2 -> 205.1 t/s), +6.8% combined with W3_JOBS (213.8 t/s), 64/64 exact, 0 B spills.
     return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_QKV_ROPE_KV", "STRATA_B70_W3", true);
 }
 bool qwen4_xe2_w3_l0_replay_enabled(void* stream) noexcept {
-    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_L0_REPLAY", nullptr);
+    // Default OFF on Arc Pro B70: raw L0 zeCommandListImmediateAppendCommandListsExp hangs Windows WDDM driver;
+    // SYCL command_graph is already default-ON (5.86x issue speedup, 0 hangs).
+    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_L0_REPLAY", nullptr, false);
+}
+
+void qwen4_xe2_w3_print_startup_features(void* stream) noexcept {
+    const bool bmg = is_bmg_stream(stream);
+    std::fprintf(stderr,
+                 "QWEN4_SYCL_ACTIVE_FEATURES bmg=%d w3_moe=%d w3_gdn_dec=%d w3_gdn_pf=%d w3_iq_dpas=%d w3_norm3=%d w3_kvpack=%d w3_jobs=%d w3_l0_replay=%d\n",
+                 bmg ? 1 : 0,
+                 qwen4_xe2_w3_moe_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gdn_decode_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gdn_prefill_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_iq_dpas_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_rmsnorm_q81_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_kvpack_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_gemm_jobs_enabled(stream) ? 1 : 0,
+                 qwen4_xe2_w3_l0_replay_enabled(stream) ? 1 : 0);
+}
+
+void qwen4_xe2_w3_print_dispatch_stats() noexcept {
+    uint64_t gdn_dec = 0, gdn_pf = 0, gdn_com = 0;
+    qwen4_xe2_w3_gdn_get_counts(gdn_dec, gdn_pf, gdn_com);
+    std::fprintf(stderr,
+                 "QWEN4_SYCL_W3_DISPATCH_STATS w3_moe=%llu w3_gdn_dec=%llu w3_gdn_pf=%llu w3_gdn_commit=%llu w3_iq_dpas=%llu w3_norm3=%llu w3_kvpack=%llu w3_jobs=%llu\n",
+                 (unsigned long long) g_w3_moe_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) gdn_dec,
+                 (unsigned long long) gdn_pf,
+                 (unsigned long long) gdn_com,
+                 (unsigned long long) g_w3_iq_dpas_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_norm3_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_kvpack_hits.load(std::memory_order_relaxed),
+                 (unsigned long long) g_w3_jobs_hits.load(std::memory_order_relaxed));
 }
 
 bool qwen4_xe2_w3_moe_pair_supported(int gu_type, int d_type) noexcept {
@@ -490,6 +551,11 @@ bool qwen4_xe2_w3_layer_ready(int layer, int gu_type, int d_type, int n_tok, int
 }
 
 void qwen4_xe2_w3_release() noexcept {
+    static std::atomic<bool> printed{false};
+    if (!printed.exchange(true, std::memory_order_relaxed)) {
+        qwen4_xe2_w3_print_dispatch_stats();
+        std::fflush(stderr);
+    }
     {
         std::lock_guard<std::mutex> lk(g_w3_mu);
         g_w3.release();
@@ -542,6 +608,7 @@ bool qwen4_xe2_w3_try_moe_layer(int layer, int gu_type, int d_type, int n_tok, i
         const size_t global = ((total + local - 1) / local) * local;
         q.parallel_for(sycl::nd_range<1>(global, local),
                        WriteOutWithSharedKernel{g_w3.d_y, shared_out, shared_gate, out_bo, n_tok, n_embd});
+        g_w3_moe_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     } catch (...) {
         return false;
@@ -574,11 +641,11 @@ bool qwen4_xe2_w3_try_iq_gemm(int quant_type, const uint8_t* w_raw, const float*
         quantize2<Q4_K>(q, ActArgs{x_f32, g_w3.d_iq_act, M, K});
         const IqArgs args{w_raw, g_w3.d_iq_act, y_f32, M, N, K, tbl};
         switch (quant_type) {
-            case kQtIQ2XS:  iq_gemm<RawIQ2_XS>(q, plan_iq<RawIQ2_XS>(M, N, K, cores), args); return true;
-            case kQtIQ3XXS: iq_gemm<RawIQ3_XXS>(q, plan_iq<RawIQ3_XXS>(M, N, K, cores), args); return true;
-            case kQtIQ3S:   iq_gemm<RawIQ3_S>(q, plan_iq<RawIQ3_S>(M, N, K, cores), args); return true;
-            case kQtIQ2S:   iq_gemm<RawIQ2_S>(q, plan_iq<RawIQ2_S>(M, N, K, cores), args); return true;
-            case kQtIQ2XXS: iq_gemm<RawIQ2_XXS>(q, plan_iq<RawIQ2_XXS>(M, N, K, cores), args); return true;
+            case kQtIQ2XS:  iq_gemm<RawIQ2_XS>(q, plan_iq<RawIQ2_XS>(M, N, K, cores), args); g_w3_iq_dpas_hits.fetch_add(1, std::memory_order_relaxed); return true;
+            case kQtIQ3XXS: iq_gemm<RawIQ3_XXS>(q, plan_iq<RawIQ3_XXS>(M, N, K, cores), args); g_w3_iq_dpas_hits.fetch_add(1, std::memory_order_relaxed); return true;
+            case kQtIQ3S:   iq_gemm<RawIQ3_S>(q, plan_iq<RawIQ3_S>(M, N, K, cores), args); g_w3_iq_dpas_hits.fetch_add(1, std::memory_order_relaxed); return true;
+            case kQtIQ2S:   iq_gemm<RawIQ2_S>(q, plan_iq<RawIQ2_S>(M, N, K, cores), args); g_w3_iq_dpas_hits.fetch_add(1, std::memory_order_relaxed); return true;
+            case kQtIQ2XXS: iq_gemm<RawIQ2_XXS>(q, plan_iq<RawIQ2_XXS>(M, N, K, cores), args); g_w3_iq_dpas_hits.fetch_add(1, std::memory_order_relaxed); return true;
             default: return false;
         }
     } catch (...) {
@@ -632,6 +699,7 @@ bool qwen4_xe2_w3_try_rmsnorm_q8_1(float* x_inout, const float* add0, const floa
         a.weight = weight; a.v = v_out; a.act = static_cast<uint8_t*>(q8_1_out);
         a.M = M; a.K = K; a.streams = 1; a.tok_step = 1; a.eps = eps;
         norm3<Act::Q8_0>(q, Out3::Q8_1, a);
+        g_w3_norm3_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     } catch (...) {
         return false;
@@ -775,7 +843,9 @@ bool qwen4_xe2_w3_try_gemm_jobs(int quant_type, const Qwen4W3GemmJob* jobs, int 
         else quantize2<Q4_K>(q, ActArgs{x_f32, g_w3.d_jobs_act, M, K});
 
         const Gemm2Jobs desc{hit->d_jobs, hit->d_place, tbl};
-        return launch_gemm2_jobs_qt(q, quant_type, hit->plan, desc, hit->groups);
+        const bool ok = launch_gemm2_jobs_qt(q, quant_type, hit->plan, desc, hit->groups);
+        if (ok) g_w3_jobs_hits.fetch_add(1, std::memory_order_relaxed);
+        return ok;
     } catch (...) {
         return false;
     }
@@ -840,6 +910,7 @@ bool qwen4_xe2_w3_try_kvpack_q(const float* q_in, int q_tok, int q_head, const f
         a.pos = pos_dev;
         a.qo = q_out;
         kvpack<KvF16>(q, a);
+        g_w3_kvpack_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     } catch (...) {
         return false;
