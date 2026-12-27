@@ -35,6 +35,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "cuda_sm52_gaps.hpp"   // atomicAdd(double*, double) is not declared below sm_60; no-op on sm_60+
 
 #include <algorithm>
 #include <cmath>

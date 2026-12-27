@@ -20,6 +20,7 @@
 #include "ink_sm120_cfg.cuh"
 #include "ink_iq_grids.cuh"
 #include "ink_tail_skip.cuh"
+#include "../../kernels/cuda/cuda_sm52_gaps.hpp"   // __hfma2 and atomicAdd(double*, double) are not declared for sm_52; no-op on sm_60+
 
 #if defined(__CUDACC__)
 #include <mma.h>

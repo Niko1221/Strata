@@ -15,6 +15,7 @@
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "../../kernels/cuda/cuda_sm52_gaps.hpp"   // __hfma2 is not declared below sm_53; no-op on sm_53+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>

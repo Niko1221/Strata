@@ -22,6 +22,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "cuda_sm52_gaps.hpp"      // __hfma2 is not declared below sm_53 (GM204); no-op on sm_53+
 
 #include <cfloat>
 #include <cmath>
