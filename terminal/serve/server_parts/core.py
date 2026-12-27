@@ -298,7 +298,8 @@ def markup_names(text: str) -> list[str]:
     return out
 
 
-def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None, *, form: str = "xml") -> str:
+def tool_retry_note(reason: str, names: list[str], declared: list[str], near: str | None, *, form: str = "xml",
+                    hytk_suffix: str = ":opensource") -> str:
     """(a): the user-turn note the one retry reads: why the call was not run, the declared tools, the hint."""
     what = {"rejected": "it names " + ", ".join(f"`{x}`" for x in names) + ", which is not one of the tools you can call",
             "cut_off": "it was cut off before its end",
@@ -312,7 +313,8 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
     elif form == "inkling":
         example = 'TOOL_NAME<|content_invoke_tool_json|>{"name": "TOOL_NAME", "args": {"PARAMETER_NAME": "value"}}<|end_message|>\n'
     elif form == "hy4":
-        example = '<tool_calls:opensource><tool_call:opensource>TOOL_NAME<arg_key:opensource>PARAMETER_NAME</arg_key:opensource><arg_value:opensource>value</arg_value:opensource></tool_call:opensource></tool_calls:opensource>\n'
+        s = hytk_suffix
+        example = f'<tool_calls{s}><tool_call{s}>TOOL_NAME<arg_key{s}>PARAMETER_NAME</arg_key{s}><arg_value{s}>value</arg_value{s}></tool_call{s}></tool_calls{s}>\n'
     else:
         example = f"{CALL_START}\n{FUNC_START}TOOL_NAME>\n<parameter=PARAMETER_NAME>\nvalue\n</parameter>\n{FUNC_END}\n{CALL_END}\n"
     return (f"[Strata server] Your last reply ended with a tool call that was not run: {what}.{hint} The tools you can "

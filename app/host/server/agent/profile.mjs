@@ -25,6 +25,7 @@ import { standardPreset } from './preset.mjs';
 import { validMcpName } from '../mcp-names.mjs';
 import { BUDGETS, isPrivateHost } from './llm-shape.mjs';
 import { DDG_PROVIDER_ID } from '../web-search-ddg.mjs';
+import { isHy41TwoLevelInstance, isHy41TwoLevelModel } from '../hy4.mjs';
 
 const PROTOCOL = { 'openai-chat': 'openai-completions', 'openai-responses': 'openai-responses', anthropic: 'anthropic-messages' };
 
@@ -237,8 +238,10 @@ export function compactionThreshold(context, outputBudget, env = process.env) {
 export const LOCAL_EFFORTS = Object.freeze({ off: null, low: 'low', medium: 'medium', high: 'high', max: 'high' });
 /** Thinking levels for Tencent Hy4-Flash (legacy .strata): Off, High (default), Max (passes max through to strata-hy4's max reasoning budget). */
 export const HY4_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'high', medium: 'high', high: 'high', max: 'max' });
-/** Thinking levels for Tencent Hy4.1-Flash GGUF: Off, Low, High (default), Max (chat_template.jinja supports no_think/low/high/max). */
+/** Thinking levels for Tencent Hy4.1-Flash GGUF (AngelSlim 4-level template: no_think/low/high/max). */
 export const HY41_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'low', medium: 'high', high: 'high', max: 'max' });
+/** Thinking levels for official Tencent / ISTA-DASLab GSQ-RCO / Xylolabs Hy4.1-Flash (2-level template: no_think/high). */
+export const HY41_OFFICIAL_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'high', medium: 'high', high: 'high', max: 'high' });
 /** Inkling-2-Mini thinks (0.2.21). The server's levels: none/off 0, minimal 0.1, low 0.2, medium 0.7, high 0.9, xhigh and max 0.99. The menu's words go through as they are (Off sends enable_thinking false and no effort), Max as "max" (the other local models' server maps Max to high). */
 export const INKLING_LOCAL_EFFORTS = Object.freeze({ off: null, low: 'low', medium: 'medium', high: 'high', max: 'max' });
 /** Ling-3.2-Air has no thinking levels: Off sends none, every other word of the menu thinks ("high" is the one word that goes through). Thinking is off in a chat that never chose (the model's own default of this app). */
@@ -276,7 +279,9 @@ export function connectionReasoningFormat(conn) {
 export function connectionReasoningEfforts(conn, model) {
   const format = connectionReasoningFormat(conn);
   if (model.reasoning === false || (model.reasoning !== true && conn.reasoningFormat !== format)) return null;
-  if (/^hy4\.1-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort' || format === 'responses')) return HY41_LOCAL_EFFORTS;
+  if (/^hy4\.1-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort' || format === 'responses')) {
+    return isHy41TwoLevelModel(model?.id) ? HY41_OFFICIAL_LOCAL_EFFORTS : HY41_LOCAL_EFFORTS;
+  }
   if (/^hy4-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort' || format === 'responses')) return HY4_LOCAL_EFFORTS;
   switch (format) {
     case 'strata': return isQwen4ModelId(model.id) ? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS;
@@ -389,6 +394,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     const context = inst.context ?? 32768;
     const isInklingModel = inst.arch === 'inkling2_loop' || /^inkling-2-mini/i.test(String(inst.modelId ?? ''));
     const isHy41Model = inst.arch === 'hy4-flash' || /^hy4\.1-flash/i.test(String(inst.modelId ?? ''));
+    const isHy41TwoLevel = isHy41Model && isHy41TwoLevelInstance(inst);
     const isHy4Model = inst.arch === 'hy4flash' || /^hy4-flash/i.test(String(inst.modelId ?? ''));
     const isLingModel = inst.arch === 'ling32' || /^ling-3\.2-air/i.test(String(inst.modelId ?? ''));
     const isQwen4Model = ['qwen4exp_q4_lite', 'qwen4exp', 'qwen4'].includes(String(inst.arch ?? '').toLowerCase()) || isQwen4ModelId(inst.modelId);
@@ -412,13 +418,13 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
         id: inst.modelId, name: inst.label || inst.modelId, contextWindow: context, maxTokens: localOutputBudget(context),
         input: inst.vision ? ['text', 'image'] : ['text'],
         reasoning: true,
-        reasoningEfforts: isDsv41Model ? DSV41_LOCAL_EFFORTS : isGlimmerModel ? GLIMMER_LOCAL_EFFORTS : isNemoModel ? NEMOCHONK_LOCAL_EFFORTS : isHy41Model ? HY41_LOCAL_EFFORTS : isHy4Model ? HY4_LOCAL_EFFORTS : isInklingModel ? INKLING_LOCAL_EFFORTS : isLingModel ? LING32_LOCAL_EFFORTS : isQwen4Model ? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS,
+        reasoningEfforts: isDsv41Model ? DSV41_LOCAL_EFFORTS : isGlimmerModel ? GLIMMER_LOCAL_EFFORTS : isNemoModel ? NEMOCHONK_LOCAL_EFFORTS : isHy41TwoLevel ? HY41_OFFICIAL_LOCAL_EFFORTS : isHy41Model ? HY41_LOCAL_EFFORTS : isHy4Model ? HY4_LOCAL_EFFORTS : isInklingModel ? INKLING_LOCAL_EFFORTS : isLingModel ? LING32_LOCAL_EFFORTS : isQwen4Model ? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS,
       }],
     };
     addCompaction(route, inst.modelId, context, localOutputBudget(context));
     slots = Math.max(slots, Number.isFinite(inst.slots) && inst.slots >= 1 ? Math.floor(inst.slots) : 1);
-    const shaped = addShaped(route, providers[route], inst.baseUrl, (isHy4Model || isHy41Model) ? { hy4: true, hy41: isHy41Model } : null);
-    routes.push({ route, fp: fingerprint(providers[route], env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, drafter: inst.drafter ?? null, reasoningLoopRecovery: inst.reasoningLoopRecovery === true, ...(shaped ? { shaped } : {}) });
+    const shaped = addShaped(route, providers[route], inst.baseUrl, (isHy4Model || isHy41Model) ? { hy4: true, hy41: isHy41Model, ...(isHy41TwoLevel ? { hy41TwoLevel: true } : {}) } : null);
+    routes.push({ route, fp: fingerprint(providers[route], env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, drafter: inst.drafter ?? null, reasoningLoopRecovery: inst.reasoningLoopRecovery === true, ...(isHy41TwoLevel ? { hy41TwoLevel: true } : {}), ...(shaped ? { shaped } : {}) });
   });
 
   connections.forEach(conn => {

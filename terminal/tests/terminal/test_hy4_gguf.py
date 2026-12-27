@@ -63,7 +63,7 @@ class Data(unittest.TestCase):
             self.assertEqual(hy4_gguf.FILES[s2], (hy4_gguf.SHARD2_BYTES, hy4_gguf.SHARD2_SHA256))
         # All 4 official ISTA-DASLab GSQ-RCO builds share the exact same BF16 Engram + Q8 DFly2.1 + zero-collision Vision
         self.assertEqual(hy4_gguf.GSQ_RCO_REPO, "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF")
-        self.assertEqual(hy4_gguf.GSQ_RCO_REVISION, "35c55e528a719867ca57cf156c9ec5708d230a46")
+        self.assertEqual(hy4_gguf.GSQ_RCO_REVISION, "d889a8ef40bc02a08db0719920607c095de81541")
         for b in hy4_gguf.GSQ_RCO_ORDER:
             self.assertEqual(hy4_gguf.files_of(b), [
                 hy4_gguf.GSQ_RCO_BUILDS[b]["file"],
@@ -101,15 +101,15 @@ class Data(unittest.TestCase):
 
     def test_sizes_and_the_default(self):
         self.assertEqual(hy4_gguf.ANGELSLIM_ORDER, ("IQ2_CH", "IQ2_AH", "Q4_K_M"))
-        self.assertEqual(hy4_gguf.GSQ_RCO_ORDER, ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K"))
+        self.assertEqual(hy4_gguf.GSQ_RCO_ORDER, ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-Q3_K_S"))
         self.assertEqual(hy4_gguf.ORDER, (*hy4_gguf.GSQ_RCO_ORDER, *hy4_gguf.ANGELSLIM_ORDER, *hy4_gguf.XYLOLABS_ORDER))
         self.assertEqual(hy4_gguf.DEFAULT_BUILD, "IQ2_CH")
         comp_bytes = hy4_gguf.DFLY_BYTES + hy4_gguf.VISION_BYTES
         gsq_comp_bytes = hy4_gguf.GSQ_RCO_ENGRAM_BYTES + hy4_gguf.GSQ_RCO_DFLY_BYTES + hy4_gguf.VISION_BYTES
         self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-IQ2_XXS"), round((44_406_053_824 + gsq_comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-IQ2_S"), round((54_102_711_232 + gsq_comp_bytes) / 1e9, 1))
-        self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-Q3_K_XXS"), round((58_929_880_000 + gsq_comp_bytes) / 1e9, 1))
-        self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-Q3_K"), round((68_667_235_264 + gsq_comp_bytes) / 1e9, 1))
+        self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-Q2_K_XL"), round((58_929_880_000 + gsq_comp_bytes) / 1e9, 1))
+        self.assertEqual(hy4_gguf.download_gb("GSQ-RCO-Q3_K_S"), round((68_667_235_264 + gsq_comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.download_gb("IQ2_CH"), round((62_736_392_224 + 63_360_616_128 + comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.download_gb("IQ2_AH"), round((71_635_656_736 + 63_360_616_128 + comp_bytes) / 1e9, 1))
         self.assertEqual(hy4_gguf.download_gb("Q4_K_M"), round((104_986_517_536 + 63_360_616_128 + comp_bytes) / 1e9, 1))
@@ -117,8 +117,10 @@ class Data(unittest.TestCase):
         self.assertEqual(hy4_gguf.canonical("gsq-rco-iq2_xxs"), "GSQ-RCO-IQ2_XXS")
         self.assertEqual(hy4_gguf.canonical("GSQ-RCO-2.25"), "GSQ-RCO-IQ2_XXS")
         self.assertEqual(hy4_gguf.canonical("GSQ-RCO-2.75"), "GSQ-RCO-IQ2_S")
-        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-3.0"), "GSQ-RCO-Q3_K_XXS")
-        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-3.5"), "GSQ-RCO-Q3_K")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-3.0"), "GSQ-RCO-Q2_K_XL")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-Q3_K_XXS"), "GSQ-RCO-Q2_K_XL")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-3.5"), "GSQ-RCO-Q3_K_S")
+        self.assertEqual(hy4_gguf.canonical("GSQ-RCO-Q3_K"), "GSQ-RCO-Q3_K_S")
         self.assertEqual(hy4_gguf.canonical("iq2_ch"), "IQ2_CH")
         self.assertEqual(hy4_gguf.canonical("iq2_ah"), "IQ2_AH")
         self.assertEqual(hy4_gguf.canonical("q4_k_m"), "Q4_K_M")
@@ -208,8 +210,8 @@ class Catalog(unittest.TestCase):
             self.assertEqual(list(by), list(hy4_gguf.ORDER), hw)
             self.assertEqual(by["GSQ-RCO-IQ2_XXS"]["id"], "hy4-flash-gsq-rco-iq2_xxs")
             self.assertEqual(by["GSQ-RCO-IQ2_S"]["id"], "hy4-flash-gsq-rco-iq2_s")
-            self.assertEqual(by["GSQ-RCO-Q3_K_XXS"]["id"], "hy4-flash-gsq-rco-q3_k_xxs")
-            self.assertEqual(by["GSQ-RCO-Q3_K"]["id"], "hy4-flash-gsq-rco-q3_k")
+            self.assertEqual(by["GSQ-RCO-Q2_K_XL"]["id"], "hy4-flash-gsq-rco-q2_k_xl")
+            self.assertEqual(by["GSQ-RCO-Q3_K_S"]["id"], "hy4-flash-gsq-rco-q3_k_s")
             self.assertTrue(by["GSQ-RCO-IQ2_XXS"]["hy4"]["gsq_rco"])
             self.assertEqual(by["GSQ-RCO-IQ2_XXS"]["hy4"]["engram_gb"], 126.7)
             self.assertEqual(by["GSQ-RCO-IQ2_XXS"]["hy4"]["dfly_file"], hy4_gguf.GSQ_RCO_DFLY_FILE)

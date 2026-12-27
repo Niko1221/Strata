@@ -93,9 +93,15 @@ class ChatTemplate:
             or "<tool_call:6124c78e>" in self.source
             or "<tool_call:opensource>" in self.source
         )
-        # Official Hy4 templates vary across releases ({high, no_think}, {max, high, no_think}, {max, high, low, no_think}).
-        self._hy4_supports_max = self._is_hy4 and ("'max'" in self.source or '"max"' in self.source)
-        self._hy4_supports_low = self._is_hy4 and ("'low'" in self.source or '"low"' in self.source)
+        # Official Hy4 templates vary across releases ({no_think, high}, {no_think, high, max}, {no_think, low, high, max}).
+        # Parse the template's exact `reasoning_effort not in [...]` allowlist rather than scanning bare substrings.
+        if self._is_hy4:
+            from serve import hy4_dialect as _hy4_dialect
+            self.hy4_efforts = _hy4_dialect.detect_allowed_efforts(self.source)
+        else:
+            self.hy4_efforts = ()
+        self._hy4_supports_max = "max" in self.hy4_efforts
+        self._hy4_supports_low = "low" in self.hy4_efforts
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         tool_format = _toolformat.tool_format(self.source)
@@ -382,9 +388,9 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
-EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+EFFORT_HY4_FLASH = {"none": None, "off": None, "disabled": None, "false": None,
               "no_think": None,
-              "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
+              "minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
               "maximum": "max"}
 EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": "low", "disabled": None, "false": None,
                    "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max",
@@ -524,7 +530,7 @@ def thinking_enabled(kwargs: dict) -> bool:
     if _FAMILY == "nemochonk":                               # no [MODEL_SETTINGS] block (and the empty thinking in the prompt) is thinking off
         from serve import nemochonk_dialect
         return nemochonk_dialect.wants_thinking(kwargs)
-    return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
+    return kwargs.get("enable_thinking") is not False and not (_FAMILY in ("hy4-flash", "hy4") and kwargs.get("reasoning_effort") == "no_think")
 
 
 def _has_image(content) -> bool:
@@ -1096,6 +1102,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         kwargs = dict(_OFF_KWARGS)
     if _FAMILY == "qwen4":
         kwargs.update(custom_template_kwargs(ctk))
+    if _FAMILY in ("hy4-flash", "hy4") and "add_vision_id" in ctk:
+        kwargs["add_vision_id"] = _flag(ctk["add_vision_id"])
     kwargs.update(preserve_kwargs(req.get("chat_template_kwargs")))
     messages = _env_to_user(_late_system_to_user(messages))
     mark_continuation(messages, req)

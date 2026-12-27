@@ -6031,8 +6031,9 @@ INKLING_ANSWER_OPENER = "<|message_model|><|content_text|>"     # what opens the
 class RawCompletionParser:
     """Preserve generated text; track only the end of reasoning for an explicit budget."""
 
-    def __init__(self, thinking):
+    def __init__(self, thinking, think_end: str = THINK_END):
         self.state = "reasoning" if thinking else "content"
+        self.think_end = think_end or THINK_END
         self.buf = ""
         self.pending = []
         self.rescued = self.refused = self.unread = 0
@@ -6044,14 +6045,14 @@ class RawCompletionParser:
     def feed(self, delta):
         if self.state == "reasoning":
             text = self.buf + delta
-            if THINK_END in text:
+            if self.think_end in text:
                 self.state, self.buf = "content", ""
             else:
                 # Hold only a possible split closing tag for budget boundary checks, not output.
                 self.buf = ""
-                for size in range(1, len(THINK_END)):
-                    if text.endswith(THINK_END[:size]):
-                        self.buf = THINK_END[:size]
+                for size in range(1, len(self.think_end)):
+                    if text.endswith(self.think_end[:size]):
+                        self.buf = self.think_end[:size]
         return [Event("content", delta)] if delta else []
 
     def finish(self, reason=None):
@@ -6246,7 +6247,13 @@ class Service:
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + inkling_kind.literal_tags(tokenizer))
         self.family = None                            # the model family: set_family() below (None: the Qwen form)
         self.parser_cls = parser_for_template(getattr(template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
-        self.think_end = nemochonk_dialect.THINK_CLOSE if self.nemochonk else THINK_END
+        if self.nemochonk:
+            self.think_open, self.think_end = nemochonk_dialect.THINK_OPEN, nemochonk_dialect.THINK_CLOSE
+        elif getattr(template, "_is_hy4", False):
+            _hy_s = hy4_dialect.detect_suffix(getattr(template, "source", "") or "")
+            self.think_open, self.think_end = f"<think{_hy_s}>", f"</think{_hy_s}>"
+        else:
+            self.think_open, self.think_end = "<think>", THINK_END
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -6274,10 +6281,16 @@ class Service:
                       "tool calls and the thinking split will not be parsed", flush=True)
             else:
                 hytk.configure(suffix)
-                self.think_end = hytk.Markers(suffix).think_close
+                markers = hytk.Markers(suffix)
+                self.think_open = markers.think_open
+                self.think_end = markers.think_close
                 self.parser_cls = hytk.HyOutputParser
                 self._force_text = hytk.to_hy_force
                 print(f"[strata] hy4-flash markers: suffix {suffix!r} (read from the chat template)", flush=True)
+        elif family == "hy4":
+            suffix = hy4_dialect.detect_suffix(getattr(self.template, "source", "") or "")
+            self.think_open = f"<think{suffix}>"
+            self.think_end = f"</think{suffix}>"
             # The turn ends on the template's own hy_end, which is this model's eos (plus <｜hy_EOT｜> 120008 and tagged literals).
             eos = (getattr(self.tok, "special_ids", None) or {}).get("eos", None)
             hy_ends = hy4_kind.end_ids(self.tok) if hasattr(self.tok, "encode") else set()
@@ -7560,7 +7573,7 @@ class Service:
             # chat_template_kwargs keeps it (both names are checked, as the templates accept either).
             ctk = req.get("chat_template_kwargs")
             ctk = dict(ctk) if isinstance(ctk, dict) else {}
-            if "preserve_thinking" not in ctk and "preserve_reasoning" not in ctk:
+            if "preserve_thinking" not in ctk and "preserve_reasoning" not in ctk and "preserved_thinking" not in ctk:
                 ctk["preserve_thinking"] = keep
                 req["chat_template_kwargs"] = ctk
         if effort:
@@ -7767,6 +7780,8 @@ class Service:
             engine["nemochonk"] = nemochonk_kind.stats_view(getattr(self.engine, "info", None), getattr(self.engine, "last", None), getattr(self.engine, "stat", None), self.totals)
         if getattr(self.vision, "cpu_note", None):         # the card had no room for the picture reader: the Terminal says so in its summary
             engine["vision_note"] = self.vision.cpu_note
+        if getattr(self.template, "hy4_efforts", ()):
+            engine["reasoning_efforts"] = list(self.template.hy4_efforts)
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
@@ -7984,7 +7999,7 @@ class Service:
         prompt = (self.render_continuation(marked, marked_tools, kwargs) if continuation_of(messages)
                   else self.render_prompt(marked, marked_tools, kwargs))
         # Check before restoring literal tags from user text and before tokenization.
-        closed = prompt.rstrip().endswith(THINK_END)
+        closed = prompt.rstrip().endswith(self.think_end)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -8017,7 +8032,7 @@ class Service:
             raise ValueError("this server was started without the vision encoder (run setup again and choose "
                              "'vision'), so it cannot read images")
         images = self._fetch_images(images, fetched, cancel)
-        if count_only and isinstance(self.vision, ds_pictures.DsPictures):
+        if count_only and isinstance(self.vision, (Hy4FlashPictures, ds_pictures.DsPictures)):
             pictures = [Vision.load(src) if isinstance(src, str) else src for src in images]
             ids, _ = self.vision.build(ids, pictures, count_only=True)
             return ids, []
@@ -8169,7 +8184,8 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
-        keep_hist = (kwargs.get("preserve_thinking") is not False and kwargs.get("preserve_reasoning") is not False)
+        keep_hist = (kwargs.get("preserve_thinking") is not False and kwargs.get("preserve_reasoning") is not False
+                     and kwargs.get("preserved_thinking") is not False)
         # #11459: internal MCP rounds reuse the request event and do not always pass req.
         scope = getattr(cancel, "_strata_reasoning_scope", None)
         if scope is None:
@@ -8818,7 +8834,7 @@ class Service:
         landing = soft_landing_plan(budget, max_new) if (not raw and thinking and self.reasoning_soft_landing) else None
         noted = False                                   # the landing note was written
         if raw:
-            parser = RawCompletionParser(thinking)
+            parser = RawCompletionParser(thinking, think_end=self.think_end)
         elif not parse_tools:            # #8649 / #7546 tool_choice "none": no call is read at all - no tools given to the parser
             parser = self.parser_cls(thinking=thinking, tools=None, stream_tools=True, recover=False,
                                      declared_only=True, deferred=False, parse_tools=False)
@@ -9408,19 +9424,33 @@ class Service:
                             parser_done = True
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
                             if dead is not None:
+                                from serve import hytk as _hytk
                                 names = [x for x in markup_names(hold.text) if x not in declared]
                                 kind = "rejected" if names else dead[1]
                                 near = closest_declared(names[0], declared) if names else None
                                 retry_form = ("inkling" if self.parser_cls is InklingOutputParser
-                                              else "hy4" if self.parser_cls is Hy4OutputParser
+                                              else "hy4" if self.parser_cls in (Hy4OutputParser, _hytk.HyOutputParser)
                                               else "nemochonk" if self.family == "nemochonk"
                                               else "json" if issubclass(self.parser_cls, JsonOutputParser)
                                               else "xml")
-                                note = tool_retry_note(kind, names[:3], declared, near, form=retry_form)
+                                hy_suffix = (_hytk.HyOutputParser.markers.suffix
+                                             if self.parser_cls is _hytk.HyOutputParser
+                                             else hy4_dialect.detect_suffix(getattr(self.template, "source", "") or ""))
+                                note = tool_retry_note(kind, names[:3], declared, near, form=retry_form,
+                                                       hytk_suffix=hy_suffix)
                                 if self.inkling:
                                     extra = self.tok.encode(
                                         inkling_dialect.END_MSG + "<|message_user|><|content_text|>" + note
                                         + inkling_dialect.END_MSG + inkling_dialect.MSG_MODEL + (forced_text or ""),
+                                        parse_special=True,
+                                    )
+                                elif retry_form == "hy4":
+                                    extra = self.tok.encode(
+                                        f"<｜hy_end{hy_suffix}｜><｜hy_start{hy_suffix}｜>user<｜hy_middle{hy_suffix}｜>"
+                                        + note
+                                        + f"<｜hy_end{hy_suffix}｜><｜hy_start{hy_suffix}｜>assistant<｜hy_middle{hy_suffix}｜>"
+                                        + f"<think{hy_suffix}></think{hy_suffix}>"
+                                        + (forced_text or ""),
                                         parse_special=True,
                                     )
                                 else:
@@ -9510,9 +9540,11 @@ class Service:
                                        if (getattr(parser, "reasoning_now", False)
                                            or (self.muse and getattr(parser, "channel_open", False)))
                                        else "")
-                            # NemoChonk writes [TOOL_CALLS] straight after [/THINK] and Muse its ` to=`
-                            # channel header straight after the generation prefix: no Qwen-style blank line
-                            text = closing + ("" if self.nemochonk or self.muse else "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))) + force
+                            # NemoChonk writes [TOOL_CALLS] straight after [/THINK], Muse its ` to=`
+                            # channel header, and Hy4/Hy4.1-Flash its `<tool_calls:...>` straight after `</think:...>`:
+                            # no Qwen-style blank line
+                            text = closing + ("" if (self.nemochonk or self.muse or self.hy4 or self.family in ("hy4-flash", "hy4"))
+                                              else "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))) + force
                         extra = self.tok.encode(text, parse_special=True)
                         short = getattr(parser, "wrap_up_short", None)
                         if wrap and short and not force and max_new - n - len(extra) < max(8, (max_new - n) // 2):
@@ -10871,11 +10903,14 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                body = {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                        "family": svc.family,
+                        "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                        "image_generation": svc.images is not None,
+                        "loaded": svc.loaded(), "service": "strata"}
+                if getattr(svc.template, "hy4_efforts", ()):
+                    body["reasoning_efforts"] = list(svc.template.hy4_efforts)
+                self._json(200, body)
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -11255,6 +11290,8 @@ def make_handler(svc: Service):
                      "chat_template_caps": svc.template.caps,
                      "modalities": {"vision": svc.has_vision()}, "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded()}
+            if getattr(svc.template, "hy4_efforts", ()):
+                props["reasoning_efforts"] = list(svc.template.hy4_efforts)
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             version = getattr(svc.engine, "info", {}).get("version")
@@ -11534,14 +11571,14 @@ def make_handler(svc: Service):
                 if not req.get("stream"):
                     raise ValueError("stream_options are only supported with stream: true")
             _, _, template_kwargs = openai_to_messages({**req, "messages": []})
-            thinking = template_kwargs.get("enable_thinking", True) is not False
+            thinking = thinking_enabled(template_kwargs)
             if req.get("enable_thinking") is False or req.get("thinking") is False:
                 thinking = False
             thinking_cfg = req.get("thinking")
             if isinstance(thinking_cfg, dict) and thinking_cfg.get("type") == "disabled":
                 thinking = False
             # Raw clients may be resuming content after an already closed reasoning block.
-            thinking = thinking and prompt.rfind("<think>") > prompt.rfind(THINK_END)
+            thinking = thinking and prompt.rfind(svc.think_open) > prompt.rfind(svc.think_end)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             ids = svc.tok.encode(prompt, parse_special=True)
             try:
@@ -12065,7 +12102,7 @@ def make_handler(svc: Service):
                     raise ValueError("structured response_format with MCP is not supported")   # as the chat route says it
                 kw["add_generation_prompt"] = bool(req.get("add_generation_prompt", True))
                 ids = svc.encode_prompt(messages, tools, kw, store=False)
-                if force and kw.get("enable_thinking", True) is False:
+                if force and not thinking_enabled(kw):
                     ids = ids + svc.tok.encode(force, parse_special=True)
                 images = images_of(messages)
                 if images:
@@ -12103,8 +12140,11 @@ def make_handler(svc: Service):
             ids = svc.encode_prompt(messages, tools, kw, store=False)
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
-            if not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
-                ids = svc.encode_prompt(messages, tools, {**kw, "enable_thinking": False}, store=False)
+            if not asked_thinking and near_limit and thinking_enabled(kw):
+                kw_no_think = {**kw, "enable_thinking": False}
+                if getattr(svc, "family", None) in ("hy4-flash", "hy4"):
+                    kw_no_think["reasoning_effort"] = "no_think"
+                ids = svc.encode_prompt(messages, tools, kw_no_think, store=False)
             self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):
@@ -12142,8 +12182,10 @@ def make_handler(svc: Service):
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
             req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
-            if thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
+            if thinking and not asked_thinking and near_limit and thinking_enabled(kw):
                 kw_no_think = {**kw, "enable_thinking": False}
+                if getattr(svc, "family", None) in ("hy4-flash", "hy4"):
+                    kw_no_think["reasoning_effort"] = "no_think"
                 try:
                     ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
                 except ContextOverflow as e:

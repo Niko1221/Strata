@@ -40,10 +40,24 @@ class Markers:
         self.call_open, self.call_close = f"<tool_call{s}>", f"</tool_call{s}>"
         self.key_open, self.key_close = f"<arg_key{s}>", f"</arg_key{s}>"
         self.val_open, self.val_close = f"<arg_value{s}>", f"</arg_value{s}>"
-        # The turn markers. They are single tokens and the engine stops on hy_end's id, so they do not normally
-        # reach this - but a template rendered into a prompt the model continues can echo one, and a control
-        # marker shown to a user as text is worse than a dropped one.
-        self.turn = tuple(f"<｜hy_{p}{s}｜>" for p in ("start", "middle", "end"))
+        # Control markers (turn, padding, reasoning mode, vision/video placeholders, FIM, EOT, dfly mask, and
+        # suffixed tool_response wrappers). They are single tokens and the engine stops on hy_end's id, so they
+        # do not normally reach this - but a template rendered into a prompt the model continues can echo one,
+        # and a control marker shown to a user as text is worse than a dropped one.
+        turn: list[str] = [
+            *(f"<｜hy_{p}{s}｜>" for p in ("start", "middle", "pad", "end")),
+            f"<｜reasoning_mode{s}｜>",
+            *(f"<｜hy_image▁{p}{s}｜>" for p in ("start", "end", "pad", "newline")),
+            *(f"<｜hy_video▁{p}{s}｜>" for p in ("start", "end", "pad")),
+            "<｜hy_EOT｜>",
+            "<｜hy_fim▁hole｜>",
+            "<｜hy_fim▁begin｜>",
+            "<｜hy_fim▁end｜>",
+            "<｜hy_place▁holder▁no▁120009｜>",
+        ]
+        if s:
+            turn.extend((f"<tool_response{s}>", f"</tool_response{s}>"))
+        self.turn = tuple(turn)
         self.all = (self.think_open, self.think_close, self.calls_open, self.calls_close, self.call_open,
                     self.call_close, self.key_open, self.key_close, self.val_open, self.val_close) + self.turn
 

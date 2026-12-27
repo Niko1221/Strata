@@ -631,6 +631,7 @@ h2.card-title .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); 
 .chat-settings-short { display: none; }
 .drawer-group { display: flex; flex-direction: column; gap: var(--st-s-4); padding-top: var(--st-s-4); border-top: 1px solid var(--st-line); }
 .drawer-group__title { margin: 0; font-size: var(--st-fs-base); font-weight: var(--st-fw-bold); color: var(--st-ink); }
+.seg--2 { grid-template-columns: repeat(2, 1fr); }
 .seg--3 { grid-template-columns: repeat(3, 1fr); }
 .seg--3 button { padding: 0 4px; }
 #lang { width: 100%; }

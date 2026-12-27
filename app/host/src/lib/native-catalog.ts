@@ -8,19 +8,19 @@ import {DSV41_FAMILY_ID,orderDsv41Sizes,dsv41VersionLabel} from './dsv41-catalog
 import {withCustomBuilds,type CustomRow} from './custom-models';
 export interface CatalogVersion extends NativeSize{sourceFamily:string;edition:string;images:boolean}
 export interface CatalogModel extends Omit<NativeFamily,'sizes'>{sizes:CatalogVersion[]}
-export const HY4_GSQ_RCO_MODELS = ['GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K'] as const;
+export const HY4_GSQ_RCO_MODELS = ['GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-Q3_K_S'] as const;
 export const HY4_XYLOLABS_MODELS = ['IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS'] as const;
 export const HY4_GSQ_RCO_META = {
   'GSQ-RCO-IQ2_XXS': { file: 'Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf', bytes: 44_406_053_824, bpw: '2.25', trunkGb: 44.4, engramGb: 126.7, label: 'GSQ-RCO · IQ2_XXS', badge: 'Smallest GGUF', hint: '2.25 bpw · 44.4 GB trunk + shared 126.7 GB BF16 Engram · Q8 DFly2.1' },
   'GSQ-RCO-IQ2_S': { file: 'Hy4.1-flash-GSQ-RCO-IQ2_S.gguf', bytes: 54_102_711_232, bpw: '2.75', trunkGb: 54.1, engramGb: 126.7, label: 'GSQ-RCO · IQ2_S', badge: 'Compact GSQ-RCO', hint: '2.75 bpw · 54.1 GB trunk + shared 126.7 GB BF16 Engram · Q8 DFly2.1' },
-  'GSQ-RCO-Q3_K_XXS': { file: 'Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf', bytes: 58_929_880_000, bpw: '3.00', trunkGb: 58.9, engramGb: 126.7, label: 'GSQ-RCO · Q3_K_XXS', badge: 'Balanced GSQ-RCO', hint: '3.00 bpw · 58.9 GB trunk + shared 126.7 GB BF16 Engram · Q8 DFly2.1' },
-  'GSQ-RCO-Q3_K': { file: 'Hy4.1-flash-GSQ-RCO-Q3_K.gguf', bytes: 68_667_235_264, bpw: '3.50', trunkGb: 68.7, engramGb: 126.7, label: 'GSQ-RCO · Q3_K', badge: 'Smartest GSQ-RCO', hint: '3.50 bpw · 68.7 GB trunk + shared 126.7 GB BF16 Engram · Q8 DFly2.1' },
+  'GSQ-RCO-Q2_K_XL': { file: 'Hy4.1-flash-GSQ-RCO-Q2_K_XL.gguf', bytes: 58_929_880_000, bpw: '3.00', trunkGb: 58.9, engramGb: 126.7, label: 'GSQ-RCO · Q2_K_XL', badge: 'Balanced GSQ-RCO', hint: '3.00 bpw · 58.9 GB trunk + shared 126.7 GB BF16 Engram · Q8 DFly2.1' },
+  'GSQ-RCO-Q3_K_S': { file: 'Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf', bytes: 68_667_235_264, bpw: '3.50', trunkGb: 68.7, engramGb: 126.7, label: 'GSQ-RCO · Q3_K_S', badge: 'Smartest GSQ-RCO', hint: '3.50 bpw · 68.7 GB trunk + shared 126.7 GB BF16 Engram · Q8 DFly2.1' },
 } as const;
 const HY4_GSQ_ALIAS_MAP: Record<string, keyof typeof HY4_GSQ_RCO_META> = {
   'GSQ-RCO-IQ2_XXS': 'GSQ-RCO-IQ2_XXS', 'GSQ-RCO-2.25': 'GSQ-RCO-IQ2_XXS',
   'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S', 'GSQ-RCO-2.75': 'GSQ-RCO-IQ2_S',
-  'GSQ-RCO-Q3_K_XXS': 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-3.0': 'GSQ-RCO-Q3_K_XXS',
-  'GSQ-RCO-Q3_K': 'GSQ-RCO-Q3_K', 'GSQ-RCO-3.5': 'GSQ-RCO-Q3_K',
+  'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-Q3_K_XXS': 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-3.0': 'GSQ-RCO-Q2_K_XL',
+  'GSQ-RCO-Q3_K_S': 'GSQ-RCO-Q3_K_S', 'GSQ-RCO-Q3_K': 'GSQ-RCO-Q3_K_S', 'GSQ-RCO-3.5': 'GSQ-RCO-Q3_K_S',
 };
 export const isHy4GsqrcoModel = (model: string | null | undefined): boolean =>
   !!model && String(model).toUpperCase() in HY4_GSQ_ALIAS_MAP;
@@ -61,8 +61,8 @@ export const fetchesPictures = (version: { sourceFamily?: string } | undefined, 
 const HY41_VERSION_NOTES: Record<string, string> = {
   'GSQ-RCO-IQ2_XXS': 'ISTA-DASLab GSQ-RCO 2.25 bpw (44.4 GB trunk + shared 126.7 GB BF16 Engram downloaded once, Q8 DFly2.1, CPU Vision < 22 GB / GPU >= 22 GB).',
   'GSQ-RCO-IQ2_S': 'ISTA-DASLab GSQ-RCO 2.75 bpw (54.1 GB trunk + shared 126.7 GB BF16 Engram downloaded once, Q8 DFly2.1, CPU Vision < 22 GB / GPU >= 22 GB).',
-  'GSQ-RCO-Q3_K_XXS': 'ISTA-DASLab GSQ-RCO 3.00 bpw (58.9 GB trunk + shared 126.7 GB BF16 Engram downloaded once, Q8 DFly2.1, CPU Vision < 22 GB / GPU >= 22 GB).',
-  'GSQ-RCO-Q3_K': 'ISTA-DASLab GSQ-RCO 3.50 bpw (68.7 GB trunk + shared 126.7 GB BF16 Engram downloaded once, Q8 DFly2.1, CPU Vision < 22 GB / GPU >= 22 GB).',
+  'GSQ-RCO-Q2_K_XL': 'ISTA-DASLab GSQ-RCO 3.00 bpw (58.9 GB trunk + shared 126.7 GB BF16 Engram downloaded once, Q8 DFly2.1, CPU Vision < 22 GB / GPU >= 22 GB).',
+  'GSQ-RCO-Q3_K_S': 'ISTA-DASLab GSQ-RCO 3.50 bpw (68.7 GB trunk + shared 126.7 GB BF16 Engram downloaded once, Q8 DFly2.1, CPU Vision < 22 GB / GPU >= 22 GB).',
   Q4_K_M: 'Closest to BF16 full quality (97.8 + 59.0 GiB). Best on 128 GB+ RAM / unified memory.',
   IQ2_AH: 'Compact balanced tier (66.7 + 59.0 GiB): stronger fidelity than IQ2_CH for 64–96 GB Macs and 24–32 GB GPUs.',
   IQ2_CH: 'Compact tier (58.4 + 59.0 GiB): smallest AngelSlim footprint for 12–24 GB GPUs with 64 GB RAM.',
@@ -83,7 +83,7 @@ export const INKLING_PRIMARY_MODELS=['SQ-20','GSQ-RCO-IQ3_S','UD-Q4_K_XL'] as co
 export const isInklingPrimary=(model:string)=>INKLING_PRIMARY_MODELS.includes(String(model).toUpperCase() as typeof INKLING_PRIMARY_MODELS[number]);
 export const inklingRank=(model:string,offered?:boolean)=>{if(offered===false)return 20;const i=INKLING_ORDER.indexOf(String(model).toUpperCase());return i>=0?i:/^SQ-/i.test(model)?5:/^GSQ-/i.test(model)?6:7;};
 export function orderInklingSizes<T extends {model:string;offered?:boolean;installed?:boolean;custom?:boolean}>(sizes:T[]):T[]{const rank=(s:T)=>s.custom?10:inklingRank(s.model,s.offered);/* the person's own builds come after the official ones */return sizes.filter(s=>s.offered!==false||s.installed).map((s,i)=>({s,i})).sort((a,b)=>rank(a.s)-rank(b.s)||a.i-b.i).map(x=>x.s);}
-const HY4_ORDER=['GSQ-RCO-IQ2_XXS','GSQ-RCO-IQ2_S','GSQ-RCO-Q3_K_XXS','GSQ-RCO-Q3_K','IQ2_CH','IQ2_AH','Q4_K_M','IQ2_M','IQ3_XXS','IQ3_S','IQ4_XS','SQ-128','SQ-96','SQ-64'];
+const HY4_ORDER=['GSQ-RCO-IQ2_XXS','GSQ-RCO-IQ2_S','GSQ-RCO-Q2_K_XL','GSQ-RCO-Q3_K_S','IQ2_CH','IQ2_AH','Q4_K_M','IQ2_M','IQ3_XXS','IQ3_S','IQ4_XS','SQ-128','SQ-96','SQ-64'];
 export const hy4Rank=(model:string)=>{const up=String(model).toUpperCase();const canon=HY4_GSQ_ALIAS_MAP[up]??up;const i=HY4_ORDER.indexOf(canon);return i>=0?i:/^SQ-/i.test(model)?14:15;};
 export function orderHy4Sizes<T extends {model:string;offered?:boolean;installed?:boolean;custom?:boolean}>(sizes:T[]):T[]{const rank=(s:T)=>s.custom?20:hy4Rank(s.model);return sizes.filter(s=>s.offered!==false||s.installed).map((s,i)=>({s,i})).sort((a,b)=>rank(a.s)-rank(b.s)||a.i-b.i).map(x=>x.s);}
 export function orderQwen36Sizes<T extends {model:string;sourceFamily?:string;custom?:boolean}>(sizes:T[]):T[]{

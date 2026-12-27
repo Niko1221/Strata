@@ -1475,7 +1475,7 @@ class PicturesScreen(Base):
 
     def explain(self) -> Text:
         if S.is_hy4_gguf(self.ctx.settings):
-            return Text("Hy4.1-Flash reads pictures with mmproj-Hy4.1-flash-bf16.gguf (CPU default with 0 VRAM on < 22 GB GPUs, "
+            return Text("Hy4.1-Flash reads pictures with mmproj-Hy4.1-flash-Q8_0.gguf (CPU default with 0 VRAM on < 22 GB GPUs, "
                         "GPU on >= 24 GB / UMA; override with --vision-mode cpu|gpu). Cleanly skipped if absent.", style=MUTE)
         if not self.supported:
             return Text("This model cannot read pictures yet, so pictures stay off. Pick another model if you need them.", style=WARN)

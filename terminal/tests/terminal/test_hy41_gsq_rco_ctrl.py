@@ -221,12 +221,14 @@ class OwnFileGSQRcoDetectionTests(unittest.TestCase):
         cases = (
             ("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf", (41, 16, 17, 22, 18), "GSQ-RCO-IQ2_XXS"),
             ("Hy4.1-flash-GSQ-RCO-IQ2_S.gguf", (41, 16, 17, 22, 18, 21), "GSQ-RCO-IQ2_S"),
-            ("Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf", (10, 11, 13), "GSQ-RCO-Q3_K_XXS"),
-            ("Hy4.1-flash-GSQ-RCO-Q3_K.gguf", (10, 11, 23, 12), "GSQ-RCO-Q3_K"),
+            ("Hy4.1-flash-GSQ-RCO-Q2_K_XL.gguf", (10, 11, 13), "GSQ-RCO-Q2_K_XL"),
+            ("Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf", (10, 11, 23, 12), "GSQ-RCO-Q3_K_S"),
+            ("Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf", (10, 11, 13), "GSQ-RCO-Q2_K_XL"),
+            ("Hy4.1-flash-GSQ-RCO-Q3_K.gguf", (10, 11, 23, 12), "GSQ-RCO-Q3_K_S"),
             ("2.25.gguf", (41, 16, 17, 22, 18), "GSQ-RCO-IQ2_XXS"),
             ("2.75.gguf", (41, 16, 17, 22, 18, 21), "GSQ-RCO-IQ2_S"),
-            ("3.0.gguf", (10, 11, 13), "GSQ-RCO-Q3_K_XXS"),
-            ("3.5.gguf", (10, 11, 23, 12), "GSQ-RCO-Q3_K"),
+            ("3.0.gguf", (10, 11, 13), "GSQ-RCO-Q2_K_XL"),
+            ("3.5.gguf", (10, 11, 23, 12), "GSQ-RCO-Q3_K_S"),
             ("my_custom_hy41.gguf", (41, 16, 18), "GSQ-RCO-IQ2_XXS"),
         )
         with mock.patch.object(models, "hy4_gguf_runs_here", return_value=True):
@@ -495,11 +497,11 @@ class StagingGSQRcoSchemaAndPublicUrlSafetyTests(unittest.TestCase):
     def test_zero_private_or_temp_urls_in_public_catalog_and_sources(self):
         # Official public ISTA-DASLab GSQ-RCO repo & pinned SHA-1 commit
         self.assertEqual(hy4_gguf.GSQ_RCO_REPO, "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF")
-        self.assertEqual(hy4_gguf.GSQ_RCO_REVISION, "35c55e528a719867ca57cf156c9ec5708d230a46")
+        self.assertEqual(hy4_gguf.GSQ_RCO_REVISION, "d889a8ef40bc02a08db0719920607c095de81541")
         self.assertTrue(hy4_gguf.gsq_rco_released())
         self.assertEqual(
             hy4_gguf.GSQ_RCO_ORDER,
-            ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K"),
+            ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-Q3_K_S"),
         )
         for b in hy4_gguf.GSQ_RCO_ORDER:
             self.assertIn(b, hy4_gguf.ORDER)
@@ -524,7 +526,7 @@ class StagingGSQRcoSchemaAndPublicUrlSafetyTests(unittest.TestCase):
             self.assertNotIn(".r2.dev", url)
         src_doc = json.loads((HERE / "data" / "hy4-sources.json").read_text(encoding="utf-8"))
         self.assertEqual(src_doc["gsq_rco_repo"], "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF")
-        self.assertEqual(src_doc["gsq_rco_revision"], "35c55e528a719867ca57cf156c9ec5708d230a46")
+        self.assertEqual(src_doc["gsq_rco_revision"], "d889a8ef40bc02a08db0719920607c095de81541")
         self.assertIs(src_doc["gsq_rco_modelscope"], False)
         self.assertIn(src_doc["gguf_repo"], self.ALLOWED_PUBLIC_REPOS)
         self.assertIn(src_doc["companion_repo"], self.ALLOWED_PUBLIC_REPOS)
@@ -584,18 +586,20 @@ class StagingGSQRcoSchemaAndPublicUrlSafetyTests(unittest.TestCase):
             self.assertEqual(fit["trunk_ssd_gib"], 0.0, b)
             self.assertEqual(fit["vision_mode"], "gpu")
             self.assertIn(fit["engram_tier"], ("ssd_async", "hybrid_cache_ssd"))
-        self.assertEqual(hy4_gguf.recommend_gsq_rco(128.0, unified=True, platform="linux")["build"], "GSQ-RCO-Q3_K")
+        self.assertEqual(hy4_gguf.recommend_gsq_rco(128.0, unified=True, platform="linux")["build"], "GSQ-RCO-Q3_K_S")
 
         # 2. Apple Silicon Mac 256 GB UMA: trunk + entire 118 GiB BF16 Engram fit RAM-resident!
         mac256 = hy4_gguf.gsq_rco_fit("GSQ-RCO-3.5", 256.0, unified=True, platform="darwin")
-        self.assertEqual(mac256["build"], "GSQ-RCO-Q3_K")
+        self.assertEqual(mac256["build"], "GSQ-RCO-Q3_K_S")
         self.assertEqual(mac256["trunk_mode"], "full_memory")
         self.assertEqual(mac256["engram_tier"], "ram_resident")
 
-        # 3. Apple Silicon Mac 64 GB UMA: IQ2_XXS (41.36 GiB) fits in memory; Q3_K spills
+        # 3. Apple Silicon Mac 64 GB UMA: IQ2_XXS (41.36 GiB) fits in memory; Q3_K_S spills
         self.assertEqual(hy4_gguf.recommend_gsq_rco(64.0, unified=True, platform="darwin")["build"], "GSQ-RCO-IQ2_XXS")
-        mac64_35 = hy4_gguf.gsq_rco_fit("GSQ-RCO-Q3_K", 64.0, unified=True, platform="darwin")
+        mac64_35 = hy4_gguf.gsq_rco_fit("GSQ-RCO-Q3_K_S", 64.0, unified=True, platform="darwin")
         self.assertGreater(mac64_35["trunk_ssd_gib"], 0.0)
+        # Legacy alias GSQ-RCO-Q3_K resolves identically to GSQ-RCO-Q3_K_S
+        self.assertEqual(hy4_gguf.gsq_rco_fit("GSQ-RCO-Q3_K", 64.0, unified=True, platform="darwin")["build"], "GSQ-RCO-Q3_K_S")
 
         # 4. Windows 64 GB RAM + 16 GB VRAM: CPU Vision (0 VRAM), IQ2_S fits cleanly, Engram async NVMe
         win64 = hy4_gguf.gsq_rco_fit("GSQ-RCO-IQ2_S", 64.0, 16.0, unified=False, platform="win32")
@@ -603,8 +607,8 @@ class StagingGSQRcoSchemaAndPublicUrlSafetyTests(unittest.TestCase):
         self.assertEqual(win64["trunk_mode"], "full_memory")
         self.assertEqual(win64["engram_tier"], "ssd_async")
 
-        # 5. Linux 64 GB RAM + 32 GB VRAM (e.g. RTX 5090 / Arc Pro B70): GPU Vision, Q3_K fits VRAM+RAM with 0 trunk SSD spill
-        lin_32 = hy4_gguf.gsq_rco_fit("GSQ-RCO-Q3_K", 64.0, 32.0, unified=False, platform="linux")
+        # 5. Linux 64 GB RAM + 32 GB VRAM (e.g. RTX 5090 / Arc Pro B70): GPU Vision, Q3_K_S fits VRAM+RAM with 0 trunk SSD spill
+        lin_32 = hy4_gguf.gsq_rco_fit("GSQ-RCO-Q3_K_S", 64.0, 32.0, unified=False, platform="linux")
         self.assertEqual(lin_32["vision_mode"], "gpu")
         self.assertEqual(lin_32["trunk_mode"], "full_memory")
         self.assertGreater(lin_32["trunk_vram_gib"], 20.0)

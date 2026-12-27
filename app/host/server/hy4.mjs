@@ -10,7 +10,7 @@ export const HY4_GGUF_ARCH = 'hy4-flash';
 export const HY4_FAMILY = 'hy4-flash';
 /** Official public ISTA-DASLab GSQ-RCO Hy4.1-Flash GGUF metadata (Q8 DFly & Q8 Vision ONLY — never BF16 DFly). */
 export const HY4_GSQ_RCO_REPO = 'ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF';
-export const HY4_GSQ_RCO_REVISION = '35c55e528a719867ca57cf156c9ec5708d230a46';
+export const HY4_GSQ_RCO_REVISION = 'd889a8ef40bc02a08db0719920607c095de81541';
 export const HY4_GSQ_RCO_ENGRAM_FILE = 'Hy4.1-flash-Engram-BF16.gguf';
 export const HY4_GSQ_RCO_ENGRAM_BYTES = 126_721_232_160;
 export const HY4_GSQ_RCO_DFLY_FILE = 'dfly-Hy4.1-flash-Q8_0.gguf';
@@ -18,8 +18,8 @@ export const HY4_GSQ_RCO_DFLY_BYTES = 910_535_456;
 export const HY4_VISION_FILE = 'mmproj-Hy4.1-flash-Q8_0.gguf';
 export const HY4_VISION_BYTES = 784_523_840;
 export const HY4_VISION_LEGACY_FILE = 'mmproj-Hy4.1-flash-bf16.gguf';
-export const HY4_GSQ_RCO_MODELS = ['GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K'];
-export const HY4_GSQ_RCO_ALIASES = ['GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5'];
+export const HY4_GSQ_RCO_MODELS = ['GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-Q3_K_S'];
+export const HY4_GSQ_RCO_ALIASES = ['GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K'];
 /** Published ISTA-DASLab GSQ-RCO, AngelSlim, and Xylolabs Hy4.1-Flash GGUF builds (terminal/strata_control/hy4_gguf.py). */
 export const HY4_GGUF_MODELS = [
   ...HY4_GSQ_RCO_MODELS,
@@ -38,9 +38,39 @@ export const HY4_MAX_CONTEXT = 1048576;
 export const HY4_DEFAULT_PARALLEL = 1;
 export const HY4_PARALLEL_CHOICES = [1, 2, 4, 8];
 export const HY4_DRAFTERS = ['dfly2.1', 'mtp', 'off'];
-/** Official Hy4.1-Flash GGUF chat_template.jinja supports 'no_think', 'low', 'high', and 'max'. */
+/** Official `tencent/Hy4.1-flash` / `ISTA-DASLab` GSQ-RCO / `Xylolabs` template accepts exactly 2 levels (`no_think`, `high`). */
+export const HY41_OFFICIAL_EFFORTS = ['no_think', 'high'];
+/** `AngelSlim/Hy4.1-flash-GGUF` template accepts 4 levels (`no_think`, `low`, `high`, `max`). */
 export const HY41_EFFORTS = ['no_think', 'low', 'high', 'max'];
 export const HY4_EFFORTS = ['no_think', 'high', 'max'];
+/** True for Hy4.1-Flash builds carrying the official 2-level `tencent/Hy4.1-flash` template (ISTA-DASLab GSQ-RCO and Xylolabs). */
+export function isHy41TwoLevelModel(id) {
+  const s = String(id ?? '').trim();
+  if (!s) return false;
+  return /gsq[-_]?rco/i.test(s) || /(?:^|[-_])(?:iq2_m|iq3_xxs|iq3_s|iq4_xs)$/i.test(s);
+}
+/** True when a running Hy4.1-Flash instance exposes only the official 2-level template (`['no_think', 'high']`).
+ *  Prefers the live server's advertised `reasoning_efforts` (parsed from the actual GGUF template) and falls back to model ID. */
+export function isHy41TwoLevelInstance(inst) {
+  const live = Array.isArray(inst?.reasoningEfforts)
+    ? inst.reasoningEfforts
+    : Array.isArray(inst?.metrics?.engine?.reasoning_efforts)
+      ? inst.metrics.engine.reasoning_efforts
+      : null;
+  if (live && live.length > 0) {
+    return !live.includes('low') && !live.includes('max');
+  }
+  return isHy41TwoLevelModel(inst?.model ?? inst?.apiModelId ?? inst?.modelId);
+}
+/** Map a composer/API thinking level into the wire `reasoning_effort` for a Hy4.1-Flash local instance. */
+export function hy41EffortWord(thinking, inst = null) {
+  const k = String(thinking ?? 'high').trim().toLowerCase();
+  if (k === 'off' || k === 'none' || k === 'no_think' || k === 'disabled' || k === 'false') return 'none';
+  if (isHy41TwoLevelInstance(inst)) return 'high';
+  if (k === 'low') return 'low';
+  if (k === 'max' || k === 'xhigh' || k === 'maximum') return 'max';
+  return 'high';
+}
 /** Normalize any UI/client reasoning_effort into valid Hy4.1-Flash / Hy4-Flash template values ('no_think' | 'low' | 'high' | 'max'). */
 export function hy4NormalizeEffort(value, opts = true) {
   const allowMax = typeof opts === 'boolean' ? opts : opts?.allowMax !== false;

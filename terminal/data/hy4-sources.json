@@ -2,7 +2,7 @@
  "note": "Hy4.1-Flash ships as official public GGUFs: ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF (4 single-file trunks + shared BF16 Engram + Q8 DFly2.1 + default Q8 Vision mmproj; Hugging Face only until ModelScope mirrors the GGUFs), AngelSlim/Hy4.1-flash-GGUF, and Xylolabs/Hy4.1-flash-GGUF (no new .strata quants). Legacy Hy4.0 .strata download sources are cleared; existing local Hy4.0 .strata packs on disk remain discoverable and runnable read-only, or via STRATA_HY4_SOURCE / hy4_source. Companion DFly2.1 Q8_0 drafter (AngelSlim/Xylolabs) and legacy BF16 Vision mmproj are hosted at strata-engine/Hy4.1-Flash-Strata (override via STRATA_HY4_COMPANION_SOURCE).",
  "legacy_strata": true,
  "gsq_rco_repo": "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
- "gsq_rco_revision": "35c55e528a719867ca57cf156c9ec5708d230a46",
+ "gsq_rco_revision": "d889a8ef40bc02a08db0719920607c095de81541",
  "gsq_rco_modelscope": false,
  "gsq_rco_files": {
   "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf": {
@@ -21,20 +21,20 @@
    "sha256": "b3b093420b9c453b904dd09fc6762d2b22be46415f9d75aaff179a60cdff9e4c",
    "role": "model"
   },
-  "Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf": {
-   "build": "GSQ-RCO-Q3_K_XXS",
+  "Hy4.1-flash-GSQ-RCO-Q2_K_XL.gguf": {
+   "build": "GSQ-RCO-Q2_K_XL",
    "alias": "GSQ-RCO-3.0",
    "bpw": 3.0,
    "bytes": 58929880000,
-   "sha256": "5354f7e5abca0cb9963db9db4b3f0359b34cc5db51bd3fc16608cc5991890927",
+   "sha256": "0ea47dfef878162704df95767803e2f8e0bcfcd368a6f648477e6c75e42fa3fe",
    "role": "model"
   },
-  "Hy4.1-flash-GSQ-RCO-Q3_K.gguf": {
-   "build": "GSQ-RCO-Q3_K",
+  "Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf": {
+   "build": "GSQ-RCO-Q3_K_S",
    "alias": "GSQ-RCO-3.5",
    "bpw": 3.5,
    "bytes": 68667235264,
-   "sha256": "a84ecaad895b0cdb669cad52553a2b810a60d042327f4bb429e540edec2dd6c2",
+   "sha256": "a9174ebda6b92deacafd8a234a30793e71ce4594efac8f935b4b16d0234e01e5",
    "role": "model"
   },
   "Hy4.1-flash-Engram-BF16.gguf": {

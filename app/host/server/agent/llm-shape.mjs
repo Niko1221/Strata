@@ -53,12 +53,13 @@ const HY4_EFFORT_CLAMP = Object.freeze({
   xhigh: 'max', max: 'max', maximum: 'max',
 });
 
-/** Clamp any reasoning_effort on a Hy4-Flash request into its valid template set (no_think | [low] | high | max) so xhigh never reaches strata-hy4 (#6680). */
-export function clampHy4Effort(value, { allowLow = false } = {}) {
+/** Clamp any reasoning_effort on a Hy4-Flash request into its valid template set (no_think | [low] | high | [max]) so invalid efforts never reach strata-hy4 (#6680). */
+export function clampHy4Effort(value, { allowLow = false, allowMax = true } = {}) {
   if (typeof value !== 'string') return value;
   const key = value.trim().toLowerCase();
   if (allowLow && key === 'low') return 'low';
   const mapped = HY4_EFFORT_CLAMP[key];
+  if (mapped === 'max' && !allowMax) return 'high';
   return mapped ?? 'high';
 }
 
@@ -131,7 +132,7 @@ function leadingInstructionCount(messages) {
  * The request body with the person's settings added. A field the request already carries is left alone (the Harness's own wins), the
  * thinking budget is only added while thinking is on, and an output cap only ever lowers the request's own.
  */
-export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false, hy41 = false } = {}) {
+export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false, hy41 = false, hy41TwoLevel = false } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
   const out = { ...body };
   const isHy41 = hy41 || /^hy4\.1-flash/i.test(String(out.model ?? ''));
@@ -140,13 +141,14 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   const isLing = /^(deepseek-v4\.1-flash|deepseek41|ling-3\.2-air|nemochonk|qwen4-35b-a3b)/i.test(String(out.model ?? ''));   // Standalone engines manage their own prefix cache
   const isGlimmer = /^(muse-glimmer|glimmer-)/i.test(String(out.model ?? ''));
   if (isHy4) {
-    if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort, { allowLow: isHy41 });
+    const clampOpts = { allowLow: isHy41 && !hy41TwoLevel, allowMax: !hy41TwoLevel };
+    if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort, clampOpts);
     if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
       const ctk = { ...out.chat_template_kwargs };
       if (ctk.enable_thinking === false) {
         if (typeof ctk.reasoning_effort === 'string') ctk.reasoning_effort = 'no_think';
       } else if (typeof ctk.reasoning_effort === 'string') {
-        ctk.reasoning_effort = clampHy4Effort(ctk.reasoning_effort, { allowLow: isHy41 });
+        ctk.reasoning_effort = clampHy4Effort(ctk.reasoning_effort, clampOpts);
         if (ctk.reasoning_effort === 'no_think') ctk.enable_thinking = false;
       }
       out.chat_template_kwargs = ctk;
@@ -287,6 +289,7 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
     if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
     const hy4 = Boolean(typeof resolved === 'object' && resolved?.hy4);
     const hy41 = Boolean(typeof resolved === 'object' && resolved?.hy41);
+    const hy41TwoLevel = Boolean(typeof resolved === 'object' && resolved?.hy41TwoLevel);
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('error', () => res.destroy());
@@ -298,7 +301,7 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
       if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || hy4 || hy41 || /hy4(?:\.1)?-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
-        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent, hy4, hy41 }))); } catch { /* not JSON: pass it on untouched */ }
+        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent, hy4, hy41, hy41TwoLevel }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));

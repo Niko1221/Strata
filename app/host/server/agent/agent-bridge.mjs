@@ -689,6 +689,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // not have (an API model with its own vocabulary) is dropped and the model's own default stands: never an error for the person.
     const isHy4Route = route.kind === 'local' && /^hy4-flash/i.test(String(route.modelId ?? '')) || (route.kind === 'local' && (route.arch === 'hy4flash' || route.arch === 'hy4-flash' || /^hy4\.1-flash/i.test(String(route.modelId ?? ''))));
     const isHy41Route = route.kind === 'local' && (route.arch === 'hy4-flash' || /^hy4\.1-flash/i.test(String(route.modelId ?? '')));
+    const isHy41TwoLevelRoute = isHy41Route && route.hy41TwoLevel === true;
     const isInklingRoute = route.kind === 'local' && (/^inkling-2-mini/i.test(String(route.modelId ?? '')) || route.arch === 'inkling2_loop');
     const isLingRoute = route.kind === 'local' && (/^ling-3\.2-air/i.test(String(route.modelId ?? '')) || route.arch === 'ling32');   // Ling-3.2-Air thinks only when asked: its default level is Off
     const isQwen4Route = route.kind === 'local' && (/^qwen4-35b-a3b/i.test(String(route.modelId ?? '')) || route.arch === 'qwen4exp_q4_lite');   // Qwen4-35B-A3B: four levels (profile.mjs QWEN4_LOCAL_EFFORTS), High is its own default
@@ -696,7 +697,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const isGlimmerRoute = route.kind === 'local' && (/^(?:muse-glimmer|glimmer-)/i.test(String(route.modelId ?? '')) || route.arch === 'muse-glimmer');   // Meta Muse-Glimmer 1.5: four levels (low/medium/high/xhigh), X-High is its own default
     const isDsv41Route = route.kind === 'local' && (/^deepseek(?:-v4\.1-flash|41)/i.test(String(route.modelId ?? '')) || /^deepseek/i.test(String(route.arch ?? '')));   // DeepSeek-V4.1-Flash-1214: High is its own default (thinking ON)
     const rawLevel = effortOf(thinking ?? (isGlimmerRoute ? 'X-High' : isDsv41Route || isNemoRoute || isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
-    const level = (isHy41Route ? (rawLevel === 'medium' || rawLevel === 'minimal' ? 'high' : rawLevel) : isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
+    const level = (isHy41TwoLevelRoute ? (rawLevel === 'off' ? 'off' : 'high') : isHy41Route ? (rawLevel === 'medium' || rawLevel === 'minimal' ? 'high' : rawLevel) : isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
     // Response settings the Harness cannot send itself (the thinking budget, the Expert sampling) go through this host's forwarding
     // endpoint, on a copy of the route; with every setting at its default the route is used directly, as before.
     const budget = level === 'off' ? 0 : nearestBudget(thinkingBudget);

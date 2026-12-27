@@ -884,6 +884,8 @@ MIN_EXPERT_VRAM_GIB = 2.0
 EXPERT_BANK_GIB: dict[str, float] = {
     "GSQ-RCO-IQ2_XXS": 34.86,
     "GSQ-RCO-IQ2_S": 43.58,
+    "GSQ-RCO-Q2_K_XL": 47.88,
+    "GSQ-RCO-Q3_K_S": 56.55,
     "GSQ-RCO-Q3_K_XXS": 47.88,
     "GSQ-RCO-Q3_K": 56.55,
     "GSQ-RCO-2.25": 34.86,
@@ -1053,6 +1055,8 @@ def preferred_prefill_chunk(available_gib: float) -> int:
 DENSE_TRUNK_GIB: dict[str, float] = {
     "GSQ-RCO-IQ2_XXS": 6.50,
     "GSQ-RCO-IQ2_S": 6.80,
+    "GSQ-RCO-Q2_K_XL": 7.00,
+    "GSQ-RCO-Q3_K_S": 7.40,
     "GSQ-RCO-Q3_K_XXS": 7.00,
     "GSQ-RCO-Q3_K": 7.40,
     "GSQ-RCO-2.25": 6.50,
@@ -1149,6 +1153,30 @@ def serving_environment(mtp: bool) -> dict[str, str]:
 METAL_PREFILL_CHUNK = 4096
 
 
+def reasoning_level(word, *, build: str | None = None) -> str | None:
+    """Map a launch --effort / --thinking word into the config `reasoning_effort` value for Hy4.1-Flash.
+    Official 2-level builds (`tencent` / `ISTA-DASLab` GSQ-RCO / `Xylolabs`) accept only `none` (`no_think`) and `high`;
+    4-level `AngelSlim` builds (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`) also preserve `low` and `max`."""
+    if word is None or word == "":
+        return None
+    if word is False:
+        return "none"
+    if word is True:
+        return "high"
+    low = str(word).strip().lower()
+    if low in ("off", "none", "no_think", "no-think", "nothink", "false", "disabled", "no"):
+        return "none"
+    from strata_control import hy4_gguf
+    two_level = hy4_gguf.is_two_level_template_build(build) if build else False
+    if low in ("low", "minimal", "min"):
+        return "high" if two_level else "low"
+    if low in ("max", "maximum", "xhigh", "x-high", "extra-high"):
+        return "high" if two_level else "max"
+    if low in ("on", "true", "yes", "high", "medium", "med", "auto", "default"):
+        return "high"
+    return "high"
+
+
 def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     """The Metal engine's command line. None of the CUDA serving environment applies here - those switches
     belong to src/hy4flash_gguf and this engine rejects the ones that would change its arithmetic - so only what a
@@ -1186,10 +1214,12 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash-metal"
+    effort = reasoning_level(getattr(s, "effort", None) or getattr(s, "thinking", None), build=build)
     return {"exe": str(engine_path(s, src)), "cwd": str(src), "arch": "hy4-flash", "backend": "metal",
             "model_name": mname, "tokenizer": str(pack / "tokenizer"),
             **({"hy4_gguf_build": build} if build else {}),
             **({"hy4_engram": str(engram)} if engram else {}),
+            **({"reasoning_effort": effort} if effort is not None else {}),
             "header_fingerprint": header_fingerprint(model),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args, "env": env, "kv": s.kv or "fp16",
@@ -1462,11 +1492,13 @@ def config(s, src: Path) -> dict:
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash"
+    effort = reasoning_level(getattr(s, "effort", None) or getattr(s, "thinking", None), build=build)
     return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": backend,
             "model_name": mname, "tokenizer": str(pack / "tokenizer"),
             **({"hy4_gguf_build": build} if build else {}),
             **({"hy4_engram": str(engram)} if engram is not None else {}),
             **({"kv_resident": int(kv_res)} if kv_res is not None else {}),
+            **({"reasoning_effort": effort} if effort is not None else {}),
             "header_fingerprint": header_fingerprint(model),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args,

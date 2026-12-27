@@ -657,6 +657,12 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
         if s.vision == "off" and "--vision-shard" in args:
             i = args.index("--vision-shard")
             del args[i:i + 2]
+        hy_word = getattr(s, "effort", None) or getattr(s, "thinking", None)
+        if hy_word:
+            from strata_control import hy4_flash as _HF
+            hy_level = _HF.reasoning_level(hy_word, build=cfg.get("hy4_gguf_build") or s.model)
+            if hy_level is not None:
+                cfg["reasoning_effort"] = hy_level
     elif s.vision == "off":
         args = [a for a in args if a != "--vision"]
         cfg.pop("vision", None)                              # the picture reader's own settings: the server adds --vision for them
@@ -1396,6 +1402,13 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg["vision"] = vision_reader.cpu_fallback(reader, same_program=True) or {**reader, "gpu": False}
         elif vis_dev == "gpu" and isinstance(reader, dict):
             cfg["vision"] = {**reader, "gpu": True}
+    if cfg.get("arch") == "hy4-flash" or s.family == "hy4-flash":
+        hy_word = getattr(s, "effort", None) or getattr(s, "thinking", None)
+        if hy_word:
+            from strata_control import hy4_flash as _HF
+            hy_level = _HF.reasoning_level(hy_word, build=cfg.get("hy4_gguf_build") or s.model)
+            if hy_level is not None:
+                cfg["reasoning_effort"] = hy_level
     if is_nemochonk:                                         # NemoChonk-Nano-95B-A7B: reasoning effort (the model card's low / high / max; off = no [MODEL_SETTINGS] block), the DMTP5 shard, the engine flags of this launch
         from strata_control import nemochonk_family as _NF, nemochonk_fit as _NFIT
         cfg.pop("mtp", None)

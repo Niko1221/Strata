@@ -92,7 +92,7 @@ ENGRAM_ROW_BYTES: dict[int, int] = {
 # and one Q8 DFly2.1 drafter (`dfly-Hy4.1-flash-Q8_0.gguf`, 910.5 MB; NEVER auto-fetch `dfly-Hy4.1-flash-BF16.gguf`).
 # The CN mirror currently only holds repo metadata files for this repo; keep primary host only until GGUFs are mirrored.
 GSQ_RCO_REPO = "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF"
-GSQ_RCO_REVISION = "35c55e528a719867ca57cf156c9ec5708d230a46"
+GSQ_RCO_REVISION = "d889a8ef40bc02a08db0719920607c095de81541"
 GSQ_RCO_BASE = f"https://huggingface.co/{GSQ_RCO_REPO}/resolve/{GSQ_RCO_REVISION}"
 VISION_REPO = GSQ_RCO_REPO
 VISION_REVISION = GSQ_RCO_REVISION
@@ -103,15 +103,18 @@ GSQ_RCO_ENGRAM_SHA256 = "2062be9cf44f8295d9866d018d7be5da56154895097ddb2ff9807d0
 GSQ_RCO_ENGRAM_GB = 126.72
 GSQ_RCO_ENGRAM_GIB = 118.02
 GSQ_RCO_ENGRAM_TYPE = "BF16"
-GSQ_RCO_ORDER = ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K")
-GSQ_RCO_LEGACY_ALIASES = ("GSQ-RCO-2.25", "GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.5")
+GSQ_RCO_ORDER = ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-Q3_K_S")
+GSQ_RCO_LEGACY_ALIASES = (
+    "GSQ-RCO-2.25", "GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.5",
+    "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K",
+)
 GSQ_RCO_CREDIT = "GSQ + RCO by IST Austria DASLab"
 #: Exact pinned sizes and SHA-256s for official ISTA-DASLab GSQ-RCO Hy4.1-Flash GGUF files (Q8 DFly & Q8 Vision ONLY; no BF16 DFly).
 GSQ_RCO_FILES: dict[str, tuple[int, str]] = {
     "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf": (44_406_053_824, "b1afd7fb9e3bfcc50945a8dd52e5e706f4a08acaf05372b4da9aa3d7b7971c13"),
     "Hy4.1-flash-GSQ-RCO-IQ2_S.gguf": (54_102_711_232, "b3b093420b9c453b904dd09fc6762d2b22be46415f9d75aaff179a60cdff9e4c"),
-    "Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf": (58_929_880_000, "5354f7e5abca0cb9963db9db4b3f0359b34cc5db51bd3fc16608cc5991890927"),
-    "Hy4.1-flash-GSQ-RCO-Q3_K.gguf": (68_667_235_264, "a84ecaad895b0cdb669cad52553a2b810a60d042327f4bb429e540edec2dd6c2"),
+    "Hy4.1-flash-GSQ-RCO-Q2_K_XL.gguf": (58_929_880_000, "0ea47dfef878162704df95767803e2f8e0bcfcd368a6f648477e6c75e42fa3fe"),
+    "Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf": (68_667_235_264, "a9174ebda6b92deacafd8a234a30793e71ce4594efac8f935b4b16d0234e01e5"),
     GSQ_RCO_ENGRAM_FILE: (GSQ_RCO_ENGRAM_BYTES, GSQ_RCO_ENGRAM_SHA256),
     GSQ_RCO_DFLY_FILE: (GSQ_RCO_DFLY_BYTES, GSQ_RCO_DFLY_SHA256),
     VISION_FILE: (VISION_BYTES, VISION_SHA256),
@@ -173,9 +176,10 @@ GSQ_RCO_BUILDS: dict[str, dict] = {
         "label": "GSQ-RCO IQ2_S (2.75 bpw)",
         "about": "ISTA-DASLab GSQ-RCO 2.75 bpw single-file trunk (54.1 GB: Q1_0 + IQ2/IQ3 experts, IQ4_XS lm_head) + shared BF16 Engram (126.7 GB SSD/RAM, downloaded once) + Q8 DFly2.1",
     },
-    "GSQ-RCO-Q3_K_XXS": {
-        "file": "Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf",
+    "GSQ-RCO-Q2_K_XL": {
+        "file": "Hy4.1-flash-GSQ-RCO-Q2_K_XL.gguf",
         "alias": "GSQ-RCO-3.0",
+        "legacy_aliases": ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-3.0"),
         "bpw": 3.0,
         "trunk_gb": 58.93,
         "trunk_gib": 54.88,
@@ -198,12 +202,13 @@ GSQ_RCO_BUILDS: dict[str, dict] = {
         "revision": GSQ_RCO_REVISION,
         "credit": GSQ_RCO_CREDIT,
         "available": True,
-        "label": "GSQ-RCO Q3_K_XXS (3.00 bpw)",
+        "label": "GSQ-RCO Q2_K_XL (3.00 bpw)",
         "about": "ISTA-DASLab GSQ-RCO 3.00 bpw single-file trunk (58.9 GB: Q2_K/Q3_K/Q5_K experts, Q3_K lm_head) + shared BF16 Engram (126.7 GB SSD/RAM, downloaded once) + Q8 DFly2.1",
     },
-    "GSQ-RCO-Q3_K": {
-        "file": "Hy4.1-flash-GSQ-RCO-Q3_K.gguf",
+    "GSQ-RCO-Q3_K_S": {
+        "file": "Hy4.1-flash-GSQ-RCO-Q3_K_S.gguf",
         "alias": "GSQ-RCO-3.5",
+        "legacy_aliases": ("GSQ-RCO-Q3_K", "GSQ-RCO-3.5"),
         "bpw": 3.5,
         "trunk_gb": 68.67,
         "trunk_gib": 63.95,
@@ -226,25 +231,27 @@ GSQ_RCO_BUILDS: dict[str, dict] = {
         "revision": GSQ_RCO_REVISION,
         "credit": GSQ_RCO_CREDIT,
         "available": True,
-        "label": "GSQ-RCO Q3_K (3.50 bpw)",
+        "label": "GSQ-RCO Q3_K_S (3.50 bpw)",
         "about": "ISTA-DASLab GSQ-RCO 3.50 bpw single-file trunk (68.7 GB: Q2_K/Q3_K/IQ4_XS/Q4_K experts, Q4_K lm_head) + shared BF16 Engram (126.7 GB SSD/RAM, downloaded once) + Q8 DFly2.1",
     },
 }
 GSQ_RCO_SHORT_FILENAMES: dict[str, str] = {
     "2.25.gguf": "GSQ-RCO-IQ2_XXS",
     "2.75.gguf": "GSQ-RCO-IQ2_S",
-    "3.0.gguf": "GSQ-RCO-Q3_K_XXS",
-    "3.00.gguf": "GSQ-RCO-Q3_K_XXS",
-    "3.5.gguf": "GSQ-RCO-Q3_K",
-    "3.50.gguf": "GSQ-RCO-Q3_K",
+    "3.0.gguf": "GSQ-RCO-Q2_K_XL",
+    "3.00.gguf": "GSQ-RCO-Q2_K_XL",
+    "3.5.gguf": "GSQ-RCO-Q3_K_S",
+    "3.50.gguf": "GSQ-RCO-Q3_K_S",
     "hy4.1-flash-gsq-rco-2.25.gguf": "GSQ-RCO-IQ2_XXS",
     "hy4.1-flash-gsq-rco-2.75.gguf": "GSQ-RCO-IQ2_S",
-    "hy4.1-flash-gsq-rco-3.0.gguf": "GSQ-RCO-Q3_K_XXS",
-    "hy4.1-flash-gsq-rco-3.5.gguf": "GSQ-RCO-Q3_K",
+    "hy4.1-flash-gsq-rco-3.0.gguf": "GSQ-RCO-Q2_K_XL",
+    "hy4.1-flash-gsq-rco-3.5.gguf": "GSQ-RCO-Q3_K_S",
     "hy4.1-flash-gsq-rco-iq2_xxs.gguf": "GSQ-RCO-IQ2_XXS",
     "hy4.1-flash-gsq-rco-iq2_s.gguf": "GSQ-RCO-IQ2_S",
-    "hy4.1-flash-gsq-rco-q3_k_xxs.gguf": "GSQ-RCO-Q3_K_XXS",
-    "hy4.1-flash-gsq-rco-q3_k.gguf": "GSQ-RCO-Q3_K",
+    "hy4.1-flash-gsq-rco-q2_k_xl.gguf": "GSQ-RCO-Q2_K_XL",
+    "hy4.1-flash-gsq-rco-q3_k_s.gguf": "GSQ-RCO-Q3_K_S",
+    "hy4.1-flash-gsq-rco-q3_k_xxs.gguf": "GSQ-RCO-Q2_K_XL",
+    "hy4.1-flash-gsq-rco-q3_k.gguf": "GSQ-RCO-Q3_K_S",
 }
 GSQ_RCO_ALIASES: dict[str, str] = {
     "2.25": "GSQ-RCO-IQ2_XXS",
@@ -257,20 +264,22 @@ GSQ_RCO_ALIASES: dict[str, str] = {
     "GSQ-2.75": "GSQ-RCO-IQ2_S",
     "GSQ-RCO-2.75": "GSQ-RCO-IQ2_S",
     "GSQ-RCO-IQ2_S": "GSQ-RCO-IQ2_S",
-    "3.0": "GSQ-RCO-Q3_K_XXS",
-    "3.00": "GSQ-RCO-Q3_K_XXS",
-    "3.0BPW": "GSQ-RCO-Q3_K_XXS",
-    "GSQ-3.0": "GSQ-RCO-Q3_K_XXS",
-    "GSQ-RCO-3.0": "GSQ-RCO-Q3_K_XXS",
-    "GSQ-RCO-3.00": "GSQ-RCO-Q3_K_XXS",
-    "GSQ-RCO-Q3_K_XXS": "GSQ-RCO-Q3_K_XXS",
-    "3.5": "GSQ-RCO-Q3_K",
-    "3.50": "GSQ-RCO-Q3_K",
-    "3.5BPW": "GSQ-RCO-Q3_K",
-    "GSQ-3.5": "GSQ-RCO-Q3_K",
-    "GSQ-RCO-3.5": "GSQ-RCO-Q3_K",
-    "GSQ-RCO-3.50": "GSQ-RCO-Q3_K",
-    "GSQ-RCO-Q3_K": "GSQ-RCO-Q3_K",
+    "3.0": "GSQ-RCO-Q2_K_XL",
+    "3.00": "GSQ-RCO-Q2_K_XL",
+    "3.0BPW": "GSQ-RCO-Q2_K_XL",
+    "GSQ-3.0": "GSQ-RCO-Q2_K_XL",
+    "GSQ-RCO-3.0": "GSQ-RCO-Q2_K_XL",
+    "GSQ-RCO-3.00": "GSQ-RCO-Q2_K_XL",
+    "GSQ-RCO-Q2_K_XL": "GSQ-RCO-Q2_K_XL",
+    "GSQ-RCO-Q3_K_XXS": "GSQ-RCO-Q2_K_XL",
+    "3.5": "GSQ-RCO-Q3_K_S",
+    "3.50": "GSQ-RCO-Q3_K_S",
+    "3.5BPW": "GSQ-RCO-Q3_K_S",
+    "GSQ-3.5": "GSQ-RCO-Q3_K_S",
+    "GSQ-RCO-3.5": "GSQ-RCO-Q3_K_S",
+    "GSQ-RCO-3.50": "GSQ-RCO-Q3_K_S",
+    "GSQ-RCO-Q3_K_S": "GSQ-RCO-Q3_K_S",
+    "GSQ-RCO-Q3_K": "GSQ-RCO-Q3_K_S",
 }
 
 # Shared Hy4.1 Engram Shard-2 identity (63,360,616,128 B = 59.01 GiB FP8 E4M3)
@@ -478,7 +487,17 @@ KV_BYTES_PER_SLOT = {"fp16": 1152, "int8": 672}   # 576*2 B FP16 vs 512*(34/32)+
 _SHARD2_RE = re.compile(r"^Hy4\.1-flash-([A-Za-z0-9_.-]+)-00002-of-00002\.gguf$", re.IGNORECASE)
 _ENGRAM_NAME_RE = re.compile(r"(?:^ngram\.gguf$|(?:^|[-_.])(?:ngram|engram)(?:[-_.]|$).*\.gguf$)", re.IGNORECASE)
 _DFLY_NAME_RE = re.compile(r"(?:^dfly(?:[-_.][a-z0-9_.-]*)?\.gguf$|^hy4(?:\.1)?-flash[-_]?dfly[a-z0-9_.-]*\.gguf$)", re.IGNORECASE)
-_GSQ_RCO_STEM_RE = re.compile(r"(?:^|[-_])gsq[-_]?rco[-_]?(iq2_xxs|iq2_s|q3_k_xxs|q3_k|2\.25|2\.75|3\.00?|3\.50?)(?:bpw)?\.gguf$", re.IGNORECASE)
+_GSQ_RCO_STEM_RE = re.compile(r"(?:^|[-_])gsq[-_]?rco[-_]?(iq2_xxs|iq2_s|q2_k_xl|q3_k_s|q3_k_xxs|q3_k|2\.25|2\.75|3\.00?|3\.50?)(?:bpw)?\.gguf$", re.IGNORECASE)
+
+
+def is_two_level_template_build(build: object) -> bool:
+    """True for Hy4.1-Flash builds carrying the official 2-level `tencent/Hy4.1-flash` chat template
+    (`['no_think', 'high']`, `:opensource`): all ISTA-DASLab GSQ-RCO and Xylolabs builds.
+    AngelSlim builds (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`) carry the 4-level `:6124c78e` template."""
+    canon = canonical(build)
+    if canon is None:
+        return False
+    return canon in GSQ_RCO_BUILDS or canon in XYLOLABS_BUILDS
 
 
 def default_kv(backend: str | None = None) -> str:
@@ -1567,7 +1586,7 @@ def fit_words(build: str, ram_gb: float | None, vram_gb: float | None = None, *,
     if ram >= need - 4 or effective_pool >= trunk_gib + 6.0:
         return {"level": "ok", "text": "", "suggest": None, "kv_gib": kv_gib}
     suggest = None
-    candidates = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XXS") if canon in GSQ_RCO_BUILDS else ("IQ2_AH", "IQ2_CH")
+    candidates = ("GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XXS") if canon in GSQ_RCO_BUILDS else ("IQ2_AH", "IQ2_CH")
     for cand in candidates:
         if cand == canon:
             continue

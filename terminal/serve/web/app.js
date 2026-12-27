@@ -245,11 +245,32 @@ const FAMILY_THINKING = {
   nemochonk: ["none", "low", "high", "max"],
   muse: ["low", "medium", "high", "max"],
 };
+function hy4EffortsFromHealth(family = typeof health !== "undefined" && health ? health.family : null) {
+  if (family !== "hy4-flash" && family !== "hy4") return null;
+  const raw = typeof health !== "undefined" && health && Array.isArray(health.reasoning_efforts) ? health.reasoning_efforts : null;
+  if (!raw || !raw.length) return null;
+  return raw.map(e => e === "no_think" ? "none" : e);
+}
 function thinkingForFamily(v, family = typeof health !== "undefined" && health ? health.family : null) {
   const off = v === "none" || v === "no_think" || v === "off";
   const max = v === "max" || v === "xhigh";
-  if (family === "hy4") return off ? "none" : max ? "max" : "high";
-  if (family === "hy4-flash" || family === "nemochonk") return off ? "none" : v === "low" ? "low" : max ? "max" : "high";
+  if (family === "hy4") {
+    const allowed = hy4EffortsFromHealth(family);
+    if (off) return "none";
+    if (allowed) return max && allowed.includes("max") ? "max" : "high";
+    return max ? "max" : "high";
+  }
+  if (family === "hy4-flash") {
+    const allowed = hy4EffortsFromHealth(family);
+    if (off) return "none";
+    if (allowed) {
+      if (v === "low" && allowed.includes("low")) return "low";
+      if (max && allowed.includes("max")) return "max";
+      return "high";
+    }
+    return v === "low" ? "low" : max ? "max" : "high";
+  }
+  if (family === "nemochonk") return off ? "none" : v === "low" ? "low" : max ? "max" : "high";
   if (family === "deepseek41") return off ? "none" : max ? "max" : (v === "low" || v === "medium" ? v : "high");
   if (family === "qwen4") return off ? "none" : v === "low" ? "low" : max ? "xhigh" : "high";
   if (family === "muse") return off || v === "low" ? "low" : v === "medium" ? "medium" : max ? "xhigh" : "high";
@@ -262,11 +283,12 @@ function thinkingRadioValue(v, family = typeof health !== "undefined" && health 
 }
 function syncThinkingUI() {
   const fam = typeof health !== "undefined" && health ? health.family : null;
-  const levels = FAMILY_THINKING[fam] || ["none", "low", "medium", "high"];
+  const levels = hy4EffortsFromHealth(fam) || FAMILY_THINKING[fam] || ["none", "low", "medium", "high"];
   if ($("thinking-field")) $("thinking-field").hidden = false;
   if ($("show-thinking-row")) $("show-thinking-row").hidden = false;
   const seg = $("s-thinking");
   if (seg) {
+    seg.classList.toggle("seg--2", levels.length === 2);
     seg.classList.toggle("seg--3", levels.length === 3);
     for (const b of seg.children) b.hidden = !levels.includes(b.dataset.v);
   }
