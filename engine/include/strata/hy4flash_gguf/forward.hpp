@@ -195,6 +195,8 @@ enum class DflyResetResult { clean, restart_worker };
 /// zero the host mirror and `cache.len`. `restart_worker` when the CUDA context cannot be trusted.
 DflyResetResult dfly_abort_reset(DenseResidency& res, struct KvCache& cache, std::string& err);
 
+/// Per-layer compute chunk width selected for this GPU/arch.
+int prefill_compute_chunk();
 /// Maximum tokens accepted by one forward_prefill call.
 int prefill_chunk_max();
 

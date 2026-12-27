@@ -157,7 +157,14 @@ int serve_loop(const ServeState& s) {
         return 2;
     }
     const int chunk = prefill_chunk_max();
-    const bool gpu_sampling=[] {const char* e=std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");return e&&std::atoi(e)!=0;}();
+    const bool gpu_sampling=[] {
+        const char* e=std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");
+#if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
+        return e == nullptr || std::atoi(e) != 0;
+#else
+        return e != nullptr && std::atoi(e) != 0;
+#endif
+    }();
     const bool device_accept=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_ACCEPT");return e&&std::atoi(e)!=0;}();
     const bool device_continue=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_CONTINUE");return e&&std::atoi(e)!=0;}();
     const bool device_loop=[] {const char* e=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");return e&&std::atoi(e)!=0;}();

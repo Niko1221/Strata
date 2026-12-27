@@ -2236,7 +2236,7 @@ int run_impl(int argc, char** argv) {
     bool draft_max_explicit = false;
     bool draft_has_dfly = false;
     bool draft_enable_suffix = false;
-    DflyWindow draft_window = DflyWindow::fixed;
+    DflyWindow draft_window = DflyWindow::confidence;
     if (draft_kind != nullptr) {
         const std::string dk(draft_kind);
         if (dk == "off" || dk == "none") {
@@ -2423,6 +2423,25 @@ int run_impl(int argc, char** argv) {
             ss.dfly_window = draft_window;
         } else if (draft_kind != nullptr) {
             std::printf("  draft          %s OFF: --draft-max 0; plain decoding\n", draft_kind);
+        }
+        {
+            const auto at_feat = detect_arch_tuning(own::engine_device());
+            auto ef_on = [](const char* n, bool def) {
+                const char* v = std::getenv(n);
+                return v ? (std::atoi(v) != 0) : def;
+            };
+            std::fprintf(stderr,
+                "HY4_FLASH_ACTIVE_FEATURES arch=%s cc=%d uma=%d chunk=%d dense_arena=%d pair_gu=%d "
+                "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d draft_window=%s\n",
+                at_feat.name, at_feat.cc, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
+                ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_RESIDENT_PAIR_GU", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_PIN_EXPERT_MMAP", !at_feat.unified_memory) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_PREFILL_PIPELINE", !at_feat.unified_memory) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_PREFILL_ROW_PLAN", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_PREFILL_QUANT_REUSE", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_GPU_SAMPLE", true) ? 1 : 0,
+                dfly_window_name(draft_window));
         }
         return serve_loop(ss);
     }

@@ -750,7 +750,7 @@ __global__ void repeated_head_ids(int32_t* ids, int count, int tokens) {
     if(i<count)ids[i]=i/tokens;
 }
 bool verify_heads(int type,int nt) {
-    static const bool on=[] {const char* v=std::getenv("STRATA_HY4_FLASH_VERIFY_HEADS");return v&&std::atoi(v)!=0;}();
+    static const bool on=[] {const char* v=std::getenv("STRATA_HY4_FLASH_VERIFY_HEADS");return v==nullptr||std::atoi(v)!=0;}();
     return on && nt>1 && nt<=8 && type==8;
 }
 /// Report the operation that invalidates stream capture when the capture probe is enabled.
@@ -3425,7 +3425,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // CPU ranks, indexed GPU down kernels write only their other ranks.
     static const bool direct_cpu_parts = [] {
         const char* e = std::getenv("STRATA_HY4_FLASH_CPU_DIRECT_PARTS");
-        return e != nullptr && std::atoi(e) != 0;
+        return e == nullptr || std::atoi(e) != 0;
     }();
     const bool use_direct_cpu_parts = direct_cpu_parts && asynchronous &&
                                       w.async_group->cpu_parts != nullptr;
@@ -3552,13 +3552,13 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // overwrites the fallback buffer while the shared stream would still be reading it.
     // Run the shared expert on exactly one branch to avoid adding its output twice.
     static const char* shared_stream_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM");
-    const bool fork_shared = !use_peer_shexp && asynchronous && cur_in.q8 != nullptr && shared_stream_flag &&
-        std::atoi(shared_stream_flag) != 0 && w.async_group->shared_stream &&
+    const bool fork_shared = !use_peer_shexp && asynchronous && cur_in.q8 != nullptr &&
+        (shared_stream_flag == nullptr || std::atoi(shared_stream_flag) != 0) && w.async_group->shared_stream &&
         w.async_group->shared_fork_event && w.async_group->shared_join_event && w.async_group->shared_q8;
     static const char* early_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_EARLY");
     const bool early_shared = !use_peer_shexp && !fork_shared && asynchronous && early_flag && std::atoi(early_flag) != 0;
     static const char* compact_flag = std::getenv("STRATA_HY4_FLASH_ASYNC_COMPACT_MISS");
-    const bool compact_miss = asynchronous && compact_flag && std::atoi(compact_flag) != 0;
+    const bool compact_miss = asynchronous && (compact_flag == nullptr || std::atoi(compact_flag) != 0);
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
@@ -3846,7 +3846,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             }
             static const bool plan_on = [] {
                 const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_ROW_PLAN");
-                return v != nullptr && std::atoi(v) != 0;
+                return v == nullptr || std::atoi(v) != 0;
             }();
             std::vector<MoeBatchPlan> row_plans;
             std::size_t plan_at = 0;
@@ -4080,10 +4080,10 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         // w13: gate and up in one launch when they are the same type. Same activation, same shape, same
         // expert index - only the bank and the output differ.
         static const bool compact_pair_gu=[] {
-            const char* e=std::getenv("STRATA_HY4_FLASH_COMPACT_PAIR_GU");return e&&std::atoi(e)!=0;
+            const char* e=std::getenv("STRATA_HY4_FLASH_COMPACT_PAIR_GU");return e==nullptr||std::atoi(e)!=0;
         }();
         static const bool resident_pair_gu=[] {
-            const char* e=std::getenv("STRATA_HY4_FLASH_RESIDENT_PAIR_GU");return e&&std::atoi(e)!=0;
+            const char* e=std::getenv("STRATA_HY4_FLASH_RESIDENT_PAIR_GU");return e==nullptr||std::atoi(e)!=0;
         }();
         // Contiguous [gate; up] Blackwell Wave-2 path (sm120_moe_gu): when TierPool provides a packed
         // [2*expert_ff, expert_dim] plane and STRATA_HY4_FLASH_SM120_MOE_GU=1, execute gate+up+SwiGLU+Q8

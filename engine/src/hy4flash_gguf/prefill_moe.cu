@@ -361,7 +361,8 @@ int moe_group_rows(int k, int n_tok) {
     static const int cap = [] {
         const char* p = std::getenv("STRATA_HY4_FLASH_PREFILL_ROW_PLAN");
         const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_GROUP_ROWS");
-        return p != nullptr && std::atoi(p) != 0 && v != nullptr ? std::max(0, std::atoi(v)) : 0;
+        const bool plan_on = (p == nullptr || std::atoi(p) != 0);
+        return plan_on ? (v != nullptr ? std::max(0, std::atoi(v)) : 1024) : 0;
     }();
     // At least a complete expert's rows fit; the router chooses each expert at most once per token.
     return cap > 0 && n_tok > kMoeBatchMin ? std::min(k * n_tok, std::max(cap, n_tok)) : 0;
@@ -492,7 +493,7 @@ std::vector<MoeBatchPlan> moe_prepare_batches(const std::vector<int32_t>& ids,
     auto* data = static_cast<int32_t*>(store.dev);
     static const bool reuse = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_QUANT_REUSE");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || std::atoi(v) != 0;
     }();
     if (reuse) {
         const std::size_t qb = MMQ::q8_bytes(ent, expert_dim);
@@ -594,7 +595,7 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
 
     static const bool active_scatter = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_ROW_SCATTER");
-        return v != nullptr && std::atoi(v) != 0;
+        return v == nullptr || std::atoi(v) != 0;
     }();
     std::int64_t max_rows = 0, n_row = 0;
     if (plan != nullptr) {

@@ -394,7 +394,8 @@ struct Mtp::Impl {
             return;
         }
         const char* workers = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
-        c->pool = std::make_unique<CpuExperts>(workers ? std::atoi(workers) : 8);
+        const int parsed_w = workers ? std::atoi(workers) : 0;
+        c->pool = std::make_unique<CpuExperts>(parsed_w > 0 ? parsed_w : 8);
         check(cudaHostAlloc((void**)&c->host, sizeof(DraftMailbox), strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped)));
         new (c->host) DraftMailbox{};
         check(cudaHostGetDevicePointer((void**)&c->device.mailbox, c->host, 0));
