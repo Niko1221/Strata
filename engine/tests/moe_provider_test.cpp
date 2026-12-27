@@ -63,7 +63,7 @@ int main() {
         CHECK(!accepts(other, {13000, Image::family120f, true}));
         CHECK(!accepts(other, {13000, Image::portable, true}));
     }
-    for (int cc : {52, 60, 61, 70, 75, 80, 86, 89, 90, 100, 103, 120, 121}) {
+    for (int cc : {52, 60, 61, 70, 75, 80, 86, 87, 89, 90, 100, 103, 120, 121}) {
         const auto p = snapshot({Backend::cuda, cc, limits, false}, {});
         CHECK(p.tuning != Tuning::unsupported);
         CHECK(p.dp4a == (cc >= 61));
@@ -125,6 +125,8 @@ int main() {
     CHECK(!accepts(snapshot(rtx, {false, 121}), {13000, Image::family120f, true}));
     CHECK(!accepts(snapshot(gb, {false, 121}), {13000, Image::family120f, true}));
     CHECK(snapshot(rtx, {false, 80}).shared_per_block == 101376);
+    CHECK(snapshot({Backend::cuda, 87, {16, 48, 166912, 166912, 0, 0, 1024}, true}, {}).tuning == Tuning::sm86);
+    CHECK(block_limit(87) == 166912);
 
     const auto policy = resolve_policy({-1, 8, Tier::device});
     const auto family = resolve_policy({-1, 8, Tier::family});

@@ -66,7 +66,8 @@ constexpr Tuning tuning_for(int cc, int processors) noexcept {
     case 70: return Tuning::volta;
     case 75: return Tuning::turing;
     case 80: return Tuning::sm80;
-    case 86: return Tuning::sm86;
+    case 86:
+    case 87: return Tuning::sm86;
     case 89: return Tuning::ada;
     case 90: return Tuning::hopper;
     case 100:
@@ -85,7 +86,8 @@ constexpr std::size_t block_limit(int cc) noexcept {
     case 60: case 61: return 49152;
     case 70: return 98304;
     case 75: return 65536;
-    case 80: return 166912;
+    case 80:
+    case 87: return 166912;
     default: return 101376;
     }
 }
