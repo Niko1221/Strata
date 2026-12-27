@@ -34,6 +34,10 @@ namespace strata::hy4_flash::own {
 
 constexpr int kTypeF32 = 0;
 constexpr int kTypeF16 = 1;
+constexpr int kTypeQ4_0 = 2;
+constexpr int kTypeQ4_1 = 3;
+constexpr int kTypeQ5_0 = 6;
+constexpr int kTypeQ5_1 = 7;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeQ2_K = 10;
 constexpr int kTypeQ3_K = 11;
@@ -43,13 +47,17 @@ constexpr int kTypeQ6_K = 14;
 constexpr int kTypeIQ2_XXS = 16;
 constexpr int kTypeIQ2_XS = 17;
 constexpr int kTypeIQ3_XXS = 18;
+constexpr int kTypeIQ1_S = 19;
 constexpr int kTypeIQ4_NL = 20;
 constexpr int kTypeIQ3_S = 21;
 constexpr int kTypeIQ2_S = 22;
 constexpr int kTypeIQ4_XS = 23;
+constexpr int kTypeIQ1_M = 29;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMXFP4 = 39;
 constexpr int kTypeNVFP4 = 40;
+constexpr int kTypeQ1_0 = 41;
+constexpr int kTypeQ2_0 = 42;
 
 /// Bytes of one decode-image column of `n_in` values (n_in a multiple of 32): see the layout above.
 constexpr std::size_t act_row_size(int n_in) { return (std::size_t) n_in + 2 * (((std::size_t) n_in / 8 + 15) / 16 * 16); }

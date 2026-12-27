@@ -16,15 +16,21 @@ namespace iqtab {
 #include "strata/quant/strata-quant-common.h"
 }  // namespace iqtab
 
-constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14,
-              kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23,
-              kBF16 = 30, kMXFP4 = 39, kNVFP4 = 40, kQ1_0 = 41;
+constexpr int kF32 = 0, kF16 = 1, kQ4_0 = 2, kQ4_1 = 3, kQ5_0 = 6, kQ5_1 = 7, kQ8_0 = 8, kQ2_K = 10, kQ3_K = 11,
+              kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ1_S = 19,
+              kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kBF16 = 30, kMXFP4 = 39, kNVFP4 = 40,
+              kQ1_0 = 41, kQ2_0 = 42;
 
 constexpr __host__ __device__ int block_elems(int t) {
-    return (t == kQ8_0 || t == kIQ4_NL || t == kMXFP4) ? 32 : (t == kNVFP4 ? 64 : (t == kQ1_0 ? 128 : 256));
+    return (t == kQ4_0 || t == kQ4_1 || t == kQ5_0 || t == kQ5_1 || t == kQ8_0 || t == kIQ4_NL || t == kMXFP4) ? 32 :
+           ((t == kNVFP4 || t == kQ2_0) ? 64 : (t == kQ1_0 ? 128 : 256));
 }
 constexpr __host__ __device__ int block_bytes(int t) {
     switch (t) {
+        case kQ4_0:    return 18;
+        case kQ4_1:    return 20;
+        case kQ5_0:    return 22;
+        case kQ5_1:    return 24;
         case kQ8_0:    return 34;
         case kQ2_K:    return 84;
         case kQ3_K:    return 110;
@@ -34,13 +40,16 @@ constexpr __host__ __device__ int block_bytes(int t) {
         case kIQ2_XXS: return 66;
         case kIQ2_XS:  return 74;
         case kIQ3_XXS: return 98;
+        case kIQ1_S:   return 50;
         case kIQ4_NL:  return 18;
         case kIQ3_S:   return 110;
         case kIQ2_S:   return 82;
         case kIQ4_XS:  return 136;
+        case kIQ1_M:   return 56;
         case kMXFP4:   return 17;
         case kNVFP4:   return 36;
         case kQ1_0:    return 18;
+        case kQ2_0:    return 18;
         default:       return 0;
     }
 }
@@ -299,7 +308,7 @@ __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, fl
             v[j + 16] = __fmul_rn(d1, static_cast<float>(iqtab::kvalues_fp4[q[j + 8] & 0x0Fu]));
             v[j + 24] = __fmul_rn(d1, static_cast<float>(iqtab::kvalues_fp4[q[j + 8] >> 4]));
         }
-    } else {
+    } else if constexpr (TYPE == kQ1_0) {
         // kQ1_0: 128-elem block (18 bytes), unit = 32 elems (u>>2 = block, u&3 = sub-block)
         const std::uint8_t* b = rowp + (u >> 2) * 18;
         const float d = h2f(b);
@@ -311,6 +320,110 @@ __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, fl
             for (int bit = 0; bit < 8; ++bit) {
                 v[byte_i * 8 + bit] = ((bits >> bit) & 1u) ? d : -d;
             }
+        }
+    } else if constexpr (TYPE == kQ4_0) {
+        const std::uint8_t* b = rowp + u * 18;
+        const float d = h2f(b);
+        const std::uint8_t* q = b + 2;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            v[i]      = __fmul_rn(d, static_cast<float>(static_cast<int>(q[i] & 0x0Fu) - 8));
+            v[i + 16] = __fmul_rn(d, static_cast<float>(static_cast<int>(q[i] >> 4) - 8));
+        }
+    } else if constexpr (TYPE == kQ4_1) {
+        const std::uint8_t* b = rowp + u * 20;
+        const float d = h2f(b), m = h2f(b + 2);
+        const std::uint8_t* q = b + 4;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            v[i]      = __fmaf_rn(d, static_cast<float>(q[i] & 0x0Fu), m);
+            v[i + 16] = __fmaf_rn(d, static_cast<float>(q[i] >> 4), m);
+        }
+    } else if constexpr (TYPE == kQ5_0) {
+        const std::uint8_t* b = rowp + u * 22;
+        const float d = h2f(b);
+        const std::uint32_t qh = ld32_u(b + 2);
+        const std::uint8_t* q = b + 6;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int w0 = (static_cast<int>(q[i] & 0x0Fu) | (static_cast<int>((qh >> i) & 1u) << 4)) - 16;
+            const int w1 = (static_cast<int>(q[i] >> 4) | (static_cast<int>((qh >> (i + 16)) & 1u) << 4)) - 16;
+            v[i]      = __fmul_rn(d, static_cast<float>(w0));
+            v[i + 16] = __fmul_rn(d, static_cast<float>(w1));
+        }
+    } else if constexpr (TYPE == kQ5_1) {
+        const std::uint8_t* b = rowp + u * 24;
+        const float d = h2f(b), m = h2f(b + 2);
+        const std::uint32_t qh = ld32_u(b + 4);
+        const std::uint8_t* q = b + 8;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int w0 = static_cast<int>(q[i] & 0x0Fu) | (static_cast<int>((qh >> i) & 1u) << 4);
+            const int w1 = static_cast<int>(q[i] >> 4) | (static_cast<int>((qh >> (i + 16)) & 1u) << 4);
+            v[i]      = __fmaf_rn(d, static_cast<float>(w0), m);
+            v[i + 16] = __fmaf_rn(d, static_cast<float>(w1), m);
+        }
+    } else if constexpr (TYPE == kIQ1_S) {
+        const std::uint8_t* b = rowp + (u >> 3) * 50;
+        const int ib = static_cast<int>(u & 7);
+        const float d = h2f(b);
+        const unsigned qh = static_cast<unsigned>(b[34 + 2 * ib]) | (static_cast<unsigned>(b[35 + 2 * ib]) << 8);
+        const float dl = __fmul_rn(__fmul_rn(d, static_cast<float>(2 * ((qh >> 12) & 7u) + 1)), 0.125f);
+        const int delta8 = (qh & 0x8000u) ? -1 : 1;
+        const std::uint8_t* qs = b + 2 + 4 * ib;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const unsigned idx = static_cast<unsigned>(qs[l]) | (((qh >> (3 * l)) & 7u) << 8);
+            const std::uint32_t g32 = iqtab::iq1s_grid_gpu[idx];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int gv = static_cast<int>((g32 >> (8 * (k & 3) + 4 * (k >> 2))) & 0x0Fu) - 1;
+                v[8 * l + k] = __fmul_rn(dl, static_cast<float>(8 * gv + delta8));
+            }
+        }
+    } else if constexpr (TYPE == kIQ1_M) {
+        const std::uint8_t* b = rowp + (u >> 3) * 56;
+        const int ib = static_cast<int>(u & 7);
+        const unsigned sc0 = static_cast<unsigned>(b[48]) | (static_cast<unsigned>(b[49]) << 8);
+        const unsigned sc1 = static_cast<unsigned>(b[50]) | (static_cast<unsigned>(b[51]) << 8);
+        const unsigned sc2 = static_cast<unsigned>(b[52]) | (static_cast<unsigned>(b[53]) << 8);
+        const unsigned sc3 = static_cast<unsigned>(b[54]) | (static_cast<unsigned>(b[55]) << 8);
+        const unsigned d16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+        const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(d16)));
+        const unsigned scw = (ib < 2) ? sc0 : ((ib < 4) ? sc1 : ((ib < 6) ? sc2 : sc3));
+        const float dl1 = __fmul_rn(__fmul_rn(d, static_cast<float>(2 * ((scw >> (6 * (ib & 1) + 0)) & 7u) + 1)), 0.125f);
+        const float dl2 = __fmul_rn(__fmul_rn(d, static_cast<float>(2 * ((scw >> (6 * (ib & 1) + 3)) & 7u) + 1)), 0.125f);
+        const unsigned qh0 = b[32 + 2 * ib], qh1 = b[32 + 2 * ib + 1];
+        const unsigned idx[4] = {
+            static_cast<unsigned>(b[4 * ib + 0]) | ((qh0 << 8) & 0x700u),
+            static_cast<unsigned>(b[4 * ib + 1]) | ((qh0 << 4) & 0x700u),
+            static_cast<unsigned>(b[4 * ib + 2]) | ((qh1 << 8) & 0x700u),
+            static_cast<unsigned>(b[4 * ib + 3]) | ((qh1 << 4) & 0x700u),
+        };
+        const int d8[4] = {(qh0 & 0x08u) ? -1 : 1, (qh0 & 0x80u) ? -1 : 1,
+                           (qh1 & 0x08u) ? -1 : 1, (qh1 & 0x80u) ? -1 : 1};
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float dl = (l < 2) ? dl1 : dl2;
+            const std::uint32_t g32 = iqtab::iq1s_grid_gpu[idx[l]];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int gv = static_cast<int>((g32 >> (8 * (k & 3) + 4 * (k >> 2))) & 0x0Fu) - 1;
+                v[8 * l + k] = __fmul_rn(dl, static_cast<float>(8 * gv + d8[l]));
+            }
+        }
+    } else {
+        // kQ2_0: 64-elem block (18 bytes), unit = 32 elems (u>>1 = block, u&1 = half)
+        const std::uint8_t* b = rowp + (u >> 1) * 18;
+        const float d = h2f(b);
+        const std::uint8_t* q = b + 2 + (u & 1) * 8;
+#pragma unroll
+        for (int byte_i = 0; byte_i < 8; ++byte_i) {
+            const unsigned qb = q[byte_i];
+            v[byte_i * 4 + 0] = __fmul_rn(d, static_cast<float>(static_cast<int>((qb >> 0) & 3u) - 1));
+            v[byte_i * 4 + 1] = __fmul_rn(d, static_cast<float>(static_cast<int>((qb >> 2) & 3u) - 1));
+            v[byte_i * 4 + 2] = __fmul_rn(d, static_cast<float>(static_cast<int>((qb >> 4) & 3u) - 1));
+            v[byte_i * 4 + 3] = __fmul_rn(d, static_cast<float>(static_cast<int>((qb >> 6) & 3u) - 1));
         }
     }
 }
@@ -387,6 +500,10 @@ template <bool HALF>
 bool dequant_dispatch(int type, const void* w, long row0, long rows, long cols, void* dst, cudaStream_t st) {
     if (rows <= 0 || cols <= 0 || w == nullptr || dst == nullptr) return false;
     switch (type) {
+        case kQ4_0:    return launch_q<kQ4_0, HALF>(w, row0, rows, cols, dst, st);
+        case kQ4_1:    return launch_q<kQ4_1, HALF>(w, row0, rows, cols, dst, st);
+        case kQ5_0:    return launch_q<kQ5_0, HALF>(w, row0, rows, cols, dst, st);
+        case kQ5_1:    return launch_q<kQ5_1, HALF>(w, row0, rows, cols, dst, st);
         case kQ8_0:    return launch_q<kQ8_0, HALF>(w, row0, rows, cols, dst, st);
         case kQ2_K:    return launch_q<kQ2_K, HALF>(w, row0, rows, cols, dst, st);
         case kQ3_K:    return launch_q<kQ3_K, HALF>(w, row0, rows, cols, dst, st);
@@ -396,13 +513,16 @@ bool dequant_dispatch(int type, const void* w, long row0, long rows, long cols, 
         case kIQ2_XXS: return launch_q<kIQ2_XXS, HALF>(w, row0, rows, cols, dst, st);
         case kIQ2_XS:  return launch_q<kIQ2_XS, HALF>(w, row0, rows, cols, dst, st);
         case kIQ3_XXS: return launch_q<kIQ3_XXS, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ1_S:   return launch_q<kIQ1_S, HALF>(w, row0, rows, cols, dst, st);
         case kIQ4_NL:  return launch_q<kIQ4_NL, HALF>(w, row0, rows, cols, dst, st);
         case kIQ3_S:   return launch_q<kIQ3_S, HALF>(w, row0, rows, cols, dst, st);
         case kIQ2_S:   return launch_q<kIQ2_S, HALF>(w, row0, rows, cols, dst, st);
         case kIQ4_XS:  return launch_q<kIQ4_XS, HALF>(w, row0, rows, cols, dst, st);
+        case kIQ1_M:   return launch_q<kIQ1_M, HALF>(w, row0, rows, cols, dst, st);
         case kMXFP4:   return launch_q<kMXFP4, HALF>(w, row0, rows, cols, dst, st);
         case kNVFP4:   return launch_q<kNVFP4, HALF>(w, row0, rows, cols, dst, st);
         case kQ1_0:    return launch_q<kQ1_0, HALF>(w, row0, rows, cols, dst, st);
+        case kQ2_0:    return launch_q<kQ2_0, HALF>(w, row0, rows, cols, dst, st);
         case kF32:     return launch_simple<kF32, HALF>(w, row0, rows, cols, dst, st);
         case kF16:     return launch_simple<kF16, HALF>(w, row0, rows, cols, dst, st);
         case kBF16:    return launch_simple<kBF16, HALF>(w, row0, rows, cols, dst, st);

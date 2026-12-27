@@ -69,6 +69,10 @@ constexpr int kAsw = 84;          // activation row stride in shared words (8 bl
 
 constexpr __host__ __device__ int kBlockBytes(int type) {
     switch (type) {
+        case kTypeQ4_0:    return 18;
+        case kTypeQ4_1:    return 20;
+        case kTypeQ5_0:    return 22;
+        case kTypeQ5_1:    return 24;
         case kTypeQ8_0:    return 34;
         case kTypeQ2_K:    return 84;
         case kTypeQ3_K:    return 110;
@@ -78,18 +82,23 @@ constexpr __host__ __device__ int kBlockBytes(int type) {
         case kTypeIQ2_XXS: return 66;
         case kTypeIQ2_XS:  return 74;
         case kTypeIQ3_XXS: return 98;
+        case kTypeIQ1_S:   return 50;
         case kTypeIQ4_NL:  return 18;
         case kTypeIQ3_S:   return 110;
         case kTypeIQ2_S:   return 82;
         case kTypeIQ4_XS:  return 136;
+        case kTypeIQ1_M:   return 56;
         case kTypeMXFP4:   return 17;
         case kTypeNVFP4:   return 36;
         case kTypeQ1_0:    return 18;
+        case kTypeQ2_0:    return 18;
         default:           return 0;
     }
 }
 constexpr __host__ __device__ int kBlockElems(int type) {
-    return (type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 : (type == kTypeNVFP4 ? 64 : (type == kTypeQ1_0 ? 128 : 256));
+    return (type == kTypeQ4_0 || type == kTypeQ4_1 || type == kTypeQ5_0 || type == kTypeQ5_1 ||
+            type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 :
+           ((type == kTypeNVFP4 || type == kTypeQ2_0) ? 64 : (type == kTypeQ1_0 ? 128 : 256));
 }
 // bytes of one stage (256 elements) of one weight row, and the shared row stride in words
 constexpr __host__ __device__ int kStageBytes(int type) {
@@ -101,10 +110,11 @@ constexpr __host__ __device__ int kWsw(int type) {
     return (nuw + 3) & ~3;
 }
 constexpr __host__ __device__ bool kIsHalf16(int type) {
-    return type == kTypeQ6_K || type == kTypeQ3_K || type == kTypeIQ2_XS || type == kTypeIQ2_S || type == kTypeNVFP4;
+    return type == kTypeQ6_K || type == kTypeQ3_K || type == kTypeIQ2_XS || type == kTypeIQ2_S ||
+           type == kTypeNVFP4 || type == kTypeIQ1_M;
 }
 constexpr __host__ __device__ bool kHasMin32(int type) {
-    return type == kTypeQ4_K || type == kTypeQ5_K;
+    return type == kTypeQ4_K || type == kTypeQ5_K || type == kTypeQ4_1 || type == kTypeQ5_1;
 }
 
 struct Params {
@@ -256,7 +266,7 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[1] >> sh) & 0x0Fu])) << 8) |
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[2] >> sh) & 0x0Fu])) << 16) |
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[3] >> sh) & 0x0Fu])) << 24);
-    } else {
+    } else if constexpr (TYPE == kTypeQ1_0) {
         // kTypeQ1_0: 2 blocks of 18 bytes (128 elems each) per stage, 4 sub-blocks of 32 bits per block
         const int b = kb >> 2, sb = kb & 3;
         const std::uint8_t* q = blk + 18 * b + 2 + 4 * sb;
@@ -265,6 +275,74 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 2u) ? 1 : -1)) << 8) |
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 4u) ? 1 : -1)) << 16) |
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 8u) ? 1 : -1)) << 24);
+    } else if constexpr (TYPE == kTypeQ4_0) {
+        const std::uint8_t* q = blk + 18 * kb + 2 + (widx & 3) * 4;
+        const int sh = (widx >= 4) ? 4 : 0;
+        return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((q[0] >> sh) & 0x0Fu) - 8)) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((q[1] >> sh) & 0x0Fu) - 8)) << 8) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((q[2] >> sh) & 0x0Fu) - 8)) << 16) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((q[3] >> sh) & 0x0Fu) - 8)) << 24);
+    } else if constexpr (TYPE == kTypeQ4_1) {
+        const std::uint8_t* q = blk + 20 * kb + 4 + (widx & 3) * 4;
+        const int sh = (widx >= 4) ? 4 : 0;
+        return static_cast<std::uint32_t>((q[0] >> sh) & 0x0Fu) |
+               (static_cast<std::uint32_t>((q[1] >> sh) & 0x0Fu) << 8) |
+               (static_cast<std::uint32_t>((q[2] >> sh) & 0x0Fu) << 16) |
+               (static_cast<std::uint32_t>((q[3] >> sh) & 0x0Fu) << 24);
+    } else if constexpr (TYPE == kTypeQ5_0) {
+        const std::uint8_t* bp = blk + 22 * kb;
+        const std::uint32_t qh = ld_u32_unaligned(bp + 2);
+        const int j0 = (widx & 3) * 4, sh = (widx >= 4) ? 4 : 0, hb = widx * 4;
+        const std::uint8_t* q = bp + 6 + j0;
+        return static_cast<std::uint32_t>(static_cast<std::uint8_t>((static_cast<int>((q[0] >> sh) & 0x0Fu) | (static_cast<int>((qh >> (hb + 0)) & 1u) << 4)) - 16)) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((static_cast<int>((q[1] >> sh) & 0x0Fu) | (static_cast<int>((qh >> (hb + 1)) & 1u) << 4)) - 16)) << 8) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((static_cast<int>((q[2] >> sh) & 0x0Fu) | (static_cast<int>((qh >> (hb + 2)) & 1u) << 4)) - 16)) << 16) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((static_cast<int>((q[3] >> sh) & 0x0Fu) | (static_cast<int>((qh >> (hb + 3)) & 1u) << 4)) - 16)) << 24);
+    } else if constexpr (TYPE == kTypeQ5_1) {
+        const std::uint8_t* bp = blk + 24 * kb;
+        const std::uint32_t qh = ld_u32_unaligned(bp + 4);
+        const int j0 = (widx & 3) * 4, sh = (widx >= 4) ? 4 : 0, hb = widx * 4;
+        const std::uint8_t* q = bp + 8 + j0;
+        return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((q[0] >> sh) & 0x0Fu) | (static_cast<int>((qh >> (hb + 0)) & 1u) << 4))) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((q[1] >> sh) & 0x0Fu) | (static_cast<int>((qh >> (hb + 1)) & 1u) << 4))) << 8) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((q[2] >> sh) & 0x0Fu) | (static_cast<int>((qh >> (hb + 2)) & 1u) << 4))) << 16) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((q[3] >> sh) & 0x0Fu) | (static_cast<int>((qh >> (hb + 3)) & 1u) << 4))) << 24);
+    } else if constexpr (TYPE == kTypeIQ1_S) {
+        const int l = widx >> 1, hi4 = widx & 1;
+        const unsigned qh = static_cast<unsigned>(blk[34 + 2 * kb]) | (static_cast<unsigned>(blk[35 + 2 * kb]) << 8);
+        const int delta8 = (qh & 0x8000u) ? -1 : 1;
+        const unsigned idx = static_cast<unsigned>(blk[2 + 4 * kb + l]) | (((qh >> (3 * l)) & 7u) << 8);
+        const std::uint32_t g4 = (iqtab::iq1s_grid_gpu[idx] >> (4 * hi4)) & 0x0F0F0F0Fu;
+        const int v0 = 8 * (static_cast<int>((g4 >> 0) & 0x0Fu) - 1) + delta8;
+        const int v1 = 8 * (static_cast<int>((g4 >> 8) & 0x0Fu) - 1) + delta8;
+        const int v2 = 8 * (static_cast<int>((g4 >> 16) & 0x0Fu) - 1) + delta8;
+        const int v3 = 8 * (static_cast<int>((g4 >> 24) & 0x0Fu) - 1) + delta8;
+        return static_cast<std::uint32_t>(static_cast<std::uint8_t>(v0)) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v1)) << 8) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v2)) << 16) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v3)) << 24);
+    } else if constexpr (TYPE == kTypeIQ1_M) {
+        const int l = widx >> 1, hi4 = widx & 1;
+        const unsigned qhb = blk[32 + 2 * kb + (l >> 1)];
+        const unsigned idx = static_cast<unsigned>(blk[4 * kb + l]) | (((qhb << ((l & 1) ? 4 : 8)) & 0x700u));
+        const int delta8 = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -1 : 1;
+        const std::uint32_t g4 = (iqtab::iq1s_grid_gpu[idx] >> (4 * hi4)) & 0x0F0F0F0Fu;
+        const int v0 = 8 * (static_cast<int>((g4 >> 0) & 0x0Fu) - 1) + delta8;
+        const int v1 = 8 * (static_cast<int>((g4 >> 8) & 0x0Fu) - 1) + delta8;
+        const int v2 = 8 * (static_cast<int>((g4 >> 16) & 0x0Fu) - 1) + delta8;
+        const int v3 = 8 * (static_cast<int>((g4 >> 24) & 0x0Fu) - 1) + delta8;
+        return static_cast<std::uint32_t>(static_cast<std::uint8_t>(v0)) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v1)) << 8) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v2)) << 16) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(v3)) << 24);
+    } else {
+        // kTypeQ2_0: 4 blocks of 18 bytes (64 elems each) per stage, 2 sub-blocks of 32 elems (8 bytes) per block
+        const int b = kb >> 1, sb = kb & 1;
+        const unsigned qb = blk[18 * b + 2 + 8 * sb + widx];
+        return static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((qb >> 0) & 3u) - 1)) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((qb >> 2) & 3u) - 1)) << 8) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((qb >> 4) & 3u) - 1)) << 16) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<int>((qb >> 6) & 3u) - 1)) << 24);
     }
 }
 
@@ -505,8 +583,34 @@ pg_kernel(const Params p) {
                     const int b = kb >> 1, h = kb & 1;
                     const std::uint8_t* ds = blk + 36 * b;
                     f = make_float2(pg_ue4m3_half(ds[2 * h]), pg_ue4m3_half(ds[2 * h + 1]));
-                } else {
+                } else if constexpr (TYPE == kTypeQ1_0) {
                     const int b = kb >> 2;
+                    f = make_float2(h2f_b(blk + 18 * b), 0.f);
+                } else if constexpr (TYPE == kTypeQ4_0) {
+                    f = make_float2(h2f_b(blk + 18 * kb), 0.f);
+                } else if constexpr (TYPE == kTypeQ4_1) {
+                    f = make_float2(h2f_b(blk + 20 * kb), -h2f_b(blk + 20 * kb + 2));
+                } else if constexpr (TYPE == kTypeQ5_0) {
+                    f = make_float2(h2f_b(blk + 22 * kb), 0.f);
+                } else if constexpr (TYPE == kTypeQ5_1) {
+                    f = make_float2(h2f_b(blk + 24 * kb), -h2f_b(blk + 24 * kb + 2));
+                } else if constexpr (TYPE == kTypeIQ1_S) {
+                    const float d = h2f_b(blk);
+                    const unsigned qh = static_cast<unsigned>(blk[34 + 2 * kb]) | (static_cast<unsigned>(blk[35 + 2 * kb]) << 8);
+                    f = make_float2(__fmul_rn(__fmul_rn(d, static_cast<float>(2 * ((qh >> 12) & 7u) + 1)), 0.125f), 0.f);
+                } else if constexpr (TYPE == kTypeIQ1_M) {
+                    const unsigned sc0 = static_cast<unsigned>(blk[48]) | (static_cast<unsigned>(blk[49]) << 8);
+                    const unsigned sc1 = static_cast<unsigned>(blk[50]) | (static_cast<unsigned>(blk[51]) << 8);
+                    const unsigned sc2 = static_cast<unsigned>(blk[52]) | (static_cast<unsigned>(blk[53]) << 8);
+                    const unsigned sc3 = static_cast<unsigned>(blk[54]) | (static_cast<unsigned>(blk[55]) << 8);
+                    const unsigned d16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+                    const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(d16)));
+                    const unsigned scw = (kb < 2) ? sc0 : ((kb < 4) ? sc1 : ((kb < 6) ? sc2 : sc3));
+                    const float dl1 = __fmul_rn(__fmul_rn(d, static_cast<float>(2 * ((scw >> (6 * (kb & 1) + 0)) & 7u) + 1)), 0.125f);
+                    const float dl2 = __fmul_rn(__fmul_rn(d, static_cast<float>(2 * ((scw >> (6 * (kb & 1) + 3)) & 7u) + 1)), 0.125f);
+                    f = make_float2(dl1, dl2);
+                } else {
+                    const int b = kb >> 1;
                     f = make_float2(h2f_b(blk + 18 * b), 0.f);
                 }
                 sWf[kb * BM + row] = f;
@@ -851,6 +955,10 @@ bool launch_type(const Params& p, int cfg, int n, std::int64_t w_rows, std::int6
 template <bool MMA>
 bool launch_dispatch(int type, const Params& p, int cfg, int n, std::int64_t w_rows, std::int64_t max_rows, cudaStream_t st) {
     switch (type) {
+        case kTypeQ4_0:    return launch_type<kTypeQ4_0, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeQ4_1:    return launch_type<kTypeQ4_1, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeQ5_0:    return launch_type<kTypeQ5_0, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeQ5_1:    return launch_type<kTypeQ5_1, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeQ8_0:    return launch_type<kTypeQ8_0, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeQ2_K:    return launch_type<kTypeQ2_K, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeQ3_K:    return launch_type<kTypeQ3_K, MMA>(p, cfg, n, w_rows, max_rows, st);
@@ -860,13 +968,16 @@ bool launch_dispatch(int type, const Params& p, int cfg, int n, std::int64_t w_r
         case kTypeIQ2_XXS: return launch_type<kTypeIQ2_XXS, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeIQ2_XS:  return launch_type<kTypeIQ2_XS, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeIQ3_XXS: return launch_type<kTypeIQ3_XXS, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeIQ1_S:   return launch_type<kTypeIQ1_S, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeIQ4_NL:  return launch_type<kTypeIQ4_NL, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeIQ3_S:   return launch_type<kTypeIQ3_S, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeIQ2_S:   return launch_type<kTypeIQ2_S, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeIQ4_XS:  return launch_type<kTypeIQ4_XS, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeIQ1_M:   return launch_type<kTypeIQ1_M, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeMXFP4:   return launch_type<kTypeMXFP4, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeNVFP4:   return launch_type<kTypeNVFP4, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeQ1_0:    return launch_type<kTypeQ1_0, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeQ2_0:    return launch_type<kTypeQ2_0, MMA>(p, cfg, n, w_rows, max_rows, st);
         default:           return false;
     }
 }

@@ -33,21 +33,28 @@ namespace strata::hy4_flash::cpu::own_rows {
 using own::ActBlock;
 
 bool type_supported(int type) {
-    return type == kTypeQ8_0 || type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K ||
+    return type == kTypeQ4_0 || type == kTypeQ4_1 || type == kTypeQ5_0 || type == kTypeQ5_1 ||
+           type == kTypeQ8_0 || type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K ||
            type == kTypeQ5_K || type == kTypeQ6_K || type == kTypeIQ2_XXS || type == kTypeIQ2_XS ||
-           type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ4_NL ||
-           type == kTypeIQ4_XS || type == kTypeMXFP4 || type == kTypeNVFP4 || type == kTypeQ1_0;
+           type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ1_S ||
+           type == kTypeIQ1_M || type == kTypeIQ4_NL || type == kTypeIQ4_XS || type == kTypeMXFP4 ||
+           type == kTypeNVFP4 || type == kTypeQ1_0 || type == kTypeQ2_0;
 }
 int block_elems(int type) {
-    return (type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 :
-           type == kTypeNVFP4 ? 64 :
+    return (type == kTypeQ4_0 || type == kTypeQ4_1 || type == kTypeQ5_0 || type == kTypeQ5_1 ||
+            type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 :
+           (type == kTypeNVFP4 || type == kTypeQ2_0) ? 64 :
            type == kTypeQ1_0 ? 128 :
            (type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ5_K || type == kTypeQ6_K ||
             type == kTypeIQ2_XXS || type == kTypeIQ2_XS || type == kTypeIQ3_XXS || type == kTypeIQ3_S ||
-            type == kTypeIQ2_S || type == kTypeIQ4_XS) ? 256 : 0;
+            type == kTypeIQ2_S || type == kTypeIQ4_XS || type == kTypeIQ1_S || type == kTypeIQ1_M) ? 256 : 0;
 }
 std::size_t block_bytes(int type) {
     switch (type) {
+        case kTypeQ4_0:     return 18;
+        case kTypeQ4_1:     return 20;
+        case kTypeQ5_0:     return 22;
+        case kTypeQ5_1:     return 24;
         case kTypeQ8_0:     return 34;
         case kTypeQ2_K:     return 84;
         case kTypeQ3_K:     return 110;
@@ -57,13 +64,16 @@ std::size_t block_bytes(int type) {
         case kTypeIQ2_XXS:  return 66;
         case kTypeIQ2_XS:   return 74;
         case kTypeIQ3_XXS:  return 98;
+        case kTypeIQ1_S:    return 50;
         case kTypeIQ4_NL:   return 18;
         case kTypeIQ3_S:    return 110;
         case kTypeIQ2_S:    return 82;
         case kTypeIQ4_XS:   return 136;
+        case kTypeIQ1_M:    return 56;
         case kTypeMXFP4:    return 17;
         case kTypeNVFP4:    return 36;
         case kTypeQ1_0:     return 18;
+        case kTypeQ2_0:     return 18;
         default:            return 0;
     }
 }
@@ -890,6 +900,273 @@ static void q1_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t
 DotRowsFn nvfp4_rows_fn() { return nvfp4_rows_scalar; }
 DotRowsFn q1_0_rows_fn() { return q1_0_rows_scalar; }
 
+namespace {
+
+void q4_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 32);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = nt - t0 < kMaxTokens ? nt - t0 : kMaxTokens;
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float lane[kMaxTokens][32] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 18;
+                const float d = half_to_float(rd16(blk));
+                const std::uint8_t* q = blk + 2;
+                const int bl = (b & 15) * 2;
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock& a = ab(act[t0 + t])[b];
+                    int s0 = 0, s1 = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        s0 += (static_cast<int>(q[j] & 0x0Fu) - 8) * static_cast<int>(a.q[j]);
+                        s1 += (static_cast<int>(q[j] >> 4) - 8) * static_cast<int>(a.q[j + 16]);
+                    }
+                    const float da = d * a.d;
+                    lane[t][bl]     = std::fmaf(static_cast<float>(s0), da, lane[t][bl]);
+                    lane[t][bl + 1] = std::fmaf(static_cast<float>(s1), da, lane[t][bl + 1]);
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
+        }
+    }
+}
+
+void q4_1_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 32);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = nt - t0 < kMaxTokens ? nt - t0 : kMaxTokens;
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float lane[kMaxTokens][32] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 20;
+                const float d = half_to_float(rd16(blk));
+                const float m = half_to_float(rd16(blk + 2));
+                const std::uint8_t* q = blk + 4;
+                const int bl = (b & 15) * 2;
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock& a = ab(act[t0 + t])[b];
+                    int s0 = 0, s1 = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        s0 += static_cast<int>(q[j] & 0x0Fu) * static_cast<int>(a.q[j]);
+                        s1 += static_cast<int>(q[j] >> 4) * static_cast<int>(a.q[j + 16]);
+                    }
+                    const float da = d * a.d;
+                    lane[t][bl]     = std::fmaf(static_cast<float>(s0), da, std::fmaf(m, a.s, lane[t][bl]));
+                    lane[t][bl + 1] = std::fmaf(static_cast<float>(s1), da, lane[t][bl + 1]);
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
+        }
+    }
+}
+
+void q5_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 32);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = nt - t0 < kMaxTokens ? nt - t0 : kMaxTokens;
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float lane[kMaxTokens][32] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 22;
+                const float d = half_to_float(rd16(blk));
+                const std::uint32_t qh = static_cast<std::uint32_t>(rd16(blk + 2)) |
+                                         (static_cast<std::uint32_t>(rd16(blk + 4)) << 16);
+                const std::uint8_t* q = blk + 6;
+                const int bl = (b & 15) * 2;
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock& a = ab(act[t0 + t])[b];
+                    int s0 = 0, s1 = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const int w0 = (static_cast<int>(q[j] & 0x0Fu) | (static_cast<int>((qh >> j) & 1u) << 4)) - 16;
+                        const int w1 = (static_cast<int>(q[j] >> 4) | (static_cast<int>((qh >> (j + 16)) & 1u) << 4)) - 16;
+                        s0 += w0 * static_cast<int>(a.q[j]);
+                        s1 += w1 * static_cast<int>(a.q[j + 16]);
+                    }
+                    const float da = d * a.d;
+                    lane[t][bl]     = std::fmaf(static_cast<float>(s0), da, lane[t][bl]);
+                    lane[t][bl + 1] = std::fmaf(static_cast<float>(s1), da, lane[t][bl + 1]);
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
+        }
+    }
+}
+
+void q5_1_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 32);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = nt - t0 < kMaxTokens ? nt - t0 : kMaxTokens;
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float lane[kMaxTokens][32] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 24;
+                const float d = half_to_float(rd16(blk));
+                const float m = half_to_float(rd16(blk + 2));
+                const std::uint32_t qh = static_cast<std::uint32_t>(rd16(blk + 4)) |
+                                         (static_cast<std::uint32_t>(rd16(blk + 6)) << 16);
+                const std::uint8_t* q = blk + 8;
+                const int bl = (b & 15) * 2;
+                for (int t = 0; t < nn; ++t) {
+                    const ActBlock& a = ab(act[t0 + t])[b];
+                    int s0 = 0, s1 = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const int w0 = static_cast<int>(q[j] & 0x0Fu) | (static_cast<int>((qh >> j) & 1u) << 4);
+                        const int w1 = static_cast<int>(q[j] >> 4) | (static_cast<int>((qh >> (j + 16)) & 1u) << 4);
+                        s0 += w0 * static_cast<int>(a.q[j]);
+                        s1 += w1 * static_cast<int>(a.q[j + 16]);
+                    }
+                    const float da = d * a.d;
+                    lane[t][bl]     = std::fmaf(static_cast<float>(s0), da, std::fmaf(m, a.s, lane[t][bl]));
+                    lane[t][bl + 1] = std::fmaf(static_cast<float>(s1), da, lane[t][bl + 1]);
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = butterfly32(lane[t]);
+        }
+    }
+}
+
+void iq1_s_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                       int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = nt - t0 < kMaxTokens ? nt - t0 : kMaxTokens;
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 50;
+                const float d = half_to_float(rd16(blk));
+                const std::uint8_t* qs = blk + 2;
+                const std::uint8_t* qhp = blk + 34;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const std::uint16_t qh = rd16(qhp + 2 * ib);
+                    const float dl = d * static_cast<float>(2 * ((qh >> 12) & 7u) + 1) * 0.125f;
+                    const int delta8 = (qh & 0x8000u) ? -1 : 1;
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[b * 8 + ib];
+                        int isum = 0;
+                        for (int l = 0; l < 4; ++l) {
+                            const unsigned idx = static_cast<unsigned>(qs[4 * ib + l]) |
+                                                 ((static_cast<unsigned>(qh >> (3 * l)) & 7u) << 8);
+                            const auto* gv = reinterpret_cast<const std::int8_t*>(&::iq1s_grid[idx]);
+                            for (int j = 0; j < 8; ++j) {
+                                isum += (8 * static_cast<int>(gv[j]) + delta8) * static_cast<int>(a.q[8 * l + j]);
+                            }
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(isum), dl * a.d, acc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
+void iq1_m_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                       int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 256);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = nt - t0 < kMaxTokens ? nt - t0 : kMaxTokens;
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 56;
+                const std::uint8_t* qs = blk;
+                const std::uint8_t* qh = blk + 32;
+                const std::uint16_t sc0 = rd16(blk + 48), sc1 = rd16(blk + 50), sc2 = rd16(blk + 52), sc3 = rd16(blk + 54);
+                const std::uint16_t sc[4] = {sc0, sc1, sc2, sc3};
+                const std::uint16_t d16 = static_cast<std::uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
+                                                                     ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+                const float d = half_to_float(d16);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const float dl1 = d * static_cast<float>(2 * ((sc[ib >> 1] >> (6 * (ib & 1) + 0)) & 7u) + 1) * 0.125f;
+                    const float dl2 = d * static_cast<float>(2 * ((sc[ib >> 1] >> (6 * (ib & 1) + 3)) & 7u) + 1) * 0.125f;
+                    const std::uint8_t qh0 = qh[2 * ib], qh1 = qh[2 * ib + 1];
+                    const unsigned idx[4] = {
+                        static_cast<unsigned>(qs[4 * ib + 0]) | ((static_cast<unsigned>(qh0) << 8) & 0x700u),
+                        static_cast<unsigned>(qs[4 * ib + 1]) | ((static_cast<unsigned>(qh0) << 4) & 0x700u),
+                        static_cast<unsigned>(qs[4 * ib + 2]) | ((static_cast<unsigned>(qh1) << 8) & 0x700u),
+                        static_cast<unsigned>(qs[4 * ib + 3]) | ((static_cast<unsigned>(qh1) << 4) & 0x700u),
+                    };
+                    const int d8[4] = {
+                        (qh0 & 0x08u) ? -1 : 1, (qh0 & 0x80u) ? -1 : 1,
+                        (qh1 & 0x08u) ? -1 : 1, (qh1 & 0x80u) ? -1 : 1,
+                    };
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[b * 8 + ib];
+                        int is0 = 0, is1 = 0;
+                        for (int l = 0; l < 2; ++l) {
+                            const auto* gv = reinterpret_cast<const std::int8_t*>(&::iq1s_grid[idx[l]]);
+                            for (int j = 0; j < 8; ++j)
+                                is0 += (8 * static_cast<int>(gv[j]) + d8[l]) * static_cast<int>(a.q[8 * l + j]);
+                        }
+                        for (int l = 2; l < 4; ++l) {
+                            const auto* gv = reinterpret_cast<const std::int8_t*>(&::iq1s_grid[idx[l]]);
+                            for (int j = 0; j < 8; ++j)
+                                is1 += (8 * static_cast<int>(gv[j]) + d8[l]) * static_cast<int>(a.q[8 * l + j]);
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(is0), dl1 * a.d,
+                                           std::fmaf(static_cast<float>(is1), dl2 * a.d, acc[t]));
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
+void q2_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0,
+                      int r1, float* const* out) {
+    const int nb = static_cast<int>(k / 64);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = nt - t0 < kMaxTokens ? nt - t0 : kMaxTokens;
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 18;
+                const float d = half_to_float(rd16(blk));
+                const std::uint8_t* q = blk + 2;
+                for (int sb = 0; sb < 2; ++sb) {
+                    const std::uint8_t* qs = q + 8 * sb;
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = ab(act[t0 + t])[b * 2 + sb];
+                        int isum = 0;
+                        for (int byte_i = 0; byte_i < 8; ++byte_i) {
+                            const unsigned qb = qs[byte_i];
+                            const std::int8_t* aq = a.q + byte_i * 4;
+                            isum += (static_cast<int>((qb >> 0) & 3u) - 1) * static_cast<int>(aq[0]);
+                            isum += (static_cast<int>((qb >> 2) & 3u) - 1) * static_cast<int>(aq[1]);
+                            isum += (static_cast<int>((qb >> 4) & 3u) - 1) * static_cast<int>(aq[2]);
+                            isum += (static_cast<int>((qb >> 6) & 3u) - 1) * static_cast<int>(aq[3]);
+                        }
+                        acc[t] = std::fmaf(static_cast<float>(isum), d * a.d, acc[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) out[t0 + t][r] = acc[t];
+        }
+    }
+}
+
+}  // namespace
+
+DotRowsFn q4_0_rows_fn() { return q4_0_rows_scalar; }
+DotRowsFn q4_1_rows_fn() { return q4_1_rows_scalar; }
+DotRowsFn q5_0_rows_fn() { return q5_0_rows_scalar; }
+DotRowsFn q5_1_rows_fn() { return q5_1_rows_scalar; }
+DotRowsFn iq1_s_rows_fn() { return iq1_s_rows_scalar; }
+DotRowsFn iq1_m_rows_fn() { return iq1_m_rows_scalar; }
+DotRowsFn q2_0_rows_fn() { return q2_0_rows_scalar; }
+
 bool iq_simd_enabled() noexcept {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_HY4_FLASH_CPU_IQ_SIMD");
@@ -940,6 +1217,13 @@ DotRowsFn Kernels::for_type(int type) const noexcept {
         case kTypeIQ3_XXS: return iq3_xxs ? iq3_xxs : g_scalar.iq3_xxs;
         case kTypeIQ4_NL:  return iq4_nl_rows_scalar;
         case kTypeQ1_0:    return q1_0_rows_fn();
+        case kTypeQ4_0:    return q4_0_rows_fn();
+        case kTypeQ4_1:    return q4_1_rows_fn();
+        case kTypeQ5_0:    return q5_0_rows_fn();
+        case kTypeQ5_1:    return q5_1_rows_fn();
+        case kTypeIQ1_S:   return iq1_s_rows_fn();
+        case kTypeIQ1_M:   return iq1_m_rows_fn();
+        case kTypeQ2_0:    return q2_0_rows_fn();
         case kTypeQ2_K:
         case kTypeQ5_K:
         case kTypeIQ2_XS:

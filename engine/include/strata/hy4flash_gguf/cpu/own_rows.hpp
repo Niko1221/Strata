@@ -35,10 +35,12 @@
 
 namespace strata::hy4_flash::cpu::own_rows {
 
-/// GGUF type ids of the weight formats the Hy4 experts use.
-inline constexpr int kTypeQ8_0 = 8, kTypeQ2_K = 10, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14,
-                     kTypeIQ2_XXS = 16, kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
-                     kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeMXFP4 = 39, kTypeNVFP4 = 40, kTypeQ1_0 = 41;
+/// GGUF type ids of the weight formats the Hy4 experts use (full 23-format Q1..Q8 coverage).
+inline constexpr int kTypeQ4_0 = 2, kTypeQ4_1 = 3, kTypeQ5_0 = 6, kTypeQ5_1 = 7, kTypeQ8_0 = 8, kTypeQ2_K = 10,
+                     kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14, kTypeIQ2_XXS = 16,
+                     kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ1_S = 19, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
+                     kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeIQ1_M = 29, kTypeMXFP4 = 39, kTypeNVFP4 = 40,
+                     kTypeQ1_0 = 41, kTypeQ2_0 = 42;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 
@@ -70,6 +72,13 @@ DotRowsFn q5_k_rows_fn();
 DotRowsFn mxfp4_rows_fn();
 DotRowsFn nvfp4_rows_fn();
 DotRowsFn q1_0_rows_fn();
+DotRowsFn q4_0_rows_fn();
+DotRowsFn q4_1_rows_fn();
+DotRowsFn q5_0_rows_fn();
+DotRowsFn q5_1_rows_fn();
+DotRowsFn iq1_s_rows_fn();
+DotRowsFn iq1_m_rows_fn();
+DotRowsFn q2_0_rows_fn();
 
 struct Kernels {
     Tier tier;
@@ -98,6 +107,13 @@ struct Kernels {
             case kTypeMXFP4:   return mxfp4;
             case kTypeNVFP4:   return nvfp4;
             case kTypeQ1_0:    return q1_0_rows_fn();
+            case kTypeQ4_0:    return q4_0_rows_fn();
+            case kTypeQ4_1:    return q4_1_rows_fn();
+            case kTypeQ5_0:    return q5_0_rows_fn();
+            case kTypeQ5_1:    return q5_1_rows_fn();
+            case kTypeIQ1_S:   return iq1_s_rows_fn();
+            case kTypeIQ1_M:   return iq1_m_rows_fn();
+            case kTypeQ2_0:    return q2_0_rows_fn();
             default:           return nullptr;
         }
     }
