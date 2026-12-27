@@ -354,11 +354,17 @@ struct Tier {
     std::vector<int> res;         // global expert -> slot (-1 not resident)
     std::vector<uint64_t> last;   // slot -> last use clock
     uint64_t clock = 1;
-    uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs
+    uint8_t* h_pin = nullptr;     // pinned copy of the hottest slabs (legacy monolithic mode)
     uint8_t* d_pin_dev = nullptr; // device-mapped pointer to h_pin (zero-sync Tier-1 direct PCIe reads when direct_pin is active)
+    std::vector<uint8_t*> pin_arenas; // chunked pinned arenas (256 MiB each, pipelined alloc + O_DIRECT read)
+    std::vector<uint8_t*> pin_ptrs;   // global expert -> pinned host ptr (nullptr if not pinned)
     bool direct_pin = false;      // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
-    std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
+    std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned; 0 when using pin_ptrs)
     uint64_t pin_bytes = 0;
+    inline const uint8_t* pin_host_ptr(int g) const {
+        if (!pin_ptrs.empty()) return pin_ptrs[(size_t)g];
+        return (!pin_off.empty() && pin_off[(size_t)g] >= 0 && h_pin) ? (h_pin + pin_off[(size_t)g]) : nullptr;
+    }
     std::vector<uint8_t> h_pageable;   // stable ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
     std::vector<int64_t> pageable_off; // global expert -> offset in h_pageable (-1 not pageable; empty when the tier is off or setup failed)
     uint64_t pageable_bytes = 0;
@@ -3003,6 +3009,137 @@ void Engine::setup_experts() {
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
         if (budget > 0) {
+#if defined(STRATA_USE_HIP)
+            const int pin_chunk_mb = std::getenv("NCX_PIN_CHUNK_MB") ? std::atoi(std::getenv("NCX_PIN_CHUNK_MB")) : (acfg.direct_pin ? 0 : 256);
+            if (pin_chunk_mb > 0 && !acfg.direct_pin) {
+                // Pipelined 256 MiB pinned-arena alloc + file-offset-sorted O_DIRECT read:
+                // avoids monolithic ~20 GiB page-compaction spikes and overlaps hipHostMalloc with NVMe I/O.
+                std::vector<int> pinned;
+                pinned.reserve(total_experts);
+                uint64_t sel_bytes = 0;
+                for (int g : ram_order) {
+                    const uint32_t b = pack.experts[(size_t)g].bytes;
+                    if (sel_bytes + b > budget) break;
+                    pinned.push_back(g);
+                    sel_bytes += b;
+                }
+                std::sort(pinned.begin(), pinned.end(), [&](int a, int b) {
+                    return pack.experts[(size_t)a].off < pack.experts[(size_t)b].off;
+                });
+                struct PinChunk {
+                    std::vector<int> ids;
+                    std::vector<int64_t> offs;
+                    uint64_t bytes = 0;
+                    uint8_t* ptr = nullptr;
+                    bool alloc_ok = false;
+                };
+                const uint64_t chunk_cap = (uint64_t)pin_chunk_mb << 20;
+                std::vector<PinChunk> chunks;
+                for (int g : pinned) {
+                    const uint32_t b = pack.experts[(size_t)g].bytes;
+                    if (chunks.empty() || chunks.back().bytes + b > chunk_cap) chunks.emplace_back();
+                    auto& ch = chunks.back();
+                    ch.ids.push_back(g);
+                    ch.offs.push_back((int64_t)ch.bytes);
+                    ch.bytes += b;
+                }
+                const size_t nch = chunks.size();
+                std::mutex qmu;
+                std::condition_variable qcv;
+                size_t alloc_done = 0;
+                size_t read_done = 0;
+                bool alloc_stop = false;
+                std::thread alloc_th([&]() {
+                    for (size_t ci = 0; ci < nch; ++ci) {
+                        {
+                            std::unique_lock<std::mutex> lk(qmu);
+                            qcv.wait(lk, [&]() { return alloc_stop || (ci - read_done) < 3; });
+                            if (alloc_stop) break;
+                        }
+                        uint8_t* p = nullptr;
+                        cudaError_t rc = cudaHostAlloc((void**)&p, (size_t)chunks[ci].bytes, cudaHostAllocMapped);
+                        if (rc != cudaSuccess) {
+                            (void)cudaGetLastError();
+                            p = nullptr;
+                            rc = cudaMallocHost(&p, (size_t)chunks[ci].bytes);
+                        }
+                        if (rc != cudaSuccess || !p) {
+                            if (p) { (void)cudaFreeHost(p); p = nullptr; }
+                            (void)cudaGetLastError();
+                            std::lock_guard<std::mutex> lk(qmu);
+                            chunks[ci].alloc_ok = false;
+                            alloc_done = ci + 1;
+                            alloc_stop = true;
+                            qcv.notify_all();
+                            break;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(qmu);
+                            chunks[ci].ptr = p;
+                            chunks[ci].alloc_ok = true;
+                            alloc_done = ci + 1;
+                        }
+                        qcv.notify_all();
+                    }
+                    std::lock_guard<std::mutex> lk(qmu);
+                    alloc_done = nch;
+                    qcv.notify_all();
+                });
+                std::vector<int64_t> local_off(total_experts, -1);
+                tier.pin_ptrs.assign(total_experts, nullptr);
+                tier.pin_off.assign(total_experts, -1);
+                tier.pin_arenas.reserve(nch);
+                uint64_t total_ok_bytes = 0;
+                bool all_read_ok = true;
+                for (size_t ci = 0; ci < nch; ++ci) {
+                    {
+                        std::unique_lock<std::mutex> lk(qmu);
+                        qcv.wait(lk, [&]() { return alloc_done > ci; });
+                    }
+                    if (!chunks[ci].alloc_ok || !chunks[ci].ptr) break;
+                    auto& ch = chunks[ci];
+                    for (size_t j = 0; j < ch.ids.size(); ++j) local_off[(size_t)ch.ids[j]] = ch.offs[j];
+                    const bool rok = pack.pread_experts_batch(ch.ids, ch.ptr, local_off);
+                    for (int g : ch.ids) local_off[(size_t)g] = -1;
+                    if (!rok) {
+                        all_read_ok = false;
+                        (void)cudaFreeHost(ch.ptr);
+                        ch.ptr = nullptr;
+                        std::lock_guard<std::mutex> lk(qmu);
+                        alloc_stop = true;
+                        qcv.notify_all();
+                        break;
+                    }
+                    tier.pin_arenas.push_back(ch.ptr);
+                    for (size_t j = 0; j < ch.ids.size(); ++j) {
+                        const int g = ch.ids[j];
+                        tier.pin_ptrs[(size_t)g] = ch.ptr + ch.offs[j];
+                        tier.pin_off[(size_t)g] = 0;
+                    }
+                    total_ok_bytes += ch.bytes;
+                    {
+                        std::lock_guard<std::mutex> lk(qmu);
+                        read_done = ci + 1;
+                    }
+                    qcv.notify_all();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(qmu);
+                    alloc_stop = true;
+                }
+                qcv.notify_all();
+                alloc_th.join();
+                tier.pin_bytes = total_ok_bytes;
+                tier.h_pin = nullptr;
+                tier.d_pin_dev = nullptr;
+                const double t_done = now_s();
+                std::fprintf(stderr, "[ncx] pinned RAM tier: %.2f GiB pipelined (%zu x %d MiB arenas) in %.1fs (%.2f GB/s)%s\n",
+                             total_ok_bytes / 1073741824.0, tier.pin_arenas.size(), pin_chunk_mb, t_done - t0,
+                             (t_done > t0) ? (double)total_ok_bytes / ((t_done - t0) * 1e9) : 0.0,
+                             all_read_ok ? "" : " [partial]");
+            } else
+#endif
+            {
             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
             uint8_t* pin = nullptr;
             bool pin_mapped = false;
@@ -3069,6 +3206,7 @@ void Engine::setup_experts() {
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -3171,7 +3309,7 @@ void Engine::setup_experts() {
                     for (int k = 0; k < NJ; ++k) {
                         const int g = pick[(size_t)((rep * NJ + k) % (int)pick.size())];
                         ncx::NcxCpuExpertJob j;
-                        j.slab = tier.h_pin + tier.pin_off[(size_t)g];
+                        j.slab = tier.pin_host_ptr(g);
                         j.w2off = h_tab_meta[(size_t)g].w2off;
                         j.c1 = h_tab_meta[(size_t)g].c1;
                         j.c2 = h_tab_meta[(size_t)g].c2;
@@ -3791,7 +3929,7 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
         const ncx::Expert& x = pack.experts[(size_t)g];
         if (tier.pin_off[(size_t)g] >= 0) {
             dsts.push_back(tier.d_pool + tier.slot_off[(size_t)slot]);
-            srcs.push_back(tier.h_pin + tier.pin_off[(size_t)g]);
+            srcs.push_back(tier.pin_host_ptr(g));
             sizes.push_back(x.bytes);
             tier.fetch_bytes += x.bytes;
         } else {
@@ -4105,7 +4243,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     const TierHome home = source_home(g);
     if (home == HOME_PINNED) {
         // Pinned homes keep the original direct asynchronous H2D path.
-        const uint8_t* src = tier.h_pin + tier.pin_off[(size_t)g];
+        const uint8_t* src = tier.pin_host_ptr(g);
         expert_h2d(slot, src, x.bytes, cs);
         tier.fetch_bytes += x.bytes;
         return;
@@ -4593,7 +4731,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
             const TierHome home = source_home(g);
-            const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
+            const uint8_t* slab = home == HOME_PINNED ? tier.pin_host_ptr(g)
                                   : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
                                                           : pack.map + x.off;
             if (home == HOME_PACK) {
