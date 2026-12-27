@@ -820,9 +820,9 @@ measurements disagree, so it is not a default:
   8K 911 -> 890, 17K 941 -> 912 (1.7-3.2 % slower, one run each), decode flat (97.2 / 100.9 / 99.8 against 100.4 / 100.5 /
   99.7 tok/s, three runs each).
 
-The hyper-connection projections' own FP16 route (`STRATA_GFX906_HC_F16=1`, see the hyper-connection notes) is where the
-0.2.40 measurement's gain came from; it is opt-in as well.  `STRATA_HIP_PROMPT_F16=1` also rounds every 16-bit prompt GEMM's
-output to FP16, so answers can differ in the last bits.
+The 0.2.40 measurement's gain came from the hyper-connection projections' own FP16 route in that custom tree; the matching
+`STRATA_GFX906_HC_F16=1` reader is proposed in #11515 and is not part of main yet.  `STRATA_HIP_PROMPT_F16=1` also rounds
+every 16-bit prompt GEMM's output to FP16, so answers can differ in the last bits.
 
 Not done on gfx906: setup detection and automatic build, Windows, images (`--vision`), MI60 and Radeon VII (same ISA, not run),
 a single-card run. Other measurements are under [History](#history--older-measurements).
