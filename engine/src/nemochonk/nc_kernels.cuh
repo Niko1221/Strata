@@ -119,6 +119,17 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
                         float* C, int M, int N, int K, cudaStream_t stream,
                         __nv_bfloat16* sm75_scratch = nullptr);
 
+void nc_bf16_linear_dual_f32_bf16(const __nv_bfloat16* A,
+                                  const __nv_bfloat16* W0, float* C0, int N0,
+                                  const __nv_bfloat16* W1, __nv_bfloat16* C1, int N1,
+                                  int M, int K, cudaStream_t stream);
+
+void nc_bf16_linear_tri_bf16(const __nv_bfloat16* A,
+                             const __nv_bfloat16* W0, __nv_bfloat16* C0, int N0,
+                             const __nv_bfloat16* W1, __nv_bfloat16* C1, int N1,
+                             const __nv_bfloat16* W2, __nv_bfloat16* C2, int N2,
+                             int M, int K, cudaStream_t stream);
+
 // Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
 struct NcLinearWeight {
     NcQuantType    qtype  = NcQuantType::BF16;
@@ -390,5 +401,6 @@ void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cud
 void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
                          float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);
 void nc_rmsnorm_up_fused(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int N, float eps, cudaStream_t stream);
+void nc_rmsnorm_up_fused_m(const __nv_bfloat16* in, const __nv_bfloat16* nw, const __nv_bfloat16* Wu, __nv_bfloat16* out, int M, int N, float eps, cudaStream_t stream);
 
 }  // namespace strata::nemochonk
