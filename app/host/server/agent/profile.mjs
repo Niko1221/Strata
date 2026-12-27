@@ -111,6 +111,8 @@ export function mcpRows(servers, env, skipped = []) {
       : (Number(server.toolCallTimeoutMs) > 0 ? Math.round(Number(server.toolCallTimeoutMs)) : envTimeoutMs);
     const config = {
       serverName: name,
+      // A server that was away comes back by itself: with the client's own default it was given up after ten tries.
+      reconnect: { maxAttempts: 1e9, maxDelayMs: 60000 },
       ...(timeoutMs ? { toolCallTimeoutMs: timeoutMs } : {}),
       ...(server.command
         ? { transport: 'stdio', command: String(server.command), args: Array.isArray(server.args) ? server.args.map(String) : [], ...(server.cwd ? { cwd: String(server.cwd) } : {}),
@@ -353,6 +355,32 @@ function hasEnabledSkills(skillsDir) {
   }
 }
 
+/**
+ * Rows of upstream's own browser app that no Strata screen and no Strata tool uses. They cost seconds at the start and about 55 MB.
+ * `api-remotes` is not in the list: without it every approval ends as denied.
+ * tests/weight-start.test.mjs fails when a new Harness renames a row or needs one of them.
+ */
+export const UNUSED_ROWS = Object.freeze([
+  // live editing of plugins, and the tools of a Harness developer
+  'hmr client-hmr modules cordis-client-runner cordis-host-runner cordis-inspect-providers harness-dev-context',
+  // other presets: a chat is always in one of ours
+  'preset-minimal preset-ptc preset-cordis',
+  // its own settings and plugin manager: this host writes the profile
+  'plugin-manager plugin-inventory plugin-package-inventory-deepseek config-editor settings settings-controller',
+  // DeepSeek account and its own model route
+  'deepseek-account account-controller llm-deepseek llm-deepseek-account deepseek-llm-api-extensions',
+  // telemetry, log export and feedback
+  'otel session-telemetry-otel session-log-deepseek session-log-download command-feedback message-feedback',
+  // services for its own pages
+  'open-in-app session-reference file-reference-local terminal-controller workspace-files workspace-changes session-stats session-turn-outline schedule',
+  // its pages
+  'ui-open-in-app ui-settings-account ui-theme locale shortcuts ui-shortcuts ui-layout ui-renderer ui-session resources ui-sidebar ui-sidebar-right ui-sidebar-documentpreview',
+  'ui-sidebar-browser ui-sidebar-terminal ui-sidebar-files ui-settings ui-settings-general ui-settings-models ui-plugin-manager ui-settings-plugin-inventory ui-conversation',
+  'ui-approval ui-chat ui-brand-official ui-attachment ui-tool ui-cordis ui-deliverables ui-workspace ui-workflow-run ui-input-trigger ui-commands ui-skill ui-subagent',
+  'ui-reference ui-secret-mask ui-jobs ui-schedule ui-goal ui-message-feedback ui-model-selection ui-permission ui-agent-preset ui-settings-session-log ui-settings-plugins',
+  'ui-settings-shell ui-settings-agent-loop ui-settings-subagent ui-settings-web-search ui-plan ui-user-questions ui-trajectory',
+].flatMap(ids => ids.split(' ')));
+
 export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null, cognitiveMemory = null }) {
   const providers = {};
   const env = {};
@@ -491,7 +519,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   const own = (kind, on) => on && tools.toolFile ? [{ id: `mcp-strata-${kind}`, name: '@deepseek-ai/dsh-mcp-client', config: { serverName: `strata-${kind}`, transport: 'stdio', command: process.execPath, args: [CUSTOM_TOOLS_SCRIPT, kind, tools.toolFile] } }] : [];
   // The browser: Playwright's tool server on the person's own Chrome or Edge, in a separate empty profile (what the Harness's own browser provider does). Every action asks in Manual.
   const browserRows = tools.browserEnabled && tools.browserPath && tools.browserCli
-    ? [{ id: 'mcp-browser', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'browser', transport: 'stdio', command: process.execPath, args: [tools.browserCli, '--browser', 'chromium', '--isolated', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', tools.browserPath] } }] : [];
+    ? [{ id: 'mcp-browser', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'browser', transport: 'stdio', command: process.execPath, args: ['--import', new URL('../safe-rm.mjs', import.meta.url).href, tools.browserCli, '--browser', 'chromium', '--isolated', ...(process.env.STRATA_BROWSER_HEADLESS === '1' ? ['--headless'] : []), '--executable-path', tools.browserPath] } }] : [];
   // Run as administrator (#5968): only when the person turned it on, on Windows. Manual asks first; Windows asks for every call.
   const adminRows = tools.runAsAdminEnabled ? [{ id: 'mcp-strata-admin', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'strata-admin', transport: 'stdio', command: process.execPath, args: [ADMIN_TOOL_SCRIPT] } }] : [];
   const visualBrowserRows = visualBrowser?.api && visualBrowser?.token ? (() => {
@@ -570,6 +598,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     { id: 'session-title-llm', disabled: true },
     // Office documents are not previewed in the app (the converter is not shipped): do not try to start it.
     { id: 'office-to-pdf', disabled: true },
+    ...UNUSED_ROWS.map(id => ({ id, disabled: true })),
   ];
   // JSON is valid YAML, and a JSON document cannot be mis-quoted by a model id or a display name.
   // JSON is valid YAML. A tool server's secret is a `!!js process.env.NAME` value, swapped in after stringifying.

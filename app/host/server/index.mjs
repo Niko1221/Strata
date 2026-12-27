@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './safe-rm.mjs';          // rmSync of this Node does nothing on a path like C:\Users\Jörg
 import './sandbox-start.mjs';    // first: a start with a relocated profile (a sandbox) takes every folder from there or does not start
 import { engineProgressMark } from './agent/engine-progress.mjs';
 import { helperLimitMin } from './agent/children.mjs';
