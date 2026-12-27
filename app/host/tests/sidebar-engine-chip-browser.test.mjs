@@ -43,7 +43,10 @@ test('the engine status follows the secondary line and remains visible in the ra
   assert.ok(mark.x - (sub.x + sub.width) >= 4, 'space for the halo');
   assert.ok(Math.abs(mark.x + mark.width - title.x - title.width) < 1);
 
-  await page.locator('#root').evaluate(root => { root.dataset.rail = 'true'; });
+  await page.locator('#root').evaluate(async root => {
+    root.dataset.rail = 'true';
+    await Promise.all(root.getAnimations().map(animation => animation.finished));
+  });
   assert.equal(await chip.locator('.enginechip__sub').isVisible(), false);
   assert.ok(await dot.isVisible());
   const rail = await chip.boundingBox();
