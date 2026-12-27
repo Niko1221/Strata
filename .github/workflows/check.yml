@@ -120,6 +120,42 @@ jobs:
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt -r terminal/requirements-build.txt
       - name: tools/check
         run: python tools/check --only "${{ matrix.only }}" --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
+      - name: Run four browser regressions
+        if: ${{ !cancelled() && startsWith(matrix.only, 'host') }}
+        working-directory: app/host
+        shell: bash
+        run: |
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || true)
+          if [[ ! -f "$chrome" || ! -x "$chrome" ]]; then
+            echo "::error::Chrome executable not found on the Linux runner"
+            exit 1
+          fi
+          "$chrome" --version
+          tests=(tests/{all-chats-delete,chat-bidi,new-chat-reasoning,picture-feedback}-browser.test.mjs)
+          report="$RUNNER_TEMP/browser-tests.xml"
+          STRATA_TEST_CHROME="$chrome" node --test --test-concurrency=1 --test-timeout=180000 \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination="$report" "${tests[@]}"
+          # Node can report an empty file as a passing test named after the file.
+          python - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          expected = {
+              "all-chats-delete-browser.test.mjs": "the All chats dialog deletes any chat it lists",
+              "chat-bidi-browser.test.mjs": "chat paragraphs follow their text in either UI direction",
+              "new-chat-reasoning-browser.test.mjs": "new Qwen4 chats show the effort that the Max preference sends",
+              "picture-feedback-browser.test.mjs": "picture attachment errors describe the actual reason and keep other files",
+          }
+          for case in ET.parse(sys.argv[1]).iter("testcase"):
+              file = Path(case.get("file", "")).name
+              name = case.get("name")
+              if len(case) or expected.pop(file, None) != name:
+                  sys.exit(f"Skipped, failed or unexpected browser case: {ET.tostring(case, encoding='unicode')}")
+          if expected:
+              sys.exit(f"Missing browser cases: {list(expected)}")
+          PY
       - name: Logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4
