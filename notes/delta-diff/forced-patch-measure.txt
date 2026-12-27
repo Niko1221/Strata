@@ -1,4 +1,0 @@
-shared region: 44861 sub-blocks of 1 MiB   identical 10 (0.0%)   differ 44851 (100.0%)
-first differing byte at 10,485,760 (0.01 GiB in)
-merged fetch ranges: 43.80 GiB of differing runs + 7.24 GiB tail = 51.04 GiB to fetch
-vs a full download of the 51.05 GiB target: 100% of it
