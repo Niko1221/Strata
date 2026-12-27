@@ -273,12 +273,21 @@ def proxy_hint() -> str:
     return "; behind a company or school proxy, set HTTPS_PROXY (for example HTTPS_PROXY=http://host:port) in this terminal first"
 
 
+# Verified ModelScope (www.modelscope.cn) mirrors for repositories not pinned in HF_REVISIONS (e.g. rolling `main` or
+# family-managed source tables like DeepSeek-V4.1 #11924, Inkling, Ling-3.2-Air, Qwen4 ISTA/UkisAI, NemoChonk GSQ-RCO).
+MS_EXTRA_REPOS: set[str] = set()
+
+
 def ms_file(url: str):
-    """(repo, path) when `url` is a Hugging Face file of a repository setup knows (HF_REVISIONS), else None."""
+    """(repo, path) when `url` is a Hugging Face file of a repository setup knows (HF_REVISIONS or MS_EXTRA_REPOS), else None."""
     m = HF_FILE.match(url)
-    if m is None or m.group("repo") not in HF_REVISIONS:
+    if m is None or (m.group("repo") not in HF_REVISIONS and m.group("repo") not in MS_EXTRA_REPOS):
         return None
-    return m.group("repo"), m.group("path")
+    repo, path = m.group("repo"), m.group("path")
+    # meta-models/Muse-Glimmer-1.5-30B-GGUF returns 404 on modelscope.cn; ISTA-DASLab mirrors the byte-identical mmproj.
+    if repo == glimmer_family.COMPANION_REPO and path == glimmer_family.MMPROJ_FILE:
+        repo = glimmer_family.GSQ_REPO
+    return repo, path
 
 
 def ms_url(repo: str, path: str) -> str:
@@ -889,12 +898,24 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
 from strata_control import custom_models, dsv41_family, dsv41_fit, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4.1-Flash GGUF builds, pinned to the commit hy4_gguf.FILES was read at
+HF_REVISIONS[hy4_gguf.XYLOLABS_REPO] = hy4_gguf.XYLOLABS_REVISION  # Xylolabs's Hy4.1-Flash GGUF builds (8/8 mirrored on modelscope.cn)
 HF_REVISIONS[hy4_gguf.COMPANION_REPO] = hy4_gguf.COMPANION_REVISION  # Strata's Hy4.1-Flash DFly2.1 + Vision companions
 HF_REVISIONS[glimmer_family.GSQ_REPO] = glimmer_family.GSQ_REVISION
 HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
 HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_GSQ_REPO] = glimmer_family.KUJIRACHAN_GSQ_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_UNSLOTH_REPO] = glimmer_family.KUJIRACHAN_UNSLOTH_REVISION
+MS_EXTRA_REPOS.update({
+    dsv41_family.GSQ_REPO,                                       # #11924: 19/19 shards + companions verified on modelscope.cn
+    inkling_family.STRATA_REPO,                                  # strata-engine/Inkling-2-Mini-Strata
+    inkling_family.GSQ_REPO,                                     # ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
+    "incoai/Inkling-2-Mini-DFlash2",                             # Inkling DFlash2 drafter
+    "strata-engine/Ling-3.2-Air-Strata",                         # Ling-3.2-Air parts + Vision + MTP
+    nemochonk_family.GSQRCO_REPO,                                # ISTA-DASLab NemoChonk GSQ-RCO GGUFs
+    qwen4_family.KQ_REPO,                                        # ISTA-DASLab Qwen4 GSQ-RCO GGUFs + PLE tables
+    "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",                   # UkisAI Swift Qwen4 GSQ-RCO GGUFs
+    "unsloth/Qwen-Image-2.1-Turbo-GGUF",                         # Qwen-Image-2.1-Turbo GGUFs
+})
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
         "title": hy4_gguf.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
@@ -1039,7 +1060,8 @@ REPO_PINS = {
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": QWEN36_FILES,
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": ORNITH_FILES,
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
-    hy4_gguf.REPO: hy4_gguf.pins(),                     # AngelSlim's Hy4.1-Flash GGUF builds (fetched at hy4_gguf.REVISION)
+    hy4_gguf.REPO: hy4_gguf.FILES,                      # AngelSlim's Hy4.1-Flash GGUF builds (fetched at hy4_gguf.REVISION)
+    hy4_gguf.XYLOLABS_REPO: hy4_gguf.XYLOLABS_FILES,    # Xylolabs's Hy4.1-Flash GGUF builds (fetched at hy4_gguf.XYLOLABS_REVISION)
     hy4_gguf.COMPANION_REPO: hy4_gguf.COMPANION_FILES,  # Strata's Hy4.1-Flash DFly2.1 + Vision companions (fetched at hy4_gguf.COMPANION_REVISION)
     glimmer_family.GSQ_REPO: glimmer_family.GSQ_FILES,
     glimmer_family.UNSLOTH_REPO: glimmer_family.UNSLOTH_FILES,
@@ -4165,11 +4187,18 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         return
     ms = ms_file(url) if model_source() == "modelscope" else None
     if ms is not None:
-        if ms_answers(ms_url(*ms), timeout=netpolicy.FIRST_CONNECT_S):
+        _ms_pin_size = pin_here[0] if pin_here else (int(expect[0]) if expect and expect[0] else 0)
+        _ms_m = ms_meta(*ms, timeout=4) if _ms_pin_size else None
+        if _ms_m is not None and _ms_m[0] and _ms_m[0] != _ms_pin_size:
+            warn(f"{what or dst.name}: ModelScope's current copy is {_ms_m[0]:,} bytes, not the pinned {_ms_pin_size:,}; downloading it from {hf_endpoint()}")
+            ms = None
+        elif ms_answers(ms_url(*ms), timeout=netpolicy.FIRST_CONNECT_S):
             url = ms_url(*ms)
         else:
             warn(f"{what or dst.name}: ModelScope does not answer; downloading it from {hf_endpoint()}")
             ms = None
+    if ms is None:
+        url = hf_rehost(url)                           # honour HF_ENDPOINT across every family (DeepSeek-V4.1 #11924, Glimmer, Hy4.1, Inkling, Ling, NVFP4)
     part = dst.with_name(dst.name + ".part")
     total = 0
     # the file's pinned size and SHA-256, when it has them (ModelScope's copy is checked against the same pin)
@@ -12537,9 +12566,16 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
             "download_gb": round(dl, 2), "files": files, "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
 
 
+_QWEN4_MS_REPOS = frozenset({
+    qwen4_family.GGUF_REPO,
+    qwen4_family.KQ_REPO,
+    "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",
+})
+
+
 def qwen4_gguf_on_modelscope(build: str | None = None, role: str = "shard1") -> bool:
-    """Is this file also on ModelScope's copy of Unsloth's repo (--source modelscope)?  Not ISTA-DASLab's files: they come from Hugging Face only.  Install side only (the runtime names no model host)."""
-    return qwen4_family.gguf_source(build, role)[0] == qwen4_family.GGUF_REPO
+    """Is this file also on ModelScope (`www.modelscope.cn`)? Verified identical SHA-256 on Unsloth, ISTA-DASLab GSQ-RCO, and UkisAI Swift repos."""
+    return qwen4_family.gguf_source(build, role)[0] in _QWEN4_MS_REPOS
 
 
 def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
@@ -12666,7 +12702,11 @@ def qwen4_repo_rates(srcs: list, sites: list, name: str, subdir: str, size: int 
         return {}
     need = [s for s in sites if s not in _REPO_RATES]
     if need and size and size >= REPO_PROBE_MIN:
-        by_site = {download_source.site_of(s): s for s in srcs if download_source.site_of(s)}
+        by_site: dict = {}
+        for s in srcs:
+            st = download_source.site_of(s)
+            if st:
+                by_site.setdefault(st, s)              # probe the first (pinned) entry per site, not a trailing fallback (#11894)
         say("  Download source: measuring " + ", ".join(download_source.SITE_NAMES.get(s, s) for s in need) + " for a few seconds ...")
         for site in need:
             urls = qwen4_family.urls_for(name, by_site[site], subdir)
@@ -17514,7 +17554,11 @@ def nemochonk_repo_rates(srcs: list, sites: list, name: str, size: int | None) -
         return {}
     need = [s for s in sites if s not in _NEMO_RATES]
     if need and size and size >= REPO_PROBE_MIN:
-        by_site = {download_source.site_of(s): s for s in srcs if download_source.site_of(s)}
+        by_site: dict = {}
+        for s in srcs:
+            st = download_source.site_of(s)
+            if st:
+                by_site.setdefault(st, s)              # probe the first (pinned) entry per site, not a trailing fallback (#11894)
         say("  Download source: measuring " + ", ".join(download_source.SITE_NAMES.get(s, s) for s in need) + " for a few seconds ...")
         for site in need:
             urls = nemochonk_family.urls_for(name, by_site[site])
@@ -17534,7 +17578,7 @@ def nemochonk_source_plan(name: str) -> tuple[list, tuple, float | None]:
     if len(srcs) <= 1:
         mirrors = tuple(u for s in srcs for u in nemochonk_family.urls_for(name, s))
         return srcs, mirrors, None                     # single-host community pack (e.g. Kujirachan CHiPS-Abliterated): no cross-host speed race needed
-    pin = nemochonk_family.FILES.get(name) or nemochonk_family.TOKENIZER_FILES.get(name)
+    pin = nemochonk_family.ALL_FILES.get(name) or nemochonk_family.TOKENIZER_FILES.get(name)
     rates = nemochonk_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, pin[0] if pin else None)
     ordered = download_source.arrange(srcs, choice, rates)
     answered = any((r or 0) >= download_source.MIN_RATE for r in rates.values())
@@ -17543,7 +17587,7 @@ def nemochonk_source_plan(name: str) -> tuple[list, tuple, float | None]:
     else:
         rates = {}                                     # nothing answered (offline, every probe failed): the listed order, as before, and no line about it
         ordered = download_source.arrange(srcs, choice, rates)
-    sites = [download_source.site_of(s) for s in ordered if download_source.site_of(s)]
+    sites = list(dict.fromkeys(download_source.site_of(s) for s in ordered if download_source.site_of(s)))
     mirrors = tuple(u for s in ordered for u in nemochonk_family.urls_for(name, s))
     switch = download_source.switch_below(rates, sites) if sites and rates and len(sites) > 1 and rates.get(sites[0]) else None
     said = (choice, tuple(sites), tuple(sorted((k, round(v or 0)) for k, v in rates.items())))

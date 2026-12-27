@@ -300,11 +300,12 @@ class Files(unittest.TestCase):
 
     def test_modelscope_is_asked_only_for_the_files_it_has(self):
         with mock.patch.object(setup, "model_source", return_value="modelscope"), mock.patch.object(setup, "hf_endpoint", return_value="https://huggingface.co"):
-            self.assertEqual(len(setup.qwen4_gguf_urls("shard1", "GSQ-RCO-IQ2_S")), 1)                  # ISTA's file: Hugging Face only
+            self.assertEqual(len(setup.qwen4_gguf_urls("shard1", "GSQ-RCO-IQ2_S")), 2)                  # ISTA's file: mirrored byte-identical on modelscope.cn
+            self.assertEqual(len(setup.qwen4_gguf_urls("shard1", "GSQ-RCO-IQ2_S-abliterated")), 1)      # SC117's file: Hugging Face only
             self.assertEqual(len(setup.qwen4_gguf_urls("shard2", "GSQ-RCO-IQ2_S")), 2)                  # Unsloth's table: ModelScope first, then Hugging Face
             self.assertEqual(len(setup.qwen4_gguf_urls("shard1", "UD-IQ4_XS")), 2)
         with mock.patch.object(setup, "source_setting", return_value=("auto", "")), mock.patch.dict("os.environ", {}, clear=False):
-            urls, mirrors, switch = setup.qwen4_auto_plan(["https://huggingface.co/x/y"], "shard1", "GSQ-RCO-IQ2_S", 1)
+            urls, mirrors, switch = setup.qwen4_auto_plan(["https://huggingface.co/x/y"], "shard1", "GSQ-RCO-IQ2_S-abliterated", 1)
             self.assertEqual((urls, mirrors, switch), (["https://huggingface.co/x/y"], (), None))
 
     def test_the_split_tool_gets_the_rows_extra_arguments(self):

@@ -62,7 +62,7 @@ class Rows(unittest.TestCase):
             self.assertNotIn("mtp_patch", row)
             self.assertLess(row["trunk_view"], pin[1], b)                                              # the trunk view leaves blk.40 (486,792,192 B) out
             self.assertEqual(pin[1] - row["trunk_view"], 486_792_192 - 6_176, b)
-            self.assertEqual(setup.qwen4_gguf_on_modelscope(b, "shard1"), False, b)                     # Hugging Face only
+            self.assertEqual(setup.qwen4_gguf_on_modelscope(b, "shard1"), True, b)                      # mirrored byte-identical on modelscope.cn
 
     def test_a_move_to_another_repo_is_one_constant(self):
         src = (HERE.parent / "strata_control" / "qwen4_family.py").read_text(encoding="utf-8")
@@ -559,7 +559,7 @@ class PleChoice(unittest.TestCase):
         self.assertEqual(F.gguf_files(b)["ple_bf16"], BF16)
         self.assertEqual(F.gguf_remote(b)["ple_bf16"], "ngram/" + BF16[0])
         self.assertEqual(F.gguf_source(b, "ple_bf16"), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "57c1c9fe6aeb68330d48cbe970f17e514896ba88"))
-        self.assertFalse(setup.qwen4_gguf_on_modelscope(b, "ple_bf16"))
+        self.assertTrue(setup.qwen4_gguf_on_modelscope(b, "ple_bf16"))
         self.assertNotIn("ple_bf16", F.gguf_files("UD-Q4_K_XL"))
         self.assertEqual(F.gguf_files_of(True, build=b)[1], F.GGUF_PLE_SHARDS["Q8_0"][0])            # the default download is unchanged
         urls = setup.qwen4_gguf_urls("ple_bf16", b)

@@ -207,7 +207,7 @@ def with_endpoint(sources: list, endpoint: str | None) -> list:
 def probe_sites(sources: list, setting: str) -> list:
     """The sites worth measuring for this setting: Automatic measures every tagged host; ModelScope measures its own sites (when it has more than one:
     which of them is faster is the only question); Hugging Face measures nothing (its order is fixed, ModelScope after it as the fallback)."""
-    sites = [site_of(s) for s in sources if site_of(s)]
+    sites = list(dict.fromkeys(site_of(s) for s in sources if site_of(s)))
     if setting == "auto":
         return sites if len(sites) > 1 else []
     if setting == "modelscope":
@@ -220,11 +220,15 @@ def arrange(sources: list, setting: str, rates: dict | None = None) -> list:
     """The sources in the order they are tried: the untagged ones (set by hand) first, in their order; then the tagged hosts.
     huggingface: Hugging Face, then the ModelScope sites.  modelscope: the ModelScope sites (by measured pace, else as listed), then Hugging Face.
     auto: every tagged host by measured pace (`rank`; Hugging Face keeps first place unless another is AUTO_WINS_BY times faster); not measured: as listed
-    (Hugging Face first)."""
+    (Hugging Face first). Multiple entries sharing one site (e.g. a pinned revision followed by a `main` fallback, #11894) stay grouped in their listed order."""
     rates = rates or {}
     custom = [s for s in sources if not site_of(s)]
-    tagged = {site_of(s): s for s in sources if site_of(s)}
-    listed = list(tagged)
+    grouped: dict[str, list[dict]] = {}
+    for s in sources:
+        site = site_of(s)
+        if site:
+            grouped.setdefault(site, []).append(s)
+    listed = list(grouped)
     hf = [s for s in listed if not is_modelscope(s)]
     ms = [s for s in listed if is_modelscope(s)]
     if setting == "huggingface":
@@ -233,7 +237,7 @@ def arrange(sources: list, setting: str, rates: dict | None = None) -> list:
         order = rank(rates, ms) + hf
     else:
         order = rank(rates, listed, home=SITE_HF)
-    return custom + [tagged[s] for s in order]
+    return custom + [src for s in order for src in grouped[s]]
 
 
 def switch_below(rates: dict, ordered: list) -> float | None:
@@ -251,3 +255,47 @@ def describe(rates: dict, ordered: list, names: dict) -> str:
         r = rates.get(s)
         return f"{names.get(s, s)} " + (f"{r / 1e6:.1f} MB/s" if r and r >= MIN_RATE else "did not answer" if r is None else f"only {r / 1e6:.2f} MB/s")
     return ", ".join(one(s) for s in ordered)
+
+
+_HF_DEFAULT = "https://huggingface.co"
+_MS_DEFAULT = "https://www.modelscope.cn"
+_HF_RESOLVE_RE = __import__("re").compile(r"^https?://huggingface\.co/(?P<repo>[^/]+/[^/]+)/resolve/(?P<rev>[^/]+)/(?P<path>.+)$")
+_MS_PICTURE_REPOS = frozenset({
+    "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+    "strata-engine/Hy4.1-Flash-Strata",
+    "strata-engine/Inkling-2-Mini-Strata",
+    "strata-engine/Ling-3.2-Air-Strata",
+    "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+    "strata-engine/Qwen4-35B-A3B-Strata",
+})
+
+
+def picture_urls(urls: list[str], *, ms_repo_override: str | None = None, env: dict | None = None) -> list[str]:
+    """Apply HF_ENDPOINT rehosting and, when Download source is ModelScope, prepend verified modelscope.cn mirrors with HF fallback."""
+    e = os.environ if env is None else env
+    hf_ep = (e.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    ms_ep = (e.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or _MS_DEFAULT
+    settings_file = (e.get("STRATA_SETTINGS_FILE") or "").strip()
+    home_dir = Path(settings_file).parent if settings_file else (
+        Path(e.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "Strata"
+        if os.name == "nt" else Path(e.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "strata"
+    )
+    choice, _ = effective(e.get("STRATA_SOURCE"), home_dir)
+    want_ms = choice == "modelscope"
+    ms_list: list[str] = []
+    rest: list[str] = []
+    for u in urls:
+        m = _HF_RESOLVE_RE.match(u)
+        if want_ms and m is not None:
+            repo = ms_repo_override or m.group("repo")
+            if repo in _MS_PICTURE_REPOS:
+                ms_u = f"{ms_ep}/models/{repo}/resolve/master/{m.group('path')}"
+                if ms_u not in ms_list:
+                    ms_list.append(ms_u)
+        rehosted = (hf_ep + u[len(_HF_DEFAULT):]) if (hf_ep and isinstance(u, str) and u.startswith(_HF_DEFAULT + "/")) else u
+        if rehosted not in rest:
+            rest.append(rehosted)
+    return ms_list + [u for u in rest if u not in ms_list]

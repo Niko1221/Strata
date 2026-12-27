@@ -43,6 +43,15 @@ from strata_control import acquisition, discovery, transfer, vision_reader
 Progress = Callable[[str, int, int], None]    # (step in plain words, bytes done, bytes total)
 
 HF_DEFAULT = "https://huggingface.co"
+
+
+def _picture_urls(urls: list[str], *, ms_repo_override: str | None = None) -> list[str]:
+    """Delegate endpoint rehosting and mirror selection to tools/download_source (keeping host logic out of strata_control)."""
+    try:
+        from tools import download_source as _ds
+        return _ds.picture_urls(urls, ms_repo_override=ms_repo_override)
+    except Exception:                                  # noqa: BLE001
+        return list(urls)
 #: What a card of this kind needs for the picture reader (setup.py VISION): the images one picture becomes, and the CPU reader's thread cap.
 MAX_TOKENS = {"gpu": 1024, "cpu": 300}
 QWEN4_MAX_TOKENS = 1024
@@ -405,7 +414,7 @@ def _fetch_strata_vision(fam_mod, config: Path, cfg: dict, foot: "discovery.Foot
         if endpoint is not None:
             urls = [f"{endpoint.rstrip('/')}/{projector.name}"]
         else:
-            urls = [u for src in fam_mod.sources(cfg=cfg) for u in fam_mod.urls_for(projector.name, src)]
+            urls = _picture_urls([u for src in fam_mod.sources(cfg=cfg) for u in fam_mod.urls_for(projector.name, src)])
         if not urls:
             raise PicturesError("failed", WORDS["failed"], f"no {fam_mod.TITLE} download source is configured")
         _room(out.parent, projector.size)
@@ -516,7 +525,7 @@ def _fetch_hy4_gguf(config: Path, cfg: dict, foot: "discovery.Footprint", *, dat
             urls = [f"{endpoint.rstrip('/')}/{projector.name}"]
         else:
             bases = hy4_gguf.companion_sources()
-            urls = [f"{b}/{projector.name}" for b in bases] if bases else [projector.url()]
+            urls = _picture_urls([f"{b}/{projector.name}" for b in bases] if bases else [projector.url()])
         _room(out.parent, projector.size)
         probe = online or _online
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -591,7 +600,7 @@ def _fetch_dsv41(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_d
         else:
             raise PicturesError("no_folder", WORDS["no_folder"])
         acquisition.require("the picture files", "Load in the app, or strata install")
-        urls = [f"{endpoint.rstrip('/')}/{dsv41_family.MMPROJ_FILE}"] if endpoint is not None else dsv41_family.urls_for(dsv41_family.MMPROJ_FILE)
+        urls = [f"{endpoint.rstrip('/')}/{dsv41_family.MMPROJ_FILE}"] if endpoint is not None else _picture_urls(dsv41_family.urls_for(dsv41_family.MMPROJ_FILE))
         if not urls:
             raise PicturesError("failed", WORDS["failed"], f"no {dsv41_family.TITLE} vision download source is configured")
         if size:
@@ -684,7 +693,9 @@ def _fetch_glimmer(config: Path, cfg: dict, foot: "discovery.Footprint", *, data
         else:
             raise PicturesError("no_folder", WORDS["no_folder"])
         acquisition.require("the picture files", "Load in the app, or strata install")
-        urls = [f"{endpoint.rstrip('/')}/{glimmer_family.MMPROJ_FILE}"] if endpoint is not None else glimmer_family.urls_for(glimmer_family.MMPROJ_FILE)
+        urls = [f"{endpoint.rstrip('/')}/{glimmer_family.MMPROJ_FILE}"] if endpoint is not None else _picture_urls(
+            glimmer_family.urls_for(glimmer_family.MMPROJ_FILE), ms_repo_override=glimmer_family.GSQ_REPO
+        )
         if size:
             _room(out.parent, size)
         probe = online or _online
