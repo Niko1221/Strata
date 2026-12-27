@@ -1,7 +1,7 @@
 # Community benchmark on 2x RTX 5060 Ti 16 GB — Qwen4-35B-A3B UD-IQ4_XS (Strata 0.2.44 / q4_lite 0.1.94 CUDA)
 
-> Canonical benchmark summary: [#11885](https://github.com/Niko1221/Strata/issues/11885)
-> (reported by @jheide44, 2026-12-26). This folder is the results-only evidence package for that report.
+> Benchmark contribution and repository record: [PR #11887](https://github.com/Niko1221/Strata/pull/11887)
+> (results-only contribution by @jheide44, 2026-12-26). This folder is the results-only evidence package for that contribution.
 
 Measured on 2026-12-26 (UTC) by @jheide44 on a dual-GPU Linux workstation. Three evidence categories,
 kept strictly separate: **(A)** the official `strata bench run` standard-v1 runner + corpus on a
