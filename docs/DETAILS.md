@@ -1551,6 +1551,11 @@ when two entries are the hardware threads of one core, when an entry is the host
 processor the process may use (it is left out). The option moves threads only and never changes a result. The Qwen3.6 engine
 (`strata-q36`) keeps its own `--pool-workers` and default placement.
 
+If you start two engines separately, compare their CPU worker lists in the startup logs. Even on different GPUs, the
+engines can pin their workers to the same cores. Give each engine its own `--pool-cores` list and leave the host core out
+of both. Check the physical cores too: two different logical processors can share a core. On Linux, compare the CPU,
+CORE and SOCKET columns of `lscpu -e=CPU,CORE,SOCKET`. The worker lists do not move the host threads.
+
 ### Other threads (`--aux-cpus`, Linux, off by default)
 
 A thread the engine starts after the host thread is pinned inherits the host's one CPU: the adaptive tier's job thread, prefill
