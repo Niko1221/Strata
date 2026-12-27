@@ -27,22 +27,23 @@ class TokenizerAndServeDietTests(unittest.TestCase):
     def test_merge_tuples_reuse_vocab_strings_and_piece_cache_is_bounded_and_clearable(self):
         b2u = st.BYTE_TO_UNICODE
         tokens = [b2u[b] for b in range(256)] + ["ab", "cd", "abcd"]
-        tok = st.Tokenizer(tokens, ["a b", "c d", "ab cd"], [1] * len(tokens))
-        for (p0, p1), _rank in tok.ranks.items():
-            self.assertIs(p0, tok.tokens[tok.ids[p0]])
-            self.assertIs(p1, tok.tokens[tok.ids[p1]])
+        with mock.patch.dict(os.environ, {"STRATA_BPE_CPP": "0"}):
+            tok = st.Tokenizer(tokens, ["a b", "c d", "ab cd"], [1] * len(tokens))
+            for (p0, p1), _rank in tok.ranks.items():
+                self.assertIs(p0, tok.tokens[tok.ids[p0]])
+                self.assertIs(p1, tok.tokens[tok.ids[p1]])
 
-        tok.encode("hello world hello world")
-        self.assertGreater(len(tok._piece_ids), 0)
-        long_piece = "x" * 600
-        self.assertEqual(tok.decode(tok.encode(long_piece)), long_piece)
-        self.assertTrue(all(len(piece) <= 256 for piece in tok._piece_ids))
-        tok.clear_caches()
-        self.assertEqual(len(tok._piece_ids), 0)
+            tok.encode("hello world hello world")
+            self.assertGreater(len(tok._piece_ids), 0)
+            long_piece = "x" * 600
+            self.assertEqual(tok.decode(tok.encode(long_piece)), long_piece)
+            self.assertTrue(all(len(piece) <= 256 for piece in tok._piece_ids))
+            tok.clear_caches()
+            self.assertEqual(len(tok._piece_ids), 0)
 
     def test_service_unload_clears_prompt_and_piece_caches(self):
         b2u = st.BYTE_TO_UNICODE
-        tok = st.Tokenizer([b2u[b] for b in range(256)] + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"], [], [1] * 256 + [3, 3, 3])
+        vocab = [b2u[b] for b in range(256)] + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
         tpl = ChatTemplate(ROOT / "serve" / "chat_template.jinja")
 
         class Unloadable(srv.MockEngine):
@@ -56,13 +57,24 @@ class TokenizerAndServeDietTests(unittest.TestCase):
             def unload(self):
                 self._alive = False
 
-        svc = srv.Service(Unloadable(tok, "ok", max_context=16384), tok, tpl)
-        svc.encode_prompt([{"role": "user", "content": "cache me " * 20}], None, {})
-        self.assertGreater(len(svc.prompts.entries), 0)
-        self.assertGreater(len(tok._piece_ids), 0)
-        self.assertEqual(svc.unload(), "unloaded")
-        self.assertEqual(len(svc.prompts.entries), 0)
-        self.assertEqual(len(tok._piece_ids), 0)
+        with mock.patch.dict(os.environ, {"STRATA_BPE_CPP": "0"}):
+            tok = st.Tokenizer(vocab, [], [1] * 256 + [3, 3, 3])
+            svc = srv.Service(Unloadable(tok, "ok", max_context=16384), tok, tpl)
+            svc.encode_prompt([{"role": "user", "content": "cache me " * 20}], None, {})
+            self.assertGreater(len(svc.prompts.entries), 0)
+            self.assertGreater(len(tok._piece_ids), 0)
+            self.assertEqual(svc.unload(), "unloaded")
+            self.assertEqual(len(svc.prompts.entries), 0)
+            self.assertEqual(len(tok._piece_ids), 0)
+
+        tok_default = st.Tokenizer(vocab, [], [1] * 256 + [3, 3, 3])
+        svc_default = srv.Service(Unloadable(tok_default, "ok", max_context=16384), tok_default, tpl)
+        svc_default.encode_prompt([{"role": "user", "content": "cache me " * 20}], None, {})
+        self.assertGreater(len(svc_default.prompts.entries), 0)
+        with mock.patch.object(tok_default, "clear_caches", wraps=tok_default.clear_caches) as spy:
+            self.assertEqual(svc_default.unload(), "unloaded")
+        self.assertEqual(len(svc_default.prompts.entries), 0)
+        spy.assert_called_once()
 
     def test_bounded_pretty_json_matches_dumps_slice_exactly(self):
         for payload in (
