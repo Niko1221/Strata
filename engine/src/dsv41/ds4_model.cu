@@ -143,11 +143,12 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // host sees the flag up, so the kernel finds it up and never spins.  A wait kernel spinning on a device while its
 // thread goes on queueing the layer stalled that thread's first cuBLAS call behind it, and with it the other
 // devices' (two H100s, the IQ2_XS pack on a layer split: both threads stopped in cublasSgemm, hc_mix_chunk).
-[[maybe_unused]] void host_wait_at_least(const unsigned* flag, unsigned seq) {
-    for (int spin = 0; (int) (*(volatile const unsigned*) flag - seq) < 0; ++spin) {
+[[maybe_unused]] bool host_wait_at_least(const unsigned* flag, unsigned seq, const std::atomic<int>* abort_flag = nullptr) {    for (int spin = 0; (int) (*(volatile const unsigned*) flag - seq) < 0; ++spin) {
+        if (abort_flag != nullptr && abort_flag->load(std::memory_order_acquire) != 0) return false;
         if (spin < 1000) std::this_thread::yield();
         else std::this_thread::sleep_for(std::chrono::microseconds(20));
     }
+    return true;
 }
 
 // part p of np of `whole` (a multiple of 128) in 128-blocks, as even as they go (whole / 128 % np parts a block more:
@@ -1037,6 +1038,15 @@ struct Layer {
     std::vector<int> last_picks;                // the picks of a run's last rows through the layer, kPicks a row (warm_after)
     std::array<uint8_t*, 4> spare_host = {nullptr, nullptr, nullptr, nullptr};
     std::vector<float> heat;
+    struct CopyableMutex {
+        std::mutex m;
+        CopyableMutex() = default;
+        CopyableMutex(const CopyableMutex&) {}
+        [[maybe_unused]] CopyableMutex& operator=(const CopyableMutex&) { return *this; }
+        CopyableMutex(CopyableMutex&&) noexcept {}
+        [[maybe_unused]] CopyableMutex& operator=(CopyableMutex&&) noexcept { return *this; }
+    };
+    mutable CopyableMutex cpu_hits_mu;
     std::vector<int> cpu_hits;                  // CPU-lane experts used since the cache last looked
     bool swap_pending = false;
     int sw_in = -1;                             // the expert a swap under way brings in (-1: none)
@@ -1631,6 +1641,78 @@ struct Model::Impl {
                 if ((int64_t) toks.size() > pos) toks.resize((size_t) pos);
                 if ((int64_t) ctoks.size() > pos) ctoks.resize((size_t) pos);
             }
+        }
+    };
+    cudaEvent_t cache_tab_ev[16] = {};
+    bool cache_tab_pending[16] = {};
+    static bool cache_sync_env() {
+        static const bool on = std::getenv("DS4_CACHE_SYNC") == nullptr || std::atoi(std::getenv("DS4_CACHE_SYNC")) != 0;
+        return on;
+    }
+    void wait_cache_tab_ev(int di) {
+        if (!cache_sync_env() || di < 0 || di >= 16 || di >= (int) devs.size()) return;
+        if (cache_tab_pending[di] && cache_tab_ev[di] != nullptr) {
+            cudaSetDevice(devs[(size_t) di].id);
+            cudaStreamWaitEvent(devs[(size_t) di].st, cache_tab_ev[di], 0);
+            cache_tab_pending[di] = false;
+        }
+    }
+    std::atomic<int> run_abort{0};
+    unsigned* d_run_abort = nullptr;
+    void clear_run_abort() {
+        run_abort.store(0, std::memory_order_release);
+        if (d_run_abort != nullptr) {
+            *(volatile unsigned*) d_run_abort = 0u;
+            std::atomic_thread_fence(std::memory_order_release);
+        }
+    }
+    void set_run_abort() {
+        if (d_run_abort != nullptr) {
+            *(volatile unsigned*) d_run_abort = 1u;
+            std::atomic_thread_fence(std::memory_order_release);
+        }
+        run_abort.store(1, std::memory_order_release);
+    }
+    void release_seq_id(unsigned s_id) {
+        if (s_id == 0 || reqs == nullptr || resps == nullptr) return;
+        const size_t idx = (size_t) (s_id % (unsigned) kRing);
+        if (*(volatile unsigned*) &resps[idx].seq == s_id) return;
+        if (*(volatile unsigned*) &reqs[idx].seq == s_id) return;
+        layer_of[idx].store(-1, std::memory_order_release);
+        reqs[idx].T = 1;
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile unsigned*) &reqs[idx].seq = s_id;
+    }
+    void release_win_seqs(const WinPlan& wp, int dev_filter = -1) {
+        if (!wp.async) return;
+        for (int il = 0; il < g.nl; ++il) {
+            if (dev_filter >= 0 && L[(size_t) il].dev != dev_filter) continue;
+            if (wp.seq[il] != 0) release_seq_id(wp.seq[il]);
+        }
+    }
+    void release_draft_seqs(const WinPlan& dp, int dev_filter = -1) {
+        if (!dp.async) return;
+        for (int i = 0; i < g.n_mtp; ++i) {
+            const int il = g.nl + i;
+            if (dev_filter >= 0 && L[(size_t) il].dev != dev_filter) continue;
+            if (dp.seq[il] != 0) release_seq_id(dp.seq[il]);
+        }
+    }
+    struct SeqReleaseGuard {
+        Impl* p = nullptr;
+        const WinPlan* wp = nullptr;
+        bool is_draft = false;
+        bool armed = true;
+        void dismiss() { armed = false; }
+        ~SeqReleaseGuard() {
+            if (!armed || p == nullptr || wp == nullptr) return;
+            p->set_run_abort();
+            for (Dev& dv : p->devs) {
+                cudaSetDevice(dv.id);
+                (void) cudaStreamSynchronize(dv.st);
+            }
+            if (is_draft) p->release_draft_seqs(*wp);
+            else p->release_win_seqs(*wp);
         }
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
@@ -3138,8 +3220,20 @@ struct Model::Impl {
     }
 
     ~Impl() {
+        set_run_abort();
         quit.store(true);
         vmm_destroy_all();
+        for (size_t di = 0; di < devs.size() && di < 16; ++di) {
+            if (cache_tab_ev[di] != nullptr) {
+                cudaSetDevice(devs[di].id);
+                cudaEventDestroy(cache_tab_ev[di]);
+                cache_tab_ev[di] = nullptr;
+            }
+        }
+        if (d_run_abort != nullptr) {
+            cudaFreeHost(d_run_abort);
+            d_run_abort = nullptr;
+        }
         if (warm_bg.joinable()) warm_bg.join();   // (the warm-up uses the BLAS handles destroyed below)
         warm_end();
         eg_io.stop();   // (its threads write into h_eg)
@@ -5263,6 +5357,8 @@ struct Model::Impl {
             host_allocs.push_back(m);
             resps = (Resp*) m;
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
+            if (!hmap(d_run_abort, 16, err)) return false;
+            *(volatile unsigned*) d_run_abort = 0u;
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
             for (auto& x : layer_of) x.store(-1);
             ahead_fl.assign(L.size() * 1024, 0);
@@ -9251,6 +9347,7 @@ struct Model::Impl {
             }
             int nw = (int) v.size();
             if (o.cpu_threads > 0) nw = std::max(X == 0 ? 0 : 1, std::min(nw, o.cpu_threads / NH - (X == 0 ? 1 : 0)));
+            if (X >= 1 && nw < 1) nw = 1;
             const bool skip_pin = (NH == 1 && cgroup_cpu_quota() > 0 && std::getenv("DS4_FORCE_PIN") == nullptr);
             out.push_back(std::make_unique<Pool>(nw, skip_pin ? std::vector<int>{} : v, 20000));   // spin through a token's layers (20 ms)
         }
@@ -11358,9 +11455,11 @@ struct Model::Impl {
         while (now_ms() - t0 < budget) {
             for (Layer& l : L) {
                 if (l.mtp || l.spare_vram < 0 || l.swap_pending) continue;
-                l.cpu_hits.clear();
+                std::vector<int> fresh;
                 for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] < 0 && l.heat[(size_t) e] >= 2.0f) l.cpu_hits.push_back(e);
+                    if (l.slot[(size_t) e] < 0 && l.heat[(size_t) e] >= 2.0f) fresh.push_back(e);
+                std::lock_guard<std::mutex> hlk(l.cpu_hits_mu.m);
+                l.cpu_hits.swap(fresh);
             }
             cache_tick_swaps(0);
             if (sw_inflight == 0) break;   // (nothing queued: every layer's best CPU-lane expert is not hotter than its coldest VRAM one)
@@ -11432,9 +11531,11 @@ struct Model::Impl {
         while (!cancel.load(std::memory_order_acquire) && now_ms() - t0 < budget) {
             for (Layer& l : L) {
                 if (l.mtp || l.spare_vram < 0 || l.swap_pending) continue;
-                l.cpu_hits.clear();
+                std::vector<int> fresh;
                 for (int e = 0; e < l.n_exp; ++e)
-                    if (l.slot[(size_t) e] < 0 && l.heat[(size_t) e] >= 2.0f) l.cpu_hits.push_back(e);
+                    if (l.slot[(size_t) e] < 0 && l.heat[(size_t) e] >= 2.0f) fresh.push_back(e);
+                std::lock_guard<std::mutex> hlk(l.cpu_hits_mu.m);
+                l.cpu_hits.swap(fresh);
             }
             cache_tick_swaps(0);
             if (sw_inflight == 0) break;   // (nothing queued: no layer's best CPU-lane expert is hotter than its coldest VRAM one)
@@ -11766,16 +11867,21 @@ struct Model::Impl {
         std::vector<RcJob>& jobs = tick_jobs;
         for (Layer& l : L) {
             if (l.rc_n == 0) continue;
+            std::vector<int> hits_snap;
+            {
+                std::lock_guard<std::mutex> hlk(l.cpu_hits_mu.m);
+                hits_snap = l.cpu_hits;
+            }
             {   // this tick's CPU-lane experts into the history
-                std::vector<int> cur(l.cpu_hits.begin(), l.cpu_hits.end());
+                std::vector<int> cur(hits_snap.begin(), hits_snap.end());
                 std::sort(cur.begin(), cur.end());
                 cur.erase(std::unique(cur.begin(), cur.end()), cur.end());
                 l.rc_hist.push_back(std::move(cur));
                 while ((int) l.rc_hist.size() > recent_win) l.rc_hist.pop_front();
             }
             int started = 0;
-            for (size_t h = l.cpu_hits.size(); start_fills && h-- > 0 && started < recent_fills;) {   // (the latest first)
-                const int e = l.cpu_hits[h];
+            for (size_t h = hits_snap.size(); start_fills && h-- > 0 && started < recent_fills;) {   // (the latest first)
+                const int e = hits_snap[h];
                 if (e < 0 || e >= l.n_exp || l.slot[(size_t) e] >= 0 || e == l.sw_in) continue;
                 bool has_empty = false;
                 for (int i = 0; i < l.rc_n && !has_empty; ++i)
@@ -11838,6 +11944,15 @@ struct Model::Impl {
             std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
         cache_switch();
+        if (cache_sync_env()) {
+            for (size_t di = 0; di < devs.size() && di < 16; ++di) {
+                if (cache_tab_pending[di]) {
+                    cudaSetDevice(devs[di].id);
+                    cudaStreamSynchronize(devs[di].st);
+                    cache_tab_pending[di] = false;
+                }
+            }
+        }
     }
     // the moves that landed, switched in (between windows: nothing reads the tables or the tier meanwhile)
     void cache_switch() {
@@ -11862,6 +11977,7 @@ struct Model::Impl {
             }
             ++st.ram_moves;
         }
+        bool touched_dev[16] = {};
         for (const Swap& sw : ready) {
             Layer& l = L[(size_t) sw.layer];
             const int old_slot = l.slot[(size_t) sw.out];
@@ -11889,6 +12005,7 @@ struct Model::Impl {
                                              // zc_stage copied whatever lay there, another expert's blob, into the plan)
                     cudaSetDevice(devs[0].id);
                     cudaMemsetAsync(l.zc_tab + sw.in, 0, 8, devs[0].st);
+                    touched_dev[0] = true;
                 }
                 store->unmark(l.il, sw.in);
             }
@@ -11918,11 +12035,24 @@ struct Model::Impl {
                 cudaSetDevice(dm.id);   // (stream order: before the next window)
                 cudaMemcpyAsync(x.vram_tab + sw.in, &l.tab_pin[2 * m], 8, cudaMemcpyHostToDevice, dm.st);
                 cudaMemcpyAsync(x.vram_tab + sw.out, &l.tab_pin[2 * m + 1], 8, cudaMemcpyHostToDevice, dm.st);
+                if (x.dev >= 0 && x.dev < 16) touched_dev[x.dev] = true;
             }
             l.swap_pending = false;
             l.sw_in = -1;
             --sw_inflight;
             ++st.swaps;
+        }
+        if (cache_sync_env()) {
+            for (size_t di = 0; di < devs.size() && di < 16; ++di) {
+                if (!touched_dev[di]) continue;
+                cudaSetDevice(devs[di].id);
+                if (cache_tab_ev[di] == nullptr)
+                    cudaEventCreateWithFlags(&cache_tab_ev[di], cudaEventDisableTiming);
+                if (cache_tab_ev[di] != nullptr) {
+                    cudaEventRecord(cache_tab_ev[di], devs[di].st);
+                    cache_tab_pending[di] = true;
+                }
+            }
         }
     }
     // the next moves: per layer the hottest CPU-lane expert the windows used, in place of the coldest VRAM one (and of
@@ -11930,9 +12060,12 @@ struct Model::Impl {
     void cache_queue() {
         bool queued = false, rqueued = false;
         for (Layer& l : L) {
-            if (l.cpu_hits.empty()) continue;
             std::vector<int> hits;
-            hits.swap(l.cpu_hits);
+            {
+                std::lock_guard<std::mutex> hlk(l.cpu_hits_mu.m);
+                if (l.cpu_hits.empty()) continue;
+                hits.swap(l.cpu_hits);
+            }
             int best = -1, vin = -1;
             for (int e : hits) {
                 bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
@@ -12176,7 +12309,10 @@ struct Model::Impl {
                         if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
                             l.rc_stamp[(size_t) (l.slot[(size_t) e] - l.rc_base)] = rc_clock.load(std::memory_order_relaxed);
                         if (l.slot[(size_t) e] < 0) {
-                            l.cpu_hits.push_back(e);
+                            {
+                                std::lock_guard<std::mutex> hlk(l.cpu_hits_mu.m);
+                                l.cpu_hits.push_back(e);
+                            }
                             if (T == 1 && !l.zc.empty() && l.zc[(size_t) e]) {   // the device computed it from the store's slot
                                 store->touch(li, e);
                                 ++st.store_zc;
@@ -14362,8 +14498,7 @@ struct Model::Impl {
                     if (wp.k >= 2)
                         for (int r : sr.readers) {
                             if (!chunk_host_wait(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, wp.win - 2, err)) return false;
-                            wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
-                        }
+                            wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);                        }
                     Xfer x;
                     x.src[0] = fc.pdst;
                     x.dst[0] = sr.stage(slot);
@@ -14631,7 +14766,10 @@ struct Model::Impl {
                 if (cnt > 0) {   // (the expert cache learns from a chunked prompt as from windows: heat, and the CPU lane's hits)
                     ++n_picked;
                     l.heat[(size_t) e] += (float) cnt;
-                    if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
+                    if (l.slot[(size_t) e] < 0) {
+                        std::lock_guard<std::mutex> hlk(l.cpu_hits_mu.m);
+                        l.cpu_hits.push_back(e);
+                    }
                 }
             }
             static const bool ustat = std::getenv("DS4_UNPICKED_STAT") != nullptr;
@@ -15105,8 +15243,7 @@ struct Model::Impl {
                     }
                     if (x.n > 0) {
                         if (!chunk_host_wait(sr.flag(slot), wp.win, err)) return false;
-                        xfer_get(x, sr.flag(slot), wp.win, s);
-                    }
+                        xfer_get(x, sr.flag(slot), wp.win, s);                    }
                     set_flag(sr.x_ack + ((size_t) slot * devs.size() + di) * 32, wp.win, s);   // (taken, or none)
                 }
                 if (last_k && mi == 0 && g.n_mtp > 0) {   // the drafter's taps: the last chunk's last rows
@@ -16146,6 +16283,7 @@ struct Model::Impl {
             halt_k = INT_MAX;
             halt_seen = -1;
         }
+        clear_run_abort();
         bool halting = false, stopping = false;
         run_yields = yield_to != nullptr && !lm && !logits_all;
         for (size_t di = 0; di < devs.size(); ++di)
@@ -16153,8 +16291,7 @@ struct Model::Impl {
                 std::string e;
                 if (!run_dev_chunks((int) di, run, e)) {
                     errs[di] = e.empty() ? "a device's thread failed" : e;
-                    if (e != kHalted) poison_chunk_sync_flags();
-                }
+                    if (e != kHalted) poison_chunk_sync_flags();                }
             });
         size_t reported = 0;
         for (;;) {
@@ -16169,7 +16306,7 @@ struct Model::Impl {
                 yielding.store(!stopping, std::memory_order_release);
                 halting = true;
                 std::lock_guard<std::mutex> lk(halt_mu);
-                if (halt_k == INT_MAX) halt_k = halt_seen + 1;
+                if (halt_k == INT_MAX) halt_k = stopping ? (halt_seen + 1) : std::max(1, halt_seen + 1);
                 halt.store(true, std::memory_order_release);
             }
             if (progress && lm) {   // (layer-major: the share of the layers every chunk went through)
@@ -16190,8 +16327,7 @@ struct Model::Impl {
             const std::string primary_err = strata::ds4::chunk_unwind::pick_primary_chunk_error(
                 errs, kHalted, strata::ds4::chunk_unwind::kPeerAbortErr);
             if (!primary_err.empty()) {
-                err = primary_err;
-                return false;
+                err = primary_err;                return false;
             }
         }
         const bool yielded = yielding.load(std::memory_order_acquire);
@@ -16572,7 +16708,7 @@ struct Model::Impl {
         auto stage = [&](int m) { return G.lg_stage + ((size_t) slot * (nm - 1) + (m - 1)) * kWin * Vmax; };
         auto flag = [&](int m) { return G.lg_flag + ((size_t) slot * (nm - 1) + (m - 1)) * 32; };
         if (mi > 0) {
-            if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st);
+            if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st, d_run_abort);
             Xfer x;
             x.n = 1;
             x.src[0] = d.logits_part;
@@ -16589,7 +16725,7 @@ struct Model::Impl {
             x.src[0] = stage(m);
             x.dst[0] = d.logits_part;
             x.bytes[0] = (size_t) rows * mn * 4;
-            xfer_get(x, flag(m), seq, d.st);
+            xfer_get(x, flag(m), seq, d.st, d_run_abort);
             CK(cudaMemcpy2DAsync(d.logits + (size_t) m0, (size_t) V * 4, d.logits_part, (size_t) mn * 4,
                                  (size_t) mn * 4, (size_t) rows, cudaMemcpyDeviceToDevice, d.st));
         }
@@ -16666,17 +16802,20 @@ struct Model::Impl {
         const int D = g.dim;
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
+        clear_run_abort();
         wplan.nrow = 0;
 #if DS4_HAS_SM120_WAVE2
         if (T == 1 && !devs.empty()) sync_overlap_tables(devs[0].st);
 #endif
         plan_window(p0, T, wplan);
+        SeqReleaseGuard wp_guard{this, &wplan, false, wplan.async};
         prof_window = prof_on && T == 1;
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {
             if (!forward_par(p0, T, err)) return false;
         } else if (!forward_serial(p0, T, err)) return false;
+        wp_guard.dismiss();
         st.layer_ms += now_ms() - tl;
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
@@ -16802,12 +16941,16 @@ struct Model::Impl {
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
     // devices waiting on each other through host-mapped flags (the window's seq)
     bool forward_par(int64_t p0, int T, std::string& err) {
+        clear_run_abort();
         wplan.win = ++win_seq;
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
                 std::string e;
-                if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!run_dev((int) di, p0, T, wplan, e)) {
+                    errs[di] = e.empty() ? "a device's thread failed" : e;
+                    set_run_abort();
+                }
             });
         for (auto& w : workers) w->wait();
         for (const std::string& e : errs)
@@ -16838,6 +16981,7 @@ struct Model::Impl {
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
+        wait_cache_tab_ev(di);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
         bool started = false;
@@ -16863,7 +17007,7 @@ struct Model::Impl {
                     init_pre(d.pre, T, s);
                 } else {
                     const Dev& a = devs[(size_t) L[(size_t) il - 1].dev];
-                    xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s);
+                    xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s, d_run_abort);
                 }
             }
             // the compressed KV / index keys another group's source layer wrote this window
@@ -16890,7 +17034,7 @@ struct Model::Impl {
                     x.dst[x.n] = sr.ik[(size_t) di] + (size_t) g_first * ik_rb();
                     x.bytes[x.n++] = (size_t) ng * ik_rb();
                 }
-                if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
+                if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s, d_run_abort);
             }
             if (mi == 0 && !tap(d, il, T, err)) return false;
             if (!layer(L0, mi, p0, T, wp, err)) return false;
@@ -17221,7 +17365,7 @@ struct Model::Impl {
             x.bytes[x.n++] = (size_t) j * ik_rb();
         }
         if (x.n == 0) return true;
-        xfer_get(x, sr.x_flag, wp.win, s);
+        xfer_get(x, sr.x_flag, wp.win, s, d_run_abort);
         j = 0;
         for (int t = 0; t < wp.nrow; ++t) {
             const int64_t p = wp.rpos[t];
@@ -18393,7 +18537,7 @@ bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, in
         const double t0 = now_ms();   // (every row's logits (tests): the chunked path, which keeps them all)
         const bool ok = logits_rows > kWin || p.pick_path(n) ? p.forward_chunks(tokens, n, logits_rows, err, -1, after)
                                                              : p.feed_windows(tokens, n, logits_rows, err);
-        if (ok) p.path_done(now_ms() - t0);
+        if (ok && p.fed_n == n) p.path_done(now_ms() - t0);
         return ok;
     }
     return p.feed_windows(tokens, n, logits_rows, err);
@@ -18406,13 +18550,13 @@ bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::
     const double t0 = now_ms();
     if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && p.pick_path(n)) {   // (the last token rides along; its layers
         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot);   // keep the state before it)
-        if (ok) p.path_done(now_ms() - t0);
+        if (ok && p.fed_n == n) p.path_done(now_ms() - t0);
         return ok;
     }
     if (n > 1 && !p.feed_windows(tokens, n - 1, 0, err)) return false;
     p.checkpoint(slot);
     const bool ok = n < 1 || p.feed_windows(tokens + n - 1, 1, logits_rows, err);
-    if (ok) p.path_done(now_ms() - t0);   // (windows, when pick_path chose them)
+    if (ok && p.fed_n == n) p.path_done(now_ms() - t0);   // (windows, when pick_path chose them)
     return ok;
 }
 bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
@@ -18431,7 +18575,7 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
     const double t0 = now_ms();
     if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && inner.size() + 1 <= (size_t) kSnapN && p.pick_path(n)) {
         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot, 0, &inner);
-        if (ok) p.path_done(now_ms() - t0);
+        if (ok && p.fed_n == n) p.path_done(now_ms() - t0);
         return ok;
     }
     // windows: up to each point, the state kept there, then feed_mark's (a window of its own for the last token)
@@ -18445,7 +18589,7 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
     if (n - 1 > done && !p.feed_windows(tokens + done, n - 1 - done, 0, err)) return false;
     p.checkpoint(slot);
     const bool ok = p.feed_windows(tokens + n - 1, 1, logits_rows, err);
-    if (ok) p.path_done(now_ms() - t0);   // (windows, when pick_path chose them)
+    if (ok && p.fed_n == n) p.path_done(now_ms() - t0);   // (windows, when pick_path chose them)
     return ok;
 }
 bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {

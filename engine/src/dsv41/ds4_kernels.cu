@@ -2551,23 +2551,29 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
     }
 }
 
-__device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
+__device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq, const unsigned* abort_flag = nullptr) {
     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
+        if (abort_flag != nullptr && *(volatile const unsigned*) abort_flag != 0u) break;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(100);
 #endif
     }
 }
 
-__global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq) {
-    if (threadIdx.x == 0) wait_at_least(flag, seq);
+__global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq,
+                                                            const unsigned* abort_flag) {
+    if (threadIdx.x == 0) wait_at_least(flag, seq, abort_flag);
     __syncthreads();
+    if (abort_flag != nullptr && *(volatile const unsigned*) abort_flag != 0u) return;
     xfer_copy(x, true);
 }
 
-__global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq) {
+__global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq, const unsigned* abort_flag) {
     if (threadIdx.x != 0) return;
-    for (int i = 0; i < n; ++i) wait_at_least(flags + (size_t) i * stride, seq);
+    for (int i = 0; i < n; ++i) {
+        wait_at_least(flags + (size_t) i * stride, seq, abort_flag);
+        if (abort_flag != nullptr && *(volatile const unsigned*) abort_flag != 0u) return;
+    }
     __threadfence_system();
 }
 // a batch of table entries: *pairs[2i] = pairs[2i + 1] (the expert cache's recent slots, between windows;
@@ -3637,14 +3643,14 @@ void win_submit(cudaStream_t s) {
     (void) s;
 #endif
 }
-void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
+void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s, const unsigned* abort_flag) {
     size_t total = 0;
     for (int i = 0; i < x.n; ++i) total += x.bytes[i] / 16;
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
-    strata_ds4_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
+    strata_ds4_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq, abort_flag);
 }
-void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
-    if (n > 0) strata_ds4_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
+void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s, const unsigned* abort_flag) {
+    if (n > 0) strata_ds4_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq, abort_flag);
 }
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
     if (n > 0) strata_ds4_launch(tab_set_kernel, (n + 127) / 128, 128, 0, s, pairs, n);
