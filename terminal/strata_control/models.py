@@ -205,6 +205,14 @@ def _summary(model_id: str, path: Path, raw: bytes, cfg: dict, report: dict) -> 
            "issue_codes": [item.get("code") for item in report["issues"]][:32],
            "missing": _missing_parts(report),
            "execution_compatibility": "unverified"}
+    from strata_control.local_readiness import describe
+    from strata_control.updater import _config_component_id
+    row["engine_component"] = _config_component_id(cfg)
+    from strata_control.shape_engine import shape_of_component
+    row["readiness"] = describe(report, cfg, row["source_sha256"])
+    shape = shape_of_component(row["engine_component"])
+    if shape:
+        row["readiness"]["engineShape"] = shape
     custom = custom_models.summary_fields(cfg)
     if custom:                                          # a custom build: the person's own name for it, and what it is run as
         row.update(custom)

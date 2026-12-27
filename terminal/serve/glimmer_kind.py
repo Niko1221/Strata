@@ -45,7 +45,7 @@ def is_glimmer_exe(exe) -> bool:
 def is_glimmer_model_path(path) -> bool:
     if _mk.is_muse_model_path(path):
         return True
-    p = Path(str(path or ""))
+    p = Path(str(path or "").replace("\\", "/"))
     name = p.name.lower()
     if name in ("2.5.gguf", "2.75.gguf", "3.0.gguf", "3.25.gguf"):
         parent = p.parent.name.lower()

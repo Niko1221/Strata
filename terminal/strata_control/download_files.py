@@ -13,6 +13,7 @@ Exit codes: 0 every file is whole, 1 a download or a check failed, 2 no source f
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -116,7 +117,19 @@ def main(spec_path: str) -> int:
     setup.jsonl_start()                                   # the events go to the real stdout; setup's own text lines go to stderr (the job's log)
     for f in spec["files"]:
         dest = Path(f["to"])
-        if f.get("skip") and dest.is_file():
+        # A previous worker's "done" flag cannot prove the file survived a
+        # disconnected drive, replacement or truncation between restarts.
+        if f.get("skip") and f.get("sha256") and f.get("bytes") and dest.is_file() and dest.stat().st_size == f["bytes"]:
+            # An old .done marker can outlive a replacement. own=True may
+            # accept unrelated custom GGUF files, own=False may rename them.
+            # Do a read-only comparison for resumed files and preserve both.
+            try:
+                if setup._hash_file(dest, f["bytes"]) not in (f["sha256"], *(f.get("alt_sha256") or ())):
+                    setup.event("error", message=f"{dest.name} changed since download. Check the file before resuming.", kind="changed")
+                    return 1
+            except OSError:
+                setup.event("error", message=f"Cannot read {dest.name}. Reconnect the drive and resume.", kind="missing")
+                return 1
             setup.event("file", name=f["name"], state="done")
             continue
         # Hy4.1-Flash Shard-2 deduplication: reuse an already-verified Hy4.1 Shard 2 in the same folder (saves 59 GiB)
@@ -163,11 +176,19 @@ def main(spec_path: str) -> int:
             if last is not None:
                 return 1
         else:
+            mirrors, switch = (), None
+            from strata_control import qwen4_family as q4
+            build, role = spec.get("model"), f.get("role")
+            if expect and expect[1] and build in q4.GGUF_BUILDS and q4.gguf_files(build).get(role) == (f["name"], *expect):
+                urls, mirrors, switch = setup.qwen4_auto_plan(urls, role, build, expect[0], sha=expect[1])
             for i, url in enumerate(urls):
                 try:
-                    setup.download(url, dest, f["name"], expect=expect, also=alt, also_note=note)
+                    with setup.next_source_follows(i + 1 < len(urls)) if hasattr(setup, "next_source_follows") else contextlib.nullcontext():
+                        setup.download(url, dest, f["name"], expect=expect, mirrors=mirrors, switch_below=switch if i == 0 else None, also=alt, also_note=note)
                     last = None
                     break
+                except getattr(setup, "SourceTooSlow", TimeoutError) as exc:
+                    last = exc
                 except SystemExit as exc:                 # fail() ended this source: the next one gets its turn
                     last = exc
             if last is not None:
