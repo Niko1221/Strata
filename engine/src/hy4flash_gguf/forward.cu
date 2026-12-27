@@ -213,6 +213,9 @@ struct LayerMajorCall {
     int layer = 0, loaded = -1;
     Buf weights, identity;
     std::size_t weight_capacity = 0;
+    std::size_t dense_est_bytes = 0;
+    std::size_t draft_reserve_bytes = 0;
+    const std::size_t* dense_loaded_bytes = nullptr;
     // Plan 3 S5: track active S4 read-ahead buffer for zero-extra-read SSD RAM admission after final superchunk.
     const uint8_t* s4_ra_planes[3] = {nullptr, nullptr, nullptr};
     int s4_ra_block = -1;
@@ -1285,7 +1288,7 @@ bool room_for(std::size_t bytes, std::size_t extra_reserve = 0, std::size_t head
         ? headroom_override
         : (extra_reserve > 0
             ? (total_b <= (std::size_t(18) << 30)
-                   ? (std::size_t(1024) << 20)
+                   ? (std::size_t(1536) << 20)
                    : std::min<std::size_t>((std::size_t) 3584 << 20,
                                            std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8)))
             : ((std::size_t) 5 << 30));
@@ -3638,7 +3641,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                                          : (std::size_t(3950) << 20))
                     : (eff_extra > 0
                            ? (total_b <= (std::size_t(18) << 30)
-                                  ? (std::size_t(1024) << 20)
+                                  ? (std::size_t(1536) << 20)
                                   : ((prefill_borrow_on() && da_on_t)
                                          ? (std::size_t(2048) << 20)
                                          : std::min<std::size_t>((std::size_t) 3584 << 20,
@@ -6448,6 +6451,19 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
                                   + hy4_tensor_payload_bytes(*ti_de);
         if (lm.weight_capacity < total_b) {
             lm.weights.reset();
+            // Do not let whole-layer prefill staging steal VRAM reserved for not-yet-uploaded
+            // dense weights (blocks il+1..nb-1), companion drafter, or prefill scratch on 11-16 GB cards.
+            std::size_t mfree = 0, mtot = 0;
+            if (strata::hy4_flash::own::mem_info(&mfree, &mtot) == cudaSuccess && mfree > 0) {
+                const std::size_t loaded_b = lm.dense_loaded_bytes ? *lm.dense_loaded_bytes : 0;
+                const std::size_t rem_dense = lm.dense_est_bytes > loaded_b ? (lm.dense_est_bytes - loaded_b) : 0;
+                const std::size_t keep = rem_dense + lm.draft_reserve_bytes + (std::size_t(640) << 20);
+                if (mfree <= keep + total_b) {
+                    lm.stream_experts = true;
+                    lm.weight_capacity = 0;
+                    return false;
+                }
+            }
             const auto status = cudaMalloc(&lm.weights.p, total_b);
             if (status == cudaErrorMemoryAllocation) {
                 cudaGetLastError();
@@ -6837,13 +6853,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         lm.borrow_eligible=allow_borrow;
         lm.state_bytes=width*tokens.size()*sizeof(float);
         std::size_t unloaded_bytes = opt.draft_vram_reserve;
+        lm.draft_reserve_bytes = opt.draft_vram_reserve;
+        lm.dense_loaded_bytes = opt.dense ? &opt.dense->bytes : nullptr;
         if (opt.dense && (!opt.dense->work || !opt.dense->work->warm)) {
             if (opt.dense->file && !opt.dense->file->gg.dense_arena_ready()) {
                 const PeerExpertTier* p_est = opt.dense->work ? opt.dense->work->peer.get() : nullptr;
                 const std::size_t est = opt.dense->file->gg.estimate_dense_bytes(
                     nb, p_est && p_est->has_lm_head_tp(), p_est && p_est->has_attn_tp());
+                lm.dense_est_bytes = est;
                 if (est > opt.dense->bytes) unloaded_bytes += est - opt.dense->bytes;
             } else if (!opt.dense->file) {
+                lm.dense_est_bytes = std::size_t(5) << 30;
                 unloaded_bytes += std::size_t(5) << 30;
             }
         }
