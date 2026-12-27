@@ -174,6 +174,9 @@ public:
     bool gpus_are_gfx12() const;
     bool draft(int y, std::vector<int>& drafts, std::vector<float>& conf, std::string& err, float temperature = 0.0f,
                float top_p = 1.0f, int top_k = 0, float min_p = 0.0f, uint64_t seed = 0, uint64_t counter = 0);
+    bool draft_chain2(int last_draft, int pos_off, std::vector<int>& out, std::vector<float>& conf, std::string& err,
+                      float temperature = 0.0f, float top_p = 1.0f, int top_k = 0, float min_p = 0.0f,
+                      uint64_t seed = 0, uint64_t counter = 0);
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 

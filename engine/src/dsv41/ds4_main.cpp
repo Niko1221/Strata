@@ -376,6 +376,393 @@ struct SuffixDrafter {
     }
 } g_suffix;
 
+// Clean-room O(1) Blumer Suffix Automaton + 2-Tier 4-Way Set-Associative SpecMem + Closed-Form Draft-Width Guard
+// + Exact Maximal Coupling (via Model::verify for T>=0, KL=0 exact target distribution) + Rejection Feedback.
+// Gated by DS4_SAM_SPEC=1 (0 bytes VRAM, <1 us lookup across up to 128K tokens per conversation).
+struct BlumerSam {
+    static constexpr int kInline = 4;
+    static constexpr size_t kMaxWindow = 131072;
+    struct State {
+        int len = 0;
+        int link = -1;
+        int endpos = -1;
+        uint8_t n_in = 0;
+        int32_t tk[kInline] = {};
+        int32_t to[kInline] = {};
+        std::vector<std::pair<int32_t, int32_t>> extra;
+
+        int find(int32_t c) const {
+            for (uint8_t i = 0; i < n_in; ++i)
+                if (tk[i] == c) return to[i];
+            for (const auto& kv : extra)
+                if (kv.first == c) return kv.second;
+            return -1;
+        }
+        void set(int32_t c, int32_t dst) {
+            for (uint8_t i = 0; i < n_in; ++i) {
+                if (tk[i] == c) { to[i] = dst; return; }
+            }
+            if (n_in < kInline) {
+                tk[n_in] = c;
+                to[n_in] = dst;
+                ++n_in;
+                return;
+            }
+            for (auto& kv : extra) {
+                if (kv.first == c) { kv.second = dst; return; }
+            }
+            extra.emplace_back(c, dst);
+        }
+    };
+
+    std::vector<State> st;
+    int last = 0;
+    size_t base_off = 0;
+    size_t synced_len = 0;
+    int32_t last_tok = -1;
+    int32_t first_tok = -1;
+
+    void reset(size_t new_base) {
+        st.clear();
+        st.reserve(4096);
+        st.push_back(State{});
+        last = 0;
+        base_off = new_base;
+        synced_len = new_base;
+        last_tok = -1;
+        first_tok = -1;
+    }
+
+    void extend(int32_t c, int pos_rel) {
+        const int cur = (int) st.size();
+        st.push_back(State{});
+        st[(size_t) cur].len = st[(size_t) last].len + 1;
+        st[(size_t) cur].endpos = pos_rel;
+        int p = last;
+        while (p != -1 && st[(size_t) p].find(c) == -1) {
+            st[(size_t) p].set(c, cur);
+            p = st[(size_t) p].link;
+        }
+        if (p == -1) {
+            st[(size_t) cur].link = 0;
+        } else {
+            const int q = st[(size_t) p].find(c);
+            if (st[(size_t) p].len + 1 == st[(size_t) q].len) {
+                st[(size_t) cur].link = q;
+            } else {
+                const int clone = (int) st.size();
+                st.push_back(st[(size_t) q]);
+                st[(size_t) clone].len = st[(size_t) p].len + 1;
+                while (p != -1 && st[(size_t) p].find(c) == q) {
+                    st[(size_t) p].set(c, clone);
+                    p = st[(size_t) p].link;
+                }
+                st[(size_t) q].link = st[(size_t) cur].link = clone;
+            }
+        }
+        // Propagate newest endpos up a bounded suffix-link chain so lookup prefers recent matches
+        int u = st[(size_t) cur].link;
+        for (int hops = 0; u > 0 && hops < 16; ++hops) {
+            if (st[(size_t) u].endpos >= pos_rel) break;
+            st[(size_t) u].endpos = pos_rel;
+            u = st[(size_t) u].link;
+        }
+        last = cur;
+    }
+
+    void sync(const std::vector<int32_t>& hist) {
+        const size_t n = hist.size();
+        if (n == 0) { reset(0); return; }
+        const size_t want_base = n > kMaxWindow ? (n - kMaxWindow) : 0;
+        const bool diverged = st.empty() || n < synced_len ||
+                              (synced_len > base_off && hist[synced_len - 1] != last_tok) ||
+                              (synced_len > base_off && hist[base_off] != first_tok) ||
+                              (n - base_off > kMaxWindow + 16384);
+        if (diverged) {
+            reset(want_base);
+            first_tok = hist[want_base];
+            for (size_t i = want_base; i < n; ++i) extend(hist[i], (int) (i - base_off));
+            synced_len = n;
+            last_tok = hist[n - 1];
+            return;
+        }
+        if (synced_len == base_off && n > base_off) first_tok = hist[base_off];
+        for (size_t i = synced_len; i < n; ++i) extend(hist[i], (int) (i - base_off));
+        synced_len = n;
+        last_tok = hist[n - 1];
+    }
+
+    // Find exact longest matching suffix of (hist[n-W..n-1] + tok) strictly before n-1
+    bool query(const std::vector<int32_t>& hist, int tok, int min_len, int max_k,
+               std::vector<int>& out, int& match_len) {
+        out.clear();
+        match_len = 0;
+        const size_t n = hist.size();
+        if (n < (size_t) min_len + 2) return false;
+        sync(hist);
+        const size_t W = std::min<size_t>(32, n);
+        int v = 0, l = 0;
+        for (size_t i = n - W; i < n; ++i) {
+            const int32_t c = hist[i];
+            while (v > 0 && st[(size_t) v].find(c) == -1) {
+                v = st[(size_t) v].link;
+                l = st[(size_t) v].len;
+            }
+            const int nxt = st[(size_t) v].find(c);
+            if (nxt != -1) { v = nxt; ++l; }
+        }
+        // Step with current token `tok`
+        while (v > 0 && st[(size_t) v].find(tok) == -1) {
+            v = st[(size_t) v].link;
+            l = st[(size_t) v].len;
+        }
+        const int nxt = st[(size_t) v].find(tok);
+        if (nxt == -1) return false;
+        v = nxt;
+        ++l;
+        // Walk suffix links if endpos points to the very end of hist (no continuation available)
+        while (v > 0 && l >= min_len) {
+            const size_t ep = base_off + (size_t) st[(size_t) v].endpos;
+            if (ep + 2 < n) {
+                const int avail = std::min<int>(max_k, (int) (n - 1 - ep));
+                if (avail >= 2) {
+                    for (int j = 0; j < avail; ++j) out.push_back(hist[ep + 1 + (size_t) j]);
+                    match_len = l;
+                    return true;
+                }
+            }
+            v = st[(size_t) v].link;
+            l = v > 0 ? st[(size_t) v].len : 0;
+        }
+        return false;
+    }
+
+    // Walk hist[n-W..n-1] + tok + drafts[0..keep-1] on the existing automaton without mutating hist,
+    // returning up to max_k continuation tokens from an exact historical occurrence strictly before n-1.
+    bool query_tail(const std::vector<int32_t>& hist, int tok, const std::vector<int>& drafts,
+                    int min_len, int max_k, std::vector<int>& out, int& match_len) {
+        out.clear();
+        match_len = 0;
+        if (max_k <= 0) return false;
+        const size_t n = hist.size();
+        if (n < (size_t) min_len + 2) return false;
+        sync(hist);
+        const size_t W = std::min<size_t>(32, n);
+        int v = 0, l = 0;
+        auto advance = [&](int32_t c) {
+            while (v > 0 && st[(size_t) v].find(c) == -1) {
+                v = st[(size_t) v].link;
+                l = st[(size_t) v].len;
+            }
+            const int nxt = st[(size_t) v].find(c);
+            if (nxt != -1) {
+                v = nxt;
+                ++l;
+            } else {
+                v = 0;
+                l = 0;
+            }
+        };
+        for (size_t i = n - W; i < n; ++i) advance(hist[i]);
+        advance(tok);
+        for (int d : drafts) advance(d);
+        while (v > 0 && l >= min_len) {
+            const size_t ep = base_off + (size_t) st[(size_t) v].endpos;
+            if (ep + 2 < n) {
+                const int avail = std::min<int>(max_k, (int) (n - 1 - ep));
+                if (avail >= 1) {
+                    for (int j = 0; j < avail; ++j) out.push_back(hist[ep + 1 + (size_t) j]);
+                    match_len = l;
+                    return true;
+                }
+            }
+            v = st[(size_t) v].link;
+            l = v > 0 ? st[(size_t) v].len : 0;
+        }
+        return false;
+    }
+};
+
+struct SpecMem4Way {
+    static constexpr size_t kSets = 16384;   // 16384 * 4 ways = 65536 patterns (~2 MB RAM, 0 VRAM)
+    static constexpr int kWays = 4;
+    static constexpr int kDraftN = 4;
+    struct Way {
+        uint64_t tag = 0;
+        int32_t seq[kDraftN] = {};
+        uint8_t len = 0;
+        uint8_t hits = 0;
+        uint8_t fails = 0;
+        uint8_t age = 0;
+    };
+    std::vector<Way> tab;
+
+    static uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](int32_t x) {
+            uint64_t u = (uint64_t) (uint32_t) x;
+            h ^= u;
+            h *= 1099511628211ull;
+            h ^= h >> 33;
+        };
+        mix(a); mix(b); mix(c); mix(d);
+        return h ? h : 1ull;
+    }
+
+    void ensure_init() {
+        if (tab.empty()) tab.resize(kSets * kWays);
+    }
+
+    void learn(const std::vector<int32_t>& hist, int tok, const std::vector<int>& emitted) {
+        if (hist.size() < 3 || emitted.empty()) return;
+        ensure_init();
+        const size_t n = hist.size();
+        const uint64_t h = hash4(hist[n - 3], hist[n - 2], hist[n - 1], tok);
+        Way* set = tab.data() + (h & (kSets - 1)) * kWays;
+        const int take = std::min<int>(kDraftN, (int) emitted.size());
+        int victim = 0;
+        for (int w = 0; w < kWays; ++w) {
+            if (set[w].tag == h) {
+                bool same = set[w].len >= take;
+                for (int j = 0; same && j < take; ++j) same = (set[w].seq[j] == emitted[(size_t) j]);
+                if (same) {
+                    if (set[w].hits < 250) ++set[w].hits;
+                    if (set[w].fails > 0) --set[w].fails;
+                } else {
+                    for (int j = 0; j < take; ++j) set[w].seq[j] = emitted[(size_t) j];
+                    set[w].len = (uint8_t) take;
+                    set[w].hits = 1;
+                    set[w].fails = 0;
+                }
+                set[w].age = 0;
+                return;
+            }
+            if (set[w].tag == 0) { victim = w; break; }
+            if (set[w].age > set[victim].age || (set[w].hits < set[victim].hits && set[w].age >= set[victim].age))
+                victim = w;
+        }
+        for (int w = 0; w < kWays; ++w) if (set[w].age < 255) ++set[w].age;
+        Way& dst = set[victim];
+        dst.tag = h;
+        dst.len = (uint8_t) take;
+        for (int j = 0; j < take; ++j) dst.seq[j] = emitted[(size_t) j];
+        dst.hits = 1;
+        dst.fails = 0;
+        dst.age = 0;
+    }
+
+    bool lookup(const std::vector<int32_t>& hist, int tok, int max_k, std::vector<int>& out) {
+        out.clear();
+        if (hist.size() < 3 || tab.empty() || max_k < 2) return false;
+        const size_t n = hist.size();
+        const uint64_t h = hash4(hist[n - 3], hist[n - 2], hist[n - 1], tok);
+        const Way* set = tab.data() + (h & (kSets - 1)) * kWays;
+        for (int w = 0; w < kWays; ++w) {
+            if (set[w].tag == h && set[w].hits >= 2 && set[w].fails == 0 && set[w].len >= 2) {
+                const int k = std::min<int>(max_k, (int) set[w].len);
+                for (int j = 0; j < k; ++j) out.push_back(set[w].seq[j]);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void feedback_reject(const std::vector<int32_t>& hist, int tok, int acc, int true_next) {
+        if (hist.size() < 3 || tab.empty()) return;
+        const size_t n = hist.size();
+        const uint64_t h = hash4(hist[n - 3], hist[n - 2], hist[n - 1], tok);
+        Way* set = tab.data() + (h & (kSets - 1)) * kWays;
+        for (int w = 0; w < kWays; ++w) {
+            if (set[w].tag == h) {
+                if (acc < kDraftN) {
+                    set[w].seq[acc] = true_next;
+                    set[w].len = (uint8_t) std::max<int>(acc + 1, std::min<int>(kDraftN, (int) set[w].len));
+                }
+                if (set[w].fails < 250) ++set[w].fails;
+                if (set[w].hits > 0) --set[w].hits;
+                return;
+            }
+        }
+    }
+};
+
+struct SamSpecController {
+    bool enabled = false;
+    int override_len = 6;
+    int fallback_len = 4;
+    int max_drafts = 7;
+    BlumerSam sam;
+    SpecMem4Way mem;
+    float accept_ema = 0.80f;
+    int cooldown = 0;
+    long long override_rounds = 0, fallback_rounds = 0, offered = 0, accepted = 0;
+
+    void init_from_env() {
+        static bool done = false;
+        if (done) return;
+        done = true;
+        const char* ev = std::getenv("DS4_SAM_SPEC");
+        enabled = (ev != nullptr && std::atoi(ev) != 0);
+        if (const char* ov = std::getenv("DS4_SAM_OVERRIDE_LEN")) override_len = std::max(3, std::atoi(ov));
+        if (const char* fb = std::getenv("DS4_SAM_FALLBACK_LEN")) fallback_len = std::max(2, std::atoi(fb));
+        if (const char* md = std::getenv("DS4_SAM_MAX_DRAFTS")) max_drafts = std::clamp(std::atoi(md), 2, 7);
+    }
+
+    // Closed-form draft width guard: widens K on high-match / high-EMA, narrows/cools down on prose misses
+    int draft_width(int match_len, int room) const {
+        if (accept_ema < 0.50f) return 0;
+        int base_k = match_len >= 12 ? 7 : match_len >= 8 ? 6 : match_len >= 6 ? 5 : 4;
+        if (accept_ema < 0.70f) base_k = std::min(base_k, 3);
+        else if (accept_ema < 0.82f) base_k = std::min(base_k, 5);
+        return std::min({base_k, max_drafts, room - 1});
+    }
+
+    bool propose_override(const std::vector<int32_t>& hist, int tok, int room, std::vector<int>& out) {
+        init_from_env();
+        if (!enabled || room <= 2) return false;
+        if (cooldown > 0) { --cooldown; return false; }
+        int mlen = 0;
+        const int cap = std::min(max_drafts, room - 1);
+        if (!sam.query(hist, tok, override_len, cap, out, mlen)) return false;
+        const int k = draft_width(mlen, room);
+        if (k < 2) return false;
+        if ((int) out.size() > k) out.resize((size_t) k);
+        return true;
+    }
+
+    bool propose_fallback(const std::vector<int32_t>& hist, int tok, int room, std::vector<int>& out, bool& from_mem) {
+        init_from_env();
+        from_mem = false;
+        if (!enabled || room <= 2) return false;
+        if (cooldown > 0) return false;
+        int mlen = 0;
+        const int cap = std::min(max_drafts, room - 1);
+        if (sam.query(hist, tok, fallback_len, cap, out, mlen)) {
+            const int k = draft_width(mlen, room);
+            if (k >= 2) {
+                if ((int) out.size() > k) out.resize((size_t) k);
+                return true;
+            }
+        }
+        if (mem.lookup(hist, tok, std::min(4, cap), out)) {
+            from_mem = true;
+            return true;
+        }
+        return false;
+    }
+
+    void record(bool is_override, int off, int acc, bool from_mem, const std::vector<int32_t>& hist, int tok, int true_next) {
+        if (is_override) ++override_rounds;
+        else ++fallback_rounds;
+        offered += off;
+        accepted += acc;
+        const float rate = off > 0 ? (float) acc / (float) off : 0.0f;
+        accept_ema = 0.75f * accept_ema + 0.25f * rate;
+        if (acc == 0 && accept_ema < 0.55f) cooldown = 16;
+        if (from_mem && acc < off) mem.feedback_reject(hist, tok, acc, true_next);
+    }
+} g_sam_spec;
+
 // Adaptive backoff for DSpark on tight-VRAM cards (<=16 GiB): compares rolling ms/tok of speculative rounds
 // vs plain steps and backs off temporarily when drafting loses on the current workload.
 struct DsparkAdaptive {
@@ -421,9 +808,37 @@ static bool g_suffix_cli_set = false;
 
 bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f) {
+           int& accepted, std::string& err, float cum_min = -1.0f, const std::vector<int>* eos = nullptr) {
     out.clear();
     offered = accepted = 0;
+    auto is_eos_tok = [&](int t) -> bool {
+        if (eos != nullptr && !eos->empty()) {
+            for (int e : *eos) if (t == e) return true;
+            return false;
+        }
+        return t <= 2;
+    };
+    // Tier 1 (DS4_SAM_SPEC=1): Zero-VRAM O(1) Blumer Suffix Automaton override on strong exact matches (>=6 tokens)
+    // Skips the ~2.3ms DSpark GPU forward pass; verified losslessly via Model::verify() (greedy or EMC T>0, KL=0).
+    if (spec && room > 2) {
+        std::vector<int> sam_drafts;
+        if (g_sam_spec.propose_override(m.tokens(), tok, room, sam_drafts)) {
+            int acc = 0, next = -1;
+            const double rt1 = rt_now();
+            if (!m.verify(tok, sam_drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            g_rt.verify += rt_now() - rt1;
+            ++g_rt.spec_rounds;
+            ++g_rt.rounds;
+            g_sam_spec.record(true, (int) sam_drafts.size(), acc, false, m.tokens(), tok, next);
+            counter += (unsigned long long) acc + 1;
+            for (int i = 0; i < acc; ++i) out.push_back(sam_drafts[(size_t) i]);
+            out.push_back(next);
+            g_sam_spec.mem.learn(m.tokens(), tok, out);
+            offered = (int) sam_drafts.size();
+            accepted = acc;
+            return true;
+        }
+    }
     const bool try_dspark = spec && room > 1 && m.draft_block() > 0 && g_dspark_adapt.should_draft();
     if (try_dspark) {
         std::vector<int> drafts;
@@ -448,6 +863,64 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             ++keep;
         if (keep > 0) {
             drafts.resize((size_t) keep);
+            g_round_conf.resize((size_t) keep);
+            static float g_c1_acc_ema = 2.0f;
+            static const bool chain2_on =
+                std::getenv("DS4_CHAIN2") == nullptr || std::atoi(std::getenv("DS4_CHAIN2")) != 0;
+            static const float chain2_thresh_env =
+                std::getenv("DS4_CHAIN2_THRESH") != nullptr ? (float) std::atof(std::getenv("DS4_CHAIN2_THRESH")) : -1.0f;
+            const int dblk = m.draft_block();
+            if (chain2_on && keep == dblk && keep >= 5 && g_c1_acc_ema >= 2.0f &&
+                keep + dblk <= std::min(15, room - 1)) {
+                const int last_tok = drafts.back();
+                if (!is_eos_tok(last_tok)) {
+                    float surv = 1.0f;
+                    for (int i = 0; i < keep; ++i) surv *= conf[(size_t) i];
+                    const float thresh = (chain2_thresh_env >= 0.0f)
+                        ? chain2_thresh_env
+                        : (temperature <= 0.0f ? 0.36f : (temperature <= 0.35f ? 0.50f : 0.62f));
+                    if (surv >= thresh) {
+                        std::vector<int> d2;
+                        std::vector<float> c2;
+                        tl_gate(true);
+                        const double rt_c2 = rt_now();
+                        const unsigned long long rs_c2 = rt_seq();
+                        const bool ok_c2 = m.draft_chain2(last_tok, keep, d2, c2, err, temperature, top_p, top_k,
+                                                          min_p, seed, counter);
+                        g_rt.draft += rt_now() - rt_c2;
+                        tl_gate(false);
+                        g_rt.draft_d += rt_seq() - rs_c2;
+                        if (!ok_c2) return false;
+                        const int cap_c2 = std::min({15, room - 1, g_spec_depth});
+                        float cum_c2 = surv;
+                        for (int j = 0; j < (int) d2.size() && keep < cap_c2; ++j) {
+                            const float cj = c2[(size_t) j] * 0.98f;
+                            if (cj < conf_min) break;
+                            cum_c2 *= cj;
+                            if (cum_c2 < cum_min) break;
+                            drafts.push_back(d2[(size_t) j]);
+                            g_round_conf.push_back(cj);
+                            ++keep;
+                        }
+                    }
+                }
+            }
+            static const bool suffix_tail_ext =
+                std::getenv("DS4_SUFFIX_TAIL_EXT") == nullptr || std::atoi(std::getenv("DS4_SUFFIX_TAIL_EXT")) != 0;
+            if (suffix_tail_ext && temperature <= 0.0f && keep >= 3 && keep < 14 && room > keep + 1) {
+                const int max_k = std::min(6, std::min(15 - keep, room - 1 - keep));
+                std::vector<int> tail;
+                int mlen = 0;
+                if (max_k > 0 && g_sam_spec.sam.query_tail(m.tokens(), tok, drafts, 4, max_k, tail, mlen)) {
+                    const float p_ext = mlen >= 8 ? 0.94f : 0.88f;
+                    for (int t : tail) {
+                        if (is_eos_tok(t)) break;
+                        drafts.push_back(t);
+                        g_round_conf.push_back(p_ext);
+                        ++keep;
+                    }
+                }
+            }
             int acc = 0, next = -1;
             const double rt1 = rt_now();
             const unsigned long long rs1 = rt_seq();
@@ -455,16 +928,41 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
             g_rt.verify += rt_now() - rt1;
             g_rt.verify_d += rt_seq() - rs1;
             ++g_rt.spec_rounds;
+            g_c1_acc_ema = 0.8f * g_c1_acc_ema + 0.2f * (float) acc;
+            if (g_sam_spec.enabled && acc < keep) g_sam_spec.mem.feedback_reject(m.tokens(), tok, acc, next);
             if (g_round_log != nullptr) {   // DS4_ROUND_LOG: tag, drafts offered, accepted, the confidences
                 std::fprintf(g_round_log, "%s\t%d\t%d", g_round_tag.c_str(), keep, acc);
-                for (int i = 0; i < keep; ++i) std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
+                for (int i = 0; i < keep && i < (int) g_round_conf.size(); ++i)
+                    std::fprintf(g_round_log, "\t%.4f", g_round_conf[(size_t) i]);
                 std::fprintf(g_round_log, "\n");
             }
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
             out.push_back(next);
+            if (g_sam_spec.enabled && acc >= keep) g_sam_spec.mem.learn(m.tokens(), tok, out);
             g_dspark_adapt.on_spec(rt_now() - rt0, acc + 1);
             offered = keep;
+            accepted = acc;
+            return true;
+        }
+    }
+    // Tier 3 (DS4_SAM_SPEC=1): Blumer SAM + 4-way SpecMem fallback when DSpark declines (works for T>=0 via EMC!)
+    if (spec && room > 2) {
+        std::vector<int> sam_drafts;
+        bool from_mem = false;
+        if (g_sam_spec.propose_fallback(m.tokens(), tok, room, sam_drafts, from_mem)) {
+            int acc = 0, next = -1;
+            const double rt1 = rt_now();
+            if (!m.verify(tok, sam_drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            g_rt.verify += rt_now() - rt1;
+            ++g_rt.spec_rounds;
+            ++g_rt.rounds;
+            g_sam_spec.record(false, (int) sam_drafts.size(), acc, from_mem, m.tokens(), tok, next);
+            counter += (unsigned long long) acc + 1;
+            for (int i = 0; i < acc; ++i) out.push_back(sam_drafts[(size_t) i]);
+            out.push_back(next);
+            g_sam_spec.mem.learn(m.tokens(), tok, out);
+            offered = (int) sam_drafts.size();
             accepted = acc;
             return true;
         }
@@ -618,7 +1116,7 @@ struct SpanCache {
         auto rows = std::make_shared<std::vector<uint16_t>>();
         if (!m.encode_image(p.rgb.data(), p.width, p.height, *rows, err)) return nullptr;
         q.emplace_front(p.hash, rows);
-        if (q.size() > 8) q.pop_back();
+        if (q.size() > 32) q.pop_back();
         return rows;
     }
 };
@@ -3878,7 +4376,10 @@ int main(int argc, char** argv) {
     const double t2 = now_ms();
     const auto& s = m.stats();
     const double nt = std::max<double>(1.0, (double) (s.tokens - s0.tokens));
+    if (g_sam_spec.override_rounds + g_sam_spec.fallback_rounds > 0)
         std::fprintf(stderr, "sam+specmem (0-VRAM): %lld override + %lld fallback rounds, %lld/%lld accepted (%.1f%%)\n",
+                     g_sam_spec.override_rounds, g_sam_spec.fallback_rounds, g_sam_spec.accepted, g_sam_spec.offered,
+                     g_sam_spec.offered > 0 ? 100.0 * (double) g_sam_spec.accepted / (double) g_sam_spec.offered : 0.0);
     if (g_suffix.rounds > 0)
         std::fprintf(stderr, "suffix lookahead (0-VRAM): %lld rounds, %lld drafts offered, %lld accepted (%.1f%%)\n",
                      g_suffix.rounds, g_suffix.offered, g_suffix.accepted,

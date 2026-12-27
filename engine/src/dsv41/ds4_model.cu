@@ -13678,12 +13678,37 @@ struct Model::Impl {
         ++st.drafts_rounds;
         return ok;
     }
-    bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err) {
+    bool draft_chain2(int last_draft, int pos_off, std::vector<int>& out, std::vector<float>& conf, std::string& err,
+                      float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
+        out.clear();
+        conf.clear();
+        if (pos_off < 0 || pos_off + g.d_block > kWin - 1) return true;
+        const double t0 = now_ms();
+        drafts_q = temperature > 0.0f && sample_drafts && pen_n <= 0;
+        dq_temp = temperature;
+        dq_top_p = top_p;
+        dq_top_k = top_k;
+        dq_min_p = min_p;
+        dq_seed = seed;
+        dq_counter = counter;
+        const bool ok = draft_(last_draft, out, conf, err, pos_off, pos_off);
+        if (!ok) drafts_q = false;
+        if (pos_off + (int) out.size() > kWin - 1) {
+            const int lim = std::max(0, (kWin - 1) - pos_off);
+            out.resize((size_t) lim);
+            conf.resize((size_t) lim);
+        }
+        st.draft_ms += now_ms() - t0;
+        return ok;
+    }
+    bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err,
+                int pos_off = 0, int specq_off = 0) {
         out.clear();
         conf.clear();
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
         const int64_t p0 = pos;
-        if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
+        if (pos_off < 0 || specq_off < 0 || specq_off + T > kWin) return true;
+        if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + pos_off + T > o.max_context) return true;
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
@@ -13723,7 +13748,7 @@ struct Model::Impl {
                 ring_to_ext(l.win, d.ext, g.win, g.win, g.hd, d.st);
                 CK(cudaMemcpyAsync(h_dump_ring + (size_t) i * rs, d.ext, rs * 2, cudaMemcpyDeviceToHost, d.st));
             }
-            if (!layer(l, 0, p0, T, dp, err)) return false;
+            if (!layer(l, 0, p0 + pos_off, T, dp, err)) return false;
             if (dump_d != nullptr) {
                 cudaSetDevice(d.id);
                 CK(cudaMemcpyAsync(h_dump + (size_t) i * hs, d.h, hs * 4, cudaMemcpyDeviceToHost, d.st));
@@ -13814,8 +13839,8 @@ struct Model::Impl {
                 if (d_mk_head_q8 != nullptr) markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
                 else markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
                 if (drafts_q) {
-                    sp.counter = dq_counter + (uint64_t) i;
-                    strata::dsv41k::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
+                    sp.counter = dq_counter + (uint64_t) (specq_off + i);
+                    strata::dsv41k::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + specq_off + i, d_ints + i + 1, hd.st);
                 } else
                     strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
             }
@@ -13836,7 +13861,7 @@ struct Model::Impl {
             CK(cudaMemcpy(xs.data(), hd.x, xs.size() * 4, cudaMemcpyDeviceToHost));
             cudaSetDevice(d.id);
             CK(cudaStreamSynchronize(d.st));
-            const int64_t hdr[4] = {'D', p0, y, T};
+            const int64_t hdr[4] = {'D', p0 + pos_off, y, T};
             std::fwrite(hdr, 8, 4, dump_d);
             std::fwrite(tok + 1, 4, (size_t) T, dump_d);
             std::fwrite(cf, 4, (size_t) T, dump_d);
@@ -17135,8 +17160,9 @@ struct Model::Impl {
         AttnRows ar;
         for (int t = 0; t < T; ++t) {
             if (l.mtp) {
+                const int64_t mtp_kv_pos = (wp.nrow > 0) ? p0 : this->pos;
                 ar.win0[t] = 0;
-                ar.nwin[t] = (int) std::min<int64_t>(g.win, p0);
+                ar.nwin[t] = (int) std::min<int64_t>(g.win, mtp_kv_pos);
                 ar.nsel[t] = T;
                 continue;
             }
@@ -18640,6 +18666,10 @@ bool Model::gpus_are_gfx12() const { return p_->rdna4(); }
 bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string& err, float t, float tp, int tk,
                   float mp, uint64_t seed, uint64_t counter) {
     return p_->draft(y, d, c, err, t, tp, tk, mp, seed, counter);
+}
+bool Model::draft_chain2(int last_draft, int pos_off, std::vector<int>& out, std::vector<float>& conf, std::string& err,
+                         float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
+    return p_->draft_chain2(last_draft, pos_off, out, conf, err, t, tp, tk, mp, seed, counter);
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
                    int& accepted, int& next, std::string& err) {
