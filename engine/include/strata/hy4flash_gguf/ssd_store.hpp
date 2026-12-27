@@ -1119,7 +1119,7 @@ private:
 // ---------------------------------------------------------------------------
 class SsdExpertStore {
 public:
-    static constexpr int kMaxClasses = 8;
+    static constexpr int kMaxClasses = 32;  // matches ExpertSlices::kMaxPools for mixed-quant GSQ-RCO layers
     static constexpr int kEvictSamples = 32;
     static constexpr std::size_t kChunkSlots = 64;
 

@@ -5897,15 +5897,20 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 const std::size_t budget = memory.available > floor_b + (2ull << 30)
                     ? static_cast<std::size_t>(memory.available - floor_b)
                     : std::max<std::size_t>(1ull << 30, static_cast<std::size_t>(memory.available / 2));
-                std::string derr;
+                std::string derr, ssd_err;
                 (void) prepare_dense_first_all(file, g, res.work->peer.get(), derr);
-                if (s.open_ssd_store(file, blocks, s.n_expert, budget, err, opt.ssd_mirror_spec)) {
+                if (s.open_ssd_store(file, blocks, s.n_expert, budget, ssd_err, opt.ssd_mirror_spec)) {
                     std::fprintf(stderr, "HY4_FLASH_RESIDENT host RAM insufficient (need %.1f GiB, avail %.1f GiB); "
                                  "switched cleanly to Direct-IO SSD store (budget %.1f GiB)\n",
                                  double(required) / double(1ull << 30), double(memory.available) / double(1ull << 30),
                                  double(budget) / double(1ull << 30));
                     return true;
                 }
+                err = "resident experts require " + std::to_string(required) +
+                      " bytes of host RAM including swap and staging slots, " +
+                      std::to_string(memory.available) + " bytes available (SSD fallback failed: " + ssd_err +
+                      "); increase --expert-vram or provide more RAM";
+                return false;
             }
             err = "resident experts require " + std::to_string(required) +
                   " bytes of host RAM including swap and staging slots, " +
