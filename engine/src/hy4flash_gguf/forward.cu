@@ -225,6 +225,7 @@ struct LayerMajorCall {
     int identity_count = 0;
     bool stream_experts = false;
     int streamed_layers = 0;
+    int streamed_block = -1;
     bool borrow_eligible = false;
     // Own the super-chunk residual outside reusable/borrowed scratch. It stays live across every
     // layer and is released by the outer call before decode can start.
@@ -6461,6 +6462,7 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
                                   bool allow_per_layer_stream = false) {
     auto& slices = wk.slices;
     if (lm.stream_experts || slices.complete) return false;
+    if (lm.streamed_block == il) return false;
     if (!slices.open_block(gg, blk(il), il, expert_dim, expert_ff, stream)) {
         err = "layer-major: cannot open block " + std::to_string(il) + " expert tensors";
         return false;
@@ -6474,19 +6476,20 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
         return false;
     }
     if (!wk.borrowed_layer) {
-        // Release any temporary ring opened for an earlier oversized mixed-quant layer so normal layers
-        // reclaim VRAM and stay on whole-layer 1x-PCIe prefill instead of getting poisoned permanently.
-        if (slices.auto_pring) {
-            slices.prefill_ring_close();
-            slices.auto_pring = false;
-        }
         const std::size_t total_b = hy4_tensor_payload_bytes(*ti_ge) + hy4_tensor_payload_bytes(*ti_ue)
                                   + hy4_tensor_payload_bytes(*ti_de);
         if (lm.weight_capacity < total_b) {
-            lm.weights.reset();
-            // Do not let whole-layer prefill staging steal VRAM reserved for not-yet-uploaded
-            // dense weights (blocks il+1..nb-1), indexer cache, companion drafter, or prefill scratch.
-            // Use live gg.estimate_dense_bytes() because opt.dense->file was still null at layer-major entry on cold calls!
+            // Check VRAM BEFORE closing auto_pring or resetting weights so tight 11-12 GB GPUs and
+            // cold runs keep auto_pring open with zero alloc/free thrash across layers and chunks.
+            std::size_t pring_b = 0;
+            if (slices.auto_pring) {
+                if (slices.pring.dev != nullptr) {
+                    pring_b += slices.pring.pin_bytes[0] + slices.pring.pin_bytes[1] + slices.pring.pin_bytes[2];
+                }
+                if (slices.pring_ahead.dev != nullptr) {
+                    pring_b += slices.pring_ahead.pin_bytes[0] + slices.pring_ahead.pin_bytes[1] + slices.pring_ahead.pin_bytes[2];
+                }
+            }
             std::size_t mfree = 0, mtot = 0;
             if (strata::hy4_flash::own::mem_info(&mfree, &mtot) == cudaSuccess && mfree > 0) {
                 std::size_t est_dense = lm.dense_est_bytes;
@@ -6501,18 +6504,30 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
                 const std::size_t rem_idx = (!wk.idx) ? lm.indexer_reserve_bytes : 0;
                 const std::size_t safety_pad = wk.warm ? (std::size_t(512) << 20) : (std::size_t(768) << 20);
                 const std::size_t keep = rem_dense + rem_idx + lm.draft_reserve_bytes + safety_pad;
-                if (mfree <= keep + total_b) {
+                if (mfree + lm.weight_capacity + pring_b <= keep + total_b) {
+                    if (lm.weights.p != nullptr) {
+                        lm.weights.reset();
+                        lm.weight_capacity = 0;
+                        lm.loaded = -1;
+                    }
                     if (!allow_per_layer_stream) lm.stream_experts = true;
+                    lm.streamed_block = il;
                     ++lm.streamed_layers;
-                    lm.weight_capacity = 0;
-                    lm.loaded = -1;
                     return false;
                 }
             }
+            if (slices.auto_pring) {
+                slices.prefill_ring_close();
+                slices.auto_pring = false;
+            }
+            lm.weights.reset();
+            lm.weight_capacity = 0;
+            lm.loaded = -1;
             const auto status = cudaMalloc(&lm.weights.p, total_b);
             if (status == cudaErrorMemoryAllocation) {
                 cudaGetLastError();
                 if (!allow_per_layer_stream) lm.stream_experts = true;
+                lm.streamed_block = il;
                 ++lm.streamed_layers;
                 lm.weight_capacity = 0;
                 lm.loaded = -1;
@@ -6525,6 +6540,7 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
             }
         }
     }
+    lm.streamed_block = -1;
     std::size_t per[3], off[3], bytes = 0;
     bool used_prefetch = false;
     if (lm.prefetched_layer == il && wk.borrowed_layer && wk.borrowed_layer_slot_bytes > 0) {
