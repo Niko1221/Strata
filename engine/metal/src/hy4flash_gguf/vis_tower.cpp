@@ -146,14 +146,15 @@ std::string VisionTower::open(mtl::Context& cx, const VisionShard& s, int lib) {
     for (const std::string& name : mats) {
         const gguf::Tensor* t = s.find(name);
         if (t == nullptr) return "the vision shard lacks " + name;
-        if (t->type != 0 && t->type != 30)
-            return name + " is GGUF type " + std::to_string(t->type) + ", and the tower reads only F32 and BF16";
+        if (t->type != hy4q::F32 && t->type != hy4q::F16 && t->type != hy4q::Q8_0 && t->type != hy4q::BF16)
+            return name + " is GGUF type " + std::to_string(t->type) + ", and the tower reads only F32, F16, Q8_0, and BF16";
         const int64_t n_out = (int64_t) t->shape.back(), n_in = prod(t->shape) / n_out;
-        if (n_in % kGemvUnit != 0)
+        const uint32_t gemv_unit = (t->type == hy4q::Q8_0) ? 32u : kGemvUnit;
+        if (n_in % gemv_unit != 0)
             return name + " contracts over " + std::to_string(n_in) + ", which is not a multiple of " +
-                   std::to_string(kGemvUnit) + ": the dense GEMV would drop the remainder without failing";
+                   std::to_string(gemv_unit) + ": the dense GEMV would drop the remainder without failing";
         dense_.emplace(name, DenseGemvF32(cx, lib, t->type, (uint32_t) n_in, (uint32_t) n_out,
-                                          (uint32_t) (t->bytes / (uint64_t) n_out), {}, /*allow_mm=*/true));
+                                          (uint32_t) hy4q::row_bytes(t->type, (size_t) n_in), {}, /*allow_mm=*/true));
     }
     return {};
 }
@@ -376,22 +377,39 @@ inline void cpu_parallel_for(int64_t n, const std::function<void(int64_t, int64_
     for (auto& x : th) x.join();
 }
 
-// Y[m, n_out] = X[m, n_in] @ W[n_out, n_in]^T + bias[n_out] (W is BF16 or F32)
+// Y[m, n_out] = X[m, n_in] @ W[n_out, n_in]^T + bias[n_out] (W is F32, F16, Q8_0, or BF16)
 void cpu_linear(const float* x, const VisionShard& s, const std::string& wname, const std::string& bname,
                 float* y, int64_t M, int64_t K, int64_t N) {
     const gguf::Tensor* tw = s.find(wname);
     const void* wp = s.cpu_ptr(wname);
     const float* bp = (const float*) s.cpu_ptr(bname);
-    const bool is_bf16 = tw != nullptr && tw->type == hy4q::BF16;
+    const int wtype = tw != nullptr ? tw->type : hy4q::F32;
+    const size_t q8_row_bytes = (size_t) (K / 32) * 34u;
     cpu_parallel_for(M, [&](int64_t r0, int64_t r1) {
         for (int64_t m = r0; m < r1; ++m) {
             const float* xm = x + m * K;
             float* ym = y + m * N;
             for (int64_t o = 0; o < N; ++o) {
                 float acc = bp != nullptr ? bp[o] : 0.0f;
-                if (is_bf16) {
+                if (wtype == hy4q::BF16) {
                     const uint16_t* wo = (const uint16_t*) wp + o * K;
                     for (int64_t k = 0; k < K; ++k) acc += xm[k] * hy4q::bf16_to_f32(wo[k]);
+                } else if (wtype == hy4q::F16) {
+                    const uint16_t* wo = (const uint16_t*) wp + o * K;
+                    for (int64_t k = 0; k < K; ++k) acc += xm[k] * hy4q::f16_to_f32(wo[k]);
+                } else if (wtype == hy4q::Q8_0) {
+                    const uint8_t* row = (const uint8_t*) wp + (size_t) o * q8_row_bytes;
+                    const int64_t nblocks = K / 32;
+                    for (int64_t b = 0; b < nblocks; ++b) {
+                        const uint8_t* blk = row + (size_t) b * 34u;
+                        const uint16_t dh = (uint16_t) (blk[0] | ((uint16_t) blk[1] << 8));
+                        const float d = hy4q::f16_to_f32(dh);
+                        const int8_t* qs = (const int8_t*) (blk + 2);
+                        const float* xb = xm + b * 32;
+                        float bsum = 0.0f;
+                        for (int j = 0; j < 32; ++j) bsum += xb[j] * (float) qs[j];
+                        acc += d * bsum;
+                    }
                 } else {
                     const float* wo = (const float*) wp + o * K;
                     for (int64_t k = 0; k < K; ++k) acc += xm[k] * wo[k];

@@ -852,6 +852,7 @@ PINNED_PROJECTORS = {
     "mmproj-f16.gguf": (899283584, 899283200),
     "mmproj-bf16.gguf": (902822144,),
     "mmproj-qwen4-35b-a3b-bf16.gguf": (902822048,),
+    "mmproj-hy4.1-flash-q8_0.gguf": (784523840,),
     "mmproj-hy4.1-flash-bf16.gguf": (971849088,),
 }
 OUR_PROJECTOR_TYPES = {"qwen3vl_merger", "hy_v4_flash"}
@@ -957,7 +958,7 @@ def _folders_with_models(root: Path) -> list[Path]:
         if any((e.name.lower().endswith(".gguf") and not e.name.lower().startswith("mmproj")
                 and not DRAFT_LAYER.fullmatch(e.name.lower()) and not INKLING_AUX_GGUF.fullmatch(e.name.lower())
                 and not DFLY_AUX_GGUF.fullmatch(e.name.lower()) and not PLE_TABLE.fullmatch(e.name.lower())
-                and e.name.lower() != "ngram.gguf")
+                and e.name.lower() != "ngram.gguf" and "engram" not in e.name.lower())
                or (e.name.lower().endswith(".strata") and "vision" not in e.name.lower() and "engram" not in e.name.lower())
                for e in entries):
             found.append(folder)
@@ -1440,7 +1441,7 @@ def plan_import(raw_path: str) -> dict:
                     item["bytes"] for item in files
                     if not _is_ple_table(Path(item["path"])) and not hy4_gguf.is_shard2_name(item["name"])
                 ) or (files[0]["bytes"] if files else total_bytes)
-                inferred = "GSQ-RCO-2.75" if _trunk_bytes >= 49_000_000_000 else "GSQ-RCO-2.25"
+                inferred = "GSQ-RCO-IQ2_S" if _trunk_bytes >= 49_000_000_000 else "GSQ-RCO-IQ2_XXS"
             elif "IQ4_XS" in observed_experts:
                 inferred = "IQ4_XS"
             elif "IQ3_S" in observed_experts:

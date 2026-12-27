@@ -676,6 +676,17 @@ struct VisionEncoder {
                 } else if (vt.gtype == 30) {
                     const uint16_t* s16 = reinterpret_cast<const uint16_t*>(raw.data());
                     for (size_t i = 0; i < ne; ++i) dh[i] = f32_to_fp16_safe_cpu(gcpu::bf16_to_f32(s16[i]));
+                } else if (vt.gtype == 8) {
+                    const size_t nblocks = ne / 32u;
+                    for (size_t b = 0; b < nblocks; ++b) {
+                        const uint8_t* blk = raw.data() + b * 34u;
+                        const uint16_t scale_h = (uint16_t)(blk[0] | ((uint16_t)blk[1] << 8));
+                        const float d = fp16_to_f32_cpu(scale_h);
+                        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                        for (size_t j = 0; j < 32u; ++j) {
+                            dh[b * 32u + j] = f32_to_fp16_safe_cpu(d * (float)qs[j]);
+                        }
+                    }
                 } else {
                     const float* sf = reinterpret_cast<const float*>(raw.data());
                     for (size_t i = 0; i < ne; ++i) dh[i] = f32_to_fp16_safe_cpu(sf[i]);

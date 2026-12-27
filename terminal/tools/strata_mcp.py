@@ -783,14 +783,18 @@ class Strata:
             vram_gib, ram_gib, unified = (vrams[0] if vrams else 0.0), float(ram), False
             extra_vram_gib = sum(vrams[1:])
         if hy4_gguf.is_build(build):
+            canon = hy4_gguf.canonical(build) or build
             kv_def = hy4_gguf.default_kv("metal" if uni else None)
-            fit = hy4_gguf.fit_words(build, ram_gib, vram_gib, unified=unified, kv=kv_def)
-            placed = hy4_fit.gguf_place(build, vram_gib, ram_gib, unified=unified, ctx=hy4_gguf.DEFAULT_CONTEXT,
+            fit = hy4_gguf.fit_words(canon, ram_gib, vram_gib, unified=unified, kv=kv_def)
+            placed = hy4_fit.gguf_place(canon, vram_gib, ram_gib, unified=unified, ctx=hy4_gguf.DEFAULT_CONTEXT,
                                         kv=kv_def, vision=vision)
             rec_build = hy4_gguf.recommend(ram_gib, vram_gib, unified=unified)
             return {"gguf": True, "mode": hy4_fit.mode(placed["ssd_gb"]) if fit["level"] != "tight" else "near_resident_ssd",
-                    "placement": placed, "fit": fit, "ram_need_gb": hy4_gguf.ram_need_gb(build),
-                    "recommended": rec_build == build, "unified": unified,
+                    "placement": placed, "fit": fit, "ram_need_gb": hy4_gguf.ram_need_gb(canon),
+                    "recommended": rec_build == canon, "unified": unified,
+                    "engram_gb": hy4_gguf.engram_gb_of(canon), "engram_type": hy4_gguf.engram_type_of(canon),
+                    "gsq_rco": hy4_gguf.is_gsq_rco_build(canon),
+                    "dfly_file": hy4_gguf.dfly_file_of(canon),
                     "context": hy4_gguf.DEFAULT_CONTEXT, "kv": kv_def, "kv_gb": placed["kv_gib"],
                     "kv_fp16_gb": hy4_fit.swa_ring_kv_gib(hy4_gguf.DEFAULT_CONTEXT, "fp16"),
                     "vision_mode": placed["vision_mode"],
@@ -1275,22 +1279,25 @@ class Strata:
                 "footprint_gb": foot, "ple_gb": round(qwen4_fit.PLE_BYTES["Q4"] / 1e9, 1)}
 
     def hy4_size(self, family, model) -> dict | None:
-        """One build of Hy4.1-Flash (AngelSlim GGUF) or read-only legacy Hy4.0 (.strata) as a model-table row."""
+        """One build of Hy4.1-Flash (ISTA-DASLab GSQ-RCO, AngelSlim, Xylolabs GGUF) or read-only legacy Hy4.0 (.strata) as a model-table row."""
         d = (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get(family)
         known = {**d["models"], **d.get("legacy_models", {})} if d else {}
-        if model not in known:
-            return None
         from strata_control import hy4_family, hy4_fit, hy4_gguf
-        if hy4_gguf.is_build(model):
-            info = hy4_gguf.BUILDS[model]
-            return {"about": known[model]["about"], "download_gb": hy4_gguf.download_gb(model), "ram_gb": hy4_gguf.ram_need_gb(model),
+        canon = hy4_gguf.canonical(model) if model not in known else model
+        key = canon if canon in known else model
+        if key not in known:
+            return None
+        if hy4_gguf.is_build(key):
+            info = hy4_gguf.build_meta(key)
+            return {"about": known[key]["about"], "download_gb": hy4_gguf.download_gb(key), "ram_gb": hy4_gguf.ram_need_gb(key),
                     "arena_gb": info["routed_gib"], "vision": True, "engine": None, "families": (family,), "context_fit": None, "hy4": True, "gguf": True,
                     "format": "gguf", "label": info["label"],
-                    "footprint_gb": info["shard1_gib"], "engram_gb": round(hy4_gguf.SHARD2_BYTES / 1e9, 1),
+                    **({"credit": info["credit"]} if info.get("credit") else {}),
+                    "footprint_gb": float(info.get("shard1_gib") or info["trunk_gib"]), "engram_gb": hy4_gguf.engram_gb_of(key),
                     "offered": True}
-        b = hy4_fit.BUILDS[model]
+        b = hy4_fit.BUILDS[key]
         legacy_offered = bool(hy4_family.sources()) or os.environ.get("STRATA_HY4_SHOW") == "1"
-        return {"about": known[model]["about"], "download_gb": round(b["file_gb"] + hy4_fit.ENGRAM_GB + hy4_fit.VISION_GB, 1), "ram_gb": known[model]["ram_gb"],
+        return {"about": known[key]["about"], "download_gb": round(b["file_gb"] + hy4_fit.ENGRAM_GB + hy4_fit.VISION_GB, 1), "ram_gb": known[key]["ram_gb"],
                 "arena_gb": b["bodies_gb"], "vision": True, "engine": None, "families": (family,), "context_fit": None, "hy4": True,
                 "format": "strata", "footprint_gb": b["footprint_gb"], "engram_gb": hy4_fit.ENGRAM_GB,
                 "offered": legacy_offered}
@@ -2271,7 +2278,8 @@ class Strata:
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"hy4": hy4} if hy4 else {}),
                                   **({"format": d["format"]} if d.get("format") else {}),
-                                  **({"label": hy4_gguf.BUILDS[m]["label"]} if is_gguf else {}),
+                                  **({"label": hy4_gguf.build_meta(m)["label"]} if is_gguf else {}),
+                                  **({"credit": d["credit"]} if d.get("credit") else {}),
                                   **({"offered": False} if d.get("offered") is False else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
@@ -3996,6 +4004,9 @@ class Tools:
             family = "qwen" if "qwen" in fams else fams[0]
         if family not in families:
             raise ToolError(f"unknown family {family}; the families: {', '.join(families)}")
+        if family == "hy4-flash" and model:
+            from strata_control import hy4_gguf
+            model = hy4_gguf.canonical(model) or model
         sizes = s.sizes_of(models, family)
         if model not in sizes and s.own_size(family, model) is None:
             raise ToolError(f"{families[family]['title']} has no {model}; its sizes: {', '.join(sizes)}")

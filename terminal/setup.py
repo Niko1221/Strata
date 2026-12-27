@@ -284,7 +284,7 @@ def proxy_hint() -> str:
 # Verified ModelScope (www.modelscope.cn) mirrors for repositories not pinned in HF_REVISIONS (e.g. rolling `main` or
 # family-managed source tables like DeepSeek-V4.1 #11924, Inkling, Ling-3.2-Air, Qwen4 ISTA/UkisAI, NemoChonk GSQ-RCO).
 MS_EXTRA_REPOS: set[str] = set()
-# HF-only repositories that happen to be pinned in HF_REVISIONS but return 404 on modelscope.cn (never probe or recommend ModelScope).
+# HF-only repositories that happen to be pinned in HF_REVISIONS but return 404 or only README/metadata on modelscope.cn (never probe or recommend ModelScope).
 MS_UNAVAILABLE_REPOS: set[str] = set()
 
 
@@ -909,6 +909,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
 from strata_control import custom_models, dsv41_family, dsv41_fit, glimmer_family, glimmer_fit, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, nemochonk_family, nemochonk_fit, qwen4_family, qwen4_fit, qwen4_move, qwen4_update  # noqa: E402
+HF_REVISIONS[hy4_gguf.GSQ_RCO_REPO] = hy4_gguf.GSQ_RCO_REVISION  # ISTA-DASLab official Hy4.1-Flash GSQ-RCO GGUFs (HF only until GGUFs mirrored on ModelScope)
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4.1-Flash GGUF builds, pinned to the commit hy4_gguf.FILES was read at
 HF_REVISIONS[hy4_gguf.XYLOLABS_REPO] = hy4_gguf.XYLOLABS_REVISION  # Xylolabs's Hy4.1-Flash GGUF builds (8/8 mirrored on modelscope.cn)
 HF_REVISIONS[hy4_gguf.COMPANION_REPO] = hy4_gguf.COMPANION_REVISION  # Strata's Hy4.1-Flash DFly2.1 + Vision companions
@@ -918,6 +919,7 @@ HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_GSQ_REPO] = glimmer_family.KUJIRACHAN_GSQ_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_UNSLOTH_REPO] = glimmer_family.KUJIRACHAN_UNSLOTH_REVISION
 MS_UNAVAILABLE_REPOS.update({
+    hy4_gguf.GSQ_RCO_REPO,                                       # www.modelscope.cn only holds README/metadata for ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF
     glimmer_family.KUJIRACHAN_GSQ_REPO,
     glimmer_family.KUJIRACHAN_UNSLOTH_REPO,
 })
@@ -943,10 +945,12 @@ MS_EXTRA_REPOS.update({
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
         "title": hy4_gguf.TITLE, "by": hy4_family.BY, "tag": hy4_family.TAG, "name": hy4_family.FAMILY, "arch": hy4_family.ARCH, "hy4": True, "vision": hy4_family.DEFAULT_VISION,
-        "about": "a very large 220B-A12B mixture-of-experts model (12B active) with 30x512 SWA ring KV (1.70 GiB @ 128K): AngelSlim Hy4.1-Flash GGUF across CUDA, HIP, Metal, and SYCL",
+        "about": "a very large 220B-A12B mixture-of-experts model (12B active) with 30x512 SWA ring KV (1.70 GiB @ 128K): ISTA-DASLab GSQ-RCO, AngelSlim, and Xylolabs Hy4.1-Flash GGUF across CUDA, HIP, Metal, and SYCL",
         "license": "Tencent's base model license: https://huggingface.co/tencent/Hy4.1-flash",
-        # Public catalog: AngelSlim Hy4.1-Flash GGUF builds ONLY (IQ2_CH, IQ2_AH, Q4_K_M; no new .strata quants).
-        "models": {b: {"about": hy4_gguf.BUILDS[b]["about"], "ram_gb": hy4_gguf.ram_need_gb(b), "format": "gguf"} for b in hy4_gguf.ORDER},
+        # Public catalog: ISTA-DASLab GSQ-RCO (4 single-file trunks + shared BF16 Engram + Q8 DFly2.1), AngelSlim (3), and Xylolabs (4) Hy4.1-Flash GGUFs.
+        "models": {b: {"about": hy4_gguf.ALL_BUILDS[b]["about"], "ram_gb": hy4_gguf.ram_need_gb(b), "format": "gguf",
+                       **({"credit": hy4_gguf.ALL_BUILDS[b]["credit"]} if hy4_gguf.ALL_BUILDS[b].get("credit") else {})}
+                   for b in hy4_gguf.ORDER},
         # Legacy Hy4.0 .strata packs: read-only local compatibility only (never listed for fresh download).
         "legacy_models": {b: {"about": hy4_family.BUILD_ABOUT[b], "ram_gb": int(-(-hy4_fit.BUILDS[b]["footprint_gb"] // 1)), "format": "strata"} for b in hy4_fit.ORDER[::-1]},
     }
@@ -1084,6 +1088,7 @@ REPO_PINS = {
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": QWEN36_FILES,
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": ORNITH_FILES,
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": GYRO_FILES,
+    hy4_gguf.GSQ_RCO_REPO: hy4_gguf.GSQ_RCO_FILES,      # ISTA-DASLab official Hy4.1-Flash GSQ-RCO GGUFs (fetched at hy4_gguf.GSQ_RCO_REVISION)
     hy4_gguf.REPO: hy4_gguf.FILES,                      # AngelSlim's Hy4.1-Flash GGUF builds (fetched at hy4_gguf.REVISION)
     hy4_gguf.XYLOLABS_REPO: hy4_gguf.XYLOLABS_FILES,    # Xylolabs's Hy4.1-Flash GGUF builds (fetched at hy4_gguf.XYLOLABS_REVISION)
     hy4_gguf.COMPANION_REPO: hy4_gguf.COMPANION_FILES,  # Strata's Hy4.1-Flash DFly2.1 + Vision companions (fetched at hy4_gguf.COMPANION_REVISION)
@@ -11706,14 +11711,14 @@ def hy4_menu_lines(vram_gib, ram_gib, unified, ctx=None, vision=hy4_family.DEFAU
 
 
 def hy4_gguf_menu_lines(vram_gib, ram_gib, unified, vision=hy4_family.DEFAULT_VISION, dfly=True) -> list:
-    """One line per published AngelSlim Hy4.1-Flash GGUF build for the interactive setup menu."""
+    """One line per published Hy4.1-Flash GGUF build (ISTA-DASLab GSQ-RCO, AngelSlim, Xylolabs) for the interactive setup menu."""
     rec = hy4_gguf.recommend(ram_gib, vram_gib, unified=unified)
     out = []
     for b in hy4_gguf.ORDER:
         fit = hy4_gguf.fit_words(b, ram_gib, vram_gib, unified=unified)
         fit_label = "fits in memory" if fit["level"] == "ok" else ("may run slower" if fit["level"] == "tight" else "check RAM")
         dl = hy4_gguf.download_gb(b, vision, dfly=dfly)
-        out.append((b, f"{b:7s} {hy4_gguf.BUILDS[b]['about']}; download {dl:.0f} GB   <- {fit_label}"
+        out.append((b, f"{b:16s} {hy4_gguf.ALL_BUILDS[b]['about']}; download {dl:.0f} GB   <- {fit_label}"
                     + ("   (recommended)" if b == rec else "")))
     return out
 
@@ -15628,16 +15633,31 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
 
 
 def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None = None) -> Path:
-    """One file of AngelSlim's Hy4.1-Flash GGUF repository or Strata's Hy4.1-Flash companion repository in `folder`,
-    whole and checked (size and full SHA-256 pinned in hy4_gguf.pins()): deduplicates Shard 2 across Hy4.1 quants on
-    disk (saving 59 GiB per extra quant) and strictly rejects Hy4.0's same-size Shard 2 (`ecd6a0ecd7f258...`)."""
+    """One file of ISTA-DASLab GSQ-RCO, AngelSlim, Xylolabs, or Strata's Hy4.1-Flash companion repository in `folder`,
+    whole and checked (size and full SHA-256 pinned in hy4_gguf.pins()): deduplicates shared BF16 Engram
+    (`Hy4.1-flash-Engram-BF16.gguf` / local alias `ngram.gguf`, saving 126.7 GB) and Shard 2 across Hy4.1 quants on
+    disk (saving 59 GiB / 33 GiB per extra quant), and strictly rejects Hy4.0's same-size Shard 2 (`ecd6a0ecd7f258...`)."""
     dst = folder / name
     size, sha = hy4_gguf.pins()[name]
-    is_comp = name in hy4_gguf.COMPANION_FILES
+    is_comp = name in hy4_gguf.COMPANION_FILES or name in (hy4_gguf.GSQ_RCO_DFLY_FILE, hy4_gguf.VISION_FILE)
+    is_gsq_engram = name == hy4_gguf.GSQ_RCO_ENGRAM_FILE
     is_s2 = hy4_gguf.is_shard2_name(name)
-    if is_s2 and build:
+    if name == hy4_gguf.VISION_FILE and not dst.is_file():
+        legacy_vis = folder / hy4_gguf.VISION_BF16_FILE
+        if legacy_vis.is_file() and legacy_vis.stat().st_size == hy4_gguf.VISION_BF16_BYTES and not legacy_vis.with_name(legacy_vis.name + ".part").exists():
+            ok(f"{legacy_vis.name} found (existing Hy4.1 Vision companion reused)")
+            return legacy_vis
+    if is_gsq_engram and not own:
         try:
-            deduped = hy4_gguf.deduplicate_shard2(folder, build, verify=not own, expected_bytes=size, expected_sha256=sha)
+            deduped = hy4_gguf.deduplicate_gsq_engram(folder, verify=True, expected_bytes=size, expected_sha256=sha)
+            if deduped is not None and dst.is_file():
+                ok(f"{name} ready (shared Hy4.1 BF16 Engram verified)")
+                return dst
+        except ValueError as exc:
+            fail(str(exc), "delete or move the corrupted/incompatible Engram file and retry")
+    elif is_s2 and build and not own:
+        try:
+            deduped = hy4_gguf.deduplicate_shard2(folder, build, verify=True, expected_bytes=size, expected_sha256=sha)
             if deduped is not None and dst.is_file():
                 ok(f"{name} ready (shared Hy4.1 Engram Shard 2 verified)")
                 return dst
@@ -15645,12 +15665,31 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None =
             fail(str(exc), "delete or move the incompatible Hy4.0 Shard 2 file and retry")
     if own:
         if not dst.is_file():
+            # Allow local alias `ngram.gguf` for GSQ-RCO Engram in --gguf-dir mode
+            if is_gsq_engram and (folder / hy4_gguf.GSQ_RCO_ENGRAM_ALIAS).is_file():
+                alias_p = folder / hy4_gguf.GSQ_RCO_ENGRAM_ALIAS
+                try:
+                    hy4_gguf.verify_engram_gguf(alias_p)
+                except ValueError as exc:
+                    fail(str(exc), "replace the invalid Engram GGUF with Hy4.1-flash-Engram-BF16.gguf")
+                ok(f"{alias_p.name} found (used as {name})")
+                return alias_p
+            if name == hy4_gguf.VISION_FILE:
+                existing_vis = hy4_gguf.find_local_companion(folder, hy4_gguf.VISION_FILE)
+                if existing_vis is not None:
+                    ok(f"{existing_vis.name} found")
+                    return existing_vis
             if is_comp:
                 warn(f"{name} not in {folder}: continuing without optional companion")
                 return dst
             fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
         have = dst.stat().st_size
-        if is_s2:
+        if is_gsq_engram:
+            try:
+                hy4_gguf.verify_engram_gguf(dst)
+            except ValueError as exc:
+                fail(str(exc), "replace the incompatible Engram GGUF with Hy4.1-flash-Engram-BF16.gguf")
+        elif is_s2:
             try:
                 hy4_gguf.verify_shard2(dst)
             except ValueError as exc:
@@ -15662,26 +15701,34 @@ def hy4_gguf_fetch(a, name: str, folder: Path, own: bool, *, build: str | None =
         return dst
     download(hy4_gguf.url_of(name), dst, name)
     verify_sha256(dst, size, sha)
-    if is_s2:
+    if is_gsq_engram:
         try:
-            hy4_gguf.verify_shard2(dst, expected_bytes=size, expected_sha256=sha)
+            hy4_gguf.verify_engram_gguf(dst, expected_bytes=size, expected_sha256=sha, actual_sha256=sha)
+        except ValueError as exc:
+            fail(str(exc), "delete the corrupted/incompatible Engram file and retry")
+    elif is_s2:
+        try:
+            hy4_gguf.verify_shard2(dst, expected_bytes=size, expected_sha256=sha, actual_sha256=sha)
         except ValueError as exc:
             fail(str(exc), "delete the corrupted/incompatible Shard 2 file and retry")
     return dst
 
 
 def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
-    """Steps 2-7 for AngelSlim's Hy4.1-Flash GGUF builds (strata_control/hy4_gguf.py) across ALL 4 GPU vendors
-    (CUDA, HIP, Metal, SYCL): deduplicates shared 59 GiB Shard 2 by full SHA-256, wires companion DFly2.1 & Vision
-    (CPU default < 22 GB discrete GPU, GPU >= 22 GB / UMA, cleanly skipped if absent), and budgets 30x512 SWA ring KV."""
+    """Steps 2-7 for Hy4.1-Flash GGUF builds (ISTA-DASLab GSQ-RCO, AngelSlim, Xylolabs — strata_control/hy4_gguf.py)
+    across ALL 4 GPU vendors (CUDA, HIP, Metal, SYCL): deduplicates shared BF16 Engram (126.7 GB) and Shard 2 by
+    full SHA-256, wires Q8 DFly2.1 ONLY (never BF16) & zero-collision Vision (CPU default < 22 GB discrete GPU,
+    GPU >= 22 GB / UMA, cleanly skipped if absent), and budgets 30x512 SWA ring KV."""
     from strata_control import hy4_flash
     from strata_cli.launch import settings as LS
+    model = hy4_gguf.canonical(model) or model
     fam = HY4_FAMILIES[family]
-    build = hy4_gguf.BUILDS[model]
+    build = hy4_gguf.build_meta(model)
+    is_gsq = hy4_gguf.is_gsq_rco_build(model)
     say()
     say(f"  {fam['title']} - {model} (GGUF): {build['about']}")
     ok(f"model: {fam['title']} {model} (GGUF)")
-    say(f"  Its license: {fam['license']}  (the GGUF files: {hy4_gguf.LICENSE_URL})")
+    say(f"  Its license: {fam['license']}  (the GGUF files: {hy4_gguf.license_url_of(model)})")
     unified = bool((gpu or {}).get("uma") or (gpu or {}).get("unified_gb") or sys.platform == "darwin")
     if not gpu or (not unified and not float(gpu.get("vram_gb") or 0)):
         fail(hy4_gguf.ENGINE_NOTE + " This computer has no usable GPU.", "pick another model, or use a computer with a supported GPU")
@@ -15695,13 +15742,17 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     fit = hy4_gguf.fit_words(model, ram_total, vram_total, unified=unified)
     if fit["text"]:
         warn(fit["text"])
-    shard2_present = hy4_gguf.find_existing_shard2(folder, verify=False) is not None
+    if is_gsq:
+        shard2_present = hy4_gguf.find_existing_gsq_engram(folder, verify=False) is not None
+    else:
+        eb, es = hy4_gguf.engram_pin_of(model)
+        shard2_present = hy4_gguf.find_existing_shard2(folder, verify=False, expected_bytes=eb, expected_sha256=es) is not None
     dfly_req = getattr(a, "drafter", None) not in ("off", "mtp") and getattr(a, "mtp", None) != "off"
     files = hy4_gguf.files_of(model, vision_req, dfly=dfly_req, shard2_present=False)
     left = 0.0
     if not own:
         for n in files:
-            if hy4_gguf.is_shard2_name(n) and shard2_present:
+            if (hy4_gguf.is_shard2_name(n) or n == hy4_gguf.GSQ_RCO_ENGRAM_FILE) and shard2_present:
                 continue
             p = folder / n
             if not (p.is_file() and p.stat().st_size == hy4_gguf.size_of(n) and not p.with_name(p.name + ".part").exists()):
@@ -15734,7 +15785,10 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     step(5, f"downloading {fam['title']} {model}")
     paths = {n: hy4_gguf_fetch(a, n, folder, own, build=model) for n in files}
     first = paths[hy4_gguf.first_shard_name(model)]
+    engram_local = paths.get(hy4_gguf.GSQ_RCO_ENGRAM_FILE) if is_gsq else None
     ok(f"model file: {first}")
+    if engram_local is not None:
+        ok(f"Engram file: {engram_local}")
 
     step(6, "preparing the model for Strata")
     tag = hy4_gguf.model_key(model)
@@ -15751,9 +15805,11 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     vision_local = hy4_gguf.find_local_companion(folder, hy4_gguf.VISION_FILE)
     vision_active = vision_req and (vision_local is not None)
     vmode = a.vision if getattr(a, "vision", None) in ("cpu", "gpu") else hy4_gguf.default_vision_mode(vram_total, unified=unified)
-    dfly_local = hy4_gguf.find_local_dfly(folder, exclude=first)
+    dfly_local = hy4_gguf.find_local_dfly(folder, exclude=first, prefer=hy4_gguf.dfly_file_of(model))
     vendor = "apple" if sys.platform == "darwin" else ("amd" if (hip or amd) else ("intel" if getattr(a, "backend", None) == "sycl" else str(gpu.get("vendor") or "nvidia")))
-    s = LS.LaunchSettings(family="hy4-flash", model=model, model_path=str(first), pack_path=str(pack), data_dir=str(data),
+    s = LS.LaunchSettings(family="hy4-flash", model=model, model_path=str(first),
+                          engram_path=str(engram_local) if engram_local is not None else None,
+                          pack_path=str(pack), data_dir=str(data),
                           context=int(a.context) if getattr(a, "context", None) else None,
                           vision=(vmode if vision_active else "off"),
                           kv=a.kv if getattr(a, "kv", None) in hy4_gguf.KV_CHOICES else None,
@@ -18143,6 +18199,7 @@ def main() -> int:
                          "deepseek41 = DeepSeek-V4.1-Flash-1214 (GSQ-RCO-IQ1_S..IQ2_XXS 5-shard GGUF + Engram + DSpark-3 + Vision)")
     ap.add_argument("--model", type=model_alias, choices=list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                                        for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in sizes_of_family(f)),
+                                                                       *hy4_gguf.GSQ_RCO_LEGACY_ALIASES,
                                                                        *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                                        *(m for f in LING32_FAMILIES.values() for m in f["models"]),
                                                                        *(m for f in NEMOCHONK_FAMILIES.values() for m in f["models"]),

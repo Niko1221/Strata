@@ -1,17 +1,30 @@
 /**
- * Tencent Hy4.1-Flash (AngelSlim/Hy4.1-flash-GGUF) and legacy local Hy4.0 `.strata` fallback:
- *  - AngelSlim Hy4.1-Flash GGUF builds (`IQ2_CH`, `IQ2_AH`, `Q4_K_M`, arch `hy4-flash`) across CUDA, HIP, Metal, and SYCL;
+ * Tencent Hy4.1-Flash (ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF, AngelSlim/Hy4.1-flash-GGUF, Xylolabs/Hy4.1-flash-GGUF)
+ * and legacy local Hy4.0 `.strata` fallback:
+ *  - Official Hy4.1-Flash GGUF builds (arch `hy4-flash`) across CUDA, HIP, Metal, and SYCL;
  *  - Read-only legacy Hy4.0 `.strata` packs (`SQ-64`, `SQ-96`, `SQ-128`, arch `hy4flash`) on `strata-hy4`.
  * Neither takes Flash-Next-only options (`--vram-reserve-mib`, `--pool-workers`, `--resident-budget-gib`, `--batch`, `--spec`).
  */
 export const HY4_ARCH = 'hy4flash';
 export const HY4_GGUF_ARCH = 'hy4-flash';
 export const HY4_FAMILY = 'hy4-flash';
-/** Published AngelSlim, Xylolabs, and GSQ-RCO Hy4.1-Flash GGUF builds (terminal/strata_control/hy4_gguf.py). */
+/** Official public ISTA-DASLab GSQ-RCO Hy4.1-Flash GGUF metadata (Q8 DFly & Q8 Vision ONLY — never BF16 DFly). */
+export const HY4_GSQ_RCO_REPO = 'ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF';
+export const HY4_GSQ_RCO_REVISION = '35c55e528a719867ca57cf156c9ec5708d230a46';
+export const HY4_GSQ_RCO_ENGRAM_FILE = 'Hy4.1-flash-Engram-BF16.gguf';
+export const HY4_GSQ_RCO_ENGRAM_BYTES = 126_721_232_160;
+export const HY4_GSQ_RCO_DFLY_FILE = 'dfly-Hy4.1-flash-Q8_0.gguf';
+export const HY4_GSQ_RCO_DFLY_BYTES = 910_535_456;
+export const HY4_VISION_FILE = 'mmproj-Hy4.1-flash-Q8_0.gguf';
+export const HY4_VISION_BYTES = 784_523_840;
+export const HY4_VISION_LEGACY_FILE = 'mmproj-Hy4.1-flash-bf16.gguf';
+export const HY4_GSQ_RCO_MODELS = ['GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K'];
+export const HY4_GSQ_RCO_ALIASES = ['GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5'];
+/** Published ISTA-DASLab GSQ-RCO, AngelSlim, and Xylolabs Hy4.1-Flash GGUF builds (terminal/strata_control/hy4_gguf.py). */
 export const HY4_GGUF_MODELS = [
+  ...HY4_GSQ_RCO_MODELS,
   'IQ2_CH', 'IQ2_AH', 'Q4_K_M',
   'IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS',
-  'GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5',
 ];
 /** Legacy Hy4.0 GGUF builds kept for read-only recognition of older local run configs. */
 export const HY4_GGUF_LEGACY_MODELS = ['Q4_K_M_MTP_Q8_0', 'Q4_K_M_MTP_Q8_0_Prune25'];
@@ -50,7 +63,7 @@ export const isHy4 = config => config?.arch === HY4_ARCH || isHy4Gguf(config) ||
 export const isHy4Family = family => family === HY4_FAMILY;
 export const isHy4GgufModel = model => {
   const norm = String(model ?? '').replace(/^hy4(?:\.1)?-flash[-_]/i, '').toLowerCase();
-  return [...HY4_GGUF_MODELS, ...HY4_GGUF_LEGACY_MODELS].some(m => m.toLowerCase() === norm);
+  return [...HY4_GGUF_MODELS, ...HY4_GSQ_RCO_ALIASES, ...HY4_GGUF_LEGACY_MODELS].some(m => m.toLowerCase() === norm);
 };
 /** Return the picture reader file from a Hy4-Flash run config's args: `--vision <shard.strata>` (legacy `.strata`) or `--vision-shard <mmproj.gguf>` (Hy4.1 GGUF), or null if absent. */
 export function hy4VisionShard(config) {

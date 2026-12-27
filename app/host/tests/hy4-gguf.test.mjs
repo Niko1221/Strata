@@ -11,7 +11,9 @@ import {
   isHy4, isHy4Gguf, isHy4Family, isHy4GgufModel,
   hy4VisionShard, hy4VisionMode, withoutHy4Vision, withoutHy4GgufDrafting,
   hy4StampAutoDefaults, hy4AutoMigrate, hy4SpeedHealth, hy4NormalizeEffort,
-  HY4_GGUF_MODELS, HY4_SWA_KV_FP16_128K_GIB, HY4_SWA_KV_Q8_128K_GIB, HY4_TUNING_VERSION, HY41_EFFORTS,
+  HY4_GGUF_MODELS, HY4_GSQ_RCO_MODELS, HY4_GSQ_RCO_ALIASES, HY4_GSQ_RCO_REPO, HY4_GSQ_RCO_REVISION,
+  HY4_GSQ_RCO_ENGRAM_FILE, HY4_GSQ_RCO_DFLY_FILE, HY4_VISION_FILE, HY4_VISION_BYTES, HY4_VISION_LEGACY_FILE,
+  HY4_SWA_KV_FP16_128K_GIB, HY4_SWA_KV_Q8_128K_GIB, HY4_TUNING_VERSION, HY41_EFFORTS,
   HY4_CONTEXTS as HY4_SERVER_CONTEXTS, HY4_MAX_CONTEXT, HY4_DEFAULT_PARALLEL, HY4_PARALLEL_CHOICES,
 } from '../server/hy4.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
@@ -46,16 +48,30 @@ test('both forms of Hy4-Flash are one engine kind for the app: no Flash-Next opt
 });
 
 test('the Hy4.1 GGUF builds match Terminal hy4_gguf.py and keep read-only legacy recognition', () => {
-  assert.deepEqual(HY4_GGUF_MODELS, [
-    'IQ2_CH', 'IQ2_AH', 'Q4_K_M',
-    'IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS',
+  assert.equal(HY4_GSQ_RCO_REPO, 'ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF');
+  assert.equal(HY4_GSQ_RCO_REVISION, '35c55e528a719867ca57cf156c9ec5708d230a46');
+  assert.equal(HY4_GSQ_RCO_ENGRAM_FILE, 'Hy4.1-flash-Engram-BF16.gguf');
+  assert.equal(HY4_GSQ_RCO_DFLY_FILE, 'dfly-Hy4.1-flash-Q8_0.gguf');
+  assert.equal(HY4_VISION_FILE, 'mmproj-Hy4.1-flash-Q8_0.gguf');
+  assert.equal(HY4_VISION_BYTES, 784_523_840);
+  assert.equal(HY4_VISION_LEGACY_FILE, 'mmproj-Hy4.1-flash-bf16.gguf');
+  assert.deepEqual(HY4_GSQ_RCO_MODELS, [
+    'GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K',
+  ]);
+  assert.deepEqual(HY4_GSQ_RCO_ALIASES, [
     'GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5',
   ]);
+  assert.deepEqual(HY4_GGUF_MODELS, [
+    'GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K',
+    'IQ2_CH', 'IQ2_AH', 'Q4_K_M',
+    'IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS',
+  ]);
+  assert.equal(isHy4GgufModel('GSQ-RCO-IQ2_XXS'), true);
+  assert.equal(isHy4GgufModel('GSQ-RCO-2.25'), true);
   assert.equal(isHy4GgufModel('iq2_ch'), true);
   assert.equal(isHy4GgufModel('IQ2_AH'), true);
   assert.equal(isHy4GgufModel('Q4_K_M'), true);
   assert.equal(isHy4GgufModel('IQ3_S'), true);
-  assert.equal(isHy4GgufModel('GSQ-RCO-2.25'), true);
   assert.equal(isHy4GgufModel('Q4_K_M_MTP_Q8_0'), true);
   assert.equal(isHy4GgufModel('SQ-64'), false);
   assert.equal(isHy4GgufModel(undefined), false);
@@ -85,26 +101,45 @@ test('drafting off takes DFly2.1 or built-in MTP out cleanly', () => {
   assert.deepEqual(withoutHy4GgufDrafting(['--native', 'm.gguf']), ['--native', 'm.gguf']);
 });
 
-test('the Models page lists Hy4.1-Flash GGUF builds first (IQ2_CH, IQ2_AH, Q4_K_M) across all 4 vendors and keeps installed legacy .strata read-only', async () => {
-  const { nativeCatalogModels, catalogVersionLabel, HY4_CONTEXTS } = await bundle('./src/lib/native-catalog');
+test('the Models page lists official ISTA-DASLab GSQ-RCO, AngelSlim, and Xylolabs Hy4.1-Flash GGUFs in order and keeps installed legacy .strata read-only', async () => {
+  const { nativeCatalogModels, catalogVersionLabel, hy4VersionBadge, hy4VersionHint, versionNote, HY4_CONTEXTS } = await bundle('./src/lib/native-catalog');
   assert.ok(HY4_CONTEXTS.includes(131072) && HY4_CONTEXTS.includes(262144));
   const size = (model, extra = {}) => ({ id: `hy4-flash-${model.toLowerCase()}`, model, about: '', download_gb: 126, ram_needed_gb: 64, experts_gb: 41.4, on_this_pc: null, installed: false, images: true, ...extra });
   const families = [{
     family: 'hy4-flash', title: 'Tencent Hy4.1-Flash', about: '', experimental: false, images: true, sizes: [
       size('Q4_K_M', { format: 'gguf' }),
+      size('IQ3_S', { format: 'gguf' }),
+      size('GSQ-RCO-Q3_K', { format: 'gguf', download_gb: 197.3 }),
       size('IQ2_CH', { format: 'gguf' }),
+      size('GSQ-RCO-IQ2_XXS', { format: 'gguf', download_gb: 173.0 }),
+      size('GSQ-RCO-IQ2_S', { format: 'gguf', download_gb: 182.7 }),
+      size('GSQ-RCO-Q3_K_XXS', { format: 'gguf', download_gb: 187.5 }),
       size('IQ2_AH', { format: 'gguf' }),
       size('SQ-64', { format: 'strata', offered: false, installed: true }),
       size('SQ-96', { format: 'strata', offered: false, installed: false }),
     ],
   }];
   const group = nativeCatalogModels(families).find(g => g.family === 'hy4-flash');
-  assert.deepEqual(group.sizes.map(s => s.model), ['IQ2_CH', 'IQ2_AH', 'Q4_K_M', 'SQ-64']);
+  assert.deepEqual(group.sizes.map(s => s.model), [
+    'GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K',
+    'IQ2_CH', 'IQ2_AH', 'Q4_K_M', 'IQ3_S', 'SQ-64',
+  ]);
   const labels = Object.fromEntries(group.sizes.map(s => [s.model, catalogVersionLabel(s)]));
+  assert.equal(labels['GSQ-RCO-IQ2_XXS'], 'GSQ-RCO · IQ2_XXS');
+  assert.equal(labels['GSQ-RCO-IQ2_S'], 'GSQ-RCO · IQ2_S');
+  assert.equal(labels['GSQ-RCO-Q3_K_XXS'], 'GSQ-RCO · Q3_K_XXS');
+  assert.equal(labels['GSQ-RCO-Q3_K'], 'GSQ-RCO · Q3_K');
   assert.equal(labels['IQ2_CH'], 'GGUF · Compact');
   assert.equal(labels['IQ2_AH'], 'GGUF · Balanced');
   assert.equal(labels['Q4_K_M'], 'GGUF · Full quality');
+  assert.equal(labels['IQ3_S'], 'Xylolabs · IQ3_S');
   assert.equal(labels['SQ-64'], 'Flagship');
+  assert.equal(hy4VersionBadge('GSQ-RCO-IQ2_XXS'), 'Smallest GGUF');
+  assert.equal(hy4VersionBadge('GSQ-RCO-Q3_K'), 'Smartest GSQ-RCO');
+  assert.match(hy4VersionHint('GSQ-RCO-IQ2_XXS'), /shared 126\.7 GB BF16 Engram/);
+  assert.match(hy4VersionHint('GSQ-RCO-IQ2_XXS'), /Q8 DFly2\.1/);
+  assert.match(versionNote('GSQ-RCO-IQ2_XXS'), /ISTA-DASLab GSQ-RCO 2\.25 bpw/);
+  assert.match(versionNote('GSQ-RCO-2.25'), /ISTA-DASLab GSQ-RCO 2\.25 bpw/);
 });
 
 test('30x512 SWA ring KV calculator reports 1.70 GiB FP16 and <1.0 GiB Q8_0 at 128K', async () => {

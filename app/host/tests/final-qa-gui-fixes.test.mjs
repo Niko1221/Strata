@@ -143,9 +143,12 @@ test('P1-1 / P2-2 / P2-3: run-config-check accepts low for Hy4.1 GGUF (not legac
   assert.equal(hy4NormalizeEffort('low'), 'low');
   assert.equal(hy4NormalizeEffort('max'), 'max');
   assert.equal(hy4NormalizeEffort('off'), 'no_think');
-  for (const m of ['IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS', 'GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5']) {
+  for (const m of ['GSQ-RCO-IQ2_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q3_K_XXS', 'GSQ-RCO-Q3_K', 'IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS']) {
     assert.ok(HY4_GGUF_MODELS.includes(m), `HY4_GGUF_MODELS includes ${m}`);
     assert.equal(isHy4GgufModel(m), true, `isHy4GgufModel(${m})`);
+  }
+  for (const alias of ['GSQ-RCO-2.25', 'GSQ-RCO-2.75', 'GSQ-RCO-3.0', 'GSQ-RCO-3.5']) {
+    assert.equal(isHy4GgufModel(alias), true, `isHy4GgufModel alias ${alias}`);
   }
 
   // P2-3: local-models accepts hy_v4_flash, NativeSettings matches hy4.1-flash

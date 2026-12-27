@@ -152,7 +152,7 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
         for (const auto& t : doc.tensors) {
             const std::string nm = map_mmproj_gguf_name(t.name);
             if (nm.empty()) continue;
-            if (t.gtype != 0 && t.gtype != 1 && t.gtype != 30) {
+            if (t.gtype != 0 && t.gtype != 1 && t.gtype != 8 && t.gtype != 30) {
                 err = "unsupported mmproj tensor dtype " + std::to_string(t.gtype) + " for " + t.name;
                 return false;
             }
@@ -165,6 +165,10 @@ inline bool vision_probe(const std::string& path, VisionShardInfo& vi, std::stri
             for (int d = (int)t.ndim - 1; d >= 0; --d) {
                 vt.shape.push_back((int64_t)t.dims[d]);
                 ne *= t.dims[d];
+            }
+            if (t.gtype == 8 && (is_1d || (ne % 32ull) != 0ull)) {
+                err = "unsupported Q8_0 mmproj tensor shape for " + t.name;
+                return false;
             }
             if (nm == "vit.embeddings.position_embedding.weight" && !vt.shape.empty()) {
                 vi.pos_has_cls = (vt.shape[0] == (int64_t)c.pos_edge * c.pos_edge + 1);

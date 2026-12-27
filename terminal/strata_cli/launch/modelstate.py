@@ -313,8 +313,9 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "nemochonk", "qwen4-35b-a3b"):
             from strata_control import hy4_family, hy4_gguf, inkling_family, ling32_family, nemochonk_family, qwen4_family
             if family == "hy4-flash" and hy4_gguf.is_build(model):
-                shards = hy4_gguf.shard_names(model)
-                have_local = hy4_gguf.local_files(folder, model)
+                canon = hy4_gguf.canonical(model) or model
+                shards = hy4_gguf.shard_names(canon)
+                have_local = hy4_gguf.local_files(folder, canon)
                 got_b, miss_b = 0, 0
                 for n in shards:
                     expected = hy4_gguf.size_of(n) or 0

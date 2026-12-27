@@ -256,7 +256,7 @@ def build_sets(setup=None) -> list[dict]:
             if modname == "hy4_gguf":
                 from strata_control import hy4_family
                 fam = hy4_family.FAMILY
-                builds = list(mod.BUILDS) + list(mod.XYLOLABS_BUILDS)
+                builds = list(mod.ALL_ORDER)
                 names_of = lambda b: mod.files_of(b, True, dfly=True)
             elif modname == "ling32_family":
                 builds = [mod.BUILD]
@@ -277,9 +277,10 @@ def build_sets(setup=None) -> list[dict]:
                     low = n.lower()
                     role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if (re.search(r"[-_.]d?mtp5?[-_.]", low) or low.startswith("dflash-") or "dfly" in low) else "model"
                     sha = (mod.pin_of(n)[1] if mod.pin_of(n) else None) if hasattr(mod, "pin_of") else mod.sha256_of(n)
-                    src_label = (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
+                    src_label = (f"Hugging Face {mod.repo_of_file(n)}" if modname == "hy4_gguf" else
+                        (f"Hugging Face {mod.build_repo(b)[0]}" if role == "model" else f"Hugging Face {mod.gsq_repo()}") if modname == "glimmer_family" else (
                         f"Hugging Face {mod.CHIPS_REPO}" if (modname == "nemochonk_family" and role == "model" and mod.is_chips_build(b)) else "Strata files"
-                    )
+                    ))
                     slots.append({"role": role, "optional": role != "model",
                                   "pins": [_pin(n, size, sha, fam, b, role, role != "model", src_label)]})
                 if slots:

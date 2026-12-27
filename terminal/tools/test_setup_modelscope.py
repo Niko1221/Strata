@@ -163,6 +163,23 @@ class Download(Base):
             setup.ms_file(hy4_gguf.url_of("Hy4.1-flash-IQ3_XXS-00001-of-00002.gguf")),
             (hy4_gguf.XYLOLABS_REPO, "Hy4.1-flash-IQ3_XXS-00001-of-00002.gguf"),
         )
+        # Official ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF is NOT mirrored on ModelScope yet (only README/metadata);
+        # ms_file MUST return None while HF_ENDPOINT rehosting still applies cleanly!
+        self.assertIn(hy4_gguf.GSQ_RCO_REPO, setup.MS_UNAVAILABLE_REPOS)
+        self.assertEqual(setup.source_hint(hy4_gguf.url_of("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf")), "")
+        self.assertIsNone(setup.ms_file(hy4_gguf.url_of("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf")))
+        self.assertIsNone(setup.ms_file(hy4_gguf.url_of(hy4_gguf.GSQ_RCO_ENGRAM_FILE)))
+        self.assertIsNone(setup.ms_file(hy4_gguf.url_of(hy4_gguf.GSQ_RCO_DFLY_FILE)))
+        self.assertIsNone(setup.ms_file(hy4_gguf.url_of(hy4_gguf.VISION_FILE)))
+        # Companion DFly2.1 & legacy BF16 Vision mmproj on strata-engine/Hy4.1-Flash-Strata ARE mirrored on ModelScope
+        self.assertEqual(
+            setup.ms_file(hy4_gguf.url_of(hy4_gguf.DFLY_FILE)),
+            (hy4_gguf.COMPANION_REPO, hy4_gguf.DFLY_FILE),
+        )
+        self.assertEqual(
+            setup.ms_file(hy4_gguf.url_of(hy4_gguf.VISION_BF16_FILE)),
+            (hy4_gguf.COMPANION_REPO, hy4_gguf.VISION_BF16_FILE),
+        )
         self.assertEqual(
             setup.ms_file(f"https://huggingface.co/{inkling_family.GSQ_REPO}/resolve/{inkling_family.GSQ_COMMIT}/{inkling_family.GSQ_IQ3S_FILE}"),
             (inkling_family.GSQ_REPO, inkling_family.GSQ_IQ3S_FILE),

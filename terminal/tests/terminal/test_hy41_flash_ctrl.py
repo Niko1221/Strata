@@ -163,7 +163,9 @@ class Shard2DedupAndCatalogTests(unittest.TestCase):
     def test_exact_pins_and_companions_and_pending_hooks(self):
         self.assertEqual(hy4_gguf.REPO, "AngelSlim/Hy4.1-flash-GGUF")
         self.assertEqual(hy4_gguf.REVISION, "6e4532ba75ed34cb38480222dc72836f37a4693e")
-        self.assertEqual(hy4_gguf.ORDER, ("IQ2_CH", "IQ2_AH", "Q4_K_M"))
+        self.assertEqual(hy4_gguf.ANGELSLIM_ORDER, ("IQ2_CH", "IQ2_AH", "Q4_K_M"))
+        self.assertEqual(hy4_gguf.GSQ_RCO_ORDER, ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K"))
+        self.assertEqual(hy4_gguf.ORDER, (*hy4_gguf.GSQ_RCO_ORDER, *hy4_gguf.ANGELSLIM_ORDER, *hy4_gguf.XYLOLABS_ORDER))
 
         self.assertEqual(
             hy4_gguf.FILES["Hy4.1-flash-IQ2_CH-00001-of-00002.gguf"],

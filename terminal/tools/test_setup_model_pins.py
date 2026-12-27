@@ -250,6 +250,9 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     'BASE = f"https://huggingface.co/{REPO}/resolve/{REVISION}"',     # hy4_gguf.py (0.2.25): the pinned-commit address of AngelSlim's Hy4-Flash GGUF files, only setup.py opens it (download is behind acquisition.require)
                     'LICENSE_URL = f"https://huggingface.co/{REPO}/blob/main/LICENSE"',   # hy4_gguf.py: a link shown by setup, nothing opens it
                     'XYLOLABS_BASE = f"https://huggingface.co/{XYLOLABS_REPO}/resolve/{XYLOLABS_REVISION}"',  # hy4_gguf.py: Xylolabs GGUF builds (behind acquisition.require)
+                    'GSQ_RCO_BASE = f"https://huggingface.co/{GSQ_RCO_REPO}/resolve/{GSQ_RCO_REVISION}"',     # hy4_gguf.py: official ISTA-DASLab GSQ-RCO builds (behind acquisition.require)
+                    'return f"https://huggingface.co/{GSQ_RCO_REPO}"',                                        # hy4_gguf.py: license_url_of display string (opens nothing)
+                    'return f"https://huggingface.co/{XYLOLABS_REPO}"',                                       # hy4_gguf.py: license_url_of display string (opens nothing)
                     'base = f"https://huggingface.co/{GSQ_RCO_REPO}/resolve/{GSQ_RCO_REVISION}"',             # hy4_gguf.py: GSQ-RCO builds once published (behind acquisition.require)
                     'base = (endpoint if endpoint is not None else (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or HF_DEFAULT)',
                     'TOKENIZER_HF_BASE = "https://huggingface.co/tencent/Hy4-flash/resolve/main"',  # hy4_family.py tokenizer_sources (used by setup/fetch behind acquisition.require)

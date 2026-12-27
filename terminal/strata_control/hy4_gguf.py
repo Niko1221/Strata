@@ -31,32 +31,42 @@ XYLOLABS_BASE = f"https://huggingface.co/{XYLOLABS_REPO}/resolve/{XYLOLABS_REVIS
 XYLOLABS_SHARD2_BYTES = 35_640_346_656
 XYLOLABS_SHARD2_SHA256 = "8162019e0e7ed4ee74157c704f2179a333ffc55ea8a1b0afdc9fe0efebe552e9"
 XYLOLABS_ORDER = ("IQ2_M", "IQ3_XXS", "IQ3_S", "IQ4_XS")
-ALL_ORDER = ("IQ2_CH", "IQ2_AH", "Q4_K_M", *XYLOLABS_ORDER)
+ANGELSLIM_ORDER = ("IQ2_CH", "IQ2_AH", "Q4_K_M")
 
 SUPPORTED_BACKENDS = ("cuda", "hip", "metal", "sycl")
 SUPPORTED_VENDORS = ("nvidia", "amd", "apple", "intel")
 TUNING_VERSION = "hy41-v1"
 ENGINE_NOTE = "Hy4.1-Flash GGUF runs on NVIDIA (CUDA), AMD (HIP), Apple Silicon (Metal), and Intel Arc (SYCL)."
 
-# Companion assets (verified Phase 0 byte counts & SHA-256s hosted at strata-engine/Hy4.1-Flash-Strata;
-# base URL read from terminal/data/hy4-sources.json `companion_sources` or overridden via STRATA_HY4_COMPANION_SOURCE)
+# Companion assets (verified Phase 0 byte counts & SHA-256s):
+# Default Vision uses Q8_0 (`mmproj-Hy4.1-flash-Q8_0.gguf`, 784,523,840 B = 748 MiB, 441 tensors) from
+# ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF so GPU users keep more VRAM for active experts (and zero Windows
+# case-insensitive collision with legacy `mmproj-Hy4.1-flash-bf16.gguf`). Legacy `mmproj-Hy4.1-flash-bf16.gguf`
+# remains pinned & auto-recognized when already present on disk.
 COMPANION_REPO = "strata-engine/Hy4.1-Flash-Strata"
 COMPANION_REVISION = "6b6d5cd2c49537889a02722ad0efda13324aa856"
 DFLY_FILE = "Hy4.1-flash-DFly2.1-Q8_0.gguf"
 DFLY_BYTES = 907_787_200
 DFLY_SHA256 = "bfb88abf8474e5644080265ba4033d78e2c083beaf51155cb14d1c8c2d8bc48b"
-#: Q8 DFly drafters eligible for automatic default selection/download (never auto-select or download `dfly-BF16.gguf`).
-DFLY_DEFAULT_FILES = (DFLY_FILE, "dfly-Q8_0.gguf")
-#: All recognized DFly drafter filenames (includes explicit user-supplied `dfly-BF16.gguf` so it is classified as a drafter, never a trunk).
-DFLY_ALT_FILES = (DFLY_FILE, "dfly-Q8_0.gguf", "dfly-BF16.gguf")
-VISION_FILE = "mmproj-Hy4.1-flash-bf16.gguf"
-VISION_BYTES = 971_849_088
-VISION_SHA256 = "1cd7c3b974424f76381ca7ccbf9f896adc6ee87cc0df5c2cf7c6f9e3b8cd2658"
+GSQ_RCO_DFLY_FILE = "dfly-Hy4.1-flash-Q8_0.gguf"
+GSQ_RCO_DFLY_BYTES = 910_535_456
+GSQ_RCO_DFLY_SHA256 = "fc0a3f8a28edb5e52aee5bcb2f678ab033017c125cd5432222e6e6f3baaa210d"
+#: Q8 DFly drafters eligible for automatic default selection/download (NEVER auto-select or download `dfly-Hy4.1-flash-BF16.gguf` or `dfly-BF16.gguf`).
+DFLY_DEFAULT_FILES = (DFLY_FILE, GSQ_RCO_DFLY_FILE, "dfly-Q8_0.gguf")
+#: All recognized DFly drafter filenames (includes explicit user-supplied BF16 drafters so they are classified as drafters, never trunks).
+DFLY_ALT_FILES = (DFLY_FILE, GSQ_RCO_DFLY_FILE, "dfly-Q8_0.gguf", "dfly-BF16.gguf", "dfly-Hy4.1-flash-BF16.gguf")
+VISION_FILE = "mmproj-Hy4.1-flash-Q8_0.gguf"
+VISION_BYTES = 784_523_840
+VISION_SHA256 = "b7b688b491010a5e28efe1caec5911851a6a2b707b655e852db141e82e08b01c"
+VISION_BF16_FILE = "mmproj-Hy4.1-flash-bf16.gguf"
+VISION_BF16_BYTES = 971_849_088
+VISION_BF16_SHA256 = "1cd7c3b974424f76381ca7ccbf9f896adc6ee87cc0df5c2cf7c6f9e3b8cd2658"
+VISION_ALT_FILES = (VISION_FILE, VISION_BF16_FILE)
 COMPANION_SOURCE_ENV = "STRATA_HY4_COMPANION_SOURCE"
 
 COMPANION_FILES: dict[str, tuple[int, str]] = {
     DFLY_FILE: (DFLY_BYTES, DFLY_SHA256),
-    VISION_FILE: (VISION_BYTES, VISION_SHA256),
+    VISION_BF16_FILE: (VISION_BF16_BYTES, VISION_BF16_SHA256),
 }
 
 # Valid Hy4.1-Flash GGUF Engram table encodings (`per_layer_token_embd.weight`, d_engram = 96).
@@ -77,129 +87,190 @@ ENGRAM_ROW_BYTES: dict[int, int] = {
     43: 96,    # 96 * 1 B (FP8 E4M3: AngelSlim Shard 2, 63.36 GB)
 }
 
-# Staging-ready GSQ-RCO single-file trunk schema (ZERO private/temp URLs shipped!).
-# Public downloads stay disabled (`GSQ_RCO_REPO = None`) until the official public repository is verified HTTP 206.
-# Local/own-file adoption recognizes these single-file trunks + separate `ngram.gguf` (`BF16`) + `dfly-*.gguf` immediately.
-GSQ_RCO_REPO: str | None = None
-GSQ_RCO_REVISION: str | None = None
-GSQ_RCO_ENGRAM_FILE = "ngram.gguf"
+# Official public ISTA-DASLab GSQ-RCO single-file trunk builds (live-verified unauthenticated HTTP 206):
+# 4 single-file trunks sharing one BF16 Engram (`Hy4.1-flash-Engram-BF16.gguf`, 126.72 GB, local alias `ngram.gguf`)
+# and one Q8 DFly2.1 drafter (`dfly-Hy4.1-flash-Q8_0.gguf`, 910.5 MB; NEVER auto-fetch `dfly-Hy4.1-flash-BF16.gguf`).
+# The CN mirror currently only holds repo metadata files for this repo; keep primary host only until GGUFs are mirrored.
+GSQ_RCO_REPO = "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF"
+GSQ_RCO_REVISION = "35c55e528a719867ca57cf156c9ec5708d230a46"
+GSQ_RCO_BASE = f"https://huggingface.co/{GSQ_RCO_REPO}/resolve/{GSQ_RCO_REVISION}"
+VISION_REPO = GSQ_RCO_REPO
+VISION_REVISION = GSQ_RCO_REVISION
+GSQ_RCO_ENGRAM_FILE = "Hy4.1-flash-Engram-BF16.gguf"
+GSQ_RCO_ENGRAM_ALIAS = "ngram.gguf"
+GSQ_RCO_ENGRAM_BYTES = 126_721_232_160
+GSQ_RCO_ENGRAM_SHA256 = "2062be9cf44f8295d9866d018d7be5da56154895097ddb2ff9807d0e75c3c6e6"
 GSQ_RCO_ENGRAM_GB = 126.72
 GSQ_RCO_ENGRAM_GIB = 118.02
 GSQ_RCO_ENGRAM_TYPE = "BF16"
-GSQ_RCO_ORDER = ("GSQ-RCO-2.25", "GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.5")
+GSQ_RCO_ORDER = ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K")
+GSQ_RCO_LEGACY_ALIASES = ("GSQ-RCO-2.25", "GSQ-RCO-2.75", "GSQ-RCO-3.0", "GSQ-RCO-3.5")
+GSQ_RCO_CREDIT = "GSQ + RCO by IST Austria DASLab"
+#: Exact pinned sizes and SHA-256s for official ISTA-DASLab GSQ-RCO Hy4.1-Flash GGUF files (Q8 DFly & Q8 Vision ONLY; no BF16 DFly).
+GSQ_RCO_FILES: dict[str, tuple[int, str]] = {
+    "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf": (44_406_053_824, "b1afd7fb9e3bfcc50945a8dd52e5e706f4a08acaf05372b4da9aa3d7b7971c13"),
+    "Hy4.1-flash-GSQ-RCO-IQ2_S.gguf": (54_102_711_232, "b3b093420b9c453b904dd09fc6762d2b22be46415f9d75aaff179a60cdff9e4c"),
+    "Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf": (58_929_880_000, "5354f7e5abca0cb9963db9db4b3f0359b34cc5db51bd3fc16608cc5991890927"),
+    "Hy4.1-flash-GSQ-RCO-Q3_K.gguf": (68_667_235_264, "a84ecaad895b0cdb669cad52553a2b810a60d042327f4bb429e540edec2dd6c2"),
+    GSQ_RCO_ENGRAM_FILE: (GSQ_RCO_ENGRAM_BYTES, GSQ_RCO_ENGRAM_SHA256),
+    GSQ_RCO_DFLY_FILE: (GSQ_RCO_DFLY_BYTES, GSQ_RCO_DFLY_SHA256),
+    VISION_FILE: (VISION_BYTES, VISION_SHA256),
+}
 GSQ_RCO_BUILDS: dict[str, dict] = {
-    "GSQ-RCO-2.25": {
-        "file": "2.25.gguf",
+    "GSQ-RCO-IQ2_XXS": {
+        "file": "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf",
+        "alias": "GSQ-RCO-2.25",
         "bpw": 2.25,
         "trunk_gb": 44.41,
         "trunk_gib": 41.36,
+        "shard1_gib": 41.36,
+        "shard2_gib": GSQ_RCO_ENGRAM_GIB,
+        "total_gib": round(41.36 + GSQ_RCO_ENGRAM_GIB, 2),
         "dense_gib": 6.50,
         "routed_gib": 34.86,
         "engram_file": GSQ_RCO_ENGRAM_FILE,
         "engram_type": GSQ_RCO_ENGRAM_TYPE,
         "engram_gb": GSQ_RCO_ENGRAM_GB,
         "engram_gib": GSQ_RCO_ENGRAM_GIB,
+        "dfly_file": GSQ_RCO_DFLY_FILE,
         "single_file_trunk": True,
         "ram_need_gb": 48,
         "expert_types": ("Q1_0", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS"),
         "dense_types": ("IQ4_XS", "Q4_K", "Q8_0", "BF16", "F32"),
         "output_type": "IQ3_S",
-        "available": False,
-        "label": "GSQ-RCO 2.25 bpw (44.4 GB trunk)",
-        "about": "GSQ-RCO 2.25 bpw single-file trunk (44.41 GB: Q1_0 + IQ2/IQ3 experts, IQ3_S lm_head) paired with BF16 ngram.gguf (126.72 GB SSD/RAM Engram)",
+        "repo": GSQ_RCO_REPO,
+        "revision": GSQ_RCO_REVISION,
+        "credit": GSQ_RCO_CREDIT,
+        "available": True,
+        "label": "GSQ-RCO IQ2_XXS (2.25 bpw)",
+        "about": "ISTA-DASLab GSQ-RCO 2.25 bpw single-file trunk (44.4 GB: Q1_0 + IQ2/IQ3 experts, IQ3_S lm_head) + shared BF16 Engram (126.7 GB SSD/RAM, downloaded once) + Q8 DFly2.1",
     },
-    "GSQ-RCO-2.75": {
-        "file": "2.75.gguf",
+    "GSQ-RCO-IQ2_S": {
+        "file": "Hy4.1-flash-GSQ-RCO-IQ2_S.gguf",
+        "alias": "GSQ-RCO-2.75",
         "bpw": 2.75,
         "trunk_gb": 54.10,
         "trunk_gib": 50.38,
+        "shard1_gib": 50.38,
+        "shard2_gib": GSQ_RCO_ENGRAM_GIB,
+        "total_gib": round(50.38 + GSQ_RCO_ENGRAM_GIB, 2),
         "dense_gib": 6.80,
         "routed_gib": 43.58,
         "engram_file": GSQ_RCO_ENGRAM_FILE,
         "engram_type": GSQ_RCO_ENGRAM_TYPE,
         "engram_gb": GSQ_RCO_ENGRAM_GB,
         "engram_gib": GSQ_RCO_ENGRAM_GIB,
+        "dfly_file": GSQ_RCO_DFLY_FILE,
         "single_file_trunk": True,
         "ram_need_gb": 64,
         "expert_types": ("Q1_0", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"),
         "dense_types": ("IQ4_XS", "Q4_K", "Q8_0", "BF16", "F32"),
         "output_type": "IQ4_XS",
-        "available": False,
-        "label": "GSQ-RCO 2.75 bpw (54.1 GB trunk)",
-        "about": "GSQ-RCO 2.75 bpw single-file trunk (54.10 GB: Q1_0 + IQ2/IQ3 experts, IQ4_XS lm_head) paired with BF16 ngram.gguf (126.72 GB SSD/RAM Engram)",
+        "repo": GSQ_RCO_REPO,
+        "revision": GSQ_RCO_REVISION,
+        "credit": GSQ_RCO_CREDIT,
+        "available": True,
+        "label": "GSQ-RCO IQ2_S (2.75 bpw)",
+        "about": "ISTA-DASLab GSQ-RCO 2.75 bpw single-file trunk (54.1 GB: Q1_0 + IQ2/IQ3 experts, IQ4_XS lm_head) + shared BF16 Engram (126.7 GB SSD/RAM, downloaded once) + Q8 DFly2.1",
     },
-    "GSQ-RCO-3.0": {
-        "file": "3.0.gguf",
+    "GSQ-RCO-Q3_K_XXS": {
+        "file": "Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf",
+        "alias": "GSQ-RCO-3.0",
         "bpw": 3.0,
         "trunk_gb": 58.93,
         "trunk_gib": 54.88,
+        "shard1_gib": 54.88,
+        "shard2_gib": GSQ_RCO_ENGRAM_GIB,
+        "total_gib": round(54.88 + GSQ_RCO_ENGRAM_GIB, 2),
         "dense_gib": 7.00,
         "routed_gib": 47.88,
         "engram_file": GSQ_RCO_ENGRAM_FILE,
         "engram_type": GSQ_RCO_ENGRAM_TYPE,
         "engram_gb": GSQ_RCO_ENGRAM_GB,
         "engram_gib": GSQ_RCO_ENGRAM_GIB,
+        "dfly_file": GSQ_RCO_DFLY_FILE,
         "single_file_trunk": True,
         "ram_need_gb": 64,
         "expert_types": ("Q2_K", "Q3_K", "Q5_K"),
         "dense_types": ("IQ4_XS", "Q4_K", "Q8_0", "BF16", "F32"),
         "output_type": "Q3_K",
-        "available": False,
-        "label": "GSQ-RCO 3.0 bpw (58.9 GB trunk)",
-        "about": "GSQ-RCO 3.0 bpw single-file trunk (58.93 GB: Q2_K/Q3_K/Q5_K experts, Q3_K lm_head) paired with BF16 ngram.gguf (126.72 GB SSD/RAM Engram)",
+        "repo": GSQ_RCO_REPO,
+        "revision": GSQ_RCO_REVISION,
+        "credit": GSQ_RCO_CREDIT,
+        "available": True,
+        "label": "GSQ-RCO Q3_K_XXS (3.00 bpw)",
+        "about": "ISTA-DASLab GSQ-RCO 3.00 bpw single-file trunk (58.9 GB: Q2_K/Q3_K/Q5_K experts, Q3_K lm_head) + shared BF16 Engram (126.7 GB SSD/RAM, downloaded once) + Q8 DFly2.1",
     },
-    "GSQ-RCO-3.5": {
-        "file": "3.5.gguf",
+    "GSQ-RCO-Q3_K": {
+        "file": "Hy4.1-flash-GSQ-RCO-Q3_K.gguf",
+        "alias": "GSQ-RCO-3.5",
         "bpw": 3.5,
         "trunk_gb": 68.67,
         "trunk_gib": 63.95,
+        "shard1_gib": 63.95,
+        "shard2_gib": GSQ_RCO_ENGRAM_GIB,
+        "total_gib": round(63.95 + GSQ_RCO_ENGRAM_GIB, 2),
         "dense_gib": 7.40,
         "routed_gib": 56.55,
         "engram_file": GSQ_RCO_ENGRAM_FILE,
         "engram_type": GSQ_RCO_ENGRAM_TYPE,
         "engram_gb": GSQ_RCO_ENGRAM_GB,
         "engram_gib": GSQ_RCO_ENGRAM_GIB,
+        "dfly_file": GSQ_RCO_DFLY_FILE,
         "single_file_trunk": True,
         "ram_need_gb": 80,
         "expert_types": ("Q2_K", "Q3_K", "IQ4_XS", "Q4_K"),
         "dense_types": ("IQ4_XS", "Q5_K", "Q4_K", "Q8_0", "BF16", "F32"),
         "output_type": "Q4_K",
-        "available": False,
-        "label": "GSQ-RCO 3.5 bpw (68.7 GB trunk)",
-        "about": "GSQ-RCO 3.5 bpw single-file trunk (68.67 GB: Q2_K/Q3_K/IQ4_XS/Q4_K experts, Q4_K lm_head) paired with BF16 ngram.gguf (126.72 GB SSD/RAM Engram)",
+        "repo": GSQ_RCO_REPO,
+        "revision": GSQ_RCO_REVISION,
+        "credit": GSQ_RCO_CREDIT,
+        "available": True,
+        "label": "GSQ-RCO Q3_K (3.50 bpw)",
+        "about": "ISTA-DASLab GSQ-RCO 3.50 bpw single-file trunk (68.7 GB: Q2_K/Q3_K/IQ4_XS/Q4_K experts, Q4_K lm_head) + shared BF16 Engram (126.7 GB SSD/RAM, downloaded once) + Q8 DFly2.1",
     },
 }
 GSQ_RCO_SHORT_FILENAMES: dict[str, str] = {
-    "2.25.gguf": "GSQ-RCO-2.25",
-    "2.75.gguf": "GSQ-RCO-2.75",
-    "3.0.gguf": "GSQ-RCO-3.0",
-    "3.00.gguf": "GSQ-RCO-3.0",
-    "3.5.gguf": "GSQ-RCO-3.5",
-    "3.50.gguf": "GSQ-RCO-3.5",
-    "hy4.1-flash-gsq-rco-2.25.gguf": "GSQ-RCO-2.25",
-    "hy4.1-flash-gsq-rco-2.75.gguf": "GSQ-RCO-2.75",
-    "hy4.1-flash-gsq-rco-3.0.gguf": "GSQ-RCO-3.0",
-    "hy4.1-flash-gsq-rco-3.5.gguf": "GSQ-RCO-3.5",
+    "2.25.gguf": "GSQ-RCO-IQ2_XXS",
+    "2.75.gguf": "GSQ-RCO-IQ2_S",
+    "3.0.gguf": "GSQ-RCO-Q3_K_XXS",
+    "3.00.gguf": "GSQ-RCO-Q3_K_XXS",
+    "3.5.gguf": "GSQ-RCO-Q3_K",
+    "3.50.gguf": "GSQ-RCO-Q3_K",
+    "hy4.1-flash-gsq-rco-2.25.gguf": "GSQ-RCO-IQ2_XXS",
+    "hy4.1-flash-gsq-rco-2.75.gguf": "GSQ-RCO-IQ2_S",
+    "hy4.1-flash-gsq-rco-3.0.gguf": "GSQ-RCO-Q3_K_XXS",
+    "hy4.1-flash-gsq-rco-3.5.gguf": "GSQ-RCO-Q3_K",
+    "hy4.1-flash-gsq-rco-iq2_xxs.gguf": "GSQ-RCO-IQ2_XXS",
+    "hy4.1-flash-gsq-rco-iq2_s.gguf": "GSQ-RCO-IQ2_S",
+    "hy4.1-flash-gsq-rco-q3_k_xxs.gguf": "GSQ-RCO-Q3_K_XXS",
+    "hy4.1-flash-gsq-rco-q3_k.gguf": "GSQ-RCO-Q3_K",
 }
 GSQ_RCO_ALIASES: dict[str, str] = {
-    "2.25": "GSQ-RCO-2.25",
-    "2.25BPW": "GSQ-RCO-2.25",
-    "GSQ-2.25": "GSQ-RCO-2.25",
-    "GSQ-RCO-2.25": "GSQ-RCO-2.25",
-    "2.75": "GSQ-RCO-2.75",
-    "2.75BPW": "GSQ-RCO-2.75",
-    "GSQ-2.75": "GSQ-RCO-2.75",
-    "GSQ-RCO-2.75": "GSQ-RCO-2.75",
-    "3.0": "GSQ-RCO-3.0",
-    "3.00": "GSQ-RCO-3.0",
-    "3.0BPW": "GSQ-RCO-3.0",
-    "GSQ-3.0": "GSQ-RCO-3.0",
-    "GSQ-RCO-3.0": "GSQ-RCO-3.0",
-    "3.5": "GSQ-RCO-3.5",
-    "3.50": "GSQ-RCO-3.5",
-    "3.5BPW": "GSQ-RCO-3.5",
-    "GSQ-3.5": "GSQ-RCO-3.5",
-    "GSQ-RCO-3.5": "GSQ-RCO-3.5",
+    "2.25": "GSQ-RCO-IQ2_XXS",
+    "2.25BPW": "GSQ-RCO-IQ2_XXS",
+    "GSQ-2.25": "GSQ-RCO-IQ2_XXS",
+    "GSQ-RCO-2.25": "GSQ-RCO-IQ2_XXS",
+    "GSQ-RCO-IQ2_XXS": "GSQ-RCO-IQ2_XXS",
+    "2.75": "GSQ-RCO-IQ2_S",
+    "2.75BPW": "GSQ-RCO-IQ2_S",
+    "GSQ-2.75": "GSQ-RCO-IQ2_S",
+    "GSQ-RCO-2.75": "GSQ-RCO-IQ2_S",
+    "GSQ-RCO-IQ2_S": "GSQ-RCO-IQ2_S",
+    "3.0": "GSQ-RCO-Q3_K_XXS",
+    "3.00": "GSQ-RCO-Q3_K_XXS",
+    "3.0BPW": "GSQ-RCO-Q3_K_XXS",
+    "GSQ-3.0": "GSQ-RCO-Q3_K_XXS",
+    "GSQ-RCO-3.0": "GSQ-RCO-Q3_K_XXS",
+    "GSQ-RCO-3.00": "GSQ-RCO-Q3_K_XXS",
+    "GSQ-RCO-Q3_K_XXS": "GSQ-RCO-Q3_K_XXS",
+    "3.5": "GSQ-RCO-Q3_K",
+    "3.50": "GSQ-RCO-Q3_K",
+    "3.5BPW": "GSQ-RCO-Q3_K",
+    "GSQ-3.5": "GSQ-RCO-Q3_K",
+    "GSQ-RCO-3.5": "GSQ-RCO-Q3_K",
+    "GSQ-RCO-3.50": "GSQ-RCO-Q3_K",
+    "GSQ-RCO-Q3_K": "GSQ-RCO-Q3_K",
 }
 
 # Shared Hy4.1 Engram Shard-2 identity (63,360,616,128 B = 59.01 GiB FP8 E4M3)
@@ -218,7 +289,8 @@ COMPACT_BUILD = "IQ2_CH"
 BALANCED_BUILD = "IQ2_AH"
 FULL_BUILD = "Q4_K_M"
 LESS_RAM_BUILD = "IQ2_CH"
-ORDER = ("IQ2_CH", "IQ2_AH", "Q4_K_M")
+ORDER = (*GSQ_RCO_ORDER, *ANGELSLIM_ORDER, *XYLOLABS_ORDER)
+ALL_ORDER = ORDER
 
 # Legacy Hy4.0 GGUF build names (no longer publicly offered; kept only for read-only recognition of old configs)
 LEGACY_HY40_BUILDS = ("Q4_K_M_MTP_Q8_0", "Q4_K_M_MTP_Q8_0_Prune25")
@@ -351,6 +423,8 @@ BUILDS: dict[str, dict] = {
 }
 
 #: Pending builds cleanly wired as metadata hooks — disabled/unlisted until AngelSlim uploads shard 1
+ALL_BUILDS: dict[str, dict] = {**GSQ_RCO_BUILDS, **BUILDS, **XYLOLABS_BUILDS}
+
 PENDING_BUILDS: dict[str, dict] = {
     "Q3_K": {
         "available": False,
@@ -404,7 +478,7 @@ KV_BYTES_PER_SLOT = {"fp16": 1152, "int8": 672}   # 576*2 B FP16 vs 512*(34/32)+
 _SHARD2_RE = re.compile(r"^Hy4\.1-flash-([A-Za-z0-9_.-]+)-00002-of-00002\.gguf$", re.IGNORECASE)
 _ENGRAM_NAME_RE = re.compile(r"(?:^ngram\.gguf$|(?:^|[-_.])(?:ngram|engram)(?:[-_.]|$).*\.gguf$)", re.IGNORECASE)
 _DFLY_NAME_RE = re.compile(r"(?:^dfly(?:[-_.][a-z0-9_.-]*)?\.gguf$|^hy4(?:\.1)?-flash[-_]?dfly[a-z0-9_.-]*\.gguf$)", re.IGNORECASE)
-_GSQ_RCO_STEM_RE = re.compile(r"(?:^|[-_])gsq[-_]?rco[-_]?(2\.25|2\.75|3\.00?|3\.50?)(?:bpw)?\.gguf$", re.IGNORECASE)
+_GSQ_RCO_STEM_RE = re.compile(r"(?:^|[-_])gsq[-_]?rco[-_]?(iq2_xxs|iq2_s|q3_k_xxs|q3_k|2\.25|2\.75|3\.00?|3\.50?)(?:bpw)?\.gguf$", re.IGNORECASE)
 
 
 def default_kv(backend: str | None = None) -> str:
@@ -440,7 +514,11 @@ def runs_here() -> bool:
 
 
 def is_build(name: object) -> bool:
-    return isinstance(name, str) and (name in BUILDS or name in XYLOLABS_BUILDS)
+    return canonical(name) is not None
+
+
+def is_angelslim_build(name: object) -> bool:
+    return isinstance(name, str) and name in BUILDS
 
 
 def is_xylolabs_build(name: object) -> bool:
@@ -452,7 +530,70 @@ def is_pending_build(name: object) -> bool:
 
 
 def is_gsq_rco_build(name: object) -> bool:
-    return isinstance(name, str) and name in GSQ_RCO_BUILDS
+    return canonical_gsq_rco(name) is not None
+
+
+def build_meta(name: object) -> dict:
+    canon = canonical(name)
+    if canon is None:
+        raise KeyError(f"Unknown Hy4.1-Flash GGUF build: {name!r}")
+    return ALL_BUILDS[canon]
+
+
+def repo_of_build(name: object) -> tuple[str, str]:
+    """Return `(repo, revision)` for any published Hy4.1-Flash GGUF build (ISTA-DASLab GSQ-RCO, AngelSlim, or Xylolabs)."""
+    canon = canonical(name)
+    if canon is not None and canon in GSQ_RCO_BUILDS:
+        return GSQ_RCO_REPO, GSQ_RCO_REVISION
+    if canon is not None and canon in XYLOLABS_BUILDS:
+        return XYLOLABS_REPO, XYLOLABS_REVISION
+    return REPO, REVISION
+
+
+def repo_of_file(name: str) -> str:
+    if name in COMPANION_FILES:
+        return COMPANION_REPO
+    if name in GSQ_RCO_FILES:
+        return GSQ_RCO_REPO
+    if name in XYLOLABS_FILES:
+        return XYLOLABS_REPO
+    return REPO
+
+
+def license_url_of(build: object = None) -> str:
+    if build is not None and is_gsq_rco_build(build):
+        return f"https://huggingface.co/{GSQ_RCO_REPO}"
+    if build is not None and is_xylolabs_build(canonical(build)):
+        return f"https://huggingface.co/{XYLOLABS_REPO}"
+    return LICENSE_URL
+
+
+def dfly_file_of(build: object = None) -> str:
+    """Q8 DFly2.1 drafter filename for `build` (`dfly-Hy4.1-flash-Q8_0.gguf` for GSQ-RCO, `Hy4.1-flash-DFly2.1-Q8_0.gguf` for AngelSlim/Xylolabs).
+    NEVER returns a BF16 drafter."""
+    return GSQ_RCO_DFLY_FILE if (build is not None and is_gsq_rco_build(build)) else DFLY_FILE
+
+
+def engram_pin_of(build: object) -> tuple[int, str]:
+    canon = canonical(build)
+    if canon is not None and canon in GSQ_RCO_BUILDS:
+        return (GSQ_RCO_ENGRAM_BYTES, GSQ_RCO_ENGRAM_SHA256)
+    if canon is not None and canon in XYLOLABS_BUILDS:
+        return (XYLOLABS_SHARD2_BYTES, XYLOLABS_SHARD2_SHA256)
+    return (SHARD2_BYTES, SHARD2_SHA256)
+
+
+def engram_gb_of(build: object) -> float:
+    return round(engram_pin_of(build)[0] / 1e9, 1)
+
+
+def engram_type_of(build: object) -> str:
+    canon = canonical(build)
+    if canon is not None and canon in GSQ_RCO_BUILDS:
+        return GSQ_RCO_ENGRAM_TYPE
+    if canon is not None and canon in XYLOLABS_BUILDS:
+        return "IQ4_NL"
+    return "F8_E4M3"
 
 
 def gsq_rco_released() -> bool:
@@ -461,7 +602,7 @@ def gsq_rco_released() -> bool:
 
 
 def canonical_gsq_rco(name: object) -> str | None:
-    """Resolve a GSQ-RCO build name, alias, or short filename (`2.25`, `2.25.gguf`, `GSQ-RCO-3.0`, ...) to its canonical ID."""
+    """Resolve a GSQ-RCO build name, alias, or short filename (`GSQ-RCO-IQ2_XXS`, `GSQ-RCO-2.25`, `2.25.gguf`, ...) to its canonical ID."""
     if not name:
         return None
     raw = str(name).strip()
@@ -477,7 +618,7 @@ def canonical_gsq_rco(name: object) -> str | None:
 
 
 def gsq_rco_build_of_path(path: str | os.PathLike | None) -> str | None:
-    """Recognize a local Hy4.1 GSQ-RCO single-file trunk by filename (`2.25.gguf`, `2.75.gguf`, `3.0.gguf`, `3.5.gguf`, ...)."""
+    """Recognize a local Hy4.1 GSQ-RCO single-file trunk by filename (`Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf`, `2.25.gguf`, ...)."""
     if not path:
         return None
     name = Path(str(path)).name.lower()
@@ -485,15 +626,15 @@ def gsq_rco_build_of_path(path: str | os.PathLike | None) -> str | None:
         return GSQ_RCO_SHORT_FILENAMES[name]
     m = _GSQ_RCO_STEM_RE.search(name)
     if m:
-        return canonical_gsq_rco(m.group(1))
+        token = m.group(1).upper()
+        return canonical_gsq_rco(f"GSQ-RCO-{token}") or canonical_gsq_rco(token)
     return None
 
 
 def gsq_rco_urls(build: str, *, include_engram: bool = True, dfly: bool = True, vision: bool = True,
                  env: dict | None = None, shipped: Path | None = None) -> dict[str, str]:
-    """Staging-ready download URL map for a GSQ-RCO build. Returns `{}` while `GSQ_RCO_REPO` is unset so no
-    private/temporary URL is ever shipped in the public catalog; flipping `GSQ_RCO_REPO`/`GSQ_RCO_REVISION`
-    once public enables one-click downloads with zero engine or architecture changes."""
+    """Download URL map for an official ISTA-DASLab GSQ-RCO build: single-file trunk + shared BF16 Engram +
+    Q8 DFly2.1 (`dfly-Hy4.1-flash-Q8_0.gguf`, NEVER BF16) + Q8 Vision (`mmproj-Hy4.1-flash-Q8_0.gguf`)."""
     canon = canonical_gsq_rco(build)
     if canon is None or not gsq_rco_released():
         return {}
@@ -503,13 +644,9 @@ def gsq_rco_urls(build: str, *, include_engram: bool = True, dfly: bool = True, 
     if include_engram:
         out[meta["engram_file"]] = f"{base}/{meta['engram_file']}"
     if dfly:
-        c_url = companion_url_of(DFLY_FILE, env=env, shipped=shipped)
-        if c_url:
-            out[DFLY_FILE] = c_url
+        out[GSQ_RCO_DFLY_FILE] = f"{base}/{GSQ_RCO_DFLY_FILE}"
     if vision:
-        c_url = companion_url_of(VISION_FILE, env=env, shipped=shipped)
-        if c_url:
-            out[VISION_FILE] = c_url
+        out[VISION_FILE] = f"{base}/{VISION_FILE}"
     return out
 
 
@@ -518,8 +655,13 @@ def is_legacy_build(name: object) -> bool:
 
 
 def canonical(name: object) -> str | None:
-    """The published Hy4.1 GGUF build a typed name means (AngelSlim or Xylolabs, any case), else None."""
-    low = str(name or "").strip().lower()
+    """The published Hy4.1 GGUF build a typed name means (ISTA-DASLab GSQ-RCO + aliases, AngelSlim, or Xylolabs, any case), else None."""
+    if not name:
+        return None
+    gsq = canonical_gsq_rco(name)
+    if gsq is not None:
+        return gsq
+    low = str(name).strip().lower()
     for catalog in (BUILDS, XYLOLABS_BUILDS):
         hit = next((b for b in catalog if b.lower() == low), None)
         if hit is not None:
@@ -528,7 +670,10 @@ def canonical(name: object) -> str | None:
 
 
 def shard_names(build: str) -> list[str]:
-    return [f"Hy4.1-flash-{build}-00001-of-00002.gguf", f"Hy4.1-flash-{build}-00002-of-00002.gguf"]
+    canon = canonical(build) or build
+    if canon in GSQ_RCO_BUILDS:
+        return [GSQ_RCO_BUILDS[canon]["file"], GSQ_RCO_ENGRAM_FILE]
+    return [f"Hy4.1-flash-{canon}-00001-of-00002.gguf", f"Hy4.1-flash-{canon}-00002-of-00002.gguf"]
 
 
 def first_shard_name(build: str) -> str:
@@ -544,10 +689,15 @@ def is_shard2_name(name: str) -> bool:
     return base == SHARD2_SHARED_NAME or bool(_SHARD2_RE.match(base))
 
 
+def is_gsq_engram_name(name: str) -> bool:
+    base = Path(str(name)).name.lower()
+    return base in (GSQ_RCO_ENGRAM_FILE.lower(), GSQ_RCO_ENGRAM_ALIAS.lower())
+
+
 def is_engram_gguf_name(name: str) -> bool:
-    """True for a standalone Hy4.1 Engram GGUF filename (`ngram.gguf`, `*engram*.gguf`, or `Hy4.1-flash-*-00002-of-00002.gguf`)."""
+    """True for a standalone Hy4.1 Engram GGUF filename (`Hy4.1-flash-Engram-BF16.gguf`, `ngram.gguf`, `*engram*.gguf`, or `Hy4.1-flash-*-00002-of-00002.gguf`)."""
     base = Path(str(name)).name
-    return is_shard2_name(base) or bool(_ENGRAM_NAME_RE.match(base))
+    return is_shard2_name(base) or is_gsq_engram_name(base) or bool(_ENGRAM_NAME_RE.match(base))
 
 
 def is_dfly_gguf_name(name: str) -> bool:
@@ -743,7 +893,7 @@ def verify_engram_gguf(path: str | os.PathLike, *, expected_bytes: int | None = 
         catalog = "angelslim"
     elif (digest == XYLOLABS_SHARD2_SHA256) or (size == XYLOLABS_SHARD2_BYTES and info["type_id"] == 20):
         catalog = "xylolabs"
-    elif info["type_id"] == 30:
+    elif (digest == GSQ_RCO_ENGRAM_SHA256) or (size == GSQ_RCO_ENGRAM_BYTES and info["type_id"] == 30) or info["type_id"] == 30:
         catalog = "gsq-rco"
     return {**info, "sha256": digest, "verified_catalog": catalog}
 
@@ -768,33 +918,56 @@ def companion_sources(env: dict | None = None, shipped: Path | None = None) -> l
     return out
 
 
+def vision_sources(env: dict | None = None, shipped: Path | None = None) -> list[str]:
+    """Base URLs for default Q8 Vision (`mmproj-Hy4.1-flash-Q8_0.gguf`): optional STRATA_HY4_COMPANION_SOURCE override,
+    then official ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF pinned commit."""
+    env = os.environ if env is None else env
+    out: list[str] = []
+    override = (env.get(COMPANION_SOURCE_ENV) or "").strip().rstrip("/")
+    if override.startswith(("http://", "https://")):
+        out.append(override)
+    if GSQ_RCO_BASE not in out:
+        out.append(GSQ_RCO_BASE)
+    return out
+
+
 def companion_url_of(name: str, env: dict | None = None, shipped: Path | None = None) -> str | None:
-    """Download URL for a companion file (`Hy4.1-flash-DFly2.1-Q8_0.gguf` or `mmproj-Hy4.1-flash-bf16.gguf`), or None if not yet hosted."""
+    """Download URL for a companion file (`mmproj-Hy4.1-flash-Q8_0.gguf`, `Hy4.1-flash-DFly2.1-Q8_0.gguf`, or legacy `mmproj-Hy4.1-flash-bf16.gguf`)."""
+    if name == VISION_FILE:
+        vbases = vision_sources(env=env, shipped=shipped)
+        return f"{vbases[0]}/{name}" if vbases else None
     bases = companion_sources(env=env, shipped=shipped)
     return f"{bases[0]}/{name}" if (bases and name in COMPANION_FILES) else None
 
 
 def files_of(build: str, vision: bool = True, *, dfly: bool = True, shard2_present: bool = False,
              env: dict | None = None, shipped: Path | None = None) -> list[str]:
-    """The files one choice needs, in download order: shard 1, shard 2 (omitted when deduplicated / already verified on disk),
-    plus DFly2.1 drafter (on by default) and Vision mmproj (on by default) when a companion source is configured."""
-    shards = shard_names(build)
+    """The files one choice needs, in download order: trunk/shard 1, Engram/shard 2 (omitted when deduplicated /
+    already verified on disk), plus Q8 DFly2.1 drafter (on by default; NEVER BF16) and Q8 Vision mmproj (on by default)."""
+    canon = canonical(build) or build
+    shards = shard_names(canon)
     out = [shards[0]] if shard2_present else list(shards)
     has_comp_src = bool(companion_sources(env=env, shipped=shipped))
+    if canon in GSQ_RCO_BUILDS:
+        if dfly:
+            out.append(GSQ_RCO_DFLY_FILE)
+        if vision:
+            out.append(VISION_FILE)
+        return out
     if dfly and (DFLY_FILE in FILES or has_comp_src):
         out.append(DFLY_FILE)
-    if vision and (VISION_FILE in FILES or has_comp_src):
+    if vision:
         out.append(VISION_FILE)
     return out
 
 
 def size_of(name: str) -> int | None:
-    got = FILES.get(name) or XYLOLABS_FILES.get(name) or COMPANION_FILES.get(name)
+    got = GSQ_RCO_FILES.get(name) or FILES.get(name) or XYLOLABS_FILES.get(name) or COMPANION_FILES.get(name)
     return got[0] if got else None
 
 
 def sha256_of(name: str) -> str | None:
-    got = FILES.get(name) or XYLOLABS_FILES.get(name) or COMPANION_FILES.get(name)
+    got = GSQ_RCO_FILES.get(name) or FILES.get(name) or XYLOLABS_FILES.get(name) or COMPANION_FILES.get(name)
     return got[1] if got else None
 
 
@@ -803,14 +976,16 @@ def url_of(name: str, env: dict | None = None, shipped: Path | None = None) -> s
         c_url = companion_url_of(name, env=env, shipped=shipped)
         if c_url:
             return c_url
+    if name in GSQ_RCO_FILES:
+        return f"{GSQ_RCO_BASE}/{name}"
     if name in XYLOLABS_FILES:
         return f"{XYLOLABS_BASE}/{name}"
     return f"{BASE}/{name}"
 
 
 def pins() -> dict[str, tuple[int, str]]:
-    """The (bytes, sha256) of every pinned file (AngelSlim + Xylolabs shards + verified Phase 0 companions), for setup's download check."""
-    return {**FILES, **XYLOLABS_FILES, **COMPANION_FILES}
+    """The (bytes, sha256) of every pinned file (ISTA-DASLab GSQ-RCO + AngelSlim + Xylolabs + verified Phase 0 companions)."""
+    return {**GSQ_RCO_FILES, **FILES, **XYLOLABS_FILES, **COMPANION_FILES}
 
 
 def download_gb(build: str, vision: bool = True, *, dfly: bool = True, shard2_present: bool = False) -> float:
@@ -818,18 +993,18 @@ def download_gb(build: str, vision: bool = True, *, dfly: bool = True, shard2_pr
 
 
 def model_gb(build: str) -> float:
-    """The first shard, which is what sits in RAM and VRAM (the Engram shard streams from SSD on demand)."""
+    """The trunk / first shard, which sits in RAM and VRAM (the Engram table streams from SSD on demand)."""
     return round((size_of(first_shard_name(build)) or 0) / 1e9, 1)
 
 
 def ram_need_gb(build: str) -> int:
-    meta = BUILDS.get(build) or XYLOLABS_BUILDS[build]
-    return int(meta["ram_need_gb"])
+    return int(build_meta(build)["ram_need_gb"])
 
 
 def model_key(build: str) -> str:
     """"IQ2_CH" -> the lower-case model id in a run config's file name and tag: hy4-flash-iq2_ch."""
-    return f"{FAMILY}-{build.lower()}"
+    canon = canonical(build) or build
+    return f"{FAMILY}-{canon.lower()}"
 
 
 def file_sha256(path: str | os.PathLike, *, chunk_bytes: int = 8 << 20) -> str:
@@ -881,6 +1056,25 @@ def verify_shard2(path: str | os.PathLike, *, expected_bytes: int = SHARD2_BYTES
     return digest
 
 
+def _done_mark_sha(path: Path, expected_sha256: str) -> str | None:
+    """Return `expected_sha256` if `<path>.done` already records that exact verified SHA-256 and `path` has not been
+    modified since the mark was written (avoids re-hashing 63-127 GB Engram tables on subsequent quant installs)."""
+    if not expected_sha256:
+        return None
+    mark = path.with_name(path.name + ".done")
+    try:
+        if not mark.is_file():
+            return None
+        if path.stat().st_mtime_ns > mark.stat().st_mtime_ns + 2_000_000_000:
+            return None
+        text = mark.read_text(encoding="utf-8", errors="replace")
+        if f"sha256 {expected_sha256}" in text:
+            return expected_sha256
+    except OSError:
+        return None
+    return None
+
+
 def find_existing_shard2(folder: str | os.PathLike, *, verify: bool = True, expected_bytes: int = SHARD2_BYTES,
                          expected_sha256: str = SHARD2_SHA256) -> Path | None:
     """Locate an already-downloaded, valid Hy4.1 Shard 2 in `folder` (from any Hy4.1 quant or canonical shared name)
@@ -892,7 +1086,7 @@ def find_existing_shard2(folder: str | os.PathLike, *, verify: bool = True, expe
     shared = base / SHARD2_SHARED_NAME
     if shared.is_file():
         candidates.append(shared)
-    for b in ORDER:
+    for b in (*ANGELSLIM_ORDER, *XYLOLABS_ORDER):
         p = base / second_shard_name(b)
         if p.is_file() and p not in candidates:
             candidates.append(p)
@@ -906,7 +1100,8 @@ def find_existing_shard2(folder: str | os.PathLike, *, verify: bool = True, expe
             if expected_bytes > 0 and cand.stat().st_size != expected_bytes:
                 continue
             if verify:
-                verify_shard2(cand, expected_bytes=expected_bytes, expected_sha256=expected_sha256)
+                verify_shard2(cand, expected_bytes=expected_bytes, expected_sha256=expected_sha256,
+                              actual_sha256=_done_mark_sha(cand, expected_sha256))
             return cand
         except (OSError, ValueError):
             continue
@@ -921,7 +1116,8 @@ def deduplicate_shard2(folder: str | os.PathLike, build: str, *, verify: bool = 
     target = base / second_shard_name(build)
     if target.is_file() and not target.with_name(target.name + ".part").exists():
         if verify:
-            verify_shard2(target, expected_bytes=expected_bytes, expected_sha256=expected_sha256)
+            verify_shard2(target, expected_bytes=expected_bytes, expected_sha256=expected_sha256,
+                          actual_sha256=_done_mark_sha(target, expected_sha256))
         return target
     existing = find_existing_shard2(base, verify=verify, expected_bytes=expected_bytes, expected_sha256=expected_sha256)
     if existing is None:
@@ -939,14 +1135,72 @@ def deduplicate_shard2(folder: str | os.PathLike, build: str, *, verify: bool = 
             return existing
 
 
-def find_local_companion(folder: str | os.PathLike, filename: str) -> Path | None:
-    """Return `<folder>/<filename>` if present and finished (no `.part`), else None."""
-    p = Path(folder) / filename
-    try:
-        if p.is_file() and p.stat().st_size > 0 and not p.with_name(p.name + ".part").exists():
-            return p
-    except OSError:
+def find_existing_gsq_engram(folder: str | os.PathLike, *, verify: bool = True,
+                             expected_bytes: int = GSQ_RCO_ENGRAM_BYTES,
+                             expected_sha256: str = GSQ_RCO_ENGRAM_SHA256) -> Path | None:
+    """Locate an already-downloaded, verified BF16 GSQ-RCO Engram (`Hy4.1-flash-Engram-BF16.gguf` or local alias
+    `ngram.gguf`) in `folder` so all 4 GSQ-RCO builds share it once (saving 126.7 GB per extra build)."""
+    base = Path(folder)
+    if not base.is_dir():
         return None
+    for name in (GSQ_RCO_ENGRAM_FILE, GSQ_RCO_ENGRAM_ALIAS):
+        cand = base / name
+        if not cand.is_file() or cand.with_name(cand.name + ".part").exists():
+            continue
+        try:
+            if expected_bytes > 0 and cand.stat().st_size != expected_bytes:
+                continue
+            if verify:
+                cached = _done_mark_sha(cand, expected_sha256)
+                verify_engram_gguf(cand, expected_bytes=expected_bytes, expected_sha256=expected_sha256,
+                                   actual_sha256=cached, full_hash=(cached is None))
+            return cand
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def deduplicate_gsq_engram(folder: str | os.PathLike, *, verify: bool = True,
+                           expected_bytes: int = GSQ_RCO_ENGRAM_BYTES,
+                           expected_sha256: str = GSQ_RCO_ENGRAM_SHA256) -> Path | None:
+    """Ensure `<folder>/Hy4.1-flash-Engram-BF16.gguf` reuses an existing verified BF16 Engram (itself or local alias
+    `ngram.gguf`) via hardlink/symlink without re-downloading 126.7 GB."""
+    base = Path(folder)
+    target = base / GSQ_RCO_ENGRAM_FILE
+    if target.is_file() and not target.with_name(target.name + ".part").exists():
+        if expected_bytes <= 0 or target.stat().st_size == expected_bytes:
+            if verify:
+                cached = _done_mark_sha(target, expected_sha256)
+                verify_engram_gguf(target, expected_bytes=expected_bytes, expected_sha256=expected_sha256,
+                                   actual_sha256=cached, full_hash=(cached is None))
+            return target
+    existing = find_existing_gsq_engram(base, verify=verify, expected_bytes=expected_bytes, expected_sha256=expected_sha256)
+    if existing is None:
+        return None
+    if target.exists() and existing.resolve() == target.resolve():
+        return target
+    try:
+        os.link(existing, target)
+        return target
+    except OSError:
+        try:
+            os.symlink(existing.name, target)
+            return target
+        except OSError:
+            return existing
+
+
+def find_local_companion(folder: str | os.PathLike, filename: str) -> Path | None:
+    """Return `<folder>/<filename>` if present and finished (no `.part`), else None.
+    For `VISION_FILE`, also accepts an already-installed legacy `mmproj-Hy4.1-flash-bf16.gguf` on disk."""
+    names = VISION_ALT_FILES if filename == VISION_FILE else (filename,)
+    for nm in names:
+        p = Path(folder) / nm
+        try:
+            if p.is_file() and p.stat().st_size > 0 and not p.with_name(p.name + ".part").exists():
+                return p
+        except OSError:
+            continue
     return None
 
 
@@ -963,16 +1217,19 @@ def is_default_dfly_candidate(path: str | os.PathLike) -> bool:
     return True
 
 
-def find_local_dfly(folder: str | os.PathLike, *, exclude: str | os.PathLike | None = None) -> Path | None:
+def find_local_dfly(folder: str | os.PathLike, *, exclude: str | os.PathLike | None = None,
+                    prefer: str | None = None) -> Path | None:
     """Auto-discover a local Q8 Hy4.1 DFly drafter GGUF in `folder`:
-    `Hy4.1-flash-DFly2.1-Q8_0.gguf` -> `dfly-Q8_0.gguf` -> any other non-BF16/non-F16 `dfly*.gguf`.
-    Per owner policy, `dfly-BF16.gguf` is NEVER auto-selected (users may still pass `--dfly-model` explicitly)."""
+    preferred Q8 file (if set) -> `Hy4.1-flash-DFly2.1-Q8_0.gguf` -> `dfly-Hy4.1-flash-Q8_0.gguf` -> `dfly-Q8_0.gguf`
+    -> any other non-BF16/non-F16 `dfly*.gguf`.
+    Per owner policy, `dfly-Hy4.1-flash-BF16.gguf` / `dfly-BF16.gguf` is NEVER auto-selected (users may still pass `--dfly-model` explicitly)."""
     base = Path(folder)
     if not base.is_dir():
         return None
     excl = os.path.normcase(str(Path(exclude).absolute())) if exclude else None
     candidates: list[Path] = []
-    for name in DFLY_DEFAULT_FILES:
+    ordered_defaults = ([prefer] if prefer else []) + list(DFLY_DEFAULT_FILES)
+    for name in ordered_defaults:
         p = base / name
         if p.is_file() and p not in candidates:
             candidates.append(p)
@@ -995,8 +1252,8 @@ def find_local_dfly(folder: str | os.PathLike, *, exclude: str | os.PathLike | N
 
 def find_local_engram(folder: str | os.PathLike, *, model_path: str | os.PathLike | None = None,
                       verify: bool = True, raise_on_hy40: bool = True, full_hash: bool = False) -> Path | None:
-    """Locate a separate Hy4.1 Engram GGUF beside a single-file trunk (e.g. GSQ-RCO `ngram.gguf` in BF16,
-    shared `Hy4.1-flash-engram-00002-of-00002.gguf`, `*engram*.gguf`, or an un-paired Shard 2).
+    """Locate a separate Hy4.1 Engram GGUF beside a single-file trunk (e.g. GSQ-RCO `Hy4.1-flash-Engram-BF16.gguf`
+    or local alias `ngram.gguf` in BF16, shared `Hy4.1-flash-engram-00002-of-00002.gguf`, `*engram*.gguf`, or an un-paired Shard 2).
 
     Accepts valid `BF16`, `IQ4_NL`, `Q8_0`, `F16`, and Hy4.1 `F8_E4M3` Engrams while strictly rejecting
     legacy Hy4.0 FP8 Shard-2 SHAs (propagating the Hy4.0 ValueError when `raise_on_hy40=True`)."""
@@ -1005,8 +1262,8 @@ def find_local_engram(folder: str | os.PathLike, *, model_path: str | os.PathLik
         return None
     excl = os.path.normcase(str(Path(model_path).absolute())) if model_path else None
     candidates: list[Path] = []
-    # Priority 1: GSQ-RCO `ngram.gguf` (case-insensitive)
-    for exact in (GSQ_RCO_ENGRAM_FILE, SHARD2_SHARED_NAME):
+    # Priority 1: GSQ-RCO `Hy4.1-flash-Engram-BF16.gguf` and local alias `ngram.gguf`
+    for exact in (GSQ_RCO_ENGRAM_FILE, GSQ_RCO_ENGRAM_ALIAS, SHARD2_SHARED_NAME):
         p = base / exact
         if p.is_file() and p not in candidates:
             candidates.append(p)
@@ -1297,57 +1554,69 @@ def fit_words(build: str, ram_gb: float | None, vram_gb: float | None = None, *,
     """How this PC meets `build`'s memory need (accounting for 30x512 SWA ring KV = 1.70 GiB FP16 / <1.0 GiB Q8_0 @ 128K):
     {"level": "ok" | "tight" | "unknown", "text": plain words, "suggest": a smaller build or None, "kv_gib": float}.
     A warning, never a refusal (the engine streams overflow experts from NVMe/SSD automatically)."""
-    need = ram_need_gb(build)
+    canon = canonical(build) or build
+    meta = build_meta(canon)
+    need = int(meta["ram_need_gb"])
     kv_gib = swa_kv_gib(context, kv)
     if not ram_gb:
         return {"level": "unknown", "text": "", "suggest": None, "kv_gib": kv_gib}
     ram = float(ram_gb)
     vram = float(vram_gb or 0.0)
     effective_pool = ram if unified else (ram + max(0.0, vram - kv_gib - 2.0))
-    shard1_gib = float(BUILDS[build]["shard1_gib"])
-    if ram >= need - 4 or effective_pool >= shard1_gib + 6.0:
+    trunk_gib = float(meta.get("shard1_gib") or meta["trunk_gib"])
+    if ram >= need - 4 or effective_pool >= trunk_gib + 6.0:
         return {"level": "ok", "text": "", "suggest": None, "kv_gib": kv_gib}
     suggest = None
-    for cand in ("IQ2_AH", "IQ2_CH"):
-        if cand == build:
+    candidates = ("GSQ-RCO-Q3_K_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XXS") if canon in GSQ_RCO_BUILDS else ("IQ2_AH", "IQ2_CH")
+    for cand in candidates:
+        if cand == canon:
             continue
-        if ram_need_gb(cand) < need and (ram >= ram_need_gb(cand) - 4 or effective_pool >= float(BUILDS[cand]["shard1_gib"]) + 6.0):
+        c_meta = ALL_BUILDS[cand]
+        c_need = int(c_meta["ram_need_gb"])
+        c_gib = float(c_meta.get("shard1_gib") or c_meta["trunk_gib"])
+        if c_need < need and (ram >= c_need - 4 or effective_pool >= c_gib + 6.0):
             suggest = cand
             break
-    if suggest is None and build != COMPACT_BUILD:
-        suggest = COMPACT_BUILD
-    text = (f"{build} wants about {need} GB of RAM and this PC has {ram:.0f} GB: the experts that do not fit are read from the SSD, which is slower."
+    if suggest is None:
+        fallback = GSQ_RCO_ORDER[0] if canon in GSQ_RCO_BUILDS else COMPACT_BUILD
+        if canon != fallback:
+            suggest = fallback
+    text = (f"{canon} wants about {need} GB of RAM and this PC has {ram:.0f} GB: the experts that do not fit are read from the SSD, which is slower."
             + (f" {suggest} needs about {ram_need_gb(suggest)} GB." if suggest else ""))
     return {"level": "tight", "text": text, "suggest": suggest, "kv_gib": kv_gib}
 
 
 def local_files(folder: str | os.PathLike, build: str | None = None) -> dict[str, Path]:
-    """The Hy4.1-Flash GGUF files already in `folder` at their published size (with Shard-2 deduplication awareness)
-    and no unfinished `.part` file beside them."""
+    """The Hy4.1-Flash GGUF files already in `folder` at their published size (with shared Engram & Shard-2
+    deduplication awareness) and no unfinished `.part` file beside them."""
     out: dict[str, Path] = {}
     base = Path(folder)
-    for name, (size, _sha) in FILES.items():
-        path = base / name
+    for table in (GSQ_RCO_FILES, FILES, XYLOLABS_FILES, COMPANION_FILES):
+        for name, (size, _sha) in table.items():
+            path = base / name
+            try:
+                if path.is_file() and path.stat().st_size == size and not path.with_name(path.name + ".part").exists():
+                    out[name] = path
+            except OSError:
+                continue
+    # Local alias `ngram.gguf` at exact GSQ-RCO BF16 Engram size counts for shared Engram deduplication
+    if GSQ_RCO_ENGRAM_FILE not in out:
+        alias = base / GSQ_RCO_ENGRAM_ALIAS
         try:
-            if path.is_file() and path.stat().st_size == size and not path.with_name(path.name + ".part").exists():
-                out[name] = path
+            if alias.is_file() and alias.stat().st_size == GSQ_RCO_ENGRAM_BYTES and not alias.with_name(alias.name + ".part").exists():
+                out[GSQ_RCO_ENGRAM_FILE] = alias
         except OSError:
-            continue
-    # Companion files if present locally at their pinned size (or non-empty if unpinned)
-    for comp, (c_size, _c_sha) in COMPANION_FILES.items():
-        path = base / comp
-        try:
-            if path.is_file() and path.stat().st_size == c_size and not path.with_name(path.name + ".part").exists():
-                out[comp] = path
-        except OSError:
-            continue
+            pass
     if build is not None:
-        wanted = set(shard_names(build)) | {DFLY_FILE, VISION_FILE}
-        # If another Hy4.1 build's Shard 2 is already present, report it for deduplication awareness
-        s2_name = second_shard_name(build)
-        if s2_name not in out:
-            existing_s2 = find_existing_shard2(base, verify=False)
-            if existing_s2 is not None:
-                out[s2_name] = existing_s2
+        canon = canonical(build) or build
+        wanted = set(shard_names(canon)) | {dfly_file_of(canon), VISION_FILE}
+        if canon not in GSQ_RCO_BUILDS:
+            # If another Hy4.1 build's Shard 2 from the same catalog is already present, report it for deduplication awareness
+            s2_name = second_shard_name(canon)
+            if s2_name not in out:
+                eb, es = engram_pin_of(canon)
+                existing_s2 = find_existing_shard2(base, verify=False, expected_bytes=eb, expected_sha256=es)
+                if existing_s2 is not None:
+                    out[s2_name] = existing_s2
         out = {k: v for k, v in out.items() if k in wanted}
     return out

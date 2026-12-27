@@ -557,15 +557,28 @@ struct VisionEncoder {
         if (const char* g = std::getenv("HY4_VIT_GELU")) gelu_tanh_ffn = std::string(g) != "erf";
         const double t0 = vit::tnow();
         if (is_gguf) {
-            // Load mmproj-Hy4.1-flash-bf16.gguf into pinned host memory, converting BF16 2D/4D matrices -> FP16 for fast XMX/SYCL GEMM!
+            // Load mmproj-Hy4.1-flash-{Q8_0,bf16}.gguf into pinned host memory:
+            // 1D vectors + v.position_embd.weight stay F32; 2D/4D matrices (F32/F16/Q8_0/BF16) convert to FP16 for fast XMX/SYCL GEMM.
             try {
                 strata::GgufFile gf(path);
                 vi.T.clear();
                 size_t total_b = 0;
+                auto is_f32_vec = [](const auto& t) -> bool {
+                    return t.shape.size() <= 1 || t.name == "v.position_embd.weight";
+                };
                 for (const auto& t : gf.tensors()) {
                     size_t elems = 1;
                     for (auto d : t.shape) elems *= (size_t)d;
-                    const size_t nb = (t.type == 0u) ? (elems * 4) : (elems * 2);
+                    const bool vec = is_f32_vec(t);
+                    if (!vec && t.type != 0u && t.type != 1u && t.type != 8u && t.type != 30u) {
+                        err = "unsupported mmproj matrix dtype " + std::to_string(t.type) + " for " + t.name;
+                        return false;
+                    }
+                    if (t.type == 8u && (vec || (elems % 32u) != 0u)) {
+                        err = "unsupported Q8_0 mmproj tensor shape for " + t.name;
+                        return false;
+                    }
+                    const size_t nb = vec ? (elems * 4u) : (elems * 2u);
                     hy4::VitTensor vt;
                     vt.off = (total_b + 255u) & ~(size_t)255u;
                     vt.bytes = nb;
@@ -577,13 +590,47 @@ struct VisionEncoder {
                 for (const auto& t : gf.tensors()) {
                     const uint8_t* src = gf.tensor_data(t);
                     const hy4::VitTensor& vt = vi.T[t.name];
-                    if (t.type == 0u || t.type == 1u) {
-                        std::memcpy(h_w + vt.off, src, vt.bytes);
-                    } else if (t.type == 30u) {
-                        const size_t elems = vt.bytes / 2;
-                        const uint16_t* sb = reinterpret_cast<const uint16_t*>(src);
+                    const bool vec = is_f32_vec(t);
+                    if (vec) {
+                        const size_t elems = vt.bytes / 4u;
+                        float* df = reinterpret_cast<float*>(h_w + vt.off);
+                        if (t.type == 0u) {
+                            std::memcpy(df, src, vt.bytes);
+                        } else if (t.type == 30u) {
+                            const uint16_t* sb = reinterpret_cast<const uint16_t*>(src);
+                            for (size_t i = 0; i < elems; ++i) df[i] = vit_cpu::bf16_to_f32(sb[i]);
+                        } else {
+                            const uint16_t* sh = reinterpret_cast<const uint16_t*>(src);
+                            for (size_t i = 0; i < elems; ++i) df[i] = vit_cpu::fp16_to_f32(sh[i]);
+                        }
+                    } else {
+                        const size_t elems = vt.bytes / 2u;
                         half* dh = reinterpret_cast<half*>(h_w + vt.off);
-                        for (size_t i = 0; i < elems; ++i) dh[i] = static_cast<half>(vit_cpu::bf16_to_f32(sb[i]));
+                        if (t.type == 1u) {
+                            std::memcpy(dh, src, vt.bytes);
+                        } else if (t.type == 0u) {
+                            const float* sf = reinterpret_cast<const float*>(src);
+                            for (size_t i = 0; i < elems; ++i) {
+                                float v = sf[i];
+                                if (v > 65504.0f) v = 65504.0f;
+                                if (v < -65504.0f) v = -65504.0f;
+                                dh[i] = static_cast<half>(v);
+                            }
+                        } else if (t.type == 30u) {
+                            const uint16_t* sb = reinterpret_cast<const uint16_t*>(src);
+                            for (size_t i = 0; i < elems; ++i) dh[i] = static_cast<half>(vit_cpu::bf16_to_f32(sb[i]));
+                        } else if (t.type == 8u) {
+                            const size_t nblocks = elems / 32u;
+                            for (size_t b = 0; b < nblocks; ++b) {
+                                const uint8_t* blk = src + b * 34u;
+                                const uint16_t scale_h = static_cast<uint16_t>(blk[0] | (static_cast<uint16_t>(blk[1]) << 8));
+                                const float d = vit_cpu::fp16_to_f32(scale_h);
+                                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                                for (size_t j = 0; j < 32u; ++j) {
+                                    dh[b * 32u + j] = static_cast<half>(d * static_cast<float>(qs[j]));
+                                }
+                            }
+                        }
                     }
                 }
             } catch (const std::exception& e) {

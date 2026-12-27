@@ -338,8 +338,14 @@ def vision_shard(s) -> Path:
         if not ggufs:
             raise ValueError(f"Missing hy4-flash mmproj GGUF in {folder}. Set STRATA_HY4_FLASH_VISION_SHARD to its path.")
         if len(ggufs) > 1:
-            raise ValueError("Multiple mmproj GGUFs found; select one with STRATA_HY4_FLASH_VISION_SHARD.")
-        path = ggufs[0]
+            from strata_control import hy4_gguf
+            preferred = [p for p in ggufs if p.name.lower() == hy4_gguf.VISION_FILE.lower()]
+            if len(preferred) == 1:
+                path = preferred[0]
+            else:
+                raise ValueError("Multiple mmproj GGUFs found; select one with STRATA_HY4_FLASH_VISION_SHARD.")
+        else:
+            path = ggufs[0]
     else:
         raise ValueError("hy4-flash pictures require the model and its vision shard.")
     if path.suffix.lower() != ".gguf":
@@ -350,8 +356,8 @@ def vision_shard(s) -> Path:
 
 
 def dfly_companion_file(s) -> Path | None:
-    """Auto-discover companion Q8 DFly drafter (`Hy4.1-flash-DFly2.1-Q8_0.gguf`, `dfly-Q8_0.gguf`)
-    beside the model shard when present on disk (never auto-selects `dfly-BF16.gguf`)."""
+    """Auto-discover companion Q8 DFly drafter (`dfly-Hy4.1-flash-Q8_0.gguf`, `Hy4.1-flash-DFly2.1-Q8_0.gguf`,
+    `dfly-Q8_0.gguf`) beside the model shard when present on disk (never auto-selects BF16 drafters)."""
     from strata_control import hy4_gguf
     if not s.model_path:
         return None
@@ -359,7 +365,9 @@ def dfly_companion_file(s) -> Path | None:
         model = Path(model_file(s.model_path))
     except (ValueError, TypeError, OSError):
         return None
-    return hy4_gguf.find_local_dfly(model.parent, exclude=model)
+    build = detect_build(s)
+    prefer = hy4_gguf.dfly_file_of(build) if build else None
+    return hy4_gguf.find_local_dfly(model.parent, exclude=model, prefer=prefer)
 
 
 def engram_companion_file(s) -> Path | None:
@@ -874,6 +882,10 @@ VRAM_MARGIN_GIB = 0.25
 MIN_EXPERT_VRAM_GIB = 2.0
 # Routed expert bank sizes (GiB) for B1 cost-based MTP vs no-draft decision.
 EXPERT_BANK_GIB: dict[str, float] = {
+    "GSQ-RCO-IQ2_XXS": 34.86,
+    "GSQ-RCO-IQ2_S": 43.58,
+    "GSQ-RCO-Q3_K_XXS": 47.88,
+    "GSQ-RCO-Q3_K": 56.55,
     "GSQ-RCO-2.25": 34.86,
     "GSQ-RCO-2.75": 43.58,
     "GSQ-RCO-3.0": 47.88,
@@ -1039,6 +1051,10 @@ def preferred_prefill_chunk(available_gib: float) -> int:
 # - Q4_K_M stores the dense trunk quantized (7.45 GiB).
 # - Unknown/generic model paths keep the legacy 9.65 GiB conservative baseline.
 DENSE_TRUNK_GIB: dict[str, float] = {
+    "GSQ-RCO-IQ2_XXS": 6.50,
+    "GSQ-RCO-IQ2_S": 6.80,
+    "GSQ-RCO-Q3_K_XXS": 7.00,
+    "GSQ-RCO-Q3_K": 7.40,
     "GSQ-RCO-2.25": 6.50,
     "GSQ-RCO-2.75": 6.80,
     "GSQ-RCO-3.0": 7.00,

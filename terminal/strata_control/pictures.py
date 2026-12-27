@@ -469,13 +469,20 @@ def _is_hy4_gguf_cfg(cfg: dict, foot: "discovery.Footprint") -> bool:
 def _fetch_hy4_gguf(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
                     progress: Progress | None = None, cancel: threading.Event | None = None,
                     endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
-    """Hy4.1-Flash GGUF Vision mmproj fetcher (`mmproj-Hy4.1-flash-bf16.gguf`, pinned SHA-256 from `hy4_gguf`)."""
+    """Hy4.1-Flash GGUF Vision mmproj fetcher (default Q8 `mmproj-Hy4.1-flash-Q8_0.gguf`; reuses legacy `mmproj-Hy4.1-flash-bf16.gguf` if already on disk)."""
     from strata_control import hy4_gguf
     report = progress or (lambda *_: None)
     projector = Projector(
         hy4_gguf.VISION_FILE,
         hy4_gguf.VISION_BYTES,
         hy4_gguf.VISION_SHA256,
+        hy4_gguf.VISION_REPO,
+        hy4_gguf.VISION_REVISION,
+    )
+    legacy_projector = Projector(
+        hy4_gguf.VISION_BF16_FILE,
+        hy4_gguf.VISION_BF16_BYTES,
+        hy4_gguf.VISION_BF16_SHA256,
         hy4_gguf.COMPANION_REPO,
         hy4_gguf.COMPANION_REVISION,
     )
@@ -494,25 +501,31 @@ def _fetch_hy4_gguf(config: Path, cfg: dict, foot: "discovery.Footprint", *, dat
             if parent.name.lower() == "models":
                 data = parent.parent
                 break
-    cands: list[Path] = []
-    if named:
-        cands.append(Path(named))
-    if model_path is not None:
-        cands.append(model_path.parent / projector.name)
-    if data is not None:
-        cands.append(models_root(data) / hy4_gguf.FAMILY / projector.name)
-        cands.append(models_root(data) / projector.name)
-    seen: set[str] = set()
-    unique: list[Path] = []
-    for p in cands:
-        key = os.path.normcase(str(p))
-        if key not in seen:
-            seen.add(key)
-            unique.append(p)
-    found = find(unique, projector, report)
+
+    def _cands_for(fname: str) -> list[Path]:
+        cands: list[Path] = []
+        if named:
+            cands.append(Path(named))
+        if model_path is not None:
+            cands.append(model_path.parent / fname)
+        if data is not None:
+            cands.append(models_root(data) / hy4_gguf.FAMILY / fname)
+            cands.append(models_root(data) / fname)
+        seen: set[str] = set()
+        unique: list[Path] = []
+        for p in cands:
+            key = os.path.normcase(str(p))
+            if key not in seen:
+                seen.add(key)
+                unique.append(p)
+        return unique
+
+    found = find(_cands_for(projector.name), projector, report)
+    if found is None:
+        found = find(_cands_for(legacy_projector.name), legacy_projector, report)
     fetched = False
     if found is None:
-        if named and Path(named).parent.is_dir():
+        if named and Path(named).parent.is_dir() and Path(named).name.lower() == projector.name.lower():
             out = Path(named)
         elif model_path is not None:
             out = model_path.parent / projector.name
@@ -524,7 +537,7 @@ def _fetch_hy4_gguf(config: Path, cfg: dict, foot: "discovery.Footprint", *, dat
         if endpoint is not None:
             urls = [f"{endpoint.rstrip('/')}/{projector.name}"]
         else:
-            bases = hy4_gguf.companion_sources()
+            bases = hy4_gguf.vision_sources()
             urls = _picture_urls([f"{b}/{projector.name}" for b in bases] if bases else [projector.url()])
         _room(out.parent, projector.size)
         probe = online or _online

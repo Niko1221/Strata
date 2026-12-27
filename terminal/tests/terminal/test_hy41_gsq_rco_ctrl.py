@@ -219,11 +219,15 @@ class OwnFileGSQRcoDetectionTests(unittest.TestCase):
 
     def test_plan_import_recognizes_all_four_gsq_rco_trunks_and_custom_hy41_names(self):
         cases = (
-            ("2.25.gguf", (41, 16, 17, 22, 18), "GSQ-RCO-2.25"),
-            ("2.75.gguf", (41, 16, 17, 22, 18, 21), "GSQ-RCO-2.75"),
-            ("3.0.gguf", (10, 11, 13), "GSQ-RCO-3.0"),
-            ("3.5.gguf", (10, 11, 23, 12), "GSQ-RCO-3.5"),
-            ("my_custom_hy41.gguf", (41, 16, 18), "GSQ-RCO-2.25"),
+            ("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf", (41, 16, 17, 22, 18), "GSQ-RCO-IQ2_XXS"),
+            ("Hy4.1-flash-GSQ-RCO-IQ2_S.gguf", (41, 16, 17, 22, 18, 21), "GSQ-RCO-IQ2_S"),
+            ("Hy4.1-flash-GSQ-RCO-Q3_K_XXS.gguf", (10, 11, 13), "GSQ-RCO-Q3_K_XXS"),
+            ("Hy4.1-flash-GSQ-RCO-Q3_K.gguf", (10, 11, 23, 12), "GSQ-RCO-Q3_K"),
+            ("2.25.gguf", (41, 16, 17, 22, 18), "GSQ-RCO-IQ2_XXS"),
+            ("2.75.gguf", (41, 16, 17, 22, 18, 21), "GSQ-RCO-IQ2_S"),
+            ("3.0.gguf", (10, 11, 13), "GSQ-RCO-Q3_K_XXS"),
+            ("3.5.gguf", (10, 11, 23, 12), "GSQ-RCO-Q3_K"),
+            ("my_custom_hy41.gguf", (41, 16, 18), "GSQ-RCO-IQ2_XXS"),
         )
         with mock.patch.object(models, "hy4_gguf_runs_here", return_value=True):
             for fname, etypes, want_model in cases:
@@ -284,7 +288,7 @@ class OwnFileGSQRcoDetectionTests(unittest.TestCase):
             self.assertEqual(roles["mmproj-Hy4.1-flash-bf16.gguf"], "mmproj")
             self.assertEqual(len(res["builds"]), 1)
             b = res["builds"][0]
-            self.assertEqual((b["family"], b["model"], b["can_start"]), ("hy4-flash", "GSQ-RCO-2.25", True))
+            self.assertEqual((b["family"], b["model"], b["can_start"]), ("hy4-flash", "GSQ-RCO-IQ2_XXS", True))
             self.assertTrue(b.get("gsq_rco"))
             b_roles = {f["role"]: Path(f["path"]).name for f in b["files"]}
             self.assertEqual(b_roles["model"], "2.25.gguf")
@@ -369,7 +373,7 @@ class FourBackendEngramWiringTests(unittest.TestCase):
 
                 self.assertEqual(cfg["arch"], "hy4-flash")
                 self.assertEqual(cfg["backend"], backend)
-                self.assertEqual(cfg["hy4_gguf_build"], "GSQ-RCO-2.25")
+                self.assertEqual(cfg["hy4_gguf_build"], "GSQ-RCO-IQ2_XXS")
                 self.assertEqual(Path(cfg["hy4_engram"]).resolve(), ngram.resolve())
                 self.assertIn("--engram", cfg["args"])
                 self.assertEqual(Path(cfg["args"][cfg["args"].index("--engram") + 1]).resolve(), ngram.resolve())
@@ -458,7 +462,7 @@ class FourBackendEngramWiringTests(unittest.TestCase):
                  mock.patch.object(runner, "_spawn", side_effect=AssertionError("unexpected subprocess")):
                 plan = runner.plan()
                 self.assertEqual(s.family, "hy4-flash")
-                self.assertEqual(s.model, "GSQ-RCO-2.25")
+                self.assertEqual(s.model, "GSQ-RCO-IQ2_XXS")
                 self.assertEqual(plan["download"]["gb"], 0)
                 base = runner.ensure_model()
                 cfg_path = runner.build_config(base)
@@ -479,24 +483,34 @@ class FourBackendEngramWiringTests(unittest.TestCase):
 
 
 class StagingGSQRcoSchemaAndPublicUrlSafetyTests(unittest.TestCase):
-    """Staging-ready GSQ-RCO metadata & fit across Linux/Windows/Mac/DGX Spark + ZERO private/temp URLs in public catalog."""
+    """Official public ISTA-DASLab GSQ-RCO metadata, Engram dedup, fit across Linux/Windows/Mac/DGX Spark + ZERO private/temp URLs."""
 
     ALLOWED_PUBLIC_REPOS = frozenset({
+        "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF",
         "AngelSlim/Hy4.1-flash-GGUF",
         "Xylolabs/Hy4.1-flash-GGUF",
         "strata-engine/Hy4.1-Flash-Strata",
     })
 
     def test_zero_private_or_temp_urls_in_public_catalog_and_sources(self):
-        # GSQ-RCO repo stays None (unreleased) until official public repo is verified HTTP 206
-        self.assertIsNone(hy4_gguf.GSQ_RCO_REPO)
-        self.assertIsNone(hy4_gguf.GSQ_RCO_REVISION)
-        self.assertFalse(hy4_gguf.gsq_rco_released())
+        # Official public ISTA-DASLab GSQ-RCO repo & pinned SHA-1 commit
+        self.assertEqual(hy4_gguf.GSQ_RCO_REPO, "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF")
+        self.assertEqual(hy4_gguf.GSQ_RCO_REVISION, "35c55e528a719867ca57cf156c9ec5708d230a46")
+        self.assertTrue(hy4_gguf.gsq_rco_released())
+        self.assertEqual(
+            hy4_gguf.GSQ_RCO_ORDER,
+            ("GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q3_K_XXS", "GSQ-RCO-Q3_K"),
+        )
         for b in hy4_gguf.GSQ_RCO_ORDER:
-            self.assertEqual(hy4_gguf.gsq_rco_urls(b), {})
-            self.assertNotIn(b, hy4_gguf.ORDER)
-            self.assertNotIn(b, hy4_gguf.BUILDS)
-            self.assertFalse(hy4_gguf.GSQ_RCO_BUILDS[b]["available"])
+            self.assertIn(b, hy4_gguf.ORDER)
+            self.assertIn(b, hy4_gguf.ALL_BUILDS)
+            self.assertTrue(hy4_gguf.GSQ_RCO_BUILDS[b]["available"])
+            urls = hy4_gguf.gsq_rco_urls(b, env={})
+            self.assertIn(hy4_gguf.GSQ_RCO_BUILDS[b]["file"], urls)
+            self.assertIn(hy4_gguf.GSQ_RCO_ENGRAM_FILE, urls)
+            self.assertIn(hy4_gguf.GSQ_RCO_DFLY_FILE, urls)
+            self.assertIn(hy4_gguf.VISION_FILE, urls)
+            self.assertFalse(any("bf16" in k.lower() and "dfly" in k.lower() for k in urls))
 
         # Every URL in the public catalog strictly belongs to the verified permanent public allowlist
         for name in hy4_gguf.pins():
@@ -505,7 +519,13 @@ class StagingGSQRcoSchemaAndPublicUrlSafetyTests(unittest.TestCase):
                 any(f"https://huggingface.co/{repo}/resolve/" in url for repo in self.ALLOWED_PUBLIC_REPOS),
                 f"unexpected public catalog URL for {name}: {url}",
             )
+            self.assertNotIn("ca92cfea", url)
+            self.assertNotIn("tmp-dec-", url)
+            self.assertNotIn(".r2.dev", url)
         src_doc = json.loads((HERE / "data" / "hy4-sources.json").read_text(encoding="utf-8"))
+        self.assertEqual(src_doc["gsq_rco_repo"], "ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF")
+        self.assertEqual(src_doc["gsq_rco_revision"], "35c55e528a719867ca57cf156c9ec5708d230a46")
+        self.assertIs(src_doc["gsq_rco_modelscope"], False)
         self.assertIn(src_doc["gguf_repo"], self.ALLOWED_PUBLIC_REPOS)
         self.assertIn(src_doc["companion_repo"], self.ALLOWED_PUBLIC_REPOS)
         for item in src_doc.get("companion_sources") or ():
@@ -515,56 +535,76 @@ class StagingGSQRcoSchemaAndPublicUrlSafetyTests(unittest.TestCase):
                 f"unexpected companion source URL: {base}",
             )
 
-        # AngelSlim and V4 Xylolabs catalogs remain 100% intact
-        self.assertEqual(hy4_gguf.ORDER, ("IQ2_CH", "IQ2_AH", "Q4_K_M"))
+        # Official GSQ-RCO, AngelSlim, and V4 Xylolabs catalogs remain 100% intact
+        self.assertEqual(hy4_gguf.ANGELSLIM_ORDER, ("IQ2_CH", "IQ2_AH", "Q4_K_M"))
         self.assertEqual(hy4_gguf.XYLOLABS_ORDER, ("IQ2_M", "IQ3_XXS", "IQ3_S", "IQ4_XS"))
+        self.assertEqual(hy4_gguf.ORDER, (*hy4_gguf.GSQ_RCO_ORDER, *hy4_gguf.ANGELSLIM_ORDER, *hy4_gguf.XYLOLABS_ORDER))
         self.assertEqual(hy4_gguf.recommend_v4(64, 32)["build"], "IQ3_S")
         self.assertEqual(hy4_gguf.recommend_v4(128, 32)["build"], "Q4_K_M")
 
-    def test_flipping_public_repo_enables_clean_gsq_rco_urls_in_one_step(self):
-        with mock.patch.object(hy4_gguf, "GSQ_RCO_REPO", "OfficialOrg/Hy4.1-Flash-GSQ-RCO"), \
-             mock.patch.object(hy4_gguf, "GSQ_RCO_REVISION", "0123456789abcdef0123456789abcdef01234567"):
-            self.assertTrue(hy4_gguf.gsq_rco_released())
-            urls = hy4_gguf.gsq_rco_urls("2.25", env={})
-            self.assertEqual(
-                urls["2.25.gguf"],
-                "https://huggingface.co/OfficialOrg/Hy4.1-Flash-GSQ-RCO/resolve/0123456789abcdef0123456789abcdef01234567/2.25.gguf",
+    def test_gsq_rco_official_urls_aliases_and_engram_deduplication(self):
+        # Official URLs work via both canonical IDs and GSQ-RCO-2.25..3.5 aliases
+        urls = hy4_gguf.gsq_rco_urls("2.25", env={})
+        self.assertEqual(
+            urls["Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf"],
+            f"https://huggingface.co/{hy4_gguf.GSQ_RCO_REPO}/resolve/{hy4_gguf.GSQ_RCO_REVISION}/Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf",
+        )
+        self.assertEqual(
+            urls["Hy4.1-flash-Engram-BF16.gguf"],
+            f"https://huggingface.co/{hy4_gguf.GSQ_RCO_REPO}/resolve/{hy4_gguf.GSQ_RCO_REVISION}/Hy4.1-flash-Engram-BF16.gguf",
+        )
+        self.assertEqual(
+            urls["dfly-Hy4.1-flash-Q8_0.gguf"],
+            f"https://huggingface.co/{hy4_gguf.GSQ_RCO_REPO}/resolve/{hy4_gguf.GSQ_RCO_REVISION}/dfly-Hy4.1-flash-Q8_0.gguf",
+        )
+        self.assertEqual(
+            urls[hy4_gguf.VISION_FILE],
+            f"https://huggingface.co/{hy4_gguf.GSQ_RCO_REPO}/resolve/{hy4_gguf.GSQ_RCO_REVISION}/{hy4_gguf.VISION_FILE}",
+        )
+        # Shared BF16 Engram deduplication: local alias ngram.gguf links cleanly to Hy4.1-flash-Engram-BF16.gguf
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            engram_blob = make_engram_gguf(30)
+            engram_sha = hashlib.sha256(engram_blob).hexdigest()
+            alias_p = folder / "ngram.gguf"
+            alias_p.write_bytes(engram_blob)
+            deduped = hy4_gguf.deduplicate_gsq_engram(
+                folder, verify=True, expected_bytes=len(engram_blob), expected_sha256=engram_sha
             )
-            self.assertEqual(
-                urls["ngram.gguf"],
-                "https://huggingface.co/OfficialOrg/Hy4.1-Flash-GSQ-RCO/resolve/0123456789abcdef0123456789abcdef01234567/ngram.gguf",
-            )
-            self.assertIn(hy4_gguf.DFLY_FILE, urls)
-            self.assertIn(hy4_gguf.VISION_FILE, urls)
+            target = folder / hy4_gguf.GSQ_RCO_ENGRAM_FILE
+            self.assertEqual(deduped, target)
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), engram_blob)
 
     def test_gsq_rco_fit_across_linux_windows_mac_and_dgx_spark(self):
-        # 1. DGX Spark (128 GB UMA Linux): all 4 trunks fit 100% in UMA; 126.72 GB BF16 ngram.gguf streams cleanly from NVMe/hybrid cache
+        # 1. DGX Spark (128 GB UMA Linux): all 4 trunks fit 100% in UMA; 126.72 GB BF16 Engram streams cleanly from NVMe/hybrid cache
         for b in hy4_gguf.GSQ_RCO_ORDER:
             fit = hy4_gguf.gsq_rco_fit(b, 128.0, unified=True, platform="linux")
             self.assertEqual(fit["trunk_mode"], "full_memory", b)
             self.assertEqual(fit["trunk_ssd_gib"], 0.0, b)
             self.assertEqual(fit["vision_mode"], "gpu")
             self.assertIn(fit["engram_tier"], ("ssd_async", "hybrid_cache_ssd"))
-        self.assertEqual(hy4_gguf.recommend_gsq_rco(128.0, unified=True, platform="linux")["build"], "GSQ-RCO-3.5")
+        self.assertEqual(hy4_gguf.recommend_gsq_rco(128.0, unified=True, platform="linux")["build"], "GSQ-RCO-Q3_K")
 
         # 2. Apple Silicon Mac 256 GB UMA: trunk + entire 118 GiB BF16 Engram fit RAM-resident!
         mac256 = hy4_gguf.gsq_rco_fit("GSQ-RCO-3.5", 256.0, unified=True, platform="darwin")
+        self.assertEqual(mac256["build"], "GSQ-RCO-Q3_K")
         self.assertEqual(mac256["trunk_mode"], "full_memory")
         self.assertEqual(mac256["engram_tier"], "ram_resident")
 
-        # 3. Apple Silicon Mac 64 GB UMA: 2.25.gguf (41.36 GiB) fits in memory; 3.5.gguf spills
-        self.assertEqual(hy4_gguf.recommend_gsq_rco(64.0, unified=True, platform="darwin")["build"], "GSQ-RCO-2.25")
-        mac64_35 = hy4_gguf.gsq_rco_fit("GSQ-RCO-3.5", 64.0, unified=True, platform="darwin")
+        # 3. Apple Silicon Mac 64 GB UMA: IQ2_XXS (41.36 GiB) fits in memory; Q3_K spills
+        self.assertEqual(hy4_gguf.recommend_gsq_rco(64.0, unified=True, platform="darwin")["build"], "GSQ-RCO-IQ2_XXS")
+        mac64_35 = hy4_gguf.gsq_rco_fit("GSQ-RCO-Q3_K", 64.0, unified=True, platform="darwin")
         self.assertGreater(mac64_35["trunk_ssd_gib"], 0.0)
 
-        # 4. Windows 64 GB RAM + 16 GB VRAM: CPU Vision (0 VRAM), 2.75.gguf fits cleanly, Engram async NVMe
-        win64 = hy4_gguf.gsq_rco_fit("GSQ-RCO-2.75", 64.0, 16.0, unified=False, platform="win32")
+        # 4. Windows 64 GB RAM + 16 GB VRAM: CPU Vision (0 VRAM), IQ2_S fits cleanly, Engram async NVMe
+        win64 = hy4_gguf.gsq_rco_fit("GSQ-RCO-IQ2_S", 64.0, 16.0, unified=False, platform="win32")
         self.assertEqual(win64["vision_mode"], "cpu")
         self.assertEqual(win64["trunk_mode"], "full_memory")
         self.assertEqual(win64["engram_tier"], "ssd_async")
 
-        # 5. Linux 64 GB RAM + 32 GB VRAM (e.g. RTX 5090 / Arc Pro B70): GPU Vision, 3.5.gguf fits VRAM+RAM with 0 trunk SSD spill
-        lin_32 = hy4_gguf.gsq_rco_fit("GSQ-RCO-3.5", 64.0, 32.0, unified=False, platform="linux")
+        # 5. Linux 64 GB RAM + 32 GB VRAM (e.g. RTX 5090 / Arc Pro B70): GPU Vision, Q3_K fits VRAM+RAM with 0 trunk SSD spill
+        lin_32 = hy4_gguf.gsq_rco_fit("GSQ-RCO-Q3_K", 64.0, 32.0, unified=False, platform="linux")
         self.assertEqual(lin_32["vision_mode"], "gpu")
         self.assertEqual(lin_32["trunk_mode"], "full_memory")
         self.assertGreater(lin_32["trunk_vram_gib"], 20.0)
@@ -822,8 +862,8 @@ class VerifierRegressionTests(unittest.TestCase):
 
     def test_plan_import_renamed_44gb_2_25_trunk_with_127gb_ngram_stays_2_25_on_folder_and_file(self):
         cases = (
-            ("my_renamed_225_trunk.gguf", 44_410_000_000, "GSQ-RCO-2.25"),
-            ("my_renamed_275_trunk.gguf", 54_100_000_000, "GSQ-RCO-2.75"),
+            ("my_renamed_225_trunk.gguf", 44_410_000_000, "GSQ-RCO-IQ2_XXS"),
+            ("my_renamed_275_trunk.gguf", 54_100_000_000, "GSQ-RCO-IQ2_S"),
         )
         for fname, trunk_vsize, want_model in cases:
             with self.subTest(fname=fname), tempfile.TemporaryDirectory() as d:
@@ -935,7 +975,7 @@ class VerifierRegressionTests(unittest.TestCase):
                 with mock.patch.object(models, "hy4_gguf_runs_here", return_value=True):
                     plan = models.plan_import(str(root))
                     self.assertEqual(plan["issues"], [])
-                    self.assertEqual(plan["candidate_selection"]["model"], "GSQ-RCO-2.25")
+                    self.assertEqual(plan["candidate_selection"]["model"], "GSQ-RCO-IQ2_XXS")
                     scan_res = model_scan.scan(root)
                     roles = {f["name"]: f["role"] for f in scan_res["files"]}
                     self.assertEqual(roles[fname], "mtp")
@@ -999,15 +1039,18 @@ class VerifierRegressionTests(unittest.TestCase):
             ngram.write_bytes(make_engram_gguf(30))
             dfly_bf16.write_bytes(make_dfly_gguf(30))
 
-            # Lone dfly-BF16.gguf is NEVER auto-selected (owner rule).
+            # Lone dfly-BF16.gguf and dfly-Hy4.1-flash-BF16.gguf are NEVER auto-selected (owner rule).
+            dfly_ista_bf16 = root / "dfly-Hy4.1-flash-BF16.gguf"
+            dfly_ista_bf16.write_bytes(make_dfly_gguf(30))
             self.assertIsNone(hy4_gguf.find_local_dfly(root, exclude=trunk))
-            # Adding dfly-Q8_0.gguf auto-selects dfly-Q8_0.gguf (never dfly-BF16.gguf).
-            dfly_q8 = root / "dfly-Q8_0.gguf"
+            # Adding dfly-Hy4.1-flash-Q8_0.gguf auto-selects it (never BF16).
+            dfly_q8 = root / "dfly-Hy4.1-flash-Q8_0.gguf"
             dfly_q8.write_bytes(make_dfly_gguf(8))
             self.assertEqual(hy4_gguf.find_local_dfly(root, exclude=trunk).resolve(), dfly_q8.resolve())
-            # Companion download catalog only contains Q8_0 (never BF16).
+            # Companion & GSQ-RCO download catalogs ONLY contain Q8_0 DFly (never BF16).
             self.assertEqual(hy4_gguf.DFLY_FILE, "Hy4.1-flash-DFly2.1-Q8_0.gguf")
-            self.assertFalse(any("bf16" in k.lower() and "dfly" in k.lower() for k in hy4_gguf.COMPANION_FILES))
+            self.assertEqual(hy4_gguf.GSQ_RCO_DFLY_FILE, "dfly-Hy4.1-flash-Q8_0.gguf")
+            self.assertFalse(any("bf16" in k.lower() and "dfly" in k.lower() for k in hy4_gguf.pins()))
 
             # HIP --set flag translation (--temp -> --temperature, --conversation-cache-mib -> --conversation-cache-gib) and guard
             hip_exe = root / "strata-hy4"
@@ -1061,7 +1104,7 @@ class VerifierRegressionTests(unittest.TestCase):
             ns_225 = parser.parse_args(["launch", "--family", "hy4-flash", "--model-path", str(trunk)])
             s_225, _ = launch_cmd.settings_from_args(ns_225, catalog(root=root))
             self.assertEqual(s_225.family, "hy4-flash")
-            self.assertEqual(s_225.model, "GSQ-RCO-2.25")
+            self.assertEqual(s_225.model, "GSQ-RCO-IQ2_XXS")
             iq2_file = root / "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf"
             iq2_file.write_bytes(make_hy41_trunk((16, 18)))
             ns_iq2 = parser.parse_args(["launch", "--family", "hy4-flash", "--model-path", str(iq2_file)])
@@ -1081,6 +1124,134 @@ class VerifierRegressionTests(unittest.TestCase):
             with mock.patch.object(hy4_flash, "missing_pack", return_value=[]):
                 cfg_k = hy4_flash.config(s_none_k, HERE)
             self.assertEqual(cfg_k["args"][cfg_k["args"].index("--draft-max") + 1], "5")
+
+
+class OfficialGsqRcoFetchDedupDeleteTests(unittest.TestCase):
+    """End-to-end tests for official ISTA-DASLab GSQ-RCO fetch, Engram dedup + .done fast path,
+    MS_UNAVAILABLE_REPOS + HF_ENDPOINT, safe shared deletion, and install_hy4_flash_gguf launch args."""
+
+    def test_hy4_gguf_fetch_dedups_engram_honors_hf_endpoint_and_blocks_modelscope(self):
+        import setup
+
+        engram_blob = make_engram_gguf(30)
+        engram_sha = hashlib.sha256(engram_blob).hexdigest()
+        trunk1_blob = make_hy41_trunk((41, 16, 17, 22, 18))
+        trunk1_sha = hashlib.sha256(trunk1_blob).hexdigest()
+        trunk2_blob = make_hy41_trunk((41, 16, 17, 22, 18, 21))
+        trunk2_sha = hashlib.sha256(trunk2_blob).hexdigest()
+        dfly_blob = make_dfly_gguf(8)
+        dfly_sha = hashlib.sha256(dfly_blob).hexdigest()
+        vis_blob = make_mmproj_gguf()
+        vis_sha = hashlib.sha256(vis_blob).hexdigest()
+
+        fake_blobs = {
+            "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf": trunk1_blob,
+            "Hy4.1-flash-GSQ-RCO-IQ2_S.gguf": trunk2_blob,
+            hy4_gguf.GSQ_RCO_ENGRAM_FILE: engram_blob,
+            hy4_gguf.GSQ_RCO_DFLY_FILE: dfly_blob,
+            hy4_gguf.VISION_FILE: vis_blob,
+        }
+        fake_pins = {k: (len(v), hashlib.sha256(v).hexdigest()) for k, v in fake_blobs.items()}
+
+        # ModelScope MUST stay disabled for ISTA-DASLab GSQ-RCO while HF_ENDPOINT rehosts cleanly.
+        for fname in ("Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf", hy4_gguf.GSQ_RCO_ENGRAM_FILE, hy4_gguf.GSQ_RCO_DFLY_FILE):
+            url = hy4_gguf.url_of(fname)
+            self.assertIsNone(setup.ms_file(url), fname)
+            with mock.patch.dict(os.environ, {"HF_ENDPOINT": "https://hf-mirror.com"}, clear=False):
+                self.assertTrue(setup.hf_rehost(url).startswith("https://hf-mirror.com/ISTA-DASLab/"), fname)
+
+        downloaded: list[str] = []
+
+        def fake_download(url: str, dst: Path, label: str = "") -> None:
+            downloaded.append(dst.name)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(fake_blobs[dst.name])
+
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            args = argparse.Namespace(gguf_dir=None, vision="auto", drafter=None, mtp=None)
+            with mock.patch.object(hy4_gguf, "pins", return_value=fake_pins), \
+                 mock.patch.object(setup, "download", side_effect=fake_download):
+                # 1st build fetches trunk + Engram + Q8 DFly + Vision
+                for fname in hy4_gguf.files_of("GSQ-RCO-IQ2_XXS", vision=True, dfly=True):
+                    p = setup.hy4_gguf_fetch(args, fname, folder, own=False, build="GSQ-RCO-IQ2_XXS")
+                    self.assertTrue(p.is_file())
+                self.assertEqual(downloaded.count(hy4_gguf.GSQ_RCO_ENGRAM_FILE), 1)
+
+                # 2nd build deduplicates the verified BF16 Engram using its .done mark without re-hashing or re-downloading!
+                with mock.patch.object(hy4_gguf, "file_sha256", side_effect=AssertionError("must use .done mark")):
+                    p2 = setup.hy4_gguf_fetch(args, hy4_gguf.GSQ_RCO_ENGRAM_FILE, folder, own=False, build="GSQ-RCO-IQ2_S")
+                self.assertEqual(p2, folder / hy4_gguf.GSQ_RCO_ENGRAM_FILE)
+                self.assertEqual(downloaded.count(hy4_gguf.GSQ_RCO_ENGRAM_FILE), 1)
+
+            # In --gguf-dir (own=True) mode, local alias `ngram.gguf` satisfies Hy4.1-flash-Engram-BF16.gguf cleanly
+            own_dir = Path(d) / "own"
+            own_dir.mkdir()
+            (own_dir / "ngram.gguf").write_bytes(engram_blob)
+            with mock.patch.object(hy4_gguf, "pins", return_value=fake_pins):
+                got_alias = setup.hy4_gguf_fetch(args, hy4_gguf.GSQ_RCO_ENGRAM_FILE, own_dir, own=True, build="GSQ-RCO-IQ2_XXS")
+            self.assertEqual(got_alias.name, "ngram.gguf")
+
+    def test_model_delete_preserves_shared_gsq_engram_dfly_and_vision_until_last_build_removed(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            mdir = data / "models" / "hy4-flash"
+            mdir.mkdir(parents=True)
+            t1 = mdir / "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf"
+            t2 = mdir / "Hy4.1-flash-GSQ-RCO-IQ2_S.gguf"
+            engram = mdir / hy4_gguf.GSQ_RCO_ENGRAM_FILE
+            dfly = mdir / hy4_gguf.GSQ_RCO_DFLY_FILE
+            vis = mdir / hy4_gguf.VISION_FILE
+            t1.write_bytes(make_hy41_trunk((41, 16)))
+            t2.write_bytes(make_hy41_trunk((41, 16, 18)))
+            engram.write_bytes(make_engram_gguf(30))
+            dfly.write_bytes(make_dfly_gguf(8))
+            vis.write_bytes(make_mmproj_gguf())
+
+            p1 = data / "packs" / "hy4-flash-gsq-rco-iq2_xxs"
+            p2 = data / "packs" / "hy4-flash-gsq-rco-iq2_s"
+            p1.mkdir(parents=True)
+            p2.mkdir(parents=True)
+            (p1 / "index.txt").write_text("ok", encoding="utf-8")
+            (p2 / "index.txt").write_text("ok", encoding="utf-8")
+
+            c1 = data / "strata-hy4-flash-gsq-rco-iq2_xxs.json"
+            c2 = data / "strata-hy4-flash-gsq-rco-iq2_s.json"
+            for cfg_p, trunk, pack, bname in (
+                (c1, t1, p1, "GSQ-RCO-IQ2_XXS"),
+                (c2, t2, p2, "GSQ-RCO-IQ2_S"),
+            ):
+                cfg_p.write_text(json.dumps({
+                    "arch": "hy4-flash",
+                    "model": bname,
+                    "hy4_gguf_build": bname,
+                    "hy4_engram": str(engram),
+                    "hy4_dfly": str(dfly),
+                    "hy4_vision": str(vis),
+                    "args": [
+                        "--native", str(trunk),
+                        "--pack", str(pack),
+                        "--engram", str(engram),
+                        "--draft", "dfly",
+                        "--draft-model", str(dfly),
+                        "--vision-shard", str(vis),
+                    ],
+                }), encoding="utf-8")
+
+            # Deleting build 1 while build 2 still exists MUST keep Engram, Q8 DFly, and Vision untouched!
+            plan_one = model_delete.plan_delete(c1, all_configs=[c1, c2], managed_roots=[data])
+            remove_names = {Path(x).name for x in plan_one["disk_files"]}
+            shared_names = {Path(x).name for x in plan_one["kept_shared"]}
+            self.assertIn(t1.name, remove_names)
+            self.assertNotIn(engram.name, remove_names)
+            self.assertNotIn(dfly.name, remove_names)
+            self.assertNotIn(vis.name, remove_names)
+            self.assertTrue({engram.name, dfly.name, vis.name}.issubset(shared_names), shared_names)
+
+            # Deleting build 2 when it is the SOLE remaining config removes trunk + Engram + Q8 DFly + Vision cleanly.
+            plan_last = model_delete.plan_delete(c2, all_configs=[c2], managed_roots=[data])
+            last_remove = {Path(x).name for x in plan_last["disk_files"]}
+            self.assertTrue({t2.name, engram.name, dfly.name, vis.name}.issubset(last_remove), last_remove)
 
 
 if __name__ == "__main__":
