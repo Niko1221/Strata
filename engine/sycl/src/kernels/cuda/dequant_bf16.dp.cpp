@@ -302,7 +302,7 @@ template <typename T>
 class DequantQ8SoaKernel;
 
 template <typename T>
-void launch_q8_soa(const void* blocks, int64_t row0, int64_t rows, int64_t cols, T* out, void* stream, int64_t ld = 0) {
+void launch_q8_soa(const void* blocks, size_t scale_offset, int64_t row0, int64_t rows, int64_t cols, T* out, void* stream, int64_t ld = 0) {
     if (rows <= 0 || cols <= 0 || cols % 32 != 0) return;
     if (ld <= 0) ld = cols;
     const int64_t gpr = cols / 32;
@@ -319,9 +319,11 @@ void launch_q8_soa(const void* blocks, int64_t row0, int64_t rows, int64_t cols,
             const int64_t kb = g % gpr;
             const int64_t row = row0 + lr;
             const int64_t r = row & 15;
-            const uint8_t* tile = base + ((size_t) (row >> 4) * (size_t) gpr + (size_t) kb) * 544;
-            const float d = static_cast<float>(reinterpret_cast<const sycl::half*>(tile)[r]);
-            const int32_t* qs32 = reinterpret_cast<const int32_t*>(tile + 32);
+            const size_t tile = size_t(row >> 4) * size_t(gpr) + size_t(kb);
+            const uint8_t* scales = base + (scale_offset ? scale_offset + tile * 32 : tile * 544);
+            const uint8_t* codes = base + (scale_offset ? tile * 512 : tile * 544 + 32);
+            const float d = static_cast<float>(reinterpret_cast<const sycl::half*>(scales)[r]);
+            const int32_t* qs32 = reinterpret_cast<const int32_t*>(codes);
             T* dst = out + (size_t) lr * (size_t) ld + (size_t) kb * 32;
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
@@ -337,8 +339,9 @@ void launch_q8_soa(const void* blocks, int64_t row0, int64_t rows, int64_t cols,
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream) {
-    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks)) {
-        launch_q8_soa<uint16_t>(blocks, row0, rows, cols, out, stream);
+    size_t scale_offset = 0;
+    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks, &scale_offset)) {
+        launch_q8_soa<uint16_t>(blocks, scale_offset, row0, rows, cols, out, stream);
         return;
     }
     launch<uint16_t>(ggml_type, blocks, row0, rows, cols, out, stream);
@@ -346,8 +349,9 @@ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows,
 
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
-    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks)) {
-        launch_q8_soa<H16>(blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream);
+    size_t scale_offset = 0;
+    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks, &scale_offset)) {
+        launch_q8_soa<H16>(blocks, scale_offset, row0, rows, cols, reinterpret_cast<H16*>(out), stream);
         return;
     }
     if (iq_only(ggml_type)) {
@@ -363,8 +367,9 @@ bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t row
     int be = 0, bb = 0;
     if (iq_only(ggml_type) || !geometry(ggml_type, be, bb) || cols % be != 0 || rows <= 0 || ld < cols || ld % 8 != 0)
         return false;
-    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks)) {
-        launch_q8_soa<H16>(blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream, ld);
+    size_t scale_offset = 0;
+    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks, &scale_offset)) {
+        launch_q8_soa<H16>(blocks, scale_offset, row0, rows, cols, reinterpret_cast<H16*>(out), stream, ld);
         return true;
     }
     launch<H16>(ggml_type, blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream, ld);
@@ -372,8 +377,9 @@ bool dequant_f16_ld(int ggml_type, const void* blocks, int64_t row0, int64_t row
 }
 
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream) {
-    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks)) {
-        launch_q8_soa<float>(blocks, row0, rows, cols, out, stream);
+    size_t scale_offset = 0;
+    if (ggml_type == 8 && b60_has_mtp_q8_cache(blocks, &scale_offset)) {
+        launch_q8_soa<float>(blocks, scale_offset, row0, rows, cols, out, stream);
         return;
     }
     if (iq_only(ggml_type)) {
