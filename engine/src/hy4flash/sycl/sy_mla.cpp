@@ -664,19 +664,25 @@ static void vup_sk_t(const uint8_t* W_kvb, const half* ctx, const float* gate, h
 }
 
 // ---- Scalar FMA Flash-MLA (exact batch-invariant decode/verify + non-XMX fallback) ----
-template <int TKT>
+// Short BMG windows reuse the half queries in cache, leaving room for more
+// workgroups in SLM. In multi-row windows a work item owns two V columns
+// and reuses K across twice as many heads. Keep the per-head FMA sequence.
+template <int TKT, int DirectCols = 0>
 static void attend_t(const half* qa, const half* cache, const float* sinks, half* ctx, const MlaAttnArgs& a_in,
                      const StepParams* d_step, bool use_dfly_a, float* part, int S, int tps) {
-    constexpr int HPT = TKT / 32;
+    constexpr int C = DirectCols ? DirectCols : 1;
+    constexpr int WG = MLA_KV_LORA / C;
+    constexpr int HPT = TKT / 32 * C;
+    static_assert(WG >= HG * 16 && WG / TKT * HPT == HG);
     constexpr int KPL = TKT / 16;
     const int NHG = a_in.NH / HG;
     Q().submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> sq(HG * MLA_ROW, h);
+        sycl::local_accessor<float, 1> sq(DirectCols ? 1 : HG * MLA_ROW, h);
         sycl::local_accessor<float, 1> sS(HG * TKT, h);
         sycl::local_accessor<float, 1> sPt(TKT * HG, h);
         sycl::local_accessor<int, 1> sSlot(TKT, h);
         sycl::local_accessor<float, 1> sm(HG, h), sl(HG, h), sc(HG, h);
-        h.parallel_for(sycl::nd_range<3>(sycl::range<3>(a_in.M, S, (size_t)NHG * 512), sycl::range<3>(1, 1, 512)), [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+        h.parallel_for(sycl::nd_range<3>(sycl::range<3>(a_in.M, S, (size_t)NHG * WG), sycl::range<3>(1, 1, WG)), [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
             MlaAttnArgs a = a_in;
             if (d_step) a.p0 = use_dfly_a ? d_step->a : d_step->p0;
             const TreePos tp = (!use_dfly_a && d_step && d_step->tree_on) ? d_step->tree : a_in.tree;
@@ -687,9 +693,9 @@ static void attend_t(const half* qa, const half* cache, const float* sinks, half
             float* sqp = sq.get_multi_ptr<sycl::access::decorated::no>().get_raw();
             float* sSp = sS.get_multi_ptr<sycl::access::decorated::no>().get_raw();
             float* sPp = sPt.get_multi_ptr<sycl::access::decorated::no>().get_raw();
-            {
-                const half* qbase = qa + ((size_t)t * a.NH + hg * HG) * MLA_ROW;
-                for (int e = tid * 8; e < HG * MLA_ROW; e += 512 * 8) {
+            const half* qbase = qa + ((size_t)t * a.NH + hg * HG) * MLA_ROW;
+            if constexpr (!DirectCols) {
+                for (int e = tid * 8; e < HG * MLA_ROW; e += WG * 8) {
                     float f[8];
                     ldh8(qbase + e, f);
 #pragma unroll
@@ -709,9 +715,7 @@ static void attend_t(const half* qa, const half* cache, const float* sinks, half
                 sm[tid] = sp == 0 ? sinks[hg * HG + tid] : NEG;
                 sl[tid] = sp == 0 ? 1.0f : 0.0f;
             }
-            float acc[HG];
-#pragma unroll
-            for (int r = 0; r < HG; ++r) acc[r] = 0.f;
+            float acc[HG][C]{};
             sycl::group_barrier(grp);
             const int kk = tid & (TKT - 1), hgrp = tid / TKT;
             for (int tile = tile0; tile < tile1; ++tile) {
@@ -724,15 +728,23 @@ static void attend_t(const half* qa, const half* cache, const float* sinks, half
                 float s[HPT];
 #pragma unroll
                 for (int i = 0; i < HPT; ++i) s[i] = 0.f;
-                const float* qrow = sqp + (size_t)(hgrp * HPT) * MLA_ROW;
+                const int qstart = hgrp * HPT * MLA_ROW;
 #pragma unroll 2
                 for (int d = 0; d < MLA_ROW; d += 8) {
                     float kf[8];
                     ldh8(kr + d, kf);
 #pragma unroll
                     for (int i = 0; i < HPT; ++i) {
-                        const vf4 q0 = *reinterpret_cast<const vf4*>(qrow + (size_t)i * MLA_ROW + d);
-                        const vf4 q1 = *reinterpret_cast<const vf4*>(qrow + (size_t)i * MLA_ROW + d + 4);
+                        const int off = qstart + i * MLA_ROW + d;
+                        vf4 q0, q1;
+                        if constexpr (DirectCols) {
+                            const vh8 v = *reinterpret_cast<const vh8*>(qbase + off);
+                            q0 = v.lo().convert<float>();
+                            q1 = v.hi().convert<float>();
+                        } else {
+                            q0 = *reinterpret_cast<const vf4*>(sqp + off);
+                            q1 = *reinterpret_cast<const vf4*>(sqp + off + 4);
+                        }
                         s[i] += q0[0] * kf[0] + q0[1] * kf[1] + q0[2] * kf[2] + q0[3] * kf[3] + q1[0] * kf[4] + q1[1] * kf[5] + q1[2] * kf[6] + q1[3] * kf[7];
                     }
                 }
@@ -772,28 +784,51 @@ static void attend_t(const half* qa, const half* cache, const float* sinks, half
                 }
                 sycl::group_barrier(grp);
 #pragma unroll
-                for (int r = 0; r < HG; ++r) acc[r] *= sc[r];
+                for (int r = 0; r < HG; ++r) {
+#pragma unroll
+                    for (int u = 0; u < C; ++u) acc[r][u] *= sc[r];
+                }
+#pragma clang loop unroll_count(DirectCols ? 4 : 1)
                 for (int j = 0; j < cnt; ++j) {
                     const int sl_ = sSlot[j];
-                    const float v = (float)cache[(size_t)sl_ * MLA_ROW + tid];
+                    const half* value = cache + (size_t)sl_ * MLA_ROW + tid * C;
+                    float v[C];
+                    if constexpr (C == 2) {
+                        const vh2 pair = *reinterpret_cast<const vh2*>(value);
+                        v[0] = float(pair[0]);
+                        v[1] = float(pair[1]);
+                    } else {
+                        v[0] = float(*value);
+                    }
 #pragma unroll
                     for (int g = 0; g < 4; ++g) {
                         const vf4 p4 = *reinterpret_cast<const vf4*>(sPp + j * HG + g * 4);
-                        acc[g * 4 + 0] += p4[0] * v;
-                        acc[g * 4 + 1] += p4[1] * v;
-                        acc[g * 4 + 2] += p4[2] * v;
-                        acc[g * 4 + 3] += p4[3] * v;
+#pragma unroll
+                        for (int u = 0; u < C; ++u) {
+                            acc[g * 4 + 0][u] += p4[0] * v[u];
+                            acc[g * 4 + 1][u] += p4[1] * v[u];
+                            acc[g * 4 + 2][u] += p4[2] * v[u];
+                            acc[g * 4 + 3][u] += p4[3] * v[u];
+                        }
                     }
                 }
-                sycl::group_barrier(grp);
+                // Only the next tile can overwrite the shared probabilities.
+                if (!DirectCols || tile + 1 < tile1) sycl::group_barrier(grp);
             }
             if (S == 1) {
 #pragma unroll
-                for (int r = 0; r < HG; ++r) ctx[((size_t)t * a.NH + hg * HG + r) * MLA_KV_LORA + tid] = (half)(acc[r] / sl[r]);
+                for (int r = 0; r < HG; ++r) {
+                    half* dst = ctx + ((size_t)t * a.NH + hg * HG + r) * MLA_KV_LORA + tid * C;
+#pragma unroll
+                    for (int u = 0; u < C; ++u) dst[u] = half(acc[r][u] / sl[r]);
+                }
             } else {
                 float* base = part + ((size_t)(t * NHG + hg) * S + sp) * PART_STRIDE;
 #pragma unroll
-                for (int r = 0; r < HG; ++r) base[r * MLA_KV_LORA + tid] = acc[r];
+                for (int r = 0; r < HG; ++r) {
+#pragma unroll
+                    for (int u = 0; u < C; ++u) base[r * MLA_KV_LORA + tid * C + u] = acc[r][u];
+                }
                 if (tid < HG) {
                     base[HG * MLA_KV_LORA + tid] = sm[tid];
                     base[HG * MLA_KV_LORA + HG + tid] = sl[tid];
@@ -1220,16 +1255,17 @@ static void attend_xmx_mq(const half* qa, const half* cache, const float* sinks,
 
 // ---- Xe2 Battlemage SG=16 Tiled XMX Flash-MLA (8x16x16 DPAS for both Q@K^T and P@V, in-SLM V transpose) ----
 #ifdef HY4S_ENABLE_SG16_XMX
+template <bool Pipelined>
 static void attend_xmx_sg16(const half* qa, const half* cache, const float* sinks, half* ctx, const MlaAttnArgs& a_in,
                             const StepParams* d_step, bool use_dfly_a, float* part, int S, int tps) {
     constexpr int TKT = 64;
     const int NHG = a_in.NH / HG;
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<half, 1> sQ(HG * MLA_ROW, h);       // 18 KiB
-        sycl::local_accessor<half, 1> sKV(TKT * 64, h);          // 8 KiB VNNI-2 [32][128]
+        sycl::local_accessor<half, 1> sKV((Pipelined ? 2 : 1) * TKT * 64, h);
         sycl::local_accessor<float, 1> sS(HG * TKT, h);          // 4 KiB scores [16][64]
         sycl::local_accessor<half, 1> sP(HG * TKT, h);           // 2 KiB probs [16][64]
-        sycl::local_accessor<float, 1> sTmp(8 * 128, h);         // 4 KiB (8 SG16 x 8x16)
+        sycl::local_accessor<float, 1> sTmp(Pipelined ? 1 : 8 * 128, h);
         sycl::local_accessor<int, 1> sSlot(TKT, h);
         sycl::local_accessor<float, 1> sm(HG, h), sl(HG, h), sc(HG, h);
         h.parallel_for(sycl::nd_range<3>(sycl::range<3>(a_in.M, S, (size_t)NHG * 128), sycl::range<3>(1, 1, 128)), [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -1247,7 +1283,7 @@ static void attend_xmx_sg16(const half* qa, const half* cache, const float* sink
             half* skv_ptr = &sKV[0];
             float* sS_ptr = &sS[0];
             half* sP_ptr = &sP[0];
-            float* my_tmp = &sTmp[sgi * 128];
+            float* my_tmp = &sTmp[Pipelined ? 0 : sgi * 128];
 
             auto sQ_mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sq_ptr);
             auto sKV_mp = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(skv_ptr);
@@ -1300,9 +1336,13 @@ static void attend_xmx_sg16(const half* qa, const half* cache, const float* sink
                 const int my_slot = sSlot[k_row];
                 const bool k_valid = (k_row < cnt);
 
+                // Once every subgroup has published tile i+1, all readers
+                // of i are finished. Reuse that bank for i+2. The score
+                // barrier below also retires the final K tile before V.
                 for (int d0 = 0; d0 < MLA_ROW; d0 += 64) {
+                    const int bank = Pipelined ? ((d0 / 64) & 1) * 32 * 128 : 0;
                     const half* kr = cache + (size_t)my_slot * MLA_ROW + d0 + d_half * 32;
-                    half* dst = skv_ptr + (d_half * 16) * 128 + k_row * 2;
+                    half* dst = skv_ptr + bank + (d_half * 16) * 128 + k_row * 2;
                     if (k_valid) {
 #pragma unroll
                         for (int q = 0; q < 4; ++q) {
@@ -1321,10 +1361,10 @@ static void attend_xmx_sg16(const half* qa, const half* cache, const float* sink
 #pragma unroll
                     for (int s = 0; s < 4; ++s) {
                         xm::joint_matrix_load(sg, ma, sQ_mp + (size_t)(h_tile * 8) * MLA_ROW + d0 + s * 16, (size_t)MLA_ROW);
-                        xm::joint_matrix_load(sg, mb, sKV_mp + (size_t)(s * 8) * 128 + (size_t)kc_tile * 32, (size_t)128);
+                        xm::joint_matrix_load(sg, mb, sKV_mp + bank + (size_t)(s * 8) * 128 + (size_t)kc_tile * 32, (size_t)128);
                         xm::joint_matrix_mad(sg, mc, ma, mb, mc);
                     }
-                    sycl::group_barrier(grp);
+                    if constexpr (!Pipelined) sycl::group_barrier(grp);
                 }
 
                 xm::joint_matrix_store(sg, mc, sS_mp + (size_t)(h_tile * 8) * TKT + kc_tile * 16, (size_t)TKT, xm::layout::row_major);
@@ -1371,7 +1411,14 @@ static void attend_xmx_sg16(const half* qa, const half* cache, const float* sink
                 const int sl0 = sSlot[k0_v], sl1 = sSlot[k1_v];
                 const bool v0_ok = k0_v < cnt, v1_ok = k1_v < cnt;
 
+                // All eight V column blocks use the same probabilities.
+                // Keep the four 16-wide fragments across the column loop.
+                xm::joint_matrix<sycl::sub_group, half, xm::use::a, 8, 16, xm::layout::row_major> prob[4];
+#pragma unroll
+                for (int s = 0; s < 4; ++s)
+                    xm::joint_matrix_load(sg, prob[s], sP_mp + (size_t)(h_tile * 8) * TKT + s * 16, (size_t)TKT);
                 for (int cb = 0; cb < 8; ++cb) {
+                    const int bank = Pipelined ? (cb & 1) * 32 * 128 : 0;
                     const int c0 = cb * 64 + cq * 16;
                     vh8 r0a, r0b, r1a, r1b;
                     if (v0_ok) {
@@ -1388,7 +1435,7 @@ static void attend_xmx_sg16(const half* qa, const half* cache, const float* sink
                         r1a = vh8((half)0.f);
                         r1b = vh8((half)0.f);
                     }
-                    half* dst = skv_ptr + kp * 128 + (cq * 16) * 2;
+                    half* dst = skv_ptr + bank + kp * 128 + (cq * 16) * 2;
 #pragma unroll
                     for (int i = 0; i < 8; ++i) *reinterpret_cast<vh2*>(dst + i * 2) = vh2(r0a[i], r1a[i]);
 #pragma unroll
@@ -1398,15 +1445,24 @@ static void attend_xmx_sg16(const half* qa, const half* cache, const float* sink
                     xm::joint_matrix_fill(sg, mc, 0.0f);
 #pragma unroll
                     for (int s = 0; s < 4; ++s) {
-                        xm::joint_matrix_load(sg, ma, sP_mp + (size_t)(h_tile * 8) * TKT + s * 16, (size_t)TKT);
-                        xm::joint_matrix_load(sg, mb, sKV_mp + (size_t)(s * 8) * 128 + (size_t)kc_tile * 32, (size_t)128);
-                        xm::joint_matrix_mad(sg, mc, ma, mb, mc);
+                        xm::joint_matrix_load(sg, mb, sKV_mp + bank + (size_t)(s * 8) * 128 + (size_t)kc_tile * 32, (size_t)128);
+                        xm::joint_matrix_mad(sg, mc, prob[s], mb, mc);
                     }
-                    xm::joint_matrix_store(sg, mc, tmp_mp, (size_t)16, xm::layout::row_major);
-                    sycl::group_barrier(sg);
+                    if constexpr (Pipelined) {
+                        // On Xe2 each lane of the SG16 8x16 accumulator
+                        // owns one column. Fold directly in registers.
+                        int r = 0;
+                        xm::joint_matrix_apply(sg, mc, [&](float& v) {
+                            o_reg[cb][r] = o_reg[cb][r] * corrs[r] + v;
+                            ++r;
+                        });
+                    } else {
+                        xm::joint_matrix_store(sg, mc, tmp_mp, (size_t)16, xm::layout::row_major);
+                        sycl::group_barrier(sg);
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) o_reg[cb][r] = o_reg[cb][r] * corrs[r] + my_tmp[r * 16 + lane];
-                    sycl::group_barrier(grp);
+                        for (int r = 0; r < 8; ++r) o_reg[cb][r] = o_reg[cb][r] * corrs[r] + my_tmp[r * 16 + lane];
+                        sycl::group_barrier(grp);
+                    }
                 }
             }
 
@@ -1436,6 +1492,7 @@ static void attend_xmx_sg16(const half* qa, const half* cache, const float* sink
 }
 
 // ---- Multi-Query Tiled XMX Flash-MLA for Xe2 Battlemage SG=16 (4 queries x 16 heads = 64 rows per WG, 512 thr = 32 SG16) ----
+template <bool Pipelined>
 static void attend_xmx_mq_sg16(const half* qa, const half* cache, const float* sinks, half* ctx, const MlaAttnArgs& a_in) {
     constexpr int TKT = 64;
     constexpr int KV_LD = 136;
@@ -1443,7 +1500,7 @@ static void attend_xmx_mq_sg16(const half* qa, const half* cache, const float* s
     const int nqb = (a_in.M + 3) / 4;
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<half, 1> sQP(64 * 64, h);
-        sycl::local_accessor<half, 1> sKV(32 * KV_LD, h);
+        sycl::local_accessor<half, 1> sKV((Pipelined ? 64 : 32) * KV_LD, h);
         sycl::local_accessor<float, 1> sS(64 * 64, h);  // 16 KiB: reused as 32 * 128 sTmp in Phase 3!
         sycl::local_accessor<int, 1> sSlot(TKT, h);
         sycl::local_accessor<float, 1> sm(64, h), sl(64, h), sc(64, h);
@@ -1511,11 +1568,17 @@ static void attend_xmx_mq_sg16(const half* qa, const half* cache, const float* s
                 const int my_slot = sSlot[k_row];
                 const bool k_valid = (k_row < cnt);
 
+                // Once every subgroup has published tile i+1, all readers
+                // of i are finished. Reuse that bank for i+2. The score
+                // barrier below also retires the final K tile before V.
                 for (int d0 = 0; d0 < MLA_ROW; d0 += 64) {
-                    *reinterpret_cast<vh8*>(sqp + qr_ld * 64 + qc8_ld * 8) =
-                        q_ld_ok ? *reinterpret_cast<const vh8*>(qa + ((size_t)q_ld_t * a.NH + q_ld_h) * MLA_ROW + d0 + qc8_ld * 8) : vh8((half)0.f);
+                    const int bank = Pipelined ? ((d0 / 64) & 1) * 32 * KV_LD : 0;
+                    if constexpr (!Pipelined) {
+                        *reinterpret_cast<vh8*>(sqp + qr_ld * 64 + qc8_ld * 8) =
+                            q_ld_ok ? *reinterpret_cast<const vh8*>(qa + ((size_t)q_ld_t * a.NH + q_ld_h) * MLA_ROW + d0 + qc8_ld * 8) : vh8((half)0.f);
+                    }
                     const vh8 kv = k_valid ? *reinterpret_cast<const vh8*>(cache + (size_t)my_slot * MLA_ROW + d0 + d8 * 8) : vh8((half)0.f);
-                    half* kdst = skv + (d8 * 4) * KV_LD + k_row * 2;
+                    half* kdst = skv + bank + (d8 * 4) * KV_LD + k_row * 2;
                     *reinterpret_cast<vh2*>(kdst + 0 * KV_LD) = vh2(kv[0], kv[1]);
                     *reinterpret_cast<vh2*>(kdst + 1 * KV_LD) = vh2(kv[2], kv[3]);
                     *reinterpret_cast<vh2*>(kdst + 2 * KV_LD) = vh2(kv[4], kv[5]);
@@ -1523,11 +1586,22 @@ static void attend_xmx_mq_sg16(const half* qa, const half* cache, const float* s
                     sycl::group_barrier(grp);
 #pragma unroll
                     for (int s = 0; s < 4; ++s) {
-                        xm::joint_matrix_load(sg, ma, sQP_mp + (size_t)(sg_m * 8) * 64 + s * 16, (size_t)64);
-                        xm::joint_matrix_load(sg, mb, sKV_mp + (size_t)(s * 8) * KV_LD + (size_t)sg_n * 32, (size_t)KV_LD);
+                        if constexpr (Pipelined) {
+                            if (t0 + q_local < a.M) {
+                                const auto* row = qa + (size_t(t0 + q_local) * a.NH + hg * HG + h_half * 8) * MLA_ROW;
+                                const auto input = sycl::address_space_cast<sycl::access::address_space::global_space,
+                                    sycl::access::decorated::no>(row + d0 + s * 16);
+                                xm::joint_matrix_load(sg, ma, input, size_t(MLA_ROW));
+                            } else {
+                                xm::joint_matrix_fill(sg, ma, half(0));
+                            }
+                        } else {
+                            xm::joint_matrix_load(sg, ma, sQP_mp + (size_t)(sg_m * 8) * 64 + s * 16, (size_t)64);
+                        }
+                        xm::joint_matrix_load(sg, mb, sKV_mp + bank + (size_t)(s * 8) * KV_LD + (size_t)sg_n * 32, (size_t)KV_LD);
                         xm::joint_matrix_mad(sg, mc, ma, mb, mc);
                     }
-                    sycl::group_barrier(grp);
+                    if constexpr (!Pipelined) sycl::group_barrier(grp);
                 }
 
                 xm::joint_matrix_store(sg, mc, sS_mp + (size_t)(sg_m * 8) * 64 + sg_n * 16, (size_t)64, xm::layout::row_major);
@@ -1577,11 +1651,18 @@ static void attend_xmx_mq_sg16(const half* qa, const half* cache, const float* s
                 const int sl0 = sSlot[k0_v], sl1 = sSlot[k1_v];
                 const bool v0_ok = k0_v < cnt, v1_ok = k1_v < cnt;
 
+                // All eight V column blocks use the same probabilities.
+                // Keep the four 16-wide fragments across the column loop.
+                xm::joint_matrix<sycl::sub_group, half, xm::use::a, 8, 16, xm::layout::row_major> prob[4];
+#pragma unroll
+                for (int s = 0; s < 4; ++s)
+                    xm::joint_matrix_load(sg, prob[s], sQP_mp + (size_t)(sg_m * 8) * 64 + s * 16, (size_t)64);
                 for (int cb = 0; cb < 8; ++cb) {
+                    const int bank = Pipelined ? (cb & 1) * 32 * KV_LD : 0;
                     const int c0 = cb * 64 + cq_v * 4;
                     const vh4 r0 = v0_ok ? *reinterpret_cast<const vh4*>(cache + (size_t)sl0 * MLA_ROW + c0) : vh4((half)0.f);
                     const vh4 r1 = v1_ok ? *reinterpret_cast<const vh4*>(cache + (size_t)sl1 * MLA_ROW + c0) : vh4((half)0.f);
-                    half* vdst = skv + kp_v * KV_LD + (cq_v * 4) * 2;
+                    half* vdst = skv + bank + kp_v * KV_LD + (cq_v * 4) * 2;
                     *reinterpret_cast<vh2*>(vdst + 0) = vh2(r0[0], r1[0]);
                     *reinterpret_cast<vh2*>(vdst + 2) = vh2(r0[1], r1[1]);
                     *reinterpret_cast<vh2*>(vdst + 4) = vh2(r0[2], r1[2]);
@@ -1591,15 +1672,24 @@ static void attend_xmx_mq_sg16(const half* qa, const half* cache, const float* s
                     xm::joint_matrix_fill(sg, mc, 0.0f);
 #pragma unroll
                     for (int s = 0; s < 4; ++s) {
-                        xm::joint_matrix_load(sg, ma, sQP_mp + (size_t)(sg_m * 8) * 64 + s * 16, (size_t)64);
-                        xm::joint_matrix_load(sg, mb, sKV_mp + (size_t)(s * 8) * KV_LD + (size_t)sg_n * 32, (size_t)KV_LD);
-                        xm::joint_matrix_mad(sg, mc, ma, mb, mc);
+                        xm::joint_matrix_load(sg, mb, sKV_mp + bank + (size_t)(s * 8) * KV_LD + (size_t)sg_n * 32, (size_t)KV_LD);
+                        xm::joint_matrix_mad(sg, mc, prob[s], mb, mc);
                     }
-                    xm::joint_matrix_store(sg, mc, tmp_mp, (size_t)16, xm::layout::row_major);
-                    sycl::group_barrier(sg);
+                    if constexpr (Pipelined) {
+                        // On Xe2 each lane of the SG16 8x16 accumulator
+                        // owns one column. Fold directly in registers.
+                        int r = 0;
+                        xm::joint_matrix_apply(sg, mc, [&](float& v) {
+                            o_reg[cb][r] = o_reg[cb][r] * corrs[r] + v;
+                            ++r;
+                        });
+                    } else {
+                        xm::joint_matrix_store(sg, mc, tmp_mp, (size_t)16, xm::layout::row_major);
+                        sycl::group_barrier(sg);
 #pragma unroll
-                    for (int r = 0; r < 8; ++r) o_reg[cb][r] = o_reg[cb][r] * corrs[r] + my_tmp[r * 16 + lane];
-                    sycl::group_barrier(grp);
+                        for (int r = 0; r < 8; ++r) o_reg[cb][r] = o_reg[cb][r] * corrs[r] + my_tmp[r * 16 + lane];
+                        sycl::group_barrier(grp);
+                    }
                 }
             }
 
@@ -1620,6 +1710,41 @@ static void attend_xmx_mq_sg16(const half* qa, const half* cache, const float* s
     });
 }
 #endif
+
+// The two dominant short-context layouts have 8 or 16 independent
+// partials per head. Expose their loads to the compiler without
+// changing split boundaries or the order of FP32 operations.
+template<int Splits> void bmg_reduce_parts(const float* part, half* ctx, int M, int NH) {
+    static_assert(MLA_KV_LORA == 512);
+    constexpr int Columns = 2, lanes = MLA_KV_LORA / Columns;
+    Q().parallel_for(sycl::nd_range<2>({size_t(M), size_t(NH) * lanes}, {1, lanes}), [=](sycl::nd_item<2> it) {
+        const int t = it.get_group(0), hh = it.get_group(1), r = hh % HG;
+        const int first = it.get_local_id(1) * Columns;
+        const size_t group = (t * NH + hh) / HG;
+        const float* base = part + group * Splits * PART_STRIDE;
+        float maxima[Splits], mx = NEG;
+#pragma unroll
+        for (int s = 0; s < Splits; ++s) {
+            maxima[s] = base[s * PART_STRIDE + HG * MLA_KV_LORA + r];
+            mx = sycl::fmax(mx, maxima[s]);
+        }
+        float L = 0.f;
+        float a[Columns]{};
+#pragma unroll
+        for (int s = 0; s < Splits; ++s) {
+            const float* p = base + s * PART_STRIDE;
+            const float w = sycl::exp(maxima[s] - mx);
+            L += w * p[HG * MLA_KV_LORA + HG + r];
+            const float* v = p + r * MLA_KV_LORA + first;
+#pragma unroll
+            for (int c = 0; c < Columns; ++c) a[c] += w * v[c];
+        }
+        const float inv = 1.f / L;
+        const size_t out = (t * NH + hh) * MLA_KV_LORA + first;
+#pragma unroll
+        for (int c = 0; c < Columns; ++c) ctx[out + c] = static_cast<half>(a[c] * inv);
+    });
+}
 
 void launch_split_reduce(const float* part, half* ctx, int M, int NH, int S) {
     const int NHG = NH / HG;
@@ -1647,7 +1772,142 @@ void launch_split_reduce(const float* part, half* ctx, int M, int NH, int S) {
     });
 }
 
+#ifdef HY4S_ENABLE_SG16_XMX
+// Both GGUF projections have [head, output, input] BF16 weights. Convert
+// them once in the existing per-layer scratch. A 16x16 tile is contiguous
+// and K pairs share a 32-bit lane for joint_matrix's packed B layout.
+template <int K, int N>
+static void pack_mla_bf16(const uint16_t* w, half* packed, int nh) {
+    static_assert(K % 16 == 0 && N % 16 == 0);
+    Q().parallel_for(sycl::range<1>(size_t(nh) * N * K / 16), [=](sycl::id<1> id) {
+        const size_t row = id[0] / (K / 16);
+        const int kb = id[0] % (K / 16);
+        const auto bits = *reinterpret_cast<const sycl::vec<uint16_t, 16>*>(w + id[0] * 16);
+        const auto f = (bits.convert<uint32_t>() << 16).as<sycl::vec<float, 16>>();
+        const auto v = f.convert<half>();
+        half* p = packed + ((row / 16) * (K / 16) + kb) * 256 + (row % 16) * 2;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            *reinterpret_cast<vh2*>(p + 32 * i) = vh2(v[2 * i], v[2 * i + 1]);
+    });
+}
+
+// All tiles are complete. The reference SG16 kernel takes the same 16-wide
+// K steps in increasing order, with a half input and a float accumulator.
+template <bool Query>
+static void project_mla_sg16(const half* packed, const float* q_or_gate,
+                             const half* ctx, half* out, int m, int nh, int p0, float theta) {
+    constexpr int TM = 32, TN = 32;
+    constexpr int K = Query ? MLA_NOPE : MLA_KV_LORA;
+    constexpr int N = Query ? MLA_KV_LORA : MLA_VHEAD;
+    constexpr int LD = Query ? MLA_ROW : MLA_VHEAD;
+    constexpr int NR = TM / 8, NC = TN / 16;
+    static_assert(TM % 8 == 0 && TN % 16 == 0 && N % (TN * 4) == 0);
+    using sg_t = sycl::sub_group;
+    using A = xm::joint_matrix<sg_t, half, xm::use::a, 8, 16, xm::layout::row_major>;
+    using B = xm::joint_matrix<sg_t, half, xm::use::b, 16, 16, xm::layout::ext_intel_packed>;
+    using C = xm::joint_matrix<sg_t, float, xm::use::accumulator, 8, 16>;
+    namespace intel_xm = sycl::ext::intel::experimental::matrix;
+    // Walk heads within the same row block so neighboring groups
+    // read nearby activations and complete adjacent sections of the output.
+    const sycl::range<3> grid(size_t(m / TM), size_t(nh), size_t(N / TN) * 16);
+    Q().parallel_for(sycl::nd_range<3>(grid, {1, 1, 64}), [=](sycl::nd_item<3> it) REQD_SG16 {
+        const auto sg = it.get_sub_group();
+        const size_t head = it.get_global_id(1);
+        const int t = it.get_global_id(0) * TM;
+        const int n = (it.get_global_id(2) / 16) * TN;
+        auto weights = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+            packed + (head * N + n) * K);
+        C acc[NR][NC];
+#pragma unroll
+        for (int i = 0; i < NR; ++i)
+#pragma unroll
+            for (int j = 0; j < NC; ++j) xm::joint_matrix_fill(sg, acc[i][j], 0.f);
+#pragma unroll 2
+        for (int k = 0; k < K; k += 16) {
+            A a[NR];
+#pragma unroll
+            for (int i = 0; i < NR; ++i) {
+                const size_t row = size_t(t + i * 8) * nh + head;
+                if constexpr (Query) {
+                    xm::joint_matrix_fill(sg, a[i], half(0));
+                    intel_xm::joint_matrix_apply(sg, a[i], [&](half& v, size_t r, size_t c) {
+                        v = half(q_or_gate[(row + r * nh) * MLA_QHEAD + k + c]);
+                    });
+                } else {
+                    auto x = sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                        ctx + row * K + k);
+                    xm::joint_matrix_load(sg, a[i], x, size_t(nh) * K);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                B tile;
+                xm::joint_matrix_load(sg, tile, weights + j * 16 * K + k * 16, size_t(32));
+#pragma unroll
+                for (int i = 0; i < NR; ++i)
+                    xm::joint_matrix_mad(sg, acc[i][j], a[i], tile, acc[i][j]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < NR; ++i) {
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
+                intel_xm::joint_matrix_apply(sg, acc[i][j], [&](float& v, size_t r, size_t c) {
+                    const size_t ix = ((t + i * 8 + r) * nh + head) * LD + n + j * 16 + c;
+                    if constexpr (!Query) {
+                        if (q_or_gate) v *= 1.0f / (1.0f + sycl::exp(-q_or_gate[ix]));
+                    }
+                    out[ix] = half(v);
+                });
+            }
+        }
+        if constexpr (Query) {
+            // Distribute the rotary tail across the column tiles as well.
+            constexpr int lanes = 16 * (N / TN);
+            for (int z = it.get_global_id(2); z < TM * 32; z += lanes) {
+                const int pos = t + z / 32, i = z % 32;
+                const size_t row = size_t(pos) * nh + head;
+                const float* q = q_or_gate + row * MLA_QHEAD + MLA_NOPE + i * 2;
+                float a, b;
+                rope_pair(q[0], q[1], p0 + pos, i, theta, a, b);
+                *reinterpret_cast<vh2*>(out + row * LD + N + 2 * i) = vh2(half(a), half(b));
+            }
+        }
+    });
+}
+
+static bool can_project_bf16(const void* weights, int m) {
+    return m >= 32 && m % 32 == 0 && dev_caps().is_bmg && dev_caps().has_xmx_sg16 &&
+           mla_use_xmx() && reinterpret_cast<uintptr_t>(weights) % alignof(sycl::vec<uint16_t, 16>) == 0;
+}
+#endif
 }  // namespace
+
+bool mla_try_bf16_query(const void* weights, half* tmp, const float* q, half* out,
+                        int m, int nh, int p0, float theta) {
+#ifdef HY4S_ENABLE_SG16_XMX
+    if (can_project_bf16(weights, m)) {
+        pack_mla_bf16<MLA_NOPE, MLA_KV_LORA>(static_cast<const uint16_t*>(weights), tmp, nh);
+        project_mla_sg16<true>(tmp, q, nullptr, out, m, nh, p0, theta);
+        return true;
+    }
+#endif
+    return false;
+}
+
+bool mla_try_bf16_value(const void* weights, half* tmp, const half* ctx, const float* gate,
+                        half* out, int m, int nh) {
+#ifdef HY4S_ENABLE_SG16_XMX
+    // Two or fewer token tiles do not amortize packing the larger V weights.
+    if (m >= 96 && can_project_bf16(weights, m)) {
+        pack_mla_bf16<MLA_KV_LORA, MLA_VHEAD>(static_cast<const uint16_t*>(weights), tmp, nh);
+        project_mla_sg16<false>(tmp, gate, ctx, out, m, nh, 0, 0.f);
+        return true;
+    }
+#endif
+    return false;
+}
 
 size_t mla_cache_bytes(int slots) { return (size_t)slots * MLA_ROW * sizeof(half); }
 
@@ -1814,20 +2074,42 @@ void mla_attend_dev(const half* qa, const half* cache, const float* sinks, half*
 #endif
 #ifdef HY4S_ENABLE_SG16_XMX
         if (!ran_xmx && dev_caps().has_xmx_sg16) {
-            if (S == 1 && !d_step && (a.mode == MLA_CAUSAL || a.mode == MLA_WINDOW))
-                attend_xmx_mq_sg16(qa, cache, sinks, ctx, a);
-            else
-                attend_xmx_sg16(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
+            const bool pipe = dev_caps().is_bmg && a.M >= 64 && S == 1 && !d_step;
+            if (S == 1 && !d_step && (a.mode == MLA_CAUSAL || a.mode == MLA_WINDOW)) {
+                if (pipe) attend_xmx_mq_sg16<true>(qa, cache, sinks, ctx, a);
+                else      attend_xmx_mq_sg16<false>(qa, cache, sinks, ctx, a);
+            } else {
+                if (pipe) attend_xmx_sg16<true>(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
+                else      attend_xmx_sg16<false>(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
+            }
             ran_xmx = true;
         }
 #endif
     }
     if (!ran_xmx) {
-        if (TK == 128) attend_t<128>(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
-        else if (TK == 64) attend_t<64>(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
-        else attend_t<32>(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
+        const bool direct = !d_step && a.M >= 1 && a.M <= 8 && (a.NH == 32 || a.NH == 64) &&
+                            (TK == 32 || TK == 64) && dev_caps().is_bmg;
+        auto launch = [&]<int Keys>() {
+            if constexpr (Keys <= 64) {
+                if (direct) {
+                    if (a.M == 1)
+                        return attend_t<Keys, 1>(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
+                    return attend_t<Keys, 2>(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
+                }
+            }
+            attend_t<Keys>(qa, cache, sinks, ctx, a, d_step, use_dfly_a, part, S, tps);
+        };
+        if (TK == 128) launch.template operator()<128>();
+        else if (TK == 64) launch.template operator()<64>();
+        else launch.template operator()<32>();
     }
-    if (S > 1) launch_split_reduce(part, ctx, a.M, a.NH, S);
+    if (!d_step && a.M > 0 && a.M <= 8 && (S == 8 || S == 16) && dev_caps().is_bmg) {
+        if (S == 8)
+            bmg_reduce_parts<8>(part, ctx, a.M, a.NH);
+        else
+            bmg_reduce_parts<16>(part, ctx, a.M, a.NH);
+    } else if (S > 1)
+        launch_split_reduce(part, ctx, a.M, a.NH, S);
 }
 
 void mla_attend(const half* qa, const half* cache, const float* sinks, half* ctx, const MlaAttnArgs& a, void* ws, size_t ws_bytes) {

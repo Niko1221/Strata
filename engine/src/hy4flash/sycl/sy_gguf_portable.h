@@ -198,13 +198,17 @@ template <int FMT, int MT, class ActT>
 inline void k_linear_gguf_sg32(const uint8_t* W, int N, int K, const ActT* X, float* Y, int M,
                                const uint64_t* iq2_grid, const uint32_t* iq3_grid) {
     const size_t rb = gguf_row_bytes(FMT, K);
-    Q().parallel_for(NR((N + 7) / 8, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
+    // The indexer's FP32 head projection has only 16 outputs. Spread
+    // independent prefill tiles over the grid and keep the SG32 dot order.
+    const int tiles = FMT == FMT_GGUF_F32 && N <= 32 && M > MT && dev_caps().is_bmg ? (M + MT - 1) / MT : 1;
+    Q().parallel_for(NR(size_t((N + 7) / 8) * tiles, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
         const int wave = static_cast<int>(it.get_local_id(0)) >> 5;
         const int lane = static_cast<int>(it.get_local_id(0)) & 31;
-        const int row = static_cast<int>(it.get_group(0)) * 8 + wave;
+        const int group = static_cast<int>(it.get_group(0));
+        const int row = group / tiles * 8 + wave;
         if (row >= N) return;
         const uint8_t* rp = W + static_cast<size_t>(row) * rb;
-        for (int m0 = 0; m0 < M; m0 += MT) {
+        for (int m0 = group % tiles * MT; m0 < M; m0 += tiles * MT) {
             float acc[MT];
 #pragma unroll
             for (int i = 0; i < MT; ++i) {

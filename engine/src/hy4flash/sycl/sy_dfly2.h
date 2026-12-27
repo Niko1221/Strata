@@ -878,7 +878,13 @@ struct DFly2 {
                     mla_write_kv(F3, wf(p + "attn_kv_a_norm.weight"), r.kcache[L], r.slots_sparse, B, a, 0, (float)c.theta_sparse, c.rms_eps);
                 }
                 const auto& kb_t = v21_info(p + "attn_k_b.weight");
-                mla_prep_q_gguf(kb_t.fmt, v21_w(p + "attn_k_b.weight"), F2, qa_h, B, 32, a, dp, true, (float)c.theta_sparse);
+                if (!dp && kb_t.fmt == FMT_GGUF_Q8_0 && B > 0 && B <= 8 && dev_caps().is_bmg) {
+                    mla_q8_draft_regs<true>(v21_w(p + "attn_k_b.weight"), F2, nullptr, nullptr, qa_h, B, 32, a,
+                                            (float)c.theta_sparse);
+                } else {
+                    mla_prep_q_gguf(kb_t.fmt, v21_w(p + "attn_k_b.weight"), F2, qa_h, B, 32, a, dp, true,
+                                    (float)c.theta_sparse);
+                }
                 dlin(p + "attn_gate.weight", hn, F4, B);
                 MlaAttnArgs ma;
                 ma.M = B; ma.NH = 32; ma.p0 = a; ma.cache_slots = r.slots_sparse;
@@ -897,7 +903,11 @@ struct DFly2 {
                     mla_attend(qa_h, r.kcache[L], wf(p + "attn_sinks.weight"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
                 }
                 const auto& vb_t = v21_info(p + "attn_v_b.weight");
-                mla_vup_gguf(vb_t.fmt, v21_w(p + "attn_v_b.weight"), ctx_h, F4, o_h, B, 32);
+                if (!dp && vb_t.fmt == FMT_GGUF_Q8_0 && B > 1 && B <= 8 && dev_caps().is_bmg) {
+                    mla_q8_draft_regs<false>(v21_w(p + "attn_v_b.weight"), nullptr, ctx_h, F4, o_h, B, 32, 0, 0.f);
+                } else {
+                    mla_vup_gguf(vb_t.fmt, v21_w(p + "attn_v_b.weight"), ctx_h, F4, o_h, B, 32);
+                }
                 dlin(p + "attn_output.weight", o_h, F1, B);
                 dfly_rms_resid(F1, wf(p + "post_attention_norm.weight"), H, c.rms_eps, B);
                 rms_rows(H, wf(p + "ffn_norm.weight"), nullptr, hn, HID, c.rms_eps, B, 256);
