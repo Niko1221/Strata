@@ -1,6 +1,5 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/core/dense_arena.hpp"
-#include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"
@@ -69,20 +68,9 @@ bool hc_q8_env() {
                 return true;
             }
         }
-        {   // Discrete RDNA3 (gfx1100 / gfx1101 / gfx1102): Q8_0 hyper-connection projections halve verify HC memory traffic
-            if (!strata::core::gfx11_wmma_defaults_disabled(strata::qwen_defaults_026())) {
-                int dev11 = 0;
-                cudaDeviceProp p11;
-                const bool g11 = cudaGetDevice(&dev11) == cudaSuccess && cudaGetDeviceProperties(&p11, dev11) == cudaSuccess &&
-                                 !p11.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p11.gcnArchName);
-                (void) cudaGetLastError();
-                if (g11) {
-                    std::fprintf(stderr, "strata: gfx11 (RDNA3): 8-bit hyper-connection weights are on (quantized at load, "
-                                         "decode faster, answers can differ slightly); STRATA_HC_Q8=0 or STRATA_GFX11_DEFAULTS=0 keeps the bf16 read\n");
-                    return true;
-                }
-            }
-        }
+        // Discrete RDNA3 (gfx1100 / gfx1101 / gfx1102) stays on the bf16 read by default: the Q8_0 verify read broke
+        // the window warm-up on gfx1101 (RX 7700 XT, Windows HIP) at the first non-v2k grouped expert layer (window
+        // warm-up: layer 17 never rang, graph finished / unspecified launch failure). STRATA_HC_Q8=1 forces it on.
         const char* d = std::getenv("STRATA_GFX12_DEFAULTS");
         if (d != nullptr && d[0] == '0') return false;
         int dev = 0;
