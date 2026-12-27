@@ -40,12 +40,12 @@ enum FeatureBits : uint32_t {
 //   - M=4: q4_sm120 + dense_sm120 + glue_sm120 PDL wins (+3.6% to +5.0%, 100% parity).
 //   - M=8: Glimmer tc16 wins cleanly without extra ActQ81 switches -> keep baseline.
 //   - Prefill (M>=64): Glimmer cuBLASLt NVFP4/MXFP8 wins -> keep baseline.
-//   - kGqa128Fp16: active whenever STRATA_GLIMMER_KV_HEADMAJOR=1 is enabled on FP16 global KV layers.
+//   - kGqa128Fp16: opt-in ONLY (STRATA_GLIMMER_KV_HEADMAJOR=1 disables cond_loop, regressing DFlash-2
+//     -22.7%..-32.6% on RTX PRO 6000 Blackwell); Context::init ORs kGqa128Fp16 in dynamically when requested.
 inline constexpr uint32_t kDefaultFeatureMask =
     kDecodeQ4K_M4 |
     kDecodeDense_M4 |
-    kPdlGlue |
-    kGqa128Fp16;
+    kPdlGlue;
 
 struct Context {
     struct Impl;
@@ -79,6 +79,9 @@ struct Context {
     // Task 22 v2 tuning table diagnostics (number of unique shapes resolved via table_adapters_v2.hpp).
     uint64_t v2_table_hits() const noexcept;
     uint64_t v2_table_misses() const noexcept;
+    uint64_t dispatch_decode_hits() const noexcept;
+    uint64_t dispatch_glue_hits() const noexcept;
+    uint64_t dispatch_gqa128_hits() const noexcept;
 
     // 52-layer PDL glue (produces both FP32 out_f and planar ActQ81 in one launch).
     bool rmsnorm_q8(const float* x, const float* gamma, float* out_f,

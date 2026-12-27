@@ -126,6 +126,9 @@ struct Context::Impl {
     bool use_v2_tables = true;
     uint64_t v2_hits = 0;
     uint64_t v2_misses = 0;
+    uint64_t decode_hits = 0;
+    uint64_t glue_hits = 0;
+    uint64_t gqa128_hits = 0;
 
     std::int8_t* d_q8_q = nullptr;
     Q81Meta* d_q8_meta = nullptr;
@@ -157,6 +160,15 @@ struct Context::Impl {
     ~Impl() { destroy(); }
 
     void destroy() {
+        if (decode_hits + glue_hits + gqa128_hits > 0) {
+            std::fprintf(stderr,
+                         "[glimmer] sm120_wave2 dispatch summary: dev=%d mask=0x%x decode_hits=%llu glue_hits=%llu gqa128_hits=%llu v2_table_hits=%llu\n",
+                         dev, mask,
+                         static_cast<unsigned long long>(decode_hits),
+                         static_cast<unsigned long long>(glue_hits),
+                         static_cast<unsigned long long>(gqa128_hits),
+                         static_cast<unsigned long long>(v2_hits));
+        }
         cudaSetDevice(dev);
         for (int i = 0; i < 5; ++i) {
             if (single_books_ok[i]) {
@@ -402,6 +414,13 @@ bool Context::init(int device, int max_m, int max_k, int max_n, uint32_t feature
                  "[glimmer] sm120_wave2 ready: dev=%d sms=%d tier=%s v2_tables=%d mask=0x%x q8_mib=%.1f\n",
                  device, st->card.sm_count, tier_str, st->use_v2_tables ? 1 : 0, feature_mask,
                  static_cast<double>(q_bytes + meta_count * sizeof(Q81Meta)) / (1024.0 * 1024.0));
+    std::fprintf(stderr,
+                 "[glimmer] ACTIVE_FEATURES arch=sm_120 tier=%s mask=0x%x q4k_m4=%d dense_m4=%d pdl_glue=%d gqa128_fp16=%d\n",
+                 tier_str, feature_mask,
+                 (feature_mask & kDecodeQ4K_M4) ? 1 : 0,
+                 (feature_mask & kDecodeDense_M4) ? 1 : 0,
+                 (feature_mask & kPdlGlue) ? 1 : 0,
+                 (feature_mask & kGqa128Fp16) ? 1 : 0);
     return true;
 }
 
@@ -410,6 +429,9 @@ uint32_t Context::mask() const noexcept { return impl ? impl->mask : 0u; }
 bool Context::q8_valid() const noexcept { return impl && impl->q8_valid; }
 uint64_t Context::v2_table_hits() const noexcept { return impl ? impl->v2_hits : 0u; }
 uint64_t Context::v2_table_misses() const noexcept { return impl ? impl->v2_misses : 0u; }
+uint64_t Context::dispatch_decode_hits() const noexcept { return impl ? impl->decode_hits : 0u; }
+uint64_t Context::dispatch_glue_hits() const noexcept { return impl ? impl->glue_hits : 0u; }
+uint64_t Context::dispatch_gqa128_hits() const noexcept { return impl ? impl->gqa128_hits : 0u; }
 
 void Context::invalidate_q8() noexcept {
     if (impl) {
@@ -428,6 +450,7 @@ bool Context::rmsnorm_q8(const float* x, const float* gamma, float* out_f,
     impl->q8_src = out_f;
     impl->q8_m = M;
     impl->q8_k = K;
+    ++impl->glue_hits;
     return true;
 }
 
@@ -454,6 +477,7 @@ bool Context::residual_norm_q8(float* res, const float* branch, const float* pos
     impl->q8_src = out_f;
     impl->q8_m = M;
     impl->q8_k = K;
+    ++impl->glue_hits;
     return true;
 }
 
@@ -515,7 +539,9 @@ bool Context::launch_decode(int qtype, const void* w_ptr, const float* x_f32, fl
         g.shared_x = true;
         g.sum = false;
         const dense::Config cfg = impl->lookup_dense_cfg(30, dense::Fmt::BF16, /*act_f32=*/true, M, N, K, pdl);
-        return dense::launch_as<dense::Fmt::BF16, ActF32>(g, cfg, stream, pdl) == cudaSuccess;
+        if (dense::launch_as<dense::Fmt::BF16, ActF32>(g, cfg, stream, pdl) != cudaSuccess) return false;
+        ++impl->decode_hits;
+        return true;
     }
 
     // Ensure planar ActQ81 is ready for (M, K).
@@ -536,21 +562,28 @@ bool Context::launch_decode(int qtype, const void* w_ptr, const float* x_f32, fl
 
     if (qtype == 12) {
         const q4::Config cfg = impl->lookup_q4_cfg(M, N, K, pdl);
-        return q4::launch_as<q4::Format::Q4_K, ActQ81>(g, cfg, stream, pdl) == cudaSuccess;
+        if (q4::launch_as<q4::Format::Q4_K, ActQ81>(g, cfg, stream, pdl) != cudaSuccess) return false;
+        ++impl->decode_hits;
+        return true;
     }
     if (qtype == 8 || qtype == 14 || qtype == 23) {
         const dense::Fmt f = (qtype == 8) ? dense::Fmt::Q8_0
                            : (qtype == 14) ? dense::Fmt::Q6_K
                                            : dense::Fmt::IQ4_XS;
         const dense::Config cfg = impl->lookup_dense_cfg(qtype, f, /*act_f32=*/false, M, N, K, pdl);
-        if (qtype == 8)  return dense::launch_as<dense::Fmt::Q8_0, ActQ81>(g, cfg, stream, pdl) == cudaSuccess;
-        if (qtype == 14) return dense::launch_as<dense::Fmt::Q6_K, ActQ81>(g, cfg, stream, pdl) == cudaSuccess;
-        return dense::launch_as<dense::Fmt::IQ4_XS, ActQ81>(g, cfg, stream, pdl) == cudaSuccess;
+        const cudaError_t e = (qtype == 8)  ? dense::launch_as<dense::Fmt::Q8_0, ActQ81>(g, cfg, stream, pdl)
+                            : (qtype == 14) ? dense::launch_as<dense::Fmt::Q6_K, ActQ81>(g, cfg, stream, pdl)
+                                            : dense::launch_as<dense::Fmt::IQ4_XS, ActQ81>(g, cfg, stream, pdl);
+        if (e != cudaSuccess) return false;
+        ++impl->decode_hits;
+        return true;
     }
     const int sidx = single_book_idx(qtype);
     if (sidx >= 0) {
         const single::Config cfg = impl->lookup_single_cfg(qtype, sidx, M, N, K, pdl);
-        return single::launch(g, cfg, stream, pdl) == cudaSuccess;
+        if (single::launch(g, cfg, stream, pdl) != cudaSuccess) return false;
+        ++impl->decode_hits;
+        return true;
     }
     return false;
 }
@@ -630,7 +663,9 @@ bool Context::launch_gqa128_fp16(const __half* k_hm, const __half* v_hm,
         impl->gqa_ws_rows = new_rows;
         impl->gqa_ws_splits = new_splits;
     }
-    return kv::launch_gqa128(cache, sh, q, scale, cfg, impl->gqa_ws, out, stream) == cudaSuccess;
+    if (kv::launch_gqa128(cache, sh, q, scale, cfg, impl->gqa_ws, out, stream) != cudaSuccess) return false;
+    ++impl->gqa128_hits;
+    return true;
 }
 
 // ============================================================================

@@ -5053,10 +5053,13 @@ static void test_sm120_wave2_tasks(const cudaDeviceProp& prop) {
     }
     SplitMix64 rng(0x120A55AAULL);
 
-    // 1. Task 22 (v2 table adapters) + Task 18c (launch_gqa128_fp16 head-major FP16 KV parity vs FP64 CPU ref).
+    // 1. Task 22 (v2 table adapters) + Task 18c (launch_gqa128_fp16 opt-in head-major FP16 KV parity vs FP64 CPU ref).
     sm120w2::Context ctx;
     CHECK_TRUE(ctx.init(0, 16, 6656, 19968), "sm120w2::Context::init on sm_120");
-    CHECK_TRUE(ctx.has(sm120w2::kGqa128Fp16), "kGqa128Fp16 must be enabled in default feature mask");
+    CHECK_TRUE(!ctx.has(sm120w2::kGqa128Fp16), "kGqa128Fp16 must stay opt-in (excluded from default mask 0x010a)");
+    CHECK_TRUE(ctx.init(0, 16, 6656, 19968, sm120w2::kDefaultFeatureMask | sm120w2::kGqa128Fp16),
+               "sm120w2::Context::init with explicit kGqa128Fp16 opt-in");
+    CHECK_TRUE(ctx.has(sm120w2::kGqa128Fp16), "kGqa128Fp16 must activate when explicitly requested");
     {
         constexpr int n_head = 32;
         constexpr int n_kv = 2;

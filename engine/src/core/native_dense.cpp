@@ -336,7 +336,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
         const bool hip_dual_guard = hc_q8_env() && !hc_q8_requant_env() && !shards.empty();
         const std::set<std::string> dual_q8_hc = hip_dual_guard ? collect_dual_q8_hc_names(shards) : std::set<std::string>{};
 #endif
-        bool arena_on = dense_arena_enabled(std::getenv("STRATA_NATIVE_DENSE_ARENA"));
+        bool arena_on = dense_arena_enabled_or_default(std::getenv("STRATA_NATIVE_DENSE_ARENA"), /*default_on=*/true);
         auto price_matrix = [&](uint64_t sz) -> uint64_t {
             return arena_on ? dense_arena_align_up(sz) : alloc_bytes(sz);
         };
@@ -487,16 +487,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         uint64_t split_count = 0, split_tensors = 0;
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
-#if defined(STRATA_USE_HIP)
-        // X1 (#9413 / #9864): on AMD HIP/KFD, each per-matrix hipMalloc rounds up to 2 MiB granules, which would
-        // inflate 160 x 2.125 MiB Q8_0 HC matrices to 640 MiB (+300 MiB wasted) plus ~276 MiB across dense weights.
-        // Pack NativeDense into one contiguous 256 B-aligned arena by default on HIP (STRATA_NATIVE_DENSE_ARENA=0 disables).
+        // Pack NativeDense into one contiguous 256 B-aligned arena by default on both CUDA and HIP
+        // (eliminates per-matrix 2 MiB driver granule fragmentation: saves ~200-300+ MiB VRAM on 1-GPU & multi-GPU
+        // layer-split; verified bit-exact on sm_86, sm_120, and RDNA). STRATA_NATIVE_DENSE_ARENA=0 disables.
         const char* const arena_env = std::getenv("STRATA_NATIVE_DENSE_ARENA");
-        bool arena_on = (arena_env == nullptr || arena_env[0] == '\0') ? true : dense_arena_enabled(arena_env);
+        const bool arena_from_default = (arena_env == nullptr || arena_env[0] == '\0');
+        bool arena_on = dense_arena_enabled_or_default(arena_env, /*default_on=*/true);
+#if defined(STRATA_USE_HIP)
         const bool hip_dual_guard_plan = hc_q8_env() && !hc_q8_requant_env() && !shards.empty();
         const std::set<std::string> dual_q8_hc_plan = hip_dual_guard_plan ? collect_dual_q8_hc_names(shards) : std::set<std::string>{};
-#else
-        bool arena_on = dense_arena_enabled(std::getenv("STRATA_NATIVE_DENSE_ARENA"));
 #endif
         DenseArena arena;
         DevicePtr arena_own;
@@ -575,8 +574,9 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     arena.bind(raw);
                     (void) cudaMemGetInfo(&fb1, &tb1);
                     const double drop_mib = fb0 > fb1 ? (double) (fb0 - fb1) / 1048576.0 : 0.0;
-                    std::fprintf(stderr, "native dense: STRATA_NATIVE_DENSE_ARENA=1: %llu matrices packed into 1 arena "
+                    std::fprintf(stderr, "native dense: STRATA_NATIVE_DENSE_ARENA=1%s: %llu matrices packed into 1 arena "
                                          "(%.1f MiB slab, %.1f MiB actual free drop)\n",
+                                 arena_from_default ? " (default)" : "",
                                  (unsigned long long) arena.count, (double) arena.cap / 1048576.0, drop_mib);
                 }
             }

@@ -180,7 +180,7 @@ int main() {
         CHECK(find(t_small, "STRATA_PF_FUSE_COMBINE_WRITE") && *find(t_small, "STRATA_PF_FUSE_COMBINE_WRITE") == "1");
         CHECK(find(t_small, "STRATA_PF_FUSE_INJECT") && *find(t_small, "STRATA_PF_FUSE_INJECT") == "1");
         CHECK(!find(t_small, "STRATA_PF_MXFP8") && !find(t_small, "STRATA_PF_MXFP8_MOE") && !find(t_small, "STRATA_DF_PDL") &&
-              !find(t_small, "STRATA_HC_BF16TC_PDL") && !find(t_small, "STRATA_PF_GDN_PIPE"));
+              !find(t_small, "STRATA_HC_BF16TC_PDL") && !find(t_small, "STRATA_HC_BF16TC_SM120") && !find(t_small, "STRATA_PF_GDN_PIPE"));
 #if defined(_WIN32)
         CHECK(find(t_small, "STRATA_GDN_TC") && *find(t_small, "STRATA_GDN_TC") == "1");
         CHECK(find(t_small, "STRATA_GDN_CONVL2") && *find(t_small, "STRATA_GDN_CONVL2") == "2");
@@ -189,6 +189,7 @@ int main() {
 #endif
         CHECK(find(t32, "STRATA_HC_BF16TC_PDL") && *find(t32, "STRATA_HC_BF16TC_PDL") == "1");
         CHECK(find(t32, "STRATA_HC_BF16TC_NG") && *find(t32, "STRATA_HC_BF16TC_NG") == "4");
+        CHECK(find(t32, "STRATA_HC_BF16TC_SM120") && *find(t32, "STRATA_HC_BF16TC_SM120") == "1");
         CHECK(find(t32, "STRATA_PF_GDN_PIPE") && *find(t32, "STRATA_PF_GDN_PIPE") == "1");
         CHECK(find(t32, "STRATA_PF_PRUNE_39") && *find(t32, "STRATA_PF_PRUNE_39") == "1");
         CHECK(!find(t_small, "STRATA_PF_OWN_CHUNK") && !find(t_small, "STRATA_PF_GDN_DOUBLE_STAGE"));
@@ -535,7 +536,7 @@ int main() {
     unset("STRATA_DEFAULTS");
     // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
     {
-        const size_t kSm120PleBase = kSm120Base + 14;  // +9 BW_BIG MXFP8/PDL + STRATA_PF_OWN_CHUNK + 4 #11014 0-ULP winners on > 16 GiB (32 GiB)
+        const size_t kSm120PleBase = kSm120Base + 15;  // +9 BW_BIG MXFP8/PDL + STRATA_PF_OWN_CHUNK + 4 #11014 0-ULP winners + STRATA_HC_BF16TC_SM120 on > 16 GiB (32 GiB)
         unset("STRATA_DF_PLE");
         const auto t0 = nv_default_env(12, 0, false, 32ull << 30, 0);
         CHECK(t0.size() == kSm120PleBase + 1 && !find(t0, "STRATA_DF_PLE") && !find(t0, "STRATA_PF_GDN_DOUBLE_STAGE") && !find(t0, "STRATA_VHEAD_BITPLANE"));

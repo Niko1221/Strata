@@ -6825,6 +6825,25 @@ static int hc_bf16tc_sm120_mode() {
 static bool hc_bf16tc_sm120_on() { return hc_bf16tc_sm120_mode() > 0; }
 
 #if !defined(__HIPCC__)
+static std::atomic<unsigned long long> g_hc_bf16tc_sm120_hits{0};
+static std::atomic<int> g_hc_bf16tc_sm120_last_mode{0};
+static void record_hc_bf16tc_sm120_dispatch(int mode) noexcept {
+    static std::atomic<bool> registered{false};
+    if (!registered.exchange(true, std::memory_order_relaxed)) {
+        std::atexit([]() {
+            const unsigned long long h = g_hc_bf16tc_sm120_hits.load(std::memory_order_relaxed);
+            if (h > 0) {
+                std::fprintf(stderr, "[fused_gr] hc_bf16tc_sm120 dispatch summary: mode=%d hits=%llu\n",
+                             g_hc_bf16tc_sm120_last_mode.load(std::memory_order_relaxed), h);
+            }
+        });
+    }
+    g_hc_bf16tc_sm120_last_mode.store(mode, std::memory_order_relaxed);
+    g_hc_bf16tc_sm120_hits.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
+
+#if !defined(__HIPCC__)
 static unsigned* hc_bf16tc_fuse_done_ptr(cudaStream_t st) {
     static std::mutex mu;
     static unsigned* g_cnt[64] = {};
@@ -7643,6 +7662,7 @@ static void launch_bf16tc_native_t(const GrMulti& m, float* part, float* ssg, cu
     const int sm120_mode = hc_bf16tc_sm120_mode();
     if (sm120_mode > 0) {
         if (unsigned* done_cnt = hc_bf16tc_fuse_done_ptr(st)) {
+            record_hc_bf16tc_sm120_dispatch(sm120_mode);
             const bool use_cl = (sm120_mode == 1);
             const bool sm120_pdl = pdl || pdl_scope();
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
@@ -9105,6 +9125,7 @@ static bool launch_bf16tc_wide_ng(const GrMultiWide& mw, float* part, float* ssg
                 }
             }
             if (smem_ok) {
+                record_hc_bf16tc_sm120_dispatch(sm120_mode);
                 if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
                 if (sm120_pdl) {
                     launch_pdl(gr_down_bf16_tc_wide_fuse_red_kernel<NG, true>, dim3(BF_RG64 + 1, BF_NKC),

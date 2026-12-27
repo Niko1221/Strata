@@ -337,6 +337,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             // v0.2.45 (#11014) RTX 5090 silicon-verified 0-ULP winners (128/128 bit-exact, net-faster prefill + decode):
             t.push_back({"STRATA_HC_BF16TC_PDL", "1"});
             t.push_back({"STRATA_HC_BF16TC_NG", "4"});
+            // v0.2.45 PRO 6000 Blackwell BW_BIG silicon-verified 0-ULP winner (+1.65% Plain TG, +1.25% DFlash-2 TG, 64/64 exact):
+            t.push_back({"STRATA_HC_BF16TC_SM120", "1"});
             t.push_back({"STRATA_PF_GDN_PIPE", "1"});
             t.push_back({"STRATA_PF_PRUNE_39", "1"});
             // CUDA 13.0 sm_120 (170 SMs): double-stage fused GDN conv+scan (strictly guarded by qualify_schedule).

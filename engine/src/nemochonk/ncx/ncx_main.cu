@@ -481,6 +481,11 @@ struct Engine {
         if (st2) (void)cudaStreamSynchronize(st2);
         if (st3) (void)cudaStreamSynchronize(st3);
         if (st) (void)cudaStreamSynchronize(st);
+        if (sm120_ready && (sm120_kv_planar || sm120_planar_kv_store_hits > 0 || sm120_planar_kv_attn_hits > 0)) {
+            std::fprintf(stderr, "[ncx-sm120] DISPATCH_SUMMARY planar_kv_store=%llu planar_kv_attn=%llu\n",
+                         (unsigned long long)sm120_planar_kv_store_hits,
+                         (unsigned long long)sm120_planar_kv_attn_hits);
+        }
         if (sm120_overlap_on) {
             ncx::sm120::overlap_destroy();
             sm120_overlap_on = false;
@@ -559,6 +564,8 @@ struct Engine {
     bool sm120_idx_on = false;      // Task 18: Blackwell exact FP16 top-k indexer (indexer_sm120.cuh)
     bool sm120_iq_single_on = false;// Task 13e: Blackwell single-matrix IQ trunk GEMV/GEMM (iq_single_sm120.cuh)
     bool sm120_prefill_on = false;  // Task 14b: Blackwell INT8 tensor-core quantized prefill GEMM (prefill_sm120.cuh)
+    uint64_t sm120_planar_kv_store_hits = 0;
+    uint64_t sm120_planar_kv_attn_hits = 0;
     std::vector<uint8_t> sm120_layer_ok;
     std::vector<uint8_t> sm120_zs_layer;
     const uint8_t** d_sm120_w1_ptrs = nullptr;
@@ -2083,13 +2090,6 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             sm120_idx_on = !kv_stream_on && (idx120 && std::atoi(idx120) != 0);
             sm120_iq_single_on = (sg120 && std::atoi(sg120) != 0);
             sm120_prefill_on = (pf120 && std::atoi(pf120) != 0);
-            if (sm120_kv_planar || sm120_idx_on || sm120_iq_single_on || sm120_prefill_on) {
-                std::fprintf(stderr, "[ncx-sm120] Wave-2 ops: planar_kv=%s(%s) idx_fp16=%s iq_single=%s prefill=%s\n",
-                             sm120_kv_planar ? "ON" : "off", nc_kv_type_name(kv_type),
-                             sm120_idx_on ? "ON" : "off",
-                             sm120_iq_single_on ? "ON" : "off",
-                             sm120_prefill_on ? "ON" : "off");
-            }
         }
     }
     if (!pack.open(path, err)) {
@@ -2174,6 +2174,24 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 std::fprintf(stderr, "[ncx] context %dK: clamping prefill chunk Tmax %d -> 256 to preserve expert pool headroom\n", max_ctx / 1024, Tmax);
                 Tmax = 256;
                 p = plan(plan_base_gib, vram_cap_gib);
+            }
+        }
+        if (sm120_ready) {
+            // Recompute sm120_kv_planar AFTER tight-VRAM auto-stepdown may have switched kv_type (BF16 -> Q8_0 -> Q4_0),
+            // BEFORE KV allocation, so Blackwell planar Q8_0 KV activates automatically with 0 env vars (P0-2 fix).
+            const char* kv120 = std::getenv("NCX_SM120_KV");
+            sm120_kv_planar = !kv_stream_on && (kv_type == NcKvType::FP8 || (kv_type == NcKvType::Q8_0 && (!kv120 || std::atoi(kv120) != 0)));
+            std::fprintf(stderr, "[ncx-sm120] ACTIVE_FEATURES arch=sm_120 planar_kv=%s(%s) idx_fp16=%s iq_single=%s prefill=%s\n",
+                         sm120_kv_planar ? "ON" : "off", nc_kv_type_name(kv_type),
+                         sm120_idx_on ? "ON" : "off",
+                         sm120_iq_single_on ? "ON" : "off",
+                         sm120_prefill_on ? "ON" : "off");
+            if (sm120_kv_planar || sm120_idx_on || sm120_iq_single_on || sm120_prefill_on) {
+                std::fprintf(stderr, "[ncx-sm120] Wave-2 ops: planar_kv=%s(%s) idx_fp16=%s iq_single=%s prefill=%s\n",
+                             sm120_kv_planar ? "ON" : "off", nc_kv_type_name(kv_type),
+                             sm120_idx_on ? "ON" : "off",
+                             sm120_iq_single_on ? "ON" : "off",
+                             sm120_prefill_on ? "ON" : "off");
             }
         }
         plan_total_gib = p.total;
@@ -6170,6 +6188,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
             ncx::sm120::kv_store_q8_planar(d_dsa_k, d_dsa_v, (int8_t*)d.kc, d.ks,
                                            (int8_t*)d.vc, d.vs, p0, T, st);
         }
+        ++sm120_planar_kv_store_hits;
         nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
         if (sm120_idx_on && d.ikc_f16) ncx::sm120::idx_append_fp16(d_idx_kn, d.ikc_f16, p0, T, st);
     } else if (kv_stream_on && d.kv_stream.h_kc) {
@@ -6368,6 +6387,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                          nc_kv_type_name(kv_type), p0, T);
             std::exit(2);
         }
+        ++sm120_planar_kv_attn_hits;
     } else if (need_host_mqa_hot && T > 8) {
         // Fallback when 1-layer VRAM mirror did not fit (e.g., 1M ctx on 8 GB):
         // micro-batch through VRAM hot-page cache so adjacent prefill tokens share cached KV pages instead of
