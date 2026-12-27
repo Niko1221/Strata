@@ -207,11 +207,19 @@ int serve_loop(const ServeState& s) {
     std::string disk_dir = s.session_cache_dir;
     if (disk_dir.empty()) {
         if (const char* sd = std::getenv("STRATA_HY4_FLASH_SESSION_DIR")) disk_dir = sd;
+        else disk_dir = default_session_cache_dir();
     }
-    ConversationCache conversations(s.conversation_cache_mib, s.conversation_cache_slots, disk_dir);
+    if (is_session_dir_disabled(disk_dir) || s.session_cache_max_gib <= 0.0 || s.session_cache_slots <= 0) {
+        disk_dir.clear();
+    }
+    const std::size_t disk_max_bytes = disk_dir.empty() ? 0
+        : static_cast<std::size_t>(std::max(0.0, s.session_cache_max_gib) * double(1ull << 30));
+    ConversationCache conversations(s.conversation_cache_mib, s.conversation_cache_slots, disk_dir,
+                                    disk_max_bytes, std::max(1, s.session_cache_slots));
     if (s.conversation_cache_mib > 0 && s.conversation_cache_slots > 0)
         std::printf("INFO conversation_cache_mib=%d conversation_cache_slots=%d\n",
                     s.conversation_cache_mib, s.conversation_cache_slots);
+    std::printf("%s\n", conversations.telemetry_info_line().c_str());
     if (conversations.disk_enabled())
         std::printf("INFO session_disk_parking=%s\n", disk_dir.c_str());
     // Standalone zero-VRAM suffix runtime when no DFly/MTP drafter is configured (Plan 2 E2-E4).

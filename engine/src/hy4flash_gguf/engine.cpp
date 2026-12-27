@@ -15,7 +15,9 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
+#include "strata/hy4flash_gguf/session_3tier.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
@@ -2407,6 +2409,10 @@ int run_impl(int argc, char** argv) {
             std::fprintf(stderr, "hy4-flash conversation cache budgets require nonnegative integers\n");
             return 2;
         }
+        if (!has_flag(argc, argv, "--conversation-cache-mib")) {
+            ss.conversation_cache_mib = static_cast<int>(
+                strata::core::auto_conversation_cache_mib(strata::core::available_host_bytes(), 2560));
+        }
         if (const char* shard = flag_value(argc, argv, "--vision-shard")) {
 #ifdef STRATA_HY4_FLASH_VISION
             ss.vision_shard = shard;
@@ -2447,6 +2453,22 @@ int run_impl(int argc, char** argv) {
             ss.session_cache_dir = sdir;
         } else if (const char* sdir_env = std::getenv("STRATA_HY4_FLASH_SESSION_DIR")) {
             ss.session_cache_dir = sdir_env;
+        } else {
+            ss.session_cache_dir = default_session_cache_dir();
+        }
+        if (has_flag(argc, argv, "--session-cache-max-gib")) {
+            const char* v = flag_value(argc, argv, "--session-cache-max-gib");
+            char* end = nullptr;
+            const double gval = v ? std::strtod(v, &end) : -1.0;
+            if (!v || end == v || *end != '\0' || !std::isfinite(gval) || gval < 0.0) {
+                std::fprintf(stderr, "hy4-flash --session-cache-max-gib requires a nonnegative finite number\n");
+                return 2;
+            }
+            ss.session_cache_max_gib = gval;
+        }
+        if (!cache_option("--session-cache-slots", ss.session_cache_slots)) {
+            std::fprintf(stderr, "hy4-flash --session-cache-slots requires a nonnegative integer\n");
+            return 2;
         }
         ss.enable_suffix = draft_enable_suffix;
         // The drafter is read and checked here, before READY, so a wrong file fails the start and not the
@@ -2495,6 +2517,7 @@ int run_impl(int argc, char** argv) {
                 "fused_moe_v2=%d moe_backend=%s dense_bf16=%d dense_w8a8=%d legacy_tc=%d "
                 "verify_dedup_v2=%d smem_iq=%d bf16_r4=%d fused_cpu_gu=%d cache_complement=1 sam128k=1 cost_learner=1 "
                 "t1_planner=%d dev_hits_plan=%d win_wave_pipe=%d engram_inplace=1 "
+                "session_3tier_spill=%d "
                 "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s%s\n",
                 at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
                 ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
@@ -2522,6 +2545,8 @@ int run_impl(int argc, char** argv) {
                 ef_on("STRATA_HY4_FLASH_T1_PLANNER", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_WINDOW_DEVICE_PLAN", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_WINDOW_PARALLEL_PIPELINE", true) ? 1 : 0,
+                (!ss.session_cache_dir.empty() && !is_session_dir_disabled(ss.session_cache_dir) &&
+                 ss.session_cache_max_gib > 0.0 && ss.session_cache_slots > 0) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
                 dfly_window_name(draft_window), rp_feat.c_str());
         }

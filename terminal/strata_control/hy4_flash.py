@@ -84,6 +84,10 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("dfly21", b"dfly2.1"),
                 ("dfly21", b"dfly21"),
                 ("dfly", b"--draft dfly requires F16 or Q8_0 KV"),
+                ("session_cache_dir", b"--session-cache-dir"),
+                ("session_cache_max_gib", b"--session-cache-max-gib"),
+                ("session_cache_slots", b"--session-cache-slots"),
+                ("conversation_cache_dir", b"--conversation-cache-dir"),
             ) if data.find(marker) >= 0}
     except (OSError, ValueError):
         return set()
@@ -440,11 +444,28 @@ def defaults(s, computer, src: Path | None = None):
         raise ValueError("Remove STRATA_HY4_FLASH_EXPERT_HOST_GIB and select the hy4-flash storage mode with --resident-experts.")
     advanced = {"--temp", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last", "--seed", "--greedy",
                 "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode", "--draft-window",
-                "--kv-resident", "--engram"}
-    hip_extra_allowed = {"--temperature", "--conversation-cache-gib"}
+                "--kv-resident", "--engram",
+                "--session-cache-dir", "--session-cache-max-gib", "--session-cache-slots"}
+    hip_extra_allowed = {"--temperature", "--conversation-cache-gib", "--conversation-cache-dir"}
     for flag in s.extra:
         if flag.startswith("--") and flag not in advanced and flag not in hip_extra_allowed:
             raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
+    if "--session-cache-max-gib" in s.extra:
+        raw_gib = str(s.extra["--session-cache-max-gib"]).strip()
+        try:
+            gval = float(raw_gib)
+        except ValueError as exc:
+            raise ValueError(f"hy4-flash --set --session-cache-max-gib expects a number, got {raw_gib!r}") from exc
+        if not math.isfinite(gval) or gval < 0.0:
+            raise ValueError("--session-cache-max-gib must be a finite, non-negative GiB budget.")
+    if "--session-cache-slots" in s.extra:
+        raw_slots = str(s.extra["--session-cache-slots"]).strip()
+        try:
+            sval = int(raw_slots)
+        except ValueError as exc:
+            raise ValueError(f"hy4-flash --set --session-cache-slots expects an integer, got {raw_slots!r}") from exc
+        if sval < 0:
+            raise ValueError("--session-cache-slots must be a non-negative integer.")
     preferred_vendor = getattr(computer, "engine_vendor", None)
     all_cards = [g for g in computer.usable_gpus if g.get("vendor") in SUPPORTED_VENDORS]
     cards = [g for g in all_cards if g.get("vendor") == preferred_vendor] if preferred_vendor in SUPPORTED_VENDORS else all_cards
@@ -495,6 +516,9 @@ def defaults(s, computer, src: Path | None = None):
             except ValueError as exc:
                 raise ValueError(f"hy4-flash --set --conversation-cache-mib expects a number, got {raw_mib!r}") from exc
             s.extra.setdefault("--conversation-cache-gib", f"{gib:g}")
+        if "--session-cache-max-gib" in s.extra:
+            raw_sgib = s.extra.pop("--session-cache-max-gib")
+            s.extra.setdefault("--conversation-cache-gib", str(raw_sgib).strip())
         hip_unsupported = {"--repeat-penalty", "--repeat-last", "--greedy", "--conversation-cache-slots"}
         for flag in s.extra:
             if flag in hip_unsupported:
@@ -790,6 +814,72 @@ def pack_path(s) -> Path:
 
 def missing_pack(pack: Path) -> list[str]:
     return [name for name in PACK_FILES if not (pack / name).is_file()]
+
+
+_SESSION_DISABLED_TOKENS = frozenset({"off", "none", "0", "false"})
+
+
+def is_session_cache_disabled(value) -> bool:
+    return value is not None and str(value).strip().lower() in _SESSION_DISABLED_TOKENS
+
+
+def session_cache_dir(s, environ=None) -> Path | None:
+    """Resolve the default-ON 3-tier NVMe session spill directory (`<data_dir>/sessions/hy4-flash`),
+    respecting `--data-dir`, `STRATA_DATA_DIR`, `STRATA_HOME`, and sandbox isolation (`paths.state_base`).
+    Returns None only when the user explicitly opted out (`off` / `none` / `0` / `false`)."""
+    env = os.environ if environ is None else environ
+    extra = getattr(s, "extra", None) or {}
+    explicit = extra.get("--session-cache-dir")
+    if explicit is None:
+        explicit = extra.get("--conversation-cache-dir")
+    if explicit is not None:
+        if is_session_cache_disabled(explicit):
+            return None
+        return Path(str(explicit)).expanduser().resolve()
+    env_dir = extra.get("STRATA_HY4_FLASH_SESSION_DIR") or env.get("STRATA_HY4_FLASH_SESSION_DIR")
+    if env_dir is not None and str(env_dir).strip() != "":
+        if is_session_cache_disabled(env_dir):
+            return None
+        return Path(str(env_dir)).expanduser().resolve()
+    data_dir = getattr(s, "data_dir", None)
+    if data_dir:
+        return Path(str(data_dir)).expanduser().resolve() / "sessions" / "hy4-flash"
+    for key in ("STRATA_DATA_DIR", "STRATA_HOME"):
+        val = env.get(key)
+        if val and str(val).strip():
+            return Path(str(val)).expanduser().resolve() / "sessions" / "hy4-flash"
+    from strata_control import paths
+    return paths.state_base(env) / "sessions" / "hy4-flash"
+
+
+def session_cache_cli_args(s, backend: str, caps: set[str], environ=None) -> list[str]:
+    """Emit backend-appropriate 3-tier session cache flags ONLY when the engine binary advertises them
+    (so older engine binaries never fail with an unknown flag). Zero user env vars required."""
+    extra = getattr(s, "extra", None) or {}
+    sdir = session_cache_dir(s, environ=environ)
+    out: list[str] = []
+    if backend == "hip":
+        if sdir is None:
+            return out
+        if "conversation_cache_dir" in caps:
+            out += ["--conversation-cache-dir", str(sdir)]
+            if "--conversation-cache-gib" in extra:
+                out += ["--conversation-cache-gib", str(extra["--conversation-cache-gib"]).strip()]
+            elif "--session-cache-max-gib" in extra:
+                out += ["--conversation-cache-gib", str(extra["--session-cache-max-gib"]).strip()]
+        elif "session_cache_dir" in caps:
+            out += ["--session-cache-dir", str(sdir)]
+        return out
+    if "session_cache_dir" not in caps:
+        return out
+    if sdir is None:
+        return ["--session-cache-dir", "off"]
+    out += ["--session-cache-dir", str(sdir)]
+    if "--session-cache-max-gib" in extra and "session_cache_max_gib" in caps:
+        out += ["--session-cache-max-gib", str(extra["--session-cache-max-gib"]).strip()]
+    if "--session-cache-slots" in extra and "session_cache_slots" in caps:
+        out += ["--session-cache-slots", str(extra["--session-cache-slots"]).strip()]
+    return out
 
 
 def mtp_host_experts(s) -> bool:
@@ -1127,6 +1217,9 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     if parallel > 1:
         args += ["--parallel", str(parallel)]
+    exe = str(engine_path(s, src))
+    caps = runtime_capabilities(exe)
+    args += session_cache_cli_args(s, "metal", caps)
     env = {k: str(v) for k, v in s.extra.items() if not k.startswith("--")}
     if getattr(s, "kv_resident", None) is not None or "--kv-resident" in (getattr(s, "extra", None) or {}):
         print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
@@ -1135,8 +1228,9 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash-metal"
     effort = reasoning_level(getattr(s, "effort", None) or getattr(s, "thinking", None), build=build)
-    return {"exe": str(engine_path(s, src)), "cwd": str(src), "arch": "hy4-flash", "backend": "metal",
+    return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": "metal",
             "model_name": mname, "tokenizer": str(pack / "tokenizer"),
+            **({"data_dir": str(Path(s.data_dir).expanduser().resolve())} if getattr(s, "data_dir", None) else {}),
             **({"hy4_gguf_build": build} if build else {}),
             **({"hy4_engram": str(engram)} if engram else {}),
             **({"reasoning_effort": effort} if effort is not None else {}),
@@ -1410,7 +1504,8 @@ def config(s, src: Path) -> dict:
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
             (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5),
-              "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
+              "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []) +
+            session_cache_cli_args(s, backend, caps))
     user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"}) if backend == "metal" else _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
@@ -1418,6 +1513,7 @@ def config(s, src: Path) -> dict:
     effort = reasoning_level(getattr(s, "effort", None) or getattr(s, "thinking", None), build=build)
     return {"exe": exe, "cwd": str(src), "arch": "hy4-flash", "backend": backend,
             "model_name": mname, "tokenizer": str(pack / "tokenizer"),
+            **({"data_dir": str(Path(s.data_dir).expanduser().resolve())} if getattr(s, "data_dir", None) else {}),
             **({"hy4_gguf_build": build} if build else {}),
             **({"hy4_engram": str(engram)} if engram is not None else {}),
             **({"kv_resident": int(kv_res)} if kv_res is not None else {}),

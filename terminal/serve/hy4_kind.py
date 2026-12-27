@@ -144,6 +144,138 @@ def resolve_engram_arg(cfg: dict, args: list[str]) -> str | None:
         return None
 
 
+_SESSION_DISABLED_TOKENS = frozenset({"off", "none", "0", "false"})
+
+
+def _session_disabled(val) -> bool:
+    return val is not None and str(val).strip().lower() in _SESSION_DISABLED_TOKENS
+
+
+def resolve_session_cache_dir(cfg: dict, environ=None) -> Path | None:
+    """Resolve the default-ON 3-tier NVMe session spill folder (`<data_dir>/sessions/hy4-flash`),
+    respecting `cfg["session_cache_dir"]`, `cfg["data_dir"]`, `STRATA_HY4_FLASH_SESSION_DIR`,
+    `STRATA_DATA_DIR`, `STRATA_HOME`, and sandbox isolation (`paths.state_base`)."""
+    env = os.environ if environ is None else environ
+    explicit = cfg.get("session_cache_dir")
+    if explicit is not None and str(explicit).strip() != "":
+        if _session_disabled(explicit):
+            return None
+        return Path(str(explicit)).expanduser().resolve()
+    env_dir = env.get("STRATA_HY4_FLASH_SESSION_DIR")
+    if env_dir is not None and str(env_dir).strip() != "":
+        if _session_disabled(env_dir):
+            return None
+        return Path(str(env_dir)).expanduser().resolve()
+    data_dir = cfg.get("data_dir")
+    if data_dir and str(data_dir).strip():
+        return Path(str(data_dir)).expanduser().resolve() / "sessions" / "hy4-flash"
+    for key in ("STRATA_DATA_DIR", "STRATA_HOME"):
+        val = env.get(key)
+        if val and str(val).strip():
+            return Path(str(val)).expanduser().resolve() / "sessions" / "hy4-flash"
+    from strata_control import paths
+    return paths.state_base(env) / "sessions" / "hy4-flash"
+
+
+def session_cache_args(args: list[str], cfg: dict, exe: str | None, backend: str, *,
+                       announce: bool = True, environ=None) -> list[str]:
+    """Wire default-ON 3-tier session cache CLI flags per backend, guarded by `engine_has_text` so
+    older binaries lacking the flag never break. Translates `--session-cache-dir` / `--session-cache-max-gib`
+    cleanly to HIP's `--conversation-cache-dir` / `--conversation-cache-gib` when needed."""
+    from serve.server_parts.engines import engine_has_text
+
+    has_sess_dir = engine_has_text(exe, b"--session-cache-dir") if exe else None
+    has_conv_dir = engine_has_text(exe, b"--conversation-cache-dir") if exe else None
+    has_max_gib = engine_has_text(exe, b"--session-cache-max-gib") if exe else None
+    has_slots = engine_has_text(exe, b"--session-cache-slots") if exe else None
+    has_conv_gib = engine_has_text(exe, b"--conversation-cache-gib") if exe else None
+
+    out: list[str] = []
+    dropped: list[str] = []
+    explicit_dir_seen = False
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        has_val = i + 1 < len(args) and not str(args[i + 1]).startswith("--")
+        if tok == "--session-cache-dir" and has_val:
+            explicit_dir_seen = True
+            val = str(args[i + 1])
+            if backend == "hip" and has_sess_dir is not True:
+                if _session_disabled(val):
+                    pass
+                elif has_conv_dir is True:
+                    if "--conversation-cache-dir" not in args:
+                        out += ["--conversation-cache-dir", val]
+                elif has_conv_dir is False:
+                    dropped.append(tok)
+            elif has_sess_dir is False:
+                dropped.append(tok)
+            else:
+                out += [tok, val]
+            i += 2
+            continue
+        if tok == "--conversation-cache-dir" and has_val:
+            explicit_dir_seen = True
+            val = str(args[i + 1])
+            if _session_disabled(val):
+                if backend != "hip" and has_sess_dir is True:
+                    out += ["--session-cache-dir", "off"]
+            elif has_conv_dir is False:
+                if has_sess_dir is True:
+                    out += ["--session-cache-dir", val]
+                else:
+                    dropped.append(tok)
+            else:
+                out += [tok, val]
+            i += 2
+            continue
+        if tok == "--session-cache-max-gib" and has_val:
+            val = str(args[i + 1])
+            if backend == "hip" and has_max_gib is not True:
+                if has_conv_gib is True and "--conversation-cache-gib" not in args:
+                    out += ["--conversation-cache-gib", val]
+                elif has_conv_gib is False:
+                    dropped.append(tok)
+            elif has_max_gib is False:
+                dropped.append(tok)
+            else:
+                out += [tok, val]
+            i += 2
+            continue
+        if tok == "--session-cache-slots" and has_val:
+            val = str(args[i + 1])
+            if has_slots is False:
+                dropped.append(tok)
+            else:
+                out += [tok, val]
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+
+    if dropped and announce:
+        print(f"[strata] Hy4-Flash ({backend or 'cuda'}): ignored unsupported session cache flag(s) {', '.join(dropped)}",
+              flush=True)
+
+    if explicit_dir_seen:
+        return out
+
+    sdir = resolve_session_cache_dir(cfg, environ=environ)
+    if sdir is None:
+        if backend != "hip" and has_sess_dir is True:
+            out += ["--session-cache-dir", "off"]
+        return out
+
+    if backend == "hip":
+        if has_conv_dir is True:
+            out += ["--conversation-cache-dir", str(sdir)]
+        elif has_sess_dir is True:
+            out += ["--session-cache-dir", str(sdir)]
+    elif has_sess_dir is True:
+        out += ["--session-cache-dir", str(sdir)]
+    return out
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a Hy4-Flash start: the config's (setup wrote --native, --engram, --vision, --max-context, ...), the options the person set by hand over them, `--gpus`
     for multi-GPU expert parallelism (Main first, Helpers after, matching child_env's Helper..Main visibility order), the drafter (on by default, when the engine has it) and
@@ -180,11 +312,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     backend = str(cfg.get("backend") or "").strip().lower()
     if is_gguf_cfg and backend in ("cuda", "metal"):
         # Direct GGUF CUDA/Metal strata-hy4 runs carry their own flags (--native, --engram, --pack, --context,
-        # --expert-vram, --vision-shard, --draft-model, --hy4-peer-device); honor --parallel and strip Flash-Next flags.
+        # --expert-vram, --vision-shard, --draft-model, --hy4-peer-device, --session-cache-dir); honor --parallel
+        # and strip Flash-Next flags.
         par = cfg.get("parallel")
         if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
             args += ["--parallel", str(par)]
-        return [a for a in args if a != "--prompt-cache-spread"]
+        args = [a for a in args if a != "--prompt-cache-spread"]
+        return session_cache_args(args, cfg, exe or cfg.get("exe"), backend, announce=announce)
     if is_gguf_cfg:
         par = cfg.get("parallel")
         if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
@@ -206,7 +340,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         _sycl_unsupported = {"--temp", "--temperature", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last",
                              "--seed", "--greedy", "--conversation-cache-mib", "--conversation-cache-gib", "--conversation-cache-slots"}
         _val_flags = {"--temp", "--temperature", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last",
-                      "--seed", "--conversation-cache-mib", "--conversation-cache-gib", "--conversation-cache-slots"}
+                      "--seed", "--conversation-cache-mib", "--conversation-cache-gib", "--conversation-cache-slots",
+                      "--conversation-cache-dir", "--session-cache-dir", "--session-cache-max-gib", "--session-cache-slots"}
         cleaned: list[str] = []
         dropped: list[str] = []
         i = 0
@@ -263,6 +398,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--vision-mode", vmode]
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     args = [a for a in args if a != "--prompt-cache-spread"]
+    args = session_cache_args(args, cfg, exe or cfg.get("exe"), backend or "cuda", announce=announce)
     return args
 
 
