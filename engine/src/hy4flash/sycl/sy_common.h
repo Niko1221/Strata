@@ -194,6 +194,7 @@ struct DevCaps {
     bool has_xmx_sg8 = false;
     bool has_xmx_sg16 = false;
     bool is_xe2_plus = false;
+    bool is_bmg = false;
 };
 
 inline const DevCaps& dev_caps() {
@@ -264,7 +265,8 @@ inline const DevCaps& dev_caps() {
             try {
                 namespace exp = sycl::ext::oneapi::experimental;
                 const auto a = dev.get_info<exp::info::device::architecture>();
-                if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31 ||
+                d.is_bmg = a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31;
+                if (d.is_bmg ||
                     a == exp::architecture::intel_gpu_lnl_m || a == exp::architecture::intel_gpu_pvc ||
                     a == exp::architecture::intel_gpu_pvc_vg) {
                     xe2 = true;
