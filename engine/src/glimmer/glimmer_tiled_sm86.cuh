@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_tiled_sm86.cuh
 // Clean-room MIT Lossless In-Place 16-Row MMA-Tiled Q4_K (144 B/256) & Q6_K (210 B/256)
 // Direct-__ldg Tensor Core & DP4A Kernels for NVIDIA Ampere (sm_86).
+// Opened to NVIDIA Turing (sm_75), opt-in with GLIMMER_TILES_SM75=1: 2026-12-26, Martin J.-D. Otis and Claude Opus 5.6.
 //
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
@@ -323,7 +324,7 @@ __device__ __forceinline__ void q4k_tiled_chunk_mma(
     const float  (&sxs)[8][NTILES * 8],
     float (&acc)[NTILES][4],
     int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const uint4 m0v = __ldg(&wc.meta[g]);
     const uint4 m1v = __ldg(&wc.meta[g + 8]);
     const half2 dm0 = *reinterpret_cast<const half2*>(&m0v.x);
@@ -397,7 +398,7 @@ template <int NWARPS, int NTILES, bool SPLIT_K>
 __global__ void __launch_bounds__(NWARPS * 32) k_q4k_tiled_tc(
     const Q4KTiledChunk* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T, int num_splits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NWARPS * 32;
     const int t_base = static_cast<int>(SPLIT_K ? blockIdx.z : blockIdx.y) * BN;
@@ -485,7 +486,7 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_q4k_tiled_multi_intra_s
     const Q4KTiledChunk* __restrict__ w2, float* __restrict__ y2, int n2,
     const Q4KTiledChunk* __restrict__ w3, float* __restrict__ y3, int n3,
     const Q81Block* __restrict__ xq, int n_in, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NTILE_M * NW_K * 32;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -600,7 +601,7 @@ __global__ void __launch_bounds__(128) k_q4k_tiled_ffn_gu_q8_1(
     const Q4KTiledChunk* __restrict__ wg, const Q4KTiledChunk* __restrict__ wu,
     const Q81Block* __restrict__ xq, Q81Block* __restrict__ y_q8,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -665,7 +666,7 @@ template <int NWARPS, int NTILES, bool SPLIT_K>
 __global__ void __launch_bounds__(NWARPS * 32) k_q6k_tiled_tc(
     const Q6KTiledChunk* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T, int num_splits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NWARPS * 32;
     const int t_base = static_cast<int>(SPLIT_K ? blockIdx.z : blockIdx.y) * BN;
@@ -1575,7 +1576,7 @@ __device__ __forceinline__ void r4_tiled_chunk_mma(
     const int8_t (&sxq)[NTILES * 8][272],
     const __half (&sdx)[8][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const float d0 = __ldg(&wc.d_super[g]);
     const float d1 = __ldg(&wc.d_super[g + 8]);
     const uint32_t sc0_0 = __ldg(&wc.sc0[g]),     sc0_1 = __ldg(&wc.sc1[g]);
@@ -1661,7 +1662,7 @@ __device__ __forceinline__ void iq4xs_tiled_chunk_mma(
     const int8_t (&sxq)[NTILES * 8][272],
     const __half (&sdx)[8][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const uint2 m0 = __ldg(&wc.meta[g]), m1 = __ldg(&wc.meta[g + 8]);
     const float d0 = __half2float(__ushort_as_half(static_cast<uint16_t>(m0.x & 0xFFFFu)));
     const float d1 = __half2float(__ushort_as_half(static_cast<uint16_t>(m1.x & 0xFFFFu)));
@@ -1711,7 +1712,7 @@ __device__ __forceinline__ void q3k_tiled_chunk_mma(
     const int8_t (&sxq)[NTILES * 8][272],
     const __half (&sdx)[8][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const float d0 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g])));
     const float d1 = __half2float(__ushort_as_half(__ldg(&wc.d_f16[g + 8])));
     const uint32_t s0_0 = __ldg(&wc.sc0[g]),     s0_1 = __ldg(&wc.sc1[g]),     s0_2 = __ldg(&wc.sc2[g]);
@@ -1794,7 +1795,7 @@ __device__ __forceinline__ void q2k_tiled_chunk_mma(
     const __half (&sdx)[8][NTILES * 8],
     const int16_t (&sxs16)[16][NTILES * 8],
     float (&acc)[NTILES][4], int lane, int g, int tig) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     const uint32_t dm0_u = __ldg(&wc.dm[g]), dm1_u = __ldg(&wc.dm[g + 8]);
     const half2 dm0 = *reinterpret_cast<const half2*>(&dm0_u);
     const half2 dm1 = *reinterpret_cast<const half2*>(&dm1_u);
@@ -1852,7 +1853,7 @@ template <int KIND, int MODE, typename ChunkT, int NWARPS, int NTILES, bool SPLI
 __global__ void __launch_bounds__(NWARPS * 32) k_gen_tiled_tc(
     const ChunkT* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T, int num_splits) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NWARPS * 32;
     const int t_base = static_cast<int>(SPLIT_K ? blockIdx.z : blockIdx.y) * BN;
@@ -1946,7 +1947,7 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_gen_tiled_intra_sk(
     const ChunkT* __restrict__ w0, float* __restrict__ y0, int n0,
     const ChunkT* __restrict__ w1, float* __restrict__ y1, int n1,
     const Q81Block* __restrict__ xq, int n_in, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NTILE_M * NW_K * 32;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -2049,7 +2050,7 @@ __global__ void __launch_bounds__(128) k_gen_tiled_ffn_gu_q8_1(
     const ChunkT* __restrict__ wg, const ChunkT* __restrict__ wu,
     const Q81Block* __restrict__ xq, Q81Block* __restrict__ y_q8,
     int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;
@@ -2476,7 +2477,7 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) k_r4_tiled_hetero_pair_in
     int mode0, const R4TiledChunk* __restrict__ w0, float* __restrict__ y0, int n0,
     int mode1, const R4TiledChunk* __restrict__ w1, float* __restrict__ y1, int n1,
     const Q81Block* __restrict__ xq, int n_in, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     constexpr int NTHREADS = NTILE_M * NW_K * 32;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
@@ -2566,7 +2567,7 @@ __global__ void __launch_bounds__(128) k_r4_tiled_ffn_gu_hetero_q8_1(
     int mode_u, const R4TiledChunk* __restrict__ wu,
     const Q81Block* __restrict__ xq,
     Q81Block* __restrict__ yq, int n_in, int n_out, int T) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     constexpr int BN = NTILES * 8;
     const int t_base = static_cast<int>(blockIdx.y) * BN;
     const int t_rem = T - t_base;

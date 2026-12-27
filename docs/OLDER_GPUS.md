@@ -299,6 +299,12 @@ existing config; this is not a complete run config:
 use it only if different rounding is acceptable. It did not improve decode. Numbers are in the history section. These switches are
 existing code ([gemm.cu](../engine/src/prefill/gemm.cu), [qsa_select.cu](../engine/src/kernels/cuda/qsa_select.cu)), not new kernels.
 
+The Muse Glimmer engine has one more opt-in switch. `GLIMMER_TILES_SM75=1` rearranges the Q4_K, Q6_K, Q3_K, Q2_K and IQ4_XS
+weights in VRAM, once at load, into the 16-row tiles that RTX 30 cards already use. The size does not change. One verify window of
+16 tokens went from 96.9 to 44.9 ms on one Quadro RTX 8000 (ECC off). Without a draft model the result depends on the number of
+requests: +12 % with one, -14 % with two, +55 % with three. The products are summed in another order, so a greedy reply can differ
+from the default one. `GLIMMER_DISABLE_SM86_TILED=1` wins over it.
+
 ## AMD: building gfx906 and gfx1012
 
 Setup does not build these. Build by hand and run `terminal/serve/server.py` with a config, as on any other card.

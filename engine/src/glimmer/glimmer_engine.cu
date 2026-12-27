@@ -2473,7 +2473,8 @@ struct GlimmerEngine::Impl {
             uint8_t* shared_act = w.alloc<uint8_t>(act_scratch);
             w.q8_1  = shared_act;
             w.x_f16 = reinterpret_cast<__half*>(shared_act);
-            const size_t ffn_q8_rows = (w.sm_major >= 8) ? 64u : 3u;
+            // The tiled gate+up kernels write up to 64 rows here, also on sm_75 (2026-12-26, Martin J.-D. Otis and Claude Opus 5.6).
+            const size_t ffn_q8_rows = (w.sm_major >= 8 || uses_inplace_tiles(w)) ? 64u : 3u;
             w.ffn_q8_1 = w.alloc<uint8_t>(ffn_q8_rows * ((static_cast<size_t>(I) + 31u) / 32u) * 36u);
 
             // Hybrid CPU+GPU FFN per-device double-buffered copy streams & private d_y_cpu[2]
@@ -3164,14 +3165,23 @@ struct GlimmerEngine::Impl {
 
     // ---- Load-Time Zero-Overhead Ampere sm_86 16-Row MMA-Tiled Q4_K / Q6_K Repack ----
 
+    // The in-place tiles are the default on sm_86. On sm_75 they are opt-in (GLIMMER_TILES_SM75=1): the m16n8k32
+    // product runs as two m8n8k16 there, and the gain comes from the contiguous weight reads.
+    // Added 2026-12-26, Martin J.-D. Otis and Claude Opus 5.6.
+    bool uses_inplace_tiles(const DeviceWorkspace& w) const noexcept {
+        if (flags.disable_sm86_tiled) return false;
+        return (w.sm_major == 8 && w.sm_minor == 6) ||
+               (flags.tiles_sm75 && w.sm_major == 7 && w.sm_minor >= 5 && allow_tc16(w));
+    }
+
     void repack_model_tiled_sm86() {
         if (flags.disable_sm86_tiled) return;
 
-        bool any_sm86 = false;
+        bool any_tiled = false;
         for (int d = 0; d < model.num_gpus; ++d) {
-            if (ws[d].sm_major == 8 && ws[d].sm_minor == 6) any_sm86 = true;
+            if (uses_inplace_tiles(ws[d])) any_tiled = true;
         }
-        if (!any_sm86) return;
+        if (!any_tiled) return;
 
         const double t0 = now_sec();
         int cnt[8] = {};
@@ -3187,7 +3197,7 @@ struct GlimmerEngine::Impl {
             const int d = mat.device;
             if (d < 0 || d >= model.num_gpus) return;
             auto& w = ws[d];
-            if (!(w.sm_major == 8 && w.sm_minor == 6)) return;
+            if (!uses_inplace_tiles(w)) return;
 
             const int N = mat.n_out;
             const int K = mat.n_in;
@@ -3901,7 +3911,8 @@ struct GlimmerEngine::Impl {
         }
 
         // 2a-sm61. Opt-in cleanroom sm_61+ DP4A Q4_K x Q8_1 kernels (T=2..16 verify/draft & T>16 prefill).
-        if (allow_sm61_dp4a(w) && qt == 12 && (K & 255) == 0 &&
+        // They read plain rows, so a tiled matrix must not come here (2026-12-27, Martin J.-D. Otis and Claude Opus 5.6).
+        if (allow_sm61_dp4a(w) && !d_ptr_is_tiled(mat) && qt == 12 && (K & 255) == 0 &&
             (reinterpret_cast<std::uintptr_t>(mat.d_ptr) & 15u) == 0u && T >= 2) {
             if (!w.q8_1_valid) {
                 glimmer_quantize_q8_1(x_f32, w.q8_1, K, T, w.stream);
@@ -6853,9 +6864,10 @@ struct GlimmerEngine::Impl {
                     d_ok = tiled86::launch_q4k_tiled_tc(
                         dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, w.kv_part_o, w.kv_part_o_floats,
                         I, H, M, w.stream);
-                } else if (dl.wffn_down.sm86_tiled_kind == tiled86::kQ6K) {
-                    d_ok = tiled86::launch_q6k_tiled_tc(
-                        dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, w.kv_part_o, w.kv_part_o_floats,
+                } else if (tiled86::is_inplace_tiled(dl.wffn_down.sm86_tiled_kind)) {
+                    // Every tiled type, not only Q6_K (2026-12-27, Martin J.-D. Otis and Claude Opus 5.6).
+                    d_ok = tiled86::launch_tiled_tc(
+                        dl.wffn_down.sm86_tiled_kind, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, w.kv_part_o, w.kv_part_o_floats,
                         I, H, M, w.stream);
                 } else {
                     d_ok = amp86::launch_amp86_tc(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream, tc16_bm_mode) ||

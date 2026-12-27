@@ -4480,8 +4480,8 @@ static void test_batch_sync_consolidate_parity() {
 }
 
 static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
-    if (prop.major < 8) {
-        std::printf("[SKIP] test_sm86_tiled_kernels (requires SM80+)\n");
+    if (prop.major < 7 || (prop.major == 7 && prop.minor < 5)) {
+        std::printf("[SKIP] test_sm86_tiled_kernels (requires SM75+)\n");
         return;
     }
     SplitMix64 rng(0x5A8671EDULL);
