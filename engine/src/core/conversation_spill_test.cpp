@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <cstdlib>
 #include <filesystem>
@@ -735,6 +736,47 @@ int main() {
         check(sp.put(img(70), id, e, nullptr, wo, &kind), "floor: 0 is no check");
         sp.close();
         fs::remove_all(froot, ec);
+    }
+    {   // the same with the disk's real free space: another file fills it while the tier is open; the old entry must survive the refusal and a restart
+        constexpr uint64_t MiB = uint64_t(1) << 20;
+        const fs::path nroot = fs::temp_directory_path() / ("strata-spill-native-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{71, 72};
+        SavedConversation old, longer;
+        old.live.ids = {1, 2, 3};
+        for (uint64_t i = 0; i < MiB; ++i) old.live.gdn.push_back((uint8_t) (i * 31 >> 3));
+        old.cvec = true;
+        longer = old;
+        longer.live.ids.push_back(4);
+        std::string e;
+        std::error_code e2;
+        auto avail = [&] { const fs::space_info i = fs::space(nroot, e2); return e2 ? 0 : (uint64_t) i.available; };
+        ConversationSpill sp;
+        check(sp.open(nroot, 5 * MiB / 2, e, nullptr, &id) && sp.persistent() && sp.put(old, id, e), "native: a persistent tier with room for one entry");
+        const uint64_t start = avail();
+        SessionWriteOptions wo;   // (no free_space: the file system is asked)
+        wo.min_free_bytes = start > 128 * MiB ? start - 32 * MiB : 0;
+        if (wo.min_free_bytes) {
+            std::vector<char> block(MiB);   // (random, so that a compressing file system cannot shrink it)
+            std::mt19937 rng(1);
+            for (char& c : block) c = (char) rng();
+            std::ofstream fill(nroot / "fill", std::ios::binary);
+            for (int i = 0; i < 64; ++i) fill.write(block.data(), (std::streamsize) block.size());
+        }
+        auto under = [&] { return avail() + 16 * MiB < wo.min_free_bytes; };
+        SessionError kind = SessionError::none;
+        const bool before = under(), refused = !sp.put(longer, id, e, nullptr, wo, &kind), after = under();
+        const uint64_t reserved = sp.budget().reserved;
+        sp.close();
+        fs::remove(nroot / "fill", e2);
+        if (before && after) {   // (other programs use this disk too: it counts only if the space was short on both sides of the write)
+            size_t adopted = 0;
+            SavedConversation back;
+            check(refused && kind == SessionError::storage && reserved == 0, "native: under the minimum: refused");
+            check(sp.open(nroot, 5 * MiB / 2, e, nullptr, &id, &adopted) && adopted == 1 && sp.take(0, id, {}, back, e) &&
+                  back.live.ids == old.live.ids && back.live.gdn == old.live.gdn, "native: after a restart the old entry is read back in full");
+            sp.close();
+        } else std::printf("native: too little disk space here, or it did not fall as expected: refusal not tested\n");
+        fs::remove_all(nroot, ec);
     }
     {   // the idle writer on a tier smaller than the parked set, driven as generate.cpp's spill_live and spill_persist_one drive it
         constexpr uint64_t MiB = uint64_t(1) << 20;
