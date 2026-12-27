@@ -422,7 +422,10 @@ int main(int argc, char** argv) {
     bool mpi_experts = false;
 #endif
     std::string cc_dir;
-    double cc_gib = 40.0;
+    double cc_gib = 32.0;
+    int cc_ssd_slots = 64;
+    double cc_ram_mib = -1.0;
+    int cc_ram_slots = 4;
     int cc_min = 1024;
     int gpu = -1;
     std::string gpus_csv = getenv("HY4_GPUS") ? getenv("HY4_GPUS") : "";
@@ -536,10 +539,51 @@ int main(int argc, char** argv) {
         else if (a == "--spec-exact") scfg.exact = atoi(nxt().c_str()) != 0;
         else if (a == "--parity-m") parity_list = nxt();
         else if (a == "--session-reuse") session_reuse = atoi(nxt().c_str()) != 0;
-        else if (a == "--conversation-cache-dir") cc_dir = nxt();
-        else if (a == "--conversation-cache-gib") cc_gib = atof(nxt().c_str());
-        else if (a == "--conversation-cache-mib") cc_gib = atof(nxt().c_str()) / 1024.0;
-        else if (a == "--conversation-cache-slots") (void)nxt();
+        else if (a == "--conversation-cache-dir" || a == "--session-cache-dir") cc_dir = nxt();
+        else if (a == "--conversation-cache-gib" || a == "--session-cache-max-gib") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const double gval = std::strtod(v.c_str(), &end);
+            if (v.empty() || end == v.c_str() || *end != '\0' || !std::isfinite(gval) || gval < 0.0) {
+                printf("ERR %s requires a nonnegative finite number\n", a.c_str());
+                fflush(stdout);
+                return 2;
+            }
+            cc_gib = gval;
+        }
+        else if (a == "--session-cache-slots") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const long sval = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || end == v.c_str() || *end != '\0' || sval < 0) {
+                printf("ERR --session-cache-slots requires a nonnegative integer\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ssd_slots = (int)sval;
+        }
+        else if (a == "--conversation-cache-mib") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const double mval = std::strtod(v.c_str(), &end);
+            if (v.empty() || end == v.c_str() || *end != '\0' || !std::isfinite(mval) || mval < 0.0) {
+                printf("ERR --conversation-cache-mib requires a nonnegative finite number\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ram_mib = mval;
+        }
+        else if (a == "--conversation-cache-slots") {
+            const std::string v = nxt();
+            char* end = nullptr;
+            const long sval = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || end == v.c_str() || *end != '\0' || sval < 0) {
+                printf("ERR --conversation-cache-slots requires a nonnegative integer\n");
+                fflush(stdout);
+                return 2;
+            }
+            cc_ram_slots = (int)sval;
+        }
         else if (a == "--conversation-cache-min-tokens") cc_min = atoi(nxt().c_str());
         else if (a == "--vision" || a == "--vision-shard" || a == "--mmproj") vision_path = nxt();           // HY4-VISION: mmproj GGUF or Vision shard; loaded on the first request that carries a picture
         else if (a == "--vision-mode") {
@@ -704,6 +748,9 @@ int main(int argc, char** argv) {
         so.session_reuse = session_reuse;
         so.cc_dir = cc_dir;
         so.cc_gib = cc_gib;
+        so.cc_ssd_slots = cc_ssd_slots;
+        so.cc_ram_mib = cc_ram_mib;
+        so.cc_ram_slots = cc_ram_slots;
         so.cc_min = cc_min;
         so.tail_skip = tail_skip_arg;
         so.draft = draft;

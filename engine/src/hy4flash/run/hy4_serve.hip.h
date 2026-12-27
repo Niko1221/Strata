@@ -37,6 +37,7 @@
 #include "hy4_graph.hip.h"
 #include "hy4_spec.hip.h"
 #include "hy4_convcache.h"
+#include "hy4_convcache_3tier.h"
 #include "hy4_session_g3g4.h"
 
 namespace hy4 {
@@ -48,9 +49,12 @@ struct ServeOpts {
     int index_topk = 2048;
     bool no_index = false, no_engram = false;
     bool session_reuse = false;
-    std::string cc_dir;      // --conversation-cache-dir: SSD conversation cache (hy4_convcache.h); empty = off
-    double cc_gib = 40.0;    // --conversation-cache-gib
-    int cc_min = 1024;       // --conversation-cache-min-tokens
+    std::string cc_dir;       // --session-cache-dir / --conversation-cache-dir: empty = auto default-ON; "off" = SSD disabled
+    double cc_gib = 32.0;     // --session-cache-max-gib / --conversation-cache-gib
+    int cc_ssd_slots = 64;    // --session-cache-slots
+    double cc_ram_mib = -1.0; // --conversation-cache-mib (-1 = auto from free host RAM; 0 = RAM tier off)
+    int cc_ram_slots = 4;     // --conversation-cache-slots
+    int cc_min = 1024;        // --conversation-cache-min-tokens
     int tail_skip = 0;  // opt-in only (0 = OFF by default)
     std::string draft = "auto";  // auto = dfly2.1/dfly2/mtp when available; off; dfly2; dfly2.1; mtp
     std::string draft_model;     // optional external DFly2.1 GGUF path (--draft-model); auto-discovered for GGUF models
@@ -420,21 +424,25 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (vision_probe(eff_vision, vprobe_info, verr)) images_ok = true;
         else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
     }
-    ConvCache cc;
-    if (!o.cc_dir.empty()) {
-        if (!cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model))
-            fprintf(stderr, "[convcache] SSD dir %s unavailable; falling back to RAM rewind/parking\n", o.cc_dir.c_str());
-    }
-    if (!cc.rewind_on && o.session_reuse) {
-        cc.init_ram(r, -1.0, o.cc_min, o.model);
-    }
+    ConvCache3Tier cc;
+    cc.init(r, o.cc_dir, o.cc_gib, o.cc_ssd_slots, o.cc_ram_mib, o.cc_ram_slots, o.cc_min, o.model,
+            strata::hy4_flash::SessionDiskStore::kDefaultMinFreeBytes, ram_avail_gb());
+    cc.set_ram_admit([](std::size_t need_bytes) -> bool {
+        const double free_gb = ram_avail_gb();
+        return free_gb <= 0.1 || static_cast<double>(need_bytes) <= std::max(0.0, free_gb - 2.0) * 1073741824.0;
+    });
     const bool reuse = o.session_reuse || cc.on || cc.rewind_on;
     bool dirty = false;
+    std::vector<strata::hy4_flash::SessionImageSpan> live_img_spans;
     emit_hy4_active_features(r, use_spec ? spec->cfg.K : 0);
-    proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d vision_mode=%s conversation_cache=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
+    const std::string tier_info = cc.telemetry_info_line();
+    fprintf(stderr, "%s\n", tier_info.c_str());
+    proto("%s", tier_info.c_str());
+    proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d vision_mode=%s conversation_cache=%d session_3tier_spill=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
           g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V, r.Tc,
           reuse ? 1 : 0, use_spec ? df.drafter_name() : "none", images_ok ? 1 : 0,
           VisionEncoder::should_use_cpu(o.vision_mode) ? "cpu" : "gpu", cc.on ? cc.parked() : (cc.rewind_on ? 0 : -1),
+          cc.ssd_on ? 1 : 0,
           r.kv_resident_on ? r.kv_resident_cells : 0, (g3_env_on && vocab.ready()) ? 1 : 0);
     proto("READY %d stop", max_ctx);
 
@@ -524,6 +532,12 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("ERR prefill=1 is not supported");
             continue;
         }
+        std::vector<strata::hy4_flash::SessionImageSpan> prompt_img_spans;
+        prompt_img_spans.reserve(req_spans.size());
+        for (size_t k = 0; k < req_spans.size() && k < img_hashes.size(); ++k) {
+            prompt_img_spans.push_back(strata::hy4_flash::SessionImageSpan{
+                static_cast<int32_t>(req_spans[k].start), static_cast<int32_t>(req_spans[k].n), img_hashes[k]});
+        }
         // G4 + L2 KV reuse: works for BOTH text-only AND multimodal (picture) chats using `key_tok` vs `key_ids`!
         // Reuses text before the first picture immediately, reuses identical pictures (pixel+grid hash match),
         // and rejects different same-size pictures, resized pictures, or text-vs-image mismatches.
@@ -531,7 +545,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         bool from_ck = false;
         const bool allow_reuse = reuse && q.cache_prompt;
         if (allow_reuse && fwd > 0 && (int)key_tok.size() >= fwd) {
-            const int n = ConvCache::common(key_tok.data(), fwd, key_ids);
+            const int n = ConvCache3Tier::common(key_tok.data(), fwd, key_ids);
             if (n == fwd && fwd < T0) start = clamp_prefix_for_images(fwd, req_spans, T0);
             else if (cc.rewind_on && n > 0) {
                 const int s_live = cc.start_for(n, fwd, T0);
@@ -543,20 +557,20 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 }
             }
         }
-        ConvCache::Pick pk;
+        ConvCache3Tier::Pick pk;
         if (cc.on && q.cache_prompt) {
-            pk = cc.best(key_ids);
-            if (pk.ent >= 0) {
+            pk = cc.best(key_ids, prompt_img_spans);
+            if (pk.valid()) {
                 pk.start = clamp_prefix_for_images(pk.start, req_spans, T0);
-                if (pk.start <= start + 256) pk = ConvCache::Pick();
+                if (pk.start <= start + 256) pk = ConvCache3Tier::Pick();
             }
         }
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
-        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.id != 0 || !same_conv)) {
-            cc.park(r, key_tok, fwd, pk.id);  // protect pk.id from eviction; restore() resolves by stable pk.id
+        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.valid() || !same_conv)) {
+            cc.park(r, key_tok, fwd, pk.id, live_img_spans, {}, pk.ssd_path);  // protect RAM/SSD donor from eviction
             dirty = false;
         }
-        if (pk.id != 0 || pk.ent >= 0) {
+        if (pk.valid()) {
             std::string cerr;
             if (cc.restore(r, pk, cerr)) {
                 start = pk.start;
@@ -570,7 +584,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         } else if (from_ck) {
             cc.restore_checkpoint(r);
         }
-        if (start == 0 || pk.id != 0) cc.ck_pos = -1;
+        if (start == 0 || pk.valid()) cc.ck_pos = -1;
         // G4 Vision setup AFTER `start` is chosen: encode ONLY pictures ending strictly after `start` (0 ms ViT when cached!),
         // while ALWAYS loading full 3D mRoPE `d_tab` & `pos.delta` so post-image text & decode positions remain 100% exact!
         if (has_images) {
@@ -582,7 +596,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
                     r.vcache_release_vram(1280ull << 20);  // reclaim ~1.25 GiB from tail vcache slabs only when Vision runs on GPU
                 if (!venc.load(eff_vision, ierr, o.vision_mode)) {
                     venc.unload();
-                    if (pk.id != 0 || from_ck) { fwd = 0; key_tok.clear(); }
+                    if (pk.valid() || from_ck) { fwd = 0; key_tok.clear(); live_img_spans.clear(); }
                     if (in.stop.load()) {
                         proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
                         continue;
@@ -594,7 +608,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             int encoded_pics = 0;
             if (!vctx.setup_for_resume(need_enc > 0 ? &venc : nullptr, r.st, q.ids, recs, start, r.Tc, active_vcfg.image_token, ierr, &encoded_pics)) {
                 if (need_enc > 0) venc.unload();
-                if (pk.id != 0 || from_ck) { fwd = 0; key_tok.clear(); }
+                if (pk.valid() || from_ck) { fwd = 0; key_tok.clear(); live_img_spans.clear(); }
                 if (in.stop.load()) {
                     proto("DONE 0 %d %.1f 0.0 cancel", T0, (now_s() - t_req) * 1000.0);
                     continue;
@@ -618,6 +632,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         tok.assign(q.ids.begin(), q.ids.end());
         key_tok.assign(key_ids.begin(), key_ids.end());
+        live_img_spans = prompt_img_spans;
         fwd = start;
         if (start > 0) proto("RESUME %d", start);
         std::mt19937_64 rng(q.s.seed ? q.s.seed : std::random_device{}());
@@ -668,6 +683,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             } else {
                 fwd = 0;
                 key_tok.clear();
+                live_img_spans.clear();
                 dirty = false;
             }
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d", T0, prompt_ms, start);
@@ -753,15 +769,18 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (!reuse || !q.cache_prompt || nonfinite) {
             fwd = 0;
             key_tok.clear();
+            live_img_spans.clear();
             dirty = false;
         }
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
         emit_hy4_dispatch_stats();
+        fprintf(stderr, "%s\n", cc.stats_line().c_str());
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
     }
     emit_hy4_dispatch_stats();
-    if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, key_tok, fwd);
+    if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, key_tok, fwd, 0, live_img_spans);
+    fprintf(stderr, "%s\n", cc.stats_line().c_str());
     HCK(hipDeviceSynchronize());
     return 0;
 }

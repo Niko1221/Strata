@@ -21,12 +21,14 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -120,17 +122,37 @@ public:
     ConvCache3Tier& operator=(const ConvCache3Tier&) = delete;
 
     /// Initialize unified 3-tier cache (Tier-2 Host RAM LRU + Tier-3 NVMe SSD spill-on-eviction).
+    /// Pass `ram_mib < 0` to auto-size Tier-2 RAM safely from `avail_ram_gb` (leaving >= 2.5 GiB OS headroom).
     /// Pass `ssd_dir = "off"` or `ssd_gib <= 0` to keep RAM tier + SWA rewind active with SSD off.
     template <class RunnerT>
     bool init(const RunnerT& r, const std::string& ssd_dir, double ssd_gib = 32.0,
-              int ssd_max_files = 64, double ram_mib = 2048.0, int ram_slots = 4,
+              int ssd_max_files = 64, double ram_mib = -1.0, int ram_slots = 4,
               int min_tok = 1024, const std::string& model_path = "",
-              uint64_t ssd_min_free_bytes = strata::hy4_flash::SessionDiskStore::kDefaultMinFreeBytes) {
+              uint64_t ssd_min_free_bytes = strata::hy4_flash::SessionDiskStore::kDefaultMinFreeBytes,
+              double avail_ram_gb = -1.0) {
         min_tokens = std::max(1, min_tok);
         if (!init_geometry_(r, model_path)) return false;
         ckbuf_.assign(ring_set_bytes_(), 0);
         rewind_on = !ckbuf_.empty();
         ck_pos = -1;
+
+        double eff_ram_mib = ram_mib;
+        if (eff_ram_mib < 0.0) {
+            const std::string env_m = strata::hy4_flash::session_disk_detail::session_getenv("HY4_CONVCACHE_RAM_MIB");
+            if (!env_m.empty()) {
+                eff_ram_mib = std::max(0.0, std::atof(env_m.c_str()));
+            } else if (avail_ram_gb >= 0.0) {
+                if (avail_ram_gb >= 2.5) {
+                    const double usable_gb = std::max(0.0, std::min(8.0, std::min(avail_ram_gb - 2.5, 0.25 * avail_ram_gb)));
+                    eff_ram_mib = usable_gb * 1024.0;
+                } else {
+                    eff_ram_mib = 0.0;
+                }
+            } else {
+                eff_ram_mib = 2048.0;
+            }
+        }
+        if (eff_ram_mib < 64.0 && ram_mib < 0.0) eff_ram_mib = 0.0;
 
         std::string resolved_dir = ssd_dir;
         if (resolved_dir.empty()) {
@@ -143,8 +165,8 @@ public:
         dir = resolved_dir;
 
         strata::hy4_flash::Session3TierConfig cfg{};
-        cfg.ram_budget_bytes = (ram_mib > 0.0) ? static_cast<std::size_t>(ram_mib * 1048576.0) : 0;
-        cfg.ram_max_slots = (ram_slots > 0) ? static_cast<std::size_t>(ram_slots) : 0;
+        cfg.ram_budget_bytes = (eff_ram_mib > 0.0) ? static_cast<std::size_t>(eff_ram_mib * 1048576.0) : 0;
+        cfg.ram_max_slots = (ram_slots > 0 && cfg.ram_budget_bytes > 0) ? static_cast<std::size_t>(ram_slots) : 0;
         cfg.ssd_dir = resolved_dir;
         cfg.ssd_max_bytes = resolved_dir.empty() ? 0 : static_cast<uint64_t>(ssd_gib * double(1ull << 30));
         cfg.ssd_max_files = std::max(1, ssd_max_files);
@@ -155,6 +177,14 @@ public:
         ssd_on = tier_.ssd_enabled();
         on = tier_.enabled();
         return true;
+    }
+
+    /// Optional live OS memory admission guard (e.g. keeping >= 2.0 GiB free host RAM before RAM parking).
+    void set_ram_admit(strata::hy4_flash::Session3TierManager::RamAdmitFn fn) { ram_admit_ = std::move(fn); }
+
+    int parked() const noexcept {
+        const auto& st = tier_.stats();
+        return static_cast<int>(st.ram_entries + st.ssd_entries);
     }
 
     int rewind_limit() const noexcept { return std::max(0, ring_ - window_ - 32); }
@@ -204,8 +234,7 @@ public:
         Pick out;
         if (!on || key_ids.size() < 2) return out;
         auto swa_check = [&](int32_t ring_min_pos, int stored_tokens, int target_tokens) -> bool {
-            if (target_tokens <= 0 || target_tokens > stored_tokens) return false;
-            return ring_min_pos <= std::max(0, target_tokens - std::max(0, window_ - 1));
+            return target_tokens > 0 && target_tokens <= stored_tokens && target_tokens >= ring_min_pos;
         };
         const auto m = tier_.find_best(model_key_, geom_key_, kv_fmt_key_, key_ids, prompt_images, 1, 0, swa_check);
         if (m.tier != strata::hy4_flash::Session3TierManager::Tier::None) {
@@ -223,15 +252,18 @@ public:
     template <class RunnerT>
     bool park(const RunnerT& r, const std::vector<int32_t>& key_tok, int fwd, uint64_t protect_id = 0,
               const std::vector<strata::hy4_flash::SessionImageSpan>& live_images = {},
-              const std::vector<uint16_t>& expert_heat = {}) {
+              const std::vector<uint16_t>& expert_heat = {},
+              const std::filesystem::path& protect_ssd_path = {}) {
         if (!on || fwd < min_tokens || static_cast<int>(key_tok.size()) < fwd) return false;
+        const auto t0 = std::chrono::steady_clock::now();
         conv3tier_detail::gpu_sync();
 
         strata::hy4_flash::SessionPayload payload;
         payload.kv_format = kv_fmt_key_;
         payload.model_key = model_key_;
         payload.geometry_key = geom_key_;
-        payload.ring_min_pos = std::max(0, fwd - std::max(0, ring_ - 32));
+        const int eff_lim = rewind_limit();
+        payload.ring_min_pos = (fwd <= ring_) ? 0 : std::max(0, fwd - eff_lim);
         payload.ids.assign(key_tok.begin(), key_tok.begin() + fwd);
         for (const auto& sp : live_images) {
             if (sp.start + sp.rows <= fwd) payload.image_spans.push_back(sp);
@@ -247,7 +279,10 @@ public:
         if (have_ck) {
             meta.nring = 2;
             meta.ring_pos[1] = ck_pos;
-            payload.ring_min_pos = std::min(payload.ring_min_pos, std::max(0, ck_pos - std::max(0, ring_ - 32)));
+            if (fwd - ck_pos <= eff_lim) {
+                const int ck_min = (ck_pos <= ring_) ? 0 : std::max(0, ck_pos - eff_lim);
+                payload.ring_min_pos = std::min(payload.ring_min_pos, ck_min);
+            }
         }
         payload.meta.resize(sizeof(HipConvMeta));
         std::memcpy(payload.meta.data(), &meta, sizeof(HipConvMeta));
@@ -279,10 +314,24 @@ public:
             r.sparse_pooled_read_host(l, payload.rows.data() + off, plb); off += plb;
         }
 
-        const auto outcome = tier_.park(std::move(payload), protect_id);
-        return outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::ParkedRam ||
-               outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::SpilledDirectSsd ||
-               outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::AlreadyParked;
+        if (!protect_ssd_path.empty()) {
+            strata::hy4_flash::SessionDiskStore::touch_file(protect_ssd_path);
+        }
+        const std::size_t bytes = payload.memory_bytes();
+        const uint64_t prev_evict_ssd = tier_.stats().ram_evict_to_ssd;
+        const auto outcome = tier_.park(std::move(payload), protect_id, ram_admit_);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const uint64_t spilled = tier_.stats().ram_evict_to_ssd - prev_evict_ssd;
+        if (outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::ParkedRam ||
+            outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::SpilledDirectSsd) {
+            std::fprintf(stderr, "[convcache] parked %d tokens (%s, %.1f MiB, ram_evict_to_ssd=+%llu) in %.0f ms\n",
+                         fwd,
+                         outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::ParkedRam ? "RAM" : "SSD-direct",
+                         static_cast<double>(bytes) / 1048576.0,
+                         static_cast<unsigned long long>(spilled), ms);
+            return true;
+        }
+        return outcome == strata::hy4_flash::Session3TierManager::ParkOutcome::AlreadyParked;
     }
 
     /// Restore a matched session from Tier-2 RAM (copy-on-restore, MRU promoted) or Tier-3 NVMe SSD
@@ -294,6 +343,7 @@ public:
             err = "no valid parked session pick";
             return false;
         }
+        const auto t0 = std::chrono::steady_clock::now();
         const strata::hy4_flash::SessionPayload* src_ptr = nullptr;
         strata::hy4_flash::SessionPayload ssd_loaded;
         if (p.tier == strata::hy4_flash::Session3TierManager::Tier::Ram) {
@@ -303,7 +353,7 @@ public:
                 return false;
             }
         } else if (p.tier == strata::hy4_flash::Session3TierManager::Tier::Ssd) {
-            if (!tier_.restore_ssd(p.ssd_path, model_key_, geom_key_, kv_fmt_key_, ssd_loaded)) {
+            if (!tier_.restore_ssd(p.ssd_path, model_key_, geom_key_, kv_fmt_key_, ssd_loaded, ram_admit_)) {
                 err = "SSD parked entry verification failed";
                 return false;
             }
@@ -339,9 +389,15 @@ public:
         }
 
         // Choose best ring set covering `s` (preferring checkpoint ring set 1 if closer to `s` and valid).
-        int chosen_set = 0;
-        if (meta.nring == 2 && meta.ring_pos[1] >= s && (meta.ring_pos[1] - s) <= rewind_limit()) {
-            chosen_set = 1;
+        auto covers = [&](int rp) -> bool {
+            return rp >= s && (rp <= ring_ || (rp - s) <= rewind_limit());
+        };
+        int chosen_set = -1;
+        if (meta.nring == 2 && covers(meta.ring_pos[1])) chosen_set = 1;
+        else if (covers(meta.ring_pos[0])) chosen_set = 0;
+        if (chosen_set < 0) {
+            err = "SWA ring does not cover requested prefix";
+            return false;
         }
         if (!r.kv_ensure(s + 16)) {
             err = "context too small for the parked sequence";
@@ -365,11 +421,37 @@ public:
         }
         if (heat_out) *heat_out = payload.heat;
         ck_pos = -1;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[convcache] restored %d of %d parked tokens (%s, ring set %d at %d) in %.0f ms\n",
+                     s, stored,
+                     p.tier == strata::hy4_flash::Session3TierManager::Tier::Ram ? "RAM" : "SSD",
+                     chosen_set, meta.ring_pos[chosen_set], ms);
         return true;
     }
 
     const strata::hy4_flash::Session3TierStats& stats() const noexcept { return tier_.stats(); }
     std::string telemetry_info_line() const { return tier_.telemetry_info_line(); }
+    std::string stats_line() const {
+        const auto& st = tier_.stats();
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "HY4_FLASH_SESSION_3TIER_STATS ram_parks=%llu ram_restores=%llu "
+                      "ram_evict_to_ssd=%llu ram_evict_dropped=%llu ssd_direct_parks=%llu "
+                      "ssd_restores=%llu ssd_promote_to_ram=%llu ssd_evictions=%llu "
+                      "ssd_floor_rejects=%llu ram_entries=%zu ram_mib=%.1f ssd_entries=%zu ssd_mib=%.1f",
+                      static_cast<unsigned long long>(st.ram_parks),
+                      static_cast<unsigned long long>(st.ram_restores),
+                      static_cast<unsigned long long>(st.ram_evict_to_ssd),
+                      static_cast<unsigned long long>(st.ram_evict_dropped),
+                      static_cast<unsigned long long>(st.ssd_direct_parks),
+                      static_cast<unsigned long long>(st.ssd_restores),
+                      static_cast<unsigned long long>(st.ssd_promote_to_ram),
+                      static_cast<unsigned long long>(st.ssd_evictions),
+                      static_cast<unsigned long long>(st.ssd_floor_rejects),
+                      st.ram_entries, static_cast<double>(st.ram_bytes_used) / 1048576.0,
+                      st.ssd_entries, static_cast<double>(st.ssd_bytes_used) / 1048576.0);
+        return std::string(buf);
+    }
     strata::hy4_flash::Session3TierManager& manager() noexcept { return tier_; }
     void clear_ram() { tier_.clear_ram(); }
 
@@ -391,7 +473,14 @@ private:
                 ++nswa_;
             }
         }
+        uint64_t model_bytes = 0;
+        if (!model_path.empty()) {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(model_path, ec);
+            if (!ec) model_bytes = static_cast<uint64_t>(sz);
+        }
         model_key_ = strata::hy4_flash::session_hash_string(model_path.empty() ? std::string("hy4-hip") : model_path);
+        model_key_ = strata::hy4_flash::session_fnv1a_update(model_key_, &model_bytes, sizeof(model_bytes));
         const uint64_t gvals[] = {
             0x4849503354494552ULL,  // "HIP3TIER"
             static_cast<uint64_t>(nl_), static_cast<uint64_t>(ring_),
@@ -408,6 +497,7 @@ private:
     std::size_t ring_set_bytes_() const noexcept { return static_cast<std::size_t>(nswa_) * ring_b_(); }
 
     strata::hy4_flash::Session3TierManager tier_;
+    strata::hy4_flash::Session3TierManager::RamAdmitFn ram_admit_;
     std::vector<uint8_t> ckbuf_;
     uint64_t model_key_ = 0;
     uint64_t geom_key_ = 0;
