@@ -1241,7 +1241,7 @@ struct PeerExpertTier::Impl {
                 d_pf_mmq_bytes = layers.back().slot_bytes;
                 d_pf_mmq_borrowed = true;
                 d_pf_row_cap = 0;
-                std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d borrowed-slot(L%d) full-pass mmq=%zuMiB slot=%zuMiB free_after=%zuMiB\n",
+                std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d borrowed-slot(L%d) full-pass packed=%zuMiB slot=%zuMiB free_after=%zuMiB\n",
                              cap, layers.back().block, full_mmq_b >> 20, layers.back().slot_bytes >> 20, free_b >> 20);
             } else if (cap <= 1024 || (full_mmq_b + kHeadroom <= free_b)) {
                 if (full_mmq_b > 0 && cudaMalloc(&d_pf_mmq_scratch, full_mmq_b) != cudaSuccess) {
@@ -1251,7 +1251,7 @@ struct PeerExpertTier::Impl {
                 d_pf_mmq_bytes = full_mmq_b;
                 d_pf_row_cap = 0;
                 if (cap > 1024)
-                    std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d full-pass mmq=%zuMiB free_before=%zuMiB\n",
+                    std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d full-pass packed=%zuMiB free_before=%zuMiB\n",
                                  cap, full_mmq_b >> 20, free_b >> 20);
             } else {
                 const std::size_t parts_b = static_cast<std::size_t>(cap) * top_k * expert_dim * sizeof(float);
@@ -1270,7 +1270,7 @@ struct PeerExpertTier::Impl {
                     d_pf_parts_bytes = parts_b;
                     d_pf_mmq_bytes = chosen_mmq;
                     d_pf_row_cap = chosen_rc;
-                    std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d sliced row_cap=%d parts=%zuMiB mmq=%zuMiB free_before=%zuMiB\n",
+                    std::fprintf(stderr, "HY4_FLASH_PEER_SUPER_MOE cap=%d sliced row_cap=%d parts=%zuMiB packed=%zuMiB free_before=%zuMiB\n",
                                  cap, chosen_rc, parts_b >> 20, chosen_mmq >> 20, free_b >> 20);
                 } else {
                     cudaGetLastError();

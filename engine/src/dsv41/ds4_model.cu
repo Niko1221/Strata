@@ -236,6 +236,20 @@ strata::ds4::RamBudgetInfo query_ram_budget() {
     info.host_avail = os::ram_avail();
     info.effective_avail = info.host_avail;
     return info;
+#elif defined(STRATA_METAL)
+    // macOS: match engine/metal/src/engine/sysmem.h (arena_avail): free + purgeable + clean file cache
+    // (excludes wired Metal buffers and anonymous/compressed pages held by other processes).
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t vc = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &vc) == KERN_SUCCESS) {
+        const double pg = (double) vm_page_size;
+        const double avail = ((double) vs.free_count + (double) vs.purgeable_count +
+                              std::min((double) vs.inactive_count + (double) vs.speculative_count,
+                                       (double) vs.external_page_count)) * pg;
+        info.host_avail = avail > 0.0 ? (uint64_t) avail : 0ull;
+        info.effective_avail = info.host_avail;
+    }
+    return info;
 #else
     {
         std::istringstream mi(read_file("/proc/meminfo"));
@@ -326,7 +340,7 @@ uint64_t hip_pin_limit_bytes() {
 // (measured on a GB10: 55 GB "free" with 115 GB available).  Not on HIP: a Strix Halo's GPU memory is its carve-out plus
 // the GTT pool, which hipMemGetInfo already counts and MemAvailable may exceed
 size_t uma_free(int dev, size_t fr) {
-#if !defined(_WIN32) && !defined(STRATA_USE_HIP)
+#if !defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     int integrated = 0;
     if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -5780,24 +5794,39 @@ struct Model::Impl {
         mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
         double foot = 0;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t) &ti, &cnt) == KERN_SUCCESS) foot = (double) ti.phys_footprint;
-        // Other programs' anonymous memory (a browser, another model's server).  The cap above was measured with a small server beside
-        // the engine (NEIGHBOUR_ALLOWANCE); with more anonymous memory held elsewhere the same share leaves macOS too little and the Mac
-        // pages (a 128 GB M5 Max froze twice with a 60 GB Qwen server running next to this engine).  The rest comes off the experts, so
-        // they stream from the SSD a little more.  STRATA_METAL_NEIGHBOURS=0 turns it off.
-        double neighbours = 0;
+        // Other programs' non-reclaimable memory (including Metal wired buffers in neighbor LLM servers, which
+        // macOS accounts in vs.wire_count rather than internal_page_count).  Compute both Apple Activity Monitor's
+        // non-file used memory (App + Wired + Compressed) and arena_budget.h's arena_avail (free + purgeable +
+        // clean file cache) so neighbor Metal servers are never double-wired on top of physical RAM, while a solo
+        // Mac keeps its full footprint cap.  STRATA_METAL_NEIGHBOURS=0 disables this live host clamp.
+        double base_cap = std::max(0.0, cap - foot - 1.0 * gb);
         const char* ne = std::getenv("STRATA_METAL_NEIGHBOURS");
         if (ne == nullptr || std::atoi(ne) != 0) {
             vm_statistics64_data_t vs;
             mach_msg_type_number_t vc = HOST_VM_INFO64_COUNT;
             if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &vc) == KERN_SUCCESS) {
-                const double anon = ((double) vs.internal_page_count + (double) vs.total_uncompressed_pages_in_compressor) * (double) vm_page_size;
-                constexpr double NEIGHBOUR_ALLOWANCE = 8.0e9;
-                neighbours = std::max(0.0, anon - foot - NEIGHBOUR_ALLOWANCE);
-                if (neighbours > 0.5e9)
-                    std::fprintf(stderr, "ds4: other programs hold %.1f GB of anonymous memory: %.1f GB less for the experts\n", anon / gb, neighbours / gb);
+                const double pg = (double) vm_page_size;
+                const double app_pages = vs.internal_page_count > vs.purgeable_count
+                    ? (double) (vs.internal_page_count - vs.purgeable_count)
+                    : 0.0;
+                const double wired_b = (double) vs.wire_count * pg;
+                const double used_nonfile = (app_pages + (double) vs.wire_count + (double) vs.compressor_page_count) * pg;
+                const double avail = ((double) vs.free_count + (double) vs.purgeable_count +
+                                      std::min((double) vs.inactive_count + (double) vs.speculative_count,
+                                               (double) vs.external_page_count)) * pg;
+                const double host_room = std::max(0.0, P - used_nonfile - keep - 1.0 * gb);
+                const double avail_room = std::max(0.0, avail - keep - 1.0 * gb);
+                const double live_cap = (P >= 64.0 * gb) ? std::min(host_room, avail_room) : host_room;
+                if (live_cap < base_cap) {
+                    const double other_used = std::max(0.0, used_nonfile - foot);
+                    std::fprintf(stderr,
+                                 "ds4: [metal] other programs hold %.1f GB (wired %.1f GB, avail %.1f GB): expert cap %.1f -> %.1f GB\n",
+                                 other_used / gb, wired_b / gb, avail / gb, base_cap / gb, live_cap / gb);
+                    base_cap = live_cap;
+                }
             }
         }
-        return std::max(4.0 * gb, cap - foot - 1.0 * gb - neighbours);
+        return std::max(1.0 * gb, base_cap);
     }
 #endif
 #if defined(STRATA_METAL)
@@ -6167,6 +6196,7 @@ struct Model::Impl {
                                      "layer) while a prompt runs: chunks of up to %d tokens\n", d.id, cap / 1e9, k, chunk);
             // Pre-allocate and pre-fault the host RAM backup for lent tail slots so borrow_begin/borrow_end
             // transfer at full PCIe bandwidth (~300 ms) with zero first-touch page-fault stalls during prefill.
+#if !defined(STRATA_METAL)
             static const bool tail_bak_on = std::getenv("DS4_TAIL_RAM_BAK") == nullptr || std::atoi(std::getenv("DS4_TAIL_RAM_BAK")) != 0;
             if (tail_bak_on && !commit_charged(d) && cap > 0) {
                 double host_need = 0.0;
@@ -6190,6 +6220,7 @@ struct Model::Impl {
                     }
                 }
             }
+#endif
         }
         for (Layer& l : L) {
             // the hottest experts of the profile first, then by index
@@ -7229,6 +7260,10 @@ struct Model::Impl {
     // --mmap-experts on/off and --ssd-cache N stand as given.
     bool cpu_lane_fits_ram() const {
         if (!pk.gguf || o.mmap_experts >= 0 || o.ssd_cache_gb >= 0.0 || std::getenv("DS4_STORE_GB") || std::getenv("DS4_COPY_GB")) return false;
+#if defined(STRATA_METAL)
+        // Apple Silicon unified memory: Metal experts already hold the full safe RAM budget (metal_expert_cap).
+        return false;
+#endif
         if (const char* v = std::getenv("DS4_COPY_ALL")) return std::atoi(v) != 0 && ram_avail() != ~uint64_t{0};
         // An integrated GPU's experts are already in this same RAM (and, above the RAM, in the page file it commits): copying
         // the CPU lane's in beside them takes the pages the GPU's experts live on.  Measured on Strix Halo (64 GB, 2.00 set):
@@ -7257,6 +7292,11 @@ struct Model::Impl {
         double gb = o.ssd_cache_gb;
         if (const char* v = std::getenv("DS4_STORE_GB")) gb = std::atof(v);
         if (!pk.gguf) gb = 0.0;
+#if defined(STRATA_METAL)
+        // On Apple Silicon unified memory, metal_expert_cap() already allocates the full safe RAM budget into Metal
+        // experts leaving macOS's keep/filecache headroom; do not auto-add a second anonymous RAM ExpertStore on top.
+        else if (gb < 0.0) gb = 0.0;
+#endif
         else if (gb < 0.0 && cpu_lane_fits_ram()) {   // auto, and the RAM holds every CPU-lane expert beside kRamMargin: they are copied in at load
             auto_copy_all = true;                       // (copy_experts), the demand store would only be a second, smaller copy of them
             gb = 0.0;

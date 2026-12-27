@@ -4161,7 +4161,10 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
     }
 
     /// Admit staged prompt experts into available permanent slots for subsequent chunks and decode.
-    bool prefill_ring_admit(PrefillRing& bank, int block_id, const std::vector<int32_t>& want, cudaStream_t copy_on) {
+    /// When `identity_indexed` is true (whole-layer staging bank), expert `e` lives at bank slot `e`
+    /// rather than `want`'s position `i`, so `want` may be heat-sorted without mis-indexing `bank`.
+    bool prefill_ring_admit(PrefillRing& bank, int block_id, const std::vector<int32_t>& want, cudaStream_t copy_on,
+                            bool identity_indexed = false) {
         if (bank.dev == nullptr || pool_i < 0 || n_expert <= 0) return false;
         TierPool& q = pools[pool_i];
         const int permanent = q.n - q.overflow;
@@ -4196,15 +4199,17 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                 while (i + run < want.size() && slot0 + (int) run < permanent) {
                     const int en = want[i + run];
                     if (en < 0 || en >= n_expert) break;
+                    if (identity_indexed && en != e0 + (int) run) break;
                     const std::size_t kn = (std::size_t) block_id * (std::size_t) n_expert + (std::size_t) en;
                     if (kn >= slot_of.size() || slot_of[kn] >= 0) break;
                     ++run;
                 }
             }
+            const std::size_t bank_slot0 = identity_indexed ? (std::size_t) e0 : i;
             bool copy_ok = true;
             for (int r = 0; r < 3; ++r) {
                 const char* src = static_cast<const char*>(bank.dev) + bank.plane[r] +
-                                  i * bank.stride_r[r];
+                                  bank_slot0 * bank.stride_r[r];
                 char* dst = static_cast<char*>(tier.p) + q.plane[r] + (std::size_t) slot0 * q.stride_r[r];
                 const std::size_t copy_bytes = run * (same_stride ? q.stride_r[r] : (q.bytes_r[r] ? q.bytes_r[r] : bank.stride_r[r]));
                 if (cudaMemcpyAsync(dst, src, copy_bytes, cudaMemcpyDeviceToDevice, copy_on) !=
@@ -6698,7 +6703,7 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
     }
     const char* admit = std::getenv("STRATA_HY4_FLASH_PREFILL_ADMIT");
     if (!admit || std::atoi(admit) != 0) {
-        slices.prefill_ring_admit(bank, il, all, stream);
+        slices.prefill_ring_admit(bank, il, all, stream, /*identity_indexed=*/true);
         if (wk.borrow_phase == 1)
             for (int e = 0; e < n_expert; ++e) wk.borrowed_observed[(std::size_t) il * n_expert + e] = 1;
     }
@@ -8958,7 +8963,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         const auto* tg = gg.info(blk(il) + "ffn_gate_exps.weight");
                         const auto* tu = gg.info(blk(il) + "ffn_up_exps.weight");
                         const auto* td = gg.info(blk(il) + "ffn_down_exps.weight");
-                        const auto* tb = gg.info(blk(il) + "ffn_gate_inp.bias");
+                        const auto* tb = gg.info(blk(il) + "exp_probs_b.bias");
                         if (tb) {
                             (void) gg.pread_at(gg.data_start() + tb->offset,
                                                h_bias.data() + (std::size_t) ord * (std::size_t) ne_ov,
@@ -9194,7 +9199,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             W ffn_hcb  = take(gg, rs, budget, blk(il) + "hc_ffn_base.weight");
             W ffn_nm   = take(gg, rs, budget, blk(il) + "ffn_norm.weight");
             W gi = take(gg, rs, budget, blk(il) + "ffn_gate_inp.weight");
-            W pb = take(gg, rs, budget, blk(il) + "ffn_gate_inp.bias");
+            W pb = take(gg, rs, budget, blk(il) + "exp_probs_b.bias");
             W rd = take(gg, rs, budget, blk(il) + "ffn_routed_down.weight");
             W ru = take(gg, rs, budget, blk(il) + "ffn_routed_up.weight");
             W gs = take(gg, rs, budget, blk(il) + "ffn_gate_shexp.weight");
@@ -9289,7 +9294,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                       kqv.as<float>() + (std::size_t) j * v_head * n_head, at_sc.p, stream,
                                       blk_kv_stride, d_nkv_arr + t_off + j, nullptr, 0, 0, nullptr, q8p);
                     }
-                    const bool fuse_att_post_g = (t_cnt >= 1 && t_cnt <= 16 && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096);
+                    const bool fuse_att_post_g = (t_cnt >= 1 && t_cnt <= 16 && hc == 4 && n_embd > 2048 && n_embd <= 4096);
                     mla_output(kqv.as<float>(), reduced.as<float>(), agate.p, agate.type, wo.p, wo.type,
                                fuse_att_post_g ? nullptr : pan.as<float>(), n_embd, v_head * n_head, t_cnt, rms_eps,
                                attn_out.as<float>(), o_sc.p, stream, cin, nullptr);
@@ -9767,7 +9772,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             cudaStreamSynchronize(stream);
             opt.on_attn(il, kqv.as<float>(), opt.user);
         }
-        const bool fuse_att_post = (nt >= 1 && nt <= 16 && !g_layer_major && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096);
+        const bool fuse_att_post = (nt >= 1 && nt <= 16 && !g_layer_major && hc == 4 && n_embd > 2048 && n_embd <= 4096);
         if (use_peer_attn && nt == 1 && fuse_att_post) {
             char* op = static_cast<char*>(o_sc.p);
             op += ((std::size_t) v_head * n_head * nt * sizeof(float) + 15) & ~(std::size_t) 15;
@@ -9899,6 +9904,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (pt != nullptr) tick(pt->weights, t_fw);
 
         const auto t_ff = std::chrono::steady_clock::now();
+        bool moe_fused_done = false;
         if (spec.expert_ordinal < 0) {
             W fg = take(gg, rs, budget, blk(il) + "ffn_gate.weight");
             W fu = take(gg, rs, budget, blk(il) + "ffn_up.weight");
@@ -10039,6 +10045,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             ExpertGroup rg{};
             // The resident staging plan must outlive latent_moe.
             ExpertGroup rg_part{};
+            bool lm_resident_ok = false;
             if (peer_layer) {
                 mw.peer_gpu = wk.peer->handle(il);
                 if (g_layer_major && nt > 1 && il + 1 < n_blocks && !(wk.peer && wk.peer->has_block(il + 1))) {
@@ -10059,20 +10066,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     err="forward_prefill: direct CPU parts allocation shape mismatch";
                     return false;
                 }
-            } else if (g_layer_major && !g_layer_major->stream_experts && !slices.complete) {
-                auto& lm = *g_layer_major;
-                if (!lm_load_layer_weights(lm, gg, wk, il, n_blocks, n_expert, expert_dim, expert_ff, stream, err)) {
-                    if (!err.empty()) return false;
-                }
-                if (!lm.stream_experts) {
-                    mw.resident = &lm.group; mw.resident_base = 0; mw.resident_slot_of = lm.identity.as<int32_t>();
-                }
             } else if (slices.complete && slices.resident_group(il, &rg)) {
                 mw.resident = &rg;
                 mw.resident_slot_of = static_cast<const int32_t*>(slices.slot_dev.p) +
                                       (std::size_t) il * (std::size_t) n_expert;
                 mw.resident_base = slices.block_base[(std::size_t) il];
             } else {
+                if (g_layer_major && !g_layer_major->stream_experts && !slices.complete) {
+                    auto& lm = *g_layer_major;
+                    if (!lm_load_layer_weights(lm, gg, wk, il, n_blocks, n_expert, expert_dim, expert_ff, stream, err)) {
+                        if (!err.empty()) return false;
+                    }
+                    if (!lm.stream_experts) {
+                        mw.resident = &lm.group; mw.resident_base = 0; mw.resident_slot_of = lm.identity.as<int32_t>();
+                        lm_resident_ok = true;
+                    }
+                }
+                if (!lm_resident_ok) {
                 mw.fetch_experts = fetch_experts_cb;
                 mw.fetch_user = &slices;
                 // Batch prompt experts in a staging ring. When whole-layer staging could not fit
@@ -10147,6 +10157,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                          rerr.c_str());
                     }
                 }
+                }
             }
             mw.routed_up = ru.p;    mw.routed_up_type = ru.type;
             if (nt == 1 && !peer_layer && wk.peer && wk.peer->has_shexp(il)) {
@@ -10165,12 +10176,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 (nt == 1 && !can_capture && !token_capturing && (slices.hot_cache || slices.ssd_active) && !slices.complete);
             mw.want_top32 = (opt.on_routing_top32 != nullptr) ||
                 (nt == 1 && !can_capture && !token_capturing && (slices.hot_cache || slices.ssd_active) && !slices.complete);
-            const bool fuse_moe_hc = (nt >= 1 && nt <= 16 && !g_layer_major && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096 && !want_trace_any);
+            const bool fuse_moe_hc = (nt >= 1 && nt <= 16 && !g_layer_major && hc == 4 && n_embd > 2048 && n_embd <= 4096 && !want_trace_any);
             if (fuse_moe_hc) {
                 mw.hc_residual = state.as<float>();
                 mw.hc_post = post.as<float>();
                 mw.hc_out = next.as<float>();
                 mw.hc_streams = hc;
+                moe_fused_done = true;
             }
             LatentMoeTrace tr{};
             latent_moe(reduced.as<float>(), mw, n_embd, expert_dim, expert_ff, n_expert, g.top_k, nt,
@@ -10237,9 +10249,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             tick(spec.expert_ordinal < 0 ? pt->dense_ffn : pt->moe, t_ff);
         }
         probe("the MoE half (latent_moe)");
-        const bool moe_fused_done = (spec.expert_ordinal >= 0 && nt >= 1 && nt <= 16 && !g_layer_major && hc == 4 && (n_embd & 3) == 0 && n_embd <= 4096 &&
-                                     opt.on_routing == nullptr && opt.on_routing_top32 == nullptr &&
-                                     !(nt == 1 && !can_capture && !token_capturing && (slices.hot_cache || slices.ssd_active) && !slices.complete));
         if (!moe_fused_done)
             hc_post(ffn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
                     stream);
@@ -10324,7 +10333,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // have maximum headroom for the output head.
     if (g_layer_major) {
         g_layer_major->release_weights();
-        if (opt.want_logits) g_layer_major->state_storage.reset();
+        if (opt.want_logits) {
+            g_layer_major->state_storage.reset();
+            if (g_layer_major->state_device) g_layer_major->state = nullptr;
+        }
     }
     if (slices.pring.dev != nullptr && !slices.complete) {
         std::size_t fb = 0, tb = 0;
@@ -10475,13 +10487,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if(window_decode && !slices.drain_window()){err="window supply failed; output not committed";logits_out.clear();return false;}
     window_guard.complete=true;
     if (window_decode && slices.window_exec.defer_heat) slices.window_exec.pending_heat = true;
-    if(g_layer_major && g_layer_major->moe_phase != LayerMajorCall::MoePhase::Prepare && !g_layer_major->skip_dead_ffn){
+    if(g_layer_major && g_layer_major->layer < n_blocks - 1 &&
+       g_layer_major->moe_phase != LayerMajorCall::MoePhase::Prepare && !g_layer_major->skip_dead_ffn){
         auto& lm=*g_layer_major;
         // Copy the FINAL state, not the initial kState pointer: Engram adds one ping-pong swap.
         if(lm.state_device){
-            if(cudaMemcpyAsync(lm.state,state.p,(std::size_t)n_embd*hc*nt*4,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess ||
-               (!lm_async_chunk && cudaStreamSynchronize(stream)!=cudaSuccess)){err="layer-major: device state store failed";return false;}
-        } else if(cudaMemcpy(lm.state,state.p,(std::size_t)n_embd*hc*nt*4,cudaMemcpyDeviceToHost)!=cudaSuccess){
+            if(lm.state_storage.p && lm.state &&
+               (cudaMemcpyAsync(lm.state,state.p,(std::size_t)n_embd*hc*nt*4,cudaMemcpyDeviceToDevice,stream)!=cudaSuccess ||
+                (!lm_async_chunk && cudaStreamSynchronize(stream)!=cudaSuccess))){err="layer-major: device state store failed";return false;}
+        } else if(lm.state && cudaMemcpy(lm.state,state.p,(std::size_t)n_embd*hc*nt*4,cudaMemcpyDeviceToHost)!=cudaSuccess){
             err="layer-major: state download failed";return false;}
     }
     if (opt.want_logits) {

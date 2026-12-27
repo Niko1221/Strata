@@ -254,8 +254,14 @@ __global__ void __launch_bounds__(kThreads) hc_mix_kernel(const float* __restric
     if (threadIdx.x == 0) mixes[(size_t) t * 32 + m] = acc * rsqrtf(ss / (float) hcdim + eps);
 }
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define DS4_NOINLINE __noinline__
+#else
+#define DS4_NOINLINE
+#endif
+
 // Cold hc != 4 Sinkhorn fallback isolated with __noinline__ using caller-provided SMEM (0 B stack, 0 spills).
-__device__ __noinline__ void hc_split_generic(const float* mx, const float* __restrict__ scale,
+__device__ DS4_NOINLINE void hc_split_generic(const float* mx, const float* __restrict__ scale,
                                               const float* __restrict__ base, int hc, int iters, float eps,
                                               float* comb, float* sm_c) {
     for (int j = 0; j < hc; ++j) {

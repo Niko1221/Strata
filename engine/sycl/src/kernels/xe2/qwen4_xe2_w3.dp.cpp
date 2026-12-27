@@ -307,8 +307,9 @@ bool qwen4_xe2_w3_iq_dpas_enabled(void* stream) noexcept {
     return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_IQ_DPAS");
 }
 bool qwen4_xe2_w3_gemm_jobs_enabled(void* stream) noexcept {
-    // Verified on live Arc Pro B70: +4.7% decode (200.2 -> 209.6 t/s), 64/64 exact, 0 B spills.
-    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_JOBS", "STRATA_B70_W3", true);
+    // Default OFF on Arc Pro B70: W3_JOBS regressed plain decode TG by -5.7% (98.3 -> 92.7 t/s) on 8K GSQ-RCO Q4_K_S,
+    // while keeping W3_KVPACK ON alone preserves +18.1% PP (4530.5 -> 5352.5 t/s) with 0.0% TG drop (98.3 t/s).
+    return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_JOBS", "STRATA_B70_W3", false);
 }
 bool qwen4_xe2_w3_rmsnorm_q81_enabled(void* stream) noexcept {
     return is_bmg_stream(stream) && flag_on("STRATA_B70_W3_RMSNORM_Q81");
