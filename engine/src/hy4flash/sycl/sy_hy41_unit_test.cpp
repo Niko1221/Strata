@@ -1545,7 +1545,55 @@ static int test_packed_expert_rows(const char* path) {
     return g_fail ? 1 : 0;
 }
 
+#if HY4S_HAS_GRAPH
+static int test_graph_workspace() {
+    if (!dev_caps().has_graph) {
+        fprintf(stderr, "This test needs SYCL command graphs\n");
+        return 2;
+    }
+    SyModel model;
+    hy4::CpuExperts cpu;
+    Runner r(model, cpu, 40960, 4096, 8);
+    DFly2 draft(r);
+    DFly2::DraftGraphKey k;
+    k.K = 5;
+    // Record a real address in both caches. Never submit a graph after
+    // replacing its allocation, even when the check fails.
+    auto record = [&]() {
+        namespace graph = sycl::ext::oneapi::experimental;
+        graph::command_graph<graph::graph_state::modifiable> cg(Q().get_context(), Q().get_device());
+        auto* dst = static_cast<float*>(r.mla_ws);
+        cg.begin_recording(Q());
+        Q().single_task([=]() { dst[0] = 0.0f; });
+        cg.end_recording(Q());
+        return std::make_unique<Runner::ExecGraph>(cg.finalize());
+    };
+    r.ensure_mla_ws(4096);
+    CHECK(!draft.find_graph(k, 4096), "initial draft miss");
+    auto target = std::make_unique<Runner::GraphSet>();
+    target->g_init = record();
+    r.gcache_.push_back(std::move(target));
+    draft.dgraphs_.push_back({k, record()});
+    CHECK(draft.find_graph(k, r.mla_ws_bytes) != nullptr, "draft cache hit");
+    CHECK(r.gcache_.size() == 1, "no invalidation within capacity");
+
+    r.ensure_mla_ws(r.mla_ws_bytes + 64);
+    CHECK(r.gcache_.empty(), "prefill invalidates target graphs");
+    CHECK(!draft.find_graph(k, 4096) && draft.dgraphs_.empty(), "prefill invalidates draft graphs");
+    draft.dgraphs_.push_back({k, record()});
+    CHECK(!draft.find_graph(k, r.mla_ws_bytes + 64) && draft.dgraphs_.empty(), "draft growth invalidates draft graphs");
+    draft.dgraphs_.clear();
+    r.gcache_.clear();
+    dfree(r.mla_ws);
+    if (!g_fail) printf("[PASS] MLA workspace growth invalidates target and draft graphs\n");
+    return g_fail ? 1 : 0;
+}
+#endif
+
 int main(int argc, char** argv) {
+#if HY4S_HAS_GRAPH
+    if (argc == 2 && std::strcmp(argv[1], "--graph-workspace") == 0) return test_graph_workspace();
+#endif
     if (argc == 3 && std::strcmp(argv[1], "--expert-parity") == 0) return test_packed_expert_rows(argv[2]);
     if (argc == 2 && std::strcmp(argv[1], "--dfly-parity") == 0) {
         test_dfly_slot_scale();
