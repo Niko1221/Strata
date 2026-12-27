@@ -12,6 +12,7 @@
 #include "ink_kernels.cuh"
 #include "ink_moe_cuda.cuh"
 #include "ink_rtx5090_cfg.cuh"
+#include "../../kernels/cuda/cuda_sm52_gaps.hpp"   // __hfma2 is not declared below sm_53; no-op on sm_53+
 
 namespace strata::ink::rtx5090 {
 
