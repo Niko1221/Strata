@@ -1516,17 +1516,32 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         const gq::ArchTuning tun = gq::arch_tuning(arch);
         const int dec_lim = std::min(std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m), HY4_MOE_DEC_MAXM);
         if (M <= dec_lim) {
+#if !HY4_CUDA
+            if (arch == gq::HipArch::Rdna35) {
+#define HY4_GGUF_DEC_RDNA35(MT)                                                                                                                                      \
+    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec_rdna35<MT>), dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, z_f32); \
+    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec_rdna35<MT>), dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y)
+                if (M <= 1)      { HY4_GGUF_DEC_RDNA35(1); }
+                else if (M <= 2) { HY4_GGUF_DEC_RDNA35(2); }
+                else if (M <= 4) { HY4_GGUF_DEC_RDNA35(4); }
+                else if (M <= 8) { HY4_GGUF_DEC_RDNA35(8); }
+                else             { HY4_GGUF_DEC_RDNA35(16); }
+#undef HY4_GGUF_DEC_RDNA35
+            } else
+#endif
+            {
 #define HY4_GGUF_DEC(MT)                                                                                                                                      \
     hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec<MT>), dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, z_f32); \
     hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec<MT>), dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y)
-            if (M <= 1)      { HY4_GGUF_DEC(1); }
-            else if (M <= 2) { HY4_GGUF_DEC(2); }
-            else if (M <= 4) { HY4_GGUF_DEC(4); }
-            else if (M <= 8) { HY4_GGUF_DEC(8); }
+                if (M <= 1)      { HY4_GGUF_DEC(1); }
+                else if (M <= 2) { HY4_GGUF_DEC(2); }
+                else if (M <= 4) { HY4_GGUF_DEC(4); }
+                else if (M <= 8) { HY4_GGUF_DEC(8); }
 #if !HY4_CUDA
-            else             { HY4_GGUF_DEC(16); }
+                else             { HY4_GGUF_DEC(16); }
 #endif
 #undef HY4_GGUF_DEC
+            }
         } else {
             const int mtiles = (M + 31) / 32;
             const dim3 gpf(MOE_D / 64, eb, mtiles);
