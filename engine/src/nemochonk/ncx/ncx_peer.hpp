@@ -56,7 +56,8 @@ public:
     bool load_peer_only(const Pack& pack, const PeerPlan& plan, std::string& err);
     // ---- cross-process helper (ncx_rh.hpp): the peer card belongs to another process (any vendor), reached through /dev/shm ----
     // init_remote opens the helper's block; load_remote uploads this card's shard (pool == false) and starts the helper session.
-    bool init_remote(const Pack& pack, int tmax, const std::string& name, std::string& err);
+    // starting = true: there is no helper yet, one that is being started can still appear; false: there is one and it cannot be used (dead, hung, another pack).
+    bool init_remote(const Pack& pack, int tmax, const std::string& name, std::string& err, bool& starting);
     uint64_t remote_free_bytes() const;
     bool load_remote(const Pack& pack, const PeerPlan& plan, bool pool, float clamp, ExpDesc*& d_tab0_out, std::string& err);
     bool remote() const { return rh_ != nullptr; }

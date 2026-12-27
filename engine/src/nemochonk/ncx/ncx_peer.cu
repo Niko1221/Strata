@@ -528,7 +528,7 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
     return true;
 }
 
-bool PeerExperts::init_remote(const Pack& pack, int tmax, const std::string& name, std::string& err) {
+bool PeerExperts::init_remote(const Pack& pack, int tmax, const std::string& name, std::string& err, bool& starting) {
     dev0_ = 0;
     dev1_ = -1;
     tmax_ = tmax;
@@ -538,7 +538,7 @@ bool PeerExperts::init_remote(const Pack& pack, int tmax, const std::string& nam
     direct_ = true;
     PCK(cudaSetDevice(dev0_));
     RhLead* r = new RhLead();
-    if (!r->open(name, pack, tmax, err)) { delete r; return false; }
+    if (!r->open(name, pack, tmax, err, starting)) { delete r; return false; }
     rh_ = r;
     return true;
 }

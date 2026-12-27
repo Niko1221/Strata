@@ -120,11 +120,11 @@ void Engine::setup_experts_rhelper() {
         CK(cudaSetDevice(0));
     };
     // --rhelper-wait: a helper that is still starting is waited for this long
-    bool ok = false, said = false;
+    bool ok = false, said = false, starting = false;
     for (;;) {
         peer.reset(new ncx::PeerExperts());
-        ok = peer->init_remote(pack, Tmax, rh_name, err);
-        if (ok || now_s() - t0 >= rh_wait_s) break;
+        ok = peer->init_remote(pack, Tmax, rh_name, err, starting);
+        if (ok || !starting || now_s() - t0 >= rh_wait_s) break;  // a dead or hung helper is not waited for
         if (!said) std::fprintf(stderr, "[ncx] rhelper: %s; waiting up to %.0f s for the helper\n", err.c_str(), rh_wait_s);
         said = true;
         std::this_thread::sleep_for(std::chrono::milliseconds(250));

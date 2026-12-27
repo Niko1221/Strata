@@ -13,7 +13,7 @@ void shm_close(void*, uint64_t) {}
 void shm_remove(const std::string&) {}
 }  // namespace rh
 RhLead::~RhLead() {}
-bool RhLead::open(const std::string&, const Pack&, int, std::string& err) { err = "the cross-process expert helper is not available on Windows"; return false; }
+bool RhLead::open(const std::string&, const Pack&, int, std::string& err, bool&) { err = "the cross-process expert helper is not available on Windows"; return false; }
 bool RhLead::start(const std::vector<uint8_t>&, float, std::string& err) { err = "not available on Windows"; return false; }
 void RhLead::begin_token(int) {}
 void RhLead::dispatch(int, const int32_t*, const float*, const __nv_bfloat16*, cudaStream_t) {}
@@ -244,12 +244,14 @@ RhLead::~RhLead() {
     if (d_ps_) cudaFree(d_ps_);
 }
 
-bool RhLead::open(const std::string& name, const Pack& pack, int tmax, std::string& err) {
+bool RhLead::open(const std::string& name, const Pack& pack, int tmax, std::string& err, bool& starting) {
     name_ = name;
+    starting = false;
     if (pack.is_gguf) { err = "the expert helper needs a .strata pack, not a GGUF file"; return false; }
     base_ = rh::shm_open_existing(name, bytes_, err);
-    if (!base_) return false;
+    if (!base_) { starting = true; return false; }
     hdr_ = (rh::Hdr*)base_;
+    if (hdr_->magic == 0) { err = "the helper is still starting"; starting = true; return false; }
     if (hdr_->magic != rh::kMagic || hdr_->version != rh::kVersion || hdr_->total_bytes != bytes_) { err = "helper block " + name + ": bad magic / version / size"; return false; }
     if (hdr_->n_moe != (uint32_t)pack.moe_ids.size() || hdr_->n_exp != (uint32_t)pack.n_experts || hdr_->pack_size != pack.size || hdr_->sec4_len != pack.sec_len[4]) {
         err = "the helper serves another pack";
@@ -263,7 +265,7 @@ bool RhLead::open(const std::string& name, const Pack& pack, int tmax, std::stri
         const uint32_t s = rh::hload(hdr_->helper_state);
         if (s == rh::ST_IDLE) break;
         // a working helper is idle again moments after its last engine ended; one that hangs must not hold up the start
-        if (now_s() - t0 > (s == rh::ST_LOADING ? 120 : 15)) { err = "the helper does not become idle (state " + std::to_string(s) + ")"; return false; }
+        if (now_s() - t0 > (s == rh::ST_LOADING ? 120 : 3)) { err = "the helper does not become idle (state " + std::to_string(s) + ")"; return false; }
         usleep(20000);
     }
     tmax_ = tmax;

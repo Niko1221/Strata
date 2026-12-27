@@ -32,7 +32,8 @@ bool PeerExperts::load_shards(const Pack&, const PeerPlan&, ExpDesc*&, std::stri
 }
 void PeerExperts::dispatch(int, int, const int32_t*, const __nv_bfloat16*, float, cudaStream_t, const float*) {}
 // the cross-process helper's lead side is CUDA-only for now (the HIP build serves as the helper: --rhelper-serve)
-bool PeerExperts::init_remote(const Pack&, int, const std::string&, std::string& err) {
+bool PeerExperts::init_remote(const Pack&, int, const std::string&, std::string& err, bool& starting) {
+    starting = false;
     err = "leading with a cross-process expert helper (--rhelper) is not available in the HIP build";
     return false;
 }

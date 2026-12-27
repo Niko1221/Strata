@@ -23,7 +23,7 @@ class RhLead {
 public:
     ~RhLead();
     // open the helper's block, check that it serves the same pack, wait until the helper is idle
-    bool open(const std::string& name, const Pack& pack, int tmax, std::string& err);
+    bool open(const std::string& name, const Pack& pack, int tmax, std::string& err, bool& starting);
     uint64_t helper_free() const { return hdr_ ? hdr_->helper_free : 0; }
     const char* helper_dev() const { return hdr_ ? hdr_->helper_dev : ""; }
     // publish the owner mask (1 = helper) and start the session; blocks until the helper has loaded its experts
