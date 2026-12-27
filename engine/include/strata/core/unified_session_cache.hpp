@@ -34,6 +34,9 @@ public:
         // Dynamic descriptor storage and identity beyond the token sequence.
         std::function<size_t(View)> metadata;
         std::function<bool(View, View)> same;
+        std::function<bool(View, View)> supersedes;
+        size_t slots = 0;
+        size_t minimum_gain = 0; // zero inherits the parking minimum
     };
 
 private:
@@ -75,8 +78,8 @@ public:
 
     UnifiedSessionCache(const SessionCacheOptions& options, SessionFileIdentity identity,
                         Callbacks callbacks, Layout layout,
-                        HostRamBudget (*probe)() = probe_host_ram_budget)
-        : UnifiedSessionCache(size_t(options.conversation_cache_mib) << 20, 1024, std::move(callbacks),
+                        HostRamBudget (*probe)() = probe_host_ram_budget, size_t minimum = 1024)
+        : UnifiedSessionCache(size_t(options.conversation_cache_mib) << 20, minimum, std::move(callbacks),
               [probe, floor=uint64_t(options.conversation_cache_min_free_mib) << 20](size_t n) {
                   const auto free_bytes = probe().usable_budget_bytes;
                   return free_bytes >= floor && free_bytes - floor >= n;
@@ -130,6 +133,20 @@ public:
             entry.state = view.state;
             return callbacks_.capture(view, dst);
         });
+        if (saved && (callbacks_.slots || callbacks_.supersedes)) {
+            // Visit in MRU order. A selection pins both buffers even if its
+            // mapping leaves the index during a one-slot swap.
+            std::vector<uint64_t> remove;
+            size_t kept = 0;
+            store_.visit([&](uint64_t key, const Index& old) {
+                if ((key != serial_ && callbacks_.supersedes &&
+                     callbacks_.supersedes(view, {&old.ids, old.state})) ||
+                    (callbacks_.slots && kept >= callbacks_.slots)) remove.push_back(key);
+                else ++kept;
+                return true;
+            });
+            for (auto key : remove) store_.erase(key);
+        }
         if (saved) report("parked", ids.size(), start);
         return saved;
     }
@@ -160,7 +177,7 @@ public:
         result.matched_ = current;
         store_.visit([&](uint64_t key, const Index& entry) {
             const size_t n = callbacks_.match({&entry.ids, entry.state}, request);
-            if (n > result.matched_ && n - current >= minimum_) {
+            if (n > result.matched_ && n - current >= (callbacks_.minimum_gain ? callbacks_.minimum_gain : minimum_)) {
                 result.matched_ = n;
                 result.key_ = key;
             }

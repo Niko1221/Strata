@@ -75,6 +75,29 @@ static void session_policy() {
     CHECK(tight.resume(0));
     CHECK(restored == 7 && captures == 4); // incoming handle blocked outgoing allocation
     CHECK(tight.park()); // restore released the incoming handle
+
+    cb.minimum_gain = 1;
+    cb.slots = 1;
+    Sessions single(4096, 2, cb);
+    CHECK(single.park());
+    ids = {9, 9};
+    auto hit = single.select(1);
+    CHECK(hit && hit.matched() == 2);
+    CHECK(single.commit(std::move(hit), true));
+    CHECK(restored == 8 && single.size() == 1);
+    CHECK(single.contains({&ids, score}));
+
+    cb.slots = 3;
+    cb.supersedes = [](View fresh, View old) {
+        return fresh.ids->front() == old.ids->front();
+    };
+    Sessions turns(4096, 2, cb);
+    CHECK(turns.park());
+    ids = {8, 9};
+    CHECK(turns.park());
+    ids = {9, 1, 2};
+    CHECK(turns.park());
+    CHECK(turns.size() == 2 && turns.contains({&ids, score}));
 }
 
 // Exercise the same registration as a backend, with no explicit publication,

@@ -12,6 +12,10 @@
 //   ncx dumptaps --model PACK --ids ... --taps DIR    streams after every block (first 24 tokens), float32
 #include "nc_kernels.cuh"
 #include "nc_sampling.hpp"
+#include "strata/core/session_cache_options.hpp"
+#if __cplusplus >= 202002L
+#include "strata/core/unified_session_cache.hpp"
+#endif
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"
 #include "ncx_prefill_clamp.hpp"
@@ -5736,6 +5740,8 @@ int main(int argc, char** argv) {
         cudaSetDeviceFlags(fl);
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+    strata::core::SessionCacheOptions cache_options;
+    bool use_usce = false;
     int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
     std::string predict_arg;
     int spec_arg = -1;
@@ -5805,6 +5811,25 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-experts") cpu_experts_arg = std::atoi(nx().c_str());
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
+#if __cplusplus >= 202002L
+        else if (a == "--conversation-cache-uce") use_usce = true;
+        else if (a == "--conversation-cache-dir" || a == "--conversation-cache-disk-mib" ||
+                 a == "--conversation-cache-min-free-mib") {
+            try {
+                cache_options.parse_cache_option(a, nx().c_str());
+            } catch (const std::exception&) {
+                std::fprintf(stderr, "ncx: invalid value for %s\n", a.c_str());
+                return 2;
+            }
+            use_usce = true;
+        }
+#else
+        else if (a == "--conversation-cache-uce" || a == "--conversation-cache-dir" ||
+                 a == "--conversation-cache-disk-mib" || a == "--conversation-cache-min-free-mib") {
+            std::fprintf(stderr, "ncx: unified caching requires a C++20 build\n");
+            return 2;
+        }
+#endif
         else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
@@ -5835,6 +5860,15 @@ int main(int argc, char** argv) {
         else if (a == "--peer-staged") peer_staged_arg = true;
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
+    }
+    if (use_usce) {
+        cache_options.conversation_cache_mib = conv_cache_mib_arg;
+        try {
+            cache_options.validate_cache_options();
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "ncx: %s\n", ex.what());
+            return 2;
+        }
     }
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
         std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
@@ -6021,8 +6055,13 @@ int main(int argc, char** argv) {
                              conv_cache_mib_arg, avail_b / 1073741824.0, e.arch.integrated ? ", UMA" : "");
         }
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
+        cache_options.conversation_cache_mib = conv_cache_mib_arg;
+        if (use_usce && cache_options.conversation_cache_disk_mib && !conv_cache_mib_arg) {
+            std::fprintf(stderr, "ncx: SSD caching requires a positive RAM budget\n");
+            return 2;
+        }
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, use_usce ? &cache_options : nullptr);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N

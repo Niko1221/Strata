@@ -140,22 +140,25 @@ draft state. Only Glimmer touches device memory.
 
 ## NemoChonk integration
 
-Keep the current RAM path in `ncx_serve.inc` until the common store is ready.
-Do not introduce an NCX disk manager, writer, quota or file namespace.
+On C++20 builds, add `--conversation-cache-uce` to `ncx serve` to try
+`UnifiedSessionCache`. The existing RAM cache remains the default.
+Keep prefix caching on and set a positive RAM budget, for example
+`--conversation-cache-mib 4096`. The slot count and minimum token count
+still apply. A parked checkpoint wins if it matches more tokens than the
+best live checkpoint and its images match.
 
-1. Use an engine-owned index for token IDs, image signatures, prompt length
-   and available checkpoint positions. Preserve longest-prefix selection and
-   supersession of earlier thinking turns in NCX.
-2. Adapt `ncx_park_need_bytes` to charge index allocations and the complete
-   payload before `ncx_park_save`. Write DSA KV rows, recurrent checkpoints,
-   previous hidden state and MTP ring data directly into reserved storage.
-   Record offsets and ring coordinates. Avoid an intermediate second copy.
-3. Validate model identity, KV layout, checkpoint bounds and MTP dimensions
-   before `ncx_park_restore`. Keep the handle pinned through the final copy.
-   Fall back to prefill on a miss or incompatible layout.
-4. Test text, images, partial checkpoint hits, MTP wraparound, low memory
-   and corrupt files. Compare outputs with the existing NCX RAM path.
-   Switch one backend at a time and keep the old path for rollback.
+For temporary SSD storage, also pass both `--conversation-cache-dir DIR`
+and `--conversation-cache-disk-mib N`. These options and
+`--conversation-cache-min-free-mib N` also enable the unified path.
+Remove all four new options to return to the original RAM cache.
+
+NCX writes DSA KV rows directly into the shared buffer. SnapshotStore can
+move this buffer to SSD. Checkpoints, image signatures, previous hidden
+state and the MTP ring stay in RAM and count toward the budget. A selected
+buffer stays pinned through the GPU copy.
+
+Before changing defaults, compare text and image outputs, partial checkpoint
+hits and MTP wraparound against the original RAM path on hardware.
 
 ## Validation
 
