@@ -13,6 +13,7 @@
 #include "own/act_quant.cuh"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
+#include "own/mla_hmma_legacy.cuh"
 #include "own/sm120_backend.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -1692,6 +1693,15 @@ int mla_mma_splits(int n_head, int n_tok, int n_kv_reserved, int sel_cap = 0) {
 
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
 
+template <class KvT>
+constexpr int kv_legacy_fmt_id() {
+    if constexpr (std::is_same<KvT, float>::value) return own::kMlaLegacyF32;
+    else if constexpr (std::is_same<KvT, __half>::value) return own::kMlaLegacyF16;
+    else if constexpr (std::is_same<KvT, KvQ8>::value) return own::kMlaLegacyQ8_0;
+    else if constexpr (std::is_same<KvT, KvQ4>::value) return own::kMlaLegacyQ4_0;
+    else return -1;
+}
+
 /// One call of Strata's mla_latent_attn partial kernel: per (head, query, split) the unnormalised weighted latent sum and (max, denominator), in the
 /// layout mla_merge_k reads.  The reserved length `max_kv` sizes the chunks, never the live length, so a captured graph keeps its grid.
 template <class KvT>
@@ -1809,7 +1819,14 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
     // Reserve a per-query bitmask over cache slots only when sparse selection can use the bitmask path
     // (the default gathered tensor-core path uses sel_list and never allocates sel_mask).
     const bool mma_maybe = kv_lora == kMmaV && n_head % kMmaH == 0;
-    const bool bitmask_needed = max_sel > 0 && !(mma_maybe && strata::hy4_flash::own::compute_major() >= 8 && attn_gather() != 0);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    const bool leg_hmma_maybe = mma_maybe && strata::hy4_flash::own::compute_major() < 8 &&
+                                own::mla_hmma_legacy_supported(kv_lora, kMmaRot, n_head, own::kMlaLegacyF16);
+#else
+    const bool leg_hmma_maybe = false;
+#endif
+    const bool tc_gather_maybe = mma_maybe && (strata::hy4_flash::own::compute_major() >= 8 || leg_hmma_maybe);
+    const bool bitmask_needed = max_sel > 0 && !(tc_gather_maybe && attn_gather() != 0);
     if (bitmask_needed)
         b += (std::size_t) n_tok * sel_mask_words(n_kv) * sizeof(uint32_t);
     // and the gathered path's slot list, one int a selected cell a query.
@@ -1818,8 +1835,14 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
     // A per-query call cuts each query's range the way a one-token call does, so it has that many chunks
     // for each of its n_tok queries - more than an n_tok call would.
     const int sp_tok = per_query ? 1 : n_tok;
-    const int sp = std::max(mla_splits(n_head, sp_tok, n_kv, mla_head_group(n_head)),
-                            mma_maybe ? std::max(mla_mma_splits(n_head, sp_tok, n_kv), max_sel > 0 ? mla_mma_splits(n_head, sp_tok, n_kv, max_sel) : 0) : 0);
+    int sp = std::max(mla_splits(n_head, sp_tok, n_kv, mla_head_group(n_head)),
+                      mma_maybe ? std::max(mla_mma_splits(n_head, sp_tok, n_kv), max_sel > 0 ? mla_mma_splits(n_head, sp_tok, n_kv, max_sel) : 0) : 0);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (leg_hmma_maybe) {
+        sp = std::max(sp, own::mla_hmma_legacy_suggest_splits(n_head, sp_tok, n_kv, 0));
+        if (max_sel > 0) sp = std::max(sp, own::mla_hmma_legacy_suggest_splits(n_head, sp_tok, n_kv, max_sel));
+    }
+#endif
     if (sp > 1 || mma_maybe) {
         b += (std::size_t) n_head * n_tok * sp * kv_lora * f;
         b += (std::size_t) n_head * n_tok * sp * 2 * f;
@@ -1885,8 +1908,15 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     const bool fused = attn_fused_on() && kv_lora <= 4 * kBlock;
     // Use tensor cores only for supported head geometry and device capabilities.
     const bool mma = fused && mla_mma_usable(kv_lora, n_rot, n_head, !std::is_same<KvT, float>::value);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    const int leg_fmt = kv_legacy_fmt_id<KvT>();
+    const bool legacy_hmma = !mma && fused && pq == nullptr && leg_fmt >= 0 &&
+                             own::mla_hmma_legacy_supported(kv_lora, n_rot, n_head, leg_fmt);
+#else
+    const bool legacy_hmma = false;
+#endif
     // Sized from `kv_stride`, the reservation, because a captured graph bakes the grid; see `mla_splits`.
-    const int n_group = (fused && !mma) ? mla_head_group(n_head) : 1;
+    const int n_group = (fused && !mma && !legacy_hmma) ? mla_head_group(n_head) : 1;
     // Per-query: every query takes the chunk count and the precision of a ONE-token call, which is what
     // makes each of them that call's answer. Only the tensor-core kernel has the per-query form.
     if (pq != nullptr && (!mma || pq->n_kv == nullptr || pq->head_of == nullptr ||
@@ -1894,13 +1924,21 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
         throw std::invalid_argument("mla_attention: the per-query mode needs the tensor-core kernel, both "
                                     "device arrays and a grouped wv_b type (mla_per_query_supported)");
     const int q_tok = pq != nullptr ? 1 : n_tok;
-    const int n_split = mma ? mla_mma_splits(n_head, q_tok, kv_stride, sel != nullptr && n_sel > 0 ? std::max(max_sel, n_sel) : 0)
+    const int eff_sel_cap = (sel != nullptr && n_sel > 0) ? std::max(max_sel, n_sel) : 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    const int n_split = mma ? mla_mma_splits(n_head, q_tok, kv_stride, eff_sel_cap)
+                            : (legacy_hmma ? own::mla_hmma_legacy_suggest_splits(n_head, q_tok, kv_stride, eff_sel_cap)
+                                           : (fused ? mla_splits(n_head, n_tok, kv_stride, n_group) : 1));
+#else
+    const int n_split = mma ? mla_mma_splits(n_head, q_tok, kv_stride, eff_sel_cap)
                             : (fused ? mla_splits(n_head, n_tok, kv_stride, n_group) : 1);
+#endif
     const int32_t* d_n_kv_q = pq != nullptr ? pq->n_kv : nullptr;
     // Log the selected attention implementation once.
     [[maybe_unused]] static const bool said = [&] {
         std::fprintf(stderr, "hy4_flash attention: %s\n",
                      mma ? (mla_mma_prec(n_tok) <= 1 ? "tensor cores (Strata's mla_latent_attn, 16 heads a block, 1 FP16 plane)" : "tensor cores (Strata's mla_latent_attn, 16 heads a block, FP16 hi + lo planes)")
+                     : legacy_hmma ? "legacy FP16 HMMA tensor cores (sm_70/sm_75 mla_hmma_legacy)"
                      : fused ? "the scalar split-KV kernel"
                              : "the two-pass scalar kernels");
         return true;
@@ -1922,7 +1960,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     float* head_out = take((std::size_t) v_head * n_tok * n_head * f);
     // Allocate sel_mask only for the bitmask path (gathered tensor-core sparse attention uses sel_list only,
     // allowing scratch to be sized by visible window rather than full kv_stride).
-    const bool gathered = sel != nullptr && n_sel > 0 && mma && max_sel > 0 && attn_gather() != 0;
+    const bool gathered = sel != nullptr && n_sel > 0 && (mma || legacy_hmma) && max_sel > 0 && attn_gather() != 0;
     const int mask_words = (!gathered && sel != nullptr && n_sel > 0) ? sel_mask_words(kv_stride) : 0;
     uint32_t* sel_mask = mask_words > 0
                              ? (uint32_t*) take((std::size_t) n_tok * mask_words * sizeof(uint32_t))
@@ -1936,7 +1974,7 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Allocate fixed-size buffers before giving the remaining space to q8.
     float* part = nullptr;
     float* pmd = nullptr;
-    const bool split_path = mma || (fused && (n_split > 1 || sel_mask != nullptr));
+    const bool split_path = mma || legacy_hmma || (fused && (n_split > 1 || sel_mask != nullptr));
     if (split_path) {
         part = take((std::size_t) n_head * n_tok * n_split * kv_lora * f);
         pmd = take((std::size_t) n_head * n_tok * n_split * 2 * f);
@@ -2016,6 +2054,33 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             mma_launch<KvT>(mla_mma_prec(q_tok), kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
                             pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale, part, pmd,
                             stream, sel_mask, mask_words, sel_list, n_sel, pq != nullptr);
+        } else if (legacy_hmma) {
+            own::MlaHmmaLegacyArgs la{};
+            la.q_absorbed = q_absorbed;
+            la.q_pe = q_pe;
+            la.kv_cmpr = kv_cmpr;
+            la.k_pe = k_pe;
+            la.kv_format = leg_fmt;
+            la.kv_lora = kv_lora;
+            la.n_rot = n_rot;
+            la.n_head = n_head;
+            la.n_tok = n_tok;
+            la.n_kv = n_kv;
+            la.n_kv_max = kv_stride;
+            la.d_n_kv = d_n_kv;
+            la.q_pos = q_pos;
+            la.kv_pos = kv_pos;
+            la.causal_window = causal_window;
+            la.kq_scale = kq_scale;
+            la.sel_slots = sel_list;
+            la.n_sel = sel_list != nullptr ? n_sel : 0;
+            la.sel_mask = sel_mask;
+            la.mask_words = mask_words;
+            la.part = part;
+            la.pmd = pmd;
+            la.n_split = n_split;
+            if (!own::mla_hmma_legacy_partials(la, stream))
+                throw std::runtime_error("mla_attention: mla_hmma_legacy_partials failed");
         } else
 #endif
         // Scalar split-KV kernels (sm_61 Pascal, sm_70 Volta, sm_75 Turing) consume sel_mask directly.
@@ -3355,9 +3420,13 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     b += (std::size_t) k * own::act_size(expert_ff, 1);   // all k SwiGLU outputs, read by down
     b += 2 * (std::size_t) k * expert_ff * f;                    // all k experts' gate / up, in one block
     // Reserve grouped prompt scratch only above the batching threshold.
-    b += latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
-    // Append window scratch only when this execution path is enabled.
-    if (resident_stripe_groups() > 0 && n_tok > 1) {
+    const bool use_fm2_sc = moe_fused_v2_usable(gate_type, up_type, down_type, expert_dim, expert_ff, n_tok);
+    b += use_fm2_sc
+             ? latent_moe_fused_v2_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok)
+             : latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, mmq_slots), k, n_tok, mmq_rows);
+    // Append window scratch ONLY for W=2..8 verify windows (n_tok <= 8); prefill chunks never use resident stripes
+    // (fixes 362 MiB wasted VRAM at chunk=1024 and 1.45 GiB wasted VRAM at chunk=4096!).
+    if (resident_stripe_groups() > 0 && n_tok > 1 && n_tok <= 8) {
         const std::size_t wn = (std::size_t) k * (std::size_t) n_tok;
         b += wn * (std::size_t) expert_dim * f;                            // the activation, one per entry
         b += own::act_size(expert_dim, (int) wn);        // and its Q8_1 image
@@ -3455,13 +3524,16 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     void* q8_ff = take((std::size_t) k * own::act_size(expert_ff, 1));
     // Route tables are indexed by physical pool slots for the resident pass, not by model expert ID.
     // The caller reserves this extent separately from the model's n_expert dimension.
-    const std::size_t mmq_scratch_bytes =
-        latent_moe_mmq_scratch_bytes(expert_dim, expert_ff,
-                                    std::max(n_expert, w.stage_scratch_slots), k, n_tok, w.stage_scratch_rows);
+    const bool use_fm2_sc =
+        moe_fused_v2_usable(w.gate_exps_type, w.up_exps_type, w.down_exps_type, expert_dim, expert_ff, n_tok);
+    const std::size_t mmq_scratch_bytes = use_fm2_sc
+        ? latent_moe_fused_v2_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok)
+        : latent_moe_mmq_scratch_bytes(expert_dim, expert_ff,
+                                       std::max(n_expert, w.stage_scratch_slots), k, n_tok, w.stage_scratch_rows);
     void* mmq_scratch = mmq_scratch_bytes != 0 ? take(mmq_scratch_bytes) : nullptr;
-    // Append resident-window buffers in the order used by the scratch size calculation.
+    // Append resident-window buffers ONLY for W=2..8 verify windows (matching latent_moe_scratch_bytes).
     const int w_entries = k * n_tok;
-    const bool size_resident_window = resident_stripe_groups() > 0 && n_tok > 1;
+    const bool size_resident_window = resident_stripe_groups() > 0 && n_tok > 1 && n_tok <= 8;
     const bool want_resident_window = size_resident_window && w.verify_exact;
     float* w_x = nullptr; void* w_xq = nullptr;
     float* w_gate = nullptr; float* w_up = nullptr; void* w_hq = nullptr;
@@ -3708,8 +3780,9 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         batched=true;
     }
     if (resident && n_tok > 1 && w.resident_base >= 0) {
-        const std::size_t need =
-            latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok);
+        const std::size_t need = use_fm2_sc
+            ? latent_moe_fused_v2_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok)
+            : latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok);
         if (need != 0 && mmq_scratch != nullptr && mmq_scratch_bytes >= need)
             batched = latent_moe_experts_mmq(routed_in, *w.resident, w.resident_base, w.gate_exps_type,
                                              w.up_exps_type, w.down_exps_type, expert_dim, expert_ff,
@@ -3792,8 +3865,9 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         moe_mmq_usable(w.gate_exps_type, w.up_exps_type, w.down_exps_type, expert_dim, expert_ff, n_tok)) {
         // The ring's slot count is the launch's expert count, so the scratch is sized for THAT, not for
         // `n_expert` - a 64-slot ring needs far less than 512 experts' worth of bounds and cursors.
-        const std::size_t need =
-            latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, w.stage_n_slot, k, n_tok, w.stage_scratch_rows);
+        const std::size_t need = use_fm2_sc
+            ? latent_moe_fused_v2_scratch_bytes(expert_dim, expert_ff, std::max(n_expert, w.stage_n_slot), k, n_tok)
+            : latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, w.stage_n_slot, k, n_tok, w.stage_scratch_rows);
         const bool room = need != 0 && mmq_scratch != nullptr && mmq_scratch_bytes >= need;
         // The distinct routed experts of this chunk, in ascending order so the partition is deterministic
         // and a batch's contents do not depend on routing order.
@@ -3829,6 +3903,61 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             miss_ids = distinct;
         }
         if (room && !distinct.empty()) {
+            // Rewrite #1 + #2 + #3 fast path: run fused_moe_v2 directly over resident TierPool pointers
+            // (`gate_ptrs/up_ptrs/down_ptrs`) and staged miss batches, accumulating directly into `latent`
+            // with ZERO `parts` scatter, ZERO `moe_combine_multi`, and ZERO `moe_prepare_batches`!
+            const std::size_t fm2_need = latent_moe_fused_v2_scratch_bytes(
+                expert_dim, expert_ff, std::max(n_expert, w.stage_n_slot), k, n_tok);
+            const bool use_fm2_staged =
+                moe_fused_v2_usable(w.gate_exps_type, w.up_exps_type, w.down_exps_type,
+                                    expert_dim, expert_ff, n_tok) &&
+                fm2_need != 0 && mmq_scratch != nullptr && mmq_scratch_bytes >= fm2_need;
+            if (use_fm2_staged) {
+                std::size_t covered = 0;
+                bool ok = true;
+                bool has_accum = false;
+                if (!resident_ids.empty() && !host_slot.empty()) {
+                    ok = latent_moe_experts_fused_v2_ptrs(
+                        routed_in, *w.stage_resident, host_slot.data(),
+                        w.gate_exps_type, w.up_exps_type, w.down_exps_type,
+                        expert_dim, expert_ff, n_expert, k, n_tok, ids, rw, swiglu_clamp,
+                        latent, mmq_scratch, mmq_scratch_bytes, stream, /*accumulate=*/false);
+                    if (ok) {
+                        covered += resident_ids.size();
+                        has_accum = true;
+                    }
+                }
+                if (ok && !miss_ids.empty() && w.stage_plan != nullptr)
+                    w.stage_plan(w.stage_block, miss_ids.data(), (int) miss_ids.size(), stream, w.stage_user);
+                for (std::size_t at = 0; at < miss_ids.size() && ok; at += (std::size_t) w.stage_batch_max) {
+                    const std::size_t n = std::min((std::size_t) w.stage_batch_max, miss_ids.size() - at);
+                    std::vector<int32_t> batch(miss_ids.begin() + (long) at, miss_ids.begin() + (long) (at + n));
+                    ExpertGroup rg{};
+                    const int32_t* slot_dev = nullptr;
+                    if (!w.stage_experts(w.stage_block, batch.data(), (int) n, &rg, &slot_dev, stream,
+                                         w.stage_user)) {
+                        ok = false;
+                        break;
+                    }
+                    ok = latent_moe_experts_mmq(routed_in, rg, 0, w.gate_exps_type, w.up_exps_type,
+                                                w.down_exps_type, expert_dim, expert_ff, n_expert, k, n_tok,
+                                                ids, rw, swiglu_clamp, latent, mmq_scratch, mmq_scratch_bytes,
+                                                stream, slot_dev, w.stage_n_slot, /*accumulate=*/has_accum,
+                                                /*parts_out=*/nullptr, /*plan=*/nullptr);
+                    if (w.stage_release != nullptr) {
+                        if (!ok) throw std::runtime_error("latent_moe: pipelined fused_moe_v2 failed after staging");
+                        w.stage_release(stream, w.stage_user);
+                    }
+                    if (ok) {
+                        covered += n;
+                        has_accum = true;
+                    }
+                }
+                if (ok && covered != distinct.size())
+                    throw std::runtime_error("latent_moe: fused_moe_v2 batches did not cover routed set");
+                staged_batched = ok;
+            }
+            if (!staged_batched) {
             // Scatter each batch's outputs into parts before reducing over expert ranks.
             if (cudaMemsetAsync(parts, 0, (std::size_t) expert_dim * k * n_tok * sizeof(float),
                                 static_cast<cudaStream_t>(stream)) != cudaSuccess)
@@ -3917,6 +4046,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                                          std::to_string(distinct.size()) + ") - the result would be a "
                                          "silently short weighted sum");
             staged_batched = ok;
+            }
             // EVERY 41st CALL, i.e. once a chunk rather than once a process: the first chunk always finds
             // the cache empty, so "0 resident" there says nothing about whether the split works.
             static int said = 0;
@@ -3924,7 +4054,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                 std::fprintf(stderr,
                              "HY4_FLASH_PREFILL_BATCH %s: %zu distinct (%zu resident in place, %zu staged in "
                              "%zu batches of %d), n_tok=%d\n",
-                             ok ? "engaged" : "DECLINED -> per-token", distinct.size(),
+                             staged_batched ? "engaged" : "DECLINED -> per-token", distinct.size(),
                              resident_ids.size(), miss_ids.size(),
                              (miss_ids.size() + (std::size_t) w.stage_batch_max - 1) /
                                  (std::size_t) w.stage_batch_max,

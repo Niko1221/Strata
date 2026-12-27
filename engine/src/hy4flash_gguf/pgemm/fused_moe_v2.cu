@@ -47,23 +47,30 @@ __host__ __device__ constexpr int tile_rows(int ww) { return (kThreads / 32 / ww
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
 
 __host__ __device__ constexpr int fmt_block_bytes(int t) {
-    return t == kTypeIQ2_XXS ? 66 :
-           t == kTypeIQ2_S   ? 82 :
-           t == kTypeQ2_K    ? 84 :
-           t == kTypeIQ3_XXS ? 98 :
+    return t == kTypeQ1_0    ? 36  :  // 2 x 18B blocks = 256 values
+           t == kTypeIQ2_XXS ? 66  :
+           t == kTypeIQ2_XS  ? 74  :
+           t == kTypeIQ2_S   ? 82  :
+           t == kTypeQ2_K    ? 84  :
+           t == kTypeIQ3_XXS ? 98  :
            t == kTypeQ3_K    ? 110 :
            t == kTypeIQ3_S   ? 110 :
+           t == kTypeIQ4_XS  ? 136 :
            t == kTypeQ4_K    ? 144 :
+           t == kTypeQ5_K    ? 176 :
            t == kTypeQ6_K    ? 210 : 0;
 }
 
-__host__ __device__ constexpr bool fmt_has_min32(int t) { return t == kTypeQ4_K; }
+__host__ __device__ constexpr bool fmt_has_min32(int t) { return t == kTypeQ4_K || t == kTypeQ5_K; }
 
-// Q3_K & Q2_K fold their 16-element scales into int8_t (0-ULP bit-exact!) so ONLY IQ2_S & Q6_K remain K16!
-__host__ __device__ constexpr bool fmt_per16(int t) { return t == kTypeIQ2_S || t == kTypeQ6_K; }
+// Q3_K & Q2_K fold their 16-element scales into int8_t (0-ULP bit-exact!) so ONLY IQ2_XS, IQ2_S & Q6_K remain K16!
+__host__ __device__ constexpr bool fmt_per16(int t) {
+    return t == kTypeIQ2_XS || t == kTypeIQ2_S || t == kTypeQ6_K;
+}
 
 __host__ __device__ constexpr int fmt_grid_bytes(int t) {
     return t == kTypeIQ2_XXS ? 256 * 8 :
+           t == kTypeIQ2_XS  ? 512 * 8 :
            t == kTypeIQ2_S   ? 1024 * 8 :
            t == kTypeIQ3_XXS ? 256 * 4 :
            t == kTypeIQ3_S   ? 512 * 4 : 0;
@@ -73,17 +80,19 @@ __host__ __device__ constexpr int fmt_raw_words(int t) {
     return t == kTypeQ2_K    ? 10 :
            t == kTypeQ3_K    ? 18 :
            t == kTypeQ4_K    ? 10 :
+           t == kTypeQ5_K    ? 18 :
            t == kTypeQ6_K    ? 18 : 5;
 }
 
 __host__ __device__ constexpr bool fmt_is_klean(int t) {
-    return t == kTypeQ2_K || t == kTypeQ3_K || t == kTypeQ4_K || t == kTypeQ6_K;
+    return t == kTypeQ2_K || t == kTypeQ3_K || t == kTypeQ4_K || t == kTypeQ5_K || t == kTypeQ6_K;
 }
 
 __host__ __device__ constexpr int fmt_lean_words(int t) {
     return t == kTypeQ2_K ? 6 :
            t == kTypeQ3_K ? 10 :
            t == kTypeQ4_K ? 6 :
+           t == kTypeQ5_K ? 10 :
            t == kTypeQ6_K ? 14 : fmt_raw_words(t);
 }
 
@@ -98,9 +107,19 @@ __host__ __device__ constexpr int fmt_sw_chunks(int t) {
 __host__ __device__ constexpr int max_int(int a, int b) { return a > b ? a : b; }
 
 template <int WT_G, int WT_U, bool GU, int WW>
+__host__ __device__ constexpr bool fmt_use_swt() {
+    if constexpr (WW != 2) return false;
+    if constexpr (GU && WT_G != WT_U) {
+        return (fmt_block_bytes(WT_G) <= 144) && (fmt_block_bytes(WT_U) <= 144);
+    } else {
+        return (fmt_block_bytes(WT_G) <= 144) || (WT_G == kTypeQ6_K);
+    }
+}
+
+template <int WT_G, int WT_U, bool GU, int WW>
 __host__ __device__ constexpr std::size_t kernel_smem_bytes() {
     constexpr bool MIXED = GU && (WT_G != WT_U);
-    constexpr bool SWT = (WW == 2);
+    constexpr bool SWT = fmt_use_swt<WT_G, WT_U, GU, WW>();
     constexpr int WR = weight_rows(WW);
     constexpr int TR = tile_rows(WW);
     constexpr int AST = SWT ? kSwAst : kUnstagedAst;
@@ -415,20 +434,6 @@ __device__ __forceinline__ float half_at(std::uint32_t w) {
     return __half2float(__ushort_as_half(static_cast<unsigned short>(w & 0xFFFFu)));
 }
 
-__device__ __forceinline__ std::uint32_t unpack_parity_signs(std::uint32_t v) {
-    v &= 0x7Fu;
-    const std::uint32_t p = static_cast<std::uint32_t>(__popc(v) & 1);
-    return (v | (p << 7)) * 0x01010101u;
-}
-
-__device__ __forceinline__ void signed8(std::uint32_t gx, std::uint32_t gy, std::uint32_t s,
-                                        std::uint32_t& qx, std::uint32_t& qy) {
-    const std::uint32_t m0 = __vcmpne4(s & 0x08040201u, 0);
-    const std::uint32_t m1 = __vcmpne4(s & 0x80402010u, 0);
-    qx = __vsub4(gx ^ m0, m0);
-    qy = __vsub4(gy ^ m1, m1);
-}
-
 // Branchless native-SASS sign application for strictly non-zero codebook magnitudes (IQ2/IQ3 grids: 1..62).
 __device__ __forceinline__ void signed8_nz(std::uint32_t gx, std::uint32_t gy, std::uint32_t sb,
                                            std::uint32_t& qx, std::uint32_t& qy) {
@@ -470,6 +475,7 @@ __device__ __forceinline__ std::uint32_t fold2_u32(std::uint32_t lo4, std::uint3
 template <int T>
 __device__ __forceinline__ const void* fmt_grid_src() {
     if constexpr (T == kTypeIQ2_XXS)      return qtab::iq2xxs_grid;
+    else if constexpr (T == kTypeIQ2_XS)  return qtab::iq2xs_grid;
     else if constexpr (T == kTypeIQ2_S)   return qtab::iq2s_grid;
     else if constexpr (T == kTypeIQ3_XXS) return qtab::iq3xxs_grid;
     else if constexpr (T == kTypeIQ3_S)   return qtab::iq3s_grid;
@@ -478,10 +484,18 @@ __device__ __forceinline__ const void* fmt_grid_src() {
 
 template <int T, int NW>
 __device__ __forceinline__ void load_unit_raw(const std::uint8_t* bp, int ib, std::uint32_t (&w)[NW]) {
-    if constexpr (T == kTypeIQ2_XXS) {
+    if constexpr (T == kTypeQ1_0) {
+        const int qb = ib >> 2, g = ib & 3;
+        w[0] = ld32(bp + 18 * qb + 2 + 4 * g);
+        w[1] = ld16(bp + 18 * qb);
+    } else if constexpr (T == kTypeIQ2_XXS) {
         w[0] = ld32(bp + 2 + 8 * ib);
         w[1] = ld32(bp + 6 + 8 * ib);
         w[2] = ld16(bp);
+    } else if constexpr (T == kTypeIQ2_XS) {
+        w[0] = ld32(bp + 2 + 8 * ib);
+        w[1] = ld32(bp + 6 + 8 * ib);
+        w[2] = ld16(bp) | (static_cast<std::uint32_t>(bp[66 + ib]) << 16);
     } else if constexpr (T == kTypeIQ2_S) {
         w[0] = ld32(bp + 2 + 4 * ib);
         w[1] = ld32(bp + 34 + 4 * ib);
@@ -498,6 +512,16 @@ __device__ __forceinline__ void load_unit_raw(const std::uint8_t* bp, int ib, st
         w[2] = ld32a(bp + 74 + 4 * ib);
         w[3] = ld16(bp) | (static_cast<std::uint32_t>(bp[66 + ib]) << 16) |
                (static_cast<std::uint32_t>((bp[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15u) << 24);
+    } else if constexpr (T == kTypeIQ4_XS) {
+        const std::uint8_t* q = bp + 8 + 16 * ib;
+        w[0] = ld32a(q);
+        w[1] = ld32a(q + 4);
+        w[2] = ld32a(q + 8);
+        w[3] = ld32a(q + 12);
+        const std::uint32_t sh = ld16(bp + 2);
+        const int ls = static_cast<int>(((bp[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0x0Fu) |
+                                        (((sh >> (2 * ib)) & 3u) << 4));
+        w[4] = ld16(bp) | (static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(ls - 32))) << 16);
     } else if constexpr (T == kTypeQ2_K) {
         const std::uint8_t* q = bp + 16 + 32 * (ib >> 2);
 #pragma unroll
@@ -526,6 +550,18 @@ __device__ __forceinline__ void load_unit_raw(const std::uint8_t* bp, int ib, st
                         : (static_cast<std::uint32_t>(sc[ib + 4]) | (static_cast<std::uint32_t>(sc[ib - 4]) << 8) |
                            (static_cast<std::uint32_t>(sc[ib]) << 16));
         w[9] |= static_cast<std::uint32_t>(ib) << 24;
+    } else if constexpr (T == kTypeQ5_K) {
+        const std::uint8_t* q = bp + 48 + 32 * (ib >> 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = ld32a(q + 4 * k);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[8 + k] = ld32a(bp + 16 + 4 * k);
+        w[16] = ld32a(bp);
+        const std::uint8_t* sc = bp + 4;
+        w[17] = (ib < 4) ? (static_cast<std::uint32_t>(sc[ib]) | (static_cast<std::uint32_t>(sc[ib + 4]) << 8))
+                         : (static_cast<std::uint32_t>(sc[ib + 4]) | (static_cast<std::uint32_t>(sc[ib - 4]) << 8) |
+                            (static_cast<std::uint32_t>(sc[ib]) << 16));
+        w[17] |= static_cast<std::uint32_t>(ib) << 24;
     } else if constexpr (T == kTypeQ6_K) {
         const int n = ib >> 2, r = ib & 3;
 #pragma unroll
@@ -568,6 +604,18 @@ __device__ __forceinline__ void load_klean(const std::uint8_t* bp, int ib, int u
                         : (static_cast<std::uint32_t>(sc[ib + 4]) | (static_cast<std::uint32_t>(sc[ib - 4]) << 8) |
                            (static_cast<std::uint32_t>(sc[ib]) << 16));
         w[5] |= static_cast<std::uint32_t>(ib) << 24;
+    } else if constexpr (T == kTypeQ5_K) {
+        const std::uint8_t* q = bp + 48 + 32 * (ib >> 1) + 16 * uj;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) w[k] = ld32a(q + 4 * k);
+        w[4] = ld32a(bp);
+        const std::uint8_t* sc = bp + 4;
+        w[5] = (ib < 4) ? (static_cast<std::uint32_t>(sc[ib]) | (static_cast<std::uint32_t>(sc[ib + 4]) << 8))
+                        : (static_cast<std::uint32_t>(sc[ib + 4]) | (static_cast<std::uint32_t>(sc[ib - 4]) << 8) |
+                           (static_cast<std::uint32_t>(sc[ib]) << 16));
+        w[5] |= static_cast<std::uint32_t>(ib) << 24;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) w[6 + k] = ld32a(bp + 16 + 16 * uj + 4 * k);
     } else if constexpr (T == kTypeQ6_K) {
         const int n = ib >> 2, r = ib & 3;
 #pragma unroll
@@ -591,7 +639,7 @@ __device__ __forceinline__ void expand_klean(const std::uint32_t (&w)[NW], int u
         }
         f[8] = w[4];
         f[9] = w[5];
-    } else if constexpr (T == kTypeQ3_K) {
+    } else if constexpr (T == kTypeQ3_K || T == kTypeQ5_K) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const std::uint32_t o = __shfl_xor_sync(mask, w[k], 1);
@@ -623,7 +671,17 @@ __device__ __forceinline__ void expand_klean(const std::uint32_t (&w)[NW], int u
 template <int T, int NW>
 __device__ __forceinline__ void decode_unit(const std::uint32_t (&w)[NW], const std::uint8_t* grid,
                                             std::uint32_t (&q)[8], float& s0, float& s1) {
-    if constexpr (T == kTypeIQ2_XXS) {
+    if constexpr (T == kTypeQ1_0) {
+        const std::uint32_t bits = w[0];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const std::uint32_t nib = (bits >> (4 * k)) & 0x0Fu;
+            const std::uint32_t z   = (~nib) & 0x0Fu;
+            const std::uint32_t z01 = (z * 0x00204081u) & 0x01010101u;
+            q[k] = (z01 * 0xFEu) | 0x01010101u;
+        }
+        s0 = s1 = half_at(w[1]);
+    } else if constexpr (T == kTypeIQ2_XXS) {
         const uint2* g = reinterpret_cast<const uint2*>(grid);
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
@@ -633,6 +691,20 @@ __device__ __forceinline__ void decode_unit(const std::uint32_t (&w)[NW], const 
             signed8_nz(e.x, e.y, sb, q[2 * l], q[2 * l + 1]);
         }
         s0 = s1 = half_at(w[2]) * static_cast<float>((w[1] >> 27) | 1u) * 0.125f;
+    } else if constexpr (T == kTypeIQ2_XS) {
+        const uint2* g = reinterpret_cast<const uint2*>(grid);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const std::uint32_t q16 = (w[l >> 1] >> (16 * (l & 1))) & 0xFFFFu;
+            const uint2 e = g[q16 & 511u];
+            const std::uint32_t v = (q16 >> 9) & 127u;
+            const std::uint32_t sb = v | ((static_cast<std::uint32_t>(__popc(v)) & 1u) << 7);
+            signed8_nz(e.x, e.y, sb, q[2 * l], q[2 * l + 1]);
+        }
+        const float d = half_at(w[2]);
+        const std::uint32_t sc = (w[2] >> 16) & 255u;
+        s0 = d * static_cast<float>(2u * (sc & 15u) + 1u) * 0.125f;
+        s1 = d * static_cast<float>(2u * ((sc >> 4) & 15u) + 1u) * 0.125f;
     } else if constexpr (T == kTypeIQ2_S) {
         const uint2* g = reinterpret_cast<const uint2*>(grid);
         const std::uint32_t qh = (w[2] >> 16) & 255u;
@@ -667,6 +739,22 @@ __device__ __forceinline__ void decode_unit(const std::uint32_t (&w)[NW], const 
                        (w[2] >> (8 * l)) & 255u, q[2 * l], q[2 * l + 1]);
         }
         s0 = s1 = half_at(w[3]) * static_cast<float>(1u + 2u * (w[3] >> 24));
+    } else if constexpr (T == kTypeIQ4_XS) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::uint32_t x = w[k];
+            const std::uint32_t b0 = static_cast<std::uint8_t>(qtab::kvalues_iq4nl[x & 0x0Fu]);
+            const std::uint32_t b1 = static_cast<std::uint8_t>(qtab::kvalues_iq4nl[(x >> 8) & 0x0Fu]);
+            const std::uint32_t b2 = static_cast<std::uint8_t>(qtab::kvalues_iq4nl[(x >> 16) & 0x0Fu]);
+            const std::uint32_t b3 = static_cast<std::uint8_t>(qtab::kvalues_iq4nl[(x >> 24) & 0x0Fu]);
+            q[k] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            const std::uint32_t h0 = static_cast<std::uint8_t>(qtab::kvalues_iq4nl[(x >> 4) & 0x0Fu]);
+            const std::uint32_t h1 = static_cast<std::uint8_t>(qtab::kvalues_iq4nl[(x >> 12) & 0x0Fu]);
+            const std::uint32_t h2 = static_cast<std::uint8_t>(qtab::kvalues_iq4nl[(x >> 20) & 0x0Fu]);
+            const std::uint32_t h3 = static_cast<std::uint8_t>(qtab::kvalues_iq4nl[(x >> 28) & 0x0Fu]);
+            q[4 + k] = h0 | (h1 << 8) | (h2 << 16) | (h3 << 24);
+        }
+        s0 = s1 = half_at(w[4]) * static_cast<float>(static_cast<std::int8_t>((w[4] >> 16) & 0xFFu));
     } else if constexpr (T == kTypeQ2_K) {
         // Bit-exact 0-ULP Q2_K int8_t fold: q[0..3] = sc0 * q_raw, q[4..7] = sc1 * q_raw in [0, 45].
         // Runs full-depth m16n8k32; packs (dmin_u16 | m0<<16 | m1<<20) into s1.
@@ -710,6 +798,22 @@ __device__ __forceinline__ void decode_unit(const std::uint32_t (&w)[NW], const 
         for (int k = 0; k < 8; ++k) q[k] = (w[k] >> sh) & 0x0F0F0F0Fu;
         s0 = half_at(w[8]) * static_cast<float>(sc);
         s1 = -(half_at(w[8] >> 16) * static_cast<float>(mn));
+    } else if constexpr (T == kTypeQ5_K) {
+        const int ib = static_cast<int>(w[17] >> 24), sh = 4 * (ib & 1);
+        std::uint32_t sc, mn;
+        if (ib < 4) {
+            sc = w[17] & 63u;
+            mn = (w[17] >> 8) & 63u;
+        } else {
+            sc = (w[17] & 0xFu) | (((w[17] >> 8) & 0xC0u) >> 2);
+            mn = ((w[17] >> 4) & 0xFu) | (((w[17] >> 16) & 0xC0u) >> 2);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            q[k] = ((w[k] >> sh) & 0x0F0F0F0Fu) | (((w[8 + k] >> ib) & 0x01010101u) << 4);
+        }
+        s0 = half_at(w[16]) * static_cast<float>(sc);
+        s1 = -(half_at(w[16] >> 16) * static_cast<float>(mn));
     } else if constexpr (T == kTypeQ6_K) {
         const int r = static_cast<int>(w[17]), sl = 4 * (r >> 1), sh = 2 * r;
 #pragma unroll
@@ -819,7 +923,7 @@ fused_moe_v2_kernel(WeightSource ws_src, GroupTables tb, int e0, int e1, int dim
                     void* __restrict__ dm_out, float swiglu_clamp) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool MIXED = GU && (WT_G != WT_U);
-    constexpr bool SWT = (WW == 2);
+    constexpr bool SWT = fmt_use_swt<WT_G, WT_U, GU, WW>();
     constexpr int WR = weight_rows(WW);
     constexpr int TR = tile_rows(WW);
     constexpr int AST = SWT ? kSwAst : kUnstagedAst;
@@ -1630,7 +1734,8 @@ bool can_run(const LaunchParams& p, int dev) {
 
 bool fused_group_gpu(const std::int32_t* ids, std::int64_t n_ent, int top_k, int n_expert,
                      const std::int32_t* slot_of, int n_slot, void* scratch, void* stream) {
-    if (ids == nullptr || scratch == nullptr || n_ent <= 0 || top_k <= 0 || n_expert <= 0 || n_slot <= 0)
+    if (ids == nullptr || scratch == nullptr || n_ent <= 0 || top_k <= 0 || n_expert <= 0 ||
+        n_slot <= 0 || n_slot > 4096)
         return false;
     const auto st = static_cast<cudaStream_t>(stream);
     GroupTables tb = group_tables_view(scratch, n_ent, n_slot);
@@ -1706,13 +1811,17 @@ bool run_int8_experts(const LaunchParams& p, const GroupTables& tb, const void* 
     bool ok_gu = false;
     if (p.gate_type == p.up_type) {
         switch (p.gate_type) {
+            case kTypeQ1_0:    ok_gu = launch_gu_pair<kTypeQ1_0,    kTypeQ1_0   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             case kTypeIQ2_XXS: ok_gu = launch_gu_pair<kTypeIQ2_XXS, kTypeIQ2_XXS>(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
+            case kTypeIQ2_XS:  ok_gu = launch_gu_pair<kTypeIQ2_XS,  kTypeIQ2_XS >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             case kTypeIQ2_S:   ok_gu = launch_gu_pair<kTypeIQ2_S,   kTypeIQ2_S  >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             case kTypeQ2_K:    ok_gu = launch_gu_pair<kTypeQ2_K,    kTypeQ2_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             case kTypeQ3_K:    ok_gu = launch_gu_pair<kTypeQ3_K,    kTypeQ3_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             case kTypeIQ3_XXS: ok_gu = launch_gu_pair<kTypeIQ3_XXS, kTypeIQ3_XXS>(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             case kTypeIQ3_S:   ok_gu = launch_gu_pair<kTypeIQ3_S,   kTypeIQ3_S  >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
+            case kTypeIQ4_XS:  ok_gu = launch_gu_pair<kTypeIQ4_XS,  kTypeIQ4_XS >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             case kTypeQ4_K:    ok_gu = launch_gu_pair<kTypeQ4_K,    kTypeQ4_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
+            case kTypeQ5_K:    ok_gu = launch_gu_pair<kTypeQ5_K,    kTypeQ5_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             case kTypeQ6_K:    ok_gu = launch_gu_pair<kTypeQ6_K,    kTypeQ6_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, xa, ha, st); break;
             default: return false;
         }
@@ -1740,13 +1849,17 @@ bool run_int8_experts(const LaunchParams& p, const GroupTables& tb, const void* 
     if (!ok_gu) return false;
 
     switch (p.down_type) {
+        case kTypeQ1_0:    return launch_down_type<kTypeQ1_0   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         case kTypeIQ2_XXS: return launch_down_type<kTypeIQ2_XXS>(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
+        case kTypeIQ2_XS:  return launch_down_type<kTypeIQ2_XS >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         case kTypeIQ2_S:   return launch_down_type<kTypeIQ2_S  >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         case kTypeQ2_K:    return launch_down_type<kTypeQ2_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         case kTypeQ3_K:    return launch_down_type<kTypeQ3_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         case kTypeIQ3_XXS: return launch_down_type<kTypeIQ3_XXS>(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         case kTypeIQ3_S:   return launch_down_type<kTypeIQ3_S  >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
+        case kTypeIQ4_XS:  return launch_down_type<kTypeIQ4_XS >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         case kTypeQ4_K:    return launch_down_type<kTypeQ4_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
+        case kTypeQ5_K:    return launch_down_type<kTypeQ5_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         case kTypeQ6_K:    return launch_down_type<kTypeQ6_K   >(p, tb, e0, e1, caps.sms, g_rb, u_rb, d_rb, ha, dm, st);
         default: return false;
     }
@@ -1774,10 +1887,11 @@ bool run_fused_moe(const LaunchParams& p, void* stream) {
     const GroupTables tb = group_tables_view(grp_ptr, n_ent, n_slot);
 
     const bool use_mxfp8 =
-        (p.backend == Backend::Mxfp8Sm120) || (p.backend == Backend::Auto && mxfp8_recommended(dev));
+        ((p.backend == Backend::Mxfp8Sm120) || (p.backend == Backend::Auto && mxfp8_recommended(dev))) &&
+        mxfp8_available(dev) && mxfp8_supports_triplet(p.gate_type, p.up_type, p.down_type);
 
     bool ok = false;
-    if (use_mxfp8 && mxfp8_available(dev)) {
+    if (use_mxfp8) {
         quantize_tokens_mxfp8(p.routed_in, p.n_tok, p.dim, xa_ptr, stream);
         ok = run_mxfp8_experts(p, tb, xa_ptr, ha_ptr, dm_ptr, stream);
     } else {

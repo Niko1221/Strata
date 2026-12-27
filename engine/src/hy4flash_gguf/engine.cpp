@@ -13,6 +13,7 @@
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
+#include "strata/hy4flash_gguf/prefill_moe.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
@@ -28,6 +29,7 @@
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
+#include "own/mla_hmma_legacy.cuh"
 
 #include <cuda_runtime.h>
 
@@ -553,6 +555,19 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
                 st.prefill_ms, st.decode_ms, dec_tok, st.decode_ms > 0 ? dec_tok * 1e3 / st.decode_ms : 0.0,
                 st.propose_ms, st.verify_ms);
     if (fin == DflyFinish::stop || fin == DflyFinish::length) {
+        const auto fm2s = prefill_moe_v2_stats();
+        const auto m2s = mat_v2_stats();
+        const auto mlas = own::mla_hmma_legacy_stats();
+        std::fprintf(stderr,
+            "HY4_FLASH_V2_DISPATCH fm2_grp=%llu fm2_i8=%llu fm2_mxf=%llu fm2_q3k=%llu fm2_q2k=%llu "
+            "fm2_dm16=%llu d_bf16=%llu d_w8a8=%llu d_w8blk=%llu dead_f16_skip=%llu leg_tc=%llu leg_mla=%llu\n",
+            (unsigned long long) fm2s.group_launches, (unsigned long long) fm2s.int8_gu_launches,
+            (unsigned long long) fm2s.mxfp8_gu_launches, (unsigned long long) fm2s.q3k_folded_launches,
+            (unsigned long long) fm2s.q2k_folded_launches, (unsigned long long) fm2s.combine_dm16_launches,
+            (unsigned long long) m2s.bf16_direct_calls, (unsigned long long) m2s.w8a8_q8_calls,
+            (unsigned long long) m2s.w8a8_arch_blocked, (unsigned long long) m2s.dead_f16_skipped,
+            (unsigned long long) (fm2s.legacy_sm75_launches + fm2s.legacy_sm70_launches),
+            (unsigned long long) (mlas.sm75_launches + mlas.sm70_launches));
         std::printf("  generated     ");
         for (int32_t t : produced) std::printf(" %d", t);
         std::printf("\n");
@@ -2431,11 +2446,12 @@ int run_impl(int argc, char** argv) {
                 return v ? (std::atoi(v) != 0) : def;
             };
             std::fprintf(stderr,
-                "HY4_FLASH_ACTIVE_FEATURES arch=%s cc=%d uma=%d chunk=%d dense_arena=%d pair_gu=%d "
+                "HY4_FLASH_ACTIVE_FEATURES arch=%s cc=%d sms=%d uma=%d chunk=%d dense_arena=%d pair_gu=%d "
                 "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d shared_stream=%d "
                 "super_moe=%d lm_prefetch=%d pgemm_bucket=%d idx_fast=%d idx_tc=%d "
+                "fused_moe_v2=%d moe_backend=%s dense_bf16=%d dense_w8a8=%d legacy_tc=%d "
                 "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s\n",
-                at_feat.name, at_feat.cc, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
+                at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
                 ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_RESIDENT_PAIR_GU", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_PIN_EXPERT_MMAP", !at_feat.unified_memory) ? 1 : 0,
@@ -2443,12 +2459,17 @@ int run_impl(int argc, char** argv) {
                 ef_on("STRATA_HY4_FLASH_PREFILL_ROW_PLAN", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_PREFILL_QUANT_REUSE", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_GPU_SAMPLE", true) ? 1 : 0,
-                ef_on("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM", at_feat.arch != GpuArch::Turing) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM", at_feat.allow_async_shared_stream) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_PREFILL_SUPER_MOE", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_PREFILL_LM_ASYNC", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_PGEMM_BUCKET", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_IDX_FAST", true) ? 1 : 0,
                 (ef_on("STRATA_HY4_FLASH_IDX_TC", false) && at_feat.cc >= 80) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_FUSED_MOE_V2", true) ? 1 : 0,
+                prefill_moe_v2_backend_name(),
+                (ef_on("STRATA_HY4_FLASH_DENSE_BF16", true) && at_feat.allow_dense_bf16_tc) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_DENSE_W8A8", false) && at_feat.allow_dense_w8a8) ? 1 : 0,
+                at_feat.allow_legacy_tc ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
                 dfly_window_name(draft_window));
         }
@@ -2461,11 +2482,12 @@ int run_impl(int argc, char** argv) {
             return v ? (std::atoi(v) != 0) : def;
         };
         std::fprintf(stderr,
-            "HY4_FLASH_ACTIVE_FEATURES arch=%s cc=%d uma=%d chunk=%d dense_arena=%d pair_gu=%d "
+            "HY4_FLASH_ACTIVE_FEATURES arch=%s cc=%d sms=%d uma=%d chunk=%d dense_arena=%d pair_gu=%d "
             "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d shared_stream=%d "
             "super_moe=%d lm_prefetch=%d pgemm_bucket=%d idx_fast=%d idx_tc=%d "
+            "fused_moe_v2=%d moe_backend=%s dense_bf16=%d dense_w8a8=%d legacy_tc=%d "
             "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s\n",
-            at_feat.name, at_feat.cc, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
+            at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
             ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_RESIDENT_PAIR_GU", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_PIN_EXPERT_MMAP", !at_feat.unified_memory) ? 1 : 0,
@@ -2473,12 +2495,17 @@ int run_impl(int argc, char** argv) {
             ef_on("STRATA_HY4_FLASH_PREFILL_ROW_PLAN", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_PREFILL_QUANT_REUSE", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_GPU_SAMPLE", true) ? 1 : 0,
-            ef_on("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM", at_feat.arch != GpuArch::Turing) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM", at_feat.allow_async_shared_stream) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_PREFILL_SUPER_MOE", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_PREFILL_LM_ASYNC", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_PGEMM_BUCKET", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_IDX_FAST", true) ? 1 : 0,
             (ef_on("STRATA_HY4_FLASH_IDX_TC", false) && at_feat.cc >= 80) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_FUSED_MOE_V2", true) ? 1 : 0,
+            prefill_moe_v2_backend_name(),
+            (ef_on("STRATA_HY4_FLASH_DENSE_BF16", true) && at_feat.allow_dense_bf16_tc) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_DENSE_W8A8", false) && at_feat.allow_dense_w8a8) ? 1 : 0,
+            at_feat.allow_legacy_tc ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
             dfly_window_name(draft_window));
     }
@@ -2770,6 +2797,21 @@ int run_impl(int argc, char** argv) {
                      "whole call", 1e3 * w.total / n);
     }
 
+    {
+        const auto fm2s = prefill_moe_v2_stats();
+        const auto m2s = mat_v2_stats();
+        const auto mlas = own::mla_hmma_legacy_stats();
+        std::fprintf(stderr,
+            "HY4_FLASH_V2_DISPATCH fm2_grp=%llu fm2_i8=%llu fm2_mxf=%llu fm2_q3k=%llu fm2_q2k=%llu "
+            "fm2_dm16=%llu d_bf16=%llu d_w8a8=%llu d_w8blk=%llu dead_f16_skip=%llu leg_tc=%llu leg_mla=%llu\n",
+            (unsigned long long) fm2s.group_launches, (unsigned long long) fm2s.int8_gu_launches,
+            (unsigned long long) fm2s.mxfp8_gu_launches, (unsigned long long) fm2s.q3k_folded_launches,
+            (unsigned long long) fm2s.q2k_folded_launches, (unsigned long long) fm2s.combine_dm16_launches,
+            (unsigned long long) m2s.bf16_direct_calls, (unsigned long long) m2s.w8a8_q8_calls,
+            (unsigned long long) m2s.w8a8_arch_blocked, (unsigned long long) m2s.dead_f16_skipped,
+            (unsigned long long) (fm2s.legacy_sm75_launches + fm2s.legacy_sm70_launches),
+            (unsigned long long) (mlas.sm75_launches + mlas.sm70_launches));
+    }
     std::printf("  generated     ");
     for (int32_t t : produced) std::printf(" %d", t);
     std::printf("\n");

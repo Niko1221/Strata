@@ -40,6 +40,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/gpu_sampler.hpp"
 #endif
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
+#include "own/mla_hmma_legacy.cuh"
 #include "strata/hy4flash_gguf/cpu_experts.hpp"
 #include "strata/hy4flash_gguf/cpu/pool.hpp"
 #include "strata/hy4flash_gguf/engram.hpp"
@@ -684,9 +685,12 @@ public:
                                             const void* src = meta_.at(sh.file_begin, sz);
                                             std::memcpy(reinterpret_cast<void*>(sh.host_ptr), src, sz);
 #if defined(MADV_DONTNEED)
-                                            const uintptr_t s0 = (reinterpret_cast<uintptr_t>(src) + mask) & ~mask;
-                                            const uintptr_t s1 = (reinterpret_cast<uintptr_t>(src) + sz) & ~mask;
-                                            if (s1 > s0) (void) ::madvise(reinterpret_cast<void*>(s0), s1 - s0, MADV_DONTNEED);
+                                            // Keep file-backed page cache hot on high-RAM hosts (avoid 250s cold re-reads on slow disks).
+                                            if (avail_ram < total_need * 2u + (32ull << 30)) {
+                                                const uintptr_t s0 = (reinterpret_cast<uintptr_t>(src) + mask) & ~mask;
+                                                const uintptr_t s1 = (reinterpret_cast<uintptr_t>(src) + sz) & ~mask;
+                                                if (s1 > s0) (void) ::madvise(reinterpret_cast<void*>(s0), s1 - s0, MADV_DONTNEED);
+                                            }
 #endif
                                         }
                                     });
@@ -5316,7 +5320,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
                 if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
                     const std::size_t head_reserve = (wk.peer && (wk.peer->has_lm_head_tp() || wk.peer->has_attn_tp()))
                         ? (std::size_t(1024) << 20)
-                        : (std::size_t(1536) << 20);
+                        : (total_b >= (std::size_t(20) << 30) ? (std::size_t(2176) << 20) : (std::size_t(1536) << 20));
                     const std::size_t safe = free_b > head_reserve ? (free_b - head_reserve) : 0;
                     if (reserve > safe) {
                         std::fprintf(stderr, "hy4_flash: clamping expert tier reserve %.2f GiB -> %.2f GiB (free %.2f GiB)\n",
@@ -5584,7 +5588,9 @@ static std::size_t clamp_expert_budget(std::size_t budget, bool peer_dense_tp = 
     if (budget == 0) return 0;
     std::size_t free_b = 0, total_b = 0;
     if (strata::hy4_flash::own::mem_info(&free_b, &total_b) != cudaSuccess) return budget;
-    const std::size_t head_reserve = peer_dense_tp ? (std::size_t(1024) << 20) : (std::size_t(1536) << 20);
+    const std::size_t head_reserve = peer_dense_tp
+        ? (std::size_t(1024) << 20)
+        : (total_b >= (std::size_t(20) << 30) ? (std::size_t(2176) << 20) : (std::size_t(1536) << 20));
     const std::size_t safe = free_b > head_reserve ? (free_b - head_reserve) : 0;
     if (budget > safe) {
         std::fprintf(stderr, "hy4_flash: clamping expert tier reserve %.2f GiB -> %.2f GiB (free %.2f GiB)\n",
@@ -6489,8 +6495,11 @@ static std::size_t lm_vram_keep_bytes(const LayerMajorCall& lm, Gguf& gg, const 
     const std::size_t loaded_b = lm.dense_loaded_bytes ? *lm.dense_loaded_bytes : 0;
     const std::size_t rem_dense = est_dense > loaded_b ? (est_dense - loaded_b) : 0;
     const std::size_t rem_idx = (!wk.idx) ? lm.indexer_reserve_bytes : 0;
-    const std::size_t safety_pad = wk.warm ? (std::size_t(512) << 20) : (std::size_t(768) << 20);
-    return rem_dense + rem_idx + lm.draft_reserve_bytes + safety_pad;
+    // Temporary prefill weight slots & super-MoE buffers are freed in ~LayerMajorCall() BEFORE dfly.bind()
+    // allocates drafter weights (and on Turn 2+ dfly is already accounted for in mem_info free_b),
+    // so do NOT subtract lm.draft_reserve_bytes here (unlocks 1.1+ GiB on 16-32 GB GPUs for full-layer Super-MoE!).
+    const std::size_t safety_pad = wk.warm ? (std::size_t(256) << 20) : (std::size_t(384) << 20);
+    return rem_dense + rem_idx + safety_pad;
 }
 
 static bool lm_ensure_owned_slots(LayerMajorCall& lm, Gguf& gg, DenseResidency::Work& wk,
@@ -7225,7 +7234,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         lm.n_prompt_tokens = tokens.size();
         lm.borrow_eligible=allow_borrow;
         lm.state_bytes=width*tokens.size()*sizeof(float);
-        std::size_t unloaded_bytes = opt.draft_vram_reserve;
+        // Temporary prefill chunk/state buffers are freed before forward_prefill_impl returns
+        // (before dfly.bind() or after dfly is already accounted for in mem_info), so do NOT
+        // include opt.draft_vram_reserve in unloaded_bytes here (prevents 1.1+ GiB double-counting
+        // that crippled chunk size & device_state on 16-32 GB GPUs under DFly2.1).
+        std::size_t unloaded_bytes = 0;
         lm.draft_reserve_bytes = opt.draft_vram_reserve;
         lm.dense_loaded_bytes = opt.dense ? &opt.dense->bytes : nullptr;
         {
@@ -7802,8 +7815,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         eff_super_tok = cap_tok;
                         use_super_moe = lm.ensure_moe_buffers(cap_tok, g.hidden_dim, g.expert_dim, g.top_k, g.hc_mult, 1);
                     } else if (!lm.stream_experts && !wk_s.slices.ssd_active) {
-                        const std::size_t need_mmq = latent_moe_mmq_scratch_bytes(
-                            g.expert_dim, g.expert_ff, g.n_experts, g.top_k, cap_tok, 0);
+                        const bool fm2_ok = moe_fused_v2_usable((int)sti_ge->type, (int)sti_ue->type, (int)sti_de->type,
+                                                                g.expert_dim, g.expert_ff, cap_tok);
+                        const std::size_t need_mmq = fm2_ok
+                            ? latent_moe_fused_v2_scratch_bytes(g.expert_dim, g.expert_ff, g.n_experts, g.top_k, cap_tok)
+                            : latent_moe_mmq_scratch_bytes(g.expert_dim, g.expert_ff, g.n_experts, g.top_k, cap_tok, 0);
                         if (!super_complete_layer &&
                             lm_carve_gpu0_mmq_scratch(wk_s.sc, gpu0_mmq_ptr, gpu0_mmq_bytes) &&
                             gpu0_mmq_bytes >= need_mmq &&
@@ -7811,7 +7827,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             eff_super_tok = cap_tok;
                             use_super_moe = true;
                         } else {
-                            // Zero-env single-GPU sliced Super-MoE (0-ULP bit-exact via latent_moe_experts_mmq_sliced).
+                            // Zero-env single-GPU Super-MoE (fused_moe_v2 single-pass 320 MiB @ 4K with 0 parts_buf,
+                            // or 0-ULP sliced MMQ fallback for legacy arches / unsupported quant triplets).
                             // Priority order: (1) dense/idx/draft safety, (2) 1 whole-layer weight slot,
                             // (3) Super-MoE buffers (4096 -> 2048 -> 1024), (4) optional 2nd ping-pong slot.
                             const std::size_t cur_lb = hy4_tensor_payload_bytes(*sti_ge) +
@@ -7826,11 +7843,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                     int cand = (int)std::min<std::size_t>((std::size_t)raw_cand, tokens.size());
                                     if (cand > chunk) cand = (cand / chunk) * chunk;
                                     if (cand <= chunk) continue;
+                                    const bool cand_fm2 = moe_fused_v2_usable((int)sti_ge->type, (int)sti_ue->type,
+                                                                              (int)sti_de->type, g.expert_dim,
+                                                                              g.expert_ff, cand);
                                     const int rcap = (cand >= 4096) ? 16384 : 8192;
-                                    const std::size_t mmq_need = latent_moe_mmq_scratch_bytes(
-                                        g.expert_dim, g.expert_ff, g.n_experts, g.top_k, cand, rcap);
-                                    const std::size_t parts_need = (std::size_t)cand * (std::size_t)g.top_k *
-                                                                   (std::size_t)g.expert_dim * sizeof(float);
+                                    const std::size_t mmq_need = cand_fm2
+                                        ? latent_moe_fused_v2_scratch_bytes(g.expert_dim, g.expert_ff, g.n_experts, g.top_k, cand)
+                                        : latent_moe_mmq_scratch_bytes(g.expert_dim, g.expert_ff, g.n_experts, g.top_k, cand, rcap);
+                                    const std::size_t parts_need = cand_fm2 ? 0u
+                                        : ((std::size_t)cand * (std::size_t)g.top_k * (std::size_t)g.expert_dim * sizeof(float));
                                     const std::size_t mb_need = (std::size_t)cand *
                                         (std::size_t)(2 * g.expert_dim + 2 * g.top_k + g.hc_mult + g.hidden_dim) * sizeof(float);
                                     const std::size_t sc_extra = mmq_need > wk_s.sc.cap[Scratch::kFfnSc]
@@ -7855,7 +7876,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                     }
                                     if (!lm.ensure_moe_buffers(cand, g.hidden_dim, g.expert_dim, g.top_k, g.hc_mult, 1))
                                         continue;
-                                    if (lm.super_parts_bytes < parts_need) {
+                                    if (parts_need > 0 && lm.super_parts_bytes < parts_need) {
                                         lm.super_parts = Buf(parts_need);
                                         if (!lm.super_parts.p) {
                                             cudaGetLastError();
@@ -7880,9 +7901,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                     gpu0_mmq_ptr = mmq_sc.p;
                                     gpu0_mmq_bytes = mmq_need;
                                     eff_super_tok = cand;
-                                    super_row_cap = rcap;
+                                    super_row_cap = cand_fm2 ? 0 : rcap;
                                     use_super_moe = true;
-                                    use_sliced_super_moe = true;
+                                    use_sliced_super_moe = !cand_fm2;
                                     break;
                                 }
                             }
@@ -8004,14 +8025,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             err = "super-moe: GPU0 latent_moe_experts_mmq failed at block " + std::to_string(il);
                             return false;
                         }
-                        std::vector<int32_t> batch_cnt;
-                        prefill_moe_last_counts(g.n_experts, batch_cnt);
-                        for (int e = 0; e < (int)batch_cnt.size() && e < g.n_experts; ++e)
-                            super_layer_counts[(std::size_t)e] += batch_cnt[(std::size_t)e];
-                        // Post-route balanced VRAM seeding: admit this layer's hottest routed prompt experts
-                        // (D2D while lm.weights still holds layer il, capped to fair per-layer quota so layers
-                        // 1..41 all start Turn-1 decode warm instead of saturating layers 1..8 blindly!).
+                        // Post-route balanced VRAM seeding: only read back routing counts on the last batch
+                        // when the VRAM hot pool actually needs admission (zero host sync on intermediate batches!).
                         if (is_last_batch && lm.weights.p && !wk_s.slices.pools_full) {
+                            std::vector<int32_t> batch_cnt;
+                            prefill_moe_last_counts(g.n_experts, batch_cnt);
+                            for (int e = 0; e < (int)batch_cnt.size() && e < g.n_experts; ++e)
+                                super_layer_counts[(std::size_t)e] += batch_cnt[(std::size_t)e];
                             const char* admit = std::getenv("STRATA_HY4_FLASH_PREFILL_ADMIT");
                             if (!admit || std::atoi(admit) != 0) {
                                 const int quota = lm_pool_layer_quota(wk_s.slices, il);
@@ -8176,13 +8196,27 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         opt.cache->len=original+(int)tokens.size();
         const auto pg_st = pgemm::stats();
         const auto idx_st = indexer_stats();
-        std::fprintf(stderr,"HY4_FLASH_LAYER_MAJOR tokens=%zu chunk=%d layers=%d expert_h2d=%zu expert_d2d=%zu host_state=%zu device_state=%zu total_ms=%.3f streamed_experts=%d streamed_layers=%d super_moe_layers=%d super_moe_cap=%d prefetch_hits=%d weight_slots=%d pgemm_bkt=%llu pgemm_dec=%llu idx_fast=%llu idx_tc=%llu\n",
+        const auto fm2_st = prefill_moe_v2_stats();
+        const auto mat_st = mat_v2_stats();
+        const auto mla_leg = own::mla_hmma_legacy_stats();
+        std::fprintf(stderr,"HY4_FLASH_LAYER_MAJOR tokens=%zu chunk=%d layers=%d expert_h2d=%zu expert_d2d=%zu host_state=%zu device_state=%zu total_ms=%.3f streamed_experts=%d streamed_layers=%d super_moe_layers=%d super_moe_cap=%d prefetch_hits=%d weight_slots=%d pgemm_bkt=%llu pgemm_dec=%llu idx_fast=%llu idx_tc=%llu fm2_grp=%llu fm2_i8=%llu fm2_mxf=%llu fm2_q3k=%llu fm2_q2k=%llu d_bf16=%llu d_w8a8=%llu d_w8blk=%llu dead_f16_skip=%llu leg_tc=%llu leg_mla=%llu\n",
             tokens.size(),chunk,nb,lm.h2d,lm.d2d,lm.state_device?0:lm.state_bytes,lm.state_device?lm.state_bytes:0,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count(),
             (int)lm.stream_experts, lm.streamed_layers, lm.super_moe_layers, lm.super_moe_cap,
             lm.prefetch_hits, lm.max_weight_slots,
             (unsigned long long) pg_st.bucketed_launches, (unsigned long long) pg_st.decoded_tile_launches,
-            (unsigned long long) idx_st.fast_select_hits, (unsigned long long) idx_st.tc_score_hits);
+            (unsigned long long) idx_st.fast_select_hits, (unsigned long long) idx_st.tc_score_hits,
+            (unsigned long long) fm2_st.group_launches,
+            (unsigned long long) (fm2_st.int8_gu_launches + fm2_st.int8_down_launches),
+            (unsigned long long) (fm2_st.mxfp8_gu_launches + fm2_st.mxfp8_down_launches),
+            (unsigned long long) fm2_st.q3k_folded_launches,
+            (unsigned long long) fm2_st.q2k_folded_launches,
+            (unsigned long long) mat_st.bf16_direct_calls,
+            (unsigned long long) mat_st.w8a8_q8_calls,
+            (unsigned long long) mat_st.w8a8_arch_blocked,
+            (unsigned long long) mat_st.dead_f16_skipped,
+            (unsigned long long) (fm2_st.legacy_sm75_launches + fm2_st.legacy_sm70_launches),
+            (unsigned long long) (mla_leg.sm75_launches + mla_leg.sm70_launches));
         return true;
     }
     g_poison = opt.poison_scratch;
@@ -10706,7 +10740,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         std::size_t free_b = 0, total_b = 0;
                         strata::hy4_flash::own::mem_info(&free_b, &total_b);
                         const std::size_t slot_b = slices.pool_i >= 0 ? slices.pools[slices.pool_i].slot_bytes : (std::size_t(2) << 20);
-                        std::size_t keep_b = (std::size_t(768) << 20) + opt.draft_vram_reserve;
+                        // auto_pring is freed by ~AutoPringScope() before forward_prefill returns (before dfly.bind()),
+                        // so do NOT hold back opt.draft_vram_reserve here (unlocks batched fused_moe_v2 on 16-24 GB GPUs!).
+                        std::size_t keep_b = (std::size_t(256) << 20);
                         if (!wk.idx && g.idx_kpool > 0 && opt.cache != nullptr) {
                             const char* idx_env_pr = std::getenv("STRATA_HY4_FLASH_INDEXER");
                             if (idx_env_pr == nullptr || std::atoi(idx_env_pr) != 0) {
@@ -10721,6 +10757,27 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 n_blocks, wk.peer && wk.peer->has_lm_head_tp(), wk.peer && wk.peer->has_attn_tp());
                             const std::size_t loaded = res ? res->bytes : 0;
                             if (est > loaded) keep_b += est - loaded;
+                        }
+                        // If an undersized whole-layer slot (e.g. min_layer_b for Q1_0 layers) couldn't fit
+                        // this larger layer and is starving auto_pring, release it so all larger layers can
+                        // open a full 128-256 slot pipelined ring for fused_moe_v2 instead of streaming.
+                        if (g_layer_major && !wk.borrowed_layer && g_layer_major->owned_n_slots > 0 &&
+                            free_b <= keep_b + (std::size_t) 128 * slot_b + (std::size_t(64) << 20)) {
+                            auto& lm_rel = *g_layer_major;
+                            lm_rel.join_prefetch();
+                            if (lm_rel.copy_stream) (void) cudaStreamSynchronize(lm_rel.copy_stream);
+                            if (lm_rel.compute_stream) (void) cudaStreamSynchronize(lm_rel.compute_stream);
+                            (void) cudaStreamSynchronize(stream);
+                            lm_rel.weights.reset();
+                            lm_rel.weight_capacity = 0;
+                            lm_rel.owned_slots[0].reset();
+                            lm_rel.owned_slots[1].reset();
+                            lm_rel.owned_slot_bytes = 0;
+                            lm_rel.owned_n_slots = 0;
+                            lm_rel.loaded = -1;
+                            lm_rel.prefetched_layer = -1;
+                            lm_rel.slot_done_rec[0] = lm_rel.slot_done_rec[1] = false;
+                            strata::hy4_flash::own::mem_info(&free_b, &total_b);
                         }
                         for (int cand : {256, 128, 64, 32}) {
                             const std::size_t need_b = (std::size_t) cand * slot_b + (std::size_t(64) << 20);

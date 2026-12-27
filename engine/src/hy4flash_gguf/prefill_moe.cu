@@ -1,6 +1,8 @@
 // src/hy4flash_gguf/prefill_moe.cu - see include/strata/hy4flash_gguf/prefill_moe.hpp.
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 
+#include "pgemm/fused_moe_v2.cuh"
+#include "pgemm/pgemm_tc_legacy.cuh"
 #include "pgemm/prompt_gemm.hpp"
 #include "own/host_alloc.hpp"
 #include "own/sm120_backend.hpp"
@@ -18,6 +20,7 @@
 #include <numeric>
 
 namespace MMQ = strata::hy4_flash::pgemm;
+namespace FM2 = strata::hy4_flash::fused_moe_v2;
 
 namespace strata::hy4_flash {
 namespace {
@@ -221,9 +224,26 @@ struct MoeCtx {
     int32_t* pinned_cnt = nullptr;
     int pinned_cnt_cap = 0;
     int last_cnt_n = 0;
+    cudaEvent_t cnt_ready = nullptr;
+    cudaStream_t cnt_stream = nullptr;
+    bool cnt_pending = false;
+    // Rewrite #2: 4-slot async ring of [gate_ptrs, up_ptrs, down_ptrs, mask] tables for partial-VRAM resident hits
+    static constexpr int kPtrRing = 4;
+    void* ptr_host[kPtrRing] = {};
+    void* ptr_dev[kPtrRing] = {};
+    std::size_t ptr_cap = 0;
+    int ptr_next = 0;
     cublasHandle_t cublas = nullptr;
     cudaStream_t cublas_stream = nullptr;
     ~MoeCtx() {
+        if (cnt_ready != nullptr) {
+            if (cnt_pending) (void) cudaEventSynchronize(cnt_ready);
+            cudaEventDestroy(cnt_ready);
+        }
+        for (int i = 0; i < kPtrRing; ++i) {
+            if (ptr_dev[i] != nullptr) cudaFree(ptr_dev[i]);
+            if (ptr_host[i] != nullptr) cudaFreeHost(ptr_host[i]);
+        }
         if (cublas != nullptr) cublasDestroy(cublas);
         if (pinned != nullptr) cudaFreeHost(pinned);
         if (pinned_cnt != nullptr) cudaFreeHost(pinned_cnt);
@@ -279,6 +299,73 @@ bool enabled() {
     return on;
 }
 
+bool fused_v2_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_MOE_V2");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool fused_v2_dm16() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_FUSED_MOE_DM16");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+FM2::Backend fused_v2_backend() {
+    static const FM2::Backend b = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_MOE_BACKEND");
+        if (v != nullptr) {
+            if (std::strcmp(v, "mxfp8") == 0 || std::strcmp(v, "MXFP8") == 0) return FM2::Backend::Mxfp8Sm120;
+            if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) return FM2::Backend::Auto;
+            if (std::strcmp(v, "int8") == 0 || std::strcmp(v, "INT8") == 0) return FM2::Backend::Int8Tc;
+        }
+        // Default to bit-exact cos=1.0000000 INT8_TC (with 0-ULP Q3_K/Q2_K folding) pending live MXFP8 KLD gate.
+        return FM2::Backend::Int8Tc;
+    }();
+    return b;
+}
+
+void record_fused_v2_counts_async(MoeCtx* mc, void* scratch, std::int64_t n_ent, int n_slot, cudaStream_t st) {
+    if (mc == nullptr || scratch == nullptr || n_slot <= 0) return;
+    if (mc->cnt_pending && mc->cnt_stream != st && mc->cnt_ready != nullptr) {
+        (void) cudaEventSynchronize(mc->cnt_ready);
+        mc->cnt_pending = false;
+    }
+    if (mc->pinned_cnt_cap < n_slot) {
+        if (mc->cnt_pending && mc->cnt_ready != nullptr) {
+            (void) cudaEventSynchronize(mc->cnt_ready);
+            mc->cnt_pending = false;
+        }
+        if (mc->pinned_cnt) { cudaFreeHost(mc->pinned_cnt); mc->pinned_cnt = nullptr; mc->pinned_cnt_cap = 0; }
+        if (cudaHostAlloc((void**)&mc->pinned_cnt, (std::size_t) n_slot * sizeof(int32_t),
+                          strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess)
+            mc->pinned_cnt_cap = n_slot;
+        else
+            cudaGetLastError();
+    }
+    if (mc->pinned_cnt == nullptr || mc->pinned_cnt_cap < n_slot) return;
+    if (mc->cnt_ready == nullptr) {
+        if (cudaEventCreateWithFlags(&mc->cnt_ready, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            return;
+        }
+    }
+    const FM2::GroupTables tb = FM2::group_tables_view(scratch, n_ent, n_slot);
+    if (cudaMemcpyAsync(mc->pinned_cnt, tb.cnt, (std::size_t) n_slot * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+        cudaEventRecord(mc->cnt_ready, st) == cudaSuccess) {
+        mc->last_cnt_n = n_slot;
+        mc->cnt_stream = st;
+        mc->cnt_pending = true;
+    } else {
+        cudaGetLastError();
+    }
+}
+
 /// Said once: `pgemm::supported` is false for a weight type the prompt GEMM has no kernel for (or a card below sm_61),
 /// and a silent fall back to the per-token loop is an 8x slowdown with no visible cause.
 void say_once(const char* why) {
@@ -314,6 +401,49 @@ std::int64_t tile_opt_rows(std::int64_t total_rows, int n_expert, std::int64_t m
 }
 
 }  // namespace
+
+bool moe_fused_v2_usable(int gate_type, int up_type, int down_type, int expert_dim, int expert_ff, int n_tok) {
+    if (!enabled() || !fused_v2_enabled() || n_tok <= kMoeBatchMin) return false;
+    if (!FM2::supported_triplet(gate_type, up_type, down_type)) return false;
+    if (expert_dim <= 0 || expert_ff <= 0 || (expert_dim % 256) != 0 || (expert_ff % 256) != 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    const FM2::Backend req = fused_v2_backend();
+    if (req == FM2::Backend::Mxfp8Sm120) return FM2::mxfp8_available(dev);
+    if (req == FM2::Backend::Int8Tc) return FM2::int8_available(dev);
+    return FM2::mxfp8_recommended(dev) || FM2::int8_available(dev);
+}
+
+std::size_t latent_moe_fused_v2_scratch_bytes(int expert_dim, int expert_ff, int n_slot, int k, int n_tok) {
+    if (expert_dim <= 0 || expert_ff <= 0 || n_slot <= 0 || k <= 0 || n_tok <= kMoeBatchMin) return 0;
+    return FM2::scratch_bytes(expert_dim, expert_ff, n_slot, k, n_tok, fused_v2_dm16());
+}
+
+PrefillMoeV2Stats prefill_moe_v2_stats() {
+    const auto f = FM2::stats();
+    const auto l = MMQ::legacy_tc_stats();
+    return PrefillMoeV2Stats{
+        f.group_launches,
+        f.int8_gu_launches,
+        f.int8_down_launches,
+        f.q3k_folded_launches,
+        f.q2k_folded_launches,
+        f.mxfp8_gu_launches,
+        f.mxfp8_down_launches,
+        f.combine_dm16_launches,
+        f.combine_dm32_launches,
+        l.sm75_launches,
+        l.sm70_launches,
+    };
+}
+
+const char* prefill_moe_v2_backend_name() {
+    if (!fused_v2_enabled()) return "disabled";
+    return FM2::active_backend_name(fused_v2_backend());
+}
 
 bool moe_mmq_usable(int gate_type, int up_type, int down_type, int expert_dim, int expert_ff, int n_tok) {
     if (!enabled()) return false;
@@ -566,6 +696,49 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
     // The ring may hold fewer slots than there are experts. Every mapped slot in
     // the current batch must be within the launch bounds.
     if (n_idx <= 0) return false;
+
+    // Rewrite #1 + #3: Fused MoE Prefill v2 (1x token quant, fused G+U+Clamped-SwiGLU+Q8/MXFP8,
+    // 0-ULP Q3_K/Q2_K int8 folding, GPU bucketed grouping with 0 host syncs, 3.15x less scratch).
+    if (fused_v2_enabled() && plan == nullptr && parts_out == nullptr) {
+        const std::size_t base_g = by_slot ? 0 : (std::size_t) resident_base * grp.gate_stride;
+        const std::size_t base_u = by_slot ? 0 : (std::size_t) resident_base * grp.up_stride;
+        const std::size_t base_d = by_slot ? 0 : (std::size_t) resident_base * grp.down_stride;
+        FM2::LaunchParams lp{};
+        lp.routed_in = routed_in;
+        lp.weights.gate_base = static_cast<const char*>(grp.gate) + base_g;
+        lp.weights.up_base = static_cast<const char*>(grp.up) + base_u;
+        lp.weights.down_base = static_cast<const char*>(grp.down) + base_d;
+        lp.weights.gate_stride = grp.gate_stride;
+        lp.weights.up_stride = grp.up_stride;
+        lp.weights.down_stride = grp.down_stride;
+        lp.gate_type = gate_type;
+        lp.up_type = up_type;
+        lp.down_type = down_type;
+        lp.dim = expert_dim;
+        lp.hidden = expert_ff;
+        lp.n_expert = n_expert;
+        lp.n_slot = n_idx;
+        lp.slot_of = slot_of;
+        lp.top_k = k;
+        lp.n_tok = n_tok;
+        lp.ids = ids;
+        lp.rw = rw;
+        lp.swiglu_clamp = swiglu_clamp;
+        lp.latent_out = latent;
+        lp.accumulate = accumulate;
+        lp.dm16 = fused_v2_dm16();
+        lp.backend = fused_v2_backend();
+        lp.scratch = scratch;
+        lp.scratch_bytes = scratch_bytes;
+        if (FM2::can_run(lp) && FM2::run_fused_moe(lp, stream)) {
+            if (!by_slot || n_idx == n_expert) {
+                record_fused_v2_counts_async(moe_ctx(), scratch, (std::int64_t) n_tok * k, n_idx,
+                                             static_cast<cudaStream_t>(stream));
+            }
+            return true;
+        }
+    }
+
     const int row_cap = plan != nullptr ? plan->workspace_rows : 0;
     if (scratch_bytes < latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_idx, k, n_tok, row_cap))
         return false;
@@ -771,6 +944,96 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup& grp,
+                                      const int32_t* host_slot_of,
+                                      int gate_type, int up_type, int down_type, int expert_dim, int expert_ff,
+                                      int n_expert, int k, int n_tok, const int32_t* ids, const float* rw,
+                                      float swiglu_clamp, float* latent, void* scratch, std::size_t scratch_bytes,
+                                      void* stream, bool accumulate) {
+    if (!fused_v2_enabled() || !moe_fused_v2_usable(gate_type, up_type, down_type, expert_dim, expert_ff, n_tok))
+        return false;
+    if (routed_in == nullptr || host_slot_of == nullptr || ids == nullptr || rw == nullptr ||
+        latent == nullptr || scratch == nullptr || stream == nullptr || n_expert <= 0 || n_expert > 4096 ||
+        grp.gate == nullptr || grp.up == nullptr || grp.down == nullptr)
+        return false;
+    MoeCtx* mc = moe_ctx();
+    if (mc == nullptr) return false;
+
+    const std::size_t ptr_arr_b = align16((std::size_t) n_expert * sizeof(const void*));
+    const std::size_t mask_arr_b = align16((std::size_t) n_expert * sizeof(int32_t));
+    const std::size_t total_b = 3u * ptr_arr_b + mask_arr_b;
+    if (mc->ptr_cap < total_b) {
+        for (int i = 0; i < MoeCtx::kPtrRing; ++i) {
+            if (mc->ptr_dev[i]) { cudaFree(mc->ptr_dev[i]); mc->ptr_dev[i] = nullptr; }
+            if (mc->ptr_host[i]) { cudaFreeHost(mc->ptr_host[i]); mc->ptr_host[i] = nullptr; }
+        }
+        mc->ptr_cap = 0;
+        for (int i = 0; i < MoeCtx::kPtrRing; ++i) {
+            if (cudaMalloc(&mc->ptr_dev[i], total_b) != cudaSuccess ||
+                cudaHostAlloc(&mc->ptr_host[i], total_b,
+                              strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+        }
+        mc->ptr_cap = total_b;
+    }
+
+    const int ring = mc->ptr_next;
+    mc->ptr_next = (mc->ptr_next + 1) % MoeCtx::kPtrRing;
+    auto* hb = static_cast<char*>(mc->ptr_host[ring]);
+    auto* db = static_cast<char*>(mc->ptr_dev[ring]);
+    auto* h_g = reinterpret_cast<const void**>(hb);
+    auto* h_u = reinterpret_cast<const void**>(hb + ptr_arr_b);
+    auto* h_d = reinterpret_cast<const void**>(hb + 2u * ptr_arr_b);
+    auto* h_m = reinterpret_cast<int32_t*>(hb + 3u * ptr_arr_b);
+    const auto* gb = static_cast<const char*>(grp.gate);
+    const auto* ub = static_cast<const char*>(grp.up);
+    const auto* dbase = static_cast<const char*>(grp.down);
+    for (int e = 0; e < n_expert; ++e) {
+        const int32_t sl = host_slot_of[e];
+        if (sl >= 0) {
+            h_m[e] = e;
+            h_g[e] = gb + (std::size_t) sl * grp.gate_stride;
+            h_u[e] = ub + (std::size_t) sl * grp.up_stride;
+            h_d[e] = dbase + (std::size_t) sl * grp.down_stride;
+        } else {
+            h_m[e] = -1;
+            h_g[e] = gb;
+            h_u[e] = ub;
+            h_d[e] = dbase;
+        }
+    }
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (cudaMemcpyAsync(db, hb, total_b, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
+
+    FM2::LaunchParams lp{};
+    lp.routed_in = routed_in;
+    lp.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
+    lp.weights.up_ptrs   = reinterpret_cast<const void* const*>(db + ptr_arr_b);
+    lp.weights.down_ptrs = reinterpret_cast<const void* const*>(db + 2u * ptr_arr_b);
+    lp.gate_type = gate_type;
+    lp.up_type = up_type;
+    lp.down_type = down_type;
+    lp.dim = expert_dim;
+    lp.hidden = expert_ff;
+    lp.n_expert = n_expert;
+    lp.n_slot = n_expert;
+    lp.slot_of = reinterpret_cast<const int32_t*>(db + 3u * ptr_arr_b);
+    lp.top_k = k;
+    lp.n_tok = n_tok;
+    lp.ids = ids;
+    lp.rw = rw;
+    lp.swiglu_clamp = swiglu_clamp;
+    lp.latent_out = latent;
+    lp.accumulate = accumulate;
+    lp.dm16 = fused_v2_dm16();
+    lp.backend = fused_v2_backend();
+    lp.scratch = scratch;
+    lp.scratch_bytes = scratch_bytes;
+    return FM2::can_run(lp) && FM2::run_fused_moe(lp, stream);
+}
+
 bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& grp,
                                    int gate_type, int up_type, int down_type, int expert_dim, int expert_ff,
                                    int n_expert, int k, int n_tok, const int32_t* ids, const float* rw,
@@ -780,6 +1043,41 @@ bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& gr
     if (routed_in == nullptr || ids == nullptr || rw == nullptr || latent == nullptr || scratch == nullptr ||
         stream == nullptr || grp.gate == nullptr || grp.up == nullptr || grp.down == nullptr)
         return false;
+    // Rewrite #1 + #3: fused_moe_v2 handles the full super-MoE batch (e.g. 4096 tok) in ONE unsliced,
+    // zero-host-sync pass using only 320 MiB scratch (0 parts_buf needed!).
+    if (fused_v2_enabled()) {
+        FM2::LaunchParams lp{};
+        lp.routed_in = routed_in;
+        lp.weights.gate_base = grp.gate;
+        lp.weights.up_base = grp.up;
+        lp.weights.down_base = grp.down;
+        lp.weights.gate_stride = grp.gate_stride;
+        lp.weights.up_stride = grp.up_stride;
+        lp.weights.down_stride = grp.down_stride;
+        lp.gate_type = gate_type;
+        lp.up_type = up_type;
+        lp.down_type = down_type;
+        lp.dim = expert_dim;
+        lp.hidden = expert_ff;
+        lp.n_expert = n_expert;
+        lp.n_slot = n_expert;
+        lp.top_k = k;
+        lp.n_tok = n_tok;
+        lp.ids = ids;
+        lp.rw = rw;
+        lp.swiglu_clamp = swiglu_clamp;
+        lp.latent_out = latent;
+        lp.accumulate = false;
+        lp.dm16 = fused_v2_dm16();
+        lp.backend = fused_v2_backend();
+        lp.scratch = scratch;
+        lp.scratch_bytes = scratch_bytes;
+        if (FM2::can_run(lp) && FM2::run_fused_moe(lp, stream)) {
+            record_fused_v2_counts_async(moe_ctx(), scratch, (std::int64_t) n_tok * k, n_expert,
+                                         static_cast<cudaStream_t>(stream));
+            return true;
+        }
+    }
     const std::size_t ent = (std::size_t) n_tok * (std::size_t) k;
     if ((row_cap <= 0 || ent <= (std::size_t) row_cap) &&
         scratch_bytes >= latent_moe_mmq_scratch_bytes(expert_dim, expert_ff, n_expert, k, n_tok, 0)) {
@@ -1047,6 +1345,10 @@ void prefill_moe_last_counts(int n_expert, std::vector<int32_t>& out) {
     out.clear();
     MoeCtx* mc = ctx_slot().get();
     if (mc == nullptr || mc->pinned_cnt == nullptr || n_expert <= 0) return;
+    if (mc->cnt_pending && mc->cnt_ready != nullptr) {
+        (void) cudaEventSynchronize(mc->cnt_ready);
+        mc->cnt_pending = false;
+    }
     const int n = std::min(n_expert, mc->last_cnt_n);
     if (n <= 0) return;
     out.assign(mc->pinned_cnt, mc->pinned_cnt + n);

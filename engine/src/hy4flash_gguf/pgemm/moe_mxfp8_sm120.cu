@@ -34,13 +34,13 @@ namespace qtab {
 #include "strata/quant/strata-quant-common.h"
 }  // namespace qtab
 
-constexpr int kAB         = kActBlockBytes;  // 80 bytes: 64 E4M3 + 2 UE8M0 + 14 pad
+[[maybe_unused]] constexpr int kAB         = kActBlockBytes;  // 80 bytes: 64 E4M3 + 2 UE8M0 + 14 pad
 constexpr int kStepK      = 64;
 constexpr int kNT         = 512;             // 16 warps
 constexpr int kWR256      = 256;
 constexpr int kWStride64  = 64;              // XOR-swizzled 64 B rows (0 padding, 0 bank conflicts)
 constexpr int kAStride80  = 80;
-constexpr int kDownEpB    = 1152;            // 8x36 FP32 per warp (aliases s_wqs)
+[[maybe_unused]] constexpr int kDownEpB    = 1152;            // 8x36 FP32 per warp (aliases s_wqs)
 
 __host__ __device__ constexpr int mxf_grid_words(int wt) {
     return wt == kTypeIQ2_XXS ? 512 :
@@ -1068,6 +1068,19 @@ bool launch_mxf_down(const LaunchParams& p, const GroupTables& tb, int e0, int e
 bool mxfp8_available(int dev) { return mxf_dev_state(dev).avail; }
 
 bool mxfp8_recommended(int dev) { return mxf_dev_state(dev).recommended; }
+
+bool mxfp8_supports_triplet(int gate_type, int up_type, int down_type) {
+    auto ok_t = [](int t) {
+        return t == kTypeIQ2_XXS || t == kTypeIQ2_S || t == kTypeQ2_K || t == kTypeQ3_K ||
+               t == kTypeIQ3_XXS || t == kTypeIQ3_S || t == kTypeQ4_K || t == kTypeQ6_K;
+    };
+    if (!ok_t(gate_type) || !ok_t(up_type) || !ok_t(down_type)) return false;
+    if (gate_type == up_type) return true;
+    auto core = [](int t) {
+        return t == kTypeIQ2_XXS || t == kTypeIQ2_S || t == kTypeQ2_K || t == kTypeQ3_K;
+    };
+    return core(gate_type) && core(up_type);
+}
 
 void quantize_tokens_mxfp8(const float* x, std::int64_t n_tok, int cols, void* xa, void* stream) {
     if (x == nullptr || xa == nullptr || n_tok <= 0 || cols <= 0 || (cols % kStepK) != 0) return;

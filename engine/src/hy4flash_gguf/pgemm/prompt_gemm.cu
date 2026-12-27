@@ -18,6 +18,7 @@
 //  - the activation rows' blocks (d, s, 32 quants) into shared memory.
 // The mma fragments are then built from the shared copies (nibble / 6-bit expansion happens in registers).
 #include "prompt_gemm.hpp"
+#include "pgemm_tc_legacy.cuh"
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 
 #include <cuda_fp16.h>
@@ -1420,9 +1421,18 @@ void Context::run(const Product& p, void* stream) {
     int dev = 0;
     cudaGetDevice(&dev);
     const ArchTuning at = detect_arch_tuning(dev);
-    const bool mma = at.pgemm_use_mma && device_cc(dev) >= 80 && g_force_path.load() == 0;
+    const int cc = device_cc(dev);
+    const bool mma = at.pgemm_use_mma && cc >= 80 && g_force_path.load() == 0;
     const int max_cfg = (p.type == kTypeQ1_0) ? at.pgemm_q1_0_max_cfg : at.pgemm_max_cfg;
     const auto st = static_cast<cudaStream_t>(stream);
+
+    // Rewrite #5: Turing (sm_75 TC allowlist) INT8 m8n8k16 & Volta (sm_70) FP16 HMMA m8n8k4 Tensor Cores.
+    if (!mma && g_force_path.load() == 0 && (cc == 75 || cc == 70)) {
+        const LegacyProduct lp = legacy_product_from(p);
+        if (legacy_tc_can_run(lp, dev) && legacy_tc_run(lp, stream)) {
+            return;
+        }
+    }
 
     // Compact zero-empty-CTA multi-bucket dispatch for skewed MoE workloads (0-ULP bit-exact):
     // routes hot experts into 128x128 tiles, medium into 64x64, small/tails into 64x32 & 64x16.

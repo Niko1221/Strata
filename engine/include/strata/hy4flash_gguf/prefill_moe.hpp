@@ -16,6 +16,29 @@ extern const int kMoeBatchMin;
 /// Check whether this layer's weights and layout are supported by batched MMQ.
 bool moe_mmq_usable(int gate_type, int up_type, int down_type, int expert_dim, int expert_ff, int n_tok);
 
+/// Check whether fused MoE prefill v2 (INT8 TC / Blackwell MXFP8) covers this layer's weights & geometry.
+bool moe_fused_v2_usable(int gate_type, int up_type, int down_type, int expert_dim, int expert_ff, int n_tok);
+
+/// Device scratch bytes needed by fused MoE prefill v2 (~3.15x smaller than unfused 5-pass MMQ: 320 MiB @ 4K).
+std::size_t latent_moe_fused_v2_scratch_bytes(int expert_dim, int expert_ff, int n_slot, int k, int n_tok);
+
+/// Zero-env telemetry snapshot for fused MoE v2 & legacy sm_70/sm_75 TC prefill.
+struct PrefillMoeV2Stats {
+    std::uint64_t group_launches = 0;
+    std::uint64_t int8_gu_launches = 0;
+    std::uint64_t int8_down_launches = 0;
+    std::uint64_t q3k_folded_launches = 0;
+    std::uint64_t q2k_folded_launches = 0;
+    std::uint64_t mxfp8_gu_launches = 0;
+    std::uint64_t mxfp8_down_launches = 0;
+    std::uint64_t combine_dm16_launches = 0;
+    std::uint64_t combine_dm32_launches = 0;
+    std::uint64_t legacy_sm75_launches = 0;
+    std::uint64_t legacy_sm70_launches = 0;
+};
+PrefillMoeV2Stats prefill_moe_v2_stats();
+const char* prefill_moe_v2_backend_name();
+
 /// Device bytes `latent_moe_experts_mmq` needs. Dominated by the four [n_tok * k, expert_ff or expert_dim]
 /// F32 intermediates, so it grows with the chunk: about 118 MiB at 256 tokens for this model.
 std::size_t latent_moe_mmq_scratch_bytes(int expert_dim, int expert_ff, int n_expert, int k, int n_tok, int row_cap = 0);
@@ -54,6 +77,15 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
                             float swiglu_clamp, float* latent, void* scratch, std::size_t scratch_bytes,
                             void* stream, const int32_t* slot_of = nullptr, int n_slot = 0,
                             bool accumulate = false, float* parts_out = nullptr, const MoeBatchPlan* plan = nullptr);
+
+/// Rewrite #2 per-expert pointer-table dispatch (`gate_ptrs/up_ptrs/down_ptrs` [n_expert]) for partial-VRAM
+/// resident passes inside `fused_moe_v2`: avoids >512-slot SMEM overflow and zero-copies directly from `TierPool`!
+bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup& grp,
+                                      const int32_t* host_slot_of,
+                                      int gate_type, int up_type, int down_type, int expert_dim, int expert_ff,
+                                      int n_expert, int k, int n_tok, const int32_t* ids, const float* rw,
+                                      float swiglu_clamp, float* latent, void* scratch, std::size_t scratch_bytes,
+                                      void* stream, bool accumulate = false);
 
 /// 0-ULP bit-exact sliced MMQ for large superchunk batches (e.g. 4096 tokens on peer GPU VRAM).
 /// Uses single-pass MMQ when n_tok*k <= row_cap, else partitions experts dynamically into

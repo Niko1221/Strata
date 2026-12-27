@@ -17,15 +17,19 @@
 
 namespace strata::hy4_flash::fused_moe_v2 {
 
-/// Supported GGUF quantization format IDs (all 4 official GSQ-RCO quants + extended K/I quants).
+/// Supported GGUF quantization format IDs (all 4 official GSQ-RCO quants + extended K/I/Q1_0 quants).
 constexpr int kTypeQ2_K    = 10;
 constexpr int kTypeQ3_K    = 11;
 constexpr int kTypeQ4_K    = 12;
+constexpr int kTypeQ5_K    = 13;
 constexpr int kTypeQ6_K    = 14;
 constexpr int kTypeIQ2_XXS = 16;
+constexpr int kTypeIQ2_XS  = 17;
 constexpr int kTypeIQ3_XXS = 18;
 constexpr int kTypeIQ3_S   = 21;
 constexpr int kTypeIQ2_S   = 22;
+constexpr int kTypeIQ4_XS  = 23;
+constexpr int kTypeQ1_0    = 41;
 
 constexpr int kTileSmall     = 64;   ///< Bucketed small/tail tile rows (WW=4, WR=256)
 constexpr int kTileBig       = 128;  ///< Bucketed big tile rows (WW=2, WR=128 or MXFP8 WR=256)
@@ -129,6 +133,7 @@ GroupTables group_tables_view(void* scratch, std::int64_t n_ent, int n_slot);
 bool int8_available(int dev = -1);
 bool mxfp8_available(int dev = -1);
 bool mxfp8_recommended(int dev = -1);  ///< Strictly BW_BIG: sm_120 with >= 160 SMs (PRO 6000 / RTX 5090)
+bool mxfp8_supports_triplet(int gate_type, int up_type, int down_type);
 const char* active_backend_name(Backend req = Backend::Auto, int dev = -1);
 bool can_run(const LaunchParams& p, int dev = -1);
 

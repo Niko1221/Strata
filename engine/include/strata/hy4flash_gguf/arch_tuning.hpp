@@ -20,12 +20,13 @@ enum class GpuArch : int {
     Pascal = 1,          // sm_61 (GTX 10 / P40 / Titan Xp)
     Volta = 2,           // sm_70 (V100 / Titan V)
     Turing = 3,          // sm_75 (RTX 20 / T4 / RTX 4000)
-    Ampere = 4,          // sm_80 / sm_86 / sm_87 (RTX 30 / A100 / A4000)
+    Ampere = 4,          // sm_80 (A100 — 128K-safe W8A8)
     Ada = 5,             // sm_89 (RTX 40 / L4 / L40S)
     Hopper = 6,          // sm_90 (H100 / H200)
-    BlackwellSmall = 7,  // sm_120 with < 96 SMs (RTX 5060 Ti / 5070 / 5070 Ti / 5080)
-    BlackwellBig = 8,    // sm_120 with >= 96 SMs (RTX 5090 / RTX PRO 6000)
+    BlackwellSmall = 7,  // sm_120 with < 160 SMs (RTX 5060 Ti / 5070 / 5070 Ti / 5080 / PRO 5000)
+    BlackwellBig = 8,    // sm_120 with >= 160 SMs (RTX 5090 / RTX PRO 6000)
     Gb10 = 9,            // sm_121 (DGX Spark unified memory aarch64)
+    Ampere86 = 10,       // sm_86 / sm_87 (RTX 3060..3090 / A4000 / A6000 — #10804 W8A8=OFF)
 };
 
 struct ArchTuning {
@@ -35,6 +36,13 @@ struct ArchTuning {
     int sm_count = 0;
     bool unified_memory = false;
     double vram_gib = 0.0;
+
+    // Strict per-architecture Wave-B safety gates (16A)
+    bool allow_dense_bf16_tc = false;       // direct CUDA_R_16BF GEMM (sm_80+)
+    bool allow_dense_w8a8 = false;          // CUBLAS_COMPUTE_32I Q8_0 W8A8 (strictly OFF on sm_86 #10804 & sm_121/UMA!)
+    bool allow_mxfp8_moe = false;           // Blackwell sm_120a mxf8f6f4 (strictly BW_BIG >= 160 SMs)
+    bool allow_legacy_tc = false;           // Turing sm_75 INT8 TC / Volta sm_70 FP16 HMMA
+    bool allow_async_shared_stream = true;  // strictly OFF on Turing sm_75 (920e6f1428 deadlock guard)
 
     // Decode matvec (own/decode_mv.cu)
     int mmvq_rows_q4k = 4;       // max rows/warp for Q4_K / Q6_K / Q3_K
@@ -70,9 +78,15 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
 
     if (cc == 121 || (cc >= 120 && integrated)) {
         // GB10 (DGX Spark): unified LPDDR5X memory, aarch64 host, 48 SMs
+        // Safety gate (16A): W8A8=OFF & MXFP8=OFF (KL gate + UMA); direct BF16 TC ON.
         t.arch = GpuArch::Gb10;
         t.name = "gb10";
         t.unified_memory = true;
+        t.allow_dense_bf16_tc = true;
+        t.allow_dense_w8a8 = false;
+        t.allow_mxfp8_moe = false;
+        t.allow_legacy_tc = false;
+        t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 2;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
@@ -98,10 +112,15 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
     }
 
     if (cc >= 120) {
-        if (sm_count >= 96) {
-            // BW_BIG: RTX 5090 / RTX PRO 6000 Blackwell
+        if (sm_count >= 160) {
+            // BW_BIG: RTX 5090 (170 SM) / RTX PRO 6000 Blackwell (188 SM)
             t.arch = GpuArch::BlackwellBig;
             t.name = "bw_big";
+            t.allow_dense_bf16_tc = true;
+            t.allow_dense_w8a8 = true;
+            t.allow_mxfp8_moe = true;
+            t.allow_legacy_tc = false;
+            t.allow_async_shared_stream = true;
             t.mmvq_rows_q4k = 4;
             t.mmvq_rows_iq = 4;
             t.mmvq_rows_q8_0 = 2;
@@ -121,9 +140,14 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.engram_ram_promote_gib = 192.0;
             t.auto_mtp_q8 = vram_gib < 48.0;
         } else {
-            // BW_SMALL: RTX 5050 / 5060 / 5060 Ti / 5070 / 5070 Ti / 5080
+            // BW_SMALL: RTX 5050 / 5060 / 5060 Ti / 5070 / 5070 Ti / 5080 / PRO 5000 (< 160 SMs)
             t.arch = GpuArch::BlackwellSmall;
             t.name = "bw_small";
+            t.allow_dense_bf16_tc = true;
+            t.allow_dense_w8a8 = true;
+            t.allow_mxfp8_moe = false;
+            t.allow_legacy_tc = false;
+            t.allow_async_shared_stream = true;
             t.mmvq_rows_q4k = 4;
             t.mmvq_rows_iq = 4;
             t.mmvq_rows_q8_0 = 4;
@@ -150,6 +174,11 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         // Hopper (H100 / H200)
         t.arch = GpuArch::Hopper;
         t.name = "hopper";
+        t.allow_dense_bf16_tc = true;
+        t.allow_dense_w8a8 = true;
+        t.allow_mxfp8_moe = false;
+        t.allow_legacy_tc = false;
+        t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 4;
         t.mmvq_rows_iq = 4;
         t.mmvq_rows_q8_0 = 2;
@@ -173,6 +202,11 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         // Ada Lovelace (RTX 4060..4090 / L4 / L40S)
         t.arch = GpuArch::Ada;
         t.name = "ada";
+        t.allow_dense_bf16_tc = true;
+        t.allow_dense_w8a8 = true;
+        t.allow_mxfp8_moe = false;
+        t.allow_legacy_tc = false;
+        t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 4;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
@@ -193,9 +227,15 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
     }
 
     if (cc >= 80) {
-        // Ampere (RTX 3060..3090 / A100 / A4000 / A6000)
-        t.arch = GpuArch::Ampere;
-        t.name = "ampere";
+        // Strict Ampere split (16A): sm_80 (A100, W8A8=ON) != sm_86/sm_87 (RTX 30 / A4000 / A6000, W8A8=OFF #10804!)
+        const bool is_sm80 = (cc == 80);
+        t.arch = is_sm80 ? GpuArch::Ampere : GpuArch::Ampere86;
+        t.name = is_sm80 ? "ampere_sm80" : "ampere_sm86";
+        t.allow_dense_bf16_tc = true;
+        t.allow_dense_w8a8 = is_sm80 && !integrated;
+        t.allow_mxfp8_moe = false;
+        t.allow_legacy_tc = false;
+        t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 4;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
@@ -217,15 +257,21 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
 
     if (cc >= 75) {
         // Turing (RTX 2060..2080 Ti / T4 / Quadro RTX 4000)
+        // Safety guard (920e6f1428): keep ASYNC_SHARED_STREAM=OFF on sm_75.
         t.arch = GpuArch::Turing;
         t.name = "turing";
+        t.allow_dense_bf16_tc = false;
+        t.allow_dense_w8a8 = false;
+        t.allow_mxfp8_moe = false;
+        t.allow_legacy_tc = true;
+        t.allow_async_shared_stream = false;
         t.mmvq_rows_q4k = 2;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
         t.mmvq_rows_q1_0 = 2;
         t.mmvq_min_warps = 512;
         t.mmvq_q1_0_min_warps = 512;
-        t.pgemm_use_mma = false;   // dp4a path (m16n8k32 int8 mma requires sm_80+)
+        t.pgemm_use_mma = false;   // uses pgemm_tc_legacy sm_75 m8n8k16 INT8 TC (allowlisted) or dp4a fallback
         t.pgemm_max_cfg = 1;       // 64x64 fits 64 KiB shared memory cleanly
         t.pgemm_q1_0_max_cfg = 1;
         t.decode_graphs_default = true;
@@ -242,13 +288,18 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         // Volta (V100 / Titan V)
         t.arch = GpuArch::Volta;
         t.name = "volta";
+        t.allow_dense_bf16_tc = false;
+        t.allow_dense_w8a8 = false;
+        t.allow_mxfp8_moe = false;
+        t.allow_legacy_tc = true;
+        t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 2;
         t.mmvq_rows_iq = 2;
         t.mmvq_rows_q8_0 = 2;
         t.mmvq_rows_q1_0 = 2;
         t.mmvq_min_warps = 768;
         t.mmvq_q1_0_min_warps = 768;
-        t.pgemm_use_mma = false;   // dp4a path (no int8 mma.sync on sm_70)
+        t.pgemm_use_mma = false;   // uses pgemm_tc_legacy sm_70 FP16 HMMA m8n8k4
         t.pgemm_max_cfg = 1;
         t.pgemm_q1_0_max_cfg = 1;
         t.decode_graphs_default = true;
@@ -264,6 +315,11 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
     // Pascal (sm_61: GTX 1060..1080 Ti / Tesla P40 / Titan Xp)
     t.arch = cc >= 61 ? GpuArch::Pascal : GpuArch::Unknown;
     t.name = cc >= 61 ? "pascal" : "unknown";
+    t.allow_dense_bf16_tc = false;
+    t.allow_dense_w8a8 = false;
+    t.allow_mxfp8_moe = false;
+    t.allow_legacy_tc = false;
+    t.allow_async_shared_stream = true;
     t.mmvq_rows_q4k = 2;
     t.mmvq_rows_iq = 1;          // low register pressure on sm_61
     t.mmvq_rows_q8_0 = 1;

@@ -106,4 +106,17 @@ void mat_set_decode_equivalent(bool enabled);
 bool mat_router_f32(MatCtx* mc, const float* w, const float* x, float* y, std::int64_t n_in,
                     std::int64_t n_out, int T, void* stream);
 
+/// Zero-env Stage-2 dense prefill dispatch telemetry (direct BF16 TC, guarded W8A8, skipped dead F16 casts).
+struct MatV2Stats {
+    std::uint64_t bf16_direct_calls = 0;
+    std::uint64_t w8a8_q8_calls = 0;
+    std::uint64_t w8a8_cache_hits = 0;
+    std::uint64_t w8a8_arch_blocked = 0;
+    std::uint64_t dead_f16_skipped = 0;
+    std::uint64_t bf16_act_reused = 0;
+    std::uint64_t i8_act_reused = 0;
+};
+MatV2Stats mat_v2_stats();
+void mat_v2_stats_reset();
+
 }  // namespace strata::hy4_flash
