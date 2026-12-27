@@ -1578,7 +1578,12 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 4096;\n"
+                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min "
+#if defined(STRATA_GPU_METAL)
+                 "20480;\n"
+#else
+                 "4096;\n"
+#endif
                  "                       STRATA_KV_RESIDENT_MIN=N overrides) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
