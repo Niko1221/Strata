@@ -526,6 +526,17 @@ On this path the engine groups PLE key and value projections across a verificati
 It can combine the attention and index projections even for a single row. Setting
 `STRATA_BMG_MMVF_SG16=0` keeps the separate PLE projections.
 
+The startup log identifies two ways the engine can update the GDN state. Without drafting or
+suffix lookup, `Qwen4 tiled GDN state for single-row decode` means each step updates the state
+in place. With DFlash 2, `Qwen4 deferred GDN state` means the next window applies only the rows
+accepted in the previous one. This uses about 7.5 MiB for up to eight rows. The engine applies
+pending updates before saving the state. If the buffers or the packed output projections are
+unavailable, it uses the regular update path.
+
+For compatible HC up projections, the engine stores 16 six-bit coefficients and a three-byte
+scale per group. It checks that every value converts back to the same BF16 bits before using
+this format. The GGUF weights on disk stay unchanged.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.

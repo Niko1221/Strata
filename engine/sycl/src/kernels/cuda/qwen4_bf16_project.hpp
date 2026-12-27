@@ -5,6 +5,28 @@
 
 namespace strata::kernels {
 
+// Reduce up to sixteen columns across a SIMD16 subgroup. At each XOR
+// distance the low and high halves keep disjoint columns. Lanes exchange
+// the columns the other half needs, preserving the 8, 4, 2, 1 sum order.
+// Lane i holds the reduction of column i on return when i < Count.
+template <int Count>
+inline float qwen4_column_sum(sycl::sub_group sg, float (&partial)[Count]) {
+    static_assert(Count >= 1 && Count <= 16);
+    const unsigned lane = sg.get_local_linear_id();
+#pragma unroll
+    for (unsigned bit = 8; bit; bit /= 2) {
+        const bool high = (lane & bit) != 0;
+#pragma unroll
+        for (unsigned i = 0; i < Count; ++i) {
+            if (i >= bit) break;
+            const float lo = partial[i], hi = i + bit < Count ? partial[i + bit] : lo;
+            const float other = sycl::permute_group_by_xor(sg, high ? lo : hi, bit);
+            partial[i] = high ? other + hi : lo + other;
+        }
+    }
+    return partial[0];
+}
+
 // Input channels are split across eight 64-column stripes of each 512-column
 // panel. A SIMD16 lane owns four adjacent columns. Accumulate the two pairs
 // separately so changing the lane assignment leaves the FP32 tree intact.

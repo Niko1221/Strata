@@ -9,6 +9,8 @@ namespace strata::qwen4_bmg {
 inline constexpr size_t hc_up_rows = 8192;
 inline constexpr size_t hc_up_columns = 256;
 inline constexpr size_t hc_up_elements = hc_up_rows * hc_up_columns;
+// A column panel uses 12 bytes of codes and a three-byte scale per 16 values.
+inline constexpr size_t hc_up_column_bytes = hc_up_elements / 16 * 15;
 inline constexpr size_t hc_up_lanes = 16;
 inline constexpr size_t hc_exponent_group = 64;
 inline constexpr size_t hc_down_exponent_group = 32;
@@ -86,7 +88,19 @@ inline bool pack_hc_up(const uint16_t* bf16, uint8_t* packed) {
 
 namespace strata::kernels {
 struct FusedGrArgs;
+struct Qwen4GdnQ5Input;
+// A caller can lend the verifier's existing projection scratch for this
+// read only. A fallback leaves the ordinary conversion responsible for it.
+struct HcGdnOutput {
+    Qwen4GdnQ5Input* buffer = nullptr;
+    bool prepared = false;
+};
+// The two Q6 encodings store identical coefficients and scales.
+enum class HcUpLayout { Default, Q6Rows, Q6Columns };
+// next_weights, when supplied by the resident B70 verifier, starts an
+// aligned region of at least 512 KiB in the following projection.
 bool fused_gr_read_multi_packed(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                                 unsigned long long* stamp_buf, int stamp_i0, const uint8_t* packed_up,
-                                const uint8_t* packed_down = nullptr, bool q6_up = false, bool q8_down = false);
+                                const uint8_t* packed_down = nullptr, HcUpLayout layout = HcUpLayout::Default,
+                                bool q8_down = false, HcGdnOutput* gdn = nullptr, const uint8_t* next_weights = nullptr);
 } // namespace strata::kernels
