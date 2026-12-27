@@ -5,6 +5,7 @@
 //   3. FIPS 180-4 SHA-256 test vectors + Hy4.0 trap rejection string sanity
 //   4. Hy4.1 Engram hash + 2-token chunk carry determinism across arbitrary chunk splits
 //   5. DFly2.1 fuse012 + rank-128 logit_correction reference math check
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -18,12 +19,38 @@
 #include "sy_model.h"
 #include "sy_xe2_esimd.hpp"
 #include "sy_gguf_experts.hpp"
+#include "sy_gguf_window.hpp"
 #include "sy_gguf_tables.hpp"
 
 using namespace hy4s;
 
 static int g_fail = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "[FAIL] %s (line %d)\n", (msg), __LINE__); ++g_fail; } } while (0)
+
+static void test_committed_expert_routes() {
+    // Two rows until the next promotion. Only nodes 0 and 3 were accepted.
+    GgufRouteWindow window;
+    CHECK(GgufRouteWindow::room(15) == 1 && GgufRouteWindow::room(16) == 16, "GGUF promotion boundary");
+    int32_t routes[4 * 16];
+    int path[] = {0, 3};
+    window.begin(2, 4);
+    for (int layer = 0; layer < 2; ++layer) {
+        for (int k = 0; k < 64; ++k) routes[k] = layer * 64 + k;
+        CHECK(window.record(layer, 4, routes), "store GGUF verify routes by layer");
+    }
+    int visits = 0;
+    window.commit(path, 2, 14, [&](int layer, int expert, uint32_t tick) {
+        const int i = visits / 32;
+        CHECK(tick == 14u + i, "GGUF cache clock follows emitted tokens");
+        CHECK(layer == (visits / 16) % 2 && expert == layer * 64 + path[i] * 16 + visits % 16,
+              "GGUF rejected branches must not change expert heat");
+        ++visits;
+    });
+    CHECK(visits == 64, "commit exactly two rows at two layers");
+    CHECK(!window.record(0, 1, routes), "plain decode updates directly");
+    if (!g_fail) printf("[PASS] GGUF verification cache follows the accepted path\n");
+}
+
 
 static void test_sha256() {
     const std::string h_empty = sha256_impl::hash_bytes_hex(nullptr, 0);
@@ -170,7 +197,82 @@ static void test_trunk_bf16_to_q8_compression() {
     printf("[PASS] BF16 -> Q8_0 tight-VRAM trunk compression (cos=%.6f)\n", cos_sim);
 }
 
-int main() {
+// Optional device regression with one real GGUF layer. Keep the ordinary host suite GPU-free.
+static int test_packed_expert_rows(const char* path) {
+    hy4::Manifest man;
+    GgufModelInfo info;
+    std::string err;
+    strata::GgufFile file(path);
+    if (!parse_gguf_hy41_geometry(file, man, info, err) || info.expert_layers.empty()) {
+        fprintf(stderr, "Cannot load the first routed layer: %s\n", err.c_str());
+        return 1;
+    }
+    info.shard1_path = path;
+    info.expert_layers.resize(1);
+    const auto& l = info.expert_layers.front();
+    if (l.n_experts != 512 || !xe2::esimd_enabled() ||
+        !xe2::pack_supported(l.gu_fmt, l.dim) || !xe2::pack_supported(l.dn_fmt, l.ff)) {
+        fprintf(stderr, "Expected Xe2 and a supported Hy4.1 GGUF expert layout\n");
+        return 1;
+    }
+    SyGgufExperts pool;
+    if (!pool.init(info, 4, 0.25, 2.0, 0, 0, err) || pool.vram_slots() < 16 ||
+        pool.vram_slots() > l.n_experts - 16) {
+        fprintf(stderr, "Need a mix of resident and nonresident experts: %s\n", err.c_str());
+        return 1;
+    }
+
+    constexpr int max_rows = 63;
+    const size_t n = max_rows * l.dim;
+    std::vector<float> z(n), tmp(n), ref(n), got(n);
+    float* input = dalloc<float>(n);
+    float* output = dalloc<float>(n);
+    for (size_t i = 0; i < n; ++i) z[i] = (int((i * 2053) % 1031) - 515) / 512.f;
+    h2d(input, z.data(), n * sizeof(float));
+    int32_t idx[max_rows * 16];
+    float weights[max_rows * 16];
+    auto run = [&](int row, int count, float* result) {
+        const int off = row * l.dim;
+        pool.run_layer(0, count, input + off, z.data() + off, idx + 16 * row, weights + 16 * row, output, tmp.data());
+        d2h(result, output, count * l.dim * sizeof(float));
+        wait();
+    };
+    int cases = 0;
+    for (int pattern = 0; pattern < 5; ++pattern) {
+        // Exercise empty, mixed and full VRAM rows, a split CPU job, and a
+        // short prefill with no GPU jobs. The last case also checks CPU fold order.
+        const bool all_cpu = pattern == 4;
+        for (int t = 0; t < (all_cpu ? max_rows : 16); ++t) {
+            const int hits[] = {16, 6, t ? 0 : 16, 11, 0};
+            const int resident = hits[pattern];
+            for (int j = 0; j < 16; ++j) {
+                idx[t * 16 + j] = j < resident ? j : l.n_experts - 16 + j;
+                weights[t * 16 + j] = (j + 1) / 136.f;
+            }
+            run(t, 1, ref.data() + t * l.dim);
+        }
+        for (int rows : {2, 3, 4, 5, 6, 8, 16, 17, 32, 63}) {
+            if (!all_cpu && rows > 16) break;
+            ++cases;
+            run(0, rows, got.data());
+            const size_t count = rows * l.dim;
+            if (!std::all_of(got.begin(), got.begin() + count, [](float x) { return std::isfinite(x); }) ||
+                std::memcmp(ref.data(), got.data(), count * sizeof(float)) != 0) {
+                fprintf(stderr, "[FAIL] Expert rows %d, pattern %d differ from single-token decode\n", rows, pattern);
+                ++g_fail;
+            }
+        }
+    }
+    dfree(input);
+    dfree(output);
+    if (!g_fail) printf("[PASS] Packed GGUF experts match single-token decode in %d cases\n", cases);
+    return g_fail ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--expert-parity") == 0) return test_packed_expert_rows(argv[2]);
+    if (argc != 1) return 2;
+    test_committed_expert_routes();
     test_sha256();
     test_fp8_e4m3();
     test_xe2_pack_geometry();

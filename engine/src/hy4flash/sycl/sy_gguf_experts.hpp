@@ -62,7 +62,9 @@ public:
                    float* zout_dev, float* zout_host_tmp);
 
     // Deterministic between-step promotion (call strictly on committed tokens so plain == speculative!).
-    void commit_adapt(int n_committed, int next_pos);
+    int verify_room() const;
+    void begin_verify(int rows);
+    void commit_adapt(int n_committed, int next_pos, const int* path = nullptr);
 
     const GgufExpertStats& stats() const;
     void reset_stats();
