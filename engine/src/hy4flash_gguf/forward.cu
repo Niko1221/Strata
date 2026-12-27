@@ -215,6 +215,7 @@ struct LayerMajorCall {
     std::size_t weight_capacity = 0;
     std::size_t dense_est_bytes = 0;
     std::size_t draft_reserve_bytes = 0;
+    std::size_t indexer_reserve_bytes = 0;
     const std::size_t* dense_loaded_bytes = nullptr;
     // Plan 3 S5: track active S4 read-ahead buffer for zero-extra-read SSD RAM admission after final superchunk.
     const uint8_t* s4_ra_planes[3] = {nullptr, nullptr, nullptr};
@@ -1288,7 +1289,7 @@ bool room_for(std::size_t bytes, std::size_t extra_reserve = 0, std::size_t head
         ? headroom_override
         : (extra_reserve > 0
             ? (total_b <= (std::size_t(18) << 30)
-                   ? (std::size_t(1536) << 20)
+                   ? (std::size_t(2048) << 20)
                    : std::min<std::size_t>((std::size_t) 3584 << 20,
                                            std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8)))
             : ((std::size_t) 5 << 30));
@@ -3641,7 +3642,7 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                                          : (std::size_t(3950) << 20))
                     : (eff_extra > 0
                            ? (total_b <= (std::size_t(18) << 30)
-                                  ? (std::size_t(1536) << 20)
+                                  ? (std::size_t(2048) << 20)
                                   : ((prefill_borrow_on() && da_on_t)
                                          ? (std::size_t(2048) << 20)
                                          : std::min<std::size_t>((std::size_t) 3584 << 20,
@@ -6452,12 +6453,21 @@ static bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::
         if (lm.weight_capacity < total_b) {
             lm.weights.reset();
             // Do not let whole-layer prefill staging steal VRAM reserved for not-yet-uploaded
-            // dense weights (blocks il+1..nb-1), companion drafter, or prefill scratch on 11-16 GB cards.
+            // dense weights (blocks il+1..nb-1), indexer cache, companion drafter, or prefill scratch.
+            // Use live gg.estimate_dense_bytes() because opt.dense->file was still null at layer-major entry on cold calls!
             std::size_t mfree = 0, mtot = 0;
             if (strata::hy4_flash::own::mem_info(&mfree, &mtot) == cudaSuccess && mfree > 0) {
+                std::size_t est_dense = lm.dense_est_bytes;
+                if (!wk.warm && !gg.dense_arena_ready()) {
+                    est_dense = gg.estimate_dense_bytes(
+                        n_blocks, wk.peer && wk.peer->has_lm_head_tp(), wk.peer && wk.peer->has_attn_tp());
+                } else if (wk.warm) {
+                    est_dense = 0;
+                }
                 const std::size_t loaded_b = lm.dense_loaded_bytes ? *lm.dense_loaded_bytes : 0;
-                const std::size_t rem_dense = lm.dense_est_bytes > loaded_b ? (lm.dense_est_bytes - loaded_b) : 0;
-                const std::size_t keep = rem_dense + lm.draft_reserve_bytes + (std::size_t(640) << 20);
+                const std::size_t rem_dense = est_dense > loaded_b ? (est_dense - loaded_b) : 0;
+                const std::size_t rem_idx = (!wk.idx) ? lm.indexer_reserve_bytes : 0;
+                const std::size_t keep = rem_dense + rem_idx + lm.draft_reserve_bytes + (std::size_t(768) << 20);
                 if (mfree <= keep + total_b) {
                     lm.stream_experts = true;
                     lm.weight_capacity = 0;
@@ -6855,6 +6865,18 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         std::size_t unloaded_bytes = opt.draft_vram_reserve;
         lm.draft_reserve_bytes = opt.draft_vram_reserve;
         lm.dense_loaded_bytes = opt.dense ? &opt.dense->bytes : nullptr;
+        {
+            const char* idx_env_lm = std::getenv("STRATA_HY4_FLASH_INDEXER");
+            const bool idx_on_lm = idx_env_lm == nullptr || std::atoi(idx_env_lm) != 0;
+            if (idx_on_lm && g.idx_kpool > 0 && opt.cache != nullptr &&
+                (!opt.dense || !opt.dense->work || !opt.dense->work->idx)) {
+                int n_sp = 0;
+                for (int bi = 0; bi < nb; ++bi)
+                    if (g.layers[(std::size_t) bi].attention != Attention::Sliding) ++n_sp;
+                lm.indexer_reserve_bytes = indexer_cache_bytes(n_sp, g.idx_key_dim, g.idx_kpool, opt.cache->max_tokens);
+                unloaded_bytes += lm.indexer_reserve_bytes;
+            }
+        }
         if (opt.dense && (!opt.dense->work || !opt.dense->work->warm)) {
             if (opt.dense->file && !opt.dense->file->gg.dense_arena_ready()) {
                 const PeerExpertTier* p_est = opt.dense->work ? opt.dense->work->peer.get() : nullptr;
@@ -6863,8 +6885,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 lm.dense_est_bytes = est;
                 if (est > opt.dense->bytes) unloaded_bytes += est - opt.dense->bytes;
             } else if (!opt.dense->file) {
-                lm.dense_est_bytes = std::size_t(5) << 30;
-                unloaded_bytes += std::size_t(5) << 30;
+                // Conservative fallback before opt.dense->file is opened (GSQ-RCO/Q3_K_S dense trunk + margin).
+                lm.dense_est_bytes = std::size_t(7) << 30;
+                unloaded_bytes += std::size_t(7) << 30;
             }
         }
         // Step down default chunk automatically when live VRAM is tight (e.g. 11-12 GB + DFly2.1 at 128K
@@ -10123,7 +10146,16 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         std::size_t free_b = 0, total_b = 0;
                         strata::hy4_flash::own::mem_info(&free_b, &total_b);
                         const std::size_t slot_b = slices.pool_i >= 0 ? slices.pools[slices.pool_i].slot_bytes : (std::size_t(2) << 20);
-                        std::size_t keep_b = (std::size_t(384) << 20) + opt.draft_vram_reserve;
+                        std::size_t keep_b = (std::size_t(768) << 20) + opt.draft_vram_reserve;
+                        if (!wk.idx && g.idx_kpool > 0 && opt.cache != nullptr) {
+                            const char* idx_env_pr = std::getenv("STRATA_HY4_FLASH_INDEXER");
+                            if (idx_env_pr == nullptr || std::atoi(idx_env_pr) != 0) {
+                                int n_sp = 0;
+                                for (int bi = 0; bi < n_blocks; ++bi)
+                                    if (g.layers[(std::size_t) bi].attention != Attention::Sliding) ++n_sp;
+                                keep_b += indexer_cache_bytes(n_sp, g.idx_key_dim, g.idx_kpool, opt.cache->max_tokens);
+                            }
+                        }
                         if (!wk.warm && !gg.dense_arena_ready()) {
                             const std::size_t est = gg.estimate_dense_bytes(
                                 n_blocks, wk.peer && wk.peer->has_lm_head_tp(), wk.peer && wk.peer->has_attn_tp());

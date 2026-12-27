@@ -1240,7 +1240,8 @@ int run_impl(int argc, char** argv) {
                       ((std::size_t) (reserve + g.idx_kpool - 1) / (std::size_t) g.idx_kpool + 1 + 2 * (std::size_t) g.idx_kpool)
                 : 0;
             constexpr std::size_t kDenseFloor = std::size_t(10800) << 20;
-            if (f16_kv + idx_est + kDenseFloor > vfree || f16_kv > vtotal / 3) {
+            const bool tight_long_ctx = (vtotal <= (std::size_t(18) << 30) && reserve >= 65536);
+            if (f16_kv + idx_est + kDenseFloor > vfree || f16_kv > vtotal / 3 || tight_long_ctx) {
                 kv_fmt = kKvQ8;
                 std::fprintf(stderr,
                              "HY4_FLASH_KV_AUTO selected Q8_0 (F16 KV %.1f MiB + idx %.1f MiB vs %.1f MiB free / %.1f MiB total)\n",
