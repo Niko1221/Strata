@@ -33,6 +33,13 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
         if own:
             base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
             return [base + name]
+        fam = (getattr(setup, "FAMILIES", None) or {}).get(family)
+        if fam:
+            if role == "mmproj":
+                return [(fam.get("mmproj_hf") or fam["hf"]) + name]
+            if model and hasattr(setup, "model_hf"):
+                return [setup.model_hf(fam, model) + name]
+            return [fam["hf"] + name]
         if family == "hy4-flash":
             from strata_control import hy4_gguf, hy4_family
             if name in hy4_gguf.FILES or hy4_gguf.is_build(model):
@@ -41,11 +48,26 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
             for src in hy4_family.sources():
                 out += hy4_family.urls_for(name, src)
             return out
-        for modname in ("ling32_family", "inkling_family", "nemochonk_family"):
+        if family == "deepseek41":
+            from strata_control import dsv41_family
+            return list(dsv41_family.urls_for(name))
+        if family == "nemochonk":
+            from strata_control import nemochonk_family
+            srcs = setup.nemochonk_source_plan(name)[0] if hasattr(setup, "nemochonk_source_plan") else nemochonk_family.sources_for_file(name)
+            out = []
+            for src in srcs:
+                out += nemochonk_family.urls_for(name, src)
+            return out
+        for modname in ("ling32_family", "inkling_family"):
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             if getattr(mod, "FAMILY", None) == family:
                 out = []
-                srcs = mod.sources_for_file(name) if hasattr(mod, "sources_for_file") else mod.sources()
+                if hasattr(mod, "sources_for_file"):
+                    srcs = mod.sources_for_file(name)
+                elif hasattr(mod, "sources_for"):
+                    srcs = mod.sources_for(name)
+                else:
+                    srcs = mod.sources()
                 for src in srcs:
                     out += mod.urls_for(name, src)
                 return out
@@ -55,6 +77,21 @@ def urls_for(setup, spec: dict, f: dict) -> list[str]:
     except Exception:                                     # noqa: BLE001 - no source is said as such below
         return []
     return []
+
+
+def _ling32_part_groups(spec: dict, f: dict) -> list[list[str]]:
+    """Source-grouped URLs for Ling-3.2-Air multi-part files (`kind == "http-parts"`), preserving part lists per source."""
+    parts = str(f.get("key") or "").split("|")
+    family = parts[0] if len(parts) >= 4 else spec.get("family")
+    if family != "ling-3.2-air":
+        return []
+    try:
+        from strata_control import ling32_family
+        groups = [ling32_family.urls_for(f["name"], src) for src in ling32_family.sources()]
+        groups = [g for g in groups if g]
+        return groups if any(len(g) > 1 for g in groups) else []
+    except Exception:                                     # noqa: BLE001
+        return []
 
 
 def plain_qwen4_repo_file(spec: dict, f: dict) -> bool:
@@ -97,21 +134,38 @@ def main(spec_path: str) -> int:
                         setup.event("file", name=f["name"], state="done")
                         continue
         setup.own_files_in(dest.parent)                   # finish marks in Strata's marks/, not beside the file
+        part_groups = _ling32_part_groups(spec, f)
         urls = urls_for(setup, spec, f)
-        if not urls:
+        if not urls and not part_groups:
             setup.event("error", message=f"No download source for {f['name']}.", kind="no_source")
             return 2
         setup.event("file", name=f["name"], state="downloading")
+        expect = (int(f["bytes"]), str(f["sha256"]) if f.get("sha256") else None) if f.get("bytes") else None
+        alt = tuple(str(x) for x in (f.get("alt_sha256") or ()))
+        note = f"  {f['name']} is an earlier published revision (identical trunk); it is used as it is" if alt else None
         last = None
         if plain_qwen4_repo_file(spec, f) and hasattr(setup, "qwen4_download") and f.get("bytes") and f.get("sha256"):
             try:
                 setup.qwen4_download(f["name"], dest, f["name"], size=int(f["bytes"]), sha=str(f["sha256"]))
             except SystemExit:
                 return 1
+        elif part_groups and hasattr(setup, "ling32_fetch_parts"):
+            for grp in part_groups:
+                try:
+                    if len(grp) == 1:
+                        setup.download(grp[0], dest, f["name"], expect=expect)
+                    else:
+                        setup.ling32_fetch_parts(grp, f["name"], dest.parent, dest)
+                    last = None
+                    break
+                except SystemExit as exc:
+                    last = exc
+            if last is not None:
+                return 1
         else:
             for i, url in enumerate(urls):
                 try:
-                    setup.download(url, dest, f["name"])
+                    setup.download(url, dest, f["name"], expect=expect, also=alt, also_note=note)
                     last = None
                     break
                 except SystemExit as exc:                 # fail() ended this source: the next one gets its turn
@@ -119,8 +173,6 @@ def main(spec_path: str) -> int:
             if last is not None:
                 return 1
         if f.get("sha256") and f.get("bytes"):
-            alt = tuple(str(x) for x in (f.get("alt_sha256") or ()))
-            note = f"  {f['name']} is an earlier published revision (identical trunk); it is used as it is" if alt else None
             try:
                 setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False, also=alt, also_note=note)
             except SystemExit:

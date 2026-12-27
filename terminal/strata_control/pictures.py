@@ -703,6 +703,7 @@ def _fetch_glimmer(config: Path, cfg: dict, foot: "discovery.Footprint", *, data
         partial = out.with_name(out.name + ".part")
         any_online = False
         last_err: Exception | None = None
+        checksum_err: Exception | None = None
         for url in urls:
             if not probe(url):
                 continue
@@ -711,7 +712,11 @@ def _fetch_glimmer(config: Path, cfg: dict, foot: "discovery.Footprint", *, data
                 transfer.download(url, partial, size=size or None, sha256=sha if endpoint is None else None, cancel=cancel, what="the picture reader",
                                   progress=lambda d, s: report("Downloading the picture files…", d, s))
                 last_err = None
+                checksum_err = None
                 break
+            except transfer.ChecksumMismatch as exc:
+                checksum_err = exc
+                last_err = exc
             except transfer.Cancelled:
                 raise
             except (transfer.TransferError, OSError) as exc:
@@ -719,17 +724,25 @@ def _fetch_glimmer(config: Path, cfg: dict, foot: "discovery.Footprint", *, data
         if not any_online:
             raise PicturesError("offline", WORDS["offline"])
         if last_err is not None:
+            if checksum_err is not None and last_err is checksum_err:
+                raise PicturesError("checksum", f"{WORDS['checksum']} Try again.") from None
             raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(last_err)) from None
         os.replace(partial, out)
+        if sha and endpoint is None:
+            try:
+                _mark(out).write_text(f"sha256 {sha}", encoding="utf-8")
+            except OSError:
+                pass
         found, fetched = out, True
     report("The picture files are ready.", size, size)
     return {"mmproj": str(found), "vision": None, "fetched": fetched, "note": "", "data_dir": str(data) if data else None, "family": glimmer_family.FAMILY}
 
 
-def _fetch_qwen4(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_dir: str | Path | None = None,
+def _fetch_qwen4(config: Path, cfg: dict, foot: "discovery.Footprint", *, engine_dir: str | Path | None = None,
+                 asked: str = "yes", data_dir: str | Path | None = None, hardware: dict | None = None,
                  progress: Progress | None = None, cancel: threading.Event | None = None,
                  endpoint: str | None = None, online: Callable[[str], bool] | None = None) -> dict:
-    """Qwen4-35B-A3B's picture reader (Qwen4-35B-A3B-Vision.strata, beside the model; the run config names the model with the engine's model flag)."""
+    """Qwen4-35B-A3B's picture reader (Qwen4-35B-A3B-Vision.strata for .strata tiers; GGUF mmproj for GGUF builds)."""
     from strata_control import qwen4_family
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
     if not qwen4_family.uses_standalone_host(build, cfg.get("backend"), **({"env": qwen4_family.saved_route_env(cfg)} if qwen4_family.saved_route_env(cfg) else {})):         # the saved config's own route
@@ -738,6 +751,81 @@ def _fetch_qwen4(config: Path, cfg: dict, foot: "discovery.Footprint", *, data_d
         mmproj = str(section.get("mmproj") or "")
         if mmproj and Path(mmproj).is_file():
             return {"mmproj": mmproj, "vision": None, "fetched": False, "note": "", "data_dir": str(data_dir) if data_dir else None, "family": "qwen4-35b-a3b"}
+        if qwen4_family.is_gguf_build(build):
+            report = progress or (lambda *_: None)
+            fname, size, sha = qwen4_family.gguf_files(build)["mmproj"]
+            repo, rev = qwen4_family.gguf_source(build, "mmproj")
+            projector = Projector(Path(fname).name, int(size), str(sha), repo, rev)
+            gguf = foot.weights[0] if foot.weights else None
+            if gguf is None:
+                raw_m = qwen4_family.model_arg(cfg.get("args"))
+                gguf = Path(raw_m) if raw_m else None
+            data = run_folder(foot) or (Path(data_dir) if data_dir else None)
+            if data is None and gguf is not None:
+                data = discovery.prepared_beside(gguf).get("data_dir")
+            named = mmproj or None
+            cands: list[Path] = []
+            if named:
+                cands.append(Path(named))
+            if gguf is not None:
+                cands.append(gguf.parent / projector.name)
+            if data is not None:
+                cands.append(models_root(data) / qwen4_family.FAMILY / projector.name)
+                cands.append(models_root(data) / projector.name)
+            found = find(cands, projector, report)
+            fetched = False
+            if found is None:
+                if named and Path(named).parent.is_dir():
+                    out = Path(named)
+                elif gguf is not None:
+                    out = gguf.parent / projector.name
+                elif data is not None:
+                    out = models_root(data) / qwen4_family.FAMILY / projector.name
+                else:
+                    raise PicturesError("no_folder", WORDS["no_folder"])
+                acquisition.require("the picture files", "Load in the app, or strata install")
+                urls = [f"{endpoint.rstrip('/')}/{projector.name}"] if endpoint is not None else _picture_urls([projector.url(HF_DEFAULT)])
+                _room(out.parent, projector.size)
+                probe = online or _online
+                out.parent.mkdir(parents=True, exist_ok=True)
+                partial = out.with_name(out.name + ".part")
+                any_online = False
+                last_err: Exception | None = None
+                checksum_err: Exception | None = None
+                for url in urls:
+                    if not probe(url):
+                        continue
+                    any_online = True
+                    try:
+                        transfer.download(url, partial, size=projector.size, sha256=projector.sha256, cancel=cancel, what="the picture reader",
+                                          progress=lambda d, s: report("Downloading the picture files…", d, s))
+                        last_err = None
+                        checksum_err = None
+                        break
+                    except transfer.ChecksumMismatch as exc:
+                        checksum_err = exc
+                        last_err = exc
+                    except transfer.Cancelled:
+                        raise
+                    except (transfer.TransferError, OSError) as exc:
+                        last_err = exc
+                if not any_online:
+                    raise PicturesError("offline", WORDS["offline"])
+                if last_err is not None:
+                    if checksum_err is not None and last_err is checksum_err:
+                        raise PicturesError("checksum", f"{WORDS['checksum']} Try again.") from None
+                    raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(last_err)) from None
+                os.replace(partial, out)
+                try:
+                    _mark(out).write_text(f"sha256 {projector.sha256}", encoding="utf-8")
+                except OSError:
+                    pass
+                found, fetched = out, True
+            vision_sec, note = (reader_section(Path(engine_dir), found, gguf, asked, hardware, section or None)
+                                if (engine_dir is not None and gguf is not None) else (None, ""))
+            report("The picture files are ready.", projector.size, projector.size)
+            return {"mmproj": str(found), "vision": vision_sec, "fetched": fetched, "note": note,
+                    "data_dir": str(data) if data else None, "family": "qwen4-35b-a3b"}
     return _fetch_strata_vision(qwen4_family, config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online,
                                 model_flag=qwen4_family.STRATA_BUILD_FLAGS["model"])
 
@@ -771,7 +859,8 @@ def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes"
     if name == "deepseek41":
         return _fetch_dsv41(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "qwen4-35b-a3b":
-        return _fetch_qwen4(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
+        return _fetch_qwen4(config, cfg, foot, engine_dir=engine_dir, asked=asked, data_dir=data_dir, hardware=hardware,
+                            progress=progress, cancel=cancel, endpoint=endpoint, online=online)
     if name == "inkling-2-mini":
         got = _fetch_inkling(config, cfg, foot, data_dir=data_dir, progress=progress, cancel=cancel, endpoint=endpoint, online=online)
         # The reader is built into the engine (no vision section): say which one this card gets, for the caller to write as `--vision-reader gpu|cpu`
@@ -796,21 +885,37 @@ def fetch(config_path: str | Path, *, engine_dir: str | Path, asked: str = "yes"
     if found is None:
         out = target_for(data, named, projector)
         acquisition.require("the picture files", "Load in the app, or strata install")
-        url = projector.url(endpoint)
+        urls = [projector.url(endpoint)] if endpoint is not None else _picture_urls([projector.url(HF_DEFAULT)])
         _room(out.parent, projector.size)
-        if not (online or _online)(url):
-            raise PicturesError("offline", WORDS["offline"])
+        probe = online or _online
         out.parent.mkdir(parents=True, exist_ok=True)
         partial = out.with_name(out.name + ".part")
-        try:
-            transfer.download(url, partial, size=projector.size, sha256=projector.sha256, cancel=cancel, what="the picture reader",
-                              progress=lambda d, s: report("Downloading the picture files…", d, s))
-        except transfer.ChecksumMismatch:
-            raise PicturesError("checksum", f"{WORDS['checksum']} Try again.") from None
-        except transfer.Cancelled:
-            raise
-        except (transfer.TransferError, OSError) as exc:
-            raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(exc)) from None
+        any_online = False
+        last_err: Exception | None = None
+        checksum_err: Exception | None = None
+        for url in urls:
+            if not probe(url):
+                continue
+            any_online = True
+            try:
+                transfer.download(url, partial, size=projector.size, sha256=projector.sha256, cancel=cancel, what="the picture reader",
+                                  progress=lambda d, s: report("Downloading the picture files…", d, s))
+                last_err = None
+                checksum_err = None
+                break
+            except transfer.ChecksumMismatch as exc:
+                checksum_err = exc
+                last_err = exc
+            except transfer.Cancelled:
+                raise
+            except (transfer.TransferError, OSError) as exc:
+                last_err = exc
+        if not any_online:
+            raise PicturesError("offline", WORDS["offline"])
+        if last_err is not None:
+            if checksum_err is not None and last_err is checksum_err:
+                raise PicturesError("checksum", f"{WORDS['checksum']} Try again.") from None
+            raise PicturesError("failed", f"{WORDS['failed']} Try again; it continues where it stopped.", str(last_err)) from None
         os.replace(partial, out)
         try:
             _mark(out).write_text(f"sha256 {projector.sha256}", encoding="utf-8")

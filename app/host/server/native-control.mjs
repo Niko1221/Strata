@@ -356,7 +356,7 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   const portEnv={...(configuredPort?{STRATA_MODEL_PORT:String(configuredPort)}:{}),...(configuredPort!==8080?{STRATA_NO_DEFAULT_PORT:'1'}:{})};
   const modelsDir=currentModelsFolder();
   const modelsEnv=modelsDir?{STRATA_MODELS_DIR:modelsDir}:{};
-  const baseEnv=packaged?installerEnvironment(control.control,{installDir:folder,modelPort:configuredPort}):{...process.env,PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',...portEnv};
+  const baseEnv=packaged?installerEnvironment(control.control,{installDir:folder,modelPort:configuredPort}):{...process.env,...(process.env.STRATA_SETTINGS_FILE?{}:{STRATA_SETTINGS_FILE:controlSettingsFile()}),PYTHONUNBUFFERED:'1',PYTHONUTF8:'1',PYTHONIOENCODING:'utf-8',...portEnv};
   const client=child=spawnProcess(py0.command,[...py0.args,script,...(packaged?['--root',folder,'--src',control.control.dir]:[])],{cwd:packaged?control.control.dir:folder,windowsHide:true,stdio:['pipe','pipe','pipe'],env:{...baseEnv,...modelsEnv}});
   client.stdout.on('data',chunk=>{if(child!==client)return;buffer+=chunk.toString();let end;while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);let message;try{message=JSON.parse(line);}catch{continue;}const p=pending.get(message.id);if(p){clearTimeout(p.alarm);pending.delete(message.id);if(pending.size===0)touchMcpIdle();message.error?p.reject(new Error(message.error.message)):p.resolve(message.result);}}});
   child.stderr.on('data',chunk=>append('control',chunk.toString()));

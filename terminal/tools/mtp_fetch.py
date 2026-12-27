@@ -51,10 +51,20 @@ REVISION = os.environ.get("STRATA_MTP_REVISION") or PINNED_REVISION
 HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
 REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
 PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # SHA256's revision
-# STRATA_SOURCE=modelscope (setup's --source): the same checkpoint from ModelScope.  It serves the repository's current
-# files, not a pinned revision, so REPO and PINNED are one URL here: every tensor is still checked against the pinned
-# revision's SHA256 below, so a tensor that differs from it is caught, not used.
-if (os.environ.get("STRATA_SOURCE") or "").strip().lower() in ("ms", "modelscope"):
+def _effective_source() -> str:
+    """Resolve effective download source: STRATA_SOURCE env first, then saved download-source.json, else auto."""
+    try:
+        from tools import download_source as _ds
+        return _ds.effective(os.environ.get("STRATA_SOURCE"), _ds.default_home())[0]
+    except Exception:                               # noqa: BLE001
+        raw = (os.environ.get("STRATA_SOURCE") or "").strip().lower()
+        return {"ms": "modelscope", "hf": "huggingface"}.get(raw, raw or "auto")
+
+
+# STRATA_SOURCE=modelscope (or saved download-source.json: modelscope): the same checkpoint from ModelScope. It serves
+# the repository's current files, not a pinned revision, so REPO and PINNED are one URL here: every tensor is still
+# checked against the pinned revision's SHA256 below, so a tensor that differs from it is caught, not used.
+if _effective_source() == "modelscope":
     MS_ENDPOINT = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
     REPO = PINNED = MS_ENDPOINT + "/models/Qwen/Qwen3.8-Flash-Next/resolve/master/"
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
@@ -535,8 +545,7 @@ def _family_checkpoint(family):
     key = FAMILY_ALIASES.get((family or "").strip().lower())
     if not key:
         raise ValueError("unknown family %r (expected one of: %s)" % (family, ", ".join(sorted(FAMILY_ALIASES))))
-    source = (os.environ.get("STRATA_SOURCE") or "").strip().lower()
-    if source in ("ms", "modelscope"):
+    if _effective_source() == "modelscope":
         if key == "qwen4-35b-a3b":
             return _modelscope_repo(QWEN4_REPO), SHA256_QWEN4
         return _modelscope_repo("Qwen/Qwen3.8-Flash-Next"), SHA256

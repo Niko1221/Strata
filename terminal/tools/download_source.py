@@ -21,6 +21,11 @@ Where it is kept: ``download-source.json`` beside the user's settings.json (setu
 Nothing here touches the network by itself except ``measure``, which is given the opener (setup's ``_urlopen``: the acquisition rule applies).
 """
 from __future__ import annotations
+import sys
+if sys.platform == "win32":
+    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
+    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
+    sys.modules["_wmi"] = None
 
 import json
 import os
@@ -270,7 +275,35 @@ _MS_PICTURE_REPOS = frozenset({
     "strata-engine/Ling-3.2-Air-Strata",
     "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
     "strata-engine/Qwen4-35B-A3B-Strata",
+    "unsloth/Qwen4-35B-A3B-GGUF",
+    "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    "incoai/Qwen3.8-Flash-Next-DFlash2",
+    "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "unsloth/Qwen-Image-2.1-Turbo-GGUF",
 })
+
+
+def default_home(env: dict | None = None) -> Path:
+    """Folder holding `download-source.json`: beside STRATA_SETTINGS_FILE, else %APPDATA%/Strata or ~/.config/strata."""
+    e = os.environ if env is None else env
+    settings_file = (e.get("STRATA_SETTINGS_FILE") or "").strip()
+    if settings_file:
+        return Path(settings_file).parent
+    if os.name == "nt":
+        return Path(e.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "Strata"
+    return Path(e.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "strata"
+
+
+def _match_hf_resolve(url: str, hf_ep: str):
+    """Match a /<org>/<repo>/resolve/<rev>/<path> URL on huggingface.co or an already-rehosted HF_ENDPOINT."""
+    if not isinstance(url, str):
+        return None
+    m = _HF_RESOLVE_RE.match(url)
+    if m is not None:
+        return m
+    if hf_ep and url.startswith(hf_ep + "/"):
+        return _HF_RESOLVE_RE.match(_HF_DEFAULT + url[len(hf_ep):])
+    return None
 
 
 def picture_urls(urls: list[str], *, ms_repo_override: str | None = None, env: dict | None = None) -> list[str]:
@@ -278,17 +311,12 @@ def picture_urls(urls: list[str], *, ms_repo_override: str | None = None, env: d
     e = os.environ if env is None else env
     hf_ep = (e.get("HF_ENDPOINT") or "").strip().rstrip("/")
     ms_ep = (e.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or _MS_DEFAULT
-    settings_file = (e.get("STRATA_SETTINGS_FILE") or "").strip()
-    home_dir = Path(settings_file).parent if settings_file else (
-        Path(e.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "Strata"
-        if os.name == "nt" else Path(e.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "strata"
-    )
-    choice, _ = effective(e.get("STRATA_SOURCE"), home_dir)
+    choice, _ = effective(e.get("STRATA_SOURCE"), default_home(e))
     want_ms = choice == "modelscope"
     ms_list: list[str] = []
     rest: list[str] = []
     for u in urls:
-        m = _HF_RESOLVE_RE.match(u)
+        m = _match_hf_resolve(u, hf_ep)
         if want_ms and m is not None:
             repo = ms_repo_override or m.group("repo")
             if repo in _MS_PICTURE_REPOS:

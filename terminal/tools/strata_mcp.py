@@ -2891,10 +2891,10 @@ def expected_files(S, family: str, model: str, models_dir: Path, vision: bool, n
             for name in nemochonk_family.files_of(model, vision=bool(vision), dmtp5=False):
                 out.append({"path": str(folder / name), "bytes": nemochonk_family.size_of(name), "role": "vision" if name == nemochonk_family.VISION_FILE else "model"})
             return out
-        if family in (getattr(S, "GLIMMER_FAMILIES", None) or {}):      # Meta Muse-Glimmer 1.5 30B: target GGUF + optional mmproj (DFlash-2 is optional)
+        if family in (getattr(S, "GLIMMER_FAMILIES", None) or {}):      # Meta Muse-Glimmer 1.5 30B: target GGUF + DFlash-2 + optional mmproj (matches glimmer_size & install_plan)
             from strata_control import glimmer_family
             folder = Path(models_dir) / glimmer_family.FAMILY
-            for name in glimmer_family.files_of(model, vision=bool(vision), dflash=False):
+            for name in glimmer_family.files_of(model, vision=bool(vision), dflash=True):
                 out.append({"path": str(folder / name), "bytes": glimmer_family.size_of(name), "role": "vision" if name == glimmer_family.MMPROJ_FILE else "model"})
             return out
         if family in (getattr(S, "DSV41_FAMILIES", None) or {}):        # DeepSeek-V4.1-Flash-1214: all 5 model shards + Engram IQ4_NL + DSpark-3 + optional mmproj
@@ -4102,6 +4102,13 @@ class Tools:
             else:
                 have_files = glimmer_family.local_files(target / "models" / glimmer_family.FAMILY)
                 md = {**md, "download_gb": round(sum((glimmer_family.size_of(n) or 0) / 1e9 for n in glimmer_family.files_of(model, vision != "no", mtp != "off") if n not in have_files), 1)}
+        elif md.get("dsv41"):                                   # DeepSeek-V4.1-Flash-1214: 5 shards + Engram IQ4_NL + DSpark-3 + optional Vision in <models>/deepseek41
+            from strata_control import dsv41_family
+            if gguf_dir:
+                md = {**md, "download_gb": 0.0}
+            else:
+                have_files = dsv41_family.local_files(target / "models" / dsv41_family.FAMILY)
+                md = {**md, "download_gb": round(sum((dsv41_family.size_of(n) or 0) / 1e9 for n in dsv41_family.files_of(model, vision=vision != "no", dspark=mtp != "off", engram="iq4_nl") if n not in have_files), 1)}
         elif md.get("nemochonk"):                               # NemoChonk-Nano-95B-A7B: the files in <models>/nemochonk-nano-95b-a7b (the pack, Vision, DMTP5, tokenizer/); the disk need is what is not there yet
             from strata_control import nemochonk_family
             if gguf_dir:
@@ -4147,8 +4154,8 @@ class Tools:
         qwen4_base = found_base
         partly = (have_dir.is_dir() and any(have_dir.glob("*.gguf*"))) or bool(gguf_dir) \
             or (ready_dir is not None and ready_dir.is_dir() and any(ready_dir.glob("*.gguf*")))   # a local folder: nothing to download
-        repack_gb = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("nemochonk") or md.get("qwen4") or md.get("glimmer")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
-        vision_extra = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("nemochonk") or md.get("qwen4") or md.get("glimmer")) else (1 if vision in ("yes", "gpu", "cpu") else 0)
+        repack_gb = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("nemochonk") or md.get("qwen4") or md.get("glimmer") or md.get("dsv41")) else (s.mac().repacked_gb(model) if mac and s.mac() else 0)
+        vision_extra = 0 if (md.get("hy4") or md.get("inkling") or md.get("ling32") or md.get("nemochonk") or md.get("qwen4") or md.get("glimmer") or md.get("dsv41")) else (1 if vision in ("yes", "gpu", "cpu") else 0)
         need = (8 if partly else md["download_gb"] + 8) + vision_extra + repack_gb       # a Mac repacks Unsloth's shards into one file for the GPU (mac_fit.repacked_gb)
         free = s.disk_free(target)
         short = None
@@ -4202,9 +4209,9 @@ class Tools:
                 raise ToolError("custom_label is for Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini model files")
         if backend in ("cuda", "hip", "sycl"):
             args += ["--backend", backend]
-        if drafter in ("mtp", "dflash2") and backend != "sycl" and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer"):
+        if drafter in ("mtp", "dflash2") and backend != "sycl" and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling") and not md.get("ling32") and not md.get("nemochonk") and not md.get("qwen4") and not md.get("glimmer") and not md.get("dsv41"):
             args += ["--drafter", drafter]
-        if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling"):      # Ling-3.2-Air, NemoChonk & Glimmer too: --mtp on|off controls the draft sidecar
+        if mtp in ("on", "off") and (not md.get("hy4") or md.get("gguf")) and not md.get("inkling"):      # Ling-3.2-Air, NemoChonk, Glimmer & DeepSeek-V4.1: --mtp on|off controls the draft sidecar
             args += ["--mtp", mtp]
         if tier in ("A", "B", "C") and md.get("ling32"):
             args += ["--tier", tier]
@@ -4213,6 +4220,8 @@ class Tools:
         if md.get("nemochonk") and effort in ("off", "low", "high", "xhigh"):      # NemoChonk-Nano-95B-A7B: the model card's reasoning levels (setup.py --effort; off = none)
             args += ["--effort", effort]
         if md.get("glimmer") and effort in ("low", "medium", "high", "xhigh"):     # Meta Muse-Glimmer 1.5: 4 reasoning effort levels (default xhigh)
+            args += ["--effort", effort]
+        if md.get("dsv41") and effort in ("off", "none", "low", "medium", "high", "max"):     # DeepSeek-V4.1-Flash-1214: 5 reasoning effort levels (default high)
             args += ["--effort", effort]
         if md.get("qwen4"):                                     # Qwen4-35B-A3B: the PLE table and the thinking effort are its own settings (setup.py --ple, --effort)
             if ple in ("q4", "q8") and not md.get("format") == "gguf":

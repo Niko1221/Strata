@@ -584,6 +584,65 @@ fn ureq_get(url: &str) -> Result<(String, String), String> {
     Ok((status, body))
 }
 
+/// Merge required loopback bypass entries (and any extra host patterns) into an existing `NO_PROXY` list without duplicates.
+/// Node 24's `NODE_USE_ENV_PROXY=1` proxies `127.0.0.1`/`localhost` unless they are listed in `NO_PROXY`, which would break
+/// local Engine and Tauri updater bridge calls whenever `HTTP_PROXY` is set.
+fn merge_no_proxy(existing: Option<&str>, extra: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |item: &str| {
+        let s = item.trim();
+        if !s.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+            out.push(s.to_string());
+        }
+    };
+    if let Some(raw) = existing {
+        for part in raw.split([',', ';']) {
+            push_unique(part);
+        }
+    }
+    for required in ["127.0.0.1", "localhost", "::1"] {
+        push_unique(required);
+    }
+    for item in extra {
+        push_unique(item);
+    }
+    out.join(",")
+}
+
+/// Apply Node 24 environment proxy support (`NODE_USE_ENV_PROXY=1`, loopback `NO_PROXY`, and Windows system proxy fallback
+/// when no proxy env vars are set) so `fetch()` in `image-models.mjs` / `updates.mjs` honors proxies (#11589) while
+/// local `127.0.0.1` Engine and Tauri bridge traffic stays direct.
+fn apply_host_proxy_env(cmd: &mut Command) {
+    if std::env::var_os("NODE_USE_ENV_PROXY").is_none() {
+        cmd.env("NODE_USE_ENV_PROXY", "1");
+    }
+    let has_any_proxy_env = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+    let mut extra_no_proxy: Vec<String> = Vec::new();
+    if !has_any_proxy_env {
+        if let Some((https_p, http_p, bypass)) = updater::windows_system_proxy_for_env() {
+            if let Some(p) = https_p {
+                cmd.env("HTTPS_PROXY", p);
+            }
+            if let Some(p) = http_p {
+                cmd.env("HTTP_PROXY", p);
+            }
+            extra_no_proxy = bypass;
+        }
+    }
+    let existing_upper = std::env::var("NO_PROXY").ok();
+    let existing_lower = std::env::var("no_proxy").ok();
+    let merged = merge_no_proxy(
+        existing_upper.as_deref().or(existing_lower.as_deref()),
+        &extra_no_proxy,
+    );
+    cmd.env("NO_PROXY", &merged);
+    if existing_lower.is_some() {
+        cmd.env("no_proxy", &merged);
+    }
+}
+
 /// The App Host's command, ready to start: the bundled Node runs the host on `port`, serving the built UI, on 127.0.0.1 only.
 /// `shutdown_token` is the secret that lets the shell (and nothing else) ask the host for a clean stop.
 fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, String> {
@@ -625,6 +684,7 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     apply_runtime_policy(&mut cmd, res);
+    apply_host_proxy_env(&mut cmd);
     hide_console(&mut cmd);
     if let Some(notice) = PORT_NOTICE.lock().unwrap().clone() {
         cmd.env("STRATA_PORT_NOTICE", notice);
@@ -1699,10 +1759,22 @@ mod tests {
         assert_eq!(env.get("STRATA_SHUTDOWN_TOKEN").map(String::as_str), Some("s3cret"));
         assert_eq!(env.get("STRATA_PACKAGED").map(String::as_str), Some("1"));
         assert_eq!(env.get("STRATA_NO_ACQUIRE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("NODE_USE_ENV_PROXY").map(String::as_str), Some("1"));
+        let no_proxy = env.get("NO_PROXY").map(String::as_str).unwrap_or("");
+        assert!(no_proxy.contains("127.0.0.1") && no_proxy.contains("localhost") && no_proxy.contains("::1"), "{no_proxy}");
         assert!(env.get("STRATA_DIST").unwrap().ends_with("dist"));
         // a layout without the built UI or the host is refused in plain words
         assert!(host_command(&scratch("empty"), 1, "x").unwrap_err().contains("App Host entry is missing"));
         let _ = std::fs::remove_dir_all(&res);
+    }
+
+    #[test]
+    fn merge_no_proxy_preserves_existing_entries_and_adds_loopback() {
+        assert_eq!(
+            merge_no_proxy(Some(".corp.local,localhost"), &[".internal".to_string()]),
+            ".corp.local,localhost,127.0.0.1,::1,.internal"
+        );
+        assert_eq!(merge_no_proxy(None, &[]), "127.0.0.1,localhost,::1");
     }
 
     #[test]

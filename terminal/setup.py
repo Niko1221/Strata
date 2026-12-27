@@ -253,8 +253,16 @@ def source_setting() -> tuple[str, str]:
 
 
 def source_hint(url: str) -> str:
-    """The recommendation that goes with a failed download from Hugging Face: ModelScope, by an explicit choice."""
-    if "huggingface" in url or "hf-mirror" in url:
+    """The recommendation that goes with a failed download from Hugging Face: ModelScope, only when the repository actually has a verified ModelScope mirror."""
+    if not isinstance(url, str) or model_source() == "modelscope":
+        return ""
+    norm = url
+    ep = hf_endpoint()
+    if ep != HF_DEFAULT and norm.startswith(ep + "/"):
+        norm = HF_DEFAULT + norm[len(ep):]
+    elif "://hf-mirror.com/" in norm:
+        norm = HF_DEFAULT + "/" + norm.split("://hf-mirror.com/", 1)[1]
+    if ms_file(norm) is not None:
         return ("; if huggingface.co does not reach you (mainland China), the same files are on ModelScope: run setup "
                 "with --source modelscope (docs/INSTALL.md)")
     return ""
@@ -276,15 +284,19 @@ def proxy_hint() -> str:
 # Verified ModelScope (www.modelscope.cn) mirrors for repositories not pinned in HF_REVISIONS (e.g. rolling `main` or
 # family-managed source tables like DeepSeek-V4.1 #11924, Inkling, Ling-3.2-Air, Qwen4 ISTA/UkisAI, NemoChonk GSQ-RCO).
 MS_EXTRA_REPOS: set[str] = set()
+# HF-only repositories that happen to be pinned in HF_REVISIONS but return 404 on modelscope.cn (never probe or recommend ModelScope).
+MS_UNAVAILABLE_REPOS: set[str] = set()
 
 
 def ms_file(url: str):
-    """(repo, path) when `url` is a Hugging Face file of a repository setup knows (HF_REVISIONS or MS_EXTRA_REPOS), else None."""
+    """(repo, path) when `url` is a Hugging Face file of a repository with a verified ModelScope mirror, else None."""
     m = HF_FILE.match(url)
-    if m is None or (m.group("repo") not in HF_REVISIONS and m.group("repo") not in MS_EXTRA_REPOS):
+    if m is None:
         return None
     repo, path = m.group("repo"), m.group("path")
-    # meta-models/Muse-Glimmer-1.5-30B-GGUF returns 404 on modelscope.cn; ISTA-DASLab mirrors the byte-identical mmproj.
+    if repo in MS_UNAVAILABLE_REPOS or (repo not in HF_REVISIONS and repo not in MS_EXTRA_REPOS):
+        return None
+    # meta-models/Muse-Glimmer-1.5-30B-GGUF returns 404 on modelscope.cn for mmproj; ISTA-DASLab mirrors the byte-identical mmproj.
     if repo == glimmer_family.COMPANION_REPO and path == glimmer_family.MMPROJ_FILE:
         repo = glimmer_family.GSQ_REPO
     return repo, path
@@ -905,13 +917,25 @@ HF_REVISIONS[glimmer_family.UNSLOTH_REPO] = glimmer_family.UNSLOTH_REVISION
 HF_REVISIONS[glimmer_family.COMPANION_REPO] = glimmer_family.COMPANION_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_GSQ_REPO] = glimmer_family.KUJIRACHAN_GSQ_REVISION
 HF_REVISIONS[glimmer_family.KUJIRACHAN_UNSLOTH_REPO] = glimmer_family.KUJIRACHAN_UNSLOTH_REVISION
+MS_UNAVAILABLE_REPOS.update({
+    glimmer_family.KUJIRACHAN_GSQ_REPO,
+    glimmer_family.KUJIRACHAN_UNSLOTH_REPO,
+})
 MS_EXTRA_REPOS.update({
     dsv41_family.GSQ_REPO,                                       # #11924: 19/19 shards + companions verified on modelscope.cn
     inkling_family.STRATA_REPO,                                  # strata-engine/Inkling-2-Mini-Strata
     inkling_family.GSQ_REPO,                                     # ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
+    inkling_family.UNSLOTH_REPO,                                 # unsloth/Inkling-2-Mini-GGUF
     "incoai/Inkling-2-Mini-DFlash2",                             # Inkling DFlash2 drafter
+    "incoai/Qwen3.8-Flash-Next-DFlash2",                         # Qwen3.8 DFlash2 drafter
+    "RadixArk/Qwen4-35B-A3B-Dflash2",                            # Qwen4 DFlash2 drafter
+    "Qwen/Qwen3.8-Flash-Next",                                   # Qwen3.8 MTP source
+    "Qwen/Qwen4-35B-A3B",                                        # Qwen4 MTP source
     "strata-engine/Ling-3.2-Air-Strata",                         # Ling-3.2-Air parts + Vision + MTP
+    "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",       # NemoChonk .strata packs + Vision + DMTP5
+    "strata-engine/Qwen4-35B-A3B-Strata",                        # Qwen4 .strata tiers + Vision + MTP + Loop
     nemochonk_family.GSQRCO_REPO,                                # ISTA-DASLab NemoChonk GSQ-RCO GGUFs
+    qwen4_family.GGUF_REPO,                                      # unsloth/Qwen4-35B-A3B-GGUF
     qwen4_family.KQ_REPO,                                        # ISTA-DASLab Qwen4 GSQ-RCO GGUFs + PLE tables
     "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF",                   # UkisAI Swift Qwen4 GSQ-RCO GGUFs
     "unsloth/Qwen-Image-2.1-Turbo-GGUF",                         # Qwen-Image-2.1-Turbo GGUFs
@@ -1362,32 +1386,55 @@ def run(cmd, cwd=None, env=None, check=True, quiet=False):
 def fetch_mtp(mtp: Path, env: dict, tries: int = 3):
     """The ~5 GB of MTP tensors (tools/mtp_fetch.py).  A timeout or a dropped connection stops one run, not the install (#3214 #3193):
     it is run again, and each run continues where the last one stopped.  The progress lines it prints are what the app shows."""
-    cmd = [sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(mtp)]
-    env = {**env, "STRATA_SOURCE": model_source()}
+    base_cmd = [sys.executable, str(ROOT / "tools" / "mtp_fetch.py"), "fetch", "--out", str(mtp)]
+    src = model_source()
+    # Under --source modelscope, try the configured ModelScope endpoint first, then modelscope.ai (if distinct), then HF fallback.
+    if src == "modelscope":
+        ms_primary = f"{ms_endpoint()}/models/Qwen/Qwen3.8-Flash-Next/resolve/master/"
+        ms_ai = "https://www.modelscope.ai/models/Qwen/Qwen3.8-Flash-Next/resolve/master/"
+        hf_fb = f"{hf_endpoint()}/Qwen/Qwen3.8-Flash-Next/resolve/de4b8e4d43b917e7706784d8bb445c9af86a3540/"
+        repo_plan = [None]
+        if ms_primary.rstrip("/") != ms_ai.rstrip("/") and not (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip():
+            repo_plan.append(ms_ai)
+        repo_plan.append(hf_fb)
+    else:
+        repo_plan = [None]
+    run_env = {**env, "STRATA_SOURCE": src}
     def on_disk() -> int:
         try:
             return sum(f.stat().st_size for f in Path(mtp).rglob("*") if f.is_file())
         except OSError:
             return 0
-    for n in range(1, tries + 1):
-        before = on_disk()
-        r = run(cmd, env=env, check=False)
-        rc = 0 if r is None else r.returncode              # (a test double answers None)
-        if rc == 0:
-            return True
-        if rc == 5:                                        # tools/mtp_fetch.py OFFLINE: its [X] lines above say so; the model is set up and starts without the layer,
-            return False                                   # and the next launch with a connection fetches it (offline users: never a stop)
-        if rc == 6:                                        # tools/mtp_fetch.py SLOW: too slow or stalled for good (it said why, #7918); the layer is optional, the model
-            return False                                   # starts without it, and the next launch / `--mtp on` fetches what is missing (what came is kept)
-        if rc == 4:                                       # tools/mtp_fetch.py NO_ANSWER: its [X] lines above name the host and the next step
-            say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
-            sys.exit(1)
-        if r is not None and on_disk() <= before:          # the network rule: run again only when the last run moved bytes
-            break
-        if n < tries:
-            warn(f"the draft layer's download stopped (exit {rc}); trying again, it continues where it stopped "
-                 f"({n + 1} of {tries})")
-            time.sleep(5)
+    rc = 1
+    for idx, repo_override in enumerate(repo_plan):
+        cmd = base_cmd if repo_override is None else [*base_cmd, "--repo", repo_override]
+        has_next = idx + 1 < len(repo_plan)
+        for n in range(1, tries + 1):
+            before = on_disk()
+            r = run(cmd, env=run_env, check=False)
+            rc = 0 if r is None else r.returncode          # (a test double answers None)
+            if rc == 0:
+                return True
+            if rc == 5:                                    # tools/mtp_fetch.py OFFLINE: its [X] lines above say so; the model is set up and starts without the layer,
+                return False                               # and the next launch with a connection fetches it (offline users: never a stop)
+            if rc == 6:                                    # tools/mtp_fetch.py SLOW: too slow or stalled for good (it said why, #7918); the layer is optional, the model
+                if has_next:
+                    break
+                return False                               # starts without it, and the next launch / `--mtp on` fetches what is missing (what came is kept)
+            if rc == 4:                                    # tools/mtp_fetch.py NO_ANSWER: its [X] lines above name the host and the next step
+                if has_next:
+                    break
+                say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
+                sys.exit(1)
+            if r is not None and on_disk() <= before:      # the network rule: run again only when the last run moved bytes
+                break
+            if n < tries:
+                warn(f"the draft layer's download stopped (exit {rc}); trying again, it continues where it stopped "
+                     f"({n + 1} of {tries})")
+                time.sleep(5)
+        if has_next:
+            nxt_host = repo_plan[idx + 1].split("/")[2]
+            warn(f"the draft layer could not be fetched from the current source (exit {rc}); trying {nxt_host}")
     fail(f"the draft layer's download keeps stopping (exit {rc}): the connection to Hugging Face is slow or drops",
          "run setup again - what is downloaded is kept. If it still stops, set STRATA_SOURCE=modelscope (setup --source modelscope) "
          "to read the same files from ModelScope")
@@ -4065,6 +4112,9 @@ def download_single(url: str, part: Path, total: int, label: str):
             fail(*clock.words(netpolicy.what_words(label), have, total))
         if idle >= 30:
             break
+        if total and have > total:                     # oversized .part can never resume cleanly: restart from byte 0
+            part.unlink(missing_ok=True)
+            have = 0
         if total and have >= total:                    # stopped after the last byte, before the rename: nothing to
             break                                      # ask for (a range past the end is a 416, retried 30 times)
         try:
@@ -4102,6 +4152,9 @@ def download_single(url: str, part: Path, total: int, label: str):
                 break
         except urllib.error.HTTPError as e:
             print()
+            if e.code == 416 and have:                   # invalid range for stale/oversized .part when total==0: drop and restart from byte 0
+                part.unlink(missing_ok=True)
+                continue
             words = http_words(e.code, url)
             if words:                                    # the same answer every time: no ten-second retries
                 fail(*words)
@@ -4222,7 +4275,10 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
                 pin = None
                 continue
             words = http_words(e.code, url)
-            if words and (e.code != 403 or "huggingface" in url.split("/")[2].lower()):   # a repository that needs access or is not there: say so, not "check your internet connection"
+            orig_host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            final_host = (urllib.parse.urlsplit(getattr(e, "url", "") or "").hostname or "").lower()
+            redirected_cdn_403 = e.code == 403 and bool(final_host) and final_host != orig_host
+            if words and not redirected_cdn_403 and (e.code != 403 or "huggingface" in orig_host):   # a repository that needs access or is not there: say so, not "check your internet connection"
                 fail(*words)
             if e.code in (403, 405, 501):                # HEAD refused (a pre-signed link is for GET only, some storage hosts answer HEAD with 403): the size comes from a ranged GET below
                 break
@@ -4243,10 +4299,11 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         if _ms_alt and meta is not None and meta[1] and meta[1].lower() == _ms_alt[1].lower():
             also = (_ms_alt,)
             also_note = "ModelScope serves the current upstream Gyro revision"
+    expected_size = pin[0] if pin else (int(expect[0]) if expect and expect[0] else 0)
     if not total:                                  # published size also governs partial-file completion
-        total = pin[0] if pin else (meta[0] if meta else 0)
-    if pin and total and total != pin[0]:              # not the pinned file: stop before the download, not after
-        fail(f"{what or dst.name} is {total:,} bytes on {url.split('/')[2]}, not the pinned {pin[0]:,}",
+        total = expected_size or (meta[0] if meta else 0)
+    if expected_size and total and total != expected_size:  # not the pinned/expected file: stop before the download, not after
+        fail(f"{what or dst.name} is {total:,} bytes on {url.split('/')[2]}, not the pinned {expected_size:,}",
              "update Strata (the file there has changed since this version pinned it)")
     label = what or dst.name
     if bad.is_file() and not dst.exists() and total:
@@ -11934,7 +11991,7 @@ def ling32_fetch_parts(urls: list[str], name: str, folder: Path, dst: Path) -> N
             leftover.unlink(missing_ok=True)
     for j in range(n_done, len(urls)):
         p = folder / f"{name}.part-{j + 1:02d}"
-        download(urls[j], p, f"{name} (part {j + 1} of {len(urls)})")
+        download(urls[j], p, f"{name} (part {j + 1} of {len(urls)})", expect=(sizes[j], None))
         got = p.stat().st_size if p.is_file() else -1
         if got != sizes[j]:
             p.unlink(missing_ok=True)
@@ -11968,7 +12025,7 @@ def ling32_fetch(a, name: str, folder: Path, own: bool) -> Path:
         try:
             with next_source_follows(i + 1 < len(srcs)):
                 if len(urls) == 1:
-                    download(urls[0], dst, name)
+                    download(urls[0], dst, name, expect=ling32_family.FILES.get(name))
                 else:                                      # a file hosted in parts (kind "http-parts"): one part at a time, each joined as it arrives and then removed
                     ling32_fetch_parts(urls, name, folder, dst)
                 ling32_verify(dst, name, own)
@@ -15976,17 +16033,28 @@ def inkling_fetch(a, name: str, folder: Path, own: bool) -> Path:
         return dst
     if own:
         fail(f"{dst} is missing", f"put {name} in {folder}, or drop --gguf-dir to download it")
-    srcs = inkling_family.sources_for(name)
+    srcs = list(inkling_family.sources_for(name))
     if not srcs:
         fail(f"no download source for {name} is configured", f"put the file in {folder} (or set STRATA_INKLING_SOURCE) and run this again")
+    if model_source() == "modelscope" and len(srcs) > 1:
+        # Prefer sources mirrored on ModelScope first (e.g. incoai/Inkling-2-Mini-DFlash2 before HF-only strata-engine/Inkling-2-Mini-DFlash2).
+        def _has_ms(src):
+            u = inkling_family.urls_for(name, src)
+            return bool(u and ms_file(u[0]) is not None)
+        srcs.sort(key=lambda s: 0 if _has_ms(s) else 1)
     last = None
     for i, src in enumerate(srcs):
         urls = inkling_family.urls_for(name, src)
         if not urls:
             continue
+        if name == inkling_family.DFLASH2_FILE:
+            expect = (inkling_family.DFLASH2_Q_PIN if "strata-engine/Inkling-2-Mini-DFlash2" in urls[0]
+                      else inkling_family.DRAFTER_FILES.get(name))
+        else:
+            expect = inkling_family.FILES.get(name)
         try:
             with next_source_follows(i + 1 < len(srcs)):
-                download(urls[0], dst, name)
+                download(urls[0], dst, name, expect=expect)
                 inkling_verify(dst, name, own)
             return dst
         except SystemExit as e:
@@ -16912,7 +16980,25 @@ def dsv41_fetch(a, filename: str, folder: Path, own: bool) -> Path:
     if not urls:
         fail(f"no download source for {filename} is configured", f"put the file in {dst.parent} or set {dsv41_family.SOURCE_ENV}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    download(urls[0], dst, filename)
+    size = dsv41_family.size_of(filename)
+    sha = (dsv41_family.VISION_SHA256 if filename == dsv41_family.MMPROJ_FILE
+           else (dsv41_family.VISION_BF16_SHA256 if filename == dsv41_family.MMPROJ_BF16_FILE else None))
+    expect = (size, sha) if size else None
+    last = None
+    for i, url in enumerate(urls):
+        try:
+            with next_source_follows(i + 1 < len(urls)):
+                download(url, dst, filename, expect=expect)
+                if size and sha:
+                    verify_sha256(dst, size, sha, own=own)
+            return dst
+        except SystemExit as e:
+            last = e
+            if i + 1 >= len(urls):
+                raise
+            warn(f"{filename}: that source did not work; trying the next one")
+    if last is not None:
+        raise last
     return dst
 
 
@@ -17149,9 +17235,21 @@ def glimmer_fetch(a, filename: str, folder: Path, own: bool) -> Path:
         fail(f"no download source for {filename} is configured", f"put the file in {dst.parent} or set {glimmer_family.SOURCE_ENV}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     pin = glimmer_family.pin_of(filename)
-    download(urls[0], dst, filename, expect=pin)
-    if pin is not None:
-        verify_sha256(dst, pin[0], pin[1], own=own)
+    last = None
+    for i, url in enumerate(urls):
+        try:
+            with next_source_follows(i + 1 < len(urls)):
+                download(url, dst, filename, expect=pin)
+                if pin is not None:
+                    verify_sha256(dst, pin[0], pin[1], own=own)
+            return dst
+        except SystemExit as e:
+            last = e
+            if i + 1 >= len(urls):
+                raise
+            warn(f"{filename}: that source did not work; trying the next one")
+    if last is not None:
+        raise last
     return dst
 
 
@@ -17506,6 +17604,7 @@ def nemochonk_fetch(a, name: str, folder: Path, own: bool) -> Path:
     if not srcs:
         fail(f"no download source for {name} is configured", f"put the file in {dst.parent} (or set {nemochonk_family.SOURCE_ENV} to a base URL that holds it) and run this again")
     dst.parent.mkdir(parents=True, exist_ok=True)
+    pin = nemochonk_family.ALL_FILES.get(name) or nemochonk_family.TOKENIZER_FILES.get(name)
     last = None
     for i, src in enumerate(srcs):
         urls = nemochonk_family.urls_for(name, src)
@@ -17513,7 +17612,7 @@ def nemochonk_fetch(a, name: str, folder: Path, own: bool) -> Path:
             continue
         try:
             with next_source_follows(i + 1 < len(srcs)):
-                download(urls[0], dst, name, mirrors=mirrors, switch_below=switch if i == 0 else None)
+                download(urls[0], dst, name, mirrors=mirrors, expect=pin, switch_below=switch if i == 0 else None)
                 nemochonk_verify(dst, name, own)
             return dst
         except SourceTooSlow as e:                     # another host was measured faster: the same file goes on there (same bytes by pin), what came is kept

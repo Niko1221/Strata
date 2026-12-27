@@ -141,7 +141,7 @@ fn registered_install_dir() -> Option<PathBuf> {
             value: *const u16,
             flags: u32,
             pdw_type: *mut u32,
-            pv_data: *mut u16,
+            pv_data: *mut std::ffi::c_void,
             pcb_data: *mut u32,
         ) -> i32;
     }
@@ -158,7 +158,7 @@ fn registered_install_dir() -> Option<PathBuf> {
             return None;
         }
         let mut buf = vec![0u16; (bytes as usize + 1) / 2];
-        let rc2 = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn_ptr, flags, std::ptr::null_mut(), buf.as_mut_ptr(), &mut bytes) };
+        let rc2 = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn_ptr, flags, std::ptr::null_mut(), buf.as_mut_ptr() as *mut std::ffi::c_void, &mut bytes) };
         if rc2 != 0 {
             return None;
         }
@@ -234,14 +234,248 @@ fn endpoint_override() -> Option<String> {
     }
 }
 
-fn updater_for(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
-    match endpoint_override() {
-        Some(url) => {
-            let url: tauri::Url = url.parse().map_err(|e| format!("bad update endpoint: {e}"))?;
-            app.updater_builder().endpoints(vec![url]).map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())
-        }
-        None => app.updater().map_err(|e| e.to_string()),
+/// Normalize a raw proxy authority/URL (`127.0.0.1:7890` or `http://127.0.0.1:7890`) to an HTTP(S) proxy URL.
+/// Rejects `socks://` / `socks5://` / malformed values because `reqwest` is built without the `socks` feature.
+fn normalize_http_proxy_value(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return None;
     }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("socks") || lower.starts_with("ftp://") {
+        return None;
+    }
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
+        s.to_string()
+    } else if s.contains("://") {
+        return None;
+    } else {
+        format!("http://{s}")
+    };
+    let parsed: tauri::Url = candidate.parse().ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+        Some(parsed.to_string().trim_end_matches('/').to_string())
+    } else {
+        None
+    }
+}
+
+/// Parse Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings\ProxyServer` (#11589).
+/// Supports both plain (`127.0.0.1:7890`) and Windows per-protocol (`http=127.0.0.1:7890;https=127.0.0.1:7890;socks=...`) syntax,
+/// which `hyper-util` drops silently when passed straight to `http::Uri::parse()`.
+pub(crate) fn parse_windows_proxy_server(raw: &str, scheme: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') && !trimmed.contains(';') {
+        return normalize_http_proxy_value(trimmed);
+    }
+    let want = scheme.to_ascii_lowercase();
+    let mut https_val: Option<String> = None;
+    let mut http_val: Option<String> = None;
+    for entry in trimmed.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        if let Some((proto, addr)) = entry.split_once('=') {
+            let p = proto.trim().to_ascii_lowercase();
+            let val = normalize_http_proxy_value(addr);
+            if p == "https" && https_val.is_none() {
+                https_val = val;
+            } else if p == "http" && http_val.is_none() {
+                http_val = val;
+            }
+        } else if http_val.is_none() {
+            http_val = normalize_http_proxy_value(entry);
+        }
+    }
+    if want == "https" {
+        https_val.or(http_val)
+    } else {
+        http_val.or(https_val)
+    }
+}
+
+/// True when `host` is a loopback address or matches an entry in a Windows `ProxyOverride` or `NO_PROXY` list.
+pub(crate) fn proxy_bypassed(host: &str, bypass_list: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h == "127.0.0.1" || h == "::1" || h.starts_with("127.") {
+        return true;
+    }
+    for raw in bypass_list.split([',', ';']) {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" {
+            return true;
+        }
+        if pat == "<local>" {
+            if !h.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        let pat_host = pat.split_once(':').map(|(a, _)| a).unwrap_or(&pat);
+        if h == pat_host {
+            return true;
+        }
+        if let Some(suffix) = pat_host.strip_prefix("*.") {
+            if !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}"))) {
+                return true;
+            }
+        } else if let Some(suffix) = pat_host.strip_prefix('.') {
+            if !suffix.is_empty() && (h == suffix || h.ends_with(&format!(".{suffix}"))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Convert Windows `ProxyOverride` entries into `NO_PROXY`-compatible tokens (skipping `<local>`).
+pub(crate) fn windows_override_to_no_proxy(override_list: &str) -> Vec<String> {
+    override_list
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("<local>"))
+        .map(|e| e.strip_prefix("*.").map(|s| format!(".{s}")).unwrap_or_else(|| e.to_string()))
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_system_proxy_raw() -> Option<(String, String)> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut std::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let sk = wide(SUBKEY);
+
+    let vn_en = wide("ProxyEnable");
+    let mut enabled: u32 = 0;
+    let mut en_len: u32 = std::mem::size_of::<u32>() as u32;
+    let rc_en = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sk.as_ptr(),
+            vn_en.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut enabled as *mut u32 as *mut std::ffi::c_void,
+            &mut en_len,
+        )
+    };
+    if rc_en != 0 || enabled == 0 {
+        return None;
+    }
+
+    let read_str = |name: &str| -> Option<String> {
+        let vn = wide(name);
+        let mut bytes: u32 = 0;
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let rc = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn.as_ptr(), flags, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes) };
+        if rc != 0 || bytes < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let rc2 = unsafe { RegGetValueW(HKEY_CURRENT_USER, sk.as_ptr(), vn.as_ptr(), flags, std::ptr::null_mut(), buf.as_mut_ptr() as *mut std::ffi::c_void, &mut bytes) };
+        if rc2 != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = OsString::from_wide(&buf[..len]).to_string_lossy().trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    };
+
+    let server = read_str("ProxyServer")?;
+    let bypass = read_str("ProxyOverride").unwrap_or_default();
+    Some((server, bypass))
+}
+
+#[cfg(not(windows))]
+fn windows_system_proxy_raw() -> Option<(String, String)> {
+    None
+}
+
+/// Windows system proxy translated for child process environment (`(https_proxy, http_proxy, no_proxy_entries)`).
+/// Returns `None` when disabled, non-Windows, or no HTTP/HTTPS proxy is configured.
+pub(crate) fn windows_system_proxy_for_env() -> Option<(Option<String>, Option<String>, Vec<String>)> {
+    let (server, bypass) = windows_system_proxy_raw()?;
+    let https_p = parse_windows_proxy_server(&server, "https");
+    let http_p = parse_windows_proxy_server(&server, "http");
+    if https_p.is_none() && http_p.is_none() {
+        return None;
+    }
+    Some((https_p, http_p, windows_override_to_no_proxy(&bypass)))
+}
+
+fn has_env_proxy(scheme: &str) -> bool {
+    let names: &[&str] = if scheme.eq_ignore_ascii_case("https") {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    names.iter().any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+}
+
+fn resolved_windows_updater_proxy(target_url: &str) -> Option<tauri::Url> {
+    let parsed: tauri::Url = target_url.parse().ok()?;
+    let host = parsed.host_str()?;
+    let scheme = parsed.scheme();
+    if has_env_proxy(scheme) {
+        return None;
+    }
+    let env_no_proxy = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("no_proxy").ok())
+        .unwrap_or_default();
+    if proxy_bypassed(host, &env_no_proxy) {
+        return None;
+    }
+    let (server, bypass) = windows_system_proxy_raw()?;
+    if proxy_bypassed(host, &bypass) {
+        return None;
+    }
+    parse_windows_proxy_server(&server, scheme)?.parse().ok()
+}
+
+fn updater_for(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    let override_url = endpoint_override();
+    let target = override_url.as_deref().unwrap_or("https://github.com");
+    let target_is_loopback = target
+        .parse::<tauri::Url>()
+        .ok()
+        .and_then(|u| u.host_str().map(|h| proxy_bypassed(h, "")))
+        .unwrap_or(false);
+    let mut builder = app.updater_builder();
+    if let Some(ref url) = override_url {
+        let url: tauri::Url = url.parse().map_err(|e| format!("bad update endpoint: {e}"))?;
+        builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
+    }
+    if target_is_loopback {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_url) = resolved_windows_updater_proxy(target) {
+        builder = builder.proxy(proxy_url);
+    }
+    builder.build().map_err(|e| e.to_string())
 }
 
 async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
@@ -923,5 +1157,41 @@ mod tests {
         assert_eq!((value["from"].as_str(), value["to"].as_str()), (Some("0.2.33"), Some("0.2.34")));
         assert!(value["reason"].as_str().unwrap().contains("4551") && value["at"].as_u64().unwrap() > 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_proxy_server_parser_handles_plain_and_per_protocol_entries() {
+        assert_eq!(parse_windows_proxy_server("127.0.0.1:7890", "https").as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080", "https").as_deref(),
+            Some("http://127.0.0.1:8443")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:8443", "http").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890", "https").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(parse_windows_proxy_server("socks=127.0.0.1:1080", "https"), None);
+        assert_eq!(parse_windows_proxy_server("socks5://127.0.0.1:1080", "https"), None);
+        assert_eq!(parse_windows_proxy_server("", "https"), None);
+    }
+
+    #[test]
+    fn proxy_bypass_honors_loopback_local_and_wildcards() {
+        assert!(proxy_bypassed("127.0.0.1", ""));
+        assert!(proxy_bypassed("localhost", ""));
+        assert!(proxy_bypassed("::1", ""));
+        assert!(proxy_bypassed("intranet", "<local>"));
+        assert!(!proxy_bypassed("github.com", "<local>"));
+        assert!(proxy_bypassed("api.github.com", "*.github.com;*.internal"));
+        assert!(proxy_bypassed("github.com", ".github.com"));
+        assert!(!proxy_bypassed("huggingface.co", "*.github.com;<local>"));
+        assert_eq!(
+            windows_override_to_no_proxy("localhost;127.0.0.1;*.corp.local;<local>"),
+            vec!["localhost", "127.0.0.1", ".corp.local"]
+        );
     }
 }
