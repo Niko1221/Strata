@@ -434,7 +434,7 @@ def convert_qwen4_selector(data_dir: str | Path, *, progress: Progress | None = 
 
 
 def _drafter_file_urls(base_url: str | None, default_hf_base: str, name: str) -> list[str]:
-    """Candidate URLs for one pinned DFlash2 source file: explicit `base_url` as-is; otherwise honor ModelScope (with HF fallback) and HF_ENDPOINT."""
+    """Candidate URLs for one pinned DFlash2 source file: explicit `base_url` as-is; otherwise defer to download_source mirror ordering."""
     if base_url is not None:
         return [base_url + name]
     canonical = default_hf_base + name
@@ -442,9 +442,6 @@ def _drafter_file_urls(base_url: str | None, default_hf_base: str, name: str) ->
         from tools import download_source as _ds
         return _ds.picture_urls([canonical])
     except Exception:                                    # noqa: BLE001
-        hf = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
-        if hf and canonical.startswith(drafting.HF_DEFAULT + "/"):
-            return [hf + canonical[len(drafting.HF_DEFAULT):]]
         return [canonical]
 
 

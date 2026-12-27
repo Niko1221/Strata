@@ -3678,11 +3678,31 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
                     if st.finished(cur):
                         raise _Resume()
                     # Without an end game a read of 1 MiB waits until all of it is there: a connection at 30 KB/s holds the call for
-                    # half a minute.  While the tail is read, read1 gives what has arrived, so a finished piece is seen at once.
-                    read = getattr(r, "read1", r.read) if st.tail else r.read
-                    b = read(min(1 << 20, cur_end - pos))
-                    if not b:
-                        raise IOError("the connection closed early")
+                    # half a minute.  While the tail is read, read1 gives what has arrived, so a finished piece is seen at once;
+                    # coalesce small TLS records to >=256 KiB (or 0.5 s) before writing so FUSE/Windows filesystems do not open+write+close per packet.
+                    need = min(1 << 20, cur_end - pos)
+                    if st.tail:
+                        buf = bytearray()
+                        read1 = getattr(r, "read1", r.read)
+                        buf_t0 = st.clock()
+                        while len(buf) < need:
+                            if st.stop.is_set():
+                                return
+                            if st.finished(cur):
+                                raise _Resume()
+                            chunk = read1(need - len(buf))
+                            if not chunk:
+                                if buf:
+                                    break
+                                raise IOError("the connection closed early")
+                            buf.extend(chunk)
+                            if len(buf) >= (256 << 10) or st.clock() - buf_t0 >= 0.5:
+                                break
+                        b = bytes(buf)
+                    else:
+                        b = r.read(need)
+                        if not b:
+                            raise IOError("the connection closed early")
                     if st.stop.is_set():                                           # the download ended while this read waited: its bytes are no longer wanted
                         return
                     try:
