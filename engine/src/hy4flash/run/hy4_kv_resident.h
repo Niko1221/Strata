@@ -169,10 +169,10 @@ inline KvResidentDecision plan_kv_resident(double eff_vram_gib, int max_ctx, boo
 
     const double full_kv_gib = static_cast<double>(d.full_host_bytes) / 1073741824.0;
     // Engage OOTB on tight VRAM discrete cards at >= 128K context:
-    //   - full sparse KV+idx >= 18% of effective VRAM (e.g. 8-12 GB @ 128K, 16-24 GB @ 256K, 32 GB @ 512K+)
-    //   - or <= 16.5 GiB discrete card at >= 128K where full KV >= 1.25 GiB (leaves VRAM for hot experts!)
+    //   - full sparse KV+idx >= 18% of effective VRAM (e.g. 8 GB @ 128K even with Q8 KV, 12-16 GB @ 256K, 32 GB @ 512K+)
+    //   - or FP16 KV on <= 16.5 GiB discrete card at >= 128K (Q8_0 KV = 1.81 GiB fits in 12-16 GB VRAM via L3 elastic KV!)
     const bool vram_tight = (full_kv_gib >= 0.18 * eff_vram_gib) ||
-                            (eff_vram_gib <= 16.5 && full_kv_gib >= 1.25);
+                            (!kv_q8 && eff_vram_gib <= 16.5 && full_kv_gib >= 1.25);
     if (!vram_tight) {
         d.reason = "vram sufficient (using L3 elastic KV)";
         return d;

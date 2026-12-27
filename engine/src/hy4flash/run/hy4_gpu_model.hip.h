@@ -494,10 +494,14 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     const bool host_embed = !getenv("HY4_EMBED_VRAM") && (total < (48ull << 30));
     if (host_embed && trunk > 0.5) trunk -= 0.38;
     // Compressed Q8 MLA KV cache (656 B/slot vs 1152 B/slot FP16, lossless FP16 RoPE):
-    // Available via --kv q8 / HY4_KV_Q8=1 (saves 780 MiB at 128K); default remains lossless FP16.
+    // Auto-select Q8_0 KV on tight discrete cards (<= 18 GiB) at >= 64K context so 12-16 GB cards
+    // keep full 128K KV in VRAM via L3 elastic KV (6x faster than PCIe host-mapped KV above 8K).
     bool kv_q8 = false;
     if (getenv("HY4_KV_Q8")) {
         kv_q8 = atoi(getenv("HY4_KV_Q8")) != 0;
+    } else if (!gpu_is_uma() && eff_tot <= 18.0 && max_ctx >= 65536) {
+        kv_q8 = true;
+        hy4_setenv("HY4_KV_Q8", "1", 1);
     }
     const double kv_row_b = kv_q8 ? 656.0 : 1152.0;
     // Plan explicit or OOTB auto --kv-resident <cells> (authoritative full-ctx pinned host KV + hot VRAM window).
