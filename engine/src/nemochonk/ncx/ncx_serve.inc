@@ -110,6 +110,15 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
         e.mtp.mpos = (int)c.toks.size() - 1;
         e.mtp.mpos_lo = std::min(e.mtp.mpos, std::max(e.mtp.mpos_lo, e.mtp.ring_max_written - e.mtp.W_mtp));
     }
+    if (e.kv_stream_on) {
+        // Rewinding pos to an earlier checkpoint invalidates any hot-cached KV entries from positions >= new pos.
+        for (auto& l : e.L) {
+            if (l.mixer == 2 && l.dsa.kv_stream.hot_cache_engaged) {
+                l.dsa.kv_stream.reset_hot_cache(e.st);
+                l.dsa.kv_stream.hot_cache_engaged = true;
+            }
+        }
+    }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
 }
@@ -207,13 +216,22 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     const size_t ikc16_b = e.sm120_idx_on ? ikc_b : 0u;
     const size_t lb = kc_b + vc_b + ikc_b + ks_b + vs_b + ikc16_b;
     p.dsa_kv.resize(n_dsa * lb);
+    if (e.kv_stream_on) CK(cudaStreamSynchronize(e.st));
     size_t off = 0;
     for (const auto& l : e.L) {
         if (l.mixer != 2) continue;
         uint8_t* b = p.dsa_kv.data() + off;
-        CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
-        CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+        if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
+            // Authoritative streamed KV already lives in contiguous host VA [0, len) across lazy chunks;
+            // plain std::memcpy avoids cudaMemcpyDeviceToHost invalid-argument across separate cudaHostRegister regions.
+            std::memcpy(b, l.dsa.kv_stream.h_kc, kc_b);
+            std::memcpy(b + kc_b, l.dsa.kv_stream.h_vc, vc_b);
+            std::memcpy(b + kc_b + vc_b, l.dsa.kv_stream.h_ikc, ikc_b);
+        } else {
+            CK(cudaMemcpyAsync(b, l.dsa.kc, kc_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + kc_b, l.dsa.vc, vc_b, cudaMemcpyDeviceToHost, e.st));
+            CK(cudaMemcpyAsync(b + kc_b + vc_b, l.dsa.ikc, ikc_b, cudaMemcpyDeviceToHost, e.st));
+        }
         size_t xoff = kc_b + vc_b + ikc_b;
         if (use_planar && l.dsa.ks && l.dsa.vs) {
             CK(cudaMemcpyAsync(b + xoff, l.dsa.ks, ks_b, cudaMemcpyDeviceToHost, e.st));
@@ -261,7 +279,10 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
             return false;
         }
     }
-    if (e.kv_stream_on) e.ensure_kv_host_for(pc);
+    if (e.kv_stream_on && !e.ensure_kv_host_for(pc, /*fatal=*/false)) {
+        std::fprintf(stderr, "[ncx] streamed KV: host pin failed restoring %d tokens\n", pc);
+        return false;
+    }
     e.kv_ensure(pc);
     const bool use_planar = e.sm120_kv_planar;
     const size_t kv_rb = use_planar ? (size_t)ATT_HD : nc_kv_row_bytes(ATT_HD, e.kv_type);
@@ -284,9 +305,15 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     for (auto& l : e.L) {
         if (l.mixer != 2) continue;
         const uint8_t* b = p.dsa_kv.data() + off;
-        CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
-        CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
+        if (e.kv_stream_on && l.dsa.kv_stream.h_kc) {
+            std::memcpy(l.dsa.kv_stream.h_kc, b, copy_kc_b);
+            std::memcpy(l.dsa.kv_stream.h_vc, b + saved_kc_b, copy_vc_b);
+            std::memcpy(l.dsa.kv_stream.h_ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b);
+        } else {
+            CK(cudaMemcpyAsync(l.dsa.kc, b, copy_kc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.vc, b + saved_kc_b, copy_vc_b, cudaMemcpyHostToDevice, e.st));
+            CK(cudaMemcpyAsync(l.dsa.ikc, b + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, e.st));
+        }
         size_t xoff = saved_kc_b + saved_vc_b + saved_ikc_b;
         if (use_planar && l.dsa.ks && l.dsa.vs) {
             CK(cudaMemcpyAsync(l.dsa.ks, b + xoff, copy_ks_b, cudaMemcpyHostToDevice, e.st));
@@ -971,8 +998,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
         // ---- prefill ----
         const int n = (int)ids.size();
-        // P08: check elastic KV capacity upfront and return ERR context_memory instead of exiting the engine process.
-        if (e.kv_elastic && !e.ensure_kv_for(n)) {
+        // P08: check elastic/streamed KV capacity upfront and return ERR context_memory instead of exiting the engine process.
+        if ((e.kv_elastic && !e.ensure_kv_for(n)) || (e.kv_stream_on && !e.ensure_kv_host_for(n, /*fatal=*/false))) {
             e.reset();
             e.mtp.reset_ring(0);
             live.clear();

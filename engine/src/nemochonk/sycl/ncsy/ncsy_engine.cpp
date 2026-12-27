@@ -584,7 +584,15 @@ void Engine::load(const Opts& op) {
     double budget = fg > 0 ? fg - o.reserve_gib : 20.0;
     if (o.pool_gib >= 0) budget = std::min(budget, o.pool_gib);
     if (o.vram_gib > 0) budget = std::min(budget, o.vram_gib - tracked_bytes / 1073741824.0);
-    std::fprintf(stderr, "[ncsy] VRAM free %.2f GiB after trunk+state+buffers (tracked %.2f GiB); expert pool budget %.2f GiB\n", fg, tracked_bytes / 1073741824.0, budget);
+    {
+        // Enforce safe physical VRAM cap during kv_grow_ensure() / restore_trimmed_expert_chunks() even when
+        // o.vram_gib == 0 OOTB (on Windows WDDM, aligned_alloc_device silently spills into shared RAM instead of throwing!).
+        const double phys_cap_gib = std::max(0.0, tracked_bytes / 1073741824.0 + std::max(0.0, fg - o.reserve_gib));
+        const double eff_cap_gib = (o.vram_gib > 0.0) ? std::min(o.vram_gib, phys_cap_gib) : phys_cap_gib;
+        vram_cap_bytes = static_cast<size_t>(eff_cap_gib * 1073741824.0);
+    }
+    std::fprintf(stderr, "[ncsy] VRAM free %.2f GiB after trunk+state+buffers (tracked %.2f GiB, cap %.2f GiB); expert pool budget %.2f GiB\n",
+                 fg, tracked_bytes / 1073741824.0, vram_cap_bytes / 1073741824.0, budget);
 
     // Lossless R4 VRAM-headroom upgrade for whole GGUF MoE layers when 100% of experts fit in VRAM with spare headroom!
     if (is_gguf && !ents.empty() && budget > 0.1 && !std::getenv("NCSY_NO_R4") && !(o.vram_gib > 0.0 && o.vram_gib <= 14.0)) {
@@ -1303,7 +1311,7 @@ void Engine::restore_trimmed_expert_chunks() {
     for (size_t ci = 0; ci < exp_pool_chunks.size(); ++ci) {
         ExpPoolChunk& c = exp_pool_chunks[ci];
         if (!c.trimmed) continue;
-        if (o.vram_gib > 0.0 && (tracked_bytes + c.bytes) > static_cast<size_t>(o.vram_gib * 1073741824.0)) {
+        if (vram_cap_bytes > 0 && (tracked_bytes + c.bytes) > vram_cap_bytes) {
             any_still_trimmed = true;
             continue;
         }
@@ -1457,7 +1465,7 @@ bool Engine::kv_grow_ensure(int need_cells) {
     qc.wait();
 
     auto alloc_dev_arr = [&](size_t bytes) -> uint16_t* {
-        while (o.vram_gib > 0.0 && (tracked_bytes + bytes) > static_cast<size_t>(o.vram_gib * 1073741824.0)) {
+        while (vram_cap_bytes > 0 && (tracked_bytes + bytes) > vram_cap_bytes) {
             if (!trim_one_expert_chunk()) break;
         }
         for (;;) {

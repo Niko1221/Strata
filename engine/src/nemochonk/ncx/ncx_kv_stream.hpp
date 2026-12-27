@@ -178,8 +178,10 @@ inline KvStreamDecision kv_stream_plan(double budget_gib, int max_ctx, size_t kv
     }
     if (max_ctx < 131072 || budget_gib <= 0.0) return d;
     const double full_kv_gib = (double)d.full_host_bytes / 1073741824.0;
-    // Engage OOTB when full KV would consume >= 18% of VRAM (or >= 1.25 GiB on <= 24.5 GiB cards)
-    const bool vram_tight = (full_kv_gib >= 0.18 * budget_gib) || (budget_gib <= 24.5 && full_kv_gib >= 1.25);
+    // Engage OOTB when full KV would consume >= 18% of VRAM (or >= 1.25 GiB on <= 8.5 GiB cards).
+    // On 12-24 GB cards at 128K, full BF16 DSA KV is only 1.25 GiB (5-10% of VRAM) and runs at full VRAM
+    // speed via --kv-grow elastic VMM; 512K-1M on 24 GB (21-42%) and 256K-1M on 12 GB (21-85%) still auto-engage.
+    const bool vram_tight = (full_kv_gib >= 0.18 * budget_gib) || (budget_gib <= 8.5 && full_kv_gib >= 1.25);
     if (!vram_tight) return d;
     // Require comfortable host pinned headroom (full KV + 2 GiB safety margin)
     if (host_pin_cap < d.full_host_bytes + (2ull << 30)) {
@@ -410,6 +412,69 @@ struct KvStreamLayer {
         return (size_t)pinned_cells * (2u * kv_rb + 256u);
     }
 
+    /// Chunk-boundary-safe async H2D copy from authoritative pinned host [cell0, cell0 + count) to contiguous device buffers.
+    /// Splits at kKvLazyChunkCells boundaries when lazy_host is active so every DMA stays within one registered region.
+    void copy_host_to_dev(int cell0, int count, void* d_k, void* d_v, void* d_ik, cudaStream_t st) const {
+        if (count <= 0 || cell0 < 0 || cell0 >= max_ctx) return;
+        const int end = std::min(max_ctx, cell0 + count);
+        int cur = cell0;
+        while (cur < end) {
+            const int chunk_end = lazy_host ? (((cur / kKvLazyChunkCells) + 1) * kKvLazyChunkCells) : end;
+            const int n = std::min(end, chunk_end) - cur;
+            const size_t h_koff = (size_t)cur * kv_rb;
+            const size_t h_ikoff = (size_t)cur * 256u;
+            const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
+            const size_t d_ikoff = (size_t)(cur - cell0) * 256u;
+            if (d_k) {
+                cudaMemcpyAsync(static_cast<uint8_t*>(d_k) + d_koff,
+                                static_cast<const uint8_t*>(h_kc) + h_koff,
+                                (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
+            }
+            if (d_v) {
+                cudaMemcpyAsync(static_cast<uint8_t*>(d_v) + d_koff,
+                                static_cast<const uint8_t*>(h_vc) + h_koff,
+                                (size_t)n * kv_rb, cudaMemcpyHostToDevice, st);
+            }
+            if (d_ik) {
+                cudaMemcpyAsync(static_cast<uint8_t*>(d_ik) + d_ikoff,
+                                static_cast<const uint8_t*>(h_ikc) + h_ikoff,
+                                (size_t)n * 256u, cudaMemcpyHostToDevice, st);
+            }
+            cur += n;
+        }
+    }
+
+    /// Chunk-boundary-safe async D2H copy from contiguous device buffers to authoritative pinned host [cell0, cell0 + count).
+    void copy_dev_to_host(int cell0, int count, const void* d_k, const void* d_v, const void* d_ik, cudaStream_t st) const {
+        if (count <= 0 || cell0 < 0 || cell0 >= max_ctx) return;
+        const int end = std::min(max_ctx, cell0 + count);
+        int cur = cell0;
+        while (cur < end) {
+            const int chunk_end = lazy_host ? (((cur / kKvLazyChunkCells) + 1) * kKvLazyChunkCells) : end;
+            const int n = std::min(end, chunk_end) - cur;
+            const size_t h_koff = (size_t)cur * kv_rb;
+            const size_t h_ikoff = (size_t)cur * 256u;
+            const size_t d_koff = (size_t)(cur - cell0) * kv_rb;
+            const size_t d_ikoff = (size_t)(cur - cell0) * 256u;
+            if (d_k) {
+                cudaMemcpyAsync(static_cast<uint8_t*>(h_kc) + h_koff,
+                                static_cast<const uint8_t*>(d_k) + d_koff,
+                                (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
+            }
+            if (d_v) {
+                cudaMemcpyAsync(static_cast<uint8_t*>(h_vc) + h_koff,
+                                static_cast<const uint8_t*>(d_v) + d_koff,
+                                (size_t)n * kv_rb, cudaMemcpyDeviceToHost, st);
+            }
+            if (d_ik) {
+                cudaMemcpyAsync(static_cast<uint8_t*>(h_ikc) + h_ikoff,
+                                static_cast<const uint8_t*>(d_ik) + d_ikoff,
+                                (size_t)n * 256u, cudaMemcpyDeviceToHost, st);
+            }
+            cur += n;
+        }
+    }
+
     bool init(int ctx, int resident_cells, size_t kv_row_bytes, size_t* vram_acct, size_t* host_acct) {
         release();
         max_ctx = ctx;
@@ -576,15 +641,11 @@ struct KvStreamStage {
     /// Stream-ordered bulk DMA unstage from one-layer VRAM stage [0, T) to authoritative pinned host [p0, p0 + T),
     /// plus D2D mirror of any rows within [0, resident_cells) while in prefix mode (!hot_cache_engaged).
     void unstage_to_host(const KvStreamLayer& dst, int p0, int T, cudaStream_t st) const {
-        const size_t kb = (size_t)T * kv_rb;
-        const size_t ikb = (size_t)T * 256u;
-        const size_t off_k = (size_t)p0 * kv_rb;
-        const size_t off_ik = (size_t)p0 * 256u;
-        cudaMemcpyAsync(static_cast<uint8_t*>(dst.h_kc) + off_k, d_kc, kb, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(static_cast<uint8_t*>(dst.h_vc) + off_k, d_vc, kb, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(static_cast<uint8_t*>(dst.h_ikc) + off_ik, d_ikc, ikb, cudaMemcpyDeviceToHost, st);
+        dst.copy_dev_to_host(p0, T, d_kc, d_vc, d_ikc, st);
         if (!dst.hot_cache_engaged && p0 < dst.res_cells) {
             const int rT = std::min(T, dst.res_cells - p0);
+            const size_t off_k = (size_t)p0 * kv_rb;
+            const size_t off_ik = (size_t)p0 * 256u;
             const size_t rkb = (size_t)rT * kv_rb;
             const size_t rikb = (size_t)rT * 256u;
             cudaMemcpyAsync(static_cast<uint8_t*>(dst.d_res_kc) + off_k, d_kc, rkb, cudaMemcpyDeviceToDevice, st);
