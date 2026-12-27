@@ -457,8 +457,7 @@ html[data-motion='reduced'] .task-tree-row[data-leaving] { opacity: 0; }
 .settings-dialog .settingsindex__item { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 12px; text-align: left; border-radius: var(--st-r-md); }
 .settings-dialog .settingsindex__item[aria-selected='true'] { background: var(--st-surface-2); color: var(--st-ink); font-weight: 600; }
 .settings-pane { min-height: 0; overflow: auto; scrollbar-gutter: stable; padding-right: 6px; }
-.enginechip__family { position: relative; width: 24px; height: 24px; display: grid; place-items: center; flex: none; color: var(--st-icon); }
-.enginechip .enginechip__family .enginechip__dot { position: absolute; right: -1px; bottom: -1px; width: 6px; height: 6px; box-shadow: 0 0 0 2px var(--st-surface); }
+.enginechip__family { width: 24px; height: 24px; display: grid; place-items: center; flex: none; color: var(--st-icon); }
 @media (max-width: 600px) {
   .dialog-layer:has(.settings-dialog) { padding: 16px; }
   .dialog-surface.settings-dialog { height: calc(100dvh - 32px); max-height: calc(100dvh - 32px); }

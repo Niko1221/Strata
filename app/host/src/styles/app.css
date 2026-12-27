@@ -1383,15 +1383,20 @@ button {
 /* The model chip keeps its dot but loses the pill: a bordered box holding one
    small circle read as a broken button rather than a status light. */
 .app[data-rail='true'] .enginechip {
+  position: relative;
   border: 0;
   background: transparent;
 }
 .app[data-rail='true'] .enginechip:hover {
   background: var(--st-surface-2);
 }
+.app[data-rail='true'] .enginechip__text {
+  display: contents;
+}
 .app[data-rail='true'] .enginechip__dot {
-  width: 10px;
-  height: 10px;
+  position: absolute;
+  inset-inline-end: 6px;
+  bottom: 6px;
 }
 
 /* The expanded rail spaces its groups by 20px, and the workspace block adds an
@@ -1528,8 +1533,10 @@ button {
   background: var(--st-accent-tint);
 }
 .enginechip__dot {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
+  align-self: center;
+  box-shadow: 0 0 0 2px var(--st-surface);
   border-radius: 50%;
   flex: none;
   background: var(--st-ink-muted);
@@ -1550,11 +1557,12 @@ button {
 .enginechip__text {
   min-width: 0;
   flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 8px;
 }
 .enginechip__title {
+  grid-column: 1 / -1;
   font-size: var(--st-fs-sm);
   font-weight: 700;
   color: var(--st-ink);
