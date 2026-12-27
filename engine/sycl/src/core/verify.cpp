@@ -45,6 +45,8 @@
 #include "strata/kernels/router_top10.hpp"
 #include "router_projection.hpp"
 #include "../kernels/qwen4_moe_down.hpp"
+#include "../kernels/qwen4_ple_window.hpp"
+#include "../kernels/qwen4_qsa_prepare.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -1631,6 +1633,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             const bool ple_batch_kv = ple_batch_env && dec_batch && n > 1 && ss.ple.w.key_bf16 != nullptr &&
                                       ss.ple.w.value_bf16 != nullptr && ple_native_bf16_enabled() &&
                                       ple_native_postops_enabled();
+            const bool multi_write = dec_batch && !g_no_multi_gr && n > 1;
+            const bool ple_window = ple_batch_kv && multi_write && hist_snap_ && cs->is_in_order() && !batch_rec_ && tb == 0 && n == T && n <= 8 &&
+                HC == 4 && N == 2048 && HS == kernels::ple_window::history && !std::getenv("STRATA_MMVF_ROWS") &&
+                qwen4_bmg::dense_gdn() && qwen4_ple_window_supported(cs) && strata::kqp_b70::enabled(cs->get_device());
             // S25 (STRATA_PLE_BATCH=1): the key and value projections depend only on each row's n-gram embedding, so
             // the group's rows run through the multi-row forms of the same kernels (the weights read once); every
             // row's arithmetic is the single-row call's. The history-dependent rest stays row by row.
@@ -1638,7 +1644,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
             PleWeights pw = ss.ple.w;
             const bool nkey = pw.key_native_data != nullptr && pw.key_bf16 == nullptr;
             const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
-            if (ple_batch_kv) {
+            if (ple_window) {
+                kernels::ple_window::project_rows(*cs, n, ple_, ss.ple.w, xn_, z_);
+            } else if (ple_batch_kv) {
                 try {
                     bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
                                               xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
@@ -1665,9 +1673,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 }
             }
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (STRATA_NO_MULTI_GR=1: per token)
-            const bool multi_write = dec_batch && !g_no_multi_gr && n > 1;
             if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
-            for (int t = tb; t < te; ++t) {
+            if (ple_window) {
+                kernels::ple_window::apply(*cs, n, xn_, z_, R_, ss.ple.hist, hist_snap_,
+                                           nullptr, ss.ple.w);
+            } else for (int t = tb; t < te; ++t) {
                 if (batched) { pw.pre_key = ple_key_ + (size_t) t * NG_HC_DIM; pw.pre_value = ple_val_ + t * N; }
                 if (!multi_write) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                 PleOut po;
@@ -1916,17 +1926,43 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (STRATA_DEC_BATCH=0: token by token)
-                const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && !st.kv_q4;
+                // A one-row resident window can issue the same independent Q/K/V and
+                // index projections, including the linear append at its single position.
+                const bool one_qsa = n == 1 && T == 1 && G == 1 && !prof_on_ && !batch_rec_ &&
+                    qwen4_bmg::qsa() && qwen4_bmg::resident() && strata::kqp_b70::enabled(cs->get_device()) &&
+                    qwen4_bmg::verify(cs->get_device()) && N == 2048 && NH == 16 && NKV == 2 && HD == 256 &&
+                    st.kv_int8 && !st.kv_hybrid && !st.kv_rot;
+                const bool qb = dec_batch && (n > 1 || one_qsa) && native_qsa_enabled() && native_rope_enabled() && !st.kv_q4;
                 if (!q8_attn) native_quantize_q8_1(xm, xq_, (int) N, n, cs);
-                if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, cs);
-                else for (int t = tb; t < te; ++t)
-                    bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
-                stamp(l, 7, grp);
                 auto* k_rows = kcur_ + tb * NKV * HD;
                 auto* v_rows = vcur_ + tb * NKV * HD;
-                bool kv_paired = false;
+                const bool pair_index = qb && !prof_on_ && !batch_rec_ && N == 2048 && ID == 128 && IQ == 4 &&
+                    strata::kqp_b70::enabled(cs->get_device());
+                Qwen4IndexPair index{xm, static_cast<const uint16_t*>(wik->data), static_cast<const uint16_t*>(wiq->data),
+                                     idx_raw + tb * ID, qidx_ + tb * IQ * ID};
+                bool kv_paired = false, qkv_ready = false, paired_index = false;
 #if defined(STRATA_Q4S_BMG_AOT)
-                kv_paired = pair_q8(wk, wv, k_rows, v_rows, int(NKV * HD), int(NKV * HD));
+                if (qb && !prof_on_ && !batch_rec_ && N == 2048 && NH == 16 && NKV == 2 && HD == 256 &&
+                    wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {
+                    auto project = [&](const Qwen4IndexPair* pair) {
+                        return qwen4_q8_qkv(wq->native_data, wk->native_data, wv->native_data, xq_,
+                                            qfull_ + tb * NH * 2 * HD, k_rows, v_rows, n, cs, pair);
+                    };
+                    paired_index = pair_index && project(&index);
+                    qkv_ready = paired_index || project(nullptr);
+                }
+#endif
+                if (pair_index && !paired_index)
+                    paired_index = qwen4_indexer_pair(xm, index.key, index.query, index.k, index.q, n, cs);
+                if (qb) {
+                    if (!paired_index)
+                        bf16_gemv_fp32_mmvf_multi(xm, N, static_cast<const uint16_t*>(wik->data),
+                                                  idx_raw + tb * ID, ID, N, ID, n, cs);
+                } else for (int t = tb; t < te; ++t)
+                    bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
+                stamp(l, 7, grp);
+#if defined(STRATA_Q4S_BMG_AOT)
+                kv_paired = qkv_ready || pair_q8(wk, wv, k_rows, v_rows, int(NKV * HD), int(NKV * HD));
 #endif
                 if (!kv_paired && !(qwen4_bmg::qsa() && wk->native_type == 8 && wv->native_type == 8 &&
                       native_q8_0_packed_pair(wk->native_data, wv->native_data, xq_, k_rows, v_rows,
@@ -1934,7 +1970,25 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     native_mmvq(wk->native_type, wk->native_data, xq_, k_rows, (int)N, (int)(NKV * HD), n, cs);
                     native_mmvq(wv->native_type, wv->native_data, xq_, v_rows, (int)N, (int)(NKV * HD), n, cs);
                 }
-                if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
+                // The first group has consecutive positions from stage_inputs. Append up to
+                // two index blocks in parallel with Q/K norm, RoPE, KV writes and rollback snapshot.
+                const bool prepared = qkv_ready && paired_index && fuse_nr && n == T && n <= 8 &&
+                    tb == 0 && G == 1 && !ep_on() && !g_no_batch_kv &&
+                    s.idx_block == 4 && s.page_size == 4 && s.n_rot == 64 && !st.kv_rot && !st.kv_hybrid &&
+                    st.kv_mode == 0 && st.kv_int8 && !st.host.present() && st.page_table && st.k_q && st.v_q &&
+                    st.k_scale && st.v_scale && st.idx_tail && st.idx_dead && st.idx_pooled && st.idx_block_pos &&
+                    st.max_cells > 0 && st.max_cells <= INT32_MAX;
+                if (prepared) {
+                    const kernels::qwen4_stage::Rows input{
+                        qfull_, kcur_, vcur_, qcur_, qidx_,
+                        static_cast<const float*>(wqn->data), static_cast<const float*>(wkn->data),
+                        static_cast<const float*>(wiqn->data), pos_, pos_k, pos_i,
+                        step_ + kStepPos, kStepCount,
+                        st.page_table, st.k_q, st.v_q, st.k_scale, st.v_scale, st.idx_tail, tail_snap_ + size_t(qi) * TS};
+                    const kernels::qwen4_stage::Linear linear{idx_raw, static_cast<const float*>(wikn->data),
+                        st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, int(st.max_cells)};
+                    kernels::qwen4_stage::prepare(cs, n, input, rope_scaling(), EPS, linear);
+                } else if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
@@ -1954,15 +2008,14 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         if (t == tb || brow_[t] != brow_[t - 1])
                             copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
                                              slot_ss(t).qsa_states[qi].idx_tail, TS, cs);
-                } else
-                if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
+                } else if (!prepared && grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
                 // #783 PR-d (stuchapin909): the window's K/V cells in one launch per pool instead of one per token
                 if (batch_rec_ && b70_indirect_batch_ && !g_no_batch_kv) {
                     kv_append_q8_batch_indirect(slot_qsa_d_, (int) slots_.size(), (int) qi, (int) nQall,
                                                 d_brow_ + tb, n, step_ + tb * kStepCount, kStepCount,
                                                 kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
                                                 (int) (NKV * HD), s, cs);
-                } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                } else if (!prepared && dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
@@ -1981,8 +2034,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
                                            kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
-                } else
-                for (int t = tb; t < te; ++t) {
+                } else if (!prepared) for (int t = tb; t < te; ++t) {
                     const QsaState& st = slot_ss(t).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
                     const int32_t* step_t = step_ + t * kStepCount;
                     if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
@@ -2008,12 +2060,12 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                                                       meta, n, idx_raw + tb * ID, step_ + tb * kStepCount, kStepCount,
                                                       nullptr, 0, false, (const float*) wikn->data, EPS, s,
                                                       rope_scaling(), cs);
-                } else if (dec_batch && !g_no_batch_kv && !batch_rec_) {
+                } else if (!prepared && dec_batch && !g_no_batch_kv && !batch_rec_) {
                     const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
                     native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
                                                     n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                     rope_scaling(), cs);
-                } else {
+                } else if (!prepared) {
                     for (int t = tb; t < te; ++t) {
                         const QsaState& sx = slot_ss(t).qsa_states[qi];
                         const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
@@ -2023,9 +2075,10 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     }
                 }
                 stamp(l, 9, grp);
-                native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
-                            n, cs);
-                if (qb) {
+                if (!qkv_ready)
+                    native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                (int) (NH * 2 * HD), n, cs);
+                if (qb && !prepared) {
                     if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                         native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
                                                  qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS,
@@ -2049,10 +2102,11 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err) {
                     norm_rope(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH);
                     }
                     if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
+                    if (!paired_index)
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
                                               N, IQ * ID, n, cs);
                     norm_rope(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ);
-                } else {
+                } else if (!prepared) {
                 for (int t = tb; t < te; ++t) {
                     float* qc = qcur_ + t * NH * HD;
                     if (fuse_nr) {

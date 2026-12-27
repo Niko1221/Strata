@@ -522,6 +522,10 @@ to shortlist 1,024 tokens per draft row. It scores the shortlist with Q6_K. This
 draft proposals and acceptance counts. The target still verifies each proposal. The log reports
 `Qwen4 two-bit draft screening` when active. Without these buffers, the engine keeps the existing paths.
 
+On this path the engine groups PLE key and value projections across a verification window.
+It can combine the attention and index projections even for a single row. Setting
+`STRATA_BMG_MMVF_SG16=0` keeps the separate PLE projections.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.

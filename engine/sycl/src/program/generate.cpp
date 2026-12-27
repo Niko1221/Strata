@@ -10576,7 +10576,13 @@ int main(int argc, char **argv) try {
             ver.pack_qwen4_hc_weights(reserve, o.no_prefill_borrow);
             ver.pack_qwen4_decode_weights(reserve);
         }
-        if (strata::qwen4_bmg::resident()) strata::kernels::b60_build_dense_q8_caches();
+        if (strata::qwen4_bmg::resident()) {
+            bool planar = false;
+#ifdef STRATA_Q4S_BMG_AOT
+            planar = kqp_b70_slots && strata::qwen4_bmg::dense_gdn();
+#endif
+            strata::kernels::b60_build_dense_q8_caches(planar);
+        }
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good

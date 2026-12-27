@@ -5602,6 +5602,12 @@
      "line": 533,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/qwen4_packed_projection_parity.cpp",
+     "line": 572,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -5612,7 +5618,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/INTEL.md:516"
+   ],
    "status": "rollback",
    "owner": "sycl",
    "note": "Rollback switch (=0) for Battlemage SG16 matrix-vector kernel across Qwen4 dense shapes (default on).",
@@ -54173,8 +54181,20 @@
      "fn": "set_default_env"
     },
     {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 1599,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/kernels/cuda/native_bf16.dp.cpp",
      "line": 615,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_bf16.dp.cpp",
+     "line": 622,
      "backend": "sycl",
      "fn": "getenv"
     },

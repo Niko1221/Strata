@@ -836,7 +836,7 @@ version made it the default.
 | `STRATA_BMG_GGUF_DEV_I8` | on / off | Intel Arc | - | - |
 | `STRATA_BMG_GGUF_FUSED_GU` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_BMG_GGUF_KQ_PANELS` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
-| `STRATA_BMG_MMVF_SG16` | on / off | Intel Arc | - | - |
+| `STRATA_BMG_MMVF_SG16` | on / off | Intel Arc | - | [INTEL.md](INTEL.md) |
 | `STRATA_BW_DEEP_SPEC` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_BW_Q4_DF2` | text | NVIDIA and AMD | v0.2.29 | - |
 | `STRATA_CONVERT_THREADS` | number | NVIDIA and AMD | v0.2.17 | - |
