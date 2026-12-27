@@ -63,6 +63,18 @@ class PipeWrites(unittest.TestCase):
         with self.assertRaises(EngineDied):
             e._session_file("restore", "x.bin")
 
+    def test_close_writes_under_the_lock_and_releases_it(self):
+        e = engine()
+        held = []
+        e.proc.poll = lambda: None
+        e.proc.wait = lambda timeout=None: 0
+        e.proc.stdin.write = lambda text: held.append((text, e.wlock.locked()))
+        e.proc.stdout = io.StringIO()
+        e.pump, e.log = None, None
+        e.close()
+        self.assertEqual(held, [("STOP\nQUIT\n", True)])
+        self.assertFalse(e.wlock.locked())
+
     def test_the_line_still_goes_out_as_before(self):
         e = engine()
         e.lines.put("VRAM vram_free_mib=5 expert_slots=2")
