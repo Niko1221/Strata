@@ -1533,7 +1533,7 @@ void print_usage() {
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
-              << "                 [--conversation-cache-mib N] [--conversation-cache-min-free-mib N]\n"
+              << "                 [--conversation-cache-dir DIR --conversation-cache-disk-mib N] [--conversation-cache-mib N] [--conversation-cache-min-free-mib N]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1600,6 +1600,10 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--conversation-cache-dir" && i + 1 < argc) {
+                opts.conversation_cache_dir = argv[++i];
+            } else if (a == "--conversation-cache-disk-mib" && i + 1 < argc) {
+                opts.conversation_cache_disk_mib = std::max(0, std::stoi(argv[++i]));
             } else if (a == "--conversation-cache-mib" && i + 1 < argc) {
                 opts.conversation_cache_mib = std::max(0, std::stoi(argv[++i]));
             } else if (a == "--conversation-cache-min-free-mib" && i + 1 < argc) {
@@ -1759,6 +1763,11 @@ int main(int argc, char** argv) {
             }
         }
 
+        if ((!opts.conversation_cache_dir.empty()) != (opts.conversation_cache_disk_mib > 0) ||
+            (opts.conversation_cache_disk_mib > 0 && !opts.conversation_cache_mib)) {
+            throw std::runtime_error("Conversation SSD caching requires --conversation-cache-dir, "
+                                     "--conversation-cache-disk-mib and --conversation-cache-mib with positive budgets");
+        }
         GlimmerEngine engine(opts);
         if (opts.conversation_cache_mib > 0 && engine.runtime_info().conversation_cache_mib == 0) {
             std::cerr << "[glimmer] --conversation-cache-mib is not used: it needs the CUDA engine on one card, "

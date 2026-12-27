@@ -1438,6 +1438,21 @@ static void test_conversation_cache(const TempDir& tmp) {
         }
 
         if (kv == KvMode::Q4_1) {
+            // A and B together exceed RAM. The short prompt forces B to park
+            // before A is requested, so A must return from the SSD tier.
+            auto disk = opt;
+            disk.conversation_cache_mib = 3;
+            disk.conversation_cache_disk_mib = 16;
+            disk.conversation_cache_dir = (tmp.path / "conversation-cache").string();
+            {
+                GlimmerEngine tiered(disk);
+                (void)tiered.generate(a, 8, greedy, true, st);
+                (void)tiered.generate(b, 8, greedy, true, st);
+                (void)tiered.generate(conversation(16, 17), 1, greedy, true, st);
+                const auto from_disk = tiered.generate(a2, 8, greedy, true, st);
+                CHECK_TRUE(st.cached_tokens >= static_cast<int>(a.size()) && from_disk == want_a,
+                           "SSD restore must preserve the prefix and greedy output");
+            }
             // A (~2.0 MiB) and B (~1.6 MiB) each fit, but B cannot be parked while A is being restored.
             opt.conversation_cache_mib = 3;
             GlimmerEngine eng(opt);
