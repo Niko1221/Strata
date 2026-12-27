@@ -299,6 +299,7 @@ A third card (RTX 2080 Ti) made that pair slower: 68 / 90 tok/s decode.
 | `STRATA_SPLIT_OVERLAP=1` | 2x RX 7900 XTX, Swift 1.5 IQ3_XXS, 128K, median of 8 | code decode 53 -> 70.1 tok/s (one card ~70); prose 45 -> 55.9 (one card ~68) |
 | `STRATA_SPLIT_OVERLAP=1` | 2x RTX A4000, IQ3_XXS | +0.3% story, +2.1% code, -0.3% facts, inside the noise |
 | Two Tesla P40, layer split | community report, IQ2_XS (#1028), experimental | decode 19.6 tok/s on one card, 34.8 on both |
+| Layer split on two old Pascal cards | community report, GTX 1050 Ti 4 GB + GTX 970 3.5 GiB (no P2P, PCIe 2.0 x16 + x4), i5-2310, Qwen4 IQ2_S, `--layer-split 20 --kv q4_0` | (layer, expert) pairs resident 654 -> 4,402 of 10,240; decode 15.8 -> 19.3 cold / 17.6 -> 22.3 warm tok/s; prompt read -11% against one card. On that pair the layer split beat the helper cache (`--expert-cache-device1`) and the peer tier (`--peer-device`), which cost more than they gave: [report](bench-results/2026-12-27-community-gtx-1050ti-gtx-970-qwen4-35b-a3b/) |
 
 **Resident RAM mode on a split.** Measured on: RTX 4060 Ti (layers 0-19) + RTX 5080 (20-47), i9-14900KF, 32 GB RAM, Windows 11,
 Swift 1.5 IQ3_XXS, 160K context, four greedy prompts at a time, decode tok/s.
