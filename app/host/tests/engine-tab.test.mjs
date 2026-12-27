@@ -153,9 +153,9 @@ test('Models owns engine management, Settings links to it and keeps diagnostics'
 
 test('only eligible, unprotected packages offer removal', () => {
   const page = src('src/components/SettingsEngine.tsx');
-  assert.match(page, /!engine.active && engine.can_delete && !engine.protected/);
+  assert.match(page, /!engine\.active && engine\.can_delete && \(basic \|\| \(enabled && !engine\.protected && !!engine\.identity\)\)/);
   assert.match(page, /list\?\.policy_version === 1/);
-  assert.match(page, /engine.can_use && !engine.other_card/);
+  assert.match(page, /engine\.can_use && \(basic \|\| \(enabled && !engine\.other_card && !!engine\.identity\)\)/);
 });
 
 test('the engine catalogs: same keys and placeholders in nine languages, none still English, none in another catalog, and every sentence of the host is in them', () => {

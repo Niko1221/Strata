@@ -101,6 +101,15 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     if (action === 'check') return check();
     if (reservation || (queued && !waiting)) return fail('Cancel the queued switch first.');
     const { family, identity, revision, policy, whenIdle } = request ?? {};
+    if ((action === 'use' || action === 'remove') && identity == null) {
+      // A Control from before the version policy names an engine by its folder alone. It switches and deletes all the same, at once or not at all.
+      const { status, body: list } = await inventory();
+      if (status !== 200 || !list.available) return { status, body: list };
+      if (list.policy_version === 1) return fail('Choose an engine from the list.', 400);
+      const group = list.families.find(group => group.family === family);
+      if (!group || group.revision !== revision || !group.engines.some(e => e.folder === request.folder)) return fail('Engines or models changed. Review the versions again.');
+      return changeEngine(control, action, { family, folder: request.folder }, { modelsRunning: () => !idle(native.state()) || running(list) });
+    }
     if (!['use', 'remove', 'stage', 'compare'].includes(action) || !/^[a-f0-9]{64}$/.test(identity)) return fail('Choose an engine from the list.', 400);
     const response = await inventory();
     if (closed) return fail('Strata is closing.');

@@ -4,8 +4,6 @@ import { localeTag, tr } from '../lib/i18n';
 import { useNative } from '../lib/native';
 import { type EngineGroup, type EngineOffer, engineGroupTitle, engineMake, engineSize, modelsNeedingNewer, versionLess, useEngineList, type InstalledEngine } from '../lib/engines';
 import { api, ApiError } from '../lib/client';
-import { navigate } from '../lib/router';
-import { setSettingsSection } from '../lib/store';
 import { NativeProgress } from './NativeProgress';
 import { Btn, Dialog, ErrorNotice, Icon, Select } from './ui';
 
@@ -65,6 +63,8 @@ export function SettingsEngine() {
   const running = !!native?.instances.some(i => i.status !== 'error');
   const busy = jobsActive || running || !!list?.busy;
   const enabled = list?.policy_version === 1;
+  // An older Control switches and deletes engines too, but cannot wait for a model to end, compare or test them.
+  const basic = !!list?.available && !enabled;
   const disabled = pending || jobsActive || !!list?.queued || failed;
   const groups = list?.families ?? [];
   const count = groups.reduce((sum, g) => sum + g.engines.length, 0);
@@ -116,7 +116,8 @@ export function SettingsEngine() {
     const upgrade = other && (list?.offers?.some(o => o.family === group.family && versionLess(other.version, o.version)) ||
       group.engines.some(e => e.fits && versionLess(other.version, e.version)));
     const badge = upgrade && engine.active ? 'stable' : other && engine.newest && versionLess(other.version, engine.version) ? 'new' : undefined;
-    const canSwitch = enabled && engine.can_use && !engine.other_card && !!engine.identity;
+    const canSwitch = engine.can_use && (basic || (enabled && !engine.other_card && !!engine.identity));
+    const canDelete = !engine.active && engine.can_delete && (basic || (enabled && !engine.protected && !!engine.identity));
     return <li className="engine-row" key={engine.folder}>
       <div className="engine-row__text">
         <strong><EngineVersion version={engine.version} badge={badge}/></strong>
@@ -126,9 +127,9 @@ export function SettingsEngine() {
         <details><summary>{tr('Package details')}</summary><small>{[engine.build_id, engine.folder, engine.identity, engine.path].filter(Boolean).join(' · ')}</small></details>
       </div>
       <div className="library-row__buttons">
-        {canSwitch && group.family === 'qwen' && other?.identity && list?.comparison && group.models?.some(m => m.ready) && <Btn size="sm" disabled={disabled || busy} onClick={() => open({ action: 'compare', engine, group })}>{tr('Compare')}</Btn>}
-        {canSwitch && <Btn size="sm" disabled={disabled} onClick={() => open({ action: 'use', policy: 'keep', engine, group })}>{engine.previous ? tr('Use previous and keep') : tr('Use and keep')}</Btn>}
-        {enabled && !engine.active && engine.can_delete && !engine.protected && engine.identity && <Btn size="sm" variant="ghost" disabled={disabled} onClick={() => open({ action: 'remove', engine, group })}>{tr('Delete')}</Btn>}
+        {enabled && canSwitch && group.family === 'qwen' && other?.identity && list?.comparison && group.models?.some(m => m.ready) && <Btn size="sm" disabled={disabled || busy} onClick={() => open({ action: 'compare', engine, group })}>{tr('Compare')}</Btn>}
+        {canSwitch && <Btn size="sm" disabled={disabled || (basic && busy)} onClick={() => open({ action: 'use', policy: 'keep', engine, group })}>{engine.previous ? tr('Use previous and keep') : tr('Use and keep')}</Btn>}
+        {canDelete && <Btn size="sm" variant="ghost" disabled={disabled} onClick={() => open({ action: 'remove', engine, group })}>{tr('Delete')}</Btn>}
       </div>
     </li>;
   }
@@ -143,8 +144,6 @@ export function SettingsEngine() {
     </div>
     {!list && !failed && <p className="small muted" role="status">{tr('Loading…')}</p>}
     {list && !list.available && <p className="small muted">{tr('Engines can be switched and deleted in the installed Strata app.')}</p>}
-    {list?.available && !enabled && <div className="section-toolbar"><p className="small muted">{tr('Update Strata to manage engine versions.')}</p>
-      <Btn size="sm" onClick={() => {setSettingsSection('About'); navigate('settings');}}>{tr('Review update')}</Btn></div>}
     {failed && <p className="small inline-error" role="alert">{tr("The installed engines couldn't be read. Try again in a moment.")}</p>}
     {list?.queued && <div className="section-toolbar st-card" role="status">
       <p className="small">{tr('Waiting to switch to {0}. Unload all models when ready.', [list.queued.version])}</p>

@@ -45,6 +45,27 @@ test('queued selection waits through local and external serving, then activates 
   assert.equal((await lib.inventory()).body.queued,null);
 });
 
+test('a Control without the version policy still switches and deletes by folder, at once or not at all', async t => {
+  const {lib,calls,state,listing,body}=await fixture(t);
+  delete listing.policy_version;
+  for (const engine of listing.families[0].engines) delete engine.identity;
+  const {revision}=(await lib.inventory()).body.families[0];
+  const old={family:'qwen',folder:'b',revision};
+  assert.equal((await lib.act('use',{...old,folder:'../b'})).status,409);
+  assert.equal((await lib.act('use',{...old,revision:'stale'})).status,409);
+  state.instances.push({status:'ready'});
+  assert.equal((await lib.act('use',old)).status,409,'nothing waits in the background');
+  assert.equal((await lib.inventory()).body.queued,null);
+  state.instances.length=0;
+  assert.deepEqual(calls,[]);
+  assert.equal((await lib.act('use',old)).status,200);
+  assert.equal((await lib.act('remove',old)).status,200);
+  assert.deepEqual(calls,[['use',{family:'qwen',folder:'b'}],['remove',{family:'qwen',folder:'b'}]]);
+  // With the policy an engine is named by its package identity, never by the folder alone.
+  listing.policy_version=1;
+  assert.equal((await lib.act('use',{...body,identity:undefined})).status,400);
+});
+
 test('a changed package or affected model list invalidates a queued review, cancellation is scoped to the intent',async t=>{
   for (const reason of ['package','model','cancel']) {
     const {lib,calls,state,candidate,body}=await fixture(t);
