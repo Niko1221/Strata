@@ -338,7 +338,7 @@ h2.card-title .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); 
 #req-wrap .st-table th,
 #req-wrap .st-table td {
   white-space: nowrap;
-  padding-inline: 8px;
+  padding-inline: 4px;
 }
 .req-head { display: flex; align-items: center; justify-content: space-between; gap: var(--st-s-2); }
 .table-wrap.all { max-height: min(60vh, 480px); overflow-y: auto; }
