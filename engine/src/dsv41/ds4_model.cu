@@ -2640,8 +2640,8 @@ struct Model::Impl {
     }
     // an EXL3 matrix onto the device: whole, or (np > 1) part `part` of its columns (cols) or of its rows - a standalone
     // matrix of its own (the rotations' 128-blocks stay whole)
-    // (rot: split128's - an EXL3 matrix's uneven 128-block shares going round the members; a GGUF's BF16 / Q8_0 matrix
-    // splits evenly, its groups only as wide as that goes)
+    // (rot: split128's - an EXL3 matrix's uneven 128-block shares going round the members; a GGUF's BF16 / F16 / Q8_0
+    // matrix splits evenly, except dense shared experts on non-MXFP4 layers which pass exl3_split to match load())
     bool mat(Dev& d, const std::string& pre, x3::Mat& m, std::string& err, size_t* acct, int part = 0, int np = 1,
              bool cols = true, int rot = 0, bool exl3_split = false) {
         if (const Tensor* tw = pk.get(pre + ".weight"); tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "F16" || tw->dtype == "Q8_0" || tw->dtype == "Q4_K" || tw->dtype == "Q5_K" || tw->dtype == "Q6_K"))
@@ -3926,7 +3926,7 @@ struct Model::Impl {
                                 !hmap(G.ar.bflags, (size_t) 2 * G.ar.nm * G.ar.slots * kArBlocks * 8, err)))
                 return false;
             if (G.ar.nm > 1 && &G == &groups[(size_t) devs[(size_t) head_dev].grp] &&
-                (!hmap(G.lg_stage, (size_t) 2 * (G.ar.nm - 1) * kWin * ((g.vocab / 128 + G.ar.nm - 1) / G.ar.nm * 128), err) ||
+                (!hmap(G.lg_stage, (size_t) 2 * (G.ar.nm - 1) * kWin * (size_t) head_max_cols(G.ar.nm), err) ||
                  !hmap(G.lg_flag, (size_t) 2 * (G.ar.nm - 1) * 32, err) || !hmap(G.lg_ack, (size_t) 2 * 32, err)))
                 return false;
             G.arb = G.ar;   // (a chunk's: two slots of chunk rows)
@@ -6137,7 +6137,7 @@ struct Model::Impl {
             }
             if (g.n_mtp > 0 && !f32(d, "mtp." + std::to_string(g.n_mtp - 1) + ".norm.weight", d.d_norm, err, acct, (size_t) g.dim))
                 return false;
-            if (!dalloc(d, d.logits_part, (size_t) kWin * ((g.vocab / 128 + hn - 1) / hn * 128), err)) return false;
+            if (!dalloc(d, d.logits_part, (size_t) kWin * (size_t) head_max_cols(hn), err)) return false;
             if (g.n_mtp > 0 && hn > 1) {   // the markov steps over the group (mk_split): this member's rows of the head
                 const Tensor* th = pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.head.weight");
                 const int R = g.d_rank;
@@ -15586,15 +15586,20 @@ struct Model::Impl {
         } else
             split128(g.vocab, nm, mi, v0, vn);
     }
+    int head_max_cols(int nm) const {
+        int v0 = 0, vn = 0;
+        head_cols(nm, 0, v0, vn);
+        return vn;
+    }
     // the head over `rows` (<= 16) normed rows xn on member mi of the head group (device d): its share of each row's
     // logits (columns [v0, v0 + vn), head_cols); the lead gathers the others' into d.logits (rows V apart) - two
     // slots by seq (Vmax apart, the widest share's), a member reusing one once the lead acknowledged it.  gather
     // false: each member keeps its share (the drafter's markov steps over the group, mk_split)
     bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true) {
         const int V = g.vocab, D = g.dim, nm = head_nm();
-        int v0 = 0, vn = 0, Vmax = 0, z = 0;
+        int v0 = 0, vn = 0;
         head_cols(nm, mi, v0, vn);
-        head_cols(nm, 0, z, Vmax);
+        const int Vmax = head_max_cols(nm);
         Group& G = groups[(size_t) d.grp];
         float* out = mi == 0 ? d.logits : d.logits_part;
         const size_t ld = mi == 0 ? (size_t) V : (size_t) vn;
