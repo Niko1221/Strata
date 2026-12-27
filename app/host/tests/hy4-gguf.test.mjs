@@ -140,6 +140,10 @@ test('the Models page lists official ISTA-DASLab GSQ-RCO, AngelSlim, and Xylolab
   assert.match(hy4VersionHint('GSQ-RCO-IQ2_XXS'), /Q8 DFly2\.1/);
   assert.match(versionNote('GSQ-RCO-IQ2_XXS'), /ISTA-DASLab GSQ-RCO 2\.25 bpw/);
   assert.match(versionNote('GSQ-RCO-2.25'), /ISTA-DASLab GSQ-RCO 2\.25 bpw/);
+  assert.equal(versionNote('IQ3_S'), '');
+  assert.equal(versionNote('IQ3_S', 'qwen'), '');
+  assert.equal(versionNote('Q4_K_M', 'qwen'), '');
+  assert.match(versionNote('IQ3_S', 'hy4-flash'), /Xylolabs 3-bit fast/);
 });
 
 test('30x512 SWA ring KV calculator reports 1.70 GiB FP16 and <1.0 GiB Q8_0 at 128K', async () => {

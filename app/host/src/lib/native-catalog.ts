@@ -71,8 +71,10 @@ const HY41_VERSION_NOTES: Record<string, string> = {
   IQ3_S: 'Xylolabs 3-bit fast (67.3 + 33.2 GiB IQ4_NL Engram): strong speed/quality balance for 64 GB RAM + 32 GB VRAM.',
   IQ4_XS: 'Xylolabs 4-bit normal (81.0 + 33.2 GiB IQ4_NL Engram): near-BF16 normal quality tier for 96 GB+ RAM.',
 };
+/** Quant names shared with other families (e.g. Qwen3.8-Flash-Next IQ3_S/IQ3_XXS): only emit Hy4.1 notes when family === HY4_FAMILY. */
+const HY41_AMBIGUOUS_NOTES = new Set(['IQ2_M', 'IQ3_XXS', 'IQ3_S', 'IQ4_XS']);
 /** The one line that says how a version differs from its neighbours (NVFP4 and Hy4.1-Flash GGUF tiers); empty for the rest. */
-export const versionNote=(model:string)=>{const nv=nvfp4Version(model);if(nv)return tr(nv.note);const canon=HY4_GSQ_ALIAS_MAP[String(model).toUpperCase()];return HY41_VERSION_NOTES[canon??model]??'';};
+export const versionNote=(model:string,family?:string)=>{const nv=nvfp4Version(model);if(nv)return tr(nv.note);if(family&&family!==HY4_FAMILY)return '';const canon=HY4_GSQ_ALIAS_MAP[String(model).toUpperCase()];const key=canon??model;if(!family&&HY41_AMBIGUOUS_NOTES.has(key))return '';return HY41_VERSION_NOTES[key]??'';};
 /** Whether a display group has a KV-format choice (the Models screen's "Context memory"): Qwen3.6-35B-A3B has none, its engine path ignores --kv and
  *  setup records no format for it, so the select is not shown there (#5919, owner's decision). Every other group keeps it. */
 /** Inkling-2-Mini display order: primary 3 builds first (SQ-20, GSQ-RCO IQ3_S, UD-Q4_K_XL), then remaining Strata packs (SQ-15, SQ-10) folded under More versions; legacy quants only while installed, last. */

@@ -1046,7 +1046,11 @@ class MacCatalog(unittest.TestCase):
             self.assertIn(v, ("fits", "may run slower"), m)
         self.assertEqual({m for m, v in fits.items() if v != "fits"}, {"UD-Q5_K_XL", "UD-Q6_K_XL"})
         hy4_128 = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] == "hy4-flash" for x in f["sizes"]}
-        self.assertEqual(hy4_128, {"IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "fits"})
+        self.assertEqual(hy4_128, {
+            "GSQ-RCO-IQ2_XXS": "fits", "GSQ-RCO-IQ2_S": "fits", "GSQ-RCO-Q3_K_XXS": "fits", "GSQ-RCO-Q3_K": "fits",
+            "IQ2_CH": "fits", "IQ2_AH": "fits", "Q4_K_M": "fits",
+            "IQ2_M": "fits", "IQ3_XXS": "fits", "IQ3_S": "fits", "IQ4_XS": "fits",
+        })
         s, hw = self.hw(8)
         with self.ling32_released(False), self.qwen4_released(False):               # the regular sizes (Ling-3.2-Air has its own fit rule, pinned in test_setup_ling32.py)
             self.assertEqual({x["on_this_pc"] for f in s.model_table(hw) if f["family"] not in ("glimmer", "deepseek41") for x in f["sizes"]}, {"may run slower"})      # too little memory: the same two words

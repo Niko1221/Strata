@@ -359,7 +359,7 @@ class Files(unittest.TestCase):
             def fake_run(cmd, **kw):
                 calls.append(list(cmd))
                 if "qwen4_split_gguf.py" in str(cmd[1]):
-                    (folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")).write_bytes(b"trunk " + " ".join(cmd[6:]).encode())
+                    (folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")).write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16 + b"trunk " + " ".join(cmd[6:]).encode())
                 else:                                                   # iq_pack
                     (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (pack / "native_experts.txt").write_text("x")
@@ -395,7 +395,7 @@ class Files(unittest.TestCase):
             shard1 = folder / F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["shard1"][0]
             shard1.write_bytes(b"x")
             trunk = folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")
-            trunk.write_bytes(b"trunk A")
+            trunk.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16 + b"trunk A")
             prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1))
             pack = folder / "pack"
             (pack / "tokenizer").mkdir(parents=True)
@@ -405,7 +405,7 @@ class Files(unittest.TestCase):
             with mock.patch.object(setup, "run", side_effect=AssertionError("a current trunk and its pack are reused")):
                 setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S")
             self.assertEqual(prepared_files.source_state(pack, trunk), "same")                      # named now
-            trunk.write_bytes(b"trunk B")                                                           # another trunk under the pack
+            trunk.write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16 + b"trunk BB")                                                           # another trunk under the pack
             prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1))
             calls = []
             with mock.patch.object(setup, "run", lambda cmd, **kw: calls.append(list(cmd))):

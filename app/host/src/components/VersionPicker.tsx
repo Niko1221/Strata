@@ -31,7 +31,7 @@ const makerOf = (v: CatalogVersion): string | undefined => v.custom ? 'Local fil
 const gb = (n: number) => `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
 const whole = (n: number) => `${Math.round(n)} GB`;
 function plainVersionHint(v: CatalogVersion): string {
-  const note = versionNote(v.model);
+  const note = versionNote(v.model, v.sourceFamily);
   if (note) return note;
   if (v.custom) return 'Local files';
   const m = v.model.toUpperCase();
@@ -134,7 +134,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     const onDisk = !have && !v.custom && v.files_on_disk === true;
     const state = versionFit(v, hardware, cache);
     const technical = [makerOf(v), need(v, true), v.credit ? tr(v.credit) : ''].filter(Boolean).join(' · ');
-    const note = versionNote(v.model);
+    const note = versionNote(v.model, v.sourceFamily);
     const hint = plainVersionHint(v);
     const sizeText = have || v.custom
       ? gb(v.download_gb)
