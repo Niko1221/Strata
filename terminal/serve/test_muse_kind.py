@@ -325,5 +325,57 @@ class ServeParityTest(unittest.TestCase):
                 else:
                     os.environ["TEMP"] = old_temp
 
+
+class CachePromptLineTest(unittest.TestCase):
+    """cache_prompt from the HTTP request to the GEN line the engine process reads. The engine is a script that records its input."""
+    ENGINE = (
+        "import sys\n"
+        "log = open(sys.argv[sys.argv.index('--record') + 1], 'a', encoding='utf-8')\n"
+        "print('READY 4096 stop', flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    if line.strip() == 'QUIT':\n"
+        "        break\n"
+        "    if line.startswith('GEN '):\n"
+        "        print(line.strip(), file=log, flush=True)\n"
+        "        print('T 120', flush=True)\n"
+        "        print('DONE 1 5 1 1 stop 0 0 0', flush=True)\n")
+
+    def test_only_false_is_sent(self):
+        import json
+        import tempfile
+        import urllib.request
+        from unittest import mock
+        from serve import server
+        from serve.frontend import ChatTemplate
+        with tempfile.TemporaryDirectory() as tmp:
+            script, record = Path(tmp) / "engine.py", Path(tmp) / "gen.txt"
+            script.write_text(self.ENGINE, encoding="utf-8")
+            real = server.subprocess.Popen
+            with mock.patch.object(server.subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+                engine = server.StrataEngine("strata-glimmer", ["--record", str(record)], muse=True)
+            try:
+                svc = server.Service(engine, server.ByteTokenizer(), ChatTemplate(TERMINAL / "serve/chat_template.jinja"))
+                httpd = server.serve(svc, port=0)
+                try:
+                    for path in ("/v1/chat/completions", "/v1/messages"):
+                        for extra, sent in (({}, 0), ({"cache_prompt": True}, 0), ({"cache_prompt": False}, 1)):
+                            with self.subTest(path=path, extra=extra):
+                                record.write_text("", encoding="utf-8")
+                                body = {"model": "x", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}], **extra}
+                                req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{path}", json.dumps(body).encode(),
+                                                             {"Content-Type": "application/json"})
+                                with urllib.request.urlopen(req, timeout=30) as r:
+                                    r.read()
+                                lines = record.read_text(encoding="utf-8").splitlines()
+                                self.assertEqual(len(lines), 1)
+                                self.assertEqual(lines[0].split().count("cache_prompt=0"), sent)
+                                self.assertEqual(lines[0].count("cache_prompt"), sent)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                engine.close()
+
+
 if __name__ == "__main__":
     unittest.main()
