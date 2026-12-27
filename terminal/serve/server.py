@@ -7838,7 +7838,7 @@ class Service:
                 elif item[0] == "event" and item[1].kind == "tool_call" and item[1].call is not None:
                     calls.append(item[1].call)
                 elif item[0] == "done" and not raw:
-                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning).strip())
+                    self._remember_reasoning(ids, thinking, "".join(content), calls, "".join(reasoning))
                 yield item
         finally:
             if counted:

@@ -150,5 +150,27 @@ class RestoreReasoningToolCall(unittest.TestCase):
         self.assertIn("<think>\nplan the call\n</think>", prompt)
 
 
+class RestoreReasoningWhitespace(unittest.TestCase):
+    """Remembered thinking keeps its exact whitespace: stripping it changed the prompt tokens on the next turn."""
+
+    def test_remember_reasoning_keeps_leading_and_trailing_whitespace(self):
+        from collections import OrderedDict
+        from serve import server as S
+
+        class Tok:
+            @staticmethod
+            def decode(ids):
+                return "question"
+
+        svc = object.__new__(S.Service)
+        svc.tok = Tok()
+        svc.recent_reasoning = OrderedDict()
+        svc._remember_reasoning([], True, "the answer", [], "  plan\n")
+        messages = [{"role": "user", "content": "question"},
+                    {"role": "assistant", "content": "the answer"}]
+        svc._restore_reasoning(messages)
+        self.assertEqual(messages[1].get("reasoning_content"), "  plan\n")
+
+
 if __name__ == "__main__":
     unittest.main()
