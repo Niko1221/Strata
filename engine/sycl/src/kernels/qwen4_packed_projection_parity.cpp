@@ -9,7 +9,13 @@
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#if defined(STRATA_XMX_SG16)
+#include "strata/kqp_b70.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
+#include "qwen4_output_prefetch.hpp"
+#endif
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -22,6 +28,92 @@
 #include <vector>
 
 namespace k = strata::kernels;
+
+#if defined(STRATA_XMX_SG16)
+// Check the active chunk data as well as the quantized output. Poison the
+// unused chunks and padding between rows to catch a tight stride by mistake.
+static bool check_qsa_merge(sycl::queue& q) {
+    constexpr int rows = 8, heads = 16, dim = 256, cells = 4096, pages = cells / 4;
+    constexpr int cap = 2051, elements = rows * heads * dim, pool_size = cells * 2 * dim;
+    const auto shape = k::qsa_real_shapes();
+    if (shape.n_head != heads || shape.n_head_kv != 2 || shape.head_dim != dim || shape.page_size != 4 ||
+        k::qsa_selection_width(cells, shape) != cap)
+        return false;
+    const size_t span = k::qsa_decode_attn_scratch_floats(cap, shape);
+    const size_t bytes = k::native_q8_1_bytes(heads * dim, rows);
+    std::vector<void*> allocations;
+    auto take = [&]<typename T>(size_t n) {
+        T* p = sycl::aligned_alloc_shared<T>(64, n, q);
+        if (!p) throw std::bad_alloc();
+        allocations.push_back(p);
+        return p;
+    };
+    auto* kv = take.operator()<int8_t>(2 * pool_size);
+    auto* scales = take.operator()<uint16_t>(2 * pool_size / 64);
+    auto* table = take.operator()<int32_t>(pages);
+    auto* query = take.operator()<float>(3 * elements);
+    auto* gate = query + elements;
+    auto* ids = take.operator()<int32_t>(rows * cap);
+    auto* steps = take.operator()<int32_t>(rows * k::kStepCount);
+    auto* attn = take.operator()<float>(elements);
+    auto* original = take.operator()<float>(rows * span + 32);
+    auto* fused = take.operator()<float>(rows * span + 32);
+    auto* ref = take.operator()<uint8_t>(bytes + 64);
+    auto* got = take.operator()<uint8_t>(bytes + 64);
+
+    std::mt19937 random(112);
+    for (int i = 0; i < 2 * pool_size; ++i) kv[i] = int(random() % 255) - 127;
+    for (int i = 0; i < 2 * pool_size / 64; ++i) scales[i] = uint16_t(0x2100 + random() % 1024);
+    for (int i = 0; i < 3 * elements; ++i) query[i] = (int(random() % 16384) - 8192) / 5203.f;
+    for (int i = 0; i < pages; ++i) table[i] = (i * 73 + 1) % pages;
+    table[0] = table[107] = -1;
+    constexpr int lengths[] = {cap, 2048, 65, 1, 63, 64, 2049, 385};
+    for (int t = 0; t < rows; ++t) {
+        const int count = lengths[t];
+        k::qsa_step_fill(steps + t * k::kStepCount, (t == 0 ? cells : count) - 1, shape);
+        for (int c = 0; c < cap; ++c) ids[t * cap + c] = c + (t == 0 ? 1024 : 0);
+        if (t >= 2) std::shuffle(ids + t * cap, ids + t * cap + count, random);
+    }
+    k::QsaAttnPools pool{};
+    pool.page_table = table;
+    pool.k_q = kv;
+    pool.v_q = kv + pool_size;
+    pool.k_scale = scales;
+    pool.v_scale = scales + pool_size / 64;
+    auto* panel = take.operator()<uint8_t>(k::qwen4_output::code_bytes);
+    if (panel) q.memset(panel, 0x58, k::qwen4_output::code_bytes);
+    auto run = [&](int n, int limit, const uint8_t* codes = nullptr) {
+        return k::qwen4_qsa_gated(query, pool, ids, steps, limit, shape, fused, gate, got, n, &q, codes);
+    };
+    bool ok = !run(0, cap) && !run(rows, cap - 1);
+    const auto* values = pool.v_q;
+    pool.v_q = nullptr;
+    ok = ok && !run(rows, cap);
+    pool.v_q = values;
+    for (int n = 1; n <= rows && ok; ++n) {
+        const size_t scratch_bytes = (rows * span + 32) * sizeof(float);
+        q.memset(original, 0xff, scratch_bytes);
+        q.memset(fused, 0xff, scratch_bytes);
+        q.memset(ref, 0x5a, bytes + 64);
+        q.memset(got, 0x5a, bytes + 64);
+        k::qsa_decode_attn_batch(query, pool, ids, steps, cap, shape, original, attn, n, &q);
+        k::native_qsa_gate_quantize_q8_1(attn, gate, ref, heads, dim, n, &q);
+        const bool launched = run(n, cap);
+        q.wait_and_throw();
+        ok = launched && !std::memcmp(original, fused, scratch_bytes) && !std::memcmp(ref, got, bytes + 64);
+        if (ok && panel) {
+            q.memset(fused, 0xff, scratch_bytes);
+            q.memset(got, 0x5a, bytes + 64);
+            const bool hinted = run(n, cap, panel);
+            q.wait_and_throw();
+            ok = hinted && !std::memcmp(original, fused, scratch_bytes) && !std::memcmp(ref, got, bytes + 64);
+        }
+        if (!ok) std::fprintf(stderr, "Qwen4 QSA chunk or gate mismatch at %d rows, stride %zu\n", n, span);
+    }
+    for (void* p : allocations) sycl::free(p, q);
+    return ok;
+}
+#endif
 
 // Exercise a partial workgroup and more than one head/token. Check the FP16
 // scale and input sum as well as all 32 signed codes against the two launches.
@@ -824,6 +916,15 @@ int main() {
     q.memcpy(x, input.data(), input.size() * sizeof(float));
     k::native_quantize_q8_1(x, quantized, width, columns, &q);
     bool same = check_qwen4_quant_rows(q) && check_gdn_wave2(q);
+#if defined(STRATA_XMX_SG16)
+    const auto enabled = [](const char* key) {
+        const auto* v = std::getenv(key);
+        return !v || v[0] == '1';
+    };
+    if (strata::kqp_b70::enabled(q.get_device()) && strata::qwen4_bmg::qsa() &&
+        enabled("STRATA_SYCL_QSA_CHUNK_DOWN") && enabled("STRATA_SYCL_QSA_VALUE8_K8_VEC"))
+        same = check_qsa_merge(q) && same;
+#endif
     if (!q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu) && k::b60_mtp_q8_cache_requested()) {
         same = check_q8_soa(q, 4096, 2048) && same;
         same = check_q8_soa(q, 2048, 8192) && same;

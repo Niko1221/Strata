@@ -2010,6 +2010,7 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (STRATA_DEC_BATCH=0: token by token)
+                bool gated = false;
                 // A one-row resident window can issue the same independent Q/K/V and
                 // index projections, including the linear append at its single position.
                 const bool one_qsa = n == 1 && T == 1 && G == 1 && !prof_on_ && !batch_rec_ &&
@@ -2322,13 +2323,23 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
                     auto* scratch = attn_scratch_ + size_t(tb) * attn_scratch_floats_;
                     auto* q = qcur_ + tb * NH * HD;
                     auto* output = attn_ + tb * NH * HD;
-#ifdef STRATA_Q4S_BMG_AOT
-                    if (native && q4s_attention_int8(q, pools, ids, steps, cap_, s, scratch, output, n, cs)) {
-                        static std::once_flag announced;
-                        std::call_once(announced, [] { std::fprintf(stderr, "strata verify: Q4S vector INT8 attention active\n"); });
-                    } else
+#if defined(STRATA_Q4S_BMG_AOT) && defined(STRATA_XMX_SG16)
+                    // Fully resident GGUF sessions also qualify for the generic
+                    // Q4S vector kernel. Produce the gated image before that
+                    // dispatch only if no further KV rotation is required.
+                    if (native && qb && !prof_on_ && !st.kv_rot && !st.kv_hybrid && qwen4_bmg::qsa())
+                        gated = qwen4_qsa_gated(q, pools, ids, steps, cap_, s, scratch,
+                                                qfull_ + tb * NH * 2 * HD, xq_, n, cs, output_codes(wo, NH * HD));
 #endif
-                        qsa_decode_attn_batch(q, pools, ids, steps, cap_, s, scratch, output, n, cs);
+                    if (!gated) {
+#ifdef STRATA_Q4S_BMG_AOT
+                        if (native && q4s_attention_int8(q, pools, ids, steps, cap_, s, scratch, output, n, cs)) {
+                            static std::once_flag announced;
+                            std::call_once(announced, [] { std::fprintf(stderr, "strata verify: Q4S vector INT8 attention active\n"); });
+                        } else
+#endif
+                            qsa_decode_attn_batch(q, pools, ids, steps, cap_, s, scratch, output, n, cs);
+                    }
                 }
                 }
                 stamp(l, 13, grp);
@@ -2341,8 +2352,9 @@ bool Verifier::record_window(int T, dpct::queue_ptr cs, std::string &err, bool* 
                         return true;
                     }();
                     (void) note;
-                    native_qsa_gate_quantize_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
-                                                 xq_, int(NH), int(HD), n, cs);
+                    if (!gated)
+                        native_qsa_gate_quantize_q8_1(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
+                                                       xq_, int(NH), int(HD), n, cs);
                     stamp(l, 14, grp);
                 } else {
                     if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,

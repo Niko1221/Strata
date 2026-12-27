@@ -526,6 +526,9 @@ On this path the engine groups PLE key and value projections across a verificati
 It can combine the attention and index projections even for a single row. Setting
 `STRATA_BMG_MMVF_SG16=0` keeps the separate PLE projections.
 
+Short QSA windows share key reads across queries. The selector finds the cutoff among live
+blocks and emits the selected KV blocks in token order.
+
 The startup log identifies two ways the engine can update the GDN state. Without drafting or
 suffix lookup, `Qwen4 tiled GDN state for single-row decode` means each step updates the state
 in place. With DFlash 2, `Qwen4 deferred GDN state` means the next window applies only the rows
