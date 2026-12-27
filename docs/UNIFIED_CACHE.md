@@ -38,6 +38,26 @@ cache.erase(17);
 | flush() | Wait for the pending backup. Failed backups leave RAM intact. |
 | resident(), disk_bytes(), size(), evictions() | Report charged snapshot bytes, disk bytes including reservations, indexed objects and evictions. |
 
+## Measured on RTX 5070 Ti (candidate fa1619a5e)
+
+Same synthetic sequence as the old PR: warmup (step 19, 64), A (7, 2048),
+B (11, 2048), side (17, 16), then A plus its eight output IDs and
+[1222, 1234]. Off: `--conversation-cache-mib 0`; RAM: `4096`;
+Disk: RAM `152` + `--conversation-cache-dir` + disk `4096`. Final turn,
+three fresh processes per mode; TTFT from submission to first `T`,
+prompt/decode from `DONE`.
+
+| Mode | Reused tokens | TTFT | Prompt | Decode |
+| --- | ---: | --- | ---: | ---: |
+| Off | 1 | 614.33 / 615.66 / 616.01 | 613.7 / 615.1 / 615.4 | 74.5 / 74.7 / 74.7 |
+| RAM | 2055 | 39.84 / 39.58 / 39.88 | 25.1 / 25.0 / 25.1 | 72.4 / 72.5 / 72.3 |
+| Disk | 2055 | 228.45 / 228.52 / 253.29 | 24.8 / 24.7 / 24.8 | 71.9 / 72.0 / 72.0 |
+
+Final output IDs were `[1499, 1506, 1513, 1520, 1527, 1534, 222, 1548]`
+in all nine runs (greedy, DFlash on). Disk restore reads go through
+`SnapshotStore`; the OS page cache may serve them. Functional smoke
+observations with synthetic IDs, no cold-device or throughput claim.
+
 Serialize operations on the serve thread. Callbacks must not reenter. Handles
 can outlive the store. RAM accounting covers declared metadata and payloads,
 excluding allocator overhead, list nodes and operating system buffers.
