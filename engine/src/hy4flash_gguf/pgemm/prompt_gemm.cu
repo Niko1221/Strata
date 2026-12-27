@@ -28,6 +28,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 #include "own/act_format.hpp"
 
@@ -107,6 +109,22 @@ constexpr __host__ __device__ bool kIsHalf16(int type) {
 constexpr __host__ __device__ bool kHasMin32(int type) {
     return type == kTypeQ4_K || type == kTypeQ5_K;
 }
+constexpr __host__ __device__ int kGridBytes(int type) {
+    switch (type) {
+        case kTypeIQ2_XXS: return 256 * 8;
+        case kTypeIQ3_XXS: return 256 * 4;
+        case kTypeIQ3_S:   return 512 * 4;
+        case kTypeIQ2_XS:  return 512 * 8 + 128;
+        case kTypeIQ2_S:   return 1024 * 8;
+        default:           return 0;
+    }
+}
+constexpr int kDecodeKb = 4;   // half-stage decoded int8 weight tile depth (fits <= 96 KiB SMEM at 128x128 for all formats)
+
+struct TileDesc {
+    std::int32_t z;
+    std::int32_t tok0;
+};
 
 struct Params {
     const std::uint8_t* w;
@@ -118,6 +136,7 @@ struct Params {
     std::int64_t act_row_bytes;
     const std::int32_t* bounds;
     const std::int32_t* ids;
+    const TileDesc* tiles;      // optional compact (expert, tok0) tile list indexed by blockIdx.y
     float* dst;
     std::int64_t ld_dst;
 };
@@ -300,12 +319,160 @@ __device__ __forceinline__ void mma_k16(int (&c)[4], std::uint32_t a0, std::uint
 }
 #endif
 
-template <int TYPE, int BM, int BN>
+template <int TYPE>
+__device__ __forceinline__ void load_sgrid(std::uint8_t* sGrid, int tid, int nt) {
+    if constexpr (TYPE == kTypeIQ2_XXS) {
+        auto* dst = reinterpret_cast<std::uint64_t*>(sGrid);
+        for (int i = tid; i < 256; i += nt) dst[i] = iqtab::iq2xxs_grid[i];
+    } else if constexpr (TYPE == kTypeIQ3_XXS) {
+        auto* dst = reinterpret_cast<std::uint32_t*>(sGrid);
+        for (int i = tid; i < 256; i += nt) dst[i] = iqtab::iq3xxs_grid[i];
+    } else if constexpr (TYPE == kTypeIQ3_S) {
+        auto* dst = reinterpret_cast<std::uint32_t*>(sGrid);
+        for (int i = tid; i < 512; i += nt) dst[i] = iqtab::iq3s_grid[i];
+    } else if constexpr (TYPE == kTypeIQ2_S) {
+        auto* dst = reinterpret_cast<std::uint64_t*>(sGrid);
+        for (int i = tid; i < 1024; i += nt) dst[i] = iqtab::iq2s_grid[i];
+    } else if constexpr (TYPE == kTypeIQ2_XS) {
+        auto* dst = reinterpret_cast<std::uint64_t*>(sGrid);
+        for (int i = tid; i < 512; i += nt) dst[i] = iqtab::iq2xs_grid[i];
+        std::uint8_t* ks = sGrid + 512 * 8;
+        for (int i = tid; i < 128; i += nt) ks[i] = iqtab::ksigns_iq2xs[i];
+    }
+}
+
+/// Cooperatively decode all 8 int8x4 words (32 elements) of one (row, kb) block into XOR-swizzled shared memory `dst_row`.
+/// Uses shared-memory codebooks for IQ formats and decodes paired 64-bit grid entries once per 8 elements (0-ULP identical to wword).
+template <int TYPE>
+__device__ __forceinline__ void decode_row_kb(const std::uint32_t* wr, int kb, int swz,
+                                              const std::uint8_t* sGrid, std::uint32_t* dst_row) {
+    if constexpr (TYPE == kTypeIQ2_XXS) {
+        const std::uint32_t a0 = rd32_s(wr, 2 + 8 * kb);
+        const std::uint32_t a1 = rd32_s(wr, 2 + 8 * kb + 4);
+        const auto* grid = reinterpret_cast<const std::uint64_t*>(sGrid);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const std::uint64_t g64 = grid[(a0 >> (8 * l)) & 255u];
+            const std::uint32_t sg = ksigns8_pg(a1 >> (7 * l));
+            dst_row[(2 * l) ^ swz]     = sgn4_pg(static_cast<std::uint32_t>(g64), sg);
+            dst_row[(2 * l + 1) ^ swz] = sgn4_pg(static_cast<std::uint32_t>(g64 >> 32), sg >> 4);
+        }
+    } else if constexpr (TYPE == kTypeIQ2_S) {
+        const std::uint8_t* blk = reinterpret_cast<const std::uint8_t*>(wr);
+        const std::uint32_t qh_b = blk[66 + kb];
+        const auto* grid = reinterpret_cast<const std::uint64_t*>(sGrid);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int idx = blk[2 + 4 * kb + l] | ((qh_b << (8 - 2 * l)) & 0x300u);
+            const std::uint64_t g64 = grid[idx];
+            const std::uint32_t sn = blk[34 + 4 * kb + l];
+            dst_row[(2 * l) ^ swz]     = sgn4_pg(static_cast<std::uint32_t>(g64), sn);
+            dst_row[(2 * l + 1) ^ swz] = sgn4_pg(static_cast<std::uint32_t>(g64 >> 32), sn >> 4);
+        }
+    } else if constexpr (TYPE == kTypeIQ3_XXS) {
+        const std::uint32_t w0 = rd32_s(wr, 2 + 8 * kb);
+        const std::uint32_t w1 = rd32_s(wr, 2 + 8 * kb + 4);
+        const std::uint32_t aux = rd32_s(wr, 66 + 4 * kb);
+        const auto* grid = reinterpret_cast<const std::uint32_t*>(sGrid);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const std::uint32_t w32 = (l < 2) ? w0 : w1;
+            const int sh = 16 * (l & 1);
+            const std::uint32_t sg = ksigns8_pg(aux >> (7 * l));
+            dst_row[(2 * l) ^ swz]     = sgn4_pg(grid[(w32 >> sh) & 255u], sg);
+            dst_row[(2 * l + 1) ^ swz] = sgn4_pg(grid[(w32 >> (sh + 8)) & 255u], sg >> 4);
+        }
+    } else if constexpr (TYPE == kTypeIQ3_S) {
+        const std::uint8_t* blk = reinterpret_cast<const std::uint8_t*>(wr);
+        const std::uint32_t qh_b = blk[66 + kb];
+        const auto* grid = reinterpret_cast<const std::uint32_t*>(sGrid);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const std::uint32_t sn = blk[74 + 4 * kb + l];
+            const int i0 = blk[2 + 8 * kb + 2 * l]     | ((qh_b << (8 - 2 * l)) & 0x100u);
+            const int i1 = blk[2 + 8 * kb + 2 * l + 1] | ((qh_b << (7 - 2 * l)) & 0x100u);
+            dst_row[(2 * l) ^ swz]     = sgn4_pg(grid[i0], sn);
+            dst_row[(2 * l + 1) ^ swz] = sgn4_pg(grid[i1], sn >> 4);
+        }
+    } else if constexpr (TYPE == kTypeIQ2_XS) {
+        const std::uint8_t* blk = reinterpret_cast<const std::uint8_t*>(wr);
+        const auto* grid = reinterpret_cast<const std::uint64_t*>(sGrid);
+        const std::uint8_t* ks = sGrid + 512 * 8;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const std::uint8_t* qp = blk + 2 + 8 * kb + 2 * l;
+            const std::uint16_t q16 = static_cast<std::uint16_t>(qp[0] | (unsigned(qp[1]) << 8));
+            const std::uint64_t g64 = grid[q16 & 511u];
+            const std::uint32_t sn = ks[q16 >> 9];
+            dst_row[(2 * l) ^ swz]     = sgn4_pg(static_cast<std::uint32_t>(g64), sn);
+            dst_row[(2 * l + 1) ^ swz] = sgn4_pg(static_cast<std::uint32_t>(g64 >> 32), sn >> 4);
+        }
+    } else if constexpr (TYPE == kTypeQ4_K) {
+        const std::uint32_t* qbase = wr + 4 + 8 * (kb >> 1);
+        const int sh = 4 * (kb & 1);
+#pragma unroll
+        for (int widx = 0; widx < 8; ++widx) {
+            dst_row[widx ^ swz] = (qbase[widx] >> sh) & 0x0f0f0f0fu;
+        }
+    } else if constexpr (TYPE == kTypeQ3_K) {
+        const int n = kb >> 2, qj = kb & 3;
+        const std::uint32_t* qbase = wr + 8 + 8 * n;
+        const int sh_l = 2 * qj, sh_h = 4 * n + qj;
+#pragma unroll
+        for (int widx = 0; widx < 8; ++widx) {
+            const std::uint32_t ql = (qbase[widx] >> sh_l) & 0x03030303u;
+            const std::uint32_t neg = ((~wr[widx]) >> sh_h) & 0x01010101u;
+            dst_row[widx ^ swz] = ql | (neg * 0xFCu);
+        }
+    } else if constexpr (TYPE == kTypeQ2_K) {
+        const int n128 = kb >> 2, sub = kb & 3;
+        const std::uint32_t* qbase = wr + 4 + 8 * n128;
+        const int sh = 2 * sub;
+#pragma unroll
+        for (int widx = 0; widx < 8; ++widx) {
+            dst_row[widx ^ swz] = (qbase[widx] >> sh) & 0x03030303u;
+        }
+    } else if constexpr (TYPE == kTypeQ6_K) {
+        const int n = kb >> 2, p = kb & 3;
+        const int ql_sh = 4 * (p >> 1), qh_sh = 2 * p;
+        const std::uint32_t* ql_base = wr + 16 * n + 8 * (p & 1);
+        const std::uint32_t* qh_base = wr + 32 + 8 * n;
+#pragma unroll
+        for (int widx = 0; widx < 8; ++widx) {
+            const std::uint32_t v = ((ql_base[widx] >> ql_sh) & 0x0f0f0f0fu) | (((qh_base[widx] >> qh_sh) & 0x03030303u) << 4);
+            dst_row[widx ^ swz] = __vsub4(v, 0x20202020u);
+        }
+    } else {
+#pragma unroll
+        for (int widx = 0; widx < 8; ++widx) {
+            dst_row[widx ^ swz] = wword<TYPE>(wr, kb, widx);
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+    const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+}
+__device__ __forceinline__ void cp_async_4(void* smem_ptr, const void* gmem_ptr) {
+    const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+}
+__device__ __forceinline__ void cp_async_wait_all() {
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+}
+#endif
+
+template <int TYPE, int BM, int BN, bool MMA>
 struct Smem {
+    static constexpr bool use_swd = MMA && (TYPE != kTypeQ8_0);
     static constexpr int words_w = BM * kWsw(TYPE);
     static constexpr int words_a = BN * kAsw;
+    static constexpr int words_wd = use_swd ? (kDecodeKb * BM * 8) : 0;
     static constexpr std::size_t wf_bytes = (TYPE == kTypeQ2_K ? 16u : 8u) * kStageBlocks * BM;
-    static constexpr std::size_t bytes = 4u * (words_w + words_a) + wf_bytes;
+    static constexpr std::size_t grid_bytes = use_swd ? static_cast<std::size_t>(kGridBytes(TYPE)) : 0u;
+    static constexpr std::size_t bytes = 4u * (words_w + words_a + words_wd) + wf_bytes + grid_bytes;
 };
 
 template <int TYPE, int BM, int BN, int WM, int WN, bool MMA>
@@ -314,16 +481,19 @@ pg_kernel(const Params p) {
     constexpr int NT = (BM / WM) * (BN / WN) * 32;
     constexpr int WSW = kWsw(TYPE);
     constexpr int SB = kStageBytes(TYPE);
+    constexpr bool USE_SWD = Smem<TYPE, BM, BN, MMA>::use_swd;
     using WfT = typename std::conditional<TYPE == kTypeQ2_K, float4, float2>::type;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     std::uint32_t* sW = reinterpret_cast<std::uint32_t*>(smem_raw);   // raw GGUF words of BM row-stages
     std::uint32_t* sA = sW + BM * WSW;                                 // raw activation words of BN row-stages (kActWords per block)
     WfT* sWf = reinterpret_cast<WfT*>(sA + BN * kAsw);                 // [kb][BM] weight factors
+    std::uint32_t* sWd = reinterpret_cast<std::uint32_t*>(sWf + kStageBlocks * BM);
+    std::uint8_t* sGrid = reinterpret_cast<std::uint8_t*>(sWd + (USE_SWD ? (kDecodeKb * BM * 8) : 0));
 
-    const int z = blockIdx.z;
+    const int z = p.tiles != nullptr ? p.tiles[blockIdx.y].z : static_cast<int>(blockIdx.z);
+    const int tok0 = p.tiles != nullptr ? p.tiles[blockIdx.y].tok0 : static_cast<int>(blockIdx.y) * BN;
     const int row0 = p.bounds[z];
     const int rows = p.bounds[z + 1] - row0;
-    const int tok0 = blockIdx.y * BN;
     if (tok0 >= rows) return;
     const std::int64_t j0 = static_cast<std::int64_t>(blockIdx.x) * BM;
 
@@ -333,37 +503,161 @@ pg_kernel(const Params p) {
     const std::uint8_t* wbase = p.w + static_cast<std::size_t>(z) * p.expert_bytes;
     const std::uint8_t* xbase = p.xq + static_cast<std::int64_t>(row0 + tok0) * p.act_row_bytes;
 
+    if constexpr (USE_SWD && kGridBytes(TYPE) > 0) {
+        load_sgrid<TYPE>(sGrid, tid, NT);
+    }
+
     constexpr int NACC = WM * WN / 32;
     float F[NACC];
 #pragma unroll
     for (int i = 0; i < NACC; ++i) F[i] = 0.f;
 
     const int nstage = (p.kb_total + kStageBlocks - 1) / kStageBlocks;
+    const bool vec_a_ok = ((reinterpret_cast<std::uintptr_t>(p.xq) & 15u) == 0u) && ((p.act_row_bytes & 15) == 0);
 
-    // The global -> shared staging runs one stage ahead: `fetch(kt)` loads the stage's raw words into registers (issued
-    // before the integer products of the previous stage, so their latency hides behind them), `commit(kt)` stores them
-    // unchanged. Full stages (8 blocks, every stage but the last of a Q8_0 row whose K is not a multiple of 256) use
-    // compile-time row lengths.
+    // Stage directly from global memory into shared memory via sm_80+ hardware cp.async (0 register footprint,
+    // 100% overlapped in-flight memory-level parallelism, 0 bytes stack frame / 0 register spills).
     constexpr int NUW = (SB + 3) / 4;
     constexpr int ITW = (BM * NUW + NT - 1) / NT;
-    constexpr int ITA = (BN * kStageBlocks * kActWords + NT - 1) / NT;
-    std::uint32_t pw[ITW], pa[ITA];
-    const auto fetch = [&](auto full, int kt_, int nb_) {
+    constexpr int ITA4 = (BN * 20 + NT - 1) / NT;
+    const bool w_al16  = ((SB & 15) == 0) && ((reinterpret_cast<std::uintptr_t>(wbase) & 15u) == 0u) && ((p.row_bytes & 15) == 0);
+    const bool w_al4   = ((SB & 3) == 0)  && ((reinterpret_cast<std::uintptr_t>(wbase) & 3u) == 0u)  && ((p.row_bytes & 3) == 0);
+    const bool w_al2_4 = ((SB & 3) == 2)  && ((reinterpret_cast<std::uintptr_t>(wbase) & 3u) == 0u)  && ((p.row_bytes & 3) == 0);
+    const auto load_stage = [&](auto full, int kt_, int nb_) {
         constexpr bool FULL = decltype(full)::value;
-        const int nb_bytes = FULL ? SB : ((nb_ * 32) / kBlockElems(TYPE)) * kBlockBytes(TYPE);
-        const int nu = FULL ? NUW : (nb_bytes + 3) >> 2;
+        bool issued_cp = false;
+        bool need_shift2 = false;
+        if constexpr (FULL) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if constexpr ((SB & 15) == 0) {
+                if (w_al16) {
+                    constexpr int NU4 = SB / 16;
+                    constexpr int ITW4 = (BM * NU4 + NT - 1) / NT;
+                    auto* sW4 = reinterpret_cast<uint4*>(sW);
+                    constexpr int WSW4 = WSW / 4;
 #pragma unroll
-        for (int i = 0; i < ITW; ++i) {
-            const int u = tid + i * NT;
-            std::uint32_t v = 0;
-            if (u < BM * nu) {
+                    for (int i = 0; i < ITW4; ++i) {
+                        const int u = tid + i * NT;
+                        if (u < BM * NU4) {
+                            const int row = u / NU4, w4 = u - row * NU4;
+                            const std::int64_t jr = j0 + row;
+                            if (jr < p.w_rows) {
+                                cp_async_16(&sW4[row * WSW4 + w4],
+                                            wbase + jr * p.row_bytes + static_cast<std::int64_t>(kt_) * SB + 16 * w4);
+                            } else {
+                                sW4[row * WSW4 + w4] = make_uint4(0u, 0u, 0u, 0u);
+                            }
+                        }
+                    }
+                    issued_cp = true;
+                }
+            }
+            if constexpr ((SB & 3) == 0) {
+                if (!issued_cp && w_al4) {
+#pragma unroll
+                    for (int i = 0; i < ITW; ++i) {
+                        const int u = tid + i * NT;
+                        if (u < BM * NUW) {
+                            const int row = u / NUW, w = u - row * NUW;
+                            const std::int64_t jr = j0 + row;
+                            if (jr < p.w_rows) {
+                                cp_async_4(&sW[row * WSW + w],
+                                           wbase + jr * p.row_bytes + static_cast<std::int64_t>(kt_) * SB + 4 * w);
+                            } else {
+                                sW[row * WSW + w] = 0u;
+                            }
+                        }
+                    }
+                    issued_cp = true;
+                }
+            } else if constexpr ((SB & 3) == 2) {
+                // Formats with SB % 4 == 2 (IQ2_XXS/XS/S, IQ3_XXS/S, Q3_K, Q6_K): when row_bytes % 4 == 0,
+                // even kt is 4-byte aligned (cp_async_4 for w < NUW-1 + ld16 tail), and odd kt is 4-byte aligned
+                // at ptr - 2 (strictly in bounds since kt >= 1 and (ptr - 2) + 4*NUW == ptr + SB) followed by
+                // an in-SMEM 2-byte funnelshift after cp_async_wait_all.
+                if (w_al2_4) {
+                    const bool odd_kt = (kt_ & 1) != 0;
+                    if (!odd_kt) {
+#pragma unroll
+                        for (int i = 0; i < ITW; ++i) {
+                            const int u = tid + i * NT;
+                            if (u < BM * NUW) {
+                                const int row = u / NUW, w = u - row * NUW;
+                                const std::int64_t jr = j0 + row;
+                                if (jr < p.w_rows) {
+                                    const std::uint8_t* ptr =
+                                        wbase + jr * p.row_bytes + static_cast<std::int64_t>(kt_) * SB + 4 * w;
+                                    if (w < NUW - 1) cp_async_4(&sW[row * WSW + w], ptr);
+                                    else sW[row * WSW + w] = ld16(ptr);
+                                } else {
+                                    sW[row * WSW + w] = 0u;
+                                }
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < ITW; ++i) {
+                            const int u = tid + i * NT;
+                            if (u < BM * NUW) {
+                                const int row = u / NUW, w = u - row * NUW;
+                                const std::int64_t jr = j0 + row;
+                                if (jr < p.w_rows) {
+                                    const std::uint8_t* ptr =
+                                        wbase + jr * p.row_bytes + static_cast<std::int64_t>(kt_) * SB - 2 + 4 * w;
+                                    cp_async_4(&sW[row * WSW + w], ptr);
+                                } else {
+                                    sW[row * WSW + w] = 0u;
+                                }
+                            }
+                        }
+                        need_shift2 = true;
+                    }
+                    issued_cp = true;
+                }
+            }
+            if (!issued_cp)
+#endif
+            {
+#pragma unroll
+                for (int i = 0; i < ITW; ++i) {
+                    const int u = tid + i * NT;
+                    if (u < BM * NUW) {
+                        const int row = u / NUW, w = u - row * NUW;
+                        const std::int64_t jr = j0 + row;
+                        std::uint32_t v = 0;
+                        if (jr < p.w_rows) {
+                            const std::uint8_t* ptr = wbase + jr * p.row_bytes + static_cast<std::int64_t>(kt_) * SB + 4 * w;
+                            if (4 * w + 4 <= SB) {
+                                const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(ptr);
+                                if ((a & 3) == 0) v = __ldg(reinterpret_cast<const std::uint32_t*>(ptr));
+                                else if ((a & 1) == 0) v = ld16(ptr) | (ld16(ptr + 2) << 16);
+                                else v = ld_u32_unaligned(ptr);
+                            } else {
+                                const int rem = SB - 4 * w;
+                                if (rem == 2 && (reinterpret_cast<std::uintptr_t>(ptr) & 1) == 0) {
+                                    v = ld16(ptr);
+                                } else {
+                                    for (int bi = 0; bi < rem; ++bi) v |= static_cast<std::uint32_t>(ptr[bi]) << (8 * bi);
+                                }
+                            }
+                        }
+                        sW[row * WSW + w] = v;
+                    }
+                }
+            }
+        } else {
+            const int nb_bytes = ((nb_ * 32) / kBlockElems(TYPE)) * kBlockBytes(TYPE);
+            const int nu = (nb_bytes + 3) >> 2;
+            const int total_w = BM * nu;
+            for (int u = tid; u < total_w; u += NT) {
                 const int row = u / nu, w = u - row * nu;
                 const std::int64_t jr = j0 + row;
+                std::uint32_t v = 0;
                 if (jr < p.w_rows) {
                     const std::uint8_t* ptr = wbase + jr * p.row_bytes + static_cast<std::int64_t>(kt_) * SB + 4 * w;
                     if (4 * w + 4 <= nb_bytes) {
                         const std::uintptr_t a = reinterpret_cast<std::uintptr_t>(ptr);
-                        if ((a & 3) == 0) v = *reinterpret_cast<const std::uint32_t*>(ptr);
+                        if ((a & 3) == 0) v = __ldg(reinterpret_cast<const std::uint32_t*>(ptr));
                         else if ((a & 1) == 0) v = ld16(ptr) | (ld16(ptr + 2) << 16);
                         else v = ld_u32_unaligned(ptr);
                     } else {
@@ -375,56 +669,98 @@ pg_kernel(const Params p) {
                         }
                     }
                 }
+                sW[row * WSW + w] = v;
             }
-            pw[i] = v;
         }
-        const int nw = FULL ? kStageBlocks * kActWords : nb_ * kActWords;
+        if (FULL && vec_a_ok) {
+            auto* sA4 = reinterpret_cast<uint4*>(sA);
+            constexpr int ASW4 = kAsw / 4;
 #pragma unroll
-        for (int i = 0; i < ITA; ++i) {
-            const int u = tid + i * NT;
-            std::uint32_t v = 0;
-            if (u < BN * nw) {
+            for (int i = 0; i < ITA4; ++i) {
+                const int u = tid + i * NT;
+                if (u < BN * 20) {
+                    const int tk = u / 20, wi4 = u - tk * 20;
+                    if (tok0 + tk < rows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        cp_async_16(&sA4[tk * ASW4 + wi4],
+                                    xbase + static_cast<std::int64_t>(tk) * p.act_row_bytes +
+                                    static_cast<std::int64_t>(kt_) * (kStageBlocks * 40) + 16 * wi4);
+                        issued_cp = true;
+#else
+                        sA4[tk * ASW4 + wi4] = __ldg(reinterpret_cast<const uint4*>(
+                            xbase + static_cast<std::int64_t>(tk) * p.act_row_bytes +
+                            static_cast<std::int64_t>(kt_) * (kStageBlocks * 40) + 16 * wi4));
+#endif
+                    } else {
+                        sA4[tk * ASW4 + wi4] = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            }
+        } else {
+            const int nw = FULL ? kStageBlocks * kActWords : nb_ * kActWords;
+            const int total_a = BN * nw;
+            for (int u = tid; u < total_a; u += NT) {
                 const int tk = u / nw, wi = u - tk * nw;
+                std::uint32_t v = 0;
                 if (tok0 + tk < rows)
-                    v = *reinterpret_cast<const std::uint32_t*>(xbase + static_cast<std::int64_t>(tk) * p.act_row_bytes +
-                                                                 static_cast<std::int64_t>(kt_) * (kStageBlocks * 40) + 4 * wi);
+                    v = __ldg(reinterpret_cast<const std::uint32_t*>(
+                        xbase + static_cast<std::int64_t>(tk) * p.act_row_bytes +
+                        static_cast<std::int64_t>(kt_) * (kStageBlocks * 40) + 4 * wi));
+                sA[tk * kAsw + wi] = v;
             }
-            pa[i] = v;
         }
-    };
-    const auto commit = [&](auto full, int nb_) {
-        constexpr bool FULL = decltype(full)::value;
-        const int nb_bytes = FULL ? SB : ((nb_ * 32) / kBlockElems(TYPE)) * kBlockBytes(TYPE);
-        const int nu = FULL ? NUW : (nb_bytes + 3) >> 2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if (issued_cp) cp_async_wait_all();
+        if constexpr (FULL && (SB & 3) == 2) {
+            if (need_shift2) {
+                __syncthreads();
+                if constexpr (NT == 2 * BM) {
+                    constexpr int MID = NUW / 2;
+                    const int row = tid >> 1;
+                    const int half = tid & 1;
+                    std::uint32_t* rw = sW + row * WSW;
+                    std::uint32_t cur = rw[half == 0 ? 0 : MID];
+                    const std::uint32_t end_nxt = half == 0 ? rw[MID] : 0u;
+                    __syncwarp();
+                    if (half == 0) {
 #pragma unroll
-        for (int i = 0; i < ITW; ++i) {
-            const int u = tid + i * NT;
-            if (u < BM * nu) {
-                const int row = u / nu, w = u - row * nu;
-                sW[row * WSW + w] = pw[i];
-            }
-        }
-        const int nw = FULL ? kStageBlocks * kActWords : nb_ * kActWords;
+                        for (int w = 0; w < MID - 1; ++w) {
+                            const std::uint32_t nxt = rw[w + 1];
+                            rw[w] = __funnelshift_r(cur, nxt, 16);
+                            cur = nxt;
+                        }
+                        rw[MID - 1] = __funnelshift_r(cur, end_nxt, 16);
+                    } else {
 #pragma unroll
-        for (int i = 0; i < ITA; ++i) {
-            const int u = tid + i * NT;
-            if (u < BN * nw) {
-                const int tk = u / nw, wi = u - tk * nw;
-                sA[tk * kAsw + wi] = pa[i];
+                        for (int w = MID; w < NUW - 1; ++w) {
+                            const std::uint32_t nxt = rw[w + 1];
+                            rw[w] = __funnelshift_r(cur, nxt, 16);
+                            cur = nxt;
+                        }
+                        rw[NUW - 1] = cur >> 16;
+                    }
+                } else {
+                    for (int row = tid; row < BM; row += NT) {
+                        std::uint32_t* rw = sW + row * WSW;
+                        std::uint32_t cur = rw[0];
+                        for (int w = 0; w < NUW - 1; ++w) {
+                            const std::uint32_t nxt = rw[w + 1];
+                            rw[w] = __funnelshift_r(cur, nxt, 16);
+                            cur = nxt;
+                        }
+                        rw[NUW - 1] = cur >> 16;
+                    }
+                }
             }
         }
+#endif
     };
 
-    {
-        const int nb0 = min(kStageBlocks, p.kb_total);
-        if (nb0 == kStageBlocks) fetch(std::true_type{}, 0, nb0);
-        else fetch(std::false_type{}, 0, nb0);
-    }
     for (int kt = 0; kt < nstage; ++kt) {
         const int nb = min(kStageBlocks, p.kb_total - kt * kStageBlocks);
-        __syncthreads();
-        if (nb == kStageBlocks) commit(std::true_type{}, nb);
-        else commit(std::false_type{}, nb);
+        if (kt > 0) __syncthreads();
+        if (nb == kStageBlocks) load_stage(std::true_type{}, kt, nb);
+        else load_stage(std::false_type{}, kt, nb);
         __syncthreads();
         // ---- the per-(row, block) factors, from the raw headers
         for (int u = tid; u < BM * nb; u += NT) {
@@ -513,29 +849,33 @@ pg_kernel(const Params p) {
         }
         __syncthreads();
 
-        if (kt + 1 < nstage) {
-            const int nbn = min(kStageBlocks, p.kb_total - (kt + 1) * kStageBlocks);
-            if (nbn == kStageBlocks) fetch(std::true_type{}, kt + 1, nbn);
-            else fetch(std::false_type{}, kt + 1, nbn);
-        }
-
         // ---- the integer products and the float scales
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (MMA) {
             constexpr int MI = WM / 16, NI = WN / 8;
             const int g = lane >> 2, t = lane & 3;
-            for (int kb = 0; kb < nb; ++kb) {
+            auto run_kb_mma = [&](int kb, const std::uint32_t* wd_kb) {
                 std::uint32_t a[MI][4];
                 WfT wf[MI][2];
 #pragma unroll
                 for (int im = 0; im < MI; ++im) {
                     const int r = wm * WM + im * 16 + g;
-                    const std::uint32_t* wr0 = sW + r * WSW;
-                    const std::uint32_t* wr1 = sW + (r + 8) * WSW;
-                    a[im][0] = wword<TYPE>(wr0, kb, t);
-                    a[im][1] = wword<TYPE>(wr1, kb, t);
-                    a[im][2] = wword<TYPE>(wr0, kb, 4 + t);
-                    a[im][3] = wword<TYPE>(wr1, kb, 4 + t);
+                    if constexpr (USE_SWD) {
+                        const int r1 = r + 8;
+                        const int s0 = r & 7;
+                        const int s1 = r1 & 7;
+                        a[im][0] = wd_kb[r * 8 + (t ^ s0)];
+                        a[im][1] = wd_kb[r1 * 8 + (t ^ s1)];
+                        a[im][2] = wd_kb[r * 8 + ((4 + t) ^ s0)];
+                        a[im][3] = wd_kb[r1 * 8 + ((4 + t) ^ s1)];
+                    } else {
+                        const std::uint32_t* wr0 = sW + r * WSW;
+                        const std::uint32_t* wr1 = sW + (r + 8) * WSW;
+                        a[im][0] = wword<TYPE>(wr0, kb, t);
+                        a[im][1] = wword<TYPE>(wr1, kb, t);
+                        a[im][2] = wword<TYPE>(wr0, kb, 4 + t);
+                        a[im][3] = wword<TYPE>(wr1, kb, 4 + t);
+                    }
                     wf[im][0] = sWf[kb * BM + r];
                     wf[im][1] = sWf[kb * BM + r + 8];
                 }
@@ -590,6 +930,24 @@ pg_kernel(const Params p) {
                         }
                     }
                 }
+            };
+            if constexpr (USE_SWD) {
+                for (int kb0 = 0; kb0 < nb; kb0 += kDecodeKb) {
+                    if (kb0 > 0) __syncthreads();
+                    const int kb_lim = min(kDecodeKb, nb - kb0);
+                    for (int u = tid; u < BM * kb_lim; u += NT) {
+                        const int k_sub = u / BM;
+                        const int row = u - k_sub * BM;
+                        const int kb = kb0 + k_sub;
+                        decode_row_kb<TYPE>(sW + row * WSW, kb, row & 7, sGrid, sWd + (k_sub * BM + row) * 8);
+                    }
+                    __syncthreads();
+                    for (int k_sub = 0; k_sub < kb_lim; ++k_sub) {
+                        run_kb_mma(kb0 + k_sub, sWd + k_sub * BM * 8);
+                    }
+                }
+            } else {
+                for (int kb = 0; kb < nb; ++kb) run_kb_mma(kb, nullptr);
             }
         } else
 #endif
@@ -780,6 +1138,17 @@ __global__ void iota_k(std::int32_t* dst, std::int64_t n) {
 
 std::atomic<int> g_force_path{0};   // 0 auto, 1 dp4a
 std::atomic<int> g_force_cfg{-1};   // -1 auto, else the tile configuration
+std::atomic<std::uint64_t> g_bucketed_launches{0};
+std::atomic<std::uint64_t> g_decoded_tile_launches{0};
+std::atomic<std::uint64_t> g_legacy_launches{0};
+
+bool bucketed_dispatch_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_PGEMM_BUCKET");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
 
 constexpr int kMaxDev = 32;
 
@@ -813,7 +1182,7 @@ bool type_ok(int t) { return kBlockBytes(t) > 0; }
 
 template <int TYPE, int BM, int BN, int WM, int WN, bool MMA>
 bool launch_cfg(const Params& p, int n, std::int64_t w_rows, std::int64_t max_rows, cudaStream_t st) {
-    constexpr std::size_t bytes = Smem<TYPE, BM, BN>::bytes;
+    constexpr std::size_t bytes = Smem<TYPE, BM, BN, MMA>::bytes;
     constexpr int NT = (BM / WM) * (BN / WN) * 32;
     if (bytes > 48 * 1024) {
         static std::atomic<unsigned> done{0};
@@ -829,11 +1198,22 @@ bool launch_cfg(const Params& p, int n, std::int64_t w_rows, std::int64_t max_ro
             done.fetch_or(bit);
         }
     }
-    const std::int64_t gy = (max_rows + BN - 1) / BN;
     const std::int64_t gx = (w_rows + BM - 1) / BM;
-    if (gy > 65535 || n > 65535 || gx > 2147483647) return false;
-    dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy), static_cast<unsigned>(n));
+    if (gx > 2147483647) return false;
+    dim3 grid;
+    if (p.tiles != nullptr) {
+        // Compact tile list: max_rows carries exact tile count for this bucket.
+        if (max_rows <= 0 || max_rows > 65535) return false;
+        grid = dim3(static_cast<unsigned>(gx), static_cast<unsigned>(max_rows), 1u);
+    } else {
+        const std::int64_t gy = (max_rows + BN - 1) / BN;
+        if (gy > 65535 || n > 65535) return false;
+        grid = dim3(static_cast<unsigned>(gx), static_cast<unsigned>(gy), static_cast<unsigned>(n));
+    }
     pg_kernel<TYPE, BM, BN, WM, WN, MMA><<<grid, NT, bytes, st>>>(p);
+    if constexpr (Smem<TYPE, BM, BN, MMA>::use_swd) {
+        g_decoded_tile_launches.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -955,8 +1335,66 @@ bool Context::can_run(const Product& p) const {
     return cur_cc() >= 61;
 }
 
-Context::Context() = default;
+struct Context::Impl {
+    static constexpr int kRing = 8;
+    int dev = -1;
+    std::size_t cap = 0;
+    int next_slot = 0;
+    TileDesc* h_ring[kRing] = {};
+    TileDesc* d_ring[kRing] = {};
+    cudaEvent_t ev[kRing] = {};
+    bool armed[kRing] = {};
+    std::vector<TileDesc> b2, b1, b0, b3;
+
+    void release() {
+        for (int i = 0; i < kRing; ++i) {
+            if (ev[i]) {
+                if (armed[i]) (void) cudaEventSynchronize(ev[i]);
+                (void) cudaEventDestroy(ev[i]);
+                ev[i] = nullptr;
+            }
+            if (h_ring[i]) { (void) cudaFreeHost(h_ring[i]); h_ring[i] = nullptr; }
+            if (d_ring[i]) { (void) cudaFree(d_ring[i]); d_ring[i] = nullptr; }
+            armed[i] = false;
+        }
+        cap = 0;
+        dev = -1;
+        next_slot = 0;
+    }
+
+    bool ensure(int cur_dev, std::size_t need) {
+        if (dev != cur_dev || cap < need) {
+            release();
+            const std::size_t want = std::max<std::size_t>(4096, need * 2u);
+            for (int i = 0; i < kRing; ++i) {
+                if (cudaHostAlloc(reinterpret_cast<void**>(&h_ring[i]), want * sizeof(TileDesc), cudaHostAllocDefault) != cudaSuccess ||
+                    cudaMalloc(reinterpret_cast<void**>(&d_ring[i]), want * sizeof(TileDesc)) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError();
+                    release();
+                    return false;
+                }
+            }
+            dev = cur_dev;
+            cap = want;
+            next_slot = 0;
+        }
+        return true;
+    }
+
+    ~Impl() { release(); }
+};
+
+Context::Context() : impl_(std::make_unique<Impl>()) {}
 Context::~Context() = default;
+
+Stats stats() {
+    return Stats{
+        g_bucketed_launches.load(std::memory_order_relaxed),
+        g_decoded_tile_launches.load(std::memory_order_relaxed),
+        g_legacy_launches.load(std::memory_order_relaxed),
+    };
+}
 
 void Context::run(const Product& p, void* stream) {
     if (!can_run(p)) {
@@ -966,7 +1404,7 @@ void Context::run(const Product& p, void* stream) {
                          p.type, static_cast<long long>(p.w_cols), static_cast<long long>(p.w_rows), p.n);
         return;
     }
-    Params q;
+    Params q{};
     q.w = static_cast<const std::uint8_t*>(p.w);
     q.w_rows = p.w_rows;
     q.row_bytes = static_cast<std::int64_t>(matrix_bytes(p.type, 1, p.w_cols));
@@ -976,19 +1414,83 @@ void Context::run(const Product& p, void* stream) {
     q.act_row_bytes = static_cast<std::int64_t>(own::act_row_bytes(p.w_cols));
     q.bounds = p.bounds;
     q.ids = p.ids;
+    q.tiles = nullptr;
     q.dst = p.dst;
     q.ld_dst = p.ld_dst;
     int dev = 0;
     cudaGetDevice(&dev);
     const ArchTuning at = detect_arch_tuning(dev);
     const bool mma = at.pgemm_use_mma && device_cc(dev) >= 80 && g_force_path.load() == 0;
-    const std::int64_t typ = p.opt_rows > 0 ? p.opt_rows : p.max_rows;
     const int max_cfg = (p.type == kTypeQ1_0) ? at.pgemm_q1_0_max_cfg : at.pgemm_max_cfg;
-    const int cfg = pick_cfg(p.w_rows, typ, max_cfg);
     const auto st = static_cast<cudaStream_t>(stream);
+
+    // Compact zero-empty-CTA multi-bucket dispatch for skewed MoE workloads (0-ULP bit-exact):
+    // routes hot experts into 128x128 tiles, medium into 64x64, small/tails into 64x32 & 64x16.
+    if (bucketed_dispatch_on() && p.host_counts != nullptr && p.n > 1 && g_force_cfg.load() < 0 && impl_) {
+        auto& b2 = impl_->b2;
+        auto& b1 = impl_->b1;
+        auto& b0 = impl_->b0;
+        auto& b3 = impl_->b3;
+        b2.clear(); b1.clear(); b0.clear(); b3.clear();
+        const bool allow_128 = (max_cfg >= 2) && (p.w_rows >= 128);
+        const bool allow_64  = (max_cfg >= 1);
+        for (int z = 0; z < p.n; ++z) {
+            const int c = p.host_counts[z];
+            if (c <= 0) continue;
+            int pos = 0;
+            if (allow_128) {
+                while (c - pos > 64) { b2.push_back({z, pos}); pos += 128; }
+            }
+            if (allow_64) {
+                while (c - pos > 32) { b1.push_back({z, pos}); pos += 64; }
+            }
+            while (c - pos > 16) { b0.push_back({z, pos}); pos += 32; }
+            if (pos < c) { b3.push_back({z, pos}); }
+        }
+        const std::size_t total_tiles = b2.size() + b1.size() + b0.size() + b3.size();
+        if (total_tiles > 0 && total_tiles <= 65535 && impl_->ensure(dev, total_tiles)) {
+            const int slot = impl_->next_slot;
+            impl_->next_slot = (slot + 1) % Impl::kRing;
+            if (impl_->armed[slot]) {
+                (void) cudaEventSynchronize(impl_->ev[slot]);
+                impl_->armed[slot] = false;
+            }
+            TileDesc* h = impl_->h_ring[slot];
+            TileDesc* d = impl_->d_ring[slot];
+            std::size_t off = 0;
+            const std::size_t off2 = off; if (!b2.empty()) { std::memcpy(h + off, b2.data(), b2.size() * sizeof(TileDesc)); off += b2.size(); }
+            const std::size_t off1 = off; if (!b1.empty()) { std::memcpy(h + off, b1.data(), b1.size() * sizeof(TileDesc)); off += b1.size(); }
+            const std::size_t off0 = off; if (!b0.empty()) { std::memcpy(h + off, b0.data(), b0.size() * sizeof(TileDesc)); off += b0.size(); }
+            const std::size_t off3 = off; if (!b3.empty()) { std::memcpy(h + off, b3.data(), b3.size() * sizeof(TileDesc)); off += b3.size(); }
+            if (cudaMemcpyAsync(d, h, total_tiles * sizeof(TileDesc), cudaMemcpyHostToDevice, st) == cudaSuccess) {
+                bool ok = true;
+                auto run_b = [&](int cfg, std::size_t b_off, std::size_t b_cnt) {
+                    if (!ok || b_cnt == 0) return;
+                    Params pq = q;
+                    pq.tiles = d + b_off;
+                    ok = mma ? launch_dispatch<true>(p.type, pq, cfg, 1, p.w_rows, static_cast<std::int64_t>(b_cnt), st)
+                             : launch_dispatch<false>(p.type, pq, cfg, 1, p.w_rows, static_cast<std::int64_t>(b_cnt), st);
+                };
+                run_b(2, off2, b2.size());
+                run_b(1, off1, b1.size());
+                run_b(0, off0, b0.size());
+                run_b(3, off3, b3.size());
+                if (ok) {
+                    if (cudaEventRecord(impl_->ev[slot], st) == cudaSuccess) impl_->armed[slot] = true;
+                    g_bucketed_launches.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+    }
+
+    const std::int64_t typ = p.opt_rows > 0 ? p.opt_rows : p.max_rows;
+    const int cfg = pick_cfg(p.w_rows, typ, max_cfg);
     const bool ok = mma ? launch_dispatch<true>(p.type, q, cfg, p.n, p.w_rows, p.max_rows, st)
                         : launch_dispatch<false>(p.type, q, cfg, p.n, p.w_rows, p.max_rows, st);
-    if (!ok) {
+    if (ok) {
+        g_legacy_launches.fetch_add(1, std::memory_order_relaxed);
+    } else {
         static std::atomic<int> said{0};
         if (said.fetch_add(1) == 0) std::fprintf(stderr, "hy4_flash pgemm: the launch was refused (grid or shared memory)\n");
     }

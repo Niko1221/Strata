@@ -220,6 +220,7 @@ struct MoeCtx {
     int32_t* pinned = nullptr;
     int32_t* pinned_cnt = nullptr;
     int pinned_cnt_cap = 0;
+    int last_cnt_n = 0;
     cublasHandle_t cublas = nullptr;
     cudaStream_t cublas_stream = nullptr;
     ~MoeCtx() {
@@ -405,11 +406,13 @@ std::vector<MoeBatchPlan> moe_prepare_batches(const std::vector<int32_t>& ids,
         while (metadata.size() % 4) metadata.push_back(0);
         offsets.push_back(metadata.size()); starts.push_back(row_entry.size());
         MoeBatchPlan plan; plan.n_slots = spec.n_slots;
+        plan.host_counts.assign((std::size_t) spec.n_slots, 0);
         for (int slot = 0; slot < spec.n_slots; ++slot) {
             metadata.push_back(plan.n_rows);
             const int e = expert_at[(std::size_t) slot];
             if (e < 0) continue;
             const auto& entries = by_expert[(std::size_t) e];
+            plan.host_counts[(std::size_t) slot] = (int32_t) entries.size();
             plan.max_rows = std::max(plan.max_rows, (int) entries.size());
             for (int entry : entries) {
                 if (inverse[(std::size_t) entry] >= 0) throw std::runtime_error("MoE plan: duplicate route entry");
@@ -449,10 +452,14 @@ std::vector<MoeBatchPlan> moe_prepare_batches(const std::vector<int32_t>& ids,
             // partitions and therefore FP32 accumulation order even when each expert is computed whole.
             child.max_rows = plan.max_rows;
             child.tile_rows_hint = tile_opt_rows(plan.n_rows, plan.n_slots, plan.max_rows);
+            child.host_counts.assign((std::size_t) plan.n_slots, 0);
             while (metadata.size() % 4) metadata.push_back(0);
             ChildView view{metadata.size(), 0, starts[pi] + (std::size_t) row0};
             for (int slot = 0; slot <= plan.n_slots; ++slot)
                 metadata.push_back(std::clamp(metadata[bo + slot] - row0, 0, child.n_rows));
+            for (int slot = 0; slot < plan.n_slots; ++slot)
+                child.host_counts[(std::size_t) slot] = metadata[view.bounds + (std::size_t) slot + 1] -
+                                                        metadata[view.bounds + (std::size_t) slot];
             while (metadata.size() % 4) metadata.push_back(0);
             view.absolute = metadata.size();
             for (int slot = 0; slot <= plan.n_slots; ++slot)
@@ -598,12 +605,14 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
         return v == nullptr || std::atoi(v) != 0;
     }();
     std::int64_t max_rows = 0, n_row = 0;
+    const int32_t* host_counts_ptr = nullptr;
     if (plan != nullptr) {
         if (plan->n_slots != n_idx || parts_out == nullptr)
             throw std::runtime_error("MoE plan: batch extent mismatch");
         bounds = plan->bounds; src = plan->src; ident = plan->identity; row_entry = plan->entries;
         max_rows = plan->max_rows; n_row = plan->n_rows;
         if (plan->xq) xq = plan->xq;
+        if ((int) plan->host_counts.size() == n_idx) host_counts_ptr = plan->host_counts.data();
     } else {
     // ---- sort the (token, pick) entries by expert, on the device
     if (cudaMemsetAsync(cnt, 0, (std::size_t) n_idx * 4, st) != cudaSuccess) return false;
@@ -613,11 +622,33 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
                                                                  cur, src, inv, active_scatter ? row_entry : nullptr);
     MMQ::iota(ident, (std::int64_t) ent, st);
 
-    // Read back the maximum rows per expert to size the MMQ grid.
-    if (cudaMemcpyAsync(mc->pinned, d_max, 8, cudaMemcpyDeviceToHost, st) != cudaSuccess) return false;
-    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
-    max_rows = (std::int64_t) mc->pinned[0];
-    n_row = (std::int64_t) mc->pinned[1];
+    // Read back per-expert row counts in the same single sync to size the grid and enable
+    // zero-empty-CTA multi-bucket tile dispatch (0 extra host syncs).
+    if (mc->pinned_cnt_cap < n_idx) {
+        if (mc->pinned_cnt) { cudaFreeHost(mc->pinned_cnt); mc->pinned_cnt = nullptr; mc->pinned_cnt_cap = 0; }
+        if (cudaHostAlloc((void**)&mc->pinned_cnt, (std::size_t) n_idx * sizeof(int32_t),
+                          strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess)
+            mc->pinned_cnt_cap = n_idx;
+        else
+            cudaGetLastError();
+    }
+    if (mc->pinned_cnt != nullptr && mc->pinned_cnt_cap >= n_idx) {
+        if (cudaMemcpyAsync(mc->pinned_cnt, cnt, (std::size_t) n_idx * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+        for (int ei = 0; ei < n_idx; ++ei) {
+            const int32_t c = mc->pinned_cnt[ei];
+            n_row += c;
+            if (c > max_rows) max_rows = c;
+        }
+        mc->last_cnt_n = n_idx;
+        host_counts_ptr = mc->pinned_cnt;
+    } else {
+        if (cudaMemcpyAsync(mc->pinned, d_max, 8, cudaMemcpyDeviceToHost, st) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+        max_rows = (std::int64_t) mc->pinned[0];
+        n_row = (std::int64_t) mc->pinned[1];
+    }
     if (max_rows <= 0 || n_row <= 0) return false;  // nothing landed: let the caller take the known-good path
 
     // ---- the activation rows, gathered by `src` as they are quantised
@@ -654,6 +685,7 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
         // Size the grid for the busiest expert but choose tile width for typical occupancy.
         pr.opt_rows = plan != nullptr && plan->tile_rows_hint >= 0 ? plan->tile_rows_hint
                       : tile_opt_rows(n_row, n_idx, max_rows);
+        pr.host_counts = host_counts_ptr;
         pr.dst = dst;
         pr.ld_dst = rows;
         mc->mctx->run(pr, st);
@@ -799,6 +831,7 @@ bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& gr
     if (cudaMemcpyAsync(mc->pinned_cnt, cnt, (std::size_t) n_expert * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess)
         return false;
     if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+    mc->last_cnt_n = n_expert;
 
     struct Slice { int e0, n_s; std::int64_t n_row, max_rows; };
     std::vector<Slice> slices;
@@ -843,6 +876,7 @@ bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& gr
             pr.total_rows = sl.n_row;
             pr.max_rows = sl.max_rows;
             pr.opt_rows = global_opt > 0 && global_opt < sl.max_rows ? global_opt : 0;
+            pr.host_counts = mc->pinned_cnt + sl.e0;
             pr.dst = dst;
             pr.ld_dst = rows;
             mc->mctx->run(pr, st);
@@ -1008,5 +1042,14 @@ bool grouped_product_mmq(const void* w, int ggml_type, std::size_t head_stride, 
 }
 
 void prefill_moe_release() { ctx_slot().reset(); }
+
+void prefill_moe_last_counts(int n_expert, std::vector<int32_t>& out) {
+    out.clear();
+    MoeCtx* mc = ctx_slot().get();
+    if (mc == nullptr || mc->pinned_cnt == nullptr || n_expert <= 0) return;
+    const int n = std::min(n_expert, mc->last_cnt_n);
+    if (n <= 0) return;
+    out.assign(mc->pinned_cnt, mc->pinned_cnt + n);
+}
 
 }  // namespace strata::hy4_flash

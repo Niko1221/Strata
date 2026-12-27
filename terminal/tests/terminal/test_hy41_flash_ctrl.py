@@ -561,10 +561,13 @@ class Report4BugsRegressionTests(unittest.TestCase):
                 self.assertEqual(got, {"temperature": 0.9, "top_p": 1.0, "top_k": -1}, (arch, thinking))
             self.assertFalse(http_api.mtp_greedy_default(arch, True, {}, {}, {}), arch)
 
-    def test_bug2_cpu_workers_defaults_to_auto_never_hardcoded_32(self):
-        env = hy4_flash.environment()
-        self.assertEqual(env["STRATA_HY4_FLASH_CPU_WORKERS"], "0")
-        self.assertNotEqual(env["STRATA_HY4_FLASH_CPU_WORKERS"], "32")
+    def test_bug2_env_wall_stripped_cpp_owns_defaults(self):
+        # P0-1 single-source-of-truth: hy4_flash.py must NOT inject a stale CUDA perf env wall
+        # (never hardcode CPU_WORKERS, PREFILL_CHUNK, PREFILL_SUPERCHUNK, PREFILL_PIPELINE,
+        # CPU_MISS_MAX, PIN_EXPERT_MMAP, TOKEN_GRAPH, STRATA_MMQ_KQ, or STRATA_HY4_FLASH_KV="f16").
+        self.assertEqual(hy4_flash.environment(), {})
+        self.assertEqual(hy4_flash.serving_environment(False), {})
+        self.assertEqual(hy4_flash.serving_environment(True), {})
 
     def test_bug3_per_quant_pack_identity_model_name_and_header_fingerprint(self):
         with tempfile.TemporaryDirectory() as d:
@@ -793,7 +796,8 @@ class Plan2P0AndQuickWinsTests(unittest.TestCase):
             self.assertIsNone(hy4_flash.prefill_loan_profile(s_res, card, avail))
             self.assertIsNone(hy4_flash.prefill_loan_profile(s, {**card, "uma": True}, avail))
 
-        # D1 + E1: WINDOW_COMPACT_ROWS defaults to 0; DFly2.1 emits --draft-window confidence (overridable)
+        # D1 + E1 + P0-1: zero CUDA env wall injected; explicit --set env overrides preserved;
+        # DFly2.1 emits --draft-window confidence (overridable) and --kv CLI intent only.
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             m1 = root / "Hy4.1-flash-IQ2_CH-00001-of-00002.gguf"
@@ -819,21 +823,111 @@ class Plan2P0AndQuickWinsTests(unittest.TestCase):
                 hy4_flash.defaults(s, c24)
                 cfg = hy4_flash.config(s, root)
                 hy4_flash.apply_runtime_defaults(cfg, s, c24)
-            self.assertEqual(cfg["env"]["STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS"], "0")
-            self.assertEqual(cfg["env"]["STRATA_HY4_FLASH_PREFILL_BORROW"], "1")
+            self.assertEqual(cfg["env"], {})
+            for forbidden in (
+                "STRATA_MMQ_KQ", "STRATA_HY4_FLASH_PREFILL_PIPELINE", "STRATA_HY4_FLASH_CPU_MISS_MAX",
+                "STRATA_HY4_FLASH_PIN_EXPERT_MMAP", "STRATA_HY4_FLASH_PREFILL_CHUNK",
+                "STRATA_HY4_FLASH_PREFILL_SUPERCHUNK", "STRATA_HY4_FLASH_KV",
+                "STRATA_HY4_FLASH_TOKEN_GRAPH", "STRATA_HY4_FLASH_CPU_WORKERS",
+                "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS", "STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY",
+                "HY4_FLASH_DIRECT_CONTEXT", "HY4_KV_Q8",
+            ):
+                self.assertNotIn(forbidden, cfg["env"])
+            self.assertIn("--kv", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "q8_0")
             self.assertIn("--draft-window", cfg["args"])
             self.assertEqual(cfg["args"][cfg["args"].index("--draft-window") + 1], "confidence")
 
-            # Explicit --set --draft-window=fixed override works cleanly
+            # HIP & SYCL configs get zero leaked CUDA env vars
+            for vendor, backend, marker, want_kv in (
+                ("amd", "hip", b"\0backend=hip\0HY4_KV_Q8\0", "q8"),
+                ("intel", "sycl", b"\0strata-hy4-sycl\0kv=fp16,q8_0\0", "q8_0"),
+            ):
+                bexe = root / f"strata-hy4-{backend}"
+                bexe.write_bytes(b"\0HY4_FLASH_EXPERT_HOST mode=\0--draft dfly requires F16 or Q8_0 KV\0" + marker)
+                bexe.chmod(0o755)
+                cb = Computer(ram_gb=64, engine_vendor=vendor, gpus=[
+                    {"index": 0, "vendor": vendor, "name": f"Test {backend}", "vram_gb": 16, "usable": True}])
+                sb = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), engine_path=str(bexe))
+                with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+                     mock.patch.object(hy4_flash, "available_vram_gib", return_value=15.4), \
+                     mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+                     mock.patch.object(ec, "detect_backend", return_value=(backend, "test")):
+                    hy4_flash.defaults(sb, cb)
+                    bcfg = hy4_flash.config(sb, root)
+                    hy4_flash.apply_runtime_defaults(bcfg, sb, cb)
+                self.assertEqual(bcfg["backend"], backend)
+                if backend == "hip":
+                    self.assertEqual(bcfg["env"], {"HY4_KV_Q8": "1"}, backend)
+                else:
+                    self.assertEqual(bcfg["env"], {}, backend)
+                self.assertEqual(bcfg["args"][bcfg["args"].index("--kv") + 1], want_kv)
+
+            # Explicit --set --draft-window=fixed and explicit user env overrides work cleanly
             s_fixed = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), engine_path=str(exe),
-                                       extra={"--draft-window": "fixed"})
+                                       extra={"--draft-window": "fixed", "STRATA_HY4_FLASH_PREFILL_CHUNK": "2048"})
             with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
                  mock.patch.object(hy4_flash, "available_vram_gib", return_value=23.4), \
                  mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
                  mock.patch.object(ec, "detect_backend", return_value=("cuda", "test")):
                 hy4_flash.defaults(s_fixed, c24)
                 cfg_fixed = hy4_flash.config(s_fixed, root)
+                hy4_flash.apply_runtime_defaults(cfg_fixed, s_fixed, c24)
             self.assertEqual(cfg_fixed["args"][cfg_fixed["args"].index("--draft-window") + 1], "fixed")
+            self.assertEqual(cfg_fixed["env"], {"STRATA_HY4_FLASH_PREFILL_CHUNK": "2048"})
+
+    def test_real_control_to_engine_smoke_zero_mocks(self):
+        """Real non-mocked Control -> Engine smoke test (Rule 2.4).
+
+        Builds an exact `hy4_flash.config()` (`args` + `env`) and boots the real compiled `strata-hy4`
+        binary when available (set `STRATA_HY4_SMOKE_BIN` or present in engine build dirs), proving
+        that every emitted flag & env var is accepted by C++ with zero `rc=2` config/env crashes
+        (such as invalid `CPU_WORKERS` or unknown flags).
+        """
+        import subprocess
+        env_bin = os.environ.get("STRATA_HY4_SMOKE_BIN")
+        candidates = [Path(env_bin)] if env_bin else [
+            HERE.parent / "engine" / "build" / name
+            for name in ("strata-hy4.exe", "strata-hy4")
+        ] + [
+            HERE.parent / "engine" / "build" / "Release" / name
+            for name in ("strata-hy4.exe", "strata-hy4")
+        ]
+        real_exe = next((p for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
+        if real_exe is None:
+            self.skipTest("No compiled strata-hy4 binary found (set STRATA_HY4_SMOKE_BIN to run live smoke)")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            m1 = root / "Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf"
+            m1.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=16))
+            pack = root / "pack"
+            for name in hy4_flash.PACK_FILES:
+                p = pack / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("fixture", encoding="utf-8")
+            c = Computer(ram_gb=64, engine_vendor="nvidia", gpus=[
+                {"index": 0, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 5070", "vram_gb": 12, "usable": True}])
+            s = S.LaunchSettings(family="hy4-flash", model="GSQ-RCO-IQ2_XXS", model_path=str(m1),
+                                 pack_path=str(pack), engine_path=str(real_exe), context=8192, expert_vram=4.0)
+            hy4_flash.defaults(s, c, HERE)
+            cfg = hy4_flash.config(s, HERE)
+            hy4_flash.apply_runtime_defaults(cfg, s, c)
+            self.assertEqual(cfg["env"], {})
+            run_env = {k: v for k, v in os.environ.items() if not k.startswith(("STRATA_HY4_", "HY4_FLASH_", "STRATA_MMQ_"))}
+            run_env.update(cfg["env"])
+            # Boot the real compiled binary with the exact args + env produced by hy4_flash.config().
+            # Because m1 is a minimal synthetic GGUF fixture (not a 44 GB model), the engine must parse ALL
+            # CLI flags and env vars cleanly and fail only on fixture geometry/weights — NEVER on unknown
+            # flags, invalid --kv, or invalid CPU_WORKERS/env parsing!
+            proc = subprocess.run(
+                [cfg["exe"], *cfg["args"], "--serve"],
+                env=run_env, input="QUIT\n", text=True, capture_output=True, timeout=30,
+            )
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            for bad in ("unknown flag", "unknown option", "invalid hy4-flash CPU expert", "is not q8_0", "CPU_WORKERS"):
+                self.assertNotIn(bad.lower(), combined.lower(), f"Control->Engine mismatch: {combined}")
+            # Also verify --help / --build-info or clean invocation without segfault (rc >= 0)
+            self.assertGreaterEqual(proc.returncode, 0, f"Engine crashed with signal {proc.returncode}: {combined}")
 
     def test_n1_metal_experts_header_uses_dynamic_hw_memsize_cap(self):
         hdr = (HERE.parent / "engine" / "metal" / "src" / "hy4flash_gguf" / "experts.h").read_text(encoding="utf-8")

@@ -2245,7 +2245,7 @@ int run_impl(int argc, char** argv) {
         } else if (dk == "dfly" || dk == "dfly2" || dk == "dfly21" || dk == "dfly2.1") {
             draft_has_dfly = true;
             const char* sfx_env = std::getenv("STRATA_HY4_FLASH_SUFFIX_DRAFT");
-            draft_enable_suffix = (sfx_env != nullptr && std::atoi(sfx_env) != 0);
+            draft_enable_suffix = (sfx_env == nullptr || std::atoi(sfx_env) != 0);
         } else if (dk == "suffix") {
             draft_has_dfly = false;
             draft_enable_suffix = true;
@@ -2432,7 +2432,9 @@ int run_impl(int argc, char** argv) {
             };
             std::fprintf(stderr,
                 "HY4_FLASH_ACTIVE_FEATURES arch=%s cc=%d uma=%d chunk=%d dense_arena=%d pair_gu=%d "
-                "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d shared_stream=%d draft_window=%s\n",
+                "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d shared_stream=%d "
+                "super_moe=%d lm_prefetch=%d pgemm_bucket=%d idx_fast=%d idx_tc=%d "
+                "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s\n",
                 at_feat.name, at_feat.cc, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
                 ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_RESIDENT_PAIR_GU", true) ? 1 : 0,
@@ -2442,9 +2444,43 @@ int run_impl(int argc, char** argv) {
                 ef_on("STRATA_HY4_FLASH_PREFILL_QUANT_REUSE", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_GPU_SAMPLE", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM", at_feat.arch != GpuArch::Turing) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_PREFILL_SUPER_MOE", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_PREFILL_LM_ASYNC", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_PGEMM_BUCKET", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_IDX_FAST", true) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_IDX_TC", false) && at_feat.cc >= 80) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
                 dfly_window_name(draft_window));
         }
         return serve_loop(ss);
+    }
+    {
+        const auto at_feat = detect_arch_tuning(own::engine_device());
+        auto ef_on = [](const char* n, bool def) {
+            const char* v = std::getenv(n);
+            return v ? (std::atoi(v) != 0) : def;
+        };
+        std::fprintf(stderr,
+            "HY4_FLASH_ACTIVE_FEATURES arch=%s cc=%d uma=%d chunk=%d dense_arena=%d pair_gu=%d "
+            "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d shared_stream=%d "
+            "super_moe=%d lm_prefetch=%d pgemm_bucket=%d idx_fast=%d idx_tc=%d "
+            "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s\n",
+            at_feat.name, at_feat.cc, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
+            ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_RESIDENT_PAIR_GU", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_PIN_EXPERT_MMAP", !at_feat.unified_memory) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_PREFILL_PIPELINE", !at_feat.unified_memory) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_PREFILL_ROW_PLAN", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_PREFILL_QUANT_REUSE", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_GPU_SAMPLE", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM", at_feat.arch != GpuArch::Turing) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_PREFILL_SUPER_MOE", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_PREFILL_LM_ASYNC", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_PGEMM_BUCKET", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_IDX_FAST", true) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_IDX_TC", false) && at_feat.cc >= 80) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
+            dfly_window_name(draft_window));
     }
     if (!sc.greedy())
         std::printf("                 seed %llu - the same seed, prompt and parameters repeat this run\n",

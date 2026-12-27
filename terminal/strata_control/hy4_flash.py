@@ -29,9 +29,8 @@ VENDOR_TO_BACKEND = {"nvidia": "cuda", "amd": "hip", "apple": "metal", "intel": 
 SUPPORTED_VENDORS = tuple(VENDOR_TO_BACKEND)
 
 RUNTIME_KEYS = (
-    "STRATA_HY4_FLASH_GPU_SAMPLE", "STRATA_HY4_FLASH_WINDOW", "STRATA_HY4_FLASH_WINDOW_GRAPH",
-    "STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS", "STRATA_HY4_FLASH_MTP_GRAPH",
-    "STRATA_HY4_FLASH_MTP_CACHE_ONLY", "STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY",
+    "STRATA_HY4_FLASH_MTP_GRAPH",
+    "STRATA_HY4_FLASH_MTP_CACHE_ONLY",
 )
 
 
@@ -223,92 +222,37 @@ def prefill_loan_profile(s, card, available: float):
 
 
 def apply_runtime_defaults(cfg: dict, s, computer) -> None:
-    """Measured single-GPU defaults after launch overrides; explicit settings always win.
+    """Apply minimal compatibility defaults after launch overrides; explicit settings always win.
 
-    Keep provenance so a second resolution (e.g. enabling CPU experts or changing
-    cards) can recompute our defaults without erasing the user's overrides.
+    All per-architecture performance defaults (prefill chunk/superchunk, pipeline, CPU workers/split,
+    pinned mmap, async MoE, GPU sampler, verify windows, auto Q8 KV) live in the C++ engines as the
+    single source of truth. Only legacy built-in MTP42 graph toggles (still opt-in in CUDA serve.cpp /
+    mtp.cu) are set here, strictly on CUDA when `--mtp` is enabled.
     """
     env = cfg.setdefault("env", {})
     previous = cfg.pop("hy4_flash_runtime_defaults", {})
     for key, value in previous.items():
         if key not in s.extra and env.get(key) == value:
-            base = serving_environment(s.mtp == "on" or bool(s.dfly_model))
-            if key in base:
-                env[key] = base[key]
-            else:
-                env.pop(key, None)
+            env.pop(key, None)
     selected = s.gpus or [0]
     card = next((c for c in computer.usable_gpus if len(selected) in (1, 2)
                  and int(c.get("index", -1)) == selected[0] and c.get("vendor") == "nvidia"), None)
-    h20 = card is not None and re.search(r"\bH20\b", card.get("name", ""), re.I) is not None
-    ada_4090 = card is not None and is_48g_4090(card)
-    # Feature defaults follow what the engine build supports, on one CUDA card or primary + peer.
-    caps = runtime_capabilities(cfg.get("exe", "")) if len(selected) in (1, 2) and cfg.get("backend") == "cuda" else set()
-    auto = {}
-    def default(key: str, enabled: bool):
-        if key in s.extra:
-            # derive_config already applies explicit --set, including removals.
-            return
-        if key not in env:
-            env[key] = auto[key] = "1" if enabled else "0"
-    def on(key: str, fallback="0") -> bool:
+    caps = (runtime_capabilities(cfg.get("exe", ""))
+            if card is not None and len(selected) in (1, 2) and cfg.get("backend") == "cuda" else set())
+    auto: dict[str, str] = {}
+
+    def on(key: str, fallback: str = "0") -> bool:
         return str(env.get(key, fallback)) not in ("0", "", "None")
-    default("STRATA_HY4_FLASH_GPU_SAMPLE", "sample" in caps)
+
     mtp = s.mtp == "on"
-    mtp_shape_ok = mtp and "draft" in caps and mtp_model_layout(s.model_path)[0]
-    chunk_key = "STRATA_HY4_FLASH_PREFILL_CHUNK"
-    borrow_key = "STRATA_HY4_FLASH_PREFILL_BORROW"
-    available = available_vram_gib(card) if card is not None and "window_borrow" in caps else 0
-    profile = prefill_loan_profile(s, card, available)
-    if profile and s.expert_vram is not None and s.expert_vram >= profile[1]:
-        chunk, _, credit = profile
-        if chunk_key not in s.extra:
-            env[chunk_key] = auto[chunk_key] = str(chunk)
-        if borrow_key not in s.extra:
-            env[borrow_key] = auto[borrow_key] = "1"
-        residual = "STRATA_HY4_FLASH_PREFILL_LM_R"
-        superchunk = str(env.get("STRATA_HY4_FLASH_PREFILL_SUPERCHUNK", "8192"))
-        build = detect_build(s)
-        reserve = trunk_reserve_gib(s.context or DEFAULT_CONTEXT, s.kv or "fp16", build=build, vram_gib=available) + dfly_reserve_gib(s)
-        if mtp:
-            reserve += draft_workspace_gib(s.context or DEFAULT_CONTEXT, s.kv or "fp16") + cfg.get("mtp_resident_bytes", 0) / 2**30
-        if (residual not in s.extra and residual not in env and on(borrow_key)
-                and "device_residual" in caps and superchunk.isdecimal() and 0 < int(superchunk) <= 8192
-                and s.expert_vram <= available - reserve + credit + 0.005):
-            env[residual] = auto[residual] = "vram"
-    if ada_4090:
-        default("STRATA_HY4_FLASH_ATTN_MMA_PREC", True)
-    if chunk_key not in s.extra and chunk_key not in auto and env.get(chunk_key) == "1024":
-        if s.expert_vram == 0:
-            env[chunk_key] = auto[chunk_key] = "256"
-        elif card is not None and s.expert_vram is not None:
-            context = s.context or DEFAULT_CONTEXT
-            available = available_vram_gib(card)
-            build = detect_build(s)
-            spare = available - s.expert_vram - trunk_reserve_gib(context, s.kv or "fp16", build=build, vram_gib=available) - dfly_reserve_gib(s)
-            if mtp:
-                spare -= draft_workspace_gib(context, s.kv or "fp16") + cfg.get("mtp_resident_bytes", 0) / 2**30
-            # Launch settings express the expert budget to the nearest 0.01 GiB.
-            preferred = preferred_prefill_chunk(available)
-            if preferred == 2048 and spare >= PREFILL_2048_EXTRA_GIB - 0.005:
-                env[chunk_key] = auto[chunk_key] = "2048"
-            elif preferred == 512 or spare < PREFILL_1024_EXTRA_GIB - 0.005:
-                small_host_draft = mtp and mtp_host_experts(s) and s.expert_vram < MIN_EXPERT_VRAM_GIB
-                env[chunk_key] = auto[chunk_key] = "256" if small_host_draft else "512"
-    cpu_key = "STRATA_HY4_FLASH_CPU_MISS_MAX"
-    if mtp and "window_cpu" not in caps and cpu_key not in s.extra and env.get(cpu_key, "0") != "0":
-        # An engine without CPU verify windows keeps MTP on the GPU rather than losing the window.
-        env[cpu_key] = auto[cpu_key] = "0"
-    compatible = ((mtp_shape_ok or (bool(s.dfly_model) and "dfly" in caps)) and (str(env.get(cpu_key, "0")) == "0" or "window_cpu" in caps)
-                  and on("STRATA_HY4_FLASH_ASYNC_MOE") and (s.dfly_model or s.resident_experts or on("STRATA_HY4_FLASH_PIN_EXPERT_MMAP"))
-                  and not on("STRATA_DF_PDL") and
-                  (not on("STRATA_HY4_FLASH_PREFILL_BORROW") or "window_borrow" in caps))
-    default("STRATA_HY4_FLASH_WINDOW", compatible and "window" in caps)
-    default("STRATA_HY4_FLASH_WINDOW_GRAPH", compatible and on("STRATA_HY4_FLASH_WINDOW") and on("STRATA_HY4_FLASH_GRAPHS"))
-    default("STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS", False)
-    default("STRATA_HY4_FLASH_MTP_GRAPH", mtp_shape_ok and not on("STRATA_DF_PDL"))
-    default("STRATA_HY4_FLASH_MTP_CACHE_ONLY", mtp_shape_ok)
-    default("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY", h20 and "conditional" in caps and on("STRATA_HY4_FLASH_WINDOW_GRAPH"))
+    mtp_shape_ok = bool(mtp and "draft" in caps and s.model_path and mtp_model_layout(s.model_path)[0])
+    if mtp_shape_ok:
+        for key, enabled in (
+            ("STRATA_HY4_FLASH_MTP_GRAPH", not on("STRATA_DF_PDL")),
+            ("STRATA_HY4_FLASH_MTP_CACHE_ONLY", True),
+        ):
+            if key not in s.extra and key not in env and enabled:
+                env[key] = auto[key] = "1"
     cfg["hy4_flash_runtime_defaults"] = auto
 
 
@@ -605,7 +549,7 @@ def defaults(s, computer, src: Path | None = None):
         s.drafting = "dfly2.1" if dfly_is_v21 else "dfly"
     ada_draft = mtp and is_48g_4090(card) and supported
     if mtp and s.draft_tokens is None:
-        cpu_window = (int(s.extra.get("STRATA_HY4_FLASH_CPU_MISS_MAX", environment()["STRATA_HY4_FLASH_CPU_MISS_MAX"]) or 0) > 0
+        cpu_window = (int(s.extra.get("STRATA_HY4_FLASH_CPU_MISS_MAX", "16") or 0) > 0
                       and str(s.extra.get("STRATA_HY4_FLASH_WINDOW", "1")) != "0")
         s.draft_tokens = 1 if reap25 or (ada_draft and not cpu_window) else 3
     if s.expert_vram is None:
@@ -1112,40 +1056,16 @@ def draft_workspace_gib(context: int, kv: str) -> float:
 
 
 def environment() -> dict[str, str]:
-    """Default engine environment for serving. Use launch --set to override a value."""
-    on = """STRATA_MMQ_KQ STRATA_HY4_FLASH_INDEXER STRATA_HY4_FLASH_DENSE_ARENA STRATA_HY4_FLASH_DEVICE_EPOCH
-        STRATA_HY4_FLASH_COMPACT_PAIR_GU STRATA_HY4_FLASH_RESIDENT_PAIR_GU STRATA_HY4_FLASH_PIN_EXPERT_MMAP
-        STRATA_HY4_FLASH_GRAPHS STRATA_HY4_FLASH_TOKEN_GRAPH STRATA_HY4_FLASH_ASYNC_MOE STRATA_HY4_FLASH_HOT_CACHE
-        STRATA_HY4_FLASH_ASYNC_COMPACT_MISS STRATA_HY4_FLASH_ASYNC_DEVICE_PLAN STRATA_HY4_FLASH_ASYNC_ROUTER_PUBLISH
-        STRATA_HY4_FLASH_ASYNC_SHARED_STREAM STRATA_HY4_FLASH_CPU_CACHE_FIRST STRATA_HY4_FLASH_CPU_DIRECT_PARTS
-        STRATA_CPU_Q81_VECTOR_QUANT STRATA_CPU_Q81_PAIR_GU STRATA_HY4_FLASH_PREFILL_PIPELINE
-        STRATA_HY4_FLASH_PREFILL_RESIDENT_MMQ STRATA_HY4_FLASH_PREFILL_ROW_PLAN STRATA_HY4_FLASH_PREFILL_ROW_SCATTER
-        STRATA_HY4_FLASH_PREFILL_QUANT_REUSE STRATA_HY4_FLASH_PREFILL_HOST_ASYNC STRATA_HY4_FLASH_PREFILL_DIRECT_DMA
-        STRATA_HY4_FLASH_CPU_Q81_ALIGNED STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR
-        STRATA_HY4_FLASH_HOT_CPU_COLD_FIRST STRATA_HY4_FLASH_CPU_IQ_SIMD
-        HY4_FLASH_ASYNC_PARALLEL_PIPELINE"""
-    off = """STRATA_HY4_FLASH_ASYNC_MAP_SYNC_ONCE STRATA_HY4_FLASH_ASYNC_SHARED_EARLY STRATA_HY4_FLASH_ASYNC_SINGLE_PHASE
-        HY4_FLASH_ASYNC_STAGE_PIPELINE
-        STRATA_CPU_Q81_PAIR_VNNI STRATA_HY4_FLASH_CPU_NATIVE_Q8K
-        STRATA_HY4_FLASH_PREFILL_BORROW"""
-    env = {k: "1" for k in on.split()}
-    env.update({k: "0" for k in off.split()})
-    # Every routed slot may go to the CPU; the auto split decides how many actually do.
-    # CPU workers = "0" (auto physical core count — never hardcode 32 threads which oversubscribes 6–16 core desktops!).
-    env.update(STRATA_HY4_FLASH_CPU_SPLIT="auto", STRATA_HY4_FLASH_CPU_MISS_MAX="16", STRATA_HY4_FLASH_CPU_WORKERS="0",
-               STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ="64", STRATA_HY4_FLASH_PREFILL_GROUP_ROWS="1024",
-               STRATA_HY4_FLASH_PREFILL_CHUNK="1024", STRATA_HY4_FLASH_PREFILL_SUPERCHUNK="8192", HY4_FLASH_ASYNC_STAGE_MAX_MISSES="2")
-    # PDL is an H20 tuning choice, not required for serving; the engine default remains
-    # appropriate on other CUDA architectures. Users may enable it with --set.
-    return env
+    """Default engine environment for serving.
+    All per-architecture performance defaults live in the C++ engines (CUDA/HIP/SYCL/Metal)
+    as the single source of truth; use launch --set to pass explicit overrides."""
+    return {}
 
 
 def serving_environment(mtp: bool) -> dict[str, str]:
-    env = environment()
-    if mtp:
-        env.update(STRATA_HY4_FLASH_VERIFY_DIRECT_DMA="1", STRATA_HY4_FLASH_VERIFY_HEADS="1",
-                   STRATA_HY4_FLASH_VERIFY_DECODE_EQUIVALENT="1", STRATA_HY4_FLASH_VERIFY_BATCH_DENSE="1")
-    return env
+    """Serving environment defaults (empty: C++ engines own all runtime defaults)."""
+    _ = mtp
+    return {}
 
 
 #: Prefill positions a chunk covers on Apple silicon. A multiple of the indexer's kpool, which the engine
@@ -1426,7 +1346,8 @@ def config(s, src: Path) -> dict:
     if "metal" in runtime_capabilities(str(engine_path(s, src))):
         return _metal_config(s, src, model, pack, mtp)
     draft_bytes = mtp_weight_bytes(model, host_experts=mtp_host_experts(s)) if mtp else 0
-    env = serving_environment(mtp or bool(s.dfly_model))
+    # Forward ONLY explicit user --set env overrides; all per-arch perf defaults live in C++.
+    env = {k: str(v) for k, v in (getattr(s, "extra", None) or {}).items() if not str(k).startswith("--")}
     exe = str(engine_path(s, src))
     engram = engram_companion_file(s)
     pictures_on = s.vision in ("on", "gpu", "cpu")
@@ -1469,12 +1390,14 @@ def config(s, src: Path) -> dict:
         kv_res = None
     kv_choice = s.kv or "fp16"
     kv_args: list[str] = []
-    extra_kv_env: dict[str, str] = {}
-    if backend == "hip":
-        kv_args = ["--kv", "q8" if kv_choice == "int8" else "fp16"]
-        extra_kv_env["HY4_KV_Q8"] = "1" if kv_choice == "int8" else "0"
-    elif backend == "sycl":
-        kv_args = ["--kv", "q8_0" if kv_choice == "int8" else "fp16"]
+    # Pass --kv CLI intent only (never force STRATA_HY4_FLASH_KV="f16" or HY4_KV_Q8="0" in env,
+    # which would disable C++ tight-VRAM auto-Q8 KV protection or leak CUDA keys into HIP/SYCL).
+    if s.kv == "int8":
+        kv_args = ["--kv", "q8" if backend == "hip" else "q8_0"]
+        if backend == "hip":
+            env.setdefault("HY4_KV_Q8", "1")
+    elif s.kv == "fp16" and "kv_q8" in caps:
+        kv_args = ["--kv", "f16" if backend == "cuda" else "fp16"]
     args = (["--native", str(model)] +
             (["--engram", str(engram)] if engram is not None else []) +
             ["--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
@@ -1502,8 +1425,7 @@ def config(s, src: Path) -> dict:
             "header_fingerprint": header_fingerprint(model),
             "tuning_version": TUNING_VERSION, "auto_args": auto_args, "user_args": user_args,
             "args": args,
-            "env": {**env, "HY4_FLASH_DIRECT_CONTEXT": str(s.context or DEFAULT_CONTEXT),
-                    "STRATA_HY4_FLASH_KV": KV_FORMATS[kv_choice], **extra_kv_env},
+            "env": env,
             "kv": kv_choice,
             **({"vision_mode": vmode} if pictures_on and vmode in ("cpu", "gpu") else {}),
             "gpu": s.gpus or [0], "parallel": parallel, "mtp": mtp, "mtp_resident_bytes": draft_bytes,

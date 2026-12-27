@@ -299,7 +299,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return fail("dfly: internal state out of step at " + std::to_string(a));
         const auto t_round = std::chrono::steady_clock::now();
         const int remaining = req.max_new - (int) produced.size();
-        const int eff_max = offload_verify ? std::min(hw_k_cap, backoff_cap) : hw_k_cap;
+        const int eff_max = (offload_verify && req.window == DflyWindow::fixed) ? std::min(hw_k_cap, backoff_cap) : hw_k_cap;
         int cap = std::min(eff_max, remaining - 1);
         // Plan 3 T2: 0-cost prose backoff — skip proposing entirely while paused and stay on the fast
         // 1-token CUDA graph (no DflyCapture overhead!), doing one capture resync right before re-probing.
@@ -355,10 +355,15 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             if (ssd_active) max_total = std::min(max_total, 2);
             if (kv == 0) {
                 // Standalone zero-VRAM suffix proposal (or DFly paused/gated to 0!).
+                // When DFly is active, require a strong verbatim match (>= 8 tokens) so short trigram hits
+                // in novel prose never override DFly's confidence gate or inflate offload verify windows.
                 const int got = rt.suffix.propose(max_total, draft);
-                if (got > 0) {
-                    // Enforce indexer engagement boundary across the first chunk.
+                const int mlen = rt.suffix.last_match();
+                if (got > 0 && (!have_dfly || mlen >= 8)) {
                     int legal = got;
+                    if (have_dfly && offload_verify && mlen < 16)
+                        legal = std::min(legal, DflyDrafter::kMaxK);
+                    // Enforce indexer engagement boundary across the first chunk.
                     while (legal > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
                                         indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a,
                                                      std::min(legal, DflyDrafter::kMaxK) + 1).engaged)
@@ -367,10 +372,16 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                 }
             } else if (kv < max_total) {
                 // Chain suffix continuation right after DFly2.1's chosen prefix (E2).
+                // Require mlen >= 8 to eliminate false-positive 4-gram chaining on novel prose while
+                // preserving long-context / code verbatim copy bursts; on partial-VRAM offload, stay
+                // inside the single 8-row GPU verify window unless mlen >= 16.
                 int mlen = 0;
                 const int got = rt.suffix.propose_after(draft, kv, max_total - kv, draft + kv, &mlen);
-                if (got > 0 && mlen >= 4) {
-                    suffix_k = got;
+                if (got > 0 && mlen >= 8) {
+                    int take = got;
+                    if (offload_verify && mlen < 16)
+                        take = std::min(take, std::max(0, DflyDrafter::kMaxK - kv));
+                    suffix_k = take;
                 }
             }
         }
@@ -416,8 +427,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             co.logits_last_only = (w == 1) && !want_capture;
             co.device_logits_out = req.device_logits ? &dlg : nullptr;
             co.dfly = want_capture ? &rt.win : nullptr;
-            co.speculative = offload_verify && (w > 1);
-            co.decode_equivalent = offload_verify && (w > 1);
+            co.speculative = offload_verify && (w > 1 || want_capture);
+            co.decode_equivalent = offload_verify && (w > 1 || want_capture);
             co.exact_columns = (w > 1) || want_capture;
             if (want_capture) rt.win.mode = DflyCapture::Mode::verify_window;
             dlg = nullptr;

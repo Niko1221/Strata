@@ -123,7 +123,8 @@ public:
             const float value = score_f(std::size_t(keys[at]));
             if (best < 0 || value < least) { best = candidate; least = value; }
         }
-        return best >= 0 && score_f(incoming) > least ? best : -1;
+        const float inc = score_f(incoming);
+        return best >= 0 && (least <= 0.0f ? (inc > 0.0f) : (inc >= 1.5f && inc > least * 1.25f)) ? best : -1;
     }
 };
 }

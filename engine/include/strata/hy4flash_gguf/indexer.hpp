@@ -93,4 +93,11 @@ bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, 
 /// returns early because the host already says 0.
 bool indexer_force_reset(IndexerCache& c, std::string& err);
 
+struct IndexerStats {
+    uint64_t fast_select_hits = 0;
+    uint64_t tc_score_hits = 0;
+    uint64_t fast_pool1_hits = 0;
+};
+IndexerStats indexer_stats();
+
 }  // namespace strata::hy4_flash

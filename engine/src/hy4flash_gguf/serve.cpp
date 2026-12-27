@@ -156,7 +156,6 @@ int serve_loop(const ServeState& s) {
         std::fflush(stdout);
         return 2;
     }
-    const int chunk = prefill_chunk_max();
     const bool gpu_sampling=[] {
         const char* e=std::getenv("STRATA_HY4_FLASH_GPU_SAMPLE");
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
@@ -508,6 +507,7 @@ int serve_loop(const ServeState& s) {
         if(request_mtp)request_mtp->rewind((int)reuse);
 
         // the prompt, in chunks, with only the tail producing logits
+        const int chunk = prefill_chunk_max();
         std::size_t done = reuse;
         while (!failed && ids.size() - done > (std::size_t) chunk) {
             if (control()) { finish="cancel"; break; }

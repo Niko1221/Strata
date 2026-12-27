@@ -16,12 +16,17 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 
 namespace strata::hy4_flash {
 namespace {
+
+std::atomic<uint64_t> g_idx_fast_select_hits{0};
+std::atomic<uint64_t> g_idx_tc_score_hits{0};
+std::atomic<uint64_t> g_idx_fast_pool1_hits{0};
 
 constexpr int kBlock = 256;
 __global__ void commit_carry_k(float* vg,const float* saved,int kd,int kp,int base,int old_end,const RoundVerdict* verdict,const DeviceLoopState* state=nullptr) {
@@ -474,7 +479,7 @@ __global__ void scale_k(float* __restrict__ x, float s, long long n) {
 bool idx_fast_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_IDX_FAST");
-        return v != nullptr && *v != '\0' && *v != '0';
+        return v == nullptr || (*v != '\0' && std::atoi(v) != 0);
     }();
     return on;
 }
@@ -1026,14 +1031,15 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                                              w.ape, w.compressor_norm,
                                              static_cast<float*>(c.pooled[static_cast<std::size_t>(layer)]),
                                              kp, n_rot, theta_scale, rms_eps, cnt);
+        g_idx_fast_pool1_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
         const int max_new = n_tok / kp + 1;        // the most groups a chunk of n_tok can complete
         carry_load_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>((const float*) c.vg[(std::size_t) layer],
                                                                          vgs, kd, kp, cnt);
         pack_vg<<<grid_for((long long)kd * n_tok), kBlock, 0, s>>>(iv, ig, vgs, kd, n_tok, cnt, reference);
         if (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty())
-            cudaMemcpyAsync(c.verify_vg[(std::size_t) layer], vgs,
-                (std::size_t) 2 * kd * (n_tok + base_pos % kp) * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
+                vgs, static_cast<float*>(c.verify_vg[(std::size_t) layer]), kd, n_tok, cnt);
         if (window_save != nullptr)
             save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
                 vgs, window_save, kd, n_tok, cnt);
@@ -1096,6 +1102,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
             score_tf32_1tok_k<<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
                                                 c.max_pool, n_tok, kp, cnt);
         }
+        g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
         const int score_blocks = std::min(2 * idx_sm_count(), (c.max_pool + 7) / 8);
         dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
@@ -1105,6 +1112,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     if (fast_idx && !reference) {
         select_fast_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
                                                plan.select_tail);
+        g_idx_fast_select_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
         select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
                                           plan.select_tail, reference);
@@ -1176,6 +1184,14 @@ bool indexer_force_reset(IndexerCache& c, std::string& err) {
     c.carry = 0;
     c.valid_pos = 0;
     return true;
+}
+
+IndexerStats indexer_stats() {
+    return IndexerStats{
+        g_idx_fast_select_hits.load(std::memory_order_relaxed),
+        g_idx_tc_score_hits.load(std::memory_order_relaxed),
+        g_idx_fast_pool1_hits.load(std::memory_order_relaxed),
+    };
 }
 
 }  // namespace strata::hy4_flash

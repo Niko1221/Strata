@@ -40,24 +40,52 @@ bool dfly_window_parse(const std::string& s, DflyWindow& out) {
 void DflyWindowCosts::observe(const DflyCostConfig& c, int kv, double ms) {
     if (kv < 0 || kv > kDflyPolicySlots || !(ms > 0.0)) return;
     const double ratio = c.cost_ratio[(std::size_t) kv];
+    const double norm_ms = ms / ratio;
     if (n_scale == 0) {
-        scale = ms / ratio;   // the first sample sets the units; every estimate scales with it alike
+        scale = norm_ms;   // the first sample sets the units; every estimate scales with it alike
+    } else if (norm_ms < 0.5 * scale && (n_scale <= 4 || norm_ms < 0.25 * scale)) {
+        // Cold-I/O / graph-capture recovery: a dramatically faster warm sample proves an earlier
+        // sample (e.g. cold SSD/9p Engram read) poisoned the baseline; snap scale down and clear
+        // single-sample cold-poisoned width EMAs so no width stays permanently latched out.
+        scale = (n_scale <= 4) ? norm_ms : (0.5 * scale + 0.5 * norm_ms);
+        for (int j = 0; j <= kDflyPolicySlots; ++j) {
+            if (n[(std::size_t) j] > 0 && n[(std::size_t) j] <= 2 &&
+                ema[(std::size_t) j] > 3.0 * c.cost_ratio[(std::size_t) j] * scale) {
+                ema[(std::size_t) j] = 0.0;
+                n[(std::size_t) j] = 0;
+            }
+        }
     } else {
-        const double s = std::clamp(ms / ratio, c.cost_clamp_lo * scale, c.cost_clamp_hi * scale);
+        const double s = std::clamp(norm_ms, c.cost_clamp_lo * scale, c.cost_clamp_hi * scale);
         scale += (s > scale ? c.cost_alpha_up : c.cost_alpha) * (s - scale);
     }
     ++n_scale;
     double& e = ema[(std::size_t) kv];
-    if (n[(std::size_t) kv] == 0) e = ratio * scale;   // start from the prior, then follow the samples
+    if (n[(std::size_t) kv] == 0) {
+        e = ratio * scale;   // start from the prior, then follow the samples
+    } else if (ms < 0.5 * e && (n[(std::size_t) kv] <= 2 || ms < 0.25 * e)) {
+        // Fast downward recovery from a cold-I/O outlier on this width.
+        e = (n[(std::size_t) kv] <= 2) ? ms : (0.5 * e + 0.5 * ms);
+        ++n[(std::size_t) kv];
+        return;
+    }
     const double v = std::clamp(ms, c.cost_clamp_lo * e, c.cost_clamp_hi * e);
     e += (v > e ? c.cost_alpha_up : c.cost_alpha) * (v - e);
     ++n[(std::size_t) kv];
 }
 
 double DflyWindowCosts::estimate(const DflyCostConfig& c, int kv) const {
-    if (n[(std::size_t) kv] > 0) return ema[(std::size_t) kv];
     const double ratio = c.cost_ratio[(std::size_t) kv];
-    return n_scale > 0 ? ratio * scale : ratio;
+    const double prior = n_scale > 0 ? ratio * scale : ratio;
+    if (n[(std::size_t) kv] > 0) {
+        // Guard against a cold-I/O stall recorded once on an infrequently probed width: once global
+        // scale has settled much lower, cap stale low-count EMAs so choose() can re-probe the width.
+        if (n_scale >= 4 && n[(std::size_t) kv] <= 2 && ema[(std::size_t) kv] > 3.0 * prior) {
+            return prior;
+        }
+        return ema[(std::size_t) kv];
+    }
+    return prior;
 }
 
 bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::string& err) {

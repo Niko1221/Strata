@@ -439,10 +439,22 @@ int plan_window_cpu(WindowLayer& a,WindowMailbox& m,int tokens,const int* distin
     }();
     const bool prefer_unpinned = !use_ssd && prefer_unpinned_env && has_partial_host_pin(gg);
     uint8_t taken[kWindowEntries] = {};
+    // Route COLDEST misses to CPU (no VRAM promotion) and reserve HOTTEST misses for GPU PCIe + VRAM admission.
+    int cpu_order[kWindowEntries];
+    for (int oi = 0; oi < nd; ++oi) cpu_order[oi] = nd - 1 - oi;
+    if (hot_cache && nd > 1) {
+        std::stable_sort(cpu_order, cpu_order + nd, [&](int a_idx, int b_idx) {
+            const int ea = m.ids[distinct[a_idx]];
+            const int eb = m.ids[distinct[b_idx]];
+            return heat.score((std::size_t)a.block * (std::size_t)n_expert + (std::size_t)ea) <
+                   heat.score((std::size_t)a.block * (std::size_t)n_expert + (std::size_t)eb);
+        });
+    }
     int n=0;
     const int n_passes = prefer_unpinned ? 2 : 1;
     for (int pass = 0; pass < n_passes && n < allowed && layer_room > 0; ++pass) {
-        for(int j=nd-1;j>=0 && n<allowed && layer_room>0;--j) {
+        for(int oi=0; oi<nd && n<allowed && layer_room>0; ++oi) {
+            const int j = cpu_order[oi];
             if(taken[j])continue;
             const int i=distinct[j];
             if(m.index[0][i]>=0)continue;

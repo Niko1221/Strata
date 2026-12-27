@@ -38,6 +38,7 @@ struct MoeBatchPlan {
     int n_slots = 0, n_rows = 0, max_rows = 0;
     int workspace_rows = 0, weight_base = 0;
     std::int64_t tile_rows_hint = -1;
+    std::vector<int32_t> host_counts;
     std::vector<MoeBatchPlan> children;
 };
 std::vector<MoeBatchPlan> moe_prepare_batches(const std::vector<int32_t>& ids,
@@ -80,5 +81,8 @@ bool grouped_product_mmq(const void* w, int ggml_type, std::size_t head_stride, 
 
 /// Free the MMQ launch context and the pinned readback this path keeps per thread.
 void prefill_moe_release();
+
+/// Copy per-expert routing counts from the most recent batched MMQ call on this thread (zero extra syncs).
+void prefill_moe_last_counts(int n_expert, std::vector<int32_t>& out);
 
 }  // namespace strata::hy4_flash

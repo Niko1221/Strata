@@ -68,7 +68,7 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
     if(!dense.work||!dense.file||dense.file->no_engram||T<2||T>8||g.idx_kpool!=4||g.engram_ngram_size!=3||remaining<T||remaining>8192)return false;
     auto& w=*dense.work;auto& gg=dense.file->gg;
     if(!w.idx||w.window_generation!=w.sc.generation||!w.slices.drain_window()||!w.slices.drain_async())return false;
-    for(int c=0;c<4;++c)if(!w.window_graph[T][c].source)return false;
+    if(!w.window_graph[T].source)return false;
     if(!mtp.loop_ready(T,w.idx_engaged))return false;
     // The last request may have ended with a T1/T2/T3 tail. Replaying a T4
     // target graph while the service still plans that tail deadlocks on phase B.
@@ -113,7 +113,7 @@ bool forward_device_loop(DenseResidency& dense,KvCache& cache,const Geometry& g,
         ck(cudaStreamGetCaptureInfo(r.body,&status,nullptr,nullptr,&deps,&edges,&count));
         cudaGraphNodeParams sw{};sw.type=cudaGraphNodeTypeConditional;sw.conditional.handle=carry;sw.conditional.type=cudaGraphCondTypeSwitch;sw.conditional.size=4;
         cudaGraphNode_t choose;ck(cudaGraphAddNode(&choose,body_graph,deps,edges,count,&sw));
-        for(int c=0;c<4;++c){cudaGraphNode_t target;ck(cudaGraphAddChildGraphNode(&target,sw.conditional.phGraph_out[c],nullptr,0,w.window_graph[T][c].source));}
+        for(int c=0;c<4;++c){cudaGraphNode_t target;ck(cudaGraphAddChildGraphNode(&target,sw.conditional.phGraph_out[c],nullptr,0,w.window_graph[T].source));}
         ck(cudaStreamUpdateCaptureDependencies(r.body,&choose,nullptr,1,cudaStreamSetCaptureDependencies));
         loop_hidden_k<<<(T*g.hidden_dim+255)/256,256,0,r.body>>>(static_cast<DeviceLoopState*>(state.p),static_cast<float*>(w.window_hidden.p),hidden,g.hidden_dim,T);
         const auto* v=sampler.record_loop(static_cast<float*>(w.sc.buf[Scratch::kLogits].p),g.vocab_size,T,static_cast<int*>(tokens.p),static_cast<int*>(hist.p),static_cast<DeviceLoopState*>(state.p),r.body);

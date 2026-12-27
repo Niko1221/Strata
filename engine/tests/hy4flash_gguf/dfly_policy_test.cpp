@@ -56,6 +56,18 @@ int main() {
         for (int i = 0; i < 10; ++i) r.observe(c, 2, 28.0);
         for (int i = 0; i < 100; ++i) r.observe(c, 2, 33.0);
         check(r.estimate(c, 2) > 32.5, "a lasting rise is followed");
+        // Cold-I/O outlier recovery (#387): a 39.7s cold Engram stall on round 1 must not permanently
+        // poison scale or latch kv=0 after warm GPU rounds arrive.
+        DflyWindowCosts cold;
+        cold.observe(c, 7, 39700.0);
+        for (int i = 0; i < 5; ++i) cold.observe(c, 0, 11.0);
+        check(cold.estimate(c, 7) < 60.0, "cold 39.7s I/O spike recovers cleanly after warm rounds");
+        DflyGateConfig gc_cold;
+        gc_cold.eta = 0.0;
+        DflyConfidenceGate gate_cold(gc_cold, &cold);
+        const float sure7[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+        gate_cold.observe(sure7, 0, 1, 0, 11.0, 11.5);
+        check(gate_cold.choose(sure7, 7) == 7, "confidence gate does not latch kv=0 after cold I/O spike");
     }
 
     // The gate. Verify costs of the H20 model by kv (the rest of the round after the proposal).
