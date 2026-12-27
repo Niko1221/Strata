@@ -392,7 +392,7 @@ public:
     }
     void commit_vram_adapt_path(const int* path, int n_committed, int next_pos) {
         if (gguf_exp && gguf_exp->active() && !dump && !tap && force_route_dir.empty()) {
-            gguf_exp->commit_adapt(n_committed, next_pos);
+            gguf_exp->commit_adapt(n_committed, next_pos, path);
             return;
         }
         if (!vcache || !vcache->adaptive() || dump || tap || !force_route_dir.empty()) return;
