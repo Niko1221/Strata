@@ -526,6 +526,10 @@ For compatible HC up projections, the engine stores 16 six-bit coefficients and 
 scale per group. It checks that every value converts back to the same BF16 bits before using
 this format. The GGUF weights on disk stay unchanged.
 
+For resident IQ4_XS experts, prompt projections load four input blocks together. Decode can
+reuse weights for repeated experts and add the eight routed outputs in rank order at the
+next HC read.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.

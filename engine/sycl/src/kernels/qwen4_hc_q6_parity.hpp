@@ -76,6 +76,26 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
     for (auto& v : host_r) v = sample(random);
     for (auto& v : host_bo) v = sample(random);
     for (auto& v : host_inj) v = sample(random);
+    // Keep the original expected update. A zero shared gate logit
+    // supplies one half. Distribute the other half over all eight
+    // possible route ranks, with a different active rank in each column.
+    auto* route_counts = allocate.template operator()<int>(2);
+    auto* partial = f32(M * 8 * N);
+    auto* weights = f32(M * 8);
+    auto* gates = f32(M);
+    std::vector<float> terms(M * 8 * N);
+    std::vector<float> routes(M * 8);
+    for (int t = 0; t < M; ++t) {
+        for (int r = 0; r < 8; ++r) routes[t * 8 + r] = 1.f / float(2 << r);
+        for (int i = 0; i < N; ++i) {
+            const int rank = (t + i) % 8;
+            terms[(t * 8 + rank) * N + i] = host_bo[t * N + i] * float(1 << rank);
+        }
+    }
+    q.memcpy(partial, terms.data(), terms.size() * sizeof(float));
+    q.memcpy(weights, routes.data(), routes.size() * sizeof(float));
+    q.memset(gates, 0, M * sizeof(float));
+    const Qwen4RoutedTerms join{route_counts, partial, weights, gates};
     constexpr size_t row_words = LR + 2 * HC + N + D;
     float *ref = f32(M * row_words), *got = f32(M * row_words);
     auto *ref_q8 = allocate.template operator()<uint8_t>(M * qbytes), *got_q8 = allocate.template operator()<uint8_t>(M * qbytes);
@@ -146,8 +166,12 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
         q.wait_and_throw();
         if (bank == 0) std::fprintf(stderr, "%s: first weight bank uploaded to device\n", name);
         for (int n = 1; n <= M; ++n) for (bool apply : {false, true}) for (bool quant : {false, true}) {
-            const int modes = paired ? 6 : 3;
+            const int modes = !paired ? 3 : apply && quant && n >= 2 ? 8 : 6;
             for (int mode = 0; mode < modes; ++mode) {
+                if (mode >= 6) {
+                    // A short plan must leave the original update alone.
+                    q.fill(route_counts + 1, mode == 6 ? 8 * n : 0, 1);
+                }
                 float* output = mode ? got : ref;
                 auto* q8 = mode ? got_q8 : ref_q8;
                 q.memset(output, mode ? 0x3c : 0x38, n * row_words * sizeof(float));
@@ -182,7 +206,8 @@ inline int qwen4_hc_q6_parity(const std::filesystem::path& pack, const char* q8_
                 // specialization without changing any arithmetic input.
                 const auto* next = mode == 5 ? reinterpret_cast<const uint8_t*>(wd) : nullptr;
                 const bool produced = fused_gr_read_multi_packed(args, n, xn, &q, nullptr, 0,
-                    mode >= 4 ? columns : use_q6 ? q6 : nullptr, use_q8 ? packed : nullptr, layout, use_q8, &gdn, next);
+                    mode >= 4 ? columns : use_q6 ? q6 : nullptr, use_q8 ? packed : nullptr, layout, use_q8, &gdn, next,
+                    mode >= 6 ? &join : nullptr);
                 if (gdn.prepared) {
                     if (n < 1 || !gdn.buffer || !produced ||
                         !native_qwen4_prepare_gdn_q5(q8, reference, M * prepared_bytes, N, 8192, 4096, n, &q))

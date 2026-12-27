@@ -2,7 +2,9 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "../qwen4_bmg.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_router.hpp"
 #include "strata/kqp_b70.hpp"
+#include "qwen4_moe_down.hpp"
 #include "qwen4_qsa_prepare.hpp"
 #include "qwen4_ple_window.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -467,6 +469,91 @@ static bool check_q8_soa(sycl::queue& q, int inner, int rows) {
     return same;
 }
 
+// Compare both projections, the route plan (including untouched words),
+// the shared gate and the input of the deferred down projection.
+static bool check_shared_route(sycl::queue& q, float* x, uint8_t* xq, const uint8_t* raw, uint8_t* packed,
+                               uint8_t* weights, uint8_t* reordered) {
+    constexpr int width = 2048, hidden = 512, experts = 256;
+    struct Result {
+        float logits[8 * experts], gate[8 * hidden], up[8 * hidden], scalar[8];
+        alignas(8) int32_t plan[640];
+        int32_t ids[64];
+        float weights[64];
+        uint32_t error;
+        alignas(8) uint8_t image[8 * (hidden / 32) * 36];
+    };
+    auto* results = sycl::malloc_shared<Result>(2, q);
+    auto* matrix = sycl::malloc_shared<uint16_t>((experts + 1) * width, q);
+    auto* scalar = matrix + experts * width;
+    auto* slots = sycl::malloc_shared<int32_t>(experts, q);
+    auto* cache = sycl::malloc_device<uint8_t>(64 * experts, q);
+    auto* offsets = sycl::malloc_shared<unsigned long long>(experts, q);
+    uint64_t table[experts];
+    std::mt19937 rng(1927);
+    for (int i = 0; i < (experts + 1) * width; ++i)
+        matrix[i] = uint16_t((rng() & 0x8000u) | (0x3980u + rng() % 0x400u));
+    for (int i = 0; i < experts; ++i) slots[i] = (i * 91 + 17) % experts;
+    const size_t bytes = k::native_mmvq_weight_bytes(8, width, hidden);
+    for (int i = 0; i < 3; ++i) {
+        const int in = i == 2 ? hidden : width, out = i == 2 ? width : hidden;
+        k::native_q8_0_pack_host(raw + i * bytes, packed + i * bytes, in, out);
+        k::native_q8_0_packed_register(weights + i * bytes, reordered + i * bytes, in, out);
+    }
+    q.memcpy(reordered, packed, 3 * bytes).wait_and_throw();
+    bool equal = true;
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        if (scenario == 2) {
+            // Every rank in the same lane sees the same value.
+            for (int i = 32; i < experts; i += 32)
+                std::copy_n(matrix, 32 * width, matrix + i * width);
+        }
+        if (scenario >= 3) std::fill_n(matrix, width * experts, uint16_t(0));
+        if (scenario == 3) {
+            // With a nonzero first input, seven experts beat the tie at
+            // rank eight. Changing its sign switches the winning lane.
+            for (int i = 1; i <= 7; ++i) {
+                matrix[(32 * i) * width] = uint16_t(0x3f80 + 8 * i);
+                matrix[(32 * i + 31) * width] = uint16_t(0xbf80 + 8 * i);
+            }
+        }
+        for (int i = 0; i < experts; ++i)
+            offsets[i] = table[i] = i * 64 - (scenario && i == experts - 1 ? 16 : 0);
+        const bool direct = strata::qwen4_bmg::uniform_slots(table, experts, 64);
+        if (direct != (scenario == 0)) equal = false;
+        for (int n = 1; n <= 8; ++n) {
+            std::memset(results, 0xa5, 2 * sizeof(Result));
+            auto& a = results[0];
+            auto& b = results[1];
+            a.error = b.error = 0;
+            k::Qwen4SharedDown old_down{}, down{};
+            k::Qwen4RoutePlan ref{slots, cache, offsets, 64, a.plan, 64, &a.error};
+            k::Qwen4RoutePlan plan{slots, cache, direct ? nullptr : offsets, 64, b.plan, 64, &b.error};
+            k::Qwen4SharedRoute route{matrix, b.logits, b.ids, b.weights};
+            k::bf16_gemv_fp32_mmvf_multi(x, width, matrix, a.logits, experts, width, experts, n, &q);
+            if (n == 1) k::native_router_plan_one(a.logits, a.ids, a.weights, ref, &q);
+            else k::native_router_plan_many(a.logits, a.ids, a.weights, n, ref, &q);
+            const bool old_ok = k::qwen4_shared_prepare(x, xq, scalar, weights, weights + bytes, weights + 2 * bytes,
+                                                        a.gate, a.up, a.image, a.scalar, n, old_down, &q);
+            const bool ok = k::qwen4_route_shared_prepare(route, plan, x, xq, scalar, weights, weights + bytes, weights + 2 * bytes,
+                                                          b.gate, b.up, b.image, b.scalar, n, down, &q);
+            q.wait_and_throw();
+            if (!old_ok || !ok || a.error || std::memcmp(&a, &b, sizeof(Result)) ||
+                down.codes != old_down.codes || down.scales != old_down.scales ||
+                down.activation != b.image || down.scalar != b.scalar) {
+                std::fprintf(stderr, "Router and shared expert mismatch at width %d, scenario %d\n", n, scenario);
+                equal = false;
+            }
+        }
+    }
+    for (int i = 0; i < 3; ++i) k::native_q8_0_packed_unregister(weights + i * bytes);
+    sycl::free(results, q);
+    sycl::free(matrix, q);
+    sycl::free(slots, q);
+    sycl::free(offsets, q);
+    sycl::free(cache, q);
+    return equal;
+}
+
 struct WindowBuffers {
     sycl::queue& q;
     std::vector<void*> storage;
@@ -771,6 +858,8 @@ int main() {
             same = k::qwen4_ple_window_supported(&q) && check_ple_window(q) && same;
             std::fprintf(stderr, "Qwen4 PLE projections, residual, history and rollback checked\n");
         }
+        same = check_shared_route(q, x, quantized, gguf.data(), packed.data(), weights, reordered) && same;
+        std::fprintf(stderr, "Qwen4 router, shared expert and resident plan compared at widths 1-8 with mixed and tied logits\n");
     }
 #endif
     // Two independent matrices use different codes/scales and output buffers.

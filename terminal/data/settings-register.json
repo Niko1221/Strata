@@ -54165,6 +54165,12 @@
      "line": 716,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 5190,
+     "backend": "sycl",
+     "fn": "getenv"
     }
    ],
    "parse": "flag",
@@ -101894,6 +101900,12 @@
      "line": 164,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/verify.cpp",
+     "line": 2384,
+     "backend": "sycl",
+     "fn": "subfeature"
     }
    ],
    "parse": "int",
