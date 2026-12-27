@@ -257,6 +257,9 @@ int run(int argc, char** argv) {
         return 2;
     }
     const bool vision_use_gpu = (vision_mode == "gpu") || (vision_mode == "auto" && phys_bytes >= 24.0 * 1e9);
+    const char* expert_mask_path = flag_value(argc, argv, "--expert-mask");
+    const char* expert_stats_out = flag_value(argc, argv, "--expert-stats-out");
+    strata::hy4_flash::ExpertMask exp_mask;
 
     SamplerConfig base;
     {
@@ -305,6 +308,27 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "strata hy4_flash: the forward pass could not start: %s\n", err.c_str());
         return 2;
     }
+    if (expert_mask_path != nullptr) {
+        std::string merr;
+        const int32_t n_ord = m.geo.n_expert_ordinals() - m.geo.n_mtp_blocks;
+        if (!exp_mask.load_file(expert_mask_path, n_ord, m.geo.n_experts, m.geo.top_k, merr)) {
+            std::fprintf(stderr, "strata hy4_flash: --expert-mask %s: %s\n", expert_mask_path, merr.c_str());
+            return 2;
+        }
+        if (exp_mask.active()) {
+            if (const std::string err = fw.set_expert_mask(exp_mask); !err.empty()) {
+                std::fprintf(stderr, "strata hy4_flash: --expert-mask: %s\n", err.c_str());
+                return 2;
+            }
+        }
+        std::fprintf(stderr, "  expert mask    %s (%lld/%lld pruned, %lld/%lld active)\n", expert_mask_path,
+                     (long long) exp_mask.masked_count(), (long long) exp_mask.total_experts(),
+                     (long long) exp_mask.active_count(), (long long) exp_mask.total_experts());
+    }
+    if (expert_stats_out != nullptr) {
+        fw.enable_expert_stats(true);
+        std::fprintf(stderr, "  expert stats   recording to %s\n", expert_stats_out);
+    }
     std::fprintf(stderr, "  kv cache       %.2f GiB (context %d, SWA ring %u)\n",
                  (double) fw.kv_cache_bytes() / (1024.0 * 1024.0 * 1024.0), context, fw.swa_ring_len());
     if (want_mtp)
@@ -320,24 +344,30 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "  %s\n", dfly.describe().c_str());
         }
     }
-    const int min_slots = 2 * m.stream.n_experts() + 64;
-    const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, vram_reserve_mib, min_slots);
-    std::fprintf(stderr, "  %s\n", strata::hy4_flash::arena_line(plan).c_str());
-    const std::string profile = pack.empty() ? std::string() : (pack + "/expert-profile.bin");
-    if (const std::string err = strata::hy4_flash::make_arena(m, cx, plan, profile, min_slots); !err.empty()) {
-        std::fprintf(stderr, "strata hy4_flash: %s\n", err.c_str());
-        return 2;
-    }
-    for (int c = 0; c < m.stream.n_classes(); ++c)
-        if (m.stream.class_slots(c) < 2 * m.stream.n_experts()) {
-            std::fprintf(stderr, "strata hy4_flash: prefill needs %d slots in every expert size class and class %d "
-                                 "has %d; raise STRATA_METAL_ARENA_GB\n",
-                         2 * m.stream.n_experts(), c, m.stream.class_slots(c));
+    if (m.resident_uma) {
+        std::fprintf(stderr,
+                     "  expert supply  zero-copy ResidentUmaArena (%.2f GiB, %zu chunk(s), 0 arena copy)\n",
+                     (double) m.uma_arena.mapped_bytes() / (double) (1ull << 30), m.uma_arena.n_chunks());
+    } else {
+        const int min_slots = 2 * m.stream.n_experts() + 64;
+        const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, vram_reserve_mib, min_slots);
+        std::fprintf(stderr, "  %s\n", strata::hy4_flash::arena_line(plan).c_str());
+        const std::string profile = pack.empty() ? std::string() : (pack + "/expert-profile.bin");
+        if (const std::string err = strata::hy4_flash::make_arena(m, cx, plan, profile, min_slots); !err.empty()) {
+            std::fprintf(stderr, "strata hy4_flash: %s\n", err.c_str());
             return 2;
         }
-    if (const std::string err = fw.attach_prefill(); !err.empty()) {
-        std::fprintf(stderr, "strata hy4_flash: %s\n", err.c_str());
-        return 2;
+        for (int c = 0; c < m.stream.n_classes(); ++c)
+            if (m.stream.class_slots(c) < 2 * m.stream.n_experts()) {
+                std::fprintf(stderr, "strata hy4_flash: prefill needs %d slots in every expert size class and class %d "
+                                     "has %d; raise STRATA_METAL_ARENA_GB\n",
+                             2 * m.stream.n_experts(), c, m.stream.class_slots(c));
+                return 2;
+            }
+        if (const std::string err = fw.attach_prefill(); !err.empty()) {
+            std::fprintf(stderr, "strata hy4_flash: %s\n", err.c_str());
+            return 2;
+        }
     }
 
     // --vision-shard: cleanly guarded off when not provided (0 memory overhead).
@@ -412,15 +442,53 @@ int run(int argc, char** argv) {
     std::printf("READY %d\n", context);
     std::fflush(stdout);
 
+    auto flush_stats_out = [&]() {
+        if (expert_stats_out != nullptr && fw.expert_stats_enabled()) {
+            std::string serr;
+            if (!fw.expert_stats().dump_to_path(expert_stats_out, serr)) {
+                std::fprintf(stderr, "strata hy4_flash: failed writing --expert-stats-out %s: %s\n",
+                             expert_stats_out, serr.c_str());
+            } else {
+                std::fprintf(stderr, "strata hy4_flash: wrote expert stats to %s (pf_tok=%llu dec_tok=%llu)\n",
+                             expert_stats_out,
+                             (unsigned long long) fw.expert_stats().phase(strata::hy4_flash::StatsPhase::Prefill).tokens,
+                             (unsigned long long) fw.expert_stats().phase(strata::hy4_flash::StatsPhase::Decode).tokens);
+            }
+        }
+    };
+
     std::string line;
     while (true) {
-        if (!std::getline(std::cin, line)) return 0;
+        if (!std::getline(std::cin, line)) {
+            flush_stats_out();
+            return 0;
+        }
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line.empty()) continue;
-        if (line == "QUIT") return 0;
+        if (line == "QUIT") {
+            flush_stats_out();
+            return 0;
+        }
         if (line == "STOP") continue;   // nothing is running; READY did not promise mid-request STOP
+        if (line == "STATS_RESET") {
+            fw.enable_expert_stats(true);
+            fw.reset_expert_stats();
+            std::printf("OK\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("STATS_DUMP ", 0) == 0) {
+            const std::string spath = line.substr(11);
+            std::string serr;
+            if (!fw.expert_stats().dump_to_path(spath, serr)) say_err("STATS_DUMP: " + serr);
+            else {
+                std::printf("OK\n");
+                std::fflush(stdout);
+            }
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
-            say_err("this engine serves GEN, GENI and QUIT only (got: " + line.substr(0, 64) + ")");
+            say_err("this engine serves GEN, GENI, STATS_RESET, STATS_DUMP and QUIT only (got: " + line.substr(0, 64) + ")");
             continue;
         }
         Request rq;
@@ -708,7 +776,8 @@ int run(int argc, char** argv) {
                     finish, acc, off, reuse);
         std::fflush(stdout);
         fw.print_dispatch_stats(dfly.ready() ? dfly.stats().topn_hits : 0,
-                                dfly.ready() ? dfly.stats().cand_hits : 0);
+                                dfly.ready() ? dfly.stats().cand_hits : 0,
+                                dfly.ready() ? dfly.stats().mla_batched_hits : 0);
     }
 }
 

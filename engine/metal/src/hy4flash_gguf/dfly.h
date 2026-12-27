@@ -28,6 +28,7 @@ struct DflyStats {
     uint64_t skipped_rounds = 0;   // rounds paused by adaptive backoff
     uint64_t topn_hits = 0;        // radix top-N candidate gather dispatches
     uint64_t cand_hits = 0;        // rank-128 candidate scorer dispatches
+    uint64_t mla_batched_hits = 0; // v2 split-KV / slot-batched half8x8 DFly2.1 MLA dispatches
     double draft_ms = 0.0;
     double verify_ms = 0.0;
     std::vector<uint64_t> accept_hist;

@@ -206,12 +206,12 @@ std::string verify_engram_shard(const Model& m) {
 
 struct EngramSupply::Table {
     int block_id = -1;
+    int pool_slot = 0;
     hy4_flash::EngramHashParams p;
     hy4_flash::EngramRows reader;
     std::vector<int64_t> ids;
     std::vector<float> valid;
     std::vector<uint8_t> rows;
-    std::thread th;
     std::string err;
     bool running = false, joined = false;
     double t_issue = 0, wait_us = 0;
@@ -219,9 +219,14 @@ struct EngramSupply::Table {
 
 EngramSupply::~EngramSupply() {
     join_all();
+    delete pool_;
+    pool_ = nullptr;
     for (Table* t : tables_) delete t;
     tables_.clear();
 }
+
+int EngramSupply::pool_workers() const { return pool_ ? pool_->n_workers() : 0; }
+uint64_t EngramSupply::pool_jobs_completed() const { return pool_ ? pool_->stats().jobs_completed : 0; }
 
 int EngramSupply::block_of(int table) const { return tables_[(size_t) table]->block_id; }
 
@@ -257,6 +262,7 @@ std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
     for (const hy4_flash::EngramTable& t : m.geo.engram_tables) {
         Table* e = new Table();
         e->block_id = t.block_id;
+        e->pool_slot = (int) tables_.size();
         e->p.ngram_size = m.geo.engram_ngram_size;
         e->p.heads_per_ngram = m.geo.engram_heads_per_ngram;
         e->p.columns = m.geo.engram_heads;
@@ -276,6 +282,8 @@ std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
         }
         tables_.push_back(e);
     }
+    delete pool_;
+    pool_ = new v2::EngramThreadPool(std::max(1, (int) tables_.size()));
     if (!direct_declared)
         std::fprintf(stderr, "strata_hy4_flash_metal: STRATA_HY4_FLASH_ENGRAM_IO was already read as mmap before the Engram tables "
                              "were opened; the reads are O_DIRECT regardless (engram_io.cpp: EngramRows::open)\n");
@@ -316,7 +324,7 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
         t->running = true;
         t->t_issue = now_us();
         Table* raw = t;
-        raw->th = std::thread([raw] {
+        pool_->submit(raw->pool_slot, [raw] {
             std::string e;
             if (!raw->reader.gather(raw->ids.data(), raw->ids.size(), raw->rows.data(), e)) raw->err = e;
         });
@@ -331,7 +339,7 @@ const uint8_t* EngramSupply::join(int block_id, std::string& err) {
     if (t == nullptr) { err = "block " + std::to_string(block_id) + " has no Engram table"; return nullptr; }
     if (t->running) {
         const double t0 = now_us();
-        t->th.join();
+        pool_->wait(t->pool_slot);
         t->running = false;
         t->joined = true;
         t->wait_us = now_us() - t0;
@@ -389,7 +397,7 @@ void EngramSupply::join_all() {
     for (Table* t : tables_)
         if (t->running) {
             const double t0 = now_us();
-            t->th.join();
+            if (pool_) pool_->wait(t->pool_slot);
             t->running = false;
             t->joined = true;
             t->wait_us = now_us() - t0;

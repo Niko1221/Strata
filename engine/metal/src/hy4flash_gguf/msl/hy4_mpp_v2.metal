@@ -567,7 +567,9 @@ kernel void hy4_v2_qmm_mpp(device const half* A [[buffer(0)]], device const ucha
 #define HY4_V2_QMM_MPP(F) HY4_V2_QMM_MPP_(F, 4, 64) HY4_V2_QMM_MPP_(F, 4, 128) HY4_V2_QMM_MPP_(F, 8, 64)
 HY4_V2_QMM_MPP(T_F32) HY4_V2_QMM_MPP(T_F16) HY4_V2_QMM_MPP(T_BF16) HY4_V2_QMM_MPP(T_Q8_0)
 HY4_V2_QMM_MPP(T_Q2_K) HY4_V2_QMM_MPP(T_Q3_K) HY4_V2_QMM_MPP(T_Q4_K) HY4_V2_QMM_MPP(T_Q5_K) HY4_V2_QMM_MPP(T_Q6_K)
-HY4_V2_QMM_MPP(T_IQ2_XXS) HY4_V2_QMM_MPP(T_IQ2_S)
+HY4_V2_QMM_MPP(T_IQ2_XXS) HY4_V2_QMM_MPP(T_IQ2_XS) HY4_V2_QMM_MPP(T_IQ2_S)
+HY4_V2_QMM_MPP(T_IQ3_XXS) HY4_V2_QMM_MPP(T_IQ3_S) HY4_V2_QMM_MPP(T_IQ4_NL) HY4_V2_QMM_MPP(T_IQ4_XS)
+HY4_V2_QMM_MPP(T_Q1_0)
 
 // ---- 4c. Double-Buffered Ragged-Tile MoE MPP: hy4_v2_mm_gu7<FG, FU, MS, TN> (supports mixed gate != up!) ---------
 // Direct device tX (zero xs TG copy!), double-buffered ws[2][2][TN * 32] (1 barrier/K!), MS simdgroups own 16-row
@@ -1049,7 +1051,9 @@ kernel void hy4_v2_qmm_f16_q8_k32(device const half* A [[buffer(0)]], device con
 #define HY4_V2_QMM(F) HY4_V2_QMM_(F)
 HY4_V2_QMM(T_F32) HY4_V2_QMM(T_F16) HY4_V2_QMM(T_BF16) HY4_V2_QMM(T_Q8_0)
 HY4_V2_QMM(T_Q2_K) HY4_V2_QMM(T_Q3_K) HY4_V2_QMM(T_Q4_K) HY4_V2_QMM(T_Q5_K) HY4_V2_QMM(T_Q6_K)
-HY4_V2_QMM(T_IQ2_XXS) HY4_V2_QMM(T_IQ2_S)
+HY4_V2_QMM(T_IQ2_XXS) HY4_V2_QMM(T_IQ2_XS) HY4_V2_QMM(T_IQ2_S)
+HY4_V2_QMM(T_IQ3_XXS) HY4_V2_QMM(T_IQ3_S) HY4_V2_QMM(T_IQ4_NL) HY4_V2_QMM(T_IQ4_XS)
+HY4_V2_QMM(T_Q1_0)
 
 // Pure Metal 3 double-buffered FP16 dense GEMM fallback (64x64, TK=16 -> 10 KiB TG, 3 TGs/core, ragged edge safe).
 kernel void hy4_v2_gemm_m3_f16_64_64_4(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]],
@@ -1348,16 +1352,27 @@ kernel void hy4_v2_mm_down6_m3(device const uchar* Wd [[buffer(0)]], device cons
 #define HY4_V2_M3_DN(F)      HY4_V2_M3_DN_(F)
 
 HY4_V2_M3_GU(T_IQ2_XXS, T_IQ2_XXS) HY4_V2_M3_DN(T_IQ2_XXS)
+HY4_V2_M3_GU(T_IQ2_XS,  T_IQ2_XS)  HY4_V2_M3_DN(T_IQ2_XS)
 HY4_V2_M3_GU(T_IQ2_S,   T_IQ2_S)   HY4_V2_M3_DN(T_IQ2_S)
+HY4_V2_M3_GU(T_IQ3_XXS, T_IQ3_XXS) HY4_V2_M3_DN(T_IQ3_XXS)
+HY4_V2_M3_GU(T_IQ3_S,   T_IQ3_S)   HY4_V2_M3_DN(T_IQ3_S)
+HY4_V2_M3_GU(T_IQ4_NL,  T_IQ4_NL)  HY4_V2_M3_DN(T_IQ4_NL)
+HY4_V2_M3_GU(T_IQ4_XS,  T_IQ4_XS)  HY4_V2_M3_DN(T_IQ4_XS)
+HY4_V2_M3_GU(T_Q1_0,    T_Q1_0)    HY4_V2_M3_DN(T_Q1_0)
 HY4_V2_M3_GU(T_Q2_K,    T_Q2_K)    HY4_V2_M3_DN(T_Q2_K)
 HY4_V2_M3_GU(T_Q3_K,    T_Q3_K)    HY4_V2_M3_DN(T_Q3_K)
 HY4_V2_M3_GU(T_Q4_K,    T_Q4_K)    HY4_V2_M3_DN(T_Q4_K)
 HY4_V2_M3_GU(T_Q5_K,    T_Q5_K)    HY4_V2_M3_DN(T_Q5_K)
 HY4_V2_M3_GU(T_Q6_K,    T_Q6_K)    HY4_V2_M3_DN(T_Q6_K)
 HY4_V2_M3_GU(T_Q8_0,    T_Q8_0)    HY4_V2_M3_DN(T_Q8_0)
+HY4_V2_M3_GU(T_BF16,    T_BF16)    HY4_V2_M3_DN(T_BF16)
 HY4_V2_M3_GU(T_IQ2_XXS, T_IQ2_S)   HY4_V2_M3_GU(T_IQ2_S, T_IQ2_XXS)
 HY4_V2_M3_GU(T_Q2_K,    T_Q3_K)    HY4_V2_M3_GU(T_Q3_K,  T_Q2_K)
 HY4_V2_M3_GU(T_Q3_K,    T_Q4_K)    HY4_V2_M3_GU(T_Q4_K,  T_Q3_K)
+HY4_V2_M3_GU(T_IQ2_XXS, T_Q2_K)    HY4_V2_M3_GU(T_Q2_K,  T_IQ2_XXS)
+HY4_V2_M3_GU(T_IQ2_S,   T_Q2_K)    HY4_V2_M3_GU(T_Q2_K,  T_IQ2_S)
+HY4_V2_M3_GU(T_IQ2_S,   T_Q3_K)    HY4_V2_M3_GU(T_Q3_K,  T_IQ2_S)
+HY4_V2_M3_GU(T_Q2_K,    T_Q4_K)    HY4_V2_M3_GU(T_Q4_K,  T_Q2_K)
 
 // ====================================================================================================================
 // 6. FP16 DECODE KERNELS (gemv16 + gemv16_pair + NE=1..8 dedup verify MoE + M4 spill-free down)
@@ -1450,23 +1465,15 @@ kernel void hy4_v2_gemv16(device const uchar* W [[buffer(0)]], device const half
     for (int bi = b0 + li; bi < b1; bi += LPR) {
         const int k0 = bi << 5;
         for (int r = 0; r < NR; ++r) {
-            if (F == T_Q8_0 && (!hy4_v2_decode_once || NTOK == 1)) {
+            if (F == T_Q8_0 && !hy4_v2_decode_once) {
                 if (NTOK == 1)      hy4_v2_dot32_q8_f16<1>(rp[r], k0, xh, a.x_stride, acc[r]);
                 else if (NTOK == 2) hy4_v2_dot32_q8_f16<2>(rp[r], k0, xh, a.x_stride, acc[r]);
+                else if (NTOK == 3) hy4_v2_dot32_q8_f16<3>(rp[r], k0, xh, a.x_stride, acc[r]);
                 else if (NTOK == 4) hy4_v2_dot32_q8_f16<4>(rp[r], k0, xh, a.x_stride, acc[r]);
+                else if (NTOK == 5) hy4_v2_dot32_q8_f16<5>(rp[r], k0, xh, a.x_stride, acc[r]);
                 else if (NTOK == 6) hy4_v2_dot32_q8_f16<6>(rp[r], k0, xh, a.x_stride, acc[r]);
-                else if (NTOK == 8) hy4_v2_dot32_q8_f16<8>(rp[r], k0, xh, a.x_stride, acc[r]);
-                else {
-                    half4 w[8];
-                    for (int p = 0; p < 4; ++p) Hy4W8<T_Q8_0>::run(rp[r], k0 + p * 4, w[p], w[p + 4]);
-                    for (int t = 0; t < NTOK; ++t) {
-                        device const half4* xp = (device const half4*)(xh + ulong(t) * a.x_stride + k0);
-                        half4 s0 = fma(w[0], xp[0], fma(w[2], xp[2], fma(w[4], xp[4], w[6] * xp[6])));
-                        half4 s1 = fma(w[1], xp[1], fma(w[3], xp[3], fma(w[5], xp[5], w[7] * xp[7])));
-                        const half4 st = s0 + s1;
-                        acc[r][t] += (float(st.x) + float(st.y)) + (float(st.z) + float(st.w));
-                    }
-                }
+                else if (NTOK == 7) hy4_v2_dot32_q8_f16<7>(rp[r], k0, xh, a.x_stride, acc[r]);
+                else                hy4_v2_dot32_q8_f16<8>(rp[r], k0, xh, a.x_stride, acc[r]);
             } else {
                 half4 w[8];
 #pragma clang loop unroll(full)
@@ -1506,12 +1513,14 @@ kernel void hy4_v2_gemv16(device const uchar* W [[buffer(0)]], device const half
 #define HY4_V2_GV16_(F, L, R, S, K) template [[host_name("hy4_v2_gemv16_" #F "_" #L "_" #R "_" #S "_" #K)]] \
     kernel decltype(hy4_v2_gemv16<F, L, R, S, K>) hy4_v2_gemv16<F, L, R, S, K>;
 #define HY4_V2_GV16_SET(F) \
-    HY4_V2_GV16_(F, 32, 1, 4, 1) HY4_V2_GV16_(F, 32, 2, 4, 1) HY4_V2_GV16_(F, 32, 2, 8, 2) \
-    HY4_V2_GV16_(F, 16, 1, 4, 1) HY4_V2_GV16_(F, 16, 2, 4, 1) HY4_V2_GV16_(F, 8, 1, 4, 1)
+    HY4_V2_GV16_(F, 32, 1, 4, 1) HY4_V2_GV16_(F, 32, 2, 4, 1) HY4_V2_GV16_(F, 32, 1, 8, 2) HY4_V2_GV16_(F, 32, 2, 8, 2) \
+    HY4_V2_GV16_(F, 16, 1, 4, 1) HY4_V2_GV16_(F, 16, 2, 4, 1) HY4_V2_GV16_(F, 8, 1, 4, 1) HY4_V2_GV16_(F, 8, 2, 4, 1)
 
-HY4_V2_GV16_SET(T_BF16) HY4_V2_GV16_SET(T_Q8_0) HY4_V2_GV16_SET(T_F16)
-HY4_V2_GV16_SET(T_IQ2_XXS) HY4_V2_GV16_SET(T_IQ2_S) HY4_V2_GV16_SET(T_Q2_K) HY4_V2_GV16_SET(T_Q3_K)
-HY4_V2_GV16_SET(T_Q4_K) HY4_V2_GV16_SET(T_Q5_K) HY4_V2_GV16_SET(T_Q6_K)
+HY4_V2_GV16_SET(T_F32) HY4_V2_GV16_SET(T_BF16) HY4_V2_GV16_SET(T_Q8_0) HY4_V2_GV16_SET(T_F16)
+HY4_V2_GV16_SET(T_IQ2_XXS) HY4_V2_GV16_SET(T_IQ2_XS) HY4_V2_GV16_SET(T_IQ2_S)
+HY4_V2_GV16_SET(T_IQ3_XXS) HY4_V2_GV16_SET(T_IQ3_S) HY4_V2_GV16_SET(T_IQ4_NL) HY4_V2_GV16_SET(T_IQ4_XS)
+HY4_V2_GV16_SET(T_Q2_K) HY4_V2_GV16_SET(T_Q3_K) HY4_V2_GV16_SET(T_Q4_K) HY4_V2_GV16_SET(T_Q5_K) HY4_V2_GV16_SET(T_Q6_K)
+HY4_V2_GV16_SET(T_Q1_0)
 
 // ---- 6b. Fused Shared Gate+Up+SwiGLU FP16 GEMV (reads xh ONCE for both gate & up!) --------------------------------
 struct Hy4V2PairArgs {
@@ -1569,6 +1578,8 @@ kernel void hy4_v2_gemv16_pair(device const uchar* Wg [[buffer(0)]], device cons
 
 template [[host_name("hy4_v2_gemv16_pair_8_8")]]   kernel decltype(hy4_v2_gemv16_pair<T_Q8_0, T_Q8_0, 16, 4>) hy4_v2_gemv16_pair<T_Q8_0, T_Q8_0, 16, 4>;
 template [[host_name("hy4_v2_gemv16_pair_30_30")]] kernel decltype(hy4_v2_gemv16_pair<T_BF16, T_BF16, 16, 4>) hy4_v2_gemv16_pair<T_BF16, T_BF16, 16, 4>;
+template [[host_name("hy4_v2_gemv16_pair_12_12")]] kernel decltype(hy4_v2_gemv16_pair<T_Q4_K, T_Q4_K, 16, 4>) hy4_v2_gemv16_pair<T_Q4_K, T_Q4_K, 16, 4>;
+template [[host_name("hy4_v2_gemv16_pair_14_14")]] kernel decltype(hy4_v2_gemv16_pair<T_Q6_K, T_Q6_K, 16, 4>) hy4_v2_gemv16_pair<T_Q6_K, T_Q6_K, 16, 4>;
 
 // ---- 6c. Deduplicated W=1..8 Verify MoE FP16 Kernels (Single-Pass NE=1..8, Mixed gate!=up, M4 NR=1 Spill-Free!) ----
 // Reads every colliding expert across W=1..8 DFly2.1 verify tokens ONCE (no NE=4 split -> 2x fewer weight reads
@@ -1714,13 +1725,24 @@ kernel void hy4_v2_moe_down16_m4(device const uchar* Wd [[buffer(0)]], device co
 #define HY4_V2_MOE16_DN(F)      HY4_V2_MOE16_DN_(F)
 
 HY4_V2_MOE16_GU(T_IQ2_XXS, T_IQ2_XXS) HY4_V2_MOE16_DN(T_IQ2_XXS)
+HY4_V2_MOE16_GU(T_IQ2_XS,  T_IQ2_XS)  HY4_V2_MOE16_DN(T_IQ2_XS)
 HY4_V2_MOE16_GU(T_IQ2_S,   T_IQ2_S)   HY4_V2_MOE16_DN(T_IQ2_S)
+HY4_V2_MOE16_GU(T_IQ3_XXS, T_IQ3_XXS) HY4_V2_MOE16_DN(T_IQ3_XXS)
+HY4_V2_MOE16_GU(T_IQ3_S,   T_IQ3_S)   HY4_V2_MOE16_DN(T_IQ3_S)
+HY4_V2_MOE16_GU(T_IQ4_NL,  T_IQ4_NL)  HY4_V2_MOE16_DN(T_IQ4_NL)
+HY4_V2_MOE16_GU(T_IQ4_XS,  T_IQ4_XS)  HY4_V2_MOE16_DN(T_IQ4_XS)
+HY4_V2_MOE16_GU(T_Q1_0,    T_Q1_0)    HY4_V2_MOE16_DN(T_Q1_0)
 HY4_V2_MOE16_GU(T_Q2_K,    T_Q2_K)    HY4_V2_MOE16_DN(T_Q2_K)
 HY4_V2_MOE16_GU(T_Q3_K,    T_Q3_K)    HY4_V2_MOE16_DN(T_Q3_K)
 HY4_V2_MOE16_GU(T_Q4_K,    T_Q4_K)    HY4_V2_MOE16_DN(T_Q4_K)
 HY4_V2_MOE16_GU(T_Q5_K,    T_Q5_K)    HY4_V2_MOE16_DN(T_Q5_K)
 HY4_V2_MOE16_GU(T_Q6_K,    T_Q6_K)    HY4_V2_MOE16_DN(T_Q6_K)
 HY4_V2_MOE16_GU(T_Q8_0,    T_Q8_0)    HY4_V2_MOE16_DN(T_Q8_0)
+HY4_V2_MOE16_GU(T_BF16,    T_BF16)    HY4_V2_MOE16_DN(T_BF16)
 HY4_V2_MOE16_GU(T_IQ2_XXS, T_IQ2_S)   HY4_V2_MOE16_GU(T_IQ2_S, T_IQ2_XXS)
 HY4_V2_MOE16_GU(T_Q2_K,    T_Q3_K)    HY4_V2_MOE16_GU(T_Q3_K,  T_Q2_K)
 HY4_V2_MOE16_GU(T_Q3_K,    T_Q4_K)    HY4_V2_MOE16_GU(T_Q4_K,  T_Q3_K)
+HY4_V2_MOE16_GU(T_IQ2_XXS, T_Q2_K)    HY4_V2_MOE16_GU(T_Q2_K,  T_IQ2_XXS)
+HY4_V2_MOE16_GU(T_IQ2_S,   T_Q2_K)    HY4_V2_MOE16_GU(T_Q2_K,  T_IQ2_S)
+HY4_V2_MOE16_GU(T_IQ2_S,   T_Q3_K)    HY4_V2_MOE16_GU(T_Q3_K,  T_IQ2_S)
+HY4_V2_MOE16_GU(T_Q2_K,    T_Q4_K)    HY4_V2_MOE16_GU(T_Q4_K,  T_Q2_K)

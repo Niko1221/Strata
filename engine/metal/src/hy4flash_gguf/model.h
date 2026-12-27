@@ -24,6 +24,7 @@
 #include "engine/stream.h"
 #include "gguf_lite.h"
 #include "mtl_rt.h"
+#include "resident_uma_v2.h"
 #include "strata/hy4flash_gguf/geometry.hpp"
 
 #include <cstdint>
@@ -74,7 +75,14 @@ struct Model {
     uint64_t dense_bytes = 0;            ///< what was read (0 until load_dense)
     double load_s = 0;
     mtl::Buffer dense;
+    // Declared AFTER `tensors` so ~ResidentUmaArena releases Metal no-copy wrappers BEFORE ~File unmaps the GGUF.
+    v2::ResidentUmaArena uma_arena;
+    bool resident_uma = false;           ///< true when Shard 1 is zero-copy wrapped via ResidentUmaArena
+    bool dense_is_q8 = false;            ///< true when BF16 dense projections were quantized to Q8_0 at load
     strata::metal_engine::ExpertStream stream;
+
+    bool experts_ready() const { return resident_uma || stream.ready(); }
+    const mtl::Buffer& expert_weights() const { return uma_arena.weights(); }
 
     /// Shard 1's entry for `name`, or nullptr.  After `load_dense` a dense tensor's `offset` is its offset in
     /// `dense`, not in the file.

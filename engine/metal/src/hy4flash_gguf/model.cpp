@@ -224,6 +224,112 @@ std::string load_dense(Model& m, mtl::Context& cx) {
     std::string err;
     if (!m.stream.open_file(m.shard1_path, err)) return err;
     const auto t0 = std::chrono::steady_clock::now();
+    const bool want_q8 = should_quant_dense_bf16(m);
+    const bool v2_disabled =
+        (std::getenv("HY4_FLASH_V2_GPU_ROUTE") != nullptr && std::atoi(std::getenv("HY4_FLASH_V2_GPU_ROUTE")) == 0) ||
+        (std::getenv("HY4_FLASH_V2_MOE16") != nullptr && std::atoi(std::getenv("HY4_FLASH_V2_MOE16")) == 0);
+    const bool want_resident = !v2_disabled && v2::ResidentUmaArena::fits_resident(m.tensors, cx);
+    m.resident_uma = false;
+    m.dense_is_q8 = false;
+
+    if (want_resident) {
+        std::string uma_err;
+        if (m.uma_arena.map_zero_copy(m.tensors, cx, uma_err)) {
+            m.resident_uma = true;
+            m.dense = m.uma_arena.weights();
+            // Zero-copy mmap already holds token_embd.weight in unified memory at its original GGUF offset.
+            m.on_file.erase("token_embd.weight");
+            m.dense_bytes = m.dense_plan_bytes;
+            m.load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr,
+                         "strata_hy4_flash_metal: ResidentUmaArena zero-copy mmap active (%.2f GiB, %zu chunk(s), %.2f s, 0 arena copy)\n",
+                         (double) m.uma_arena.mapped_bytes() / (double) (1ull << 30), m.uma_arena.n_chunks(), m.load_s);
+            if (!want_q8) return {};
+            // Optional Q8 dense packing on top of zero-copy resident UMA experts (leaves routed experts zero-copy in uma_arena!).
+            struct RepackItem {
+                gguf::Tensor* t;
+                uint64_t old_off;
+                uint64_t new_off;
+                uint64_t new_bytes;
+                bool quant_q8;
+            };
+            std::vector<RepackItem> items;
+            uint64_t new_total = 0;
+            int n_q = 0;
+            uint64_t saved = 0;
+            for (auto& kv : m.tensors.tensors) {
+                gguf::Tensor& t = kv.second;
+                if (t.name.find("_exps") != std::string::npos) continue;
+                if (t.name == "per_layer_token_embd.weight") continue;
+                if (t.name != "token_embd.weight" &&
+                    std::find(m.skipped.begin(), m.skipped.end(), t.name) != m.skipped.end())
+                    continue;
+                const bool q8 = dense_q8_eligible(t);
+                uint64_t nb = t.bytes;
+                if (q8) {
+                    uint64_t rows = 1;
+                    for (size_t i = 1; i < t.shape.size(); ++i) rows *= t.shape[i];
+                    nb = (uint64_t) hy4q::row_bytes(hy4q::Q8_0, (size_t) t.shape[0]) * rows;
+                    if (t.bytes > nb) saved += (t.bytes - nb);
+                    ++n_q;
+                }
+                new_total = (new_total + 255ull) & ~255ull;
+                items.push_back({&t, t.offset, new_total, nb, q8});
+                new_total += nb;
+            }
+            if (n_q > 0 && saved > (64ull << 20)) {
+                const uint64_t alloc_bytes = (new_total + 16383ull) & ~16383ull;
+                mtl::Buffer packed = cx.alloc((size_t) alloc_bytes);
+                const uint8_t* src_base = (const uint8_t*) m.tensors.map;
+                uint8_t* dst_base = (uint8_t*) packed.ptr;
+                const unsigned hw = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+                for (const RepackItem& it : items) {
+                    if (!it.quant_q8) {
+                        std::memcpy(dst_base + it.new_off, src_base + it.old_off, (size_t) it.new_bytes);
+                    } else {
+                        const size_t n_in = (size_t) it.t->shape[0];
+                        size_t rows = 1;
+                        for (size_t i = 1; i < it.t->shape.size(); ++i) rows *= (size_t) it.t->shape[i];
+                        const size_t q8_rb = hy4q::row_bytes(hy4q::Q8_0, n_in);
+                        const uint16_t* sbf = (const uint16_t*) (src_base + it.old_off);
+                        uint8_t* dq8 = dst_base + it.new_off;
+                        const unsigned nt = (unsigned) std::min<size_t>(hw, rows);
+                        std::vector<std::thread> th;
+                        th.reserve(nt);
+                        for (unsigned tid = 0; tid < nt; ++tid) {
+                            const size_t r0 = tid * rows / nt, r1 = (tid + 1) * rows / nt;
+                            th.emplace_back([&, r0, r1] {
+                                std::vector<float> tmp(n_in);
+                                for (size_t r = r0; r < r1; ++r) {
+                                    const uint16_t* sr = sbf + r * n_in;
+                                    for (size_t c = 0; c < n_in; ++c) tmp[c] = hy4q::bf16_to_f32(sr[c]);
+                                    hy4q::quantize_q8_0(tmp.data(), n_in, dq8 + r * q8_rb);
+                                }
+                            });
+                        }
+                        for (auto& x : th) x.join();
+                        it.t->type = hy4q::Q8_0;
+                        it.t->bytes = it.new_bytes;
+                    }
+                    it.t->offset = it.new_off;
+                }
+                m.dense = std::move(packed);
+                m.dense_bytes = new_total;
+                m.dense_is_q8 = true;
+                m.load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr,
+                             "strata_hy4_flash_metal: UMA BF16->Q8_0 dense packing (%d tensors): %.2f -> %.2f GiB (saved %.2f GiB, %.2f s)\n",
+                             n_q, (double) m.dense_plan_bytes / (double) (1ull << 30),
+                             (double) m.dense_bytes / (double) (1ull << 30),
+                             (double) saved / (double) (1ull << 30), m.load_s);
+            }
+            return {};
+        } else {
+            std::fprintf(stderr, "strata_hy4_flash_metal: ResidentUmaArena fallback to streaming (%s)\n",
+                         uma_err.c_str());
+        }
+    }
+
     if (!m.stream.load_dense(m.tensors, cx, m.skipped, m.dense, err)) return err;
     m.load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     m.dense_bytes = m.dense_plan_bytes;
@@ -231,7 +337,7 @@ std::string load_dense(Model& m, mtl::Context& cx) {
         return "the dense buffer is " + std::to_string(m.dense.bytes) + " B, less than the " +
                std::to_string(m.dense_bytes) + " B the header planned";
 
-    if (should_quant_dense_bf16(m)) {
+    if (want_q8) {
         // Repack m.dense into a tighter buffer with eligible BF16 dense matrices quantized to Q8_0 (preserving
         // lm_head, router, hc_*, sinks, key_compressor, and all 1D/F32 tensors untouched).
         struct RepackItem {
@@ -301,6 +407,7 @@ std::string load_dense(Model& m, mtl::Context& cx) {
             }
             m.dense = std::move(packed);
             m.dense_bytes = new_total;
+            m.dense_is_q8 = true;
             std::fprintf(stderr,
                          "strata_hy4_flash_metal: tight-RAM BF16->Q8_0 dense quantization (%d tensors): %.2f -> %.2f GiB (freed %.2f GiB for hot experts)\n",
                          n_q, (double) m.dense_plan_bytes / (double) (1ull << 30),

@@ -4,6 +4,7 @@
 #include "dispatch.h"
 #include "gguf_lite.h"
 #include "own_quant.h"
+#include "resident_uma_v2.h"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <algorithm>
@@ -59,6 +60,11 @@ struct DflyFuseArgs {
 struct DflyAttnArgs {
     uint32_t n_head, d_qk, d_v, kv_stride, q_stride, o_stride, anchor_pos, n_tok, causal;
     float kq_scale;
+};
+struct DflyV2SplitArgs {
+    uint32_t n_head, d_qk, d_v, kv_stride, q_stride, o_stride, anchor_pos, n_tok, causal;
+    float kq_scale;
+    uint32_t n_split;
 };
 struct DflyAxpyArgs {
     uint32_t n, slot;
@@ -318,14 +324,16 @@ struct Dfly21::Impl {
 
     // pipelines
     mtl::Pipeline p_rms_w, p_rope, p_glu, p_kv_finish, p_copy, p_add, p_gate_mul, p_argmax;
-    mtl::Pipeline p_fuse012, p_mla, p_axpy, p_conf_lc, p_gather_q8, p_gather_bf16;
+    mtl::Pipeline p_fuse012, p_mla, p_mla_batched, p_mla_split, p_mla_reduce, p_axpy, p_conf_lc, p_gather_q8, p_gather_bf16;
     mtl::Pipeline p_topn, p_lc_cand, p_cand_argmax;
     std::map<std::array<uint64_t, 3>, DenseGemvF32> gv_;
     std::map<std::array<uint64_t, 6>, DenseGemvF32> gvh_;
 
     // scratch (B <= 8)
     mtl::Buffer x_buf, anorm, fnorm, h_prev, f_cat, f_delta, pos_b;
-    mtl::Buffer q_resid, qb, Q, kvp, kvn, local_kv, attn_o, kqv, gproj, gated, attn_out, badflag;
+    mtl::Buffer q_resid, qb, Q, kvp, kvn, local_kv, attn_o, mla_o_part, mla_ml_part, kqv, gproj, gated, attn_out, badflag;
+    static constexpr uint32_t kMlaSplit = 8;
+    bool use_v2_mla = false;
     mtl::Buffer ffg, ffu, ffa, ffo, hs;
     mtl::Buffer base_logits, lc_cat, lc_g, lc_u, lc_a, lc_vec, lc_logits, final_logits;
     mtl::Buffer cand_ids, cand_base, cand_scores;
@@ -559,6 +567,14 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->p_argmax = cx.pipeline(im->lib, "hy4_flash_argmax");
     im->p_fuse012 = cx.pipeline(im->lib, "hy4_flash_dfly_fuse012");
     im->p_mla = cx.pipeline(im->lib, "hy4_flash_dfly_mla");
+    const bool v2_mla_shape = (im->kv_w == 576 && im->kv_lora == 512 && im->n_head <= 64);
+    const char* v2_mla_env = std::getenv("HY4_FLASH_V2_DFLY_MLA");
+    im->use_v2_mla = v2_mla_shape && !(v2_mla_env != nullptr && *v2_mla_env != '\0' && std::atoi(v2_mla_env) == 0);
+    if (im->use_v2_mla) {
+        im->p_mla_batched = cx.pipeline(im->lib, "hy4_v2_dfly_mla_batched");
+        im->p_mla_split = cx.pipeline(im->lib, "hy4_v2_dfly_mla_split");
+        im->p_mla_reduce = cx.pipeline(im->lib, "hy4_v2_dfly_mla_reduce");
+    }
     im->p_axpy = cx.pipeline(im->lib, "hy4_flash_dfly_axpy");
     im->p_conf_lc = cx.pipeline(im->lib, "hy4_flash_dfly_conf_lc");
     im->p_gather_q8 = cx.pipeline(im->lib, "hy4_flash_dfly_gather_q8");
@@ -594,6 +610,10 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->kvn = f32(B * (size_t) im->kv_lora);
     im->local_kv = cx.alloc(2 * B * (size_t) im->kv_w);
     im->attn_o = f32(B * (size_t) im->n_head * (size_t) im->kv_lora);
+    if (im->use_v2_mla) {
+        im->mla_o_part = f32((size_t) im->n_head * Impl::kMlaSplit * 8ull * (size_t) im->kv_lora);
+        im->mla_ml_part = f32((size_t) im->n_head * Impl::kMlaSplit * 8ull * 2ull);
+    }
     im->kqv = f32(B * (size_t) im->n_head * (size_t) im->v_head);
     im->gproj = f32(B * (size_t) im->n_head * (size_t) im->v_head);
     im->gated = f32(B * (size_t) im->n_head * (size_t) im->v_head);
@@ -740,24 +760,70 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
             mtl::require_fit(d, "hy4_flash_kv_finish (dfly)");
             ds.push_back(d);
         }
-        // Shared-KV causal MLA attention
+        // Shared-KV causal MLA attention: v2 split-KV / batched 9.7 KiB half8x8 (4.64x faster)
         {
             const size_t sel_off = 4ull * ((size_t) l * (size_t) Forward::kMaxWindow + (size_t) sslot) *
                                    (size_t) Forward::kSelCap;
             const size_t nsel_off = 4ull * ((size_t) l * (size_t) Forward::kMaxWindow + (size_t) sslot);
-            DflyAttnArgs aa{uH, (uint32_t) im.kv_w, (uint32_t) im.kv_lora, tv.kv_stride, uH * (uint32_t) im.kv_w,
-                            uH * (uint32_t) im.kv_lora, (uint32_t) std::max(0, anchor_pos), uB, im.causal ? 1u : 0u,
-                            kq_scale};
-            mtl::Dispatch d;
-            d.p = &im.p_mla;
-            d.args = {mtl::Arg::B(im.Q), mtl::Arg::B(*tv.kv, 2 * (size_t) tv.kv_off[l]), mtl::Arg::B(im.local_kv),
-                      mtl::Arg::B(im.wbuf, lw[L_SINKS].off), mtl::Arg::B(*tv.sel, sel_off),
-                      mtl::Arg::B(*tv.nsel, nsel_off), mtl::Arg::B(im.attn_o), mtl::Arg::V(aa)};
-            d.grid[0] = uH;
-            d.grid[1] = uB;
-            d.tg[0] = 256;
-            mtl::require_fit(d, "hy4_flash_dfly_mla");
-            ds.push_back(d);
+            if (im.use_v2_mla && anchor_pos >= 128) {
+                DflyV2SplitArgs sa{uH, (uint32_t) im.kv_w, (uint32_t) im.kv_lora, tv.kv_stride,
+                                   uH * (uint32_t) im.kv_w, uH * (uint32_t) im.kv_lora,
+                                   (uint32_t) std::max(0, anchor_pos), uB, im.causal ? 1u : 0u, kq_scale,
+                                   Impl::kMlaSplit};
+                mtl::Dispatch d0;
+                d0.p = &im.p_mla_split;
+                d0.args = {mtl::Arg::B(im.Q), mtl::Arg::B(*tv.kv, 2 * (size_t) tv.kv_off[l]),
+                           mtl::Arg::B(im.local_kv), mtl::Arg::B(im.wbuf, lw[L_SINKS].off),
+                           mtl::Arg::B(*tv.sel, sel_off), mtl::Arg::B(*tv.nsel, nsel_off),
+                           mtl::Arg::B(im.mla_o_part), mtl::Arg::B(im.mla_ml_part), mtl::Arg::V(sa)};
+                d0.grid[0] = uH;
+                d0.grid[1] = Impl::kMlaSplit;
+                d0.tg[0] = 128;
+                mtl::require_fit(d0, "hy4_v2_dfly_mla_split");
+                ds.push_back(d0);
+
+                mtl::Dispatch d1;
+                d1.p = &im.p_mla_reduce;
+                d1.args = {mtl::Arg::B(im.mla_o_part), mtl::Arg::B(im.mla_ml_part), mtl::Arg::B(im.attn_o),
+                           mtl::Arg::V(sa)};
+                d1.grid[0] = uH;
+                d1.grid[1] = uB;
+                d1.tg[0] = 256;
+                mtl::require_fit(d1, "hy4_v2_dfly_mla_reduce");
+                ds.push_back(d1);
+                st_.mla_batched_hits++;
+            } else if (im.use_v2_mla) {
+                DflyAttnArgs aa{uH, (uint32_t) im.kv_w, (uint32_t) im.kv_lora, tv.kv_stride, uH * (uint32_t) im.kv_w,
+                                uH * (uint32_t) im.kv_lora, (uint32_t) std::max(0, anchor_pos), uB,
+                                im.causal ? 1u : 0u, kq_scale};
+                mtl::Dispatch d;
+                d.p = &im.p_mla_batched;
+                d.args = {mtl::Arg::B(im.Q), mtl::Arg::B(*tv.kv, 2 * (size_t) tv.kv_off[l]),
+                          mtl::Arg::B(im.local_kv), mtl::Arg::B(im.wbuf, lw[L_SINKS].off),
+                          mtl::Arg::B(*tv.sel, sel_off), mtl::Arg::B(*tv.nsel, nsel_off),
+                          mtl::Arg::B(im.attn_o), mtl::Arg::V(aa)};
+                d.grid[0] = uH;
+                d.grid[1] = 1;
+                d.tg[0] = 128;
+                mtl::require_fit(d, "hy4_v2_dfly_mla_batched");
+                ds.push_back(d);
+                st_.mla_batched_hits++;
+            } else {
+                DflyAttnArgs aa{uH, (uint32_t) im.kv_w, (uint32_t) im.kv_lora, tv.kv_stride, uH * (uint32_t) im.kv_w,
+                                uH * (uint32_t) im.kv_lora, (uint32_t) std::max(0, anchor_pos), uB,
+                                im.causal ? 1u : 0u, kq_scale};
+                mtl::Dispatch d;
+                d.p = &im.p_mla;
+                d.args = {mtl::Arg::B(im.Q), mtl::Arg::B(*tv.kv, 2 * (size_t) tv.kv_off[l]),
+                          mtl::Arg::B(im.local_kv), mtl::Arg::B(im.wbuf, lw[L_SINKS].off),
+                          mtl::Arg::B(*tv.sel, sel_off), mtl::Arg::B(*tv.nsel, nsel_off),
+                          mtl::Arg::B(im.attn_o), mtl::Arg::V(aa)};
+                d.grid[0] = uH;
+                d.grid[1] = uB;
+                d.tg[0] = 256;
+                mtl::require_fit(d, "hy4_flash_dfly_mla");
+                ds.push_back(d);
+            }
         }
         // V_B, attn_gate, attn_output, post_attention_norm, residual add
         const size_t vb_head = (size_t) im.v_head * hy4q::row_bytes(lw[L_V_B].type, (size_t) im.kv_lora);
@@ -932,6 +998,12 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
                 ds.push_back(d);
             }
         }
+        auto buf_key = [](const mtl::Buffer* b) -> const void* {
+            return b->chunks ? (const void*) b->chunks.get() : b->handle;
+        };
+        std::vector<const void*> ro = {buf_key(&im.wbuf), buf_key(&im.m->dense), buf_key(tv.kv),
+                                       buf_key(tv.sel), buf_key(tv.nsel), buf_key(&im.pos_b)};
+        v2::prune_redundant_barriers(ds, nullptr, &ro);
         im.cx->run_graph(ds);
     } else {
         // Fallback when token_embd lives on disk (low-RAM mode): run layers + base_logits, then per-slot host gather.

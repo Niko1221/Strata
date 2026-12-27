@@ -143,8 +143,10 @@ public:
     /// Releases the Metal buffer handles (does NOT unmap `gguf::File`, which owns the mmap).
     void release();
 
-    /// Advises macOS to prefetch (`MADV_WILLNEED`) or reclaim (`MADV_DONTNEED`) mapped trunk pages.
+    // Advises macOS to prefetch (`MADV_WILLNEED`) or reclaim (`MADV_DONTNEED`) mapped trunk pages.
     void prefetch_pages() const;
+    /// Safe parallel page-touch when mapped ranges fit comfortably within 75% of GPU working set.
+    void prefault_pages_if_safe() const;
     void advise_dontneed() const;
 
     bool active() const { return W_.handle != nullptr; }
@@ -226,10 +228,10 @@ struct CachedWindowGraph {
     void patch_buffer_off(uint32_t tag, size_t off) noexcept;
 };
 
-/// Linear-time O(N) barrier pruner for `std::vector<mtl::Dispatch>` (replaces O(N^2) std::find scans).
-/// Keeps a barrier ONLY when a dispatch binds a buffer written since the previous barrier (conservative when
-/// read/write roles are not provided, or exact when caller provides `write_arg_mask` per dispatch).
-size_t prune_redundant_barriers(std::vector<mtl::Dispatch>& ds, const std::vector<uint32_t>* write_arg_masks = nullptr);
+    /// Linear-time O(N) barrier pruner for `std::vector<mtl::Dispatch>` (replaces O(N^2) std::find scans).
+    /// `ro_handles` lists read-only buffer handles (weights, host-written plans) ignored for hazard tracking.
+size_t prune_redundant_barriers(std::vector<mtl::Dispatch>& ds, const std::vector<uint32_t>* write_arg_masks = nullptr,
+                                const std::vector<const void*>* ro_handles = nullptr);
 
 class WindowGraphCache {
 public:
@@ -239,7 +241,8 @@ public:
     /// Compile a `std::vector<mtl::Dispatch>` + patch sites into zero-alloc `mtl::FlatDispatch` tape and store it.
     CachedWindowGraph& insert(const WindowCacheKey& key, const std::vector<mtl::Dispatch>& ds,
                               std::vector<PatchSite> patches = {}, bool prune_barriers = false,
-                              const std::vector<uint32_t>* write_arg_masks = nullptr);
+                              const std::vector<uint32_t>* write_arg_masks = nullptr,
+                              const std::vector<const void*>* ro_handles = nullptr);
 
     /// Replay cached graph in ONE concurrent command buffer with zero heap allocations (`cx.run_graph_flat`).
     /// Returns GPU time in seconds.

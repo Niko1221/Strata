@@ -542,6 +542,11 @@ int main(int argc, char** argv) {
 
     mtl::Context cx;
     cx.lock_safe_math();   // every library this engine compiles is safe-math, and a fast-math switch is fatal
+    // Ensure ResidentUmaArena releases its Metal buffers BEFORE `cx` is destroyed (`m` was declared before `cx`).
+    struct UmaReleaseGuard {
+        strata::hy4_flash::Model& m;
+        ~UmaReleaseGuard() { m.uma_arena.release(); }
+    } uma_guard{m};
     std::printf("  device         %s, working set %.2f GB\n", cx.device_name().c_str(),
                 (double) cx.recommended_working_set() / 1e9);
     // WHICH MSL THIS BINARY WILL COMPILE, and whether it is the one it was built with.  The sources are read at
@@ -572,6 +577,23 @@ int main(int argc, char** argv) {
                             "(%s): this run mixes them and its numbers are not this binary's\n", kb, bb);
             else
                 std::printf("  kernels        pinned %s, binary %s (the binary is the newer of the two)\n", kb, bb);
+        }
+    }
+    // Legacy diagnostic paths that rely on ExpertStream cuts / dumps force streaming mode cleanly.
+    if (flag_value(argc, argv, "--block-test") != nullptr || flag_value(argc, argv, "--expert-test") != nullptr ||
+        has_flag(argc, argv, "--consistency-force-route") || flag_value(argc, argv, "--dump") != nullptr ||
+        has_flag(argc, argv, "--pred-accuracy")) {
+        ::setenv("STRATA_METAL_STREAM", "1", 0);
+    }
+    const char* expert_mask_path = flag_value(argc, argv, "--expert-mask");
+    const char* expert_stats_out = flag_value(argc, argv, "--expert-stats-out");
+    strata::hy4_flash::ExpertMask exp_mask;
+    if (expert_mask_path != nullptr) {
+        std::string merr;
+        const int32_t n_ord = m.geo.n_expert_ordinals() - m.geo.n_mtp_blocks;
+        if (!exp_mask.load_file(expert_mask_path, n_ord, m.geo.n_experts, m.geo.top_k, merr)) {
+            std::fprintf(stderr, "strata_hy4_flash_metal: --expert-mask %s: %s\n", expert_mask_path, merr.c_str());
+            return 2;
         }
     }
     if (const std::string err = strata::hy4_flash::load_dense(m, cx); !err.empty()) {
@@ -631,6 +653,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata_hy4_flash_metal: the forward pass could not start: %s\n", err.c_str());
             return 2;
         }
+        if (exp_mask.active()) {
+            if (const std::string err = fw.set_expert_mask(exp_mask); !err.empty()) {
+                std::fprintf(stderr, "strata_hy4_flash_metal: --expert-mask: %s\n", err.c_str());
+                return 2;
+            }
+            std::printf("  expert mask    %s (%lld/%lld pruned, %lld/%lld active)\n", expert_mask_path,
+                        (long long) exp_mask.masked_count(), (long long) exp_mask.total_experts(),
+                        (long long) exp_mask.active_count(), (long long) exp_mask.total_experts());
+        }
+        if (expert_stats_out != nullptr) {
+            fw.enable_expert_stats(true);
+            std::printf("  expert stats   recording to %s\n", expert_stats_out);
+        }
         std::printf("  forward        kernels compiled; window T = %d, %s read-ahead; prefill %s\n", T,
                     strata::hy4_flash::prefetch_enabled() ? "cross-layer" : "no",
                     chunk > 0 ? ("chunks of " + std::to_string(chunk)).c_str() : "off (the decode path)");
@@ -647,45 +682,60 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
-    const int min_slots = chunk > 0 ? 2 * m.stream.n_experts() + 64 : 64;
-    const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, -1.0, min_slots);
-    std::printf("  %s\n", strata::hy4_flash::arena_line(plan).c_str());
-    std::fflush(stdout);
-    std::string profile;
-    if (const char* p = flag_value(argc, argv, "--expert-profile")) profile = p;
-    else if (const char* p = std::getenv("STRATA_METAL_EXPERT_PROFILE")) profile = p;
-    else if (const char* pack = flag_value(argc, argv, "--pack")) profile = std::string(pack) + "/expert-profile.bin";
-    else profile = "(none)";
-    // A PREFILL CHUNK NEEDS A FLOOR ON THE SLOTS OF EVERY SIZE CLASS, not just on the arena's bytes.  Its layer
-    // asks for all 512 experts of that layer at once and then streams the next layer's 512 in behind the compute,
-    // and both generations are pinned until the following handshake - so one class must hold 2 x 512 slots plus a
-    // margin or `ExpertStream::victim` finds nothing and ends the process ("no free slot").  min_slots raises the
-    // arena past the byte budget if it has to (stream.cpp lays the floor out before the ranking), so the line
-    // below prints what the arena really became.
-    if (const std::string err = strata::hy4_flash::make_arena(m, cx, plan, profile, min_slots); !err.empty()) {
-        std::fprintf(stderr, "strata_hy4_flash_metal: %s\n", err.c_str());
-        return 2;
-    }
-    if (want_forward || block_arg != nullptr) fw.print_active_features(0);
-    if (chunk > 0)
-        for (int c = 0; c < m.stream.n_classes(); ++c)
-            if (m.stream.class_slots(c) < 2 * m.stream.n_experts()) {
-                std::fprintf(stderr, "strata_hy4_flash_metal: prefill needs %d slots in every expert size class and class %d "
-                                     "has %d; raise STRATA_METAL_ARENA_GB (a chunk asks for a whole layer at "
-                                     "once)\n", 2 * m.stream.n_experts(), c, m.stream.class_slots(c));
-                return 2;
-            }
-    if (chunk > 0)
-        if (const std::string err = fw.attach_prefill(); !err.empty()) {
+    if (m.resident_uma) {
+        if (want_forward || block_arg != nullptr) fw.print_active_features(0);
+        std::printf("  expert supply  zero-copy ResidentUmaArena (%.2f GiB, %zu chunk(s), 0 arena copy)\n",
+                    (double) m.uma_arena.mapped_bytes() / (double) (1ull << 30), m.uma_arena.n_chunks());
+    } else {
+        const int min_slots = chunk > 0 ? 2 * m.stream.n_experts() + 64 : 64;
+        const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, -1.0, min_slots);
+        std::printf("  %s\n", strata::hy4_flash::arena_line(plan).c_str());
+        std::fflush(stdout);
+        std::string profile;
+        if (const char* p = flag_value(argc, argv, "--expert-profile")) profile = p;
+        else if (const char* p = std::getenv("STRATA_METAL_EXPERT_PROFILE")) profile = p;
+        else if (const char* pack = flag_value(argc, argv, "--pack")) profile = std::string(pack) + "/expert-profile.bin";
+        else profile = "(none)";
+        if (const std::string err = strata::hy4_flash::make_arena(m, cx, plan, profile, min_slots); !err.empty()) {
             std::fprintf(stderr, "strata_hy4_flash_metal: %s\n", err.c_str());
             return 2;
         }
+        if (want_forward || block_arg != nullptr) fw.print_active_features(0);
+        if (chunk > 0)
+            for (int c = 0; c < m.stream.n_classes(); ++c)
+                if (m.stream.class_slots(c) < 2 * m.stream.n_experts()) {
+                    std::fprintf(stderr, "strata_hy4_flash_metal: prefill needs %d slots in every expert size class and class %d "
+                                         "has %d; raise STRATA_METAL_ARENA_GB (a chunk asks for a whole layer at "
+                                         "once)\n", 2 * m.stream.n_experts(), c, m.stream.class_slots(c));
+                    return 2;
+                }
+        if (chunk > 0)
+            if (const std::string err = fw.attach_prefill(); !err.empty()) {
+                std::fprintf(stderr, "strata_hy4_flash_metal: %s\n", err.c_str());
+                return 2;
+            }
 
-
-    std::printf("  expert supply  %d ordinals x %d experts, %.3f MB each on average; arena holds %.3f GB\n",
-                m.stream.n_layers(), m.stream.n_experts(),
-                plan.expert_total / m.stream.n_layers() / m.stream.n_experts() / 1e6,
-                (double) m.stream.arena_used_bytes() / 1e9);
+        std::printf("  expert supply  %d ordinals x %d experts, %.3f MB each on average; arena holds %.3f GB\n",
+                    m.stream.n_layers(), m.stream.n_experts(),
+                    plan.expert_total / m.stream.n_layers() / m.stream.n_experts() / 1e6,
+                    (double) m.stream.arena_used_bytes() / 1e9);
+    }
+    struct StatsGuard {
+        strata::hy4_flash::Forward& fw;
+        const char* path;
+        ~StatsGuard() {
+            if (path != nullptr && fw.expert_stats_enabled()) {
+                std::string serr;
+                if (!fw.expert_stats().dump_to_path(path, serr))
+                    std::fprintf(stderr, "strata_hy4_flash_metal: failed writing --expert-stats-out %s: %s\n",
+                                 path, serr.c_str());
+                else
+                    std::printf("  expert stats   wrote %s (pf_tok=%llu dec_tok=%llu)\n", path,
+                                (unsigned long long) fw.expert_stats().phase(strata::hy4_flash::StatsPhase::Prefill).tokens,
+                                (unsigned long long) fw.expert_stats().phase(strata::hy4_flash::StatsPhase::Decode).tokens);
+            }
+        }
+    } stats_guard{fw, expert_stats_out};
 
     // ---- the supply itself: a routing trace replayed through the arena.  This is not the forward pass; it is
     // the half of it that checks the experts a decode window asks for are there, in the arena, with the file's
@@ -1367,7 +1417,8 @@ int main(int argc, char** argv) {
                             why.c_str());
                 rc = ok ? 0 : 4;
             }
-            m.stream.report(stdout);
+            fw.print_dispatch_stats(0, 0, 0);
+            if (m.stream.ready()) m.stream.report(stdout);
             if (const std::string e = tdump.close(); !e.empty()) {
                 std::fprintf(stderr, "strata_hy4_flash_metal: %s\n", e.c_str());
                 return 2;
@@ -1375,7 +1426,8 @@ int main(int argc, char** argv) {
             return rc;
         }
         if (gen <= 0) {
-            m.stream.report(stdout);
+            fw.print_dispatch_stats(0, 0, 0);
+            if (m.stream.ready()) m.stream.report(stdout);
             if (const std::string e = tdump.close(); !e.empty()) {
                 std::fprintf(stderr, "strata_hy4_flash_metal: %s\n", e.c_str());
                 return 2;
@@ -1712,7 +1764,7 @@ int main(int argc, char** argv) {
     }
     if (const uint32_t bad = fw.cache_nonfinite(); bad != 0)
         std::printf("  nonfinite      %u in all (every window was checked as it finished)\n", bad);
-    fw.print_dispatch_stats(0, 0);
-    m.stream.report(stdout);
+    fw.print_dispatch_stats(0, 0, 0);
+    if (m.stream.ready()) m.stream.report(stdout);
     return rc;
 }

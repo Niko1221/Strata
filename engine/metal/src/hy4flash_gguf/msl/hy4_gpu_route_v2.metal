@@ -127,7 +127,10 @@ kernel void hy4_v2_mm_place(device const int* ids [[buffer(0)]], device const fl
     const int e = i < a.n_ent ? ids[i] : -1;
     s_id[tid] = e;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (i >= a.n_ent) return;
+    if (i >= a.n_ent || e < 0 || uint(e) >= a.n_expert) {
+        if (i < a.n_ent) pos[i] = -1;
+        return;
+    }
     uint rank = 0u;
     uint j = 0u;
     for (; j + 4u <= uint(tid); j += 4u) {
@@ -174,7 +177,9 @@ kernel void hy4_v2_mm_combine(device const float* YE [[buffer(0)]], device const
     device const int* pr = pos + ulong(t) * a.topk;
     float s = 0.0f;
     for (uint k = 0u; k < a.topk; ++k) {
-        const uint row = uint(pr[k]);
+        const int r = pr[k];
+        if (r < 0) continue;
+        const uint row = uint(r);
         s += YE[ulong(row) * a.n_latent + d] * srt_w[row];
     }
     y[ulong(t) * a.n_latent + d] = s;
@@ -263,12 +268,15 @@ static inline void hy4_v2_route_one_tok_sg(device const float* lr, device const 
             const int oi = simd_shuffle_xor(bi, o);
             if (ob > best || (ob == best && oi < bi)) { best = ob; bi = oi; }
         }
-        // Broadcast winning unbiased prob from owning lane
-        const uint win_lane = uint(bi) & 31u;
-        const uint win_i = uint(bi) >> 5;
-        float wp = (uint(lane) == win_lane) ? tp[win_i] : 0.0f;
-        wp = simd_broadcast(wp, ushort(win_lane));
-        if (uint(lane) == win_lane) tb[win_i] = -INFINITY;
+        // Broadcast winning unbiased prob from owning lane (guard against all-NaN logits -> bi = 0x7FFFFFFF)
+        float wp = 0.0f;
+        if (bi >= 0 && uint(bi) < n_expert) {
+            const uint win_lane = uint(bi) & 31u;
+            const uint win_i = uint(bi) >> 5;
+            wp = (uint(lane) == win_lane) ? tp[win_i] : 0.0f;
+            wp = simd_broadcast(wp, ushort(win_lane));
+            if (uint(lane) == win_lane) tb[win_i] = -INFINITY;
+        }
         if (lane == 0) {
             sel_i[r] = bi;
             sel_p[r] = wp;

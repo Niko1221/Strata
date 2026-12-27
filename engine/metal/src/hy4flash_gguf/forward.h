@@ -39,6 +39,9 @@
 #include "model.h"
 #include "mtl_rt.h"
 #include "prefill_snap.h"
+#include "resident_uma_v2.h"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
+#include "strata/hy4flash_gguf/expert_stats.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -188,9 +191,10 @@ public:
         std::vector<uint16_t> sparse_kv;
         std::vector<uint16_t> swa_kv;
         std::vector<uint16_t> idxc;
+        std::vector<uint16_t> dense_pooled;
         size_t bytes() const {
             return pools_done.size() * 4 + last_log.size() * 4 + last_hid.size() * 4 + sparse_kv.size() * 2 +
-                   swa_kv.size() * 2 + idxc.size() * 2;
+                   swa_kv.size() * 2 + idxc.size() * 2 + dense_pooled.size() * 2;
         }
     };
     bool checkpoint_save(PrefixState& out, int32_t n_pos) const;
@@ -256,8 +260,19 @@ public:
     int32_t vocab() const;
     /// Mandatory Rule-2 zero-env startup feature banner and kernel dispatch-hit proof (stderr).
     void print_active_features(int dfly_rv = 0) const;
-    void print_dispatch_stats(uint64_t dfly_topn_hits = 0, uint64_t dfly_cand_hits = 0) const;
+    void print_dispatch_stats(uint64_t dfly_topn_hits = 0, uint64_t dfly_cand_hits = 0,
+                              uint64_t dfly_mla_batched_hits = 0) const;
     bool using_mpp() const;
+    const v2::AppleArchProfile& arch_profile() const;
+    int recommended_draft_k() const;
+    /// Opt-in non-destructive MoE expert mask (default OFF -> 0-ULP stock path).
+    std::string set_expert_mask(const ExpertMask& mask);
+    bool expert_mask_active() const;
+    /// Opt-in Prefill/Decode MoE router profiler (default OFF -> 0 overhead).
+    void enable_expert_stats(bool on);
+    void reset_expert_stats();
+    bool expert_stats_enabled() const;
+    const ExpertStats& expert_stats() const;
     /// 0 when no non-finite value ever reached an f16 cache, else how many did, over the whole run.
     /// The per-window check is `is_nonfinite()` on what the window returned; this is the running total.
     uint32_t cache_nonfinite() const;

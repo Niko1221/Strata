@@ -59,7 +59,7 @@ file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp)
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v2_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -140,7 +140,8 @@ set(STRATA_HY4_FLASH_METAL_HOST_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/serve.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vision.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_tower.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_pos.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_bundle.cpp)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/vis_bundle.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/resident_uma_v2.cpp)
 list(APPEND STRATA_HY4_FLASH_METAL_HOST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/own_quant.cpp)
 set_source_files_properties(${STRATA_ROOT}/src/hy4flash_gguf/engram_io.cpp PROPERTIES
   COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/macos_ssd_compat.h")
@@ -209,6 +210,15 @@ target_compile_definitions(hy4_quant_gpu_test PRIVATE
   STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
 target_link_libraries(hy4_quant_gpu_test PRIVATE strata_hy4_flash_metal_host)
 add_test(NAME hy4_quant_gpu COMMAND hy4_quant_gpu_test)
+
+# hy4_metal_v2_test: dual-mode M5 MPP + M1-M4 Metal 3 v2 kernels (dense MPP, MoE gu7/down7/m3, GPU route, 128K
+# indexer, FP16 MLA, split-KV DFly2.1 MLA, gemv16, ResidentUmaArena, WindowGraphCache, EngramThreadPool).
+add_executable(hy4_metal_v2_test tests/hy4_metal_v2_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_metal_v2_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl src/engine)
+target_compile_definitions(hy4_metal_v2_test PRIVATE
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_metal_v2_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_metal_v2 COMMAND hy4_metal_v2_test)
 endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------

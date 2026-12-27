@@ -20,6 +20,7 @@
 #pragma once
 
 #include "model.h"
+#include "resident_uma_v2.h"
 #include "strata/hy4flash_gguf/engram.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
 
@@ -61,6 +62,9 @@ public:
     /// How long `join` waited for that block, in microseconds.
     double wait_us(int block_id) const;
     void join_all();
+    /// Persistent EngramThreadPool metrics (for Rule-2 HY4_FLASH_V2_ACTIVE_FEATURES / DISPATCH_STATS).
+    int pool_workers() const;
+    uint64_t pool_jobs_completed() const;
 
     /// WHERE A WINDOW'S ENGRAM TIME GOES.  The engine's `engram_wait_ms` covers everything from before
     /// `prepare_window` to the last join; this splits it into three pieces, because they have three different
@@ -106,6 +110,7 @@ private:
     // Raw pointers, not unique_ptr: `Table` is only complete inside engram.cpp, and a unique_ptr member
     // makes every translation unit that merely holds an EngramSupply instantiate its deleter.
     std::vector<Table*> tables_;
+    v2::EngramThreadPool* pool_ = nullptr;
     std::vector<int32_t> token_map_;
     Timing tm_;
     int columns_ = 0, n_tok_ = 0;

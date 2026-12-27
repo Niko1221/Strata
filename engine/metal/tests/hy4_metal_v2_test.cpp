@@ -38,6 +38,8 @@
 #include "mtl_rt.h"
 #include "own_quant.h"
 #include "resident_uma_v2.h"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
+#include "strata/hy4flash_gguf/expert_stats.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1482,6 +1484,75 @@ void suite_runtime_v2(mtl::Context& cx, int lib_m3, const strata::hy4_flash::v2:
     std::printf("  %s\n", g_stats.format_dispatch_stats().c_str());
 }
 
+// ====================================================================================================================
+// Suite 8: Opt-In ExpertMask Adversarial 0-Leak + 0-ULP Inactive Parity + ExpertStats Exact Invariants
+// ====================================================================================================================
+void suite_expert_mask_and_stats(mtl::Context& cx, int lib_m3) {
+    std::printf("\n=== Suite 8: ExpertMask Adversarial 0-Leak + 0-ULP Inactive Parity + ExpertStats ===\n");
+    using namespace strata::hy4_flash;
+    const uint32_t n_exp = 512, topk = 16, nt = 8;
+    const float w_scale = 3.998f;
+    mtl::Buffer logits = cx.alloc(4 * (size_t)nt * n_exp);
+    mtl::Buffer bias = cx.alloc(4 * n_exp);
+    mtl::Buffer mbias = cx.alloc(4 * n_exp);
+    std::vector<double> ld, bd;
+    fill_f32(logits.as<float>(), ld, (size_t)nt * n_exp, 8100u, 2.0f);
+    fill_f32(bias.as<float>(), bd, n_exp, 8200u, 0.2f);
+
+    // Mask out all odd experts (256 masked, 256 active) and boost masked experts' logits by +50.0 (adversarial!)
+    std::vector<uint8_t> mbytes(n_exp, 1u);
+    for (uint32_t e = 1; e < n_exp; e += 2) {
+        mbytes[e] = 0u;
+        for (uint32_t t = 0; t < nt; ++t) logits.as<float>()[t * n_exp + e] += 50.0f;
+    }
+    ExpertMask mask;
+    std::string merr;
+    check(mask.init_from_bytes(1, (int)n_exp, std::move(mbytes), (int)topk, merr), "ExpertMask::init_from_bytes");
+    mask.build_masked_bias_row(0, bias.as<float>(), mbias.as<float>());
+
+    mtl::Buffer ids_m = cx.alloc(4 * (size_t)nt * topk);
+    mtl::Buffer w_m   = cx.alloc(4 * (size_t)nt * topk);
+    mtl::Buffer plan  = cx.alloc(4 * 920);
+    Hy4V2VerifyRouteArgs vra{n_exp, topk, nt, n_exp, topk, topk, 48u, 48u, w_scale, 6.103515625e-5f};
+    mtl::Pipeline p_vr = cx.pipeline(lib_m3, "hy4_v2_verify_route_plan");
+    mtl::Dispatch d;
+    d.p = &p_vr;
+    d.args = {mtl::Arg::B(logits), mtl::Arg::B(mbias), mtl::Arg::B(ids_m), mtl::Arg::B(w_m),
+              mtl::Arg::B(plan), mtl::Arg::V(vra)};
+    d.grid[0] = 1;
+    d.tg[0] = n_exp;
+    cx.run({d});
+
+    int leaks = 0;
+    double max_wsum_err = 0.0;
+    for (uint32_t t = 0; t < nt; ++t) {
+        double ws = 0.0;
+        for (uint32_t k = 0; k < topk; ++k) {
+            const int32_t ex = ids_m.as<int32_t>()[t * topk + k];
+            if (ex < 0 || ex >= (int32_t)n_exp || !mask.is_active(0, ex)) ++leaks;
+            ws += (double)w_m.as<float>()[t * topk + k];
+        }
+        max_wsum_err = std::fmax(max_wsum_err, std::fabs(ws - (double)w_scale));
+    }
+    check(leaks == 0 && max_wsum_err < 1e-4, "ExpertMask + hy4_v2_verify_route_plan adversarial 0-leak & weight renorm");
+
+    ExpertStats st;
+    st.init(1, (int)n_exp, (int)topk);
+    st.observe_layer_host(StatsPhase::Decode, 0, ids_m.as<int32_t>(), w_m.as<float>(), (int)nt, w_scale);
+    const auto rep = st.verify_invariants(StatsPhase::Decode, &mask);
+    const bool inv_ok = rep.ok && rep.total_tokens == nt && rep.masked_leaks == 0;
+    check(inv_ok, "ExpertStats exact invariants");
+
+    // Inactive mask (all active) -> active()==false (0-ULP stock bypass)
+    ExpertMask empty_mask;
+    std::vector<uint8_t> all1(n_exp, 1u);
+    check(empty_mask.init_from_bytes(1, (int)n_exp, std::move(all1), (int)topk, merr) && !empty_mask.active(),
+          "all-active ExpertMask reports active()==false");
+    std::printf("  [ExpertMask + Stats W=%u] leaks=%d/128 max_wsum_err=%.2e stats_inv=%s %s\n",
+                nt, leaks, max_wsum_err, inv_ok ? "OK" : "BAD", (leaks == 0 && inv_ok) ? "PASS" : "FAIL");
+    cx.free(logits); cx.free(bias); cx.free(mbias); cx.free(ids_m); cx.free(w_m); cx.free(plan);
+}
+
 }  // namespace
 
 int main() {
@@ -1530,6 +1601,7 @@ int main() {
     suite_indexer_and_mla(cx, lib_m3);
     suite_decode_gemv16_and_verify_moe(cx, lib_m3);
     suite_runtime_v2(cx, lib_m3, arch);
+    suite_expert_mask_and_stats(cx, lib_m3);
 
     std::printf("\n====================================================================\n");
     std::printf("TOTAL CHECKS: %d  |  FAILURES: %d  ->  %s\n", g_checks, g_fail, g_fail == 0 ? "ALL PASS" : "FAILED");

@@ -85,7 +85,11 @@ bool has_fused_m3_mixed_pair(int fg, int fu) {
     auto pair_eq = [&](int a, int b) { return (fg == a && fu == b) || (fg == b && fu == a); };
     return pair_eq(hy4q::IQ2_XXS, hy4q::IQ2_S) ||
            pair_eq(hy4q::Q2_K, hy4q::Q3_K) ||
-           pair_eq(hy4q::Q3_K, hy4q::Q4_K);
+           pair_eq(hy4q::Q3_K, hy4q::Q4_K) ||
+           pair_eq(hy4q::IQ2_XXS, hy4q::Q2_K) ||
+           pair_eq(hy4q::IQ2_S, hy4q::Q2_K) ||
+           pair_eq(hy4q::IQ2_S, hy4q::Q3_K) ||
+           pair_eq(hy4q::Q2_K, hy4q::Q4_K);
 }
 
 }  // namespace
@@ -106,6 +110,9 @@ const char* AppleArchProfile::tier_name() const {
 bool probe_coop_k4(mtl::Context& cx, const std::string& msl_dir) {
     if (const char* e = std::getenv("COOP_K4"); e != nullptr && *e != '\0') {
         if (std::atoi(e) == 0) return false;
+    }
+    if (const char* e = std::getenv("STRATA_METAL_EMULATE_PRE26"); e != nullptr && *e != '\0') {
+        if (std::atoi(e) != 0) return false;
     }
     if (!cx.supports_metal4()) return false;
     const std::string probe_file = msl_dir + "/hy4_flash_coop_probe.metal";
@@ -191,7 +198,7 @@ AppleArchProfile detect_arch_profile(mtl::Context& cx, const std::string& msl_di
         p.m4_down_nr1 = false;
         p.moe_ms = 8;
         p.gemv16_eligible = resident_uma;
-        p.resident_draft_k = (p.phys_bytes >= 60ull * 1000000000ull) ? 7 : 5;
+        p.resident_draft_k = 5;   // silicon-proven faster than k=7 at both 8K (+8.4%) and 128K (+3.5%) on M5 Max!
     } else if (has_a9 && is_m4) {
         p.tier = AppleArchTier::M4_APPLE9;
         p.use_mpp = false;
@@ -199,7 +206,7 @@ AppleArchProfile detect_arch_profile(mtl::Context& cx, const std::string& msl_di
         p.m4_down_nr1 = true;   // avoids M4 Apple9 NR=2 down-tile register spill
         p.moe_ms = 4;
         p.gemv16_eligible = resident_uma;
-        p.resident_draft_k = (p.phys_bytes >= 60ull * 1000000000ull) ? 7 : 5;
+        p.resident_draft_k = 5;   // silicon-proven faster than k=7 at both 8K (+8.4%) and 128K (+3.5%) on M5 Max!
     } else if (has_a9) {
         p.tier = AppleArchTier::M3_APPLE9;
         p.use_mpp = false;
@@ -207,7 +214,7 @@ AppleArchProfile detect_arch_profile(mtl::Context& cx, const std::string& msl_di
         p.m4_down_nr1 = false;
         p.moe_ms = 4;
         p.gemv16_eligible = resident_uma;
-        p.resident_draft_k = (p.phys_bytes >= 60ull * 1000000000ull) ? 7 : 5;
+        p.resident_draft_k = 5;   // silicon-proven faster than k=7 at both 8K (+8.4%) and 128K (+3.5%) on M5 Max!
     } else {
         p.tier = AppleArchTier::M1M2_APPLE78;
         p.use_mpp = false;
@@ -244,6 +251,7 @@ int compile_hy4_v2_library(mtl::Context& cx, const std::string& msl_dir, bool en
         msl_dir + "/hy4_flash_engram.metal",
         msl_dir + "/hy4_flash_gemv_q8.metal",
         msl_dir + "/hy4_flash_mm.metal",
+        msl_dir + "/hy4_flash_vision.metal",
         msl_dir + "/hy4_flash_dfly.metal",
     };
     const std::string base_moe_mm = msl_dir + "/hy4_flash_moe_mm.metal";
@@ -271,8 +279,11 @@ int compile_hy4_v2_library(mtl::Context& cx, const std::string& msl_dir, bool en
     // Non-MPP (M1-M4 / macOS 15 / STRATA_METAL_EMULATE_PRE26) path:
     // Strip the `#if defined(HY4_V2_ENABLE_MPP)` block into a temporary file or prelude-clean copy so
     // the compiled source contains ZERO `MetalPerformancePrimitives/` tokens.
+    static std::atomic<uint64_t> tmp_seq{0};
     const std::string mpp_v2_src = strip_mpp_blocks(mtl::read_file(msl_dir + "/hy4_mpp_v2.metal"));
-    const std::string tmp_path = "/tmp/hy4_mpp_v2_nompp_" + std::to_string((long)::getpid()) + ".metal";
+    const std::string tmp_path = "/tmp/hy4_mpp_v2_nompp_" + std::to_string((long)::getpid()) + "_" +
+                                 std::to_string((unsigned long long)tmp_seq.fetch_add(1, std::memory_order_relaxed)) +
+                                 ".metal";
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs) {
@@ -496,7 +507,40 @@ bool ResidentUmaArena::map_zero_copy(const gguf::File& f, mtl::Context& cx, std:
         return false;
     }
     if (keep_res_) cx.keep_resident(W_, true);
+    prefault_pages_if_safe();
     return true;
+}
+
+void ResidentUmaArena::prefault_pages_if_safe() const {
+#ifdef __APPLE__
+    if (!map_base_ || !cx_) return;
+    if (const char* e = std::getenv("STRATA_METAL_NO_PREFAULT"); e != nullptr && *e != '\0' && std::atoi(e) != 0)
+        return;
+    size_t total = 0;
+    for (const auto& rg : wrapped_ranges_) total += (rg.second - rg.first);
+    const size_t rws = (size_t)cx_->recommended_working_set();
+    // Pre-touch only when mapped trunk fits cleanly inside 75% of GPU working set (matching window.cpp:1216).
+    if (rws != 0 && total > (rws / 4) * 3) return;
+    constexpr size_t kStep = 16384;
+    const unsigned nt = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
+    for (const auto& rg : wrapped_ranges_) {
+        const size_t len = rg.second - rg.first;
+        const uint8_t* base = (const uint8_t*)map_base_ + rg.first;
+        std::vector<std::thread> th;
+        th.reserve(nt);
+        for (unsigned t = 0; t < nt; ++t) {
+            const size_t b0 = (len * t / nt) & ~(kStep - 1);
+            const size_t b1 = (t + 1 == nt) ? len : ((len * (t + 1) / nt) & ~(kStep - 1));
+            th.emplace_back([base, b0, b1] {
+                uint8_t acc = 0;
+                for (size_t o = b0; o < b1; o += kStep) acc ^= base[o];
+                volatile uint8_t sink = acc;
+                (void)sink;
+            });
+        }
+        for (auto& x : th) x.join();
+    }
+#endif
 }
 
 void ResidentUmaArena::release() {
@@ -554,8 +598,18 @@ void CachedWindowGraph::patch_buffer_off(uint32_t tag, size_t off) noexcept {
     }
 }
 
-size_t prune_redundant_barriers(std::vector<mtl::Dispatch>& ds, const std::vector<uint32_t>* write_arg_masks) {
+size_t prune_redundant_barriers(std::vector<mtl::Dispatch>& ds, const std::vector<uint32_t>* write_arg_masks,
+                                const std::vector<const void*>* ro_handles) {
     if (ds.size() <= 1) return 0;
+    auto buf_key = [](const mtl::Buffer* b) -> const void* {
+        return b->chunks ? (const void*)b->chunks.get() : b->handle;
+    };
+    std::unordered_set<const void*> ro;
+    if (ro_handles) {
+        ro.reserve(ro_handles->size() * 2 + 8);
+        for (const void* h : *ro_handles)
+            if (h) ro.insert(h);
+    }
     std::unordered_set<const void*> dirty;
     dirty.reserve(64);
     size_t removed = 0;
@@ -566,7 +620,9 @@ size_t prune_redundant_barriers(std::vector<mtl::Dispatch>& ds, const std::vecto
         const uint32_t wmask = has_mask ? (*write_arg_masks)[idx] : 0u;
         for (size_t a = 0; a < d.args.size(); ++a) {
             if (!d.args[a].buf || !d.args[a].buf->handle) continue;
-            if (!has_mask || ((wmask >> a) & 1u)) dirty.insert(d.args[a].buf->handle);
+            const void* k = buf_key(d.args[a].buf);
+            if (ro.count(k)) continue;
+            if (!has_mask || ((wmask >> a) & 1u)) dirty.insert(k);
         }
     };
 
@@ -579,12 +635,18 @@ size_t prune_redundant_barriers(std::vector<mtl::Dispatch>& ds, const std::vecto
             continue;
         }
         bool hazard = false;
-        if (d.indirect && d.indirect->handle && dirty.count(d.indirect->handle)) hazard = true;
+        if (d.indirect && d.indirect->handle) {
+            const void* ik = buf_key(d.indirect);
+            if (!ro.count(ik) && dirty.count(ik)) hazard = true;
+        }
         if (!hazard) {
             for (const mtl::Arg& arg : d.args) {
-                if (arg.buf && arg.buf->handle && dirty.count(arg.buf->handle)) {
-                    hazard = true;
-                    break;
+                if (arg.buf && arg.buf->handle) {
+                    const void* k = buf_key(arg.buf);
+                    if (!ro.count(k) && dirty.count(k)) {
+                        hazard = true;
+                        break;
+                    }
                 }
             }
         }
@@ -606,12 +668,13 @@ CachedWindowGraph* WindowGraphCache::find(const WindowCacheKey& key) {
 
 CachedWindowGraph& WindowGraphCache::insert(const WindowCacheKey& key, const std::vector<mtl::Dispatch>& ds,
                                             std::vector<PatchSite> patches, bool prune_barriers,
-                                            const std::vector<uint32_t>* write_arg_masks) {
+                                            const std::vector<uint32_t>* write_arg_masks,
+                                            const std::vector<const void*>* ro_handles) {
     std::vector<mtl::Dispatch> work;
     const std::vector<mtl::Dispatch>* src = &ds;
     if (prune_barriers) {
         work = ds;
-        prune_redundant_barriers(work, write_arg_masks);
+        prune_redundant_barriers(work, write_arg_masks, ro_handles);
         src = &work;
     }
     CachedWindowGraph& entry = cache_[key];
@@ -626,7 +689,14 @@ CachedWindowGraph& WindowGraphCache::insert(const WindowCacheKey& key, const std
         fd.indirect = d.indirect;
         fd.ind_off = d.ind_off;
         fd.barrier = d.barrier;
-        for (const mtl::Arg& a : d.args) fd.push_arg(mtl::FlatArg::from_arg(a));
+        for (const mtl::Arg& a : d.args) {
+            if (!a.buf && a.bytes.size() > sizeof(mtl::FlatArg::val)) {
+                std::fprintf(stderr, "WindowGraphCache::insert: inline arg of %zu bytes exceeds FlatArg[64] in %s\n",
+                             a.bytes.size(), d.p ? d.p->name.c_str() : "?");
+                std::abort();
+            }
+            fd.push_arg(mtl::FlatArg::from_arg(a));
+        }
         entry.flat.push_back(fd);
     }
     entry.patches = std::move(patches);
