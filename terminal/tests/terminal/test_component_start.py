@@ -224,6 +224,8 @@ class ComponentStart(unittest.TestCase):
         exe = folder / "strata-nemochonk.exe"
         body = b"test engine"
         exe.write_bytes(body)
+        if not WINDOWS:
+            exe.chmod(0o755)
         (folder / ec.MANIFEST).write_text(json.dumps({
             "schema_version": 1, "id": "strata-nemochonk", "shape": "nemochonk", "version": "0.1.96",
             "platform": platform, "backend": "hip", "entrypoint": exe.name, "archs": ["gfx1100"],
