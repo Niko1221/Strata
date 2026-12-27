@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "sy_common.h"
@@ -293,6 +294,148 @@ inline void mla_attend_quant(int kv_fmt, const half* qa, const uint8_t* cache, c
 //   W_kb: GGUF [192, 512, NH] -> rows are (h*512 + c), 192 elements per row (Q8_0 / BF16 / F16 / F32)
 //   W_vb: GGUF [512, 256, NH] -> rows are (h*256 + v), 512 elements per row (Q8_0 / BF16 / F16 / F32)
 // -----------------------------------------------------------------------------
+// A subgroup owns C output rows. Keep the 32-lane dot order and reuse each
+// weight across R query positions. A full tile includes its rotary tail.
+template <bool Prep>
+inline void mla_bf16_direct(const uint16_t* weights, const float* query, const half* context, const float* gate,
+                            half* dst, int rows, int heads, int p0, float theta, TreePos tp) {
+    constexpr int C = 2;
+    constexpr int In = Prep ? MLA_NOPE : MLA_KV_LORA;
+    constexpr int Out = Prep ? MLA_KV_LORA : MLA_VHEAD;
+    constexpr int Groups = 4;
+    static_assert(Out % (C * Groups) == 0);
+    auto submit = [&](auto count) {
+        constexpr int R = decltype(count)::value;
+        Q().submit([&](sycl::handler& h) {
+            h.parallel_for(sycl::nd_range<2>({static_cast<size_t>(heads), size_t(Out / C) * 32}, {1, 32 * Groups}),
+                           [=](sycl::nd_item<2> it) REQD_SG32 {
+                const int hh = static_cast<int>(it.get_group(0));
+                const auto sg = it.get_sub_group();
+                const int lane = sg.get_local_linear_id();
+                const int first = C * (it.get_group(1) * Groups + sg.get_group_linear_id());
+                float acc[R][C]{};
+#pragma unroll
+                for (int k = 0; k < In; k += 32) {
+                    float w[C];
+#pragma unroll
+                    for (int j = 0; j < C; ++j) {
+                        const int index = ((hh * Out + first + j) * In) + k + lane;
+                        w[j] = sycl::bit_cast<float>(static_cast<uint32_t>(weights[index]) << 16);
+                    }
+#pragma unroll
+                    for (int t = 0; t < R; ++t) {
+                        const int row = t * heads + hh;
+                        float x;
+                        if constexpr (Prep) x = query[row * MLA_QHEAD + k + lane];
+                        else x = static_cast<float>(context[row * MLA_KV_LORA + k + lane]);
+#pragma unroll
+                        for (int j = 0; j < C; ++j) acc[t][j] += w[j] * x;
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < R; ++t) {
+                    const int row = t * heads + hh;
+#pragma unroll
+                    for (int j = 0; j < C; ++j) {
+                        const float sum = sg_sum(it, acc[t][j]);
+                        if (lane == 0) {
+                            if constexpr (Prep) dst[row * MLA_ROW + first + j] = static_cast<half>(sum);
+                            else {
+                                const size_t oi = row * MLA_VHEAD + first + j;
+                                const float gval = gate ? sigmoidf_(gate[oi]) : 1.0f;
+                                dst[oi] = static_cast<half>(sum * gval);
+                            }
+                        }
+                    }
+                }
+                if constexpr (Prep) {
+                    if (first == 0) {
+                        const float freq = 1.0f / sycl::pow(theta, static_cast<float>(2 * lane) / 64.0f);
+#pragma unroll 1
+                        for (int t = 0; t < R; ++t) {
+                            const int row = t * heads + hh;
+                            const int pos = p0 + (tp.n > 0 ? static_cast<int>(tp.depth[t]) : t);
+                            const float ang = static_cast<float>(pos) * freq;
+                            float cs;
+                            const float sn = sycl::sincos(ang, &cs);
+                            const float* qn = query + row * MLA_QHEAD + MLA_NOPE;
+                            const float x0 = qn[2 * lane], x1 = qn[2 * lane + 1];
+                            half* tail = dst + row * MLA_ROW + MLA_KV_LORA;
+                            tail[2 * lane] = static_cast<half>(x0 * cs - x1 * sn);
+                            tail[2 * lane + 1] = static_cast<half>(x0 * sn + x1 * cs);
+                        }
+                    }
+                }
+            });
+        });
+    };
+    switch (rows) {
+        case 1: return submit(std::integral_constant<int, 1>{});
+        case 2: return submit(std::integral_constant<int, 2>{});
+        case 3: return submit(std::integral_constant<int, 3>{});
+        case 4: return submit(std::integral_constant<int, 4>{});
+        case 5: return submit(std::integral_constant<int, 5>{});
+        case 6: return submit(std::integral_constant<int, 6>{});
+        case 7: return submit(std::integral_constant<int, 7>{});
+        case 8: return submit(std::integral_constant<int, 8>{});
+    }
+}
+
+// Cache one lane of all Q8_0 blocks of a column in registers.
+// The lane assignment, FP32 order and final subgroup sum match the
+// direct projection. The position tail still uses the query's RoPE.
+template<bool Prep>
+inline void mla_q8_draft_regs(const void* weights, const float* query, const half* context, const float* gate,
+                              half* out, int M, int NH, int p0, float theta) {
+    constexpr int columns = Prep ? MLA_KV_LORA : MLA_VHEAD;
+    constexpr int depth = Prep ? MLA_NOPE : MLA_KV_LORA;
+    constexpr int blocks = depth / 32;
+    static_assert(columns % 8 == 0 && depth % 32 == 0);
+    const uint8_t* w = static_cast<const uint8_t*>(weights);
+    Q().parallel_for(NR(NH * (columns / 8), 256), [=](sycl::nd_item<1> it) REQD_SG32 {
+        const int gid = int(it.get_global_linear_id());
+        const int lane = gid & 31;
+        const int col = (gid >> 5) % columns;
+        const int head = (gid >> 5) / columns;
+        const uint8_t* row = w + (head * columns + col) * (blocks * 34);
+        float values[blocks];
+#pragma unroll
+        for (int b = 0; b < blocks; ++b) {
+            const uint8_t* p = row + b * 34;
+            values[b] = h2f_bits(ld16(p)) * static_cast<float>(static_cast<int8_t>(p[2 + lane]));
+        }
+        for (int t = 0; t < M; ++t) {
+            const int i = t * NH + head;
+            float acc = 0;
+#pragma unroll
+            for (int b = 0; b < blocks; ++b) {
+                const int k = b * 32 + lane;
+                if constexpr (Prep)
+                    acc += values[b] * query[i * MLA_QHEAD + k];
+                else
+                    acc += values[b] * static_cast<float>(context[i * MLA_KV_LORA + k]);
+            }
+            const float sum = sg_sum(it, acc);
+            if constexpr (Prep) {
+                if (!lane) out[i * MLA_ROW + col] = static_cast<half>(sum);
+                if (!col) {
+                    const float* q = query + i * MLA_QHEAD + MLA_NOPE;
+                    const float f = 1.0f / sycl::pow(theta, static_cast<float>(2 * lane) / 64.0f);
+                    float cs;
+                    const float sn = sycl::sincos(static_cast<float>(p0 + t) * f, &cs);
+                    half* y = out + i * MLA_ROW + MLA_KV_LORA;
+                    const float a = q[2 * lane], b = q[2 * lane + 1];
+                    y[2 * lane] = static_cast<half>(a * cs - b * sn);
+                    y[2 * lane + 1] = static_cast<half>(a * sn + b * cs);
+                }
+            } else if (!lane) {
+                const int offset = i * MLA_VHEAD + col;
+                out[offset] = static_cast<half>(sum * (gate ? sigmoidf_(gate[offset]) : 1.0f));
+            }
+        }
+    });
+}
+
 template <int FMT>
 inline void mla_prep_q_gguf_t(const uint8_t* W_kb, const float* q_b, half* qa,
                               int M, int NH, int p0_host, const StepParams* d_step, bool use_dfly_a,

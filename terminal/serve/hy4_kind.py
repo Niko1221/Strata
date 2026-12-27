@@ -104,11 +104,15 @@ def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
     """`--draft dfly2.1` or `--draft dfly2` when the drafter is wanted AND the engine says it has one (`--info`: drafter=dfly2|dfly2.1);
     explicit `--draft off` when drafting is explicitly disabled on a drafter-capable engine so an engine defaulting to drafting ON stays off."""
     drafter = (info or {}).get("drafter")
-    if drafter not in ("dfly2", "dfly2.1"):
+    # SYCL reports multiple choices for a GGUF with a built-in MTP block.
+    # Explicit off applies to the whole list. Leave automatic selection to the
+    # engine when the probe cannot tell which sidecar is installed.
+    supported = ("dfly2", "dfly2.1")
+    if not any(name in supported for name in str(drafter or "").split(",")):
         return []
     if not wants_drafter(cfg):
         return ["--draft", "off"]
-    return ["--draft", drafter]
+    return ["--draft", drafter] if drafter in supported else []
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:

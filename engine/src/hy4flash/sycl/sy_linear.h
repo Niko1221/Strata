@@ -219,8 +219,32 @@ inline void linear_h(int fmt, const void* Wv, int N, int K, const half* X, float
     }
 }
 
+// The route matrix has 96 elements per lane. Issue several loads
+// together, keeping the product order and SG32 sum of k_linear_f32.
+inline void k_router_decode_f32(const float* W, const float* X, float* Y, int M) {
+    constexpr int n = 512, k = 3072, step = 8 * 32;
+    static_assert(k % step == 0);
+    Q().parallel_for(NR(M * n / 8, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
+        const int lane = int(it.get_local_id(0)) & 31;
+        const int out = int(it.get_global_id(0)) >> 5;
+        const int t = out / n, row = out % n;
+        const float* wp = W + row * k;
+        float acc = 0.f;
+        for (int base = 0; base < k; base += step) {
+#pragma unroll
+            for (int off = 0; off < step; off += 32) {
+                const int i = base + off + lane;
+                acc += wp[i] * X[t * k + i];
+            }
+        }
+        const float v = sg_sum(it, acc);
+        if (!lane) Y[out] = v;
+    });
+}
+
 inline void linear_f32(const float* W, int N, int K, const float* X, float* Y, int M) {
     if (M >= 16) k_gemm_f32(W, N, K, X, Y, M);
+    else if (M >= 1 && M <= 8 && N == 512 && K == 3072 && dev_caps().is_bmg) k_router_decode_f32(W, X, Y, M);
     else k_linear_f32<8>(W, N, K, X, Y, M);
 }
 

@@ -392,7 +392,7 @@ public:
     }
     void commit_vram_adapt_path(const int* path, int n_committed, int next_pos) {
         if (gguf_exp && gguf_exp->active() && !dump && !tap && force_route_dir.empty()) {
-            gguf_exp->commit_adapt(n_committed, next_pos);
+            gguf_exp->commit_adapt(n_committed, next_pos, path);
             return;
         }
         if (!vcache || !vcache->adaptive() || dump || tap || !force_route_dir.empty()) return;
@@ -954,7 +954,7 @@ public:
         hc_mix2(xin, hfn, hsc, hbs, pre, post, nout, c.rms_eps, c.hc_eps, c.hc_mag, T, hc_part, hc_cnt);
     }
     void hc_pre_run(const float* hfn, const float* hsc, const float* hbs, const float* nw, int nout, int T, const float* xin, half* outh, float* outf) {
-        hc_mix2_reduce_norm(xin, hfn, hsc, hbs, nw, hc_part, pre, post, outh, outf, nout, c.rms_eps, c.hc_eps, c.hc_mag, c.rms_eps, T);
+        hc_mix2_reduce_norm(xin, hfn, hsc, hbs, nw, hc_part, pre, post, outh, outf, nout, c.rms_eps, c.hc_eps, c.hc_mag, c.rms_eps, T, g.is_gguf);
     }
 
     bool fuse_dec = false;
@@ -1065,6 +1065,16 @@ public:
         }
         lin(p + ".head_weight_projection.weight", cur_h, hw_f, T);
         const int n_top = index_topk / c.kpool - 1;
+        if (g.is_gguf && !dp && T >= 1 && T <= 8 && T <= score_rows && dev_caps().is_bmg) {
+            const TreePos pos = is_tree ? tp : TreePos{};
+            idx::score_rows(iq_h, hw_f, pooled[il], is_tree ? tmp_pooled : nullptr, score,
+                            p0, pos, (int)ldS, 1.0f / std::sqrt(float(128 * 16)), T);
+            if (n_top > 0 && ldS < 65536)
+                idx::select_impl<true>(score, (int)ldS, p0, nullptr, n_top, index_topk, keys, nkeys, T, pos);
+            else
+                idx::select_impl(score, (int)ldS, p0, nullptr, n_top, index_topk, keys, nkeys, T, pos);
+            return;
+        }
         if (is_tree) {
             idx::score_tree(iq_h, hw_f, pooled[il], tmp_pooled, score, p0, tp, dp, (int)ldS, 1.0f / std::sqrt((float)(128 * 16)), T);
             idx::select_tree(score, (int)ldS, p0, tp, dp, n_top, index_topk, keys, nkeys, T);
@@ -1116,11 +1126,19 @@ public:
             const void* kb_w = tw(kb_nm);
             if (T <= 16) {
                 PS _q(this, "mla_prep_q_gguf");
-                mla_prep_q_gguf(kb_fmt, kb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
+                if (kb_fmt == FMT_GGUF_BF16 && T >= 1 && T <= 8 && !dp && dev_caps().is_bmg) {
+                    mla_bf16_direct<true>(static_cast<const uint16_t*>(kb_w), F2, nullptr, nullptr, qa_h,
+                                          T, NH, p0, (float)theta(il), tp);
+                } else {
+                    mla_prep_q_gguf(kb_fmt, kb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
+                }
             } else {
                 PS _q(this, "mla_prep_q_xmx");
-                gguf_kern::dequant_gguf_kb_to_fp16(kb_fmt, kb_w, wk_tmp, NH);
-                mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
+                if (kb_fmt != FMT_GGUF_BF16 ||
+                    !mla_try_bf16_query(kb_w, wk_tmp, F2, qa_h, T, NH, p0, (float)theta(il))) {
+                    gguf_kern::dequant_gguf_kb_to_fp16(kb_fmt, kb_w, wk_tmp, NH);
+                    mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
+                }
             }
         } else {
             const std::string kvb_nm = pa + ".kv_b_proj.weight";
@@ -1188,11 +1206,19 @@ public:
             const void* vb_w = tw(vb_nm);
             if (T <= 16) {
                 PS _q(this, "mla_vup_gguf");
-                mla_vup_gguf(vb_fmt, vb_w, ctx_h, F3, o_h, T, NH);
+                if (vb_fmt == FMT_GGUF_BF16 && T >= 1 && T <= 8 && !dp && dev_caps().is_bmg) {
+                    mla_bf16_direct<false>(static_cast<const uint16_t*>(vb_w), nullptr, ctx_h, F3, o_h,
+                                           T, NH, 0, 0.f, {});
+                } else {
+                    mla_vup_gguf(vb_fmt, vb_w, ctx_h, F3, o_h, T, NH);
+                }
             } else {
                 PS _q(this, "mla_vup_xmx");
-                gguf_kern::dequant_gguf_vb_to_fp16(vb_fmt, vb_w, wv_tmp, NH);
-                mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+                if (vb_fmt != FMT_GGUF_BF16 ||
+                    !mla_try_bf16_value(vb_w, wv_tmp, ctx_h, F3, o_h, T, NH)) {
+                    gguf_kern::dequant_gguf_vb_to_fp16(vb_fmt, vb_w, wv_tmp, NH);
+                    mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+                }
             }
         } else {
             const std::string kvb_nm = pa + ".kv_b_proj.weight";
@@ -1207,7 +1233,7 @@ public:
             }
         }
         lin(pa + ".o_proj.weight", o_h, F1, T);
-        { PS _q(this, "o_norm_post"); add_rms_post(F1, nullptr, (const float*)tw(pa + ".post_proj_norm.weight"), x, post, HID, c.rms_eps, T); }
+        { PS _q(this, "o_norm_post"); add_rms_post(F1, nullptr, (const float*)tw(pa + ".post_proj_norm.weight"), x, post, HID, c.rms_eps, T, g.is_gguf); }
     }
 
     void attention_layer(int il, int p0, int T, bool is_tree = false, TreePos tp = {}) {
@@ -1231,7 +1257,7 @@ public:
         }
         { PS _q(this, "swiglu"); swiglu_h(F1, F2, H1, (size_t)T * 13824); }
         lin(pm + ".down_proj.weight", H1, F3, T);
-        { PS _q(this, "o_norm_post"); add_rms_post(F3, nullptr, (const float*)tw(pm + ".post_fc2_norm.weight"), x, post, HID, c.rms_eps, T); }
+        { PS _q(this, "o_norm_post"); add_rms_post(F3, nullptr, (const float*)tw(pm + ".post_fc2_norm.weight"), x, post, HID, c.rms_eps, T, g.is_gguf); }
     }
 
     void mlp_moe_pre(int il, int T) {
@@ -1249,7 +1275,14 @@ public:
             if (gfmt == FMT_F32 || gfmt == FMT_GGUF_F32) linear_f32((const float*)tw(gnm), 512, HID, cur_f, F1, T);
             else lin(gnm, cur_h, F1, T);
         }
-        { PS _q(this, "router_topk"); router_topk_sg(F1, (const float*)tw(pm + ".gate.e_score_correction_bias"), moe_idx, moe_w, 16, c.routed_scale, T); }
+        {
+            PS _q(this, "router_topk");
+            const auto* bias = (const float*)tw(pm + ".gate.e_score_correction_bias");
+            if (g.is_gguf && T >= 1 && T <= 8 && dev_caps().is_bmg)
+                router_topk_bmg(F1, bias, moe_idx, moe_w, c.routed_scale, T);
+            else
+                router_topk_sg(F1, bias, moe_idx, moe_w, 16, c.routed_scale, T);
+        }
         if (d_hash) { tap_hash("L" + std::to_string(il) + "_router_logits", F1, (size_t)T * 512); tap_hash("L" + std::to_string(il) + "_router_w", moe_w, (size_t)T * 16); tap_hash("L" + std::to_string(il) + "_router_idx", (const float*)moe_idx, (size_t)T * 16); }
         const bool fm = T >= 1 && T <= 8 && fuse_dec && !dump && mg_moe_ok[il];
         if (fm) {
@@ -1290,7 +1323,7 @@ public:
             lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T);
         }
         if (d_hash) tap_hash("L" + std::to_string(il) + "_routed_up_out", F2, (size_t)T * HID);
-        { PS _q(this, "combine_norm_post"); add_rms_post(F2, fm ? so_f : F3, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, HID, c.rms_eps, T); }
+        { PS _q(this, "combine_norm_post"); add_rms_post(F2, fm ? so_f : F3, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, HID, c.rms_eps, T, g.is_gguf); }
     }
 
     // Evaluate routed experts for MoE layer `il` (1..41) after `evw.wait()` (works identically for eager and graphed paths!)
@@ -1309,7 +1342,7 @@ public:
             for (size_t i = 0; i < (size_t)T * 16; ++i) { h_idx[i] = (int32_t)fi[(size_t)cur_p0 * 16 + i]; h_w[i] = fw[(size_t)cur_p0 * 16 + i]; }
         }
         if (gguf_exp && gguf_exp->active()) {
-            gguf_exp->run_layer(il - 1, T, z_f, h_z, h_idx, h_w, zout_f, h_zout);
+            gguf_exp->run_layer(il - 1, T, z_f, h_z, h_idx, h_w, zout_f, h_zout, true);
             t_cpu_exp += now_s() - tc;
             return;
         }
