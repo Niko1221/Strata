@@ -1,5 +1,7 @@
 #include "../qwen4_bmg.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/dflash2.hpp"
+#include "strata/kqp_b70.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 
@@ -93,6 +95,94 @@ static bool check_qwen4_quant_rows(sycl::queue& q) {
     return false;
 }
 
+static bool check_draft_history(sycl::queue& q) {
+    if (!strata::kqp_b70::enabled(q.get_device())) return true;
+    constexpr int keys = 2064, ring = keys * 2 * 128, tile = 8 * 2 * 128, qn = 8 * 16 * 128;
+    constexpr int scales = qn / 32, part = k::kDf2PartChunks * 16 * 8 * 130;
+    auto* query = sycl::aligned_alloc_shared<float>(64, qn + tile * 2, q);
+    auto* kv = sycl::aligned_alloc_shared<uint16_t>(64, ring * 2, q);
+    auto* meta = sycl::malloc_shared<int32_t>(2, q);
+    auto* tag = sycl::malloc_shared<int64_t>(keys, q);
+    auto* x = sycl::malloc_shared<int8_t>(qn * 2, q);
+    auto* scratch = sycl::malloc_shared<float>(part * 2 + 2 * scales, q);
+    if (!query || !kv || !meta || !tag || !x || !scratch) return false;
+    auto* scale = scratch + 2 * part;
+    std::mt19937 random(514);
+    for (int i = 0; i < qn + 2 * tile; ++i) query[i] = (int(random() % 4097) - 2048) / 1024.f;
+    for (int i = 0; i < 2 * ring; ++i) kv[i] = uint16_t((random() & 0x8000u) | (0x3c00u + random() % 1024));
+    bool same = true;
+    // Untagged rings keep the exact FP32 path. For tagged rings compare
+    // the merged attention output. The new tiles are in physical order.
+    for (bool tagged : {false, true}) {
+        for (int pos : {0, 3, 31, 54, 64, 128, 2047, 2048, 2063, 2064, 4110, 32768}) {
+            meta[0] = pos;
+            meta[1] = 17;
+            std::fill_n(tag, keys, -1);
+            for (int i = std::max(0, pos - keys); i < pos; ++i)
+                tag[i % keys] = (int64_t(meta[1] - (i % 31 == 2)) << 32) | i;
+            for (int a = 0; a < 2; ++a) {
+                k::df2_attention_variant(a == 0 ? 2 : 0);
+                k::df2_attention_bf16(query, kv, kv + ring, query + qn, query + qn + tile, meta, keys, 2048, 16, 2,
+                                      scratch + a * part, x + a * qn, scale + a * scales, &q, tagged ? tag : nullptr, meta + 1, true,
+                                      k::kDf2PartChunks);
+            }
+            q.wait_and_throw();
+            if (tagged) {
+                double err = 0., norm = 0.;
+                for (int slot = 0; slot < 128; ++slot) {
+                    double out[2][128]{};
+                    for (int m = 0; m < 2; ++m) {
+                        // The reference groups four heads across eight tokens.
+                        // The tiled kernel stores [token, head] and appends
+                        // (peak, sum) pairs after all 8 x 16 value panels.
+                        const int row = (slot / 4 % 8) * 16 + (slot / 32) * 4 + slot % 4;
+                        auto partial = [&](int c) { return scratch + m * part + c * 128 * 130; };
+                        const int stats = m ? 128 * 128 + row * 2 : slot * 130;
+                        float peak = -INFINITY;
+                        for (int c = 0; c < k::kDf2PartChunks; ++c) peak = std::max(peak, partial(c)[stats]);
+                        double den = 0.;
+                        for (int c = 0; c < k::kDf2PartChunks; ++c) {
+                            const float* p = partial(c);
+                            const double weight = std::exp(double(p[stats]) - peak);
+                            den += p[stats + 1] * weight;
+                            for (int i = 0; i < 128; ++i) {
+                                const int panel = (row / 8) * 8 + i / 16;
+                                const int index = m ? (panel * 8 + row % 8) * 16 + i % 16 : stats + 2 + i;
+                                out[m][i] += p[index] * weight;
+                            }
+                        }
+                        for (auto& v : out[m]) v /= den;
+                    }
+                    for (int i = 0; i < 128; ++i) {
+                        const double diff = out[0][i] - out[1][i];
+                        norm += out[0][i] * out[0][i];
+                        err += diff * diff;
+                    }
+                }
+                // Include the quantized input actually passed to the next layer.
+                int delta = 0;
+                for (int j = 0; j < qn; ++j) delta = std::max(delta, std::abs(int(x[j]) - x[qn + j]));
+                const double rel = std::sqrt(err / norm);
+                if (!(rel <= 0.0001) || delta > 1) {
+                    std::fprintf(stderr, "draft history at %d: relative L2 %.9g, max Q8 delta %d\n", pos, rel, delta);
+                    same = false;
+                }
+                continue;
+            }
+            size_t different = 0;
+            for (int j = 0; j < part; ++j) different += scratch[j] != scratch[j + part];
+            const bool exact = !std::memcmp(x, x + qn, qn) && !std::memcmp(scale, scale + scales, scales * sizeof(float));
+            if (!exact || different) std::fprintf(stderr, "draft history at %d: %zu partials differ, output equal %d\n",
+                                                 pos, different, int(exact));
+            same &= !different && exact;
+        }
+    }
+    sycl::free(scratch, q); sycl::free(tag, q); sycl::free(x, q);
+    sycl::free(kv, q); sycl::free(query, q); sycl::free(meta, q);
+    std::fprintf(stderr, "Qwen4 DFlash 2 BF16 ring with gaps and wrap %s\n", same ? "PASS" : "FAIL");
+    return same;
+}
+
 int main() {
     auto& q = dpct::get_in_order_queue();
     if (!strata::qwen4_bmg::verify(q.get_device())) return 77;
@@ -147,6 +237,11 @@ int main() {
             }
         }
     }
+#if defined(STRATA_XMX_SG16)
+    if (strata::kqp_b70::enabled(q.get_device())) {
+        same = check_draft_history(q) && same;
+    }
+#endif
     // Two independent matrices use different codes/scales and output buffers.
     // Check K/V (also shared gate/up) and the transposed shared-down shape.
     for (const auto [inner, outer] : {std::pair{2048, 512}, std::pair{512, 2048}}) {
