@@ -883,6 +883,16 @@ const char* kGlobalNamesV2[] = {
     dfly_schema::kV2LcOut, dfly_schema::kV2LcSlotScale,
     dfly_schema::kV2ConfWeight, dfly_schema::kV2ConfBias,
 };
+// Alternate v2 global tensor naming (dfly_correction_* + dfly_correction_scale.weight).
+const char* kGlobalNamesV2Alt[] = {
+    "output_norm.weight",
+    "dfly_fusion_enorm.weight", "dfly_fusion_hnorm.weight", "dfly_fusion_eh.weight",
+    "dfly_fusion_gate.weight", "dfly_fusion_gate1.weight", "dfly_fusion_gate2.weight",
+    "dfly_correction_hnorm.weight", "dfly_correction_enorm.weight",
+    "dfly_correction_gate.weight", "dfly_correction_up.weight", "dfly_correction_down.weight",
+    "dfly_correction_out.weight", "dfly_correction_scale.weight",
+    "dfly_confidence.weight", "dfly_confidence.bias",
+};
 
 struct Expect {
     std::string name;
@@ -1218,7 +1228,14 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
 
         // ---- tensors: 92 (schema v1 DFly2.0) or 96 (schema v2 DFly2.1)
         const uint64_t E = n_embd, H = n_head, V = (uint64_t) g.vocab_size;
-        const char* const* gnames = is_v2 ? kGlobalNamesV2 : kGlobalNamesV1;
+        const char* gnames_buf[G_COUNT];
+        const char* const* base_gnames = is_v2
+            ? (f.find(kGlobalNamesV2[G_C_HNORM]) != nullptr ? kGlobalNamesV2 : kGlobalNamesV2Alt)
+            : kGlobalNamesV1;
+        for (int gi = 0; gi < G_COUNT; ++gi) gnames_buf[gi] = base_gnames[gi];
+        if (is_v2 && f.find(gnames_buf[G_LC_SLOT_SCALE]) == nullptr && f.find("dfly_correction_slot_scale.weight") != nullptr)
+            gnames_buf[G_LC_SLOT_SCALE] = "dfly_correction_slot_scale.weight";
+        const char* const* gnames = gnames_buf;
         // Matrix type may be Q8_0 (type 8) or BF16 (type 30); -1 in Expect means Q8_0 or BF16.
         constexpr int kMatType = -1;
         std::vector<Expect> want;
