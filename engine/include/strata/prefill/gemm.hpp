@@ -150,7 +150,7 @@ private:
     std::vector<W16Entry> w16_;
     struct WCatEntry { const void *p1, *p2; int t1, t2; int64_t n1, n2, k; uint16_t* d; const void *p3 = nullptr; const void *p4 = nullptr; int64_t n3 = 0, n4 = 0; };
     std::vector<WCatEntry> wcat_;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // Persistent row-scaled W8A8 weight cache (STRATA_PF_GEMM_W8A8=1): caches (int8_t* wi8, float* wsc) once per
     // dense weight matrix while keeping safe VRAM headroom, plus shared X_i8 activation reuse within each HC step.
     struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; };
