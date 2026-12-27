@@ -380,7 +380,15 @@ struct GpuVision {
             if (act) cudaFree(act);
             act = nullptr;
             act_bytes = 0;
-            VCK(cudaMalloc(&act, off));
+            const cudaError_t alloc_error = cudaMalloc(&act, off);
+            if (alloc_error == cudaErrorMemoryAllocation && cudaPeekAtLastError() == alloc_error) {
+                // An image can fail without ending the server. Do not leave its allocation error for text prefill.
+                (void)cudaGetLastError();
+            }
+            if (alloc_error != cudaSuccess) {
+                err = std::string("CUDA: ") + cudaGetErrorString(alloc_error) + " at cudaMalloc(&act, off)";
+                return false;
+            }
             act_bytes = off;
         }
         uint8_t* base = (uint8_t*)act;
