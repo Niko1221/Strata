@@ -5114,8 +5114,10 @@ int prefill_compute_chunk() {
             if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess && total_b > 0) {
                 if (at_ch.unified_memory && free_b >= (std::size_t(40) << 30)) {
                     chunk = 4096;  // GB10 125 GB UMA: 2.05x PP verified (244 -> 500 tok/s, 128/128 exact)
+                } else if (total_b >= (std::size_t(80) << 30)) {
+                    chunk = 4096;  // 80-96 GB discrete (PRO 6000 / H100 / A100): 2.23x PP verified (1185 -> 2641 tok/s, 64/64 exact)
                 } else if (total_b >= (std::size_t(46) << 30)) {
-                    chunk = 2048;  // 48-96 GB discrete (PRO 6000 / A6000)
+                    chunk = 2048;  // 48 GB discrete (A6000 / 48G 4090)
                 } else if (total_b >= (std::size_t(20) << 30)) {
                     chunk = 1024;  // 24-32 GB discrete (5090 / 4090 / 3090 / V100 / P40)
                 } else if (total_b <= (std::size_t(13) << 30)) {
