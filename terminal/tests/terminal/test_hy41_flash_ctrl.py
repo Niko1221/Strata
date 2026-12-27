@@ -625,6 +625,15 @@ class Report4BugsRegressionTests(unittest.TestCase):
         self.assertIn("--draft", out_args)
         self.assertEqual(out_args[out_args.index("--draft") + 1], "off")
 
+    def test_sycl_gguf_drafter_list_honors_off(self):
+        info = hy4_kind.parse_info("arch=hy4flash format=gguf drafter=dfly2.1,mtp42 images=1 backend=sycl")
+        cfg = {"arch": "hy4flash", "drafting": "off", "args": ["--native", "m.gguf"]}
+        with mock.patch.object(hy4_kind, "probe", return_value=info):
+            args = hy4_kind.engine_args(cfg, "strata-hy4-sycl", announce=False)
+        self.assertIn("--draft", args)
+        self.assertEqual(args[args.index("--draft") + 1], "off")
+        self.assertEqual(hy4_kind.drafter_args({"drafting": "auto"}, info), [])
+
 
 class Plan2P0AndQuickWinsTests(unittest.TestCase):
     """Plan-2 P0 bugfixes & quick-win speedups: G1, B4 Part 2, B5, O4+U17, B6, D1+C3+B1+E1, N1."""
