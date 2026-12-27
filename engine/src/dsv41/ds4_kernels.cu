@@ -4,6 +4,9 @@
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_kernels.cuh"
+#if defined(STRATA_USE_HIP)
+#include "ds4_iq.cuh"
+#endif
 #if defined(STRATA_METAL)
 #include <ds4_metal_host.h>
 #endif
@@ -1019,7 +1022,7 @@ __global__ void __launch_bounds__(kThreads) unpack_sel_kernel(const uint8_t* __r
     unpack32(ckv + (size_t) sel[(size_t) t * sel_stride + i] * kv_row_bytes(kKvFp4, 512), part, (uint4*) (out + r * 512 + part * 32));
 }
 
-template <int G>
+template <int G, bool Reuse = false>
 __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const float* __restrict__ q,
                                                                       const uint16_t* __restrict__ win,
                                                                       const uint8_t* __restrict__ ckv,
@@ -1041,7 +1044,12 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     const uint16_t* wbase = win + (size_t) w0 * d;
     const int* sl = sel + (size_t) t * sel_stride;
     const size_t crow = kv_row_bytes(kKvFp4, d);
-    __shared__ __align__(16) uint16_t tile[kStage * d];
+    // RDNA2: 64 pairs per thread spilled in a gfx1030 compiler probe.
+    // Keep the last 28 rows in LDS (under 32 KiB including the scores).
+    // Stage 32..47 at offset 12 so 36..47 survive the last stage at 0.
+    constexpr int extra = Reuse ? 12 : 0, saved = kAttTile - kStage - extra;
+    auto offset = [](int s0) { return s0 == 2 * kStage ? extra : 0; };
+    __shared__ __align__(16) uint16_t tile[(kStage + extra) * d];
     __shared__ float sc[G][kAttTile];
     __shared__ const uint8_t* rows[kAttTile];
     __shared__ float m_run_s[G], tile_scale_s[G], den_s[G];
@@ -1058,20 +1066,26 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     for (int g = 0; g < G; ++g) o0[g] = o1[g] = 0.0f;
     const int c = threadIdx.x * 2;
     const int sr = threadIdx.x >> 4, part = threadIdx.x & 15;   // the staging: a thread's row and 32 values
+    // RDNA2: spread the four uint4 stores per lane and the two reads per
+    // dot lane over more LDS banks. Permute within each group of four.
+    auto slot = [](int v) { return Reuse ? v ^ ((v >> 3) & 3) : v; };
     // rows [s0, s0 + n) of the tile at t0 into tile[] as BF16
     auto stage = [&](int t0, int s0, int n) {
         if (sr >= n) return;
         const int j = s0 + sr;
-        uint4* dst = (uint4*) (tile + sr * d + part * 32);
+        uint4 tmp[4];
+        uint4* dst = Reuse ? tmp : (uint4*) (tile + sr * d + part * 32);
         if (t0 + j < n_win) {   // a window row: BF16 already
             const uint4* src = (const uint4*) (rows[j] + part * 64);
             dst[0] = src[0];
             dst[1] = src[1];
             dst[2] = src[2];
             dst[3] = src[3];
-            return;
+        } else unpack32(rows[j], part, dst);
+        if constexpr (Reuse) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ((uint4*) (tile + (offset(s0) + sr) * d))[slot(part * 4 + i)] = tmp[i];
         }
-        unpack32(rows[j], part, dst);
     };
     const int total = n_win + n_sel;
     for (int t0 = 0; t0 < total; t0 += kAttTile) {
@@ -1081,17 +1095,27 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
             rows[threadIdx.x] = j < n_win ? (const uint8_t*) (wbase + (size_t) j * d) : ckv + (size_t) sl[j - n_win] * crow;
         }
         __syncthreads();
-        for (int s0 = 0; s0 < nt; s0 += kStage) {   // the dots
+        // K = V. Save this thread's pair of BF16 values for each key
+        // while it is in LDS. Fixed indices let the compiler use registers.
+        uint32_t values[Reuse ? saved : 1];
+        auto dots = [&](int s0) {
             const int n = min(kStage, nt - s0);
             stage(t0, s0, n);
             __syncthreads();
+            const uint16_t* keys = tile + offset(s0) * d;
+            if constexpr (Reuse) {
+                const int col = slot(c / 8) * 8 + c % 8;
+#pragma unroll
+                for (int r = 0; r < kStage; ++r)
+                    if (s0 + r < saved && r < n) values[s0 + r] = *(const uint32_t*) (keys + r * d + col);
+            }
 #if !defined(STRATA_USE_HIP)   // (HIP leaves a loop with shuffles and a remainder rolled anyway)
 #pragma unroll 2
 #endif
             for (int r = wr; r < n; r += W) {   // (two rows' chains at once)
-                const uint16_t* vr = tile + r * d + lane * 16;
-                const uint4 a = *(const uint4*) vr;
-                const uint4 b = *(const uint4*) (vr + 8);
+                const uint4* vr = (const uint4*) (keys + r * d);
+                const uint4 a = vr[slot(lane * 2)];
+                const uint4 b = vr[slot(lane * 2 + 1)];
                 const uint16_t* pa = (const uint16_t*) &a;
                 const uint16_t* pb = (const uint16_t*) &b;
                 float s = 0.0f;
@@ -1103,7 +1127,12 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
                 if (lane == 0) sc[gw][s0 + r] = s * scale;
             }
             __syncthreads();
-        }
+        };
+        if constexpr (Reuse) {
+#pragma unroll
+            for (int s0 = 0; s0 < kAttTile; s0 += kStage)
+                if (s0 < nt) dots(s0);
+        } else for (int s0 = 0; s0 < nt; s0 += kStage) dots(s0);
         if (wp < G) {   // head wp's softmax over the tile
             float* scg = sc[wp];
             float m = -INFINITY;
@@ -1132,19 +1161,33 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
             o0[g] *= cs;
             o1[g] *= cs;
         }
-        for (int s0 = 0; s0 < nt; s0 += kStage) {   // the weighted sums
+        auto add = [&](int j, uint32_t pr) {
+            const float v0 = bf16f((uint16_t) (pr & 0xffffu)), v1 = bf16f((uint16_t) (pr >> 16));
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                if constexpr (Reuse) {   // unrolled, the compiler may fuse the tile's o * cs into the first add instead
+                    o0[g] = fmaf(sc[g][j], v0, o0[g]);
+                    o1[g] = fmaf(sc[g][j], v1, o1[g]);
+                } else {
+                    o0[g] += sc[g][j] * v0;
+                    o1[g] += sc[g][j] * v1;
+                }
+            }
+        };
+        if constexpr (Reuse) {
+            const int col = slot(c / 8) * 8 + c % 8;
+#pragma unroll
+            for (int j = 0; j < saved; ++j)
+                if (j < nt) add(j, values[j]);
+            for (int j = saved; j < nt; ++j) {
+                const int r = offset(j / kStage * kStage) + j % kStage;
+                add(j, *(const uint32_t*) (tile + r * d + col));
+            }
+        } else for (int s0 = 0; s0 < nt; s0 += kStage) {
             const int n = min(kStage, nt - s0);
             stage(t0, s0, n);
             __syncthreads();
-            for (int r = 0; r < n; ++r) {
-                const uint32_t pr = *(const uint32_t*) (tile + r * d + c);
-                const float v0 = bf16f((uint16_t) (pr & 0xffffu)), v1 = bf16f((uint16_t) (pr >> 16));
-#pragma unroll
-                for (int g = 0; g < G; ++g) {
-                    o0[g] += sc[g][s0 + r] * v0;
-                    o1[g] += sc[g][s0 + r] * v1;
-                }
-            }
+            for (int r = 0; r < n; ++r) add(s0 + r, *(const uint32_t*) (tile + r * d + c));
             __syncthreads();
         }
     }
@@ -2586,6 +2629,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     if (heads % G != 0) G = 1;
     const dim3 grid(heads / G, T);
     const uint8_t* c = (const uint8_t*) ckv;
+#if defined(STRATA_USE_HIP)
+    if (G == 8 && a.gen && gguf::iq::rdna2_prompt()) {
+        strata_ds4_launch(sparse_attn_packed_kernel<8, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
+        return;
+    }
+#endif
     if (G == 8) strata_ds4_launch(sparse_attn_packed_kernel<8>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
     else if (G == 4) strata_ds4_launch(sparse_attn_packed_kernel<4>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
     else if (G == 2) strata_ds4_launch(sparse_attn_packed_kernel<2>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);

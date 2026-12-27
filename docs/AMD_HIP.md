@@ -580,7 +580,7 @@ RX 6000 card with the end of `strata-<model>.log`.
 
 hipBLASLt ships no gfx1030 kernels, so there is no hipBLASLt table and the plain hipBLAS path runs. rocBLAS on gfx1030 has tuned
 kernels for FP16-in / FP16-out GEMMs only; the prompt path's FP16-in / FP32-out and BF16 products run generic kernels about
-6.6x slower. The switches below address that. All are opt-in and none is bit-identical to the default.
+6.6x slower. The switches below address that. All are opt-in, and only `DS4_RDNA2_PROMPT` is bit-identical to the default.
 
 | Switch | Effect |
 | --- | --- |
@@ -589,6 +589,7 @@ kernels for FP16-in / FP16-out GEMMs only; the prompt path's FP16-in / FP32-out 
 | `STRATA_ROCBLAS_TUNING=<file or dir>` | A rocBLAS solution table for the FP16 route; setup points the engine at the directory when a table for the architecture exists. The log says `rocBLAS tuning enabled (... rows ...)` or why not. See [rocBLAS table](#rocblas-table-gfx103x). |
 | `STRATA_SELECT_SIMT=1` | QSA block scores on the FP32 tiled scorer instead of the warp kernel; helps long prompts (128K: +7.4%). Not bitwise the warp kernel. [Data](bench-results/2026-10-07-rdna2-qsa-select-simt/README.md). |
 | `STRATA_HC_PERSIST=1` | The verifier's hyper-connection read as one persistent kernel (HIP, wave32). Measured on 2x RX 6900 XT: -2.8% to -4.2% ms per verify window. Not offered on gfx11 and gfx12. Opt-in for measurement on gfx103x. [Data](bench-results/2026-10-12-hc-persist-gfx1030/README.md). |
+| `DS4_RDNA2_PROMPT=1` | DeepSeek V4.1 Flash (`strata-dsv41`), GGUF packs: gfx103x tiles for the experts and the sparse attention of a chunked prompt, and the attention weights unpacked once a chunk instead of once a slab. Same bits as the default. RX 6800, 8K prompt: 165 to 221 tok/s; decode unchanged. |
 | `STRATA_FILE_CACHE_OLD_RULE` | gfx906 keeps the old file-tier cache rule; `=1` forces it on any Linux build, `=0` the current one |
 
 **Decode: the miss split follows the CPU pool (PcieAuto) by default (#4007).** The start-up share only looks at the link
