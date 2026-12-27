@@ -65,3 +65,43 @@ For cold runs wait 800 ms after the side request, fsync both private
 .session files and apply POSIX_FADV_DONTNEED to each before timing the
 return request. Every cold run recorded at least 140 MiB of storage reads.
 This tests Linux page-cache misses. Device caches may still be warm.
+
+## Moving session storage into UCE
+
+A is `6f14a4067807910f6aa9ecda0cf0f13463a455d1`. B is
+`4377ef80d0b0451d0f28d4cdd8591fa06b2b0670`. This second comparison
+uses the same hardware, models, requests, timing definitions and seven
+ABBA blocks described above. A was built from a Git archive of the baseline.
+B used the working tree committed as shown above. The following commands reproduce
+the builds from their respective source roots.
+
+```sh
+cmake -S engine/src/glimmer -B build-A -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build-A --target strata-glimmer -j4
+cmake -S engine/src/glimmer -B build-B -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-B --target strata-glimmer -j4
+```
+
+Return times and four-turn totals are in milliseconds.
+
+| Mode | Build | Runs | Reused tokens | TTFT | TTFT range | Prompt | Decode | Final turn | Four turns |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| off | A | 4 | 1 | 615.17 | 610.37–618.58 | 614.60 | 74.65 | 689.84 | 2174.85 |
+| off | B | 4 | 1 | 614.97 | 611.15–618.36 | 614.40 | 74.60 | 689.59 | 2162.43 |
+| ram | A | 4 | 2055 | 39.89 | 39.80–40.15 | 24.95 | 72.35 | 112.30 | 1648.86 |
+| ram | B | 4 | 2055 | 40.18 | 39.90–40.47 | 24.90 | 72.30 | 112.53 | 1648.53 |
+| disk | A | 4 | 2055 | 184.18 | 183.81–188.18 | 24.80 | 71.95 | 256.04 | 1796.56 |
+| disk | B | 4 | 2055 | 183.67 | 181.91–186.06 | 24.75 | 71.95 | 255.66 | 1795.32 |
+| cold | A | 2 | 2055 | 187.77 | 187.21–188.34 | 24.70 | 72.05 | 259.84 | 1804.88 |
+| cold | B | 2 | 2055 | 188.23 | 187.85–188.62 | 24.70 | 72.05 | 260.30 | 1805.57 |
+
+The median return TTFT changed by less than 0.6 ms in every mode.
+RAM and cold reads were slightly slower on B. The ranges overlap in
+all four modes, with only two cold runs per build. Run 1 on A took
+822.1 ms for the first long request with caching off. The other seven
+off runs took 646.2–652.9 ms. We kept this outlier in the four-turn totals.
+
+All 28 runs produced identical eight-token sequences at each corresponding
+step. The eight disk returns recorded zero device reads. Each of the four
+cold returns recorded about 144.5 MiB of device reads. See the
+[per-request results for the adapter change](adapter-runs.jsonl).
