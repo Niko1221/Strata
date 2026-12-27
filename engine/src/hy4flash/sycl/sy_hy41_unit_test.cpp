@@ -16,6 +16,7 @@
 #include "sy_common.h"
 #include "sy_engram_gguf.h"
 #include "sy_model.h"
+#include "sy_dfly2.h"
 #include "sy_xe2_esimd.hpp"
 #include "sy_gguf_experts.hpp"
 #include "sy_gguf_tables.hpp"
@@ -170,7 +171,66 @@ static void test_trunk_bf16_to_q8_compression() {
     printf("[PASS] BF16 -> Q8_0 tight-VRAM trunk compression (cos=%.6f)\n", cos_sim);
 }
 
-int main() {
+static void test_dfly_slots() {
+    strata::MetaValue flag;
+    flag.type = strata::MetaType::BOOL;
+    CHECK(DFlySlots::from(nullptr).first == 1, "legacy DFly slots");
+    CHECK(DFlySlots::from(&flag).first == 1, "DFly anchor disabled");
+    for (int anchor = 0; anchor <= 1; ++anchor) {
+        flag.u = anchor;
+        const auto slots = DFlySlots::from(&flag);
+        for (int k = 1; k <= DFLY_KMAX; ++k) {
+            CHECK(slots.rows(k) == k + 1 - anchor, "DFly backbone width");
+            for (int j = 0; j < k; ++j) {
+                CHECK(slots.offset(j) == (size_t)(j + 1 - anchor) * HID, "DFly proposal source row");
+                CHECK(slots.offset(j) + HID <= (size_t)slots.rows(k) * HID, "last DFly row fits");
+            }
+        }
+    }
+    flag.type = strata::MetaType::U32;
+    CHECK(DFlySlots::from(&flag).first == 1, "DFly expects a boolean flag");
+    if (!g_fail) printf("[PASS] DFly anchor and legacy slots for K=1..7\n");
+}
+
+static void test_dfly_slot_scale() {
+    constexpr int rank = 128;
+    std::vector<float> hc(HID + rank), cw(HID + rank), corr(rank, 0.25f);
+    cw[HID] = 1.0f;
+    cw[HID + rank - 1] = 3.0f;
+    const float scale[2] = {1.0f, 1.25f};
+    float* h = dalloc<float>(HID);
+    float* weights = dalloc<float>(HID + rank);
+    float* low = dalloc<float>(rank);
+    float* scales = dalloc<float>(2);
+    float* conf = dalloc<float>(1);
+    half* out = dalloc<half>(rank);
+    h2d(h, hc.data(), HID * sizeof(float));
+    h2d(weights, cw.data(), cw.size() * sizeof(float));
+    h2d(low, corr.data(), rank * sizeof(float));
+    h2d(scales, scale, sizeof(scale));
+    dfly_lc_conf(h, low, weights, h, out, conf, rank, scales, 1);
+    float score = 0.0f;
+    std::vector<half> converted(rank);
+    d2h(&score, conf, sizeof(float));
+    d2h(converted.data(), out, rank * sizeof(half));
+    d2h(corr.data(), low, rank * sizeof(float));
+    wait();
+    CHECK(std::abs(score - 1.0f / (1.0f + std::exp(-1.25f))) < 1e-5f, "DFly scaled confidence");
+    for (int i = 0; i < rank; ++i) {
+        CHECK(corr[i] == 0.3125f, "DFly reduced-vocabulary input");
+        CHECK((float)converted[i] == corr[i], "DFly full-vocabulary input");
+    }
+    dfree(h); dfree(weights); dfree(low); dfree(scales); dfree(conf); dfree(out);
+    if (!g_fail) printf("[PASS] DFly confidence and both correction inputs share the scaled vector\n");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--dfly-parity") == 0) {
+        test_dfly_slot_scale();
+        return g_fail ? 1 : 0;
+    }
+    if (argc != 1) return 2;
+    test_dfly_slots();
     test_sha256();
     test_fp8_e4m3();
     test_xe2_pack_geometry();
