@@ -320,10 +320,10 @@ int run(int argc, char** argv) {
             std::fprintf(stderr, "  %s\n", dfly.describe().c_str());
         }
     }
-    const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, vram_reserve_mib);
+    const int min_slots = 2 * m.stream.n_experts() + 64;
+    const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, vram_reserve_mib, min_slots);
     std::fprintf(stderr, "  %s\n", strata::hy4_flash::arena_line(plan).c_str());
     const std::string profile = pack.empty() ? std::string() : (pack + "/expert-profile.bin");
-    const int min_slots = 2 * m.stream.n_experts() + 64;
     if (const std::string err = strata::hy4_flash::make_arena(m, cx, plan, profile, min_slots); !err.empty()) {
         std::fprintf(stderr, "strata hy4_flash: %s\n", err.c_str());
         return 2;
@@ -408,6 +408,7 @@ int run(int argc, char** argv) {
         ckpts.push_back(std::move(entry));
     };
 
+    fw.print_active_features(dfly.ready() ? dfly.rv_candidates() : 0);
     std::printf("READY %d\n", context);
     std::fflush(stdout);
 
@@ -706,6 +707,8 @@ int run(int argc, char** argv) {
         std::printf("DONE %d %d %.1f %.1f %s %llu %llu %d\n", produced, (int) prompt_len, prompt_ms, decode_ms,
                     finish, acc, off, reuse);
         std::fflush(stdout);
+        fw.print_dispatch_stats(dfly.ready() ? dfly.stats().topn_hits : 0,
+                                dfly.ready() ? dfly.stats().cand_hits : 0);
     }
 }
 

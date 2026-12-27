@@ -125,8 +125,10 @@ kernel void hy4_flash_moe_gu(device const uchar* W [[buffer(0)]], device const f
     const int g = int(tg.y);
     if (g >= int(a.n_group) || plan[a.off_gstart + g + 1] == plan[a.off_gstart + g]) return;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int li = lane % LPR;
     const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
     const ulong ex = (ulong)plan[a.off_gexp + g];
@@ -190,8 +192,10 @@ kernel void hy4_flash_moe_down(device const uchar* W [[buffer(0)]], device const
     const int g = int(tg.y);
     if (g >= int(a.n_group) || plan[a.off_gstart + g + 1] == plan[a.off_gstart + g]) return;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int li = lane % LPR;
     const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
     const ulong ex = (ulong)plan[a.off_gexp + g];
@@ -272,8 +276,10 @@ kernel void hy4_flash_moe_gate(device const uchar* W [[buffer(0)]], device const
     const int g = int(tg.y);
     if (g >= int(a.n_group) || plan[a.off_gstart + g + 1] == plan[a.off_gstart + g]) return;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int li = lane % LPR;
     const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
     const ulong ex = (ulong)plan[a.off_gexp + g];
@@ -299,8 +305,10 @@ kernel void hy4_flash_moe_up_glu(device const uchar* W [[buffer(0)]], device con
     const int g = int(tg.y);
     if (g >= int(a.n_group) || plan[a.off_gstart + g + 1] == plan[a.off_gstart + g]) return;
     threadgroup uint tab[fmt<F>::TAB];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int li = lane % LPR;
     const int row0 = ((int(tg.x) * SG + sg) * RG + lane / LPR) * NR;
     const ulong ex = (ulong)plan[a.off_gexp + g];

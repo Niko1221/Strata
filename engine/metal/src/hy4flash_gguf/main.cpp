@@ -647,7 +647,8 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
-    const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx);
+    const int min_slots = chunk > 0 ? 2 * m.stream.n_experts() + 64 : 64;
+    const strata::hy4_flash::ArenaPlan plan = strata::hy4_flash::plan_arena(m, cx, -1.0, min_slots);
     std::printf("  %s\n", strata::hy4_flash::arena_line(plan).c_str());
     std::fflush(stdout);
     std::string profile;
@@ -661,11 +662,11 @@ int main(int argc, char** argv) {
     // margin or `ExpertStream::victim` finds nothing and ends the process ("no free slot").  min_slots raises the
     // arena past the byte budget if it has to (stream.cpp lays the floor out before the ranking), so the line
     // below prints what the arena really became.
-    const int min_slots = chunk > 0 ? 2 * m.stream.n_experts() + 64 : 64;
     if (const std::string err = strata::hy4_flash::make_arena(m, cx, plan, profile, min_slots); !err.empty()) {
         std::fprintf(stderr, "strata_hy4_flash_metal: %s\n", err.c_str());
         return 2;
     }
+    if (want_forward || block_arg != nullptr) fw.print_active_features(0);
     if (chunk > 0)
         for (int c = 0; c < m.stream.n_classes(); ++c)
             if (m.stream.class_slots(c) < 2 * m.stream.n_experts()) {
@@ -1711,6 +1712,7 @@ int main(int argc, char** argv) {
     }
     if (const uint32_t bad = fw.cache_nonfinite(); bad != 0)
         std::printf("  nonfinite      %u in all (every window was checked as it finished)\n", bad);
+    fw.print_dispatch_stats(0, 0);
     m.stream.report(stdout);
     return rc;
 }

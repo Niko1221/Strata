@@ -138,7 +138,9 @@ std::string open(Model& m, const std::string& shard1, int32_t max_context, bool 
         if (std::find(m.skipped.begin(), m.skipped.end(), t.name) == m.skipped.end()) m.skipped.push_back(t.name);
     };
     const char* er = std::getenv("HY4_FLASH_EMBD_RESIDENT");
-    if (er == nullptr || std::atoi(er) == 0)
+    const double phys_bytes = metal_engine::sys_phys();
+    const bool embd_resident = (er != nullptr && *er != '\0') ? (std::atoi(er) != 0) : (phys_bytes >= 48.0 * 1e9);
+    if (!embd_resident)
         if (const gguf::Tensor* te = m.tensors.find("token_embd.weight")) to_file(*te);
     const char* mq = std::getenv("HY4_FLASH_MTP_QUANT");
     if (with_mtp && (mq == nullptr || std::strcmp(mq, "bf16") != 0))

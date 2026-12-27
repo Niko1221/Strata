@@ -208,7 +208,10 @@ void test_dense_gemv_and_mm(mtl::Context& cx, int lib) {
                         sabs += std::fabs(term);
                     }
                     const double got = (double) y.as<float>()[(size_t) t * y_stride + r];
-                    const double err = std::fabs(got - dot), bound = 1e-5 * sabs + 1e-30;
+                    const bool is_mm_half = nt > 8u && strata::hy4_flash::prefill_mm_enabled() &&
+                                            strata::hy4_flash::prefill_mm_half();
+                    const double err = std::fabs(got - dot);
+                    const double bound = is_mm_half ? (2.5e-3 * sabs + 1e-4) : (1e-5 * sabs + 1e-30);
                     worst = std::fmax(worst, err / bound);
                     ++g_checks;
                     if (!(err <= bound)) {
@@ -255,7 +258,10 @@ void test_dense_gemv_and_mm(mtl::Context& cx, int lib) {
                             sabs += std::fabs(term);
                         }
                         const double got = (double) y.as<float>()[(size_t) t * H * hout + h * hout + r];
-                        const double err = std::fabs(got - dot), bound = 1e-5 * sabs + 1e-30;
+                        const bool is_mm_half = nt > 8u && strata::hy4_flash::prefill_mm_enabled() &&
+                                                strata::hy4_flash::prefill_mm_half();
+                        const double err = std::fabs(got - dot);
+                        const double bound = is_mm_half ? (2.5e-3 * sabs + 1e-4) : (1e-5 * sabs + 1e-30);
                         worst = std::fmax(worst, err / bound);
                         ++g_checks;
                         if (!(err <= bound)) ++bad;
@@ -268,7 +274,7 @@ void test_dense_gemv_and_mm(mtl::Context& cx, int lib) {
 }
 
 // ---- Suite 3: MoeF32 (homogeneous + heterogeneous split gate/up + T invariance) & MoeMmF32 prefill grouped GEMM ----
-void test_moe_all(mtl::Context& cx, int lib) {
+void test_moe_all(mtl::Context& cx, int lib, bool has_mpp) {
     std::printf("\n--- Suite 3: MoeF32 (homogeneous + heterogeneous gate!=up + T-invariance) & MoeMmF32 ---\n");
     const uint32_t n_lat = 256, n_ff = 256, n_exp = 4, topk = 2;
     const float limit = 10.0f;
@@ -422,59 +428,68 @@ void test_moe_all(mtl::Context& cx, int lib) {
                     hy4q::type_name(g_type), hy4q::type_name(u_type), hy4q::type_name(d_type),
                     moe.split_gu() ? "[split]" : "[fused]", worst, tidiff, (bad || tidiff) ? "  <-- FAIL" : "");
 
-        // Prefill MoeMmF32 grouped GEMM (MPP f32 64x64x4) when homogeneous and supported
+        // Prefill MoeMmF32 grouped GEMM: test BOTH Metal 3 simdgroup_matrix (M1-M4 fallback) AND Metal 4 MPP f16 TK=64 (M5)
         if (test_mm && g_type == u_type && strata::hy4_flash::MoeMmF32::supports(g_type, d_type) &&
             strata_hy4_flash_metal::prefill_moe_mm_on()) {
-            strata::hy4_flash::MoeMmTile tile;
-            tile.tm = 64;
-            tile.tn = 64;
-            tile.sgm = 4;
-            tile.sgn = 1;
-            tile.half = false;
-            tile.mpp = true;
-            tile.tk = 32;
-            strata::hy4_flash::MoeMmF32 mm(cx, lib, n_lat, n_ff, tile, tile, mtl::Constants().i(60, 1), g_type, d_type);
-            std::vector<int32_t> tl;
-            const uint32_t n_tile =
-                strata::hy4_flash::MoeMmF32::tiles(mp3.buf.data() + mp3.off_gstart, mp3.n_group, tile.tm, tl);
-            mtl::Buffer tbuf = cx.alloc(4 * std::max<size_t>(2, tl.size()));
-            std::memcpy(tbuf.ptr, tl.data(), 4 * tl.size());
-            mtl::Buffer ymm = cx.alloc(4 * (size_t) n_tok * n_lat);
-            strata::hy4_flash::Hy4FlashMmArgs mma{};
-            mma.gate_off = ma.gate_off;
-            mma.up_off = ma.up_off;
-            mma.down_off = ma.down_off;
-            mma.gu_stride = ma.gu_stride;
-            mma.d_stride = ma.d_stride;
-            mma.gu_row = ma.gu_row;
-            mma.d_row = ma.d_row;
-            mma.n_latent = n_lat;
-            mma.n_ff = n_ff;
-            mma.n_tile = n_tile;
-            mma.off_gexp = mp3.off_gexp;
-            mma.off_gstart = mp3.off_gstart;
-            mma.off_etok = mp3.off_etok;
-            mma.off_ew = mp3.off_ew;
-            mma.limit = limit;
-            ds.clear();
-            mm.append_gu(ds, mma, W, plan3, tbuf, x, 0, hbuf);
-            mm.append_down(ds, mma, W, plan3, tbuf, hbuf, ye);
-            moe.append_combine(ds, ma, ye, plan3, ymm, 0);
-            cx.run_graph(ds);
-            size_t mm_bad = 0;
-            double mm_worst = 0;
-            for (uint32_t t = 0; t < n_tok; ++t)
-                for (uint32_t o = 0; o < n_lat; ++o) {
-                    const double got = (double) ymm.as<float>()[(size_t) t * n_lat + o];
-                    const double err = std::fabs(got - want[(size_t) t * n_lat + o]);
-                    const double bound = 2e-5 * scale_ref[(size_t) t * n_lat + o] + 1e-6;
-                    mm_worst = std::fmax(mm_worst, err / bound);
-                    ++g_checks;
-                    if (!(err <= bound)) ++mm_bad;
-                }
-            if (mm_bad) ++g_fail;
-            std::printf("MoeMmF32 %-7s/%-7s (MPP f32): worst err/bound = %.3g%s\n", hy4q::type_name(g_type),
-                        hy4q::type_name(d_type), mm_worst, mm_bad ? "  <-- FAIL" : "");
+            auto run_mm_variant = [&](bool mpp_mode, bool half_mode, int tk_val, const char* label) {
+                strata::hy4_flash::MoeMmTile tile;
+                tile.tm = 64;
+                tile.tn = (mpp_mode || !half_mode) ? 64 : 32;
+                tile.sgm = 4;
+                tile.sgn = (!mpp_mode && !half_mode) ? 2 : 1;
+                tile.half = half_mode;
+                tile.mpp = mpp_mode;
+                tile.tk = tk_val;
+                strata::hy4_flash::MoeMmF32 mm(cx, lib, n_lat, n_ff, tile, tile, mtl::Constants().i(60, 1), g_type, d_type);
+                std::vector<int32_t> tl;
+                const uint32_t n_tile =
+                    strata::hy4_flash::MoeMmF32::tiles(mp3.buf.data() + mp3.off_gstart, mp3.n_group, tile.tm, tl);
+                mtl::Buffer tbuf = cx.alloc(4 * std::max<size_t>(2, tl.size()));
+                std::memcpy(tbuf.ptr, tl.data(), 4 * tl.size());
+                mtl::Buffer ymm = cx.alloc(4 * (size_t) n_tok * n_lat);
+                strata::hy4_flash::Hy4FlashMmArgs mma{};
+                mma.gate_off = ma.gate_off;
+                mma.up_off = ma.up_off;
+                mma.down_off = ma.down_off;
+                mma.gu_stride = ma.gu_stride;
+                mma.d_stride = ma.d_stride;
+                mma.gu_row = ma.gu_row;
+                mma.d_row = ma.d_row;
+                mma.n_latent = n_lat;
+                mma.n_ff = n_ff;
+                mma.n_tile = n_tile;
+                mma.off_gexp = mp3.off_gexp;
+                mma.off_gstart = mp3.off_gstart;
+                mma.off_etok = mp3.off_etok;
+                mma.off_ew = mp3.off_ew;
+                mma.limit = limit;
+                ds.clear();
+                mm.append_gu(ds, mma, W, plan3, tbuf, x, 0, hbuf);
+                mm.append_down(ds, mma, W, plan3, tbuf, hbuf, ye);
+                moe.append_combine(ds, ma, ye, plan3, ymm, 0);
+                cx.run_graph(ds);
+                size_t mm_bad = 0;
+                double mm_worst = 0;
+                for (uint32_t t = 0; t < n_tok; ++t)
+                    for (uint32_t o = 0; o < n_lat; ++o) {
+                        const double got = (double) ymm.as<float>()[(size_t) t * n_lat + o];
+                        const double err = std::fabs(got - want[(size_t) t * n_lat + o]);
+                        const double bound = half_mode ? (4e-3 * scale_ref[(size_t) t * n_lat + o] + 2e-3)
+                                                       : (2e-5 * scale_ref[(size_t) t * n_lat + o] + 1e-6);
+                        mm_worst = std::fmax(mm_worst, err / bound);
+                        ++g_checks;
+                        if (!(err <= bound)) ++mm_bad;
+                    }
+                if (mm_bad) ++g_fail;
+                std::printf("MoeMmF32 %-7s/%-7s (%s): worst err/bound = %.3g%s\n", hy4q::type_name(g_type),
+                            hy4q::type_name(d_type), label, mm_worst, mm_bad ? "  <-- FAIL" : "");
+            };
+            run_mm_variant(false, true, 32, "SG f16");
+            run_mm_variant(false, false, 32, "SG f32");
+            if (has_mpp) {
+                run_mm_variant(true, true, 64, "MPP f16 k64");
+                run_mm_variant(true, false, 32, "MPP f32");
+            }
         }
     };
 
@@ -1016,6 +1031,138 @@ void test_dfly21_compact_schema_and_discovery() {
     ::rmdir(dir.c_str());
 }
 
+// ---- Suite 7: DFly2.1 radix top-N candidate gather + rank-128 candidate scorer + argmax (Q8_0, BF16, F16, F32) ----
+void test_dfly_topn_candidate_gather(mtl::Context& cx, int lib) {
+    std::printf("\n--- Suite 7: DFly2.1 radix top-N candidate gather & rank-128 scorer (Q8_0, BF16, F16, F32) ---\n");
+    struct TopnArgs { uint32_t vocab, n_cand, k_slots; };
+    struct LcCandArgs { uint32_t n_cand, lc_rank, row_bytes, out_type, slot; };
+    struct CandArgmaxArgs { uint32_t n_cand; };
+
+    const uint32_t V = 4096, RV = 512, K = 4, R = 128;
+    mtl::Pipeline p_topn = cx.pipeline(lib, "hy4_flash_dfly_topn");
+    mtl::Pipeline p_cand = cx.pipeline(lib, "hy4_flash_dfly_lc_cand_score");
+    mtl::Pipeline p_am = cx.pipeline(lib, "hy4_flash_dfly_cand_argmax");
+
+    mtl::Buffer base = cx.alloc(4ull * K * V);
+    std::mt19937 rng(77701u);
+    std::uniform_real_distribution<float> u(-10.0f, 10.0f);
+    for (uint32_t s = 0; s < K; ++s) {
+        float* row = base.as<float>() + (size_t) s * V;
+        for (uint32_t v = 0; v < V; ++v) row[v] = u(rng);
+        // Inject explicit ties around the top-RV boundary to stress deterministic tie-breaking
+        row[100] = 5.0f; row[200] = 5.0f; row[300] = 5.0f;
+        row[42 + s * 7] = 15.0f;
+    }
+
+    mtl::Buffer cids = cx.alloc(4ull * K * RV);
+    mtl::Buffer cbase = cx.alloc(4ull * K * RV);
+    {
+        TopnArgs ta{V, RV, K};
+        mtl::Dispatch d;
+        d.p = &p_topn;
+        d.args = {mtl::Arg::B(base), mtl::Arg::B(cids), mtl::Arg::B(cbase), mtl::Arg::V(ta)};
+        d.grid[0] = K;
+        d.tg[0] = 256;
+        cx.run({d});
+    }
+
+    // Verify top-RV set matches CPU reference for all K slots
+    size_t topn_bad = 0;
+    for (uint32_t s = 0; s < K; ++s) {
+        const float* row = base.as<float>() + (size_t) s * V;
+        std::vector<std::pair<float, int32_t>> ref(V);
+        for (uint32_t v = 0; v < V; ++v) ref[v] = {row[v], (int32_t) v};
+        std::partial_sort(ref.begin(), ref.begin() + RV, ref.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        std::vector<int32_t> want_ids(RV);
+        for (uint32_t i = 0; i < RV; ++i) want_ids[i] = ref[i].second;
+        std::sort(want_ids.begin(), want_ids.end());
+
+        const int32_t* gi = cids.as<int32_t>() + (size_t) s * RV;
+        const float* gb = cbase.as<float>() + (size_t) s * RV;
+        for (uint32_t i = 0; i < RV; ++i) {
+            ++g_checks;
+            if (gi[i] != want_ids[i] || gb[i] != row[gi[i]]) ++topn_bad;
+        }
+    }
+    if (topn_bad) ++g_fail;
+    std::printf("dfly_topn V=%u RV=%u K=%u: mismatches = %zu%s\n", V, RV, K, topn_bad, topn_bad ? "  <-- FAIL" : "");
+
+    // Verify candidate rank-128 scorer + argmax across Q8_0, BF16, F16, F32
+    mtl::Buffer lc = cx.alloc(4 * R);
+    std::vector<double> lcd;
+    fill_act(lc.as<float>(), lcd, R, 88801u);
+    mtl::Buffer scales = cx.alloc(4 * K);
+    for (uint32_t s = 0; s < K; ++s) scales.as<float>()[s] = 0.25f + 0.1f * (float) s;
+    mtl::Buffer cscores = cx.alloc(4 * RV);
+    mtl::Buffer out_id = cx.alloc(4);
+
+    for (int t : {hy4q::Q8_0, hy4q::BF16, hy4q::F16, hy4q::F32}) {
+        const uint32_t rb = (uint32_t) hy4q::row_bytes(t, R);
+        const std::vector<uint8_t> w = make_random_weights(t, R, V, 99000u + (uint32_t) t);
+        const std::vector<double> wd = dequant_to_f64(t, w.data(), R, V);
+        mtl::Buffer W = cx.alloc(w.size() + 64);
+        std::memcpy(W.ptr, w.data(), w.size());
+
+        const uint32_t slot = 2;
+        const size_t coff = 4ull * slot * RV;
+        std::vector<mtl::Dispatch> ds;
+        {
+            LcCandArgs la{RV, R, rb, (uint32_t) t, slot};
+            mtl::Dispatch d;
+            d.p = &p_cand;
+            d.args = {mtl::Arg::B(W), mtl::Arg::B(cids, coff), mtl::Arg::B(cbase, coff), mtl::Arg::B(lc),
+                      mtl::Arg::B(scales), mtl::Arg::B(cscores), mtl::Arg::V(la)};
+            d.grid[0] = (RV + 7u) / 8u;
+            d.tg[0] = 256;
+            ds.push_back(d);
+        }
+        {
+            CandArgmaxArgs ca{RV};
+            mtl::Dispatch d;
+            d.p = &p_am;
+            d.args = {mtl::Arg::B(cscores), mtl::Arg::B(cids, coff), mtl::Arg::B(out_id), mtl::Arg::V(ca)};
+            d.grid[0] = 1;
+            d.tg[0] = 256;
+            ds.push_back(d);
+        }
+        cx.run_graph(ds);
+
+        size_t bad = 0;
+        double worst = 0;
+        double best_ref = -1e30;
+        int32_t best_tok = 0;
+        const int32_t* gi = cids.as<int32_t>() + (size_t) slot * RV;
+        const float* gb = cbase.as<float>() + (size_t) slot * RV;
+        for (uint32_t i = 0; i < RV; ++i) {
+            const int32_t tok = gi[i];
+            double dot = 0, sabs = 0;
+            for (uint32_t d = 0; d < R; ++d) {
+                const double term = wd[(size_t) tok * R + d] * lcd[d];
+                dot += term;
+                sabs += std::fabs(term);
+            }
+            const double want = (double) gb[i] + (double) scales.as<float>()[slot] * dot;
+            const double got = (double) cscores.as<float>()[i];
+            const double err = std::fabs(got - want);
+            const double bound = 2e-5 * (std::fabs((double) gb[i]) + sabs) + 1e-5;
+            worst = std::fmax(worst, err / bound);
+            ++g_checks;
+            if (!(err <= bound)) ++bad;
+            if (want > best_ref || (want == best_ref && tok < best_tok)) {
+                best_ref = want;
+                best_tok = tok;
+            }
+        }
+        ++g_checks;
+        const bool tok_ok = out_id.as<int32_t>()[0] == best_tok;
+        if (!tok_ok) ++bad;
+        if (bad) ++g_fail;
+        std::printf("dfly_lc_cand %-6s RV=%u: worst err/bound = %.3g, argmax=%d (want %d)%s\n",
+                    hy4q::type_name(t), RV, worst, out_id.as<int32_t>()[0], best_tok, bad ? "  <-- FAIL" : "");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1062,17 +1209,19 @@ int main(int argc, char** argv) {
 
     mtl::Context cx;
     cx.lock_safe_math();
-    std::printf("device: %s\n", cx.device_name().c_str());
+    const bool has_mpp = strata::hy4_flash::probe_moe_mpp(cx);
+    std::printf("device: %s (metal4=%d, coop_k4/mpp=%d)\n", cx.device_name().c_str(),
+                cx.supports_metal4() ? 1 : 0, has_mpp ? 1 : 0);
     std::string why;
     const double t0 = mtl::now_s();
-    const int lib = cx.compile_try(strata_hy4_flash_metal::hy4_flash_kernel_files(),
+    const int lib = cx.compile_try(strata_hy4_flash_metal::hy4_flash_kernel_files(has_mpp),
                                    strata_hy4_flash_metal::hy4_flash_prelude(), false, &why);
     if (lib < 0) {
         std::printf("FAIL: the hy4-flash library does not compile:\n%s\n", why.c_str());
         return 1;
     }
     std::printf("the hy4-flash library compiled in %.2f s (%zu files, prelude NO_GGML_COMMON)\n", mtl::now_s() - t0,
-                strata_hy4_flash_metal::hy4_flash_kernel_files().size());
+                strata_hy4_flash_metal::hy4_flash_kernel_files(has_mpp).size());
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
 
     std::printf("\n--- Suite 1: Dense GEMV (gemv_*, all 17 formats, 4 tiles, nt = 1 & 3) ---\n");
@@ -1144,10 +1293,11 @@ int main(int argc, char** argv) {
     }
 
     test_dense_gemv_and_mm(cx, lib);
-    test_moe_all(cx, lib);
+    test_moe_all(cx, lib, has_mpp);
     test_engram_rows(cx, lib);
     test_single_trunk_and_engram_discovery();
     test_dfly21_compact_schema_and_discovery();
+    test_dfly_topn_candidate_gather(cx, lib);
 
     std::printf("\n%s: %d outputs checked, %d failing runs\n", g_fail ? "FAILED" : "PASSED", g_checks, g_fail);
     return g_fail ? 1 : 0;

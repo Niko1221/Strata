@@ -47,8 +47,10 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
     }
     threadgroup uint tab[fmt<F>::TAB];
     threadgroup float red[KS > 1 ? KS * RS * RG * NR * 8 : 1];
-    load_tab<F>(tab, tid, SG * 32);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fmt<F>::TAB > 1) {
+        load_tab<F>(tab, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const int ks = sg / RS, rs = sg % RS;
     const int li = lane % LPR;
     const int lrow0 = (rs * RG + lane / LPR) * NR;

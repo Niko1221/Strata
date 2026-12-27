@@ -28,24 +28,25 @@ inline std::string kernel_dir() {
 
 // The library's sources in order.  The shared ones are relative (mtl::Context::kernel_dir resolves them), hy4-flash's own
 // are absolute.
-/// HY4_FLASH_PREFILL_MOE_MM resolved to a name: "0", "f16", "f32" (the default) or "f32x2".  THE one place the string is
+/// HY4_FLASH_PREFILL_MOE_MM resolved to a name: "0", "f16" (the default), "f32" or "f32x2".  THE one place the string is
 /// parsed, so the kernel list, forward.cpp's mode and the prefill snapshot's binding cannot disagree.  An
 /// unrecognised value resolves to the default here and is rejected with a message in forward.cpp (which runs
 /// first), so a typo never silently selects something.
 inline const char* prefill_moe_mm_name() {
     static const std::string v = [] {
         const char* e = std::getenv("HY4_FLASH_PREFILL_MOE_MM");
-        const std::string s = e != nullptr ? e : "f32";
+        const std::string s = (e != nullptr && *e != '\0') ? e : "f16";
         if (s == "0" || s == "off" || s == "gemv") return std::string("0");
         if (s == "f16") return std::string("f16");
         if (s == "f32x2") return std::string("f32x2");
-        return std::string("f32");
+        if (s == "f32") return std::string("f32");
+        return std::string("f16");
     }();
     return v.c_str();
 }
 inline bool prefill_moe_mm_on() { return std::string(prefill_moe_mm_name()) != "0"; }
 
-inline std::vector<std::string> hy4_flash_kernel_files() {
+inline std::vector<std::string> hy4_flash_kernel_files(bool include_mpp = true) {
     const std::string d = kernel_dir() + "/";
     // The block formats come from this engine's own files (hy4_flash_iq2xxs_grid.metal, hy4_flash_quant.metal,
     // hy4_flash_units.metal, hy4_flash_gemv.metal, written from FORMAT-SPEC.md); the shared quant.metal / units.metal /
@@ -64,12 +65,12 @@ inline std::vector<std::string> hy4_flash_kernel_files() {
                                // kernels use plain MSL and simdgroup only - no MetalPerformancePrimitives -
                                // so there is no runtime capability to gate them on.
                                d + "hy4_flash_vision.metal", d + "hy4_flash_dfly.metal"};
-    // The prefill grouped GEMM is the only hy4-flash kernel file that needs Metal 4's MetalPerformancePrimitives (the
-    // dense prefill MMA in hy4_flash_mm.metal uses simdgroup_matrix, which needs no framework), and the whole list is
-    // compiled as ONE library at Forward::open - so on a runtime without MPP it would take DECODE down with it.
-    // HY4_FLASH_PREFILL_MOE_MM=0 leaves it out entirely, which is that runtime's escape hatch.  With the GEMM selected,
-    // a missing MPP is a loud compile error, as it should be.
-    if (prefill_moe_mm_on()) f.push_back(d + "hy4_flash_moe_mm.metal");
+    // hy4_flash_moe_mm.metal uses pure Metal 3 simdgroup_matrix (works on M1-M5 and macOS 15+);
+    // hy4_flash_moe_mm_mpp.metal adds Metal 4 MPP matmul2d kernels ONLY when probe_moe_mpp() succeeds (M5+).
+    if (prefill_moe_mm_on()) {
+        f.push_back(d + "hy4_flash_moe_mm.metal");
+        if (include_mpp) f.push_back(d + "hy4_flash_moe_mm_mpp.metal");
+    }
     return f;
 }
 

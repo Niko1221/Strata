@@ -254,6 +254,10 @@ public:
     const float* last_logits() const;           ///< [vocab] of that position
     const Timing& timing() const;
     int32_t vocab() const;
+    /// Mandatory Rule-2 zero-env startup feature banner and kernel dispatch-hit proof (stderr).
+    void print_active_features(int dfly_rv = 0) const;
+    void print_dispatch_stats(uint64_t dfly_topn_hits = 0, uint64_t dfly_cand_hits = 0) const;
+    bool using_mpp() const;
     /// 0 when no non-finite value ever reached an f16 cache, else how many did, over the whole run.
     /// The per-window check is `is_nonfinite()` on what the window returned; this is the running total.
     uint32_t cache_nonfinite() const;

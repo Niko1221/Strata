@@ -69,6 +69,24 @@ struct DflyConfArgs {
 struct DflyGatherArgs {
     uint32_t n_embd, row_bytes, vocab, slot;
 };
+struct DflyTopnArgs {
+    uint32_t vocab, n_cand, k_slots;
+};
+struct DflyLcCandArgs {
+    uint32_t n_cand, lc_rank, row_bytes, out_type, slot;
+};
+struct DflyCandArgmaxArgs {
+    uint32_t n_cand;
+};
+
+int dfly_rv_setting() {
+    static const int rv = [] {
+        if (const char* e = std::getenv("HY4_FLASH_DFLY_RV"); e != nullptr && *e != '\0')
+            return std::max(0, std::atoi(e));
+        return 512;   // default-ON radix top-512 candidate gather (-70% draft latency)
+    }();
+    return rv;
+}
 
 enum LayerSlot {
     L_ATTN_NORM, L_Q_A, L_Q_A_NORM, L_Q_B, L_KV_A, L_KV_NORM, L_K_B, L_V_B, L_SINKS, L_GATE, L_WO, L_POST_NORM,
@@ -301,6 +319,7 @@ struct Dfly21::Impl {
     // pipelines
     mtl::Pipeline p_rms_w, p_rope, p_glu, p_kv_finish, p_copy, p_add, p_gate_mul, p_argmax;
     mtl::Pipeline p_fuse012, p_mla, p_axpy, p_conf_lc, p_gather_q8, p_gather_bf16;
+    mtl::Pipeline p_topn, p_lc_cand, p_cand_argmax;
     std::map<std::array<uint64_t, 3>, DenseGemvF32> gv_;
     std::map<std::array<uint64_t, 6>, DenseGemvF32> gvh_;
 
@@ -309,7 +328,10 @@ struct Dfly21::Impl {
     mtl::Buffer q_resid, qb, Q, kvp, kvn, local_kv, attn_o, kqv, gproj, gated, attn_out, badflag;
     mtl::Buffer ffg, ffu, ffa, ffo, hs;
     mtl::Buffer base_logits, lc_cat, lc_g, lc_u, lc_a, lc_vec, lc_logits, final_logits;
+    mtl::Buffer cand_ids, cand_base, cand_scores;
     mtl::Buffer prev_emb, out_ids, out_conf;
+    int rv = 0;
+    uint32_t lc_out_row_bytes = 0;
 
     const DenseGemvF32& gv(int type, uint32_t n_in, uint32_t n_out) {
         const std::array<uint64_t, 3> k{(uint64_t) type, n_in, n_out};
@@ -541,6 +563,19 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->p_conf_lc = cx.pipeline(im->lib, "hy4_flash_dfly_conf_lc");
     im->p_gather_q8 = cx.pipeline(im->lib, "hy4_flash_dfly_gather_q8");
     im->p_gather_bf16 = cx.pipeline(im->lib, "hy4_flash_dfly_gather_bf16");
+    im->p_topn = cx.pipeline(im->lib, "hy4_flash_dfly_topn");
+    im->p_lc_cand = cx.pipeline(im->lib, "hy4_flash_dfly_lc_cand_score");
+    im->p_cand_argmax = cx.pipeline(im->lib, "hy4_flash_dfly_cand_argmax");
+
+    const int lc_out_t = im->G[G_LC_OUT].type;
+    const bool cand_type_ok =
+        lc_out_t == hy4q::Q8_0 || lc_out_t == hy4q::BF16 || lc_out_t == hy4q::F16 || lc_out_t == hy4q::F32;
+    const int req_rv = dfly_rv_setting();
+    im->rv = (req_rv > 0 && cand_type_ok && im->lc_rank <= 512 &&
+              (lc_out_t != hy4q::Q8_0 || (im->lc_rank % 32) == 0))
+                 ? req_rv
+                 : 0;
+    im->lc_out_row_bytes = (uint32_t) hy4q::row_bytes(lc_out_t, (size_t) im->lc_rank);
 
     // Scratch buffers (tiny: B = 8)
     const size_t B = (size_t) (kMaxK + 1);
@@ -576,8 +611,13 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->lc_u = f32((size_t) im->lc_inter);
     im->lc_a = f32((size_t) im->lc_inter);
     im->lc_vec = f32((size_t) im->lc_rank);
-    im->lc_logits = f32((size_t) im->vocab);
-    im->final_logits = f32((size_t) im->vocab);
+    im->lc_logits = f32(im->rv > 0 ? 4ull : (size_t) im->vocab);
+    im->final_logits = f32(im->rv > 0 ? 4ull : (size_t) im->vocab);
+    if (im->rv > 0) {
+        im->cand_ids = cx.alloc(4ull * (size_t) kMaxK * (size_t) im->rv);
+        im->cand_base = f32((size_t) kMaxK * (size_t) im->rv);
+        im->cand_scores = f32((size_t) im->rv);
+    }
     im->prev_emb = f32((size_t) im->n_embd);
     im->out_ids = cx.alloc(4 * (size_t) kMaxK);
     im->out_conf = f32((size_t) kMaxK);
@@ -590,15 +630,17 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
 
 int Dfly21::max_drafts() const { return im_ == nullptr ? 0 : im_->max_drafts; }
 int Dfly21::mask_token_id() const { return im_ == nullptr ? 0 : im_->mask_id; }
+int Dfly21::rv_candidates() const { return im_ == nullptr ? 0 : im_->rv; }
 size_t Dfly21::weight_bytes() const { return im_ == nullptr ? 0 : im_->wbuf.bytes; }
 
 std::string Dfly21::describe() const {
     if (im_ == nullptr) return "dfly2.1        off";
     char buf[256];
     std::snprintf(buf, sizeof buf,
-                  "dfly2.1        %.1f MiB (%s, %dL, block=%d, kMax=%d, fuse012 + lc-r%d, layers=[%d,%d,%d,%d,%d])",
+                  "dfly2.1        %.1f MiB (%s, %dL, block=%d, kMax=%d, fuse012 + lc-r%d, rv=%d, embd=%s, layers=[%d,%d,%d,%d,%d])",
                   (double) im_->wbuf.bytes / (1024.0 * 1024.0), hy4q::type_name(im_->L[0][L_Q_A].type),
-                  im_->n_layers, im_->block_size, im_->max_drafts, im_->lc_rank, im_->target_layers[0],
+                  im_->n_layers, im_->block_size, im_->max_drafts, im_->lc_rank, im_->rv,
+                  im_->emb_resident ? "resident" : "on-file", im_->target_layers[0],
                   im_->target_layers[1], im_->target_layers[2], im_->target_layers[3], im_->target_layers[4]);
     return buf;
 }
@@ -766,6 +808,18 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
     im.gv(im.t_out->type, uE, (uint32_t) im.vocab)
         .append(ds, im.m->dense, im.t_out->offset, im.hs, uE, im.base_logits, (uint32_t) im.vocab, 0, (uint32_t) k,
                 h_base_elems, 0);
+    if (im.rv > 0) {
+        // One batched radix top-N pass across all k slots: trims 120,832 -> rv (512) candidates per slot.
+        DflyTopnArgs ta{(uint32_t) im.vocab, (uint32_t) im.rv, (uint32_t) k};
+        mtl::Dispatch d;
+        d.p = &im.p_topn;
+        d.args = {mtl::Arg::B(im.base_logits), mtl::Arg::B(im.cand_ids), mtl::Arg::B(im.cand_base), mtl::Arg::V(ta)};
+        d.grid[0] = (uint32_t) k;
+        d.tg[0] = 256;
+        mtl::require_fit(d, "hy4_flash_dfly_topn");
+        ds.push_back(d);
+        st_.topn_hits++;
+    }
 
     // ---- Step 4: Sequential rank-128 logit_correction + confidence_head_with_lc across slots j = 1..k
     auto encode_lc_slot = [&](int j) {
@@ -802,31 +856,60 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
             mtl::require_fit(d, "hy4_flash_dfly_conf_lc");
             ds.push_back(d);
         }
-        // Rank-128 logit delta: out_proj @ lc -> axpy with base_logits[slot] -> argmax -> out_ids[slot]
-        im.gv(im.G[G_LC_OUT].type, (uint32_t) im.lc_rank, (uint32_t) im.vocab)
-            .append(ds, im.wbuf, im.G[G_LC_OUT].off, im.lc_vec, (uint32_t) im.lc_rank, im.lc_logits,
-                    (uint32_t) im.vocab, 0, 1);
-        {
-            DflyAxpyArgs aa{(uint32_t) im.vocab, slot};
-            mtl::Dispatch d;
-            d.p = &im.p_axpy;
-            d.args = {mtl::Arg::B(im.base_logits, 4 * (size_t) slot * (size_t) im.vocab),
-                      mtl::Arg::B(im.lc_logits), mtl::Arg::B(im.wbuf, im.G[G_LC_SCALE].off),
-                      mtl::Arg::B(im.final_logits), mtl::Arg::V(aa)};
-            d.tg[0] = 256;
-            d.grid[0] = ((uint32_t) im.vocab + 255) / 256;
-            mtl::require_fit(d, "hy4_flash_dfly_axpy");
-            ds.push_back(d);
-        }
-        {
-            ArgmaxArgs aa{(uint32_t) im.vocab, (uint32_t) im.vocab};
-            mtl::Dispatch d;
-            d.p = &im.p_argmax;
-            d.args = {mtl::Arg::B(im.final_logits), mtl::Arg::B(im.out_ids, 4 * (size_t) slot), mtl::Arg::V(aa)};
-            d.grid[0] = 1;
-            d.tg[0] = 256;
-            mtl::require_fit(d, "hy4_flash_argmax (dfly)");
-            ds.push_back(d);
+        // Rank-128 logit delta: candidate-gather path (rv=512 default) or full-vocab fallback (rv=0).
+        if (im.rv > 0) {
+            const size_t cand_off = 4ull * (size_t) slot * (size_t) im.rv;
+            {
+                DflyLcCandArgs la{(uint32_t) im.rv, (uint32_t) im.lc_rank, im.lc_out_row_bytes,
+                                  (uint32_t) im.G[G_LC_OUT].type, slot};
+                mtl::Dispatch d;
+                d.p = &im.p_lc_cand;
+                d.args = {mtl::Arg::B(im.wbuf, im.G[G_LC_OUT].off), mtl::Arg::B(im.cand_ids, cand_off),
+                          mtl::Arg::B(im.cand_base, cand_off), mtl::Arg::B(im.lc_vec),
+                          mtl::Arg::B(im.wbuf, im.G[G_LC_SCALE].off), mtl::Arg::B(im.cand_scores), mtl::Arg::V(la)};
+                d.grid[0] = ((uint32_t) im.rv + 7u) / 8u;
+                d.tg[0] = 256;
+                mtl::require_fit(d, "hy4_flash_dfly_lc_cand_score");
+                ds.push_back(d);
+                st_.cand_hits++;
+            }
+            {
+                DflyCandArgmaxArgs ca{(uint32_t) im.rv};
+                mtl::Dispatch d;
+                d.p = &im.p_cand_argmax;
+                d.args = {mtl::Arg::B(im.cand_scores), mtl::Arg::B(im.cand_ids, cand_off),
+                          mtl::Arg::B(im.out_ids, 4 * (size_t) slot), mtl::Arg::V(ca)};
+                d.grid[0] = 1;
+                d.tg[0] = 256;
+                mtl::require_fit(d, "hy4_flash_dfly_cand_argmax");
+                ds.push_back(d);
+            }
+        } else {
+            im.gv(im.G[G_LC_OUT].type, (uint32_t) im.lc_rank, (uint32_t) im.vocab)
+                .append(ds, im.wbuf, im.G[G_LC_OUT].off, im.lc_vec, (uint32_t) im.lc_rank, im.lc_logits,
+                        (uint32_t) im.vocab, 0, 1);
+            {
+                DflyAxpyArgs aa{(uint32_t) im.vocab, slot};
+                mtl::Dispatch d;
+                d.p = &im.p_axpy;
+                d.args = {mtl::Arg::B(im.base_logits, 4 * (size_t) slot * (size_t) im.vocab),
+                          mtl::Arg::B(im.lc_logits), mtl::Arg::B(im.wbuf, im.G[G_LC_SCALE].off),
+                          mtl::Arg::B(im.final_logits), mtl::Arg::V(aa)};
+                d.tg[0] = 256;
+                d.grid[0] = ((uint32_t) im.vocab + 255) / 256;
+                mtl::require_fit(d, "hy4_flash_dfly_axpy");
+                ds.push_back(d);
+            }
+            {
+                ArgmaxArgs aa{(uint32_t) im.vocab, (uint32_t) im.vocab};
+                mtl::Dispatch d;
+                d.p = &im.p_argmax;
+                d.args = {mtl::Arg::B(im.final_logits), mtl::Arg::B(im.out_ids, 4 * (size_t) slot), mtl::Arg::V(aa)};
+                d.grid[0] = 1;
+                d.tg[0] = 256;
+                mtl::require_fit(d, "hy4_flash_argmax (dfly)");
+                ds.push_back(d);
+            }
         }
     };
 

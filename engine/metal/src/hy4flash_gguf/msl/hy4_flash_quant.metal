@@ -54,10 +54,9 @@ template <> struct fmt<T_Q4_K> { enum { QK = 256, BB = 144, UNIT = 32, TAB = 1 }
 template <> struct fmt<T_Q5_K> { enum { QK = 256, BB = 176, UNIT = 32, TAB = 1 }; };
 template <> struct fmt<T_Q6_K> { enum { QK = 256, BB = 210, UNIT = 32, TAB = 1 }; };
 template <> struct fmt<T_Q3_K> { enum { QK = 256, BB = 110, UNIT = 32, TAB = 1 }; };
-// IQ2_XXS: 16 values a unit (two runs of 8); the grid is 256 rows x 8 byte values = 512 words
-template <> struct fmt<T_IQ2_XXS> { enum { QK = 256, BB = 66, UNIT = 16, TAB = 512 }; };
-// IQ3_XXS: 16 values a unit (two runs of 8); the grid is 256 rows x 4 byte values = 256 words
-template <> struct fmt<T_IQ3_XXS> { enum { QK = 256, BB = 98, UNIT = 16, TAB = 256 }; };
+// IQ2_XXS & IQ3_XXS read their constant lookup tables directly from constant cache (0 TG bytes, TAB=1)
+template <> struct fmt<T_IQ2_XXS> { enum { QK = 256, BB = 66, UNIT = 16, TAB = 1 }; };
+template <> struct fmt<T_IQ3_XXS> { enum { QK = 256, BB = 98, UNIT = 16, TAB = 1 }; };
 // IQ2_XS, IQ2_S, IQ3_S, IQ4_NL, IQ4_XS read their constant lookup tables directly from constant cache (0 TG bytes)
 template <> struct fmt<T_IQ2_XS> { enum { QK = 256, BB = 74, UNIT = 16, TAB = 1 }; };
 template <> struct fmt<T_IQ2_S> { enum { QK = 256, BB = 82, UNIT = 16, TAB = 1 }; };
@@ -72,14 +71,6 @@ template <> struct fmt<T_IQ4_XS> { enum { QK = 256, BB = 136, UNIT = 32, TAB = 1
 template <int F>
 inline void load_tab(threadgroup uint* tab, ushort tid, int n) {
     (void)tab; (void)tid; (void)n;
-}
-template <>
-inline void load_tab<T_IQ2_XXS>(threadgroup uint* tab, ushort tid, int n) {
-    for (int i = int(tid); i < 512; i += n) tab[i] = HY4_IQ2XXS_GRID[i];
-}
-template <>
-inline void load_tab<T_IQ3_XXS>(threadgroup uint* tab, ushort tid, int n) {
-    for (int i = int(tid); i < 256; i += n) tab[i] = HY4_IQ3XXS_GRID[i];
 }
 
 template <int F>
@@ -102,7 +93,7 @@ inline float deq<T_Q8_0>(device const uchar* b, int u, thread float* q, threadgr
 // scale is db = d (0.5 + n) 0.25, its values G[a_l][j] * (+-1) with the sign of position j = bit j of S[v_l], S[v] = v with
 // bit 7 set when v has an odd number of bits (so every S[v] has an even popcount).
 template <>
-inline float deq<T_IQ2_XXS>(device const uchar* b, int u, thread float* q, threadgroup const uint* tab) {
+inline float deq<T_IQ2_XXS>(device const uchar* b, int u, thread float* q, threadgroup const uint*) {
     device const ushort* gp = (device const ushort*)(b + 2 + 8 * (u >> 1));
     const uint w0 = uint(gp[0]) | (uint(gp[1]) << 16);
     const uint w1 = uint(gp[2]) | (uint(gp[3]) << 16);
@@ -111,7 +102,7 @@ inline float deq<T_IQ2_XXS>(device const uchar* b, int u, thread float* q, threa
         const uint a = (w0 >> (8 * l)) & 255u;
         const uint v = (w1 >> (7 * l)) & 127u;
         const uint s = v | ((popcount(v) & 1u) << 7);
-        const uint g0 = tab[2 * a], g1 = tab[2 * a + 1];
+        const uint g0 = HY4_IQ2XXS_GRID[2 * a], g1 = HY4_IQ2XXS_GRID[2 * a + 1];
         for (int j = 0; j < 4; ++j) {
             const float m0 = float((g0 >> (8 * j)) & 255u), m1 = float((g1 >> (8 * j)) & 255u);
             q[8 * r + j] = ((s >> j) & 1u) ? -m0 : m0;
@@ -125,7 +116,7 @@ inline float deq<T_IQ2_XXS>(device const uchar* b, int u, thread float* q, threa
 // Unit u (0..15) = group g = u >> 1, runs l = 2*(u & 1) + {0, 1}; each run uses two 8-bit grid indices (4 magnitudes
 // each) and an 8-bit even-parity sign byte unpacked from aux32.  BB = 98 is 2-byte aligned, so aux32 is read as ushort2.
 template <>
-inline float deq<T_IQ3_XXS>(device const uchar* b, int u, thread float* q, threadgroup const uint* tab) {
+inline float deq<T_IQ3_XXS>(device const uchar* b, int u, thread float* q, threadgroup const uint*) {
     const int g = u >> 1;
     device const ushort* sp = (device const ushort*)(b + 66 + 4 * g);
     const uint aux32 = uint(sp[0]) | (uint(sp[1]) << 16);
@@ -134,8 +125,8 @@ inline float deq<T_IQ3_XXS>(device const uchar* b, int u, thread float* q, threa
         const int l = 2 * (u & 1) + r;
         const uint v = (aux32 >> (7 * l)) & 127u;
         const uint s = v | ((popcount(v) & 1u) << 7);
-        const uint g0 = tab[qs[2 * l]];
-        const uint g1 = tab[qs[2 * l + 1]];
+        const uint g0 = HY4_IQ3XXS_GRID[qs[2 * l]];
+        const uint g1 = HY4_IQ3XXS_GRID[qs[2 * l + 1]];
         for (int j = 0; j < 4; ++j) {
             const float m0 = float((g0 >> (8 * j)) & 255u);
             const float m1 = float((g1 >> (8 * j)) & 255u);

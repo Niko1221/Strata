@@ -26,6 +26,8 @@ struct DflyStats {
     uint64_t offered = 0;
     uint64_t accepted = 0;
     uint64_t skipped_rounds = 0;   // rounds paused by adaptive backoff
+    uint64_t topn_hits = 0;        // radix top-N candidate gather dispatches
+    uint64_t cand_hits = 0;        // rank-128 candidate scorer dispatches
     double draft_ms = 0.0;
     double verify_ms = 0.0;
     std::vector<uint64_t> accept_hist;
@@ -108,6 +110,7 @@ public:
     bool ready() const { return im_ != nullptr; }
     int max_drafts() const;
     int mask_token_id() const;
+    int rv_candidates() const;
     size_t weight_bytes() const;
     std::string describe() const;
 

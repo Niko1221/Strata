@@ -20,6 +20,7 @@
 #include "mtl_rt.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -93,22 +94,63 @@ inline bool& prefill_mm_flag() {
     static bool on = [] {
         const char* e = std::getenv("HY4_FLASH_PREFILL_DENSE_MM");
         if (e == nullptr || *e == 0) return true;
-        return std::string(e) == "half" || std::atoi(e) != 0;   // "0" / "off" / "no" all mean the GEMV
+        return std::string(e) == "half" || std::string(e) == "f16" || std::string(e) == "f32" || std::atoi(e) != 0;
     }();
     return on;
 }
 inline bool prefill_mm_enabled() { return prefill_mm_flag(); }
-/// HY4_FLASH_PREFILL_DENSE_MM=half: the MMA rounds both operands to fp16 when it stages them (hy4_flash_mmh), still
-/// accumulating in fp32.  Allowed for prefill only, and only because the operands on this path stay far inside
-/// fp16's range - HY4_FLASH_MM_RANGE below is how that is checked for a new shape.
+/// HY4_FLASH_PREFILL_DENSE_MM=half (opt-in): rounds both dense MMA operands to fp16 when staging (Metal 3
+/// hy4_flash_mmh), still accumulating in fp32. Default OFF (`f32`) because M5 Max silicon A/B showed Metal 3
+/// hy4_flash_mmh was 3.3-7.2% slower than f32 dense MMA AND degraded KLD +39% (0.0447 -> 0.0621, top-1 95.00% ->
+/// 93.85%); Metal 4 MPP dense FP16 lands in Stage 2.
 inline bool prefill_mm_half() {
     static const bool h = [] {
         const char* e = std::getenv("HY4_FLASH_PREFILL_DENSE_MM");
-        return e != nullptr && std::string(e) == "half";
+        if (e == nullptr || *e == 0) return false;
+        return std::string(e) == "half" || std::string(e) == "f16";
     }();
     return h;
 }
 inline void set_prefill_mm(bool on) { prefill_mm_flag() = on; }
+
+/// Runtime Metal 4 MPP cooperative-tensor K4 layout probe (distinguishes Apple M5+ from M1-M4 Macs).
+/// Returns true ONLY when the device supports Metal 4 AND cooperative tensors have M5's 4-consecutive-k layout.
+/// Honors COOP_K4=0|1 override for testing M1-M4 simdgroup_matrix fallback on M5 silicon.
+inline bool probe_moe_mpp(mtl::Context& cx) {
+    if (const char* e = std::getenv("COOP_K4"); e != nullptr && *e != '\0') {
+        if (std::atoi(e) == 0) return false;
+    }
+    if (!cx.supports_metal4()) return false;
+    const std::string probe_file = strata_hy4_flash_metal::kernel_dir() + "/hy4_flash_coop_probe.metal";
+    std::string why;
+    const int plib = cx.compile_try({probe_file}, strata_hy4_flash_metal::hy4_flash_prelude(), false, &why);
+    if (plib < 0) return false;
+    mtl::Pipeline p = cx.pipeline(plib, "hy4_flash_coop_layout_16_64_32");
+    mtl::Buffer out = cx.alloc(32 * 128 * 4 * sizeof(int));
+    mtl::Dispatch d;
+    d.p = &p;
+    d.args = {mtl::Arg::B(out)};
+    d.tg[0] = 32;
+    cx.run({d});
+    const int* o = out.as<int>();
+    bool k4 = true;
+    for (int l = 0; l < 32 && k4; ++l) {
+        const int* q = o + l * 128 * 4;
+        const int cap = q[2];
+        if (cap < 4) { k4 = false; break; }
+        for (int i = 0; i + 3 < cap && k4; i += 4)
+            for (int j = 1; j < 4; ++j)
+                if (q[(i + j) * 4] != q[i * 4] + j || q[(i + j) * 4 + 1] != q[i * 4 + 1]) { k4 = false; break; }
+    }
+    cx.free(out);
+    return k4;
+}
+
+/// Zero-env dense MMA dispatch counters for Rule-2 HY4_FLASH_DISPATCH_STATS telemetry.
+struct DenseMmCounters {
+    static std::atomic<uint64_t>& total() { static std::atomic<uint64_t> c{0}; return c; }
+    static std::atomic<uint64_t>& half() { static std::atomic<uint64_t> c{0}; return c; }
+};
 
 /// HY4_FLASH_MM_RANGE=1: every prefill MMA shape records max |w| and max |x| over all its dispatches (msl/hy4_flash_mm.metal's
 /// range probe), printed to stderr at exit - whether each operand would fit fp16 (max 65504).  The slots live in
@@ -277,6 +319,8 @@ public:
             d.tg[0] = 128;
             mtl::require_fit(d, "hy4_flash dense mm");
             ds.push_back(d);
+            DenseMmCounters::total().fetch_add(1, std::memory_order_relaxed);
+            if (prefill_mm_half()) DenseMmCounters::half().fetch_add(1, std::memory_order_relaxed);
             return;
         }
         const strata_hy4_flash_metal::GemvTile run = tile_.engine_tile(type_);
@@ -468,6 +512,13 @@ struct MoeSlots {
     /// The order of the groups decides only which h / ye rows an entry uses, never a value: every group is one
     /// expert's entries, computed alone, and the combine adds them back in SLOT order through tokent.
     std::vector<uint32_t> n_res;
+    // Persistent O(E + N) flat scratch buffers for fill(): eliminates 2.69M RB-tree ops/4K prefill chunk.
+    std::vector<uint8_t> seen_scratch_;
+    std::vector<Place> place_scratch_;
+    std::vector<uint8_t> late_scratch_;
+    std::vector<int32_t> head_scratch_, tail_scratch_, next_sel_scratch_, order_scratch_;
+    std::vector<uint32_t> bucket_cnt_, bucket_off_, g_scratch_, cend_scratch_;
+
     std::string fill(const int32_t* ids, const float* w, uint32_t n_tok, uint32_t topk_,
                      const std::function<Place(int32_t)>& where,
                      const std::function<bool(int32_t)>& late = {}) {
@@ -475,13 +526,116 @@ struct MoeSlots {
             return "the plan was laid out for " + std::to_string(cap_tok) + " x " + std::to_string(topk) +
                    " but was filled with " + std::to_string(n_tok) + " x " + std::to_string(topk_);
         std::fill(buf.begin(), buf.end(), 0);
-        n_res.assign((size_t) subs_for(n_tok) * n_chunk, 0);
+        const uint32_t n_subs = subs_for(n_tok);
+        n_res.assign((size_t) n_subs * n_chunk, 0);
+        const uint64_t total_sels = (uint64_t) n_tok * (uint64_t) topk_;
+        if (total_sels == 0) return {};
+
+        int32_t min_e = ids[0], max_e = ids[0];
+        for (uint64_t i = 1; i < total_sels; ++i) {
+            const int32_t e = ids[i];
+            if (e < min_e) min_e = e;
+            if (e > max_e) max_e = e;
+        }
+        if (min_e >= 0 && max_e < 65536) {
+            const uint32_t E = (uint32_t) max_e + 1u;
+            if (seen_scratch_.size() < E) {
+                seen_scratch_.resize(E);
+                place_scratch_.resize(E);
+                late_scratch_.resize(E);
+                head_scratch_.resize(E);
+                tail_scratch_.resize(E);
+                order_scratch_.resize(E);
+            }
+            if (next_sel_scratch_.size() < n_entry) next_sel_scratch_.resize(n_entry);
+            if (bucket_cnt_.size() < (size_t) n_chunk * 2) {
+                bucket_cnt_.resize((size_t) n_chunk * 2);
+                bucket_off_.resize((size_t) n_chunk * 2);
+            }
+            if (g_scratch_.size() < n_chunk) {
+                g_scratch_.resize(n_chunk);
+                cend_scratch_.resize(n_chunk);
+            }
+            std::memset(seen_scratch_.data(), 0, E);
+
+            for (uint32_t s = 0; s < n_subs; ++s) {
+                const uint32_t t0 = sub_first(s), nt = sub_tokens(n_tok, s);
+                const uint32_t N = nt * topk_;
+                int32_t* b = buf.data() + (size_t) s * plan_stride;
+                std::memset(head_scratch_.data(), 0xFF, (size_t) E * sizeof(int32_t));
+                std::fill_n(bucket_cnt_.begin(), (size_t) n_chunk * 2, 0u);
+                uint32_t e_lo = E, e_hi = 0;
+                for (uint32_t i = 0; i < N; ++i) {
+                    const uint32_t e = (uint32_t) ids[(size_t) t0 * topk_ + i];
+                    if (!seen_scratch_[e]) {
+                        const Place pl = where((int32_t) e);
+                        if (pl.chunk < 0 || (uint32_t) pl.chunk >= n_chunk)
+                            return "expert " + std::to_string(e) + " is in arena chunk " +
+                                   std::to_string(pl.chunk) + ", outside the " + std::to_string(n_chunk) +
+                                   " the plan was laid out for";
+                        place_scratch_[e] = pl;
+                        late_scratch_[e] = late ? (late((int32_t) e) ? 1u : 0u) : 0u;
+                        seen_scratch_[e] = 1;
+                    }
+                    if (head_scratch_[e] < 0) {
+                        head_scratch_[e] = (int32_t) i;
+                        tail_scratch_[e] = (int32_t) i;
+                        next_sel_scratch_[i] = -1;
+                        ++bucket_cnt_[(size_t) place_scratch_[e].chunk * 2 + late_scratch_[e]];
+                        if (e < e_lo) e_lo = e;
+                        if (e > e_hi) e_hi = e;
+                    } else {
+                        next_sel_scratch_[(size_t) tail_scratch_[e]] = (int32_t) i;
+                        tail_scratch_[e] = (int32_t) i;
+                        next_sel_scratch_[i] = -1;
+                    }
+                }
+                uint32_t tot_groups = 0;
+                for (uint32_t bi = 0; bi < n_chunk * 2; ++bi) {
+                    bucket_off_[bi] = tot_groups;
+                    tot_groups += bucket_cnt_[bi];
+                }
+                if (tot_groups > 0) {
+                    for (uint32_t e = e_lo; e <= e_hi; ++e) {
+                        if (head_scratch_[e] >= 0) {
+                            const uint32_t bi = (uint32_t) place_scratch_[e].chunk * 2u + late_scratch_[e];
+                            order_scratch_[bucket_off_[bi]++] = (int32_t) e;
+                        }
+                    }
+                }
+                uint32_t c = 0;
+                std::fill_n(g_scratch_.begin(), (size_t) n_chunk, 0u);
+                std::fill_n(cend_scratch_.begin(), (size_t) n_chunk, 0u);
+                for (uint32_t gi = 0; gi < tot_groups; ++gi) {
+                    const uint32_t e = (uint32_t) order_scratch_[gi];
+                    const uint32_t ch = (uint32_t) place_scratch_[e].chunk;
+                    if (g_scratch_[ch] >= g_max) return "more groups in one chunk than the sub-batch can have";
+                    b[off_gexp + ch * g_max + g_scratch_[ch]] = place_scratch_[e].ex;
+                    if (late_scratch_[e] == 0) n_res[(size_t) s * n_chunk + ch] = g_scratch_[ch] + 1;
+                    b[off_gstart + ch * (g_max + 1) + g_scratch_[ch]] = (int32_t) c;
+                    for (int32_t sel = head_scratch_[e]; sel >= 0; sel = next_sel_scratch_[(size_t) sel]) {
+                        const uint32_t u = (uint32_t) sel;
+                        b[off_etok + c] = (int32_t) (u / topk_);
+                        std::memcpy(&b[off_ew + c], &w[(size_t) t0 * topk_ + u], 4);
+                        b[off_tokent + u] = (int32_t) c;
+                        ++c;
+                    }
+                    ++g_scratch_[ch];
+                    cend_scratch_[ch] = c;
+                }
+                for (uint32_t ch = 0; ch < n_chunk; ++ch)
+                    for (uint32_t k = g_scratch_[ch]; k <= g_max; ++k)
+                        b[off_gstart + ch * (g_max + 1) + k] = (int32_t) cend_scratch_[ch];
+            }
+            return {};
+        }
+
+        // Generic fallback for out-of-range synthetic IDs (negative or >= 65536).
         std::map<int32_t, Place> place;
         std::map<int32_t, bool> is_late;
-        for (uint32_t s = 0; s < subs_for(n_tok); ++s) {
+        for (uint32_t s = 0; s < n_subs; ++s) {
             const uint32_t t0 = sub_first(s), nt = sub_tokens(n_tok, s);
             int32_t* b = buf.data() + (size_t) s * plan_stride;
-            // (chunk, late, expert) -> selections, ascending; `late` is always 0 without the predicate
             std::map<std::tuple<int, int, int32_t>, std::vector<uint32_t>> by;
             for (uint32_t i = 0; i < nt * topk_; ++i) {
                 const int32_t e = ids[(size_t) t0 * topk_ + i];
@@ -499,7 +653,7 @@ struct MoeSlots {
                 }
                 by[{it->second.chunk, lt, e}].push_back(i);
             }
-            uint32_t c = 0;   // entries, numbered within the sub-batch so h / ye rows do not collide
+            uint32_t c = 0;
             std::vector<uint32_t> g(n_chunk, 0), cend(n_chunk, 0);
             for (const auto& kv : by) {
                 const uint32_t ch = (uint32_t) std::get<0>(kv.first);
@@ -514,16 +668,8 @@ struct MoeSlots {
                     ++c;
                 }
                 ++g[ch];
-                cend[ch] = c;   // where THIS chunk's entries end
+                cend[ch] = c;
             }
-            // The terminator of each chunk's group list is that chunk's OWN entry end, and so are the slots it did
-            // not use (an empty range, so the kernels' `for (k < ne)` runs zero times).
-            //
-            // IT MUST NOT BE THE WINDOW'S TOTAL `c` FOR EVERY CHUNK: chunk 0's last group would then claim every
-            // later chunk's entries as well and recompute them with the wrong expert, coming out right only
-            // because the dispatches run in chunk order and the owner writes last - correct by accident, at the
-            // cost of the duplicated work, and it forbids the dispatches from overlapping.  `by` is ordered by
-            // chunk, so a chunk's entries are contiguous and `cend` is all this needs.
             for (uint32_t ch = 0; ch < n_chunk; ++ch)
                 for (uint32_t k = g[ch]; k <= g_max; ++k)
                     b[off_gstart + ch * (g_max + 1) + k] = (int32_t) cend[ch];

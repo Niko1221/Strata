@@ -79,15 +79,39 @@ MoeMm moe_mm_mode() {
     return m;
 }
 /// The tile each mode runs, and whether each K step gets its own sum (function constant 60 = 1 is one running
-/// sum).
-strata::hy4_flash::MoeMmTile moe_mm_tile(MoeMm m) {
+/// sum).  `use_mpp` is determined at runtime by probe_moe_mpp() (true on Apple M5+ with Metal 4 cooperative
+/// tensors, false on M1-M4 Macs which run pure Metal 3 simdgroup_matrix hy4_flash_mm_* kernels).
+strata::hy4_flash::MoeMmTile moe_mm_tile(MoeMm m, bool use_mpp) {
     strata::hy4_flash::MoeMmTile t;
-    t.mpp = true;
-    t.tk = 32;
-    t.sgm = 4;
-    t.sgn = 1;
-    if (m == MoeMm::F16) { t.tm = 64; t.tn = 32; t.half = true; }
-    else { t.tm = 64; t.tn = 64; t.half = false; }
+    t.mpp = use_mpp;
+    if (use_mpp) {
+        t.sgm = 4;
+        t.sgn = 1;
+        t.tm = 64;
+        t.tn = 64;
+        if (m == MoeMm::F16) {
+            t.half = true;
+            t.tk = 64;
+        } else {
+            t.half = false;
+            t.tk = 32;
+        }
+    } else {
+        t.tk = 32;
+        if (m == MoeMm::F16) {
+            t.tm = 64;
+            t.tn = 32;
+            t.sgm = 4;
+            t.sgn = 1;
+            t.half = true;
+        } else {
+            t.tm = 64;
+            t.tn = 64;
+            t.sgm = 4;
+            t.sgn = 2;
+            t.half = false;
+        }
+    }
     return t;
 }
 
@@ -309,7 +333,14 @@ struct Forward::Impl {
     mtl::Buffer plan, logits_b, argmax_b, badflag;
     uint32_t bad_reported = 0;        // how much of badflag the caller has already been told about
     std::string nonfinite_check();    // "" or the `nonfinite` sentinel for what this window added
-    mtl::Buffer eng_rows, eng_valid, eng_any, eng_r, eng_kv, eng_dot, eng_gate, eng_delta;
+    static constexpr int kEngramSlots = 4;
+    mtl::Buffer eng_rows[kEngramSlots], eng_valid[kEngramSlots], eng_any[kEngramSlots];
+    mtl::Buffer eng_r, eng_kv, eng_dot, eng_gate, eng_delta;
+    bool use_mpp = false;
+    bool in_full_window = false;
+    uint64_t moe_mpp_hits = 0, moe_sg_hits = 0;
+    uint64_t decode_windows = 0, decode_cbs = 0, eng_slot_hits = 0, moe_cuts = 0;
+    uint64_t pf_pr_seen = 0, pf_pr_dropped = 0;
     MoeSlots slots;
     // prefill: its own plan and buffer, so a decode window keeps the tighter g_max = T * topk and its MoE
     // dispatches launch only as many group thread groups as that plan needs.
@@ -410,7 +441,7 @@ struct Forward::Impl {
         auto it = moemm_.find(k);
         if (it == moemm_.end()) {
             const MoeMm md = moe_mm_mode();
-            const strata::hy4_flash::MoeMmTile t = moe_mm_tile(md);
+            const strata::hy4_flash::MoeMmTile t = moe_mm_tile(md, use_mpp);
             // one running sum unless the mode asks for a sum per K step
             mtl::Constants c;
             if (md != MoeMm::F32x2) c.i(60, 1);
@@ -585,7 +616,15 @@ struct Forward::Impl {
     bool split = false, big_in = false;     ///< two scratch sets; the prompt's is the one in the members now
     std::vector<mtl::Buffer> big;           ///< the set that is NOT in the members
     std::vector<mtl::Buffer*> scratch_ptrs() {
-        return {&swa_stage, &hcA, &hcB, &hc_eng, &hc_mid, &flat, &mixes_a, &mixes_f, &pre_a, &post_a, &pre_f, &post_f, &cur, &anorm, &fnorm, &fout, &q_resid, &qb, &Q, &qpe, &kpe, &attn_o, &kqv, &gproj, &gated, &attn_y, &attn_out, &kvp, &kvn, &sc, &pos_b, &rope_pos, &ik, &iv, &ig, &iq, &iwraw, &iw, &score, &sel, &nsel, &mlogits, &ids, &rw, &pred, &pred2, &rdown, &xp, &hbuf, &hp, &ye, &mlat, &upo, &shg, &shu, &sha, &sho, &ffn_sum, &dg, &du, &da, &eng_rows, &eng_valid, &eng_any, &eng_r, &eng_kv, &eng_dot, &eng_gate, &eng_delta};
+        return {&swa_stage, &hcA, &hcB, &hc_eng, &hc_mid, &flat, &mixes_a, &mixes_f, &pre_a, &post_a, &pre_f, &post_f,
+                &cur, &anorm, &fnorm, &fout, &q_resid, &qb, &Q, &qpe, &kpe, &attn_o, &kqv, &gproj, &gated, &attn_y,
+                &attn_out, &kvp, &kvn, &sc, &pos_b, &rope_pos, &ik, &iv, &ig, &iq, &iwraw, &iw, &score, &sel, &nsel,
+                &mlogits, &ids, &rw, &pred, &pred2, &rdown, &xp, &hbuf, &hp, &ye, &mlat, &upo, &shg, &shu, &sha, &sho,
+                &ffn_sum, &dg, &du, &da,
+                &eng_rows[0], &eng_rows[1], &eng_rows[2], &eng_rows[3],
+                &eng_valid[0], &eng_valid[1], &eng_valid[2], &eng_valid[3],
+                &eng_any[0], &eng_any[1], &eng_any[2], &eng_any[3],
+                &eng_r, &eng_kv, &eng_dot, &eng_gate, &eng_delta};
     }
     static bool scratch_split_on() {
         const char* e = std::getenv("HY4_FLASH_SCRATCH_SPLIT");
@@ -600,7 +639,8 @@ struct Forward::Impl {
     void clamp_pools(int p0_);
     void at_cut(int s);
     std::string prepare_window(const int32_t* all_tokens, int p0_, int T, bool need_engram);
-    std::string engram_rows_for(int block_id, int T);
+    int engram_slot(const BW& b, int T) const;
+    std::string engram_rows_for(int block_id, int T, int slot = 0);
     std::string embed_window(const int32_t* all_tokens, int T);
     void dump_block(const BW& b, int T, Dump* dump, const Inject& inj, const mtl::Buffer& in, const mtl::Buffer& out);
 };
@@ -667,7 +707,21 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
     if (!mut.none)
         std::fprintf(stdout, "strata_hy4_flash_metal: MUTATED BUILD, HY4_FLASH_MUT=%s - this run is the third gate's negative "
                              "control and its output is WRONG ON PURPOSE (goal §1)\n", mut.name.c_str());
-    lib = cx->compile(strata_hy4_flash_metal::hy4_flash_kernel_files(), strata_hy4_flash_metal::hy4_flash_prelude(), false);
+    use_mpp = strata_hy4_flash_metal::prefill_moe_mm_on() && probe_moe_mpp(*cx);
+    {
+        std::string why;
+        lib = cx->compile_try(strata_hy4_flash_metal::hy4_flash_kernel_files(use_mpp),
+                              strata_hy4_flash_metal::hy4_flash_prelude(), false, &why);
+        if (lib < 0 && use_mpp) {
+            std::fprintf(stderr, "strata_hy4_flash_metal: Metal 4 MPP compile unavailable (%s); falling back to simdgroup_matrix\n",
+                         why.c_str());
+            use_mpp = false;
+            lib = cx->compile(strata_hy4_flash_metal::hy4_flash_kernel_files(false),
+                              strata_hy4_flash_metal::hy4_flash_prelude(), false);
+        } else if (lib < 0) {
+            return "MSL compile failed: " + why;
+        }
+    }
     p_rms_w = cx->pipeline(lib, "hy4_flash_rmsnorm", mtl::Constants().b(40, true));
     p_rms_nw = cx->pipeline(lib, "hy4_flash_rmsnorm", mtl::Constants().b(40, false));
     p_rms_part = cx->pipeline(lib, "hy4_flash_rms_part");
@@ -934,9 +988,13 @@ void Forward::Impl::alloc_scratch(int Tm, int as, int ms, const std::function<mt
         du = f32((size_t) Tm * m->geo.dense_ff);
         da = f32((size_t) Tm * m->geo.dense_ff);
     }
-    eng_rows = get(std::max<size_t>(16, (size_t) Tm * (size_t) cols * (m->engram_row_bytes != 0 ? m->engram_row_bytes : 1)));
-    eng_valid = f32((size_t) Tm * cols);
-    eng_any = f32((size_t) Tm);
+    for (int es = 0; es < kEngramSlots; ++es) {
+        const int rows_es = es == 0 ? Tm : std::min(Tm, Forward::kMaxWindow);
+        eng_rows[es] = get(std::max<size_t>(16, (size_t) rows_es * (size_t) cols *
+                                                    (m->engram_row_bytes != 0 ? m->engram_row_bytes : 1)));
+        eng_valid[es] = f32((size_t) rows_es * cols);
+        eng_any[es] = f32((size_t) rows_es);
+    }
     eng_r = f32((size_t) Tm * m->geo.engram_lookup_dim());
     eng_kv = f32((size_t) Tm * (hc + 1) * n_embd);
     eng_dot = f32((size_t) Tm * hc);
@@ -1003,7 +1061,8 @@ std::string Forward::Impl::alloc() {
         pplan = cx->alloc(4 * pslots.buf.size());
         if (moe_mm_mode() != MoeMm::Off) {
             // the tile lists and their grids: (sub-batch, chunk), worst case tiles each, (x, y, z) per kind
-            const int tm = moe_mm_tile(moe_mm_mode()).tm;
+            const strata::hy4_flash::MoeMmTile mmt = moe_mm_tile(moe_mm_mode(), use_mpp);
+            const int tm = mmt.tm;
             mm_cap = MoeMmF32::tile_cap(pslots.g_max, pslots.n_entry, tm);
             mm_slots = pslots.subs_for((uint32_t) tcap) * pslots.n_chunk;
             mm_tiles = cx->alloc(4ull * 2 * mm_cap * mm_slots);
@@ -1028,10 +1087,10 @@ std::string Forward::Impl::alloc() {
                              std::to_string(std::min(msub, pf.moe_sub))
                        : " (a layer the GEMM does not cover keeps the GEMV sub-batch)";
             std::fprintf(stderr,
-                         "  prefill moe    grouped GEMM %s: tile %dx%d, sub-batch %d of %d, %u tiles a (sub-batch, "
+                         "  prefill moe    grouped GEMM %s (%s): tile %dx%dx%d, sub-batch %d of %d, %u tiles a (sub-batch, "
                          "chunk) list\n                 scratch h %.0f + ye %.0f MB, lists + grids %.2f MB%s\n",
-                        strata_hy4_flash_metal::prefill_moe_mm_name(), tm,
-                        moe_mm_tile(moe_mm_mode()).tn, msub, tcap, mm_cap,
+                        strata_hy4_flash_metal::prefill_moe_mm_name(), use_mpp ? "Metal4 MPP" : "simdgroup_matrix",
+                        tm, mmt.tn, mmt.tk, msub, tcap, mm_cap,
                         (double) (ent * expert_ff * 4) / 1e6, (double) (ent * latent * 4) / 1e6,
                         (double) (mm_tiles.bytes + mm_ind.bytes) / 1e6,
                         saved.c_str());
@@ -1063,13 +1122,14 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
     // ---- Engram, BEFORE the attention pre-mix
     if (b.engram_table >= 0) {
         const int cols = m->geo.engram_heads;
+        const int eslot = engram_slot(b, T);
         {
             mtl::Dispatch d;
             d.p = &p_eng_rows;
             EngramRowArgs a{(uint32_t) m->geo.engram_head_dim, (uint32_t) cols, m->engram_row_bytes,
                             (uint32_t) m->geo.engram_lookup_dim(), kEngramEps, m->engram_type};
-            d.args = {mtl::Arg::B(eng_rows), mtl::Arg::B(m->dense, b.t[W_E_LOOK]->offset), mtl::Arg::B(eng_valid),
-                      mtl::Arg::B(eng_r), mtl::Arg::V(a)};
+            d.args = {mtl::Arg::B(eng_rows[eslot]), mtl::Arg::B(m->dense, b.t[W_E_LOOK]->offset),
+                      mtl::Arg::B(eng_valid[eslot]), mtl::Arg::B(eng_r), mtl::Arg::V(a)};
             d.grid[0] = uT * (uint32_t) cols;
             d.tg[0] = 256;
             mtl::require_fit(d, "hy4_flash_engram_rows");
@@ -1103,7 +1163,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             mtl::Dispatch d;
             d.p = &p_eng_delta;
             d.args = {mtl::Arg::B(x_in), mtl::Arg::B(eng_kv), mtl::Arg::B(m->dense, b.t[W_E_GAMMA]->offset),
-                      mtl::Arg::B(m->dense, b.t[W_E_HCS]->offset), mtl::Arg::B(eng_gate), mtl::Arg::B(eng_any),
+                      mtl::Arg::B(m->dense, b.t[W_E_HCS]->offset), mtl::Arg::B(eng_gate), mtl::Arg::B(eng_any[eslot]),
                       mtl::Arg::B(eng_delta), mtl::Arg::B(hc_eng), mtl::Arg::V(ea)};
             d.grid[0] = (uint32_t) hc;
             d.grid[1] = uT;
@@ -1430,10 +1490,14 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             mtl::require_fit(d, "hy4_flash_router");
             ds.push_back(d);
         }
+        // When every expert of every ordinal is resident in RAM (`m->stream.complete()`), SSD read-ahead (`pred`/
+        // `pred2` router GEMVs) and the two-half MoE split (`kMoeSplitDefault=2`) do pure overhead with zero SSD
+        // misses to overlap; skip both cleanly.
+        const bool full_res = m->stream.complete();
         // the next ordinal's router on THIS ordinal's FFN input: the read-ahead's prediction.  Not in a
         // prefill chunk: `ExpertStream::at_layer`'s prompt path streams the WHOLE next layer in rather than a
         // predicted top-k, so the prediction would be computed and thrown away.
-        if (prefetch_enabled() && T <= Forward::kMaxWindow && b.ordinal + 1 < m->stream.n_layers()) {
+        if (!full_res && prefetch_enabled() && T <= Forward::kMaxWindow && b.ordinal + 1 < m->stream.n_layers()) {
             const BW* nb = nullptr;
             for (const BW& c : blk)
                 if (c.ordinal == b.ordinal + 1) nb = &c;
@@ -1457,8 +1521,8 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         }
         cuts.push_back((int) ds.size());
         cut_block.push_back(b.id);
-        // the MoE split (moe_split_min): decided here, from T alone, so the encoder and at_cut agree
-        const bool split = moe_split_min() > 0 && T >= moe_split_min() && T <= Forward::kMaxWindow &&
+        // the MoE split (moe_split_min): decided here, from T + residency alone, so the encoder and at_cut agree
+        const bool split = !full_res && moe_split_min() > 0 && T >= moe_split_min() && T <= Forward::kMaxWindow &&
                            plan_of(T).subs_for(uT) == 1;
         cut_role.push_back(split ? 1 : 0);
 
@@ -1597,6 +1661,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                     const size_t to = 4ull * 2 * mm_cap * ((size_t) s * ps.n_chunk + c);
                     const size_t n0 = ds.size();
                     mm.append_gu(ds, a, m->stream.chunk((int) c), pb, mm_tiles, rdown, xo_in, hbuf, to);
+                    if (ds.size() > n0) (use_mpp ? moe_mpp_hits : moe_sg_hits)++;
                     mm_ind_at(c, 0, n0);
                 }
                 relax_after(ds, at, kOverlapMoeGu);
@@ -1611,6 +1676,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                     const size_t to = 4ull * 2 * mm_cap * ((size_t) s * ps.n_chunk + c);
                     const size_t n0 = ds.size();
                     mm.append_down(ds, a, m->stream.chunk((int) c), pb, mm_tiles, hbuf, ye, to);
+                    if (ds.size() > n0) (use_mpp ? moe_mpp_hits : moe_sg_hits)++;
                     mm_ind_at(c, 1, n0);
                 }
                 relax_after(ds, at, kOverlapMoeDown);
@@ -1716,6 +1782,7 @@ void Forward::Impl::clamp_pools(int p0_) {
 // ---- the host's turn -----------------------------------------------------------------------------------------------
 void Forward::Impl::at_cut(int s) {
     const double t0 = mtl::now_s();
+    moe_cuts++;
     if (cut_role[(size_t) s] == 2) {   // the split layer's second cut: wait for its late experts, then read ahead
         m->stream.finish_layer();
         tm.host_cut_ms += (mtl::now_s() - t0) * 1e3;
@@ -1806,7 +1873,8 @@ void Forward::Impl::at_cut(int s) {
                 w[(size_t) t * topk + k] = w[(size_t) t * topk + k] / den * m->geo.routed_scale;
         }
     }
-    const float* pr = prefetch_enabled() ? pred.as<float>() : nullptr;
+    const bool full_res = m->stream.complete();
+    const float* pr = (!full_res && prefetch_enabled()) ? pred.as<float>() : nullptr;
     if (pr != nullptr && !predicted.empty() && o + 1 < m->stream.n_layers()) {
         // the top-k of the prediction, the same rule the stream's read-ahead uses
         const size_t at = (size_t) (o + 1) * n_tok * topk;
@@ -1856,7 +1924,7 @@ void Forward::Impl::at_cut(int s) {
     }
     // the prefill GEMM's tile lists and grids, for the layer this cut is about to release
     if (mm_active(o, n_tok, std::min(ps.n_chunk, (uint32_t) std::max(1, m->stream.n_chunks())))) {
-        const int tm = moe_mm_tile(moe_mm_mode()).tm;
+        const int tm = moe_mm_tile(moe_mm_mode(), use_mpp).tm;
         for (uint32_t s = 0; s < ps.subs_for((uint32_t) n_tok); ++s)
             for (uint32_t c = 0; c < ps.n_chunk; ++c) {
                 const size_t slot = (size_t) s * ps.n_chunk + c;
@@ -1899,6 +1967,14 @@ void Forward::Impl::at_cut(int s) {
                     x[1] = h == 0 ? res : total - res;
                     x[2] = 1;
                 }
+        }
+    }
+    if (in_full_window && !pr_in_chunk && l + 1 < (int) blk.size()) {
+        const BW& nb = blk[(size_t) (l + 1)];
+        if (nb.engram_table >= 0 && nb.engram_table < kEngramSlots) {
+            if (const std::string ee = engram_rows_for(nb.id, n_tok, engram_slot(nb, n_tok));
+                !ee.empty() && cut_err.empty())
+                cut_err = ee;
         }
     }
     tm.host_cut_ms += (mtl::now_s() - t0) * 1e3;
@@ -2316,9 +2392,13 @@ namespace {
 void cut_tramp(void* u, int s) { ((Forward::Impl*) u)->at_cut(s); }
 }  // namespace
 
-/// The window's Engram rows and validity into the shared buffers the kernels read.  One window is one command
-/// buffer per Engram block (the four tables would otherwise overwrite each other's rows), which `window` handles.
-std::string Forward::Impl::engram_rows_for(int block_id, int T) {
+int Forward::Impl::engram_slot(const BW& b, int T) const {
+    return (T <= Forward::kMaxWindow && b.engram_table >= 0 && b.engram_table < kEngramSlots) ? b.engram_table : 0;
+}
+
+/// The window's Engram rows and validity into slot `slot` of the per-table Engram buffers (`eng_rows[4]`).
+/// Separate per-table slots eliminate 4 of 5 synchronous CB flushes per decode step!
+std::string Forward::Impl::engram_rows_for(int block_id, int T, int slot) {
     std::string err;
     const double t0 = mtl::now_s();
     const uint8_t* rows = eng.join(block_id, err);
@@ -2327,10 +2407,10 @@ std::string Forward::Impl::engram_rows_for(int block_id, int T) {
     else tm.engram_wait_ms += ms;
     if (rows == nullptr) return "Engram block " + std::to_string(block_id) + ": " + err;
     const uint64_t cols = eng.rows_per_token();
-    std::memcpy(eng_rows.ptr, rows, (size_t) T * cols * eng.row_bytes());
+    std::memcpy(eng_rows[slot].ptr, rows, (size_t) T * cols * eng.row_bytes());
     const float* v = eng.valid(block_id);
-    std::memcpy(eng_valid.ptr, v, (size_t) T * cols * 4);
-    float* any = eng_any.as<float>();
+    std::memcpy(eng_valid[slot].ptr, v, (size_t) T * cols * 4);
+    float* any = eng_any[slot].as<float>();
     for (int t = 0; t < T; ++t) {
         float s = 0;
         for (uint64_t c = 0; c < cols; ++c) s += v[(size_t) t * cols + c];
@@ -2392,8 +2472,8 @@ void Forward::Impl::prune_barriers(std::vector<mtl::Dispatch>& ds, const std::ve
     if (!prune_on()) return;
     auto key = [](const mtl::Buffer* b) -> const void* { return b->chunks ? (const void*) b->chunks.get() : b->handle; };
     if (ro_keys.empty()) {   // here, not at alloc(): the arena is built after the forward's buffers
-        // mm_tiles / mm_ind are written by the HOST at the cut and only read by the GPU, like plan and moe_ind
-        for (const mtl::Buffer* b : {&m->dense, &plan, &plan_b, &moe_ind, &mm_tiles, &mm_ind})
+        // mm_tiles / mm_ind / pplan are written by the HOST at the cut and only read by the GPU, like plan and moe_ind
+        for (const mtl::Buffer* b : {&m->dense, &plan, &plan_b, &pplan, &moe_ind, &mm_tiles, &mm_ind})
             if (b->ptr != nullptr) ro_keys.push_back(key(b));   // mm_* exist only with the GEMM on
         for (int c = 0; c < m->stream.n_chunks(); ++c) ro_keys.push_back(key(&m->stream.chunk(c)));
     }
@@ -2415,12 +2495,14 @@ void Forward::Impl::prune_barriers(std::vector<mtl::Dispatch>& ds, const std::ve
         if (boundary) { live = mine; continue; }
         if (!ds[i].barrier) { live.insert(live.end(), mine.begin(), mine.end()); continue; }
         ++pr_seen;
+        if (pr_in_chunk) ++pf_pr_seen;
         bool clash = false;
         for (const void* k : mine)
             if (std::find(live.begin(), live.end(), k) != live.end()) { clash = true; break; }
         if (clash) { live = mine; continue; }
         ds[i].barrier = false;
         ++pr_dropped;
+        if (pr_in_chunk) ++pf_pr_dropped;
         live.insert(live.end(), mine.begin(), mine.end());
     }
     static int calls = 0;
@@ -2462,12 +2544,18 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
     // never swapped by value - the pointers are.
     const mtl::Buffer* in = &im.hcA;
     const mtl::Buffer* out = &im.hcB;
+    struct InFullWindow {
+        bool& f;
+        ~InFullWindow() { f = false; }
+    } in_win{im.in_full_window};
+    im.in_full_window = true;
     auto flush = [&]() -> std::string {
         if (ds.empty()) return {};
         im.prune_barriers(ds, cuts, im.cut_wait);
         const double t0 = mtl::now_s();
         im.tm.gpu_ms += im.cx->run_graph_seg(ds, cuts, im.cut_wait, cut_tramp, &im) * 1e3;
         im.tm.wall_ms += (mtl::now_s() - t0) * 1e3;
+        im.decode_cbs++;
         ds.clear();
         cuts.clear();
         im.cut_block.clear();
@@ -2478,15 +2566,24 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
     for (size_t l = 0; l < im.blk.size(); ++l) {
         const Impl::BW& b = im.blk[l];
         if (b.engram_table >= 0) {
-            // one Engram block's rows at a time in the shared buffer, so what is already encoded runs first
-            if (const std::string e = flush(); !e.empty()) return e;
-            if (const std::string e = im.engram_rows_for(b.id, T); !e.empty()) return e;
+            if (b.engram_table >= Impl::kEngramSlots) {
+                if (const std::string e = flush(); !e.empty()) return e;
+                if (const std::string e = im.engram_rows_for(b.id, T, 0); !e.empty()) return e;
+            } else if (l == 0 || im.blk[l - 1].ordinal < 0) {
+                // First Engram block (preceded by dense block 0): join into its own slot without flushing a CB.
+                if (const std::string e = im.engram_rows_for(b.id, T, im.engram_slot(b, T)); !e.empty()) return e;
+                im.eng_slot_hits++;
+            } else {
+                // Engram blocks 11/21/31 (preceded by MoE blocks 10/20/30): joined lazily in at_cut(l-1) into eng_rows[slot]!
+                im.eng_slot_hits++;
+            }
         }
         im.encode_block(ds, cuts, b, *in, *out, T, false);
         std::swap(in, out);
     }
     im.encode_head(ds, *in, 0, T);
     if (const std::string e = flush(); !e.empty()) return e;
+    im.decode_windows++;
     // The cache is written; the flag is readable now and not before.
     if (const std::string e = im.nonfinite_check(); !e.empty()) return e;
     std::memcpy(im.last_log.data(), im.logits_b.as<float>() + (size_t) (T - 1) * (size_t) im.vocab,
@@ -2590,6 +2687,7 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
         im.cut_wait.clear();
         im.cut_role.clear();
         im.encode_block(ds, cuts, b, *in, *out, T, want_dump);
+        im.prune_barriers(ds, cuts, im.cut_wait);
         im.tm.pf_encode_ms += (mtl::now_s() - t_enc) * 1e3;
         const double g = im.cx->run_graph_seg(ds, cuts, im.cut_wait, cut_tramp, &im) * 1e3;
         im.tm.pf_gpu_ms += g;
@@ -2795,7 +2893,7 @@ std::string Forward::block_window(int L, const int32_t* all_tokens, int p0, int 
     im.inj = &inj;
     if (const std::string e = im.prepare_window(all_tokens, p0, T, b.engram_table >= 0); !e.empty()) return e;
     if (b.engram_table >= 0)
-        if (const std::string e = im.engram_rows_for(b.id, T); !e.empty()) return e;
+        if (const std::string e = im.engram_rows_for(b.id, T, im.engram_slot(b, T)); !e.empty()) return e;
     if (inj.hc != nullptr) std::memcpy(im.hcA.ptr, inj.hc, 4 * (size_t) T * (size_t) im.hcw);
     if (inj.sel != nullptr && inj.n_sel != nullptr) {
         std::memcpy(im.sel.ptr, inj.sel, 4 * (size_t) T * (size_t) kSelCap);
@@ -2837,6 +2935,45 @@ std::string Forward::head_window(const float* hc_in, int T, Dump* dump) {
         dump->add("result_output", "f32", {im.vocab}, 2, im.logits_b.ptr, 4 * (size_t) im.vocab, T);
     }
     return {};
+}
+
+bool Forward::using_mpp() const { return im_ != nullptr && im_->use_mpp; }
+
+void Forward::print_active_features(int dfly_rv) const {
+    if (im_ == nullptr) return;
+    const Impl& im = *im_;
+    const MoeMm md = moe_mm_mode();
+    const strata::hy4_flash::MoeMmTile mmt = moe_mm_tile(md, im.use_mpp);
+    const char* dense_mm_str = !prefill_mm_enabled() ? "0" : (prefill_mm_half() ? "half" : "f32");
+    const bool embd_res = im.m != nullptr && im.m->on_file.find("token_embd.weight") == im.m->on_file.end();
+    const bool arena_full = im.m != nullptr && im.m->stream.complete();
+    const int arena_slots = im.m != nullptr ? im.m->stream.n_slots() : 0;
+    const int arena_need = im.m != nullptr ? im.m->stream.n_layers() * im.m->stream.n_experts() : 0;
+    std::fprintf(stderr,
+                 "HY4_FLASH_ACTIVE_FEATURES device=\"%s\" metal4=%d mpp=%d moe_mm=%s moe_tk=%d moe_tn=%d "
+                 "dense_mm=%s eng_rows_slots=%d prune_pf=%d iq_tab=1 embd_res=%d dfly_rv=%d "
+                 "arena_full=%d arena_slots=%d/%d\n",
+                 im.cx->device_name().c_str(), im.cx->supports_metal4() ? 1 : 0, im.use_mpp ? 1 : 0,
+                 strata_hy4_flash_metal::prefill_moe_mm_name(), md == MoeMm::Off ? 0 : mmt.tk,
+                 md == MoeMm::Off ? 0 : mmt.tn, dense_mm_str, Impl::kEngramSlots, prune_on() ? 1 : 0,
+                 embd_res ? 1 : 0, dfly_rv, arena_full ? 1 : 0, arena_slots, arena_need);
+}
+
+void Forward::print_dispatch_stats(uint64_t dfly_topn_hits, uint64_t dfly_cand_hits) const {
+    if (im_ == nullptr) return;
+    const Impl& im = *im_;
+    const uint64_t dm_tot = DenseMmCounters::total().load(std::memory_order_relaxed);
+    const uint64_t dm_half = DenseMmCounters::half().load(std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "HY4_FLASH_DISPATCH_STATS mpp_moe_hits=%llu sg_moe_hits=%llu dense_mm_hits=%llu "
+                 "dense_mm_half_hits=%llu decode_windows=%llu decode_cbs=%llu moe_cuts=%llu eng_slot_hits=%llu "
+                 "pf_barriers_dropped=%llu/%llu dfly_topn_hits=%llu dfly_cand_hits=%llu\n",
+                 (unsigned long long) im.moe_mpp_hits, (unsigned long long) im.moe_sg_hits,
+                 (unsigned long long) dm_tot, (unsigned long long) dm_half,
+                 (unsigned long long) im.decode_windows, (unsigned long long) im.decode_cbs,
+                 (unsigned long long) im.moe_cuts, (unsigned long long) im.eng_slot_hits,
+                 (unsigned long long) im.pf_pr_dropped, (unsigned long long) im.pf_pr_seen,
+                 (unsigned long long) dfly_topn_hits, (unsigned long long) dfly_cand_hits);
 }
 
 }  // namespace strata::hy4_flash
