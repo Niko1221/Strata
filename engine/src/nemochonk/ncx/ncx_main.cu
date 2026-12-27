@@ -364,7 +364,7 @@ struct Tier {
     bool direct_pin = false;      // true when 100% of experts reside in VRAM hot slots + device-mapped pinned RAM (unlocks hipGraph!)
     std::vector<int64_t> pin_off; // global expert -> offset in h_pin (-1 not pinned)
     uint64_t pin_bytes = 0;
-    std::vector<uint8_t> h_pageable;   // stable ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
+    std::unique_ptr<uint8_t[]> h_pageable;   // stable uninitialized ordinary-pageable slabs; never resized after setup or while CPU jobs can refer to them
     std::vector<int64_t> pageable_off; // global expert -> offset in h_pageable (-1 not pageable; empty when the tier is off or setup failed)
     uint64_t pageable_bytes = 0;
     uint64_t hits = 0, misses = 0, fetch_bytes = 0, ssd_reads = 0, scratch_fetch = 0, cpu_expert_calls = 0;
@@ -3838,8 +3838,7 @@ void Engine::setup_experts() {
                         pageable.push_back(g);
                     }
                     if (off > 0) {
-                        std::vector<uint8_t> data;
-                        data.resize((size_t)off);
+                        std::unique_ptr<uint8_t[]> data(new uint8_t[(size_t)off]);  // uninitialized: pread_expert overwrites every slab without zero-faulting 2+ GiB
                         // P27: sort disk reads by ascending file offset for sequential NVMe/SSD streaming
                         std::sort(pageable.begin(), pageable.end(), [&](int a, int b) {
                             return pack.experts[(size_t)a].off < pack.experts[(size_t)b].off;
@@ -3858,7 +3857,7 @@ void Engine::setup_experts() {
                                     for (size_t i = i0; i < i1; ++i) {
                                         const int g = pageable[i];
                                         const ncx::Expert& x = pack.experts[(size_t)g];
-                                        if (!pack.pread_expert(x, data.data() + offsets[(size_t)g])) {
+                                        if (!pack.pread_expert(x, data.get() + offsets[(size_t)g])) {
                                             read_ok.store(false, std::memory_order_relaxed);
                                             return;
                                         }
@@ -3870,7 +3869,7 @@ void Engine::setup_experts() {
                             std::fprintf(stderr, "[ncx] pageable RAM tier: pack read failed; all of its experts remain on PACK\n");
                         } else {
                             tier.pageable_off.swap(offsets);
-                            tier.h_pageable.swap(data);
+                            tier.h_pageable = std::move(data);
                             tier.pageable_bytes = off;
                         }
                     }
@@ -3999,7 +3998,7 @@ void Engine::setup_experts() {
                     if (!tier.pin_off.empty() && tier.pin_off[(size_t)g] >= 0) {
                         CK(cudaMemcpyAsync(d_tmp, tier.h_pin + tier.pin_off[(size_t)g] + x.w2off, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
                     } else if (!tier.pageable_off.empty() && tier.pageable_off[(size_t)g] >= 0) {
-                        std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g] + x.w2off, x.w2_raw_bytes);
+                        std::memcpy(hb, tier.h_pageable.get() + tier.pageable_off[(size_t)g] + x.w2off, x.w2_raw_bytes);
                         CK(cudaMemcpyAsync(d_tmp, hb, x.w2_raw_bytes, cudaMemcpyHostToDevice, st));
                     } else {
                         if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "colw2 pool expert read failed\n"); std::exit(8); }
@@ -4802,7 +4801,7 @@ void Engine::fetch_prefill_readahead_gs(const int* gs, const int* slots, int cou
         j.dst = tier.h_stage + (size_t)si * tier.slot_bytes;
         j.bytes = x.bytes;
         if (home == HOME_PACK) { j.pack = &pack; j.exp = &x; j.off = x.off; ++tier.ssd_reads; }
-        else j.src = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
+        else j.src = tier.h_pageable.get() + tier.pageable_off[(size_t)g];
         if (!pp_read_pool) pp_read_pool.reset(new PPReadPool);
         pp_read_pool->submit(&j);
         ++outstanding;
@@ -5227,7 +5226,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
             CK(cudaMemcpy(tier.d_pool + tier.slot_off[(size_t)slot], tmp.data(), x.bytes, cudaMemcpyHostToDevice));
         } else {
             // cudaMemcpy accepts ordinary pageable and mapped PACK sources and performs its own driver staging.
-            const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
+            const uint8_t* src = home == HOME_PAGEABLE ? tier.h_pageable.get() + tier.pageable_off[(size_t)g]
                                                        : pack.map + x.off;
             CK(cudaMemcpy(tier.d_pool + tier.slot_off[(size_t)slot], src, x.bytes, cudaMemcpyHostToDevice));
         }
@@ -5238,7 +5237,7 @@ void Engine::fetch_expert(int g, int slot, cudaStream_t cs) {
     tier.stage_cur = (tier.stage_cur + 1) % Tier::NSTAGE;
     if (tier.stage_used[si]) CK(cudaEventSynchronize(tier.stage_ev[si]));  // the previous H2D must finish before this pinned slot is overwritten
     uint8_t* hb = tier.h_stage + (size_t)si * tier.slot_bytes;
-    if (home == HOME_PAGEABLE) std::memcpy(hb, tier.h_pageable.data() + tier.pageable_off[(size_t)g], x.bytes);
+    if (home == HOME_PAGEABLE) std::memcpy(hb, tier.h_pageable.get() + tier.pageable_off[(size_t)g], x.bytes);
     else if (!pack.pread_expert(x, hb)) { std::fprintf(stderr, "expert read failed\n"); std::exit(8); }
     expert_h2d(slot, hb, x.bytes, cs);
     CK(cudaEventRecord(tier.stage_ev[si], cs));
@@ -5285,7 +5284,7 @@ void Engine::fetch_prefill_readahead(const int* experts, int count, int base_g, 
         j.dst = tier.h_stage + (size_t)si * tier.slot_bytes;
         j.bytes = x.bytes;
         if (home == HOME_PACK) { j.pack = &pack; j.exp = &x; j.off = x.off; ++tier.ssd_reads; }
-        else j.src = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
+        else j.src = tier.h_pageable.get() + tier.pageable_off[(size_t)g];
         if (!pp_read_pool) pp_read_pool.reset(new PPReadPool);
         pp_read_pool->submit(&j);
         ++outstanding;
@@ -5626,15 +5625,16 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     std::vector<int> resident, missing, cpu_list;
     if (use_cpu && async_promo) {
         std::vector<int> non_pinned, pinned_miss;
-        for (int e = 0; e < NEXP; ++e) {
-            if (by_e[(size_t)e].empty()) continue;
+        for (int e : pp.touched) {
             const int g = base_g + e;
             if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
             if (source_home(g) == HOME_PINNED) pinned_miss.push_back(e);
             else non_pinned.push_back(e);
         }
-        // Coldest misses compute in place on CPU (zero PCIe stall); overflow hottest misses (if any) go to GPU copy+compute.
+        // Coldest 1-token misses compute in place on CPU (zero PCIe stall); multi-token shared misses go to GPU dedup.
         std::sort(pinned_miss.begin(), pinned_miss.end(), [&](int a, int b) {
+            const size_t ca = by_e[(size_t)a].size(), cb = by_e[(size_t)b].size();
+            if (ca != cb) return ca < cb;
             return tier.heat[(size_t)(base_g + a)] < tier.heat[(size_t)(base_g + b)];
         });
         for (int e : non_pinned) {
@@ -5730,7 +5730,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const ncx::Expert& x = pack.experts[(size_t)g];
             const TierHome home = source_home(g);
             const uint8_t* slab = home == HOME_PINNED ? tier.h_pin + tier.pin_off[(size_t)g]
-                                  : home == HOME_PAGEABLE ? tier.h_pageable.data() + tier.pageable_off[(size_t)g]
+                                  : home == HOME_PAGEABLE ? tier.h_pageable.get() + tier.pageable_off[(size_t)g]
                                                           : pack.map + x.off;
             if (home == HOME_PACK) {
                 ++tier.ssd_reads;
