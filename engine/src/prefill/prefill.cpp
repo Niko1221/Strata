@@ -4843,14 +4843,22 @@ struct ColdTrace {
     }
 };
 ColdTrace g_cold;
+// Shared experts and QSA can have identical matrix dimensions. Select by role.
+enum class PromptRole { general, kv_or_indexer };
+
+template <PromptRole Role = PromptRole::general>
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+    Gemm::W8A8Scope scope(gm, Role == PromptRole::general);
+#endif
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, X_bf16);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
+template <PromptRole Role = PromptRole::general>
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
@@ -4886,6 +4894,9 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     // hc_bf16_view (w->hc_q8) and STRATA_HC_REQ8 (w->q8_scale) expand into reused scratch buffers;
     // never key the MXFP8 weight cache by a transient scratch address across layers.
     const bool transient_w = (w->hc_q8 != nullptr || w->q8_scale != nullptr);
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+    Gemm::W8A8Scope scope(gm, Role == PromptRole::general);
+#endif
     gm.set_bf16_nocache(transient_w);
     gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
     if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
@@ -6858,11 +6869,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
 #endif
                     if (!kv_cat_done) {
-                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj<PromptRole::kv_or_indexer>(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Kc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaK, (int) T, m.cs);
 #endif
-                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj<PromptRole::kv_or_indexer>(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Vc, kKvW, pass, l, strata::kernels::LoopTarget::kQsaV, (int) T, m.cs);
 #endif
@@ -6873,8 +6884,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on && !kva_state_only) strata::kernels::loop_lora_add(m.mixed, (int) N, m.Qf, kQFull, pass, l, strata::kernels::LoopTarget::kQsaQ, (int) T, m.cs);
 #endif
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    if (!kva_state_only && !(prune_all && l==39) && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj<PromptRole::kv_or_indexer>(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!kva_state_only && !(prune_all && l==39) && !bf16_proj<PromptRole::kv_or_indexer>(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     pt.mark(kPfQsaPrep, cs);
                     if (qsa_fuse_nr()) {
                         const int64_t kv_ld = kv_cat_done ? 2 * kKvW : kKvW;
@@ -11807,11 +11818,11 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     const int32_t* steps_s_dev = m.steps_dev + sl.off * strata::kernels::kStepCount;
                     const int32_t* steps_s_host = m.steps_host.data() + sl.off * strata::kernels::kStepCount;
                     if (!run_hc_read(l, 0, v, R_s, sl.n, nullptr, m.mixed_h, m.mixed_bf, m.mixed_bf_lo, m.inj)) return false;
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, sl.n, v.name("attn_k.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, sl.n, v.name("attn_v.weight"), err)) return false;
+                    if (!native_proj<PromptRole::kv_or_indexer>(m.gemm, wk, m.mixed_h, m.Kc, sl.n, v.name("attn_k.weight"), err)) return false;
+                    if (!native_proj<PromptRole::kv_or_indexer>(m.gemm, wv, m.mixed_h, m.Vc, sl.n, v.name("attn_v.weight"), err)) return false;
                     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, sl.n, v.name("attn_q.weight"), err)) return false;
-                    if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, sl.n, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                    if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, sl.n, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj<PromptRole::kv_or_indexer>(m.gemm, wik, m.mixed_bf, m.idx_raw, sl.n, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                    if (!bf16_proj<PromptRole::kv_or_indexer>(m.gemm, wiq, m.mixed_bf, m.q_idx, sl.n, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (qsa_fuse_nr()) {
                         rms_rope_rows(m.Kc, kKvW, kHeadDim, m.Kc, kKvW, (const float*) wkn->data, sl.n, kNKv, kHeadDim, EPS, sl.pos0, strata::kernels::rope_scaling(), cs);
                     } else {
@@ -13160,11 +13171,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                         pt.mark(kPfQsa, cs);
-                        if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj<PromptRole::kv_or_indexer>(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err, 0, 0, m.mixed_bf)) return false;
+                        if (!native_proj<PromptRole::kv_or_indexer>(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, m.mixed_bf)) return false;
                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        if (!bf16_proj<PromptRole::kv_or_indexer>(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                        if (!bf16_proj<PromptRole::kv_or_indexer>(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (qsa_fuse_nr()) {
                             rms_rope_rows(m.Kc, 512, 256, m.Kc, 512, (const float*) wkn->data, T, 2, 256, EPS, p0, strata::kernels::rope_scaling(), cs);
                         } else {

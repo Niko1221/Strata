@@ -109,6 +109,22 @@ public:
     /// after every rebind (the "scratch free" events are re-armed on the compute stream).  CUDA only.
     bool set_dequant_side(uint16_t* scratch2, std::string& err);
 
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+    // This Gemm belongs to one prefill stream. A scope covers all weight tiles
+    // of a projection without changing the public GEMM signatures or other streams.
+    class W8A8Scope {
+        Gemm& gemm_;
+        bool previous_;
+    public:
+        W8A8Scope(Gemm& g, bool allow) : gemm_(g), previous_(g.allow_w8a8_) {
+            g.allow_w8a8_ = previous_ && allow;
+        }
+        W8A8Scope(const W8A8Scope&) = delete;
+        W8A8Scope& operator=(const W8A8Scope&) = delete;
+        ~W8A8Scope() { gemm_.allow_w8a8_ = previous_; }
+    };
+#endif
+
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
@@ -134,6 +150,9 @@ private:
     int64_t scratch_elems_ = 0;
     void* workspace_ = nullptr;
     bool external_ = false;
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+    bool allow_w8a8_ = true;
+#endif
     // STRATA_DEQUANT_SIDE (set_dequant_side): the second scratch, the side stream and, per scratch, "the dequant
     // landed" (recorded on the side stream) and "the GEMM read it" (recorded on the compute stream); side_cur_ is
     // the scratch the next native() dequantizes into (0: scratch_, 1: side_scratch_)

@@ -1741,7 +1741,8 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             const int64_t n = std::min(rows, N - r0);
             bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-            if (prompt_w8a8(X, scratch_, Y + r0, T, n, K, ldy, i8_buf_, i8_bytes_, (hipStream_t) stream_)) continue;
+            if (allow_w8a8_ &&
+                prompt_w8a8(X, scratch_, Y + r0, T, n, K, ldy, i8_buf_, i8_bytes_, (hipStream_t) stream_)) continue;
 #endif
             f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
         }
@@ -1972,7 +1973,7 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
 #endif
 #if defined(__HIPCC__)
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-    if (f16_io_ && beta == 0.0f && from_native && W == scratch_ &&
+    if (allow_w8a8_ && f16_io_ && beta == 0.0f && from_native && W == scratch_ &&
         prompt_w8a8(X, scratch_, Y, T, N, K, ldy, i8_buf_, i8_bytes_, (hipStream_t) stream_)) return;
 #endif
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
