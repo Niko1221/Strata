@@ -607,6 +607,20 @@ struct DFly2 {
         std::unique_ptr<ExecGraph> exec;
     };
     std::vector<DraftGraphEntry> dgraphs_;
+    size_t dgraph_ws_bytes_ = 0;
+
+    ExecGraph* find_graph(const DraftGraphKey& key, size_t need) {
+        r.ensure_mla_ws(need);
+        // The target and draft share this grow-only buffer. A target
+        // prefill can replace it even when the draft shape is unchanged.
+        if (dgraph_ws_bytes_ != r.mla_ws_bytes) {
+            dgraphs_.clear();
+            dgraph_ws_bytes_ = r.mla_ws_bytes;
+        }
+        for (auto& e : dgraphs_)
+            if (e.key == key) return e.exec.get();
+        return nullptr;
+    }
 #endif
 
     explicit DFly2(Runner& rr) : r(rr), c(rr.c) {}
@@ -1048,10 +1062,7 @@ struct DFly2 {
                 mla_choose_splits(ma, dk.TK[d], dk.S[d], dk.tps[d]);
                 max_ws = std::max(max_ws, mla_workspace_bytes(ma));
             }
-            r.ensure_mla_ws(max_ws);
-            ExecGraph* eg = nullptr;
-            for (auto& e : dgraphs_)
-                if (e.key == dk) { eg = e.exec.get(); break; }
+            ExecGraph* eg = find_graph(dk, max_ws);
             if (!eg) {
                 if (dgraphs_.size() >= 12) { wait(); dgraphs_.clear(); }
                 try {
@@ -1305,10 +1316,7 @@ struct DFly2 {
                 mla_choose_splits(ma, dk.TK[d], dk.S[d], dk.tps[d]);
                 max_ws = std::max(max_ws, mla_workspace_bytes(ma));
             }
-            r.ensure_mla_ws(max_ws);
-            ExecGraph* eg = nullptr;
-            for (auto& e : dgraphs_)
-                if (e.key == dk) { eg = e.exec.get(); break; }
+            ExecGraph* eg = find_graph(dk, max_ws);
             if (!eg) {
                 if (dgraphs_.size() >= 12) { wait(); dgraphs_.clear(); }
                 try {
