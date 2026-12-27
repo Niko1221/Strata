@@ -356,6 +356,7 @@ __global__ void __launch_bounds__(512) hc_reduce_norm_q8_k(
     }
 }
 
+/// Exact scalar stride-512 reduction matching own::rms_norm_k + post_streams (0-ULP bit-exact).
 __global__ void __launch_bounds__(512) post_rms_streams_k(
     const float* __restrict__ y, const float* __restrict__ norm_w,
     const float* __restrict__ residual, const float* __restrict__ post,
@@ -369,17 +370,13 @@ __global__ void __launch_bounds__(512) post_rms_streams_k(
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int n4 = hidden >> 2;
-    const float4* y4 = reinterpret_cast<const float4*>(y);
-    const float4* w4 = norm_w ? reinterpret_cast<const float4*>(norm_w) : nullptr;
-    float4 rv[2];
+    float rv[8];
     float acc = 0.0f;
     int k = 0;
-    for (int i = tid; i < n4; i += 512) {
-        const float4 v = __ldg(y4 + i);
+    for (int c = tid; c < hidden; c += 512) {
+        const float v = __ldg(y + c);
         rv[k++] = v;
-        acc = __fmaf_rn(v.x, v.x, acc); acc = __fmaf_rn(v.y, v.y, acc);
-        acc = __fmaf_rn(v.z, v.z, acc); acc = __fmaf_rn(v.w, v.w, acc);
+        acc = __fmaf_rn(v, v, acc);
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
     acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
@@ -393,31 +390,22 @@ __global__ void __launch_bounds__(512) post_rms_streams_k(
     for (int i = 0; i < 16; ++i) tot = __fadd_rn(tot, s_wsum[i]);
     const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot, (float) hidden), eps)));
     const float p0 = __ldg(post + 0), p1 = __ldg(post + 1), p2 = __ldg(post + 2), p3 = __ldg(post + 3);
-    const float4* r0 = reinterpret_cast<const float4*>(residual);
-    const float4* r1 = reinterpret_cast<const float4*>(residual + hidden);
-    const float4* r2 = reinterpret_cast<const float4*>(residual + 2 * hidden);
-    const float4* r3 = reinterpret_cast<const float4*>(residual + 3 * hidden);
-    float4* o0 = reinterpret_cast<float4*>(out);
-    float4* o1 = reinterpret_cast<float4*>(out + hidden);
-    float4* o2 = reinterpret_cast<float4*>(out + 2 * hidden);
-    float4* o3 = reinterpret_cast<float4*>(out + 3 * hidden);
+    const float* r0 = residual;
+    const float* r1 = residual + hidden;
+    const float* r2 = residual + 2 * hidden;
+    const float* r3 = residual + 3 * hidden;
+    float* o0 = out;
+    float* o1 = out + hidden;
+    float* o2 = out + 2 * hidden;
+    float* o3 = out + 3 * hidden;
     k = 0;
-    for (int i = tid; i < n4; i += 512) {
-        float4 v = rv[k++];
-        v.x = __fmul_rn(v.x, inv); v.y = __fmul_rn(v.y, inv);
-        v.z = __fmul_rn(v.z, inv); v.w = __fmul_rn(v.w, inv);
-        if (w4) {
-            const float4 ww = __ldg(w4 + i);
-            v.x = __fmul_rn(v.x, ww.x); v.y = __fmul_rn(v.y, ww.y);
-            v.z = __fmul_rn(v.z, ww.z); v.w = __fmul_rn(v.w, ww.w);
-        }
-        auto add_s = [](float4 r, float4 yv, float p) {
-            return make_float4(r.x + yv.x * p, r.y + yv.y * p, r.z + yv.z * p, r.w + yv.w * p);
-        };
-        o0[i] = add_s(__ldg(r0 + i), v, p0);
-        o1[i] = add_s(__ldg(r1 + i), v, p1);
-        o2[i] = add_s(__ldg(r2 + i), v, p2);
-        o3[i] = add_s(__ldg(r3 + i), v, p3);
+    for (int c = tid; c < hidden; c += 512) {
+        float v = __fmul_rn(rv[k++], inv);
+        if (norm_w != nullptr) v = __fmul_rn(v, __ldg(norm_w + c));
+        o0[c] = __ldg(r0 + c) + v * p0;
+        o1[c] = __ldg(r1 + c) + v * p1;
+        o2[c] = __ldg(r2 + c) + v * p2;
+        o3[c] = __ldg(r3 + c) + v * p3;
     }
 }
 
@@ -569,9 +557,7 @@ void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const fl
 
 void hc_post_rms(const float* y, const float* norm_w, const float* residual, const float* post,
                  int hidden, int hc, int n_tok, float rms_eps, float* out, void* stream) {
-    const bool ok_fused = n_tok >= 1 && n_tok <= 16 && hc == 4 && (hidden & 3) == 0 && hidden <= 4096 &&
-                          (((reinterpret_cast<std::uintptr_t>(y) | reinterpret_cast<std::uintptr_t>(norm_w) |
-                             reinterpret_cast<std::uintptr_t>(residual) | reinterpret_cast<std::uintptr_t>(out)) & 15u) == 0);
+    const bool ok_fused = n_tok >= 1 && n_tok <= 16 && hc == 4 && hidden > 2048 && hidden <= 4096;
     if (ok_fused) {
         post_rms_streams_k<<<static_cast<unsigned>(n_tok), 512, 0, static_cast<cudaStream_t>(stream)>>>(
             y, norm_w, residual, post, out, hidden, rms_eps);

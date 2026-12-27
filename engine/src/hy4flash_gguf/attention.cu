@@ -3062,6 +3062,7 @@ __global__ __launch_bounds__(kThreads) void add_rms_norm_k(float* out_, const fl
 /// Multiply FP32 weights by the activation rows.
 /// Warp-per-row float4 F32 matvec for single-token projections (e.g. 512x3072 router -> 901 GB/s).
 /// Fused add(out, shexp) + RMS norm(post_norm) + hc_post(residual, post) -> hc_out (3 kernels -> 1!).
+/// Uses the exact scalar stride-512 reduction order of add_rms_norm_k<512> / own::rms_norm_k (0-ULP bit-exact).
 __global__ void __launch_bounds__(512) add_post_rms_streams_k(
     const float* __restrict__ y, const float* __restrict__ shexp,
     const float* __restrict__ norm_w, const float* __restrict__ residual,
@@ -3077,19 +3078,13 @@ __global__ void __launch_bounds__(512) add_post_rms_streams_k(
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    const int n4 = hidden >> 2;
-    const float4* y4 = reinterpret_cast<const float4*>(y);
-    const float4* s4 = reinterpret_cast<const float4*>(shexp);
-    const float4* w4 = reinterpret_cast<const float4*>(norm_w);
-    float4 rv[2];
+    float rv[8];
     float acc = 0.0f;
     int k = 0;
-    for (int i = tid; i < n4; i += 512) {
-        const float4 a = __ldg(y4 + i), b = __ldg(s4 + i);
-        const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    for (int c = tid; c < hidden; c += 512) {
+        const float v = __fadd_rn(__ldg(y + c), __ldg(shexp + c));
         rv[k++] = v;
-        acc = __fmaf_rn(v.x, v.x, acc); acc = __fmaf_rn(v.y, v.y, acc);
-        acc = __fmaf_rn(v.z, v.z, acc); acc = __fmaf_rn(v.w, v.w, acc);
+        acc = __fmaf_rn(v, v, acc);
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
     acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
@@ -3103,29 +3098,22 @@ __global__ void __launch_bounds__(512) add_post_rms_streams_k(
     for (int i = 0; i < 16; ++i) tot = __fadd_rn(tot, s_wsum[i]);
     const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot, (float) hidden), eps)));
     const float p0 = __ldg(post + 0), p1 = __ldg(post + 1), p2 = __ldg(post + 2), p3 = __ldg(post + 3);
-    const float4* r0 = reinterpret_cast<const float4*>(residual);
-    const float4* r1 = reinterpret_cast<const float4*>(residual + hidden);
-    const float4* r2 = reinterpret_cast<const float4*>(residual + 2 * hidden);
-    const float4* r3 = reinterpret_cast<const float4*>(residual + 3 * hidden);
-    float4* o0 = reinterpret_cast<float4*>(hc_out);
-    float4* o1 = reinterpret_cast<float4*>(hc_out + hidden);
-    float4* o2 = reinterpret_cast<float4*>(hc_out + 2 * hidden);
-    float4* o3 = reinterpret_cast<float4*>(hc_out + 3 * hidden);
+    const float* r0 = residual;
+    const float* r1 = residual + hidden;
+    const float* r2 = residual + 2 * hidden;
+    const float* r3 = residual + 3 * hidden;
+    float* o0 = hc_out;
+    float* o1 = hc_out + hidden;
+    float* o2 = hc_out + 2 * hidden;
+    float* o3 = hc_out + 3 * hidden;
     k = 0;
-    for (int i = tid; i < n4; i += 512) {
-        float4 v = rv[k++];
-        v.x = __fmul_rn(v.x, inv); v.y = __fmul_rn(v.y, inv);
-        v.z = __fmul_rn(v.z, inv); v.w = __fmul_rn(v.w, inv);
-        const float4 ww = __ldg(w4 + i);
-        v.x = __fmul_rn(v.x, ww.x); v.y = __fmul_rn(v.y, ww.y);
-        v.z = __fmul_rn(v.z, ww.z); v.w = __fmul_rn(v.w, ww.w);
-        auto add_s = [](float4 r, float4 yv, float p) {
-            return make_float4(r.x + yv.x * p, r.y + yv.y * p, r.z + yv.z * p, r.w + yv.w * p);
-        };
-        o0[i] = add_s(__ldg(r0 + i), v, p0);
-        o1[i] = add_s(__ldg(r1 + i), v, p1);
-        o2[i] = add_s(__ldg(r2 + i), v, p2);
-        o3[i] = add_s(__ldg(r3 + i), v, p3);
+    for (int c = tid; c < hidden; c += 512) {
+        float v = __fmul_rn(rv[k++], inv);
+        if (norm_w != nullptr) v = __fmul_rn(v, __ldg(norm_w + c));
+        o0[c] = __ldg(r0 + c) + v * p0;
+        o1[c] = __ldg(r1 + c) + v * p1;
+        o2[c] = __ldg(r2 + c) + v * p2;
+        o3[c] = __ldg(r3 + c) + v * p3;
     }
 }
 
@@ -3660,7 +3648,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
                          resident ? 1 : 0, w.resident_base, w.resident_slot_of != nullptr ? 1 : 0,
                          w.fetch_experts != nullptr ? 1 : 0, asynchronous ? 1 : 0,
                          w.gate_exps != nullptr ? 1 : 0, n_tok, k,
-                         (resident && w.resident_base >= 0) ? "BATCHED-MMQ"
+                         (resident && w.resident_base >= 0) ? "BATCHED-PACKED"
                          : resident                        ? "per-token resident"
                          : w.fetch_experts != nullptr      ? "per-token fetch"
                                                            : "per-token direct");
@@ -4223,10 +4211,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
             static_cast<cudaEvent_t>(w.async_group->shared_join_event), 0) != cudaSuccess)
         throw std::runtime_error("latent_moe: async shared branch join");
     const bool fused_hc_out = w.hc_out != nullptr && w.hc_residual != nullptr && w.hc_post != nullptr &&
-                              w.hc_streams == 4 && n_tok >= 1 && n_tok <= 16 && (n_embd & 3) == 0 && n_embd <= 4096 &&
-                              (((reinterpret_cast<std::uintptr_t>(out) | reinterpret_cast<std::uintptr_t>(shexp) |
-                                 reinterpret_cast<std::uintptr_t>(w.post_norm) | reinterpret_cast<std::uintptr_t>(w.hc_residual) |
-                                 reinterpret_cast<std::uintptr_t>(w.hc_out)) & 15u) == 0);
+                              w.hc_streams == 4 && n_tok >= 1 && n_tok <= 16 && n_embd > 2048 && n_embd <= 4096;
     if (use_peer_shexp) {
         if (fused_hc_out && n_tok == 1 && trace == nullptr) {
             w.peer_shexp->receive_post_rms(w.peer_shexp->ctx, w.peer_shexp->block, out, w.post_norm,
@@ -4366,7 +4351,7 @@ void latent_moe_window_collect_group(const float* cur, const float* routed_in, c
                   w.down_shexp, shexp, expert_ff, n_embd, nt_grp, stream, kSiteShexpDn);
     }
     const bool fused_hc_out = w.hc_out != nullptr && w.hc_residual != nullptr && w.hc_post != nullptr &&
-                              w.hc_streams == 4 && nt_grp >= 1 && nt_grp <= 16 && (n_embd & 3) == 0 && n_embd <= 4096;
+                              w.hc_streams == 4 && nt_grp >= 1 && nt_grp <= 16 && n_embd > 2048 && n_embd <= 4096;
     if (fused_hc_out) {
         add_post_rms_streams_k<<<static_cast<unsigned>(nt_grp), 512, 0, s>>>(
             out, shexp, w.post_norm, w.hc_residual, w.hc_post, w.hc_out, n_embd, rms_eps);
