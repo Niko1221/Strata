@@ -34,6 +34,13 @@ enum class VisionFastMode : std::uint8_t {
     Resident = 2,
 };
 
+enum class Df2SelectorMode : std::uint8_t {
+    Greedy = 0,
+    Bellman = 1,
+    Viterbi = 2,
+    Tree = 3,
+};
+
 namespace detail {
 
 constexpr char ascii_lower(char c) noexcept {
@@ -232,6 +239,18 @@ constexpr DraftDevicePref parse_draft_device_pref(const char* val) noexcept {
     return DraftDevicePref::Auto;
 }
 
+constexpr Df2SelectorMode parse_df2_selector_mode(const char* val) noexcept {
+    if (val == nullptr || val[0] == '\0') {
+        return Df2SelectorMode::Tree;
+    }
+    const std::string_view sv(val);
+    if (detail::eq_ascii_icase(sv, "greedy"))  return Df2SelectorMode::Greedy;
+    if (detail::eq_ascii_icase(sv, "bellman")) return Df2SelectorMode::Bellman;
+    if (detail::eq_ascii_icase(sv, "viterbi")) return Df2SelectorMode::Viterbi;
+    if (detail::eq_ascii_icase(sv, "tree"))    return Df2SelectorMode::Tree;
+    return Df2SelectorMode::Tree;
+}
+
 // Typed snapshot of all Muse-Glimmer runtime environment flags across v0.2.38,
 // the opt-in CUDA/ViT perf flags, and the Volta sm_70 packing flags.
 struct GlimmerRuntimeFlags {
@@ -299,6 +318,17 @@ struct GlimmerRuntimeFlags {
     int v70_blocks = kDefaultV70Blocks;         // GLIMMER_V70_BLOCKS (unified default, [1, 4096])
     int tiles70_warps = kDefaultTiles70Warps;   // GLIMMER_TILES70_WARPS (4, 8, or 16)
 
+    // ---- DFlash-2 selector / adaptive / tree / suffix flags ----
+    Df2SelectorMode df2_selector = Df2SelectorMode::Tree;   // GLIMMER_DF2_SELECTOR
+    float df2_tau = 1.5f;                                   // GLIMMER_DF2_TAU [0.1, 10.0]
+    float df2_beta0 = 0.5f;                                 // GLIMMER_DF2_BETA0 [0.0, 2.0]
+    float df2_beta_deep = 0.5f;                             // GLIMMER_DF2_BETA_DEEP [0.0, 2.0]
+    float df2_gamma = 1.0f;                                 // GLIMMER_DF2_GAMMA [0.1, 1.0]
+    float df2_logz = 0.0f;                                  // GLIMMER_DF2_LOGZ [0.0, 2.0]
+    float df2_tau_ramp = 0.0f;                              // GLIMMER_DF2_TAU_RAMP [0.0, 1.0]
+    bool df2_adaptive = false;                              // GLIMMER_DF2_ADAPTIVE
+    bool suffix_strict = true;                              // GLIMMER_SUFFIX_STRICT
+
     constexpr bool ze_spec() const noexcept {
         return spec_mode == SpecMode::Ze;
     }
@@ -361,6 +391,24 @@ struct GlimmerRuntimeFlags {
         }
         if (tiles70_warps != 4 && tiles70_warps != 8 && tiles70_warps != 16) {
             tiles70_warps = kDefaultTiles70Warps;
+        }
+        if (!(df2_tau >= 0.1f && df2_tau <= 10.0f)) {
+            df2_tau = (df2_tau > 10.0f) ? 10.0f : ((df2_tau < 0.1f && df2_tau > 0.0f) ? 0.1f : 1.5f);
+        }
+        if (!(df2_beta0 >= 0.0f && df2_beta0 <= 2.0f)) {
+            df2_beta0 = (df2_beta0 > 2.0f) ? 2.0f : 0.5f;
+        }
+        if (!(df2_beta_deep >= 0.0f && df2_beta_deep <= 2.0f)) {
+            df2_beta_deep = (df2_beta_deep > 2.0f) ? 2.0f : 0.5f;
+        }
+        if (!(df2_gamma >= 0.1f && df2_gamma <= 1.0f)) {
+            df2_gamma = (df2_gamma > 1.0f) ? 1.0f : ((df2_gamma < 0.1f && df2_gamma > 0.0f) ? 0.1f : 1.0f);
+        }
+        if (!(df2_logz >= 0.0f && df2_logz <= 2.0f)) {
+            df2_logz = (df2_logz > 2.0f) ? 2.0f : 0.0f;
+        }
+        if (!(df2_tau_ramp >= 0.0f && df2_tau_ramp <= 1.0f)) {
+            df2_tau_ramp = (df2_tau_ramp > 1.0f) ? 1.0f : 0.0f;
         }
     }
 
@@ -438,6 +486,17 @@ struct GlimmerRuntimeFlags {
                                              1, kMaxV70Blocks, kDefaultV70Blocks);
         f.tiles70_warps = parse_tiles70_warps(lookup("GLIMMER_TILES70_WARPS"),
                                               kDefaultTiles70Warps);
+
+        // DFlash-2 redesign flags
+        f.df2_selector = parse_df2_selector_mode(lookup("GLIMMER_DF2_SELECTOR"));
+        f.df2_tau = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_TAU"), 0.1, 1.5));
+        f.df2_beta0 = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_BETA0"), 0.0, 0.5));
+        f.df2_beta_deep = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_BETA_DEEP"), 0.0, 0.5));
+        f.df2_gamma = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_GAMMA"), 0.1, 1.0));
+        f.df2_logz = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_LOGZ"), 0.0, 0.0));
+        f.df2_tau_ramp = static_cast<float>(parse_env_double(lookup("GLIMMER_DF2_TAU_RAMP"), 0.0, 0.0));
+        f.df2_adaptive = parse_env_bool(lookup("GLIMMER_DF2_ADAPTIVE"), false);
+        f.suffix_strict = parse_env_bool(lookup("GLIMMER_SUFFIX_STRICT"), true);
 
         f.normalize();
         return f;

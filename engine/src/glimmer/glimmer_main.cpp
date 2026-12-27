@@ -1559,7 +1559,11 @@ void print_usage() {
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
+              << "                 [--suffix-strict 0|1]\n"
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
+              << "                 [--df2-selector greedy|bellman|viterbi|tree] [--df2-tau T] [--df2-adaptive 0|1]\n"
+              << "                 [--df2-beta0 B] [--df2-beta-deep B] [--df2-gamma G]\n"
+              << "                 [--df2-logz P] [--df2-tau-ramp R]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
@@ -1737,6 +1741,13 @@ int main(int argc, char** argv) {
                     std::cerr << "Unknown --suffix value: " << v << " (expected auto, 0, or 1)\n";
                     return 2;
                 }
+            } else if (a == "--suffix-strict" && i + 1 < argc) {
+                const int sv = std::stoi(argv[++i]);
+                if (sv != 0 && sv != 1) {
+                    std::cerr << "Invalid --suffix-strict value: " << sv << " (expected 0 or 1)\n";
+                    return 2;
+                }
+                opts.suffix_strict = sv;
             } else if (a == "--draft-k" && i + 1 < argc) {
                 const int dk = std::stoi(argv[++i]);
                 if (dk != 4 && dk != 7 && dk != 8 && dk != 15) {
@@ -1744,6 +1755,65 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 opts.draft_offer_k = dk;
+            } else if (a == "--df2-selector" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (v == "greedy")       opts.df2_selector = 0;
+                else if (v == "bellman") opts.df2_selector = 1;
+                else if (v == "viterbi") opts.df2_selector = 2;
+                else if (v == "tree")    opts.df2_selector = 3;
+                else {
+                    std::cerr << "Invalid --df2-selector value: " << v << " (expected greedy, bellman, viterbi, or tree)\n";
+                    return 2;
+                }
+            } else if (a == "--df2-tau" && i + 1 < argc) {
+                const float tv = std::stof(argv[++i]);
+                if (!(tv >= 0.1f && tv <= 10.0f)) {
+                    std::cerr << "Invalid --df2-tau value: " << tv << " (expected 0.1..10.0)\n";
+                    return 2;
+                }
+                opts.df2_tau = tv;
+            } else if (a == "--df2-beta0" && i + 1 < argc) {
+                const float bv = std::stof(argv[++i]);
+                if (!(bv >= 0.0f && bv <= 2.0f)) {
+                    std::cerr << "Invalid --df2-beta0 value: " << bv << " (expected 0.0..2.0)\n";
+                    return 2;
+                }
+                opts.df2_beta0 = bv;
+            } else if (a == "--df2-beta-deep" && i + 1 < argc) {
+                const float bv = std::stof(argv[++i]);
+                if (!(bv >= 0.0f && bv <= 2.0f)) {
+                    std::cerr << "Invalid --df2-beta-deep value: " << bv << " (expected 0.0..2.0)\n";
+                    return 2;
+                }
+                opts.df2_beta_deep = bv;
+            } else if (a == "--df2-gamma" && i + 1 < argc) {
+                const float gv = std::stof(argv[++i]);
+                if (!(gv >= 0.1f && gv <= 1.0f)) {
+                    std::cerr << "Invalid --df2-gamma value: " << gv << " (expected 0.1..1.0)\n";
+                    return 2;
+                }
+                opts.df2_gamma = gv;
+            } else if (a == "--df2-logz" && i + 1 < argc) {
+                const float lz = std::stof(argv[++i]);
+                if (!std::isfinite(lz) || !(lz >= 0.0f && lz <= 2.0f)) {
+                    std::cerr << "Invalid --df2-logz value: " << lz << " (expected 0.0..2.0)\n";
+                    return 2;
+                }
+                opts.df2_logz = lz;
+            } else if (a == "--df2-tau-ramp" && i + 1 < argc) {
+                const float tr = std::stof(argv[++i]);
+                if (!std::isfinite(tr) || !(tr >= 0.0f && tr <= 1.0f)) {
+                    std::cerr << "Invalid --df2-tau-ramp value: " << tr << " (expected 0.0..1.0)\n";
+                    return 2;
+                }
+                opts.df2_tau_ramp = tr;
+            } else if (a == "--df2-adaptive" && i + 1 < argc) {
+                const int av = std::stoi(argv[++i]);
+                if (av != 0 && av != 1) {
+                    std::cerr << "Invalid --df2-adaptive value: " << av << " (expected 0 or 1)\n";
+                    return 2;
+                }
+                opts.df2_adaptive = av;
             } else if (a == "--prefill-fp8" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 if (!parse_tri_mode(v, opts.prefill_fp8)) {

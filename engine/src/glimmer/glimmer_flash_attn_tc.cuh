@@ -1064,7 +1064,9 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
     float* __restrict__ part_l,
     const int* __restrict__ d_pos,
     int T, int n_head, int n_kv, int sw_win, int kv_cap,
-    bool causal, float scale, int num_splits, int split_stride) {
+    bool causal, float scale, int num_splits, int split_stride,
+    const uint16_t* __restrict__ d_tree_mask = nullptr,
+    const int32_t* __restrict__ d_tree_depth = nullptr) {
 #if GLIMMER_FATC_SM80
     __shared__ SplitTcSmem sm;
 
@@ -1083,7 +1085,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
     const int c = lane & 3;
     const int kv_mask = sw_pow2_mask(kv_cap);
 
-    const int min_end_p = causal ? (pos0 + row0 + 1) : pos0;
+    const int min_end_p = causal ? (d_tree_mask ? (pos0 + 1) : (pos0 + row0 + 1)) : pos0;
     const int max_end_p = causal ? (pos0 + row0 + tile_r) : pos0;
     const int min_p0 = (sw_win > 0 && min_end_p > sw_win) ? (min_end_p - sw_win) : 0;
     const int n_pos_tile = max(0, max_end_p - min_p0);
@@ -1127,7 +1129,9 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
     }
 
     const int end_p_r = causal ? (pos0 + row + 1) : pos0;
-    const int p0_r = (sw_win > 0 && end_p_r > sw_win) ? (end_p_r - sw_win) : 0;
+    const int logical_end_r = (causal && d_tree_depth && compute) ? (pos0 + d_tree_depth[row] + 1) : end_p_r;
+    const int p0_r = (sw_win > 0 && logical_end_r > sw_win) ? (logical_end_r - sw_win) : 0;
+    const uint16_t tree_mask_r = (d_tree_mask && compute) ? d_tree_mask[row] : 0u;
 
     float mrA = -1e30f, mrB = -1e30f;
     float lrA = 0.0f, lrB = 0.0f;
@@ -1167,7 +1171,7 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
             float mxA = -1e30f, mxB = -1e30f;
             const bool tile_all_ok = (tile + kSplitTile <= sp_end) &&
                                      (min_p0 + tile >= p0_r) &&
-                                     (min_p0 + tile + kSplitTile <= end_p_r);
+                                     (min_p0 + tile + kSplitTile <= (d_tree_mask ? pos0 : end_p_r));
             if (tile_all_ok) {
 #pragma unroll
                 for (int n = 0; n < 4; ++n) {
@@ -1181,7 +1185,11 @@ __global__ void __launch_bounds__(128, 2) k_gqa16_splitk_tc(
                     for (int e = 0; e < 2; ++e) {
                         const int j = 8 * n + 2 * c + e;
                         const int abs_k = min_p0 + tile + j;
-                        const bool ok = (tile + j < sp_end) && (abs_k >= p0_r) && (abs_k < end_p_r);
+                        bool ok = (tile + j < sp_end) && (abs_k >= p0_r) && (abs_k < end_p_r);
+                        if (ok && d_tree_mask != nullptr && abs_k >= pos0) {
+                            const int rel_k = abs_k - pos0;
+                            ok = (rel_k < 16) && (((tree_mask_r >> rel_k) & 1u) != 0u);
+                        }
                         const float a = ok ? sc[n][e] : -1e30f;
                         const float b = ok ? sc[n][2 + e] : -1e30f;
                         sc[n][e] = a;
@@ -2046,7 +2054,9 @@ inline bool launch_gqa16_splitk_tc(
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale,
     int num_splits, int sm_major, cudaStream_t stream,
-    int split_stride = 0) {
+    int split_stride = 0,
+    const uint16_t* d_tree_mask = nullptr,
+    const int32_t* d_tree_depth = nullptr) {
     if (sm_major < 8 || !q || !cache_k || !cache_v || !part_o || !part_m || !part_l || !d_pos) return false;
     if (T <= 0 || head_dim != detail::kHeadDim || n_kv <= 0 || n_head != n_kv * 16) return false;
     if (num_splits <= 0 || num_splits > 96 || !supports_kv_fmt(kv_fmt)) return false;
@@ -2059,7 +2069,7 @@ inline bool launch_gqa16_splitk_tc(
 
 #define GLIMMER_FATC_SPLIT16_LAUNCH(FMT, RT) \
     detail::k_gqa16_splitk_tc<FMT, RT><<<dim3(static_cast<unsigned>(n_kv), static_cast<unsigned>((T + (RT) - 1) / (RT)), static_cast<unsigned>(num_splits)), 128, 0, stream>>>( \
-        q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, causal, scale, num_splits, eff_stride)
+        q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, sw_win, kv_cap, causal, scale, num_splits, eff_stride, d_tree_mask, d_tree_depth)
 
     if (T == 1) {
         switch (kv_fmt) {

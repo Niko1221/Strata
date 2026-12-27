@@ -5328,6 +5328,910 @@ static void test_sm120_wave2_tasks(const cudaDeviceProp& prop) {
     }
 }
 
+static void test_bellman_selector_parity_and_optimality() {
+    namespace kern = strata::glimmer::kernels;
+    constexpr int V = 128;
+    std::mt19937 rng(20261227u);
+    std::uniform_real_distribution<float> ud(-0.25f, 0.25f);
+    std::uniform_real_distribution<float> sd(-2.0f, 2.0f);
+
+    for (int rank : {256, 65}) {
+        std::vector<__nv_bfloat16> h_pred(static_cast<size_t>(V) * rank);
+        std::vector<__nv_bfloat16> h_succ(static_cast<size_t>(V) * rank);
+        std::vector<uint16_t> h_pred_u16(static_cast<size_t>(V) * rank);
+        std::vector<uint16_t> h_succ_u16(static_cast<size_t>(V) * rank);
+        for (size_t i = 0; i < h_pred.size(); ++i) {
+            h_pred[i] = __float2bfloat16(ud(rng));
+            h_succ[i] = __float2bfloat16(ud(rng));
+            std::memcpy(&h_pred_u16[i], &h_pred[i], 2);
+            std::memcpy(&h_succ_u16[i], &h_succ[i], 2);
+        }
+        std::vector<float> h_gate(15u * rank);
+        for (float& g : h_gate) g = ud(rng) * 2.0f;
+        std::vector<kern::DraftCand> h_cand(15u * 16u);
+        std::vector<uint8_t> h_cnt(15u, 16u);
+        h_cnt[3] = 7u;
+        h_cnt[11] = 10u;
+        for (int r = 0; r < 15; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                h_cand[static_cast<size_t>(r * 16 + c)] = {sd(rng), (r * 7 + c * 3) % V};
+            }
+        }
+        const int32_t anchor = 17;
+
+        __nv_bfloat16 *d_pred = nullptr, *d_succ = nullptr;
+        kern::DraftCand* d_cand = nullptr;
+        float *d_gate = nullptr, *d_q = nullptr, *d_surv = nullptr;
+        int32_t *d_ids = nullptr, *d_anchor = nullptr;
+        uint8_t* d_cnt = nullptr;
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_pred, h_pred.size() * 2));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_succ, h_succ.size() * 2));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_cand, h_cand.size() * sizeof(kern::DraftCand)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_gate, h_gate.size() * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_q, 15u * 16u * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_surv, 16u * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_ids, 16u * sizeof(int32_t)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_anchor, sizeof(int32_t)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_cnt, 15u));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_pred, h_pred.data(), h_pred.size() * 2, cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_succ, h_succ.data(), h_succ.size() * 2, cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_cand, h_cand.data(), h_cand.size() * sizeof(kern::DraftCand), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_anchor, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_cnt, h_cnt.data(), 15u, cudaMemcpyHostToDevice));
+
+        for (bool vit : {false, true}) {
+            const float tau = 1.75f;
+            kern::launch_dflash_selector_bellman15(
+                d_pred, d_succ, d_cand, d_gate, d_ids, d_q, d_surv,
+                d_anchor, rank, V, tau, vit, d_cnt, 0);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<int32_t> g_ids(16), c_ids(16);
+            std::vector<float> g_q(15 * 16), c_q(15 * 16), g_surv(16), c_surv(16);
+            GLIMMER_CUDA_CHECK(cudaMemcpy(g_ids.data(), d_ids, 16 * 4, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(g_q.data(), d_q, 15 * 16 * 4, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(g_surv.data(), d_surv, 16 * 4, cudaMemcpyDeviceToHost));
+
+            cpu_dflash_selector_bellman15(
+                h_pred_u16.data(), h_succ_u16.data(), h_cand.data(), h_gate.data(),
+                c_ids.data(), c_q.data(), c_surv.data(), anchor, rank, V, tau, vit, h_cnt.data());
+
+            for (int i = 0; i < 16; ++i) {
+                CHECK_EQ(g_ids[i], c_ids[i], "Bellman GPU/CPU id mismatch at pos " + std::to_string(i));
+                CHECK_TRUE(std::fabs(g_surv[i] - c_surv[i]) <= 1e-4f,
+                           "Bellman GPU/CPU survival mismatch at pos " + std::to_string(i));
+            }
+            for (int i = 0; i < 15 * 16; ++i) {
+                CHECK_TRUE(g_q[i] == c_q[i], "Bellman GPU/CPU one-hot mismatch");
+            }
+        }
+        cudaFree(d_pred); cudaFree(d_succ); cudaFree(d_cand); cudaFree(d_gate);
+        cudaFree(d_q); cudaFree(d_surv); cudaFree(d_ids); cudaFree(d_anchor); cudaFree(d_cnt);
+    }
+
+    // Optimality test: row 0 has cand 0 (p=0.51, dead end at r=1 with uniform 1/16) vs cand 1 (p=0.49, deterministic chain of 1.0!).
+    {
+        std::vector<kern::DraftCand> cand(15 * 16);
+        for (int r = 0; r < 15; ++r)
+            for (int c = 0; c < 16; ++c)
+                cand[r * 16 + c] = {0.0f, r * 16 + c};
+        std::vector<float> s0(16, -20.0f);
+        s0[0] = std::log(0.51f);
+        s0[1] = std::log(0.49f);
+        std::vector<float> sp(14 * 16 * 16, 0.0f);
+        // For parent cand 1 at r=0 -> deterministic cand 0 at r=1
+        for (int c = 0; c < 16; ++c) sp[1 * 16 + c] = (c == 0) ? 20.0f : -20.0f;
+        int32_t ids[16] = {};
+        float surv[16] = {};
+        cpu_dflash_bellman_from_scores(cand.data(), nullptr, s0.data(), sp.data(), 0, 256, 1.0f, false, ids, nullptr, surv);
+        CHECK_EQ(ids[1], 1, "Bellman DP must pick p=0.49 continuation over p=0.51 dead end");
+        CHECK_TRUE(surv[1] > 0.45f && surv[2] > 0.45f, "Bellman survival probs must reflect chosen chain");
+    }
+    std::printf("[PASS] test_bellman_selector_parity_and_optimality\n");
+}
+
+static void test_tree_builder_invariants_and_parity() {
+    namespace kern = strata::glimmer::kernels;
+    constexpr int V = 128;
+    std::mt19937 rng(987654321u);
+    std::uniform_real_distribution<float> ud(-0.2f, 0.2f);
+    std::uniform_real_distribution<float> sd(-2.5f, 2.5f);
+
+    for (int rank : {256, 65}) {
+        std::vector<__nv_bfloat16> h_pred(static_cast<size_t>(V) * rank), h_succ(static_cast<size_t>(V) * rank);
+        std::vector<uint16_t> h_pred_u16(static_cast<size_t>(V) * rank), h_succ_u16(static_cast<size_t>(V) * rank);
+        for (size_t i = 0; i < h_pred.size(); ++i) {
+            h_pred[i] = __float2bfloat16(ud(rng));
+            h_succ[i] = __float2bfloat16(ud(rng));
+            std::memcpy(&h_pred_u16[i], &h_pred[i], 2);
+            std::memcpy(&h_succ_u16[i], &h_succ[i], 2);
+        }
+        std::vector<float> h_gate(15u * rank);
+        for (float& g : h_gate) g = ud(rng) * 1.5f;
+        std::vector<kern::DraftCand> h_cand(15u * 16u);
+        for (int r = 0; r < 15; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                h_cand[r * 16 + c] = {sd(rng), (r * 5 + c * 7) % V};
+            }
+        }
+        const int32_t anchor = 9;
+        // Also test degenerate sparse candidate counts (< 15 valid edges total).
+        for (int sparse = 0; sparse < 2; ++sparse) {
+            std::vector<uint8_t> h_cnt(15u, sparse ? 0u : 16u);
+            if (sparse) { h_cnt[0] = 2u; h_cnt[1] = 2u; }
+
+            __nv_bfloat16 *d_pred = nullptr, *d_succ = nullptr;
+            kern::DraftCand* d_cand = nullptr;
+            float *d_gate = nullptr, *d_prob = nullptr;
+            int32_t *d_ids = nullptr, *d_par = nullptr, *d_dep = nullptr, *d_anchor = nullptr;
+            uint16_t* d_mask = nullptr;
+            uint8_t* d_cnt = nullptr;
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_pred, h_pred.size() * 2));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_succ, h_succ.size() * 2));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_cand, h_cand.size() * sizeof(kern::DraftCand)));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_gate, h_gate.size() * sizeof(float)));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_ids, 16 * 4));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_par, 16 * 4));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_dep, 16 * 4));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_mask, 16 * 2));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_prob, 16 * 4));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_anchor, 4));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_cnt, 15));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_pred, h_pred.data(), h_pred.size() * 2, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_succ, h_succ.data(), h_succ.size() * 2, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_cand, h_cand.data(), h_cand.size() * sizeof(kern::DraftCand), cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_anchor, &anchor, 4, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_cnt, h_cnt.data(), 15, cudaMemcpyHostToDevice));
+
+            const float tau = 2.0f;
+            kern::launch_dflash_tree_select16(
+                d_pred, d_succ, d_cand, d_gate, d_ids, d_par, d_dep, d_mask, d_prob,
+                d_anchor, rank, V, tau, d_cnt, 0);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            int32_t g_ids[16], g_par[16], g_dep[16];
+            uint16_t g_mask[16];
+            float g_prob[16];
+            GLIMMER_CUDA_CHECK(cudaMemcpy(g_ids, d_ids, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(g_par, d_par, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(g_dep, d_dep, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(g_mask, d_mask, 32, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(g_prob, d_prob, 64, cudaMemcpyDeviceToHost));
+
+            const DFlashTreePlan cp = cpu_dflash_tree_select16(
+                h_pred_u16.data(), h_succ_u16.data(), h_cand.data(), h_gate.data(),
+                anchor, rank, V, tau, h_cnt.data());
+
+            CHECK_EQ(g_par[0], -1, "Tree root parent must be -1");
+            CHECK_EQ(g_dep[0], 0, "Tree root depth must be 0");
+            CHECK_EQ(g_mask[0], 1, "Tree root mask must be 1");
+            for (int i = 0; i < 16; ++i) {
+                CHECK_EQ(g_ids[i], cp.token_ids[i], "Tree id mismatch at node " + std::to_string(i));
+                CHECK_EQ(g_par[i], cp.parent[i], "Tree parent mismatch at node " + std::to_string(i));
+                CHECK_EQ(g_dep[i], cp.depth[i], "Tree depth mismatch at node " + std::to_string(i));
+                CHECK_EQ(static_cast<int>(g_mask[i]), static_cast<int>(cp.attn_mask[i]),
+                         "Tree mask mismatch at node " + std::to_string(i));
+                CHECK_TRUE(std::fabs(g_prob[i] - cp.node_prob[i]) <= 1e-4f,
+                           "Tree prob mismatch at node " + std::to_string(i));
+                if (i > 0 && g_par[i] != -2) {
+                    CHECK_TRUE(g_par[i] >= 0 && g_par[i] < i, "Tree parent must be topologically earlier");
+                    CHECK_EQ(g_dep[i], g_dep[g_par[i]] + 1, "Tree depth invariant violated");
+                    CHECK_EQ(static_cast<int>(g_mask[i]),
+                             static_cast<int>(g_mask[g_par[i]] | (uint16_t(1u) << i)),
+                             "Tree ancestor mask invariant violated");
+                    CHECK_TRUE(g_prob[i] <= g_prob[i - 1] + 1e-5f, "Tree probs must be non-increasing");
+                }
+                if (sparse && i >= 7) {
+                    CHECK_EQ(g_par[i], -2, "Sparse padding node must have parent=-2");
+                }
+            }
+            // Also verify calibrated non-default (beta0=0.5, beta_deep=0.5, gamma=0.85) GPU vs CPU parity.
+            {
+                const float b0 = 0.5f, bd = 0.5f, gm = 0.85f;
+                kern::launch_dflash_tree_select16(
+                    d_pred, d_succ, d_cand, d_gate, d_ids, d_par, d_dep, d_mask, d_prob,
+                    d_anchor, rank, V, 1.5f, d_cnt, 0, b0, bd, gm);
+                GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+                GLIMMER_CUDA_CHECK(cudaMemcpy(g_ids, d_ids, 64, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(g_par, d_par, 64, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(g_dep, d_dep, 64, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(g_mask, d_mask, 32, cudaMemcpyDeviceToHost));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(g_prob, d_prob, 64, cudaMemcpyDeviceToHost));
+                const DFlashTreePlan cp_cal = cpu_dflash_tree_select16(
+                    h_pred_u16.data(), h_succ_u16.data(), h_cand.data(), h_gate.data(),
+                    anchor, rank, V, 1.5f, h_cnt.data(), b0, bd, gm);
+                for (int i = 0; i < 16; ++i) {
+                    CHECK_EQ(g_ids[i], cp_cal.token_ids[i], "Calibrated tree id mismatch at node " + std::to_string(i));
+                    CHECK_EQ(g_par[i], cp_cal.parent[i], "Calibrated tree parent mismatch at node " + std::to_string(i));
+                    CHECK_EQ(g_dep[i], cp_cal.depth[i], "Calibrated tree depth mismatch at node " + std::to_string(i));
+                    CHECK_EQ(static_cast<int>(g_mask[i]), static_cast<int>(cp_cal.attn_mask[i]),
+                             "Calibrated tree mask mismatch at node " + std::to_string(i));
+                    CHECK_TRUE(std::fabs(g_prob[i] - cp_cal.node_prob[i]) <= 1e-4f,
+                               "Calibrated tree prob mismatch at node " + std::to_string(i));
+                }
+            }
+            cudaFree(d_pred); cudaFree(d_succ); cudaFree(d_cand); cudaFree(d_gate);
+            cudaFree(d_ids); cudaFree(d_par); cudaFree(d_dep); cudaFree(d_mask);
+            cudaFree(d_prob); cudaFree(d_anchor); cudaFree(d_cnt);
+        }
+    }
+    std::printf("[PASS] test_tree_builder_invariants_and_parity (default & calibrated)\n");
+}
+
+static void test_tree_attention_and_rope_exactness(const TempDir& tmp) {
+    const auto tgt_path = tmp.path / "target_tree_gqa16.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 4;
+    ts.n_embd = 6656;
+    ts.n_ff = 256;
+    ts.n_head = 32;
+    ts.n_kv = 2;
+    ts.head_dim = 128;
+    ts.vocab = 64;
+    ts.sw_win = 16;
+    ts.mat_type = 1; // FP16 (zero Q8_1 quantization discontinuity)
+    write_synthetic_target_gguf(tgt_path, ts);
+
+    GlimmerEngineOptions opt{};
+    opt.target_gguf = tgt_path.string();
+    opt.max_context = 2560;
+    opt.prefill_chunk = 256;
+    opt.kv_mode = KvMode::Fp16;
+    opt.swa_kv_mode = KvMode::Fp16;
+    GlimmerEngine eng(opt);
+    CHECK_TRUE(eng.impl_->target_swa_ring_cap > 0 && eng.impl_->target_swa_ring_cap < 276,
+               "Expected active SWA ring wraparound");
+    auto& w = eng.impl_->ws[0];
+    w.df_tree_depth = w.alloc<int32_t>(16u);
+    w.df_tree_mask = w.alloc<uint16_t>(16u);
+
+    // Branching 16-node tree with depths 0..5 across multiple sibling branches.
+    const int32_t toks[16]   = {3,  5, 11, 19,  7, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 13};
+    const int32_t parent[16] = {-1, 0,  0,  0,  1,  1,  2,  3,  4,  5,  6,  8,  9, 10, 11,  2};
+    int32_t depth[16] = {};
+    uint16_t mask[16] = {};
+    depth[0] = 0; mask[0] = 1u;
+    for (int i = 1; i < 16; ++i) {
+        depth[i] = depth[parent[i]] + 1;
+        mask[i] = static_cast<uint16_t>(mask[parent[i]] | (uint16_t(1u) << i));
+    }
+
+    // Test BOTH pre-wrap (prefix=4) and post-wrap (prefix=276 > swa_ring_cap=272)
+    float worst_diff = 0.0f;
+    for (int prefix_len : {4, 276}) {
+        std::vector<int32_t> prefix(static_cast<size_t>(prefix_len));
+        for (int i = 0; i < prefix_len; ++i) prefix[i] = (i * 5 + 1) % 60;
+
+        auto run_chunked = [&](const std::vector<int32_t>& ids, LogitMode final_mode) {
+            const int n = static_cast<int>(ids.size());
+            for (int off = 0; off < n; off += 256) {
+                const int len = std::min(256, n - off);
+                const bool last = (off + len >= n);
+                eng.impl_->forward_target(ids.data() + off, len, off,
+                                          last ? final_mode : LogitMode::None, false);
+            }
+        };
+
+        // Run tree verify once after chunked prefix prefill (respects prefill_chunk=256).
+        eng.invalidate_cache();
+        run_chunked(prefix, LogitMode::None);
+        GLIMMER_CUDA_CHECK(cudaMemcpy(w.df_tree_depth, depth, 16 * 4, cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(w.df_tree_mask, mask, 16 * 2, cudaMemcpyHostToDevice));
+        eng.impl_->active_tree_verify = true;
+        eng.impl_->forward_target(toks, 16, prefix_len, LogitMode::AllRaw, false);
+        eng.impl_->active_tree_verify = false;
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        const int V = ts.vocab;
+        std::vector<float> tree_logits(16u * V);
+        GLIMMER_CUDA_CHECK(cudaMemcpy(tree_logits.data(), w.logits, 16u * V * sizeof(float), cudaMemcpyDeviceToHost));
+
+        // Compare EVERY node against fresh sequential T=1 along its exact root-to-node path!
+        for (int node = 0; node < 16; ++node) {
+            std::vector<int32_t> path;
+            for (int cur = node; cur >= 0; cur = parent[cur]) path.push_back(toks[cur]);
+            std::reverse(path.begin(), path.end());
+            std::vector<int32_t> seq = prefix;
+            seq.insert(seq.end(), path.begin(), path.end());
+            eng.invalidate_cache();
+            run_chunked(seq, LogitMode::LastRaw);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            std::vector<float> ref_logits(static_cast<size_t>(V));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ref_logits.data(), w.logits, static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost));
+            float max_diff = 0.0f;
+            int arg_t = 0, arg_r = 0;
+            for (int j = 0; j < V; ++j) {
+                max_diff = std::max(max_diff, std::fabs(tree_logits[node * V + j] - ref_logits[j]));
+                if (tree_logits[node * V + j] > tree_logits[node * V + arg_t]) arg_t = j;
+                if (ref_logits[j] > ref_logits[arg_r]) arg_r = j;
+            }
+            CHECK_EQ(arg_t, arg_r,
+                     "Tree logit argmax mismatch at prefix=" + std::to_string(prefix_len) +
+                     " node=" + std::to_string(node));
+            worst_diff = std::max(worst_diff, max_diff);
+            CHECK_TRUE(max_diff < 5e-2f,
+                       "Tree logit drift too large at prefix=" + std::to_string(prefix_len) +
+                       " node=" + std::to_string(node) + " max_diff=" + std::to_string(max_diff));
+        }
+    }
+    std::printf("[PASS] test_tree_attention_and_rope_exactness (pre-wrap & post-wrap, ring_cap=%d, worst_diff=%.6f)\n",
+                eng.impl_->target_swa_ring_cap, worst_diff);
+}
+
+static void test_tree_kv_and_tap_compaction_parity(const TempDir& tmp) {
+    const auto tgt_path = tmp.path / "target_tree_e2e.gguf";
+    const auto dft_path = tmp.path / "draft_tree_e2e.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 5;
+    ts.n_embd = 6656;
+    ts.n_ff = 256;
+    ts.n_head = 32;
+    ts.n_kv = 2;
+    ts.head_dim = 128;
+    ts.vocab = 64;
+    ts.sw_win = 16;
+    ts.mat_type = 1; // FP16 (zero Q8_1 quantization discontinuity)
+    write_synthetic_target_gguf(tgt_path, ts);
+
+    SynthDraftSpec ds;
+    ds.n_embd = 6656;
+    ds.n_ff = 256;
+    ds.n_head = 2;
+    ds.n_kv = 2;
+    ds.head_dim = 128;
+    ds.vocab = 64;
+    ds.sw_win = 16;
+    ds.selector_rank = 65;
+    write_synthetic_draft_gguf(dft_path, ds);
+
+    std::vector<int32_t> prompt(20);
+    for (int i = 0; i < 20; ++i) prompt[i] = (i * 3 + 2) % 50;
+    SampleOptions greedy;
+    greedy.temperature = 0.0f;
+
+    GlimmerEngineOptions p_opt{};
+    p_opt.target_gguf = tgt_path.string();
+    p_opt.max_context = 512;
+    p_opt.kv_mode = KvMode::Fp16;
+    p_opt.suffix_mode = 0;
+    GlimmerEngine plain_eng(p_opt);
+    RunStats st_p{};
+    const auto ref = plain_eng.generate(prompt, 32, greedy, false, st_p);
+
+    for (int adapt : {0, 1}) {
+        GlimmerEngineOptions t_opt{};
+        t_opt.target_gguf = tgt_path.string();
+        t_opt.draft_gguf = dft_path.string();
+        t_opt.max_context = 512;
+        t_opt.kv_mode = KvMode::Fp16;
+        t_opt.suffix_mode = 0;
+        t_opt.df2_selector = 3; // Tree
+        t_opt.df2_tau = 1.5f;
+        t_opt.df2_adaptive = adapt;
+        GlimmerEngine tree_eng(t_opt);
+        RunStats st_t{};
+        const auto got = tree_eng.generate(prompt, 32, greedy, false, st_t);
+        CHECK_EQ(static_cast<int>(got.size()), static_cast<int>(ref.size()), "Tree e2e length mismatch");
+        CHECK_TRUE(got == ref,
+                   std::string("Tree e2e token mismatch vs plain T=1 (adapt=") + std::to_string(adapt) + ")");
+    }
+    std::printf("[PASS] test_tree_kv_and_tap_compaction_parity (fixed & adaptive)\n");
+}
+
+static void test_tree_compact_dev_parity() {
+    namespace kern = strata::glimmer::kernels;
+    constexpr int kLayers = 2;
+    constexpr int kRows = 64;
+    constexpr int kRowWords = 128; // 512 bytes/row
+    constexpr int kTapStride = 640;
+
+    std::mt19937 rng(20261227u);
+    std::vector<uint32_t> init_k(kLayers * kRows * kRowWords);
+    std::vector<uint32_t> init_v(kLayers * kRows * kRowWords);
+    std::vector<float> init_taps(16u * kTapStride);
+    for (size_t i = 0; i < init_k.size(); ++i) { init_k[i] = rng(); init_v[i] = rng(); }
+    for (size_t i = 0; i < init_taps.size(); ++i) init_taps[i] = static_cast<float>(rng() % 10000) * 0.001f;
+
+    struct Case { const char* name; int pos0; int commit_n; int8_t src[16]; };
+    const Case cases[3] = {
+        {"branching_wrapped", 60, 4, {0, 2, 7, 11}},
+        {"identity",          12, 3, {0, 1, 2}},
+        {"commit1_noop",      20, 1, {0}},
+    };
+
+    for (const auto& cs : cases) {
+        TreeCompactIndices idx{};
+        idx.commit_n = cs.commit_n;
+        for (int i = 0; i < cs.commit_n; ++i) idx.src[i] = cs.src[i];
+
+        uint32_t *ka[2], *va[2], *kb[2], *vb[2];
+        float *ta = nullptr, *tb = nullptr;
+        void **d_kpa = nullptr, **d_vpa = nullptr, **d_kpb = nullptr, **d_vpb = nullptr;
+        int32_t *d_caps = nullptr, *d_rb = nullptr, *d_pos0 = nullptr;
+        TreeCompactIndices* d_idx = nullptr;
+        const size_t layer_bytes = static_cast<size_t>(kRows) * kRowWords * 4u;
+        const size_t tap_bytes = init_taps.size() * sizeof(float);
+        int32_t h_caps[2] = {0, 64}; // layer 0 linear, layer 1 SWA ring cap 64 (wraps past 64)
+        int32_t h_rb[2] = {kRowWords * 4, kRowWords * 4};
+        for (int l = 0; l < 2; ++l) {
+            GLIMMER_CUDA_CHECK(cudaMalloc(&ka[l], layer_bytes));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&va[l], layer_bytes));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&kb[l], layer_bytes));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&vb[l], layer_bytes));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ka[l], init_k.data() + l * kRows * kRowWords, layer_bytes, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(va[l], init_v.data() + l * kRows * kRowWords, layer_bytes, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(kb[l], init_k.data() + l * kRows * kRowWords, layer_bytes, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(vb[l], init_v.data() + l * kRows * kRowWords, layer_bytes, cudaMemcpyHostToDevice));
+        }
+        if (cs.pos0 + 12 > kRows) h_caps[0] = 64;
+        void* h_kpa[2] = {ka[0], ka[1]};
+        void* h_vpa[2] = {va[0], va[1]};
+        void* h_kpb[2] = {kb[0], kb[1]};
+        void* h_vpb[2] = {vb[0], vb[1]};
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_kpa, 2 * sizeof(void*)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_vpa, 2 * sizeof(void*)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_kpb, 2 * sizeof(void*)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_vpb, 2 * sizeof(void*)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_caps, 2 * sizeof(int32_t)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_rb, 2 * sizeof(int32_t)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_pos0, sizeof(int32_t)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_idx, sizeof(TreeCompactIndices)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&ta, tap_bytes));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&tb, tap_bytes));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_kpa, h_kpa, 2 * sizeof(void*), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_vpa, h_vpa, 2 * sizeof(void*), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_kpb, h_kpb, 2 * sizeof(void*), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_vpb, h_vpb, 2 * sizeof(void*), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_caps, h_caps, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_rb, h_rb, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_pos0, &cs.pos0, sizeof(int32_t), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_idx, &idx, sizeof(TreeCompactIndices), cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(ta, init_taps.data(), tap_bytes, cudaMemcpyHostToDevice));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(tb, init_taps.data(), tap_bytes, cudaMemcpyHostToDevice));
+
+        if (idx.commit_n > 1 && !idx.is_identity()) {
+            kern::k_compact_tree_kv_bytes<<<kLayers, 256, 0, 0>>>(d_kpa, d_vpa, d_caps, d_rb, cs.pos0, idx);
+            kern::k_compact_tree_taps<<<(kTapStride + 255) / 256, 256, 0, 0>>>(ta, kTapStride, idx);
+        }
+        kern::k_compact_tree_kv_bytes_dev<<<kLayers, 256, 0, 0>>>(d_kpb, d_vpb, d_caps, d_rb, d_pos0, d_idx);
+        kern::k_compact_tree_taps_dev<<<(kTapStride + 255) / 256, 256, 0, 0>>>(tb, kTapStride, d_idx);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint32_t> out_a(kRows * kRowWords), out_b(kRows * kRowWords);
+        for (int l = 0; l < 2; ++l) {
+            GLIMMER_CUDA_CHECK(cudaMemcpy(out_a.data(), ka[l], layer_bytes, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(out_b.data(), kb[l], layer_bytes, cudaMemcpyDeviceToHost));
+            CHECK_TRUE(out_a == out_b, std::string("compact_dev K mismatch in case ") + cs.name);
+            GLIMMER_CUDA_CHECK(cudaMemcpy(out_a.data(), va[l], layer_bytes, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(out_b.data(), vb[l], layer_bytes, cudaMemcpyDeviceToHost));
+            CHECK_TRUE(out_a == out_b, std::string("compact_dev V mismatch in case ") + cs.name);
+            cudaFree(ka[l]); cudaFree(va[l]); cudaFree(kb[l]); cudaFree(vb[l]);
+        }
+        std::vector<float> tout_a(init_taps.size()), tout_b(init_taps.size());
+        GLIMMER_CUDA_CHECK(cudaMemcpy(tout_a.data(), ta, tap_bytes, cudaMemcpyDeviceToHost));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(tout_b.data(), tb, tap_bytes, cudaMemcpyDeviceToHost));
+        CHECK_TRUE(tout_a == tout_b, std::string("compact_dev taps mismatch in case ") + cs.name);
+        cudaFree(d_kpa); cudaFree(d_vpa); cudaFree(d_kpb); cudaFree(d_vpb);
+        cudaFree(d_caps); cudaFree(d_rb); cudaFree(d_pos0); cudaFree(d_idx);
+        cudaFree(ta); cudaFree(tb);
+    }
+    std::printf("[PASS] test_tree_compact_dev_parity (branching/wrapped, identity, commit1)\n");
+}
+
+// ============================================================================
+// Test 28: Exact full-vocab logZ alpha coverage inside topk16 epilogue
+// ============================================================================
+static void test_topk16_logz_alpha_exactness() {
+    std::mt19937 rng(0x70261227u);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    constexpr int kRows = 4;
+    const int vocabs[2] = {4096, 4097};
+    const float scale = 0.85f;
+    const float softcap = 30.0f;
+
+    auto epilogue_f64 = [&](float x) -> double {
+        double v = static_cast<double>(x) * static_cast<double>(scale);
+        if (softcap > 0.0f) v = static_cast<double>(softcap) * std::tanh(v / static_cast<double>(softcap));
+        return v;
+    };
+
+    for (int vi = 0; vi < 2; ++vi) {
+        const int V = vocabs[vi];
+        std::vector<float> h_logits(static_cast<size_t>(kRows) * static_cast<size_t>(V));
+        for (int r = 0; r < kRows; ++r) {
+            float* row = h_logits.data() + static_cast<size_t>(r) * static_cast<size_t>(V);
+            for (int c = 0; c < V; ++c) {
+                if (r == 0) {
+                    // Peaked: alpha ~ 1.0
+                    row[c] = (c < 12) ? (18.0f - 0.15f * c) : (-5.0f + ud(rng));
+                } else if (r == 1) {
+                    // Flat: small top-16 coverage alpha
+                    row[c] = 1.0f + 0.05f * ud(rng);
+                } else if (r == 2) {
+                    // Mixed with NaNs and sharp outliers
+                    row[c] = (c % 503 == 7) ? std::numeric_limits<float>::quiet_NaN()
+                                            : ((c % 257 == 3) ? (6.5f + ud(rng)) : (0.5f + 0.8f * ud(rng)));
+                } else {
+                    // Negative shifted values with softcap saturation
+                    row[c] = (c == 4000) ? 45.0f : ((c == 17) ? 43.0f : (-2.0f + 2.0f * ud(rng)));
+                }
+            }
+        }
+
+        float *d_logits = nullptr, *d_lse_m = nullptr, *d_lse_s = nullptr, *d_alpha = nullptr;
+        kern::DraftCand *d_part = nullptr, *d_out = nullptr;
+        uint8_t *d_part_cnt = nullptr, *d_cnt = nullptr;
+        constexpr int kSplits = 16;
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_part, static_cast<size_t>(kRows) * kSplits * 16u * sizeof(kern::DraftCand)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_part_cnt, static_cast<size_t>(kRows) * kSplits));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_lse_m, static_cast<size_t>(kRows) * kSplits * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_lse_s, static_cast<size_t>(kRows) * kSplits * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_out, static_cast<size_t>(kRows) * 16u * sizeof(kern::DraftCand)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_cnt, static_cast<size_t>(kRows)));
+        GLIMMER_CUDA_CHECK(cudaMalloc(&d_alpha, static_cast<size_t>(kRows) * sizeof(float)));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        kern::launch_logits_epilogue_topk16(
+            d_logits, d_part, d_part_cnt, d_out, d_cnt,
+            kRows, V, scale, softcap, 0,
+            d_lse_m, d_lse_s, d_alpha);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<kern::DraftCand> g_out(static_cast<size_t>(kRows) * 16u);
+        std::vector<uint8_t> g_cnt(kRows);
+        std::vector<float> g_alpha(kRows);
+        GLIMMER_CUDA_CHECK(cudaMemcpy(g_out.data(), d_out, g_out.size() * sizeof(kern::DraftCand), cudaMemcpyDeviceToHost));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(g_cnt.data(), d_cnt, kRows, cudaMemcpyDeviceToHost));
+        GLIMMER_CUDA_CHECK(cudaMemcpy(g_alpha.data(), d_alpha, kRows * sizeof(float), cudaMemcpyDeviceToHost));
+
+        for (int r = 0; r < kRows; ++r) {
+            const float* row = h_logits.data() + static_cast<size_t>(r) * static_cast<size_t>(V);
+            std::vector<std::pair<double, int>> vals;
+            vals.reserve(static_cast<size_t>(V));
+            double mx = -std::numeric_limits<double>::infinity();
+            for (int c = 0; c < V; ++c) {
+                if (std::isnan(row[c])) continue;
+                const double v = epilogue_f64(row[c]);
+                if (!std::isfinite(v)) continue;
+                vals.emplace_back(v, c);
+                if (v > mx) mx = v;
+            }
+            std::sort(vals.begin(), vals.end(), [](const auto& a, const auto& b) {
+                return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+            });
+            double sum_full = 0.0, sum_top16 = 0.0;
+            for (size_t i = 0; i < vals.size(); ++i) {
+                const double e = std::exp(vals[i].first - mx);
+                sum_full += e;
+                if (i < 16) sum_top16 += e;
+            }
+            const float ref_alpha = static_cast<float>(std::max(1e-4, std::min(1.0, sum_top16 / sum_full)));
+            CHECK_EQ(static_cast<int>(g_cnt[r]), 16, "topk16 valid count mismatch");
+            for (int k = 0; k < 16; ++k) {
+                CHECK_EQ(g_out[r * 16 + k].id, vals[k].second,
+                         "topk16 id mismatch V=" + std::to_string(V) + " r=" + std::to_string(r) + " k=" + std::to_string(k));
+            }
+            const float diff = std::fabs(g_alpha[r] - ref_alpha);
+            CHECK_TRUE(diff <= 1e-4f,
+                       "logZ alpha mismatch V=" + std::to_string(V) + " r=" + std::to_string(r) +
+                       " got=" + std::to_string(g_alpha[r]) + " ref=" + std::to_string(ref_alpha) +
+                       " diff=" + std::to_string(diff));
+        }
+
+        cudaFree(d_logits); cudaFree(d_part); cudaFree(d_part_cnt);
+        cudaFree(d_lse_m); cudaFree(d_lse_s); cudaFree(d_out); cudaFree(d_cnt); cudaFree(d_alpha);
+    }
+    std::printf("[PASS] test_topk16_logz_alpha_exactness (s1+s2 V=4096 & single-pass V=4097)\n");
+}
+
+// ============================================================================
+// Test 29: Fast 15-CTA vectorized prob lattice vs single-CTA & CPU reference
+// ============================================================================
+static void test_fast_lattice_tree16_parity() {
+    std::mt19937 rng(0xD51A771Cu);
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> sd(-2.0f, 3.0f);
+    constexpr int V = 128;
+    const int ranks[2] = {256, 64};
+
+    for (int ri = 0; ri < 2; ++ri) {
+        const int rank = ranks[ri];
+        std::vector<__nv_bfloat16> h_pred(static_cast<size_t>(V) * static_cast<size_t>(rank));
+        std::vector<__nv_bfloat16> h_succ(static_cast<size_t>(V) * static_cast<size_t>(rank));
+        std::vector<uint16_t> h_pred_u16(h_pred.size()), h_succ_u16(h_succ.size());
+        for (size_t i = 0; i < h_pred.size(); ++i) {
+            h_pred[i] = __float2bfloat16(ud(rng));
+            h_succ[i] = __float2bfloat16(ud(rng));
+            std::memcpy(&h_pred_u16[i], &h_pred[i], 2);
+            std::memcpy(&h_succ_u16[i], &h_succ[i], 2);
+        }
+        std::vector<float> h_gate(15u * static_cast<size_t>(rank));
+        for (float& g : h_gate) g = ud(rng) * 1.4f;
+        std::vector<kern::DraftCand> h_cand(15u * 16u);
+        for (int r = 0; r < 15; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                h_cand[r * 16 + c] = {sd(rng), (r * 7 + c * 11 + ri * 3) % V};
+            }
+        }
+        std::vector<float> h_alpha(15u);
+        for (int r = 0; r < 15; ++r) {
+            h_alpha[r] = std::max(0.15f, std::min(1.0f, 0.95f - 0.05f * r));
+        }
+        const int32_t anchor = 13;
+        const float tau = 1.25f, tau_ramp = 0.15f, b0 = 0.5f, bd = 0.5f, gm = 0.95f, lz = 1.0f;
+
+        for (int sparse = 0; sparse < 2; ++sparse) {
+            std::vector<uint8_t> h_cnt(15u, 16u);
+            if (sparse) {
+                h_cnt[0] = 5u; h_cnt[1] = 4u; h_cnt[2] = 0u;
+                for (int r = 3; r < 15; ++r) h_cnt[r] = 2u;
+            }
+            __nv_bfloat16 *d_pred = nullptr, *d_succ = nullptr;
+            kern::DraftCand* d_cand = nullptr;
+            float *d_gate = nullptr, *d_alpha = nullptr, *d_lat = nullptr;
+            float *d_prob_a = nullptr, *d_prob_b = nullptr;
+            int32_t *d_ids_a = nullptr, *d_par_a = nullptr, *d_dep_a = nullptr;
+            int32_t *d_ids_b = nullptr, *d_par_b = nullptr, *d_dep_b = nullptr;
+            int32_t* d_anchor = nullptr;
+            uint16_t *d_mask_a = nullptr, *d_mask_b = nullptr;
+            uint8_t* d_cnt = nullptr;
+
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_pred, h_pred.size() * 2));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_succ, h_succ.size() * 2));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_cand, h_cand.size() * sizeof(kern::DraftCand)));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_gate, h_gate.size() * sizeof(float)));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_alpha, 15u * sizeof(float)));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_lat, 15u * 16u * 16u * sizeof(float)));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_ids_a, 64)); GLIMMER_CUDA_CHECK(cudaMalloc(&d_ids_b, 64));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_par_a, 64)); GLIMMER_CUDA_CHECK(cudaMalloc(&d_par_b, 64));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_dep_a, 64)); GLIMMER_CUDA_CHECK(cudaMalloc(&d_dep_b, 64));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_mask_a, 32)); GLIMMER_CUDA_CHECK(cudaMalloc(&d_mask_b, 32));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_prob_a, 64)); GLIMMER_CUDA_CHECK(cudaMalloc(&d_prob_b, 64));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_anchor, 4));
+            GLIMMER_CUDA_CHECK(cudaMalloc(&d_cnt, 15));
+
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_pred, h_pred.data(), h_pred.size() * 2, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_succ, h_succ.data(), h_succ.size() * 2, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_cand, h_cand.data(), h_cand.size() * sizeof(kern::DraftCand), cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float), cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_alpha, h_alpha.data(), 15u * sizeof(float), cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_anchor, &anchor, 4, cudaMemcpyHostToDevice));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(d_cnt, h_cnt.data(), 15, cudaMemcpyHostToDevice));
+
+            // Single-CTA reference path
+            kern::launch_dflash_tree_select16(
+                d_pred, d_succ, d_cand, d_gate, d_ids_a, d_par_a, d_dep_a, d_mask_a, d_prob_a,
+                d_anchor, rank, V, tau, d_cnt, 0, b0, bd, gm, nullptr, d_alpha, tau_ramp, lz);
+            // Fast 15-CTA lattice path
+            kern::launch_dflash_tree_select16(
+                d_pred, d_succ, d_cand, d_gate, d_ids_b, d_par_b, d_dep_b, d_mask_b, d_prob_b,
+                d_anchor, rank, V, tau, d_cnt, 0, b0, bd, gm, d_lat, d_alpha, tau_ramp, lz);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+
+            int32_t ga_ids[16], ga_par[16], ga_dep[16], gb_ids[16], gb_par[16], gb_dep[16];
+            uint16_t ga_mask[16], gb_mask[16];
+            float ga_prob[16], gb_prob[16];
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ga_ids, d_ids_a, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ga_par, d_par_a, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ga_dep, d_dep_a, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ga_mask, d_mask_a, 32, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(ga_prob, d_prob_a, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(gb_ids, d_ids_b, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(gb_par, d_par_b, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(gb_dep, d_dep_b, 64, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(gb_mask, d_mask_b, 32, cudaMemcpyDeviceToHost));
+            GLIMMER_CUDA_CHECK(cudaMemcpy(gb_prob, d_prob_b, 64, cudaMemcpyDeviceToHost));
+
+            const DFlashTreePlan cp = cpu_dflash_tree_select16(
+                h_pred_u16.data(), h_succ_u16.data(), h_cand.data(), h_gate.data(),
+                anchor, rank, V, tau, h_cnt.data(), b0, bd, gm, h_alpha.data(), tau_ramp, lz);
+
+            for (int i = 0; i < 16; ++i) {
+                CHECK_EQ(gb_ids[i], ga_ids[i], "Fast lattice vs 1-CTA id mismatch node " + std::to_string(i));
+                CHECK_EQ(gb_par[i], ga_par[i], "Fast lattice vs 1-CTA parent mismatch node " + std::to_string(i));
+                CHECK_EQ(gb_dep[i], ga_dep[i], "Fast lattice vs 1-CTA depth mismatch node " + std::to_string(i));
+                CHECK_EQ(static_cast<int>(gb_mask[i]), static_cast<int>(ga_mask[i]), "Fast lattice vs 1-CTA mask mismatch");
+                CHECK_TRUE(std::fabs(gb_prob[i] - ga_prob[i]) <= 1e-5f, "Fast lattice vs 1-CTA prob mismatch");
+
+                CHECK_EQ(gb_ids[i], cp.token_ids[i], "Fast lattice vs CPU id mismatch node " + std::to_string(i));
+                CHECK_EQ(gb_par[i], cp.parent[i], "Fast lattice vs CPU parent mismatch node " + std::to_string(i));
+                CHECK_EQ(gb_dep[i], cp.depth[i], "Fast lattice vs CPU depth mismatch node " + std::to_string(i));
+                CHECK_EQ(static_cast<int>(gb_mask[i]), static_cast<int>(cp.attn_mask[i]), "Fast lattice vs CPU mask mismatch");
+                CHECK_TRUE(std::fabs(gb_prob[i] - cp.node_prob[i]) <= 1e-5f, "Fast lattice vs CPU prob mismatch");
+            }
+
+            cudaFree(d_pred); cudaFree(d_succ); cudaFree(d_cand); cudaFree(d_gate); cudaFree(d_alpha); cudaFree(d_lat);
+            cudaFree(d_ids_a); cudaFree(d_par_a); cudaFree(d_dep_a); cudaFree(d_mask_a); cudaFree(d_prob_a);
+            cudaFree(d_ids_b); cudaFree(d_par_b); cudaFree(d_dep_b); cudaFree(d_mask_b); cudaFree(d_prob_b);
+            cudaFree(d_anchor); cudaFree(d_cnt);
+        }
+    }
+    std::printf("[PASS] test_fast_lattice_tree16_parity (rank=256 uint4 & rank=64, logZ & tau_ramp)\n");
+}
+
+// ============================================================================
+// Test 30: Exact tree-depth k_verify_exp_race parity (top_k<=64 & full-vocab)
+// ============================================================================
+static void test_tree_ze_exp_race_exactness() {
+    std::mt19937 rng(0xE9F8ACEDu);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    constexpr int W = 16;
+    constexpr int V = 2048;
+    constexpr uint64_t kSeed = 0x123456789ABCDEF0ULL;
+    constexpr uint64_t kPos0 = 37ULL;
+    const int32_t h_depth[W] = {0, 1, 1, 2, 2, 2, 3, 3, 1, 4, 4, 5, 2, 3, 6, 7};
+
+    std::vector<float> h_logits(static_cast<size_t>(W) * static_cast<size_t>(V));
+    for (float& x : h_logits) x = nd(rng);
+
+    float* d_logits = nullptr;
+    int32_t *d_depth = nullptr, *d_out_tree = nullptr, *d_out_one = nullptr;
+    GLIMMER_CUDA_CHECK(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)));
+    GLIMMER_CUDA_CHECK(cudaMalloc(&d_depth, W * sizeof(int32_t)));
+    GLIMMER_CUDA_CHECK(cudaMalloc(&d_out_tree, W * sizeof(int32_t)));
+    GLIMMER_CUDA_CHECK(cudaMalloc(&d_out_one, sizeof(int32_t)));
+    GLIMMER_CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    GLIMMER_CUDA_CHECK(cudaMemcpy(d_depth, h_depth, W * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    struct Case { int top_k; float top_p; float min_p; float temp; const char* name; };
+    const Case cases[2] = {
+        {40, 0.9f, 0.05f, 0.7f, "top64"},
+        {0,  0.9f, 0.0f,  0.8f, "fullvocab"},
+    };
+    for (const auto& cs : cases) {
+        const float inv_t = 1.0f / cs.temp;
+        kern::k_verify_exp_race<<<W, 256, 0, 0>>>(
+            d_logits, nullptr, d_out_tree, nullptr,
+            V, inv_t, cs.top_k, cs.top_p, cs.min_p, kSeed, kPos0, d_depth);
+        GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+        int32_t got[W];
+        GLIMMER_CUDA_CHECK(cudaMemcpy(got, d_out_tree, W * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        for (int u = 0; u < W; ++u) {
+            kern::k_verify_exp_race<<<1, 256, 0, 0>>>(
+                d_logits + static_cast<size_t>(u) * static_cast<size_t>(V),
+                nullptr, d_out_one, nullptr,
+                V, inv_t, cs.top_k, cs.top_p, cs.min_p, kSeed, kPos0 + static_cast<uint64_t>(h_depth[u]));
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            int32_t ref = -1;
+            GLIMMER_CUDA_CHECK(cudaMemcpy(&ref, d_out_one, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CHECK_EQ(got[u], ref,
+                     std::string("tree k_verify_exp_race mismatch ") + cs.name + " node " + std::to_string(u));
+        }
+    }
+    cudaFree(d_logits); cudaFree(d_depth); cudaFree(d_out_tree); cudaFree(d_out_one);
+    std::printf("[PASS] test_tree_ze_exp_race_exactness (top_k=40 & full-vocab)\n");
+}
+
+// ============================================================================
+// Test 31: End-to-end non-greedy Tree-16 (ze bit-exact, non-ze GPU, penalized)
+// ============================================================================
+static void test_tree_nongreedy_e2e_parity(const TempDir& tmp) {
+    struct ScopedSpecMode {
+        bool had = false;
+        std::string prev;
+        explicit ScopedSpecMode(const char* val) {
+            if (const char* cur = std::getenv("GLIMMER_SPEC_MODE")) {
+                had = true;
+                prev = cur;
+            }
+#ifdef _WIN32
+            _putenv_s("GLIMMER_SPEC_MODE", val ? val : "");
+#else
+            if (val && val[0]) setenv("GLIMMER_SPEC_MODE", val, 1);
+            else unsetenv("GLIMMER_SPEC_MODE");
+#endif
+        }
+        ~ScopedSpecMode() {
+#ifdef _WIN32
+            _putenv_s("GLIMMER_SPEC_MODE", had ? prev.c_str() : "");
+#else
+            if (had) setenv("GLIMMER_SPEC_MODE", prev.c_str(), 1);
+            else unsetenv("GLIMMER_SPEC_MODE");
+#endif
+        }
+    };
+
+    const auto tgt_path = tmp.path / "target_tree_ng_e2e.gguf";
+    const auto dft_path = tmp.path / "draft_tree_ng_e2e.gguf";
+    SynthTargetSpec ts;
+    ts.n_layers = 5;
+    ts.n_embd = 6656;
+    ts.n_ff = 256;
+    ts.n_head = 32;
+    ts.n_kv = 2;
+    ts.head_dim = 128;
+    ts.vocab = 64;
+    ts.sw_win = 16;
+    ts.mat_type = 1; // FP16
+    write_synthetic_target_gguf(tgt_path, ts);
+
+    SynthDraftSpec ds;
+    ds.n_embd = 6656;
+    ds.n_ff = 256;
+    ds.n_head = 2;
+    ds.n_kv = 2;
+    ds.head_dim = 128;
+    ds.vocab = 64;
+    ds.sw_win = 16;
+    ds.selector_rank = 65;
+    write_synthetic_draft_gguf(dft_path, ds);
+
+    std::vector<int32_t> prompt(20);
+    for (int i = 0; i < 20; ++i) prompt[i] = (i * 5 + 3) % 50;
+
+    SampleOptions smp{};
+    smp.temperature = 0.7f;
+    smp.top_k = 40;
+    smp.top_p = 0.9f;
+    smp.seed = 42ULL;
+
+    // 1. GLIMMER_SPEC_MODE=ze: Tree-16 must match plain T=1 bit-for-bit across all 32 tokens.
+    {
+        ScopedSpecMode guard("ze");
+        GlimmerEngineOptions p_opt{};
+        p_opt.target_gguf = tgt_path.string();
+        p_opt.max_context = 512;
+        p_opt.kv_mode = KvMode::Fp16;
+        p_opt.suffix_mode = 0;
+        GlimmerEngine plain_eng(p_opt);
+        RunStats st_p{};
+        const auto ref = plain_eng.generate(prompt, 32, smp, false, st_p);
+
+        GlimmerEngineOptions t_opt{};
+        t_opt.target_gguf = tgt_path.string();
+        t_opt.draft_gguf = dft_path.string();
+        t_opt.max_context = 512;
+        t_opt.kv_mode = KvMode::Fp16;
+        t_opt.suffix_mode = 0;
+        t_opt.df2_selector = 3; // Tree
+        t_opt.df2_tau = 1.5f;
+        t_opt.df2_beta0 = 0.5f;
+        t_opt.df2_beta_deep = 0.5f;
+        GlimmerEngine tree_eng(t_opt);
+        RunStats st_t{};
+        const auto got = tree_eng.generate(prompt, 32, smp, false, st_t);
+        CHECK_EQ(static_cast<int>(got.size()), 32, "ZE Tree-16 length mismatch");
+        CHECK_EQ(static_cast<int>(ref.size()), 32, "ZE plain T=1 length mismatch");
+        CHECK_TRUE(got == ref, "ZE Tree-16 non-greedy mismatch vs plain T=1");
+        CHECK_TRUE(st_t.drafts_offered > 0, "ZE Tree-16 must offer draft tokens");
+    }
+
+    // 2. Default non-ZE unpenalized Tree-16 (graph_raw_tree_taps + parallel GPU k_verify_exp_race).
+    // 3. Penalized Tree-16 (lazy path-exact GPU k_verify_exp_race walk).
+    {
+        ScopedSpecMode guard("");
+        GlimmerEngineOptions t_opt{};
+        t_opt.target_gguf = tgt_path.string();
+        t_opt.draft_gguf = dft_path.string();
+        t_opt.max_context = 512;
+        t_opt.kv_mode = KvMode::Fp16;
+        t_opt.suffix_mode = 0;
+        t_opt.df2_selector = 3; // Tree
+        t_opt.df2_tau = 1.5f;
+        t_opt.df2_beta0 = 0.5f;
+        t_opt.df2_beta_deep = 0.5f;
+        GlimmerEngine tree_eng(t_opt);
+
+        RunStats st_ng{};
+        const auto ng = tree_eng.generate(prompt, 32, smp, false, st_ng);
+        CHECK_EQ(static_cast<int>(ng.size()), 32, "Non-ZE Tree-16 length mismatch");
+        CHECK_TRUE(st_ng.drafts_offered > 0, "Non-ZE Tree-16 must offer draft tokens");
+        for (int32_t t : ng) CHECK_TRUE(t >= 0 && t < ts.vocab, "Non-ZE Tree-16 token out of vocab");
+
+        SampleOptions psmp = smp;
+        psmp.penalty_repeat = 1.15f;
+        psmp.penalty_last_n = 32;
+        RunStats st_pen{};
+        const auto pg = tree_eng.generate(prompt, 32, psmp, false, st_pen);
+        CHECK_EQ(static_cast<int>(pg.size()), 32, "Penalized Tree-16 length mismatch");
+        CHECK_TRUE(st_pen.drafts_offered > 0, "Penalized Tree-16 must offer draft tokens");
+        for (int32_t t : pg) CHECK_TRUE(t >= 0 && t < ts.vocab, "Penalized Tree-16 token out of vocab");
+    }
+    std::printf("[PASS] test_tree_nongreedy_e2e_parity (ze exact, non-ze graphed GPU, penalized GPU)\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -5389,6 +6293,15 @@ int main(int argc, char** argv) {
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
         run_if("test_sm120_wave2_tasks", [&]() { test_sm120_wave2_tasks(prop); });
+        run_if("test_bellman_selector_parity_and_optimality", [&]() { test_bellman_selector_parity_and_optimality(); });
+        run_if("test_tree_builder_invariants_and_parity", [&]() { test_tree_builder_invariants_and_parity(); });
+        run_if("test_tree_attention_and_rope_exactness", [&]() { test_tree_attention_and_rope_exactness(tmp); });
+        run_if("test_tree_kv_and_tap_compaction_parity", [&]() { test_tree_kv_and_tap_compaction_parity(tmp); });
+        run_if("test_tree_compact_dev_parity", [&]() { test_tree_compact_dev_parity(); });
+        run_if("test_topk16_logz_alpha_exactness", [&]() { test_topk16_logz_alpha_exactness(); });
+        run_if("test_fast_lattice_tree16_parity", [&]() { test_fast_lattice_tree16_parity(); });
+        run_if("test_tree_ze_exp_race_exactness", [&]() { test_tree_ze_exp_race_exactness(); });
+        run_if("test_tree_nongreedy_e2e_parity", [&]() { test_tree_nongreedy_e2e_parity(tmp); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

@@ -72,7 +72,16 @@ struct GlimmerEngineOptions {
     int host_selector = -1;                 // -1 = auto (ON <= 16 GiB), 0 = GPU, 1 = Host RAM (saves 197.3 MiB)
     int cpu_ffn_groups = -1;                // -1 = auto from planner (0 on >=12-16G, 16..36 on 8-10G), 0..78 explicit
     int suffix_mode = -1;                   // -1 = auto (ON standalone & chained), 0 = off, 1 = force on
+    int suffix_strict = -1;                 // -1 = env/default (1), 0 = legacy suffix gating, 1 = strict (wide/cursor only)
     int draft_offer_k = 15;                 // 4, 7, 8, or 15 proposals verified per DFlash-2 round
+    int df2_selector = -1;                  // -1 = env/default (tree), 0=greedy, 1=bellman, 2=viterbi, 3=tree
+    float df2_tau = -1.0f;                  // <= 0 = env/default (1.5f), else softmax calibration tau in [0.1, 10.0]
+    float df2_beta0 = -1.0f;                // < 0 = env/default (0.5f), else row-0 bilinear weight in [0.0, 2.0]
+    float df2_beta_deep = -1.0f;            // < 0 = env/default (0.5f), else row>=1 bilinear weight in [0.0, 2.0]
+    float df2_gamma = -1.0f;                // <= 0 = env/default (1.0f), else tree depth discount in [0.1, 1.0]
+    float df2_logz = -1.0f;                 // < 0 = env/default (0.0f), else full-vocab logZ power in [0.0, 2.0]
+    float df2_tau_ramp = -1.0f;             // < 0 = env/default (0.0f), else per-depth tau ramp in [0.0, 1.0]
+    int df2_adaptive = -1;                  // -1 = env/default (0), 0 = fixed width, 1 = adaptive W in {4,8,16}
     int split_layer = 0;                    // 0 = auto byte-balanced dual-GPU layer cut
     int prefill_fp8 = -1;                   // -1 = auto (ON on SM89/120/121), 0 = force BF16/FP16, 1 = force FP8
     bool fast_exp2 = false;
