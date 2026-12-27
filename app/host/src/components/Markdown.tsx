@@ -213,13 +213,15 @@ export function continuesParagraph(lines: string[], at: number): boolean {
         return false;
     return !displayBlock(lines, at);
 }
-const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClosePreview }: {
+const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClosePreview, defer = false }: {
     language: string;
     code: string;
     lineCount: number;
     preview: PreviewArtifact | null;
     onPreview?: (a: PreviewArtifact) => void;
     onClosePreview?: (id: string) => void;
+    /** The fence is still being written: show plain text instead of re-tokenising the whole block on every flush. */
+    defer?: boolean;
 }) {
     useStore(s => s.language);
     const [wrap, setWrap] = useState(false);
@@ -240,9 +242,9 @@ const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount,
           <CopyBtn text={code} label="Code" title="Copy code" size={15}/>
         </span>
       </div>
-      <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>
+      <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap} defer={defer}/>
     </div>);
-}, (a, b) => a.language === b.language && a.code === b.code && a.lineCount === b.lineCount && a.preview?.id === b.preview?.id && a.preview?.content === b.preview?.content && a.onPreview === b.onPreview && a.onClosePreview === b.onClosePreview);
+}, (a, b) => a.language === b.language && a.code === b.code && a.lineCount === b.lineCount && a.preview?.id === b.preview?.id && a.preview?.content === b.preview?.content && a.onPreview === b.onPreview && a.onClosePreview === b.onClosePreview && a.defer === b.defer);
 function listIndent(line: string): number {
     let n = 0;
     for (let k = 0; k < line.length; k++) {
@@ -383,6 +385,9 @@ export function splitMarkdownSegments(text: string): string[] {
 
 interface MarkdownProps {
     text: string;
+    /** The message this text belongs to is still being written: a code fence that has not closed yet is shown
+        uncoloured until it is whole, so a streaming reply does not re-tokenise the growing block on every flush. */
+    streaming?: boolean;
     onOpenLink?: (url: string) => void;
     /** Where an HTML or Markdown code block can be shown in the sidebar: the message it belongs to, and the handlers that open and close a preview. */
     previewId?: string;
@@ -394,7 +399,7 @@ interface MarkdownProps {
     onOpenFolder?: (filePath: string, dirPath: string) => void;
 }
 
-const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession, onOpenFile, onOpenFolder }: MarkdownProps) {
+const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previewId, onPreview, onClosePreview, imageSession, onOpenFile, onOpenFolder, deferHighlight = false }: MarkdownProps & { deferHighlight?: boolean }) {
     useStore(s => s.language);
     const fileHandlers: FileClickHandlers | undefined = useMemo(
         () => (onOpenFile || onOpenFolder ? { onOpenFile, onOpenFolder } : undefined),
@@ -417,10 +422,13 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             const key = i++;
             while (i < lines.length && !closesFence(lines[i], fence))
                 body.push(lines[i++]);
+            // A fence with no closing line is the one the model is still writing: while the reply streams it is
+            // shown as plain text (SyntaxCode's defer) instead of being re-tokenised in full on every token flush.
+            const closed = i < lines.length;
             i++;
             const code = body.join('\n');
             const preview = previewId && onPreview ? codePreview(previewId, language, code) : null;
-            nodes.push(<CodeFenceBlock key={key} language={language} code={code} lineCount={body.length} preview={preview} onPreview={onPreview} onClosePreview={onClosePreview}/>);
+            nodes.push(<CodeFenceBlock key={key} language={language} code={code} lineCount={body.length} preview={preview} onPreview={onPreview} onClosePreview={onClosePreview} defer={!!deferHighlight && !closed}/>);
             continue;
         }
         const call = failedCall(lines, i);
@@ -502,6 +510,6 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
 export function Markdown(props: MarkdownProps) {
     const segments = useMemo(() => splitMarkdownSegments(props.text), [props.text]);
     if (segments.length === 1)
-        return <MarkdownSegment {...props} text={segments[0]}/>;
-    return <>{segments.map((seg, idx) => <MarkdownSegment key={idx} {...props} text={seg}/>)}</>;
+        return <MarkdownSegment {...props} deferHighlight={!!props.streaming} text={segments[0]}/>;
+    return <>{segments.map((seg, idx) => <MarkdownSegment key={idx} {...props} deferHighlight={!!props.streaming} text={seg}/>)}</>;
 }

@@ -106,8 +106,16 @@ export function ChatScreen() {
             const { scale, viewport } = measureFrame();
             setSelection({ text, messageId: host.getAttribute('data-message-id') ?? '', role: host.classList.contains('st-msg--user') ? 'user' : 'assistant', x: Math.min(viewport.width - 96 * scale, Math.max(8, rect.left)) / scale, y: Math.max(8, rect.top - 40 * scale) / scale });
         };
-        document.addEventListener('selectionchange', read);
-        return () => document.removeEventListener('selectionchange', read);
+        /* selectionchange fires on every mouse move while a selection is dragged, and each read measures the
+           page (a forced layout) and re-renders the screen. One read per frame is the same to the eye. */
+        let frame = 0;
+        const onSelectionChange = () => {
+            if (frame)
+                return;
+            frame = requestAnimationFrame(() => { frame = 0; read(); });
+        };
+        document.addEventListener('selectionchange', onSelectionChange);
+        return () => { document.removeEventListener('selectionchange', onSelectionChange); if (frame) cancelAnimationFrame(frame); };
     }, [session?.id]);
     // Messages parked while an answer was written go one by one, each when the chat is quiet again,
     // and only from the chat that is also the active one: sendMessage sends to that one (#5806, parkedReady).
@@ -240,7 +248,13 @@ export function ChatScreen() {
     /* A run that finishes with a file the sidebar can show opens its main result there by itself (one file, never several). Only a run seen
        finishing here does it: opening an old chat shows nothing new. A file that cannot be read just stays a card with Open. */
     const replyWasStreaming = useRef<Map<string, boolean>>(new Map());
-    const lastReply = [...(session?.messages ?? [])].reverse().find(m => m.role === 'assistant');
+    // Walked from the end: the screen re-renders on every token flush, and copying plus reversing the whole
+    // message array to find the last reply was work proportional to the conversation length, ten times a second.
+    const allMessages = session?.messages ?? [];
+    let lastReply: ChatMessage | undefined;
+    for (let i = allMessages.length - 1; i >= 0; i--) {
+        if (allMessages[i].role === 'assistant') { lastReply = allMessages[i]; break; }
+    }
     useEffect(() => {
         if (!session || !lastReply) return;
         const before = replyWasStreaming.current.get(lastReply.id);
@@ -382,6 +396,24 @@ export function ChatScreen() {
             return 'down';
         return null;
     };
+    /* The pill state (how far from the bottom, whether your last prompt is off screen) is geometry: reading it
+       forces a layout, and it was read from three places — every scroll event, every content growth while a
+       reply streams, and the follow effect — right after a scrollTop write, so the page re-laid-out two or more
+       times per frame. One read per frame, whoever asked last. */
+    const scrollStateFrame = useRef(0);
+    const scheduleScrollState = useCallback(() => {
+        if (scrollStateFrame.current)
+            return;
+        scrollStateFrame.current = requestAnimationFrame(() => {
+            scrollStateFrame.current = 0;
+            const el = scroller.current;
+            if (!el)
+                return;
+            setAwayFromBottom(distanceFromBottom(el) > PILL_DISTANCE);
+            setLastPromptOff(promptOffset(el));
+        });
+    }, []);
+    useEffect(() => () => { if (scrollStateFrame.current) cancelAnimationFrame(scrollStateFrame.current); }, []);
     /* A reply that finishes while you are reading further up has no way to say so
        — the text simply stops arriving off screen. The pill pulses once, on
        opacity alone, so the cue is noticed without anything moving. */
@@ -459,7 +491,7 @@ export function ChatScreen() {
             }
             if (pinned.current)
                 el.scrollTop = el.scrollHeight;
-            setLastPromptOff(promptOffset(el));
+            scheduleScrollState();
         });
         ro.observe(inner);
         // The scroller itself shrinks when a question appears above the message box (the approval dock): keep the end in view then too.
@@ -492,7 +524,7 @@ export function ChatScreen() {
         }
         if (pinned.current || sent)
             scrollToLatest();
-        setLastPromptOff(promptOffset(el));
+        scheduleScrollState();
     }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest]);
     // Scroll position is remembered per conversation, so returning to one puts you
     // back where you were reading rather than at the top or the bottom.
@@ -669,8 +701,7 @@ export function ChatScreen() {
             // us, or the pill flickers as turns render during a scroll.
             const distance = distanceFromBottom(el);
             pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current, streamingRef.current);
-            setAwayFromBottom(distance > PILL_DISTANCE);
-            setLastPromptOff(promptOffset(el));
+            scheduleScrollState();
         }} onWheel={(e) => {
             readerInput.current = Date.now();
             if (wheelLeavesBottom(e.deltaY) && e.currentTarget.scrollTop > 0)
@@ -1122,8 +1153,8 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
         {tr(planCard ? <PlanCard chatId={activeSession} planId={m.planId!}/> : null)}
         {tr(m.error ? (<ErrorNotice message={m.error} detail={m.errorDetail} {...contextRecovery(m.errorCode, chatMode)}/>) : null)}
         {tr(!stageSummary && !m.reasoning && workLog && hasMeaningfulWorkSteps(workLog.steps) ? <details className="activity-history"><summary className="worklog-summary" data-live={m.streaming || undefined}><span className="worklog-summary__label">{tr('Work log')}</span>{tr(workLog.totalDurationMs >= 500 ? <span className="worklog-summary__time">{formatStepDuration(workLog.totalDurationMs)}</span> : null)}<Icon name="chevron" size={12} className="worklog-summary__chev"/><span className="worklog-summary__count">{tr(workLog.steps.length === 1 ? '1 step' : '{0} steps', [workLog.steps.length])}</span></summary><ol className="worklog-list">{tr(workLog.steps.map(step => <li key={step.key} className="worklog-step" data-kind={step.kind} data-live={step.live || undefined}><span className="worklog-step__dot" aria-hidden="true"><Icon name={step.icon} size={12}/></span><span className="worklog-step__body"><span className="worklog-step__title">{tr(step.title)}</span>{tr(step.badge ? <span className="worklog-step__badge">{tr(step.badge)}</span> : null)}</span>{tr(step.durationMs ? <span className="worklog-step__dur">{formatStepDuration(step.durationMs)}</span> : null)}</li>))}</ol></details> : null)}
-        {tr(grouped && !planCard && !m.timeSkipId ? m.blocks!.map((b, i) => b.kind === 'group' ? <ActivityLine key={b.id} group={b} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <Markdown key={i} text={b.text} onOpenLink={onOpenLink} imageSession={activeSession} previewId={`${m.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/>) : null)}
-        {tr(m.content && !planCard && !grouped ? (<Markdown text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : m.content} onOpenLink={onOpenLink} imageSession={activeSession} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/>) : !m.error && m.streaming && !liveStatus ? (<span className="typing" aria-label={tr("Generating")}>
+        {tr(grouped && !planCard && !m.timeSkipId ? m.blocks!.map((b, i) => b.kind === 'group' ? <ActivityLine key={b.id} group={b} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <Markdown key={i} text={b.text} streaming={!!m.streaming} onOpenLink={onOpenLink} imageSession={activeSession} previewId={`${m.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/>) : null)}
+        {tr(m.content && !planCard && !grouped ? (<Markdown text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : m.content} streaming={!!m.streaming} onOpenLink={onOpenLink} imageSession={activeSession} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/>) : !m.error && m.streaming && !liveStatus ? (<span className="typing" aria-label={tr("Generating")}>
             <i />
             <i />
             <i />

@@ -2619,6 +2619,22 @@ textarea.st-input {
   -webkit-backdrop-filter: var(--st-material-regular);
   backdrop-filter: var(--st-material-regular);
 }
+/* While a reply is written the composer's glass sits over text that changes every frame: re-blurring that
+   region per frame is pure compositor cost, worst on the machines that are already struggling. The tint
+   stays, so the surface keeps its colour — only the blur stops (the transcript under it is moving anyway).
+   markTurn() toggles data-streaming on <html>; with an opaque theme the material is already none. */
+html[data-streaming='true'] .composer {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+/* The same reasoning as the composer's, for the header: while a reply streams, messages move under
+   the header's glass, and re-blurring that region per frame is pure compositor cost — worst of all
+   on the software renderer a machine without a working DMA-BUF path falls back to. The tint stays,
+   so the surface keeps its colour; only the blur stops. */
+html[data-streaming='true'] .main__head {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 /* The box's third line: the keys you need, inside the surface you are typing
    into, rather than floating underneath it. */
 .composer__hints {

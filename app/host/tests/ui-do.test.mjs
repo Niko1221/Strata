@@ -426,7 +426,8 @@ test('#4785 a quoted message carries the quotes in one fixed form and reads back
 test('#4785 quoting is wired: the menu, the selection, the box above the composer, the sending and the sent bubble', () => {
   const chat = src('screens/Chat.tsx');
   assert.equal((chat.match(/addQuote\(activeSession, m\.content, m\.id, '(user|assistant)'\)/g) ?? []).length, 2, 'a Quote item in the menu of both kinds of message');
-  assert.match(chat, /document\.addEventListener\('selectionchange', read\)/);
+  assert.match(chat, /document\.addEventListener\('selectionchange', onSelectionChange\)/);
+  assert.match(chat, /frame = requestAnimationFrame\(\(\) => \{ frame = 0; read\(\); \}\)/, 'the selection read is coalesced to one per frame');
   assert.match(chat, /data-message-id=\{m\.id\}/);
   assert.match(chat, /if \(!quotes\.length \|\| text\.startsWith\('\/'\)\) return text;/, 'a command goes out as typed');
   assert.match(chat, /if \(!numbered\) return composeQuoted\(quotes\.map\(q => q\.text\), text\);/, '#5993: with "Number quotes" off the form is the one of #4785');

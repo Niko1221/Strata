@@ -1,10 +1,22 @@
+const cleanReasoningLine = (l: string) => l.replace(/^[\s>*#\-•\d.]+/, '').replace(/[*_`]/g, '').replace(/([a-z])\.([A-Z])/g, '$1. $2').trim();
+
 /** The newest line of the model's reasoning, trimmed for one compact row (while it is still reasoning, the row shows what it is thinking about). */
 export function lastReasoningLine(text: string | undefined, max = 110): string {
-  const lines = String(text ?? '')
-    .split(/\r?\n/)
-    .map(l => l.replace(/^[\s>*#\-•\d.]+/, '').replace(/[*_`]/g, '').replace(/([a-z])\.([A-Z])/g, '$1. $2').trim())
-    .filter(Boolean);
-  const line = lines.at(-1) ?? '';
+  const src = String(text ?? '');
+  /* Scanned from the end: this row is redrawn on every token flush while the model thinks, and splitting the
+     whole reasoning text — every line cleaned by three regexes — to read its last line was O(length) per flush.
+     Lines that clean to nothing (a lone marker, an empty line) are skipped, as the split-and-filter version did. */
+  let end = src.length;
+  let line = '';
+  while (end > 0) {
+    const nl = src.lastIndexOf('\n', end - 1);
+    let candidate = src.slice(nl + 1, end);
+    if (candidate.endsWith('\r')) candidate = candidate.slice(0, -1);
+    const cleaned = cleanReasoningLine(candidate);
+    if (cleaned) { line = cleaned; break; }
+    if (nl < 0) break;
+    end = nl;
+  }
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 

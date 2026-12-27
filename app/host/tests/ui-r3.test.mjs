@@ -113,11 +113,13 @@ test('13: Load model has no pop-up: the size and the warnings are in the page, a
 test('9: a chat that is working shows it on its sidebar row, and the model chip says which chat when it is elsewhere', () => {
   const bar = read('src/app/Sidebar.tsx'), css = read('src/styles/liquid.css');
   assert.match(bar, /const working = new Set\(liveCount \? liveChatIds\(\) : \[\]\)/, 'the same list of running turns the board reads');
-  assert.match(bar, /data-working=\{working\.has\(s\.id\) \|\| undefined\}/);
-  assert.match(bar, /working\.has\(s\.id\) \? <span className="navsession__working" role="img" aria-label=\{tr\("Working"\)\}/, 'a labelled cue, not only colour');
-  assert.match(bar, /!working\.has\(s\.id\) && isUnread\(s, activeSession\) \? <span className="navsession__unread"/, 'a working chat is not also shown as unread');
+  // The row is the memoised SessionRow component now (the sidebar redraws on every token flush; unchanged rows must not redraw).
+  assert.match(bar, /data-working=\{working \|\| undefined\}/);
+  assert.match(bar, /working \? <span className="navsession__working" role="img" aria-label=\{tr\("Working"\)\}/, 'a labelled cue, not only colour');
+  assert.match(bar, /!working && isUnread\(s, activeSession\) \? <span className="navsession__unread"/, 'a working chat is not also shown as unread');
   // GUI-FB2 item 6: the ring comes BEFORE the chat's name
-  assert.ok(bar.indexOf('navsession__working') < bar.indexOf('<span className="navsession__title">'), 'the ring is left of the name');
+  const row = bar.slice(bar.indexOf('const SessionRow'));
+  assert.ok(row.indexOf('navsession__working') < row.indexOf('<span className="navsession__title">'), 'the ring is left of the name');
   assert.match(bar, /\{workingLine \?\? modelQuant\}/, 'the model chip names the working chat');
   assert.match(bar, /!\(location\.route === 'chat' && id === activeSession\)/, 'no line for the chat that is in front of the person');
   // a stroked SVG circle (round caps), not a bordered box: it stays round at fractional sizes and turning angles
