@@ -80,14 +80,25 @@ public:
     /// `round_ms` the whole round. `conf` the same values `choose` saw.
     void observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms);
 
-    double p(int slot, float conf) const;   ///< calibrated, with this request's bias
+    /// T2.3: Dual `<think>` vs final-answer Platt calibration regime switch (arXiv:2607.25852 Table 6).
+    void set_thinking(bool in_think) noexcept { in_think_ = in_think; }
+    bool thinking() const noexcept { return in_think_; }
+
+    double p(int slot, float conf) const;   ///< calibrated, with the active regime's bias
     double rate() const;                    ///< lambda in tokens per ms; 0 before the first round
-    double bias() const { return bias_; }
+    double bias() const { return in_think_ ? bias_think_ : bias_answer_; }
+    double bias_think() const noexcept { return bias_think_; }
+    double bias_answer() const noexcept { return bias_answer_; }
+    long think_updates() const noexcept { return think_updates_; }
+    long answer_updates() const noexcept { return answer_updates_; }
 
 private:
     DflyGateConfig c_;
     DflyWindowCosts* costs_;
-    double bias_ = 0.0, tok_ = 0.0, ms_ = 0.0;
+    bool in_think_ = false;
+    double bias_answer_ = 0.0, bias_think_ = 0.0;
+    long think_updates_ = 0, answer_updates_ = 0;
+    double tok_ = 0.0, ms_ = 0.0;
 };
 
 }  // namespace strata::hy4_flash

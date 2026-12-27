@@ -1,5 +1,6 @@
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/dfly21_schema.hpp"
+#include "strata/hy4flash_gguf/dfly_slim.hpp"
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
@@ -14,12 +15,16 @@
 #include "strata/hy4flash_gguf/peer_tier.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "own/act_quant.cuh"
+#include "own/bf16_gemv_r4.cuh"
+#include "own/dfly_head_v3.cuh"
 #include "own/swiglu_math.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -32,9 +37,49 @@ namespace strata::hy4_flash {
 
 namespace {
 
-constexpr int kF32 = 0, kQ8_0 = 8, kBF16 = 30;
+constexpr int kF32 = 0, kQ8_0 = 8, kIQ4_NL = 20, kBF16 = 30;
 constexpr int kThreads = 256;
 constexpr int kRows = DflyDrafter::kMaxK + 1;   // 8 for DFly2.1 (block_size=8)
+
+// Zero-env DFly Head Turbo v3 telemetry counters (accurate across both eager execution & CUDA graph replay).
+std::atomic<int> g_v3_iq4_nl_active{0};
+std::atomic<uint64_t> g_v3_vram_saved_bytes{0};
+std::atomic<uint64_t> g_v3_load_us{0};
+std::atomic<uint64_t> g_v3_rv512_hits{0};
+std::atomic<uint64_t> g_v3_engaged0_clamp_hits{0};
+std::atomic<uint64_t> g_v3_suffix_bypass_rounds{0};
+std::atomic<int> g_v3_capture_blocks{0};
+std::atomic<uint64_t> g_v3_think_gate_updates{0};
+std::atomic<uint64_t> g_v3_answer_gate_updates{0};
+std::atomic<int> g_v3_shortlist_k{0};
+std::atomic<uint64_t> g_v3_shortlist_tier0_hits{0};
+std::atomic<uint64_t> g_v3_shortlist_tier1_fallbacks{0};
+std::atomic<uint64_t> g_v3_rope_delta_rounds{0};
+
+int dfly_shortlist_k_cfg() {
+    // T2.2 silicon verdict (Rule 2): on all official GSQ-RCO quantized models (output.weight is IQ3_S/Q4_K/IQ4_XS,
+    // 152-209 MiB), full-vocab own::mmvq is already ~0.08-0.15 ms/round, so 8K/16K shortlist + row-gather + Tier-1
+    // fallback hurt Q3_K TG (-0.6%..-2.9%) and tight-VRAM 5080 acceptance (-13%..-23% tau). Default is strictly 0;
+    // opt-in STRATA_HY4_FLASH_DFLY_SHORTLIST=16384 remains available for BF16-head models (0-VRAM indexed GEMV).
+    static const int k = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_SHORTLIST");
+        if (v == nullptr) return 0;
+        const int n = std::atoi(v);
+        if (n <= 0) return 0;
+        return std::clamp(n, 512, own::DflyActiveVocabShortlist::kMaxShortlist);
+    }();
+    return k;
+}
+
+float dfly_shortlist_margin_cfg() {
+    static const float m = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_SHORTLIST_MARGIN");
+        if (v == nullptr || *v == '\0') return 1.25f;
+        const float f = std::strtof(v, nullptr);
+        return (std::isfinite(f) && f >= 0.0f) ? f : 1.25f;
+    }();
+    return m;
+}
 
 unsigned blocks_for(long long n) {
     long long b = (n + kThreads - 1) / kThreads;
@@ -132,15 +177,19 @@ bool dfly_draft_graph_on() {
 struct DraftRoundParams {
     int32_t anchor;
     int32_t a;
+    int32_t rope_delta;
+    int32_t pad0;
     const float* ctx_hidden;
     const int32_t* ctx_sel[5];
 };
 
 __global__ void draft_prep_k(const DraftRoundParams* __restrict__ p, const uint8_t* __restrict__ emb_src,
                              std::size_t emb_row_bytes, int vocab, int n_embd, int w, int n_head,
-                             int32_t* __restrict__ d_pos, int32_t* __restrict__ d_pq,
+                             int32_t* __restrict__ d_pos, int32_t* __restrict__ d_pos_rope,
+                             int32_t* __restrict__ d_pq,
                              float* __restrict__ d_ctx_hidden, uint8_t* __restrict__ emb_row) {
     const int32_t a = p->a;
+    const int32_t rd = p->rope_delta;
     const int32_t r = p->anchor;
     const float* src_h = p->ctx_hidden;
     const uint8_t* row = emb_src + (std::size_t) (r >= 0 && r < vocab ? r : 0) * emb_row_bytes;
@@ -149,6 +198,7 @@ __global__ void draft_prep_k(const DraftRoundParams* __restrict__ p, const uint8
     const std::size_t pq_n = (std::size_t) w * (std::size_t) n_head;
     for (std::size_t i = idx0; i < (std::size_t) w; i += stride) {
         d_pos[i] = a + (int32_t) i;
+        d_pos_rope[i] = a + rd + (int32_t) i;
         d_pq[i] = a + (int32_t) i + 1;
     }
     for (std::size_t i = idx0; i < pq_n; i += stride)
@@ -193,6 +243,7 @@ struct DraftRoundOut {
     int32_t ids[DflyDrafter::kMaxK];
     float conf[DflyDrafter::kMaxK];
     uint32_t flags[DflyDrafter::kMaxK * kernels::kNonfiniteBlocks];
+    float slot0_margin;
 };
 
 int own_rms_threads(int cols) { return cols <= 256 ? 64 : cols <= 2048 ? 256 : 512; }
@@ -353,9 +404,11 @@ __device__ __forceinline__ void dfly_warp_quant_to_smem(float val, int8_t* sq_ou
 __global__ __launch_bounds__(kThreads) void draft_prep_fused_k(
     const DraftRoundParams* __restrict__ p, const unsigned char* __restrict__ emb_src, int emb_type,
     int vocab, int n_embd, int w, int n_head, const float* __restrict__ emask,
-    int32_t* __restrict__ d_pos, int32_t* __restrict__ d_pq, float* __restrict__ d_ctx_hidden,
+    int32_t* __restrict__ d_pos, int32_t* __restrict__ d_pos_rope,
+    int32_t* __restrict__ d_pq, float* __restrict__ d_ctx_hidden,
     float* __restrict__ e0, float* __restrict__ x) {
     const int32_t a = p->a;
+    const int32_t rd = p->rope_delta;
     const int32_t r_raw = p->anchor;
     const long long r = (r_raw >= 0 && r_raw < vocab) ? r_raw : 0;
     const float* src_h = p->ctx_hidden;
@@ -364,6 +417,7 @@ __global__ __launch_bounds__(kThreads) void draft_prep_fused_k(
     const std::size_t pq_n = (std::size_t) w * (std::size_t) n_head;
     for (std::size_t i = idx0; i < (std::size_t) w; i += stride) {
         d_pos[i] = a + (int32_t) i;
+        d_pos_rope[i] = a + rd + (int32_t) i;
         d_pq[i] = a + (int32_t) i + 1;
     }
     for (std::size_t i = idx0; i < pq_n; i += stride)
@@ -773,89 +827,6 @@ __global__ __launch_bounds__(kThreads) void fused_add_argmax_nonfinite_k(
     }
 }
 
-__global__ __launch_bounds__(kThreads) void fused_lc_out_argmax_nonfinite_k(
-    const float* __restrict__ base, const char* __restrict__ w_out, const float* __restrict__ lc_delta,
-    const float* __restrict__ slot_scale, int slot_idx, int vocab, int per_block,
-    FusedArgRow* __restrict__ sc, int32_t* __restrict__ out_id, uint32_t* __restrict__ out_flags) {
-    __shared__ alignas(16) int8_t s_q[128];
-    __shared__ float s_da[4];
-    const float sc_val = slot_scale[slot_idx];
-    if (threadIdx.x < 128) {
-        const int blk = (int) (threadIdx.x >> 5);
-        const float val = __fmul_rn(lc_delta[threadIdx.x], sc_val);
-        dfly_warp_quant_to_smem(val, s_q, s_da, blk);
-    }
-    __syncthreads();
-
-    const int q = (int) (threadIdx.x & 7);
-    const int b_q = q >> 1;
-    const int part_q = q & 1;
-    const int qw = (int) (threadIdx.x >> 3);
-    const unsigned submask = 0xffu << (threadIdx.x & 24);
-    const int4 a_q = reinterpret_cast<const int4*>(s_q)[q];
-    const float da_q = s_da[b_q];
-
-    const int blk_id = (int) blockIdx.x, nb = (int) gridDim.x;
-    const int lo = blk_id * per_block, hi = min(vocab, lo + per_block);
-    float bv = __int_as_float(0xff800000);
-    int bi = vocab;
-    int bad = 0;
-
-    for (int v0 = lo; v0 < hi; v0 += 32) {
-        const int v = v0 + qw;
-        if (v < hi) {
-            const char* wp = w_out + (size_t) v * 136u + (size_t) b_q * 34u;
-            float dw;
-            unsigned v0w, v1w, v2w, v3w;
-            dfly_q8_load_half(wp, part_q, dw, v0w, v1w, v2w, v3w);
-            int sum = dfly_dp4a_s8(static_cast<int>(v0w), a_q.x, 0);
-            sum = dfly_dp4a_s8(static_cast<int>(v1w), a_q.y, sum);
-            sum = dfly_dp4a_s8(static_cast<int>(v2w), a_q.z, sum);
-            sum = dfly_dp4a_s8(static_cast<int>(v3w), a_q.w, sum);
-            float lc_acc = __fmaf_rn(static_cast<float>(sum), __fmul_rn(dw, da_q), 0.0f);
-            lc_acc = __fadd_rn(lc_acc, 0.0f);
-            lc_acc = __fadd_rn(lc_acc, __shfl_xor_sync(submask, lc_acc, 4));
-            lc_acc = __fadd_rn(lc_acc, __shfl_xor_sync(submask, lc_acc, 2));
-            lc_acc = __fadd_rn(lc_acc, __shfl_xor_sync(submask, lc_acc, 1));
-            if (q == 0) {
-                const float val = __fadd_rn(base[v], lc_acc);
-                bad |= (__float_as_uint(val) & 0x7f800000u) == 0x7f800000u;
-                if (val > bv) { bv = val; bi = v; }
-            }
-        }
-    }
-    dfly_arg_block(bv, bi, vocab);
-    bad = __syncthreads_or(bad);
-    __shared__ bool last;
-    if (threadIdx.x == 0) {
-        sc->v[blk_id] = bv;
-        sc->i[blk_id] = bi;
-        sc->nf[blk_id] = bad ? 1u : 0u;
-        __threadfence();
-        last = atomicAdd(&sc->counter, 1u) == (unsigned) (nb - 1);
-    }
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
-    bv = __int_as_float(0xff800000);
-    bi = vocab;
-    int any_bad = 0;
-    if ((int) threadIdx.x < nb) {
-        bv = ((volatile const float*) sc->v)[threadIdx.x];
-        bi = ((volatile const int32_t*) sc->i)[threadIdx.x];
-        any_bad = ((volatile const uint32_t*) sc->nf)[threadIdx.x] != 0u ? 1 : 0;
-    }
-    dfly_arg_block(bv, bi, vocab);
-    any_bad = __syncthreads_or(any_bad);
-    if (threadIdx.x == 0) {
-        *out_id = bi < vocab ? bi : 0;
-        sc->counter = 0u;
-    }
-    if ((int) threadIdx.x < kernels::kNonfiniteBlocks) {
-        out_flags[threadIdx.x] = (threadIdx.x == 0 && any_bad) ? 1u : 0u;
-    }
-}
-
 const char* kLayerNames[] = {
     "attn_norm", "attn_q_a", "attn_q_a_norm", "attn_q_b", "attn_kv_a_mqa", "attn_kv_a_norm", "attn_k_b",
     "attn_v_b", "attn_sinks", "attn_gate", "attn_output", "post_attention_norm", "ffn_norm", "ffn_gate",
@@ -970,6 +941,10 @@ struct DflyDrafter::Impl {
     // ---- the weights, one device arena
     void* arena = nullptr;
     std::size_t arena_bytes = 0;
+    std::size_t orig_weight_bytes = 0;
+    std::size_t vram_saved_bytes = 0;
+    bool iq4_nl_active = false;
+    double load_ms = 0.0;
     struct Wt { const void* p = nullptr; int type = 0; };
     Wt layer[5][L_COUNT];
     Wt glob[G_COUNT];
@@ -991,12 +966,13 @@ struct DflyDrafter::Impl {
     bool is_bound = false;
     Pending pending;
     std::array<int32_t, kRows> host_pos{};
+    std::array<int32_t, kRows> host_pos_rope{};
     std::vector<int32_t> host_pq;                 // MlaPerQuery's two arrays for this round, staged
     bool pq_ok = false;                           // the attention takes every query in one call a stage
     std::size_t emb_row_bytes = 0;                // one row of the target's token_embd
 
     // scratch views
-    int32_t *d_pos = nullptr, *d_kv_pos = nullptr, *d_sel = nullptr;
+    int32_t *d_pos = nullptr, *d_pos_rope = nullptr, *d_kv_pos = nullptr, *d_sel = nullptr;
     int32_t *d_pq = nullptr, *d_ids = nullptr;    // [W key counts | W * n_head head map]; the k picks
     uint32_t* d_flags = nullptr;                  // logits_nonfinite_rows, a row a slot
     DraftRoundOut* d_out = nullptr;
@@ -1013,13 +989,28 @@ struct DflyDrafter::Impl {
     float *c_in = nullptr, *cg = nullptr, *cu = nullptr, *c_delta = nullptr, *h_corr = nullptr, *logits = nullptr,
           *base_logits = nullptr, *lc_vec = nullptr, *lc_vec_all = nullptr, *lc_acc_h = nullptr,
           *lc_logits = nullptr, *conf_in = nullptr, *conf = nullptr;
+    // Head Turbo v3 buffers (rv=512 candidate gather + T2.2 dynamic active-vocab shortlist)
+    int32_t* d_cand_ids = nullptr;
+    float* d_cand_base = nullptr;
+    uint32_t* d_slot_nf = nullptr;
+    int32_t* d_short_ids = nullptr;
+    float* d_short_logits = nullptr;
+    void* d_short_w = nullptr;
+    std::size_t short_row_bytes = 0;
+    own::DflyActiveVocabShortlist shortlist;
+    int shortlist_k = 0;
+    int shortlist_cooldown = 0;
+    double shortlist_acc_ema = 1.0;
+    int shortlist_obs_rounds = 0;
+    bool last_round_used_shortlist = false;
+
     struct DraftGraph {
         cudaGraphExec_t exec = nullptr;
         int n_sel = -1;
         bool warm = false;
         bool failed = false;
     };
-    DraftGraph graphs[DflyDrafter::kMaxK + 1][2]{};
+    DraftGraph graphs[DflyDrafter::kMaxK + 1][2][2]{};
     DraftRoundParams* h_params = nullptr;
     DraftRoundOut* h_out = nullptr;
     DraftRoundParams* d_params = nullptr;
@@ -1031,13 +1022,14 @@ struct DflyDrafter::Impl {
         if (stream) { cudaStreamSynchronize(stream); }
         if (aux_stream) { cudaStreamSynchronize(aux_stream); }
         for (int ki = 0; ki <= DflyDrafter::kMaxK; ++ki)
-            for (int ei = 0; ei < 2; ++ei) {
-                if (graphs[ki][ei].exec) {
-                    cudaGraphExecDestroy(graphs[ki][ei].exec);
-                    graphs[ki][ei].exec = nullptr;
+            for (int ei = 0; ei < 2; ++ei)
+                for (int si = 0; si < 2; ++si) {
+                    if (graphs[ki][ei][si].exec) {
+                        cudaGraphExecDestroy(graphs[ki][ei][si].exec);
+                        graphs[ki][ei][si].exec = nullptr;
+                    }
+                    graphs[ki][ei][si] = DraftGraph{};
                 }
-                graphs[ki][ei] = DraftGraph{};
-            }
         for (int i = 0; i < 5; ++i) {
             if (ev_gate_join[i]) { cudaEventDestroy(ev_gate_join[i]); ev_gate_join[i] = nullptr; }
             if (ev_gate_fork[i]) { cudaEventDestroy(ev_gate_fork[i]); ev_gate_fork[i] = nullptr; }
@@ -1054,7 +1046,7 @@ struct DflyDrafter::Impl {
     }
 
     DflyResult run(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft, float* confidence,
-                   std::string& err);
+                   std::string& err, int rope_delta);
 };
 
 DflyDrafter::DflyDrafter() : p_(std::make_unique<Impl>()) {}
@@ -1069,6 +1061,78 @@ int DflyDrafter::mask_id() const { return p_->mask_id; }
 int DflyDrafter::vocab() const { return p_->vocab; }
 std::size_t DflyDrafter::weight_bytes() const { return p_->arena_bytes; }
 std::size_t DflyDrafter::scratch_bytes() const { return p_->scratch_bytes; }
+bool DflyDrafter::iq4_nl_active() const { return p_->iq4_nl_active; }
+std::size_t DflyDrafter::vram_saved_bytes() const { return p_->vram_saved_bytes; }
+double DflyDrafter::load_ms() const { return p_->load_ms; }
+int DflyDrafter::shortlist_size() const { return p_->shortlist_k; }
+
+void DflyDrafter::reset_shortlist_for_prompt(const int32_t* prompt, std::size_t n_prompt) {
+    Impl& m = *p_;
+    m.shortlist_cooldown = 0;
+    m.shortlist_acc_ema = 1.0;
+    m.shortlist_obs_rounds = 0;
+    if (m.shortlist_k > 0) m.shortlist.reset_for_prompt(prompt, n_prompt);
+}
+
+void DflyDrafter::observe_output_tokens(const int32_t* tokens, std::size_t n_tokens) {
+    Impl& m = *p_;
+    if (m.shortlist_k > 0) (void) m.shortlist.observe_output_tokens(tokens, n_tokens);
+}
+
+void DflyDrafter::observe_round_outcome(int kv, int accepted) {
+    Impl& m = *p_;
+    if (m.shortlist_k <= 0 || kv <= 0) return;
+    if (m.shortlist_cooldown > 0) {
+        --m.shortlist_cooldown;
+        return;
+    }
+    if (!m.last_round_used_shortlist) return;
+    const double rate = static_cast<double>(accepted) / static_cast<double>(kv);
+    m.shortlist_acc_ema = 0.75 * m.shortlist_acc_ema + 0.25 * rate;
+    ++m.shortlist_obs_rounds;
+    if (m.shortlist_obs_rounds >= 8 && m.shortlist_acc_ema < 0.45) {
+        m.shortlist_cooldown = 16;
+        m.shortlist_acc_ema = 0.75;
+        m.shortlist_obs_rounds = 0;
+    }
+}
+
+DflyTurboV3Stats dfly_turbo_v3_stats() noexcept {
+    DflyTurboV3Stats st{};
+    st.iq4_nl_active = g_v3_iq4_nl_active.load(std::memory_order_relaxed);
+    st.vram_saved_mib = static_cast<double>(g_v3_vram_saved_bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+    st.load_ms = static_cast<double>(g_v3_load_us.load(std::memory_order_relaxed)) / 1000.0;
+    st.rv512_hits = g_v3_rv512_hits.load(std::memory_order_relaxed);
+    st.engaged0_clamp_hits = g_v3_engaged0_clamp_hits.load(std::memory_order_relaxed);
+    st.suffix_bypass_rounds = g_v3_suffix_bypass_rounds.load(std::memory_order_relaxed);
+    st.capture_blocks = g_v3_capture_blocks.load(std::memory_order_relaxed);
+    st.think_gate_updates = g_v3_think_gate_updates.load(std::memory_order_relaxed);
+    st.answer_gate_updates = g_v3_answer_gate_updates.load(std::memory_order_relaxed);
+    st.shortlist_k = g_v3_shortlist_k.load(std::memory_order_relaxed);
+    st.shortlist_tier0_hits = g_v3_shortlist_tier0_hits.load(std::memory_order_relaxed);
+    st.shortlist_tier1_fallbacks = g_v3_shortlist_tier1_fallbacks.load(std::memory_order_relaxed);
+    st.rope_delta_rounds = g_v3_rope_delta_rounds.load(std::memory_order_relaxed);
+    return st;
+}
+
+void dfly_turbo_v3_stats_reset() noexcept {
+    g_v3_rv512_hits.store(0, std::memory_order_relaxed);
+    g_v3_engaged0_clamp_hits.store(0, std::memory_order_relaxed);
+    g_v3_suffix_bypass_rounds.store(0, std::memory_order_relaxed);
+    g_v3_think_gate_updates.store(0, std::memory_order_relaxed);
+    g_v3_answer_gate_updates.store(0, std::memory_order_relaxed);
+    g_v3_shortlist_tier0_hits.store(0, std::memory_order_relaxed);
+    g_v3_shortlist_tier1_fallbacks.store(0, std::memory_order_relaxed);
+    g_v3_rope_delta_rounds.store(0, std::memory_order_relaxed);
+}
+
+void dfly_turbo_v3_record_loop_stats(uint64_t suffix_bypass_delta, int capture_blocks,
+                                     uint64_t think_updates_delta, uint64_t answer_updates_delta) noexcept {
+    g_v3_suffix_bypass_rounds.fetch_add(suffix_bypass_delta, std::memory_order_relaxed);
+    if (capture_blocks > 0) g_v3_capture_blocks.store(capture_blocks, std::memory_order_relaxed);
+    g_v3_think_gate_updates.fetch_add(think_updates_delta, std::memory_order_relaxed);
+    g_v3_answer_gate_updates.fetch_add(answer_updates_delta, std::memory_order_relaxed);
+}
 const DflyDrafter::Pending& DflyDrafter::pending() const { return p_->pending; }
 void DflyDrafter::drop_pending() { p_->pending = Pending{}; }
 bool DflyDrafter::consume_pending(int a, int verify_w, uint64_t generation, std::string& err) {
@@ -1365,31 +1429,76 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             err = P + std::to_string(f.tensors().size()) + " tensors, expected " + std::to_string(want.size());
             return false;
         }
+        const auto t_load0 = std::chrono::steady_clock::now();
+        const bool want_slim = dfly_slim::slim_enabled_default();
         std::map<std::string, std::size_t> offset;
+        std::map<std::string, int> dst_types;
+        std::map<std::string, std::size_t> slim_host_off;
         std::size_t total = 0;
+        std::size_t orig_total = 0;
+        std::size_t slim_host_bytes = 0;
+        int n_slimmed = 0;
+        int n_native_iq4 = 0;
         for (const Expect& x : want) {
             const strata::TensorInfo* t = f.find(x.name);
             if (t == nullptr) { err = P + "missing tensor " + x.name; return false; }
             std::vector<uint64_t> shape = t->shape;
             if (x.name == gnames[G_CONF_W] && shape.size() == 2 && shape[1] == 1) shape.pop_back();
-            const bool type_match = x.type == kMatType ? ((int) t->type == kQ8_0 || (int) t->type == kBF16)
-                                                       : ((int) t->type == x.type);
+            const int src_type = (int) t->type;
+            const bool type_match = x.type == kMatType
+                ? (src_type == kQ8_0 || src_type == kBF16 || src_type == kIQ4_NL)
+                : (src_type == x.type);
             if (!type_match) {
                 err = P + x.name + " has type " + t->type_name() + ", expected " +
-                      (x.type == kF32 ? "F32" : "Q8_0/BF16");
+                      (x.type == kF32 ? "F32" : "Q8_0/IQ4_NL/BF16");
                 return false;
             }
             if (shape != x.shape) {
                 err = P + x.name + " has shape " + shape_str(t->shape) + ", expected " + shape_str(x.shape);
                 return false;
             }
-            const uint64_t bytes = hy4_tensor_payload_bytes(*t);
-            if (bytes == 0 || t->offset + bytes + f.data_start() > f.file_size()) {
+            const uint64_t src_bytes = hy4_tensor_payload_bytes(*t);
+            if (src_bytes == 0 || t->offset + src_bytes + f.data_start() > f.file_size()) {
                 err = P + x.name + " lies outside the file";
                 return false;
             }
+            const bool do_slim = want_slim && dfly_slim::should_slim_tensor(x.name, src_type) &&
+                                 (src_bytes % dfly_slim::kQ8BlockBytes == 0);
+            const int dst_type = do_slim ? kIQ4_NL : src_type;
+            const std::size_t dst_bytes = do_slim
+                ? (std::size_t) (src_bytes / dfly_slim::kQ8BlockBytes) * dfly_slim::kIq4BlockBytes
+                : (std::size_t) src_bytes;
+            if (do_slim) {
+                slim_host_off[x.name] = slim_host_bytes;
+                slim_host_bytes += dst_bytes;
+                ++n_slimmed;
+            } else if (src_type == kIQ4_NL) {
+                ++n_native_iq4;
+            }
             offset[x.name] = total;
-            total += ((std::size_t) bytes + 255) & ~(std::size_t) 255;
+            dst_types[x.name] = dst_type;
+            orig_total += ((std::size_t) src_bytes + 255) & ~(std::size_t) 255;
+            total += (dst_bytes + 255) & ~(std::size_t) 255;
+        }
+        // Single-barrier multi-threaded Q8_0 -> Hybrid IQ4_NL transcoding on host (< 120 ms for 848 MiB -> 449 MiB).
+        // Use uninitialized buffer so worker threads first-touch their slices in parallel (zero main-thread calloc stall!).
+        std::unique_ptr<uint8_t[]> slim_host;
+        if (slim_host_bytes > 0) {
+            slim_host.reset(new uint8_t[slim_host_bytes]);
+            std::vector<dfly_slim::TranscodeJob> jobs;
+            jobs.reserve((std::size_t) n_slimmed);
+            for (const Expect& x : want) {
+                const auto it = slim_host_off.find(x.name);
+                if (it == slim_host_off.end()) continue;
+                const strata::TensorInfo* t = f.find(x.name);
+                const uint64_t src_bytes = hy4_tensor_payload_bytes(*t);
+                jobs.push_back(dfly_slim::TranscodeJob{
+                    f.tensor_data(*t),
+                    slim_host.get() + it->second,
+                    (std::size_t) (src_bytes / dfly_slim::kQ8BlockBytes),
+                });
+            }
+            dfly_slim::transcode_batch_q8_0_to_iq4_nl(jobs);
         }
         if (cudaMalloc(&m.arena, total) != cudaSuccess) {
             cudaGetLastError();
@@ -1398,11 +1507,19 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             return false;
         }
         m.arena_bytes = total;
+        m.orig_weight_bytes = orig_total;
+        m.vram_saved_bytes = orig_total > total ? (orig_total - total) : 0;
+        m.iq4_nl_active = (n_slimmed > 0 || n_native_iq4 > 0);
         for (const Expect& x : want) {
             const strata::TensorInfo* t = f.find(x.name);
             char* dst = (char*) m.arena + offset[x.name];
-            if (cudaMemcpy(dst, f.tensor_data(*t), (std::size_t) hy4_tensor_payload_bytes(*t), cudaMemcpyHostToDevice) !=
-                cudaSuccess) {
+            const auto sit = slim_host_off.find(x.name);
+            const void* src_ptr = (sit != slim_host_off.end()) ? (const void*) (slim_host.get() + sit->second)
+                                                               : f.tensor_data(*t);
+            const std::size_t copy_bytes = (sit != slim_host_off.end())
+                ? (std::size_t) (hy4_tensor_payload_bytes(*t) / dfly_slim::kQ8BlockBytes) * dfly_slim::kIq4BlockBytes
+                : (std::size_t) hy4_tensor_payload_bytes(*t);
+            if (cudaMemcpyAsync(dst, src_ptr, copy_bytes, cudaMemcpyHostToDevice, 0) != cudaSuccess) {
                 cudaGetLastError();
                 err = P + "upload of " + x.name + " failed";
                 return false;
@@ -1413,20 +1530,31 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
             err = P + "upload sync failed";
             return false;
         }
+        m.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+        g_v3_iq4_nl_active.store(m.iq4_nl_active ? 1 : 0, std::memory_order_relaxed);
+        g_v3_vram_saved_bytes.store((uint64_t) m.vram_saved_bytes, std::memory_order_relaxed);
+        g_v3_load_us.store((uint64_t) std::max(0.0, m.load_ms * 1000.0), std::memory_order_relaxed);
         for (int i = 0; i < 5; ++i)
             for (int l = 0; l < L_COUNT; ++l) {
                 const std::string n = "blk." + std::to_string(i) + "." + kLayerNames[l] + ".weight";
-                m.layer[i][l] = {(char*) m.arena + offset[n], (int) f.find(n)->type};
+                m.layer[i][l] = {(char*) m.arena + offset[n], dst_types[n]};
             }
         for (int gi = 0; gi < G_COUNT; ++gi) {
             if (gnames[gi] != nullptr)
-                m.glob[gi] = {(char*) m.arena + offset[gnames[gi]], (int) f.find(gnames[gi])->type};
+                m.glob[gi] = {(char*) m.arena + offset[gnames[gi]], dst_types[gnames[gi]]};
             else
                 m.glob[gi] = {nullptr, 0};
         }
         std::fprintf(stderr, "HY4_FLASH_DFLY loaded schema=v%d (%s) block_size=%llu max_drafts=%d fusion=%s anchor=%d %zu MiB\n",
                      m.schema_ver, is_v2 ? "DFly2.1" : "DFly2.0", (unsigned long long) block_size, m.max_drafts,
                      fusion.c_str(), m.sample_from_anchor ? 1 : 0, total >> 20);
+        std::fprintf(stderr,
+                     "HY4_FLASH_DFLY_V3_LOAD iq4_nl_active=%d orig_mib=%.2f slim_mib=%.2f vram_saved_mib=%.2f load_ms=%.1f slimmed_tensors=%d\n",
+                     m.iq4_nl_active ? 1 : 0,
+                     (double) orig_total / (1024.0 * 1024.0),
+                     (double) total / (1024.0 * 1024.0),
+                     (double) m.vram_saved_bytes / (1024.0 * 1024.0),
+                     m.load_ms, n_slimmed);
     } catch (const std::exception& e) {
         err = P + e.what();
         return false;
@@ -1494,10 +1622,26 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
 
     // ---- scratch, one allocation
     const int n = m.n_embd, W = kRows;
+    m.short_row_bytes = 0;
+    if (tw.output_type != kBF16 && own::mmvq_supported(tw.output_type)) {
+        int o_elems = 0, o_bytes = 0;
+        if (hy4_block_geometry((uint32_t) tw.output_type, o_elems, o_bytes) &&
+            o_elems > 0 && o_bytes > 0 && (m.n_embd % o_elems) == 0) {
+            m.short_row_bytes = (std::size_t) (m.n_embd / o_elems) * (std::size_t) o_bytes;
+        }
+    }
+    const bool short_type_ok = (tw.output_type == kBF16) || (m.short_row_bytes > 0);
+    const int want_short_k = (m.has_lc && tw.peer_lm == nullptr && short_type_ok)
+        ? dfly_shortlist_k_cfg()
+        : 0;
+    m.shortlist.configure(m.vocab, want_short_k);
+    m.shortlist_k = m.shortlist.size();
+    g_v3_shortlist_k.store(m.shortlist_k, std::memory_order_relaxed);
     std::vector<std::pair<void**, std::size_t>> plan;
     const auto f4 = [](long long c) { return (std::size_t) c * 4; };
     plan = {
         {(void**) &m.d_pos, f4(W)},
+        {(void**) &m.d_pos_rope, f4(W)},
         {(void**) &m.d_pq, f4(W + (long long) W * m.n_head)},
         {(void**) &m.d_out, sizeof(DraftRoundOut)},
         {&m.arg_sc, (std::size_t) kernels::argmax_rows_scratch_bytes(1)},
@@ -1537,6 +1681,14 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
         {(void**) &m.conf_in, f4(std::max(n, m.conf_dim))},
         {(void**) &m.logits, f4(m.vocab)},
         {(void**) &m.base_logits, f4(m.has_lc ? (long long) W * m.vocab : 1)},
+        {(void**) &m.d_cand_ids, f4(m.has_lc ? (long long) DflyDrafter::kMaxK * own::kDflyCandRv : 1)},
+        {(void**) &m.d_cand_base, f4(m.has_lc ? (long long) DflyDrafter::kMaxK * own::kDflyCandRv : 1)},
+        {(void**) &m.d_slot_nf, f4(DflyDrafter::kMaxK)},
+        {(void**) &m.d_short_ids, f4(m.shortlist_k > 0 ? m.shortlist_k : 1)},
+        {(void**) &m.d_short_logits, f4(m.shortlist_k > 0 ? (long long) DflyDrafter::kMaxK * m.shortlist_k : 1)},
+        {&m.d_short_w, (m.shortlist_k > 0 && tw.output_type != kBF16 && m.short_row_bytes > 0)
+                           ? (std::size_t) m.shortlist_k * m.short_row_bytes
+                           : (std::size_t) 1},
         {(void**) &m.d_params, sizeof(DraftRoundParams)},
         {(void**) &m.d_ctx_hidden, f4(n)},
     };
@@ -1620,7 +1772,7 @@ bool DflyDrafter::bind(const DenseResidency& res, KvCache& cache, std::string& e
 void DflyDrafter::unbind() { p_->release_binding(); }
 
 DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft,
-                                float* confidence, std::string& err) {
+                                float* confidence, std::string& err, int rope_delta) {
     Impl& m = *p_;
     err.clear();
     const auto refuse = [&](const std::string& why) { err = "dfly propose: " + why; return DflyResult::abort_request; };
@@ -1657,7 +1809,7 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
         }
     }
     try {
-        const DflyResult r = m.run(anchor, a, ctx, k, draft, confidence, err);
+        const DflyResult r = m.run(anchor, a, ctx, k, draft, confidence, err, rope_delta);
         if (r == DflyResult::ok) m.pending = Pending{true, a, w, ctx.generation};
         return r;
     } catch (const std::exception& e) {
@@ -1671,7 +1823,7 @@ DflyResult DflyDrafter::propose(int32_t anchor, int a, const DflyContext& ctx, i
 }
 
 DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx, int k, int32_t* draft,
-                                  float* confidence, std::string& err) {
+                                  float* confidence, std::string& err, int rope_delta) {
     const bool fuse_lc = dfly_fuse_lc_on();
     const int n = n_embd;
     // When sample_from_anchor is true (DFly2.1), slots 0..k-1 predict draft[0..k-1], so running
@@ -1688,20 +1840,261 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         own::quantize_act(out, q8, cols, rows, s);
     };
     const auto mat_1 = [&](const Wt& wt, const float* xf, const void* xq, float* y, int ni, int no, int nc) {
-        if (wt.type == kBF16) own::bf16_gemv_cols(xf, static_cast<const uint16_t*>(wt.p), y, ni, no, nc, s);
+        if (wt.type == kBF16) own::bf16_gemv_r4(xf, static_cast<const uint16_t*>(wt.p), y, ni, no, nc, s);
         else own::mmvq(wt.type, wt.p, xq, y, ni, no, nc, s);
     };
     const auto F = [&](int gi) { return (const float*) glob[gi].p; };
 
+    // T1.3: Clamp n_kv and kv_stride when !ctx.engaged and a + w <= top_k + 16 (prevents 135K split-KV over-launch!).
+    const int dense_cap = std::min(max_tokens, top_k + 16);
+    const bool clamp_e0 = !ctx.engaged && (a + w <= dense_cap);
+    const bool fast_lc_out = fuse_lc && has_lc && lc_rank == 128 && glob[G_LC_OUT].type == kQ8_0;
+    const bool can_shortlist = fast_lc_out && tw.peer_lm == nullptr &&
+                               (tw.output_type == kBF16 || (d_short_w != nullptr && short_row_bytes > 0)) &&
+                               shortlist_k > 0 && shortlist_k < vocab && shortlist_cooldown == 0;
+    if (can_shortlist && shortlist.dirty()) {
+        check(cudaMemcpyAsync(d_short_ids, shortlist.ids().data(),
+                              (std::size_t) shortlist_k * sizeof(int32_t), cudaMemcpyHostToDevice, s),
+              "shortlist ids upload");
+        if (tw.output_type != kBF16) {
+            if (!own::dfly_gather_weight_rows(tw.output, d_short_ids, shortlist_k, vocab, short_row_bytes, d_short_w, s))
+                throw std::runtime_error("dfly_gather_weight_rows failed");
+        }
+        shortlist.clear_dirty();
+    }
+
     (void) cudaGetLastError();
 
-    const auto enqueue_body = [&](bool device_params) {
-        const bool can_fused_norm = fuse_lc && n <= 8192 && (n % 32 == 0);
-        const bool emb_deq_ok = dfly_dequant_supported(tw.token_embd_type, n);
-        const int rms_threads = own_rms_threads(n);
-        const std::size_t rms_smem = (std::size_t) n * sizeof(float);
-        const std::size_t act_row_n = own::act_row_size(n);
-        const std::size_t act_dsz_n = own::row_dsz(n);
+    const bool can_fused_norm = fuse_lc && n <= 8192 && (n % 32 == 0);
+    const bool emb_deq_ok = dfly_dequant_supported(tw.token_embd_type, n);
+    const int rms_threads = own_rms_threads(n);
+    const std::size_t rms_smem = (std::size_t) n * sizeof(float);
+    const std::size_t act_row_n = own::act_row_size(n);
+    const std::size_t act_dsz_n = own::row_dsz(n);
+    const bool fast_lc_split_q8 = fuse_lc && has_lc && can_fused_norm && (n % 512 == 0) &&
+                                  glob[G_C_GATE].type == kQ8_0 && glob[G_C_UP].type == kQ8_0 &&
+                                  (n_corr % 32 == 0) && emb_deq_ok;
+    const bool fast_lc_split_iq4 = fuse_lc && has_lc && can_fused_norm && (n % 32 == 0) &&
+                                   glob[G_C_GATE].type == kIQ4_NL && glob[G_C_UP].type == kIQ4_NL &&
+                                   (n_corr % 32 == 0) && emb_deq_ok;
+    const bool fast_lc_split = fast_lc_split_q8 || fast_lc_split_iq4;
+    const bool fast_lc_down = fast_lc_split && n_corr <= 8192 && glob[G_C_DOWN].type == kQ8_0;
+
+    // Enqueue LM head + rv=512 gather + sequential lc chain + confidence (also reusable for zero-backbone-redo Tier-1 fallback!).
+    const auto enqueue_head_and_lc = [&](bool use_shortlist, bool reuse_lc_h_acc) {
+        const float* h_base = hs + (std::size_t) slot_offset * n;
+        int base_row = slot_offset;
+        const float* head_logits_ptr = base_logits;
+        const int32_t* head_row_ids = nullptr;
+        int head_n_rows = vocab;
+        if (has_lc) {
+            if (use_shortlist) {
+                base_row = slot_offset;
+                if (tw.output_type == kBF16) {
+                    if (!own::bf16_gemv_r4_indexed(h_base, static_cast<const uint16_t*>(tw.output), d_short_ids,
+                                                   d_short_logits, n, shortlist_k, k, s))
+                        throw std::runtime_error("bf16_gemv_r4_indexed failed");
+                } else {
+                    own::quantize_act(h_base, hs_q8, n, k, s);
+                    own::mmvq(tw.output_type, d_short_w, hs_q8, d_short_logits, n, shortlist_k, k, s);
+                }
+                head_logits_ptr = d_short_logits;
+                head_row_ids = d_short_ids;
+                head_n_rows = shortlist_k;
+            } else if (tw.peer_lm != nullptr) {
+                base_row = slot_offset;
+                if (!tw.peer_lm->lm_head_prefill(h_base, base_logits, k, s))
+                    throw std::runtime_error("peer lm_head_prefill failed");
+            } else if (tw.output_type == kBF16) {
+                // T1.2: exact k columns via bf16_gemv_r4 (single weight read, 0 wasted padding columns!).
+                base_row = slot_offset;
+                if (!own::bf16_gemv_r4(h_base, static_cast<const uint16_t*>(tw.output), base_logits, n, vocab, k, s))
+                    throw std::runtime_error("bf16_gemv_r4 failed");
+            } else {
+                base_row = slot_offset;
+                own::quantize_act(h_base, hs_q8, n, k, s);
+                own::mmvq(tw.output_type, tw.output, hs_q8, base_logits, n, vocab, k, s);
+            }
+        }
+
+        // T1.2: Batched rv=512 radix Top-N candidate gather right after base_logits (109.7 MiB -> 0.47 MiB lc_out BW!).
+        if (fast_lc_out) {
+            if (!own::dfly_topn512_gather(head_logits_ptr, head_row_ids, head_n_rows, k, own::kDflyCandRv,
+                                          d_cand_ids, d_cand_base, d_slot_nf, s))
+                throw std::runtime_error("dfly_topn512_gather failed");
+        }
+
+        if (fast_lc_split) {
+            if (!reuse_lc_h_acc) {
+                add_rms_norm_and_quant_k<<<(unsigned) k, rms_threads, rms_smem, s>>>(
+                    nullptr, h_base, nullptr, F(G_C_HNORM), nullptr,
+                    static_cast<char*>(c_h_q8), n, eps, act_row_n, act_dsz_n);
+                if (fast_lc_split_iq4) {
+                    own::dfly_lc_gate_up_h_batch_iq4nl(static_cast<const char*>(glob[G_C_GATE].p),
+                                                       static_cast<const char*>(glob[G_C_UP].p),
+                                                       static_cast<const char*>(c_h_q8), act_row_n,
+                                                       n, n_corr, k, lc_acc_h, s);
+                } else {
+                    launch_lc_gate_up_h_batch(static_cast<const char*>(glob[G_C_GATE].p),
+                                              static_cast<const char*>(glob[G_C_UP].p),
+                                              static_cast<const char*>(c_h_q8), act_row_n, n, n_corr, k, lc_acc_h, s);
+                }
+            }
+            // Always refresh slot-0 e0 norm (slot 0 reads e0; subsequent slots overwrite c_e_q8).
+            add_rms_norm_and_quant_k<<<1, rms_threads, rms_smem, s>>>(
+                nullptr, e0, nullptr, F(G_C_ENORM), nullptr, static_cast<char*>(c_e_q8),
+                n, eps, act_row_n, act_dsz_n);
+        }
+
+        const int fused_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 511) / 512));
+        const int fused_per_block = (vocab + fused_nb - 1) / fused_nb;
+        for (int j = 1; j <= k; ++j) {
+            const int step = j - 1;
+            const float* hj = h_base + (std::size_t) step * n;
+            const float* prev = step == 0 ? e0 : eprev;
+            if (has_lc) {
+                const int slot_idx = std::min(step, std::max(1, lc_slots) - 1);
+                float* row_logits = base_logits + (std::size_t) (step + slot_offset - base_row) * vocab;
+                float* slot_lc = fuse_lc ? (lc_vec_all + (std::size_t) step * lc_rank) : lc_vec;
+                if (fast_lc_split) {
+                    if (step > 0) {
+                        dequant_emb_rms_norm_quant_k<<<1, rms_threads, rms_smem, s>>>(
+                            tw.token_embd_type, (const unsigned char*) tw.token_embd, d_ids + (step - 1), vocab,
+                            F(G_C_ENORM), static_cast<char*>(c_e_q8), n, eps, act_dsz_n);
+                    }
+                    if (fast_lc_split_iq4) {
+                        own::dfly_lc_gate_up_e_swiglu_iq4nl(
+                            static_cast<const char*>(glob[G_C_GATE].p), static_cast<const char*>(glob[G_C_UP].p),
+                            static_cast<const char*>(c_e_q8), lc_acc_h + (std::size_t) step * n_corr * 64u,
+                            cg, n, n_corr, s);
+                    } else {
+                        lc_gate_up_e_swiglu_k<<<(unsigned) ((n_corr + 3) / 4), 128, 0, s>>>(
+                            static_cast<const char*>(glob[G_C_GATE].p), static_cast<const char*>(glob[G_C_UP].p),
+                            static_cast<const char*>(c_e_q8), lc_acc_h + (std::size_t) step * n_corr * 64u,
+                            cg, n, n_corr);
+                    }
+                    if (fast_lc_down) {
+                        const std::size_t down_smem = (std::size_t) n_corr + (std::size_t) (n_corr / 32) * 4u;
+                        fused_quant_lc_down_k<<<(unsigned) ((lc_rank + 3) / 4), 128, down_smem, s>>>(
+                            cg, static_cast<const char*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank);
+                    } else if (glob[G_C_DOWN].type == kBF16) {
+                        own::bf16_gemv_r4(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank, 1, s);
+                    } else {
+                        own::quantize_act(cg, cff_q8, n_corr, 1, s);
+                        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
+                    }
+                } else {
+                    const bool c_both_q = glob[G_C_GATE].type != kBF16 && glob[G_C_UP].type != kBF16;
+                    if (can_fused_norm && c_both_q) {
+                        dual_rms_norm_quant_k<<<2, rms_threads, rms_smem, s>>>(
+                            hj, F(G_C_HNORM), prev, F(G_C_ENORM), static_cast<char*>(c_q8), n, eps,
+                            own::row_dsz(2 * n));
+                    } else {
+                        own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);
+                        own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s);
+                        if (glob[G_C_GATE].type != kBF16 || glob[G_C_UP].type != kBF16)
+                            own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+                    }
+                    if (fuse_lc && c_both_q && glob[G_C_GATE].type == glob[G_C_UP].type &&
+                        own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n,
+                                       n_corr, 1, s)) {
+                    } else {
+                        mat_1(glob[G_C_GATE], c_in, c_q8, cg, 2 * n, n_corr, 1);
+                        mat_1(glob[G_C_UP], c_in, c_q8, cu, 2 * n, n_corr, 1);
+                    }
+                    if (glob[G_C_DOWN].type == kBF16) {
+                        swiglu_inplace_k<<<blocks_for(n_corr), kThreads, 0, s>>>(cg, cu, n_corr);
+                        own::bf16_gemv_r4(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank, 1, s);
+                    } else {
+                        own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
+                        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
+                    }
+                }
+                if (fast_lc_out) {
+                    // T1.2: Single-CTA 512-thread candidate lc_out scorer + argmax + slot-0 margin!
+                    own::dfly_lc_out_cand512_argmax(
+                        d_cand_ids + (std::size_t) step * own::kDflyCandRv,
+                        d_cand_base + (std::size_t) step * own::kDflyCandRv,
+                        static_cast<const char*>(glob[G_LC_OUT].p), slot_lc, F(G_LC_SLOT_SCALE),
+                        slot_idx, vocab, own::kDflyCandRv, d_slot_nf + step,
+                        d_ids + step, step == 0 ? &d_out->slot0_margin : nullptr,
+                        d_flags + (std::size_t) step * kernels::kNonfiniteBlocks,
+                        kernels::kNonfiniteBlocks, s);
+                } else {
+                    scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(slot_lc, F(G_LC_SLOT_SCALE), slot_idx, lc_rank);
+                    if (glob[G_LC_OUT].type != kBF16) own::quantize_act(slot_lc, lc_q8, lc_rank, 1, s);
+                    mat_1(glob[G_LC_OUT], slot_lc, lc_q8, lc_logits, lc_rank, vocab, 1);
+                    if (fuse_lc) {
+                        fused_add_argmax_nonfinite_k<<<(unsigned) fused_nb, kThreads, 0, s>>>(
+                            row_logits, lc_logits, vocab, fused_per_block, fused_arg_sc, d_ids + step,
+                            d_flags + (std::size_t) step * kernels::kNonfiniteBlocks);
+                    } else {
+                        kernels::add_inplace(row_logits, lc_logits, vocab, s);
+                        kernels::argmax_rows(row_logits, 1, vocab, arg_sc, d_ids + step, s);
+                        kernels::logits_nonfinite_rows(row_logits, 1, vocab,
+                                                       d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
+                    }
+                }
+                if (!fuse_lc) {
+                    if (conf_with_lc) {
+                        concat_conf_k<<<blocks_for(n + lc_rank), kThreads, 0, s>>>(hj, slot_lc, conf_in, n, lc_rank);
+                        confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + step,
+                                                            n + lc_rank);
+                    } else {
+                        confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + step, n);
+                    }
+                }
+            } else {
+                own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);
+                own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s);
+                if (glob[G_C_GATE].type != kBF16 || glob[G_C_UP].type != kBF16)
+                    own::quantize_act(c_in, c_q8, 2 * n, 1, s);
+                if (fuse_lc && glob[G_C_GATE].type != kBF16 && glob[G_C_GATE].type == glob[G_C_UP].type &&
+                    own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n,
+                                   n_corr, 1, s)) {
+                } else {
+                    mat_1(glob[G_C_GATE], c_in, c_q8, cg, 2 * n, n_corr, 1);
+                    mat_1(glob[G_C_UP], c_in, c_q8, cu, 2 * n, n_corr, 1);
+                }
+                if (glob[G_C_DOWN].type == kBF16) {
+                    swiglu_inplace_k<<<blocks_for(n_corr), kThreads, 0, s>>>(cg, cu, n_corr);
+                    own::bf16_gemv_r4(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), c_delta, n_corr, n, 1, s);
+                } else {
+                    own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
+                    own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
+                }
+                check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
+                kernels::add_inplace(h_corr, c_delta, n, s);
+                if (tw.peer_lm != nullptr) {
+                    if (!tw.peer_lm->lm_head_prefill(h_corr, logits, 1, s))
+                        throw std::runtime_error("peer lm_head_prefill failed");
+                } else if (tw.output_type == kBF16) {
+                    own::bf16_gemv_r4(h_corr, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
+                } else {
+                    own::quantize_act(h_corr, h_q8, n, 1, s);
+                    own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
+                }
+                kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + step, s);
+                kernels::logits_nonfinite_rows(logits, 1, vocab,
+                                               d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
+                confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + step, n);
+            }
+            if (j < k && !fast_lc_split) {
+                row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
+                    (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + step, vocab, emb_row);
+                if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s))
+                    throw std::runtime_error("dequant_f32 failed for slot embedding (type " +
+                                             std::to_string(tw.token_embd_type) + ")");
+            }
+        }
+        if (fuse_lc && has_lc) {
+            confidence_batch_k<<<(unsigned) k, kThreads, 0, s>>>(
+                h_base, n, conf_with_lc ? lc_vec_all : nullptr, lc_rank,
+                F(G_LC_SLOT_SCALE), std::max(1, lc_slots), fast_lc_out, F(G_CONF_W), F(G_CONF_B), conf);
+        }
+    };
+
+    const auto enqueue_body = [&](bool device_params, bool use_shortlist) {
         MlaPerQuery pq{};
         const float* ctx_h_ptr = ctx.hidden;
         if (device_params) {
@@ -1709,7 +2102,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 const long long prep_n = std::max((long long) n, (long long) w * (long long) n_head);
                 draft_prep_fused_k<<<blocks_for(prep_n), kThreads, 0, s>>>(
                     d_params, (const unsigned char*) tw.token_embd, tw.token_embd_type, vocab, n, w, n_head,
-                    emask, d_pos, d_pq, d_ctx_hidden, e0, x);
+                    emask, d_pos, d_pos_rope, d_pq, d_ctx_hidden, e0, x);
                 pq.n_kv = d_pq;
                 pq.head_of = d_pq + w;
                 ctx_h_ptr = d_ctx_hidden;
@@ -1718,7 +2111,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                     (long long) n, std::max((long long) emb_row_bytes, (long long) w * (long long) n_head));
                 draft_prep_k<<<blocks_for(prep_n), kThreads, 0, s>>>(
                     d_params, (const uint8_t*) tw.token_embd, emb_row_bytes, vocab, n, w, n_head,
-                    d_pos, d_pq, d_ctx_hidden, emb_row);
+                    d_pos, d_pos_rope, d_pq, d_ctx_hidden, emb_row);
                 pq.n_kv = d_pq;
                 pq.head_of = d_pq + w;
                 ctx_h_ptr = d_ctx_hidden;
@@ -1728,8 +2121,13 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 fill_block_embed_k<<<dim3(blocks_for(n), (unsigned) w), kThreads, 0, s>>>(x, e0, emask, n);
             }
         } else {
-            for (int j = 0; j < w; ++j) host_pos[(std::size_t) j] = a + j;
+            for (int j = 0; j < w; ++j) {
+                host_pos[(std::size_t) j] = a + j;
+                host_pos_rope[(std::size_t) j] = a + rope_delta + j;
+            }
             check(cudaMemcpyAsync(d_pos, host_pos.data(), (std::size_t) w * 4, cudaMemcpyHostToDevice, s), "positions");
+            check(cudaMemcpyAsync(d_pos_rope, host_pos_rope.data(), (std::size_t) w * 4, cudaMemcpyHostToDevice, s),
+                  "rope positions");
             if (pq_ok) {
                 for (int j = 0; j < w; ++j) host_pq[(std::size_t) j] = a + j + 1;
                 for (int idx = 0; idx < n_head * w; ++idx) host_pq[(std::size_t) (w + idx)] = idx / w;
@@ -1783,6 +2181,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         }
         const float kq_scale = 1.0f / std::sqrt((float) qk);
         const bool gate_fork_on = fuse_lc && aux_stream != nullptr;
+        const int eff_kv_stride = clamp_e0 ? dense_cap : max_tokens;
+        const int eff_n_kv = device_params ? eff_kv_stride : (a + w);
         for (int i = 0; i < 5; ++i) {
             const Wt* L = layer[i];
             const int blk = layers[(std::size_t) i];
@@ -1813,9 +2213,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 gate_join = ev_gate_join[i];
             }
             MlaProjected pj{};
+            // T1.1: d_pos_rope carries a + rope_delta + j for RoPE while d_pos / KV append / sel_rows keep unshifted a + j.
             mla_project(u, L[L_Q_A].p, L[L_Q_A].type, (const float*) L[L_Q_A_NORM].p, L[L_Q_B].p, L[L_Q_B].type,
                         L[L_KV_A].p, L[L_KV_A].type, (const float*) L[L_KV_NORM].p, n, q_lora, kv_lora, qk, n_rot,
-                        n_head, w, d_pos, eps, rope_base, proj_sc, pj, u_in, s);
+                        n_head, w, d_pos_rope, eps, rope_base, proj_sc, pj, u_in, s);
             if (device_params) {
                 if (!kv_cache_append_dev(*cache, blk, &d_params->a, pj.kv_cmpr, pj.k_pe, w, e, s))
                     throw std::runtime_error(e);
@@ -1834,8 +2235,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 mla_absorb(pj.q, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head, w, absorbed, abs_sc, s, &pq);
                 mla_attention(absorbed, pj.q_pe, cache->kv_cmpr[(std::size_t) blk], cache->k_pe[(std::size_t) blk],
                               kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora,
-                              n_rot, v_head, n_head, w, device_params ? max_tokens : (a + w), d_pos, d_kv_pos,
-                              /*causal_window=*/0, kq_scale, kqv, att_sc, s, max_tokens, nullptr,
+                              n_rot, v_head, n_head, w, eff_n_kv, d_pos, d_kv_pos,
+                              /*causal_window=*/0, kq_scale, kqv, att_sc, s, eff_kv_stride, nullptr,
                               ctx.engaged ? d_sel : nullptr, width, max_sel, &pq);
             } else
             for (int j = 0; j < w; ++j) {
@@ -1846,7 +2247,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                               cache->k_pe[(std::size_t) blk], kv_format(*cache), (const float*) L[L_SINKS].p,
                               L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot, v_head, n_head, 1, a + j + 1, d_pos + j,
                               d_kv_pos, /*causal_window=*/0, kq_scale, kqv + (std::size_t) j * v_head * n_head,
-                              att_sc, s, max_tokens, nullptr,
+                              att_sc, s, eff_kv_stride, nullptr,
                               ctx.engaged ? d_sel + (std::size_t) j * width : nullptr, width, max_sel);
             }
             mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
@@ -1871,7 +2272,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             }
             if (L[L_FFN_DOWN].type == kBF16) {
                 swiglu_inplace_k<<<blocks_for((long long) w * n_ff), kThreads, 0, s>>>(gate, up, (long long) w * n_ff);
-                own::bf16_gemv_cols(gate, static_cast<const uint16_t*>(L[L_FFN_DOWN].p), ffn_out, n_ff, n, w, s);
+                own::bf16_gemv_r4(gate, static_cast<const uint16_t*>(L[L_FFN_DOWN].p), ffn_out, n_ff, n, w, s);
             } else {
                 own::swiglu_quantize_act(gate, up, ff_q8, n_ff, w, s);
                 own::mmvq(L[L_FFN_DOWN].type, L[L_FFN_DOWN].p, ff_q8, ffn_out, n_ff, n, w, s);
@@ -1891,184 +2292,14 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         }
         if (!can_fused_norm) own::rms_norm_block(x, F(G_OUT_NORM), hs, w, n, eps, s);
 
-        const float* h_base = hs + (std::size_t) slot_offset * n;
-        int base_row = slot_offset;
-        if (has_lc) {
-            if (tw.peer_lm != nullptr) {
-                base_row = slot_offset;
-                if (!tw.peer_lm->lm_head_prefill(h_base, base_logits, k, s))
-                    throw std::runtime_error("peer lm_head_prefill failed");
-            } else if (tw.output_type == kBF16) {
-                // bf16_gemv_r4 handles exact ncols=1..8 in a single read of output.weight (0 wasted padding!).
-                base_row = slot_offset;
-                own::bf16_gemv_cols(h_base, static_cast<const uint16_t*>(tw.output),
-                                    base_logits, n, vocab, k, s);
-            } else {
-                base_row = slot_offset;
-                own::quantize_act(h_base, hs_q8, n, k, s);
-                own::mmvq(tw.output_type, tw.output, hs_q8, base_logits, n, vocab, k, s);
-            }
-        }
-
-        const bool fast_lc_split = fuse_lc && has_lc && can_fused_norm && (n % 512 == 0) &&
-                                   glob[G_C_GATE].type == kQ8_0 && glob[G_C_UP].type == kQ8_0 &&
-                                   (n_corr % 32 == 0) && emb_deq_ok;
-        const bool fast_lc_down = fast_lc_split && n_corr <= 8192 && glob[G_C_DOWN].type == kQ8_0;
-        const bool fast_lc_out = fuse_lc && has_lc && lc_rank == 128 && glob[G_LC_OUT].type == kQ8_0;
-        if (fast_lc_split) {
-            add_rms_norm_and_quant_k<<<(unsigned) k, rms_threads, rms_smem, s>>>(
-                nullptr, h_base, nullptr, F(G_C_HNORM), nullptr,
-                static_cast<char*>(c_h_q8), n, eps, act_row_n, act_dsz_n);
-            add_rms_norm_and_quant_k<<<1, rms_threads, rms_smem, s>>>(
-                nullptr, e0, nullptr, F(G_C_ENORM), nullptr, static_cast<char*>(c_e_q8),
-                n, eps, act_row_n, act_dsz_n);
-            launch_lc_gate_up_h_batch(static_cast<const char*>(glob[G_C_GATE].p),
-                                      static_cast<const char*>(glob[G_C_UP].p),
-                                      static_cast<const char*>(c_h_q8), act_row_n, n, n_corr, k, lc_acc_h, s);
-        }
-
-        const int fused_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 511) / 512));
-        const int fused_per_block = (vocab + fused_nb - 1) / fused_nb;
-        const int lc_out_nb = std::min(kFusedArgBlocks, std::max(1, (vocab + 255) / 256));
-        const int lc_out_per_block = (vocab + lc_out_nb - 1) / lc_out_nb;
-        for (int j = 1; j <= k; ++j) {
-            const int step = j - 1;
-            const float* hj = h_base + (std::size_t) step * n;
-            const float* prev = step == 0 ? e0 : eprev;
-            if (has_lc) {
-                const int slot_idx = std::min(step, std::max(1, lc_slots) - 1);
-                float* row_logits = base_logits + (std::size_t) (step + slot_offset - base_row) * vocab;
-                float* slot_lc = fuse_lc ? (lc_vec_all + (std::size_t) step * lc_rank) : lc_vec;
-                if (fast_lc_split) {
-                    if (step > 0) {
-                        dequant_emb_rms_norm_quant_k<<<1, rms_threads, rms_smem, s>>>(
-                            tw.token_embd_type, (const unsigned char*) tw.token_embd, d_ids + (step - 1), vocab,
-                            F(G_C_ENORM), static_cast<char*>(c_e_q8), n, eps, act_dsz_n);
-                    }
-                    lc_gate_up_e_swiglu_k<<<(unsigned) ((n_corr + 3) / 4), 128, 0, s>>>(
-                        static_cast<const char*>(glob[G_C_GATE].p), static_cast<const char*>(glob[G_C_UP].p),
-                        static_cast<const char*>(c_e_q8), lc_acc_h + (std::size_t) step * n_corr * 64u,
-                        cg, n, n_corr);
-                    if (fast_lc_down) {
-                        const std::size_t down_smem = (std::size_t) n_corr + (std::size_t) (n_corr / 32) * 4u;
-                        fused_quant_lc_down_k<<<(unsigned) ((lc_rank + 3) / 4), 128, down_smem, s>>>(
-                            cg, static_cast<const char*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank);
-                    } else if (glob[G_C_DOWN].type == kBF16) {
-                        own::bf16_gemv_cols(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank, 1, s);
-                    } else {
-                        own::quantize_act(cg, cff_q8, n_corr, 1, s);
-                        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
-                    }
-                } else {
-                    const bool c_both_q = glob[G_C_GATE].type != kBF16 && glob[G_C_UP].type != kBF16;
-                    if (can_fused_norm && c_both_q) {
-                        dual_rms_norm_quant_k<<<2, rms_threads, rms_smem, s>>>(
-                            hj, F(G_C_HNORM), prev, F(G_C_ENORM), static_cast<char*>(c_q8), n, eps,
-                            own::row_dsz(2 * n));
-                    } else {
-                        own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);
-                        own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s);
-                        if (glob[G_C_GATE].type != kBF16 || glob[G_C_UP].type != kBF16)
-                            own::quantize_act(c_in, c_q8, 2 * n, 1, s);
-                    }
-                    if (fuse_lc && c_both_q && glob[G_C_GATE].type == glob[G_C_UP].type &&
-                        own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n,
-                                       n_corr, 1, s)) {
-                    } else {
-                        mat_1(glob[G_C_GATE], c_in, c_q8, cg, 2 * n, n_corr, 1);
-                        mat_1(glob[G_C_UP], c_in, c_q8, cu, 2 * n, n_corr, 1);
-                    }
-                    if (glob[G_C_DOWN].type == kBF16) {
-                        swiglu_inplace_k<<<blocks_for(n_corr), kThreads, 0, s>>>(cg, cu, n_corr);
-                        own::bf16_gemv_cols(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), slot_lc, n_corr, lc_rank, 1, s);
-                    } else {
-                        own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
-                        own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, slot_lc, n_corr, lc_rank, 1, s);
-                    }
-                }
-                if (fast_lc_out) {
-                    fused_lc_out_argmax_nonfinite_k<<<(unsigned) lc_out_nb, kThreads, 0, s>>>(
-                        row_logits, static_cast<const char*>(glob[G_LC_OUT].p), slot_lc, F(G_LC_SLOT_SCALE),
-                        slot_idx, vocab, lc_out_per_block, fused_arg_sc, d_ids + step,
-                        d_flags + (std::size_t) step * kernels::kNonfiniteBlocks);
-                } else {
-                    scale_vec_k<<<blocks_for(lc_rank), kThreads, 0, s>>>(slot_lc, F(G_LC_SLOT_SCALE), slot_idx, lc_rank);
-                    if (glob[G_LC_OUT].type != kBF16) own::quantize_act(slot_lc, lc_q8, lc_rank, 1, s);
-                    mat_1(glob[G_LC_OUT], slot_lc, lc_q8, lc_logits, lc_rank, vocab, 1);
-                    if (fuse_lc) {
-                        fused_add_argmax_nonfinite_k<<<(unsigned) fused_nb, kThreads, 0, s>>>(
-                            row_logits, lc_logits, vocab, fused_per_block, fused_arg_sc, d_ids + step,
-                            d_flags + (std::size_t) step * kernels::kNonfiniteBlocks);
-                    } else {
-                        kernels::add_inplace(row_logits, lc_logits, vocab, s);
-                        kernels::argmax_rows(row_logits, 1, vocab, arg_sc, d_ids + step, s);
-                        kernels::logits_nonfinite_rows(row_logits, 1, vocab,
-                                                       d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
-                    }
-                }
-                if (!fuse_lc) {
-                    if (conf_with_lc) {
-                        concat_conf_k<<<blocks_for(n + lc_rank), kThreads, 0, s>>>(hj, slot_lc, conf_in, n, lc_rank);
-                        confidence_k<<<1, kThreads, 0, s>>>(conf_in, F(G_CONF_W), F(G_CONF_B), conf + step,
-                                                            n + lc_rank);
-                    } else {
-                        confidence_k<<<1, kThreads, 0, s>>>(hj, F(G_CONF_W), F(G_CONF_B), conf + step, n);
-                    }
-                }
-            } else {
-                own::rms_norm_block(hj, F(G_C_HNORM), c_in, 1, n, eps, s);
-                own::rms_norm_block(prev, F(G_C_ENORM), c_in + n, 1, n, eps, s);
-                if (glob[G_C_GATE].type != kBF16 || glob[G_C_UP].type != kBF16)
-                    own::quantize_act(c_in, c_q8, 2 * n, 1, s);
-                if (fuse_lc && glob[G_C_GATE].type != kBF16 && glob[G_C_GATE].type == glob[G_C_UP].type &&
-                    own::mmvq_pair(glob[G_C_GATE].type, glob[G_C_GATE].p, glob[G_C_UP].p, c_q8, cg, cu, 2 * n,
-                                   n_corr, 1, s)) {
-                } else {
-                    mat_1(glob[G_C_GATE], c_in, c_q8, cg, 2 * n, n_corr, 1);
-                    mat_1(glob[G_C_UP], c_in, c_q8, cu, 2 * n, n_corr, 1);
-                }
-                if (glob[G_C_DOWN].type == kBF16) {
-                    swiglu_inplace_k<<<blocks_for(n_corr), kThreads, 0, s>>>(cg, cu, n_corr);
-                    own::bf16_gemv_cols(cg, static_cast<const uint16_t*>(glob[G_C_DOWN].p), c_delta, n_corr, n, 1, s);
-                } else {
-                    own::swiglu_quantize_act(cg, cu, cff_q8, n_corr, 1, s);
-                    own::mmvq(glob[G_C_DOWN].type, glob[G_C_DOWN].p, cff_q8, c_delta, n_corr, n, 1, s);
-                }
-                check(cudaMemcpyAsync(h_corr, hj, (std::size_t) n * 4, cudaMemcpyDeviceToDevice, s), "h copy");
-                kernels::add_inplace(h_corr, c_delta, n, s);
-                if (tw.peer_lm != nullptr) {
-                    if (!tw.peer_lm->lm_head_prefill(h_corr, logits, 1, s))
-                        throw std::runtime_error("peer lm_head_prefill failed");
-                } else if (tw.output_type == kBF16) {
-                    own::bf16_gemv_cols(h_corr, static_cast<const uint16_t*>(tw.output), logits, n, vocab, 1, s);
-                } else {
-                    own::quantize_act(h_corr, h_q8, n, 1, s);
-                    own::mmvq(tw.output_type, tw.output, h_q8, logits, n, vocab, 1, s);
-                }
-                kernels::argmax_rows(logits, 1, vocab, arg_sc, d_ids + step, s);
-                kernels::logits_nonfinite_rows(logits, 1, vocab,
-                                               d_flags + (std::size_t) step * kernels::kNonfiniteBlocks, s);
-                confidence_k<<<1, kThreads, 0, s>>>(h_corr, F(G_CONF_W), F(G_CONF_B), conf + step, n);
-            }
-            if (j < k && !fast_lc_split) {
-                row_by_id_k<<<blocks_for((int) emb_row_bytes), kThreads, 0, s>>>(
-                    (const uint8_t*) tw.token_embd, emb_row_bytes, d_ids + step, vocab, emb_row);
-                if (!own::dequant_f32(tw.token_embd_type, emb_row, 0, 1, n, eprev, s))
-                    throw std::runtime_error("dequant_f32 failed for slot embedding (type " +
-                                             std::to_string(tw.token_embd_type) + ")");
-            }
-        }
-        if (fuse_lc && has_lc) {
-            confidence_batch_k<<<(unsigned) k, kThreads, 0, s>>>(
-                h_base, n, conf_with_lc ? lc_vec_all : nullptr, lc_rank,
-                F(G_LC_SLOT_SCALE), std::max(1, lc_slots), fast_lc_out, F(G_CONF_W), F(G_CONF_B), conf);
-        }
+        enqueue_head_and_lc(use_shortlist, /*reuse_lc_h_acc=*/false);
     };
 
     const bool want_graph = dfly_draft_graph_on() && pq_ok;
+    const int s_idx = can_shortlist ? 1 : 0;
     if (want_graph) {
-        DraftGraph& dg = graphs[k][ctx.engaged ? 1 : 0];
-        const int need_sel = ctx.engaged ? ctx.n_sel : 0;
+        DraftGraph& dg = graphs[k][ctx.engaged ? 1 : 0][s_idx];
+        const int need_sel = ctx.engaged ? ctx.n_sel : (clamp_e0 ? -2 : 0);
         if (dg.exec != nullptr && dg.n_sel != need_sel) {
             cudaGraphExecDestroy(dg.exec);
             dg.exec = nullptr;
@@ -2078,6 +2309,8 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
         if (!dg.failed) {
             h_params->anchor = anchor;
             h_params->a = a;
+            h_params->rope_delta = rope_delta;
+            h_params->pad0 = 0;
             h_params->ctx_hidden = ctx.hidden;
             for (int i = 0; i < 5; ++i)
                 h_params->ctx_sel[i] = ctx.engaged ? ctx.sel[(std::size_t) i] : nullptr;
@@ -2086,7 +2319,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
             if (dg.exec != nullptr) {
                 check(cudaGraphLaunch(dg.exec, s), "draft graph launch");
             } else if (!dg.warm) {
-                enqueue_body(/*device_params=*/true);
+                enqueue_body(/*device_params=*/true, can_shortlist);
                 dg.warm = true;
             } else {
                 struct CaptureGuard {
@@ -2102,7 +2335,7 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 } cap_guard{s};
                 if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                     cap_guard.active = true;
-                    enqueue_body(/*device_params=*/true);
+                    enqueue_body(/*device_params=*/true, can_shortlist);
                     cudaGraph_t graph = nullptr;
                     const cudaError_t end_rc = cudaStreamEndCapture(s, &graph);
                     cap_guard.active = false;
@@ -2115,15 +2348,15 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                         if (inst_rc == cudaSuccess && exec != nullptr) {
                             dg.exec = exec;
                             dg.n_sel = need_sel;
-                            std::fprintf(stderr, "HY4_FLASH_DFLY_DRAFT_GRAPH captured k=%d engaged=%d nodes=%zu\n",
-                                         k, ctx.engaged ? 1 : 0, nodes);
+                            std::fprintf(stderr, "HY4_FLASH_DFLY_DRAFT_GRAPH captured k=%d engaged=%d shortlist=%d clamp_e0=%d nodes=%zu\n",
+                                         k, ctx.engaged ? 1 : 0, s_idx, clamp_e0 ? 1 : 0, nodes);
                             check(cudaGraphLaunch(dg.exec, s), "draft graph launch");
                         } else {
                             cudaGetLastError();
                             std::fprintf(stderr, "HY4_FLASH_DFLY_DRAFT_GRAPH instantiate failed k=%d engaged=%d rc=%d\n",
                                          k, ctx.engaged ? 1 : 0, (int) inst_rc);
                             dg.failed = true;
-                            enqueue_body(/*device_params=*/true);
+                            enqueue_body(/*device_params=*/true, can_shortlist);
                         }
                     } else {
                         if (graph) cudaGraphDestroy(graph);
@@ -2131,25 +2364,55 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                         std::fprintf(stderr, "HY4_FLASH_DFLY_DRAFT_GRAPH capture failed k=%d engaged=%d rc=%d\n",
                                      k, ctx.engaged ? 1 : 0, (int) end_rc);
                         dg.failed = true;
-                        enqueue_body(/*device_params=*/true);
+                        enqueue_body(/*device_params=*/true, can_shortlist);
                     }
                 } else {
                     cudaGetLastError();
                     dg.failed = true;
-                    enqueue_body(/*device_params=*/true);
+                    enqueue_body(/*device_params=*/true, can_shortlist);
                 }
             }
         } else {
-            enqueue_body(/*device_params=*/false);
+            enqueue_body(/*device_params=*/false, can_shortlist);
         }
     } else {
-        enqueue_body(/*device_params=*/false);
+        enqueue_body(/*device_params=*/false, can_shortlist);
     }
     check(cudaMemcpyAsync(h_out, d_out, sizeof(DraftRoundOut), cudaMemcpyDeviceToHost, s), "round out copy");
     if (cudaStreamSynchronize(s) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
         err = "dfly propose: the device failed at the end of the round";
         return DflyResult::restart_worker;
     }
+
+    // Update zero-env per-round telemetry (covers both eager and graph replay!).
+    if (fast_lc_out) g_v3_rv512_hits.fetch_add(1, std::memory_order_relaxed);
+    if (clamp_e0) g_v3_engaged0_clamp_hits.fetch_add(1, std::memory_order_relaxed);
+    if (rope_delta != 0) g_v3_rope_delta_rounds.fetch_add(1, std::memory_order_relaxed);
+
+    // T2.2 Tier-1 Head-Only Fallback (zero 5-layer backbone redo!) if Tier-0 slot-0 margin < threshold.
+    last_round_used_shortlist = can_shortlist;
+    if (can_shortlist) {
+        g_v3_shortlist_tier0_hits.fetch_add(1, std::memory_order_relaxed);
+        const float m_thresh = dfly_shortlist_margin_cfg();
+        bool need_t1 = (h_out->slot0_margin < m_thresh);
+        for (int j = 0; j < k && !need_t1; ++j) {
+            if (h_out->ids[j] < 0 || h_out->ids[j] >= vocab) need_t1 = true;
+            for (int b = 0; b < kernels::kNonfiniteBlocks && !need_t1; ++b)
+                if (h_out->flags[j * kernels::kNonfiniteBlocks + b] != 0) need_t1 = true;
+        }
+        if (need_t1) {
+            g_v3_shortlist_tier1_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            last_round_used_shortlist = false;
+            enqueue_head_and_lc(/*use_shortlist=*/false, /*reuse_lc_h_acc=*/fast_lc_split);
+            check(cudaMemcpyAsync(h_out, d_out, sizeof(DraftRoundOut), cudaMemcpyDeviceToHost, s),
+                  "tier1 round out copy");
+            if (cudaStreamSynchronize(s) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+                err = "dfly propose: the device failed during Tier-1 fallback";
+                return DflyResult::restart_worker;
+            }
+        }
+    }
+
     for (int j = 1; j <= k; ++j) {
         bool bad = h_out->ids[j - 1] < 0 || h_out->ids[j - 1] >= vocab;
         for (int b = 0; b < kernels::kNonfiniteBlocks; ++b)

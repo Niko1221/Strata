@@ -1,6 +1,7 @@
 # Strata's own prompt GEMM for the Hy4 GGUF engine (clean-room; no ggml, no llama.cpp kernels).
 add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm.cu src/hy4flash_gguf/pgemm/dense_gemm.cu src/hy4flash_gguf/own/rms_norm.cu src/hy4flash_gguf/own/router.cu
-    src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu)
+    src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu
+    src/hy4flash_gguf/own/bf16_gemv_r4.cu src/hy4flash_gguf/own/dfly_head_v3.cu)
 target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(strata_hy4_flash_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas)
@@ -133,6 +134,9 @@ endif()
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   add_executable(hy4_flash_window_pair_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/window_pair_test.cu)
   target_link_libraries(hy4_flash_window_pair_test PRIVATE strata_hy4_flash_own CUDA::cudart)
+  add_executable(hy4_flash_dfly_turbo_v3_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/dfly_turbo_v3_test.cu)
+  target_include_directories(hy4_flash_dfly_turbo_v3_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
+  target_link_libraries(hy4_flash_dfly_turbo_v3_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart)
 endif()
 if(STRATA_BUILD_TESTS)
   add_executable(router_sigmoid_parity tests/hy4flash_gguf/router_test.cpp)

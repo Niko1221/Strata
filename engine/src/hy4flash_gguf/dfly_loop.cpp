@@ -20,6 +20,8 @@ std::atomic<std::uint64_t> g_sam128k_queries{0};
 std::atomic<std::uint64_t> g_sam128k_hits{0};
 std::atomic<std::uint64_t> g_cost_learner_rounds{0};
 
+constexpr int32_t kHy4ThinkOpenId = 120029;   // <think:opensource>
+constexpr int32_t kHy4ThinkCloseId = 120030;  // </think:opensource>
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -74,10 +76,27 @@ const char* dfly_finish_name(DflyFinish f) {
 
 bool dfly_runtime_init(DflyRuntime& rt, const Geometry& g, std::string& err) {
     const int n_blk = (int) g.layers.size() - g.n_mtp_blocks;
+    // T1.5: Prune DflyCapture::sel_blocks from all 12 sparse layers down to the 5 paired DFly layers
+    // ({25, 29, 33, 37, 41}), removing 58% of dead per-verify cudaMemcpyAsync traffic while keeping all
+    // 12 IndexerCache::verify_vg rollback buffers completely untouched inside DflyCapture::init().
+    const std::array<int, 5> want_layers = rt.drafter.loaded()
+        ? rt.drafter.target_layers()
+        : std::array<int, 5>{25, 29, 33, 37, 41};
+    bool paired_ok = true;
+    for (int b : want_layers) {
+        if (b < 0 || b >= n_blk || g.layers[(std::size_t) b].attention == Attention::Sliding) {
+            paired_ok = false;
+            break;
+        }
+    }
     for (DflyCapture* c : {&rt.tail, &rt.win}) {
         c->sel_blocks.clear();
-        for (int b = 0; b < n_blk; ++b)
-            if (g.layers[(std::size_t) b].attention != Attention::Sliding) c->sel_blocks.push_back(b);
+        if (paired_ok) {
+            for (int b : want_layers) c->sel_blocks.push_back(b);
+        } else {
+            for (int b = 0; b < n_blk; ++b)
+                if (g.layers[(std::size_t) b].attention != Attention::Sliding) c->sel_blocks.push_back(b);
+        }
     }
     rt.tail.mode = DflyCapture::Mode::prefill_tail;
     rt.win.mode = DflyCapture::Mode::verify_window;
@@ -267,6 +286,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     if (is_stop(xa)) return DflyFinish::stop;
     if ((int) produced.size() >= req.max_new) return DflyFinish::length;
     if (have_dfly && !rt.drafter.bound() && !rt.drafter.bind(dense, cache, err)) return DflyFinish::error;
+    if (have_dfly) rt.drafter.reset_shortlist_for_prompt(history.data(), history.size());
     const std::array<int, 5> layers = have_dfly ? rt.drafter.target_layers() : std::array<int, 5>{0, 0, 0, 0, 0};
     int a = N;
     DflyContext ctx;
@@ -279,6 +299,46 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             rt.suffix.seed_prediction(req.prediction->data(), req.prediction->size());
         rt.suffix.append(history.data(), history.size());
     }
+
+    // T2.3: Track `<think:opensource>` (120029) vs `</think:opensource>` (120030) regime across prompt + decode.
+    bool in_think = false;
+    for (int32_t tok : history) {
+        if (tok == kHy4ThinkOpenId) in_think = true;
+        else if (tok == kHy4ThinkCloseId) in_think = false;
+    }
+    gate.set_thinking(in_think);
+    uint64_t local_suffix_bypass_rounds = 0;
+    const int capture_blocks_n = (int) rt.win.sel_blocks.size();
+    struct V3StatsFlush {
+        DflyConfidenceGate& gate_ref;
+        uint64_t& bypass_ref;
+        int cap_blocks;
+        bool active;
+        ~V3StatsFlush() {
+            if (!active) return;
+            dfly_turbo_v3_record_loop_stats(bypass_ref, cap_blocks,
+                                            (uint64_t) gate_ref.think_updates(),
+                                            (uint64_t) gate_ref.answer_updates());
+            const DflyTurboV3Stats v3 = dfly_turbo_v3_stats();
+            std::fprintf(stderr,
+                "HY4_FLASH_DFLY_V3_STATS iq4_nl_active=%d vram_saved_mib=%.1f load_ms=%.1f "
+                "rv512_hits=%llu engaged0_clamp_hits=%llu suffix_bypass_rounds=%llu "
+                "capture_blocks=%d think_gate_updates=%llu answer_gate_updates=%llu "
+                "shortlist_k=%d shortlist_tier0_hits=%llu shortlist_tier1_fallbacks=%llu "
+                "rope_delta_rounds=%llu\n",
+                v3.iq4_nl_active, v3.vram_saved_mib, v3.load_ms,
+                (unsigned long long) v3.rv512_hits,
+                (unsigned long long) v3.engaged0_clamp_hits,
+                (unsigned long long) v3.suffix_bypass_rounds,
+                v3.capture_blocks,
+                (unsigned long long) v3.think_gate_updates,
+                (unsigned long long) v3.answer_gate_updates,
+                v3.shortlist_k,
+                (unsigned long long) v3.shortlist_tier0_hits,
+                (unsigned long long) v3.shortlist_tier1_fallbacks,
+                (unsigned long long) v3.rope_delta_rounds);
+        }
+    } v3_stats_flush{gate, local_suffix_bypass_rounds, capture_blocks_n, have_dfly};
 
     const auto t_dec = std::chrono::steady_clock::now();
     int32_t draft[SuffixSamDrafter::kMaxDraftTokens];
@@ -293,6 +353,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     int low_streak = 0;
     int pause_left = 0;
     int pause_len = 16;
+    int suffix_bypass_cooldown = 0;
     bool need_dfly_resync = false;
     const int copy_max = [] (int req_max) {
         const char* e = std::getenv("STRATA_HY4_FLASH_COPY_WINDOW_MAX");
@@ -324,9 +385,41 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         double propose_ms = 0.0;
         int dfly_k = 0;
         int suffix_k = 0;
-        if (have_dfly && k > 0 && !need_dfly_resync) {
+        bool suffix_bypass = false;
+        SuffixSource bypass_src = SuffixSource::None;
+        // T1.4: SuffixSamV2 Priority Bypass — query 128K Suffix-SAM BEFORE rt.drafter.propose().
+        // On high-confidence long verbatim matches (match_len >= 10, step_prob >= 0.90), skip the
+        // entire GPU drafter pass (t_draft = 0.00 ms!) while keeping rt.win DflyCapture active on
+        // target verify so the next non-matching round stays warm with 0 resync cost.
+        if (suffix_bypass_cooldown > 0) --suffix_bypass_cooldown;
+        if (have_dfly && use_suffix && k > 0 && !need_dfly_resync && suffix_bypass_cooldown == 0 &&
+            kseq.ks.empty() && kvseq.ks.empty() && remaining > 1) {
+            int max_bypass = std::min(remaining - 1, std::max(DflyDrafter::kMaxK, copy_max));
+            if (ssd_active) max_bypass = std::min(max_bypass, 2);
+            SamProposal sp{};
+            if (rt.suffix.propose_sam(max_bypass, sp) && sp.n_branches > 0 && sp.branches[0].cont_len > 0) {
+                const bool high_conf = (sp.match_len >= 10 && sp.branches[0].step_prob[0] >= 0.90f);
+                if (high_conf) {
+                    int legal = std::min(max_bypass, (int) sp.branches[0].cont_len);
+                    if (offload_verify && sp.match_len < 16)
+                        legal = std::min(legal, DflyDrafter::kMaxK);
+                    while (legal > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
+                                        indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a,
+                                                     std::min(legal, DflyDrafter::kMaxK) + 1).engaged)
+                        --legal;
+                    if (legal > 0) {
+                        for (int bi = 0; bi < legal; ++bi) draft[bi] = sp.branches[0].cont_toks[bi];
+                        suffix_k = legal;
+                        suffix_bypass = true;
+                        bypass_src = sp.source;
+                        ++local_suffix_bypass_rounds;
+                    }
+                }
+            }
+        }
+        if (have_dfly && k > 0 && !need_dfly_resync && !suffix_bypass) {
             const auto tp = std::chrono::steady_clock::now();
-            const DflyResult r = rt.drafter.propose(xa, a, ctx, k, draft, conf, err);
+            const DflyResult r = rt.drafter.propose(xa, a, ctx, k, draft, conf, err, req.rope_delta);
             propose_ms = ms_since(tp);
             st.propose_ms += propose_ms;
             if (r == DflyResult::safe_fallback) {
@@ -343,20 +436,21 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             k = 0;
         }
         // How many of the k DFly drafts the verify takes.
+        gate.set_thinking(in_think);
         int kv = dfly_k;
         if (dfly_k > 0 && !kvseq.ks.empty()) kv = std::min(dfly_k, kvseq.at(round_index));
         else if (dfly_k > 0 && req.window == DflyWindow::confidence) {
             kv = gate.choose(conf, dfly_k);
-            if (offload_verify && kv == 0 && ++low_streak >= 4) {
+            if (offload_verify && kv == 0 && ++low_streak >= 6) {
                 pause_left = pause_len;
-                pause_len = std::min(pause_len * 2, 64);
+                pause_len = std::min(pause_len * 2, 32);
                 low_streak = 0;
             } else if (kv > 0) {
                 low_streak = 0;
             }
         }
         // Plan 2 E2-E4: Zero-VRAM SuffixLookupDrafter (standalone OR chained after DFly via propose_after).
-        if (use_suffix && kseq.ks.empty() && remaining > 1) {
+        if (!suffix_bypass && use_suffix && kseq.ks.empty() && remaining > 1) {
             int max_total = std::min(remaining - 1, have_dfly ? std::max(DflyDrafter::kMaxK, copy_max) : copy_max);
             if (ssd_active) max_total = std::min(max_total, 2);
             if (kv == 0) {
@@ -510,9 +604,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             if (suffix_k > 0) {
                 st.suffix_proposed += suffix_k;
                 st.suffix_accepted += suffix_r;
-                rt.suffix.observe(suffix_k, suffix_r);
+                rt.suffix.observe(suffix_k, suffix_r, suffix_bypass ? bypass_src : SuffixSource::None);
+                if (suffix_bypass && suffix_r == 0) suffix_bypass_cooldown = 2;
             }
             if (!out.empty()) rt.suffix.append(out.data(), out.size());
+        }
+        if (have_dfly) {
+            if (!out.empty()) rt.drafter.observe_output_tokens(out.data(), out.size());
+            if (kv > 0) rt.drafter.observe_round_outcome(kv, dfly_r);
         }
         // Feed per-context-bucket trimmed-mean CostLearner (Stage W2) for every verified round.
         {
@@ -522,10 +621,17 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             rt.cost_learner.add(cbucket, std::max(1, kv + 1), verify_only_ms, busy_age_s);
             g_cost_learner_rounds.fetch_add(1, std::memory_order_relaxed);
         }
-        // Only a round that ran what the confidence window chose teaches it.
+        // Only a round that ran what the confidence window chose teaches it (using pre-round think state).
         if (have_dfly && req.window == DflyWindow::confidence && dfly_k > 0 && !fell_back &&
-            kseq.ks.empty() && kvseq.ks.empty() && suffix_k == 0)
+            kseq.ks.empty() && kvseq.ks.empty() && suffix_k == 0) {
+            gate.set_thinking(in_think);
             gate.observe(conf, kv, m, dfly_r, round_ms - propose_ms, round_ms);
+        }
+        // T2.3: Advance `<think:opensource>` / `</think:opensource>` state across committed output tokens.
+        for (int32_t tok : out) {
+            if (tok == kHy4ThinkOpenId) in_think = true;
+            else if (tok == kHy4ThinkCloseId) in_think = false;
+        }
 
         // ---- committed: only now statistics and output
         st.drafted += dfly_k + suffix_k;
@@ -539,6 +645,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             ++st.kr[{std::min(total_offered, DflyDrafter::kMaxK), std::min(r, DflyDrafter::kMaxK)}];
             if (kv > 0) {
                 ema_accept = 0.85 * ema_accept + 0.15 * ((double) dfly_r / (double) kv);
+                if (offload_verify && dfly_r > 0) {
+                    low_streak = 0;
+                    pause_len = 16;
+                }
                 if (offload_verify && req.window == DflyWindow::fixed) {
                     if (dfly_r > 0) {
                         low_streak = 0;

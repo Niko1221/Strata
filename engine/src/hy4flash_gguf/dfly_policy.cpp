@@ -50,7 +50,7 @@ void DflyWindowCosts::observe(const DflyCostConfig& c, int kv, double ms) {
         scale = (n_scale <= 4) ? norm_ms : (0.5 * scale + 0.5 * norm_ms);
         for (int j = 0; j <= kDflyPolicySlots; ++j) {
             if (n[(std::size_t) j] > 0 && n[(std::size_t) j] <= 2 &&
-                ema[(std::size_t) j] > 3.0 * c.cost_ratio[(std::size_t) j] * scale) {
+                ema[(std::size_t) j] > 2.0 * c.cost_ratio[(std::size_t) j] * scale) {
                 ema[(std::size_t) j] = 0.0;
                 n[(std::size_t) j] = 0;
             }
@@ -80,7 +80,7 @@ double DflyWindowCosts::estimate(const DflyCostConfig& c, int kv) const {
     if (n[(std::size_t) kv] > 0) {
         // Guard against a cold-I/O stall recorded once on an infrequently probed width: once global
         // scale has settled much lower, cap stale low-count EMAs so choose() can re-probe the width.
-        if (n_scale >= 4 && n[(std::size_t) kv] <= 2 && ema[(std::size_t) kv] > 3.0 * prior) {
+        if (n_scale >= 4 && n[(std::size_t) kv] <= 2 && ema[(std::size_t) kv] > 2.0 * prior) {
             return prior;
         }
         return ema[(std::size_t) kv];
@@ -142,7 +142,8 @@ DflyConfidenceGate::DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts*
 
 double DflyConfidenceGate::p(int slot, float conf) const {
     const double x = std::clamp((double) conf, 1e-6, 1.0 - 1e-6);
-    const double z = c_.a[(std::size_t) slot] * std::log(x / (1.0 - x)) + c_.b[(std::size_t) slot] + bias_;
+    const double active_bias = in_think_ ? bias_think_ : bias_answer_;
+    const double z = c_.a[(std::size_t) slot] * std::log(x / (1.0 - x)) + c_.b[(std::size_t) slot] + active_bias;
     return 1.0 / (1.0 + std::exp(-z));
 }
 
@@ -169,9 +170,14 @@ int DflyConfidenceGate::choose(const float* conf, int k) {
 
 void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms) {
     const int compared = std::min(kv, m);   // slot i was compared iff row i was picked
+    double& active_bias = in_think_ ? bias_think_ : bias_answer_;
     for (int i = 0; i < compared; ++i) {
         const double y = i < r ? 1.0 : 0.0;
-        bias_ = std::clamp(bias_ + c_.eta * (y - p(i, conf[i])), -c_.bias_limit, c_.bias_limit);
+        active_bias = std::clamp(active_bias + c_.eta * (y - p(i, conf[i])), -c_.bias_limit, c_.bias_limit);
+    }
+    if (compared > 0) {
+        if (in_think_) ++think_updates_;
+        else ++answer_updates_;
     }
     tok_ = c_.rate_decay * tok_ + (double) m;
     ms_ = c_.rate_decay * ms_ + round_ms;

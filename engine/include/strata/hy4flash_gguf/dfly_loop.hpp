@@ -45,7 +45,7 @@ struct DflyRuntime {
     DflyDrafter drafter;
     DflyCapture tail;      ///< one row, the prompt's last position
     DflyCapture win;       ///< up to kMaxK + 1 rows, a verify window
-    /// Stage W2: 128K Incremental Suffix-SAM + polynomial numeric + lazy shadow drafter (0 B VRAM).
+    /// Stage W2 / T1.4: 128K Incremental Suffix-SAM + polynomial numeric + lazy shadow drafter (0 B VRAM).
     SuffixSamDrafter suffix;
     /// Per-context-bucket trimmed-mean CostLearner (0..6K, 6K..24K, 24K+).
     CostLearner cost_learner;
@@ -84,6 +84,8 @@ struct DflyRequest {
     int suffix_copy_max = 16;
     /// Plan 2 E4: optional predicted output tokens (e.g. OpenAI `prediction` field) seeded into suffix drafter.
     const std::vector<int32_t>* prediction = nullptr;
+    /// T1.1: optional scalar RoPE position offset (`pos_rope = a + rope_delta + j`) for post-image multimodal text.
+    int32_t rope_delta = 0;
     /// One committed token and the target logits row it was picked from (see `device_logits`). false: the
     /// caller wants to stop.
     std::function<bool(int32_t, const float*)> emit;
