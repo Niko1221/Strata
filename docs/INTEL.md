@@ -505,6 +505,17 @@ The engine can keep the entire expert cache resident and use owned prompt buffer
 
 Qwen4 resident MoE defaults to quantize once and use compact resident plans. `STRATA_VERIFY_QDEDUP` overrides activation deduplication. Setting `STRATA_RESIDENT_PLAN_COMPACT=1` selects the compact planner without fused routing. Setting it to `0` selects the full-size planner without fused routing.
 
+### Resident GGUF decode on Arc Pro B70
+
+On one B70 with all 10,240 experts resident, one request slot, separate prompt buffers and no
+`--vram-elastic`, the verifier uses the same activation quantizer for each projection as single-row decode.
+The startup log says `Qwen4 Battlemage resident serving`.
+
+For a planar Q6_K output head, greedy decoding can use score bounds to avoid reading the low bits
+of rows that cannot win. The engine evaluates the remaining rows with all six bits. Setting either
+`STRATA_B70_VHEAD` or `STRATA_B70_VHEAD_Q6` explicitly keeps the existing output-head selection.
+The bounds take about 243 MiB on Qwen4-35B-A3B.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.
