@@ -2432,7 +2432,7 @@ int run_impl(int argc, char** argv) {
             };
             std::fprintf(stderr,
                 "HY4_FLASH_ACTIVE_FEATURES arch=%s cc=%d uma=%d chunk=%d dense_arena=%d pair_gu=%d "
-                "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d draft_window=%s\n",
+                "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d shared_stream=%d draft_window=%s\n",
                 at_feat.name, at_feat.cc, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
                 ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_RESIDENT_PAIR_GU", true) ? 1 : 0,
@@ -2441,6 +2441,7 @@ int run_impl(int argc, char** argv) {
                 ef_on("STRATA_HY4_FLASH_PREFILL_ROW_PLAN", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_PREFILL_QUANT_REUSE", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_GPU_SAMPLE", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM", at_feat.arch != GpuArch::Turing) ? 1 : 0,
                 dfly_window_name(draft_window));
         }
         return serve_loop(ss);

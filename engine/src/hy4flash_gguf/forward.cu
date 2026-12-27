@@ -3297,7 +3297,11 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                                  pools[pi].packed_gu ? a->destination_stride[0] : 0,
                                  a->destination[2],a->destination_stride[2],nullptr};
                 const char* fork_env=std::getenv("STRATA_HY4_FLASH_ASYNC_SHARED_STREAM");
-                if(fork_env == nullptr || std::atoi(fork_env)!=0) {
+                // Turing (sm_75) deadlocks when forking shared_stream via events inside captured ASYNC_GRAPH
+                // while the main stream polls mapped-host mailbox->miss_ready (verified on 2x RTX 2080 Ti).
+                const auto at_fork=detect_arch_tuning(own::engine_device());
+                const bool fork_on=fork_env ? (std::atoi(fork_env)!=0) : (at_fork.arch != GpuArch::Turing);
+                if(fork_on) {
                     cudaStream_t fork_stream=nullptr;cudaEvent_t fork_event=nullptr,join_event=nullptr;
                     if(cudaStreamCreateWithFlags(&fork_stream,cudaStreamNonBlocking)!=cudaSuccess)return false;
                     a->group.shared_stream=static_cast<void*>(fork_stream);
