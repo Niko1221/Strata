@@ -18,10 +18,10 @@ namespace iqtab {
 
 constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14,
               kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23,
-              kBF16 = 30, kMXFP4 = 39, kNVFP4 = 40;
+              kBF16 = 30, kMXFP4 = 39, kNVFP4 = 40, kQ1_0 = 41;
 
 constexpr __host__ __device__ int block_elems(int t) {
-    return (t == kQ8_0 || t == kIQ4_NL || t == kMXFP4) ? 32 : (t == kNVFP4 ? 64 : 256);
+    return (t == kQ8_0 || t == kIQ4_NL || t == kMXFP4) ? 32 : (t == kNVFP4 ? 64 : (t == kQ1_0 ? 128 : 256));
 }
 constexpr __host__ __device__ int block_bytes(int t) {
     switch (t) {
@@ -40,6 +40,7 @@ constexpr __host__ __device__ int block_bytes(int t) {
         case kIQ4_XS:  return 136;
         case kMXFP4:   return 17;
         case kNVFP4:   return 36;
+        case kQ1_0:    return 18;
         default:       return 0;
     }
 }
@@ -284,7 +285,7 @@ __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, fl
             v[i]      = __fmul_rn(d, static_cast<float>(iqtab::kvalues_fp4[q[i] & 0x0Fu]));
             v[i + 16] = __fmul_rn(d, static_cast<float>(iqtab::kvalues_fp4[q[i] >> 4]));
         }
-    } else {
+    } else if constexpr (TYPE == kNVFP4) {
         // kNVFP4: 64-elem block (36 bytes), unit = 32 elems (u>>1 = block, u&1 = half)
         const std::uint8_t* b = rowp + (u >> 1) * 36;
         const int h = static_cast<int>(u & 1);
@@ -297,6 +298,19 @@ __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, fl
             v[j + 8]  = __fmul_rn(d0, static_cast<float>(iqtab::kvalues_fp4[q[j] >> 4]));
             v[j + 16] = __fmul_rn(d1, static_cast<float>(iqtab::kvalues_fp4[q[j + 8] & 0x0Fu]));
             v[j + 24] = __fmul_rn(d1, static_cast<float>(iqtab::kvalues_fp4[q[j + 8] >> 4]));
+        }
+    } else {
+        // kQ1_0: 128-elem block (18 bytes), unit = 32 elems (u>>2 = block, u&3 = sub-block)
+        const std::uint8_t* b = rowp + (u >> 2) * 18;
+        const float d = h2f(b);
+        const std::uint8_t* q = b + 2 + (u & 3) * 4;
+#pragma unroll
+        for (int byte_i = 0; byte_i < 4; ++byte_i) {
+            const unsigned bits = q[byte_i];
+#pragma unroll
+            for (int bit = 0; bit < 8; ++bit) {
+                v[byte_i * 8 + bit] = ((bits >> bit) & 1u) ? d : -d;
+            }
         }
     }
 }
@@ -388,6 +402,7 @@ bool dequant_dispatch(int type, const void* w, long row0, long rows, long cols, 
         case kIQ4_XS:  return launch_q<kIQ4_XS, HALF>(w, row0, rows, cols, dst, st);
         case kMXFP4:   return launch_q<kMXFP4, HALF>(w, row0, rows, cols, dst, st);
         case kNVFP4:   return launch_q<kNVFP4, HALF>(w, row0, rows, cols, dst, st);
+        case kQ1_0:    return launch_q<kQ1_0, HALF>(w, row0, rows, cols, dst, st);
         case kF32:     return launch_simple<kF32, HALF>(w, row0, rows, cols, dst, st);
         case kF16:     return launch_simple<kF16, HALF>(w, row0, rows, cols, dst, st);
         case kBF16:    return launch_simple<kBF16, HALF>(w, row0, rows, cols, dst, st);

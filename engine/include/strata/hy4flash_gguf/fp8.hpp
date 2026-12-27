@@ -68,4 +68,12 @@ inline void dequant_iq4_nl_row(const uint8_t* src, int n, float* dst) {
     }
 }
 
+// BF16 (ggml type 30): 2 bytes per element, upper 16 bits of IEEE-754 float32.
+inline void dequant_bf16_row(const uint8_t* src, int n, float* dst) {
+    for (int i = 0; i < n; ++i) {
+        const uint32_t u = (static_cast<uint32_t>(src[2 * i]) | (static_cast<uint32_t>(src[2 * i + 1]) << 8)) << 16;
+        std::memcpy(dst + i, &u, 4);
+    }
+}
+
 } // namespace strata::hy4_flash

@@ -36,11 +36,12 @@ bool type_supported(int type) {
     return type == kTypeQ8_0 || type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K ||
            type == kTypeQ5_K || type == kTypeQ6_K || type == kTypeIQ2_XXS || type == kTypeIQ2_XS ||
            type == kTypeIQ2_S || type == kTypeIQ3_XXS || type == kTypeIQ3_S || type == kTypeIQ4_NL ||
-           type == kTypeIQ4_XS || type == kTypeMXFP4 || type == kTypeNVFP4;
+           type == kTypeIQ4_XS || type == kTypeMXFP4 || type == kTypeNVFP4 || type == kTypeQ1_0;
 }
 int block_elems(int type) {
     return (type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 :
            type == kTypeNVFP4 ? 64 :
+           type == kTypeQ1_0 ? 128 :
            (type == kTypeQ2_K || type == kTypeQ3_K || type == kTypeQ4_K || type == kTypeQ5_K || type == kTypeQ6_K ||
             type == kTypeIQ2_XXS || type == kTypeIQ2_XS || type == kTypeIQ3_XXS || type == kTypeIQ3_S ||
             type == kTypeIQ2_S || type == kTypeIQ4_XS) ? 256 : 0;
@@ -62,6 +63,7 @@ std::size_t block_bytes(int type) {
         case kTypeIQ4_XS:   return 136;
         case kTypeMXFP4:    return 17;
         case kTypeNVFP4:    return 36;
+        case kTypeQ1_0:     return 18;
         default:            return 0;
     }
 }
@@ -848,7 +850,45 @@ DotRowsFn q2_k_rows_fn() { return q2_k_rows_scalar; }
 DotRowsFn q3_k_rows_fn() { return q3_k_rows_scalar; }
 DotRowsFn q5_k_rows_fn() { return q5_k_rows_scalar; }
 DotRowsFn mxfp4_rows_fn() { return mxfp4_rows_scalar; }
+// Q1_0 (type 41): 128 values, 18 bytes: { fp16 d; uint8 qs[16]; } (LSB-first sign bits: 1 => +d, 0 => -d).
+static void q1_0_rows_scalar(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt,
+                             int r0, int r1, float* const* out) {
+    const std::int64_t nblk = k / 128;
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int tc = std::min(kMaxTokens, nt - t0);
+        const ActBlock* ab[kMaxTokens];
+        for (int j = 0; j < tc; ++j) ab[j] = static_cast<const ActBlock*>(act[t0 + j]);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float acc[kMaxTokens] = {};
+            for (std::int64_t b = 0; b < nblk; ++b) {
+                const std::uint8_t* blk = row + b * 18;
+                const float d = half_to_float(static_cast<std::uint16_t>(blk[0] | (static_cast<unsigned>(blk[1]) << 8)));
+                const std::uint8_t* qs = blk + 2;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const std::uint8_t* q = qs + sb * 4;
+                    for (int j = 0; j < tc; ++j) {
+                        const ActBlock& a = ab[j][b * 4 + sb];
+                        int isum = 0;
+                        for (int byte_i = 0; byte_i < 4; ++byte_i) {
+                            const unsigned bits = q[byte_i];
+                            const std::int8_t* aq = a.q + byte_i * 8;
+                            for (int bit = 0; bit < 8; ++bit) {
+                                const int sgn = ((bits >> bit) & 1u) ? 1 : -1;
+                                isum += sgn * static_cast<int>(aq[bit]);
+                            }
+                        }
+                        acc[j] += static_cast<float>(isum) * (d * a.d);
+                    }
+                }
+            }
+            for (int j = 0; j < tc; ++j) out[t0 + j][r] = acc[j];
+        }
+    }
+}
+
 DotRowsFn nvfp4_rows_fn() { return nvfp4_rows_scalar; }
+DotRowsFn q1_0_rows_fn() { return q1_0_rows_scalar; }
 
 bool iq_simd_enabled() noexcept {
     static const bool on = [] {
@@ -899,6 +939,7 @@ DotRowsFn Kernels::for_type(int type) const noexcept {
         case kTypeIQ2_XXS: return iq2_xxs ? iq2_xxs : g_scalar.iq2_xxs;
         case kTypeIQ3_XXS: return iq3_xxs ? iq3_xxs : g_scalar.iq3_xxs;
         case kTypeIQ4_NL:  return iq4_nl_rows_scalar;
+        case kTypeQ1_0:    return q1_0_rows_fn();
         case kTypeQ2_K:
         case kTypeQ5_K:
         case kTypeIQ2_XS:

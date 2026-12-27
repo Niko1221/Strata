@@ -245,6 +245,10 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 32;
         bytes = 17;
         return true;
+    case 41:   // Q1_0: 128 values = fp16 scale d + 16 bytes of LSB-first sign bits
+        elems = 128;
+        bytes = 18;
+        return true;
     case 42:
         elems = 64;
         bytes = 18;

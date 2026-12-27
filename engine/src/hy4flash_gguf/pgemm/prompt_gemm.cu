@@ -84,11 +84,12 @@ constexpr __host__ __device__ int kBlockBytes(int type) {
         case kTypeIQ4_XS:  return 136;
         case kTypeMXFP4:   return 17;
         case kTypeNVFP4:   return 36;
+        case kTypeQ1_0:    return 18;
         default:           return 0;
     }
 }
 constexpr __host__ __device__ int kBlockElems(int type) {
-    return (type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 : (type == kTypeNVFP4 ? 64 : 256);
+    return (type == kTypeQ8_0 || type == kTypeIQ4_NL || type == kTypeMXFP4) ? 32 : (type == kTypeNVFP4 ? 64 : (type == kTypeQ1_0 ? 128 : 256));
 }
 // bytes of one stage (256 elements) of one weight row, and the shared row stride in words
 constexpr __host__ __device__ int kStageBytes(int type) {
@@ -245,7 +246,7 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[1] >> sh) & 0x0Fu])) << 8) |
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[2] >> sh) & 0x0Fu])) << 16) |
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[3] >> sh) & 0x0Fu])) << 24);
-    } else {
+    } else if constexpr (TYPE == kTypeNVFP4) {
         // kTypeNVFP4: 4 blocks of 36 bytes (64 elems each) per stage
         const int b = kb >> 1, h = kb & 1;
         const int sub16 = widx >> 2, hi_nib = (widx >> 1) & 1, j0 = (widx & 1) * 4;
@@ -255,6 +256,15 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[1] >> sh) & 0x0Fu])) << 8) |
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[2] >> sh) & 0x0Fu])) << 16) |
                (static_cast<std::uint32_t>(static_cast<std::uint8_t>(iqtab::kvalues_fp4[(q[3] >> sh) & 0x0Fu])) << 24);
+    } else {
+        // kTypeQ1_0: 2 blocks of 18 bytes (128 elems each) per stage, 4 sub-blocks of 32 bits per block
+        const int b = kb >> 2, sb = kb & 3;
+        const std::uint8_t* q = blk + 18 * b + 2 + 4 * sb;
+        const unsigned bits = (static_cast<unsigned>(q[widx >> 1]) >> ((widx & 1) * 4)) & 0x0Fu;
+        return (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 1u) ? 1 : -1))) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 2u) ? 1 : -1)) << 8) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 4u) ? 1 : -1)) << 16) |
+               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 8u) ? 1 : -1)) << 24);
     }
 }
 
@@ -491,10 +501,13 @@ pg_kernel(const Params p) {
                     f = make_float2(d * static_cast<float>(ls - 32), 0.f);
                 } else if constexpr (TYPE == kTypeMXFP4) {
                     f = make_float2(ldexpf(0.5f, static_cast<int>(blk[17 * kb]) - 127), 0.f);
-                } else {
+                } else if constexpr (TYPE == kTypeNVFP4) {
                     const int b = kb >> 1, h = kb & 1;
                     const std::uint8_t* ds = blk + 36 * b;
                     f = make_float2(pg_ue4m3_half(ds[2 * h]), pg_ue4m3_half(ds[2 * h + 1]));
+                } else {
+                    const int b = kb >> 2;
+                    f = make_float2(h2f_b(blk + 18 * b), 0.f);
                 }
                 sWf[kb * BM + row] = f;
             }
@@ -853,6 +866,7 @@ bool launch_dispatch(int type, const Params& p, int cfg, int n, std::int64_t w_r
         case kTypeIQ4_XS:  return launch_type<kTypeIQ4_XS, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeMXFP4:   return launch_type<kTypeMXFP4, MMA>(p, cfg, n, w_rows, max_rows, st);
         case kTypeNVFP4:   return launch_type<kTypeNVFP4, MMA>(p, cfg, n, w_rows, max_rows, st);
+        case kTypeQ1_0:    return launch_type<kTypeQ1_0, MMA>(p, cfg, n, w_rows, max_rows, st);
         default:           return false;
     }
 }

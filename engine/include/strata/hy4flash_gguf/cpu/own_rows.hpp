@@ -38,7 +38,7 @@ namespace strata::hy4_flash::cpu::own_rows {
 /// GGUF type ids of the weight formats the Hy4 experts use.
 inline constexpr int kTypeQ8_0 = 8, kTypeQ2_K = 10, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14,
                      kTypeIQ2_XXS = 16, kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
-                     kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeMXFP4 = 39, kTypeNVFP4 = 40;
+                     kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeMXFP4 = 39, kTypeNVFP4 = 40, kTypeQ1_0 = 41;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 
@@ -69,6 +69,7 @@ DotRowsFn q3_k_rows_fn();
 DotRowsFn q5_k_rows_fn();
 DotRowsFn mxfp4_rows_fn();
 DotRowsFn nvfp4_rows_fn();
+DotRowsFn q1_0_rows_fn();
 
 struct Kernels {
     Tier tier;
@@ -96,6 +97,7 @@ struct Kernels {
             case kTypeIQ4_XS:  return iq4_xs;
             case kTypeMXFP4:   return mxfp4;
             case kTypeNVFP4:   return nvfp4;
+            case kTypeQ1_0:    return q1_0_rows_fn();
             default:           return nullptr;
         }
     }

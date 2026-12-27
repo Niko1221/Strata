@@ -1098,7 +1098,9 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         const auto arr = [&](const std::string& k) -> std::vector<uint64_t> {
             const strata::MetaValue* v = key(k);
             std::vector<uint64_t> r;
-            if (v == nullptr || v->type != MetaType::ARRAY || v->elem != MetaType::U32 || v->count != v->items.size()) {
+            const bool int_elem = v != nullptr && (v->elem == MetaType::U32 || v->elem == MetaType::I32 ||
+                                                   v->elem == MetaType::U64 || v->elem == MetaType::I64);
+            if (v == nullptr || v->type != MetaType::ARRAY || !int_elem || v->count != v->items.size()) {
                 bad.push_back("missing or non-u32-array key " + k);
                 return r;
             }
@@ -1122,7 +1124,10 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                        top_k = u(A + "target_index_top_k"),
                        mask = u("tokenizer.ggml.mask_token_id");
         const bool is_v2 = (schema == dfly_schema::kSchemaV2_Dfly21);
-        const uint64_t n_corr = is_v2 ? u(A + "logit_correction_length") : u(A + "hidden_correction_length");
+        const uint64_t n_corr = is_v2
+            ? (key(A + "logit_correction_length") != nullptr ? u(A + "logit_correction_length")
+               : (key(A + "hidden_correction_length") != nullptr ? u(A + "hidden_correction_length") : n_embd))
+            : u(A + "hidden_correction_length");
         const uint64_t lc_rank = is_v2 ? u(A + "logit_correction_rank") : 0;
         const uint64_t lc_slots = is_v2 ? u(A + "logit_correction_num_slots") : 0;
         const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
