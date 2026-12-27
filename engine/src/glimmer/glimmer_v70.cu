@@ -41,9 +41,13 @@ struct Segs {
 void check_err(cudaError_t err, const char* what);
 
 // Reusable per-device deterministic split-K partial buffer (#11458: eliminates non-deterministic float atomicAdd).
+// Pre-allocated in init_device_scratch() BEFORE CUDA graph capture so neither plain/drafted graph capture
+// nor prefill q4k_wide() (T <= 256) ever calls cudaMalloc/cudaFree on a capturing stream or frees a
+// buffer pointer already baked into a captured CUDA Graph.
 struct SplitScratch {
     float* ptr = nullptr;
     size_t cap = 0;
+    int refcount = 0;
     ~SplitScratch() {
         if (ptr) { (void)cudaFree(ptr); ptr = nullptr; cap = 0; }
     }
@@ -51,19 +55,9 @@ struct SplitScratch {
 std::mutex g_v70_split_mu;
 std::unordered_map<int, SplitScratch> g_v70_split_bufs;
 
-float* ensure_split_scratch(size_t need_floats) {
-    int dev = 0;
-    check_err(cudaGetDevice(&dev), "cudaGetDevice");
-    std::lock_guard<std::mutex> lock(g_v70_split_mu);
-    SplitScratch& ss = g_v70_split_bufs[dev];
-    if (ss.cap < need_floats) {
-        const size_t new_cap = std::max(need_floats, size_t{2} * 1024u * 1024u);
-        if (ss.ptr) { (void)cudaFree(ss.ptr); ss.ptr = nullptr; ss.cap = 0; }
-        check_err(cudaMalloc(&ss.ptr, new_cap * sizeof(float)), "split scratch cudaMalloc");
-        ss.cap = new_cap;
-    }
-    return ss.ptr;
-}
+struct DeviceRestoreGuard;
+
+float* ensure_split_scratch(int dev, size_t need_floats, cudaStream_t s);
 
 __global__ void __launch_bounds__(256) k_reduce_splits(Segs sg, int nseg, const float* __restrict__ part,
                                                        size_t stride, int T, int splits) {
@@ -113,6 +107,41 @@ struct DeviceRestoreGuard {
         }
     }
 };
+
+float* ensure_split_scratch(int dev, size_t need_floats, cudaStream_t s) {
+    int cur_dev = dev;
+    if (cur_dev < 0) check_err(cudaGetDevice(&cur_dev), "cudaGetDevice");
+    std::lock_guard<std::mutex> lock(g_v70_split_mu);
+    SplitScratch& ss = g_v70_split_bufs[cur_dev];
+    if (ss.cap >= need_floats && ss.ptr != nullptr) {
+        return ss.ptr;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(s, &cap_status);
+    if (cap_err == cudaErrorStreamCaptureImplicit ||
+        (cap_err == cudaSuccess && cap_status != cudaStreamCaptureStatusNone)) {
+        if (cap_err != cudaSuccess) (void)cudaGetLastError();
+        throw std::runtime_error(
+            "glimmer v70: split scratch (" + std::to_string(ss.cap) +
+            " floats) undersized for " + std::to_string(need_floats) +
+            " floats during CUDA graph capture on dev " + std::to_string(cur_dev) +
+            " (pre-allocate via init_device_scratch before graph capture)");
+    }
+    DeviceRestoreGuard guard(cur_dev);
+    if (!guard.ready) {
+        throw std::runtime_error("glimmer v70: split scratch cudaSetDevice failed for dev " +
+                                 std::to_string(cur_dev));
+    }
+    const size_t new_cap = std::max(need_floats, size_t{2} * 1024u * 1024u);
+    float* new_ptr = nullptr;
+    check_err(cudaMalloc(&new_ptr, new_cap * sizeof(float)), "split scratch cudaMalloc");
+    if (ss.ptr) {
+        (void)cudaFree(ss.ptr);
+    }
+    ss.ptr = new_ptr;
+    ss.cap = new_cap;
+    return ss.ptr;
+}
 
 void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -512,8 +541,54 @@ void to_f16_perm(const float* x, __half* dst, int total, cudaStream_t s) {
     check_last("f16 permute");
 }
 
+size_t split_scratch_floats_needed(int max_T, int target_blocks) noexcept {
+    // 4 tiles/block (16 rows/tile): splits > 1 => splits * blocks < 2 * target => splits * stride < T * 128 * target.
+    const size_t T = static_cast<size_t>(std::max(1, max_T));
+    const size_t target = static_cast<size_t>(std::max(1, target_blocks));
+    return T * 2u * target * 4u * 16u;
+}
+
+void init_device_scratch(int dev, size_t min_floats) {
+    if (!has_sm70_device_code(dev)) return;
+    const size_t want = std::max(
+        min_floats,
+        std::max(split_scratch_floats_needed(256, kDefaultTargetBlocks), size_t{2} * 1024u * 1024u));
+    std::lock_guard<std::mutex> lock(g_v70_split_mu);
+    SplitScratch& ss = g_v70_split_bufs[dev];
+    if (ss.ptr == nullptr || (ss.refcount == 0 && ss.cap < want)) {
+        DeviceRestoreGuard guard(dev);
+        if (!guard.ready) {
+            throw std::runtime_error("glimmer v70: init_device_scratch cudaSetDevice failed for dev " +
+                                     std::to_string(dev));
+        }
+        float* new_ptr = nullptr;
+        check_err(cudaMalloc(&new_ptr, want * sizeof(float)), "init split scratch cudaMalloc");
+        if (ss.ptr) {
+            (void)cudaFree(ss.ptr);
+        }
+        ss.ptr = new_ptr;
+        ss.cap = want;
+    }
+    ++ss.refcount;
+}
+
+void release_device_scratch(int dev) {
+    std::lock_guard<std::mutex> lock(g_v70_split_mu);
+    const auto it = g_v70_split_bufs.find(dev);
+    if (it == g_v70_split_bufs.end()) return;
+    if (it->second.refcount > 0 && --it->second.refcount == 0) {
+        DeviceRestoreGuard guard(dev);
+        if (guard.ready && it->second.ptr) {
+            (void)cudaFree(it->second.ptr);
+            it->second.ptr = nullptr;
+            it->second.cap = 0;
+        }
+        g_v70_split_bufs.erase(it);
+    }
+}
+
 void q4k_block(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T,
-               cudaStream_t s, int target_blocks) {
+               cudaStream_t s, int target_blocks, int dev) {
     if (T < 1 || T > 16) throw std::invalid_argument("glimmer v70: 1..16 columns");
     const int target = std::max(1, target_blocks);
     int tiles = 0;
@@ -528,7 +603,7 @@ void q4k_block(int nseg, const void* const* w, float* const* y, const int* n_out
     splits = (nsb + per - 1) / per;
     float* part = nullptr;
     if (splits > 1) {
-        part = ensure_split_scratch(static_cast<size_t>(splits) * stride);
+        part = ensure_split_scratch(dev, static_cast<size_t>(splits) * stride, s);
     }
     k_q4k_block<<<dim3(unsigned(blocks), unsigned(splits)), 128, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits, part, stride);
     if (splits > 1) {
@@ -538,7 +613,7 @@ void q4k_block(int nseg, const void* const* w, float* const* y, const int* n_out
 }
 
 void q4k_wide(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T,
-              cudaStream_t s, int target_blocks) {
+              cudaStream_t s, int target_blocks, int dev) {
     if (T < 17) throw std::invalid_argument("glimmer v70: 17 columns or more");
     const int target = std::max(1, target_blocks);
     int tiles = 0;
@@ -552,7 +627,7 @@ void q4k_wide(int nseg, const void* const* w, float* const* y, const int* n_out,
     splits = (nsb + per - 1) / per;
     float* part = nullptr;
     if (splits > 1) {
-        part = ensure_split_scratch(static_cast<size_t>(splits) * stride);
+        part = ensure_split_scratch(dev, static_cast<size_t>(splits) * stride, s);
     }
     const int groups = (T + 15) / 16, passes = (groups + 7) / 8;
     for (int p = 0, g0 = 0; p < passes; ++p) {

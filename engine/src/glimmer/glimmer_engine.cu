@@ -1094,6 +1094,7 @@ struct DeviceWorkspace {
     bool volta_prefill70_ok = false;
     bool volta_split70_ok = false;
     bool volta_tables_init = false;
+    bool volta_v70_scratch_init = false;
     cudaStream_t stream = nullptr;
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
@@ -2786,6 +2787,10 @@ struct GlimmerEngine::Impl {
                         tiles70::release_device_tables(d);
                         ws_arr[d].volta_tables_init = false;
                     }
+                    if (ws_arr[d].volta_v70_scratch_init) {
+                        v70::release_device_scratch(d);
+                        ws_arr[d].volta_v70_scratch_init = false;
+                    }
                 }
             }
         } volta_table_guard{ws, model.num_gpus, true};
@@ -2804,8 +2809,15 @@ struct GlimmerEngine::Impl {
             w.is_uma = (prop.integrated != 0);
             if (w.sm_major == 7 && w.sm_minor == 0) {
                 if (tiles70::has_sm70_device_code(d)) {
-                    tiles70::init_device_tables(d);
+                    const size_t t70_need = tiles70::split_scratch_floats_needed(
+                        kMaxDraft, volta_target_blocks, volta_tiles70_warps);
+                    tiles70::init_device_tables(d, t70_need);
                     w.volta_tables_init = true;
+                }
+                if (v70::has_sm70_device_code(d)) {
+                    const size_t v70_need = v70::split_scratch_floats_needed(256, volta_target_blocks);
+                    v70::init_device_scratch(d, v70_need);
+                    w.volta_v70_scratch_init = true;
                 }
                 int max_optin_smem = 0;
                 GLIMMER_CUDA_CHECK(cudaDeviceGetAttribute(&max_optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, d));
@@ -3577,6 +3589,10 @@ struct GlimmerEngine::Impl {
                 tiles70::release_device_tables(d);
                 ws[d].volta_tables_init = false;
             }
+            if (ws[d].volta_v70_scratch_init) {
+                v70::release_device_scratch(d);
+                ws[d].volta_v70_scratch_init = false;
+            }
         }
         bp_head.reset();
         ev_op0.reset();
@@ -4229,7 +4245,7 @@ struct GlimmerEngine::Impl {
                     w.x_f16_fmt = ActBufFormat::Fp16Perm;
                     w.q8_1_valid = false;
                 }
-                v70::q4k_wide(1, wp, ys, ns, w.x_f16, K, T, w.stream, volta_target_blocks);
+                v70::q4k_wide(1, wp, ys, ns, w.x_f16, K, T, w.stream, volta_target_blocks, w.dev);
                 return;
             }
             if (T == 1 && mat.packed_q4k()) {
@@ -4248,7 +4264,7 @@ struct GlimmerEngine::Impl {
                     w.q8_1_valid = false;
                 }
                 if (mat.packed_q4k()) {
-                    v70::q4k_block(1, wp, ys, ns, w.x_f16, K, T, w.stream, volta_target_blocks);
+                    v70::q4k_block(1, wp, ys, ns, w.x_f16, K, T, w.stream, volta_target_blocks, w.dev);
                 } else {
                     tiles70::block(static_cast<tiles70::Kind>(mat.tiles_kind), 1, wp, ys, ns,
                                    w.x_f16, K, T, w.stream, volta_target_blocks, volta_tiles70_warps, w.dev);
