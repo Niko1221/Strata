@@ -81,7 +81,9 @@ void launch_gqa_paged_batched_decode(sycl::queue& q, KvCacheFmt fmt,
                                      const int32_t* d_page_tables, int max_pages_per_slot, int page_size,
                                      int B, int n_head, int n_kv, int head_dim,
                                      int sw_win, int swa_cap, float scale,
-                                     Q81BlockRaw* fused_out_q8_1 = nullptr);
+                                     Q81BlockRaw* fused_out_q8_1 = nullptr,
+                                     float* part_o = nullptr, float* part_m = nullptr, float* part_l = nullptr,
+                                     int num_splits = 1);
 
 // Xe2 ESIMD FP16 XMX FlashAttention-2 Prefill (GQA-16, head_dim=128, T > 64, 0 B spill).
 bool launch_esimd_flash_prefill_gqa16(sycl::queue& q, KvCacheFmt fmt,

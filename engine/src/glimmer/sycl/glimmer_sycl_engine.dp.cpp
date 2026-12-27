@@ -2508,11 +2508,13 @@ struct GlimmerEngine::Impl {
 
             const int q_dim = cfg.n_head * cfg.head_dim;
             const bool can_fuse_wo = ((q_dim & 31) == 0) && will_use_q8_1_proj(lw.wo, B);
+            const int paged_splits = (sw_win == 0 && B <= 64) ? kv_splits_t16 : 1;
             sycl_kernels::launch_gqa_paged_batched_decode(
                 *w.q, lfmt, w.q_buf, ck, cv, w.attn_gate, w.attn_out,
                 d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
                 B, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, swa_cap, attn_scale,
-                can_fuse_wo ? w.q8_1 : nullptr);
+                can_fuse_wo ? w.q8_1 : nullptr,
+                w.kv_part_o, w.kv_part_m, w.kv_part_l, paged_splits);
             if (can_fuse_wo) {
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
