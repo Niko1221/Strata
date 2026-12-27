@@ -157,15 +157,18 @@ struct Lines {
     void start() {
         std::thread([this] {
             std::string l, buf;
-            char chunk[4096];
+            char chunk[65536];
+            size_t scan_pos = 0;
             auto getline_fd = [&](std::string& out) -> bool {
                 for (;;) {
-                    const size_t nlpos = buf.find('\n');
+                    const size_t nlpos = buf.find('\n', scan_pos);
                     if (nlpos != std::string::npos) {
                         out.assign(buf, 0, nlpos);
                         buf.erase(0, nlpos + 1);
+                        scan_pos = 0;
                         return true;
                     }
+                    scan_pos = buf.size();
 #if defined(_WIN32)
                     const int n = _read(0, chunk, (unsigned) sizeof chunk);
 #else
@@ -176,6 +179,7 @@ struct Lines {
                         if (buf.empty()) return false;
                         out.swap(buf);
                         buf.clear();
+                        scan_pos = 0;
                         return true;
                     }
                     buf.append(chunk, (size_t) n);

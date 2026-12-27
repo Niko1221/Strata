@@ -38,6 +38,7 @@ import base64
 import hashlib
 import hmac
 import codecs
+import itertools
 import json
 import math
 import os
@@ -1452,6 +1453,12 @@ class StrataEngine:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
                               bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
+            if sys.platform.startswith("linux") and self.proc.stdin is not None:
+                try:
+                    import fcntl
+                    fcntl.fcntl(self.proc.stdin.fileno(), 1031, 1 << 20)  # F_SETPIPE_SZ -> 1 MiB for large GEN lines
+                except (OSError, ValueError):
+                    pass
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
             loading.set()
             if log:
@@ -1693,6 +1700,7 @@ class StrataEngine:
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
         self._dsv41_rids: dict[int, int] = {}            # --parallel: request id (rid) -> server slot, for _pump's routing
+        self._dsv41_rid_counter = itertools.count(1)     # lock-free monotonic rid generator for generate_dsv41_multi
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -2461,9 +2469,10 @@ class StrataEngine:
 
     def _send(self, text: str):
         btrace("send>", text[:60])
+        payload = text + "\n"
         try:
             with self.wlock:
-                self.proc.stdin.write(text + "\n")
+                self.proc.stdin.write(payload)
                 self.proc.stdin.flush()
         except (OSError, AttributeError, ValueError):    # the pipe is gone (or a restart's close() took the process;
             # #6055: close() closed stdin - a write then raises ValueError, which reached the client as a 400 "malformed")
@@ -4190,9 +4199,10 @@ class StrataEngine:
             q = sq
             while not sq.empty():
                 sq.get_nowait()
-            with self.wlock:
-                rid = self.__dict__.get("_dsv41_next_rid", 0) + 1
-                self._dsv41_next_rid = rid
+            counter = self.__dict__.get("_dsv41_rid_counter")
+            if counter is None:
+                counter = self.__dict__.setdefault("_dsv41_rid_counter", itertools.count(1))
+            rid = next(counter)
             rid_map = self._dsv41_rids
             rid_map[rid] = slot
             line = f"{int(max_new)}{self._gen_keys(sampling)} rid={rid}"
@@ -8359,9 +8369,9 @@ class Service:
             if entries is not None:
                 if lock is not None:
                     with lock:
-                        entries.clear()
+                        prompts.entries = []
                 else:
-                    entries.clear()
+                    prompts.entries = []
         for attr in ("tok", "tokenizer"):
             tok = getattr(self, attr, None)
             clear = getattr(tok, "clear_caches", None)

@@ -994,23 +994,23 @@ def with_component_engine(cfg: dict) -> dict:
     return cfg
 
 
-def _history_call_names(req) -> list:
+def _history_call_names(req, exclude: set | None = None) -> list:
     """The tool names a request's own conversation called, in order, on any of the three routes: Chat Completions (an assistant
     message's tool_calls), Anthropic (an assistant message's tool_use blocks) and Responses (function_call / custom_tool_call
     input items, a namespace in front as `namespace.name`).  #6120: a name every call of which the client REFUSED (its result says the tool does not
     exist: `AI_NoSuchToolError: Model tried to call unavailable tool 'edit'`) is not a tool the client has and is left out."""
     names = []
     calls = []          # (name, call id)
-    results = {}        # call id -> the text of its result
+    raw_results = {}    # call id -> raw content (deferred _result_text / _refusal until needed)
     for message in req.get("messages") or []:
         if not isinstance(message, dict):
             continue
         if message.get("role") == "tool":
-            results[message.get("tool_call_id")] = _result_text(message.get("content"))
+            raw_results[message.get("tool_call_id")] = message.get("content")
         content = message.get("content")
         for block in content if isinstance(content, list) else []:
             if isinstance(block, dict) and block.get("type") == "tool_result":
-                results[block.get("tool_use_id")] = _result_text(block.get("content"))
+                raw_results[block.get("tool_use_id")] = block.get("content")
         if message.get("role") != "assistant":
             continue
         for call in message.get("tool_calls") or []:
@@ -1022,15 +1022,23 @@ def _history_call_names(req) -> list:
     items = req.get("input")
     for item in items if isinstance(items, list) else []:
         if isinstance(item, dict) and item.get("type") in ("function_call_output", "custom_tool_call_output"):
-            results[item.get("call_id")] = _result_text(item.get("output"))
+            raw_results[item.get("call_id")] = item.get("output")
         if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
             name = item.get("name")
             if isinstance(name, str) and name and isinstance(item.get("namespace"), str) and item["namespace"]:
                 name = f"{item['namespace']}.{name}"
             calls.append((name, item.get("call_id")))
-    kept = {}
+    kept, results = {}, {}
     for name, call_id in calls:
-        refused = call_id is not None and call_id in results and _refusal(results[call_id])
+        if (exclude is not None and name in exclude) or kept.get(name):
+            continue
+        if call_id is not None and call_id in raw_results:
+            text = results.get(call_id)
+            if text is None:
+                text = results[call_id] = _result_text(raw_results[call_id])
+            refused = _refusal(text)
+        else:
+            refused = False
         kept[name] = kept.get(name, False) or not refused
     for name, _ in calls:
         if kept.get(name) and name not in names:
@@ -1067,7 +1075,7 @@ def with_history_tools(tools, req) -> list:
     try:
         have = {t.get("name") for t in tools if isinstance(t, dict)}
         extra = []
-        for name in _history_call_names(req):
+        for name in _history_call_names(req, exclude=have):
             if isinstance(name, str) and name and name not in have:
                 have.add(name)
                 extra.append({"name": name, "parameters": {"type": "object", "properties": {}}})
