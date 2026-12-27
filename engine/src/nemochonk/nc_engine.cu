@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -3339,7 +3340,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     impl_->p2p_pair.assign((size_t)n_gpus, false);
     int p2p_links = 0;
-    for (int i = 1; i < n_gpus; ++i) {
+    // Some pairs report peer access but need the host bridge (#11882).
+    const char* no_p2p = std::getenv("STRATA_PEER_NO_P2P");
+    const bool allow_p2p = !no_p2p || std::atoi(no_p2p) == 0;
+    for (int i = 1; allow_p2p && i < n_gpus; ++i) {
         int can_ab = 0, can_ba = 0;
         cudaDeviceCanAccessPeer(&can_ab, impl_->gpus[(size_t)(i - 1)].dev_id, impl_->gpus[(size_t)i].dev_id);
         cudaDeviceCanAccessPeer(&can_ba, impl_->gpus[(size_t)i].dev_id, impl_->gpus[(size_t)(i - 1)].dev_id);
