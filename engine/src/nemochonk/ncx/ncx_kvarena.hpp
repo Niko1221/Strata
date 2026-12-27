@@ -230,18 +230,19 @@ public:
         const size_t wanted = ElasticBuf::chunk_size();
         gran_ = std::max(min_gran, ((wanted + min_gran - 1) / min_gran) * min_gran);
         chunk_ = round_up(std::max(gran_, chunk_hint));
-        // Round DOWN to gran_ so we never request more VRAM than `bytes`, and step down if KFD BO
-        // page-table overhead leaves the last few MiB unmapped so the fine 2 MiB tail always maps cleanly.
-        size_t req = (bytes / gran_) * gran_;
+        // On ROCm AMDKFD, mixing 64 MiB and 2 MiB BOs inside one hipMemAddressReserve VA range fails with
+        // hipErrorInvalidValue at the coarse/fine boundary. Use uniform chunk_-sized BOs across the whole
+        // PoolArena (coarse_limit_ = reserved_) so init() succeeds on Try 1 and trim_to()/grow_to() cleanly
+        // shrink/restore 64 MiB chunks for --kv-grow without ever falling back to non-shrinkable hipMalloc.
+        (void)fine_tail_bytes;
+        size_t req = (bytes / chunk_) * chunk_;
         if (req == 0) return false;
-        const size_t fine_req = round_up(fine_tail_bytes);
-        for (int tries = 0; tries < 4 && req >= gran_; ++tries) {
+        for (int tries = 0; tries < 4 && req >= chunk_; ++tries) {
             release_all();
             reserved_ = req;
-            const size_t fine_r = std::min(reserved_, fine_req);
-            coarse_limit_ = reserved_ > fine_r ? ((reserved_ - fine_r) / chunk_ * chunk_) : 0;
+            coarse_limit_ = reserved_;
             void* p = nullptr;
-            hipError_t re = hipMemAddressReserve(&p, reserved_, gran_, nullptr, 0);
+            hipError_t re = hipMemAddressReserve(&p, reserved_, chunk_, nullptr, 0);
             if (re != hipSuccess || !p) {
                 std::fprintf(stderr, "[ncx] hip PoolArena reserve(%.2f GiB) failed: %s\n", reserved_ / 1073741824.0, hipGetErrorString(re));
                 va_ = nullptr;
@@ -256,7 +257,7 @@ public:
             release_all();
             const size_t margin = std::max<size_t>(chunk_, (size_t)128 << 20);
             if (got <= margin) break;
-            req = ((got - margin) / gran_) * gran_;
+            req = ((got - margin) / chunk_) * chunk_;
         }
         return false;
     }
@@ -265,6 +266,10 @@ public:
     size_t mapped_bytes() const { return mapped_; }
     size_t reserved_bytes() const { return reserved_; }
     size_t granule() const { return gran_; }
+    size_t chunk_size() const { return chunk_; }
+    bool can_take_chunk(size_t floor_bytes) const {
+        return va_ != nullptr && !chunks_.empty() && chunks_.back().size == gran_ && chunks_.back().off >= round_up(floor_bytes);
+    }
 
     size_t trim_to(size_t keep_bytes) {
         if (!va_) return 0;
@@ -545,6 +550,10 @@ public:
     size_t mapped_bytes() const { return mapped_; }
     size_t reserved_bytes() const { return reserved_; }
     size_t granule() const { return gran_; }
+    size_t chunk_size() const { return chunk_; }
+    bool can_take_chunk(size_t floor_bytes) const {
+        return va_ != 0 && !chunks_.empty() && chunks_.back().size == gran_ && chunks_.back().off >= round_up(floor_bytes);
+    }
 
     size_t trim_to(size_t keep_bytes) {
         if (!va_) return 0;

@@ -3391,10 +3391,27 @@ void Engine::setup_experts() {
             bytes_experts += pool_bytes;
             break;
         }
+        // If PoolArena VMM failed while kv_elastic is ON, the static cudaMalloc/hipMalloc fallback cannot shrink or
+        // lend chunks at runtime — hold the full elastic KV growth budget + headroom so ensure_kv_for() never OOMs!
+        size_t static_bytes = pool_bytes;
+        if (kv_elastic) {
+            const size_t kv_hold = kv_arena.reserved_bytes() + (256ull << 20);
+            const size_t min_bytes = (size_t)MIN_POOL_SLOTS * tier.slot_bytes;
+            if (static_bytes > kv_hold + min_bytes) {
+                static_bytes = (static_bytes - kv_hold) & ~(size_t)16383;
+            } else if (static_bytes > min_bytes) {
+                static_bytes = min_bytes & ~(size_t)16383;
+            }
+        }
         uint8_t* p = nullptr;
-        if (cudaMalloc(&p, pool_bytes) == cudaSuccess) {
+        if (cudaMalloc(&p, static_bytes) == cudaSuccess) {
             tier.d_pool = p;
+            pool_bytes = static_bytes;
             bytes_experts += pool_bytes;
+            if (kv_elastic) {
+                std::fprintf(stderr, "[ncx] elastic pool VMM unavailable; using static pool %.2f GiB (reserved %.2f GiB headroom for elastic KV)\n",
+                             pool_bytes / 1073741824.0, (kv_arena.reserved_bytes() + (256ull << 20)) / 1073741824.0);
+            }
             break;
         }
         (void)cudaGetLastError();
@@ -4159,7 +4176,11 @@ bool Engine::ensure_kv_for(int tokens) {
     const size_t eff_tokens = (size_t)std::min(max_ctx, tokens + 256);
     const size_t need_kv = kv_arena.bytes_needed(eff_tokens);
     if (need_kv > 0) {
+#if defined(STRATA_USE_HIP)
+        const size_t margin = 256ull << 20;  // AMDKFD VMM page-table + BO headroom
+#else
         const size_t margin = 128ull << 20;
+#endif
         const bool force_borrow = std::getenv("NCX_KV_GROW_FORCE_BORROW") != nullptr &&
                                   std::atoi(std::getenv("NCX_KV_GROW_FORCE_BORROW")) != 0;
         size_t fb = 0, tb = 0;
@@ -4168,10 +4189,23 @@ bool Engine::ensure_kv_for(int tokens) {
             evict_r4_extra();
             ncx_mem_info(&fb, &tb);
         }
+#if defined(STRATA_USE_HIP)
+        if (fb < need_kv + margin && hip_colw2_on) {
+            evict_hip_colw2();
+            ncx_mem_info(&fb, &tb);
+        }
+#endif
         const int old_nhot = tier.nhot_active;
         const size_t gran = pool_elastic ? pool_arena.granule() : 0;
         const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
         const size_t before_borrowed = kv_arena.borrowed_chunks();
+        // When PoolArena uses uniform coarse chunks (e.g. HIP 64 MiB BOs) and cannot hand off 2 MiB handles directly,
+        // proactively trim tail chunks before kv_arena.ensure_with() so hipMemCreate/cuMemCreate never hits mid-loop OOM.
+        if (pool_elastic && !pp_on && !pool_arena.can_take_chunk(scratch_end) && fb < need_kv + margin) {
+            const size_t deficit = (need_kv + margin) - fb + pool_arena.chunk_size();
+            shrink_hot_pool_for_kv(deficit);
+            ncx_mem_info(&fb, &tb);
+        }
         bool streams_synced = false;
         size_t fb_rem = fb;
         auto take_from_pool = [&]() -> ncx::KvArena::Handle {
@@ -4180,6 +4214,7 @@ bool Engine::ensure_kv_for(int tokens) {
                 fb_rem -= gran;
                 return ncx::KvArena::Handle{};
             }
+            if (!pool_arena.can_take_chunk(scratch_end)) return ncx::KvArena::Handle{};
             const size_t cur_mapped = pool_arena.mapped_bytes();
             if (cur_mapped < scratch_end + gran) return ncx::KvArena::Handle{};
             if (!streams_synced) {
@@ -4215,9 +4250,17 @@ bool Engine::ensure_kv_for(int tokens) {
         if (!ok && pool_elastic && !pp_on) {
             // If fine tail chunks were exhausted or free VRAM dropped mid-ensure, force-borrow remaining chunks or trim coarse tail.
             fb_rem = 0;
-            ok = kv_arena.ensure_with(eff_tokens, take_from_pool);
+            if (pool_arena.can_take_chunk(scratch_end)) {
+                ok = kv_arena.ensure_with(eff_tokens, take_from_pool);
+            }
             if (!ok) {
-                shrink_hot_pool_for_kv(need_kv + (256ull << 20));
+                const size_t rem_need = kv_arena.bytes_needed(eff_tokens);
+                shrink_hot_pool_for_kv(rem_need + (256ull << 20) + pool_arena.chunk_size());
+                ok = kv_arena.ensure(eff_tokens);
+            }
+            if (!ok) {
+                const size_t rem_need = kv_arena.bytes_needed(eff_tokens);
+                shrink_hot_pool_for_kv(rem_need + (512ull << 20) + pool_arena.chunk_size());
                 ok = kv_arena.ensure(eff_tokens);
             }
         }
@@ -4305,19 +4348,19 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     const size_t zacc_s1_need = (size_t)T * LAT * 8 + 256;
 
     // When --kv-resident streamed host KV is active and prefill exceeds res_cells, reserve a reusable 1-layer VRAM
-    // mirror (K + V + idx_k, or idx_k alone if very tight) inside the prefill arena BEFORE sizing super_T so even
-    // 8 GB cards at 128K run DSA indexer + MQA 100% from VRAM instead of repeating zero-copy PCIe reads!
+    // mirror (K + V + idx_k, or idx_k alone if very tight) inside the prefill arena BEFORE sizing super_T so BOTH
+    // super-batch prefill AND single-chunk HIP/CUDA serve prefill run DSA indexer + MQA 100% from VRAM!
     size_t kv_mir_need = 0;
     int kv_mir_plan_cells = 0;
     int kv_ik_plan_cells = 0;
-    if (kv_stream_on && allow_super && lm_env) {
+    if (kv_stream_on) {
         const int target_cells = std::min(max_ctx, pos + n_tokens);
         if (target_cells > kv_resident_cells) {
             const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
             const size_t k_b = ((size_t)target_cells * kv_rb + 255u) & ~size_t{255};
             const size_t ik_b = ((size_t)target_cells * (size_t)IDX_HD * 2u + 255u) & ~size_t{255};
             const size_t full_1l = 2u * k_b + ik_b + 768u;
-            const size_t min_base = row_need + extra + tab_need + zacc_s1_need;
+            const size_t min_base = row_need + extra + ((allow_super && lm_env) ? (tab_need + zacc_s1_need) : 0u);
             const size_t max_tot = (size_t)(frac * (double)hot_span);
             const size_t mir_cap = (size_t)(0.25 * (double)hot_span);
             if (full_1l <= mir_cap && min_base + full_1l <= max_tot) {
@@ -4410,6 +4453,17 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     d_lm_zacc = nullptr;
     d_lm_ids = nullptr;
     d_lm_wts = nullptr;
+    if (kv_mir_plan_cells > 0) {
+        const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
+        d_pp_kv_k = dalloc<uint8_t>((size_t)kv_mir_plan_cells * kv_rb);
+        d_pp_kv_v = dalloc<uint8_t>((size_t)kv_mir_plan_cells * kv_rb);
+        d_pp_kv_ik = dalloc<bf16>((size_t)kv_ik_plan_cells * IDX_HD);
+        pp_kv_mirror_cells = kv_mir_plan_cells;
+        pp_kv_ik_cells = kv_ik_plan_cells;
+    } else if (kv_ik_plan_cells > 0) {
+        d_pp_kv_ik = dalloc<bf16>((size_t)kv_ik_plan_cells * IDX_HD);
+        pp_kv_ik_cells = kv_ik_plan_cells;
+    }
     if (allow_super && lm_env) {
         // Allocate static ExpDesc tables + layer-major buffers inside the same borrowed arena
         d_pp_res_tab = dalloc<ncx::ExpDesc>(n_moe * NEXP);
@@ -4463,17 +4517,6 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
             d_lm_zacc = dalloc<double>((size_t)T * LAT);
             d_lm_ids = d_topk_ids;
             d_lm_wts = d_topk_wts;
-        }
-        if (kv_mir_plan_cells > 0) {
-            const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-            d_pp_kv_k = dalloc<uint8_t>((size_t)kv_mir_plan_cells * kv_rb);
-            d_pp_kv_v = dalloc<uint8_t>((size_t)kv_mir_plan_cells * kv_rb);
-            d_pp_kv_ik = dalloc<bf16>((size_t)kv_ik_plan_cells * IDX_HD);
-            pp_kv_mirror_cells = kv_mir_plan_cells;
-            pp_kv_ik_cells = kv_ik_plan_cells;
-        } else if (kv_ik_plan_cells > 0) {
-            d_pp_kv_ik = dalloc<bf16>((size_t)kv_ik_plan_cells * IDX_HD);
-            pp_kv_ik_cells = kv_ik_plan_cells;
         }
         // Upload static resident + staging ExpDesc tables ONCE (sync memcpy from local stack vectors)
         CK(cudaMemcpy(d_pp_res_tab, h_res.data(), h_res.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
@@ -6137,23 +6180,27 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
         nc_idx_k_cache_append(d_idx_kn, d.ikc, p0, T, IDX_HD, st);
         if (sm120_idx_on && d.ikc_f16) ncx::sm120::idx_append_fp16(d_idx_kn, d.ikc_f16, p0, T, st);
     } else if (kv_stream_on && d.kv_stream.h_kc) {
-        // When T > 8 exceeds res_cells outside prefill_super_chunks (e.g., FULL mode or single-chunk prefill),
-        // stage this DSA layer into a transient 1-layer VRAM mirror so indexer + MQA run 100% in VRAM with zero
-        // zero-copy PCIe / cp.async.cg reads over host memory.
+        // When T > 8 exceeds res_cells outside prefill_super_chunks (e.g., FULL mode or HIP/CUDA single-chunk prefill),
+        // stage this DSA layer into a 1-layer VRAM mirror (reusing pp_begin's borrowed d_pp_kv_* when available, else
+        // transient d_tmp_kv_*) so indexer + MQA run 100% in VRAM with zero zero-copy PCIe / cp.async.cg over host memory.
         void* local_mir_kc = nullptr;
         void* local_mir_vc = nullptr;
         bf16* local_mir_ikc = nullptr;
         if (T > 8 && (!dsa_mir_kc || !dsa_mir_ikc) && (d.kv_stream.hot_cache_engaged || p0 + T > d.kv_stream.res_cells)) {
             const int end_cells = p0 + T;
-            ensure_tmp_kv_mirror(end_cells, d.kv_stream.kv_rb, !dsa_mir_kc, !dsa_mir_ikc);
-            const bool use_tmp_kv = (!dsa_mir_kc && d_tmp_kv_k != nullptr && d_tmp_kv_v != nullptr && end_cells <= tmp_kv_cells);
-            const bool use_tmp_ik = (!dsa_mir_ikc && d_tmp_kv_ik != nullptr && end_cells <= tmp_kv_ik_cells);
-            if ((use_tmp_kv || use_tmp_ik) && p0 > 0) {
-                d.kv_stream.copy_host_to_dev(0, p0, use_tmp_kv ? d_tmp_kv_k : nullptr, use_tmp_kv ? d_tmp_kv_v : nullptr,
-                                             use_tmp_ik ? d_tmp_kv_ik : nullptr, st);
+            const bool pp_kv_ok = (!dsa_mir_kc && d_pp_kv_k != nullptr && d_pp_kv_v != nullptr && end_cells <= pp_kv_mirror_cells);
+            const bool pp_ik_ok = (!dsa_mir_ikc && d_pp_kv_ik != nullptr && end_cells <= pp_kv_ik_cells);
+            if (!pp_kv_ok || !pp_ik_ok) {
+                ensure_tmp_kv_mirror(end_cells, d.kv_stream.kv_rb, !dsa_mir_kc && !pp_kv_ok, !dsa_mir_ikc && !pp_ik_ok);
             }
-            if (use_tmp_kv) { local_mir_kc = d_tmp_kv_k; local_mir_vc = d_tmp_kv_v; }
-            if (use_tmp_ik) { local_mir_ikc = d_tmp_kv_ik; }
+            void* mk = pp_kv_ok ? d_pp_kv_k : ((!dsa_mir_kc && d_tmp_kv_k != nullptr && d_tmp_kv_v != nullptr && end_cells <= tmp_kv_cells) ? d_tmp_kv_k : nullptr);
+            void* mv = pp_kv_ok ? d_pp_kv_v : (mk ? d_tmp_kv_v : nullptr);
+            bf16* mik = pp_ik_ok ? d_pp_kv_ik : ((!dsa_mir_ikc && d_tmp_kv_ik != nullptr && end_cells <= tmp_kv_ik_cells) ? d_tmp_kv_ik : nullptr);
+            if ((mk || mik) && p0 > 0) {
+                d.kv_stream.copy_host_to_dev(0, p0, mk, mv, mik, st);
+            }
+            if (mk && mv) { local_mir_kc = mk; local_mir_vc = mv; }
+            if (mik) { local_mir_ikc = mik; }
         }
         if (dsa_mir_kc && dsa_mir_vc) {
             // Fast 1-layer VRAM mirror active in prefill_super_chunks: append directly to VRAM (flushed in one bulk D2H at layer end).
