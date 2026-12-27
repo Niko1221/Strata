@@ -75,3 +75,25 @@ def test_long_custom_ids_keep_context_and_distinct_hashes(tmp_path, monkeypatch)
     assert len(first) == len(second) == 48
     assert first[:-6] == second[:-6] == "custom-" + "a" * 29 + "-128k-"
     assert first != second
+
+
+def test_custom_context_creates_a_valid_serving_profile(tmp_path, monkeypatch):
+    import json
+    from strata_cli.launch import runner
+    from strata_cli.launch.catalog import Catalog
+    from strata_cli.launch.settings import LaunchSettings, parse_context
+    from strata_control import profiles
+
+    monkeypatch.setattr(runner, "launch_dir", lambda create=True: tmp_path)
+    monkeypatch.setenv("STRATA_PROFILE_DIR", str(tmp_path / "사용자" / "profiles"))
+    settings = LaunchSettings(family="glimmer", model="GSQ-RCO-IQ3_XXS", context=parse_context("12345"),
+                              port=8080, parallel=1)
+    launch = runner.Runner(settings, catalog=Catalog())
+    config = tmp_path / "run.json"
+    config.write_text(json.dumps({"exe": "test-engine", "tokenizer": "test-tokenizer", "args": []}),
+                      encoding="utf-8")
+
+    launch.ensure_profile(config)
+
+    assert launch.profile == "launch-gsq-rco-iq3_xxs-12-345k-4033af"
+    assert profiles.load(launch.profile)[0]["source_config"] == str(config.resolve())

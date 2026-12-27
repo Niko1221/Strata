@@ -1379,7 +1379,7 @@ def launch_name_of(s, catalog=None) -> str:
     identity = f"{s.family}/{custom}" if custom else model
     digest = hashlib.blake2b(identity.encode(), digest_size=3).hexdigest()
     suffix = f"-{context}-{digest}"
-    return S.slug(stem)[:48 - len(suffix)].rstrip("-_") + suffix
+    return S.slug(S.slug(stem)[:48 - len(suffix)].rstrip("-_") + suffix)
 
 
 def saved_launch_word(name: str) -> str | None:
