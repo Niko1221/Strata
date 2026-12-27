@@ -305,7 +305,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         const size_t gx_reserve = (!g.is_gguf && o.gx_mb > 0) ? ((size_t)o.gx_mb * 2 / 3 + 220) * (1ull << 20) : 0;
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(o.gx_mb, 0) << 20) + (640ull << 20);
         if (g.is_gguf) {
-            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400)) {
+            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400, use_spec && has_dfly21)) {
                 proto("ERR gguf-experts: %s", err.c_str());
                 return 1;
             }

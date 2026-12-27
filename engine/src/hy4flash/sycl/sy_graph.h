@@ -1309,7 +1309,7 @@ public:
             for (size_t i = 0; i < (size_t)T * 16; ++i) { h_idx[i] = (int32_t)fi[(size_t)cur_p0 * 16 + i]; h_w[i] = fw[(size_t)cur_p0 * 16 + i]; }
         }
         if (gguf_exp && gguf_exp->active()) {
-            gguf_exp->run_layer(il - 1, T, z_f, h_z, h_idx, h_w, zout_f, h_zout);
+            gguf_exp->run_layer(il - 1, T, z_f, h_z, h_idx, h_w, zout_f, h_zout, true);
             t_cpu_exp += now_s() - tc;
             return;
         }

@@ -93,6 +93,10 @@ bool moe_decode_fused(sycl::queue& q, int gu_fmt, int dn_fmt,
                       const uint8_t* d_act_in, uint8_t* d_h_act,
                       float* d_y, int M, int D, int F, float swiglu_clamp = 10.0f);
 
+// IQ2_CH verification, 1..8 rows of up to 16 sorted single-token jobs each.
+void moe_verify_iq2_ch(sycl::queue& q, const MoeJob* jobs, const int* row_offset, int rows,
+                       const uint8_t* act_in, uint8_t* hidden, float* partial, float* dst, float clamp);
+
 // Grouped Prefill MoE descriptor for T >= 16 tokens routed across distinct active experts.
 struct alignas(32) GroupedMoeItem {
     const uint8_t* gate;   // Xe2-packed [F, D]
