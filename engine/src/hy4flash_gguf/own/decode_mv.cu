@@ -1254,37 +1254,51 @@ __device__ __forceinline__ void row_mxfp4(const char* const (&wr)[S], int nb, co
     }
 }
 
+__device__ __forceinline__ int pack_q1_4(unsigned bits) {
+    const unsigned b = (bits & 1u) | ((bits & 2u) << 7) | ((bits & 4u) << 14) | ((bits & 8u) << 21);
+    return static_cast<int>(__vsub4(b << 1, 0x01010101u));
+}
+
 template <int NC, int S>
 __device__ __forceinline__ void row_q1_0(const char* const (&wr)[S], int nb, const char* xb, size_t cs, int n_in, int nc,
                                          int lane, float (&acc)[S][NC]) {
-    for (int b = lane; b < nb; b += 32) {
-        #pragma unroll
+    const int n_sb = nb * 4;
+#pragma unroll 1
+    for (int sb_i = lane; sb_i < n_sb; sb_i += 32) {
+        const int b = sb_i >> 2, sb = sb_i & 3;
+        const char* x_blk = xb + static_cast<size_t>(sb_i) * 32;
+        const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(sb_i) * 4;
+        float d[S];
+        int wp[S][8];
+#pragma unroll
         for (int s = 0; s < S; ++s) {
-            const uint8_t* blk = reinterpret_cast<const uint8_t*>(wr[s]) + static_cast<size_t>(b) * 18;
-            const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(blk[0] | (unsigned(blk[1]) << 8))));
-            const uint8_t* qs = blk + 2;
-            #pragma unroll
-            for (int sb = 0; sb < 4; ++sb) {
-                const uint8_t* q = qs + sb * 4;
-                const char* x_blk = xb + (4 * b + sb) * 32;
-                const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(4 * b + sb) * 4;
-                #pragma unroll
-                for (int c = 0; c < NC; ++c) {
-                    if (c < nc) {
-                        const signed char* xq = reinterpret_cast<const signed char*>(x_blk + c * cs);
-                        const float da = *reinterpret_cast<const float*>(xb + c * cs + d_off);
-                        int isum = 0;
-                        #pragma unroll
-                        for (int byte_i = 0; byte_i < 4; ++byte_i) {
-                            const unsigned bits = q[byte_i];
-                            #pragma unroll
-                            for (int bit = 0; bit < 8; ++bit) {
-                                const int sgn = ((bits >> bit) & 1u) ? 1 : -1;
-                                isum += sgn * int(xq[byte_i * 8 + bit]);
-                            }
-                        }
-                        acc[s][c] = __fmaf_rn(float(isum), d * da, acc[s][c]);
-                    }
+            const char* blk = wr[s] + static_cast<size_t>(b) * 18;
+            d[s] = h2f(ld_u16(blk));
+            const unsigned char* q = reinterpret_cast<const unsigned char*>(blk + 2 + 4 * sb);
+#pragma unroll
+            for (int byte_i = 0; byte_i < 4; ++byte_i) {
+                const unsigned bits = q[byte_i];
+                wp[s][2 * byte_i + 0] = pack_q1_4(bits & 0x0Fu);
+                wp[s][2 * byte_i + 1] = pack_q1_4(bits >> 4);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < nc) {
+                const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    int isum = dp4a_s8(wp[s][0], xa0.x, 0);
+                    isum = dp4a_s8(wp[s][1], xa0.y, isum);
+                    isum = dp4a_s8(wp[s][2], xa0.z, isum);
+                    isum = dp4a_s8(wp[s][3], xa0.w, isum);
+                    isum = dp4a_s8(wp[s][4], xa1.x, isum);
+                    isum = dp4a_s8(wp[s][5], xa1.y, isum);
+                    isum = dp4a_s8(wp[s][6], xa1.z, isum);
+                    isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                    acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][c]);
                 }
             }
         }

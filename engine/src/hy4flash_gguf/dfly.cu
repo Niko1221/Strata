@@ -1129,11 +1129,19 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                : (key(A + "hidden_correction_length") != nullptr ? u(A + "hidden_correction_length") : n_embd))
             : u(A + "hidden_correction_length");
         const uint64_t lc_rank = is_v2 ? u(A + "logit_correction_rank") : 0;
-        const uint64_t lc_slots = is_v2 ? u(A + "logit_correction_num_slots") : 0;
+        const uint64_t lc_slots = is_v2
+            ? (key(A + "logit_correction_num_slots") != nullptr
+                   ? u(A + "logit_correction_num_slots")
+                   : (block_size >= 2 ? block_size - 1 : 0))
+            : 0;
         const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
         const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
-        const bool has_lc = is_v2 ? (u(A + "has_logit_correction", MetaType::BOOL) != 0) : false;
-        const bool conf_with_lc = is_v2 ? (u(A + "confidence_head_with_lc", MetaType::BOOL) != 0) : false;
+        const bool has_lc = is_v2
+            ? (key(A + "has_logit_correction") != nullptr ? (u(A + "has_logit_correction", MetaType::BOOL) != 0) : (lc_rank > 0))
+            : false;
+        const bool conf_with_lc = is_v2
+            ? (key(A + "confidence_head_with_lc") != nullptr ? (u(A + "confidence_head_with_lc", MetaType::BOOL) != 0) : has_lc)
+            : false;
         const strata::MetaValue* sfa_mv = key(A + "sample_from_anchor");
         const bool sample_from_anchor = (sfa_mv != nullptr && sfa_mv->type == MetaType::BOOL) ? (sfa_mv->u != 0) : false;
         const float rope_base = fl(A + "rope.freq_base"), eps = fl(A + "attention.layer_norm_rms_epsilon");
