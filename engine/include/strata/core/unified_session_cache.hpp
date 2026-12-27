@@ -1,6 +1,9 @@
 #pragma once
 
 #include "strata/core/unified_cache.hpp"
+#include "strata/core/host_ram_budget.hpp"
+#include "strata/core/session_cache_options.hpp"
+#include "strata/core/session_snapshots.hpp"
 #include <chrono>
 #include <cstdio>
 #include <vector>
@@ -41,7 +44,15 @@ private:
     };
     using Store = UnifiedCache<Index>;
     using Clock = std::chrono::steady_clock;
+    // Backing handles in the store borrow the writer until teardown.
+    std::unique_ptr<SessionSnapshots> snapshots_;
     Store store_;
+    void prepare() {
+        if (snapshots_) {
+            snapshots_->drain();
+            store_.refresh();
+        }
+    }
     uint64_t serial_ = 0;
     size_t minimum_;
     void report(const char* action, size_t count, Clock::time_point start) const {
@@ -59,18 +70,35 @@ public:
             throw std::invalid_argument("Incomplete session cache callbacks");
     }
 
-    using Backing = typename Store::Backing;
-    using Publish = std::function<Backing(View, std::shared_ptr<const uint8_t[]>, size_t)>;
-    void on_capture(Publish publish) {
-        store_.on_capture([publish=std::move(publish)](const typename Store::Handle& h) {
-            return publish({&h.index->ids, h.index->state}, h.data, h.size);
+    using Identity = SessionFileIdentity;
+    using Layout = std::function<SessionLayout(const Descriptor&)>;
+
+    UnifiedSessionCache(const SessionCacheOptions& options, SessionFileIdentity identity,
+                        Callbacks callbacks, Layout layout,
+                        HostRamBudget (*probe)() = probe_host_ram_budget)
+        : UnifiedSessionCache(size_t(options.conversation_cache_mib) << 20, 1024, std::move(callbacks),
+              [probe, floor=uint64_t(options.conversation_cache_min_free_mib) << 20](size_t n) {
+                  const auto free_bytes = probe().usable_budget_bytes;
+                  return free_bytes >= floor && free_bytes - floor >= n;
+              }) {
+        options.validate_cache_options();
+        if (!options.conversation_cache_disk_mib) return;
+        snapshots_ = std::make_unique<SessionSnapshots>(identity);
+        std::string error;
+        if (!snapshots_->open(options.conversation_cache_dir, size_t(options.conversation_cache_disk_mib) << 20, error)) {
+            std::fprintf(stderr, "[cache] SSD cache disabled: %s\n", error.c_str());
+            snapshots_.reset();
+            return;
+        }
+        store_.on_capture([snapshots=snapshots_.get(), layout=std::move(layout)](const typename Store::Handle& h) {
+            return snapshots->publish<typename Store::Backing>(
+                {h.index->ids, layout(h.index->state), h.data, h.size});
         });
     }
-    void refresh() { store_.refresh(); }
     size_t size() const { return store_.size(); }
     size_t resident() const { return store_.resident(); }
     size_t evictions() const { return store_.evictions(); }
-    void clear() { store_.clear(); }
+    void clear() { prepare(); store_.clear(); }
     template<class Fn> void visit(Fn fn) const {
         store_.visit([&](uint64_t, const Index& e) { return fn(View{&e.ids, e.state}); });
     }
@@ -87,6 +115,7 @@ public:
     // Delay sizing and capture until after the cheap checks. An image request
     // can reach both the match and prefill hooks for the same live snapshot.
     bool park() {
+        prepare();
         const auto view = callbacks_.live();
         if (!view.ids) return false;
         const auto& ids = *view.ids;
@@ -123,6 +152,7 @@ public:
     };
 
     Selection select(const Request& request) {
+        prepare();
         Selection result;
         const auto live = callbacks_.live();
         const size_t current = live.ids ? callbacks_.match(live, request) : 0;

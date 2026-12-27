@@ -8,7 +8,7 @@ conversation. The physical free-memory probe already sees that allocation.
 
 The SSD tier uses beforetheflood's `SnapshotStore` and `BackgroundWriter`
 (`2df70e0af`). Only SnapshotStore owns files, reservations and disk eviction.
-Glimmer supplies the codec in `glimmer_snapshots.hpp`. Qwen and NemoChonk
+UCE encodes opaque payloads and descriptor words in `session_snapshots.hpp`. Qwen and NemoChonk
 keep their current paths.
 
 ## API
@@ -66,13 +66,13 @@ Serialize operations on the serve thread. Callbacks must not reenter. Handles
 can outlive the store. RAM accounting covers declared metadata and payloads,
 excluding allocator overhead, list nodes and operating system buffers.
 
-Glimmer submits one immutable RAM payload to BackgroundWriter at a time.
+UCE submits one immutable RAM payload to BackgroundWriter at a time.
 Before the next park or resume it drains the writer and refreshes the index.
 Shutdown drains the writer before closing the private namespace. A failed
 write leaves the RAM entry usable. A demoted entry stays searchable while
 SnapshotStore holds its serial. A transient read consumes that serial.
 
-Reads go directly into an admitted RAM buffer. Glimmer checks the identity,
+Reads go directly into an admitted RAM buffer. UCE checks the identity,
 token count, ring coordinates and payload size against the selected entry,
 then verifies the payload checksum stored in the file. SnapshotStore checks
 the token IDs before restore. Invalid snapshots fall back to prefill.
@@ -83,7 +83,10 @@ contain conversation data.
 
 `strata/core/unified_session_cache.hpp` provides an optional
 `UnifiedSessionCache<Descriptor, Request>` over the opaque store. Register
-five callbacks once at construction. The descriptor holds fixed-size backend
+five state callbacks once at construction. For managed sessions, pass
+`SessionCacheOptions`, the model identity, the callbacks and a function
+that returns the descriptor as a sequence of 64-bit words. UCE handles
+free memory checks, capacity limits, writes, reads and cleanup. The descriptor holds fixed-size backend
 metadata and the request is borrowed only during a synchronous lookup.
 
 | Callback | Backend responsibility |
@@ -99,7 +102,7 @@ The engine calls `park()` before overwriting the current state or
 index, duplicate checks, ranking, branch retention and the incoming handle
 throughout a swap. Callbacks must outlive their registration and are only
 invoked on the calling thread. The background writer never touches live
-state. The Glimmer registration is in `glimmer_session_cache.cuh`.
+state. The Glimmer registration is in `glimmer_cache_adapter.cuh`.
 
 The backend determines which tokens are safe to reuse. Neither shared
 header imports a device runtime or knows a model's KV layout.

@@ -38,7 +38,7 @@
 #include "glimmer_tiles70.hpp"
 #include "glimmer_v70.hpp"
 #include "glimmer_vision.hpp"
-#include "glimmer_session_cache.cuh"
+#include "glimmer_cache_adapter.cuh"
 #include "nc_image_ids.hpp"
 #include "nc_kernels.cuh"
 

@@ -1,5 +1,4 @@
 #include "strata/core/unified_session_cache.hpp"
-#include "../glimmer/glimmer_snapshots.hpp"
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -78,6 +77,48 @@ static void session_policy() {
     CHECK(tight.park()); // restore released the incoming handle
 }
 
+// Exercise the same registration as a backend, with no explicit publication,
+// writer synchronization or index refresh.
+static void managed_sessions(const fs::path& root) {
+    using namespace strata::core;
+    using Sessions = UnifiedSessionCache<int, int>;
+    SessionCacheOptions options;
+    CHECK(options.parse_cache_option("--conversation-cache-mib", "1"));
+    options.conversation_cache_min_free_mib = 0;
+    Sessions::Tokens ids(1024, 1);
+    constexpr size_t bytes = 600 * 1024;
+    Sessions::Callbacks cb;
+    cb.live = [&] { return Sessions::View{&ids, ids.front()}; };
+    cb.measure = [](auto) { return bytes; };
+    cb.match = [](auto v, int request) { return v.state == request ? v.ids->size() : 0; };
+    cb.capture = [](auto v, uint8_t* dst) {
+        std::fill_n(dst, bytes, v.state);
+        return true;
+    };
+    cb.restore = [&](auto v, const uint8_t* src) {
+        CHECK(src[0] == v.state && src[bytes - 1] == v.state);
+        ids = *v.ids;
+    };
+    for (bool disk : {false, true}) {
+        if (disk) {
+            options.conversation_cache_dir = root.string();
+            options.conversation_cache_disk_mib = 4;
+        }
+        Sessions sessions(options, {1, 2}, cb, [](int x) { return SessionLayout{uint64_t(x)}; },
+            [] {
+                HostRamBudget budget;
+                budget.usable_budget_bytes = 1 << 20;
+                return budget;
+            });
+        ids.assign(1024, 1);
+        CHECK(sessions.park());
+        ids.assign(1024, 2);
+        CHECK(sessions.park());
+        CHECK(sessions.resume(1) == disk);
+        CHECK(ids.front() == (disk ? 1 : 2));
+    }
+}
+
 int main() {
     session_policy();
     Store::Handle held;
@@ -99,11 +140,12 @@ int main() {
     CHECK(!put(blocked, 1, 1));
     // The writer shares the RAM allocation. SnapshotStore alone decides
     // what fits, including its 1 MiB transient reservation.
-    using namespace strata::glimmer;
+    using namespace strata::core;
     auto root = fs::temp_directory_path() / ("unified-test-" + std::to_string(std::random_device{}()));
     CHECK(fs::create_directory(root));
+    managed_sessions(root);
     for (size_t capacity : {0, 1, 2}) {
-        GlimmerSnapshots snapshots({1, 2});
+        SessionSnapshots snapshots({1, 2});
         Store store(44);
         std::string error;
         CHECK(snapshots.open(root, (1u << 20) + 32 + capacity * (72 + 4 + 32), error));

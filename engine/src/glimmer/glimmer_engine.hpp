@@ -2,6 +2,7 @@
 // engine/src/glimmer/glimmer_engine.hpp - Cleanroom Muse-Glimmer 1.5 GGUF + DFlash-2 + C1-C64 + Hybrid CPU/GPU engine
 
 #include "glimmer_model.hpp"
+#include "strata/core/session_cache_options.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -58,7 +59,7 @@ enum class VisionDeviceMode {
     Gpu = 2
 };
 
-struct GlimmerEngineOptions {
+struct GlimmerEngineOptions : core::SessionCacheOptions {
     std::string target_gguf;
     std::string draft_gguf;
     int gpus = 1;
@@ -87,10 +88,6 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
-    int conversation_cache_mib = 0;         // Host RAM for conversations that had to leave the card (0 = off)
-    std::string conversation_cache_dir;
-    int conversation_cache_disk_mib = 0;
-    int conversation_cache_min_free_mib = 2560; // RAM that parking one leaves free
 };
 
 struct BatchSlotStep {
