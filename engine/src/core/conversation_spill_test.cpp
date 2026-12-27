@@ -731,6 +731,16 @@ int main() {
             wo.fault = [](const char* step) { return std::string(step) == "rename" ? EIO : 0; };
             check(!one.put(grown, id, e, nullptr, wo) && one.best(prompt, {}, true).tokens == 5 && one.budget().reserved == 0,
                   "replace: a failed write leaves the older entry");
+            one.close();
+            {   // on the disk too, whole: what the next engine finds
+                ConversationSpill next;
+                size_t adopted = 0;
+                SavedConversation back;
+                check(next.open(croot / "one", 5 * MiB / 2, e, nullptr, &id, &adopted) && adopted == 1 && next.take(0, id, {}, back, e) &&
+                          back.live.ids == older.live.ids && back.live.gdn == older.live.gdn && back.checkpoints.size() == older.checkpoints.size(),
+                      "replace: after a failed write the reopened tier reads the older entry back in full");
+            }
+            check(one.open(croot / "one", 5 * MiB / 2, e, nullptr, &id) && one.size() == 1, "replace: again");
             wo.fault = {};
             bool there = false;
             wo.progress = [&](uint64_t, uint64_t) { there = one.best(prompt, {}, true).tokens == 5; };
