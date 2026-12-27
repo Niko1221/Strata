@@ -47,6 +47,13 @@ void mla_prep_q(const float* q_b, const half* wk_b, half* qa, int M, int NH, int
 void mla_attend(const half* qa, const half* cache, const float* sinks, half* ctx, const MlaAttnArgs& a, void* ws, size_t ws_bytes);
 void mla_vup(const half* ctx, const half* wv_b, const float* gate, half* o, int M, int NH);
 
+// Try the SG16 path for full rows of separate BF16 GGUF projections.
+// The temporary has the same size and lifetime as the FP16 fallback buffer.
+bool mla_try_bf16_query(const void* weights, half* tmp, const float* q, half* out,
+                        int m, int nh, int p0, float theta);
+bool mla_try_bf16_value(const void* weights, half* tmp, const half* ctx, const float* gate,
+                        half* out, int m, int nh);
+
 // Tree-8 KV compaction: copies physical slot (p0 + src.depth[k]) [% ring] -> (p0 + k) [% ring] for k = 0..src.n-1.
 void mla_compact_kv(half* cache, int cache_slots, int p0, int ring, TreePos src);
 

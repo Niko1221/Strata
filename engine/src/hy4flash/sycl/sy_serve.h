@@ -279,7 +279,13 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         r.kv_host_above = o.kv_host_above;
         r.kv_fmt = o.kv_fmt;
         r.expert_act = 1;
-        if (!r.init(o.no_engram ? std::string("__NONE__") : o.engram, err)) {
+        // With hybrid IQ2_CH on BMG the Level Zero v1 graph replay cost grows
+        // across requests. Submit directly for ordinary and DFly2.1 decoding.
+        const auto& caps = dev_caps();
+        const char* v2 = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+        const bool direct = g.is_gguf && g.gguf.quant_label == "IQ2_CH" && !want_mtp &&
+                            caps.is_bmg && caps.is_level_zero && v2 && std::strcmp(v2, "0") == 0;
+        if (!r.init(o.no_engram ? std::string("__NONE__") : o.engram, err, direct)) {
             proto("ERR init: %s", err.c_str());
             return 1;
         }
@@ -305,7 +311,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         const size_t gx_reserve = (!g.is_gguf && o.gx_mb > 0) ? ((size_t)o.gx_mb * 2 / 3 + 220) * (1ull << 20) : 0;
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(o.gx_mb, 0) << 20) + (640ull << 20);
         if (g.is_gguf) {
-            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400)) {
+            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400, use_spec && has_dfly21)) {
                 proto("ERR gguf-experts: %s", err.c_str());
                 return 1;
             }

@@ -193,14 +193,13 @@ if(NOT TARGET strata_quant)
   endif()
 endif()
 
-# ---- Host support library (GGUF header-only + legacy .strata readers + CPU experts + IQ tables) ----
+# ---- Host support library (GGUF header-only + legacy .strata readers + CPU experts) ----
 add_library(strata_hy4_sycl_host STATIC
   "${_hy4_engine_root}/src/artifact/strata_reader.cpp"
   "${_hy4_engine_root}/src/ngram/hy4_engram_reader.cpp"
   "${_hy4_run_root}/hy4_engram.cpp"
   "${_hy4_run_root}/hy4_cpu_experts.cpp"
   "${_hy4_run_root}/hy4_cpu_k512.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_tables.cpp"
 )
 target_include_directories(strata_hy4_sycl_host PUBLIC
   "${_hy4_engine_root}/include"
@@ -217,6 +216,16 @@ else()
   target_compile_options(strata_hy4_sycl_host PRIVATE -Wno-deprecated-declarations)
 endif()
 target_link_libraries(strata_hy4_sycl_host PUBLIC strata_quant Threads::Threads)
+if(STRATA_CPU_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  target_sources(strata_hy4_sycl_host PRIVATE sy_iq_vnni.cpp)
+  target_compile_definitions(strata_hy4_sycl_host PUBLIC HY4S_IQ_VNNI=1)
+  if(_hy4_msvc_frontend)
+    set_source_files_properties(sy_iq_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:precise")
+  else()
+    set_source_files_properties(sy_iq_vnni.cpp PROPERTIES COMPILE_OPTIONS
+      "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  endif()
+endif()
 if(_hy4_zstd_lib)
   target_link_libraries(strata_hy4_sycl_host PUBLIC ${_hy4_zstd_lib})
 endif()
@@ -225,6 +234,7 @@ endif()
 add_library(strata_hy4_sycl_gpu STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_xe2_esimd.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_experts.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_tables.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_mla.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gpuexp.cpp"
 )

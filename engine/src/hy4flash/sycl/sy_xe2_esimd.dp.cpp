@@ -3,7 +3,7 @@
 // for Hy4.1-Flash native GGUF formats: Q4_K(12), Q6_K(14), Q8_0(8), Q3_K(11), IQ2_XXS(16), IQ3_XXS(18), BF16(30).
 //
 // Engineering invariants:
-//   * Every kernel targets GRF128 (grf_size<128>) and compiles with 0 B register spills on bmg-g31 and bmg-g21.
+//   * Use GRF128 by default and GRF256 for the 32 independent dot products in a prefill panel.
 //   * Uses exact kBiasBits (0x4B400000 = 12582912.0f) DPAS accumulation trick + ternary FMA mul_add + subnormal-safe fp16_to_f32.
 //   * Runtime-gated by dev_caps().is_xe2_plus so older Intel Arc (acm_g10 / spir64) cleanly uses sy_gguf_portable.h.
 //   * 100% cleanroom Strata implementation.
@@ -21,6 +21,8 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -76,20 +78,29 @@ inline void get_unit(const uint8_t* tile, int r, uint8_t* fp16, float times) {
 }
 
 constexpr int sign_at(int j) { return j / 4 + 8 * (j % 4); }
-inline uint32_t spread_bits(uint32_t v) {
-    uint32_t x = 0;
-    for (int j = 0; j < 32; ++j) x |= ((v >> j) & 1u) << sign_at(j);
-    return x;
+// Each seven-bit sign group occupies two bits per byte in a Xe2 tile.
+// The four omitted parity bits are reconstructed on device. Store the four
+// scale bits directly in those positions instead of computing parity on the host.
+inline uint32_t iq_signs_and_scale(uint32_t c) {
+    static constexpr auto signs = [] {
+        std::array<uint32_t, 128> table{};
+        for (unsigned i = 0; i < table.size(); ++i)
+            for (int j = 0; j < 7; ++j) table[i] |= ((i >> j) & 1u) << sign_at(j);
+        return table;
+    }();
+    static constexpr auto scales = [] {
+        std::array<uint32_t, 16> table{};
+        for (unsigned i = 0; i < table.size(); ++i)
+            for (int j = 0; j < 4; ++j) table[i] |= ((i >> j) & 1u) << (25 + 2 * j);
+        return table;
+    }();
+    return signs[c & 127u] | (signs[(c >> 7) & 127u] << 2) |
+           (signs[(c >> 14) & 127u] << 4) | (signs[(c >> 21) & 127u] << 6) | scales[c >> 28];
 }
 inline uint32_t gather_bits(uint32_t x) {
     uint32_t v = 0;
     for (int j = 0; j < 32; ++j) v |= ((x >> sign_at(j)) & 1u) << j;
     return v;
-}
-inline uint32_t with_even(uint32_t s7) {
-    unsigned n = 0;
-    for (int i = 0; i < 7; ++i) n ^= (s7 >> i) & 1u;
-    return s7 | (n << 7);
 }
 inline void put4(uint8_t* sb, int r, int j, unsigned v) {
     sb[(j / 8) * 64 + r * 4 + (j % 8) / 2] |= static_cast<uint8_t>(v << ((j % 2) * 4));
@@ -188,7 +199,16 @@ HY4_XE2_FN es::simd<uint32_t, DW> ld_run(const uint8_t* p) {
 template <Prefetch PF, int BYTES>
 HY4_XE2_FN void pf_run(const uint8_t* p) {
     if constexpr (PF != Prefetch::None) {
-        urange<(BYTES + 255) / 256>([&](auto i) HY4_XE2_LAMBDA { pf<PF, 64>(p + 256 * i); });
+        // The final panel can end exactly at a device allocation boundary.
+        // A Q8_0 tile, for example, has four full blocks and one cache line.
+        static_assert(BYTES > 0 && BYTES % 64 == 0);
+        constexpr int blocks = BYTES / 256;
+        urange<blocks>([&](auto i) HY4_XE2_LAMBDA { pf<PF, 64>(p + 256 * i); });
+        if constexpr (BYTES % 256 != 0) {
+            urange<(BYTES % 256) / 64>([&](auto i) HY4_XE2_LAMBDA {
+                pf<PF, 16>(p + 256 * blocks + 64 * i);
+            });
+        }
     }
 }
 
@@ -567,15 +587,8 @@ struct FmtIQ2XXS {
         put_unit(t, r, b, 0.125f);
         for (int s = 0; s < 8; ++s) {
             const uint32_t a = h_rd32(b + 2 + 8 * s), c = h_rd32(b + 6 + 8 * s);
-            uint32_t signs = 0;
-            for (int l = 0; l < 4; ++l) signs |= with_even((c >> (7 * l)) & 127u) << (8 * l);
-            const unsigned sc = c >> 28;
-            uint32_t x = spread_bits(signs);
-            for (int l = 0; l < 4; ++l) {
-                t[HB + s * SB + r * 4 + l] = static_cast<uint8_t>((a >> (8 * l)) & 255u);
-                x = (x & ~(1u << (25 + 2 * l))) | (((sc >> l) & 1u) << (25 + 2 * l));
-            }
-            h_wr32(t + SG + s * 64 + r * 4, x);
+            h_wr32(t + HB + s * SB + r * 4, a);
+            h_wr32(t + SG + s * 64 + r * 4, iq_signs_and_scale(c));
         }
     }
     static void unpack(const uint8_t* t, uint8_t* b, int r, int) {
@@ -633,13 +646,8 @@ struct FmtIQ3XXS {
         put_unit(t, r, b, 0.25f);
         for (int s = 0; s < 8; ++s) {
             const uint32_t c = h_rd32(b + 66 + 4 * s);
-            uint32_t signs = 0;
-            for (int l = 0; l < 4; ++l) signs |= with_even((c >> (7 * l)) & 127u) << (8 * l);
-            const unsigned sc = c >> 28;
-            uint32_t x = spread_bits(signs);
             for (int i = 0; i < 8; ++i) t[HB + s * SB + (i % 2) * 64 + r * 4 + (i / 2)] = b[2 + 8 * s + i];
-            for (int l = 0; l < 4; ++l) x = (x & ~(1u << (25 + 2 * l))) | (((sc >> l) & 1u) << (25 + 2 * l));
-            h_wr32(t + SG + s * 64 + r * 4, x);
+            h_wr32(t + SG + s * 64 + r * 4, iq_signs_and_scale(c));
         }
     }
     static void unpack(const uint8_t* t, uint8_t* b, int r, int) {
@@ -691,7 +699,9 @@ template <class F> constexpr size_t packed_bytes_t(int N, int K) {
 
 template <class F>
 void pack_host_t(const uint8_t* raw, uint8_t* out, int N, int K) {
-    std::memset(out, 0, packed_bytes_t<F>(N, K));
+    // IQ tiles overwrite every byte when the panel has no padded rows.
+    if (!(std::is_same_v<F, FmtIQ2XXS> || std::is_same_v<F, FmtIQ3XXS>) || N % kRowPad != 0)
+        std::memset(out, 0, packed_bytes_t<F>(N, K));
     const int nb = K / F::BW;
     const size_t ps = panel_stride_t<F>(K);
     for (int r = 0; r < N; ++r) {
@@ -810,7 +820,59 @@ HY4_XE2_FN void decode_tile_stream(es::simd<float, 16 * R>& acc, const uint8_t* 
     }
 }
 
-template <class F, int R, Prefetch PF>
+// A 1536-column Q8_K activation has six 256-byte groups, then six
+// 32-byte scale records. Each full tile starts on a 64-byte boundary.
+HY4_XE2_FN es::simd<uint32_t, 128> iq_block_16(const uint8_t* src, int offset) {
+    constexpr unsigned pitch = 1536 + 6 * 32;
+    static_assert(pitch % 64 == 0);
+    return es::load_2d<uint32_t, 8, 16, 1, false, false>(
+        reinterpret_cast<const uint32_t*>(src), pitch - 1, 15, pitch - 1, offset / 4, 0);
+}
+
+// Use one codebook expansion for two DPAS groups. Both groups read ordinary
+// token-major Q8_K records and accumulate in the original sub-block order.
+template <class F, bool Block>
+HY4_XE2_FN void iq_pair_tile(es::simd<float, 256>& acc, const uint8_t* p, const es::simd<uint64_t, 16> act,
+                             int t, int kp, typename F::Regs& regs) {
+    static_assert(F::A == ActKind::Q8_K && F::TW == 256 && F::NG == 1 && !F::MINS);
+    auto prep = F::prepare(ld_run<F::HB / 4, true>(p));
+    es::simd<float, 16> scale;
+    const auto* first = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(static_cast<uint64_t>(act[0])));
+    if constexpr (Block) {
+        auto rec = iq_block_16(first, kp + t * 32);
+        scale = rec.template bit_cast_view<float>().template select<16, 8>(4);
+    } else {
+        urange<16>([&](auto r) HY4_XE2_LAMBDA {
+            const uint8_t* x = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(static_cast<uint64_t>(act[r])));
+            auto rec = ld_cached<uint32_t, 8>(x + kp + static_cast<size_t>(t) * 32);
+            scale.template select<1, 1>(r) = rec.template bit_cast_view<float>().template select<1, 1>(4);
+        });
+    }
+    urange<8>([&](auto sub) HY4_XE2_LAMBDA {
+        auto raw = ld_run<F::SB / 4, true>(p + F::HB + static_cast<int>(sub) * F::SB);
+        auto w = expand_w<F, sub>(raw, regs, prep);
+        es::simd<float, 16> s, bias;
+        sub_scales<F, sub>(prep, s, bias);
+        es::simd<uint32_t, 128> panel;
+        if constexpr (Block) panel = iq_block_16(first, t * 256 + sub * 32);
+        urange<2>([&](auto g) HY4_XE2_LAMBDA {
+            es::simd<int8_t, 256> a;
+            if constexpr (Block) {
+                a = panel.template bit_cast_view<int8_t>().template select<256, 1>(g * 256);
+            } else {
+                urange<8>([&](auto r) HY4_XE2_LAMBDA {
+                    auto* x = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(static_cast<uint64_t>(act[g * 8 + r])));
+                    auto v = ld_cached<uint32_t, 8>(x + (static_cast<size_t>(t) * 8 + sub) * 32);
+                    a.template select<32, 1>(32 * r) = v.template bit_cast_view<int8_t>();
+                });
+            }
+            const es::simd<float, 8> d = scale.template select<8, 1>(8 * g);
+            mac_sub<F, 8, 1>(acc, g * 128, w, s, bias, a, d);
+        });
+    });
+}
+
+template <class F, int R, Prefetch PF, bool Block = false>
 HY4_XE2_FN es::simd<float, 16 * R> gemv16(const uint8_t* w, int K, int r0,
                                           const es::simd<uint64_t, R> act, const uint8_t* table,
                                           int part = 0, int parts = 1) {
@@ -825,7 +887,8 @@ HY4_XE2_FN es::simd<float, 16 * R> gemv16(const uint8_t* w, int K, int r0,
         if constexpr (PF != Prefetch::None) {
             if (t + 2 < end) pf_run<PF, F::TB>(p + 2 * F::TB);
         }
-        decode_tile_stream<F, R>(acc, p, act, t, kp, regs);
+        if constexpr (R == 16) iq_pair_tile<F, Block>(acc, p, act, t, kp, regs);
+        else decode_tile_stream<F, R>(acc, p, act, t, kp, regs);
     }
     return acc;
 }
@@ -845,7 +908,8 @@ HY4_XE2_FN void gemm_body(const uint8_t* w_base, const uint8_t* act_base, float*
     es::simd<float, 128 * P * G> acc(0.0f);
     typename F::Regs regs = F::setup(table);
     for (int t = 0; t < nt; ++t, w += F::TB) {
-        if (t + 2 < nt) {
+        // The two-panel tile already has independent loads in flight.
+        if (P == 1 && t + 2 < nt) {
             urange<P>([&](auto p) HY4_XE2_LAMBDA { pf_run<Prefetch::L1, F::TB>(w + p * ps + 2 * F::TB); });
         }
         es::simd<uint32_t, P * F::PR> prep;
@@ -989,14 +1053,18 @@ template <ActKind T, class InT> class KHy4Xe2QuantTok;
 template <ActKind T, class InT> class KHy4Xe2QuantGrp;
 template <ActKind T> class KHy4Xe2FusedRmsQ;
 template <class F, int R, int S> class KHy4Xe2Gemv;
-template <class F, int P, int G> class KHy4Xe2Gemm;
+template <class F, int P, int G, bool Stripe> class KHy4Xe2Gemm;
 template <class FGu, ActKind OutAct, int R> class KHy4Xe2MoeGu;
 template <class FDn, int R> class KHy4Xe2MoeDn;
 template <int TYPE, int R, int S> class KHy4Xe2RawMv;
-template <int R, int S> class KHy4Xe2Bf16Mv;
+template <int R, int S, int Active> class KHy4Xe2Bf16Mv;
+class KHy4Xe2PairDown;
+class KHy4Xe2VerifyDown;
+class KHy4ExpandPanel;
+template <int S, class X> class KHy4Xe2Bf16Panel;
 class KHy4Xe2Bf16Gemm;
-template <class FGu, ActKind OutAct> class KHy4Xe2GrpMoeGu;
-template <class FDn> class KHy4Xe2GrpMoeDn;
+template <class FGu, ActKind OutAct, int R, int Parts, bool Block> class KHy4Xe2GrpMoeGu;
+template <class FDn, int R, int Parts, bool Block> class KHy4Xe2GrpMoeDn;
 
 inline size_t pick_wg(size_t total, size_t want = 8) {
     size_t l = want;
@@ -1202,11 +1270,73 @@ void launch_gemv_packed_t(sycl::queue& q, const uint8_t* w, const uint8_t* act, 
     });
 }
 
+// Single-row attention output. Four 16-row tiles share a 256-value
+// activation load. Each split visits the same 32-column blocks, in order.
+class KHy4Q8Out;
+inline void launch_q8_out(sycl::queue& q, const uint8_t* w, const uint8_t* act, float* y, int N, int K) {
+    using F = FmtQ8_0;
+    static_assert(F::TW == 64 && F::SB == 512);
+#if HY4S_XE2_GRF_PROP
+    sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4Q8Out>(
+            sycl::nd_range<1>((N / 16) * 4, 4),
+#if HY4S_XE2_GRF_PROP
+            props,
+#endif
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                const int g = (int)it.get_group(0), part = (int)it.get_local_id(0);
+                const int length = K / (F::TW * 4), first = part * length;
+                const uint8_t* panel = w + (size_t)g * panel_stride_t<F>(K);
+                es::simd<float, 16> acc(0.0f);
+                for (int t = first; t < first + length; t += 4) {
+                    auto x = ld_cached<uint32_t, 64>(act + t * 64);
+                    auto d = ld_cached<uint32_t, 8>(act + K + t * 8);
+                    urange<4>([&](auto i) HY4_XE2_LAMBDA {
+                        const uint8_t* tile = panel + (size_t)(t + i) * F::TB;
+                        auto prep = F::prepare(ld_run<F::HB / 4, true>(tile));
+                        urange<2>([&](auto j) HY4_XE2_LAMBDA {
+                            auto packed = ld_run<F::WD, true>(tile + F::HB + j * F::SB);
+                            es::simd<int8_t, 32> a = x.template bit_cast_view<int8_t>().template select<32, 1>((2 * i + j) * 32);
+                            es::simd<float, 1> scale = d.template bit_cast_view<float>().template select<1, 1>(2 * i + j);
+                            es::simd<float, 16> s, nb;
+                            sub_scales<F, j>(prep, s, nb);
+                            mac_sub<F, 1, 1>(acc, 0, packed, s, nb, a, scale);
+                        });
+                    });
+                }
+                es::slm_init<4 * 64>();
+                if (part != 0) es::slm_block_store<float, 16>(part * 64, acc);
+                es::barrier();
+                if (part != 0) return;
+                urange<3>([&](auto i) HY4_XE2_LAMBDA {
+                    acc += es::slm_block_load<float, 16>((i + 1) * 64);
+                });
+                store_rows<16>(y, acc, g * 16, N);
+            });
+    });
+}
+
+
 template <class F>
 void dispatch_gemv_packed(sycl::queue& q, const uint8_t* w, const uint8_t* act, float* y,
                           int M, int N, int K, const uint8_t* table) {
     const int nt = (N + 15) / 16;
     const bool use_split4 = (nt < 384) && (tiles_k<F>(K) >= 4 * F::U);
+    if constexpr (std::is_same_v<F, FmtQ8_0>) {
+        if (M == 1 && N == 3072 && (K == 8192 || K == 16384) && dev_caps().is_bmg) {
+            launch_q8_out(q, w, act, y, N, K);
+            return;
+        }
+        // Process both halves of a verification window in one pass over
+        // the packed weights, with the same split boundaries and sum order.
+        if (M > 4 && M <= 8 && N >= 3072 && dev_caps().is_bmg) {
+            if (use_split4) launch_gemv_packed_t<F, 8, 4>(q, w, act, y, M, N, K, table);
+            else            launch_gemv_packed_t<F, 8, 1>(q, w, act, y, M, N, K, table);
+            return;
+        }
+    }
     const size_t astr = act_tok_stride(F::A, K);
     for (int m0 = 0; m0 < M; ) {
         const int rem = M - m0;
@@ -1227,25 +1357,40 @@ void dispatch_gemv_packed(sycl::queue& q, const uint8_t* w, const uint8_t* act, 
     }
 }
 
-template <class F, int P, int G>
+template <class F, int P, int G, bool Stripe = false>
 void launch_gemm_packed_t(sycl::queue& q, const uint8_t* w, const uint8_t* act, float* y,
                           int M, int N, int K, const uint8_t* table) {
     const int np = (N + 16 * P - 1) / (16 * P);
     const int ntg = (M + 8 * G - 1) / (8 * G);
+    if constexpr (Stripe) {
+        static_assert(G == 4 && (P == 1 || P == 2));
+        assert(ntg % 32 == 0 && np % (4 / P) == 0);
+    }
     const size_t total = static_cast<size_t>(np) * ntg;
     size_t l = std::min<size_t>(np, 32);
     while (l > 1 && (np % l) != 0) --l;
 #if HY4S_XE2_GRF_PROP
-    sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+    sx::properties props{sycl::ext::intel::experimental::grf_size<(P == 2 ? 256 : 128)>};
 #endif
     q.submit([&](sycl::handler& h) {
-        h.parallel_for<KHy4Xe2Gemm<F, P, G>>(
+        h.parallel_for<KHy4Xe2Gemm<F, P, G, Stripe>>(
             sycl::nd_range<1>(total, l),
 #if HY4S_XE2_GRF_PROP
             props,
 #endif
             [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-                const int id = static_cast<int>(it.get_global_id(0));
+                int id = static_cast<int>(it.get_global_id(0));
+                if constexpr (Stripe) {
+                    // Visit 32 consecutive token tiles for four weight panels
+                    // before moving to the next panels. Each 1024-row block
+                    // is complete, and every output tile has a single writer.
+                    constexpr int columns = 4 / P;
+                    const int base = id / (np * 32);
+                    const int tile = id / columns;
+                    const int col = ((tile / 32) * columns + id % columns) % np;
+                    const int row = base * 32 + tile % 32;
+                    id = row * np + col;
+                }
                 const int r0 = (id % np) * 16 * P;
                 const int t0 = (id / np) * 8 * G;
                 const int ng = (M - t0 + 7) / 8;
@@ -1405,9 +1550,90 @@ HY4_XE2_FN float hsum64(es::simd<float, 64> v) {
     return static_cast<float>(s2[0]) + static_cast<float>(s2[1]);
 }
 
-template <int R, int S>
+// Keep the exact subnormal handling of the original GEMV. The scratch
+// holds ordinary row-major activations for a bounded range of tokens.
+void expand_panel(sycl::queue& q, const half* x, float* y, size_t count) {
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4ExpandPanel>(sycl::range<1>(count / 64), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+            const size_t offset = id[0] * 64;
+            const auto v = ld_cached<uint16_t, 64, 4>(reinterpret_cast<const uint8_t*>(x + offset));
+            auto f = fp16_to_f32<64>(v);
+            f.copy_to(y + offset);
+        });
+    });
+}
+
+// A work item updates CM tokens by CN adjacent rows. Keep all 64 partial
+// sums and the split boundaries of launch_bf16_mv_t.
+template <int S, class X>
+void launch_bf16_panel(sycl::queue& q, const uint16_t* w, const X* x, float* y,
+                       int blocks, int N, int K) {
+    constexpr int CM = 4, CN = std::is_same_v<X, float> ? 4 : 8;
+    constexpr int results = CM * CN;
+    constexpr int wg = 64 / CN;
+    constexpr int rows = wg * CN;
+    // Traverse all tokens for a strip of weights before moving to the next strip.
+    const int span = (S == 1 && N > 2048 && N % 512 == 0) ? 512 : N;
+#if HY4S_XE2_GRF_PROP
+    sx::properties props{sycl::ext::intel::experimental::grf_size<(results > 16 ? 256 : 128)>};
+#endif
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4Xe2Bf16Panel<S, X>>(
+            sycl::nd_range<3>({static_cast<size_t>(N / span), static_cast<size_t>(blocks),
+                               static_cast<size_t>(span / rows) * wg}, {1, 1, wg}),
+#if HY4S_XE2_GRF_PROP
+            props,
+#endif
+            [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+                const int lid = static_cast<int>(it.get_local_id(2));
+                const int row = static_cast<int>(it.get_group(0)) * span +
+                                static_cast<int>(it.get_group(2)) * rows + lid * CN;
+                const size_t m0 = it.get_group(1) * CM;
+                const int nk = K / 64;
+                // Keep split boundaries and add partial sums in increasing K order
+                // in one work item. Initializing from part 0 preserves signed zero.
+                es::simd<float, results> out;
+#pragma nounroll
+                for (int part = 0; part < S; ++part) {
+                    es::simd<float, 64> acc[results];
+                    urange<results>([&](auto i) HY4_XE2_LAMBDA { acc[i] = 0.0f; });
+#pragma nounroll
+                    for (int b = nk * part / S; b < nk * (part + 1) / S; ++b) {
+                        es::simd<float, 64> xv[CM];
+                        urange<CM>([&](auto c) HY4_XE2_LAMBDA {
+                            const auto* a = reinterpret_cast<const uint8_t*>(x + (m0 + c) * K + 64 * b);
+                            if constexpr (std::is_same_v<X, float>) xv[c] = ld_cached<float, 64, 4>(a);
+                            else xv[c] = fp16_to_f32<64>(ld_cached<uint16_t, 64, 4>(a));
+                        });
+                        urange<CN>([&](auto r) HY4_XE2_LAMBDA {
+                            const uint16_t* src = w + static_cast<size_t>(row + r) * K + 64 * b;
+                            es::simd<uint32_t, 64> wb = ld_cached<uint16_t, 64, 4>(reinterpret_cast<const uint8_t*>(src));
+                            wb <<= 16;
+                            es::simd<float, 64> wf = wb.template bit_cast_view<float>();
+                            urange<CM>([&](auto c) HY4_XE2_LAMBDA {
+                                constexpr int i = decltype(c)::value * CN + decltype(r)::value;
+                                acc[i] = mul_add<64>(wf, xv[c], acc[i]);
+                            });
+                        });
+                    }
+                    es::simd<float, results> partial;
+                    urange<results>([&](auto i) HY4_XE2_LAMBDA { partial[i] = hsum64(acc[i]); });
+                    if (part == 0) out = partial;
+                    else out += partial;
+                }
+                urange<CM>([&](auto c) HY4_XE2_LAMBDA {
+                    es::simd<float, CN> r = out.template select<CN, 1>(CN * c);
+                    r.copy_to(y + (m0 + c) * N + row);
+                });
+            });
+    });
+}
+
+template <int R, int S, int Active = 0>
 void launch_bf16_mv_t(sycl::queue& q, const uint16_t* w, const float* xf, const half* xh,
-                      float* y, int M_rem, int N, int K) {
+                      float* y, int tail, int N, int K) {
+    static_assert(Active >= 0 && Active <= R);
+    const int M_rem = Active ? Active : tail;
     const int rows = (S > 1) ? std::max(1, std::min(N, 32 / S)) : std::min(N, 16);
     const int wg = rows * S;
     const size_t nwg = static_cast<size_t>((N + rows - 1) / rows);
@@ -1415,7 +1641,7 @@ void launch_bf16_mv_t(sycl::queue& q, const uint16_t* w, const float* xf, const 
     sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
 #endif
     q.submit([&](sycl::handler& h) {
-        h.parallel_for<KHy4Xe2Bf16Mv<R, S>>(
+        h.parallel_for<KHy4Xe2Bf16Mv<R, S, Active>>(
             sycl::nd_range<1>(nwg * wg, wg),
 #if HY4S_XE2_GRF_PROP
             props,
@@ -1444,7 +1670,7 @@ void launch_bf16_mv_t(sycl::queue& q, const uint16_t* w, const float* xf, const 
                         urange<R>([&](auto c) HY4_XE2_LAMBDA {
                             if (static_cast<int>(c) < M_rem) {
                                 es::simd<float, 64> xv;
-                                if (xf != nullptr) {
+                                if (Active > 1 || (Active == 0 && xf)) {
                                     xv = ld_cached<float, 64, 4>(reinterpret_cast<const uint8_t*>(xf + static_cast<size_t>(c) * K + k0));
                                 } else {
                                     es::simd<uint16_t, 64> xhb = ld_cached<uint16_t, 64, 4>(reinterpret_cast<const uint8_t*>(xh + static_cast<size_t>(c) * K + k0));
@@ -1623,49 +1849,62 @@ void launch_raw_mv_t(sycl::queue& q, const uint8_t* w, size_t ld, const uint8_t*
 }
 
 // Grouped Prefill MoE (Phase 1: Gate+Up+SwiGLU -> float h_buf[P, F]; Phase 2: Down -> float y_packed[P, D])
-// Each thread handles 16 output rows x 8-token groups inside one active expert tile.
-template <class FGu>
+// Each thread owns 16 output rows. On IQ weights, amortize grid expansion
+// over groups of 8 or 16 tokens. Partition long expert lists across independent threads.
+// Only complete groups in the packed BMG prefill path use a block read.
+// Partial groups retain the token pointers with lane-zero replication.
+template <class F, int R, bool Block>
+HY4_XE2_FN es::simd<float, 16 * R> iq_project(const uint8_t* w, int K, int row,
+                                             const es::simd<uint64_t, R> act, const uint8_t* table, int live) {
+    if constexpr (Block) {
+        static_assert(R == 16 && F::A == ActKind::Q8_K);
+        if (live == R) return gemv16<F, R, Prefetch::None, true>(w, K, row, act, table);
+    }
+    return gemv16<F, R, Prefetch::None>(w, K, row, act, table);
+}
+
+template <class FGu, int R, int Parts, bool Block = false>
 void launch_grouped_moe_gu(sycl::queue& q, const GroupedMoeItem* items, int nitems,
                            const uint8_t* act_grp_all, float* h_buf, int D, int F,
                            float clamp_lim, const uint8_t* table) {
-    // One WG per (expert_item, row_panel_16) processing all ntok of that expert in 8-token chunks via GRF128 XMX DPAS!
     const int n_panels = (F + 15) / 16;
-    const size_t total = static_cast<size_t>(nitems) * n_panels;
+    const size_t total = static_cast<size_t>(nitems) * n_panels * Parts;
     const size_t wg = pick_wg(total, 8);
 #if HY4S_XE2_GRF_PROP
     sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
 #endif
     q.submit([&](sycl::handler& h) {
-        h.parallel_for<KHy4Xe2GrpMoeGu<FGu, FGu::A>>(
+        h.parallel_for<KHy4Xe2GrpMoeGu<FGu, FGu::A, R, Parts, Block>>(
             sycl::nd_range<1>(total, wg),
 #if HY4S_XE2_GRF_PROP
             props,
 #endif
             [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
                 const int id = static_cast<int>(it.get_global_id(0));
-                const int ei = id / n_panels;
+                const int ei = id / (n_panels * Parts);
+                const int part = (id / n_panels) % Parts;
                 const int r0 = (id % n_panels) * 16;
                 const GroupedMoeItem item = items[ei];
                 const int ntok = item.ntok;
                 const int pbase = item.pbase;
                 if (ntok <= 0 || !item.gate || !item.up) return;
                 const size_t astr = act_tok_stride(FGu::A, D);
-                for (int t0 = 0; t0 < ntok; t0 += 2) {
-                    const int rem = (ntok - t0 < 2) ? (ntok - t0) : 2;
-                    es::simd<uint64_t, 2> aptrs;
-                    urange<2>([&](auto r) HY4_XE2_LAMBDA {
+                for (int t0 = part * R; t0 < ntok; t0 += Parts * R) {
+                    const int rem = (ntok - t0 < R) ? (ntok - t0) : R;
+                    es::simd<uint64_t, R> aptrs;
+                    urange<R>([&](auto r) HY4_XE2_LAMBDA {
                         const int pi = pbase + t0 + (static_cast<int>(r) < rem ? static_cast<int>(r) : 0);
                         aptrs.template select<1, 1>(r) = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(act_grp_all + static_cast<size_t>(pi) * astr));
                     });
-                    es::simd<float, 32> gx = gemv16<FGu, 2, Prefetch::None>(item.gate, D, r0, aptrs, table);
-                    es::simd<float, 32> ux = gemv16<FGu, 2, Prefetch::None>(item.up, D, r0, aptrs, table);
+                    es::simd<float, 16 * R> gx = iq_project<FGu, R, Block>(item.gate, D, r0, aptrs, table, rem);
+                    es::simd<float, 16 * R> ux = iq_project<FGu, R, Block>(item.up, D, r0, aptrs, table, rem);
                     if (clamp_lim > 0.0f) {
-                        gx = es::min<float>(gx, es::simd<float, 32>(clamp_lim));
-                        ux = es::min<float>(es::max<float>(ux, es::simd<float, 32>(-clamp_lim)), es::simd<float, 32>(clamp_lim));
+                        gx = es::min<float>(gx, es::simd<float, 16 * R>(clamp_lim));
+                        ux = es::min<float>(es::max<float>(ux, es::simd<float, 16 * R>(-clamp_lim)), es::simd<float, 16 * R>(clamp_lim));
                     }
-                    es::simd<float, 32> e = es::exp2(es::simd<float, 32>(gx * -1.44269504f)) + 1.0f;
-                    es::simd<float, 32> out = gx * es::inv(e) * ux;
-                    urange<2>([&](auto r) HY4_XE2_LAMBDA {
+                    es::simd<float, 16 * R> e = es::exp2(es::simd<float, 16 * R>(gx * -1.44269504f)) + 1.0f;
+                    es::simd<float, 16 * R> out = gx * es::inv(e) * ux;
+                    urange<R>([&](auto r) HY4_XE2_LAMBDA {
                         if (static_cast<int>(r) < rem) {
                             store_rows<16>(h_buf + static_cast<size_t>(pbase + t0 + r) * F, out.template select<16, 1>(16 * r), r0, F);
                         }
@@ -1675,40 +1914,41 @@ void launch_grouped_moe_gu(sycl::queue& q, const GroupedMoeItem* items, int nite
     });
 }
 
-template <class FDn>
+template <class FDn, int R, int Parts, bool Block = false>
 void launch_grouped_moe_dn(sycl::queue& q, const GroupedMoeItem* items, int nitems,
                            const uint8_t* h_act_all, float* y_packed, int D, int F,
                            const uint8_t* table) {
     const int n_panels = (D + 15) / 16;
-    const size_t total = static_cast<size_t>(nitems) * n_panels;
+    const size_t total = static_cast<size_t>(nitems) * n_panels * Parts;
     const size_t wg = pick_wg(total, 8);
 #if HY4S_XE2_GRF_PROP
     sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
 #endif
     q.submit([&](sycl::handler& h) {
-        h.parallel_for<KHy4Xe2GrpMoeDn<FDn>>(
+        h.parallel_for<KHy4Xe2GrpMoeDn<FDn, R, Parts, Block>>(
             sycl::nd_range<1>(total, wg),
 #if HY4S_XE2_GRF_PROP
             props,
 #endif
             [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
                 const int id = static_cast<int>(it.get_global_id(0));
-                const int ei = id / n_panels;
+                const int ei = id / (n_panels * Parts);
+                const int part = (id / n_panels) % Parts;
                 const int r0 = (id % n_panels) * 16;
                 const GroupedMoeItem item = items[ei];
                 const int ntok = item.ntok;
                 const int pbase = item.pbase;
                 if (ntok <= 0 || !item.down) return;
                 const size_t astr = act_tok_stride(FDn::A, F);
-                for (int t0 = 0; t0 < ntok; t0 += 2) {
-                    const int rem = (ntok - t0 < 2) ? (ntok - t0) : 2;
-                    es::simd<uint64_t, 2> aptrs;
-                    urange<2>([&](auto r) HY4_XE2_LAMBDA {
+                for (int t0 = part * R; t0 < ntok; t0 += Parts * R) {
+                    const int rem = (ntok - t0 < R) ? (ntok - t0) : R;
+                    es::simd<uint64_t, R> aptrs;
+                    urange<R>([&](auto r) HY4_XE2_LAMBDA {
                         const int pi = pbase + t0 + (static_cast<int>(r) < rem ? static_cast<int>(r) : 0);
                         aptrs.template select<1, 1>(r) = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h_act_all + static_cast<size_t>(pi) * astr));
                     });
-                    es::simd<float, 32> out = gemv16<FDn, 2, Prefetch::None>(item.down, F, r0, aptrs, table);
-                    urange<2>([&](auto r) HY4_XE2_LAMBDA {
+                    es::simd<float, 16 * R> out = iq_project<FDn, R, Block>(item.down, F, r0, aptrs, table, rem);
+                    urange<R>([&](auto r) HY4_XE2_LAMBDA {
                         if (static_cast<int>(r) < rem) {
                             store_rows<16>(y_packed + static_cast<size_t>(pbase + t0 + r) * D, out.template select<16, 1>(16 * r), r0, D);
                         }
@@ -1858,9 +2098,19 @@ bool gemm_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t
     const uint8_t* tbl = table_for_fmt(q, fmt);
     return dispatch_fmt_tag(fmt, [&](auto tag) {
         using F = decltype(tag);
-        // Strictly 0-spill GRF128 prefill tiles: 16x32 (P=1,G=4) for Q8_0/Q4_K, 16x16 (P=1,G=2) for Q6_K/Q3_K/IQ2_XXS/IQ3_XXS.
+        // The Q8 attention projections reuse each input group for two adjacent weight panels.
         if constexpr (std::is_same_v<F, FmtQ8_0>) {
-            launch_gemm_packed_t<F, 1, 4>(q, w_packed, act_grp, y, M, N, K, tbl);
+            const bool attention = (K == 3072 && (N == 8192 || N == 16384)) ||
+                                   (N == 3072 && (K == 8192 || K == 16384));
+            if (attention && M % 1024 == 0 && dev_caps().is_bmg) {
+                // Retain the wider grid on short projections of the 32-head output.
+                if (K == 8192 && M < 4096)
+                    launch_gemm_packed_t<F, 1, 4, true>(q, w_packed, act_grp, y, M, N, K, tbl);
+                else
+                    launch_gemm_packed_t<F, 2, 4, true>(q, w_packed, act_grp, y, M, N, K, tbl);
+            } else {
+                launch_gemm_packed_t<F, 1, 4>(q, w_packed, act_grp, y, M, N, K, tbl);
+            }
         } else {
             launch_gemm_packed_t<F, 1, 2>(q, w_packed, act_grp, y, M, N, K, tbl);
         }
@@ -1874,7 +2124,14 @@ bool gemv_raw_gguf(sycl::queue& q, int fmt, const uint8_t* w_raw, const float* x
         if ((K & 63) != 0 || (!x_f32 && !x_f16)) return false;
         const uint16_t* wb = reinterpret_cast<const uint16_t*>(w_raw);
         const bool use_split4 = (N <= 2048) && ((K >> 6) >= 8);
-        for (int m0 = 0; m0 < M; ) {
+        // Use full prefill panels only. Keep the existing path for decode,
+        // verification, FP32 activations, irregular widths and the tail.
+        const int done = M >= 16 && x_f16 && !x_f32 && N % 64 == 0 && dev_caps().is_bmg ? M / 8 * 8 : 0;
+        if (done) {
+            if (use_split4) launch_bf16_panel<4>(q, wb, x_f16, y, done / 4, N, K);
+            else            launch_bf16_panel<1>(q, wb, x_f16, y, done / 4, N, K);
+        }
+        for (int m0 = done; m0 < M; ) {
             const int rem = M - m0;
             const float* xf = x_f32 ? (x_f32 + static_cast<size_t>(m0) * K) : nullptr;
             const half*  xh = x_f16 ? (x_f16 + static_cast<size_t>(m0) * K) : nullptr;
@@ -1940,6 +2197,71 @@ bool moe_decode_fused(sycl::queue& q, int gu_fmt, int dn_fmt,
     });
 }
 
+// The gate/up jobs each read one absolute token index. The down kernel
+// runs independent rows concurrently, retaining each row's expert order.
+void moe_verify_iq2_ch(sycl::queue& q, const MoeJob* jobs, const int* row_offset, int rows,
+                       const uint8_t* act_in, uint8_t* hidden, float* partial, float* dst, float clamp) {
+    constexpr int width = 1536;
+    const int count = row_offset[rows];
+    // Up to 8 tokens with 16 experts each. Empty rows repeat an endpoint.
+    uint64_t ends = 0;
+    for (int i = 0; i < rows; ++i) ends |= static_cast<uint64_t>(row_offset[i + 1]) << (8 * i);
+    const uint8_t* table_gu = table_for_fmt(q, FMT_GGUF_IQ2_XXS);
+    const uint8_t* table_dn = table_for_fmt(q, FMT_GGUF_IQ3_XXS);
+    launch_moe_gu_t<FmtIQ2XXS, ActKind::Q8_K, 1>(
+        q, jobs, count, act_in, hidden, width, width, clamp, table_gu);
+    constexpr int blocks = width / 16;
+    const size_t total = static_cast<size_t>(rows) * blocks;
+    const size_t stride = act_tok_stride(ActKind::Q8_K, width);
+#if HY4S_XE2_GRF_PROP
+    sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    // Verification has at most 8 x 16 selected pairs. Use the spare
+    // portable FP32 arena for one vector per pair so experts can run
+    // concurrently. Do the weighted fold later in the original order.
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4Xe2PairDown>(
+            sycl::nd_range<1>(size_t(count) * blocks, 8),
+#if HY4S_XE2_GRF_PROP
+            props,
+#endif
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                const int id = static_cast<int>(it.get_global_id(0));
+                const int j = id / blocks;
+                const int col = (id % blocks) * 16;
+                auto meta = ld_cached<uint32_t, 16>(reinterpret_cast<const uint8_t*>(jobs + j));
+                es::simd<uint64_t, 8> ptr = meta.template bit_cast_view<uint64_t>();
+                const auto* w = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(static_cast<uint64_t>(ptr[2])));
+                es::simd<uint64_t, 1> a(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hidden + j * stride)));
+                auto v = gemv16<FmtIQ3XXS, 1, Prefetch::None>(w, width, col, a, table_dn);
+                v.copy_to(partial + j * width + col);
+            });
+    });
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4Xe2VerifyDown>(
+            sycl::nd_range<1>(total, 8),
+#if HY4S_XE2_GRF_PROP
+            props,
+#endif
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                const int id = static_cast<int>(it.get_global_id(0));
+                const int row = id / blocks;
+                const int col = (id % blocks) * 16;
+                const int first = row ? (ends >> (8 * (row - 1))) & 255 : 0;
+                const int limit = (ends >> (8 * row)) & 255;
+                es::simd<float, 16> acc(0.0f);
+                for (int j = first; j < limit; ++j) {
+                    auto meta = ld_cached<uint32_t, 16>(reinterpret_cast<const uint8_t*>(jobs + j));
+                    es::simd<float, 16> vals = meta.template bit_cast_view<float>();
+                    es::simd<float, 16> v;
+                    v.copy_from(partial + j * width + col);
+                    acc += v * static_cast<float>(vals[11]);
+                }
+                acc.copy_to(dst + row * width + col);
+            });
+    });
+}
+
 bool moe_prefill_grouped(sycl::queue& q, int gu_fmt, int dn_fmt,
                          const GroupedMoeItem* d_items, int nitems, int P,
                          const float* d_z_packed, float* d_h_buf, float* d_y_packed,
@@ -1956,9 +2278,21 @@ bool moe_prefill_grouped(sycl::queue& q, int gu_fmt, int dn_fmt,
 
     if (!quantize_act_tokens(q, gu_act, d_z_packed, d_act_scratch, P, D)) return false;
     const uint8_t* gu_tbl = table_for_fmt(q, gu_fmt);
+    // Only use the wider IQ2/IQ3 tiles on 1536-wide Battlemage experts.
+    // A zero mean keeps the original 2 x 1 tile on both projections.
+    const int mean = dev_caps().is_bmg && D == 1536 && F == 1536 ? P / nitems : 0;
+    const bool block = mean >= 16 && (reinterpret_cast<uintptr_t>(d_act_scratch) & 63) == 0;
     bool ok1 = dispatch_fmt_tag(gu_fmt, [&](auto tag) {
         using FGu = decltype(tag);
-        launch_grouped_moe_gu<FGu>(q, d_items, nitems, d_act_scratch, d_h_buf, D, F, swiglu_clamp, gu_tbl);
+        if constexpr (std::is_same_v<FGu, FmtIQ2XXS>) {
+            if (block) launch_grouped_moe_gu<FGu, 16, 16, true>(q, d_items, nitems, d_act_scratch, d_h_buf, D, F, swiglu_clamp, gu_tbl);
+            else if (mean >= 64) launch_grouped_moe_gu<FGu, 16, 16>(q, d_items, nitems, d_act_scratch, d_h_buf, D, F, swiglu_clamp, gu_tbl);
+            else if (mean >= 16) launch_grouped_moe_gu<FGu, 8, 16>(q, d_items, nitems, d_act_scratch, d_h_buf, D, F, swiglu_clamp, gu_tbl);
+            else if (mean > 0) launch_grouped_moe_gu<FGu, 8, 8>(q, d_items, nitems, d_act_scratch, d_h_buf, D, F, swiglu_clamp, gu_tbl);
+            else launch_grouped_moe_gu<FGu, 2, 1>(q, d_items, nitems, d_act_scratch, d_h_buf, D, F, swiglu_clamp, gu_tbl);
+        } else {
+            launch_grouped_moe_gu<FGu, 2, 1>(q, d_items, nitems, d_act_scratch, d_h_buf, D, F, swiglu_clamp, gu_tbl);
+        }
     });
     if (!ok1) return false;
 
@@ -1966,7 +2300,14 @@ bool moe_prefill_grouped(sycl::queue& q, int gu_fmt, int dn_fmt,
     const uint8_t* dn_tbl = table_for_fmt(q, dn_fmt);
     return dispatch_fmt_tag(dn_fmt, [&](auto tag) {
         using FDn = decltype(tag);
-        launch_grouped_moe_dn<FDn>(q, d_items, nitems, d_act_scratch, d_y_packed, D, F, dn_tbl);
+        if constexpr (std::is_same_v<FDn, FmtIQ3XXS>) {
+            if (block) launch_grouped_moe_dn<FDn, 16, 16, true>(q, d_items, nitems, d_act_scratch, d_y_packed, D, F, dn_tbl);
+            else if (mean >= 16) launch_grouped_moe_dn<FDn, 16, 16>(q, d_items, nitems, d_act_scratch, d_y_packed, D, F, dn_tbl);
+            else if (mean > 0) launch_grouped_moe_dn<FDn, 8, 8>(q, d_items, nitems, d_act_scratch, d_y_packed, D, F, dn_tbl);
+            else launch_grouped_moe_dn<FDn, 2, 1>(q, d_items, nitems, d_act_scratch, d_y_packed, D, F, dn_tbl);
+        } else {
+            launch_grouped_moe_dn<FDn, 2, 1>(q, d_items, nitems, d_act_scratch, d_y_packed, D, F, dn_tbl);
+        }
     });
 }
 
@@ -2014,6 +2355,55 @@ bool linear_gguf_xe2(sycl::queue& q, int fmt, const void* W, bool is_packed,
     if (!esimd_enabled() || !W || !Y || M <= 0 || N <= 0 || K <= 0) return false;
     if (fmt == FMT_GGUF_BF16) {
         if ((K & 63) != 0) return false;
+        if (M <= 8 && N >= 512 && K >= 512 && K <= 16384 && X_h && !X_f && dev_caps().is_bmg) {
+            // A single token can load FP16 directly. For verification, convert
+            // once per panel and specialize the inner loop on the live row count.
+            const auto* w = static_cast<const uint16_t*>(W);
+            float* tmp = nullptr;
+            if (M > 1) {
+                const size_t elems = static_cast<size_t>(M) * K;
+                scratch.ensure_dec(q, elems * sizeof(float));
+                tmp = reinterpret_cast<float*>(scratch.act_dec);
+                expand_panel(q, X_h, tmp, elems);
+            }
+            auto run = [&](auto count) {
+                constexpr int live = decltype(count)::value;
+                constexpr int rows = live == 1 ? 1 : (live <= 4 ? 4 : 8);
+                if (N <= 2048) launch_bf16_mv_t<rows, 4, live>(q, w, tmp, X_h, Y, live, N, K);
+                else           launch_bf16_mv_t<rows, 1, live>(q, w, tmp, X_h, Y, live, N, K);
+            };
+            switch (M) {
+                case 1: run(std::integral_constant<int, 1>{}); break;
+                case 2: run(std::integral_constant<int, 2>{}); break;
+                case 3: run(std::integral_constant<int, 3>{}); break;
+                case 4: run(std::integral_constant<int, 4>{}); break;
+                case 5: run(std::integral_constant<int, 5>{}); break;
+                case 6: run(std::integral_constant<int, 6>{}); break;
+                case 7: run(std::integral_constant<int, 7>{}); break;
+                case 8: run(std::integral_constant<int, 8>{}); break;
+            }
+            return true;
+        }
+        if (M >= 256 && N >= 512 && N % 64 == 0 && K <= 16384 && X_h && !X_f && dev_caps().is_bmg) {
+            // The existing prefill scratch starts at 32 MiB. Keep the decode
+            // scratch (referenced by recorded graphs) separate and untouched.
+            const int done = M / 8 * 8;
+            const int tile = std::min(done, 512);
+            scratch.ensure(q, static_cast<size_t>(tile) * K * sizeof(float));
+            auto* tmp = reinterpret_cast<float*>(scratch.act);
+            const auto* weights = static_cast<const uint16_t*>(W);
+            for (int m = 0; m < done; m += tile) {
+                const int count = std::min(tile, done - m);
+                expand_panel(q, X_h + static_cast<size_t>(m) * K, tmp, static_cast<size_t>(count) * K);
+                auto dst = Y + static_cast<size_t>(m) * N;
+                if (N <= 2048 && K >= 512) launch_bf16_panel<4>(q, weights, tmp, dst, count / 4, N, K);
+                else                        launch_bf16_panel<1>(q, weights, tmp, dst, count / 4, N, K);
+            }
+            if (done == M) return true;
+            X_h += static_cast<size_t>(done) * K;
+            Y += static_cast<size_t>(done) * N;
+            M -= done;
+        }
         return gemv_raw_gguf(q, FMT_GGUF_BF16, static_cast<const uint8_t*>(W), X_f, X_h, Y, M, N, K);
     }
     if (is_packed && pack_supported(fmt, K)) {

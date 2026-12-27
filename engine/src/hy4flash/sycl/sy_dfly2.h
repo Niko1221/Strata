@@ -247,14 +247,17 @@ inline void dfly_gather_base_scores(const float* logits, const int32_t* cand, fl
     });
 }
 // DFly2.1 confidence head with logit_correction: conf = sigmoid(dot(Hf_j[3072], cw[0..3071]) + dot(lc[128], cw[3072..3199]) + cb[0])
-inline void dfly_lc_conf(const float* Hf_j, const float* lc_f, const float* cw, const float* cb, half* lc_h, float* conf, int rank) {
+inline void dfly_lc_conf(const float* Hf_j, float* lc_f, const float* cw, const float* cb,
+                         half* lc_h, float* conf, int rank, const float* scale, int slot) {
     Q().parallel_for(NR(1, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* sh = lmem<float, 32>(it);
         const int tid = (int)it.get_local_id(0);
         float dot = 0.0f;
         for (int i = tid; i < HID; i += 256) dot += Hf_j[i] * cw[i];
         if (tid < rank) {
-            const float lv = lc_f[tid];
+            // Scale once before both the confidence head and vocabulary projection.
+            const float lv = lc_f[tid] * scale[slot];
+            lc_f[tid] = lv;
             if (lc_h) lc_h[tid] = (half)lv;
             dot += lv * cw[HID + tid];
         }
@@ -262,11 +265,10 @@ inline void dfly_lc_conf(const float* Hf_j, const float* lc_f, const float* cw, 
         if (tid == 0) *conf = 1.0f / (1.0f + sycl::exp(-(dot + cb[0])));
     });
 }
-// DFly2.1 rank-128 candidate scorer: out_sc[k] = base_sc[k] + slot_scale[slot_idx] * dot(out_proj[cand[k], 0..127], lc_f[0..127])
+// DFly2.1 rank-128 candidate scorer: out_sc[k] = base_sc[k] + dot(out_proj[cand[k], 0..127], lc_f[0..127])
 // Supports Q8_0 (4 blocks of 32 = 136 B/row), BF16 (256 B/row), F16, F32. 8 SG32 waves/WG = 8 candidates/WG!
 inline void dfly_lc_cand_score(int out_fmt, const void* out_w_v, const int32_t* cand,
-                               const float* base_sc, const float* lc_f, const float* slot_scale,
-                               int slot_idx, float* out_sc, int N, int rank) {
+                               const float* base_sc, const float* lc_f, float* out_sc, int N, int rank) {
     const uint8_t* W = static_cast<const uint8_t*>(out_w_v);
     const size_t rb = gguf_row_bytes(out_fmt, rank);
     const int nwg = (N + 7) / 8;
@@ -303,14 +305,8 @@ inline void dfly_lc_cand_score(int out_fmt, const void* out_w_v, const int32_t* 
                 for (int d = lane; d < rank; d += 32) acc += wf[d] * sLC[d];
             }
             acc = sg_sum(it, acc);
-            if (lane == 0) out_sc[k] = base_sc[k] + slot_scale[slot_idx] * acc;
+            if (lane == 0) out_sc[k] = base_sc[k] + acc;
         });
-    });
-}
-inline void dfly_lc_add_full(float* logits, const float* lc_logits, const float* slot_scale, int slot_idx, int V) {
-    Q().parallel_for(NR((V + 255) / 256, 256), [=](sycl::nd_item<1> it) {
-        const int i = (int)it.get_global_id(0);
-        if (i < V) logits[i] += slot_scale[slot_idx] * lc_logits[i];
     });
 }
 inline void dfly_rms_resid(const float* o, const float* w, float* H, float eps, int rows) {
@@ -387,6 +383,117 @@ inline void argmax_rows(const float* logits, int V, int32_t* out, int rows) {
         }
     });
 }
+// Split the vocabulary into 256 disjoint stripes. The smallest stripe
+// maximum cannot exceed the 256th score. Retain every score above or
+// equal to that lower bound, then select the exact threshold as before.
+// On large ties fall back to all IDs before reading the bounded list.
+inline void dfly_shortlist(const float* logits, int V, int32_t* cand, int rows,
+                           uint32_t* bounds, uint32_t* pairs) {
+    constexpr int bins = 256, cap = 8192, pitch = 2 * cap;
+    constexpr int stride = bins + 1;
+    Q().parallel_for(NR(rows * bins, bins), [=](sycl::nd_item<1> it) REQD_SG32 {
+        const int g = it.get_group(0);
+        const int row = g / bins, bucket = g % bins;
+        const int tid = it.get_local_id(0);
+        const float* src = logits + size_t(row) * V;
+        uint32_t mx = 0;
+        for (int i = ((tid / 16) * bins + bucket) * 16 + tid % 16; i < V; i += bins * bins)
+            mx = sycl::max(mx, idx::f2key(src[i]));
+        mx = sycl::reduce_over_group(it.get_group(), mx, sycl::maximum<uint32_t>());
+        if (!tid) {
+            bounds[row * stride + bucket] = mx;
+            if (!bucket) bounds[row * stride + bins] = 0;
+        }
+    });
+    const int tiles = (V + 1023) / 1024;
+    Q().parallel_for(NR(rows * tiles, bins), [=](sycl::nd_item<1> it) REQD_SG32 {
+        const int g = it.get_group(0);
+        const int row = g / tiles, tile = g % tiles;
+        const int tid = it.get_local_id(0);
+        const float* src = logits + size_t(row) * V;
+        uint32_t* scores = pairs + row * pitch;
+        uint32_t* b = bounds + row * stride;
+        const auto group = it.get_group();
+        const uint32_t bound = sycl::reduce_over_group(group, b[tid], sycl::minimum<uint32_t>());
+        const int x = tile * 1024 + tid;
+        uint32_t keep[4]{};
+        int n = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = x + j * bins;
+            if (i < V && idx::f2key(src[i]) >= bound) keep[n++] = i;
+        }
+        const int prior = sycl::exclusive_scan_over_group(group, n, sycl::plus<int>());
+        uint32_t base = 0;
+        if (tid == bins - 1 && prior + n) {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space> count(b[bins]);
+            base = count.fetch_add(prior + n);
+        }
+        base = sycl::group_broadcast(group, base, bins - 1) + prior;
+        for (int j = 0; j < n; ++j) {
+            if (base + j < cap) {
+                scores[base + j] = idx::f2key(src[keep[j]]);
+                scores[base + j + cap] = keep[j];
+            }
+        }
+    });
+
+    Q().submit([&](sycl::handler& ch) {
+        sycl::local_accessor<int, 1> hist(bins, ch);
+        sycl::local_accessor<uint32_t, 1> state(3, ch);
+        ch.parallel_for(NR(rows, bins), [=](sycl::nd_item<1> it) REQD_SG32 {
+            const int row = it.get_group(0);
+            const int tid = it.get_local_id(0);
+            auto wg = it.get_group();
+            const int count = int(bounds[row * stride + bins]);
+            const bool compact = count >= bins && count <= cap;
+            const int size = compact ? count : V;
+            const float* src = logits + size_t(row) * V;
+            const uint32_t* buf = pairs + row * pitch;
+            int32_t* out = cand + row * bins;
+            if (tid == 0) { state[0] = 0; state[1] = bins; state[2] = 0; }
+            for (int pass = 0; pass < 4; ++pass) {
+                const int shift = 24 - 8 * pass;
+                const uint32_t mask = pass ? (~0u << (shift + 8)) : 0;
+                hist[tid] = 0;
+                sycl::group_barrier(wg);
+                const uint32_t prefix = state[0], need = state[1];
+                for (int i = tid; i < size; i += bins) {
+                    uint32_t key = compact ? buf[i] : idx::f2key(src[i]);
+                    if ((key & mask) == prefix) {
+                        sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                         sycl::access::address_space::local_space> num(hist[(key >> shift) & 255]);
+                        num.fetch_add(1);
+                    }
+                }
+                sycl::group_barrier(wg);
+                const int bin = 255 - tid;
+                const int n = hist[bin];
+                const int before = sycl::exclusive_scan_over_group(wg, n, sycl::plus<int>());
+                if (before < int(need) && int(need) <= before + n) {
+                    state[0] = prefix | (uint32_t(bin) << shift);
+                    state[1] = need - before;
+                }
+                sycl::group_barrier(wg);
+            }
+            const uint32_t cutoff = state[0];
+            sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                             sycl::access::address_space::local_space> ctr(state[2]);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int i = tid; i < size; i += bins) {
+                    uint32_t key = compact ? buf[i] : idx::f2key(src[i]);
+                    if ((pass == 0 && key > cutoff) || (pass == 1 && key == cutoff)) {
+                        const uint32_t at = ctr.fetch_add(1);
+                        if (at < bins) out[at] = compact ? int32_t(buf[i + cap]) : i;
+                    }
+                }
+                sycl::group_barrier(wg);
+            }
+        });
+    });
+}
+
 // 4-pass MSB-first 8-bit radix top-N selection (8x fewer passes than 33-round binary search; local_accessor avoids lmem aliasing & guarantees local_space atomics)
 inline void dfly_topn(const float* logits, int V, int N, int32_t* cand, int rows) {
     Q().submit([&](sycl::handler& ch) {
@@ -554,11 +661,42 @@ inline void add_inplace(float* a, const float* b, size_t n) {
     });
 }
 
+// Hidden row zero is the anchor. Only an explicit GGUF flag makes
+// it the source of the first proposal. The legacy drafter starts at one.
+struct DFlySlots {
+    int first = 1;
+    static DFlySlots from(const strata::MetaValue* flag) {
+        return {flag && flag->type == strata::MetaType::BOOL && flag->u ? 0 : 1};
+    }
+    int rows(int k) const { return first + k; }
+    size_t offset(int slot) const { return (size_t)(first + slot) * HID; }
+};
+
+// Split the greedy reach estimate between the two leading corrected
+// logits. Keep the total mass within the slot's confidence, even at ties.
+inline double dfly_primary_mass(double confidence, double gap) {
+    return confidence / (1.0 + std::exp(-gap));
+}
+
+// For short hybrid verification the root pays for the draft and
+// the first target row. Express it in marginal verification rows.
+inline constexpr double dfly_hybrid_root = 8.0;
+// Only the estimated probability of visiting each candidate is softened.
+// Keep both the draft ranking and the target logits unchanged.
+inline constexpr double dfly_hybrid_temperature = 1.5;
+
+// The first extra row shares the projection cost with the root.
+// Its measured increment is about half that of later rows.
+inline constexpr double dfly_hybrid_units(int rows) {
+    return dfly_hybrid_root + (rows > 1 ? rows - 1.5 : 0.0);
+}
+
 struct DFly2 {
     Runner& r;
     const hy4::Cfg& c;
     bool ok = false;
     bool is_v21 = false;
+    DFlySlots slots;
     int lc_rank = 128;
     int block_size = 8;
     int mask_id = DFLY_MASK_ID;
@@ -607,6 +745,20 @@ struct DFly2 {
         std::unique_ptr<ExecGraph> exec;
     };
     std::vector<DraftGraphEntry> dgraphs_;
+    size_t dgraph_ws_bytes_ = 0;
+
+    ExecGraph* find_graph(const DraftGraphKey& key, size_t need) {
+        r.ensure_mla_ws(need);
+        // The target and draft share this grow-only buffer. A target
+        // prefill can replace it even when the draft shape is unchanged.
+        if (dgraph_ws_bytes_ != r.mla_ws_bytes) {
+            dgraphs_.clear();
+            dgraph_ws_bytes_ = r.mla_ws_bytes;
+        }
+        for (auto& e : dgraphs_)
+            if (e.key == key) return e.exec.get();
+        return nullptr;
+    }
 #endif
 
     explicit DFly2(Runner& rr) : r(rr), c(rr.c) {}
@@ -721,6 +873,11 @@ struct DFly2 {
                 for (int i = 0; i < 5; ++i) target_layers[i] = (int)tl->items[i].u;
             }
 
+            slots = DFlySlots::from(gf.get("hy_v4_next_dfly.sample_from_anchor"));
+            if (lc_rank <= 0 || lc_rank > 256) {
+                err = "Unsupported DFly2.1 logit correction rank";
+                return false;
+            }
             const bool use_xe2 = xe2::esimd_enabled();
             struct DItem {
                 const strata::TensorInfo* gt = nullptr;
@@ -784,8 +941,8 @@ struct DFly2 {
             alloc_common_ws();
             wait();
             ok = true;
-            fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB VRAM, %zu tensors, %zu Xe2-packed, block_size=%d, lc_rank=%d, mask_id=%d)\n",
-                    dfly_path.c_str(), total_dev / 1048576.0, items.size(), v21_xe2.size(), block_size, lc_rank, mask_id);
+            fprintf(stderr, "[dfly2.1] loaded %s (%.1f MiB VRAM, %zu tensors, %zu Xe2-packed, block_size=%d, lc_rank=%d, mask_id=%d, first_row=%d)\n",
+                    dfly_path.c_str(), total_dev / 1048576.0, items.size(), v21_xe2.size(), block_size, lc_rank, mask_id, slots.first);
             return true;
         } catch (const std::exception& e) {
             err = std::string("DFly2.1 init_gguf failed: ") + e.what();
@@ -838,8 +995,8 @@ struct DFly2 {
         return true;
     }
 
-    void draft_backbone_body(int a, int row, int K, const StepParams* dp, const int* g_TK, const int* g_S, const int* g_tps) {
-        const int B = K + 1;
+    void draft_backbone_body(int a, int row, int K, const StepParams* dp, const int* g_TK, const int* g_S, const int* g_tps, bool bounded = false) {
+        const int B = slots.rows(K);
         const int V = c.vocab;
         embed_rows_dispatch(d_bids, H, B);
         dfly_h2f(hprev_h, hprev_f, HID);
@@ -865,7 +1022,13 @@ struct DFly2 {
                     mla_write_kv(F3, wf(p + "attn_kv_a_norm.weight"), r.kcache[L], r.slots_sparse, B, a, 0, (float)c.theta_sparse, c.rms_eps);
                 }
                 const auto& kb_t = v21_info(p + "attn_k_b.weight");
-                mla_prep_q_gguf(kb_t.fmt, v21_w(p + "attn_k_b.weight"), F2, qa_h, B, 32, a, dp, true, (float)c.theta_sparse);
+                if (!dp && kb_t.fmt == FMT_GGUF_Q8_0 && B > 0 && B <= 8 && dev_caps().is_bmg) {
+                    mla_q8_draft_regs<true>(v21_w(p + "attn_k_b.weight"), F2, nullptr, nullptr, qa_h, B, 32, a,
+                                            (float)c.theta_sparse);
+                } else {
+                    mla_prep_q_gguf(kb_t.fmt, v21_w(p + "attn_k_b.weight"), F2, qa_h, B, 32, a, dp, true,
+                                    (float)c.theta_sparse);
+                }
                 dlin(p + "attn_gate.weight", hn, F4, B);
                 MlaAttnArgs ma;
                 ma.M = B; ma.NH = 32; ma.p0 = a; ma.cache_slots = r.slots_sparse;
@@ -884,7 +1047,11 @@ struct DFly2 {
                     mla_attend(qa_h, r.kcache[L], wf(p + "attn_sinks.weight"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
                 }
                 const auto& vb_t = v21_info(p + "attn_v_b.weight");
-                mla_vup_gguf(vb_t.fmt, v21_w(p + "attn_v_b.weight"), ctx_h, F4, o_h, B, 32);
+                if (!dp && vb_t.fmt == FMT_GGUF_Q8_0 && B > 1 && B <= 8 && dev_caps().is_bmg) {
+                    mla_q8_draft_regs<false>(v21_w(p + "attn_v_b.weight"), nullptr, ctx_h, F4, o_h, B, 32, 0, 0.f);
+                } else {
+                    mla_vup_gguf(vb_t.fmt, v21_w(p + "attn_v_b.weight"), ctx_h, F4, o_h, B, 32);
+                }
                 dlin(p + "attn_output.weight", o_h, F1, B);
                 dfly_rms_resid(F1, wf(p + "post_attention_norm.weight"), H, c.rms_eps, B);
                 rms_rows(H, wf(p + "ffn_norm.weight"), nullptr, hn, HID, c.rms_eps, B, 256);
@@ -897,8 +1064,13 @@ struct DFly2 {
             rms_rows(H, wf("output_norm.weight"), Hf, Hf_h, HID, c.rms_eps, B, 256);
             const int N = std::min(rv, 1024);
             if (N > 0) {
-                lm_head_dispatch(Hf_h + HID, r.logits, K);
-                dfly_topn(r.logits, V, N, d_cand, K);
+                lm_head_dispatch(Hf_h + slots.offset(0), r.logits, K);
+                // F1 and F2 are dead after the final backbone layer.
+                if (bounded && N == 256 && V >= 4096 && V <= 262144 && K <= DFLY_KMAX)
+                    dfly_shortlist(r.logits, V, d_cand, K, reinterpret_cast<uint32_t*>(F1),
+                                   reinterpret_cast<uint32_t*>(F2));
+                else
+                    dfly_topn(r.logits, V, N, d_cand, K);
                 dfly_gather_base_scores(r.logits, d_cand, d_base_cscore, V, N, K);
             }
             return;
@@ -973,22 +1145,22 @@ struct DFly2 {
             const float* slot_scale = wf("dfly_logit_correction_slot_scale.weight");
             for (int j = 1; j <= K; ++j) {
                 embed_rows_dispatch(d_chain + (j - 1), Ec, 1);
-                dfly_cat2(Hf + (size_t)j * HID, wf("dfly_logit_correction_hnorm.weight"),
+                dfly_cat2(Hf + slots.offset(j - 1), wf("dfly_logit_correction_hnorm.weight"),
                           Ec, wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
                 dlin("dfly_logit_correction_gate.weight", hcin, G, 1);
                 dlin("dfly_logit_correction_up.weight", hcin, U, 1);
                 swiglu_h(G, U, act, (size_t)HID);
                 dlin("dfly_logit_correction_down.weight", act, d_lc_f, 1);
-                dfly_lc_conf(Hf + (size_t)j * HID, d_lc_f, wf("dfly_confidence.weight"), wf("dfly_confidence.bias"), d_lc_h, d_conf + j, lc_rank);
+                dfly_lc_conf(Hf + slots.offset(j - 1), d_lc_f, wf("dfly_confidence.weight"), wf("dfly_confidence.bias"), d_lc_h, d_conf + j, lc_rank, slot_scale, j - 1);
                 if (N > 0) {
                     dfly_lc_cand_score(out_t.fmt, out_w, d_cand + (size_t)(j - 1) * N,
-                                       d_base_cscore + (size_t)(j - 1) * N, d_lc_f, slot_scale, j - 1, d_cscore, N, lc_rank);
+                                       d_base_cscore + (size_t)(j - 1) * N, d_lc_f, d_cscore, N, lc_rank);
                     dfly_cand_argmax(d_cscore, d_cand + (size_t)(j - 1) * N, N, d_chain + j);
                 } else {
                     if (!d_lc_full) d_lc_full = al<float>((size_t)V);
-                    lm_head_dispatch(Hf_h + (size_t)j * HID, r.logits, 1);
+                    lm_head_dispatch(Hf_h + slots.offset(j - 1), r.logits, 1);
                     dlin("dfly_logit_correction_out.weight", d_lc_h, d_lc_full, 1);
-                    dfly_lc_add_full(r.logits, d_lc_full, slot_scale, j - 1, V);
+                    add_inplace(r.logits, d_lc_full, V);
                     argmax_row(r.logits, V, d_chain + j);
                 }
             }
@@ -1023,21 +1195,21 @@ struct DFly2 {
     }
 
     // Run the 5 DFly2 backbone layers + batched base-logits top-N once (with SYCL command_graph capture!).
-    bool run_block_backbone(int a, int xa, int K, int& N_out) {
+    bool run_block_backbone(int a, int xa, int K, int& N_out, bool bounded) {
         if (!can_draft(a, K)) return false;
-        const int B = K + 1;
+        const int B = slots.rows(K);
         const int row = a - 1 - r.cap_p0;
         const int N = std::min(rv, 1024);
         N_out = N;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
+        for (int i = 1; i < B; ++i) h_bids[i] = mask_id;
         h2d(d_bids, h_bids, (size_t)B * 4);
 
         bool ran_graph = false;
 #if HY4S_HAS_GRAPH
         if (r.graph_enabled && !r.prof2 && !r.dump && !r.tap) {
             DraftGraphKey dk;
-            dk.K = K; dk.rv = N; dk.list_mask = 0; dk.bb_only = 1;
+            dk.K = K; dk.rv = N; dk.list_mask = 0; dk.bb_only = bounded ? 2 : 1;
             size_t max_ws = 0;
             for (int d = 0; d < 5; ++d) {
                 if (r.cap_list[d]) dk.list_mask |= (1 << d);
@@ -1048,17 +1220,14 @@ struct DFly2 {
                 mla_choose_splits(ma, dk.TK[d], dk.S[d], dk.tps[d]);
                 max_ws = std::max(max_ws, mla_workspace_bytes(ma));
             }
-            r.ensure_mla_ws(max_ws);
-            ExecGraph* eg = nullptr;
-            for (auto& e : dgraphs_)
-                if (e.key == dk) { eg = e.exec.get(); break; }
+            ExecGraph* eg = find_graph(dk, max_ws);
             if (!eg) {
                 if (dgraphs_.size() >= 12) { wait(); dgraphs_.clear(); }
                 try {
                     wait();
                     sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::modifiable> cg(Q().get_context(), Q().get_device());
                     cg.begin_recording(Q());
-                    draft_backbone_body(a, row, K, r.d_step, dk.TK, dk.S, dk.tps);
+                    draft_backbone_body(a, row, K, r.d_step, dk.TK, dk.S, dk.tps, bounded);
                     cg.end_recording(Q());
                     dgraphs_.push_back(DraftGraphEntry{dk, std::make_unique<ExecGraph>(cg.finalize())});
                     eg = dgraphs_.back().exec.get();
@@ -1077,7 +1246,7 @@ struct DFly2 {
             }
         }
 #endif
-        if (!ran_graph) draft_backbone_body(a, row, K, nullptr, nullptr, nullptr, nullptr);
+        if (!ran_graph) draft_backbone_body(a, row, K, nullptr, nullptr, nullptr, nullptr, bounded);
         if (N > 0) d2h(h_cand, d_cand, (size_t)K * N * 4);
         return true;
     }
@@ -1093,24 +1262,24 @@ struct DFly2 {
             const auto& out_t = v21_info("dfly_logit_correction_out.weight");
             const void* out_w = v21_w("dfly_logit_correction_out.weight");
             const float* slot_scale = wf("dfly_logit_correction_slot_scale.weight");
-            dfly_cat2(Hf + (size_t)j * HID, wf("dfly_logit_correction_hnorm.weight"),
+            dfly_cat2(Hf + slots.offset(j - 1), wf("dfly_logit_correction_hnorm.weight"),
                       Ec, wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
             dlin("dfly_logit_correction_gate.weight", hcin, G, 1);
             dlin("dfly_logit_correction_up.weight", hcin, U, 1);
             swiglu_h(G, U, act, (size_t)HID);
             dlin("dfly_logit_correction_down.weight", act, d_lc_f, 1);
-            dfly_lc_conf(Hf + (size_t)j * HID, d_lc_f, wf("dfly_confidence.weight"), wf("dfly_confidence.bias"), d_lc_h, d_conf, lc_rank);
+            dfly_lc_conf(Hf + slots.offset(j - 1), d_lc_f, wf("dfly_confidence.weight"), wf("dfly_confidence.bias"), d_lc_h, d_conf, lc_rank, slot_scale, j - 1);
             if (N > 0) {
                 dfly_lc_cand_score(out_t.fmt, out_w, d_cand + (size_t)(j - 1) * N,
-                                   d_base_cscore + (size_t)(j - 1) * N, d_lc_f, slot_scale, j - 1, d_cscore, N, lc_rank);
+                                   d_base_cscore + (size_t)(j - 1) * N, d_lc_f, d_cscore, N, lc_rank);
                 d2h(h_cscore, d_cscore, (size_t)N * 4);
                 d2h(h_conf, d_conf, 4);
                 wait();
             } else {
                 if (!d_lc_full) d_lc_full = al<float>((size_t)c.vocab);
-                lm_head_dispatch(Hf_h + (size_t)j * HID, r.logits, 1);
+                lm_head_dispatch(Hf_h + slots.offset(j - 1), r.logits, 1);
                 dlin("dfly_logit_correction_out.weight", d_lc_h, d_lc_full, 1);
-                dfly_lc_add_full(r.logits, d_lc_full, slot_scale, j - 1, c.vocab);
+                add_inplace(r.logits, d_lc_full, c.vocab);
                 full_lg.resize((size_t)c.vocab);
                 d2h(full_lg.data(), r.logits, (size_t)c.vocab * 4);
                 d2h(h_conf, d_conf, 4);
@@ -1153,10 +1322,10 @@ struct DFly2 {
 
     // Tree-8 + Early-Exit + Probabilistic-aware drafter.
     bool draft_tree(int a, int xa, int K, TreeSpec& tree, float* node_conf, float* node_reach, const SampleOpts* samp, const std::vector<int32_t>* tok_hist, std::mt19937_64* rng,
-                    std::vector<SparseDist>* node_qdist, float early_cut, bool enable_tree, const std::function<double(float)>& pcal_fn) {
+                    std::vector<SparseDist>* node_qdist, float early_cut, bool enable_tree, const std::function<double(float)>& pcal_fn, bool use_margin = false) {
         const double t0 = now_s();
         int N = 0;
-        if (!run_block_backbone(a, xa, K, N)) return false;
+        if (!run_block_backbone(a, xa, K, N, use_margin)) return false;
         const bool prob_mode = samp != nullptr && (!samp->greedy() || samp->penalties());
         tree = TreeSpec{};
         tree.M = 1;
@@ -1204,12 +1373,17 @@ struct DFly2 {
                         else if (sc > s2) { s2 = sc; id2 = i; }
                     }
                 }
-                const float r1 = (float)(r_u * p_acc);
+                const double gap = std::max(0.0, (double)(s1 - s2));
+                // The confidence head is optimistic for the two leading
+                // candidates on IQ2_CH. Discount uncertain extensions and
+                // share their mass across the top pair using tempered odds.
+                const double p = std::clamp(static_cast<double>(cf), 0.0, 1.0);
+                const double mass = use_margin ? p * p : 1.0;
+                const double p1 = use_margin ? dfly_primary_mass(mass, gap / dfly_hybrid_temperature) : p_acc;
+                const float r1 = (float)(r_u * p1);
                 frontier.push_back({u, d_next, id1, cf, r1, {}});
                 if (enable_tree && id2 >= 0 && id2 != id1) {
-                    const double gap = std::max(0.0, (double)(s1 - s2));
-                    const double ratio2 = std::exp(-gap);
-                    const double p2 = std::min(1.0 - p_acc, p_acc * ratio2 * 0.85);
+                    const double p2 = use_margin ? mass - p1 : std::min(mass - p1, p1 * std::exp(-gap) * 0.85);
                     if (p2 > 0.05) {
                         frontier.push_back({u, d_next, id2, (float)std::clamp(p2, 0.01, 0.95), (float)(r_u * p2), {}});
                     }
@@ -1252,6 +1426,7 @@ struct DFly2 {
 
         expand(0);
         const int max_nodes = std::min(K + 1, DFLY_BMAX);
+        double expected = 1.0;
         while (tree.M < max_nodes && !frontier.empty()) {
             int best_i = 0;
             for (int i = 1; i < (int)frontier.size(); ++i)
@@ -1260,6 +1435,15 @@ struct DFly2 {
                 ++n_early_exits;
                 break;
             }
+            // A child cannot outrank its parent. Once the best
+            // remaining row lowers expected throughput, its descendants
+            // cannot help either. Save the unused slot evaluations.
+            if (use_margin) {
+                const double cost = dfly_hybrid_units(tree.M);
+                const double extra = dfly_hybrid_units(tree.M + 1) - cost;
+                if (frontier[best_i].reach * cost <= expected * extra) break;
+            }
+            expected += frontier[best_i].reach;
             Cand chosen = std::move(frontier[best_i]);
             frontier.erase(frontier.begin() + best_i);
             const int idx = tree.M++;
@@ -1283,10 +1467,10 @@ struct DFly2 {
     bool draft(int a, int xa, int K, int* y, float* conf) {
         if (!can_draft(a, K)) return false;
         const double t0 = now_s();
-        const int B = K + 1;
+        const int B = slots.rows(K);
         const int row = a - 1 - r.cap_p0;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
+        for (int i = 1; i < B; ++i) h_bids[i] = mask_id;
         h2d(d_bids, h_bids, B * 4);
         h2d(d_chain, h_bids, 4);
 
@@ -1305,10 +1489,7 @@ struct DFly2 {
                 mla_choose_splits(ma, dk.TK[d], dk.S[d], dk.tps[d]);
                 max_ws = std::max(max_ws, mla_workspace_bytes(ma));
             }
-            r.ensure_mla_ws(max_ws);
-            ExecGraph* eg = nullptr;
-            for (auto& e : dgraphs_)
-                if (e.key == dk) { eg = e.exec.get(); break; }
+            ExecGraph* eg = find_graph(dk, max_ws);
             if (!eg) {
                 if (dgraphs_.size() >= 12) { wait(); dgraphs_.clear(); }
                 try {

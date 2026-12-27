@@ -53,7 +53,7 @@ public:
     static constexpr float EDGE[5] = {0.2f, 0.4f, 0.6f, 0.8f, 0.9f};
     static constexpr float MID[6] = {0.1f, 0.3f, 0.5f, 0.7f, 0.85f, 0.95f};
     double cn[6], cy[6];
-    struct Iter { double ms; int tok; };
+    struct Iter { double cost; int tok; bool estimated; };
     std::deque<Iter> win;
     int plain_left = 0, P = 8;
     bool probing = false;
@@ -130,16 +130,21 @@ public:
         return true;
     }
 
-    void note_iter(double ms, int ntok, bool is_spec) {
-        if (!cfg.adaptive || cfg.cut >= 0 || !is_spec) return;
-        win.push_back({ms, ntok});
+    void note_iter(double ms, int ntok, int offload_rows) {
+        if (!cfg.adaptive || cfg.cut >= 0) return;
+        // Include one draft per attempt, even after a rejection.
+        const bool estimate = offload_rows > 0;
+        if (!win.empty() && win.back().estimated != estimate) win.clear();
+        const double plain = estimate ? 1.0 : tp;
+        const double cost = estimate ? dfly_hybrid_units(offload_rows) / (dfly_hybrid_root - 1.0) : ms;
+        win.push_back({cost, ntok, estimate});
         while (win.size() > 8) win.pop_front();
         const int n = (int)win.size();
-        if (n < 3 || tp <= 0) return;
+        if (n < 3 || plain <= 0) return;
         double sm = 0, st = 0;
-        for (auto& w : win) { sm += w.ms; st += w.tok; }
+        for (auto& w : win) { sm += w.cost; st += w.tok; }
         const double ratio = sm / st;
-        const double thr = tp * (n < 5 ? 1.25 : 1.0);
+        const double thr = plain * (n < 5 ? 1.25 : 1.0);
         if (ratio > thr) {
             ++S.backoffs;
             plain_left = P;
@@ -147,7 +152,7 @@ public:
             P = std::min(P * 2, 256);
             win.clear();
             probing = false;
-        } else if (n >= 8 && ratio < 0.9 * tp) {
+        } else if (n >= 8 && ratio < 0.9 * plain) {
             P = 8;
         }
     }
@@ -174,13 +179,30 @@ public:
         int x = sample_host_row0(samp, tok, rng);
         if (limit <= 0 || !push_emit(x)) { made_out = made; return fwd; }
         auto pcal_fn = [this](float c) { return pcal(c); };
+        const bool offload = !prob_mode && cfg.adaptive && cfg.cut < 0 && !cfg.check &&
+                             d.is_v21 && d.slots.first == 0 && r.g.is_gguf && r.g.gguf.quant_label == "IQ2_CH" &&
+                             r.gguf_exp && r.gguf_exp->active() && r.gguf_exp->ssd_experts() == 0 &&
+                             r.gguf_exp->vram_slots() * 10 < 7 * 41 * 512 && dev_caps().is_bmg;
         const bool clamp32 = std::getenv("HY4S_CLAMP32") && std::getenv("HY4S_CLAMP32")[0] == '1';
         for (;;) {
             const int a = (int)tok.size() - 1;
             fwd = a;
             if (a + 2 >= max_ctx) { finish = "length"; break; }
             const double ti0 = now_s();
+            // In GGUF service the very first observation may include capture of
+            // the per-layer graphs. Keep it in request timing and skip the EMA update.
+            const uint64_t captures = r.graph_captures;
             int Kd = cfg.K;
+            SyGgufExperts* adaptive = !cfg.check && !r.dump && !r.tap && r.force_route_dir.empty()
+                                      ? r.gguf_exp : nullptr;
+            // Never verify a row using the cache placement from before its promotion boundary.
+            if (adaptive && adaptive->verify_room() == 1) Kd = 0;
+            if (offload) {
+                // The root emits a token too. Do not draft past the
+                // emission limit or a cache placement change.
+                Kd = std::min(Kd, limit - made - 1);
+                if (adaptive) Kd = std::min(Kd, adaptive->verify_room() - 1);
+            }
             if (a + Kd + 2 >= max_ctx) Kd = max_ctx - a - 3;
             if (clamp32 && !cfg.check && r.vcache && r.vcache->adaptive()) {
                 const int next_b = ((a >> 5) + 1) << 5;
@@ -192,7 +214,7 @@ public:
                 int nx = 0;
                 if (!plain_step(tok, a, nx, err, samp, rng)) { finish = "error"; break; }
                 const double dt = (now_s() - ti0) * 1000.0;
-                tp = tp > 0 ? 0.8 * tp + 0.2 * dt : dt;
+                if (!r.gguf_exp || captures == r.graph_captures) tp = tp > 0 ? 0.8 * tp + 0.2 * dt : dt;
                 S.t_plain += dt;
                 ++S.plain_iters;
                 fwd = a + 1;
@@ -202,9 +224,10 @@ public:
             }
             // Draft (Tree-8 + Early-Exit + Probabilistic-aware)
             const double td0 = now_s();
+            if (offload && r.gguf_engram_ready) r.gguf_eng.advise_anchor(tok.data(), a);
             TreeSpec tr;
             const float ecut = (cfg.adaptive && cfg.cut < 0) ? cfg.early_cut : 0.f;
-            if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree, pcal_fn)) {
+            if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree, pcal_fn, offload)) {
                 finish = "error";
                 err = "draft failed";
                 break;
@@ -212,8 +235,9 @@ public:
             const double tdraft = (now_s() - td0) * 1000.0;
             S.t_draft += tdraft;
             S.drafted += (tr.M - 1);
-            int T = choose_m(tr);
+            int T = offload ? tr.M : choose_m(tr);
             if (T > tr.M) T = tr.M;
+            if (adaptive) T = std::min(T, adaptive->verify_room());
             tr.M = T;
             const int Kp = T - 1;
             if (Kp <= 0) {
@@ -221,12 +245,12 @@ public:
                 const double tq0 = now_s();
                 if (!plain_step(tok, a, nx, err, samp, rng)) { finish = "error"; break; }
                 const double dtp = (now_s() - tq0) * 1000.0;
-                tp = tp > 0 ? 0.8 * tp + 0.2 * dtp : dtp;
+                if (!r.gguf_exp || captures == r.graph_captures) tp = tp > 0 ? 0.8 * tp + 0.2 * dtp : dtp;
                 S.t_plain += dtp;
                 ++S.plain_after_draft;
                 fwd = a + 1;
                 ++S.hist[0];
-                note_iter((now_s() - ti0) * 1000.0, 1, true);
+                note_iter((now_s() - ti0) * 1000.0, 1, offload ? 1 : 0);
                 S.t_spec_total += (now_s() - ti0) * 1000.0;
                 ++S.spec_iters;
                 if (!cfg.check) r.commit_vram_adapt(1, a + 1);
@@ -247,6 +271,7 @@ public:
             std::vector<std::pair<std::string, std::vector<float>>> wtap;
             const bool dfly_cap_saved = r.dfly_cap;
             if (cfg.check && !prob_mode) r.tap = &wtap;
+            if (adaptive) adaptive->begin_verify(T);
             if (!is_branched) {
                 for (int i = 1; i < T; ++i) tok.push_back(tr.tok[i]);
                 if (!r.forward_chunk(tok.data(), a, T, err, nullptr)) { finish = "error"; break; }
@@ -408,15 +433,18 @@ public:
 
             tok.resize((size_t)a + 1);
             fwd = a + 1 + n;
+            const int made_before = made;
             bool alive = true;
             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
-            if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), a + 1 + n);
+            if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), static_cast<int>(tok.size()));
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int)tok.size());
             const double itms = (now_s() - ti0) * 1000.0;
             S.t_spec_total += itms;
-            note_iter(itms, n + 1, true);
-            if (!cfg.check) r.commit_vram_adapt_path(path, n + 1, a + n + 1);
+            note_iter(itms, n + 1, offload ? T : 0);
+            // A stop token or output limit can end a window before its bonus token.
+            const int committed = adaptive ? made - made_before : n + 1;
+            if (!cfg.check) r.commit_vram_adapt_path(path, committed, a + committed);
             if (!alive) break;
         }
         made_out = made;
