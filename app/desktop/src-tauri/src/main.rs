@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod updater;
+mod tray;
+mod update_recovery;
 mod desktoplog;
 mod identity;
 mod recovery;
@@ -1076,6 +1078,21 @@ fn main() {
     // log, a crash file and a message box instead of a process that is gone with 0xc0000409 and nothing else (Linux: supervisor.rs).
     #[cfg(not(target_os = "linux"))]
     desktoplog::init_startup(self_test_path(&args).is_none());
+    if let Some(wanted) = args.iter().find_map(|a|a.strip_prefix("--restore-previous=")) {
+        let result=update_recovery::run(&desktoplog::data_dir().join("app-recovery"),env!("CARGO_PKG_VERSION"),wanted);
+        let message=result.as_ref().map(|_|"App-only recovery handed off. Reopen Strata and check the installed version.").unwrap_or_else(|e|e.as_str());
+        println!("{message}");
+        #[cfg(windows)]
+        desktoplog::show_error(message);
+        std::process::exit(if result.is_ok() {0} else {1});
+    }
+    if args.iter().any(|a| a == "--recovery-status") {
+        let report = update_recovery::report(&desktoplog::data_dir().join("app-recovery"), env!("CARGO_PKG_VERSION"));
+        println!("{}", report);
+        #[cfg(windows)]
+        desktoplog::show_error(&report.to_string());
+        return;
+    }
     contain_app();
     if let Some(path) = self_test_path(&args) {
         let code = run_self_test(&path);
@@ -1163,21 +1180,14 @@ fn run_embedded() {
                 kill_host(&handle);
                 desktoplog::startup_failed(&format!("the Strata window could not be opened: {e}"))
             }
+            tray::setup(app.handle(), port);
             Ok(())
         })
         .on_window_event(|window, event| {
-            // "Minimise to tray" (Settings, off by default): closing the main window hides it and keeps Strata running in the tray; Quit in the
-            // tray menu ends it (#3477). If no tray could be made the window closes as before.
+            tray::window_event(window, event);
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
-                    let prefs = shell::read_prefs();
-                    if prefs.tray {
-                        api.prevent_close();
-                        shell::hide_to_tray(&window.app_handle().clone(), &prefs.language);
-                        if !shell::tray_exists(&window.app_handle().clone()) {
-                            let _ = window.destroy();
-                        }
-                    }
+                if window.label() == "main" && shell::read_prefs().tray && tray::hide(window.app_handle()) {
+                    api.prevent_close();
                 }
             }
             // Helper windows are independent reading surfaces. Closing one must
@@ -1190,6 +1200,8 @@ fn run_embedded() {
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| desktoplog::startup_failed(&format!("the Strata application could not be built: {e}")))
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event { shell::show_main(app); }
             if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
                 stop_host(app);
             }
@@ -1224,7 +1236,11 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
         "try { Object.defineProperty(Document.prototype, 'startViewTransition', { value: undefined, configurable: true, writable: true }); } catch (e) {}",
     );
     #[cfg_attr(windows, allow(unused_variables))]
-    let window = builder.build()?;
+    let window = builder.on_page_load(|_, load| {
+        if let Some(log) = desktoplog::run_log() {
+            log.line("shell", &format!("main document {:?}", load.event()));
+        }
+    }).build()?;
     #[cfg(not(windows))]
     {
         let target = window.clone();
@@ -1272,7 +1288,7 @@ fn on_renderer_failure(origin: String, failure: recovery::Failure, detail: Strin
     };
     match plan {
         recovery::Plan::Ignore => {}
-        recovery::Plan::Stop => say("the page's renderer failed again within two minutes of two recoveries; the window is left as it is (Reload in the page loads it again)"),
+        recovery::Plan::Stop => say("the renderer failed after two recoveries. Automatic recovery stopped. Choose Reload window in the tray or native menu"),
         recovery::Plan::Reload { attempt, url } => {
             say(&format!("loading the page again (recovery {attempt}): {url}"));
             std::thread::spawn(move || {
@@ -1444,6 +1460,22 @@ fn drop_script(files_json: &str) -> String {
 #[cfg(not(windows))]
 fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths: Vec<String>) {
     std::thread::spawn(move || {
+        // Keep multi-GB weights out of the attachment bridge. Only the local
+        // import screen receives this path. Its scan is read-only until review.
+        if let [path] = paths.as_slice() {
+            let file = std::path::Path::new(path);
+            let model = file.extension().and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("gguf") || s.eq_ignore_ascii_case("strata"));
+            if model || file.is_dir() {
+                let value = serde_json::json!(path);
+                let _ = window.eval(&format!(
+                    r#"if (location.origin === 'http://127.0.0.1:{port}' && ['#/models/local-import','#/models/local-builds','#/models/local'].includes(location.hash.split('?')[0])) {{
+                        window.dispatchEvent(new CustomEvent('strata:model-drop', {{detail: {value}}}));
+                    }}"#
+                ));
+                return;
+            }
+        }
         let body = serde_json::json!({ "paths": paths }).to_string();
         let answer = http_request_body(
             "POST",
@@ -1523,9 +1555,12 @@ fn run_window_process() -> ! {
                     eprintln!("[strata] the app updater could not be registered with the host: {e}");
                 }
             }
-            open_window(app, port, &token)
+            open_window(app, port, &token)?;
+            tray::setup(app.handle(), port);
+            Ok(())
         })
         .on_window_event(|window, event| {
+            tray::window_event(window, event);
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
                 window.app_handle().exit(0);
             }

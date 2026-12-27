@@ -23,6 +23,7 @@ use crate::renderer_choice::WindowDrawing;
 pub struct Prefs {
     pub port: u16,
     pub tray: bool,
+    pub minimize: bool,
     pub language: String,
     pub window_drawing: WindowDrawing,
     pub window_drawing_fallback: bool,
@@ -33,6 +34,7 @@ impl Default for Prefs {
         Prefs {
             port: 0,
             tray: false,
+            minimize: true,
             language: "en".into(),
             window_drawing: WindowDrawing::Auto,
             window_drawing_fallback: false,
@@ -66,7 +68,8 @@ pub fn parse_prefs(text: &str) -> Prefs {
         .get("windowDrawingFallback")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Prefs { port, tray, language, window_drawing, window_drawing_fallback }
+    let minimize = value.get("minimize").and_then(Value::as_bool).unwrap_or(true);
+    Prefs { port, tray, minimize, language, window_drawing, window_drawing_fallback }
 }
 
 pub fn read_prefs() -> Prefs {
@@ -232,14 +235,10 @@ pub fn tray_labels(language: &str) -> (&'static str, &'static str, &'static str)
     }
 }
 
-#[cfg(not(target_os = "linux"))]
 mod native {
-    use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     use tauri::{AppHandle, Manager};
+    #[cfg(not(target_os = "linux"))]
     use tauri_plugin_notification::NotificationExt;
-
-    const TRAY_ID: &str = "strata-tray";
 
     #[cfg(windows)]
     fn set_webview_memory_low(window: &tauri::WebviewWindow, low: bool) {
@@ -272,50 +271,15 @@ mod native {
         }
     }
 
-    /// Hide the window and keep Strata running in the tray (made on the first need, with the menu in the app's language).
-    pub fn hide_to_tray(app: &AppHandle, language: &str) {
-        if app.tray_by_id(TRAY_ID).is_none() {
-            let (open, quit, tip) = super::tray_labels(language);
-            let built = (|| -> tauri::Result<()> {
-                let open_item = MenuItem::with_id(app, "open", open, true, None::<&str>)?;
-                let quit_item = MenuItem::with_id(app, "quit", quit, true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
-                let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-                    .tooltip(tip)
-                    .menu(&menu)
-                    .show_menu_on_left_click(false)
-                    .on_menu_event(|app, event| match event.id().as_ref() {
-                        "open" => show_main(app),
-                        "quit" => app.exit(0),
-                        _ => {}
-                    })
-                    .on_tray_icon_event(|tray, event| {
-                        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                            show_main(tray.app_handle());
-                        }
-                    });
-                if let Some(icon) = app.default_window_icon() {
-                    builder = builder.icon(icon.clone());
-                }
-                builder.build(app)?;
-                Ok(())
-            })();
-            if built.is_err() {
-                // No tray could be made (a desktop without one): do not hide a window nobody could bring back.
-                return;
-            }
-        }
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.hide();
-            #[cfg(windows)]
-            set_webview_memory_low(&window, true);
-        }
+    pub fn hide_main(app: &AppHandle) -> bool {
+        let Some(window) = app.get_webview_window("main") else { return false; };
+        if window.hide().is_err() { return false; }
+        #[cfg(windows)]
+        set_webview_memory_low(&window, true);
+        true
     }
 
-    pub fn tray_exists(app: &AppHandle) -> bool {
-        app.tray_by_id(TRAY_ID).is_some()
-    }
-
+    #[cfg(not(target_os = "linux"))]
     /// Show a desktop notification; a hidden or minimised window also asks for attention (the taskbar button flashes).
     pub fn notify(app: &AppHandle, title: &str, body: &str) -> bool {
         if title.is_empty() {
@@ -332,7 +296,8 @@ mod native {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use native::{hide_to_tray, notify, show_main, tray_exists};
+pub use native::notify;
+pub use native::{hide_main, show_main};
 
 /// Pure formatting helpers for OS login autostart entries (tested without touching the host machine).
 pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {
