@@ -2403,7 +2403,8 @@ int run_impl(int argc, char** argv) {
                     std::fprintf(stderr, "\nhy4_flash: --draft %s: %s\n", draft_kind, derr.c_str());
                     return 2;
                 }
-                fo.draft_vram_reserve = 0;
+                // Drafter weights are loaded, but dfly_rt.bind() still allocates capture/draft KV scratch after first prefill.
+                fo.draft_vram_reserve = 256ull << 20;
                 if (!draft_max_explicit && dfly_rt.drafter.schema_version() >= 2) {
                     draft_max = DflyDrafter::kMaxK;
                 }

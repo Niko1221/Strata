@@ -1288,8 +1288,8 @@ bool room_for(std::size_t bytes, std::size_t extra_reserve = 0, std::size_t head
     const std::size_t headroom = headroom_override > 0
         ? headroom_override
         : (extra_reserve > 0
-            ? (total_b <= (std::size_t(18) << 30)
-                   ? (std::size_t(2048) << 20)
+            ? (total_b <= (std::size_t(13) << 30)
+                   ? (std::size_t(2560) << 20)
                    : std::min<std::size_t>((std::size_t) 3584 << 20,
                                            std::max<std::size_t>((std::size_t) 3072 << 20, total_b / 8)))
             : ((std::size_t) 5 << 30));
@@ -3641,8 +3641,8 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                     ? (extra_reserve > 0 ? (da_on_t ? (std::size_t(1536) << 20) : (std::size_t(2560) << 20))
                                          : (std::size_t(3950) << 20))
                     : (eff_extra > 0
-                           ? (total_b <= (std::size_t(18) << 30)
-                                  ? (std::size_t(2048) << 20)
+                           ? (total_b <= (std::size_t(13) << 30)
+                                  ? (std::size_t(2560) << 20)
                                   : ((prefill_borrow_on() && da_on_t)
                                          ? (std::size_t(2048) << 20)
                                          : std::min<std::size_t>((std::size_t) 3584 << 20,
