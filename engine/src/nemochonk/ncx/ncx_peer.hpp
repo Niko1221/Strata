@@ -55,6 +55,7 @@ public:
     bool p2p() const { return p2p_; }
     int dev0() const { return dev0_; }
     int dev1() const { return dev1_; }
+    int tmax() const { return tmax_; }
     uint64_t shard_bytes(int r) const { return shard_bytes_[r]; }
     double peer_wait_ms() const { return 0; }
 
@@ -67,6 +68,9 @@ public:
     // 3) on st0 when the routed output is needed: wait for the peer rows and combine (bit-identical order to the single GPU path)
     void finish(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                 cudaStream_t st0);
+    // ---- super-batch FP64 accumulation (prefill_super): double-buffered slice <= tmax() overlapped with GPU0 ----
+    void start_slice(int moe_slot, int tc, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0, int buf = 0);
+    void finish_slice_f64(int moe_slot, int tc, const int32_t* d_ids0, const float* d_wts0, double* d_zacc0, cudaStream_t st0, int buf = 0);
 
     // ---- direct mode (decode, T <= 8): no events, no host calls per layer. The two cards hand over through a mailbox in pinned
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
@@ -78,6 +82,9 @@ public:
 
 private:
     bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
+    void dispatch_slice(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0, int buf = 0);
+    const __nv_bfloat16* last_lat0_ = nullptr;
+    float last_clamp_ = 0.0f;
     bool direct_ = true, timing_ = false;
     cudaEvent_t tev_[2][64] = {}, tev1_[2][64] = {};
     void* mb_ = nullptr;          // Mailbox in pinned host memory
@@ -99,13 +106,14 @@ private:
     uint8_t* d_sec0_ = nullptr;
     ExpDesc* d_tab0_ = nullptr;
     uint8_t* d_own1_ = nullptr;  // [n_moe * n_exp] 1 = peer owns it
-    float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768]
+    float* d_yp0_[2] = {nullptr, nullptr};  // double-buffered peer rows landing buffer [T*10, 768]
     cudaStream_t s0c_ = nullptr; // dev0 copy stream (staged return path)
-    // staging (no P2P)
-    uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
-    float* h_ret_ = nullptr;     // [T*10, 768]
-    cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
-    bool merge_recorded_ = false;
+    // staging (no P2P, double-buffered)
+    uint8_t* h_disp_[2] = {nullptr, nullptr};  // [T*10 ids | T*768 bf16]
+    float* h_ret_[2] = {nullptr, nullptr};     // [T*10, 768]
+    cudaEvent_t ev_in_[2] = {nullptr, nullptr}, ev_out_[2] = {nullptr, nullptr};
+    cudaEvent_t ev_yp_[2] = {nullptr, nullptr}, ev_merge_[2] = {nullptr, nullptr};
+    bool merge_recorded_[2] = {false, false};
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
 };

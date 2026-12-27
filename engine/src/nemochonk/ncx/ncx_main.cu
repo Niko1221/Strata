@@ -2220,14 +2220,15 @@ void Engine::alloc_row_scratch(size_t T) {
         // When shortcut_overlap is off (or in pp_begin where T > 8), mixer + shared/dense intermediates and routed-expert
         // intermediates never execute concurrently on `st`. Note xs.y stays outside the alias on steady decode scratch so
         // pp.early can hold resident outputs across the mixer; inside pp_begin (pp.early == false) xs.y aliases too.
-        if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+        const bool alias_xs_y = pp_aliasing && !peer;
+        if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t after_perm = arena_used;
         arena_used = mix_ffn_base;
         xs.h = skip_xs_ha ? nullptr : dalloc<float>(T * TOPK * IDIM);
         xs.a = xs.h;
         xs.aq = dalloc<int8_t>((size_t)T * TOPK * aq_stride);
         xs.as = dalloc<float>((size_t)T * TOPK * 32);
-        if (pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+        if (alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         const size_t exp_end = arena_used;
         if (exp_end > mix_ffn_end) {
             // Re-place the small permanent buffers above max(mix_ffn_end, exp_end) so they never overlap xs.*.
@@ -2240,7 +2241,7 @@ void Engine::alloc_row_scratch(size_t T) {
             d_znorm = dalloc<bf16>(T * LAT);
             xs.zp = dalloc<float>(T * LAT);
             xs.zh = dalloc<float>(T * LAT);
-            if (!pp_aliasing) xs.y = dalloc<float>(T * TOPK * LAT);
+            if (!alias_xs_y) xs.y = dalloc<float>(T * TOPK * LAT);
         } else {
             arena_used = after_perm;
         }
@@ -3227,7 +3228,7 @@ void Engine::setup_experts() {
     {
         const char* kh = std::getenv("NCX_KEEP_HOMELESS");
         keep_homeless = kh ? (std::atoi(kh) != 0)
-                           : (!peer && (tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
+                           : ((tier.pin_bytes + tier.pageable_bytes < n4_local) && tier.nhot > 64);
     }
     const int hot_slots = tier.nhot;
     const int n_seed = std::min(hot_slots, (int)order.size());
@@ -3416,7 +3417,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
         ? std::min((double)arch.vram_bytes / 1073741824.0, vram_cap_gib)
         : (double)arch.vram_bytes / 1073741824.0;
     if (!std::getenv("NCX_PP_CHUNK") && eff_vram_gib < 7.5) return tmax;
-    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || peer || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
+    if (tmax <= 8 || !pp_cls_ok("NCX_PP_CHUNK") || tier.full || !taps_dir.empty() || sub_cb || tier.nhot_active < 8) return tmax;
     if (n_tokens <= tmax && pp_max <= tmax) return tmax;
     if (n_tokens < 2048 && n_tokens <= tmax) return tmax;
     const bool small_vram = eff_vram_gib < 10.5;
@@ -3539,7 +3540,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                 const size_t g = m * NEXP + (size_t)e;
                 ncx::ExpDesc d = h_tab_meta[g];
                 const int r = tier.res[g];
-                if (r >= 0 && r < tier.nhot_active) {
+                if (peer && peer_own1[g]) {
+                    d.base = nullptr;
+                } else if (r >= 0 && r < tier.nhot_active) {
                     d.base = tier.d_pool + tier.slot_off[(size_t)r];
                 } else {
                     d.base = nullptr;
@@ -3940,6 +3943,31 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             continue;
         }
         // MoE layer: B1 = router + down + mixer for all S chunks in exact sequential order
+        int peer_sent = 0, peer_done = 0, peer_head = 0, peer_tail = 0, peer_inflight = 0, zacc_ready = 0;
+        int peer_tc[2] = {0, 0};
+        const int peer_step = peer ? peer->tmax() : 0;
+        auto peer_fill = [&](int avail_tokens) {
+            if (!peer) return;
+            while (peer_inflight < 2 && peer_sent < avail_tokens) {
+                const int tc = std::min(peer_step, avail_tokens - peer_sent);
+                peer->start_slice(l.moe_slot, tc, d_lm_ids + (size_t)peer_sent * TOPK, d_lm_latent + (size_t)peer_sent * LAT, CLAMP, st, peer_tail);
+                peer_tc[peer_tail] = tc;
+                peer_sent += tc;
+                peer_tail = 1 - peer_tail;
+                ++peer_inflight;
+            }
+        };
+        auto peer_drain_one = [&]() {
+            if (!peer || peer_inflight == 0) return;
+            const int tc = peer_tc[peer_head];
+            if (peer_done + tc > zacc_ready) return;
+            peer->finish_slice_f64(l.moe_slot, tc, d_lm_ids + (size_t)peer_done * TOPK, d_lm_wts + (size_t)peer_done * TOPK,
+                                   d_lm_zacc + (size_t)peer_done * LAT, st, peer_head);
+            peer_done += tc;
+            peer_head = 1 - peer_head;
+            --peer_inflight;
+            peer_fill(M_tot);
+        };
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
@@ -3948,6 +3976,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
             nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            // Early B1 dispatch: start GPU1 double-buffered slices while GPU0 runs B1 mixers!
+            peer_fill(off + Tc);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                 if (l.mixer == 1) {
@@ -3969,6 +3999,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         }
 #endif
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
+        peer_fill(M_tot);
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
             const int Tc = chunks[(size_t)c].len;
@@ -3977,6 +4008,9 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             ncx::launch_expert_pairs(d_tab_res, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
             ncx::launch_expert_combine_accum_f64(d_tab_res, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
                                                  Tc, TOPK, d_lm_zacc + (size_t)off * LAT, true, st);
+            zacc_ready = off + Tc;
+            peer_drain_one();
+            peer_drain_one();
         }
         pmark("super_res");
 #if defined(STRATA_USE_HIP)
@@ -3999,10 +4033,13 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                 ncx::launch_expert_pairs(d_tab_g, d_lm_ids + (size_t)off * TOPK, nullptr, Tc * TOPK, TOPK, CLAMP, d_e8p, xs, st);
                 ncx::launch_expert_combine_accum_f64(d_tab_g, d_lm_ids + (size_t)off * TOPK, xs.y, d_lm_wts + (size_t)off * TOPK,
                                                      Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
+                peer_drain_one();
+                peer_drain_one();
             }
             CK(cudaEventRecord(ev_comp[h], st));
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
         }
+        while (peer_inflight > 0) peer_drain_one();
         if ((size_t)NEXP > off_cnt) tier.hits += (size_t)NEXP - off_cnt;
         pmark("super_stg");
         // B3 = up projection + shared expert + wide write for all S chunks
