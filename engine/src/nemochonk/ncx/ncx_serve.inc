@@ -470,6 +470,10 @@ static std::string ncx_pct_decode(const std::string& s) {
     return o;
 }
 
+#if __cplusplus >= 202002L
+#include "ncx_cache_adapter.cuh"
+#endif
+
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024,
                          const strata::core::SessionCacheOptions* options = nullptr) {
@@ -548,82 +552,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         return acc == n10;
     };
 #if __cplusplus >= 202002L
-    struct Request {
-        const std::vector<int>& ids;
-        const std::vector<uint64_t>& hashes;
-        const std::vector<uint64_t>& sizes;
-        size_t current;
-    };
-    using Sessions = strata::core::UnifiedSessionCache<std::shared_ptr<NcxParkedConv>, Request>;
-    using View = Sessions::View;
-    std::vector<int> live_ids;
-    bool restored = false;
-    size_t restored_bytes = 0;
-    std::unique_ptr<Sessions> sessions;
-    if (options && conv_on) {
-        size_t row = 0;
-        for (const auto& l : e.L) if (l.mixer == 2) row += ncx_dsa_kv_layer_bytes(e, 1);
-        Sessions::Callbacks cb;
-        cb.slots = conv_cache_slots;
-        cb.minimum_gain = 1; // NCX accepts any checkpoint longer than the live hit.
-        cb.live = [&]() -> View {
-            if (e.pos <= 0 || live.size() < size_t(e.pos)) return {};
-            auto p = std::make_shared<NcxParkedConv>();
-            if (!imgs_at_pos(e.pos, p->imgs)) return {};
-            live_ids.assign(live.begin(), live.begin() + e.pos);
-            return {&live_ids, std::move(p)};
-        };
-        cb.same = [](View a, View b) {
-            return a.state->imgs.size() == b.state->imgs.size() &&
-                   ncx_imgs_match_live(a.state->imgs, b.state->imgs);
-        };
-        cb.supersedes = [](View fresh, View old) {
-            auto prefix = [&](size_t n) {
-                return n && n < fresh.ids->size() && n <= old.ids->size() &&
-                       ncx_lcp(*old.ids, *fresh.ids, n) == n;
-            };
-            return (prefix(old.ids->size()) || prefix(old.state->prompt_len)) &&
-                   ncx_imgs_match_live(old.state->imgs, fresh.state->imgs);
-        };
-        cb.match = [](View v, const Request& r) {
-            if (!v.state->saved_len) return r.current;
-            size_t longest = 0;
-            for (const auto& c : v.state->ckpts) {
-                const size_t n = c.toks.size();
-                if (n > longest && n < r.ids.size() && ncx_lcp(c.toks, r.ids, n) == n &&
-                    ncx_imgs_prefix_match(c.imgs, r.hashes, r.sizes)) longest = n;
-            }
-            return longest;
-        };
-        cb.measure = [row](View v) { return row * v.ids->size(); };
-        cb.metadata = [&, row](View v) {
-            const auto images = v.state->imgs.capacity() * sizeof(NcxImgSig);
-            return sizeof(NcxParkedConv) + images + (cks.size() + 1) * (sizeof(NcxCkpt) + images) +
-                   ncx_park_need_bytes(e, e.pos, live, v.state->imgs, cks) - row * v.ids->size();
-        };
-        cb.capture = [&](View v, uint8_t* kv) {
-            auto& p = *v.state;
-            p.ckpts.reserve(cks.size() + 1);
-            ncx_park_save(e, p, live, p.imgs, cks, kv);
-            p.prompt_len = live_prompt_len > 0 && live_prompt_len <= p.saved_len ? live_prompt_len : p.saved_len;
-            return true;
-        };
-        cb.restore = [&](View v, const uint8_t* kv) {
-            restored = false;
-            for (const auto& c : v.state->ckpts) {
-                if (c.toks.size() != v.matched) continue;
-                restored = ncx_park_restore(e, *v.state, c, restored_bytes, kv);
-                break;
-            }
-        };
-        strata::core::SessionFileIdentity identity;
-        identity.model = std::hash<std::string>{}(e.pack.path) ^ e.pack.size;
-        identity.config = e.max_ctx;
-        sessions = std::make_unique<Sessions>(*options, identity, std::move(cb),
-            [row, type=uint64_t(e.kv_type)](const auto& p) {
-                return strata::core::SessionLayout{row, type, uint64_t(p->saved_len), uint64_t(p->mtp_w)};
-            }, strata::core::probe_host_ram_budget, conv_min_tokens);
-    }
+    std::unique_ptr<NcxCacheAdapter> sessions;
+    if (options && conv_on)
+        sessions = std::make_unique<NcxCacheAdapter>(*options, conv_cache_slots, conv_min_tokens,
+                                                     e, live, cks, live_prompt_len, imgs_at_pos);
 #endif
     auto park_live = [&](const NcxParkedConv* protect = nullptr) {
         if (!conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
@@ -799,8 +731,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         int reused = 0;
         const NcxCkpt* best = nullptr;
 #if __cplusplus >= 202002L
-        Sessions::Selection selection;
-        std::shared_ptr<NcxParkedConv> incoming;
+        NcxCacheAdapter::Hit incoming;
 #endif
         NcxParkedConv* best_parked = nullptr;
         const NcxCkpt* best_parked_ckpt = nullptr;
@@ -828,13 +759,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
 #if __cplusplus >= 202002L
             if (sessions) {
-                selection = sessions->select({ids, req_img_h, req_img_b, best ? best->toks.size() : 0});
-                if (selection) {
-                    incoming = selection.state();
-                    best_parked = incoming.get();
-                    for (const auto& c : incoming->ckpts)
-                        if (c.toks.size() == selection.matched()) { best_parked_ckpt = &c; break; }
-                }
+                incoming = sessions->select(ids, req_img_h, req_img_b, best);
+                best_parked = incoming.snapshot();
+                best_parked_ckpt = incoming.matched();
             } else
 #endif
             if (conv_on) {
@@ -907,22 +834,19 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;
         if (use_parked) {
+            if (!options) {
+                best_parked->used = ++park_clock;
+                park_live(best_parked);
+            }
             if (!best_parked_ckpt->mtp_ok) mtp_live = false;
             have_prev = true;
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
-            bool ok;
+            const bool ok =
 #if __cplusplus >= 202002L
-            if (sessions) {
-                ok = sessions->commit(std::move(selection), true) && restored;
-                h2d_bytes = restored_bytes;
-            } else
+                sessions ? sessions->restore(incoming, h2d_bytes) :
 #endif
-            {
-                best_parked->used = ++park_clock;
-                park_live(best_parked);
-                ok = ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes);
-            }
+                ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes);
             if (!ok) {
                 e.reset();
                 e.mtp.reset_ring(0);
@@ -947,7 +871,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 }
             }
 #if __cplusplus >= 202002L
-            incoming.reset();
+            incoming = {};
 #endif
             while ((int)cks.size() > max_ckpts) {
                 size_t v = 0;
