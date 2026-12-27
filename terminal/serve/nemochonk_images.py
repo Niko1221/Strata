@@ -94,6 +94,15 @@ def _cells(side: int) -> int:
     return (side - 1) // CELL + 1 if side >= 1 else 1
 
 
+def cap_side(data: bytes, side: int) -> bytes:
+    """The picture with its longer side shrunk to `side` pixels (the run config's nemochonk_image_max_side); unchanged when smaller or 0."""
+    w, h = image_size(data) if side else (0, 0)
+    if max(w, h) <= side:
+        return data
+    from serve import inkling_kind
+    return inkling_kind.cap_picture(data, max(1, round(w * side / max(w, h))) * max(1, round(h * side / max(w, h))))[0]
+
+
 def grid(width: int, height: int, max_side: int = MAX_SIDE) -> tuple[int, int]:
     """(gh, gw): the merged grid ncx encodes a width x height picture to (ncx_load_image_rgb, then NcxVision::encode: grid = size / 28)."""
     ww, hh = float(width), float(height)

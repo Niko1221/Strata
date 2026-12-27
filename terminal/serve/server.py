@@ -9247,6 +9247,8 @@ class Service:
                     data, note = inkling_kind.cap_picture(data, _cap, cpu=_cpu)
                     if note:
                         print(f"[strata] {note}", flush=True)
+                if getattr(self, "nemochonk", False):
+                    data = nemochonk_images.cap_side(data, getattr(self, "nemochonk_image_max_side", 0))
                 if self.inkling:
                     sizes.append(inkling_kind.picture_pixels(data))
                 return data
@@ -15002,6 +15004,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             print(f"[strata] Ling-3.2-Air: thinking is {ling32_kind.thinking_default(cfg)} for requests that name none", flush=True)
         elif svc.nemochonk:
             svc._force_text = nemochonk_dialect.force_text
+            svc.nemochonk_image_max_side = int(cfg.get("nemochonk_image_max_side") or 0)   # 0: only the engine's own 1540
             nemochonk_dialect.set_default(nemochonk_kind.default_effort(cfg))   # the run config's `reasoning_effort` (low / high / max / none), high by default; a request's own wins
             print(f"[strata] NemoChonk-Nano-95B-A7B: reasoning effort is {nemochonk_kind.default_effort(cfg)} for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says", flush=True)
         elif svc.muse:

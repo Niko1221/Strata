@@ -260,5 +260,18 @@ class ServeWithTheNcxEngine(unittest.TestCase):
             self.assertIn("[IMG_END]frame2:[IMG]", text)
 
 
+class CapSide(unittest.TestCase):
+    def test_only_a_longer_side_over_the_cap_is_shrunk(self):
+        try:
+            import PIL  # noqa: F401 - without Pillow the picture goes on at its own size
+        except ImportError:
+            self.skipTest("Pillow is not installed")
+        small = png(640, 360)
+        self.assertIs(NI.cap_side(small, 1024), small)
+        big = png(1920, 1080)
+        self.assertIs(NI.cap_side(big, 0), big)
+        self.assertEqual(NI.image_size(NI.cap_side(big, 1024)), (1024, 576))
+
+
 if __name__ == "__main__":
     unittest.main()
