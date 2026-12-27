@@ -585,7 +585,7 @@ __global__ void k_argmax(const float* __restrict__ logits, int V, int32_t* __res
         float b2 = sv[0]; int i2 = si[0];
         for (int q = 1; q < (int)(blockDim.x >> 5); ++q)
             if (sv[q] > b2 || (sv[q] == b2 && si[q] < i2)) { b2 = sv[q]; i2 = si[q]; }
-        *out = i2;
+        *out = (b2 == -3.0e38f && V > 0 && !isfinite(logits[0])) ? -1 : i2;
     }
 }
 

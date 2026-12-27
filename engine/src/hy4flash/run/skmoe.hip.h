@@ -1497,6 +1497,12 @@ inline int& moe_dec_max_m() {
 }
 }
 
+#if !HY4_CUDA
+}  // namespace hy4
+#include "hy4_wmma128_gguf.hip.h"
+namespace hy4 {
+#endif
+
 inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const int32_t* topk_idx, const float* topk_w,
                             float* z_out, int M, void* ws, __half* z_out_h = nullptr);
 
@@ -1590,6 +1596,14 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
             };
             auto launch_pf_large = [&](int gy, int tokens_per_item, const int* wl_e, const int* wl_ty, const int* wcnt_p) {
 #if !HY4_CUDA
+                // HIP v2 (Stage H1): Pipelined BM=128xBN=128xBK=64 FP16 WMMA on RDNA4/RDNA3/RDNA3.5 (88.7-103.3 TF/s)
+                // and BM=64xBN=64xBK=32 v_dot4_i32_i8 (sdot4) on RDNA2 (zero WMMA!).
+                if (hipv2::wmma128::moe_pf_wmma128_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, gy, w.h2, w.y)) {
+                    tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.pf_bm64_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+                    return;
+                }
                 if (tun.pf_moe_bm == 64 && (tun.use_wmma_g12 || tun.use_wmma_g11_rdna3 || tun.use_wmma_g11_rdna35)) {
                     const dim3 gpf(MOE_D / 64, gy, tokens_per_item / 64);
                     tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
@@ -1611,7 +1625,20 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
                 launch_pf_bm32(gy, tokens_per_item / 32, wl_e, wl_ty, wcnt_p);
             };
             launch_pf_bm32(g16, 1, w.wl16, (const int*)nullptr, w.wcnt + 0);
+#if !HY4_CUDA
+            if (g32 > 0) {
+                if (arch != gq::HipArch::Rdna2 && gq::gq_wmma_env_enabled() &&
+                    hipv2::wmma128::moe_pf_wmma128_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl32, (const int*)nullptr, w.wcnt + 1, g32, w.h2, w.y)) {
+                    tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+                } else {
+                    launch_pf_bm32(g32, 1, w.wl32, (const int*)nullptr, w.wcnt + 1);
+                }
+            }
+#else
             if (g32 > 0) launch_pf_bm32(g32, 1, w.wl32, (const int*)nullptr, w.wcnt + 1);
+#endif
             if (g64 > 0) launch_pf_large(g64, 64, w.wl64, (const int*)nullptr, w.wcnt + 2);
             if (g128 > 0) launch_pf_large(g128, 128, w.wl128_e, w.wl128_ty, w.wcnt + 3);
         }

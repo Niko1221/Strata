@@ -1104,10 +1104,8 @@ int main(int argc, char** argv) {
                     if (next == r.c.eos || s + 1 == gen) break;
                     if (!r.forward_chunk(tok.data(), (int)tok.size() - 1, 1, err)) { fprintf(stderr, "forward: %s\n", err.c_str()); return 1; }
                     r.head(1, 0);
-                    hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, r.st, r.logits, V, r.d_argmax);
-                    int32_t nx = 0;
-                    HCK(hipMemcpy(&nx, r.d_argmax, 4, hipMemcpyDeviceToHost));
-                    next = nx;
+                    next = r.argmax_logits(V);
+                    if (next < 0) { fprintf(stderr, "ab plain: nonfinite logits\n"); return 1; }
                 }
             }
             const double tp = now_s() - tp0;
@@ -1223,10 +1221,8 @@ int main(int argc, char** argv) {
                 HCK(hipMemcpy(hrow.data(), d, (size_t)V * 4, hipMemcpyDeviceToHost));
                 margs.push_back(gap2(hrow.data()));
             }
-            hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, r.st, d, V, r.d_argmax);
-            int32_t nx = 0;
-            HCK(hipMemcpy(&nx, r.d_argmax, 4, hipMemcpyDeviceToHost));
-            next = nx;
+            next = r.argmax_logits(V, d);
+            if (next < 0) { fprintf(stderr, "decode: nonfinite logits\n"); return 1; }
             times.push_back(now_s() - ts);
         }
         double td = now_s() - t1;

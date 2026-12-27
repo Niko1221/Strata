@@ -42,20 +42,40 @@ using f8_t  = wmma128::f8_t;
 // =================================================================================================
 
 // RDNA4 (gfx1200/gfx1201) WMMA Indexer Scorer: 256 threads (4 tok-waves x 2 key-waves), 16.6 KiB LDS -> 3 CTAs/CU!
+// IS_TREE=true handles Tree-8 speculative verification with BIT-EXACT same WMMA arithmetic as IS_TREE=false!
+template <bool IS_TREE = false>
 __global__ void __launch_bounds__(256, 3) k_idx_score_wmma_g12(
     const __half* __restrict__ iq, const float* __restrict__ hw,
     const __half* __restrict__ pooled, float* __restrict__ score,
     int p0, int T, int G, int ldS, float hscale,
-    const int* __restrict__ p0_dev = nullptr, const int* __restrict__ G_dev = nullptr) {
+    const int* __restrict__ p0_dev = nullptr, const int* __restrict__ G_dev = nullptr,
+    const __half* __restrict__ tmp_pooled = nullptr,
+    ::hy4::idx::IdxTree tp = {}, const ::hy4::idx::IdxTree* __restrict__ tp_dev = nullptr) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     const int G_u = G_dev ? *G_dev : G;
     const int g0 = (int)blockIdx.x * 64;
     if (g0 >= G_u) return;
     const int p0_u = p0_dev ? *p0_dev : p0;
+    const int g_base = p0_u >> 2;
     const int t0 = (int)blockIdx.y * 4;
     const int tid = (int)threadIdx.x;
-    const int t_max = min(T - 1, t0 + 3);
-    const int max_grp = (p0_u + t_max) >> 2;
+    auto grp_of = [&](int tok) -> int {
+        if constexpr (IS_TREE) {
+            const int d = (int)(tp_dev ? tp_dev->depth[tok] : tp.depth[tok]);
+            return (p0_u + d) >> 2;
+        } else {
+            return (p0_u + tok) >> 2;
+        }
+    };
+    int max_grp = 0;
+    if constexpr (IS_TREE) {
+        for (int dt = 0; dt < 4; ++dt) {
+            if (t0 + dt < T) max_grp = max(max_grp, grp_of(t0 + dt));
+        }
+    } else {
+        const int t_max = min(T - 1, t0 + 3);
+        max_grp = (p0_u + t_max) >> 2;
+    }
 
     // Causal upper-triangle fast exit: all 64 keys are strictly >= grp(t) for all 4 tokens in this CTA!
     if (g0 >= max_grp) {
@@ -80,8 +100,9 @@ __global__ void __launch_bounds__(256, 3) k_idx_score_wmma_g12(
         const int c8 = idx & 15;   // 0..15 uint4 column (8 halves each)
         const int swz = (c8 ^ (r & 7)) * 8;
         const int g = g0 + r;
+        const bool ok_g = IS_TREE ? (g < G_u && g < g_base) : (g < G_u);
         *reinterpret_cast<uint4*>(&sK[r][swz]) =
-            (g < G_u) ? *reinterpret_cast<const uint4*>(pooled + (size_t)g * 128 + c8 * 8) : z4;
+            ok_g ? *reinterpret_cast<const uint4*>(pooled + (size_t)g * 128 + c8 * 8) : z4;
     }
     if (tid < 64) {
         const int dt = tid >> 4, h = tid & 15;
@@ -127,34 +148,85 @@ __global__ void __launch_bounds__(256, 3) k_idx_score_wmma_g12(
     s0 += __shfl_xor(s0, 16, 32);
     s1 += __shfl_xor(s1, 16, 32);
 
+    const int grp = grp_of(t);
     if (hi == 0) {
-        const int grp = (p0_u + t) >> 2;
         const int g_a = g0 + 32 * wn + l16;
         const int g_b = g_a + 16;
-        if (g_a < G_u) score[(size_t)t * ldS + g_a] = (g_a < grp) ? s0 : -INFINITY;
-        if (g_b < G_u) score[(size_t)t * ldS + g_b] = (g_b < grp) ? s1 : -INFINITY;
+        if (g_a < G_u) {
+            if constexpr (!IS_TREE) score[(size_t)t * ldS + g_a] = (g_a < grp) ? s0 : -INFINITY;
+            else if (g_a >= grp) score[(size_t)t * ldS + g_a] = -INFINITY;
+            else if (g_a < g_base) score[(size_t)t * ldS + g_a] = s0;
+        }
+        if (g_b < G_u) {
+            if constexpr (!IS_TREE) score[(size_t)t * ldS + g_b] = (g_b < grp) ? s1 : -INFINITY;
+            else if (g_b >= grp) score[(size_t)t * ldS + g_b] = -INFINITY;
+            else if (g_b < g_base) score[(size_t)t * ldS + g_b] = s1;
+        }
+    }
+    // Tree tail (at most 2 groups g_base, g_base+1 per token, computed via exact same WMMA instruction!)
+    if constexpr (IS_TREE) {
+        if (wn == 0 && (g_base + 1 >= g0) && (g_base < g0 + 64)) {
+            for (int k = 0; k < 2; ++k) {
+                const int gt = g_base + k;
+                if (gt >= g0 && gt < g0 + 64 && gt < G_u && gt < grp) {
+                    const _Float16* tp_row = reinterpret_cast<const _Float16*>(tmp_pooled) + (size_t)(t * 2 + k) * 128;
+                    f8_t at = wmma128::f8_zero();
+#pragma unroll
+                    for (int kk = 0; kk < 8; ++kk) {
+                        const h8_t A = wmma128::ld_h8(q_row + kk * 16 + hi * 8);
+                        const h8_t B = wmma128::ld_h8(tp_row + kk * 16 + hi * 8);
+                        at = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(A, B, at);
+                    }
+                    float st_val = 0.f;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) st_val = fmaf(fmaxf(at[r], 0.0f), shw[wm][8 * hi + r], st_val);
+                    st_val += __shfl_xor(st_val, 16, 32);
+                    if (lane == 0) score[(size_t)t * ldS + gt] = st_val;
+                }
+            }
+        }
     }
 #else
-    (void)iq; (void)hw; (void)pooled; (void)score; (void)p0; (void)T; (void)G; (void)ldS; (void)hscale; (void)p0_dev; (void)G_dev;
+    (void)iq; (void)hw; (void)pooled; (void)score; (void)p0; (void)T; (void)G; (void)ldS; (void)hscale;
+    (void)p0_dev; (void)G_dev; (void)tmp_pooled; (void)tp; (void)tp_dev;
 #endif
 }
 
 // RDNA3 (gfx110x) & RDNA3.5 Strix Halo (gfx115x) WMMA Indexer Scorer (16.6 KiB LDS -> 3 CTAs/CU!).
+template <bool IS_TREE = false>
 __global__ void __launch_bounds__(256, 3) k_idx_score_wmma_g11(
     const __half* __restrict__ iq, const float* __restrict__ hw,
     const __half* __restrict__ pooled, float* __restrict__ score,
     int p0, int T, int G, int ldS, float hscale,
-    const int* __restrict__ p0_dev = nullptr, const int* __restrict__ G_dev = nullptr) {
+    const int* __restrict__ p0_dev = nullptr, const int* __restrict__ G_dev = nullptr,
+    const __half* __restrict__ tmp_pooled = nullptr,
+    ::hy4::idx::IdxTree tp = {}, const ::hy4::idx::IdxTree* __restrict__ tp_dev = nullptr) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
     const int G_u = G_dev ? *G_dev : G;
     const int g0 = (int)blockIdx.x * 64;
     if (g0 >= G_u) return;
     const int p0_u = p0_dev ? *p0_dev : p0;
+    const int g_base = p0_u >> 2;
     const int t0 = (int)blockIdx.y * 4;
     const int tid = (int)threadIdx.x;
-    const int t_max = min(T - 1, t0 + 3);
-    const int max_grp = (p0_u + t_max) >> 2;
+    auto grp_of = [&](int tok) -> int {
+        if constexpr (IS_TREE) {
+            const int d = (int)(tp_dev ? tp_dev->depth[tok] : tp.depth[tok]);
+            return (p0_u + d) >> 2;
+        } else {
+            return (p0_u + tok) >> 2;
+        }
+    };
+    int max_grp = 0;
+    if constexpr (IS_TREE) {
+        for (int dt = 0; dt < 4; ++dt) {
+            if (t0 + dt < T) max_grp = max(max_grp, grp_of(t0 + dt));
+        }
+    } else {
+        const int t_max = min(T - 1, t0 + 3);
+        max_grp = (p0_u + t_max) >> 2;
+    }
 
     if (g0 >= max_grp) {
         for (int idx = tid; idx < 4 * 64; idx += 256) {
@@ -174,8 +246,9 @@ __global__ void __launch_bounds__(256, 3) k_idx_score_wmma_g11(
         const int r = idx >> 4, c8 = idx & 15;
         const int swz = (c8 ^ (r & 7)) * 8;
         const int g = g0 + r;
+        const bool ok_g = IS_TREE ? (g < G_u && g < g_base) : (g < G_u);
         *reinterpret_cast<uint4*>(&sK[r][swz]) =
-            (g < G_u) ? *reinterpret_cast<const uint4*>(pooled + (size_t)g * 128 + c8 * 8) : z4;
+            ok_g ? *reinterpret_cast<const uint4*>(pooled + (size_t)g * 128 + c8 * 8) : z4;
     }
     if (tid < 64) {
         const int dt = tid >> 4, h = tid & 15;
@@ -221,32 +294,85 @@ __global__ void __launch_bounds__(256, 3) k_idx_score_wmma_g11(
     s0 += __shfl_xor(s0, 16, 32);
     s1 += __shfl_xor(s1, 16, 32);
 
+    const int grp = grp_of(t);
     if (hi == 0) {
-        const int grp = (p0_u + t) >> 2;
         const int g_a = g0 + 32 * wn + l16;
         const int g_b = g_a + 16;
-        if (g_a < G_u) score[(size_t)t * ldS + g_a] = (g_a < grp) ? s0 : -INFINITY;
-        if (g_b < G_u) score[(size_t)t * ldS + g_b] = (g_b < grp) ? s1 : -INFINITY;
+        if (g_a < G_u) {
+            if constexpr (!IS_TREE) score[(size_t)t * ldS + g_a] = (g_a < grp) ? s0 : -INFINITY;
+            else if (g_a >= grp) score[(size_t)t * ldS + g_a] = -INFINITY;
+            else if (g_a < g_base) score[(size_t)t * ldS + g_a] = s0;
+        }
+        if (g_b < G_u) {
+            if constexpr (!IS_TREE) score[(size_t)t * ldS + g_b] = (g_b < grp) ? s1 : -INFINITY;
+            else if (g_b >= grp) score[(size_t)t * ldS + g_b] = -INFINITY;
+            else if (g_b < g_base) score[(size_t)t * ldS + g_b] = s1;
+        }
+    }
+    if constexpr (IS_TREE) {
+        if (wn == 0 && (g_base + 1 >= g0) && (g_base < g0 + 64)) {
+            for (int k = 0; k < 2; ++k) {
+                const int gt = g_base + k;
+                if (gt >= g0 && gt < g0 + 64 && gt < G_u && gt < grp) {
+                    const _Float16* tp_row = reinterpret_cast<const _Float16*>(tmp_pooled) + (size_t)(t * 2 + k) * 128;
+                    f8_t at = wmma128::f8_zero();
+#pragma unroll
+                    for (int kk = 0; kk < 8; ++kk) {
+                        const h16_t A = wmma128::pack_h16(*reinterpret_cast<const uint4*>(q_row + kk * 16 + 0),
+                                                          *reinterpret_cast<const uint4*>(q_row + kk * 16 + 8));
+                        const h16_t B = wmma128::pack_h16(*reinterpret_cast<const uint4*>(tp_row + kk * 16 + 0),
+                                                          *reinterpret_cast<const uint4*>(tp_row + kk * 16 + 8));
+                        at = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, at);
+                    }
+                    float st_val = 0.f;
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) st_val = fmaf(fmaxf(at[r], 0.0f), shw[wm][2 * r + hi], st_val);
+                    st_val += __shfl_xor(st_val, 16, 32);
+                    if (lane == 0) score[(size_t)t * ldS + gt] = st_val;
+                }
+            }
+        }
     }
 #else
-    (void)iq; (void)hw; (void)pooled; (void)score; (void)p0; (void)T; (void)G; (void)ldS; (void)hscale; (void)p0_dev; (void)G_dev;
+    (void)iq; (void)hw; (void)pooled; (void)score; (void)p0; (void)T; (void)G; (void)ldS; (void)hscale;
+    (void)p0_dev; (void)G_dev; (void)tmp_pooled; (void)tp; (void)tp_dev;
 #endif
 }
 
 // RDNA2 (gfx103x, ZERO WMMA!) Tiled fdot2 Indexer Scorer sharing pooled[g0..g0+63] across BT=4 tokens (4x less DRAM BW!).
+template <bool IS_TREE = false>
 __global__ void __launch_bounds__(256) k_idx_score_fdot2_rdna2(
     const __half* __restrict__ iq, const float* __restrict__ hw,
     const __half* __restrict__ pooled, float* __restrict__ score,
     int p0, int T, int G, int ldS, float hscale,
-    const int* __restrict__ p0_dev = nullptr, const int* __restrict__ G_dev = nullptr) {
+    const int* __restrict__ p0_dev = nullptr, const int* __restrict__ G_dev = nullptr,
+    const __half* __restrict__ tmp_pooled = nullptr,
+    ::hy4::idx::IdxTree tp = {}, const ::hy4::idx::IdxTree* __restrict__ tp_dev = nullptr) {
     const int G_u = G_dev ? *G_dev : G;
     const int g0 = (int)blockIdx.x * 64;
     if (g0 >= G_u) return;
     const int p0_u = p0_dev ? *p0_dev : p0;
+    const int g_base = p0_u >> 2;
     const int t0 = (int)blockIdx.y * 4;
     const int tid = (int)threadIdx.x;
-    const int t_max = min(T - 1, t0 + 3);
-    if (g0 >= ((p0_u + t_max) >> 2)) {
+    auto grp_of = [&](int tok) -> int {
+        if constexpr (IS_TREE) {
+            const int d = (int)(tp_dev ? tp_dev->depth[tok] : tp.depth[tok]);
+            return (p0_u + d) >> 2;
+        } else {
+            return (p0_u + tok) >> 2;
+        }
+    };
+    int max_grp = 0;
+    if constexpr (IS_TREE) {
+        for (int dt = 0; dt < 4; ++dt) {
+            if (t0 + dt < T) max_grp = max(max_grp, grp_of(t0 + dt));
+        }
+    } else {
+        const int t_max = min(T - 1, t0 + 3);
+        max_grp = (p0_u + t_max) >> 2;
+    }
+    if (g0 >= max_grp) {
         for (int idx = tid; idx < 256; idx += 256) {
             const int dt = idx >> 6, dg = idx & 63;
             const int t = t0 + dt, g = g0 + dg;
@@ -263,8 +389,9 @@ __global__ void __launch_bounds__(256) k_idx_score_fdot2_rdna2(
         const int idx = tid + i * 256;
         const int r = idx >> 4, c4 = (idx & 15) * 4;
         const int g = g0 + r;
+        const bool ok_g = IS_TREE ? (g < G_u && g < g_base) : (g < G_u);
         *reinterpret_cast<uint4*>(&sK[r][c4]) =
-            (g < G_u) ? *reinterpret_cast<const uint4*>(pooled + (size_t)g * 128 + c4 * 2) : z4;
+            ok_g ? *reinterpret_cast<const uint4*>(pooled + (size_t)g * 128 + c4 * 2) : z4;
     }
     if (tid < 64) {
         const int dt = tid >> 4, h = tid & 15, t = t0 + dt;
@@ -276,12 +403,14 @@ __global__ void __launch_bounds__(256) k_idx_score_fdot2_rdna2(
     const int dg = tid & 63;  // 0..63 key
     const int t = t0 + dt, g = g0 + dg;
     if (t >= T || g >= G_u) return;
-    const int grp = (p0_u + t) >> 2;
+    const int grp = grp_of(t);
     if (g >= grp) {
         score[(size_t)t * ldS + g] = -INFINITY;
         return;
     }
-    const uint32_t* pk = &sK[dg][0];
+    const uint32_t* pk = (IS_TREE && g >= g_base)
+        ? reinterpret_cast<const uint32_t*>(tmp_pooled + (size_t)(t * 2 + (g - g_base)) * 128)
+        : &sK[dg][0];
     float res = 0.f;
     for (int h = 0; h < 16; ++h) {
         const uint32_t* qh = reinterpret_cast<const uint32_t*>(iq + ((size_t)t * 16 + h) * 128);
@@ -296,18 +425,36 @@ __global__ void __launch_bounds__(256) k_idx_score_fdot2_rdna2(
 inline void idx_score_wmma(
     hipStream_t s, const __half* iq, const float* hw, const __half* pooled, float* score,
     int p0, int T, int G, int ldS, float hscale,
-    const int* p0_dev = nullptr, const int* G_dev = nullptr) {
-    if (T <= 0 || G <= 0) return;
+    const int* p0_dev = nullptr, const int* G_dev = nullptr, int G_grid = 0) {
+    if (T <= 0 || (G <= 0 && G_grid <= 0)) return;
     hip_v2_stats().wmma_indexer_score.fetch_add(1, std::memory_order_relaxed);
-    const dim3 grid((G + 63) / 64, (T + 3) / 4);
+    const dim3 grid(G_grid > 0 ? G_grid : ((G + 63) / 64), (T + 3) / 4);
     const gq::HipArch arch = gq::hip_device_arch();
     const bool allow_wmma = gq::gq_wmma_env_enabled();
     if (arch == gq::HipArch::Rdna4 && allow_wmma) {
-        hipLaunchKernelGGL(k_idx_score_wmma_g12, grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev);
+        hipLaunchKernelGGL((k_idx_score_wmma_g12<false>), grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev);
     } else if ((arch == gq::HipArch::Rdna3 || arch == gq::HipArch::Rdna35) && allow_wmma) {
-        hipLaunchKernelGGL(k_idx_score_wmma_g11, grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev);
+        hipLaunchKernelGGL((k_idx_score_wmma_g11<false>), grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev);
     } else {
-        hipLaunchKernelGGL(k_idx_score_fdot2_rdna2, grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev);
+        hipLaunchKernelGGL((k_idx_score_fdot2_rdna2<false>), grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev);
+    }
+}
+
+inline void idx_score_tree_wmma(
+    hipStream_t s, const __half* iq, const float* hw, const __half* pooled, const __half* tmp_pooled,
+    float* score, int p0, ::hy4::idx::IdxTree tp, int T, int G, int ldS, float hscale,
+    const int* p0_dev = nullptr, const int* G_dev = nullptr, const ::hy4::idx::IdxTree* tp_dev = nullptr, int G_grid = 0) {
+    if (T <= 0 || (G <= 0 && G_grid <= 0)) return;
+    hip_v2_stats().wmma_indexer_score.fetch_add(1, std::memory_order_relaxed);
+    const dim3 grid(G_grid > 0 ? G_grid : ((G + 63) / 64), (T + 3) / 4);
+    const gq::HipArch arch = gq::hip_device_arch();
+    const bool allow_wmma = gq::gq_wmma_env_enabled();
+    if (arch == gq::HipArch::Rdna4 && allow_wmma) {
+        hipLaunchKernelGGL((k_idx_score_wmma_g12<true>), grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev, tmp_pooled, tp, tp_dev);
+    } else if ((arch == gq::HipArch::Rdna3 || arch == gq::HipArch::Rdna35) && allow_wmma) {
+        hipLaunchKernelGGL((k_idx_score_wmma_g11<true>), grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev, tmp_pooled, tp, tp_dev);
+    } else {
+        hipLaunchKernelGGL((k_idx_score_fdot2_rdna2<true>), grid, dim3(256), 0, s, iq, hw, pooled, score, p0, T, G, ldS, hscale, p0_dev, G_dev, tmp_pooled, tp, tp_dev);
     }
 }
 
@@ -859,11 +1006,23 @@ __global__ void __launch_bounds__(256) k_mla_combine_v2(
     *reinterpret_cast<__half2*>(out + ((size_t)t * NH + rt * 16 + r) * MLA_KV_LORA + 2 * tid) = __floats2half2_rn(a0 * id, a1 * id);
 }
 
+inline int mla_q8_v2_max_keys(const MlaAttnArgs& a) {
+    if (a.mode == MLA_CAUSAL) {
+        if (g_mla_batch_invariant && a.M <= 16) {
+            if (a.p0 + a.M <= 2064) return 2048;
+            return std::max(a.p0 + a.M, a.cache_slots);
+        }
+        return a.p0 + a.M;
+    }
+    if (a.mode == MLA_WINDOW) return a.window + 16;
+    return a.kmax;
+}
+
 inline int mla_q8_v2_choose_splits(const MlaAttnArgs& a) {
-    int max_keys = (a.mode == MLA_CAUSAL) ? (a.p0 + a.M) : (a.mode == MLA_WINDOW ? (a.window + 16) : a.kmax);
+    const int max_keys = mla_q8_v2_max_keys(a);
     const int RT = a.NH / 16;
-    const int base = (a.M <= 16 ? 1 : a.M) * RT;
-    const int target = 192;
+    const int base = ((g_mla_batch_invariant && a.M <= 16) ? 1 : a.M) * RT;
+    const int target = g_mla_target_blocks > 0 ? g_mla_target_blocks : 192;
     if (base >= target) return 1;
     const int ntiles = (max_keys + MLA2_HBK - 1) / MLA2_HBK;
     int S = (target + base - 1) / base;
@@ -881,9 +1040,13 @@ inline size_t mla_q8_v2_workspace_bytes(const MlaAttnArgs& a) {
 inline void mla_attend_q8_v2(
     hipStream_t s, const __half* qa, const __half* cache, const float* sinks,
     __half* ctx, const MlaAttnArgs& a, void* ws, size_t ws_bytes) {
-    const int max_keys = (a.mode == MLA_CAUSAL) ? (a.p0 + a.M) : (a.mode == MLA_WINDOW ? (a.window + 16) : a.kmax);
+    const int max_keys = mla_q8_v2_max_keys(a);
     int S = mla_q8_v2_choose_splits(a);
-    if (S > 1 && (ws == nullptr || ws_bytes < mla_q8_v2_workspace_bytes(a))) S = 1;
+    if (S > 1) {
+        const size_t per_s = (size_t)a.M * (size_t)(a.NH / 16) * (16 * MLA_KV_LORA + 32) * sizeof(float);
+        if (ws == nullptr || per_s == 0 || ws_bytes < per_s * 2) S = 1;
+        else if ((size_t)S * per_s > ws_bytes) S = std::max(1, (int)(ws_bytes / per_s));
+    }
     const int ntiles = (max_keys + MLA2_HBK - 1) / MLA2_HBK;
     const int tps = (ntiles + S - 1) / S;
     float* part = static_cast<float*>(ws);

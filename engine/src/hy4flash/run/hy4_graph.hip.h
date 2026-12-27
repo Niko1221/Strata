@@ -23,6 +23,9 @@
 #include "hy4_vision.hip.h"  // HY4-VISION hook: image rows + 3D rope (all hooks below are no-ops while Runner::vis is null)
 #include "mla_attn.hip.h"
 #include "skhy4.hip.h"
+#if !HY4_CUDA
+#include "hy4_wmma_indexer.hip.h"
+#endif
 #ifdef STRATA_HY4_DISTRIBUTED
 #include "hy4_remote_experts.hip.h"
 #endif
@@ -32,6 +35,44 @@
 #endif
 
 namespace hy4 {
+
+inline bool mla_use_hip_v2(const MlaAttnArgs& a) {
+#if !HY4_CUDA
+    // Single-Read Tiled Split-K Q8_0 Flash-MLA (3.43-39.92x speedup on Q8_0 KV across RDNA4/3/3.5/2).
+    // FP16 KV stays on FBK=64 k_attend_wmma<false> (measured +4.8% faster on RDNA4 FP16 plain decode due to 4x larger key tile).
+    const bool fast_ok = !g_mla_force_simple && (a.NH % 16 == 0) && a.cache_slots > 0 && (a.cache_slots % 16 == 0) &&
+                         (a.mode != MLA_WINDOW || (a.ring > 0 && a.ring % 16 == 0));
+    return fast_ok && a.kv_q8;
+#else
+    (void)a;
+    return false;
+#endif
+}
+
+inline int mla_choose_splits_dispatch(const MlaAttnArgs& a) {
+#if !HY4_CUDA
+    if (mla_use_hip_v2(a)) return hipv2::idx::mla_q8_v2_choose_splits(a);
+#endif
+    return mla_choose_splits(a);
+}
+
+inline size_t mla_workspace_bytes_dispatch(const MlaAttnArgs& a) {
+#if !HY4_CUDA
+    if (mla_use_hip_v2(a)) return std::max(mla_workspace_bytes(a), hipv2::idx::mla_q8_v2_workspace_bytes(a));
+#endif
+    return mla_workspace_bytes(a);
+}
+
+inline void mla_attend_dispatch(hipStream_t s, const __half* qa, const __half* cache, const float* sinks, __half* ctx,
+                                const MlaAttnArgs& a, void* ws, size_t ws_bytes) {
+#if !HY4_CUDA
+    if (mla_use_hip_v2(a)) {
+        hipv2::idx::mla_attend_q8_v2(s, qa, cache, sinks, ctx, a, ws, ws_bytes);
+        return;
+    }
+#endif
+    mla_attend(s, qa, cache, sinks, ctx, a, ws, ws_bytes);
+}
 
 // device dequantization of one layer's kv_b_proj [NH*448][512] (any S_K fmt) into wk_bt [NH][512][192] (transposed for WMMA mla_prep_q_t) and wv_b [NH][256][512] fp16
 template <int FMT>
@@ -154,7 +195,7 @@ public:
     __half *cur_h = nullptr, *qr_h = nullptr, *qa_h = nullptr, *o_h = nullptr, *H1 = nullptr, *z_h = nullptr, *er_h = nullptr, *hfin = nullptr;
     float *z_f = nullptr, *zout_f = nullptr, *moe_w = nullptr, *logits = nullptr;
     int logits_cap = 0;
-    int32_t *moe_idx = nullptr, *d_argmax = nullptr;
+    int32_t *moe_idx = nullptr, *d_argmax = nullptr, *h_argmax = nullptr;
     void *work_arena = nullptr, *moe_ws = nullptr, *moe_ws_dec = nullptr, *mla_ws = nullptr;
     size_t mla_ws_bytes = 0;
     float* kv_f = nullptr;
@@ -1570,6 +1611,7 @@ public:
         cleanup_extra_host_();
         if (h_experts) { (void)hipHostFree(h_experts); h_experts = nullptr; }
         if (h_hyb_pack) { (void)hipHostFree(h_hyb_pack); h_hyb_pack = nullptr; }
+        if (h_argmax) { (void)hipHostFree(h_argmax); h_argmax = nullptr; }
     }
 #else
     void cleanup_extra_host_() {
@@ -1595,6 +1637,7 @@ public:
         cleanup_extra_host_();
         if (h_experts) { (void)hipHostFree(h_experts); h_experts = nullptr; }
         if (h_hyb_pack) { (void)hipHostFree(h_hyb_pack); h_hyb_pack = nullptr; }
+        if (h_argmax) { (void)hipHostFree(h_argmax); h_argmax = nullptr; }
     }
 #endif
 
@@ -1866,6 +1909,8 @@ public:
         moe_w = dalloc<float>((size_t)T * 16);
         ensure_logits(16);  // 7.7 MiB instead of Tc * vocab * 4 (1-2 GB); grows on demand for --all-logits
         d_argmax = dalloc<int32_t>(T);
+        HCK(hipHostMalloc((void**)&h_argmax, sizeof(int32_t), hipHostMallocDefault));
+        *h_argmax = 0;
         mla_ws_bytes = 0;
         mla_ws = nullptr;
         // experts table (pinned host mirror for non-blocking vcache H2D updates)
@@ -2307,8 +2352,16 @@ public:
         if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
         {
             const int nh_max = std::max(c.heads_swa, c.heads_sparse);
-            const size_t need_dec_ws = std::max(mla_workspace_bytes(8, nh_max, std::max(c.window + 16, index_topk + 16)),
-                                                mla_workspace_bytes(8, c.heads_sparse, max_ctx + 16));
+            MlaAttnArgs m_swa{}, m_sp{};
+            m_swa.M = 8; m_swa.NH = nh_max; m_swa.mode = MLA_WINDOW; m_swa.window = c.window; m_swa.ring = ring; m_swa.cache_slots = ring; m_swa.kv_q8 = kv_q8;
+            m_sp.M = 8; m_sp.NH = c.heads_sparse; m_sp.p0 = max_ctx; m_sp.mode = MLA_CAUSAL; m_sp.kmax = index_topk; m_sp.cache_slots = slots_sparse; m_sp.kv_q8 = kv_q8;
+            MlaAttnArgs m_list = m_sp;
+            m_list.mode = MLA_LIST;
+            const size_t need_dec_ws = std::max({mla_workspace_bytes(8, nh_max, std::max(c.window + 16, index_topk + 16)),
+                                                 mla_workspace_bytes(8, c.heads_sparse, max_ctx + 16),
+                                                 mla_workspace_bytes_dispatch(m_swa),
+                                                 mla_workspace_bytes_dispatch(m_sp),
+                                                 mla_workspace_bytes_dispatch(m_list)});
             ensure_mla_ws(need_dec_ws);
         }
 #if HY4_CUDA && HY4_MMA
@@ -2616,7 +2669,11 @@ public:
             int G = (p0 + tree->max_depth() + 1) / 4;
             if (G < 1) G = 1;
             const int sg = capturing ? cap_score_grid : ((G + 63) / 64);
+#if !HY4_CUDA
+            hipv2::idx::idx_score_tree_wmma(st, iq_h, hw_f, pooled[il], tmp_pooled, score, p0, it, T, G, (int)ldS, 1.0f / sqrtf((float)(128 * 16)), p0d, Gd, itd, sg);
+#else
             hipLaunchKernelGGL(idx::k_idx_score_tree, dim3(sg, T), dim3(64), 0, st, iq_h, hw_f, pooled[il], tmp_pooled, score, p0, it, G, (int)ldS, 1.0f / sqrtf((float)(128 * 16)), p0d, Gd, itd);
+#endif
             int n_top = index_topk / c.kpool - 1;
             hipLaunchKernelGGL(idx::k_idx_select_tree, dim3(T), dim3(256), 0, st, score, (int)ldS, p0, it, n_top, index_topk, keys, nkeys, p0d, itd);
             return;
@@ -2627,7 +2684,11 @@ public:
         int G = (p0 + T) / 4;
         if (G < 1) G = 1;
         const int sg = capturing ? cap_score_grid : ((G + 63) / 64);
+#if !HY4_CUDA
+        hipv2::idx::idx_score_wmma(st, iq_h, hw_f, pooled[il], score, p0, T, G, (int)ldS, 1.0f / sqrtf((float)(128 * 16)), p0d, Gd, sg);
+#else
         hipLaunchKernelGGL(idx::k_idx_score, dim3(sg, T), dim3(64), 0, st, iq_h, hw_f, pooled[il], score, p0, G, (int)ldS, 1.0f / sqrtf((float)(128 * 16)), p0d, Gd);
+#endif
         int n_top = index_topk / c.kpool - 1;
         hipLaunchKernelGGL(idx::k_idx_select, dim3(T), dim3(256), 0, st, score, (int)ldS, p0, n_top, index_topk, keys, nkeys, p0d);
     }
@@ -2762,9 +2823,9 @@ public:
             a.nkeys = nkeys;
             a.kmax = index_topk;
         }
-        if (!capturing) ensure_mla_ws(mla_workspace_bytes(a));
+        if (!capturing) ensure_mla_ws(mla_workspace_bytes_dispatch(a));
         if (dec) {
-            { PS _q(this, "mla_attend"); mla_attend(st, qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), (__half*)ctx_ws, a, mla_ws, mla_ws_bytes); }
+            { PS _q(this, "mla_attend"); mla_attend_dispatch(st, qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), (__half*)ctx_ws, a, mla_ws, mla_ws_bytes); }
             { PS _q(this, "mla_vup");
               if (g.is_gguf) {
                   const std::string nvb = pa + ".attn_v_b.weight";
@@ -2783,7 +2844,14 @@ public:
                 maybe_dump("in_gate", T, NH * 256, gate_buf);
             }
         } else {
-            { PS _q(this, "mla_attend_vup_prefill"); mla_attention(st, qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), wv_layer, gate_buf, o_h, ctx_ws, a, mla_ws, mla_ws_bytes); }
+            { PS _q(this, "mla_attend_vup_prefill");
+              if (mla_use_hip_v2(a)) {
+                  mla_attend_dispatch(st, qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), (__half*)ctx_ws, a, mla_ws, mla_ws_bytes);
+                  mla_vup(st, (const __half*)ctx_ws, wv_layer, gate_buf, o_h, a.M, a.NH);
+              } else {
+                  mla_attention(st, qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), wv_layer, gate_buf, o_h, ctx_ws, a, mla_ws, mla_ws_bytes);
+              }
+            }
         }
         lin(pa + ".o_proj.weight", o_h, F1, T, w16_ok ? (__half*)F2 : nullptr);  // [T][3072]
         if (dump && il == dump_layer) maybe_dump("in_oproj", T, HID, F1);
@@ -3893,13 +3961,14 @@ public:
         ma_sp.kmax = use_list ? index_topk : 0;
         ma_sp.cache_slots = slots_sparse;
         ma_sp.kv_q8 = kv_q8;
-        const int s_causal = use_list ? 0 : mla_choose_splits(ma_sp);
+        const int s_causal = use_list ? 0 : mla_choose_splits_dispatch(ma_sp);
         MlaAttnArgs ma_swa;
         ma_swa.M = T; ma_swa.NH = c.heads_swa; ma_swa.p0 = p0;
-        ma_swa.mode = MLA_WINDOW; ma_swa.window = c.window; ma_swa.ring = ring;
+        ma_swa.mode = MLA_WINDOW; ma_swa.window = c.window; ma_swa.ring = ring; ma_swa.cache_slots = ring;
         ma_swa.kv_q8 = kv_q8;
-        const int s_swa = mla_choose_splits(ma_swa);
-        const size_t need_ws = std::max(mla_workspace_bytes(ma_swa), mla_workspace_bytes(T, c.heads_sparse, std::max(index_topk, p0 + T)));
+        const int s_swa = mla_choose_splits_dispatch(ma_swa);
+        const size_t need_ws = std::max({mla_workspace_bytes_dispatch(ma_swa), mla_workspace_bytes_dispatch(ma_sp),
+                                         mla_workspace_bytes(T, c.heads_sparse, std::max(index_topk, p0 + T))});
         ensure_mla_ws(need_ws);
         if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
 #if HY4_CUDA && HY4_MMA
@@ -4294,6 +4363,19 @@ public:
     }
 
     // logits of chunk positions [first, T) into d logits [(T-first)][V]; h_final dumped if dump
+    int32_t argmax_logits(int V, const float* d_lg = nullptr) {
+        const float* src = d_lg ? d_lg : logits;
+        hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, st, src, V, d_argmax);
+        if (h_argmax) {
+            HCK(hipMemcpyAsync(h_argmax, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost, st));
+            HCK(hipStreamSynchronize(st));
+            return *h_argmax;
+        }
+        HCK(hipStreamSynchronize(st));
+        int32_t nx = 0;
+        HCK(hipMemcpy(&nx, d_argmax, sizeof(int32_t), hipMemcpyDeviceToHost));
+        return nx;
+    }
     void head(int T, int first) {
         int n = T - first;
         ensure_logits(n);
@@ -4314,6 +4396,7 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
     const int dec_lim = std::min(std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m), HY4_MOE_DEC_MAXM);
     fprintf(stderr,
             "HY4_FLASH_ACTIVE_FEATURES backend=%s arch=%s uma=%d format=%s compact_wl=%d pf_moe_bm=%d "
+            "wmma128=%d wmma_idx=%d mla_q8_v2=%d "
             "fast_quant_inline=%d iq_lds=%d iq_lds_bytes=%d moe_dec_max_m=%d split_dec=%d q8_kv_auto=%d "
             "q8_kv_tiled=%d kv_q8=%d k_max=%d trunk_q8=%d slot_guard=%d\n",
             HY4_CUDA ? "cuda" : "hip",
@@ -4322,6 +4405,9 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
             r.g.is_gguf ? "gguf" : "strata",
             r.g.is_gguf ? 1 : 0,
             tun.pf_moe_bm,
+            (!HY4_CUDA && r.g.is_gguf) ? 1 : 0,
+            (!HY4_CUDA) ? 1 : 0,
+            (!HY4_CUDA) ? 1 : 0,
             r.g.is_gguf ? 1 : 0,
             r.g.is_gguf ? 1 : 0,
             r.g.is_gguf ? (int)sizeof(gq::IqLdsCompact2K) : 0,
@@ -4337,9 +4423,16 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
 
 inline void emit_hy4_dispatch_stats() {
     const auto& st = gq::hip_turbo_stats();
+#if !HY4_CUDA
+    const auto& v2 = hipv2::hip_v2_stats();
+#endif
     fprintf(stderr,
             "HY4_FLASH_DISPATCH_STATS compact_wl=%llu pf_bm64=%llu pf_bm32=%llu fast_quant_inline=%llu "
-            "iq_lds=%llu moe_dec_m1_4=%llu moe_dec_m5_8=%llu split_dec=%llu mla_fast_inline=%llu\n",
+            "iq_lds=%llu moe_dec_m1_4=%llu moe_dec_m5_8=%llu split_dec=%llu mla_fast_inline=%llu"
+#if !HY4_CUDA
+            " wmma128_dense=%llu wmma128_moe=%llu rdna2_sdot4_pf=%llu wmma_idx=%llu mla_q8_v2=%llu"
+#endif
+            "\n",
             (unsigned long long)st.compact_wl_launches.load(std::memory_order_relaxed),
             (unsigned long long)st.pf_bm64_launches.load(std::memory_order_relaxed),
             (unsigned long long)st.pf_bm32_launches.load(std::memory_order_relaxed),
@@ -4348,7 +4441,15 @@ inline void emit_hy4_dispatch_stats() {
             (unsigned long long)st.moe_dec_m1_4_hits.load(std::memory_order_relaxed),
             (unsigned long long)st.moe_dec_m5_8_hits.load(std::memory_order_relaxed),
             (unsigned long long)st.split_dec_hits.load(std::memory_order_relaxed),
-            (unsigned long long)st.mla_fast_inline_hits.load(std::memory_order_relaxed));
+            (unsigned long long)st.mla_fast_inline_hits.load(std::memory_order_relaxed)
+#if !HY4_CUDA
+            , (unsigned long long)v2.wmma128_dense_fp16.load(std::memory_order_relaxed),
+            (unsigned long long)v2.wmma128_moe_fp16.load(std::memory_order_relaxed),
+            (unsigned long long)v2.rdna2_sdot4_prefill.load(std::memory_order_relaxed),
+            (unsigned long long)v2.wmma_indexer_score.load(std::memory_order_relaxed),
+            (unsigned long long)v2.mla_q8_v2_attend.load(std::memory_order_relaxed)
+#endif
+            );
 }
 
 }  // namespace hy4

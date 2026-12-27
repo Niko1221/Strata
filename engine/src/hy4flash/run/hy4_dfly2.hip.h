@@ -891,8 +891,8 @@ struct DFly2 {
                 } else {
                     ma.mode = MLA_CAUSAL;
                 }
-                if (!graph_mode) r.ensure_mla_ws(mla_workspace_bytes(ma));
-                mla_attend(st, qa_h, dcache, dfly_wf(p + "attn_sinks.weight"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
+                if (!graph_mode) r.ensure_mla_ws(mla_workspace_bytes_dispatch(ma));
+                mla_attend_dispatch(st, qa_h, dcache, dfly_wf(p + "attn_sinks.weight"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
                 const TInfo& tvb = dfly_ti(p + "attn_v_b.weight");
                 gq::mla_vup_dec_gguf(st, tvb.fmt, dfly_tw(p + "attn_v_b.weight"), ctx_h, F4, o_h, B, 32);
                 dfly_lin(p + "attn_output.weight", o_h, F1, B);
@@ -949,8 +949,8 @@ struct DFly2 {
                 } else {
                     ma.mode = MLA_CAUSAL;
                 }
-                if (!graph_mode && !(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes(ma));
-                if (graph_mode || !(skip & 8)) mla_attend(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
+                if (!graph_mode && !(skip & 64)) r.ensure_mla_ws(mla_workspace_bytes_dispatch(ma));
+                if (graph_mode || !(skip & 8)) mla_attend_dispatch(st, qa_h, dcache, wf(pa + ".learnable_sink_param"), ctx_h, ma, r.mla_ws, r.mla_ws_bytes);
                 if (graph_mode || !(skip & 8)) mla_vup_dec(st, kvfmt, r.tw(pa + ".kv_b_proj.weight"), ctx_h, F4, o_h, B, 32);
                 if (graph_mode || !(skip & 32)) r.lin(pa + ".o_proj.weight", o_h, F1, B);
                 hipLaunchKernelGGL(k_dfly_rms_resid, dim3(B), dim3(256), 0, st, (const float*)F1, wf(pa + ".post_proj_norm.weight"), H, c.rms_eps);
@@ -1064,9 +1064,13 @@ struct DFly2 {
             int lmask = 0;
             for (int d = 0; d < 5; ++d) if (r.cap_list[d]) lmask |= (1 << d);
             MlaAttnArgs ma_c;
-            ma_c.M = B; ma_c.NH = 32; ma_c.p0 = a; ma_c.mode = MLA_CAUSAL; ma_c.kv_q8 = r.kv_q8;
-            const int s_causal = (lmask == 31) ? 0 : mla_choose_splits(ma_c);
-            const size_t need_ws = mla_workspace_bytes(B, 32, std::max(lstride, a + B));
+            ma_c.M = B; ma_c.NH = 32; ma_c.p0 = a; ma_c.mode = MLA_CAUSAL; ma_c.cache_slots = r.slots_sparse; ma_c.kv_q8 = r.kv_q8;
+            const int s_causal = (lmask == 31) ? 0 : mla_choose_splits_dispatch(ma_c);
+            MlaAttnArgs ma_l = ma_c;
+            ma_l.mode = MLA_LIST; ma_l.kmax = lstride;
+            const size_t need_ws = std::max({mla_workspace_bytes(B, 32, std::max(lstride, a + B)),
+                                             mla_workspace_bytes_dispatch(ma_c),
+                                             mla_workspace_bytes_dispatch(ma_l)});
             r.ensure_mla_ws(need_ws);
 #if HY4_CUDA && HY4_MMA
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);
@@ -1152,9 +1156,13 @@ struct DFly2 {
             int lmask = 0;
             for (int d = 0; d < 5; ++d) if (r.cap_list[d]) lmask |= (1 << d);
             MlaAttnArgs ma_c;
-            ma_c.M = B; ma_c.NH = 32; ma_c.p0 = a; ma_c.mode = MLA_CAUSAL; ma_c.kv_q8 = r.kv_q8;
-            const int s_causal = (lmask == 31) ? 0 : mla_choose_splits(ma_c);
-            const size_t need_ws = mla_workspace_bytes(B, 32, std::max(lstride, a + B));
+            ma_c.M = B; ma_c.NH = 32; ma_c.p0 = a; ma_c.mode = MLA_CAUSAL; ma_c.cache_slots = r.slots_sparse; ma_c.kv_q8 = r.kv_q8;
+            const int s_causal = (lmask == 31) ? 0 : mla_choose_splits_dispatch(ma_c);
+            MlaAttnArgs ma_l = ma_c;
+            ma_l.mode = MLA_LIST; ma_l.kmax = lstride;
+            const size_t need_ws = std::max({mla_workspace_bytes(B, 32, std::max(lstride, a + B)),
+                                             mla_workspace_bytes_dispatch(ma_c),
+                                             mla_workspace_bytes_dispatch(ma_l)});
             r.ensure_mla_ws(need_ws);
 #if HY4_CUDA && HY4_MMA
             if (skd::lin_int8_mma()) skd::int8_act_buf().ensure((size_t)B * 16384, skd::lin_int8_mma() >= 2);

@@ -2089,6 +2089,9 @@ inline bool fmt_supports_i8_wmma128(int fmt) {
 template <int FMT>
 inline bool launch_dense_wmma128_t(hipStream_t s, const void* W, int N, int K, const __half* X, float* Y, int M, int int8_mode = 0) {
     if ((K & 63) != 0 || K < 64) return false;
+    if constexpr (FMT != FMT_G_Q8_0 && FMT != FMT_G_BF16 && FMT != FMT_G_F16) {
+        if ((K & 255) != 0) return false;
+    }
     const gq::HipArch arch = gq::hip_device_arch();
     const bool allow_wmma = gq::gq_wmma_env_enabled();
     const int grid_m = (M + 127) / 128;

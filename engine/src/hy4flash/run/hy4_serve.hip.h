@@ -685,11 +685,14 @@ inline int hy4_serve_main(const ServeOpts& o) {
         while (!spec_path && made < limit) {
             int next = 0;
             if (greedy_fast) {
-                hipLaunchKernelGGL(k_argmax, dim3(1), dim3(1024), 0, r.st, r.logits, V, r.d_argmax);
-                int32_t nx = 0;
-                HCK(hipMemcpy(&nx, r.d_argmax, 4, hipMemcpyDeviceToHost));
+                const int32_t nx = r.argmax_logits(V);
+                if (nx < 0) {
+                    nonfinite = true;
+                    break;
+                }
                 next = nx;
             } else {
+                HCK(hipStreamSynchronize(r.st));
                 HCK(hipMemcpy(hl.data(), r.logits, (size_t)V * 4, hipMemcpyDeviceToHost));
                 if (!finite_row(hl.data(), V)) {
                     nonfinite = true;

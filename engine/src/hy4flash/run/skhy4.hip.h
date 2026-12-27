@@ -56,7 +56,16 @@ inline int& lin_dp4a() {
 }  // namespace skd
 
 inline void linear_h(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
-    if (is_gguf_fmt(fmt) || fmt == FMT_F32) { gq::linear_h_gguf(s, fmt, W, N, K, X, Y, M); return; }
+    if (is_gguf_fmt(fmt) || fmt == FMT_F32) {
+#if !HY4_CUDA
+        if (is_gguf_fmt(fmt) && M >= 32 && hipv2::wmma128::fmt_supports_wmma128(fmt) &&
+            hipv2::wmma128::linear_wmma128_gguf(s, fmt, W, N, K, X, Y, M, /*int8_mode=*/0)) {
+            return;
+        }
+#endif
+        gq::linear_h_gguf(s, fmt, W, N, K, X, Y, M);
+        return;
+    }
     if (fmt == FMT_Q8ROW) linear_h_ref(s, fmt, W, N, K, X, Y, M);
     else if (M <= skd::lin_gemv_max_m() && M <= 16) {
 #if HY4_CUDA && HY4_MMA
