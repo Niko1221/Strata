@@ -18,6 +18,10 @@
 #include <vector>
 
 #include "sy_common.h"
+#include "sy_indexer.h"
+#include "sy_linear.h"
+#include "sy_gguf_portable.h"
+#include "sy_xe2_mla.hpp"
 #include "sy_engram_gguf.h"
 #include "sy_model.h"
 #include "sy_dfly2.h"
@@ -384,6 +388,710 @@ static void test_float_panel_reuse(const char* path, const GgufExpertLayerDesc& 
 }
 
 
+// Exercise FP16 subnormals and require the same FP32 tree as calls of at most eight rows.
+static void test_index_selection() {
+    if (!dev_caps().is_bmg) {
+        printf("[SKIP] Parallel radix test requires Battlemage\n");
+        return;
+    }
+    constexpr int ld = 10244, cap = 2048, stride = cap + 1;
+    std::vector<float> x(8 * ld);
+    std::vector<int32_t> ref(8 * stride), out(8 * stride);
+    std::mt19937 rng(179);
+    for (size_t j = 0; j < x.size(); ++j) {
+        switch ((j / ld) % 4) {
+            case 0: x[j] = -0.75f; break;
+            case 1: x[j] = float(int(rng() % 19) - 9) * 0.125f; break;
+            case 2: x[j] = j % 7 < 3 ? -0.f : 0.f; break;
+            default: x[j] = float(int(rng() % 10000001) - 5000000) * 0.0001f;
+        }
+    }
+    auto* values = dalloc<float>(x.size());
+    auto* keys = dalloc<int32_t>(ref.size());
+    h2d(values, x.data(), x.size() * sizeof(float));
+    size_t count = 0;
+    for (int n : {1, 2, 3, 4, 5, 6, 8}) {
+        for (int p : {0, 2043, 2047, 2048, 4096, 32767, 40952}) {
+            for (int tree : {0, 1}) {
+                TreePos tp{};
+                if (tree) {
+                    tp.n = n;
+                    for (int i = 1; i < n; ++i) tp.depth[i] = uint8_t(1 + (i - 1) / 2);
+                }
+                const int size = int(ref.size() * sizeof(int32_t));
+                Q().memset(keys, 0xff, size);
+                idx::select_impl(values, ld, p, nullptr, 511, cap, keys, keys + 8 * cap, n, tp);
+                d2h(ref.data(), keys, size);
+                Q().memset(keys, 0xff, size);
+                idx::select_impl<true>(values, ld, p, nullptr, 511, cap, keys, keys + 8 * cap, n, tp);
+                d2h(out.data(), keys, size);
+                wait();
+                CHECK(ref == out, "parallel radix preserves stable selection and key counts");
+                count += n;
+            }
+        }
+    }
+    dfree(keys);
+    dfree(values);
+    if (!g_fail) std::printf("[PASS] Stable short-window radix, %zu rows\n", count);
+}
+
+
+static void test_index_scores() {
+    if (!dev_caps().is_bmg) {
+        printf("[SKIP] Index score test requires Battlemage\n");
+        return;
+    }
+    constexpr int ld = 8200;
+    std::mt19937 rng(71);
+    std::vector<half> q(8 * 2048), pools(ld * 128), tmp(16 * 128);
+    std::vector<float> hw(8 * 16), ref(8 * ld), got(8 * ld);
+    for (auto* data : {&q, &pools, &tmp})
+        for (auto& x : *data) x = half((int(rng() % 16385) - 8192) / 8192.f);
+    for (auto& x : hw) x = (int(rng() % 129) - 64) / 64.f;
+    auto* iq = dalloc<half>(q.size());
+    auto* pooled = dalloc<half>(pools.size());
+    auto* extra = dalloc<half>(tmp.size());
+    auto* weights = dalloc<float>(hw.size());
+    auto* scores = dalloc<float>(ref.size());
+    h2d(iq, q.data(), q.size() * sizeof(half));
+    h2d(pooled, pools.data(), pools.size() * sizeof(half));
+    h2d(extra, tmp.data(), tmp.size() * sizeof(half));
+    h2d(weights, hw.data(), hw.size() * sizeof(float));
+    const float scale = 1.f / std::sqrt(2048.f);
+    size_t checked = 0;
+    for (int m = 1; m <= 8; ++m) {
+        for (int p : {2051, 4095, 32767}) {
+            for (int tree : {0, 1}) {
+                TreePos tp{};
+                if (tree) {
+                    tp.n = m;
+                    for (int i = 1; i < m; ++i) tp.depth[i] = uint8_t(i == 1 ? 1 : i - 1);
+                }
+                const int groups = (p + (tree ? int(tp.depth[m - 1]) + 1 : m)) / 4;
+                if (tree) idx::score_tree(iq, weights, pooled, extra, scores, p, tp, nullptr, ld, scale, m);
+                else idx::score(iq, weights, pooled, scores, p, groups, ld, scale, m);
+                d2h(ref.data(), scores, m * ld * sizeof(float));
+                Q().memset(scores, 0xff, m * ld * sizeof(float));
+                idx::score_rows(iq, weights, pooled, tree ? extra : nullptr, scores, p, tp, ld, scale, m);
+                d2h(got.data(), scores, m * ld * sizeof(float));
+                wait();
+                for (int t = 0; t < m; ++t) {
+                    CHECK(!std::memcmp(ref.data() + t * ld, got.data() + t * ld, groups * sizeof(float)), "index scores and padding");
+                    checked += groups;
+                }
+            }
+        }
+    }
+    for (void* p : std::vector<void*>{scores, weights, extra, pooled, iq}) dfree(p);
+    if (!g_fail) printf("[PASS] Index scores, %zu FP32 entries\n", checked);
+}
+
+// One selected Q component per row gives scores 0 or -256. The latter
+// underflows to zero probability. All other numerators are exact sums
+// of integers and the learnable sink contributes just one to the divisor.
+static void test_xmx_prefill_attention() {
+#ifdef HY4S_ENABLE_SG16_XMX
+    const char* xmx = std::getenv("HY4S_MLA_XMX");
+    if (!dev_caps().is_bmg || !dev_caps().has_xmx_sg16 || (xmx && xmx[0] == '0')) {
+        printf("[SKIP] SG16 attention test needs Battlemage with XMX enabled\n");
+        return;
+    }
+    constexpr int nh = 32, m = 131, slots = 768, kmax = 319;
+    std::vector<half> q(size_t(m) * nh * MLA_ROW, half(0)), kv(slots * MLA_ROW);
+    std::vector<half> ref(size_t(m) * nh * MLA_KV_LORA), got(ref.size());
+    std::vector<float> sink(nh, 0.f);
+    std::vector<int32_t> key(m * kmax), nk(m);
+    std::mt19937 gen(36724);
+    for (size_t j = 0; j < kv.size(); ++j)
+        kv[j] = half(j % 8 == 0 ? (gen() & 1 ? -32 : 0) : int(gen() % 23) - 11);
+    auto pick = [](int row) { return (row * 17 % (MLA_ROW / 8)) * 8; };
+    for (int r = 0; r < m * nh; ++r) q[r * MLA_ROW + pick(r)] = half(1);
+    for (int i = 0; i < m; ++i) {
+        nk[i] = 1 + (i * 31) % kmax;
+        for (int j = 0; j < kmax; ++j) key[i * kmax + j] = (i + j * 73) % 497;
+    }
+    auto* dq = dalloc<half>(q.size());
+    auto* dc = dalloc<half>(kv.size());
+    auto* dst = dalloc<half>(ref.size());
+    auto* sk = dalloc<float>(sink.size());
+    auto* idx = dalloc<int32_t>(key.size());
+    auto* cnt = dalloc<int32_t>(nk.size());
+    h2d(dq, q.data(), q.size() * sizeof(half));
+    h2d(dc, kv.data(), kv.size() * sizeof(half));
+    h2d(sk, sink.data(), sink.size() * sizeof(float));
+    h2d(idx, key.data(), key.size() * sizeof(int32_t));
+    h2d(cnt, nk.data(), nk.size() * sizeof(int32_t));
+    for (int mode : {MLA_CAUSAL, MLA_WINDOW, MLA_LIST}) {
+        MlaAttnArgs a;
+        a.NH = nh;
+        a.M = m;
+        a.scale = 8.f;
+        a.mode = mode;
+        a.cache_slots = slots;
+        a.p0 = mode == MLA_CAUSAL ? 0 : (mode == MLA_WINDOW ? slots - 49 : 497);
+        a.ring = mode == MLA_WINDOW ? slots : 0;
+        a.kmax = kmax;
+        a.keys = idx;
+        a.nkeys = cnt;
+        Q().memset(dst, 0xff, ref.size() * sizeof(half));
+        mla_attend(dq, dc, sk, dst, a, nullptr, 0);
+        d2h(got.data(), dst, got.size() * sizeof(half));
+        wait();
+        for (int r = 0; r < m * nh; ++r) {
+            const int i = r / nh;
+            const int n = mode == MLA_LIST ? nk[i] : (mode == MLA_WINDOW ? a.window : i + 1);
+            int sum[MLA_KV_LORA]{}, count = 1;
+            for (int j = 0; j < n; ++j) {
+                int slot = j;
+                if (mode == MLA_LIST) slot = key[i * kmax + j];
+                if (mode == MLA_WINDOW) slot = (a.p0 + i + 1 - n + j) % slots;
+                const half* v = &kv[slot * MLA_ROW];
+                if (float(v[pick(r)]) < 0) continue;
+                ++count;
+                for (int k = 0; k < MLA_KV_LORA; ++k) sum[k] += int(float(v[k]));
+            }
+            const float scale = 1.f / count;
+            for (int k = 0; k < MLA_KV_LORA; ++k) ref[r * MLA_KV_LORA + k] = half(sum[k] * scale);
+        }
+        CHECK(!std::memcmp(ref.data(), got.data(), got.size() * sizeof(half)), "SG16 masked attention");
+    }
+    // Both launches use one split. Only the 128-row launch pipelines the
+    // tiles on BMG. Appending queries leaves the first 60 rows unchanged.
+    constexpr int prefix = 60, full = 128;
+    auto sample = [&]() { return half((int(gen() % 2049) - 1024) / 1024.f); };
+    for (auto& v : q) v = sample();
+    for (auto& v : kv) v = sample();
+    for (int h = 0; h < nh; ++h) sink[h] = (2 * h - 31) / 32.f;
+    // Force a new running maximum across 64-key tiles in head 0. Its
+    // earlier partial outputs must be rescaled by a non-unit factor.
+    std::fill_n(q.data(), MLA_ROW, half(0));
+    q[0] = half(1);
+    for (int j = 0; j < slots; ++j) kv[j * MLA_ROW] = half(j / 64);
+    for (int j = 0; j < kmax; ++j) key[j] = j;
+    nk[0] = kmax;
+    h2d(dq, q.data(), q.size() * sizeof(half));
+    h2d(dc, kv.data(), kv.size() * sizeof(half));
+    h2d(sk, sink.data(), sink.size() * sizeof(float));
+    h2d(idx, key.data(), key.size() * sizeof(int32_t));
+    h2d(cnt, nk.data(), nk.size() * sizeof(int32_t));
+    const size_t elems = size_t(prefix) * nh * MLA_KV_LORA;
+    for (int mode : {MLA_CAUSAL, MLA_WINDOW, MLA_LIST}) {
+        MlaAttnArgs a{};
+        a.NH = nh;
+        a.scale = 0.125f;
+        a.mode = mode;
+        a.cache_slots = slots;
+        a.p0 = 511;
+        a.ring = mode == MLA_WINDOW ? slots : 0;
+        a.kmax = kmax;
+        a.keys = idx;
+        a.nkeys = cnt;
+        for (int rows : {prefix, full}) {
+            a.M = rows;
+            int tk, splits, tps;
+            mla_choose_splits(a, tk, splits, tps);
+            CHECK(splits == 1 && tps > 1, "SG16 multi-tile single split");
+            if (splits != 1) break;
+            Q().memset(dst, 0xff, size_t(rows) * nh * MLA_KV_LORA * sizeof(half));
+            mla_attend(dq, dc, sk, dst, a, nullptr, 0);
+            auto* out = rows == prefix ? ref.data() : got.data();
+            d2h(out, dst, elems * sizeof(half));
+            wait();
+            CHECK(std::all_of(out, out + elems, [](half x) { return std::isfinite(float(x)); }),
+                  "finite SG16 attention prefix");
+        }
+        CHECK(!std::memcmp(ref.data(), got.data(), elems * sizeof(half)), "SG16 pipelined vs ordinary");
+    }
+    if (!g_fail) printf("[PASS] SG16 60 vs 128 rows, nonzero sinks, %zu half outputs\n", 3 * elems);
+    for (void* p : std::vector<void*>{cnt, idx, sk, dst, dc, dq}) dfree(p);
+    if (!g_fail) printf("[PASS] SG16 causal, window, sparse attention, %zu half outputs\n", 3 * ref.size());
+#else
+    printf("[SKIP] SG16 attention requires an SG16 XMX build\n");
+#endif
+}
+
+static void test_bf16_prefill_mla() {
+#if defined(HY4S_ENABLE_SG16_XMX)
+    const char* xmx = std::getenv("HY4S_MLA_XMX");
+    if (!dev_caps().is_bmg || !dev_caps().has_xmx_sg16 || (xmx && xmx[0] == '0')) {
+        printf("[SKIP] BF16 prefill MLA requires the default SG16 path\n");
+        return;
+    }
+    constexpr int nh = 3, rows = 288 * nh;
+    std::mt19937 rng(1805);
+    std::vector<uint16_t> w(nh * MLA_VHEAD * MLA_KV_LORA);
+    std::vector<float> q(rows * MLA_QHEAD);
+    std::vector<half> ctx(rows * MLA_KV_LORA), ref(rows * MLA_ROW), dst(ref.size());
+    for (auto& v : w) v = uint16_t((rng() & 0x83ff) | 0x3c00);
+    for (auto& v : q) v = (int(rng() % 16385) - 8192) / 8192.f;
+    for (auto& v : ctx) v = half((int(rng() % 4097) - 2048) / 4096.f);
+    auto* dw = dalloc<uint16_t>(w.size());
+    auto* dq = dalloc<float>(q.size());
+    auto* dx = dalloc<half>(ctx.size());
+    auto* dy = dalloc<half>(ref.size());
+    auto* tmp = dalloc<half>(w.size());
+    h2d(dw, w.data(), w.size() * sizeof(uint16_t));
+    h2d(dq, q.data(), q.size() * sizeof(float));
+    h2d(dx, ctx.data(), ctx.size() * sizeof(half));
+    size_t checked = 0;
+    constexpr int p = 493;
+    constexpr float theta = 10000.f;
+    CHECK(!mla_try_bf16_query(dw, tmp, dq, dy, 95, nh, p, theta), "partial Q tile fallback");
+    CHECK(!mla_try_bf16_value(dw, tmp, dx, dq, dy, 97, nh), "partial V tile fallback");
+    CHECK(!mla_try_bf16_query(dw + 1, tmp, dq, dy, 96, nh, p, theta), "unaligned weights fallback");
+    CHECK(!mla_try_bf16_value(dw, tmp, dx, dq, dy, 64, nh), "short V fallback");
+    for (int m : {32, 96, 288}) {
+        for (int mode : {0, 1, 2}) {
+            const bool query = mode == 0;
+            if (!query && m < 96) continue;
+            const auto* gate = mode == 2 ? nullptr : dq;
+            const size_t size = size_t(m) * nh * (query ? MLA_ROW : MLA_VHEAD);
+            if (query) {
+                gguf_kern::dequant_gguf_kb_to_fp16(FMT_GGUF_BF16, dw, tmp, nh);
+                mla_prep_q(dq, tmp, dy, m, nh, p, theta);
+            } else {
+                gguf_kern::dequant_gguf_vb_to_fp16(FMT_GGUF_BF16, dw, tmp, nh);
+                mla_vup(dx, tmp, gate, dy, m, nh);
+            }
+            d2h(ref.data(), dy, size * sizeof(half));
+            Q().memset(dy, 0xff, size * sizeof(half));
+            const bool dispatched = query ? mla_try_bf16_query(dw, tmp, dq, dy, m, nh, p, theta)
+                                          : mla_try_bf16_value(dw, tmp, dx, gate, dy, m, nh);
+            CHECK(dispatched, "BF16 XMX dispatch");
+            d2h(dst.data(), dy, size * sizeof(half));
+            wait();
+            CHECK(!std::memcmp(dst.data(), ref.data(), size * sizeof(half)), "BF16 XMX projection");
+            checked += size;
+        }
+    }
+    for (void* p : std::vector<void*>{tmp, dy, dx, dq, dw}) dfree(p);
+    if (!g_fail) printf("[PASS] BF16 prefill MLA, %zu half outputs\n", checked);
+#else
+    printf("[SKIP] BF16 prefill MLA requires an SG16 XMX build\n");
+#endif
+}
+
+static void test_short_mla() {
+    // Nine rows select the original implementation. The first rows have
+    // identical visible keys and fixed split boundaries in both calls.
+    constexpr int nh = 32, rows = 9, slots = 2304, keys = 2048;
+    std::mt19937 rng(245);
+    std::vector<half> query(rows * nh * MLA_ROW), cache(slots * MLA_ROW);
+    std::vector<float> sinks(nh);
+    std::vector<int32_t> ids(rows * keys), sizes(rows);
+    for (auto& x : query) x = half((int(rng() % 4095) - 2047) / 512.f);
+    for (auto& x : cache) x = half((int(rng() % 8191) - 4095) / 2048.f);
+    for (auto& x : sinks) x = (int(rng() % 256) - 128) / 64.f;
+    for (int i = 0; i < rows; ++i) {
+        sizes[i] = keys - i * 57;
+        for (int j = 0; j < keys; ++j) ids[i * keys + j] = (j * 47 + 17 * i) % slots;
+    }
+    auto* q = dalloc<half>(query.size());
+    auto* kv = dalloc<half>(cache.size());
+    auto* s = dalloc<float>(sinks.size());
+    auto* idx = dalloc<int32_t>(ids.size());
+    auto* n = dalloc<int32_t>(rows);
+    h2d(q, query.data(), query.size() * sizeof(half));
+    h2d(kv, cache.data(), cache.size() * sizeof(half));
+    h2d(s, sinks.data(), sinks.size() * sizeof(float));
+    h2d(idx, ids.data(), ids.size() * sizeof(int32_t));
+    h2d(n, sizes.data(), sizes.size() * sizeof(int32_t));
+    std::vector<half> expected(rows * nh * MLA_KV_LORA), got(expected.size());
+    auto* out = dalloc<half>(expected.size());
+    int checked = 0;
+    for (int mode : {MLA_CAUSAL, MLA_WINDOW, MLA_LIST}) {
+        MlaAttnArgs a{};
+        a.mode = mode;
+        a.M = rows;
+        a.NH = nh;
+        a.p0 = mode == MLA_CAUSAL ? 55 : 2112;
+        a.window = 512;
+        a.ring = mode == MLA_WINDOW ? 1024 : 0;
+        a.cache_slots = slots;
+        a.keys = idx;
+        a.nkeys = n;
+        a.kmax = keys;
+        const int tk = mode == MLA_LIST ? 64 : 32;
+        const int splits = mode == MLA_LIST ? 16 : mode == MLA_WINDOW ? 8 : 1;
+        constexpr int stride = 16 * MLA_KV_LORA + 32;
+        const int nf = rows * (nh / 16) * splits * stride;
+        auto* work = dalloc<float>(nf);
+        std::vector<float> ref(nf), part(nf);
+        for (int m : {rows, 1, 2, 3, 4, 5, 6, 7, 8}) {
+            a.M = m;
+            Q().memset(out, m == rows ? 0 : 0xff, expected.size() * sizeof(half));
+            Q().memset(work, m == rows ? 0 : 0xff, nf * sizeof(float));
+            mla_attend_dev(q, kv, s, out, a, nullptr, false, tk, splits, 2, work, nf * sizeof(float));
+            const size_t ny = m * nh * MLA_KV_LORA;
+            const size_t np = m * (nh / 16) * splits * stride;
+            d2h(m == rows ? expected.data() : got.data(), out, ny * sizeof(half));
+            if (splits > 1) d2h(m == rows ? ref.data() : part.data(), work, np * sizeof(float));
+            wait();
+            if (m == rows) continue;
+            CHECK(!std::memcmp(expected.data(), got.data(), ny * sizeof(half)), "MLA row prefix");
+            if (splits > 1) CHECK(!std::memcmp(ref.data(), part.data(), np * sizeof(float)), "MLA split prefix");
+            checked += int(ny);
+        }
+        dfree(work);
+    }
+    dfree(out);
+    dfree(n);
+    dfree(idx);
+    dfree(s);
+    dfree(kv);
+    dfree(q);
+    if (!g_fail) std::printf("[PASS] Short MLA prefixes, %d half outputs\n", checked);
+}
+
+static void test_q8_draft_mla_regs() {
+    if (!dev_caps().is_bmg) {
+        std::printf("[SKIP] Q8 draft projections require Battlemage\n");
+        return;
+    }
+    constexpr int heads = 3, rows = 8 * heads;
+    std::mt19937 rng(407);
+    std::vector<uint8_t> weights(heads * MLA_VHEAD * MLA_KV_LORA / 32 * 34);
+    for (size_t offset = 0; offset < weights.size(); offset += 34) {
+        const uint16_t scale = uint16_t((rng() & 0x83ff) | 0x2400);
+        std::memcpy(weights.data() + offset, &scale, 2);
+        for (int k = 0; k < 32; ++k) weights[offset + 2 + k] = uint8_t(rng());
+    }
+    std::vector<float> query(rows * MLA_QHEAD);
+    std::vector<half> values(rows * MLA_KV_LORA), ref(rows * MLA_ROW), got(ref.size());
+    for (auto& v : query) v = float(int(rng() % 2049) - 1024) / 2048.f;
+    for (auto& v : values) v = half(float(int(rng() % 2049) - 1024) / 2048.f);
+    auto* w = dalloc<uint8_t>(weights.size());
+    auto* q = dalloc<float>(query.size());
+    auto* v = dalloc<half>(values.size());
+    auto* y = dalloc<half>(ref.size());
+    h2d(w, weights.data(), weights.size());
+    h2d(q, query.data(), query.size() * sizeof(float));
+    h2d(v, values.data(), values.size() * sizeof(half));
+    int checked = 0;
+    for (int m = 1; m <= 8; ++m) {
+        const size_t qb = m * heads * MLA_ROW * sizeof(half);
+        const size_t vb = m * heads * MLA_VHEAD * sizeof(half);
+        for (int p : {0, 4093, 32768}) {
+            mla_prep_q_gguf(FMT_GGUF_Q8_0, w, q, y, m, heads, p, nullptr, true, 500000.f);
+            d2h(ref.data(), y, qb);
+            Q().memset(y, 0xff, qb);
+            mla_q8_draft_regs<true>(w, q, nullptr, nullptr, y, m, heads, p, 500000.f);
+            d2h(got.data(), y, qb);
+            wait();
+            CHECK(!std::memcmp(ref.data(), got.data(), qb), "Q8 draft query");
+            checked += int(qb / sizeof(half));
+        }
+        for (bool use_gate : {false, true}) {
+            const float* gate = use_gate ? q : nullptr;
+            mla_vup_gguf(FMT_GGUF_Q8_0, w, v, gate, y, m, heads);
+            d2h(ref.data(), y, vb);
+            Q().memset(y, 0xff, vb);
+            mla_q8_draft_regs<false>(w, nullptr, v, gate, y, m, heads, 0, 0.f);
+            d2h(got.data(), y, vb);
+            wait();
+            CHECK(!std::memcmp(ref.data(), got.data(), vb), "Q8 draft value");
+            checked += int(vb / sizeof(half));
+        }
+    }
+    dfree(y);
+    dfree(v);
+    dfree(q);
+    dfree(w);
+    if (!g_fail) printf("[PASS] Q8 draft MLA regs, %d half outputs\n", checked);
+}
+
+static void test_bf16_decode_mla() {
+    if (!dev_caps().is_bmg) {
+        printf("[SKIP] BF16 direct MLA requires Battlemage\n");
+        return;
+    }
+    constexpr int nh = 3, rows = 8 * nh;
+    std::mt19937 rng(549);
+    std::vector<uint16_t> w(nh * MLA_VHEAD * MLA_KV_LORA);
+    std::vector<float> q(rows * MLA_QHEAD);
+    std::vector<half> x(rows * MLA_KV_LORA), ref(rows * MLA_ROW), dst(ref.size());
+    for (auto& v : w) v = uint16_t((rng() & 0x83ff) | 0x3c00);
+    for (auto& v : q) v = (int(rng() % 4097) - 2048) / 4096.f;
+    for (auto& v : x) v = half((int(rng() % 4097) - 2048) / 4096.f);
+    auto* dw = dalloc<uint16_t>(w.size());
+    auto* dq = dalloc<float>(q.size());
+    auto* dx = dalloc<half>(x.size());
+    auto* dy = dalloc<half>(ref.size());
+    h2d(dw, w.data(), w.size() * sizeof(uint16_t));
+    h2d(dq, q.data(), q.size() * sizeof(float));
+    h2d(dx, x.data(), x.size() * sizeof(half));
+    size_t checked = 0;
+    for (int m = 1; m <= 8; ++m) {
+        for (int tree : {0, 1}) {
+            TreePos tp{};
+            if (tree) {
+                tp.n = m;
+                for (int j = 0; j < m; ++j) tp.depth[j] = uint8_t((j + 1) / 2);
+            }
+            const int p = tree ? 32764 : 511;
+            const float theta = tree ? 500000.f : 10000.f;
+            const size_t size = m * nh * MLA_ROW;
+            mla_prep_q_gguf(FMT_GGUF_BF16, dw, dq, dy, m, nh, p, nullptr, false, theta, tp);
+            d2h(ref.data(), dy, size * sizeof(half));
+            Q().memset(dy, 0xff, size * sizeof(half));
+            mla_bf16_direct<true>(dw, dq, nullptr, nullptr, dy, m, nh, p, theta, tp);
+            d2h(dst.data(), dy, size * sizeof(half));
+            wait();
+            CHECK(!std::memcmp(dst.data(), ref.data(), size * sizeof(half)), "BF16 absorbed query and RoPE");
+            checked += size;
+        }
+        const size_t size = m * nh * MLA_VHEAD;
+        mla_vup_gguf(FMT_GGUF_BF16, dw, dx, dq, dy, m, nh);
+        d2h(ref.data(), dy, size * sizeof(half));
+        Q().memset(dy, 0xff, size * sizeof(half));
+        mla_bf16_direct<false>(dw, nullptr, dx, dq, dy, m, nh, 0, 0.f, {});
+        d2h(dst.data(), dy, size * sizeof(half));
+        wait();
+        CHECK(!std::memcmp(dst.data(), ref.data(), size * sizeof(half)), "BF16 gated value");
+        checked += size;
+    }
+    for (void* p : std::vector<void*>{dy, dx, dq, dw}) dfree(p);
+    if (!g_fail) printf("[PASS] BF16 decode MLA, %zu half outputs\n", checked);
+}
+
+static void test_q8_window() {
+    if (!dev_caps().is_bmg) {
+        printf("[SKIP] Q8 projection tests require Battlemage\n");
+        return;
+    }
+    constexpr int fmt = FMT_GGUF_Q8_0;
+    xe2::DenseScratch scratch;
+    size_t checked = 0;
+    std::mt19937 rng(179);
+    struct Shape { int m, n, k; };
+    const Shape shapes[] = {{8, 3072, 8192}, {8, 8192, 1024}, {1024, 8192, 3072},
+                            {2048, 3072, 8192}, {2048, 3072, 16384}};
+    for (const auto& s : shapes) {
+        const int n = s.n, k = s.k;
+        printf("[RUN] Q8 projection, M=%d N=%d K=%d\n", s.m, n, k);
+        std::vector<uint8_t> raw(n * gguf_row_bytes(fmt, k)), packed(xe2::packed_bytes(fmt, n, k));
+        std::vector<float> x(s.m * k), ref(s.m * n), out(s.m * n);
+        for (auto& u : raw) u = uint8_t(rng());
+        for (size_t i = 1; i < raw.size(); i += 34) raw[i] = uint8_t(16 + rng() % 32);
+        for (auto& v : x) v = (int(rng() % 511) - 255) / 512.f;
+        xe2::pack_weights_host(fmt, raw.data(), packed.data(), n, k);
+        auto* dw = dalloc<uint8_t>(packed.size());
+        auto* dx = dalloc<float>(x.size());
+        auto* dy = dalloc<float>(out.size());
+        h2d(dw, packed.data(), packed.size());
+        h2d(dx, x.data(), sizeof(float) * x.size());
+        auto run = [&](int offset, int rows) {
+            return xe2::linear_gguf_xe2(Q(), fmt, dw, true, n, k, nullptr, dx + k * offset,
+                                         dy + n * offset, rows, scratch);
+        };
+        // The two-row packed path uses the original four-way reduction.
+        if (n == 3072 && ((s.m == 8 && k == 8192) || k == 16384)) {
+            const size_t bytes = n * sizeof(float);
+            CHECK(run(0, 2), "Q8 two-row reference");
+            d2h(ref.data(), dy, bytes);
+            Q().memset(dy, 0xff, bytes);
+            CHECK(run(0, 1), "Q8 single-row output");
+            d2h(out.data(), dy, bytes);
+            wait();
+            CHECK(!std::memcmp(out.data(), ref.data(), bytes), "Q8 single-row output must be bitwise");
+            checked += n;
+        }
+        // 512-row prefill uses the original traversal. Check one complete
+        // stripe and a second block beyond the first 1024 input rows.
+        const int block = s.m == 8 ? 4 : 512;
+        for (int m = s.m == 8 ? 5 : s.m; m <= s.m; ++m) {
+            const size_t bytes = m * n * sizeof(float);
+            for (int start = 0; start < m; start += block)
+                CHECK(run(start, std::min(block, m - start)), "Q8 projection reference");
+            d2h(ref.data(), dy, bytes);
+            wait();
+            Q().memset(dy, 0xff, bytes);
+            if (m >= 1024) printf("[RUN] Q8 prefill, complete panels\n");
+            CHECK(run(0, m), "Q8 projection dispatch");
+            d2h(out.data(), dy, bytes);
+            wait();
+            CHECK(!std::memcmp(out.data(), ref.data(), bytes), "Q8 projection must be bitwise");
+            checked += m * n;
+        }
+        dfree(dy);
+        dfree(dx);
+        dfree(dw);
+    }
+    scratch.release(Q());
+    if (!g_fail) printf("[PASS] Q8 window and prefill, %zu float outputs\n", checked);
+}
+
+static void test_bf16_prefill_rows() {
+    struct Shape { int m, n, k; };
+    const Shape shapes[] = {{1, 576, 3072}, {2, 1536, 3072}, {3, 3072, 1536}, {4, 1024, 3072},
+                            {5, 1536, 3072}, {6, 3072, 1536}, {7, 3072, 1088}, {8, 1536, 3072},
+                            {16, 128, 128}, {17, 576, 1088}, {23, 1536, 3072},
+                            {41, 3072, 1536}, {64, 8192, 1024}, {32, 16384, 1024},
+                            {529, 1536, 3072}, {512, 3072, 1536}, {257, 3072, 1088}};
+    xe2::DenseScratch scratch;
+    size_t checked = 0;
+    for (const auto& s : shapes) {
+        const int m = s.m, n = s.n, k = s.k;
+        std::vector<uint16_t> x(m * k), w(n * k);
+        std::vector<float> got(m * n), ref(m * n);
+        uint32_t seed = 1234;
+        auto next = [&]() {
+            seed = 1664525u * seed + 1013904223u;
+            return seed >> 16;
+        };
+        for (auto& v : w) v = uint16_t((next() & 0x87ffu) | 0x3800u);
+        for (int i = 0; i < m * k; ++i) {
+            const auto u = next();
+            x[i] = uint16_t(i < k || i % 3 == 0 ? (u & 0x83ffu) : (u & 0xbfffu));
+        }
+        auto dx = dalloc<half>(x.size());
+        auto dw = dalloc<uint16_t>(w.size());
+        auto dy = dalloc<float>(got.size());
+        h2d(dx, x.data(), x.size() * sizeof(uint16_t));
+        h2d(dw, w.data(), w.size() * sizeof(uint16_t));
+        auto run = [&](int start, int rows) {
+            return xe2::gemv_raw_gguf(Q(), FMT_GGUF_BF16, reinterpret_cast<const uint8_t*>(dw),
+                                      nullptr, dx + start * k, dy + start * n, rows, n, k);
+        };
+        for (int i = 0; i < m; i += 8) CHECK(run(i, std::min(8, m - i)), "BF16 reference dispatch");
+        d2h(ref.data(), dy, ref.size() * sizeof(float));
+        Q().memset(dy, 0xff, got.size() * sizeof(float));
+        CHECK(xe2::linear_gguf_xe2(Q(), FMT_GGUF_BF16, dw, false, n, k, dx, nullptr, dy, m, scratch),
+              "BF16 prefill dispatch");
+        d2h(got.data(), dy, got.size() * sizeof(float));
+        wait();
+        CHECK(std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }), "finite BF16 panel");
+        CHECK(!std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)), "BF16 prefill must be bitwise");
+        checked += got.size();
+        dfree(dy);
+        dfree(dw);
+        dfree(dx);
+    }
+    scratch.release(Q());
+    if (!g_fail) printf("[PASS] BF16 prefill vs. eight-row projections, %zu elements\n", checked);
+}
+
+
+// The router consumes FP32 scores before selecting the experts.
+static void test_decode_topk() {
+    std::vector<float> logits(512), bias(512);
+    float *dl = dalloc<float>(512), *db = dalloc<float>(512), *dw = dalloc<float>(16);
+    int32_t* di = dalloc<int32_t>(16);
+    std::mt19937 rng(511137);
+    for (int i = 0; i < 16; ++i) {
+        for (int k = 0; k < 512; ++k) {
+            logits[k] = (int(rng() % 2001) - 1000) * 0.007f;
+            bias[k] = (int(rng() % 1001) - 500) * 0.0002f;
+            // Cover tied ranks, saturated gates, near ties and bias reversals.
+            if (i == 0) logits[k] = bias[k] = 0.0f;
+            if (i == 1) { logits[k] = float(k % 7); bias[k] = float(k % 3); }
+            if (i == 2) { logits[k] = k >= 496 ? 50.0f : -50.0f; bias[k] = 0.0f; }
+            if (i == 3) { logits[k] = 1e-7f * (k - 250); bias[k] = 0.0f; }
+            if (i == 4) { logits[k] = k % 8 ? 2.0f : -2.0f; bias[k] = k % 8 ? 0.0f : 1.0f; }
+        }
+        h2d(dl, logits.data(), 512 * sizeof(float));
+        h2d(db, bias.data(), 512 * sizeof(float));
+        int32_t expected[16], actual[16];
+        float ref[16], weights[16];
+        router_topk_sg(dl, db, di, dw, 16, 3.998f, 1);
+        d2h(expected, di, sizeof(expected));
+        d2h(ref, dw, sizeof(ref));
+        Q().memset(di, 0, sizeof(actual));
+        Q().memset(dw, 0xff, sizeof(weights));
+        router_topk_bmg(dl, db, di, dw, 3.998f, 1);
+        d2h(actual, di, sizeof(actual));
+        d2h(weights, dw, sizeof(weights));
+        wait();
+        CHECK(!std::memcmp(expected, actual, sizeof(actual)), "single-token top-k order");
+        CHECK(!std::memcmp(ref, weights, sizeof(weights)), "single-token top-k normalization");
+    }
+    dfree(di);
+    dfree(dw);
+    dfree(db);
+    dfree(dl);
+    if (!g_fail) printf("[PASS] Router ranks and normalized weights, 16 cases\n");
+}
+
+
+static void test_decode_router() {
+    constexpr int n = 512, k = 3072, m = 9;
+    std::vector<float> w(n * k), x(m * k), ref(m * n), got(m * n), bias(n);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = float(int(i * 31u % 1009u) - 501) / 12727.f;
+    for (int i = 0; i < m * k; ++i) x[i] = float(i * 73 % 743 - 351) / 359.f;
+    for (int i = 0; i < n; ++i) bias[i] = float(i % 5) / 512.f;
+    float* dw = dalloc<float>(w.size());
+    float* dx = dalloc<float>(m * k);
+    float* dy = dalloc<float>(m * n);
+    float* db = dalloc<float>(n);
+    float* ds = dalloc<float>(m * 16);
+    int32_t* di = dalloc<int32_t>(m * 16);
+    h2d(dw, w.data(), w.size() * sizeof(float));
+    h2d(dx, x.data(), x.size() * sizeof(float));
+    h2d(db, bias.data(), n * sizeof(float));
+    for (int t = 1; t <= m; ++t) {
+        const size_t bytes = t * n * sizeof(float);
+        k_linear_f32<8>(dw, n, k, dx, dy, t);
+        d2h(ref.data(), dy, bytes);
+        dzero(dy, bytes);
+        linear_f32(dw, n, k, dx, dy, t);
+        d2h(got.data(), dy, bytes);
+        wait();
+        CHECK(std::all_of(got.begin(), got.begin() + t * n, [](float v) { return std::isfinite(v); }), "finite router scores");
+        CHECK(!std::memcmp(ref.data(), got.data(), bytes), "router scores");
+        if (t > 8) continue;
+        std::vector<int32_t> ids(t * 16), indices(t * 16);
+        std::vector<float> weights(t * 16), expected(t * 16);
+        router_topk_sg(dy, db, di, ds, 16, 3.998f, t);
+        d2h(ids.data(), di, ids.size() * sizeof(int32_t));
+        d2h(expected.data(), ds, expected.size() * sizeof(float));
+        dzero(di, ids.size() * sizeof(int32_t));
+        dzero(ds, expected.size() * sizeof(float));
+        router_topk_bmg(dy, db, di, ds, 3.998f, t);
+        d2h(indices.data(), di, indices.size() * sizeof(int32_t));
+        d2h(weights.data(), ds, weights.size() * sizeof(float));
+        wait();
+        CHECK(ids == indices && !std::memcmp(expected.data(), weights.data(), weights.size() * sizeof(float)), "router ranks and weights");
+    }
+    dfree(di);
+    dfree(ds);
+    dfree(db);
+    dfree(dy);
+    dfree(dx);
+    dfree(dw);
+    if (!g_fail) printf("[PASS] Router projection and ranks through eight rows, nine-row projection fallback\n");
+}
+
+// Exercise full and partial 16-row grids on the small FP32 index projection.
+static void test_index_projection() {
+    constexpr int n = 16, k = 3072, m = 257;
+    std::vector<float> w(n * k), ref(m * n), got(m * n);
+    std::vector<half> x(m * k);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = float(int(i * 179u % 997u) - 517) / 731.f;
+    for (size_t i = 0; i < x.size(); ++i) x[i] = half(float(int(i * 37u % 771u) - 347) / 568.f);
+    auto dw = dalloc<float>(w.size());
+    auto dx = dalloc<half>(x.size());
+    auto dy = dalloc<float>(got.size());
+    h2d(dw, w.data(), w.size() * sizeof(float));
+    h2d(dx, x.data(), x.size() * sizeof(half));
+    auto run = [&](int off, int rows) {
+        gguf_kern::k_linear_gguf_sg32<FMT_GGUF_F32, 16>(reinterpret_cast<const uint8_t*>(dw), n, k,
+            dx + off * k, dy + off * n, rows, nullptr, nullptr);
+    };
+    for (int t = 0; t < m; t += 16) run(t, std::min(16, m - t));
+    d2h(ref.data(), dy, ref.size() * sizeof(float));
+    Q().memset(dy, 0xff, got.size() * sizeof(float));
+    run(0, m);
+    d2h(got.data(), dy, got.size() * sizeof(float));
+    wait();
+    CHECK(std::all_of(got.begin(), got.end(), [](float a) { return std::isfinite(a); }), "finite index projection");
+    CHECK(!std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)), "tiled index projection");
+    dfree(dy);
+    dfree(dw);
+    dfree(dx);
+    if (!g_fail) printf("[PASS] Index projection, %zu FP32 elements\n", got.size());
+}
+
 // Compare three streamed waves against the same experts one list at a time.
 // One nonzero weight per token also makes the result invariant to moving an
 // expert into VRAM, which changes the order of the partial sums.
@@ -610,8 +1318,61 @@ static void test_dfly_slot_scale() {
     if (!g_fail) printf("[PASS] DFly confidence and both correction inputs share the scaled vector\n");
 }
 
+static void test_gguf_hc_decode() {
+    constexpr int rows = 9, width = NHC * HID, partials = 24 * 9;
+    std::mt19937 rng(411215);
+    auto make = [&](int n, float factor) {
+        std::vector<float> v(n);
+        for (auto& a : v) a = float(int(rng() % 2001) - 1000) * factor;
+        float* p = dalloc<float>(n);
+        h2d(p, v.data(), n * sizeof(float));
+        wait();
+        return p;
+    };
+    float *a = make(rows * HID, 0.00031f), *b = make(rows * HID, 0.000187f);
+    float *x = make(rows * width, 0.00091f), *nw = make(HID, 0.001f);
+    float *scale = make(2, 0.0022f), *base = make(8, 0.00067f), *fn = make(width * 8, 0.000093f);
+    float *post = dalloc<float>(NHC * rows), *pre = dalloc<float>(NHC * rows);
+    float *part = dalloc<float>(rows * partials), *cur = dalloc<float>(rows * HID), *xx = dalloc<float>(rows * width);
+    half* h = dalloc<half>(rows * HID);
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, rows}) {
+        for (bool extra : {false, true}) {
+            auto run = [&](bool gguf) {
+                std::vector<uint8_t> out;
+                auto read = [&](auto* p, int count) {
+                    const size_t off = out.size(), bytes = count * sizeof(*p);
+                    out.resize(off + bytes);
+                    d2h(out.data() + off, p, bytes);
+                    wait();
+                };
+                // Distinct sentinels detect missing writes even at slab boundaries.
+                Q().memset(part, gguf ? 0x55 : 0xaa, n * partials * sizeof(float));
+                hc_mix2_reduce_norm(x, fn, scale, base, nw, part, pre, post, h, extra ? cur : nullptr,
+                                    8, 1e-6f, 1e-4f, 2.0f, 1e-6f, n, gguf);
+                read(part, n * partials);
+                read(pre, n * NHC);
+                read(post, n * NHC);
+                read(h, n * HID);
+                if (extra) read(cur, n * HID);
+                d2d(xx, x, n * width * sizeof(float));
+                add_rms_post(a, extra ? b : nullptr, nw, xx, post, HID, 1e-6f, n, gguf);
+                read(xx, n * width);
+                return out;
+            };
+            const auto ref = run(false);
+            CHECK(run(true) == ref, "GGUF HC projections, norm and residual update");
+        }
+    }
+    wait();
+    for (float* p : {a, b, x, nw, scale, base, fn, post, pre, part, cur, xx}) dfree(p);
+    dfree(h);
+    if (!g_fail) std::printf("[PASS] GGUF HC rows 1..8 and nine-row fallback (%s)\n",
+                             dev_caps().is_bmg ? "BMG" : "generic");
+}
+
 // Optional device regression with one real GGUF layer. Keep the ordinary host suite GPU-free.
 static int test_packed_expert_rows(const char* path) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     hy4::Manifest man;
     GgufModelInfo info;
     std::string err;
@@ -629,6 +1390,31 @@ static int test_packed_expert_rows(const char* path) {
         return 1;
     }
     test_dfly_slot_scale();
+    if (g_fail) return 1;
+    test_gguf_hc_decode();
+    if (g_fail) return 1;
+    test_decode_topk();
+    if (g_fail) return 1;
+    test_decode_router();
+    if (g_fail) return 1;
+    test_index_projection();
+    if (g_fail) return 1;
+    test_index_scores();
+    test_index_selection();
+    if (g_fail) return 1;
+    test_short_mla();
+    if (g_fail) return 1;
+    test_q8_draft_mla_regs();
+    if (g_fail) return 1;
+    test_bf16_decode_mla();
+    if (g_fail) return 1;
+    test_bf16_prefill_mla();
+    if (g_fail) return 1;
+    test_xmx_prefill_attention();
+    if (g_fail) return 1;
+    test_q8_window();
+    if (g_fail) return 1;
+    test_bf16_prefill_rows();
     if (g_fail) return 1;
     test_float_panel_reuse(path, l, info.swiglu_clamp);
     if (g_fail) return 1;

@@ -129,9 +129,40 @@ inline void hc_mix2(const float* x, const float* fn, const float* scale, const f
 // Bit-identical to f96da6f22's hc_mix2 + hc_reduce_norm while cutting 84 launches/step!
 inline void hc_mix2_reduce_norm(const float* x, const float* fn, const float* scale, const float* base, const float* nw,
                                 float* part, float* pre, float* post, half* outh, float* outf, int nout,
-                                float eps, float hc_eps, float hc_mag, float norm_eps, int T) {
+                                float eps, float hc_eps, float hc_mag, float norm_eps, int T, bool gguf = false) {
     constexpr int NWG = 24, K = NHC * HID, PER = K / NWG, BT = 128;
-    Q().parallel_for(NR((size_t)T * NWG, BT), [=](sycl::nd_item<1> it) REQD_SG32 {
+    if (gguf && T >= 1 && T <= 8 && nout == 8 && dev_caps().is_bmg) {
+        // Divide the eight gates among more groups. Each dot keeps its
+        // original 512 inputs, lane order and four sub-group partials.
+        constexpr int cols = 2;
+        static_assert(PER == 512 && BT == 128 && 8 % cols == 0);
+        Q().parallel_for(NR(T * NWG * (8 / cols), BT), [=](sycl::nd_item<1> it) REQD_SG32 {
+            float* sh = lmem<float, (cols + 1) * 4>(it);
+            const int group = (int)it.get_group(0), slab = group % NWG;
+            const int t = group / (NWG * (8 / cols)), col = (group / NWG * cols) % 8;
+            const int tid = (int)it.get_local_id(0);
+            float dot[cols + 1]{};
+#pragma unroll
+            for (int i = 0; i < PER; i += BT) {
+                const int k = slab * PER + tid + i;
+                const float v = x[t * K + k];
+#pragma unroll
+                for (int j = 0; j < cols; ++j) dot[j] += v * fn[(col + j) * K + k];
+                dot[cols] += v * v;
+            }
+#pragma unroll
+            for (int j = 0; j <= cols; ++j) {
+                const float total = sg_sum(it, dot[j]);
+                if ((tid & 31) == 0) sh[4 * j + (tid >> 5)] = total;
+            }
+            sycl::group_barrier(it.get_group());
+            // Only the first group of columns writes the common square sum.
+            if (tid < cols || (col == 0 && tid == cols)) {
+                const int i = 4 * tid, dst = tid == cols ? 8 : col + tid;
+                part[(t * NWG + slab) * 9 + dst] = sh[i] + sh[i + 1] + sh[i + 2] + sh[i + 3];
+            }
+        });
+    } else Q().parallel_for(NR((size_t)T * NWG, BT), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* shv = lmem<float, 9 * 4>(it);
         const int g = (int)it.get_group(0), t = g / NWG, slab = g % NWG, tid = (int)it.get_local_id(0);
         const float* xt = x + (size_t)t * K;
@@ -261,7 +292,33 @@ inline void add_rms(const float* a, const float* b, const float* w, float* out, 
 }
 
 // ---- add_rms + hc_post in one kernel: out = rmsnorm(a (+ b), w); x[t][h][:] += out * post[t][h]   (same arithmetic as add_rms followed by hc_post, no `sub` buffer)
-inline void add_rms_post(const float* a, const float* b, const float* w, float* x, const float* post, int D, float eps, int rows) {
+inline void add_rms_post(const float* a, const float* b, const float* w, float* x, const float* post,
+                         int D, float eps, int rows, bool gguf = false) {
+    if (gguf && rows >= 1 && rows <= 8 && D == HID && dev_caps().is_bmg) {
+        // Keep the same 256-lane sum in each group. Only the update is
+        // sharded, so no atomics or second launch is needed for the norm.
+        static_assert(HID == 3072 && NHC == 4);
+        Q().parallel_for(NR(rows * HID / 256, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
+            float* sh = lmem<float, 32>(it);
+            const int tid = (int)it.get_local_id(0);
+            const int t = (int)it.get_group(0) / (HID / 256);
+            float ss = 0;
+#pragma unroll
+            for (int i = t * HID + tid; i < (t + 1) * HID; i += 256) {
+                const float v = a[i] + (b ? b[i] : 0.0f);
+                ss += v * v;
+            }
+            ss = wg_sum(it, ss, sh);
+            const float inv = sycl::rsqrt(ss / HID + eps);
+            const int i = (int)it.get_global_id(0);
+            const float v = a[i] + (b ? b[i] : 0.0f);
+            const int col = i - t * HID;
+            const float out = v * inv * w[col];
+#pragma unroll
+            for (int h = 0; h < NHC; ++h) x[(t * NHC + h) * HID + col] += out * post[t * NHC + h];
+        });
+        return;
+    }
     Q().parallel_for(NR(rows, 256), [=](sycl::nd_item<1> it) REQD_SG32 {
         float* sh = lmem<float, 32>(it);
         const size_t t = it.get_group(0);
@@ -464,6 +521,41 @@ inline void router_topk_sg(const float* logits, const float* bias, int32_t* idx,
         if (lane < K) w[t * K + lane] = pk[lane] / (sum + 1e-20f) * scale;
     });
 }
+
+// One subgroup per candidate, 16 candidates per group. The original
+// selector breaks equal scores in ascending expert order. Preserve that
+// order when counting how many candidates precede each expert.
+inline void router_topk_bmg(const float* logits, const float* bias, int32_t* idx, float* w, float scale, int T) {
+    Q().parallel_for(NR(T * 32, 512), [=](sycl::nd_item<1> it) REQD_SG32 {
+        float* scores = lmem<float, 512>(it);
+        const int tid = (int)it.get_local_id(0), lane = tid & 31;
+        const int t = (int)it.get_group(0) / 32;
+        const int e = (int)it.get_global_id(0) / 32 % 512;
+        const float s = sigmoidf_(logits[t * 512 + tid]) + bias[tid];
+        // Keep unordered scores at the bottom, including when fewer than
+        // 16 scores exceed the original selector's initial lower bound.
+        scores[tid] = s > -3.0e38f ? s : -3.0e38f;
+        sycl::group_barrier(it.get_group());
+        const float key = scores[e];
+        int preceding = 0;
+#pragma unroll
+        for (int i = lane; i < 512; i += 32)
+            preceding += scores[i] > key || (scores[i] == key && i < e);
+        const int rank = sycl::reduce_over_group(it.get_sub_group(), preceding, sycl::plus<int>());
+        if (lane == 0 && rank < 16) idx[t * 16 + rank] = e;
+    });
+    Q().parallel_for(NR(T, 32), [=](sycl::nd_item<1> it) REQD_SG32 {
+        const int lane = (int)it.get_local_id(0);
+        const int t = (int)it.get_group(0);
+        const float p = sigmoidf_(logits[t * 512 + idx[t * 16 + (lane & 15)]]);
+        float sum = 0;
+        // Normalize the unbiased probabilities in rank order.
+#pragma unroll
+        for (unsigned i = 0; i < 16; ++i) sum += sycl::select_from_group(it.get_sub_group(), p, i);
+        if (lane < 16) w[t * 16 + lane] = p / (sum + 1e-20f) * scale;
+    });
+}
+
 
 // ---- argmax over logits [V] (one row) -> token id; 1 group of 1024
 inline void argmax_row(const float* logits, int V, int32_t* out) {

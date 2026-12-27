@@ -349,6 +349,61 @@ inline void score_xmx_sg16(const half* iq, const float* hw, const half* pooled, 
 }
 #endif
 
+// Each subgroup follows a row of the 16-head indexer. Each lane keeps the
+// scalar dot order for its head. Combine the heads in increasing order.
+inline void score_rows(const half* iq, const float* hw, const half* pooled, const half* tmp, float* sc,
+                       int p0, TreePos tp, int ldS, float hscale, int T) {
+    constexpr int Columns = 4;
+    int last = T - 1;
+    if (tp.n) {
+        last = 0;
+        for (int t = 0; t < tp.n; ++t) last = std::max(last, int(tp.depth[t]));
+    }
+    const int G = std::max(1, (p0 + last + 1) / 4);
+    const size_t groups = (G + 8 * Columns - 1) / (8 * Columns);
+    Q().parallel_for(sycl::nd_range<2>({size_t(T), groups * 128}, {1, 128}),
+                     [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+        const auto sg = it.get_sub_group();
+        const int h = static_cast<int>(sg.get_local_linear_id()), t = static_cast<int>(it.get_group(0));
+        const int first = static_cast<int>(it.get_group(1) * 8 + sg.get_group_linear_id()) * Columns;
+        if (first >= G) return;
+        const int boundary = p0 >> 2;
+        const int valid = (p0 + (tp.n ? int(tp.depth[t]) : t)) >> 2;
+        const half* q = iq + (size_t(t) * 16 + h) * 128;
+        const half* key[Columns];
+#pragma unroll
+        for (int j = 0; j < Columns; ++j) {
+            const int g = first + j;
+            key[j] = g >= valid || g >= G ? q :
+                     tp.n && tmp && g >= boundary ? tmp + (t * 2 + g - boundary) * 128 : pooled + size_t(g) * 128;
+        }
+        float sums[Columns]{};
+#pragma unroll 16
+        for (int k = 0; k < 128; ++k) {
+            const float x = float(q[k]);
+#pragma unroll
+            for (int j = 0; j < Columns; ++j) sums[j] += x * float(key[j][k]);
+        }
+        float acc[Columns]{};
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float scale = hw[t * 16 + i] * hscale;
+#pragma unroll
+            for (int j = 0; j < Columns; ++j) {
+                const float dot = sycl::select_from_group(sg, sums[j], i);
+                acc[j] += sycl::fmax(dot, 0.0f) * scale;
+            }
+        }
+        if (h == 0) {
+#pragma unroll
+            for (int j = 0; j < Columns; ++j) {
+                const int g = first + j;
+                if (g < G) sc[size_t(t) * ldS + g] = g < valid ? acc[j] : -INFINITY;
+            }
+        }
+    });
+}
+
 // Standard IndexPool score (exact fp32 accumulation for decode/verify & non-XMX; dispatches to score_xmx / score_xmx_sg16 for prefill T >= 16)
 inline void score(const half* iq, const float* hw, const half* pooled, float* sc, int p0, int G, int ldS, float hscale, int T) {
     const bool allow_xmx = !(std::getenv("HY4S_MLA_XMX") && std::getenv("HY4S_MLA_XMX")[0] == '0');
@@ -449,7 +504,9 @@ inline void score_tree(const half* iq, const float* hw, const half* pooled, cons
 }
 
 // per token: select top n_top pools via 4-pass 8-bit radix select (8x fewer passes than 33-round binary search; supports linear & Tree-8 + d_step!)
-inline void select_impl(const float* score, int ldS, int p0_host, const StepParams* d_step, int n_top, int kmax, int32_t* keys, int32_t* nkeys, int T, TreePos tp_host = {}) {
+template<bool Parallel = false>
+inline void select_impl(const float* score, int ldS, int p0_host, const StepParams* d_step, int n_top, int kmax,
+                        int32_t* keys, int32_t* nkeys, int T, TreePos tp_host = {}) {
     Q().submit([&](sycl::handler& ch) {
         sycl::local_accessor<int, 1> hist(256, ch);
         sycl::local_accessor<int, 1> o_gt(256, ch);
@@ -478,6 +535,7 @@ inline void select_impl(const float* score, int ldS, int p0_host, const StepPara
                 hist[tid] = 0;
                 sycl::group_barrier(it.get_group());
                 const uint32_t pre = su[0];
+                const int need = si[0];
                 for (int g = tid; g < grp; g += 256) {
                     const uint32_t k = f2key(sc[g]);
                     if ((k & mask) == pre) {
@@ -486,9 +544,18 @@ inline void select_impl(const float* score, int ldS, int p0_host, const StepPara
                     }
                 }
                 sycl::group_barrier(it.get_group());
-                if (tid == 0) {
+                if constexpr (Parallel) {
+                    // A descending exclusive scan identifies the sole bin
+                    // containing the desired rank, including a partial tie.
+                    const int d = 255 - tid;
+                    const int count = hist[d];
+                    const int before = sycl::exclusive_scan_over_group(it.get_group(), count, sycl::plus<int>());
+                    if (before < need && need <= before + count) {
+                        si[0] = need - before;
+                        su[0] = pre | (uint32_t(d) << shift);
+                    }
+                } else if (tid == 0) {
                     int acc = 0, d = 255;
-                    const int need = si[0];
                     for (; d > 0; --d) {
                         if (acc + hist[d] >= need) break;
                         acc += hist[d];
@@ -498,23 +565,35 @@ inline void select_impl(const float* score, int ldS, int p0_host, const StepPara
                 }
                 sycl::group_barrier(it.get_group());
             }
-            if (tid == 0) { su[1] = su[0]; si[2] = 0; }
-            sycl::group_barrier(it.get_group());
-            const uint32_t thr = su[1];
-            auto sg_obj = it.get_sub_group();
-            int c = 0;
-            for (int g = tid; g < grp; g += 256) c += (f2key(sc[g]) > thr) ? 1 : 0;
-            c = sycl::reduce_over_group(sg_obj, c, sycl::plus<int>());
-            if (sg_obj.get_local_linear_id() == 0) red[sg_obj.get_group_linear_id()] = c;
-            sycl::group_barrier(it.get_group());
-            if (tid == 0) {
-                int tot = 0;
-                const int nsg = (int)sg_obj.get_group_linear_range();
-                for (int w = 0; w < nsg; ++w) tot += red[w];
-                si[1] = tot;
+            uint32_t thr;
+            int n_gt;
+            if constexpr (Parallel) {
+                // After all four passes the remaining rank is exactly
+                // the number to take from the equality bin.
+                thr = su[0];
+                n_gt = n_top - si[0];
+            } else {
+                if (tid == 0) {
+                    su[1] = su[0];
+                    si[2] = 0;
+                }
+                sycl::group_barrier(it.get_group());
+                thr = su[1];
+                auto sg_obj = it.get_sub_group();
+                int c = 0;
+                for (int g = tid; g < grp; g += 256) c += (f2key(sc[g]) > thr) ? 1 : 0;
+                c = sycl::reduce_over_group(sg_obj, c, sycl::plus<int>());
+                if (sg_obj.get_local_linear_id() == 0) red[sg_obj.get_group_linear_id()] = c;
+                sycl::group_barrier(it.get_group());
+                if (tid == 0) {
+                    int tot = 0;
+                    const int nsg = (int)sg_obj.get_group_linear_range();
+                    for (int w = 0; w < nsg; ++w) tot += red[w];
+                    si[1] = tot;
+                }
+                sycl::group_barrier(it.get_group());
+                n_gt = si[1];
             }
-            sycl::group_barrier(it.get_group());
-            const int n_gt = si[1];
             const int n_eq_need = n_top - n_gt;
             {
                 const int chunk = (grp + 255) / 256;
@@ -525,22 +604,35 @@ inline void select_impl(const float* score, int ldS, int p0_host, const StepPara
                     cg += k > thr ? 1 : 0;
                     ce += k == thr ? 1 : 0;
                 }
-                o_gt[tid] = cg;
-                o_eq[tid] = ce;
-                sycl::group_barrier(it.get_group());
-                if (tid == 0) {
-                    int sg = 0, se = 0;
-                    for (int i = 0; i < 256; ++i) {
-                        const int a = o_gt[i], b = o_eq[i];
-                        o_gt[i] = sg;
-                        o_eq[i] = se;
-                        sg += a;
-                        se += b;
+                int sg, se;
+                if constexpr (Parallel) {
+                    // Short GGUF windows with fewer than 65536 pooled keys
+                    // fit in a single scan. The two ordered counts
+                    // cannot carry into each other.
+                    const uint32_t packed = uint32_t(cg) | (uint32_t(ce) << 16);
+                    const uint32_t prefix =
+                        sycl::exclusive_scan_over_group(it.get_group(), packed, sycl::plus<uint32_t>());
+                    sg = prefix & 65535;
+                    se = prefix >> 16;
+                } else {
+                    o_gt[tid] = cg;
+                    o_eq[tid] = ce;
+                    sycl::group_barrier(it.get_group());
+                    if (tid == 0) {
+                        int sg = 0, se = 0;
+                        for (int i = 0; i < 256; ++i) {
+                            const int a = o_gt[i], b = o_eq[i];
+                            o_gt[i] = sg;
+                            o_eq[i] = se;
+                            sg += a;
+                            se += b;
+                        }
+                        si[2] = n_gt + sycl::min(se, n_eq_need);
                     }
-                    si[2] = n_gt + sycl::min(se, n_eq_need);
+                    sycl::group_barrier(it.get_group());
+                    sg = o_gt[tid];
+                    se = o_eq[tid];
                 }
-                sycl::group_barrier(it.get_group());
-                int sg = o_gt[tid], se = o_eq[tid];
                 for (int g = g0; g < g1; ++g) {
                     const uint32_t k = f2key(sc[g]);
                     int s = -1;
@@ -551,7 +643,7 @@ inline void select_impl(const float* score, int ldS, int p0_host, const StepPara
                 }
             }
             sycl::group_barrier(it.get_group());
-            const int npool = si[2];
+            const int npool = Parallel ? n_top : si[2];
             const int nown = pos - 4 * grp + 1;
             for (int i = tid; i < nown; i += 256) kl[4 * npool + i] = 4 * grp + i;
             if (tid == 0) nkeys[t] = 4 * npool + nown;
