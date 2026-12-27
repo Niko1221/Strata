@@ -1881,8 +1881,9 @@ void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __n
 }
 
 void launch_gdp_verify_ro(const GdpCommitDesc& desc, const __nv_bfloat16* o_norm_w, __nv_bfloat16* d_o, __nv_bfloat16* d_onorm,
-                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st) {
-    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st);
+                          int T, int H, float decay_lower_bound, float eps, cudaStream_t st,
+                          int8_t* xq_out, float* xsc_out) {
+    gdppp::launch_gdp_verify_ro_impl(desc, o_norm_w, d_o, d_onorm, T, H, decay_lower_bound, eps, st, xq_out, xsc_out);
 }
 
 void launch_gdp_commit(const GdpCommitDesc* d_descs, int n_layers, int n_commit, int H, float decay_lower_bound, cudaStream_t st) {
@@ -2562,15 +2563,26 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
     }
 }
 
+void hip_act_buf_ptrs(int8_t** xq_out, float** xsc_out) {
+#if defined(STRATA_USE_HIP)
+    if (xq_out) *xq_out = hipiq::g_act_buf.xq;
+    if (xsc_out) *xsc_out = hipiq::g_act_buf.xsc;
+#else
+    if (xq_out) *xq_out = nullptr;
+    if (xsc_out) *xsc_out = nullptr;
+#endif
+}
+
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
-                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant) {
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
     if (hip_iq_on) {
-        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)
-                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)) return;
+        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)
+                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)) return;
     }
 #else
+    (void)x_prequant;
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
     if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);

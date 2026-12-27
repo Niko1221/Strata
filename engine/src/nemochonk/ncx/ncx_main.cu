@@ -1568,13 +1568,13 @@ struct Engine {
 #endif
     }
     // y[M,N] (bf16) = W x[M,K]
-    void qlin(const QLin& w, const bf16* x, int M, bf16* y) {
+    void qlin(const QLin& w, const bf16* x, int M, bf16* y, bool x_prequant = false) {
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (w.is_iq()) {
             if (M <= 8) {
                 if (sm120_iq_single_on && (M == 1 || M == 4 || M == 8) &&
                     ncx::sm120::launch_iq_single_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st)) return;
-                ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st);
+                ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st, x_prequant);
                 return;
             }
             if (sm120_prefill_on && M >= 16 &&
@@ -1681,14 +1681,14 @@ struct Engine {
     cudaEvent_t ev_rd = nullptr;  // the routed branch has read the wide streams (the mixer branch may update them)
     bool use_fuse2 = std::getenv("NCX_FUSE2") != nullptr && std::atoi(std::getenv("NCX_FUSE2")) != 0;  // fused route/up/epilogue kernels: off by default (tokens differ from the unfused path, gain < 1%)
     bool fuse_decode_ok(int T) const { return T == 1 && use_fuse2 && !sub_cb && !peer && !acfg.trunk_dp; }
-    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra) {
+    void qlin_write(const QLin& w, bf16* x, int T, bool act, const float* wp, const float* rp, bf16* ybuf, const bf16* extra, bool x_prequant = false) {
         if (!pack.is_gguf && !w.bf && !w.is_qsub() && !w.is_iq() && fuse_decode_ok(T) && use_fused && ncx::gemv_fused_supported(w.K) && w.N == H) {
             ncx::WrArgs wr;
             wr.streams = d_streams; wr.wp = wp; wr.rp = rp; wr.extra = extra; wr.mf = MAX_FORGET;
             ncx::launch_gemv_q8f_write(w.q, w.sc, x, w.N, w.K, w.fwht, act, CLAMP, wr, st);
             return;
         }
-        if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf);
+        if (act) qlin_act(w, x, T, ybuf); else qlin(w, x, T, ybuf, x_prequant);
         if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
         else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
     }
@@ -2038,7 +2038,7 @@ struct Engine {
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
     void forward(const int* ids, int T);
-    void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
+    void run_gdp(Layer& l, int T, bool skip_wo = false, bool* wo_preq_out = nullptr);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
     void logits(int row0, int n);
     void reset();
@@ -6076,7 +6076,7 @@ void Engine::reset() {
     }
 }
 
-void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
+void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool* wo_preq_out) {
     Gdp& g = l.gdp;
     pmark("g_pre");
     auto run_in = [&](bf16* dst) {
@@ -6114,11 +6114,17 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     if (rec_commit) {
         run_in(g.ver_fused);
         pmark("g_in");
+        int8_t* gxq = nullptr; float* gxsc = nullptr;
+        bool gpq = false;
+#if defined(STRATA_USE_HIP)
+        if (T <= 8 && g.wo.is_iq()) { ncx::hip_act_buf_ptrs(&gxq, &gxsc); gpq = (gxq && gxsc); }
+#endif
         ncx::GdpCommitDesc desc{g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm};
-        ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st);
+        ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o, d_gdp_onorm, T, GDP_HEADS, -1e30f, EPS, st, gxq, gxsc);
         pmark("g_ver_ro");
+        if (wo_preq_out) *wo_preq_out = gpq;
         if (skip_wo) return;
-        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        qlin(g.wo, d_gdp_onorm, T, d_mixer, gpq);
         return;
     }
     run_in(d_gdp_fused);
@@ -6129,12 +6135,16 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
 #if defined(STRATA_USE_HIP)
     if (gdp_fuse && T >= 1 && T <= 8 && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3 && (((uintptr_t)g.ssm & 15u) == 0u) &&
         (((uintptr_t)d_gdp_fused | (uintptr_t)d_gdp_onorm) & 3u) == 0u) {
+        int8_t* gxq = nullptr; float* gxsc = nullptr;
+        bool gpq = false;
+        if (g.wo.is_iq()) { ncx::hip_act_buf_ptrs(&gxq, &gxsc); gpq = (gxq && gxsc); }
         ncx::launch_gdp_fused(d_gdp_fused, T, g.q_conv, g.conv_w, g.k_conv, g.conv_w + (size_t)DQ * 4, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4,
                               g.A_log, g.dt_bias, g.ssm, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS,
-                              rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr, rec ? g.v_hist : nullptr, rec ? g.ssm_hist : nullptr, st);
+                              rec ? g.q_hist : nullptr, rec ? g.k_hist : nullptr, rec ? g.v_hist : nullptr, rec ? g.ssm_hist : nullptr, st, gxq, gxsc);
         pmark("g_fused");
+        if (wo_preq_out) *wo_preq_out = gpq;
         if (skip_wo) return;
-        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        qlin(g.wo, d_gdp_onorm, T, d_mixer, gpq);
         return;
     }
 #endif
@@ -6520,21 +6530,22 @@ void Engine::forward(const int* ids, int T) {
     auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {
         if ((dbgp & 4) && l.mixer == 1) return;
         if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
-        if (l.mixer == 1) run_gdp(l, T, true);
+        bool wo_pq = false;
+        if (l.mixer == 1) run_gdp(l, T, true, &wo_pq);
         else run_dsa(l.dsa, pos, T, true);
         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
         const QLin& wo = (l.mixer == 1) ? l.gdp.wo : l.dsa.wo;
         bf16* m_in = (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o);
         if (use_wstep && fuse_ffn_read) {
-            qlin(wo, m_in, T, d_mixer);
+            qlin(wo, m_in, T, d_mixer, wo_pq);
             ncx::launch_wide_step(d_streams, d_mixer, nullptr, l.a_write, l.a_ret, MAX_FORGET,
                                   l.f_read, l.ffn_norm, d_ffn_in, nullptr, nullptr, nullptr, T, H, EPS, st, pack.is_gguf);
             ffn_in_ready = true;
         } else if (use_wstep && l.ffn == 0) {
-            qlin(wo, m_in, T, d_mixer);
+            qlin(wo, m_in, T, d_mixer, wo_pq);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
         } else {
-            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
+            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr, wo_pq);
         }
         pmark(l.mixer == 1 ? "mixer_gdp" : "mixer_dsa");
         if (sub_cb) { sub_cb("normed", d_normed, (size_t)T * H * 2); sub_cb("mixer", d_mixer, (size_t)T * H * 2); }
