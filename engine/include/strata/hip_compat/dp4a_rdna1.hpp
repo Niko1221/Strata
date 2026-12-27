@@ -21,11 +21,7 @@ __device__ __forceinline__ int dp4a_rdna1(int a, int b, int c) {
     int p2 = (int)(int8_t)(ua >> 16) * (int)(int8_t)(ub >> 16);
     int p3 = (int)(int8_t)(ua >> 24) * (int)(int8_t)(ub >> 24);
     // An empty asm on each product keeps the back end from fusing the four products into a dot instruction (gfx1012 would
-    // otherwise get one): the byte multiplies stay SDWA multiplies and the sum stays three-input adds.  The guard matters:
-    // the `"+v"` constraint is an AMDGPU register class, so the host emulation
-    // (tests/clean_p2/dp4a_rdna1_host_test.cpp, which defines __gfx1010__ itself) builds on an ARM64 host, where gcc
-    // has no `v` constraint and says "impossible constraint in 'asm'" (#4559: this blocked the whole CUDA test build on a
-    // Jetson AGX Thor).  Nothing changes for gfx1010 / gfx1012 code.
+    // otherwise get one): the byte multiplies stay SDWA multiplies and the sum stays three-input adds.
 #if defined(__HIP_DEVICE_COMPILE__)
     asm("" : "+v"(p0));
     asm("" : "+v"(p1));
