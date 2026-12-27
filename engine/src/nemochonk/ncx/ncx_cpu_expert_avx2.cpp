@@ -130,58 +130,6 @@ inline void rows_mx_r(const Tables& T, const uint8_t* base, const uint8_t* scb, 
     for (int r = 0; r < R; ++r) out[r] = hsum8(acc[r]);
 }
 
-// Branchless 4-row-at-a-time dense MXFP4 kernel (used for dense W1 where K=768 has ~0% sparsity; bit-exact with rows_mx_r).
-inline void rows_mx_dense4(const Tables& T, const uint8_t* base, const uint8_t* scb, size_t rb, size_t sb, int r0,
-                           int nrows, int nb, const float* x, float* out) {
-    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    const __m128i m0f = _mm_set1_epi8(0x0F);
-    int i = 0;
-    for (; i + 4 <= nrows; i += 4) {
-        const uint8_t* wr[4];
-        const uint8_t* sr[4];
-        __m256 acc[4];
-        for (int r = 0; r < 4; ++r) {
-            wr[r] = base + (size_t)(r0 + i + r) * rb;
-            sr[r] = scb + (size_t)(r0 + i + r) * sb;
-            acc[r] = _mm256_setzero_ps();
-        }
-        if (i + 8 <= nrows) {
-            for (int r = 0; r < 4; ++r) {
-                const uint8_t* pw = base + (size_t)(r0 + i + 4 + r) * rb;
-                _mm_prefetch((const char*)pw, _MM_HINT_T0);
-                _mm_prefetch((const char*)(pw + 128), _MM_HINT_T0);
-                _mm_prefetch((const char*)(pw + 256), _MM_HINT_T0);
-            }
-        }
-        for (int b = 0; b < nb; ++b) {
-            const float* xb = x + 32 * b;
-            const __m256 x0 = _mm256_loadu_ps(xb);
-            const __m256 x1 = _mm256_loadu_ps(xb + 8);
-            const __m256 x2 = _mm256_loadu_ps(xb + 16);
-            const __m256 x3 = _mm256_loadu_ps(xb + 24);
-            for (int r = 0; r < 4; ++r) {
-                const __m128i raw = _mm_loadu_si128((const __m128i*)(wr[r] + 16 * b));
-                const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(raw, m0f));
-                const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), m0f));
-                const __m128i e0 = _mm_unpacklo_epi8(lo, hi);
-                const __m128i e1 = _mm_unpackhi_epi8(lo, hi);
-                __m256 a = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(e0)), x0);
-                __m256 c = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(e0, 8))), x1);
-                a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(e1)), x2, a);
-                c = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(e1, 8))), x3, c);
-                acc[r] = _mm256_fmadd_ps(_mm256_add_ps(a, c), _mm256_set1_ps(T.mx_half[sr[r][b]]), acc[r]);
-            }
-        }
-        for (int r = 0; r < 4; ++r) out[i + r] = hsum8(acc[r]);
-    }
-    if (i < nrows) {
-        uint8_t nz4[256];
-        for (int b = 0; b < nb; ++b) nz4[b] = 15u;
-        for (; i + 2 <= nrows; i += 2) rows_mx_r<2>(T, base, scb, rb, sb, r0 + i, nb, x, nz4, out + i);
-        if (i < nrows) rows_mx_r<1>(T, base, scb, rb, sb, r0 + i, nb, x, nz4, out + i);
-    }
-}
-
 }  // namespace
 
 void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
@@ -190,10 +138,6 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
         const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
         const int nb = K >> 5;
         const uint8_t* scb = base + (size_t)rows * rb;
-        if (K == 768) {
-            rows_mx_dense4(T, base, scb, rb, sb, r0, nrows, nb, x, out);
-            return;
-        }
         // Precompute 4-bit quarter-nonzero mask per 32-element MXFP4 block (exploits 85.6% ReLU^2 sparsity in W2 with zero extra RAM).
         uint8_t nz4[256];
         const __m256 z = _mm256_setzero_ps();
@@ -454,7 +398,9 @@ inline int ctz32(uint32_t v) {
 inline __m256 e8m0_to_f32_8(const uint8_t* sc, __m256i c255) {
     const __m256i ev = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)sc));
     const __m256i m255 = _mm256_cmpeq_epi32(ev, c255);
-    return _mm256_castsi256_ps(_mm256_andnot_si256(m255, _mm256_slli_epi32(ev, 23)));
+    const __m256i m0 = _mm256_cmpeq_epi32(ev, _mm256_setzero_si256());
+    const __m256i bits = _mm256_or_si256(_mm256_slli_epi32(ev, 23), _mm256_and_si256(m0, _mm256_set1_epi32(0x00400000)));
+    return _mm256_castsi256_ps(_mm256_andnot_si256(m255, bits));
 }
 
 inline uint32_t nz_mask32(const float* xb) {

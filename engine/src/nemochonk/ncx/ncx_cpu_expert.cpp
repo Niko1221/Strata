@@ -323,14 +323,11 @@ struct NcxCpuExpertPool::Impl {
     std::vector<std::pair<const uint8_t*, int>> sortbuf;
 
     // item layout of the current batch: whole-unit items (many units) or row-split W1/W2 items (few units)
-    struct P2Task { int u; int arg0; int arg1; uint8_t mode; };  // mode: 0=row_chunk(r0,nr), 1=col_full(strip,0), 2=col_half(strip,half)
-    bool whole = false;
+    struct P2Task { int u; int arg0; int arg1; uint8_t mode; };  // mode: 0=row_chunk(r0,nr), 1=col_strip(strip,0)
+    bool whole = false, any_col = false;
     int m1 = 1, m2 = 1;          // FWHT blocks per W1 item, 16-row groups per W2 item
-    int i1 = P1_ITEMS;           // items per unit in phase 1
+    int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per unit in phase 1 and 2
     std::vector<P2Task> p2_tasks;
-    std::vector<float> p2_part;
-    std::unique_ptr<std::atomic<int>[]> p2_pair;
-    int p2_pair_cap = 0;
 
     // W1 rows [b*128, (b+nb)*128) of unit u -> act -> FWHT -> a (and its int8 copy)
     void w1_blocks(int u, int b, int nb) {
@@ -369,7 +366,7 @@ struct NcxCpuExpertPool::Impl {
             }
         }
     }
-    void w2_col_strip(int u, int strip, int b0, int b1, bool write_part) {
+    void w2_col_strip(int u, int strip) {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
@@ -377,8 +374,7 @@ struct NcxCpuExpertPool::Impl {
         const int r0 = strip * 128;
         if (M == 1) {
             const int j = mj[0];
-            float* out = write_part ? (p2_part.data() + (size_t)j * W2_ROWS + r0) : (jobs[j].y + r0);
-            w2col(T, w2p, strip, b0, b1, a_buf.data() + (size_t)j * W1_ROWS, out);
+            w2col(T, w2p, strip, 0, 128, a_buf.data() + (size_t)j * W1_ROWS, jobs[j].y + r0);
             return;
         }
         const float* xs[UMAX];
@@ -386,17 +382,17 @@ struct NcxCpuExpertPool::Impl {
         for (int m = 0; m < M; ++m) {
             const int j = mj[m];
             xs[m] = a_buf.data() + (size_t)j * W1_ROWS;
-            outs[m] = write_part ? (p2_part.data() + (size_t)j * W2_ROWS + r0) : (jobs[j].y + r0);
+            outs[m] = jobs[j].y + r0;
         }
-        w2colm(T, w2p, strip, b0, b1, xs, M, outs);
+        w2colm(T, w2p, strip, 0, 128, xs, M, outs);
     }
 
     void w2_rows(int u, int r0, int nr) {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
-        if (j0.c2 == DC_MX && (j0.flags & 4u)) {
-            for (int s = r0 / 128; s < (r0 + nr) / 128; ++s) w2_col_strip(u, s, 0, 128, false);
+        if (!use_q && j0.c2 == DC_MX && (j0.flags & 4u)) {
+            for (int s = r0 / 128; s < (r0 + nr) / 128; ++s) w2_col_strip(u, s);
             return;
         }
         const uint8_t* w2_base = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
@@ -426,29 +422,16 @@ struct NcxCpuExpertPool::Impl {
             const int u = it / i1, b = it % i1;
             w1_blocks(u, b * m1, m1);
             p1_left[u].fetch_sub(1, std::memory_order_release);
+        } else if (!any_col) {
+            const int k = it - n1, u = k / i2, b = k % i2;
+            for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
+            w2_rows(u, b * P2_BLK * m2, P2_BLK * m2);
         } else {
             const P2Task& tk = p2_tasks[(size_t)(it - n1)];
             const int u = tk.u;
             for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
-            if (tk.mode == 1) {
-                w2_col_strip(u, tk.arg0, 0, 128, false);
-            } else if (tk.mode == 2) {
-                const int strip = tk.arg0, half = tk.arg1;
-                w2_col_strip(u, strip, half ? 64 : 0, half ? 128 : 64, half != 0);
-                if (p2_pair[(size_t)u * 6u + (size_t)strip].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    const int M = ulen[(size_t)u];
-                    const int* mj = mem.data() + ustart[(size_t)u];
-                    const int r0 = strip * 128;
-                    for (int m = 0; m < M; ++m) {
-                        const int j = mj[m];
-                        float* dst = jobs[j].y + r0;
-                        const float* src = p2_part.data() + (size_t)j * W2_ROWS + r0;
-                        for (int r = 0; r < 128; ++r) dst[r] += src[r];
-                    }
-                }
-            } else {
-                w2_rows(u, tk.arg0, tk.arg1);
-            }
+            if (tk.mode == 1) w2_col_strip(u, tk.arg0);
+            else w2_rows(u, tk.arg0, tk.arg1);
         }
     }
 
@@ -605,44 +588,36 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     // row-split items, sized for ~4 items per thread in each phase.
     const int nt = I.nthreads;
     I.whole = (nt == 1) || (nu >= 2 * nt);
+    I.any_col = false;
     I.m1 = 1;
     I.m2 = 1;
-    I.p2_tasks.clear();
-    bool need_ksplit = false;
     if (!I.whole) {
         const int want = I.items_per_thread * nt;
         while (I.m1 < 8 && nu * (P1_ITEMS / (I.m1 * 2)) >= want) I.m1 *= 2;
         for (int c : {2, 3, 4, 6, 8, 12})
             if (nu * (P2_ITEMS / c) >= want) I.m2 = c;
-        const int col_ksplit = (nu * 6 < nt) ? 2 : 1;
-        const int i2_row = P2_ITEMS / I.m2;
-        for (int u = 0; u < nu; ++u) {
-            const NcxCpuExpertJob& j0 = jobs[I.mem[(size_t)I.ustart[(size_t)u]]];
-            if (j0.c2 == DC_MX && (j0.flags & 4u)) {
-                if (col_ksplit == 2) {
-                    need_ksplit = true;
-                    for (int s = 0; s < 6; ++s) {
-                        I.p2_tasks.push_back({u, s, 0, 2});
-                        I.p2_tasks.push_back({u, s, 1, 2});
-                    }
-                } else {
-                    for (int s = 0; s < 6; ++s) I.p2_tasks.push_back({u, s, 0, 1});
-                }
-            } else {
-                for (int b = 0; b < i2_row; ++b) I.p2_tasks.push_back({u, b * P2_BLK * I.m2, P2_BLK * I.m2, 0});
+        if (!I.use_q) {
+            for (int u = 0; u < nu; ++u) {
+                const NcxCpuExpertJob& j0 = jobs[I.mem[(size_t)I.ustart[(size_t)u]]];
+                if (j0.c2 == DC_MX && (j0.flags & 4u)) { I.any_col = true; break; }
             }
         }
-        if (need_ksplit) {
-            if ((int)I.p2_part.size() < n * W2_ROWS) I.p2_part.resize((size_t)n * W2_ROWS);
-            if (I.p2_pair_cap < nu * 6) {
-                I.p2_pair.reset(new std::atomic<int>[(size_t)nu * 6u]);
-                I.p2_pair_cap = nu * 6;
+        if (I.any_col) {
+            I.p2_tasks.clear();
+            const int i2_row = P2_ITEMS / I.m2;
+            for (int u = 0; u < nu; ++u) {
+                const NcxCpuExpertJob& j0 = jobs[I.mem[(size_t)I.ustart[(size_t)u]]];
+                if (j0.c2 == DC_MX && (j0.flags & 4u)) {
+                    for (int s = 0; s < 6; ++s) I.p2_tasks.push_back({u, s, 0, 1});
+                } else {
+                    for (int b = 0; b < i2_row; ++b) I.p2_tasks.push_back({u, b * P2_BLK * I.m2, P2_BLK * I.m2, 0});
+                }
             }
-            for (int k = 0; k < nu * 6; ++k) I.p2_pair[(size_t)k].store(2, std::memory_order_relaxed);
         }
     }
     I.i1 = P1_ITEMS / I.m1;
-    const int total = I.whole ? nu : (nu * I.i1 + (int)I.p2_tasks.size());
+    I.i2 = P2_ITEMS / I.m2;
+    const int total = I.whole ? nu : (I.any_col ? (nu * I.i1 + (int)I.p2_tasks.size()) : nu * (I.i1 + I.i2));
     I.jobs = jobs;
     I.n = n;
     I.x1.resize((size_t)n);

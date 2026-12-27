@@ -578,7 +578,10 @@ struct Engine {
 #if defined(STRATA_USE_HIP)
         return false;
 #else
-        return cpool && !peer && !acfg.direct_pin && !pack.is_gguf && std::getenv("NCX_W2_COL") && std::atoi(std::getenv("NCX_W2_COL")) != 0;
+        const char* isa = cpool ? cpool->isa() : "";
+        return cpool && (!std::strcmp(isa, "avx2") || !std::strcmp(isa, "avx512")) && !peer && !acfg.direct_pin && !pack.is_gguf &&
+               !(std::getenv("NCX_CPU_INT8") && std::atoi(std::getenv("NCX_CPU_INT8")) != 0) &&
+               std::getenv("NCX_W2_COL") && std::atoi(std::getenv("NCX_W2_COL")) != 0;
 #endif
     }
     void mark_slot_col(int g, int slot) { if ((size_t)slot < slot_col.size()) slot_col[(size_t)slot] = is_w2_col(g) ? 1 : 0; }
@@ -3388,6 +3391,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     drain_all_promo_col();
+    if (d_w2_tmp) CK(cudaStreamSynchronize(st));
     const int old_nhot = tier.nhot_active;
     const size_t old_mapped = pool_arena.mapped_bytes();
     const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
@@ -3570,6 +3574,7 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     drain_all_promo_col();
+    if (d_w2_tmp) CK(cudaStreamSynchronize(st));
     pp_ev.clear();
     for (int s = k; s < tier.nhot_active; ++s) {
         const int g = tier.slot_g[(size_t)s];
@@ -4909,6 +4914,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             CK(cudaStreamWaitEvent(st, ev_copy, 0));
         }
         run_group(grp);
+        if (cc && i < missing.size()) {
+            CK(cudaEventRecord(ev_comp[0], st));
+            CK(cudaStreamWaitEvent(stc, ev_comp[0], 0));
+        }
         for (int ss : tmp_sc) {
             const int g = tier.slot_g[(size_t)ss];
             if (g >= 0) tier.res[(size_t)g] = -1;
@@ -4950,6 +4959,7 @@ void Engine::reset() {
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     drain_all_promo_col();
+    if (d_w2_tmp) CK(cudaStreamSynchronize(st));
     if (!tier.heat.empty()) {
         for (size_t i = 0; i < tier.heat.size(); ++i)
             tier.heat[i] = std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f));

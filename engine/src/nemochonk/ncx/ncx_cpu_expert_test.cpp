@@ -459,6 +459,72 @@ int main(int argc, char** argv) {
         pool.set_grouping(true);
     }
 
+    // ---- col-major MXFP4 W2 zero-skip (flags|=4, AVX2): FP64 accuracy, n=1..7 split-layout invariance, M=8 grouping ----
+    {
+        std::vector<int> cm_idx;
+        for (int j = 0; j < NA; ++j) { const auto& x = pk.experts[acc_ids[(size_t)j]]; if (x.c2 == 9 && !(eff_flags(x) & 2u)) cm_idx.push_back(j); }
+        const int NC = (int)cm_idx.size();
+        ncx::NcxCpuExpertPool cpool(8, pk.e8p);
+        std::printf("\n== col-major MXFP4 W2 zero-skip (flags|=4, %d experts) ==\n", NC);
+        if (NC == 0 || !select_isa(cpool, "avx2")) {
+            std::printf("avx2    col-major W2: SKIP (%s)\n", NC == 0 ? "no MXFP4 W2 experts" : "avx2 unavailable");
+        } else {
+            std::vector<std::vector<uint8_t>> cslabs((size_t)NC);
+            std::vector<ncx::NcxCpuExpertJob> cjobs((size_t)NC);
+            std::vector<float> cy((size_t)NC * L, NAN);
+            for (int i = 0; i < NC; ++i) {
+                const int j = cm_idx[(size_t)i]; const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
+                cslabs[(size_t)i].assign(acc_ptr[(size_t)j], acc_ptr[(size_t)j] + x.bytes);
+                ncx::repack_mxfp4_w2_colmajor(cslabs[(size_t)i].data() + x.w2off);
+                cjobs[(size_t)i] = {cslabs[(size_t)i].data(), x.w2off, x.c1, x.c2, (uint16_t)(eff_flags(x) | 4u), zs.data() + (size_t)j * L, nullptr, cy.data() + (size_t)i * L};
+            }
+            cpool.run(cjobs.data(), NC);
+            Err e; for (int i = 0; i < NC; ++i) acc_err(e, cy.data() + (size_t)i * L, yref.data() + (size_t)cm_idx[(size_t)i] * L);
+            const bool aok = std::isfinite(e.maxrel_l2) && e.maxrel_l2 < 1e-4;
+            std::printf("avx2    col-major vs FP64  max_abs %.4e  relL2_pool %.4e  relL2_max %.4e  %s\n", e.maxabs, std::sqrt(e.num / e.den), e.maxrel_l2, aok ? "PASS" : "FAIL");
+            if (!aok) ++fails;
+            for (int nth : thr) {
+                ncx::NcxCpuExpertPool tp(nth, pk.e8p);
+                if (!select_isa(tp, "avx2")) continue;
+                std::vector<float> yb((size_t)NC * L), ys((size_t)NC * L);
+                std::vector<ncx::NcxCpuExpertJob> jb = cjobs, js = cjobs;
+                for (int i = 0; i < NC; ++i) { jb[(size_t)i].y = yb.data() + (size_t)i * L; js[(size_t)i].y = ys.data() + (size_t)i * L; }
+                tp.run(jb.data(), NC);
+                for (int o = 0, s = 1; o < NC; o += s, s = (s % 7) + 1) tp.run(js.data() + o, std::min(s, NC - o));
+                size_t bd = 0;
+                for (size_t k = 0; k < yb.size(); ++k) if (std::memcmp(&yb[k], &ys[k], 4) != 0) ++bd;
+                std::printf("avx2    thr=%-2d split-layout (n=1..7) vs batch: %zu / %zu floats differ  %s\n", nth, bd, yb.size(), bd == 0 ? "PASS" : "FAIL");
+                if (bd != 0) ++fails;
+            }
+            const int MG = std::min(NC, 3), MT = 8;
+            std::vector<float> zt((size_t)MT * L), yt((size_t)(MG * MT) * L);
+            std::vector<double> yr((size_t)(MG * MT) * L);
+            for (auto& v : zt) v = bf16_round(nd(rng));
+            for (int q = 0; q < MG * MT; ++q) {
+                const ncx::Expert& x = pk.experts[acc_ids[(size_t)cm_idx[(size_t)(q % MG)]]];
+                ref_expert(acc_ptr[(size_t)cm_idx[(size_t)(q % MG)]], x.w2off, x.c1, x.c2, eff_flags(x), zt.data() + (size_t)(q / MG) * L, pk.e8p, yr.data() + (size_t)q * L);
+            }
+            for (int grp = 1; grp >= 0; --grp) {
+                cpool.set_grouping(grp != 0);
+                Err ge;
+                for (int mt = 2; mt <= MT; ++mt) {
+                    std::fill(yt.begin(), yt.begin() + (size_t)(MG * mt) * L, NAN);
+                    std::vector<ncx::NcxCpuExpertJob> gj((size_t)(MG * mt));
+                    for (int q = 0; q < MG * mt; ++q) {
+                        const int i = q % MG; const ncx::Expert& x = pk.experts[acc_ids[(size_t)cm_idx[(size_t)i]]];
+                        gj[(size_t)q] = {cslabs[(size_t)i].data(), x.w2off, x.c1, x.c2, (uint16_t)(eff_flags(x) | 4u), zt.data() + (size_t)(q / MG) * L, nullptr, yt.data() + (size_t)q * L};
+                    }
+                    cpool.run(gj.data(), MG * mt);
+                    for (int q = 0; q < MG * mt; ++q) acc_err(ge, yt.data() + (size_t)q * L, yr.data() + (size_t)q * L);
+                }
+                const bool gok = std::isfinite(ge.maxrel_l2) && ge.maxrel_l2 < 1e-4;
+                std::printf("avx2    col-major M=2..%d grouping=%d  max_abs %.4e  relL2_pool %.4e  relL2_max %.4e  %s\n", MT, grp, ge.maxabs, std::sqrt(ge.num / ge.den), ge.maxrel_l2, gok ? "PASS" : "FAIL");
+                if (!gok) ++fails;
+            }
+            cpool.set_grouping(true);
+        }
+    }
+
     // ---- speed: batch throughput over the bench set (working set > L3), per thread count, ISA and codec pair ----
     const int NB = (int)bench_ids.size();
     std::vector<float> zb((size_t)NB * L), yb((size_t)NB * L);
