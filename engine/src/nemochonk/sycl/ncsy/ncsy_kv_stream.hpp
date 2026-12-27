@@ -188,7 +188,7 @@ inline KvStreamDecision kv_stream_plan(double budget_gib, int max_ctx, int n_dsa
     }
     if (max_ctx < 131072 || budget_gib <= 0.0) return d;
     const double full_kv_gib = static_cast<double>(d.full_host_bytes) / 1073741824.0;
-    const bool vram_tight = (full_kv_gib >= 0.18 * budget_gib) || (budget_gib <= 24.5 && full_kv_gib >= 1.25);
+    const bool vram_tight = (full_kv_gib >= 0.18 * budget_gib) || (budget_gib <= 8.5 && full_kv_gib >= 1.25);
     if (!vram_tight) return d;
     if (host_pin_cap < d.full_host_bytes + (2ull << 30)) {
         d.reason = "auto skipped (host pin ceiling)";

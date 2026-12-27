@@ -110,6 +110,15 @@ static void ncx_ckpt_restore(Engine& e, const NcxCkpt& c) {
         e.mtp.mpos = (int)c.toks.size() - 1;
         e.mtp.mpos_lo = std::min(e.mtp.mpos, std::max(e.mtp.mpos_lo, e.mtp.ring_max_written - e.mtp.W_mtp));
     }
+    if (e.kv_stream_on) {
+        // Rewinding pos to an earlier checkpoint invalidates any hot-cached KV entries from positions >= new pos.
+        for (auto& l : e.L) {
+            if (l.mixer == 2 && l.dsa.kv_stream.hot_cache_engaged) {
+                l.dsa.kv_stream.reset_hot_cache(e.st);
+                l.dsa.kv_stream.hot_cache_engaged = true;
+            }
+        }
+    }
     CK(cudaStreamSynchronize(e.st));
     e.pos = (int)c.toks.size();
 }
@@ -971,8 +980,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (mtp_live) e.mtp_begin_request(ids.data(), (int)ids.size());
         // ---- prefill ----
         const int n = (int)ids.size();
-        // P08: check elastic KV capacity upfront and return ERR context_memory instead of exiting the engine process.
-        if (e.kv_elastic && !e.ensure_kv_for(n)) {
+        // P08: check elastic/streamed KV capacity upfront and return ERR context_memory instead of exiting the engine process.
+        if ((e.kv_elastic && !e.ensure_kv_for(n)) || (e.kv_stream_on && !e.ensure_kv_host_for(n, /*fatal=*/false))) {
             e.reset();
             e.mtp.reset_ring(0);
             live.clear();
