@@ -147,8 +147,10 @@ class Dsv41ParallelArgs(unittest.TestCase):
         self.assertNotIn("--parallel", dsv41_kind.engine_args(cfg, announce=False))
         argv = dsv41_kind.engine_args({**cfg, "parallel": 4}, announce=False)
         self.assertEqual(argv[argv.index("--parallel") + 1], "4")
-        argv = dsv41_kind.engine_args({**cfg, "parallel": 16}, announce=False)
-        self.assertEqual(argv[argv.index("--parallel") + 1], "8")      # the engine takes at most 8 conversations
+        argv = dsv41_kind.engine_args({**cfg, "parallel": 32}, announce=False)
+        self.assertEqual(argv[argv.index("--parallel") + 1], "32")
+        argv2 = dsv41_kind.engine_args({**cfg, "parallel": 40}, announce=False)
+        self.assertEqual(argv2[argv2.index("--parallel") + 1], "32")   # the engine takes at most 32 conversations
         own = dsv41_kind.engine_args({**cfg, "parallel": 4, "args": cfg["args"] + ["--parallel", "2"]}, announce=False)
         self.assertEqual(own[own.index("--parallel") + 1], "2")          # an explicit flag in the args wins
 

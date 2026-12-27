@@ -78,6 +78,10 @@ extern "C" void ds4_busy_end();
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+#include <cuda.h>
+#include <dlfcn.h>
+#endif
 
 #if defined(_MSC_VER)
 #define strtok_r strtok_s
@@ -1613,12 +1617,906 @@ struct Model::Impl {
         std::vector<Check> mk;                       // (the restore points a request asked for, A0)
         uint64_t mark_clock = 0;
         bool slot_held = false;
+        bool win_dirty = false;
         std::vector<uint8_t*> win;                   // [layer member] (sq_base[layer] + member)
         std::vector<float*> c_kv, c_score;
         std::vector<std::vector<uint8_t*>> ckv, ik;   // [source][device]
     };
+    struct ToksRollbackGuard {
+        std::vector<int32_t>& toks;
+        std::vector<int32_t>& ctoks;
+        const int64_t& pos;
+        ~ToksRollbackGuard() {
+            if (pos >= 0) {
+                if ((int64_t) toks.size() > pos) toks.resize((size_t) pos);
+                if ((int64_t) ctoks.size() > pos) ctoks.resize((size_t) pos);
+            }
+        }
+    };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     int sq_bound = 0;
+    bool sq_parked = false;
+    int vmm_pinned_seq_id = -1;
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+    struct VmmApi {
+        using FnGran = CUresult (*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+        using FnRes  = CUresult (*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
+        using FnFree = CUresult (*)(CUdeviceptr, size_t);
+        using FnCre  = CUresult (*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
+        using FnRel  = CUresult (*)(CUmemGenericAllocationHandle);
+        using FnMap  = CUresult (*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+        using FnUnm  = CUresult (*)(CUdeviceptr, size_t);
+        using FnAcc  = CUresult (*)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
+        FnGran get_gran = nullptr;
+        FnRes  reserve  = nullptr;
+        FnFree free_va  = nullptr;
+        FnCre  create   = nullptr;
+        FnRel  release  = nullptr;
+        FnMap  map      = nullptr;
+        FnUnm  unmap    = nullptr;
+        FnAcc  set_acc  = nullptr;
+        bool ok() const { return get_gran && reserve && free_va && create && release && map && unmap && set_acc; }
+        void load() {
+            if (ok()) return;
+            void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_GLOBAL);
+            if (!h) return;
+            get_gran = (FnGran) dlsym(h, "cuMemGetAllocationGranularity");
+            reserve  = (FnRes)  dlsym(h, "cuMemAddressReserve");
+            free_va  = (FnFree) dlsym(h, "cuMemAddressFree");
+            create   = (FnCre)  dlsym(h, "cuMemCreate");
+            release  = (FnRel)  dlsym(h, "cuMemRelease");
+            map      = (FnMap)  dlsym(h, "cuMemMap");
+            unmap    = (FnUnm)  dlsym(h, "cuMemUnmap");
+            set_acc  = (FnAcc)  dlsym(h, "cuMemSetAccess");
+        }
+    } vmm_api;
+    struct VmmRegion {
+        int di = 0;
+        int dev_id = 0;
+        int ratio = 4;
+        size_t row_bytes = 0;
+        CUdeviceptr va = 0;
+        size_t vbytes = 0;
+        std::vector<CUmemGenericAllocationHandle> pages;
+        std::vector<uint8_t> ro;   // 1 = shared PROT_READ (CoW on write)
+    };
+    struct VmmDevPool {
+        int dev_id = 0;
+        size_t gran = 2u << 20;
+        size_t base_slabs = 0;
+        size_t total_slabs = 0;
+        size_t mapped_now = 0;
+        size_t peak_mapped = 0;
+        size_t n_src_pairs = 0;
+        CUdeviceptr cow_scratch_va = 0;
+        size_t cow_shared_maps = 0;
+        size_t cow_splits = 0;
+        std::unordered_map<CUmemGenericAllocationHandle, int> refcnt;
+        std::vector<CUmemGenericAllocationHandle> free_slabs;
+    };
+    bool vmm_kv_on = false;
+    bool vmm_kv_grow = true;
+    std::vector<VmmDevPool> vmm_pools;
+    std::vector<std::vector<VmmRegion>> vmm_seq_regs;
+    std::vector<int64_t> vmm_seq_water;
+    std::vector<int64_t> vmm_seq_ro_end;
+    mutable std::mutex vmm_mu;
+    std::function<bool(int, int)> vmm_evict_cb;
+
+    bool vmm_init_pools(std::string& err) {
+        const char* ev = std::getenv("DS4_VMM_KV");
+        if (ev == nullptr || std::atoi(ev) == 0) return true;
+        vmm_api.load();
+        if (!vmm_api.ok()) {
+            std::fprintf(stderr, "ds4: DS4_VMM_KV=1 requested but libcuda VMM symbols unavailable; falling back to static KV\n");
+            return true;
+        }
+        vmm_kv_grow = std::getenv("DS4_VMM_KV_GROW") == nullptr || std::atoi(std::getenv("DS4_VMM_KV_GROW")) != 0;
+        vmm_pools.assign(devs.size(), VmmDevPool{});
+        for (size_t di = 0; di < devs.size(); ++di) {
+            cudaSetDevice(devs[di].id);
+            CUmemAllocationProp prop = {};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = devs[di].id;
+            size_t gran = 0;
+            if (vmm_api.get_gran(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || gran == 0) {
+                std::fprintf(stderr, "ds4: DS4_VMM_KV=1 unsupported on CUDA%d; falling back to static KV\n", devs[di].id);
+                vmm_pools.clear();
+                return true;
+            }
+            vmm_pools[di].dev_id = devs[di].id;
+            vmm_pools[di].gran = gran;
+            CUdeviceptr sva = 0;
+            if (vmm_api.reserve(&sva, gran, gran, 0, 0) == CUDA_SUCCESS) {
+                vmm_pools[di].cow_scratch_va = sva;
+            }
+        }
+        vmm_kv_on = true;
+        const int nseq = std::max(1, o.seqs);
+        vmm_seq_regs.assign((size_t) nseq, {});
+        vmm_seq_water.assign((size_t) nseq, 0);
+        vmm_seq_ro_end.assign((size_t) nseq, 0);
+        return true;
+    }
+
+    bool vmm_reserve_region(int seq, size_t di, int ratio, size_t row_bytes, size_t min_bytes, bool count_pair,
+                            uint8_t*& out_ptr, std::string& err) {
+        VmmDevPool& pool = vmm_pools[di];
+        const size_t gran = pool.gran;
+        const size_t vbytes = ((min_bytes + gran - 1) / gran) * gran;
+        CUdeviceptr va = 0;
+        cudaSetDevice(pool.dev_id);
+        const CUresult r = vmm_api.reserve(&va, vbytes, gran, 0, 0);
+        if (r != CUDA_SUCCESS) {
+            err = "cuMemAddressReserve(" + std::to_string(vbytes) + ") failed: " + std::to_string((int) r);
+            return false;
+        }
+        VmmRegion reg;
+        reg.di = (int) di;
+        reg.dev_id = pool.dev_id;
+        reg.ratio = std::max(1, ratio);
+        reg.row_bytes = row_bytes;
+        reg.va = va;
+        reg.vbytes = vbytes;
+        vmm_seq_regs[(size_t) seq].push_back(std::move(reg));
+        if (seq == 0 && count_pair) ++pool.n_src_pairs;
+        out_ptr = reinterpret_cast<uint8_t*>(va);
+        return true;
+    }
+
+    bool vmm_prealloc_pools(std::string& err) {
+        if (!vmm_kv_on) return true;
+        const int slabs_per_src = std::getenv("DS4_VMM_KV_SLABS_PER_SRC")
+            ? std::max(8, std::atoi(std::getenv("DS4_VMM_KV_SLABS_PER_SRC")))
+            : 56;  // 56 * 2 MiB = 112 MiB per (src, dev) pair (~1.25M simultaneous live tokens across 16 slots!)
+        const int mb_override = std::getenv("DS4_VMM_KV_MB") ? std::atoi(std::getenv("DS4_VMM_KV_MB")) : 0;
+        size_t tot_bytes = 0;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            VmmDevPool& pool = vmm_pools[di];
+            if (pool.n_src_pairs == 0) continue;
+            size_t want_slabs = mb_override > 0
+                ? (size_t) std::max(8, (int) (((size_t) mb_override << 20) / pool.gran))
+                : (size_t) slabs_per_src * pool.n_src_pairs;
+            // Never pre-allocate more than the static ceiling across all seqs
+            size_t max_slabs = 0;
+            for (const auto& regs : vmm_seq_regs)
+                for (const VmmRegion& rg : regs)
+                    if (rg.di == (int) di) max_slabs += rg.vbytes / pool.gran;
+            const size_t nseq_v = std::max<size_t>(1, vmm_seq_regs.size());
+            const size_t one_full = (max_slabs + nseq_v - 1) / nseq_v;
+            if (mb_override <= 0 && want_slabs < one_full + 8) want_slabs = one_full + 8;
+            if (want_slabs > max_slabs) want_slabs = max_slabs;
+            cudaSetDevice(pool.dev_id);
+            CUmemAllocationProp prop = {};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = pool.dev_id;
+            for (size_t k = 0; k < want_slabs; ++k) {
+                CUmemGenericAllocationHandle h = 0;
+                const CUresult r = vmm_api.create(&h, pool.gran, &prop, 0);
+                if (r != CUDA_SUCCESS) {
+                    err = "DS4_VMM_KV cuMemCreate slab " + std::to_string(k) + "/" + std::to_string(want_slabs) +
+                          " on CUDA" + std::to_string(pool.dev_id) + " failed: " + std::to_string((int) r);
+                    return false;
+                }
+                pool.free_slabs.push_back(h);
+                ++pool.base_slabs;
+                ++pool.total_slabs;
+            }
+            devs[di].caches += pool.base_slabs * pool.gran;
+            tot_bytes += pool.base_slabs * pool.gran;
+        }
+        std::fprintf(stderr,
+                     "ds4: DS4_VMM_KV=1 elastic shared KV pool armed: %d seqs x %lld ctx VA reserved, %.2f GB physical pool (gran=%zu MiB, grow=%d)\n",
+                     std::max(1, o.seqs), (long long) o.max_context, (double) tot_bytes / 1e9,
+                     vmm_pools.empty() ? 2u : (vmm_pools[0].gran >> 20), (int) vmm_kv_grow);
+        return true;
+    }
+
+    bool vmm_alloc_slab_locked(int seq, int di, std::unique_lock<std::mutex>& lk,
+                               CUmemGenericAllocationHandle& out_h, std::string& err) {
+        VmmDevPool& pool = vmm_pools[(size_t) di];
+        static const size_t floor_mb = std::getenv("DS4_VMM_KV_FLOOR_MB")
+            ? (size_t) std::max(32, std::atoi(std::getenv("DS4_VMM_KV_FLOOR_MB")))
+            : 96u;
+        for (;;) {
+            if (!pool.free_slabs.empty()) {
+                out_h = pool.free_slabs.back();
+                pool.free_slabs.pop_back();
+                return true;
+            }
+            size_t fr = 0, tot = 0;
+            if (vmm_kv_grow) {
+                cudaSetDevice(pool.dev_id);
+                cudaMemGetInfo(&fr, &tot);
+                if (fr >= (floor_mb << 20)) {
+                    CUmemAllocationProp prop = {};
+                    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+                    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                    prop.location.id = pool.dev_id;
+                    if (vmm_api.create(&out_h, pool.gran, &prop, 0) == CUDA_SUCCESS) {
+                        ++pool.total_slabs;
+                        return true;
+                    }
+                }
+            }
+            if (vmm_evict_cb) {
+                auto cb = vmm_evict_cb;
+                lk.unlock();
+                const bool evicted = cb(seq, pool.dev_id);
+                lk.lock();
+                cudaSetDevice(pool.dev_id);
+                if (evicted) continue;
+            }
+            if (vmm_kv_grow) {
+                err = "DS4_VMM_KV pool exhausted on CUDA" + std::to_string(pool.dev_id) +
+                      " (mapped=" + std::to_string(pool.mapped_now) + " slabs, free=" +
+                      std::to_string(fr >> 20) + " MiB)";
+            } else {
+                err = "DS4_VMM_KV fixed pool exhausted on CUDA" + std::to_string(pool.dev_id) +
+                      " (mapped=" + std::to_string(pool.mapped_now) + "/" + std::to_string(pool.base_slabs) + ")";
+            }
+            return false;
+        }
+    }
+
+    void vmm_release_handle_locked(VmmDevPool& pool, CUmemGenericAllocationHandle h, bool keep_in_pool) {
+        auto it = pool.refcnt.find(h);
+        int rc = (it != pool.refcnt.end()) ? --it->second : 0;
+        if (rc > 0) return;
+        if (it != pool.refcnt.end()) pool.refcnt.erase(it);
+        if (pool.mapped_now > 0) --pool.mapped_now;
+        if (!keep_in_pool && pool.total_slabs > pool.base_slabs) {
+            (void) vmm_api.release(h);
+            --pool.total_slabs;
+        } else {
+            pool.free_slabs.push_back(h);
+        }
+    }
+
+    void vmm_recompute_ro_end_locked(int seq) {
+        if (seq < 0 || (size_t) seq >= vmm_seq_regs.size() || (size_t) seq >= vmm_seq_ro_end.size()) return;
+        int64_t max_ro = 0;
+        for (const VmmRegion& rg : vmm_seq_regs[(size_t) seq]) {
+            const VmmDevPool& pool = vmm_pools[(size_t) rg.di];
+            const size_t n = std::min(rg.pages.size(), rg.ro.size());
+            for (size_t p = n; p-- > 0;) {
+                if (rg.ro[p]) {
+                    const size_t end_rows = ((p + 1) * pool.gran + rg.row_bytes - 1) / rg.row_bytes;
+                    const int64_t ro_pos = (int64_t) (end_rows + 1) * (int64_t) rg.ratio;
+                    if (ro_pos > max_ro) max_ro = ro_pos;
+                    break;
+                }
+            }
+        }
+        vmm_seq_ro_end[(size_t) seq] = max_ro;
+    }
+
+    bool vmm_cow_materialize_locked(int seq, VmmRegion& rg, size_t page_idx, std::unique_lock<std::mutex>& lk, std::string& err) {
+        if (page_idx >= rg.ro.size() || !rg.ro[page_idx]) return true;
+        VmmDevPool& pool = vmm_pools[(size_t) rg.di];
+        cudaSetDevice(rg.dev_id);
+        const CUdeviceptr paddr = rg.va + page_idx * pool.gran;
+        const CUmemGenericAllocationHandle h_old = rg.pages[page_idx];
+        CUmemAccessDesc ad = {};
+        ad.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        ad.location.id = rg.dev_id;
+        ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        auto it = pool.refcnt.find(h_old);
+        const int rc = (it != pool.refcnt.end()) ? it->second : 1;
+        if (rc <= 1) {
+            const CUresult ar = vmm_api.set_acc(paddr, pool.gran, &ad, 1);
+            if (ar != CUDA_SUCCESS) {
+                err = "DS4_VMM_COW promote RW failed: " + std::to_string((int) ar);
+                return false;
+            }
+            rg.ro[page_idx] = 0;
+            vmm_recompute_ro_end_locked(seq);
+            return true;
+        }
+        if (pool.cow_scratch_va == 0) {
+            err = "DS4_VMM_COW missing cow_scratch_va on CUDA" + std::to_string(rg.dev_id);
+            return false;
+        }
+        CUmemGenericAllocationHandle h_new = 0;
+        if (!vmm_alloc_slab_locked(seq, rg.di, lk, h_new, err)) return false;
+        cudaSetDevice(rg.dev_id);
+        if (vmm_api.map(pool.cow_scratch_va, pool.gran, 0, h_new, 0) != CUDA_SUCCESS ||
+            vmm_api.set_acc(pool.cow_scratch_va, pool.gran, &ad, 1) != CUDA_SUCCESS) {
+            (void) vmm_api.unmap(pool.cow_scratch_va, pool.gran);
+            pool.free_slabs.push_back(h_new);
+            err = "DS4_VMM_COW scratch map failed";
+            return false;
+        }
+        cudaStream_t st = devs[(size_t) rg.di].st;
+        (void) cudaStreamSynchronize(st);
+        const cudaError_t ce = cudaMemcpyAsync((void*) pool.cow_scratch_va, (const void*) paddr, pool.gran,
+                                               cudaMemcpyDeviceToDevice, st);
+        const cudaError_t se = (ce == cudaSuccess) ? cudaStreamSynchronize(st) : ce;
+        (void) vmm_api.unmap(pool.cow_scratch_va, pool.gran);
+        if (se != cudaSuccess) {
+            pool.free_slabs.push_back(h_new);
+            err = std::string("DS4_VMM_COW D2D copy failed: ") + cudaGetErrorString(se);
+            return false;
+        }
+        (void) vmm_api.unmap(paddr, pool.gran);
+        if (vmm_api.map(paddr, pool.gran, 0, h_new, 0) != CUDA_SUCCESS ||
+            vmm_api.set_acc(paddr, pool.gran, &ad, 1) != CUDA_SUCCESS) {
+            (void) vmm_api.unmap(paddr, pool.gran);
+            (void) vmm_api.map(paddr, pool.gran, 0, h_old, 0);
+            CUmemAccessDesc ad_ro = ad;
+            ad_ro.flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
+            (void) vmm_api.set_acc(paddr, pool.gran, &ad_ro, 1);
+            pool.free_slabs.push_back(h_new);
+            err = "DS4_VMM_COW remap private failed";
+            return false;
+        }
+        vmm_release_handle_locked(pool, h_old, true);
+        pool.refcnt[h_new] = 1;
+        ++pool.mapped_now;
+        if (pool.mapped_now > pool.peak_mapped) pool.peak_mapped = pool.mapped_now;
+        ++pool.cow_splits;
+        rg.pages[page_idx] = h_new;
+        rg.ro[page_idx] = 0;
+        vmm_recompute_ro_end_locked(seq);
+        return true;
+    }
+
+    bool vmm_ensure_seq(int seq, int64_t need_pos, std::string& err, int64_t write_from = -1) {
+        if (!vmm_kv_on) return true;
+        if (seq < 0 || (size_t) seq >= vmm_seq_regs.size()) return true;
+        const int64_t wpos0 = write_from >= 0 ? write_from : seq_pos(seq);
+        const bool fast_ok = (write_from < 0) &&
+                             (wpos0 >= vmm_seq_ro_end[(size_t) seq]) &&
+                             (need_pos <= vmm_seq_water[(size_t) seq]);
+        if (fast_ok) return true;
+        std::unique_lock<std::mutex> lk(vmm_mu);
+        const int64_t wpos = write_from >= 0 ? write_from : seq_pos(seq);
+        if (write_from < 0 && wpos >= vmm_seq_ro_end[(size_t) seq] && need_pos <= vmm_seq_water[(size_t) seq])
+            return true;
+        int64_t min_water = o.max_context + 1024;
+        for (VmmRegion& rg : vmm_seq_regs[(size_t) seq]) {
+            VmmDevPool& pool = vmm_pools[(size_t) rg.di];
+            const size_t need_rows = (size_t) (need_pos / rg.ratio) + 2u;
+            const size_t need_bytes = need_rows * rg.row_bytes;
+            size_t need_pages = (need_bytes + pool.gran - 1) / pool.gran;
+            const size_t max_pages = rg.vbytes / pool.gran;
+            if (need_pages > max_pages) need_pages = max_pages;
+            const size_t w_row = wpos > 0 ? (size_t) (wpos / rg.ratio) : 0u;
+            const size_t w_p0 = (w_row * rg.row_bytes) / pool.gran;
+            const size_t check_end = std::min(need_pages, rg.pages.size());
+            for (size_t p = w_p0; p < check_end; ++p) {
+                if (p < rg.ro.size() && rg.ro[p]) {
+                    if (!vmm_cow_materialize_locked(seq, rg, p, lk, err)) return false;
+                }
+            }
+            if (need_pages > rg.pages.size()) {
+                cudaSetDevice(rg.dev_id);
+                CUmemAccessDesc ad = {};
+                ad.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                ad.location.id = rg.dev_id;
+                ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                while (rg.pages.size() < need_pages) {
+                    CUmemGenericAllocationHandle h = 0;
+                    if (!vmm_alloc_slab_locked(seq, rg.di, lk, h, err)) return false;
+                    cudaSetDevice(rg.dev_id);
+                    const CUdeviceptr paddr = rg.va + rg.pages.size() * pool.gran;
+                    const CUresult mr = vmm_api.map(paddr, pool.gran, 0, h, 0);
+                    if (mr != CUDA_SUCCESS) {
+                        pool.free_slabs.push_back(h);
+                        err = "DS4_VMM_KV cuMemMap failed: " + std::to_string((int) mr);
+                        return false;
+                    }
+                    const CUresult ar = vmm_api.set_acc(paddr, pool.gran, &ad, 1);
+                    if (ar != CUDA_SUCCESS) {
+                        vmm_api.unmap(paddr, pool.gran);
+                        pool.free_slabs.push_back(h);
+                        err = "DS4_VMM_KV cuMemSetAccess failed: " + std::to_string((int) ar);
+                        return false;
+                    }
+                    rg.pages.push_back(h);
+                    rg.ro.push_back(0);
+                    pool.refcnt[h] = 1;
+                    ++pool.mapped_now;
+                    if (pool.mapped_now > pool.peak_mapped) pool.peak_mapped = pool.mapped_now;
+                }
+            }
+            const size_t cov_rows = (rg.pages.size() * pool.gran) / rg.row_bytes;
+            const int64_t cov_pos = cov_rows > 2 ? (int64_t) (cov_rows - 2) * rg.ratio : 0;
+            if (cov_pos < min_water) min_water = cov_pos;
+        }
+        vmm_seq_water[(size_t) seq] = min_water;
+        vmm_recompute_ro_end_locked(seq);
+        return true;
+    }
+
+    bool vmm_needs_slow_path(int seq, int64_t need_pos) const {
+        if (!vmm_kv_on) return false;
+        if (seq < 0 || (size_t) seq >= vmm_seq_regs.size()) return false;
+        const int64_t wpos = seq_pos(seq);
+        if (wpos >= vmm_seq_ro_end[(size_t) seq] && need_pos <= vmm_seq_water[(size_t) seq]) return false;
+        std::lock_guard<std::mutex> lk(vmm_mu);
+        for (const VmmRegion& rg : vmm_seq_regs[(size_t) seq]) {
+            const VmmDevPool& pool = vmm_pools[(size_t) rg.di];
+            const size_t need_rows = (size_t) (need_pos / rg.ratio) + 2u;
+            const size_t need_bytes = need_rows * rg.row_bytes;
+            size_t need_pages = (need_bytes + pool.gran - 1) / pool.gran;
+            const size_t max_pages = rg.vbytes / pool.gran;
+            if (need_pages > max_pages) need_pages = max_pages;
+            const size_t w_row = wpos > 0 ? (size_t) (wpos / rg.ratio) : 0u;
+            const size_t w_p0 = (w_row * rg.row_bytes) / pool.gran;
+            const size_t check_end = std::min(need_pages, rg.pages.size());
+            for (size_t p = w_p0; p < check_end; ++p) {
+                if (p < rg.ro.size() && rg.ro[p]) return true;
+            }
+            if (need_pages > rg.pages.size()) {
+                const size_t deficit = need_pages - rg.pages.size();
+                if (pool.free_slabs.size() < deficit) return true;
+            }
+        }
+        return false;
+    }
+
+    size_t vmm_seq_slabs(int seq, int dev_id = -1) const {
+        if (!vmm_kv_on) return 0;
+        if (seq < 0 || (size_t) seq >= vmm_seq_regs.size()) return 0;
+        std::lock_guard<std::mutex> lk(vmm_mu);
+        size_t n = 0;
+        for (const VmmRegion& rg : vmm_seq_regs[(size_t) seq]) {
+            if (dev_id >= 0 && rg.dev_id != dev_id) continue;
+            const VmmDevPool& pool = vmm_pools[(size_t) rg.di];
+            for (CUmemGenericAllocationHandle h : rg.pages) {
+                auto it = pool.refcnt.find(h);
+                if (it == pool.refcnt.end() || it->second <= 1) ++n;
+            }
+        }
+        return n;
+    }
+
+    bool vmm_seq_has_reclaimable_shared(int seq, int dev_id, const std::vector<int>& idle_seqs) const {
+        if (!vmm_kv_on || seq < 0 || (size_t) seq >= vmm_seq_regs.size()) return false;
+        std::lock_guard<std::mutex> lk(vmm_mu);
+        for (size_t di = 0; di < vmm_pools.size(); ++di) {
+            const VmmDevPool& pool = vmm_pools[di];
+            if (dev_id >= 0 && pool.dev_id != dev_id) continue;
+            std::unordered_map<CUmemGenericAllocationHandle, int> idle_refs;
+            for (int s : idle_seqs) {
+                if (s < 0 || (size_t) s >= vmm_seq_regs.size()) continue;
+                for (const VmmRegion& rg : vmm_seq_regs[(size_t) s]) {
+                    if (rg.di != (int) di) continue;
+                    for (CUmemGenericAllocationHandle h : rg.pages) ++idle_refs[h];
+                }
+            }
+            for (const VmmRegion& rg : vmm_seq_regs[(size_t) seq]) {
+                if (rg.di != (int) di) continue;
+                for (CUmemGenericAllocationHandle h : rg.pages) {
+                    auto it_rc = pool.refcnt.find(h);
+                    const int rc = (it_rc != pool.refcnt.end()) ? it_rc->second : 1;
+                    auto it_ir = idle_refs.find(h);
+                    if (it_ir != idle_refs.end() && it_ir->second >= rc) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool vmm_can_admit(int64_t prompt_toks, const std::vector<int>& idle_seqs, int active_count,
+                       int64_t pending_toks = 0, size_t* out_need = nullptr, size_t* out_avail = nullptr,
+                       int* out_dev = nullptr) const {
+        if (!vmm_kv_on || active_count <= 0 || vmm_seq_regs.empty()) return true;
+        static const size_t floor_mb = std::getenv("DS4_VMM_KV_FLOOR_MB")
+            ? (size_t) std::max(32, std::atoi(std::getenv("DS4_VMM_KV_FLOOR_MB")))
+            : 96u;
+        const int64_t need_toks = std::max<int64_t>(0, prompt_toks);
+        const int64_t pend_toks = std::max<int64_t>(0, pending_toks);
+        std::lock_guard<std::mutex> lk(vmm_mu);
+        for (size_t di = 0; di < vmm_pools.size(); ++di) {
+            const VmmDevPool& pool = vmm_pools[di];
+            if (pool.n_src_pairs == 0 || pool.gran == 0) continue;
+            size_t need_slabs = 0;
+            for (const VmmRegion& rg : vmm_seq_regs[0]) {
+                if (rg.di != (int) di) continue;
+                const size_t max_pages = rg.vbytes / pool.gran;
+                const size_t need_rows = (size_t) (need_toks / rg.ratio) + 2u;
+                size_t need_pages = (need_rows * rg.row_bytes + pool.gran - 1) / pool.gran;
+                if (need_pages > max_pages) need_pages = max_pages;
+                need_slabs += need_pages;
+                if (pend_toks > 0) {
+                    const size_t pend_rows = (size_t) (pend_toks / rg.ratio);
+                    const size_t pend_pages = (pend_rows * rg.row_bytes + pool.gran - 1) / pool.gran;
+                    need_slabs += pend_pages;
+                }
+            }
+            const size_t free_now = pool.free_slabs.size();
+            std::unordered_map<CUmemGenericAllocationHandle, int> idle_refs;
+            for (int s : idle_seqs) {
+                if (s < 0 || (size_t) s >= vmm_seq_regs.size()) continue;
+                for (const VmmRegion& rg : vmm_seq_regs[(size_t) s]) {
+                    if (rg.di != (int) di) continue;
+                    for (CUmemGenericAllocationHandle h : rg.pages) ++idle_refs[h];
+                }
+            }
+            size_t evictable = 0;
+            for (const auto& kv : idle_refs) {
+                auto it = pool.refcnt.find(kv.first);
+                const int rc = (it != pool.refcnt.end()) ? it->second : 1;
+                if (kv.second >= rc) ++evictable;
+            }
+            size_t avail = free_now + evictable;
+            if (avail < need_slabs + 8u && vmm_kv_grow) {
+                size_t fr = 0, tot = 0;
+                cudaSetDevice(pool.dev_id);
+                if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
+                    const size_t reserve_bytes = (floor_mb + 64u) << 20;
+                    if (fr > reserve_bytes) avail += (fr - reserve_bytes) / pool.gran;
+                }
+            }
+            if (avail < need_slabs + 8u) {
+                if (out_need) *out_need = need_slabs + 8u;
+                if (out_avail) *out_avail = avail;
+                if (out_dev) *out_dev = pool.dev_id;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void set_vmm_evict_cb(std::function<bool(int, int)> cb) {
+        std::lock_guard<std::mutex> lk(vmm_mu);
+        vmm_evict_cb = std::move(cb);
+    }
+
+    void vmm_shrink_seq(int seq, int64_t keep_pos, bool keep_in_pool = false) {
+        if (!vmm_kv_on) return;
+        if (seq < 0 || (size_t) seq >= vmm_seq_regs.size()) return;
+        std::lock_guard<std::mutex> lk(vmm_mu);
+        int64_t min_water = keep_pos <= 0 ? 0 : (o.max_context + 1024);
+        bool any_tail_ro = false;
+        std::vector<bool> dev_synced(devs.size(), false);
+        for (VmmRegion& rg : vmm_seq_regs[(size_t) seq]) {
+            VmmDevPool& pool = vmm_pools[(size_t) rg.di];
+            size_t keep_pages = 0;
+            if (keep_pos > 0) {
+                const size_t keep_rows = (size_t) (keep_pos / rg.ratio) + 2u;
+                keep_pages = (keep_rows * rg.row_bytes + pool.gran - 1) / pool.gran;
+                const size_t max_pages = rg.vbytes / pool.gran;
+                if (keep_pages > max_pages) keep_pages = max_pages;
+            }
+            if (rg.pages.size() > keep_pages) {
+                cudaSetDevice(rg.dev_id);
+                if (!dev_synced[(size_t) rg.di]) {
+                    (void) cudaStreamSynchronize(devs[(size_t) rg.di].st);
+                    dev_synced[(size_t) rg.di] = true;
+                }
+                while (rg.pages.size() > keep_pages) {
+                    const size_t idx = rg.pages.size() - 1;
+                    const CUdeviceptr paddr = rg.va + idx * pool.gran;
+                    const CUmemGenericAllocationHandle h = rg.pages.back();
+                    rg.pages.pop_back();
+                    if (!rg.ro.empty()) rg.ro.pop_back();
+                    (void) vmm_api.unmap(paddr, pool.gran);
+                    vmm_release_handle_locked(pool, h, keep_in_pool);
+                }
+            }
+            if (keep_pos > 0) {
+                if (!rg.ro.empty() && rg.ro.back()) any_tail_ro = true;
+                const size_t cov_rows = (rg.pages.size() * pool.gran) / rg.row_bytes;
+                const int64_t cov_pos = cov_rows > 2 ? (int64_t) (cov_rows - 2) * rg.ratio : 0;
+                if (cov_pos < min_water) min_water = cov_pos;
+            }
+        }
+        vmm_seq_water[(size_t) seq] = any_tail_ro ? 0 : min_water;
+        vmm_recompute_ro_end_locked(seq);
+    }
+
+    void vmm_destroy_all() {
+        if (!vmm_kv_on) return;
+        for (size_t s = 0; s < vmm_seq_regs.size(); ++s) {
+            for (VmmRegion& rg : vmm_seq_regs[s]) {
+                VmmDevPool& pool = vmm_pools[(size_t) rg.di];
+                cudaSetDevice(rg.dev_id);
+                for (size_t i = 0; i < rg.pages.size(); ++i) {
+                    (void) vmm_api.unmap(rg.va + i * pool.gran, pool.gran);
+                    auto it = pool.refcnt.find(rg.pages[i]);
+                    int rc = (it != pool.refcnt.end()) ? --it->second : 0;
+                    if (rc <= 0) {
+                        if (it != pool.refcnt.end()) pool.refcnt.erase(it);
+                        (void) vmm_api.release(rg.pages[i]);
+                    }
+                }
+                rg.pages.clear();
+                rg.ro.clear();
+                if (rg.va) (void) vmm_api.free_va(rg.va, rg.vbytes);
+                rg.va = 0;
+            }
+            vmm_seq_regs[s].clear();
+        }
+        for (VmmDevPool& pool : vmm_pools) {
+            cudaSetDevice(pool.dev_id);
+            for (CUmemGenericAllocationHandle h : pool.free_slabs) (void) vmm_api.release(h);
+            pool.free_slabs.clear();
+            pool.refcnt.clear();
+            if (pool.cow_scratch_va) {
+                (void) vmm_api.free_va(pool.cow_scratch_va, pool.gran);
+                pool.cow_scratch_va = 0;
+            }
+        }
+        vmm_seq_water.clear();
+        vmm_seq_ro_end.clear();
+        vmm_kv_on = false;
+    }
+
+    int64_t seq_restorable(int s, int64_t limit) const {
+        if (s < 0 || (!sqs.empty() && s >= (int) sqs.size())) return -1;
+        const bool is_b = sqs.empty() || (s == sq_bound && !sq_parked);
+        const int64_t spos = is_b ? pos : sqs[(size_t) s].pos;
+        const auto& sck = is_b ? ck : sqs[(size_t) s].ck;
+        const auto& smk = is_b ? mk : sqs[(size_t) s].mk;
+        std::vector<int64_t> at(3 + smk.size());
+        for (int i = 0; i < 3; ++i) at[(size_t) i] = sck[(size_t) i].pos;
+        for (size_t i = 0; i < smk.size(); ++i) at[3 + i] = smk[i].pos;
+        const int b = latest_point(at, limit, spos);
+        return b < 0 ? -1 : at[(size_t) b];
+    }
+
+    bool vmm_fork_prefix(int dst_seq, int src_seq, int64_t prefix_pos, std::string& err) {
+        if (!vmm_kv_on || sqs.empty()) {
+            err = "vmm_fork_prefix: VMM KV not active";
+            return false;
+        }
+        if (sq_parked) {
+            err = "vmm_fork_prefix: cannot fork while sq_parked";
+            return false;
+        }
+        if (dst_seq < 0 || dst_seq >= (int) sqs.size() || src_seq < 0 || src_seq >= (int) sqs.size() ||
+            dst_seq == src_seq || prefix_pos <= 0) {
+            err = "vmm_fork_prefix: invalid seq/prefix_pos";
+            return false;
+        }
+        const bool src_is_b = (src_seq == sq_bound && !sq_parked);
+        const int64_t src_pos = src_is_b ? pos : sqs[(size_t) src_seq].pos;
+        if (src_pos < prefix_pos) {
+            err = "vmm_fork_prefix: src_pos < prefix_pos";
+            return false;
+        }
+        const Check* found = nullptr;
+        const auto& sck = src_is_b ? ck : sqs[(size_t) src_seq].ck;
+        const auto& smk = src_is_b ? mk : sqs[(size_t) src_seq].mk;
+        for (int i = 0; i < 3 && found == nullptr; ++i)
+            if (sck[(size_t) i].pos == prefix_pos && sck[(size_t) i].win.size() == L.size()) found = &sck[(size_t) i];
+        for (size_t i = 0; i < smk.size() && found == nullptr; ++i)
+            if (smk[i].pos == prefix_pos && smk[i].win.size() == L.size()) found = &smk[i];
+        if (found == nullptr) {
+            err = "vmm_fork_prefix: no Check at prefix_pos=" + std::to_string((long long) prefix_pos);
+            return false;
+        }
+        Check ck_copy = *found;
+        const auto& src_toks = src_is_b ? toks : sqs[(size_t) src_seq].toks;
+        const auto& src_ctoks = src_is_b ? ctoks : sqs[(size_t) src_seq].ctoks;
+        if ((int64_t) src_toks.size() < prefix_pos || (int64_t) src_ctoks.size() < prefix_pos) {
+            err = "vmm_fork_prefix: src tokens shorter than prefix_pos";
+            return false;
+        }
+        struct VmmPinGuard {
+            int& slot;
+            int prev;
+            VmmPinGuard(int& s, int pin) : slot(s), prev(s) { slot = pin; }
+            ~VmmPinGuard() { slot = prev; }
+        } pin_src(vmm_pinned_seq_id, src_seq);
+        clear_win_dirty(dst_seq);
+        // Ensure all GPU writes to src slabs up to prefix_pos are committed
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            cudaStreamSynchronize(d.st);
+        }
+        const auto clean_dst_on_error = [&]() {
+            for (Dev& d : devs) {
+                cudaSetDevice(d.id);
+                (void) cudaStreamSynchronize(d.st);
+            }
+            vmm_shrink_seq(dst_seq, 0, true);
+            if (dst_seq == sq_bound && !sq_parked) {
+                pos = 0;
+                toks.clear();
+                ctoks.clear();
+                slot_held = false;
+                for (Check& c0 : ck) c0.pos = -1;
+                mk.clear();
+            } else {
+                SeqState& q = sqs[(size_t) dst_seq];
+                q.pos = 0;
+                q.toks.clear();
+                q.ctoks.clear();
+                q.slot_held = false;
+                for (Check& c0 : q.ck) c0.pos = -1;
+                q.mk.clear();
+            }
+                    };
+        vmm_shrink_seq(dst_seq, 0, true);
+        size_t shared_slabs = 0, tail_slabs = 0;
+        {
+            std::unique_lock<std::mutex> lk(vmm_mu);
+            auto& sregs = vmm_seq_regs[(size_t) src_seq];
+            auto& dregs = vmm_seq_regs[(size_t) dst_seq];
+            if (sregs.size() != dregs.size()) {
+                err = "vmm_fork_prefix: region count mismatch";
+                lk.unlock();
+                clean_dst_on_error();
+                return false;
+            }
+            for (size_t ri = 0; ri < sregs.size(); ++ri) {
+                VmmRegion& srg = sregs[ri];
+                VmmRegion& drg = dregs[ri];
+                VmmDevPool& pool = vmm_pools[(size_t) drg.di];
+                cudaSetDevice(drg.dev_id);
+                const size_t end_rows = (size_t) (prefix_pos / srg.ratio);
+                const size_t end_bytes = end_rows * srg.row_bytes;
+                const size_t full_pages = end_bytes / pool.gran;
+                const size_t tail_bytes = end_bytes % pool.gran;
+                if (full_pages + (tail_bytes > 0 ? 1u : 0u) > srg.pages.size()) {
+                    err = "vmm_fork_prefix: src region missing mapped pages";
+                    vmm_recompute_ro_end_locked(src_seq);
+                    lk.unlock();
+                    clean_dst_on_error();
+                    return false;
+                }
+                CUmemAccessDesc ad_ro = {};
+                ad_ro.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                ad_ro.location.id = drg.dev_id;
+                ad_ro.flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
+                CUmemAccessDesc ad_rw = ad_ro;
+                ad_rw.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                // 1) Zero-copy map strictly interior immutable prefix slabs as PROT_READ
+                for (size_t p = 0; p < full_pages; ++p) {
+                    const CUmemGenericAllocationHandle h = srg.pages[p];
+                    if (p < srg.ro.size() && !srg.ro[p]) {
+                        if (vmm_api.set_acc(srg.va + p * pool.gran, pool.gran, &ad_ro, 1) != CUDA_SUCCESS) {
+                            err = "vmm_fork_prefix: cuMemSetAccess src RO failed";
+                            vmm_recompute_ro_end_locked(src_seq);
+                            lk.unlock();
+                            clean_dst_on_error();
+                            return false;
+                        }
+                        srg.ro[p] = 1;
+                    }
+                    const CUdeviceptr daddr = drg.va + p * pool.gran;
+                    if (vmm_api.map(daddr, pool.gran, 0, h, 0) != CUDA_SUCCESS ||
+                        vmm_api.set_acc(daddr, pool.gran, &ad_ro, 1) != CUDA_SUCCESS) {
+                        (void) vmm_api.unmap(daddr, pool.gran);
+                        err = "vmm_fork_prefix: cuMemMap shared page failed";
+                        vmm_recompute_ro_end_locked(src_seq);
+                        lk.unlock();
+                        clean_dst_on_error();
+                        return false;
+                    }
+                    ++pool.refcnt[h];
+                    ++pool.cow_shared_maps;
+                    drg.pages.push_back(h);
+                    drg.ro.push_back(1);
+                    ++shared_slabs;
+                }
+                // 2) Allocate 1 private writable boundary slab and D2D-copy only tail_bytes (< 2 MiB)
+                if (tail_bytes > 0) {
+                    CUmemGenericAllocationHandle h_tail = 0;
+                    if (!vmm_alloc_slab_locked(dst_seq, drg.di, lk, h_tail, err)) {
+                        vmm_recompute_ro_end_locked(src_seq);
+                        lk.unlock();
+                        clean_dst_on_error();
+                        return false;
+                    }
+                    cudaSetDevice(drg.dev_id);
+                    const CUdeviceptr daddr = drg.va + full_pages * pool.gran;
+                    if (vmm_api.map(daddr, pool.gran, 0, h_tail, 0) != CUDA_SUCCESS ||
+                        vmm_api.set_acc(daddr, pool.gran, &ad_rw, 1) != CUDA_SUCCESS) {
+                        (void) vmm_api.unmap(daddr, pool.gran);
+                        pool.free_slabs.push_back(h_tail);
+                        err = "vmm_fork_prefix: tail map failed";
+                        vmm_recompute_ro_end_locked(src_seq);
+                        lk.unlock();
+                        clean_dst_on_error();
+                        return false;
+                    }
+                    const CUdeviceptr saddr = srg.va + full_pages * pool.gran;
+                    const cudaError_t ce = cudaMemcpyAsync((void*) daddr, (const void*) saddr, tail_bytes,
+                                                           cudaMemcpyDeviceToDevice, devs[(size_t) drg.di].st);
+                    if (ce != cudaSuccess) {
+                        (void) cudaStreamSynchronize(devs[(size_t) drg.di].st);
+                        (void) vmm_api.unmap(daddr, pool.gran);
+                        pool.free_slabs.push_back(h_tail);
+                        err = std::string("vmm_fork_prefix: tail D2D failed: ") + cudaGetErrorString(ce);
+                        vmm_recompute_ro_end_locked(src_seq);
+                        lk.unlock();
+                        clean_dst_on_error();
+                        return false;
+                    }
+                    pool.refcnt[h_tail] = 1;
+                    ++pool.mapped_now;
+                    if (pool.mapped_now > pool.peak_mapped) pool.peak_mapped = pool.mapped_now;
+                    drg.pages.push_back(h_tail);
+                    drg.ro.push_back(0);
+                    ++tail_slabs;
+                }
+            }
+            vmm_seq_water[(size_t) dst_seq] = 0;
+            vmm_recompute_ro_end_locked(src_seq);
+            vmm_recompute_ro_end_locked(dst_seq);
+        }
+        // Restore dst_seq's window rings & partial compressor state from ck_copy
+        const SeqState& qd = sqs[(size_t) dst_seq];
+        for (size_t i = 0; i < L.size(); ++i)
+            for (int mm = 0; mm < L[i].nm; ++mm) {
+                const Layer& l = member(L[i], mm);
+                Dev& d = devs[(size_t) l.dev];
+                const size_t k = (size_t) sq_base[i] + (size_t) mm;
+                cudaSetDevice(d.id);
+                cudaError_t ce = cudaMemcpyAsync(qd.win[k], ck_copy.win[i].data(), ck_copy.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                if (ce == cudaSuccess && l.c_kv) {
+                    ce = cudaMemcpyAsync(qd.c_kv[k], ck_copy.comp[2 * i].data(), ck_copy.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
+                    if (ce == cudaSuccess)
+                        ce = cudaMemcpyAsync(qd.c_score[k], ck_copy.comp[2 * i + 1].data(), ck_copy.comp[2 * i + 1].size() * 4, cudaMemcpyHostToDevice, d.st);
+                }
+                if (ce != cudaSuccess) {
+                    err = std::string("vmm_fork_prefix: window/comp restore failed: ") + cudaGetErrorString(ce);
+                    clean_dst_on_error();
+                    return false;
+                }
+            }
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            const cudaError_t se = cudaStreamSynchronize(d.st);
+            if (se != cudaSuccess) {
+                err = std::string("vmm_fork_prefix: sync failed: ") + cudaGetErrorString(se);
+                clean_dst_on_error();
+                return false;
+            }
+        }
+        sqs[(size_t) dst_seq].win_dirty = false;
+        if (dst_seq == sq_bound && !sq_parked) {
+            pos = prefix_pos;
+            toks.assign(src_toks.begin(), src_toks.begin() + prefix_pos);
+            ctoks.assign(src_ctoks.begin(), src_ctoks.begin() + prefix_pos);
+            slot_held = false;
+            for (Check& c0 : ck) c0.pos = -1;
+            mk.clear();
+            ck_copy.shared = true;
+            ck_copy.used = ++mark_clock;
+            mk.push_back(std::move(ck_copy));
+        } else {
+            SeqState& q = sqs[(size_t) dst_seq];
+            q.pos = prefix_pos;
+            q.toks.assign(src_toks.begin(), src_toks.begin() + prefix_pos);
+            q.ctoks.assign(src_ctoks.begin(), src_ctoks.begin() + prefix_pos);
+            q.slot_held = false;
+            for (Check& c0 : q.ck) c0.pos = -1;
+            q.mk.clear();
+            ck_copy.shared = true;
+            ck_copy.used = ++q.mark_clock;
+            q.mk.push_back(std::move(ck_copy));
+        }
+        const double saved_mb = (double) shared_slabs * (double) (vmm_pools.empty() ? (2u << 20) : vmm_pools[0].gran) / (1024.0 * 1024.0);
+        std::fprintf(stderr, "ds4: DS4_VMM_COW forked seq %d <- seq %d at pos=%lld (shared_slabs=%zu, tail_slabs=%zu, saved=%.1f MiB)\n",
+                     dst_seq, src_seq, (long long) prefix_pos, shared_slabs, tail_slabs, saved_mb);
+        return true;
+    }
+#else
+    bool vmm_init_pools(std::string&) { return true; }
+    bool vmm_prealloc_pools(std::string&) { return true; }
+    bool vmm_ensure_seq(int, int64_t, std::string&, int64_t = -1) { return true; }
+    bool vmm_needs_slow_path(int, int64_t) const { return false; }
+    size_t vmm_seq_slabs(int, int = -1) const { return 0; }
+    bool vmm_seq_has_reclaimable_shared(int, int, const std::vector<int>&) const { return false; }
+    bool vmm_can_admit(int64_t, const std::vector<int>&, int, int64_t = 0, size_t* = nullptr, size_t* = nullptr, int* = nullptr) const {
+        return true;
+    }
+    void set_vmm_evict_cb(std::function<bool(int, int)>) {}
+    void vmm_shrink_seq(int, int64_t, bool = false) {}
+    void vmm_destroy_all() {}
+    int64_t seq_restorable(int, int64_t) const { return -1; }
+    bool vmm_fork_prefix(int, int, int64_t, std::string& err) { err = "VMM unavailable"; return false; }
+    bool vmm_kv_on = false;
+#endif
+
     std::vector<int> sq_base;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
     std::vector<uint32_t> prof;      // [nl][n_exp] routed-expert hits
@@ -2241,6 +3139,7 @@ struct Model::Impl {
 
     ~Impl() {
         quit.store(true);
+        vmm_destroy_all();
         if (warm_bg.joinable()) warm_bg.join();   // (the warm-up uses the BLAS handles destroyed below)
         warm_end();
         eg_io.stop();   // (its threads write into h_eg)
@@ -3871,6 +4770,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             CK(cudaMemcpy(d.freqs_win, freqs_win.data(), freqs_win.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMemcpy(d.freqs_comp, freqs_comp.data(), freqs_comp.size() * 4, cudaMemcpyHostToDevice));
+            if (di == 0 && !vmm_init_pools(err)) return false;
             for (Src& s : srcs) {
                 if (s.h_ckv == nullptr) {   // (its events belong to the source layer's device: it records them)
                     if (!halloc(s.h_ckv, (size_t) kWin * ckv_rb(), err) || !halloc(s.h_ik, (size_t) kWin * ik_rb(), err))
@@ -3880,10 +4780,20 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
-                if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
-                    return false;
-                if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
-                    return false;
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+                if (vmm_kv_on) {
+                    if (s.ckv[di] != nullptr && !vmm_reserve_region(0, di, s.ratio, ckv_rb(), (size_t) s.cap * ckv_rb(), false, s.ckv[di], err))
+                        return false;
+                    if (s.ik[di] != nullptr && !vmm_reserve_region(0, di, s.ratio, ik_rb(), (size_t) s.cap * ik_rb(), false, s.ik[di], err))
+                        return false;
+                } else
+#endif
+                {
+                    if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
+                        return false;
+                    if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
+                        return false;
+                }
             }
         }
         for (Src& sr : srcs) {
@@ -8474,7 +9384,7 @@ struct Model::Impl {
     // ---- --parallel: several conversations (Options::seqs), each its own rings, partial groups and KV
     bool alloc_seqs(std::string& err) {
         const int n = std::max(1, o.seqs);
-        if (n == 1) return true;
+        if (n == 1) return vmm_prealloc_pools(err);
         sq_base.assign(L.size(), 0);
         int nmem = 0;
         for (size_t i = 0; i < L.size(); ++i) {
@@ -8517,10 +9427,20 @@ struct Model::Impl {
                         continue;
                     }
                     Dev& d = devs[di];
-                    if (sr.ckv[di] != nullptr && !dalloc(d, q.ckv[j][di], (size_t) sr.cap * ckv_rb(), err, &d.caches))
-                        return false;
-                    if (sr.ik[di] != nullptr && !dalloc(d, q.ik[j][di], (size_t) sr.cap * ik_rb(), err, &d.caches))
-                        return false;
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+                    if (vmm_kv_on) {
+                        if (sr.ckv[di] != nullptr && !vmm_reserve_region(s, di, sr.ratio, ckv_rb(), (size_t) sr.cap * ckv_rb(), false, q.ckv[j][di], err))
+                            return false;
+                        if (sr.ik[di] != nullptr && !vmm_reserve_region(s, di, sr.ratio, ik_rb(), (size_t) sr.cap * ik_rb(), false, q.ik[j][di], err))
+                            return false;
+                    } else
+#endif
+                    {
+                        if (sr.ckv[di] != nullptr && !dalloc(d, q.ckv[j][di], (size_t) sr.cap * ckv_rb(), err, &d.caches))
+                            return false;
+                        if (sr.ik[di] != nullptr && !dalloc(d, q.ik[j][di], (size_t) sr.cap * ik_rb(), err, &d.caches))
+                            return false;
+                    }
                 }
             return true;
         };
@@ -8567,11 +9487,13 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) more += (double) (devs[di].caches - before[di]);
         std::fprintf(stderr, "ds4: --parallel %d: %d conversations at once, each its own rings and KV (%.2f GB more "
                              "VRAM for the other %d, from the experts' room)\n", o.seqs, o.seqs, more / 1e9, o.seqs - 1);
+        if (!vmm_prealloc_pools(err)) return false;
         return true;
     }
     int seq_count() const { return sqs.empty() ? 1 : (int) sqs.size(); }
     // the bound conversation's host state into its SeqState (park) and back (unpark)
     void seq_park() {
+        if (sq_parked || sqs.empty()) return;
         SeqState& q = sqs[(size_t) sq_bound];
         q.pos = pos;
         q.toks = std::move(toks);
@@ -8583,8 +9505,10 @@ struct Model::Impl {
         toks.clear();
         ctoks.clear();
         mk.clear();
+        sq_parked = true;
     }
     void seq_unpark() {
+        if (!sq_parked || sqs.empty()) return;
         SeqState& q = sqs[(size_t) sq_bound];
         pos = q.pos;
         toks = std::move(q.toks);
@@ -8596,6 +9520,43 @@ struct Model::Impl {
         q.toks.clear();
         q.ctoks.clear();
         q.mk.clear();
+        sq_parked = false;
+    }
+    struct SeqParkGuard {
+        Impl* p = nullptr;
+        bool restore_spec = false;
+        bool prev_spec = false;
+        bool active = false;
+        explicit SeqParkGuard(Impl* p_, bool manage_spec = false)
+            : p(p_), restore_spec(manage_spec) {
+            if (p != nullptr) {
+                prev_spec = p->spec_win;
+                p->seq_park();
+                active = true;
+            }
+        }
+        void unpark_now() {
+            if (!active || p == nullptr) return;
+            if (restore_spec) p->spec_win = prev_spec;
+            p->seq_unpark();
+            active = false;
+        }
+        ~SeqParkGuard() { unpark_now(); }
+    };
+    void clear_win_dirty(int s) {
+        if (sqs.empty() || s < 0 || s >= (int) sqs.size() || !sqs[(size_t) s].win_dirty) return;
+        const SeqState& qz = sqs[(size_t) s];
+        for (size_t i = 0; i < L.size(); ++i)
+            for (int mm = 0; mm < L[i].nm; ++mm) {
+                Layer& l = member(L[i], mm);
+                Dev& d = devs[(size_t) l.dev];
+                const size_t k = (size_t) sq_base[i] + (size_t) mm;
+                cudaSetDevice(d.id);
+                if (qz.win[k]) cudaMemsetAsync(qz.win[k], 0, (size_t) g.win * win_rb(), d.st);
+                if (qz.c_kv[k]) cudaMemsetAsync(qz.c_kv[k], 0, (size_t) l.ratio * g.hd * 4, d.st);
+                if (qz.c_score[k]) cudaMemsetAsync(qz.c_score[k], 0, (size_t) l.ratio * g.hd * 4, d.st);
+            }
+        sqs[(size_t) s].win_dirty = false;
     }
     // the layers' and sources' buffers: conversation s's (mtp_only: the drafter's blocks' rings alone)
     void seq_point(int s, bool mtp_only = false) {
@@ -8616,15 +9577,18 @@ struct Model::Impl {
             }
     }
     void seq_bind(int s) {
-        if (sqs.empty() || s == sq_bound || s < 0 || s >= (int) sqs.size()) return;
-        seq_park();
-        sq_bound = s;
-        seq_point(s);
-        seq_unpark();
+        if (sqs.empty() || s < 0 || s >= (int) sqs.size()) return;
+        if (s != sq_bound) {
+            seq_park();
+            sq_bound = s;
+            seq_point(s);
+            seq_unpark();
+        }
+        clear_win_dirty(s);
     }
-    int64_t seq_pos(int s) const { return sqs.empty() || s == sq_bound ? pos : sqs[(size_t) s].pos; }
+    int64_t seq_pos(int s) const { return (sqs.empty() || (s == sq_bound && !sq_parked)) ? pos : sqs[(size_t) s].pos; }
     const std::vector<int32_t>& seq_tokens(int s) const {
-        return sqs.empty() || s == sq_bound ? toks : sqs[(size_t) s].toks;
+        return (sqs.empty() || (s == sq_bound && !sq_parked)) ? toks : sqs[(size_t) s].toks;
     }
 
     void reset() {
@@ -8632,6 +9596,8 @@ struct Model::Impl {
         toks.clear();
         ctoks.clear();
         slot_held = false;
+        if (sq_bound >= 0 && (size_t) sq_bound < sqs.size())
+            sqs[(size_t) sq_bound].win_dirty = false;
         for (Check& c0 : ck) c0.pos = -1;
         mk.clear();
         for (Layer& l0 : L)
@@ -8647,6 +9613,49 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
+        vmm_shrink_seq(sq_bound, 0);
+    }
+
+    void reset_idle_seq(int s, bool keep_vmm_slabs = false) {
+        if (sqs.empty() || s < 0 || s >= (int) sqs.size()) return;
+        if (s == sq_bound) {
+            pos = 0;
+            toks.clear();
+            ctoks.clear();
+            slot_held = false;
+            for (Check& c0 : ck) c0.pos = -1;
+            mk.clear();
+            if (sq_parked) {
+                SeqState& q = sqs[(size_t) s];
+                q.pos = 0;
+                q.toks.clear();
+                q.ctoks.clear();
+                q.slot_held = false;
+                for (Check& c0 : q.ck) c0.pos = -1;
+                q.mk.clear();
+            }
+        } else {
+            SeqState& q = sqs[(size_t) s];
+            q.pos = 0;
+            q.toks.clear();
+            q.ctoks.clear();
+            q.slot_held = false;
+            for (Check& c0 : q.ck) c0.pos = -1;
+            q.mk.clear();
+        }
+        const SeqState& qz = sqs[(size_t) s];
+        for (size_t i = 0; i < L.size(); ++i)
+            for (int mm = 0; mm < L[i].nm; ++mm) {
+                Layer& l = member(L[i], mm);
+                Dev& d = devs[(size_t) l.dev];
+                const size_t k = (size_t) sq_base[i] + (size_t) mm;
+                cudaSetDevice(d.id);
+                if (qz.win[k]) cudaMemsetAsync(qz.win[k], 0, (size_t) g.win * win_rb(), d.st);
+                if (qz.c_kv[k]) cudaMemsetAsync(qz.c_kv[k], 0, (size_t) l.ratio * g.hd * 4, d.st);
+                if (qz.c_score[k]) cudaMemsetAsync(qz.c_score[k], 0, (size_t) l.ratio * g.hd * 4, d.st);
+            }
+        sqs[(size_t) s].win_dirty = false;
+        vmm_shrink_seq(s, 0, keep_vmm_slabs);
     }
 
     // the state at pos into checkpoint `slot` (the window rings and the compressors' partial groups: the rest of the
@@ -8787,6 +9796,7 @@ struct Model::Impl {
         mk.erase(std::remove_if(mk.begin(), mk.end(), [this](const Check& x) { return x.pos > pos; }), mk.end());
         for (Check& x : mk)   // (a mark gone back to: in use)
             if (x.pos == pos) x.used = ++mark_clock;
+        vmm_shrink_seq(sq_bound, pos);
         return true;
     }
 
@@ -8989,6 +9999,8 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
+        vmm_shrink_seq(sq_bound, 0, true);
+        if (!vmm_ensure_seq(sq_bound, n_pos, err, 0)) return false;
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
             const Dev& d = devs[(size_t) l.dev];
@@ -12734,9 +13746,9 @@ struct Model::Impl {
         }
         const double t0 = now_ms();
         drafts_q = false;
-        seq_park();   // (every conversation's position in sqs)
+        SeqParkGuard park_guard(this, false);   // (every conversation's position in sqs)
         const bool ok = draft_multi_(sv, ys, n, out, conf, err);
-        seq_unpark();
+        park_guard.unpark_now();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
                 out[(size_t) c].resize((size_t) max_drafts);
@@ -14912,6 +15924,10 @@ struct Model::Impl {
         return m;
     }
     // the rows of a long prompt's end that go through every layer (the skip leaves the others out past yoco)
+    int yoco_keep_tokens() const {
+        const int yl = yoco_layer();
+        return yoco_keep(yl);
+    }
     int yoco_keep(int yl) const {
         // (DS4_YOCO_KEEP=<rows>: fewer - DeepSeek's own serving replays the last 128 tokens through those layers
         //  (DeepInfer's "SWA bounded replay"), which shifts the answers a little; at least one window)
@@ -15065,14 +16081,17 @@ struct Model::Impl {
                 acc += run.T[k];
             }
         }
+        clear_win_dirty(sq_bound);
+        warm_end();   // (the last prompt's warm-up: this one streams what it needs)
+        if (!vmm_ensure_seq(sq_bound, pos + n, err)) return false;
+        if (!borrow_begin(borrow_C, err)) return false;
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
+        ToksRollbackGuard toks_guard{toks, ctoks, pos};
         for (int t = 0; t < n; ++t) {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
         }
-        warm_end();   // (the last prompt's warm-up: this one streams what it needs)
-        if (!borrow_begin(borrow_C, err)) return false;
         struct Lent {   // (every way out: the room handed back once the devices are done with it)
             Impl* p;
             ~Lent() { p->borrow_end(); }
@@ -15625,8 +16644,11 @@ struct Model::Impl {
                 err = "token " + std::to_string(tk[t]) + " out of range";
                 return false;
             }
+        clear_win_dirty(sq_bound);
+        if (!vmm_ensure_seq(sq_bound, pos + T, err)) return false;
         const int64_t p0 = pos;
         slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
+        ToksRollbackGuard toks_guard{toks, ctoks, pos};
         for (int t = 0; t < T; ++t) {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
@@ -17028,7 +18050,11 @@ struct Model::Impl {
                 return false;
             }
         }
-        seq_park();   // (every conversation's host state in sqs while the rows run)
+        for (int i = 0; i < n; ++i) {
+            clear_win_dirty(sv[i]);
+            if (!vmm_ensure_seq(sv[i], seq_pos(sv[i]) + lens[i], err)) return false;
+        }
+        SeqParkGuard park_guard(this, false);   // (every conversation's host state in sqs while the rows run)
         WinPlan& wp = wplan;
         wp.nrow = T;
         std::vector<int> tk((size_t) T);
@@ -17084,9 +18110,14 @@ struct Model::Impl {
             st.head_ms += now_ms() - th;
             if (se != cudaSuccess) {
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
+                for (int i = 0; i < n; ++i) {
+                    SeqState& q = sqs[(size_t) sv[i]];
+                    if ((int64_t) q.toks.size() > q.pos) q.toks.resize((size_t) q.pos);
+                    if ((int64_t) q.ctoks.size() > q.pos) q.ctoks.resize((size_t) q.pos);
+                }
                 wp.nrow = 0;
                 mruns.clear();
-                seq_unpark();
+                park_guard.unpark_now();
                 return false;
             }
             prof_collect();
@@ -17110,7 +18141,7 @@ struct Model::Impl {
         }
         mrows.assign(wp.rseq, wp.rseq + T);
         wp.nrow = 0;
-        seq_unpark();
+        park_guard.unpark_now();
         return ok;
     }
 
@@ -17131,7 +18162,7 @@ struct Model::Impl {
             return false;
         }
         r.open = false;
-        seq_park();
+        SeqParkGuard park_guard(this, false);
         SeqState& q = sqs[(size_t) r.seq];
         Dev& hd = devs[(size_t) head_dev];
         cudaSetDevice(hd.id);
@@ -17197,7 +18228,7 @@ struct Model::Impl {
             ok = seed_drafter(r.p0, m + 1, r.r0, err);
             seq_point(sq_bound, true);
         }
-        seq_unpark();
+        park_guard.unpark_now();
         if (!ok) return false;
         accepted = m;
         st.drafts_offered += n;
@@ -17499,6 +18530,23 @@ bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, in
 }
 int Model::verify_max() const { return kWin; }
 void Model::reset() { p_->reset(); }
+void Model::reset_idle_seq(int seq, bool keep_vmm_slabs) { p_->reset_idle_seq(seq, keep_vmm_slabs); }
+size_t Model::vmm_seq_slabs(int seq, int dev_id) const { return p_->vmm_seq_slabs(seq, dev_id); }
+bool Model::vmm_seq_has_reclaimable_shared(int seq, int dev_id, const std::vector<int>& idle_seqs) const {
+    return p_->vmm_seq_has_reclaimable_shared(seq, dev_id, idle_seqs);
+}
+int Model::vmm_pinned_seq() const { return p_->vmm_pinned_seq_id; }
+int Model::yoco_keep_tokens() const { return p_->yoco_keep_tokens(); }
+void Model::set_vmm_evict_cb(std::function<bool(int, int)> cb) { p_->set_vmm_evict_cb(std::move(cb)); }
+int64_t Model::seq_restorable(int seq, int64_t limit) const { return p_->seq_restorable(seq, limit); }
+bool Model::vmm_fork_prefix(int dst_seq, int src_seq, int64_t prefix_pos, std::string& err) {
+    return p_->vmm_fork_prefix(dst_seq, src_seq, prefix_pos, err);
+}
+bool Model::vmm_kv_enabled() const { return p_->vmm_kv_on; }
+bool Model::vmm_can_admit(int64_t prompt_toks, const std::vector<int>& idle_seqs, int active_count,
+                          int64_t pending_toks, size_t* out_need, size_t* out_avail, int* out_dev) const {
+    return p_->vmm_can_admit(prompt_toks, idle_seqs, active_count, pending_toks, out_need, out_avail, out_dev);
+}
 void Model::checkpoint(int slot) { p_->checkpoint(slot); }
 void Model::mark(bool shared) { p_->mark(shared); }
 int Model::marks_cap() const { return Impl::marks_cap(); }
