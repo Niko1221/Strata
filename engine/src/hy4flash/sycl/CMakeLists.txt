@@ -193,14 +193,13 @@ if(NOT TARGET strata_quant)
   endif()
 endif()
 
-# ---- Host support library (GGUF header-only + legacy .strata readers + CPU experts + IQ tables) ----
+# ---- Host support library (GGUF header-only + legacy .strata readers + CPU experts) ----
 add_library(strata_hy4_sycl_host STATIC
   "${_hy4_engine_root}/src/artifact/strata_reader.cpp"
   "${_hy4_engine_root}/src/ngram/hy4_engram_reader.cpp"
   "${_hy4_run_root}/hy4_engram.cpp"
   "${_hy4_run_root}/hy4_cpu_experts.cpp"
   "${_hy4_run_root}/hy4_cpu_k512.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_tables.cpp"
 )
 target_include_directories(strata_hy4_sycl_host PUBLIC
   "${_hy4_engine_root}/include"
@@ -225,6 +224,7 @@ endif()
 add_library(strata_hy4_sycl_gpu STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_xe2_esimd.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_experts.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_tables.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_mla.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gpuexp.cpp"
 )
