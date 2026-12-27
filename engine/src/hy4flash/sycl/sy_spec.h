@@ -181,6 +181,10 @@ public:
             if (a + 2 >= max_ctx) { finish = "length"; break; }
             const double ti0 = now_s();
             int Kd = cfg.K;
+            SyGgufExperts* adaptive = !cfg.check && !r.dump && !r.tap && r.force_route_dir.empty()
+                                      ? r.gguf_exp : nullptr;
+            // Never verify a row using the cache placement from before its promotion boundary.
+            if (adaptive && adaptive->verify_room() == 1) Kd = 0;
             if (a + Kd + 2 >= max_ctx) Kd = max_ctx - a - 3;
             if (clamp32 && !cfg.check && r.vcache && r.vcache->adaptive()) {
                 const int next_b = ((a >> 5) + 1) << 5;
@@ -214,6 +218,7 @@ public:
             S.drafted += (tr.M - 1);
             int T = choose_m(tr);
             if (T > tr.M) T = tr.M;
+            if (adaptive) T = std::min(T, adaptive->verify_room());
             tr.M = T;
             const int Kp = T - 1;
             if (Kp <= 0) {
@@ -247,6 +252,7 @@ public:
             std::vector<std::pair<std::string, std::vector<float>>> wtap;
             const bool dfly_cap_saved = r.dfly_cap;
             if (cfg.check && !prob_mode) r.tap = &wtap;
+            if (adaptive) adaptive->begin_verify(T);
             if (!is_branched) {
                 for (int i = 1; i < T; ++i) tok.push_back(tr.tok[i]);
                 if (!r.forward_chunk(tok.data(), a, T, err, nullptr)) { finish = "error"; break; }
@@ -408,15 +414,18 @@ public:
 
             tok.resize((size_t)a + 1);
             fwd = a + 1 + n;
+            const int made_before = made;
             bool alive = true;
             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
-            if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), a + 1 + n);
+            if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), static_cast<int>(tok.size()));
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int)tok.size());
             const double itms = (now_s() - ti0) * 1000.0;
             S.t_spec_total += itms;
             note_iter(itms, n + 1, true);
-            if (!cfg.check) r.commit_vram_adapt_path(path, n + 1, a + n + 1);
+            // A stop token or output limit can end a window before its bonus token.
+            const int committed = adaptive ? made - made_before : n + 1;
+            if (!cfg.check) r.commit_vram_adapt_path(path, committed, a + committed);
             if (!alive) break;
         }
         made_out = made;

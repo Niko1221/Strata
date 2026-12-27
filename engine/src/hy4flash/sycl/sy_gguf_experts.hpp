@@ -19,11 +19,22 @@
 
 namespace hy4s {
 
+#ifdef HY4S_IQ_VNNI
+// Host only. Caller checks the ISA, the 1,536-wide IQ layout and the Q8_K contract.
+void iq_dot_vnni(bool iq2, const uint8_t* w, const uint8_t* act, float* out, int rows, const void* grid);
+inline constexpr int IQ_BATCH = 6;
+void iq_multi_vnni(bool iq2, const uint8_t* w, const uint8_t* const* act, float* const* out,
+                   int rows, const void* grid, int n);
+void iq_pack_avx512(bool iq2, const uint8_t* src, uint8_t* dst);
+bool iq_q8k_interior(const float* g, const float* u, float lim, float* x, uint16_t* refine);
+#endif
+
 struct GgufExpertStats {
     uint64_t vram_hits = 0;
     uint64_t cpu_ram_hits = 0;
     uint64_t cpu_ssd_hits = 0;
     uint64_t promotions = 0;
+    uint64_t offloaded = 0;  // Subset of RAM hits computed from a packed copy.
     double gpu_seconds = 0.0;
     double cpu_seconds = 0.0;
     double ssd_bytes = 0.0;
@@ -42,7 +53,7 @@ public:
     bool init(const GgufModelInfo& info, int nthreads,
               double vram_budget_gb, double ram_budget_gb,
               size_t vram_reserve_bytes, size_t host_overhead_bytes,
-              std::string& err, size_t slab_mb = 1400);
+              std::string& err, size_t slab_mb = 1400, bool verify_cache = false);
 
     bool active() const;
     int vram_slots() const;
@@ -59,10 +70,12 @@ public:
     void run_layer(int moe_layer, int T,
                    const float* z_dev, const float* z_host,
                    const int32_t* idx_host, const float* w_host,
-                   float* zout_dev, float* zout_host_tmp);
+                   float* zout_dev, float* zout_host_tmp, bool pinned_result = false);
 
     // Deterministic between-step promotion (call strictly on committed tokens so plain == speculative!).
-    void commit_adapt(int n_committed, int next_pos);
+    int verify_room() const;
+    void begin_verify(int rows);
+    void commit_adapt(int n_committed, int next_pos, const int* path = nullptr);
 
     const GgufExpertStats& stats() const;
     void reset_stats();
