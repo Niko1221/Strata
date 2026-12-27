@@ -15,6 +15,15 @@ strata launch --status
 
 ## The desktop app and the Terminal
 
+**On Windows, the app still uses the old Documents folder for its workspace.**
+If you moved Documents, create the folder you want to use, for example
+`D:\Documents\Strata\Workspace`. In Windows, open **Edit environment variables for your account** and add a user variable
+named `STRATA_WORKSPACE` whose value is the full path to that folder. Fully quit Strata and reopen it from a session that
+has picked up the variable. If needed, sign out of Windows and sign back in before reopening Strata.
+
+The app uses this folder as its default workspace. Files and workspaces you already saved stay at their existing paths.
+To use the relocated folder in an existing workspace list, choose **Add a workspace folder** in the sidebar.
+
 **I cannot find `START-HERE.bat` or `SETUP.bat`.**
 Open the installed Strata app, or run `strata launch`. Those wrappers are in the source repository and are not the
 startup path for the app. For a fresh desktop install, download the one installer for your system
