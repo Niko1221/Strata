@@ -724,6 +724,7 @@ void set_bw_experts(bool on) {
     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
 #endif
 }
+#if !defined(STRATA_USE_HIP)
 // Cleanroom GPU inverse of repack_mxfp4_w2_colmajor: [6x128x2176 B] -> row-major MXFP4 [768x2048 B | 768x128 B].
 // 8 groups/CTA (17 KiB SMEM) gives coalesced reads + 128 B nibble / 8 B scale writes, batched up to 4 experts.
 struct W2PtrBatch4 { uint8_t* p[4]; };
@@ -779,10 +780,12 @@ __global__ void k_copy_w2_u4_batch(const uint8_t* __restrict__ tmp_base, W2PtrBa
     uint4* d = reinterpret_cast<uint4*>(ptrs.p[blockIdx.y]);
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) d[i] = s[i];
 }
+#endif
 
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_unrepack_w2_col2row_batch(uint8_t* const* w2_devs, int count, uint8_t* w2_tmp, cudaStream_t st) {
+#if !defined(STRATA_USE_HIP)
     for (int off = 0; off < count; off += 4) {
         const int n = (count - off < 4) ? (count - off) : 4;
         W2PtrBatch4 b{};
@@ -790,6 +793,9 @@ void launch_unrepack_w2_col2row_batch(uint8_t* const* w2_devs, int count, uint8_
         k_unrepack_w2_col2row_batch<<<dim3(96, n), 256, 0, st>>>(b, w2_tmp);
         k_copy_w2_u4_batch<<<dim3(128, n), 256, 0, st>>>(w2_tmp, b);
     }
+#else
+    (void)w2_devs; (void)count; (void)w2_tmp; (void)st;
+#endif
 }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
