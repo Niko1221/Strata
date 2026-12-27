@@ -233,6 +233,28 @@ class MuseArgumentTest(unittest.TestCase):
         self.assertEqual(self.echo(self.opener + '</atem:invoke>'), [{}])
         self.assertEqual(self.parse(self.opener + '</atem:invoke>', {}, []), [{}])
 
+    def test_later_arguments_can_replace_a_complete_parameter(self):
+        # #11990: the same prefix can still produce three different arguments.
+        prefix = self.opener + '<atem:parameter name="text">first</atem:parameter>'
+        for suffix, expected in (("", "first"),
+                                 ('<atem:parameter name="text">last</atem:parameter>', "last"),
+                                 ('<arguments>{"text":"json"}</arguments>', "json")):
+            with self.subTest(suffix=suffix):
+                body = D.CALLS_OPEN + prefix + suffix + '</atem:invoke>' + D.CALLS_CLOSE
+                self.assertEqual(self.echo(body), [{"text": expected}])
+
+    def test_length_cut_inside_wrapper_keeps_a_complete_invoke_out_of_the_stream(self):
+        tools = [{"name": "echo", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}]
+        raw = " to=echo" + MSG + D.CALLS_OPEN + self.call("first")
+        for step in (1, 7, len(raw)):
+            with self.subTest(step=step):
+                parser = MuseOutputParser(tools=tools, declared_only=True, stream_tools=True)
+                events = []
+                for i in range(0, len(raw), step):
+                    events.extend(parser.feed(raw[i:i + step]))
+                events.extend(parser.finish("length"))
+                self.assertFalse([e for e in events if e.kind.startswith("tool_")])
+
     def test_declared_strings_keep_the_original_text(self):
         for text in ("hello", "true", "false", "null", '{"a":1}', "[1, 2]", "  true  ", ""):
             with self.subTest(text=text):
