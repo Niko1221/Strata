@@ -12432,22 +12432,23 @@ def qwen4_repo_rates(srcs: list, sites: list, name: str, subdir: str, size: int 
     return {s: _REPO_RATES[s] for s in sites if s in _REPO_RATES}
 
 
-def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None) -> tuple[list, tuple, float | None]:
+def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None, *, hosted_only: bool = False) -> tuple[list, tuple, float | None]:
     """(addresses of one Qwen4-35B-A3B repo file in the order to try, the addresses that hold the same bytes, the pace under which a download leaves the first one for the next, or None).
     The order is the Download source setting's (setup.source_setting: --source / STRATA_SOURCE, the saved setting, else auto): sources set by hand first, then Hugging Face and ModelScope
     (www.modelscope.ai and www.modelscope.cn) as download_source.arrange puts them; under Automatic the hosts are measured here (qwen4_repo_rates) and the fastest goes first, the others
     follow by pace (a host that did not answer last).  `mirrors` are the addresses of the shipped hosts: the three hold the same files, checked by their pinned SHA-256 whichever served them, so a
-    .part from one is continued from another (download(mirrors=...))."""
+    .part from one is continued from another (download(mirrors=...)).  Only plan with hosted_only=True after all custom URLs for this file have failed."""
     choice, _where = source_setting()
-    srcs = qwen4_repo_sources()
-    rates = qwen4_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, subdir, size)
+    sources = qwen4_repo_sources()
+    custom = [] if hosted_only else [url for s in sources if not download_source.site_of(s)
+                                     for url in qwen4_family.urls_for(name, s, subdir)]
+    srcs = [s for s in sources if download_source.site_of(s)]
+    # While a custom source can serve this file, use cached rates only. The public hosts may never be needed.
+    rates = qwen4_repo_rates(srcs, download_source.probe_sites(srcs, choice), name, subdir, None if custom else size)
     ordered = download_source.arrange(srcs, choice, rates)
-    urls, hosted = [], []
-    for src in ordered:
-        found = qwen4_family.urls_for(name, src, subdir)
-        urls += found
-        if download_source.site_of(src):
-            hosted += found
+    urls = [url for src in ordered for url in qwen4_family.urls_for(name, src, subdir)]
+    if custom:
+        return custom + urls, tuple(urls), None
     first = download_source.site_of(ordered[0]) if ordered else ""
     sites = [download_source.site_of(s) for s in ordered if download_source.site_of(s)]
     switch = download_source.switch_below(rates, sites) if first and rates and len(sites) > 1 and rates.get(first) else None
@@ -12460,7 +12461,7 @@ def qwen4_repo_plan(name: str, subdir: str = "", size: int | None = None) -> tup
                f"measured just now. Change it with --source auto|huggingface|modelscope or the Download source setting.")
         elif choice != "auto":
             say(f"  Download source: {names[sites[0]]} first (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}); the other hosts are the fallback.")
-    return urls, tuple(hosted), switch
+    return urls, tuple(urls), switch
 
 
 def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str = "", size: int | None = None, sha: str | None = None, verify=None) -> Path:
@@ -12473,20 +12474,24 @@ def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str
         fail(f"no source lists {name}")
     label = what or name
     last = None
-    for i, url in enumerate(urls):
+    while urls:
+        url = urls.pop(0)
         try:
-            with next_source_follows(i + 1 < len(urls)):          # a host that fails while another follows says its [X] line, not "Setup stopped"
-                download(url, dst, label, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, min_parallel=REPO_MIN_PARALLEL)
+            with next_source_follows(bool(urls)):
+                download(url, dst, label, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch, min_parallel=REPO_MIN_PARALLEL)
                 if verify is not None:
                     verify(dst)
             return dst
         except SourceTooSlow as e:                     # another host was measured faster: the same file goes on there, what came is kept
-            warn(f"{label}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {urls[i + 1].split('/')[2]} (the same file, checked against the same SHA-256)")
+            warn(f"{label}: {url.split('/')[2]} gives only {e.pace / 1e6:.1f} MB/s now; continuing from {urls[0].split('/')[2]} (the same file, checked against the same SHA-256)")
             last = None
         except (SystemExit, OSError) as e:             # fail() (or a file that went missing under download()) ended this host: the next one gets its turn
             last = e
-            if i + 1 < len(urls):
-                warn(f"{label}: {url.split('/')[2]} did not work; trying the next host ({urls[i + 1].split('/')[2]})")
+        switch = None
+        if mirrors and tuple(urls) == mirrors:         # the last custom source failed: now measure and rank the public hosts
+            urls, mirrors, switch = qwen4_repo_plan(name, subdir, size, hosted_only=True)
+        if last is not None and urls:
+            warn(f"{label}: {url.split('/')[2]} did not work; trying the next host ({urls[0].split('/')[2]})")
     if isinstance(last, SystemExit):
         raise last
     fail(f"could not download {label}: " + (str(last) if last is not None else "every host gave up"), "check your internet connection and run it again (the download resumes where it stopped)")
