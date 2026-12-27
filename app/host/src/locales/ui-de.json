@@ -50,5 +50,12 @@
  "ui49": "Beantworten Sie die Frage oben, um fortzufahren…",
  "ui50": "Frage wartet auf Ihre Antwort",
  "ui51": "Frage aufklappen",
- "ui52": "Frage minimieren"
+ "ui52": "Frage minimieren",
+ "uiChat1": "Änderungen an {0} erlauben?",
+ "uiChat2": "Änderungen prüfen",
+ "uiChat3": "{0} Schritte abgeschlossen",
+ "uiChat4": "Gestoppt · Teilantwort",
+ "uiChat5": "Vor der Antwort gestoppt",
+ "uiChat6": "Antwort unterbrochen · Teilantwort",
+ "uiChat7": "Antwort unterbrochen"
 }

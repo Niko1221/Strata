@@ -50,5 +50,12 @@
  "ui49": "Answer the question above to continue…",
  "ui50": "Question waiting for your answer",
  "ui51": "Expand question",
- "ui52": "Minimize question"
+ "ui52": "Minimize question",
+ "uiChat1": "Allow changes to {0}?",
+ "uiChat2": "Review changes",
+ "uiChat3": "Completed {0} steps",
+ "uiChat4": "Stopped · Partial answer",
+ "uiChat5": "Stopped before a reply",
+ "uiChat6": "Reply interrupted · Partial answer",
+ "uiChat7": "Reply interrupted"
 }

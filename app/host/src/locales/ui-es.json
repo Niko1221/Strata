@@ -50,5 +50,12 @@
  "ui49": "Responde la pregunta de arriba para continuar…",
  "ui50": "Pregunta a la espera de su respuesta",
  "ui51": "Expandir pregunta",
- "ui52": "Minimizar pregunta"
+ "ui52": "Minimizar pregunta",
+ "uiChat1": "¿Permitir cambios en {0}?",
+ "uiChat2": "Revisar cambios",
+ "uiChat3": "{0} pasos completados",
+ "uiChat4": "Detenida · Respuesta parcial",
+ "uiChat5": "Se detuvo antes de responder",
+ "uiChat6": "Respuesta interrumpida · Respuesta parcial",
+ "uiChat7": "Respuesta interrumpida"
 }
