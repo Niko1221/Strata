@@ -4,8 +4,8 @@
 //   1. stb_image decodes to 8-bit RGB (JPEG, PNG, BMP, GIF first frame, ...);
 //   2. the target size is "smart_resize": both sides rounded to a multiple of patch * merge, then scaled down to the largest picture of at
 //      most max_pixels, or up to at least min_pixels (the limits are token counts times patch^2 * merge^2);
-//   3. the picture is resized with the aspect ratio kept (bicubic, a = -0.5; ceil rounding of the resized side) into the target and centred on
-//      a black canvas (the sides are rounded up; nothing is padded when the picture already has the target's shape);
+//   3. Qwen4 uses ties-to-even and a direct bicubic resize to the aligned size. Other towers keep the
+//      aspect ratio and centre the picture on a black canvas;
 //   4. (v / 255 - mean) / std per channel, planar CHW float32.
 #pragma once
 
@@ -38,7 +38,7 @@ bool image_decode(const uint8_t* data, size_t n, ImageU8& out, std::string& err)
 bool image_load_file(const std::string& path, ImageU8& out, std::string& err);
 
 // The HF Qwen2-VL smart_resize: sides rounded to `align`, then bounded by max_pixels / min_pixels (0 = no bound)
-Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels);
+Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels, bool half_even = false);
 
 // Pillow-compatible separable bicubic (a = -0.5), 22-bit fixed point on uint8: equal to Image.resize(..., BICUBIC) byte for byte
 void resize_bicubic(const ImageU8& src, ImageU8& dst, int target_w, int target_h);

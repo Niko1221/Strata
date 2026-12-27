@@ -40,6 +40,7 @@ struct VitGeometry {
     float rope_theta = 10000.0f;
     float mean[3] = {0.5f, 0.5f, 0.5f};
     float stdv[3] = {0.5f, 0.5f, 0.5f};
+    bool qwen4_resize = false;        // nearest even on ties, bicubic across the entire aligned grid
     int min_tokens = 8;               // the image's token limits (Qwen's preprocessor_config; --min-tokens / --max-tokens override)
     int max_tokens = 4096;
     int merger_in = 0;                // width * merge^2

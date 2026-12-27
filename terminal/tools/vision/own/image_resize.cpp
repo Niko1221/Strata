@@ -140,11 +140,18 @@ void pass_y(const uint8_t* src, int w, int h, uint8_t* dst, int out_h) {
 
 }  // namespace
 
-Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels) {
+Size2 smart_resize(int w, int h, int align, int min_pixels, int max_pixels, bool half_even) {
     if (w <= 0 || h <= 0 || align <= 0) return Size2{0, 0};
     const float wf = (float)w, hf = (float)h, af = (float)align;
-    int w_bar = std::max(align, (int)std::round(wf / af) * align);
-    int h_bar = std::max(align, (int)std::round(hf / af) * align);
+    const auto aligned = [align, half_even](int side) {
+        // Integer ties-to-even, independent of the process floating-point rounding mode.
+        const int cells = side / align;
+        const int rem = side % align;
+        const bool up = rem > align - rem || (rem == align - rem && (!half_even || cells % 2));
+        return std::max(1, cells + int(up)) * align;
+    };
+    int w_bar = aligned(w);
+    int h_bar = aligned(h);
     const int64_t area = (int64_t)h_bar * (int64_t)w_bar;
     if (max_pixels > 0 && area > (int64_t)max_pixels) {
         const float beta = std::sqrt((hf * wf) / (float)max_pixels);

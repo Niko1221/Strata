@@ -41,6 +41,12 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     bool has_v = false;
     if (!gg.get_bool("clip.has_vision_encoder", has_v) || !has_v) { err = "the mmproj file has no vision encoder"; return false; }
     if (!gg.get_str("clip.projector_type", g.projector) || g.projector.empty()) { err = "the mmproj file names no projector type"; return false; }
+    // The projector type is shared with older models. Keep their original input geometry.
+    std::string name;
+    if (g.projector == "qwen3vl_merger" && gg.get_str("general.name", name)) {
+        for (char& c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        g.qwen4_resize = name == "qwen4" || name.rfind("qwen4-", 0) == 0 || name.rfind("qwen4 ", 0) == 0;
+    }
     if (!need_u32(gg, "clip.vision.block_count", g.layers, err) || !need_u32(gg, "clip.vision.embedding_length", g.width, err) ||
         !need_u32(gg, "clip.vision.attention.head_count", g.heads, err) || !need_u32(gg, "clip.vision.feed_forward_length", g.ffn, err) ||
         !need_u32(gg, "clip.vision.patch_size", g.patch, err) || !need_u32(gg, "clip.vision.projection_dim", g.out_dim, err))

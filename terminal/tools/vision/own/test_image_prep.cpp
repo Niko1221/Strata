@@ -39,6 +39,29 @@ int main(int argc, char** argv) {
         CHECK(smart_resize(64, 48, 32, 8192, 4194304).w * smart_resize(64, 48, 32, 8192, 4194304).h >= 8192);
         CHECK(smart_resize(0, 5, 32, 8192, 4194304) == (Size2{0, 0}));
     }
+    {
+        VitGeometry g;
+        g.patch = 16;
+        g.merge = 2;
+        CHECK(prepared_size(672, 336, g, 0, 768) == (Size2{672, 352}));
+        g.qwen4_resize = true;
+        CHECK(prepared_size(672, 336, g, 0, 768) == (Size2{672, 320}));
+        CHECK(prepared_size(336, 672, g, 0, 768) == (Size2{320, 672}));
+        CHECK(prepared_size(368, 672, g, 0, 768) == (Size2{384, 672}));
+        CHECK(prepared_size(1120, 576, g, 0, 768) == (Size2{1120, 576}));
+        CHECK(prepared_size(672, 337, g, 0, 768) == (Size2{672, 352}));
+        CHECK(prepared_size(672, 335, g, 0, 768) == (Size2{672, 320}));
+        const auto bounded = prepared_size(4096, 2048, g, 0, 768);
+        CHECK(bounded.w * bounded.h <= 768 * 1024);
+        ImageU8 white, dst;
+        white.w = 672;
+        white.h = 336;
+        white.rgb.assign(672 * 336 * 3, 255);
+        PreparedImage prep;
+        std::string err;
+        CHECK(prepare_image(white, g, 0, 768, prep, err, &dst));
+        CHECK(dst.rgb == std::vector<uint8_t>(672 * 320 * 3, 255));
+    }
     if (argc < 6) {
         std::printf(g_fail ? "own_prep_check: %d FAILED\n" : "own_prep_check: self-checks ok\n", g_fail);
         return g_fail ? 1 : 0;
