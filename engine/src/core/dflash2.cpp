@@ -1473,7 +1473,10 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err, bool ba
 #ifdef STRATA_RTX30_CUDA
     const size_t whole_bytes = (size_t) kRing2048 * width * sizeof(float);
 #endif  // STRATA_RTX30_CUDA
+    // reserve rejects invalid spans before invoking the allocator.
+    size_t requested_bytes = 0;
     float* dst = dpend_.reserve(pos0, n, width, batch, [&](size_t bytes) -> float* {
+        requested_bytes = bytes;
         const OnDevice on_device(device_);
 #ifdef STRATA_RTX30_CUDA
         if (!batch && bytes == whole_bytes &&
@@ -1495,7 +1498,10 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err, bool ba
         return nullptr;
     });
     if (!dst) {
-        err = "dflash2: invalid deferred span or insufficient pinned memory";
+        err = requested_bytes
+            ? "dflash2: deferred host allocation failed (bytes=" + std::to_string(requested_bytes) + ")"
+            : "dflash2: invalid deferred span (pos=" + std::to_string(pos0) + ", rows=" + std::to_string(n) +
+              ", width=" + std::to_string(width) + ")";
         return nullptr;
     }
     if (!has_deferred() || pos0 != dpend_hi_) { dpend_lo_ = pos0; dpend_hi_ = pos0; }

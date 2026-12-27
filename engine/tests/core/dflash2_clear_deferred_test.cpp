@@ -127,6 +127,12 @@ int main() {
         return 1;
     }
 
+    // Crossing the ring boundary is a span error, independent of available host memory.
+    CHECK(src.defer_rows(2047, 2, err) == nullptr);
+    CHECK(err.find("invalid deferred span (pos=2047, rows=2") != std::string::npos);
+    CHECK(!src.has_deferred());
+    err.clear();
+
     // 1. reset() clears held deferred rows.
     CHECK(src.defer_rows(100, 3, err) != nullptr);
     CHECK(src.has_deferred());
