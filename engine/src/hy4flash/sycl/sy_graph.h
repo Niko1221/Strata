@@ -529,6 +529,11 @@ public:
     void ensure_mla_ws(size_t need) {
         if (need <= mla_ws_bytes) return;
         wait();
+#if HY4S_HAS_GRAPH
+        // Split attention captures the workspace address in each graph.
+        // Eager prefill can grow it between two identical decode shapes.
+        gcache_.clear();
+#endif
         if (mla_ws) dfree(mla_ws);
         mla_ws_bytes = need + (need >> 2);
         mla_ws = dalloc<uint8_t>(mla_ws_bytes);
