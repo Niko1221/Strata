@@ -1,0 +1,94 @@
+[strata] 2026-12-27 02:31:37 engine started: BUILD/strata-nemochonk --serve --model MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --ctx 131072 --dmtp5 MODELS/NemoChonk-Nano-95B-A7B-DMTP5.strata --kv q8 --ram-gib 33.16 --vram-gib 15.63
+[ncx] KV cache type: q8_0 (from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 33.16 GiB packed experts, routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] ARCH AMD Radeon RX 6900 XT (gfx1030): sm_103, 40 SMs, L2 4 MiB, VRAM 16.0 GiB (discrete) -> class RDNA2, table: RX 6700 XT gfx1031 (boxia, Linux): RDNA2 zero-spill fdot2 GEMM+grouped, sdot4 experts, tmax 1024+pp4096, cpu_on_pool_frac=0.40 | w1 rows/warp 4, w2 passes 4, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 1024, experts int8 dp4a, 16-bit activations
+[ncx] KV cache: plain allocation
+[ncx] PLAN: context 0.78 + trunk 2.45 + state 0.82 (kv_max 0.78) + scratch 0.59 + experts 10.26 (pool 4073) = 15.26 GiB of budget 15.63 GiB
+[ncx] trunk uploaded: 2.57 GiB in 1.9s
+[ncx] pinned H2D probe: 14.1 GB/s
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 2 misses
+[ncx] split miss policy: cpu_max_pinned=8 cpu_max_pageable=8 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 4638 exact-size hot slots + 128 scratch x 2.58 MiB (10.85 GiB VRAM), pinned RAM 33.16 GiB, pageable RAM 0.00 GiB, seeded 4638 hot experts in 18.1s
+[ncx] READY: trunk 2.57 GiB + experts 10.85 GiB (pool) + state 0.81 GiB; GPU used 15.24 GiB of 15.98 GiB (plan 15.26 GiB, delta -13 MiB); load 20.0s
+[ncx] routing prior: Section 2 strp_prior_f32
+[ncx] DMTP-5 loaded: 64/512 experts (204.0 MiB, top_k=6, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (32 GDP layers, 9.0 MiB), total delta 368.0 MiB (0.359 GiB) in 0.1s
+[ncx] serve: auto conversation cache = 8192 MiB (free RAM 80.0 GiB)
+[ncx] serve: speculative decode on (experts in VRAM 32%, expected hit mass 72%)
+[ncx] serve: host-RAM conversation cache ON (8192 MiB, 12 slots, min 1024 tokens)
+[ncx] NCX_MQA_R2: prompt attention over the Q8_0 K/V runs the RDNA2 one-wave kernel on GPU 0 (query scratch 8.0 MiB; the calling thread's device is 0)
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 128 tokens in 2122 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8246 ms
+[pp-pool] prefill chunk 2999 (super 2999, S=1, decode 1024): 1.09 GiB borrowed from 550 hot slots (550 evicted, 12%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[ncx] NCX_IDX_R2: the prompt indexer scores run the RDNA2 one-wave kernel on GPU 0 (up to 2816 rows a launch)
+[ncx] NCX_MQA_R2: prompt attention over the Q8_0 K/V runs the RDNA2 one-wave kernel on GPU 0 (query scratch 24.0 MiB; the calling thread's device is 0)
+[pp-pool] restored 550 experts (0 reused untouched, zero copy), 1 ms issue (prefill 2.32s since begin)
+[pp-pool] PCIe during the prefill: 16.21 GiB of expert slabs uploaded in 2.32s = 6.98 GiB/s (7.49 GB/s) average, 6968 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8818 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 75.6 MiB) in 50.2 ms; slots=1/12 used=75.6/8192 MiB evictions=0
+[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 1024): 1.48 GiB borrowed from 724 hot slots (724 evicted, 16%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[ncx] NCX_MQA_R2: prompt attention over the Q8_0 K/V runs the RDNA2 one-wave kernel on GPU 0 (query scratch 32.0 MiB; the calling thread's device is 0)
+[pp-pool] restored 724 experts (0 reused untouched, zero copy), 1 ms issue (prefill 9.70s since begin)
+[pp-pool] PCIe during the prefill: 50.41 GiB of expert slabs uploaded in 9.70s = 5.20 GiB/s (5.58 GB/s) average, 21662 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8718 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 185.3 MiB) in 103.1 ms; slots=2/12 used=260.9/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8239 ms
+[pp-pool] prefill chunk 2999 (super 2999, S=1, decode 1024): 1.09 GiB borrowed from 550 hot slots (550 evicted, 12%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 550 experts (0 reused untouched, zero copy), 1 ms issue (prefill 2.30s since begin)
+[pp-pool] PCIe during the prefill: 16.09 GiB of expert slabs uploaded in 2.30s = 7.01 GiB/s (7.53 GB/s) average, 6918 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8699 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 75.6 MiB) in 14.7 ms; slots=3/12 used=336.6/8192 MiB evictions=0
+[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 1024): 1.48 GiB borrowed from 724 hot slots (724 evicted, 16%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 724 experts (0 reused untouched, zero copy), 1 ms issue (prefill 9.71s since begin)
+[pp-pool] PCIe during the prefill: 49.97 GiB of expert slabs uploaded in 9.71s = 5.14 GiB/s (5.52 GB/s) average, 21475 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8694 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 185.3 MiB) in 101.9 ms; slots=4/12 used=521.8/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8250 ms
+[pp-pool] prefill chunk 2999 (super 2999, S=1, decode 1024): 1.09 GiB borrowed from 550 hot slots (550 evicted, 12%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 550 experts (0 reused untouched, zero copy), 1 ms issue (prefill 2.31s since begin)
+[pp-pool] PCIe during the prefill: 16.12 GiB of expert slabs uploaded in 2.31s = 6.99 GiB/s (7.51 GB/s) average, 6929 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8709 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 75.6 MiB) in 14.9 ms; slots=5/12 used=597.5/8192 MiB evictions=0
+[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 1024): 1.48 GiB borrowed from 724 hot slots (724 evicted, 16%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 724 experts (0 reused untouched, zero copy), 1 ms issue (prefill 9.77s since begin)
+[pp-pool] PCIe during the prefill: 50.53 GiB of expert slabs uploaded in 9.77s = 5.17 GiB/s (5.55 GB/s) average, 21708 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8683 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 185.3 MiB) in 103.0 ms; slots=6/12 used=782.8/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 81 tokens in 1289 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 94 tokens in 1460 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 105 tokens in 1637 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 34 tokens in 505 ms
+[pp-pool] prefill chunk 2995 (super 2995, S=1, decode 1024): 1.09 GiB borrowed from 549 hot slots (549 evicted, 12%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 549 experts (0 reused untouched, zero copy), 1 ms issue (prefill 2.31s since begin)
+[pp-pool] PCIe during the prefill: 15.05 GiB of expert slabs uploaded in 2.31s = 6.53 GiB/s (7.01 GB/s) average, 6474 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 50 tokens in 892 ms
+[ncx] conv-cache: parked 3044 tokens (2 ckpts, 72.8 MiB) in 17.7 ms; slots=7/12 used=855.6/8192 MiB evictions=0
+[pp-pool] prefill chunk 2995 (super 2995, S=1, decode 1024): 1.09 GiB borrowed from 549 hot slots (549 evicted, 12%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 549 experts (0 reused untouched, zero copy), 1 ms issue (prefill 2.31s since begin)
+[pp-pool] PCIe during the prefill: 15.11 GiB of expert slabs uploaded in 2.31s = 6.55 GiB/s (7.03 GB/s) average, 6497 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 68 tokens in 1202 ms
+[ncx] conv-cache: parked 3062 tokens (2 ckpts, 72.9 MiB) in 43.5 ms; slots=8/12 used=928.5/8192 MiB evictions=0
+[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 1024): 1.48 GiB borrowed from 724 hot slots (724 evicted, 16%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 724 experts (0 reused untouched, zero copy), 1 ms issue (prefill 9.71s since begin)
+[pp-pool] PCIe during the prefill: 49.09 GiB of expert slabs uploaded in 9.71s = 5.06 GiB/s (5.43 GB/s) average, 21098 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 79 tokens in 1409 ms
+[ncx] conv-cache: parked 12131 tokens (4 ckpts, 182.6 MiB) in 101.0 ms; slots=9/12 used=1111.1/8192 MiB evictions=0
+[pp-pool] prefill chunk 4096 (super 4096, S=1, decode 1024): 1.48 GiB borrowed from 724 hot slots (724 evicted, 16%), 0 stg groups, 0 ms
+[pp-pool] + 64 staging slots (0.16 GiB), scratch region now 192 slots (96/half)
+[pp-pool] restored 724 experts (0 reused untouched, zero copy), 1 ms issue (prefill 9.76s since begin)
+[pp-pool] PCIe during the prefill: 50.00 GiB of expert slabs uploaded in 9.76s = 5.12 GiB/s (5.50 GB/s) average, 21489 expert copies
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 147 tokens in 2550 ms
+[ncx] conv-cache: parked 12207 tokens (4 ckpts, 183.1 MiB) in 102.0 ms; slots=10/12 used=1294.1/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 80 tokens in 1242 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 78 tokens in 1214 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 98 tokens in 1529 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 80 tokens in 1246 ms

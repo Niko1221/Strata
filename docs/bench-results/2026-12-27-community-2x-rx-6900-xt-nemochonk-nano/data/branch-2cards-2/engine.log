@@ -1,0 +1,72 @@
+[strata] 2026-12-27 02:28:04 engine started: BUILD/strata-nemochonk --serve --model MODELS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf --ctx 131072 --dmtp5 MODELS/NemoChonk-Nano-95B-A7B-DMTP5.strata --layer-split 20 --split-device 1 --vram-gib 16 --kv q8 --ram-gib 33.16
+[ncx] KV cache type: q8_0 (from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 33.16 GiB packed experts, routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] ARCH AMD Radeon RX 6900 XT (gfx1030): sm_103, 40 SMs, L2 4 MiB, VRAM 16.0 GiB (discrete) -> class RDNA2, table: RX 6700 XT gfx1031 (boxia, Linux): RDNA2 zero-spill fdot2 GEMM+grouped, sdot4 experts, tmax 1024+pp4096, cpu_on_pool_frac=0.40 | w1 rows/warp 4, w2 passes 4, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, 16-bit activations
+[ncx] KV cache: plain allocation
+[ncx] PLAN: context 0.78 + trunk 2.45 + state 0.82 (kv_max 0.78) + scratch 1.09 + experts 10.11 (pool 4014) = 15.61 GiB of budget 15.98 GiB
+[ncx] layer split: GPU 0 runs blocks 0..19 of 40
+[ncx] trunk uploaded: 1.46 GiB in 1.7s
+[ncx] pinned H2D probe: 14.1 GB/s
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 2 misses
+[ncx] split miss policy: cpu_max_pinned=8 cpu_max_pageable=8 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 5269 exact-size hot slots + 128 scratch x 2.58 MiB (12.21 GiB VRAM), pinned RAM 16.31 GiB, pageable RAM 0.00 GiB, seeded 5269 hot experts in 10.2s
+[ncx] READY: trunk 1.46 GiB + experts 12.21 GiB (pool) + state 0.40 GiB; GPU used 15.25 GiB of 15.98 GiB (plan 15.61 GiB, delta -372 MiB); load 11.9s
+[ncx] KV cache type: q8_0 (from --kv)
+[ncx] GGUF opened: 40 blocks (28 MoE x 512 experts = 33.16 GiB packed experts, routing prior: Strata 28x512)
+[ncx] Section 1 (0.00 GiB) read sequentially in 0.0s
+[ncx] ARCH AMD Radeon RX 6900 XT (gfx1030): sm_103, 40 SMs, L2 4 MiB, VRAM 16.0 GiB (discrete) -> class RDNA2, table: RX 6700 XT gfx1031 (boxia, Linux): RDNA2 zero-spill fdot2 GEMM+grouped, sdot4 experts, tmax 1024+pp4096, cpu_on_pool_frac=0.40 | w1 rows/warp 4, w2 passes 4, graphs on (T<=8), scratch 1/8 [16..128] slots, reserve 0.375 GiB, drafting default on, tmax 2048, experts int8 dp4a, 16-bit activations
+[ncx] KV cache: plain allocation
+[ncx] PLAN: context 0.78 + trunk 2.45 + state 0.82 (kv_max 0.78) + scratch 1.09 + experts 10.47 (pool 4157) = 15.61 GiB of budget 15.98 GiB
+[ncx] layer split: GPU 1 runs blocks 20..39 of 40
+[ncx] trunk uploaded: 1.10 GiB in 0.6s
+[ncx] pinned H2D probe: 14.1 GB/s
+[ncx] CPU experts: 6 threads (avx2), misses of decode steps are computed in place from RAM; promotion after 2 misses
+[ncx] split miss policy: cpu_max_pinned=8 cpu_max_pageable=8 async_promo=on promo_budget=3 admit_margin=1.00
+[ncx] experts: POOL 5345 exact-size hot slots + 128 scratch x 2.58 MiB (12.88 GiB VRAM), pinned RAM 16.85 GiB, pageable RAM 0.00 GiB, seeded 5345 hot experts in 9.8s
+[ncx] READY: trunk 1.10 GiB + experts 12.88 GiB (pool) + state 0.40 GiB; GPU used 15.61 GiB of 15.98 GiB (plan 15.61 GiB, delta -4 MiB); load 10.4s
+[ncx] routing prior: Section 2 strp_prior_f32
+[ncx] DMTP-5 loaded: 64/512 experts (204.0 MiB, top_k=6, rmode=0), 2b proxy 32768+512 (30.5 MiB), INT8 KV ring W=8192 (4.1 MiB), zero-history gdp_commit (16 GDP layers, 4.5 MiB), total delta 364.0 MiB (0.355 GiB) in 0.1s
+[ncx] serve: auto conversation cache = 8192 MiB (free RAM 79.1 GiB)
+[ncx] serve: speculative decode on (experts in VRAM 74%, expected hit mass 97%)
+[ncx] serve: host-RAM conversation cache ON (8192 MiB, 12 slots, min 1024 tokens)
+[ncx] NCX_MQA_R2: prompt attention over the Q8_0 K/V runs the RDNA2 one-wave kernel on GPU 0 (query scratch 8.0 MiB; the calling thread's device is 0)
+[ncx] NCX_MQA_R2: prompt attention over the Q8_0 K/V runs the RDNA2 one-wave kernel on GPU 1 (query scratch 8.0 MiB; the calling thread's device is 1)
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 128 tokens in 1875 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 7541 ms
+[ncx] NCX_MQA_R2: prompt attention over the Q8_0 K/V runs the RDNA2 one-wave kernel on GPU 0 (query scratch 16.0 MiB; the calling thread's device is 0)
+[ncx] NCX_IDX_R2: the prompt indexer scores run the RDNA2 one-wave kernel on GPU 0 (up to 1024 rows a launch)
+[ncx] NCX_MQA_R2: prompt attention over the Q8_0 K/V runs the RDNA2 one-wave kernel on GPU 1 (query scratch 16.0 MiB; the calling thread's device is 1)
+[ncx] NCX_IDX_R2: the prompt indexer scores run the RDNA2 one-wave kernel on GPU 1 (up to 1024 rows a launch)
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 7951 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 75.6 MiB) in 52.1 ms; slots=1/12 used=75.6/8192 MiB evictions=0
+[ncx] NCX_IDX_R2: the prompt indexer scores run the RDNA2 one-wave kernel on GPU 0 (up to 2048 rows a launch)
+[ncx] NCX_IDX_R2: the prompt indexer scores run the RDNA2 one-wave kernel on GPU 1 (up to 2048 rows a launch)
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8017 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 185.3 MiB) in 102.4 ms; slots=2/12 used=260.9/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 7543 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 7961 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 75.6 MiB) in 15.0 ms; slots=3/12 used=336.6/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8026 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 185.3 MiB) in 105.5 ms; slots=4/12 used=521.8/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 7549 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 7964 ms
+[ncx] conv-cache: parked 3510 tokens (2 ckpts, 75.6 MiB) in 14.3 ms; slots=5/12 used=597.5/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 512 tokens in 8022 ms
+[ncx] conv-cache: parked 12568 tokens (4 ckpts, 185.3 MiB) in 103.4 ms; slots=6/12 used=782.8/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 81 tokens in 1180 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 92 tokens in 1342 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 150 tokens in 2198 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 34 tokens in 486 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 52 tokens in 793 ms
+[ncx] conv-cache: parked 3046 tokens (2 ckpts, 72.8 MiB) in 13.4 ms; slots=7/12 used=855.6/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 51 tokens in 777 ms
+[ncx] conv-cache: parked 3045 tokens (2 ckpts, 72.8 MiB) in 35.6 ms; slots=8/12 used=928.4/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 86 tokens in 1335 ms
+[ncx] conv-cache: parked 12138 tokens (4 ckpts, 182.6 MiB) in 104.4 ms; slots=9/12 used=1111.0/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 129 tokens in 2013 ms
+[ncx] conv-cache: parked 12189 tokens (4 ckpts, 183.0 MiB) in 103.0 ms; slots=10/12 used=1294.0/8192 MiB evictions=0
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 65 tokens in 944 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 104 tokens in 1528 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 98 tokens in 1434 ms
+[ncx] spec: pred 0/0 accepted, lookup 0/0 accepted, 79 tokens in 1151 ms
