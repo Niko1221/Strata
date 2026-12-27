@@ -516,6 +516,12 @@ of rows that cannot win. The engine evaluates the remaining rows with all six bi
 `STRATA_B70_VHEAD` or `STRATA_B70_VHEAD_Q6` explicitly keeps the existing output-head selection.
 The bounds take about 243 MiB on Qwen4-35B-A3B.
 
+The five-layer causal Q4_0 DFlash 2 pack can cache another 129 MiB of block projections. With an
+eight-row window, BF16 selector and the 98,337-entry draft vocabulary, it can use another 63 MiB
+to shortlist 1,024 tokens per draft row. It scores the shortlist with Q6_K. This can change the
+draft proposals and acceptance counts. The target still verifies each proposal. The log reports
+`Qwen4 two-bit draft screening` when active. Without these buffers, the engine keeps the existing paths.
+
 ## Routed expert prefill on Battlemage
 
 The SYCL engine selects these paths automatically on a Level Zero Battlemage GPU when the request qualifies.

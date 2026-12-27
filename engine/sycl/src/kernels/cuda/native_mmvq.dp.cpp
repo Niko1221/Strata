@@ -7673,3 +7673,31 @@ bool b70_q6k_xmx_mmvq(const void* weights, const void* x_q8_1, float* y, int n_i
 }
 
 } // namespace strata::kernels
+
+#include "../qwen4_draft_head.hpp"
+
+namespace strata::kernels::qwen4_draft_head {
+
+bool lookup(const void* weights, int n, sycl::queue& q, Planes& view) {
+    if (!supported(n) || !q.is_in_order() || mmvq_large_grf(&q)) return false;
+    const auto found = q6_planar_registry().find(weights);
+    if (found == q6_planar_registry().end()) return false;
+    const auto& w = found->second;
+    if (w.n_in != width || w.n_out != n) return false;
+    view = {w.ql, w.qh, w.sc, w.d, n};
+    return true;
+}
+
+void refine(sycl::queue& q, Planes view, const void* xq, const int32_t* indices, float* values) {
+    const auto* x = static_cast<const Q81Block*>(xq);
+    q.parallel_for(sycl::nd_range<3>({rows, 1, finalists * WARP}, {1, 1, 4 * WARP}),
+        [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+            const int row = it.get_group(0), slot = it.get_global_id(2) / WARP + row * finalists;
+            float v = 0.f;
+            native_mmvq_q6k_planar_kernel<1, true, true>(view.low, view.high, view.scales, view.d, x + row * blocks,
+                                                         &v, width, view.n, indices[slot]);
+            if (it.get_local_id(2) % WARP == 0) values[slot] = v;
+        });
+}
+
+} // namespace strata::kernels::qwen4_draft_head

@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+namespace strata::kernels { struct Df2KvLayerDesc; }
+
 namespace strata::core {
 
 class NativeHead;
@@ -169,6 +171,13 @@ private:
     dpct::experimental::command_graph_exec_ptr exec_[kMaxCtxRows + 1] = {};
     const float* graph_taps_ = nullptr;
     bool q4s_prompt_ = false;
+    // Additional panels cover the draft block. Keep the original DP4A
+    // tiles intact for unsupported shapes and short context updates.
+    uint8_t* block_panels_ = nullptr;
+    kernels::Df2KvLayerDesc* kv_layers_ = nullptr;  // inside the prompt slab
+    bool prepare_block_panels();
+    uint8_t* screen_ = nullptr;
+    void prepare_screen();
     static constexpr int kPanel = 64;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
