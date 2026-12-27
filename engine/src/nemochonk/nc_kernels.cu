@@ -14,6 +14,7 @@
 #include <vector>
 #include <float.h>
 #include "ncx/ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
+#include "ncx/ncx_mqa_q8_v100.cuh"
 
 namespace strata::nemochonk {
 
@@ -4338,6 +4339,11 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                 q, k_cache, v_cache, sparse_idx, topk,
                 out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
         } else if (kv_type == NcKvType::Q8_0) {
+            if (sparse_idx != nullptr && n_splits == 1 && T > 16) {
+                ncx::q8v100::k_mqa_attn_mqa16_q8_v100<<<grid, 512, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk, out, n_heads);
+                return;
+            }
             k_mqa_attn_mqa16<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,
                 out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
