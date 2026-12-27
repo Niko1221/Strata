@@ -545,7 +545,7 @@ struct Engine {
     std::vector<uint8_t> emb_host;
     const ncx::Tensor* embed_t = nullptr;  // embedding rows are decoded on demand (host gather -> GPU decode)
     uint8_t *h_emb_raw = nullptr, *d_emb_raw = nullptr;
-    size_t emb_row_bytes = 0;
+    size_t emb_row_bytes = 0, h_emb_rows = 0;
     float* readout = nullptr;
     uint8_t* d_e8p = nullptr;
     uint8_t* d_sec4 = nullptr;
@@ -2065,7 +2065,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     embed_t = need("tok_embeddings.weight");
     emb_row_bytes = (size_t)ncx::matrix_bytes(embed_t->code, 1, H);
     emb_host.assign(pack.ptr(*embed_t), pack.ptr(*embed_t) + embed_t->bytes);  // the embedding table stays in RAM (rows are gathered per token)
-    CK(cudaMallocHost(&h_emb_raw, (size_t)std::max(Tmax, pp_max) * emb_row_bytes));
+    h_emb_rows = (size_t)std::max(Tmax, pp_max);
+    CK(cudaMallocHost(&h_emb_raw, h_emb_rows * emb_row_bytes));
     lm_head = up_q("output.weight", VOCAB, H);
     final_norm = up_bf16("norm.weight", 1, H);
     readout = up_f32("wide_residual_readout.read_logit", 3);
@@ -4161,15 +4162,17 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int force_T, bool
         const double default_lm_frac = small_vram ? 0.78 : (mid_vram ? 0.55 : 0.35);
         const double lm_frac = std::getenv("NCX_PP_LM_FRAC") ? std::atof(std::getenv("NCX_PP_LM_FRAC")) : default_lm_frac;
         const size_t max_borrow = (size_t)(std::min(frac, lm_frac) * (double)hot_span);
+        int peer_super_cap = 4096;
+        if (const char* v = std::getenv("NCX_PP_PEER_SUPER_MAX")) peer_super_cap = std::max(T, std::atoi(v));
         int cand = std::min(n_tokens, default_cap);
-        if (peer) cand = std::min(cand, 4096);
+        if (peer) cand = std::min(cand, peer_super_cap);
         while (cand > T) {
             size_t sup_extra = sup_work_bytes(cand) + sup_xy_need(cand);
             if (sup_scratch_ok(cand)) sup_extra -= sup_work_bytes(cand);
             const size_t lm_bytes = (size_t)cand * per_tok_lm + 4096 + sup_extra;
             if (row_need + extra + tab_need + lm_bytes <= max_borrow) { super_T = cand; break; }
             cand = std::max(T, ((cand / T) - 1) * T);
-            if (peer) cand = std::min(cand, 4096);
+            if (peer) cand = std::min(cand, peer_super_cap);
         }
     }
     const bool use_multi = (super_T > T);
@@ -4575,6 +4578,15 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super, int force_T, bool
             }
         }
         ppb_stage = now_s() - t0;
+        // Super-batches embed all chunks from disjoint host rows before their DMA completes.
+        // Grow the pinned embedding staging buffer past pp_max when super_T is larger.
+        if ((size_t)super_T > h_emb_rows) {
+            CK(cudaStreamSynchronize(st));
+            if (emb_inflight && ev_emb_done) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
+            if (h_emb_raw) { (void)cudaFreeHost(h_emb_raw); h_emb_raw = nullptr; h_emb_rows = 0; }
+            CK(cudaMallocHost(&h_emb_raw, (size_t)super_T * emb_row_bytes));
+            h_emb_rows = (size_t)super_T;
+        }
         if (use_multi) {
             d_lm_streams = dalloc<float>((size_t)super_T * R * H);
             d_lm_latent = dalloc<bf16>((size_t)super_T * LAT);

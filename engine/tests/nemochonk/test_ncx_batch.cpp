@@ -21,16 +21,28 @@ struct Engine {
     uint64_t interrupt_seq = 0;
     int batch_slots = NCX_MAX_SLOTS, pos = 0, prefill_slot = 0, Tmax = 512, max_ctx = 1024;
     int borrowed = 0, budget = 1 << 20, pp_max = 0;
+    int logit_rows = NCX_MAX_SLOTS;
     std::vector<int> prefill_widths;
     struct { uint64_t hits = 0, misses = 0; } tier;
     std::function<bool(int)> reclaim_idle;
     std::function<void()> on_decode;
-    bool pp_on = false;
+    bool pp_on = false, pp_lm_on = false;
+    int pp_T = 0, pp_super_T = 0, Tcap = 512;
     int row_slot[NCX_MAX_SLOTS]{}, row_pos[NCX_MAX_SLOTS]{}, unavailable = -1;
     float d_logits[NCX_MAX_SLOTS * VOCAB]{};
     bool batch_decode = false, decoded = false;
     std::vector<int> history[NCX_MAX_SLOTS], widths;
     int resets[NCX_MAX_SLOTS]{}, forwarded[NCX_MAX_SLOTS]{};
+    struct SuperChunk {
+        int off = 0;
+        int len = 0;
+        bool save_ckpt = false;
+        int slot = 0;
+        int pos = 0;
+        bool own_pos = false;
+        bool want_logits = false;
+        const int* ids = nullptr;
+    };
 
     void trim_slot(int i, int keep = 0, bool = true) { mapped[i] = std::min(mapped[i], keep); }
     bool ensure_kv_for(int n, int i) {
@@ -46,12 +58,76 @@ struct Engine {
         return true;
     }
     void clear_slot(int i) { history[i].clear(); ++resets[i]; }
-    int pp_begin(int n, int tmax) {
-        assert(!pp_on && mapped[prefill_slot] >= pos + n);
+    int pp_begin(int n, int tmax, bool allow_super = false, int force_T = 0, bool multi_slot = false) {
+        if (pp_on) return pp_T;
+        if (!multi_slot) assert(mapped[prefill_slot] >= pos + n);
+        // Legacy mock modeled a plain window borrow (returned max(n,tmax)); keep
+        // that behavior for force_T<=0 so existing admission tests stay exact.
+        int T = force_T > 0 ? std::min(force_T, tmax) : std::max(n, tmax);
+        if (force_T > 0 && T > n) T = n;
+        if (T < 1) T = 1;
+        int super_T = T;
+        if (allow_super && n > T) super_T = std::min(n, 4096);
         pp_on = true;
-        return borrowed = std::max(n, tmax);
+        pp_lm_on = allow_super && super_T > T;
+        pp_T = T;
+        pp_super_T = super_T;
+        Tcap = T;
+        borrowed = std::max(T, super_T);
+        return T;
     }
-    void pp_end() { assert(pp_on); pp_on = false; borrowed = 0; }
+    void pp_end() {
+        assert(pp_on);
+        pp_on = false;
+        pp_lm_on = false;
+        pp_T = pp_super_T = 0;
+        Tcap = Tmax;
+        borrowed = 0;
+    }
+    bool prefill_super_chunks(const int* ids, const std::vector<SuperChunk>& chunks, bool want_last_logits,
+                              std::vector<std::vector<uint8_t>>*, const std::function<bool(int, int)>&) {
+        if (chunks.empty()) return true;
+        assert(pp_on && pp_lm_on);
+        int M_tot = 0;
+        bool any_own = false;
+        for (const auto& ch : chunks) {
+            M_tot += ch.len;
+            any_own = any_own || ch.own_pos;
+        }
+        assert(M_tot <= pp_super_T);
+        if (!any_own) assert(pos + M_tot <= max_ctx);
+        int row = 0;
+        for (const auto& ch : chunks) {
+            const int i = ch.own_pos ? ch.slot : prefill_slot;
+            const int base = ch.own_pos ? ch.pos : pos + ch.off;
+            const int* cids = ch.ids ? ch.ids : (ids ? ids + ch.off : nullptr);
+            assert(cids != nullptr && ch.len > 0);
+            assert((int)history[i].size() == base);
+            assert(base + ch.len <= mapped[i]);
+            for (int r = 0; r < ch.len; ++r) {
+                assert((int)history[i].size() == base + r);
+                history[i].push_back(cids[r]);
+                ++forwarded[i];
+            }
+            prefill_widths.push_back(ch.len);
+            if (ch.want_logits) {
+                assert(row < logit_rows);
+                d_logits[row * VOCAB] = (float)(cids[ch.len - 1] + 1);
+                ++row;
+            }
+        }
+        if (!any_own) pos += M_tot;
+        tier.hits += M_tot;
+        ++tier.misses;
+        decoded = false;
+        if (want_last_logits) {
+            const auto& ch = chunks.back();
+            const int i = ch.own_pos ? ch.slot : prefill_slot;
+            const int endp = (ch.own_pos ? ch.pos : pos + ch.off) + ch.len - 1;
+            d_logits[0] = (float)(history[i][(size_t)endp] + 1);
+        }
+        return true;
+    }
     void forward(const int* ids, int n) {
         assert(n > 0 && n <= (pp_on ? borrowed : Tmax));
         assert(!batch_decode || !pp_on);

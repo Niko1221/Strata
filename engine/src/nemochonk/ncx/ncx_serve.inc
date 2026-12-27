@@ -661,7 +661,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     NcxBatch batch(e, row, q.cancel, q.yield_for);
     if (std::getenv("NCX_PP_CHUNK")) batch.borrow_limit = std::max(0, e.pp_max);
     if (const char* steps = std::getenv("NCX_BATCH_BURST")) {
-        if (!std::strcmp(steps, "2") || !std::strcmp(steps, "4")) batch.decode_steps = steps[0] - '0';
+        const int v = std::atoi(steps);
+        if (v >= 1 && v <= 512) batch.decode_steps = v;
     }
     uint64_t gen_seq = 0;
     std::deque<std::string> held;
@@ -1131,7 +1132,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
 #endif
         const bool allow_super_serve = serve_super_env && !has_new_img_tokens && (pp_main_end - o) > tmax;
         // P07/P15: pass allow_super=true ONLY when server super-batching can actually run (never waste ~1.96 GiB of hot experts on unused buffers).
-        const int ppc = has_new_img_tokens ? tmax : e.pp_begin(pp_main_end - o, tmax, allow_super_serve);
+        // Force the per-row scratch T to decode Tmax whenever super-batching is eligible:
+        // pp_begin's default chunk is pp_max (4096), which disables reuse_row, borrows the
+        // whole hot pool, and skips the super-batch path (pp_super_T == pp_T), causing the
+        // solo GEN long-prompt crash in the peer merge path.
+        const int ppc = has_new_img_tokens ? tmax
+            : e.pp_begin(pp_main_end - o, tmax, allow_super_serve, allow_super_serve ? tmax : 0);
         auto publish_super_ckpt = [&](int pos_len, std::vector<uint8_t>&& blob, bool ck_mtp_ok, std::vector<uint16_t>&& ck_hprev) {
             if (!prefix_cache || pos_len < 16 || live.size() < (size_t)pos_len) return;
             std::vector<NcxImgSig> c_imgs;

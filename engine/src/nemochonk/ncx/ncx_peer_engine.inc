@@ -32,7 +32,9 @@ void Engine::setup_experts_peer() {
     };
     peer.reset(new ncx::PeerExperts());
     const char* pp_peer_env = std::getenv("NCX_PP_PEER");
-    const int peer_super_tmax = (pp_peer_env && std::atoi(pp_peer_env) != 0) ? std::max(Tmax, 4096) : 0;
+    int peer_super_tmax = (pp_peer_env && std::atoi(pp_peer_env) != 0) ? std::max(Tmax, 4096) : 0;
+    if (peer_super_tmax > 0)
+        if (const char* v = std::getenv("NCX_PP_PEER_SUPER_MAX")) peer_super_tmax = std::max(Tmax, std::atoi(v));
     if (!peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, peer_pool, peer_super_tmax)) {
         std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
         if (strict) std::exit(6);
