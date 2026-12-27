@@ -20,6 +20,7 @@
 #include "hy4_plan_math.h"
 #include "hy4_uma_pool.h"
 #include "strata/artifact/strata_reader.hpp"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #if !HY4_CUDA
 #include "strata/hip_uma_guard.hpp"
@@ -164,6 +165,8 @@ struct GpuModel {
     bool has_mtp = false;
     bool trunk_q8_active = false;
     bool gguf_slot_guard_active = false;
+    bool uma_noncoherent_used = false;
+    strata::hy4_flash::ExpertMask expert_mask;
     std::vector<GgufExpertLoc> gguf_expert_locs;  // [41*512] when is_gguf
     std::string gguf_shard2_path;                 // auto-discovered Shard 2 FP8 E4M3 Engram GGUF
     int primary_gpu = 0;
@@ -1496,6 +1499,17 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     std::vector<uint8_t> tier(N, 1);
     std::vector<int> owner(N, -1);
     std::vector<uint64_t> off(N, 0);
+    uint64_t masked_skip_bytes = 0;
+    uint64_t masked_skip_cnt = 0;
+    if (g.expert_mask.active()) {
+        for (size_t i = 0; i < N; ++i) {
+            if (g.expert_mask.is_masked((int)(i / 512), (int)(i % 512))) {
+                tier[i] = 5;  // masked: skipped from VRAM, vcache, RAM, and SSD
+                masked_skip_bytes += al(ebytes(i));
+                ++masked_skip_cnt;
+            }
+        }
+    }
     const size_t ng = 1 + g.peer_devs.size();
     std::vector<uint64_t> vcap(ng, 0), vb_gpu(ng, 0), nv_gpu(ng, 0);
 
@@ -1529,6 +1543,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     uint64_t all_al_bytes = 0;
     size_t max_body_sz = 0;
     for (size_t i = 0; i < N; ++i) {
+        if (tier[i] == 5) continue;
         const uint64_t sz = al(ebytes(i));
         all_al_bytes += sz;
         max_body_sz = std::max<size_t>(max_body_sz, (size_t)sz);
@@ -1653,6 +1668,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         bool any_placed = false;
         for (size_t L = 0; L < n_moe; ++L) {
             const size_t i = L * 512 + e;
+            if (tier[i] == 5) continue;
             const uint64_t sz = al(ebytes(i));
             int best_g = -1;
             double best_frac = -1.0;
@@ -1680,7 +1696,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     if (cpu_mode && dyn_frac > 0.01 && vcache_slot_sz > 0) {
         size_t t2_max = 0;
         for (size_t i = 0; i < N; ++i)
-            if (tier[i] != 0 && tier[i] != 4) t2_max = std::max<size_t>(t2_max, (size_t)al(ebytes(i)));
+            if (tier[i] != 0 && tier[i] != 4 && tier[i] != 5) t2_max = std::max<size_t>(t2_max, (size_t)al(ebytes(i)));
         if (t2_max > 0 && t2_max < vcache_slot_sz) vcache_slot_sz = t2_max;
         for (size_t gi = 0; gi < ng; ++gi) {
             if (tot_vcap[gi] > vb_gpu[gi]) {
@@ -1920,7 +1936,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             for (;;) {
                 const size_t i = next.fetch_add(1);
                 if (i >= N || failed.load()) break;
-                if (tier[i] == 2 || tier[i] == 3) continue;
+                if (tier[i] == 2 || tier[i] == 3 || tier[i] == 5) continue;
                 const GgufExpertLoc& loc = locs[i];
                 const size_t n = (size_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes;
                 uint8_t* dst_buf = (tier[i] == 1) ? (hbase + off[i]) : (uint8_t*)stg;
@@ -1963,6 +1979,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         er.tier = tier[i];
         if (tier[i] == 2) { g.cpu_mask[i / 512][i % 512] = true; continue; }
         if (tier[i] == 3) { g.cold_mask[i / 512][i % 512] = true; continue; }
+        if (tier[i] == 5) { er.body_off = 0; continue; }
         if (tier[i] == 4) {
             const int p = owner[i] - 1;
             ExpertRef& pr = g.peers[p].experts[i];
@@ -1979,12 +1996,63 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         er.body_off = (uint64_t)(uintptr_t)dst - (uint64_t)(uintptr_t)g.d_sec4;
     }
     g.t_load_experts = now_s() - t0;
-    const double ram_gb_shown = cpu_mode ? (double)(g.sec4_bytes > vb + cold_bytes ? g.sec4_bytes - vb - cold_bytes : 0) / 1e9 : hb / 1e9;
+    const uint64_t active_bytes = all_al_bytes;
+    const double ram_gb_shown = cpu_mode ? (double)(active_bytes > vb + cold_bytes ? active_bytes - vb - cold_bytes : 0) / 1e9 : hb / 1e9;
+    if (masked_skip_cnt > 0) {
+        fprintf(stderr, "[expert-mask] active=%llu masked=%llu (%.1f%%), skipped %.2f GB from VRAM/RAM/SSD\n",
+                (unsigned long long)(N - masked_skip_cnt), (unsigned long long)masked_skip_cnt,
+                100.0 * (double)masked_skip_cnt / (double)std::max<size_t>(1, N), masked_skip_bytes / 1e9);
+    }
     fprintf(stderr, "[load] GGUF experts 4-tier: %llu static VRAM (%.2f GB) + %d vcache slots (%.2f GB), %llu in %s (%.2f GB), %llu on SSD (%.2f GB), %.1f s\n",
             (unsigned long long)n_v, vb / 1e9, dyn_slots, dyn_bytes / 1e9, (unsigned long long)n_h,
             cpu_mode ? "RAM (CPU)" : "pinned host (GPU)", ram_gb_shown, (unsigned long long)n_cold, cold_bytes / 1e9, g.t_load_experts);
     return true;
 }
+
+#if !HY4_CUDA
+// NonCoherent GTT read-only weight allocation for AMD UMA / Strix Halo (bypasses coherent cache snooping -> 1.15-1.35x UMA BW).
+// Set STRATA_UMA_COHERENT=1 to force legacy coherent GTT; zero edits to shared strata/hip_uma_guard.hpp.
+inline bool hip_uma_alloc_ro_weights(GpuModel& g, uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_gtt) {
+    const bool force_coherent = getenv("STRATA_UMA_COHERENT") && atoi(getenv("STRATA_UMA_COHERENT")) != 0;
+    if (!force_gtt) {
+        strata::hip_uma::GpuBuffer b;
+        if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), false) == hipSuccess) {
+            if (!b.host_ptr || force_coherent) {
+                *d_out = b.dev_ptr;
+                if (h_out) *h_out = b.host_ptr;
+                return true;
+            }
+            (void)hipHostFree(b.host_ptr);
+            force_gtt = true;
+        } else {
+            (void)hipGetLastError();
+            force_gtt = true;
+        }
+    }
+#ifdef hipHostMallocNonCoherent
+    if (force_gtt && !force_coherent) {
+        void* hp = nullptr;
+        if (hipHostMalloc(&hp, (size_t)sz_al, hipHostMallocMapped | hipHostMallocNonCoherent) == hipSuccess && hp) {
+            void* dp = nullptr;
+            if (hipHostGetDevicePointer(&dp, hp, 0) == hipSuccess && dp) {
+                strata::hip_uma::advise_no_thp_linux(hp, (size_t)sz_al);
+                *d_out = static_cast<uint8_t*>(dp);
+                if (h_out) *h_out = static_cast<uint8_t*>(hp);
+                g.uma_noncoherent_used = true;
+                return true;
+            }
+            (void)hipHostFree(hp);
+        }
+        (void)hipGetLastError();
+    }
+#endif
+    strata::hip_uma::GpuBuffer b;
+    if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), true) != hipSuccess) return false;
+    *d_out = b.dev_ptr;
+    if (h_out) *h_out = b.host_ptr;
+    return true;
+}
+#endif
 
 inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_experts) {
     std::string err;
@@ -2026,12 +2094,8 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
     const bool uma_mapped = gpu_is_uma() && getenv("HY4_UMA_MAPPED") && atoi(getenv("HY4_UMA_MAPPED")) != 0;
     const uint64_t trunk_al = (g.trunk_bytes + 4095ull) & ~4095ull;
 #if !HY4_CUDA
-    auto hip_uma_alloc_or_malloc = [](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
-        strata::hip_uma::GpuBuffer b;
-        if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), force_uma) != hipSuccess) return false;
-        *d_out = b.dev_ptr;
-        if (h_out) *h_out = b.host_ptr;
-        return true;
+    auto hip_uma_alloc_or_malloc = [&](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
+        return hip_uma_alloc_ro_weights(g, d_out, h_out, sz_al, force_uma);
     };
 #endif
 
@@ -2044,6 +2108,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
         for (const auto& cp : copies) max_b = std::max<size_t>(max_b, (size_t)std::max(cp.src_bytes, cp.dst_bytes));
         std::vector<uint8_t> raw(max_b);
         std::vector<float> ftmp;
+        std::vector<float> mask_bias_tmp;
         std::vector<uint8_t> qtmp;
         for (const auto& cp : copies) {
             if (skip_embed && cp.runner_name == "model.embed_tokens.weight") continue;
@@ -2082,9 +2147,27 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 }
                 src_p = qtmp.data();
             }
+            if (g.expert_mask.active() && cp.dst_bytes == 512u * 4u) {
+                static const std::string kBiasSuffix = ".mlp.gate.e_score_correction_bias";
+                static const std::string kLayerPrefix = "model.layers.";
+                if (cp.runner_name.size() > kLayerPrefix.size() + kBiasSuffix.size() &&
+                    cp.runner_name.compare(0, kLayerPrefix.size(), kLayerPrefix) == 0 &&
+                    cp.runner_name.compare(cp.runner_name.size() - kBiasSuffix.size(), kBiasSuffix.size(), kBiasSuffix) == 0) {
+                    const int il = atoi(cp.runner_name.c_str() + kLayerPrefix.size());
+                    if (il >= 1 && il <= g.expert_mask.n_layers()) {
+                        mask_bias_tmp.resize(512);
+                        g.expert_mask.build_masked_bias_row(il - 1, reinterpret_cast<const float*>(src_p), mask_bias_tmp.data(), 512);
+                        src_p = reinterpret_cast<const uint8_t*>(mask_bias_tmp.data());
+                    }
+                }
+            }
             const uint64_t doff = (skip_embed && cp.dev_off >= shift_after_embed) ? (cp.dev_off - shift_after_embed) : cp.dev_off;
             if (is_host_ptr) std::memcpy(dst + doff, src_p, (size_t)cp.dst_bytes);
             else HCK(hipMemcpy(dst + doff, src_p, (size_t)cp.dst_bytes, hipMemcpyHostToDevice));
+        }
+        if (is_host_ptr && g.uma_noncoherent_used) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            HCK(hipDeviceSynchronize());
         }
         secs_out = now_s() - tu0;
         return true;
@@ -2162,9 +2245,10 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
     uint64_t cur_off = 0;
     for (size_t i = 0; i < N; ++i) {
         const GgufExpertLoc& loc = g.gguf_expert_locs[i];
-        g.experts[i] = ExpertRef{cur_off, loc.gate_bytes + loc.up_bytes, loc.gu_code, loc.dn_code, 0, loc.up_code};
+        const bool masked = g.expert_mask.active() && g.expert_mask.is_masked((int)(i / 512), (int)(i % 512));
+        g.experts[i] = ExpertRef{masked ? 0ull : cur_off, loc.gate_bytes + loc.up_bytes, loc.gu_code, loc.dn_code, masked ? (uint8_t)5 : (uint8_t)0, loc.up_code};
         g.expert_rank[i] = (int)(i % 512);
-        cur_off += al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
+        if (!masked) cur_off += al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
     }
 
     if (with_experts) {
@@ -2180,7 +2264,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
             budget = std::min(budget, g.vram_experts_gb_cap * 1073741824.0);
         if (g.h_trunk_mapped != nullptr) budget = 0.0;
 
-        const uint64_t sec4_al = (g.sec4_bytes + 4095ull) & ~4095ull;
+        const uint64_t sec4_al = g.expert_mask.active() ? std::max<uint64_t>(4096ull, cur_off) : ((g.sec4_bytes + 4095ull) & ~4095ull);
         bool loaded_full = false;
         if (g.peer_devs.empty() && budget >= (double)sec4_al) {
             struct Sec4Chunk {
@@ -2240,6 +2324,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 uint64_t coff = 0;
                 chunks.push_back(Sec4Chunk{0, 0, 0, nullptr, nullptr});
                 for (size_t i = 0; i < N; ++i) {
+                    if (g.experts[i].tier == 5) continue;
                     const GgufExpertLoc& loc = g.gguf_expert_locs[i];
                     const uint64_t eb_al = al((uint64_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes);
                     if (coff > 0 && coff + eb_al > kMaxChunkBytes) {
@@ -2306,6 +2391,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 }
                 const uint64_t base_addr = (uint64_t)(uintptr_t)g.d_sec4;
                 for (size_t i = 0; i < N; ++i) {
+                    if (g.experts[i].tier == 5) continue;
                     const uint64_t dev_addr = (uint64_t)(uintptr_t)(chunks[exp_chunk[i]].dev_ptr + exp_local_off[i]);
                     g.experts[i].body_off = dev_addr - base_addr;
                 }
@@ -2332,6 +2418,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                         for (;;) {
                             const size_t i = next.fetch_add(1);
                             if (i >= N || failed.load()) break;
+                            if (g.experts[i].tier == 5) continue;
                             const GgufExpertLoc& loc = g.gguf_expert_locs[i];
                             const size_t eb = (size_t)loc.gate_bytes + loc.up_bytes + loc.down_bytes;
                             const Sec4Chunk& ch = chunks[exp_chunk[i]];
@@ -2358,6 +2445,10 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
                 if (failed.load()) {
                     fprintf(stderr, "GGUF full expert load failed\n");
                     return false;
+                }
+                if (n_gtt_chunks > 0 && g.uma_noncoherent_used) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    HCK(hipDeviceSynchronize());
                 }
                 g.h_arena = (chunks.size() == 1) ? chunks[0].host_ptr : nullptr;
                 g.vram_expert_bytes = sec4_al;
@@ -2413,13 +2504,9 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
     gpu_mem_avail(fr0, tot0);
 #if !HY4_CUDA
     // On UMA / iGPU (780M gfx1103, 890M gfx1150, Strix Halo gfx1151) with a small BIOS carveout (512 MB - 4 GB),
-    // automatically allocate trunk & experts via hipHostMallocCoherent | hipHostMallocMapped when carveout VRAM is too small.
-    auto hip_uma_alloc_or_malloc = [](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
-        strata::hip_uma::GpuBuffer b;
-        if (strata::hip_uma::alloc_gpu_buffer(b, (size_t)sz_al, gpu_is_uma(), force_uma) != hipSuccess) return false;
-        *d_out = b.dev_ptr;
-        if (h_out) *h_out = b.host_ptr;
-        return true;
+    // automatically allocate read-only trunk & experts via NonCoherent GTT (bypassing coherent cache snooping).
+    auto hip_uma_alloc_or_malloc = [&](uint8_t** d_out, uint8_t** h_out, uint64_t sz_al, bool force_uma) -> bool {
+        return hip_uma_alloc_ro_weights(g, d_out, h_out, sz_al, force_uma);
     };
 #endif
     const bool want_host_embed = !uma_mapped && !getenv("HY4_EMBED_VRAM") && (tot0 < (48ull << 30)) && g.man.T.count("model.embed_tokens.weight");
@@ -2472,7 +2559,12 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                 return false;
             }
             if (hp) {
-                read_file_parallel(path, h.sections[1].file_offset, g.trunk_bytes, hp, &g.t_load_trunk, "trunk(uma-coherent)");
+                read_file_parallel(path, h.sections[1].file_offset, g.trunk_bytes, hp, &g.t_load_trunk,
+                                   g.uma_noncoherent_used ? "trunk(uma-noncoherent)" : "trunk(uma-coherent)");
+                if (g.uma_noncoherent_used) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    HCK(hipDeviceSynchronize());
+                }
             } else {
                 stream_to_device(path, h.sections[1].file_offset, g.trunk_bytes, g.d_trunk, &g.t_load_trunk, "trunk");
             }
@@ -2569,7 +2661,12 @@ inline bool load_gpu_model(GpuModel& g, const std::string& path, bool with_exper
                 uint8_t* hp = nullptr;
                 if (hip_uma_alloc_or_malloc(&g.d_sec4, &hp, sec4_al, uma_mapped)) {
                     if (hp) {
-                        read_file_parallel(path, h.sections[4].file_offset, g.sec4_bytes, hp, &g.t_load_experts, "experts(uma-coherent)");
+                        read_file_parallel(path, h.sections[4].file_offset, g.sec4_bytes, hp, &g.t_load_experts,
+                                           g.uma_noncoherent_used ? "experts(uma-noncoherent)" : "experts(uma-coherent)");
+                        if (g.uma_noncoherent_used) {
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            HCK(hipDeviceSynchronize());
+                        }
                         g.h_arena = hp;
                     } else {
                         stream_to_device(path, h.sections[4].file_offset, g.sec4_bytes, g.d_sec4, &g.t_load_experts, "experts");

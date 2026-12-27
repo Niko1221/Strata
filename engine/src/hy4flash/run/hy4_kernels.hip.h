@@ -391,16 +391,20 @@ __global__ void k_gate_mul_h(const float* __restrict__ a, const float* __restric
 // rec != nullptr (decode, one token): also copies the 16-byte ExpertDev records of the chosen experts (ex_layer = the layer's table of 512) into rec[slot], the input of the one-token expert
 // kernels (moe_experts slot_rec path), which then need neither the counting sort nor per-expert token lists.
 __global__ void k_router_topk(const float* __restrict__ logits, const float* __restrict__ bias, int32_t* __restrict__ idx, float* __restrict__ w, int E, int K, float scale,
-                              const uint4* __restrict__ ex_layer = nullptr, uint4* __restrict__ rec = nullptr) {
+                              const uint4* __restrict__ ex_layer = nullptr, uint4* __restrict__ rec = nullptr,
+                              float route_prior = 0.0f, const uint4* __restrict__ ex_res = nullptr) {
     __shared__ float sp[512], ss[512];
     __shared__ float rv[8];
     __shared__ int ri[8];
     __shared__ int chosen[16];
     const float* lg = logits + (size_t)blockIdx.x * E;
+    const uint8_t* res_b = reinterpret_cast<const uint8_t*>(ex_res);
     for (int e = threadIdx.x; e < E; e += blockDim.x) {
         float p = sigmoidf_(lg[e]);
         sp[e] = p;
-        ss[e] = p + bias[e];
+        float sc = p + bias[e];
+        if (route_prior > 0.0f && res_b && res_b[(size_t)e * 16 + 14] == 0 && isfinite(sc)) sc += route_prior;
+        ss[e] = sc;
     }
     __syncthreads();
     for (int k = 0; k < K; ++k) {
@@ -443,7 +447,8 @@ __device__ __forceinline__ bool rtk_better(float va, int ia, float vb, int ib) {
     return (va > vb) || (va == vb && ia < ib);
 }
 __global__ void __launch_bounds__(512) k_router_topk_r(const float* __restrict__ logits, const float* __restrict__ bias, int32_t* __restrict__ idx, float* __restrict__ w, int K, float scale,
-                                                       const uint4* __restrict__ ex_layer = nullptr, uint4* __restrict__ rec = nullptr) {
+                                                       const uint4* __restrict__ ex_layer = nullptr, uint4* __restrict__ rec = nullptr,
+                                                       float route_prior = 0.0f, const uint4* __restrict__ ex_res = nullptr) {
     __shared__ float sp[512];
     __shared__ float sv[512];
     __shared__ int si[512];
@@ -451,6 +456,8 @@ __global__ void __launch_bounds__(512) k_router_topk_r(const float* __restrict__
     const float p = sigmoidf_(logits[(size_t)blockIdx.x * 512 + tid]);
     sp[tid] = p;
     float v = p + bias[tid];
+    const uint8_t* res_b = reinterpret_cast<const uint8_t*>(ex_res);
+    if (route_prior > 0.0f && res_b && res_b[(size_t)tid * 16 + 14] == 0 && isfinite(v)) v += route_prior;
     int id = tid;
     // Stages k = 2, 4, 8, 16, 32: pure warp-shuffle bitonic sort (0 barriers!)
 #pragma unroll
@@ -515,15 +522,19 @@ __global__ void __launch_bounds__(512) k_router_topk_r(const float* __restrict__
 
 // ---- single-wave (32-thread) zero-barrier top-16 router (E = 512, 16 elements/lane in registers). Bit-identical to k_router_topk / k_router_topk_r, 32x fewer comparisons and zero __syncthreads().
 __global__ void __launch_bounds__(32) k_router_topk_w32(const float* __restrict__ logits, const float* __restrict__ bias, int32_t* __restrict__ idx, float* __restrict__ w, int K, float scale,
-                                                        const uint4* __restrict__ ex_layer = nullptr, uint4* __restrict__ rec = nullptr) {
+                                                        const uint4* __restrict__ ex_layer = nullptr, uint4* __restrict__ rec = nullptr,
+                                                        float route_prior = 0.0f, const uint4* __restrict__ ex_res = nullptr) {
     const int lane = threadIdx.x;
     const float* lg = logits + (size_t)blockIdx.x * 512;
+    const uint8_t* res_b = reinterpret_cast<const uint8_t*>(ex_res);
     float p[16], v[16];
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int e = lane + 32 * j;
         p[j] = sigmoidf_(lg[e]);
-        v[j] = p[j] + bias[e];
+        float sc = p[j] + bias[e];
+        if (route_prior > 0.0f && res_b && res_b[(size_t)e * 16 + 14] == 0 && isfinite(sc)) sc += route_prior;
+        v[j] = sc;
     }
     int chosen[16];
     float cp[16];

@@ -265,6 +265,7 @@ public:
         };
         int x = sample_host_row0(samp, tok, rng);
         if (limit <= 0 || !push_emit(x)) { made_out = made; return fwd; }
+        d.sam_reset_and_ingest(tok.data(), (int)tok.size());
         auto pcal_fn = [this](float c) { return pcal(c); };
         for (;;) {
             const int a = (int)tok.size() - 1;
@@ -284,6 +285,7 @@ public:
                 ++S.plain_iters;
                 fwd = a + 1;
                 if (!push_emit(nx)) break;
+                d.sam_ingest_host(&tok.back(), 1);
                 continue;
             }
             // draft (Tree-8 + Early-Exit + Probabilistic-aware)
@@ -356,6 +358,7 @@ public:
                 S.t_spec_total += (now_s() - ti0) * 1000.0;
                 ++S.spec_iters;
                 if (!push_emit(nx)) break;
+                d.sam_ingest_host(&tok.back(), 1);
                 continue;
             }
             bool is_branched = false;
@@ -511,6 +514,7 @@ public:
             bool alive = true;
             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
             if (alive) alive = push_emit(nxt);
+            if (alive && (int)tok.size() > a + 1) d.sam_ingest_host(tok.data() + a + 1, (int)tok.size() - (a + 1));
             fwd = std::min(fwd, (int)tok.size());
             const double itms = (now_s() - ti0) * 1000.0;
             S.t_spec_total += itms;

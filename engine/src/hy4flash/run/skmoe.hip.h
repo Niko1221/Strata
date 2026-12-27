@@ -41,7 +41,13 @@ inline int moe_max128(int P) { return (P >> 7) + (P / 65 < MOE_E ? P / 65 : MOE_
 inline size_t moe_ws_bytes(int M) {
     const size_t P = (size_t)M * MOE_TOPK;
     const size_t m128 = (size_t)moe_max128((int)P);
-    return moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(m128 * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4);
+    const size_t base = moe_align(sizeof(int) * 3596) + moe_align(P * 4) + moe_align(m128 * 8) + moe_align(P * MOE_D * 2) + moe_align(P * MOE_D * 4);
+#if !HY4_CUDA
+    constexpr size_t kVerifyDedupMinBytes = 1048576u;  // >= hipv2::sdot4::verify_dedup_ws_bytes() (1,029,376 B)
+    return base < kVerifyDedupMinBytes ? kVerifyDedupMinBytes : base;
+#else
+    return base;
+#endif
 }
 
 namespace skd {
@@ -1481,6 +1487,20 @@ inline int& moe_gguf_mode() {
     static int v = 0;
     return v;
 }
+inline int& moe_gguf_sdot4_ok() {
+    static int v = 0;
+    return v;
+}
+#if !HY4_CUDA
+inline bool hipv2_sdot4_moe_enabled() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = getenv("HY4_HIP_V2_SDOT4_MOE");
+        v = e ? (atoi(e) != 0 ? 1 : 0) : 1;
+    }
+    return v != 0;
+}
+#endif
 // Per-device tuning knob so mixed WMMA + non-WMMA --gpus pairs (PR #7351 + L5) choose optimal decode cutoffs per card.
 inline int& moe_dec_max_m() {
     static int v[64];
@@ -1500,6 +1520,7 @@ inline int& moe_dec_max_m() {
 #if !HY4_CUDA
 }  // namespace hy4
 #include "hy4_wmma128_gguf.hip.h"
+#include "hy4_sdot4_verify.hip.h"
 namespace hy4 {
 #endif
 
@@ -1530,6 +1551,12 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
             // A12: Split-occupancy decode for M=2..dec_lim (P <= 256): experts with cnt == 1 run MT=1 (5 KiB LDS -> high occupancy!)
             // on compact wl32/wcnt+1, while experts with cnt >= 2 run MT=2..16 on compact wl64/wcnt+2. 0-ULP bit-identical to M=1!
             if (M >= 2) tstats.split_dec_hits.fetch_add(2, std::memory_order_relaxed);
+#if !HY4_CUDA
+            if (skd::moe_gguf_sdot4_ok() && M <= hipv2::sdot4::MAX_VERIFY_W && skd::hipv2_sdot4_moe_enabled() &&
+                hipv2::sdot4::moe_verify_sdot4_dedup_raw(s, sec4_base, experts, z, z_f32, topk_idx, topk_w, z_out, z_out_h, M, ws, accum)) {
+                return;
+            }
+#endif
             const int em = (P / 2) < MOE_E ? (P / 2) : MOE_E;
 #if !HY4_CUDA
             if (arch == gq::HipArch::Rdna35) {

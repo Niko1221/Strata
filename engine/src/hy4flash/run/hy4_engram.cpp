@@ -590,10 +590,24 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
     std::atomic<bool> bad{false};
     std::mutex emu;
     std::string first_err;
+    struct WinEventPool {
+        std::vector<HANDLE> ev;
+        ~WinEventPool() {
+            for (HANDLE h : ev) if (h) CloseHandle(h);
+        }
+        void ensure(size_t need) {
+            while (ev.size() < need) {
+                HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                ev.push_back(h);
+            }
+        }
+    };
     auto worker = [&]() {
-        std::vector<OVERLAPPED> ov((size_t)qd);
-        std::vector<HANDLE> ev((size_t)qd);
-        for (int j = 0; j < qd; ++j) ev[(size_t)j] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        thread_local std::vector<OVERLAPPED> ov;
+        thread_local WinEventPool ev_pool;
+        if (ov.size() < (size_t)qd) ov.resize((size_t)qd);
+        ev_pool.ensure((size_t)qd);
+        const HANDLE* ev = ev_pool.ev.data();
         for (;;) {
             size_t b = next.fetch_add((size_t)qd);
             if (b >= n || bad.load()) break;
@@ -627,7 +641,6 @@ bool PageFile::read_pages(const uint64_t* pages, size_t n, uint8_t* dst, int thr
                 }
             }
         }
-        for (int j = 0; j < qd; ++j) CloseHandle(ev[(size_t)j]);
     };
     int nt = (int)std::min<size_t>((size_t)threads, (n + (size_t)qd - 1) / (size_t)qd);
     if (few_pages) {

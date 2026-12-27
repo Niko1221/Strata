@@ -543,6 +543,13 @@ struct DevPcalTable {
     float pcal[6];  // calibrated p_acc per confidence bucket: edges {0.2, 0.4, 0.6, 0.8, 0.9}
 };
 
+struct DevChainArgs {
+    int32_t xa;
+    DevPcalTable pcal;
+    float early_cut;
+    int32_t enable_tree;
+};
+
 __device__ __forceinline__ float dev_pcal_lookup(const DevPcalTable& pt, float cf) {
     int b = 0;
     if (cf > 0.2f) ++b;
@@ -572,6 +579,26 @@ __global__ void __launch_bounds__(32) k_dfly_dev_tree_init(
     st->n_frontier = 0;
 }
 
+__global__ void __launch_bounds__(32) k_dfly_dev_tree_init_d(
+    DevTreeState* __restrict__ st, const DevChainArgs* __restrict__ args) {
+    if (threadIdx.x != 0) return;
+    const int32_t xa = args->xa;
+    st->M = 1;
+    st->tok[0] = xa;
+    st->parent[0] = -1;
+    st->depth[0] = 0;
+    st->node_conf[0] = 1.0f;
+    st->node_reach[0] = 1.0f;
+    for (int i = 0; i < 8; ++i)
+        for (int d = 0; d < 8; ++d) st->anc[i][d] = 0;
+    st->cur_node = 0;
+    st->cur_slot = 1;
+    st->cur_prev_tok = xa;
+    st->cur_conf = 1.0f;
+    st->done = 0;
+    st->n_frontier = 0;
+}
+
 // Single-CTA GPU step executed immediately after emit_slot fills d_cscore[0..N-1] and st->cur_conf.
 // Finds exact (id1, s1) and (id2, s2) in parallel across 256 threads (tie-break: smaller id wins),
 // pushes top-1 (+ optional top-2 branch), pops highest-reach frontier node, and sets cur_prev_tok & cur_slot!
@@ -580,8 +607,14 @@ __global__ void __launch_bounds__(256) k_dfly_dev_tree_step(
     const int32_t* __restrict__ d_cand_all,  // [K][N]
     const float* __restrict__ d_cscore,      // [N]
     int N, int K, int max_nodes,
-    DevPcalTable pcal_tab, float early_cut, int enable_tree) {
+    DevPcalTable pcal_tab, float early_cut, int enable_tree,
+    const DevChainArgs* __restrict__ d_args = nullptr) {
     if (st->done != 0) return;
+    if (d_args != nullptr) {
+        pcal_tab = d_args->pcal;
+        early_cut = d_args->early_cut;
+        enable_tree = d_args->enable_tree;
+    }
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31, sw = tid >> 5;
     const int d_next = st->cur_slot;
@@ -749,11 +782,15 @@ __global__ void __launch_bounds__(32) k_dfly_dev_tree_finalize(
 struct Hy4DflyDevChain {
     DevTreeState* d_state = nullptr;
     DevTreeState* h_state = nullptr;
+    DevChainArgs* d_args  = nullptr;
+    DevChainArgs* h_args  = nullptr;
 
     bool init() {
         destroy();
         if (hipMalloc(&d_state, sizeof(DevTreeState)) != hipSuccess ||
-            hipHostMalloc((void**)&h_state, sizeof(DevTreeState), hipHostMallocDefault) != hipSuccess) {
+            hipHostMalloc((void**)&h_state, sizeof(DevTreeState), hipHostMallocDefault) != hipSuccess ||
+            hipMalloc(&d_args, sizeof(DevChainArgs)) != hipSuccess ||
+            hipHostMalloc((void**)&h_args, sizeof(DevChainArgs), hipHostMallocDefault) != hipSuccess) {
             (void)hipGetLastError();
             destroy();
             return false;
@@ -764,18 +801,33 @@ struct Hy4DflyDevChain {
     void destroy() {
         if (d_state) (void)hipFree(d_state);
         if (h_state) (void)hipHostFree(h_state);
+        if (d_args)  (void)hipFree(d_args);
+        if (h_args)  (void)hipHostFree(h_args);
         d_state = h_state = nullptr;
+        d_args = h_args = nullptr;
     }
 
     void begin_tree(hipStream_t s, int32_t xa) {
         hipLaunchKernelGGL(k_dfly_dev_tree_init, dim3(1), dim3(32), 0, s, d_state, xa);
     }
 
+    void begin_tree_d(hipStream_t s) {
+        hipLaunchKernelGGL(k_dfly_dev_tree_init_d, dim3(1), dim3(32), 0, s, d_state, (const DevChainArgs*)d_args);
+    }
+
     void step_tree(hipStream_t s, const int32_t* d_cand_all, const float* d_cscore,
                    int N, int K, int max_nodes, const DevPcalTable& pcal, float early_cut, bool enable_tree) {
         hip_v2_stats().dfly_dev_chain_steps.fetch_add(1, std::memory_order_relaxed);
         hipLaunchKernelGGL(k_dfly_dev_tree_step, dim3(1), dim3(256), 0, s,
-                           d_state, d_cand_all, d_cscore, N, K, max_nodes, pcal, early_cut, enable_tree ? 1 : 0);
+                           d_state, d_cand_all, d_cscore, N, K, max_nodes, pcal, early_cut, enable_tree ? 1 : 0, (const DevChainArgs*)nullptr);
+    }
+
+    void step_tree_d(hipStream_t s, const int32_t* d_cand_all, const float* d_cscore,
+                     int N, int K, int max_nodes) {
+        hip_v2_stats().dfly_dev_chain_steps.fetch_add(1, std::memory_order_relaxed);
+        const DevPcalTable dummy{};
+        hipLaunchKernelGGL(k_dfly_dev_tree_step, dim3(1), dim3(256), 0, s,
+                           d_state, d_cand_all, d_cscore, N, K, max_nodes, dummy, 0.f, 0, (const DevChainArgs*)d_args);
     }
 
     void finalize_tree(hipStream_t s, const Hy4SamResult* d_sam_res = nullptr, int min_sam_match = 4, int max_nodes = 8) {

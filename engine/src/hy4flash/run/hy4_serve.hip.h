@@ -65,6 +65,8 @@ struct ServeOpts {
     double ram_experts_gb = -1.0;
     int kv_resident = -1;    // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
     std::string layer_split;
+    std::string expert_mask_path;  // opt-in --expert-mask <path> (empty = OFF, 0-ULP stock)
+    float route_prior = 0.0f;      // opt-in --route-prior <lambda> (0.0f = OFF, 0-ULP stock)
 #ifdef STRATA_HY4_DISTRIBUTED
     RemoteExperts* remote_experts = nullptr;
 #endif
@@ -301,6 +303,16 @@ inline int hy4_serve_main(const ServeOpts& o) {
 #endif
     const int serve_chunk = plan_memory(o.max_ctx, o.chunk, tot, o.model, expert_split, vision_uses_gpu, (int)o.peer_devs.size(), min_peer_tot, fr, o.draft != "off", o.kv_resident);
     g.planned_chunk = serve_chunk;
+    if (!o.expert_mask_path.empty()) {
+        std::string merr;
+        if (!g.expert_mask.load_file(o.expert_mask_path, 41, 512, 16, merr)) {
+            proto("ERR %s", merr.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[expert-mask] loaded %s: active=%lld masked=%lld (%.1f%%)\n",
+                o.expert_mask_path.c_str(), (long long)g.expert_mask.active_count(),
+                (long long)g.expert_mask.masked_count(), 100.0 * g.expert_mask.masked_fraction());
+    }
     double t_load0 = now_s();
     if (!load_gpu_model(g, o.model, true)) {
         proto("ERR cannot load %s", o.model.c_str());
@@ -319,6 +331,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     r.index_topk = o.index_topk;
     r.index_on = o.no_index ? 0 : 1;
     r.tail_skip = o.tail_skip;
+    r.route_prior = o.route_prior;
     r.kv_resident_req = o.kv_resident;
 #ifdef STRATA_HY4_DISTRIBUTED
     r.remote_experts = o.remote_experts;

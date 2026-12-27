@@ -17,6 +17,7 @@
 #include "hy4_cpu_experts.h"
 #include "hy4_engram.h"
 #include "hy4_gpu_model.hip.h"
+#include "strata/core/async_promo.hpp"
 #include "strata/core/volta_forever.hpp"
 #include "hy4_indexer.hip.h"
 #include "hy4_kernels.hip.h"
@@ -284,6 +285,8 @@ public:
     // opt-in tail-skip (STRATA_HY4_TAIL_SKIP / --tail-skip): 0 = OFF by default (100% lossless); 1..15 skips missed CPU-tier experts routed only at rank >= tail_skip
     int tail_skip = 0;
     uint64_t tail_skipped_pairs = 0;
+    // opt-in VRAM-resident router prior (Addendum #520: --route-prior <lambda> / STRATA_ROUTE_PRIOR; 0.0f = OFF / 0-ULP stock)
+    float route_prior = 0.0f;
 
     // DFly2 hook: the top-index_topk key lists of target layers 25,29,33,37,41 for the last (up to 16) rows of the most recent forward chunk (hy4_dfly2.hip.h reads them)
     bool dfly_cap = false;
@@ -812,11 +815,26 @@ public:
     VProm vprom[VPROM_RING];
     bool vcache_frozen = false;       // frozen during --spec-check / --parity-m for deterministic verify comparison
     uint64_t vc_hits = 0, vc_misses = 0, vc_promotes = 0;
+    // Addendum #519 (ARCH-12): QFN Rising-Context Zero-Stall Hot-Expert Promotion (strata::core::async_promo + ZipfHybridPlanner)
+    strata::core::async_promo::Config ap_cfg;
+    strata::core::async_promo::CooldownTracker ap_cd;
+    std::vector<float> ap_usage;      // [41*512] proportionally normalized prefill/decode usage heat
+    std::vector<int32_t> pf_layer_cnt; // [41*512] per-chunk prefill routing counts
+    int64_t pf_chunk_tokens = 0;
+    std::vector<float> zipf_ema;      // [41*512] online ZipfHybridPlanner EMA tracker
 
     int total_vcache_nslots() const {
         int tot = vcache_nslots;
         for (const auto& pr : peer_runs) tot += pr.vcache_nslots;
         return tot;
+    }
+    int vcache_flat_slot(int g_ord, int s) const {
+        int base = 0;
+        if (g_ord > 0) {
+            base = vcache_nslots;
+            for (int p = 0; p < g_ord - 1 && p < (int)peer_runs.size(); ++p) base += peer_runs[(size_t)p].vcache_nslots;
+        }
+        return base + s;
     }
 
     void vcache_init() {
@@ -859,7 +877,15 @@ public:
         vslot_of.assign(41 * 512, -1);
         vscore.assign(41 * 512, 0.0);
         v_use_buf.assign((size_t)Tc * 16, 0);
+        ap_cd.resize((size_t)tot_dyn);
+        ap_usage.assign(41 * 512, 0.0f);
+        pf_layer_cnt.assign(41 * 512, 0);
+        zipf_ema.assign(41 * 512, 0.0f);
         for (int i = 0; i < 41 * 512; ++i) {
+            if (g.expert_mask.active() && g.expert_mask.is_masked(i / 512, i % 512)) {
+                vscore[i] = 0.0;
+                continue;
+            }
             const int r = i < (int)g.expert_rank.size() ? g.expert_rank[i] : 511;
             vscore[i] = 2.0 / (1.0 + 0.12 * (double)r);  // sharper Zipfian rank prior so initial slots hold real hot set
         }
@@ -888,6 +914,7 @@ public:
         for (int l = 0; l < 41; ++l)
             for (int e = 0; e < 512; ++e) {
                 const int idx = l * 512 + e;
+                if (g.expert_mask.active() && g.expert_mask.is_masked(l, e)) continue;
                 if (g.experts[idx].tier == 2 && !vram_flag[idx] && cpu.resident(l, e))
                     cands.push_back({idx < (int)g.expert_rank.size() ? g.expert_rank[idx] : e, idx});
             }
@@ -979,8 +1006,12 @@ public:
             h_experts[idx].body_off = slot_off;
             h_experts[idx].pad = 0;
             HCK(hipMemcpyAsync(d_experts + idx, &h_experts[idx], sizeof(ExpertDev), hipMemcpyHostToDevice, st));
+            ap_cd.mark_promoted(vcache_flat_slot(0, vprom[p].slot));
             vprom[p].inflight = false;
             ++vc_promotes;
+#if !HY4_CUDA
+            hipv2::hip_v2_stats().async_promo_swaps.fetch_add(1, std::memory_order_relaxed);
+#endif
             ++vcache_ver;
         }
         for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
@@ -1005,8 +1036,12 @@ public:
                 pr.h_experts[idx].up_code = g.experts[idx].up_code;
                 pr.has_layer[pr.vprom[p].layer] = 1;
                 HCK(hipMemcpyAsync(pr.d_experts + idx, &pr.h_experts[idx], sizeof(ExpertDev), hipMemcpyHostToDevice, pr.st));
+                ap_cd.mark_promoted(vcache_flat_slot((int)(1 + pi), pr.vprom[p].slot));
                 pr.vprom[p].inflight = false;
                 ++vc_promotes;
+#if !HY4_CUDA
+                hipv2::hip_v2_stats().async_promo_swaps.fetch_add(1, std::memory_order_relaxed);
+#endif
                 ++vcache_ver;
             }
             if (switched) HCK(hipSetDevice(g.primary_gpu));
@@ -1027,11 +1062,34 @@ public:
         }
         vcache_poll_commit();
     }
-    // Batch rebalance at end of prefill chunk: promote the prompt's hottest tier-2 experts into vcache across GPU 0 + peers
+    // Batch rebalance at end of prefill chunk: ARCH-12 proportional normalized seed_usage_from_prefill + 1.25x hysteresis + CooldownTracker
     void vcache_rebalance_prefill() {
         const int tot_dyn = total_vcache_nslots();
         if (!hyb || tot_dyn <= 1 || vcache_frozen) return;
         vcache_flush();
+        // ARCH-12: Fold proportionally normalized prefill routing counts into ap_usage & vscore (bounded per chunk so 4K/8K/64K/128K scale cleanly)
+        if (pf_chunk_tokens > 0 && pf_layer_cnt.size() == 41 * 512 && ap_usage.size() == 41 * 512) {
+            for (int l = 0; l < 41; ++l) {
+                float before_row[512];
+                const size_t base = (size_t)l * 512;
+                std::memcpy(before_row, ap_usage.data() + base, sizeof(before_row));
+                strata::core::async_promo::seed_usage_from_prefill(
+                    ap_usage.data() + base, pf_layer_cnt.data() + base, 512,
+                    pf_chunk_tokens, 16, ap_cfg.prompt_weight, 6.0f);
+                for (int e = 0; e < 512; ++e) {
+                    const size_t idx = base + (size_t)e;
+                    if (g.expert_mask.active() && g.expert_mask.is_masked(l, e)) {
+                        ap_usage[idx] = 0.0f;
+                        vscore[idx] = 0.0;
+                    } else {
+                        const float delta = ap_usage[idx] - before_row[e];
+                        if (delta > 0.0f) vscore[idx] += (double)delta * vcache_inv_scale;
+                    }
+                    pf_layer_cnt[idx] = 0;
+                }
+            }
+            pf_chunk_tokens = 0;
+        }
         HCK(hipStreamSynchronize(st));
         for (auto& pr : peer_runs) {
             if (pr.vcache_nslots <= 0) continue;
@@ -1043,32 +1101,37 @@ public:
         std::vector<GSlot> in_slots;
         in_slots.reserve((size_t)tot_dyn);
         for (int s = 0; s < vcache_nslots; ++s) {
+            if (ap_cd.protected_slot(vcache_flat_slot(0, s), ap_cfg.cooldown_rounds)) continue;
             const int l = vslots[s].layer, e = vslots[s].expert;
             in_slots.push_back({(l >= 0) ? vscore[l * 512 + e] : -1.0, 0, s});
         }
         for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
             const auto& pr = peer_runs[pi];
             for (int s = 0; s < pr.vcache_nslots; ++s) {
+                if (ap_cd.protected_slot(vcache_flat_slot((int)(1 + pi), s), ap_cfg.cooldown_rounds)) continue;
                 const int l = pr.vslots[s].layer, e = pr.vslots[s].expert;
                 in_slots.push_back({(l >= 0) ? vscore[l * 512 + e] : -1.0, (int)(1 + pi), s});
             }
         }
+        if (in_slots.empty()) { ap_cd.advance_round(); return; }
         std::sort(in_slots.begin(), in_slots.end(), [](const GSlot& a, const GSlot& b) { return a.sc < b.sc; });
         std::vector<std::pair<double, int>> hot_cpu;
-        const double min_in = in_slots.empty() ? 0.0 : in_slots[0].sc;
+        const double min_in = in_slots[0].sc;
+        const double pf_margin = (double)ap_cfg.admit_margin;  // 1.25x ARCH-12 anti-thrash margin
         for (int l = 0; l < 41; ++l)
             for (int e = 0; e < 512; ++e) {
                 const int idx = l * 512 + e;
-                if (g.experts[idx].tier == 2 && !vram_flag[idx] && vscore[idx] > min_in * 1.05 && cpu.resident(l, e))
+                if (g.expert_mask.active() && g.expert_mask.is_masked(l, e)) continue;
+                if (g.experts[idx].tier == 2 && !vram_flag[idx] && vscore[idx] > min_in * pf_margin && cpu.resident(l, e))
                     hot_cpu.push_back({vscore[idx], idx});
             }
-        if (hot_cpu.empty()) return;
+        if (hot_cpu.empty()) { ap_cd.advance_round(); return; }
         std::sort(hot_cpu.rbegin(), hot_cpu.rend());
         const int max_swaps = std::min<int>({(int)hot_cpu.size(), (int)in_slots.size(), std::max(128, (tot_dyn * 3) / 4)});
         int swapped = 0;
         std::vector<int> sw_g(1 + peer_runs.size(), 0);
         for (int i = 0; i < max_swaps; ++i) {
-            if (hot_cpu[i].first <= in_slots[i].sc * 1.05) break;
+            if (hot_cpu[i].first <= in_slots[i].sc * pf_margin) break;
             const int g_ord = in_slots[i].g_ord;
             const int s = in_slots[i].s;
             const int nidx = hot_cpu[i].second, nl = nidx / 512, ne = nidx % 512;
@@ -1100,6 +1163,7 @@ public:
                 vram_flag[nidx] = 1;
                 h_experts[nidx].body_off = slot_off;
                 h_experts[nidx].pad = 0;
+                ap_cd.mark_promoted(vcache_flat_slot(0, s));
                 ++sw_g[0];
             } else {
                 PeerRun& pr = peer_runs[(size_t)(g_ord - 1)];
@@ -1135,6 +1199,7 @@ public:
                 pr.h_experts[nidx].pad = 0;
                 pr.h_experts[nidx].up_code = g.experts[nidx].up_code;
                 pr.has_layer[nl] = 1;
+                ap_cd.mark_promoted(vcache_flat_slot(g_ord, s));
                 ++sw_g[(size_t)g_ord];
             }
             ++swapped;
@@ -1154,8 +1219,12 @@ public:
             }
             HCK(hipSetDevice(g.primary_gpu));
             vc_promotes += (uint64_t)swapped;
+#if !HY4_CUDA
+            hipv2::hip_v2_stats().async_promo_swaps.fetch_add((uint64_t)swapped, std::memory_order_relaxed);
+#endif
             ++vcache_ver;
         }
+        ap_cd.advance_round();
     }
     // Online decode update: record routing hits for layer l (0..40) and promote hottest misses across GPU 0 AND peer GPUs!
     void vcache_note_decode(int l, int T, const int32_t* idx_arr, const uint8_t* gpu_scratch = nullptr, const uint32_t* gpu_e_off = nullptr, const float* w_arr = nullptr) {
@@ -1174,8 +1243,10 @@ public:
             if (vram_flag[gi]) ++vc_hits;
             else ++vc_misses;
             if (!vcache_frozen) {
+                if (g.expert_mask.active() && g.expert_mask.is_masked(l, e)) continue;
                 const double rw = w_arr ? (0.5 + 4.0 * std::max(0.0f, w_arr[i])) : 1.0;
                 vscore[gi] += rw * vcache_inv_scale;
+                if ((size_t)gi < zipf_ema.size()) zipf_ema[(size_t)gi] = zipf_ema[(size_t)gi] * 0.995f + 1.0f;
                 if (max_c > 0 && g.experts[gi].tier == 2 && !vram_flag[gi] && cpu.resident(l, e)) {
                     // Check not already inflight on GPU 0 or any peer GPU
                     bool infl = false;
@@ -1237,7 +1308,7 @@ public:
                 }
             }
             const VSlot vs = (g_ord == 0) ? vslots[rem] : peer_runs[(size_t)(g_ord - 1)].vslots[rem];
-            if (vs.layer != -2) {
+            if (vs.layer != -2 && !ap_cd.protected_slot(vcache_flat_slot(g_ord, rem), ap_cfg.cooldown_rounds)) {
                 const double sc = (vs.layer >= 0) ? vscore[vs.layer * 512 + vs.expert] : -1.0;
                 if (n_vic < want_v || sc < vic_score[n_vic - 1]) {
                     int pos = (n_vic < want_v) ? n_vic++ : (want_v - 1);
@@ -1266,7 +1337,7 @@ public:
             const int g_ord = vic_gpu[vi];
             const bool is_d2d = (g_ord == 0) && gpu_scratch && gpu_e_off && gpu_e_off[ne] != UINT32_MAX;
             const double hyst = in_warmup ? (is_d2d ? 1.02 : 1.05)
-                                          : (small_vc ? (is_d2d ? 1.35 : 1.65) : (is_d2d ? 1.08 : 1.12));
+                                          : std::max((double)ap_cfg.admit_margin, small_vc ? (is_d2d ? 1.35 : 1.65) : (double)ap_cfg.admit_margin);
             if (!in_warmup && small_vc && vic_score[vi] >= 0.0 && cand_sc[ci] < 2.0 * vcache_inv_scale) continue;
             if (cand_sc[ci] <= vic_score[vi] * hyst) continue;
             CpuExpertView vw = cpu.view(nl, ne);
@@ -1293,7 +1364,11 @@ public:
                     h_experts[best_miss].body_off = slot_off;
                     h_experts[best_miss].pad = 0;
                     HCK(hipMemcpyAsync(d_experts + best_miss, &h_experts[best_miss], sizeof(ExpertDev), hipMemcpyHostToDevice, st));
+                    ap_cd.mark_promoted(vcache_flat_slot(0, victim));
                     ++vc_promotes;
+#if !HY4_CUDA
+                    hipv2::hip_v2_stats().async_promo_swaps.fetch_add(1, std::memory_order_relaxed);
+#endif
                     ++vc_d2d_promotes;
                     ++vcache_ver;
                 } else {
@@ -1358,6 +1433,7 @@ public:
     void vcache_decay_step(int T = 1) {
         if (total_vcache_nslots() <= 0 || vcache_frozen) return;
         ++vcache_steps;
+        ap_cd.advance_round();
         const double step = std::pow(vcache_decay, (double)std::max(1, std::min(T, 4)));
         vcache_inv_scale /= step;
         if (vcache_inv_scale > 1e12) {
@@ -1751,6 +1827,22 @@ public:
         size_t dot = name.rfind('.', name.rfind('.') - 1);
         PS _p(this, std::string("lin ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
         (void)dot;
+#if !HY4_CUDA
+        if (g.is_gguf && M >= 1 && M <= 8) {
+            const int N = (int)t.rows(), K = (int)t.cols();
+            if (N <= 128 && K >= 2048 && (K & 255) == 0 && ksplit_gemv_on()) {
+                if (t.fmt == FMT_G_BF16 || t.fmt == FMT_G_F16) {
+                    if (hipv2::sdot4::linear_ksplit_gguf(st, t.fmt, tw(name), N, K, nullptr, X, Y, M)) return;
+                } else if (d_xq_tmp && is_sdot4_quant_fmt(t.fmt)) {
+                    hipv2::sdot4::quantize_q8_1(st, X, d_xq_tmp, K, M);
+                    if (hipv2::sdot4::linear_ksplit_gguf(st, t.fmt, tw(name), N, K, d_xq_tmp, X, Y, M)) return;
+                }
+            }
+            if ((t.fmt == FMT_G_BF16 || t.fmt == FMT_G_F16) && bf16_lds_gemv_on()) {
+                if (hipv2::sdot4::linear_sdot4_gguf(st, t.fmt, tw(name), N, K, nullptr, X, Y, M)) return;
+            }
+        }
+#endif
 #if HY4_MMA && !HY4_CUDA
         static const bool allow_w16 = !getenv("HY4_NO_W16") && skd::is_gfx12_device();
         // On RDNA4 (gfx12), dequant S_K -> FP16 once when the FP16 weight fits in the 64 MB Infinity Cache (<= 48 MiB)
@@ -1763,6 +1855,67 @@ public:
 #endif
         linear_h(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M);
     }
+
+#if !HY4_CUDA
+    static bool is_sdot4_quant_fmt(int fmt) {
+        switch (fmt) {
+            case FMT_G_IQ2_XXS: case FMT_G_IQ2_XS: case FMT_G_Q1_0: case FMT_G_IQ2_S:
+            case FMT_G_Q2_K: case FMT_G_Q3_K:
+            case FMT_G_Q8_0: case FMT_G_Q4_K: case FMT_G_Q5_K: case FMT_G_Q6_K:
+            case FMT_G_IQ3_XXS: case FMT_G_IQ3_S: case FMT_G_IQ4_XS: case FMT_G_IQ4_NL:
+                return true;
+            default: return false;
+        }
+    }
+    static bool ksplit_gemv_on() {
+        static int v = -1;
+        if (v < 0) { const char* e = getenv("HY4_HIP_V2_KSPLIT"); v = e ? (atoi(e) != 0 ? 1 : 0) : 1; }
+        return v != 0;
+    }
+    static bool bf16_lds_gemv_on() {
+        static int v = -1;
+        if (v < 0) { const char* e = getenv("HY4_HIP_V2_BF16_LDS"); v = e ? (atoi(e) != 0 ? 1 : 0) : 1; }
+        return v != 0;
+    }
+    // Q8_1 trunk sdot4_dense & mixed-fmt gguf_linmulti_m1 rejected on R9700 silicon (-11.7% TG, +10.5 ms verify, parity drift);
+    // exact FP16/sdot4 small-N K-split (N<=128) + deduplicated sdot4_moe (all 14 GGUF quants) are promoted default-ON.
+    static bool sdot4_dense_on() { return false; }
+    static bool linmulti_m1_on() { return false; }
+    hipv2::sdot4::Hy4Q81 *d_xq_cur = nullptr, *d_xq_tmp = nullptr;
+    hipv2::sdot4::LinMultiGgufPlan lm_gguf_eng[4];
+    std::vector<hipv2::sdot4::LinMultiGgufPlan> lm_gguf_attn, lm_gguf_sh;
+    hipv2::sdot4::LinMultiGgufPlan lm_gguf_mlp0;
+    void lin_xq(const std::string& name, const hipv2::sdot4::Hy4Q81* Xq, const __half* Xh, float* Y, int M, __half* w16 = nullptr) {
+        const TInfo& t = ti(name);
+        if (g.is_gguf && M >= 1 && M <= 8 && sdot4_dense_on()) {
+            const int N = (int)t.rows(), K = (int)t.cols();
+            if (t.fmt == FMT_G_BF16 || t.fmt == FMT_G_F16) {
+                if (hipv2::sdot4::linear_sdot4_gguf(st, t.fmt, tw(name), N, K, nullptr, Xh, Y, M)) return;
+            } else if (Xq && is_sdot4_quant_fmt(t.fmt) && (K & 31) == 0 &&
+                       (t.fmt == FMT_G_Q8_0 || t.fmt == FMT_G_IQ4_NL || (K & 255) == 0)) {
+                if (hipv2::sdot4::linear_sdot4_gguf(st, t.fmt, tw(name), N, K, Xq, Xh, Y, M)) return;
+            }
+        }
+        lin(name, Xh, Y, M, w16);
+    }
+    hipv2::sdot4::LinMultiGgufPlan build_gguf_lm(const std::string* names, float* const* Ys, int count) const {
+        hipv2::sdot4::LinMultiGgufPlan p{};
+        if (count <= 0 || count > hipv2::sdot4::LinMultiGgufPlan::kMaxJobs) return p;
+        int K = 0, off = 0;
+        for (int j = 0; j < count; ++j) {
+            const TInfo& t = ti(names[j]);
+            if (j == 0) K = (int)t.cols();
+            if ((int)t.cols() != K || (K & 255) != 0 || !is_sdot4_quant_fmt(t.fmt)) return hipv2::sdot4::LinMultiGgufPlan{};
+            const int N = (int)t.rows();
+            p.jobs[j] = {static_cast<const uint8_t*>(tw(names[j])), Ys[j], N, t.fmt, off};
+            off += (N + 7) / 8;
+        }
+        p.n_jobs = count;
+        p.total_blocks = off;
+        p.K = K;
+        return p;
+    }
+#endif
 
     // ---- HY4-TUNE decode path (one token / T <= 4). HY4_TUNE = bitmask (default TUNE_DEFAULT), read once; every bit is an exact restructuring (same numbers bit for bit):
     //   2 TN_TOPK     router top-16 by rank (k_router_topk_r) instead of 16 sequential block-wide argmax rounds
@@ -1789,9 +1942,51 @@ public:
         tune = e ? atoi(e) : TUNE_DEFAULT;
         if (tune == 0) return;
         if (g.is_gguf) {
-            // GGUF weights use dedicated GGUF decode/prefill kernels (not S_K LinMulti / S_K TN_ROUTE).
+            // GGUF weights use dedicated GGUF decode/prefill kernels + HIP v2 M==1 GGUF LinMulti plans.
             tune &= ~(TN_ROUTE | TN_ENG);
+#if !HY4_CUDA
+            int n_lm = 0;
+            if (engram_ready && emeta.layers.size() >= 4) {
+                for (int mo = 0; mo < 4; ++mo) {
+                    const std::string p = L(emeta.layers[mo]) + ".engram_layer";
+                    const std::string nms[5] = {
+                        p + ".key_projs.0.weight", p + ".key_projs.1.weight",
+                        p + ".key_projs.2.weight", p + ".key_projs.3.weight",
+                        p + ".value_proj.weight"
+                    };
+                    float* Ys[5] = {kv_f, kv_f + HID, kv_f + 2 * HID, kv_f + 3 * HID, kv_f + 4 * HID};
+                    lm_gguf_eng[mo] = build_gguf_lm(nms, Ys, 5);
+                    if (lm_gguf_eng[mo].n_jobs > 0) ++n_lm;
+                }
+            }
+            lm_gguf_attn.assign(c.n_layers, hipv2::sdot4::LinMultiGgufPlan{});
+            for (int il = 0; il < c.n_layers; ++il) {
+                const std::string pa = L(il) + ".self_attn";
+                const std::string nms[3] = {pa + ".q_a_proj.weight", pa + ".kv_a_proj_with_mqa.weight", pa + ".linear_gate.weight"};
+                float* Ys[3] = {F1, F1 + 8192, F3_dec};
+                lm_gguf_attn[il] = build_gguf_lm(nms, Ys, 3);
+                if (lm_gguf_attn[il].n_jobs > 0) ++n_lm;
+            }
+            lm_gguf_sh.assign(c.n_layers > 1 ? c.n_layers - 1 : 0, hipv2::sdot4::LinMultiGgufPlan{});
+            for (int il = 1; il < c.n_layers; ++il) {
+                const std::string pm = L(il) + ".mlp";
+                const std::string nms[2] = {pm + ".shared_experts.gate_proj.weight", pm + ".shared_experts.up_proj.weight"};
+                float* Ys[2] = {F1, F3_dec};
+                lm_gguf_sh[il - 1] = build_gguf_lm(nms, Ys, 2);
+                if (lm_gguf_sh[il - 1].n_jobs > 0) ++n_lm;
+            }
+            {
+                const std::string pm0 = L(0) + ".mlp";
+                const std::string nms[2] = {pm0 + ".gate_proj.weight", pm0 + ".up_proj.weight"};
+                float* Ys[2] = {F1, F2};
+                lm_gguf_mlp0 = build_gguf_lm(nms, Ys, 2);
+                if (lm_gguf_mlp0.n_jobs > 0) ++n_lm;
+            }
+            fprintf(stderr, "[tune] GGUF mode: HY4_TUNE=%d (arch=%s, gguf_linmulti_m1_plans=%d)\n",
+                    tune, gq::hip_arch_label(gq::hip_device_arch()), n_lm);
+#else
             fprintf(stderr, "[tune] GGUF mode: HY4_TUNE=%d (arch=%s)\n", tune, gq::hip_arch_label(gq::hip_device_arch()));
+#endif
             return;
         }
         slot_rec = dalloc<ExpertDev>(16);
@@ -1860,12 +2055,30 @@ public:
     bool init(const std::string& engram_path, std::string& err, bool disable_engram = false) {
         skd::moe_gguf_mode() = g.is_gguf ? 1 : 0;
 #if !HY4_CUDA
+        if (g.is_gguf) {
+            bool all_q = !g.experts.empty();
+            for (const auto& er : g.experts) {
+                if (er.tier == 5) continue;
+                const uint8_t uc = er.up_code ? er.up_code : er.gu_code;
+                if (!is_sdot4_quant_fmt(er.gu_code) || !is_sdot4_quant_fmt(uc) || !is_sdot4_quant_fmt(er.dn_code)) {
+                    all_q = false;
+                    break;
+                }
+            }
+            skd::moe_gguf_sdot4_ok() = all_q ? 1 : 0;
+        } else {
+            skd::moe_gguf_sdot4_ok() = 0;
+        }
         if (g.is_gguf && gq::hip_device_arch(g.primary_gpu) == gq::HipArch::Rdna4) {
             skd::moe_dec_max_m() = 8;
         }
 #endif
         HCK(hipStreamCreate(&st));
         int T = Tc;
+#if !HY4_CUDA
+        d_xq_cur = dalloc<hipv2::sdot4::Hy4Q81>((size_t)8 * (HID / 32));
+        d_xq_tmp = dalloc<hipv2::sdot4::Hy4Q81>((size_t)8 * (16384 / 32));
+#endif
         d_ids = dalloc<int32_t>(T);
         x = dalloc<float>((size_t)T * 4 * HID);
         pre = dalloc<float>(T * 4);
@@ -2334,10 +2547,8 @@ public:
             vf_block = !strata::core::allow_1024_thread_cuda_graphs(
                 dp_cg.major, dp_cg.minor, strata::core::volta_forever_active());
 #endif
-            // On CUDA, capture both all-VRAM and hybrid by default (unless sm_70 volta-forever); on AMD HIP,
-            // hipGraphInstantiate on 42-layer MoE graphs introduces 80-150ms stalls on first verify capture,
-            // so default off (opt-in via HY4_HIP_GRAPH=1 / HY4_GPU_GRAPH=1).
-            const bool def_graph = HY4_CUDA ? !vf_block : false;
+            // Default-ON GPU Graphs across CUDA (except sm_70 volta-forever) AND AMD HIP (WDDM + ROCm safe with cg_cap_oom fallback).
+            const bool def_graph = HY4_CUDA ? !vf_block : true;
             cuda_graph_on = cg_env ? atoi(cg_env) != 0 : def_graph;
             if (vf_block && !cuda_graph_on) {
                 fprintf(stderr, "[runner] sm_70 under volta-forever: disabling 1024-thread CUDA Graph capture by default (HY4_CUDA_GRAPH=1 overrides)\n");
@@ -2581,6 +2792,19 @@ public:
         const std::string p = L(il) + ".engram_layer";
         EngramDev& e = eng_dev[mo];
         gq::engram_rows_dispatch(st, (int)eio.engram_fmt(), d_eraw[mo], e.lnw, d_evalid[mo], er_h, T);
+#if !HY4_CUDA
+        if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_tmp) {
+            hipv2::sdot4::quantize_q8_1(st, er_h, d_xq_tmp, 1536, T);
+            if (T == 1 && linmulti_m1_on() && lm_gguf_eng[mo].n_jobs > 0) {
+                hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_eng[mo], d_xq_tmp, 1);
+            } else {
+                for (int j = 0; j < 5; ++j) {
+                    std::string nm = j < 4 ? p + ".key_projs." + std::to_string(j) + ".weight" : p + ".value_proj.weight";
+                    lin_xq(nm, d_xq_tmp, er_h, kv_f + (size_t)j * T * HID, T);
+                }
+            }
+        } else
+#endif
         if (T == 1 && (tune & TN_ENG) && lm_eng[mo].d_jobs) {  // the 5 projections of one token in ONE launch (outputs at kv_f + j * HID, as below)
             linear_h_multi(st, lm_eng[mo], er_h, 1);
         } else
@@ -2626,10 +2850,21 @@ public:
     // IndexPool: cache iv/ig of the chunk's tokens and pool the groups completed by this chunk
     void idx_update(int il, int p0, int T, const TreeSpec* tree = nullptr) {
         const std::string p = L(il) + ".self_attn.compressed_indexer";
-        lin(p + ".token_key_projection.weight", cur_h, ik_f, T);  // [T][128]
-        hipLaunchKernelGGL(k_rms_rows, dim3(T), dim3(128), 0, st, ik_f, (const float*)tw(p + ".token_key_norm.weight"), (float*)nullptr, ik_h, 128, c.rms_eps);
-        lin(p + ".key_value_projection.weight", ik_h, iv_f, T);
-        lin(p + ".key_gate_projection.weight", ik_h, ig_f, T);
+#if !HY4_CUDA
+        if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur && d_xq_tmp) {
+            lin_xq(p + ".token_key_projection.weight", d_xq_cur, cur_h, ik_f, T);  // [T][128]
+            hipLaunchKernelGGL(k_rms_rows, dim3(T), dim3(128), 0, st, ik_f, (const float*)tw(p + ".token_key_norm.weight"), (float*)nullptr, ik_h, 128, c.rms_eps);
+            hipv2::sdot4::quantize_q8_1(st, ik_h, d_xq_tmp, 128, T);
+            lin_xq(p + ".key_value_projection.weight", d_xq_tmp, ik_h, iv_f, T);
+            lin_xq(p + ".key_gate_projection.weight", d_xq_tmp, ik_h, ig_f, T);
+        } else
+#endif
+        {
+            lin(p + ".token_key_projection.weight", cur_h, ik_f, T);  // [T][128]
+            hipLaunchKernelGGL(k_rms_rows, dim3(T), dim3(128), 0, st, ik_f, (const float*)tw(p + ".token_key_norm.weight"), (float*)nullptr, ik_h, 128, c.rms_eps);
+            lin(p + ".key_value_projection.weight", ik_h, iv_f, T);
+            lin(p + ".key_gate_projection.weight", ik_h, ig_f, T);
+        }
         const int* p0d = capturing ? &d_step->p0 : nullptr;
         hipLaunchKernelGGL(idx::k_idx_store, dim3(T), dim3(128), 0, st, iv_f, ig_f, ivg[il], p0, p0d);
         if (kv_resident_on) kv_mirror_ivg_(il, p0, p0d, T);
@@ -2665,7 +2900,12 @@ public:
             const idx::IdxTree it = tree->to_idx_tree();
             const idx::IdxTree* itd = capturing ? &d_step->idx_tp : nullptr;
             hipLaunchKernelGGL(idx::k_idx_q_rope_tree, dim3(T, 16), dim3(128), 0, st, iq_f, iq_h, p0, it, (float)theta(il), p0d, itd);
-            lin(p + ".head_weight_projection.weight", cur_h, hw_f, T);
+#if !HY4_CUDA
+            if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur)
+                lin_xq(p + ".head_weight_projection.weight", d_xq_cur, cur_h, hw_f, T);
+            else
+#endif
+                lin(p + ".head_weight_projection.weight", cur_h, hw_f, T);
             int G = (p0 + tree->max_depth() + 1) / 4;
             if (G < 1) G = 1;
             const int sg = capturing ? cap_score_grid : ((G + 63) / 64);
@@ -2680,7 +2920,12 @@ public:
         }
         if (!capturing && vis && vis->needs_fix(p0, T)) vis->iq_rope(st, iq_f, iq_h, T, p0, (float)theta(il));  // HY4-VISION hook: 3D positions
         else hipLaunchKernelGGL(idx::k_idx_q_rope, dim3(T, 16), dim3(128), 0, st, iq_f, iq_h, p0, (float)theta(il), p0d);
-        lin(p + ".head_weight_projection.weight", cur_h, hw_f, T);  // [T][16]
+#if !HY4_CUDA
+        if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur)
+            lin_xq(p + ".head_weight_projection.weight", d_xq_cur, cur_h, hw_f, T);  // [T][16]
+        else
+#endif
+            lin(p + ".head_weight_projection.weight", cur_h, hw_f, T);  // [T][16]
         int G = (p0 + T) / 4;
         if (G < 1) G = 1;
         const int sg = capturing ? cap_score_grid : ((G + 63) / 64);
@@ -2739,18 +2984,38 @@ public:
         const float* hsc = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_scale");
         const float* hbs = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_base");
         { PS _q(this, "hc_mix"); hc_pre(x, hfn, hsc, hbs, (const float*)tw(L(il) + ".input_layernorm.weight"), 8, T, cur_h, (float*)nullptr); }
-        // q + kv_a + linear_gate: fuse into ONE LinMulti launch on decode/verify (T <= 8) when formats match
-        const bool fused_attn = lm_ok_m(T) && il < (int)lm_attn.size() && lm_attn[il].d_jobs != nullptr;
+        // q + kv_a + linear_gate: fuse into ONE LinMulti launch on decode (S_K T <= 8, or GGUF T == 1) and reuse quantized cur_h across all cur_h consumers!
+#if !HY4_CUDA
+        const bool xq_cur_ready = g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur != nullptr;
+        if (xq_cur_ready) hipv2::sdot4::quantize_q8_1(st, cur_h, d_xq_cur, HID, T);
+        const bool fused_gguf_attn = xq_cur_ready && T == 1 && linmulti_m1_on() && il < (int)lm_gguf_attn.size() && lm_gguf_attn[il].n_jobs > 0;
+#else
+        const bool xq_cur_ready = false;
+        const bool fused_gguf_attn = false;
+#endif
+        const bool fused_attn = fused_gguf_attn || (lm_ok_m(T) && il < (int)lm_attn.size() && lm_attn[il].d_jobs != nullptr);
         const float* kv_a_out = fused_attn ? (F1 + 8192) : F1;
         const bool w16_ok = !dump && Tc >= 2048;
         if (fused_attn) {
+#if !HY4_CUDA
+            if (fused_gguf_attn) { PS _q(this, "lin attn_qkvg_gguf_m1"); hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_attn[il], d_xq_cur, 1); }
+            else
+#endif
             { PS _q(this, "lin attn_qkvg_multi"); linear_h_multi(st, lm_attn[il], cur_h, T); }
             { PS _q(this, "q_a_rms"); hipLaunchKernelGGL(k_rms_rows, dim3(T), dim3(256), 0, st, F1, (const float*)tw(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps); }
             lin(pa + ".q_b_proj.weight", qr_h, F2, T);  // [T][NH*256]
         } else {
+#if !HY4_CUDA
+            if (xq_cur_ready) lin_xq(pa + ".q_a_proj.weight", d_xq_cur, cur_h, F1, T);
+            else
+#endif
             lin(pa + ".q_a_proj.weight", cur_h, F1, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1024]
             { PS _q(this, "q_a_rms"); hipLaunchKernelGGL(k_rms_rows, dim3(T), dim3(256), 0, st, F1, (const float*)tw(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps); }
             lin(pa + ".q_b_proj.weight", qr_h, F2, T, w16_ok ? (__half*)F1 : nullptr);  // [T][NH*256]
+#if !HY4_CUDA
+            if (xq_cur_ready) lin_xq(pa + ".kv_a_proj_with_mqa.weight", d_xq_cur, cur_h, F1, T);
+            else
+#endif
             lin(pa + ".kv_a_proj_with_mqa.weight", cur_h, F1, T, w16_ok ? (__half*)(F1 + (size_t)T * 1024) : nullptr);  // [T][576]  (qr_h already extracted)
         }
         __half* cache = kcache[il];
@@ -2765,7 +3030,7 @@ public:
           if (dec) {
               if (g.is_gguf) {
                   const std::string nkb = pa + ".attn_k_b.weight";
-                  gq::mla_prep_q_dec_gguf(st, ti(nkb).fmt, tw(nkb), F2, qa_h, T, NH, p0, (float)theta(il), tp.n, tp.depth, p0d);
+                  gq::mla_prep_q_dec_gguf(st, ti(nkb).fmt, tw(nkb), F2, qa_h, T, NH, p0, (float)theta(il), tp.n, tp.depth, p0d, tpd ? tpd->depth : nullptr);
               } else {
                   const int kvfmt = ti(pa + ".kv_b_proj.weight").fmt;
                   if (p0d) mla_prep_q_dec_d(st, kvfmt, tw(pa + ".kv_b_proj.weight"), F2, qa_h, T, NH, p0d, (float)theta(il), tpd);
@@ -2795,7 +3060,13 @@ public:
         }
         last_use_list = use_list;
         if (dfly_cap && !swa) dfly_capture(il, p0, T, use_list);
-        if (!fused_attn) lin(pa + ".linear_gate.weight", cur_h, F3, T, w16_ok ? (__half*)F2 : nullptr);  // [T][NH*256]
+        if (!fused_attn) {
+#if !HY4_CUDA
+            if (xq_cur_ready) lin_xq(pa + ".linear_gate.weight", d_xq_cur, cur_h, F3, T);
+            else
+#endif
+            lin(pa + ".linear_gate.weight", cur_h, F3, T, w16_ok ? (__half*)F2 : nullptr);  // [T][NH*256]
+        }
         const float* gate_buf = fused_attn ? F3_dec : F3;
         MlaAttnArgs a;
         a.M = T;
@@ -3174,7 +3445,10 @@ public:
                     const int e = h_idx[i];
                     if (e >= 0 && e < 512) {
                         ++ecnt[e];
-                        if (total_vcache_nslots() > 1 && !vcache_frozen) vscore[ml * 512 + e] += vcache_inv_scale;
+                        if (total_vcache_nslots() > 1 && !vcache_frozen && !pf_layer_cnt.empty()) {
+                            ++pf_layer_cnt[(size_t)ml * 512 + (size_t)e];
+                            pf_chunk_tokens = T;
+                        }
                     }
                 }
                 auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
@@ -3301,7 +3575,10 @@ public:
                             if (e >= 0 && e < 512) {
                                 if (has_cold && cold_flag[(size_t)ml * 512 + (size_t)e]) u = 1;
                                 if (do_pf_cpu && pf_cpu_flag[(size_t)ml * 512 + (size_t)e]) u = 1;
-                                if (total_vcache_nslots() > 1 && !vcache_frozen) vscore[ml * 512 + e] += vcache_inv_scale;
+                                if (total_vcache_nslots() > 1 && !vcache_frozen && !pf_layer_cnt.empty()) {
+                                    ++pf_layer_cnt[(size_t)ml * 512 + (size_t)e];
+                                    pf_chunk_tokens = T;
+                                }
                             }
                             h_use[i] = u;
                         }
@@ -3313,7 +3590,10 @@ public:
                     HCK(hipEventSynchronize(ev_hyb));
                     for (size_t i = 0; i < (size_t)T * 16; ++i) {
                         const int e = h_idx[i];
-                        if (e >= 0 && e < 512) vscore[ml * 512 + e] += vcache_inv_scale;
+                        if (e >= 0 && e < 512 && !pf_layer_cnt.empty()) {
+                            ++pf_layer_cnt[(size_t)ml * 512 + (size_t)e];
+                            pf_chunk_tokens = T;
+                        }
                     }
                 }
             }
@@ -3325,7 +3605,10 @@ public:
                     for (size_t i = 0; i < (size_t)T * 16; ++i) {
                         const int e = h_idx[i];
                         h_use[i] = (e >= 0 && e < 512 && has_cold) ? cold_flag[(size_t)ml * 512 + (size_t)e] : 0;
-                        if (!pf_use_gather(T) && total_vcache_nslots() > 1 && !vcache_frozen && e >= 0 && e < 512) vscore[ml * 512 + e] += vcache_inv_scale;
+                        if (!pf_use_gather(T) && total_vcache_nslots() > 1 && !vcache_frozen && e >= 0 && e < 512 && !pf_layer_cnt.empty()) {
+                            ++pf_layer_cnt[(size_t)ml * 512 + (size_t)e];
+                            pf_chunk_tokens = T;
+                        }
                     }
                     cpu.submit(ml, T, h_z, h_idx, h_w, h_use.data(), h_zcpu);
                 }
@@ -3359,13 +3642,30 @@ public:
         { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
         peers_launch(il, T);
         { PS _q(this, "moe_experts(gpu part)"); moe_experts(st, g.d_sec4, d_experts + (size_t)ml * 512, z_h, moe_idx, moe_w, zout_f, T, mws); }
-        const bool use_sh = lm_ok_m(T) && ml < (int)lm_sh.size() && lm_sh[ml].d_jobs;
+#if !HY4_CUDA
+        const bool use_gguf_sh = g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && ml < (int)lm_gguf_sh.size() && lm_gguf_sh[ml].n_jobs > 0;
+#else
+        const bool use_gguf_sh = false;
+#endif
+        const bool use_sh = use_gguf_sh || (lm_ok_m(T) && ml < (int)lm_sh.size() && lm_sh[ml].d_jobs);
         float* F3s = use_sh ? F3_dec : F3m;
         if (use_sh) {
-            PS _q(this, "lin shared_gu_multi"); linear_h_multi(st, lm_sh[ml], cur_h, T);
+#if !HY4_CUDA
+            if (use_gguf_sh) { PS _q(this, "lin shared_gu_gguf_m1"); hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[ml], d_xq_cur, 1); }
+            else
+#endif
+            { PS _q(this, "lin shared_gu_multi"); linear_h_multi(st, lm_sh[ml], cur_h, T); }
         } else {
-            lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);  // [T][1536]
-            lin(pm + ".shared_experts.up_proj.weight", cur_h, F3s, T);
+#if !HY4_CUDA
+            if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
+                lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
+                lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3s, T);
+            } else
+#endif
+            {
+                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);  // [T][1536]
+                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3s, T);
+            }
         }
         { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3s, H1, nz); }
         lin(pm + ".shared_experts.down_proj.weight", H1, F3s, T);  // [T][3072]
@@ -3388,13 +3688,32 @@ public:
         const float* hsc = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_scale");
         const float* hbs = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_base");
         { PS _q(this, "hc_mix"); hc_pre(x, hfn, hsc, hbs, (const float*)tw(L(il) + ".post_attention_layernorm.weight"), 8, T, cur_h, cur_f); }
+#if !HY4_CUDA
+        const bool xq_cur_ready = g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur != nullptr;
+        if (xq_cur_ready) hipv2::sdot4::quantize_q8_1(st, cur_h, d_xq_cur, HID, T);
+#else
+        const bool xq_cur_ready = false;
+#endif
         const bool w16_ok = !dump && Tc >= 2048;
         if (il == 0) {
+#if !HY4_CUDA
+            if (xq_cur_ready && T == 1 && linmulti_m1_on() && lm_gguf_mlp0.n_jobs > 0) {
+                PS _q(this, "lin mlp0_gu_gguf_m1"); hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_mlp0, d_xq_cur, 1);
+            } else
+#endif
             if (lm_ok_m(T) && lm_mlp0.d_jobs) {
                 PS _q(this, "lin mlp0_gu_multi"); linear_h_multi(st, lm_mlp0, cur_h, T);
             } else {
-                lin(pm + ".gate_proj.weight", cur_h, F1, T, w16_ok ? (__half*)F2 : nullptr);  // [T][13824]
-                lin(pm + ".up_proj.weight", cur_h, F2, T);
+#if !HY4_CUDA
+                if (xq_cur_ready) {
+                    lin_xq(pm + ".gate_proj.weight", d_xq_cur, cur_h, F1, T);
+                    lin_xq(pm + ".up_proj.weight", d_xq_cur, cur_h, F2, T);
+                } else
+#endif
+                {
+                    lin(pm + ".gate_proj.weight", cur_h, F1, T, w16_ok ? (__half*)F2 : nullptr);  // [T][13824]
+                    lin(pm + ".up_proj.weight", cur_h, F2, T);
+                }
             }
             size_t n = (size_t)T * 13824;
             { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((n + 255) / 256), dim3(256), 0, st, F1, F2, H1, n); }
@@ -3417,13 +3736,18 @@ public:
             route_now = !g.is_gguf && (tune & TN_ROUTE) && T == 1 && !hyb && !expert_peers;
             {
                 PS _q(this, "router_topk");
-                const uint4* exl = route_now ? (const uint4*)(d_experts + (size_t)(il - 1) * 512) : nullptr;
+                const uint4* ex_res = (const uint4*)(d_experts + (size_t)(il - 1) * 512);
+                const uint4* exl = route_now ? ex_res : nullptr;
                 uint4* rec = route_now ? (uint4*)slot_rec : nullptr;
                 const float* rb = (const float*)tw(pm + ".gate.e_score_correction_bias");
-                if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, exl, rec);
-                else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, exl, rec);
+                if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, exl, rec, route_prior, ex_res);
+                else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, exl, rec, route_prior, ex_res);
             }
             size_t nz = (size_t)T * 1536;
+#if !HY4_CUDA
+            if (xq_cur_ready) lin_xq(pm + ".routed_expert_down_proj.weight", d_xq_cur, cur_h, z_f, T);
+            else
+#endif
             lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1536]
             if (hyb) { moe_hybrid_tail(il, T, pm); } else {
             void* mws = T <= 8 ? moe_ws_dec : moe_ws;
@@ -3444,13 +3768,30 @@ public:
             { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz); }
             }
             lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T, w16_ok ? (__half*)F1 : nullptr);  // [T][3072]
-            const bool use_sh = lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs;
+#if !HY4_CUDA
+            const bool use_gguf_sh = xq_cur_ready && T == 1 && linmulti_m1_on() && (il - 1) < (int)lm_gguf_sh.size() && lm_gguf_sh[il - 1].n_jobs > 0;
+#else
+            const bool use_gguf_sh = false;
+#endif
+            const bool use_sh = use_gguf_sh || (lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs);
             float* F3m = use_sh ? F3_dec : (dump ? F3 : (F1 + (size_t)T * 1536));
             if (use_sh) {
-                PS _q(this, "lin shared_gu_multi"); linear_h_multi(st, lm_sh[il - 1], cur_h, T);
+#if !HY4_CUDA
+                if (use_gguf_sh) { PS _q(this, "lin shared_gu_gguf_m1"); hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[il - 1], d_xq_cur, 1); }
+                else
+#endif
+                { PS _q(this, "lin shared_gu_multi"); linear_h_multi(st, lm_sh[il - 1], cur_h, T); }
             } else {
-                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);  // [T][1536]
-                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
+#if !HY4_CUDA
+                if (xq_cur_ready) {
+                    lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
+                    lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3m, T);
+                } else
+#endif
+                {
+                    lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);  // [T][1536]
+                    lin(pm + ".shared_experts.up_proj.weight", cur_h, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
+                }
             }
             { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3m, H1, nz); }
             lin(pm + ".shared_experts.down_proj.weight", H1, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);  // [T][3072]
@@ -3852,6 +4193,10 @@ public:
         const float* hsc = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_scale");
         const float* hbs = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_base");
         hc_pre(x, hfn, hsc, hbs, (const float*)tw(L(il) + ".post_attention_layernorm.weight"), 8, T, cur_h, cur_f);
+#if !HY4_CUDA
+        const bool xq_cur_ready = g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur != nullptr;
+        if (xq_cur_ready) hipv2::sdot4::quantize_q8_1(st, cur_h, d_xq_cur, HID, T);
+#endif
         const float* rw = (const float*)tw(pm + ".gate.weight");
         if (T <= 1) hipLaunchKernelGGL((k_f32_gemv_t<1>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         else if (T <= 2) hipLaunchKernelGGL((k_f32_gemv_t<2>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
@@ -3859,8 +4204,13 @@ public:
         else if (T <= 6) hipLaunchKernelGGL((k_f32_gemv_t<6>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         else hipLaunchKernelGGL((k_f32_gemv_t<8>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         const float* rb = (const float*)tw(pm + ".gate.e_score_correction_bias");
-        if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
-        else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
+        const uint4* ex_res = (const uint4*)(d_experts + (size_t)(il - 1) * 512);
+        if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, route_prior, ex_res);
+        else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, route_prior, ex_res);
+#if !HY4_CUDA
+        if (xq_cur_ready) lin_xq(pm + ".routed_expert_down_proj.weight", d_xq_cur, cur_h, z_f, T);
+        else
+#endif
         lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T);
         if (!peer_runs.empty()) hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz);
         if (d_hyb_pack && h_hyb_pack) {
@@ -3879,11 +4229,24 @@ public:
         void* mws = T <= 8 ? moe_ws_dec : moe_ws;
         if (peer_runs.empty()) hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz);
         moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, zout_f, T, mws);
+#if !HY4_CUDA
+        if (g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && (il - 1) < (int)lm_gguf_sh.size() && lm_gguf_sh[il - 1].n_jobs > 0) {
+            hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[il - 1], d_xq_cur, 1);
+        } else
+#endif
         if (lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs) {
             linear_h_multi(st, lm_sh[il - 1], cur_h, T);
         } else {
-            lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
-            lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+#if !HY4_CUDA
+            if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
+                lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
+                lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3_dec, T);
+            } else
+#endif
+            {
+                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
+                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+            }
         }
         hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3_dec, H1, nz);
         lin(pm + ".shared_experts.down_proj.weight", H1, F3_dec, T);
@@ -3912,6 +4275,10 @@ public:
         const float* hsc = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_scale");
         const float* hbs = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_base");
         hc_pre(x, hfn, hsc, hbs, (const float*)tw(L(il) + ".post_attention_layernorm.weight"), 8, T, cur_h, cur_f);
+#if !HY4_CUDA
+        const bool xq_cur_ready = g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur != nullptr;
+        if (xq_cur_ready) hipv2::sdot4::quantize_q8_1(st, cur_h, d_xq_cur, HID, T);
+#endif
         const float* rw = (const float*)tw(pm + ".gate.weight");
         if (T <= 1) hipLaunchKernelGGL((k_f32_gemv_t<1>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         else if (T <= 2) hipLaunchKernelGGL((k_f32_gemv_t<2>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
@@ -3919,8 +4286,13 @@ public:
         else if (T <= 6) hipLaunchKernelGGL((k_f32_gemv_t<6>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         else hipLaunchKernelGGL((k_f32_gemv_t<8>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
         const float* rb = (const float*)tw(pm + ".gate.e_score_correction_bias");
-        if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
-        else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr);
+        const uint4* ex_res = (const uint4*)(d_experts + (size_t)(il - 1) * 512);
+        if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(T), dim3(32), 0, st, F1, rb, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, route_prior, ex_res);
+        else hipLaunchKernelGGL(k_router_topk, dim3(T), dim3(256), 0, st, F1, rb, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, route_prior, ex_res);
+#if !HY4_CUDA
+        if (xq_cur_ready) lin_xq(pm + ".routed_expert_down_proj.weight", d_xq_cur, cur_h, z_f, T);
+        else
+#endif
         lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T);
         hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz);
     }
@@ -3933,14 +4305,33 @@ public:
         if (remote_experts) reduced = nullptr;
 #endif
         moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, reduced, T, mws);
+#if !HY4_CUDA
+        if (g.is_gguf && T == 1 && sdot4_dense_on() && linmulti_m1_on() && d_xq_cur && (il - 1) < (int)lm_gguf_sh.size() && lm_gguf_sh[il - 1].n_jobs > 0) {
+            hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[il - 1], d_xq_cur, 1);
+        } else
+#endif
         if (lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs) {
             linear_h_multi(st, lm_sh[il - 1], cur_h, T);
         } else {
-            lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
-            lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+#if !HY4_CUDA
+            if (g.is_gguf && T >= 1 && T <= 8 && sdot4_dense_on() && d_xq_cur) {
+                lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
+                lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3_dec, T);
+            } else
+#endif
+            {
+                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
+                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3_dec, T);
+            }
         }
         hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3_dec, H1, nz);
         lin(pm + ".shared_experts.down_proj.weight", H1, F3_dec, T);
+    }
+    void cg_launch(hipGraphExec_t ex, hipStream_t s) {
+#if !HY4_CUDA
+        hipv2::hip_v2_stats().hip_graph_replays.fetch_add(1, std::memory_order_relaxed);
+#endif
+        HCK(hipGraphLaunch(ex, s));
     }
     void emit_embed_hc(int T) {
         const TInfo& te = ti("model.embed_tokens.weight");
@@ -4150,27 +4541,27 @@ public:
             t_eng_issue += now_s() - t_pf0;
         }
         if (!hyb && !split_experts) {
-            HCK(hipGraphLaunch(ent->g_l0, st));
+            cg_launch(ent->g_l0, st);
             if (engram_ready) {
                 double tq = now_s();
                 if (!engram_prep(tok_all, p0, T, err, tree)) return false;
                 t_eng_prep += now_s() - tq; ++n_eng_dec;
-                HCK(hipGraphLaunch(ent->g_l1_10, st));
+                cg_launch(ent->g_l1_10, st);
                 if (!engram_prep_rest(err)) return false;
-                HCK(hipGraphLaunch(ent->g_l11_41, st));
+                cg_launch(ent->g_l11_41, st);
             }
         } else if (!hyb && split_experts) {
             const size_t nz = (size_t)T * 1536;
             const int l_mid = engram_ready ? emeta.layers[1] : -1;
-            HCK(hipGraphLaunch(ent->g_l0, st));
+            cg_launch(ent->g_l0, st);
             for (int il = 1; il < c.n_layers; ++il) {
                 if (engram_ready && il == 1) { double tq = now_s(); if (!engram_prep(tok_all, p0, T, err, tree)) return false; t_eng_prep += now_s() - tq; ++n_eng_dec; }
                 if (engram_ready && il == l_mid && !engram_prep_rest(err)) return false;
-                HCK(hipGraphLaunch(ent->g_pre[il - 1], st));
+                cg_launch(ent->g_pre[il - 1], st);
 #ifdef STRATA_HY4_DISTRIBUTED
                 if (remote_experts) {
                     remote_experts->submit(il, T, z_h, moe_idx, moe_w, st);
-                    HCK(hipGraphLaunch(ent->g_gpuexp[il - 1], st));
+                    cg_launch(ent->g_gpuexp[il - 1], st);
                     remote_experts->wait();
                     continue;
                 }
@@ -4196,7 +4587,7 @@ public:
                         HCK(hipMemcpyAsync(pr.idx, pr.h_idx, (size_t)T * 16 * 4, hipMemcpyHostToDevice, pr.st));
                         HCK(hipMemcpyAsync(pr.w, pr.h_w, (size_t)T * 16 * 4, hipMemcpyHostToDevice, pr.st));
                     }
-                    HCK(hipGraphLaunch(ent->g_peers[p][il - 1], pr.st));
+                    cg_launch(ent->g_peers[p][il - 1], pr.st);
                     if (pr.can_p2p) {
                         HCK(hipMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout, pr.dev, nz * 4, pr.st));
                     } else {
@@ -4206,7 +4597,7 @@ public:
                     HCK(hipSetDevice(g.primary_gpu));
                 }
 #endif
-                HCK(hipGraphLaunch(ent->g_gpuexp[il - 1], st));
+                cg_launch(ent->g_gpuexp[il - 1], st);
 #if HY4_CUDA || HY4_HIP_PEERS
                 for (auto& pr : peer_runs) {
                     if (!pr.has_layer[il - 1]) continue;
@@ -4215,7 +4606,7 @@ public:
                 }
 #endif
             }
-            HCK(hipGraphLaunch(ent->g_tail_last, st));
+            cg_launch(ent->g_tail_last, st);
         } else {
             const size_t nz = (size_t)T * 1536;
             const int l_mid = engram_ready ? emeta.layers[1] : -1;
@@ -4223,11 +4614,11 @@ public:
             const float* hz_p = use_pack ? reinterpret_cast<const float*>(h_hyb_pack) : h_z;
             const int32_t* hidx_p = use_pack ? reinterpret_cast<const int32_t*>(h_hyb_pack + (size_t)T * 1536) : h_idx;
             const float* hw_p = use_pack ? reinterpret_cast<const float*>(h_hyb_pack + (size_t)T * 1552) : h_w;
-            HCK(hipGraphLaunch(ent->g_l0, st));
+            cg_launch(ent->g_l0, st);
             for (int il = 1; il < c.n_layers; ++il) {
                 if (engram_ready && il == 1) { double tq = now_s(); if (!engram_prep(tok_all, p0, T, err, tree)) return false; t_eng_prep += now_s() - tq; ++n_eng_dec; }
                 if (engram_ready && il == l_mid && !engram_prep_rest(err)) return false;
-                HCK(hipGraphLaunch(ent->g_pre[il - 1], st));
+                cg_launch(ent->g_pre[il - 1], st);
                 HCK(hipEventRecord(ev_hyb, st));
 #if HY4_CUDA || HY4_HIP_PEERS
                 for (size_t p = 0; p < peer_runs.size(); ++p) {
@@ -4250,7 +4641,7 @@ public:
                         HCK(hipMemcpyAsync(pr.idx, pr.h_idx, (size_t)T * 16 * 4, hipMemcpyHostToDevice, pr.st));
                         HCK(hipMemcpyAsync(pr.w, pr.h_w, (size_t)T * 16 * 4, hipMemcpyHostToDevice, pr.st));
                     }
-                    HCK(hipGraphLaunch(ent->g_peers[p][il - 1], pr.st));
+                    cg_launch(ent->g_peers[p][il - 1], pr.st);
                     if (pr.can_p2p) {
                         HCK(hipMemcpyPeerAsync(pr.d_zpeer0, g.primary_gpu, pr.zout, pr.dev, nz * 4, pr.st));
                     } else {
@@ -4260,7 +4651,7 @@ public:
                     HCK(hipSetDevice(g.primary_gpu));
                 }
 #endif
-                HCK(hipGraphLaunch(ent->g_gpuexp[il - 1], st));
+                cg_launch(ent->g_gpuexp[il - 1], st);
                 double t0 = now_s();
                 HCK(hipEventSynchronize(ev_hyb));
                 run_hybrid_miss_layer(il - 1, T, hz_p, hidx_p, hw_p);
@@ -4273,7 +4664,7 @@ public:
                 }
 #endif
             }
-            HCK(hipGraphLaunch(ent->g_tail_last, st));
+            cg_launch(ent->g_tail_last, st);
         }
         // Update host-side capture metadata for DFly2
         last_use_list = use_list;
@@ -4385,20 +4776,36 @@ public:
         const float* xs = x + (size_t)first * 4 * HID;
         { PS _q(this, "head_hc_mix"); hc_pre(xs, hfn, hsc, hbs, (const float*)tw("model.norm.weight"), 4, n, hfin, (float*)nullptr); }
         const TInfo& lm = ti("lm_head.weight");
+#if !HY4_CUDA
+        if (g.is_gguf && n >= 1 && n <= 8 && (lm.fmt == FMT_G_BF16 || lm.fmt == FMT_G_F16) && bf16_lds_gemv_on()) {
+            if (hipv2::sdot4::linear_sdot4_gguf(st, lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), nullptr, hfin, logits, n)) return;
+        }
+#endif
         linear_h(st, lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n);
     }
 };
 
-// Mandatory Rule-2 zero-env startup telemetry & kernel dispatch-hit proof (A7).
+// Mandatory Rule-2 zero-env startup telemetry & kernel dispatch-hit proof (A7 + Wave-B HIP v2).
 inline void emit_hy4_active_features(const Runner& r, int k_max) {
     const gq::HipArch arch = gq::hip_device_arch(r.g.primary_gpu);
     const gq::ArchTuning tun = gq::arch_tuning(arch);
     const int dec_lim = std::min(std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m), HY4_MOE_DEC_MAXM);
+#if !HY4_CUDA
+    const int sdot4_moe = (r.g.is_gguf && skd::moe_gguf_sdot4_ok() && skd::hipv2_sdot4_moe_enabled()) ? 1 : 0;
+    const int ksplit_on = (r.g.is_gguf && Runner::ksplit_gemv_on()) ? 1 : 0;
+    const int bf16_lds_on = (r.g.is_gguf && Runner::bf16_lds_gemv_on()) ? 1 : 0;
+    const int dev_chain_on = (k_max > 0 && (!getenv("HY4_HIP_V2_DEV_CHAIN") || atoi(getenv("HY4_HIP_V2_DEV_CHAIN")) != 0)) ? 1 : 0;
+    const int mla_q8_v2_on = r.kv_q8 ? 1 : 0;
+#else
+    const int sdot4_moe = 0, ksplit_on = 0, bf16_lds_on = 0, dev_chain_on = 0, mla_q8_v2_on = 0;
+#endif
     fprintf(stderr,
             "HY4_FLASH_ACTIVE_FEATURES backend=%s arch=%s uma=%d format=%s compact_wl=%d pf_moe_bm=%d "
-            "wmma128=%d wmma_idx=%d mla_q8_v2=%d "
+            "wmma128=%d wmma_idx=%d mla_q8_v2=%d ksplit_gemv=%d bf16_lds_gemv=%d sdot4_moe=%d "
+            "hip_graphs=%d suffix_sam=%d dfly_dev_chain=%d async_promo=%d engram_evpool=1 direct_io=1 "
+            "uma_noncoherent=%d expert_mask=%d "
             "fast_quant_inline=%d iq_lds=%d iq_lds_bytes=%d moe_dec_max_m=%d split_dec=%d q8_kv_auto=%d "
-            "q8_kv_tiled=%d kv_q8=%d k_max=%d trunk_q8=%d slot_guard=%d\n",
+            "q8_kv_tiled=%d kv_q8=%d k_max=%d trunk_q8=%d slot_guard=%d",
             HY4_CUDA ? "cuda" : "hip",
             gq::hip_arch_label(arch),
             gpu_is_uma(r.g.primary_gpu) ? 1 : 0,
@@ -4407,7 +4814,16 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
             tun.pf_moe_bm,
             (!HY4_CUDA && r.g.is_gguf) ? 1 : 0,
             (!HY4_CUDA) ? 1 : 0,
-            (!HY4_CUDA) ? 1 : 0,
+            mla_q8_v2_on,
+            ksplit_on,
+            bf16_lds_on,
+            sdot4_moe,
+            r.cuda_graph_on ? 1 : 0,
+            dev_chain_on,
+            dev_chain_on,
+            (r.total_vcache_nslots() > 0) ? 1 : 0,
+            r.g.uma_noncoherent_used ? 1 : 0,
+            r.g.expert_mask.active() ? 1 : 0,
             r.g.is_gguf ? 1 : 0,
             r.g.is_gguf ? 1 : 0,
             r.g.is_gguf ? (int)sizeof(gq::IqLdsCompact2K) : 0,
@@ -4419,6 +4835,8 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
             k_max,
             r.g.trunk_q8_active ? 1 : 0,
             r.g.gguf_slot_guard_active ? 1 : 0);
+    if (r.route_prior > 0.0f) fprintf(stderr, " route_prior=%.3f", r.route_prior);
+    fprintf(stderr, "\n");
 }
 
 inline void emit_hy4_dispatch_stats() {
@@ -4431,6 +4849,8 @@ inline void emit_hy4_dispatch_stats() {
             "iq_lds=%llu moe_dec_m1_4=%llu moe_dec_m5_8=%llu split_dec=%llu mla_fast_inline=%llu"
 #if !HY4_CUDA
             " wmma128_dense=%llu wmma128_moe=%llu rdna2_sdot4_pf=%llu wmma_idx=%llu mla_q8_v2=%llu"
+            " ksplit_gemv=%llu bf16_lds_gemv=%llu sdot4_moe_solo=%llu sdot4_moe_multi=%llu"
+            " hip_graph_replays=%llu suffix_sam=%llu dfly_dev_chain=%llu vc_promotes=%llu"
 #endif
             "\n",
             (unsigned long long)st.compact_wl_launches.load(std::memory_order_relaxed),
@@ -4447,7 +4867,15 @@ inline void emit_hy4_dispatch_stats() {
             (unsigned long long)v2.wmma128_moe_fp16.load(std::memory_order_relaxed),
             (unsigned long long)v2.rdna2_sdot4_prefill.load(std::memory_order_relaxed),
             (unsigned long long)v2.wmma_indexer_score.load(std::memory_order_relaxed),
-            (unsigned long long)v2.mla_q8_v2_attend.load(std::memory_order_relaxed)
+            (unsigned long long)v2.mla_q8_v2_attend.load(std::memory_order_relaxed),
+            (unsigned long long)v2.sdot4_ksplit_gemv.load(std::memory_order_relaxed),
+            (unsigned long long)v2.sdot4_dense_gemv.load(std::memory_order_relaxed),
+            (unsigned long long)v2.sdot4_moe_dedup_solo.load(std::memory_order_relaxed),
+            (unsigned long long)v2.sdot4_moe_dedup_multi.load(std::memory_order_relaxed),
+            (unsigned long long)v2.hip_graph_replays.load(std::memory_order_relaxed),
+            (unsigned long long)v2.suffix_sam_queries.load(std::memory_order_relaxed),
+            (unsigned long long)v2.dfly_dev_chain_steps.load(std::memory_order_relaxed),
+            (unsigned long long)v2.async_promo_swaps.load(std::memory_order_relaxed)
 #endif
             );
 }

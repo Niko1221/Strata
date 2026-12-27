@@ -17,6 +17,7 @@
 #include "strata/artifact/strata_layout.hpp"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/ssd_stream_scheduler.hpp"
+#include "strata/io/direct_io_queue.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "strata/quant/sk_codecs.hpp"
@@ -1310,16 +1311,14 @@ struct ColdStore {
         int pin = 0;       // > 0: needed by the wave being computed / in flight
         int io_active = 0; // > 0: reader thread currently writing into this slot
     };
-#ifdef _WIN32
-    HANDLE h = INVALID_HANDLE_VALUE;
-#else
-    int fd = -1;
-#endif
+    strata::io::DirectIoFile dio_file;
+    std::unique_ptr<strata::io::DirectIoQueue> dio_queue;
     int io_mode = 0;  // 0 = direct (O_DIRECT / FILE_FLAG_NO_BUFFERING), 1 = buffered, 2 = buffered + POSIX_FADV_DONTNEED
     size_t slot_bytes = 0;
     size_t sector_align = 4096;
     int nslots = 0;
     uint8_t* mem = nullptr;
+    size_t mem_bytes = 0;
     std::mutex slot_mu;
     std::vector<Slot> slots;
     std::unordered_map<int64_t, int> where;
@@ -1335,54 +1334,34 @@ struct ColdStore {
     }
 
     bool read_chunk(uint64_t off, uint8_t* dst, size_t len) {
-        size_t got = 0;
-#ifdef _WIN32
-        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (len == 0) return true;
+        const uint64_t fsz = dio_file.file_size();
+        const uint64_t rlen = (off < fsz) ? std::min<uint64_t>((uint64_t)len, fsz - off) : 0ull;
         bool ok = true;
-        while (got < len) {
-            OVERLAPPED ov{};
-            const uint64_t o = off + got;
-            ov.Offset = (DWORD)(o & 0xFFFFFFFFu);
-            ov.OffsetHigh = (DWORD)(o >> 32);
-            ov.hEvent = ev;
-            if (ev) ResetEvent(ev);
-            const DWORD chunk = (DWORD)((len - got) > (1u << 30) ? (1u << 30) : (len - got));
-            DWORD n = 0;
-            if (!ReadFile(h, dst + got, chunk, &n, &ov)) {
-                const DWORD le = GetLastError();
-                if (le == ERROR_IO_PENDING) {
-                    if (!GetOverlappedResult(h, &ov, &n, TRUE)) {
-                        if (GetLastError() == ERROR_HANDLE_EOF) break;
-                        ok = false;
-                        break;
-                    }
-                } else if (le == ERROR_HANDLE_EOF) {
-                    break;
-                } else {
-                    ok = false;
-                    break;
-                }
+        if (rlen > 0) {
+            if (dio_queue) {
+                std::atomic<int> left{1};
+                std::atomic<bool> bad{false};
+                strata::io::DirectIoQueue::Job j{};
+                j.file = &dio_file;
+                j.off = off;
+                j.len = rlen;
+                j.dst = dst;
+                const bool aligned = (off & (strata::io::kDirectAlign - 1)) == 0 &&
+                                     ((reinterpret_cast<uintptr_t>(dst) & (strata::io::kDirectAlign - 1)) == 0) &&
+                                     (rlen & (strata::io::kDirectAlign - 1)) == 0;
+                j.exact = !(io_mode == 0 && dio_file.direct_ok() && aligned);
+                j.left = &left;
+                j.bad = &bad;
+                dio_queue->push(&j, 1, false);
+                while (left.load(std::memory_order_acquire) > 0) dio_queue->wait_any(1000);
+                ok = !bad.load(std::memory_order_acquire);
+            } else {
+                ok = dio_file.pread_buffered(dst, off, rlen, io_mode == 2);
             }
-            if (n == 0) break;
-            got += (size_t)n;
         }
-        if (ev) CloseHandle(ev);
         if (!ok) { err.store(true); return false; }
-        if (got < len) std::memset(dst + got, 0, len - got);
-#else
-        while (got < len) {
-            const ssize_t n = ::pread(fd, dst + got, len - got, (off_t)(off + got));
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                err.store(true);
-                return false;
-            }
-            if (n == 0) break;
-            got += (size_t)n;
-        }
-        if (got < len) std::memset(dst + got, 0, len - got);
-        if (io_mode == 2) posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
-#endif
+        if (rlen < len) std::memset(dst + rlen, 0, len - (size_t)rlen);
         const int64_t t = now_ns();
         int64_t prev = last_done_ns.load(std::memory_order_relaxed);
         while (prev < t && !last_done_ns.compare_exchange_weak(prev, t, std::memory_order_relaxed)) {}
@@ -1395,18 +1374,24 @@ struct ColdStore {
         io_mode = mode;
 #ifdef _WIN32
         if (mode == 2) io_mode = 0;
-        DWORD fl = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | (io_mode == 0 ? FILE_FLAG_NO_BUFFERING : 0);
-        h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
-        if (h == INVALID_HANDLE_VALUE && io_mode == 0) {
-            std::fprintf(stderr, "[cpuexp] cold: FILE_FLAG_NO_BUFFERING open failed, using buffered overlapped reads\n");
-            io_mode = 1;
-            fl = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-            h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, fl, nullptr);
+#endif
+        if (!dio_file.open(path, io_mode == 0)) {
+            e = "cannot open " + path + " for cold reads";
+            return false;
         }
-        if (h == INVALID_HANDLE_VALUE) { e = "cannot open " + path + " for cold reads"; return false; }
-        {
+        if (io_mode == 0 && !dio_file.direct_ok()) {
+#ifdef _WIN32
+            std::fprintf(stderr, "[cpuexp] cold: DirectIoQueue unbuffered open unavailable, using buffered IOCP reads\n");
+            io_mode = 1;
+#else
+            std::fprintf(stderr, "[cpuexp] cold: DirectIoQueue O_DIRECT unavailable, using buffered reads + FADV_DONTNEED\n");
+            io_mode = 2;
+#endif
+        }
+#ifdef _WIN32
+        if (dio_file.direct_ok() && dio_file.direct_handle() != INVALID_HANDLE_VALUE) {
             FILE_STORAGE_INFO fsi{};
-            if (GetFileInformationByHandleEx(h, FileStorageInfo, &fsi, sizeof(fsi))) {
+            if (GetFileInformationByHandleEx(dio_file.direct_handle(), FileStorageInfo, &fsi, sizeof(fsi))) {
                 const size_t phys = fsi.PhysicalBytesPerSectorForPerformance ? (size_t)fsi.PhysicalBytesPerSectorForPerformance
                                                                              : (size_t)fsi.LogicalBytesPerSector;
                 sector_align = strata::platform::round_up_sector_alignment(phys);
@@ -1415,21 +1400,16 @@ struct ColdStore {
                 slot_bytes = (slot_bytes + sector_align - 1u) & ~(sector_align - 1u);
             }
         }
-        mem = (uint8_t*)VirtualAlloc(nullptr, slot_bytes * (size_t)nslots, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!mem) { CloseHandle(h); h = INVALID_HANDLE_VALUE; e = "cannot allocate the cold-expert cache"; return false; }
-#else
-        if (mode == 0) {
-            fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-            if (fd < 0) {
-                std::fprintf(stderr, "[cpuexp] cold: O_DIRECT open failed, using buffered reads + FADV_DONTNEED\n");
-                io_mode = 2;
-            }
-        }
-        if (fd < 0) fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) { e = "cannot open " + path + " for cold reads"; return false; }
-        if (posix_memalign((void**)&mem, 4096, slot_bytes * (size_t)nslots) != 0) { mem = nullptr; e = "cannot allocate the cold-expert cache"; return false; }
-        std::memset(mem, 0, slot_bytes * (size_t)nslots);
 #endif
+        mem_bytes = slot_bytes * (size_t)nslots;
+        mem = static_cast<uint8_t*>(strata::io::alloc_aligned(mem_bytes));
+        if (!mem) {
+            dio_file.close();
+            e = "cannot allocate the cold-expert cache";
+            return false;
+        }
+        std::memset(mem, 0, mem_bytes);
+        dio_queue = std::make_unique<strata::io::DirectIoQueue>(std::max(1, nreaders));
         slots.assign(nslots, Slot());
         sched.start(
             std::max(1, nreaders), nslots,
@@ -1519,13 +1499,9 @@ struct ColdStore {
 
     ~ColdStore() {
         sched.stop();
-#ifdef _WIN32
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        if (mem) VirtualFree(mem, 0, MEM_RELEASE);
-#else
-        if (fd >= 0) ::close(fd);
-        free(mem);
-#endif
+        dio_queue.reset();
+        dio_file.close();
+        if (mem) strata::io::free_aligned(mem, mem_bytes);
     }
 };
 

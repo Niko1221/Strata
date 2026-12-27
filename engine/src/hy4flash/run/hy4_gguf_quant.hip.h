@@ -1487,7 +1487,7 @@ __global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(int fmt, const uint
                                                               __half* __restrict__ qa, int M, int NH, int p0, float theta,
                                                               int tp_n, uint8_t tp_d0, uint8_t tp_d1, uint8_t tp_d2, uint8_t tp_d3,
                                                               uint8_t tp_d4, uint8_t tp_d5, uint8_t tp_d6, uint8_t tp_d7,
-                                                              const int* __restrict__ p0_dev) {
+                                                              const int* __restrict__ p0_dev, const uint8_t* __restrict__ tp_depth_dev = nullptr) {
     const int h = blockIdx.x, cb = blockIdx.y;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
     __shared__ float qs[MT][192];
@@ -1525,7 +1525,8 @@ __global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(int fmt, const uint
         const int m = idx >> 5, i = idx & 31;
         if (m >= M) continue;
         const float* qp = q_b + ((size_t)m * NH + h) * 256 + 192 + 2 * i;
-        const int rpos = (tp_n > 0) ? (p0_use + (int)tpd[m & 7]) : (p0_use + m);
+        const int d_use = tp_depth_dev ? (int)tp_depth_dev[m & 7] : (int)tpd[m & 7];
+        const int rpos = (tp_n > 0) ? (p0_use + d_use) : (p0_use + m);
         float o0, o1;
         gq_rope_pair(qp[0], qp[1], rpos, i, theta, o0, o1);
         *reinterpret_cast<__half2*>(qa + ((size_t)m * NH + h) * 576 + 512 + 2 * i) = __floats2half2_rn(o0, o1);
@@ -1579,17 +1580,17 @@ __global__ void __launch_bounds__(256) k_mla_vup_dec_gguf(int fmt, const uint8_t
 }
 
 inline void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* Wkb, const float* q_b, __half* qa, int M, int NH, int p0, float theta,
-                                 int tp_n = 0, const uint8_t* tp_d = nullptr, const int* p0_dev = nullptr) {
+                                 int tp_n = 0, const uint8_t* tp_d = nullptr, const int* p0_dev = nullptr, const uint8_t* tp_depth_dev = nullptr) {
     if (!is_gguf_fmt(fmt)) { fprintf(stderr, "mla_prep_q_dec_gguf: unsupported fmt %d\n", fmt); exit(2); }
     hip_turbo_stats().mla_fast_inline_hits.fetch_add(1, std::memory_order_relaxed);
     const uint8_t d0 = tp_d ? tp_d[0] : 0, d1 = tp_d ? tp_d[1] : 0, d2 = tp_d ? tp_d[2] : 0, d3 = tp_d ? tp_d[3] : 0;
     const uint8_t d4 = tp_d ? tp_d[4] : 0, d5 = tp_d ? tp_d[5] : 0, d6 = tp_d ? tp_d[6] : 0, d7 = tp_d ? tp_d[7] : 0;
     dim3 g(NH, 32);
-    if (M <= 1)      hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<1>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-    else if (M <= 2) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<2>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-    else if (M <= 4) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<4>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-    else if (M <= 6) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<6>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
-    else             hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<8>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev);
+    if (M <= 1)      hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<1>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+    else if (M <= 2) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<2>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+    else if (M <= 4) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<4>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+    else if (M <= 6) hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<6>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
+    else             hipLaunchKernelGGL((k_mla_prep_q_dec_gguf<8>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wkb, q_b, qa, M, NH, p0, theta, tp_n, d0, d1, d2, d3, d4, d5, d6, d7, p0_dev, tp_depth_dev);
 }
 
 inline void mla_vup_dec_gguf(hipStream_t s, int fmt, const void* Wvb, const __half* ctx, const float* gate, __half* o, int M, int NH) {
@@ -2528,6 +2529,54 @@ inline void dfly_cand_score_gguf(hipStream_t s, int fmt, const void* W, int K, c
     hip_turbo_stats().mla_fast_inline_hits.fetch_add(1, std::memory_order_relaxed);
     dim3 g((N + 7) / 8);
     hipLaunchKernelGGL(k_dfly_cand_score_gguf, g, dim3(256), 0, s, fmt, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing);
+}
+
+// Device-slot variant for Hy4DflyDevChain (0 host syncs between slots): reads j = *d_slot_j, skips when *d_done != 0.
+__global__ void __launch_bounds__(256) k_dfly_cand_score_gguf_dev(int fmt, const uint8_t* __restrict__ W, int K,
+                                                                   const int32_t* __restrict__ cand_all,
+                                                                   const int32_t* __restrict__ d_slot_j,
+                                                                   const int32_t* __restrict__ d_done,
+                                                                   const __half* __restrict__ h,
+                                                                   float* __restrict__ score, int N,
+                                                                   float scale, bool add_to_existing) {
+    if (d_done && *d_done != 0) return;
+    const int j = *d_slot_j;
+    if (j < 1) return;
+    const int32_t* cand = cand_all + (size_t)(j - 1) * N;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int k = blockIdx.x * 8 + wave;
+    if (k >= N) return;
+    const size_t rb = gguf_row_bytes(fmt, K);
+    const uint8_t* rp = W + (size_t)cand[k] * rb;
+    float acc = 0.f;
+    const int nsb = K >> 8;
+    for (int s = 0; s < nsb; ++s) {
+        float wf[8];
+        decode_8_f32_sw_fast(fmt, rp, s, lane, wf);
+        const uint4 hv = *reinterpret_cast<const uint4*>(h + s * 256 + lane * 8);
+        float x0, x1, x2, x3, x4, x5, x6, x7;
+        h2_unpack(hv.x, x0, x1); h2_unpack(hv.y, x2, x3);
+        h2_unpack(hv.z, x4, x5); h2_unpack(hv.w, x6, x7);
+        acc += wf[0] * x0 + wf[1] * x1 + wf[2] * x2 + wf[3] * x3 +
+               wf[4] * x4 + wf[5] * x5 + wf[6] * x6 + wf[7] * x7;
+    }
+    for (int i = nsb * 256 + lane; i < K; i += 32) {
+        acc += decode_elem_sw_fast(fmt, rp, i) * __half2float(h[i]);
+    }
+    for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor(acc, off);
+    if (lane == 0) {
+        if (add_to_existing) score[k] += scale * acc;
+        else score[k] = scale * acc;
+    }
+}
+
+inline void dfly_cand_score_gguf_dev(hipStream_t s, int fmt, const void* W, int K, const int32_t* cand_all,
+                                      const int32_t* d_slot_j, const int32_t* d_done,
+                                      const __half* h, float* score, int N, float scale = 1.0f, bool add_to_existing = false) {
+    if (!is_gguf_fmt(fmt)) { fprintf(stderr, "dfly_cand_score_gguf_dev: unsupported fmt %d\n", fmt); exit(2); }
+    hip_turbo_stats().mla_fast_inline_hits.fetch_add(1, std::memory_order_relaxed);
+    dim3 g((N + 7) / 8);
+    hipLaunchKernelGGL(k_dfly_cand_score_gguf_dev, g, dim3(256), 0, s, fmt, (const uint8_t*)W, K, cand_all, d_slot_j, d_done, h, score, N, scale, add_to_existing);
 }
 
 // =================================================================================================

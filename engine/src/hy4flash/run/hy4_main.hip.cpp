@@ -432,6 +432,12 @@ int main(int argc, char** argv) {
     SampleOpts cli_samp;
     int tail_skip_arg = 0;  // opt-in only (0 = OFF by default)
     int kv_resident_arg = -1;  // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
+    std::string expert_mask_path;  // opt-in --expert-mask <path>
+    float route_prior_arg = 0.0f;  // opt-in --route-prior <lambda> / STRATA_ROUTE_PRIOR (default 0.0f = OFF)
+    if (const char* rpe = getenv("STRATA_ROUTE_PRIOR")) {
+        const float v = (float)atof(rpe);
+        if (v > 0.0f) route_prior_arg = v;
+    }
     double vram_experts_gb = -1.0, ram_experts_gb = -1.0;
     std::string dump_dfly_batch, dump_dfly_out;
     int dump_dfly_gen = 384;
@@ -488,6 +494,16 @@ int main(int argc, char** argv) {
         else if (a == "--spec-tree") scfg.tree = atoi(nxt().c_str()) != 0;
         else if (a == "--spec-early") scfg.early_cut = (float)atof(nxt().c_str());
         else if (a == "--tail-skip") tail_skip_arg = atoi(nxt().c_str());
+        else if (a == "--expert-mask") expert_mask_path = nxt();
+        else if (a == "--route-prior") {
+            const float v = (float)atof(nxt().c_str());
+            if (v < 0.0f || !std::isfinite(v)) {
+                printf("ERR --route-prior must be finite and >= 0.0\n");
+                fflush(stdout);
+                return 2;
+            }
+            route_prior_arg = v;
+        }
         else if (a == "--temperature" || a == "--temp") cli_samp.temperature = (float)atof(nxt().c_str());
         else if (a == "--top-p") cli_samp.top_p = (float)atof(nxt().c_str());
         else if (a == "--top-k") cli_samp.top_k = atoi(nxt().c_str());
@@ -702,6 +718,8 @@ int main(int argc, char** argv) {
         so.ram_experts_gb = ram_experts_gb;
         so.kv_resident = kv_resident_arg;
         so.layer_split = layer_split;
+        so.expert_mask_path = expert_mask_path;
+        so.route_prior = route_prior_arg;
 #ifdef STRATA_HY4_DISTRIBUTED
         if (mpi_experts) {
             try {
@@ -786,6 +804,16 @@ int main(int argc, char** argv) {
     g.ram_experts_gb_cap = ram_experts_gb;
     g.layer_split_spec = layer_split;
     g.peer_devs = peer_devs;
+    if (!expert_mask_path.empty()) {
+        std::string merr;
+        if (!g.expert_mask.load_file(expert_mask_path, 41, 512, 16, merr)) {
+            fprintf(stderr, "expert-mask: %s\n", merr.c_str());
+            return 1;
+        }
+        fprintf(stderr, "[expert-mask] loaded %s: active=%lld masked=%lld (%.1f%%)\n",
+                expert_mask_path.c_str(), (long long)g.expert_mask.active_count(),
+                (long long)g.expert_mask.masked_count(), 100.0 * g.expert_mask.masked_fraction());
+    }
     double t_load0 = now_s();
     if (!load_gpu_model(g, model, true)) return 1;
     if (!dfly_override.empty()) {
@@ -828,6 +856,7 @@ int main(int argc, char** argv) {
     r.prof = prof;
     r.prof2 = prof2;
     r.tail_skip = tail_skip_arg;
+    r.route_prior = route_prior_arg;
     r.kv_resident_req = kv_resident_arg;
     const bool cli_draft_req = (draft == "dfly2" || draft == "dfly2.1" || draft == "mtp" || (!draft_model.empty() && draft != "off"));
     r.det_mix = det_flag || cli_draft_req;
