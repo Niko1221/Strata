@@ -56,8 +56,15 @@ class OrphanRecoveryTests(unittest.TestCase):
         else:
             os.environ[name] = previous
 
+    @staticmethod
+    def _state_address(socket_path, port=54321):
+        """The address `_read_state` accepts. POSIX: the derived socket path. Windows: a loopback
+        endpoint with a real port — the tcp:127.0.0.1:0 placeholder `_paths` returns there fails the
+        shape check. Nothing binds these ports; the tests only ever validate the address."""
+        return f"tcp:127.0.0.1:{port}" if runtime.WINDOWS else str(socket_path)
+
     def _write_state(self, *, token=TOKEN, host_pid=DEAD_PID):
-        state = {"schema_version": 1, "profile": PROFILE, "socket": str(self.socket_path),
+        state = {"schema_version": 1, "profile": PROFILE, "socket": self._state_address(self.socket_path),
                  "token": token, "host_pid": host_pid}
         lease = runtime._write_new(self.state_path, (json.dumps(state) + "\n").encode())
         runtime._unlock_file(lease)
@@ -227,7 +234,9 @@ class OrphanRecoveryTests(unittest.TestCase):
         self.assertTrue((procs_dir / "4321.json").exists(),
                         "the stale record belongs to end_leftovers, not to recovery")
 
-    # Proof 3: the control socket.
+    # Proof 3: the control socket — POSIX only. On Windows the endpoint is a loopback port chosen at
+    # bind time: there is no filesystem artifact, and recovery skips this proof by design.
+    @unittest.skipIf(runtime.WINDOWS, "the control-socket proof inspects a filesystem socket; Windows runs a loopback listener with no artifact")
     def test_a_live_control_listener_refuses(self):
         self._write_state()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -243,6 +252,7 @@ class OrphanRecoveryTests(unittest.TestCase):
             listener.close()
             Path(self.socket_path).unlink(missing_ok=True)
 
+    @unittest.skipIf(runtime.WINDOWS, "the control-socket proof inspects a filesystem socket; Windows runs a loopback listener with no artifact")
     def test_a_socket_path_that_is_not_a_socket_refuses(self):
         self._write_state()
         Path(self.socket_path).write_text("", encoding="utf-8")      # a plain file where the socket should be
@@ -344,7 +354,7 @@ class OrphanRecoveryTests(unittest.TestCase):
         self._write_state()
         twin_state, twin_socket, _ = runtime._paths("local-2")
         twin_token = "d" * 64
-        twin = {"schema_version": 1, "profile": "local-2", "socket": str(twin_socket),
+        twin = {"schema_version": 1, "profile": "local-2", "socket": self._state_address(twin_socket, 54322),
                 "token": twin_token, "host_pid": DEAD_PID}
         lease = runtime._write_new(twin_state, (json.dumps(twin) + "\n").encode())
         runtime._unlock_file(lease)

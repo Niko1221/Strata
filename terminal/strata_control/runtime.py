@@ -365,6 +365,10 @@ def _recover_stale(name: str, *, wait: float) -> bool:
         except (OSError, ValueError):
             child = None      # no valid ownership record: #4896 — the orphan path below proves the host is gone before anything moves
         if child is None:
+            if WINDOWS:                    # a file with an open handle cannot be renamed on Windows (WinError 32):
+                _unlock_file(descriptor)   # release the lease first, as the cleanup path below does. The ownership
+                os.close(descriptor)       # proof ran under it; the caller's lifecycle lock covers the move.
+                descriptor = -1
             _quarantine_orphan(name, state, state_path, socket_path)
             return True
         if not isinstance(child, dict) or child.get("host_token") != state["token"]:
