@@ -135,6 +135,17 @@ function leadingInstructionCount(messages) {
 export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = false, hy4 = false, hy41 = false, hy41TwoLevel = false } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
   const out = { ...body };
+  // Only the Strata-native tool descriptions. Manual already asks via
+  // strata-gate. Plan cannot escalate. A redundant workspace-write on an
+  // approved Write/Edit is rejected by upstream after the user's approval.
+  // Never rewrite generated arguments, permissions or approval decisions.
+  if (nativeAgent && Array.isArray(out.tools)) out.tools = out.tools.map(tool => {
+    const fn = tool?.function, schema = fn?.parameters;
+    if (!['write','edit'].includes(fn?.name) || !schema?.properties?.sandbox_permissions ||
+        schema.required?.includes('sandbox_permissions')) return tool;
+    const { sandbox_permissions, ...properties } = schema.properties;
+    return { ...tool, function:{ ...fn, parameters:{ ...schema, properties } } };
+  });
   const isHy41 = hy41 || /^hy4\.1-flash/i.test(String(out.model ?? ''));
   const isHy4 = hy4 || isHy41 || /^hy4-flash/i.test(String(out.model ?? ''));
   const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
@@ -294,13 +305,20 @@ export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
     req.on('data', c => chunks.push(c));
     req.on('error', () => res.destroy());
     req.on('end', () => {
+      const current = targetOf(key);
+      if ((typeof current === 'string' ? current : current?.baseUrl ?? null) !== base) {
+        res.writeHead(409, { 'content-type':'application/json' });
+        res.end(JSON.stringify({ error:'The model changed while preparing this request.' }));
+        return;
+      }
       let body = Buffer.concat(chunks);
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
       const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
       // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
-      if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || hy4 || hy41 || /hy4(?:\.1)?-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
+      const passthrough = nativeAgent && !key.includes('~');
+      if (!passthrough && req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || hy4 || hy41 || /hy4(?:\.1)?-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
         try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent, hy4, hy41, hy41TwoLevel }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.

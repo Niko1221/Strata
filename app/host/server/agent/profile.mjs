@@ -64,7 +64,9 @@ export const CONTEXT_PLUGIN = fileURLToPath(new URL('./plugins/strata-context.mj
 const WORKING_MEMORY_PLUGIN = fileURLToPath(new URL('./plugins/strata-working-memory.mjs', import.meta.url));
 const EDIT_RECOVERY_PLUGIN = fileURLToPath(new URL('./plugins/strata-edit-recovery.mjs', import.meta.url));
 export const MODELS_PLUGIN = fileURLToPath(new URL('./plugins/strata-models.mjs', import.meta.url));
+const RESULTS_PLUGIN = fileURLToPath(new URL('./plugins/strata-results.mjs', import.meta.url));
 const QUESTIONS_PLUGIN = fileURLToPath(new URL('./plugins/strata-questions.mjs', import.meta.url));
+const TOOL_ORIGIN_PLUGIN = fileURLToPath(new URL('./plugins/strata-tool-origin.mjs', import.meta.url));
 export const SEARCH_PLUGIN = fileURLToPath(new URL('./plugins/strata-search.mjs', import.meta.url));
 /** Per-chat session & workspace context propagation for shared stdio MCP bridges (memory, visual browser). */
 export const SESSION_CONTEXT_PLUGIN = fileURLToPath(new URL('./plugins/strata-session-context.mjs', import.meta.url));
@@ -381,7 +383,7 @@ export const UNUSED_ROWS = Object.freeze([
   'ui-settings-shell ui-settings-agent-loop ui-settings-subagent ui-settings-web-search ui-plan ui-user-questions ui-trajectory',
 ].flatMap(ids => ids.split(' ')));
 
-export function buildProfile({ local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null, cognitiveMemory = null }) {
+export function buildProfile({ guardLocal = false, efficiencyHook = null, workspaceHook = null, local = [], connections = [], gate = true, tools = NO_TOOLS_SETTINGS, skillsDir = null, proxyBase = null, searchMock = null, defaultLocalId = null, workingMemory = false, contextOptimizer = null, visualBrowser = null, cognitiveMemory = null }) {
   const providers = {};
   const env = {};
   const routes = [];
@@ -450,9 +452,15 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
       }],
     };
     addCompaction(route, inst.modelId, context, localOutputBudget(context));
-    slots = Math.max(slots, Number.isFinite(inst.slots) && inst.slots >= 1 ? Math.floor(inst.slots) : 1);
+    const capacity = Number.isSafeInteger(inst.slots) && inst.slots > 0 ? inst.slots : 1;
+    slots = Math.max(slots, capacity);
+    // A reloaded model can keep its URL and ID but have a new inference queue.
+    const fp = fingerprint(efficiencyHook ? [providers[route], capacity] : providers[route], env[keyEnv]);
     const shaped = addShaped(route, providers[route], inst.baseUrl, (isHy4Model || isHy41Model) ? { hy4: true, hy41: isHy41Model, ...(isHy41TwoLevel ? { hy41TwoLevel: true } : {}) } : null);
-    routes.push({ route, fp: fingerprint(providers[route], env[keyEnv]), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, drafter: inst.drafter ?? null, reasoningLoopRecovery: inst.reasoningLoopRecovery === true, ...(isHy41TwoLevel ? { hy41TwoLevel: true } : {}), ...(shaped ? { shaped } : {}) });
+    // Helper agents also use the default provider. Keep its original request
+    // body while routing through the same instance check as shaped turns.
+    if (guardLocal && shaped) providers[route].baseURL = `${proxyBase}/${route}/v1`;
+    routes.push({ route, fp, ...(efficiencyHook ? { slots: capacity } : {}), kind: 'local', connectionName: 'this computer', instanceId: inst.id, modelId: inst.modelId, arch: inst.arch ?? null, name: inst.label || inst.modelId, contextWindow: context, vision: !!inst.vision, drafter: inst.drafter ?? null, reasoningLoopRecovery: inst.reasoningLoopRecovery === true, ...(isHy41TwoLevel ? { hy41TwoLevel: true } : {}), ...(shaped ? { shaped } : {}) });
   });
 
   connections.forEach(conn => {
@@ -570,6 +578,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   /** The models a helper agent may be started on: the table the model-choice plugin and the Harness's allow-list are written from. */
   const subagentRoutes = routes.map(r => ({ provider: r.route, model: r.modelId, name: r.name, connection: r.connectionName, local: r.kind === 'local' }));
   const entries = [
+    ...(workspaceHook ? [{ insert: [{ id: 'strata-workspace', name: workspaceHook, config: {} }] }] : []),
     ...(defaultRoute ? [{ id: 'agent-default-model', name: '@deepseek-ai/dsh-agent-default-model', config: { provider: defaultRoute.route, model: defaultRoute.modelId } }] : []),
     { id: 'llm-pi-ai', name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers } },
     // The chat modes. Replacing the table also drops the Harness's own three presets: a chat is always in one of ours.
@@ -578,6 +587,14 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
     // Manual asks before a change runs, so the person sees one Approve/Deny card and nothing has happened yet.
     // Its web question names the search service the person chose (a keyed one only when its key is saved), and the person's switch skips the question.
     ...(gate ? [{ insert: [{ id: 'strata-gate', name: GATE_PLUGIN, config: { web: { provider: SEARCH_NAMES[keyed ?? 'builtin'], skipAsk: tools.webWithoutAsking === true }, blocked: tools.blockedFolders ?? [] } }] }] : []),
+    { insert: [{ id: 'strata-results', name: RESULTS_PLUGIN, config: {} }] },
+    ...(efficiencyHook ? [{ insert: [{ id: 'strata-efficiency', name: efficiencyHook, config: {
+      routes: routes.filter(r => r.kind === 'local').map(r => ({
+        route: r.route, window: r.contextWindow,
+        slots: r.slots,
+      })),
+      batch: !tools.off.has('files'), skills: !tools.off.has('skills'),
+    } }] }] : []),
     // Compaction decides from what the model server measured, and its summary requests always fit the window (plugins/strata-context.mjs).
     { insert: [{ id: 'strata-context', name: CONTEXT_PLUGIN, config: contextOptimizer?.enabled ? { contextOptimizer } : {} }] },
     ...(workingMemory ? [{ insert: [
@@ -612,7 +629,7 @@ export function buildProfile({ local = [], connections = [], gate = true, tools 
   // The approval gate's own settings are in it too (the blocked folders, the search service it names, whether web needs no question): the gate reads them once, when the
   // Harness starts, so a change in Settings -> Tools reaches the next message only if it restarts the Harness (SAFETY: a blocked folder was not enforced until the host restarted).
   const gateEntry = entries.find(e => e.insert?.some(x => x.id === 'strata-gate')) ?? null;
-  const toolsSignature = createHash('sha256').update(JSON.stringify([mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
+  const toolsSignature = createHash('sha256').update(JSON.stringify([workspaceHook, efficiencyHook, mcp, ownRows, webRows, entries.find(e => e.id === 'preset-standard'), gateEntry, env.STRATA_SEARCH_KEY ?? '', mcpEnv, ...(contextOptimizer?.enabled ? [contextOptimizer] : [])])).digest('hex').slice(0, 16);
   return { patch, env, routes, defaultRoute, signature, toolsSignature, shapeTargets, shapeTargetMeta, mcpSkipped };
 }
 

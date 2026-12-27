@@ -124,9 +124,9 @@ export class GatewayClient {
   }
 
   /** Answer one forwarded approval waterfall. `outcome` is `allowed-once`, `rejected`, or `next`. */
-  async answerEvent({ clientId, eventId, outcome }) {
+  async answerEvent({ clientId, eventId, outcome }, { signal } = {}) {
     const wire = outcome === 'next' ? { kind: 'next' } : { kind: 'result', value: outcome };
-    return this.rpc('$events/result', { clientId, eventId, outcome: wire });
+    return this.rpc('$events/result', { clientId, eventId, outcome: wire }, { signal });
   }
 
   /** True once close() was called: nothing opened on this client afterwards can deliver. */
@@ -153,10 +153,19 @@ export class GatewayClient {
       const url = `${this.#base.replace(/^http/, 'ws')}/api/remote.mux`;
       const ws = new WebSocket(url, { headers: { cookie: this.#cookie } });
       this.#ws = ws;
-      ws.onopen = () => { this.#wsReady = null; this.#onState('open'); resolve(); };
-      ws.onmessage = e => this.#onMessage(String(e.data));
+      ws.onopen = () => {
+        if (this.#ws !== ws || this.#closed) { ws.close(); reject(new GatewayError('closed', { code: 'gateway/closed' })); return; }
+        this.#wsReady = null;
+        // A subscriber may have requested a replacement while the previous
+        // socket was still closing, before its reconnect timer was scheduled.
+        for (const entry of this.#streams.values()) this.#sendOpen(entry);
+        this.#onState('open');
+        resolve();
+      };
+      ws.onmessage = e => { if (this.#ws === ws && !this.#closed) this.#onMessage(String(e.data)); };
       ws.onerror = () => { /* the close handler reports it */ };
       ws.onclose = () => {
+        if (this.#ws !== ws) { reject(new GatewayError('closed', { code: 'gateway/closed' })); return; }
         const wasReady = this.#wsReady;
         this.#wsReady = null;
         if (this.#ws === ws) this.#ws = null;
@@ -166,7 +175,7 @@ export class GatewayClient {
         // Streams are re-opened by a new socket; a dropped socket must not strand a follower.
         clearTimeout(this.#reconnectTimer);
         if (this.#streams.size) this.#reconnectTimer = setTimeout(() => {
-          this.#ensureSocket().then(() => { for (const s of this.#streams.values()) this.#sendOpen(s); }).catch(() => {
+          this.#ensureSocket().catch(() => {
             for (const s of [...this.#streams.values()]) s.onError?.(new GatewayError('the agent socket could not be re-opened', { code: 'gateway/socket' }));
           });
         }, 500);
@@ -176,7 +185,10 @@ export class GatewayClient {
   }
 
   #sendOpen(entry) {
-    if (entry.closed || this.#ws?.readyState !== 1) return;
+    // A new subscription can open the replacement socket before the reconnect
+    // timer fires. Each logical stream gets exactly one open on each socket.
+    if (entry.closed || this.#ws?.readyState !== 1 || entry.socket === this.#ws) return;
+    entry.socket = this.#ws;
     entry.opened = true;
     this.#ws.send(JSON.stringify({ type: 'open', streamId: entry.streamId, endpoint: entry.endpoint, payload: { args: entry.args } }));
   }

@@ -10,7 +10,7 @@
  * sent again as it grows (same id) and closed when text follows.
  */
 
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const SKIP_DIR = /^(?:\.|node_modules$|__pycache__$|\$)/;
@@ -49,42 +49,34 @@ export function isWithin(parent, child) {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
-/**
- * Who made which file when several chats work in one folder (#5008). A folder chosen for two chats is shared on purpose, but a
- * chat's list of "files this turn made" is private to that turn: a file another chat wrote must not be shown as this chat's work.
- * One registry is shared by the turns of a host. A turn `begin`s on its folder, `claim`s the files its own file tools wrote, and
- * `end`s. Turns that were running at the same time in the same folder are `overlapped`: for them the end-of-turn sweep reports only
- * files nobody else claimed AND that no overlapping turn could have written; since a script's output cannot be told apart, it is
- * left out for an overlapped turn rather than given to the wrong chat.
- */
+// A script has no per-file receipt. During concurrent turns suppress inferred
+// changes only within the shared subtree, even after the first turn has ended.
+// Explicit writes are reported directly, never used to attribute later rewrites.
+function canonical(path) {
+  try { return realpathSync.native(path); } catch { return resolve(path); }
+}
 export class FolderClaims {
-  #active = new Map();     // folder key -> Set(owner)
-  #overlap = new Map();    // folder key + owner -> true
-  #claims = new Map();     // folder key -> Map(rel path -> owner)
-  #key(root) { return same(resolve(String(root))); }
+  #turns = new Map();
   begin(root, owner) {
-    const k = this.#key(root);
-    const set = this.#active.get(k) ?? new Set();
-    const others = [...set].filter(o => o !== owner);
-    if (others.length) { for (const o of [...others, owner]) this.#overlap.set(`${k}|${o}`, true); }
-    set.add(owner); this.#active.set(k, set);
+    const path = canonical(root);
+    const shared = new Set();
+    for (const other of this.#turns.values()) {
+      const common = isWithin(path, other.path) ? other.path : isWithin(other.path, path) ? path : null;
+      if (common) {
+        other.shared.add(common);
+        shared.add(common);
+      }
+    }
+    this.#turns.set(owner, { path, shared });
   }
-  end(root, owner) {
-    const k = this.#key(root);
-    const set = this.#active.get(k);
-    if (!set) return;
-    set.delete(owner); this.#overlap.delete(`${k}|${owner}`);
-    if (!set.size) { this.#active.delete(k); this.#claims.delete(k); }
+  end(root, owner) { this.#turns.delete(owner); }
+  overlapped(root, owner, rel = '') {
+    const turn = this.#turns.get(owner);
+    if (!turn?.shared.size) return false;
+    const full = resolve(turn.path, rel);
+    for (const shared of turn.shared) if (isWithin(shared, full)) return true;
+    return false;
   }
-  claim(root, rel, owner) {
-    const k = this.#key(root);
-    if (!this.#active.has(k)) return;
-    const m = this.#claims.get(k) ?? new Map();
-    m.set(rel, owner); this.#claims.set(k, m);
-  }
-  ownerOf(root, rel) { return this.#claims.get(this.#key(root))?.get(rel) ?? null; }
-  /** True when another turn was running in this folder at any time during this owner's turn. */
-  overlapped(root, owner) { return this.#overlap.get(`${this.#key(root)}|${owner}`) === true; }
 }
 
 export class DeliverableTracker {
@@ -102,8 +94,9 @@ export class DeliverableTracker {
     // only the folders that lie inside the chat's folder matter for the search
     this.exclude = this.root ? [...exclude, ...forbid].filter(Boolean).map(p => resolve(p)).filter(p => p !== this.root && isWithin(this.root, p)) : [];
     this.startedAt = Date.now();
-    this.before = new Map();   // rel path -> { size, mtimeMs, lines|null }
-    this.sent = new Map();     // rel path -> signature of what was last reported
+    this.before = new Map();   // compact bytes, split only changed files into lines
+    this.bytes = 0;
+    this.outputs = new Map();
     this.truncated = false;
   }
 
@@ -115,7 +108,7 @@ export class DeliverableTracker {
     if (!this.root) return;
     const t0 = this.now(); let count = 0;
     const walk = dir => {
-      let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      let entries; try { entries = readdirSync(dir, { withFileTypes: true }); } catch { if (this.#snapshotting) this.snapshotTruncated = true; return; }
       for (const e of entries) {
         if (count >= MAX_FILES || this.now() - t0 > BUDGET_MS) { this.truncated = true; if (this.#snapshotting) this.snapshotTruncated = true; return; }
         const full = join(dir, e.name);
@@ -127,17 +120,32 @@ export class DeliverableTracker {
   }
 
   #read(full, size, type) {
-    if (!isTextual(type) || size > MAX_TEXT || this.bytes > MAX_TOTAL) return null;
-    try { const buf = readFileSync(full); if (buf.subarray(0, 2048).includes(0)) return null; this.bytes += buf.length; return linesOf(buf.toString('utf8')); } catch { return null; }
+    if (!isTextual(type) || size > MAX_TEXT || this.bytes + size > MAX_TOTAL) return null;
+    let fd;
+    try {
+      // Never let a concurrently growing log defeat the byte limit.
+      fd = openSync(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+      const buf = Buffer.allocUnsafeSlow(size);
+      let offset = 0;
+      while (offset < size) {
+        const n = readSync(fd, buf, offset, size - offset, offset);
+        if (!n) return null;
+        offset += n;
+      }
+      if (buf.subarray(0, 2048).includes(0)) return null;
+      this.bytes += size;
+      return buf;
+    } catch { return null; }
+    finally { if (fd !== undefined) closeSync(fd); }
   }
 
   /** Remember what the folder holds now. */
   snapshot() {
-    this.before.clear(); this.bytes = 0; this.startedAt = Date.now(); this.snapshotTruncated = false; this.#snapshotting = true;
+    this.outputs.clear(); this.before.clear(); this.bytes = 0; this.startedAt = Date.now(); this.snapshotTruncated = false; this.#snapshotting = true;
     this.#walk(full => {
       let st; try { st = statSync(full); } catch { return; }
       const rel = relative(this.root, full).split(sep).join('/');
-      this.before.set(rel, { size: st.size, mtimeMs: st.mtimeMs, lines: this.#read(full, st.size, fileType(rel)) });
+      this.before.set(rel, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, data: this.#read(full, st.size, fileType(rel)) });
     });
     this.#snapshotting = false;
   }
@@ -148,23 +156,52 @@ export class DeliverableTracker {
     const full = resolve(this.root, String(rawPath ?? ''));
     const rel = relative(this.root, full).split(sep).join('/');
     if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.split('/').some(seg => SKIP_DIR.test(seg)) || this.#excluded(dirname(full))) return null;
-    let st; try { st = statSync(full); } catch { return null; }
-    if (!st.isFile()) return null;
-    // A file this chat's own file tool wrote is this chat's, whoever else works in the folder (#5008).
-    if (explicit && this.claims && this.owner) this.claims.claim(this.root, rel, this.owner);
+    if (!explicit && this.claims?.overlapped(this.root, this.owner, rel)) return null;
+    let st;
+    try {
+      st = statSync(full);
+      if (!st.isFile()) return null;
+      // Directory walks already skip links. Explicit tool arguments can name
+      // a symlink or a linked ancestor that the walk never visited.
+      if (same(realpathSync.native(full)) !== same(resolve(canonical(this.root), rel))) return null;
+    } catch { return null; }
     const old = this.before.get(rel);
-    if (old && old.size === st.size && old.mtimeMs === st.mtimeMs) return null;
+    const unchanged = old?.size === st.size && old.mtimeMs === st.mtimeMs && old.ctimeMs === st.ctimeMs;
+    if (unchanged && (!explicit || !old.data)) return null;
     const type = fileType(rel);
-    this.bytes = this.bytes ?? 0;
-    const lines = this.#read(full, st.size, type);
+    this.bytes -= old?.data?.length ?? 0;
+    const data = this.#read(full, st.size, type);
+    this.before.set(rel, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, data });
+    if (data && old?.data?.equals(data)) return null;
+    const lines = data ? linesOf(data.toString('utf8')) : null;
     let added = null, removed = null;
-    if (lines) { const d = lineDelta(old?.lines ?? [], lines); added = d.added; removed = d.removed; if (old && !old.lines) { added = null; removed = null; } }
-    const sig = `${st.size}:${st.mtimeMs}`;
-    if (this.sent.get(rel) === sig) return null;
-    this.sent.set(rel, sig);
-    // the next change to this file is measured against what was just reported
-    this.before.set(rel, { size: st.size, mtimeMs: st.mtimeMs, lines });
-    return { type: 'deliverable', path: rel, abs: full, name: basename(rel), kind: type, status: old ? 'changed' : 'created', size: st.size, lines: lines ? lines.length : null, added, removed };
+    if (lines && (!old || old.data)) {
+      ({ added, removed } = lineDelta(old ? linesOf(old.data.toString('utf8')) : [], lines));
+    }
+    const file = { type: 'deliverable', path: rel, abs: full, name: basename(rel), kind: type, status: old ? 'changed' : 'created', size: st.size, lines: lines ? lines.length : null, added, removed };
+    const prior = this.outputs.get(rel);
+    if (prior) this.outputs.delete(rel); // Rewrites move to the end of the replay order.
+    this.outputs.set(rel, prior ? { ...file, status: prior.status,
+      added: (prior.added ?? 0) + (added ?? 0), removed: (prior.removed ?? 0) + (removed ?? 0) } : file);
+    return file;
+  }
+
+  // A later tool may remove a temporary output or replace it with a directory
+  // or link. Keep historical steps, but never offer the stale file as a result.
+  withdrawn() {
+    const gone = [];
+    if (!this.outputs.size) return gone;
+    const root = canonical(this.root);
+    for (const [path, { abs }] of this.outputs) {
+      try {
+        if (same(realpathSync.native(abs)) === same(resolve(root, path)) && statSync(abs).isFile()) continue;
+      } catch (e) {
+        if (!['ENOENT', 'ENOTDIR', 'ELOOP'].includes(e.code)) continue;
+      }
+      this.outputs.delete(path);
+      gone.push({ type: 'deliverable-removed', path, abs });
+    }
+    return gone;
   }
 
   /**
@@ -173,6 +210,7 @@ export class DeliverableTracker {
    * MAX_FILES files or BUDGET_MS) never turns the rest of the folder into "new files" (the 308 CUDA headers of the QA report).
    */
   sweep() {
+    if (!this.root || this.claims?.overlapped(this.root, this.owner)) return [];
     const out = [];
     const since = this.startedAt - START_SLACK_MS;
     this.#walk(full => {
@@ -181,12 +219,8 @@ export class DeliverableTracker {
       const fresh = st.mtimeMs >= since || (!this.snapshotTruncated && (st.birthtimeMs || 0) >= since);
       if (!fresh) return;
       const rel = relative(this.root, full).split(sep).join('/');
-      if (this.claims && this.owner) {
-        // Another chat's file tool wrote it: not ours. Written by a script while another chat was working in the same folder: nobody can say whose it is.
-        const by = this.claims.ownerOf(this.root, rel);
-        if (by && by !== this.owner) return;
-        if (!by && this.claims.overlapped(this.root, this.owner)) return;
-      }
+      const prev = this.before.get(rel);
+      if (prev?.size === st.size && prev.mtimeMs === st.mtimeMs && prev.ctimeMs === st.ctimeMs) return;
       const d = this.check(rel); if (d) out.push(d);
     });
     return out;
@@ -211,14 +245,15 @@ const count = (n, [one, many]) => `${n === 1 ? 'a' : n} ${n === 1 ? one : many}`
 
 /** "Ran 2 commands, read a file +225 -0" */
 export function groupLine(counts, added, removed) {
-  const parts = ORDER.filter(k => counts[k] > 0);
+  const parts = ORDER.filter(k => counts[k] > 0).map((k, i) => `${VERB[k][i === 0 ? 0 : 1]} ${count(counts[k], NOUN[k])}`);
+  if (counts.failed) parts.push(`${counts.failed} failed`);
   if (!parts.length) return '';
-  const text = parts.map((k, i) => `${VERB[k][i === 0 ? 0 : 1]} ${count(counts[k], NOUN[k])}`).join(', ');
+  const text = parts.join(', ');
   return (added || removed) ? `${text} +${added ?? 0} −${removed ?? 0}` : text;
 }
 
 export class ActivityGroups {
-  constructor({ emit, tracker = null }) { this.emit = emit; this.tracker = tracker; this.seq = 0; this.current = null; this.seen = new Set(); }
+  constructor({ emit }) { this.emit = emit; this.seq = 0; this.current = null; this.seen = new Set(); }
   #open() { if (!this.current) this.current = { id: `g${++this.seq}`, counts: {}, files: new Map(), added: 0, removed: 0, tools: 0 }; return this.current; }
   #send(closed) {
     const g = this.current; if (!g) return;
@@ -230,10 +265,21 @@ export class ActivityGroups {
     if (!tool || !['done', 'error', 'denied'].includes(tool.state)) return;
     if (tool.name === 'todo_write' || tool.name === 'present' || tool.name === 'mcp__strata-memory__memory_remember') return;
     if ((tool.name === 'read' || tool.name === 'read_image') && /[/\\]chat-(?:uploads?|photos?|images?)[/\\]/i.test(String(tool.args?.file_path ?? tool.args?.path ?? ''))) return;
+    if (tool.superseded) {
+      // Only a successful retry of the same call can supersede an error. Historical groups remain chronological.
+      if (this.current?.failures?.delete(tool.id)) {
+        if (!--this.current.counts.failed) delete this.current.counts.failed;
+        this.#send(false);
+      }
+      return;
+    }
     if (this.seen.has(tool.id)) { if (deliverable) this.#file(deliverable, true); return; }
     this.seen.add(tool.id);
     if (tool.state === 'denied') return;
-    const g = this.#open(); const kind = KIND_OF(tool.name);
+    const g = this.#open();
+    // A failed write is never evidence that a file was edited, even if a different call did succeed.
+    const kind = tool.state === 'error' ? 'failed' : KIND_OF(tool.name);
+    if (kind === 'failed') (g.failures ??= new Set()).add(tool.id);
     g.counts[kind] = (g.counts[kind] ?? 0) + 1; g.tools += 1;
     if (deliverable) this.#file(deliverable, false);
     this.#send(false);
@@ -245,7 +291,9 @@ export class ActivityGroups {
     if (resend) this.#send(false);
   }
   /** A file a script made: part of the group it was made in, without counting a tool. */
-  addFile(d) { this.#file(d, true); }
+  // The closing frame publishes all script outputs at once. Sending a growing
+  // file array for every entry makes large builds quadratic.
+  addFile(d) { this.#file(d, false); }
   /** Assistant text ends the group. */
   text() { if (this.current) { this.#send(true); this.current = null; } }
   end() { this.text(); }

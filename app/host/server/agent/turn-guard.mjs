@@ -37,6 +37,7 @@ const NOTES = {
   'no-progress': 'The assistant went several steps without a new result, so Strata stopped this run. The work is kept. Say “continue” with the next step.',
   'repeated-thinking': 'The assistant kept repeating the same reasoning, so Strata stopped this run. Say “continue” with the next step.',
   'recovery-limit': 'Strata stopped after two attempts to recover the reply. Any work already finished is kept. Say “continue” to go on.',
+  'goal-stalled': 'I paused this goal after repeated identical reads. Give me a new direction or resume when the input changes.',
   'goal-failures': 'This goal kept running into the same errors, so I paused it. Look at the last steps, fix what is in the way, then resume the goal.',
 };
 export const GUARD_NOTES = Object.freeze({ ...NOTES });
@@ -213,6 +214,12 @@ export class GoalGuard {
     const id = tool.id ?? tool.callId;
     if (!done || id === undefined || this.seen.has(id)) return this.reason;
     this.seen.add(id);
+    if (tool.state === 'done' && /^(?:read|read_file|grep|glob|list_dir|web_search)$/i.test(tool.name) && tool.args) {
+      const read = tool.name + JSON.stringify(tool.args);
+      this.identical = this.lastRead === read ? this.identical + 1 : 1;
+      this.lastRead = read;
+      if (this.identical >= 12) return this.#fire('goal-stalled');
+    } else this.lastRead = null;
     if (tool.state === 'denied') return this.reason;
     if (tool.state !== 'error') { this.failedInARow = 0; return this.reason; }
     this.failedInARow += 1; this.failedTotal += 1;

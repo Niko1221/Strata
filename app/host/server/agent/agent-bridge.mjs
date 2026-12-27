@@ -14,17 +14,23 @@
  *   - it never implements Stop by killing the Harness (that would cancel every other chat);
  *   - it never holds a secret outside the environment of the agent process it starts.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { openSessionOwnership } from './session-ownership.mjs';
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { saveCheckpoint, workspaceState } from './update-checkpoint.mjs';
+import { conversationHandoff } from './handoff.mjs';
+import { approvalVersion } from './approval-version.mjs';
+import { setArchived } from './strata-runtime.mjs';
 import { GatewayClient } from './gateway-client.mjs';
-import { HarnessProcess, resolveHarness, redact, stopStaleAgent, settleStaleAgent } from './harness-runtime.mjs';
+import { HarnessProcess, resolveHarness, redact, stopStaleAgent, settleStaleAgent, confirmedOffline } from './harness-runtime.mjs';
 import { StatusReporter } from './status.mjs';
 import { buildProfile, routeFor, MODE_PRESETS, modeOf, effortOf, localOutputBudget, compactionThreshold } from './profile.mjs';
-import { TurnProjector, parseArguments as parseArgs, baselineItems } from './events.mjs';
+import { TurnProjector, parseArguments as parseArgs } from './events.mjs';
+import { followSession } from './session-follow.mjs';
+import { requestReceipts } from './request-receipts.mjs';
 import { ChildProjector } from './children.mjs';
 import { nearestBudget } from './llm-shape.mjs';
 import { DeliverableTracker, ActivityGroups, FolderClaims } from './deliverables.mjs';
@@ -68,7 +74,7 @@ export class AgentUnavailable extends Error {
 export function plainAgentFailure(raw) {
   const text = String(raw ?? '');
   if (/did not print its address|exited during start|could not start|ECONNREFUSED.*127\.0\.0\.1|refused the launch token|socket/i.test(text)) return 'The coding assistant could not start. Try again. If it keeps happening, close and reopen Strata.';
-  if (/process stopped|lost the session stream|stream did not open|session stream/i.test(text)) return 'The coding assistant stopped unexpectedly, so this answer is incomplete. Send your message again.';
+  if (/process stopped|lost the session stream|stream did not open|session stream/i.test(text)) return 'The coding assistant stopped unexpectedly. The answer is incomplete. Check your workspace before repeating an action.';
   if (/did not accept the message/i.test(text)) return 'The coding assistant did not take this message. Send it again in a moment.';
   return text;
 }
@@ -158,23 +164,26 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
  * @param {string} [options.nodePath]                   the Node runtime that runs the Harness
  * @param {(line:string)=>void} [options.log]
  */
-export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000, jobSettleGraceMs = 1_500 }) {
+export function createAgentBridge({ dataDir, lifecycle = () => null, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000, jobSettleGraceMs = 1_500 }) {
   const boundedRpc = (runtime, method, args, signal = null) => {
     const deadline = AbortSignal.timeout(controlRpcMs);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
     return beforeAbort(() => runtime.gw.rpc(method, args, { signal: bounded }), bounded);
   };
   const root = join(dataDir, 'agent');
+  const receipts = requestReceipts(root, log);
   const home = join(root, 'home');
   const checkpointDir = join(root, 'update-checkpoints', randomUUID());
   const pauseMarker = join(checkpointDir, 'paused');
   let updatePaused = false;
   let preparation;
-  function allowWork() {
+  let maintenance = null;
+  function allowWork(chatId) {
+    if (chatId && lifecycle()?.block(chatId)) throw new AgentUnavailable('Restore this conversation before continuing.', 'chat-inactive');
+    ownership.ready();
     if (updatePaused) throw new AgentUnavailable('Agent work is paused for a Strata update. If no update is running, choose Resume agents in the chat toolbar, or restart Strata.', 'update-paused');
   }
-  const sessionsFile = join(root, 'sessions.json');
-  mkdirSync(root, { recursive: true });
+  mkdirSync(root, { recursive: true, mode: 0o700 });
   /** Which chat's file tools wrote which file, for chats that share a folder (#5008). */
   const folderClaims = new FolderClaims();
 
@@ -190,16 +199,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     return { forbid, exclude };
   }
 
-  /** chatId -> { sessionId, cwd, createdAt } */
-  let sessionMap = {};
-  if (existsSync(sessionsFile)) {
-    try { sessionMap = JSON.parse(readFileSync(sessionsFile, 'utf8')) ?? {}; } catch { sessionMap = {}; }
-  }
-  const persist = () => {
-    const temp = `${sessionsFile}.${randomUUID()}.tmp`;
-    writeFileSync(temp, JSON.stringify(sessionMap, null, 2));
-    renameSync(temp, sessionsFile);
-  };
+  const ownership = openSessionOwnership(root, log);
+  const sessionMap = ownership.active;
 
   /** @type {{hp:HarnessProcess, gw:GatewayClient, profile:object, clientId:string|null, generation:number, events:object}|null} */
   let rt = null;
@@ -213,7 +214,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   const queueView = chatId => (queues.get(chatId) ?? []).map(({ id, text, at, deliverAt }) => ({ id, text, at, deliverAt }));
   const pending = new Map();       // `${sessionId}:${callId}` -> { eventId, sessionId, callId, at }
   const questions = new Map();     // `${sessionId}:${callId}` -> the agent's own question waiting for the person: { eventId, sessionId, callId, items, at, clientId } (#4244)
-  const chatOfSession = sessionId => Object.keys(sessionMap).find(id => sessionMap[id]?.sessionId === sessionId) ?? null;
+  const chatOfSession = ownership.currentOwner;
   const idleWaiters = new Set();
   const MAX_RETAINED_LAST = 4;
   const lastLru = [];
@@ -222,8 +223,11 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     last.content = '';
     last.reasoning = '';
     last.cards = [];
+    last.files = [];
     last.followUps = [];
+    last.boundaries = [];
     last.closingNotes = [];
+    last.contextNotes = [];
     last.evicted = true;
   }
   function noteRetainedLast(chatId) {
@@ -244,31 +248,30 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   let idleReapTimer = null;
   const clearIdleReap = () => { if (idleReapTimer) { clearTimeout(idleReapTimer); idleReapTimer = null; } };
   const hasActiveWakeWatches = () => [...chats.values()].some(c => c.wake && c.wake.active !== false);
-  const hasActiveIdleHelpers = () => [...chats.values()].some(c => c.idleHelpers && [...c.idleHelpers.values()].some(h => !h.done));
+  const activeIdleHelpers = c => [...(c?.idleHelpers?.values() ?? [])].filter(h => !h.done);
+  const busy = c => c.turn || c.holding || c.helperAdmissions?.size || activeIdleHelpers(c).length;
 
   const chat = id => { let c = chats.get(id); if (!c) { c = { id, turn: null, route: null, routeGeneration: -1, openJobs: new BackgroundJobTracker() }; chats.set(id, c); } return c; };
   // A cancel with no confirmation may leave work running on the old session.
   // Keep its durable history and seed the next request from the visible chat.
   function retireSession(c, sessionId) {
     if (sessionMap[c.id]?.sessionId !== sessionId) return;
-    delete sessionMap[c.id];
     c.route = null;
-    try { persist(); } catch (e) { log(`agent · could not save the retired session mapping: ${e.message}`); }
+    try { ownership.retire(c.id, sessionId); } catch (e) { log(`agent · could not save the retired session mapping: ${e.message}`); }
   }
   const interruptChild = (runtime, parentSessionId, childSessionId) =>
     boundedRpc(runtime, 'subagents/interruptByParent', { childSessionId, parentSessionId, mode: 'continuable' });
   const activeTurns = () => [...chats.values()].filter(c => c.turn).length;
   // A restart of the Harness waits for every chat that works on the running one: a turn, and also a chat that already holds the running Harness
   // (c.holding: from the moment ensureRuntime handed it over until the chat's turn exists) but is not a turn yet, which a restart would close under it.
-  const busyChats = () => [...chats.values()].filter(c => c.turn || c.holding).length;
+  const busyChats = () => [...chats.values()].filter(busy).length;
   function canReapRuntime() {
     return !!rt && !starting && !preparation
       && busyChats() === 0
       && [...chats.values()].every(c => !c.starting)
       && pending.size === 0
       && questions.size === 0
-      && !hasActiveWakeWatches()
-      && !hasActiveIdleHelpers();
+      && !hasActiveWakeWatches();
   }
   function scheduleIdleReap() {
     clearIdleReap();
@@ -314,12 +317,19 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   function buildProfileNow() {
     const toolSettings = tools();
     const optimizer = contextOptimizer();
+    const candidate = harnessInfo();
+    const workspaceHook = !startRuntimeImpl && candidate.strata?.capabilities.includes('workspace-ipc') && env.STRATA_AGENT_LAZY_TRACKING !== '0'
+      ? join(candidate.dir, 'strata', 'workspace.mjs') : null;
     const profile = buildProfile({
-      local: localInstances(), connections: connections(), gate, tools: toolSettings, skillsDir: skillsDir(),
+      efficiencyHook: !startRuntimeImpl && candidate.strata?.capabilities.includes('local-efficiency') && env.STRATA_AGENT_EFFICIENCY !== '0'
+        ? join(candidate.dir, 'strata', 'efficiency.mjs') : null,
+      workspaceHook,
+      guardLocal: forwardAlways, local: localInstances(), connections: connections(), gate, tools: toolSettings, skillsDir: skillsDir(),
       proxyBase, searchMock, defaultLocalId: defaultLocalId(), workingMemory: env.STRATA_AGENT_WORKING_MEMORY !== '0', contextOptimizer: optimizer,
       visualBrowser: typeof visualBrowser === 'function' ? visualBrowser() : visualBrowser,
       cognitiveMemory: typeof cognitiveMemory === 'function' ? cognitiveMemory() : cognitiveMemory,
     });
+    profile.lazyTracking = !!workspaceHook;
     profile.optimizerKey = optimizer?.enabled ? JSON.stringify(optimizer) : null;
     shapeTargets = profile.shapeTargets ?? {};
     shapeTargetMeta = profile.shapeTargetMeta ?? {};
@@ -329,9 +339,13 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     return profile;
   }
   const llmTarget = key => {
-    const base = shapeTargets[key] ?? null;
+    // A status read builds a prospective profile. Only the running profile identifies the worker an in-flight call or helper was created for.
+    const profile = rt?.profile;
+    const base = !/^strata-local(?:-|~|$)/.test(key) ? (profile?.shapeTargets ?? shapeTargets)[key] ?? null
+      : profile ? activeLocalTarget(profile, key, localInstances()) : null;
     if (!base) return null;
-    const meta = shapeTargetMeta[key];
+    // Hy4.1 keeps its own thinking levels ('low', the two-level template) through the forwarding endpoint.
+    const meta = (profile?.shapeTargetMeta ?? shapeTargetMeta)[key];
     return meta ? { baseUrl: base, ...meta } : base;
   };
   /** TOOLCALL-B: replies whose tool call could not run, as the forwarding endpoint read them, until a turn takes one (tool-fix.mjs). */
@@ -346,14 +360,16 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
   /** The capability state the app shows. Never carries a token or a key. */
   function status() {
+    const sessionHealth = ownership.health();
+    if (!sessionHealth.ok) return { state: 'error', sessionHealth, code: sessionHealth.code, reason: sessionHealth.message, paused: updatePaused };
     const h = harnessInfo();
-    if (!h.ok) return { state: 'unavailable', reason: 'The coding assistant isn’t installed on this computer yet. Chat works without it.', detail: h.reason, code: 'component-missing', paused: updatePaused };
+    if (!h.ok) return { state: 'unavailable', sessionHealth, reason: 'The coding assistant isn’t installed on this computer yet. Chat works without it.', detail: h.reason, code: 'component-missing', paused: updatePaused };
     const profile = buildProfileNow();
     return {
       state: rt?.hp.running ? 'ready' : starting ? 'starting' : lastError ? 'error' : 'idle',
       reason: lastError ? plainAgentFailure(lastError) === lastError ? 'The coding assistant could not start. Try again.' : plainAgentFailure(lastError) : null,
       detail: lastError ?? null,
-      harness: { version: h.version },
+      harness: { version: h.version, ...(h.strata && { name: 'Strata Harness', release: h.strata.version, protocol: h.strata.protocol }) }, sessionHealth,
       runtime: rt?.hp.running ? { pid: rt.hp.pid, generation: rt.generation } : null,
       routes: profile.routes.map(({ route, kind, modelId, name, contextWindow }) => ({ route, kind, modelId, name, contextWindow })),
       // tool servers that could not be wired (a name the rule does not allow, no program or address): the chat says so
@@ -375,11 +391,19 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     writeFileSync(patchFile, profile.patch);
     const workdir = join(root, 'run');
     const hp = new HarnessProcess({
+      beforeTool: !profile.lazyTracking ? null : id => {
+        if (rt?.hp !== hp) return;
+        const turn = chats.get(chatOfSession(id))?.turn ?? [...chats.values()].find(c => c.turn?.children.has(id))?.turn;
+        if (turn?.runtime.hp === hp && !turn.finished) turn.trackFiles();
+      },
       harness: h, home, patchFile, cwd: workdir, env: { ...profile.env, STRATA_UPDATE_PAUSE_FILE: pauseMarker }, nodePath, logFile: join(root, 'harness.log'), pidFile: join(root, 'harness.pid'),
       onExit: exit => {
         log(`agent · the Harness process exited (code ${exit.code})`);
         if (rt?.hp === hp) { lastError = 'The agent process stopped.'; rt = null; }
-        for (const c of chats.values()) if (c.turn?.runtime.hp === hp) c.turn.abortFromRuntime('The agent process stopped before this turn finished.');
+        for (const c of chats.values()) {
+          if (c.turn?.runtime.hp === hp) c.turn.abortFromRuntime('The agent process stopped before this turn finished.');
+          for (const h of activeIdleHelpers(c)) if (h.hp === hp) h.close();
+        }
       },
     });
     const info = await hp.start({ timeoutMs: startTimeoutMs });
@@ -391,6 +415,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       onItem: value => onHostEvent(next, value),
       onError: e => log(`agent · event stream: ${redact(e.message, Object.values(profile.env))}`),
     });
+    try { await lifecycle()?.connected((method, args) => boundedRpc(next, method, args)); }
+    catch (e) { next.events.close(); gw.close(); await hp.stop(); throw e; }
     rt = next;
     lastError = null;
     scheduleIdleReap();
@@ -402,13 +428,15 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   async function engineSpeedOf(route, projector) {
     const inst = localInstances().find(i => i.id === route.instanceId);
     if (!inst) return null;
-    return turnEngineSpeed({ baseUrl: inst.baseUrl, key: inst.key, since: projector.startedAt, attempts: projector.streams.size, timeoutMs: 800 });
+    return turnEngineSpeed({ baseUrl: inst.baseUrl, key: inst.key, since: projector.startedAt, attempts: projector.streams.size,
+      expectedTokens: projector.usageSeen ? projector.tokensOut : undefined, timeoutMs: 800 });
   }
 
   /** Make sure a runtime exists that knows the route this turn needs. */
   async function ensureRuntime(choice, signal) {
     for (;;) {
       allowWork();
+      if (maintenance) { await maintenance.catch(() => {}); continue; }
       signal?.throwIfAborted();
       if (starting) { await starting.catch(() => {}); continue; }
       const profile = buildProfileNow();
@@ -443,12 +471,43 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     }
   }
 
+  function answerProposal(runtime, entry, outcome = 'rejected') {
+    return runtime.gw.answerEvent({ clientId: entry.clientId, eventId: entry.eventId, outcome },
+      { signal: AbortSignal.timeout(controlRpcMs) });
+  }
+
   function onHostEvent(runtime, value) {
+    if (runtime !== rt) return;
     if (value.type === 'ready') { runtime.clientId = value.clientId; return; }
     if (value.type === 'waterfall' && value.event === 'approval/request') {
       const r = value.request ?? {};
-      if (!r.callId) return;
-      pending.set(`${value.agentId}:${r.callId}`, { eventId: value.eventId, sessionId: value.agentId, callId: r.callId, tool: r.toolName, reason: r.reason ?? null, at: Date.now(), clientId: runtime.clientId });
+      if (!r.callId || !r.toolName) {
+        void answerProposal(runtime, { eventId: value.eventId, clientId: runtime.clientId }).catch(() => {});
+        return;
+      }
+      const key = `${value.agentId}:${r.callId}`;
+      const previous = pending.get(key);
+      if (previous && previous.eventId === value.eventId && previous.generation === runtime.generation) {
+        // The gateway re-delivers a waiting event under a new client after
+        // reconnect. Keep the original question, timestamp and file stamp.
+        previous.clientId = runtime.clientId;
+        return;
+      }
+      const chatId = chatOfSession(value.agentId) ?? [...chats.values()].find(c => c.turn?.children.has(value.agentId))?.id;
+      const turn = chats.get(chatId)?.turn;
+      const entry = { eventId: value.eventId, sessionId: value.agentId, callId: r.callId, tool: r.toolName,
+        reason: r.reason ?? null, at: Date.now(), clientId: runtime.clientId, generation: runtime.generation, requestId: turn?.requestId };
+      // The helper's waterfall can arrive before its parent announces it. Bind
+      // that case to the live child projector when the person answers.
+      const cardId = turn?.sessionId === value.agentId ? r.callId : key;
+      const evidence = turn?.approvals.get(cardId);
+      if (previous || (evidence?.eventId && evidence.eventId !== value.eventId)
+        || (chatId && (!turn || turn.stopping || turn.finished || turn.mode === 'plan'))) {
+        void answerProposal(runtime, entry).catch(() => {});
+        return;
+      }
+      if (evidence) evidence.eventId = value.eventId;
+      pending.set(key, entry);
     } else if (value.type === 'waterfall' && value.event === 'user-questions/request') {
       // An interactive chat can answer both its own questions and its helpers' questions.
       const r = value.request ?? {};
@@ -474,22 +533,27 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   }
 
   async function sessionFor(c, cwd, runtime, { vision, onWait = () => {}, signal } = {}) {
+    ownership.ready();
+    // A force-quit can skip a scheduled run's final detach. Never pass its
+    // previous day's agent context or approvals into the next invocation.
+    if (c.id.startsWith('task:') && sessionMap[c.id]) ownership.release(c.id, ownership.owned(c.id));
     let known = sessionMap[c.id];
     // The chat's folder changed: the agent's working folder and sandbox are fixed when its session starts, so the chat gets a new session
     // in the new folder (the earlier conversation is carried into its first message, as for any fresh session).
-    if (known && cwd && known.cwd && resolve(known.cwd) !== resolve(cwd)) { delete sessionMap[c.id]; persist(); known = null; }
+    if (known && cwd && (!known.cwd || resolve(known.cwd) !== resolve(cwd))) { ownership.retire(c.id); known = null; }
     // The model gained picture reading since this session was created: start a fresh Harness session so read_image sees the new image capability
     // (the earlier conversation is carried into its first message, as for any fresh session).
-    if (known && known.vision === false && vision === true) { delete sessionMap[c.id]; persist(); known = null; }
+    if (known && known.vision === false && vision === true) { ownership.retire(c.id); known = null; }
     if (known) {
-      if (typeof vision === 'boolean' && known.vision !== vision) { sessionMap[c.id] = { ...known, vision }; persist(); }
+      if (typeof vision === 'boolean' && known.vision !== vision) ownership.update(c.id, { vision });
       return { sessionId: known.sessionId, fresh: false };
     }
-    const created = await createSessionWhenReady(() => boundedRpc(runtime, 'session/create', { request: { cwd } }, signal), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, onWait, cancelled: () => signal?.aborted });
+    c.route = null;
+    const reservation = ownership.reserve(c.id, cwd, vision);
+    const created = await createSessionWhenReady(() => boundedRpc(runtime, 'session/create', { request: { cwd, sessionId: reservation.sessionId } }, signal), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, onWait, cancelled: () => signal?.aborted });
     signal?.throwIfAborted();
     if (!created) return null;
-    sessionMap[c.id] = { sessionId: created.sessionId, cwd, ...(typeof vision === 'boolean' ? { vision } : {}), createdAt: new Date().toISOString() };
-    persist();
+    ownership.activate(c.id, reservation, created.sessionId);
     return { sessionId: created.sessionId, fresh: true };
   }
 
@@ -500,6 +564,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
    */
   async function applyMode(runtime, sessionId, mode, signal) {
     const want = MODE_PRESETS[mode].key;
+    await verifyManualGate(runtime, sessionId, mode, signal);
     const read = async () => {
       const r = await boundedRpc(runtime, 'session/projections', { request: { sessionId, keys: ['permissions'] } }, signal);
       return r?.values?.permissions?.currentValue ?? null;
@@ -521,7 +586,10 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       throw new AgentUnavailable(`Strata could not set this chat to ${MODE_PRESETS[mode].name} mode, so nothing ran. Try again.`, 'mode-unavailable', e.message);
     }
-    // Manual leaves the sandbox open and relies on the Strata gate to ask first. Without the gate it must not start.
+  }
+
+  // Verify before /permission can open the sandbox, including on a running turn.
+  async function verifyManualGate(runtime, sessionId, mode, signal) {
     if (mode === 'manual' && !runtime.gateChecked) {
       try {
         const probe = await boundedRpc(runtime, 'commands/execute', { agentId: sessionId, line: '/strata-gate', submittedAttachments: [] }, signal);
@@ -533,28 +601,74 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     }
   }
 
+  const duplicateRequest = () => new AgentUnavailable('This message was already submitted. Reopen this chat to check the result before sending a new message.', 'request-duplicate');
+  function reserveRequest(chatId, requestId, signal) {
+    allowWork(chatId);
+    const c = chat(chatId);
+    if (c.turn || c.starting || c.modeChanging || c.admission) throw new AgentUnavailable('This chat is still working. Stop it or wait for it to finish.', 'turn-active');
+    let admission;
+    try { admission = receipts.reserve(chatId, requestId); }
+    catch (e) { throw new AgentUnavailable('Could not save this request. Check local storage before trying again.', 'request-storage', e.message); }
+    if (!admission) throw duplicateRequest();
+    // A remote capability probe can yield before runTurn. Another request
+    // must not take its attachments or replace its recovery journal then.
+    const ready = deferred();
+    const pending = c.admission = {
+      requestId, ready, signal, probing: true,
+      proceed() {
+        if (c.admission !== pending || updatePaused || c.turn || c.starting || c.modeChanging) return false;
+        pending.probing = false;
+        return true;
+      },
+      take(id, request) {
+        if (c.admission !== pending) return null;
+        const receipt = admission.take(id, request);
+        if (receipt) { c.admission = null; ready.resolve(true); }
+        return receipt;
+      },
+      finishCommand(state) {
+        if (c.admission !== pending) return;
+        c.admission = null;
+        admission.finishCommand(state);
+        ready.resolve(false);
+      },
+    };
+    return pending;
+  }
+
   /**
    * Run one agent turn for a Strata chat and stream it as frames.
    * `signal` means the client went away: the turn keeps running (that is not Stop).
    */
   async function runTurn(options) {
-    allowWork();
+    allowWork(options.chatId);
     const c = chat(options.chatId);
-    if (c.turn || c.starting) throw new AgentUnavailable('This chat is still working. Stop it or wait for it to finish.', 'turn-active');
+    if (c.turn || c.starting || c.modeChanging) throw new AgentUnavailable('This chat is still working. Stop it or wait for it to finish.', 'turn-active');
     // From here until the Harness has the prompt, Stop has no session to cancel; it cancels the start.
+    const requestId = options.requestId ?? `req-${randomUUID()}`;
+    const admission = options.admission ?? reserveRequest(c.id, requestId);
+    const receipt = admission.take(c.id, requestId);
+    if (!receipt) throw duplicateRequest();
     clearIdleReap();
-    c.starting = true; c.startAbort = new AbortController(); c.startFinished = deferred();
+    c.starting = true; c.startRequestId = requestId; c.startAbort = new AbortController(); c.startFinished = deferred();
+    c.attachReady = deferred();
+    c.startAttached = () => !options.signal?.aborted;
     // Our own turn follows the session from here: the idle watch for a turn the Harness starts by itself ends, and arms again when this one ends.
     c.wake?.close(); c.wake = null;
     if (c.last) { evictLastPayload(c.last); const li = lastLru.indexOf(c.id); if (li >= 0) lastLru.splice(li, 1); }
     c.wakeOptions = { workspacePath: options.workspacePath, choice: options.choice ?? null, mode: options.mode ?? null, thinking: options.thinking ?? null, thinkingBudget: options.thinkingBudget ?? 0 };
-    try { return await runTurnInner(c, options); }
+    try { return await runTurnInner(c, { ...options, requestId, receipt }); }
     catch (e) {
       if (!c.startAbort.signal.aborted) throw e;
       options.onFrame({ type: 'done', finishReason: 'aborted', cancelled: true, usageSource: 'unavailable' });
       return { cancelled: true };
     } finally {
+      if (c.turn?.requestId !== requestId) receipt.finish(c.startAbort.signal.aborted ? 'cancelled' : 'interrupted');
+      c.attachReady.resolve(null);
+      c.attachReady = null;
+      c.startAttached = null;
       c.starting = false;
+      c.startRequestId = undefined;
       c.startAbort = null;
       if (c.holding) { c.holding = false; notifyIdle(); } else scheduleIdleReap();
       c.startFinished.resolve();
@@ -566,7 +680,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
    * a completion notice that carries no request id of ours). It is taken over like any turn, with nothing to send: the page is told (`onWake`) and attaches to it, or reads it when it ends.
    */
   async function startWakeTurn(c, seq) {
-    if (updatePaused || c.turn || c.starting || !c.wakeOptions) return;
+    if (updatePaused || lifecycle()?.block(c.id) || c.turn || c.starting || !c.wakeOptions) return;
     clearIdleReap();
     c.starting = true; c.startAbort = new AbortController(); c.startFinished = deferred();
     try { await runTurnInner(c, { ...c.wakeOptions, chatId: c.id, message: '', onFrame: () => {}, requestId: `wake-${randomUUID()}`, adopt: { seq } }); }
@@ -601,23 +715,32 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   }
   function armWake(c, runtime, sessionId, after) {
     c.wake?.close();
-    if (updatePaused) return;
+    if (updatePaused || lifecycle()?.block(c.id)) return;
     // `after`: the last event our turn saw, so a turn that began before the watch's first snapshot still wakes the chat (#6070 review)
     const watch = watchForWake({ gw: runtime.gw, sessionId, after, settleGraceMs: jobSettleGraceMs, onJobEvent: event => { c.openJobs?.observe(event); }, hasOpenJobs: () => Boolean(c.openJobs?.hasOpen), onWake: seq => { c.wake = null; void startWakeTurn(c, seq); }, onJobSettled: event => { c.wake = null; void startSettledJobTurn(c, event); }, onClose: () => { if (c.wake === watch) { c.wake = null; scheduleIdleReap(); } } });
     c.wake = watch;
   }
 
-  async function runTurnInner(c, { chatId, message, workspacePath, choice = null, mode = null, history = [], onFrame, requestId = `req-${randomUUID()}`, signal, goal = null, thinking = null, thinkingBudget = 0, images = [], planTask = null, planRun = null, researchTopic = null, adopt = null, wakeOrigin = false }) {
+  async function runTurnInner(c, { chatId, message, workspacePath, choice = null, mode = null, history = [], historySinceAgent = [], memoriesUsed, historyOmitted, interludeOmitted, onFrame, onDetachedFrame, requestId, receipt, signal, goal = null, thinking = null, thinkingBudget = 0, images = [], planTask = null, planRun = null, researchTopic = null, adopt = null, wakeOrigin = false }) {
     // FIX-APP A6: every page that follows this turn is a subscriber: the one that started it and each one that takes it over (a second window on the same chat, a page that reloaded).
     // They all get every frame from the moment they joined; a page that leaves (its connection closed) drops out alone. Before, a page that took the turn over replaced the one
     // that had it, so the other window got nothing but the heartbeat until the turn ended (soak 11-18: the "stuck chats" whose frames had gone to the driver's page check).
     // A turn the agent started by itself (adopt or settled-job wake) has nobody to begin with.
+    // The first subscriber owns checkpointing. Promote exactly one follower when it leaves.
     const isWakeTurn = Boolean(adopt || wakeOrigin);
-    const subscribers = new Set(); if (!isWakeTurn) subscribers.add(onFrame);
+    const subscribers = new Set(); if (!isWakeTurn && !signal?.aborted) subscribers.add(onFrame);
     const isAttached = () => subscribers.size > 0;
+    function detach(page) {
+      const owner = subscribers.values().next().value;
+      if (!subscribers.delete(page) || owner !== page) return;
+      for (const next of subscribers) {
+        try { next({ type: 'turn-owner', requestId }); break; }
+        catch { subscribers.delete(next); }
+      }
+    }
     // A research run gathers first; what the assistant writes while gathering is notes, not the answer, so it is not shown.
     let hideDeltas = !!researchTopic;
-    signal?.addEventListener('abort', () => { subscribers.delete(onFrame); }, { once: true });
+    signal?.addEventListener('abort', () => detach(onFrame), { once: true });
     // What the assistant itself wrote in this run (not our own step lines): a plan turn reads its plan from it, a step reads its summary.
     const written = { all: '', step: '', reasoning: '' };
     const progress = new ProgressGuard();
@@ -637,12 +760,32 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     let terminal = null;
     // The turn guard (turn-guard.mjs): counts failing searches, searches, plan rewrites and a nearly full context. Set up once the route is known.
     let guard = null;
-    const toPage = (page, frame) => { try { page(frame); } catch { subscribers.delete(page); } };
-    const raw = frame => { if (frame.type === 'done' || frame.type === 'error') terminal = frame; for (const page of [...subscribers]) toPage(page, frame); };
+    const toPage = (page, frame) => { try { page(frame); } catch { detach(page); } };
+    const boundaries = [];
+    const raw = frame => {
+      if (frame.type === 'done' || frame.type === 'error') terminal = frame;
+      if (frame.type === 'agent-follow-up' || (frame.type === 'queued-message' && frame.state === 'delivered')) {
+        boundaries.push({ ...frame.message, offset: written.all.length, reasoningOffset: written.reasoning.length });
+      }
+      if (!subscribers.has(onFrame)) onDetachedFrame?.(frame);
+      for (const page of [...subscribers]) toPage(page, frame);
+    };
     // What the turn made (files) and compact activity lines (notes-split-agent8.md): derived from the cards the turn already sends.
     const tracker = new DeliverableTracker(workspacePath, { ...trackerFolders(), claims: folderClaims, owner: chatId });
     let toolsRan = false;   // a turn that ran no tool wrote nothing, so there is nothing to look for at its end
-    try { tracker.snapshot(); } catch { /* a folder that cannot be read has no deliverables */ }
+    let tracked = false;
+    function trackFiles() {
+      if (tracked) return;
+      try { tracker.snapshot(); tracked = true; } catch { /* an inaccessible workspace has no deliverables */ }
+    }
+    function toolOutput(tool) {
+      if (!tracked || !['done', 'error'].includes(tool?.state)) return null;
+      if (['read', 'read_image', 'glob', 'grep', 'web_fetch', 'web_search', 'read_batch', 'find_tools', 'result_range'].includes(tool.name)) return null;
+      toolsRan = true;
+      if (tool.state !== 'done' || !['write', 'edit'].includes(tool.name)) return null;
+      try { return tracker.check(tool.args?.file_path ?? tool.args?.path, { explicit: true }); }
+      catch { return null; }
+    }
     const groups = new ActivityGroups({ emit: raw });
     const skills = new SkillsUsed({ emit: raw, info: skillInfoFrom(skillsDir()) });
     const emit = frame => {
@@ -651,12 +794,21 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       if (frame.own) { const { own, ...rest } = frame; frame = rest; }
       if (frame.type === 'delta' && frame.text) groups.text();
       if (frame.type === 'agent-tool' && frame.tool) {
+        if (frame.tool.state === 'proposed') {
+          const key = randomUUID();
+          frame.tool.approvalKey = key;
+          const tool = frame.tool;
+          const source = approvalSource(turn, tool.id);
+          if (source?.record.card === tool) {
+            const eventId = pending.get(`${source.sessionId}:${source.callId}`)?.eventId;
+            turn.approvals.set(tool.id, { key, tool, source, eventId, revision: turn.policyRevision,
+              version: approvalVersion(workspacePath, tool), signature: approvalSignature(tool) });
+          }
+        } else turn.approvals.delete(frame.tool.id);
         // A tool card: an earlier reply's marker is no longer this turn's last word, and a call that runs starts the correction count again.
         fix.since = Date.now();
         if (['running', 'done', 'error'].includes(frame.tool.state)) fix.count = 0;
-        if (['done', 'error'].includes(frame.tool.state) && !['read', 'read_image', 'glob', 'grep', 'web_fetch', 'web_search'].includes(frame.tool.name)) toolsRan = true;
-        let made = null;
-        if (frame.tool.state === 'done' && (frame.tool.name === 'write' || frame.tool.name === 'edit')) { try { made = tracker.check(frame.tool.args?.file_path ?? frame.tool.args?.path, { explicit: true }); } catch { made = null; } }
+        const made = toolOutput(frame.tool);
         raw(frame);
         if (made) raw(made);
         if (guard) trip(guard.card(frame.tool));
@@ -669,12 +821,15 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // What the assistant is doing right now, one small frame (status.mjs). Cleared before the final frame of the turn.
     const reporter = new StatusReporter({ emit });
 
+    const queuedAt = Date.now();
     emit({ type: 'queued', requestId });
     reporter.set({ phase: 'starting', code: 'starting', text: 'Starting…' });
     const setupSignal = AbortSignal.any([c.startAbort.signal, AbortSignal.timeout(startTimeoutMs + sessionReadyMs + controlRpcMs)]);
-    const readySignal = signal ? AbortSignal.any([setupSignal, signal]) : setupSignal;
-    const { rt: runtime, route } = await beforeAbort(() => ensureRuntime(choice, readySignal), readySignal);
+    // A window can reload during a cold launch. Only Stop or the deadline
+    // cancels setup. The original socket's signal just removes its subscriber.
+    const { rt: runtime, route } = await beforeAbort(() => ensureRuntime(choice, setupSignal), setupSignal);
     setupSignal.throwIfAborted();
+    if (!runtime.profile.lazyTracking || adopt) trackFiles();
     c.holding = true;   // this chat now works on `runtime`: a restart of the Harness waits for it (busyChats); cleared when its turn exists or the start ends (runTurn)
     const made = await beforeAbort(() => sessionFor(c, workspacePath, runtime, {
       vision: route.vision,
@@ -682,6 +837,14 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       onWait: () => reporter.set({ phase: 'starting', code: 'assistant-starting', text: 'Starting the assistant…' }),
     }), setupSignal);
     const { sessionId, fresh } = made ?? {};
+    // Plain Chat bypasses the agent. Carry just that gap when returning to an existing
+    // Harness session. IDs, rather than matching prose, distinguish identical replies.
+    const through = sessionMap[chatId]?.plainThrough;
+    const offset = through ? historySinceAgent.findIndex(m => m?.id === through) + 1 : 0;
+    const carried = fresh ? history : historySinceAgent.slice(offset);
+    const omitted = fresh ? historyOmitted : offset ? 0 : interludeOmitted;
+    let handoff = conversationHandoff(carried, message, omitted);
+    const contextNotes = [];
     const cancelled = () => { reporter.clear(); emit({ type: 'done', finishReason: 'aborted', cancelled: true, tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0, model: route.name, contextMax: route.contextWindow }); return { cancelled: true }; };
     if (!made) return cancelled();
 
@@ -709,14 +872,14 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       try {
         try { await select(level); } catch (e) { if (!level || e.code === 'session/not-found' || agentUnreachable(e)) throw e; await select(null); }
       } catch (e) {
-        if (e.code === 'session/not-found') { delete sessionMap[c.id]; persist(); }
+        if (e.code === 'session/not-found') ownership.retire(c.id, sessionId);
         throw new AgentUnavailable(`The coding assistant could not use ${route.name}. Pick the model again and retry.`, 'model-unavailable', e.message);
       }
       c.route = wanted; c.routeGeneration = runtime.generation; c.vision = !!route.vision;
     }
 
-    // The chat's permission mode is read once, here, for this whole turn. A change the user makes while the
-    // turn runs applies to the next one, so a running turn never sees its permissions move under it.
+    // Start in the requested mode. Later changes must go through setMode,
+    // including the policy revision and the pending question checks.
     const appliedMode = planTask ? 'plan' : modeOf(mode);
     if (!adopt) await applyMode(runtime, sessionId, appliedMode, setupSignal);
     setupSignal.throwIfAborted();
@@ -725,7 +888,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // that fits once the older messages are a summary is sent after a summary; one that can never fit is not sent, and the person is told
     // plainly and offered the two ways out. Whatever cannot be counted goes through: the Harness recovers from a refusal by itself.
     if (!goal && !adopt && route.kind === 'local') {
-      const fit = await beforeAbort(() => fitCheck({ runtime, route, sessionId, fresh, history, message }).catch(() => null), setupSignal);
+      const fit = await beforeAbort(() => fitCheck({ runtime, route, sessionId, fresh, carried: handoff.prompt, message }).catch(() => null), setupSignal);
+      if (fit?.dropHistory) handoff = conversationHandoff(carried, message, omitted, true);
       if (fit?.action === 'too-large') {
         reporter.clear();
         const values = [grouped(fit.tokens), grouped(fit.window)];
@@ -742,24 +906,27 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     }
 
     setupSignal.throwIfAborted();
-    allowWork();
+    allowWork(chatId);
     const projector = new TurnProjector({ policy: MODE_PRESETS[appliedMode].approval, window: route.contextWindow, catchUp: true });
+    projector.queuedAt = queuedAt;
     // #4981: a goal gets its own guard (failing calls pause it); the per-turn search and rewrite limits would stop a long goal
     guard = goal ? new GoalGuard() : new TurnGuard({ plan: !!planTask });
     projector.onStatus = update => { if (!turn?.parentOpen && turn?.children.size && [...turn.children.values()].some(h => !h.done) && update.phase === 'waiting') return; reporter.set(update); };
     const turn = {
-      sessionId, projector, route, runtime, requestId, live: !!adopt, lastSeq: adopt ? adopt.seq - 1 : -1,
+      sessionId, projector, route, runtime, requestId, workspacePath, history, isAttached, trackFiles,
+      live: !!adopt, lastSeq: adopt ? adopt.seq - 1 : -1,
       ended: deferred(), follow: null, snapshot: deferred(), finished: false, prompted: false, stopBeforePrompt: false,
       abortFromRuntime: reason => finishTurn(reason), finish: failure => finishTurn(failure),
       // Helper agents (subagents) the Harness started for this chat, and the state of the run around them.
       children: new Map(), subagentCalls: new Map(), parentOpen: false, stopping: false, settleTimer: null, mode: appliedMode,
+      approvals: new Map(), policyRevision: 0, planning: !!planTask, publishControl: raw,
       pendingSteers: new Map(), steerAdmissions: new Set(), followUps: [],
       plan: null, advancing: false, goalRun: false, lastActivity: Date.now(), heard: Date.now(), engineMark: null, watchdog: null,
       research: researchTopic ? { phase: 'gather', nudged: false, waitingStart: false } : null, wake: isWakeTurn, fix,
     };
     c.turn = turn; c.holding = false;
     turn.updateSnapshot = () => ({
-      sessionId, requestId, mode: appliedMode, finished: turn.finished, stopping: turn.stopping,
+      sessionId, requestId, mode: turn.mode, finished: turn.finished, stopping: turn.stopping,
       text: written.all, reasoning: written.reasoning,
       followUps: turn.followUps, helpers: [...turn.children.values()].map(child => child.cp.agent())
     });
@@ -783,8 +950,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       // FIX-APP A6: the newcomer is one more subscriber (the page that has the turn keeps it); the catch-up goes to the newcomer only, then it gets the live frames with the others.
       let alive = true;   // a page whose connection fails during the catch-up never joins
       const newcomer = frame => { if (!alive) return; try { onFrame(frame); } catch { alive = false; } };
-      newcomer({ type: 'start', model: route.name, contextMax: route.contextWindow, demo: false, remoteModel: route.kind === 'api', agent: true, mode: appliedMode, sessionId, requestId, skills: [], resumed: true, ...(planTask ? { planning: true } : {}) });
-      newcomer({ type: 'resync', content: hideDeltas ? '' : written.all, reasoning: written.reasoning });
+      newcomer({ type: 'start', model: route.name, contextMax: route.contextWindow, demo: false, remoteModel: route.kind === 'api', agent: true, mode: turn.mode, sessionId, requestId, skills: [], resumed: true, follower: isAttached(), ...(planTask ? { planning: true } : {}) });
+      newcomer({ type: 'resync', deliverables: [...tracker.outputs.values()], content: hideDeltas ? '' : written.all, reasoning: written.reasoning, ...(boundaries.length ? { followUps: boundaries } : {}) });
+      for (const frame of contextNotes) newcomer(frame);
       for (const message of turn.followUps) newcomer({ type: 'agent-follow-up', message });
       for (const t of projector.tools.values()) if (t.card) newcomer({ type: 'agent-tool', tool: t.card });
       for (const child of turn.children.values()) {
@@ -792,10 +960,11 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         for (const entry of child.cp.tools.values()) if (entry.asked) newcomer({ type: 'agent-tool', tool: entry.card });
       }
       for (const q of questions.values()) if (q.chatId === chatId) newcomer({ type: 'agent-question', callId: q.callId, questions: q.items, agentName: q.agentName });
-      if (!alive) return;
+      if (!alive || again?.aborted) return;
       subscribers.add(onFrame);
-      again?.addEventListener('abort', () => { subscribers.delete(onFrame); }, { once: true });
+      again?.addEventListener('abort', () => detach(onFrame), { once: true });
     };
+    c.attachReady?.resolve(turn);
     /**
      * A turn must always end. If the Harness sends nothing at all for a while (a tool that never returns, a model server that went
      * quiet, a lost event) the turn is stopped and ended with a plain message instead of showing "thinking" forever. A running tool gets
@@ -847,9 +1016,16 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     async function finishTurn(failure) {
       if (turn.finished) return;
       turn.finished = true;
+      // The pinned gateway acknowledges receipt of cancel before any work
+      // stops. Only durable terminal events confirm that each writer ended.
+      if (turn.stopping && !failure && turn.prompted &&
+          (!turn.endObserved || [...turn.children.values()].some(child => !child.confirmedEnd))) {
+        retireSession(c, sessionId);
+        failure = 'The assistant or a helper did not confirm that it stopped. Check the workspace before repeating an action.';
+      }
       turn.snapshot.resolve();
       for (const [k, v] of questions) if (v.chatId === chatId) { questions.delete(k); emit({ type: 'agent-question-end', callId: v.callId }); }
-      for (const [k, v] of pending) if (v.sessionId === sessionId) pending.delete(k);
+      for (const [k, v] of pending) if (v.sessionId === sessionId || turn.children.has(v.sessionId)) pending.delete(k);
       clearTimeout(turn.settleTimer);
       clearTimeout(turn.stopDeadline);
       clearTimeout(turn.loopCancelTimer);
@@ -864,7 +1040,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       if (turn.stopping && !failure) projector.ended = turn.guard ? { kind: 'completed' } : { kind: 'aborted', reason: { kind: 'user' } };
       reporter.clear();
       const extra = [];
-      try { if (toolsRan) for (const d of tracker.sweep()) { emit(d); groups.addFile(d); } } catch { /* never blocks the end of a turn */ }
+      for (const gone of tracker.withdrawn()) emit(gone);
+      try { if (toolsRan && tracked) for (const d of tracker.sweep()) { emit(d); groups.addFile(d); } } catch { /* never blocks the end of a turn */ }
       if (workspacePath) folderClaims.end(workspacePath, chatId);
       groups.end();
       if (researchTopic && !failure && !turn.stopping) { const sources = parseSources(written.all); if (sources.length) extra.push({ type: 'research', topic: researchTopic, sources }); }
@@ -898,6 +1075,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       // The answer speed of a turn on this computer is the engine's own (tokens it produced over its decode time, as the Monitor shows it).
       const engine = !failure && route.kind === 'local' ? await engineSpeedOf(route, projector) : null;
       const frames = failure ? [{ type: 'error', message: plainAgentFailure(failure), details: failure, code: 'AGENT_STOPPED' }] : projector.finish({ model: route.name, contextMax: route.contextWindow, engine });
+      Object.assign(frames.at(-1), projector.accounting({ children: turn.children.values(), recoveryPrompts }));
       if (!failure && emptyCompletion && !turn.stopping) {
         const key = GUARD_NOTES[projector.tools.size > 0 ? 'work-only' : 'empty'];
         Object.assign(frames.at(-1), { message: key, key, details: projector.ended.error.message });
@@ -905,14 +1083,15 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       if (noteReason && frames.at(-1)?.type === 'done') frames.at(-1).noteReason = noteReason;
       for (const f of frames.slice(0, -1)) emit(f);
       // Messages typed while the goal ran and not delivered between steps go back to the page now, to be sent as ordinary messages.
-      if (turn.goalRun && isAttached()) {
+      if (turn.goalRun) {
         const left = queueView(chatId);
         if (left.length) { queues.delete(chatId); onQueue(chatId, []); emit({ type: 'queued-release', messages: left.map(({ id, text }) => ({ id, text })) }); }
       }
+      receipt?.finish(failure || frames.at(-1)?.type === 'error' ? 'interrupted' : turn.stopping ? 'cancelled' : 'completed', turn.lastSeq);
       for (const f of frames.slice(-1)) emit(f);
       c.turn = null;
       // What a page that was away needs to show the end of this turn (attach, below).
-      c.last = { wake: isWakeTurn, taken: isAttached(), replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), terminal };
+      c.last = { wake: isWakeTurn, taken: isAttached(), replayed: false, evicted: false, requestId, sessionId, mode: turn.mode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, files: [...tracker.outputs.values()], cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, boundaries, contextNotes, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), terminal };
       // every reply the agent started by itself that no page took is kept, not only the last one: two background commands that finish while the app is closed both reach the chat
       if (c.last.wake && !c.last.taken) c.woken = [...(c.woken ?? []).filter(w => !w.taken), c.last].slice(-WOKEN_KEPT);
       noteRetainedLast(chatId);
@@ -929,20 +1108,31 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
     // A resumed child keeps its ID. Its creation is in the parent's history,
     // and the Harness emits no second catalog event when accepting a message.
     const knownChildren = new Map();
-    turn.follow = runtime.gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
+    turn.follow = followSession(runtime.gw, { address: { kind: 'session', sessionId }, assistantStream: true }, {
       onItem: item => {
         if (item.type === 'snapshot') {
           if (turn.lastSeq < 0) openJobs.reconcileFromRecords(item.records);
-          for (const record of item.records ?? []) {
+          // A continuable helper may have been created hundreds of messages
+          // ago. The projection covers that history without opening old pages.
+          const catalog = item.projections?.values?.subagentCatalog;
+          if (Array.isArray(catalog)) for (const entry of catalog) {
+            if (typeof entry?.id === 'string') knownChildren.set(entry.id, { ...entry, childId: entry.id });
+          }
+          // A fork can contain inherited catalog events. Only the projection
+          // proves which historic sessions this parent actually owns.
+          if (!Array.isArray(catalog)) for (const record of item.records ?? []) {
             if (record.type === 'event' && record.event.type === 'subagent/catalog') {
               const entry = record.event.data;
               knownChildren.set(entry.childId, entry);
             }
           }
-          if (turn.lastSeq < 0) turn.lastSeq = item.cursor;
+          const local = Array.isArray(catalog)
+            ? catalog.filter(entry => entry?.mode === 'continuable' || entry?.mode === 'one-shot').map(entry => entry.id) : [];
+          try { ownership.children(chatId, sessionId, local); }
+          catch (e) { loseSessionStream(e.message); return; }
+          if (!turn.observedSnapshot && !adopt) turn.lastSeq = item.cursor;
           else for (const r of item.records ?? []) if (r.type === 'event' && r.event.seq > turn.lastSeq) handle({ type: 'event', event: r.event });
-          // A turn the Harness started by itself may be mid-reply when this follow opens: the text so far comes from the snapshot, once.
-          if (adopt && !turn.caughtUp) { turn.caughtUp = true; for (const b of baselineItems(item.assistantStream)) handle(b); }
+          turn.observedSnapshot = true;
           turn.snapshot.resolve();
           return;
         }
@@ -950,7 +1140,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       },
       onEnd: () => loseSessionStream('stream closed'),
       onError: e => loseSessionStream(e.message),
-    });
+    }, adopt ? adopt.seq - 1 : undefined);
 
     function loseSessionStream(message) {
       if (turn.finished) return;
@@ -1019,7 +1209,13 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         // The turn is ours from the user message that carries our request id. Until then an older,
         // detached turn on the same session may still be finishing; its events are not ours.
         if (!turn.live) {
-          if (e.type === 'user/message' && e.data?.source?.rpcId === requestId) { turn.live = true; turn.lastActivity = turn.heard = Date.now(); }
+          if (e.type === 'user/message' && e.data?.source?.rpcId === requestId) {
+            turn.live = true; turn.lastActivity = turn.heard = Date.now();
+            const last = historySinceAgent.at(-1)?.id;
+            if (typeof last === 'string' && last.length <= 160 && last !== through && sessionMap[chatId]?.sessionId === sessionId) {
+              try { ownership.update(chatId, { plainThrough: last }); } catch { /* ownership pauses new work until recovery */ }
+            }
+          }
           return;
         }
       } else if (!turn.live) return;
@@ -1071,6 +1267,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       if (child.done) return;
       if (reason) for (const frame of child.cp.consume({ type: 'event', event: { type: 'turn/end', data: { reason } } }).frames) emit(frame);
       child.done = true;
+      child.ended.resolve(child.confirmedEnd === true);
       child.endedAt = Date.now();
       child.stopTask = null;
       clearTimeout(child.stopDeadline);
@@ -1108,23 +1305,27 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
 
     function openChild(d) {
       const id = d.childId;
-      if (!id) return;
+      if (!id || d.mode === 'external') return; // external providers have no local child session
+      try { if (d.mode === 'continuable' || d.mode === 'one-shot') ownership.children(chatId, sessionId, [id]); }
+      catch (e) { loseSessionStream(e.message); return; }
       const existing = turn.children.get(id);
       if (existing) {
         if ((d.mode ?? existing.mode) === 'continuable' && existing.done) {
           existing.done = false;
+          existing.ended = deferred();
           existing.confirmedEnd = false;
           existing.cp.status = 'queued';
           existing.cp.endedAt = null;
           existing.guard.newInstruction();
           emitRow(existing, true);
           if (!existing.follow) existing.reattach?.();
+          if (turn.stopping) void turn.stopChild(existing).catch(e => loseChild(existing, e.message));
         }
         return;
       }
       const mode = d.mode ?? 'unknown';
-      const cp = new ChildProjector({ id, name: d.label || 'Helper' });
-      const child = { id, mode, cp, guard: new ProgressGuard(), follow: null, noticed: false, done: false, lastRow: 0, rowPending: false, endedAt: 0, lastSeq: -1, emitRow: null, reattach: null };
+      const cp = new ChildProjector({ id, name: d.label || 'Helper', since: projector.startedAt });
+      const child = { id, mode, cp, guard: new ProgressGuard(), follow: null, noticed: false, done: false, ended: deferred(), lastRow: 0, rowPending: false, endedAt: 0, lastSeq: -1, emitRow: null, reattach: null };
       turn.children.set(id, child);
       emitRow(child, true);
       const fold = (item, replay = false) => {
@@ -1136,16 +1337,30 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         turn.lastActivity = turn.heard = Date.now();
         // A helper that finishes before its throttled "working" row went out would show queued -> completed and never "working": send the held row first.
         if (item.type === 'event' && item.event.type === 'turn/end' && child.rowPending) emitRow(child, true);
+        // Helpers only emit visible tool cards for approvals. Attribute their
+        // other writes from the current turn's own matched tool receipt.
+        const e = item.type === 'event' ? item.event : null;
+        if (tracked && e?.type === 'tool/result' && e.time >= projector.startedAt) {
+          const message = e.data?.message;
+          const entry = cp.tools.get(message?.toolCallId);
+          if (entry && !entry.asked && entry.calledAt >= projector.startedAt &&
+              (!e.sourceEventSeqs?.length || e.sourceEventSeqs[0] === entry.seq)) {
+            const made = toolOutput({ ...entry.card, state: message.isError || e.data.error ? 'error' : 'done' });
+            if (made) { raw(made); groups.addFile(made); }
+          }
+        }
         const { frames, row } = cp.consume(item);
         for (const f of frames) emit(f);
         if (item.type === 'event' && item.event.type === 'turn/end') { child.confirmedEnd = true; finishChild(child); return; }
         if (child.done && !cp.finished) {
           child.confirmedEnd = false;
           child.done = false;
+          child.ended = deferred();
           child.noticed = false;
           child.limitHit = false;
           child.guard = new ProgressGuard();
           clearTimeout(turn.settleTimer);
+          if (turn.stopping) void turn.stopChild(child).catch(e => loseChild(child, e.message));
         }
         if (!replay && !child.done && !child.stopTask && !turn.stopping) {
           const reason = item.type === 'event' ? child.guard.observe(item.event)
@@ -1160,8 +1375,8 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       };
       const attachFollow = () => {
         child.follow?.close();
-        child.follow = runtime.gw.openStream('session/follow', {
-          request: { address: { kind: 'subagent', parentSessionId: sessionId, childSessionId: id, mode: child.mode }, assistantStream: true },
+        child.follow = followSession(runtime.gw, {
+          address: { kind: 'subagent', parentSessionId: sessionId, childSessionId: id, mode: child.mode }, assistantStream: true,
         }, {
           onItem: item => {
             if (item.type === 'snapshot') { for (const r of item.records ?? []) if (r.type === 'event') fold({ type: 'event', event: r.event }, true); return; }
@@ -1169,11 +1384,13 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
           },
           onEnd: () => loseChild(child, 'Lost contact with this helper.'),
           onError: e => { log(`agent · helper stream ended: ${e.message}`); loseChild(child, 'Lost contact with this helper.'); },
-        });
+        }, child.lastSeq >= 0 ? child.lastSeq : undefined);
       };
       child.emitRow = (force = false) => emitRow(child, force);
       child.reattach = attachFollow;
       attachFollow();
+      // The parent can report another helper after Stop took its first snapshot.
+      if (turn.stopping) void turn.stopChild(child).catch(e => loseChild(child, e.message));
       // A late reader still gets the final row: flush any row held back by the throttle.
       child.flush = after(500, function tick() { if (turn.finished) return; if (child.rowPending) emitRow(child, true); child.flush = after(500, tick); });
     }
@@ -1201,7 +1418,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         // The first turn of a prompt may have started before this follow stream attached (no turn/start seen): any step of the parent is proof that it is
         // still working. Without this a helper that finished while the parent was still answering ended the run early ("The agent turn was interrupted").
         case 'step/start':
-          if (!turn.parentOpen) { turn.parentOpen = true; clearTimeout(turn.settleTimer); }
+          if (!turn.parentOpen) { turn.endObserved = false; turn.parentOpen = true; clearTimeout(turn.settleTimer); }
           break;
         case 'tool/call':
           if (d.name === 'subagent' || d.name === 'subagent_fork' || d.name === 'send_message') turn.subagentCalls.set(d.callId, parseArgs(d.arguments));
@@ -1224,6 +1441,8 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         }
         case 'user/message': {
           const id = d.source?.rpcId;
+          // A real user/message may arrive before the prompt RPC resolves.
+          if (id && turn.queueAdmission?.id === id) turn.queueAdmission.confirm();
           const followUp = turn.pendingSteers.get(id);
           if (followUp) {
             turn.pendingSteers.delete(id);
@@ -1322,6 +1541,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       if (!run || !plan || plan.id !== run.id) return false;
       const at = currentStep(plan);
       if (at < 0) return false;
+      const step = plan.steps[at];
       const evidence = run.evidence;
       if (evidence?.requirement && !evidence.receipt) {
         const message = evidence.requirement.invalid
@@ -1345,7 +1565,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       });
       let now = plans.get(chatId);
       emit(stepFrame(now, at));
-      emit({ type: 'delta', own: true, text: `\n\n${stepLine(at, now.steps.length, now.steps[at].text, 'done')}\n` });
+      emit({ type: 'delta', own: true, completedStepFor: now.id, text: `\n\n${stepLine(at, now.steps.length, now.steps[at].text, 'done')}\n` });
       const next = currentStep(now);
       emit(publishPlan(next < 0 ? 'done' : 'step', next < 0 ? (plans.update(chatId, p => { p.state = 'done'; }), plans.get(chatId)) : now));
       await deliverQueued(at + 1);
@@ -1361,14 +1581,33 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
     /** Hand the person's queued messages to the assistant, one at a time, each answered before the next. */
     async function deliverQueued(afterStep) {
       const list = queues.get(chatId) ?? [];
-      while (list.length && !updatePaused && !turn.stopping && !turn.finished) {
+      while (list.length && !updatePaused && !turn.stopping && !turn.finished && !turn.queueUncertain && isAttached()) {
         const item = list.shift();
         if (!list.length) queues.delete(chatId);
         onQueue(chatId, queueView(chatId));
-        emit({ type: 'queued-message', state: 'delivered', message: { id: item.id, text: item.text, at: item.at, deliverAt: item.deliverAt }, afterStep, queue: queueView(chatId) });
-        fix.texts.add(item.text); fix.since = Date.now();
-        try { await runtime.gw.rpc('session/prompt', { request: { requestId: `queued-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: item.text }] } }); }
-        catch { emit({ type: 'queued-release', messages: [{ id: item.id, text: item.text }] }); continue; }
+        const id = `queued-${item.id}`;
+        let confirmed = false;
+        const confirm = () => {
+          if (confirmed || turn.finished) return;
+          confirmed = true;
+          fix.texts.add(item.text); fix.since = Date.now();
+          emit({ type: 'queued-message', state: 'delivered', message: { id: item.id, text: item.text, at: item.at, deliverAt: item.deliverAt }, afterStep, queue: queueView(chatId) });
+        };
+        turn.queueAdmission = { id, confirm };
+        try {
+          await boundedRpc(runtime, 'session/prompt', { request: { requestId: id, sessionId, mode: 'queue', content: [{ type: 'text', text: item.text }] } });
+          confirm();
+        } catch {
+          if (!confirmed) {
+            // A failed acknowledgement may still have run the prompt. Never replay it.
+            turn.queueUncertain = true;
+            emit({ type: 'queued-release', uncertain: true, messages: [{ id: item.id, text: item.text }] });
+            return;
+          }
+        } finally {
+          // A delayed user/message may still resolve the receipt before the turn ends.
+          if (confirmed) turn.queueAdmission = null;
+        }
         // Wait for the answer: the parent opens a turn for it and closes it again.
         const t0 = Date.now();
         while (!turn.parentOpen && Date.now() - t0 < 4000 && !turn.finished) await new Promise(r => setTimeout(r, 50));
@@ -1387,7 +1626,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       if (turn.finished) return;
       turn.settleTimer = after(turn.stopping ? 1200 : turn.children.size ? 600 : 0, async () => {
         if (turn.finished || turn.parentOpen || turn.advancing || (updatePaused && !turn.stopping)) return;
-        if (turn.steerAdmissions.size || turn.pendingSteers.size) { armSettle(); return; }
+        if (turn.steerAdmissions.size || turn.pendingSteers.size || c.helperAdmissions?.size) { armSettle(); return; }
         const open = [...turn.children.values()];
         if (open.some(c => !c.done)) return;
         if (!turn.stopping) {
@@ -1395,7 +1634,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
           // An armed goal starts its next round as soon as the agent is idle: the run is not over until the goal stops.
           const current = await goalGet();
           if (turn.finished || turn.parentOpen || [...turn.children.values()].some(c => !c.done)) return;
-          if (turn.pendingSteers.size) { armSettle(); return; }
+          if (turn.pendingSteers.size || c.helperAdmissions?.size) { armSettle(); return; }
           if (current && current.phase === 'active' && current.activation === 'armed') { turn.settleTimer = after(700, armSettle); return; }
           // TOOLCALL-B: the reply that ended the turn carried a tool call that could not run (an undeclared name, or markup cut off). The model
           // can retry within the turn's shared recovery budget. The bridge never runs a guessed tool call.
@@ -1570,6 +1809,11 @@ ${note.text}
     if (turn.stopBeforePrompt) { projector.ended = { kind: 'aborted', reason: { kind: 'user' } }; finishTurn(null); return { cancelled: true }; }
 
     if (updatePaused) { await finishTurn(null); return { cancelled: true }; }
+    try { receipt?.dispatch(sessionId, turn.lastSeq); }
+    catch {
+      await finishTurn('Could not save this request. Check local storage before trying again.');
+      return { error: true };
+    }
     turn.prompted = true;
     if (goal) {
       // A goal run has no prompt of its own: the Harness's goal driver starts the rounds. Everything from now on is ours.
@@ -1581,7 +1825,7 @@ ${note.text}
           turn.plan = { id: plan.id, once: !!planRun.once };
           const at = currentStep(plan);
           if (at < 0) throw new AgentUnavailable('Every step of this plan is already done.', 'plan-done');
-          const recheck = planBrief && goal.action === 'resume' && (await goalGet())?.phase === 'complete';
+          const recheck = goal.action === 'resume' && (await goalGet())?.phase === 'complete';
           if (goal.action === 'resume' && plan.goalStarted && !recheck) {
             if (planBrief) turn.plan.evidence = new StepEvidence(workspacePath, requirementOf(plan.steps[at]));
             plans.update(chatId, p => { p.state = 'running'; p.steps[at].state = 'running'; });
@@ -1597,8 +1841,10 @@ ${note.text}
     } else if (adopt) {
       // Nothing to send: the Harness already started this turn, and its events are replayed from the one that opened it.
     } else {
-      let prompt = message;
-      if (fresh && history.length) prompt = withEarlierConversation(history, message);
+      const prompt = handoff.prompt;
+      if (memoriesUsed?.length) contextNotes.push({ type: 'memories-used', requestId, memories: memoriesUsed });
+      if (handoff.limits) contextNotes.push({ type: 'history-omitted', requestId, limits: handoff.limits });
+      for (const frame of contextNotes) emit(frame);
       fix.texts.add(prompt); fix.since = Date.now();
       try {
         await Promise.race([
@@ -1607,9 +1853,11 @@ ${note.text}
         ]);
       } catch (e) {
         if (!turn.live && !turn.finished) {
-          if (agentUnreachable(e)) {
+          if (agentUnreachable(e) || e.code === 'gateway/bad-response') {
             retireSession(c, sessionId);
             void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
+            await finishTurn('The assistant could not confirm whether it received your message. Check the workspace before repeating an action.');
+            return { error: true };
           }
           await finishTurn(`The agent did not accept the message: ${e.message}`);
           return { error: true };
@@ -1659,7 +1907,7 @@ ${note.text}
     const running = plan && plan.goalStarted && ['running', 'paused'].includes(plan.state) ? plan : null;
     const at = running ? running.steps.findIndex(x => x.state !== 'done' && x.state !== 'skipped') : -1;
     const step = running && at >= 0 ? { index: at + 1, total: running.steps.length, text: running.steps[at].text } : null;
-    if (planBrief && running?.state === 'paused' && at >= 0 && phase === 'complete' && requirementOf(running.steps[at])) phase = 'paused';
+    if (running?.state === 'paused' && at >= 0 && phase === 'complete' && planBrief && requirementOf(running.steps[at])) phase = 'paused';
     return { objective: step ? running.title : String(view.objective ?? ''), ...(step ? { step } : {}), phase, round: view.roundsStarted ?? 0, maxRounds: view.maxGoalRounds ?? null, ...(phase === 'blocked' ? { blocked: plainBlocker(view.blockedReason) } : {}) };
   }
 
@@ -1672,7 +1920,7 @@ ${note.text}
 
   /** Pause, edit or remove the goal from the goal bar. Instant; resume runs rounds and goes through the chat stream. */
   async function goalControl({ chatId, action, text }) {
-    allowWork();
+    allowWork(chatId);
     const known = sessionMap[chatId]?.sessionId;
     if (!known || !rt?.hp.running) throw new AgentUnavailable('There is no goal in this chat yet.', 'goal-none');
     const current = await rt.gw.rpc('goals/get', { agentId: known }).catch(() => undefined);
@@ -1714,7 +1962,7 @@ ${note.text}
     const verb = text.split(/\s+/)[0]?.toLowerCase() ?? '';
     const rest = text.slice(verb.length).trim();
     const say = reply => {
-      onFrame({ type: 'queued', requestId: `goal-${randomUUID()}` });
+      onFrame({ type: 'queued', requestId: options.requestId ?? `goal-${randomUUID()}` });
       onFrame({ type: 'start', model: '', contextMax: 0, demo: false, remoteModel: false, agent: true, mode: modeOf(options.mode), skills: [] });
       onFrame({ type: 'delta', text: reply });
       onFrame({ type: 'done', finishReason: 'stop', tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0 });
@@ -1747,6 +1995,10 @@ ${note.text}
     if (verb === 'resume') {
       const plan = plans.get(chatId);
       const goalPlan = plan && plan.goalStarted && plan.state === 'paused' ? { planId: plan.id } : null;
+      if (!goalPlan && known && runtime?.hp.running) {
+        const previous = await runtime.gw.rpc('goals/get', { agentId: known }).catch(() => undefined);
+        if (previous?.phase === 'complete') return say('This goal has finished. Start a new goal.');
+      }
       return runTurn({ ...options, goal: { action: 'resume' }, ...(goalPlan ? { planRun: goalPlan } : {}) });
     }
     // A goal whose own words hold numbered points ("1. ... 2. ... 3. ...") runs point by point, each one reported.
@@ -1763,19 +2015,19 @@ ${note.text}
   // -- /plan -----------------------------------------------------------------------------------------------
 
   /** A short answer in the chat that the page translates (the sentence is in the interface catalog, "values" fill its slots). */
-  function sayKey(options, template, values = []) {
+  function sayKey(options, template, values = [], compacted = false) {
     const { onFrame } = options;
-    onFrame({ type: 'queued', requestId: 'compact-' + randomUUID() });
+    onFrame({ type: 'queued', requestId: options.requestId ?? 'compact-' + randomUUID() });
     onFrame({ type: 'start', model: '', contextMax: 0, demo: false, remoteModel: false, agent: true, mode: modeOf(options.mode), skills: [] });
     onFrame({ type: 'delta', text: fill(template, values), key: template, values });
-    onFrame({ type: 'done', finishReason: 'stop', tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0 });
+    onFrame({ type: 'done', finishReason: 'stop', compacted, tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0 });
     return { compact: true };
   }
 
   /** A short answer in the chat (no model): the same frames a turn sends. */
   function sayOnce(options, reply) {
     const { onFrame } = options;
-    onFrame({ type: 'queued', requestId: `plan-${randomUUID()}` });
+    onFrame({ type: 'queued', requestId: options.requestId ?? `plan-${randomUUID()}` });
     onFrame({ type: 'start', model: '', contextMax: 0, demo: false, remoteModel: false, agent: true, mode: modeOf(options.mode), skills: [] });
     onFrame({ type: 'delta', text: reply });
     onFrame({ type: 'done', finishReason: 'stop', tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0 });
@@ -1824,6 +2076,7 @@ ${note.text}
 
   /** Approve, edit or reject the plan; instant. Approve also returns the message that carries the plan out as an ordinary turn. */
   function planControl({ chatId, planId, action, steps, title }) {
+    allowWork(chatId);
     const plan = planOf(chatId, planId);
     if (action === 'edit') {
       mustBeOpen(plan);
@@ -1871,9 +2124,11 @@ ${note.text}
 
   /** Forget the chat's agent session (not its plan): the next turn starts a fresh one in the same folder. */
   function resetSession(chatId) {
+    allowWork(chatId);
     if (chats.get(chatId)?.turn || chats.get(chatId)?.starting) throw new AgentUnavailable('This chat is still working.', 'turn-active');
     const c = chats.get(chatId); c?.wake?.close(); if (c) { c.wake = null; c.openJobs?.clear(); }
-    delete sessionMap[chatId]; persist();
+    ownership.retire(chatId);
+    if (c) c.route = null;
   }
 
   // -- the agent's own questions ------------------------------------------------------------------------------
@@ -1883,16 +2138,19 @@ ${note.text}
    * to the Harness as the result of the waiting `user-questions/request`; a skip declares the question unanswerable, as before, and the model
    * carries on.
    */
-  async function answerQuestion({ chatId, callId, answers, skip = false }) {
-    allowWork();
+  async function answerQuestion({ chatId, callId, answers, skip = false, requestId }) {
+    allowWork(chatId);
     const key = `${chatId}:${callId}`;
     const entry = questions.get(key);
-    if (!entry || !rt?.hp.running) throw new AgentUnavailable('That question was already answered, or the assistant has gone on.', 'question-gone');
+    const turn = chats.get(chatId)?.turn;
+    if (!entry || entry.chatId !== chatId || !rt?.hp.running || (requestId !== undefined && requestId !== turn?.requestId)) throw new AgentUnavailable('That question was already answered, or the assistant has gone on.', 'question-gone');
     const outcome = skip ? 'next' : buildAnswer(entry.items, answers);
     await rt.gw.answerEvent({ clientId: entry.clientId ?? rt.clientId, eventId: entry.eventId, outcome });
-    questions.delete(key);
-    if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
-    chats.get(chatId)?.turn?.announceQuestion?.({ type: 'agent-question-end', callId });
+    if (questions.get(key) === entry) {
+      questions.delete(key);
+      if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
+      if (turn && chats.get(chatId)?.turn === turn) turn.announceQuestion?.({ type: 'agent-question-end', callId });
+    }
     return { ok: true, skipped: !!skip };
   }
 
@@ -1905,17 +2163,23 @@ ${note.text}
    * either comes back as a plain sentence.
    */
   /** Follow a continuable helper that received a follow-up while its parent chat is idle (#6516). */
-  function watchIdleHelper(c, runtime, parentSessionId, helperId) {
+  function watchIdleHelper(c, runtime, parentSessionId, helperId, messageId) {
+    ownership.children(c.id, parentSessionId, [helperId]);
     c.idleHelpers ??= new Map();
     const existing = c.idleHelpers.get(helperId);
-    if (existing && !existing.done) return existing;
+    if (existing && !existing.done) {
+      if (messageId) existing.pending.add(messageId);
+      return existing;
+    }
     const prev = c.last?.agents?.find(a => a.id === helperId);
     const cp = new ChildProjector({ id: helperId, name: prev?.name ?? 'Helper', task: prev?.description ?? '' });
     if (Array.isArray(prev?.steps)) cp.steps = prev.steps.slice(-20);
     if (Array.isArray(prev?.replies)) cp.replies = prev.replies.slice(-50);
     cp.status = 'queued';
     cp.endedAt = null;
-    const entry = { id: helperId, parentSessionId, cp, done: false, sawLiveEvent: false, close: null };
+    cp.replySeq = Number(cp.replies.at(-1)?.id?.split(':r').at(-1)) || cp.replies.length;
+    const entry = { id: helperId, parentSessionId, hp: runtime.hp, cp, done: false, sawLiveEvent: false, close: null,
+      ended: deferred(), pending: new Set(messageId ? [messageId] : []) };
     c.idleHelpers.set(helperId, entry);
     const syncLast = () => {
       const snap = cp.agent();
@@ -1926,46 +2190,75 @@ ${note.text}
       }
     };
     syncLast();
+    let stream, cursor = -1;
+    entry.close = (confirmed = false) => {
+      if (entry.done) return;
+      entry.done = true;
+      entry.hp = null;
+      entry.confirmedEnd = confirmed;
+      if (!confirmed) {
+        cp.consume({ type: 'event', event: { type: 'turn/end', data: { reason: { kind: 'interrupted' } } } });
+        syncLast();
+      }
+      entry.ended.resolve(confirmed);
+      stream?.close?.();
+      notifyIdle();
+    };
     const handleItem = (item, replay = false) => {
+      if (entry.done) return;
       if (item.type === 'snapshot') {
         for (const r of item.records ?? []) if (r.type === 'event') handleItem({ type: 'event', event: r.event }, true);
         return;
       }
-      if (!replay && (item.type === 'assistant-stream' || (item.type === 'event' && ['turn/start', 'step/start', 'tool/call'].includes(item.event?.type)))) {
-        entry.sawLiveEvent = true;
+      const event = item.type === 'event' ? item.event : null;
+      if (event && Number.isSafeInteger(event.seq)) {
+        if (event.seq <= cursor) return;
+        cursor = event.seq;
       }
+      // The follow may open after a quick reply has already finished. Only
+      // project history from the exact inbox receipt, never the previous task.
+      if (event?.type === 'user/message' && entry.pending.delete(event.data?.id)) entry.sawLiveEvent = true;
+      if (!entry.sawLiveEvent && !messageId && !replay) entry.sawLiveEvent = true;
+      if (!entry.sawLiveEvent) return;
       cp.consume(item);
       syncLast();
-      if (!replay && entry.sawLiveEvent && cp.finished) { entry.done = true; stream?.close?.(); }
+      if (event?.type === 'turn/end' && !entry.pending.size) entry.close(true);
     };
-    const stream = typeof runtime.gw.openStream === 'function'
-      ? runtime.gw.openStream('session/follow', {
-          request: { address: { kind: 'subagent', parentSessionId, childSessionId: helperId, mode: 'continuable' }, assistantStream: true },
+    stream = typeof runtime.gw.openStream === 'function'
+      ? followSession(runtime.gw, {
+          address: { kind: 'subagent', parentSessionId, childSessionId: helperId, mode: 'continuable' }, assistantStream: true,
         }, {
           onItem: item => handleItem(item),
-          onEnd: () => { entry.done = true; },
-          onError: () => { entry.done = true; },
+          onEnd: () => entry.close(),
+          onError: () => entry.close(),
         })
-      : runtime.gw.follow?.(helperId, item => handleItem(item), () => { entry.done = true; });
-    entry.close = () => { entry.done = true; stream?.close?.(); };
+      : runtime.gw.follow?.(helperId, item => handleItem(item), () => entry.close());
     return entry;
   }
 
   async function messageHelper({ chatId, helperId, text, delivery = 'queue' }) {
-    allowWork();
+    allowWork(chatId);
     const clean = String(text ?? '').trim().slice(0, 8000);
     if (!clean) throw new AgentUnavailable('Type a few words for the helper.', 'helper-empty');
     if (!/^[\w.:@-]{1,160}$/.test(String(helperId ?? ''))) throw new AgentUnavailable('That helper is not known.', 'helper-unknown');
     const parent = sessionMap[chatId]?.sessionId;
     if (!parent || !rt?.hp.running) throw new AgentUnavailable('The assistant is not running in this chat, so it cannot pass a message on. Send a message in the chat first.', 'helper-idle');
+    const c = chat(chatId);
+    if (c.turn?.stopping) throw new AgentUnavailable('This chat is stopping. Wait for it to finish.', 'turn-active');
+    // Keep the process and its parent session stable until the gateway has
+    // accepted the instruction and a follower is watching the helper.
+    const runtime = rt, admitted = deferred();
+    c.helperAdmissions ??= new Set();
+    c.helperAdmissions.add(admitted.promise);
     try {
-      const receipt = await rt.gw.rpc('subagents/prompt', { request: { requestId: `helper-${randomUUID()}`, parentSessionId: parent, childSessionId: String(helperId), mode: 'continuable', delivery: delivery === 'steer' ? 'steer' : 'queue', content: [{ type: 'text', text: clean }] } });
-      const c = chat(chatId);
+      const receipt = await boundedRpc(runtime, 'subagents/prompt', { request: { requestId: `helper-${randomUUID()}`, parentSessionId: parent, childSessionId: String(helperId), mode: 'continuable', delivery: delivery === 'steer' ? 'steer' : 'queue', content: [{ type: 'text', text: clean }] } });
+      if (runtime !== rt || !runtime.hp.running) throw new Error('The previous runtime closed.');
       const liveChild = c.turn?.children.get(String(helperId));
       if (liveChild) {
         liveChild.guard.newInstruction();
         if (liveChild.done) {
           liveChild.done = false;
+          liveChild.ended = deferred();
           liveChild.confirmedEnd = false;
           liveChild.cp.status = 'queued';
           liveChild.cp.endedAt = null;
@@ -1973,12 +2266,16 @@ ${note.text}
           if (!liveChild.follow) liveChild.reattach?.();
         }
       } else if (typeof rt.gw.openStream === 'function' || typeof rt.gw.follow === 'function') {
-        watchIdleHelper(c, rt, parent, String(helperId));
+        watchIdleHelper(c, rt, parent, String(helperId), receipt?.messageId);
       }
       return { ok: true, messageId: receipt?.messageId ?? null, delivery: delivery === 'steer' ? 'steer' : 'queue' };
     } catch (e) {
       log(`agent · message for a helper refused: ${String(e?.message ?? e).slice(0, 200)}`);
       throw new AgentUnavailable(/continuable|one-shot|not.*(found|live|open)|unavailable|closed|ended/i.test(String(e?.message ?? '')) ? 'This helper cannot take a message any more. Ask the assistant in the chat to start a new one.' : 'The message could not be delivered right now. Try again in a moment.', 'helper-refused');
+    } finally {
+      c.helperAdmissions.delete(admitted.promise);
+      admitted.resolve();
+      notifyIdle();
     }
   }
 
@@ -1987,15 +2284,20 @@ ${note.text}
     const id = String(helperId ?? '');
     const turn = c?.turn;
     const child = turn?.children.get(id);
-    if (turn && child && !child.done && rt?.hp.running) {
-      await turn.stopChild(child);
+    async function confirm(end) {
+      const stopped = await beforeAbort(() => end, AbortSignal.timeout(helperStopMs)).catch(() => false);
+      if (!stopped) throw new AgentUnavailable('The helper did not confirm that it stopped.', 'helper-unconfirmed');
       return { ok: true };
+    }
+    if (turn && child && !child.done && rt?.hp.running) {
+      const end = child.ended.promise;
+      await turn.stopChild(child);
+      return confirm(end);
     }
     const idle = c?.idleHelpers?.get(id);
     if (idle && !idle.done && rt?.hp.running) {
       await interruptChild(rt, idle.parentSessionId, id);
-      idle.close?.();
-      return { ok: true };
+      return confirm(idle.ended.promise);
     }
     throw new AgentUnavailable('This helper has already finished or is no longer running.', 'helper-gone');
   }
@@ -2003,9 +2305,10 @@ ${note.text}
   // -- messages typed while a goal runs ----------------------------------------------------------------------
 
   /** Add input to the parent at its next step while the current chat and helpers keep running. */
-  async function steerMessage({ chatId, text }) {
-    allowWork();
+  async function steerMessage({ chatId, text, requestId }) {
+    allowWork(chatId);
     const turn = chats.get(chatId)?.turn;
+    if (turn && requestId !== undefined && requestId !== turn.requestId) throw new AgentUnavailable('A different reply is running. Please review your message and send it again.', 'turn-changed');
     if (!turn?.live || turn.finished || turn.stopping || turn.advancing || typeof turn.steer !== 'function') {
       throw new AgentUnavailable('No running assistant can take this message right now.', 'steer-idle');
     }
@@ -2015,11 +2318,13 @@ ${note.text}
   }
 
   /** Queue a message for the running goal. It is delivered between steps, or handed back to the page when the goal ends or pauses. */
-  function queueMessage({ chatId, text }) {
-    allowWork();
+  function queueMessage({ chatId, text, requestId }) {
+    allowWork(chatId);
     const turn = chats.get(chatId)?.turn;
+    if (turn && requestId !== undefined && requestId !== turn.requestId) throw new AgentUnavailable('A different reply is running. Please review your message and send it again.', 'turn-changed');
     if (!turn || !turn.goalRun || turn.stopping || turn.finished) throw new AgentUnavailable('No goal is running in this chat, so there is nothing to queue behind. Send the message as usual.', 'queue-idle');
-    const clean = String(text ?? '').trim().slice(0, 8000);
+    const clean = String(text ?? '').trim();
+    if (clean.length > 8000) throw new AgentUnavailable('A queued message can contain up to 8,000 characters.', 'queue-length');
     if (!clean) throw new AgentUnavailable('Type a few words to queue.', 'queue-empty');
     const list = queues.get(chatId) ?? [];
     if (list.length >= 20) throw new AgentUnavailable('Twenty messages are already waiting. Wait for some to be delivered.', 'queue-full');
@@ -2051,60 +2356,125 @@ ${note.text}
     return { queue: list, released: [] };
   }
 
-  /**
-   * The person changed the chat's mode while a turn (a goal and its helpers included) is running. The new preset
-   * is put on the session at once, the running turn's own bookkeeping follows, and questions already waiting are
-   * settled the way the new mode would have settled them: Bypass allows them, Plan rejects them.
-   */
-  async function setMode(chatId, mode) {
+  // The key shown on a card authorizes exactly one version of one request.
+  // Parent call IDs can contain colons too. Fail closed on an ambiguous ID.
+  function approvalSource(turn, id) {
+    const parent = turn.projector.tools.get(id);
+    const colon = id.indexOf(':');
+    const child = colon > 0 && turn.children.get(id.slice(0, colon));
+    const localId = id.slice(colon + 1);
+    const helper = child && !child.done && child.cp.tools.get(localId);
+    if (parent && helper) return null;
+    if (parent) return { sessionId: turn.sessionId, callId: id, record: parent };
+    return helper ? { sessionId: child.id, callId: localId, record: helper } : null;
+  }
+  function approvalSignature(tool) {
+    return createHash('sha256').update(JSON.stringify([tool.id, tool.name, tool.args])).digest('hex');
+  }
+
+  /** Apply a mode only to the intended turn. A broader policy is never an
+   * answer to an existing question. Reissue those cards under the new policy
+   * without refreshing their original file or argument fingerprints. */
+  async function setMode(chatId, mode, requestId) {
+    allowWork(chatId);
     const want = modeOf(mode);
     const c = chats.get(chatId);
+    const turn = c?.turn;
+    const runtime = rt;
     const sessionId = sessionMap[chatId]?.sessionId;
-    if (!rt || !sessionId) return { applied: false, mode: want, reason: 'no session yet' };
-    if (c?.turn && c.turn.mode === want) return { applied: true, mode: want, settled: 0 };
-    await applyMode(rt, sessionId, want);
-    let settled = 0;
-    if (c?.turn) {
-      c.turn.mode = want;
-      c.turn.projector.policy = MODE_PRESETS[want].approval;
-      if (want !== 'manual') {
-        const helpers = c.turn.children;
-        for (const [key, entry] of [...pending.entries()]) {
-          if (entry.sessionId !== sessionId && !helpers?.has(entry.sessionId)) continue;
+    if ((requestId !== undefined && requestId !== turn?.requestId) || turn?.finished || turn?.stopping || c?.modeChanging) {
+      throw new AgentUnavailable('This reply changed. Check its current mode and try again.', 'mode-unavailable');
+    }
+    if (!runtime || !sessionId) return { applied: false, mode: want, reason: 'no session yet' };
+    if (turn?.mode === want) return { applied: true, mode: want, settled: 0 };
+    if (turn?.planning) throw new AgentUnavailable('Planning stays read-only. Wait for the plan before changing modes.', 'mode-unavailable');
+    if (c) c.modeChanging = true;
+    try {
+      await applyMode(runtime, sessionId, want);
+      if (runtime !== rt || c?.turn !== turn || sessionMap[chatId]?.sessionId !== sessionId || turn?.finished || turn?.stopping) {
+        throw new AgentUnavailable('This reply changed. Review the current mode.', 'mode-unavailable');
+      }
+      if (!turn) return { applied: true, mode: want, settled: 0 };
+      turn.mode = want;
+      if (c.wakeOptions) c.wakeOptions.mode = want;
+      turn.projector.policy = MODE_PRESETS[want].approval;
+      turn.policyRevision++;
+      turn.publishControl({ type: 'agent-mode', mode: want, requestId: turn.requestId });
+      let settled = 0;
+      if (want === 'plan') {
+        turn.approvals.clear();
+        const refused = [];
+        for (const [key, entry] of pending) {
+          if (entry.sessionId !== sessionId && !turn.children.has(entry.sessionId)) continue;
           pending.delete(key);
-    if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
-          try { await rt.gw.answerEvent({ clientId: entry.clientId ?? rt.clientId, eventId: entry.eventId, outcome: want === 'bypass' ? 'allowed-once' : 'rejected' }); settled++; } catch { /* already answered */ }
+          refused.push(answerProposal(runtime, entry));
+        }
+        settled = (await Promise.allSettled(refused)).filter(r => r.status === 'fulfilled').length;
+        if (settled !== refused.length) throw new AgentUnavailable('Could not confirm cancellation of the pending action.', 'mode-unavailable');
+      } else {
+        for (const evidence of turn.approvals.values()) {
+          if (evidence.source.record.card !== evidence.tool) continue;
+          evidence.revision = turn.policyRevision;
+          evidence.key = randomUUID();
+          evidence.source.record.card = evidence.tool = { ...evidence.tool, approvalKey: evidence.key };
+          turn.publishControl({ type: 'agent-tool', tool: evidence.tool });
         }
       }
+      return { applied: true, mode: want, settled, waiting: turn.approvals.size };
+    } catch (error) {
+      // The command can reach the runtime even when its confirmation is lost.
+      // Never continue a turn with an unknown effective permission policy.
+      if (turn && c.turn === turn && !turn.finished && !turn.stopping) await stop(chatId, { requestId: turn.requestId });
+      throw error;
+    } finally {
+      if (c) c.modeChanging = false;
     }
-    return { applied: true, mode: want, settled };
   }
 
   /** Answer one pending approval. `decision` is `approve` or `deny`. */
-  async function approve({ chatId, callId, decision }) {
-    allowWork();
+  async function approve({ chatId, callId, decision, requestedAt, requestId, approvalKey }) {
+    allowWork(chatId);
+    const c = chats.get(chatId);
+    const turn = c?.turn;
     const sessionId = sessionMap[chatId]?.sessionId;
-    // A helper agent's question carries the helper's session id in front of its call id. Only a helper that belongs to
-    // THIS chat's run can be answered from this chat.
-    const [maybeChild] = String(callId).split(':');
-    const ownHelper = callId.includes(':') && chats.get(chatId)?.turn?.children.has(maybeChild);
-    const key = ownHelper ? callId : `${sessionId}:${callId}`;
+    const evidence = turn?.approvals.get(callId);
+    if (!evidence || turn.sessionId !== sessionId || (requestId !== undefined && requestId !== turn.requestId))
+      throw new AgentUnavailable('That question is no longer waiting for an answer.', 'approval-gone');
+    if (approvalKey !== evidence.key)
+      throw new AgentUnavailable('This request changed. Review the latest question.', 'approval-gone');
+    const { source } = evidence;
+    const key = `${source.sessionId}:${source.callId}`;
     // The durable `approval/asked` (which makes the card say "needs approval") and the waterfall frame
     // (which makes it answerable) travel on different streams; a fast click can beat the second one.
     let entry = sessionId ? pending.get(key) : null;
-    for (let i = 0; !entry && sessionId && i < 40; i++) {
+    // The Board has already seen a specific request. Never wait for a replacement with the same ID.
+    for (let i = 0; requestedAt === undefined && !entry && !turn.finished && !turn.stopping && i < 40; i++) {
       await new Promise(r => setTimeout(r, 50));
       entry = pending.get(key);
     }
-    if (!entry) throw new AgentUnavailable('That question is no longer waiting for an answer.', 'approval-gone');
-    if (!rt?.hp.running) throw new AgentUnavailable('That question expired because the coding assistant restarted. Ask again.', 'approval-gone');
+    allowWork(chatId);
+    if (!entry || c.modeChanging || turn.mode === 'plan' || turn.finished || turn.stopping || chats.get(chatId)?.turn !== turn
+      || rt !== turn.runtime || !rt?.hp.running || entry.generation !== rt.generation || entry.clientId !== rt.clientId
+      || (entry.requestId && entry.requestId !== turn.requestId) || sessionMap[chatId]?.sessionId !== sessionId
+      || turn.approvals.get(callId) !== evidence || evidence.eventId !== entry.eventId
+      || evidence.revision !== turn.policyRevision || approvalKey !== evidence.key
+      || approvalSource(turn, callId)?.record !== source.record || source.record.card !== evidence.tool
+      || entry.sessionId !== source.sessionId || entry.callId !== source.callId || entry.tool !== evidence.tool.name
+      || (requestedAt !== undefined && requestedAt !== entry.at)) throw new AgentUnavailable('That question is no longer waiting for an answer.', 'approval-gone');
+    const changed = decision === 'approve' && (!evidence.version || evidence.signature !== approvalSignature(evidence.tool)
+      || evidence.version !== approvalVersion(turn.workspacePath, evidence.tool));
+    turn.approvals.delete(callId);
     pending.delete(key);
     if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
     try {
-      await rt.gw.answerEvent({ clientId: entry.clientId ?? rt.clientId, eventId: entry.eventId, outcome: decision === 'approve' ? 'allowed-once' : 'rejected' });
+      await answerProposal(rt, entry, decision === 'approve' && !changed ? 'allowed-once' : 'rejected');
     } catch (e) {
-      throw new AgentUnavailable('Your answer could not be delivered. Ask again.', 'approval-gone', e.message);
+      // The reply may have been lost after the action was accepted. Do not
+      // submit it a second time or leave a tool waiting indefinitely.
+      if (c.turn === turn && !turn.finished && !turn.stopping) await stop(chatId, { requestId: turn.requestId });
+      throw new AgentUnavailable('Could not confirm your answer. Check the workspace before retrying.', 'approval-gone', e.message);
     }
+    if (changed) throw new AgentUnavailable('The file or folder changed. Ask for a fresh edit to review.', 'approval-gone');
     return { ok: true };
   }
 
@@ -2123,10 +2493,9 @@ ${note.text}
   }
 
   /** The decision of context-fit.mjs for the message about to be sent, or null when the model server cannot count it. */
-  async function fitCheck({ runtime, route, sessionId, fresh, history, message }) {
+  async function fitCheck({ runtime, route, sessionId, fresh, carried, message }) {
     const inst = localInstances().find(i => i.id === route.instanceId);
     if (!inst || !(route.contextWindow > 0)) return null;
-    const carried = fresh && history.length ? withEarlierConversation(history, message) : message;
     if (carried.length < COUNT_ABOVE_CHARS) return null;
     const count = text => countTokens({ baseUrl: inst.baseUrl, key: inst.key, model: inst.modelId, text });
     let tokens = await count(carried);
@@ -2142,7 +2511,7 @@ ${note.text}
     // The earlier conversation carried into a fresh session is what pushed it over: send the message alone instead.
     if (verdict.action === 'too-large' && carried !== message) {
       const alone = await count(message);
-      if (alone != null) { tokens = alone; verdict = decideFit({ window, pressure, messageTokens: alone, threshold }); }
+      if (alone != null) return { ...decideFit({ window, pressure, messageTokens: alone, threshold }), tokens: alone, window, pressure, dropHistory: true };
     }
     return { ...verdict, tokens, window, pressure };
   }
@@ -2179,6 +2548,7 @@ ${note.text}
   /** "/compact": summarise the older messages of this chat now, and say in plain words what happened. */
   async function compactCommand(options) {
     const { chatId, choice, signal } = options;
+    allowWork(chatId);
     const c = chat(chatId);
     const say = (template, values = []) => sayKey(options, template, values);
     if (c.turn || c.starting) return say(FIT_TEXT.compactBusy);
@@ -2196,7 +2566,7 @@ ${note.text}
     finally { c.holding = false; notifyIdle(); if (watched && !c.turn && !c.starting && rt === runtime && !c.wake) armWake(c, runtime, known); }
     if (done.ok) {
       const note = summarizedNote(done.before, done.after, 0);
-      return say(note.key, note.values);
+      return sayKey(options, note.key, note.values, true);
     }
     if (done.reason === 'busy') return say(FIT_TEXT.compactBusy);
     if (done.reason === 'nothing') {
@@ -2215,9 +2585,14 @@ ${note.text}
     } catch (e) { log(`agent · compact after a stopped turn failed: ${e.message}`); }
   }
 
-  async function stop(chatId, { waitMs = 20_000 } = {}) {
+  async function stop(chatId, { waitMs = 20_000, requestId } = {}) {
     const c = chats.get(chatId);
     const turn = c?.turn;
+    if (!turn && c?.admission?.probing && (requestId === undefined || requestId === c.admission.requestId)) {
+      c.admission.finishCommand('cancelled');
+      return { stopped: true, ended: 'cancelled-before-start', ms: 0 };
+    }
+    if (requestId !== undefined && requestId !== (turn?.requestId ?? c?.startRequestId)) return { stopped: false, reason: 'turn changed' };
     if (!turn && c?.starting) {
       const finished = c.startFinished.promise;
       if (c.holding && sessionMap[chatId]?.sessionId) retireSession(c, sessionMap[chatId].sessionId);
@@ -2246,12 +2621,13 @@ ${note.text}
           await beforeAbort(() => pauseGoal(runtime, turn.sessionId, chatId, pauseSignal), pauseSignal).catch(() => {});
           if (turn.finished) return;
           // Interrupt helpers before cancelling the parent, so their reports do not wake it again.
+          await Promise.all(c.helperAdmissions ?? []);
           await Promise.allSettled([...turn.children.values()].filter(h => !h.done).map(h => turn.stopChild(h)));
           // A simultaneous send must reach the inbox before Stop clears it.
           await Promise.allSettled(turn.steerAdmissions);
           if (turn.finished) return;
           await cancel();
-          if (!turn.finished && !turn.parentOpen && !turn.pendingSteers.size && turn.live && [...turn.children.values()].every(h => h.done)) {
+          if (!turn.finished && !turn.parentOpen && !turn.pendingSteers.size && turn.live && turn.endObserved && [...turn.children.values()].every(h => h.done)) {
             clearTimeout(turn.settleTimer);
             turn.settleTimer = after(300, () => {
               if (!turn.finished && !turn.parentOpen && [...turn.children.values()].every(h => h.done)) void turn.finish(null);
@@ -2267,14 +2643,61 @@ ${note.text}
 
   /** The turn running for a chat now, for a page that has just loaded; null when none. */
   function turnOf(chatId) {
-    const t = chats.get(chatId)?.turn;
+    const c = chats.get(chatId);
+    const t = c?.turn;
+    if (!t && c?.admission?.probing) {
+      return { chatId, requestId: c.admission.requestId, attached: !c.admission.signal?.aborted, starting: true, stopping: false, state: 'reserved', pending: [] };
+    }
+    if (!t && c?.starting && c.startRequestId && c.attachReady) {
+      const stopping = c.startAbort.signal.aborted;
+      return { chatId, requestId: c.startRequestId, attached: c.startAttached(), starting: true, stopping, state: stopping ? 'stopping' : 'reserved', pending: [] };
+    }
     if (!t || t.finished) return null;
-    return { chatId, sessionId: t.sessionId, requestId: t.requestId, mode: t.mode, stopping: !!t.stopping, wake: t.wake, pending: pendingFor(chatId) };
+    // Report volatile phases from the actual runtime. A stale approval or
+    // "running" state must never survive a host restart as a live request.
+    const pending = pendingFor(chatId);
+    const state = t.stopping ? 'stopping' : pending.length ? 'awaiting-approval'
+      : t.live ? 'running' : t.promptedAt ? 'accepted' : t.prompted ? 'submitted' : 'reserved';
+    return { chatId, sessionId: t.sessionId, requestId: t.requestId, attached: t.isAttached(), mode: t.mode, stopping: !!t.stopping, wake: t.wake, state, pending };
   }
   /** Chats whose reply to a turn the agent started by itself ended while no page was attached: [{ chatId, requestId }]. */
   function wokenTurns() { return [...chats.entries()].filter(([, c]) => !c.turn).flatMap(([chatId, c]) => (c.woken ?? []).filter(w => !w.taken).map(w => ({ chatId, requestId: w.requestId }))); }
   /** Every chat with a turn running. */
   function runningTurns() { return [...chats.keys()].map(turnOf).filter(Boolean); }
+
+  /**
+   * MCP and the session/follow stream travel independently. Wait briefly for the
+   * matching call or approval event to reach its projector. A duplicate call ID
+   * in another chat or a later turn cannot match the same session and sequence.
+   */
+  async function claimTool(origin, name) {
+    const { sessionId, callId, seq } = origin ?? {};
+    if (!sessionId || !callId || !Number.isSafeInteger(seq)) return null;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      for (const [chatId, { turn }] of chats) {
+        if (!turn || turn.stopping || turn.finished) continue;
+        const child = turn.children.get(sessionId);
+        const projector = turn.sessionId === sessionId ? turn.projector : child && !child.done ? child.cp : null;
+        if (!projector) continue;
+        const entry = projector.tools.get(callId);
+        if (!entry || entry.seq < seq || entry.card.state === 'proposed') break;
+        if (entry.seq !== seq || entry.claimed || entry.card.name !== name || entry.card.state !== 'running') return null;
+        // A broad tool policy never grants consent to write durable memory.
+        // Consume only the arguments of the exact one-time approval, never
+        // a second copy supplied by the MCP transport.
+        const mutatesMemory = name === 'mcp__strata-memory__memory_remember' || name === 'mcp__strata-memory__memory_forget';
+        if (mutatesMemory && !entry.card.approved) break;
+        entry.claimed = true;
+        return {
+          ...(mutatesMemory ? { memoryArgs: entry.card.args ?? {} } : {}),
+          sessionId: chatId, workspacePath: turn.workspacePath, mode: turn.mode, history: turn.history,
+          vision: turn.route.kind === 'local' && !!turn.route.vision,
+        };
+      }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    return null;
+  }
   /**
    * Take a turn over from a new page. A running turn: the catch-up, then the live frames until it ends or the page leaves again. A turn that
    * ended while no page was there (`requestId` names it): its text, tool cards and closing frame once. null when there is nothing to take over.
@@ -2282,6 +2705,26 @@ ${note.text}
   function attach({ chatId, requestId = null, onFrame, signal }) {
     const c = chats.get(chatId);
     const turn = c?.turn;
+    const startup = c?.admission?.requestId === requestId ? c.admission.ready : c?.startRequestId === requestId ? c.attachReady : null;
+    if (!turn && requestId && startup) {
+      // A reload during cold startup may arrive before the first session exists.
+      const ended = startup.promise.then(ready => {
+        if (signal?.aborted) return;
+        if (!ready) {
+          onFrame({ type: 'error', requestId, code: 'agent-start-interrupted', message: 'The assistant stopped before it could start this request.' });
+          return;
+        }
+        return attach({ chatId, requestId, onFrame, signal })?.ended;
+      });
+      return { live: true, ended };
+    }
+    if (turn?.finished && turn.requestId === requestId) {
+      // Performance counters can delay the terminal frame by a few hundred ms.
+      const ended = turn.ended.promise.then(() => {
+        if (!signal?.aborted) return attach({ chatId, requestId, onFrame, signal })?.ended;
+      });
+      return { live: true, ended };
+    }
     if (turn && !turn.finished && typeof turn.reattach === 'function') {
       if (requestId && turn.requestId !== requestId) return null;
       turn.reattach({ onFrame, signal });
@@ -2293,7 +2736,8 @@ ${note.text}
     last.replayed = true;
     if (c.woken) c.woken = c.woken.filter(w => !w.taken);
     onFrame({ type: 'start', model: last.model, contextMax: last.contextMax, demo: false, remoteModel: last.remoteModel, agent: true, mode: last.mode, sessionId: last.sessionId, requestId: last.requestId, skills: [], resumed: true });
-    onFrame({ type: 'resync', content: last.content, reasoning: last.reasoning });
+    onFrame({ type: 'resync', deliverables: last.files, content: last.content, reasoning: last.reasoning, ...(last.boundaries?.length ? { followUps: last.boundaries } : {}) });
+    for (const frame of last.contextNotes ?? []) onFrame(frame);
     for (const message of last.followUps ?? []) onFrame({ type: 'agent-follow-up', message });
     for (const card of last.cards) onFrame({ type: 'agent-tool', tool: card });
     for (const agent of last.agents ?? []) onFrame({ type: 'agent', agent });
@@ -2308,9 +2752,13 @@ ${note.text}
   }
   function pendingFor(chatId) {
     const sessionId = sessionMap[chatId]?.sessionId;
-    const helpers = chats.get(chatId)?.turn?.children;
+    const turn = chats.get(chatId)?.turn;
+    const helpers = turn?.children;
     return [...pending.values()].filter(p => p.sessionId === sessionId || helpers?.has(p.sessionId))
-      .map(p => (p.sessionId === sessionId ? p : { ...p, callId: `${p.sessionId}:${p.callId}` })).map(({ callId, tool, reason, at }) => ({ callId, tool, reason, at }));
+      .map(p => {
+        const callId = p.sessionId === sessionId ? p.callId : `${p.sessionId}:${p.callId}`;
+        return { callId, tool: p.tool, reason: p.reason, at: p.at, approvalKey: turn?.approvals.get(callId)?.key };
+      });
   }
 
   /** Every chat that has an approval waiting, for the task board: the chat, its working folder and what is waiting (same items as pendingFor). */
@@ -2353,7 +2801,11 @@ ${note.text}
     mkdirSync(checkpointDir, { recursive: true, mode: 0o700 });
     writeFileSync(pauseMarker, '', { mode: 0o600 });
     const targets = [...chats.values()];
-    const turns = targets.map(c => ({ c, turn: c.turn, starting: c.starting }));
+    for (const c of targets) if (c.admission?.probing) c.admission.finishCommand('cancelled');
+    // updatePaused blocks new submissions. Wait for the bounded requests
+    // already in flight so their helpers are covered by the same checkpoint.
+    await Promise.all(targets.flatMap(c => [...(c.helperAdmissions ?? [])]));
+    const turns = targets.map(c => ({ c, turn: c.turn, starting: c.starting, idle: activeIdleHelpers(c) }));
     const snapshot = () => turns.map(({ c, turn }) => ({
       chatId: c.id, sessionId: sessionMap[c.id]?.sessionId, cwd: c.wakeOptions?.workspacePath ?? sessionMap[c.id]?.cwd,
       plan: plans.get(c.id), queue: queueView(c.id), parent: turn?.updateSnapshot() ?? c.last ?? null
@@ -2376,13 +2828,15 @@ ${note.text}
       // their own terminal event in the receipt just as for interrupted children.
       const acknowledged = new Set();
       for (;;) {
-        const helpers = turns.flatMap(({ c, turn }) =>
-          [...(turn?.children.values() ?? [])].filter(child => !acknowledged.has(child)).map(child => ({ c, turn, child })));
+        const helpers = turns.flatMap(({ c, turn, idle }) => [
+          ...[...(turn?.children.values() ?? [])].map(child => ({ c, turn, child })),
+          ...idle.map(child => ({ c, child })),
+        ]).filter(({ child }) => !acknowledged.has(child));
         if (!helpers.length) break;
         const results = await Promise.allSettled(helpers.map(async ({ c, turn, child }) => {
           const receipt = { chatId: c.id, helperId: child.id, confirmed: false };
           receipts.push(receipt);
-          if (!child.done) await beforeAbort(() => turn.stopChild(child), AbortSignal.timeout(helperStopMs));
+          if (!child.done) await beforeAbort(() => turn ? turn.stopChild(child) : interruptChild(rt, child.parentSessionId, child.id), AbortSignal.timeout(helperStopMs));
           await until(() => child.confirmedEnd, helperStopMs, 'Helper did not confirm its stop: ' + child.id);
           receipt.confirmed = true;
           acknowledged.add(child);
@@ -2405,12 +2859,12 @@ ${note.text}
       const failedParents = parentStops.filter(result => result.status === 'rejected');
       if (failedParents.length) throw new Error(failedParents.map(result => result.reason.message).join(', '));
       if (starting) await beforeAbort(() => starting, AbortSignal.timeout(startTimeoutMs));
-      await until(() => targets.every(c => !c.turn && !c.starting && !c.holding), controlRpcMs, 'An agent session is still busy.');
+      await until(() => targets.every(c => !c.starting && !busy(c)), controlRpcMs, 'An agent session is still busy.');
       for (const { turn } of turns) {
         if (turn && [...turn.children.values()].some(child => !acknowledged.has(child) || !child.confirmedEnd)) throw new Error('A helper has no confirmed end event.');
       }
       const harness = rt?.hp;
-      await close();
+      await closeRuntime();
       // A record left by an app that was killed has no running Harness of this host behind it: it is cleared as the next start would clear it, and only a Harness of ours that is really still there refuses the update.
       const stale = harness?.running ? { live: true } : await settleStaleAgent(join(root, 'harness.pid'));
       if (stale.live || existsSync(join(root, 'harness.pid'))) throw new Error('The Harness process has no confirmed exit.');
@@ -2423,41 +2877,91 @@ ${note.text}
     }
   }
 
-  async function close() {
+  async function archiveSession(chatId, paused, rpc) {
+    ownership.ready();
+    const id = sessionMap[chatId]?.sessionId;
+    if (!id) return true;
+    // At gateway boot the restoring request is waiting for us in ensureRuntime.
+    // No turn has been admitted on that process yet.
+    if (!rpc && (isRunning(chatId) || pendingFor(chatId).length)) throw new AgentUnavailable('Stop this chat first.', 'turn-active');
+    if (!rpc && !rt?.hp.running) return false;
+    const runtime = rt;
+    await setArchived(rpc ?? ((name, args) => boundedRpc(runtime, name, args)), id, paused);
+    const c = chats.get(chatId);
+    if (paused && c) { c.wake?.close(); c.wake = null; }
+    return true;
+  }
+
+  // Never stop a different chat to perform deletion. While the process is
+  // offline, new launches queue behind the maintenance operation.
+  async function whenOffline(work) {
+    if (maintenance || starting || preparation || (rt && !canReapRuntime())) return false;
+    maintenance = (async () => {
+      const runtime = rt;
+      if (runtime) {
+        await closeRuntime();
+        if (runtime.hp.running) return false;
+      }
+      if (!confirmedOffline(join(root, 'harness.pid'))) return false;
+      await work();
+      return true;
+    })();
+    try { return await maintenance; } finally { maintenance = null; }
+  }
+
+  async function closeRuntime() {
+    // Stop can cancel a chat while the shared process is still launching. Wait for
+    // that launch to settle so the child cannot outlive this bridge.
+    if (!rt && starting) await starting.catch(() => {});
     clearIdleReap();
     for (const c of chats.values()) { c.wake?.close(); c.wake = null; }
     const r = rt; rt = null;
     if (r) { r.events?.close(); r.gw.close(); await r.hp.stop(); }
   }
 
-  function removeHarnessSessionDir(sessionId) {
-    if (typeof sessionId !== 'string' || !sessionId || sessionId.includes('..') || !/^[A-Za-z0-9._-]+$/.test(sessionId)) return;
-    const sessionsRoot = join(home, 'sessions');
-    if (!existsSync(sessionsRoot)) return;
-    const targetName = `session-${sessionId}`;
-    let entries;
-    try { entries = readdirSync(sessionsRoot, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const candidate = join(sessionsRoot, entry.name, targetName);
-      try {
-        if (existsSync(candidate)) rmSync(candidate, { recursive: true, force: true });
-      } catch { /* best-effort cleanup (e.g. Windows file locks) */ }
-    }
+  async function close() {
+    try { await closeRuntime(); } finally { ownership.close(); receipts.close(); }
   }
 
-  /** Let go of a chat's Harness session mapping (a task starts every run in a session of its own). */
-  function forget(chatId) {
-    if (chats.get(chatId)?.turn) return;
-    const sessionId = sessionMap[chatId]?.sessionId ?? null;
-    chats.get(chatId)?.wake?.close();
+  function isRunning(chatId) {
+    const c = chats.get(chatId);
+    return !!(c && (c.admission || c.starting || busy(c)));
+  }
+  function detachChat(chatId) {
+    const c = chats.get(chatId);
+    if (c) {
+      c.wakeOptions = null;
+      c.wake?.close();
+      for (const helper of c.idleHelpers?.values() ?? []) helper.close?.();
+      for (const payload of [c.last, ...(c.woken ?? [])]) evictLastPayload(payload);
+    }
     const li = lastLru.indexOf(chatId);
     if (li >= 0) lastLru.splice(li, 1);
-    delete sessionMap[chatId];
+    queues.delete(chatId);
     chats.delete(chatId);
-    persist();
-    if (sessionId) removeHarnessSessionDir(sessionId);
     scheduleIdleReap();
+  }
+
+  /** Detach only. Scheduled tasks and trials have no reusable conversation. */
+  function forget(chatId) {
+    if (isRunning(chatId) || !ownership.health().ok) return false;
+    if (/^(task|timeskip):/.test(chatId)) {
+      if (!ownership.release(chatId, ownership.owned(chatId))) return false;
+      receipts.purge(chatId);
+    } else ownership.retire(chatId);
+    detachChat(chatId);
+    return true;
+  }
+
+  /** Only the purge worker may release an exact, inactive ownership set. */
+  function releaseSessions(chatId, ids) {
+    if (isRunning(chatId) || pendingFor(chatId).length) return false;
+    const owned = ownership.owned(chatId);
+    if (owned.length !== ids.length || owned.some(id => !ids.includes(id))) return false;
+    plans.clear(chatId);
+    if (!ownership.release(chatId, ids)) return false;
+    detachChat(chatId);
+    return true;
   }
 
   function helperState(chatId, helperId) {
@@ -2468,7 +2972,10 @@ ${note.text}
       ?? null;
   }
 
-  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, chatIdOfSession: chatOfSession, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
+  return {
+    whenOffline, archiveSession, closeRuntime, releaseSessions, ownedSessions: ownership.owned, sessionOwner: ownership.owner, sessionInventory: ownership.inventory, sessionHealth: ownership.health,
+    reserveRequest, purgeReceipts: receipts.purge, requestReceipt: receipts.receipt, prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, claimTool, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, chatIdOfSession: chatOfSession, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning, _debug: () => ({ rt, sessionMap, chats }),
+  };
 }
 
 /** A goal that stopped by itself, in words. */
@@ -2497,14 +3004,19 @@ export function plainGoalError(e) {
 
 /** The Harness session of a chat that existed before the agent did (or moved folders) knows nothing; carry a bounded summary including prior tool actions. */
 export function withEarlierConversation(history, message) {
-  const rows = history.filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && (m.content.trim() || (Array.isArray(m.agentTools) && m.agentTools.length))).slice(-12);
-  if (!rows.length) return message;
-  const text = rows.map(m => {
-    const toolsNote = m.role === 'assistant' && Array.isArray(m.agentTools) && m.agentTools.length
-      ? ` [tools: ${m.agentTools.slice(0, 8).map(t => `${t.name}${t.preview ? ` ${String(t.preview).slice(0, 80)}` : ''} (${t.state ?? 'done'})`).join(', ')}]`
-      : '';
-    const body = m.content.length > 1500 ? `${m.content.slice(0, 1499)}…` : m.content;
-    return `${m.role}:${toolsNote} ${body}`.replace(':  ', ': ');
-  }).join('\n');
-  return `Earlier in this conversation, before you were given tools:\n${text}\n\nCurrent message:\n${message}`;
+  return conversationHandoff(history, message).prompt;
+}
+
+
+/** Local routes precede network providers in the profile and its key table. */
+export function activeLocalTarget(profile, key, instances) {
+  const index = profile.routes.findIndex(r => r.kind === 'local' &&
+    (r.route === key || Object.values(r.shaped ?? {}).includes(key)));
+  if (index < 0) return null;
+  const route = profile.routes[index];
+  const base = profile.shapeTargets[route.shaped?.[0]];
+  if (!base) return null;
+  const live = instances.find(i => i.id === route.instanceId);
+  return live && live.modelId === route.modelId && live.baseUrl === base &&
+    (live.key || 'strata-local') === profile.env['STRATA_LOCAL_KEY_' + index] ? base : null;
 }

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { open, rename, mkdir } from 'node:fs/promises';
+import { open, rename, mkdir, lstat, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -31,4 +31,38 @@ export async function saveCheckpoint(dir, name, value) {
   finally { await handle.close(); }
   await rename(tmp, file);
   return file;
+}
+
+// An update archive can contain several unrelated chats and shared Git diffs.
+// Remove only the deleted chat and its receipts, preserving the rest.
+export async function forgetCheckpointChat(root, chatId) {
+  const dir = join(root, 'update-checkpoints');
+  const folders = await readdir(dir, { withFileTypes: true }).catch(e => {
+    if (e.code === 'ENOENT') return [];
+    throw e;
+  });
+  if (!folders.length) return;
+  if (!(await lstat(dir)).isDirectory()) throw Error('Invalid update checkpoint folder.');
+  for (const entry of folders) {
+    if (!entry.isDirectory() || !/^[a-f0-9-]{36}$/i.test(entry.name)) continue;
+    const folder = join(dir, entry.name);
+    for (const name of ['before', 'ready', 'incomplete']) {
+      const path = join(folder, name + '.json');
+      const info = await lstat(path).catch(e => {
+        if (e.code === 'ENOENT') return null;
+        throw e;
+      });
+      if (!info) continue;
+      if (!info.isFile() || info.nlink !== 1) throw Error('Invalid update checkpoint.');
+      const snapshot = JSON.parse(await readFile(path, 'utf8'));
+      let changed = false;
+      for (const field of ['chats', 'receipts']) {
+        if (!Array.isArray(snapshot[field])) continue;
+        const keep = snapshot[field].filter(row => row?.chatId !== chatId);
+        if (keep.length !== snapshot[field].length) changed = true;
+        snapshot[field] = keep;
+      }
+      if (changed) await saveCheckpoint(folder, name, snapshot);
+    }
+  }
 }

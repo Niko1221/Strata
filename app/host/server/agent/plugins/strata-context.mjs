@@ -16,6 +16,8 @@
  * outgoing request, and for local models it sets the request's reply ceiling. The real Harness tests exercise these hooks.
  */
 import { existsSync } from 'node:fs';
+import { projectResults } from './strata-results.mjs';
+import { taskContinuity } from '../task-continuity.mjs';
 import { optimizeContext, savedContextOptimizer } from '../context-optimizer.mjs';
 import { replyCap } from '../reply-cut.mjs';
 import { densityOf, estimateMessage, estimateTools, isContextOverflow, MAX_DENSITY, pressureNow, promptTokensOf, splitMessages, summaryBudget, usageOfEvent, WINDOW_SLACK, withSummaryLanguage } from '../context-budget.mjs';
@@ -39,27 +41,29 @@ const setBounded = (map, key, value, max = MAX_TRACKED_SESSIONS) => {
     map.delete(oldest);
   }
 };
-const bySessionId = new Map();
 const wrapped = new WeakSet();
-/** Densities that made a summary request fail on this server, per session id (the next request starts from a more careful one). */
-const careful = new Map();
 
 /** Give a new model the visible transcript and tool evidence. Native reasoning
  * remains on disk and is replayed verbatim only to the same provider and model. */
 export function projectForeignReasoning(options) {
   if (!options?.provider || !options.model || !Array.isArray(options.messages)) return options;
-  let changed = false;
-  const messages = options.messages.flatMap(message => {
+  let messages;
+  for (let i = 0; i < options.messages.length; i++) {
+    const message = options.messages[i];
     const source = message.source;
-    if (message.role !== 'assistant' || !source?.provider || !source.model
-        || (source.provider === options.provider && source.model === options.model)) return [message];
-    const content = message.content.filter(block => block.type !== 'reasoning');
-    if (content.length === message.content.length && source.replayState === undefined) return [message];
-    changed = true;
-    const { replayState: _native, ...neutral } = source;
-    return content.length ? [{ ...message, content, source: neutral }] : [];
-  });
-  return changed ? { ...options, messages } : options;
+    if (message.role === 'assistant' && source?.provider && source.model
+        && (source.provider !== options.provider || source.model !== options.model)) {
+      const content = message.content.filter(block => block.type !== 'reasoning');
+      if (content.length !== message.content.length || source.replayState !== undefined) {
+        messages ??= options.messages.slice(0, i);
+        const { replayState: _native, ...neutral } = source;
+        if (content.length) messages.push({ ...message, content, source: neutral });
+        continue;
+      }
+    }
+    messages?.push(message);
+  }
+  return messages ? { ...options, messages } : options;
 }
 
 export function apply(ctx, config = {}) {
@@ -70,10 +74,33 @@ export function apply(ctx, config = {}) {
   const meter = ctx.tokenMeter;
   const llm = ctx.llm;
   const optimizer = savedContextOptimizer(config.contextOptimizer);
+  const bySessionId = new Map();
+  // Increase density after overflow only within the session that observed it.
+  const careful = new Map();
+  // A fork can see inherited messages, but result_range may only read owned events.
+  // Keep the original text in forks so we never issue an unusable reference.
+  const active = new Map();
   /** Per-session optimizer state so concurrent chats never block or overwrite each other's optimizer telemetry. */
   const optimizingSessions = new Set();
   const lastOptimizationBySession = new Map();
   const log = (level, text) => { try { ctx.logger?.[level]?.(`strata-context: ${text}`); } catch { /* logging never blocks */ } };
+  const continuity = taskContinuity();
+  ctx.on?.('agent/pre-step', continuity.preStep);
+  const clearSample = session => {
+    samples.delete(session);
+    if (!session.id) return;
+    bySessionId.delete(String(session.id));
+    careful.delete(String(session.id));
+  };
+  ctx.on?.('session/disposed', session => {
+    clearSample(session);
+    active.delete(session.id);
+    lastOptimizationBySession.delete(String(session.id));
+  });
+  ctx.on?.('agent/status', ({ agent, status }) => {
+    if (status === 'running') active.set(agent.session.id, agent.session.inheritedEventCount > 0);
+    else active.delete(agent.session.id);
+  });
 
   // 1. The measured size of the prompt, from the model server's own report for each answer.
   if (meter && typeof meter.measure === 'function' && !wrapped.has(meter)) {
@@ -90,15 +117,11 @@ export function apply(ctx, config = {}) {
       return { ...m, totalTokens: total, nodes: m.nodes.map(n => ({ ...n, tokens: Math.ceil(n.tokens * density) })) };
     };
     ctx.on('session/event', (session, event) => {
+      if (event.type === 'compaction/end' && !event.data?.error) continuity.refresh(session);
       if (event.type === 'model/selection') {
         // The previous prompt was rendered for a different model or adapter.
-        samples.delete(session);
-        if (session.id) {
-          const sid = String(session.id);
-          bySessionId.delete(sid);
-          careful.delete(sid);
-          lastOptimizationBySession.delete(sid);
-        }
+        clearSample(session);
+        lastOptimizationBySession.delete(String(session.id));
         return;
       }
       if (event.type !== 'assistant/message') return;
@@ -155,6 +178,8 @@ export function apply(ctx, config = {}) {
     adapter.streamWithSnapshot = function streamWithSnapshot(options, snapshot) {
       if (paused()) throw new Error(pauseReason);
       let next = projectForeignReasoning(options);
+      if (typeof llm[Symbol.for('strata.requestView')] === 'function') next = llm[Symbol.for('strata.requestView')](next);
+      if (options?.purpose === undefined && !active.get(options?.sessionId)) next = projectResults(next);
       try {
         if (isLocalRoute(options?.provider) && options.purpose === undefined) {
           const model = this.modelOf(snapshot, options.provider, options.model);
@@ -192,33 +217,54 @@ export function apply(ctx, config = {}) {
     });
   });
 
-  /** A finished stream: its chunks, the text it wrote and why it ended. */
-  async function drain(iterable) {
-    let text = '', finish = null;
+  /** Keep original chunks for the final summary. Intermediate summaries only
+   * need text, with the first closed block taking precedence over deltas. */
+  async function drain(iterable, intermediate = false) {
+    let finish;
     const chunks = [];
+    const blocks = intermediate ? new Map() : null;
     for await (const chunk of iterable) {
-      chunks.push(chunk);
-      if (chunk.type === 'text-delta') text += chunk.text ?? '';
-      else if (chunk.type === 'finish') finish = chunk.reason;
+      if (!intermediate || chunk.type === 'finish') chunks.push(chunk);
+      if (chunk.type === 'finish') finish = chunk.reason;
+      if (!blocks || (chunk.type !== 'text-delta' && chunk.type !== 'block-end')) continue;
+      const index = chunk.index ?? 0;
+      const block = blocks.get(index) ?? { text: '' };
+      if (block.closed) continue;
+      if (chunk.type === 'block-end') {
+        if (chunk.block.type === 'image' || chunk.block.type === 'tool-call') {
+          throw new Error('Summarization returned a non-text action or image. The conversation was kept.');
+        }
+        block.text = chunk.block.type === 'text' ? chunk.block.text : '';
+        block.closed = true;
+      } else block.text += chunk.text ?? '';
+      blocks.set(index, block);
     }
+    if (!['stop', 'aborted', 'error', 'max-tokens'].includes(finish?.kind)) throw new Error('Summarization ended without a complete answer. The conversation was kept.');
+    const text = blocks && Array.from(blocks.values(), b => b.text).join('\n');
+    if (blocks && finish.kind === 'stop' && !text.trim()) throw new Error('An intermediate summary was empty. The conversation was kept.');
     return { text, finish, chunks };
   }
   const refusedForSize = finish => finish?.kind === 'error' && isContextOverflow(finish.failure ?? finish);
 
   async function* summaryStream(options, original) {
     const optKey = String(options.sessionId ?? '');
+    options.signal?.throwIfAborted?.();
     if (optimizer.enabled && !optimizingSessions.has(optKey)) {
+      // An active sibling may need the same inference slot. Prefer deterministic
+      // excerpt selection under contention. Never enqueue speculative summaries.
+      const local = optimizingSessions.size > 0 || active.size > Number(active.has(options.sessionId));
+      const selector = local ? { ...optimizer, model: 'builtin' } : optimizer;
       const started = performance.now();
       optimizingSessions.add(optKey);
       let result;
-      try { result = await optimizeContext(optimizer, options); }
+      try { result = await optimizeContext(selector, options); }
       catch { result = { reason: 'optimizer-failed' }; }
       finally { optimizingSessions.delete(optKey); }
       if (paused()) throw new Error(pauseReason);
       options.signal?.throwIfAborted();
       const elapsed = Math.round(performance.now() - started);
       const outcome = result.text
-        ? { state: 'selected', sourceBytes: result.sourceBytes, outputBytes: result.outputBytes, durationMs: elapsed }
+        ? { state: 'selected', sourceBytes: result.sourceBytes, outputBytes: result.outputBytes, durationMs: elapsed, ...(local ? { method: 'builtin-busy' } : {}) }
         : { state: 'fallback', reason: result.reason, durationMs: elapsed };
       if (optKey) setBounded(lastOptimizationBySession, optKey, outcome);
       if (result.text) {
@@ -231,6 +277,7 @@ export function apply(ctx, config = {}) {
     }
     let model;
     try { model = await llm.resolveModelInfo(options.provider, options.model, options.signal); } catch { /* use the Harness defaults */ }
+    options.signal?.throwIfAborted?.();
     // Keep the cheaper summary (#7385) when this exact model supports turning reasoning off.
     const compactionReasoning = config.compactionReasoning === true || process.env.STRATA_COMPACTION_REASONING === 'on';
     const turnReasoningOff = !compactionReasoning && model?.reasoning?.efforts?.some(effort => effort.id === 'off');
@@ -244,9 +291,14 @@ export function apply(ctx, config = {}) {
     let density = Math.max(careful.get(key) ?? 1, own ? densityOf(own.real, own.estimated) : 1);
     const price = list => list.reduce((n, m) => n + estimateMessage(m), 0) * density;
     const limit = window - summaryTokens - WINDOW_SLACK;
-    // The whole request fits by this price: ask as the Harness would (the model server's cache of the conversation is reused).
-    if (price(messages) + estimateTools({ tools: options.tools }) * density <= limit) {
+    // Keep a warm prefix when possible. If the declarations alone force another
+    // inference round, omit them from this read-only summary instead of splitting it.
+    const bodyPrice = price(messages);
+    const toolsPrice = estimateTools({ tools: options.tools }) * density;
+    if (bodyPrice <= limit) {
+      if (bodyPrice + toolsPrice > limit) options = { ...options, tools: undefined };
       const first = await drain(original.call(this, options));
+      options.signal?.throwIfAborted?.();
       if (!refusedForSize(first.finish)) { for (const chunk of first.chunks) yield chunk; return; }
       density = Math.min(MAX_DENSITY, density * 1.6);
       setBounded(careful, key, density);
@@ -257,7 +309,7 @@ export function apply(ctx, config = {}) {
     const system = messages[0]?.role === 'system' ? messages[0] : null;
     const body = messages.slice(system ? 1 : 0, -1);
     let tools = options.tools;
-    if (tools && estimateTools({ tools }) * density > window / 3) tools = undefined;   // a long tool list only describes tools: the summary does not need it
+    if (tools && (bodyPrice + toolsPrice > limit || estimateTools({ tools }) * density > window / 3)) tools = undefined;
     const fixed = (system ? estimateMessage(system) : 0) * density + estimateTools({ tools }) * density + estimateMessage(instruction) * density;
     let budget = summaryBudget({ window, summaryTokens: summaryTokens * 2, systemTokens: fixed, instructionTokens: 0 });
     // Keep completed work across a size retry. Re-split the original messages
@@ -273,10 +325,13 @@ export function apply(ctx, config = {}) {
         const carried = summary ? [{ role: 'user', content: [{ type: 'text', text: `<compacted-summary>\n${summary}\n</compacted-summary>` }] }] : [];
         const { tools: _drop, ...rest } = options;
         const piece = { ...rest, ...(tools ? { tools } : {}), messages: [...(system ? [system] : []), ...carried, ...runs[i], instruction] };
-        const { text, finish, chunks } = await drain(original.call(this, piece));
+        const intermediate = i < runs.length - 1;
+        const { text, finish, chunks } = await drain(original.call(this, piece), intermediate);
+        options.signal?.throwIfAborted?.();
         if (refusedForSize(finish)) { failed = finish; break; }
-        // The last piece's answer is the summary the Harness reads; a piece that ended in another error ends the request the same way.
-        if (i === runs.length - 1 || finish?.kind === 'error' || finish?.kind === 'aborted') { for (const chunk of chunks) yield chunk; return; }
+        // A truncated intermediate summary must reach the Harness as a
+        // failure. Continuing would silently replace history with a suffix.
+        if (!intermediate || finish.kind !== 'stop') { yield* chunks; return; }
         summary = text;
         summarised += runs[i].length;
       }

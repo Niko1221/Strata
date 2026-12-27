@@ -33,16 +33,19 @@ export function extractCallContext(rawArgs = {}, meta = null, env = process.env)
     ?? nonEmpty(meta?.workspacePath)
     ?? nonEmpty(meta?.strataWorkspacePath)
     ?? nonEmpty(env?.STRATA_WORKSPACE_PATH);
+  // The exact tool event of this call (strata-session-context.mjs): the host claims it once.
+  const origin = args.__strataOrigin && typeof args.__strataOrigin === 'object' ? args.__strataOrigin : null;
+  delete args.__strataOrigin;
   delete args.__strata_session_id;
   delete args.__strata_workspace_path;
-  return { args, sessionId, workspacePath };
+  return { args, sessionId, workspacePath, ...(origin ? { origin } : {}) };
 }
 
-export async function callHostTool(name, rawArgs, { apiBase = API_BASE, token = TOKEN, fetchImpl = fetch, meta = null, env = process.env } = {}) {
+export async function callHostTool(name, rawArgs, { apiBase = API_BASE, token = TOKEN, fetchImpl = fetch, meta = null, env = process.env, signal: stop = null } = {}) {
   if (!apiBase || !token) {
     throw new Error('Visual browser bridge is not configured on this host.');
   }
-  const { args, sessionId, workspacePath } = extractCallContext(rawArgs, meta, env);
+  const { args, sessionId, workspacePath, origin } = extractCallContext(rawArgs, meta, env);
   const response = await fetchImpl(`${apiBase}/call`, {
     method: 'POST',
     headers: {
@@ -54,8 +57,10 @@ export async function callHostTool(name, rawArgs, { apiBase = API_BASE, token = 
       args,
       ...(sessionId ? { sessionId } : {}),
       ...(workspacePath ? { workspacePath } : {}),
+      ...(origin ? { origin } : {}),
     }),
-    signal: AbortSignal.timeout(60_000),
+    // The host sees the closed connection when the person stops the reply: a step that still waits there is not done.
+    signal: stop ? AbortSignal.any([AbortSignal.timeout(60_000), stop]) : AbortSignal.timeout(60_000),
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -73,12 +78,14 @@ export async function callHostTool(name, rawArgs, { apiBase = API_BASE, token = 
 }
 
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('visual-browser-mcp.mjs')) {
+  const running = new Map();   // request id -> what stops it
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', async line => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let req;
     try { req = JSON.parse(trimmed); } catch { return; }
+    if (req.method === 'notifications/cancelled') { running.get(req.params?.requestId)?.abort(); return; }
     if (req.id === undefined || req.id === null) return;
 
     try {
@@ -112,8 +119,10 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
         const name = req.params?.name;
         const args = req.params?.arguments ?? {};
         const meta = req.params?._meta ?? null;
+        const stop = new AbortController();
+        running.set(req.id, stop);
         try {
-          const result = await callHostTool(name, args, { meta });
+          const result = await callHostTool(name, args, { meta, signal: stop.signal });
           write({ jsonrpc: '2.0', id: req.id, result });
         } catch (err) {
           write({
@@ -124,7 +133,7 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
               content: [{ type: 'text', text: String(err?.message ?? err) }],
             },
           });
-        }
+        } finally { running.delete(req.id); }
         return;
       }
       write({ jsonrpc: '2.0', id: req.id, error: { code: -32601, message: `Method not found: ${req.method}` } });

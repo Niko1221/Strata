@@ -4,6 +4,8 @@
  * `source.rpcId`) and the idle agent opens a turn for it, so nothing was following the session and the reply never reached the page. This watches an idle session and says once when a new turn begins.
  */
 
+import { followSession } from './session-follow.mjs';
+
 /** The events that open a turn on the session. */
 export const WAKE_EVENTS = new Set(['turn/start', 'user/message', 'step/start']);
 
@@ -67,7 +69,7 @@ export function watchForWake({ gw, sessionId, onWake, onJobEvent = null, hasOpen
       }
     }
   };
-  stream = gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
+  stream = followSession(gw, { address: { kind: 'session', sessionId }, assistantStream: true }, {
     onItem: item => {
       if (done) return;
       // A re-opened stream (the socket came back) starts with a fresh snapshot: a turn that began while it was away is in its records.
@@ -85,7 +87,7 @@ export function watchForWake({ gw, sessionId, onWake, onJobEvent = null, hasOpen
       if (item.type === 'event') see(item.event);
     },
     onError: () => close(),
-  });
+  }, after);
   timer = setTimeout(close, maxMs);
   timer.unref?.();
   return { close, get active() { return !done; } };

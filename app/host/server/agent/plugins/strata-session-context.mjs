@@ -8,6 +8,8 @@
  * model-visible schema. The MCP bridges strip those internal fields and forward them as top-level metadata.
  */
 
+import { originOf } from './strata-tool-origin.mjs';
+
 export const name = 'strata-session-context';
 export const inject = ['tools', 'sessions'];
 
@@ -88,8 +90,9 @@ export function wrapSessionContextTool(ctx, def, fallbackAgent = null) {
 export function apply(ctx) {
   // Primary hook: runs on every tool execution with the exact calling agent (`exec.agent`),
   // regardless of whether the tool definition is shared across agents or registered lazily.
-  ctx.on('tools/execute', (exec, next) => {
+  ctx.on('tools/execute', async (exec, next) => {
     if (isScopedMcpTool(exec?.name) && exec?.agent) {
+      const origin = originOf(exec);
       const context = resolveAgentSessionContext(ctx, exec.agent);
       if (exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments) && Object.isExtensible(exec.arguments)) {
         if (context.sessionId && !nonEmptyString(exec.arguments.__strata_session_id)) {
@@ -100,6 +103,12 @@ export function apply(ctx) {
         }
       } else {
         try { exec.arguments = attachSessionContextArgs(exec.arguments, context); } catch { /* read-only exec object; def.execute wrapper handles it */ }
+      }
+      // The model cannot write this field: it is set after its arguments were checked and approved, and taken out again when the call is over.
+      if (origin) {
+        const args = exec.arguments;
+        try { exec.arguments = { ...args, __strataOrigin: origin }; } catch { return next(); }
+        try { return await next(); } finally { exec.arguments = args; }
       }
     }
     return next();

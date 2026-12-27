@@ -10,6 +10,7 @@
 import { toolUpdate, TokenCount, fmtTokens } from './status.mjs';
 import { askFor } from './ask.mjs';
 import { FIT_TEXT, fill } from './context-fit.mjs';
+import { UsageMeter } from './usage.mjs';
 import { isContextOverflow } from './context-budget.mjs';
 import { ToolDraft, cutCalls } from './reply-cut.mjs';
 import { REFUSED as ADMIN_REFUSED } from './admin-tool-mcp.mjs';
@@ -17,7 +18,7 @@ import { BLOCKED_REASON } from './plugins/strata-gate.mjs';
 
 const SHELL = new Set(['pwsh', 'bash', 'job_kill', 'job_output', 'job_list']);
 const WRITE = new Set(['write', 'edit']);
-const READ = new Set(['read', 'glob', 'grep', 'read_image', 'working_directory', 'todo_write', 'get_goal', 'list_agents', 'skill', 'present']);
+const READ = new Set(['read', 'read_batch', 'find_tools', 'result_range', 'glob', 'grep', 'read_image', 'working_directory', 'todo_write', 'get_goal', 'list_agents', 'skill', 'present']);
 
 /** Delegation tools have no card: the helper agents show as rows, and the tool's raw reply ("started subagent <id>") is not for the person. */
 export const NO_CARD = new Set(['subagent', 'subagent_fork', 'send_message', 'interrupt_agent', 'list_agents']);
@@ -59,6 +60,10 @@ const WORDS = {
   'mcp__strata-memory__memory_forget': a => ['Removes a saved memory.', a.id ?? a.query ?? ''],
   'mcp__strata-memory__workspace_search': a => ['Searches the codebase (hybrid BM25 + semantic + symbols).', a.query],
   read: a => ['Reads a file.', a.file_path ?? a.path],
+  read_batch: a => ['Reading file sections', Array.isArray(a.ranges) ? a.ranges.slice(0, 4)
+    .map(r => typeof r?.file_path === 'string' ? r.file_path.split(/[\\/]/).at(-1) : '').filter(Boolean).join(', ') : ''],
+  find_tools: a => ['Checking available tools', typeof a.query === 'string' ? a.query : ''],
+  result_range: () => ['Reading original output', ''],
   glob: a => ['Looks for files by name.', a.pattern],
   grep: a => ['Searches inside files.', a.pattern ?? a.query],
   read_image: a => ['Looks at a picture.', a.file_path ?? a.path],
@@ -86,6 +91,9 @@ const VERBS = {
   write: ['Writing a file', 'Wrote a file', "Couldn't write the file"],
   edit: ['Changing a file', 'Changed a file', "Couldn't change the file"],
   read: ['Reading a file', 'Read a file', "Couldn't read the file"],
+  read_batch: ['Reading file sections', 'Read file sections', "Couldn't read all sections"],
+  find_tools: ['Checking available tools', 'Checked available tools', "Couldn't check available tools"],
+  result_range: ['Reading original output', 'Read original output', "Couldn't read original output"],
   read_image: ['Looking at a picture', 'Looked at a picture', "Couldn't look at the picture"],
   glob: ['Searching for files', 'Searched for files', "Couldn't search for files"],
   grep: ['Searching inside files', 'Searched inside files', "Couldn't search inside files"],
@@ -225,6 +233,20 @@ export function outcomeText(tool, text, args = {}) {
   return text;
 }
 
+// The batch envelope may succeed with an individual permission failure. Keep the model-facing
+// result intact. The activity card gets a bounded view with the failed rows first.
+function batchReceipt(message, ranges) {
+  const raw = message?.content?.[0]?.text;
+  if (!Array.isArray(ranges) || typeof raw !== 'string' || raw.length > 96000) return null;
+  let rows;
+  try { rows = JSON.parse(raw); } catch { return null; }
+  if (!Array.isArray(rows) || rows.length > 4 || rows.length !== ranges.length ||
+      rows.some((r, i) => r?.range !== i + 1 || typeof r.ok !== 'boolean' || typeof r.text !== 'string')) return null;
+  const failed = rows.some(r => !r.ok);
+  if (failed) rows.sort((a, b) => Number(a.ok) - Number(b.ok));
+  return { failed, text: rows.map(r => `[${r.range}] ${clip(r.text, 960)}`).join('\n') };
+}
+
 /** Text of a tool-result message, bounded. */
 export function resultText(message) {
   const parts = Array.isArray(message?.content) ? message.content : [];
@@ -252,10 +274,9 @@ export class TurnProjector {
     this.policy = policy;
     this.byPolicy = new Set();       // callIds the approval policy rejected without asking
     this.tools = new Map();          // callId -> { card, calledAt }
-    this.tokensIn = 0;
-    this.tokensOut = 0;
+    this.usage = new UsageMeter();
+    this.firstTextAt = null;
     this.contextTokens = null;       // the LAST model request's prompt + reply: what the context holds now (the sums above count every request again)
-    this.usageSeen = false;
     this.firstTokenAt = null;
     this.streams = new Map();        // attemptId -> { first, last, chunks, chars }: the time a model request actually spent producing
     this.lastStats = 0;
@@ -268,6 +289,25 @@ export class TurnProjector {
     this.composing = new Map();      // callId -> ToolDraft: a tool call the model is still writing (still here at a cut reply = it was lost)
     this.lastOutput = 0;             // tokens the LAST model request produced
     this.running = [];               // callIds of tools that are running, oldest first
+  }
+
+  get tokensIn() { return this.usage.input; }
+  get tokensOut() { return this.usage.output; }
+  get usageSeen() { return this.usage.reported > 0; }
+
+  // Wall-clock timings include setup. Engine attribution still uses the later runtime start.
+  #elapsed(at) { return Math.max(0, at - (this.queuedAt ?? this.startedAt)); }
+
+  accounting(options) {
+    const firstTextMs = this.firstTextAt === null ? undefined : this.#elapsed(this.firstTextAt);
+    return this.usage.snapshot({ ...options, firstTextMs });
+  }
+
+  #context(sample, out) {
+    if (!sample) return;
+    this.lastOutput = sample.output;
+    this.contextTokens = sample.input + sample.output;
+    out.push({ type: 'context', contextTokens: this.contextTokens, contextMax: this.window || undefined });
   }
 
   #status(update) { if (this.onStatus) this.onStatus(update); }
@@ -319,7 +359,7 @@ export class TurnProjector {
     const { tokens, seconds } = this.decode();
     if (seconds < 0.5) return;
     this.lastStats = now;
-    out.push({ type: 'stats', tokensOut: tokens, tps: Number((tokens / seconds).toFixed(1)), source: 'stream' });
+    out.push({ type: 'stats', elapsedMs: this.#elapsed(now), tokensOut: tokens, tps: Number((tokens / seconds).toFixed(1)), source: 'stream' });
   }
 
   decode() {
@@ -336,6 +376,7 @@ export class TurnProjector {
       if (f.type === 'chunk') {
         const c = f.chunk;
         if (c.type === 'text-delta' && c.text) {
+          if (this.firstTextAt === null && c.text.trim()) this.firstTextAt = Date.now();
           this.firstTokenAt ??= Date.now();
           this.#produced(f.attemptId, c.text, out);
           this.emittedAny = true;
@@ -353,6 +394,7 @@ export class TurnProjector {
           this.#status({ phase: 'thinking', code: 'thinking', text: `Thinking… ${fmtTokens(this.reasoning.tokens)} tokens`, key: 'Thinking… {0} tokens', values: [fmtTokens(this.reasoning.tokens)], tokens: this.reasoning.tokens, args: { tokens: this.reasoning.tokens } });
           out.push({ type: 'reasoning', text: piece });
         } else if (c.type === 'tool-call-delta' && c.id) {
+          this.firstTokenAt ??= Date.now();
           // The model is writing a tool call. For a big file this is the long silent part: nothing else arrives until it is finished.
           const call = this.composing.get(c.id) ?? new ToolDraft(c.id, c.name ?? '');
           if (c.name) call.name = c.name;
@@ -370,21 +412,14 @@ export class TurnProjector {
             if (now - call.at >= 200) { call.at = now; out.push(call.frame({ scope: toolScope(call.name), verb: toolVerb(call.name, 'running') })); }
           }
         } else if (c.type === 'usage' && c.usage) {
-          this.usageSeen = true;
-          // The Harness counts input, cache reads and cache writes apart (a prompt the server's conversation cache already held is `cacheReadTokens`,
-          // not `inputTokens`): the prompt of a request is all three. Counting only `inputTokens` made a long agent chat look nearly empty (0%).
-          const prompt = (Number(c.usage.inputTokens) || 0) + (Number(c.usage.cacheReadTokens) || 0) + (Number(c.usage.cacheWriteTokens) || 0);
-          this.tokensIn += prompt;
-          this.tokensOut += Number(c.usage.outputTokens) || 0;
-          this.lastOutput = Number(c.usage.outputTokens) || 0;
-          this.contextTokens = prompt + (Number(c.usage.outputTokens) || 0);
-          out.push({ type: 'context', contextTokens: this.contextTokens, contextMax: this.window || undefined });
+          this.#context(this.usage.live(c.usage), out);
         }
       }
       return out;
     }
     if (item.type !== 'event') return out;
     const e = item.event;
+    this.#context(this.usage.event(e), out);
     const d = e.data ?? {};
     switch (e.type) {
       case 'assistant/message': {
@@ -399,7 +434,7 @@ export class TurnProjector {
         if (NO_CARD.has(d.name)) break;
         const args = parseArguments(d.arguments);
         const card = { ...presentTool({ callId: d.callId, name: d.name, args }), state: 'running' };
-        this.tools.set(d.callId, { card, calledAt: e.time });
+        this.tools.set(d.callId, { card, calledAt: e.time, seq: e.seq, requestedUnder: this.policy });
         const draft = this.composing.get(d.callId);
         this.composing.delete(d.callId);
         if (draft && draft.bytes > 0 && !NO_CARD.has(d.name)) out.push(draft.frame({ done: true }));
@@ -411,8 +446,10 @@ export class TurnProjector {
       case 'approval/asked': {
         if (!d.callId) break;
         this.asked.set(d.id, d.callId);
-        if (this.policy === 'never') break;
         const entry = this.tools.get(d.callId);
+        // A permission change can land between the call and its durable
+        // question. Keep an existing Manual request visible after a switch.
+        if (this.policy === 'never' && entry?.requestedUnder !== 'ask') break;
         this.#status({ phase: 'approval', code: 'waiting-approval', text: 'Waiting for your answer…', args: { tool: entry?.card.name ?? '' } });
         const patch = { state: 'proposed', effect: clip(d.reason ?? entry?.card.effect ?? 'Needs your approval.', 400) };
         const frame = this.#card(d.callId, patch);
@@ -421,7 +458,7 @@ export class TurnProjector {
       }
       case 'approval/decided': {
         const callId = this.asked.get(d.id);
-        if (callId && this.policy === 'never' && d.outcome !== 'allowed-once') {
+        if (callId && this.policy === 'never' && this.tools.get(callId)?.card.state !== 'proposed' && d.outcome !== 'allowed-once') {
           this.byPolicy.add(callId); this.denied.add(callId);
           const frame = this.#card(callId, { state: 'denied', result: NOT_IN_MODE });
           if (frame) out.push(frame);
@@ -438,25 +475,28 @@ export class TurnProjector {
         if (!entry) break;
         this.running = this.running.filter(id => id !== callId);
         this.#afterTool();
-        const isError = d.message?.isError === true;
         const denied = this.denied.has(callId);
+        const batch = entry.card.name === 'read_batch' && !denied && !d.message?.isError
+          ? batchReceipt(d.message, entry.card.args?.ranges) : null;
+        const isError = d.message?.isError === true || batch?.failed === true;
+        const result = batch?.text ?? resultText(d.message);
         const frame = this.#card(callId, {
           state: denied ? 'denied' : isError ? 'error' : 'done',
           // A card the person (or the mode) refused keeps its plain sentence; the model's own error text ("the user rejected ...") is not for them.
-          result: this.byPolicy.has(callId) ? NOT_IN_MODE : denied ? (entry.card.result ?? 'Denied. Nothing ran.') : isError ? withPlain(resultText(d.message)) : outcomeText(entry.card.name, resultText(d.message), entry.card.args),
+          result: this.byPolicy.has(callId) ? NOT_IN_MODE : denied ? (entry.card.result ?? 'Denied. Nothing ran.') : isError ? withPlain(result) : outcomeText(entry.card.name, result, entry.card.args),
           durationMs: Math.max(0, (e.time ?? 0) - entry.calledAt),
         });
         if (frame) out.push(frame);
         // #7184: the same call failed earlier in this turn and has now worked: the failed row is no longer true
         if (!denied && !isError) out.push(...this.#supersede(callId));
         // #5968: the person chose No at the Windows administrator prompt: one plain line in the reply, in their language
-        if (!denied && entry.card.name === ADMIN_TOOL_NAME && resultText(d.message).startsWith(ADMIN_REFUSED)) {
+        if (!denied && entry.card.name === ADMIN_TOOL_NAME && result.startsWith(ADMIN_REFUSED)) {
           out.push({ type: 'delta', own: true, text: `\n\n${ADMIN_REFUSED_LINE}`, key: ADMIN_REFUSED_LINE, values: [], noteReason: 'admin-refused' });
         }
         // #5737: the gate refused a call that named a blocked folder: one plain line in the reply that says which folder
-        const blockedAt = resultText(d.message).indexOf(BLOCKED_REASON);
+        const blockedAt = result.indexOf(BLOCKED_REASON);
         if (blockedAt >= 0 && !this.blockedSaid?.has(callId)) {
-          const shown = /\(([^()]*)\)\s*$/.exec(resultText(d.message).slice(blockedAt + BLOCKED_REASON.length))?.[1] ?? '';
+          const shown = /\(([^()]*)\)\s*$/.exec(result.slice(blockedAt + BLOCKED_REASON.length))?.[1] ?? '';
           (this.blockedSaid ??= new Set()).add(callId);
           out.push({ type: 'delta', own: true, text: `\n\n${fill(BLOCKED_LINE, [shown])}`, key: BLOCKED_LINE, values: [shown], noteReason: 'blocked-folder' });
         }
@@ -520,12 +560,14 @@ export class TurnProjector {
   finish(options = {}) {
     const cutInfo = this.ended?.kind === 'max-tokens' ? this.cut() : null;
     const dropped = this.#dropDrafts();
-    return [...dropped, ...this.#finished(options, cutInfo)];
+    const terminal = this.#finished(options, cutInfo);
+    Object.assign(terminal.at(-1), this.accounting(options));
+    return [...dropped, ...terminal];
   }
 
   #finished({ model, contextMax, engine = null } = {}, cutInfo = null) {
     const reason = this.ended ?? { kind: 'interrupted' };
-    const durationMs = Date.now() - this.startedAt;
+    const durationMs = this.#elapsed(Date.now());
     const usage = this.usageSeen
       ? { tokensIn: this.tokensIn, tokensOut: this.tokensOut, usageSource: 'reported' }
       : { tokensIn: null, tokensOut: null, usageSource: 'unavailable' };
@@ -539,7 +581,10 @@ export class TurnProjector {
     else if (generated > 0 && decoded.seconds >= 0.3) tps = Number((generated / decoded.seconds).toFixed(1));
     else if (generated > 0 && this.tools.size === 0 && this.firstTokenAt && Date.now() - this.firstTokenAt >= 50) tps = Number((generated / ((Date.now() - this.firstTokenAt) / 1000)).toFixed(1));
     const promptTps = engine?.promptTps > 0 ? engine.promptTps : null;
-    const base = { durationMs, ttftMs: this.firstTokenAt ? this.firstTokenAt - this.startedAt : null, model, contextMax, tps, ...(promptTps ? { promptTps } : {}), contextTokens: this.contextTokens };
+    const base = {
+      ...(tps ? { source: engine?.tps > 0 ? 'engine' : 'stream' } : {}),
+      ...(this.usageSeen && this.usage.readReports === this.usage.requests ? { cachedTokens: this.usage.read } : {}),
+      durationMs, ttftMs: this.firstTokenAt === null ? null : this.#elapsed(this.firstTokenAt), model, contextMax, tps, ...(promptTps ? { promptTps } : {}), contextTokens: this.contextTokens };
     switch (reason.kind) {
       case 'completed':
         return [{ type: 'done', ...base, ...usage, finishReason: 'stop' }];
@@ -561,16 +606,28 @@ export class TurnProjector {
  * The reply a follow opened in the middle of: the Harness's reconnect baseline (`assistantStream.activeAttempt` of a `session/follow` snapshot,
  * its compact records) as the live `assistant-stream` items the projector reads, so the text so far is shown and counted before the rest arrives.
  */
-export function baselineItems(baseline) {
+export function baselineItems(baseline, skip = 0) {
   const a = baseline?.activeAttempt;
   if (!a || !Array.isArray(a.stream)) return [];
+  let index = 0;
   const out = [];
-  const item = chunk => out.push({ type: 'assistant-stream', frame: { type: 'chunk', attemptId: a.attemptId, index: out.length, chunk } });
+  const item = chunk => out.push({ type: 'assistant-stream', frame: { type: 'chunk', attemptId: a.attemptId, index, chunk } });
   for (const r of a.stream) {
-    if (r?.type === 'text-chunks') for (const text of r.texts ?? []) item({ type: 'text-delta', index: r.index, text });
-    else if (r?.type === 'reasoning-chunks') for (const text of r.texts ?? []) item({ type: 'reasoning-delta', index: r.index, text });
-    else if (r?.type === 'tool-call-chunks') for (const [n, argumentsDelta] of (r.args ?? []).entries()) item({ type: 'tool-call-delta', index: r.index, id: r.id, ...(n === 0 && r.name ? { name: r.name } : {}), argumentsDelta });
-    else if (r?.type === 'chunk' && r.chunk) item(r.chunk);
+    if (r?.type === 'chunk' && r.chunk) {
+      if (index >= skip) item(r.chunk);
+      index++;
+      continue;
+    }
+    const tool = r?.type === 'tool-call-chunks';
+    const parts = tool ? r.args : r?.type === 'text-chunks' || r?.type === 'reasoning-chunks' ? r.texts : null;
+    if (!Array.isArray(parts)) continue;
+    // Do not recreate thousands of already displayed tokens on each reconnect.
+    const start = Math.min(parts.length, Math.max(0, skip - index));
+    index += start;
+    for (let i = start; i < parts.length; i++, index++) {
+      if (tool) item({ type: 'tool-call-delta', index: r.index, id: r.id, ...(i === 0 && r.name ? { name: r.name } : {}), argumentsDelta: parts[i] });
+      else item({ type: r.type === 'text-chunks' ? 'text-delta' : 'reasoning-delta', index: r.index, text: parts[i] });
+    }
   }
   return out;
 }

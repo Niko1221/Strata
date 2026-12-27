@@ -12,7 +12,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { splitReadRule, stepBrief } from './plan-brief.mjs';
 
@@ -170,20 +170,33 @@ export function planAsPrompt(plan) {
   return ['Carry out this plan, step by step, and tell me briefly when each step is done.', '', plan.title ? `Plan: ${plan.title}` : '', ...plan.steps.map((s, i) => `${i + 1}. ${s.text}${s.detail ? ` (${s.detail})` : ''}`)].filter((l, i) => l !== '' || i === 1).join('\n');
 }
 
-/** A step list from the person's edit: texts only, validated and capped. Throws a plain sentence for an unusable list. */
+/** Keep a step's identity when another is removed. Never silently drop a user's edits. */
 export function editedSteps(input, previous = [], readProof = false) {
-  if (!Array.isArray(input)) throw Object.assign(new Error('A plan needs a list of steps.'), { code: 'plan-steps' });
-  const steps = input.map((x, k) => {
+  const invalid = message => Object.assign(new Error(message), { code: 'plan-steps' });
+  if (!Array.isArray(input)) throw invalid('A plan needs a list of steps.');
+  if (input.length > MAX_STEPS) throw invalid(`A plan can have up to ${MAX_STEPS} steps.`);
+  const used = new Set();
+  let next = 1;
+  const steps = input.map(x => {
     const title = splitReadRule(typeof x === 'string' ? x : x?.text, readProof);
     const details = splitReadRule(typeof x === 'string' ? '' : x?.detail, readProof);
-    const text = withReadRule(clip(clean(title.body), MAX_TEXT), title.rule);
-    const detail = withReadRule(clip(clean(details.body), MAX_DETAIL), details.rule) || details.rule;
-    const kept = previous.find(p => p.id === x?.id);
-    return text ? { id: kept?.id ?? `s${k + 1}`, text, detail, state: 'pending', summary: null } : null;
-  }).filter(Boolean).slice(0, MAX_STEPS);
-  if (!steps.length) throw Object.assign(new Error('A plan needs at least one step.'), { code: 'plan-steps' });
-  // ids must be unique and in order of the list
-  steps.forEach((s, i) => { s.id = `s${i + 1}`; });
+    const body = title.body.trim(), note = details.body.trim();
+    // Older, free-form verification strings may have an overlong introduction.
+    // Keep their literal rule while shortening that introduction as before.
+    const legacy = typeof x === 'string' && title.rule;
+    if (!legacy && body.length > MAX_TEXT) throw invalid(`Keep each step within ${MAX_TEXT} characters.`);
+    if (note.length > MAX_DETAIL) throw invalid(`Keep each detail within ${MAX_DETAIL} characters.`);
+    if (!body) return null;
+    const text = withReadRule(legacy ? clip(body, MAX_TEXT) : body, title.rule);
+    const detail = withReadRule(note, details.rule) || details.rule;
+    let id = previous.find(p => p.id === x?.id)?.id;
+    if (!id || used.has(id)) {
+      do { id = `s${next++}`; } while (previous.some(p => p.id === id) || used.has(id));
+    }
+    used.add(id);
+    return { id, text, detail, state: 'pending', summary: null };
+  }).filter(Boolean);
+  if (!steps.length) throw invalid('A plan needs at least one step.');
   return steps;
 }
 
@@ -191,34 +204,59 @@ export function editedSteps(input, previous = [], readProof = false) {
 export class PlanStore {
   constructor(file = null) {
     this.file = file; this.plans = new Map();
-    if (file && existsSync(file)) {
-      try { for (const p of JSON.parse(readFileSync(file, 'utf8'))) if (p?.chatId) this.plans.set(p.chatId, p); } catch { /* a damaged file starts empty */ }
+    if (file) {
+      try {
+        const plans = JSON.parse(readFileSync(file, 'utf8'));
+        if (!Array.isArray(plans)) throw Error('Invalid plans');
+        for (const plan of plans) {
+          if (!plan?.chatId || this.plans.has(plan.chatId)) throw Error('Ambiguous plans');
+          this.plans.set(plan.chatId, plan);
+        }
+      } catch (e) {
+        if (e.code !== 'ENOENT') { this.plans.clear(); this.unavailable = true; }
+      }
     }
   }
-  #save() {
+  #commit(id, value) {
+    if (this.unavailable) throw Error('Strata could not read saved plans. Restore the plans file before changing them.');
+    const previous = this.plans.get(id);
+    if (value) this.plans.set(id, value);
+    else this.plans.delete(id);
     if (!this.file) return;
+    const tmp = this.file + '.' + randomUUID() + '.tmp';
     try {
       mkdirSync(dirname(this.file), { recursive: true });
-      const tmp = this.file + '.tmp';
-      writeFileSync(tmp, JSON.stringify([...this.plans.values()]));
+      writeFileSync(tmp, JSON.stringify([...this.plans.values()]), { flag: 'wx', mode: 0o600, flush: true });
       renameSync(tmp, this.file);
-    } catch { /* the plan still lives in memory */ }
+    } catch (e) {
+      if (previous) this.plans.set(id, previous);
+      else this.plans.delete(id);
+      try { rmSync(tmp, { force: true }); } catch { /* preserve original error */ }
+      throw e;
+    }
   }
   get(chatId) { return this.plans.get(chatId) ?? null; }
   create(chatId, { title, steps, request = '', source = 'plan', state = 'proposed', caution = null }) {
     const now = new Date().toISOString();
     const plan = { id: randomUUID(), chatId, title, request, source, state, steps, createdAt: now, updatedAt: now, goalStarted: false, ...(caution ? { caution } : {}) };
-    this.plans.set(chatId, plan); this.#save();
+    this.#commit(chatId, plan);
     return plan;
   }
   update(chatId, fn) {
-    const plan = this.plans.get(chatId);
-    if (!plan) return null;
-    fn(plan); plan.updatedAt = new Date().toISOString();
-    this.#save();
-    return plan;
+    const current = this.plans.get(chatId);
+    if (!current) return null;
+    const plan = structuredClone(current);
+    const last = Date.parse(plan.updatedAt) || 0;
+    fn(plan); plan.updatedAt = new Date(Math.max(Date.now(), last + 1)).toISOString();
+    this.#commit(chatId, plan);
+    // Reviewers keep a live reference. Publish the new revision to them only
+    // once the commit succeeds, including when two edits share a millisecond.
+    for (const key of Object.keys(current)) if (!Object.hasOwn(plan, key)) delete current[key];
+    Object.assign(current, plan);
+    this.plans.set(chatId, current);
+    return current;
   }
-  clear(chatId) { this.plans.delete(chatId); this.#save(); }
+  clear(chatId) { if (this.unavailable || this.plans.has(chatId)) this.#commit(chatId, null); }
 }
 
 /** What the page gets: a copy with no host-only fields. */

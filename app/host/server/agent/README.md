@@ -1,9 +1,11 @@
-# Agent bridge (Strata chats as DeepSeek Harness sessions)
+# Agent bridge for Strata Harness
+
+See [Strata Harness 0.2](../../docs/strata-harness-0.2.md) for staging, migration, recovery and release checks.
 
 This page is for developers who work on the app host's agent code. It lists the files, the frames and routes, and the rules the
 bridge enforces. Tests are listed at the end.
 
-The Harness is a separate, pinned component (`DSH 0.2.1-alpha.3`, commit `57190202`, MIT). The host finds it through
+Strata Harness 0.2.1 is a separate component built on DeepSeek Harness (`DSH 0.2.1-alpha.3`, commit `57190202`, MIT). The host finds it through
 `STRATA_HARNESS_DIR` (or `<STRATA_COMPONENTS_DIR>/harness`), starts one `dsh --profile web` process on a loopback port,
 and talks to its Gateway. Nothing here downloads or builds anything.
 
@@ -19,7 +21,14 @@ and talks to its Gateway. Nothing here downloads or builds anything.
 | `plugins/strata-gate.mjs` | the Manual-mode approval gate (a Harness plugin, loaded by path) |
 | `plugins/strata-search.mjs`, `plugins/strata-models.mjs` | the app's web search registered with the Harness; helper agents on a named model |
 | `plugins/strata-context.mjs`, `context-budget.mjs`, `context-fit.mjs` | measured context pressure, summaries that fit the window, the check before a message goes out |
-| `agent-bridge.mjs` | the chat-to-session map, turns, approvals, Stop, status |
+| `usage.mjs` | shared usage, cache coverage and timing for parent and helper replies |
+| `plugins/strata-results.mjs` | short observations with access to recorded lines from the current session |
+| `task-continuity.mjs` | source-backed user directions and tool receipts after compaction |
+| `agent-bridge.mjs` | turns, approvals, Stop and status |
+| `session-ownership.mjs`, `request-receipts.mjs` | session generations, helper identity and durable request claims |
+| `session-follow.mjs` | ordered page recovery and deduplication |
+| `approval-version.mjs` | workspace and file identity at approval |
+| `strata-runtime.mjs`, `chat-lifecycle.mjs` | runtime compatibility, archive, restore and deferred deletion |
 
 ## Frames sent on `/api/chat/stream` for an agent turn
 
@@ -30,7 +39,8 @@ and talks to its Gateway. Nothing here downloads or builds anything.
 ## Routes
 
 - `GET /api/agent/status`: component, routes, active turns, pending approvals (no tokens, no keys)
-- `POST /api/chat/approval {sessionId, toolId, decision: approve|deny}`
+- `POST /api/chat/approval {sessionId, requestId, toolId, approvalKey, decision: approve|deny}` answers the displayed request once. Use the key from the current proposal. On HTTP 409, refresh the card instead of replaying the answer.
+- `POST /api/chat/mode {sessionId, requestId, mode: manual|plan|bypass}` changes the running turn. Its subscribers receive an `agent-mode` frame after the host verifies the new preset.
 - `POST /api/chat/stop {sessionId}`: cancels that chat's Harness session and answers once the turn has ended
 - `GET /api/agent/pending?chatId=`
 
@@ -39,9 +49,7 @@ and talks to its Gateway. Nothing here downloads or builds anything.
 - **Stop is per chat.** `session/cancel` is only an admission; the bridge waits for the durable `turn/end`. Stop before the
   prompt reached the Harness cancels the start. The process is never killed to implement Stop.
 - **A closed tab is not Stop.** The turn keeps running; an approval it needs stays pending until someone answers.
-- **Resume.** The chat id maps to a Harness session id (`<data>/agent/sessions.json`). Reopening prompts that session; the
-  Harness resumes it from its own record, so nothing is replayed. (`session/create` with a started id returns a new
-  session, so it is never used for resume.)
+- **Resume.** The chat ID maps to an active session in `session-ownership.sqlite`. The host mirrors it to `sessions.json` for compatibility. Reopening attaches to the existing session. A request claim survives a host restart and blocks automatic replay.
 - **Models.** Each chat sends its choice; the bridge calls `session/selectModel` for that route before the prompt. A route
   that is gone is a typed `model-unavailable` error, never another model. Keys travel as environment variables named by
   `apiKeyEnv`; the agent's shell does not inherit them, and logs are redacted.
@@ -63,7 +71,8 @@ The chat's Mode menu is real Harness behaviour. Each turn the page sends the cha
 - Manual relies on the gate, so a Manual turn does not start unless the bridge has confirmed the gate is loaded (`/strata-gate` command): without it Manual would be an open sandbox that nobody asks about.
 - The gate listens to `tools/pre-execute` (the seam the Harness's own Auto-review layer uses) and returns an `ask` decision; the Harness's approval service then asks, runs the tool only after `allowed-once`, and records the answer. Read-only tools and a short allowlist of look-only shell commands (Get-ChildItem, git status, ...) run unasked, each only with the options listed for it in `strata-gate.mjs` (an unknown option, or one that writes, runs a program, sets something or never ends, asks); MCP and unknown tools ask.
 - Web search and web pages (`web_search`, `web_fetch`) ask once per chat in Manual, not once per call. The gate asks through the approval service itself (`webDecision`: "The assistant wants to search the web for: ... Search words go to <service>." / "... open the web page ..."), remembers a yes for the chat (a helper agent shares its chat's answer, and two searches started together share one card), and on a no gives the model `WEB_REFUSAL` ("The person did not allow web access ... Go on without it and say so."). Plan and Bypass are unchanged. Settings -> Tools has a switch, "Let the assistant search the web without asking" (off by default, `webWithoutAsking` in `tools-settings.mjs`, passed to the gate as `config.web.skipAsk`), that skips the question in Manual. A scheduled task has nobody at the card, so its web call is answered no unless that switch is on. Tests: `tests/web-ask.test.mjs`.
-- The mode is read once per turn; an unknown or missing value is Manual.
+- Each turn starts in its requested mode and defaults to Manual. The host checks for the gate before enabling Manual. A mode change to Bypass affects future calls. Existing proposals, including helper requests, still need explicit answers and receive new approval keys. Plan refuses pending proposals and clears any previous Manual web grant. Drafting a plan stays read-only.
+- Approvals bind the active turn, session, helper, call, event, policy revision, workspace identity and tool arguments. Native writes and edits also check the target’s filesystem metadata. A changed target requires a new proposal. A shell command or connected tool can affect resources beyond this check.
 
 ## Tools
 

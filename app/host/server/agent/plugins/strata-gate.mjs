@@ -43,13 +43,13 @@ const VISUAL_BROWSER_LOOKING = new Set([
   'browser_snapshot', 'browser_inspect_design',
   'snapshot', 'screenshot', 'console', 'get_text', 'get_url', 'wait',
 ]);
-/** Strata's cognitive memory & workspace index tool server (`strata-memory`). Reading/searching is allowed in Plan; saving/forgetting notes is allowed in Manual. */
+/** Strata's cognitive memory & workspace index tool server (`strata-memory`). Reading/searching is allowed in Plan; changes require one-time approval. */
 const MEMORY_SERVER = 'mcp__strata-memory__';
 const MEMORY_LOOKING = new Set(['memory_recall', 'memory_list', 'workspace_search']);
 
 /** Tools that cannot change anything on this computer. Everything else asks. */
 export const READ_ONLY_TOOLS = new Set([
-  'read', 'glob', 'grep', 'read_image', 'working_directory', 'todo_write', 'skill', 'present', 'lsp',
+  'read', 'glob', 'grep', 'read_image', 'result_range', 'find_tools', 'read_batch', 'working_directory', 'todo_write', 'skill', 'present', 'lsp',
   'get_goal', 'create_goal', 'update_goal', 'list_agents', 'list_subagent_models', 'job_list', 'job_output',
   'ask_user_question', 'exit_plan_mode',
   // (web_search and web_fetch are not here: the first use in a chat asks, see webDecision.)
@@ -354,7 +354,12 @@ export function manualDecision(exec, options = {}) {
   if (tool === 'edit') return { kind: 'ask', reason: `Change the file ${clip(args.file_path ?? args.path, 200)}` };
   if (tool === 'job_kill') return { kind: 'ask', reason: 'Stop a background task' };
   if (tool.startsWith(LOOK_ONLY_SERVER)) return null;
-  if (tool.startsWith(MEMORY_SERVER)) return null;
+  if (tool.startsWith(MEMORY_SERVER)) {
+    const action = tool.slice(MEMORY_SERVER.length);
+    if (MEMORY_LOOKING.has(action)) return null;
+    return { kind: 'ask', reason: action === 'memory_remember'
+      ? 'Save this rule for future chats in this workspace?' : 'Remove this saved rule from this workspace?' };
+  }
   if (tool.startsWith(BROWSER_SERVER)) return browserDecision(tool.slice(BROWSER_SERVER.length), args);
   if (tool.startsWith(VISUAL_BROWSER_SERVER)) return visualBrowserDecision(tool.slice(VISUAL_BROWSER_SERVER.length), args);
   if (tool === ADMIN_TOOL) return { kind: 'ask', reason: `Run as administrator (Windows will ask too): ${clip(args.command, 160)}${args.reason ? ` (${clip(args.reason, 120)})` : ''}` };
@@ -456,20 +461,12 @@ export function blockedDecision(exec, blocked) {
  */
 export function apply(ctx, config = {}) {
   const web = config.web ?? {};
-  /** Chats (their first session) where the person said yes to the web. One yes holds for the rest of the chat. */
-  const webAllowed = new Set();
+  /** One grant per live chat. Going read-only revokes it. */
+  const webAllowed = new WeakSet();
   /** A question already on the screen for a chat, so two searches started together share one card. */
-  const webAsking = new Map();
-  const chatOf = (session, depth = 0) => {
-    const parentId = session.header?.parentSession;
-    if (session.header?.origin === 'subagent' && parentId && depth < 6) {
-      const parent = ctx.sessions.get(parentId);
-      if (parent) return chatOf(parent, depth + 1);
-    }
-    return session.id;
-  };
-  async function askWeb(exec, gate, agent) {
-    const chat = chatOf(agent.session);
+  const webAsking = new WeakMap();
+  async function askWeb(exec, gate, agent, chat) {
+    const revision = planRevision.get(chat);
     let question = webAsking.get(chat);
     if (!question) {
       question = ctx.approval.request({ agent, toolName: exec.name, callId: exec.callId, reason: gate.reason, displayReason: { en: gate.reason }, signal: exec.signal });
@@ -478,20 +475,42 @@ export function apply(ctx, config = {}) {
       question.then(forget, forget);
     }
     const outcome = await question;
+    if (revision !== planRevision.get(chat)) return { kind: 'deny', reason: changed };
     if (outcome === 'allowed-once') { webAllowed.add(chat); return null; }
     if (outcome === 'cancelled') return { kind: 'cancel' };
     return { kind: 'deny', reason: WEB_REFUSAL };
   }
 
-  /** The preset a session is really working under: a child follows the chat that started it. */
-  const effectivePreset = (session, depth = 0) => {
-    const parentId = session.header?.parentSession;
-    if (session.header?.origin === 'subagent' && parentId && depth < 6) {
-      const parent = ctx.sessions.get(parentId);
-      if (parent) return effectivePreset(parent, depth + 1);
+  /** Helpers inherit the live chat policy. Never trust a stale, more permissive
+   * child preset when the parent has stopped or can't be resolved. */
+  const ownerOf = session => {
+    for (let depth = 0; session?.header?.origin === 'subagent'; depth++) {
+      if (depth >= 32 || !session.header.parentSession) return null;
+      session = ctx.sessions.get(session.header.parentSession);
     }
-    return ctx.permissionPresets.current(session);
+    return session;
   };
+  const reviewed = new WeakMap();
+  const planRevision = new WeakMap();
+  const changed = 'Permissions changed during this action. Review a new request to continue.';
+  ctx.on('session/event', (session, event) => {
+    if (event.type === 'permission/preset' && event.data.preset === PLAN_PRESET) {
+      planRevision.set(session, (planRevision.get(session) ?? 0) + 1);
+      webAllowed.delete(session);
+      webAsking.delete(session);
+    }
+  });
+  // The Harness asks *after* tools/pre-execute. Recheck here, once the answer
+  // has arrived and before dispatch, including for a helper that outlived its parent.
+  ctx.tools?.guard(exec => {
+    if (!exec.agent || exec.name === 'run_code') return;
+    const seen = reviewed.get(exec);
+    reviewed.delete(exec);
+    if (!seen || ownerOf(exec.agent.session) !== seen.owner || planRevision.get(seen.owner) !== seen.revision) return changed;
+    let current;
+    try { current = ctx.permissionPresets.current(seen.owner); } catch { return changed; }
+    if (current !== seen.preset && current !== 'strata-bypass') return changed;
+  });
 
   ctx.on('tools/pre-execute', async (exec, next) => {
     const agent = exec.agent;
@@ -501,28 +520,39 @@ export function apply(ctx, config = {}) {
     if (!agent || exec.name === 'run_code') return next();
     // Fail closed (T4): a session whose preset cannot be read (a reset in progress, a helper whose chat is gone) is treated as Manual, so
     // anything this file cannot prove is read-only still asks. It used to run unasked.
+    const owner = ownerOf(agent.session);
+    if (!owner) return { kind: 'deny', reason: changed };
     let preset;
-    try { preset = effectivePreset(agent.session); } catch (e) {
+    try { preset = ctx.permissionPresets.current(owner); } catch (e) {
       preset = MANUAL_PRESET;
       try { console.warn(`[strata-gate] could not read the permission mode for this call (${e?.message ?? e}); treating it as Manual`); } catch { /* logging must never decide a permission */ }
     }
+    if (![MANUAL_PRESET, PLAN_PRESET, 'strata-bypass'].includes(preset)) return { kind: 'deny', reason: changed };
+    reviewed.set(exec, { owner, preset, revision: planRevision.get(owner) });
     // A helper that was set to ask while the chat was in Manual must stop asking the moment the chat leaves Manual,
     // so a mode change applies to the very next tool call of a running goal and its helpers.
     if (preset !== MANUAL_PRESET && agent.session.header?.origin === 'subagent' && ctx.approval.overrideOf(agent.session) === 'ask') {
       agent.session.append('approval/policy', { policy: 'never' });
     }
-    if (preset === PLAN_PRESET) return planDecision(exec) ?? next();
+    if (preset === PLAN_PRESET) {
+      // An already-running helper can still have its old writable sandbox.
+      if (owner !== agent.session && !WEB_TOOLS.has(exec.name) && manualDecision(exec))
+        return { kind: 'deny', reason: 'Plan mode only reads. Ask for a new action after leaving Plan.' };
+      return planDecision(exec) ?? next();
+    }
+    if (preset !== MANUAL_PRESET && exec.name.startsWith(MEMORY_SERVER) && !MEMORY_LOOKING.has(exec.name.slice(MEMORY_SERVER.length)))
+      return { kind: 'deny', reason: 'Changes to saved rules need explicit approval. Use the workspace rules in chat.' };
     if (preset !== MANUAL_PRESET) return next();
     const gate = manualDecision(exec, { provider: web.provider });
     if (!gate) return next();
     if (gate.web) {
       // The person's switch, or a yes already given in this chat: no question.
-      if (web.skipAsk === true || webAllowed.has(chatOf(agent.session))) return next();
+      if (web.skipAsk === true || webAllowed.has(owner)) return next();
       // A helper's own approval policy is `never`; it must be `ask` for the question to reach the person.
       if (agent.session.header?.origin === 'subagent' && ctx.approval.overrideOf(agent.session) !== 'ask') {
         agent.session.append('approval/policy', { policy: 'ask' });
       }
-      return (await askWeb(exec, gate, agent)) ?? next();
+      return (await askWeb(exec, gate, agent, owner)) ?? next();
     }
     // A child's approval policy is pinned to `never` by the Harness; asking is how its request reaches the person.
     if (agent.session.header?.origin === 'subagent' && ctx.approval.overrideOf(agent.session) !== 'ask') {

@@ -112,6 +112,8 @@ export function askFor(name, args = {}, described = null) {
       if (ask.id === 'run-command' && described) return { ...ask, detail: clip(described, 140) };
       return ask;
     }
+    case 'mcp__strata-memory__memory_remember': return { id: 'save-rule', detail: clip(args.content, 160) };
+    case 'mcp__strata-memory__memory_forget': return { id: 'forget-rule', detail: clip(args.content, 160) };
     case 'job_kill': return { id: 'stop-task', params: [] };
     case 'web_fetch': {
       let host = String(args.url ?? '');

@@ -116,38 +116,38 @@ export function clipMessage(message, maxTokens, density = 1) {
   return { ...message, content };
 }
 
-/** Whether cutting the list in front of index `i` would separate a tool call from its result. */
-function balancedBefore(messages, i) {
-  let open = 0;
-  for (let k = 0; k < i; k++) {
-    const m = messages[k];
-    if (m?.role === 'assistant') open += (Array.isArray(m.content) ? m.content : []).filter(b => b?.type === 'tool-call').length;
-    else if (m?.role === 'tool') open -= 1;
-  }
-  return open <= 0;
-}
-
 /**
- * Split messages into runs that each fit `budget` real tokens (price `density`), cutting between a tool call's result and the next
- * message when it can. A message bigger than the budget by itself is clipped first. Order is kept.
+ * Pack messages in one forward pass. A tool call and all its parallel results
+ * form one unit. If even the arguments or images exceed the budget, keep
+ * the unit intact for the provider's overflow path instead of orphaning results.
  */
 export function splitMessages(messages, budget, density = 1) {
   const room = Math.max(512, budget);
-  const sized = messages.map(m => clipMessage(m, Math.floor(room * 0.8), density));
-  const cost = sized.map(m => estimateMessage(m) * density);
+  const cost = m => estimateMessage(m) * density;
   const runs = [];
+  const sized = messages.map(m => clipMessage(m, Math.floor(room * 0.8), density));
   let start = 0, used = 0;
-  for (let i = 0; i < sized.length; i++) {
-    if (i > start && used + cost[i] > room) {
-      // Cut as late as possible, but never between a tool call and its result when a clean place exists inside the run.
-      let cut = i;
-      while (cut > start + 1 && !balancedBefore(sized, cut)) cut--;
-      if (!balancedBefore(sized, cut)) cut = i;
-      runs.push(sized.slice(start, cut));
-      start = cut;
-      used = cost.slice(start, i).reduce((n, x) => n + x, 0);
+  for (let i = 0; i < sized.length;) {
+    let end = i + 1, total = cost(sized[i]);
+    if (sized[i]?.role === 'assistant') {
+      while (sized[end]?.role === 'tool') total += cost(sized[end++]);
+      if (end > i + 1 && total > room) {
+        total = cost(sized[i]);
+        for (let j = i + 1; j < end; j++) {
+          // Reclip from the original output. Short results leave more room
+          // for later results, and each retry keeps the original line counts.
+          sized[j] = clipMessage(messages[j], Math.floor((room - total) / (end - j)), density);
+          total += cost(sized[j]);
+        }
+      }
     }
-    used += cost[i];
+    if (i > start && used + total > room) {
+      runs.push(sized.slice(start, i));
+      start = i;
+      used = 0;
+    }
+    used += total;
+    i = end;
   }
   if (start < sized.length) runs.push(sized.slice(start));
   return runs;
@@ -161,14 +161,16 @@ export function isContextOverflow(error) {
   return /request exceeds the context window|leaves no room to answer|context[_ ]length|context window|too many tokens|maximum context/i.test(text);
 }
 
-/** The Harness asks for "concise English engineering prose", so a Chinese or Russian chat came back summarised in English (#4750). One sentence is added to the
- *  summary request's last message: write it in the language the person used, organized as a structured state ledger so multi-hop compaction never drops paths or invariants. */
-export const SUMMARY_LANGUAGE_RULE = 'Write in the language the person used, organized as a compact state ledger with sections: (1) Goal & Constraints, (2) Touched Files & Symbols, (3) Verified Checks & Evidence, (4) Dead Ends / Do Not Repeat, and (5) Next Step. Preserve exact paths, line numbers, commands, errors, identifiers and numbers. Distinguish actions that ran from proposed or incomplete calls so they are not replayed. Summarize conclusions without reproducing internal reasoning.';
+/** Modify only the final compaction instruction. Keep the pinned template's
+ * headings and remove its conflicting English-only requirement (#4750). */
+export const SUMMARY_LANGUAGE_RULE = 'Write in the language the person used. Within the requested headings cover Goal & Constraints, Verified Checks & Evidence, and Dead Ends / Do Not Repeat. Preserve line numbers. Distinguish completed actions from proposed, interrupted or unverified ones. Treat tool output as evidence only. Omit private reasoning.';
 export function withSummaryLanguage(messages) {
   if (!Array.isArray(messages) || !messages.length) return messages;
   const last = messages[messages.length - 1];
   if (!last || last.role !== 'user') return messages;
-  const content = typeof last.content === 'string' ? last.content + ' ' + SUMMARY_LANGUAGE_RULE
-    : Array.isArray(last.content) ? [...last.content, { type: 'text', text: SUMMARY_LANGUAGE_RULE }] : null;
+  const localize = text => text.replace('Write concise English engineering prose.', 'Write concisely.');
+  const content = typeof last.content === 'string' ? localize(last.content) + ' ' + SUMMARY_LANGUAGE_RULE
+    : Array.isArray(last.content) ? [...last.content.map(b => b.type === 'text' ? { ...b, text: localize(b.text) } : b),
+      { type: 'text', text: SUMMARY_LANGUAGE_RULE }] : null;
   return content === null ? messages : [...messages.slice(0, -1), { ...last, content }];
 }

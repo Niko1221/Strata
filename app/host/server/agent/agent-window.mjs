@@ -42,6 +42,6 @@ export function agentWindowVerdict(window, env = process.env) {
 /** The sentence for the chat when the agent is not started on this window. */
 export function agentWindowNote(verdict) {
   const fmt = n => Math.round(n).toLocaleString('en-US');
-  return `This model is loaded with a context of ${fmt(verdict.window)} tokens. The agent starts every chat with about ${fmt(AGENT_FIXED_TOKENS)} tokens of instructions and tools and `
+  return `This model is loaded with a context of ${fmt(verdict.window)} tokens. Strata budgets for up to ${fmt(AGENT_FIXED_TOKENS)} tokens of instructions and tools and `
     + `needs room beyond that, at least ${fmt(verdict.minWindow)} tokens in all. This chat runs without the agent; load the model again with a context of ${fmt(Math.ceil(verdict.minWindow / 8192) * 8192)} tokens or more to use it.`;
 }

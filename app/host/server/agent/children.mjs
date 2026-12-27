@@ -14,6 +14,7 @@
  *
  * Wording is for the person reading the row, not for a log: no session ids, no tool internals.
  */
+import { UsageMeter } from './usage.mjs';
 import { friendlyFailure, parseArguments, presentTool, resultText, toolScope } from './events.mjs';
 
 const clip = (value, max) => {
@@ -47,9 +48,9 @@ export function activityOf(name, args = {}) {
 
 export class ChildProjector {
   /**
-   * @param {{id:string, name?:string, task?:string, now?:()=>number}} options
+   * @param {{id:string, name?:string, task?:string, now?:()=>number, since?:number}} options
    */
-  constructor({ id, name = 'Helper', task = '', now = () => Date.now() }) {
+  constructor({ id, name = 'Helper', task = '', now = () => Date.now(), since = 0 }) {
     this.id = id;
     this.name = clip(name, 60) || 'Helper';
     this.task = clip(task, 140);
@@ -58,6 +59,8 @@ export class ChildProjector {
     this.status = 'queued';
     this.tokens = 0;
     this.sawUsage = false;
+    this.usage = new UsageMeter();
+    this.since = since;
     this.activity = null;
     this.closing = '';              // the helper's last words, shown once it finished
     this.workStartedAt = null;      // when it first went to working: the helper time limit counts from here (not from its wait for a turn)
@@ -71,6 +74,13 @@ export class ChildProjector {
     this.tools = new Map();         // callId -> { card, calledAt, asked }
     this.asked = new Map();         // approval id -> callId
     this.lastEmit = 0;
+  }
+
+  #addUsage(sample) {
+    if (!sample) return false;
+    this.sawUsage = true;
+    this.tokens += sample.input + sample.output;
+    return true;
   }
 
   /** The row as the UI merges it. */
@@ -125,9 +135,7 @@ export class ChildProjector {
     if (item.type === 'assistant-stream') {
       const f = item.frame;
       if (f.type === 'chunk' && f.chunk?.type === 'usage' && f.chunk.usage) {
-        this.sawUsage = true;
-        this.tokens += (Number(f.chunk.usage.inputTokens) || 0) + (Number(f.chunk.usage.outputTokens) || 0);
-        row = true;
+        row = this.#addUsage(this.usage.live(f.chunk.usage));
       } else if (f.type === 'chunk' && (f.chunk?.type === 'text-delta' || f.chunk?.type === 'reasoning-delta')) {
         // Text from a helper that had finished is its new turn: its row starts over as waiting, then working (#7456).
         if (this.finished) { this.#startOver(); set('queued'); }
@@ -139,6 +147,8 @@ export class ChildProjector {
     }
     if (item.type !== 'event') return { frames, row };
     const e = item.event;
+    // A resumed child snapshot can include settlements belonging to a previous parent reply.
+    if (!this.since || e.time >= this.since) row = this.#addUsage(this.usage.event(e));
     const d = e.data ?? {};
     switch (e.type) {
       case 'step/start':
@@ -162,7 +172,7 @@ export class ChildProjector {
       case 'tool/call': {
         const args = parseArguments(d.arguments);
         const card = { ...presentTool({ callId: this.#cardId(d.callId), name: d.name, args }), state: 'running', agentName: this.name };
-        this.tools.set(d.callId, { card, calledAt: e.time, asked: false });
+        this.tools.set(d.callId, { card, calledAt: e.time, seq: e.seq, asked: false });
         this.activity = activityOf(d.name, args);
         this.#step({ verb: clip(card.verb, 40), target: clip(card.target, 160) });
         set('working');
