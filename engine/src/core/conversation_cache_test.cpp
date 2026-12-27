@@ -1865,11 +1865,15 @@ int main() {
 
         SavedConversation b = image({4, 5, 6});
         b.client_key = "agent-7";
+        b.client_key_gen = 3;
         SavedConversation c = image({7, 8, 9});
         c.client_key = "agent-8";
         check(cache.put(std::move(b)), "first tagged conversation parks");
         const uint64_t sb = cache.last_serial();
+        check(cache.find(sb) && cache.find(sb)->client_key == "agent-7" && cache.find(sb)->client_key_gen == 3,
+              "parked entry preserves client_key and client_key_gen");
         check(cache.put(std::move(c)), "second tagged conversation parks beside it");
+        check(cache.find(cache.last_serial())->client_key_gen == 0, "default client_key_gen is 0");
         check(!cache.guarded(sb), "parked entry is not guarded by default");
         cache.guard(sb);
         check(cache.guarded(sb) && !cache.guarded(cache.last_serial()), "guard tracks one serial");

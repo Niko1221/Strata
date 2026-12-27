@@ -18710,13 +18710,25 @@ int main(int argc, char** argv) {
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
         // Client conversation tag index (ckey= on GEN, freed via RELEASE <key>).
-        // conv_spill_mu guards conv_spill_tags written by the background spill writer.
+        // conv_spill_mu guards conv_spill_tags and conv_release_gen across the serve loop and background spill writer.
         std::unordered_map<std::string, uint64_t> conv_tags;
-        std::unordered_map<std::string, uint64_t> conv_spill_tags;
+        std::unordered_map<std::string, std::vector<uint64_t>> conv_spill_tags;
+        std::unordered_map<std::string, uint64_t> conv_release_gen;
         std::mutex conv_spill_mu;
         std::unordered_set<uint64_t> conv_pending_delete;
-        std::string req_park_key;
         std::string live_park_key;
+        auto tag_conv_image = [&](strata::core::SavedConversation& img, const std::string& tag) {
+            img.client_key = tag;
+            std::lock_guard<std::mutex> lk(conv_spill_mu);
+            const auto it = conv_release_gen.find(tag);
+            img.client_key_gen = it != conv_release_gen.end() ? it->second : 0;
+        };
+        auto conv_tag_released = [&](const strata::core::SavedConversation& img) -> bool {
+            if (img.client_key.empty()) return false;
+            std::lock_guard<std::mutex> lk(conv_spill_mu);
+            const auto it = conv_release_gen.find(img.client_key);
+            return it != conv_release_gen.end() && img.client_key_gen < it->second;
+        };
         auto index_conv_tag = [&](const std::string& tag, uint64_t serial) {
             const auto old = conv_tags.find(tag);
             if (old != conv_tags.end() && old->second != serial) {
@@ -18866,6 +18878,7 @@ int main(int argc, char** argv) {
                         strata::core::progress_allow(strata::core::session_phase_limit_s(bytes));
                     }
                 };
+                if (conv_tag_released(img)) return 0;
                 const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, wopts);
                 spill_flush_bytes.store(0, std::memory_order_release);
                 if (foreground) {
@@ -18874,13 +18887,18 @@ int main(int argc, char** argv) {
                 }
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (ok) {
+                    if (!img.client_key.empty()) {
+                        std::lock_guard<std::mutex> lk(conv_spill_mu);
+                        const auto it = conv_release_gen.find(img.client_key);
+                        if (it != conv_release_gen.end() && img.client_key_gen < it->second) {
+                            spill.drop_serial(serial);
+                            return 0;
+                        }
+                        conv_spill_tags[img.client_key].push_back(serial);
+                    }
                     if (const auto en = spill.find(serial)) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
                         spill_cost.saw_write(en->bytes, ms);
-                    }
-                    if (!img.client_key.empty()) {
-                        std::lock_guard<std::mutex> lk(conv_spill_mu);
-                        conv_spill_tags[img.client_key] = serial;
                     }
                     std::fprintf(stderr, "strata serve: conversation cache: spilled %zu tokens to the SSD tier (%s) in %.1f ms; "
                                          "on SSD %zu, %llu MiB\n", img.live.ids.size(), why, ms, spill.size(),
@@ -19035,7 +19053,11 @@ int main(int argc, char** argv) {
             spill_done.clear();
             spill_failed.clear();
             conv_tags.clear();
-            conv_spill_tags.clear();
+            {
+                std::lock_guard<std::mutex> lk(conv_spill_mu);
+                conv_spill_tags.clear();
+                conv_release_gen.clear();
+            }
             conv_pending_delete.clear();
             live_park_key.clear();
             return n + spill.clear();
@@ -19057,6 +19079,7 @@ int main(int argc, char** argv) {
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
             bool to_disk = false;                         ///< write the snapshot to the persistent SSD tier and free it, not park it in RAM
+            std::string tag;                              ///< client conversation tag (empty for batch slots)
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -19404,9 +19427,7 @@ int main(int argc, char** argv) {
                         moved.empty() ? nullptr : &moved);
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
-                // Tag only main-session parks using the outgoing live conversation's tag, not batch slots.
-                const std::string park_tag = (!live_park_key.empty() && src.what.empty()) ? live_park_key : std::string();
-                if (!park_tag.empty()) image.client_key = park_tag;
+                if (!src.tag.empty()) tag_conv_image(image, src.tag);
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
@@ -19451,8 +19472,8 @@ int main(int argc, char** argv) {
                              stored ? "parked" : "skipped", src.ids.size(), src.what.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes);
-                if (stored && !park_tag.empty())
-                    index_conv_tag(park_tag, conversations.last_serial());
+                if (stored && !src.tag.empty())
+                    index_conv_tag(src.tag, conversations.last_serial());
                 if (segpool != nullptr) {
                     segpool_kick();   // what this park freed or the pool gave back is topped up again in the background
                     if (::strata::program::RuntimeConfig::value("STRATA_PARK_TRACE"))
@@ -19502,7 +19523,7 @@ int main(int argc, char** argv) {
             ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
 #endif
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
-                           use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
+                           use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, "", false, live_park_key};
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
             return park_source(src, held);
         };
@@ -19538,7 +19559,7 @@ int main(int argc, char** argv) {
 #endif
                                (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                                use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, false,
-                               std::string(" (the live conversation, ") + why + ")", true};
+                               std::string(" (the live conversation, ") + why + ")", true, live_park_key};
                 for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
                 try { (void) park_source(src, 0); }
                 catch (const std::bad_alloc&) {
@@ -27074,16 +27095,29 @@ int main(int argc, char** argv) {
                 }
                 {
                     std::lock_guard<std::mutex> lk(conv_spill_mu);
+                    ++conv_release_gen[key];
                     const auto it = conv_spill_tags.find(key);
                     if (it != conv_spill_tags.end()) {
-                        const uint64_t serial = it->second;
-                        conv_spill_tags.erase(it);
-                        if (const auto en = spill.find(serial)) {
-                            freed += (size_t) en->bytes;
-                            if (spill.drop_serial(serial)) released = true;
+                        for (const uint64_t serial : it->second) {
+                            if (const auto en = spill.find(serial)) {
+                                freed += (size_t) en->bytes;
+                                if (spill.drop_serial(serial)) released = true;
+                            }
                         }
+                        conv_spill_tags.erase(it);
                     }
                 }
+                if (!live_park_key.empty() && live_park_key == key) {
+                    if (live_ok || !live.empty() || !checks.empty()) {
+                        for (const ConvCheckpoint& c : checks) freed += c.bytes();
+                        tail_ckpt_len = -1;
+                        release_main_shared_kv();
+                        released = true;
+                    } else {
+                        live_park_key.clear();
+                    }
+                }
+                spill_reclaim();
                 const std::string detail = released ? std::to_string(freed) + " bytes" : "unknown or already released";
                 std::fprintf(stderr, "strata serve: conversation cache: %s (%s); parked=%zu bytes=%zu\n",
                              released ? "released the client conversation" : "no client conversation to release",
@@ -27432,6 +27466,7 @@ int main(int argc, char** argv) {
             // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
             // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
             bool req_slot_read = false;
+            std::string req_park_key;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -28298,6 +28333,30 @@ int main(int argc, char** argv) {
                 if (!fits) continue;
             }
             std::optional<strata::core::SavedConversation> incoming;
+            std::string incoming_key;
+            auto take_spill_tag = [&](uint64_t serial) -> std::string {
+                std::lock_guard<std::mutex> lk(conv_spill_mu);
+                for (auto it = conv_spill_tags.begin(); it != conv_spill_tags.end(); ++it) {
+                    const auto pos = std::find(it->second.begin(), it->second.end(), serial);
+                    if (pos != it->second.end()) {
+                        std::string k = it->first;
+                        it->second.erase(pos);
+                        if (it->second.empty()) conv_spill_tags.erase(it);
+                        return k;
+                    }
+                }
+                return {};
+            };
+            auto reput_incoming = [&]() -> bool {
+                if (!incoming) return false;
+                auto img = std::move(*incoming);
+                incoming.reset();
+                if (!incoming_key.empty() && img.client_key.empty()) tag_conv_image(img, incoming_key);
+                const bool stored = conversations.put(std::move(img));
+                if (stored && !incoming_key.empty()) index_conv_tag(incoming_key, conversations.last_serial());
+                incoming_key.clear();
+                return stored;
+            };
             // A checkpoint inside ANOTHER parked conversation (a sibling subagent's system prompt and tools, say) is
             // borrowed: its K/V up to there and the checkpoint come over, and that conversation stays parked for its
             // own next turn (ConversationCache::borrows).  Everything else is taken whole, as before.
@@ -28314,6 +28373,7 @@ int main(int argc, char** argv) {
                 const int64_t floor_tokens = std::max({resume, slot_tokens, parked.tokens});
                 int64_t held = 0;
                 spill_writer->for_each_held([&](const strata::core::SavedConversation& s) {
+                    if (conv_tag_released(s)) return;
 #ifdef STRATA_WITH_LOOP
                     held = std::max(held, strata::core::conversation_image_prefix(s, ids, req_imgs, want_cvec, want_loop_key).first);
 #else
@@ -28330,6 +28390,7 @@ int main(int argc, char** argv) {
                     size_t at = SIZE_MAX;
                     std::pair<int64_t, bool> m{0, false};
                     for (size_t i = 0; i < done.size(); ++i) {
+                        if (conv_tag_released(done[i].item)) continue;
 #ifdef STRATA_WITH_LOOP
                         const auto mi = strata::core::conversation_image_prefix(done[i].item, ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -28338,12 +28399,16 @@ int main(int argc, char** argv) {
                         if (mi.first > m.first) { m = mi; at = i; }
                     }
                     if (at != SIZE_MAX && m.first > floor_tokens) {
-                        if (done[at].serial != 0) spill.drop_serial(done[at].serial);
+                        if (done[at].serial != 0) {
+                            spill.drop_serial(done[at].serial);
+                            (void) take_spill_tag(done[at].serial);
+                        }
                         std::fprintf(stderr, "strata serve: conversation cache: took %zu tokens back from the SSD writer, still in "
                                              "RAM, in %.1f ms (this prompt starts with %lld of them)\n",
                                      done[at].item.live.ids.size(),
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) m.first);
                         incoming.emplace(std::move(done[at].item));
+                        incoming_key = incoming->client_key;
                         taken = strata::core::ConversationCache::Match{SIZE_MAX, m.first, m.second, 0};
                         from_ssd = true;   // (not the RAM tier's: no borrowing, no take from it)
                     }
@@ -28487,6 +28552,7 @@ int main(int argc, char** argv) {
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (long long) sp.tokens,
                                      spill.size(), (unsigned long long) (spill.bytes() >> 20));
                         incoming.emplace(std::move(image));
+                        incoming_key = take_spill_tag(sp.serial);
                         taken = sp;   // (the restore below resumes at the SSD entry's prefix, not at the RAM tier's)
                     } else {
                         std::fprintf(stderr, "strata serve: conversation cache: could not read %zu tokens back from the SSD tier "
@@ -28506,8 +28572,10 @@ int main(int argc, char** argv) {
             }
             bool borrow = !from_ssd && stages.empty() && parked.tokens > std::max(resume, slot_tokens) &&
                           conversations.borrows(parked);
-            if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
+            if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow) {
                 incoming.emplace(conversations.take(parked.index));
+                incoming_key = incoming->client_key;
+            }
             if (incoming || borrow) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
@@ -28572,9 +28640,7 @@ int main(int argc, char** argv) {
                                  tight <= 0 ? "CUDA0" : ("stage " + std::to_string(tight)).c_str(),
                                  (long long) (tight >= 0 ? restore_free[(size_t) tight] >> 20 : 0),
                                  (long long) strata::program::conv_cache::kRestoreFirstUseMib);
-                    auto retry = std::move(*incoming);
-                    incoming.reset();
-                    if (!conversations.put(std::move(retry)))
+                    if (!reput_incoming())
                         std::fprintf(stderr, "strata serve: conversation cache: could not return the skipped snapshot\n");
                     err.clear();
                 }
@@ -28771,7 +28837,7 @@ int main(int argc, char** argv) {
                                 bool stored = false;
                                 try {
                                     if (conversations.can_fit(snapshot_bytes, incoming->bytes())) {
-                                        if (!live_park_key.empty()) outgoing.client_key = live_park_key;
+                                        if (!live_park_key.empty()) tag_conv_image(outgoing, live_park_key);
                                         stored = conversations.put_exchanged(std::move(outgoing), incoming->bytes());
                                     }
                                 } catch (const std::bad_alloc&) {
@@ -28809,8 +28875,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
                                          "this request starts with; taking it instead of borrowing\n");
                     borrow = false;
-                    if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
+                    if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX) {
                         incoming.emplace(conversations.take(at));
+                        incoming_key = incoming->client_key;
+                    }
                     if (!park_current(incoming ? incoming->bytes() : 0)) {
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
@@ -28851,8 +28919,10 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata serve: conversation cache: no room beside the parked conversation "
                                                  "this request starts with; taking it instead of borrowing\n");
                             borrow = false;
-                            if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX)
+                            if (const size_t at = conversations.index_of(parked.serial); at != SIZE_MAX) {
                                 incoming.emplace(conversations.take(at));
+                                incoming_key = incoming->client_key;
+                            }
                             park_slot(direct_slot);
                         }
                     }
@@ -29194,8 +29264,7 @@ int main(int argc, char** argv) {
                     const int64_t ps = shared_kv_page_size();
                     const int64_t need_p = ((int64_t) incoming->live.ids.size() + ps - 1) / ps;
                     if (!evict_idle_shared_kv(need_p, slot_source, admit_slot, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
-                        (void) conversations.put(std::move(*incoming));
-                        incoming.reset();
+                        (void) reput_incoming();
                         release_main_shared_kv();
                         const std::string oom = shared_kv_format_oom(need_p);
                         std::fprintf(stderr, "strata serve: %s\n", oom.c_str());
@@ -29208,8 +29277,7 @@ int main(int argc, char** argv) {
                         use_mtp && (stages.empty() || mtp_first) ? &active_mtp().kv_state() : nullptr, err) !=
                     strata::core::ConversationRestore::restored) {
                     if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
-                        (void) conversations.put(std::move(*incoming));
-                        incoming.reset();
+                        (void) reput_incoming();
                         release_main_shared_kv();
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
                         std::printf("ERR %s\n", err.c_str());
@@ -29238,8 +29306,7 @@ int main(int argc, char** argv) {
                     if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
                 }
                 if (incoming_skv_oom) {
-                    (void) conversations.put(std::move(*incoming));
-                    incoming.reset();
+                    (void) reput_incoming();
                     release_main_shared_kv();
                     std::fprintf(stderr, "strata serve: %s\n", err.c_str());
                     std::printf("ERR %s\n", err.c_str());

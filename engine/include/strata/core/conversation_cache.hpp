@@ -248,8 +248,9 @@ struct SavedConversation {
     uint32_t gdsf_hits = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
-    // Client-supplied tag for explicit release (runtime only, not written to session files).
+    // Client-supplied tag and release generation for explicit release (runtime only, not written to session files).
     std::string client_key;
+    uint64_t client_key_gen = 0;
     // STRATA_PARK_ASYNC: set while a background copy fills this image's K/V; its deleter waits for that copy, and as
     // one of the last members it runs before any buffer is freed (whichever copy of the image goes last)
     std::shared_ptr<void> pending;

@@ -207,6 +207,15 @@ class ChatTag(unittest.TestCase):
         self.assertEqual(s, 200, b)
         self.assertNotIn("strata_conversation_key", self.engine.last_sampling or {})
 
+    def test_tagged_then_untagged_requests_do_not_leak_tag(self):
+        s, b = self.chat(headers={"X-Strata-Conversation-Key": "agent"})
+        self.assertEqual(s, 200, b)
+        self.assertEqual(self.engine.last_sampling.get("strata_conversation_key"), "agent")
+        for _ in range(2):
+            s, b = self.chat()
+            self.assertEqual(s, 200, b)
+            self.assertNotIn("strata_conversation_key", self.engine.last_sampling or {})
+
     def test_a_bad_tag_is_a_400(self):
         s, b = self.chat(headers={"X-Strata-Conversation-Key": "has space"})
         self.assertEqual(s, 400, b)
