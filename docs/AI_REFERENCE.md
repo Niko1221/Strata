@@ -109,6 +109,7 @@ The [connection registry](../terminal/strata_cli/launch/harness.py) supplies the
 | pi.dev | `pi` |
 | Hermes Agent | `hermes` |
 | OpenClaw | `openclaw` |
+| Qoder | `qoder` |
 | DeepSeek Harness, built into the Strata app | `deepseek-harness` |
 
 `strata connect` lists adapters. `strata connect <identifier>` prints settings;

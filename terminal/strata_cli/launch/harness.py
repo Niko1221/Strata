@@ -5,7 +5,7 @@ answer text checked and one tool call with its arguments checked, plus streaming
 phaseA-tests/split/harness-configs/<harness>.md, one per app, with the versions tested. The generators here fill in the real address,
 key, model name and context of the running server; the "limits" are those files' gotchas in plain words.
 
-`tested` is the app version the config was tested with. A value of None would mean "not tested"; all eight entries are tested.
+`tested` is the app version the config was tested with. A value of None would mean "not tested"; every entry is tested.
 """
 
 from __future__ import annotations
@@ -96,7 +96,7 @@ def _j(obj) -> str:
     return json.dumps(obj, indent=2)
 
 
-# ------------------------------------------------------------------------------------------------ the eight
+# ------------------------------------------------------------------------------------------------ the adapters
 
 def _is_hy4(t: Target) -> bool:
     return (t.model or "").strip().lower().startswith("hy4-flash")
@@ -228,6 +228,12 @@ def openclaw_file(t: Target) -> str:
                                 "compaction": {"enabled": True, "notifyUser": True, "keepRecentTokens": 4000}}}})
 
 
+def qoder_file(t: Target) -> str:
+    return _j({"provider": "Custom", "compatibility": "OpenAI Compatible", "api": "Chat Completions API",
+               "baseUrl": t.base, "apiKey": t.key, "model": t.model, "displayName": _display_name(t),
+               "contextWindow": t.context, "maxOutputTokens": t.output_cap})
+
+
 def _limits_opencode(t: Target) -> list[str]:
     return ["The setup needs limit.input (strata connect sets it to %d); without it OpenCode never compacts its conversation." % t.input_limit,
             "Its first start downloads a plug-in from npm (internet needed once; the first run can take over a minute).",
@@ -267,7 +273,7 @@ def _limits_omp(t: Target) -> list[str]:
 
 
 def _limits_pi(t: Target) -> list[str]:
-    return ["pi has the smallest prompt of the eight (1.5K tokens): the most room for the conversation.",
+    return ["pi has the smallest prompt (1.5K tokens): the most room for the conversation.",
             "It compacts after the turn that crosses the line, so one turn can reach about %dK tokens before it summarises."
             % round(compact_at(t) / 1000)]
 
@@ -287,6 +293,18 @@ def _limits_openclaw(t: Target) -> list[str]:
             "Its own token count runs 10-30% above the server's, so keep contextTokens (set here) below the window.",
             "The embedded agent writes notes into its workspace folder: give it a scratch folder.",
             "Harmless on exit: 'SQLite reclamation Worker failed' and 'semantic vector embeddings unavailable'."]
+
+
+def _limits_qoder(t: Target) -> list[str]:
+    return ["Qoder configures custom models in its own wizard; this record file is not loaded by Qoder. Do not edit Qoder's settings.json by hand.",
+            "Qoder Desktop: Settings -> Models -> Add model -> Provider Custom -> OpenAI Compatible -> Chat Completions API; "
+            "Base URL %s, Model ID %s, Name %s, context window %d, max output tokens %d, then Validate and add model."
+            % (t.base, t.model, _display_name(t), t.context, t.output_cap),
+            "Qoder CLI 1.1.50 or newer: /model -> Custom -> Add custom model... -> OpenAI-compatible; use the same Base URL, "
+            "Model ID, Name and API key, with a context window of %d and output cap %d." % (t.context, t.output_cap),
+            "Use the API key in the setup record (add --show-key to print it); leave it blank or use any placeholder when the server has no key.",
+            "Qoder Desktop 0.6.12 offers fixed 200K, 400K and 1M context windows: choose one no larger than the served %d-token window. "
+            "For a smaller server, start Strata with a larger context or use Qoder CLI, which accepts the exact window." % t.context]
 
 
 def _limits_dsh(t: Target) -> list[str]:
@@ -321,6 +339,10 @@ HARNESSES: list[Harness] = [
     Harness("openclaw", "OpenClaw", "chat + tools", tested="OpenClaw 2026.10.4",
             files=[FileSpec("~/.openclaw/openclaw.json", "json", openclaw_file, merge=True)], limits=_limits_openclaw,
             run='openclaw agent --local --agent main --session-id demo --thinking low -m "your task"', install="npm install -g openclaw (Node 24.16+)"),
+    Harness("qoder", "Qoder", "chat + tools", tested="Qoder Desktop 0.6.12",
+            files=[FileSpec("~/.qoder/strata-provider.json", "json", qoder_file)], limits=_limits_qoder,
+            run='qoder -p "your task"', install="Qoder Desktop from https://qoder.com/download, or Qoder CLI 1.1.50+ (https://docs.qoder.com/cli/installation)",
+            aliases=("qoder-desktop", "qoder-cli")),
     Harness("deepseek-harness", "DeepSeek Harness", "the Strata app", tested="DSH 0.2.1-alpha.3", built_in=True,
             limits=_limits_dsh, aliases=("deepseek", "dsh")),
 ]

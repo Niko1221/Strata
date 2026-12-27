@@ -210,7 +210,7 @@ From outside the container, the address is the published port and the key is you
 - OpenAI-compatible apps: base URL `http://127.0.0.1:8080/v1`, API key = your key, model name from `GET /v1/models`.
 - Anthropic-compatible apps (Claude Code): base URL `http://127.0.0.1:8080`, same key.
 
-`strata connect` writes the settings file for OpenCode, Codex CLI, Claude Code, oh-my-pi, pi, Hermes Agent and OpenClaw, and
+`strata connect` prepares the setup for OpenCode, Codex CLI, Claude Code, oh-my-pi, pi, Hermes Agent, OpenClaw and Qoder, and
 checks that a prompt and a tool call work. **Inside** the container it fills in the key and the model for you:
 
 ```sh

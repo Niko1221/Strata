@@ -706,7 +706,7 @@ downloads the one you choose (the installer files setup.py and tools/ are in thi
 Useful commands
 ---------------
     strata launch                     choose a model, tune it, serve it and watch it (guided screens; docs/TERMINAL_LAUNCH.md)
-    strata connect opencode           the setup for a coding app on the running server (also codex, claude-code, omp, pi, hermes, openclaw)
+    strata connect opencode           the setup for a coding app on the running server (also codex, claude-code, omp, pi, hermes, openclaw, qoder)
     strata --version                  the version and the interpreter it runs on
     strata doctor                     read-only component inventory
     strata profile list               saved serving profiles

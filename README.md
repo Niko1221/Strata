@@ -243,7 +243,7 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 
 ## Tools
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw · Qoder**, and more through the OpenAI- and Anthropic-compatible APIs.
 
 Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
 

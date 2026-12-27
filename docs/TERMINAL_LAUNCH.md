@@ -177,7 +177,7 @@ Windows Terminal, Linux and macOS are never touched. `STRATA_GLYPHS=unicode|asci
 
 ## Connect your apps: `strata connect`
 
-`strata connect` lists OpenCode, Codex CLI, Claude Code, oh-my-pi (`omp`), pi, Hermes Agent, OpenClaw and the DeepSeek Harness
+`strata connect` lists OpenCode, Codex CLI, Claude Code, oh-my-pi (`omp`), pi, Hermes Agent, OpenClaw, Qoder and the DeepSeek Harness
 (built into the app).
 
 ```sh
@@ -203,6 +203,11 @@ The OpenCode setup includes image input when the running Strata server reports i
 Each configuration was tested against a Strata server at 32K context. Known limits are printed in plain words, for example:
 Claude Code needs `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; OpenCode needs `limit.input`; Hermes refuses windows under 64K unless set up
 as the config does; OpenClaw needs Node 24.16 or newer.
+
+Qoder configures its custom endpoint in its own wizard: use Settings → Models → Add model → Custom → OpenAI Compatible → Chat Completions API
+in Qoder Desktop, or `/model` → Custom in Qoder CLI 1.1.50 or newer. `strata connect qoder` prints a copy-ready JSON record and the
+values to enter; Qoder does not load that record file, and Qoder's `settings.json` should not be edited by hand. Qoder Desktop 0.6.12
+offers fixed 200K, 400K and 1M context windows; for a smaller Strata window use Qoder CLI, which accepts the served context.
 
 ## Models you already have
 

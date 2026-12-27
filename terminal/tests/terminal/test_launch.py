@@ -1410,7 +1410,7 @@ class ConnectCommand(unittest.TestCase):
     def test_list_and_unknown_names(self):
         code, out, _ = run_cli(["connect"])
         self.assertEqual(code, 0)
-        for h in ("opencode", "codex", "claude-code", "cline", "omp", "pi", "hermes", "openclaw", "deepseek-harness"):
+        for h in ("opencode", "codex", "claude-code", "cline", "omp", "pi", "hermes", "openclaw", "qoder", "deepseek-harness"):
             self.assertIn(h, out)
         code, out, err = run_cli(["connect", "opncode"])
         self.assertEqual(code, 2)
@@ -1509,9 +1509,9 @@ class ConnectCommand(unittest.TestCase):
         t = harness.target(kw.get("url", "http://127.0.0.1:18900"), kw.get("key"), "qwen3.8-flash-next-q2_0", kw.get("context", 32768))
         return harness.render(h, t)
 
-    def test_all_eight_are_tested_configs(self):
+    def test_all_adapters_have_a_tested_version(self):
         self.assertEqual([h.id for h in harness.HARNESSES],
-                         ["opencode", "codex", "claude-code", "cline", "omp", "pi", "hermes", "openclaw", "deepseek-harness"])
+                         ["opencode", "codex", "claude-code", "cline", "omp", "pi", "hermes", "openclaw", "qoder", "deepseek-harness"])
         for h in harness.HARNESSES:
             self.assertTrue(h.tested, h.id)
             self.assertIn("tested", h.status)
@@ -1570,6 +1570,31 @@ class ConnectCommand(unittest.TestCase):
         self.assertEqual(out["files"], [])
         self.assertIn("Strata app", " ".join(out["limits"]))
 
+    def test_qoder_renders_the_openai_compatible_wizard_values(self):
+        out = self.render("qoder", key="sk-real")
+        self.assertEqual([f["path"] for f in out["files"]], ["~/.qoder/strata-provider.json"])
+        cfg = json.loads(out["files"][0]["text"])
+        self.assertEqual((cfg["provider"], cfg["compatibility"], cfg["api"]),
+                         ("Custom", "OpenAI Compatible", "Chat Completions API"))
+        self.assertEqual((cfg["baseUrl"], cfg["apiKey"], cfg["model"]),
+                         ("http://127.0.0.1:18900/v1", "sk-real", "qwen3.8-flash-next-q2_0"))
+        self.assertEqual(cfg["displayName"], "Qwen3.8-Flash-Next (Strata, local)")
+        self.assertEqual((cfg["contextWindow"], cfg["maxOutputTokens"]), (32768, 4096))
+        self.assertEqual(out["env"], {})
+        limits = " ".join(out["limits"])
+        for words in ("Qoder Desktop", "Qoder CLI", "OpenAI Compatible", "Chat Completions API", "not loaded by Qoder"):
+            self.assertIn(words, limits)
+        wide = json.loads(self.render("qoder", context=131072)["files"][0]["text"])
+        self.assertEqual((wide["contextWindow"], wide["maxOutputTokens"]), (131072, 16384))
+
+    def test_qoder_key_is_masked_until_show_key(self):
+        code, out, err = run_cli(["connect", "qoder", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--model", "m1"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("strata-provider.json", out)
+        self.assertNotIn("1234567890abc", out)
+        code, out, _ = run_cli(["connect", "qoder", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--model", "m1", "--show-key"])
+        self.assertIn("sk-x1234567890abc", out)
+
     def test_check_sends_the_apps_own_wire_format_and_reports_pass_or_fail(self):
         from strata_cli.launch import check
         seen = []
@@ -1588,7 +1613,7 @@ class ConnectCommand(unittest.TestCase):
                 return {"choices": [{"message": {"content": None, "tool_calls": [{"function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]}}]}
             return {"choices": [{"message": {"content": "Pong."}}]}
 
-        for h, ending in (("opencode", "/v1/chat/completions"), ("codex", "/v1/responses"), ("claude-code", "/v1/messages")):
+        for h, ending in (("opencode", "/v1/chat/completions"), ("qoder", "/v1/chat/completions"), ("codex", "/v1/responses"), ("claude-code", "/v1/messages")):
             seen.clear()
             res = check.run_checks(h, "http://127.0.0.1:1", "k", "m", poster=good)
             self.assertEqual([r.ok for r in res], [True, True], h)
