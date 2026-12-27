@@ -838,7 +838,7 @@ struct BfJobs {
     BfJob j[x3::kMaxMvJobs];
 };
 
-template <int NC>
+template <int NC, bool F16 = false>
 void launch_bf16_mv(sycl::queue& q, const BfJobs& J, int nj, int max_n) {
     const size_t gx = static_cast<size_t>((max_n + kWarps - 1) / kWarps) * kThreads;
     q.submit([&](sycl::handler& cg) {
@@ -864,7 +864,7 @@ void launch_bf16_mv(sycl::queue& q, const BfJobs& J, int nj, int max_n) {
                 for (int i = lane * 8; i < b.k; i += 256) {
                     float wf[8];
 #pragma unroll
-                    for (int t = 0; t < 8; ++t) wf[t] = (i + t < b.k) ? bf16_f(w[i + t]) : 0.0f;
+                    for (int t = 0; t < 8; ++t) wf[t] = (i + t < b.k) ? (F16 ? f16_f(w[i + t]) : bf16_f(w[i + t])) : 0.0f;
 #pragma unroll
                     for (int c = 0; c < NC; ++c) {
                         if (c < b.ncol) {
@@ -1642,8 +1642,8 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
     x3::Mat v = m;
     const size_t ld = row_stride_of(m);
     v.ld = static_cast<int>(ld);
-    v.raw = (m.fmt != kFmtBF16) ? static_cast<const void*>(static_cast<const uint8_t*>(m.raw) + static_cast<size_t>(c0) * ld)
-                                : static_cast<const void*>(static_cast<const uint16_t*>(m.raw) + static_cast<size_t>(c0) * ld);
+    v.raw = (m.fmt != kFmtBF16 && m.fmt != kFmtF16) ? static_cast<const void*>(static_cast<const uint8_t*>(m.raw) + static_cast<size_t>(c0) * ld)
+                                                    : static_cast<const void*>(static_cast<const uint16_t*>(m.raw) + static_cast<size_t>(c0) * ld);
     v.n = nc;
     return v;
 }
@@ -1652,8 +1652,8 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
     auto& sq = sycl_rt::queue_from_stream(s);
     const auto tbl = sycl_rt::iq_tables_of(sycl_rt::device_from_stream(s));
-    BfJobs J[3] = {};
-    int nj[3] = {0, 0, 0}, max_n[3] = {0, 0, 0}, max_c[3] = {1, 1, 1};
+    BfJobs J[4] = {};
+    int nj[4] = {0, 0, 0, 0}, max_n[4] = {0, 0, 0, 0}, max_c[4] = {1, 1, 1, 1};
     iq::MvJob IJ[x3::kMaxMvJobs];
     int nij = 0;
     Scratch* sc = nullptr;
@@ -1769,8 +1769,8 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             b.alpha = q.alpha;
             continue;
         }
-        const int f = (m.fmt == kFmtMXFP4) ? 1 : (m.fmt == kFmtQ8_0) ? 2 : 0;
-        if ((m.fmt != kFmtBF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0) || !m.raw || !q.xf || !q.y ||
+        const int f = (m.fmt == kFmtMXFP4) ? 1 : (m.fmt == kFmtQ8_0) ? 2 : (m.fmt == kFmtF16) ? 3 : 0;
+        if ((m.fmt != kFmtBF16 && m.fmt != kFmtF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0) || !m.raw || !q.xf || !q.y ||
             q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k <= 0 || m.n <= 0) {
             return false;
         }
@@ -1854,6 +1854,11 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             else launch_q8_mv<16>(sq, rem, rnj, rmax_n);
         }
     }
+    if (nj[3] > 0) {
+        if (max_c[3] <= 1) launch_bf16_mv<1, true>(sq, J[3], nj[3], max_n[3]);
+        else if (max_c[3] <= 4) launch_bf16_mv<4, true>(sq, J[3], nj[3], max_n[3]);
+        else launch_bf16_mv<16, true>(sq, J[3], nj[3], max_n[3]);
+    }
     if (nij > 0 && !iq::mv(IJ, nij, s)) return false;
     return true;
 }
@@ -1888,6 +1893,14 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
             const size_t r = i / static_cast<size_t>(k), c = i - r * static_cast<size_t>(k);
             const uint16_t b = w[r * ld + c];
             dst[i] = bf16 ? b : f_f16(bf16_f(b));
+        });
+    } else if (m.fmt == kFmtF16) {
+        const uint16_t* w = static_cast<const uint16_t*>(m.raw);
+        q.parallel_for(sycl::range<1>(total), [=](sycl::id<1> id) {
+            const size_t i = id[0];
+            const size_t r = i / static_cast<size_t>(k), c = i - r * static_cast<size_t>(k);
+            const uint16_t h = w[r * ld + c];
+            dst[i] = bf16 ? f_bf16(f16_f(h)) : h;
         });
     }
 }

@@ -2556,12 +2556,18 @@ struct Model::Impl {
 #endif
         return true;
     }
-    // a GGUF's BF16 or Q8_0 matrix ([out][in]) onto the device, as mat() takes an EXL3 one: whole, or part `part` of its
+    // a GGUF's BF16, F16 or Q8_0 matrix ([out][in]) onto the device, as mat() takes an EXL3 one: whole, or part `part` of its
     // columns (outputs: a range of its rows) or of its rows (inputs: a range of each row, whole Q8_0 blocks) - a
     // standalone [n][k] matrix
     bool mat_bf16(Dev& d, const std::string& pre, const Tensor& t, x3::Mat& m, std::string& err, size_t* acct, int part,
-                  int np, bool cols) {
-        const bool q8 = t.dtype == "Q8_0";
+                  int np, bool cols, int rot = 0, bool exl3_split = false) {
+        const bool q8 = t.dtype == "Q8_0", f16 = t.dtype == "F16";
+#if defined(STRATA_METAL)
+        if (f16) {
+            err = pre + ": F16 dense weights are not supported on Metal";
+            return false;
+        }
+#endif
         // a ggml K-quant dense matrix (Q4_K / Q5_K / Q6_K: 256 values a block; the GEMV path of ds4_iq)
         const int ggt = (t.dtype == "Q4_K" || t.dtype == "Q5_K" || t.dtype == "Q6_K") ? gg_type_of(t.dtype) : -1;
         if (ggt > 0) return mat_gg(d, pre, t, ggt, m, err, acct, part, np, cols);
@@ -2578,22 +2584,34 @@ struct Model::Impl {
             return false;
         }
         if (np > 1) {
-            const int whole = cols ? n : k, wd = whole / np;
-            if (whole % np != 0 || wd % (q8 ? 32 : 8) != 0) {
-                err = pre + ": " + std::to_string(whole) + (cols ? " outputs" : " inputs") + " do not split in " +
-                      std::to_string(np) + " parts";
-                return false;
+            const int whole = cols ? n : k;
+            int at = 0, wd = whole / np;
+            if (exl3_split) {
+                if (whole % 128 != 0 || whole / 128 < np) {
+                    err = pre + ": " + std::to_string(whole) + (cols ? " outputs" : " inputs") + " do not split in " +
+                          std::to_string(np) + " parts of 128-blocks";
+                    return false;
+                }
+                split128(whole, np, part, at, wd, rot);
+            } else {
+                if (whole % np != 0 || wd % (q8 ? 32 : 8) != 0) {
+                    err = pre + ": " + std::to_string(whole) + (cols ? " outputs" : " inputs") + " do not split in " +
+                          std::to_string(np) + " parts";
+                    return false;
+                }
+                at = part * wd;
             }
             const size_t rb = bytes_of((size_t) k);
             std::vector<uint8_t> p;
             if (cols) {
-                p.assign(w.begin() + (long) ((size_t) part * wd * rb), w.begin() + (long) ((size_t) (part + 1) * wd * rb));
+                p.assign(w.begin() + (std::ptrdiff_t) ((size_t) at * rb),
+                         w.begin() + (std::ptrdiff_t) ((size_t) (at + wd) * rb));
                 n = wd;
             } else {
                 const size_t pb = bytes_of((size_t) wd);
                 p.resize((size_t) n * pb);
                 for (size_t r = 0; r < (size_t) n; ++r)
-                    std::memcpy(p.data() + r * pb, w.data() + r * rb + bytes_of((size_t) part * wd), pb);
+                    std::memcpy(p.data() + r * pb, w.data() + r * rb + bytes_of((size_t) at), pb);
                 k = wd;
             }
             w.swap(p);
@@ -2603,7 +2621,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
-        m.fmt = q8 ? gg::kFmtQ8_0 : gg::kFmtBF16;
+        m.fmt = q8 ? gg::kFmtQ8_0 : f16 ? gg::kFmtF16 : gg::kFmtBF16;
         m.raw = dp;
         m.k = k;
         m.n = n;
@@ -2625,9 +2643,9 @@ struct Model::Impl {
     // (rot: split128's - an EXL3 matrix's uneven 128-block shares going round the members; a GGUF's BF16 / Q8_0 matrix
     // splits evenly, its groups only as wide as that goes)
     bool mat(Dev& d, const std::string& pre, x3::Mat& m, std::string& err, size_t* acct, int part = 0, int np = 1,
-             bool cols = true, int rot = 0) {
-        if (const Tensor* tw = pk.get(pre + ".weight"); tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "Q8_0" || tw->dtype == "Q4_K" || tw->dtype == "Q5_K" || tw->dtype == "Q6_K"))
-            return mat_bf16(d, pre, *tw, m, err, acct, part, np, cols);
+             bool cols = true, int rot = 0, bool exl3_split = false) {
+        if (const Tensor* tw = pk.get(pre + ".weight"); tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "F16" || tw->dtype == "Q8_0" || tw->dtype == "Q4_K" || tw->dtype == "Q5_K" || tw->dtype == "Q6_K"))
+            return mat_bf16(d, pre, *tw, m, err, acct, part, np, cols, rot, exl3_split);
         const Tensor* tr = pk.get(pre + ".trellis");
         const Tensor* su = pk.get(pre + ".suh");
         const Tensor* sv = pk.get(pre + ".svh");
@@ -6001,6 +6019,14 @@ struct Model::Impl {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
         size_t* acct = &d.weights;
+        auto chk_f16 = [&](const std::string& pre, const x3::Mat& m, int en, int ek) {
+            if (m.fmt == gg::kFmtF16 && (m.n != en || m.k != ek)) {
+                err = pre + ": F16 shape " + std::to_string(m.n) + "x" + std::to_string(m.k) +
+                      " does not match expected " + std::to_string(en) + "x" + std::to_string(ek);
+                return false;
+            }
+            return true;
+        };
         for (Layer& l0 : L)
           for (int mi = 0; mi < l0.nm; ++mi) {
             Layer& l = member(l0, mi);
@@ -6011,9 +6037,13 @@ struct Model::Impl {
             const std::string& P = l.name;
             const std::string A = P + "attn.";
             bool ok = mat(d, A + "wq_a", l.wq_a, err, acct) &&
-                      (l.ahn == 0 || mat(d, A + "wq_b", l.wq_b, err, acct, ha, na, true)) &&
+                      chk_f16(A + "wq_a", l.wq_a, g.q_lora, g.dim) &&
+                      (l.ahn == 0 || (mat(d, A + "wq_b", l.wq_b, err, acct, ha, na, true) &&
+                                      chk_f16(A + "wq_b", l.wq_b, l.ahn * g.hd, g.q_lora))) &&
                       mat(d, A + "wkv", l.wkv, err, acct) &&
-                      (l.ahn == 0 || mat(d, A + "wo_b", l.wo_b, err, acct, ha, na, false)) &&
+                      chk_f16(A + "wkv", l.wkv, g.hd, g.dim) &&
+                      (l.ahn == 0 || (mat(d, A + "wo_b", l.wo_b, err, acct, ha, na, false) &&
+                                      chk_f16(A + "wo_b", l.wo_b, g.dim, l.ogn * g.o_lora))) &&
                       f32(d, A + "q_norm.weight", l.q_norm, err, acct, (size_t) g.q_lora) &&
                       f32(d, A + "kv_norm.weight", l.kv_norm, err, acct, (size_t) g.hd) &&
                       f32(d, A + "attn_sink", l.sink, err, acct, (size_t) g.heads) &&
@@ -6027,30 +6057,48 @@ struct Model::Impl {
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
                       (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
-                      mat(d, P + "ffn.shared_experts.w1", l.s1, err, acct, mi, nm, true, l.il % nm) &&
-                      mat(d, P + "ffn.shared_experts.w2", l.s2, err, acct, mi, nm, false, l.il % nm) &&
-                      mat(d, P + "ffn.shared_experts.w3", l.s3, err, acct, mi, nm, true, l.il % nm);
+                      mat(d, P + "ffn.shared_experts.w1", l.s1, err, acct, mi, nm, true, l.il % nm, l0.lay.fmt != gg::kFmtMXFP4) &&
+                      mat(d, P + "ffn.shared_experts.w2", l.s2, err, acct, mi, nm, false, l.il % nm, l0.lay.fmt != gg::kFmtMXFP4) &&
+                      mat(d, P + "ffn.shared_experts.w3", l.s3, err, acct, mi, nm, true, l.il % nm, l0.lay.fmt != gg::kFmtMXFP4);
             if (!ok) return false;
+            if (l.s1.n != l.ffn || l.s1.k != g.dim || l.s3.n != l.ffn || l.s3.k != g.dim ||
+                l.s2.n != g.dim || l.s2.k != l.ffn) {
+                err = P + "ffn.shared_experts: shard shape mismatch";
+                return false;
+            }
             l.sink += (size_t) l.ah0;
-            for (int gi = 0; gi < l.ogn; ++gi)
-                if (!mat(d, A + "wo_a.slice." + std::to_string(l.og0 + gi), l.wo_a[gi], err, acct)) return false;
+            for (int gi = 0; gi < l.ogn; ++gi) {
+                const std::string sp = A + "wo_a.slice." + std::to_string(l.og0 + gi);
+                if (!mat(d, sp, l.wo_a[gi], err, acct) ||
+                    !chk_f16(sp, l.wo_a[gi], g.o_lora, (g.heads / g.o_groups) * g.hd))
+                    return false;
+            }
             if (l.kv_src) {
                 const std::string C = A + "compressor.";
-                if (!mat(d, C + "wkv", l.c_wkv, err, acct) || !f32(d, C + "norm.weight", l.c_norm, err, acct)) return false;
-                if (l.ratio > 1 && !mat(d, C + "wgate", l.c_wgate, err, acct)) return false;
+                if (!mat(d, C + "wkv", l.c_wkv, err, acct) || !chk_f16(C + "wkv", l.c_wkv, g.hd, g.dim) ||
+                    !f32(d, C + "norm.weight", l.c_norm, err, acct))
+                    return false;
+                if (l.ratio > 1 && (!mat(d, C + "wgate", l.c_wgate, err, acct) ||
+                                    !chk_f16(C + "wgate", l.c_wgate, g.hd, g.dim)))
+                    return false;
                 if (l.ratio > 1 && (!dalloc(d, l.c_kv, (size_t) l.ratio * g.hd, err) ||
                                     !dalloc(d, l.c_score, (size_t) l.ratio * g.hd, err)))
                     return false;
             }
             if (l.ix_src) {
                 const std::string I = A + "indexer.";
-                if (!mat(d, I + "wq_b", l.i_wq_b, err, acct) || !f16raw(d, I + "weights_proj.weight", l.i_wproj, err, acct))
+                if (!mat(d, I + "wq_b", l.i_wq_b, err, acct) ||
+                    !chk_f16(I + "wq_b", l.i_wq_b, g.ix_heads * g.ix_hd, g.q_lora) ||
+                    !f16raw(d, I + "weights_proj.weight", l.i_wproj, err, acct))
                     return false;
-                if (l.owns_k && (!mat(d, I + "wk", l.i_wk, err, acct) || !f32(d, I + "k_norm.weight", l.ik_norm, err, acct)))
+                if (l.owns_k && (!mat(d, I + "wk", l.i_wk, err, acct) || !chk_f16(I + "wk", l.i_wk, g.ix_hd, g.hd) ||
+                                 !f32(d, I + "k_norm.weight", l.ik_norm, err, acct)))
                     return false;
             }
             if (l.eg >= 0) {
-                if (!mat(d, P + "engram.wkv", l.eg_wkv, err, acct)) return false;
+                if (!mat(d, P + "engram.wkv", l.eg_wkv, err, acct) ||
+                    !chk_f16(P + "engram.wkv", l.eg_wkv, (g.hc + 1) * g.dim, (pk.eg_ngram - 1) * pk.eg_heads * pk.eg_hd))
+                    return false;
                 if (pk.get(P + "engram.gate.weight") != nullptr) {   // a GGUF: q_weight * k_weight, folded already
                     if (!f32(d, P + "engram.gate.weight", l.eg_w, err, acct, (size_t) g.hc * g.dim)) return false;
                 } else {
@@ -6081,6 +6129,12 @@ struct Model::Impl {
             const int hn = head_nm();
             if (!mat(d, "head", d.head, err, acct, d.mi, hn, true) || !f32(d, "norm.weight", d.norm_w, err, acct, (size_t) g.dim))
                 return false;
+            int hv0 = 0, hvn = 0;
+            head_cols(hn, d.mi, hv0, hvn);
+            if (d.head.fmt == gg::kFmtF16 && (g.vocab % hn != 0 || !chk_f16("head", d.head, hvn, g.dim))) {
+                if (err.empty()) err = "head: vocab does not divide evenly across head group";
+                return false;
+            }
             if (g.n_mtp > 0 && !f32(d, "mtp." + std::to_string(g.n_mtp - 1) + ".norm.weight", d.d_norm, err, acct, (size_t) g.dim))
                 return false;
             if (!dalloc(d, d.logits_part, (size_t) kWin * ((g.vocab / 128 + hn - 1) / hn * 128), err)) return false;
@@ -6128,6 +6182,7 @@ struct Model::Impl {
         }
         if (g.n_mtp > 0 && di == d_dev) {
             if (!mat(d, "mtp.0.main_proj", d_main_proj, err, acct) ||
+                !chk_f16("mtp.0.main_proj", d_main_proj, g.dim, (int) g.d_targets.size() * g.dim) ||
                 !f32(d, "mtp.0.main_norm.weight", d_main_norm, err, acct, (size_t) g.dim))
                 return false;
         }
@@ -12411,9 +12466,22 @@ struct Model::Impl {
 
     // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s) {
-        bool g = false;
-        for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
-        return g ? gg::mv(j, n, s) : x3::mv(j, n, s);
+        if (n <= 0 || n > x3::kMaxMvJobs) return false;
+        const bool g0 = j[0].m->fmt != 0;
+        bool mixed = false;
+        for (int i = 1; i < n; ++i)
+            if ((j[i].m->fmt != 0) != g0) {
+                mixed = true;
+                break;
+            }
+        if (!mixed) return g0 ? gg::mv(j, n, s) : x3::mv(j, n, s);
+        x3::MvJob g_j[x3::kMaxMvJobs], e_j[x3::kMaxMvJobs];
+        int ng = 0, ne = 0;
+        for (int i = 0; i < n; ++i) {
+            if (j[i].m->fmt != 0) g_j[ng++] = j[i];
+            else e_j[ne++] = j[i];
+        }
+        return x3::mv(e_j, ne, s) && gg::mv(g_j, ng, s);
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
@@ -15509,10 +15577,10 @@ struct Model::Impl {
 
     int head_nm() const { return (int) groups[(size_t) devs[(size_t) head_dev].grp].mem.size(); }
     // the head's columns on member mi of its group of nm: an EXL3 head's split128 of the vocabulary (mat's), a GGUF's
-    // BF16 / Q8_0 head's even shares (mat_bf16's) - head_share's, its gather's and the markov steps' rows
+    // BF16 / F16 / Q8_0 head's even shares (mat_bf16's) - head_share's, its gather's and the markov steps' rows
     void head_cols(int nm, int mi, int& v0, int& vn) const {
         const Tensor* tw = pk.get("head.weight");
-        if (tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "Q8_0")) {
+        if (tw != nullptr && (tw->dtype == "BF16" || tw->dtype == "F16" || tw->dtype == "Q8_0")) {
             vn = g.vocab / nm;
             v0 = mi * vn;
         } else

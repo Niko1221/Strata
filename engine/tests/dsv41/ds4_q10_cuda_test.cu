@@ -924,6 +924,183 @@ void test_sparse_attn_partial_tile_finite() {
     std::printf("  [PASS] sparse_attn partial-tile finiteness & accuracy (#11671)\n");
 }
 
+uint16_t ref_f32_to_bf16_rn(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t) ((u >> 16) | ((u & 0x007fffffu) ? 0x0040u : 0u));
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+void test_cuda_f16_dense() {
+    namespace gg = strata::ds4::gguf;
+    namespace x3 = strata::dsv41k::exl3;
+    const int fail0 = g_failures;
+
+    std::mt19937 rng(11890);
+    std::uniform_real_distribution<float> fdist(-2.0f, 2.0f);
+    const uint16_t special[6] = {0x3c01u, 0x0001u, 0x8000u, 0x3555u, 0xb955u, 0x4248u};
+
+    constexpr int N = 192, K = 256, C0 = 128, NC = 64, T = 4;
+    constexpr size_t XCS = K + 4, YCS = N + 3;
+    std::vector<uint16_t> h_w((size_t) N * K), h_bf((size_t) N * K);
+    for (size_t i = 0; i < h_w.size(); ++i) {
+        h_w[i] = i < 6 ? special[i] : strata::kernels::f16_from_f32(fdist(rng));
+        h_bf[i] = ref_f32_to_bf16_rn(fdist(rng));
+    }
+    std::vector<float> h_x((size_t) T * XCS, 0.0f), h_bias(N), h_bf_bias(N);
+    for (int t = 0; t < T; ++t)
+        for (int k = 0; k < K; ++k) h_x[(size_t) t * XCS + k] = fdist(rng);
+    for (int r = 0; r < N; ++r) {
+        h_bias[r] = fdist(rng) * 0.25f;
+        h_bf_bias[r] = fdist(rng) * 0.25f;
+    }
+
+    uint16_t *d_w = nullptr, *d_bf = nullptr, *d_out16 = nullptr;
+    float *d_x = nullptr, *d_bias = nullptr, *d_bf_bias = nullptr, *d_y = nullptr, *d_y2 = nullptr;
+    CK(cudaMalloc(&d_w, h_w.size() * 2));
+    CK(cudaMalloc(&d_bf, h_bf.size() * 2));
+    CK(cudaMalloc(&d_out16, h_w.size() * 2));
+    CK(cudaMalloc(&d_x, h_x.size() * 4));
+    CK(cudaMalloc(&d_bias, (size_t) N * 4));
+    CK(cudaMalloc(&d_bf_bias, (size_t) N * 4));
+    CK(cudaMalloc(&d_y, (size_t) T * YCS * 4));
+    CK(cudaMalloc(&d_y2, (size_t) T * YCS * 4));
+    CK(cudaMemcpy(d_w, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bf, h_bf.data(), h_bf.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bias, h_bias.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bf_bias, h_bf_bias.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
+
+    x3::Mat mf{};
+    mf.fmt = gg::kFmtF16;
+    mf.raw = d_w;
+    mf.k = K;
+    mf.n = N;
+    const x3::Mat mv_slice = gg::view(mf, C0, NC);
+    CHECK(mv_slice.raw == (const void*) (d_w + (size_t) C0 * K), "gg::view(kFmtF16) wrong pointer stride");
+    CHECK(mv_slice.ld == K && mv_slice.n == NC && mv_slice.fmt == gg::kFmtF16, "gg::view(kFmtF16) metadata mismatch");
+
+    std::vector<uint16_t> h_out16(h_w.size());
+    gg::rows(mf, d_out16, false, 0);
+    CK(cudaMemcpy(h_out16.data(), d_out16, h_out16.size() * 2, cudaMemcpyDeviceToHost));
+    int f16_diffs = 0;
+    for (size_t i = 0; i < h_w.size(); ++i) f16_diffs += (h_out16[i] != h_w[i]);
+    CHECK(f16_diffs == 0, "gg::rows(kFmtF16, bf16=false) diffs=%d", f16_diffs);
+
+    gg::rows(mv_slice, d_out16, false, 0);
+    CK(cudaMemcpy(h_out16.data(), d_out16, (size_t) NC * K * 2, cudaMemcpyDeviceToHost));
+    int slice_diffs = 0;
+    for (size_t i = 0; i < (size_t) NC * K; ++i) slice_diffs += (h_out16[i] != h_w[(size_t) C0 * K + i]);
+    CHECK(slice_diffs == 0, "gg::rows(view(kFmtF16), bf16=false) diffs=%d", slice_diffs);
+
+    gg::rows(mf, d_out16, true, 0);
+    CK(cudaMemcpy(h_out16.data(), d_out16, h_out16.size() * 2, cudaMemcpyDeviceToHost));
+    int bf_diffs = 0;
+    for (size_t i = 0; i < h_w.size(); ++i) {
+        const uint16_t exp = ref_f32_to_bf16_rn(strata::kernels::f32_from_f16(h_w[i]));
+        bf_diffs += (h_out16[i] != exp);
+    }
+    CHECK(bf_diffs == 0, "gg::rows(kFmtF16, bf16=true) diffs=%d", bf_diffs);
+
+    auto eval_mv_err = [&](const std::vector<float>& hy, int n_rows, int k_cols, const std::vector<uint16_t>& w_host,
+                           int row_off, size_t w_ld, const std::vector<float>& b_host, int ncol, size_t xcs, size_t ycs,
+                           float alpha, bool is_bf16, bool& finite) {
+        double max_err = 0.0;
+        for (int t = 0; t < ncol; ++t) {
+            for (int r = 0; r < n_rows; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < k_cols; ++k) {
+                    const uint16_t bits = w_host[(size_t) (row_off + r) * w_ld + k];
+                    const double wv = is_bf16 ? ref_bf16_to_f64(bits) : (double) strata::kernels::f32_from_f16(bits);
+                    acc += wv * (double) h_x[(size_t) t * xcs + k];
+                }
+                const double ref = (double) alpha * acc + (double) b_host[row_off + r];
+                const double err = std::fabs((double) hy[(size_t) t * ycs + r] - ref);
+                if (!std::isfinite(err)) finite = false;
+                else max_err = std::max(max_err, err);
+            }
+        }
+        return max_err;
+    };
+
+    auto check_mv = [&](const char* label, const x3::Mat& m, const std::vector<uint16_t>& w_host, int row_off,
+                        size_t w_ld, const float* d_b, const std::vector<float>& b_host, int ncol, size_t xcs,
+                        size_t ycs, float alpha) {
+        CK(cudaMemset(d_y, 0, (size_t) ncol * ycs * 4));
+        x3::MvJob j{};
+        j.m = &m;
+        j.xf = d_x;
+        j.y = d_y;
+        j.bias = d_b;
+        j.alpha = alpha;
+        j.ncol = ncol;
+        j.xf_cs = xcs;
+        j.y_cs = ycs;
+        CHECK(gg::mv(&j, 1, 0), "gg::mv(%s) returned false", label);
+        std::vector<float> h_y((size_t) ncol * ycs);
+        CK(cudaMemcpy(h_y.data(), d_y, h_y.size() * 4, cudaMemcpyDeviceToHost));
+        bool finite = true;
+        const double max_err = eval_mv_err(h_y, m.n, m.k, w_host, row_off, w_ld, b_host, ncol, xcs, ycs, alpha, false, finite);
+        CHECK(finite && max_err < 1e-4, "gg::mv(%s) finite=%d max_err=%g", label, (int) finite, max_err);
+        return max_err;
+    };
+
+    const double err_v1 = check_mv("f16 vec NC=1", mf, h_w, 0, K, d_bias, h_bias, 1, XCS, YCS, 0.75f);
+    const double err_v4 = check_mv("f16 vec NC=4", mf, h_w, 0, K, d_bias, h_bias, T, XCS, YCS, 0.75f);
+    const double err_sl = check_mv("f16 view NC=4", mv_slice, h_w, C0, K, d_bias + C0, h_bias, T, XCS, YCS, -0.5f);
+
+    constexpr int NS = 19, KS = 26, LDS = 30;
+    std::vector<uint16_t> h_ws((size_t) NS * LDS, 0);
+    for (int r = 0; r < NS; ++r)
+        for (int k = 0; k < KS; ++k) h_ws[(size_t) r * LDS + k] = (r == 0 && k < 6) ? special[k] : strata::kernels::f16_from_f32(fdist(rng));
+    uint16_t* d_ws = nullptr;
+    CK(cudaMalloc(&d_ws, h_ws.size() * 2));
+    CK(cudaMemcpy(d_ws, h_ws.data(), h_ws.size() * 2, cudaMemcpyHostToDevice));
+    x3::Mat ms{};
+    ms.fmt = gg::kFmtF16;
+    ms.raw = d_ws;
+    ms.k = KS;
+    ms.n = NS;
+    ms.ld = LDS;
+    const double err_s1 = check_mv("f16 scalar NC=1", ms, h_ws, 0, LDS, d_bias, h_bias, 1, KS + 1, NS + 2, -1.25f);
+    const double err_s3 = check_mv("f16 scalar ncol=3 (NC=4)", ms, h_ws, 0, LDS, d_bias, h_bias, 3, KS + 1, NS + 2, -1.25f);
+
+    x3::Mat mbf{};
+    mbf.fmt = gg::kFmtBF16;
+    mbf.raw = d_bf;
+    mbf.k = K;
+    mbf.n = N;
+    CK(cudaMemset(d_y, 0, (size_t) T * YCS * 4));
+    CK(cudaMemset(d_y2, 0, (size_t) T * YCS * 4));
+    x3::MvJob batch[2] = {};
+    batch[0] = {&mbf, d_x, nullptr, d_y, d_bf_bias, 1.0f, T, XCS, 0, YCS};
+    batch[1] = {&mf, d_x, nullptr, d_y2, d_bias, 0.75f, T, XCS, 0, YCS};
+    CHECK(gg::mv(batch, 2, 0), "gg::mv(mixed BF16+F16) returned false");
+    std::vector<float> hy_bf((size_t) T * YCS), hy_f16((size_t) T * YCS);
+    CK(cudaMemcpy(hy_bf.data(), d_y, hy_bf.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hy_f16.data(), d_y2, hy_f16.size() * 4, cudaMemcpyDeviceToHost));
+    bool mix_finite = true;
+    const double mix_bf_err = eval_mv_err(hy_bf, N, K, h_bf, 0, K, h_bf_bias, T, XCS, YCS, 1.0f, true, mix_finite);
+    const double mix_f16_err = eval_mv_err(hy_f16, N, K, h_w, 0, K, h_bias, T, XCS, YCS, 0.75f, false, mix_finite);
+    CHECK(mix_finite && mix_bf_err < 1e-4 && mix_f16_err < 1e-4, "gg::mv(mixed BF16+F16) finite=%d err=(%g, %g)",
+          (int) mix_finite, mix_bf_err, mix_f16_err);
+    CHECK(gg::launch_errors() == 0, "gg::launch_errors()=%d", gg::launch_errors());
+
+    std::printf("  [CUDA F16 dense] f16_diffs=%d slice_diffs=%d bf_diffs=%d mv=(%.2e,%.2e,%.2e,%.2e,%.2e) mixed=(%.2e,%.2e) %s\n",
+                f16_diffs, slice_diffs, bf_diffs, err_v1, err_v4, err_sl, err_s1, err_s3, mix_bf_err, mix_f16_err,
+                g_failures == fail0 ? "PASS" : "FAIL");
+
+    (void) cudaFree(d_ws);
+    (void) cudaFree(d_w);
+    (void) cudaFree(d_bf);
+    (void) cudaFree(d_out16);
+    (void) cudaFree(d_x);
+    (void) cudaFree(d_bias);
+    (void) cudaFree(d_bf_bias);
+    (void) cudaFree(d_y);
+    (void) cudaFree(d_y2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -935,11 +1112,12 @@ int main(int argc, char** argv) {
         std::printf("SKIPPED: no CUDA device found\n");
         return 77;
     }
-    std::printf("Running strata-dsv41 GPU Q1_0 + Q5_K + WMMA + 3-format Engram tests...\n");
+    std::printf("Running strata-dsv41 GPU Q1_0 + Q5_K + WMMA + 3-format Engram + F16 dense tests...\n");
     test_cuda_q10();
     test_cuda_engram_3formats();
     test_cuda_q5k_and_wmma();
     test_sparse_attn_partial_tile_finite();
+    test_cuda_f16_dense();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
         return 1;

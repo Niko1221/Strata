@@ -73,7 +73,7 @@ struct BfJobs {
 
 // grid (max rows / 8, jobs): a warp a row, each of its activations' dot in F32 - a lane 8 BF16 weights (16 bytes) and
 // 8 activations a step (VEC), or one of each (rows or activations not 16-byte aligned)
-template <int NC, bool VEC>
+template <int NC, bool VEC, bool F16 = false>
 __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
     const BfJob& b = J.j[blockIdx.y];
     const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -85,10 +85,26 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
     if (VEC) {
         for (int i = lane * 8; i < b.k; i += 256) {
             const uint4 q = *(const uint4*) (w + i);
-            const float wf[8] = {__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u),
-                                 __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u),
-                                 __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xffff0000u),
-                                 __uint_as_float(q.w << 16), __uint_as_float(q.w & 0xffff0000u)};
+            float wf[8];
+            if constexpr (F16) {
+                wf[0] = __half2float(__ushort_as_half((uint16_t) (q.x & 0xffffu)));
+                wf[1] = __half2float(__ushort_as_half((uint16_t) (q.x >> 16)));
+                wf[2] = __half2float(__ushort_as_half((uint16_t) (q.y & 0xffffu)));
+                wf[3] = __half2float(__ushort_as_half((uint16_t) (q.y >> 16)));
+                wf[4] = __half2float(__ushort_as_half((uint16_t) (q.z & 0xffffu)));
+                wf[5] = __half2float(__ushort_as_half((uint16_t) (q.z >> 16)));
+                wf[6] = __half2float(__ushort_as_half((uint16_t) (q.w & 0xffffu)));
+                wf[7] = __half2float(__ushort_as_half((uint16_t) (q.w >> 16)));
+            } else {
+                wf[0] = __uint_as_float(q.x << 16);
+                wf[1] = __uint_as_float(q.x & 0xffff0000u);
+                wf[2] = __uint_as_float(q.y << 16);
+                wf[3] = __uint_as_float(q.y & 0xffff0000u);
+                wf[4] = __uint_as_float(q.z << 16);
+                wf[5] = __uint_as_float(q.z & 0xffff0000u);
+                wf[6] = __uint_as_float(q.w << 16);
+                wf[7] = __uint_as_float(q.w & 0xffff0000u);
+            }
 #pragma unroll
             for (int c = 0; c < NC; ++c)
                 if (c < b.ncol) {
@@ -108,7 +124,7 @@ __global__ void __launch_bounds__(kThreads) bf16_mv_kernel(const BfJobs J) {
         }
     } else {
         for (int i = lane; i < b.k; i += 32) {
-            const float wf = __uint_as_float((uint32_t) w[i] << 16);
+            const float wf = F16 ? __half2float(__ushort_as_half(w[i])) : __uint_as_float((uint32_t) w[i] << 16);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
                 if (c < b.ncol) acc[c] = fmaf(wf, b.x[c * b.xcs + i], acc[c]);
@@ -237,6 +253,18 @@ __global__ void bf16_rows_kernel(const uint16_t* __restrict__ w, size_t ld, int 
         dst[i] = bf16 ? b : __half_as_ushort(__float2half_rn(__uint_as_float((uint32_t) b << 16)));
     }
 }
+
+#if !defined(STRATA_METAL)
+__global__ void raw_f16_rows_kernel(const uint16_t* __restrict__ w, size_t ld, int k, int n, uint16_t* __restrict__ dst,
+                                    bool bf16) {
+    const size_t total = (size_t) n * (size_t) k;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const size_t r = i / (size_t) k, c = i - r * (size_t) k;
+        const uint16_t h = w[r * ld + c];
+        dst[i] = bf16 ? strata::ds4::bf16_rn(__half2float(__ushort_as_half(h))) : h;
+    }
+}
+#endif
 
 // ---------------------------------------------------------------- MXFP4 experts
 __device__ __forceinline__ float e8m0_half(uint32_t e) {   // 2^(e - 128), ggml's GGML_E8M0_TO_FP32_HALF
@@ -1651,6 +1679,11 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, int max_k, bool vec, c
         } else {
             strata_ds4_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
         }
+    } else if (f == 3) {
+#if !defined(STRATA_METAL)
+        if (vec) strata_ds4_launch(bf16_mv_kernel<NC, true, true>, grid, kThreads, 0, s, J);
+        else strata_ds4_launch(bf16_mv_kernel<NC, false, true>, grid, kThreads, 0, s, J);
+#endif
     } else {
 #if defined(STRATA_METAL)
         // the BF16 matvec (vec: the rows and activations 16-byte aligned, so the 8-value step is safe)
@@ -1687,8 +1720,8 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
     x3::Mat v = m;
     const size_t ld = row_stride(m);
     v.ld = (int) ld;
-    v.raw = m.fmt != kFmtBF16 ? (const void*) ((const uint8_t*) m.raw + (size_t) c0 * ld)
-                              : (const void*) ((const uint16_t*) m.raw + (size_t) c0 * ld);
+    v.raw = (m.fmt != kFmtBF16 && m.fmt != kFmtF16) ? (const void*) ((const uint8_t*) m.raw + (size_t) c0 * ld)
+                                                    : (const void*) ((const uint16_t*) m.raw + (size_t) c0 * ld);
     v.n = nc;
     return v;
 }
@@ -1724,9 +1757,9 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
                          (unsigned long long) hist[7].load(), (unsigned long long) hist[8].load());
     }
 #endif
-    BfJobs J[3] = {};   // the BF16 jobs, the MXFP4 ones, the Q8_0 ones: a launch each
-    int nj[3] = {0, 0, 0}, max_n[3] = {0, 0, 0}, max_k[3] = {0, 0, 0}, max_c[3] = {1, 1, 1};
-    bool vec[3] = {true, true, true};
+    BfJobs J[4] = {};   // the BF16 jobs, the MXFP4 ones, the Q8_0 ones, the F16 ones: a launch each
+    int nj[4] = {0, 0, 0, 0}, max_n[4] = {0, 0, 0, 0}, max_k[4] = {0, 0, 0, 0}, max_c[4] = {1, 1, 1, 1};
+    bool vec[4] = {true, true, true, true};
     iq::MvJob IJ[x3::kMaxMvJobs];   // the low-bit ones (ds4_iq: a launch a type)
     int nij = 0;
     QuantItems QI;   // the int8 roundings of this call's jobs, one launch (identical inputs once)
@@ -1762,10 +1795,16 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             b.alpha = q.alpha;
             continue;
         }
-        const int f = m.fmt == kFmtMXFP4 ? 1 : m.fmt == kFmtQ8_0 ? 2 : 0;
-        if ((m.fmt != kFmtBF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0) || m.raw == nullptr || q.xf == nullptr ||
+        const int f = m.fmt == kFmtMXFP4 ? 1 : m.fmt == kFmtQ8_0 ? 2 : m.fmt == kFmtF16 ? 3 : 0;
+#if defined(STRATA_METAL)
+        if (m.fmt == kFmtF16) {
+            fail("mv: F16 matrix has no Metal kernel");
+            return false;
+        }
+#endif
+        if ((m.fmt != kFmtBF16 && m.fmt != kFmtF16 && m.fmt != kFmtMXFP4 && m.fmt != kFmtQ8_0) || m.raw == nullptr || q.xf == nullptr ||
             q.y == nullptr || q.ncol < 1 || q.ncol > x3::kMaxMvCols || m.k <= 0 || m.n <= 0 ||
-            (f != 0 && m.k % kMxBlock != 0)) {
+            ((f == 1 || f == 2) && m.k % kMxBlock != 0)) {
             std::fprintf(stderr, "ds4 gguf mv: job %d unsupported (fmt %d k %d n %d, %d activations)\n", i, m.fmt, m.k,
                          m.n, q.ncol);
             g_errors.fetch_add(1, std::memory_order_relaxed);
@@ -1805,7 +1844,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         }
     }
     quant_flush(QI, s);
-    for (int f = 0; f < 3; ++f) mv_set(f, J[f], nj[f], max_n[f], max_k[f], max_c[f], vec[f], s);
+    for (int f = 0; f < 4; ++f) mv_set(f, J[f], nj[f], max_n[f], max_k[f], max_c[f], vec[f], s);
 #if defined(STRATA_METAL)
     if (ds4_dbg("DS4_DBG_Q8") && nj[2] > 0) {   // DBG: the Q8_0 matvec's first job against a host recompute
         ds4_metal_flush();
@@ -1883,14 +1922,23 @@ void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
         if (!iq::dequant_rows(m.K, m.raw, row_stride(m), m.k, m.n, dst, bf16, s)) fail("rows: a low-bit type not covered");
         return;
     }
-    if ((m.fmt != kFmtBF16 && m.fmt != kFmtQ8_0) || m.raw == nullptr) {
-        fail("rows: not a BF16 or Q8_0 matrix");
+#if defined(STRATA_METAL)
+    if (m.fmt == kFmtF16) {
+        fail("rows: F16 matrix has no Metal dequantizer");
+        return;
+    }
+#endif
+    if ((m.fmt != kFmtBF16 && m.fmt != kFmtF16 && m.fmt != kFmtQ8_0) || m.raw == nullptr) {
+        fail("rows: not a BF16, F16 or Q8_0 matrix");
         return;
     }
     const size_t ld = row_stride(m);
     const size_t total = (size_t) m.n * (size_t) m.k;
     const unsigned blocks = (unsigned) std::min<size_t>((total + 255) / 256, 65535);
     if (m.fmt == kFmtQ8_0) strata_ds4_launch(q8_rows_kernel, blocks, 256, 0, s, (const uint8_t*) m.raw, ld, m.k, m.n, dst, bf16);
+#if !defined(STRATA_METAL)
+    else if (m.fmt == kFmtF16) strata_ds4_launch(raw_f16_rows_kernel, blocks, 256, 0, s, (const uint16_t*) m.raw, ld, m.k, m.n, dst, bf16);
+#endif
     else strata_ds4_launch(bf16_rows_kernel, blocks, 256, 0, s, (const uint16_t*) m.raw, ld, m.k, m.n, dst, bf16);
     check("rows");
 }
