@@ -6,6 +6,7 @@ phaseA-tests/split/harness-configs/<harness>.md, one per app, with the versions 
 key, model name and context of the running server; the "limits" are those files' gotchas in plain words.
 
 `tested` is the app version the config was tested with. A value of None would mean "not tested"; every entry is tested.
+Qoder's record is a copy-ready guide for its wizard, not a file Qoder loads; its tested version names the Qoder Desktop form used.
 """
 
 from __future__ import annotations
@@ -296,15 +297,23 @@ def _limits_openclaw(t: Target) -> list[str]:
 
 
 def _limits_qoder(t: Target) -> list[str]:
-    return ["Qoder configures custom models in its own wizard; this record file is not loaded by Qoder. Do not edit Qoder's settings.json by hand.",
-            "Qoder Desktop: Settings -> Models -> Add model -> Provider Custom -> OpenAI Compatible -> Chat Completions API; "
-            "Base URL %s, Model ID %s, Name %s, context window %d, max output tokens %d, then Validate and add model."
-            % (t.base, t.model, _display_name(t), t.context, t.output_cap),
-            "Qoder CLI 1.1.50 or newer: /model -> Custom -> Add custom model... -> OpenAI-compatible; use the same Base URL, "
-            "Model ID, Name and API key, with a context window of %d and output cap %d." % (t.context, t.output_cap),
-            "Use the API key in the setup record (add --show-key to print it); leave it blank or use any placeholder when the server has no key.",
-            "Qoder Desktop 0.6.12 offers fixed 200K, 400K and 1M context windows: choose one no larger than the served %d-token window. "
-            "For a smaller server, start Strata with a larger context or use Qoder CLI, which accepts the exact window." % t.context]
+    out = ["Qoder configures custom models in its own wizard; this record file is not loaded by Qoder. Do not edit Qoder's settings.json by hand."]
+    if t.context >= 200000:
+        out.append(
+            "Qoder Desktop 0.6.12: Settings -> Models -> Add model -> Provider Custom -> OpenAI Compatible -> Chat Completions API; "
+            "Base URL %s, Model ID %s, Name %s, max output tokens %d; choose the largest fixed context window no larger than the served "
+            "%d-token window (200K, 400K or 1M), then Validate and add model."
+            % (t.base, t.model, _display_name(t), t.output_cap, t.context))
+    else:
+        out.append(
+            "Qoder Desktop 0.6.12 offers only fixed 200K, 400K and 1M context windows, so it cannot use this %d-token server; use Qoder CLI "
+            "below, or start Strata with at least 200K context and run strata connect qoder again." % t.context)
+    out.extend([
+        "Qoder CLI 1.1.50 or newer: /model -> Custom -> Add custom model... -> OpenAI-compatible; Base URL %s, Model ID %s, Name %s, "
+        "context window %d, output cap %d." % (t.base, t.model, _display_name(t), t.context, t.output_cap),
+        "Use the apiKey in the setup record (written by --write, or shown with --show-key); leave it blank or use any placeholder when the server has no key.",
+    ])
+    return out
 
 
 def _limits_dsh(t: Target) -> list[str]:

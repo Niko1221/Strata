@@ -1582,10 +1582,15 @@ class ConnectCommand(unittest.TestCase):
         self.assertEqual((cfg["contextWindow"], cfg["maxOutputTokens"]), (32768, 4096))
         self.assertEqual(out["env"], {})
         limits = " ".join(out["limits"])
-        for words in ("Qoder Desktop", "Qoder CLI", "OpenAI Compatible", "Chat Completions API", "not loaded by Qoder"):
+        for words in ("Qoder Desktop", "Qoder CLI", "not loaded by Qoder", "cannot use this 32768-token server"):
             self.assertIn(words, limits)
-        wide = json.loads(self.render("qoder", context=131072)["files"][0]["text"])
-        self.assertEqual((wide["contextWindow"], wide["maxOutputTokens"]), (131072, 16384))
+        wide = self.render("qoder", context=262144)
+        wide_cfg = json.loads(wide["files"][0]["text"])
+        self.assertEqual((wide_cfg["contextWindow"], wide_cfg["maxOutputTokens"]), (262144, 32768))
+        wide_limits = " ".join(wide["limits"])
+        for words in ("Qoder Desktop", "OpenAI Compatible", "Chat Completions API", "200K", "400K", "1M"):
+            self.assertIn(words, wide_limits)
+        self.assertNotIn("cannot use", wide_limits)
 
     def test_qoder_key_is_masked_until_show_key(self):
         code, out, err = run_cli(["connect", "qoder", "--url", "http://127.0.0.1:8080", "--key", "sk-x1234567890abc", "--model", "m1"])

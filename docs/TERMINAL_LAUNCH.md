@@ -205,8 +205,8 @@ Claude Code needs `CLAUDE_CODE_MAX_CONTEXT_TOKENS`; OpenCode needs `limit.input`
 as the config does; OpenClaw needs Node 24.16 or newer.
 
 Qoder configures its custom endpoint in its own wizard: use Settings → Models → Add model → Custom → OpenAI Compatible → Chat Completions API
-in Qoder Desktop, or `/model` → Custom in Qoder CLI 1.1.50 or newer. `strata connect qoder` prints a copy-ready JSON record and the
-values to enter; Qoder does not load that record file, and Qoder's `settings.json` should not be edited by hand. Qoder Desktop 0.6.12
+in Qoder Desktop, or `/model` → Custom in Qoder CLI 1.1.50 or newer. `strata connect qoder` prints a copy-ready JSON record (key masked until
+`--show-key`; `--write` writes it with the key) and the values to enter; Qoder does not load that record file, and Qoder's `settings.json` should not be edited by hand. Qoder Desktop 0.6.12
 offers fixed 200K, 400K and 1M context windows; for a smaller Strata window use Qoder CLI, which accepts the served context.
 
 ## Models you already have
