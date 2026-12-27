@@ -45,7 +45,7 @@ __device__ __forceinline__ uint16_t rd16_a2(const uint8_t* p) {
 }
 
 __device__ __forceinline__ uint32_t rd32_a2(const uint8_t* p) {
-#if defined(__GFX12__)
+#if defined(__GFX12__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
     uint32_t v;
     __builtin_memcpy(&v, p, sizeof(v));
     return v;
@@ -423,6 +423,71 @@ __global__ void __launch_bounds__(32) k_quant_x_hip(
     if ((lane & 3) == 0) xsc[static_cast<size_t>(m) * (nsb * 8) + sbi * 8 + (lane >> 2)] = sc;
 }
 
+// Fast zero-LDS L0-cached GEMV for small K (<= 1536) and Q8_0 (0 LDS overhead, 2x occupancy, 100% bit-exact).
+template <int CODE, int MT, int RW, typename OutT>
+__global__ void __launch_bounds__(256) k_gemv_iq_hip_l0(
+    const uint8_t* __restrict__ raw, const int8_t* __restrict__ xq_g, const float* __restrict__ xsc_g,
+    int M, int N, int K, OutT* __restrict__ y, int ld_y, int y_off) {
+    constexpr int SBB = sb_bytes_const(CODE);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nsb = K >> 8;
+    const int nsc = nsb * 8;
+    const int total_blks = (N + 8 * RW - 1) / (8 * RW);
+    const int lane_sub = lane >> 2;
+    const int lane_x8 = lane * 8;
+
+    for (int blk = static_cast<int>(blockIdx.x); blk < total_blks; blk += static_cast<int>(gridDim.x)) {
+        const int row0 = (blk * 8 + warp) * RW;
+        if (row0 >= N) continue;
+
+        float acc[RW][MT];
+        #pragma unroll
+        for (int r = 0; r < RW; ++r)
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) acc[r][m] = 0.0f;
+
+        #pragma unroll 1
+        for (int sbi = 0; sbi < nsb; ++sbi) {
+            int w0[RW], w1[RW];
+            float wsc[RW], wmin[RW];
+            #pragma unroll
+            for (int r = 0; r < RW; ++r) {
+                const int row = min(row0 + r, N - 1);
+                const uint8_t* sb = raw + (static_cast<size_t>(row) * static_cast<size_t>(nsb) + static_cast<size_t>(sbi)) * static_cast<size_t>(SBB);
+                dec8_i8<CODE>(sb, lane, w0[r], w1[r], wsc[r], wmin[r]);
+            }
+            const int sc_idx = sbi * 8 + lane_sub;
+            const int x_off = sbi * 256 + lane_x8;
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                if (MT <= 4 || m < M) {
+                    const int2 xq = __ldg(reinterpret_cast<const int2*>(xq_g + static_cast<size_t>(m) * K + x_off));
+                    const float xs = __ldg(xsc_g + static_cast<size_t>(m) * nsc + sc_idx);
+                    #pragma unroll
+                    for (int r = 0; r < RW; ++r) {
+                        acc[r][m] += dot8_dp4a<CODE>(w0[r], w1[r], wsc[r], wmin[r], xq, xs);
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            if (row0 + r < N) {
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (MT <= 4 || m < M) {
+                        const float v = wsum32(acc[r][m]);
+                        if (lane == 0) y[static_cast<size_t>(m) * static_cast<size_t>(ld_y) + y_off + row0 + r] = cvt_out<OutT>(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Fast single-barrier K <= 3072 GEMV reading pre-quantized xq_g/xsc_g once into LDS (100% bit-exact with k_gemv_iq_hip).
 template <int CODE, int MT, int RW, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_iq_hip_fast3k(
@@ -708,16 +773,26 @@ inline void dispatch_gemv_iq_mt(const uint8_t* raw, const __nv_bfloat16* x, int 
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
     if (preq_on && K <= 12288 && M <= 8 && g_act_buf.xq && g_act_buf.xsc) {
         if (!x_prequant) k_quant_x_hip<ACT><<<M * (K >> 8), 32, 0, st>>>(x, M, K, cs, g_act_buf.xq, g_act_buf.xsc);
+        if (M >= 2 && M <= 4 && (K <= 1536 || CODE == DC_Q8_0)) {
+            const int total_blks = (N + 8 * RW - 1) / (8 * RW);
+            const dim3 pgrid(static_cast<unsigned>(total_blks > 320 ? 320 : total_blks));
+            if (M == 2) k_gemv_iq_hip_l0<CODE, 2, RW, OutT><<<pgrid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            else if (M == 3) k_gemv_iq_hip_l0<CODE, 3, RW, OutT><<<pgrid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            else k_gemv_iq_hip_l0<CODE, 4, RW, OutT><<<pgrid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            return;
+        }
         if (K <= 3072) {
             if (M == 1) k_gemv_iq_hip_fast3k<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
             else if (M == 2) k_gemv_iq_hip_fast3k<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-            else if (M <= 4) k_gemv_iq_hip_fast3k<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            else if (M == 3) k_gemv_iq_hip_fast3k<CODE, 3, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+            else if (M == 4) k_gemv_iq_hip_fast3k<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
             else k_gemv_iq_hip_fast3k<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
             return;
         }
         if (M == 1) k_gemv_iq_hip_fast_tiled<CODE, 1, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
         else if (M == 2) k_gemv_iq_hip_fast_tiled<CODE, 2, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
-        else if (M <= 4) k_gemv_iq_hip_fast_tiled<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+        else if (M == 3) k_gemv_iq_hip_fast_tiled<CODE, 3, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
+        else if (M == 4) k_gemv_iq_hip_fast_tiled<CODE, 4, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
         else k_gemv_iq_hip_fast_tiled<CODE, 8, RW, OutT><<<grid, 256, 0, st>>>(raw, g_act_buf.xq, g_act_buf.xsc, M, N, K, y, ldy, y_off);
         return;
     }
@@ -733,7 +808,8 @@ inline void dispatch_gemv_iq_grp(const GdpIqGroup& grp, int M, int K, __nv_bfloa
     const dim3 grid(static_cast<unsigned>((grp.total_n + 8 * RW - 1) / (8 * RW)));
     if (M == 1) k_gemv_iq_hip_fast3k_grp<CODE, 1, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
     else if (M == 2) k_gemv_iq_hip_fast3k_grp<CODE, 2, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
-    else if (M <= 4) k_gemv_iq_hip_fast3k_grp<CODE, 4, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
+    else if (M == 3) k_gemv_iq_hip_fast3k_grp<CODE, 3, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
+    else if (M == 4) k_gemv_iq_hip_fast3k_grp<CODE, 4, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
     else k_gemv_iq_hip_fast3k_grp<CODE, 8, RW><<<grid, 256, 0, st>>>(grp, g_act_buf.xq, g_act_buf.xsc, M, K, y, ld_y);
 }
 
