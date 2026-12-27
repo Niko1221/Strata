@@ -2562,15 +2562,25 @@ __global__ void k_gemv_iq(int code, const uint8_t* __restrict__ raw, const __nv_
     }
 }
 
+void hip_act_buf_ptrs(int8_t** xq, float** xsc) {
+#if defined(STRATA_USE_HIP)
+    hipiq::get_act_buf_ptrs(xq, xsc);
+#else
+    if (xq) *xq = nullptr;
+    if (xsc) *xsc = nullptr;
+#endif
+}
+
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K,
-                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+                         bool act, float cs, __nv_bfloat16* y, cudaStream_t st, bool x_prequant) {
 #if defined(STRATA_USE_HIP)
     static const int hip_iq_on = std::getenv("NCX_HIP_IQ") ? std::atoi(std::getenv("NCX_HIP_IQ")) : 1;
     if (hip_iq_on) {
-        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)
-                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st)) return;
+        if (act ? hipiq::launch_gemv_iq_hip<true, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)
+                : hipiq::launch_gemv_iq_hip<false, __nv_bfloat16>(code, raw, x, M, N, K, cs, y, st, 0, 0, x_prequant)) return;
     }
 #else
+    (void)x_prequant;
     static const int iq_fp32 = std::getenv("NCX_IQ_FP32") ? std::atoi(std::getenv("NCX_IQ_FP32")) : 0;
     if (!iq_fp32 && M >= 1 && M <= 8 && K <= 12288 && (K & 255) == 0) {
         iqtrunk::launch_gemv_iq_q8_impl<__nv_bfloat16>(code, raw, x, M, N, K, act, cs, y, st);
@@ -2597,10 +2607,11 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
 
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
-                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+                       const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant) {
 #if defined(STRATA_USE_HIP)
-    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
+    hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st, x_prequant);
 #else
+    (void)x_prequant;
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 #endif
 }

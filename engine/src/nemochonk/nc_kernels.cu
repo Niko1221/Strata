@@ -231,7 +231,9 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
                                        __nv_bfloat16* __restrict__ out,
                                        int H, float eps, bool prebaked,
                                        uint8_t* __restrict__ out_act_q8,
-                                       size_t col_bytes, size_t dsz) {
+                                       size_t col_bytes, size_t dsz,
+                                       int8_t* __restrict__ out_xq,
+                                       float* __restrict__ out_xsc) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
     const int H4 = H >> 2;       // 768 for Nano, 1408 for Flash
@@ -304,6 +306,25 @@ __global__ void k_wide_read_rmsnorm_v4(const float* __restrict__ streams,
                 float2 y23 = nc_bf162_to_f32x2_dev(ob.y);
                 d_store_q8_block_8x4(y01.x, y01.y, y23.x, y23.y, i >> 3, i & 7,
                                      out_act_q8 + (size_t)t * col_bytes, H, dsz);
+            } else if (out_xq != nullptr) {
+                float2 y01 = nc_bf162_to_f32x2_dev(ob.x);
+                float2 y23 = nc_bf162_to_f32x2_dev(ob.y);
+                float m4 = fmaxf(fmaxf(fabsf(y01.x), fabsf(y01.y)), fmaxf(fabsf(y23.x), fabsf(y23.y)));
+                m4 = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 4));
+                m4 = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 2));
+                m4 = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 1));
+                const float sc = (m4 > 0.0f) ? (m4 * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (m4 > 0.0f) ? (127.0f / m4) : 0.0f;
+                const int q0 = max(-127, min(127, __float2int_rn(y01.x * inv)));
+                const int q1 = max(-127, min(127, __float2int_rn(y01.y * inv)));
+                const int q2 = max(-127, min(127, __float2int_rn(y23.x * inv)));
+                const int q3 = max(-127, min(127, __float2int_rn(y23.y * inv)));
+                const uint32_t pk = (static_cast<uint32_t>(q0 & 0xFF)) |
+                                    (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+                                    (static_cast<uint32_t>(q2 & 0xFF) << 16) |
+                                    (static_cast<uint32_t>(q3 & 0xFF) << 24);
+                reinterpret_cast<uint32_t*>(out_xq + (size_t)t * H)[i] = pk;
+                if ((i & 7) == 0) out_xsc[(size_t)t * (H >> 5) + (i >> 3)] = sc;
             }
         }
     }
@@ -358,14 +379,17 @@ __global__ void k_wide_read_rmsnorm(const float* __restrict__ streams,
 void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream, bool prebaked,
-                          uint8_t* out_act_q8) {
+                          uint8_t* out_act_q8, int8_t* out_xq, float* out_xsc) {
     if (R == 3 && (H & 3) == 0 && H <= 6144) {
         const bool fuse_q8 = (out_act_q8 != nullptr && T <= 6 && (H & 127) == 0);
+        const bool fuse_xq = (!fuse_q8 && out_xq != nullptr && out_xsc != nullptr && T <= 8 && (H & 31) == 0);
         ncpdl::launch(k_wide_read_rmsnorm_v4, dim3(T), dim3(256), 0, stream,
             streams, d_read_param, norm_w, out, H, eps, prebaked,
             fuse_q8 ? out_act_q8 : nullptr,
             fuse_q8 ? nc_act_img_col_bytes(H) : 0,
-            fuse_q8 ? nc_act_img_dsz(H) : 0);
+            fuse_q8 ? nc_act_img_dsz(H) : 0,
+            fuse_xq ? out_xq : nullptr,
+            fuse_xq ? out_xsc : nullptr);
     } else {
         k_wide_read_rmsnorm<<<T, 256, 0, stream>>>(streams, d_read_param, norm_w, out, H, R, eps, prebaked);
         if (out_act_q8 != nullptr && T <= 6) nc_quant_bf16_to_act_img(out, out_act_q8, T, H, stream);

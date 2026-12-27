@@ -387,6 +387,11 @@ struct HipActBuf {
 };
 static HipActBuf g_act_buf;
 
+inline void get_act_buf_ptrs(int8_t** xq, float** xsc) {
+    if (xq) *xq = g_act_buf.xq;
+    if (xsc) *xsc = g_act_buf.xsc;
+}
+
 inline void init_act_buf() {
     (void)g_act_buf.ensure();
     if (std::getenv("NCX_W2_ZERO_STAT") && std::atoi(std::getenv("NCX_W2_ZERO_STAT")) != 0 && !g_act_buf.w2_zstat) {
@@ -807,11 +812,11 @@ __global__ void __launch_bounds__(256) k_gemv_bf16_pair_hip(
 inline void launch_gdp_in_iq6_hip(
     const int codes[4], const uint8_t* const raws[4], const int ns[4],
     const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
-    const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+    const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st, bool x_prequant = false) {
     const int ld_y = ns[0] + ns[1] + ns[2] + ns[3] + n_decay + n_beta;
     static const bool preq_on = !std::getenv("NCX_HIP_PREQ") || std::atoi(std::getenv("NCX_HIP_PREQ")) != 0;
     const bool preq = preq_on && K <= 3072 && M <= 8 && g_act_buf.xq && g_act_buf.xsc;
-    if (preq) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
+    if (preq && !x_prequant) k_quant_x_hip<false><<<M * (K >> 8), 32, 0, st>>>(x, M, K, 0.0f, g_act_buf.xq, g_act_buf.xsc);
     const int offs[4] = {0, ns[0], ns[0] + ns[1], ns[0] + ns[1] + ns[2]};
     const bool aligned16 = ((ns[0] | ns[1] | ns[2] | ns[3]) & 15) == 0;
     if (preq && aligned16) {

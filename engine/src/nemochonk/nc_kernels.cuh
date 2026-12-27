@@ -43,7 +43,8 @@ void nc_embed_to_wide_streams(const __nv_bfloat16* emb_rows, float* streams,
 void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream,
-                          bool prebaked = false, uint8_t* out_act_q8 = nullptr);
+                          bool prebaked = false, uint8_t* out_act_q8 = nullptr,
+                          int8_t* out_xq = nullptr, float* out_xsc = nullptr);
 
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
