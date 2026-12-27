@@ -1570,7 +1570,7 @@ struct Model::Impl {
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     bool route384 = route384_enabled(std::getenv("DS4_ROUTE384"));
-    std::once_flag route384_logged;
+    std::once_flag route384_logged[2];
 #endif
     int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 8;   // windows up to this (DS4_ASYNC_T=16 is Project Maya #608: windows of 9-16 rows on the async path too; not made the default - the logits test on p620 (phaseA-tests/maya-port/A2) still showed window-size dependence)
     // lookahead: while layer L runs, the device guesses the next layer's picks (its gate on L's FFN input, the same
@@ -14987,17 +14987,20 @@ struct Model::Impl {
                 route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                 na[a - 1] = m;
             }
+            const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
+            const int win_lane = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
             bool grouped = false;
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-            // The lead owns the slot assignment for the entire TP group. No host or staging
-            // slots may be present: the fused router uses expert IDs to group the table entries.
-            if (use_route384(route384, T, D, wp, L0, l, lane_class(l.il))) {
-                grouped = route_window384(d.glog, l.gate_bias, T, g.route_scale, l.vram_tab, d.ridx, d.rw, d.plan_ptr,
-                                          d.grp_ptr, d.grp_start, d.grp_ent, d.n_groups, lead ? reqs + slot : nullptr,
-                                          sq, na[0], na[1], s);
+            const Route384 mode = route384_mode(route384, T, D, wp, L0, l, win_lane);
+            if (mode != Route384::fallback) {
+                const bool mixed = mode == Route384::mixed;
+                grouped = route_window384(d.glog, l.gate_bias, T, g.route_scale, l.vram_tab, mixed ? d.x : nullptr,
+                                          d.ridx, d.rw, d.plan_ptr, d.grp_ptr, d.grp_start, d.grp_ent, d.n_groups,
+                                          lead ? reqs + slot : nullptr, sq, na[0], na[1], s);
                 if (grouped && lead && o.verbose) {
-                    std::call_once(route384_logged, [&] {
-                        std::fprintf(stderr, "ds4: route384 fused dispatch layer=%d rows=%d\n", l.il, T);
+                    std::call_once(route384_logged[mixed], [&] {
+                        std::fprintf(stderr, "ds4: route384 fused dispatch layer=%d rows=%d mode=%s\n", l.il, T,
+                                     mixed ? "mixed" : "resident");
                     });
                 }
             }
@@ -15011,7 +15014,6 @@ struct Model::Impl {
             swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
             if (!mv(d, {job(l.s2, d.sh, d.sh_out, T, FF, D)}, err)) return false;
             prof_mark(d, 2);
-            const x3::ExpertLayout& lay = nm > 1 ? l.hlay : l.lay;
             if (T == 1 && moe_token_path) {
                 x3::MoeArgs ma;
                 ma.plan_ptr = d.plan_ptr;
@@ -15064,8 +15066,7 @@ struct Model::Impl {
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
                 // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
-                const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
-                if (lc >= 0) {
+                if (win_lane >= 0) {
                     const LaneDev& LD = ln_dev[(size_t) l.dev];
                     pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
                                            d.plan_ptr, T, LD.blocks, s);

@@ -5,6 +5,7 @@
 #include <initializer_list>
 
 namespace {
+using strata::ds4::Route384;
 struct Window {
     bool async = true;
     int nrow = 0;
@@ -20,8 +21,8 @@ struct Case {
     int rows = 2, dim = 5120, lane = -1;
     Window wp;
     Layer lead, member;
-    bool selected() const {
-        return strata::ds4::use_route384(enabled, rows, dim, wp, lead, member, lane);
+    Route384 mode() const {
+        return strata::ds4::route384_mode(enabled, rows, dim, wp, lead, member, lane);
     }
 };
 }  // namespace
@@ -42,19 +43,25 @@ int main() {
     c.member.vram_tab = &table;
     for (int t = 1; t <= 7; ++t) {
         c.rows = t;
-        if (c.selected() != (t >= 2 && t <= 6)) return 1;
+        const bool valid = t >= 2 && t <= 6;
+        if (c.mode() != (valid ? Route384::resident : Route384::fallback)) return 1;
+        Case mixed = c;
+        mixed.lead.n_vram = 96;
+        if (mixed.mode() != (valid ? Route384::mixed : Route384::fallback)) return 1;
     }
     c.rows = 6;
     Layer single = c.member;
     single.n_vram = single.n_main = 384;
-    if (!strata::ds4::use_route384(true, 6, 5120, c.wp, single, single, -1)) return 1;
+    if (strata::ds4::route384_mode(true, 6, 5120, c.wp, single, single, -1) != Route384::resident) return 1;
+    single.n_main = 383;
+    if (strata::ds4::route384_mode(true, 6, 5120, c.wp, single, single, -1) != Route384::mixed) return 1;
 
     // Change one condition at a time so a missing check cannot hide behind another.
     Case other;
 #define REJECT(field, value) do { \
     other = c; \
     other.field = value; \
-    if (other.selected()) { \
+    if (other.mode() != Route384::fallback) { \
         std::fprintf(stderr, "unexpected fused route for %s\n", #field); \
         return 1; \
     } \
@@ -68,10 +75,13 @@ int main() {
     REJECT(dim, 4096);
     REJECT(member.n_exp, 383);
     REJECT(member.k_exp, 5);
-    REJECT(lead.n_main, 383);
-    REJECT(lead.n_vram, 383);
     REJECT(member.vram_tab, nullptr);
     REJECT(lane, 0);
+    c.lead.n_vram = c.lead.n_main = 0;
+    if (c.mode() != Route384::mixed) return 1;
+    REJECT(lane, 0);
+    REJECT(member.vram_tab, nullptr);
+    REJECT(enabled, false);
 #undef REJECT
     std::puts("PASS route384 flag and model dispatch");
     return 0;

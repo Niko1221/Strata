@@ -12,6 +12,7 @@
 #include "ds4_attn_split.cuh"
 #include "ds4_wmma.cuh"
 #include "ds4_experts_rule.hpp"
+#include "ds4_router_rule.hpp"
 
 #include <cuda_fp16.h>
 
@@ -1634,18 +1635,20 @@ __device__ __forceinline__ int route_warp_max(int value) {
 }
 
 // One block selects the whole window's top six, then groups in first-occurrence order.
-// Each resident expert has a distinct slot, so its ID is also a key for the grouping.
-template<int T>
+// Resident IDs identify distinct slots. For a mixed layer, a null pointer means CPU work.
+template<int T, bool Mixed>
 __global__ void __launch_bounds__(384) route384_kernel(const float* __restrict__ logits, const float* bias,
-        float scale, const unsigned long long* table, int* ids, float* weights, unsigned long long* plan,
+        float scale, const unsigned long long* table, const float* x, int* ids, float* weights, unsigned long long* plan,
         unsigned long long* grouped, int* starts, int* entries, int* ngroups, Req* req) {
     constexpr unsigned full = 0xffffffffu;
     const int i = threadIdx.x, lane = i & 31, t = i >> 5;
     static_assert(kRouteLogitStride >= 384 && kPicks >= 6);
     __shared__ float raw[T][384];
     __shared__ unsigned long long masks[384];
+    __shared__ unsigned long long slots[T * 6];
+    __shared__ int on_cpu[T];
     __shared__ int keys[T * 6], offset[T * 6], first_groups, first_size;
-    masks[i] = 0;
+    if constexpr (!Mixed) masks[i] = 0;
     #pragma unroll
     for (int j = 0; j < T; ++j) {
         const float z = logits[j * kRouteLogitStride + i];
@@ -1681,25 +1684,54 @@ __global__ void __launch_bounds__(384) route384_kernel(const float* __restrict__
             for (int a = 0; a < 12; ++a)
                 if (32 * a + lane == pick) score[a] = __float_as_int(-FLT_MAX) ^ 0x7fffffff;
         }
+        bool cpu = false;
         if (lane < 6) {
             const int id = chosen[lane], p = t * 6 + lane, e = t * kPicks + lane;
             const float weight = raw[t][id] / (sum + 1e-20f) * scale;
             ids[e] = id;
             weights[e] = weight;
-            plan[e] = table[id];
+            const auto ptr = table[id];
+            plan[e] = ptr;
             if (req != nullptr) {
                 req->ids[t][lane] = id;
                 req->w[t][lane] = weight;
             }
-            keys[p] = id;
-            atomicOr(&masks[id], 1ull << p);
+            if constexpr (Mixed) {
+                slots[p] = ptr;
+                cpu = ptr == 0;
+            } else {
+                keys[p] = id;
+                atomicOr(&masks[id], 1ull << p);
+            }
+        }
+        if constexpr (Mixed) {
+            const int needed = __any_sync(full, cpu);
+            if (lane == 0) on_cpu[t] = needed;
         }
     }
     __syncthreads();
 
     // A bit per dense [T,6] position. Only the first occurrence contributes to the
     // prefix sums. At most 36 entries span two warps, with lane 63 writing the totals.
-    const unsigned long long matches = i < 6 * T ? masks[keys[i]] : 0;
+    unsigned long long matches = 0;
+    if constexpr (Mixed) {
+        // Group by the actual nonzero pointer, just like moe_win_group. The rest
+        // of the block can copy the missing rows to the lead's mailbox in parallel.
+        if (i < T * 6 && slots[i]) {
+            #pragma unroll
+            for (int j = 0; j < T * 6; ++j)
+                if (slots[j] == slots[i]) matches |= 1ull << j;
+        }
+        if (i >= 64 && req) {
+            constexpr int dim = kRoute384Dim;
+            static_assert(dim <= kMaxDim);
+            for (int row = 0; row < T; ++row)
+                if (on_cpu[row])
+                    for (int k = i - 64; k < dim; k += 384 - 64) req->x[row][k] = x[row * dim + k];
+        }
+    } else if (i < T * 6) {
+        matches = masks[keys[i]];
+    }
     const int first = __ffsll(matches) - 1, n = __popcll(matches);
     const bool leader = i == first;
     const unsigned leaders = __ballot_sync(full, leader);
@@ -1719,7 +1751,7 @@ __global__ void __launch_bounds__(384) route384_kernel(const float* __restrict__
         end += first_size;
     }
     if (leader) {
-        grouped[before] = table[keys[i]];
+        grouped[before] = Mixed ? slots[i] : table[keys[i]];
         starts[before] = offset[i] = end - n;
     }
     if (i == 63) {
@@ -2296,11 +2328,12 @@ attnsplit::AttnSplitScratch split_scratch(cudaStream_t s, int heads) {
 
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
 bool route_window384(const float* logits, const float* bias, int rows, float scale, const unsigned long long* table,
-                     int* ids, float* weights, unsigned long long* plan, unsigned long long* grouped, int* starts,
-                     int* entries, int* ngroups, Req* req, unsigned seq, int na0, int na1, cudaStream_t s) {
+                     const float* x, int* ids, float* weights, unsigned long long* plan, unsigned long long* grouped,
+                     int* starts, int* entries, int* ngroups, Req* req, unsigned seq, int na0, int na1, cudaStream_t s) {
     auto run = [&](auto count) {
         constexpr int T = decltype(count)::value;
-        strata_ds4_launch(route384_kernel<T>, 1, 384, 0, s, logits, bias, scale, table, ids, weights, plan, grouped,
+        const auto kernel = x ? route384_kernel<T, true> : route384_kernel<T, false>;
+        strata_ds4_launch(kernel, 1, 384, 0, s, logits, bias, scale, table, x, ids, weights, plan, grouped,
                           starts, entries, ngroups, req);
     };
     switch (rows) {
