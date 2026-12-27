@@ -287,6 +287,67 @@ inline bool is_g11() {
     return arch == HipArch::Rdna3 || arch == HipArch::Rdna35;
 }
 
+// RDNA2: the scalar tile's 4 x 4 FP32 products, with both operands contiguous
+// in groups of four in LDS. Each thread stages eight k's of one row. XOR the
+// row with the k group so the four writers of a row use different banks.
+template <int T, bool GU>
+__global__ void __launch_bounds__(256) set_rdna2_kernel(const SetArgs a) {
+    constexpr int mats = GU ? 2 : 1;
+    __shared__ uint32_t tab[Ty<T>::TAB];
+    __shared__ __align__(16) float x[32][64], w[mats][32][64];
+    const int e = blockIdx.z;
+    const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
+    const int r0 = lo + blockIdx.x * 64, c0 = blockIdx.y * 64;
+    if (r0 >= hi || hi - lo <= a.skip_le || (a.skip_ge > 0 && hi - lo >= a.skip_ge)) return;
+    load_tab<T>(tab);
+    const int tid = threadIdx.x, row = tid >> 2, part = tid & 3;
+    const int src = r0 + min(row, hi - r0 - 1);
+    const int sr = GU ? a.idx[src] : src;
+    const int K = GU ? a.n_embd : a.n_ff;
+    const uint8_t* wt = a.wbase + (size_t) e * a.stride + (size_t) (c0 + row) * row_bytes_t<T>(K);
+    const int i0 = (tid >> 4) * 4, j0 = (tid & 15) * 4;
+    float acc[mats][4][4] = {};
+    __syncthreads();
+    for (int kb = 0; kb < K / 32; ++kb) {
+        const size_t at = (size_t) sr * a.ldx + kb * 32 + part * 8;
+        const int slot = row ^ (part * 8);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            x[part * 8 + j][slot] = GU ? a.xf[at + j] : __half2float(__ushort_as_half(a.xh[at + j]));
+#pragma unroll
+        for (int m = 0; m < mats; ++m) {
+            float v[8];
+            deq8<T>(wt + a.tr[GU ? m : 2], kb, part, tab, v);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) w[m][part * 8 + j][slot] = v[j];
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int k = 0; k < 32; ++k) {
+            const int ix = i0 ^ (k & 24), iw = j0 ^ (k & 24);
+#pragma unroll
+            for (int m = 0; m < mats; ++m)
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        acc[m][i][j] = fmaf(x[k][ix + i], w[m][k][iw + j], acc[m][i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = r0 + i0 + i;
+        if (r >= hi) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const size_t pos = (size_t) r * a.ldo + c0 + j0 + j;
+            if constexpr (GU) a.h[pos] = __half_as_ushort(__float2half_rn(swiglu(acc[0][i][j], acc[1][i][j], a.limit)));
+            else a.y[pos] = acc[0][i][j];
+        }
+    }
+}
+
 template <int T, bool GU, int BM, int BN, int WM, int WN>
 inline bool run(const SetArgs& a, cudaStream_t s) {
     const int N = GU ? a.n_ff : a.n_embd;

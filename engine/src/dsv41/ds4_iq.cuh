@@ -103,6 +103,32 @@ struct SetArgs {
 };
 bool set_gate_up(const SetArgs& a, cudaStream_t s);
 bool set_down(const SetArgs& a, cudaStream_t s);
+struct SlabWeights;
+#if defined(STRATA_USE_HIP)
+bool device_is_rdna2();
+bool rdna2_prompt();   // DS4_RDNA2_PROMPT=1 on a gfx103x card: its tiles for the chunked prompt, same bits, off by default
+
+// The attention slabs visit the same weight tiles in the same order, even
+// on a short last slab. Restart this cursor for each slab. Only the first
+// writes the saved tiles. Tiles that don't fit always use the usual scratch.
+struct SlabWeights {
+    uint16_t* buf[2];
+    size_t left[2];   // halves
+    bool first;
+
+    bool prepare(size_t elems, uint16_t*& dst) {
+        const size_t n = (elems + 127) & ~size_t(127);
+        for (int i = 0; i < 2; ++i) {
+            if (n > left[i]) continue;
+            dst = buf[i];
+            buf[i] += n;
+            left[i] -= n;
+            return first;
+        }
+        return true;
+    }
+};
+#endif
 /// Test hooks for the matrix-core (HIP gfx11 / gfx12) prompt tiles: hipk_force(-1 default rules, 0 scalar tiles, 1 matrix-core tiles) and the
 /// count of matrix-core launches so far (both do nothing / return -1 where there are no such tiles; hipk_force returns whether this device has them)
 bool hipk_force(int mode);

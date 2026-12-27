@@ -4569,7 +4569,7 @@ struct Model::Impl {
     // k order differs, so it is rounding-level: the quality gate and the acceptance gate cover it); STRATA_DENSE_PFGEMM=0 keeps
     // hipBLAS for an A/B.
     bool gemm(Dev& d, Chunk& c, const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta,
-              std::string& err) {
+              std::string& err, gg::iq::SlabWeights* slab = nullptr) {
         if (rows <= 0) return true;
 #if defined(STRATA_USE_HIP)   // (wmma_gemm.cu is part of the AMD builds only: a CUDA build has no such kernel and keeps cuBLAS)
         static const bool pf = strata::ds4::dense_pfgemm_default(env_tri("STRATA_DENSE_PFGEMM"), defaults_026());
@@ -4577,11 +4577,16 @@ struct Model::Impl {
         const int cols = std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
         for (int c0 = 0; c0 < m.n; c0 += cols) {
             const int nc = std::min(cols, m.n - c0);
-            if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);   // (a GGUF's)
-            else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
+            uint16_t* w = c.w16;
+            bool unpack = true;
+#if defined(STRATA_USE_HIP)
+            if (slab) unpack = slab->prepare((size_t) nc * m.k, w);
+#endif
+            if (m.fmt == 0) x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), w, false, d.st);
+            else if (unpack) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), w, false, d.st);   // (a GGUF's)
 #if defined(STRATA_USE_HIP)
             if (pf && rows >= 64 && ((uintptr_t) x16 & 15u) == 0 &&
-                strata_pf_gemm_f16_ld(x16, ldx, c.w16, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
+                strata_pf_gemm_f16_ld(x16, ldx, w, m.k, y + c0, rows, nc, m.k, ldy, beta, d.st))
                 continue;
 #else
             if (gg::iq::use_wmma_dense_gemm() && rows >= 32 &&
@@ -4589,7 +4594,7 @@ struct Model::Impl {
                 continue;
 #endif
             const float one = 1.0f;
-            if (!gemm_f16_ex(c, nc, rows, m.k, one, c.w16, m.k, x16, ldx, beta, y + c0, ldy, err)) return false;
+            if (!gemm_f16_ex(c, nc, rows, m.k, one, w, m.k, x16, ldx, beta, y + c0, ldy, err)) return false;
         }
         return true;
     }
@@ -12402,10 +12407,21 @@ struct Model::Impl {
         if (kv_only) return true;
         prof_mark(d, 7);
         // the attention in slabs: q, the sparse attention, wo_a, wo_b (this member's share) into acc
+#if defined(STRATA_USE_HIP)
+        const bool cache = pk.gguf && T > c.A && gg::iq::rdna2_prompt();
+#endif
         if (NHL == 0) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
         for (int a0 = 0; a0 < T && NHL > 0; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
-            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            gg::iq::SlabWeights* slab = nullptr;
+#if defined(STRATA_USE_HIP)
+            // The unpacked weights wait in x and y between the slabs: x was consumed before them, y is the later
+            // expert output. borrow_begin lays out C rows even where the long-prompt skip runs only a suffix.
+            const size_t cap = cache ? (size_t) (c.borrow ? c.C : T) * D * 2 : 0;
+            gg::iq::SlabWeights saved{{(uint16_t*) c.x, (uint16_t*) c.y}, {cap, cap}, a0 == 0};
+            if (cache) slab = &saved;
+#endif
+            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err, slab)) return false;
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
@@ -12438,10 +12454,11 @@ struct Model::Impl {
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi)
                 if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
-                          OG * g.o_lora, 0.0f, err))
+                          OG * g.o_lora, 0.0f, err, slab))
                     return false;
             x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
-            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err, slab))
+                return false;
             if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);

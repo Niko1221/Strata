@@ -1468,6 +1468,12 @@ template <int T, bool GU>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #if defined(STRATA_USE_HIP)
     if (hipk::launch<T, GU>(a, s)) return;   // (gfx12, STRATA_DS4_HIPK=1: the matrix-core tiles)
+    if constexpr (T == kIQ1_M || T == kIQ2_XXS || T == kIQ2_XS) {
+        if (a.max_rows > 16 && rdna2_prompt()) {
+            strata_ds4_launch(hipk::set_rdna2_kernel<T, GU>, grid, kThreads, 0, s, a);
+            return;
+        }
+    }
 #endif
 #if !defined(STRATA_USE_HIP)
     if (tc_ok()) {
@@ -2131,6 +2137,14 @@ bool light_down(const SetArgs& a, cudaStream_t s) {
     if (a.n_exp > kLightMaxExp || !light_on() || a.n_embd % 256 != 0 || a.n_ff % 256 != 0) return false;
     return light_set(a, false, s);
 }
+
+#if defined(STRATA_USE_HIP)
+bool device_is_rdna2() { return hipk::device_arch() == hipk::HipArch::Rdna2; }
+bool rdna2_prompt() {   // read every time: the test compares both paths in one process
+    const char* v = std::getenv("DS4_RDNA2_PROMPT");
+    return v && std::atoi(v) == 1 && device_is_rdna2();
+}
+#endif
 
 bool hipk_force(int mode) {
 #if defined(STRATA_USE_HIP)
