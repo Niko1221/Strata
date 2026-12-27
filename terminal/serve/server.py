@@ -9420,7 +9420,7 @@ def make_handler(svc: Service):
                         if key in obj:
                             self.record[key] = obj[key]
             # the response is complete; a client may close right after its last Content-Length byte, so the watcher retires
-            # first (a failed send still reaches do_POST's own disconnect handling)
+            # first (a failed send is still recorded by _post() as outcome="disconnected")
             if self.watch_done is not None:
                 with self.watch_lock:
                     self.watch_done.set()
