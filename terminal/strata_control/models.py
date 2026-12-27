@@ -656,7 +656,18 @@ def _plan_import_strata(path: Path, is_dir: bool) -> dict:
 def _plan_import_dsv41(path: Path, is_dir: bool) -> dict | None:
     """Preview a local DeepSeek-V4.1-Flash-1214 GSQ-RCO GGUF shard set (direct `strata-dsv41` files)."""
     from strata_control import dsv41_family
-    shard1 = dsv41_family.local_model_in(path) if is_dir else path
+    if is_dir:
+        shard1 = dsv41_family.local_model_in(path)
+        if shard1 is None:
+            try:
+                ggufs = [f for f in sorted(path.glob("*.gguf")) if f.is_file() and not dsv41_family.is_companion_path(f.name)]
+            except OSError:
+                ggufs = []
+            builds = {dsv41_family.build_of_file(f) for f in ggufs}
+            if ggufs and None not in builds and len(builds) == 1:
+                shard1 = ggufs[0]
+    else:
+        shard1 = path
     if shard1 is None:
         return None
     build = dsv41_family.build_of_file(shard1)
@@ -674,7 +685,9 @@ def _plan_import_dsv41(path: Path, is_dir: bool) -> dict | None:
         else:
             missing_shards.append(name)
     if missing_shards:
-        issues.append("missing_split_shards")
+        issues.append("incomplete_or_invalid_shard_set")
+    elif not dsv41_family.build_complete_in(model_dir, build, check_size=True):
+        issues.append("incomplete_or_invalid_shard_set")
     files: list[dict] = []
     for item in shards:
         try:

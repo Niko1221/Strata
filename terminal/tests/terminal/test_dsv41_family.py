@@ -259,6 +259,51 @@ class EngramDsparkVisionAndFit(unittest.TestCase):
             self.assertEqual({x.name for x in p2["disk_files"]}, {x.name for x in (*s_iq1m, eg, ds, mm)})
             self.assertEqual(p2["kept_shared"], [])
 
+    def test_plan_import_dsv41_completeness_and_partial_guards(self):
+        from strata_control import models
+        build = "GSQ-RCO-IQ2_XXS"
+        shards = fam.shards_of(build)
+        gguf_hdr = b"GGUF" + (3).to_bytes(4, "little") + b"\x00" * 56
+        fake_sizes = {s: len(gguf_hdr) for s in shards}
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(fam.FILE_BYTES, fake_sizes, clear=False), \
+                mock.patch.object(models, "inspect_metadata", return_value={"architecture": "deepseek41"}):
+            root = Path(d)
+            for s in shards:
+                (root / s).write_bytes(gguf_hdr)
+            # Complete 5-shard set: both folder and shard 1 are plausible
+            for target in (root, root / shards[0]):
+                plan = models.plan_import(str(target))
+                self.assertEqual(plan["file_set_status"], "plausible")
+                self.assertEqual(plan["candidate_selection"]["family"], fam.FAMILY)
+                self.assertEqual(plan["candidate_selection"]["model"], build)
+                self.assertEqual(plan["issues"], [])
+            # Truncated shard 5 (header intact, shorter than published length): both rejected
+            (root / shards[4]).write_bytes(gguf_hdr[:-8])
+            for target in (root, root / shards[0]):
+                plan = models.plan_import(str(target))
+                self.assertEqual(plan["file_set_status"], "invalid_or_incomplete")
+                self.assertIsNone(plan["candidate_selection"])
+                self.assertIn("incomplete_or_invalid_shard_set", plan["issues"])
+            # Full-size shard 5 with sibling .part file: both folder and shard 1 rejected
+            (root / shards[4]).write_bytes(gguf_hdr)
+            part = root / (shards[4] + ".part")
+            part.write_bytes(b"wip")
+            for target in (root, root / shards[0]):
+                plan = models.plan_import(str(target))
+                self.assertEqual(plan["file_set_status"], "invalid_or_incomplete")
+                self.assertIsNone(plan["candidate_selection"])
+                self.assertIn("incomplete_or_invalid_shard_set", plan["issues"])
+            # Missing shard 5: both folder and shard 1 rejected and name the missing shard
+            part.unlink()
+            (root / shards[4]).unlink()
+            for target in (root, root / shards[0]):
+                plan = models.plan_import(str(target))
+                self.assertEqual(plan["file_set_status"], "invalid_or_incomplete")
+                self.assertIsNone(plan["candidate_selection"])
+                self.assertIn("incomplete_or_invalid_shard_set", plan["issues"])
+                self.assertEqual(plan["missing_shards"], [shards[4]])
+
 
 if __name__ == "__main__":
     unittest.main()
