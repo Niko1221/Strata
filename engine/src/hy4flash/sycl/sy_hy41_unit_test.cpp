@@ -1265,9 +1265,75 @@ static void test_staged_experts(SyGgufExperts& pool, const GgufExpertLayerDesc& 
 }
 
 
+static void test_dfly_shortlist() {
+    if (!dev_caps().is_bmg) return;
+    constexpr int cap = 256, rows = 7, vocab = 120832;
+    auto* logits = dalloc<float>(vocab * rows);
+    auto* bounds = dalloc<uint32_t>(rows * 257);
+    auto* scratch = dalloc<uint32_t>(rows * 16384);
+    auto* ids = dalloc<int32_t>(rows * cap);
+    size_t verified = 0;
+    std::mt19937 rng(207);
+    for (int n : {257, 8209, vocab}) {
+        std::vector<float> host(rows * n);
+        std::vector<int32_t> got(rows * cap);
+        for (int j = 0; j < rows; ++j) {
+            float* x = host.data() + j * n;
+            for (int i = 0; i < n; ++i) {
+                x[i] = float(i - n / 2) / 8192.f;
+                if (n == 8209 && j == 0) x[i] = -2.f;
+                if (n == 257 && j == 1) x[i] = i & 1 ? -0.f : 0.f;
+                if (j == 2) x[i] = float(i % 347);
+                if (j == 3) x[i] = (i / 16) % 256 == 0 ? -500.f : float(i);
+            }
+            if (j != 3) std::shuffle(x, x + n, rng);
+        }
+        h2d(logits, host.data(), host.size() * sizeof(float));
+        Q().memset(ids, 0xff, got.size() * sizeof(int32_t));
+        dfly_shortlist(logits, n, ids, rows, bounds, scratch);
+        d2h(got.data(), ids, got.size() * sizeof(int32_t));
+        wait();
+        for (int j = 0; j < rows; ++j) {
+            auto* x = host.data() + j * n;
+            std::vector<uint32_t> keys(n), observed;
+            std::vector<bool> seen(n);
+            for (int i = 0; i < n; ++i) keys[i] = idx::f2key(x[i]);
+            for (int i = 0; i < cap; ++i) {
+                const int id = got[j * cap + i];
+                if (id >= 0 && id < n && !seen[id]) {
+                    observed.push_back(keys[id]);
+                    seen[id] = true;
+                }
+            }
+            std::partial_sort(keys.begin(), keys.begin() + cap, keys.end(), std::greater<uint32_t>());
+            keys.resize(cap);
+            std::sort(observed.begin(), observed.end(), std::greater<uint32_t>());
+            CHECK(keys == observed, "DFly top-256 membership and unique IDs");
+            verified += observed.size();
+        }
+    }
+    dfree(ids);
+    dfree(scratch);
+    dfree(bounds);
+    dfree(logits);
+    if (!g_fail) std::printf("[PASS] Exact DFly candidate scores, %zu selections\n", verified);
+}
+
 static void test_dfly_slots() {
     strata::MetaValue flag;
     flag.type = strata::MetaType::BOOL;
+    CHECK(dfly_hybrid_units(2) - dfly_hybrid_units(1) == 0.5, "DFly first marginal row");
+    for (int m = 3; m <= 8; ++m)
+        CHECK(dfly_hybrid_units(m) - dfly_hybrid_units(m - 1) == 1.0, "DFly extra rows");
+    for (double c : {0.0, 0.5, 1.0}) {
+        const double tie = dfly_primary_mass(c, 0);
+        const double primary = dfly_primary_mass(c, std::log(3.) / dfly_hybrid_temperature);
+        CHECK(primary >= tie && primary <= 0.75 * c && c - primary <= primary, "DFly softened pair odds");
+        const double lead = dfly_primary_mass(c, 2);
+        CHECK(tie == c * 0.5 && tie <= lead && lead <= c, "DFly greedy reach");
+        CHECK(dfly_primary_mass(c, 1e6) == c, "DFly single candidate");
+        CHECK(std::abs(dfly_primary_mass(c, std::log(3.)) - 0.75 * c) < 1e-6, "DFly logit odds");
+    }
     CHECK(DFlySlots::from(nullptr).first == 1, "legacy DFly slots");
     CHECK(DFlySlots::from(&flag).first == 1, "DFly anchor disabled");
     for (int anchor = 0; anchor <= 1; ++anchor) {
@@ -1389,6 +1455,8 @@ static int test_packed_expert_rows(const char* path) {
         fprintf(stderr, "Expected Xe2 and a supported Hy4.1 GGUF expert layout\n");
         return 1;
     }
+    test_dfly_shortlist();
+    if (g_fail) return 1;
     test_dfly_slot_scale();
     if (g_fail) return 1;
     test_gguf_hc_decode();

@@ -279,7 +279,13 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         r.kv_host_above = o.kv_host_above;
         r.kv_fmt = o.kv_fmt;
         r.expert_act = 1;
-        if (!r.init(o.no_engram ? std::string("__NONE__") : o.engram, err)) {
+        // With hybrid IQ2_CH on BMG the Level Zero v1 graph replay cost grows
+        // across requests. Submit directly for ordinary and DFly2.1 decoding.
+        const auto& caps = dev_caps();
+        const char* v2 = std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2");
+        const bool direct = g.is_gguf && g.gguf.quant_label == "IQ2_CH" && !want_mtp &&
+                            caps.is_bmg && caps.is_level_zero && v2 && std::strcmp(v2, "0") == 0;
+        if (!r.init(o.no_engram ? std::string("__NONE__") : o.engram, err, direct)) {
             proto("ERR init: %s", err.c_str());
             return 1;
         }

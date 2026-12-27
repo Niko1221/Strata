@@ -603,6 +603,34 @@ public:
         gen_.fetch_add(1, std::memory_order_acq_rel);
     }
 
+    // The anchor is known before the drafter starts. Bring only its
+    // missing pages into the OS cache. The normal fetch still checks
+    // the full window and handles any I/O error.
+    void advise_anchor(const int32_t* tokens, int p0) {
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+        if (fd_ < 0 || !open_ || ram_pinned_ || meta_.ngram_size != 3 || meta_.heads_per_ngram != 8) return;
+        uint64_t ids[4 * 16]{};
+        uint8_t valid[16];
+        for (int m = 0; m < 4; ++m)
+            engram_hash_gguf(meta_, m, tokens, p0, 1, &carry_, ids + 16 * m, valid);
+        size_t n = 0;
+        {
+            std::lock_guard<std::mutex> lk(lru_mu_);
+            for (uint64_t id : ids) {
+                if (id >= total_rows_) continue;
+                const size_t slot = ((id * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
+                if (lru_keys_[slot] != id) ids[n++] = id;
+            }
+        }
+        for (size_t i = 0; i < n; ++i)
+            (void)::posix_fadvise(fd_, static_cast<off_t>(data_offset_ + ids[i] * kRowBytes),
+                                  kRowBytes, POSIX_FADV_WILLNEED);
+#else
+        (void)tokens;
+        (void)p0;
+#endif
+    }
+
     // Fetch FP8 E4M3 rows for a set of row IDs with 4 KiB page coalescing + 256K direct-mapped LRU cache.
     bool fetch_rows(const uint64_t* ids, size_t n, uint8_t* out_fp8, std::string& err, uint64_t gen_expected = 0) {
         if (!open_) { err = "engram prefetcher not open"; return false; }
@@ -665,10 +693,24 @@ public:
 
         // Execute coalesced page reads (parallel batches of up to 8 concurrent I/Os on Windows OVERLAPPED or Linux pread)
         std::vector<uint8_t> page_buf(kMaxSpan);
+        [[maybe_unused]] size_t cursor = 0;
         for (const auto& sp : spans) {
             if (gen_expected != 0 && gen_.load(std::memory_order_acquire) != gen_expected) {
                 return true;  // cancelled by rewind / STOP
             }
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+            // Queue just the sorted misses. Bound work between cancellation
+            // checks and keep the normal read as the source of data and errors.
+            constexpr size_t burst = 256;
+            if (cursor % burst == 0 && cursor + 1 < spans.size()) {
+                const size_t end = std::min(spans.size(), cursor + burst);
+                for (size_t i = cursor; i < end; ++i) {
+                    const auto& hint = spans[i];
+                    (void)::posix_fadvise(fd_, static_cast<off_t>(hint.off), static_cast<off_t>(hint.len), POSIX_FADV_WILLNEED);
+                }
+            }
+            ++cursor;
+#endif
             if (!read_at_os(sp.off, page_buf.data(), sp.len, err)) return false;
             ++stats_.page_reads;
             stats_.bytes_read += sp.len;
