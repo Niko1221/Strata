@@ -11472,6 +11472,14 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::strin
     if (res.work != nullptr) {
         res.work->invalidate_window_graphs();
         res.work->invalidate_verify_graphs();
+        // If a prefill loan was left mid-borrow, the expert arena cannot be reused safely;
+        // force the server to respawn a fresh worker instead of poisoning all future requests.
+        if (res.work->borrow_phase == 1) {
+            err = "dfly_abort_reset: expert arena left mid-borrow; restart the worker";
+            return DflyResetResult::restart_worker;
+        }
+        res.work->borrow_failed = false;
+        res.work->auto_prompt_chunk = 0;
     }
     if (res.work != nullptr && res.work->idx != nullptr) {
         if (!indexer_force_reset(*res.work->idx, err))

@@ -506,8 +506,11 @@ int serve_loop(const ServeState& s) {
         try {
         if(request_mtp)request_mtp->rewind((int)reuse);
 
-        // the prompt, in chunks, with only the tail producing logits
-        const int chunk = prefill_chunk_max();
+        // the prompt, in chunks, with only the tail producing logits.
+        // Layer-Major superchunking is disabled for picture prompts (!opt.picture), so passing
+        // prefill_chunk_max() (16K-32K) would run monolithically through forward_prefill_impl and
+        // OOM the FP16 activation arena / MoE / MLA scratch on 12-32 GB cards.
+        const int chunk = picture ? std::min(prefill_compute_chunk(), 512) : prefill_chunk_max();
         std::size_t done = reuse;
         while (!failed && ids.size() - done > (std::size_t) chunk) {
             if (control()) { finish="cancel"; break; }
@@ -650,8 +653,16 @@ int serve_loop(const ServeState& s) {
             if(ended || std::strcmp(finish,"nonfinite")==0)break;
         }
         } catch(const std::exception& e) {
-            std::printf("ERR %s\n",e.what());std::fflush(stdout);
-            cached.clear();failed=true;
+            std::string e2;
+            const DflyResetResult rr = dfly_abort_reset(*s.fo->dense, *s.cache, e2);
+            std::printf("ERR %s%s\n", e.what(),
+                        rr == DflyResetResult::clean ? " (the target was reset)"
+                                                     : ("; the reset failed too (" + e2 + ")").c_str());
+            std::fflush(stdout);
+            cached.clear();
+            cached_images.clear();
+            if (rr == DflyResetResult::restart_worker) return 3;
+            failed=true;
         }
         if (failed) { if(quit)return 0; continue; }
 
