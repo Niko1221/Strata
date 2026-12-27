@@ -4,6 +4,7 @@
 // (with portable SG32 Alchemist fallback) for hot VRAM experts and grouped prefill!
 
 #include "sy_gguf_experts.hpp"
+#include "sy_gguf_window.hpp"
 #include "sy_gguf_portable.h"
 #include "sy_xe2_esimd.hpp"
 
@@ -24,8 +25,8 @@
 #include <fstream>
 #include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -368,6 +369,7 @@ struct SyGgufExperts::Impl {
     std::vector<float> freq_score;   // [NL * NE] exponentially decaying Zipf frequency score
     std::vector<int> prev_hot_exp;   // [NL * 16] last step's top-16 experts per layer for next-layer SSD prefetch hint
     uint32_t step_clock = 0;
+    GgufRouteWindow window;
     size_t vram_bytes_total = 0;
     bool adaptive_vram = true;
 
@@ -536,10 +538,8 @@ struct SyGgufExperts::Impl {
         return true;
     }
 
-    // Run CPU misses grouped by unique expert_id so each cold SSD/RAM expert is read ONCE per layer!
-    // For T <= 16 (decode/verify), writes into per-pair deterministic buffer and sums in ascending expert_id
-    // order so Plain == DFly2.1 stays 100% bit-exact. For T > 16 (prefill), accumulates with 64-stripe mutexes
-    // for zero extra host memory even at T = 4096.
+    // Group by expert to share cold reads. Fold in job order for decode, verification
+    // and the small prefill path. This costs at most 63 * 16 * 1536 floats.
     void run_cpu_misses(int L, int T, const float* z_host,
                         const std::vector<std::tuple<int, int, float>>& cpu_jobs,
                         float* zout_cpu) {
@@ -572,7 +572,7 @@ struct SyGgufExperts::Impl {
             groups[exp_to_g[e]].items.emplace_back(tok, w, ji);
         }
 
-        const bool det_small = (T <= 16);
+        const bool det_small = (T < 64);
         std::vector<float> partial;
         if (det_small) partial.assign(static_cast<size_t>(nj) * d.dim, 0.0f);
         std::mutex tok_mu[64];
@@ -1113,9 +1113,11 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
 
     // Decode / Verify Path (T <= 16): split routed (token, expert) pairs into GPU VRAM hits vs CPU misses (deterministic ascending expert_id)
     std::vector<std::tuple<int, int, float>> cpu_jobs;
-    std::unordered_map<int, int> exp_to_job;
-    int job_exp[256];
-    int njobs = 0, npairs_gpu = 0;
+    const bool packed = T <= 16 && im_->use_xe2 &&
+        xe2::pack_supported(d.gu_fmt, D) && xe2::pack_supported(d.dn_fmt, F);
+    const bool staged = im_->window.record(moe_layer, T, idx_host);
+    int row_offset[17] = {};
+    int npairs_gpu = 0;
 
     for (int t = 0; t < T; ++t) {
         // Sort this token's 16 experts by ascending expert_id for deterministic summation order
@@ -1129,65 +1131,60 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             const float w = w_host[t * 16 + order[k]];
             if (e < 0 || e >= Impl::NE) continue;
             const size_t key = static_cast<size_t>(moe_layer) * Impl::NE + e;
-            ++im_->hit_cnt[key];
-            im_->freq_score[key] += 1.0f;
+            if (!staged) {
+                ++im_->hit_cnt[key];
+                im_->freq_score[key] += 1.0f;
+            }
             if (t == 0 && k < 16) im_->prev_hot_exp[static_cast<size_t>(moe_layer) * 16 + k] = e;
             const int si = im_->vram_map[key];
             if (si >= 0 && T <= 16) {
-                im_->slots[si].last_use = im_->step_clock;
-                im_->h_ppairs[npairs_gpu++] = {im_->slots[si].gate, im_->slots[si].up, im_->slots[si].down, t, w};
-                if (T <= xe2::kMaxTok) {
-                    auto it = exp_to_job.find(e);
-                    if (it == exp_to_job.end()) {
-                        const int ji = njobs++;
-                        exp_to_job[e] = ji;
-                        job_exp[ji] = e;
-                        xe2::MoeJob& jb = im_->h_jobs[ji];
-                        jb = xe2::MoeJob{};
-                        jb.gate = im_->slots[si].gate;
-                        jb.up = im_->slots[si].up;
-                        jb.down = im_->slots[si].down;
-                        jb.ntok = 1;
-                        jb.tok[0] = t;
-                        jb.p[0] = w;
-                    } else {
-                        xe2::MoeJob& jb = im_->h_jobs[it->second];
-                        const int pos = jb.ntok++;
-                        jb.tok[pos] = t;
-                        jb.p[pos] = w;
-                    }
+                if (!staged) im_->slots[si].last_use = im_->step_clock;
+                const auto& slot = im_->slots[si];
+                if (packed) {
+                    // The jobs for one row are already sorted in single-token summation order.
+                    auto& job = im_->h_jobs[npairs_gpu];
+                    job = {};
+                    job.gate = slot.gate;
+                    job.up = slot.up;
+                    job.down = slot.down;
+                    job.ntok = 1;
+                    job.p[0] = w;
+                } else {
+                    im_->h_ppairs[npairs_gpu] = {slot.gate, slot.up, slot.down, t, w};
                 }
+                ++npairs_gpu;
                 ++im_->st.vram_hits;
             } else {
                 cpu_jobs.emplace_back(t, e, w);
             }
         }
-    }
-    // Sort GPU jobs by ascending expert_id so multi-token verify (T=2..8) sums experts in the EXACT
-    // same floating-point order as single-token decode (T=1) -> 100% bit-exact Plain == DFly2.1 parity!
-    if (njobs > 1) {
-        int jord[256];
-        std::iota(jord, jord + njobs, 0);
-        std::sort(jord, jord + njobs, [&](int a, int b) { return job_exp[a] < job_exp[b]; });
-        xe2::MoeJob sorted_jobs[256];
-        for (int i = 0; i < njobs; ++i) sorted_jobs[i] = im_->h_jobs[jord[i]];
-        std::memcpy(im_->h_jobs, sorted_jobs, static_cast<size_t>(njobs) * sizeof(xe2::MoeJob));
+        if (packed) row_offset[t + 1] = npairs_gpu;
     }
 
-    // Launch GPU VRAM hits asynchronously while CPU computes misses concurrently!
+    // A packed VRAM slot cannot be read by the raw GGUF fallback. Keep each
+    // row on the same Xe2 arithmetic as decode, including sparse verify windows.
     const double tg0 = wall_s();
     bool gpu_ran = false;
     if (npairs_gpu > 0) {
-        if (im_->use_xe2 && T <= xe2::kMaxTok && njobs > 0 &&
-            xe2::pack_supported(d.gu_fmt, D) && xe2::pack_supported(d.dn_fmt, F)) {
-            int max_ntok = 1;
-            for (int j = 0; j < njobs; ++j) max_ntok = std::max(max_ntok, im_->h_jobs[j].ntok);
-            h2d(im_->d_jobs, im_->h_jobs, static_cast<size_t>(njobs) * sizeof(xe2::MoeJob));
-            xe2::quantize_act_tokens(Q(), xe2::act_kind_for(d.gu_fmt), z_dev, im_->d_act_in, T, D);
-            gpu_ran = xe2::moe_decode_fused(Q(), d.gu_fmt, d.dn_fmt, im_->d_jobs, njobs, max_ntok,
-                                            im_->d_act_in, im_->d_h_act, im_->d_zout_gpu, T, D, F, im_->swiglu_clamp);
-        }
-        if (!gpu_ran) {
+        if (packed) {
+            const auto kind = xe2::act_kind_for(d.gu_fmt);
+            const size_t stride = xe2::act_tok_stride(kind, D);
+            h2d(im_->d_jobs, im_->h_jobs, static_cast<size_t>(npairs_gpu) * sizeof(xe2::MoeJob));
+            xe2::quantize_act_tokens(Q(), kind, z_dev, im_->d_act_in, T, D);
+            for (int t = 0; t < T; ++t) {
+                float* out = im_->d_zout_gpu + static_cast<size_t>(t) * D;
+                const int first = row_offset[t];
+                const int count = row_offset[t + 1] - first;
+                if (!count) {
+                    dzero(out, D * sizeof(float));
+                } else if (!xe2::moe_decode_fused(Q(), d.gu_fmt, d.dn_fmt, im_->d_jobs + first, count, 1,
+                                                  im_->d_act_in + t * stride, im_->d_h_act, out,
+                                                  1, D, F, im_->swiglu_clamp)) {
+                    throw std::runtime_error("unsupported packed Hy4 expert dimensions");
+                }
+            }
+            gpu_ran = true;
+        } else {
             h2d(im_->d_ppairs, im_->h_ppairs, static_cast<size_t>(npairs_gpu) * sizeof(gguf_kern::PortableMoePair));
             gpu_ran = gguf_kern::moe_gguf_portable(d.gu_fmt, d.dn_fmt, im_->d_ppairs, npairs_gpu,
                                                    z_dev, im_->d_hmid_f, im_->d_zout_gpu, T, D, F, im_->swiglu_clamp);
@@ -1236,12 +1233,30 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
     im_->st.gpu_seconds += wall_s() - tg0;
 }
 
-void SyGgufExperts::commit_adapt(int n_committed, int next_pos) {
+int SyGgufExperts::verify_room() const {
+    if (!im_->adaptive_vram || im_->slots.empty()) return GgufRouteWindow::period;
+    return GgufRouteWindow::room(im_->step_clock);
+}
+
+void SyGgufExperts::begin_verify(int rows) {
+    if (im_->adaptive_vram && !im_->slots.empty())
+        im_->window.begin(static_cast<int>(im_->layers.size()), rows);
+}
+
+void SyGgufExperts::commit_adapt(int n_committed, int next_pos, const int* path) {
     (void)next_pos;
     if (!im_->adaptive_vram || im_->slots.empty() || n_committed <= 0) return;
+    im_->window.commit(path, n_committed, im_->step_clock, [&](int layer, int e, uint32_t step) {
+        if (e < 0 || e >= Impl::NE) return;
+        const size_t key = static_cast<size_t>(layer) * Impl::NE + e;
+        ++im_->hit_cnt[key];
+        im_->freq_score[key] += 1.0f;
+        const int slot = im_->vram_map[key];
+        if (slot >= 0) im_->slots[slot].last_use = step;
+    });
     im_->step_clock += static_cast<uint32_t>(n_committed);
     // Deterministic between-step frequency-weighted recency (LFU-decay + LRU) promotion every 16 committed tokens!
-    if ((im_->step_clock & 15u) != 0u) return;
+    if (im_->step_clock % GgufRouteWindow::period != 0) return;
 
     const int NL = static_cast<int>(im_->layers.size());
     std::vector<uint8_t> gbuf, ubuf, dbuf, pack_tmp;
