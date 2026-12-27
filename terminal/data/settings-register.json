@@ -96892,6 +96892,12 @@
      "line": 2738,
      "backend": "sycl",
      "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/qwen4_packed_projection_parity.cpp",
+     "line": 836,
+     "backend": "sycl",
+     "fn": "enabled"
     }
    ],
    "parse": "flag",
@@ -96935,10 +96941,10 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/kernels/cuda/qsa_decode_attn.dp.cpp",
-     "line": 2765,
+     "file": "engine/sycl/src/kernels/qwen4_packed_projection_parity.cpp",
+     "line": 836,
      "backend": "sycl",
-     "fn": "getenv"
+     "fn": "enabled"
     }
    ],
    "parse": "flag",
