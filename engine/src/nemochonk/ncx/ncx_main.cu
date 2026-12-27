@@ -6413,6 +6413,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 
     const bool eff_kv_is_host = kv_stream_on && (eff_kc == d.kc || eff_vc == d.vc);
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
+    // NCX_MQA_R2=1 (opt-in, RDNA2): the one-wave kernel over a Q8_0 K/V cache. It takes any cache that sits in device memory and is indexed by position: the
+    // resident cache, and with a streamed cache its VRAM mirror or resident prefix. A host-mapped cache and the remapped hot-page cells keep the paths below.
+    static const bool mqa_r2 = std::getenv("NCX_MQA_R2") && std::atoi(std::getenv("NCX_MQA_R2")) != 0;
+    const bool mqa_r2_ok = mqa_r2 && !use_planar && !eff_kv_is_host && eff_sparse == sparse && kv_type == NcKvType::Q8_0 && T > 8;
     if (use_planar) {
         const bool ok_p = (kv_type == NcKvType::FP8)
             ? ncx::sm120::kv_attention_fp8_planar(d_dsa_q, (const uint8_t*)d.kc, (const uint8_t*)d.vc,
@@ -6454,6 +6458,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
                              d_dsa_o + (size_t)t0 * ATT_HEADS * ATT_HD,
                              d_split_o, d_split_ml, p0 + t0, tb, ATT_HEADS, ATT_HD, st, nullptr, kv_type, sm80);
         }
+    } else if (mqa_r2_ok && ncx::launch_mqa_prefill_r2_q8(d_dsa_q, eff_kc, eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st)) {
     } else if (!(mqa_wr && !eff_kv_is_host && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)eff_kc, (const bf16*)eff_vc, eff_sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
@@ -7173,6 +7178,8 @@ static int ncx_vmmtest() {
 
 #include "ncx_pptest.inc"
 
+#include "ncx_mqatest.inc"
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
@@ -7317,6 +7324,7 @@ int main(int argc, char** argv) {
         tmax = 512;
         if (cudaSetDevice(0) == cudaSuccess && ncx::detect_arch(0, ai0)) { ncx::ArchConfig ac0 = ncx::arch_table(ai0.cls); ncx::arch_vram_rules(ac0, ai0, vram_cap); ncx::arch_apply_env(ac0); tmax = ac0.default_tmax; const double eff_v = vram_cap > 0 ? std::min((double)ai0.vram_bytes / 1073741824.0, vram_cap) : (double)ai0.vram_bytes / 1073741824.0; if (!std::getenv("NCX_TMAX") && eff_v < 10.0) tmax = std::min(tmax, 512); }  // a big prefill chunk costs scratch VRAM: cards under 10 GiB keep 512 at most (nc-vast: 5080 15.5 GiB prefill 402 -> 430 tok/s at 1024, decode unchanged)
     }
+    if (cmd == "mqatest") return ncx_mqatest(argc, argv);  // Q8_0 prompt attention, RDNA2 one-wave kernel against the portable ones (no model)
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);
     if (cmd == "plan") {
