@@ -664,9 +664,108 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (!std::strcmp(steps, "2") || !std::strcmp(steps, "4")) batch.decode_steps = steps[0] - '0';
     }
     uint64_t gen_seq = 0;
+    std::deque<std::string> held;
+    const int coalesce_ms = []() {
+        const char* v = std::getenv("NCX_BGEN_COALESCE_MS");
+        return v ? std::max(0, std::atoi(v)) : 4;
+    }();
+    auto parse_hold_val = [](const std::string& val, int& out_n, int& out_id) -> bool {
+        const size_t colon = val.find(':');
+        if (colon == std::string::npos || colon == 0 || colon + 1 >= val.size()) return false;
+        auto parse_nn = [](const std::string& s, int& out) -> bool {
+            if (s.empty()) return false;
+            long long acc = 0;
+            for (char c : s) {
+                if (c < '0' || c > '9') return false;
+                acc = acc * 10 + (c - '0');
+                if (acc > 2147483647LL) return false;
+            }
+            out = (int)acc;
+            return true;
+        };
+        int hn = -1, hid = -1;
+        if (!parse_nn(val.substr(0, colon), hn) || !parse_nn(val.substr(colon + 1), hid)) return false;
+        if (hn <= 0 || hid < 0) return false;
+        out_n = hn;
+        out_id = hid;
+        return true;
+    };
+    struct ParsedBgen {
+        int slot = -1, max_new = 128, top_k = 0;
+        float temp = 0.f, top_p = 1.f, min_p = 0.005f;
+        uint64_t seed = 0;
+        bool has_seed = false;
+        std::vector<int> ids;
+        strata::core::SlotHold hold;
+    };
+    auto parse_bgen_fields = [&](const std::string& raw, ParsedBgen& out) -> bool {
+        const char* p = raw.c_str();
+        if (raw.rfind("BGEN ", 0) != 0) return false;
+        p += 5;
+        auto skip_sp = [](const char*& q) { while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') ++q; };
+        skip_sp(p);
+        char* endp = nullptr;
+        long sv = std::strtol(p, &endp, 10);
+        if (endp == p || sv < 0 || sv >= e.batch_slots) return false;
+        out.slot = (int)sv; p = endp;
+        skip_sp(p);
+        long mv = std::strtol(p, &endp, 10);
+        if (endp == p) return false;
+        out.max_new = (int)std::max(0L, mv); p = endp;
+        int hold_n = -1, hold_id = -1;
+        bool prefill_only = false;
+        while (*p) {
+            skip_sp(p);
+            if (!*p) break;
+            const char* tok0 = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+            const char* tok1 = p;
+            const char* eq = static_cast<const char*>(std::memchr(tok0, '=', (size_t)(tok1 - tok0)));
+            if (!eq) {
+                out.ids.clear();
+                const char* q = tok0;
+                while (q < tok1) {
+                    char* e2 = nullptr;
+                    long v = std::strtol(q, &e2, 10);
+                    if (e2 == q || e2 > tok1) { out.ids.clear(); break; }
+                    out.ids.push_back((int)v);
+                    q = e2;
+                    if (q < tok1 && *q == ',') ++q;
+                    else if (q < tok1) { out.ids.clear(); break; }
+                }
+                continue;
+            }
+            const size_t klen = (size_t)(eq - tok0);
+            const std::string val(eq + 1, (size_t)(tok1 - eq - 1));
+            if ((klen == 11 && std::memcmp(tok0, "temperature", 11) == 0) || (klen == 4 && std::memcmp(tok0, "temp", 4) == 0)) out.temp = (float)std::atof(val.c_str());
+            else if (klen == 5 && std::memcmp(tok0, "top_p", 5) == 0) out.top_p = (float)std::atof(val.c_str());
+            else if (klen == 5 && std::memcmp(tok0, "min_p", 5) == 0) out.min_p = (float)std::atof(val.c_str());
+            else if (klen == 5 && std::memcmp(tok0, "top_k", 5) == 0) out.top_k = std::atoi(val.c_str());
+            else if (klen == 4 && std::memcmp(tok0, "seed", 4) == 0) {
+                if (!val.empty()) {
+                    char* e3 = nullptr;
+                    const char* vs = val.c_str();
+                    unsigned long long uv = std::strtoull(vs, &e3, 10);
+                    if (e3 != vs && *e3 == '\0') { out.seed = (uint64_t)uv; out.has_seed = true; }
+                }
+            }
+            else if (klen == 7 && std::memcmp(tok0, "prefill", 7) == 0) prefill_only = std::atoi(val.c_str()) != 0;
+            else if ((klen == 5 && std::memcmp(tok0, "image", 5) == 0) || (klen == 7 && std::memcmp(tok0, "predict", 7) == 0)) return false;
+            else if (klen == 4 && std::memcmp(tok0, "hold", 4) == 0) parse_hold_val(val, hold_n, hold_id);
+        }
+        if (prefill_only) out.max_new = 0;
+        if (out.ids.empty() || (int)out.ids.size() >= e.max_ctx) return false;
+        for (int t : out.ids) if (t < 0 || t >= VOCAB) return false;
+        out.hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
+        return true;
+    };
     for (;;) {
         std::string line;
-        {
+        std::vector<std::string> braw;
+        if (!held.empty()) {
+            line = std::move(held.front());
+            held.pop_front();
+        } else {
             std::unique_lock<std::mutex> lk(q.mu);
             if (q.cmds.empty() && !q.eof && batch.running) {
                 lk.unlock();
@@ -675,8 +774,70 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
             q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
             if (q.cmds.empty()) break;
-            line = q.cmds.front();
-            q.cmds.pop_front();
+            if (batching && coalesce_ms > 0 && q.cmds.front().rfind("BGEN ", 0) == 0) {
+                auto count_leading = [&]() {
+                    int c = 0;
+                    for (const auto& s : q.cmds) {
+                        if (s.rfind("BGEN ", 0) == 0) ++c;
+                        else break;
+                    }
+                    return c;
+                };
+                const int free_slots = std::max(0, e.batch_slots - batch.running);
+                const int need = std::min(8, std::max(2, free_slots));
+                if (count_leading() < need && !q.eof) {
+                    q.cv.wait_for(lk, std::chrono::milliseconds(coalesce_ms),
+                                  [&]() { return q.eof || count_leading() >= need ||
+                                                 (!q.cmds.empty() && q.cmds.front().rfind("BGEN ", 0) != 0); });
+                }
+            }
+            if (batching && q.cmds.front().rfind("BGEN ", 0) == 0) {
+                const int free_slots = std::max(0, e.batch_slots - batch.running);
+                const int want = std::min({8, free_slots, (int)q.cmds.size()});
+                int take = 0;
+                while (take < want && take < (int)q.cmds.size() &&
+                       q.cmds[(size_t)take].rfind("BGEN ", 0) == 0) ++take;
+                if (take >= 2) {
+                    for (int k = 0; k < take; ++k) {
+                        braw.push_back(std::move(q.cmds.front()));
+                        q.cmds.pop_front();
+                    }
+                }
+            }
+            if (braw.empty()) {
+                line = std::move(q.cmds.front());
+                q.cmds.pop_front();
+            }
+        }
+        if (!braw.empty()) {
+            std::vector<NcxBatchAdmitReq> reqs;
+            std::vector<uint64_t> seqs;
+            bool eligible = true;
+            for (const auto& raw : braw) {
+                ParsedBgen pb;
+                if (!parse_bgen_fields(raw, pb)) { eligible = false; break; }
+                NcxBatchAdmitReq rq;
+                rq.slot = pb.slot;
+                rq.ids = std::move(pb.ids);
+                rq.limit = pb.max_new;
+                rq.temperature = pb.temp;
+                rq.top_p = pb.top_p;
+                rq.min_p = pb.min_p;
+                rq.top_k = pb.top_k;
+                rq.rng = std::mt19937_64(pb.has_seed ? pb.seed : strata::nemochonk::nc_random_seed());
+                rq.hold = pb.hold;
+                reqs.push_back(std::move(rq));
+            }
+            if (eligible) {
+                for (size_t k = 0; k < reqs.size(); ++k) seqs.push_back(gen_seq + 1 + k);
+                e.img_active = false;
+                if (batch.admit_batch(reqs, q.stop_for, seqs)) {
+                    gen_seq += reqs.size();
+                    continue;
+                }
+            }
+            for (auto it = braw.rbegin(); it != braw.rend(); ++it) held.push_front(*it);
+            continue;
         }
         if (line == "QUIT" || line == "EXIT") break;
         if (line.rfind("BSTOP ", 0) == 0) {

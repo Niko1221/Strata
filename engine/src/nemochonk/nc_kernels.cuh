@@ -188,6 +188,12 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
 
+void nc_gdp_conv1d_silu_qkv_fusedin(const __nv_bfloat16* fused,
+                                    __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
+                                    __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
+                                    __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
+                                    int T, cudaStream_t stream);
+
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
                        const float* A_log, const float* dt_bias,
@@ -216,12 +222,17 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, float decay_lower_bound, cudaStream_t stream,
-                       bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                       bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                       const __nv_bfloat16* fused_in = nullptr, int fused_stride = 0);
 
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
                          uint8_t* out_act_q8 = nullptr);
+
+void nc_gdp_o_norm_gated_fusedin(const __nv_bfloat16* x, const __nv_bfloat16* fused,
+                                 const __nv_bfloat16* w, __nv_bfloat16* out,
+                                 int T, int n_heads, float eps, cudaStream_t stream);
 
 // ---- DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, n_kv=1, d=256) ----
 enum class NcKvType : uint8_t {

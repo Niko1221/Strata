@@ -20,6 +20,31 @@
 
 namespace ncx {
 
+size_t e8p_aug_bytes() { return 10240; }
+
+void e8p_build_aug(uint8_t* dst, const uint8_t* src) {
+    constexpr size_t KH = 2048, KS = 6144;
+    std::memcpy(dst, src, KH);
+    for (int c = 0; c < 256; ++c) {
+        for (int k = 0; k < 8; ++k) {
+            const unsigned v = src[c * 8 + k];
+            uint16_t bits = 0;
+            if (v) {
+                int p = 31 - __builtin_clz(v);
+                const uint32_t frac = (v - (1u << p)) << (10 - p);
+                bits = (uint16_t)(((p + 15) << 10) | frac);
+            }
+            std::memcpy(dst + KH + c * 16 + k * 2, &bits, 2);
+        }
+    }
+    for (int sg = 0; sg < 256; ++sg) {
+        uint32_t m[4];
+        for (int p = 0; p < 4; ++p)
+            m[p] = (((uint32_t)(sg >> (2 * p)) & 1u) << 15) | (((uint32_t)(sg >> (2 * p + 1)) & 1u) << 31);
+        std::memcpy(dst + KS + sg * 16, m, 16);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // FWHT128 helper: all 128 threads of the block call it on s[0..127]
 // ------------------------------------------------------------------------------------------------
@@ -694,6 +719,10 @@ static bool launch_expert_pairs_grouped_h(const ExpDesc*, const int*, const int*
 #else
 #include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
 void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
+void prewarm_expert_pairs_grouped_h() {
+    ExpertScratch dummy{};
+    launch_expert_pairs_grouped_h(nullptr, nullptr, nullptr, -1, 10, 0.0f, nullptr, dummy, nullptr);
+}
 #endif
 int g_w1r = 4, g_w2p = 4;  // launch shapes from the arch table (ncx_arch.hpp)
 int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch table / NCX_EXPERT_INT8)
@@ -727,7 +756,25 @@ void set_bw_experts(bool on) {
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
-    sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
+    sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch) unless sc.zhl is precomputed
+}
+// One block per token (6 warps = 768 dims): bf16 latent -> optional FWHT128 -> half, computed once per layer instead of per weight tile
+__global__ void k_prep_latent_h(const __nv_bfloat16* __restrict__ z, int T, __half* __restrict__ out, int fwht) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp >= 6) return;
+    const __nv_bfloat16* zr = z + (size_t)t * 768 + warp * 128 + lane * 4;
+    float v[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = __bfloat162float(zr[i]);
+    if (fwht) warp_fwht128(v, lane);
+    __half2 h0 = __floats2half2_rn(v[0], v[1]), h1 = __floats2half2_rn(v[2], v[3]);
+    uint2 u; u.x = *reinterpret_cast<uint32_t*>(&h0); u.y = *reinterpret_cast<uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(out + (size_t)t * 768 + warp * 128 + lane * 4) = u;
+}
+void launch_prep_latent_h(const __nv_bfloat16* z, int T, __half* out, bool fwht, cudaStream_t st) {
+    if (T > 0 && out) k_prep_latent_h<<<T, 192, 0, st>>>(z, T, out, fwht ? 1 : 0);
 }
 static int g_gguf_iq_experts = 0;
 void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }

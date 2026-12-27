@@ -1447,6 +1447,8 @@ void nc_kquant_linear(cublasHandle_t handle,
                       __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                       cudaStream_t stream, size_t scratch_elems) {
     const int N = W.N, K = W.K;
+    static const bool kq_dbg = std::getenv("NCX_LIN_DBG") != nullptr;
+    if (kq_dbg) std::fprintf(stderr, "[kq-dbg] kqqt=%d M=%d N=%d K=%d scratch=%p elems=%zu\n", (int)W.qtype, M, N, K, (void*)deq_scratch, scratch_elems);
     if (W.qtype == NcQuantType::F16) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -1578,6 +1580,8 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream, size_t scratch_elems) {
     const int N = W.N, K = W.K;
+    static const bool kqf_dbg = std::getenv("NCX_LIN_DBG") != nullptr;
+    if (kqf_dbg) std::fprintf(stderr, "[kqf-dbg] kqqt=%d M=%d N=%d K=%d scratch=%p elems=%zu\n", (int)W.qtype, M, N, K, (void*)deq_scratch, scratch_elems);
     if (W.qtype == NcQuantType::F16) {
         int dev = 0;
         cudaGetDevice(&dev);

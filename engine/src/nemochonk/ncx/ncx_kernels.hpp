@@ -23,7 +23,19 @@ struct ExpertScratch {
     float* y = nullptr;   // [P,768]
     int8_t* aq = nullptr; // [P,8192] activation planes of the second matrix (Ampere int8 expert path, ncx_sm86_experts.cuh)
     float* as = nullptr;  // [P,32] its per-128 scales
+    // sm_70/75 oldtc prefill fast path: pretransformed half latent [T,768], and half-precision W1/A buffers
+    // (hh and ah alias the two halves of the existing FP32 h allocation)
+    const __half* zhl = nullptr;    // pretransformed (FWHT) half latent
+    const __half* zhraw = nullptr;  // raw (non-FWHT) half latent for MXFP4 W1 slabs
+    __half* hh = nullptr;
+    __half* ah = nullptr;
+    int scratch_id = 0;  // alternate grouped work scratch (concurrent peer streams)
 };
+
+// Extended E8P table layout used by the oldtc fast weight decode: [0..2047] original bytes,
+// [2048..6143] 256 x 8 half magnitudes, [6144..10239] 256 x 4 uint32 half2 sign masks.
+size_t e8p_aug_bytes();
+void e8p_build_aug(uint8_t* dst, const uint8_t* src);
 
 void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
                         __nv_bfloat16* out, cudaStream_t st);
@@ -39,9 +51,11 @@ void set_grouped_prefill(bool on);
 void set_grouped_dp4a(int mode);
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
 void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
+void prewarm_expert_pairs_grouped_h();  // run lazy kernel attribute/occupancy setup on the current device
 void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
+void launch_prep_latent_h(const __nv_bfloat16* z, int T, __half* out, bool fwht, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
                          const uint8_t* e8p, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_combine(const float* y, const float* wts, int T, int K10, __nv_bfloat16* z_out, cudaStream_t st);
@@ -132,6 +146,10 @@ void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, cons
 void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st);
 void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st);
 void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st);
+void launch_slice_out_bf16_strided(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y,
+                                   int dst_stride, int col_off, cudaStream_t st);
+void launch_copy_bf16_strided(const __nv_bfloat16* src, int M, int nn, __nv_bfloat16* dst,
+                              int dst_stride, int col_off, cudaStream_t st);
 #endif
 void launch_sort_topk_rows(int32_t* rows, int nrows, int topk, cudaStream_t st);
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);

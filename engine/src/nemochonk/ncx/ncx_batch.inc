@@ -2,6 +2,17 @@
 
 // Continuous text serving. The queue reader publishes cancellation and yield
 // sequence numbers. This thread owns all GPU work and all slot transitions.
+
+struct NcxBatchAdmitReq {
+    int slot = 0;
+    std::vector<int> ids;
+    int limit = 0;
+    float temperature = 0.f, top_p = 1.f, min_p = 0.f;
+    int top_k = 0;
+    std::mt19937_64 rng;
+    strata::core::SlotHold hold;
+};
+
 struct NcxBatch {
     struct Slot {
         bool active = false, parked = false, reading = false, cache = false;
@@ -239,5 +250,128 @@ struct NcxBatch {
                     (s.start - start) * 1000., why ? why : "continue", reused, (unsigned long long)hits, (unsigned long long)(hits + misses),
                     i, (int)s.active, s.turn.toks.size());
         std::fflush(stdout);
+    }
+
+    // Fast path: prefill several independent prompts together in one super-batch.
+    // Returns false only if nothing was committed; callers fall back to admit() sequentially.
+    bool admit_batch(std::vector<NcxBatchAdmitReq>& reqs, const std::atomic<uint64_t>& stop,
+                     const std::vector<uint64_t>& seqs) {
+        const bool prof_pp = std::getenv("NCX_PROF_PP") && std::atoi(std::getenv("NCX_PROF_PP")) != 0;
+        const double prof_enter = now_s();
+        const int nreq = (int)reqs.size();
+        if (nreq < 2 || nreq > e.batch_slots || reqs.size() != seqs.size()) return false;
+        int total = 0, max_len = 0, nlogit = 0;
+        bool seen[NCX_MAX_SLOTS] = {};
+        for (int r = 0; r < nreq; ++r) {
+            const auto& q = reqs[(size_t)r];
+            const int n = (int)q.ids.size();
+            if (q.slot < 0 || q.slot >= e.batch_slots || seen[q.slot]) return false;
+            if (slots[q.slot].active) return false;
+            if (n <= 0 || n > 512 || n > e.max_ctx) return false;
+            seen[q.slot] = true;
+            total += n;
+            max_len = std::max(max_len, n);
+            if (q.limit > 0) ++nlogit;
+        }
+        if (total < 2048 || total > 4096) return false;
+        if (nlogit > e.logit_rows) return false;
+
+        for (int r = 0; r < nreq; ++r) {
+            const auto& q = reqs[(size_t)r];
+            const int n = (int)q.ids.size();
+            Slot& s = slots[q.slot];
+            e.prefill_slot = q.slot;
+            s.parked = false;
+            s.prefix.clear();
+            s.last = -1;
+            s.emitted = 0;
+            s.admission = seqs[(size_t)r];
+            s.limit = q.limit;
+            s.temperature = std::isfinite(q.temperature) ? q.temperature : 0.f;
+            s.top_p = q.top_p;
+            s.min_p = q.min_p;
+            s.top_k = q.top_k;
+            s.rng = q.rng;
+            s.hold = q.hold;
+            e.trim_slot(q.slot, std::min(n, 512));
+            e.clear_slot(q.slot);
+            if (!e.ensure_kv_for(n, q.slot)) {
+                e.prefill_slot = 0;
+                for (int k = 0; k < nreq; ++k) discard(reqs[(size_t)k].slot);
+                return false;
+            }
+        }
+        e.prefill_slot = 0;
+        const double prof_before_ppbegin = now_s();
+        const int ppc = e.pp_begin(total, e.Tmax, /*allow_super=*/true, 512, /*multi_slot=*/true);
+        const double prof_after_ppbegin = now_s();
+        if (!(e.pp_on && e.pp_lm_on && e.pp_super_T >= total && e.pp_T >= max_len && ppc > 0)) {
+            if (e.pp_on) e.pp_end();
+            return false;
+        }
+        const double t0 = now_s();
+        std::vector<Engine::SuperChunk> chunks((size_t)nreq);
+        int off = 0;
+        for (int r = 0; r < nreq; ++r) {
+            Engine::SuperChunk& ch = chunks[(size_t)r];
+            ch.off = off;
+            ch.len = (int)reqs[(size_t)r].ids.size();
+            ch.slot = reqs[(size_t)r].slot;
+            ch.pos = 0;
+            ch.own_pos = true;
+            ch.want_logits = reqs[(size_t)r].limit > 0;
+            ch.ids = reqs[(size_t)r].ids.data();
+            off += ch.len;
+        }
+        const bool ok = e.prefill_super_chunks(nullptr, chunks, false, nullptr, nullptr);
+        const double prof_after_prefill = now_s();
+        e.prefill_slot = 0;
+        if (!ok) {
+            e.pp_end();
+            for (int r = 0; r < nreq; ++r) discard(reqs[(size_t)r].slot);
+            return false;
+        }
+        std::vector<int> first((size_t)nreq, -1);
+        int row = 0;
+        bool all_greedy = true;
+        for (int r = 0; r < nreq; ++r) if (reqs[(size_t)r].limit > 0 && slots[reqs[(size_t)r].slot].temperature > 0.f) all_greedy = false;
+        int greedy_tokens[NCX_MAX_SLOTS] = {};
+        if (all_greedy && (int64_t)nlogit > 0) e.argmax_rows(nlogit, greedy_tokens);
+        for (int r = 0; r < nreq; ++r) {
+            const auto& q = reqs[(size_t)r];
+            if (q.limit <= 0) continue;
+            if (stop.load() < seqs[(size_t)r] && cancelled[q.slot].load() < seqs[(size_t)r])
+                first[(size_t)r] = all_greedy ? greedy_tokens[row] : pick(slots[q.slot], row);
+            ++row;
+        }
+        const double prof_after_pick = now_s();
+        const double prefill_s = std::max(1.e-9, prof_after_pick - t0);
+        const double t_before_ppend = prof_after_pick;
+        e.pp_end();
+        const double t_after_ppend = now_s();
+        for (int r = 0; r < nreq; ++r) {
+            const auto& q = reqs[(size_t)r];
+            Slot& s = slots[q.slot];
+            const int n = (int)q.ids.size();
+            std::printf("PP 0 %d %.2f %.2f\n", n, prefill_s * 1000.0, n / prefill_s);
+            s.prefix.assign(q.ids.begin(), q.ids.end());
+            const char* why = "length";
+            if (stop.load() >= seqs[(size_t)r] || cancelled[q.slot].load() >= seqs[(size_t)r]) {
+                discard(q.slot); why = "stopped";
+            } else if (q.limit > 0) {
+                why = emit(q.slot, first[(size_t)r]);
+            }
+            s.active = (why == nullptr);
+            if (s.active) ++running;
+            s.start = now_s();
+            std::printf("DONE %d %d %.2f 0.00 %s 0 0 %d 0 0\nBADM %d %d\n", s.emitted, n,
+                        prefill_s * 1000.0, why ? why : "continue", q.slot, q.slot, (int)s.active);
+        }
+        std::fflush(stdout);
+        const double prof_done = now_s();
+        if (prof_pp) std::fprintf(stderr, "[pp-prof] batch total=%.3fms prep_ensure=%.3fms pp_begin=%.3fms prefill_kernels=%.3fms pick=%.3fms pp_end=%.3fms emit_print=%.3fms\n",
+            1e3*(prof_done-prof_enter), 1e3*(prof_before_ppbegin-prof_enter), 1e3*(prof_after_ppbegin-prof_before_ppbegin),
+            1e3*(prof_after_prefill-t0), 1e3*(prof_after_pick-prof_after_prefill), 1e3*(t_after_ppend-t_before_ppend), 1e3*(prof_done-t_after_ppend));
+        return true;
     }
 };

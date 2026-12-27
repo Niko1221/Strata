@@ -31,7 +31,9 @@ void Engine::setup_experts_peer() {
         setup_experts();
     };
     peer.reset(new ncx::PeerExperts());
-    if (!peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, peer_pool)) {
+    const char* pp_peer_env = std::getenv("NCX_PP_PEER");
+    const int peer_super_tmax = (pp_peer_env && std::atoi(pp_peer_env) != 0) ? std::max(Tmax, 4096) : 0;
+    if (!peer->init(pack, 0, peer_dev, Tmax, peer_staged, err, peer_pool, peer_super_tmax)) {
         std::fprintf(stderr, "[ncx] peer: %s\n", err.c_str());
         if (strict) std::exit(6);
         one_card("the peer card cannot be used");
@@ -65,7 +67,8 @@ void Engine::setup_experts_peer() {
         size_t b1 = t1;
         if (vram_cap1_gib > 0) b1 = std::min<size_t>(t1, (size_t)(vram_cap1_gib * 1073741824.0));
         const size_t used1 = t1 - f1;
-        const size_t reserve1 = (size_t)(0.375 * 1073741824.0) + (96ull << 20);
+        const double reserve1_gib = std::getenv("NCX_PEER_RESERVE1_GIB") ? std::atof(std::getenv("NCX_PEER_RESERVE1_GIB")) : 0.375;
+        const size_t reserve1 = (size_t)(reserve1_gib * 1073741824.0) + (96ull << 20);
         cap[1] = b1 > used1 + reserve1 ? b1 - used1 - reserve1 : 0;
     }
     double share0 = peer_share0 > 0 ? peer_share0 : 0.25;

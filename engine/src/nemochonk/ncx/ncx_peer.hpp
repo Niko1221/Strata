@@ -47,7 +47,7 @@ public:
     ~PeerExperts();
     // dev0/dev1: CUDA device ids; st0: the engine's stream on dev0; xs0: the engine's expert scratch on dev0.
     // Allocates the peer-side scratch only; shards are uploaded by load_shards().
-    bool init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err, bool pool = false);
+    bool init(const Pack& pack, int dev0, int dev1, int tmax, bool force_staged, std::string& err, bool pool = false, int super_tmax = 0);
     // free bytes on dev1 after init() (what the peer shard may use)
     size_t peer_free_bytes() const;
     bool load_shards(const Pack& pack, const PeerPlan& plan, ExpDesc*& d_tab0_out, std::string& err);
@@ -60,7 +60,44 @@ public:
 
     // ---- per MoE layer (all calls are asynchronous) ----
     // 1) on st0 after router + down projection: send ids and latent to the peer and start its expert kernels.
-    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0);
+    // dispatch_begin/dispatch_end split the peer launch from the return copy so GPU1 can run staged
+    // GPU0-owned expert groups between them during prefill (dispatch() keeps the old behavior).
+    void dispatch(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0,
+                  const __half* d_zh0 = nullptr, const __half* d_zhraw0 = nullptr);
+    void dispatch_begin(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0,
+                        const __half* d_zh0 = nullptr, const __half* d_zhraw0 = nullptr);
+    // Split form for staged prefill: prepare copies inputs and latent; launch_peer enqueues the
+    // peer-owned expert kernel. Staged expert kernels may be enqueued between the two calls.
+    void dispatch_prepare(int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0,
+                          const __half* d_zh0 = nullptr, const __half* d_zhraw0 = nullptr);
+    void dispatch_launch_peer(int moe_slot, int T, float clamp);
+    void dispatch_end();
+
+    // ---- prefill staging on GPU1 (optional, peer P2P only) ----
+    bool alloc_prefill_stage(const std::vector<size_t>& group_bytes, std::string& err);
+    int prefill_stage_buffers() const { return stg_nbuf_; }
+    uint8_t* prefill_stage_buf(int b) const { return d_stgbuf1_ ? d_stgbuf1_ + (size_t)b * stg_group_bytes_ : nullptr; }
+    uint8_t* prefill_stage_group_buf(int gi) const { return (d_stgbuf1_ && gi >= 0 && gi < (int)stg_off_.size()) ? d_stgbuf1_ + stg_off_[(size_t)gi] : nullptr; }
+    int prefill_stage_dep(int gi) const { return (gi >= 0 && gi < (int)stg_dep_.size()) ? stg_dep_[(size_t)gi] : -1; }
+    bool upload_prefill_stage_table(const std::vector<ExpDesc>& table, const std::vector<uint8_t>& stage_mask, std::string& err);
+    bool upload_prefill_layer_table(const std::vector<ExpDesc>& table, const std::vector<int>& group_slot, std::string& err);
+    void prefill_stage_copy(int gi, int count, const uint8_t* const* srcs, const uint32_t* bytes);
+    void prefill_stage_skip(int gi);
+    // Packed single-DMA form: hostbuf already contains the group's experts at the same 256-byte aligned offsets
+    // described by the staging table. hb selects which of the two host pack buffers this copy reads from.
+    void prefill_stage_copy_packed(int gi, const void* hostbuf, uint32_t bytes, int hb);
+    void stage_pack_sync(int hb);
+    void prefill_stage_compute(int gi, int T, float clamp);
+    void prefill_stage_compute_layer(int moe_slot, int g0, int gn, int T, float clamp);
+    void prefill_stage_gpu0_ready(cudaStream_t st0);
+    void prefill_partial_gpu0(int T, const int32_t* d_ids0, const float* d_wts0, float* y0, cudaStream_t st0);
+    void prefill_stage_y0copy(int T, const float* y0);
+    float* gpu0_y() const { return d_yp0_; }
+    // GPU1 pair-row buffer (peer-owned + staged + direct-stored GPU0 rows when enabled).
+    float* prefill_y1() const { return xs1_.y; }
+    void finish_staged(int moe_slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0,
+                       __nv_bfloat16* d_z_out, cudaStream_t st0);
+    void disable_prefill_stage();
     // 2) on st0: this card's own pairs (the engine passes its scratch / e8p table)
     void run_local(int moe_slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
                    ExpertScratch& xs0, cudaStream_t st0);
@@ -84,23 +121,53 @@ private:
     uint32_t* d_c0_ = nullptr;    // per-card call counters
     uint32_t* d_c1_ = nullptr;
     void* gexec1_[kDirectMaxT + 1] = {};  // cudaGraphExec_t of the peer card's token, per T
-    int dev0_ = 0, dev1_ = 1, tmax_ = 0, n_exp_ = 512, n_moe_ = 0;
+    int dev0_ = 0, dev1_ = 1, tmax_ = 0, cap_tmax_ = 0, n_exp_ = 512, n_moe_ = 0;
     bool p2p_ = false;
     uint64_t shard_bytes_[2] = {0, 0};
     // peer (dev1) side
     cudaStream_t s1_ = nullptr;
     uint8_t* d_sec1_ = nullptr;
     ExpDesc* d_tab1_ = nullptr;
+    std::vector<ExpDesc> tab1_host_; // host mirror of resident peer descriptor table
     uint8_t* d_e8p1_ = nullptr;
     int32_t* d_ids1_ = nullptr;
     __nv_bfloat16* d_lat1_ = nullptr;
+    __half* d_raw1_ = nullptr;
     ExpertScratch xs1_;
     // primary (dev0) side
     uint8_t* d_sec0_ = nullptr;
     ExpDesc* d_tab0_ = nullptr;
     uint8_t* d_own1_ = nullptr;  // [n_moe * n_exp] 1 = peer owns it
     float* d_yp0_ = nullptr;     // peer rows landing buffer [T*10, 768]
+    float* d_y0copy1_ = nullptr; // dev1 local DMA copy of dev0 pair-row buffer [T*10, 768]
+    cudaEvent_t ev_y0copy_ = nullptr;
     cudaStream_t s0c_ = nullptr; // dev0 copy stream (staged return path)
+    // prefill staging on dev1 (cold GPU0-owned experts staged over H2D and computed by the peer card)
+    std::vector<uint8_t> own1_host_;
+    int total_experts_ = 0;
+    uint8_t* d_stgbuf1_ = nullptr;
+    size_t stg_group_bytes_ = 0;
+    int stg_nbuf_ = 0, stg_ngroups_ = 0;
+    std::vector<size_t> stg_bytes_, stg_off_;
+    std::vector<int> stg_dep_;
+    std::vector<uint8_t> stg_g0_skip_;   // groups computed on GPU0 from mapped host (no H2D copy / GPU1 compute)
+    ExpDesc* d_stgtab1_ = nullptr;
+    ExpDesc* d_layertab1_ = nullptr; // per-layer fused descriptor table for staged compute
+    cudaStream_t s1c_ = nullptr;
+    cudaStream_t s1c2_ = nullptr;
+    cudaStream_t s1o_ = nullptr;        // peer-owned experts stream (runs concurrently with staged compute)
+    cudaEvent_t ev_prep_ = nullptr, ev_own_ = nullptr;
+    ExpertScratch xs1_stg_;             // staged-group scratch views (second half of xs1_.h)
+    std::vector<cudaEvent_t> stg_ev_copy_, stg_ev_copy2_, stg_ev_done_;
+    uint8_t* d_rowmask0_ = nullptr;
+    uint8_t* d_rowmask1_ = nullptr;
+    size_t rowmask1_cap_ = 0, layertab1_cap_ = 0, stgtab1_cap_ = 0;
+    float* d_wts1_ = nullptr;
+    cudaEvent_t ev_g0_ = nullptr;
+    cudaEvent_t stg_ev_host_[4] = {nullptr, nullptr, nullptr, nullptr};
+    size_t rowmask_bytes_ = 0;
+    bool stg_active_ = false;
+    size_t pending_ny_ = 0;
     // staging (no P2P)
     uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
     float* h_ret_ = nullptr;     // [T*10, 768]
