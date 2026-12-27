@@ -188,6 +188,11 @@ public:
     uint64_t bytes() const { std::lock_guard<std::mutex> lk(mu_); return budget_.used; }
     SpillBudget budget() const { std::lock_guard<std::mutex> lk(mu_); return budget_; }
     Entry entry(size_t i) const { std::lock_guard<std::mutex> lk(mu_); return entries_.at(i); }
+    // Check residency without copying the token index.
+    bool contains_serial(uint64_t serial) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return index_locked(serial) != SIZE_MAX;
+    }
     /// the entry `serial` (a copy), if it is still listed
     std::optional<Entry> find(uint64_t serial) const {
         std::lock_guard<std::mutex> lk(mu_);

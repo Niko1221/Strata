@@ -1,4 +1,5 @@
 #include "strata/core/unified_session_cache.hpp"
+#include "../glimmer/glimmer_snapshots.hpp"
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -96,30 +97,55 @@ int main() {
     CHECK(*held.index == 1 && held.data[31] == 1);
     Store blocked(128, [](size_t){ return false; });
     CHECK(!put(blocked, 1, 1));
+    // The writer shares the RAM allocation. SnapshotStore alone decides
+    // what fits, including its 1 MiB transient reservation.
+    using namespace strata::glimmer;
     auto root = fs::temp_directory_path() / ("unified-test-" + std::to_string(std::random_device{}()));
     CHECK(fs::create_directory(root));
-    {
+    for (size_t capacity : {0, 1, 2}) {
+        GlimmerSnapshots snapshots({1, 2});
         Store store(44);
         std::string error;
-        CHECK(store.enable_disk(root, 64, error));
-        CHECK(put(store, 1, 7) && put(store, 2, 8));
-        CHECK(store.size() == 2 && store.resident() == 40 && store.disk_bytes() == 64);
-        CHECK(store.get(1).data[31] == 7);
-        CHECK(put(store, 3, 9));
-        store.flush();
-        CHECK(store.disk_bytes() == 64 && !store.get(2));
-        for (auto& path : fs::recursive_directory_iterator(root)) {
-            if (path.path().filename() == "1.blob")
-                std::ofstream(path.path(), std::ios::binary) << std::string(32, 'X');
+        CHECK(snapshots.open(root, (1u << 20) + 32 + capacity * (72 + 4 + 32), error));
+        store.on_capture([&](const Store::Handle& h) {
+            return snapshots.publish<Store::Backing>({{*h.index}, {1, 2, 3}, h.data, h.size});
+        });
+        auto save = [&](int id) {
+            CHECK(put(store, id, id));
+            snapshots.drain();
+            store.refresh();
+        };
+        save(1);
+        save(2);
+        if (!capacity) {
+            CHECK(store.size() == 1 && !store.get(1) && store.get(2).data[0] == 2);
+            continue;
         }
-        CHECK(!store.get(1) && store.size() == 1);
-        CHECK(store.get(3).data[31] == 9);
-        CHECK(put(store, 4, 10));
-        store.erase(4);
-        CHECK(!store.get(4) && store.disk_bytes() == 32);
-        CHECK(put(store, 3, 11));
-        CHECK(store.get(3).data[0] == 11);
+        CHECK(store.size() == 2 && store.resident() == 40);
+        if (capacity == 1) {
+            save(3);
+            CHECK(store.size() == 2 && !store.get(1)); // SSD LRU removed the old index
+            CHECK(store.get(2).data[31] == 2);
+            CHECK(store.get(3).data[31] == 3);
+            continue;
+        }
+        CHECK(store.get(1).data[31] == 1);
+        save(3);
+        bool corrupted = false;
+        for (const auto& path : fs::recursive_directory_iterator(root)) {
+            if (path.path().filename() == "conv-2.session") {
+                std::fstream file(path.path(), std::ios::binary | std::ios::in | std::ios::out);
+                file.seekp(-1, std::ios::end);
+                corrupted = bool(file.put('X'));
+            }
+        }
+        CHECK(corrupted && !store.get(2));
+        CHECK(store.get(3).data[31] == 3);
+        store.clear();
+        CHECK(!store.size() && !store.resident());
+        CHECK(put(store, 4, 4)); // teardown drains an outstanding write
     }
-    CHECK(fs::is_empty(root));
+    CHECK(fs::is_empty(root / "format-21"));
+    fs::remove(root / "format-21");
     fs::remove(root);
 }

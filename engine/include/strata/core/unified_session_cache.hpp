@@ -44,8 +44,6 @@ private:
     Store store_;
     uint64_t serial_ = 0;
     size_t minimum_;
-    bool persistent_ = false;
-
     void report(const char* action, size_t count, Clock::time_point start) const {
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         std::fprintf(stderr, "[cache] conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu\n",
@@ -54,43 +52,28 @@ private:
 
 public:
     UnifiedSessionCache(size_t ram, size_t minimum, Callbacks callbacks,
-                        typename Store::Admission admit = {},
-                        const std::filesystem::path& directory = {}, size_t disk = 0)
+                        typename Store::Admission admit = {})
         : callbacks_(std::move(callbacks)), store_(ram, std::move(admit)), minimum_(minimum) {
         if (!callbacks_.live || !callbacks_.match || !callbacks_.measure ||
             !callbacks_.capture || !callbacks_.restore)
             throw std::invalid_argument("Incomplete session cache callbacks");
-        if (disk && !directory.empty()) {
-            std::string error;
-            if (!store_.enable_disk(directory, disk, error))
-                std::fprintf(stderr, "[cache] SSD cache disabled: %s\n", error.c_str());
-        }
     }
 
     using Backing = typename Store::Backing;
-    void configure(size_t slots, size_t disk, bool persistent, std::function<Backing(View)> codec,
-                   typename Store::Admission temporary = {}) {
-        persistent_ = persistent;
-        store_.configure(slots, disk, [codec=std::move(codec)](const Index& e) {
-            return codec({&e.ids, e.state});
-        }, persistent && disk ? std::move(temporary) : typename Store::Admission{});
+    using Publish = std::function<Backing(View, std::shared_ptr<const uint8_t[]>, size_t)>;
+    void on_capture(Publish publish) {
+        store_.on_capture([publish=std::move(publish)](const typename Store::Handle& h) {
+            return publish({&h.index->ids, h.index->state}, h.data, h.size);
+        });
     }
-
-    void saw_prompt(int64_t tokens, double ms) { store_.cost().saw_prompt(tokens, ms); }
-
+    void refresh() { store_.refresh(); }
     size_t size() const { return store_.size(); }
     size_t resident() const { return store_.resident(); }
-    size_t disk_bytes() const { return store_.disk_bytes(); }
     size_t evictions() const { return store_.evictions(); }
-    void flush() { store_.flush(); }
     void clear() { store_.clear(); }
     template<class Fn> void visit(Fn fn) const {
         store_.visit([&](uint64_t, const Index& e) { return fn(View{&e.ids, e.state}); });
     }
-    template<class Fn> bool reclaim(Fn eligible) {
-        return store_.reclaim([&](const Index& e) { return eligible(View{&e.ids, e.state}); });
-    }
-
     bool contains(View view) const {
         bool found = false;
         store_.visit([&](uint64_t, const Index& entry) {
@@ -101,16 +84,9 @@ public:
         return found;
     }
 
-    bool adopt(View view, size_t payload, Backing backing) {
-        if (!view.ids || contains(view)) return false;
-        const size_t metadata = sizeof(Index) + view.ids->size() * sizeof(int32_t) +
-            (callbacks_.metadata ? callbacks_.metadata(view) : 0);
-        return store_.adopt(++serial_, metadata, payload, {*view.ids, view.state}, std::move(backing));
-    }
-
     // Delay sizing and capture until after the cheap checks. An image request
     // can reach both the match and prefill hooks for the same live snapshot.
-    bool park(bool persist_live = false) {
+    bool park() {
         const auto view = callbacks_.live();
         if (!view.ids) return false;
         const auto& ids = *view.ids;
@@ -120,13 +96,11 @@ public:
         const auto payload = callbacks_.measure(view);
         const size_t metadata = sizeof(Index) + ids.size() * sizeof(int32_t) +
             (callbacks_.metadata ? callbacks_.metadata(view) : 0);
-        if (persist_live && (!persistent_ || payload > SIZE_MAX - metadata ||
-            !store_.cost().worth(ids.size(), metadata + payload))) return false;
         const bool saved = store_.put(++serial_, metadata, payload, [&](Index& entry, uint8_t* dst) {
             entry.ids = ids;
             entry.state = view.state;
             return callbacks_.capture(view, dst);
-        }, persist_live);
+        });
         if (saved) report("parked", ids.size(), start);
         return saved;
     }
@@ -180,8 +154,7 @@ public:
         park();
         const auto& index = *next.index;
         callbacks_.restore({&index.ids, index.state, selection.matched_}, next.data.get());
-        if (!keep && !persistent_ && selection.matched_ * 2 >= index.ids.size()) store_.erase(selection.key_);
-        else store_.finish_swap(selection.key_);
+        if (!keep && selection.matched_ * 2 >= index.ids.size()) store_.erase(selection.key_);
         report("restored", selection.matched_, start);
         return true;
     }

@@ -1,13 +1,15 @@
 # Unified session cache pilot (#11744)
 
-This branch starts from the #11421 merge at a8a26af7a. It excludes the
-NCX/Qwen UCE work. Glimmer capture, restore, prefix selection and synthetic
-test cases are adapted from [PR #11421](https://github.com/Niko1221/Strata/pull/11421).
-The RAM tier is the unified cache (`unified_cache.hpp` /
-`unified_session_cache.hpp`, built on `spill_common.hpp`). The SSD tier is
-`SnapshotStore` (`snapshot_store.hpp` / `snapshot_index.hpp`), driven by a
-Glimmer provider that frames ring payloads with identity and a checksum.
-Qwen keeps its existing session format and policies.
+Merge `a8a26af7a` preserves the original [Glimmer RAM parking commits](https://github.com/Niko1221/Strata/pull/11421).
+The RAM tier follows erkineren's LRU and prefix rules (`8eac79e60`),
+TobbyTravel's swap accounting (`eed02329c`) and erkineren's picture test
+(`fb3f06ed4`). The incoming handle remains charged while parking the outgoing
+conversation. The physical free-memory probe already sees that allocation.
+
+The SSD tier uses beforetheflood's `SnapshotStore` and `BackgroundWriter`
+(`2df70e0af`). Only SnapshotStore owns files, reservations and disk eviction.
+Glimmer supplies the codec in `glimmer_snapshots.hpp`. Qwen and NemoChonk
+keep their current paths.
 
 ## API
 
@@ -30,15 +32,17 @@ cache.erase(17);
 | Member | Contract |
 | --- | --- |
 | UnifiedCache(ram_bytes, admit) | Optional host-memory probe checks the requested allocation after each eviction. |
-| enable_disk(root, bytes, error) | Open a private session directory once. Failure leaves RAM available. |
+| on_capture(publish) | Optionally share a charged handle with an external store. It returns callbacks to check, consume and release the copy. |
 | put(key, metadata_bytes, payload_bytes, capture) | Reserve space, then let the engine fill one buffer. Include heap allocations in the index estimate. A false callback rejects the candidate. Other keys may already have been evicted. Replacement needs room for both versions. |
 | visit(visitor) | Inspect keys and immutable metadata from newest to oldest. Return false to stop. No disk read. |
 | get(key) | Return a read-only handle or an empty handle. A disk hit needs sufficient RAM. |
-| erase(key) | Remove lookup visibility after draining the writer. Existing handles retain their data. |
-| flush() | Wait for the pending backup. Failed backups leave RAM intact. |
-| resident(), disk_bytes(), size(), evictions() | Report charged snapshot bytes, disk bytes including reservations, indexed objects and evictions. |
+| erase(key) | Release the external copy and remove lookup visibility. Existing handles retain their data. |
+| refresh() | After publication, discard stale references. Keep resident data even if publication failed. |
+| resident(), size(), evictions() | Report charged RAM bytes, indexed objects and evictions. |
 
-## Measured on RTX 5070 Ti (candidate fa1619a5e)
+## Historical measurements on RTX 5070 Ti (fa1619a5e)
+
+These runs predate the switch to the shared writer.
 
 Same synthetic sequence as the old PR: warmup (step 19, 64), A (7, 2048),
 B (11, 2048), side (17, 16), then A plus its eight output IDs and
@@ -62,14 +66,18 @@ Serialize operations on the serve thread. Callbacks must not reenter. Handles
 can outlive the store. RAM accounting covers declared metadata and payloads,
 excluding allocator overhead, list nodes and operating system buffers.
 
-The pilot uses a contiguous backend-defined payload. It writes a backup on
-admission when SSD is enabled. The writer holds the same bytes as the RAM
-entry. At most one write runs at once. The next mutation can wait for it.
-Disk reads are synchronous. RAM pressure releases the oldest available
-payload first. Its index stays searchable if backed by disk. A size or checksum
-mismatch invalidates the entry. Checksums live in memory. Restart discards
-session files. Use a dedicated, private directory because snapshots contain
-conversation data. There is no cross-process sharing or persistent codec yet.
+Glimmer submits one immutable RAM payload to BackgroundWriter at a time.
+Before the next park or resume it drains the writer and refreshes the index.
+Shutdown drains the writer before closing the private namespace. A failed
+write leaves the RAM entry usable. A demoted entry stays searchable while
+SnapshotStore holds its serial. A transient read consumes that serial.
+
+Reads go directly into an admitted RAM buffer. Glimmer checks the identity,
+token count, ring coordinates and payload size against the selected entry,
+then verifies the payload checksum stored in the file. SnapshotStore checks
+the token IDs before restore. Invalid snapshots fall back to prefill.
+The pilot uses process-local files. Use a private directory because snapshots
+contain conversation data.
 
 ## Shared session policy
 
@@ -149,7 +157,7 @@ Do not introduce an NCX disk manager, writer, quota or file namespace.
 ## Validation
 
 Configure the engine with `-DSTRATA_BUILD_CONVERSATION_TESTS=ON`.
-Build and run `unified_cache_test`, `conversation_cache_test`,
+Build and run `unified_cache_test`, `snapshot_provider_test`, `conversation_cache_test`,
 `conversation_cache_publication_test` and `conversation_spill_test`.
 On a CUDA host run the Glimmer unit suite including `test_conversation_cache`.
 It compares greedy output for RAM and forced SSD reloads against uninterrupted
