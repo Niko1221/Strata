@@ -533,7 +533,8 @@ public:
         moe_route(q, glog, bias_d, idx_d, wts, Tn, 3.16f);
     }
 
-    size_t tracked_bytes = 0;  // device bytes allocated through dalloc
+    size_t tracked_bytes = 0;   // device bytes allocated through dalloc
+    size_t vram_cap_bytes = 0;  // physical VRAM cap (o.vram_gib or global_mem - reserve) enforced by kv-grow trim/restore
     double free_gib() {
         double by_count = q.get_device().get_info<sycl::info::device::global_mem_size>() / 1073741824.0 - tracked_bytes / 1073741824.0 - 0.3;
         try {
