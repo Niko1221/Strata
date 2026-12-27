@@ -22,7 +22,7 @@ import {
   DESIGN_AUDIT_EXPRESSION,
   SNAPSHOT_EXPRESSION,
   formatDesignAuditForModel,
-  formatSnapshotForModel,
+  actionObservation,
   renderSearchResultsHtml,
   resolveRefExpression,
 } from './visual-browser-snapshot.mjs';
@@ -355,6 +355,7 @@ export function createVisualBrowserManager({
   function publicView(sess, includeFrame = true) {
     return {
       sessionId: sess.sessionId,
+      openedAt: sess.openedAt,
       active: sess.active,
       status: sess.status,
       url: sess.url,
@@ -373,6 +374,8 @@ export function createVisualBrowserManager({
   }
 
   function emit(sess, includeFrame = true) {
+    // An old process can finish closing after the same chat opens a new browser.
+    if (sessions.get(sess.sessionId) !== sess && (sess.active || sessions.has(sess.sessionId))) return;
     sess.updatedAt = Date.now();
     publish(publicView(sess, includeFrame));
   }
@@ -509,6 +512,9 @@ export function createVisualBrowserManager({
       mobile: sess.viewport.preset !== 'desktop',
     });
 
+    cdp.on('Page.frameNavigated', ({ frame }) => {
+      if (!frame?.parentId) sess.observation = null;
+    });
     cdp.on('Runtime.consoleAPICalled', params => {
       if (params.type === 'error') {
         const text = (params.args ?? []).map(a => a.value ?? a.description ?? '').filter(Boolean).join(' ').slice(0, 220);
@@ -539,7 +545,11 @@ export function createVisualBrowserManager({
       }
     });
 
-    await ensureScreencast(sess);
+    // Chromium starts on about:blank. Do not publish it as a page frame.
+    // The first real navigation starts the screencast after the document loads.
+    sess.navigated = false;
+    sess.screencastActive = false;
+    sess.frame = null;
   }
 
   async function ensureSession(sessionId) {
@@ -556,6 +566,7 @@ export function createVisualBrowserManager({
       const stageToken = randomBytes(16).toString('hex');
       sess = {
         sessionId: id,
+        openedAt: Date.now(),
         stageToken,
         active: true,
         status: 'browsing',
@@ -589,7 +600,7 @@ export function createVisualBrowserManager({
         sess.starting = spawnCdpSession(sess).finally(() => { sess.starting = null; });
       }
       await sess.starting;
-    } else {
+    } else if (sess.navigated) {
       await ensureScreencast(sess);
     }
     return sess;
@@ -673,11 +684,13 @@ export function createVisualBrowserManager({
       await sleep(140);
     }
     await sleep(220);
+    if (sess.active && !sess.screencastActive) await ensureScreencast(sess);
   }
 
   async function resolveTarget(sess, { ref, x, y }) {
     if (ref) {
       const info = await evaluate(sess, resolveRefExpression(ref));
+      if (!info) sess.observation = null;
       if (!info) throw new Error(`Element @${String(ref).replace(/^@/, '')} is no longer on the page. Call browser_snapshot to refresh refs.`);
       return info;
     }
@@ -865,7 +878,7 @@ export function createVisualBrowserManager({
         query: q,
         sources,
         snapshot: snap,
-        text: formatSnapshotForModel(snap, sess.consoleErrors),
+        text: actionObservation(sess, snap),
       };
     },
 
@@ -873,7 +886,7 @@ export function createVisualBrowserManager({
       const sess = await ensureSession(sessionId);
       if (typeof html === 'string' && html.trim()) {
         const snap = await openStageHtml(sess, { html, title: title || 'HTML Design', stepLabel: `Opened ${title || 'HTML preview'}` });
-        return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+        return { snapshot: snap, text: actionObservation(sess, snap) };
       }
       const raw = String(url ?? '').trim();
       if (workspacePath && raw && !/^https?:\/\//i.test(raw)) {
@@ -884,7 +897,7 @@ export function createVisualBrowserManager({
           if ((real === root || real.startsWith(root + sep)) && /\.html?$/i.test(extname(real))) {
             const fileHtml = readFileSync(real, 'utf8');
             const snap = await openStageHtml(sess, { html: fileHtml, title: title || raw, filePath: raw, stepLabel: `Opened ${raw}` });
-            return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+            return { snapshot: snap, text: actionObservation(sess, snap) };
           }
         }
       }
@@ -911,13 +924,13 @@ export function createVisualBrowserManager({
         sess.displayUrl = snap.url || sess.displayUrl;
       }
       await scanLoadedPage(sess, snap, 'Reading page');
-      return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+      return { snapshot: snap, text: actionObservation(sess, snap) };
     },
 
     async snapshot(sessionId) {
       const sess = await ensureSession(sessionId);
       const snap = await takeSnapshot(sess);
-      return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors), frame: sess.frame };
+      return { snapshot: snap, text: actionObservation(sess, snap), frame: sess.frame };
     },
 
     async hover(sessionId, { ref, x, y }) {
@@ -928,7 +941,7 @@ export function createVisualBrowserManager({
       addStep(sess, 'hover', `Checking ${desc}`);
       await glideCursor(sess, target, `Checking ${desc}${target.ref ? ` · @${target.ref}` : ''}`, 'inspect');
       const snap = await takeSnapshot(sess);
-      return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+      return { snapshot: snap, text: actionObservation(sess, snap, true) };
     },
 
     async click(sessionId, { ref, x, y, mode = 'manual' }) {
@@ -940,7 +953,7 @@ export function createVisualBrowserManager({
       }
       const prevUrl = sess.url;
       const desc = target.label ? `"${target.label.slice(0, 32)}"` : `@${target.ref}`;
-      addStep(sess, 'click', `Clicking ${desc}`);
+      addStep(sess, 'click', `Clicking ${desc}`, target.ref ? `@${target.ref}` : '');
       const { cx, cy } = await glideCursor(sess, target, `Clicking ${desc}${target.ref ? ` · @${target.ref}` : ''}`, 'inspect');
       sess.cursor = { ...sess.cursor, clicking: true, clickSeq: (sess.cursor.clickSeq ?? 0) + 1 };
       emit(sess, false);
@@ -948,14 +961,14 @@ export function createVisualBrowserManager({
       await sleep(90);
       await sess.cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', clickCount: 1 });
       if (animationDelayMs > 50) await sleep(Math.min(animationDelayMs, 260));
-      sess.cursor = { ...sess.cursor, clicking: false };
+      sess.cursor = { ...sess.cursor, clicking: false, label: target.label ? `Clicked ${desc}` : 'Clicked' };
       await waitForLoad(sess, 4500);
       const snap = await takeSnapshot(sess);
       if (snap?.url && snap.url !== prevUrl && !sess.isLocalStage) {
         sess.highlight = null;
         await scanLoadedPage(sess, snap, null);
       }
-      return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+      return { snapshot: snap, text: actionObservation(sess, snap, true) };
     },
 
     async type(sessionId, { ref, text, submit = false, clear = true, mode = 'manual' }) {
@@ -989,7 +1002,7 @@ export function createVisualBrowserManager({
         await sleep(160);
       }
       const snap = await takeSnapshot(sess);
-      return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+      return { snapshot: snap, text: actionObservation(sess, snap, true) };
     },
 
     async press(sessionId, { key }) {
@@ -1003,7 +1016,7 @@ export function createVisualBrowserManager({
       await sess.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', ...spec });
       await sleep(220);
       const snap = await takeSnapshot(sess);
-      return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+      return { snapshot: snap, text: actionObservation(sess, snap, true) };
     },
 
     async scroll(sessionId, { direction = 'down', amount = 520, ref = null }) {
@@ -1020,7 +1033,7 @@ export function createVisualBrowserManager({
         await sleep(200);
       }
       const snap = await takeSnapshot(sess);
-      return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+      return { snapshot: snap, text: actionObservation(sess, snap, true) };
     },
 
     async setViewport(sessionId, { preset = 'desktop', width, height }) {
@@ -1028,17 +1041,17 @@ export function createVisualBrowserManager({
       const base = VIEWPORT_PRESETS[preset] ?? VIEWPORT_PRESETS.desktop;
       const w = Number.isInteger(width) && width >= 320 && width <= 1920 ? width : base.width;
       const h = Number.isInteger(height) && height >= 320 && height <= 1600 ? height : base.height;
-      sess.viewport = { width: w, height: h, preset: VIEWPORT_PRESETS[preset] ? preset : 'custom' };
-      addStep(sess, 'viewport', `Viewport ${w}×${h} (${sess.viewport.preset})`);
       await sess.cdp.send('Emulation.setDeviceMetricsOverride', {
         width: w,
         height: h,
         deviceScaleFactor: 1,
         mobile: preset === 'mobile' || preset === 'tablet' || w < 768,
       });
+      sess.viewport = { width: w, height: h, preset: VIEWPORT_PRESETS[preset] ? preset : 'custom' };
+      addStep(sess, 'viewport', `Viewport ${w}×${h} (${sess.viewport.preset})`);
       await sleep(220);
       const snap = await takeSnapshot(sess);
-      return { snapshot: snap, text: formatSnapshotForModel(snap, sess.consoleErrors) };
+      return { snapshot: snap, text: actionObservation(sess, snap) };
     },
 
     async inspectDesign(sessionId) {
@@ -1118,7 +1131,7 @@ export function createVisualBrowserManager({
           `Live HTML updated in sidebar (${title}${savedRelative ? ` -> ${savedRelative}` : ''}).`,
           formatDesignAuditForModel(audit, sess.consoleErrors),
           '',
-          formatSnapshotForModel(snap, sess.consoleErrors),
+          actionObservation(sess, snap),
         ].join('\n'),
       };
     },

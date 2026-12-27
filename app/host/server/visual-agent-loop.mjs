@@ -210,6 +210,7 @@ export async function runVisualBrowserTurn({
     signal?.throwIfAborted?.();
     onFrame({ type: 'status', phase: 'thinking', text: step === 0 ? 'Thinking…' : 'Reviewing browser view…' });
 
+    endpoint.assertCurrent?.();
     const turn = await streamOpenAiStep({
       baseUrl: endpoint.baseUrl,
       apiKey: endpoint.apiKey,

@@ -126,7 +126,7 @@ export function withoutHy4Vision(args) {
 /** A Hy4.1-Flash GGUF start without its speculative drafter: DFly2.1 (`--draft dfly2.1`, `--draft-model F`, `--draft-max N`) or built-in MTP (`--mtp`, `--draft-tokens N`). */
 export function withoutHy4GgufDrafting(args) {
   const list = (Array.isArray(args) ? args : []).map(String), out = [];
-  const takes = new Set(['--draft-tokens', '--draft', '--draft-model', '--draft-max']);
+  const takes = new Set(['--draft-tokens', '--draft', '--draft-model', '--draft-max', '--draft-window']);
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
     if (a === '--mtp') continue;

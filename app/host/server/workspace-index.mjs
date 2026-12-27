@@ -204,15 +204,16 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
     return handle;
   }
 
-  function walkWorkspace(rootPath, blockedFolders = []) {
+  function walkWorkspace(rootPath, blockedFolders = [], cancelled) {
     const found = [];
     const walk = (dir, depth) => {
-      if (depth > 8 || found.length >= MAX_FILES) return;
+      if (cancelled?.()) throw new Error('Search cancelled.');
+      if (depth > 8 || found.length >= MAX_FILES) { found.partial = true; return; }
       if (isBlockedPath(dir, blockedFolders)) return;
       let entries;
-      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { found.partial = true; return; }
       for (const entry of entries) {
-        if (found.length >= MAX_FILES) break;
+        if (found.length >= MAX_FILES) { found.partial = true; break; }
         const name = entry.name;
         if (name.startsWith('.') && name !== '.env.example') {
           if (entry.isDirectory()) continue;
@@ -227,11 +228,12 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
           if (!INDEXABLE_EXTS.has(ext)) continue;
           try {
             const st = statSync(full);
-            if (st.size === 0 || st.size > MAX_FILE_BYTES) continue;
+            if (!st.size) continue;
+            if (st.size > MAX_FILE_BYTES) { found.partial = true; continue; }
             const rel = relative(rootPath, full).replace(/\\/g, '/');
             if (!rel || rel.startsWith('..')) continue;
             found.push({ full, rel, mtimeMs: Math.round(st.mtimeMs), size: st.size });
-          } catch { /* skip unreadable */ }
+          } catch { found.partial = true; }
         }
       }
     };
@@ -239,19 +241,20 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
     return found;
   }
 
-  function syncWorkspace(workspacePath, { blockedFolders = [], force = false } = {}) {
+  function syncWorkspace(workspacePath, { blockedFolders = [], force = false, cancelled } = {}) {
     const rootPath = resolve(workspacePath);
     if (!existsSync(rootPath)) return { indexedFiles: 0, updatedFiles: 0, totalChunks: 0 };
     const handle = openWorkspaceDb(rootPath);
     const now = Date.now();
-    if (!force && now - handle.lastSyncMs < SYNC_TTL_MS) {
+    const policy = JSON.stringify(blockedFolders);
+    if (!force && policy === handle.policy && now - handle.lastSyncMs < SYNC_TTL_MS) {
       const countRow = handle.db.prepare('SELECT COUNT(*) AS c FROM chunks').get();
       const fileRow = handle.db.prepare('SELECT COUNT(*) AS c FROM files').get();
-      return { indexedFiles: Number(fileRow?.c ?? 0), updatedFiles: 0, totalChunks: Number(countRow?.c ?? 0) };
+      return { indexedFiles: Number(fileRow?.c ?? 0), updatedFiles: 0, totalChunks: Number(countRow?.c ?? 0), partial: !!handle.partial };
     }
 
     const { db } = handle;
-    const diskFiles = walkWorkspace(rootPath, blockedFolders);
+    const diskFiles = walkWorkspace(rootPath, blockedFolders, cancelled);
     const existingRows = db.prepare('SELECT rel_path, mtime_ms, size, sha256 FROM files').all();
     const existingMap = new Map(existingRows.map(r => [r.rel_path, r]));
     const seenPaths = new Set();
@@ -276,13 +279,14 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
     db.exec('BEGIN');
     try {
       for (const file of diskFiles) {
+        if (cancelled?.()) throw new Error('Search cancelled.');
         seenPaths.add(file.rel);
         const prev = existingMap.get(file.rel);
         if (prev && prev.mtime_ms === file.mtimeMs && prev.size === file.size) continue;
 
         let buf;
-        try { buf = readFileSync(file.full); } catch { continue; }
-        if (buf.includes(0)) continue; // skip binary files disguised with text extensions
+        try { buf = readFileSync(file.full); } catch { seenPaths.delete(file.rel); diskFiles.partial = true; continue; }
+        if (buf.includes(0)) { seenPaths.delete(file.rel); continue; } // skip binary files disguised with text extensions
         const sha = createHash('sha256').update(buf).digest('hex').slice(0, 24);
         if (prev && prev.sha256 === sha) {
           stmtUpsertFile.run(file.rel, file.mtimeMs, file.size, sha);
@@ -318,19 +322,23 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
       throw err;
     }
 
+    handle.policy = policy;
+    handle.partial = !!diskFiles.partial;
     handle.lastSyncMs = Date.now();
     const totalChunks = Number(db.prepare('SELECT COUNT(*) AS c FROM chunks').get()?.c ?? 0);
-    return { indexedFiles: diskFiles.length, updatedFiles, totalChunks };
+    return { indexedFiles: seenPaths.size, updatedFiles, totalChunks, partial: handle.partial };
   }
 
-  function searchWorkspace({ workspacePath, query, pathFilter = null, limit = 6, blockedFolders = [] }) {
+  function searchWorkspace({ workspacePath, query, pathFilter = null, limit = 6, blockedFolders = [], cancelled }) {
     const trimmed = String(query ?? '').trim();
     if (!trimmed) throw new Error('Enter a search query for workspace_search.');
     const rootPath = resolve(workspacePath);
     if (isBlockedPath(rootPath, blockedFolders)) {
       throw new Error('This folder is blocked in Settings → Tools.');
     }
-    const stats = syncWorkspace(rootPath, { blockedFolders });
+    if (!existsSync(rootPath)) throw new Error('The workspace folder is missing.');
+    if (cancelled?.()) throw new Error('Search cancelled.');
+    const stats = syncWorkspace(rootPath, { blockedFolders, cancelled });
     const { db } = openWorkspaceDb(rootPath);
     const maxOut = Math.max(1, Math.min(20, Number(limit) || 6));
     const filterNorm = pathFilter ? String(pathFilter).replace(/\\/g, '/').toLowerCase() : null;
@@ -385,6 +393,7 @@ export function createWorkspaceIndexManager({ dataDir, maxOpenDbs = 4 }) {
     const qVec = embedTextInt8(trimmed);
     const vecRanked = validChunks
       .map(ch => {
+        if (cancelled?.()) throw new Error('Search cancelled.');
         const cVec = new Int8Array(ch.embedding.buffer, ch.embedding.byteOffset, Math.min(VECTOR_DIM, ch.embedding.byteLength));
         const sim = cVec.length === VECTOR_DIM ? cosineInt8(qVec, cVec) : 0;
         return { id: ch.id, sim };

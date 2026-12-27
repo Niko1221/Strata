@@ -13,14 +13,16 @@ import { resolvePython, shellPrefix } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
 import { workspaceBases } from './model-directory-default.mjs';
-import { createTaskService, validateTask } from './tasks.mjs';
+import { createTaskService, nextRun, validateTask } from './tasks.mjs';
 import { createAgentTaskRunner } from './agent/task-run.mjs';
 import { migrateSetup } from './setup.mjs';
 import { skillEdit } from './skill-edits.mjs';
-import { SKILLS_REMOVED, archiveSkillFolder, materializeSkills, parseSkillFile, safeWorkspaceDirName, skillSlug, syncScopedSkills, writeCreatedSkill } from './skill-files.mjs';
+import { SKILLS_REMOVED, archiveSkillFolder, folderSkill, materializeSkills, safeWorkspaceDirName, skillSlug, syncScopedSkills, writeCreatedSkill } from './skill-files.mjs';
 import { resolveTurnContext } from './turn-context.mjs';
+import { skillImports } from './skill-import.mjs';
 import { systemFonts } from './fonts.mjs';
 import { tuningDir } from './platform-paths.mjs';
+import { chatLifecycle } from './agent/chat-lifecycle.mjs';
 import { createAgentBridge, plainTurnFailure } from './agent/agent-bridge.mjs';
 import { contextOptimizerSettings, probeContextOptimizer, savedContextOptimizer } from './agent/context-optimizer.mjs';
 import { agentWindowVerdict, agentWindowNote } from './agent/agent-window.mjs';
@@ -32,8 +34,9 @@ import { findBrowser, findPlaywrightMcp } from './agent/browser-probe.mjs';
 import { createVisualBrowserManager } from './visual-browser.mjs';
 import { executeVisualBrowserTool, shouldUseVisualBrowser } from './visual-browser-tools.mjs';
 import { runVisualBrowserTurn } from './visual-agent-loop.mjs';
+import { agentHistory } from './agent/handoff.mjs';
 import { createCognitiveMemoryStore, memoryToolResult } from './cognitive-memory.mjs';
-import { createWorkspaceIndexManager } from './workspace-index.mjs';
+import { projectSearch } from './project-search.mjs';
 import { buildTitleMessages, cleanGeneratedTitle } from './chat-title.mjs';
 import { hy41EffortWord } from './hy4.mjs';
 /**
@@ -47,7 +50,7 @@ import { hy41EffortWord } from './hy4.mjs';
  */
 import http from 'node:http';
 import { homedir } from 'node:os';
-import { statfsSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { statfsSync, lstatSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
@@ -62,7 +65,10 @@ import * as monitor from './monitor.mjs';
 import * as serving from './serving.mjs';
 import { createRequestGuard } from './request-guard.mjs';
 import * as store from './store.mjs';
-import { createChatStore, drainChatStore, storeFailure, validChatId } from './chat-store.mjs';
+import { createChatRecovery } from './chat-recovery.mjs';
+import { libraryStartup } from './chat-startup.mjs';
+import { openChatStore } from './chat-library.mjs';
+import { drainChatStore, storeFailure, validChatId } from './chat-store.mjs';
 import { busyHelper, createHelperRecords, recordFor, validHelperId } from './chat-helper-records.mjs';
 import { makePrivateDir } from './private-file.mjs';
 import * as supervisor from './supervisor.mjs';
@@ -79,14 +85,14 @@ import { selectSkills, withSkills, historyWithSkills } from './skill-selection.m
 import { createModelProviders } from './model-providers.mjs';
 import { createForkTimeskip } from './timeskip-fork.mjs';
 import { prepareOversized } from './oversize.mjs';
-import { createChatFolders, chatRootOf, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, withAttachments } from './chat-files.mjs';
+import { createChatFolders, openFile, resolveChatFile, previewFile, rawFile, fileResponseHeaders, createAttachments, stagedPdfs, withAttachments } from './chat-files.mjs';
 import { createUserRules, rulesFile } from './user-rules.mjs';
 import { createLlmProxy, samplingFromExpert } from './agent/llm-shape.mjs';
 import { isLing32Instance, ling32EffortWord } from './ling32.mjs';
 import { isQwen4Instance, qwen4EffortWord } from './qwen4.mjs';
-import { isNemochonkInstance, nemochonkEffortWord } from './nemochonk.mjs';
 import { isGlimmerInstance, glimmerEffortWord } from './glimmer.mjs';
 import { isDsv41Instance, dsv41EffortWord } from './dsv41.mjs';
+import { isNemochonkInstance, nemochonkEffortWord } from './nemochonk.mjs';
 import { checkUpdates, checkComponentUpdates, engineFirstRun } from './updates.mjs';
 import { plainNoModel } from './no-model-text.mjs';
 import { createAppUi } from './app-ui.mjs';
@@ -94,21 +100,21 @@ import { appVersionFrom, appVersionToShow } from './app-version.mjs';
 import { createImageModels } from './image-models.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
+import { createUpdateReview, updateBusy } from './update-review.mjs';
 import { createDownloads } from './downloads.mjs';
-import { nativeUnloadPlan } from './storage-check.mjs';
+import { nativeUnloadPlan, sameInstances, instancesChanged } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
 import { createShellNotifier, DEFAULT_PORT, parsePortNotice, readShellPrefs, writeShellPrefs } from './shell-prefs.mjs';
 import { findControl, createControl, componentsDirectory } from './control-runtime.mjs';
-import { listEngines, changeEngine } from './engine-library.mjs';
+import { createEngineLibrary } from './engine-library.mjs';
 import { forbidden as acquisitionForbidden } from './acquisition.mjs';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { nativeGateway } from './native-gateway.mjs';
 import { nativeModelEntries } from './native-models.mjs';
 import { proxyCompletion } from './inference.mjs';
 import { apiPath } from './api-paths.mjs';
 import { appHostAnswers, findFreePort, listenProblem } from './ports.mjs';
-import { copyTree } from './copy-tree.mjs';
 import { validateChatImages } from './chat-images.mjs';
 import { createTimeSkip, measureFolder, timeskipRevisionMessage, imageTypeOf, forgetTrial } from './timeskip.mjs';
 
@@ -169,8 +175,43 @@ const resolveWorkspaceId = ws => {
   return hit?.id ?? null;
 };
 
-/** The chats, as files in the profile's data folder (chat-store.mjs). */
-const chatStore = createChatStore({ dir: store.DATA_DIR, privateDir: makePrivateDir, resolveWorkspaceId });
+// A single worker owns the profile, including migration and rollback.
+const server = http.createServer();
+server.on('error', error => {
+  if (server.listening) { console.error(`[strata] ${error.message}`); return; }
+  // a taken or Windows-reserved port: one plain sentence instead of a stack trace
+  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
+  if (error?.code === 'EADDRINUSE') {
+    // #8819: the port is held by an App Host an earlier session left behind. It answers /api/health like a healthy host: leave it running and exit 0, and the shell
+    // that started this process attaches to it (desktop start_host) instead of showing "START FAILED". Anything else on the port stays the failure it was.
+    void appHostAnswers(PORT, HOST).then(answers => {
+      if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
+      process.exit(answers ? 0 : 1);
+    });
+    return;
+  }
+  process.exit(1);
+});
+const startup = libraryStartup(server, { port: PORT, host: HOST, packaged: process.env.STRATA_PACKAGED === '1' });
+async function openLibrary() {
+  for (;;) {
+    try {
+      return await openChatStore({
+        dir: store.DATA_DIR, privateDir: makePrivateDir,
+        progress: status => startup.progress(status),
+        onSaved: (id, session) => chatRecovery.saved(id, session),
+      });
+    } catch (e) {
+      if (e.code === 'chat-busy' && await appHostAnswers(PORT, HOST)) {
+        console.info('[strata] A Strata host already answers on port ' + PORT + '.');
+        process.exit(0);
+      }
+      await startup.retry(e);
+    }
+  }
+}
+const chatStore = await openLibrary();
+const chatRecovery = createChatRecovery(chatStore.root);
 const inFlightChatSaves = new Set();
 const trackChatSave = fn => {
   const p = Promise.resolve().then(fn);
@@ -194,12 +235,13 @@ function appVersion() { return appVersionFrom({ env: process.env, here: HERE });
 const appUpdater = appUi.updater;
 const shellNotifier = createShellNotifier();
 /** What the page needs for the desktop settings: whether this is the desktop app, the port in use, the saved choices and a busy-port notice. */
-function shellState() {
+async function shellState() {
   const saved = readShellPrefs();
-  const desktop = !!shellNotifier;
+  const desktop = !!shellNotifier || appUi.mode === 'window';
+  const tray = desktop && (await appUi.tray()).available === true;
   return {
     desktop,
-    tray: desktop && process.platform !== 'linux',
+    tray, menuBar: process.platform === 'darwin', minimize: saved.minimize ?? true,
     platform: process.platform,
     port: PORT, defaultPort: DEFAULT_PORT,
     pinnedPort: saved.port || null, minimizeToTray: saved.tray,
@@ -230,6 +272,8 @@ if (control) {
 }
 const fileDownloads=createDownloads({control});
 const native=createNativeControl({control,apiKey:()=>store.get().serving?.apiKey??null,beforeUpdate:()=>agent.prepareForUpdate(),afterUpdate:()=>agent.resumeAfterUpdate(),ready:bundledEngine,appUpdater,hardwareProbe:()=>(hardware.cachedHardware()?.gpus??[]).map((g,n)=>({index:g.index??n,vram_gb:g.vramGb})),directory:store.DATA_DIR,modelsDirectory:()=>store.MODELS_DIR,nativeDataDirectory:store.nativeDataDirectory,beforeLoad:async()=>{if(models.REAL&&models.library().loaded){if(serving.state().requests.some(r=>runtimeModels.state().instances.some(i=>i.id===r.instanceId)&&["queued","generating"].includes(r.state)))throw new Error("Finish requests before switching engines.");await models.unload();runtimeState();}},requests:()=>serving.state().requests,changed:value=>hub.send('native',value)});
+const engineLibrary = createEngineLibrary({ control, native, otherWork: () =>
+  agent.runningTurns().length > 0 || serving.state().requests.some(r => ['queued', 'generating'].includes(r.state)) });
 /* The agent: chats become DeepSeek Harness sessions when that component is installed. It is a separate
    pinned component (STRATA_HARNESS_DIR), not part of this host, so its absence is a visible capability
    state and the chat falls back to the direct path with a notice, never silently to another model. */
@@ -265,27 +309,50 @@ const activeVisualTurns = new Map();
 const visualBrowser = createVisualBrowserManager({
   hostPort: () => PORT,
   forbiddenPorts: () => [
-    ...native.readyInstances().map(i => Number(i.port)).filter(Number.isFinite),
+    ...native.reservedPorts().map(Number).filter(Number.isFinite),
     ...(shellBridgePort ? [shellBridgePort] : []),
   ],
   publish: view => hub.send('browser-view', view),
   isSessionActive: sid => activeVisualTurns.has(sid) || agent.isRunning(sid),
 });
+const validTurnId = id => typeof id === 'string' && /^[A-Za-z0-9._:-]{1,160}$/.test(id);
 const cognitiveMemoryToken = randomBytes(32).toString('hex');
 const cognitiveMemoryStore = createCognitiveMemoryStore({ dataDir: store.DATA_DIR });
-const workspaceIndexManager = createWorkspaceIndexManager({ dataDir: store.DATA_DIR });
+const workspaceIndexManager = projectSearch(store.DATA_DIR);
 
-function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPACE) {
-  const wsPath = typeof args.workspace_path === 'string' && args.workspace_path.trim() ? args.workspace_path.trim() : fallbackWorkspace;
+/**
+ * The chat a call of the app's own tool servers belongs to. A call from the Harness names its exact tool event (strata-session-context.mjs) and is taken once, with the
+ * arguments the person approved. A call that names no event is answered only when there is no doubt which chat it is (turn-context.mjs), and never changes a saved memory.
+ */
+async function toolTurn(body, tool) {
+  if (body.origin) {
+    const turn = await agent.claimTool(body.origin, tool);
+    return turn ? { ok: true, ...turn } : { ok: false, code: 'stale-turn', error: 'This action no longer has a matching chat turn.' };
+  }
+  if (/^mcp__strata-memory__memory_(?:remember|forget)$/.test(tool)) return { ok: false, code: 'stale-turn', error: 'A saved memory changes only from the chat that asked for it.' };
+  const memory = tool.startsWith('mcp__strata-memory__');
+  const ctx = resolveTurnContext({
+    activeTurns: activeVisualTurns,
+    sessionId: body.sessionId,
+    workspacePath: body.workspacePath,
+    ...(memory ? { explicitWorkspace: body.args?.workspace_path } : {}),
+    chatIdOfSession: sid => agent.chatIdOfSession(sid),
+    workingFolderOf: cid => chatRoot(cid),
+    fallbackWorkspace: WORKSPACE,
+    allowWorkspaceOnly: memory,
+  });
+  return ctx.ok ? ctx : { ...ctx, code: 'ambiguous-chat' };
+}
+
+async function executeCognitiveMemoryTool(name, args = {}, wsPath) {
+  if (!wsPath || (args.workspace_path && resolve(String(args.workspace_path)) !== resolve(wsPath))) {
+    throw new Error('Memory and search are limited to the folder of this chat.');
+  }
   if (name === 'memory_remember') {
+    if (args.scope && args.scope !== 'workspace') throw new Error('Only workspace rules can be saved here.');
     const out = cognitiveMemoryStore.remember({
-      title: args.title,
-      content: args.content,
-      kind: args.kind ?? 'convention',
-      scope: args.scope ?? (wsPath ? 'workspace' : 'global'),
-      workspacePath: wsPath,
-      citedFiles: Array.isArray(args.cited_files) ? args.cited_files : [],
-      source: 'tool',
+      title: args.title, content: args.content, kind: args.kind ?? 'convention',
+      workspacePath: wsPath, source: 'approved-tool',
     });
     return memoryToolResult(out);
   }
@@ -303,31 +370,35 @@ function executeCognitiveMemoryTool(name, args = {}, fallbackWorkspace = WORKSPA
   if (name === 'memory_list') {
     const items = cognitiveMemoryStore.list({ workspacePath: wsPath, limit: args.limit ?? 20 });
     if (!items.length) return { text: 'No saved memories in this workspace or global scope.' };
-    return { text: items.map(m => `[${m.id}] (${m.kind}, ${m.scope}) ${m.title}: ${m.content}`).join('\n') };
+    return { text: items.map(m => `[${m.id}] (${m.kind}, ${m.scope}, updated_at=${m.updatedAt}) ${m.title}: ${m.content}`).join('\n') };
   }
   if (name === 'memory_forget') {
-    const res = cognitiveMemoryStore.forget({ id: args.id ?? null, query: args.query ?? null, workspacePath: wsPath });
+    if (!args.id || !args.updated_at || !args.content) throw new Error('Review the exact workspace rule before removing it.');
+    const res = cognitiveMemoryStore.forget({ id: args.id ?? null, expectedUpdate: args.updated_at, expectedContent: args.content, workspacePath: wsPath });
     return { text: res.removed ? `Removed memory ${res.ids.join(', ')}.` : 'No matching memory found to remove.' };
   }
   if (name === 'workspace_search') {
     const blockedFolders = agentTools.profileView().blockedFolders ?? [];
-    const { stats, results } = workspaceIndexManager.searchWorkspace({
+    const { stats, results } = await workspaceIndexManager.searchWorkspace({
       workspacePath: wsPath,
       query: args.query,
       pathFilter: args.path_filter ?? null,
       limit: args.limit ?? 6,
       blockedFolders,
     });
+    const coverage = stats.partial ? ' Some paths were unreadable or exceeded the index limits.' : '';
     if (!results.length) {
-      return { text: `No matching code excerpts in ${stats.indexedFiles} indexed files.` };
+      return { text: `No matching code excerpts in ${stats.indexedFiles} indexed files.${coverage}` };
     }
     const formatted = results.map((r, idx) => `[#${idx + 1}] ${r.header} (score ${r.score})\n${r.snippet}`).join('\n\n---\n\n');
-    return { text: `Found ${results.length} hybrid match(es) across ${stats.indexedFiles} indexed files:\n\n${formatted}` };
+    return { text: `Found ${results.length} hybrid match(es) across ${stats.indexedFiles} indexed files.${coverage}\n\n${formatted}` };
   }
   throw new Error(`Unknown Strata memory tool: ${name}`);
 }
 
+let lifecycle;
 const agent = createAgentBridge({
+  lifecycle: () => lifecycle,
   contextOptimizer: optimizerSettings,
   tools: () => agentTools.profileView(),
   skillsDir: () => AGENT_SKILLS,
@@ -464,9 +535,38 @@ const AGENT_SKILLS = join(store.DATA_DIR, 'agent', 'skills-live');
 const AGENT_WORKSPACE_SKILLS = join(store.DATA_DIR, 'agent', 'skills-workspaces');
 /** Skill id -> the folder a written or added skill lives in, so the files beside its SKILL.md go to the agent too (#6245). Kept here, not on the
  *  skill, which the page receives. */
-const skillFolders = new Map();
+let skillFolders = new Map();
+const workspaceImports = skillImports(WORKSPACE, requireUnusedSkillId);
 
-function skills() {
+function readSkillFolder(full, source) {
+  const name = basename(full);
+  const md = join(full, 'SKILL.md');
+  const info = lstatSync(md, { throwIfNoEntry: false });
+  if (!info?.isFile()) return null;
+  return {
+    id: (source === 'created' ? 'my-' : 'ws-') + name,
+    ...folderSkill(name, readFileSync(md, 'utf8'), source),
+    source,
+    enabled: source === 'created', // Never enable an unreviewed workspace folder on discovery.
+    sizeKb: Number(Math.max(0.1, info.size / 1024).toFixed(1)),
+  };
+}
+
+function withSkillSettings(skill, preferences, edit, previous) {
+  const original = skill.originalBody ?? skill.body;
+  const row = {
+    ...skill, ...edit,
+    enabled: preferences?.enabled ?? skill.enabled,
+    onlyIn: preferences?.onlyIn ?? null,
+    useCount: previous?.useCount ?? 0,
+    lastUsedAt: previous?.lastUsedAt ?? null,
+  };
+  if (row.source === 'workspace' && row.body !== original) row.originalBody = original;
+  else delete row.originalBody;
+  return row;
+}
+
+function skills(previous) {
   const bundled = [
     {
       id: 'commit-messages',
@@ -542,43 +642,77 @@ for the choice being made.`,
   // Two places hold skills a person brought or wrote: the app's own folder (written in the Skills page) and the workspace's skills folder (added
   // with "Add skill"). Both are plain `<name>/SKILL.md` folders; the frontmatter (name, description) is optional.
   const extra = [];
-  skillFolders.clear();
-  for (const [dir, source, prefix] of [[CREATED_SKILLS, 'created', 'my-'], [join(WORKSPACE, 'skills'), 'workspace', 'ws-']]) {
-    if (!existsSync(dir) || !statSync(dir).isDirectory()) continue;
-    for (const name of readdirSync(dir)) {
-      const full = join(dir, name);
-      try { if (!statSync(full).isDirectory()) continue; } catch { continue; }
-      let text = '', sizeKb = 1;
-      const md = join(full, 'SKILL.md');
-      try { text = readFileSync(md, 'utf8'); sizeKb = Math.max(0.1, statSync(md).size / 1024); } catch { /* a folder with no SKILL.md is listed but has nothing to show */ }
-      const parsed = parseSkillFile(text);
-      skillFolders.set(`${prefix}${name}`, full);
-      extra.push({
-        id: `${prefix}${name}`,
-        name: parsed.title ?? name.replace(/-/g, ' ').replace(/^./, c => c.toUpperCase()),
-        description: parsed.description ?? (source === 'created' ? 'A skill you wrote.' : `Workspace skill loaded from ${name}/SKILL.md`),
-        source,
-        enabled: true,
-        triggers: [name.replace(/-/g, ' ')],
-        body: parsed.body,
-        sizeKb: Number(sizeKb.toFixed(1)),
-      });
+  const folders = new Map();
+  for (const [dir, source] of [[CREATED_SKILLS, 'created'], [join(WORKSPACE, 'skills'), 'workspace']]) {
+    try {
+      if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const full = join(dir, entry.name);
+        const skill = readSkillFolder(full, source);
+        if (!skill) continue;
+        folders.set(skill.id, full);
+        extra.push(skill);
+      }
+    } catch (e) {
+      // An unreadable folder must not prevent startup. On refresh report the failure and retain the prior list.
+      if (previous) throw e;
+      console.warn('skills · could not read the skills folder:', e.message);
     }
   }
-  const removed = new Set(Array.isArray(store.get().removedSkills) ? store.get().removedSkills : []);
-  return [...bundled.filter(s => !removed.has(s.id)), ...extra].map(s => ({ ...s, ...store.get().skillEdits?.[s.id] }));
+  skillFolders = folders;
+  const saved = store.get();
+  const known = new Map(previous?.map(s => [s.id, s]));
+  const removed = new Set(Array.isArray(saved.removedSkills) ? saved.removedSkills : []);
+  return [...bundled.filter(s => !removed.has(s.id)), ...extra].map(s =>
+    withSkillSettings(s, saved.skillPreferences?.[s.id], saved.skillEdits?.[s.id], known.get(s.id)));
 }
 
-let skillState = skills().map((s) => ({
-  ...s,
-  // `enabled` is the standing answer; `onlyIn` narrows it to one workspace.
-  // A skill written for one project is noise in another, and a plain on/off
-  // switch cannot express "here but not there".
-  enabled: store.get().skillPreferences?.[s.id]?.enabled ?? s.enabled,
-  onlyIn: store.get().skillPreferences?.[s.id]?.onlyIn ?? null,
-  useCount: 0,
-  lastUsedAt: null,
-}));
+let skillState = skills();
+
+function skillPreferences(body, current) {
+  const enabled = body.enabled === undefined ? current.enabled : body.enabled;
+  const onlyIn = body.onlyIn === undefined ? current.onlyIn ?? null : body.onlyIn;
+  if (typeof enabled !== 'boolean') throw new Error('Choose whether to enable the skill.');
+  if (onlyIn !== null && onlyIn !== current.onlyIn && !workspaces.some(w => w.id === onlyIn)) throw new Error('Choose an available workspace.');
+  return { enabled, onlyIn };
+}
+
+function saveSkillSettings(id, preferences, edit) {
+  const saved = store.get();
+  const skillEdits = { ...saved.skillEdits };
+  if (Object.keys(edit).length) skillEdits[id] = edit;
+  else delete skillEdits[id];
+  store.updatePersisted({ skillPreferences: { ...saved.skillPreferences, [id]: preferences }, skillEdits });
+}
+
+// Files can be moved or temporarily unavailable. Only a deliberate removal clears local edits and scope.
+function requireUnusedSkillId(id) {
+  const saved = store.get();
+  if (!saved.skillPreferences?.[id] && !Object.keys(saved.skillEdits?.[id] ?? {}).length) return;
+  const next = id.startsWith('ws-') ? 'Choose a different folder name' : 'Choose a different skill name';
+  throw Object.assign(new Error(`Strata has saved changes for “${id.slice(3)}”. ${next} or restore the original folder.`),
+    { code: 'skill-already-exists' });
+}
+
+// Called with the new folder exclusively reserved. Any read or settings failure rolls back the folder.
+// Avoid rescanning unrelated folders after committing a write: a failed read must never invite a second add.
+function saveNewSkill(id, preferences, edit) {
+  const created = id.startsWith('my-');
+  if (created) requireUnusedSkillId(id);
+  const full = join(created ? CREATED_SKILLS : join(WORKSPACE, 'skills'), id.slice(3));
+  const skill = readSkillFolder(full, created ? 'created' : 'workspace');
+  if (!skill) throw new Error('Could not read the new SKILL.md.');
+  const row = withSkillSettings(skill, preferences, edit);
+  saveSkillSettings(id, preferences, edit);
+  skillFolders.set(id, full);
+  skillState = [...skillState.filter(s => s.id !== id), row];
+}
+
+function publishSkills() {
+  syncAgentSkills();
+  hub.send('skills', skillState);
+}
 
 /**
  * Write global skills into `AGENT_SKILLS` and workspace-scoped (`onlyIn`) skills into their own isolated
@@ -669,10 +803,35 @@ runHousekeeping();
 const housekeepingTimer = setInterval(runHousekeeping, 6 * 3600_000);
 housekeepingTimer.unref?.();
 const chatFolders = createChatFolders({ file: join(store.DATA_DIR, 'chat-folders.json') });
+lifecycle = chatLifecycle({
+  dataDir: store.DATA_DIR, library: chatStore, agent,
+  async discard(id) {
+    await chatRecovery.discard(id);
+    chatFolders.clear(id);
+    chatAttachments.take(id);
+    helperRecords.forget(id);
+  },
+});
+await lifecycle.drain();
 /* The person's own rules for every answer (#5084): the AGENTS.md the Harness reads in agent mode, added to the plain chat paths' prompt too. */
 const userRules = createUserRules({ file: rulesFile(store.DATA_DIR) });
 /** Where a chat's files are: its chosen folder, else the folder its agent worked in, else the default workspace (chat-files.mjs). One source for every file route. */
-const chatRoot = chatId => chatRootOf({ chosen: chatFolders.get(chatId), used: agent.workingFolder?.(chatId), fallback: workspaces[0]?.path ?? WORKSPACE });
+function chatRoot(chatId, workspaceId, ignoreOverride = false) {
+  const saved = chatStore.summary(chatId);
+  if (saved?.trashedAt || chatStore.deleted(chatId)) throw new Error('Restore this conversation before using files.');
+  const chosen = !ignoreOverride && chatFolders.info(chatId);
+  if (chosen) {
+    if (!chosen.exists) throw new Error('The selected folder is missing. Choose another folder for this chat.');
+    return chosen.path;
+  }
+  const key = saved?.workspace || workspaceId || 'root';
+  const exact = workspaces.filter(w => w.path === key || w.id === key);
+  const known = exact.length ? exact : workspaces.filter(w => w.aliases?.includes(key));
+  const folder = known.length === 1 && known[0];
+  if (!folder || (workspaceId && folder.id !== workspaceId) || !statSync(folder.path, { throwIfNoEntry: false })?.isDirectory())
+    throw new Error('The workspace changed or is unavailable. Choose a folder for this chat. Your draft is kept.');
+  return folder.path;
+}
 
 function saveWorkspaces() {
   try {
@@ -733,10 +892,10 @@ function clientName(req) {
   return 'Local client';
 }
 
-async function runRemoteTurn({ selection, message, history, images = [], thinking, onFrame, signal, workspaceId }) {
+async function runRemoteTurn({ selection, clientRequestId, message, history, images = [], thinking, onFrame, signal, workspaceId }) {
   const controller = new AbortController();
   const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  let entry;
+  let entry, bound = false;
   const started = Date.now();
   try {
     const { connection, model } = modelProviders.resolve(selection);
@@ -745,7 +904,7 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
     entry = serving.open({ client: 'Strata chat', endpoint: connection.protocol === 'anthropic' ? '/messages' : connection.protocol === 'openai-responses' ? '/responses' : '/chat/completions', model: `${connection.name} · ${model.name}`, cancel: () => controller.abort(new DOMException('Cancelled by the user', 'AbortError')) });
     serving.mark(entry.id, { state: 'generating' });
     const result = await modelProviders.stream({ selection, message: withSkills(skillState, message, workspaceId), history: historyWithSkills(skillState, history, workspaceId), images, thinking, signal: requestSignal, systemPrompt: ['You are Strata, a helpful assistant. Answer clearly. Do not claim to have read files or performed actions unless their results are included in the conversation.', userRules.promptBlock()].filter(Boolean).join('\n\n'), onFrame: frame => {
-      if (frame.type === 'start') noteSkillUse(appliedSkills);
+      if (frame.type === 'start') { bound = true; noteSkillUse(appliedSkills); }
       if (frame.type === 'done') serving.mark(entry.id, { tokensIn: frame.tokensIn, tokensOut: frame.tokensOut, usageSource: frame.usageSource });
       onFrame({ ...frame, requestId: entry.id, model: model.name, contextMax: effectiveContext(model, visionProbe.knownContext(connection, model.id)) ?? model.contextMax, remoteModel: true, ...(frame.type === 'start' ? { skills: appliedSkills.map(s => s.name) } : {}) });
     } });
@@ -756,26 +915,23 @@ async function runRemoteTurn({ selection, message, history, images = [], thinkin
     const refusedPicture = images.length && /HTTP [45]\d\d/.test(String(err.message)) ? ' If this model does not read pictures, turn off "Read pictures with this model" in Settings → Models (edit this connection), or choose a model that does.' : '';
     const message = requestSignal.aborted ? 'Request cancelled. Partial output is preserved.' : err.name === 'TimeoutError' ? 'The model API timed out. Try again.' : err.message + refusedPicture;
     if (entry) serving.finish(entry.id, { durationMs: Date.now() - started, error: message });
-    onFrame({ type: 'error', message, requestId: entry?.id });
+    // The renderer only adopts Serving's id on start. A refused connection
+    // fails before that handshake and still belongs to the original request.
+    const unavailable = !requestSignal.aborted && (err.code === 'remote-unavailable' || err.name === 'TimeoutError');
+    onFrame({ type: 'error', message, requestId: bound ? entry.id : clientRequestId, interrupted: bound,
+      ...(unavailable ? { code: 'remote-unavailable' } : {}) });
     return { error: message };
   }
 }
 
 /** One agent turn for a chat, streamed to the caller as the NDJSON frames the chat already renders. */
-async function runAgentTurn({ res, controller, chatId, body, message, workspaceId, images = [] }) {
-  const seenTools = [];
-  let assistantText = '';
+async function runAgentTurn({ res, controller, chatId, body, message, workspaceId, images = [], journal, admission }) {
+  const requestId = body.requestId;
   const write = frame => {
-    if (frame?.type === 'agent-tool' && frame.tool) {
-      const idx = seenTools.findIndex(t => t.id === frame.tool.id);
-      if (idx >= 0) seenTools[idx] = frame.tool;
-      else seenTools.push(frame.tool);
-    } else if (frame?.type === 'delta' && typeof frame.text === 'string') {
-      assistantText += frame.text;
-    }
+    journal?.frame(frame);
     if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`);
   };
-  const cwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
+  const cwd = chatRoot(chatId, workspaceId);
   const effectiveWorkspaceId = workspaceId || 'root';
   const rawUserMessage = message;
   let choice, instance = null;
@@ -790,23 +946,21 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     catch (e) { write({ type: 'error', message: plainNoModel(e.message) }); return null; }
     choice = { instanceId: instance.id };
   }
+  if (!admission.proceed()) {
+    write({ type: 'done', requestId, finishReason: 'aborted', cancelled: true, usageSource: 'unavailable' });
+    return;
+  }
   const started = Date.now();
   // A turn the engine is serving must be visible to the rest of the host (Serving, unload guards).
-  const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: instance.gpus.map(String), cancel: () => { void agent.stop(chatId); } }) : null;
+  const entry = instance ? serving.open({ client: 'Strata chat', endpoint: '/agent', model: instance.apiModelId, instanceId: instance.id, gpuIds: instance.gpus.map(String), cancel: () => { void agent.stop(chatId, { requestId }); } }) : null;
   if (entry) serving.mark(entry.id, { state: 'generating' });
   const settle = (tokensOut, error) => {
     if (entry) serving.finish(entry.id, { tokensOut, durationMs: Date.now() - started, ...(error ? { error } : {}) });
-    if (!error && !controller.signal.aborted && process.env.STRATA_AGENT_MEMORY !== '0') {
-      setImmediate(() => {
-        try {
-          cognitiveMemoryStore.consolidateTurn({ userMessage: rawUserMessage, assistantAnswer: assistantText, tools: seenTools, workspacePath: cwd });
-        } catch { /* consolidation is best-effort */ }
-      });
-    }
   };
   try {
     // "/goal ..." is the Harness's goal command (set, show, pause, resume, clear); everything else is a message.
-    const attached = chatAttachments.take(chatId);
+    const selected = body.stagedPdfs ? stagedPdfs(chatRoot(chatId), body.stagedPdfs) : [];
+    const attached = [...new Set([...selected, ...chatAttachments.take(chatId)])];
     if (attached.length && !/^\//.test(message.trim())) message = withAttachments(message, attached);
     // Per-chat workspace-scoped skills: injected for THIS chat only without mutating shared AGENT_SKILLS on disk.
     const wsScopedSkills = skillState.filter(s => s.enabled && s.onlyIn === effectiveWorkspaceId && typeof s.body === 'string' && s.body.trim());
@@ -826,13 +980,14 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
         }
       }
     }
+    let memoriesUsed;
     // Cache-safe cross-session recall: attach standing conventions & relevant memories to Turn 1's user message, never mutating the root system prompt.
     if (process.env.STRATA_AGENT_MEMORY !== '0' && !/^\//.test(message.trim()) && !message.startsWith('SCRIPT:') && !agent.sessionOf(chatId)) {
       try {
         const recalled = cognitiveMemoryStore.recallForFirstTurn({ message: rawUserMessage, workspacePath: cwd });
         if (recalled.block) {
           message = `${message}\n\n${recalled.block}`;
-          write({ type: 'memories-used', memories: recalled.memories });
+          memoriesUsed = recalled.memories;
         }
       } catch { /* recall never blocks a turn */ }
     }
@@ -841,12 +996,23 @@ async function runAgentTurn({ res, controller, chatId, body, message, workspaceI
     const researchLine = /^\/research(?:\s+([\s\S]*))?$/i.exec(message.trim());
     // "/compact" summarises the older messages of this chat now (it used to go to the model as text, which answered it as a question).
     const compactLine = /^\/compact\s*$/i.test(message.trim());
-    const turnOptions = { chatId, message, workspacePath: cwd, choice, images, mode: typeof body.mode === 'string' ? body.mode : null, thinking: typeof body.thinking === 'string' ? body.thinking : null, thinkingBudget: Number.isFinite(body.thinkingBudget) ? body.thinkingBudget : 0, history: Array.isArray(body.history) ? body.history : [], onFrame: write, signal: controller.signal };
-    const result = typeof body.planId === 'string' && body.message === '/plan start' ? await agent.planGoal({ ...turnOptions, planId: body.planId })
+    const turnOptions = {
+      chatId, requestId, message, workspacePath: cwd, choice, images, admission,
+      mode: typeof body.mode === 'string' ? body.mode : null,
+      thinking: typeof body.thinking === 'string' ? body.thinking : null,
+      thinkingBudget: Number.isFinite(body.thinkingBudget) ? body.thinkingBudget : 0,
+      memoriesUsed, ...agentHistory(body),
+      onFrame: write, onDetachedFrame: journal?.frame, signal: controller.signal,
+    };
+    const startPlan = typeof body.planId === 'string' && body.message === '/plan start';
+    if (startPlan && body.planRevision && body.planRevision !== agent.planState(chatId)?.updatedAt)
+      throw new Error('This plan changed. Review the latest version in this chat.');
+    const result = startPlan ? await agent.planGoal({ ...turnOptions, planId: body.planId })
       : compactLine ? await agent.compactCommand(turnOptions)
       : researchLine ? await agent.researchCommand({ ...turnOptions, line: researchLine[1] ?? '' })
       : planLine ? await agent.planCommand({ ...turnOptions, line: planLine[1] ?? '' })
       : goalLine ? await agent.goalCommand({ ...turnOptions, line: goalLine[1] ?? '' }) : await agent.runTurn(turnOptions);
+    admission?.finishCommand(result?.error ? 'interrupted' : 'completed');
     if (result?.detached) void result.ended.then(r => settle(r?.tokensOut ?? null, r?.failure ? 'The agent turn failed.' : undefined), () => settle(null));
     else settle(result?.tokensOut ?? null, result?.error ? 'The agent turn failed.' : undefined);
     return result;
@@ -866,12 +1032,12 @@ function agentWindowNoteFor(body) {
   const verdict = agentWindowVerdict(window);
   return verdict.ok ? null : agentWindowNote(verdict);
 }
-async function runTurn({ message, history = [], onFrame, signal, client, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0 }) {
-  if (remoteModel) return runRemoteTurn({ selection: remoteModel, message, history, images, thinking, onFrame, signal, workspaceId });
+async function runTurn({ message, history = [], onFrame, signal, client, clientRequestId, workspaceId = null, sessionId = null, remoteModel = null, runtimeModelId = undefined, nativeModelId, images=[], useTools=false, thinking='medium', thinkingBudget=0 }) {
+  if (remoteModel) return runRemoteTurn({ selection: remoteModel, clientRequestId, message, history, images, thinking, onFrame, signal, workspaceId });
   if(native.hasLive()||nativeModelId){
     let instance;try{instance=native.resolveInstance(nativeModelId??native.state().defaultId);}catch(e){const message=plainNoModel(e.message);onFrame({type:'error',message});return {error:message};}const started=Date.now(),cancel=new AbortController();
     const entry=serving.open({client:client??'Strata chat',endpoint:'/chat/completions',model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>cancel.abort()});
-    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy41Local=instance.arch==='hy4-flash'||/^hy4\.1-flash/i.test(String(instance.model??instance.apiModelId??''));const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance),nemoLocal=isNemochonkInstance(instance),glimmerLocal=isGlimmerInstance(instance),dsv41Local=isDsv41Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):dsv41Local?dsv41EffortWord(thinkKey):nemoLocal?nemochonkEffortWord(thinkKey):glimmerLocal?glimmerEffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy41Local?hy41EffortWord(thinkKey,instance):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id});return {error:e.message};}
+    try{serving.mark(entry.id,{state:'generating'});const applied=selectSkills(skillState,message,workspaceId);const hy41Local=instance.arch==='hy4-flash'||/^hy4\.1-flash/i.test(String(instance.model??instance.apiModelId??''));const hy4Local=instance.arch==='hy4flash'||/^hy4-flash/i.test(String(instance.model??instance.apiModelId??''));const inklingLocal=instance.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(instance.model??instance.apiModelId??''));const lingLocal=isLing32Instance(instance),q4Local=isQwen4Instance(instance),nemoLocal=isNemochonkInstance(instance),glimmerLocal=isGlimmerInstance(instance),dsv41Local=isDsv41Instance(instance);const thinkKey=String(thinking).toLowerCase();const effortWord=q4Local?qwen4EffortWord(thinkKey):dsv41Local?dsv41EffortWord(thinkKey):nemoLocal?nemochonkEffortWord(thinkKey):glimmerLocal?glimmerEffortWord(thinkKey):lingLocal?ling32EffortWord(thinkKey):hy41Local?hy41EffortWord(thinkKey,instance):hy4Local?(thinkKey==='xhigh'?'max':({off:'none',minimal:'high',low:'high',medium:'high',high:'high',max:'max'}[String(thinking).toLowerCase()]??'high')):inklingLocal?({off:'none',xhigh:'max',minimal:'minimal'}[thinkKey]??thinkKey):({off:'none',max:'high'}[String(thinking).toLowerCase()]??(thinkKey==='xhigh'?'high':thinkKey));const result=await proxyCompletion({baseUrl:`http://127.0.0.1:${instance.port}/v1`,modelId:instance.apiModelId,authorization:instance.key,message:withSkills(skillState,message,workspaceId),history:historyWithSkills(skillState,history,workspaceId),images,extra:{strata_mcp:useTools===true,...(thinkingBudget>0&&String(thinking).toLowerCase()!=='off'?{reasoning_budget_tokens:thinkingBudget}:{}),reasoning_effort:effortWord},systemPrompt:[SYSTEM_PROMPT,userRules.promptBlock()].filter(Boolean).join('\n\n'),signal:signal?AbortSignal.any([signal,cancel.signal]):cancel.signal,onFrame:frame=>onFrame({...frame,requestId:entry.id,model:instance.label,contextMax:instance.metrics?.engine?.max_context??instance.context,skills:applied.map(s=>s.name)})});serving.mark(entry.id,{...result,usageSource:result.usageSource});serving.finish(entry.id,{tokensOut:result.tokensOut,durationMs:Date.now()-started});return result;}catch(e){serving.finish(entry.id,{durationMs:Date.now()-started,error:e.message});onFrame({type:'error',message:e.message,requestId:entry.id,interrupted:true,cancelled:cancel.signal.aborted||signal?.aborted||e.cancelled});return {error:e.message};}
   }
   runtimeState();
   let instance;
@@ -975,7 +1141,7 @@ async function runTurn({ message, history = [], onFrame, signal, client, workspa
   } catch (err) {
     const message = requestSignal.aborted ? 'Request cancelled. Partial output is preserved.' : err.message;
     serving.finish(entry.id, { durationMs: Date.now() - started, error: message });
-    onFrame({ type: 'error', message, requestId: entry.id });
+    onFrame({ type: 'error', message, requestId: entry.id, interrupted: true });
     return { error: message };
   }
 }
@@ -1160,19 +1326,35 @@ const tasks = createTaskService({
   notify: task => hub.send('task', { id: task.id, title: task.title, status: task.status, attention: task.attention ?? null, error: task.error ?? null }),
   run: async (task, signal) => {
     if (agent.status().state !== 'unavailable') { const agentResult = await runAgentTask(task, signal); if (agentResult) return agentResult; }
-    let text = '', failure = null, demo = !models.REAL;
+    let text = '', failure = null, demo = !models.REAL, modelLabel = null;
     await runTurn({ message: task.prompt, signal, client: `Task: ${task.title}`, onFrame: frame => {
       if (frame.type === 'delta') text += frame.text ?? '';
-      if (frame.type === 'start') demo = !!frame.demo;
+      if (frame.type === 'start') { demo = !!frame.demo; modelLabel = frame.model ?? null; }
       if (frame.type === 'error') failure = frame.message;
     }});
     if (failure) throw new Error(failure);
     signal.throwIfAborted();
     if (!text) throw new Error('The model returned no answer.');
-    return { text, demo };
+    return { text, demo, modelLabel };
   },
 });
-const taskTimer = setInterval(() => tasks.tick(), 15000);
+let committingUpdate = false;
+let activeWrites = 0;
+async function updateBlocker() {
+  const files = control?.downloadsList ? await fileDownloads.list() : null;
+  const state = native.state();
+  return updateBusy({
+    files, chats: agent.runningTurns().length, saving: inFlightChatSaves.size,
+    jobs: state.jobs, tasks: tasks.list(), requests: serving.state().requests,
+    other: activeWrites || storageChanging || imageModels.busy() || models.directoryBusy() ||
+      state.instances.some(i => i.status === 'loading' || i.status === 'unloading'),
+  });
+}
+const updateReviews = createUpdateReview({
+  updater: appUpdater, control, busy: updateBlocker,
+  roster: () => JSON.stringify(native.state().instances.map(i => [i.id, i.model, i.loadedAt]).sort()),
+});
+const taskTimer = setInterval(() => { if (!committingUpdate) tasks.tick(); }, 15000);
 taskTimer.unref();
 
 // The share and tunnel listeners take a free port (the next ones above the host's own) instead of a fixed PORT+1 / PORT+2 that Docker, WSL or Hyper-V may hold or reserve.
@@ -1189,7 +1371,7 @@ await cloudflare.inspect();
 /* --------------------------------------------------------------- routing --- */
 
 const guard = createRequestGuard({ port: PORT, bind: HOST, allowV1Auth: req => !!store.get().serving?.apiKey && serving.authorized(req) });
-const server = http.createServer(async (req, res) => {
+async function serveRequest(req, res) {
   const url = requestUrl(req);
   if (!url) return badRequest(res);   // #4397: a bad Host or request target is a 400, never an unhandled rejection
   const path = url.pathname;
@@ -1209,9 +1391,12 @@ const server = http.createServer(async (req, res) => {
   try {
     if (path.startsWith('/api/')) {
       const modelOperation = !['GET', 'OPTIONS'].includes(method) && /^\/api\/(models|local-models|runtime|image-models|engine|native)(\/|$)/.test(path) && !['/api/runtime/plan', '/api/engine/validate', '/api/local-models/inspect'].includes(path);
+      const work = !['GET','OPTIONS'].includes(method) && /^\/api\/(chats?|plan|agent|tasks|native|models|runtime|engines|image-models|local-models|engine|serving)(\/|$)/.test(path);
+      if (work && committingUpdate) return error(res, 409, 'Strata is applying an update. Try again after it restarts.');
+      if (work) activeWrites++;
       if (modelOperation) modelOperations++;
       try { return await api(req, res, path, method, url); }
-      finally { if (modelOperation) modelOperations--; }
+      finally { if (modelOperation) modelOperations--; if (work) activeWrites--; }
     }
     if (path.startsWith('/v1/')) {
       if (storageChanging && method !== 'GET') return error(res, 409, 'Wait for the model folder check to finish.');
@@ -1223,7 +1408,7 @@ const server = http.createServer(async (req, res) => {
     if (res.headersSent) { res.end(); return; }   // a stream already began: it ends here (a second writeHead would throw out of this handler and end the process)
     error(res, 500, err.message ?? 'Internal error');
   }
-});
+}
 
 async function savedChat(sessionId) {
   const text = await chatStore.read(sessionId);
@@ -1240,40 +1425,108 @@ function chatHelperRow(sessionId, helperId, saved) {
     : row;
 }
 
+function untilClosed(res) {
+  const request = new AbortController();
+  res.once('close', () => request.abort());
+  return request.signal;
+}
+
+/** What a list needs to know about a chat without opening it (#11424). */
+function chatRow({ summary = {}, ...entry }) {
+  const text = value => (typeof value === 'string' ? value : null);
+  const workspace = text(summary.workspace) ?? '';
+  return {
+    ...entry, summary,
+    archived: Boolean(summary.archived), archivedAt: text(summary.archivedAt), pinned: Boolean(summary.pinned), defaultTitle: summary.defaultTitle === true,
+    lastReadAt: text(summary.lastReadAt), messageCount: summary.messageCount ?? 0, workspace, workspaceId: text(summary.workspaceId) || resolveWorkspaceId(workspace),
+  };
+}
+
+/** GET /api/chats/search: names from the list in memory, words of the messages from the library's own search. */
+async function searchChatRows({ query, limit, includeArchived, workspaceId, workspace }, signal) {
+  const q = String(query ?? '').trim();
+  if (!q || q.length > 4096) return { query: q.slice(0, 4096), ids: [], matches: [], total: 0, truncated: false };
+  const needle = q.toLowerCase(), max = Math.max(1, Math.min(200, limit ?? 50));
+  const hits = new Map((await chatStore.search(q, signal)).map(hit => [hit.id, hit]));
+  const matches = chatStore.list().chats.map(chatRow)
+    .filter(row => !row.summary.trashedAt && (includeArchived || !row.archived) && (!workspaceId || row.workspaceId === workspaceId) && (!workspace || row.workspace === workspace))
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || String(b.updatedAt ?? b.createdAt ?? '').localeCompare(String(a.updatedAt ?? a.createdAt ?? '')) || a.id.localeCompare(b.id))
+    .flatMap(row => row.title.toLowerCase().includes(needle) ? [{ ...row, matchedIn: 'title', snippet: row.title }]
+      : hits.has(row.id) ? [{ ...row, matchedIn: 'content', snippet: hits.get(row.id).excerpt, messageId: hits.get(row.id).messageId }] : []);
+  const shown = matches.slice(0, max);
+  return { query: q, ids: shown.map(m => m.id), matches: shown, total: shown.length, truncated: matches.length > max };
+}
+
 async function api(req, res, path, method, url) {
   if(path==='/api/fonts'&&method==='GET')return json(res,200,await systemFonts());
-  // --- chats: one file each in the data folder -----------------------------
+  // --- chat library -------------------------------------------------------
   // Not held back by a model folder move: saving a chat has nothing to do with the models. A page must name itself (x-strata-client), which
   // a web page from another site cannot do without the browser asking the host first.
-  const chatsRoute = /^\/api\/chats(?:\/([^/]+)(?:\/(message))?)?$/.exec(path);
+  if (path === '/api/ui-resume') {
+    if (req.headers['x-strata-client'] !== 'ui') return error(res, 403, 'Not allowed.');
+    if (method !== 'GET' && method !== 'PUT') return error(res, 405, 'Method not allowed.');
+    try {
+      const edit = method === 'PUT' ? await readBody(req, 400 * 1024) : undefined;
+      const profile = req.headers['x-strata-window'];
+      return json(res, 200, await chatStore.resume(profile, edit));
+    } catch (e) {
+      const failure = storeFailure(e);
+      return error(res, failure.status, failure.message, { code: failure.code });
+    }
+  }
+  const chatsRoute = /^\/api\/chats(?:\/([^/]+)(?:(\/conflicts(?:\/([^/]+))?)|\/(message))?)?$/.exec(path);
   if (chatsRoute) {
     if (!req.headers['x-strata-client']) return error(res, 403, 'Not allowed.');
     let id = null;
     try { id = chatsRoute[1] ? decodeURIComponent(chatsRoute[1]) : null; } catch { return error(res, 400, 'That is not a chat id.', { code: 'bad-id' }); }
-    const subRoute = chatsRoute[2] ?? null;
+    const subRoute = chatsRoute[4] ?? null;
     const from = typeof req.headers['x-strata-window'] === 'string' ? req.headers['x-strata-window'].slice(0, 64) : null;
+    const base = req.headers['x-strata-base-rev'];
+    const baseRev = typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : 0;
     try {
-      if (!id && method === 'GET') {
-        const rawLimit = url.searchParams.get('limit');
-        const rawOffset = url.searchParams.get('offset');
-        const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : null;
-        const offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0;
-        const listed = chatStore.list({ limit, offset });
-        listed.chats = listed.chats.map(entry => (entry.workspaceId ? entry : { ...entry, workspaceId: resolveWorkspaceId(entry.workspace) }));
-        return json(res, 200, listed);
-      }
-      if (id === 'search' && !subRoute && method === 'GET') {
-        const q = url.searchParams.get('q') ?? '';
-        const rawLimit = url.searchParams.get('limit');
-        const limit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : null;
-        const rawArchived = url.searchParams.get('includeArchived');
-        const includeArchived = rawArchived === null ? true : !(rawArchived === '0' || rawArchived === 'false');
-        const workspaceId = url.searchParams.get('workspaceId') || null;
-        const workspace = url.searchParams.get('workspace') || null;
-        const result = await chatStore.search({ query: q, limit, includeArchived, workspaceId, workspace, resolveEntryWorkspaceId: e => e.workspaceId ?? resolveWorkspaceId(e.workspace) });
+      if (from && method !== 'GET' && req.headers['x-strata-library'] !== '2')
+        return error(res, 409, 'Reload Strata to use this chat library.', { code: 'library-version' });
+      if (id === 'trash' && method === 'POST') {
+        const { sessionId, restore } = await readBody(req);
+        if (!validChatId(sessionId) || typeof restore !== 'boolean') return error(res, 400, 'Invalid conversation.');
+        if (agent.isRunning(sessionId) || agent.pendingFor(sessionId).length)
+          return error(res, 409, 'Wait for this chat to finish.');
+        const result = await trackChatSave(() => lifecycle.transition(sessionId,
+          !restore || !!chatStore.summary(sessionId)?.archived,
+          () => chatStore.trash(sessionId, { baseRev, restore })));
+        hub.send('chats', { id: sessionId, rev: result.rev, from });
         return json(res, 200, result);
       }
-      if (id === 'import' && !subRoute && method === 'POST') {
+      if (id === 'search' && method === 'POST') {
+        const { term } = await readBody(req);
+        if (typeof term !== 'string' || !term.trim() || term.length > 4096) return error(res, 400, 'Enter a shorter search.');
+        return json(res, 200, { matches: await chatStore.search(term.trim(), untilClosed(res)) });
+      }
+      if (id === 'search' && method === 'GET') {
+        const rawLimit = url.searchParams.get('limit'), rawArchived = url.searchParams.get('includeArchived');
+        return json(res, 200, await searchChatRows({
+          query: url.searchParams.get('q') ?? '',
+          limit: rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : null,
+          includeArchived: !(rawArchived === '0' || rawArchived === 'false'),
+          workspaceId: url.searchParams.get('workspaceId') || null,
+          workspace: url.searchParams.get('workspace') || null,
+        }, untilClosed(res)));
+      }
+      if (chatsRoute[2]) {
+        if (method !== 'GET') return error(res, 405, 'Saved versions are read-only.');
+        if (!chatsRoute[3]) return json(res, 200, { versions: await chatStore.listVersions(id) });
+        const version = await chatStore.readVersion(id, chatsRoute[3]);
+        return version ? json(res, 200, version) : error(res, 404, 'No such version.', { code: 'not-found' });
+      }
+      if (!id && method === 'GET') {
+        const listed = chatStore.list(url.searchParams.get('recovery') === '1');
+        listed.chats = listed.chats.map(chatRow);
+        const rawLimit = url.searchParams.get('limit'), rawOffset = url.searchParams.get('offset');
+        if (rawLimit === null || !/^\d+$/.test(rawLimit)) return json(res, 200, listed);
+        const limit = Number(rawLimit), offset = rawOffset !== null && /^\d+$/.test(rawOffset) ? Number(rawOffset) : 0;
+        return json(res, 200, { ...listed, total: listed.chats.length, offset, limit, chats: listed.chats.slice(offset, offset + limit) });
+      }
+      if (id === 'import' && method === 'POST') {
         const result = await trackChatSave(async () => {
           const body = JSON.parse((await readRaw(req, 512 * 1024 * 1024)).toString('utf8') || '{}');
           return chatStore.importMany(body.sessions);
@@ -1301,18 +1554,34 @@ async function api(req, res, path, method, url) {
       if (id && !subRoute && method === 'PUT') {
         const saved = await trackChatSave(async () => {
           const text = (await readRaw(req, 256 * 1024 * 1024)).toString('utf8');
-          const base = req.headers['x-strata-base-rev'];
           const saveMode = req.headers['x-strata-save-mode'];
-          return chatStore.save(id, text, { baseRev: typeof base === 'string' && /^\d+$/.test(base) ? Number(base) : null, durable: saveMode !== 'checkpoint' });
+          const delta = req.headers['x-strata-delta'] === '1';
+          const operationId = req.headers['x-strata-operation-id'];
+          const write = () => chatStore.save(id, text, { baseRev, durable: saveMode !== 'checkpoint', delta, operationId });
+          const prev = chatStore.summary(id);
+          const live = agent.isRunning(id) || agent.pendingFor(id).length;
+          if (live || prev?.archived || text.includes('"archived"') || text.includes('"trashedAt"') || text.includes('"workspace"')) {
+            const data = JSON.parse(text);
+            const meta = delta ? data.meta : data;
+            if ((meta?.trashedAt || (meta?.archived && !prev?.archived) || (prev && meta?.workspace && prev.workspace !== meta.workspace)) && live)
+              throw Object.assign(new Error('Stop this chat before moving it.'), { status: 409 });
+            if (!!prev?.archived !== !!meta?.archived)
+              return lifecycle.transition(id, !!meta?.archived, write);
+          }
+          return write();
         });
         hub.send('chats', { id, rev: saved.rev, from });
         return json(res, 200, saved);
       }
       if (id && !subRoute && method === 'DELETE') {
-        const removed = await trackChatSave(() => chatStore.remove(id));
-        try { helperRecords.forget(id); } catch (err) { console.warn('[strata] Could not remove helper history:', err.code); }
-        try { void agent.forget(id); } catch { /* best-effort cleanup */ }
+        if (agent.isRunning(id) || agent.pendingFor(id).length) return error(res, 409, 'Stop this chat before deleting it.');
+        const photos = chatStore.summary(id)?.photoIds ?? [];
+        const removed = await trackChatSave(() => lifecycle.transition(id, true, () => chatStore.remove(id, { baseRev }), true));
         hub.send('chats', { id, deleted: true, from });
+        if (photos.length && req.headers['x-strata-library'] === '2') {
+          const retained = chatStore.photoIds();
+          return json(res, 200, { ...removed, orphans: photos.filter(pid => !retained.has(pid)) });
+        }
         return json(res, 200, removed);
       }
     } catch (e) {
@@ -1323,7 +1592,7 @@ async function api(req, res, path, method, url) {
   }
   if (storageChanging && !['GET', 'OPTIONS'].includes(method)) return error(res, 409, 'Wait for the model folder check to finish.');
   // --- events -------------------------------------------------------------
-  if (path === '/api/events') return hub.add(res);
+  if (path === '/api/events') return hub.add(res, { monitorDelta: url.searchParams.get('monitor') === 'delta' });
   if (path.startsWith('/api/visual-browser')) {
     const stageMatch = /^\/api\/visual-browser\/stage\/([a-f0-9]{16,64})$/.exec(path);
     if (stageMatch && method === 'GET') {
@@ -1361,16 +1630,8 @@ async function api(req, res, path, method, url) {
       const supplied = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
       if (!sameSecret(supplied, visualBrowserToken)) return error(res, 401, 'Unauthorized visual browser call.');
       const body = await readBody(req);
-      const ctx = resolveTurnContext({
-        activeTurns: activeVisualTurns,
-        sessionId: body.sessionId,
-        workspacePath: body.workspacePath,
-        chatIdOfSession: sid => agent.chatIdOfSession(sid),
-        workingFolderOf: cid => chatRoot(cid),
-        fallbackWorkspace: WORKSPACE,
-        allowWorkspaceOnly: false,
-      });
-      if (!ctx.ok) return error(res, 409, ctx.error, { code: 'ambiguous-chat' });
+      const ctx = await toolTurn(body, 'mcp__strata-visual-browser__' + body.name);
+      if (!ctx.ok) return error(res, 409, ctx.error, { code: ctx.code });
       try {
         const out = await executeVisualBrowserTool(visualBrowser, {
           sessionId: ctx.sessionId || 'default',
@@ -1394,19 +1655,10 @@ async function api(req, res, path, method, url) {
     const supplied = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
     if (!sameSecret(supplied, cognitiveMemoryToken)) return error(res, 401, 'Unauthorized memory call.');
     const body = await readBody(req);
-    const ctx = resolveTurnContext({
-      activeTurns: activeVisualTurns,
-      sessionId: body.sessionId,
-      workspacePath: body.workspacePath,
-      explicitWorkspace: body.args?.workspace_path,
-      chatIdOfSession: sid => agent.chatIdOfSession(sid),
-      workingFolderOf: cid => chatRoot(cid),
-      fallbackWorkspace: WORKSPACE,
-      allowWorkspaceOnly: true,
-    });
-    if (!ctx.ok) return error(res, 409, ctx.error, { code: 'ambiguous-chat' });
+    const ctx = await toolTurn(body, 'mcp__strata-memory__' + body.name);
+    if (!ctx.ok) return error(res, 409, ctx.error, { code: ctx.code });
     try {
-      const out = executeCognitiveMemoryTool(String(body.name ?? ''), body.args ?? {}, ctx.workspacePath);
+      const out = await executeCognitiveMemoryTool(String(body.name ?? ''), ctx.memoryArgs ?? body.args ?? {}, ctx.workspacePath);
       return json(res, 200, out);
     } catch (e) {
       return error(res, 400, e.message ?? 'Memory tool failed.');
@@ -1422,29 +1674,38 @@ async function api(req, res, path, method, url) {
     }
     return WORKSPACE;
   };
+  // The host resolves chat overrides and saved workspace IDs. Never fall back
+  // to the default folder for an unknown session or a stale workspace ID.
+  const memoryFolder = ({ sessionId, workspaceId, workspacePath }) => {
+    try {
+      if (sessionId) {
+        if (!validTurnId(sessionId) || !chatStore.summary(sessionId)) return null;
+        return chatRoot(sessionId, workspaceId);
+      }
+      if (workspaceId) return workspaces.find(w => w.id === workspaceId)?.path;
+      if (workspacePath) return workspaces.find(w => resolve(w.path) === resolve(workspacePath))?.path;
+      return WORKSPACE;
+    } catch { return null; }
+  };
   if (path === '/api/memory' && method === 'GET') {
-    const wsPath = resolveKnownWorkspace(url.searchParams.get('workspaceId'), url.searchParams.get('workspacePath'));
-    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    const wsPath = memoryFolder(Object.fromEntries(url.searchParams));
+    if (!wsPath) return error(res, 403, 'That folder is unavailable.');
     const query = url.searchParams.get('query') ?? '';
     const items = query.trim()
       ? cognitiveMemoryStore.recall({ query, workspacePath: wsPath, limit: Number(url.searchParams.get('limit') || 20), touch: false })
-      : cognitiveMemoryStore.list({ workspacePath: wsPath, includeAllWorkspaces: url.searchParams.get('all') === '1', limit: Number(url.searchParams.get('limit') || 50) });
-    return json(res, 200, { memories: items });
+      : cognitiveMemoryStore.list({ workspacePath: wsPath, review: url.searchParams.get('review') === '1', limit: Number(url.searchParams.get('limit') || 50) });
+    return json(res, 200, { workspacePath: wsPath, enabled: process.env.STRATA_AGENT_MEMORY !== '0', memories: items });
   }
   if (path === '/api/memory' && method === 'POST') {
     const body = await readBody(req);
-    const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
-    if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
+    const wsPath = memoryFolder(body);
+    if (!wsPath || (body.sessionId && wsPath !== body.expectedFolder)) return error(res, 409, 'The folder changed. Review the rules again.');
+    if (body.confirmed !== true) return error(res, 400, 'Confirm the rule and its scope before saving.');
     try {
       const out = cognitiveMemoryStore.remember({
-        title: body.title,
-        content: body.content,
-        kind: body.kind ?? 'convention',
-        scope: body.scope ?? 'workspace',
-        workspacePath: wsPath,
-        tags: body.tags ?? [],
-        citedFiles: body.citedFiles ?? [],
-        source: 'user',
+        title: body.title, content: body.content, kind: body.kind ?? 'convention',
+        scope: body.scope ?? 'workspace', workspacePath: wsPath, source: 'user',
+        replaceId: body.replaceId, expectedUpdate: body.expectedUpdate,
       });
       return json(res, 201, out);
     } catch (e) {
@@ -1452,32 +1713,46 @@ async function api(req, res, path, method, url) {
     }
   }
   if (path.startsWith('/api/memory/') && method === 'DELETE') {
-    const memId = decodeURIComponent(path.slice('/api/memory/'.length));
-    const out = cognitiveMemoryStore.forget({ id: memId });
+    const id = decodeURIComponent(path.slice('/api/memory/'.length));
+    const params = Object.fromEntries(url.searchParams);
+    const workspacePath = memoryFolder(params);
+    if (!workspacePath || (params.sessionId && params.expectedFolder !== workspacePath))
+      return error(res, 409, 'The folder changed. Review the rules again.');
+    const out = cognitiveMemoryStore.forget({ id, workspacePath, scope: params.scope, expectedUpdate: params.expectedUpdate });
+    if (!out.removed) return error(res, 409, 'This rule changed. Reopen the workspace rules and review it again.');
     return json(res, 200, out);
+  }
+  if (path === '/api/library-storage' && method === 'GET') {
+    return json(res, 200, await workspaceIndexManager.usage(workspaces.map(w => w.path)));
+  }
+  if (path === '/api/library-storage/indexes' && method === 'DELETE') {
+    for (const w of workspaces) await workspaceIndexManager.removeWorkspace(w.path);
+    return json(res, 200, await workspaceIndexManager.usage(workspaces.map(w => w.path)));
   }
   if (path === '/api/workspace-search' && method === 'POST') {
     const body = await readBody(req);
     const wsPath = resolveKnownWorkspace(body.workspaceId, body.workspacePath);
     if (!wsPath) return error(res, 403, 'That folder is not in your workspaces.');
     try {
-      const out = workspaceIndexManager.searchWorkspace({
+      const out = await workspaceIndexManager.searchWorkspace({
         workspacePath: wsPath,
         query: body.query,
         pathFilter: body.pathFilter ?? null,
         limit: body.limit ?? 8,
         blockedFolders: agentTools.profileView().blockedFolders ?? [],
-      });
+      }, untilClosed(res));
       return json(res, 200, out);
     } catch (e) {
       return error(res, 400, e.message ?? 'Workspace search failed.');
     }
   }
   if(path.startsWith('/api/native')){try{
+  if(path==='/api/native'&&method==='GET'&&url.searchParams.get('resume')==='1')return json(res,200,await native.resumeAfterSleep());
   if(path==='/api/native'&&method==='GET')return json(res,200,await native.refresh(url.searchParams.get('refresh')==='1'));
   if(path==='/api/native'&&method==='PATCH')return json(res,200,await native.configure(await readBody(req)));
   if(path==='/api/native/ram-reserve'&&method==='GET')return json(res,200,native.ramReserve());
   if(path==='/api/native/ram-reserve'&&method==='POST')return json(res,200,native.saveRamReserve((await readBody(req))?.gib));
+  if(path==='/api/native/drafter-options'&&method==='POST')return json(res,200,await native.drafterOptions(await readBody(req)));
   if(path==='/api/native/download-source'&&method==='GET')return json(res,200,native.downloadSource());
   if(path==='/api/native/download-source'&&method==='POST')return json(res,200,native.saveDownloadSource((await readBody(req))?.source));
   if(path==='/api/native/model-port'&&method==='GET')return json(res,200,native.modelPort());
@@ -1494,13 +1769,42 @@ async function api(req, res, path, method, url) {
    if(picked.unavailable){const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});}
    if(picked.cancelled)return json(res,200,{cancelled:true});
    return json(res,200,{plan:await native.planModelsFolder(picked.path)});}
-  if(path==='/api/native/models-folder/start'&&method==='POST'){const body=await readBody(req);const result=await native.startModelsFolder({folder:body.path,choice:body.choice,stopRunning:body.stopRunning===true});return json(res,result.id?202:200,result);}
+  if(path==='/api/native/models-folder/start'&&method==='POST'){const body=await readBody(req);const result=await native.startModelsFolder({folder:body.path,choice:body.choice,stopRunning:body.stopRunning===true,expectedInstances:body.expectedInstances});return json(res,result.id?202:200,result);}
   if(path==='/api/native/models-folder/interrupted'&&method==='GET')return json(res,200,{interrupted:await native.interruptedMove()});
-  if(path==='/api/native/models-folder/resume'&&method==='POST'){const body=await readBody(req);return json(res,202,await native.finishInterruptedMove({stopRunning:body.stopRunning===true}));}
+  if(path==='/api/native/models-folder/resume'&&method==='POST'){const body=await readBody(req);return json(res,202,await native.finishInterruptedMove({stopRunning:body.stopRunning===true,expectedInstances:body.expectedInstances}));}
   if(path==='/api/native/models-folder/leave'&&method==='POST')return json(res,200,await native.leaveInterruptedMove());
   if(path==='/api/native/plan'&&method==='POST')return json(res,200,await native.plan(await readBody(req)));
   if(path==='/api/native/reset-plan'&&method==='POST')return json(res,200,await native.resetPlan(await readBody(req)));
-  if(path==='/api/native/operations'&&method==='POST'){if(storageChanging)return error(res,409,'Wait for the model folder check to finish.');const body=await readBody(req);return json(res,202,await native.operation(body.kind,body.args));}
+  if(path==='/api/native/operations'&&method==='POST'){if(storageChanging)return error(res,409,'Wait for the model folder check to finish.');const body=await readBody(req);
+    if (body.kind === 'update-strata' && control) {
+      // The lock spans the final idle check, model drain and the installer handoff.
+      if (committingUpdate || activeWrites > 1) return error(res,409,'Finish the current operation before updating.');
+      let review;
+      try { review = updateReviews.claim(body.args?.reviewId); }
+      catch (e) { return error(res,409,e.message); }
+      committingUpdate = true;
+      const finish = () => { committingUpdate = false; updateReviews.finish(); };
+      try {
+        return json(res, 202, await native.operation('update-strata', { seamless: true, review,
+          beforeApply: async () => {
+            const reason = await updateBlocker();
+            if (reason) throw new Error(reason);
+          }, finish,
+        }));
+      } catch (e) { finish(); throw e; }
+    }
+    // Stage only via the reviewed inventory route. The internal preparation
+    // path is not a public shortcut around the download confirmation.
+    if (body.kind === 'prepare-load' || (body.kind === 'update-engine' && body.args?.stageEngine))
+      return error(res,409,'Review this action in Models first.');
+    if (body.kind === 'install' && body.args?.loadAfter && !body.args?.moveOnly &&
+        !body.args?.chatDownload && !body.args?.reviewDownload)
+      return error(res,409,'Review the download before choosing Load when finished.');
+    if (body.kind === 'load' || body.kind === 'install') {
+      body.args ??= {};
+      if (!Array.isArray(body.args.confirmedUnloads)) body.args.confirmedUnloads = [];
+    }
+    return json(res,202,await native.operation(body.kind,body.args));}
   if(path==='/api/native/engine-restart/dismiss'&&method==='POST')return json(res,200,native.dismissRestart());
   if(path==='/api/native/logs'&&method==='GET')return json(res,200,{logs:native.logs()});
   if(path==='/api/native/logs/save'&&method==='POST'){
@@ -1536,8 +1840,10 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/downloads'&&method==='GET')return json(res,200,await fileDownloads.list());
   if(path==='/api/native/downloads'&&method==='POST')return json(res,202,{item:await fileDownloads.add(await readBody(req))});
   if(path==='/api/native/downloads/clear'&&method==='POST')return json(res,200,await fileDownloads.clear());
-  {const m=/^\/api\/native\/downloads\/([\w.-]+)\/(pause|resume|cancel)$/.exec(path);
-   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));return json(res,200,{item:await fileDownloads[m[2]](m[1],body?.discard===true)});}}
+  {const match=/^\/api\/native\/downloads\/([\w.-]+)\/locate$/.exec(path);
+   if(match&&method==='POST')return json(res,200,await fileDownloads.locate(match[1],await readBody(req)));}
+  {const m=/^\/api\/native\/downloads\/([\w.-]+)\/(pause|resume|cancel|source)$/.exec(path);
+   if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));return json(res,200,{item:await fileDownloads[m[2]](m[1],m[2]==='source'?body?.source:body?.discard===true)});}}
   if(path==='/api/native/benchmark'&&method==='GET')return json(res,200,native.benchmarkReport());
   /* The auto-tuner's saved tunings (Strata Control's presets, shared with the Terminal). Starting a tune or a re-check is POST /api/native/operations with kind autotune / recheck. */
   if(path==='/api/native/tune/status'&&method==='GET')return json(res,200,await native.tuneStatus({model:url.searchParams.get('model'),resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined}));
@@ -1555,6 +1861,9 @@ async function api(req, res, path, method, url) {
   /* Expert mode shows what will actually run: the saved tuning's values come with the settings (null when none applies or unreadable). */
   if(nativeSettings&&method==='GET'){const settings=native.settings(nativeSettings[1]);let tuned=null;try{const t=await native.tuneEffective({model:nativeSettings[1],resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined});tuned=t.applied?t:null;}catch{tuned=null;}return json(res,200,{...settings,tuned,hints:await native.settingsHints?.(nativeSettings[1])});}
   if(nativeSettings&&method==='PATCH'){const saved=native.save(nativeSettings[1],await readBody(req));Promise.resolve(native.refresh?.(true)).catch(()=>{/* the next poll reads it */});return json(res,200,saved);}   /* the Models page reads the saved choices (Draft layer, Expert skip) from the installed list: read it again, or it shows the old choice until the next poll */
+  const cacheModel=/^\/api\/native\/models\/([a-z0-9_.-]+)\/conversation-cache$/.exec(path);
+  if(cacheModel&&method==='GET')return json(res,200,await native.conversationCache(cacheModel[1]));
+  if(cacheModel&&method==='POST')return json(res,200,await native.conversationCache(cacheModel[1],await readBody(req)));
   const nativeSettingsFile=/^\/api\/native\/models\/([a-z0-9_.-]+)\/settings-file$/.exec(path);
   if(nativeSettingsFile&&method==='GET')return json(res,200,native.settingsFile(nativeSettingsFile[1]));
   if(nativeSettingsFile&&method==='POST')return json(res,200,await native.openSettingsFile(nativeSettingsFile[1]));
@@ -1645,7 +1954,9 @@ async function api(req, res, path, method, url) {
     if (body.legacy !== true) {
       if (!prompt) return error(res, 400, 'Say what you want made or improved after /time-skip.');
       if (!existsSync(workspace)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a folder for this chat, then try again.');
-      const cwd = chatFolders.get(typeof body.sessionId === 'string' ? body.sessionId : '') ?? workspace;
+      let cwd;
+      try { cwd = body.sessionId ? chatRoot(body.sessionId, workspaceId) : workspace; }
+      catch (e) { return error(res, 409, e.message); }
       if (resolve(cwd) === resolve(ROOT) || resolve(cwd).startsWith(resolve(ROOT) + sep)) return error(res, 400, 'Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.');
       if (measureFolder(cwd).tooBig) return error(res, 400, 'This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
       let choice, slots = 1;
@@ -1759,32 +2070,56 @@ async function api(req, res, path, method, url) {
     return json(res, 200, { apply: result.apply });
   }
   if (path === '/api/tasks' && method === 'GET') return json(res, 200, { tasks: tasks.list() });
+  // Preview with exactly the same time-zone and DST handling as a saved schedule.
+  if (path === '/api/tasks/next' && method === 'GET') {
+    try {
+      const field = key => url.searchParams.get(key);
+      const schedule = validateTask({ title: 'Preview', prompt: 'Preview', frequency: field('frequency'),
+        at: field('at'), weekday: field('weekday'), timeZone: field('timeZone') });
+      return json(res, 200, { nextRunAt: nextRun(schedule) });
+    } catch (e) { return error(res, 400, e.message); }
+  }
   if (path === '/api/tasks/draft' && method === 'POST') {
     const body = await readBody(req);
     const description = String(body.description ?? '').trim().slice(0, 12000);
     if (!description) return error(res, 400, 'Describe the task first.');
-    let draft = { title: description.slice(0, 70), prompt: description, frequency: /week/i.test(description) ? 'weekly' : /hour/i.test(description) ? 'hourly' : 'daily', at: '09:00', weekday: 1, timeZone: body.timeZone ?? 'UTC', enabled: true };
+    const draft = { title: description.slice(0, 70), prompt: description, frequency: /week/i.test(description) ? 'weekly' : /hour/i.test(description) ? 'hourly' : 'daily', at: '09:00', weekday: 1, timeZone: body.timeZone ?? 'UTC', enabled: false, mode: 'plan' };
     if (models.REAL) {
       let text = '', failure = null;
       await runTurn({ message: 'Draft a recurring prompt task from the description below. Return only JSON with title (short), prompt (self-contained; text reasoning only, no file, web, email or external tools), frequency (hourly/daily/weekdays/weekly), at (HH:MM), weekday (0 Sunday to 6 Saturday). Do not claim to execute it. Description: ' + description, signal: AbortSignal.timeout(120000), client: 'Task drafting', onFrame: frame => { if (frame.type === 'delta') text += frame.text ?? ''; if (frame.type === 'error') failure = frame.message; } });
       if (failure) return error(res, 400, failure);
-      try { draft = { ...draft, ...JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, '').trim()), timeZone: body.timeZone ?? 'UTC', enabled: true }; }
+      try {
+        // Generated text can suggest timing, never a permission grant, task ID or automatic start.
+        const suggestion = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, '').trim());
+        for (const key of ['title', 'prompt', 'frequency', 'at', 'weekday']) {
+          if (Object.hasOwn(suggestion, key)) draft[key] = suggestion[key];
+        }
+      }
       catch { return error(res, 400, 'The model did not return a usable draft. Try again or set up manually.'); }
     }
     try { return json(res, 200, { draft: validateTask(draft), demo: !models.REAL }); }
     catch (e) { return error(res, 400, e.message); }
   }
   if (path === '/api/tasks' && method === 'POST') {
-    try { return json(res, 201, tasks.put(await readBody(req))); } catch(e) { return error(res, 400, e.message); }
+    try { return json(res, 201, tasks.put(await readBody(req))); }
+    catch(e) { return error(res, e.code === 'task-changed' ? 409 : 400, e.message); }
   }
   const taskRoute = path.match(/^\/api\/tasks\/([^/]+)(?:\/(run|stop))?$/);
   if (taskRoute) {
     const [, id, action] = taskRoute;
-    if (!tasks.list().some(t => t.id === id)) return error(res, 404, 'Task not found.');
     try {
-      if (method === 'PATCH' && !action) return json(res, 200, tasks.put(await readBody(req), id));
+      const patch = method === 'PATCH' && !action ? await readBody(req) : null;
+      const task = tasks.list().find(t => t.id === id);
+      if (!task) return error(res, 404, 'Task not found.');
+      // Match the exact settings and attempt the user reviewed. Older clients
+      // can continue to use the same routes without these optional conditions.
+      const version = url.searchParams.get('version'), attempt = url.searchParams.get('attempt');
+      if ((version !== null && version !== String(task.version ?? 0)) ||
+          (attempt !== null && attempt !== (task.lastRunAt ?? '')))
+        return error(res, 409, 'This task changed. Check the latest details and try again.');
+      if (patch) return json(res, 200, tasks.put(patch, id));
       if (method === 'DELETE' && !action) return json(res, 200, tasks.remove(id));
-      if (method === 'POST' && action === 'run') { if (tasks.list().find(t => t.id === id)?.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
+      if (method === 'POST' && action === 'run') { if (task.archived) return error(res, 400, 'Restore this task first.'); void tasks.execute(id); return json(res, 202, { accepted:true }); }
       if (method === 'POST' && action === 'stop') { tasks.stop(id); return json(res, 200, { stopped:true }); }
     } catch (e) { return error(res, 400, e.message); }
   }
@@ -1872,12 +2207,11 @@ async function api(req, res, path, method, url) {
     return json(res, 200, info);
   }
   if (path === '/api/engines' && method === 'GET') {
-    const { status, body } = await listEngines(control);
+    const { status, body } = await engineLibrary.inventory();
     return json(res, status, body);
   }
-  if ((path === '/api/engines/use' || path === '/api/engines/remove') && method === 'POST') {
-    const { status, body } = await changeEngine(control, path.endsWith('/use') ? 'use' : 'remove', await readBody(req), { modelsRunning: () => native.state().instances.length > 0 });
-    if (status === 200) Promise.resolve(native.refresh?.(true)).catch(() => { /* the next poll reads it */ });
+  if (path.startsWith('/api/engines/') && method === 'POST') {
+    const { status, body } = await engineLibrary.act(path.slice('/api/engines/'.length), await readBody(req));
     return json(res, status, body);
   }
   if (path === '/api/engine/job' && method === 'GET') {
@@ -1900,7 +2234,18 @@ async function api(req, res, path, method, url) {
       throw err;
     }
   }
-  if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null }));
+  if (path === '/api/updates/check' && method === 'GET' && control?.updateCheck) return json(res, 200, updateReviews.register(await checkComponentUpdates({ control, appUpdater, appVersion: process.env.STRATA_APP_VERSION || null })));
+  if (path === '/api/updates/blocker' && method === 'GET') return json(res,200,{ reason: await updateBlocker() });
+  if (path === '/api/updates/status' && method === 'GET') return json(res,200,await updateReviews.status());
+  if (path === '/api/updates/stage' && method === 'POST') {
+    const { id, idle } = await readBody(req);
+    try { updateReviews.stage(id, idle); return json(res,202,await updateReviews.status()); }
+    catch (e) { return error(res,409,e.message); }
+  }
+  if (path === '/api/updates/cancel' && method === 'POST') {
+    updateReviews.cancel((await readBody(req)).id);
+    return json(res,200,await updateReviews.status());
+  }
   if (path === '/api/updates/check' && method === 'GET') return json(res, 200, await checkUpdates({ appVersion:appVersionToShow(setupState().app.version,native.state().version), engineVersion:native.state().available?(native.state().installed?.engine?.version??null):(await engine.config()).engine.version }));
 
   if (path === '/api/setup/step' && method === 'POST') {
@@ -1965,10 +2310,16 @@ async function api(req, res, path, method, url) {
     if (changed && instances.length && body.unload !== true) return error(res, 409, 'Unload the current models before changing the folder.');
     const nativePlan=nativeUnloadPlan({changed,unload:body.unload,instances:native.state().instances});
     if(nativePlan.refuse)return error(res,409,nativePlan.refuse);
-    for(const id of nativePlan.ids)await native.unload(id);
+    const expected = body.expectedInstances;
+    if (changed && expected !== undefined &&
+        (!sameInstances(expected?.native, nativePlan.ids) || !sameInstances(expected?.runtime, instances.map(i => i.id)))) {
+      return error(res, 409, instancesChanged);
+    }
     storageChanging = true;
     try {
+      for (const id of nativePlan.ids) await native.unload(id);
       if (changed) {
+        if (native.state().instances.length || !sameInstances(instances.map(i => i.id), runtimeState().instances.map(i => i.id))) return error(res, 409, instancesChanged);
         if (models.REAL) await models.unload();
         else for (const instance of instances) runtimeModels.unload(instance.id);
         store.changeModelsDirectory(directory);
@@ -2028,7 +2379,7 @@ async function api(req, res, path, method, url) {
       if(storageChanging)return error(res,409,'Wait for the model folder check to finish.');
       if(!models.REAL){
         const config={beginner:store.get().beginner,expert:engine.params(),extra:store.get().configExtra??{}};
-        const gpuIds=config.expert.find(p=>p.id==='gpu.layers')?.value==='CPU only'?[]:hw.gpus.map(g=>g.id??`${g.vendor}:${g.index}`);
+        const gpuIds=hw.gpus.filter(g=>g.usable!==false&&g.backend!=='cpu'&&g.vendor!=='cpu'&&!g.software).map(g=>g.id??`${g.vendor}:${g.index}`);
         try{const choice={variantId:id,gpuIds,config,executionMode:'single'};const plan=runtimeModels.plan(choice);if(!plan.allowed)throw new Error('This model does not fit the selected setup.');for(const instance of native.state().instances)await native.unload(instance.id);runtimeModels.load(choice);}
         catch(err){return error(res,409,err.message);}
         await monitor.setModel(id);engine.markRunning(hw.accelerator.backend);hub.send('engine',await engine.config());
@@ -2111,57 +2462,58 @@ async function api(req, res, path, method, url) {
   if (cancelMatch && method === 'POST') return json(res, 200, serving.cancel(cancelMatch[1]));
 
   // --- monitor ------------------------------------------------------------
-  if (path === '/api/monitor') { monitor.watch(); if (url.searchParams.get('drives') === '1') monitor.watchDrives(); return json(res, 200, monitor.snapshot()); }
+  if (path === '/api/monitor') {
+    monitor.watch();
+    if (url.searchParams.get('drives') === '1') monitor.watchDrives();
+    if (url.searchParams.get('watch') === '1') return json(res, 200, {});
+    const snapshot = monitor.snapshot();
+    return json(res, 200, url.searchParams.get('monitor') === 'delta' ? hub.monitorSnapshot(snapshot) : snapshot);
+  }
 
   // --- skills / workspace -------------------------------------------------
   if (path === '/api/skills' && method === 'GET') {
-    /* Re-scan rather than returning the array built at startup.
-       The screen offers a "Check again" action for a skill dropped into the
-       workspace while the app is open; returning the cached list made that
-       button a promise the host did not keep. Enabled state and usage counts
-       are carried across, since they belong to the skill's identity rather than
-       to the scan. */
-    const known = new Map(skillState.map((s) => [s.id, s]));
-    skillState = skills().map((s) => {
-      const before = known.get(s.id);
-      return before
-        ? { ...s, enabled: before.enabled, onlyIn: before.onlyIn ?? null, useCount: before.useCount, lastUsedAt: before.lastUsedAt }
-        : { ...s, onlyIn: null, useCount: 0, lastUsedAt: null };
-    });
+    // Re-scan folders, retaining usage and the persisted scope even after a source temporarily disappears.
+    skillState = skills(skillState);
     syncAgentSkills();
     return json(res, 200, skillState);
   }
-  // A skill written in the app: a name, what it is for, and the instructions. Saved as a folder the agent can read; no restart.
   if (path === '/api/skills' && method === 'POST') {
     const body = await readBody(req);
     try {
-      const name = String(body.name ?? '').trim().slice(0, 80);
-      const instructions = String(body.body ?? '').trim();
-      if (!name) throw new Error('Give the skill a name.');
-      if (!instructions) throw new Error('Write the instructions the assistant should follow.');
-      const onlyIn = body.onlyIn || null;
-      if (onlyIn !== null && !workspaces.some(w => w.id === onlyIn)) throw new Error('Choose an available workspace.');
-      // Keep the creation options with the skill, including its workspace scope.
-      const triggers = body.triggers === undefined ? [] : skillEdit({ triggers: body.triggers }).triggers;
-      const id = writeCreatedSkill(CREATED_SKILLS, { name, description: String(body.description ?? '').trim().slice(0, 400), body: instructions.slice(0, 40000) });
-      const newId = `my-${id}`, off = body.enabled === false;
-      if (off || onlyIn !== null || triggers.length) {
-        const saved = store.get();
-        store.update({
-          ...(off || onlyIn !== null ? { skillPreferences: { ...saved.skillPreferences, [newId]: { enabled: !off, onlyIn } } } : {}),
-          ...(triggers.length ? { skillEdits: { ...saved.skillEdits, [newId]: { ...saved.skillEdits?.[newId], triggers } } } : {}),
-        });
-      }
-      const before = new Map(skillState.map(s => [s.id, s]));
-      skillState = skills().map(s => {
-        const existing = before.get(s.id);
-        if (existing) return { ...s, enabled: existing.enabled, onlyIn: existing.onlyIn ?? null, useCount: existing.useCount, lastUsedAt: existing.lastUsedAt };
-        return { ...s, enabled: s.id === newId ? !off : s.enabled, onlyIn: s.id === newId ? onlyIn : null, useCount: 0, lastUsedAt: null };
-      });
-      syncAgentSkills();
-      hub.send('skills', skillState);
-      return json(res, 201, { id: newId, skills: skillState });
+      const preferences = skillPreferences(body, { enabled: true });
+      const { name, description = '', triggers = [], body: instructions } = skillEdit(body);
+      if (!name || name.length > 80) throw new Error('Give the skill a name of up to 80 characters.');
+      if (!instructions || instructions.length > 40000) throw new Error('Write instructions of up to 40,000 characters.');
+      if (description.length > 400) throw new Error('Use up to 400 characters for the description.');
+      const id = writeCreatedSkill(CREATED_SKILLS, { name, description, body: instructions }, newId =>
+        saveNewSkill(newId, preferences, body.triggers === undefined ? {} : { triggers }));
+      publishSkills();
+      return json(res, 201, { id: `my-${id}`, skills: skillState });
     } catch (e) { return error(res, 400, e.message); }
+  }
+  if ((path === '/api/skills/preview' || path === '/api/skills/add') && method === 'POST') {
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+      return error(res, 403, 'Open Strata on the host computer to import a skill folder.');
+    }
+    const body = await readBody(req);
+    try {
+      if (path === '/api/skills/preview') {
+        const typed = await typedFolder(body.path, { isAbsolute });
+        const picked = typed ? { path: typed } : await chooseFolder('Choose a skill folder containing SKILL.md');
+        if (picked.unavailable) {
+          const u = chooserUnavailable(picked);
+          return error(res, 501, u.message, { code: u.code });
+        }
+        if (picked.cancelled) return json(res, 200, { cancelled: true });
+        return json(res, 200, await workspaceImports.preview(picked.path));
+      }
+      const added = await workspaceImports.add(body, (id, edit) => saveNewSkill(id, skillPreferences(body, { enabled: false }), edit));
+      publishSkills();
+      return json(res, 200, { added, id: `ws-${added}`, skills: skillState });
+    } catch (e) {
+      if (e.code === 'skill-review-required' || e.code === 'skill-already-exists') return error(res, 409, e.message, { code: e.code });
+      return error(res, 400, e.message);
+    }
   }
   const skillDelete = /^\/api\/skills\/([^/]+)$/.exec(path);
   if (skillDelete && method === 'DELETE') {
@@ -2169,49 +2521,51 @@ async function api(req, res, path, method, url) {
     if (!skill) return error(res, 404, 'Skill not found.');
     const saved = store.get();
     const nextRemoved = Array.isArray(saved.removedSkills) ? [...saved.removedSkills] : [];
+    let targetDir;
     if (skill.source === 'bundled') {
       if (!nextRemoved.includes(skill.id)) nextRemoved.push(skill.id);
     } else {
       const baseDir = skill.source === 'created' ? CREATED_SKILLS : skill.source === 'workspace' ? join(WORKSPACE, 'skills') : null;
       if (!baseDir) return error(res, 400, 'Only skills you added or wrote can be removed from this page.');
       const slug = skill.id.replace(/^(?:my|ws)-/, '');
-      const targetDir = slug ? resolve(baseDir, slug) : '';
+      targetDir = slug ? resolve(baseDir, slug) : '';
       const allowedRoot = resolve(baseDir);
       if (!slug || !targetDir || dirname(targetDir) !== allowedRoot) return error(res, 400, 'That skill folder cannot be removed safely.');
-      if (existsSync(targetDir)) archiveSkillFolder(targetDir, join(store.DATA_DIR, SKILLS_REMOVED));
+      if (existsSync(targetDir) && (!lstatSync(baseDir).isDirectory() || !lstatSync(targetDir).isDirectory())) {
+        return error(res, 409, 'The skill folder changed. Refresh skills and try again.');
+      }
     }
     const nextPrefs = { ...(saved.skillPreferences ?? {}) };
     delete nextPrefs[skill.id];
     const nextEdits = { ...(saved.skillEdits ?? {}) };
     delete nextEdits[skill.id];
-    store.update({ skillPreferences: nextPrefs, skillEdits: nextEdits, removedSkills: nextRemoved });
+    // A settings failure must leave the skill in place. If archiving fails, keep its existing edits and scope too.
+    store.updatePersisted({ skillPreferences: nextPrefs, skillEdits: nextEdits, removedSkills: nextRemoved });
+    try {
+      if (targetDir && existsSync(targetDir)) archiveSkillFolder(targetDir, join(store.DATA_DIR, SKILLS_REMOVED));
+    } catch (e) {
+      store.updatePersisted({ skillPreferences: saved.skillPreferences, skillEdits: saved.skillEdits, removedSkills: saved.removedSkills });
+      return error(res, 500, e.message);
+    }
+    skillFolders.delete(skill.id);
     skillState = skillState.filter(s => s.id !== skill.id);
-    syncAgentSkills();
-    hub.send('skills', skillState);
+    publishSkills();
     return json(res, 200, skillState);
   }
   const skillMatch = /^\/api\/skills\/([^/]+)$/.exec(path);
   if (skillMatch && method === 'PATCH') {
     const body = await readBody(req);
     const skillId = decodeURIComponent(skillMatch[1]);
-    if (!skillState.some(s => s.id === skillId)) return json(res, 404, { error: 'Skill not found.' });
-    let edit;
-    try { edit = skillEdit(body); } catch (error) { return json(res, 400, { error: error.message }); }
-    if (body.onlyIn != null && !workspaces.some(w => w.id === body.onlyIn)) return json(res, 400, { error: 'Choose an available workspace.' });
-    skillState = skillState.map((s) =>
-      s.id === skillId
-        ? {
-            ...s,
-            ...edit,
-            enabled: body.enabled === undefined ? s.enabled : !!body.enabled,
-            // null clears the narrowing; a workspace id restricts to it.
-            onlyIn: body.onlyIn === undefined ? (s.onlyIn ?? null) : (body.onlyIn || null),
-          }
-        : s,
-    );
-    store.update({ skillPreferences: Object.fromEntries(skillState.map(s => [s.id, { enabled: s.enabled, onlyIn: s.onlyIn }])), skillEdits: { ...store.get().skillEdits, [skillId]: { ...store.get().skillEdits?.[skillId], ...edit } } });
-    syncAgentSkills();
-    hub.send('skills', skillState);
+    const skill = skillState.find(s => s.id === skillId);
+    if (!skill) return error(res, 404, 'Skill not found.');
+    try {
+      const preferences = skillPreferences(body, skill);
+      const edit = { ...store.get().skillEdits?.[skillId], ...skillEdit(body) };
+      const row = withSkillSettings(skill, preferences, edit, skill);
+      saveSkillSettings(skillId, preferences, edit);
+      skillState = skillState.map(s => s.id === skillId ? row : s);
+    } catch (e) { return error(res, 400, e.message); }
+    publishSkills();
     return json(res, 200, skillState);
   }
 
@@ -2269,7 +2623,9 @@ async function api(req, res, path, method, url) {
   // The folder a chat works in, and opening its files by path (notes-split-agent8.md).
   if (path === '/api/chat/folder' && method === 'GET') {
     const id = url.searchParams.get('sessionId') ?? '';
-    return json(res, 200, { folder: chatFolders.info(id), default: workspaces[0]?.path ?? WORKSPACE });
+    const folder = chatFolders.info(id);
+    try { return json(res, 200, { folder, default: chatRoot(id, null, true) }); }
+    catch (e) { return json(res, 200, { folder, default: null, error: e.message }); }
   }
   if (path === '/api/chat/folder' && method === 'POST') {
     const body = await readBody(req);
@@ -2288,7 +2644,7 @@ async function api(req, res, path, method, url) {
   if (path === '/api/chat/upload' && method === 'POST') {
     const sid = url.searchParams.get('sessionId') ?? '';
     if (!sid) return error(res, 400, 'sessionId is required');
-    try { const body = await readRaw(req); return json(res, 200, { files: uploads.accept(sid, { body, contentType: req.headers['content-type'], name: url.searchParams.get('name') }) }); }
+    try { const body = await readRaw(req); return json(res, 200, { files: uploads.accept(sid, { body, contentType: req.headers['content-type'], name: url.searchParams.get('name'), stage: url.searchParams.get('stage') === '1' }) }); }
     catch (e) { return error(res, e.code === 'too-big' ? 413 : 400, e.message); }
   }
   const uploadGet = /^\/api\/chat\/upload\/([0-9a-f-]{36})$/.exec(path);
@@ -2377,7 +2733,7 @@ async function api(req, res, path, method, url) {
     workspaces = workspaces.filter((w) => w.id !== id);
     saveWorkspaces();
     if (removed?.path && !workspaces.some((w) => w.path === removed.path)) {
-      try { workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
+      try { await workspaceIndexManager.removeWorkspace(removed.path); } catch { /* best effort */ }
       try { cognitiveMemoryStore.forgetWorkspace?.(removed.path); } catch { /* best effort */ }
     }
     return json(res, 200, { ok: true });
@@ -2385,36 +2741,6 @@ async function api(req, res, path, method, url) {
 
   // A native folder chooser. Asking someone who finds computers daunting to type
   // an absolute path is not a real option, so this borrows the system dialog.
-  /* "Add from folder" promised to install a skill and, until now, cleared the
-     search box instead — a button whose label and action had nothing to do with
-     each other. This does the thing the label says: choose a folder, check it
-     looks like a skill, copy it into the workspace's skills directory. */
-  if (path === '/api/skills/add' && method === 'POST') {
-    try {
-      // The dialog is the normal path; a typed `path` in the body stands in where none exists.
-      const typed = await typedFolder((await readBody(req)).path, { isAbsolute });
-      const picked = typed ? { path: typed } : await chooseFolder('Choose a skill folder (it should contain SKILL.md)');
-      if (picked.unavailable) {const u=chooserUnavailable(picked);return error(res,501,u.message,{code:u.code});};
-      if (picked.cancelled) return json(res, 200, { cancelled: true });
-      const chosen = picked.path;
-      const base = basename(chosen);
-      const mdPath = join(chosen, 'SKILL.md');
-      if (!existsSync(mdPath)) {
-        return error(res, 400, `That folder has no SKILL.md, so there is nothing for the model to read. A skill folder holds a SKILL.md with its instructions.`);
-      }
-      const dest = join(WORKSPACE, 'skills', base);
-      if (existsSync(dest)) {
-        return error(res, 400, `A skill called "${base}" is already in this workspace. Rename the folder, or remove the existing one first.`);
-      }
-      mkdirSync(join(WORKSPACE, 'skills'), { recursive: true });
-      copyTree(chosen, dest);      // (not cpSync: a recursive cpSync of a path with non-Latin characters ends the host on Windows, #8466, copy-tree.mjs)
-      return json(res, 200, { added: base });
-    } catch (e) {
-      // Dismissing the dialog is { cancelled: true } above; anything thrown here is a real problem.
-      return error(res, 400, e.message);
-    }
-  }
-
   if (path === '/api/workspaces/pick' && method === 'POST') {
     try {
       const typed = await typedFolder((await readBody(req)).path, { isAbsolute });
@@ -2428,13 +2754,15 @@ async function api(req, res, path, method, url) {
   }
 
   // --- agent --------------------------------------------------------------
-  if (path === '/api/agent/status' && method === 'GET') return json(res, 200, agent.status());
+  if (path === '/api/agent/status' && method === 'GET') return json(res, 200, { ...agent.status(), pendingSessionMaintenance: lifecycle.pendingCount() });
   // A chat the person deleted in the app: drop its Harness session and the host's entry for it, so the two registries
   // do not grow with every chat of every day (the app's memory climbed until the WebView2 renderer OOMed).
   if (path === '/api/agent/chat/forget' && method === 'POST') {
     const body = await readBody(req);
     if (typeof body.chatId !== 'string' || !body.chatId) return error(res, 400, 'chatId is required');
-    agent.forget(body.chatId);
+    // A delayed notification from an older window must not detach a live chat.
+    if (!chatStore.deleted(body.chatId)) return error(res, 409, 'Delete the conversation in the library first.');
+    await lifecycle.drain();
     return json(res, 200, { ok: true });
   }
   // Reset a chat's Harness session while keeping its saved messages/plan (e.g. "Continue in a fresh context").
@@ -2510,7 +2838,11 @@ async function api(req, res, path, method, url) {
   const planAct = /^\/api\/plan\/(approve|edit|reject)$/.exec(path);
   if (planAct && method === 'POST') {
     const body = await readBody(req);
-    try { return json(res, 200, agent.planControl({ chatId: String(body.sessionId ?? body.chatId ?? ''), planId: typeof body.planId === 'string' ? body.planId : null, action: planAct[1], steps: body.steps, title: body.title })); }
+    const chatId = String(body.sessionId ?? body.chatId ?? '');
+    // Every edit keeps the plan ID. Check the exact revision the person reviewed before accepting an action.
+    if (body.expectedUpdatedAt && agent.planState(chatId)?.updatedAt !== body.expectedUpdatedAt)
+      return error(res, 409, 'This plan changed. Review the latest version in this chat.');
+    try { return json(res, 200, agent.planControl({ chatId, planId: typeof body.planId === 'string' ? body.planId : null, action: planAct[1], steps: body.steps, title: body.title })); }
     catch (e) { return error(res, e.code === 'plan-gone' || e.code === 'plan-used' ? 409 : 400, e.message); }
   }
   if (path === '/api/chat/pause-for-update' && method === 'POST') {
@@ -2525,22 +2857,22 @@ async function api(req, res, path, method, url) {
   }
   // A follow-up for the live parent on the same Harness session.
   if (path === '/api/chat/steer' && method === 'POST') {
-    const { sessionId, message } = await readBody(req);
+    const { sessionId, requestId, message } = await readBody(req);
     if (!validChatId(sessionId)) return error(res, 400, 'That is not a chat id.');
-    try { return json(res, 200, await agent.steerMessage({ chatId: sessionId, text: message })); }
-    catch (e) { return error(res, e.code === 'steer-idle' ? 409 : e.code === 'steer-empty' ? 400 : 502, e.message); }
+    try { return json(res, 200, await agent.steerMessage({ chatId: sessionId, requestId, text: message })); }
+    catch (e) { return error(res, e.code === 'steer-idle' ? 409 : e.code === 'turn-changed' ? 412 : e.code === 'steer-empty' ? 400 : 502, e.message); }
   }
   // Messages typed while a goal runs: queued (shown as queued), taken back, or listed.
   if (path === '/api/chat/queue' && method === 'GET') return json(res, 200, agent.takeQueue(url.searchParams.get('sessionId') ?? '', { release: url.searchParams.get('release') === '1' }));
   if (path === '/api/chat/queue' && method === 'POST') {
     const body = await readBody(req);
-    try { return json(res, 200, agent.queueMessage({ chatId: String(body.sessionId ?? ''), text: body.message })); }
-    catch (e) { return error(res, e.code === 'queue-idle' ? 409 : 400, e.message); }
+    try { return json(res, 200, agent.queueMessage({ chatId: String(body.sessionId ?? ''), requestId: body.requestId, text: body.message })); }
+    catch (e) { return error(res, e.code === 'queue-idle' ? 409 : e.code === 'turn-changed' ? 412 : 400, e.message); }
   }
   // The person's answer to a question the agent asked, or a skip (#4244).
   if (path === '/api/chat/answer' && method === 'POST') {
     const body = await readBody(req);
-    try { return json(res, 200, await agent.answerQuestion({ chatId: String(body.sessionId ?? ''), callId: String(body.callId ?? ''), answers: body.answers, skip: body.skip === true })); }
+    try { return json(res, 200, await agent.answerQuestion({ chatId: String(body.sessionId ?? ''), requestId: body.requestId, callId: String(body.callId ?? ''), answers: body.answers, skip: body.skip === true })); }
     catch (e) { return error(res, e.code === 'question-gone' ? 409 : 400, e.message); }
   }
   if (path === '/api/chat/helpers' && method === 'GET') {
@@ -2635,17 +2967,38 @@ async function api(req, res, path, method, url) {
   if (path === '/api/chat/approval' && method === 'POST') {
     const b = await readBody(req);
     if (typeof b.sessionId !== 'string' || typeof b.toolId !== 'string' || !['approve', 'deny'].includes(b.decision)) return error(res, 400, 'sessionId, toolId and decision (approve or deny) are required');
-    try { return json(res, 200, await agent.approve({ chatId: b.sessionId, callId: b.toolId, decision: b.decision })); }
+    if (!b.approvalKey || typeof b.approvalKey !== 'string') return error(res, 409, 'Review the current request before answering.');
+    if (b.decision === 'approve') {
+      try {
+        const cwd = agent.workingFolder?.(b.sessionId);
+        if ((b.expectedFolder && resolve(b.expectedFolder) !== resolve(chatRoot(b.sessionId))) || (cwd && resolve(cwd) !== resolve(chatRoot(b.sessionId)))) return error(res, 409, 'This folder changed. Review the action again.');
+      } catch (e) { return error(res, 409, e.message); }
+    }
+    try { return json(res, 200, await agent.approve({ chatId: b.sessionId, requestId: b.requestId, callId: b.toolId, decision: b.decision, approvalKey: b.approvalKey, requestedAt: b.requestedAt })); }
     catch (e) { return error(res, e.code === 'approval-gone' ? 409 : 400, e.message); }
   }
   /* The desktop shell's own choices (#3402, #3477): the port it asks for, the tray, and a desktop notification through the shell. */
   if (path === '/api/locale' && method === 'GET') return json(res, 200, systemLocale());
-  if (path === '/api/shell' && method === 'GET') return json(res, 200, shellState());
+  if (path === '/api/shell' && method === 'GET') return json(res, 200, await shellState());
+  if (path === '/api/shell/tray' && method === 'POST') {
+    const b = await readBody(req);
+    const flags = typeof b.quit === 'string' ? { quit: b.quit.slice(0, 128) } : {
+      latest: typeof b.latest === 'string' ? b.latest.slice(0, 200) : '',
+      update: b.update === true ? '1' : '0', downloads: b.downloads === true ? '1' : '0',
+    };
+    const result = await appUi.tray(flags);
+    if (result.action?.[0] === 'latest') {
+      const entry = chatStore.summary(result.action[1]);
+      if (!entry || entry.archived || entry.trashedAt || entry.workspace !== b.workspace || result.action[1] !== flags.latest)
+        result.action = ['history', ''];
+    }
+    return json(res, 200, result);
+  }
   if (path === '/api/shell/prefs' && method === 'POST') {
     const b = await readBody(req);
     try { writeShellPrefs(b); } catch (e) { return error(res, 400, e.message); }
     if ('autoStart' in (b ?? {}) && shellNotifier) void shellNotifier.setAutoStart(b.autoStart === true).catch(() => {});
-    return json(res, 200, shellState());
+    return json(res, 200, await shellState());
   }
   if (path === '/api/shell/notify' && method === 'POST') {
     const b = await readBody(req);
@@ -2661,7 +3014,8 @@ async function api(req, res, path, method, url) {
   if (path === '/api/chat/mode' && method === 'POST') {
     const b = await readBody(req);
     if (typeof b.sessionId !== 'string' || !['manual', 'plan', 'bypass'].includes(b.mode)) return error(res, 400, 'sessionId and mode (manual, plan or bypass) are required');
-    try { return json(res, 200, await agent.setMode(b.sessionId, b.mode)); } catch (e) { return error(res, e.code === 'mode-unavailable' ? 409 : 502, e.message); }
+    if (!b.requestId || typeof b.requestId !== 'string') return error(res, 409, 'Review the current reply before changing its mode.');
+    try { return json(res, 200, await agent.setMode(b.sessionId, b.mode, b.requestId)); } catch (e) { return error(res, e.code === 'mode-unavailable' ? 409 : 502, e.message); }
   }
   if (path === '/api/chat/title' && method === 'POST') {
     const b = await readBody(req);
@@ -2670,8 +3024,11 @@ async function api(req, res, path, method, url) {
     const answer = String(b?.answer ?? '').trim();
     const messages = buildTitleMessages(prompt, answer);
     let instance = null;
-    if (native.hasLive() || b?.nativeModelId) {
+    // A background chat can finish after the selected model changed. Never retarget its title.
+    if (b.boundProvider && !b.remoteModel && !b.nativeModelId) return json(res, 200, { title: null });
+    if (b.boundProvider ? !b.remoteModel && b.nativeModelId : native.hasLive() || b.nativeModelId) {
       try { instance = native.resolveInstance(b?.nativeModelId ?? native.state().defaultId); } catch { instance = null; }
+      if (b.boundProvider && instance?.id !== b.nativeModelId) return json(res, 200, { title: null });
     }
     if (instance && skipAutoTitle(instance)) return json(res, 200, { title: null });   // one slot: the request would replace the chat the agent works in (title-policy.mjs)
     if (instance) {
@@ -2716,6 +3073,7 @@ async function api(req, res, path, method, url) {
   if (path === '/api/chat/attach' && method === 'POST') {
     const b = await readBody(req);
     if (typeof b.sessionId !== 'string' || !b.sessionId) return error(res, 400, 'sessionId is required');
+    if (!validTurnId(b.requestId)) return error(res, 400, 'A request ID is required to reconnect.');
     const controller = new AbortController();
     res.on('close', () => { if (!res.writableEnded) controller.abort(); });
     let started = false;
@@ -2725,8 +3083,16 @@ async function api(req, res, path, method, url) {
       res.write(`${JSON.stringify(frame)}
 `);
     };
-    const attached = agent.attach({ chatId: b.sessionId, requestId: typeof b.requestId === 'string' ? b.requestId : null, onFrame: write, signal: controller.signal });
-    if (!attached) return error(res, 404, 'There is no turn to take over.', { code: 'no-turn' });
+    const attached = agent.attach({ chatId: b.sessionId, requestId: b.requestId, onFrame: write, signal: controller.signal });
+    if (!attached) {
+      // The old host may be gone. Reading a checkpoint must never start a model,
+      // approve a tool or replay the prompt. EOF marks a partial answer.
+      const frames = await chatRecovery.replay(b.sessionId, b.requestId, savedChat);
+      if (!frames) return error(res, 404, 'There is no turn to take over.', { code: 'no-turn' });
+      for (const frame of frames) write(frame);
+      res.end();
+      return;
+    }
     await Promise.race([attached.ended, new Promise(r => controller.signal.addEventListener('abort', r, { once: true }))]);
     if (!res.writableEnded) res.end();
     return undefined;
@@ -2735,15 +3101,17 @@ async function api(req, res, path, method, url) {
   if (path === '/api/chat/stop' && method === 'POST') {
     const b = await readBody(req);
     if (typeof b.sessionId !== 'string') return error(res, 400, 'sessionId is required');
+    if (b.requestId !== undefined && !validTurnId(b.requestId)) return error(res, 400, 'Invalid request ID.');
     // A Time-skip trial of this chat is stopped by the same Stop button (and cleans up its copies).
     const trialId = trialByChat.get(b.sessionId);
-    if (trialId) return json(res, 200, { stopped: await stopTrial(trialId), ended: 'time-skip' });
-    try { return json(res, 200, await agent.stop(b.sessionId)); } catch (e) { return error(res, 502, e.message); }
+    if (trialId && b.requestId === undefined) return json(res, 200, { stopped: await stopTrial(trialId), ended: 'time-skip' });
+    try { return json(res, 200, await agent.stop(b.sessionId, { requestId: b.requestId })); } catch (e) { return error(res, 502, e.message); }
   }
 
   // --- chat ---------------------------------------------------------------
   if ((path === '/api/chat/stream' || path === '/api/plan/start-goal') && method === 'POST') {
     const body = await readBody(req,12*1024*1024);
+    if (body.requestId !== undefined && !validTurnId(body.requestId)) return error(res, 400, 'Invalid request ID.');
     if (path === '/api/plan/start-goal') { body.message = '/plan start'; if (typeof body.planId !== 'string') return error(res, 400, 'planId is required'); }
     let images;try{const named=Array.isArray(body.imageIds)&&body.imageIds.length?uploads.dataUrls(typeof body.sessionId==='string'?body.sessionId:'',body.imageIds):[];images=validateChatImages([...(Array.isArray(body.images)?body.images:[]),...named]);}catch(e){return error(res,400,e.message);}
     if(images.length&&body.remoteModel){const own=modelProviders.withSecrets().find(c=>c.id===body.remoteModel.connectionId);const row=own?.models.find(m=>m.id===body.remoteModel.modelId);const refused=await pictureRefusal(own,row);if(refused)return error(res,409,refused);}
@@ -2754,6 +3122,12 @@ async function api(req, res, path, method, url) {
     /* Which workspace the caller is in, so a skill narrowed to one project
        does not fire in another. */
     const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : null;
+    if (body.sessionId && lifecycle.block(body.sessionId))
+      return error(res, 409, 'Restore this conversation before sending.');
+    if (body.sessionId && body.agent !== false && body.mode !== 'chat' && body.tools !== false) {
+      try { chatRoot(body.sessionId, workspaceId); }
+      catch (e) { return error(res, 409, e.message); }
+    }
 
     res.writeHead(200, {
       'content-type': 'application/x-ndjson; charset=utf-8',
@@ -2773,15 +3147,48 @@ async function api(req, res, path, method, url) {
       : !chatId ? 'This request did not name a chat.'
       : !(body.remoteModel || native.hasLive()) ? 'The agent needs a loaded Strata model or an API model.'
       : agentWindowNoteFor(body);
-    if (chatId && !agentSkip) {
-      const capability = agent.status();
-      const turnCwd = chatFolders.get(chatId) ?? (workspaceId ? workspaces.find(w => w.id === workspaceId)?.path : null) ?? WORKSPACE;
+    const capability = chatId && !agentSkip ? agent.status() : null;
+    // A plan action must never fall through to a model as the literal text "/plan start".
+    if ((path === '/api/plan/start-goal' || body.goalAction === 'resume') && (!capability || capability.state === 'unavailable')) {
+      res.end(JSON.stringify({ type: 'error', requestId: body.requestId, message: agentSkip || 'The agent is unavailable. Check the agent settings and try again.' }) + '\n');
+      return;
+    }
+    // Atomically claim this ID before resetting a reply checkpoint, taking
+    // attachments or issuing any commands. A client reload uses /attach.
+    let admission;
+    if (capability && capability.state !== 'unavailable') body.requestId ??= `req-${randomUUID()}`;
+    if (chatId && body.requestId) {
+      try {
+        if (capability && capability.state !== 'unavailable') {
+          admission = agent.reserveRequest(chatId, body.requestId, controller.signal);
+        } else if (agent.requestReceipt(chatId, body.requestId)) {
+          res.end(JSON.stringify({ type: 'error', requestId: body.requestId, code: 'request-duplicate',
+            message: 'This message was already submitted. Reopen this chat to check the result.' }) + '\n');
+          return;
+        }
+      } catch (e) {
+        const plain = ['request-storage', 'request-duplicate', 'turn-active', 'update-paused', 'chat-inactive', 'AGENT_SESSION_RECOVERY'].includes(e?.code)
+          ? e : { code: 'request-storage', message: 'Could not verify this request. Check local storage before trying again.' };
+        res.end(JSON.stringify({ type: 'error', requestId: body.requestId, code: plain.code, message: plain.message }) + '\n');
+        return;
+      }
+    }
+    const journal = chatRecovery.begin(chatId, body.requestId, () => {
+      if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify({
+        type: 'notice', code: 'chat-checkpoint', message: 'Could not save reply progress. Keep this window open until the reply is saved.',
+      }) + '\n');
+    });
+    // The Harness keeps its writer when the last page disappears.
+    if (!capability || capability.state === 'unavailable') res.once('close', () => journal?.finish());
+    if (chatId && capability) {
       if (capability.state !== 'unavailable') {
         const skipped = mcpSkippedNotices(capability.skippedServers);
         for (const notice of skipped) res.write(`${JSON.stringify({ type: 'notice', ...notice })}\n`);
+        let turnFolder = null;
+        try { turnFolder = chatRoot(chatId, workspaceId); } catch { /* the turn itself says that the folder is gone */ }
         const turnCtx = {
           sessionId: chatId,
-          workspacePath: turnCwd,
+          workspacePath: turnFolder,
           mode: typeof body.mode === 'string' ? body.mode : 'manual',
           history: Array.isArray(body.history) ? body.history : [],
           vision: !body.remoteModel && !!native.readyInstances().find(i => i.id === (body.nativeModelId ?? native.state().defaultId))?.vision,
@@ -2790,9 +3197,10 @@ async function api(req, res, path, method, url) {
         const clearTurnCtx = () => { if (activeVisualTurns.get(chatId) === turnCtx) activeVisualTurns.delete(chatId); };
         let detachedEnded = null;
         try {
-          const result = await runAgentTurn({ res, controller, chatId, body, message, workspaceId, images });
+          const result = await runAgentTurn({ res, controller, chatId, body, message, workspaceId, images, journal, admission });
           if (result?.detached && result.ended) detachedEnded = result.ended;
         } finally {
+          admission?.finishCommand('interrupted');
           if (detachedEnded) void detachedEnded.finally(clearTurnCtx);
           else clearTurnCtx();
         }
@@ -2812,6 +3220,7 @@ async function api(req, res, path, method, url) {
         explicit: body.visualBrowser === true,
       });
       if (wantsVisual) {
+        const turnCwd = chatRoot(chatId, workspaceId);
         let endpoint = null;
         let servingEntry = null;
         const turnStarted = Date.now();
@@ -2855,6 +3264,8 @@ async function api(req, res, path, method, url) {
               ? qwen4EffortWord(thinkKey)
               : dsv41Local
               ? dsv41EffortWord(thinkKey)
+              : glimmerLocal
+              ? glimmerEffortWord(thinkKey)
               : nemoLocal
               ? nemochonkEffortWord(thinkKey)
               : glimmerLocal
@@ -2870,6 +3281,9 @@ async function api(req, res, path, method, url) {
                 : ({ off: 'none', max: 'high' }[thinkKey] ?? (thinkKey === 'xhigh' ? 'high' : thinkKey));
             const tBudget = Number.isInteger(body.thinkingBudget) && body.thinkingBudget > 0 ? Math.min(body.thinkingBudget, 262144) : 0;
             endpoint = {
+              assertCurrent: () => {
+                if (native.resolveInstance(instance.id) !== instance) throw new Error('The model server changed. Reload this model.');
+              },
               baseUrl: `http://127.0.0.1:${instance.port}/v1`,
               apiKey: instance.key,
               modelId: instance.apiModelId,
@@ -2918,6 +3332,7 @@ async function api(req, res, path, method, url) {
               skills: applied.map(s => s.name),
               signal: turnSignal,
               onFrame: frame => {
+                journal?.frame(servingEntry ? { ...frame, requestId: servingEntry.id } : frame);
                 if (!res.writableEnded && !res.destroyed) {
                   res.write(`${JSON.stringify({ ...frame, ...(servingEntry ? { requestId: servingEntry.id } : {}) })}\n`);
                 }
@@ -2946,12 +3361,13 @@ async function api(req, res, path, method, url) {
     }
 
     // A plain chat turn says what it is doing too (reading the message, thinking with a token count, writing).
-    const plain = withPlainStatus(frame => { if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`); });
+    const plain = withPlainStatus(frame => { journal?.frame(frame); if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(frame)}\n`); });
     res.on('close', () => plain.dispose());
     await runTurn({
       message,
       history: Array.isArray(body.history) ? body.history : [],
       onFrame: plain,
+      clientRequestId: body.requestId,
       signal: controller.signal,
       req,
       client: 'Strata chat',
@@ -2978,7 +3394,10 @@ async function openai(req, res, path, method, via) {
   // Without an API key, a web page of another site may not use the model (serving.mjs v1OriginRefused; strata serve has the same rule).
   if (serving.v1OriginRefused(req, via)) return error(res, 403, V1_FOREIGN_PAGE);
   try {
-    return await routeInference(req, res, path, method, via);
+    if (committingUpdate && method !== 'GET') return error(res, 503, 'Strata is applying an update.');
+    if (method !== 'GET') activeWrites++;
+    try { return await routeInference(req, res, path, method, via); }
+    finally { if (method !== 'GET') activeWrites--; }
   } catch (err) {
     const tooLarge = err instanceof BodyTooLargeError;
     if (!tooLarge && !(err instanceof InvalidJsonError)) throw err;
@@ -2996,7 +3415,7 @@ async function openai(req, res, path, method, via) {
 async function routeInference(req, res, path, method, via) {
   const maxBody = inferenceBodyLimit();
   if(native.state().instances.length){
-    if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.state().instances)});
+    if(path==='/v1/models'&&method==='GET')return json(res,200,{object:'list',data:nativeModelEntries(native.readyInstances())});
     if(method==='POST'&&['/v1/chat/completions','/v1/messages','/v1/responses'].includes(path)){if(store.get().serving?.pauseServing)return error(res,503,'New API requests are paused.');if(path==='/v1/responses'&&!native.state().capabilities.responses)return error(res,501,'Update the native Strata installation to use the Responses API.');return nativeGateway({req,res,path,body:await readBody(req,maxBody),control:native,serving,mcpAllowed:model=>serving.mcpToolsAllowed(req,via,model)});}
   }
   if(path==='/v1/responses'&&method==='POST')return error(res,503,'Load a native Strata model to use the Responses API.');
@@ -3209,22 +3628,8 @@ async function staticFile(req, res, path) {
 
 /* ------------------------------------------------------------------ start --- */
 
-server.on('error', error => {
-  if (server.listening) { console.error(`[strata] ${error.message}`); return; }
-  // a taken or Windows-reserved port: one plain sentence instead of a stack trace
-  console.error(`[strata] ${listenProblem(error, PORT, HOST)}`);
-  if (error?.code === 'EADDRINUSE') {
-    // #8819: the port is held by an App Host an earlier session left behind. It answers /api/health like a healthy host: leave it running and exit 0, and the shell
-    // that started this process attaches to it (desktop start_host) instead of showing "START FAILED". Anything else on the port stays the failure it was.
-    void appHostAnswers(PORT, HOST).then(answers => {
-      if (answers) console.error(`[strata] A Strata host already answers on port ${PORT}: not starting a second one, the app attaches to it.`);
-      process.exit(answers ? 0 : 1);
-    });
-    return;
-  }
-  process.exit(1);
-});
-server.listen(PORT, HOST, () => {
+startup.finish(serveRequest, () => {
+  void chatRecovery.prune(chatStore);
   if (process.send) process.send({ type: 'strata-ready', port: PORT });
   // Engines a lost owner left behind (an earlier crash, an older version): ended after a PID + start time + command-line check.
   if (control && process.env.STRATA_PACKAGED === '1') control.cleanup().catch(() => {});
@@ -3247,10 +3652,15 @@ const shutdown = async () => {
   // #6661: drain any in-flight or queued chat saves to disk before tearing down sockets and exiting.
   await drainChatStore(chatStore, { inFlight: inFlightChatSaves, timeoutMs: CHAT_DRAIN_MS });
   server.closeAllConnections?.();
-  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.close(),visualBrowser.close()]);
+  await engineLibrary.close();
+  await Promise.allSettled([localShare.stop(),cloudflare.stop(),native.close(),agent.closeRuntime(),visualBrowser.close()]);
+  await lifecycle.close();
+  await agent.close();
   cognitiveMemoryStore.close();
-  workspaceIndexManager.close();
+  await workspaceIndexManager.close();
+  await chatRecovery.drain();
   await drainChatStore(chatStore, { timeoutMs: 1000 });
+  await chatStore.close();
   process.exit(0);
 };
 // Every ordinary way of being told to stop takes the clean path: Ctrl+C, kill, the terminal closing (SIGHUP), Ctrl+Break.

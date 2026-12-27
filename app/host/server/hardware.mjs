@@ -2,9 +2,10 @@
  * Hardware detection.
  *
  * Real probes, cross-platform, never fatal: if a command is missing we fall back
- * to Node's os module and a CPU-only verdict. The onboarding wizard shows exactly
+ * to Node's os module and a missing GPU verdict. The onboarding wizard shows exactly
  * what was found.
  */
+import { sharesMemory } from './model-devices.mjs';
 import os from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { parseCpuTopology, parseWindowsProcessors, parseNvidiaDevices, detectDrmGpus } from './device-probes.mjs';
@@ -195,7 +196,7 @@ async function detectGpus(platform, totalGb) {
       for(const card of windowsOtherGpus(rows,dx))gpus.push({...card,index:gpus.length,unified:false,backend:'vulkan'});
     }catch{}
   }
-  gpus.forEach((g,i)=>{g.index=i;});
+  gpus.forEach((g,i)=>{g.index=i; g.unified = sharesMemory(g);});
 
   return gpus;
 }
@@ -214,9 +215,9 @@ function pickAccelerator(gpus, cpu, totalGb) {
   }
   return {
     backend: 'cpu',
-    label: `${cpu.model.split('@')[0].trim()} (CPU only)`,
-    usableVramGb: round(totalGb * 0.5, 1),
-    unified: true,
+    label: 'No compatible GPU detected',
+    usableVramGb: 0,
+    unified: false,
   };
 }
 
@@ -230,7 +231,7 @@ function buildChecks(hw) {
           id: 'gpu',
           label: 'GPU and driver',
           state: 'warn',
-          detail: 'No GPU accelerator found — Strata will run on the CPU',
+          detail: 'Local models require a supported GPU. Check the graphics driver or use an API connection.',
           value: accel.label,
         }
       : {

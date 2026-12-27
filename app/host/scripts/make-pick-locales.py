@@ -55,7 +55,7 @@ add("This version would take about {0} of graphics memory and {1} of RAM.",
     "이 버전은 그래픽 메모리 약 {0}와 RAM 약 {1}을 사용합니다.", "Cette version occuperait environ {0} de mémoire graphique et {1} de RAM.")
 
 here = Path(__file__).resolve().parent.parent / "src" / "locales"
-NBSP = " "
+NBSP = "\u00a0"
 
 
 def french(text):
@@ -66,10 +66,16 @@ def french(text):
 
 
 for lang in LANGS:
+    # The newer picker copy is maintained directly in the locale files.
+    path = here / f"pick-{lang}.json"
+    existing = json.loads(path.read_text(encoding="utf-8"))
     data = {}
     for i, entry in enumerate(S):
+        if i == 2:  # vp03 was retired with the combined memory and disk label
+            continue
         text = entry[lang]
         assert sorted(re.findall(r"\{\d+\}", entry["en"])) == sorted(re.findall(r"\{\d+\}", text)), (lang, entry["en"], text)
         data[f"vp{i + 1:02d}"] = french(text) if lang == "fr" else text
-    (here / f"pick-{lang}.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-print("written", len(S), "strings in", len(LANGS), "languages")
+    data.update({k: v for k, v in existing.items() if k not in data and k != "vp03"})
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+print("updated", len(S) - 1, "strings in", len(LANGS), "languages")

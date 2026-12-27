@@ -6,7 +6,7 @@
  * list (bundled, written, added, edited, switched on or off) into one folder the Harness is told to scan (`materializeSkills`), every time
  * anything changes. The Harness watches that folder, so a skill saved in the app is there for the next message without a restart.
  */
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { copyTree } from './copy-tree.mjs';
@@ -67,10 +67,11 @@ export function skillSlug(name) {
 }
 
 const yamlText = value => JSON.stringify(String(value ?? '').replace(/\s+/g, ' ').trim());
+const hashedSlug = value => `skill-${createHash('sha256').update(value).digest('hex').slice(0, 16)}`;
 
 /** `SKILL.md` text: the frontmatter the Harness reads, then the instructions. */
 export function skillFileText({ name, title = null, description, body, hidden = false }) {
-  return `---\nname: ${skillSlug(name)}\n${title ? `title: ${yamlText(title)}\n` : ''}description: ${yamlText(description || name)}\n${hidden ? 'disable-model-invocation: true\n' : ''}---\n\n${String(body ?? '').trim()}\n`;
+  return `---\nname: ${skillSlug(name)}\n${title ? `title: ${yamlText(title)}\n` : ''}description: ${yamlText(description ?? name)}\n${hidden ? 'disable-model-invocation: true\n' : ''}---\n\n${String(body ?? '').trim()}\n`;
 }
 
 /** Name, description and instructions out of a SKILL.md (frontmatter optional). */
@@ -95,14 +96,49 @@ export function parseSkillFile(text) {
   return { name: field('name'), title: field('title'), description: field('description'), body: raw.slice(m[0].length).trim() };
 }
 
+/** Keep the import review identical to the entry a folder scan would show. */
+export function folderSkill(name, text, source = 'workspace') {
+  const parsed = parseSkillFile(text);
+  const label = name.replace(/-/g, ' ');
+  return {
+    name: parsed.title || label.replace(/^./, c => c.toUpperCase()),
+    description: parsed.description ?? (source === 'created' ? 'A skill you wrote.' : `Workspace skill loaded from ${name}/SKILL.md`),
+    triggers: [label],
+    body: parsed.body,
+  };
+}
+
+/** Reserve the new folder exclusively. Roll back only a folder this operation created. */
+export function installSkillFolder(root, name, install) {
+  const dir = join(root, name);
+  mkdirSync(root, { recursive: true });
+  if (!lstatSync(root).isDirectory()) throw new Error('The skills folder must be a regular directory.');
+  try { mkdirSync(dir, { mode: 0o700 }); }
+  catch (e) {
+    if (e.code === 'EEXIST') throw duplicateSkill(name);
+    throw e;
+  }
+  try { install(dir); }
+  catch (e) {
+    rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+export function duplicateSkill(name) {
+  return Object.assign(new Error(`You already have a skill called “${name}”. Choose a different name or folder.`), { code: 'skill-already-exists' });
+}
+
 /** Where a skill written in the app lives, and writing it there. */
-export function writeCreatedSkill(root, { name, description, body }) {
-  const id = skillSlug(name);
-  if (!id) throw new Error('Give the skill a name with letters or numbers in it.');
-  const dir = join(root, id);
-  if (existsSync(dir)) throw new Error(`You already have a skill called "${id}". Choose another name, or edit the one you have.`);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'SKILL.md'), skillFileText({ name: id, title: String(name).trim(), description, body }));
+export function writeCreatedSkill(root, { name, description, body }, save = () => {}) {
+  const title = String(name ?? '').trim();
+  if (!/[\p{L}\p{N}]/u.test(title)) throw new Error('Give the skill a name with letters or numbers in it.');
+  // The Harness requires an ASCII slug even when the entire title is written in another script.
+  const id = skillSlug(title) || hashedSlug(title.normalize('NFC'));
+  installSkillFolder(root, id, dir => {
+    writeFileSync(join(dir, 'SKILL.md'), skillFileText({ name: id, title, description, body }), { flag: 'wx' });
+    save(`my-${id}`);
+  });
   return id;
 }
 
@@ -124,7 +160,7 @@ export function materializeSkills(root, skills, folders = {}) {
   for (const s of skills) {
     if (!s.body?.trim()) continue;
     const naturalSlug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
-    const slug = naturalSlug || `skill-${createHash('sha256').update(s.id).digest('hex').slice(0, 16)}`;
+    const slug = naturalSlug || hashedSlug(s.id);
     let unique = slug, n = 2;
     // A folder the person put here by hand is theirs: a skill with the same name goes under another name instead of over it (#6857).
     while (keep.has(unique) || isForeign(root, unique, manifest)) unique = `${slug}-${n++}`;
@@ -135,7 +171,7 @@ export function materializeSkills(root, skills, folders = {}) {
     const baseDesc = `${s.name}. ${s.description ?? ''}`.trim();
     const extraTriggers = triggerList.filter(t => !baseDesc.toLowerCase().includes(t.toLowerCase()));
     const fullDesc = extraTriggers.length ? `${baseDesc} (Triggers: ${extraTriggers.join(', ')})` : baseDesc;
-    const text = skillFileText({ name: unique, title: naturalSlug ? null : s.name,
+    const text = skillFileText({ name: unique, title: !naturalSlug || /^skill-[a-f0-9]{16}$/.test(slug) ? s.name : null,
       description: fullDesc, body: s.body, hidden: s.enabled === false });
     const file = join(dir, 'SKILL.md');
     // Only a changed skill is rewritten: the agent watches this folder and treats every write as a change to its list.
@@ -210,11 +246,13 @@ function isForeign(root, name, manifest) {
   return !(manifest === null && looksWritten(root, name));
 }
 
+const archiveTime = date => date.toISOString().replace(/[-:.TZ]/g, '').slice(0, 14);
+
 /** Move a user-created or workspace skill folder into `skills-removed/<name>-<time>` (#7209). */
 export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REMOVED, maxBytes = MAX_ARCHIVED_SKILLS_BYTES } = {}) {
   const cleanName = basename(sourceDir).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'skill';
   mkdirSync(removedRoot, { recursive: true });
-  const to = join(removedRoot, `${cleanName}-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`);
+  const to = join(removedRoot, `${cleanName}-${archiveTime(new Date())}-${Math.random().toString(36).slice(2, 6)}`);
   try { renameSync(sourceDir, to); } catch {
     copyTree(sourceDir, to);      // (not cpSync: #8466, copy-tree.mjs)
     rmSync(sourceDir, { recursive: true, force: true });
@@ -226,9 +264,11 @@ export function archiveSkillFolder(sourceDir, removedRoot, { maxCount = KEEP_REM
         const full = join(removedRoot, e.name);
         let mtimeMs = 0;
         try { mtimeMs = statSync(full).mtimeMs; } catch { /* ignore */ }
-        return { name: e.name, full, mtimeMs };
+        // Moving a folder preserves its old mtime. The suffix records when it was archived.
+        const time = /-(\d{14})-[a-z0-9]+$/.exec(e.name)?.[1] ?? archiveTime(new Date(mtimeMs));
+        return { full, time, mtimeMs };
       })
-      .sort((a, b) => a.name.localeCompare(b.name) || a.mtimeMs - b.mtimeMs);
+      .sort((a, b) => Number(a.full === to) - Number(b.full === to) || a.time.localeCompare(b.time) || a.mtimeMs - b.mtimeMs);
     while (entries.length > maxCount) {
       const gone = entries.shift();
       rmSync(gone.full, { recursive: true, force: true });

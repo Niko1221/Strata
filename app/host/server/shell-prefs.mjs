@@ -29,6 +29,7 @@ export function cleanPrefs(raw) {
   return {
     port: validPort(value.port) ? value.port : 0,
     tray: value.tray === true,
+    ...(typeof value.minimize === 'boolean' ? { minimize: value.minimize } : {}),
     language: LANGUAGES.includes(value.language) ? value.language : 'en',
     windowDrawing: validWindowDrawing(value.windowDrawing) ? value.windowDrawing : 'auto',
     ...(value.windowDrawingFallback === true ? { windowDrawingFallback: true } : {}),
@@ -55,6 +56,7 @@ export function writeShellPrefs(patch, file = shellPrefsFile()) {
     if (wanted !== 0 && !validPort(wanted)) throw new Error('Choose a port between 1024 and 65535, or leave it empty to let Strata choose.');
     next.port = wanted;
   }
+  if (patch && 'minimize' in patch) next.minimize = patch.minimize === true;
   if (patch && 'tray' in patch) next.tray = patch.tray === true;
   if (patch && 'language' in patch && LANGUAGES.includes(patch.language)) next.language = patch.language;
   if (patch && 'windowDrawing' in patch) {
@@ -73,6 +75,7 @@ export function writeShellPrefs(patch, file = shellPrefsFile()) {
   const disk = {
     port: next.port,
     tray: next.tray,
+    ...(typeof next.minimize === 'boolean' ? { minimize: next.minimize } : {}),
     language: next.language,
     ...(keepWindowDrawing ? { windowDrawing: next.windowDrawing } : {}),
     ...(next.windowDrawingFallback === true ? { windowDrawingFallback: true } : {}),

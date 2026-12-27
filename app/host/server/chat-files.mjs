@@ -193,6 +193,20 @@ export function rawFile(root, rawPath) {
   return { bytes: readBytes(file), mime };
 }
 
+/** Only the PDFs explicitly included in this turn. Resolve filenames inside
+ * the chat folder on the host, never absolute paths supplied by the page. */
+export function stagedPdfs(root, names) {
+  if (names == null) return [];
+  const invalid = () => new Error('An attached PDF is unavailable. Attach it again in this chat.');
+  if (!Array.isArray(names) || names.length > 64) throw invalid();
+  return [...new Set(names)].map(name => {
+    if (typeof name !== 'string' || /[\\/:*?"<>|\x00-\x1f]/.test(name) || !/\.pdf$/i.test(name)) throw invalid();
+    const file = resolveChatFile(root, '.strata/attachments/' + name);
+    if (!statSync(file).isFile() || !/\.pdf$/i.test(file)) throw invalid();
+    return file;
+  });
+}
+
 /** Files the person attached from a deliverable; the next message to the chat names them (@path), so the assistant reads them again. */
 export function createAttachments() {
   const table = new Map();

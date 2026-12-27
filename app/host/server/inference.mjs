@@ -15,7 +15,7 @@
 import * as supervisor from './supervisor.mjs';
 import { get as getStore } from './store.mjs';
 import { which } from './util.mjs';
-import { cancelOnAbort } from './stream-abort.mjs';
+import { chatOutput, readCompletion } from './completion-stream.mjs';
 import { samplingFromExpert } from './agent/llm-shape.mjs';
 
 /** Where Strata's own API worker listens by default (`serve/server.py`, `--port 8095`). */
@@ -280,99 +280,65 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
 
   onFrame({ type: 'start', demo: false });
 
-  const reader = res.body.getReader();
-  const stopListening = cancelOnAbort(reader, signal);   // the engine's request ends when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
-  const decoder = new TextDecoder();
-  let buffer = '';
   let out = null;
   let promptTokens = null;
   let cachedTokens = null;
   let firstTokenAt = null;
-  let streaming = true;
-  let writing = false;
-  let timings=null,finishReason=null;
+  let phase, timings, toolResult = false;
   /* The speed shown while it streams is the decode speed of everything generated, reasoning included, from the first token: tokens
      (one per streamed chunk, or characters / 4 when the server batches) over the time since the first token, never the visible
      answer over the whole wall time. The engine's own numbers replace it when the answer is done. */
-  let chunks=0,chars=0,lastStats=0;
-  const liveStats=()=>{if(supervised||firstTokenAt===null)return;const now=Date.now();if(now-lastStats<400)return;const seconds=(now-firstTokenAt)/1000;if(seconds<.5)return;lastStats=now;
-   const tokens=chars/Math.max(1,chunks)<8?chunks:Math.ceil(chars/4);onFrame({type:'stats',tokensOut:tokens,tps:Number((tokens/seconds).toFixed(1)),source:'stream'});};
+  // Supervisor throughput may include other requests. Only use this response's timings and deltas.
+  let chunks = 0, chars = 0, lastStats = 0;
+  const liveStats = () => {
+    const now = Date.now();
+    if (now - lastStats < 400 || now - firstTokenAt < 500) return;
+    lastStats = now;
+    const tokens = chars / Math.max(1, chunks) < 8 ? chunks : Math.ceil(chars / 4);
+    onFrame({
+      type: 'stats', elapsedMs: now - started, ttftMs: firstTokenAt - started, tokensOut: tokens,
+      tps: Number((tokens * 1000 / (now - firstTokenAt)).toFixed(1)), source: 'stream',
+      ...(Number.isFinite(timings?.prompt_per_second) ? { promptTps: timings.prompt_per_second } : {}),
+    });
+  };
 
-  const metricsTicker = supervised
-    ? setInterval(() => {
-        void supervisor.pollMetrics().then((m) => {
-          if (streaming && m.source === 'engine' && m.outputTps > 0) {
-            onFrame({ type: 'stats', tokensOut: out, tps: m.outputTps, promptTps: m.promptTps, source: 'engine' });
-          }
-        }).catch(() => {});
-      }, 900)
-    : null;
-
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const payload = trimmed.slice(5).trim();
-        if (payload === '[DONE]') continue;
-        let parsed;
-        try {
-          parsed = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        if (parsed.error) throw new Error(parsed.error.message ?? 'Inference failed.');
-        if(parsed.strata_mcp)onFrame({type:'native-tool',event:parsed.strata_mcp});
-        if(parsed.timings)timings=parsed.timings;
-        if(parsed.choices?.[0]?.finish_reason)finishReason=parsed.choices[0].finish_reason;
-
-        if (parsed.usage) {
-          if (Number.isFinite(parsed.usage.prompt_tokens)) promptTokens = parsed.usage.prompt_tokens;
-          if (Number.isFinite(parsed.usage.completion_tokens)) out = parsed.usage.completion_tokens;
-          if (Number.isFinite(parsed.usage.prompt_tokens_details?.cached_tokens)) cachedTokens = parsed.usage.prompt_tokens_details.cached_tokens;
-        }
-
-        const delta = parsed.choices?.[0]?.delta;
-        if (!delta) continue;
-
-        // Qwen3-style thinking models stream reasoning separately.
-        if (delta.reasoning_content) {
-          if (firstTokenAt === null) engine?.beginThinking();
-          if (firstTokenAt === null) firstTokenAt = Date.now();
-          chunks++; chars+=delta.reasoning_content.length;
-          onFrame({ type: 'reasoning', text: delta.reasoning_content });
-          liveStats();
-        }
-        if (delta.content) {
-          if (!writing) { engine?.beginGenerating(); writing = true; }
-          if (firstTokenAt === null) firstTokenAt = Date.now();
-          chunks++; chars+=delta.content.length;
-          onFrame({ type: 'delta', text: delta.content });
-          liveStats();
-        }
-      }
-      if (done) break;
+  const output = chatOutput((type, text) => {
+    if (phase !== type) {
+      if (type === 'reasoning') engine?.beginThinking();
+      else engine?.beginGenerating();
+      phase = type;
     }
-  } finally {
-    streaming = false;
-    if (metricsTicker) clearInterval(metricsTicker);
-    stopListening();
-    reader.releaseLock();
-  }
-
+    firstTokenAt ??= Date.now();
+    chunks++;
+    chars += text.length;
+    onFrame({ type, text });
+    liveStats();
+  }, true);
+  await readCompletion(res.body, signal, parsed => {
+    if (parsed.error) throw new Error(parsed.error.message ?? 'Inference failed.');
+    if (parsed.strata_mcp) {
+      const event = parsed.strata_mcp;
+      if (event.id && event.event === 'result' && event.ok === true) toolResult = true;
+      onFrame({ type: 'native-tool', event });
+    }
+    if (parsed.timings) timings = parsed.timings;
+    const usage = parsed.usage;
+    if (Number.isSafeInteger(usage?.prompt_tokens) && usage.prompt_tokens >= 0) promptTokens = usage.prompt_tokens;
+    if (Number.isSafeInteger(usage?.completion_tokens) && usage.completion_tokens > 0) out = usage.completion_tokens;
+    if (Number.isFinite(usage?.prompt_tokens_details?.cached_tokens)) cachedTokens = usage.prompt_tokens_details.cached_tokens;
+    return output.accept(parsed);
+  });
+  output.finish(toolResult);
   signal?.throwIfAborted();
+  const finishReason = 'stop';
   const durationMs = Date.now() - started;
-  const decodeMs = firstTokenAt ? Date.now() - firstTokenAt : durationMs;
-  const tps = Number.isFinite(timings?.predicted_per_second)?timings.predicted_per_second:out !== null && decodeMs > 0 ? Number((out / (decodeMs / 1000)).toFixed(1)) : null;
+  const decodeMs = firstTokenAt === null ? 0 : Date.now() - firstTokenAt;
+  const measured = Number.isFinite(timings?.predicted_per_second) && timings.predicted_per_second > 0;
+  const tps = measured ? timings.predicted_per_second : out !== null && decodeMs > 0 ? Number((out / (decodeMs / 1000)).toFixed(1)) : null;
   const usageSource = promptTokens !== null && out !== null ? 'reported' : 'unavailable';
 
   const result = { tokensIn: promptTokens, tokensOut: out, cachedTokens, tps, promptTps:Number.isFinite(timings?.prompt_per_second)?timings.prompt_per_second:null,hitRate:Number.isFinite(timings?.hit_rate)?timings.hit_rate:null,pcieShare:Number.isFinite(timings?.pcie_share)?timings.pcie_share:null,finishReason,durationMs, usageSource, ttftMs: firstTokenAt === null ? null : firstTokenAt - started };
-  onFrame({ type: 'done', ...result, demo: false });
+  onFrame({ type: 'done', ...result, demo: false, ...(tps ? { source: measured ? 'engine' : 'stream' } : {}) });
   return result;
 }
 
@@ -492,6 +458,7 @@ function proposeTools(message, candidates = []) {
 }
 
 async function demoCompletion({ message, modelLabel, onFrame, signal, engine, candidates = [] }) {
+  const requested = Date.now();
   const variety = modelLabel ?? 'the loaded model';
   const promptTokens = estimateTokens(message);
 
@@ -523,15 +490,15 @@ async function demoCompletion({ message, modelLabel, onFrame, signal, engine, ca
     signal?.throwIfAborted();
     onFrame({ type: 'delta', text: chunk });
     emitted += estimateTokens(chunk);
-    if (emitted % 3 === 0) {
+    if (emitted % 3 === 0 && Date.now() - started >= 100) {
       const seconds = Math.max(0.001, (Date.now() - started) / 1000);
-      onFrame({ type: 'stats', tokensOut: emitted, tps: Number((emitted / seconds).toFixed(1)) });
+      onFrame({ type: 'stats', elapsedMs: Date.now() - requested, ttftMs: started - requested, tokensOut: emitted, tps: Number((emitted / seconds).toFixed(1)) });
     }
     await sleep(CHUNK_MS);
   }
 
-  const durationMs = Date.now() - started;
-  const tps = Number((emitted / Math.max(0.001, durationMs / 1000)).toFixed(1));
+  const durationMs = Date.now() - requested;
+  const tps = Number((emitted / Math.max(0.001, (Date.now() - started) / 1000)).toFixed(1));
   signal?.throwIfAborted();
   if (wantsPreviewExamples(message)) onFrame({ type: 'artifacts', artifacts: previewExamples });
   onFrame({ type: 'done', tokensIn: promptTokens, tokensOut: emitted, tps, durationMs, demo: true, usageSource: 'demo' });

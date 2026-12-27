@@ -125,14 +125,33 @@ export async function which(binary, { env = process.env, platform = process.plat
  * event may queue up to this much, then the client is let go: the page reconnects by itself and asks for the state again.
  */
 export const EVENT_BACKLOG_MAX = 4 * 1024 * 1024;
-/** Events that are a full snapshot of the current state: a client that is behind loses nothing by missing one. */
+/** A skipped monitor update forces a full snapshot on the next writable tick. */
 const REPLACEABLE = new Set(['monitor']);
+
+// The host keeps immutable samples and replaces its array on each tick. Phase
+// changes can reuse the same array. Other sources can replace history wholesale,
+// so never infer an overlap from timestamps alone.
+function monitorUpdate(previous, value, seq) {
+  const { history } = value;
+  if (!previous || !history?.length) return;
+  if (previous === history) return { seq, keep: history.length, value: { ...value, history: [] } };
+  const keep = history.length - 1;
+  if (keep > previous.length) return;
+  const start = previous.length - keep;
+  for (let i = 0; i < keep; ++i) if (previous[start + i] !== history[i]) return;
+  return { seq, keep, value: { ...value, history: [history.at(-1)] } };
+}
+
+const sse = (event, payload) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
 
 /** Minimal SSE hub. */
 export class EventHub {
-  #clients = new Set();
+  // null for legacy readers, otherwise the last monitor sequence written.
+  #clients = new Map();
+  #monitorSeq = 0;
+  #history;
 
-  add(res) {
+  add(res, { monitorDelta = false } = {}) {
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -140,7 +159,7 @@ export class EventHub {
       'x-accel-buffering': 'no',
     });
     res.write(': connected\n\n');
-    this.#clients.add(res);
+    this.#clients.set(res, monitorDelta ? -1 : null);
     const cleanup = () => {
       clearInterval(ping);
       this.#clients.delete(res);
@@ -158,21 +177,39 @@ export class EventHub {
 
   send(event, payload) {
     if (!this.#clients.size) return;
-    const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-    for (const res of [...this.#clients]) {
+    // Serialize only the variants in use, once each regardless of tab count.
+    const monitor = event === 'monitor';
+    const seq = monitor ? ++this.#monitorSeq : 0;
+    let frame, snapshot, update;
+    for (const [res, last] of [...this.#clients]) {
       try {
         if (res.destroyed || res.writableEnded) { this.#clients.delete(res); continue; }
         if (res.writableNeedDrain && REPLACEABLE.has(event)) continue;
         if (res.writableLength > EVENT_BACKLOG_MAX) { this.#clients.delete(res); res.destroy(); continue; }
-        res.write(frame);
+        if (!monitor || last === null) {
+          res.write(frame ??= sse(event, payload));
+          continue;
+        }
+        if (last === seq - 1 && update === undefined) {
+          const delta = monitorUpdate(this.#history, payload, seq);
+          update = delta ? sse('monitor-update', delta) : null;
+        }
+        if (last === seq - 1 && update) res.write(update);
+        else res.write(snapshot ??= sse('monitor-update', { seq, value: payload }));
+        this.#clients.set(res, seq);
       } catch {
         this.#clients.delete(res);
       }
     }
+    if (monitor) this.#history = payload.history;
   }
 
   get size() {
     return this.#clients.size;
+  }
+
+  monitorSnapshot(value) {
+    return { seq: this.#monitorSeq, value };
   }
 }
 

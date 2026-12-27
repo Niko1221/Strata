@@ -36,7 +36,7 @@ export const SNAPSHOT_EXPRESSION = `(() => {
     '[onclick]',
   ].join(',');
 
-  const landmarkSelector = 'h1, h2, h3, nav, header, main, section, article, form, footer, canvas, svg, img[alt]';
+  const landmarkSelector = '[role="dialog"], [role="alert"], [role="status"], dialog, h1, h2, h3, nav, header, main, section, article, form, footer, canvas, svg, img[alt]';
 
   const isVisible = (el) => {
     const style = window.getComputedStyle(el);
@@ -109,7 +109,11 @@ export const SNAPSHOT_EXPRESSION = `(() => {
       if (el.value) item.value = clean(el.value, 100);
       if ('placeholder' in el && el.placeholder) item.placeholder = clean(el.placeholder, 80);
     }
-    if ('disabled' in el && el.disabled) item.disabled = true;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
+    for (const attr of ['checked', 'expanded', 'selected', 'pressed']) {
+      const value = el.getAttribute('aria-' + attr);
+      if (value === 'true' || value === 'false') item[attr] = value === 'true';
+    }
     if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) item.checked = el.checked;
     elements.push(item);
   };
@@ -342,6 +346,9 @@ export function formatSnapshotForModel(snap, consoleErrors = []) {
         el.href ? `-> ${el.href}` : '',
         el.disabled ? '[disabled]' : '',
         el.checked === true ? '[checked]' : el.checked === false ? '[unchecked]' : '',
+        el.expanded === true ? '[expanded]' : el.expanded === false ? '[collapsed]' : '',
+        el.selected === true ? '[selected]' : el.selected === false ? '[unselected]' : '',
+        el.pressed === true ? '[pressed]' : el.pressed === false ? '[unpressed]' : '',
         `(${el.rect.x},${el.rect.y} ${el.rect.width}x${el.rect.height})`,
         !el.inViewport ? '[offscreen]' : '',
       ].filter(Boolean).join(' ');
@@ -352,6 +359,53 @@ export function formatSnapshotForModel(snap, consoleErrors = []) {
     lines.push('', 'Visible text excerpt:', snap.excerpt.slice(0, 2400));
   }
   return lines.join('\n');
+}
+
+/**
+ * A model can keep using unchanged refs only while the same document, viewport and
+ * element map survive. Navigation, renumbering and explicit snapshot requests
+ * always return a full observation. No DOM state is shared between sessions.
+ */
+export function actionObservation(session, snap, incremental = false) {
+  const prior = session.observation;
+  const full = () => {
+    session.observation = snap ? { snap, age: 0 } : null;
+    return formatSnapshotForModel(snap, session.consoleErrors);
+  };
+  if (!incremental || !snap || !prior || prior.age >= 4) return full();
+  const old = prior.snap;
+  if (snap.url !== old.url || snap.title !== old.title || snap.viewport.width !== old.viewport.width
+    || snap.viewport.height !== old.viewport.height || !Array.isArray(snap.elements) || !Array.isArray(old.elements)) return full();
+  // Snapshot refs are positional. Never report a replacement as a simple state change.
+  const changed = [];
+  for (const [i, el] of snap.elements.entries()) {
+    const before = old.elements[i];
+    if (el.ref !== 'e' + (i + 1)) return full();
+    if (before && ['ref', 'role', 'tag', 'name', 'href'].some(key => before[key] !== el[key])) return full();
+    if (!before || JSON.stringify(before) !== JSON.stringify(el)) changed.push(el);
+  }
+  if (changed.length > 12) return full();
+  const removed = old.elements.slice(snap.elements.length).map(el => '@' + el.ref);
+  const delta = {
+    ...snap,
+    elements: changed,
+    excerpt: snap.excerpt === old.excerpt ? '' : snap.excerpt,
+  };
+  const lines = [
+    'Page changes only. Use browser_snapshot for all current refs and text.',
+    ...(removed.length ? ['Removed refs: ' + removed.join(', ')] : []),
+    ...(snap.excerpt !== old.excerpt && !snap.excerpt ? ['Visible text cleared.'] : []),
+    formatSnapshotForModel(delta, session.consoleErrors),
+  ];
+  const text = lines.join('\n');
+  // On small pages or large changes a full response is simpler.
+  const complete = formatSnapshotForModel(snap, session.consoleErrors);
+  if (text.length + 128 >= complete.length) {
+    session.observation = { snap, age: 0 };
+    return complete;
+  }
+  session.observation = { snap, age: prior.age + 1 };
+  return text;
 }
 
 /** Format `DESIGN_AUDIT_EXPRESSION` output into actionable design feedback for the model. */

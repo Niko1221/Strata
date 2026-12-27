@@ -75,7 +75,8 @@ export function buildArgs({ modelPath, config, hardware, port = state.port }) {
 
   // GPU offload — on unified memory "all layers" is the right default.
   const split = String(params.get('gpu.layers') ?? 'Automatic');
-  const ngl = split === 'CPU only' ? 0 : split === 'Quarter' ? Math.max(1, Math.round(Number(config.layerCount ?? 48) / 4)) : split === 'Half' ? Math.max(1, Math.round(Number(config.layerCount ?? 48) / 2)) : 999;
+  if (split === 'CPU only') throw new Error('Local inference requires a GPU. Enable GPU layers.');
+  const ngl = split === 'Quarter' ? Math.max(1, Math.round(Number(config.layerCount ?? 48) / 4)) : split === 'Half' ? Math.max(1, Math.round(Number(config.layerCount ?? 48) / 2)) : 999;
   args.push('-ngl', String(ngl));
 
   const threads = num('perf.threads', Math.max(4, (hardware?.cpu?.cores ?? 8) - 2));

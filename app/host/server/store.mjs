@@ -1,7 +1,8 @@
 import './sandbox-start.mjs';    // before the state folder is chosen below
 import { migrateSetup } from './setup.mjs';
 /** Tiny persisted state for the host: one JSON file under STRATA_HOME. */
-import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, renameSync, rmSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { alignModels, isDriveRoot, libraryFolderFromPick, makeFolder } from './model-folder.mjs';
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -158,6 +159,20 @@ export function update(patch) {
   state = { ...state, ...patch };
   save();
   return state;
+}
+
+/** For operations that must roll back on disk errors, e.g. a skill with a workspace restriction. */
+export function updatePersisted(patch) {
+  const next = { ...state, ...patch };
+  const temp = `${STATE_FILE}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify(next, null, 2), { flag: 'wx', mode: 0o600 });
+    renameSync(temp, STATE_FILE);
+    state = next;
+  } catch (e) {
+    rmSync(temp, { force: true });
+    throw e;
+  }
 }
 
 export function diskFreeGb(path = HOME) {

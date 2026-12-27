@@ -6,7 +6,7 @@ import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from '
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { makePrivate } from './private-file.mjs';
-import { cancelOnAbort } from './stream-abort.mjs';
+import { chatOutput, checkFinish, interrupted, readCompletion } from './completion-stream.mjs';
 
 export const PROVIDER_CATALOG = [
   { id: 'openai', name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', protocol: 'openai-responses' },
@@ -32,6 +32,7 @@ export const PROVIDER_CATALOG = [
 ];
 const PROTOCOLS = ['openai-chat', 'openai-responses', 'anthropic'];
 const fail = message => { throw new Error(message); };
+const lostStream = cause => Object.assign(new Error('The API connection ended early. Partial output is preserved.', { cause }), { code: 'remote-unavailable' });
 const text = (value, max = 160) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 /** The answer speed of a model API's reply: the tokens it reports over the time from its first streamed token to the end, never over the whole
  *  wait (that would put the time to the first token, often seconds of prompt reading, into the speed). null when it reported no tokens;
@@ -164,7 +165,7 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       res = await fetchImpl(`${connection.baseUrl}/${path}`, { ...options, headers: headers(connection), redirect: 'error', signal });
     } catch (err) {
       if (signal?.aborted) throw signal.reason;
-      fail('Could not reach the model API. Check the address and whether the server is running.');
+      throw Object.assign(new Error('Could not reach the model API. Check the address and whether the server is running.'), { code: 'remote-unavailable' });
     }
     if (!res.ok) {
       // Provider errors can echo credentials/request bodies. Report status, not their raw body.
@@ -233,11 +234,12 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
     const res = await request(connection, protocol === 'anthropic' ? 'messages' : protocol === 'openai-responses' ? 'responses' : 'chat/completions', { method: 'POST', body: JSON.stringify(payload), signal: requestSignal });
     if (!res.body) fail('The model API returned an empty response.');
     onFrame({ type: 'start', model: model.name, contextMax: model.contextMax, demo: false });
-    let tokensIn = null, tokensOut = null, textLength = 0, firstToken = null, finished = false;
+    let tokensIn = null, tokensOut = null, answered = false, firstToken = null;
     function emit(type, value) {
-      if (typeof value !== 'string' || !value) return;
+      if (value == null || value === '') return;
+      if (typeof value !== 'string') throw interrupted();
       if (firstToken === null) firstToken = Date.now() - started;
-      if (type === 'delta') textLength += value.length;
+      if (type === 'delta' && value.trim()) answered = true;
       onFrame({ type, text: value });
     }
     function usage(value) {
@@ -245,54 +247,39 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       tokensIn = numeric(value.prompt_tokens ?? value.input_tokens) ?? tokensIn;
       tokensOut = numeric(value.completion_tokens ?? value.output_tokens) ?? tokensOut;
     }
+    const chat = protocol === 'openai-chat';
+    const output = chatOutput(emit, connectionReasoningFormat(connection) === 'strata' || model.reasoning === true || connection.provider === 'minimax');
     function consume(data) {
       if (data.error || data.type === 'error' || data.type === 'response.failed') fail('The model API could not complete this response. Check the provider and try again.');
       if (protocol === 'anthropic') {
         if (data.type === 'message_start') usage(data.message?.usage);
         if (data.type === 'content_block_delta') { emit('delta', data.delta?.text); emit('reasoning', data.delta?.thinking); }
-        if (data.type === 'message_delta') usage(data.usage);
-        if (data.type === 'message_stop') finished = true;
+        if (data.type === 'message_delta') {
+          usage(data.usage);
+          if (data.delta?.stop_reason != null) checkFinish(data.delta.stop_reason);
+        }
+        if (data.type === 'message_stop') return 'stop';
       } else if (protocol === 'openai-responses') {
         if (['response.output_text.delta', 'response.refusal.delta'].includes(data.type)) emit('delta', data.delta);
         if (data.type === 'response.reasoning_summary_text.delta') emit('reasoning', data.delta);
-        if (data.type === 'response.completed') { usage(data.response?.usage); finished = true; }
+        if (data.type === 'response.completed') {
+          if (data.response?.status && data.response.status !== 'completed') throw interrupted();
+          usage(data.response?.usage);
+          return 'stop';
+        }
         if (data.type === 'response.incomplete') fail('The API stopped before completing the response. Partial output is preserved.');
       } else {
-        const choice = data.choices?.find(c => c.index === 0) ?? data.choices?.[0];
-        emit('delta', choice?.delta?.content ?? choice?.delta?.refusal);
-        emit('reasoning', choice?.delta?.reasoning_content ?? choice?.delta?.reasoning);
         usage(data.usage);
-        if (choice?.finish_reason) finished = true;
+        return output.accept(data);
       }
     }
-    const reader = res.body.getReader(), decoder = new TextDecoder();
-    const stopListening = cancelOnAbort(reader, requestSignal);   // the connection closes when the person leaves, even if fetch's own abort is not heard (stream-abort.mjs)
-    let buffer = '', eventData = [];
-    const line = value => {
-      if (!value) {
-        if (!eventData.length) return;
-        const raw = eventData.join('\n'); eventData = [];
-        if (raw === '[DONE]') { finished = true; return; }
-        let data; try { data = JSON.parse(raw); } catch { fail('The model API sent an invalid stream event. Partial output is preserved.'); }
-        consume(data);
-      } else if (value.startsWith('data:')) eventData.push(value.slice(5).trimStart());
-    };
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        if (buffer.length > 4 * 1024 * 1024) fail('The model API sent an oversized stream event.');
-        let end;
-        while ((end = buffer.indexOf('\n')) >= 0) { line(buffer.slice(0, end).replace(/\r$/, '')); buffer = buffer.slice(end + 1); }
-      }
-      if (buffer) line(buffer.replace(/\r$/, '')); line('');
-      requestSignal.throwIfAborted();
-      if (!finished) fail('The API connection ended early. Partial output is preserved; try again.');
-      if (!textLength) fail('The model returned no text. Choose a model that supports text chat.');
-    } finally { stopListening(); await reader.cancel().catch(() => {}); reader.releaseLock(); }
+    await readCompletion(res.body, requestSignal, consume, { chat, lost: lostStream });
+    if (chat) output.finish();
+    requestSignal.throwIfAborted();
+    if (!answered) throw interrupted('The model returned no final answer. Partial output is preserved.');
+    if (!tokensOut) tokensOut = null;
     const durationMs = Date.now() - started;
-    const result = { tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: answerSpeed(tokensOut, durationMs, firstToken) };
+    const result = { finishReason: 'stop', tokensIn, tokensOut, usageSource: tokensIn !== null && tokensOut !== null ? 'reported' : 'unavailable', durationMs, ttftMs: firstToken, tps: answerSpeed(tokensOut, durationMs, firstToken) };
     onFrame({ type: 'done', ...result }); return result;
   }
   /** Connections WITH their keys, for the host's own agent bridge only; never serialised to a client. */
