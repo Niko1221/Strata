@@ -5539,6 +5539,7 @@ void Engine::setup_experts() {
     const uint64_t n4_local = peer ? (n4 > peer->shard_bytes(1) ? n4 - peer->shard_bytes(1) : 0) : n4;
     {
         double pageable_gib = 0.0;
+        ncx_trim_working_set(&pack);  // the pack pages read so far must not count as used RAM, also with an explicit size
         if (const char* v = std::getenv("NCX_PAGEABLE_RAM_GIB")) {
             pageable_gib = std::atof(v);
         } else if (tier.pin_bytes < n4_local && ram_gib != 0.0) {
@@ -5548,7 +5549,6 @@ void Engine::setup_experts() {
             const bool skip_uma = false;
 #endif
             if (!skip_uma) {
-                ncx_trim_working_set(&pack);
                 const double avail_now_gib = ncx_host_avail_bytes() / 1073741824.0;
                 const double pg_keep = std::getenv("NCX_RAM_KEEP_GIB") ? keep_gib : std::max({keep_gib, vision_loaded_cpu ? 6.0 : 4.0, keep_gib + conv_cache_gib});
                 double pg_commit_avail = -1.0, pg_commit_total = -1.0;
