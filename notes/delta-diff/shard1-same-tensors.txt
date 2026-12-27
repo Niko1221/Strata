@@ -1,0 +1,62 @@
+comparing shared tensors, byte for byte
+  A /mnt/nvme/models/models/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf  (1223 tensors, payload at 11,024,256, 43.81 GiB)
+  B /mnt/nvme/models/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf  (1223 tensors, payload at 11,024,384, 51.05 GiB)
+  same name+dims+dtype+room : 1223   identical 914 (2.33 GiB read)   differ 33 (11.50 GiB)
+  same name, dims/dtype/room differ : 276
+  present in one file only : A 0  B 0
+
+  -- differing --
+    blk.0.ffn_down_exps.weight                         IQ4_NL     471,859,200 B   first difference at tensor byte 0  ->  @A 755,052,416 (0x2d012f80)  @B 913,711,104 (0x36762000)   A byte 0x59 vs B byte 0x0f
+    blk.1.ffn_down_exps.weight                         Q2_0       235,929,600 B   first difference at tensor byte 0  ->  @A 1,779,301,632 (0x6a0dfd00)  @B 2,104,106,880 (0x7d6a1f80)   A byte 0x98 vs B byte 0x96
+    blk.10.ffn_down_exps.weight                        Q2_0       235,929,600 B   first difference at tensor byte 0  ->  @A 9,433,068,928 (0x232413580)  @B 11,542,404,096 (0x2affb1c00)   A byte 0x0a vs B byte 0x4e
+    blk.12.ffn_down_exps.weight                        Q2_0       235,929,600 B   first difference at tensor byte 0  ->  @A 10,954,191,616 (0x28cebb300)  @B 13,464,898,944 (0x322920d80)   A byte 0x40 vs B byte 0x8d
+    blk.13.ffn_down_exps.weight                        Q2_0       235,929,600 B   first difference at tensor byte 0  ->  @A 11,795,132,032 (0x2bf0b6e80)  @B 14,412,929,280 (0x35b13d900)   A byte 0x13 vs B byte 0x1e
+    blk.15.ffn_gate_exps.weight                        IQ2_S      268,697,600 B   first difference at tensor byte 0  ->  @A 13,563,906,432 (0x32878c980)  @B 16,923,842,560 (0x3f0bd5800)   A byte 0xff vs B byte 0xf1
+    blk.15.ffn_up_exps.weight                          IQ2_S      268,697,600 B   first difference at tensor byte 0  ->  @A 13,836,152,192 (0x338b2ed80)  @B 17,196,510,720 (0x400fdee00)   A byte 0xaa vs B byte 0xd6
+    blk.2.ffn_down_exps.weight                         IQ4_NL     471,859,200 B   first difference at tensor byte 0  ->  @A 2,573,191,808 (0x995fca80)  @B 3,018,391,296 (0xb3e8ff00)   A byte 0x8c vs B byte 0x86
+    blk.20.ffn_down_exps.weight                        Q2_0       235,929,600 B   first difference at tensor byte 0  ->  @A 17,551,425,536 (0x416258000)  @B 22,261,564,544 (0x52ee48480)   A byte 0x52 vs B byte 0x5e
+    blk.21.ffn_down_exps.weight                        Q2_0       235,929,600 B   first difference at tensor byte 0  ->  @A 18,574,486,912 (0x453202d80)  @B 23,219,512,320 (0x567fda400)   A byte 0xa5 vs B byte 0x8c
+    blk.26.ffn_gate_exps.weight                        IQ2_S      268,697,600 B   first difference at tensor byte 0  ->  @A 23,524,471,168 (0x57a2af180)  @B 29,357,200,896 (0x6d5d35600)   A byte 0x0b vs B byte 0x32
+    blk.26.ffn_up_exps.weight                          IQ2_S      268,697,600 B   first difference at tensor byte 0  ->  @A 23,796,716,928 (0x58a651580)  @B 29,629,869,056 (0x6e613ec00)   A byte 0x59 vs B byte 0x72
+    blk.28.ffn_down_exps.weight                        IQ4_NL     471,859,200 B   first difference at tensor byte 0  ->  @A 24,873,098,496 (0x5ca8d5d00)  @B 31,236,710,784 (0x745da6180)   A byte 0xd0 vs B byte 0xba
+    blk.28.ffn_gate_exps.weight                        IQ3_S      360,448,000 B   first difference at tensor byte 0  ->  @A 25,345,879,296 (0x5e6bb6d00)  @B 31,709,491,584 (0x762087180)   A byte 0x13 vs B byte 0x34
+    blk.28.ffn_up_exps.weight                          IQ3_S      360,448,000 B   first difference at tensor byte 0  ->  @A 25,709,657,856 (0x5fc6a3f00)  @B 32,073,910,144 (0x777c10780)   A byte 0x03 vs B byte 0xd0
+    blk.29.ffn_down_exps.weight                        IQ4_NL     471,859,200 B   first difference at tensor byte 0  ->  @A 26,137,698,432 (0x615eda080)  @B 32,506,645,760 (0x7918c0d00)   A byte 0xd9 vs B byte 0xe0
+    blk.31.ffn_down_exps.weight                        IQ4_NL     471,859,200 B   first difference at tensor byte 0  ->  @A 28,501,419,392 (0x6a2d12580)  @B 34,739,717,120 (0x816a60400)   A byte 0x04 vs B byte 0xe1
+    blk.32.ffn_down_exps.weight                        IQ4_NL     471,859,200 B   first difference at tensor byte 0  ->  @A 29,464,269,696 (0x6dc351380)  @B 35,921,429,504 (0x85d158400)   A byte 0xbd vs B byte 0xad
+    blk.34.ffn_down_exps.weight                        IQ4_NL     471,859,200 B   first difference at tensor byte 0  ->  @A 31,757,404,288 (0x764e38880)  @B 38,189,194,496 (0x8e440dd00)   A byte 0x6b vs B byte 0xb0
+    blk.35.ffn_down_exps.weight                        IQ4_NL     471,859,200 B   first difference at tensor byte 0  ->  @A 33,028,268,032 (0x7b0a36000)  @B 39,284,923,520 (0x925905c80)   A byte 0xf6 vs B byte 0x93
+    … and 13 more
+
+  -- same name, different dims / dtype / packed room --
+    blk.0.attn_gate.weight                             A 2560x6144          IQ3_S        6,758,400   B 2560x6144          Q4_K         8,847,360
+    blk.0.attn_qkv.weight                              A 2560x10240         IQ4_XS      13,926,400   B 2560x10240         Q6_K        21,504,000
+    blk.0.ffn_gate_exps.weight                         A 2560x640x512       IQ2_XS     242,483,200   B 2560x640x512       IQ3_XXS    321,126,400
+    blk.0.ffn_gate_shexp.weight                        A 2560x640           IQ4_XS         870,400   B 2560x640           Q4_K           921,600
+    blk.0.ffn_up_exps.weight                           A 2560x640x512       IQ2_XS     242,483,200   B 2560x640x512       IQ3_XXS    321,126,400
+    blk.0.ffn_up_shexp.weight                          A 2560x640           IQ3_S          704,000   B 2560x640           IQ4_XS         870,400
+    blk.0.ssm_out.weight                               A 6144x2560          IQ4_XS       8,355,840   B 6144x2560          Q6_K        12,902,400
+    blk.1.attn_qkv.weight                              A 2560x10240         IQ4_XS      13,926,400   B 2560x10240         Q5_K        18,022,400
+    blk.1.ffn_gate_exps.weight                         A 2560x640x512       IQ2_XXS    216,268,800   B 2560x640x512       IQ2_S      268,697,600
+    blk.1.ffn_up_exps.weight                           A 2560x640x512       IQ2_XXS    216,268,800   B 2560x640x512       IQ2_S      268,697,600
+    blk.1.ffn_up_shexp.weight                          A 2560x640           IQ3_S          704,000   B 2560x640           Q4_K           921,600
+    blk.1.ssm_out.weight                               A 6144x2560          IQ3_S        6,758,400   B 6144x2560          Q6_K        12,902,400
+    blk.10.attn_qkv.weight                             A 2560x10240         Q6_K        21,504,000   B 2560x10240         Q5_K        18,022,400
+    blk.10.ffn_gate_exps.weight                        A 2560x640x512       IQ2_XS     242,483,200   B 2560x640x512       IQ2_S      268,697,600
+    blk.10.ffn_gate_shexp.weight                       A 2560x640           IQ3_S          704,000   B 2560x640           Q4_K           921,600
+    blk.10.ffn_up_exps.weight                          A 2560x640x512       IQ2_XS     242,483,200   B 2560x640x512       IQ2_S      268,697,600
+    blk.10.ffn_up_shexp.weight                         A 2560x640           IQ4_XS         870,400   B 2560x640           Q4_K           921,600
+    blk.10.ssm_out.weight                              A 6144x2560          Q5_K        10,813,440   B 6144x2560          Q6_K        12,902,400
+    blk.11.attn_k.weight                               A 2560x512           Q4_K           737,280   B 2560x512           Q6_K         1,075,200
+    blk.11.attn_v.weight                               A 2560x512           Q4_K           737,280   B 2560x512           Q5_K           901,120
+    … and 256 more
+
+  -- identical over all 914 matched tensors (2.33 GiB read), by dtype --
+    BF16        484 tensors      1.42 GiB
+    Q6_K         59 tensors    656.51 MiB
+    IQ4_XS       22 tensors    124.18 MiB
+    Q5_K          4 tensors     55.00 MiB
+    Q4_K         13 tensors     48.16 MiB
+    IQ4_NL       39 tensors     34.28 MiB
+    F32         292 tensors      9.60 MiB
+    F16           1 tensors     80.00 KiB
