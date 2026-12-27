@@ -146,6 +146,9 @@ bool launch_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfl
                                       const __nv_bfloat16* idx_k_cache, float* score_scratch, size_t score_scratch_elems,
                                       int32_t* topk_out, int pos_start, int T, int idx_heads, int idx_dim, int topk,
                                       cudaStream_t st);
+// RDNA2, the DSA indexer's scores for a prompt chunk (ncx_hip_idx_r2.cuh); false when it does not apply
+bool launch_dsa_indexer_scores_r2(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, float* scores, int pos_start, int T,
+                                  int idx_heads, int idx_dim, cudaStream_t st);
 bool launch_topk_par(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk,
                      uint32_t* scratch, size_t scratch_words, cudaStream_t st);
 void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st);

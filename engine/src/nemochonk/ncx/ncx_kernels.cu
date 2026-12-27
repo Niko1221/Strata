@@ -1857,6 +1857,18 @@ __global__ void k_topk_det(const float* __restrict__ scores, int stride, int32_t
 void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos_start, int T, int topk, cudaStream_t st) {
     k_topk_det<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
+}  // namespace ncx
+#include "ncx_hip_idx_r2.cuh"  // RDNA2: one-wave dot2 scores of the DSA indexer for a prompt chunk (NCX_IDX_R2=1)
+namespace ncx {
+bool launch_dsa_indexer_scores_r2(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, float* scores, int pos_start, int T,
+                                  int idx_heads, int idx_dim, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return idxr2::launch_idx_impl(q_idx, w_idx, idx_k_cache, scores, pos_start, T, idx_heads, idx_dim, st);
+#else
+    (void) q_idx; (void) w_idx; (void) idx_k_cache; (void) scores; (void) pos_start; (void) T; (void) idx_heads; (void) idx_dim; (void) st;
+    return false;
+#endif
+}
 
 #include "ncx_mtp_kernels.cuh"
 
