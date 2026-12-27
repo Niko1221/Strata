@@ -10218,9 +10218,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if defined(STRATA_HIP_GFX906)
                 // gfx906: the 8-lane sub-warp rows (NV16_SUB8) are ~25% faster than the 16-lane rows on the
                 // IQ3_XXS down kernel; the per-row sums are the same in the same order (bitwise equal:
-                // native_grouped_parity).  STRATA_DOWN_SUB8=0 restores the 16-lane rows.
-                if ([] { const char* v = std::getenv("STRATA_DOWN_SUB8"); return v != nullptr && v[0] == '0'; }()) STRATA_DOWN_LDS_IQ(18);
-                else launch_pdl(native_down_lds_kernel<18, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+                // native_grouped_parity).  Opt-in: STRATA_DOWN_SUB8=1 selects the 8-lane rows.
+                if ([] { const char* v = std::getenv("STRATA_DOWN_SUB8"); return v != nullptr && v[0] == '1'; }())
+                    launch_pdl(native_down_lds_kernel<18, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+                else STRATA_DOWN_LDS_IQ(18);
 #else
                 STRATA_DOWN_LDS_IQ(18);
 #endif

@@ -11767,6 +11767,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DOWN_SUB8",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 10222,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "37f9a7b526",
+   "first_date": "2026-12-25",
+   "since": null,
+   "last_commit": "37f9a7b526",
+   "last_date": "2026-12-25",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "gfx906 IQ3_XXS down: STRATA_DOWN_SUB8=1 selects the 8-lane NV16_SUB8 rows (default off, bitwise-equal sums).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DOWN_WS",
    "backends": [
     "cuda-hip"
