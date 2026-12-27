@@ -134,6 +134,20 @@ class RunningReader(unittest.TestCase):
         self.assertEqual(self.started, [])                      # a check that reads nothing starts nothing
         self.assertIs(v.proc, first)
 
+    def test_cache_probe_leaves_a_missing_folder_for_encode(self):
+        v = self._start()
+        first = v.proc
+        with mock.patch.object(server, "popen", self.popen):
+            v.encode(self.PNG)
+            self.assertTrue(v.all_cached([self.PNG]))
+            shutil.rmtree(v.dir)
+            for strict in (False, True):
+                self.assertFalse(v.all_cached([self.PNG], strict=strict))
+                self.assertFalse(v.cache)
+                self.assertFalse(v.dir.exists())
+            self.assertIs(v.proc, first)
+            self.assertEqual(self.started, [])
+
     def _start(self):
         with mock.patch.object(server, "popen", self.popen):
             v = self.vision()
