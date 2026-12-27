@@ -262,7 +262,12 @@ public:
         }
         size_ = static_cast<uint64_t>(st.st_size);
         if (try_mmap && size_ > 0) {
+#if defined(__APPLE__)
+            // Shared: read_slice() cannot drop pages from the file cache through a private mapping.
+            void* p = ::mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_SHARED, fd_, 0);
+#else
             void* p = ::mmap(nullptr, static_cast<size_t>(size_), PROT_READ, MAP_PRIVATE, fd_, 0);
+#endif
             if (p != MAP_FAILED) {
                 data_ = static_cast<const uint8_t*>(p);
                 mapped_ = true;
@@ -535,7 +540,19 @@ public:
     bool read_slice(uint64_t rel_offset, void* dst, size_t nbytes) const {
         if (data_start_ > file_.size()) return false;
         if (rel_offset > file_.size() - data_start_) return false;
+#if defined(__APPLE__)
+        const uint64_t at = data_start_ + rel_offset;
+        if (!file_.pread(at, dst, nbytes)) return false;
+        if (file_.is_mapped()) {
+            // The caller has its own copy now. Left in the file cache, the weights would be in memory twice while the
+            // model loads. A failure only leaves them there, so it is not an error.
+            const uint64_t page = at & ~(static_cast<uint64_t>(::getpagesize()) - 1);
+            (void)::msync(const_cast<uint8_t*>(file_.data()) + page, static_cast<size_t>(at + nbytes - page), MS_SYNC | MS_INVALIDATE);
+        }
+        return true;
+#else
         return file_.pread(data_start_ + rel_offset, dst, nbytes);
+#endif
     }
 
 private:
