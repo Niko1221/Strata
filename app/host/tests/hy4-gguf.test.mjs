@@ -2,7 +2,7 @@
 // IQ2_CH, IQ2_AH, Q4_K_M, 30x512 SWA ring KV (1.70 GiB FP16 / <1.0 GiB Q8_0 @ 128K), DFly2.1, --vision-mode cpu|gpu.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, readdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -136,6 +136,20 @@ test('the host sets up a GGUF build with the engine step, no Qwen draft plan, an
   assert.match(control, /isHy4Gguf\(readJson\(configFile\)\)\)return null/);
   assert.match(control, /&&isHy4Gguf\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutHy4GgufDrafting\(cfg\.args\)/);
   assert.match(src('server/native-settings.mjs'), /arch==='hy4flash'\|\|arch==='hy4-flash'/);
+});
+
+test('the strings of the GGUF versions are in all supported languages with the same placeholders', () => {
+  const dir = join(root, 'src', 'locales');
+  const langs = ['en', 'de', 'fr', 'es', 'ru', 'pt', 'zh', 'ja', 'ko', 'he', 'sv'];
+  const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(readFileSync(join(dir, `gtui-${l}.json`), 'utf8'))]));
+  const keys = ['hg01', 'hg02', 'hg03', 'hg04', 'hg05', 'hg06'];
+  for (const l of langs) for (const k of keys) assert.ok(typeof catalogs[l][k] === 'string' && catalogs[l][k].length > 0, `${l} ${k}`);
+  const slots = s => (s.match(/\{\d+\}/g) ?? []).sort().join();
+  for (const l of langs) for (const k of keys) assert.equal(slots(catalogs[l][k]), slots(catalogs.en[k]), `${l} ${k} placeholders`);
+  assert.match(catalogs.fr.hg05, /Go :/, 'French no-break space before the colon');
+  assert.equal(catalogs.en.hg01, 'GGUF · NVIDIA');
+  assert.equal(catalogs.en.hg02, 'Full model');
+  assert.ok(readdirSync(dir).includes('gtui-he.json'));
 });
 
 test('the Models page exposes SWA ring KV choices, Image encoder device selector, and RAM warning for Hy4.1 GGUF', () => {

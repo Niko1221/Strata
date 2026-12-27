@@ -9,7 +9,7 @@ const load = async name => {
   const { code } = await transform(src(name), { loader: 'ts', format: 'esm' });
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 };
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'sv'];
 const TITLE = 'Picture not added', BODY = 'Strata is still busy with this chat. Add the picture again when it is done.';
 
 test('what came in decides what the notice says', async () => {
@@ -30,7 +30,7 @@ test('the composer says so when it cannot take a drop, and still takes it when i
   assert.doesNotMatch(c, /const dropped = \(e: Event\) => \{ if \(!streaming && !reading\) void/);
 });
 
-test('both sentences are in the catalog in all ten languages, with the language rules', () => {
+test('both sentences are in the catalog in all supported languages, with the language rules', () => {
   const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
   const key = text => Object.keys(cat.en).find(k => cat.en[k] === text);
   for (const text of [TITLE, BODY]) {

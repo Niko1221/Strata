@@ -1,0 +1,6 @@
+{
+  "tl01": "Använd ett enkelt servernamn på upp till 32 tecken: bokstäver, siffror, bindestreck eller understreck.",
+  "tl02": "Dessa verktygsservrar utelämnades eftersom deras namn inte är tillåtna: {0}. Ett namn kan ha upp till 32 bokstäver, siffror, bindestreck eller understreck.",
+  "tl03": "Dessa verktygsservrar utelämnades eftersom de inte har något program eller webbadress: {0}.",
+  "tl04": "Dessa verktygsservrar utelämnades eftersom en annan har nästan samma namn: {0}."
+}
