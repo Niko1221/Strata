@@ -759,7 +759,7 @@ int main() {
             {"IQ4_NL/Q5_K/Q2_K",    FMT_G_IQ4_NL, FMT_G_Q5_K,   FMT_G_Q2_K},
         };
         constexpr int NE = 16;
-        constexpr int M_MAX = 64;
+        constexpr int M_MAX = 192;
         std::vector<uint8_t> arena;
         std::vector<ExpertDev> tab(MOE_E);
         for (int e = 0; e < MOE_E; ++e) tab[e] = {0, 0, 0, 0, 1, 0};
@@ -818,9 +818,16 @@ int main() {
         HCK(hipMemcpy(d_idx, h_idx.data(), h_idx.size() * sizeof(int32_t), hipMemcpyHostToDevice));
         HCK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), hipMemcpyHostToDevice));
 
-        // Check decode (M=1, M=4) AND prefill (M=64) against each other (token 0 of M=4 and M=64 must match M=1!)
+        // Check decode (M=1, M=4, M=8!) AND compact-worklist prefill across ALL 4 buckets (M=12 wl16, M=24 wl32, M=64 wl64, M=192 wl128)!
         skd::moe_gguf_mode() = 1;
-        std::vector<float> out1(MOE_D), out4((size_t)4 * MOE_D), out64((size_t)M_MAX * MOE_D);
+        auto& tstats = gq::hip_turbo_stats();
+        const uint64_t wl0 = tstats.compact_wl_launches.load();
+        const uint64_t fq0 = tstats.fast_quant_inline_hits.load();
+        const uint64_t iq0 = tstats.iq_lds_compact2k_hits.load();
+        const uint64_t m58_0 = tstats.moe_dec_m5_8_hits.load();
+        const uint64_t sd0 = tstats.split_dec_hits.load();
+        std::vector<float> out1(MOE_D), out4((size_t)4 * MOE_D), out8((size_t)8 * MOE_D);
+        std::vector<float> out12((size_t)12 * MOE_D), out24((size_t)24 * MOE_D), out64((size_t)64 * MOE_D), out192((size_t)M_MAX * MOE_D);
         moe_experts(0, d_arena, d_tab, d_z, d_idx, d_w, d_out, 1, d_ws);
         HCK(hipDeviceSynchronize());
         HCK(hipMemcpy(out1.data(), d_out, MOE_D * 4, hipMemcpyDeviceToHost));
@@ -829,42 +836,104 @@ int main() {
         HCK(hipDeviceSynchronize());
         HCK(hipMemcpy(out4.data(), d_out, out4.size() * 4, hipMemcpyDeviceToHost));
 
-        moe_experts(0, d_arena, d_tab, d_z, d_idx, d_w, d_out, M_MAX, d_ws);
+        moe_experts(0, d_arena, d_tab, d_z, d_idx, d_w, d_out, 8, d_ws);
+        HCK(hipDeviceSynchronize());
+        HCK(hipMemcpy(out8.data(), d_out, out8.size() * 4, hipMemcpyDeviceToHost));
+
+        moe_experts(0, d_arena, d_tab, d_z, d_idx, d_w, d_out, 12, d_ws);
+        HCK(hipDeviceSynchronize());
+        HCK(hipMemcpy(out12.data(), d_out, out12.size() * 4, hipMemcpyDeviceToHost));
+
+        moe_experts(0, d_arena, d_tab, d_z, d_idx, d_w, d_out, 24, d_ws);
+        HCK(hipDeviceSynchronize());
+        HCK(hipMemcpy(out24.data(), d_out, out24.size() * 4, hipMemcpyDeviceToHost));
+
+        moe_experts(0, d_arena, d_tab, d_z, d_idx, d_w, d_out, 64, d_ws);
         HCK(hipDeviceSynchronize());
         HCK(hipMemcpy(out64.data(), d_out, out64.size() * 4, hipMemcpyDeviceToHost));
 
-        // Exact host FP64 reference for token 0
-        std::vector<float> ref0(MOE_D, 0.0f);
-        std::vector<float> hmid(MOE_D);
-        for (int s = 0; s < MOE_TOPK; ++s) {
-            const int e = h_idx[s];
-            const HostExp& he = hexp[e];
-            const size_t rbg = gguf_row_bytes(he.g, MOE_D), rbu = gguf_row_bytes(he.u, MOE_D), rbd = gguf_row_bytes(he.d, MOE_D);
-            for (int r = 0; r < MOE_D; ++r) {
-                double ag = 0.0, au = 0.0;
-                for (int k = 0; k < MOE_D; ++k) {
-                    ag += (double)host_decode_elem(he.g, he.wg.data() + (size_t)r * rbg, k) * (double)h_zf[k];
-                    au += (double)host_decode_elem(he.u, he.wu.data() + (size_t)r * rbu, k) * (double)h_zf[k];
-                }
-                const float gc = std::min((float)ag, 10.0f);
-                const float uc = std::max(-10.0f, std::min((float)au, 10.0f));
-                hmid[r] = __half2float(__float2half((gc / (1.0f + std::exp(-gc))) * uc));
-            }
-            for (int r = 0; r < MOE_D; ++r) {
-                double ad = 0.0;
-                for (int k = 0; k < MOE_D; ++k) ad += (double)host_decode_elem(he.d, he.wd.data() + (size_t)r * rbd, k) * (double)hmid[k];
-                ref0[r] += (float)ad * h_w[s];
+        moe_experts(0, d_arena, d_tab, d_z, d_idx, d_w, d_out, M_MAX, d_ws);
+        HCK(hipDeviceSynchronize());
+        HCK(hipMemcpy(out192.data(), d_out, out192.size() * 4, hipMemcpyDeviceToHost));
+
+        const uint64_t wl_d = tstats.compact_wl_launches.load() - wl0;
+        const uint64_t fq_d = tstats.fast_quant_inline_hits.load() - fq0;
+        const uint64_t iq_d = tstats.iq_lds_compact2k_hits.load() - iq0;
+        const uint64_t m58_d = tstats.moe_dec_m5_8_hits.load() - m58_0;
+        const uint64_t sd_d = tstats.split_dec_hits.load() - sd0;
+        if (wl_d == 0 || fq_d == 0 || iq_d == 0 || m58_d == 0 || sd_d == 0) {
+            std::fprintf(stderr, "FAIL [turbo-stats] wl=%llu fq=%llu iq=%llu m5_8=%llu split_dec=%llu\n",
+                         (unsigned long long)wl_d, (unsigned long long)fq_d, (unsigned long long)iq_d,
+                         (unsigned long long)m58_d, (unsigned long long)sd_d);
+            return 1;
+        }
+        // Strict per-arch separation check (RDNA4 != RDNA3 != RDNA3.5 != RDNA2)
+        {
+            const auto t4  = gq::arch_tuning(gq::HipArch::Rdna4);
+            const auto t3  = gq::arch_tuning(gq::HipArch::Rdna3);
+            const auto t35 = gq::arch_tuning(gq::HipArch::Rdna35);
+            const auto t2  = gq::arch_tuning(gq::HipArch::Rdna2);
+            const int wmma_bm = gq::gq_wmma_env_enabled() ? 64 : 32;
+            if (t4.gemm_path == t3.gemm_path || t3.gemm_path == t35.gemm_path || t35.gemm_path == t2.gemm_path ||
+                t4.moe_dec_max_m != (gq::gq_wmma_env_enabled() ? 8 : 16) ||
+                t4.pf_moe_bm != wmma_bm || t3.pf_moe_bm != wmma_bm || t35.pf_moe_bm != wmma_bm || t2.pf_moe_bm != 32) {
+                std::fprintf(stderr, "FAIL [arch-separation] r4=(%d,%d) r3=(%d,%d) r35=(%d,%d) r2=(%d,%d)\n",
+                             t4.moe_dec_max_m, t4.pf_moe_bm, t3.moe_dec_max_m, t3.pf_moe_bm,
+                             t35.moe_dec_max_m, t35.pf_moe_bm, t2.moe_dec_max_m, t2.pf_moe_bm);
+                return 1;
             }
         }
-        double ssq0 = 0.0;
-        for (int d = 0; d < MOE_D; ++d) ssq0 += (double)ref0[d] * ref0[d];
+
+        // Exact host FP64 reference for token `tok_i`
+        auto host_ref_tok = [&](int tok_i) {
+            std::vector<float> ref(MOE_D, 0.0f);
+            std::vector<float> hmid(MOE_D);
+            for (int s = 0; s < MOE_TOPK; ++s) {
+                const int e = h_idx[tok_i * MOE_TOPK + s];
+                const HostExp& he = hexp[e];
+                const size_t rbg = gguf_row_bytes(he.g, MOE_D), rbu = gguf_row_bytes(he.u, MOE_D), rbd = gguf_row_bytes(he.d, MOE_D);
+                for (int r = 0; r < MOE_D; ++r) {
+                    double ag = 0.0, au = 0.0;
+                    for (int k = 0; k < MOE_D; ++k) {
+                        ag += (double)host_decode_elem(he.g, he.wg.data() + (size_t)r * rbg, k) * (double)h_zf[(size_t)tok_i * MOE_D + k];
+                        au += (double)host_decode_elem(he.u, he.wu.data() + (size_t)r * rbu, k) * (double)h_zf[(size_t)tok_i * MOE_D + k];
+                    }
+                    const float gc = std::min((float)ag, 10.0f);
+                    const float uc = std::max(-10.0f, std::min((float)au, 10.0f));
+                    hmid[r] = __half2float(__float2half((gc / (1.0f + std::exp(-gc))) * uc));
+                }
+                for (int r = 0; r < MOE_D; ++r) {
+                    double ad = 0.0;
+                    for (int k = 0; k < MOE_D; ++k) ad += (double)host_decode_elem(he.d, he.wd.data() + (size_t)r * rbd, k) * (double)hmid[k];
+                    ref[r] += (float)ad * h_w[tok_i * MOE_TOPK + s];
+                }
+            }
+            return ref;
+        };
+        const std::vector<float> ref0 = host_ref_tok(0);
+        const std::vector<float> ref191 = host_ref_tok(M_MAX - 1);
+        double ssq0 = 0.0, ssq191 = 0.0;
+        for (int d = 0; d < MOE_D; ++d) {
+            ssq0 += (double)ref0[d] * ref0[d];
+            ssq191 += (double)ref191[d] * ref191[d];
+        }
         const double rms0 = std::max(1e-3, std::sqrt(ssq0 / (double)MOE_D));
-        double e1 = 0.0, e4 = 0.0, e64 = 0.0;
+        const double rms191 = std::max(1e-3, std::sqrt(ssq191 / (double)MOE_D));
+        double e1 = 0.0, e4 = 0.0, e8 = 0.0, e12 = 0.0, e24 = 0.0, e64 = 0.0, e192_0 = 0.0, e192_last = 0.0;
+        int bit_diff_m4 = 0, bit_diff_m8 = 0;
         for (int d = 0; d < MOE_D; ++d) {
             const double den = std::max(rms0, (double)std::fabs(ref0[d]));
             e1  = std::max(e1,  std::fabs(out1[d]  - ref0[d]) / den);
             e4  = std::max(e4,  std::fabs(out4[d]  - ref0[d]) / den);
+            e8  = std::max(e8,  std::fabs(out8[d]  - ref0[d]) / den);
+            e12 = std::max(e12, std::fabs(out12[d] - ref0[d]) / den);
+            e24 = std::max(e24, std::fabs(out24[d] - ref0[d]) / den);
             e64 = std::max(e64, std::fabs(out64[d] - ref0[d]) / den);
+            e192_0 = std::max(e192_0, std::fabs(out192[d] - ref0[d]) / den);
+            if (out1[d] != out4[d]) ++bit_diff_m4;
+            if (out1[d] != out8[d]) ++bit_diff_m8;
+            const double den191 = std::max(rms191, (double)std::fabs(ref191[d]));
+            e192_last = std::max(e192_last, std::fabs(out192[(size_t)(M_MAX - 1) * MOE_D + d] - ref191[d]) / den191);
         }
         // Also verify CpuExperts::init_gguf on the exact same mixed-type synthetic arena file!
         std::string tmp_exp = (std::filesystem::temp_directory_path() / "strata_test_mixed_exps.bin").string();
@@ -913,14 +982,17 @@ int main() {
         double num = 0.0, da = 0.0, db = 0.0;
         for (int d = 0; d < MOE_D; ++d) { num += (double)cpu_out[d] * ref0[d]; da += (double)cpu_out[d] * cpu_out[d]; db += (double)ref0[d] * ref0[d]; }
         const double cos_cpu = num / (std::sqrt(da * db) + 1e-30);
-        if (!(e1 < 2e-3) || !(e4 < 2e-3) || !(e64 < 5e-3) || !(cos_cpu > 0.999)) {
-            std::fprintf(stderr, "FAIL [mixed-moe] e1=%.2e e4=%.2e e64=%.2e cpu_cos=%.6f\n", e1, e4, e64, cos_cpu);
+        if (!(e1 < 2e-3) || !(e4 < 2e-3) || !(e8 < 2e-3) || bit_diff_m4 != 0 || bit_diff_m8 != 0 ||
+            !(e12 < 5e-3) || !(e24 < 5e-3) || !(e64 < 5e-3) || !(e192_0 < 5e-3) || !(e192_last < 5e-3) || !(cos_cpu > 0.999)) {
+            std::fprintf(stderr, "FAIL [mixed-moe] e1=%.2e e4=%.2e e8=%.2e bit_diff=(%d,%d) e12=%.2e e24=%.2e e64=%.2e e192=(%.2e,%.2e) cpu_cos=%.6f\n",
+                         e1, e4, e8, bit_diff_m4, bit_diff_m8, e12, e24, e64, e192_0, e192_last, cos_cpu);
             return 1;
         }
         HCK(hipFree(d_arena)); HCK(hipFree(d_tab)); HCK(hipFree(d_z));
         HCK(hipFree(d_idx)); HCK(hipFree(d_w)); HCK(hipFree(d_out)); HCK(hipFree(d_ws));
         skd::moe_gguf_mode() = 0;
-        std::printf("PASS [5/7] Mixed gate!=up!=down MoE (M=1:%.2e, M=4:%.2e, M=64:%.2e, CPU-vs-GPU cos=%.6f)\n", e1, e4, e64, cos_cpu);
+        std::printf("PASS [5/7] Mixed gate!=up!=down MoE (M=1:%.2e, M=4:%.2e bd=%d, M=8:%.2e bd=%d, M=12:%.2e, M=24:%.2e, M=64:%.2e, M=192:(%.2e,%.2e), wl=%llu, split_dec=%llu, CPU-vs-GPU cos=%.6f)\n",
+                    e1, e4, bit_diff_m4, e8, bit_diff_m8, e12, e24, e64, e192_0, e192_last, (unsigned long long)wl_d, (unsigned long long)sd_d, cos_cpu);
     }
 
     // -------------------------------------------------------------------------

@@ -5,7 +5,7 @@
 // Strict per-architecture separation on AMD HIP:
 //   - RDNA4  (gfx120x: R9700 / RX 9070 XT) : native gfx12 Wave32 WMMA 16x16x16 (BM=64, BN=64, BF16-safe FP16 clamp)
 //   - RDNA3  (gfx110x: RX 7900 XT/XTX)     : native gfx11 Wave32 WMMA 16x16x16 (discrete VRAM BM=64, BN=64 + LDS IQ staging)
-//   - RDNA3.5(gfx115x: Strix Halo / 890M)  : native gfx11 Wave32 WMMA 16x16x16 (UMA BM=32, BN=64, low-LDS occupancy tiling)
+//   - RDNA3.5(gfx115x: Strix Halo / 890M)  : native gfx11 Wave32 WMMA 16x16x16 (UMA BM=64, BN=64, 2 KiB LDS MoE decode)
 //   - RDNA2  (gfx103x: RX 6700/6800/6900XT) & older AMD: zero-WMMA Wave32 fdot2 LDS-tiled GEMM & grouped MoE
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
@@ -240,13 +240,31 @@ struct ArchTuning {
     int gemv_max_m;           // M <= gemv_max_m uses Wave32/sub-warp LDS-staged GEMV (exact M-independent)
     int moe_dec_max_m;        // M <= moe_dec_max_m uses sub-warp MoE decode kernels
     int pf_gemm_bm;           // Dense prefill GEMM M-tile (64 on RDNA4/RDNA3/RDNA3.5-UMA/RDNA2 to minimize weight reads)
-    int pf_moe_bm;            // Grouped MoE prefill M-tile
+    int pf_moe_bm;            // Grouped MoE prefill M-tile (64 on RDNA4/RDNA3/RDNA3.5 WMMA, 32 on RDNA2 fdot2)
     bool use_wmma_g12;        // RDNA4 gfx120x native WMMA
     bool use_wmma_g11_rdna3;  // RDNA3 gfx110x discrete VRAM WMMA
     bool use_wmma_g11_rdna35; // RDNA3.5 gfx115x Strix Halo UMA WMMA
     bool use_wmma_g11;        // compatibility helper (true for RDNA3 or RDNA3.5)
-    bool prefer_bm32_moe;     // RDNA3.5 UMA uses compact 2 KiB LDS + inlined hot-format decode
+    bool prefer_bm32_moe;     // True only on non-WMMA / constrained arches where BM=32 beats BM=64
 };
+
+// Host-side zero-overhead dispatch telemetry counters for Rule-2 HY4_FLASH_DISPATCH_STATS proof.
+struct HipTurboStats {
+    std::atomic<uint64_t> compact_wl_launches{0};
+    std::atomic<uint64_t> pf_bm64_launches{0};
+    std::atomic<uint64_t> pf_bm32_launches{0};
+    std::atomic<uint64_t> fast_quant_inline_hits{0};
+    std::atomic<uint64_t> iq_lds_compact2k_hits{0};
+    std::atomic<uint64_t> moe_dec_m1_4_hits{0};
+    std::atomic<uint64_t> moe_dec_m5_8_hits{0};
+    std::atomic<uint64_t> split_dec_hits{0};
+    std::atomic<uint64_t> mla_fast_inline_hits{0};
+};
+
+inline HipTurboStats& hip_turbo_stats() {
+    static HipTurboStats s;
+    return s;
+}
 
 inline bool gq_wmma_env_enabled() {
 #if HY4_CUDA || HY4_RDNA2
@@ -265,16 +283,19 @@ inline ArchTuning arch_tuning(HipArch a) {
     switch (a) {
         // Distinct per-arch tuning tables: RDNA4 != RDNA3 != RDNA3.5-UMA != RDNA2.
         case HipArch::Rdna4:
+            // RDNA4 (gfx120x): BM=64 compact-worklist WMMA MoE prefill + moe_dec_max_m=8 so M=5..8 DFly2.1 verify stays on fast exact decode.
             return {allow_wmma ? GgufGemmPath::Rdna4Wmma : GgufGemmPath::Rdna2Fdot2,
-                    allow_wmma ? 8 : 16, 16, 64, 32, allow_wmma, false, false, false, false};
+                    allow_wmma ? 8 : 16, allow_wmma ? 8 : 16, 64, allow_wmma ? 64 : 32, allow_wmma, false, false, false, false};
         case HipArch::Rdna3:
+            // RDNA3 (gfx110x discrete VRAM): BM=64 compact-worklist WMMA MoE prefill + moe_dec_max_m=16.
             return {allow_wmma ? GgufGemmPath::Rdna3Wmma : GgufGemmPath::Rdna2Fdot2,
-                    allow_wmma ? 8 : 16, 16, 64, 32, false, allow_wmma, false, allow_wmma, false};
+                    allow_wmma ? 8 : 16, 16, 64, allow_wmma ? 64 : 32, false, allow_wmma, false, allow_wmma, false};
         case HipArch::Rdna35:
-            // Strix Halo 128 GB UMA (256 GB/s LPDDR5X): BM=64 dense WMMA halves weight reads vs BM=32,
-            // gemv_max_m=8 avoids M=9..12 double weight reads in k_gguf_gemv<FMT,8>, and compact-LDS MoE decode preserves occupancy.
+            // Strix Halo 128 GB UMA (256 GB/s LPDDR5X): BM=64 dense + BM=64 compact-worklist MoE WMMA
+            // (23.8 KiB LDS < 32 KiB -> 2 WGs/CU) halve LPDDR5X weight reads vs BM=32, while dedicated
+            // compact 2 KiB LDS RDNA3.5 MoE decode preserves 40-CU occupancy.
             return {allow_wmma ? GgufGemmPath::Rdna35Uma : GgufGemmPath::Rdna2Fdot2,
-                    allow_wmma ? 8 : 16, 16, 64, 32, false, false, allow_wmma, allow_wmma, true};
+                    allow_wmma ? 8 : 16, 16, 64, allow_wmma ? 64 : 32, false, false, allow_wmma, allow_wmma, !allow_wmma};
         case HipArch::Rdna2:
             return {GgufGemmPath::Rdna2Fdot2, 16, 16, 64, 32, false, false, false, false, false};
         case HipArch::Rdna1:
@@ -865,11 +886,20 @@ __device__ __forceinline__ void decode_8_f32_sw(int code, const uint8_t* rp, int
     for (int i = 0; i < 8; ++i) w[i] = r.v[i];
 }
 
-// Fast-path inline decoder for the 4 core Hy4.1 quant formats (IQ2_XXS, IQ3_XXS, Q4_K, Q6_K) used on RDNA3.5 UMA,
-// eliminating per-superblock noinline ABI call overhead while delegating the other 12 formats to decode_8_f32_sw_val.
+// Fast-path inline decoder for ALL 4 official GSQ-RCO quant families (IQ2_XXS, IQ2_S, Q2_K, Q3_K),
+// dense/MLA/DFly formats (Q8_0, BF16, F16), and companion mixed-quant formats (IQ4_XS, IQ3_XXS, Q4_K, Q6_K)
+// across RDNA4/RDNA3/RDNA3.5/RDNA2, eliminating per-superblock noinline ABI call overhead while
+// delegating the remaining rare formats to decode_8_f32_sw_val.
 __device__ __forceinline__ void decode_8_f32_sw_fast(int code, const uint8_t* rp, int sb_idx, int lane, float (&w)[8],
                                                      const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
     if (code == FMT_G_IQ2_XXS)      decode_8_f32<FMT_G_IQ2_XXS>(rp, sb_idx, lane, w, iq2_tab, iq3_tab);
+    else if (code == FMT_G_IQ2_S)   decode_8_f32<FMT_G_IQ2_S>(rp, sb_idx, lane, w, iq2_tab, iq3_tab);
+    else if (code == FMT_G_Q2_K)    decode_8_f32<FMT_G_Q2_K>(rp, sb_idx, lane, w);
+    else if (code == FMT_G_Q3_K)    decode_8_f32<FMT_G_Q3_K>(rp, sb_idx, lane, w);
+    else if (code == FMT_G_Q8_0)    decode_8_f32<FMT_G_Q8_0>(rp, sb_idx, lane, w);
+    else if (code == FMT_G_BF16)    decode_8_f32<FMT_G_BF16>(rp, sb_idx, lane, w);
+    else if (code == FMT_G_F16)     decode_8_f32<FMT_G_F16>(rp, sb_idx, lane, w);
+    else if (code == FMT_G_IQ4_XS)  decode_8_f32<FMT_G_IQ4_XS>(rp, sb_idx, lane, w);
     else if (code == FMT_G_IQ3_XXS) decode_8_f32<FMT_G_IQ3_XXS>(rp, sb_idx, lane, w, iq2_tab, iq3_tab);
     else if (code == FMT_G_Q4_K)    decode_8_f32<FMT_G_Q4_K>(rp, sb_idx, lane, w);
     else if (code == FMT_G_Q6_K)    decode_8_f32<FMT_G_Q6_K>(rp, sb_idx, lane, w);
@@ -896,6 +926,16 @@ static __device__ __noinline__ float decode_elem_sw(int code, const uint8_t* rp,
         case FMT_G_F16:     return decode_elem<FMT_G_F16>(rp, k);
         default: return 0.f;
     }
+}
+
+// Fast-path inline element decoder for MLA (attn_k_b K=192 / attn_v_b K=512), DFly2.1 rank-128 out_proj,
+// and embed_tokens — eliminates millions of noinline ABI calls per decode step on Q8_0 / BF16 / F16 / IQ4_NL.
+__device__ __forceinline__ float decode_elem_sw_fast(int code, const uint8_t* rp, int k) {
+    if (code == FMT_G_Q8_0)       return decode_elem<FMT_G_Q8_0>(rp, k);
+    else if (code == FMT_G_BF16)  return decode_elem<FMT_G_BF16>(rp, k);
+    else if (code == FMT_G_F16)   return decode_elem<FMT_G_F16>(rp, k);
+    else if (code == FMT_G_IQ4_NL) return decode_elem<FMT_G_IQ4_NL>(rp, k);
+    else                          return decode_elem_sw(code, rp, k);
 }
 
 // =================================================================================================
@@ -942,7 +982,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemv(const uint8_t* __restrict__ W
         const int rem0 = nsb * 256;
         if (rem0 < K) {
             for (int k = rem0 + lane; k < K; k += 32) {
-                const float wv = decode_elem_sw(FMT, rp, k);
+                const float wv = decode_elem<FMT>(rp, k);
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
                     if (m0 + m < M) acc[m] += wv * __half2float(X[(size_t)(m0 + m) * K + k]);
@@ -1013,7 +1053,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_fdot2(const uint8_t* __restri
             if (can_fast_decode8<FMT>(k0, lk, K)) {
                 decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
-                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem_sw(FMT, wp, k0 + lk + e) : 0.f;
+                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
             }
             ub.x = h2_pack(clamp_fp16_safe(wf[0]), clamp_fp16_safe(wf[1]));
             ub.y = h2_pack(clamp_fp16_safe(wf[2]), clamp_fp16_safe(wf[3]));
@@ -1093,7 +1133,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g12(const uint8_t* __res
             if (can_fast_decode8<FMT>(k0, lk, K)) {
                 decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
-                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem_sw(FMT, wp, k0 + lk + e) : 0.f;
+                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
             }
 #pragma unroll
             for (int e = 0; e < 8; ++e) Ws[lr][lk + e] = (_Float16)clamp_fp16_safe(wf[e]);
@@ -1166,7 +1206,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11_rdna3(const uint8_t*
             if (can_fast_decode8<FMT>(k0, lk, K)) {
                 decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
-                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem_sw(FMT, wp, k0 + lk + e) : 0.f;
+                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
             }
 #pragma unroll
             for (int e = 0; e < 8; ++e) Ws[lr][lk + e] = (_Float16)clamp_fp16_safe(wf[e]);
@@ -1240,7 +1280,7 @@ __global__ void __launch_bounds__(256) k_gguf_gemm_wmma_g11_rdna35(const uint8_t
             if (can_fast_decode8<FMT>(k0, lk, K)) {
                 decode_8_f32<FMT>(wp, k0 >> 8, ((k0 & 255) + lk) >> 3, wf, iq2p, iq3p);
             } else {
-                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem_sw(FMT, wp, k0 + lk + e) : 0.f;
+                for (int e = 0; e < 8; ++e) wf[e] = (k0 + lk + e < K) ? decode_elem<FMT>(wp, k0 + lk + e) : 0.f;
             }
 #pragma unroll
             for (int e = 0; e < 8; ++e) Ws[lr][lk + e] = (_Float16)clamp_fp16_safe(wf[e]);
@@ -1379,7 +1419,7 @@ __global__ void k_embed_gguf(int fmt, const uint8_t* __restrict__ W, int K, cons
     const size_t rb = gguf_row_bytes(fmt, K);
     const uint8_t* rp = W + (size_t)id * rb;
     for (int d = threadIdx.x; d < K; d += blockDim.x) {
-        const float v = decode_elem_sw(fmt, rp, d);
+        const float v = decode_elem_sw_fast(fmt, rp, d);
 #pragma unroll
         for (int h = 0; h < STREAMS; ++h) out[((size_t)t * STREAMS + h) * K + d] = v;
     }
@@ -1408,7 +1448,7 @@ __global__ void __launch_bounds__(256) k_dequant_gguf_kb(int fmt, const uint8_t*
     const size_t rb = gguf_row_bytes(fmt, 192);
     const uint8_t* rp = Wkb + (size_t)r * rb;
     for (int i = threadIdx.x; i < 192; i += blockDim.x) {
-        const __half v = __float2half(clamp_fp16_safe(decode_elem_sw(fmt, rp, i)));
+        const __half v = __float2half(clamp_fp16_safe(decode_elem_sw_fast(fmt, rp, i)));
         if (transpose_to_nope_major) wk_out[((size_t)h * 192 + i) * 512 + c] = v;
         else wk_out[((size_t)h * 512 + c) * 192 + i] = v;
     }
@@ -1420,7 +1460,7 @@ __global__ void __launch_bounds__(256) k_dequant_gguf_vb(int fmt, const uint8_t*
     const uint8_t* rp = Wvb + (size_t)r * rb;
     __half* dst = wv_out + (size_t)r * 512;
     for (int c = threadIdx.x; c < 512; c += blockDim.x) {
-        dst[c] = __float2half(clamp_fp16_safe(decode_elem_sw(fmt, rp, c)));
+        dst[c] = __float2half(clamp_fp16_safe(decode_elem_sw_fast(fmt, rp, c)));
     }
 }
 
@@ -1466,7 +1506,7 @@ __global__ void __launch_bounds__(256) k_mla_prep_q_dec_gguf(int fmt, const uint
 #pragma unroll
         for (int m = 0; m < MT; ++m) acc[m] = 0.f;
         for (int i = lane; i < 192; i += 32) {
-            const float wv = decode_elem_sw(fmt, rp, i);
+            const float wv = decode_elem_sw_fast(fmt, rp, i);
 #pragma unroll
             for (int m = 0; m < MT; ++m) acc[m] += wv * qs[m][i];
         }
@@ -1512,15 +1552,16 @@ __global__ void __launch_bounds__(256) k_mla_vup_dec_gguf(int fmt, const uint8_t
 #pragma unroll
         for (int m = 0; m < MT; ++m) acc[m] = 0.f;
         for (int s = 0; s < 2; ++s) {
-            const F8 wf = decode_8_f32_sw_val(fmt, rp, s, lane);
+            float wf[8];
+            decode_8_f32_sw_fast(fmt, rp, s, lane, wf);
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 const uint4 xv = xs[m * 64 + s * 32 + lane];
                 float x0, x1, x2, x3, x4, x5, x6, x7;
                 h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
                 h2_unpack(xv.z, x4, x5); h2_unpack(xv.w, x6, x7);
-                acc[m] += wf.v[0]*x0 + wf.v[1]*x1 + wf.v[2]*x2 + wf.v[3]*x3 +
-                          wf.v[4]*x4 + wf.v[5]*x5 + wf.v[6]*x6 + wf.v[7]*x7;
+                acc[m] += wf[0]*x0 + wf[1]*x1 + wf[2]*x2 + wf[3]*x3 +
+                          wf[4]*x4 + wf[5]*x5 + wf[6]*x6 + wf[7]*x7;
             }
         }
 #pragma unroll
@@ -1540,6 +1581,7 @@ __global__ void __launch_bounds__(256) k_mla_vup_dec_gguf(int fmt, const uint8_t
 inline void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* Wkb, const float* q_b, __half* qa, int M, int NH, int p0, float theta,
                                  int tp_n = 0, const uint8_t* tp_d = nullptr, const int* p0_dev = nullptr) {
     if (!is_gguf_fmt(fmt)) { fprintf(stderr, "mla_prep_q_dec_gguf: unsupported fmt %d\n", fmt); exit(2); }
+    hip_turbo_stats().mla_fast_inline_hits.fetch_add(1, std::memory_order_relaxed);
     const uint8_t d0 = tp_d ? tp_d[0] : 0, d1 = tp_d ? tp_d[1] : 0, d2 = tp_d ? tp_d[2] : 0, d3 = tp_d ? tp_d[3] : 0;
     const uint8_t d4 = tp_d ? tp_d[4] : 0, d5 = tp_d ? tp_d[5] : 0, d6 = tp_d ? tp_d[6] : 0, d7 = tp_d ? tp_d[7] : 0;
     dim3 g(NH, 32);
@@ -1552,6 +1594,7 @@ inline void mla_prep_q_dec_gguf(hipStream_t s, int fmt, const void* Wkb, const f
 
 inline void mla_vup_dec_gguf(hipStream_t s, int fmt, const void* Wvb, const __half* ctx, const float* gate, __half* o, int M, int NH) {
     if (!is_gguf_fmt(fmt)) { fprintf(stderr, "mla_vup_dec_gguf: unsupported fmt %d\n", fmt); exit(2); }
+    hip_turbo_stats().mla_fast_inline_hits.fetch_add(1, std::memory_order_relaxed);
     dim3 g(NH, 16);
     if (M <= 1)      hipLaunchKernelGGL((k_mla_vup_dec_gguf<1>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
     else if (M <= 2) hipLaunchKernelGGL((k_mla_vup_dec_gguf<2>), g, dim3(256), 0, s, fmt, (const uint8_t*)Wvb, ctx, gate, o, M, NH);
@@ -1601,31 +1644,64 @@ __device__ __forceinline__ void gguf_row_dot_sw(int code, const uint8_t* rp, con
     }
 }
 
-// RDNA3.5 UMA fast row-dot: zero-ABI-call inline path for the 4 core Hy4.1 formats (IQ2_XXS, IQ3_XXS, Q4_K, Q6_K)
-// with full 16-format GSQ-RCO fallback via gguf_row_dot_sw.
+// Zero-ABI-call inline row-dot for ALL 4 official GSQ-RCO quants (IQ2_XXS, IQ2_S, Q2_K, Q3_K) + IQ4_XS/IQ3_XXS/Q4_K/Q6_K,
+// keeping the MT-token FMA loop shared (compact I-cache, low VGPRs) while inlining decode_8_f32_sw_fast across all 4 AMD arches.
+template <int MT>
+__device__ __forceinline__ void gguf_row_dot_sw_fast(int code, const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT],
+                                                     const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
+    for (int s = 0; s < 6; ++s) {
+        float wf[8];
+        decode_8_f32_sw_fast(code, rp, s, lane, wf, iq2_tab, iq3_tab);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const uint4 xv = xs[m * 192 + s * 32 + lane];
+            float x0, x1, x2, x3, x4, x5, x6, x7;
+            h2_unpack(xv.x, x0, x1); h2_unpack(xv.y, x2, x3);
+            h2_unpack(xv.z, x4, x5); h2_unpack(xv.w, x6, x7);
+            acc[m] += wf[0]*x0 + wf[1]*x1 + wf[2]*x2 + wf[3]*x3 +
+                      wf[4]*x4 + wf[5]*x5 + wf[6]*x6 + wf[7]*x7;
+        }
+    }
+}
+
+// RDNA3.5 UMA fast row-dot: delegates to gguf_row_dot_sw_fast (covers IQ2_XXS, IQ2_S, Q2_K, Q3_K, IQ4_XS, IQ3_XXS, Q4_K, Q6_K).
 template <int MT>
 __device__ __forceinline__ void gguf_row_dot_sw_rdna35(int code, const uint8_t* rp, const uint4* xs, int lane, float (&acc)[MT],
                                                        const uint64_t* iq2_tab = nullptr, const uint32_t* iq3_tab = nullptr) {
-    if (code == FMT_G_IQ2_XXS)      gguf_row_dot_1536_inline<FMT_G_IQ2_XXS, MT>(rp, xs, lane, acc, iq2_tab, iq3_tab);
-    else if (code == FMT_G_IQ3_XXS) gguf_row_dot_1536_inline<FMT_G_IQ3_XXS, MT>(rp, xs, lane, acc, iq2_tab, iq3_tab);
-    else if (code == FMT_G_Q4_K)    gguf_row_dot_1536_inline<FMT_G_Q4_K, MT>(rp, xs, lane, acc);
-    else if (code == FMT_G_Q6_K)    gguf_row_dot_1536_inline<FMT_G_Q6_K, MT>(rp, xs, lane, acc);
-    else                            gguf_row_dot_sw<MT>(code, rp, xs, lane, acc, iq2_tab, iq3_tab);
+    gguf_row_dot_sw_fast<MT>(code, rp, xs, lane, acc, iq2_tab, iq3_tab);
 }
 
-// Compact 2 KiB LDS codebook staging for RDNA3.5 UMA MoE decode (holds IQ2_XXS or IQ3_XXS in 2 KiB vs 8 KiB,
-// keeping MT=8 DFly2.1 decode at 26 KiB < 32 KiB for 2 WGs/CU on 40-CU Strix Halo; larger codebooks read L1 const cache).
+// Compact 2 KiB LDS codebook staging for MoE decode across RDNA4/RDNA3/RDNA3.5/RDNA2 (holds IQ2_XXS, IQ3_XXS, or IQ3_S in 2 KiB vs 8 KiB,
+// keeping MT=8 DFly2.1 decode at 26 KiB < 32 KiB for 2 WGs/CU and MT=1 at 5 KiB; larger 4-8 KiB tables like IQ2_S read L1 const cache directly).
 struct IqLdsCompact2K {
     union {
         uint64_t u64[256];  // 2 KiB: iq2xxs(256)
-        uint32_t u32[256];  // 1 KiB: iq3xxs(256)
+        uint32_t u32[512];  // 2 KiB: iq3xxs(256) or iq3s(512)
     };
 };
 
+__device__ __forceinline__ bool fmt_uses_iq64_compact2k(int code) {
+    return code == FMT_G_IQ2_XXS;
+}
+
+__device__ __forceinline__ bool fmt_uses_iq32_compact2k(int code) {
+    return code == FMT_G_IQ3_XXS || code == FMT_G_IQ3_S;
+}
+
+__device__ __forceinline__ bool fmt_uses_iq_compact2k(int code) {
+    return fmt_uses_iq64_compact2k(code) || fmt_uses_iq32_compact2k(code);
+}
+
 __device__ __forceinline__ void load_iq_lds_compact2k(int code, IqLdsCompact2K& s) {
     const int tid = threadIdx.x;
-    if (code == FMT_G_IQ2_XXS)      s.u64[tid] = gqtab::iq2xxs_grid[tid];
-    else if (code == FMT_G_IQ3_XXS) s.u32[tid] = gqtab::iq3xxs_grid[tid];
+    if (code == FMT_G_IQ2_XXS) {
+        s.u64[tid] = gqtab::iq2xxs_grid[tid];
+    } else if (code == FMT_G_IQ3_XXS) {
+        s.u32[tid] = gqtab::iq3xxs_grid[tid];
+    } else if (code == FMT_G_IQ3_S) {
+        s.u32[tid] = gqtab::iq3s_grid[tid];
+        s.u32[tid + 256] = gqtab::iq3s_grid[tid + 256];
+    }
 }
 
 
@@ -1636,7 +1712,8 @@ __device__ __forceinline__ float hy4_swiglu_clamp(float g, float u) {
     return (gc / (1.0f + expf(-gc))) * uc;
 }
 
-// GGUF MoE Decode GU + SwiGLU (grid: (192, min(512, P)), block: 256). Supports gate_code != up_code!
+// GGUF MoE Decode GU + SwiGLU (grid: (192, min(512, P)), block: 256; RDNA4/RDNA3/RDNA2).
+// Uses compact 2 KiB IqLdsCompact2K (26 KiB < 32 KiB at MT=8) + inlined gguf_row_dot_sw_fast. Supports gate_code != up_code!
 template <int MT>
 __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
                                                           const __half* __restrict__ z, const int* __restrict__ cnt, const int* __restrict__ off,
@@ -1651,8 +1728,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restri
     const uint8_t up_raw = ex_raw[(size_t)e * 16 + 15];
     const uint8_t up_code = up_raw ? up_raw : gate_code;
     __shared__ uint4 xs[MT * 192];
-    __shared__ IqLdsUnion s_iq;
-    load_iq_lds_runtime(gate_code, s_iq);
+    __shared__ IqLdsCompact2K s_iq;
+    load_iq_lds_compact2k(gate_code, s_iq);
     for (int i = threadIdx.x; i < MT * 192; i += 256) {
         const int m = i / 192, c = i - m * 192;
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
@@ -1669,31 +1746,31 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restri
         xs[i] = v;
     }
     __syncthreads();
-    const uint64_t* g_iq64 = fmt_uses_iq64_lds(gate_code) ? s_iq.u64 : nullptr;
-    const uint32_t* g_iq32 = fmt_uses_iq32_lds(gate_code) ? s_iq.u32 : nullptr;
+    const uint64_t* g_iq64 = fmt_uses_iq64_compact2k(gate_code) ? s_iq.u64 : nullptr;
+    const uint32_t* g_iq32 = fmt_uses_iq32_compact2k(gate_code) ? s_iq.u32 : nullptr;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + wave;
     const size_t gate_rb = gguf_row_bytes(gate_code, 1536);
     const size_t up_rb = gguf_row_bytes(up_code, 1536);
     const uint8_t* wg = sec4 + body_off;
     const uint8_t* wu = wg + (size_t)1536 * gate_rb;
-    const bool swap_lds = (up_code != gate_code) && fmt_uses_iq_lds(up_code);
+    const bool swap_lds = (up_code != gate_code) && fmt_uses_iq_compact2k(up_code);
     auto run = [&](auto tag) {
         constexpr int MTE = decltype(tag)::value;
         float ag[MTE], au[MTE];
 #pragma unroll
         for (int m = 0; m < MTE; ++m) { ag[m] = 0.f; au[m] = 0.f; }
-        gguf_row_dot_sw<MTE>(gate_code, wg + (size_t)r * gate_rb, xs, lane, ag, g_iq64, g_iq32);
+        gguf_row_dot_sw_fast<MTE>(gate_code, wg + (size_t)r * gate_rb, xs, lane, ag, g_iq64, g_iq32);
         const uint64_t* u_iq64 = (up_code == gate_code) ? g_iq64 : nullptr;
         const uint32_t* u_iq32 = (up_code == gate_code) ? g_iq32 : nullptr;
         if (swap_lds) {
             __syncthreads();
-            load_iq_lds_runtime(up_code, s_iq);
+            load_iq_lds_compact2k(up_code, s_iq);
             __syncthreads();
-            u_iq64 = fmt_uses_iq64_lds(up_code) ? s_iq.u64 : nullptr;
-            u_iq32 = fmt_uses_iq32_lds(up_code) ? s_iq.u32 : nullptr;
+            u_iq64 = fmt_uses_iq64_compact2k(up_code) ? s_iq.u64 : nullptr;
+            u_iq32 = fmt_uses_iq32_compact2k(up_code) ? s_iq.u32 : nullptr;
         }
-        gguf_row_dot_sw<MTE>(up_code, wu + (size_t)r * up_rb, xs, lane, au, u_iq64, u_iq32);
+        gguf_row_dot_sw_fast<MTE>(up_code, wu + (size_t)r * up_rb, xs, lane, au, u_iq64, u_iq32);
 #pragma unroll
         for (int m = 0; m < MTE; ++m) {
             float g = ag[m], u = au[m];
@@ -1711,7 +1788,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec(const uint8_t* __restri
     else run(std::integral_constant<int, MT>{});
 }
 
-// GGUF MoE Decode Down (grid: (96, min(512, P)), block: 256; each wave = 2 output rows).
+// GGUF MoE Decode Down (grid: (96, min(512, P)), block: 256; each wave = 2 output rows; RDNA4/RDNA3/RDNA2).
+// Uses compact 2 KiB IqLdsCompact2K + inlined gguf_row_dot_sw_fast.
 template <int MT>
 __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
                                                           const float* __restrict__ topk_w, const int* __restrict__ cnt, const int* __restrict__ off,
@@ -1726,15 +1804,15 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec(const uint8_t* __restri
     memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
     const uint8_t dn_code = ex_raw[(size_t)e * 16 + 13];
     __shared__ uint4 xs[MT * 192];
-    __shared__ IqLdsUnion s_iq;
-    load_iq_lds_runtime(dn_code, s_iq);
+    __shared__ IqLdsCompact2K s_iq;
+    load_iq_lds_compact2k(dn_code, s_iq);
     for (int i = threadIdx.x; i < MT * 192; i += 256) {
         const int m = i / 192, c = i - m * 192;
         xs[i] = (m < n) ? *(const uint4*)(h2 + (size_t)(base + m) * 1536 + c * 8) : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
-    const uint64_t* iq64 = fmt_uses_iq64_lds(dn_code) ? s_iq.u64 : nullptr;
-    const uint32_t* iq32 = fmt_uses_iq32_lds(dn_code) ? s_iq.u32 : nullptr;
+    const uint64_t* iq64 = fmt_uses_iq64_compact2k(dn_code) ? s_iq.u64 : nullptr;
+    const uint32_t* iq32 = fmt_uses_iq32_compact2k(dn_code) ? s_iq.u32 : nullptr;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = (blockIdx.x * 8 + wave) * 2;
     const size_t rb = gguf_row_bytes(dn_code, 1536);
@@ -1746,7 +1824,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec(const uint8_t* __restri
             float a[MTE];
 #pragma unroll
             for (int m = 0; m < MTE; ++m) a[m] = 0.f;
-            gguf_row_dot_sw<MTE>(dn_code, dn + (size_t)r * rb, xs, lane, a, iq64, iq32);
+            gguf_row_dot_sw_fast<MTE>(dn_code, dn + (size_t)r * rb, xs, lane, a, iq64, iq32);
 #pragma unroll
             for (int m = 0; m < MTE; ++m) {
                 float v = a[m];
@@ -1803,15 +1881,15 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec_rdna35(const uint8_t* _
         xs[i] = v;
     }
     __syncthreads();
-    const uint64_t* g_iq64 = (gate_code == FMT_G_IQ2_XXS) ? s_iq.u64 : nullptr;
-    const uint32_t* g_iq32 = (gate_code == FMT_G_IQ3_XXS) ? s_iq.u32 : nullptr;
+    const uint64_t* g_iq64 = fmt_uses_iq64_compact2k(gate_code) ? s_iq.u64 : nullptr;
+    const uint32_t* g_iq32 = fmt_uses_iq32_compact2k(gate_code) ? s_iq.u32 : nullptr;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + wave;
     const size_t gate_rb = gguf_row_bytes(gate_code, 1536);
     const size_t up_rb = gguf_row_bytes(up_code, 1536);
     const uint8_t* wg = sec4 + body_off;
     const uint8_t* wu = wg + (size_t)1536 * gate_rb;
-    const bool swap_lds = (up_code != gate_code) && (up_code == FMT_G_IQ2_XXS || up_code == FMT_G_IQ3_XXS);
+    const bool swap_lds = (up_code != gate_code) && fmt_uses_iq_compact2k(up_code);
     auto run = [&](auto tag) {
         constexpr int MTE = decltype(tag)::value;
         float ag[MTE], au[MTE];
@@ -1824,8 +1902,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_gguf_dec_rdna35(const uint8_t* _
             __syncthreads();
             load_iq_lds_compact2k(up_code, s_iq);
             __syncthreads();
-            u_iq64 = (up_code == FMT_G_IQ2_XXS) ? s_iq.u64 : nullptr;
-            u_iq32 = (up_code == FMT_G_IQ3_XXS) ? s_iq.u32 : nullptr;
+            u_iq64 = fmt_uses_iq64_compact2k(up_code) ? s_iq.u64 : nullptr;
+            u_iq32 = fmt_uses_iq32_compact2k(up_code) ? s_iq.u32 : nullptr;
         }
         gguf_row_dot_sw_rdna35<MTE>(up_code, wu + (size_t)r * up_rb, xs, lane, au, u_iq64, u_iq32);
 #pragma unroll
@@ -1871,8 +1949,8 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec_rdna35(const uint8_t* _
         xs[i] = (m < n) ? *(const uint4*)(h2 + (size_t)(base + m) * 1536 + c * 8) : make_uint4(0u, 0u, 0u, 0u);
     }
     __syncthreads();
-    const uint64_t* iq64 = (dn_code == FMT_G_IQ2_XXS) ? s_iq.u64 : nullptr;
-    const uint32_t* iq32 = (dn_code == FMT_G_IQ3_XXS) ? s_iq.u32 : nullptr;
+    const uint64_t* iq64 = fmt_uses_iq64_compact2k(dn_code) ? s_iq.u64 : nullptr;
+    const uint32_t* iq32 = fmt_uses_iq32_compact2k(dn_code) ? s_iq.u32 : nullptr;
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = (blockIdx.x * 8 + wave) * 2;
     const size_t rb = gguf_row_bytes(dn_code, 1536);
@@ -1908,18 +1986,20 @@ __global__ void __launch_bounds__(256) k_moe_dn_gguf_dec_rdna35(const uint8_t* _
 }
 #endif  // !HY4_CUDA
 
-// Grouped MoE Prefill (M > 16): RDNA2/generic Wave32 fdot2 tiled kernel (BM=32, BN=64, BK=32) for GU and DN.
+// Grouped MoE Prefill (M > dec_lim): RDNA2/generic Wave32 fdot2 tiled kernel (BM=32, BN=64, BK=32) for GU and DN.
+// Consumes k_moe_route compact bucketed worklists (wl_e, wl_ty, wcnt_p) + inlined decode_8_f32_sw_fast.
 template <bool IS_GU>
 __global__ void __launch_bounds__(256) k_moe_gguf_pf_fdot2(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
                                                             const __half* __restrict__ z_or_h2, const float* __restrict__ topk_w,
                                                             const int* __restrict__ cnt, const int* __restrict__ off,
-                                                            const int* __restrict__ pairs, const int* __restrict__ active,
-                                                            const int* __restrict__ nact, __half* __restrict__ h2_out, float* __restrict__ y_out) {
-    const int ai = blockIdx.y;
-    if (ai >= *nact) return;
-    const int e = active[ai];
+                                                            const int* __restrict__ pairs, const int* __restrict__ wl_e,
+                                                            const int* __restrict__ wl_ty, const int* __restrict__ wcnt_p,
+                                                            __half* __restrict__ h2_out, float* __restrict__ y_out) {
+    const int wi = blockIdx.y;
+    if (wi >= *wcnt_p) return;
+    const int e = wl_e[wi];
     const int n = cnt[e], base = off[e];
-    const int m0 = blockIdx.z * 32;
+    const int m0 = (wl_ty ? wl_ty[wi] * 128 : 0) + (int)blockIdx.z * 32;
     if (m0 >= n) return;
     const int n0 = blockIdx.x * 64;
 
@@ -1977,7 +2057,7 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_fdot2(const uint8_t* __rest
             const int lane8 = ((k0 & 255) + lk) >> 3;
             const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb0;
             float wf[8];
-            decode_8_f32_sw(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
+            decode_8_f32_sw_fast(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
             const int kk0 = lk >> 1;
             Bs0[kk0 + 0][lr] = h2_pack(clamp_fp16_safe(wf[0]), clamp_fp16_safe(wf[1]));
             Bs0[kk0 + 1][lr] = h2_pack(clamp_fp16_safe(wf[2]), clamp_fp16_safe(wf[3]));
@@ -1985,7 +2065,7 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_fdot2(const uint8_t* __rest
             Bs0[kk0 + 3][lr] = h2_pack(clamp_fp16_safe(wf[6]), clamp_fp16_safe(wf[7]));
             if constexpr (IS_GU) {
                 const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb1;
-                decode_8_f32_sw(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
+                decode_8_f32_sw_fast(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
                 Bs1[kk0 + 0][lr] = h2_pack(clamp_fp16_safe(wf[0]), clamp_fp16_safe(wf[1]));
                 Bs1[kk0 + 1][lr] = h2_pack(clamp_fp16_safe(wf[2]), clamp_fp16_safe(wf[3]));
                 Bs1[kk0 + 2][lr] = h2_pack(clamp_fp16_safe(wf[4]), clamp_fp16_safe(wf[5]));
@@ -2034,19 +2114,23 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_fdot2(const uint8_t* __rest
 }
 
 #if !HY4_CUDA
-// RDNA4 (gfx120x) native WMMA grouped MoE prefill (BM=32, BN=64, BK=32, 8 waves = 2x4).
-template <bool IS_GU>
+// RDNA4 (gfx120x) native WMMA grouped MoE prefill (BM=32 for wl16/wl32, BM=64 for wl64/wl128; BN=64, BK=32, 8 waves = 2x4).
+// Consumes compact worklists (wl_e, wl_ty, wcnt_p) + inlined decode_8_f32_sw_fast (zero empty 3D WGs, 2x weight reuse at BM=64).
+template <bool IS_GU, int BM = 32>
 __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
                                                                const __half* __restrict__ z_or_h2, const float* __restrict__ topk_w,
                                                                const int* __restrict__ cnt, const int* __restrict__ off,
-                                                               const int* __restrict__ pairs, const int* __restrict__ active,
-                                                               const int* __restrict__ nact, __half* __restrict__ h2_out, float* __restrict__ y_out) {
+                                                               const int* __restrict__ pairs, const int* __restrict__ wl_e,
+                                                               const int* __restrict__ wl_ty, const int* __restrict__ wcnt_p,
+                                                               __half* __restrict__ h2_out, float* __restrict__ y_out) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    const int ai = blockIdx.y;
-    if (ai >= *nact) return;
-    const int e = active[ai];
+    static_assert(BM == 32 || BM == 64, "k_moe_gguf_pf_wmma_g12: BM must be 32 or 64");
+    constexpr int MTW = BM / 32;
+    const int wi = blockIdx.y;
+    if (wi >= *wcnt_p) return;
+    const int e = wl_e[wi];
     const int n = cnt[e], base = off[e];
-    const int m0 = blockIdx.z * 32;
+    const int m0 = (wl_ty ? wl_ty[wi] * 128 : 0) + (int)blockIdx.z * BM;
     if (m0 >= n) return;
     const int n0 = blockIdx.x * 64;
 
@@ -2065,15 +2149,15 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
     const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb0) : nullptr;
 
     constexpr int ST = 40;
-    __shared__ __align__(16) _Float16 Xs[32][ST];
+    __shared__ __align__(16) _Float16 Xs[BM][ST];
     __shared__ __align__(16) _Float16 Ws0[64][ST];
     __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
-    __shared__ int s_row[32];
+    __shared__ int s_row[BM];
     __shared__ IqLdsUnion s_iq;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;
-    if (tid < 32) {
+    if (tid < BM) {
         const int ml = m0 + tid;
         s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
     }
@@ -2084,12 +2168,17 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
     const uint64_t* iq64_1 = (IS_GU && up_code == gate_code) ? iq64_0 : nullptr;
     const uint32_t* iq32_1 = (IS_GU && up_code == gate_code) ? iq32_0 : nullptr;
 
-    wmma_f8 ag = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
-    wmma_f8 au = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    wmma_f8 ag[MTW];
+    wmma_f8 au[MTW];
+#pragma unroll
+    for (int i = 0; i < MTW; ++i) {
+        ag[i] = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+        au[i] = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
     const int lr = tid >> 2, lk = (tid & 3) * 8;
 
     for (int k0 = 0; k0 < 1536; k0 += 32) {
-        if (lr < 32) {
+        if (lr < BM) {
             if (s_row[lr] >= 0) *reinterpret_cast<uint4*>(&Xs[lr][lk]) = *reinterpret_cast<const uint4*>(z_or_h2 + (size_t)s_row[lr] * 1536 + k0 + lk);
             else *reinterpret_cast<uint4*>(&Xs[lr][lk]) = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -2098,12 +2187,12 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
             const int lane8 = ((k0 & 255) + lk) >> 3;
             const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb0;
             float wf[8];
-            decode_8_f32_sw(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
+            decode_8_f32_sw_fast(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
 #pragma unroll
             for (int q = 0; q < 8; ++q) Ws0[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             if constexpr (IS_GU) {
                 const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb1;
-                decode_8_f32_sw(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
+                decode_8_f32_sw_fast(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
 #pragma unroll
                 for (int q = 0; q < 8; ++q) Ws1[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
             }
@@ -2111,44 +2200,60 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g12(const uint8_t* __r
         hy4_sync_lds();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h8 af = *reinterpret_cast<const wmma_h8*>(&Xs[wm * 16 + l16][kk * 16 + hi * 8]);
+            wmma_h8 af[MTW];
+#pragma unroll
+            for (int i = 0; i < MTW; ++i) {
+                af[i] = *reinterpret_cast<const wmma_h8*>(&Xs[wm * (MTW * 16) + i * 16 + l16][kk * 16 + hi * 8]);
+            }
             const wmma_h8 b0 = *reinterpret_cast<const wmma_h8*>(&Ws0[wn * 16 + l16][kk * 16 + hi * 8]);
-            ag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, b0, ag);
+#pragma unroll
+            for (int i = 0; i < MTW; ++i) {
+                ag[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af[i], b0, ag[i]);
+            }
             if constexpr (IS_GU) {
                 const wmma_h8 b1 = *reinterpret_cast<const wmma_h8*>(&Ws1[wn * 16 + l16][kk * 16 + hi * 8]);
-                au = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, b1, au);
+#pragma unroll
+                for (int i = 0; i < MTW; ++i) {
+                    au[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af[i], b1, au[i]);
+                }
             }
         }
         hy4_sync_lds();
     }
     const int col = n0 + wn * 16 + l16;
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        const int ml = m0 + wm * 16 + 8 * hi + q;
-        if (ml < n) {
-            const int pid = IS_GU ? (base + ml) : pairs[base + ml];
-            if constexpr (IS_GU) h2_out[(size_t)pid * 1536 + col] = __float2half(hy4_swiglu_clamp(ag[q], au[q]));
-            else y_out[(size_t)pid * 1536 + col] = ag[q] * topk_w[pid];
+    for (int i = 0; i < MTW; ++i) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int ml = m0 + wm * (MTW * 16) + i * 16 + 8 * hi + q;
+            if (ml < n) {
+                const int pid = IS_GU ? (base + ml) : pairs[base + ml];
+                if constexpr (IS_GU) h2_out[(size_t)pid * 1536 + col] = __float2half(hy4_swiglu_clamp(ag[i][q], au[i][q]));
+                else y_out[(size_t)pid * 1536 + col] = ag[i][q] * topk_w[pid];
+            }
         }
     }
 #else
-    (void)sec4; (void)ex_raw; (void)z_or_h2; (void)topk_w; (void)cnt; (void)off; (void)pairs; (void)active; (void)nact; (void)h2_out; (void)y_out;
+    (void)sec4; (void)ex_raw; (void)z_or_h2; (void)topk_w; (void)cnt; (void)off; (void)pairs; (void)wl_e; (void)wl_ty; (void)wcnt_p; (void)h2_out; (void)y_out;
 #endif
 }
 
-// RDNA3 (gfx110x discrete VRAM) native WMMA grouped MoE prefill (BM=32, BN=64, BK=32 + LDS IQ codebook staging).
-template <bool IS_GU>
+// RDNA3 (gfx110x discrete VRAM) native WMMA grouped MoE prefill (BM=32 for wl16/wl32, BM=64 for wl64/wl128; BN=64, BK=32 + LDS IQ staging).
+template <bool IS_GU, int BM = 32>
 __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11_rdna3(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
                                                                      const __half* __restrict__ z_or_h2, const float* __restrict__ topk_w,
                                                                      const int* __restrict__ cnt, const int* __restrict__ off,
-                                                                     const int* __restrict__ pairs, const int* __restrict__ active,
-                                                                     const int* __restrict__ nact, __half* __restrict__ h2_out, float* __restrict__ y_out) {
+                                                                     const int* __restrict__ pairs, const int* __restrict__ wl_e,
+                                                                     const int* __restrict__ wl_ty, const int* __restrict__ wcnt_p,
+                                                                     __half* __restrict__ h2_out, float* __restrict__ y_out) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
-    const int ai = blockIdx.y;
-    if (ai >= *nact) return;
-    const int e = active[ai];
+    static_assert(BM == 32 || BM == 64, "k_moe_gguf_pf_wmma_g11_rdna3: BM must be 32 or 64");
+    constexpr int MTW = BM / 32;
+    const int wi = blockIdx.y;
+    if (wi >= *wcnt_p) return;
+    const int e = wl_e[wi];
     const int n = cnt[e], base = off[e];
-    const int m0 = blockIdx.z * 32;
+    const int m0 = (wl_ty ? wl_ty[wi] * 128 : 0) + (int)blockIdx.z * BM;
     if (m0 >= n) return;
     const int n0 = blockIdx.x * 64;
 
@@ -2167,15 +2272,15 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11_rdna3(const uint8_
     const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb0) : nullptr;
 
     constexpr int ST = 40;
-    __shared__ __align__(16) _Float16 Xs[32][ST];
+    __shared__ __align__(16) _Float16 Xs[BM][ST];
     __shared__ __align__(16) _Float16 Ws0[64][ST];
     __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
-    __shared__ int s_row[32];
+    __shared__ int s_row[BM];
     __shared__ IqLdsUnion s_iq;
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int wm = warp >> 2, wn = warp & 3;
-    if (tid < 32) {
+    if (tid < BM) {
         const int ml = m0 + tid;
         s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
     }
@@ -2186,115 +2291,17 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11_rdna3(const uint8_
     const uint64_t* iq64_1 = (IS_GU && up_code == gate_code) ? iq64_0 : nullptr;
     const uint32_t* iq32_1 = (IS_GU && up_code == gate_code) ? iq32_0 : nullptr;
 
-    wmma_f8 ag = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
-    wmma_f8 au = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    wmma_f8 ag[MTW];
+    wmma_f8 au[MTW];
+#pragma unroll
+    for (int i = 0; i < MTW; ++i) {
+        ag[i] = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+        au[i] = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
     const int lr = tid >> 2, lk = (tid & 3) * 8;
 
     for (int k0 = 0; k0 < 1536; k0 += 32) {
-        if (lr < 32) {
-            if (s_row[lr] >= 0) *reinterpret_cast<uint4*>(&Xs[lr][lk]) = *reinterpret_cast<const uint4*>(z_or_h2 + (size_t)s_row[lr] * 1536 + k0 + lk);
-            else *reinterpret_cast<uint4*>(&Xs[lr][lk]) = make_uint4(0u, 0u, 0u, 0u);
-        }
-        {
-            const int sb = k0 >> 8;
-            const int lane8 = ((k0 & 255) + lk) >> 3;
-            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb0;
-            float wf[8];
-            decode_8_f32_sw(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
-#pragma unroll
-            for (int q = 0; q < 8; ++q) Ws0[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
-            if constexpr (IS_GU) {
-                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb1;
-                decode_8_f32_sw(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
-#pragma unroll
-                for (int q = 0; q < 8; ++q) Ws1[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h16 af = *reinterpret_cast<const wmma_h16*>(&Xs[wm * 16 + l16][kk * 16]);
-            const wmma_h16 b0 = *reinterpret_cast<const wmma_h16*>(&Ws0[wn * 16 + l16][kk * 16]);
-            ag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b0, ag);
-            if constexpr (IS_GU) {
-                const wmma_h16 b1 = *reinterpret_cast<const wmma_h16*>(&Ws1[wn * 16 + l16][kk * 16]);
-                au = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b1, au);
-            }
-        }
-        __syncthreads();
-    }
-    const int col = n0 + wn * 16 + l16;
-#pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        const int ml = m0 + wm * 16 + 2 * q + hi;
-        if (ml < n) {
-            const int pid = IS_GU ? (base + ml) : pairs[base + ml];
-            if constexpr (IS_GU) h2_out[(size_t)pid * 1536 + col] = __float2half(hy4_swiglu_clamp(ag[q], au[q]));
-            else y_out[(size_t)pid * 1536 + col] = ag[q] * topk_w[pid];
-        }
-    }
-#else
-    (void)sec4; (void)ex_raw; (void)z_or_h2; (void)topk_w; (void)cnt; (void)off; (void)pairs; (void)active; (void)nact; (void)h2_out; (void)y_out;
-#endif
-}
-
-// RDNA3.5 (gfx115x Strix Halo 128 GB UMA) native WMMA grouped MoE prefill: BM=32, BN=64, BK=32
-// with LDS IQ codebook staging + inlined hot-format decoder (eliminates global-memory codebook lookups and ABI calls).
-template <bool IS_GU>
-__global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11_rdna35(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
-                                                                      const __half* __restrict__ z_or_h2, const float* __restrict__ topk_w,
-                                                                      const int* __restrict__ cnt, const int* __restrict__ off,
-                                                                      const int* __restrict__ pairs, const int* __restrict__ active,
-                                                                      const int* __restrict__ nact, __half* __restrict__ h2_out, float* __restrict__ y_out) {
-#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
-    const int ai = blockIdx.y;
-    if (ai >= *nact) return;
-    const int e = active[ai];
-    const int n = cnt[e], base = off[e];
-    const int m0 = blockIdx.z * 32;
-    if (m0 >= n) return;
-    const int n0 = blockIdx.x * 64;
-
-    uint64_t body_off;
-    uint32_t dn_off;
-    memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
-    memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
-    const int gate_code = (int)ex_raw[(size_t)e * 16 + 12];
-    const int up_raw = (int)ex_raw[(size_t)e * 16 + 15];
-    const int up_code = up_raw ? up_raw : gate_code;
-    const int dn_code = (int)ex_raw[(size_t)e * 16 + 13];
-    const int code0 = IS_GU ? gate_code : dn_code;
-    const size_t rb0 = gguf_row_bytes(code0, 1536);
-    const size_t rb1 = IS_GU ? gguf_row_bytes(up_code, 1536) : 0u;
-    const uint8_t* W0 = sec4 + body_off + (IS_GU ? 0u : (size_t)dn_off);
-    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb0) : nullptr;
-
-    constexpr int ST = 40;
-    __shared__ __align__(16) _Float16 Xs[32][ST];
-    __shared__ __align__(16) _Float16 Ws0[64][ST];
-    __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
-    __shared__ int s_row[32];
-    __shared__ IqLdsUnion s_iq;
-
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
-    const int wm = warp >> 2, wn = warp & 3;
-    if (tid < 32) {
-        const int ml = m0 + tid;
-        s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
-    }
-    load_iq_lds_runtime(code0, s_iq);
-    __syncthreads();
-    const uint64_t* iq64_0 = fmt_uses_iq64_lds(code0) ? s_iq.u64 : nullptr;
-    const uint32_t* iq32_0 = fmt_uses_iq32_lds(code0) ? s_iq.u32 : nullptr;
-    const uint64_t* iq64_1 = (IS_GU && up_code == gate_code) ? iq64_0 : nullptr;
-    const uint32_t* iq32_1 = (IS_GU && up_code == gate_code) ? iq32_0 : nullptr;
-
-    wmma_f8 ag = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
-    wmma_f8 au = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
-    const int lr = tid >> 2, lk = (tid & 3) * 8;
-
-    for (int k0 = 0; k0 < 1536; k0 += 32) {
-        if (lr < 32) {
+        if (lr < BM) {
             if (s_row[lr] >= 0) *reinterpret_cast<uint4*>(&Xs[lr][lk]) = *reinterpret_cast<const uint4*>(z_or_h2 + (size_t)s_row[lr] * 1536 + k0 + lk);
             else *reinterpret_cast<uint4*>(&Xs[lr][lk]) = make_uint4(0u, 0u, 0u, 0u);
         }
@@ -2316,28 +2323,165 @@ __global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11_rdna35(const uint8
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h16 af = *reinterpret_cast<const wmma_h16*>(&Xs[wm * 16 + l16][kk * 16]);
+            wmma_h16 af[MTW];
+#pragma unroll
+            for (int i = 0; i < MTW; ++i) {
+                af[i] = *reinterpret_cast<const wmma_h16*>(&Xs[wm * (MTW * 16) + i * 16 + l16][kk * 16]);
+            }
             const wmma_h16 b0 = *reinterpret_cast<const wmma_h16*>(&Ws0[wn * 16 + l16][kk * 16]);
-            ag = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b0, ag);
+#pragma unroll
+            for (int i = 0; i < MTW; ++i) {
+                ag[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[i], b0, ag[i]);
+            }
             if constexpr (IS_GU) {
                 const wmma_h16 b1 = *reinterpret_cast<const wmma_h16*>(&Ws1[wn * 16 + l16][kk * 16]);
-                au = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b1, au);
+#pragma unroll
+                for (int i = 0; i < MTW; ++i) {
+                    au[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[i], b1, au[i]);
+                }
             }
         }
         __syncthreads();
     }
     const int col = n0 + wn * 16 + l16;
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        const int ml = m0 + wm * 16 + 2 * q + hi;
-        if (ml < n) {
-            const int pid = IS_GU ? (base + ml) : pairs[base + ml];
-            if constexpr (IS_GU) h2_out[(size_t)pid * 1536 + col] = __float2half(hy4_swiglu_clamp(ag[q], au[q]));
-            else y_out[(size_t)pid * 1536 + col] = ag[q] * topk_w[pid];
+    for (int i = 0; i < MTW; ++i) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int ml = m0 + wm * (MTW * 16) + i * 16 + 2 * q + hi;
+            if (ml < n) {
+                const int pid = IS_GU ? (base + ml) : pairs[base + ml];
+                if constexpr (IS_GU) h2_out[(size_t)pid * 1536 + col] = __float2half(hy4_swiglu_clamp(ag[i][q], au[i][q]));
+                else y_out[(size_t)pid * 1536 + col] = ag[i][q] * topk_w[pid];
+            }
         }
     }
 #else
-    (void)sec4; (void)ex_raw; (void)z_or_h2; (void)topk_w; (void)cnt; (void)off; (void)pairs; (void)active; (void)nact; (void)h2_out; (void)y_out;
+    (void)sec4; (void)ex_raw; (void)z_or_h2; (void)topk_w; (void)cnt; (void)off; (void)pairs; (void)wl_e; (void)wl_ty; (void)wcnt_p; (void)h2_out; (void)y_out;
+#endif
+}
+
+// RDNA3.5 (gfx115x Strix Halo 128 GB UMA) native WMMA grouped MoE prefill: BM=32 for wl16/wl32, BM=64 for wl64/wl128,
+// BN=64, BK=32 (23.8 KiB LDS < 32 KiB -> 2 WGs/CU while halving LPDDR5X weight traffic on wl64/wl128) + compact worklists + inlined GSQ-RCO fast decoder.
+template <bool IS_GU, int BM = 32>
+__global__ void __launch_bounds__(256) k_moe_gguf_pf_wmma_g11_rdna35(const uint8_t* __restrict__ sec4, const uint8_t* __restrict__ ex_raw,
+                                                                      const __half* __restrict__ z_or_h2, const float* __restrict__ topk_w,
+                                                                      const int* __restrict__ cnt, const int* __restrict__ off,
+                                                                      const int* __restrict__ pairs, const int* __restrict__ wl_e,
+                                                                      const int* __restrict__ wl_ty, const int* __restrict__ wcnt_p,
+                                                                      __half* __restrict__ h2_out, float* __restrict__ y_out) {
+#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+    static_assert(BM == 32 || BM == 64, "k_moe_gguf_pf_wmma_g11_rdna35: BM must be 32 or 64");
+    constexpr int MTW = BM / 32;
+    const int wi = blockIdx.y;
+    if (wi >= *wcnt_p) return;
+    const int e = wl_e[wi];
+    const int n = cnt[e], base = off[e];
+    const int m0 = (wl_ty ? wl_ty[wi] * 128 : 0) + (int)blockIdx.z * BM;
+    if (m0 >= n) return;
+    const int n0 = blockIdx.x * 64;
+
+    uint64_t body_off;
+    uint32_t dn_off;
+    memcpy(&body_off, ex_raw + (size_t)e * 16, 8);
+    memcpy(&dn_off, ex_raw + (size_t)e * 16 + 8, 4);
+    const int gate_code = (int)ex_raw[(size_t)e * 16 + 12];
+    const int up_raw = (int)ex_raw[(size_t)e * 16 + 15];
+    const int up_code = up_raw ? up_raw : gate_code;
+    const int dn_code = (int)ex_raw[(size_t)e * 16 + 13];
+    const int code0 = IS_GU ? gate_code : dn_code;
+    const size_t rb0 = gguf_row_bytes(code0, 1536);
+    const size_t rb1 = IS_GU ? gguf_row_bytes(up_code, 1536) : 0u;
+    const uint8_t* W0 = sec4 + body_off + (IS_GU ? 0u : (size_t)dn_off);
+    const uint8_t* W1 = IS_GU ? (W0 + (size_t)1536 * rb0) : nullptr;
+
+    constexpr int ST = 40;
+    __shared__ __align__(16) _Float16 Xs[BM][ST];
+    __shared__ __align__(16) _Float16 Ws0[64][ST];
+    __shared__ __align__(16) _Float16 Ws1[IS_GU ? 64 : 1][IS_GU ? ST : 1];
+    __shared__ int s_row[BM];
+    __shared__ IqLdsUnion s_iq;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int wm = warp >> 2, wn = warp & 3;
+    if (tid < BM) {
+        const int ml = m0 + tid;
+        s_row[tid] = (ml < n) ? (IS_GU ? (pairs[base + ml] >> 4) : (base + ml)) : -1;
+    }
+    load_iq_lds_runtime(code0, s_iq);
+    __syncthreads();
+    const uint64_t* iq64_0 = fmt_uses_iq64_lds(code0) ? s_iq.u64 : nullptr;
+    const uint32_t* iq32_0 = fmt_uses_iq32_lds(code0) ? s_iq.u32 : nullptr;
+    const uint64_t* iq64_1 = (IS_GU && up_code == gate_code) ? iq64_0 : nullptr;
+    const uint32_t* iq32_1 = (IS_GU && up_code == gate_code) ? iq32_0 : nullptr;
+
+    wmma_f8 ag[MTW];
+    wmma_f8 au[MTW];
+#pragma unroll
+    for (int i = 0; i < MTW; ++i) {
+        ag[i] = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+        au[i] = wmma_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+    const int lr = tid >> 2, lk = (tid & 3) * 8;
+
+    for (int k0 = 0; k0 < 1536; k0 += 32) {
+        if (lr < BM) {
+            if (s_row[lr] >= 0) *reinterpret_cast<uint4*>(&Xs[lr][lk]) = *reinterpret_cast<const uint4*>(z_or_h2 + (size_t)s_row[lr] * 1536 + k0 + lk);
+            else *reinterpret_cast<uint4*>(&Xs[lr][lk]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        {
+            const int sb = k0 >> 8;
+            const int lane8 = ((k0 & 255) + lk) >> 3;
+            const uint8_t* wp0 = W0 + (size_t)(n0 + lr) * rb0;
+            float wf[8];
+            decode_8_f32_sw_fast(code0, wp0, sb, lane8, wf, iq64_0, iq32_0);
+#pragma unroll
+            for (int q = 0; q < 8; ++q) Ws0[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
+            if constexpr (IS_GU) {
+                const uint8_t* wp1 = W1 + (size_t)(n0 + lr) * rb1;
+                decode_8_f32_sw_fast(up_code, wp1, sb, lane8, wf, iq64_1, iq32_1);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) Ws1[lr][lk + q] = (_Float16)clamp_fp16_safe(wf[q]);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            wmma_h16 af[MTW];
+#pragma unroll
+            for (int i = 0; i < MTW; ++i) {
+                af[i] = *reinterpret_cast<const wmma_h16*>(&Xs[wm * (MTW * 16) + i * 16 + l16][kk * 16]);
+            }
+            const wmma_h16 b0 = *reinterpret_cast<const wmma_h16*>(&Ws0[wn * 16 + l16][kk * 16]);
+#pragma unroll
+            for (int i = 0; i < MTW; ++i) {
+                ag[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[i], b0, ag[i]);
+            }
+            if constexpr (IS_GU) {
+                const wmma_h16 b1 = *reinterpret_cast<const wmma_h16*>(&Ws1[wn * 16 + l16][kk * 16]);
+#pragma unroll
+                for (int i = 0; i < MTW; ++i) {
+                    au[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[i], b1, au[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const int col = n0 + wn * 16 + l16;
+#pragma unroll
+    for (int i = 0; i < MTW; ++i) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int ml = m0 + wm * (MTW * 16) + i * 16 + 2 * q + hi;
+            if (ml < n) {
+                const int pid = IS_GU ? (base + ml) : pairs[base + ml];
+                if constexpr (IS_GU) h2_out[(size_t)pid * 1536 + col] = __float2half(hy4_swiglu_clamp(ag[i][q], au[i][q]));
+                else y_out[(size_t)pid * 1536 + col] = ag[i][q] * topk_w[pid];
+            }
+        }
+    }
+#else
+    (void)sec4; (void)ex_raw; (void)z_or_h2; (void)topk_w; (void)cnt; (void)off; (void)pairs; (void)wl_e; (void)wl_ty; (void)wcnt_p; (void)h2_out; (void)y_out;
 #endif
 }
 #endif  // !HY4_CUDA
@@ -2356,8 +2500,19 @@ __global__ void __launch_bounds__(256) k_dfly_cand_score_gguf(int fmt, const uin
     const size_t rb = gguf_row_bytes(fmt, K);
     const uint8_t* rp = W + (size_t)cand[k] * rb;
     float acc = 0.f;
-    for (int i = lane; i < K; i += 32) {
-        acc += decode_elem_sw(fmt, rp, i) * __half2float(h[i]);
+    const int nsb = K >> 8;
+    for (int s = 0; s < nsb; ++s) {
+        float wf[8];
+        decode_8_f32_sw_fast(fmt, rp, s, lane, wf);
+        const uint4 hv = *reinterpret_cast<const uint4*>(h + s * 256 + lane * 8);
+        float x0, x1, x2, x3, x4, x5, x6, x7;
+        h2_unpack(hv.x, x0, x1); h2_unpack(hv.y, x2, x3);
+        h2_unpack(hv.z, x4, x5); h2_unpack(hv.w, x6, x7);
+        acc += wf[0] * x0 + wf[1] * x1 + wf[2] * x2 + wf[3] * x3 +
+               wf[4] * x4 + wf[5] * x5 + wf[6] * x6 + wf[7] * x7;
+    }
+    for (int i = nsb * 256 + lane; i < K; i += 32) {
+        acc += decode_elem_sw_fast(fmt, rp, i) * __half2float(h[i]);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor(acc, o);
@@ -2370,6 +2525,7 @@ __global__ void __launch_bounds__(256) k_dfly_cand_score_gguf(int fmt, const uin
 inline void dfly_cand_score_gguf(hipStream_t s, int fmt, const void* W, int K, const int32_t* cand,
                                   const __half* h, float* score, int N, float scale = 1.0f, bool add_to_existing = false) {
     if (!is_gguf_fmt(fmt)) { fprintf(stderr, "dfly_cand_score_gguf: unsupported fmt %d\n", fmt); exit(2); }
+    hip_turbo_stats().mla_fast_inline_hits.fetch_add(1, std::memory_order_relaxed);
     dim3 g((N + 7) / 8);
     hipLaunchKernelGGL(k_dfly_cand_score_gguf, g, dim3(256), 0, s, fmt, (const uint8_t*)W, K, cand, h, score, N, scale, add_to_existing);
 }

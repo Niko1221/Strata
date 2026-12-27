@@ -76,19 +76,22 @@ public:
         HCK(hipHostMalloc((void**)&h_arg, 64, hipHostMallocDefault));
         if (cfg.exact) {
 #if !HY4_CUDA && HY4_MMA
-            // #6614: On RDNA4 (gfx1200/gfx1201), forcing GEMV up to M=16 kicks DFly2 M=5..8 verify windows off Wave32 WMMA onto scalar GEMV!
-            // Keep M=5..8 on Wave32 WMMA unless --spec-check or HY4_SPEC_FORCE_GEMV=1 explicitly requests GEMV invariance.
+            // #6614: On RDNA4 (gfx1200/gfx1201) .strata, M=5..8 uses Wave32 WMMA unless --spec-check / HY4_SPEC_FORCE_GEMV=1;
+            // on RDNA4 GGUF (A4), keep moe_dec_max_m=8 so M=5..8 DFly2.1 verify stays on fast exact k_moe_*_gguf_dec<8> (0 WMMA fallback).
             const bool force_gemv = cfg.check || (getenv("HY4_SPEC_FORCE_GEMV") && atoi(getenv("HY4_SPEC_FORCE_GEMV")) != 0);
             if (!skd::is_gfx12_device() || force_gemv) {
                 skd::moe_dec_max_m() = 16;
                 skd::lin_gemv_max_m() = 16;
+            } else if (r.g.is_gguf) {
+                skd::moe_dec_max_m() = 8;
+                skd::lin_gemv_max_m() = 8;
             }
 #else
             skd::moe_dec_max_m() = 16;
             skd::lin_gemv_max_m() = 16;
 #endif
         }
-        if (cfg.K <= 0) cfg.K = r.hyb ? 3 : 5;
+        if (cfg.K <= 0) cfg.K = r.hyb ? 3 : ((d.is_v21 && gpu_is_uma()) ? 7 : 5);
         const int max_k = d.is_v21 ? DFLY_KMAX : 5;
         if (cfg.K > max_k) cfg.K = max_k;
         if (cfg.K < 1) cfg.K = 1;

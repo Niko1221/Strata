@@ -324,7 +324,27 @@ static void test_kv_resident_gpu_parity_one(int dev, bool kv_q8) {
         int bit_diffs = 0;
         for (size_t i = 0; i < c_ref.size(); ++i)
             if (c_ref[i] != c_dual[i]) ++bit_diffs;
-        printf("    %-38s tier=%-4s bit_diffs=%d\n", tag, use_res ? "VRAM" : "HOST", bit_diffs);
+        // Also verify tiled split-K Q8_0 Flash-MLA (k_attend_wmma<true> / k_attend_rdna2<true>) matches scalar k_attend_simple_q8!
+        float q8_vs_simple_max = 0.0f;
+        if (kv_q8) {
+            __half* d_ctx_simp = nullptr;
+            HCK(hipMalloc(&d_ctx_simp, (size_t)M * NH * 512 * 2));
+            a.cache_slots = FULL_SLOTS;
+            g_mla_force_simple = 1;
+            mla_attend(0, d_qa, ref_kv, d_sinks, d_ctx_simp, a, d_ws, ws_b);
+            g_mla_force_simple = 0;
+            HCK(hipDeviceSynchronize());
+            std::vector<__half> c_simp((size_t)M * NH * 512);
+            HCK(hipMemcpy(c_simp.data(), d_ctx_simp, c_simp.size() * 2, hipMemcpyDeviceToHost));
+            HCK(hipFree(d_ctx_simp));
+            for (size_t i = 0; i < c_ref.size(); ++i) {
+                const __half hr = *reinterpret_cast<const __half*>(&c_ref[i]);
+                q8_vs_simple_max = std::max(q8_vs_simple_max, std::fabs(__half2float(hr) - __half2float(c_simp[i])));
+            }
+            CHECK(q8_vs_simple_max < 5e-3f, "tiled Q8_0 Flash-MLA matches k_attend_simple_q8");
+        }
+        printf("    %-38s tier=%-4s bit_diffs=%d%s", tag, use_res ? "VRAM" : "HOST", bit_diffs, kv_q8 ? "" : "\n");
+        if (kv_q8) printf(" q8_tiled_vs_simple=%.2e\n", q8_vs_simple_max);
         CHECK(bit_diffs == 0, tag);
 
         HCK(hipFree(d_qa)); HCK(hipFree(d_ctx_ref)); HCK(hipFree(d_ctx_dual)); HCK(hipFree(d_ws));

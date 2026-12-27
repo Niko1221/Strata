@@ -417,6 +417,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
     }
     const bool reuse = o.session_reuse || cc.on || cc.rewind_on;
     bool dirty = false;
+    emit_hy4_active_features(r, use_spec ? spec->cfg.K : 0);
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d vision_mode=%s conversation_cache=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
           g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V, r.Tc,
           reuse ? 1 : 0, use_spec ? df.drafter_name() : "none", images_ok ? 1 : 0,
@@ -740,8 +741,10 @@ inline int hy4_serve_main(const ServeOpts& o) {
         }
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
+        emit_hy4_dispatch_stats();
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
     }
+    emit_hy4_dispatch_stats();
     if (cc.on && dirty && fwd >= cc.min_tokens) cc.park(r, key_tok, fwd);
     HCK(hipDeviceSynchronize());
     return 0;

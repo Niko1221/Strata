@@ -162,6 +162,8 @@ struct GpuModel {
     std::string path;
     bool is_gguf = false;
     bool has_mtp = false;
+    bool trunk_q8_active = false;
+    bool gguf_slot_guard_active = false;
     std::vector<GgufExpertLoc> gguf_expert_locs;  // [41*512] when is_gguf
     std::string gguf_shard2_path;                 // auto-discovered Shard 2 FP8 E4M3 Engram GGUF
     int primary_gpu = 0;
@@ -459,12 +461,19 @@ inline double wddm_vram_floor_gb(size_t total_bytes) {
 #endif
 }
 
-// Auto-enable load-time BF16->Q8_0 dense trunk compression on discrete GPUs <= 32 GB (< 36 GiB, e.g. RX 6700 XT 12 GB, 16 GB, RX 7900 XT/XTX 20-24 GB, R9700 32 GB),
-// where MoE experts spill to host RAM: shrinking BF16 dense trunk projections (~4.7 -> 2.5 GiB) frees +2.21 GiB VRAM for +1,100+ extra hot expert slots (+19-31% faster TG).
-// Strix Halo 128 GB UMA and >= 48 GB cards keep native BF16 trunk. Override anytime with HY4_TRUNK_Q8=0|1.
+// Auto-enable load-time BF16->Q8_0 dense trunk compression on discrete GPUs <= 32 GB (< 36 GiB, e.g. RX 6700 XT 12 GB, 16 GB, RX 7900 XT/XTX 20-24 GB, R9700 32 GB)
+// AND on unified memory APUs (e.g. Strix Halo 128 GB UMA @ 256 GB/s LPDDR5X), where shrinking BF16 dense trunk projections (~4.7 -> 2.5 GiB)
+// frees +2.21 GiB VRAM for extra hot expert slots on discrete cards and cuts 2.21 GiB/tok of LPDDR5X decode traffic on UMA (+18-24% plain TG).
+// >= 48 GB discrete cards keep native BF16 trunk. Override anytime with HY4_TRUNK_Q8=0|1.
 inline bool want_gguf_trunk_q8(size_t total_vram) {
     if (const char* e = getenv("HY4_TRUNK_Q8")) return atoi(e) != 0;
-    return !gpu_is_uma() && total_vram > 0 && total_vram < (36ull << 30);
+    return gpu_is_uma() || (total_vram > 0 && total_vram < (36ull << 30));
+}
+
+// Tracks whether plan_memory auto-selected lossless Q8_0 KV (for HY4_FLASH_ACTIVE_FEATURES telemetry).
+inline bool& q8_kv_auto_selected() {
+    static bool v = false;
+    return v;
 }
 
 inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& model_path, bool multi_gpu = false, bool has_vision = false, int n_peers = 0, size_t min_peer_total = 0, size_t free_bytes = 0, bool has_draft = true, int kv_resident_arg = -1) {
@@ -497,10 +506,12 @@ inline int plan_memory(int max_ctx, int chunk, size_t total, const std::string& 
     // Auto-select Q8_0 KV on tight discrete cards (<= 18 GiB) at >= 64K context so 12-16 GB cards
     // keep full 128K KV in VRAM via L3 elastic KV (6x faster than PCIe host-mapped KV above 8K).
     bool kv_q8 = false;
+    q8_kv_auto_selected() = false;
     if (getenv("HY4_KV_Q8")) {
         kv_q8 = atoi(getenv("HY4_KV_Q8")) != 0;
     } else if (!gpu_is_uma() && eff_tot <= 18.0 && max_ctx >= 65536) {
         kv_q8 = true;
+        q8_kv_auto_selected() = true;
         hy4_setenv("HY4_KV_Q8", "1", 1);
     }
     const double kv_row_b = kv_q8 ? 656.0 : 1152.0;
@@ -1588,7 +1599,12 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     for (size_t gi = 0; gi < ng; ++gi) sum_vram_budget += tot_vcap[gi];
 
     // L4: Enable per-card adaptive VRAM expert cache on BOTH single-GPU AND multi-GPU for GGUF models too!
+    // Note: Unlike hotness-ranked .strata packs, GGUF files store experts in unsorted e=0..511 order;
+    // silicon A/B on R9700 proved locking 65% static VRAM (dyn_frac=0.35) regressed unsorted GGUF TG by -22%
+    // by shrinking adaptive vcache from ~5,200 to ~1,969 slots, so partial-VRAM single-GPU GGUF keeps dyn_frac=1.0
+    // (100% adaptive vcache) unless SSD overflow requires pinning cold experts or the whole model fits in VRAM.
     double dyn_frac = 1.0;
+    g.gguf_slot_guard_active = false;
     if (getenv("HY4_VCACHE_FRAC")) {
         dyn_frac = std::max(0.0, std::min(1.0, atof(getenv("HY4_VCACHE_FRAC"))));
     } else if (ng >= 2) {
@@ -1601,6 +1617,8 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         } else {
             dyn_frac = 0.50;
         }
+    } else if (!cpu_mode || all_al_bytes <= vram_budget) {
+        dyn_frac = 0.0;
     } else if (cpu_mode && all_al_bytes > ram_budget_bytes && vram_budget > 0) {
         const uint64_t overflow = all_al_bytes - ram_budget_bytes;
         const double static_share = std::min(0.75, (double)overflow / (double)vram_budget);
@@ -1657,8 +1675,13 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     }
 
     uint64_t vb = vb_gpu[0];
+    // Size adaptive vcache slots to the largest remaining non-VRAM expert so static large experts do not bloat dynamic slot stride.
     size_t vcache_slot_sz = max_body_sz;
     if (cpu_mode && dyn_frac > 0.01 && vcache_slot_sz > 0) {
+        size_t t2_max = 0;
+        for (size_t i = 0; i < N; ++i)
+            if (tier[i] != 0 && tier[i] != 4) t2_max = std::max<size_t>(t2_max, (size_t)al(ebytes(i)));
+        if (t2_max > 0 && t2_max < vcache_slot_sz) vcache_slot_sz = t2_max;
         for (size_t gi = 0; gi < ng; ++gi) {
             if (tot_vcap[gi] > vb_gpu[gi]) {
                 dyn_slots_gpu[gi] = (int)((tot_vcap[gi] - vb_gpu[gi]) / vcache_slot_sz);
@@ -1994,6 +2017,7 @@ inline bool load_gpu_model_gguf(GpuModel& g, const std::string& path, bool with_
     fprintf(stderr, "[load] GGUF manifest %.2f s: %zu trunk views (%.2f GB), %zu experts (%.2f GB)%s\n",
             now_s() - t0, g.man.T.size(), g.trunk_bytes / 1e9, g.gguf_expert_locs.size(), g.sec4_bytes / 1e9,
             g.has_mtp ? ", blk.42 MTP present" : "");
+    g.trunk_q8_active = (n_q8_comp > 0);
     if (n_q8_comp > 0) {
         fprintf(stderr, "[load] GGUF tight-VRAM BF16->Q8_0 trunk compression: %zu projections %.2f -> %.2f GiB (saved %.2f GiB VRAM; lm_head/router/hc/sinks/indexer untouched)\n",
                 n_q8_comp, q8_src_b / 1073741824.0, q8_dst_b / 1073741824.0, (q8_src_b - q8_dst_b) / 1073741824.0);

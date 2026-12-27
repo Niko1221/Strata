@@ -862,6 +862,15 @@ int main(int argc, char** argv) {
             }
         }
     }
+    {
+        int k_feat = 0;
+        if (spec_mode) {
+            k_feat = scfg.K > 0 ? scfg.K : (r.hyb ? 3 : ((df.is_v21 && gpu_is_uma()) ? 7 : 5));
+            const int max_k = df.is_v21 ? DFLY_KMAX : 5;
+            k_feat = std::max(1, std::min(k_feat, max_k));
+        }
+        emit_hy4_active_features(r, k_feat);
+    }
     // HY4-VISION: pictures of an offline run (--images): encode them now, the runner hooks do the rest
     VisionEncoder venc;
     VisionCtx vctx;
@@ -1268,5 +1277,6 @@ int main(int argc, char** argv) {
     auto s = r.eio.stats();
     fprintf(stderr, "[engram] lookups %llu seed %llu lru %llu page reads %llu (%.1f MB) io %.2f s\n", (unsigned long long)s.lookups, (unsigned long long)s.seed_hits,
             (unsigned long long)s.lru_hits, (unsigned long long)s.page_reads, s.bytes_read / 1e6, s.io_seconds);
+    emit_hy4_dispatch_stats();
     return 0;
 }

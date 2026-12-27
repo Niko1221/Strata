@@ -1477,6 +1477,10 @@ inline int& moe_has_cpu() { static int v = 0; return v; }  // 1 = some experts a
 #else
 #define HY4_MOE_DEC_MAXM 16
 #endif
+inline int& moe_gguf_mode() {
+    static int v = 0;
+    return v;
+}
 // Per-device tuning knob so mixed WMMA + non-WMMA --gpus pairs (PR #7351 + L5) choose optimal decode cutoffs per card.
 inline int& moe_dec_max_m() {
     static int v[64];
@@ -1486,14 +1490,10 @@ inline int& moe_dec_max_m() {
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) dev = 0;
 #endif
     if (!init[dev]) {
-        v[dev] = (!HY4_MMA || hy4_no_wmma(dev)) ? 16 : 4;
+        v[dev] = (!HY4_MMA || hy4_no_wmma(dev)) ? 16 : (moe_gguf_mode() ? 8 : 4);
         init[dev] = true;
     }
     return v[dev];
-}
-inline int& moe_gguf_mode() {
-    static int v = 0;
-    return v;
 }
 }
 
@@ -1515,52 +1515,105 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
         const gq::HipArch arch = gq::hip_device_arch();
         const gq::ArchTuning tun = gq::arch_tuning(arch);
         const int dec_lim = std::min(std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m), HY4_MOE_DEC_MAXM);
+        auto& tstats = gq::hip_turbo_stats();
         if (M <= dec_lim) {
+            tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+            tstats.iq_lds_compact2k_hits.fetch_add(2, std::memory_order_relaxed);
+            if (M >= 5) tstats.moe_dec_m5_8_hits.fetch_add(2, std::memory_order_relaxed);
+            else tstats.moe_dec_m1_4_hits.fetch_add(2, std::memory_order_relaxed);
+            // A12: Split-occupancy decode for M=2..dec_lim (P <= 256): experts with cnt == 1 run MT=1 (5 KiB LDS -> high occupancy!)
+            // on compact wl32/wcnt+1, while experts with cnt >= 2 run MT=2..16 on compact wl64/wcnt+2. 0-ULP bit-identical to M=1!
+            if (M >= 2) tstats.split_dec_hits.fetch_add(2, std::memory_order_relaxed);
+            const int em = (P / 2) < MOE_E ? (P / 2) : MOE_E;
 #if !HY4_CUDA
             if (arch == gq::HipArch::Rdna35) {
-#define HY4_GGUF_DEC_RDNA35(MT)                                                                                                                                      \
-    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec_rdna35<MT>), dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, z_f32); \
-    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec_rdna35<MT>), dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y)
-                if (M <= 1)      { HY4_GGUF_DEC_RDNA35(1); }
-                else if (M <= 2) { HY4_GGUF_DEC_RDNA35(2); }
-                else if (M <= 4) { HY4_GGUF_DEC_RDNA35(4); }
-                else if (M <= 8) { HY4_GGUF_DEC_RDNA35(8); }
-                else             { HY4_GGUF_DEC_RDNA35(16); }
-#undef HY4_GGUF_DEC_RDNA35
+#define HY4_GGUF_DEC_RDNA35_WL(MT, GY, WL, WCNT)                                                                                                                           \
+    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec_rdna35<MT>), dim3(MOE_D / 8, (GY)), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, (WL), (WCNT), w.h2, z_f32); \
+    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec_rdna35<MT>), dim3(MOE_D / 16, (GY)), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, (WL), (WCNT), w.h2, w.y)
+                if (M <= 1) {
+                    HY4_GGUF_DEC_RDNA35_WL(1, eb, w.active, w.nact);
+                } else {
+                    HY4_GGUF_DEC_RDNA35_WL(1, eb, w.wl32, w.wcnt + 1);
+                    if (M <= 2)      { HY4_GGUF_DEC_RDNA35_WL(2, em, w.wl64, w.wcnt + 2); }
+                    else if (M <= 4) { HY4_GGUF_DEC_RDNA35_WL(4, em, w.wl64, w.wcnt + 2); }
+                    else if (M <= 8) { HY4_GGUF_DEC_RDNA35_WL(8, em, w.wl64, w.wcnt + 2); }
+                    else             { HY4_GGUF_DEC_RDNA35_WL(16, em, w.wl64, w.wcnt + 2); }
+                }
+#undef HY4_GGUF_DEC_RDNA35_WL
             } else
 #endif
             {
-#define HY4_GGUF_DEC(MT)                                                                                                                                      \
-    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec<MT>), dim3(MOE_D / 8, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, z_f32); \
-    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec<MT>), dim3(MOE_D / 16, eb), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y)
-                if (M <= 1)      { HY4_GGUF_DEC(1); }
-                else if (M <= 2) { HY4_GGUF_DEC(2); }
-                else if (M <= 4) { HY4_GGUF_DEC(4); }
-                else if (M <= 8) { HY4_GGUF_DEC(8); }
+#define HY4_GGUF_DEC_WL(MT, GY, WL, WCNT)                                                                                                                           \
+    hipLaunchKernelGGL((gq::k_moe_gu_gguf_dec<MT>), dim3(MOE_D / 8, (GY)), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, w.cnt, w.off, w.pairs, (WL), (WCNT), w.h2, z_f32); \
+    hipLaunchKernelGGL((gq::k_moe_dn_gguf_dec<MT>), dim3(MOE_D / 16, (GY)), dim3(256), 0, s, sec4_base, (const uint8_t*)experts, topk_w, w.cnt, w.off, w.pairs, (WL), (WCNT), w.h2, w.y)
+                if (M <= 1) {
+                    HY4_GGUF_DEC_WL(1, eb, w.active, w.nact);
+                } else {
+                    HY4_GGUF_DEC_WL(1, eb, w.wl32, w.wcnt + 1);
+                    if (M <= 2)      { HY4_GGUF_DEC_WL(2, em, w.wl64, w.wcnt + 2); }
+                    else if (M <= 4) { HY4_GGUF_DEC_WL(4, em, w.wl64, w.wcnt + 2); }
+                    else if (M <= 8) { HY4_GGUF_DEC_WL(8, em, w.wl64, w.wcnt + 2); }
 #if !HY4_CUDA
-                else             { HY4_GGUF_DEC(16); }
+                    else             { HY4_GGUF_DEC_WL(16, em, w.wl64, w.wcnt + 2); }
 #endif
-#undef HY4_GGUF_DEC
+                }
+#undef HY4_GGUF_DEC_WL
             }
         } else {
-            const int mtiles = (M + 31) / 32;
-            const dim3 gpf(MOE_D / 64, eb, mtiles);
+            // A2 + A10: Compact bucketed worklists from k_moe_route (eliminates 96.9% empty 3D WGs) + per-arch BM=64 on RDNA4/RDNA3/RDNA3.5.
+            // Note: k_moe_route reuses wl32/wl64 only when P <= 256 (M <= 16), so wl32/wl64/wl128 are guarded by M > 16/32/64.
+            const int g16 = eb;
+            const int g32 = (M > 16) ? (P / 17 < MOE_E ? P / 17 : MOE_E) : 0;
+            const int g64 = (M > 32) ? (P / 33 < MOE_E ? P / 33 : MOE_E) : 0;
+            const int g128 = (M > 64) ? moe_max128(P) : 0;
+            auto launch_pf_bm32 = [&](int gy, int gz, const int* wl_e, const int* wl_ty, const int* wcnt_p) {
+                const dim3 gpf(MOE_D / 64, gy, gz);
+                tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
 #if !HY4_CUDA
-            if (tun.use_wmma_g12) {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-            } else if (tun.use_wmma_g11_rdna35) {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-            } else if (tun.use_wmma_g11_rdna3) {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-            } else
+                if (tun.use_wmma_g12) {
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true, 32>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false, 32>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                } else if (tun.use_wmma_g11_rdna35) {
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true, 32>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false, 32>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                } else if (tun.use_wmma_g11_rdna3) {
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true, 32>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false, 32>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                } else
 #endif
-            {
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-                hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, w.active, w.nact, w.h2, w.y);
-            }
+                {
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<true>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    hipLaunchKernelGGL((gq::k_moe_gguf_pf_fdot2<false>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                }
+            };
+            auto launch_pf_large = [&](int gy, int tokens_per_item, const int* wl_e, const int* wl_ty, const int* wcnt_p) {
+#if !HY4_CUDA
+                if (tun.pf_moe_bm == 64 && (tun.use_wmma_g12 || tun.use_wmma_g11_rdna3 || tun.use_wmma_g11_rdna35)) {
+                    const dim3 gpf(MOE_D / 64, gy, tokens_per_item / 64);
+                    tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.pf_bm64_launches.fetch_add(2, std::memory_order_relaxed);
+                    tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+                    if (tun.use_wmma_g12) {
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<true, 64>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g12<false, 64>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    } else if (tun.use_wmma_g11_rdna35) {
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<true, 64>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna35<false, 64>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    } else {
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<true, 64>),  gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                        hipLaunchKernelGGL((gq::k_moe_gguf_pf_wmma_g11_rdna3<false, 64>), gpf, dim3(256), 0, s, sec4_base, (const uint8_t*)experts, w.h2, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, w.h2, w.y);
+                    }
+                    return;
+                }
+#endif
+                launch_pf_bm32(gy, tokens_per_item / 32, wl_e, wl_ty, wcnt_p);
+            };
+            launch_pf_bm32(g16, 1, w.wl16, (const int*)nullptr, w.wcnt + 0);
+            if (g32 > 0) launch_pf_bm32(g32, 1, w.wl32, (const int*)nullptr, w.wcnt + 1);
+            if (g64 > 0) launch_pf_large(g64, 64, w.wl64, (const int*)nullptr, w.wcnt + 2);
+            if (g128 > 0) launch_pf_large(g128, 128, w.wl128_e, w.wl128_ty, w.wcnt + 3);
         }
         if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
         return;

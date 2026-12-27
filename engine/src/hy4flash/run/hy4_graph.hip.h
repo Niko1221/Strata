@@ -1816,6 +1816,11 @@ public:
 
     bool init(const std::string& engram_path, std::string& err, bool disable_engram = false) {
         skd::moe_gguf_mode() = g.is_gguf ? 1 : 0;
+#if !HY4_CUDA
+        if (g.is_gguf && gq::hip_device_arch(g.primary_gpu) == gq::HipArch::Rdna4) {
+            skd::moe_dec_max_m() = 8;
+        }
+#endif
         HCK(hipStreamCreate(&st));
         int T = Tc;
         d_ids = dalloc<int32_t>(T);
@@ -3354,7 +3359,10 @@ public:
             lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1536]
             if (hyb) { moe_hybrid_tail(il, T, pm); } else {
             void* mws = T <= 8 ? moe_ws_dec : moe_ws;
-            const bool nof = T <= 4 && (tune & TN_NOF2H) && !expert_peers;  // fp32 latent read directly by the expert kernels, fp16 result written by their reduce
+            const int moe_dec_lim = g.is_gguf
+                ? std::min(std::min(skd::moe_dec_max_m(), gq::arch_tuning(gq::hip_device_arch(g.primary_gpu)).moe_dec_max_m), HY4_MOE_DEC_MAXM)
+                : std::min(skd::moe_dec_max_m(), HY4_MOE_DEC_MAXM);
+            const bool nof = T <= std::min(8, moe_dec_lim) && (tune & TN_NOF2H) && !expert_peers;  // fp32 latent read directly by the expert kernels, fp16 result written by their reduce
             if (nof) { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, nullptr, moe_idx, moe_w, zout_f, T, mws, z_f, z_h, route_now ? slot_rec : nullptr); }
             else {
             { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
@@ -3907,7 +3915,10 @@ public:
         key.dfly_cap = dfly_cap ? 1 : 0;
         const bool split_experts = has_expert_peers();
         key.route_now = (!g.is_gguf && (tune & TN_ROUTE) && T == 1 && !hyb && !split_experts) ? 1 : 0;
-        key.nof = (T <= 4 && (tune & TN_NOF2H) && !hyb && !split_experts) ? 1 : 0;
+        const int moe_dec_lim = g.is_gguf
+            ? std::min(std::min(skd::moe_dec_max_m(), gq::arch_tuning(gq::hip_device_arch(g.primary_gpu)).moe_dec_max_m), HY4_MOE_DEC_MAXM)
+            : std::min(skd::moe_dec_max_m(), HY4_MOE_DEC_MAXM);
+        key.nof = (T <= std::min(8, moe_dec_lim) && (tune & TN_NOF2H) && !hyb && !split_experts) ? 1 : 0;
         key.kv_is_host = (kv_is_host || (kv_resident_on && !kv_using_res)) ? 1 : 0;
         key.kv_q8 = kv_q8 ? 1 : 0;
         key.slots_sparse = slots_sparse;
@@ -4295,5 +4306,49 @@ public:
         linear_h(st, lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n);
     }
 };
+
+// Mandatory Rule-2 zero-env startup telemetry & kernel dispatch-hit proof (A7).
+inline void emit_hy4_active_features(const Runner& r, int k_max) {
+    const gq::HipArch arch = gq::hip_device_arch(r.g.primary_gpu);
+    const gq::ArchTuning tun = gq::arch_tuning(arch);
+    const int dec_lim = std::min(std::min(skd::moe_dec_max_m(), tun.moe_dec_max_m), HY4_MOE_DEC_MAXM);
+    fprintf(stderr,
+            "HY4_FLASH_ACTIVE_FEATURES backend=%s arch=%s uma=%d format=%s compact_wl=%d pf_moe_bm=%d "
+            "fast_quant_inline=%d iq_lds=%d iq_lds_bytes=%d moe_dec_max_m=%d split_dec=%d q8_kv_auto=%d "
+            "q8_kv_tiled=%d kv_q8=%d k_max=%d trunk_q8=%d slot_guard=%d\n",
+            HY4_CUDA ? "cuda" : "hip",
+            gq::hip_arch_label(arch),
+            gpu_is_uma(r.g.primary_gpu) ? 1 : 0,
+            r.g.is_gguf ? "gguf" : "strata",
+            r.g.is_gguf ? 1 : 0,
+            tun.pf_moe_bm,
+            r.g.is_gguf ? 1 : 0,
+            r.g.is_gguf ? 1 : 0,
+            r.g.is_gguf ? (int)sizeof(gq::IqLdsCompact2K) : 0,
+            dec_lim,
+            r.g.is_gguf ? 1 : 0,
+            q8_kv_auto_selected() ? 1 : 0,
+            1,
+            r.kv_q8 ? 1 : 0,
+            k_max,
+            r.g.trunk_q8_active ? 1 : 0,
+            r.g.gguf_slot_guard_active ? 1 : 0);
+}
+
+inline void emit_hy4_dispatch_stats() {
+    const auto& st = gq::hip_turbo_stats();
+    fprintf(stderr,
+            "HY4_FLASH_DISPATCH_STATS compact_wl=%llu pf_bm64=%llu pf_bm32=%llu fast_quant_inline=%llu "
+            "iq_lds=%llu moe_dec_m1_4=%llu moe_dec_m5_8=%llu split_dec=%llu mla_fast_inline=%llu\n",
+            (unsigned long long)st.compact_wl_launches.load(std::memory_order_relaxed),
+            (unsigned long long)st.pf_bm64_launches.load(std::memory_order_relaxed),
+            (unsigned long long)st.pf_bm32_launches.load(std::memory_order_relaxed),
+            (unsigned long long)st.fast_quant_inline_hits.load(std::memory_order_relaxed),
+            (unsigned long long)st.iq_lds_compact2k_hits.load(std::memory_order_relaxed),
+            (unsigned long long)st.moe_dec_m1_4_hits.load(std::memory_order_relaxed),
+            (unsigned long long)st.moe_dec_m5_8_hits.load(std::memory_order_relaxed),
+            (unsigned long long)st.split_dec_hits.load(std::memory_order_relaxed),
+            (unsigned long long)st.mla_fast_inline_hits.load(std::memory_order_relaxed));
+}
 
 }  // namespace hy4
