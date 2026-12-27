@@ -2452,7 +2452,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (wi8_cached == nullptr && f16_bytes <= scr_bytes) {
                 const size_t entry_bytes = wi8_bytes + wsc_bytes;
                 size_t free_vram = 0, total_vram = 0;
-                const int64_t reserve = 3ll << 30;
+                const int64_t reserve = cache_keep_free_bytes(3ll << 30);   // 3 GiB, or --vram-reserve-mib when larger (#11935)
                 if (w8a8_used_ + (int64_t) entry_bytes <= w8a8_budget_ &&
                     cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess &&
                     free_vram > entry_bytes + (size_t) reserve) {
@@ -2472,8 +2472,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                             if (!w8a8_logged_) {
                                 w8a8_logged_ = true;
                                 std::fprintf(stderr, "prefill gemm: persistent row-scaled W8A8 dense weight cache active "
-                                                     "(budget %lld MiB, reserve 3072 MiB)\n",
-                                             (long long) (w8a8_budget_ >> 20));
+                                                     "(budget %lld MiB, reserve %lld MiB)\n",
+                                             (long long) (w8a8_budget_ >> 20), (long long) (reserve >> 20));
                             }
                         } else {
                             (void) cudaFree(buf);
@@ -2678,7 +2678,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.is_bf16 == want_bf16) { cw = e.d; break; }
         if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
             size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) cache_keep_free_bytes(w16_reserve_) &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
 #if defined(__HIPCC__)
@@ -2695,7 +2695,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 if (w16_budget_ > 0 && !w16_logged_) {
                     w16_logged_ = true;
                     std::fprintf(stderr, "strata prefill: FP16 weight cache %lld MiB (the card keeps %lld MiB free; STRATA_PF_W16_CACHE_MIB=0 turns it off)\n",
-                                 (long long) (w16_used_ >> 20), (long long) (w16_reserve_ >> 20));
+                                 (long long) (w16_used_ >> 20), (long long) (cache_keep_free_bytes(w16_reserve_) >> 20));
                 }
                 w16_budget_ = w16_used_ > 0 ? w16_used_ : 0;   // out of room: stop trying
             }
@@ -2876,7 +2876,7 @@ bool Gemm::native_bf16_out(const uint16_t* X_bf16, int ggml_type, const void* W_
         const int64_t bytes = N * K * 2;
         if (w16_budget_ < 0 || w16_used_ + bytes <= w16_budget_) {
             size_t fb = 0, tb = 0;
-            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) cache_keep_free_bytes(w16_reserve_) &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
                 const int64_t ne = N * K;

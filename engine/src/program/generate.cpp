@@ -12751,6 +12751,11 @@ int main(int argc, char** argv) {
     // 3 GiB kept free; STRATA_PF_W16_CACHE_MIB=0 turns it off, =N is an explicit budget.
     if (o.batch >= 2) strata::prefill::Gemm::set_w16_auto_default(true);
 #endif
+    // #11935: the prompt path's weight caches (W8A8, the MXFP8 slab, FP16) are made on the first requests, after the reserve was counted.  With a
+    // --vram-reserve-mib given they keep at least that much of the card free when they grow (each one's own headroom when it is larger).
+    // Without one nothing changes.  The reserve is final here: the cache sizing above is the last step that adapts it.  (Header-only setter:
+    // the Metal and SYCL builds, whose prompt paths are their own, compile it and nothing reads it.)
+    if (o.vram_reserve_given) strata::prefill::Gemm::set_user_vram_reserve_bytes((int64_t) std::max(o.vram_reserve_mib, 0) << 20);
     // #533: --vram-elastic: the caches in physical segments (the VRAM command resizes them between requests).  Serve
     // mode, no helper caches; a layer split resizes every card's segmented cache with its own reserve (address-stable
     // per-card arenas).  Anything else keeps the one cudaMalloc, said once.

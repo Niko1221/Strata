@@ -175,8 +175,16 @@ public:
     /// The engine's own default for the FP16 weight cache when STRATA_PF_W16_CACHE_MIB is not set: true -> sized by the card (weights are cached while
     /// kW16AutoReserve stays free).  generate.cpp sets it on Linux CUDA when the engine runs batch slots (round0212 item 7).  =0 in the environment wins.
     static void set_w16_auto_default(bool on) { w16_auto_default_().store(on); }
+    /// #11935: the --vram-reserve-mib the person gave, in bytes (0: none given).  The prompt path's weight caches (W8A8, the MXFP8 slab, FP16)
+    /// keep the larger of their own headroom and this free when they grow, so a reserve asked for still holds after the first requests.
+    /// generate.cpp sets it once the reserve is final; without --vram-reserve-mib it stays 0 and every cache keeps its own headroom as before.
+    static void set_user_vram_reserve_bytes(int64_t b) { user_vram_reserve_().store(b > 0 ? b : 0); }
+    static int64_t user_vram_reserve_bytes() { return user_vram_reserve_().load(); }
+    /// What a weight cache keeps free after it grows: its own headroom, or the person's reserve when that is larger.
+    static int64_t cache_keep_free_bytes(int64_t own) { const int64_t u = user_vram_reserve_bytes(); return u > own ? u : own; }
 private:
     static std::atomic<bool>& w16_auto_default_() { static std::atomic<bool> v{false}; return v; }
+    static std::atomic<int64_t>& user_vram_reserve_() { static std::atomic<int64_t> v{0}; return v; }
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state

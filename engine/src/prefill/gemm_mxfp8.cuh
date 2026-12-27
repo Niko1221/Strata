@@ -380,8 +380,9 @@ struct State {
             }
             if (budget > 0) {
                 size_t fb = 0, tb = 0;
-                // Keep 2 GiB headroom for verify buffers, CUDA graphs, and 1M/multi-slot KV allocations after prefill init().
-                const size_t reserve = 2ull << 30;
+                // Keep 2 GiB headroom for verify buffers, CUDA graphs, and 1M/multi-slot KV allocations after prefill init(),
+                // or the person's --vram-reserve-mib when that is larger (#11935).
+                const size_t reserve = (size_t) ::strata::prefill::Gemm::cache_keep_free_bytes((int64_t) (2ull << 30));
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > reserve + (128ull << 20)) {
                     const size_t want = std::min<size_t>((size_t) budget, fb - reserve);
                     if (cudaMalloc((void**) &slab, want) == cudaSuccess) {
