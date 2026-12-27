@@ -66,7 +66,7 @@ docker create --name strata-m022-{baseline|tuned} --restart no -p 1808{1|2}:8080
 
 - **R1 — paired custom workloads** (`m020_bench.py`, MISSION-020 evidence script; identical
   invocation, prompts and parameters for both arms): w1_short ×10, w2_p4k ×3, w3_p16k ×3,
-  w4_p32k_needle ×2, w5_longgen ×2, w6_greedy ×3 = 46 measured requests per arm, plus 6 warm-up
+  w4_p32k_needle ×2, w5_longgen ×2, w6_greedy ×3 = 23 measured requests per arm (46 across both arms), plus 6 warm-up
   requests per arm (excluded). Unique nonce per request (cache-bust): `cached_tokens = 0` verified
   across all 46 measured requests in both arms (`workloads.jsonl` records per-request usage).
   Decode tok/s from engine-side generation timing; TTFT client-measured. **Fixed baseline→tuned
@@ -97,7 +97,7 @@ docker create --name strata-m022-{baseline|tuned} --restart no -p 1808{1|2}:8080
 | w6_greedy (temp 0) | 70.1 (69.4–70.4) | **101.9 (100.7–106.1)** | **+45.4%** | 0.39→0.40 s | 3/3 |
 
 \* w4 narrow by design: baseline suffix drafts already accept highly on the repetitive short needle
-answer. **0 errors / 0 timeouts across all 46 measured + 12 warm-up requests per arm.** TTFT equivalent
+answer. **0 errors / 0 timeouts across all 23 measured + 6 warm-up requests per arm (46 measured + 12 warm-up across both arms).** TTFT equivalent
 at equal prompt sizes (no prefill regression in the pairing). Raw per-request records:
 `r1-paired/<arm>/<workload>/workloads.jsonl`; summaries: `summary.json`; consolidated machine-readable:
 `results-r1-paired.json`.
@@ -116,7 +116,9 @@ at equal prompt sizes (no prefill regression in the pairing). Raw per-request re
 from the rounded endpoint values as published in the mission report (exact computation from raw medians
 gives +44.3% — same measurement, rounding only).
 ‡ Sanity variance is run-to-run strict-JSON format checking at temperature 1.0 across ALL configurations
-(documented in prior missions); retrieval 4/4 and tool-call 4/4 stable in both arms; not an MTP
+(documented in prior missions); per case: I2 (instruction) fails in both arms and the tuned arm
+additionally fails R4 (retrieval) — all with the same strict-JSON format error — so tool-call is
+4/4 in both arms and retrieval is 4/4 (baseline) → 3/4 (tuned); not an MTP
 regression signal. The deterministic quality suite (MISSION-020: 9/9 both configs) is the quality
 reference. Verbatim standard-run folders: `r2-standard-baseline/`, `r2-standard-tuned/`
 (`results.json`, `outputs.jsonl`, `config.json`, provenance, generated README; run ids
@@ -146,7 +148,8 @@ These are local mission cross-references, not upstream results.
 ## Correctness and limitations
 
 - Quality: R2 sanity 11/12 (baseline) vs 10/12 (tuned) — strict-JSON format variance (see R2 note‡);
-  retrieval/tool-call stable both arms; deterministic quality suite 9/9 both configs (M020).
+  the one-point delta is the tuned arm's additional R4 (retrieval) strict-JSON failure (I2 fails in
+  both arms; tool-call 4/4 both arms); deterministic quality suite 9/9 both configs (M020).
 - **Version scope:** Strata v0.2.42 (`64056e7d`) + engine Q4 Lite 0.1.94 **custom** ROCm 10.2
   hip-rx6000 build. The upstream release engine at the time of writing is newer (0.1.96 in v0.2.44) and
   was NOT tested for these results. Active upstream work on speculative decoding for q4_lite (e.g.
