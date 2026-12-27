@@ -5239,7 +5239,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             std::size_t reserve=wk.slices.tier_capacity?wk.slices.tier_capacity:std::min(full_bytes,opt.expert_vram_bytes);
             if (!wk.slices.tier_capacity && reserve > 0) {
                 std::size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
                     const std::size_t head_reserve = (wk.peer && (wk.peer->has_lm_head_tp() || wk.peer->has_attn_tp()))
                         ? (std::size_t(1024) << 20)
                         : (std::size_t(1536) << 20);
@@ -5459,7 +5459,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
 static std::size_t clamp_expert_budget(std::size_t budget, bool peer_dense_tp = false) {
     if (budget == 0) return 0;
     std::size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return budget;
+    if (strata::hy4_flash::own::mem_info(&free_b, &total_b) != cudaSuccess) return budget;
     const std::size_t head_reserve = peer_dense_tp ? (std::size_t(1024) << 20) : (std::size_t(1536) << 20);
     const std::size_t safe = free_b > head_reserve ? (free_b - head_reserve) : 0;
     if (budget > safe) {

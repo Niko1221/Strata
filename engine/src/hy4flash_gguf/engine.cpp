@@ -653,7 +653,7 @@ int run_peer_worker(const std::string& model_gguf, const Geometry& g, const std:
                     return false;
                 }
                 std::size_t vfree = 0, vtot = 0;
-                if (cudaMemGetInfo(&vfree, &vtot) == cudaSuccess && vfree > (512u << 20)) {
+                if (own::mem_info(&vfree, &vtot) == cudaSuccess && vfree > (512u << 20)) {
                     std::size_t budget = static_cast<std::size_t>(double(vfree - (384u << 20)) * 0.85);
                     if (const char* cap = std::getenv("STRATA_HY4_FLASH_PEER_WORKER_VRAM_GIB")) {
                         const double gib = std::atof(cap);
@@ -1132,7 +1132,7 @@ int run_impl(int argc, char** argv) {
     // allocations, using exact unloaded dense bytes + safe prefill/graph headroom.
     if (fo.expert_vram_bytes == 0) {
         std::size_t free_vram = 0, total_vram = 0;
-        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && total_vram > (6ull << 30)) {
+        if (own::mem_info(&free_vram, &total_vram) == cudaSuccess && total_vram > (6ull << 30)) {
             fo.expert_vram_bytes = total_vram;
         }
         HostMemory hm{};
