@@ -6,12 +6,58 @@ __global__ void window_publish_k(WindowMailbox* m,const int32_t* ids,int n) {
     __syncthreads();__threadfence_system();__syncthreads();
     if(i==0){const uint32_t e=m->request+1;if(!e)m->error=1;else m->request=e;}
 }
+/// Rewrite #4 (`device_hits_plan`): GPU-side all-hit fast path for verify windows (W=1..8).
+/// Checks Region 0 (`[0, permanent_slots)`) resident slots directly on GPU; when all `n` routed
+/// experts hit, populates `dev_index` directly on GPU and publishes `m->fast_epoch = e` so
+/// `window_plan_k` / `window_wait_k` / `window_consumed_k` return immediately with ZERO host stall!
+__global__ void window_publish_fast_k(WindowMailbox* m, const int32_t* ids, int32_t* dev_index,
+                                      const int32_t* device_slot_of, int n_expert, int permanent_slots,
+                                      int n, int batches, unsigned long long* fast_counter) {
+    __shared__ int s_all_hit;
+    const int i = threadIdx.x;
+    if (i == 0) { s_all_hit = 1; m->stall[0] = 0; m->stall[1] = 0; }
+    __syncthreads();
+    int32_t s = -1;
+    if (i < n) {
+        const int32_t e = ids[i];
+        m->ids[i] = e;
+        if (e >= 0 && e < n_expert) s = device_slot_of[e];
+        if (s < 0 || s >= permanent_slots) atomicExch(&s_all_hit, 0);
+    }
+    __syncthreads();
+    const bool all_hit = (s_all_hit != 0);
+    if (all_hit) {
+        if (i < n) dev_index[i] = s;
+        else if (i < kWindowEntries) dev_index[i] = -1;
+        for (int ph = 1; ph <= batches; ++ph) {
+            if (i < kWindowEntries) dev_index[ph * kWindowEntries + i] = -1;
+        }
+        if (i < kWindowTokens) m->cpu_mask[i] = 0;
+    }
+    __syncthreads();
+    __threadfence_system();
+    __syncthreads();
+    if (i == 0) {
+        const uint32_t e = m->request + 1;
+        if (!e) m->error = 1;
+        else {
+            if (all_hit) {
+                m->fast_epoch = e;
+                __threadfence_system();
+                if (fast_counter != nullptr) atomicAdd(fast_counter, 1ULL);
+            }
+            m->request = e;
+        }
+    }
+}
 __global__ void window_plan_k(WindowMailbox* m,int32_t* indices,int n) {
+    if(m->fast_epoch==m->request&&!m->error)return;
     if(threadIdx.x==0)while(m->plan_ready<m->request&&!m->error)STRATA_HY4_NAP(128);
     __syncthreads();__threadfence_system();
     for(int i=threadIdx.x;i<n;i+=blockDim.x)indices[i]=m->error?-1:((volatile int32_t*)m->index)[i];
 }
 __global__ void window_wait_k(WindowMailbox* m,int ph) {
+    if(m->fast_epoch==m->request&&!m->error)return;
     if(threadIdx.x==0) {
         const long long t0=clock64();
         while(m->ready[ph]<m->request&&!m->error)STRATA_HY4_NAP(128);
@@ -20,6 +66,7 @@ __global__ void window_wait_k(WindowMailbox* m,int ph) {
     __threadfence_system();
 }
 __global__ void window_consumed_k(WindowMailbox* m,int ph) {
+    if(m->fast_epoch==m->request&&!m->error)return;
     __threadfence_system();if(threadIdx.x==0)m->consumed[ph]=m->request;
 }
 __global__ void window_done_k(WindowMailbox* m) {

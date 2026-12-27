@@ -155,7 +155,20 @@ struct ForwardOptions {
     std::function<bool()> cancel;
     /// Optional output flag set to true when forward_prefill returns false due to `cancel()`.
     bool* cancelled_out = nullptr;
+    /// Strictly opt-in residency-aware routing prior (`--route-prior <lambda>` / `STRATA_ROUTE_PRIOR`, default 0.0 = OFF).
+    /// When > 0 on partial-VRAM tiers, adds +lambda to finite selection rank for VRAM-resident experts while keeping
+    /// output weights strictly unbiased.
+    float route_prior_lambda = 0.0f;
 };
+
+struct ForwardV3Stats {
+    uint64_t t1_submitted = 0;
+    uint64_t t1_published = 0;
+    uint64_t t1_skipped = 0;
+    uint64_t dev_hits_skip = 0;
+    uint64_t engram_norm_skips = 0;
+};
+ForwardV3Stats forward_v3_telemetry() noexcept;
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
 bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOptions& opt,

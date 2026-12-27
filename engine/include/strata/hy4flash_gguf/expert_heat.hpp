@@ -1,4 +1,5 @@
 #pragma once
+#include "strata/core/async_promo.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -90,6 +91,29 @@ public:
         refresh(e);
         e.slow = std::min(e.slow + bonus, 1000.0f);
         e.fast = std::min(e.fast + bonus * 0.5f, 1000.0f);
+    }
+
+    /// ARCH-12: Fold a prefill layer's routed counts proportionally into `slow` heat via
+    /// `strata::core::async_promo::seed_usage_from_prefill`, warming Turn 1 on both admitted
+    /// AND spilled hot experts without drowning live decode routing.
+    /// Bounds total prefill-seeded `slow` heat per expert to `max_add` (default 1.25f, below
+    /// `victim()`'s 1.5f threshold) so multi-chunk prefill never causes eviction thrashing.
+    void seed_from_prefill(int layer, int n_expert, const int32_t* cnt, int64_t n_tokens, int k,
+                           float weight = 0.25f, float max_add = 1.25f) {
+        if (layer < 0 || n_expert <= 0 || cnt == nullptr || n_tokens <= 0 || k <= 0) return;
+        const std::size_t base = static_cast<std::size_t>(layer) * static_cast<std::size_t>(n_expert);
+        if (base + static_cast<std::size_t>(n_expert) > entries_.size()) return;
+        std::vector<float> tmp(static_cast<std::size_t>(n_expert), 0.0f);
+        strata::core::async_promo::seed_usage_from_prefill(tmp.data(), cnt, n_expert, n_tokens, k, weight, max_add);
+        for (int e = 0; e < n_expert; ++e) {
+            const float add = tmp[static_cast<std::size_t>(e)];
+            if (add > 0.0f) {
+                Entry& ent = entries_[base + static_cast<std::size_t>(e)];
+                refresh(ent);
+                const float room = std::max(0.0f, max_add - ent.slow);
+                if (room > 0.0f) ent.slow += std::min(add, room);
+            }
+        }
     }
 
     /// Export decayed heat scores (Plan 3 S10 / Plan 2 G5: 2 bytes/expert, ~42 KB for Hy4.1).

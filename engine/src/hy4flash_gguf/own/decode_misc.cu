@@ -589,8 +589,9 @@ void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64
         const char* e = std::getenv("STRATA_HY4_FLASH_BF16_R4");
         return !e || std::atoi(e) != 0;
     }();
-    // Single-pass R=4 BF16x2 GEMV: reads output.weight (708 MiB) STRICTLY ONCE for ncols=1..8
-    // (0-ULP bit-exact with bf16_k, eliminating 2x..4x HBM traffic from sm120_bf16_gemv!).
+    // Single-pass R=4 BF16x2 GEMV: reads output.weight (708 MiB) STRICTLY ONCE for ncols=1..8.
+    // MUST handle BOTH ncols==1 and ncols>=2 uniformly so Plain vs DFly2.1 share identical 0-ULP
+    // reduction order (128/128 lossless bit-exact speculative parity!).
     if (r4_on && bf16_gemv_r4(x, w, y, n_in, n_out, ncols, stream)) return;
     if (sm120_bf16_gemv(x, w, y, static_cast<int>(n_in), static_cast<int>(n_out), ncols, stream)) return;
     bf16_gemv_grouped(x, w, 0, y, n_in, n_out, 1, ncols, stream);

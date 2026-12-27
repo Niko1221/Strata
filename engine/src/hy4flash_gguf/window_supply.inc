@@ -77,8 +77,13 @@ struct Hy4FlashWindowExecutor {
     bool defer_heat=false;
     bool pending_heat=false;
     double cycles_per_ms=0;   ///< the device clock, for the mailbox's stall counters
-    unsigned long long windows=0, entries=0, unique=0, transfers=0, bytes=0;
-    ~Hy4FlashWindowExecutor() { if(worker.joinable())std::terminate(); if(staging)cudaFreeHost(staging); }
+    unsigned long long* d_fast_hits=nullptr; ///< Rewrite #4 device counter of all-hit mailbox skips
+    unsigned long long windows=0, entries=0, unique=0, transfers=0, bytes=0, fast_groups=0;
+    ~Hy4FlashWindowExecutor() {
+        if(worker.joinable())std::terminate();
+        if(staging)cudaFreeHost(staging);
+        if(d_fast_hits)cudaFree(d_fast_hits);
+    }
 } window_exec;
 
 void window_fail(const char* why) {
@@ -117,6 +122,7 @@ bool wait_window_layer(int il,uint32_t epoch,uint32_t epoch_b=0) {
 void stop_window() {
     if(!window_exec.worker.joinable() && !(window_exec.cpu && window_exec.cpu->thread.joinable()))return;
     if(!drain_window())window_fail("shutdown after failed window");
+    t1_pause();
     window_exec.stop.store(true);
     for(auto& a:window_exec.layers)if(a){
         if(a->host)flag_store(&a->host->error,1);
@@ -137,8 +143,8 @@ void stop_window() {
                      c->cpu_stall,c->pcie_stall,c->cost.a,c->cost.c,c->cost.d,c->cost.g0,c->cost.g);
     }
     cudaStreamSynchronize(copy);strata::hy4_flash::own::device_sync();
-    std::fprintf(stderr,"HY4_FLASH_WINDOW_STATS layers=%llu entries=%llu unique=%llu transfers=%llu h2d_bytes=%llu stagger_mid=%d\n",
-        window_exec.windows,window_exec.entries,window_exec.unique,window_exec.transfers,window_exec.bytes,window_exec.stagger_mid);
+    std::fprintf(stderr,"HY4_FLASH_WINDOW_STATS layers=%llu fast_hits=%llu entries=%llu unique=%llu transfers=%llu h2d_bytes=%llu stagger_mid=%d\n",
+        window_exec.windows,window_exec.fast_groups,window_exec.entries,window_exec.unique,window_exec.transfers,window_exec.bytes,window_exec.stagger_mid);
 }
 void window_cpu_loop() {
     struct ScopedWinCpuPin {
@@ -410,7 +416,7 @@ int plan_window_cpu(WindowLayer& a,WindowMailbox& m,int tokens,const int* distin
         return n;
     }
     const auto& q=pools[a.pool];
-    const int free=std::max(0,q.n-q.overflow-q.next_free);
+    const int free=std::max(0,q.permanent_alloc()-q.next_free);
     int missing=0,misses_per_row[kWindowTokens]={},room[kWindowTokens]={};
     for(int j=0;j<nd;++j)if(m.index[0][distinct[j]]<0)++missing;
     for(int i=0;i<tokens*kWindowTopK;++i)if(m.index[0][i]<0)++misses_per_row[i/kWindowTopK];
@@ -497,11 +503,55 @@ int plan_window_cpu(WindowLayer& a,WindowMailbox& m,int tokens,const int* distin
     return n;
 }
 
+/// Queue next-layer (+2 lookahead, fallback +1) hottest non-resident experts into T1 background landing slots.
+/// Skips issuing new background DMA on heavy-miss layers (`miss_jobs >= 6`) so PCIe demand misses never contend.
+void t1_schedule_from_window(int finished_block, int miss_jobs) {
+    if (!t1.enabled || t1.paused.load(std::memory_order_acquire) || !hot_cache || window_exec.layers.empty()) return;
+    const std::size_t n = window_exec.layers.size();
+    int first_blk = -1;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (window_exec.layers[i]) { first_blk = window_exec.layers[i]->block; break; }
+    }
+    if (finished_block == first_blk) {
+        t1.cooldown.advance_round();
+        t1.round_submitted = 0;
+    }
+    if (miss_jobs >= 4 || t1.round_submitted >= SupplyPlanner::kMaxPerRound) return;
+    // Pick a layer 2 hops ahead so bg_stream DMA finishes before GPU arrives; fall back to 1 hop ahead.
+    int targets[2] = {-1, -1};
+    int found = 0;
+    for (std::size_t step = 1; step <= n && found < 2; ++step) {
+        const std::size_t idx = ((std::size_t) finished_block + step) % n;
+        if (window_exec.layers[idx]) targets[found++] = window_exec.layers[idx]->block;
+    }
+    const int next_blk = (found >= 2) ? targets[1] : targets[0];
+    if (next_blk < 0) return;
+    const std::size_t base_k = (std::size_t) next_blk * (std::size_t) n_expert;
+    int best_e[2] = {-1, -1};
+    float best_s[2] = {0.0f, 0.0f};
+    for (int e = 0; e < n_expert; ++e) {
+        const std::size_t key = base_k + (std::size_t) e;
+        if (slot_of[key] >= 0) continue;
+        const float sc = heat.score_f(key);
+        if (sc <= best_s[1]) continue;
+        if (sc > best_s[0]) {
+            best_s[1] = best_s[0]; best_e[1] = best_e[0];
+            best_s[0] = sc; best_e[0] = e;
+        } else {
+            best_s[1] = sc; best_e[1] = e;
+        }
+    }
+    for (int j = 0; j < 2; ++j)
+        if (best_e[j] >= 0 && best_s[j] >= 0.50f) t1.want((int32_t)(base_k + (std::size_t) best_e[j]));
+    t1_tick();
+}
+
 bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>& served_ref,
                         int group_id, int grp_tokens, int stage_width, int stage_slot_off) {
     const uint32_t epoch = flag_load(&m.request);
     if (epoch == served_ref.load()) return false;
     window_exec.active.store(true);
+    if (group_id == 0) t1_join(false);
     const auto branch_t0 = std::chrono::steady_clock::now();
     double pcie_ms = 0;
     static const bool trace = std::getenv("HY4_FLASH_WINDOW_TRACE") != nullptr;
@@ -513,7 +563,60 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
     const int count = grp_tokens * kWindowTopK;
     const int phases = (count + stage_width - 1) / stage_width;
     auto& q = pools[a.pool];
-    const int permanent = q.n - q.overflow;
+    const int permanent_alloc = q.permanent_alloc();
+    const int usable = q.usable_slots();
+
+    // Rewrite #4 (`device_hits_plan`): GPU already verified all routed experts hit in Region 0
+    // `[0, permanent_alloc)` and populated `dev_index` directly without blocking on host!
+    const bool fast_all_hit = (group_id == 0 && window_exec.stagger_mid == 0 &&
+                               flag_load(&m.fast_epoch) == epoch);
+    if (fast_all_hit) {
+        if (++group_mark == 0) { std::fill(claimed.begin(), claimed.end(), 0); group_mark = 1; }
+        int ids[kWindowEntries], nd = 0;
+        for (int i = 0; i < count; ++i) {
+            const int id = m.ids[i];
+            if (id < 0 || id >= n_expert) { window_fail("fast-hit invalid expert ID"); return true; }
+            ids[i] = id;
+            if (i < kWindowEntries) a.last_ids[i] = id;
+            bool dup = false;
+            for (int j = 0; j < i; ++j) if (ids[j] == id) { dup = true; break; }
+            if (!dup) ++nd;
+            const int key = a.block * n_expert + id;
+            const int slot = slot_of[key];
+            if (hot_cache && !window_exec.defer_heat && (window_exec.tokens == 1 || i < kWindowTopK))
+                heat.observe(key);
+            if (slot < 0 || slot >= permanent_alloc || key_of[q.g0 + slot] != key) {
+                window_fail("fast-hit owner snapshot mismatch");
+                return true;
+            }
+            claimed[q.g0 + slot] = group_mark;
+            used[q.g0 + slot] = 1;
+            ++hits;
+        }
+        a.last_tokens = window_exec.tokens;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (flag_load(&m.done) != epoch) {
+            if (window_exec.stop.load() || window_exec.failed.load()) return true;
+            if (std::chrono::steady_clock::now() > until) { window_fail("fast-hit completion timeout"); return true; }
+            std::this_thread::yield();
+        }
+        if (auto* cpu = window_exec.cpu.get(); cpu && cpu_split == CpuSplit::Auto) {
+            // Keep PcieModel anchored with zero-miss (0, 0) observations so OLS does not over-assign CPU!
+            cpu->cost.on = true;
+            cpu->cost.sample(0, 0, 0.0, 0.0);
+            if (++cpu->fits % 64 == 0) { cpu->cost.solve(); ++cpu->solves; }
+        }
+        ++window_exec.fast_groups;
+        g_v3_dev_hits_skip.fetch_add(1, std::memory_order_relaxed);
+        ++window_exec.windows;
+        window_exec.entries += (unsigned long long) count;
+        window_exec.unique += (unsigned long long) nd;
+        served_ref.store(epoch);
+        t1_schedule_from_window(a.block, 0);
+        window_exec.active.store(false);
+        return true;
+    }
+
     int ids[kWindowEntries], owner[kWindowEntries], distinct[kWindowEntries], nd = 0;
     for (int ph = 0; ph <= kWindowBatches; ++ph) std::fill_n(m.index[ph], kWindowEntries, -1);
     // Keep Group A's claimed slots protected while Group B chooses victims in the same layer.
@@ -533,7 +636,7 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
             heat.observe(key);
         if (owner[i] == i) distinct[nd++] = i;
         if (slot >= 0) {
-            if (slot >= permanent || key_of[q.g0 + slot] != key) { window_fail("hit owner mismatch"); return true; }
+            if (slot >= usable || key_of[q.g0 + slot] != key) { window_fail("hit owner mismatch"); return true; }
             claimed[q.g0 + slot] = group_mark;
             used[q.g0 + slot] = 1;
             m.index[0][i] = slot;
@@ -574,33 +677,44 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
 
     std::vector<Miss> jobs;
     jobs.reserve(nd);
+    uint64_t dirty_blocks = 0;
+    bool dirty_all = false;
+    auto mark_dirty = [&](int k_idx) {
+        if (n_expert > 0) {
+            const int blk = k_idx / n_expert;
+            if (blk >= 0 && blk < 64) dirty_blocks |= (1ULL << blk);
+            else dirty_all = true;
+        }
+    };
     for (int j = 0; j < nd; ++j) {
         const int i = distinct[j];
         if (m.index[0][i] >= 0) continue;
         if (cpu_count && (m.cpu_mask[i / kWindowTopK] & (1u << (i % kWindowTopK)))) continue;
         const int key = a.block * n_expert + ids[i];
         int slot = -1;
-        if (q.next_free < permanent) slot = q.next_free++;
+        if (q.next_free < permanent_alloc) slot = q.next_free++;
         else if (hot_cache) {
-            slot = heat.victim(key, q.g0, permanent, q.hot_hand, key_of, claimed, group_mark);
+            slot = heat.victim(key, q.g0, permanent_alloc, q.hot_hand, key_of, claimed, group_mark);
             if (slot < 0) ++hot_rejected; else ++hot_admitted;
         }
         int old = -1;
         if (slot >= 0) {
             old = key_of[q.g0 + slot];
-            if (old >= 0) { slot_of[old] = -1; ++evictions; }
+            if (old >= 0) { slot_of[old] = -1; ++evictions; mark_dirty(old); }
             slot_of[key] = slot;
             key_of[q.g0 + slot] = key;
             claimed[q.g0 + slot] = group_mark;
             used[q.g0 + slot] = 1;
+            mark_dirty(key);
         } else {
-            slot = permanent + stage_slot_off + (int)(jobs.size() % (std::size_t)stage_width);
+            slot = usable + stage_slot_off + (int)(jobs.size() % (std::size_t)stage_width);
         }
         const int ph = 1 + (int)jobs.size() / stage_width;
         for (int r = i; r < count; ++r) if (owner[r] == i) m.index[ph][r] = slot;
         jobs.push_back({ids[i], slot, 0, old});
     }
-    async_map_dirty = true;
+    if (dirty_all) async_map_dirty = true;
+    else if (dirty_blocks) async_dirty_mask |= dirty_blocks;
     flag_store(&m.plan_ready, epoch);
     pcie_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - branch_t0).count();
     if (trace) std::fprintf(stderr, "WINDOW plan layer=%d grp=%d jobs=%zu\n", a.block, group_id, jobs.size());
@@ -612,11 +726,7 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
     static const bool win_wave_pipe = [] {
         if (const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_PARALLEL_PIPELINE"))
             return std::atoi(e) != 0;
-#ifdef _WIN32
-        return true; // Plan 3 R3: default ON on Windows for unpinned overlapped staging+H2D
-#else
-        return false;
-#endif
+        return true; // Stage W3 (16A): default ON on both Windows and Linux for unpinned overlapped staging+H2D
     }();
 
     for (int ph = 0; ph < phases; ++ph) {
@@ -642,6 +752,9 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
                 if (exclusive) {
                     const std::vector<Miss> batch(jobs.begin() + first, jobs.begin() + end);
                     if (!transfer_exclusive(a.block, a.stride, batch)) { window_fail("expert exchange"); return true; }
+                    if (async_device_plan && async_map_dirty && end == (int) jobs.size()) {
+                        if (!upload_device_map()) { window_fail("window device map upload"); return true; }
+                    }
                 } else if (ssd_active && ssd_store && ssd_store->active()) {
                     // Plan 3 S2-SSD: stage GPU misses from Direct-IO SSD store + put-back evicted VRAM experts.
                     int eids[kWindowStage];
@@ -673,6 +786,11 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
                                 return true;
                             }
                         }
+                    }
+                    if (async_device_plan && (async_map_dirty || async_dirty_mask) && end == (int) jobs.size() && !enqueue_device_map()) {
+                        ssd_store->release_layer(lh);
+                        window_fail("SSD window device map upload");
+                        return true;
                     }
                     if (cudaStreamSynchronize(copy) != cudaSuccess) {
                         ssd_store->release_layer(lh);
@@ -743,6 +861,9 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
                                 }
                             }
                         }
+                    }
+                    if (async_device_plan && (async_map_dirty || async_dirty_mask) && end == (int) jobs.size() && !enqueue_device_map()) {
+                        window_fail("window device map upload"); return true;
                     }
                     if (cudaStreamSynchronize(copy) != cudaSuccess) { window_fail("DMA completion"); return true; }
                     n_fetch += cnt;
@@ -815,7 +936,10 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
     window_exec.entries += (unsigned long long)count;
     window_exec.unique += (unsigned long long)nd;
     served_ref.store(epoch);
-    if (window_exec.stagger_mid == 0 || group_id == 1) window_exec.active.store(false);
+    if (window_exec.stagger_mid == 0 || group_id == 1) {
+        t1_schedule_from_window(a.block, (int) jobs.size());
+        window_exec.active.store(false);
+    }
     return true;
 }
 
@@ -924,6 +1048,29 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
                 return false;
         }
         if (!configure_cpu_experts()) return false;
+        // Rewrite #4 (`device_hits_plan`) + `#520` (`--route-prior`): allocate device-side resident slot table.
+        if (!async_device_slots) {
+            const char* dp = std::getenv("STRATA_HY4_FLASH_WINDOW_DEVICE_PLAN");
+            if (dp == nullptr || std::atoi(dp) != 0) {
+                async_map_count = slot_of.size();
+                if (async_map_count > 0 &&
+                    cudaMalloc((void**)&async_device_slots, async_map_count * sizeof(int32_t)) == cudaSuccess &&
+                    cudaHostAlloc((void**)&async_map_pinned, async_map_count * sizeof(int32_t),
+                                  strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) == cudaSuccess) {
+                    async_device_plan = true;
+                    async_map_dirty = true;
+                } else {
+                    cudaGetLastError();
+                }
+            }
+        }
+        if (!window_exec.d_fast_hits && cudaMalloc((void**)&window_exec.d_fast_hits, sizeof(unsigned long long)) == cudaSuccess) {
+            cudaMemset(window_exec.d_fast_hits, 0, sizeof(unsigned long long));
+        } else {
+            cudaGetLastError();
+        }
+        // ARCH-12: initialize zero-stall background T1_PLANNER for DFly2.1 window decode too!
+        if (!exclusive && !pools_full && !t1.enabled) (void) t1.init(pools, n_pools);
         const bool use_window_peer = peer.ready() && !cpu_max;
         std::unique_ptr<WindowCpu> cpu;
         if (cpu_max || use_window_peer) {
@@ -972,6 +1119,15 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
             a->device.up=static_cast<char*>(tier.p)+q.plane[1];a->device.up_stride=q.stride_r[1];
             a->device.down=static_cast<char*>(tier.p)+q.plane[2];a->device.down_stride=q.stride_r[2];
             a->device.scratch=window_exec.scratch.p;
+            if (async_device_plan && async_device_slots != nullptr) {
+                const std::size_t start = il * (std::size_t) n_expert;
+                if (start + (std::size_t) n_expert <= async_map_count) {
+                    a->device.device_slot_of = async_device_slots + start;
+                    a->device.n_expert = n_expert;
+                    a->device.permanent_slots = q.permanent_alloc();
+                    a->device.fast_counter = window_exec.d_fast_hits;
+                }
+            }
             layers[il]=std::move(a);
         }
         window_exec.device=strata::hy4_flash::own::engine_device();
@@ -989,9 +1145,19 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
     }
     window_exec.tokens=tokens;
     window_exec.stagger_mid=resolve_stagger_mid(tokens);
+    t1_resume();
+    if (async_device_plan && (async_map_dirty || async_dirty_mask)) {
+        if (!upload_device_map()) return false;
+    }
     for(auto& a:window_exec.layers)if(a) {
         a->device.tokens=tokens;
         a->device.stagger_mid=window_exec.stagger_mid;
+        if (async_device_plan && async_device_slots != nullptr && a->pool >= 0 && a->pool < n_pools) {
+            a->device.device_slot_of = async_device_slots + (std::size_t) a->block * (std::size_t) n_expert;
+            a->device.n_expert = n_expert;
+            a->device.permanent_slots = pools[a->pool].permanent_alloc();
+            a->device.fast_counter = window_exec.d_fast_hits;
+        }
     }
     if(!window_exec.worker.joinable()) {
         if(window_exec.cpu)window_exec.cpu->thread=std::thread([this]{window_cpu_loop();});

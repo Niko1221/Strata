@@ -246,6 +246,9 @@ struct LatentMoeWeights {
     int resident_base = -1;
     /// Plan 3 Y1/Y2: also compute top-32 router ids & scores into LatentMoeTrace::ids32/scores32.
     bool want_top32 = false;
+    /// Strictly opt-in residency-aware routing prior (default 0.0 = OFF).
+    float route_prior_lambda = 0.0f;
+    const int32_t* route_prior_slots = nullptr; ///< device [n_expert]: >= 0 if expert is VRAM-resident
 };
 
 /// Optional scratch views for comparing intermediate expert results.

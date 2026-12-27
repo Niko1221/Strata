@@ -83,6 +83,14 @@ bool router_sigmoid_supported(int n_expert, int k);
 void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, float* weights, int n_expert, int k,
                     int n_tok, float scale, void* stream);
 
+/// Strictly opt-in residency-aware routing prior (`--route-prior <lambda>`, default 0.0 = OFF).
+/// When `lambda <= 0.0f || res_slots == nullptr`, dispatches directly to `router_sigmoid` (0-ULP identical).
+/// Otherwise adds `+lambda` to finite selection rank for experts with `res_slots[e] >= 0`, picks top-16 by
+/// biased rank, and computes normalized output weights strictly from UNBIASED `sigmoid(logits)`.
+void router_sigmoid_prior(const float* logits, const float* bias, const std::int32_t* res_slots, float lambda,
+                          std::int32_t* ids, float* weights, int n_expert, int k, int n_tok, float scale,
+                          void* stream);
+
 /// Plan 3 Y1 + Y2: rank top-32 experts by `sigmoid(logit_e) + bias_e` (exact tie -> lower index).
 /// Outputs `ids32` [n_tok, 32] and `scores32` [n_tok, 32] (ranking scores) for forecast scoring and
 /// Y2 near-miss heat updates (ranks 17..32). Leaves top-16 `router_sigmoid` untouched & 0-ULP identical.

@@ -3650,7 +3650,11 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     uint32_t* device_epoch=asynchronous?w.async_group->device_epoch:nullptr;
     if(device_epoch && (!w.async_group->device_slot_of || n_tok!=1 || !own::router_sigmoid_supported(n_expert,k)))
         throw std::runtime_error("latent_moe: invalid device-epoch descriptor");
-    own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
+        own::router_sigmoid_prior(logits, w.exp_probs_b, w.route_prior_slots, w.route_prior_lambda,
+                                  ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    else
+        own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
     if (w.want_top32 && trace != nullptr && n_expert >= 32) {
         own::router_sigmoid_top32(logits, w.exp_probs_b, ids32, scores32, n_expert, n_tok, stream);
     }
@@ -3658,9 +3662,19 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     // It must not execute the product's lazy TLS shared branch as well.
     if(windowed) {
         const int mid = w.window->stagger_mid;
+        static const bool win_dev_plan = [] {
+            const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_DEVICE_PLAN");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
         if (mid > 0 && mid < n_tok && w.window->mailbox_b != nullptr) {
             window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,mid*k);
             window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox_b,ids+mid*k,(n_tok-mid)*k);
+        } else if (win_dev_plan && w.window->device_slot_of != nullptr && w.window->permanent_slots > 0 &&
+                   w.window->index != nullptr) {
+            const int batches = (n_tok * k + kWindowStage - 1) / kWindowStage;
+            window_publish_fast_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(
+                w.window->mailbox, ids, w.window->index, w.window->device_slot_of,
+                w.window->n_expert, w.window->permanent_slots, n_tok * k, batches, w.window->fast_counter);
         } else {
             window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,n_tok*k);
         }
@@ -4420,7 +4434,11 @@ void latent_moe_window_issue_group(const float* cur, const LatentMoeWeights& w, 
     if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, nt_grp, stream, kSiteRoutedDn);
     if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, nt_grp, stream))
         mat_f32(w.gate_inp, cur, logits, n_embd, n_expert, nt_grp, stream);
-    own::router_sigmoid(logits, w.exp_probs_b, ids, rw_out, n_expert, k, nt_grp, routed_scale, stream);
+    if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
+        own::router_sigmoid_prior(logits, w.exp_probs_b, w.route_prior_slots, w.route_prior_lambda,
+                                  ids, rw_out, n_expert, k, nt_grp, routed_scale, stream);
+    else
+        own::router_sigmoid(logits, w.exp_probs_b, ids, rw_out, n_expert, k, nt_grp, routed_scale, stream);
     WindowMailbox* mb = (group_id == 0) ? w.window->mailbox : w.window->mailbox_b;
     float* cpu_in = (group_id == 0) ? w.window->cpu_input : w.window->cpu_input_b;
     auto s = static_cast<cudaStream_t>(stream);
@@ -4538,7 +4556,11 @@ void latent_moe_prepare(const float* cur, const LatentMoeWeights& w, int n_embd,
     if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteRoutedDn);
     if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
         mat_f32(w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream);
-    own::router_sigmoid(logits, w.exp_probs_b, ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
+    if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
+        own::router_sigmoid_prior(logits, w.exp_probs_b, w.route_prior_slots, w.route_prior_lambda,
+                                  ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
+    else
+        own::router_sigmoid(logits, w.exp_probs_b, ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
     mat_apply(cur_im, w.routed_down_type, w.routed_down, routed_in_out, n_embd, expert_dim, n_tok, stream,
               kSiteRoutedDn);
     if (cur_in.q8 == nullptr)
