@@ -99,7 +99,10 @@ test('the transcript labels each quote, jumps while the source is there and show
   const chat = src('src/screens/Chat.tsx');
   assert.match(chat, /tr\(role === 'user' \? "Quote \{0\} · you" : "Quote \{0\} · the assistant", \[n\]\)/);
   assert.match(chat, /const canJump = !!source && !!exists\?\.\(source\.messageId\);/);
-  assert.match(chat, /\{canJump \? <button type="button" className="sent-quote__label"[^\n]*scrollIntoView\(\{ block: 'center', behavior: scrollBehavior\(\) \}\)\}>\{label\}<\/button> : <span className="sent-quote__label xs muted">\{label\}<\/span>\}/);
+  assert.match(chat, /\{canJump \? <button type="button" className="sent-quote__label"[^\n]*jumpToMessage\(source!\.messageId\)\}>\{label\}<\/button> : <span className="sent-quote__label xs muted">\{label\}<\/span>\}/);
+  const pager = src('src/lib/use-message-page.ts');
+  assert.match(pager, /if \(!rowFor\(el,id\)\) setCursor\(\{[^}]*first: messagePageAt\(index\)/, 'materialize the page for a distant quote before centering');
+  assert.match(pager, /row\.scrollIntoView\(\{ block: 'center', behavior: 'instant' \}\)/);
   assert.match(chat, /quoteSourcesHere\[i\] === '1'/);
   assert.match(chat, /<SentQuotes quotes=\{sentQuote\.quotes\} numbered=\{sentQuote\.numbered\} sources=\{m\.quotes\}/);
   assert.match(src('src/lib/types.ts'), /quotes\?: import\('\.\/quotes'\)\.QuoteSource\[\];/);

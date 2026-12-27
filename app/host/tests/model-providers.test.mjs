@@ -97,3 +97,38 @@ test('every API key preset discovers and streams with its configured protocol', 
   }
   assert.throws(() => service.save({ kind: 'provider', provider: 'qwen', apiKey: 'test-key', models: [{ id: 'test' }] }), /full http/);
 });
+
+test('each configured protocol distinguishes terminal success from limits on an open connection', { timeout: 5000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'strata-api-end-'));
+  t.after(() => rmSync(directory, { recursive:true, force:true }));
+  let events;
+  const fetchImpl = async () => new Response(new ReadableStream({
+    start(c) {
+      for (const event of events)
+        c.enqueue(Buffer.from('data: ' + (typeof event === 'string' ? event : JSON.stringify(event)) + '\r\n\r\n'));
+    },
+  }));
+  const service = createModelProviders({directory, fetchImpl});
+  for (const [protocol, prefix, good, bad] of [
+    ['openai-chat', {choices:[{delta:{reasoning:'thinking',content:'visible'}}]},
+      [{choices:[{finish_reason:'stop'}]}, {usage:{prompt_tokens:2,completion_tokens:3}}, '[DONE]'],
+      [{choices:[{finish_reason:'length'}]}, '[DONE]']],
+    ['openai-responses', {type:'response.output_text.delta',delta:'visible'},
+      [{type:'response.completed',response:{status:'completed'}}], [{type:'response.incomplete'}]],
+    ['anthropic', {type:'content_block_delta',delta:{text:'visible'}},
+      [{type:'message_stop'}], [{type:'message_delta',delta:{stop_reason:'max_tokens'}},{type:'message_stop'}]],
+  ]) {
+    const connection = service.save({kind:'custom', name:protocol, baseUrl:'http://127.0.0.1:5999/v1',protocol,models:[{id:'m'}]}).connections.at(-1);
+    const selection = {connectionId:connection.id, modelId:'m'};
+    const frames = [];
+    const run = () => service.stream({selection, message:'Hi', onFrame:f=>frames.push(f)});
+    events = [prefix, ...bad];
+    await assert.rejects(run());
+    assert.equal(frames.at(-1).text, 'visible');
+    assert(!frames.some(f=>f.type === 'done'));
+    events = [prefix, ...good];
+    await run();
+    assert.equal(frames.at(-1).finishReason,'stop');
+    if (protocol === 'openai-chat') assert.equal(frames.at(-1).tokensOut,3);
+  }
+});

@@ -17,6 +17,6 @@ test('Off is sent as none and Max as high for Qwen (Max as max for Hy4-Flash); t
 test('the budget travels from the menu to the request', () => {
   assert.match(composer, /THINKING_BUDGETS/);
   assert.match(composer, /thinkingBudget: value/);
-  assert.match(store, /thinkingBudget:state\.sessions\.find/);
+  assert.match(store, /const prefs = source\?\.preferences;[\s\S]+thinkingBudget:prefs\?\.thinkingBudget\?\?0/);
   assert.match(host, /thinkingBudget:Number\.isInteger\(body\.thinkingBudget\)/);
 });

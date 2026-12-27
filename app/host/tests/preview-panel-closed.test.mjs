@@ -113,8 +113,12 @@ test('closing the preview panel is remembered, so the next start does not open i
 
 test('every way the Chat screen closes the panel goes through closePreviewPanel', () => {
   const chat = readFileSync(here('../src/screens/Chat.tsx'), 'utf8');
-  assert.match(chat, /function closePreviewPanel\(\) \{ setPreviewPanelClosed\(session\?\.id\); \}/);
+  assert.match(chat, /function closePreviewPanel\(origin\?: HTMLElement\) \{\s*setPreviewPanelClosed\(session\?\.id\);/);
+  assert.match(chat, /function jumpToFileMessage\(id: string\)[\s\S]*?setSelectedPreview\(null\);\s*setExpanded\(false\);\s*closePreviewPanel\(\);/);
+  assert.match(chat, /function splitEscape[\s\S]*?setSelectedPreview\(null\);\s*closePreviewPanel\(previewOrigin\.current/,
+    'Escape from a docked table clears the saved panel and returns focus to the opener');
   const closes = chat.match(/onClose=\{\(\) => \{? ?setSelectedPreview\(null\)[^}]*\}?\}/g) ?? [];
-  assert.equal(closes.length, 5);
+  assert.equal(closes.length, 4, 'two chat toolbars, the shared file sheet and the time-skip panel');
+  assert.equal(chat.match(/\{documentPanel\}/g)?.length, 2, 'empty and existing chats use the same file sheet');
   for (const c of closes) assert.match(c, /closePreviewPanel\(\)/, c);
 });

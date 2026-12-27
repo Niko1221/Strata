@@ -204,6 +204,75 @@ test('a summary request is split into pieces that fit, each message whole when i
   assert.ok(summaryBudget({ window: 65536, summaryTokens: 5734, toolsTokens: 10133, systemTokens: 400 }) > 40000);
 });
 
+test('parallel tool outputs share a piece with their calls, even when individually too large', () => {
+  const prompt = { role: 'user', content: [{ type: 'text', text: 'Prompt'.repeat(120) }] };
+  const ids = ['a', 'b', 'c', 'd'];
+  const call = { role: 'assistant', content: ids.map(id => ({ type: 'tool-call', name: 'read', id, arguments: '{}' })) };
+  const outputs = ids.map(id => ({ role: 'tool', toolCallId: id, content: [{ type: 'text', text: id.repeat(9000) }] }));
+  const runs = splitMessages([prompt, call, ...outputs, prompt], 2600, 1.5);
+  const paired = runs.find(run => run.includes(call));
+  assert.deepEqual(paired.filter(m => m.role === 'tool').map(m => m.toolCallId), ids);
+  assert.ok(runs.every(run => run.reduce((sum, m) => sum + estimateMessage(m) * 1.5, 0) <= 2600));
+  assert.equal(runs.flat().length, 7);
+  assert.equal(outputs[0].content[0].text, 'a'.repeat(9000));
+});
+
+test('a truncated, empty, missing or tool-call middle summary never lets a later piece replace the history', async () => {
+  for (const kind of ['max-tokens', 'empty', 'missing', 'tool-calls', 'stop']) {
+    let calls = 0;
+    const llm = {
+      async resolveModelInfo() { return { context: { contextWindow: 3500 } }; },
+      async *stream({ messages }) {
+        calls++;
+        if (calls === 2) {
+          assert.match(messages[0].content[0].text, /complete block/);
+          assert.doesNotMatch(messages[0].content[0].text, /stale|straggler/);
+          yield { type: 'text-delta', index: 0, text: kind === 'empty' ? '   ' : 'partial' };
+          if (kind !== 'missing') yield { type: 'finish', reason: { kind: kind === 'empty' ? 'stop' : kind } };
+          return;
+        }
+        yield { type: 'text-delta', index: 0, text: 'stale' };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'complete block' } };
+        yield { type: 'text-delta', index: 0, text: 'straggler' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    };
+    applyContextPlugin({ llm, inject() {} });
+    const line = text => ({ role: 'user', content: [{ type: 'text', text }] });
+    const stream = llm.stream({
+      purpose: 'compaction', maxTokens: 256,
+      messages: [line('a'.repeat(4400)), line('b'.repeat(4400)), line('c'.repeat(4400)), line('summarize')],
+    });
+    if (kind === 'max-tokens' || kind === 'stop') {
+      assert.equal((await Array.fromAsync(stream)).at(-1).reason.kind, kind);
+    } else await assert.rejects(Array.fromAsync(stream), /summary|summarization/i);
+    assert.equal(calls, kind === 'stop' ? 3 : 2);
+  }
+});
+
+test('cancellation during model resolution or before checkpoint commit never lands a summary', async () => {
+  for (const stage of ['resolve', 'stream']) {
+    const controller = new AbortController();
+    let calls = 0;
+    const llm = {
+      async resolveModelInfo() {
+        if (stage === 'resolve') controller.abort();
+        return { context: { contextWindow: 8192 } };
+      },
+      async *stream() {
+        calls++;
+        yield { type: 'text-delta', text: 'Partial response' };
+        controller.abort();
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    };
+    applyContextPlugin({ llm, inject() {} });
+    const messages = ['question', 'summarize'].map(text => ({ role: 'user', content: [{ type: 'text', text }] }));
+    await assert.rejects(Array.fromAsync(llm.stream({ purpose: 'compaction', messages, signal: controller.signal })), { name: 'AbortError' });
+    assert.equal(calls, stage === 'resolve' ? 0 : 1);
+  }
+});
+
 test('a late context refusal retries only the unsummarised messages', async t => {
   const line = text => ({ role: 'user', content: [{ type: 'text', text }] });
   const history = Array.from({ length: 6 }, (_, index) => line('PART ' + (index + 1) + '\n' + 'x'.repeat(4000)));
@@ -328,11 +397,12 @@ test('a chat the model server refused once is not stuck: the next message compac
   // could go through, because the summary request carried the same history and was refused for its size too.
   const { worker, send } = await rig(t, { noCount: true });
   assert.equal((await send(`SCRIPT:echo one ${dense.repeat(300)}`)).at(-1).type, 'done');
-  // 6,600 repetitions: refused (about 700 tokens over the window) and, after the summary, sent again with about 1,300 tokens to spare. The message
-  // itself must leave room: at 7,000 the system prompt, the tools and this one message are 32,722 tokens by the server's count against the 32,704 it
-  // accepts, so the retry is refused whatever the summary holds (nothing older is left to shorten). That size sat on the edge, and the 0.2.16 tool
-  // list (the agent's own questions) moved it 18 tokens over.
-  const huge = await send(`SCRIPT:echo two ${dense.repeat(6600)}`);
+  // The actual wire prefix varies by model, platform, active tools and Harness version.
+  // Leave 3,600 characters for a summary. The prior 3,000-character prompt and its
+  // echo will overflow by roughly 800 tokens before the retry compacts them.
+  const fixed = worker.requests.at(-1).promptChars - dense.length * 300;
+  const repeats = Math.floor(((32768 - 64) * 3 - fixed - 3600) / dense.length);
+  const huge = await send(`SCRIPT:echo two ${dense.repeat(repeats)}`);
   assert.equal(huge.at(-1).type, 'done', 'the Harness compacted after the refusal and asked again: ' + JSON.stringify(huge.at(-1)).slice(0, 200));
   assert.match(answerOf(huge), /^two/, 'the retry answers the original message');   // PR #5777
   const small = await send('SCRIPT:echo three please');
@@ -351,10 +421,8 @@ test('a message that cannot fit even after the summary ends in a plain sentence,
   const { worker, send } = await rig(t, { noCount: true });
   assert.equal((await send(`SCRIPT:echo one ${dense.repeat(300)}`)).at(-1).type, 'done');
   const before = worker.requests.length;
-  // 8,000 repetitions, clearly past the edge: about 3.3 tokens a repetition (6,600 leave about 1,300 tokens to spare, 7,000 are 18 over the 32,704 the server
-  // accepts: GUI-D's numbers), so this is about 3,300 tokens over it. At 7,000 the test sat on the edge and flipped with the length of the paths in the request
-  // (the host test runner's scratch profile, the checkout's own path), passing run alone and failing under the runner; tens of tokens of path can no longer matter.
-  const huge = await send(`SCRIPT:echo two ${dense.repeat(8000)}`);
+  // Guarantee a refusal even with the smaller declarations and an empty history.
+  const huge = await send(`SCRIPT:echo two ${dense.repeat(10000)}`);
   const end = huge.at(-1);
   assert.equal(end.type, 'error');
   assert.equal(end.code, 'CONTEXT_WINDOW_EXCEEDED');
@@ -493,6 +561,7 @@ test('/compact summarises the older messages with the real figures, and says so 
   const run = async (line) => { const frames = []; await bridge.compactCommand({ chatId: 'c', message: line, workspacePath: ws, mode: 'bypass', choice: null, onFrame: f => frames.push(f) }); return frames; };
   const fresh = await run('/compact');
   assert.equal(fresh.find(f => f.type === 'delta').key, FIT_TEXT.noChatYet, 'a chat that has not started has nothing to summarise');
+  assert.equal(fresh.at(-1).compacted, false);
   const frames = [];
   for (let i = 0; i < 3; i++) { await bridge.runTurn({ chatId: 'c', message: `SCRIPT:echo r${i} ${dense.repeat(700)}`, workspacePath: ws, mode: 'bypass', onFrame: f => frames.push(f) }); }
   const done = await run('/compact');
@@ -501,6 +570,7 @@ test('/compact summarises the older messages with the real figures, and says so 
   const [was, now] = said.values;
   assert.ok(was > now && now > 0 && was <= 100, `the chat was ${was}% full and is now ${now}%`);
   assert.equal(done.at(-1).type, 'done');
+  assert.equal(done.at(-1).compacted, true);
   assert.ok(worker.requests.some(r => r.summary));
   const again = await run('/compact');
   assert.ok([FIT_TEXT.nothingToSummarize, FIT_TEXT.nothingFull, FIT_TEXT.summarized].includes(again.find(f => f.type === 'delta').key), 'a second /compact is answered in plain words');
@@ -540,6 +610,11 @@ test('the summary request asks for the language of the conversation and leaves t
   const out = withSummaryLanguage(asked);
   assert.equal(out[1].content.length, 2);
   assert.equal(out[1].content[1].text, SUMMARY_LANGUAGE_RULE);
+  assert.doesNotMatch(out[1].content[0].text, /English/);
+  assert.match(asked[1].content[0].text, /English/);
+  const translated = withSummaryLanguage([{ role: 'user', content: '## Primary Request\nWrite concise English engineering prose.' }])[0].content;
+  assert.match(translated, /## Primary Request/);
+  assert.doesNotMatch(translated, /English/);
   assert.equal(asked[1].content.length, 1, 'the input is not changed');
   assert.match(withSummaryLanguage([{ role: 'user', content: 'x' }])[0].content, /language the person used/);
   assert.deepEqual(withSummaryLanguage([{ role: 'assistant', content: 'x' }]), [{ role: 'assistant', content: 'x' }]);

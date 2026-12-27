@@ -34,5 +34,5 @@ test('the picker row passes the model, and the Models page applies it once per l
   assert.match(picker, /setOpen\(false\); go\('models', m\.model\); \}\}><span><strong>\{tr\(pickerNativeName\(m\)\)\}/);
   assert.match(page, /const wanted = location\.route === 'models' \? versionForParam\(families, location\.param\) : null;/);
   assert.match(page, /if \(!wanted \|\| openedFor\.current === wanted\.id\) return;/);
-  assert.match(page, /setFamily\(wanted\.family\); setSize\(wanted\.id\);/);
+  assert.match(page, /if \(pinVersion\(wanted\.id\)\) setPanel\(true\);/);
 });

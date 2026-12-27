@@ -75,7 +75,7 @@ test('the store keeps the code and the engine\'s text of an error, shows a sente
   assert.match(store, /\.\.\.\(detail \? \{ errorDetail: detail \} : \{\}\)/);
   assert.match(store, /type === 'context'/);
   const summarize = store.slice(store.indexOf('export async function summarizeAndContinue'), store.indexOf('export async function sendOversized'));
-  assert.ok(summarize.indexOf("sendMessage('/compact'") > 0 && summarize.indexOf("sendMessage('Please answer my last message now.'") > summarize.indexOf("sendMessage('/compact'"), 'summarise first, then ask for the answer');
+  assert.ok(summarize.indexOf("sendMessage('/compact', { target })") > 0 && summarize.indexOf("sendMessage('Please answer my last message now.', { target })") > summarize.indexOf("sendMessage('/compact', { target })"), 'summarise first, then ask for the answer');
   assert.doesNotMatch(summarize, /failed.prompt|dropFailedExchange/, 'the refused question is not sent a second time (it is already in the conversation, and a large one twice would not fit)');
   const oversized = store.slice(store.indexOf('export async function sendOversized'), store.indexOf('export function startNewChat'));
   assert.match(oversized, /'\/api\/chat\/oversize'/);
@@ -134,5 +134,5 @@ test('the command menu offers /compact, and picking it summarises the chat at on
 
 test('a command that runs at once clears only the "/..." typed to find it, never a message being written (PR #5092 review)', () => {
   const chat = read('../src/screens/Chat.tsx');
-  assert.ok(chat.includes('const commands = useSlashCommands(() => { if (/^\\/\\S*$/.test(draft)) clearDraft(); }, setDraft, chatMode);'));
+  assert.ok(chat.includes('const commands = useSlashCommands(slashQuery !== null, () => { if (/^\\/\\S*$/.test(draft)) clearDraft(); }, setDraft, chatMode);'));
 });

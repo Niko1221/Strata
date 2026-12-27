@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createChatStore } from '../server/chat-store.mjs';
+import { createChatStore, drainChatStore } from '../server/chat-store.mjs';
 import { installFakeHostFetch } from './helpers/fake-host-chats.mjs';
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
@@ -119,7 +119,15 @@ test('a chat-wake event from the host adds the reply the agent wrote by itself a
     assert.equal(messages().at(-1).role, 'assistant');
     assert.equal(messages().at(-1).content, 'The job finished: 12 tests pass.');
     assert.equal(messages().at(-1).requestId, 'wake-1');
-  } finally { rig?.fake.restore(); rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    try {
+      await rig?.store.flushSessions();
+      await drainChatStore(chatStore);
+    } finally {
+      rig?.fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test('a reply the agent began while the event stream was down is asked for when the stream comes back', async () => {
@@ -143,7 +151,15 @@ test('a reply the agent began while the event stream was down is asked for when 
     assert.deepEqual(page.attachCalls.map((c) => c.body), [{ sessionId: 's_bg', requestId: 'wake-2' }]);
     assert.equal(messages().at(-1).content, 'The build finished without errors.');
     assert.equal(messages()[1].content, 'Started the job in the background.');
-  } finally { rig?.fake.restore(); rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    try {
+      await rig?.store.flushSessions();
+      await drainChatStore(chatStore);
+    } finally {
+      rig?.fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });
 
 test('a page that loads while such a turn runs shows it as a new reply; one it already started goes on in the same reply', async () => {
@@ -174,5 +190,13 @@ test('a page that loads while such a turn runs shows it as a new reply; one it a
 
     assert.deepEqual(page.attachCalls.map((c) => c.body).sort((a, b) => a.sessionId.localeCompare(b.sessionId)),
       [{ sessionId: 's_new', requestId: 'wake-new' }, { sessionId: 's_old', requestId: 'wake-old' }]);
-  } finally { rig?.fake.restore(); rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    try {
+      await rig?.store.flushSessions();
+      await drainChatStore(chatStore);
+    } finally {
+      rig?.fake.restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

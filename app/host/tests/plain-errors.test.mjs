@@ -197,3 +197,11 @@ test('the engine-failure sentences and next steps are translated in all nine lan
     for (const l of languages) if (l !== 'en') assert.ok(catalogs[l][id] && catalogs[l][id] !== text, `${l}: "${text}" is translated`);
   }
 });
+
+test('chat connection failures keep diagnostics without suggesting a download retry', () => {
+  for (const raw of ['Could not reach the model API.', 'The model API timed out.', 'ECONNREFUSED']) {
+    assert.equal(chatFailure(raw).message, 'The model server did not respond.');
+    assert.equal(chatFailure(raw).detail, raw);
+    assert.equal(plainFailure(raw).kind, 'network');
+  }
+});

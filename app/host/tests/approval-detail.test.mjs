@@ -28,7 +28,17 @@ test('other actions keep their preview', () => {
 
 test('the card shows it in a box that scrolls and takes the keyboard focus', () => {
   const card = readFileSync(fileURLToPath(new URL('../src/components/ApprovalCard.tsx', import.meta.url)), 'utf8');
-  assert.match(card, /<summary><Icon name="chevron" size=\{11\}\/>\{tr\("Details"\)\}<\/summary><pre tabIndex=\{0\}>\{approvalDetail\(t\)\}<\/pre>/);
+  assert.match(card, /const details = change\?\.full \?\? approvalDetail\(t\)/);
+  assert.match(card, /<summary>.*Review changes.*Details.*<\/summary>[\s\S]*?<pre tabIndex=\{0\}>\{details\}<\/pre>/);
   const css = readFileSync(fileURLToPath(new URL('../src/styles/app.css', import.meta.url)), 'utf8');
   assert.match(css, /\.askcard__details pre \{[^}]*white-space: pre-wrap;[^}]*max-height: 40vh; overflow: auto; \}/);
+});
+
+test('workspace memory changes ask about the exact rule, even when the preview is clipped', () => {
+  const content = 'unabridged '.repeat(120);
+  for (const [name, id] of [['memory_remember', 'save-rule'], ['memory_forget', 'forget-rule']]) {
+    const card = presentTool({ callId: 'm', name: 'mcp__strata-memory__' + name, args: { content } });
+    assert.equal(card.ask.id, id);
+    assert.equal(approvalDetail(card), content);
+  }
 });

@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appHostAnswers } from '../server/ports.mjs';
+import { removeLast, stopChild, stopFirst } from './helpers/scratch.mjs';
 
 // #8819: closing the desktop window (or ending a hung shell) could leave an App Host holding its port, and every later start failed with "Port N is already in use".
 // The host now (1) asks the port's holder whether it is an App Host and, if so, leaves it running and exits 0 so the shell attaches to it, and (2) ends when the pipe the shell
@@ -39,11 +40,11 @@ test('an App Host answers like one, a model server or a stranger does not', asyn
 });
 
 function startHost(t, env) {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'strata-8819-'))); t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 3 }));
+  const home = removeLast(t, realpathSync(mkdtempSync(join(tmpdir(), 'strata-8819-'))));
   const child = spawn(process.execPath, ['server/index.mjs'], { cwd, env: { ...process.env, STRATA_HOME: home, STRATA_MODELS_DIR: join(home, 'm'), STRATA_BIND: '127.0.0.1', ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
   let err = ''; child.stderr.on('data', d => { err += d; }); child.stdout.on('data', () => {});
   const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
-  t.after(() => { child.kill(); });
+  stopFirst(t, () => stopChild(child));
   return { child, exited, stderr: () => err };
 }
 const withTimeout = (promise, ms, what) => Promise.race([promise, new Promise((_, rej) => setTimeout(() => rej(new Error(`timeout: ${what}`)), ms))]);

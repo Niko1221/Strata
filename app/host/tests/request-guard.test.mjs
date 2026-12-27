@@ -146,6 +146,11 @@ test('guard rules in isolation: packaged accepts only its own origin, a developm
   assert.equal(packaged.refusal(req({ host: '127.0.0.1:47831', 'sec-fetch-site': 'none' }, 'GET'), '/', 'GET'), null);
 
   const dev = createRequestGuard({ port: 8791, bind: '127.0.0.1', env: {}, token: 't'.repeat(64) });
+  const checkpoint = dev.cors(req({ host: '127.0.0.1:8791', origin: 'http://localhost:5199' }, 'OPTIONS'), '/api/chats/s_saved');
+  for (const name of ['x-strata-base-rev', 'x-strata-save-mode', 'x-strata-window', 'x-strata-client']) {
+    assert.ok(checkpoint['access-control-allow-headers'].split(', ').includes(name), name);
+  }
+  assert.deepEqual(dev.cors(req({ host: '127.0.0.1:8791', origin: 'http://localhost:9999' }, 'OPTIONS'), '/api/chats/s_saved'), {});
   assert.equal(dev.refusal(req({ host: '127.0.0.1:8791', origin: 'http://localhost:5199' }), '/api/chat/mode', 'POST'), null, 'Vite through its proxy (no token in the dev page)');
   assert.equal(dev.refusal(req({ host: '127.0.0.1:8791', origin: 'http://localhost:9999' }), '/api/chat/mode', 'POST')?.code, 'bad-origin');
   const devExtra = createRequestGuard({ port: 8791, bind: '127.0.0.1', env: { STRATA_DEV_ORIGINS: 'http://localhost:6000' } });

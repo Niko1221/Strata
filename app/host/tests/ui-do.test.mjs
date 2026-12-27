@@ -53,16 +53,17 @@ test('#4725 the pending approvals of a chat are listed oldest first, and nothing
   assert.deepEqual(pendingApprovals({ messages: [] }), []);
 });
 
-test('#4725 the Approve and Deny buttons live in the dock above the message box, and the reply only says that it waits', () => {
+test('#4725 the Approve and Deny buttons live in the dock above the message box, and the reply avoids duplicate waiting prompts', () => {
   const chat = src('screens/Chat.tsx');
-  assert.match(chat, /<ApprovalDock sessionId=\{session\?\.id\}\/>/);
+  assert.match(chat, /<ApprovalDock sessionId=\{session\?\.id\} onDecision=\{.*textareaRef\.current\?\.focus/);
   const toolCard = chat.slice(chat.indexOf('function ToolCard'));
   assert.doesNotMatch(toolCard, /\{tr\("(Approve|Deny)"\)\}|resolveTool/,'the card in the reply no longer carries the buttons');
-  assert.match(toolCard, /Waiting for your answer below/);
+  assert.doesNotMatch(toolCard, /Waiting for your answer below/);
+  assert.match(chat, /m\.streaming && !waiting && !stageSummary && isLast/);
   const dock = src('components/ApprovalCard.tsx');
-  assert.match(dock, /resolveTool\(messageId, t\.id, true\)/);
-  assert.match(dock, /resolveTool\(messageId, t\.id, false\)/);
-  assert.equal((dock.match(/tr\("Approve"\)/g) ?? []).length, 2, 'one Approve and Deny pair per card style, nowhere else');
+  assert.match(dock, /resolveTool\(messageId, t\.id, true, sessionId, t, workspace\)/);
+  assert.match(dock, /resolveTool\(messageId, t\.id, false, sessionId, t, workspace\)/);
+  assert.equal((dock.match(/tr\("Approve"\)/g) ?? []).length, 1, 'one shared Approve and Deny pair for all styles');
 });
 
 test('#4725 the dock and the waiting line are translated', async () => {
@@ -176,7 +177,7 @@ test('#4721 only a website goes to the browser; a file keeps the side panel', as
 
 // ---------------------------------------------------------------------------------------------------------------------- #4802
 test('#4802 / GUI-FB2 item 3: the progress card shows the step and the numbers only, with Stop as a plain word', () => {
-  const models = src('components/NativeModels.tsx');
+  const models = src('components/NativeProgress.tsx');
   assert.match(models, /className="native-progress__ring"/, 'a soft ring beside the step, no spinner box');
   assert.match(models, /className="native-progress__stop"/, 'Stop is a text button');
   assert.doesNotMatch(models, /Still working for/, 'no clock sentence');
@@ -190,11 +191,15 @@ test('#4802 / GUI-FB2 item 3: the progress card shows the step and the numbers o
   assert.match(css, /\.native-progress__stop \{[^}]*border: 0; background: transparent;/);
 });
 
-test('#4802 the elapsed time is counted from the job start and never goes below zero', async () => {
-  const hook = src('lib/use-elapsed.ts');
-  assert.match(hook, /Math\.max\(0, now - start\)/);
-  assert.match(hook, /setInterval\(\(\) => setNow\(Date\.now\(\)\), 1000\)/);
-  assert.match(hook, /return \(\) => clearInterval\(timer\)/);
+test('#4802 the active progress UI estimates remaining time only after download progress', async () => {
+  const { etaMinutes } = await withI18n('download-eta.ts');
+  const samples = [{ at: 0, done: 1 }, { at: 15000, done: 1.5 }];
+  assert.equal(etaMinutes(samples, 4), 2);
+  assert.equal(etaMinutes(samples.slice(1), 4), null, 'one point cannot establish a rate');
+  assert.equal(etaMinutes([...samples, { at: 30000, done: 0 }], 4), null, 'a restarted transfer has no reliable rate yet');
+  const models = src('components/NativeProgress.tsx');
+  assert.match(models, /useDownloadEta\(job.kind === 'install' \? download : undefined, job.id\)/);
+  assert.match(models, /aria-valuenow=\{percent \?\? undefined\}/);
 });
 
 test('#4802 the progress card has no new sentence of its own: Stop and Stopping are translated', async () => {
@@ -260,8 +265,7 @@ test('#3723 only a first start is detected: a saved language, even English, is k
   const store = src('lib/store.ts');
   assert.match(store, /language: validLanguage\(parsed\.language\) \? parsed\.language : 'en'/, 'a saved value is read as before');
   assert.match(store, /return \{ \.\.\.PREFS_DEFAULTS, language: detectLanguage\(tags\) \?\? 'en', transparency: linuxTransparency\(PREFS_DEFAULTS\.transparency\) \};/);   // (the transparency is the Linux default, linux-glass.ts)
-  assert.match(src('components/EngineFirstRun.tsx'), /<FirstRunLanguage\/>/);
-  assert.match(src('components/GuidedSetup.tsx'), /step === 1 \? <FirstRunLanguage\/> : null/);
+  assert.match(src('components/ChatToolbar.tsx'), /FirstRunLanguage/);
   assert.match(src('components/FirstRunLanguage.tsx'), /setLanguage\(value as Language\)/);
 });
 
@@ -298,25 +302,27 @@ test('#3723 the new sentences are translated in every language', async () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------------- #4749
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { removeDir } from './helpers/scratch.mjs';
 import { tmpdir } from 'node:os';
 import { createAgentBridge } from '../server/agent/agent-bridge.mjs';
 
 test('#4749 a message for a helper is checked before anything is sent, and an agent that is not running says so', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-helper-msg-'));
+  let bridge;
   try {
-    const bridge = createAgentBridge({ dataDir: dir, localInstances: () => [], connections: () => [], env: process.env });
+    bridge = createAgentBridge({ dataDir: dir, localInstances: () => [], connections: () => [], env: process.env });
     const code = async args => { try { await bridge.messageHelper(args); return 'sent'; } catch (e) { return e.code; } };
     assert.equal(await code({ chatId: 'c', helperId: 'child-1', text: '   ' }), 'helper-empty');
     assert.equal(await code({ chatId: 'c', helperId: '', text: 'hi' }), 'helper-unknown');
     assert.equal(await code({ chatId: 'c', helperId: 'a b; rm -rf /', text: 'hi' }), 'helper-unknown');
     assert.equal(await code({ chatId: 'c', helperId: 'child-1', text: 'use ISO dates' }), 'helper-idle', 'no running agent, no live parent');
-  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  } finally { await bridge?.close(); await removeDir(dir); }
 });
 
 test('#4749 the bridge uses the Harness own subagents/prompt with the documented request, steer for a working helper, queue for a finished one', () => {
   const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
-  assert.match(bridge, /rt\.gw\.rpc\('subagents\/prompt', \{ request: \{ requestId: `helper-\$\{randomUUID\(\)\}`, parentSessionId: parent, childSessionId: String\(helperId\), mode: 'continuable', delivery: delivery === 'steer' \? 'steer' : 'queue', content: \[\{ type: 'text', text: clean \}\] \} \}\)/);
+  assert.match(bridge, /boundedRpc\(runtime, 'subagents\/prompt', \{ request: \{ requestId: `helper-\$\{randomUUID\(\)\}`, parentSessionId: parent, childSessionId: String\(helperId\), mode: 'continuable', delivery: delivery === 'steer' \? 'steer' : 'queue', content: \[\{ type: 'text', text: clean \}\] \} \}\)/);
   const index = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   assert.match(index, /path === '\/api\/chat\/helper' && method === 'POST'/);
   const row = src('components/SubagentRow.tsx');
@@ -358,17 +364,20 @@ test('#4783 the three choices while an answer is written, as the web chat page h
   for (const bad of ['', 'steer', 'QUEUE', null, undefined, 3]) assert.equal(validWhileBusy(bad), false, String(bad));
 });
 
-test('#4783 the composer acts on the choice, the default keeps today\'s behaviour, and the parked message is sent when the chat is quiet', () => {
+test('#4783 the composer acts on the choice, the default keeps today\'s behaviour, and only a confirmed turn may release its parked message', () => {
   const chat = src('screens/Chat.tsx');
-  const steer = chat.slice(chat.indexOf("if (plan === 'steer')"), chat.indexOf("void queueMessage(session.id"));
-  assert.match(steer, /steerMessage\(id, out\)/);
-  assert.match(src('lib/store.ts'), /await api\.post\('\/api\/chat\/steer', \{ sessionId, message \}\);/, 'the receipt leaves transcript ordering to the ordered agent stream');
+  const steer = chat.slice(chat.indexOf("const plan = busyPlan(whileBusy)"), chat.indexOf("const timeSkip = timeSkipPrompt(text)"));
+  assert.match(steer, /steerMessage\(id, out, requestId\)/);
+  assert.match(src('lib/store.ts'), /await api\.post[^\n]*?\('\/api\/chat\/steer', \{ sessionId, message, \.\.\.\(requestId \? \{ requestId \} : \{\}\) \}\);/, 'the receipt leaves transcript ordering to the ordered agent stream');
   assert.match(src('lib/store.ts'), /type === 'agent-follow-up'/, 'the agent stream records the accepted live message');
-  assert.match(steer, /if \(!delivered\) parkMessage\(id, out\)/);
-  assert.doesNotMatch(steer, /stopStreaming\(/);
-  assert.match(chat, /if \(plan === 'goal'\) \{ clearQuotes\(session\.id\); parkMessage\(session\.id, out\); return; \}/);
+  const acknowledgment = chat.slice(chat.indexOf('const acknowledge = () =>'), chat.indexOf('const plan = busyPlan(whileBusy)'));
+  assert.match(steer, /sent\.then\(async delivered => \{[\s\S]*?if \(!delivered\) parkMessage\(id, out, requestId\);[\s\S]*?const saved = await flushSessions\(\);\s*if \(!saved\.failed\.some\(f => f\.id === id\)\) acknowledge\(\);[\s\S]*?\}, e =>/,
+    'a parked follow-up keeps its draft until the owning chat confirms the save');
+  assert.match(acknowledgment, /if \(getState\(\)\.quotes\[session\.id\] === quotes\) clearQuotes\(session\.id\)/);
+  assert.match(acknowledgment, /acknowledgeDraftFiles\(session\.id, \(attachments \?\? \[\]\)\.map\(a => a\.id\), !!queuedPhotos\.length\)/, 'only discard the sent chips');
   assert.match(chat, /pushToast\('info', tr\('The assistant is still answering'\)/, 'Wait still says so');
-  assert.match(chat, /if \(!session \|\| !parkedReady\(session\.id, activeId, streaming, parked\?\.length \?\? 0\)\)\s*return;\s*const next = takeParked\(session\.id\);/);
+  assert.doesNotMatch(chat, /parkedReady/, 'idle rendering never sends a follow-up');
+  assert.match(src('lib/store.ts'), /if \(parkedReady\(sessionId, state.activeSession/, 'the owning turn alone may release its queue');
   const store = src('lib/store.ts');
   assert.match(store, /whileBusy: validWhileBusy\(parsed\.whileBusy\) \? parsed\.whileBusy : 'wait'/, 'an old or invalid saved value reads as Wait');
   assert.match(store, /\n  whileBusy: 'wait',\n/);
@@ -425,12 +434,14 @@ test('#4785 a quoted message carries the quotes in one fixed form and reads back
 
 test('#4785 quoting is wired: the menu, the selection, the box above the composer, the sending and the sent bubble', () => {
   const chat = src('screens/Chat.tsx');
-  assert.equal((chat.match(/addQuote\(activeSession, m\.content, m\.id, '(user|assistant)'\)/g) ?? []).length, 2, 'a Quote item in the menu of both kinds of message');
+  assert.equal((chat.match(/addQuote\(activeSession, (displayText|answerText), m\.id, '(user|assistant)'\)/g) ?? []).length, 2, 'a Quote item in the menu of both kinds of message');
   assert.match(chat, /document\.addEventListener\('selectionchange', read\)/);
   assert.match(chat, /data-message-id=\{m\.id\}/);
   assert.match(chat, /if \(!quotes\.length \|\| text\.startsWith\('\/'\)\) return text;/, 'a command goes out as typed');
   assert.match(chat, /if \(!numbered\) return composeQuoted\(quotes\.map\(q => q\.text\), text\);/, '#5993: with "Number quotes" off the form is the one of #4785');
-  assert.match(chat, /void sendMessage\(session \? quotedMessage\(quotes, text, numberQuotes\) : text\);/);
+  assert.match(chat, /const body = session \? quotedMessage\(quotes, text, numberQuotes\) : text;/);
+  assert.match(chat, /void sendMessage\(body, \{ target: session\?\.id, composer: true, attachments: files, promptOffset,\s+onAccepted: acknowledge,/);
+  assert.match(chat, /composer\.getDraft\(\) === rawDraft : readSavedDraft\(actions\.key\) === rawDraft\) \{\s+if \(composer\) composer\.setDraft\(''\);/, 'only clear the draft whose question was saved');
   assert.match(chat, /const sentQuote = m\.role === 'user' \? parseQuoted\(m\.content\) : null;/);
 });
 
@@ -487,7 +498,7 @@ test('#4244 the tool is offered again, as the group "Questions for you", and the
   assert.match(bridge, /if \(!turn \|\| turn\.finished \|\| turn\.stopping \|\| turn\.plan \|\| !turn\.announceQuestion \|\| !items\.length\) \{\s*void runtime\.gw\.answerEvent\(\{ clientId: runtime\.clientId, eventId: value\.eventId, outcome: 'next' \}\)/, 'a stopping or unattended chat or an empty request is still declared unanswerable');
   const gateway = readFileSync(new URL('../server/agent/gateway-client.mjs', import.meta.url), 'utf8');
   assert.match(gateway, /const wire = outcome === 'next' \? \{ kind: 'next' \} : \{ kind: 'result', value: outcome \};/, 'a structured answer travels as the result value');
-  assert.match(src('components/ApprovalCard.tsx'), /asks\.map\(a => <QuestionCard key=\{a\.callId\} sessionId=\{sessionId!\} ask=\{a\}\/>\)/);
+  assert.match(src('components/ApprovalCard.tsx'), /asks\.map\(a => <QuestionCard key=\{JSON\.stringify\(\[sessionId, requestId, a\.callId\]\)\} sessionId=\{sessionId!\} ask=\{a\}\/>\)/);
 });
 
 test('#4244 the new words are translated', async () => {

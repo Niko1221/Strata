@@ -1,4 +1,4 @@
-// #5066: a Reply width setting (Comfortable, Wide, Full width) in Settings > Reading & focus, default unchanged, through the one --st-measure token.
+// #5066: a Reply width setting (Comfortable, Wide, Full width) in Settings > Reading & focus, Comfortable default, through the one --st-measure token.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -30,9 +30,9 @@ test('the store keeps it with the other reading prefs, applies it to the page ro
   assert.match(s, /export function setReplyWidth\(replyWidth: ReplyWidth\) \{\n  set\(\{ replyWidth: validReplyWidth\(replyWidth\) \}\);\n  savePrefs\(\);/);
 });
 
-test('the stylesheet moves only --st-measure (so Focus reading follows); Comfortable keeps 56ch', () => {
+test('the stylesheet moves only --st-measure so Comfortable and Focus use the same 48ch measure', () => {
   const css = src('styles/app.css');
-  assert.match(css, /--st-measure: 56ch;/);
+  assert.match(css, /--st-measure: 48ch;/);
   assert.match(css, /:root\[data-measure='wide'\] \{ --st-measure: 72ch; \}/);
   assert.match(css, /:root\[data-measure='full'\] \{ --st-measure: 400ch; \}/);
   assert.doesNotMatch(css, /data-measure='comfortable'/);

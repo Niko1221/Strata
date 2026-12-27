@@ -42,7 +42,7 @@ async function rig(t) {
       chatId, message, workspacePath: ws, mode,
       onFrame: f => {
         frames.push(f); onFrame?.(f);
-        if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(e => frames.push({ type: 'test-error', message: e.message }));
+        if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(e => frames.push({ type: 'test-error', message: e.message }));
       },
     });
     return frames;
@@ -82,6 +82,12 @@ test('projection: under "never" no card ever offers Approve; "ask" marks the app
   assert.deepEqual(frames.map(f => f.tool.state), ['running', 'denied', 'denied']);
   assert.ok(frames.every(f => !f.tool.approved));
   assert.equal(frames.at(-1).tool.result, NOT_IN_MODE);
+
+  const switching = new TurnProjector({ policy: 'ask' });
+  switching.consume(call);
+  switching.policy = 'never';
+  assert.equal(switching.consume(asked)[0].tool.state, 'proposed', 'a delayed Manual question stays visible');
+  assert.equal(switching.consume(rejected)[0].tool.result, 'Denied. Nothing ran.');
 
   const ask = new TurnProjector({ policy: 'ask' });
   const ok = { type: 'event', event: { seq: 3, time: 3, type: 'approval/decided', data: { id: 'a1', outcome: 'allowed-once' } } };
@@ -240,4 +246,94 @@ test('MODE the mode survives a restart of the agent process: the chat resumes in
   const { rt } = bridge2._debug();
   const now = await rt.gw.rpc('session/projections', { request: { sessionId: session, keys: ['permissions'] } });
   assert.equal(now.values.permissions.currentValue, MODE_PRESETS.bypass.key);
+});
+
+test('a file changed after the approval card was shown is preserved and the edit is refused', {skip}, async t=>{
+  const r=await rig(t);
+  const file=join(r.ws,'approval-version.txt');
+  let outcome;
+  const frames=await r.run('version-guard','SCRIPT:retrywrite approval-version.txt replacement',{
+    mode:'manual', onFrame:f=>{
+      if(f.type!=='agent-tool' || f.tool.state!=='proposed') return;
+      writeFileSync(file,'newer contents');
+      outcome=r.bridge.approve({chatId:'version-guard',callId:f.tool.id,approvalKey:f.tool.approvalKey,decision:'approve'})
+        .then(()=>null,e=>e.code);
+    }
+  });
+  assert.equal(await outcome,'approval-gone');
+  assert.equal(readFileSync(file,'utf8'),'newer contents');
+  assert.ok(states(frames).includes('denied'));
+});
+
+test('a permission change keeps the original file stamp and invalidates the first window’s approval', { skip, timeout: 45_000 }, async t => {
+  const { bridge, ws, run } = await rig(t);
+  const chatId = 'switch-and-replace';
+  const file = join(ws, 'replace.txt');
+  let card;
+  const running = run(chatId, 'SCRIPT:retrywrite replace.txt original', { mode: 'manual', onFrame: f => {
+    if (f.tool?.state === 'proposed') card = f.tool;
+  } });
+  for (let i = 0; i < 400 && (!card || !bridge.pendingFor(chatId).length); i++) await sleep(50);
+  assert.ok(card);
+  const { requestId } = bridge.turnOf(chatId);
+  const first = { chatId, requestId, callId: card.id, decision: 'approve', approvalKey: card.approvalKey };
+  await assert.rejects(bridge.setMode(chatId, 'bypass', 'another-turn'), { code: 'mode-unavailable' });
+  await assert.rejects(bridge.approve({ ...first, approvalKey: undefined }), { code: 'approval-gone' });
+  writeFileSync(file, 'changed elsewhere');
+  assert.equal((await bridge.setMode(chatId, 'bypass', requestId)).waiting, 1);
+  await assert.rejects(bridge.approve(first), { code: 'approval-gone' });
+  let resumed;
+  const controller = new AbortController();
+  bridge.attach({ chatId, requestId, signal: controller.signal, onFrame: f => { if (f.tool?.state === 'proposed') resumed = f.tool; } });
+  controller.abort();
+  assert.ok(resumed?.approvalKey);
+  assert.notEqual(resumed.approvalKey, first.approvalKey);
+  assert.equal(resumed.approvalKey, card.approvalKey);
+  await assert.rejects(bridge.approve({ ...first, approvalKey: resumed.approvalKey }), /file or folder changed/);
+  await running;
+  assert.equal(readFileSync(file, 'utf8'), 'changed elsewhere');
+});
+
+test('switching to Plan rejects a pending write and refuses a late answer from another client', { skip, timeout: 45_000 }, async t => {
+  const { bridge, ws, run } = await rig(t);
+  const chatId = 'tighten';
+  let card;
+  const running = run(chatId, 'SCRIPT:tool blocked.txt original', { mode: 'manual', onFrame: f => {
+    if (f.tool?.state === 'proposed') card = f.tool;
+  } });
+  for (let i = 0; i < 400 && (!card || !bridge.pendingFor(chatId).length); i++) await sleep(50);
+  assert.ok(card);
+  const { requestId } = bridge.turnOf(chatId);
+  const change = bridge.setMode(chatId, 'plan', requestId);
+  const stale = { chatId, requestId, callId: card.id, decision: 'approve', approvalKey: card.approvalKey };
+  await assert.rejects(bridge.approve(stale), { code: 'approval-gone' });
+  assert.equal((await change).settled, 1);
+  await assert.rejects(bridge.approve(stale), { code: 'approval-gone' });
+  const frames = await running;
+  assert.ok(states(frames).includes('denied'));
+  assert.equal(existsSync(join(ws, 'blocked.txt')), false);
+  assert.equal(bridge.pendingFor(chatId).length, 0);
+});
+
+test('the final tool guard rejects a helper whose parent entered Plan before dispatch, even if it then left Plan', async () => {
+  const { apply, MANUAL_PRESET, PLAN_PRESET } = await import('../server/agent/plugins/strata-gate.mjs');
+  const hooks = new Map();
+  let guard;
+  const parent = { header: {}, mode: MANUAL_PRESET };
+  const child = { header: { origin: 'subagent', parentSession: 'parent' } };
+  const sessions = new Map([['parent', parent]]);
+  apply({ on: (event, fn) => hooks.set(event, fn), inject: () => {}, sessions,
+    tools: { guard: fn => { guard = fn; } }, permissionPresets: { current: session => session.mode },
+    approval: { overrideOf: () => 'ask' } });
+  const exec = { name: 'write', arguments: { file_path: 'ask.txt' }, agent: { session: child } };
+  const prepare = () => hooks.get('tools/pre-execute')(exec, async () => ({ kind: 'allow' }));
+  assert.equal((await prepare()).kind, 'ask');
+  parent.mode = PLAN_PRESET;
+  hooks.get('session/event')(parent, { type: 'permission/preset', data: { preset: parent.mode } });
+  parent.mode = MANUAL_PRESET;
+  assert.match(guard(exec), /Permissions changed/);
+  assert.equal((await prepare()).kind, 'ask');
+  assert.equal(guard(exec), undefined);
+  sessions.clear();
+  assert.equal((await prepare()).kind, 'deny');
 });

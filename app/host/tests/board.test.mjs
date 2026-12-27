@@ -7,7 +7,7 @@ import { createTaskService } from '../server/tasks.mjs';
 import { lastLine } from '../server/task-report.mjs';
 
 const compiled = await build({ stdin: { contents: "export * from './src/lib/board'; export * from './src/lib/loop-runner'; export * from './src/lib/task-handover'; export * from './src/lib/i18n';", resolveDir: process.cwd(), loader: 'ts' }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
-const { boardCards, isInside, canApproveOnBoard, plainLine, folderName, LoopScheduler, chatHandoverMessage } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
+const { boardCards, boardNeedCount, isInside, canApproveOnBoard, sameRequest, plainLine, folderName, LoopScheduler, chatHandoverMessage } = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`);
 
 const NOW = Date.parse('2026-10-19T12:00:00Z');
 const ago = ms => new Date(NOW - ms).toISOString();
@@ -16,7 +16,7 @@ const task = (over = {}) => ({ id: 't1', title: 'Backup check', prompt: 'p', fre
 const msg = (role, content, over = {}) => ({ id: `m${Math.random()}`, role, content, at: ago(HOUR), ...over });
 const chat = (over = {}) => ({ id: 'c1', title: 'Fix rounding', workspace: 'C:\\work\\billing-api', createdAt: ago(DAY), updatedAt: ago(HOUR), messages: [msg('user', 'fix it'), msg('assistant', 'Fixed. Totals now round to the cent.')], tokensIn: 0, tokensOut: 0, ...over });
 const input = (over = {}) => ({ tasks: [], sessions: [], liveChats: [], loopChats: [], pending: null, activeSession: null, now: NOW, ...over });
-const ask = (over = {}) => ({ id: 'tool1', name: 'write_file', args: {}, preview: 'logs/a.txt', effect: 'Change a file', scope: 'write', target: 'C:\\work\\billing-api\\logs\\a.txt', state: 'proposed', live: true, ...over });
+const ask = (over = {}) => ({ id: 'tool1', name: 'write_file', approvalKey: 'live-review', args: {}, preview: 'logs/a.txt', effect: 'Change a file', scope: 'write', target: 'C:\\work\\billing-api\\logs\\a.txt', state: 'proposed', live: true, ...over });
 const waitingChat = (tool, over = {}) => chat({ messages: [msg('user', 'go'), msg('assistant', '', { tools: [tool] })], ...over });
 const ids = list => list.map(c => c.id);
 
@@ -45,7 +45,7 @@ test('a task card has one next step and a menu, by what happened', () => {
   const by = id => Object.values(b.columns).flat().find(c => c.id === id);
   assert.deepEqual([by('run').primary, by('run').menu], ['stop-task', ['open-task']]);
   assert.deepEqual([by('err').primary, by('err').menu], ['run-again', ['open-task', 'continue', 'dismiss']]);
-  assert.deepEqual([by('yes').primary, by('yes').menu], ['continue', ['open-task', 'dismiss']], 'a run that needed a yes continues in a new chat');
+  assert.deepEqual([by('yes').primary, by('yes').menu], ['view-result', ['open-task', 'continue', 'dismiss']], 'an unattended denial opens the partial result first');
   assert.deepEqual([by('ok').primary, by('ok').menu], ['view-result', ['dismiss']], 'a Done card can be dismissed too');
   assert.equal(by('err').reason.tone, 'bad');
   assert.equal(by('yes').reason.tone, 'warn');
@@ -69,28 +69,119 @@ test('a chat waits only while the host still holds the approval', () => {
   assert.deepEqual(ids(boardCards(input({ sessions: [s], liveChats: ['c1'], pending: [{ chatId: 'c1', callIds: ['tool1'], at: NOW - 4 * MIN }] })).columns.waiting), ['c1']);
   const gone = boardCards(input({ sessions: [s], pending: [] }));
   assert.equal(gone.columns.waiting.length, 0, 'the host no longer holds it: a stale card is not a question');
-  assert.equal(boardCards(input({ sessions: [s], pending: null })).columns.waiting.length, 1, 'unknown: trust the card');
+  assert.equal(boardCards(input({ sessions: [s], pending: null })).columns.waiting.length, 1, 'unknown: keep the question visible');
   const card = boardCards(input({ sessions: [s], liveChats: ['c1'], pending: [{ chatId: 'c1', callIds: ['tool1'], at: NOW - 4 * MIN }] })).columns.waiting[0];
   assert.equal(card.at, NOW - 4 * MIN);
   assert.equal(boardCards(input({ sessions: [s], liveChats: ['c1'], pending: [{ chatId: 'c1', callIds: ['tool1'] }] })).columns.running.length, 0, 'a waiting chat is not also running');
 });
 
-test('Approve on the card is for file read and write inside the chat folder; the rest opens the chat', () => {
-  const card = tool => boardCards(input({ sessions: [waitingChat(tool)] })).columns.waiting[0];
-  const ok = card(ask());
+const folder = 'C:\\work\\billing-api';
+const file = 'logs/a.txt';
+const read = ask({ name: 'read', scope: 'read', target: file, args: { file_path: file } });
+const write = ask({ name: 'write', target: file, args: { file_path: file, content: 'Full replacement.\nLine 2\n' } });
+const held = (tool, over = {}) => ({ chatId: 'c1', folder, callIds: [tool.id],
+  calls: [{ callId: tool.id, tool: tool.name, at: NOW - 4 * MIN, approvalKey: tool.approvalKey }], ...over });
+const proposed = (tool, pending = [held(tool)], chatOver = {}) =>
+  boardCards(input({ sessions: [waitingChat(tool, chatOver)], pending })).columns.waiting[0];
+
+test('verified reads offer Allow once, whole writes require review, incomplete changes and commands go to chat', () => {
+  const ok = proposed(read);
   assert.equal(ok.primary, 'approve');
   assert.deepEqual(ok.menu, ['deny', 'open-chat']);
-  assert.deepEqual(ok.approve.toolId, 'tool1');
-  for (const tool of [ask({ scope: 'shell', target: 'rm -rf logs' }), ask({ scope: 'connected', target: 'github' }), ask({ target: 'C:\\work\\other\\a.txt' }), ask({ target: 'C:\\work\\billing-api\\..\\secret.txt' }), ask({ target: undefined })]) {
-    const c = card(tool);
-    assert.equal(c.primary, 'open-chat', JSON.stringify(tool));
-    assert.equal(c.approve, undefined);
+  assert.equal(ok.approve.toolId, 'tool1');
+  assert.equal(ok.request.relative, file);
+  const review = proposed(write);
+  assert.equal(review.primary, 'review');
+  assert.equal(review.approve.content, write.args.content);
+  for (const tool of [
+    ask(), ask({ scope: 'shell', name: 'bash', target: 'git status' }),
+    ask({ scope: 'connected', target: 'github' }),
+    { ...write, args: { file_path: file }, preview: 'A preview is not the replacement' },
+    { ...write, args: { ...write.args, file_path: 'other.txt' } },
+    { ...write, args: { ...write.args, path: file } },
+    { ...write, args: { ...write.args, content: 'partial…' } },
+    { ...write, args: { ...write.args, content: '' } },
+    { ...write, args: { ...write.args, truncated: true } },
+    { ...write, name: 'edit' }, { ...read, name: 'grep' }, { ...read, name: 'bash' },
+    { ...read, target: undefined }, { ...read, args: {} },
+  ]) {
+    const card = proposed(tool);
+    assert.equal(card.primary, 'open-chat', JSON.stringify(tool));
+    assert.equal(card.approve, undefined);
+    assert.deepEqual(card.menu, []);
   }
-  assert.equal(canApproveOnBoard({ scope: 'read', target: 'src/a.ts' }, 'C:\\work\\billing-api'), true, 'a relative path is in the folder');
-  assert.equal(canApproveOnBoard({ scope: 'read', target: 'c:\\WORK\\Billing-API\\a.ts' }, 'C:\\work\\billing-api'), true, 'Windows paths ignore case');
+});
+
+test('unknown, foreign and ambiguous host questions are never answerable', () => {
+  for (const tool of [read, write]) {
+    const bad = [
+      null,
+      [held(tool, { folder: null })],
+      [held(tool, { folder: 'C:\\other' })],
+      [held(tool, { calls: [] })],
+      [held(tool, { calls: [{ callId: tool.id, tool: tool.name, at: NOW, approvalKey: 'previous-mode' }] })],
+      [held(tool, { calls: [{ callId: tool.id, tool: tool.name, at: NOW }] })],
+      [held(tool, { calls: [{ callId: tool.id, tool: 'bash', at: NOW }] })],
+    ];
+    for (const pending of bad) assert.equal(proposed(tool, pending).approve, undefined);
+    assert.equal(proposed(tool, [held(tool, { chatId: 'foreign' })]), undefined);
+    assert.equal(proposed(tool, [held(tool, { callIds: ['foreign'] })]), undefined);
+    const duplicate = [msg('assistant', '', { tools: [tool, tool] })];
+    assert.equal(proposed(tool, [held(tool)], { messages: duplicate }).approve, undefined);
+  }
+  assert.equal(canApproveOnBoard(read, folder), true);
+  assert.equal(isInside('c:\\WORK\\Billing-API\\a.ts', folder), true, 'Windows paths ignore case');
   assert.equal(isInside('/home/me/proj/a.ts', '/home/me/proj'), true);
-  assert.equal(isInside('/home/me/project2/a.ts', '/home/me/proj'), false, 'a sibling with the same start is outside');
+  assert.equal(isInside('/home/me/project2/a.ts', '/home/me/proj'), false);
   assert.equal(isInside('/home/me/Proj/a.ts', '/home/me/proj'), false, 'Linux paths do not ignore case');
+  for (const path of ['C:etc', 'C:\\work\\other\\a.txt', '../secret', 'C:\\work\\billing-api\\..\\secret.txt',
+    '~\\escape', 'logs\\.. \\escape', 'a:stream', 'http://example.org/a', 'NUL', 'foo…', 'a\u202eb', 'UNC?', '/outside']) {
+    assert.equal(isInside(path, folder), false, path);
+  }
+});
+
+test('compare the displayed request to the current tool, content, workspace and call time', () => {
+  const session = waitingChat(write);
+  const original = proposed(write, [held(write)], session);
+  assert.equal(sameRequest(original, structuredClone(original)), true);
+  const { calls } = held(write);
+  assert.equal(sameRequest(original, proposed(write, [held(write, { calls: [{ ...calls[0], at: NOW }] })], session)), false);
+  const edited = structuredClone(session);
+  edited.messages[1].tools[0].args.content = 'New content';
+  assert.equal(sameRequest(original, proposed(write, [held(write)], edited)), false);
+  assert.equal(sameRequest(original, proposed(write, null, session)), false);
+  assert.equal(sameRequest(original, proposed(write)), false, 'new message with the same tool id');
+});
+
+test('simultaneous requests in one chat stay distinct and badge counts match', () => {
+  const other = { ...read, id: 'tool2' };
+  const pending = [{ ...held(write), callIds: [write.id, other.id], calls: [...held(write).calls, ...held(other).calls] }];
+  const sessions = [chat({ messages: [msg('assistant', '', { tools: [write, other] })] })];
+  const sample = input({ pending, sessions, liveChats: ['c1'] });
+  const result = boardCards(sample);
+  assert.equal(result.columns.running.length, 0);
+  assert.equal(new Set(result.columns.waiting.map(c => c.key)).size, 2);
+  assert.equal(result.need, 2);
+  assert.equal(boardNeedCount(sample), result.need);
+});
+
+test('a later attempt cannot inherit a summary or invent the next run from a stale date', () => {
+  const tasks = [
+    task({ id: 'old', resultRunAt: ago(5 * HOUR), lastLine: 'prior result', output: 'old answer', nextRunAt: ago(HOUR) }),
+    task({ id: 'stopped', status: 'cancelled', lastLine: 'prior result', nextRunAt: 'bad-date' }),
+    task({ id: 'failed', status: 'error', lastLine: 'prior result', output: 'old answer', enabled: false }),
+    task({ id: 'running', status: 'running', lastLine: 'prior result' }),
+    task({ id: 'blocked', status: 'done', attention: 'Write denied. Nothing was changed.', output: 'Partial report.' }),
+  ];
+  const sample = input({ tasks });
+  const result = boardCards(sample);
+  assert.deepEqual(ids(result.upcoming), ['blocked']);
+  const cards = Object.values(result.columns).flat();
+  assert.equal(cards.some(c => c.line === 'prior result'), false);
+  assert.equal(cards.find(c => c.id === 'blocked').line, 'Partial report.');
+  assert.equal(cards.find(c => c.id === 'blocked').reason.detail, 'Write denied.');
+  assert.equal(cards.find(c => c.id === 'stopped').reason.tone, 'plain');
+  assert.equal(boardNeedCount(sample), result.need);
 });
 
 test('a running chat and a running loop are one card each, never two for the same chat', () => {

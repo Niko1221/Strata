@@ -112,7 +112,7 @@ test('reasoning has three levels: Off sends none, Low low, Medium and High high,
   const bridge = src('server/agent/agent-bridge.mjs');
   assert.match(bridge, /isNemoRoute \|\| isQwen4Route \? 'High'/);
   const profile = src('server/agent/profile.mjs');
-  assert.match(profile, /isNemoModel \? NEMOCHONK_LOCAL_EFFORTS : (?:isHy41Model \? HY41_LOCAL_EFFORTS : )?isHy4Model/);
+  assert.match(profile, /isNemoModel \? NEMOCHONK_LOCAL_EFFORTS : (?:isHy41TwoLevel \? HY41_OFFICIAL_LOCAL_EFFORTS : )?(?:isHy41Model \? HY41_LOCAL_EFFORTS : )?isHy4Model/);
   const index = src('server/index.mjs');
   assert.equal(index.split('nemochonkEffortWord(thinkKey)').length, 3, 'the chat and the endpoint turn the menu level into the request the same way');
   assert.match(src('server/agent/llm-shape.mjs'), /nemochonk\|qwen4-35b-a3b/, 'it pins nothing through strata_prefix: its own prefix cache');
@@ -262,7 +262,8 @@ test('the Models panel treats NemoChonk like Ling for the engine and the draftin
   assert.match(models, /\{tr\(!isHy4Selected \|\| isLingSelected \|\| isQ4Selected \? <div className="native-choice__col"><span className="native-choice__label">\{tr\("Computer use"\)\}/, 'Computer use is offered for NemoChonk (owner rule 12-19: tests/nemochonk-reserve.test.mjs)');
   assert.match(models, /isNemoSelected \? \[\.\.\.NEMOCHONK_CONTEXTS\] : null/, 'the context menu goes up to 1M');
   assert.match(src('src/lib/native.ts'), /nemochonk\?:\{tier:'A'\|'B'\|'C'\|null;/);
-  assert.match(src('src/components/EngineWarning.tsx'), /'nemochonk': 'nemochonk'/);
+  assert.match(src('src/components/EngineWarning.tsx'), /!shapeEngineUsable\(native, family\)/);
+  assert.match(src('src/lib/model-pick.ts'), /'nemochonk': 'nemochonk'/);
   assert.match(src('src/lib/own-files-vision.ts'), /family === 'nemochonk'/);
 });
 

@@ -47,13 +47,12 @@ test('watch: without `after` the first snapshot is the past, as before', () => {
   assert.deepEqual(woke, [11]);
 });
 
-test('the bridge hands the watch the last event its turn saw, and keeps every unseen woken reply', () => {
+test('the bridge hands the watch the last event its turn saw', () => {
   const bridge = readFileSync(new URL('../server/agent/agent-bridge.mjs', import.meta.url), 'utf8');
   assert.match(bridge, /armWake\(c, runtime, sessionId, turn\.lastSeq\)/);
   assert.match(bridge, /watchForWake\(\{ gw: runtime\.gw, sessionId, after,/);
-  const store = readFileSync(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
-  assert.match(store, /requestIds\.reduce<Promise<unknown>>\(\(before, requestId\) => before\.then\(\(\) => sendMessage\('', \{ reattach: chatId, requestId, wake: true \}\)\), Promise\.resolve\(\)\)/,
-    'the page takes several woken replies of one chat one after the other');
+  // The actual page and database ordering are exercised in turn-reattach
+  // (boot replay) and bootstrap-hang-0213 (simultaneous live notifications).
 });
 
 function fakeHarnessDir(root) {

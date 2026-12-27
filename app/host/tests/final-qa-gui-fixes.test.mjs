@@ -303,7 +303,12 @@ test('P1-3: Hy4.1-Flash GGUF Vision fetch writes --vision-shard + hy4_vision and
     //    and keeps main strata-engine version (not legacy strata-hy4 0.1.64).
     rmSync(mmprojFile, { force: true });
     writeBaseConfig();
-    const jLoad = await finish(native.operation('load', { model: 'hy4-flash-iq2_ch', vision: 'cpu' }).id);
+    //    A plain load never downloads: without the file it starts without pictures. "Prepare and load" is the one that fetches.
+    const fetchesBefore = fetchCalls.length;
+    const jPlain = await finish(native.operation('load', { model: 'hy4-flash-iq2_ch', vision: 'cpu' }).id);
+    assert.equal(fetchCalls.length, fetchesBefore, jPlain.summary);
+    for (const i of native.state().instances) await native.unload?.(i.id);
+    const jLoad = await finish(native.operation('prepare-load', { model: 'hy4-flash-iq2_ch', vision: 'cpu' }).id);
     assert.equal(jLoad.state, 'done', jLoad.error);
     const loadedCfg = JSON.parse(readFileSync(configPath, 'utf8'));
     assert.equal(hy4VisionShard(loadedCfg), mmprojFile);
@@ -383,6 +388,7 @@ async function loadStoreHarness({ onStream, onBranch, hostChats = {} } = {}) {
           export const api = {
             get: async path => {
               if (path.startsWith('/api/chat/folder')) return { folder: { path: 'C:/proj', name: 'proj', exists: true } };
+              if (path === '/api/model-providers') return { catalog: [], connections: [{ id: 'c1', name: 'Test', models: [{ id: 'm1', name: 'M' }] }] };
               throw new ApiError('offline', 503);
             },
             post: async (path, body) => {
@@ -407,7 +413,7 @@ async function loadStoreHarness({ onStream, onBranch, hostChats = {} } = {}) {
             onFrame({ type: 'start', model: 'm', contextMax: 8192, requestId: 'r' + h().streams.length });
             if (h().onStream) await h().onStream(body);
             onFrame({ type: 'delta', text: 'ok' });
-            onFrame({ type: 'done', tokensIn: 5, tokensOut: 2, durationMs: 10, usageSource: 'reported' });
+            onFrame({ type: 'done', tokensIn: 5, tokensOut: 2, durationMs: 10, usageSource: 'reported', ...(body.message === '/compact' ? { compacted: true } : {}) });
           }
         `,
       }));
@@ -504,6 +510,7 @@ test('P2-5: /time-skip stays pinned to target chat across unloaded ensureSession
     },
   });
   try {
+    await store.refreshModelProviders();
     await store.loadChatsFromHost();
     assert.equal(store.getState().sessions.find(s => s.id === 's_unloaded').unloaded, true);
     store.selectSession('s_unloaded');
@@ -525,11 +532,12 @@ test('P2-5: /time-skip stays pinned to target chat across unloaded ensureSession
 });
 
 test('P2-1 / P2-4 / P2-6: Chat.tsx steer attachment & draft hygiene, macOS windowDrawing hide + fallback note, and visualBrowser.isSessionActive', async () => {
-  // P2-1: Chat.tsx steer clears attachments unconditionally and restores rawDraft only when empty
+  // P2-1: a message sent while the assistant works never takes files along silently, and only the exact text that was sent is cleared,
+  // in the chat it was written in, once it is saved
   const chatSrc = read('src/screens/Chat.tsx');
-  assert.match(chatSrc, /clearChatAttachments\(id\);\s*\n\s*const stillOnTarget = getState\(\)\.activeSession === id;/);
-  assert.match(chatSrc, /stillOnTarget && actions\.getDraft\(\) === rawDraft/);
-  assert.match(chatSrc, /if \(!actions\.getDraft\(\)\) actions\.setDraft\(rawDraft\);/);
+  assert.match(chatSrc, /if \(attachments\?\.length\) \{\s*pushToast\('info', tr\('Wait for the reply to finish before sending files\.'\)\);\s*return;/);
+  assert.match(chatSrc, /composer\.revision\(\) === revision && composer\.getDraft\(\) === rawDraft : readSavedDraft\(actions\.key\) === rawDraft/);
+  assert.match(chatSrc, /if \(!saved\.failed\.some\(f => f\.id === id\)\) acknowledge\(\);/);
 
   // P2-4: Settings.tsx hides Window drawing on macOS ('darwin'), WindowDrawingSetting shows fallback note
   const settingsSrc = read('src/screens/Settings.tsx');

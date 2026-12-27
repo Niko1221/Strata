@@ -40,7 +40,7 @@ import { createHash } from 'node:crypto';
 
 const delay = ms => new Promise(r => setTimeout(r, ms));
 
-export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model = 'scripted-model', serial = false, window = 0, charsPerToken = 0, noCount = false, echoChars = 120 } = {}) {
+export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model = 'scripted-model', serial = false, window = 0, charsPerToken = 0, noCount = false, echoChars = 120, usageFixture = null } = {}) {
   // `echoChars`: how much of a tool result the answer "Tool finished. Result: ..." repeats (whitespace collapsed). The read tool's result starts with the file's
   // absolute path, so a test that needs something from further in the result must raise this above the longest temp path it may run under.
   // `window` + `charsPerToken` make it behave like the engine: every request's prompt is counted (its size over charsPerToken), the usage it
@@ -103,10 +103,12 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     const id = `chatcmpl-${requests.length}`;
     const send = (delta, finish = null, extra = {}) => res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`);
+    // Optional OpenAI usage fields keyed by zero-based request number. Capture before asynchronous streaming.
+    const extraUsage = usageFixture?.[requests.length - 1];
     let promptTokens = counted || 100 + messages.length;
     const finish = (reason, tokens = 10, extra = {}) => {
       send({}, reason, extra);
-      res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: body.model, choices: [], usage: { prompt_tokens: promptTokens, completion_tokens: tokens, total_tokens: promptTokens + tokens } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created: 0, model: body.model, choices: [], usage: { prompt_tokens: promptTokens, completion_tokens: tokens, total_tokens: promptTokens + tokens, ...extraUsage } })}\n\n`);
       res.write('data: [DONE]\n\n'); res.end();
     };
     const toolCall = async (name, call) => {
@@ -258,6 +260,11 @@ export async function startScriptedWorker({ port = 0, chunkDelayMs = 40, model =
     if (name === 'slow') {
       const n = parseInt(args, 10) || 400;
       return say(Array.from({ length: n }, (_, i) => `w${i} `));
+    }
+    if (name === 'disconnect') {
+      send({ role: 'assistant', content: 'Keep this partial answer' });
+      await delay(chunkDelayMs);
+      return res.destroy();
     }
     if (name === 'hang') { send({ role: 'assistant', content: '' }); return; }   // headers sent, then silence: a model server that went quiet
     if (name === 'echo') return say([args]);

@@ -308,7 +308,7 @@ async function rig(t, setup) {
     const frames = [];
     await bridge.runTurn({ chatId, message: `SCRIPT:call ${tool} ${JSON.stringify(args)}`, workspacePath: ws, mode, onFrame: f => {
       frames.push(f);
-      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(() => {});
+      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(() => {});
     } });
     return frames.filter(f => f.type === 'agent-tool').map(f => f.tool);
   };
@@ -409,7 +409,7 @@ test('real browser: the assistant opens a local page in the person\'s Chrome or 
     const frames = [];
     await bridge.runTurn({ chatId, message: `SCRIPT:call ${tool} ${JSON.stringify(args)}`, workspacePath: ws, mode, onFrame: f => {
       frames.push(f);
-      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(() => {});
+      if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(() => {});
     } });
     return frames.filter(f => f.type === 'agent-tool').map(f => f.tool);
   };

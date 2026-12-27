@@ -44,7 +44,8 @@ test('the chat screen uses the reader-driven rule, not the 120 px band', async (
   assert.match(chat, /followAfterScroll\(/);
   assert.match(chat, /onWheel=/);
   // sending a message still brings the reader to it, even from far up
-  assert.match(chat, /pinned\.current \|\| sent/);
+  assert.match(chat, /if \(sent \|\| \(pinned\.current && !page\.newer\)\)\s*scrollToLatest\(\)/);
+  assert.match(chat, /pinned\.current = !page\.newer && followAfterScroll\(/, 'the bottom of an older page is not the latest message');
   // an upward wheel on a transcript that cannot scroll must not switch following off
   assert.match(chat, /wheelLeavesBottom\(e\.deltaY\) && e\.currentTarget\.scrollTop > 0/);
 });

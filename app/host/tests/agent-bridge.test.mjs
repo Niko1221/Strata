@@ -45,7 +45,7 @@ async function rig(t, { connections = [], dataDir } = {}) {
         frames.push(f);
         opts.onFrame?.(f);
         if (answerWith && f.type === 'agent-tool' && f.tool.state === 'proposed') {
-          void bridge.approve({ chatId, callId: f.tool.id, decision: answerWith }).catch(e => frames.push({ type: 'test-error', message: e.message }));
+          void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answerWith }).catch(e => frames.push({ type: 'test-error', message: e.message }));
         }
       },
       signal: opts.signal,
@@ -179,10 +179,10 @@ test('A08 two chats run independently, each with its own session and approval', 
   assert.equal(r.bridge.pendingFor('chat-a08-b').length, 0);
   assert.equal(r.bridge.pendingFor('chat-a08-a').length, 1);
   assert.deepEqual(r.bridge.pendingAll().map(c => c.chatId), ['chat-a08-a'], 'the board lists every chat that waits, and only those');
-  const callId = a.frames.find(f => f.type === 'agent-tool').tool.id;
+  const { id: callId, approvalKey } = a.frames.find(f => f.type === 'agent-tool' && f.tool.state === 'proposed').tool;
   // An approval cannot be answered through the wrong chat.
-  await assert.rejects(r.bridge.approve({ chatId: 'chat-a08-b', callId, decision: 'approve' }), /no longer waiting/);
-  await r.bridge.approve({ chatId: 'chat-a08-a', callId, decision: 'approve' });
+  await assert.rejects(r.bridge.approve({ chatId: 'chat-a08-b', callId, approvalKey, decision: 'approve' }), /no longer waiting/);
+  await r.bridge.approve({ chatId: 'chat-a08-a', callId, approvalKey, decision: 'approve' });
   await a.promise;
   assert.equal(states(a.frames).at(-1), 'done');
   assert.equal(lines(join(r.ws, 'a.txt')), 1);

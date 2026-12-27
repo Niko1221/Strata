@@ -89,7 +89,7 @@ test('P0.2: strata-gate auto-allows read-only visual browser & memory calls and 
   }
   for (const memMut of ['memory_remember', 'memory_forget']) {
     const exec = { name: `mcp__strata-memory__${memMut}`, arguments: { content: 'rule' } };
-    assert.equal(manualDecision(exec), null, 'Manual allows assistant memory bookkeeping');
+    assert.equal(manualDecision(exec)?.kind, 'ask', 'Manual requires consent for each durable change');
     assert.equal(planDecision(exec)?.kind, 'deny', 'Plan refuses mutating saved memory');
   }
 });
@@ -127,7 +127,7 @@ test('P0.3: llm-shape pins Turn-1 root prefix for Qwen agent sessions and withEa
   assert.match(seeded, /\[tools: write ttl_lru\.mjs \(done\)\]/);
 });
 
-test('P1.1: Cognitive Memory Store supports hybrid BM25 + Int8 vector RRF, deduplication, staleness checks, and auto-consolidation', () => {
+test('P1.1: Cognitive Memory Store supports hybrid BM25 + Int8 vector RRF, deduplication, staleness checks, and explicit consent', () => {
   const dir = mkdtempSync(join(tmpdir(), 'strata-p1-mem-'));
   const ws = join(dir, 'project');
   mkdirSync(ws, { recursive: true });
@@ -137,6 +137,7 @@ test('P1.1: Cognitive Memory Store supports hybrid BM25 + Int8 vector RRF, dedup
   const store = createCognitiveMemoryStore({ dataDir: dir });
   try {
     const r1 = store.remember({
+      source: 'user',
       title: 'KV error prefix convention',
       content: 'All key-value store error codes must start with ERR_STRATA_KV_.',
       kind: 'convention',
@@ -146,9 +147,11 @@ test('P1.1: Cognitive Memory Store supports hybrid BM25 + Int8 vector RRF, dedup
     });
     assert.equal(r1.action, 'created');
     assert.equal(r1.memory.stale, false);
+    assert.equal(store.forget({ id: r1.memory.id, workspacePath: join(dir, 'unrelated') }).removed, 0);
 
-    // Near-identical update deduplicates in place
+    // Replace the exact reviewed version in place
     const r2 = store.remember({
+      source: 'user', replaceId: r1.memory.id, expectedUpdate: r1.memory.updatedAt,
       title: 'KV error prefix convention',
       content: 'All key-value store error codes must start with ERR_STRATA_KV_ without exception.',
       kind: 'convention',
@@ -177,7 +180,7 @@ test('P1.1: Cognitive Memory Store supports hybrid BM25 + Int8 vector RRF, dedup
     assert.match(turn1.block, /ERR_STRATA_KV_/);
     assert.match(turn1.block, /Verify: errors\.mjs/);
 
-    // Post-turn auto-consolidator extracts explicit conventions & verified multi-step bugfixes
+    // Neither prose nor verified tool outcomes are permission to persist a rule.
     const autoSaved = store.consolidateTurn({
       userMessage: 'Remember our project convention: test files must end with .spec.mjs.',
       assistantAnswer: 'Fixed eviction order in ttl_lru.mjs and verified 16/16 checks pass.',
@@ -189,10 +192,11 @@ test('P1.1: Cognitive Memory Store supports hybrid BM25 + Int8 vector RRF, dedup
       ],
       workspacePath: ws,
     });
-    assert.equal(autoSaved.length, 2);
-    assert.ok(store.recall({ query: '.spec.mjs', workspacePath: ws }).some(m => m.content.includes('.spec.mjs')));
+    assert.deepEqual(autoSaved, []);
+    assert.ok(!store.recall({ query: '.spec.mjs', workspacePath: ws }).some(m => m.content.includes('.spec.mjs')));
 
-    assert.equal(store.forget({ id: r1.memory.id }).removed, 1);
+    assert.equal(store.forget({ id: r1.memory.id }).removed, 0);
+    assert.equal(store.forget({ id: r1.memory.id, workspacePath: ws }).removed, 1);
   } finally {
     store.close();
     cleanup(dir);
@@ -344,7 +348,7 @@ test('P1.4: real Harness executes strata-memory & workspace_search MCP tools end
       for await (const c of req) raw += c;
       const { name, args } = JSON.parse(raw);
       if (name === 'memory_remember') {
-        const out = memStore.remember({ title: args.title, content: args.content, kind: args.kind ?? 'convention', workspacePath: ws });
+        const out = memStore.remember({ source: 'approved-tool', title: args.title, content: args.content, kind: args.kind ?? 'convention', workspacePath: ws });
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ text: `Saved ${out.memory.id}: ${out.memory.title}` }));
         return;
       }
@@ -378,18 +382,23 @@ test('P1.4: real Harness executes strata-memory & workspace_search MCP tools end
 
   const run = async msg => {
     const frames = [];
-    await bridge.runTurn({ chatId: 'mem-chat', message: msg, workspacePath: ws, mode: 'manual', onFrame: f => frames.push(f) });
+    await bridge.runTurn({ chatId: 'mem-chat', message: msg, workspacePath: ws, mode: 'manual', onFrame: f => {
+      frames.push(f);
+      if (f.tool?.state === 'proposed') void bridge.approve({ chatId: 'mem-chat', callId: f.tool.id, decision: 'approve', approvalKey: f.tool.approvalKey });
+    } });
     assert.equal(frames.at(-1)?.type, 'done');
     return frames.filter(f => f.type === 'agent-tool').map(f => f.tool);
   };
 
-  // Manual mode allows both memory_remember and workspace_search without blocking on an approval card!
+  // Only the durable write requires a one-time approval.
   const rememberCards = await run('SCRIPT:call mcp__strata-memory__memory_remember {"title":"Error prefix","content":"Use ERR_STRATA_KV_"}');
+  assert.ok(rememberCards.some(t => t.state === 'proposed'));
   assert.equal(rememberCards.at(-1)?.state, 'done');
   assert.equal(rememberCards.at(-1)?.verb, 'Saved to memory');
   assert.equal(memStore.list({ workspacePath: ws }).length, 1);
 
   const searchCards = await run('SCRIPT:call mcp__strata-memory__workspace_search {"query":"ERR_STRATA_KV_EMPTY"}');
+  assert.ok(!searchCards.some(t => t.state === 'proposed'));
   assert.equal(searchCards.at(-1)?.state, 'done');
   assert.equal(searchCards.at(-1)?.verb, 'Searched the codebase');
   assert.match(searchCards.at(-1)?.result ?? '', /kv_engine\.mjs/);
@@ -460,7 +469,7 @@ test('P1.5: host HTTP API routes (/api/memory, /api/workspace-search, and intern
   const createdRes = await fetch(`${base}/api/memory`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ title: 'Router prefix', content: 'Router intents return INTENT_<name>.', kind: 'architecture' }),
+    body: JSON.stringify({ confirmed: true, title: 'Router prefix', content: 'Router intents return INTENT_<name>.', kind: 'architecture' }),
   });
   assert.equal(createdRes.status, 201);
   const created = await createdRes.json();

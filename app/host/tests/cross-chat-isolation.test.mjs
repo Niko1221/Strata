@@ -181,8 +181,9 @@ test('simultaneous Chat A (Workspace A) and Chat B (Workspace B) never bleed mem
     // 4. Cognitive memory stored under Chat A / wsA never leaks into Chat B / wsB recall
     const memStore = createCognitiveMemoryStore({ dataDir: join(root, 'data') });
     try {
-      memStore.remember({ title: 'Alpha rule', content: 'ALPHA_SECRET_CONVENTION_42', scope: 'workspace', workspacePath: resA.workspacePath });
-      memStore.remember({ title: 'Beta rule', content: 'BETA_SECRET_CONVENTION_99', scope: 'workspace', workspacePath: resB.workspacePath });
+      assert.throws(() => memStore.remember({ title: 'Unasked', content: 'UNASKED_CONVENTION_1', scope: 'workspace', workspacePath: resA.workspacePath }), /approve/);
+      memStore.remember({ title: 'Alpha rule', content: 'ALPHA_SECRET_CONVENTION_42', scope: 'workspace', workspacePath: resA.workspacePath, source: 'user' });
+      memStore.remember({ title: 'Beta rule', content: 'BETA_SECRET_CONVENTION_99', scope: 'workspace', workspacePath: resB.workspacePath, source: 'user' });
       const hitsA = memStore.recall({ query: 'CONVENTION', workspacePath: resA.workspacePath });
       const hitsB = memStore.recall({ query: 'CONVENTION', workspacePath: resB.workspacePath });
       assert.ok(hitsA.some(m => m.content.includes('ALPHA_SECRET_CONVENTION_42')));

@@ -5,10 +5,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { removeLast, stopFirst } from './helpers/scratch.mjs';
 
 const HOST_DIR = resolve(import.meta.dirname, '..');
 const freePort = () => new Promise(r => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
@@ -20,7 +21,7 @@ async function start(t, { user, home }) {
   delete env.STRATA_WORKSPACE;
   const child = spawn(process.execPath, [join(HOST_DIR, 'server', 'index.mjs')], { cwd: HOST_DIR, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let log = ''; child.stdout.on('data', d => { log += d; }); child.stderr.on('data', d => { log += d; });
-  t.after(async () => {
+  stopFirst(t, async () => {
     if (child.exitCode !== null) return;
     if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }); else child.kill('SIGTERM');
     await new Promise(r => child.once('exit', r));
@@ -38,7 +39,7 @@ async function start(t, { user, home }) {
 const scratch = () => { const dir = mkdtempSync(join(tmpdir(), 'strata-ws-')); const user = join(dir, 'user'); const home = join(dir, 'home'); mkdirSync(user, { recursive: true }); mkdirSync(home, { recursive: true }); return { dir, user, home }; };
 
 test('item 6: with nothing chosen the first workspace is Documents\\Strata, never the app folder', async t => {
-  const s = scratch(); t.after(() => rmSync(s.dir, { recursive: true, force: true }));
+  const s = scratch(); removeLast(t, s.dir);
   const host = await start(t, s);
   const { body } = await host.call('GET', '/api/workspaces');
   const first = body.workspaces[0];
@@ -50,7 +51,7 @@ test('item 6: with nothing chosen the first workspace is Documents\\Strata, neve
 });
 
 test('item 6: a saved first workspace that is the app folder moves to the default; its chats follow through an alias', async t => {
-  const s = scratch(); t.after(() => rmSync(s.dir, { recursive: true, force: true }));
+  const s = scratch(); removeLast(t, s.dir);
   mkdirSync(join(s.home, 'data'), { recursive: true });
   writeFileSync(join(s.home, 'data', 'workspaces.json'), JSON.stringify([{ id: 'root', name: 'host', path: HOST_DIR }, { id: 'ws_a', name: 'Mine', path: s.user }]));
   const host = await start(t, s);
@@ -62,7 +63,7 @@ test('item 6: a saved first workspace that is the app folder moves to the defaul
 });
 
 test('item 6: renaming changes the display name only', async t => {
-  const s = scratch(); t.after(() => rmSync(s.dir, { recursive: true, force: true }));
+  const s = scratch(); removeLast(t, s.dir);
   const host = await start(t, s);
   const before = (await host.call('GET', '/api/workspaces')).body.workspaces[0];
   const done = await host.call('PATCH', '/api/workspaces/root', { name: '  My projects  ' });

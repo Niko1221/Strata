@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readFile } from 'node:fs/promises';
-import { transform } from 'esbuild';
-async function moduleAt(path) { const {code}=await transform(await readFile(new URL(path,import.meta.url),'utf8'),{loader:'ts',format:'esm'}); return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`); }
-const {dialAngle, dialIndex, unwrapAngle, closestStop}=await moduleAt('../src/lib/tuning-controls.ts');
-const {memoryInventory}=await moduleAt('../src/lib/hardware-summary.ts');
+import { loadGpuLib } from './helpers/load-gpu-lib.mjs';
+const {dialAngle, dialIndex, unwrapAngle, closestStop}=await loadGpuLib('tuning-controls');
+const {memoryInventory}=await loadGpuLib('hardware-summary');
 test('circular dial follows an arc, clamps its gap, and accepts approximate entry',()=>{
   assert.equal(dialAngle(0,-100),0); assert.equal(dialAngle(100,0),90);
   assert.equal(dialIndex(-135,4),0); assert.equal(dialIndex(135,4),3);

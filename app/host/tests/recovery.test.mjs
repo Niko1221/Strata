@@ -75,7 +75,8 @@ test('the page reads the mark before the first render, and the chat honours it',
   assert.ok(main.indexOf('startRecovery();') > 0 && main.indexOf('startRecovery();') < main.indexOf('createRoot(el).render'));
   const chat = readFileSync(resolve(root, 'src/screens/Chat.tsx'), 'utf8');
   assert.match(chat, /setSelectedPreview\(session && previewsDeferred\(session\.id\) \|\|/);
-  assert.match(chat, /function openPreview\(item: PreviewArtifact\) \{\s*endPreviewDeferral\(\);/);
+  const openPreview = chat.slice(chat.indexOf('function openPreview(item: PreviewArtifact)'), chat.indexOf('const replyWasStreaming'));
+  assert.match(openPreview, /getState\(\)\.activeSession\) \{[\s\S]*?return;\s*\}\s*endPreviewDeferral\(\);/);
   assert.match(chat, /function selectPreview\(id: string\) \{\s*endPreviewDeferral\(\);/);
 });
 

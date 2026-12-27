@@ -176,3 +176,31 @@ test('an opted-in plan pauses and can retry when the model claims completion wit
     assert.equal((await r.bridge.goalState(chat)).phase, 'paused');
   }
 });
+
+test('a lost queue acknowledgement keeps both IDs for review and never announces delivery or submits the next item', { skip }, async t => {
+  const r = await rig(t);
+  await r.bridge.planCommand({ ...r.base('uncertain'), line: 'SCRIPT:planreply' });
+  const plan = r.bridge.planState('uncertain');
+  const gateway = r.bridge._debug().rt.gw;
+  const rpc = gateway.rpc.bind(gateway);
+  let attempts = 0;
+  gateway.rpc = (endpoint, payload, ...rest) => {
+    if (endpoint === 'session/prompt' && payload?.request?.requestId?.startsWith('queued-')) {
+      attempts++;
+      return Promise.reject(new Error('Lost acknowledgement'));
+    }
+    return rpc(endpoint, payload, ...rest);
+  };
+  const out=[], ids=[];
+  await r.bridge.planGoal({ ...r.base('uncertain', f => {
+    out.push(f);
+    if (f.type === 'plan-step' && f.state === 'running' && !ids.length) {
+      for(let i=0;i<2;++i) ids.push(r.bridge.queueMessage({chatId:'uncertain',text:'Same task'}).message.id);
+    }
+  }), planId: plan.id });
+  assert.equal(attempts,1);
+  assert.equal(out.some(f => f.type==='queued-message' && f.state==='delivered'),false);
+  const releases=out.filter(f=>f.type==='queued-release');
+  assert.equal(releases[0].uncertain,true);
+  assert.deepEqual(releases.flatMap(f=>f.messages.map(m=>m.id)),ids);
+});

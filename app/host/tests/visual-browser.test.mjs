@@ -152,6 +152,9 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
     });
     assert.match(opened.text, /@e1 button "Run Action"/);
     assert.ok(events.some(e => e.active === true && e.frame?.startsWith('data:image/jpeg;base64,')));
+    assert.ok(!events.some(e => e.frame && e.url === 'about:blank'), 'browser startup never publishes the blank tab');
+    assert.ok(events.every(e => e.openedAt > 0 && e.openedAt === events[0].openedAt && e.openedAt <= e.updatedAt));
+    assert.equal(events[0].frame, undefined, 'show the themed startup state before the first navigation');
 
     const audited = await executeVisualBrowserTool(manager, {
       sessionId: 's_test_vb',
@@ -167,6 +170,9 @@ test('headless CDP visual browser opens staged HTML, snapshots @eN refs, glides 
     });
     assert.match(clicked.text, /Clicked!/, 'DOM updated after CDP mouse click on @e1');
     assert.ok(events.some(e => e.cursor?.visible === true && e.cursor?.label?.includes('@e1')));
+    const view = manager.getState('s_test_vb');
+    assert.equal(view.cursor.label, 'Clicked "Run Action"');
+    assert.equal(view.steps.at(-1).detail, '@e1', 'raw element reference remains in step details');
   } finally {
     await manager.close();
     await new Promise(r => server.close(r));

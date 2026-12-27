@@ -50,6 +50,7 @@ function rig({ preset = MANUAL_PRESET, answers = ['allowed-once'], config = {} }
   const handlers = [];
   const sessions = new Map();
   const asked = [];
+  let sessionEvent;
   let policy = new Map();
   const ctx = {
     sessions: { get: id => sessions.get(id) },
@@ -58,7 +59,10 @@ function rig({ preset = MANUAL_PRESET, answers = ['allowed-once'], config = {} }
       overrideOf: session => policy.get(session.id) ?? null,
       request: async req => { asked.push(req.reason); await new Promise(r => setTimeout(r, 5)); return answers[Math.min(asked.length - 1, answers.length - 1)]; },
     },
-    on: (event, handler) => { if (event === 'tools/pre-execute') handlers.push(handler); },
+    on: (event, handler) => {
+      if (event === 'tools/pre-execute') handlers.push(handler);
+      if (event === 'session/event') sessionEvent = handler;
+    },
     inject: () => {},
   };
   apply(ctx, config);
@@ -68,8 +72,22 @@ function rig({ preset = MANUAL_PRESET, answers = ['allowed-once'], config = {} }
     const result = await handlers[0]({ ...exec, callId: `c${++n}${Math.random()}`, agent: { session: sessionObj } }, async () => ({ kind: 'allow' }));
     return result;
   };
-  return { ctx, session, call, asked };
+  return { ctx, session, call, asked, sessionEvent };
 }
+
+test('switching through Plan revokes pending and previous Manual web grants', async () => {
+  const r = rig();
+  const chat = r.session('permissions');
+  const throughPlan = () => r.sessionEvent(chat, { type: 'permission/preset', data: { preset: PLAN_PRESET } });
+  const before = r.call(chat, SEARCH);
+  throughPlan();
+  assert.equal((await before).kind, 'deny');
+  assert.equal((await r.call(chat, SEARCH)).kind, 'allow');
+  assert.equal(r.asked.length, 2, 'a pending answer from before Plan cannot grant access');
+  throughPlan();
+  assert.equal((await r.call(chat, SEARCH)).kind, 'allow');
+  assert.equal(r.asked.length, 3, 'a previous grant is revoked');
+});
 
 test('Manual: the first search asks, Approve lets the rest of that chat search and open pages without asking again', async () => {
   const r = rig({ config: { web: { provider: 'DuckDuckGo' } } });
@@ -198,7 +216,7 @@ async function bridgeRig(t) {
     return bridge.runTurn({
       chatId, message, workspacePath: ws, mode, onFrame: f => {
         frames.push(f);
-        if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(() => {});
+        if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(() => {});
       },
     }).then(() => frames);
   };
@@ -217,7 +235,7 @@ test('real Harness, Manual: the first search shows the Approve/Deny card with th
     chatId: 'w1', message: CALL, workspacePath: r.ws, mode: 'manual',
     onFrame: f => {
       frames.push(f);
-      if (f.type === 'agent-tool' && f.tool.state === 'proposed') { asked.push(f.tool.effect); void bridge.approve({ chatId: 'w1', callId: f.tool.id, decision: 'approve' }).catch(() => {}); }
+      if (f.type === 'agent-tool' && f.tool.state === 'proposed') { asked.push(f.tool.effect); void bridge.approve({ chatId: 'w1', callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: 'approve' }).catch(() => {}); }
     },
   });
   assert.equal(asked.length, 1);

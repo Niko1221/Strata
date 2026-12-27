@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { createControl } from '../server/control-runtime.mjs';
+import { removeDir, removeLast, stopChild, stopFirst } from './helpers/scratch.mjs';
 
 /**
  * The host's side of "closing always ends what this app started":
@@ -49,7 +50,7 @@ async function startHost(extraEnv = {}, spawnOptions = {}) {
   let up = false;
   for (let i = 0; i < 120 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
   assert.ok(up, 'host started');
-  return { host, port, home, done: () => rm(home, { recursive: true, force: true }) };
+  return { host, port, home, done: async () => { await stopChild(host); await removeDir(home); } };
 }
 
 test('SIGTERM and SIGHUP end the host through the clean shutdown (exit 0)', { skip: process.platform === 'win32' && 'Windows has no SIGTERM/SIGHUP to send' }, async t => {
@@ -67,7 +68,7 @@ test('SIGTERM and SIGHUP end the host through the clean shutdown (exit 0)', { sk
 test('Started by the shell (STRATA_EXIT_WITH_PARENT=1), the host leaves when its parent is killed', async t => {
   // a stand-in shell: it starts the host and then waits to be killed hard
   const home = await mkdtemp(join(tmpdir(), 'strata-host-parent-'));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  removeLast(t, home);
   const port = await freePort();
   const shell = spawn(process.execPath, ['-e', `
     const {spawn}=require('node:child_process');
@@ -76,7 +77,7 @@ test('Started by the shell (STRATA_EXIT_WITH_PARENT=1), the host leaves when its
     setInterval(()=>{},1000);
   `], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] });
   const hostPid = await new Promise(r => shell.stdout.once('data', c => r(Number(String(c).trim()))));
-  t.after(() => { try { process.kill(hostPid, 'SIGKILL'); } catch { /* gone */ } shell.kill('SIGKILL'); });
+  stopFirst(t, () => { try { process.kill(hostPid, 'SIGKILL'); } catch { /* gone */ } shell.kill('SIGKILL'); });
   let up = false;
   for (let i = 0; i < 120 && !up; i++) { try { up = (await fetch(`http://127.0.0.1:${port}/api/health`)).ok; } catch { await delay(100); } }
   assert.ok(up, 'host started');
@@ -91,7 +92,6 @@ test('Started by the shell (STRATA_EXIT_WITH_PARENT=1), the host leaves when its
 test('Without STRATA_EXIT_WITH_PARENT a host started from a source checkout does not follow its parent', async t => {
   const h = await startHost();
   t.after(h.done);
-  t.after(() => h.host.kill('SIGKILL'));
   await delay(2500);
   assert.equal(alive(h.host.pid), true);
 });

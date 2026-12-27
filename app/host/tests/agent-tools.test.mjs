@@ -126,7 +126,7 @@ async function rig(t) {
       chatId, message, workspacePath: ws, mode,
       onFrame: f => {
         frames.push(f);
-        if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, decision: answer }).catch(e => frames.push({ type: 'test-error', message: e.message }));
+        if (answer && f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId, callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: answer }).catch(e => frames.push({ type: 'test-error', message: e.message }));
       },
     });
     return frames;
@@ -151,7 +151,17 @@ test('the agent is offered exactly these tools: everything useful including web 
   const r = await rig(t);
   await r.run('inv', 'SCRIPT:echo hi');
   const offered = [...r.worker.requests].reverse().find(q => q.toolNames.length)?.toolNames.sort();
-  assert.deepEqual(offered, ['ask_user_question', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'interrupt_agent', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'present', SHELL, 'read', 'read_image', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'web_fetch', 'web_search', 'workflow', 'working_directory', 'write'].sort());
+  const all = ['ask_user_question', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'interrupt_agent', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'present', SHELL, 'read', 'read_image', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'web_fetch', 'web_search', 'workflow', 'working_directory', 'write','result_range'];
+  const optimized = resolveHarness({ env: process.env }).strata?.capabilities.includes('local-efficiency') && process.env.STRATA_AGENT_EFFICIENCY !== '0';
+  if (optimized) {
+    const discoverable = ['workflow','subagent_fork','list_agents','interrupt_agent','send_message'];
+    const expected = all.filter(t=>!discoverable.includes(t)).concat('find_tools','read_batch');
+    assert.deepEqual(offered, expected.sort());
+    for (const name of discoverable) {
+      await r.call('inv','find_tools',{query:name});
+      assert.ok(r.worker.requests.at(-1).toolNames.includes(name), name+' can be enabled by name');
+    }
+  } else assert.deepEqual(offered, all.sort());
   assert.ok(!offered.some(n => n.startsWith('schedule_')) && offered.includes('web_search') && offered.includes('ask_user_question') && !offered.includes('exit_plan_mode'));
 });
 
@@ -259,7 +269,7 @@ test('a tool server set up for the model is connected to the agent: its tools ar
   const manual = [];
   await bridge.runTurn({
     chatId: 'mcp-manual', message: `SCRIPT:call mcp__demo__shout ${JSON.stringify({ text: 'ask me' })}`, workspacePath: ws, mode: 'manual',
-    onFrame: f => { manual.push(f); if (f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId: 'mcp-manual', callId: f.tool.id, decision: 'approve' }); },
+    onFrame: f => { manual.push(f); if (f.type === 'agent-tool' && f.tool.state === 'proposed') void bridge.approve({ chatId: 'mcp-manual', callId: f.tool.id, approvalKey: f.tool.approvalKey, decision: 'approve' }); },
   });
   assert.deepEqual(cards(manual).map(c => c.state), ['running', 'proposed', 'running', 'done']);
   assert.match(cards(manual)[1].effect, /Use the connected tool demo \/ shout/);
