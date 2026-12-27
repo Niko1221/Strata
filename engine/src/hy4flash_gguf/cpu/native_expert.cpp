@@ -3,10 +3,13 @@
 #include "strata/hy4flash_gguf/cpu/native_expert.hpp"
 
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "cpu/fused_gu_cpu.hpp"
+#include "cpu/neon_iq2s_q2k.hpp"
 
 #include "own/swiglu_math.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 namespace strata::hy4_flash::cpu {
@@ -86,16 +89,64 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) { rows::best().quant(x, f.n_embd, dst); }
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) { rows::best().quant(h, f.n_ff, dst); }
 
+bool native_gu_quant_supported(const NativeFmt& f) noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_FUSED_CPU_GU");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (!on || (f.n_ff % 32) != 0) return false;
+#if defined(STRATA_OWN_ROWS_X86)
+    return fused_v2::has_fused_simd(f.gu_type) && fused_v2::has_fused_simd(f.effective_up_type());
+#elif defined(STRATA_OWN_ROWS_ARM64)
+    return neon_v2::neon_ext_compiled();
+#else
+    return false;
+#endif
+}
+
+void native_gu_quant_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                          void* const* hq, int r0, int r1) {
+    if (r1 <= r0 || nt <= 0) return;
+    const size_t up_row = f.effective_up_row();
+    const uint8_t* gate = f.gate_data ? f.gate_data : blob;
+    const uint8_t* up = f.up_data ? f.up_data : blob + f.up_off;
+#if defined(STRATA_OWN_ROWS_X86)
+    if (fused_v2::has_fused_simd(f.gu_type) && fused_v2::has_fused_simd(f.effective_up_type())) {
+        fused_v2::fused_gu_swiglu_quant_rows(f.gu_type, gate, f.gu_row, f.effective_up_type(), up, up_row,
+                                             f.n_embd, f.swiglu_clamp, act, nt, r0, r1, hq, nullptr);
+        return;
+    }
+#elif defined(STRATA_OWN_ROWS_ARM64)
+    if (neon_v2::neon_ext_compiled()) {
+        neon_v2::neon_fused_gu_swiglu_quant_rows(f.gu_type, gate, f.gu_row, f.effective_up_type(), up, up_row,
+                                                 f.n_embd, f.swiglu_clamp, act, nt, r0, r1, hq, nullptr);
+        return;
+    }
+#endif
+    (void) hq;
+}
+
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1) {
     if (r1 <= r0 || nt <= 0) return;
+    const size_t up_row = f.effective_up_row();
+    const uint8_t* gate = f.gate_data ? f.gate_data : blob;
+    const uint8_t* up = f.up_data ? f.up_data : blob + f.up_off;
+#if defined(STRATA_OWN_ROWS_X86)
+    static const bool fused_on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_FUSED_CPU_GU");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (fused_on && fused_v2::has_fused_simd(f.gu_type) && fused_v2::has_fused_simd(f.effective_up_type())) {
+        fused_v2::fused_gu_swiglu_rows(f.gu_type, gate, f.gu_row, f.effective_up_type(), up, up_row,
+                                       f.n_embd, f.swiglu_clamp, act, nt, r0, r1, ff);
+        return;
+    }
+#endif
     const rows::Kernels& k = rows::best();
     const rows::DotRowsFn gate_dot = k.for_type(f.gu_type);
     const rows::DotRowsFn up_dot = k.for_type(f.effective_up_type());
     if (!gate_dot || !up_dot) return;
-    const size_t up_row = f.effective_up_row();
-    const uint8_t* gate = f.gate_data ? f.gate_data : blob;
-    const uint8_t* up = f.up_data ? f.up_data : blob + f.up_off;
     // one buffer pair per thread: row r of token t lives at [t][r], so the kernels' absolute row index needs no offset
     thread_local float g[rows::kMaxTokens][kNativeFfMax], u[rows::kMaxTokens][kNativeFfMax];
     for (int t0 = 0; t0 < nt; t0 += rows::kMaxTokens) {
@@ -116,8 +167,18 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
                       int r1) {
     if (r1 <= r0 || nt <= 0) return;
-    const rows::DotRowsFn dot = rows::best().for_type(f.d_type);
     const uint8_t* down = f.down_data ? f.down_data : blob + f.down_off;
+#if defined(STRATA_OWN_ROWS_X86)
+    static const bool fused_on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_FUSED_CPU_GU");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (fused_on && fused_v2::has_fused_simd(f.d_type)) {
+        fused_v2::fused_down_rows(f.d_type, down, f.d_row, f.n_ff, hq, nt, r0, r1, out);
+        return;
+    }
+#endif
+    const rows::DotRowsFn dot = rows::best().for_type(f.d_type);
     dot(down, f.d_row, f.n_ff, hq, nt, r0, r1, out);
 }
 

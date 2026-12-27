@@ -7,6 +7,7 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,10 @@
 namespace strata::hy4_flash {
 
 namespace {
+
+std::atomic<std::uint64_t> g_sam128k_queries{0};
+std::atomic<std::uint64_t> g_sam128k_hits{0};
+std::atomic<std::uint64_t> g_cost_learner_rounds{0};
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -110,7 +115,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const char* e = std::getenv("STRATA_HY4_FLASH_SUFFIX_DRAFT");
         return e != nullptr && std::atoi(e) != 0;
     }();
-    const int max_allowed_k = have_dfly_req ? DflyDrafter::kMaxK : SuffixLookupDrafter::kMaxDraftTokens;
+    const int max_allowed_k = have_dfly_req ? DflyDrafter::kMaxK : SuffixSamDrafter::kMaxDraftTokens;
     if (req.k_max < 1 || req.k_max > max_allowed_k) {
         err = "dfly: k_max must be 1.." + std::to_string(max_allowed_k);
         return DflyFinish::error;
@@ -268,6 +273,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     if (have_dfly && !dfly_context_from_capture(rt.tail, 0, layers, ctx, err)) return fail("dfly: " + err);
     if (use_suffix) {
         rt.suffix.reset();
+        rt.suffix.set_prompt_len(prompt.size());
         // Plan 2 E4: seed optional OpenAI prediction tokens BEFORE prompt tokens.
         if (req.prediction != nullptr && !req.prediction->empty())
             rt.suffix.seed_prediction(req.prediction->data(), req.prediction->size());
@@ -275,7 +281,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     }
 
     const auto t_dec = std::chrono::steady_clock::now();
-    int32_t draft[SuffixLookupDrafter::kMaxDraftTokens];
+    int32_t draft[SuffixSamDrafter::kMaxDraftTokens];
     float conf[DflyDrafter::kMaxK];
     long round_index = 0;
     // Plan 3 S11: cap draft width when SSD expert store is actively reading from SSD.
@@ -291,7 +297,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     const int copy_max = [] (int req_max) {
         const char* e = std::getenv("STRATA_HY4_FLASH_COPY_WINDOW_MAX");
         const int v = e ? std::atoi(e) : req_max;
-        return std::clamp(v, 1, SuffixLookupDrafter::kMaxDraftTokens);
+        return std::clamp(v, 1, SuffixSamDrafter::kMaxDraftTokens);
     }(req.suffix_copy_max);
     for (;;) {
         if (req.should_stop && req.should_stop()) { st.decode_ms = ms_since(t_dec); return DflyFinish::cancel; }
@@ -354,12 +360,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             int max_total = std::min(remaining - 1, have_dfly ? std::max(DflyDrafter::kMaxK, copy_max) : copy_max);
             if (ssd_active) max_total = std::min(max_total, 2);
             if (kv == 0) {
-                // Standalone zero-VRAM suffix proposal (or DFly paused/gated to 0!).
+                // Standalone zero-VRAM 128K Suffix-SAM proposal (or DFly paused/gated to 0!).
                 // When DFly is active, require a strong verbatim match (>= 8 tokens) so short trigram hits
                 // in novel prose never override DFly's confidence gate or inflate offload verify windows.
+                g_sam128k_queries.fetch_add(1, std::memory_order_relaxed);
                 const int got = rt.suffix.propose(max_total, draft);
                 const int mlen = rt.suffix.last_match();
                 if (got > 0 && (!have_dfly || mlen >= 8)) {
+                    g_sam128k_hits.fetch_add(1, std::memory_order_relaxed);
                     int legal = got;
                     if (have_dfly && offload_verify && mlen < 16)
                         legal = std::min(legal, DflyDrafter::kMaxK);
@@ -371,13 +379,15 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                     suffix_k = legal;
                 }
             } else if (kv < max_total) {
-                // Chain suffix continuation right after DFly2.1's chosen prefix (E2).
+                // Chain 128K Suffix-SAM continuation right after DFly2.1's chosen prefix (E2).
                 // Require mlen >= 8 to eliminate false-positive 4-gram chaining on novel prose while
                 // preserving long-context / code verbatim copy bursts; on partial-VRAM offload, stay
                 // inside the single 8-row GPU verify window unless mlen >= 16.
+                g_sam128k_queries.fetch_add(1, std::memory_order_relaxed);
                 int mlen = 0;
                 const int got = rt.suffix.propose_after(draft, kv, max_total - kv, draft + kv, &mlen);
                 if (got > 0 && mlen >= 8) {
+                    g_sam128k_hits.fetch_add(1, std::memory_order_relaxed);
                     int take = got;
                     if (offload_verify && mlen < 16)
                         take = std::min(take, std::max(0, DflyDrafter::kMaxK - kv));
@@ -504,6 +514,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             }
             if (!out.empty()) rt.suffix.append(out.data(), out.size());
         }
+        // Feed per-context-bucket trimmed-mean CostLearner (Stage W2) for every verified round.
+        {
+            const int cbucket = context_cost_bucket(a);
+            const double busy_age_s = ms_since(t_dec) * 1e-3;
+            const double verify_only_ms = std::max(0.01, round_ms - propose_ms);
+            rt.cost_learner.add(cbucket, std::max(1, kv + 1), verify_only_ms, busy_age_s);
+            g_cost_learner_rounds.fetch_add(1, std::memory_order_relaxed);
+        }
         // Only a round that ran what the confidence window chose teaches it.
         if (have_dfly && req.window == DflyWindow::confidence && dfly_k > 0 && !fell_back &&
             kseq.ks.empty() && kvseq.ks.empty() && suffix_k == 0)
@@ -587,6 +605,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return fin;
         }
     }
+}
+
+DflyV2Telemetry dfly_v2_telemetry() noexcept {
+    DflyV2Telemetry t{};
+    t.sam128k_queries = g_sam128k_queries.load(std::memory_order_relaxed);
+    t.sam128k_hits = g_sam128k_hits.load(std::memory_order_relaxed);
+    t.cost_learner_rounds = g_cost_learner_rounds.load(std::memory_order_relaxed);
+    return t;
 }
 
 }  // namespace strata::hy4_flash

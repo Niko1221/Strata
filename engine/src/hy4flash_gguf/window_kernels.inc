@@ -151,7 +151,8 @@ static void window_experts_collect_group(WindowMailbox* mailbox, int32_t* dev_in
                                          const WindowExperts& d, const LatentMoeWeights& w,
                                          void* xq, float* gate, float* up, void* hq,
                                          int dim, int ff, int nt_grp, int stage_width,
-                                         float clamp, void* stream) {
+                                         float clamp, void* stream,
+                                         const own::VerifyDedupPlan* dedup_plan = nullptr) {
     const int n = nt_grp * kWindowTopK;
     const int batches = (n + stage_width - 1) / stage_width;
     auto s = static_cast<cudaStream_t>(stream);
@@ -170,6 +171,17 @@ static void window_experts_collect_group(WindowMailbox* mailbox, int32_t* dev_in
         if (ph && !skip_idle_miss) window_wait_k<<<1, 32, 0, s>>>(mailbox, ph - 1);
         if (ph) { s = conditional.begin(s, index, n); stream = s; }
         if (ph && skip_idle_miss) window_wait_k<<<1, 32, 0, s>>>(mailbox, ph - 1);
+        if (dedup_plan != nullptr) {
+            // Stage W2 verify_dedup_v2: single weight read across colliding verify tokens, ZERO window_repeat_k,
+            // skips negative slots and exits cycle-1 on empty phases across ALL SM arches (sm_61..sm_121)!
+            own::verify_dedup_moe_run(
+                w.gate_exps_type, w.up_exps_type, w.down_exps_type,
+                d.gate, d.gate_stride, d.up, d.up_stride, d.down, d.down_stride,
+                xq, index, nt_grp, kWindowTopK, dim, ff, clamp, hq, parts_out, *dedup_plan, stream);
+            conditional.finish(); s = main; stream = main;
+            if (ph) window_consumed_k<<<1, 32, 0, s>>>(mailbox, ph - 1);
+            continue;
+        }
         if (compact_rows && ph) {
             for (int t = 0; t < nt_grp; ++t) {
                 const int off = t * kWindowTopK;
@@ -240,15 +252,44 @@ void window_experts(const float* input, float* parts, const LatentMoeWeights& w,
     void* xq = take(n * xb);
     void* hq = take(n * hb);
 
+    static const bool vdedup_on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_VERIFY_DEDUP_V2");
+        return !e || std::atoi(e) != 0;
+    }();
+    static const bool compact_rows_env = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS");
+        return e && std::atoi(e) != 0;
+    }();
+    const bool use_vdedup = vdedup_on && !compact_rows_env && nt >= 2 && nt <= 8 &&
+                            n <= own::kVerifyDedupMaxEntries && (ff % 32) == 0 &&
+                            w.gate_exps_type == w.up_exps_type &&
+                            own::verify_dedup_supported(w.gate_exps_type) &&
+                            own::verify_dedup_supported(w.down_exps_type);
+
     const int mid = d.stagger_mid;
     if (mid > 0 && mid < nt && d.mailbox_b != nullptr && d.index_b != nullptr) {
         // Issue BOTH groups' CPU inputs immediately so the 2-deep host CPU/DMA queue overlaps
         // Group B's misses while the GPU computes Group A.
         if (d.cpu_input) window_cpu_input_k<<<1, 256, 0, s>>>(d.mailbox, input, d.cpu_input, mid * dim);
         if (d.cpu_input_b) window_cpu_input_k<<<1, 256, 0, s>>>(d.mailbox_b, input + (std::size_t) mid * dim, d.cpu_input_b, (nt - mid) * dim);
+        const int n_a = mid * kWindowTopK;
+        if (use_vdedup) {
+            own::quantize_act(input, xq, dim, nt, stream);
+            const std::size_t pbytes_a = own::verify_dedup_plan_bytes(n_a);
+            const auto plan_a = own::make_verify_dedup_plan(x, n_a);
+            const auto plan_b = own::make_verify_dedup_plan(reinterpret_cast<char*>(x) + pbytes_a, n - n_a);
+            window_experts_collect_group(d.mailbox, d.index, d.cpu_parts, parts, d, w,
+                                         xq, gate, up, hq, dim, ff, mid, kWindowStage / 2, clamp, stream, &plan_a);
+            window_experts_collect_group(d.mailbox_b, d.index_b, d.cpu_parts_b, parts + (std::size_t) n_a * dim, d, w,
+                                         (char*) xq + (std::size_t) mid * xb,
+                                         gate + (std::size_t) n_a * ff,
+                                         up + (std::size_t) n_a * ff,
+                                         (char*) hq + (std::size_t) n_a * hb,
+                                         dim, ff, nt - mid, kWindowStage / 2, clamp, stream, &plan_b);
+            return;
+        }
         window_repeat_k<<<grid_for((long long) n * dim), kBlock, 0, s>>>(input, x, dim, n);
         own::quantize_act(x, xq, dim, n, stream);
-        const int n_a = mid * kWindowTopK;
         window_experts_collect_group(d.mailbox, d.index, d.cpu_parts, parts, d, w,
                                      xq, gate, up, hq, dim, ff, mid, kWindowStage / 2, clamp, stream);
         window_experts_collect_group(d.mailbox_b, d.index_b, d.cpu_parts_b, parts + (std::size_t) n_a * dim, d, w,
@@ -261,6 +302,13 @@ void window_experts(const float* input, float* parts, const LatentMoeWeights& w,
     }
 
     if (d.cpu_input) window_cpu_input_k<<<1, 256, 0, s>>>(d.mailbox, input, d.cpu_input, nt * dim);
+    if (use_vdedup) {
+        own::quantize_act(input, xq, dim, nt, stream);
+        const auto plan = own::make_verify_dedup_plan(x, n);
+        window_experts_collect_group(d.mailbox, d.index, d.cpu_parts, parts, d, w,
+                                     xq, gate, up, hq, dim, ff, nt, kWindowStage, clamp, stream, &plan);
+        return;
+    }
     window_repeat_k<<<grid_for((long long) n * dim), kBlock, 0, s>>>(input, x, dim, n);
     own::quantize_act(x, xq, dim, n, stream);
     window_experts_collect_group(d.mailbox, d.index, d.cpu_parts, parts, d, w,

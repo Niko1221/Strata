@@ -5,6 +5,8 @@
 // header's comment must be executed as written, so that every tier gives the same bits.  Every fused multiply-add the
 // contract names is an explicit std::fmaf.
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "cpu/fused_gu_cpu.hpp"
+#include "cpu/neon_iq2s_q2k.hpp"
 
 #include "own/act_format.hpp"
 #define GGML_COMMON_IMPL_CPP
@@ -934,7 +936,15 @@ DotRowsFn Kernels::for_type(int type) const noexcept {
         case kTypeQ3_K:    return q3k ? q3k : g_scalar.q3k;
         case kTypeIQ2_XXS: return iq2_xxs ? iq2_xxs : g_scalar.iq2_xxs;
         case kTypeIQ3_XXS: return iq3_xxs ? iq3_xxs : g_scalar.iq3_xxs;
-        case kTypeIQ4_NL:  return iq4_nl_rows_scalar;
+        case kTypeIQ4_NL:
+#if defined(STRATA_OWN_ROWS_X86)
+            if (tier != Tier::Scalar && iq_simd_enabled()) return fused_v2::iq4_nl_rows_x86;
+#elif defined(STRATA_OWN_ROWS_ARM64)
+            if (tier == Tier::Neon && iq_simd_enabled()) {
+                if (DotRowsFn nfn = neon_v2::neon_ext_for_type(type)) return nfn;
+            }
+#endif
+            return iq4_nl_rows_scalar;
         case kTypeQ2_K:
         case kTypeQ5_K:
         case kTypeIQ2_XS:
@@ -944,6 +954,11 @@ DotRowsFn Kernels::for_type(int type) const noexcept {
         case kTypeMXFP4:
         case kTypeNVFP4:
         case kTypeQ1_0: {
+#if defined(STRATA_OWN_ROWS_ARM64)
+            if (tier == Tier::Neon && iq_simd_enabled()) {
+                if (DotRowsFn nfn = neon_v2::neon_ext_for_type(type)) return nfn;
+            }
+#endif
             DotRowsFn fn = for_type_tier(type);
             return (tier == Tier::Scalar || (iq_simd_enabled() && fn != nullptr)) ? fn : g_scalar.for_type_tier(type);
         }

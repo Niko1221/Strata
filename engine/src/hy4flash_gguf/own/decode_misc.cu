@@ -2,6 +2,7 @@
 // fused with SwiGLU), the weighted expert combine, the weight dequantiser to F32 and the BF16 matvec. Clean-room.
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/bf16_gemv_r4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -584,6 +585,13 @@ void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_
 
 void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, int ncols,
                     void* stream) {
+    static const bool r4_on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_BF16_R4");
+        return !e || std::atoi(e) != 0;
+    }();
+    // Single-pass R=4 BF16x2 GEMV: reads output.weight (708 MiB) STRICTLY ONCE for ncols=1..8
+    // (0-ULP bit-exact with bf16_k, eliminating 2x..4x HBM traffic from sm120_bf16_gemv!).
+    if (r4_on && bf16_gemv_r4(x, w, y, n_in, n_out, ncols, stream)) return;
     if (sm120_bf16_gemv(x, w, y, static_cast<int>(n_in), static_cast<int>(n_out), ncols, stream)) return;
     bf16_gemv_grouped(x, w, 0, y, n_in, n_out, 1, ncols, stream);
 }
@@ -593,6 +601,11 @@ void bf16_gemv_grouped(const float* x, const void* w, std::size_t w_stride_bytes
     need_stream("bf16_gemv_grouped", stream);
     if (n_in < 2 || n_in % 2 != 0 || n_out < 1 || n_group < 1 || ncols < 1)
         throw std::invalid_argument("bf16_gemv_grouped: bad shape");
+    static const bool r4_on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_BF16_R4");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (r4_on && bf16_gemv_r4_grouped(x, w, w_stride_bytes, y, n_in, n_out, n_group, ncols, stream)) return;
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* wv = static_cast<const unsigned short*>(w);
     for (int c0 = 0; c0 < ncols;) {

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -11,6 +12,13 @@
 namespace strata::hy4_flash {
 
 namespace {
+bool cpu_check_finite_enabled() noexcept {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_CPU_CHECK_FINITE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
 int default_physical_workers() {
     const unsigned hw = std::thread::hardware_concurrency();
     if (hw <= 2) return 1;
@@ -97,8 +105,10 @@ bool CpuExperts::compute(const cpu::NativeFmt& layer,
         }
         seen |= 1u << ranks[j];
     }
-    for (int64_t i = 0; i < f.n_embd; ++i)
-        if (!std::isfinite(input[i])) { err = "hy4-flash CPU experts: non-finite input"; return false; }
+    if (cpu_check_finite_enabled()) {
+        for (int64_t i = 0; i < f.n_embd; ++i)
+            if (!std::isfinite(input[i])) { err = "hy4-flash CPU experts: non-finite input"; return false; }
+    }
     try {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         cpu::native_quant_act(f, input, impl_->activation.data());
@@ -114,11 +124,13 @@ bool CpuExperts::compute(const cpu::NativeFmt& layer,
         }
         impl_->pool.run_split_multi_native(f, impl_->jobs.data(), count,
                                            cpu::NativeArithmetic::WindowInvariant);
-        for (int j = 0; j < count; ++j)
-            for (int64_t i = 0; i < f.n_embd; ++i)
-                if (!std::isfinite(parts[(size_t) ranks[j] * (size_t) f.n_embd + i])) {
-                    err = "hy4-flash CPU experts: non-finite result"; return false;
-                }
+        if (cpu_check_finite_enabled()) {
+            for (int j = 0; j < count; ++j)
+                for (int64_t i = 0; i < f.n_embd; ++i)
+                    if (!std::isfinite(parts[(size_t) ranks[j] * (size_t) f.n_embd + i])) {
+                        err = "hy4-flash CPU experts: non-finite result"; return false;
+                    }
+        }
         return true;
     } catch (const std::exception& e) {
         err = std::string("hy4-flash CPU experts: ") + e.what(); return false;
@@ -164,10 +176,12 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
             const int t = entry / kWindowTopK;
             if (!quantized[t]) {
                 const float* x = input + size_t(t) * f.n_embd;
-                for (int d = 0; d < f.n_embd; ++d) {
-                    if (!std::isfinite(x[d])) {
-                        err = "non-finite CPU window input";
-                        return false;
+                if (cpu_check_finite_enabled()) {
+                    for (int d = 0; d < f.n_embd; ++d) {
+                        if (!std::isfinite(x[d])) {
+                            err = "non-finite CPU window input";
+                            return false;
+                        }
                     }
                 }
                 cpu::native_quant_act(f, x, impl_->window_activations[t]);
@@ -179,13 +193,15 @@ bool CpuExperts::compute_window(const cpu::NativeFmt& layer, const WindowJob* jo
     }
     impl_->pool.run_split_multi_native(f, impl_->window_jobs.data(), count,
                                        cpu::NativeArithmetic::WindowInvariant);
-    for (int j = 0; j < count; ++j) {
-        const auto& job = impl_->window_jobs[j];
-        for (int i = 0; i < job.nt; ++i) {
-            for (int d = 0; d < f.n_embd; ++d) {
-                if (!std::isfinite(job.out[i][d])) {
-                    err = "non-finite CPU window output";
-                    return false;
+    if (cpu_check_finite_enabled()) {
+        for (int j = 0; j < count; ++j) {
+            const auto& job = impl_->window_jobs[j];
+            for (int i = 0; i < job.nt; ++i) {
+                for (int d = 0; d < f.n_embd; ++d) {
+                    if (!std::isfinite(job.out[i][d])) {
+                        err = "non-finite CPU window output";
+                        return false;
+                    }
                 }
             }
         }

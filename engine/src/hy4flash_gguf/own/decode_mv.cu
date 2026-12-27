@@ -18,6 +18,7 @@
 // Decode activation images (own_decode.hpp) must be 16-byte aligned.
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/verify_dedup_v2.cuh"
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -2115,6 +2116,16 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
 
 void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (sm120_dense_q8_act(type, weights, x, y, n_in, n_out, ncols, stream)) return;
+    static const bool smem_iq_on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_SMEM_IQ");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (smem_iq_on && ncols >= 1 && ncols <= 8 &&
+        (type == kTypeIQ2_XXS || type == kTypeIQ2_XS || type == kTypeIQ2_S ||
+         type == kTypeIQ3_XXS || type == kTypeIQ3_S) &&
+        mmvq_smem_v2(type, weights, x, y, n_in, n_out, ncols, stream)) {
+        return;
+    }
     run_grouped("mmvq", type, weights, 0, nullptr, 0, x, 0, y, nullptr, n_in, n_out, 1, ncols, stream, nullptr,
                 kMaxGridY, true);
 }

@@ -9,7 +9,9 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
       src/hy4flash_gguf/pgemm/fused_moe_v2.cu
       src/hy4flash_gguf/pgemm/dense_bf16_w8a8.cu
       src/hy4flash_gguf/pgemm/pgemm_tc_legacy.cu
-      src/hy4flash_gguf/own/mla_hmma_legacy.cu)
+      src/hy4flash_gguf/own/mla_hmma_legacy.cu
+      src/hy4flash_gguf/own/verify_dedup_v2.cu
+      src/hy4flash_gguf/own/bf16_gemv_r4.cu)
   set(_hy4_sm120a_archs "")
   foreach(_entry IN LISTS CMAKE_CUDA_ARCHITECTURES)
     if("${_entry}" MATCHES "^(12[01])a?(-real|-virtual)?$")
@@ -36,12 +38,14 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
 endif()
 add_library(strata_hy4_flash_cpu STATIC
     src/hy4flash_gguf/host_memory.cpp src/hy4flash_gguf/cpu/expert_layout.cpp
-    src/hy4flash_gguf/cpu/native_expert.cpp src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/pool.cpp)
+    src/hy4flash_gguf/cpu/native_expert.cpp src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/pool.cpp
+    src/hy4flash_gguf/cpu/fused_gu_cpu.cpp src/hy4flash_gguf/cpu/neon_iq2s_q2k.cpp)
 # Strata's own CPU row kernels (cpu/own_rows.hpp): no ggml. The float sequence of every tier is the same fixed one (32 lane partials, explicit fused multiply-adds, the GPU decode kernels butterfly) with
 # no fused multiply-add, so contraction is off for every file of the row kernels (and the glue that does the SwiGLU).
 target_include_directories(strata_hy4_flash_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(NOT MSVC)
   set_source_files_properties(src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/native_expert.cpp
+                              src/hy4flash_gguf/cpu/fused_gu_cpu.cpp src/hy4flash_gguf/cpu/neon_iq2s_q2k.cpp
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 if(STRATA_CPU_X86)

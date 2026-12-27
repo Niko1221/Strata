@@ -71,6 +71,11 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 /// ff[t][r] = swiglu(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1);
+/// True when fused L1-tiled Gate+Up+SwiGLU+Rule-E Q8_1 quantization can replace Stage-1 + Stage-2.
+bool native_gu_quant_supported(const NativeFmt& f) noexcept;
+/// Fused Gate+Up+SwiGLU+Rule-E Q8_1 directly into hq[t] for 32-row aligned [r0, r1).
+void native_gu_quant_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
+                          void* const* hq, int r0, int r1);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);

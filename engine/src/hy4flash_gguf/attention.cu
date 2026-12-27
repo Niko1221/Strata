@@ -14,6 +14,7 @@
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
 #include "own/mla_hmma_legacy.cuh"
+#include "own/verify_dedup_v2.cuh"
 #include "own/sm120_backend.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -3804,29 +3805,51 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     bool window_striped = false;
     if (resident && want_resident_window && k == kWindowTopK &&
         w.gate_exps_type == w.up_exps_type) {
+        static const bool vdedup_on = [] {
+            const char* e = std::getenv("STRATA_HY4_FLASH_VERIFY_DEDUP_V2");
+            return !e || std::atoi(e) != 0;
+        }();
         const auto st = static_cast<cudaStream_t>(stream);
         const auto xb = own::act_size(expert_dim, 1);
         const auto hb = own::act_size(expert_ff, 1);
-        const int stripes = resident_stripe_groups();
-        window_repeat_k<<<grid_for((long long) w_entries * expert_dim), kBlock, 0, st>>>(
-            routed_in, w_x, expert_dim, w_entries);
-        own::quantize_act(w_x, w_xq, expert_dim, w_entries, stream);
-        window_striped = own::mmvq_window_striped_pair(
-            w.gate_exps_type, w.resident->gate, w.resident->gate_stride, w.resident->up,
-            w.resident->up_stride, w_xq, xb, w_gate, w_up, expert_dim, expert_ff, w_entries, stream,
-            slots, stripes);
-        if (window_striped) {
-            own::swiglu_clamp_quantize_act_masked(w_gate, w_up, w_hq, expert_ff, w_entries,
-                                                              swiglu_clamp, slots, stream);
-            window_striped = own::mmvq_window_striped(
-                w.down_exps_type, w.resident->down, w.resident->down_stride, w_hq, hb, parts, expert_ff,
-                expert_dim, w_entries, stream, slots, stripes);
+        if (vdedup_on && n_tok >= 2 && n_tok <= 8 &&
+            w_entries <= own::kVerifyDedupMaxEntries &&
+            own::verify_dedup_supported(w.gate_exps_type) &&
+            own::verify_dedup_supported(w.down_exps_type)) {
+            // Zero window_repeat_k: quantize ONLY n_tok rows (16x less quant work) and carve
+            // the <=18 KiB VerifyDedupPlan out of unused w_x (100% CUDA Graph capture safe).
+            own::quantize_act(routed_in, w_xq, expert_dim, n_tok, stream);
+            const auto plan = own::make_verify_dedup_plan(w_x, w_entries);
+            window_striped = own::verify_dedup_moe_run(
+                w.gate_exps_type, w.up_exps_type, w.down_exps_type,
+                w.resident->gate, w.resident->gate_stride,
+                w.resident->up, w.resident->up_stride,
+                w.resident->down, w.resident->down_stride,
+                w_xq, slots, n_tok, k, expert_dim, expert_ff, swiglu_clamp,
+                w_hq, parts, plan, stream);
+        }
+        if (!window_striped) {
+            const int stripes = resident_stripe_groups();
+            window_repeat_k<<<grid_for((long long) w_entries * expert_dim), kBlock, 0, st>>>(
+                routed_in, w_x, expert_dim, w_entries);
+            own::quantize_act(w_x, w_xq, expert_dim, w_entries, stream);
+            window_striped = own::mmvq_window_striped_pair(
+                w.gate_exps_type, w.resident->gate, w.resident->gate_stride, w.resident->up,
+                w.resident->up_stride, w_xq, xb, w_gate, w_up, expert_dim, expert_ff, w_entries, stream,
+                slots, stripes);
+            if (window_striped) {
+                own::swiglu_clamp_quantize_act_masked(w_gate, w_up, w_hq, expert_ff, w_entries,
+                                                                  swiglu_clamp, slots, stream);
+                window_striped = own::mmvq_window_striped(
+                    w.down_exps_type, w.resident->down, w.resident->down_stride, w_hq, hb, parts, expert_ff,
+                    expert_dim, w_entries, stream, slots, stripes);
+            }
         }
         // Fall back when the paired kernel declines the input shape.
         static int said = 0;
         if (said++ == 0)
-            std::fprintf(stderr, "HY4_FLASH_RESIDENT_STRIPES %s: groups=%d entries=%d n_tok=%d k=%d\n",
-                         window_striped ? "engaged" : "DECLINED -> per-token loop", stripes, w_entries,
+            std::fprintf(stderr, "HY4_FLASH_RESIDENT_STRIPES %s: dedup_v2=%d entries=%d n_tok=%d k=%d\n",
+                         window_striped ? "engaged" : "DECLINED -> per-token loop", vdedup_on ? 1 : 0, w_entries,
                          n_tok, k);
     }
     std::vector<int32_t> host_ids;

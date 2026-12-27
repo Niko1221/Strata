@@ -27,9 +27,12 @@
 #include "strata/hy4flash_gguf/remote_peer.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/bf16_gemv_r4.cuh"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
 #include "own/mla_hmma_legacy.cuh"
+#include "own/verify_dedup_v2.cuh"
+#include "cpu/fused_gu_cpu.hpp"
 
 #include <cuda_runtime.h>
 
@@ -558,16 +561,32 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
         const auto fm2s = prefill_moe_v2_stats();
         const auto m2s = mat_v2_stats();
         const auto mlas = own::mla_hmma_legacy_stats();
+        const auto vds = own::verify_dedup_stats();
+        const auto b4s = own::bf16_gemv_r4_stats();
+        const auto cs = cpu::fused_v2::dispatch_stats_snapshot();
+        const auto dft = dfly_v2_telemetry();
+        const std::uint64_t saved_mib = forward_cache_complement_saved_bytes() >> 20;
         std::fprintf(stderr,
             "HY4_FLASH_V2_DISPATCH fm2_grp=%llu fm2_i8=%llu fm2_mxf=%llu fm2_q3k=%llu fm2_q2k=%llu "
-            "fm2_dm16=%llu d_bf16=%llu d_w8a8=%llu d_w8blk=%llu dead_f16_skip=%llu leg_tc=%llu leg_mla=%llu\n",
+            "fm2_dm16=%llu d_bf16=%llu d_w8a8=%llu d_w8blk=%llu dead_f16_skip=%llu leg_tc=%llu leg_mla=%llu "
+            "vdedup_grp=%llu vdedup_gu=%llu vdedup_dn=%llu smem_iq=%llu bf16_r4=%llu bf16_wide=%llu "
+            "cpu_gu_q=%llu cpu_vnni=%llu cpu_avx2=%llu cpu_dn=%llu cache_comp_saved_mib=%llu "
+            "sam128k_q=%llu sam128k_h=%llu cost_lrn=%llu\n",
             (unsigned long long) fm2s.group_launches, (unsigned long long) fm2s.int8_gu_launches,
             (unsigned long long) fm2s.mxfp8_gu_launches, (unsigned long long) fm2s.q3k_folded_launches,
             (unsigned long long) fm2s.q2k_folded_launches, (unsigned long long) fm2s.combine_dm16_launches,
             (unsigned long long) m2s.bf16_direct_calls, (unsigned long long) m2s.w8a8_q8_calls,
             (unsigned long long) m2s.w8a8_arch_blocked, (unsigned long long) m2s.dead_f16_skipped,
             (unsigned long long) (fm2s.legacy_sm75_launches + fm2s.legacy_sm70_launches),
-            (unsigned long long) (mlas.sm75_launches + mlas.sm70_launches));
+            (unsigned long long) (mlas.sm75_launches + mlas.sm70_launches),
+            (unsigned long long) vds.group_calls, (unsigned long long) vds.gu_fused_calls,
+            (unsigned long long) vds.down_calls, (unsigned long long) vds.smem_iq_calls,
+            (unsigned long long) b4s.r4_calls, (unsigned long long) b4s.r4_wide_calls,
+            (unsigned long long) cs.fused_gu_quant_calls, (unsigned long long) cs.fused_gu_vnni_hits,
+            (unsigned long long) cs.fused_gu_avx2_hits, (unsigned long long) cs.fused_down_calls,
+            (unsigned long long) saved_mib,
+            (unsigned long long) dft.sam128k_queries, (unsigned long long) dft.sam128k_hits,
+            (unsigned long long) dft.cost_learner_rounds);
         std::printf("  generated     ");
         for (int32_t t : produced) std::printf(" %d", t);
         std::printf("\n");
@@ -2450,6 +2469,7 @@ int run_impl(int argc, char** argv) {
                 "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d shared_stream=%d "
                 "super_moe=%d lm_prefetch=%d pgemm_bucket=%d idx_fast=%d idx_tc=%d "
                 "fused_moe_v2=%d moe_backend=%s dense_bf16=%d dense_w8a8=%d legacy_tc=%d "
+                "verify_dedup_v2=%d smem_iq=%d bf16_r4=%d fused_cpu_gu=%d cache_complement=1 sam128k=1 cost_learner=1 "
                 "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s\n",
                 at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
                 ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
@@ -2470,6 +2490,10 @@ int run_impl(int argc, char** argv) {
                 (ef_on("STRATA_HY4_FLASH_DENSE_BF16", true) && at_feat.allow_dense_bf16_tc) ? 1 : 0,
                 (ef_on("STRATA_HY4_FLASH_DENSE_W8A8", false) && at_feat.allow_dense_w8a8) ? 1 : 0,
                 at_feat.allow_legacy_tc ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_VERIFY_DEDUP_V2", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_SMEM_IQ", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_BF16_R4", true) ? 1 : 0,
+                ef_on("STRATA_HY4_FLASH_FUSED_CPU_GU", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
                 dfly_window_name(draft_window));
         }
@@ -2486,6 +2510,7 @@ int run_impl(int argc, char** argv) {
             "pin_mmap=%d prefill_pipe=%d row_plan=%d quant_reuse=%d gpu_sample=%d shared_stream=%d "
             "super_moe=%d lm_prefetch=%d pgemm_bucket=%d idx_fast=%d idx_tc=%d "
             "fused_moe_v2=%d moe_backend=%s dense_bf16=%d dense_w8a8=%d legacy_tc=%d "
+            "verify_dedup_v2=%d smem_iq=%d bf16_r4=%d fused_cpu_gu=%d cache_complement=1 sam128k=1 cost_learner=1 "
             "suffix_default=%d win_graph_flat=1 dfly_cold_guard=1 draft_window=%s\n",
             at_feat.name, at_feat.cc, at_feat.sm_count, at_feat.unified_memory ? 1 : 0, prefill_compute_chunk(),
             ef_on("STRATA_HY4_FLASH_DENSE_ARENA", true) ? 1 : 0,
@@ -2506,6 +2531,10 @@ int run_impl(int argc, char** argv) {
             (ef_on("STRATA_HY4_FLASH_DENSE_BF16", true) && at_feat.allow_dense_bf16_tc) ? 1 : 0,
             (ef_on("STRATA_HY4_FLASH_DENSE_W8A8", false) && at_feat.allow_dense_w8a8) ? 1 : 0,
             at_feat.allow_legacy_tc ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_VERIFY_DEDUP_V2", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_SMEM_IQ", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_BF16_R4", true) ? 1 : 0,
+            ef_on("STRATA_HY4_FLASH_FUSED_CPU_GU", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_SUFFIX_DRAFT", true) ? 1 : 0,
             dfly_window_name(draft_window));
     }
@@ -2801,16 +2830,32 @@ int run_impl(int argc, char** argv) {
         const auto fm2s = prefill_moe_v2_stats();
         const auto m2s = mat_v2_stats();
         const auto mlas = own::mla_hmma_legacy_stats();
+        const auto vds = own::verify_dedup_stats();
+        const auto b4s = own::bf16_gemv_r4_stats();
+        const auto cs = cpu::fused_v2::dispatch_stats_snapshot();
+        const auto dft = dfly_v2_telemetry();
+        const std::uint64_t saved_mib = forward_cache_complement_saved_bytes() >> 20;
         std::fprintf(stderr,
             "HY4_FLASH_V2_DISPATCH fm2_grp=%llu fm2_i8=%llu fm2_mxf=%llu fm2_q3k=%llu fm2_q2k=%llu "
-            "fm2_dm16=%llu d_bf16=%llu d_w8a8=%llu d_w8blk=%llu dead_f16_skip=%llu leg_tc=%llu leg_mla=%llu\n",
+            "fm2_dm16=%llu d_bf16=%llu d_w8a8=%llu d_w8blk=%llu dead_f16_skip=%llu leg_tc=%llu leg_mla=%llu "
+            "vdedup_grp=%llu vdedup_gu=%llu vdedup_dn=%llu smem_iq=%llu bf16_r4=%llu bf16_wide=%llu "
+            "cpu_gu_q=%llu cpu_vnni=%llu cpu_avx2=%llu cpu_dn=%llu cache_comp_saved_mib=%llu "
+            "sam128k_q=%llu sam128k_h=%llu cost_lrn=%llu\n",
             (unsigned long long) fm2s.group_launches, (unsigned long long) fm2s.int8_gu_launches,
             (unsigned long long) fm2s.mxfp8_gu_launches, (unsigned long long) fm2s.q3k_folded_launches,
             (unsigned long long) fm2s.q2k_folded_launches, (unsigned long long) fm2s.combine_dm16_launches,
             (unsigned long long) m2s.bf16_direct_calls, (unsigned long long) m2s.w8a8_q8_calls,
             (unsigned long long) m2s.w8a8_arch_blocked, (unsigned long long) m2s.dead_f16_skipped,
             (unsigned long long) (fm2s.legacy_sm75_launches + fm2s.legacy_sm70_launches),
-            (unsigned long long) (mlas.sm75_launches + mlas.sm70_launches));
+            (unsigned long long) (mlas.sm75_launches + mlas.sm70_launches),
+            (unsigned long long) vds.group_calls, (unsigned long long) vds.gu_fused_calls,
+            (unsigned long long) vds.down_calls, (unsigned long long) vds.smem_iq_calls,
+            (unsigned long long) b4s.r4_calls, (unsigned long long) b4s.r4_wide_calls,
+            (unsigned long long) cs.fused_gu_quant_calls, (unsigned long long) cs.fused_gu_vnni_hits,
+            (unsigned long long) cs.fused_gu_avx2_hits, (unsigned long long) cs.fused_down_calls,
+            (unsigned long long) saved_mib,
+            (unsigned long long) dft.sam128k_queries, (unsigned long long) dft.sam128k_hits,
+            (unsigned long long) dft.cost_learner_rounds);
     }
     std::printf("  generated     ");
     for (int32_t t : produced) std::printf(" %d", t);

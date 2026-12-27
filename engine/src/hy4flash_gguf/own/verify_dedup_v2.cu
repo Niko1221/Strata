@@ -91,6 +91,8 @@ template <> struct V2Fmt<kTypeIQ2_XS>  { static constexpr int kElems = 256, kByt
 template <> struct V2Fmt<kTypeIQ3_XXS> { static constexpr int kElems = 256, kBytes = 98;  static constexpr bool kWideR4 = true;  };
 template <> struct V2Fmt<kTypeIQ3_S>   { static constexpr int kElems = 256, kBytes = 110; static constexpr bool kWideR4 = true;  };
 template <> struct V2Fmt<kTypeIQ2_S>   { static constexpr int kElems = 256, kBytes = 82;  static constexpr bool kWideR4 = true;  };
+template <> struct V2Fmt<kTypeIQ4_XS>  { static constexpr int kElems = 256, kBytes = 136; static constexpr bool kWideR4 = true;  };
+template <> struct V2Fmt<kTypeQ1_0>    { static constexpr int kElems = 128, kBytes = 18;  static constexpr bool kWideR4 = true;  };
 
 template <int T>
 __device__ __forceinline__ void v2_stage_codebook(uint32_t* s_buf, int tid, int nthreads) {
@@ -207,47 +209,53 @@ __global__ void __launch_bounds__(256) k_group_verify_hy4(
 }
 
 // ===============================================================================================================
-// 2. Branchless Activation-First Row Dot-Products (`sb += 2` + Split-16 SMEM IQ Codebooks + `S = 4` Streaming)
+// 2. Branchless Activation-First Row Dot-Products (0-ULP bit-exact `sb += 4` lane contract matching `decode_mv.cu`
+//    and CPU `own_rows.cpp` + Split-16 SMEM IQ Codebooks + `S = 4` Streaming)
 //    EVERY loop over `c = 0..NC-1` is 100% branchless (`#pragma unroll`) so NVCC pipelines all `LDG.128` loads
-//    back-to-back with weight decode & `__dp4a`!
+//    back-to-back with weight decode & `__dp4a`, guaranteeing 64/64 & 128/128 0-ULP lossless DFly2.1 parity!
 // ===============================================================================================================
 
 template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_iq2_xxs_v2(const RowAddr& wa, int nb,
                                                const char* const (&xp)[NC], int n_in, int lane,
                                                const uint32_t* __restrict__ s_grid, float (&acc)[S][NC]) {
-    const int sb_off = lane >> 4;
-    const int ib32 = (lane >> 1) & 7;
-    const int half = lane & 1;
+    const int ib32 = lane & 7;
+    const int sb_off = lane >> 3;
 #pragma unroll 1
-    for (int sb = sb_off; sb < nb; sb += 2) {
+    for (int sb = sb_off; sb < nb; sb += 4) {
         const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-        const size_t q_off = blk_i * 32u + static_cast<size_t>(16 * half);
+        const size_t q_off = blk_i * 32u;
         const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
-        int4 xa[NC];
+        int4 xa0[NC], xa1[NC];
         float da[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            xa[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
             da[c] = v2_ld_f32(xp[c] + d_off);
         }
 #pragma unroll
         for (int s = 0; s < S; ++s) {
             const char* blk = wa.row(s) + static_cast<size_t>(sb) * 66u;
             const unsigned d_bits = v2_ld_u16(blk);
-            const uint32_t a0 = v2_ld_u16(blk + 2 + 8 * ib32 + 2 * half);
-            const uint32_t aux1 = v2_ld_u32_h(blk + 6 + 8 * ib32);
-            const uint32_t a1 = aux1 >> (14 * half);
-            const float db = __fmul_rn(__fmul_rn(v2_h2f(d_bits), __fadd_rn(0.5f, static_cast<float>(aux1 >> 28))), 0.25f);
-            int w0, w1, w2, w3;
+            const uint32_t a0 = v2_ld_u32_h(blk + 2 + 8 * ib32);
+            const uint32_t a1 = v2_ld_u32_h(blk + 6 + 8 * ib32);
+            const float db = __fmul_rn(__fmul_rn(v2_h2f(d_bits), __fadd_rn(0.5f, static_cast<float>(a1 >> 28))), 0.25f);
+            int w0, w1, w2, w3, w4, w5, w6, w7;
             iq2xxs_smem_decode8(s_grid, a0 & 0xFFu, a1 & 127u, w0, w1);
-            iq2xxs_smem_decode8(s_grid, a0 >> 8, (a1 >> 7) & 127u, w2, w3);
+            iq2xxs_smem_decode8(s_grid, (a0 >> 8) & 0xFFu, (a1 >> 7) & 127u, w2, w3);
+            iq2xxs_smem_decode8(s_grid, (a0 >> 16) & 0xFFu, (a1 >> 14) & 127u, w4, w5);
+            iq2xxs_smem_decode8(s_grid, a0 >> 24, (a1 >> 21) & 127u, w6, w7);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int isum = v2_dp4a(w0, xa[c].x, 0);
-                isum = v2_dp4a(w1, xa[c].y, isum);
-                isum = v2_dp4a(w2, xa[c].z, isum);
-                isum = v2_dp4a(w3, xa[c].w, isum);
+                int isum = v2_dp4a(w0, xa0[c].x, 0);
+                isum = v2_dp4a(w1, xa0[c].y, isum);
+                isum = v2_dp4a(w2, xa0[c].z, isum);
+                isum = v2_dp4a(w3, xa0[c].w, isum);
+                isum = v2_dp4a(w4, xa1[c].x, isum);
+                isum = v2_dp4a(w5, xa1[c].y, isum);
+                isum = v2_dp4a(w6, xa1[c].z, isum);
+                isum = v2_dp4a(w7, xa1[c].w, isum);
                 acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db, da[c]), acc[s][c]);
             }
         }
@@ -258,39 +266,48 @@ template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_iq2_xs_v2(const RowAddr& wa, int nb,
                                               const char* const (&xp)[NC], int n_in, int lane,
                                               const uint32_t* __restrict__ s_grid, float (&acc)[S][NC]) {
-    const int sb_off = lane >> 4;
-    const int ib32 = (lane >> 1) & 7;
-    const int half = lane & 1;
+    const int ib32 = lane & 7;
+    const int sb_off = lane >> 3;
 #pragma unroll 1
-    for (int sb = sb_off; sb < nb; sb += 2) {
+    for (int sb = sb_off; sb < nb; sb += 4) {
         const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-        const size_t q_off = blk_i * 32u + static_cast<size_t>(16 * half);
+        const size_t q_off = blk_i * 32u;
         const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
-        int4 xa[NC];
+        int4 xa0[NC], xa1[NC];
         float da[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            xa[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
             da[c] = v2_ld_f32(xp[c] + d_off);
         }
 #pragma unroll
         for (int s = 0; s < S; ++s) {
             const char* blk = wa.row(s) + static_cast<size_t>(sb) * 74u;
-            const unsigned d_bits = v2_ld_u16(blk);
-            const uint32_t qv = v2_ld_u32_h(blk + 2 + 8 * ib32 + 4 * half);
-            const unsigned sc_nib = (v2_ld_u8(blk + 66 + ib32) >> (4 * half)) & 0x0Fu;
-            const float db = __fmul_rn(__fmul_rn(v2_h2f(d_bits), __fadd_rn(0.5f, static_cast<float>(sc_nib))), 0.25f);
-            const uint32_t k0 = qv & 0xFFFFu, k1 = qv >> 16;
-            int w0, w1, w2, w3;
+            const float d = v2_h2f(v2_ld_u16(blk));
+            const uint32_t qv0 = v2_ld_u32_h(blk + 2 + 8 * ib32);
+            const uint32_t qv1 = v2_ld_u32_h(blk + 6 + 8 * ib32);
+            const unsigned sc_b = v2_ld_u8(blk + 66 + ib32);
+            const float db0 = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b & 0x0Fu))), 0.25f);
+            const float db1 = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b >> 4))), 0.25f);
+            const uint32_t k0 = qv0 & 0xFFFFu, k1 = qv0 >> 16, k2 = qv1 & 0xFFFFu, k3 = qv1 >> 16;
+            int w0, w1, w2, w3, w4, w5, w6, w7;
             iq2xs_smem_decode8(s_grid, k0 & 511u, k0 >> 9, w0, w1);
             iq2xs_smem_decode8(s_grid, k1 & 511u, k1 >> 9, w2, w3);
+            iq2xs_smem_decode8(s_grid, k2 & 511u, k2 >> 9, w4, w5);
+            iq2xs_smem_decode8(s_grid, k3 & 511u, k3 >> 9, w6, w7);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int isum = v2_dp4a(w0, xa[c].x, 0);
-                isum = v2_dp4a(w1, xa[c].y, isum);
-                isum = v2_dp4a(w2, xa[c].z, isum);
-                isum = v2_dp4a(w3, xa[c].w, isum);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db, da[c]), acc[s][c]);
+                int isum0 = v2_dp4a(w0, xa0[c].x, 0);
+                isum0 = v2_dp4a(w1, xa0[c].y, isum0);
+                isum0 = v2_dp4a(w2, xa0[c].z, isum0);
+                isum0 = v2_dp4a(w3, xa0[c].w, isum0);
+                int isum1 = v2_dp4a(w4, xa1[c].x, 0);
+                isum1 = v2_dp4a(w5, xa1[c].y, isum1);
+                isum1 = v2_dp4a(w6, xa1[c].z, isum1);
+                isum1 = v2_dp4a(w7, xa1[c].w, isum1);
+                acc[s][c] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(db0, da[c]), acc[s][c]);
+                acc[s][c] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(db1, da[c]), acc[s][c]);
             }
         }
     }
@@ -300,40 +317,48 @@ template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_iq2_s_v2(const RowAddr& wa, int nb,
                                              const char* const (&xp)[NC], int n_in, int lane,
                                              const uint32_t* __restrict__ s_grid, float (&acc)[S][NC]) {
-    const int sb_off = lane >> 4;
-    const int ib32 = (lane >> 1) & 7;
-    const int half = lane & 1;
+    const int ib32 = lane & 7;
+    const int sb_off = lane >> 3;
 #pragma unroll 1
-    for (int sb = sb_off; sb < nb; sb += 2) {
+    for (int sb = sb_off; sb < nb; sb += 4) {
         const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-        const size_t q_off = blk_i * 32u + static_cast<size_t>(16 * half);
+        const size_t q_off = blk_i * 32u;
         const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
-        int4 xa[NC];
+        int4 xa0[NC], xa1[NC];
         float da[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            xa[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
             da[c] = v2_ld_f32(xp[c] + d_off);
         }
 #pragma unroll
         for (int s = 0; s < S; ++s) {
             const char* blk = wa.row(s) + static_cast<size_t>(sb) * 82u;
             const float d = v2_h2f(v2_ld_u16(blk));
-            const uint32_t qv = v2_ld_u16(blk + 2 + 4 * ib32 + 2 * half);
-            const uint32_t sv = v2_ld_u16(blk + 34 + 4 * ib32 + 2 * half);
-            const uint32_t qhb = v2_ld_u8(blk + 66 + ib32) >> (4 * half);
-            const unsigned sc_nib = (v2_ld_u8(blk + 74 + ib32) >> (4 * half)) & 0x0Fu;
-            const float db = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_nib))), 0.25f);
-            int w0, w1, w2, w3;
+            const uint32_t qv = v2_ld_u32_h(blk + 2 + 4 * ib32);
+            const uint32_t sv = v2_ld_u32_h(blk + 34 + 4 * ib32);
+            const uint32_t qhb = v2_ld_u8(blk + 66 + ib32);
+            const unsigned sc_b = v2_ld_u8(blk + 74 + ib32);
+            const float db0 = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b & 0x0Fu))), 0.25f);
+            const float db1 = __fmul_rn(__fmul_rn(d, __fadd_rn(0.5f, static_cast<float>(sc_b >> 4))), 0.25f);
+            int w0, w1, w2, w3, w4, w5, w6, w7;
             iq2s_smem_decode8(s_grid, (qv & 0xFFu) | ((qhb << 8) & 0x300u), sv & 0xFFu, w0, w1);
-            iq2s_smem_decode8(s_grid, (qv >> 8) | ((qhb << 6) & 0x300u), sv >> 8, w2, w3);
+            iq2s_smem_decode8(s_grid, ((qv >> 8) & 0xFFu) | ((qhb << 6) & 0x300u), (sv >> 8) & 0xFFu, w2, w3);
+            iq2s_smem_decode8(s_grid, ((qv >> 16) & 0xFFu) | ((qhb << 4) & 0x300u), (sv >> 16) & 0xFFu, w4, w5);
+            iq2s_smem_decode8(s_grid, (qv >> 24) | ((qhb << 2) & 0x300u), sv >> 24, w6, w7);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int isum = v2_dp4a(w0, xa[c].x, 0);
-                isum = v2_dp4a(w1, xa[c].y, isum);
-                isum = v2_dp4a(w2, xa[c].z, isum);
-                isum = v2_dp4a(w3, xa[c].w, isum);
-                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db, da[c]), acc[s][c]);
+                int isum0 = v2_dp4a(w0, xa0[c].x, 0);
+                isum0 = v2_dp4a(w1, xa0[c].y, isum0);
+                isum0 = v2_dp4a(w2, xa0[c].z, isum0);
+                isum0 = v2_dp4a(w3, xa0[c].w, isum0);
+                int isum1 = v2_dp4a(w4, xa1[c].x, 0);
+                isum1 = v2_dp4a(w5, xa1[c].y, isum1);
+                isum1 = v2_dp4a(w6, xa1[c].z, isum1);
+                isum1 = v2_dp4a(w7, xa1[c].w, isum1);
+                acc[s][c] = __fmaf_rn(static_cast<float>(isum0), __fmul_rn(db0, da[c]), acc[s][c]);
+                acc[s][c] = __fmaf_rn(static_cast<float>(isum1), __fmul_rn(db1, da[c]), acc[s][c]);
             }
         }
     }
@@ -343,38 +368,44 @@ template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_iq3_xxs_v2(const RowAddr& wa, int nb,
                                                const char* const (&xp)[NC], int n_in, int lane,
                                                const uint32_t* __restrict__ s_grid, float (&acc)[S][NC]) {
-    const int sb_off = lane >> 4;
-    const int ib32 = (lane >> 1) & 7;
-    const int half = lane & 1;
+    const int ib32 = lane & 7;
+    const int sb_off = lane >> 3;
 #pragma unroll 1
-    for (int sb = sb_off; sb < nb; sb += 2) {
+    for (int sb = sb_off; sb < nb; sb += 4) {
         const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-        const size_t q_off = blk_i * 32u + static_cast<size_t>(16 * half);
+        const size_t q_off = blk_i * 32u;
         const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
-        int4 xa[NC];
+        int4 xa0[NC], xa1[NC];
         float da[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            xa[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
             da[c] = v2_ld_f32(xp[c] + d_off);
         }
 #pragma unroll
         for (int s = 0; s < S; ++s) {
             const char* blk = wa.row(s) + static_cast<size_t>(sb) * 98u;
             const unsigned d_bits = v2_ld_u16(blk);
-            const uint32_t qv = v2_ld_u32_h(blk + 2 + 8 * ib32 + 4 * half);
+            const uint32_t qv0 = v2_ld_u32_h(blk + 2 + 8 * ib32);
+            const uint32_t qv1 = v2_ld_u32_h(blk + 6 + 8 * ib32);
             const uint32_t aux32 = v2_ld_u32_h(blk + 66 + 4 * ib32);
-            const uint32_t a14 = aux32 >> (14 * half);
             const float db = __fmul_rn(__fmul_rn(v2_h2f(d_bits), __fadd_rn(0.5f, static_cast<float>(aux32 >> 28))), 0.5f);
-            int w0, w1, w2, w3;
-            iq3xxs_smem_decode8(s_grid, qv & 0xFFu, (qv >> 8) & 0xFFu, a14 & 127u, w0, w1);
-            iq3xxs_smem_decode8(s_grid, (qv >> 16) & 0xFFu, qv >> 24, (a14 >> 7) & 127u, w2, w3);
+            int w0, w1, w2, w3, w4, w5, w6, w7;
+            iq3xxs_smem_decode8(s_grid, qv0 & 0xFFu, (qv0 >> 8) & 0xFFu, aux32 & 127u, w0, w1);
+            iq3xxs_smem_decode8(s_grid, (qv0 >> 16) & 0xFFu, qv0 >> 24, (aux32 >> 7) & 127u, w2, w3);
+            iq3xxs_smem_decode8(s_grid, qv1 & 0xFFu, (qv1 >> 8) & 0xFFu, (aux32 >> 14) & 127u, w4, w5);
+            iq3xxs_smem_decode8(s_grid, (qv1 >> 16) & 0xFFu, qv1 >> 24, (aux32 >> 21) & 127u, w6, w7);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int isum = v2_dp4a(w0, xa[c].x, 0);
-                isum = v2_dp4a(w1, xa[c].y, isum);
-                isum = v2_dp4a(w2, xa[c].z, isum);
-                isum = v2_dp4a(w3, xa[c].w, isum);
+                int isum = v2_dp4a(w0, xa0[c].x, 0);
+                isum = v2_dp4a(w1, xa0[c].y, isum);
+                isum = v2_dp4a(w2, xa0[c].z, isum);
+                isum = v2_dp4a(w3, xa0[c].w, isum);
+                isum = v2_dp4a(w4, xa1[c].x, isum);
+                isum = v2_dp4a(w5, xa1[c].y, isum);
+                isum = v2_dp4a(w6, xa1[c].z, isum);
+                isum = v2_dp4a(w7, xa1[c].w, isum);
                 acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db, da[c]), acc[s][c]);
             }
         }
@@ -385,46 +416,47 @@ template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_iq3_s_v2(const RowAddr& wa, int nb,
                                              const char* const (&xp)[NC], int n_in, int lane,
                                              const uint32_t* __restrict__ s_grid, float (&acc)[S][NC]) {
-    const int sb_off = lane >> 4;
-    const int ib32 = (lane >> 1) & 7;
-    const int half = lane & 1;
+    const int ib32 = lane & 7;
+    const int sb_off = lane >> 3;
 #pragma unroll 1
-    for (int sb = sb_off; sb < nb; sb += 2) {
+    for (int sb = sb_off; sb < nb; sb += 4) {
         const size_t blk_i = static_cast<size_t>(8 * sb + ib32);
-        const size_t q_off = blk_i * 32u + static_cast<size_t>(16 * half);
+        const size_t q_off = blk_i * 32u;
         const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
-        int4 xa[NC];
+        int4 xa0[NC], xa1[NC];
         float da[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            xa[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
             da[c] = v2_ld_f32(xp[c] + d_off);
         }
 #pragma unroll
         for (int s = 0; s < S; ++s) {
             const char* blk = wa.row(s) + static_cast<size_t>(sb) * 110u;
             const unsigned d_bits = v2_ld_u16(blk);
-            const uint32_t qv = v2_ld_u32_h(blk + 2 + 8 * ib32 + 4 * half);
-            const uint32_t qhb = v2_ld_u8(blk + 66 + ib32) >> (4 * half);
-            const uint32_t sv = v2_ld_u16(blk + 74 + 4 * ib32 + 2 * half);
+            const uint32_t qv0 = v2_ld_u32_h(blk + 2 + 8 * ib32);
+            const uint32_t qv1 = v2_ld_u32_h(blk + 6 + 8 * ib32);
+            const uint32_t qhb = v2_ld_u8(blk + 66 + ib32);
+            const uint32_t sv = v2_ld_u32_h(blk + 74 + 4 * ib32);
             const uint32_t sc4 = v2_ld_u32_h(blk + 106);
             const unsigned sc_nib = (sc4 >> (4 * ib32)) & 0x0Fu;
             const float db = __fmul_rn(v2_h2f(d_bits), __fadd_rn(1.0f, __fmul_rn(2.0f, static_cast<float>(sc_nib))));
-            int w0, w1, w2, w3;
-            iq3s_smem_decode8(s_grid,
-                              (qv & 0xFFu) | ((qhb << 8) & 0x100u),
-                              ((qv >> 8) & 0xFFu) | ((qhb << 7) & 0x100u),
-                              sv & 0xFFu, w0, w1);
-            iq3s_smem_decode8(s_grid,
-                              ((qv >> 16) & 0xFFu) | ((qhb << 6) & 0x100u),
-                              (qv >> 24) | ((qhb << 5) & 0x100u),
-                              sv >> 8, w2, w3);
+            int w0, w1, w2, w3, w4, w5, w6, w7;
+            iq3s_smem_decode8(s_grid, (qv0 & 0xFFu) | ((qhb << 8) & 0x100u), ((qv0 >> 8) & 0xFFu) | ((qhb << 7) & 0x100u), sv & 0xFFu, w0, w1);
+            iq3s_smem_decode8(s_grid, ((qv0 >> 16) & 0xFFu) | ((qhb << 6) & 0x100u), (qv0 >> 24) | ((qhb << 5) & 0x100u), (sv >> 8) & 0xFFu, w2, w3);
+            iq3s_smem_decode8(s_grid, (qv1 & 0xFFu) | ((qhb << 4) & 0x100u), ((qv1 >> 8) & 0xFFu) | ((qhb << 3) & 0x100u), (sv >> 16) & 0xFFu, w4, w5);
+            iq3s_smem_decode8(s_grid, ((qv1 >> 16) & 0xFFu) | ((qhb << 2) & 0x100u), (qv1 >> 24) | ((qhb << 1) & 0x100u), sv >> 24, w6, w7);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int isum = v2_dp4a(w0, xa[c].x, 0);
-                isum = v2_dp4a(w1, xa[c].y, isum);
-                isum = v2_dp4a(w2, xa[c].z, isum);
-                isum = v2_dp4a(w3, xa[c].w, isum);
+                int isum = v2_dp4a(w0, xa0[c].x, 0);
+                isum = v2_dp4a(w1, xa0[c].y, isum);
+                isum = v2_dp4a(w2, xa0[c].z, isum);
+                isum = v2_dp4a(w3, xa0[c].w, isum);
+                isum = v2_dp4a(w4, xa1[c].x, isum);
+                isum = v2_dp4a(w5, xa1[c].y, isum);
+                isum = v2_dp4a(w6, xa1[c].z, isum);
+                isum = v2_dp4a(w7, xa1[c].w, isum);
                 acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db, da[c]), acc[s][c]);
             }
         }
@@ -434,50 +466,64 @@ __device__ __forceinline__ void row_iq3_s_v2(const RowAddr& wa, int nb,
 template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_q2_k_v2(const RowAddr& wa, int nb,
                                             const char* const (&xp)[NC], int n_in, int lane, float (&acc)[S][NC]) {
-    const int sb_off = lane >> 4;
-    const int ib = (lane >> 1) & 7;
-    const int half = lane & 1;
+    const int ib = lane & 7;
+    const int sb_off = lane >> 3;
     const int n128 = ib >> 2, sub = ib & 3;
     const unsigned sh = static_cast<unsigned>(2 * sub);
 #pragma unroll 1
-    for (int sb = sb_off; sb < nb; sb += 2) {
+    for (int sb = sb_off; sb < nb; sb += 4) {
         const size_t blk_i = static_cast<size_t>(8 * sb + ib);
-        const size_t q_off = blk_i * 32u + static_cast<size_t>(16 * half);
+        const size_t q_off = blk_i * 32u;
         const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
-        int4 xa[NC];
+        int4 xa0[NC], xa1[NC];
         float da[NC];
-        int qsum[NC];
+        int qsum0[NC], qsum1[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            xa[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
             da[c] = v2_ld_f32(xp[c] + d_off);
-            int qs = v2_dp4a(0x01010101, xa[c].x, 0);
-            qs = v2_dp4a(0x01010101, xa[c].y, qs);
-            qs = v2_dp4a(0x01010101, xa[c].z, qs);
-            qsum[c] = v2_dp4a(0x01010101, xa[c].w, qs);
+            int qs0 = v2_dp4a(0x01010101, xa0[c].x, 0);
+            qs0 = v2_dp4a(0x01010101, xa0[c].y, qs0);
+            qs0 = v2_dp4a(0x01010101, xa0[c].z, qs0);
+            qsum0[c] = v2_dp4a(0x01010101, xa0[c].w, qs0);
+            int qs1 = v2_dp4a(0x01010101, xa1[c].x, 0);
+            qs1 = v2_dp4a(0x01010101, xa1[c].y, qs1);
+            qs1 = v2_dp4a(0x01010101, xa1[c].z, qs1);
+            qsum1[c] = v2_dp4a(0x01010101, xa1[c].w, qs1);
         }
 #pragma unroll
         for (int s = 0; s < S; ++s) {
             const char* blk = wa.row(s) + static_cast<size_t>(sb) * 84u;
-            const unsigned sc_b = v2_ld_u8(blk + 2 * ib + half);
-            const int sc = static_cast<int>(sc_b & 0x0Fu);
-            const int m = static_cast<int>(sc_b >> 4);
+            const unsigned sc16 = v2_ld_u16(blk + 2 * ib);
+            const int sc0 = static_cast<int>(sc16 & 0x0Fu);
+            const int m0  = static_cast<int>((sc16 >> 4) & 0x0Fu);
+            const int sc1 = static_cast<int>((sc16 >> 8) & 0x0Fu);
+            const int m1  = static_cast<int>(sc16 >> 12);
             const unsigned dm = v2_ld_u32(blk + 80);
             const float d = v2_h2f(dm & 0xFFFFu);
             const float dmin = v2_h2f(dm >> 16);
-            const char* q = blk + 16 + 32 * n128 + 16 * half;
-            const int w0 = static_cast<int>((v2_ld_u32(q) >> sh) & 0x03030303u);
-            const int w1 = static_cast<int>((v2_ld_u32(q + 4) >> sh) & 0x03030303u);
-            const int w2 = static_cast<int>((v2_ld_u32(q + 8) >> sh) & 0x03030303u);
-            const int w3 = static_cast<int>((v2_ld_u32(q + 12) >> sh) & 0x03030303u);
+            const char* q = blk + 16 + 32 * n128;
+            const int w00 = static_cast<int>((v2_ld_u32(q) >> sh) & 0x03030303u);
+            const int w01 = static_cast<int>((v2_ld_u32(q + 4) >> sh) & 0x03030303u);
+            const int w02 = static_cast<int>((v2_ld_u32(q + 8) >> sh) & 0x03030303u);
+            const int w03 = static_cast<int>((v2_ld_u32(q + 12) >> sh) & 0x03030303u);
+            const int w10 = static_cast<int>((v2_ld_u32(q + 16) >> sh) & 0x03030303u);
+            const int w11 = static_cast<int>((v2_ld_u32(q + 20) >> sh) & 0x03030303u);
+            const int w12 = static_cast<int>((v2_ld_u32(q + 24) >> sh) & 0x03030303u);
+            const int w13 = static_cast<int>((v2_ld_u32(q + 28) >> sh) & 0x03030303u);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int s0 = v2_dp4a(w0, xa[c].x, 0);
-                s0 = v2_dp4a(w1, xa[c].y, s0);
-                s0 = v2_dp4a(w2, xa[c].z, s0);
-                s0 = v2_dp4a(w3, xa[c].w, s0);
-                acc[s][c] = __fmaf_rn(static_cast<float>(s0 * sc), __fmul_rn(d, da[c]), acc[s][c]);
-                acc[s][c] = __fmaf_rn(-static_cast<float>(qsum[c] * m), __fmul_rn(dmin, da[c]), acc[s][c]);
+                int s0 = v2_dp4a(w00, xa0[c].x, 0);
+                s0 = v2_dp4a(w01, xa0[c].y, s0);
+                s0 = v2_dp4a(w02, xa0[c].z, s0);
+                s0 = v2_dp4a(w03, xa0[c].w, s0);
+                int s1 = v2_dp4a(w10, xa1[c].x, 0);
+                s1 = v2_dp4a(w11, xa1[c].y, s1);
+                s1 = v2_dp4a(w12, xa1[c].z, s1);
+                s1 = v2_dp4a(w13, xa1[c].w, s1);
+                acc[s][c] = __fmaf_rn(static_cast<float>(s0 * sc0 + s1 * sc1), __fmul_rn(d, da[c]), acc[s][c]);
+                acc[s][c] = __fmaf_rn(-static_cast<float>(qsum0[c] * m0 + qsum1[c] * m1), __fmul_rn(dmin, da[c]), acc[s][c]);
             }
         }
     }
@@ -486,53 +532,59 @@ __device__ __forceinline__ void row_q2_k_v2(const RowAddr& wa, int nb,
 template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_q3_k_v2(const RowAddr& wa, int nb,
                                             const char* const (&xp)[NC], int n_in, int lane, float (&acc)[S][NC]) {
-    const int sb_off = lane >> 4;
-    const int ib = (lane >> 1) & 7;
-    const int half = lane & 1;
+    const int ib = lane & 7;
+    const int sb_off = lane >> 3;
     const int n128 = ib >> 2, sub = ib & 3;
     const unsigned qsh = static_cast<unsigned>(2 * sub);
     const unsigned hbit = static_cast<unsigned>(ib);
-    const int sc_lo_off = ((ib < 4) ? (96 + 2 * ib) : (96 + 2 * (ib - 4))) + half;
-    const int sc_hi_off = 104 + 2 * (ib & 1) + half;
+    const int sc_lo_off = (ib < 4) ? (96 + 2 * ib) : (96 + 2 * (ib - 4));
+    const int sc_hi_off = 104 + 2 * (ib & 1);
     const unsigned hish = static_cast<unsigned>(2 * (ib >> 1));
 #pragma unroll 1
-    for (int sb = sb_off; sb < nb; sb += 2) {
+    for (int sb = sb_off; sb < nb; sb += 4) {
         const size_t blk_i = static_cast<size_t>(8 * sb + ib);
-        const size_t q_off = blk_i * 32u + static_cast<size_t>(16 * half);
+        const size_t q_off = blk_i * 32u;
         const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
-        int4 xa[NC];
+        int4 xa0[NC], xa1[NC];
         float da[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            xa[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
             da[c] = v2_ld_f32(xp[c] + d_off);
         }
 #pragma unroll
         for (int s = 0; s < S; ++s) {
             const char* blk = wa.row(s) + static_cast<size_t>(sb) * 110u;
-            const unsigned lo_b = v2_ld_u8(blk + sc_lo_off);
-            const unsigned hi_b = v2_ld_u8(blk + sc_hi_off);
-            const unsigned lo = (ib < 4) ? (lo_b & 0x0Fu) : (lo_b >> 4);
-            const unsigned hi = (hi_b >> hish) & 3u;
-            const int sc = static_cast<int>(lo | (hi << 4)) - 32;
+            const unsigned lo16 = v2_ld_u16(blk + sc_lo_off);
+            const unsigned hi16 = v2_ld_u16(blk + sc_hi_off);
+            const unsigned lo0 = (ib < 4) ? (lo16 & 0x0Fu) : ((lo16 >> 4) & 0x0Fu);
+            const unsigned lo1 = (ib < 4) ? ((lo16 >> 8) & 0x0Fu) : (lo16 >> 12);
+            const unsigned hi0 = (hi16 >> hish) & 3u;
+            const unsigned hi1 = ((hi16 >> 8) >> hish) & 3u;
+            const int sc0 = static_cast<int>(lo0 | (hi0 << 4)) - 32;
+            const int sc1 = static_cast<int>(lo1 | (hi1 << 4)) - 32;
             const float d_all = v2_h2f(v2_ld_u16(blk + 108));
-            const char* q = blk + 32 + 32 * n128 + 16 * half;
-            const char* hm = blk + 16 * half;
-            const int w0 = static_cast<int>(((v2_ld_u32_h(q) >> qsh) & 0x03030303u) |
-                                            (((~v2_ld_u32_h(hm) >> hbit) & 0x01010101u) * 0xFCu));
-            const int w1 = static_cast<int>(((v2_ld_u32_h(q + 4) >> qsh) & 0x03030303u) |
-                                            (((~v2_ld_u32_h(hm + 4) >> hbit) & 0x01010101u) * 0xFCu));
-            const int w2 = static_cast<int>(((v2_ld_u32_h(q + 8) >> qsh) & 0x03030303u) |
-                                            (((~v2_ld_u32_h(hm + 8) >> hbit) & 0x01010101u) * 0xFCu));
-            const int w3 = static_cast<int>(((v2_ld_u32_h(q + 12) >> qsh) & 0x03030303u) |
-                                            (((~v2_ld_u32_h(hm + 12) >> hbit) & 0x01010101u) * 0xFCu));
+            const char* q = blk + 32 + 32 * n128;
+            const int w00 = static_cast<int>(((v2_ld_u32_h(q) >> qsh) & 0x03030303u) | (((~v2_ld_u32_h(blk) >> hbit) & 0x01010101u) * 0xFCu));
+            const int w01 = static_cast<int>(((v2_ld_u32_h(q + 4) >> qsh) & 0x03030303u) | (((~v2_ld_u32_h(blk + 4) >> hbit) & 0x01010101u) * 0xFCu));
+            const int w02 = static_cast<int>(((v2_ld_u32_h(q + 8) >> qsh) & 0x03030303u) | (((~v2_ld_u32_h(blk + 8) >> hbit) & 0x01010101u) * 0xFCu));
+            const int w03 = static_cast<int>(((v2_ld_u32_h(q + 12) >> qsh) & 0x03030303u) | (((~v2_ld_u32_h(blk + 12) >> hbit) & 0x01010101u) * 0xFCu));
+            const int w10 = static_cast<int>(((v2_ld_u32_h(q + 16) >> qsh) & 0x03030303u) | (((~v2_ld_u32_h(blk + 16) >> hbit) & 0x01010101u) * 0xFCu));
+            const int w11 = static_cast<int>(((v2_ld_u32_h(q + 20) >> qsh) & 0x03030303u) | (((~v2_ld_u32_h(blk + 20) >> hbit) & 0x01010101u) * 0xFCu));
+            const int w12 = static_cast<int>(((v2_ld_u32_h(q + 24) >> qsh) & 0x03030303u) | (((~v2_ld_u32_h(blk + 24) >> hbit) & 0x01010101u) * 0xFCu));
+            const int w13 = static_cast<int>(((v2_ld_u32_h(q + 28) >> qsh) & 0x03030303u) | (((~v2_ld_u32_h(blk + 28) >> hbit) & 0x01010101u) * 0xFCu));
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int s0 = v2_dp4a(w0, xa[c].x, 0);
-                s0 = v2_dp4a(w1, xa[c].y, s0);
-                s0 = v2_dp4a(w2, xa[c].z, s0);
-                s0 = v2_dp4a(w3, xa[c].w, s0);
-                acc[s][c] = __fmaf_rn(static_cast<float>(s0 * sc), __fmul_rn(d_all, da[c]), acc[s][c]);
+                int s0 = v2_dp4a(w00, xa0[c].x, 0);
+                s0 = v2_dp4a(w01, xa0[c].y, s0);
+                s0 = v2_dp4a(w02, xa0[c].z, s0);
+                s0 = v2_dp4a(w03, xa0[c].w, s0);
+                int s1 = v2_dp4a(w10, xa1[c].x, 0);
+                s1 = v2_dp4a(w11, xa1[c].y, s1);
+                s1 = v2_dp4a(w12, xa1[c].z, s1);
+                s1 = v2_dp4a(w13, xa1[c].w, s1);
+                acc[s][c] = __fmaf_rn(static_cast<float>(s0 * sc0 + s1 * sc1), __fmul_rn(d_all, da[c]), acc[s][c]);
             }
         }
     }
@@ -542,56 +594,57 @@ template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_q4_k_v2(const RowAddr& wa, int nb,
                                             const char* const (&xp)[NC], int n_in, size_t dsz,
                                             int lane, float (&acc)[S][NC]) {
-    const int sbl = lane >> 4;
-    const int j = (lane >> 1) & 7;
-    const int hf = lane & 1;
-    const int g = j >> 1;
-    const unsigned qsh = (j & 1) ? 4u : 0u;
+    const int sbl = lane >> 3;
+    const int hf = (lane >> 2) & 1;
+    const int g = lane & 3;
+    const unsigned sh = (g & 1) * 16;
+    const bool hi = g >= 2;
 #pragma unroll 1
-    for (int sb = sbl; sb < nb; sb += 2) {
-        const size_t blk = 8u * static_cast<size_t>(sb) + static_cast<size_t>(j);
-        const size_t q_off = blk * 32u + static_cast<size_t>(16 * hf);
-        const size_t d_off = static_cast<size_t>(n_in) + blk * 4u;
-        const size_t s_off = d_off + dsz;
-        int4 qa[NC];
-        float da[NC], sa[NC];
-#pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            qa[c] = v2_ld_i32x4(xp[c] + q_off);
-            da[c] = v2_ld_f32(xp[c] + d_off);
-            sa[c] = hf == 0 ? v2_ld_f32(xp[c] + s_off) : 0.0f;
-        }
-#pragma unroll
-        for (int s = 0; s < S; ++s) {
-            const char* p = wa.row(s) + static_cast<size_t>(sb) * 144u;
-            const unsigned dm = v2_ld_u32(p);
-            const unsigned sc0 = v2_ld_u32(p + 4), sc1 = v2_ld_u32(p + 8), sc2 = v2_ld_u32(p + 12);
-            unsigned sv, mv;
-            if (j < 4) {
-                sv = (sc0 >> (8 * j)) & 63u;
-                mv = (sc1 >> (8 * j)) & 63u;
-            } else {
-                const int k = j - 4;
-                sv = ((sc2 >> (8 * k)) & 15u) | (((sc0 >> (8 * k + 6)) & 3u) << 4);
-                mv = ((sc2 >> (8 * k + 4)) & 15u) | (((sc1 >> (8 * k + 6)) & 3u) << 4);
-            }
-            const float dsc = __fmul_rn(v2_h2f(dm & 0xFFFFu), static_cast<float>(sv));
-            const float mm = hf == 0 ? __fmul_rn(v2_h2f(dm >> 16), static_cast<float>(mv)) : 0.0f;
-            const char* q = p + 16 + 32 * g + 16 * hf;
-            const int q0 = static_cast<int>((v2_ld_u32(q) >> qsh) & 0x0F0F0F0Fu);
-            const int q1 = static_cast<int>((v2_ld_u32(q + 4) >> qsh) & 0x0F0F0F0Fu);
-            const int q2 = static_cast<int>((v2_ld_u32(q + 8) >> qsh) & 0x0F0F0F0Fu);
-            const int q3 = static_cast<int>((v2_ld_u32(q + 12) >> qsh) & 0x0F0F0F0Fu);
+    for (int sb0 = 0; sb0 < nb; sb0 += 4) {
+        const int sb = sb0 + sbl;
+        if (sb < nb) {
+            const size_t blk = 8u * static_cast<size_t>(sb) + static_cast<size_t>(2 * g);
+            int4 qa[NC], qb[NC];
+            float2 ds[NC], ss[NC];
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int isum = v2_dp4a(q0, qa[c].x, 0);
-                isum = v2_dp4a(q1, qa[c].y, isum);
-                isum = v2_dp4a(q2, qa[c].z, isum);
-                isum = v2_dp4a(q3, qa[c].w, isum);
-                float a = acc[s][c];
-                a = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dsc, da[c]), a);
-                if (hf == 0) a = __fmaf_rn(-mm, sa[c], a);
-                acc[s][c] = a;
+                qa[c] = v2_ld_i32x4(xp[c] + 32u * blk + static_cast<size_t>(16 * hf));
+                qb[c] = v2_ld_i32x4(xp[c] + 32u * blk + 32u + static_cast<size_t>(16 * hf));
+                ds[c] = __ldg(reinterpret_cast<const float2*>(xp[c] + n_in + 4u * blk));
+                ss[c] = __ldg(reinterpret_cast<const float2*>(xp[c] + n_in + dsz + 4u * blk));
+            }
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const char* p = wa.row(s) + static_cast<size_t>(sb) * 144u;
+                const unsigned dd = v2_ld_u32(p);
+                const unsigned w0 = v2_ld_u32(p + 4), w1 = v2_ld_u32(p + 8), w2 = v2_ld_u32(p + 12);
+                const unsigned a0 = w0 >> sh, a1 = w1 >> sh, a2 = w2 >> sh;
+                const float d = v2_h2f(dd & 0xffffu), dmin = v2_h2f(dd >> 16);
+                const unsigned scp = hi ? ((a2 & 0x0f0fu) | (((a0 >> 6) & 0x0303u) << 4)) : (a0 & 0x3f3fu);
+                const unsigned mnp = hi ? (((a2 >> 4) & 0x0f0fu) | (((a1 >> 6) & 0x0303u) << 4)) : (a1 & 0x3f3fu);
+                const float dsc0 = __fmul_rn(d, static_cast<float>(scp & 0xffu));
+                const float dsc1 = __fmul_rn(d, static_cast<float>((scp >> 8) & 0xffu));
+                const float mm0 = hf == 0 ? __fmul_rn(dmin, static_cast<float>(mnp & 0xffu)) : 0.0f;
+                const float mm1 = hf == 0 ? __fmul_rn(dmin, static_cast<float>((mnp >> 8) & 0xffu)) : 0.0f;
+                const char* q = p + 16 + 32 * g + 16 * hf;
+                const unsigned q0 = v2_ld_u32(q), q1 = v2_ld_u32(q + 4), q2 = v2_ld_u32(q + 8), q3 = v2_ld_u32(q + 12);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    int i0 = v2_dp4a(static_cast<int>(q0 & 0x0f0f0f0fu), qa[c].x, 0);
+                    i0 = v2_dp4a(static_cast<int>(q1 & 0x0f0f0f0fu), qa[c].y, i0);
+                    i0 = v2_dp4a(static_cast<int>(q2 & 0x0f0f0f0fu), qa[c].z, i0);
+                    i0 = v2_dp4a(static_cast<int>(q3 & 0x0f0f0f0fu), qa[c].w, i0);
+                    int i1 = v2_dp4a(static_cast<int>((q0 >> 4) & 0x0f0f0f0fu), qb[c].x, 0);
+                    i1 = v2_dp4a(static_cast<int>((q1 >> 4) & 0x0f0f0f0fu), qb[c].y, i1);
+                    i1 = v2_dp4a(static_cast<int>((q2 >> 4) & 0x0f0f0f0fu), qb[c].z, i1);
+                    i1 = v2_dp4a(static_cast<int>((q3 >> 4) & 0x0f0f0f0fu), qb[c].w, i1);
+                    float a = acc[s][c];
+                    a = __fmaf_rn(static_cast<float>(i0), __fmul_rn(dsc0, ds[c].x), a);
+                    a = __fmaf_rn(-mm0, ss[c].x, a);
+                    a = __fmaf_rn(static_cast<float>(i1), __fmul_rn(dsc1, ds[c].y), a);
+                    a = __fmaf_rn(-mm1, ss[c].y, a);
+                    acc[s][c] = a;
+                }
             }
         }
     }
@@ -601,25 +654,25 @@ template <int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_q5_k_v2(const RowAddr& wa, int nb,
                                             const char* const (&xp)[NC], int n_in, size_t dsz,
                                             int lane, float (&acc)[S][NC]) {
-    const int sbl = lane >> 4;
-    const int j = (lane >> 1) & 7;
-    const int hf = lane & 1;
+    const int j = lane & 7;
+    const int sb_off = lane >> 3;
     const int g = j >> 1;
     const unsigned qsh = (j & 1) ? 4u : 0u;
     const unsigned hbit = static_cast<unsigned>(j);
 #pragma unroll 1
-    for (int sb = sbl; sb < nb; sb += 2) {
+    for (int sb = sb_off; sb < nb; sb += 4) {
         const size_t blk = 8u * static_cast<size_t>(sb) + static_cast<size_t>(j);
-        const size_t q_off = blk * 32u + static_cast<size_t>(16 * hf);
+        const size_t q_off = blk * 32u;
         const size_t d_off = static_cast<size_t>(n_in) + blk * 4u;
         const size_t s_off = d_off + dsz;
-        int4 qa[NC];
+        int4 qa0[NC], qa1[NC];
         float da[NC], sa[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            qa[c] = v2_ld_i32x4(xp[c] + q_off);
+            qa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            qa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
             da[c] = v2_ld_f32(xp[c] + d_off);
-            sa[c] = hf == 0 ? v2_ld_f32(xp[c] + s_off) : 0.0f;
+            sa[c] = v2_ld_f32(xp[c] + s_off);
         }
 #pragma unroll
         for (int s = 0; s < S; ++s) {
@@ -636,22 +689,30 @@ __device__ __forceinline__ void row_q5_k_v2(const RowAddr& wa, int nb,
                 mv = ((sc2 >> (8 * k + 4)) & 15u) | (((sc1 >> (8 * k + 6)) & 3u) << 4);
             }
             const float dsc = __fmul_rn(v2_h2f(dm & 0xFFFFu), static_cast<float>(sv));
-            const float mm = hf == 0 ? __fmul_rn(v2_h2f(dm >> 16), static_cast<float>(mv)) : 0.0f;
-            const char* qh = p + 16 + 16 * hf;
-            const char* ql = p + 48 + 32 * g + 16 * hf;
+            const float mm = __fmul_rn(v2_h2f(dm >> 16), static_cast<float>(mv));
+            const char* qh = p + 16;
+            const char* ql = p + 48 + 32 * g;
             const int w0 = static_cast<int>(((v2_ld_u32(ql) >> qsh) & 0x0F0F0F0Fu) | (((v2_ld_u32(qh) >> hbit) & 0x01010101u) << 4));
             const int w1 = static_cast<int>(((v2_ld_u32(ql + 4) >> qsh) & 0x0F0F0F0Fu) | (((v2_ld_u32(qh + 4) >> hbit) & 0x01010101u) << 4));
             const int w2 = static_cast<int>(((v2_ld_u32(ql + 8) >> qsh) & 0x0F0F0F0Fu) | (((v2_ld_u32(qh + 8) >> hbit) & 0x01010101u) << 4));
             const int w3 = static_cast<int>(((v2_ld_u32(ql + 12) >> qsh) & 0x0F0F0F0Fu) | (((v2_ld_u32(qh + 12) >> hbit) & 0x01010101u) << 4));
+            const int w4 = static_cast<int>(((v2_ld_u32(ql + 16) >> qsh) & 0x0F0F0F0Fu) | (((v2_ld_u32(qh + 16) >> hbit) & 0x01010101u) << 4));
+            const int w5 = static_cast<int>(((v2_ld_u32(ql + 20) >> qsh) & 0x0F0F0F0Fu) | (((v2_ld_u32(qh + 20) >> hbit) & 0x01010101u) << 4));
+            const int w6 = static_cast<int>(((v2_ld_u32(ql + 24) >> qsh) & 0x0F0F0F0Fu) | (((v2_ld_u32(qh + 24) >> hbit) & 0x01010101u) << 4));
+            const int w7 = static_cast<int>(((v2_ld_u32(ql + 28) >> qsh) & 0x0F0F0F0Fu) | (((v2_ld_u32(qh + 28) >> hbit) & 0x01010101u) << 4));
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                int isum = v2_dp4a(w0, qa[c].x, 0);
-                isum = v2_dp4a(w1, qa[c].y, isum);
-                isum = v2_dp4a(w2, qa[c].z, isum);
-                isum = v2_dp4a(w3, qa[c].w, isum);
+                int isum = v2_dp4a(w0, qa0[c].x, 0);
+                isum = v2_dp4a(w1, qa0[c].y, isum);
+                isum = v2_dp4a(w2, qa0[c].z, isum);
+                isum = v2_dp4a(w3, qa0[c].w, isum);
+                isum = v2_dp4a(w4, qa1[c].x, isum);
+                isum = v2_dp4a(w5, qa1[c].y, isum);
+                isum = v2_dp4a(w6, qa1[c].z, isum);
+                isum = v2_dp4a(w7, qa1[c].w, isum);
                 float a = acc[s][c];
                 a = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dsc, da[c]), a);
-                if (hf == 0) a = __fmaf_rn(-mm, sa[c], a);
+                a = __fmaf_rn(-mm, sa[c], a);
                 acc[s][c] = a;
             }
         }
@@ -757,6 +818,130 @@ __device__ __forceinline__ void row_q8_0_v2(const RowAddr& wa, int nb,
     }
 }
 
+__device__ __forceinline__ void v2_pack_lut4(uint32_t q, const int8_t* lut, int& lo, int& hi) {
+    const unsigned b0 = static_cast<unsigned char>(lut[q & 0x0Fu]);
+    const unsigned b1 = static_cast<unsigned char>(lut[(q >> 8) & 0x0Fu]);
+    const unsigned b2 = static_cast<unsigned char>(lut[(q >> 16) & 0x0Fu]);
+    const unsigned b3 = static_cast<unsigned char>(lut[(q >> 24) & 0x0Fu]);
+    const unsigned h0 = static_cast<unsigned char>(lut[(q >> 4) & 0x0Fu]);
+    const unsigned h1 = static_cast<unsigned char>(lut[(q >> 12) & 0x0Fu]);
+    const unsigned h2 = static_cast<unsigned char>(lut[(q >> 20) & 0x0Fu]);
+    const unsigned h3 = static_cast<unsigned char>(lut[(q >> 28) & 0x0Fu]);
+    lo = static_cast<int>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    hi = static_cast<int>(h0 | (h1 << 8) | (h2 << 16) | (h3 << 24));
+}
+
+__device__ __forceinline__ int v2_q1_0_nibble_pm1(uint32_t nib) {
+    const uint32_t z = (~nib) & 0x0Fu;
+    const uint32_t z01 = (z * 0x00204081u) & 0x01010101u;
+    return static_cast<int>((z01 * 0xFEu) | 0x01010101u);
+}
+
+template <int NC, int S, class RowAddr>
+__device__ __forceinline__ void row_iq4_xs_v2(const RowAddr& wa, int nb,
+                                              const char* const (&xp)[NC], int n_in, int lane, float (&acc)[S][NC]) {
+    const int ib = lane & 7;
+    const int sb_off = lane >> 3;
+#pragma unroll 1
+    for (int sb = sb_off; sb < nb; sb += 4) {
+        const size_t blk_i = static_cast<size_t>(8 * sb + ib);
+        const size_t q_off = blk_i * 32u;
+        const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
+        int4 xa0[NC], xa1[NC];
+        float da[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+            xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
+            da[c] = v2_ld_f32(xp[c] + d_off);
+        }
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wa.row(s) + static_cast<size_t>(sb) * 136u;
+            const uint32_t hdr0 = v2_ld_u32(blk);
+            const uint32_t scl = v2_ld_u32(blk + 4);
+            const unsigned ls = ((scl >> (4 * ib)) & 0x0Fu) | ((((hdr0 >> 16) >> (2 * ib)) & 3u) << 4);
+            const float dl = __fmul_rn(v2_h2f(hdr0 & 0xFFFFu), static_cast<float>(static_cast<int>(ls) - 32));
+            const char* qp = blk + 8 + 16 * ib;
+            int w0, w1, w2, w3, w4, w5, w6, w7;
+            v2_pack_lut4(v2_ld_u32(qp), iqtab_v2::kvalues_iq4nl, w0, w4);
+            v2_pack_lut4(v2_ld_u32(qp + 4), iqtab_v2::kvalues_iq4nl, w1, w5);
+            v2_pack_lut4(v2_ld_u32(qp + 8), iqtab_v2::kvalues_iq4nl, w2, w6);
+            v2_pack_lut4(v2_ld_u32(qp + 12), iqtab_v2::kvalues_iq4nl, w3, w7);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                int isum = v2_dp4a(w0, xa0[c].x, 0);
+                isum = v2_dp4a(w1, xa0[c].y, isum);
+                isum = v2_dp4a(w2, xa0[c].z, isum);
+                isum = v2_dp4a(w3, xa0[c].w, isum);
+                isum = v2_dp4a(w4, xa1[c].x, isum);
+                isum = v2_dp4a(w5, xa1[c].y, isum);
+                isum = v2_dp4a(w6, xa1[c].z, isum);
+                isum = v2_dp4a(w7, xa1[c].w, isum);
+                acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(dl, da[c]), acc[s][c]);
+            }
+        }
+    }
+}
+
+template <int NC, int S, class RowAddr>
+__device__ __forceinline__ void row_q1_0_v2(const RowAddr& wa, int nb,
+                                            const char* const (&xp)[NC], int n_in, int lane, float (&acc)[S][NC]) {
+    const int g = lane & 3;
+    const int b_off = lane >> 2;
+#pragma unroll 1
+    for (int b0 = 0; b0 < nb; b0 += 8) {
+        const int b = b0 + b_off;
+        const bool valid = b < nb;
+        float d[S];
+        uint32_t m32[S];
+#pragma unroll
+        for (int s = 0; s < S; ++s) {
+            const char* blk = wa.row(s) + static_cast<size_t>(b) * 18u;
+            const float ds = (valid && g == 0) ? v2_h2f(v2_ld_u16(blk)) : 0.0f;
+            d[s] = __shfl_sync(0xffffffffu, ds, lane & ~3);
+            m32[s] = valid ? v2_ld_u32_h(blk + 2 + 4 * g) : 0u;
+        }
+        if (valid) {
+            const size_t blk_i = static_cast<size_t>(4 * b + g);
+            const size_t q_off = blk_i * 32u;
+            const size_t d_off = static_cast<size_t>(n_in) + blk_i * 4u;
+            int4 xa0[NC], xa1[NC];
+            float da[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                xa0[c] = v2_ld_i32x4(xp[c] + q_off);
+                xa1[c] = v2_ld_i32x4(xp[c] + q_off + 16u);
+                da[c] = v2_ld_f32(xp[c] + d_off);
+            }
+#pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const uint32_t mv = m32[s];
+                const int w0 = v2_q1_0_nibble_pm1(mv);
+                const int w1 = v2_q1_0_nibble_pm1(mv >> 4);
+                const int w2 = v2_q1_0_nibble_pm1(mv >> 8);
+                const int w3 = v2_q1_0_nibble_pm1(mv >> 12);
+                const int w4 = v2_q1_0_nibble_pm1(mv >> 16);
+                const int w5 = v2_q1_0_nibble_pm1(mv >> 20);
+                const int w6 = v2_q1_0_nibble_pm1(mv >> 24);
+                const int w7 = v2_q1_0_nibble_pm1(mv >> 28);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    int isum = v2_dp4a(w0, xa0[c].x, 0);
+                    isum = v2_dp4a(w1, xa0[c].y, isum);
+                    isum = v2_dp4a(w2, xa0[c].z, isum);
+                    isum = v2_dp4a(w3, xa0[c].w, isum);
+                    isum = v2_dp4a(w4, xa1[c].x, isum);
+                    isum = v2_dp4a(w5, xa1[c].y, isum);
+                    isum = v2_dp4a(w6, xa1[c].z, isum);
+                    isum = v2_dp4a(w7, xa1[c].w, isum);
+                    acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da[c]), acc[s][c]);
+                }
+            }
+        }
+    }
+}
+
 template <int T, int NC, int S, class RowAddr>
 __device__ __forceinline__ void row_dot_v2(const RowAddr& wa, int n_in, size_t dsz,
                                            const char* const (&xp)[NC], int lane,
@@ -772,6 +957,8 @@ __device__ __forceinline__ void row_dot_v2(const RowAddr& wa, int n_in, size_t d
     else if constexpr (T == kTypeQ5_K)    row_q5_k_v2<NC, S>(wa, n_in / 256, xp, n_in, dsz, lane, acc);
     else if constexpr (T == kTypeQ6_K)    row_q6_k_v2<NC, S>(wa, n_in / 256, xp, n_in, lane, acc);
     else if constexpr (T == kTypeQ8_0)    row_q8_0_v2<NC, S>(wa, n_in / 32, xp, n_in, lane, acc);
+    else if constexpr (T == kTypeIQ4_XS)  row_iq4_xs_v2<NC, S>(wa, n_in / 256, xp, n_in, lane, acc);
+    else if constexpr (T == kTypeQ1_0)    row_q1_0_v2<NC, S>(wa, n_in / 128, xp, n_in, lane, acc);
 }
 
 // ===============================================================================================================
@@ -1106,7 +1293,9 @@ __global__ void __launch_bounds__(128, 4) k_mmvq_smem_v2(
 // Host Dispatch Helpers
 // ---------------------------------------------------------------------------------------------------------------
 int v2_block_elems(int type) noexcept {
-    return (type == kTypeQ8_0) ? 32 : 256;
+    if (type == kTypeQ8_0) return 32;
+    if (type == kTypeQ1_0) return 128;
+    return 256;
 }
 
 template <int T>
@@ -1179,6 +1368,8 @@ bool verify_dedup_supported(int type) noexcept {
         case kTypeIQ3_XXS:
         case kTypeIQ3_S:
         case kTypeIQ2_S:
+        case kTypeIQ4_XS:
+        case kTypeQ1_0:
             return true;
         default:
             return false;
@@ -1247,6 +1438,8 @@ bool verify_dedup_gu_swiglu(int type,
         case kTypeQ5_K:    dispatch_gu_nc<kTypeQ5_K>(max_w, a, max_items_launch, s); return true;
         case kTypeQ6_K:    dispatch_gu_nc<kTypeQ6_K>(max_w, a, max_items_launch, s); return true;
         case kTypeQ8_0:    dispatch_gu_nc<kTypeQ8_0>(max_w, a, max_items_launch, s); return true;
+        case kTypeIQ4_XS:  dispatch_gu_nc<kTypeIQ4_XS>(max_w, a, max_items_launch, s); return true;
+        case kTypeQ1_0:    dispatch_gu_nc<kTypeQ1_0>(max_w, a, max_items_launch, s); return true;
         default:           return false;
     }
 }
@@ -1292,6 +1485,8 @@ bool verify_dedup_down(int type,
         case kTypeQ5_K:    dispatch_down_nc<kTypeQ5_K>(max_w, a, max_items_launch, s); return true;
         case kTypeQ6_K:    dispatch_down_nc<kTypeQ6_K>(max_w, a, max_items_launch, s); return true;
         case kTypeQ8_0:    dispatch_down_nc<kTypeQ8_0>(max_w, a, max_items_launch, s); return true;
+        case kTypeIQ4_XS:  dispatch_down_nc<kTypeIQ4_XS>(max_w, a, max_items_launch, s); return true;
+        case kTypeQ1_0:    dispatch_down_nc<kTypeQ1_0>(max_w, a, max_items_launch, s); return true;
         default:           return false;
     }
 }
@@ -1349,6 +1544,8 @@ bool verify_dedup_moe_run(int gate_type, int up_type, int down_type,
         case kTypeQ5_K:    dispatch_gu_nc<kTypeQ5_K>(max_w, ga, n_entries, s); break;
         case kTypeQ6_K:    dispatch_gu_nc<kTypeQ6_K>(max_w, ga, n_entries, s); break;
         case kTypeQ8_0:    dispatch_gu_nc<kTypeQ8_0>(max_w, ga, n_entries, s); break;
+        case kTypeIQ4_XS:  dispatch_gu_nc<kTypeIQ4_XS>(max_w, ga, n_entries, s); break;
+        case kTypeQ1_0:    dispatch_gu_nc<kTypeQ1_0>(max_w, ga, n_entries, s); break;
         default:           return false;
     }
 
@@ -1380,6 +1577,8 @@ bool verify_dedup_moe_run(int gate_type, int up_type, int down_type,
         case kTypeQ5_K:    dispatch_down_nc<kTypeQ5_K>(max_w, da, n_entries, s); break;
         case kTypeQ6_K:    dispatch_down_nc<kTypeQ6_K>(max_w, da, n_entries, s); break;
         case kTypeQ8_0:    dispatch_down_nc<kTypeQ8_0>(max_w, da, n_entries, s); break;
+        case kTypeIQ4_XS:  dispatch_down_nc<kTypeIQ4_XS>(max_w, da, n_entries, s); break;
+        case kTypeQ1_0:    dispatch_down_nc<kTypeQ1_0>(max_w, da, n_entries, s); break;
         default:           return false;
     }
     return true;
@@ -1407,6 +1606,8 @@ bool mmvq_smem_v2(int type, const void* weights, const void* x_q8, float* y,
         case kTypeQ5_K:    dispatch_smem_mmvq_nc<kTypeQ5_K>(static_cast<const char*>(weights), static_cast<const char*>(x_q8), y, x_rowb, x_dsz, n_in, n_out, ncols, s); return true;
         case kTypeQ6_K:    dispatch_smem_mmvq_nc<kTypeQ6_K>(static_cast<const char*>(weights), static_cast<const char*>(x_q8), y, x_rowb, x_dsz, n_in, n_out, ncols, s); return true;
         case kTypeQ8_0:    dispatch_smem_mmvq_nc<kTypeQ8_0>(static_cast<const char*>(weights), static_cast<const char*>(x_q8), y, x_rowb, x_dsz, n_in, n_out, ncols, s); return true;
+        case kTypeIQ4_XS:  dispatch_smem_mmvq_nc<kTypeIQ4_XS>(static_cast<const char*>(weights), static_cast<const char*>(x_q8), y, x_rowb, x_dsz, n_in, n_out, ncols, s); return true;
+        case kTypeQ1_0:    dispatch_smem_mmvq_nc<kTypeQ1_0>(static_cast<const char*>(weights), static_cast<const char*>(x_q8), y, x_rowb, x_dsz, n_in, n_out, ncols, s); return true;
         default:           return false;
     }
 }

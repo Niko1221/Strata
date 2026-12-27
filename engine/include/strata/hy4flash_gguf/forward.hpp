@@ -268,4 +268,8 @@ struct DenseResidency {
 /// Collect per-step Engram row-read timing and reuse counts.
 void engram_read_cost(double& secs, long& steps, long& requests, long& recur, long& distinct);
 
+/// Bytes of host RAM saved by Stage W2 cache_complement planner (0 B pinned on 96 GB full-resident GPUs,
+/// plus OS safety-floor capping on partial-VRAM hosts).
+std::uint64_t forward_cache_complement_saved_bytes() noexcept;
+
 }  // namespace strata::hy4_flash

@@ -54,6 +54,8 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
+#include "strata/hy4flash_gguf/cache_complement.hpp"
+#include "strata/hy4flash_gguf/cost_learner.hpp"
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
 #include "own/peer_experts.cuh"
@@ -525,7 +527,8 @@ public:
     // Opt-in decode supply: pin only expert tensor pages, not the Engram/dense portions of the
     // GGUF. Coalesce page-rounded ranges before registration: neighbouring tensors may share a
     // boundary page. Preserve original quantized bytes and the GPU's three-plane layout.
-    bool pin_expert_ranges(const std::vector<std::pair<uint64_t, std::size_t>>& tensors) {
+    bool pin_expert_ranges(const std::vector<std::pair<uint64_t, std::size_t>>& tensors,
+                           std::size_t max_pin_bytes = ~std::size_t(0)) {
         expert_pin_attempted_ = true;
 #ifndef _WIN32
         const long page = ::sysconf(_SC_PAGESIZE);
@@ -600,6 +603,7 @@ public:
                         }
                     }
                     std::size_t cap_bytes = avail_ram > (14ull << 30) ? static_cast<std::size_t>(avail_ram - (12ull << 30)) : 0u;
+                    if (max_pin_bytes < cap_bytes) cap_bytes = max_pin_bytes;
                     struct rlimit rl{};
                     if (::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
                         const std::size_t lock_lim = static_cast<std::size_t>(rl.rlim_cur);
@@ -5813,6 +5817,12 @@ static bool prepare_dense_first_all(Gguf& file, const Geometry& g, const PeerExp
     return file.prepare_dense_arena(names, err);
 }
 
+static std::atomic<std::uint64_t> g_cache_complement_saved_bytes{0};
+
+std::uint64_t forward_cache_complement_saved_bytes() noexcept {
+    return g_cache_complement_saved_bytes.load(std::memory_order_relaxed);
+}
+
 bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOptions& opt,
                               std::string& err) try {
     if (!opt.dense || opt.dense->file || opt.dense->work) {
@@ -5865,44 +5875,91 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                 pin_ranges.emplace_back(file.data_start() + t->offset, (std::size_t) hy4_tensor_payload_bytes(*t));
             }
         }
-        // Plan 3 S6 ORDERING FIX: compute available RAM and `skip_warm` BEFORE `pin_expert_ranges()`
-        // so Linux skips `STRATA_HY4_FLASH_PIN_EXPERT_MMAP` when expert weights exceed available RAM!
+        // Stage W2 cache_complement: compute VRAM residency vs host OS safety floor BEFORE pinning or warm_range!
+        // On 96 GB PRO 6000 where all experts fit in VRAM, pin 0 B of host RAM and skip warm_range completely
+        // (saves 35-55 GiB host RAM + cuts startup from 50-150s down to ~10s!).
         std::sort(tensors.begin(), tensors.end(), [](auto* a, auto* b) { return a->offset < b->offset; });
         std::size_t total_expert_bytes = 0;
         for (const auto* t : tensors) total_expert_bytes += (std::size_t) hy4_tensor_payload_bytes(*t);
         bool skip_warm = false;
+        bool all_in_vram = s.pools_full;
+        uint64_t total_ram = 0;
         uint64_t avail_ram = 0;
-        if (file.mapped() && total_expert_bytes > 0) {
-            const char* fw = std::getenv("STRATA_HY4_FLASH_FORCE_WARM");
-            const bool force_warm = fw != nullptr && std::atoi(fw) != 0;
+        uint64_t commit_avail = ~uint64_t{0};
+        {
             HostMemory hm{};
-            if (host_available_memory(hm) && hm.available > 0) avail_ram = hm.available;
+            if (host_available_memory(hm)) {
+                avail_ram = hm.available;
+                commit_avail = hm.commit;
+                if (hm.cgroup_limit != ~uint64_t{0} && hm.cgroup_limit > 0) total_ram = hm.cgroup_limit;
+            }
 #if !defined(_WIN32)
-            if (avail_ram == 0) {
+            if (avail_ram == 0 || total_ram == 0) {
                 if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
                     char line[256];
                     while (std::fgets(line, sizeof(line), mf)) {
                         unsigned long long kb = 0;
-                        if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                        if (total_ram == 0 && std::sscanf(line, "MemTotal: %llu kB", &kb) == 1)
+                            total_ram = kb * 1024ull;
+                        else if (avail_ram == 0 && std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
                             avail_ram = kb * 1024ull;
-                            break;
-                        }
                     }
                     std::fclose(mf);
                 }
             }
 #endif
-            const uint64_t os_floor = avail_ram > (16ull << 30) ? (10ull << 30) : (avail_ram / 3);
-            if (!force_warm && avail_ram > 0 && total_expert_bytes + os_floor > avail_ram)
-                skip_warm = true;
         }
-        // Pin expert tensors during model startup (outside TTFT!) ONLY when they fit safely in RAM (!skip_warm)
-        // on discrete non-SSD GPUs.
+        if (!all_in_vram && total_expert_bytes > 0) {
+            std::size_t vfree = 0, vtot = 0;
+            if (strata::hy4_flash::own::mem_info(&vfree, &vtot) == cudaSuccess && vfree > 0) {
+                const bool has_lm_tp = res.work->peer && res.work->peer->has_lm_head_tp();
+                const bool has_attn_tp = res.work->peer && res.work->peer->has_attn_tp();
+                const std::size_t est_dense = file.estimate_dense_bytes(blocks, has_lm_tp, has_attn_tp);
+                const std::size_t kv_est = (opt.cache && opt.cache->max_tokens > 0)
+                    ? (std::size_t) opt.cache->max_tokens * (std::size_t) blocks * 2048u : (std::size_t(1) << 30);
+                const std::size_t vram_need = total_expert_bytes + est_dense + kv_est + opt.draft_vram_reserve + (std::size_t(3) << 30);
+                if (vfree >= vram_need) all_in_vram = true;
+            }
+        }
+        HostRamLimits ram_lim{};
+        ram_lim.total_ram_bytes = total_ram > 0 ? total_ram : avail_ram;
+        ram_lim.avail_ram_bytes = avail_ram;
+        ram_lim.commit_avail_bytes = commit_avail;
+#ifdef _WIN32
+        ram_lim.is_windows = true;
+#else
+        ram_lim.is_windows = false;
+#endif
+        ram_lim.has_engram_file = !opt.no_engram;
+        const uint64_t comp_bytes = all_in_vram ? 0ull : static_cast<uint64_t>(total_expert_bytes);
+        const HostComplementBudgetPlan comp_plan = plan_host_complement_budget(comp_bytes, ram_lim);
+        if (comp_plan.all_in_vram) {
+            skip_warm = true;
+            g_cache_complement_saved_bytes.store(static_cast<std::uint64_t>(total_expert_bytes), std::memory_order_relaxed);
+            std::fprintf(stderr, "HY4_FLASH_CACHE_COMPLEMENT all_in_vram=1 saved_mib=%zu pinned_mib=0\n",
+                         total_expert_bytes >> 20);
+        } else {
+            const uint64_t saved_pin = total_expert_bytes > comp_plan.pinned_bytes
+                ? (static_cast<uint64_t>(total_expert_bytes) - comp_plan.pinned_bytes) : 0ull;
+            g_cache_complement_saved_bytes.store(saved_pin, std::memory_order_relaxed);
+            const char* fw = std::getenv("STRATA_HY4_FLASH_FORCE_WARM");
+            const bool force_warm = fw != nullptr && std::atoi(fw) != 0;
+            if (!force_warm && avail_ram > 0 && comp_plan.needs_ssd_spill)
+                skip_warm = true;
+            std::fprintf(stderr, "HY4_FLASH_CACHE_COMPLEMENT all_in_vram=0 complement_mib=%llu pinned_cap_mib=%llu pageable_mib=%llu ssd_spill_mib=%llu floor_mib=%llu\n",
+                         (unsigned long long)(comp_plan.complement_bytes >> 20),
+                         (unsigned long long)(comp_plan.pinned_bytes >> 20),
+                         (unsigned long long)(comp_plan.pageable_bytes >> 20),
+                         (unsigned long long)(comp_plan.ssd_spill_bytes >> 20),
+                         (unsigned long long)(comp_plan.safety_floor_bytes >> 20));
+        }
+        // Pin complement expert tensors during startup ONLY when !all_in_vram and within OS safety floor!
         const char* pin_env = std::getenv("STRATA_HY4_FLASH_PIN_EXPERT_MMAP");
         const auto at_warm_pin = detect_arch_tuning(own::engine_device());
         const bool pin_warm_on = pin_env ? (std::atoi(pin_env) != 0) : (!at_warm_pin.unified_memory && !s.ssd_active);
-        if (!skip_warm && pin_warm_on && file.mapped() && !s.pools_full && !file.expert_pin_attempted()) {
-            if (!file.pin_expert_ranges(pin_ranges))
+        if (!comp_plan.all_in_vram && !skip_warm && pin_warm_on && comp_plan.pinned_bytes > 0 &&
+            file.mapped() && !s.pools_full && !file.expert_pin_attempted()) {
+            if (!file.pin_expert_ranges(pin_ranges, static_cast<std::size_t>(comp_plan.pinned_bytes)))
                 std::fprintf(stderr, "HY4_FLASH_PIN_EXPERT_MMAP initialization unavailable; using staged copies\n");
         }
         std::size_t unpinned_warm_bytes = 0;

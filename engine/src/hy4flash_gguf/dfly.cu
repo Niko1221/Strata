@@ -1899,10 +1899,10 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 if (!tw.peer_lm->lm_head_prefill(h_base, base_logits, k, s))
                     throw std::runtime_error("peer lm_head_prefill failed");
             } else if (tw.output_type == kBF16) {
-                const int pad_cols = (k == 1) ? 1 : (k == 2) ? 2 : (k <= 4) ? 4 : 8;
-                base_row = (k == 1 || k == 2 || k == 4) ? slot_offset : 0;
-                own::bf16_gemv_cols(hs + (std::size_t) base_row * n, static_cast<const uint16_t*>(tw.output),
-                                    base_logits, n, vocab, pad_cols, s);
+                // bf16_gemv_r4 handles exact ncols=1..8 in a single read of output.weight (0 wasted padding!).
+                base_row = slot_offset;
+                own::bf16_gemv_cols(h_base, static_cast<const uint16_t*>(tw.output),
+                                    base_logits, n, vocab, k, s);
             } else {
                 base_row = slot_offset;
                 own::quantize_act(h_base, hs_q8, n, k, s);

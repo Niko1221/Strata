@@ -1,10 +1,11 @@
 #pragma once
 // Run DFly proposal, target verification and rollback against one shared target cache.
+#include "strata/hy4flash_gguf/cost_learner.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
-#include "strata/hy4flash_gguf/suffix_drafter.hpp"
+#include "strata/hy4flash_gguf/suffix_sam.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -44,8 +45,10 @@ struct DflyRuntime {
     DflyDrafter drafter;
     DflyCapture tail;      ///< one row, the prompt's last position
     DflyCapture win;       ///< up to kMaxK + 1 rows, a verify window
-    /// Plan 2 E2-E4: zero-VRAM suffix lookup drafter (works standalone or chained after DFly2.1).
-    SuffixLookupDrafter suffix;
+    /// Stage W2: 128K Incremental Suffix-SAM + polynomial numeric + lazy shadow drafter (0 B VRAM).
+    SuffixSamDrafter suffix;
+    /// Per-context-bucket trimmed-mean CostLearner (0..6K, 6K..24K, 24K+).
+    CostLearner cost_learner;
     /// The confidence window's measured cost of a round minus its proposal, by kv. It describes the card, so
     /// requests share it.
     DflyWindowCosts verify_costs;
@@ -95,5 +98,13 @@ struct DflyRequest {
 DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::string& pack,
                          const ForwardOptions& fo, DenseResidency& dense, KvCache& cache, DflyRuntime& rt,
                          const DflyRequest& req, std::vector<int32_t>& produced, DflyStats& st, std::string& err);
+
+/// Zero-env Stage W2 DFly telemetry counters (SuffixSamDrafter 128K + CostLearner).
+struct DflyV2Telemetry {
+    std::uint64_t sam128k_queries = 0;
+    std::uint64_t sam128k_hits = 0;
+    std::uint64_t cost_learner_rounds = 0;
+};
+DflyV2Telemetry dfly_v2_telemetry() noexcept;
 
 }  // namespace strata::hy4_flash
