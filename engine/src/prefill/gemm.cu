@@ -100,6 +100,9 @@
 #if defined(__HIPCC__)
 #include <hip/hip_fp16.h>
 #endif
+#if defined(STRATA_HIP_GFX906)
+#include "gfx906_prep.hip.h"
+#endif
 
 namespace strata::prefill {
 namespace {
@@ -1122,6 +1125,12 @@ Gemm::~Gemm() {
     if (tc_w_) cudaFree(tc_w_);
     if (tc_x_) cudaFree(tc_x_);
     if (unpadded_x_) cudaFree(unpadded_x_);
+#if defined(STRATA_HIP_GFX906)
+    if (g906_xk_) cudaFree(g906_xk_);
+    if (g906_buf_) cudaFree(g906_buf_);
+    for (void* a : g906_arenas_) (void) cudaFree(a);
+    g906_arenas_.clear();
+#endif
     if (!external_) {
         if (scratch_) cudaFree(scratch_);
         if (workspace_) cudaFree(workspace_);
@@ -1685,11 +1694,151 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = (uint16_t) (__float_as_uint(__half2float(in[i])) >> 16);   // exact: the value was a BF16
 }
+#if defined(STRATA_HIP_GFX906)
+// STRATA_GFX906_DENSE_W8=1 (opt-in, labteral/gfx906-stack 0052/0055/0059): dense prompt products on the gfx906 W8A8
+// kernel (gfx906_gemm.hip.h): int8 weight with one scale a row (optionally kept in VRAM), int8 activations quantized
+// in one pass, int32 sums over all of K.  Not bitwise: rocBLAS's FP16 GEMM sums in another order.
+//   - the int8 weight stays in VRAM after its first product (keep_w: the projection wrappers, whose weights never
+//     move), while the card keeps STRATA_GFX906_W8_RESERVE_MIB (900) free, up to STRATA_GFX906_W8_CACHE_MIB (default: no
+//     other bound; 0: none).  Without room a weight is quantized for every product.
+//   - activations go to int8 in one pass, from BF16 (quant_row) or FP16, and the hyper-connection read's down and
+//     inject products share them (share_x); inject's 4 columns have their own kernel.
+bool Gemm::gfx906_prep(const uint16_t* X, bool x_bf16, int type, const void* W, float* Y, int64_t T, int64_t N, int64_t K,
+                       int64_t ldy) {
+    static const bool on = [] { const char* v = std::getenv("STRATA_GFX906_DENSE_W8"); return v != nullptr && std::atoi(v) != 0; }();
+    if (!on) return false;
+    static const int64_t min_t = [] { const char* v = std::getenv("STRATA_GFX906_DENSE_W8_MIN_T"); return v ? std::atoll(v) : (int64_t) 1024; }();
+    static const int64_t reserve = [] { const char* v = std::getenv("STRATA_GFX906_W8_RESERVE_MIB"); return (v ? std::atoll(v) : 900ll) << 20; }();
+    static const bool ksplit_on = [] { const char* v = std::getenv("STRATA_GFX906_GEMM_KSPLIT"); return v == nullptr || std::atoi(v) != 0; }();
+    if (g906_w8_left_ < 0) {
+        const char* v = std::getenv("STRATA_GFX906_W8_CACHE_MIB");
+        g906_w8_left_ = v ? std::max<int64_t>(0, std::atoll(v)) << 20 : 1ll << 40;
+    }
+    if (T < min_t || N < 4 || (N & 3) != 0 || (K & 63) != 0 || (ldy & 3) != 0 || K <= 0 ||
+        T > INT_MAX || N > INT_MAX || ldy > INT_MAX || N * K > scratch_elems_ || !gfx906_gemm::quant_row_covers(K) ||
+        (((uintptr_t) X | (uintptr_t) W | (uintptr_t) Y) & 15) != 0)
+        return false;
+    hipStream_t st = (hipStream_t) stream_;
+    const int L = gfx906_gemm::row_stride(K);
+    const auto up = [](int64_t v) { return (v + 255) & ~(int64_t) 255; };
+    const auto grow_to = [&](void*& p, size_t& have, size_t want) {
+        if (have >= want) return true;
+        (void) hipStreamSynchronize(st);   // an earlier product may still read the old buffer
+        if (p) (void) hipFree(p);
+        p = nullptr;
+        have = 0;
+        if (hipMalloc(&p, want) != hipSuccess) { (void) hipGetLastError(); p = nullptr; return false; }
+        have = want;
+        return true;
+    };
+    const int64_t slice = std::max<int64_t>(1, std::min<int64_t>(T, (16ll << 20) / K));
+    const int64_t tail = x_bf16 && T % slice < min_t ? T % slice : 0, T8 = T - tail;   // T % slice = 0: no tail
+    // the activations: all rows at once when the next product reads them again, else in slices
+    const int share = share_x_;
+    bool have_x = share == 2 && g906_xk_src_ == X && g906_xk_t_ == T8 && g906_xk_k_ == K;
+    bool all_x = have_x;
+    if (share == 1) all_x = grow_to(g906_xk_, g906_xk_bytes_, (size_t) (up(T8 * L) + up(T8 * 4)));
+    if (share != 0) g906_xk_src_ = nullptr;
+    // the weight: kept, or prepared into the product buffer
+    const int64_t wb = up(N * L), wneed = wb + up(N * 4);
+    int8_t* wq = nullptr;
+    for (const G906W8Entry& e : g906_w8_)
+        if (e.p == W && e.type == type && e.n == N && e.k == K) { wq = (int8_t*) e.d; break; }
+    bool fill = wq == nullptr;
+    if (fill && keep_w_ && g906_w8_left_ >= wneed) {
+        constexpr int64_t kArena = 64ll << 20;
+        if (g906_arenas_.empty() || g906_arena_off_ + wneed > g906_arena_size_) {
+            const int64_t want = std::max(kArena, wneed);
+            size_t fb = 0, tb = 0;
+            void* a = nullptr;
+            if (hipMemGetInfo(&fb, &tb) == hipSuccess && (int64_t) fb >= want + reserve && hipMalloc(&a, (size_t) want) == hipSuccess) {
+                g906_arenas_.push_back(a);
+                g906_arena_off_ = 0;
+                g906_arena_size_ = want;
+            } else {
+                (void) hipGetLastError();
+                g906_w8_left_ = 0;   // no room: stop trying
+                std::fprintf(stderr, "strata prefill: gfx906 int8 weights kept in VRAM: %zu, %lld MiB; the rest is prepared for every product\n",
+                             g906_w8_.size(), (long long) (g906_w8_used_ >> 20));
+            }
+        }
+        if (g906_w8_left_ >= wneed) {
+            wq = (int8_t*) g906_arenas_.back() + g906_arena_off_;
+            g906_arena_off_ += wneed;
+            g906_w8_used_ += wneed;
+            g906_w8_left_ -= wneed;
+            g906_w8_.push_back({W, type, N, K, wq});
+        }
+    }
+    const int64_t wtmp = wq == nullptr ? wneed : 0;
+    const int64_t xneed = all_x ? 0 : up(slice * L) + up(slice * 4);
+    if (wtmp + xneed > 0 && !grow_to(g906_buf_, g906_bytes_, (size_t) (wtmp + xneed))) {
+        if (fill && wq != nullptr) g906_w8_.pop_back();   // its int8 form was not written
+        return false;
+    }
+    if (wq == nullptr) wq = (int8_t*) g906_buf_;
+    float* sw = (float*) (wq + wb);
+    if (fill) {
+        if (type >= 0) strata::kernels::dequant_f16(type, W, 0, N, K, scratch_, stream_);
+        gfx906_gemm::check(type < 0 ? gfx906_gemm::quantize_rows<true>((const uint16_t*) W, (int) N, (int) K, wq, sw, st, L)
+                                    : gfx906_gemm::quantize_rows<false>(scratch_, (int) N, (int) K, wq, sw, st, L), "gfx906 int8 weight");
+    }
+    int8_t* xq = all_x ? (int8_t*) g906_xk_ : (int8_t*) g906_buf_ + wtmp;
+    const int64_t step = all_x ? T8 : slice;
+    float* sx = (float*) (xq + up(step * L));
+    // two waves per SIMD; with rows end to end (STRATA_GFX906_ROW_PAD=0) one wave with read-ahead is faster on these shapes
+    const bool one_wave = L == K && (K % 2048) == 0 && N <= 2048;
+    for (int64_t t0 = 0; t0 < T8; t0 += step) {
+        const int64_t n = std::min<int64_t>(step, T8 - t0);
+        if (!have_x)
+            gfx906_gemm::check((x_bf16 ? gfx906_gemm::quantize_rows<true>(X + t0 * K, (int) n, (int) K, xq, sx, st, L)
+                                     : gfx906_gemm::quantize_rows<false>(X + t0 * K, (int) n, (int) K, xq, sx, st, L)), "gfx906 int8 activations");
+        float* y = Y + t0 * ldy;
+        const int64_t tiles = ((N + 127) / 128) * ((n + 127) / 128);
+        const int ks = ksplit_on && tiles < (all_x ? 240 : 120) ? (int) std::max<int64_t>(1, std::min<int64_t>((239 + tiles) / tiles, K / 512)) : 1;
+        gfx906_gemm::check((N == 4 && K % 1024 == 0 ? gfx906_gemm::launch_gemv4(xq, sx, wq, sw, y, (int) n, (int) K, (int) ldy, st, L)
+           : ks > 1 ? gfx906_gemm::launch_i8k<8, 8, 0, 0, 0, false>(xq, sx, wq, sw, y, (int) n, (int) N, (int) K, (int) ldy, st, ks, L)
+           : one_wave ? gfx906_gemm::launch_i8k<8, 8, 0>(xq, sx, wq, sw, y, (int) n, (int) N, (int) K, (int) ldy, st, 1, L)
+                      : gfx906_gemm::launch_i8k<8, 8, 0, 0, 0, false>(xq, sx, wq, sw, y, (int) n, (int) N, (int) K, (int) ldy, st, 1, L)),
+           "gfx906 W8A8 product");
+    }
+    if (share == 1 && all_x) { g906_xk_src_ = X; g906_xk_t_ = T8; g906_xk_k_ = K; }
+    if (tail > 0) {   // bf16()'s last short slice: FP16 copies, f16()
+        if (tc_w_elems_ < N * K || tc_x_elems_ < tail * K) (void) hipStreamSynchronize(st);
+        if (!rdna2_grow(tc_w_, tc_w_elems_, (N * K + 1) / 2) || !rdna2_grow(tc_x_, tc_x_elems_, (tail * K + 1) / 2)) {
+            std::fprintf(stderr, "prefill gemm: no GPU memory for the FP16 copies of a %lld x %lld product\n", (long long) N, (long long) K);
+            std::exit(1);
+        }
+        bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>((const uint16_t*) W, (__half*) tc_w_, N * K);
+        bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(X + T8 * K, (__half*) tc_x_, tail * K);
+        f16(tc_x_, tc_w_, Y + T8 * ldy, tail, N, K, ldy, 0.0f);
+    }
+    return true;
+}
+#endif
+
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
+#if defined(STRATA_HIP_GFX906)
+    if (beta == 0.0f && ldx == 0 && K > 0) {
+        const bool xf16 = f16_io_ || x_f16;
+        if (N == 1) {   // the shared expert's scalar gate: one output column (STRATA_GFX906_GATE_DOT=1; another summation order)
+            static const bool gate_dot = [] { const char* v = std::getenv("STRATA_GFX906_GATE_DOT"); return v != nullptr && std::atoi(v) != 0; }();
+            static const int64_t gmin = [] { const char* v = std::getenv("STRATA_GFX906_GATE_DOT_MIN_T"); return v ? std::atoll(v) : (int64_t) 1024; }();
+            if (gate_dot && T >= gmin && K % 512 == 0 && T <= INT_MAX && K <= INT_MAX && ldy <= INT_MAX &&
+                (((uintptr_t) X | (uintptr_t) W) & 15) == 0) {
+                gfx906_gemm::check(gfx906_gemm::launch_dot1(X, W, Y, (int) T, (int) K, (int) ldy, (hipStream_t) stream_, xf16),
+                                   "gfx906 gate product");
+                return;
+            }
+        } else if (gfx906_prep(X, !xf16, -1, W, Y, T, N, K, ldy)) {
+            return;
+        }
+    }
+#endif
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
@@ -2248,6 +2397,9 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                              "copied unpadded (no device memory)\n", (long long) ldx, (long long) K);
         std::exit(1);
     }
+#if defined(STRATA_HIP_GFX906)
+    if (beta == 0.0f && (ldx == 0 || ldx == K) && gfx906_prep(X, !f16_io_, ggml_type, W_blocks, Y, T, N, K, ldy > 0 ? ldy : N)) return;
+#endif
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
