@@ -7782,6 +7782,28 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 }
 
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+bool qsa_prompt_attn_rdna2_enabled() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_Q4_RDNA2_ATTN");
+        const char* opt = std::getenv("STRATA_Q4_OPT");
+        if (opt && opt[0] == '0') return false;
+        return e && e[0] == '1' && !e[1] && !std::getenv("STRATA_F16_RANGE") && !std::getenv("STRATA_DBG_NAN");
+    }();
+    if (!enabled) return false;
+    int device;
+    if (hipGetDevice(&device) != hipSuccess) return false;
+    thread_local int last = -1;
+    thread_local bool match = false;
+    if (last != device) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
+        match = std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 &&
+                (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':') && prop.warpSize == 32;
+        last = device;
+    }
+    return match;
+}
+
 bool qsa_prompt_attn_rdna2(const float* q, uint16_t* q16, int16_t* q_lo, const QsaAttnPools& pools, const int32_t* ids,
                            const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;

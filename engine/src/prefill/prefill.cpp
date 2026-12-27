@@ -2304,9 +2304,18 @@ uint64_t gdn_set_bytes(size_t T) {
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     return a.used;
 }
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+// The count-only and bounded QSA allocators must agree even when the aliased layout returns early.
+int16_t* take_rdna2_q_lo(Alloc& a, size_t T, bool& ok) {
+    return strata::kernels::qsa_prompt_attn_rdna2_enabled() ? a.take<int16_t>(T * kQW, ok) : nullptr;
+}
+#endif
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+    take_rdna2_q_lo(a, T, ok);
+#endif
     if (pf_qsa_alias_on()) {
         a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok); a.take<float>(T * kQW, ok);
         a.take<int32_t>(T * (size_t) cap, ok);
@@ -3461,6 +3470,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
+#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
+        m.q_lo = take_rdna2_q_lo(b, T, ok);
+#endif
         if (pf_qsa_alias_on()) {
             m.Qf = b.take<float>(T * kQFull, ok); m.q = b.take<float>(T * kQW, ok); m.attn = b.take<float>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
@@ -3484,9 +3496,6 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
             m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         }
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-        m.q_lo = Gemm::rdna2_prompt() ? b.take<int16_t>(T * kQW, ok) : nullptr;
-#endif
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
