@@ -410,7 +410,7 @@ public:
             fwd = a + 1 + n;
             bool alive = true;
             for (int i = 1; i <= n && alive; ++i) alive = push_emit(tr.tok[path[i]]);
-            if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), a + 1 + n);
+            if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), static_cast<int>(tok.size()));
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int)tok.size());
             const double itms = (now_s() - ti0) * 1000.0;

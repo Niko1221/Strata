@@ -188,7 +188,16 @@ HY4_XE2_FN es::simd<uint32_t, DW> ld_run(const uint8_t* p) {
 template <Prefetch PF, int BYTES>
 HY4_XE2_FN void pf_run(const uint8_t* p) {
     if constexpr (PF != Prefetch::None) {
-        urange<(BYTES + 255) / 256>([&](auto i) HY4_XE2_LAMBDA { pf<PF, 64>(p + 256 * i); });
+        // The final panel can end exactly at a device allocation boundary.
+        // A Q8_0 tile, for example, has four full blocks and one cache line.
+        static_assert(BYTES > 0 && BYTES % 64 == 0);
+        constexpr int blocks = BYTES / 256;
+        urange<blocks>([&](auto i) HY4_XE2_LAMBDA { pf<PF, 64>(p + 256 * i); });
+        if constexpr (BYTES % 256 != 0) {
+            urange<(BYTES % 256) / 64>([&](auto i) HY4_XE2_LAMBDA {
+                pf<PF, 16>(p + 256 * blocks + 64 * i);
+            });
+        }
     }
 }
 
