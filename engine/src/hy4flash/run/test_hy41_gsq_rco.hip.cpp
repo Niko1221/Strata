@@ -446,7 +446,8 @@ int main() {
                 t_r3.gemm_path != gq::GgufGemmPath::Rdna3Wmma ||
                 t_r35.gemm_path != gq::GgufGemmPath::Rdna35Uma ||
                 t_r2.gemm_path != gq::GgufGemmPath::Rdna2Fdot2 ||
-                t_r35.pf_gemm_bm != 32 || t_r35.gemv_max_m != 12 ||
+                !t_r35.use_wmma_g11_rdna35 || t_r35.use_wmma_g11_rdna3 || t_r35.use_wmma_g12 ||
+                t_r35.pf_gemm_bm != 64 || t_r35.gemv_max_m != 8 ||
                 t_r3.pf_gemm_bm != 64 || t_r4.pf_gemm_bm != 64 ||
                 t_r2.use_wmma_g12 || t_r2.use_wmma_g11_rdna3 || t_r2.use_wmma_g11_rdna35) {
                 std::fprintf(stderr, "FAIL [arch-sep]: per-arch tuning paths not strictly separated!\n");
