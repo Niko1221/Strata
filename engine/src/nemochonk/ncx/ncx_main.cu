@@ -7119,8 +7119,8 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
                                     smv >= 80, det_topk);
             }
             if (det_topk) {
-                if (topk_fast && T <= 8 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
-                                                                d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
+                if (topk_fast && T <= 32 && ncx::launch_topk_par(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK,
+                                                                 d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
                 else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
                 else ncx::launch_topk_det(d_idx_scores, p0 + t0 + tc, d_idx_topk + (size_t)t0 * DSA_TOPK, p0 + t0, tc, DSA_TOPK, st);
             }

@@ -426,6 +426,217 @@ __global__ void __launch_bounds__(128, 2) k_dsa_indexer_scores_fast(
 #endif
 }
 
+
+// V100-class (sm_60/sm_70) tiled FP32 DSA indexer scorer.
+// The portable scorer uses one CTA per query token and 8 keys, so every query re-reads the whole
+// indexer K cache.  This tile reuses K[64,128] across 16 query tokens and Q[16,128] across 64 keys
+// in shared memory, cutting K-cache traffic 16x while keeping the exact BF16->FP32 score formula.
+__global__ void __launch_bounds__(256, 2) k_dsa_indexer_scores_tile_f32(
+    const __nv_bfloat16* __restrict__ q_idx,
+    const __nv_bfloat16* __restrict__ w_idx,
+    const __nv_bfloat16* __restrict__ idx_k_cache,
+    float* __restrict__ scores,
+    int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+    constexpr int QT = 16, KT = 64, DIM = 128, PAD = 129;
+    const int j0 = blockIdx.x * KT;
+    const int t0 = blockIdx.y * QT;
+    const int tc = min(QT, T - t0);
+    if (tc <= 0 || j0 > pos_start + t0 + tc - 1) return;
+    const int jc = min(KT, (pos_start + t0 + tc) - j0);
+    const int tid = threadIdx.x;
+    const int qr = tid >> 4;
+    const int kl = tid & 15;
+
+    __shared__ float sK[KT][PAD];
+    __shared__ float sQ[QT][PAD];
+    __shared__ float sW[QT][8];
+
+    // Load K[j0..j0+63, 0..127] once per 16-query tile (4 uint4 vectors per thread).
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        const int idx = tid + it * 256;
+        const int jr = idx >> 4;
+        const int kc = (idx & 15) << 3;
+        float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (jr < jc) {
+            const __nv_bfloat16* src = idx_k_cache + (size_t)(j0 + jr) * DIM + kc;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = __bfloat162float(src[i]);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) sK[jr][kc + i] = v[i];
+    }
+    if (tid < QT * 8) {
+        const int wr = tid >> 3, h = tid & 7;
+        sW[wr][h] = (wr < tc && h < idx_heads)
+            ? (__bfloat162float(__ldg(w_idx + (size_t)(t0 + wr) * idx_heads + h)) * w_scale)
+            : 0.0f;
+    }
+    __syncthreads();
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int kbase = kl;
+    for (int h = 0; h < idx_heads; ++h) {
+        // Load Q for this head: one 8-element BF16 vector per thread covers all 16 rows.
+        float qv8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        if (qr < tc) {
+            const int qc = kl << 3;
+            const __nv_bfloat16* src = q_idx + ((size_t)(t0 + qr) * idx_heads + h) * DIM + qc;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) qv8[i] = __bfloat162float(src[i]);
+        }
+        const int qc = kl << 3;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) sQ[qr][qc + i] = qv8[i];
+        __syncthreads();
+
+        float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (qr < tc) {
+            #pragma unroll 4
+            for (int d = 0; d < DIM; ++d) {
+                const float q = sQ[qr][d];
+                dot[0] = fmaf(q, sK[kbase + 0][d], dot[0]);
+                dot[1] = fmaf(q, sK[kbase + 16][d], dot[1]);
+                dot[2] = fmaf(q, sK[kbase + 32][d], dot[2]);
+                dot[3] = fmaf(q, sK[kbase + 48][d], dot[3]);
+            }
+            const float wh = sW[qr][h];
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) acc[n] = fmaf(wh, fmaxf(0.0f, dot[n]), acc[n]);
+        }
+        __syncthreads();
+    }
+
+    if (qr < tc) {
+        const int lim = pos_start + t0 + qr;
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int col = j0 + kbase + 16 * n;
+            if (col <= lim) scores[(size_t)(t0 + qr) * score_stride + col] = acc[n];
+        }
+    }
+}
+
+// V100/Turing (sm_70/sm_75, no BF16 tensor cores) DSA indexer scorer on FP16 WMMA.
+// BF16 values are exact in FP16 unless |x| leaves [6e-5, 65504], so stage the same
+// clamped bf16->fp16 conversion used by the sm_70 WMMA GEMM while loading shared memory.
+// 32 query tokens x 64 keys per CTA; K[64,128] is read once per 32 queries instead of
+// once per query. Four warps each compute a 16x32 tile (two wmma m16n16k16 accumulators).
+__global__ void __launch_bounds__(128, 2) k_dsa_indexer_scores_v100_wmma(
+    const __nv_bfloat16* __restrict__ q_idx,
+    const __nv_bfloat16* __restrict__ w_idx,
+    const __nv_bfloat16* __restrict__ idx_k_cache,
+    float* __restrict__ scores,
+    int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    constexpr int QT = 32, KT = 64, DIM = 128, KSTR = 136;  // KSTR padded to keep wmma loads aligned/conflict-free
+    const int j0 = blockIdx.x * KT;
+    const int t0 = blockIdx.y * QT;
+    const int tc = min(QT, T - t0);
+    if (tc <= 0 || j0 > pos_start + t0 + tc - 1) return;
+    const int jc = min(KT, (pos_start + t0 + tc) - j0);
+    const int tid = threadIdx.x;
+
+    __shared__ __align__(16) __half sK[KT][KSTR];
+    __shared__ __align__(16) __half sQ[QT][KSTR];
+    __shared__ float sW[QT][8];
+    __shared__ float sDot[QT][KT];
+    __shared__ float sTot[QT][KT];
+
+    for (int idx = tid; idx < QT * KT; idx += 128) {
+        const int qr = idx >> 6, jr = idx & 63;
+        sTot[qr][jr] = 0.0f;
+    }
+    for (int idx = tid; idx < QT * 8; idx += 128) {
+        const int wr = idx >> 3, h = idx & 7;
+        sW[wr][h] = (wr < tc && h < idx_heads)
+            ? (__bfloat162float(__ldg(w_idx + (size_t)(t0 + wr) * idx_heads + h)) * w_scale)
+            : 0.0f;
+    }
+    // Stage K tile once, converting 8 BF16 values per uint4 load to 8 FP16 values.
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int idx = tid + it * 128;
+        const int jr = idx >> 4;
+        const int kc = (idx & 15) << 3;
+        uint4 u = make_uint4(0, 0, 0, 0);
+        if (jr < jc) u = __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (size_t)(j0 + jr) * DIM + kc));
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+        uint32_t o[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float lo = fminf(fmaxf(__uint_as_float(w[q] << 16), -65504.f), 65504.f);
+            const float hi = fminf(fmaxf(__uint_as_float(w[q] & 0xFFFF0000u), -65504.f), 65504.f);
+            const __half2 h2 = __floats2half2_rn(lo, hi);
+            o[q] = *reinterpret_cast<const uint32_t*>(&h2);
+        }
+        *reinterpret_cast<uint4*>(&sK[jr][kc]) = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+
+    using namespace nvcuda;
+    const int wid = tid >> 5;
+    const int qblock = wid >> 1;
+    const int kblock = wid & 1;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c0, c1;
+
+    for (int h = 0; h < idx_heads; ++h) {
+        // Stage Q for this head (32 rows x 128 dims = 512 uint4s = 4 per thread).
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int idx = tid + it * 128;
+            const int qr = idx >> 4;
+            const int kc = (idx & 15) << 3;
+            uint4 u = make_uint4(0, 0, 0, 0);
+            if (qr < tc) u = __ldg(reinterpret_cast<const uint4*>(
+                q_idx + ((size_t)(t0 + qr) * idx_heads + h) * DIM + kc));
+            const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+            uint32_t o[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float lo = fminf(fmaxf(__uint_as_float(w[q] << 16), -65504.f), 65504.f);
+                const float hi = fminf(fmaxf(__uint_as_float(w[q] & 0xFFFF0000u), -65504.f), 65504.f);
+                const __half2 h2 = __floats2half2_rn(lo, hi);
+                o[q] = *reinterpret_cast<const uint32_t*>(&h2);
+            }
+            *reinterpret_cast<uint4*>(&sQ[qr][kc]) = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+        __syncthreads();
+
+        wmma::fill_fragment(c0, 0.0f);
+        wmma::fill_fragment(c1, 0.0f);
+        #pragma unroll
+        for (int k0 = 0; k0 < DIM; k0 += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b0, b1;
+            wmma::load_matrix_sync(fa, &sQ[qblock * 16][k0], KSTR);
+            wmma::load_matrix_sync(b0, &sK[kblock * 32 + 0][k0], KSTR);
+            wmma::load_matrix_sync(b1, &sK[kblock * 32 + 16][k0], KSTR);
+            wmma::mma_sync(c0, fa, b0, c0);
+            wmma::mma_sync(c1, fa, b1, c1);
+        }
+        wmma::store_matrix_sync(&sDot[qblock * 16][kblock * 32 + 0], c0, KT, wmma::mem_row_major);
+        wmma::store_matrix_sync(&sDot[qblock * 16][kblock * 32 + 16], c1, KT, wmma::mem_row_major);
+        __syncthreads();
+
+        for (int idx = tid; idx < QT * KT; idx += 128) {
+            const int qr = idx >> 6, jr = idx & 63;
+            sTot[qr][jr] = fmaf(sW[qr][h], fmaxf(0.0f, sDot[qr][jr]), sTot[qr][jr]);
+        }
+        __syncthreads();
+    }
+
+    for (int idx = tid; idx < QT * KT; idx += 128) {
+        const int qr = idx >> 6, jr = idx & 63;
+        const int col = j0 + jr;
+        if (qr < tc && col <= pos_start + t0 + qr)
+            scores[(size_t)(t0 + qr) * score_stride + col] = sTot[qr][jr];
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores;
+    (void)pos_start; (void)T; (void)score_stride; (void)idx_heads; (void)w_scale;
+#endif
+}
+
 __device__ __forceinline__ uint32_t mqa_pack_bf16(float x, float y) {
     return (uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(x)) |
            ((uint32_t)__bfloat16_as_ushort(__float2bfloat16_rn(y)) << 16);
@@ -1042,6 +1253,20 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
         const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
         dim3 grid((max_kv + 63) / 64, (T + 63) / 64);
         k_dsa_indexer_scores_fast<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
+        return true;
+    }
+    if (sm_ver >= 70 && sm_ver < 80 && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
+        const int max_kv = pos_start + T;
+        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+        dim3 grid((max_kv + 63) / 64, (T + 31) / 32);
+        k_dsa_indexer_scores_v100_wmma<<<grid, 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
+        return true;
+    }
+    if (T >= 16 && idx_dim == 128 && idx_heads <= 8) {
+        const int max_kv = pos_start + T;
+        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+        dim3 grid((max_kv + 63) / 64, (T + 15) / 16);
+        k_dsa_indexer_scores_tile_f32<<<grid, 256, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, w_scale);
         return true;
     }
 #else
