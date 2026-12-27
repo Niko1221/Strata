@@ -284,13 +284,31 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     return true;
 }
 
+// Tekken reserves ids < 1000 for control tokens, but only the named ones in
+// tokenizer-serve/vocab.json are ever legitimate output. The rest are unnamed
+// <SPECIAL_n> placeholders: sampling them self-reinforces into garbage, so they
+// are never samplable (sampled or greedy). Allowlist = named ids from vocab.json.
+static bool ncx_forbidden_special(int id) {
+    if (id < 0 || id >= 1000) return false;
+    switch (id) {
+        case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8:
+        case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
+        case 17: case 18: case 19: case 24: case 25: case 32: case 33: case 34:
+        case 35: case 36: case 37:
+            return false;
+        default:
+            return true;
+    }
+}
+
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
     auto safe_lg = [&](int id) -> float {
+        if (ncx_forbidden_special(id)) return -1e30f;
         const float v = lg[(size_t)id];
         return std::isfinite(v) ? v : -1e30f;
-    };
+    };}, {
     std::vector<int> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
     std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
@@ -314,6 +332,14 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
 }
 
 static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    {  // Drop unnamed <SPECIAL_n> placeholders before any sampling math.
+        int first_allowed = -1;
+        for (int i = 0; i < cnt; ++i) if (!ncx_forbidden_special(cands[i].id)) { first_allowed = cands[i].id; break; }
+        int w = 0;
+        for (int r = 0; r < cnt; ++r) if (!ncx_forbidden_special(cands[r].id)) cands[w++] = cands[r];
+        cnt = w;
+        if (cnt == 0) return first_allowed >= 0 ? first_allowed : 0;
+    }
     const int NC = 512;
     const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
     if (cnt > n_sort) {
@@ -1093,7 +1119,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- decode ----
         if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
         auto pick = [&]() -> int {
-            if (temp <= 0.f) return e.argmax_row0();
+            if (temp <= 0.f) {
+                int r = e.argmax_row0();
+                if (!ncx_forbidden_special(r)) return r;
+                // Rare: argmax is an unnamed placeholder. Rescan the host row
+                // and take the best allowed token instead of the GPU argmax.
+                CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+                int best = r; float bv = -1e30f;
+                for (int i = 0; i < VOCAB; ++i) if (!ncx_forbidden_special(i) && row[(size_t)i] > bv) { bv = row[(size_t)i]; best = i; }
+                return best;
+            }
             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();
