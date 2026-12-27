@@ -590,7 +590,16 @@ public:
 #ifdef _WIN32
         const bool safe_to_pin = ((double)arena_span < 0.45 * ram_bytes) && ((double)arena_span + (double)(10ull << 30) < ram_bytes);
 #else
-        const bool safe_to_pin = ((double)arena_span < 0.85 * ram_bytes) && ((double)arena_span + (double)(6ull << 30) < ram_bytes);
+        // Respect Linux MemAvailable, cgroup v1/v2 memory.stat, and AMDGPU /sys/module/ttm/parameters/pages_limit
+        // so hipHostRegister never exhausts TTM/KFD pin limits and triggers OOM/lockup at 128K context!
+        const uint64_t pin_cap = kv_host_pin_ceiling_bytes();
+        const uint64_t pin_headroom = (uint64_t)4ull << 30;
+        const bool ttm_ok = (pin_cap > pin_headroom) && ((uint64_t)arena_span + pin_headroom <= pin_cap);
+#if !defined(HY4_CUDA) || !HY4_CUDA
+        const bool safe_to_pin = ttm_ok && ((double)arena_span < 0.50 * ram_bytes) && ((double)arena_span + (double)(14ull << 30) < ram_bytes);
+#else
+        const bool safe_to_pin = ttm_ok && ((double)arena_span < 0.80 * ram_bytes) && ((double)arena_span + (double)(8ull << 30) < ram_bytes);
+#endif
 #endif
         if (!force_bounce && (force_arena || safe_to_pin) && arena_span > 0) {
             if (hipHostRegister((void*)lo, arena_span, 0) == hipSuccess) {
