@@ -51,7 +51,10 @@ export HIP_PLATFORM=amd HIP_COMPILER=clang HIP_RUNTIME=rocclr ROCM_PATH=$HP HIP_
 # TheRock 7.14.x dists (the Strix Halo / gfx1151 package) keep libnuma, libz, libdrm ... in lib/rocm_sysdeps; older wheels have no such folder
 SYSDEPS=""; [ -d "$HP/lib/rocm_sysdeps" ] && SYSDEPS=";$HP/lib/rocm_sysdeps"
 HIPDEFS=(-DCMAKE_HIP_COMPILER=$HP/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=$HP "-DCMAKE_PREFIX_PATH=$HP;$LIBW$SYSDEPS"
-         "-DCMAKE_HIP_FLAGS=--rocm-path=$HP --rocm-device-lib-path=$HP/lib/llvm/amdgcn/bitcode")
+         "-DCMAKE_HIP_FLAGS=-isystem $HP/include --rocm-path=$HP --rocm-device-lib-path=$HP/lib/llvm/amdgcn/bitcode")
+# a distro HIP dev package (Ubuntu libamdhip64-dev: /usr/include/hip) must not shadow the headers of the ROCm in HP.
+# -isystem, not -I: clang drops a -I folder that is also one of its system folders, and HIP clang puts HP/include after /usr/include
+export CFLAGS="-isystem $HP/include ${CFLAGS:-}" CXXFLAGS="-isystem $HP/include ${CXXFLAGS:-}"
 st "start $V ($ARCHS) commit $COMMIT"
 cd "$SRC" || exit 1
 . "$SRC/tools/packaging/shape_build.sh"; shape_setup "$SRC"
