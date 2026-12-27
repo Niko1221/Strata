@@ -9000,10 +9000,13 @@ class ContentShape(unittest.TestCase):
         parts = [{"type": "text", "text": "Describe the clip."},
                  {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}]
         for stream in (False, True):
-            with self.subTest(stream=stream):
+            with self.subTest(stream=stream), \
+                    mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as generate:
                 status, body = self.post("/v1/chat/completions", {
                     "model": "x", "stream": stream, "messages": [{"role": "user", "content": parts}]})
+                generate.assert_not_called()
                 self.assertEqual(status, 400, body)
+                self.assertIn("messages[0].content[1]", body["error"]["message"])
                 self.assertIn("video_url", body["error"]["message"])
                 self.assertNotIn("base64", body["error"]["message"])
 
