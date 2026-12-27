@@ -60,6 +60,42 @@ the build stops as before. `setup.py` does not install an engine for a Maxwell c
 code for it. On a PC with only Maxwell cards it lists the card as not supported, prints this recipe as a warning and stops. If you
 try the build, please post a short chat and one code answer from the card.
 
+Six files need a patch on the current tree (engine 0.1.96), all of them one shared header plus an `#include`. Neither shim changes a
+card that already builds: they are keyed on `__CUDA_ARCH__`, so an sm_53 and newer pass sees CUDA's own declarations and the
+instructions it always saw. Two CUDA declarations are missing below their arch floor:
+
+- `__hfma2` — `cuda_fp16.hpp:2601` declares it only for `__CUDA_ARCH__ >= 530`. Reached from `kernels/cuda/qsa_attn_sm60.cuh`
+  (built for older archs by `STRATA_EXPERIMENTAL_SM60`), and from the Inkling kernels `ink_moe_cuda.cuh`, `ink_5060ti_fp8.cuh`,
+  `ink_rtx5090_kernels.cuh` and `ink_rtx5090_fp8.cuh`. `kernels/cuda/cuda_sm52_gaps.hpp` defines it through fp32 for older archs,
+  which is what CUDA's own pre-sm_53 fallbacks of the other half ops do. Declaring CUDA's other four half helpers as well costs 21
+  ambiguous-call errors, and `__hfma2_sat` is deliberately left out: nothing in the tree calls it and a non-saturating definition
+  would be a quiet trap.
+- `atomicAdd(double*, double)` — a cc 6.0 feature. Two sites: `kernels/cuda/vhead_bitplane.cu` (`atomicAdd(&s_grp[grp], …)`, the
+  rho-norm prelude; its Tensor-Core body is sm_80-guarded, that prelude is not) and `ink_moe_cuda.cuh`
+  (`atomicAdd(acc + d, (double)row[d])`). Both line numbers move by one with the `#include` line, so cite the call, not the line.
+The header does it with a compare-and-swap loop.
+
+Building the `strata` target alone only hits the first two files, because that binary contains no Inkling kernels
+(`nm -C build-q4-fat/strata | grep -ci "ink_moe|ink_rtx5090|ink_dspark"` is zero); the four Inkling headers appear as soon as you
+build the whole project, which is what was checked: `cmake --build build-q4-fat -j3` with `52;61` passes every target.
+`ink_dspark.cuh` reports the same two errors and needs no include of its own - it includes `ink_runner.cuh`, which pulls in two of
+the four.
+
+Neither is a Pascal problem: `cuobjdump --dump-sass` on a probe that uses all five half intrinsics shows zero `HFMA2`, `HMUL2` or
+`HADD2` in the sm_52 output (GM204 does half arithmetic through the fp32 pipe) while the same probe for sm_61 keeps its four native
+`HFMA2`s, and a single 1050 Ti measured 15.60 / 17.63 tokens a second cold / warm decode with the `52;61` binary against
+15.81 / 17.71 with the sm_61-only binary on the same prompt - inside the run-to-run spread, so carrying sm_52 code costs Pascal
+nothing. A `52;61` binary was run with a GTX 970 next to a GTX 1050 Ti as the primary card, on Qwen4-35B-A3B at IQ2_S: answers
+checked (arithmetic, a 3.4K-token prompt), both cards measured at 99-100 % during decode. That report, including what a 4 GB
+primary card gets out of a second old card, is
+[2026-12-27-community-gtx-1050ti-gtx-970-qwen4-35b-a3b](bench-results/2026-12-27-community-gtx-1050ti-gtx-970-qwen4-35b-a3b/).
+
+Two things to know before you try it. CUDA 12.9's `crt/math_functions.h` does not compile against a current glibc (Ubuntu 26.04
+ships 2.43): six of its own `cospi` / `sinpi` / `rsqrt` declarations clash with libm's and need `__THROW` on them. And the engine
+has no CUDA architecture check at startup (`gpu_arch_problem()` in `core/device.cu:224` is HIP-only), so an engine built for one
+architecture and pointed at a card it has no code for loads for 30 seconds and then fails in `fused_gr_read` with
+`invalid resource handle` rather than refusing the card.
+
 ## NVIDIA: the CUDA 12 engine
 
 CUDA 13 dropped Pascal and Volta and cannot compile for them. Setup therefore keeps a second engine, built with CUDA 12.9 and

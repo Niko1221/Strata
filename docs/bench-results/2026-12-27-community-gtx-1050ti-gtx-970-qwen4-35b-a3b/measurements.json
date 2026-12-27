@@ -1,0 +1,1587 @@
+{
+ "_meta": {
+  "engine_version": "0.1.96",
+  "engine_build": "build-q4-fat/strata (CMAKE_CUDA_ARCHITECTURES=52;61, STRATA_GEOMETRY=q4_lite, STRATA_ISA_FLOOR=avx, STRATA_EXPERIMENTAL_SM60=ON, g++-13); cuobjdump --list-elf lists 62 sm_52 and 62 sm_61 cubins",
+  "fallback_engine": "strata/build-q4-sm61/strata (sm_61 only: invalid resource handle on the 970, see engine-logs/sm61-engine-on-gpu1-probe.log.gz)",
+  "method": "each arm is one engine start with the same 1415-token prompt and 64 generated tokens at temperature 0, run twice: rep 0 is cold, rep 1 repeats the prompt and is served from the prompt cache. Prefill is reported for both, decode for both, as the project asks. The engine binary, the model files and the profile are identical in every arm; only args_extra changes.",
+  "prompt_note": "the first 1415-token prompt is cold, its repeat is warm from the prompt cache; \"cold\" and \"warm\" below refer to that pair",
+  "reproduction": "the second session reproduces warm decode to 0.1 % (re-split 22.11 vs 22.13) and to 1.2 % (re-shipped 19.78 vs 20.02); the first session's layer-split and peer rows were wrong in my notes and are corrected here",
+  "corrections": {
+   "peer-984": "the number I first wrote down (185.3 / 13.83 / 15.32) was wrong: 183.7 / 12.65 / 14.91",
+   "peer-984-1500": "the number I first wrote down (184.7 / 14.60 / 15.71) was wrong: 182.1 / 13.66 / 14.71",
+   "split-20": "the layer-split row I first wrote down (64.8 / 11.62 / 13.23, \"prefill -55%\") came from a start whose binary had no sm_52 code; that row described a broken run, not the mechanism. Measured properly it is 146.3 / 17.00 / 22.11 here and 154.6 / 18.24 / 22.13 in the second session, and the layer split is the best decode arm of this report",
+   "build scope": "the first pass built only the strata target, which hid four of the six files the sm_52 patch set touches; the whole-project build is what is documented now"
+  },
+  "paths": "Engine arguments in args_shared use <placeholder> names for the model files; run-config.json and the logs use the folder-relative form (models/, strata/, engine-logs/). The home folder and user name are removed everywhere. engine_log points into this folder."
+ },
+ "kvq4-ctrl": {
+  "mechanism": "expert cache storage tier on the second card",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--kv q4_0 --vram-reserve-mib 64",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 29.1,
+  "planned": {
+   "context": 4096,
+   "kv": "q4_0",
+   "expert_slots": 1171,
+   "experts": 10240,
+   "expert_cache_mib": 1097,
+   "expert_slots_primary": 1171,
+   "expert_cache_primary_mib": 1097,
+   "vram_free_mib": 239
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 8.18,
+    "prefill_tok_s": 173.0,
+    "decode_tok_s": 16.29,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 17732,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.33,
+    "prefill_tok_s": 4310.6,
+    "decode_tok_s": 19.04,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 58.3,
+    "hits": 9317,
+    "lookups": 15971,
+    "read_remotely": 4509,
+    "remotely_pct_of_routed": 22.0
+   },
+   {
+    "hit_rate_pct": 78.7,
+    "hits": 13893,
+    "lookups": 17653,
+    "read_remotely": 3147,
+    "remotely_pct_of_routed": 15.1
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.38,
+    "reserved_mib": 64,
+    "slots": 1169
+   }
+  ],
+  "engine_log": "engine-logs/q4-kvq4-ctrl.log.gz"
+ },
+ "mtp-one": {
+  "mechanism": "MTP drafter",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--mtp models/qwen4-iq2s/mtp-ista-q4k --spec 3 --spec-min-p 0.5",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 32.4,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 666,
+   "experts": 10240,
+   "expert_cache_mib": 623,
+   "expert_slots_primary": 666,
+   "expert_cache_primary_mib": 623,
+   "vram_free_mib": 655
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 9.93,
+    "prefill_tok_s": 142.5,
+    "decode_tok_s": 15.76,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 7313,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.38,
+    "prefill_tok_s": 3702.9,
+    "decode_tok_s": 17.53,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 52.6,
+    "hits": 8008,
+    "lookups": 15214,
+    "read_remotely": 5266,
+    "remotely_pct_of_routed": 25.7
+   },
+   {
+    "hit_rate_pct": 68.4,
+    "hits": 10817,
+    "lookups": 15808,
+    "read_remotely": 4992,
+    "remotely_pct_of_routed": 24.0
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.33,
+    "reserved_mib": 480,
+    "slots": 664
+   }
+  ],
+  "engine_log": "engine-logs/q4-mtp-one.log.gz"
+ },
+ "mtp-peer": {
+  "mechanism": "MTP drafter",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--mtp models/qwen4-iq2s/mtp-ista-q4k --spec 3 --spec-min-p 0.5 --gpu 0,1 --peer-device 1 --peer-reserve-mib 300 --peer-slots 1500",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 31.9,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 671,
+   "experts": 10240,
+   "expert_cache_mib": 623,
+   "expert_slots_primary": 671,
+   "expert_cache_primary_mib": 623,
+   "vram_free_mib": 653
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 7.93,
+    "prefill_tok_s": 178.3,
+    "decode_tok_s": 12.01,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 15735,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.41,
+    "prefill_tok_s": 3467.8,
+    "decode_tok_s": 14.84,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 25.6,
+    "hits": 3887,
+    "lookups": 15177,
+    "read_remotely": 5303,
+    "remotely_pct_of_routed": 25.9
+   },
+   {
+    "hit_rate_pct": 35.6,
+    "hits": 5343,
+    "lookups": 15024,
+    "read_remotely": 5776,
+    "remotely_pct_of_routed": 27.8
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.33,
+    "reserved_mib": 480,
+    "slots": 664
+   }
+  ],
+  "engine_log": "engine-logs/q4-mtp-peer.log.gz"
+ },
+ "fat-peer": {
+  "mechanism": "peer expert tier (PR #7310)",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--gpu 0,1 --peer-device 1 --peer-reserve-mib 300",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 33.4,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 671,
+   "experts": 10240,
+   "expert_cache_mib": 623,
+   "expert_slots_primary": 671,
+   "expert_cache_primary_mib": 623,
+   "vram_free_mib": 653
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 7.72,
+    "prefill_tok_s": 183.2,
+    "decode_tok_s": 14.18,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 11534,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.35,
+    "prefill_tok_s": 4061.0,
+    "decode_tok_s": 14.84,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 19.8,
+    "hits": 2231,
+    "lookups": 11251,
+    "read_remotely": 9229,
+    "remotely_pct_of_routed": 45.1
+   },
+   {
+    "hit_rate_pct": 25.0,
+    "hits": 2833,
+    "lookups": 11329,
+    "read_remotely": 9471,
+    "remotely_pct_of_routed": 45.5
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.33,
+    "reserved_mib": 480,
+    "slots": 664
+   }
+  ],
+  "engine_log": "engine-logs/q4-fat-peer.log.gz"
+ },
+ "fat-peer-ds": {
+  "mechanism": "peer expert tier (PR #7310)",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--gpu 0,1 --peer-device 1 --peer-reserve-mib 300",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 41.4,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 671,
+   "experts": 10240,
+   "expert_cache_mib": 623,
+   "expert_slots_primary": 671,
+   "expert_cache_primary_mib": 623,
+   "vram_free_mib": 653
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 7.81,
+    "prefill_tok_s": 181.1,
+    "decode_tok_s": 14.5,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 11534,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.35,
+    "prefill_tok_s": 4063.8,
+    "decode_tok_s": 14.97,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 19.8,
+    "hits": 2231,
+    "lookups": 11251,
+    "read_remotely": 9229,
+    "remotely_pct_of_routed": 45.1
+   },
+   {
+    "hit_rate_pct": 25.0,
+    "hits": 2833,
+    "lookups": 11329,
+    "read_remotely": 9471,
+    "remotely_pct_of_routed": 45.5
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.33,
+    "reserved_mib": 480,
+    "slots": 664
+   }
+  ],
+  "engine_log": "engine-logs/q4-fat-peer-ds.log.gz"
+ },
+ "peer-984": {
+  "mechanism": "peer expert tier (PR #7310)",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--gpu 0,1 --peer-device 1 --peer-reserve-mib 300 --expert-cache 984",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 33.7,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 737,
+   "experts": 10240,
+   "expert_cache_mib": 684,
+   "expert_slots_primary": 737,
+   "expert_cache_primary_mib": 684,
+   "vram_free_mib": 591
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 7.7,
+    "prefill_tok_s": 183.7,
+    "decode_tok_s": 12.65,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 11280,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.34,
+    "prefill_tok_s": 4107.8,
+    "decode_tok_s": 14.91,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 20.7,
+    "hits": 2327,
+    "lookups": 11263,
+    "read_remotely": 9217,
+    "remotely_pct_of_routed": 45.0
+   },
+   {
+    "hit_rate_pct": 25.7,
+    "hits": 2920,
+    "lookups": 11364,
+    "read_remotely": 9436,
+    "remotely_pct_of_routed": 45.4
+   }
+  ],
+  "engine_log": "engine-logs/q4-peer-984.log.gz"
+ },
+ "peer-984-1500": {
+  "mechanism": "peer expert tier (PR #7310)",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--gpu 0,1 --peer-device 1 --peer-reserve-mib 300 --expert-cache 984 --peer-slots 1500",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 32.4,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 742,
+   "experts": 10240,
+   "expert_cache_mib": 689,
+   "expert_slots_primary": 742,
+   "expert_cache_primary_mib": 689,
+   "vram_free_mib": 587
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 7.77,
+    "prefill_tok_s": 182.1,
+    "decode_tok_s": 13.66,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 15646,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.37,
+    "prefill_tok_s": 3820.5,
+    "decode_tok_s": 14.71,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 26.2,
+    "hits": 3987,
+    "lookups": 15194,
+    "read_remotely": 5286,
+    "remotely_pct_of_routed": 25.8
+   },
+   {
+    "hit_rate_pct": 35.4,
+    "hits": 5277,
+    "lookups": 14898,
+    "read_remotely": 5902,
+    "remotely_pct_of_routed": 28.4
+   }
+  ],
+  "engine_log": "engine-logs/q4-peer-984-1500.log.gz"
+ },
+ "split-20": {
+  "mechanism": "layer split across both cards",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--gpu 0,1 --layer-split 20",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 33.3,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 3441,
+   "experts": 10240,
+   "expert_cache_mib": 3189,
+   "expert_slots_primary": 1951,
+   "expert_cache_primary_mib": 1665,
+   "vram_free_mib": 687
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 9.67,
+    "prefill_tok_s": 146.3,
+    "decode_tok_s": 17.0,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 14198,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.26,
+    "prefill_tok_s": 5526.5,
+    "decode_tok_s": 22.11,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 75.2,
+    "hits": 14728,
+    "lookups": 19591,
+    "read_remotely": 889,
+    "remotely_pct_of_routed": 4.3
+   },
+   {
+    "hit_rate_pct": 92.5,
+    "hits": 18984,
+    "lookups": 20514,
+    "read_remotely": 286,
+    "remotely_pct_of_routed": 1.4
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 2.35,
+    "reserved_mib": 480,
+    "slots": 1774
+   }
+  ],
+  "engine_log": "engine-logs/q4-split-20.log.gz"
+ },
+ "re-base": {
+  "mechanism": "single card (1050 Ti only)",
+  "session": "second session (2026-12-27, reproduction)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 29.2,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 654,
+   "experts": 10240,
+   "expert_cache_mib": 622,
+   "expert_slots_primary": 654,
+   "expert_cache_primary_mib": 622,
+   "vram_free_mib": 655
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 9.78,
+    "prefill_tok_s": 144.7,
+    "decode_tok_s": 15.83,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 7259,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.35,
+    "prefill_tok_s": 4003.9,
+    "decode_tok_s": 17.64,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 55.0,
+    "hits": 8475,
+    "lookups": 15402,
+    "read_remotely": 5078,
+    "remotely_pct_of_routed": 24.8
+   },
+   {
+    "hit_rate_pct": 68.7,
+    "hits": 10981,
+    "lookups": 15988,
+    "read_remotely": 4812,
+    "remotely_pct_of_routed": 23.1
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.33,
+    "reserved_mib": 480,
+    "slots": 664
+   }
+  ],
+  "engine_log": "engine-logs/q4-re-base.log.gz"
+ },
+ "re-split": {
+  "mechanism": "layer split across both cards",
+  "session": "second session (2026-12-27, reproduction)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--gpu 0,1 --layer-split 20",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 32.4,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 3442,
+   "experts": 10240,
+   "expert_cache_mib": 3188,
+   "expert_slots_primary": 1951,
+   "expert_cache_primary_mib": 1665,
+   "vram_free_mib": 687
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 9.15,
+    "prefill_tok_s": 154.6,
+    "decode_tok_s": 18.24,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 13089,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.23,
+    "prefill_tok_s": 6102.1,
+    "decode_tok_s": 22.13,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 79.7,
+    "hits": 15721,
+    "lookups": 19722,
+    "read_remotely": 758,
+    "remotely_pct_of_routed": 3.7
+   },
+   {
+    "hit_rate_pct": 92.1,
+    "hits": 18855,
+    "lookups": 20467,
+    "read_remotely": 333,
+    "remotely_pct_of_routed": 1.6
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 2.35,
+    "reserved_mib": 480,
+    "slots": 1774
+   }
+  ],
+  "engine_log": "engine-logs/q4-re-split.log.gz"
+ },
+ "re-split-q4": {
+  "mechanism": "layer split + q4_0 KV + vram-reserve 64",
+  "session": "second session (2026-12-27, reproduction)",
+  "served_with_this_config": true,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--gpu 0,1 --layer-split 20 --kv q4_0 --vram-reserve-mib 64",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 33.0,
+  "planned": {
+   "context": 4096,
+   "kv": "q4_0",
+   "expert_slots": 4402,
+   "experts": 10240,
+   "expert_cache_mib": 4079,
+   "expert_slots_primary": 2478,
+   "expert_cache_primary_mib": 2111,
+   "vram_free_mib": 271
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 11.04,
+    "prefill_tok_s": 128.2,
+    "decode_tok_s": 19.32,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 11133,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.23,
+    "prefill_tok_s": 6145.6,
+    "decode_tok_s": 22.32,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 84.9,
+    "hits": 17043,
+    "lookups": 20079,
+    "read_remotely": 401,
+    "remotely_pct_of_routed": 2.0
+   },
+   {
+    "hit_rate_pct": 94.7,
+    "hits": 19558,
+    "lookups": 20645,
+    "read_remotely": 155,
+    "remotely_pct_of_routed": 0.7
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 2.37,
+    "reserved_mib": 64,
+    "slots": 2249
+   }
+  ],
+  "engine_log": "engine-logs/q4-re-split-q4.log.gz"
+ },
+ "re-shipped": {
+  "mechanism": "expert cache storage tier on the second card",
+  "session": "second session (2026-12-27, reproduction)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--kv q4_0 --vram-reserve-mib 64 --gpu 0,1 --expert-cache auto --expert-cache-device1 1500",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 30.2,
+  "planned": {
+   "context": 4096,
+   "kv": "q4_0",
+   "expert_slots": 2652,
+   "experts": 10240,
+   "expert_cache_mib": 2486,
+   "expert_slots_primary": 1152,
+   "expert_cache_primary_mib": 1096,
+   "vram_free_mib": 237
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 8.02,
+    "prefill_tok_s": 176.4,
+    "decode_tok_s": 18.06,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 17316,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.28,
+    "prefill_tok_s": 4992.3,
+    "decode_tok_s": 20.02,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 66.3,
+    "hits": 9797,
+    "lookups": 14770,
+    "read_remotely": 5710,
+    "remotely_pct_of_routed": 27.9
+   },
+   {
+    "hit_rate_pct": 81.6,
+    "hits": 13626,
+    "lookups": 16690,
+    "read_remotely": 4110,
+    "remotely_pct_of_routed": 19.8
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.38,
+    "reserved_mib": 64,
+    "slots": 1169
+   }
+  ],
+  "engine_log": "engine-logs/q4-re-shipped.log.gz"
+ },
+ "sm61-rebase": {
+  "mechanism": "single card, sm_61-only build",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 30.1,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 666,
+   "experts": 10240,
+   "expert_cache_mib": 623,
+   "expert_slots_primary": 666,
+   "expert_cache_primary_mib": 623,
+   "vram_free_mib": 655
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 9.88,
+    "prefill_tok_s": 143.2,
+    "decode_tok_s": 15.81,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 7313,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.36,
+    "prefill_tok_s": 3975.2,
+    "decode_tok_s": 17.71,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 53.2,
+    "hits": 8128,
+    "lookups": 15292,
+    "read_remotely": 5188,
+    "remotely_pct_of_routed": 25.3
+   },
+   {
+    "hit_rate_pct": 69.6,
+    "hits": 11160,
+    "lookups": 16023,
+    "read_remotely": 4777,
+    "remotely_pct_of_routed": 23.0
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.33,
+    "reserved_mib": 480,
+    "slots": 664
+   }
+  ],
+  "engine_log": "engine-logs/q4-sm61-rebase.log.gz"
+ },
+ "fat-one": {
+  "mechanism": "single card, fat build",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 37.0,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 666,
+   "experts": 10240,
+   "expert_cache_mib": 623,
+   "expert_slots_primary": 666,
+   "expert_cache_primary_mib": 623,
+   "vram_free_mib": 655
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 9.93,
+    "prefill_tok_s": 142.5,
+    "decode_tok_s": 15.6,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 7313,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.36,
+    "prefill_tok_s": 3929.5,
+    "decode_tok_s": 17.63,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 53.2,
+    "hits": 8128,
+    "lookups": 15292,
+    "read_remotely": 5188,
+    "remotely_pct_of_routed": 25.3
+   },
+   {
+    "hit_rate_pct": 69.6,
+    "hits": 11160,
+    "lookups": 16023,
+    "read_remotely": 4777,
+    "remotely_pct_of_routed": 23.0
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.33,
+    "reserved_mib": 480,
+    "slots": 664
+   }
+  ],
+  "engine_log": "engine-logs/q4-fat-one.log.gz"
+ },
+ "remote-1500": {
+  "mechanism": "expert cache storage tier on the second card",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--gpu 0,1 --expert-cache 984 --expert-cache-device1 1500",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 36.2,
+  "planned": {
+   "context": 4096,
+   "kv": "fp16",
+   "expert_slots": 2204,
+   "experts": 10240,
+   "expert_cache_mib": 2067,
+   "expert_slots_primary": 704,
+   "expert_cache_primary_mib": 659,
+   "vram_free_mib": 617
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 9.87,
+    "prefill_tok_s": 143.3,
+    "decode_tok_s": 16.63,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 7272,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.33,
+    "prefill_tok_s": 4333.0,
+    "decode_tok_s": 18.49,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 57.0,
+    "hits": 8294,
+    "lookups": 14556,
+    "read_remotely": 5924,
+    "remotely_pct_of_routed": 28.9
+   },
+   {
+    "hit_rate_pct": 72.6,
+    "hits": 11344,
+    "lookups": 15635,
+    "read_remotely": 5165,
+    "remotely_pct_of_routed": 24.8
+   }
+  ],
+  "engine_log": "engine-logs/q4-remote-1500.log.gz"
+ },
+ "mtp-keep": {
+  "mechanism": "MTP drafter",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--mtp models/qwen4-iq2s/mtp-ista-q4k --spec 3 --spec-min-p 0.5 --kv q4_0 --vram-reserve-mib 64",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 31.8,
+  "planned": {
+   "context": 4096,
+   "kv": "q4_0",
+   "expert_slots": 469,
+   "experts": 10240,
+   "expert_cache_mib": 438,
+   "expert_slots_primary": 469,
+   "expert_cache_primary_mib": 438,
+   "vram_free_mib": 237
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 8.36,
+    "prefill_tok_s": 169.4,
+    "decode_tok_s": 14.58,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 18918,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.39,
+    "prefill_tok_s": 3665.4,
+    "decode_tok_s": 20.07,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 37.8,
+    "hits": 7464,
+    "lookups": 19755,
+    "read_remotely": 8725,
+    "remotely_pct_of_routed": 30.6
+   },
+   {
+    "hit_rate_pct": 68.0,
+    "hits": 12189,
+    "lookups": 17913,
+    "read_remotely": 8327,
+    "remotely_pct_of_routed": 31.7
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 0.89,
+    "reserved_mib": 64,
+    "slots": 467
+   }
+  ],
+  "engine_log": "engine-logs/q4-mtp-keep.log.gz"
+ },
+ "kvq4-remote3": {
+  "mechanism": "expert cache storage tier on the second card",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--kv q4_0 --vram-reserve-mib 64 --gpu 0,1 --expert-cache 900 --expert-cache-device1 1500",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 30.5,
+  "planned": {
+   "context": 4096,
+   "kv": "q4_0",
+   "expert_slots": 2736,
+   "experts": 10240,
+   "expert_cache_mib": 2565,
+   "expert_slots_primary": 1236,
+   "expert_cache_primary_mib": 1159,
+   "vram_free_mib": 175
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 8.13,
+    "prefill_tok_s": 174.0,
+    "decode_tok_s": 17.09,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 17634,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.29,
+    "prefill_tok_s": 4799.1,
+    "decode_tok_s": 19.88,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 61.9,
+    "hits": 9440,
+    "lookups": 15240,
+    "read_remotely": 5240,
+    "remotely_pct_of_routed": 25.6
+   },
+   {
+    "hit_rate_pct": 81.3,
+    "hits": 14156,
+    "lookups": 17419,
+    "read_remotely": 3381,
+    "remotely_pct_of_routed": 16.3
+   }
+  ],
+  "engine_log": "engine-logs/q4-kvq4-remote3.log.gz"
+ },
+ "kvq4-remote-auto": {
+  "mechanism": "expert cache storage tier on the second card",
+  "session": "first session (2026-12-27)",
+  "served_with_this_config": false,
+  "engine": "strata/build-q4-fat/strata",
+  "args_shared": [
+   "--pack",
+   "<pack-IQ2_S>",
+   "--native",
+   "<trunk40.gguf>",
+   "--native-dense-gguf",
+   "<trunk40.gguf>",
+   "--ple-gguf",
+   "<ngram-Q8_0.gguf>",
+   "--ple-io",
+   "direct",
+   "--expert-profile",
+   "<expert-profile-40x256.bin>",
+   "--expert-cache",
+   "auto",
+   "--prefill",
+   "512",
+   "--spec",
+   "2"
+  ],
+  "args_extra": "--kv q4_0 --vram-reserve-mib 64 --gpu 0,1 --expert-cache auto --expert-cache-device1 1500",
+  "prompt_tokens": 1415,
+  "max_new_tokens": 64,
+  "ready_s": 30.6,
+  "planned": {
+   "context": 4096,
+   "kv": "q4_0",
+   "expert_slots": 2671,
+   "experts": 10240,
+   "expert_cache_mib": 2505,
+   "expert_slots_primary": 1171,
+   "expert_cache_primary_mib": 1097,
+   "vram_free_mib": 237
+  },
+  "reps": [
+   {
+    "rep": 0,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 8.15,
+    "prefill_tok_s": 173.6,
+    "decode_tok_s": 17.29,
+    "prompt_cache_chunk": "512",
+    "experts_streamed": 17732,
+    "result": "DONE"
+   },
+   {
+    "rep": 1,
+    "prompt_tokens": null,
+    "generated_tokens": 64,
+    "ttft_s": 0.3,
+    "prefill_tok_s": 4685.2,
+    "decode_tok_s": 19.78,
+    "prompt_cache_chunk": "0",
+    "experts_streamed": 0,
+    "result": "DONE"
+   }
+  ],
+  "expert_cache_hit_rates": [
+   {
+    "hit_rate_pct": 61.5,
+    "hits": 9308,
+    "lookups": 15145,
+    "read_remotely": 5335,
+    "remotely_pct_of_routed": 26.0
+   },
+   {
+    "hit_rate_pct": 80.6,
+    "hits": 13925,
+    "lookups": 17284,
+    "read_remotely": 3516,
+    "remotely_pct_of_routed": 16.9
+   }
+  ],
+  "cache_auto_sizing": [
+   {
+    "card": "primary",
+    "free_gib": 1.38,
+    "reserved_mib": 64,
+    "slots": 1169
+   }
+  ],
+  "engine_log": "engine-logs/q4-kvq4-remote-auto.log.gz"
+ }
+}
