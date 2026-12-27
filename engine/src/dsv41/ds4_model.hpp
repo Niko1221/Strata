@@ -62,6 +62,11 @@ struct Options {
     bool dspark = true;              // load the DSpark drafter (the checkpoint's mtp.* blocks) for speculative decoding
     int dspark_block = 0;             // at most this many drafts a round (--dspark-block N; 0: the pack's block size)
     float dspark_conf = 0.5f;         // a draft is verified while its confidence (sigmoid) is at least this
+    // zero-VRAM suffix lookahead (the n-gram drafter of ds4_main.cpp; lossless, greedy only): 1 on, 0 off, -1: as the
+    // engine was started (DS4_SUFFIX, else on for a tight-VRAM card).  The model needs it at load: verify() keeps the
+    // window's ring backups and the verdict buffers for it on every card, not only where tight_prof().suffix_lookahead
+    // is set (that was the 17 GiB and under profile; --suffix-lookahead on on a larger card left d_ints null)
+    int suffix_lookahead = -1;
     // tensor parallelism: runs of tp GPUs of one kind (the same memory) take the same layers, each a share of the
     // heads, of the output projection and of every expert's FFN, summed through host-mapped memory (a GPU unlike the
     // next stays alone); tp > 1 runs with threads (--tp 1 --threads off: one host thread, layer split only)

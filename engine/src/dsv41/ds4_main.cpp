@@ -281,29 +281,46 @@ static unsigned long long rt_seq() {
 }
 static double rt_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 // Zero-VRAM Suffix / N-gram Lookahead (100% lossless bit-exact via Model::verify, 0 bytes VRAM, ~2 us lookup).
-// Matches recent exact suffixes (len 4..6) in token history and proposes up to max_drafts following tokens.
+// Matches recent exact suffixes (longest first: len 10..6 by default) in token history and proposes up to max_drafts
+// following tokens.  The tunables read DS4_SUFFIX_MAXD / MINL / MAXL / MINAV / BO / BOACC; left unset they are the
+// original constants, so the drafter behaves as before.
 // Includes adaptive backoff when acceptance is low so it never slows non-repetitive text.
 struct SuffixDrafter {
     bool enabled = false;
-    int max_drafts = 4;
+    int max_drafts = 4;      // DS4_SUFFIX_MAXD: drafts a round offers at most
+    int min_len = 6;         // DS4_SUFFIX_MINL: shortest suffix match
+    int max_len = 10;        // DS4_SUFFIX_MAXL: longest suffix match
+    int min_avail = 2;       // DS4_SUFFIX_MINAV: following tokens a match must have in history
+    int bo_rounds = 4;       // DS4_SUFFIX_BO: rounds per acceptance window (0: no backoff)
+    double bo_acc = 0.65;    // DS4_SUFFIX_BOACC: acceptance floor under which the drafter backs off
     long long rounds = 0, offered = 0, accepted = 0;
     int win_off = 0, win_acc = 0, win_rounds = 0;
     int backoff_left = 0;
 
+    void read_env() {
+        if (const char* v = std::getenv("DS4_SUFFIX_MAXD")) max_drafts = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("DS4_SUFFIX_MINL")) min_len = std::max(2, std::atoi(v));
+        if (const char* v = std::getenv("DS4_SUFFIX_MAXL")) max_len = std::max(min_len, std::atoi(v));
+        if (const char* v = std::getenv("DS4_SUFFIX_MINAV")) min_avail = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("DS4_SUFFIX_BO")) bo_rounds = std::max(0, std::atoi(v));
+        if (const char* v = std::getenv("DS4_SUFFIX_BOACC")) bo_acc = std::atof(v);
+    }
+
     bool propose(const std::vector<int32_t>& hist, int tok, int room, std::vector<int>& out) {
         out.clear();
-        if (!enabled || room <= 2) return false;
+        if (!enabled || room <= 1) return false;
         if (backoff_left > 0) {
             --backoff_left;
             return false;
         }
         const int n = (int) hist.size();
-        if (n < 8) return false;
+        if (n < min_len + 1) return false;
         const int lim_back = std::max(0, n - 4096);
         const int cap = std::min(max_drafts, room - 1);
-        for (int L = 10; L >= 6; --L) {
+        if (cap < min_avail) return false;
+        for (int L = max_len; L >= min_len; --L) {
             if (n < L + 1) continue;
-            for (int pos = n - 3; pos >= lim_back + L - 1; --pos) {
+            for (int pos = n - 1 - min_avail; pos >= lim_back + L - 1; --pos) {
                 if (hist[(size_t) pos] != tok) continue;
                 bool ok = true;
                 for (int k = 1; k < L; ++k) {
@@ -311,7 +328,7 @@ struct SuffixDrafter {
                 }
                 if (ok) {
                     const int avail = std::min(cap, n - 1 - pos);
-                    if (avail >= 2) {
+                    if (avail >= min_avail) {
                         for (int j = 0; j < avail; ++j) out.push_back(hist[(size_t) (pos + 1 + j)]);
                         return true;
                     }
@@ -328,8 +345,8 @@ struct SuffixDrafter {
         win_off += off;
         win_acc += acc;
         ++win_rounds;
-        if (win_rounds >= 4) {
-            if (win_off > 0 && (double) win_acc / (double) win_off < 0.65) backoff_left = 32;
+        if (bo_rounds > 0 && win_rounds >= bo_rounds) {
+            if (win_off > 0 && (double) win_acc / (double) win_off < bo_acc) backoff_left = 32;
             win_off = win_acc = win_rounds = 0;
         }
     }
@@ -429,7 +446,7 @@ bool round(strata::ds4::Model& m, int tok, int room, bool spec, float conf_min, 
         }
     }
     // Zero-VRAM Suffix Lookahead fallback (100% lossless bit-exact via Model::verify, greedy, 0 bytes VRAM)
-    if (spec && temperature <= 0.0f && room > 2 && g_suffix.enabled) {
+    if (spec && temperature <= 0.0f && room > 1 && g_suffix.enabled) {
         std::vector<int> sdrafts;
         if (g_suffix.propose(m.tokens(), tok, room, sdrafts)) {
             int acc = 0, next = -1;
@@ -2698,6 +2715,7 @@ int main(int argc, char** argv) {
         else if (a == "--suffix-lookahead") {
             g_suffix.enabled = val("--suffix-lookahead") != "off";
             g_suffix_cli_set = true;
+            o.suffix_lookahead = g_suffix.enabled ? 1 : 0;   // (the model keeps verify()'s window buffers for it)
         }
         else if (a == "--vision-mode") {
             const std::string v = val("--vision-mode");
@@ -2776,6 +2794,9 @@ int main(int argc, char** argv) {
     if (o.profile == "none") o.profile.clear();
     o.vision_only = !enc_rgb.empty();
     o.vision_lazy = serve_mode && !vision_resident && !o.vision_only;   // (--vision-lazy is the same as the default; kept for configs that name it)
+    if (!g_suffix_cli_set) {
+        if (const char* ev = std::getenv("DS4_SUFFIX")) o.suffix_lookahead = std::atoi(ev) != 0 ? 1 : 0;   // (the model's buffers)
+    }
     strata::ds4::Model m;
     std::string err;
     if (!m.load(o, err)) {
@@ -2786,6 +2807,7 @@ int main(int argc, char** argv) {
         if (const char* ev = std::getenv("DS4_SUFFIX")) g_suffix.enabled = std::atoi(ev) != 0;
         else g_suffix.enabled = m.is_tight_vram();
     }
+    g_suffix.read_env();
     if (m.is_tight_vram() && m.draft_block() > 0 && std::getenv("DS4_NO_DSPARK_BACKOFF") == nullptr) {
         g_dspark_adapt.active = true;
     }

@@ -1318,6 +1318,16 @@ struct Model::Impl {
 #endif
         return strata::ds4::tight_vram_profile(pr.major, pr.minor, dev_usable_vram(devs[0]), (int) devs.size(), integrated, hip_b);
     }
+    // the suffix lookahead (a verify window of drafts, the ring backups it rolls back with): the DSpark drafter's
+    // blocks need the window buffers too; so does the tight-VRAM profile, --suffix-lookahead on, or DS4_SUFFIX=1
+    bool suffix_window_buffers() const {
+        if (g.n_mtp > 0 || tight_prof().suffix_lookahead || o.suffix_lookahead > 0) return true;
+        if (o.suffix_lookahead < 0) {
+            const char* e = std::getenv("DS4_SUFFIX");
+            return e != nullptr && std::atoi(e) != 0;
+        }
+        return false;
+    }
     bool prompt_par = false;          // the prompt path's chunks (a thread a GPU), as --tp / --threads asked
     unsigned win_seq = 0;             // the windows the threads ran (the hand-offs' seq)
     // the chunked prompt path (threads mode): chunk tokens a pass, runs shorter than chunk_min in windows
@@ -3589,7 +3599,7 @@ struct Model::Impl {
                 !dalloc(d, d.n_groups, 4, err))
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
-            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
+            if ((g.n_mtp > 0 || suffix_window_buffers()) && (int) di == head_dev &&
                 (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
@@ -5540,7 +5550,7 @@ struct Model::Impl {
                 }
             }
             if (!dalloc(d, l.win, (size_t) g.win * win_rb(), err, &d.caches)) return false;
-            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && !l.mtp) {
+            if ((g.n_mtp > 0 || suffix_window_buffers()) && !l.mtp) {
                 if (!dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
                 // (--parallel: a multi step's verify windows share the window's rows - the ring's backups and the
                 //  compressor's rows by row - and each its own compressor snapshot, one a conversation; Project Maya #611)
