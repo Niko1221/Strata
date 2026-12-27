@@ -243,7 +243,10 @@ int main(int argc, char** argv) {
         else if (a == "--no-index") no_index = true;
         else if (a == "--prof") prof = true;
         else if (a == "--prof2") prof2 = true;
-        else if (a == "--draft") draft = nxt();  // off | dfly2 | dfly21 | mtp | auto
+        else if (a == "--draft") {
+            draft = nxt();
+            if (draft == "dfly2.1") draft = "dfly21";  // spelling used by Control and --info
+        }
         else if (a == "--spec-k" || a == "--draft-max" || a == "--draft-tokens") { scfg.K = atoi(nxt().c_str()); spec_k_explicit = true; }
         else if (a == "--spec-fixed") scfg.adaptive = false;
         else if (a == "--spec-cut") scfg.cut = (float)atof(nxt().c_str());
@@ -286,7 +289,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         if (!draft.empty() && draft != "off" && draft != "dfly2" && draft != "dfly21" && draft != "mtp" && draft != "auto") {
-            printf("ERR --draft %s: expected off, dfly2, dfly21, mtp, or auto\n", draft.c_str());
+            printf("ERR --draft %s: expected off, dfly2, dfly2.1, dfly21, mtp, or auto\n", draft.c_str());
             fflush(stdout);
             return 2;
         }

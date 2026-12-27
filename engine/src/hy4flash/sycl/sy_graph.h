@@ -392,7 +392,7 @@ public:
     }
     void commit_vram_adapt_path(const int* path, int n_committed, int next_pos) {
         if (gguf_exp && gguf_exp->active() && !dump && !tap && force_route_dir.empty()) {
-            gguf_exp->commit_adapt(n_committed, next_pos);
+            gguf_exp->commit_adapt(n_committed, next_pos, path);
             return;
         }
         if (!vcache || !vcache->adaptive() || dump || tap || !force_route_dir.empty()) return;
@@ -534,7 +534,7 @@ public:
         mla_ws = dalloc<uint8_t>(mla_ws_bytes);
     }
 
-    bool init(const std::string& engram_path, std::string& err) {
+    bool init(const std::string& engram_path, std::string& err, bool prefer_eager = false) {
         const bool tr = std::getenv("HY4S_TRACE_INIT") != nullptr;
         const int T = Tc;
         if (tr) fprintf(stderr, "[trace] init:1 allocs T=%d\n", T);
@@ -719,11 +719,11 @@ public:
         build_fuse();
         if (g.is_gguf) gguf_kern::prealloc_xe2_dec_scratch();
 
-        // Enable SYCL command_graph when supported by device & runtime (HY4S_GRAPH=0 disables)
+        // An explicit graph setting takes precedence over the service heuristic.
 #if HY4S_HAS_GRAPH
         {
             const char* eg = std::getenv("HY4S_GRAPH");
-            graph_enabled = dev_caps().has_graph && !(eg && eg[0] == '0');
+            graph_enabled = dev_caps().has_graph && (eg ? eg[0] != '0' : !prefer_eager);
         }
 #endif
         wait();
@@ -804,6 +804,11 @@ public:
         e.fut = std::async(std::launch::async, [this, &e, tok_all, p0, T, use_tree]() { ep_compute(&e, tok_all, p0, T, use_tree ? &e.tree : nullptr); });
         ep_next = (ep_next + 1) % 3;
     }
+    static constexpr size_t fp8_stage_bytes_per_row = 4 * 16 * (96 + 1);
+    bool can_stage_engram(int T) const {
+        return gguf_engram_ready && !graph_enabled && !vis && h_pack && T > 0 && T <= 8 &&
+               T <= Tc && emeta.layers[0] == 1 && gguf_exp && gguf_exp->active() && dev_caps().is_bmg;
+    }
     bool engram_prep(const int32_t* tok_all, int p0, int T, std::string& err, const TreeSpec* tree = nullptr) {
         const double t0 = now_s();
         const bool use_tree = tree != nullptr && tree->M > 0;
@@ -827,9 +832,25 @@ public:
         }
         sycl::event last;
         const size_t row_b = gguf_engram_ready ? 96u : 100u;
+        // Before the first MoE route, h_pack is idle. These copies
+        // precede the next routing download on the same in-order queue.
+        // run_routed_experts waits for that download before reading it.
+        static_assert(fp8_stage_bytes_per_row + sizeof(int32_t) <= (32 + 1536) * sizeof(float));
+        const bool stage = can_stage_engram(T);
+        const size_t n = static_cast<size_t>(T) * 16;
+        const size_t bytes = n * row_b;
         for (int mo = 0; mo < 4; ++mo) {
-            Q().memcpy(d_eraw[mo], e->raw.data() + (size_t)mo * Tc * 16 * row_b, (size_t)T * 16 * row_b);
-            last = Q().memcpy(d_evalid[mo], e->valid.data() + (size_t)mo * Tc * 16, (size_t)T * 16);
+            const uint8_t* raw = e->raw.data() + static_cast<size_t>(mo) * Tc * 16 * row_b;
+            const uint8_t* valid = e->valid.data() + static_cast<size_t>(mo) * Tc * 16;
+            if (stage) {
+                uint8_t* p = reinterpret_cast<uint8_t*>(h_pack) + mo * (bytes + n);
+                std::memcpy(p, raw, bytes);
+                std::memcpy(p + bytes, valid, n);
+                raw = p;
+                valid = p + bytes;
+            }
+            Q().memcpy(d_eraw[mo], raw, bytes);
+            last = Q().memcpy(d_evalid[mo], valid, n);
         }
         e->used = last;
         e->have_used = true;
@@ -1309,7 +1330,7 @@ public:
             for (size_t i = 0; i < (size_t)T * 16; ++i) { h_idx[i] = (int32_t)fi[(size_t)cur_p0 * 16 + i]; h_w[i] = fw[(size_t)cur_p0 * 16 + i]; }
         }
         if (gguf_exp && gguf_exp->active()) {
-            gguf_exp->run_layer(il - 1, T, z_f, h_z, h_idx, h_w, zout_f, h_zout);
+            gguf_exp->run_layer(il - 1, T, z_f, h_z, h_idx, h_w, zout_f, h_zout, true);
             t_cpu_exp += now_s() - tc;
             return;
         }
@@ -1591,7 +1612,17 @@ public:
         }
 #endif
         const TreePos tp = is_tree ? tree->to_tree_pos() : TreePos{};
-        h2d(d_ids, is_tree ? tree->tok : (tok_all + p0), (size_t)T * 4);
+        const void* ids = is_tree ? tree->tok : tok_all + p0;
+        const size_t id_bytes = static_cast<size_t>(T) * sizeof(int32_t);
+        const bool pinned_ids = can_stage_engram(T);
+        if (pinned_ids) {
+            // The remaining bytes after the four Engram slices are idle
+            // until the first route download, including for tree inputs.
+            auto* dest = reinterpret_cast<uint8_t*>(h_pack) + static_cast<size_t>(T) * fp8_stage_bytes_per_row;
+            std::memcpy(dest, ids, id_bytes);
+            ids = dest;
+        }
+        h2d(d_ids, ids, id_bytes);
         embed_hc_dispatch(d_ids, x, T);
         if (!is_tree && vis) vis->embed(x, p0, T);
         const int eng_first_layer = engram_ready ? emeta.layers[0] : 0;
@@ -1601,7 +1632,10 @@ public:
         for (int il = 0; il < c.n_layers; ++il) {
             if (defer_eng && il == std::max(1, eng_first_layer)) {
                 double tw0 = now_s();
-                if (!engram_prep(tok_all, p0, T, err, tree)) return false;
+                if (!engram_prep(tok_all, p0, T, err, tree)) {
+                    if (pinned_ids) wait();  // The route download will not run.
+                    return false;
+                }
                 t_engram_wait += now_s() - tw0;
             }
             const int mo = engram_mod_of(il);
