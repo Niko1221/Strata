@@ -25,6 +25,9 @@ struct GgufExpertStats {
     uint64_t cpu_ram_hits = 0;
     uint64_t cpu_ssd_hits = 0;
     uint64_t promotions = 0;
+    uint64_t ram_prepack_hits = 0;
+    uint64_t pingpong_waves = 0;
+    uint64_t compact_vram_saved_bytes = 0;
     double gpu_seconds = 0.0;
     double cpu_seconds = 0.0;
     double ssd_bytes = 0.0;
@@ -54,9 +57,13 @@ public:
     std::string peer_describe() const;
     size_t ram_bytes() const;
     int ram_experts() const;
+    int ram_prepacked_experts() const;
     int ssd_experts() const;
     int nthreads() const;
     const char* cpu_isa_name() const;
+    bool compact_slots_active() const;
+    bool pingpong_active() const;
+    bool prefill_gpu_only(int moe_layer, int T) const;
 
     // Execute one MoE layer (moe_layer in 0..40 -> model layer 1..41).
     // For decode/verify (T <= 16): runs GPU VRAM hits & CPU misses concurrently and sums into zout_dev!

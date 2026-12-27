@@ -434,6 +434,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[%s] drafter ready (K=%d%s, rv=%d), device allocated %.2f GiB\n",
                     df.is_v21 ? "dfly2.1" : "dfly2", scfg.K, scfg.adaptive ? " adaptive" : " fixed", scfg.rv, dev_bytes_allocated() / 1073741824.0);
         }
+        print_hy4_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0);
         (void)warm;
         if (load_only) return 0;
         // Start Chunk 0 Engram NVMe fetch upfront so it overlaps with GpuExperts setup AND Layer 0!
@@ -736,11 +737,14 @@ int main(int argc, char** argv) {
         if (r.gguf_exp && r.gguf_exp->active()) {
             const auto& gs = r.gguf_exp->stats();
             const uint64_t tot = gs.vram_hits + gs.cpu_ram_hits + gs.cpu_ssd_hits;
-            fprintf(stderr, "[gguf-experts] vram %llu (%.1f%%) ram %llu ssd %llu (%.2f GB) promotions %llu gpu %.2f s cpu %.2f s\n",
+            fprintf(stderr, "[gguf-experts] vram %llu (%.1f%%) ram %llu (prepack %llu) ssd %llu (%.2f GB) pingpong %llu promotions %llu gpu %.2f s cpu %.2f s\n",
                     (unsigned long long)gs.vram_hits, tot ? 100.0 * gs.vram_hits / tot : 0.0,
-                    (unsigned long long)gs.cpu_ram_hits, (unsigned long long)gs.cpu_ssd_hits,
-                    gs.ssd_bytes / 1e9, (unsigned long long)gs.promotions, gs.gpu_seconds, gs.cpu_seconds);
+                    (unsigned long long)gs.cpu_ram_hits, (unsigned long long)gs.ram_prepack_hits,
+                    (unsigned long long)gs.cpu_ssd_hits, gs.ssd_bytes / 1e9,
+                    (unsigned long long)gs.pingpong_waves, (unsigned long long)gs.promotions,
+                    gs.gpu_seconds, gs.cpu_seconds);
         }
+        print_hy4_dispatch_stats(r);
     } catch (const sycl::exception& e) {
         fprintf(stderr, "SYCL exception: %s\n", e.what());
         return 4;

@@ -438,6 +438,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         if (sl != std::string::npos) base = base.substr(sl + 1);
         const char* drafter_name = use_spec ? (df.is_v21 ? "dfly2.1" : "dfly2") : (use_mtp ? "mtp42" : "off");
         const int draft_win = use_spec ? eff_k : (use_mtp ? 1 : 0);
+        print_hy4_active_features(g, r, drafter_name, draft_win);
         proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s draft_window=%d images=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
               g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V,
               r.Tc, o.session_reuse ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0,
@@ -728,9 +729,11 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             }
             r.vis = nullptr;
             const double decode_ms = (now_s() - t1) * 1000.0;
+            print_hy4_dispatch_stats(r);
             proto("DONE %d %d %.1f %.1f %s %ld %ld %d", made, T0, prompt_ms, decode_ms, finish, spec ? spec->S.accepted - acc0 : 0L, spec ? spec->S.drafted - off0 : 0L, start);
         }
         wait();
+        print_hy4_dispatch_stats(r);
         // QUIT / EOF: leave without running the destructors. After some request mixes (cancel, errors) the teardown of the async Engram tasks / runtime threads did not return in
         // tests on p1006 (main thread in a futex wait for >60 s); everything the process holds (device memory, pinned memory, mmaps) is released by the OS.
         hy4s_exit_fast(0);

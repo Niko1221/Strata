@@ -454,10 +454,15 @@ static void test_trunk_bf16_to_q8_compression() {
     CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.learnable_sink_param"), "exclude sinks");
     CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.compressed_indexer.key_value_projection.weight"), "exclude key_compressor value");
     CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.compressed_indexer.key_gate_projection.weight"), "exclude key_compressor gate");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_lookup_norm.weight"), "exclude engram_lookup_norm");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_kv_b.weight"), "exclude engram_kv_b");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_gate.weight"), "exclude engram_gate");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_pre_gamma.weight"), "exclude engram_pre_gamma");
     // Verify normal dense trunk projections ARE eligible
     CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.q_b_proj.weight"), "allow q_b_proj");
     CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.attn_k_b.weight"), "allow attn_k_b");
     CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.mlp.shared_experts.gate_proj.weight"), "allow shared_experts");
+    CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_kv.weight"), "allow engram_kv matrix");
 
     // Verify BF16 -> Q8_0 reconstruction fidelity (cosine > 0.9999)
     const int R = 64, C = 256;
@@ -518,7 +523,18 @@ static void test_m1_m3_policies() {
     CHECK(!default_vision_cpu_for_vram(b60), "M3: B60 22.80 GiB Vision defaults GPU");
     CHECK(default_vision_cpu_for_vram(a770), "M3: A770 15.20 GiB Vision defaults CPU");
     CHECK(default_vision_cpu_for_vram(b580), "M3: B580 11.60 GiB Vision defaults CPU");
-    printf("[PASS] M1 peer XMX default-ON + M3 Arc B70/B60/A770/B580 VRAM tier guards\n");
+    // A1: < 36 GiB trunk Q8_0 + host embed_tokens covers B70 (32 GB), B60 (24 GB), A770 (16 GB), B580 (12 GB),
+    // while leaving >= 48 GiB cards in full BF16.
+    const size_t card48 = 48ull << 30;
+    CHECK(default_trunk_q8_for_vram(b70), "A1: B70 31.16 GiB enables trunk Q8_0");
+    CHECK(default_trunk_q8_for_vram(b60), "A1: B60 22.80 GiB enables trunk Q8_0");
+    CHECK(default_trunk_q8_for_vram(a770), "A1: A770 15.20 GiB enables trunk Q8_0");
+    CHECK(default_trunk_q8_for_vram(b580), "A1: B580 11.60 GiB enables trunk Q8_0");
+    CHECK(!default_trunk_q8_for_vram(card48), "A1: 48 GiB keeps full BF16 trunk");
+    CHECK(default_keep_emb_host_for_vram(b70), "A1: B70 31.16 GiB keeps embed_tokens in pinned host USM");
+    CHECK(default_keep_emb_host_for_vram(b60), "A1: B60 22.80 GiB keeps embed_tokens in pinned host USM");
+    CHECK(!default_keep_emb_host_for_vram(card48), "A1: 48 GiB keeps embed_tokens in VRAM");
+    printf("[PASS] M1 peer XMX default-ON + M3/A1 Arc B70/B60/A770/B580 VRAM tier guards\n");
 }
 
 static bool write_synthetic_gguf_sycl(const std::string& path, const std::string& tok_model,
@@ -1664,6 +1680,78 @@ static void test_dfly21_compact_schema_and_bf16() {
     printf("[PASS] Compact GSQ-RCO DFly2.1 v2 schema (dfly-Q8_0 + dfly-BF16 + ARR[I32] + shape inference) & live GPU BF16 parity\n");
 }
 
+static void test_xe2_fused_rmsnorm_quant_parity() {
+    if (!xe2::esimd_enabled()) return;
+    constexpr int K = 1024;  // matches Hy4.1 c.q_lora
+    constexpr int N = 256;
+    constexpr int M = 4;
+    constexpr float eps = 1e-6f;
+    std::vector<float> hx(M * K), hw(K);
+    for (int i = 0; i < M * K; ++i) hx[i] = std::sin(static_cast<float>(i * 13 + 7) * 0.037f) * 1.25f;
+    for (int i = 0; i < K; ++i) hw[i] = 0.75f + 0.5f * std::cos(static_cast<float>(i * 5) * 0.029f);
+
+    std::vector<uint8_t> w_raw = make_test_gguf_matrix(FMT_GGUF_Q8_0, N, K, 7711u, false);
+    const size_t pb = xe2::packed_bytes(FMT_GGUF_Q8_0, N, K);
+    std::vector<uint8_t> w_pack(pb, 0);
+    xe2::pack_weights_host(FMT_GGUF_Q8_0, w_raw.data(), w_pack.data(), N, K);
+
+    // CPU reference: RMSNorm(x) * w -> W_Q8_0 * norm_x
+    std::vector<float> ref_y(M * N, 0.0f), ref_norm(M * K, 0.0f);
+    const size_t rb = gguf_row_bytes(FMT_GGUF_Q8_0, K);
+    for (int m = 0; m < M; ++m) {
+        double ss = 0.0;
+        for (int k = 0; k < K; ++k) ss += (double)hx[m * K + k] * (double)hx[m * K + k];
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / K) + eps);
+        for (int k = 0; k < K; ++k) ref_norm[m * K + k] = hx[m * K + k] * inv * hw[k];
+        for (int r = 0; r < N; ++r) {
+            const uint8_t* row = w_raw.data() + static_cast<size_t>(r) * rb;
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) acc += (double)host_dequant_elem(FMT_GGUF_Q8_0, row, k) * (double)ref_norm[m * K + k];
+            ref_y[m * N + r] = static_cast<float>(acc);
+        }
+    }
+
+    float* dx = dalloc<float>(hx.size());
+    float* dw = dalloc<float>(hw.size());
+    uint8_t* dwp = dalloc<uint8_t>(pb);
+    uint8_t* dact4 = dalloc<uint8_t>(M * xe2::act_tok_stride(xe2::ActKind::Q8_0, K));
+    uint8_t* dact1 = dalloc<uint8_t>(xe2::act_tok_stride(xe2::ActKind::Q8_0, K));
+    half* dnorm_h = dalloc<half>(M * K);
+    float* dy4 = dalloc<float>(M * N);
+    float* dy1 = dalloc<float>(N);
+    h2d(dx, hx.data(), hx.size() * sizeof(float));
+    h2d(dw, hw.data(), hw.size() * sizeof(float));
+    h2d(dwp, w_pack.data(), pb);
+
+    const uint64_t before = xe2::get_dispatch_stats().fused_rmsnorm_quant;
+    CHECK(xe2::fused_rmsnorm_quant(Q(), xe2::ActKind::Q8_0, dx, dw, nullptr, dnorm_h, dact4, M, K, eps),
+          "P0-1: fused_rmsnorm_quant M=4 Q8_0");
+    CHECK(xe2::gemv_packed(Q(), FMT_GGUF_Q8_0, dwp, dact4, dy4, M, N, K), "P0-1: gemv_packed M=4 from fused act");
+    CHECK(xe2::fused_rmsnorm_quant(Q(), xe2::ActKind::Q8_0, dx, dw, nullptr, nullptr, dact1, 1, K, eps),
+          "P0-1: fused_rmsnorm_quant M=1 Q8_0 (out_f16=nullptr)");
+    CHECK(xe2::gemv_packed(Q(), FMT_GGUF_Q8_0, dwp, dact1, dy1, 1, N, K), "P0-1: gemv_packed M=1 from fused act");
+
+    std::vector<float> gy4(M * N), gy1(N);
+    std::vector<half> gnh(M * K);
+    d2h(gy4.data(), dy4, gy4.size() * sizeof(float));
+    d2h(gy1.data(), dy1, gy1.size() * sizeof(float));
+    d2h(gnh.data(), dnorm_h, gnh.size() * sizeof(half));
+    wait();
+    dfree(dx); dfree(dw); dfree(dwp); dfree(dact4); dfree(dact1); dfree(dnorm_h); dfree(dy4); dfree(dy1);
+
+    CHECK(xe2::get_dispatch_stats().fused_rmsnorm_quant == before + 2, "P0-1: fused_rmsnorm_quant counter incremented");
+    CHECK(vec_cosine(gy4, ref_y) > 0.9999, "P0-1: fused_rmsnorm_quant + gemv_packed cosine > 0.9999 vs CPU ref");
+    // Verify token 0 of M=4 is bit-identical (or within 1e-6) to M=1 for lossless Plain == DFly2.1 parity!
+    float max_m1_m4 = 0.0f;
+    for (int r = 0; r < N; ++r) max_m1_m4 = std::max(max_m1_m4, std::fabs(gy4[r] - gy1[r]));
+    CHECK(max_m1_m4 == 0.0f, "P0-1: fused_rmsnorm_quant M=1 vs M=4 token 0 bit-exact (0-ULP)");
+    float max_nh = 0.0f;
+    for (int i = 0; i < M * K; ++i) max_nh = std::max(max_nh, std::fabs(static_cast<float>(gnh[i]) - static_cast<float>(static_cast<half>(ref_norm[i]))));
+    CHECK(max_nh <= 2e-3f, "P0-1: fused_rmsnorm_quant optional out_f16 parity");
+    printf("[PASS] P0-1 Xe2 fused_rmsnorm_quant (cos=%.6f, M1_vs_M4_diff=%.1e, out_f16_err=%.1e)\n",
+           vec_cosine(gy4, ref_y), max_m1_m4, max_nh);
+}
+
 int main() {
     test_sha256();
     test_fp8_e4m3();
@@ -1675,6 +1763,20 @@ int main() {
     test_kv_resident_sycl_planner_and_gpu();
     test_g3_g4_session_reuse();
     test_all_17_quant_gpu_parity_and_moe();
+    test_xe2_fused_rmsnorm_quant_parity();
+    if (xe2::esimd_enabled()) {
+        const xe2::DispatchStats ds = xe2::get_dispatch_stats();
+        CHECK(ds.dpas_total() > 0, "A7: Xe2 DPAS dispatch counters > 0 after live GPU tests");
+        CHECK(ds.dpas_dense_gemm > 0, "A7: Xe2 DPAS dense GEMM dispatch counter > 0");
+        CHECK(ds.dpas_dense_gemv > 0, "A7: Xe2 DPAS dense GEMV dispatch counter > 0");
+        CHECK(ds.dpas_moe_dec > 0, "A7: Xe2 DPAS MoE decode dispatch counter > 0");
+        CHECK(ds.dpas_moe_pf > 0, "A7: Xe2 DPAS MoE prefill dispatch counter > 0");
+        CHECK(ds.fused_rmsnorm_quant > 0, "A7/P0-1: Xe2 fused_rmsnorm_quant counter > 0");
+        printf("[PASS] A7 Xe2 DPAS dispatch telemetry counters (total=%llu gemm=%llu gemv=%llu moe_dec=%llu moe_pf=%llu fused_rms_q=%llu)\n",
+               (unsigned long long)ds.dpas_total(), (unsigned long long)ds.dpas_dense_gemm,
+               (unsigned long long)ds.dpas_dense_gemv, (unsigned long long)ds.dpas_moe_dec,
+               (unsigned long long)ds.dpas_moe_pf, (unsigned long long)ds.fused_rmsnorm_quant);
+    }
     test_engram_multiformat_and_discovery();
     test_dfly21_compact_schema_and_bf16();
     if (g_fail == 0) {

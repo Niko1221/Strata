@@ -142,5 +142,20 @@ bool linear_gguf_xe2(sycl::queue& q, int fmt, const void* W, bool is_packed,
                      int N, int K, const half* X_h, const float* X_f, float* Y, int M,
                      DenseScratch& scratch);
 
+// Host-side dispatch telemetry counters (zero kernel overhead, zero register spills).
+struct DispatchStats {
+    uint64_t dpas_dense_gemm = 0;
+    uint64_t dpas_dense_gemv = 0;
+    uint64_t dpas_moe_dec = 0;
+    uint64_t dpas_moe_pf = 0;
+    uint64_t bf16_mv = 0;
+    uint64_t fused_rmsnorm_quant = 0;
+    uint64_t dpas_total() const {
+        return dpas_dense_gemm + dpas_dense_gemv + dpas_moe_dec + dpas_moe_pf;
+    }
+};
+DispatchStats get_dispatch_stats();
+void reset_dispatch_stats();
+
 }  // namespace xe2
 }  // namespace hy4s

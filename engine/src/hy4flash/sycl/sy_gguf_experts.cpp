@@ -56,8 +56,10 @@ uint64_t query_safe_ram_bytes() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
-        // Respect Windows WDDM/DXGI commit & pin ceiling (~80% of available physical)
-        return static_cast<uint64_t>(static_cast<double>(ms.ullAvailPhys) * 0.80);
+        // Respect Windows WDDM/DXGI commit & pin ceiling (~80% of available physical AND commit pagefile)
+        const uint64_t phys_cap = static_cast<uint64_t>(static_cast<double>(ms.ullAvailPhys) * 0.80);
+        const uint64_t commit_cap = static_cast<uint64_t>(static_cast<double>(ms.ullAvailPageFile) * 0.80);
+        return std::min(phys_cap, commit_cap);
     }
     return 16ull << 30;
 #else
@@ -91,6 +93,20 @@ uint64_t query_safe_ram_bytes() {
 #endif
 }
 
+#ifdef _WIN32
+// Thread-local reusable Windows manual-reset event so PosFile::read_at avoids per-read CreateEventA/CloseHandle syscalls.
+struct ThreadLocalEvent {
+    HANDLE ev = nullptr;
+    HANDLE get() {
+        if (!ev) ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        return ev;
+    }
+    ~ThreadLocalEvent() {
+        if (ev) { CloseHandle(ev); ev = nullptr; }
+    }
+};
+#endif
+
 // Cross-platform positional file reader for Tier 4 cold SSD experts (Windows FILE_FLAG_OVERLAPPED / Linux pread + WILLNEED hints).
 struct PosFile {
 #ifdef _WIN32
@@ -106,7 +122,8 @@ struct PosFile {
     bool read_at(uint64_t off, void* dst, size_t n) const {
         uint8_t* p = static_cast<uint8_t*>(dst);
         size_t done = 0;
-        HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        static thread_local ThreadLocalEvent tls_ev;
+        HANDLE ev = tls_ev.get();
         if (!ev) return false;
         while (done < n) {
             const DWORD want = static_cast<DWORD>(std::min<size_t>(n - done, 1u << 30));
@@ -123,10 +140,9 @@ struct PosFile {
                     ok = GetOverlappedResult(h, &ov, &got, TRUE);
                 }
             }
-            if (!ok || got == 0) { CloseHandle(ev); return false; }
+            if (!ok || got == 0) return false;
             done += got;
         }
-        CloseHandle(ev);
         return true;
     }
     void advise_willneed(uint64_t, size_t) const {}
@@ -389,17 +405,26 @@ bool gguf_cpu_expert_eval(int gu_fmt, int dn_fmt,
 struct SyGgufExperts::Impl {
     static constexpr int NL = 41;
     static constexpr int NE = 512;
+    static constexpr int kPfWave = 32;
 
     std::vector<GgufExpertLayerDesc> layers;
     std::string shard1_path;
     PosFile file;
     float swiglu_clamp = 10.0f;
     bool use_xe2 = false;
+    bool ram_prepack_on = false;
+    bool compact_slots_on = true;
+    bool pingpong_on = false;
+    bool queue_has_events = true;
     int nth = 8;
     bool ready = false;
     std::string isa_name = "scalar";
 
-    // Tier 1: Hot VRAM slabs (each <= slab_mb MiB, 64-byte aligned expert slots)
+    // Per-layer exact (64-byte aligned) slot sizes for compact mixed-quant VRAM & pre-packed RAM pools
+    std::vector<size_t> layer_pg, layer_pu, layer_pd, layer_pstride;
+    size_t max_estride = 0;
+
+    // Tier 1: Hot VRAM slabs (each <= slab_mb MiB, 64-byte aligned compact per-layer expert slots)
     struct VramSlab {
         uint8_t* d = nullptr;
         size_t bytes = 0;
@@ -411,6 +436,7 @@ struct SyGgufExperts::Impl {
         int layer = -1;
         int exp = -1;
         uint32_t last_use = 0;
+        int capacity_layer = -1;
     };
     std::vector<VramSlab> vram_slabs;
     std::vector<VramSlot> slots;
@@ -574,16 +600,17 @@ struct SyGgufExperts::Impl {
     int total_peer_slots = 0;
     size_t total_peer_vram_bytes = 0;
 
-    // Tier 3: Host RAM resident raw GGUF expert arena (for experts not in VRAM or peers)
+    // Tier 3: Host RAM resident expert arena (Xe2 pre-packed ONCE at load on Xe2; raw GGUF on portable)
     struct RamLoc {
         uint8_t* gate = nullptr;
         uint8_t* up = nullptr;
         uint8_t* down = nullptr;
+        bool is_packed = false;
     };
     std::vector<std::vector<uint8_t>> ram_chunks;
     std::vector<RamLoc> ram_map;     // [NL * NE] -> nullptr if on SSD only
     size_t ram_bytes_total = 0;
-    int n_ram = 0, n_ssd = 0;
+    int n_ram = 0, n_ram_prepacked = 0, n_ssd = 0;
 
     // Device scratch for decode/verify & grouped prefill
     xe2::MoeJob* d_jobs = nullptr;
@@ -598,15 +625,23 @@ struct SyGgufExperts::Impl {
     float* d_mix_gu = nullptr;
     size_t mix_cap = 0;
     float* d_zout_gpu = nullptr;
-    // Prefill staging buffers (VRAM grouped MoE prefill + 32-expert GPU-streamed misses via Xe2 ESIMD XMX DPAS)
+    // True 2-slot ping-pong staging buffers (2 x 32-expert waves = 64 slots contiguous) + 2 pinned metadata slots
     uint8_t* d_pf_stage = nullptr;
     uint8_t* h_pf_stage = nullptr;
+    size_t pf_slot_stride = 0;
     size_t pf_stage_bytes = 0;
     xe2::GroupedMoeItem* d_pf_items = nullptr;
     int32_t* d_pf_ptok = nullptr;
     int32_t* d_pf_tcnt = nullptr;
     int32_t* d_pf_tidx = nullptr;
     float* d_pf_tw = nullptr;
+    xe2::GroupedMoeItem* h_pf_items[2] = {nullptr, nullptr};
+    int32_t* h_pf_ptok[2] = {nullptr, nullptr};
+    int32_t* h_pf_tcnt[2] = {nullptr, nullptr};
+    int32_t* h_pf_tidx[2] = {nullptr, nullptr};
+    float* h_pf_tw[2] = {nullptr, nullptr};
+    sycl::event pf_h2d_ev[2];
+    bool pf_h2d_busy[2] = {false, false};
     float* d_pf_z = nullptr;
     float* d_pf_h = nullptr;
     float* d_pf_u = nullptr;
@@ -641,6 +676,13 @@ struct SyGgufExperts::Impl {
         if (d_pf_tcnt) dfree(d_pf_tcnt);
         if (d_pf_tidx) dfree(d_pf_tidx);
         if (d_pf_tw) dfree(d_pf_tw);
+        for (int s = 0; s < 2; ++s) {
+            if (h_pf_items[s]) dfree(h_pf_items[s]);
+            if (h_pf_ptok[s]) dfree(h_pf_ptok[s]);
+            if (h_pf_tcnt[s]) dfree(h_pf_tcnt[s]);
+            if (h_pf_tidx[s]) dfree(h_pf_tidx[s]);
+            if (h_pf_tw[s]) dfree(h_pf_tw[s]);
+        }
         if (d_pf_z) dfree(d_pf_z);
         if (d_pf_h) dfree(d_pf_h);
         if (d_pf_u) dfree(d_pf_u);
@@ -648,20 +690,43 @@ struct SyGgufExperts::Impl {
         if (d_pf_act) dfree(d_pf_act);
     }
 
+    void wait_pf_slot(int s) {
+        if (!pf_h2d_busy[s]) return;
+        if (queue_has_events) pf_h2d_ev[s].wait();
+        else wait();
+        pf_h2d_busy[s] = false;
+    }
+
+    void wait_pf_all() {
+        if (!pf_h2d_busy[0] && !pf_h2d_busy[1]) return;
+        if (queue_has_events) {
+            if (pf_h2d_busy[0]) pf_h2d_ev[0].wait();
+            if (pf_h2d_busy[1]) pf_h2d_ev[1].wait();
+        } else {
+            wait();
+        }
+        pf_h2d_busy[0] = pf_h2d_busy[1] = false;
+    }
+
     void ensure_mixed_dec_tmp(size_t need_floats) {
         if (need_floats <= mix_cap) return;
         wait();
+        pf_h2d_busy[0] = pf_h2d_busy[1] = false;
         if (d_mix_gu) dfree(d_mix_gu);
         mix_cap = std::max(need_floats, static_cast<size_t>(512) * 1536);
         d_mix_gu = dalloc<float>(mix_cap);
     }
 
-    void ensure_pf_stage(size_t need_bytes) {
-        if (need_bytes <= pf_stage_bytes && d_pf_stage && h_pf_stage) return;
+    void ensure_pf_stage(size_t slot_bytes) {
+        const size_t aligned_slot = (slot_bytes + 63) & ~size_t(63);
+        const size_t total_need = aligned_slot * 2;
+        if (aligned_slot <= pf_slot_stride && total_need <= pf_stage_bytes && d_pf_stage && h_pf_stage) return;
         wait();
+        pf_h2d_busy[0] = pf_h2d_busy[1] = false;
         if (d_pf_stage) dfree(d_pf_stage);
         if (h_pf_stage) dfree(h_pf_stage);
-        pf_stage_bytes = need_bytes;
+        pf_slot_stride = aligned_slot;
+        pf_stage_bytes = total_need;
         d_pf_stage = dalloc<uint8_t>(pf_stage_bytes);
         h_pf_stage = halloc<uint8_t>(pf_stage_bytes);
     }
@@ -674,8 +739,13 @@ struct SyGgufExperts::Impl {
         });
         if (P > pf_max_pairs) {
             wait();
+            pf_h2d_busy[0] = pf_h2d_busy[1] = false;
             if (d_pf_items) dfree(d_pf_items);
             if (d_pf_ptok) dfree(d_pf_ptok);
+            for (int s = 0; s < 2; ++s) {
+                if (h_pf_items[s]) dfree(h_pf_items[s]);
+                if (h_pf_ptok[s]) dfree(h_pf_ptok[s]);
+            }
             if (d_pf_z) dfree(d_pf_z);
             if (d_pf_h) dfree(d_pf_h);
             if (d_pf_u) { dfree(d_pf_u); d_pf_u = nullptr; }
@@ -683,6 +753,10 @@ struct SyGgufExperts::Impl {
             pf_max_pairs = std::max(P, 2048);
             d_pf_items = dalloc<xe2::GroupedMoeItem>(Impl::NE);
             d_pf_ptok = dalloc<int32_t>(pf_max_pairs);
+            for (int s = 0; s < 2; ++s) {
+                h_pf_items[s] = halloc<xe2::GroupedMoeItem>(Impl::NE);
+                h_pf_ptok[s] = halloc<int32_t>(pf_max_pairs);
+            }
             d_pf_z = dalloc<float>(static_cast<size_t>(pf_max_pairs) * D);
             d_pf_h = dalloc<float>(static_cast<size_t>(pf_max_pairs) * F);
             d_pf_y = dalloc<float>(static_cast<size_t>(pf_max_pairs) * D);
@@ -692,16 +766,28 @@ struct SyGgufExperts::Impl {
         }
         if (T > pf_max_tok) {
             wait();
+            pf_h2d_busy[0] = pf_h2d_busy[1] = false;
             if (d_pf_tcnt) dfree(d_pf_tcnt);
             if (d_pf_tidx) dfree(d_pf_tidx);
             if (d_pf_tw) dfree(d_pf_tw);
+            for (int s = 0; s < 2; ++s) {
+                if (h_pf_tcnt[s]) dfree(h_pf_tcnt[s]);
+                if (h_pf_tidx[s]) dfree(h_pf_tidx[s]);
+                if (h_pf_tw[s]) dfree(h_pf_tw[s]);
+            }
             pf_max_tok = std::max(T, 1024);
             d_pf_tcnt = dalloc<int32_t>(pf_max_tok);
             d_pf_tidx = dalloc<int32_t>(static_cast<size_t>(pf_max_tok) * 16);
             d_pf_tw = dalloc<float>(static_cast<size_t>(pf_max_tok) * 16);
+            for (int s = 0; s < 2; ++s) {
+                h_pf_tcnt[s] = halloc<int32_t>(pf_max_tok);
+                h_pf_tidx[s] = halloc<int32_t>(static_cast<size_t>(pf_max_tok) * 16);
+                h_pf_tw[s] = halloc<float>(static_cast<size_t>(pf_max_tok) * 16);
+            }
         }
         if (need_act > pf_act_bytes) {
             wait();
+            pf_h2d_busy[0] = pf_h2d_busy[1] = false;
             if (d_pf_act) dfree(d_pf_act);
             pf_act_bytes = std::max(need_act, static_cast<size_t>(16u << 20));
             d_pf_act = dalloc<uint8_t>(pf_act_bytes);
@@ -724,11 +810,11 @@ struct SyGgufExperts::Impl {
         return d.gate_exp_bytes + d.up_exp_bytes + d.down_exp_bytes;
     }
 
-    // Read raw GGUF bytes of expert (L, e) into host buffers (from RAM if resident, else SSD)
+    // Read raw GGUF bytes of expert (L, e) into host buffers (from raw RAM if resident, else SSD)
     bool load_raw_expert_host(int L, int e, std::vector<uint8_t>& gbuf, std::vector<uint8_t>& ubuf, std::vector<uint8_t>& dbuf) {
         const auto& d = layers[L];
         const auto& rl = ram_map[static_cast<size_t>(L) * NE + e];
-        if (rl.gate) {
+        if (rl.gate && !rl.is_packed) {
             gbuf.assign(rl.gate, rl.gate + d.gate_exp_bytes);
             ubuf.assign(rl.up, rl.up + d.up_exp_bytes);
             dbuf.assign(rl.down, rl.down + d.down_exp_bytes);
@@ -742,11 +828,33 @@ struct SyGgufExperts::Impl {
                file.read_at(d.down_off + static_cast<uint64_t>(e) * d.down_exp_bytes, dbuf.data(), d.down_exp_bytes);
     }
 
-    // Upload expert (L, e) into VRAM slot `si` (packing to Xe2 16-row tiles when use_xe2).
+    // Upload already-Xe2-packed RAM expert (L, e) directly into compact VRAM slot `si` (zero CPU repacking!).
+    bool upload_packed_to_slot(int si, int L, int e, const uint8_t* pk_g, const uint8_t* pk_u, const uint8_t* pk_d) {
+        const auto& d = layers[L];
+        auto& sl = slots[si];
+        if (sl.capacity_layer >= 0 && sl.capacity_layer != L) return false;
+        const size_t pg = xe2::packed_bytes(d.gate_fmt, d.ff, d.dim);
+        const size_t pu = xe2::packed_bytes(d.up_fmt, d.ff, d.dim);
+        const size_t pd = xe2::packed_bytes(d.dn_fmt, d.dim, d.ff);
+        Q().memcpy(sl.gate, pk_g, pg);
+        Q().memcpy(sl.up, pk_u, pu);
+        Q().memcpy(sl.down, pk_d, pd).wait();
+        if (sl.layer >= 0 && sl.exp >= 0) {
+            vram_map[static_cast<size_t>(sl.layer) * NE + sl.exp] = -1;
+        }
+        sl.layer = L;
+        sl.exp = e;
+        sl.last_use = step_clock;
+        vram_map[static_cast<size_t>(L) * NE + e] = si;
+        return true;
+    }
+
+    // Upload expert (L, e) into compact VRAM slot `si` (packing to Xe2 16-row tiles when use_xe2).
     bool upload_to_slot(int si, int L, int e, const uint8_t* raw_g, const uint8_t* raw_u, const uint8_t* raw_d,
                         std::vector<uint8_t>& pack_tmp) {
         const auto& d = layers[L];
         auto& sl = slots[si];
+        if (sl.capacity_layer >= 0 && sl.capacity_layer != L) return false;
         if (use_xe2 && layer_xe2_packable(d)) {
             const size_t pg = xe2::packed_bytes(d.gate_fmt, d.ff, d.dim);
             const size_t pu = xe2::packed_bytes(d.up_fmt, d.ff, d.dim);
@@ -831,7 +939,18 @@ struct SyGgufExperts::Impl {
                 const int e = grp.e;
                 const auto& rl = ram_map[static_cast<size_t>(L) * NE + e];
                 const uint8_t *gw = rl.gate, *uw = rl.up, *dw = rl.down;
-                if (gw) {
+                if (gw && !rl.is_packed) {
+                    ram_h.fetch_add(static_cast<uint64_t>(grp.items.size()), std::memory_order_relaxed);
+                } else if (gw && rl.is_packed) {
+                    tmp_g.resize(d.gate_exp_bytes);
+                    tmp_u.resize(d.up_exp_bytes);
+                    tmp_d.resize(d.down_exp_bytes);
+                    xe2::unpack_weights_host(d.gate_fmt, gw, tmp_g.data(), d.ff, d.dim);
+                    xe2::unpack_weights_host(d.up_fmt, uw, tmp_u.data(), d.ff, d.dim);
+                    xe2::unpack_weights_host(d.dn_fmt, dw, tmp_d.data(), d.dim, d.ff);
+                    gw = tmp_g.data();
+                    uw = tmp_u.data();
+                    dw = tmp_d.data();
                     ram_h.fetch_add(static_cast<uint64_t>(grp.items.size()), std::memory_order_relaxed);
                 } else {
                     tmp_g.resize(d.gate_exp_bytes);
@@ -899,6 +1018,14 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
     im_->shard1_path = info.shard1_path;
     im_->swiglu_clamp = info.swiglu_clamp;
     im_->use_xe2 = xe2::esimd_enabled();
+    im_->queue_has_events = !Q().has_property<sycl::ext::oneapi::property::queue::discard_events>();
+    im_->ram_prepack_on = im_->use_xe2;
+    bool ram_prepack_force = false;
+    if (const char* env_rp = std::getenv("HY4S_RAM_PREPACK")) {
+        im_->ram_prepack_on = (env_rp[0] != '0') && im_->use_xe2;
+        ram_prepack_force = im_->ram_prepack_on;
+    }
+    im_->compact_slots_on = true;
     im_->nth = nthreads > 0 ? std::min(16, std::max(4, nthreads))
                             : std::min(16, std::max(4, static_cast<int>(std::thread::hardware_concurrency() / 2)));
     im_->isa_name = sq::isa_name(sq::best_isa());
@@ -924,8 +1051,41 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
     im_->prev_hot_exp.assign(static_cast<size_t>(NL) * 16, -1);
     im_->ram_map.assign(static_cast<size_t>(NL) * Impl::NE, Impl::RamLoc{});
 
+    // Compute per-layer exact 64-byte aligned slot sizes (compact mixed-quant sizing:
+    // commit_adapt swaps strictly within the same layer `sl.layer == L`, so bulk IQ2/Q2/Q3 layers
+    // NEVER pay the 1.6x-3.2x padding bloat of sensitive Q4_K/Q6_K layers!).
+    im_->layer_pg.resize(NL);
+    im_->layer_pu.resize(NL);
+    im_->layer_pd.resize(NL);
+    im_->layer_pstride.resize(NL);
+    size_t max_gate_bytes = 0, max_up_bytes = 0, max_dn_bytes = 0;
+    size_t total_all_vram_bytes = 0;
+    im_->max_estride = 0;
+    for (int L = 0; L < NL; ++L) {
+        const auto& d = im_->layers[L];
+        size_t gb = d.gate_exp_bytes, ub = d.up_exp_bytes, db = d.down_exp_bytes;
+        if (im_->use_xe2 && Impl::layer_xe2_packable(d)) {
+            gb = xe2::packed_bytes(d.gate_fmt, d.ff, d.dim);
+            ub = xe2::packed_bytes(d.up_fmt, d.ff, d.dim);
+            db = xe2::packed_bytes(d.dn_fmt, d.dim, d.ff);
+        }
+        max_gate_bytes = std::max(max_gate_bytes, gb);
+        max_up_bytes = std::max(max_up_bytes, ub);
+        max_dn_bytes = std::max(max_dn_bytes, db);
+        im_->layer_pg[L] = (gb + 63) & ~size_t(63);
+        im_->layer_pu[L] = (ub + 63) & ~size_t(63);
+        im_->layer_pd[L] = (db + 63) & ~size_t(63);
+        im_->layer_pstride[L] = im_->layer_pg[L] + im_->layer_pu[L] + im_->layer_pd[L];
+        im_->max_estride = std::max(im_->max_estride, im_->layer_pstride[L]);
+        total_all_vram_bytes += static_cast<size_t>(Impl::NE) * im_->layer_pstride[L];
+    }
+    const size_t uniform_max_stride = ((max_gate_bytes + 63) & ~size_t(63)) +
+                                      ((max_up_bytes + 63) & ~size_t(63)) +
+                                      ((max_dn_bytes + 63) & ~size_t(63));
+
     // 1. Determine Tier-1 Hot VRAM budget (leave headroom for KV, DFly2.1, scratch, driver)
     size_t vram_budget = 0;
+    const bool auto_vram = (vram_budget_gb < 0.0 && std::getenv("HY4S_VRAM_EXPERTS_GB") == nullptr);
     if (vram_budget_gb >= 0.0) {
         vram_budget = static_cast<size_t>(vram_budget_gb * 1073741824.0);
     } else if (const char* env_v = std::getenv("HY4S_VRAM_EXPERTS_GB")) {
@@ -933,59 +1093,82 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
         vram_budget = g > 0.0 ? static_cast<size_t>(g * 1073741824.0) : 0;
     } else {
         const size_t tot = dev_caps().global_mem;
-        const size_t used = dev_bytes_allocated() + vram_reserve_bytes + (640ull << 20);
-        const size_t safe_cap = static_cast<size_t>(static_cast<double>(tot) * 0.88);
+        // Leave >= max(1.5 GiB, 5.5%) OS/WDDM driver margin (B70: 29.45 GiB safe cap, below 29.66 GiB ceiling)
+        // plus explicit 1024 MiB headroom for lazy prefill MoE scratch (~767-1000 MiB at Tc=4096) + GPU Vision (~128 MiB).
+        const size_t driver_margin = std::max<size_t>(1536ull << 20, static_cast<size_t>(static_cast<double>(tot) * 0.055));
+        const size_t safe_cap = (tot > driver_margin) ? (tot - driver_margin) : 0;
+        const size_t used = dev_bytes_allocated() + vram_reserve_bytes + (1024ull << 20);
         if (safe_cap > used + (256ull << 20)) vram_budget = safe_cap - used;
     }
 
-    // Uniform max slot size across layers so dynamic promotion can swap any layer's expert into any slot safely!
-    size_t max_gate_bytes = 0, max_up_bytes = 0, max_dn_bytes = 0;
-    for (int L = 0; L < NL; ++L) {
-        const auto& d = im_->layers[L];
-        if (im_->use_xe2 && Impl::layer_xe2_packable(d)) {
-            max_gate_bytes = std::max(max_gate_bytes, xe2::packed_bytes(d.gate_fmt, d.ff, d.dim));
-            max_up_bytes = std::max(max_up_bytes, xe2::packed_bytes(d.up_fmt, d.ff, d.dim));
-            max_dn_bytes = std::max(max_dn_bytes, xe2::packed_bytes(d.dn_fmt, d.dim, d.ff));
-        } else {
-            max_gate_bytes = std::max(max_gate_bytes, d.gate_exp_bytes);
-            max_up_bytes = std::max(max_up_bytes, d.up_exp_bytes);
-            max_dn_bytes = std::max(max_dn_bytes, d.down_exp_bytes);
+    // Pre-reserve & pre-allocate true 2-slot ping-pong staging buffers upfront on partial-VRAM Xe2 GPUs
+    // so late prefill/decode staging NEVER overshoots the safe VRAM cap or triggers WDDM spill!
+    if (im_->use_xe2 && im_->max_estride > 0 && total_all_vram_bytes > vram_budget) {
+        const size_t slot_b = static_cast<size_t>(Impl::kPfWave) * im_->max_estride;
+        const size_t total_stage = 2 * ((slot_b + 63) & ~size_t(63));
+        im_->ensure_pf_stage(slot_b);
+        im_->pingpong_on = true;
+        if (auto_vram) {
+            if (vram_budget > total_stage) vram_budget -= total_stage;
+            else vram_budget = 0;
         }
     }
-    const size_t gate_aligned = (max_gate_bytes + 63) & ~size_t(63);
-    const size_t up_aligned = (max_up_bytes + 63) & ~size_t(63);
-    const size_t dn_aligned = (max_dn_bytes + 63) & ~size_t(63);
-    const size_t slot_stride = gate_aligned + up_aligned + dn_aligned;
 
-    const size_t max_slots = std::min<size_t>(static_cast<size_t>(NL) * Impl::NE, slot_stride ? (vram_budget / slot_stride) : 0);
-    const size_t slab_cap = std::max<size_t>(slot_stride, slab_mb << 20);
-    size_t rem_slots = max_slots;
-    while (rem_slots > 0) {
-        const size_t take = std::min(rem_slots, slab_cap / slot_stride);
-        if (take == 0) break;
-        const size_t bytes = take * slot_stride;
-        uint8_t* mem = sycl::malloc_device<uint8_t>(bytes, Q());
-        if (!mem) break;
-        dev_bytes_allocated() += bytes;
-        im_->vram_slabs.push_back({mem, bytes});
-        im_->vram_bytes_total += bytes;
-        for (size_t i = 0; i < take; ++i) {
-            uint8_t* base = mem + i * slot_stride;
-            im_->slots.push_back({base, base + gate_aligned, base + gate_aligned + up_aligned, -1, -1, 0});
-        }
-        rem_slots -= take;
-    }
-
-    // 2. Populate initial Tier-1 VRAM slots evenly across all 41 layers with parallel CPU packing!
-    const size_t n_slots = im_->slots.size();
     struct InitTask { int si; int L; int e; };
     std::vector<InitTask> init_tasks;
-    init_tasks.reserve(n_slots);
-    for (int e = 0; e < Impl::NE && init_tasks.size() < n_slots; ++e) {
-        for (int L = 0; L < NL && init_tasks.size() < n_slots; ++L) {
-            init_tasks.push_back({static_cast<int>(init_tasks.size()), L, e});
+    {
+        // Round-robin plan (e=0..511, L=0..NL-1) using each layer's EXACT compact slot stride!
+        struct PlanItem { int L; int e; };
+        std::vector<PlanItem> planned;
+        size_t planned_bytes = 0;
+        for (int e = 0; e < Impl::NE; ++e) {
+            bool any_added = false;
+            for (int L = 0; L < NL; ++L) {
+                const size_t sb = im_->layer_pstride[L];
+                if (sb > 0 && planned_bytes + sb <= vram_budget) {
+                    planned_bytes += sb;
+                    planned.push_back({L, e});
+                    any_added = true;
+                }
+            }
+            if (!any_added) break;
+        }
+        const size_t slab_cap = std::max<size_t>(im_->max_estride, slab_mb << 20);
+        init_tasks.reserve(planned.size());
+        size_t idx = 0;
+        while (idx < planned.size()) {
+            size_t end = idx;
+            size_t slab_bytes = 0;
+            while (end < planned.size()) {
+                const size_t sb = im_->layer_pstride[planned[end].L];
+                if (slab_bytes + sb > slab_cap && end > idx) break;
+                slab_bytes += sb;
+                ++end;
+            }
+            uint8_t* mem = sycl::malloc_device<uint8_t>(slab_bytes, Q());
+            if (!mem) break;
+            dev_bytes_allocated() += slab_bytes;
+            im_->vram_slabs.push_back({mem, slab_bytes});
+            im_->vram_bytes_total += slab_bytes;
+            size_t off = 0;
+            for (size_t j = idx; j < end; ++j) {
+                const int L = planned[j].L;
+                const int e = planned[j].e;
+                uint8_t* base = mem + off;
+                const int si = static_cast<int>(im_->slots.size());
+                im_->slots.push_back({base, base + im_->layer_pg[L], base + im_->layer_pg[L] + im_->layer_pu[L], -1, -1, 0, L});
+                init_tasks.push_back({si, L, e});
+                off += im_->layer_pstride[L];
+            }
+            idx = end;
         }
     }
+    const size_t uniform_equiv_bytes = im_->slots.size() * uniform_max_stride;
+    im_->st.compact_vram_saved_bytes = (uniform_equiv_bytes > im_->vram_bytes_total)
+                                           ? (uniform_equiv_bytes - im_->vram_bytes_total)
+                                           : 0;
+
+    // 2. Populate initial Tier-1 VRAM slots evenly across all 41 layers with parallel CPU packing!
     constexpr size_t kBatch = 32;
     std::vector<std::vector<uint8_t>> b_pg(kBatch), b_pu(kBatch), b_pd(kBatch);
     std::atomic<bool> init_ok{true};
@@ -1031,30 +1214,18 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
             sl.layer = tk.L;
             sl.exp = tk.e;
             sl.last_use = 0;
+            sl.capacity_layer = tk.L;
             im_->vram_map[static_cast<size_t>(tk.L) * Impl::NE + tk.e] = tk.si;
         }
         wait();
     }
 
-    // 2b. M1: Populate Multi-GPU Peer VRAM Expert Pools (dual Arc Pro B70 / dual B60)
+    // 2b. M1: Populate Multi-GPU Peer VRAM Expert Pools (dual Arc Pro B70 / dual B60, compact per-layer slots)
     if (!peer_devs.empty()) {
         auto all_devs = enum_gpu_devices();
         if (all_devs.size() >= 2) {
             const size_t max_act_str_p = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, 1536),
                                                   xe2::act_tok_stride(xe2::ActKind::Q8_K, 1536));
-            size_t raw_g_max = 0, raw_u_max = 0, raw_dn_max = 0;
-            size_t xe2_g_max = 0, xe2_u_max = 0, xe2_dn_max = 0;
-            for (int L = 0; L < NL; ++L) {
-                const auto& d = im_->layers[L];
-                raw_g_max = std::max(raw_g_max, d.gate_exp_bytes);
-                raw_u_max = std::max(raw_u_max, d.up_exp_bytes);
-                raw_dn_max = std::max(raw_dn_max, d.down_exp_bytes);
-                if (Impl::layer_xe2_packable(d)) {
-                    xe2_g_max = std::max(xe2_g_max, xe2::packed_bytes(d.gate_fmt, d.ff, d.dim));
-                    xe2_u_max = std::max(xe2_u_max, xe2::packed_bytes(d.up_fmt, d.ff, d.dim));
-                    xe2_dn_max = std::max(xe2_dn_max, xe2::packed_bytes(d.dn_fmt, d.dim, d.ff));
-                }
-            }
             const sycl::device primary_dev = Q().get_device();
             for (int pd_idx : peer_devs) {
                 if (pd_idx < 0 || pd_idx >= static_cast<int>(all_devs.size())) continue;
@@ -1075,10 +1246,17 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                     continue;
                 }
                 pp.p2p_ok = probe_peer_p2p(Q(), *pp.q);
-                const size_t p_g = ((pp.use_xe2 && xe2_g_max > 0 ? xe2_g_max : raw_g_max) + 63) & ~size_t(63);
-                const size_t p_u = ((pp.use_xe2 && xe2_u_max > 0 ? xe2_u_max : raw_u_max) + 63) & ~size_t(63);
-                const size_t p_dn = ((pp.use_xe2 && xe2_dn_max > 0 ? xe2_dn_max : raw_dn_max) + 63) & ~size_t(63);
-                const size_t p_stride = p_g + p_u + p_dn;
+                std::vector<size_t> pg_p(NL), pu_p(NL), pd_p(NL), pstr_p(NL);
+                size_t p_max_stride = 0;
+                for (int L = 0; L < NL; ++L) {
+                    const auto& d = im_->layers[L];
+                    const bool pk = pp.use_xe2 && Impl::layer_xe2_packable(d);
+                    pg_p[L] = ((pk ? xe2::packed_bytes(d.gate_fmt, d.ff, d.dim) : d.gate_exp_bytes) + 63) & ~size_t(63);
+                    pu_p[L] = ((pk ? xe2::packed_bytes(d.up_fmt, d.ff, d.dim) : d.up_exp_bytes) + 63) & ~size_t(63);
+                    pd_p[L] = ((pk ? xe2::packed_bytes(d.dn_fmt, d.dim, d.ff) : d.down_exp_bytes) + 63) & ~size_t(63);
+                    pstr_p[L] = pg_p[L] + pu_p[L] + pd_p[L];
+                    p_max_stride = std::max(p_max_stride, pstr_p[L]);
+                }
                 const size_t p_safe = static_cast<size_t>(static_cast<double>(pp.global_mem) * 0.88);
                 const size_t p_ws_res = 512ull << 20;
                 size_t p_budget = (p_safe > p_ws_res) ? (p_safe - p_ws_res) : 0;
@@ -1087,27 +1265,48 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                     p_budget = std::min(p_budget, cap_b);
                 }
 
-                // Count remaining unplaced experts across all layers
-                size_t unplaced = 0;
-                for (size_t k = 0; k < static_cast<size_t>(NL) * Impl::NE; ++k) {
-                    if (im_->vram_map[k] < 0 && im_->peer_owner[k] < 0) ++unplaced;
-                }
-                const size_t p_max_slots = std::min(unplaced, p_stride ? (p_budget / p_stride) : 0);
-                const size_t p_slab_cap = std::max<size_t>(p_stride, slab_mb << 20);
-                size_t p_rem = p_max_slots;
-                while (p_rem > 0) {
-                    const size_t take = std::min(p_rem, p_slab_cap / p_stride);
-                    if (take == 0) break;
-                    const size_t bytes = take * p_stride;
-                    uint8_t* mem = sycl::malloc_device<uint8_t>(bytes, *pp.q);
-                    if (!mem) break;
-                    pp.slabs.push_back({mem, bytes});
-                    pp.vram_bytes += bytes;
-                    for (size_t i = 0; i < take; ++i) {
-                        uint8_t* base = mem + i * p_stride;
-                        pp.slots.push_back({base, base + p_g, base + p_g + p_u, -1, -1, 0});
+                struct PeerPlan { int L; int e; };
+                std::vector<PeerPlan> pplanned;
+                size_t p_planned_bytes = 0;
+                for (int e = 0; e < Impl::NE; ++e) {
+                    bool added = false;
+                    for (int L = 0; L < NL; ++L) {
+                        const size_t key = static_cast<size_t>(L) * Impl::NE + e;
+                        if (im_->vram_map[key] >= 0 || im_->peer_owner[key] >= 0) continue;
+                        if (pstr_p[L] > 0 && p_planned_bytes + pstr_p[L] <= p_budget) {
+                            p_planned_bytes += pstr_p[L];
+                            pplanned.push_back({L, e});
+                            added = true;
+                        }
                     }
-                    p_rem -= take;
+                    if (!added && p_planned_bytes + p_max_stride > p_budget) break;
+                }
+                const size_t p_slab_cap = std::max<size_t>(p_max_stride, slab_mb << 20);
+                std::vector<InitTask> ptasks;
+                ptasks.reserve(pplanned.size());
+                size_t pidx = 0;
+                while (pidx < pplanned.size()) {
+                    size_t pend = pidx, psb = 0;
+                    while (pend < pplanned.size()) {
+                        const size_t sb = pstr_p[pplanned[pend].L];
+                        if (psb + sb > p_slab_cap && pend > pidx) break;
+                        psb += sb;
+                        ++pend;
+                    }
+                    uint8_t* mem = sycl::malloc_device<uint8_t>(psb, *pp.q);
+                    if (!mem) break;
+                    pp.slabs.push_back({mem, psb});
+                    pp.vram_bytes += psb;
+                    size_t off = 0;
+                    for (size_t j = pidx; j < pend; ++j) {
+                        const int L = pplanned[j].L, e = pplanned[j].e;
+                        uint8_t* base = mem + off;
+                        const int psi = static_cast<int>(pp.slots.size());
+                        pp.slots.push_back({base, base + pg_p[L], base + pg_p[L] + pu_p[L], -1, -1, 0, L});
+                        ptasks.push_back({psi, L, e});
+                        off += pstr_p[L];
+                    }
+                    pidx = pend;
                 }
                 if (pp.slots.empty()) {
                     pp.release();
@@ -1133,15 +1332,6 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                 (void)gguf_dev_tables(*pp.q);
 
                 const int peer_ord = static_cast<int>(im_->peers.size());
-                std::vector<InitTask> ptasks;
-                ptasks.reserve(pp.slots.size());
-                for (int e = 0; e < Impl::NE && ptasks.size() < pp.slots.size(); ++e) {
-                    for (int L = 0; L < NL && ptasks.size() < pp.slots.size(); ++L) {
-                        const size_t key = static_cast<size_t>(L) * Impl::NE + e;
-                        if (im_->vram_map[key] >= 0 || im_->peer_owner[key] >= 0) continue;
-                        ptasks.push_back({static_cast<int>(ptasks.size()), L, e});
-                    }
-                }
                 for (size_t b0 = 0; b0 < ptasks.size(); b0 += kBatch) {
                     const size_t bn = std::min(kBatch, ptasks.size() - b0);
                     std::atomic<size_t> next_i{0};
@@ -1185,6 +1375,7 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                         sl.layer = tk.L;
                         sl.exp = tk.e;
                         sl.last_use = 0;
+                        sl.capacity_layer = tk.L;
                         const size_t key = static_cast<size_t>(tk.L) * Impl::NE + tk.e;
                         im_->peer_owner[key] = static_cast<int8_t>(peer_ord);
                         im_->peer_slot[key] = tk.si;
@@ -1198,7 +1389,8 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
         }
     }
 
-    // 3. Populate Tier-3 Safe Pageable RAM pool with remaining experts up to safe OS/cgroup RAM budget
+    // 3. Populate Tier-3 Safe Pageable RAM pool with remaining experts up to strict OS/cgroup RAM safety floor,
+    //    pre-packing Xe2 tiles ONCE in parallel at load (zero per-chunk CPU repacking across 128K!).
     uint64_t ram_budget = 0;
     if (ram_budget_gb >= 0.0) {
         ram_budget = static_cast<uint64_t>(ram_budget_gb * 1073741824.0);
@@ -1206,19 +1398,38 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
         ram_budget = static_cast<uint64_t>(std::atof(env_r) * 1073741824.0);
     } else {
         const uint64_t avail = query_safe_ram_bytes();
-        const uint64_t keep = host_overhead_bytes + (3ull << 30);
+        // Enforce a >= 4 GiB host-RAM safety floor (plus host_overhead_bytes + 3 GiB) so 31.5 GiB hosts never OOM
+        // and overflow experts spill cleanly to Tier-4 SSD!
+        const uint64_t keep = std::max<uint64_t>(host_overhead_bytes + (3ull << 30), 4ull << 30);
         ram_budget = (avail > keep) ? (avail - keep) : 0;
     }
 
-    constexpr size_t kRamChunk = 256ull << 20;  // 256 MiB host chunks
-    std::vector<uint8_t> cur_chunk;
-    size_t cur_pos = 0;
+    struct RamTask {
+        int L = 0;
+        int e = 0;
+        size_t chunk_idx = 0;
+        size_t off_g = 0, off_u = 0, off_d = 0;
+        bool want_pack = false;
+    };
+    std::vector<RamTask> ram_tasks;
+    constexpr size_t kRamChunk = 256ull << 20;  // 256 MiB host chunks (capped strictly to remaining ram_budget!)
+    size_t cur_chunk_idx = 0, cur_chunk_cap = 0, cur_pos = 0;
     uint64_t ram_used = 0;
     for (int L = 0; L < NL; ++L) {
         const auto& d = im_->layers[L];
-        const size_t ebytes = ((d.gate_exp_bytes + 63) & ~size_t(63)) +
+        // Per-layer bloat-aware RAM pre-pack policy: pre-pack ONCE at load when Xe2 packed layout
+        // has <= 20% size overhead (Q1_0, IQ2_*, IQ3_*, Q2_K, Q4_K, Q5_K, Q6_K, IQ4_*), avoiding
+        // FmtQ3K's +34.55% pack bloat evicting RAM experts to SSD on tight-RAM hosts!
+        const size_t raw_eb = ((d.gate_exp_bytes + 63) & ~size_t(63)) +
                               ((d.up_exp_bytes + 63) & ~size_t(63)) +
                               ((d.down_exp_bytes + 63) & ~size_t(63));
+        const size_t pack_eb = im_->layer_pg[L] + im_->layer_pu[L] + im_->layer_pd[L];
+        const bool want_pack = im_->ram_prepack_on && Impl::layer_xe2_packable(d) &&
+                               (ram_prepack_force || pack_eb * 100 <= raw_eb * 120);
+        const size_t eg = want_pack ? im_->layer_pg[L] : ((d.gate_exp_bytes + 63) & ~size_t(63));
+        const size_t eu = want_pack ? im_->layer_pu[L] : ((d.up_exp_bytes + 63) & ~size_t(63));
+        const size_t ed = want_pack ? im_->layer_pd[L] : ((d.down_exp_bytes + 63) & ~size_t(63));
+        const size_t ebytes = eg + eu + ed;
         for (int e = 0; e < Impl::NE; ++e) {
             const size_t key = static_cast<size_t>(L) * Impl::NE + e;
             if (im_->vram_map[key] >= 0 || im_->peer_owner[key] >= 0) continue;
@@ -1226,27 +1437,65 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
                 ++im_->n_ssd;
                 continue;
             }
-            if (cur_chunk.empty() || cur_pos + ebytes > cur_chunk.size()) {
-                if (!cur_chunk.empty()) im_->ram_chunks.push_back(std::move(cur_chunk));
-                cur_chunk.resize(std::max(kRamChunk, ebytes));
+            if (im_->ram_chunks.empty() || cur_pos + ebytes > cur_chunk_cap) {
+                const size_t rem_b = static_cast<size_t>(ram_budget - ram_used);
+                const size_t alloc_b = std::max(ebytes, std::min(kRamChunk, rem_b));
+                im_->ram_chunks.emplace_back(alloc_b);
+                cur_chunk_idx = im_->ram_chunks.size() - 1;
+                cur_chunk_cap = alloc_b;
                 cur_pos = 0;
             }
-            uint8_t* gp = cur_chunk.data() + cur_pos;
-            uint8_t* up = gp + ((d.gate_exp_bytes + 63) & ~size_t(63));
-            uint8_t* dp = up + ((d.up_exp_bytes + 63) & ~size_t(63));
-            if (!im_->file.read_at(d.gate_off + static_cast<uint64_t>(e) * d.gate_exp_bytes, gp, d.gate_exp_bytes) ||
-                !im_->file.read_at(d.up_off + static_cast<uint64_t>(e) * d.up_exp_bytes, up, d.up_exp_bytes) ||
-                !im_->file.read_at(d.down_off + static_cast<uint64_t>(e) * d.down_exp_bytes, dp, d.down_exp_bytes)) {
-                ++im_->n_ssd;
-                continue;
-            }
-            im_->ram_map[static_cast<size_t>(L) * Impl::NE + e] = {gp, up, dp};
+            ram_tasks.push_back({L, e, cur_chunk_idx, cur_pos, cur_pos + eg, cur_pos + eg + eu, want_pack});
             cur_pos += ebytes;
             ram_used += ebytes;
-            ++im_->n_ram;
         }
     }
-    if (!cur_chunk.empty()) im_->ram_chunks.push_back(std::move(cur_chunk));
+    if (!ram_tasks.empty()) {
+        std::atomic<size_t> next_r{0};
+        std::atomic<int> ok_ram{0}, ok_prepack{0}, fail_ram{0};
+        im_->pool.run([&](int) {
+            std::vector<uint8_t> gbuf, ubuf, dbuf;
+            for (;;) {
+                const size_t ri = next_r.fetch_add(1, std::memory_order_relaxed);
+                if (ri >= ram_tasks.size()) break;
+                const auto& tk = ram_tasks[ri];
+                const auto& d = im_->layers[tk.L];
+                uint8_t* base = im_->ram_chunks[tk.chunk_idx].data();
+                uint8_t* gp = base + tk.off_g;
+                uint8_t* up = base + tk.off_u;
+                uint8_t* dp = base + tk.off_d;
+                if (tk.want_pack) {
+                    gbuf.resize(d.gate_exp_bytes);
+                    ubuf.resize(d.up_exp_bytes);
+                    dbuf.resize(d.down_exp_bytes);
+                    if (!im_->file.read_at(d.gate_off + static_cast<uint64_t>(tk.e) * d.gate_exp_bytes, gbuf.data(), d.gate_exp_bytes) ||
+                        !im_->file.read_at(d.up_off + static_cast<uint64_t>(tk.e) * d.up_exp_bytes, ubuf.data(), d.up_exp_bytes) ||
+                        !im_->file.read_at(d.down_off + static_cast<uint64_t>(tk.e) * d.down_exp_bytes, dbuf.data(), d.down_exp_bytes)) {
+                        fail_ram.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    xe2::pack_weights_host(d.gate_fmt, gbuf.data(), gp, d.ff, d.dim);
+                    xe2::pack_weights_host(d.up_fmt, ubuf.data(), up, d.ff, d.dim);
+                    xe2::pack_weights_host(d.dn_fmt, dbuf.data(), dp, d.dim, d.ff);
+                    im_->ram_map[static_cast<size_t>(tk.L) * Impl::NE + tk.e] = {gp, up, dp, true};
+                    ok_ram.fetch_add(1, std::memory_order_relaxed);
+                    ok_prepack.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    if (!im_->file.read_at(d.gate_off + static_cast<uint64_t>(tk.e) * d.gate_exp_bytes, gp, d.gate_exp_bytes) ||
+                        !im_->file.read_at(d.up_off + static_cast<uint64_t>(tk.e) * d.up_exp_bytes, up, d.up_exp_bytes) ||
+                        !im_->file.read_at(d.down_off + static_cast<uint64_t>(tk.e) * d.down_exp_bytes, dp, d.down_exp_bytes)) {
+                        fail_ram.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    im_->ram_map[static_cast<size_t>(tk.L) * Impl::NE + tk.e] = {gp, up, dp, false};
+                    ok_ram.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+        im_->n_ram = ok_ram.load();
+        im_->n_ram_prepacked = ok_prepack.load();
+        im_->n_ssd += fail_ram.load();
+    }
     im_->ram_bytes_total = static_cast<size_t>(ram_used);
 
     // 4. Allocate decode/verify device scratch (tiny: ~5.5 MB total)
@@ -1266,13 +1515,15 @@ bool SyGgufExperts::init(const GgufModelInfo& info, int nthreads,
     im_->ready = true;
     const std::string pdesc = peer_describe();
     std::fprintf(stderr,
-        "[gguf-experts] quant=%s (%s GPU + %s CPU %d thr): %zu VRAM slots (%.2f GiB, %.1f%%)%s%s, %d RAM (%.2f GiB), %d SSD%s\n",
+        "[gguf-experts] quant=%s (%s GPU + %s CPU %d thr): %zu VRAM slots (%.2f GiB, %.1f%%, compact saved %.2f GiB)%s%s, %d RAM (%d prepacked, %.2f GiB), %d SSD [2slot=%d]%s\n",
         info.quant_label.c_str(), im_->use_xe2 ? "Xe2-ESIMD-DPAS" : "Portable-SG32",
         im_->isa_name.c_str(), im_->nth,
         im_->slots.size(), im_->vram_bytes_total / 1073741824.0,
         100.0 * static_cast<double>(im_->slots.size()) / static_cast<double>(NL * Impl::NE),
+        im_->st.compact_vram_saved_bytes / 1073741824.0,
         !pdesc.empty() ? ", peers: " : "", pdesc.c_str(),
-        im_->n_ram, im_->ram_bytes_total / 1073741824.0, im_->n_ssd,
+        im_->n_ram, im_->n_ram_prepacked, im_->ram_bytes_total / 1073741824.0, im_->n_ssd,
+        im_->pingpong_on ? 1 : 0,
         !im_->peers.empty() ? (peer_xmx_overlap_on() ? " [peer-xmx=ON]" : " [peer-xmx=OFF]") : "");
     return true;
 }
@@ -1298,9 +1549,20 @@ std::string SyGgufExperts::peer_describe() const {
 }
 size_t SyGgufExperts::ram_bytes() const { return im_->ram_bytes_total; }
 int SyGgufExperts::ram_experts() const { return im_->n_ram; }
+int SyGgufExperts::ram_prepacked_experts() const { return im_->n_ram_prepacked; }
 int SyGgufExperts::ssd_experts() const { return im_->n_ssd; }
 int SyGgufExperts::nthreads() const { return im_->nth; }
 const char* SyGgufExperts::cpu_isa_name() const { return im_->isa_name.c_str(); }
+bool SyGgufExperts::compact_slots_active() const { return im_->compact_slots_on; }
+bool SyGgufExperts::pingpong_active() const { return im_->pingpong_on; }
+bool SyGgufExperts::prefill_gpu_only(int moe_layer, int T) const {
+    if (!im_->ready || T < 64 || !im_->use_xe2 || moe_layer < 0 || moe_layer >= static_cast<int>(im_->layers.size())) return false;
+    if (!Impl::layer_xe2_packable(im_->layers[moe_layer])) return false;
+    for (const auto& pr : im_->peers) {
+        if (!pr.use_xe2 || !pr.p2p_ok) return false;
+    }
+    return true;
+}
 
 void SyGgufExperts::run_layer(int moe_layer, int T,
                               const float* z_dev, const float* z_host,
@@ -1337,6 +1599,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                 im_->freq_score[key] += 0.25f;
                 const int si = im_->vram_map[key];
                 const int po = im_->peer_owner[key];
+                const auto& rl = im_->ram_map[key];
                 if (si >= 0) {
                     im_->slots[si].last_use = im_->step_clock;
                     gpu_by_exp[e].emplace_back(t, w);
@@ -1346,12 +1609,30 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                     peer_by_exp[po][e].emplace_back(t, w);
                     ++peer_P[po];
                     ++im_->st.peer_vram_hits;
-                } else if (stream_misses_to_gpu) {
+                } else if (stream_misses_to_gpu || (rl.gate != nullptr && rl.is_packed)) {
                     miss_by_exp[e].emplace_back(t, w);
                 } else {
                     cpu_jobs.emplace_back(t, e, w);
                 }
             }
+        }
+
+        std::vector<int> miss_exps;
+        miss_exps.reserve(Impl::NE);
+        for (int e = 0; e < Impl::NE; ++e) {
+            if (!miss_by_exp[e].empty()) miss_exps.push_back(e);
+        }
+
+        // Pre-compute max P across Pass 1 and all Pass 2 waves so ensure_pf_scratch NEVER stalls mid-layer!
+        int max_P_needed = P_gpu;
+        for (size_t w0 = 0; w0 < miss_exps.size(); w0 += Impl::kPfWave) {
+            const size_t wend = std::min(miss_exps.size(), w0 + static_cast<size_t>(Impl::kPfWave));
+            int P_w = 0;
+            for (size_t wi = w0; wi < wend; ++wi) P_w += static_cast<int>(miss_by_exp[miss_exps[wi]].size());
+            max_P_needed = std::max(max_P_needed, P_w);
+        }
+        if (max_P_needed > 0) {
+            im_->ensure_pf_scratch(T, max_P_needed, D, F, d.gate_fmt, d.up_fmt, d.dn_fmt);
         }
 
         // M1: Launch async grouped-XMX peer prefill BEFORE GPU 0 Pass 1 so dual-B70 / dual-B60 overlap 100%!
@@ -1442,20 +1723,15 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         if (overlap_peers) {
             for (size_t pi = 0; pi < npeers; ++pi) launch_peer_pf(pi);
         }
-        auto run_gpu_wave = [&](const std::vector<xe2::GroupedMoeItem>& h_items,
-                                const std::vector<int32_t>& h_ptok,
-                                const std::vector<int32_t>& h_tcnt,
-                                const std::vector<int32_t>& h_tidx,
-                                const std::vector<float>& h_tw,
-                                int P_wave, bool accumulate) -> bool {
-            if (P_wave <= 0 || h_items.empty()) return false;
-            im_->ensure_pf_scratch(T, P_wave, D, F, d.gate_fmt, d.up_fmt, d.dn_fmt);
-            const int nitems = static_cast<int>(h_items.size());
-            h2d(im_->d_pf_items, h_items.data(), static_cast<size_t>(nitems) * sizeof(xe2::GroupedMoeItem));
-            h2d(im_->d_pf_ptok, h_ptok.data(), static_cast<size_t>(P_wave) * sizeof(int32_t));
-            h2d(im_->d_pf_tcnt, h_tcnt.data(), static_cast<size_t>(T) * sizeof(int32_t));
-            h2d(im_->d_pf_tidx, h_tidx.data(), static_cast<size_t>(T) * 16 * sizeof(int32_t));
-            Q().memcpy(im_->d_pf_tw, h_tw.data(), static_cast<size_t>(T) * 16 * sizeof(float)).wait();
+        // Async GPU wave launcher using pinned 2-slot metadata (ZERO inner Q().memcpy().wait() drains!).
+        auto launch_gpu_wave = [&](int slot, int nitems, int P_wave, bool accumulate) -> bool {
+            if (P_wave <= 0 || nitems <= 0) return false;
+            Q().memcpy(im_->d_pf_items, im_->h_pf_items[slot], static_cast<size_t>(nitems) * sizeof(xe2::GroupedMoeItem));
+            Q().memcpy(im_->d_pf_ptok, im_->h_pf_ptok[slot], static_cast<size_t>(P_wave) * sizeof(int32_t));
+            Q().memcpy(im_->d_pf_tcnt, im_->h_pf_tcnt[slot], static_cast<size_t>(T) * sizeof(int32_t));
+            Q().memcpy(im_->d_pf_tidx, im_->h_pf_tidx[slot], static_cast<size_t>(T) * 16 * sizeof(int32_t));
+            im_->pf_h2d_ev[slot] = Q().memcpy(im_->d_pf_tw, im_->h_pf_tw[slot], static_cast<size_t>(T) * 16 * sizeof(float));
+            im_->pf_h2d_busy[slot] = true;
 
             const int32_t* ptok_d = im_->d_pf_ptok;
             float* pf_z_d = im_->d_pf_z;
@@ -1489,15 +1765,18 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             return true;
         };
 
-        // Pass 1: VRAM-resident experts (0 PCIe traffic!)
+        // Pass 1: VRAM-resident experts (0 PCIe traffic, async metadata slot 0!)
         bool zout_inited = false;
         if (P_gpu > 0) {
-            std::vector<xe2::GroupedMoeItem> h_items;
-            std::vector<int32_t> h_ptok(P_gpu);
-            std::vector<int32_t> h_tcnt(T, 0);
-            std::vector<int32_t> h_tidx(static_cast<size_t>(T) * 16, 0);
-            std::vector<float> h_tw(static_cast<size_t>(T) * 16, 0.0f);
-            int pcur = 0;
+            constexpr int s0 = 0;
+            im_->wait_pf_slot(s0);
+            xe2::GroupedMoeItem* h_items = im_->h_pf_items[s0];
+            int32_t* h_ptok = im_->h_pf_ptok[s0];
+            int32_t* h_tcnt = im_->h_pf_tcnt[s0];
+            int32_t* h_tidx = im_->h_pf_tidx[s0];
+            float* h_tw = im_->h_pf_tw[s0];
+            std::memset(h_tcnt, 0, static_cast<size_t>(T) * sizeof(int32_t));
+            int nitems = 0, pcur = 0;
             for (int e = 0; e < Impl::NE; ++e) {
                 if (gpu_by_exp[e].empty()) continue;
                 const int si = im_->vram_map[static_cast<size_t>(moe_layer) * Impl::NE + e];
@@ -1507,7 +1786,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                 it.down = im_->slots[si].down;
                 it.pbase = pcur;
                 it.ntok = static_cast<int>(gpu_by_exp[e].size());
-                h_items.push_back(it);
+                h_items[nitems++] = it;
                 for (const auto& [tok, w] : gpu_by_exp[e]) {
                     h_ptok[pcur] = tok;
                     const int slot_k = h_tcnt[tok]++;
@@ -1518,96 +1797,111 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                     ++pcur;
                 }
             }
-            zout_inited = run_gpu_wave(h_items, h_ptok, h_tcnt, h_tidx, h_tw, P_gpu, false);
+            zout_inited = launch_gpu_wave(s0, nitems, P_gpu, false);
         }
 
-        // Pass 2: Stream RAM/SSD miss experts in 32-expert Xe2-packed waves onto GPU (overlaps Wave 0 pack with Pass 1 GPU!)
-        if (stream_misses_to_gpu) {
-            std::vector<int> miss_exps;
-            miss_exps.reserve(Impl::NE);
-            for (int e = 0; e < Impl::NE; ++e) {
-                if (!miss_by_exp[e].empty()) miss_exps.push_back(e);
-            }
-            if (!miss_exps.empty()) {
-                constexpr int kWave = 32;
-                const size_t pg = (xe2::packed_bytes(d.gate_fmt, F, D) + 63) & ~size_t(63);
-                const size_t pu = (xe2::packed_bytes(d.up_fmt, F, D) + 63) & ~size_t(63);
-                const size_t pd = (xe2::packed_bytes(d.dn_fmt, D, F) + 63) & ~size_t(63);
-                const size_t estride = pg + pu + pd;
-                im_->ensure_pf_stage(static_cast<size_t>(kWave) * estride);
-                std::atomic<uint64_t> ram_h{0}, ssd_h{0}, ssd_b{0};
+        // Pass 2: True 2-slot ping-pong streaming of pre-packed RAM & cold SSD experts onto GPU!
+        // Wave 0 uses slot 1 (overlapping 100% with Pass 1 on GPU), Wave 1 uses slot 0, Wave 2 uses slot 1...
+        // ZERO full-GPU wait() drains inside the wave loop AND ZERO CPU repacking for RAM-resident experts!
+        if (!miss_exps.empty()) {
+            const size_t pg_raw = xe2::packed_bytes(d.gate_fmt, F, D);
+            const size_t pu_raw = xe2::packed_bytes(d.up_fmt, F, D);
+            const size_t pd_raw = xe2::packed_bytes(d.dn_fmt, D, F);
+            const size_t pg = (pg_raw + 63) & ~size_t(63);
+            const size_t pu = (pu_raw + 63) & ~size_t(63);
+            const size_t pd = (pd_raw + 63) & ~size_t(63);
+            const size_t estride = pg + pu + pd;
+            im_->ensure_pf_stage(static_cast<size_t>(Impl::kPfWave) * estride);
+            im_->pingpong_on = true;
+            std::atomic<uint64_t> ram_h{0}, prepack_h{0}, ssd_h{0}, ssd_b{0};
 
-                for (size_t w0 = 0; w0 < miss_exps.size(); w0 += kWave) {
-                    const int wn = static_cast<int>(std::min<size_t>(kWave, miss_exps.size() - w0));
-                    // Parallel read + Xe2-pack into pinned host staging slab (while previous GPU wave executes!)
-                    std::atomic<int> next_i{0};
-                    im_->pool.run([&](int) {
-                        std::vector<uint8_t> gbuf, ubuf, dbuf;
-                        for (;;) {
-                            const int bi = next_i.fetch_add(1, std::memory_order_relaxed);
-                            if (bi >= wn) break;
-                            const int e = miss_exps[w0 + bi];
-                            const auto& rl = im_->ram_map[static_cast<size_t>(moe_layer) * Impl::NE + e];
-                            const uint8_t *gw = rl.gate, *uw = rl.up, *dw = rl.down;
-                            if (gw) {
-                                ram_h.fetch_add(static_cast<uint64_t>(miss_by_exp[e].size()), std::memory_order_relaxed);
-                            } else {
-                                gbuf.resize(d.gate_exp_bytes); ubuf.resize(d.up_exp_bytes); dbuf.resize(d.down_exp_bytes);
-                                im_->file.read_at(d.gate_off + static_cast<uint64_t>(e) * d.gate_exp_bytes, gbuf.data(), d.gate_exp_bytes);
-                                im_->file.read_at(d.up_off + static_cast<uint64_t>(e) * d.up_exp_bytes, ubuf.data(), d.up_exp_bytes);
-                                im_->file.read_at(d.down_off + static_cast<uint64_t>(e) * d.down_exp_bytes, dbuf.data(), d.down_exp_bytes);
-                                gw = gbuf.data(); uw = ubuf.data(); dw = dbuf.data();
-                                ssd_h.fetch_add(static_cast<uint64_t>(miss_by_exp[e].size()), std::memory_order_relaxed);
-                                ssd_b.fetch_add(d.gate_exp_bytes + d.up_exp_bytes + d.down_exp_bytes, std::memory_order_relaxed);
-                            }
-                            uint8_t* dst = im_->h_pf_stage + static_cast<size_t>(bi) * estride;
-                            xe2::pack_weights_host(d.gate_fmt, gw, dst, F, D);
-                            xe2::pack_weights_host(d.up_fmt, uw, dst + pg, F, D);
-                            xe2::pack_weights_host(d.dn_fmt, dw, dst + pg + pu, D, F);
-                        }
-                    });
-                    // Wait for prior GPU wave before overwriting d_pf_stage, then single coalesced pinned DMA -> GPU!
-                    wait();
-                    h2d(im_->d_pf_stage, im_->h_pf_stage, static_cast<size_t>(wn) * estride);
+            for (size_t w0 = 0, wave_idx = 0; w0 < miss_exps.size(); w0 += Impl::kPfWave, ++wave_idx) {
+                const int wn = static_cast<int>(std::min<size_t>(Impl::kPfWave, miss_exps.size() - w0));
+                const int slot = static_cast<int>((wave_idx + 1) & 1);
+                // Wait ONLY for the prior H2D that read this slot (wave_idx - 2) — never drains current GPU compute!
+                im_->wait_pf_slot(slot);
 
-                    int P_wave = 0;
-                    for (int bi = 0; bi < wn; ++bi) P_wave += static_cast<int>(miss_by_exp[miss_exps[w0 + bi]].size());
-                    std::vector<xe2::GroupedMoeItem> w_items;
-                    w_items.reserve(wn);
-                    std::vector<int32_t> w_ptok(P_wave);
-                    std::vector<int32_t> w_tcnt(T, 0);
-                    std::vector<int32_t> w_tidx(static_cast<size_t>(T) * 16, 0);
-                    std::vector<float> w_tw(static_cast<size_t>(T) * 16, 0.0f);
-                    int pcur = 0;
-                    for (int bi = 0; bi < wn; ++bi) {
+                uint8_t* h_stage_s = im_->h_pf_stage + static_cast<size_t>(slot) * im_->pf_slot_stride;
+                uint8_t* d_stage_s = im_->d_pf_stage + static_cast<size_t>(slot) * im_->pf_slot_stride;
+
+                // Parallel memcpy (pre-packed RAM) or SSD read+pack into pinned host staging slot (overlaps with other slot on GPU!)
+                std::atomic<int> next_i{0};
+                im_->pool.run([&](int) {
+                    std::vector<uint8_t> gbuf, ubuf, dbuf;
+                    for (;;) {
+                        const int bi = next_i.fetch_add(1, std::memory_order_relaxed);
+                        if (bi >= wn) break;
                         const int e = miss_exps[w0 + bi];
-                        const uint8_t* base = im_->d_pf_stage + static_cast<size_t>(bi) * estride;
-                        xe2::GroupedMoeItem it{};
-                        it.gate = base;
-                        it.up = base + pg;
-                        it.down = base + pg + pu;
-                        it.pbase = pcur;
-                        it.ntok = static_cast<int>(miss_by_exp[e].size());
-                        w_items.push_back(it);
-                        for (const auto& [tok, w] : miss_by_exp[e]) {
-                            w_ptok[pcur] = tok;
-                            const int slot_k = w_tcnt[tok]++;
-                            if (slot_k < 16) {
-                                w_tidx[static_cast<size_t>(tok) * 16 + slot_k] = pcur;
-                                w_tw[static_cast<size_t>(tok) * 16 + slot_k] = w;
-                            }
-                            ++pcur;
+                        const auto& rl = im_->ram_map[static_cast<size_t>(moe_layer) * Impl::NE + e];
+                        uint8_t* dst = h_stage_s + static_cast<size_t>(bi) * estride;
+                        if (rl.gate && rl.is_packed) {
+                            std::memcpy(dst, rl.gate, pg_raw);
+                            std::memcpy(dst + pg, rl.up, pu_raw);
+                            std::memcpy(dst + pg + pu, rl.down, pd_raw);
+                            const uint64_t cnt = static_cast<uint64_t>(miss_by_exp[e].size());
+                            ram_h.fetch_add(cnt, std::memory_order_relaxed);
+                            prepack_h.fetch_add(cnt, std::memory_order_relaxed);
+                        } else if (rl.gate) {
+                            xe2::pack_weights_host(d.gate_fmt, rl.gate, dst, F, D);
+                            xe2::pack_weights_host(d.up_fmt, rl.up, dst + pg, F, D);
+                            xe2::pack_weights_host(d.dn_fmt, rl.down, dst + pg + pu, D, F);
+                            ram_h.fetch_add(static_cast<uint64_t>(miss_by_exp[e].size()), std::memory_order_relaxed);
+                        } else {
+                            gbuf.resize(d.gate_exp_bytes); ubuf.resize(d.up_exp_bytes); dbuf.resize(d.down_exp_bytes);
+                            im_->file.read_at(d.gate_off + static_cast<uint64_t>(e) * d.gate_exp_bytes, gbuf.data(), d.gate_exp_bytes);
+                            im_->file.read_at(d.up_off + static_cast<uint64_t>(e) * d.up_exp_bytes, ubuf.data(), d.up_exp_bytes);
+                            im_->file.read_at(d.down_off + static_cast<uint64_t>(e) * d.down_exp_bytes, dbuf.data(), d.down_exp_bytes);
+                            xe2::pack_weights_host(d.gate_fmt, gbuf.data(), dst, F, D);
+                            xe2::pack_weights_host(d.up_fmt, ubuf.data(), dst + pg, F, D);
+                            xe2::pack_weights_host(d.dn_fmt, dbuf.data(), dst + pg + pu, D, F);
+                            ssd_h.fetch_add(static_cast<uint64_t>(miss_by_exp[e].size()), std::memory_order_relaxed);
+                            ssd_b.fetch_add(d.gate_exp_bytes + d.up_exp_bytes + d.down_exp_bytes, std::memory_order_relaxed);
                         }
                     }
-                    if (run_gpu_wave(w_items, w_ptok, w_tcnt, w_tidx, w_tw, P_wave, zout_inited)) {
-                        zout_inited = true;
+                });
+
+                // Fill pinned metadata slot while CPU threads are done; enqueue async weight DMA + GPU wave!
+                xe2::GroupedMoeItem* w_items = im_->h_pf_items[slot];
+                int32_t* w_ptok = im_->h_pf_ptok[slot];
+                int32_t* w_tcnt = im_->h_pf_tcnt[slot];
+                int32_t* w_tidx = im_->h_pf_tidx[slot];
+                float* w_tw = im_->h_pf_tw[slot];
+                std::memset(w_tcnt, 0, static_cast<size_t>(T) * sizeof(int32_t));
+                int pcur = 0;
+                for (int bi = 0; bi < wn; ++bi) {
+                    const int e = miss_exps[w0 + bi];
+                    const uint8_t* base = d_stage_s + static_cast<size_t>(bi) * estride;
+                    xe2::GroupedMoeItem it{};
+                    it.gate = base;
+                    it.up = base + pg;
+                    it.down = base + pg + pu;
+                    it.pbase = pcur;
+                    it.ntok = static_cast<int>(miss_by_exp[e].size());
+                    w_items[bi] = it;
+                    for (const auto& [tok, w] : miss_by_exp[e]) {
+                        w_ptok[pcur] = tok;
+                        const int slot_k = w_tcnt[tok]++;
+                        if (slot_k < 16) {
+                            w_tidx[static_cast<size_t>(tok) * 16 + slot_k] = pcur;
+                            w_tw[static_cast<size_t>(tok) * 16 + slot_k] = w;
+                        }
+                        ++pcur;
                     }
                 }
-                wait();
-                im_->st.cpu_ram_hits += ram_h.load();
-                im_->st.cpu_ssd_hits += ssd_h.load();
-                im_->st.ssd_bytes += static_cast<double>(ssd_b.load());
+                // Single coalesced async pinned DMA into d_stage_s (in-order queue guarantees prior slot user finished!)
+                h2d(d_stage_s, h_stage_s, static_cast<size_t>(wn) * estride);
+                if (launch_gpu_wave(slot, wn, pcur, zout_inited)) {
+                    zout_inited = true;
+                }
+                ++im_->st.pingpong_waves;
             }
+            im_->st.cpu_ram_hits += ram_h.load();
+            im_->st.ram_prepack_hits += prepack_h.load();
+            im_->st.cpu_ssd_hits += ssd_h.load();
+            im_->st.ssd_bytes += static_cast<double>(ssd_b.load());
+        }
+
+        if (stream_misses_to_gpu) {
             if (!zout_inited) dzero(zout_dev, nz * sizeof(float));
             if (!overlap_peers) {
                 for (size_t pi = 0; pi < npeers; ++pi) launch_peer_pf(pi);
@@ -1665,15 +1959,15 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
     }
 
     // Decode / Verify / Short-Prompt Path (T <= 16): split routed (token, expert) pairs into GPU 0 VRAM hits,
-    // Peer GPU hits, and CPU misses (deterministic ascending expert_id).
-    // CRITICAL: When VRAM slots hold Xe2-packed tiles (use_xe2 && layer_xe2_packable), chunk ANY 1 <= T <= 16
-    // into <= 4-token Xe2 decode waves so moe_gguf_portable_mixed NEVER reads Xe2-packed tiles as raw GGUF!
+    // pre-packed RAM GPU-staged hits (Xe2, zero repacking & 0-ULP invariant!), Peer GPU hits, and CPU misses.
     struct HitRec {
         int tok = 0;
         int exp = 0;
         int slot = 0;
         float weight = 0.0f;
+        bool from_ram = false;
     };
+    const bool layer_packable = Impl::layer_xe2_packable(d);
     std::vector<std::tuple<int, int, float>> cpu_jobs;
     std::vector<HitRec> gpu_hits;
     gpu_hits.reserve(static_cast<size_t>(std::min(T, 16)) * 16);
@@ -1699,43 +1993,51 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
             if (t == 0 && k < 16) im_->prev_hot_exp[static_cast<size_t>(moe_layer) * 16 + k] = e;
             const int si = im_->vram_map[key];
             const int po = im_->peer_owner[key];
+            const auto& rl = im_->ram_map[key];
             if (si >= 0 && T <= 16) {
                 im_->slots[si].last_use = im_->step_clock;
-                gpu_hits.push_back({t, e, si, w});
+                gpu_hits.push_back({t, e, si, w, false});
                 ++im_->st.vram_hits;
             } else if (po >= 0 && T <= 16) {
                 const int psi = im_->peer_slot[key];
-                peer_hits[po].push_back({t, e, psi, w});
+                peer_hits[po].push_back({t, e, psi, w, false});
                 ++im_->st.peer_vram_hits;
+            } else if (T <= 16 && im_->use_xe2 && layer_packable && rl.gate != nullptr && rl.is_packed) {
+                gpu_hits.push_back({t, e, -1, w, true});
+                ++im_->st.cpu_ram_hits;
+                ++im_->st.ram_prepack_hits;
             } else {
                 cpu_jobs.emplace_back(t, e, w);
             }
         }
     }
 
-    const bool layer_packable = Impl::layer_xe2_packable(d);
     const xe2::ActKind g_ak = xe2::act_kind_for(d.gate_fmt);
     const xe2::ActKind u_ak = xe2::act_kind_for(d.up_fmt);
     const size_t g_astr = xe2::act_tok_stride(g_ak, D);
     const size_t u_astr = xe2::act_tok_stride(u_ak, D);
 
-    // Helper: run 1 <= T <= 16 VRAM hits on Xe2-packed slots in <= 4-token waves (0-ULP invariant across T=1..16!)
-    auto run_xe2_waves = [&](sycl::queue& q, const std::vector<HitRec>& hits,
+    // Helper: run 1 <= T <= 16 VRAM + pre-packed RAM hits on Xe2-packed tiles in <= 4-token waves (0-ULP invariant across T=1..16!)
+    auto run_xe2_waves = [&](sycl::queue& q, bool allow_ram_stage, const std::vector<HitRec>& hits,
                              const std::vector<Impl::VramSlot>& vslots,
                              xe2::MoeJob* h_jobs_buf, xe2::MoeJob* d_jobs_buf,
                              const float* z_in, uint8_t* d_act_g, uint8_t* d_act_u,
                              auto&& ensure_mix_fn, float*& d_mix_gu_ref,
                              uint8_t* d_h_act_buf, float* d_zout_buf) {
-        struct WaveDesc { int off; int nj; int max_ntok; int t0; int tw; };
+        struct RamRef { int job_idx; int exp; };
+        struct WaveDesc { int off; int nj; int max_ntok; int t0; int tw; std::vector<RamRef> ram_refs; };
         WaveDesc waves[4];
         int nwaves = 0, total_jobs = 0;
         size_t max_mix_need = 0;
+        bool any_ram_staged = false;
+        if (allow_ram_stage) im_->wait_pf_all();
 
         for (int t0 = 0; t0 < T; t0 += xe2::kMaxTok) {
             const int tw = std::min(xe2::kMaxTok, T - t0);
             const int w_off = total_jobs;
             std::unordered_map<int, int> exp_to_j;
             int w_exp[64];
+            bool w_is_ram[64];
             int w_nj = 0;
             for (const auto& hr : hits) {
                 if (hr.tok < t0 || hr.tok >= t0 + tw) continue;
@@ -1745,11 +2047,14 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                     const int ji = w_nj++;
                     exp_to_j[hr.exp] = ji;
                     w_exp[ji] = hr.exp;
+                    w_is_ram[ji] = hr.from_ram;
                     xe2::MoeJob& jb = h_jobs_buf[w_off + ji];
                     jb = xe2::MoeJob{};
-                    jb.gate = vslots[hr.slot].gate;
-                    jb.up = vslots[hr.slot].up;
-                    jb.down = vslots[hr.slot].down;
+                    if (!hr.from_ram) {
+                        jb.gate = vslots[hr.slot].gate;
+                        jb.up = vslots[hr.slot].up;
+                        jb.down = vslots[hr.slot].down;
+                    }
                     jb.ntok = 1;
                     jb.tok[0] = lt;
                     jb.p[0] = hr.weight;
@@ -1761,27 +2066,47 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                 }
             }
             // Sort wave jobs by ascending expert_id for 0-ULP bit-exact Plain == DFly2.1 summation order!
+            int sorted_exp[64];
+            bool sorted_ram[64];
             if (w_nj > 1) {
                 int jord[64];
                 std::iota(jord, jord + w_nj, 0);
                 std::sort(jord, jord + w_nj, [&](int a, int b) { return w_exp[a] < w_exp[b]; });
                 xe2::MoeJob sorted_w[64];
-                for (int i = 0; i < w_nj; ++i) sorted_w[i] = h_jobs_buf[w_off + jord[i]];
+                for (int i = 0; i < w_nj; ++i) {
+                    sorted_w[i] = h_jobs_buf[w_off + jord[i]];
+                    sorted_exp[i] = w_exp[jord[i]];
+                    sorted_ram[i] = w_is_ram[jord[i]];
+                }
                 std::memcpy(h_jobs_buf + w_off, sorted_w, static_cast<size_t>(w_nj) * sizeof(xe2::MoeJob));
+            } else if (w_nj == 1) {
+                sorted_exp[0] = w_exp[0];
+                sorted_ram[0] = w_is_ram[0];
             }
+            WaveDesc wd;
+            wd.off = w_off;
+            wd.nj = w_nj;
+            wd.t0 = t0;
+            wd.tw = tw;
             int w_max_ntok = 1;
-            for (int i = 0; i < w_nj; ++i) w_max_ntok = std::max(w_max_ntok, h_jobs_buf[w_off + i].ntok);
+            for (int i = 0; i < w_nj; ++i) {
+                w_max_ntok = std::max(w_max_ntok, h_jobs_buf[w_off + i].ntok);
+                if (allow_ram_stage && sorted_ram[i]) {
+                    wd.ram_refs.push_back({w_off + i, sorted_exp[i]});
+                    any_ram_staged = true;
+                }
+            }
+            wd.max_ntok = w_max_ntok;
             if (d.gate_fmt != d.up_fmt && w_nj > 0) {
                 const int R_eff = std::max(w_max_ntok, tw);
                 const int R = (R_eff <= 1) ? 1 : (R_eff <= 2) ? 2 : 4;
                 max_mix_need = std::max(max_mix_need, static_cast<size_t>(2) * w_nj * R * F);
             }
-            waves[nwaves++] = {w_off, w_nj, w_max_ntok, t0, tw};
+            waves[nwaves++] = std::move(wd);
             total_jobs += w_nj;
         }
 
         if (total_jobs > 0) {
-            q.memcpy(d_jobs_buf, h_jobs_buf, static_cast<size_t>(total_jobs) * sizeof(xe2::MoeJob));
             xe2::quantize_act_tokens(q, g_ak, z_in, d_act_g, T, D);
             const uint8_t* act_u_ptr = d_act_g;
             if (u_ak != g_ak) {
@@ -1789,12 +2114,84 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
                 act_u_ptr = d_act_u;
             }
             if (max_mix_need > 0) ensure_mix_fn(max_mix_need);
+            if (!any_ram_staged) {
+                q.memcpy(d_jobs_buf, h_jobs_buf, static_cast<size_t>(total_jobs) * sizeof(xe2::MoeJob));
+            }
+            const size_t pg_raw = any_ram_staged ? xe2::packed_bytes(d.gate_fmt, F, D) : 0;
+            const size_t pu_raw = any_ram_staged ? xe2::packed_bytes(d.up_fmt, F, D) : 0;
+            const size_t pd_raw = any_ram_staged ? xe2::packed_bytes(d.dn_fmt, D, F) : 0;
+            const size_t pg = (pg_raw + 63) & ~size_t(63);
+            const size_t pu = (pu_raw + 63) & ~size_t(63);
+            const size_t pd = (pd_raw + 63) & ~size_t(63);
+            const size_t estride = pg + pu + pd;
+            if (any_ram_staged) {
+                im_->ensure_pf_stage(static_cast<size_t>(Impl::kPfWave) * estride);
+            }
+
             for (int wi = 0; wi < nwaves; ++wi) {
                 const auto& wv = waves[wi];
                 float* z_dst = d_zout_buf + static_cast<size_t>(wv.t0) * D;
                 if (wv.nj <= 0) {
                     q.memset(z_dst, 0, static_cast<size_t>(wv.tw) * D * sizeof(float));
                     continue;
+                }
+                if (any_ram_staged) {
+                    const size_t nr = wv.ram_refs.size();
+                    if (nr > 0) {
+                        uint8_t* h_base = nullptr;
+                        uint8_t* d_base = nullptr;
+                        const bool single_slot = (nr <= static_cast<size_t>(Impl::kPfWave));
+                        const int slot = wi & 1;
+                        if (single_slot) {
+                            im_->wait_pf_slot(slot);
+                            h_base = im_->h_pf_stage + static_cast<size_t>(slot) * im_->pf_slot_stride;
+                            d_base = im_->d_pf_stage + static_cast<size_t>(slot) * im_->pf_slot_stride;
+                        } else {
+                            im_->wait_pf_all();
+                            h_base = im_->h_pf_stage;
+                            d_base = im_->d_pf_stage;
+                        }
+                        auto copy_one = [&](size_t ri) {
+                            const int e = wv.ram_refs[ri].exp;
+                            const auto& rl = im_->ram_map[static_cast<size_t>(moe_layer) * Impl::NE + e];
+                            uint8_t* dst = h_base + ri * estride;
+                            std::memcpy(dst, rl.gate, pg_raw);
+                            std::memcpy(dst + pg, rl.up, pu_raw);
+                            std::memcpy(dst + pg + pu, rl.down, pd_raw);
+                        };
+                        if (nr >= 4) {
+                            std::atomic<size_t> next_r{0};
+                            im_->pool.run([&](int) {
+                                for (;;) {
+                                    const size_t ri = next_r.fetch_add(1, std::memory_order_relaxed);
+                                    if (ri >= nr) break;
+                                    copy_one(ri);
+                                }
+                            });
+                        } else {
+                            for (size_t ri = 0; ri < nr; ++ri) copy_one(ri);
+                        }
+                        for (size_t ri = 0; ri < nr; ++ri) {
+                            const uint8_t* db = d_base + ri * estride;
+                            auto& jb = h_jobs_buf[wv.ram_refs[ri].job_idx];
+                            jb.gate = db;
+                            jb.up = db + pg;
+                            jb.down = db + pg + pu;
+                        }
+                        q.memcpy(d_base, h_base, nr * estride);
+                        sycl::event ev = q.memcpy(d_jobs_buf + wv.off, h_jobs_buf + wv.off, static_cast<size_t>(wv.nj) * sizeof(xe2::MoeJob));
+                        if (single_slot) {
+                            im_->pf_h2d_ev[slot] = ev;
+                            im_->pf_h2d_busy[slot] = true;
+                        } else {
+                            im_->pf_h2d_ev[0] = im_->pf_h2d_ev[1] = ev;
+                            im_->pf_h2d_busy[0] = im_->pf_h2d_busy[1] = true;
+                        }
+                    } else {
+                        const int slot = wi & 1;
+                        im_->pf_h2d_ev[slot] = q.memcpy(d_jobs_buf + wv.off, h_jobs_buf + wv.off, static_cast<size_t>(wv.nj) * sizeof(xe2::MoeJob));
+                        im_->pf_h2d_busy[slot] = true;
+                    }
                 }
                 const bool ok = xe2::moe_decode_fused_mixed(
                     q, d.gate_fmt, d.up_fmt, d.dn_fmt,
@@ -1813,7 +2210,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         }
     };
 
-    // Launch Peer GPUs + GPU 0 VRAM hits asynchronously while CPU computes misses concurrently!
+    // Launch Peer GPUs + GPU 0 VRAM/RAM hits asynchronously while CPU computes SSD misses concurrently!
     const double tg0 = wall_s();
     bool any_peer_p2p = false;
     for (size_t pi = 0; pi < npeers; ++pi) {
@@ -1829,7 +2226,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         bool p_ran = false;
         if (pr.use_xe2 && layer_packable) {
             // Peer slots hold Xe2-packed tiles: NEVER fall through to raw portable kernel!
-            run_xe2_waves(pq, peer_hits[pi], pr.slots, pr.h_jobs, pr.d_jobs,
+            run_xe2_waves(pq, false, peer_hits[pi], pr.slots, pr.h_jobs, pr.d_jobs,
                           pr.d_z, pr.d_act_in, pr.d_act_in_u,
                           [&](size_t need) { pr.ensure_mixed_dec_tmp(need); }, pr.d_mix_gu,
                           pr.d_h_act, pr.d_zout);
@@ -1855,7 +2252,7 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
     if (!gpu_hits.empty()) {
         if (im_->use_xe2 && layer_packable) {
             // GPU 0 slots hold Xe2-packed tiles: NEVER fall through to raw portable kernel!
-            run_xe2_waves(Q(), gpu_hits, im_->slots, im_->h_jobs, im_->d_jobs,
+            run_xe2_waves(Q(), true, gpu_hits, im_->slots, im_->h_jobs, im_->d_jobs,
                           z_dev, im_->d_act_in, im_->d_act_in_u,
                           [&](size_t need) { im_->ensure_mixed_dec_tmp(need); }, im_->d_mix_gu,
                           im_->d_h_act, im_->d_zout_gpu);
@@ -1923,15 +2320,18 @@ void SyGgufExperts::run_layer(int moe_layer, int T,
         }
     }
     if (!z_has) dzero(zout_dev, nz * sizeof(float));
+    if (!zout_host_tmp && !cpu_jobs.empty()) wait();
     im_->st.gpu_seconds += wall_s() - tg0;
 }
 
 void SyGgufExperts::commit_adapt(int n_committed, int next_pos) {
     (void)next_pos;
     if (!im_->adaptive_vram || im_->slots.empty() || n_committed <= 0) return;
+    const uint32_t prev_clock = im_->step_clock;
     im_->step_clock += static_cast<uint32_t>(n_committed);
     // Deterministic between-step frequency-weighted recency (LFU-decay + LRU) promotion every 16 committed tokens!
-    if ((im_->step_clock & 15u) != 0u) return;
+    // Check 16-token bucket boundary crossing so speculative DFly2.1 (n_committed=1..4) promotes identically to Plain (1)!
+    if ((prev_clock >> 4) == (im_->step_clock >> 4)) return;
 
     const int NL = static_cast<int>(im_->layers.size());
     std::vector<uint8_t> gbuf, ubuf, dbuf, pack_tmp;
@@ -1969,11 +2369,20 @@ void SyGgufExperts::commit_adapt(int n_committed, int next_pos) {
             }
         }
         // Only swap if candidate materially beats victim's retention score (hysteresis prevents thrashing!)
-        if (victim >= 0 && best_score > worst_ret * 1.5f &&
-            im_->load_raw_expert_host(L, best_e, gbuf, ubuf, dbuf)) {
-            im_->upload_to_slot(victim, L, best_e, gbuf.data(), ubuf.data(), dbuf.data(), pack_tmp);
-            ++im_->st.promotions;
-            ++promoted;
+        if (victim >= 0 && best_score > worst_ret * 1.5f) {
+            const auto& rl = im_->ram_map[static_cast<size_t>(L) * Impl::NE + best_e];
+            if (rl.gate && rl.is_packed) {
+                if (im_->upload_packed_to_slot(victim, L, best_e, rl.gate, rl.up, rl.down)) {
+                    ++im_->st.ram_prepack_hits;
+                    ++im_->st.promotions;
+                    ++promoted;
+                }
+            } else if (im_->load_raw_expert_host(L, best_e, gbuf, ubuf, dbuf)) {
+                if (im_->upload_to_slot(victim, L, best_e, gbuf.data(), ubuf.data(), dbuf.data(), pack_tmp)) {
+                    ++im_->st.promotions;
+                    ++promoted;
+                }
+            }
         }
     }
     // Gentle exponential decay so Zipf hot experts stay pinned while adapting smoothly to topic shifts

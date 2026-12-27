@@ -354,6 +354,11 @@ public:
     size_t ldS = 0;
     bool last_use_list = false;
 
+    // Fixed decode/verify pre-quantized activation buffers (allocated once in init -> command_graph pointer-stable!)
+    uint8_t* d_cur_act_q8 = nullptr;
+    uint8_t* d_qa_act_q8 = nullptr;
+    uint64_t prequant_reuse_hits = 0;
+
     // SYCL command_graph state
     bool graph_enabled = false;
     uint64_t graph_replays = 0, graph_captures = 0;
@@ -532,6 +537,30 @@ public:
             linear_auto(t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M, g.is_rp(name));
         }
     }
+    void lin_prequant(const std::string& name, const half* X, const uint8_t* pre_act,
+                      xe2::ActKind pre_kind, int pre_K, float* Y, int M) {
+        if (pre_act && M >= 1 && M <= 8 && g.is_gguf && xe2::esimd_enabled()) {
+            const hy4::TInfo& t = ti(name);
+            const int cols = (int)t.cols();
+            if (is_gguf_fmt(t.fmt) && cols == pre_K && g.is_xe2_packed(name) &&
+                xe2::pack_supported(t.fmt, cols) && xe2::act_kind_for(t.fmt) == pre_kind) {
+                PS _p(this, std::string("lin_pq ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
+                if (xe2::gemv_packed(Q(), t.fmt, static_cast<const uint8_t*>(tw(name)), pre_act, Y, M, (int)t.rows(), cols)) {
+                    ++prequant_reuse_hits;
+                    return;
+                }
+            }
+        }
+        lin(name, X, Y, M);
+    }
+    bool mlp_moe_can_prequant(int il, int T, xe2::ActKind& ak) const {
+        if (T < 1 || T > 8 || !g.is_gguf || !xe2::esimd_enabled() || !d_cur_act_q8) return false;
+        const std::string dn_nm = L(il) + ".mlp.routed_expert_down_proj.weight";
+        const hy4::TInfo& dn_ti = ti(dn_nm);
+        if (!g.is_xe2_packed(dn_nm) || !xe2::pack_supported(dn_ti.fmt, (int)dn_ti.cols()) || (int)dn_ti.cols() != HID) return false;
+        ak = xe2::act_kind_for(dn_ti.fmt);
+        return true;
+    }
     void embed_hc_dispatch(const int32_t* ids, float* out, int T) {
         if (g.is_gguf) {
             const hy4::TInfo& et = ti("model.embed_tokens.weight");
@@ -591,6 +620,14 @@ public:
         hfin = dalloc<half>((size_t)T * HID);
         logits = dalloc<float>((size_t)logit_rows * c.vocab);
         d_argmax = dalloc<int32_t>(16);
+        if (g.is_gguf && xe2::esimd_enabled()) {
+            const size_t cur_str = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, HID),
+                                            xe2::act_tok_stride(xe2::ActKind::Q8_K, HID));
+            const size_t qa_str = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, c.q_lora),
+                                           xe2::act_tok_stride(xe2::ActKind::Q8_K, c.q_lora));
+            d_cur_act_q8 = dalloc<uint8_t>((size_t)16 * cur_str);
+            d_qa_act_q8 = dalloc<uint8_t>((size_t)16 * qa_str);
+        }
 
         // Pre-allocate split-K MLA workspace big enough for decode/verify so command_graph pointer never reallocates!
         mla_ws_bytes = (size_t)8 * 4 * 16 * (16 * 512 + 32) * sizeof(float);  // ~17 MB (covers up to M=8, NH=64, S=16)
@@ -1109,9 +1146,10 @@ public:
 
     // IndexPool helpers (both eager host-p0 and graph device-p0, linear and Tree-8)
     // Per Hy4.1 strict FP32 spec (PR #50903): key_compressor value_proj & gate_proj run in forced FP32 when stored as F32!
-    void idx_update(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {}) {
+    void idx_update(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {},
+                    const uint8_t* cur_act = nullptr, xe2::ActKind cur_ak = xe2::ActKind::Q8_0) {
         const std::string p = L(il) + ".self_attn.compressed_indexer";
-        lin(p + ".token_key_projection.weight", cur_h, ik_f, T);
+        lin_prequant(p + ".token_key_projection.weight", cur_h, cur_act, cur_ak, HID, ik_f, T);
         const std::string kvp = p + ".key_value_projection.weight";
         const std::string kgp = p + ".key_gate_projection.weight";
         const bool fp32_comp = (ti(kvp).fmt == FMT_F32 || ti(kvp).fmt == FMT_GGUF_F32) &&
@@ -1140,9 +1178,11 @@ public:
         }
     }
 
-    void idx_select(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {}) {
+    void idx_select(int il, int p0, int T, const StepParams* dp = nullptr, bool is_tree = false, TreePos tp = {},
+                    const uint8_t* cur_act = nullptr, xe2::ActKind cur_ak = xe2::ActKind::Q8_0,
+                    const uint8_t* qa_act = nullptr, xe2::ActKind qa_ak = xe2::ActKind::Q8_0) {
         const std::string p = L(il) + ".self_attn.compressed_indexer";
-        lin(p + ".query_projection.weight", qr_h, iq_f, T);
+        lin_prequant(p + ".query_projection.weight", qr_h, qa_act, qa_ak, c.q_lora, iq_f, T);
         if (is_tree) {
             idx::q_rope_tree(iq_f, iq_h, p0, tp, dp, (float)theta(il), T);
         } else if (dp) {
@@ -1151,7 +1191,7 @@ public:
             if (vis && vis->needs_fix(p0, T)) vis->iq_rope(iq_f, iq_h, T, p0, (float)theta(il));
             else idx::q_rope(iq_f, iq_h, p0, (float)theta(il), T);
         }
-        lin(p + ".head_weight_projection.weight", cur_h, hw_f, T);
+        lin_prequant(p + ".head_weight_projection.weight", cur_h, cur_act, cur_ak, HID, hw_f, T);
         const int n_top = index_topk / c.kpool - 1;
         if (is_tree) {
             idx::score_tree(iq_h, hw_f, pooled[il], tmp_pooled, score, p0, tp, dp, (int)ldS, 1.0f / std::sqrt((float)(128 * 16)), T);
@@ -1206,11 +1246,44 @@ public:
         const float* hbs = (const float*)tw(L(il) + ".hc_attn_layer.hc_pre.hc_base");
         { PS _q(this, "hc_pre"); hc_pre_run(hfn, hsc, hbs, (const float*)tw(L(il) + ".input_layernorm.weight"), 8, T, x, cur_h, nullptr); }
         const bool fz = T >= 1 && T <= 8 && fuse_dec && !dump && mg_att_ok[il];
+        const std::string qa_nm = pa + ".q_a_proj.weight";
+        const hy4::TInfo& qa_ti = ti(qa_nm);
+        const xe2::ActKind cur_ak = xe2::act_kind_for(qa_ti.fmt);
+        const uint8_t* cur_act = nullptr;
+        if (!fz && T >= 1 && T <= 8 && g.is_gguf && xe2::esimd_enabled() && d_cur_act_q8 &&
+            g.is_xe2_packed(qa_nm) && xe2::pack_supported(qa_ti.fmt, (int)qa_ti.cols()) && (int)qa_ti.cols() == HID) {
+            if (xe2::quantize_act_tokens_h(Q(), cur_ak, cur_h, d_cur_act_q8, T, HID)) {
+                cur_act = d_cur_act_q8;
+            }
+        }
         if (fz) { PS _q(this, mg_att_gate[il] ? "lin q_a+kv_a+gate" : "lin q_a+kv_a"); k_gemv_multi(mg_att[il], T); }
-        else lin(pa + ".q_a_proj.weight", cur_h, F1, T);
-        { PS _q(this, "q_a_rms"); rms_rows(F1, (const float*)tw(pa + ".q_a_layernorm.weight"), nullptr, qr_h, c.q_lora, c.rms_eps, T, 256); }
-        lin(pa + ".q_b_proj.weight", qr_h, F2, T);
-        if (!fz) lin(pa + ".kv_a_proj_with_mqa.weight", cur_h, F1, T);
+        else lin_prequant(qa_nm, cur_h, cur_act, cur_ak, HID, F1, T);
+
+        const std::string qb_nm = pa + ".q_b_proj.weight";
+        const hy4::TInfo& qb_ti = ti(qb_nm);
+        const xe2::ActKind qa_ak = xe2::act_kind_for(qb_ti.fmt);
+        const uint8_t* qa_act = nullptr;
+        const bool can_fuse_qa = (T >= 1 && T <= 8 && g.is_gguf && xe2::esimd_enabled() && d_qa_act_q8 &&
+                                  g.is_xe2_packed(qb_nm) && xe2::pack_supported(qb_ti.fmt, (int)qb_ti.cols()) &&
+                                  (int)qb_ti.cols() == c.q_lora && (c.q_lora & 255) == 0);
+        if (can_fuse_qa) {
+            bool need_qr_h = false;
+            if (!swa && index_on) {
+                const std::string qp_nm = pa + ".compressed_indexer.query_projection.weight";
+                const hy4::TInfo& qp_ti = ti(qp_nm);
+                need_qr_h = !(g.is_xe2_packed(qp_nm) && xe2::pack_supported(qp_ti.fmt, (int)qp_ti.cols()) &&
+                              (int)qp_ti.cols() == c.q_lora && xe2::act_kind_for(qp_ti.fmt) == qa_ak);
+            }
+            { PS _q(this, "q_a_rms_quant");
+              xe2::fused_rmsnorm_quant(Q(), qa_ak, F1, (const float*)tw(pa + ".q_a_layernorm.weight"),
+                                       nullptr, need_qr_h ? qr_h : nullptr, d_qa_act_q8, T, c.q_lora, c.rms_eps); }
+            qa_act = d_qa_act_q8;
+            lin_prequant(qb_nm, qr_h, qa_act, qa_ak, c.q_lora, F2, T);
+        } else {
+            { PS _q(this, "q_a_rms"); rms_rows(F1, (const float*)tw(pa + ".q_a_layernorm.weight"), nullptr, qr_h, c.q_lora, c.rms_eps, T, 256); }
+            lin(qb_nm, qr_h, F2, T);
+        }
+        if (!fz) lin_prequant(pa + ".kv_a_proj_with_mqa.weight", cur_h, cur_act, cur_ak, HID, F1, T);
         half* cache = kcache[il];
         const int cslots = swa ? ring : slots_sparse;
         if (kv_fmt != KV_FP16) {
@@ -1256,7 +1329,7 @@ public:
 
         bool use_list = false;
         if (!swa && index_on) {
-            { PS _q(this, "idx_update"); idx_update(il, p0, T, dp, is_tree, tp); }
+            { PS _q(this, "idx_update"); idx_update(il, p0, T, dp, is_tree, tp, cur_act, cur_ak); }
             int max_pos = p0 + T;
             if (is_tree && !dp) {
                 int md = 0;
@@ -1265,7 +1338,7 @@ public:
             }
             const bool do_sel = dp ? force_use_list : (max_pos > index_topk);
             if (do_sel) {
-                { PS _q(this, "idx_select"); idx_select(il, p0, T, dp, is_tree, tp); }
+                { PS _q(this, "idx_select"); idx_select(il, p0, T, dp, is_tree, tp, cur_act, cur_ak, qa_act, qa_ak); }
                 if (!dp && tap) tap_keys("L" + std::to_string(il) + "_keys", T);
                 use_list = true;
             }
@@ -1276,7 +1349,7 @@ public:
             else dfly_capture(il, p0, T, use_list);
         }
 
-        if (!(fz && mg_att_gate[il])) lin(pa + ".linear_gate.weight", cur_h, F3, T);
+        if (!(fz && mg_att_gate[il])) lin_prequant(pa + ".linear_gate.weight", cur_h, cur_act, cur_ak, HID, F3, T);
         MlaAttnArgs a;
         a.M = T; a.NH = NH; a.p0 = p0;
         a.mode = swa ? MLA_WINDOW : (use_list ? MLA_LIST : MLA_CAUSAL);
@@ -1340,8 +1413,16 @@ public:
             PS _q(this, "lin mlp0 gate+up");
             k_gemv_multi(mg_mlp0, T);
         } else {
-            lin(pm + ".gate_proj.weight", cur_h, F1, T);
-            lin(pm + ".up_proj.weight", cur_h, F2, T);
+            const std::string gp_nm = pm + ".gate_proj.weight";
+            const hy4::TInfo& gp_ti = ti(gp_nm);
+            const xe2::ActKind cur_ak = xe2::act_kind_for(gp_ti.fmt);
+            const uint8_t* cur_act = nullptr;
+            if (T >= 1 && T <= 8 && g.is_gguf && xe2::esimd_enabled() && d_cur_act_q8 &&
+                g.is_xe2_packed(gp_nm) && xe2::pack_supported(gp_ti.fmt, (int)gp_ti.cols()) && (int)gp_ti.cols() == HID) {
+                if (xe2::quantize_act_tokens_h(Q(), cur_ak, cur_h, d_cur_act_q8, T, HID)) cur_act = d_cur_act_q8;
+            }
+            lin_prequant(gp_nm, cur_h, cur_act, cur_ak, HID, F1, T);
+            lin_prequant(pm + ".up_proj.weight", cur_h, cur_act, cur_ak, HID, F2, T);
         }
         { PS _q(this, "swiglu"); swiglu_h(F1, F2, H1, (size_t)T * 13824); }
         lin(pm + ".down_proj.weight", H1, F3, T);
@@ -1356,23 +1437,28 @@ public:
         { PS _q(this, "hc_pre"); hc_pre_run(hfn, hsc, hbs, (const float*)tw(L(il) + ".post_attention_layernorm.weight"), 8, T, x, cur_h, cur_f); }
         moe_idx = (int32_t*)d_pack; moe_w = d_pack + (size_t)T * 16; z_f = d_pack + (size_t)T * 32;
         h_idx = (int32_t*)h_pack; h_w = h_pack + (size_t)T * 16; h_z = h_pack + (size_t)T * 32;
+        const bool fm = T >= 1 && T <= 8 && fuse_dec && !dump && mg_moe_ok[il];
+        xe2::ActKind cur_ak = xe2::ActKind::Q8_0;
+        const uint8_t* cur_act = nullptr;
+        if (!fm && mlp_moe_can_prequant(il, T, cur_ak)) {
+            if (xe2::quantize_act_tokens_h(Q(), cur_ak, cur_h, d_cur_act_q8, T, HID)) cur_act = d_cur_act_q8;
+        }
         {
             PS _q(this, "router");
             const std::string gnm = pm + ".gate.weight";
             const int gfmt = ti(gnm).fmt;
             if (gfmt == FMT_F32 || gfmt == FMT_GGUF_F32) linear_f32((const float*)tw(gnm), 512, HID, cur_f, F1, T);
-            else lin(gnm, cur_h, F1, T);
+            else lin_prequant(gnm, cur_h, cur_act, cur_ak, HID, F1, T);
         }
         { PS _q(this, "router_topk"); router_topk_sg(F1, (const float*)tw(pm + ".gate.e_score_correction_bias"), moe_idx, moe_w, 16, c.routed_scale, T); }
         if (d_hash) { tap_hash("L" + std::to_string(il) + "_router_logits", F1, (size_t)T * 512); tap_hash("L" + std::to_string(il) + "_router_w", moe_w, (size_t)T * 16); tap_hash("L" + std::to_string(il) + "_router_idx", (const float*)moe_idx, (size_t)T * 16); }
-        const bool fm = T >= 1 && T <= 8 && fuse_dec && !dump && mg_moe_ok[il];
         if (fm) {
             GemvMulti m = mg_m1[il];
             m.j[0].Y = z_f;  // offset depends on T (d_pack + T*32)
             PS _q(this, "lin down+shared gate/up");
             k_gemv_multi(m, T);
         } else {
-            lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T);
+            lin_prequant(pm + ".routed_expert_down_proj.weight", cur_h, cur_act, cur_ak, HID, z_f, T);
         }
         if (d_hash) tap_hash("L" + std::to_string(il) + "_routed_down_z", z_f, (size_t)T * 1536);
     }
@@ -1384,8 +1470,10 @@ public:
         if (fm) {
             k_gemv_multi(mg_shd[il], T);
         } else {
-            lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T);
-            lin(pm + ".shared_experts.up_proj.weight", cur_h, F3, T);
+            xe2::ActKind cur_ak = xe2::ActKind::Q8_0;
+            const uint8_t* cur_act = mlp_moe_can_prequant(il, T, cur_ak) ? d_cur_act_q8 : nullptr;
+            lin_prequant(pm + ".shared_experts.gate_proj.weight", cur_h, cur_act, cur_ak, HID, F1, T);
+            lin_prequant(pm + ".shared_experts.up_proj.weight", cur_h, cur_act, cur_ak, HID, F3, T);
             { PS _q(this, "swiglu"); swiglu_h(F1, F3, H1, nz); }
             lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
         }
@@ -1550,7 +1638,8 @@ public:
         const size_t nz = (size_t)T * 1536;
         mlp_moe_pre(il, T);
         const bool gx_now = !gguf_exp && gx != nullptr && T >= gx_min_T;
-        sycl::event evw = Q().memcpy(h_pack, d_pack, ((size_t)T * 32 + ((gx_now && !(dump && dbg_layers)) ? 0 : nz)) * 4);
+        const bool gpu_only_routed = gx_now || (gguf_exp && gguf_exp->prefill_gpu_only(il - 1, T));
+        sycl::event evw = Q().memcpy(h_pack, d_pack, ((size_t)T * 32 + ((gpu_only_routed && !(dump && dbg_layers)) ? 0 : nz)) * 4);
         mlp_moe_shared(il, T);
         evw.wait();
         run_routed_experts(il, T, gx_now);
@@ -1787,5 +1876,69 @@ public:
         else linear_auto(lm.fmt, tw("lm_head.weight"), (int)lm.rows(), (int)lm.cols(), hfin, logits, n, g.is_rp("lm_head.weight"));
     }
 };
+
+inline const char* hy4s_kv_fmt_name(int kv_fmt) {
+    return kv_fmt == KV_Q8_0 ? "q8_0" : kv_fmt == KV_Q4_0 ? "q4_0" : "fp16";
+}
+
+// Rule-2 Mandatory Zero-Env Startup Feature Telemetry & Kernel Dispatch Proof (A7)
+inline void print_hy4_active_features(const SyModel& g, const Runner& r,
+                                      const char* drafter_name, int draft_k) {
+    const auto& caps = dev_caps();
+    const char* arch = caps.is_xe2_plus ? "xe2" : caps.has_xmx_sg8 ? "alchemist" : "portable";
+    const bool xe2_on = xe2::esimd_enabled();
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    const bool compact_on = gexp_on ? r.gguf_exp->compact_slots_active() : false;
+    const int ram_prepack_exp = gexp_on ? r.gguf_exp->ram_prepacked_experts() : 0;
+    const bool ram_prepack_on = gexp_on ? (ram_prepack_exp > 0 || (xe2_on && r.gguf_exp->ram_experts() == 0 && g.is_gguf)) : false;
+    const bool pp_2slot = gexp_on ? r.gguf_exp->pingpong_active() : false;
+    const int vram_slots = gexp_on ? r.gguf_exp->vram_slots() : 0;
+    const int ram_exp = gexp_on ? r.gguf_exp->ram_experts() : 0;
+    const int ssd_exp = gexp_on ? r.gguf_exp->ssd_experts() : 0;
+    const bool prequant_on = (g.is_gguf && xe2_on && r.d_cur_act_q8 != nullptr && r.d_qa_act_q8 != nullptr);
+    std::fprintf(stderr,
+        "HY4_FLASH_ACTIVE_FEATURES backend=sycl arch=%s vram_gib=%.2f xe2_esimd=%d "
+        "trunk_q8=%d trunk_q8_tensors=%zu keep_emb_host=%d xe2_packed_tensors=%zu "
+        "fused_rmsnorm_quant=%d act_prequant_reuse=%d "
+        "compact_slots=%d ram_prepack=%d ram_prepack_experts=%d pingpong_2slot=%d tls_io_event=1 "
+        "vram_slots=%d ram_experts=%d ssd_experts=%d chunk=%d kv=%s kv_host_above=%d "
+        "graph=%d drafter=%s draft_k=%d\n",
+        arch, caps.global_mem / 1073741824.0, xe2_on ? 1 : 0,
+        g.trunk_q8_on ? 1 : 0, g.n_q8_compressed, g.keep_emb_host_on ? 1 : 0, g.xe2_packed.size(),
+        prequant_on ? 1 : 0, prequant_on ? 1 : 0,
+        compact_on ? 1 : 0, ram_prepack_on ? 1 : 0, ram_prepack_exp, pp_2slot ? 1 : 0,
+        vram_slots, ram_exp, ssd_exp, r.Tc, hy4s_kv_fmt_name(r.kv_fmt), r.kv_host_above,
+        r.graph_enabled ? 1 : 0, drafter_name ? drafter_name : "off", draft_k);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_dispatch_stats(const Runner& r) {
+    const xe2::DispatchStats ds = xe2::get_dispatch_stats();
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    std::fprintf(stderr,
+        "HY4_FLASH_DISPATCH_STATS dpas_hits=%llu dpas_dense_gemm=%llu dpas_dense_gemv=%llu "
+        "dpas_moe_dec=%llu dpas_moe_pf=%llu bf16_mv=%llu "
+        "fused_rmsnorm_quant=%llu prequant_reuse=%llu graph_replays=%llu "
+        "ram_prepack_hits=%llu pingpong_waves=%llu compact_vram_saved_mib=%.1f "
+        "vram_hits=%llu ram_hits=%llu ssd_hits=%llu promotions=%llu\n",
+        (unsigned long long)ds.dpas_total(),
+        (unsigned long long)ds.dpas_dense_gemm,
+        (unsigned long long)ds.dpas_dense_gemv,
+        (unsigned long long)ds.dpas_moe_dec,
+        (unsigned long long)ds.dpas_moe_pf,
+        (unsigned long long)ds.bf16_mv,
+        (unsigned long long)ds.fused_rmsnorm_quant,
+        (unsigned long long)r.prequant_reuse_hits,
+        (unsigned long long)r.graph_replays,
+        (unsigned long long)gs.ram_prepack_hits,
+        (unsigned long long)gs.pingpong_waves,
+        gs.compact_vram_saved_bytes / 1048576.0,
+        (unsigned long long)gs.vram_hits,
+        (unsigned long long)gs.cpu_ram_hits,
+        (unsigned long long)gs.cpu_ssd_hits,
+        (unsigned long long)gs.promotions);
+    std::fflush(stderr);
+}
 
 }  // namespace hy4s

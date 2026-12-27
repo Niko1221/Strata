@@ -22,6 +22,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2498,11 +2499,37 @@ bool dispatch_fmt_tag(int fmt, Fn&& fn) {
     }
 }
 
+std::atomic<uint64_t> g_dpas_dense_gemm{0};
+std::atomic<uint64_t> g_dpas_dense_gemv{0};
+std::atomic<uint64_t> g_dpas_moe_dec{0};
+std::atomic<uint64_t> g_dpas_moe_pf{0};
+std::atomic<uint64_t> g_bf16_mv{0};
+std::atomic<uint64_t> g_fused_rmsnorm_quant{0};
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
 // Public API Implementations
 // -----------------------------------------------------------------------------
+DispatchStats get_dispatch_stats() {
+    DispatchStats s;
+    s.dpas_dense_gemm = g_dpas_dense_gemm.load(std::memory_order_relaxed);
+    s.dpas_dense_gemv = g_dpas_dense_gemv.load(std::memory_order_relaxed);
+    s.dpas_moe_dec = g_dpas_moe_dec.load(std::memory_order_relaxed);
+    s.dpas_moe_pf = g_dpas_moe_pf.load(std::memory_order_relaxed);
+    s.bf16_mv = g_bf16_mv.load(std::memory_order_relaxed);
+    s.fused_rmsnorm_quant = g_fused_rmsnorm_quant.load(std::memory_order_relaxed);
+    return s;
+}
+
+void reset_dispatch_stats() {
+    g_dpas_dense_gemm.store(0, std::memory_order_relaxed);
+    g_dpas_dense_gemv.store(0, std::memory_order_relaxed);
+    g_dpas_moe_dec.store(0, std::memory_order_relaxed);
+    g_dpas_moe_pf.store(0, std::memory_order_relaxed);
+    g_bf16_mv.store(0, std::memory_order_relaxed);
+    g_fused_rmsnorm_quant.store(0, std::memory_order_relaxed);
+}
 bool esimd_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("HY4S_NO_XE2_ESIMD");
@@ -2612,6 +2639,7 @@ bool fused_rmsnorm_quant(sycl::queue& q, ActKind kind, const float* x, const flo
     if (!esimd_enabled() || !x || M <= 0 || K <= 0 || (K & 255) != 0 || (K >> 8) > 64) return false;
     if (kind == ActKind::Q8_0) launch_fused_rmsnorm_q<ActKind::Q8_0>(q, x, w, out_f32, out_f16, out_act, M, K, eps);
     else                       launch_fused_rmsnorm_q<ActKind::Q8_K>(q, x, w, out_f32, out_f16, out_act, M, K, eps);
+    g_fused_rmsnorm_quant.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -2619,17 +2647,19 @@ bool gemv_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t
                  float* y, int M, int N, int K) {
     if (!esimd_enabled() || !w_packed || !act_tok || !y || M <= 0 || N <= 0 || !pack_supported(fmt, K)) return false;
     const uint8_t* tbl = table_for_fmt(q, fmt);
-    return dispatch_fmt_tag(fmt, [&](auto tag) {
+    const bool ok = dispatch_fmt_tag(fmt, [&](auto tag) {
         using F = decltype(tag);
         dispatch_gemv_packed<F>(q, w_packed, act_tok, y, M, N, K, tbl);
     });
+    if (ok) g_dpas_dense_gemv.fetch_add(1, std::memory_order_relaxed);
+    return ok;
 }
 
 bool gemm_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t* act_grp,
                  float* y, int M, int N, int K) {
     if (!esimd_enabled() || !w_packed || !act_grp || !y || M <= 0 || N <= 0 || !pack_supported(fmt, K)) return false;
     const uint8_t* tbl = table_for_fmt(q, fmt);
-    return dispatch_fmt_tag(fmt, [&](auto tag) {
+    const bool ok = dispatch_fmt_tag(fmt, [&](auto tag) {
         using F = decltype(tag);
         // Strictly 0-spill GRF128 prefill tiles: 16x32 (P=1,G=4) for Q8_0/Q1_0, 16x16 (P=1,G=2) for K-quants & IQ formats.
         if constexpr (std::is_same_v<F, FmtQ8_0> || std::is_same_v<F, FmtQ1_0>) {
@@ -2638,6 +2668,8 @@ bool gemm_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t
             launch_gemm_packed_t<F, 1, 2>(q, w_packed, act_grp, y, M, N, K, tbl);
         }
     });
+    if (ok) g_dpas_dense_gemm.fetch_add(1, std::memory_order_relaxed);
+    return ok;
 }
 
 bool gemv_raw_gguf(sycl::queue& q, int fmt, const uint8_t* w_raw, const float* x_f32, const half* x_f16,
@@ -2667,6 +2699,7 @@ bool gemv_raw_gguf(sycl::queue& q, int fmt, const uint8_t* w_raw, const float* x
                 m0 += take;
             }
         }
+        g_bf16_mv.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     return false;
@@ -2727,12 +2760,14 @@ bool moe_decode_fused_mixed(sycl::queue& q, int gate_fmt, int up_fmt, int dn_fmt
         else                          launch_moe_swiglu_quant_t<ActKind::Q8_K>(q, d_jobs, njobs, R, g_buf, u_buf, d_h_act, F, swiglu_clamp);
     }
 
-    return dispatch_fmt_tag(dn_fmt, [&](auto tag) {
+    const bool ok = dispatch_fmt_tag(dn_fmt, [&](auto tag) {
         using FDn = decltype(tag);
         if (R == 1) launch_moe_dn_t<FDn, 1>(q, d_jobs, njobs, d_h_act, d_y, M, D, F, dn_tbl);
         else if (R == 2) launch_moe_dn_t<FDn, 2>(q, d_jobs, njobs, d_h_act, d_y, M, D, F, dn_tbl);
         else launch_moe_dn_t<FDn, 4>(q, d_jobs, njobs, d_h_act, d_y, M, D, F, dn_tbl);
     });
+    if (ok) g_dpas_moe_dec.fetch_add(1, std::memory_order_relaxed);
+    return ok;
 }
 
 bool moe_decode_fused(sycl::queue& q, int gu_fmt, int dn_fmt,
@@ -2792,10 +2827,12 @@ bool moe_prefill_grouped_mixed(sycl::queue& q, int gate_fmt, int up_fmt, int dn_
 
     if (!quantize_act_tokens(q, dn_act, d_h_buf, d_act_scratch, P, F)) return false;
     const uint8_t* dn_tbl = table_for_fmt(q, dn_fmt);
-    return dispatch_fmt_tag(dn_fmt, [&](auto tag) {
+    const bool ok = dispatch_fmt_tag(dn_fmt, [&](auto tag) {
         using FDn = decltype(tag);
         launch_grouped_moe_proj<FDn>(q, d_items, nitems, 2, d_act_scratch, d_y_packed, D, F, dn_tbl);
     });
+    if (ok) g_dpas_moe_pf.fetch_add(1, std::memory_order_relaxed);
+    return ok;
 }
 
 bool moe_prefill_grouped(sycl::queue& q, int gu_fmt, int dn_fmt,

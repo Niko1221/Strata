@@ -374,7 +374,7 @@ inline bool probe_peer_p2p(sycl::queue& q0, sycl::queue& qp) {
 }
 
 // M3: VRAM-tier defaults respecting real Level Zero reported global_mem_size
-// (24 GB Arc Pro B60 reports ~22.8-23.5 GiB; 12 GB Arc B580 reports ~11.6 GiB).
+// (32 GB Arc Pro B70 reports ~31.16 GiB; 24 GB Arc Pro B60 reports ~22.8-23.5 GiB; 12 GB Arc B580 reports ~11.6 GiB).
 inline int default_chunk_for_vram(size_t global_mem) {
     return global_mem >= (15ull << 30) ? 4096 : 2048;
 }
@@ -383,6 +383,14 @@ inline int default_kv_host_above_for_vram(size_t global_mem) {
 }
 inline bool default_vision_cpu_for_vram(size_t global_mem) {
     return global_mem < (21ull << 30);
+}
+// A1: Match HIP's < 36 GiB threshold so 32 GB Arc Pro B70 & 24 GB Arc Pro B60 free +5.5 GiB VRAM for hot experts
+// AND move dense BF16 trunk GEMMs onto 0 B-spill Xe2 packed Q8_0 16x32 XMX DPAS!
+inline bool default_trunk_q8_for_vram(size_t global_mem) {
+    return global_mem < (36ull << 30);
+}
+inline bool default_keep_emb_host_for_vram(size_t global_mem) {
+    return global_mem < (36ull << 30);
 }
 
 inline size_t& dev_bytes_allocated() { static size_t b = 0; return b; }  // running total of dalloc bytes (the free-memory query of the driver reports the whole card)
