@@ -106,6 +106,11 @@ ANSWER_RESERVE_MIN = 512     # #984: the tokens kept for the answer when a think
 # phaseA-tests/rel0221/RESULTS-0221-THINKING.md.
 INKLING_BUDGET_BY_EFFORT = {"none": 1024, "minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 16384, "max": 16384}
 INKLING_ROOM_MIN_CAP = 16    # from this max_tokens on an Inkling reply keeps its share for the answer (the other families: ANSWER_ROOM_MIN_CAP)
+# DeepSeek-V4.1-Flash: its template maps "low" to 50 and even a numeric low effort can still think very long on complex
+# coding-agent tasks.  Default thinking budgets by level when neither the request nor the config names one; a request/config
+# `reasoning_budget_tokens` (including 0 = no budget) still wins.
+DS41_BUDGET_BY_EFFORT = {"none": 1024, "minimal": 4096, "low": 16384, "medium": 24576, "high": 32768,
+                         "xhigh": 32768, "max": 32768}
 # What an Inkling reply says when truly nothing visible could be produced (never an empty string; finish_reason stays "length" / "stop").
 NO_ANSWER_LENGTH = ("[No answer: the model used all of the reply's token limit while thinking. Ask again with a higher max_tokens or a lower "
                     "thinking budget (reasoning_budget_tokens).]")

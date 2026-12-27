@@ -81,14 +81,18 @@ class Official1214TemplateAndDsml(unittest.TestCase):
 
         frontend.use_family("deepseek41")
         try:
-            self.assertEqual(frontend.effort_kwargs("low"), {"reasoning_effort": "low"})
-            self.assertEqual(frontend.effort_kwargs("medium"), {"reasoning_effort": "medium"})
-            self.assertEqual(frontend.effort_kwargs("high"), {"reasoning_effort": "high"})
-            self.assertEqual(frontend.effort_kwargs("max"), {"reasoning_effort": "max"})
+            self.assertEqual(frontend.effort_kwargs("low"), {"reasoning_effort": 1})
+            self.assertEqual(frontend.effort_kwargs("medium"), {"reasoning_effort": 10})
+            self.assertEqual(frontend.effort_kwargs("high"), {"reasoning_effort": 25})
+            self.assertEqual(frontend.effort_kwargs("xhigh"), {"reasoning_effort": 50})
+            self.assertEqual(frontend.effort_kwargs("max"), {"reasoning_effort": 100})
             self.assertEqual(frontend.effort_kwargs("none"), {"enable_thinking": False})
             self.assertEqual(frontend.effort_kwargs(88), {"reasoning_effort": 88})
         finally:
             frontend.use_family(None)
+
+    def test_dsml_written_strings_are_preserved_as_written(self):
+        self.assertTrue(self.tpl.writes_strings_as_is)
 
     def test_parallel_dsml_tool_call_parsing(self):
         tools = [

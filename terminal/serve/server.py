@@ -80,6 +80,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     NO_ANSWER_LENGTH,
     NO_ANSWER_STOP,
     INKLING_BUDGET_BY_EFFORT,
+    DS41_BUDGET_BY_EFFORT,
     ANSWER_ROOM_MIN_CAP,
     COALESCE_BURST_MS,
     COALESCE_MIN_REQS,
@@ -5751,6 +5752,10 @@ class Service:
             self.parser_cls = dsml.DsmlOutputParser
             self._force_text = dsml.to_dsml_force
             self.stop_ids = set(self.stop_ids) | dsv41_kind.end_ids(self.tok)
+            # The template renders assistant history as reasoning_content + "</think>" + content (tool calls follow
+            # after their own blank line).  Extra newlines around </think> would make the next request's rebuilt
+            # prompt differ from the cached stream just before its end, losing the engine's restore point.
+            self.wrap_up = self.think_end
         if family == "nemochonk":
             self.think_end = nemochonk_dialect.THINK_CLOSE
         import serve.frontend as _frontend
@@ -6120,6 +6125,33 @@ class Service:
                 word = None
         return INKLING_BUDGET_BY_EFFORT.get(word or inkling_dialect.normalize_effort(None), INKLING_BUDGET_BY_EFFORT["low"])
 
+    def ds41_default_budget(self, req) -> int:
+        """DeepSeek-V4.1-Flash default thinking budget for this request's effort level (request/config budget wins)."""
+        req = req if isinstance(req, dict) else {}
+        effort = req.get("strata_effort")
+        if effort is None:
+            effort = req.get("reasoning_effort")
+        if effort is None and isinstance(req.get("reasoning"), dict):
+            effort = req["reasoning"].get("effort")
+        if effort is None and isinstance(req.get("output_config"), dict):
+            effort = req["output_config"].get("effort")
+        if effort is None and isinstance(req.get("chat_template_kwargs"), dict):
+            effort = req["chat_template_kwargs"].get("reasoning_effort")
+        if effort is None:
+            effort = self.effort_default()
+        if isinstance(effort, bool):
+            word = "low"
+        elif isinstance(effort, (int, float)):
+            n = float(effort)
+            word = "low" if n <= 10 else "medium" if n <= 30 else "high" if n <= 60 else "max"
+        else:
+            word = str(effort or "low").strip().lower()
+            word = {"minimal": "low", "xhigh": "high", "maximum": "max",
+                    "off": "none", "disabled": "none", "false": "none"}.get(word, word)
+        if word not in DS41_BUDGET_BY_EFFORT:
+            word = "low"
+        return DS41_BUDGET_BY_EFFORT[word]
+
     def reasoning_budget(self, req, announce: bool = False) -> int | None:
         """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or, as
         llama.cpp reads it, `thinking_budget_tokens`; or vLLM's `thinking_token_budget`, or Qwen's `thinking_budget`: the
@@ -6136,6 +6168,8 @@ class Service:
             value = self.reasoning_budget_tokens
             if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
                 value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
+            elif not value and not self.reasoning_budget_configured and getattr(self, "family", None) == "deepseek41":
+                value = self.ds41_default_budget(req)                         # DeepSeek-V4.1-Flash: cap long low-effort thinking by level
         if isinstance(value, float) and value.is_integer():
             value = int(value)
         if isinstance(value, bool) or not isinstance(value, int):
@@ -8378,6 +8412,7 @@ class Service:
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
                             close_text = (f"\n{parser.wrap_up_short}" if getattr(parser, "wrap_up_short", None)
+                                          else self.wrap_up_text(parser) if getattr(self, "family", None) == "deepseek41"
                                           else REASONING_CLOSE.replace(THINK_END, self.think_end))
                             extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:

@@ -184,7 +184,8 @@ class ChatTemplate:
                                        tools=[tool], add_generation_prompt=True)
         except Exception:                       # noqa: BLE001 - a probe: a template that refuses it is "no"
             return False
-        return f"<parameter=a>\n{self._PROBE}\n</parameter>" in out
+        return (f"<parameter=a>\n{self._PROBE}\n</parameter>" in out
+                or (getattr(self, "_is_dsml", False) and f'string="true">{self._PROBE}</' in out))   # DeepSeek DSML raw string parameters
 
     def _as_written(self, messages):
         """Messages with each history call's `_written` text in place of its parsed values (WrittenCalls), or without
@@ -376,9 +377,10 @@ EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None
               "no_think": None,
               "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
               "maximum": "max"}
-EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": "low", "disabled": None, "false": None,
-                   "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max",
-                   "maximum": "max"}
+# The template's own word map spells low as 50 (still long thinking on agent tasks); send real numeric
+# effort levels so low means low (1..100 in the template's "Reasoning Effort: N" line).
+EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": 1, "disabled": None, "false": None,
+                   "low": 1, "medium": 10, "high": 25, "xhigh": 50, "max": 100, "maximum": 100}
 _OFF_KWARGS = {"enable_thinking": False}
 _EFFORT_QWEN = dict(EFFORT)
 _FAMILY: str | None = None
