@@ -7782,7 +7782,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 }
 
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-bool qsa_prompt_attn_rdna2_enabled() {
+static bool qsa_prompt_attn_rdna2_enabled() {
     static const bool enabled = [] {
         const char* e = std::getenv("STRATA_Q4_RDNA2_ATTN");
         const char* opt = std::getenv("STRATA_Q4_OPT");
@@ -7804,21 +7804,34 @@ bool qsa_prompt_attn_rdna2_enabled() {
     return match;
 }
 
-bool qsa_prompt_attn_rdna2(const float* q, uint16_t* q16, int16_t* q_lo, const QsaAttnPools& pools, const int32_t* ids,
+bool qsa_prompt_attn_rdna2(const float* q, uint16_t* scratch, const QsaAttnPools& pools, const int32_t* ids,
                            const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
-    if (G != 8 || q16 == nullptr || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr ||
+    if (n_q < 2 || !qsa_prompt_attn_rdna2_enabled() || qsa_pools_fp8(pools) ||
+        G != 8 || !scratch || !q || !attn || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr ||
         pools.v_scale == nullptr || pools.k_q4 != nullptr || pools.v_q4 != nullptr || s.head_dim != HD ||
-        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table || !q_lo ||
+        s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
         s.n_head_kv <= 0 || s.page_size <= 0 || cap > INT32_MAX)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
-    const dim3 grid((unsigned) n_q, (unsigned) s.n_head_kv);
-    q_to_i16x2_rdna2_kernel<<<n_q * s.n_head, RCH, 0, st>>>(q, reinterpret_cast<int16_t*>(q16), q_lo);
-    prompt_attn_rdna2_kernel<<<grid, RCH, 0, st>>>(q, reinterpret_cast<const uint32_t*>(q16), pools, ids, steps,
-                                                         (int) s.n_head_kv, (int) s.page_size, scale_log2, attn, (int) cap,
-                                                         reinterpret_cast<const uint32_t*>(q_lo));
+    // Before the gate, attn_h is idle. Split its n_q rows between the high and
+    // low query parts. Same-stream launches finish reading both before reuse.
+    // 2 * floor(n_q/2) <= n_q, including the one-row tail for odd lengths.
+    const int64_t tile = n_q / 2;
+    const int64_t width = s.n_head * HD;
+    auto* hi = reinterpret_cast<int16_t*>(scratch);
+    auto* lo = hi + tile * width;
+    for (int64_t first = 0; first < n_q; first += tile) {
+        const int64_t rows = n_q - first < tile ? n_q - first : tile;
+        const float* qt = q + first * width;
+        q_to_i16x2_rdna2_kernel<<<rows * s.n_head, RCH, 0, st>>>(qt, hi, lo);
+        const dim3 grid((unsigned) rows, (unsigned) s.n_head_kv);
+        prompt_attn_rdna2_kernel<<<grid, RCH, 0, st>>>(
+            qt, reinterpret_cast<const uint32_t*>(hi), pools, ids + first * cap, steps + first * kStepCount,
+            (int) s.n_head_kv, (int) s.page_size, scale_log2, attn + first * width, (int) cap,
+            reinterpret_cast<const uint32_t*>(lo));
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_prompt_attn_rdna2: %s\n", cudaGetErrorString(e));

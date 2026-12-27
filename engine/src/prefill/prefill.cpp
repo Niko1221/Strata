@@ -1885,7 +1885,6 @@ struct Prefill::Impl {
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
     uint16_t* attn_h = nullptr;
-    int16_t* q_lo = nullptr;
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
     PinnedUpload steps_up;
@@ -2304,18 +2303,9 @@ uint64_t gdn_set_bytes(size_t T) {
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
     return a.used;
 }
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-// The count-only and bounded QSA allocators must agree even when the aliased layout returns early.
-int16_t* take_rdna2_q_lo(Alloc& a, size_t T, bool& ok) {
-    return strata::kernels::qsa_prompt_attn_rdna2_enabled() ? a.take<int16_t>(T * kQW, ok) : nullptr;
-}
-#endif
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-    take_rdna2_q_lo(a, T, ok);
-#endif
     if (pf_qsa_alias_on()) {
         a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok); a.take<float>(T * kQW, ok);
         a.take<int32_t>(T * (size_t) cap, ok);
@@ -3470,9 +3460,6 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
-#if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-        m.q_lo = take_rdna2_q_lo(b, T, ok);
-#endif
         if (pf_qsa_alias_on()) {
             m.Qf = b.take<float>(T * kQFull, ok); m.q = b.take<float>(T * kQW, ok); m.attn = b.take<float>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
@@ -7355,8 +7342,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
                     // queries a batch in the same scratch; any refusal or launch failure runs the loop below
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-                    const bool rdna2_attn = m.q_lo && !gated && !pruned_rows && !old_attn &&
-                        strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, m.q_lo, pools, m.sel_ids, m.steps_dev,
+                    const bool rdna2_attn = ZV >= kQW && !gated && !pruned_rows && !old_attn &&
+                        strata::kernels::qsa_prompt_attn_rdna2(m.q, m.attn_h, pools, m.sel_ids, m.steps_dev,
                                                               m.cap, s, m.attn, T, m.cs);
 #else
                     constexpr bool rdna2_attn = false;

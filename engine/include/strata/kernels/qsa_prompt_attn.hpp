@@ -64,8 +64,8 @@ bool qsa_prompt_attn_matrix_cores_requested();
 bool qsa_prompt_attn_matrix_cores_gfx12();
 
 #if defined(STRATA_USE_HIP) && defined(STRATA_Q4_OPT)
-bool qsa_prompt_attn_rdna2_enabled();
-bool qsa_prompt_attn_rdna2(const float* q, uint16_t* q16, int16_t* q_lo, const QsaAttnPools& pools, const int32_t* ids,
+// scratch holds n_q * s.n_head * s.head_dim elements until the gate consumes attn.
+bool qsa_prompt_attn_rdna2(const float* q, uint16_t* scratch, const QsaAttnPools& pools, const int32_t* ids,
                            const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 #endif
 
