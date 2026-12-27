@@ -47,5 +47,6 @@
  "et46": "Die installierte Engine ist beschädigt (eine Datei fehlt oder wurde verändert) und wurde deshalb nicht gestartet.",
  "et47": "Öffnen Sie Einstellungen, Über und klicken Sie auf Engine aktualisieren: Strata lädt eine saubere Kopie aus dem signierten Feed, prüft sie und ersetzt die beschädigte. Ihre Modelle und Einstellungen bleiben erhalten.",
  "et48": "Die Worttabellen-Datei dieses Modells (per_layer_token_embd.weight) ist in einem Format gespeichert, das die Engine nicht lesen kann.",
- "et49": "Öffnen Sie die Details, um das Format und die akzeptierten Formate zu sehen, und verwenden Sie für diese Tabelle eine Modelldatei in einem akzeptierten Format (die offizielle Datei funktioniert)."
+ "et49": "Öffnen Sie die Details, um das Format und die akzeptierten Formate zu sehen, und verwenden Sie für diese Tabelle eine Modelldatei in einem akzeptierten Format (die offizielle Datei funktioniert).",
+ "et50": "Familienstandard"
 }

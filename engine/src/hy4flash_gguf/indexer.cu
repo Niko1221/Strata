@@ -212,37 +212,52 @@ __launch_bounds__(kDim) void reference_score_k(const float* __restrict__ iq, con
 }
 
 /// Score each (token, pool) by the weighted sum of its rectified head dot products.
+/// Keeps the token's 16x128 queries (8 KiB) and 16 head weights in shared memory once per block,
+/// and assigns one warp per pool with vectorized float4 loads and zero in-loop __syncthreads().
 template <int kHeads, int kDim>
-__global__ __launch_bounds__(kDim) void score_k(const float* __restrict__ iq, const float* __restrict__ wgt,
-                                                const float* __restrict__ pooled, float* __restrict__ score,
-                                                int pool_stride, int n_tok, int kpool,
-                                                const int32_t* __restrict__ cnt) {
+__global__ __launch_bounds__(256) void score_k(const float* __restrict__ iq, const float* __restrict__ wgt,
+                                               const float* __restrict__ pooled, float* __restrict__ score,
+                                               int pool_stride, int n_tok, int kpool,
+                                               const int32_t* __restrict__ cnt) {
+    static_assert(kDim == 128, "score_k is specialized for kDim == 128");
     const int t = (int) blockIdx.y;
     if (t >= n_tok) return;
-    const int d = (int) threadIdx.x;
-    // Grid-stride over pools to decouple launch dimensions from the active sequence length.
     const int n_live = idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool);
 
-    __shared__ float pk[kDim];
-    __shared__ float red[kDim / 32];
-    for (int j = (int) blockIdx.x; j < n_live; j += (int) gridDim.x) {
-        __syncthreads();                       // the previous iteration's readers are done with pk/red
-        pk[d] = pooled[(std::size_t) j * kDim + d];
-        __syncthreads();
+    __shared__ float4 sh_iq[kHeads][32];
+    __shared__ float sh_wgt[kHeads];
+    const float4* iq4 = reinterpret_cast<const float4*>(iq + (std::size_t) t * kHeads * kDim);
+    for (int idx = (int) threadIdx.x; idx < kHeads * 32; idx += (int) blockDim.x) {
+        sh_iq[idx >> 5][idx & 31] = iq4[idx];
+    }
+    if ((int) threadIdx.x < kHeads) {
+        sh_wgt[threadIdx.x] = wgt[(std::size_t) t * kHeads + threadIdx.x];
+    }
+    __syncthreads();
+
+    const int lane = (int) threadIdx.x & 31;
+    const int warp = (int) threadIdx.x >> 5;
+    const int warps_per_block = (int) blockDim.x >> 5;
+    const int stride_pools = (int) gridDim.x * warps_per_block;
+
+    for (int j = (int) blockIdx.x * warps_per_block + warp; j < n_live; j += stride_pools) {
+        const float4 k4 = reinterpret_cast<const float4*>(pooled + (std::size_t) j * kDim)[lane];
         float total = 0.f;
+#pragma unroll
         for (int h = 0; h < kHeads; ++h) {
-            float dot = iq[(std::size_t) t * kHeads * kDim + (std::size_t) h * kDim + d] * pk[d];
-            for (int o = 16; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffff, dot, o);
-            if ((d & 31) == 0) red[d / 32] = dot;
-            __syncthreads();
-            if (d == 0) {
-                float s = 0.f;
-                for (int w = 0; w < kDim / 32; ++w) s += red[w];
-                total = __fmaf_rn(s > 0.f ? s : 0.f, wgt[(std::size_t) t * kHeads + h], total);
-            }
-            __syncthreads();
+            const float4 q4 = sh_iq[h][lane];
+            float dot = __fmaf_rn(q4.x, k4.x, 0.f);
+            dot = __fmaf_rn(q4.y, k4.y, dot);
+            dot = __fmaf_rn(q4.z, k4.z, dot);
+            dot = __fmaf_rn(q4.w, k4.w, dot);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                dot = __fadd_rn(dot, __shfl_xor_sync(0xffffffffu, dot, off));
+            if (lane == 0)
+                total = __fmaf_rn(fmaxf(dot, 0.f), sh_wgt[h], total);
         }
-        if (d == 0) score[(std::size_t) t * pool_stride + j] = total;
+        if (lane == 0)
+            score[(std::size_t) t * pool_stride + j] = total;
     }
 }
 
@@ -287,6 +302,9 @@ __global__ __launch_bounds__(kBlock) void select_k(const float* __restrict__ sco
     // `lo`/`hi` stay identical across the block because every thread reads the same `cnt_s` and applies
     // the same update, so the bisection needs no broadcast of its own.
     __shared__ int cnt_s;
+    __shared__ int warp_cnt[kBlock / 32];
+    const int lane = (int) threadIdx.x & 31;
+    const int warp = (int) threadIdx.x >> 5;
     unsigned lo = 0u, hi = 0xffffffffu;
     for (int it = 0; it < 32; ++it) {
         // Largest key with at least `keep` scores >= it: the kth-largest score itself.
@@ -296,10 +314,16 @@ __global__ __launch_bounds__(kBlock) void select_k(const float* __restrict__ sco
         int c = 0;
         for (int j = (int) threadIdx.x; j < nv; j += kBlock)
             if (key(sc[j]) >= mid) ++c;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) c += __shfl_down_sync(0xffffffffu, c, off);
+        if (lane == 0) warp_cnt[warp] = c;
         __syncthreads();
-        if (threadIdx.x == 0) cnt_s = 0;
-        __syncthreads();
-        atomicAdd(&cnt_s, c);
+        if (threadIdx.x == 0) {
+            int sum = 0;
+#pragma unroll
+            for (int w = 0; w < kBlock / 32; ++w) sum += warp_cnt[w];
+            cnt_s = sum;
+        }
         __syncthreads();
         if (cnt_s >= keep) lo = mid; else hi = mid - 1;
         __syncthreads();
@@ -599,13 +623,14 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
     // Grid-stride over the live pool count read on device.
-    const int score_blocks = std::min(2 * idx_sm_count(), c.max_pool);
+    const int score_blocks = reference ? std::min(2 * idx_sm_count(), c.max_pool)
+                                       : std::min(2 * idx_sm_count(), (c.max_pool + 7) / 8);
     dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
     if (reference)
         reference_score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[layer], score, c.max_pool,
                                                      kp, q_pos, plan.n_top, plan.select_tail);
     else
-        score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
+        score_k<16, 128><<<g, 256, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
                                            c.max_pool, n_tok, kp, cnt);
     select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
                                       plan.select_tail, reference);

@@ -113,7 +113,7 @@ class ReaderThatDoesNotStart(unittest.TestCase):
 
     def test_main_wraps_the_reader_start_so_a_failure_never_stops_the_engine(self):
         text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
-        self.assertRegex(text, r"vision = Vision\(vcfg,[^\n]*\n[^\n]*lazy=lazy\)\n\s+except \(RuntimeError, OSError\) as e:[^\n]*\n\s+cfg = text_only_after_reader_failure\(cfg, e\)\n\s+vision = None")
+        self.assertRegex(text, r"reader_class = MuseVision if [^\n]+ else Vision\n\s+vision = reader_class\(vcfg,[^\n]*\n[^\n]*lazy=lazy\)\n\s+except \(RuntimeError, OSError\) as e:[^\n]*\n\s+cfg = text_only_after_reader_failure\(cfg, e\)\n\s+vision = None")
 
 
 class LogOfTheReader(unittest.TestCase):

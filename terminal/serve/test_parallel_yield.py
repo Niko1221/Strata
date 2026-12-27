@@ -600,6 +600,235 @@ class ParallelServiceYield(tp.FakeEngineCase):
         self.assertEqual(self.get("/metrics")["live"]["queued"], 0)
 
 
+FAKE_GLIMMER = r'''import queue, sys, threading, time
+args = sys.argv[1:]
+slots = int(args[args.index("--parallel") + 1]) if "--parallel" in args else 1
+STEP = 0.015
+lines, stop = queue.Queue(), threading.Event()
+def reader():
+    for l in sys.stdin:
+        l = l.strip()
+        if l == "STOP":
+            stop.set()
+        lines.put(l)
+    lines.put(None)
+threading.Thread(target=reader, daemon=True).start()
+print(f"INFO engine=0.1.90 arch=muse-glimmer backend=cuda gpus=1 vocab=258 batch_slots={max(1, slots)} prefix_cache=1", flush=True)
+print("READY 4096 stop", flush=True)
+
+def reply_for(ids):
+    raw = bytes(int(x) & 255 for x in ids).decode("latin1")
+    tag = "TAG=?"
+    for part in raw.split():
+        if part.startswith("TAG="):
+            tag = part
+            break
+    full = list(f"REPLY:{tag}".encode("latin1")) + [257]
+    k = max((n for n in range(len(full)) if n == 0 or ids[-n:] == full[:n]), default=0)
+    return full[k:]
+
+active = {}
+def step_slots():
+    for b in sorted(active):
+        left, max_new, produced = active[b]
+        t = left.pop(0) if left else 257
+        produced += 1
+        print(f"BT {b} {t}", flush=True)
+        if t == 257 or produced >= max_new:
+            fin = "stop" if t == 257 else "length"
+            print(f"BDONE {b} {produced} {fin} 1.0", flush=True)
+            del active[b]
+        else:
+            active[b] = [left, max_new, produced]
+
+while True:
+    try:
+        line = lines.get(timeout=STEP if active else None)
+    except queue.Empty:
+        step_slots()
+        continue
+    if line is None or line == "QUIT":
+        break
+    if line == "STOP":
+        stop.clear()
+        for b in sorted(active):
+            _, _, prod = active[b]
+            print(f"BDONE {b} {prod} cancel 1.0", flush=True)
+        active.clear()
+        continue
+    if line.startswith("BSTOP "):
+        b = int(line.split()[1])
+        if b in active:
+            _, _, prod = active.pop(b)
+            print(f"BDONE {b} {prod} cancel 1.0", flush=True)
+        continue
+    if line.startswith("BGEN "):
+        f = line.split()
+        b, max_new, ids = int(f[1]), int(f[2]), [int(x) for x in f[-1].split(",")]
+        if b in active:
+            print(f"ERR BGEN: slot {b} busy", flush=True)
+            continue
+        if len(ids) > 120:
+            time.sleep(0.08)
+        rep = reply_for(ids)
+        first = rep.pop(0)
+        done = (first == 257 or max_new <= 1)
+        print(f"T {first}", flush=True)
+        print(f"DONE 1 {len(ids)} 1.0 0.0 {'stop' if done else 'continue'} 0 0 0", flush=True)
+        if done:
+            print(f"BADM {b} 0", flush=True)
+        else:
+            active[b] = [rep, max_new, 1]
+            print(f"BADM {b} 1", flush=True)
+        continue
+    if line.startswith("GEN "):
+        stop.clear()
+        f = line.split()
+        max_new, ids = int(f[1]), [int(x) for x in f[-1].split(",")]
+        if len(ids) > 120:
+            for c in range(32, len(ids), 64):
+                print(f"PP {c}", flush=True)
+                time.sleep(0.03)
+        rep = reply_for(ids)
+        produced = 0
+        fin = "length"
+        for t in rep[:max_new]:
+            if stop.is_set():
+                fin = "cancel"
+                break
+            produced += 1
+            print(f"T {t}", flush=True)
+            if t == 257:
+                fin = "stop"
+                break
+            time.sleep(0.005)
+        print(f"DONE {produced} {len(ids)} 1.0 1.0 {fin} 0 0 0", flush=True)
+        continue
+    print(f"ERR unknown command (expected GEN, BGEN, BSTOP, STOP, PREFILL, ENC_IMG, IMG, or QUIT; got: {line[:64]})", flush=True)
+'''
+
+
+class GlimmerSingleSlotAndByieldTest(unittest.TestCase):
+    """#10851: strata-glimmer reports batch_slots=1 under --parallel 1 and rejects BYIELD with ERR unknown command."""
+
+    def _start_glimmer(self, parallel: int):
+        import tempfile
+        from serve import server
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = Path(tmp.name) / "fake_glimmer.py"
+        script.write_text(FAKE_GLIMMER, encoding="utf-8")
+        log = Path(tmp.name) / "glimmer.log"
+        real_popen = server.subprocess.Popen
+        with mock.patch.object(server.subprocess, "Popen",
+                               lambda cmd, **kw: real_popen([sys.executable, str(script), *cmd[1:]], **kw)):
+            eng = server.StrataEngine(
+                str(Path(tmp.name) / "strata-glimmer"),
+                ["--model", "Muse-Glimmer.gguf", "--parallel", str(parallel)],
+                tmp.name,
+                str(log),
+                muse=True,
+            )
+        self.addCleanup(eng.close)
+        tpl_path = Path(tmp.name) / "chat_template.jinja"
+        tpl_path.write_text("{% for m in messages %}{{ m.content }}\n{% endfor %}", encoding="utf-8")
+        tpl = server.ChatTemplate(tpl_path)
+        svc = server.Service(eng, server.ByteTokenizer(), tpl, model_name="muse-glimmer")
+        svc.stop_ids = {257}
+        return eng, svc, log
+
+    def test_glimmer_single_slot_normalizes_batch_and_isolates_concurrent_clients(self):
+        eng, svc, _ = self._start_glimmer(parallel=1)
+        self.assertEqual(eng.batch, 0, "Glimmer batch_slots=1 must normalize to non-batch GEN/fifo")
+        self.assertFalse(eng._supports_byield())
+
+        prompts = [
+            ("TAG=LONG_A", "TAG=LONG_A " + ("x " * 140)),
+            ("TAG=SHORT_B", "TAG=SHORT_B hi"),
+            ("TAG=MED_C", "TAG=MED_C " + ("y " * 40)),
+        ]
+        results = {}
+        errors = []
+
+        def run_one(tag, text):
+            try:
+                ids = svc.tok.encode(text)
+                got = []
+                for kind, ev in svc.run(ids, False, [], 64, {}, threading.Event()):
+                    if kind == "event" and ev.kind == "content":
+                        got.append(ev.text)
+                results[tag] = "".join(got)
+            except Exception as exc:  # noqa: BLE001
+                errors.append((tag, exc))
+
+        threads = [threading.Thread(target=run_one, args=p) for p in prompts]
+        for i, t in enumerate(threads):
+            t.start()
+            if i == 0:
+                time.sleep(0.03)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        for tag, _ in prompts:
+            self.assertEqual(results.get(tag), f"REPLY:{tag}")
+
+    def test_glimmer_two_slots_never_sends_byield_and_isolates_responses(self):
+        eng, svc, _ = self._start_glimmer(parallel=2)
+        self.assertEqual(eng.batch, 2)
+        self.assertFalse(eng._supports_byield())
+
+        sent = []
+        orig_send = eng._send
+        def record_send(line):
+            sent.append(line)
+            return orig_send(line)
+
+        results = {}
+        errors = []
+        prompts = [
+            ("TAG=LONG_1", "TAG=LONG_1 " + ("z " * 180)),
+            ("TAG=SHORT_2", "TAG=SHORT_2 ok"),
+        ]
+
+        def run_one(tag, text):
+            try:
+                ids = svc.tok.encode(text)
+                got = []
+                for kind, ev in svc.run(ids, False, [], 64, {}, threading.Event()):
+                    if kind == "event" and ev.kind == "content":
+                        got.append(ev.text)
+                results[tag] = "".join(got)
+            except Exception as exc:  # noqa: BLE001
+                errors.append((tag, exc))
+
+        with mock.patch.object(eng, "_send", side_effect=record_send):
+            t1 = threading.Thread(target=run_one, args=prompts[0])
+            t2 = threading.Thread(target=run_one, args=prompts[1])
+            t1.start()
+            time.sleep(0.03)
+            t2.start()
+            t1.join(30)
+            t2.join(30)
+        self.assertEqual(errors, [])
+        self.assertFalse(any(line.startswith("BYIELD") for line in sent), sent)
+        for tag, _ in prompts:
+            self.assertEqual(results.get(tag), f"REPLY:{tag}")
+        self.assertEqual(eng.slot_claims, set())
+        self.assertEqual(eng.slot_busy, [False, False])
+
+    def test_inkling_single_slot_and_non_glimmer_byield_unchanged(self):
+        from serve import server
+        ink = object.__new__(server.StrataEngine)
+        ink.muse_engine = False
+        ink.inkling_engine = True
+        ink.info = {"arch": "inkling2_loop", "batch_slots": "1"}
+        self.assertFalse(ink._is_glimmer_engine())
+        self.assertTrue(ink._supports_byield())
+
+        other = object.__new__(server.StrataEngine)
+        other.muse_engine = False
+        other.info = {"arch": "qwen4exp_q4_lite", "batch_slots": "2"}
+        self.assertTrue(other._supports_byield())
 
 
 if __name__ == "__main__":

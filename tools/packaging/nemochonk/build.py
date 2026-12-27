@@ -171,6 +171,20 @@ def engine_source(backend: str, src: Path, dialect: str | None, platform: str = 
     return src, dialect
 
 
+def ncsy_cmake_targets(targets: str) -> str:
+    """Normalize target names for icpx -fsycl-targets=: accept short forms (bmg-g31, bmg-g21) as well as intel_gpu_bmg_g31, intel_gpu_bmg_g21, and spir64."""
+    out = []
+    for t in targets.replace(";", ",").split(","):
+        t = t.strip()
+        if not t:
+            continue
+        if t != "spir64" and not t.startswith("intel_gpu_"):
+            t = "intel_gpu_" + t.replace("-", "_")
+        if t not in out:
+            out.append(t)
+    return ",".join(out)
+
+
 def ncsy_arch_words(targets: str) -> list[str]:
     """intel_gpu_bmg_g31 -> bmg-g31 (Control's word for an ahead-of-time build, feed.engine_fit_reasons / intel_app.INTEL_DEVICE_ARCH); spir64 -> spir64 (a JIT image: no arch gate)."""
     out = []
@@ -338,7 +352,7 @@ def make_plan(*, backend: str, platform: str | None = None, variant: str | None 
         cfg += [f"-DNC_HIP_ARCH={cmake_archs}"] if dialect == "hip" else ["-DNEMOCHONK_HIP=ON", f"-DNEMOCHONK_HIP_ARCH={cmake_archs}", f"-DCMAKE_HIP_ARCHITECTURES={cmake_archs}"]   # the engine CMake reads CMAKE_HIP_ARCHITECTURES (default gfx1100 only); the manifest names these same archs
         toolkit = "rocm"
     elif backend == "sycl" and dialect == "ncsy":
-        cmake_archs = sycl_targets or NCSY_TARGETS
+        cmake_archs = ncsy_cmake_targets(sycl_targets) if sycl_targets else NCSY_TARGETS
         manifest_archs = ncsy_arch_words(cmake_archs)
         cfg += ["-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=" + ("icx" if platform.startswith("windows") else "icpx"), f"-DNCSY_TARGETS={cmake_archs}", f"-DNCSY_VERSION={ver}",
                 "-DNCSY_WITH_PACK_KERNELS=OFF"]       # the pack's own sycl/nemochonk_sy_*.cpp: only for `--spills` (not the forward pass), and the release tree (ncx root) does not have them
@@ -447,8 +461,17 @@ def version_line(stage: Path, plan: Plan) -> str:
 
 
 def execute(plan: Plan, args) -> int:
-    check_toolkit(plan, args)
     plat, backend = plan["platform"], plan["backend"]
+    if backend == "sycl" and not plat.startswith("windows"):
+        oneapi = Path(args.oneapi or "/opt/intel/oneapi")
+        if not shutil.which("icpx"):
+            got = subprocess.run(["bash", "-c", f'. "{oneapi}/setvars.sh" >/dev/null 2>&1 && env'], capture_output=True, text=True)
+            if got.returncode != 0:
+                raise SystemExit(f"build.py: {oneapi}/setvars.sh not found or failed")
+            os.environ.update(dict(line.split("=", 1) for line in got.stdout.splitlines() if "=" in line))
+        if not shutil.which("patchelf"):
+            raise SystemExit("build.py: patchelf is not on PATH (a SYCL package gets RUNPATH $ORIGIN on every ELF file)")
+    check_toolkit(plan, args)
     vcvars = args.vcvars or None
     if plat.startswith("windows") and backend == "sycl":
         setvars = Path(args.oneapi) / "setvars.bat"
@@ -481,14 +504,6 @@ def execute(plan: Plan, args) -> int:
             if (rocm / "lib" / "rocm_sysdeps").is_dir():
                 prefix += f";{prefix}/lib/rocm_sysdeps"
         plan["configure"] += [f"-DCMAKE_PREFIX_PATH={prefix}"]
-    if backend == "sycl" and not plat.startswith("windows"):
-        oneapi = Path(args.oneapi or "/opt/intel/oneapi")
-        got = subprocess.run(["bash", "-c", f'. "{oneapi}/setvars.sh" >/dev/null 2>&1 && env'], capture_output=True, text=True)
-        if got.returncode != 0:
-            raise SystemExit(f"build.py: {oneapi}/setvars.sh not found or failed")
-        os.environ.update(dict(line.split("=", 1) for line in got.stdout.splitlines() if "=" in line))
-        if not shutil.which("patchelf"):
-            raise SystemExit("build.py: patchelf is not on PATH (a SYCL package gets RUNPATH $ORIGIN on every ELF file)")
     build = Path(plan["build_dir"])
     out = Path(plan["out"])
     if backend == "metal":

@@ -50,7 +50,8 @@ inline std::vector<std::string> hy4_flash_kernel_files() {
     // The block formats come from this engine's own files (hy4_flash_iq2xxs_grid.metal, hy4_flash_quant.metal,
     // hy4_flash_units.metal, hy4_flash_gemv.metal, written from FORMAT-SPEC.md); the shared quant.metal / units.metal /
     // gemv.metal and the quant header they need are not compiled into this library (hy4_flash_prelude() says so).
-    std::vector<std::string> f{d + "hy4_flash_fp.metal", d + "hy4_flash_iq2xxs_grid.metal", d + "hy4_flash_quant.metal",
+    std::vector<std::string> f{d + "hy4_flash_fp.metal", d + "hy4_flash_iq2xxs_grid.metal",
+                               d + "hy4_flash_iq3xxs_grid.metal", d + "hy4_flash_quant.metal",
                                d + "hy4_flash_units.metal", d + "hy4_flash_gemv.metal",
                                d + "hy4_flash_common.metal", d + "hy4_flash_norm.metal", d + "hy4_flash_rope.metal",
                                d + "hy4_flash_act.metal", d + "hy4_flash_hc.metal", d + "hy4_flash_moe.metal",
@@ -61,7 +62,7 @@ inline std::vector<std::string> hy4_flash_kernel_files() {
                                // feature is on is a file whose gate can pass while it is absent.  These
                                // kernels use plain MSL and simdgroup only - no MetalPerformancePrimitives -
                                // so there is no runtime capability to gate them on.
-                               d + "hy4_flash_vision.metal"};
+                               d + "hy4_flash_vision.metal", d + "hy4_flash_dfly.metal"};
     // The prefill grouped GEMM is the only hy4-flash kernel file that needs Metal 4's MetalPerformancePrimitives (the
     // dense prefill MMA in hy4_flash_mm.metal uses simdgroup_matrix, which needs no framework), and the whole list is
     // compiled as ONE library at Forward::open - so on a runtime without MPP it would take DECODE down with it.
@@ -240,7 +241,7 @@ inline bool xprep_needed(int gguf_type) { return xprep_kind(gguf_type) != kXkRaw
 // indirect grid widths per ordinal for the same reason).  hy4_flash_moe.metal instantiates exactly these tiles.
 inline GemvTile moe_tile(int /*gguf_type*/, uint32_t /*n_in*/) { return {8, 1, 4, 1}; }
 inline GemvTile moe_down_tile(int gguf_type, uint32_t n_in) {
-    return gguf_type == 12 /* Q4_K */ ? GemvTile{8, 2, 4, 1} : moe_tile(gguf_type, n_in);
+    return (gguf_type == 12 /* Q4_K */ || gguf_type == 18 /* IQ3_XXS */) ? GemvTile{8, 2, 4, 1} : moe_tile(gguf_type, n_in);
 }
 inline std::string moe_name(const char* kind, int gguf_type, const GemvTile& t) {
     return std::string("hy4_flash_moe_") + kind + "_" + std::to_string(gguf_type) + "_" + std::to_string(t.lpr) + "_" +

@@ -2,6 +2,7 @@
 #include "own_quant.h"
 
 #include "iq2xxs_grid.h"
+#include "iq3xxs_grid.h"
 
 #include <cmath>
 #include <cstdio>
@@ -22,7 +23,7 @@ struct Geo {
 const Geo kGeo[] = {
     {F32, "f32", 1, 4},     {F16, "f16", 1, 2},       {BF16, "bf16", 1, 2},       {F8_E4M3, "f8_e4m3", 1, 1},
     {Q8_0, "q8_0", 32, 34}, {Q3_K, "q3_K", 256, 110}, {Q4_K, "q4_K", 256, 144},  {Q6_K, "q6_K", 256, 210},
-    {IQ2_XXS, "iq2_xxs", 256, 66},
+    {IQ2_XXS, "iq2_xxs", 256, 66}, {IQ3_XXS, "iq3_xxs", 256, 98},
 };
 
 const Geo* find(int type) {
@@ -132,6 +133,28 @@ void dq_iq2_xxs(const uint8_t* b, float* out) {
     }
 }
 
+// ---- IQ3_XXS: 98 B per 256 weights: d(f16) + qs[64] + scales_and_signs[8 x u32] -------------------------------------
+void dq_iq3_xxs(const uint8_t* b, float* out) {
+    const float d = half_at(b);
+    const uint8_t* qs = b + 2;
+    const uint8_t* ss = b + 66;
+    for (int g = 0; g < 8; ++g) {
+        const uint32_t aux32 = le32(ss + 4 * g);
+        const float db = d * (0.5f + (float) (aux32 >> 28)) * 0.5f;
+        for (int l = 0; l < 4; ++l) {
+            const int s = sign_byte((int) ((aux32 >> (7 * l)) & 127));
+            const uint32_t g0 = kIq3xxsGrid[qs[8 * g + 2 * l]];
+            const uint32_t g1 = kIq3xxsGrid[qs[8 * g + 2 * l + 1]];
+            for (int j = 0; j < 4; ++j) {
+                const float v0 = db * (float) ((g0 >> (8 * j)) & 255u);
+                const float v1 = db * (float) ((g1 >> (8 * j)) & 255u);
+                out[32 * g + 8 * l + j] = ((s >> j) & 1) ? -v0 : v0;
+                out[32 * g + 8 * l + 4 + j] = ((s >> (4 + j)) & 1) ? -v1 : v1;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 size_t block_elems(int type) {
@@ -162,7 +185,7 @@ const char* type_name(int type) {
 
 bool can_dequant(int type) {
     switch (type) {
-        case F32: case F16: case BF16: case Q8_0: case Q3_K: case Q4_K: case Q6_K: case IQ2_XXS: return true;
+        case F32: case F16: case BF16: case Q8_0: case Q3_K: case Q4_K: case Q6_K: case IQ2_XXS: case IQ3_XXS: return true;
         default: return false;
     }
 }
@@ -201,6 +224,7 @@ bool dequant_row_try(int type, const void* bytes, float* out, size_t n, const ch
             case Q6_K: dq_q6_k(b, o); break;
             case Q3_K: dq_q3_k(b, o); break;
             case IQ2_XXS: dq_iq2_xxs(b, o); break;
+            case IQ3_XXS: dq_iq3_xxs(b, o); break;
             default: return fail("no dequantiser for this type");
         }
     }

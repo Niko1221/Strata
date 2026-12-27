@@ -9,6 +9,12 @@
 // Build: HIP files are compiled with `-x hip`; CUDA with `nvcc -x cu` (sources keep their .hip.cpp names).
 #pragma once
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+
 // HY4_COLD_API: 1 when hy4_cpu_experts has set_cold_experts (SSD-backed cold experts)
 #ifndef HY4_COLD_API
 #define HY4_COLD_API 1

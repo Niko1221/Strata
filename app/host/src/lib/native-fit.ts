@@ -6,7 +6,7 @@
  * about 10 GB left for the system; whatever is left is read from the SSD. The same rules setup uses to choose its low-RAM mode
  * (setup.py: low_ram_gpu_gb, LOW_RAM_HEADROOM_GB), so the page and the engine agree.
  */
-export interface FitInput { ram_needed_gb?: number; experts_gb?: number | null; memory_gb?: number; mem_total?: boolean; /** the weight files without the lookup table, when the catalog states them */ fit_gb?: number | null; /** Qwen3.6: its own context rule (below) */ context_fit?: ContextFit | null; /** Tencent Hy4-Flash: the author's rank-cut verdict from the catalog (strata_control/hy4_fit.py) */ qwen4?: { mode: string } | null; /** Qwen4-35B-A3B: the catalog's verdict from qwen4_fit.py (mode short = too little memory) */ hy4?: { mode: string; gguf?: boolean; ram_need_gb?: number; fit?: { level: string; suggest: string | null } } | null; /** Inkling-2-Mini: hardware fit verdict from the catalog (strata_control/inkling_fit.py) */ inkling?: { mode: string } | null; /** inclusionAI Ling-3.2-Air: the memory tier verdict from the catalog (strata_control/ling32_fit.py): tier C reads part of the experts from the SSD */ ling32?: { mode: string } | null; /** NemoChonk-Nano-95B-A7B: nemochonk_fit.py's verdict (mode cross_tier_ssd = part of it is read from the SSD) */ nemochonk?: { mode: string; feasible?: boolean } | null }
+export interface FitInput { ram_needed_gb?: number; experts_gb?: number | null; memory_gb?: number; mem_total?: boolean; /** the weight files without the lookup table, when the catalog states them */ fit_gb?: number | null; /** Qwen3.6: its own context rule (below) */ context_fit?: ContextFit | null; /** Tencent Hy4.1-Flash: SWA ring KV & hardware fit verdict (strata_control/hy4_fit.py, hy4_gguf.py) */ qwen4?: { mode: string } | null; /** Qwen4-35B-A3B: the catalog's verdict from qwen4_fit.py (mode short = too little memory) */ hy4?: { mode: string; gguf?: boolean; ram_need_gb?: number; kv_gb?: number; kv_fp16_gb?: number; vision_mode?: string; fit?: { level: string; suggest: string | null } } | null; /** Inkling-2-Mini: hardware fit verdict from the catalog (strata_control/inkling_fit.py) */ inkling?: { mode: string } | null; /** inclusionAI Ling-3.2-Air: the memory tier verdict from the catalog (strata_control/ling32_fit.py): tier C reads part of the experts from the SSD */ ling32?: { mode: string } | null; /** NemoChonk-Nano-95B-A7B: nemochonk_fit.py's verdict (mode cross_tier_ssd = part of it is read from the SSD) */ nemochonk?: { mode: string; feasible?: boolean } | null }
 export interface FitHardware { ram_gb?: number | null; vram_gb?: number | null }
 export interface Fit {
   /** RAM + VRAM the version needs (the n-gram table not counted). */
@@ -43,6 +43,12 @@ const KV_LAYERS = 13, KV_FACTOR = 1.054;
 export const BASE_CONTEXT = 32768;
 export function cacheGb(context: number, kv = 'int8'): number {
   return (121 + context * KV_LAYERS * (KV_BYTES[String(kv).toLowerCase()] ?? KV_BYTES.int8) * KV_FACTOR / 2 ** 20) / 1024;   // 121 MiB fixed per session
+}
+/** Hy4.1-Flash 30x512 SWA ring KV footprint (GiB): 12 full-history sparse MLA layers + 30 fixed 512-slot SWA rings.
+ *  At 128K (131,072): 1.704 GiB FP16 / 0.994 GiB (< 1.0 GiB) Q8_0 (down from 5.91 GiB without SWA rings). */
+export function hy4SwaKvGib(context: number, kv = 'fp16'): number {
+  const rowB = /^(int8|q8|q8_0)$/i.test(String(kv)) ? 672 : 1152;
+  return Math.round(((12 * context + 30 * 512) * rowB / 2 ** 30) * 1000) / 1000;
 }
 /** Qwen3.6-35B-A3B (its own engine path, #5715): the catalog's figures from strata_control/own_path_fit.py, the rule setup's context menu uses. Its cache
  *  is fp32 for 11 layers, about 2.6x the Flash-Next int8 figure above, and fits a card when the fixed part plus the cache is at most the card's memory.

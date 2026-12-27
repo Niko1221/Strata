@@ -37,6 +37,7 @@ PLAIN = {
     "--kv-resident": "How much of the conversation memory stays in graphics memory.",
     "--vision": "Let the model read pictures.",
     "--vram-reserve-mib": "Graphics memory (in MiB) kept free for other programs.",
+    "--vram-reserve-later-mib": "Graphics memory (in MiB) kept free on later cards of a layer split (default: same as --vram-reserve-mib).",
     "--adapt-every": "How often the engine re-chooses which experts stay in graphics memory.",
     "--pcie-frac": "How much of the link to the graphics card is used for moving experts.",
     "--suffix-draft": "Guess the next words from text already in the conversation.",
@@ -103,6 +104,12 @@ def parse_help(text: str) -> list[Param]:
             current.description += " " + line.strip()
         elif not line.strip():
             current = None
+    # #11256: shipped main `strata` engines (including 0.1.93) parse --vram-reserve-mib and --vram-reserve-later-mib
+    # even though their --help usage block only lists --vram-elastic. Keep them recognized in the Advanced table
+    # until the next engine build documents both flags in usage().
+    if "--vram-elastic" in params:
+        for flag, meta in (("--vram-reserve-mib", "MIB"), ("--vram-reserve-later-mib", "MIB")):
+            params.setdefault(flag, Param(name=flag, kind="flag", metavar=meta, description=PLAIN[flag]))
     for p in params.values():
         p.description = re.sub(r"\s+", " ", p.description).strip()
         p.experimental = bool(_EXPERIMENTAL.search(p.description))
@@ -227,7 +234,8 @@ def flag_list(engine: str | Path | None) -> list[str] | None:
         return None
     try:
         from strata_control import tune_knobs, tuning
-        return tuning.engine_flag_inventory(Path(engine), wanted=tuning.dimension_flags() | tune_knobs.arm_flags())
+        wanted = tuning.dimension_flags() | tune_knobs.arm_flags() | {"--vram-reserve-mib", "--vram-reserve-later-mib"}
+        return tuning.engine_flag_inventory(Path(engine), wanted=wanted)
     except Exception:                                        # noqa: BLE001
         return None
 

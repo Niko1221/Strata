@@ -1,10 +1,13 @@
 """Unit tests for serve/inkling_dialect.py, serve/inkling_kind.py, and frontend Inkling-2-Mini integration."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
@@ -250,6 +253,63 @@ class TestInklingDialect(unittest.TestCase):
         got_ep = inkling_kind.engine_args(cfg_ep, announce=False)
         self.assertEqual(got_ep[got_ep.index("--gpus") + 1], "1,0")
         self.assertNotIn("--layer-split", got_ep)
+
+    def test_layer_split_boundaries_become_layers_per_card_6809(self):
+        # "layer_split" is the first layer of each later GPU; strata-inkling takes the number of layers of every GPU and splits by itself on anything else
+        def start(gpu, split, *extra, backend="cuda", layers="24", **more):
+            cfg = {"arch": "inkling2_loop", "backend": backend, "gpu": list(range(gpu)), "layer_split": split, "drafting": "off",
+                   "args": ["--native", "m.strata", *extra], **more}
+            out = io.StringIO()
+            with mock.patch.object(inkling_kind, "probe", return_value={"layers": layers} if layers else None), contextlib.redirect_stdout(out):
+                a = inkling_kind.engine_args(cfg, "strata-inkling")
+            self.assertLessEqual(a.count("--layer-split"), 1)
+            return a[a.index("--layer-split") + 1] if "--layer-split" in a else None, out.getvalue()
+
+        self.assertEqual(start(2, "12"), ("12,12", ""))
+        self.assertEqual(start(3, "12,18"), ("12,6,6", ""))
+        self.assertEqual(start(3, [12, 18]), ("12,6,6", ""))
+        self.assertEqual(start(2, "12", layers="30"), ("12,18", ""))
+        # setup writes `--gpus N --layer-split auto` into "args": a "layer_split" set later still counts
+        self.assertEqual(start(2, "12", "--gpus", "2", "--layer-split", "auto"), ("12,12", ""))
+        # the person's own flag stays as it is
+        self.assertEqual(start(3, "auto", "--layer-split", "12,6,6"), ("12,6,6", ""))
+        self.assertEqual(start(2, "12", "--layer-split", "16,8"), ("16,8", ""))
+        self.assertEqual(start(2, "12", user_args=["--layer-split", "auto"]), ("auto", ""))
+        # a value that cannot be used is said: past the last layer, no layer count, more cards than the engine splits over, not CUDA
+        for got, want in ((start(2, "24"), "auto"), (start(2, "12", layers=None), "auto"), (start(5, "4,8,12,16"), "auto"),
+                          (start(2, "12", backend="hip"), None)):
+            self.assertEqual(got[0], want)
+            self.assertIn('"layer_split"', got[1])
+        self.assertEqual(start(2, "auto", backend="hip"), (None, ""))
+
+    def test_layer_split_without_an_engine_to_ask_and_a_later_flag_6809(self):
+        cfg = {"arch": "inkling2_loop", "backend": "cuda", "gpu": [0, 1], "layer_split": "12", "drafting": "off", "args": ["--native", "m.strata", "--layer-split", "auto"]}
+        # `strata serve --plan` builds the arguments without an engine: the value is not refused, only not counted yet
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            args = inkling_kind.engine_args(cfg)
+        self.assertEqual(args[args.index("--layer-split") + 1], "auto")
+        self.assertIn("when the server starts", out.getvalue())
+        self.assertNotIn("not used", out.getvalue())
+        # a replica's own "args" come after setup's `--layer-split auto`, and the engine reads the last one
+        with mock.patch.object(inkling_kind, "probe", return_value={"layers": "24"}):
+            args = inkling_kind.engine_args({**cfg, "args": [*cfg["args"], "--layer-split", "16,8"]}, "strata-inkling")
+        self.assertEqual([b for a, b in zip(args, args[1:]) if a == "--layer-split"][-1], "16,8")
+
+    def test_malformed_layer_split_ends_the_start_in_one_line_6809(self):
+        # setup's `--layer-split auto` keeps child_env from checking the value, so the budget warning's engine_args is the first to see it
+        import tempfile
+        from serve import server
+        for more in ({"gpu": [0, 1]}, {"gpu": [0, 1, 2, 3], "replicas": 2}):
+            with self.subTest(more), tempfile.TemporaryDirectory() as d:
+                for name, text in (("vocab.json", '{"a": 0}'), ("merges.txt", ""), ("token_type.json", "[1]")):
+                    (Path(d) / name).write_text(text, encoding="utf-8")
+                cfg = Path(d) / "c.json"
+                cfg.write_text(json.dumps({"arch": "inkling2_loop", "backend": "cuda", "exe": "strata-inkling", "tokenizer": d, "layer_split": "12,12", "drafting": "off",
+                                           "args": ["--native", "m.strata", "--gpus", "2", "--layer-split", "auto"], **more}), encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                    server._main(["--engine", "strata", "--config", str(cfg), "--port", "0"])
+                self.assertIn('[strata] config "layer_split" is the first layer of each later GPU', str(stop.exception))
 
     def test_ram_experts_zero_from_a_full_vram_plan_is_dropped(self):
         # strata-inkling reads --ram-experts-gb 0 as GPU + SSD only: setup's 0.00 for a plan with every expert on the card

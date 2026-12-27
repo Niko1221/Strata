@@ -13,8 +13,12 @@ from pathlib import Path
 ARCH = "hy4flash"
 EXE_PREFIX = "strata-hy4"
 REFERENCE = "component:strata-hy4"
-#: the ids that end a reply besides the tokenizer's eos: <hy_end:opensource> 120025 (config eos_token_id) and <hy_EOT> 120008
-END_TEXTS = ("<｜hy_end:opensource｜>", "<｜hy_EOT｜>")
+#: official model-card sampling & auto-BOS contract (add_bos_token=False prevents shifting Engram n-gram hashes)
+SAMPLING_DEFAULTS = {"temperature": 0.9, "top_p": 1.0, "top_k": -1}
+ADD_BOS_TOKEN = False
+#: the ids that end a reply besides the tokenizer's eos: <hy_end:6124c78e> / <hy_end:opensource> 120025 and <hy_EOT> 120008
+END_TEXTS = ("<｜hy_end:6124c78e｜>", "<｜hy_end:opensource｜>", "<｜hy_EOT｜>")
+END_IDS = frozenset({120025, 120008})
 #: what the engine refuses to do for a request, with the reason a client reads (400 before anything is sent)
 REFUSED = {"logprobs": "logprobs: not supported by the Hy4-Flash engine",
            "logit_bias": "logit_bias: not supported by the Hy4-Flash engine"}
@@ -97,8 +101,14 @@ def probe(exe: str | None, args: list, cfg: dict | None = None, timeout: float =
 
 
 def drafter_args(cfg: dict, info: dict | None = None) -> list[str]:
-    """`--draft dfly2` when the drafter is wanted AND the engine says it has one (`--info`: drafter=dfly2); otherwise nothing: an engine that cannot run it starts without."""
-    return ["--draft", "dfly2"] if wants_drafter(cfg) and (info or {}).get("drafter") == "dfly2" else []
+    """`--draft dfly2.1` or `--draft dfly2` when the drafter is wanted AND the engine says it has one (`--info`: drafter=dfly2|dfly2.1);
+    explicit `--draft off` when drafting is explicitly disabled on a drafter-capable engine so an engine defaulting to drafting ON stays off."""
+    drafter = (info or {}).get("drafter")
+    if drafter not in ("dfly2", "dfly2.1"):
+        return []
+    if not wants_drafter(cfg):
+        return ["--draft", "off"]
+    return ["--draft", drafter]
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
@@ -141,18 +151,28 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if "--session-reuse" not in args:            # the engine keeps the longest common prefix of a conversation: on unless the config says 0
         args += ["--session-reuse", "1"]
     wants_images = "--vision" in args
-    need_draft = "--draft" not in args and wants_drafter(cfg)
-    info = probe(exe, args, cfg) if (exe and (wants_images or need_draft)) else None
-    if need_draft:
+    has_draft_flag = "--draft" in args
+    want_draft = wants_drafter(cfg)
+    info = probe(exe, args, cfg) if (exe and (wants_images or not has_draft_flag)) else None
+    if not has_draft_flag:
         add = drafter_args(cfg, info)
         args += add
-        if not add and announce:
+        if want_draft and not add and announce:
             print(f"[strata] {NO_DRAFTER_NOTE}", flush=True)
     if wants_images and (info or {}).get("images") != "1":
         at = args.index("--vision")
         del args[at:at + 2]                      # --vision <Vision shard>
+        if "--vision-mode" in args:
+            vm_at = args.index("--vision-mode")
+            del args[vm_at:vm_at + 2]
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
+    elif wants_images and "--vision-mode" not in args:
+        vmode = str(cfg.get("vision_mode") or "").strip().lower()
+        if vmode in ("cpu", "gpu"):
+            args += ["--vision-mode", vmode]
+    # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
+    args = [a for a in args if a != "--prompt-cache-spread"]
     return args
 
 

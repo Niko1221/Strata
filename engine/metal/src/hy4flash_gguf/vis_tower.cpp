@@ -1,9 +1,12 @@
 // engine/metal/src/hy4flash_gguf/vis_tower.cpp - see vis_tower.h.
 #include "vis_tower.h"
+#include "own_quant.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
+#include <thread>
 
 namespace strata::hy4_flash {
 namespace {
@@ -114,6 +117,8 @@ std::string VisionTower::need(mtl::Context& cx, mtl::Buffer& b, int64_t floats, 
 std::string VisionTower::open(mtl::Context& cx, const VisionShard& s, int lib) {
     geo_ = s.geo;
     lib_ = lib;
+    cpu_only_ = s.cpu_only;
+    if (cpu_only_) return {};   // CPU-only vision mode: 0 Metal pipelines and 0 GPU buffers
 
     patchify_ = cx.pipeline(lib, "hy4_flash_vis_patchify");
     posemb_ = cx.pipeline(lib, "hy4_flash_vis_posemb");
@@ -163,6 +168,7 @@ void VisionTower::close(mtl::Context& cx) {
 std::string VisionTower::encode(mtl::Context& cx, const VisionShard& s, const uint8_t* rgb, int32_t h,
                                 int32_t w, std::vector<float>& out, const StageSink& sink) {
     if (!s.loaded()) return "the vision shard is not open";
+    if (cpu_only_ || s.cpu_only) return encode_cpu(s, rgb, h, w, out, sink);
     if (const std::string why = check_picture_size(geo_, h, w, geo_.max_pixels); !why.empty()) return why;
 
     const PictureGrid g = picture_grid(geo_, h, w);
@@ -352,6 +358,233 @@ std::string VisionTower::encode(mtl::Context& cx, const VisionShard& s, const ui
     }
     cx.run_graph(ds);
     out.assign(out_.as<float>(), out_.as<float>() + g.rows * OD);
+    return {};
+}
+
+namespace {
+
+inline void cpu_parallel_for(int64_t n, const std::function<void(int64_t, int64_t)>& fn) {
+    const int64_t hw = std::max<int64_t>(1, (int64_t) std::thread::hardware_concurrency());
+    const int64_t nt = std::min<int64_t>(hw, n);
+    if (nt <= 1) { fn(0, n); return; }
+    std::vector<std::thread> th;
+    th.reserve((size_t) nt);
+    for (int64_t t = 0; t < nt; ++t) {
+        const int64_t a = t * n / nt, b = (t + 1) * n / nt;
+        th.emplace_back([&, a, b] { fn(a, b); });
+    }
+    for (auto& x : th) x.join();
+}
+
+// Y[m, n_out] = X[m, n_in] @ W[n_out, n_in]^T + bias[n_out] (W is BF16 or F32)
+void cpu_linear(const float* x, const VisionShard& s, const std::string& wname, const std::string& bname,
+                float* y, int64_t M, int64_t K, int64_t N) {
+    const gguf::Tensor* tw = s.find(wname);
+    const void* wp = s.cpu_ptr(wname);
+    const float* bp = (const float*) s.cpu_ptr(bname);
+    const bool is_bf16 = tw != nullptr && tw->type == hy4q::BF16;
+    cpu_parallel_for(M, [&](int64_t r0, int64_t r1) {
+        for (int64_t m = r0; m < r1; ++m) {
+            const float* xm = x + m * K;
+            float* ym = y + m * N;
+            for (int64_t o = 0; o < N; ++o) {
+                float acc = bp != nullptr ? bp[o] : 0.0f;
+                if (is_bf16) {
+                    const uint16_t* wo = (const uint16_t*) wp + o * K;
+                    for (int64_t k = 0; k < K; ++k) acc += xm[k] * hy4q::bf16_to_f32(wo[k]);
+                } else {
+                    const float* wo = (const float*) wp + o * K;
+                    for (int64_t k = 0; k < K; ++k) acc += xm[k] * wo[k];
+                }
+                ym[o] = acc;
+            }
+        }
+    });
+}
+
+inline float cpu_gelu_tanh(float x) {
+    const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
+    return 0.5f * x * (1.0f + std::tanh(std::clamp(inner, -10.0f, 10.0f)));
+}
+
+inline float cpu_gelu_erf(float x) {
+    return 0.5f * x * (1.0f + std::erff(x * 0.7071067811865476f));
+}
+
+}  // namespace
+
+std::string VisionTower::encode_cpu(const VisionShard& s, const uint8_t* rgb, int32_t h, int32_t w,
+                                    std::vector<float>& out, const StageSink& sink) {
+    if (!s.loaded()) return "the vision shard is not open";
+    const VisionGeometry& vg = s.geo;
+    if (const std::string why = check_picture_size(vg, h, w, vg.max_pixels); !why.empty()) return why;
+
+    const PictureGrid g = picture_grid(vg, h, w);
+    const int64_t D = vg.hidden, HD = vg.head_dim, FF = vg.ffn, OD = vg.out_hidden;
+    const int64_t P = vg.patch, PK = 3 * P * P, M = vg.merge, CD = D * M * M;
+
+    // 1) Patchify
+    std::vector<float> px((size_t) (g.n * PK));
+    cpu_parallel_for(g.n, [&](int64_t p0, int64_t p1) {
+        for (int64_t p = p0; p < p1; ++p) {
+            const int64_t py = p / g.gw, pxx = p % g.gw;
+            float* dst = px.data() + p * PK;
+            for (int64_t e = 0; e < PK; ++e) {
+                const int64_t c = e / (P * P), r = e % (P * P), dy = r / P, dx = r % P;
+                const size_t src = (size_t) (((py * P + dy) * w + (pxx * P + dx)) * 3 + c);
+                const float v = (float) rgb[src] * (1.0f / 255.0f);
+                dst[e] = (v - 0.5f) / 0.5f;
+            }
+        }
+    });
+
+    // 2) Patch linear + bilinear position embedding
+    std::vector<float> x((size_t) (g.n * D));
+    cpu_linear(px.data(), s, "v.patch_embd.weight", "v.patch_embd.bias", x.data(), g.n, PK, D);
+    {
+        const float* grid = (const float*) s.cpu_ptr("v.position_embd.weight");
+        const int edge = vg.pos_edge;
+        const float inv_sy = (float) ((double) edge / ((double) g.gh + 0.1));
+        const float inv_sx = (float) ((double) edge / ((double) g.gw + 0.1));
+        cpu_parallel_for(g.n, [&](int64_t p0, int64_t p1) {
+            for (int64_t p = p0; p < p1; ++p) {
+                const int y = (int) (p / g.gw), xx = (int) (p % g.gw);
+                const float fy = ((float) y + 0.5f) * inv_sy - 0.5f;
+                const float fx = ((float) xx + 0.5f) * inv_sx - 0.5f;
+                int y0 = (int) std::floor(fy), x0 = (int) std::floor(fx);
+                const int y1 = std::clamp(y0 + 1, 0, edge - 1), x1 = std::clamp(x0 + 1, 0, edge - 1);
+                y0 = std::clamp(y0, 0, edge - 1);
+                x0 = std::clamp(x0, 0, edge - 1);
+                const float wy = std::clamp(fy - (float) y0, 0.0f, 1.0f);
+                const float wx = std::clamp(fx - (float) x0, 0.0f, 1.0f);
+                const float* r00 = grid + (size_t) (y0 * edge + x0) * (size_t) D;
+                const float* r01 = grid + (size_t) (y0 * edge + x1) * (size_t) D;
+                const float* r10 = grid + (size_t) (y1 * edge + x0) * (size_t) D;
+                const float* r11 = grid + (size_t) (y1 * edge + x1) * (size_t) D;
+                float* dst = x.data() + p * D;
+                for (int64_t c = 0; c < D; ++c)
+                    dst[c] += (1.0f - wy) * ((1.0f - wx) * r00[c] + wx * r01[c]) +
+                              wy * ((1.0f - wx) * r10[c] + wx * r11[c]);
+            }
+        });
+    }
+    if (sink) sink("emb0", x.data(), g.n, D);
+
+    // 3) 27 SigLIP2 encoder blocks
+    std::vector<float> t((size_t) (g.n * D)), q((size_t) (g.n * D)), k((size_t) (g.n * D)), v((size_t) (g.n * D));
+    std::vector<float> f((size_t) (g.n * FF));
+    const float scale = 1.0f / std::sqrt((float) HD);
+
+    auto cpu_ln = [&](const float* in, const std::string& wn, const std::string& bn, float* dst) {
+        const float* wt = (const float*) s.cpu_ptr(wn);
+        const float* bi = (const float*) s.cpu_ptr(bn);
+        cpu_parallel_for(g.n, [&](int64_t r0, int64_t r1) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const float* xr = in + r * D;
+                float* yr = dst + r * D;
+                float sm = 0.0f;
+                for (int64_t i = 0; i < D; ++i) sm += xr[i];
+                const float mean = sm / (float) D;
+                float var = 0.0f;
+                for (int64_t i = 0; i < D; ++i) { const float d = xr[i] - mean; var += d * d; }
+                const float inv = 1.0f / std::sqrt(var / (float) D + vg.eps);
+                for (int64_t i = 0; i < D; ++i) yr[i] = (xr[i] - mean) * inv * wt[i] + bi[i];
+            }
+        });
+    };
+
+    for (int32_t l = 0; l < vg.layers; ++l) {
+        const std::string p = "v.blk." + std::to_string(l) + ".";
+        cpu_ln(x.data(), p + "ln1.weight", p + "ln1.bias", t.data());
+        cpu_linear(t.data(), s, p + "attn_q.weight", p + "attn_q.bias", q.data(), g.n, D, D);
+        cpu_linear(t.data(), s, p + "attn_k.weight", p + "attn_k.bias", k.data(), g.n, D, D);
+        cpu_linear(t.data(), s, p + "attn_v.weight", p + "attn_v.bias", v.data(), g.n, D, D);
+
+        // Full bidirectional MHSA
+        cpu_parallel_for(g.n, [&](int64_t qi0, int64_t qi1) {
+            std::vector<float> sc((size_t) g.n);
+            for (int64_t qi = qi0; qi < qi1; ++qi) {
+                for (int32_t hd = 0; hd < vg.heads; ++hd) {
+                    const float* qr = q.data() + qi * D + (int64_t) hd * HD;
+                    float mx = -INFINITY;
+                    for (int64_t kj = 0; kj < g.n; ++kj) {
+                        const float* kr = k.data() + kj * D + (int64_t) hd * HD;
+                        float dot = 0.0f;
+                        for (int64_t d = 0; d < HD; ++d) dot += qr[d] * kr[d];
+                        const float sv = dot * scale;
+                        sc[(size_t) kj] = sv;
+                        if (sv > mx) mx = sv;
+                    }
+                    float sm = 0.0f;
+                    for (int64_t kj = 0; kj < g.n; ++kj) {
+                        const float e = std::exp(sc[(size_t) kj] - mx);
+                        sc[(size_t) kj] = e;
+                        sm += e;
+                    }
+                    const float inv = 1.0f / sm;
+                    float* orow = t.data() + qi * D + (int64_t) hd * HD;
+                    std::memset(orow, 0, sizeof(float) * (size_t) HD);
+                    for (int64_t kj = 0; kj < g.n; ++kj) {
+                        const float pw = sc[(size_t) kj] * inv;
+                        const float* vr = v.data() + kj * D + (int64_t) hd * HD;
+                        for (int64_t d = 0; d < HD; ++d) orow[d] += pw * vr[d];
+                    }
+                }
+            }
+        });
+        cpu_linear(t.data(), s, p + "attn_out.weight", p + "attn_out.bias", q.data(), g.n, D, D);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += q[i];
+
+        cpu_ln(x.data(), p + "ln2.weight", p + "ln2.bias", t.data());
+        cpu_linear(t.data(), s, p + "ffn_up.weight", p + "ffn_up.bias", f.data(), g.n, D, FF);
+        for (float& fv : f) fv = cpu_gelu_tanh(fv);
+        cpu_linear(f.data(), s, p + "ffn_down.weight", p + "ffn_down.bias", q.data(), g.n, FF, D);
+        for (size_t i = 0; i < x.size(); ++i) x[i] += q[i];
+        if (sink) sink("L" + std::to_string(l), x.data(), g.n, D);
+    }
+
+    // 4) Projector: RMSNorm -> 2x2 merge -> mm.0 + GELU_erf -> mm.2 -> newline rows
+    {
+        const float* wt = (const float*) s.cpu_ptr("mm.pre_norm.weight");
+        cpu_parallel_for(g.n, [&](int64_t r0, int64_t r1) {
+            for (int64_t r = r0; r < r1; ++r) {
+                const float* xr = x.data() + r * D;
+                float* yr = t.data() + r * D;
+                float s2 = 0.0f;
+                for (int64_t i = 0; i < D; ++i) s2 += xr[i] * xr[i];
+                const float inv = 1.0f / std::sqrt(s2 / (float) D + vg.eps);
+                for (int64_t i = 0; i < D; ++i) yr[i] = xr[i] * inv * wt[i];
+            }
+        });
+    }
+    if (sink) sink("pre_norm", t.data(), g.n, D);
+
+    std::vector<float> cell((size_t) (g.cells * CD));
+    for (int64_t c = 0; c < g.cells; ++c) {
+        const int64_t cy = c / g.ow, cx_ = c % g.ow;
+        float* dst = cell.data() + c * CD;
+        for (int64_t e = 0; e < CD; ++e) {
+            const int64_t ch = e / (M * M), rem = e % (M * M), dy = rem / M, dx = rem % M;
+            dst[e] = t[(size_t) (((cy * M + dy) * g.gw + (cx_ * M + dx)) * D + ch)];
+        }
+    }
+    std::vector<float> mid((size_t) (g.cells * CD));
+    cpu_linear(cell.data(), s, "mm.0.weight", "mm.0.bias", mid.data(), g.cells, CD, CD);
+    for (float& mv : mid) mv = cpu_gelu_erf(mv);
+    if (sink) sink("mm0", mid.data(), g.cells, CD);
+
+    std::vector<float> co((size_t) (g.cells * OD));
+    cpu_linear(mid.data(), s, "mm.2.weight", "mm.2.bias", co.data(), g.cells, CD, OD);
+    if (sink) sink("mm2", co.data(), g.cells, OD);
+
+    const float* nl = (const float*) s.cpu_ptr("v.image_newline");
+    out.resize((size_t) (g.rows * OD));
+    for (int64_t r = 0; r < g.rows; ++r) {
+        const int64_t ry = r / (g.ow + 1), rx = r % (g.ow + 1);
+        float* dst = out.data() + r * OD;
+        if (rx == g.ow) std::memcpy(dst, nl, sizeof(float) * (size_t) OD);
+        else std::memcpy(dst, co.data() + (ry * g.ow + rx) * OD, sizeof(float) * (size_t) OD);
+    }
     return {};
 }
 

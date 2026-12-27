@@ -85,6 +85,12 @@ def check_folder(root, expect_files=0, expect_exe="", glibc_max="", floors=None,
             if found > floor:
                 bad.append("%s needs GLIBC_%d.%d, above the floor %s" % (rel, found[0], found[1], gmax))
         info.append("GLIBC max needed by the ELF files of this package: %d.%d (floor %s)" % (worst[0], worst[1], gmax))
+    if plat in ("windows-x86_64", "linux-x86_64") and man.get("backend") == "sycl" and man.get("shape") == "q4_lite":
+        archs = [str(a) for a in (man.get("archs") or [])]
+        if "spir64" not in archs and "intel-arc" not in archs:
+            missing_bmg = [a for a in ("bmg-g31", "bmg-g21") if a not in archs]
+            if missing_bmg:
+                bad.append("%s sycl q4_lite package archs %s missing %s (build with --aot bmg-g31,bmg-g21)" % (plat, archs, ", ".join(missing_bmg)))
     ent = man.get("entrypoint")
     ent_sha = sha(os.path.join(root, ent)) if ent and os.path.isfile(os.path.join(root, ent)) else "-"
     info.append("PKG-SHA manifest %s  entrypoint %s %s" % (sha(man_path), ent, ent_sha))

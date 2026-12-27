@@ -47,5 +47,6 @@
  "et46": "O motor instalado está danificado (falta um arquivo ou ele foi alterado), por isso não foi iniciado.",
  "et47": "Abra Configurações, Sobre e clique em Atualizar motor: o Strata baixa uma cópia limpa do seu feed assinado, verifica e substitui a danificada. Seus modelos e configurações são mantidos.",
  "et48": "O fragmento da tabela de palavras deste modelo (per_layer_token_embd.weight) está salvo em um formato que o motor não consegue ler.",
- "et49": "Abra os detalhes para ver o formato e os que o motor aceita, e use para essa tabela um fragmento do modelo em um desses formatos (o oficial funciona)."
+ "et49": "Abra os detalhes para ver o formato e os que o motor aceita, e use para essa tabela um fragmento do modelo em um desses formatos (o oficial funciona).",
+ "et50": "Padrão da família"
 }
