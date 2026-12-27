@@ -308,7 +308,7 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
         if (ncx_forbidden_special(id)) return -1e30f;
         const float v = lg[(size_t)id];
         return std::isfinite(v) ? v : -1e30f;
-    };}, {
+    };
     std::vector<int> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
     std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return safe_lg(a) > safe_lg(b); });
@@ -333,12 +333,10 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
 
 static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     {  // Drop unnamed <SPECIAL_n> placeholders before any sampling math.
-        int first_allowed = -1;
-        for (int i = 0; i < cnt; ++i) if (!ncx_forbidden_special(cands[i].id)) { first_allowed = cands[i].id; break; }
         int w = 0;
         for (int r = 0; r < cnt; ++r) if (!ncx_forbidden_special(cands[r].id)) cands[w++] = cands[r];
         cnt = w;
-        if (cnt == 0) return first_allowed >= 0 ? first_allowed : 0;
+        if (cnt == 0) return -1;  // every surviving candidate was a placeholder: caller must fall back to the full row
     }
     const int NC = 512;
     const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
@@ -410,7 +408,10 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         if (cnt > 0 && cnt <= MAX_CAND) {
             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
-            return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+            int picked = ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+            if (picked >= 0) return picked;
+            // All surviving candidates were placeholders: fall through to the
+            // full-row host sampler below (it masks forbidden ids itself).
         }
     }
     CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
@@ -476,7 +477,10 @@ struct NcxBatchSampler {
             const int cnt = (int)h_cnt[r];
             h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
             if (cnt > 0 && cnt <= FAST_CAND) {
-                return ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+                int picked = ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+                if (picked >= 0) return picked;
+                // All surviving candidates were placeholders: fall back to the
+                // single-row path, which re-filters the full row.
             }
         }
         return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
