@@ -2,25 +2,23 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { tr } from '../lib/i18n';
 import { api } from '../lib/client';
 import { useNative } from '../lib/native';
-import { startSeamlessUpdate } from '../lib/start-update';
+import { openUpdateReview } from '../lib/start-update';
 import { resumeAfterUpdate } from '../lib/agent-pause';
 import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions, useLastUpdateCheck, useStrataUpdateWaiting } from '../lib/update-check';
 import { pushToast } from '../lib/store';
 import { plainFailureText } from '../lib/plain-errors';
 import { Icon } from './ui';
 
-/**
- * Minimal one-click update button in the left sidebar footer.
- *
- * Shows a clean icon + text button when an update is waiting (`Update available`). Clicking starts
- * downloading in the background while the loaded model and open chat continue normally; once ready,
- * the host snapshots the loaded model configuration, pauses agents, unloads the model, installs the
- * update, restarts Strata, and restores the exact model configuration and open chat/window.
- */
+/** First click always opens the shared review, including while scheduled. */
 export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
   const [paused, setPaused] = useState(false);
   const [pausing, setPausing] = useState(false);
-  const [starting, setStarting] = useState(false);
+  const [stage, setStage] = useState('');
+  useEffect(() => {
+    const change = (e: Event) => setStage((e as CustomEvent<string>).detail);
+    window.addEventListener('strata:update-stage', change);
+    return () => window.removeEventListener('strata:update-stage', change);
+  }, []);
   const watchedJobId = useRef<string | null>(null);
   const updateWaiting = useStrataUpdateWaiting();
   const installedVersions = useInstalledVersions();
@@ -63,26 +61,13 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     }
   }, [native?.jobs, installedVersions]);
 
-  if (!paused && !updateWaiting && !runningJob && !starting) return null;
+  if (!paused && !updateWaiting && !runningJob && !stage) return null;
 
-  const busy = starting || !!runningJob;
+  const busy = !!runningJob;
   const pct = typeof runningJob?.result?.install?.download?.percent === 'number'
     ? Math.max(0, Math.min(100, Math.round(runningJob.result.install.download.percent)))
     : null;
   const applying = runningJob?.step === 'applying' || /pausing|applying|reloading|restart/i.test(runningJob?.summary ?? '');
-
-  const startUpdate = async () => {
-    if (busy) return;
-    setStarting(true);
-    try {
-      const job = await startSeamlessUpdate();
-      if (job?.id) watchedJobId.current = job.id;
-    } catch (err) {
-      pushToast('error', plainFailureText(err instanceof Error ? err.message : String(err)).message);
-    } finally {
-      setStarting(false);
-    }
-  };
 
   const handleResume = async () => {
     setPausing(true);
@@ -93,14 +78,14 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
     }
   };
 
-  const isResumeOnly = paused && !busy && !updateWaiting;
+  const isResumeOnly = paused && !busy && !updateWaiting && !stage;
   const rawNextVersion = !isResumeOnly
     ? (lastCheck?.strata?.status === 'available' ? lastCheck.strata.latestVersion : null) ?? (appUpdateOffer || null)
     : null;
   const versionBadge = rawNextVersion ? `v${String(rawNextVersion).replace(/^v/i, '')}` : null;
   const label = busy
     ? (applying ? tr('Applying update…') : tr('Downloading…'))
-    : tr(isResumeOnly ? 'Resume agents' : 'Update available');
+    : stage || tr(isResumeOnly ? 'Resume agents' : 'Update available');
   const title = isResumeOnly
     ? tr('Let the paused agents work again')
     : (busy && pct !== null ? `${label} ${pct}%` : versionBadge ? `${label} (${versionBadge})` : label);
@@ -117,7 +102,7 @@ export function SidebarUpdateCard({ collapsed }: { collapsed: boolean }) {
       aria-busy={busy || pausing || undefined}
       title={title}
       aria-label={collapsed ? title : undefined}
-      onClick={isResumeOnly ? () => void handleResume() : () => void startUpdate()}
+      onClick={isResumeOnly ? () => void handleResume() : openUpdateReview}
     >
       <span className="nav-update-btn__icon" aria-hidden="true">
         <Icon name={busy || isResumeOnly ? 'refresh' : 'download'} size={collapsed ? 17 : 14} className={busy ? 'nav-update-btn__spin' : 'nav-update-btn__glyph'}/>

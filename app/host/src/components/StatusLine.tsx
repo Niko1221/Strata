@@ -1,93 +1,29 @@
-import { useEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
-import { activeStatusWords, formatTurnElapsed, isPlayful, useLiveStatus } from '../lib/live-status';
-import { useNative } from '../lib/native';
+import { formatTurnElapsed, statusWords } from '../lib/live-status';
+import { useStore } from '../lib/store';
+import { formatPrompt, formatSpeed, useChatReadout } from './TelemetryPopover';
 
-/**
- * The line under the newest message while the model works: a live pulse, what stage/action it is doing now,
- * active generation speed, elapsed duration, and token count — plus an amber stall cue if engine & stream sit idle >45s.
- */
-export function StatusLine({
-  sessionId,
-  startedAt,
-  tokens,
-  tps,
-  stageTitle,
-  completedStages,
-  hasContent,
-  hasReasoning,
-}: {
-  sessionId: string | null;
-  startedAt: number;
-  tokens?: number;
-  tps?: number;
-  stageTitle?: string | null;
-  completedStages?: number;
-  hasContent?: boolean;
-  hasReasoning?: boolean;
-}) {
-  const frame = useLiveStatus(sessionId);
-  const engineSnap = useNative(n => {
-    const inst = n?.instances?.find(i => i.id === n.defaultId && i.status === 'ready')
-      ?? n?.instances?.find(i => i.status === 'ready');
-    if (!inst) return '';
-    const live = inst.metrics?.live as { state?: string; tps?: number; predicted_per_second?: number; prompt_per_second?: number } | undefined;
-    const phase = live?.state ?? inst.phase ?? 'idle';
-    const speed = Number(live?.tps ?? live?.predicted_per_second ?? live?.prompt_per_second ?? 0) || 0;
-    return `${phase}|${speed > 0 ? speed.toFixed(1) : ''}`;
-  });
-  const [enginePhase, engineSpeedRaw] = engineSnap ? engineSnap.split('|') : ['', ''];
-  const engineSpeed = engineSpeedRaw ? Number(engineSpeedRaw) : null;
-
-  const [now, setNow] = useState(() => Date.now());
-  const [rotation, setRotation] = useState(0);
-  const lastActivityRef = useRef<number>(Date.now());
-  const count = frame?.tokens ?? tokens;
-
-  useEffect(() => {
-    lastActivityRef.current = Date.now();
-  }, [frame?.seq, frame?.receivedAt, count, tps, engineSnap]);
-
-  useEffect(() => {
-    if (!frame) return;
-    const tick = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(tick);
-  }, [!!frame]);
-
-  const playful = !!frame && isPlayful(frame);
-  useEffect(() => {
-    if (!playful) return;
-    const spin = setInterval(() => setRotation(r => r + 1), 3500);
-    return () => clearInterval(spin);
-  }, [playful]);
-
-  if (!frame) return null;
-
-  const silentSec = Math.floor(Math.max(0, now - lastActivityRef.current) / 1000);
-  const stalled = frame.phase === 'waiting' && (!enginePhase || enginePhase === 'idle') && silentSec >= 45;
-  const shownTps: number | null = !stalled
-    ? (typeof tps === 'number' && tps > 0 ? tps : engineSpeed && engineSpeed > 0 ? engineSpeed : null)
-    : null;
-  const effectivePhase = (frame.phase === 'answering' && hasContent === false && hasReasoning) ? 'thinking' : frame.phase;
-  const label = activeStatusWords(frame, rotation, {
-    stageTitle,
-    completedStages,
-    enginePhase: enginePhase || null,
-    tps: shownTps,
-    stalledSec: stalled ? silentSec : 0,
-    hasContent,
-    hasReasoning,
-  });
-
+/** A quiet line during generation. Cumulative counts live in Performance. */
+export function StatusLine({ sessionId, requestId, showingDraft = false }: { sessionId: string | null; requestId?: string; showingDraft?: boolean }) {
+  const session = useStore(s => s.sessions.find(chat => chat.id === sessionId) ?? null);
+  const { last, m, frame, stalled, status, now } = useChatReadout(session);
+  if (!last?.streaming || last.requestId !== requestId) return null;
+  const startedAt = Date.parse(last.at) || now;
+  const draftHasLabel = showingDraft && frame?.code === 'preparing-tool' && !!frame.args?.target &&
+    last.drafts?.some(d => d.target === frame.args?.target && d.name === frame.args?.tool);
+  const metricsOnly = !stalled && (draftHasLabel || (last.content.trim() && frame?.phase === 'answering'));
+  const label = status === 'Reading prompt' ? tr('Reading your message…')
+    : status === 'Working' ? tr('Waiting for the model…')
+    : frame && (status === 'Thinking' || status === 'Writing') ? statusWords(frame) : tr(status);
+  const speed = status === 'Reading prompt' && m.promptSpeed ? formatPrompt(m.promptSpeed) + ' ppts'
+    : m.speed ? (m.speedEstimated ? '≈' : '') + formatSpeed(m.speed) + ' tok/s' : '';
+  if (metricsOnly && !speed && !last.content && now - startedAt < 3000) return null;
   return (
-    <div className="live-status" data-phase={effectivePhase} data-stalled={stalled ? 'true' : undefined} aria-live="off">
-      <span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
-      <span className="live-status__verb" key={playful ? rotation : frame.code + String(frame.args?.target ?? '') + (stalled ? ':stalled' : '')} title={label}>{label}</span>
-      {shownTps && (frame.phase === 'thinking' || frame.phase === 'preparing' || frame.phase === 'answering' || enginePhase === 'prompt' || enginePhase === 'generating')
-        ? <span className="live-status__speed">{shownTps.toFixed(1)} tok/s</span>
-        : null}
-      <span className="live-status__time">{formatTurnElapsed(startedAt, now)}</span>
-      <span className="live-status__tokens">{count ? tr('{0} tokens', [count.toLocaleString()]) : ''}</span>
+    <div className="live-status" data-phase={frame?.phase ?? 'waiting'} data-stalled={stalled || undefined} aria-live="off">
+      {!metricsOnly && <><span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
+        <span className="live-status__verb" role="status" title={label}>{label}</span></>}
+      {speed && <span className="live-status__speed live-status__tokens" dir="ltr">{speed}</span>}
+      {(last.content || now - startedAt >= 3000) && <span className="live-status__time">{formatTurnElapsed(startedAt, now)}</span>}
     </div>
   );
 }

@@ -13,29 +13,7 @@ let patterns:PatternEntry[]|null=null;
 let englishLoading:Promise<void>|null=null;
 function ensureEnglish():Promise<void>{
  if(english)return Promise.resolve();
- englishLoading??=Promise.all([
-  import('../locales/en.json').then(m=>m.default),
-  import('../locales/tune-en.json').then(m=>m.default),
-  import('../locales/tools-en.json').then(m=>m.default),
-  import('../locales/fix-en.json').then(m=>m.default),
-  import('../locales/gh-en.json').then(m=>m.default),
-  import('../locales/ui-en.json').then(m=>m.default),
-  import('../locales/engine-en.json').then(m=>m.default),
-  import('../locales/pick-en.json').then(m=>m.default),
-  import('../locales/df2-en.json').then(m=>m.default),
-  import('../locales/upd-en.json').then(m=>m.default),
-  import('../locales/r3-en.json').then(m=>m.default),
-  import('../locales/pic-en.json').then(m=>m.default),
-  import('../locales/gui-en.json').then(m=>m.default),
-  import('../locales/sav-en.json').then(m=>m.default),
-  import('../locales/net-en.json').then(m=>m.default),
-  import('../locales/dmg-en.json').then(m=>m.default),
-  import('../locales/guic-en.json').then(m=>m.default),
-  import('../locales/fixa-en.json').then(m=>m.default),
-  import('../locales/gtui-en.json').then(m=>m.default),
-  import('../locales/files-en.json').then(m=>m.default),
- ]).then(([en,tune_en,tools_en,fix_en,gh_en,ui_en,engine_en,pick_en,df2_en,upd_en,r3_en,pic_en,gui_en,sav_en,net_en,dmg_en,guic_en,fixa_en,gtui_en,files_en])=>{
-  const merged:Catalog={...en,...tune_en,...tools_en,...fix_en,...gh_en,...ui_en,...engine_en,...pick_en,...df2_en,...upd_en,...r3_en,...pic_en,...gui_en,...sav_en,...net_en,...dmg_en,...guic_en,...fixa_en,...gtui_en,...files_en};
+ englishLoading??=import('./catalog-en').then(({default:merged})=>{
   english=merged;
   ids=new Map(Object.entries(merged).map(([id,value])=>[decode(value),id]));
   patterns=Object.entries(merged).filter(([,value])=>/\{\d+\}/.test(value)).map(([id,value])=>{

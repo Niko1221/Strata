@@ -25,12 +25,23 @@ export interface InstalledEngine {
   why_args?: string[];
   can_use: boolean;
   can_delete: boolean;
-  blocked_code?: 'active' | 'running' | null;
+  blocked_code?: 'active' | 'running' | 'protected' | null;
+  identity?: string;
+  pinned?: boolean;
+  fallback?: boolean;
+  previous?: boolean;
+  protected?: boolean;
+  signed?: boolean;
+  other_card?: boolean;
+  test?: { mode: string; at: string; model?: string };
   build_id?: string;
   path?: string;
   root?: string;
 }
-export interface EngineGroup { family: EngineFamily; /** a model shape's engine: its shape (q4_lite) */ shape?: string; /** null for a shape: the page names it (engineGroupTitle) */ title: string | null; engines: InstalledEngine[] }
+export interface EngineGroup {
+  revision?: string;
+  models?: {id: string; name: string; ready: boolean}[];
+  family: EngineFamily; /** a model shape's engine: its shape (q4_lite) */ shape?: string; /** null for a shape: the page names it (engineGroupTitle) */ title: string | null; engines: InstalledEngine[] }
 
 /** The plain name of a model shape's engine when the catalog has no title for it (mirrors strata_control/shape_engine.py PROGRAM_TITLES). */
 const SHAPE_NAMES: Record<string, string> = { q4_lite: 'Qwen4-35B-A3B' };
@@ -49,7 +60,11 @@ export function engineGroupTitle(group: EngineGroup, catalogFamilies: readonly {
   const own = SHAPE_NAMES[shape];
   return own && !(group.engines.length > 0 && group.engines.every(e => e.backend === 'hip')) ? own : shape;
 }
-export interface EngineList { available: boolean; families: EngineGroup[]; total_bytes: number }
+export interface EngineOffer { family: EngineFamily; version: string; bytes: number; identity: string; retry: boolean }
+export interface EngineList {
+  available: boolean; policy_version?: number; comparison?: boolean; families: EngineGroup[]; total_bytes: number;
+  busy?: boolean; queued?: { id: string; version: string }; notice?: string; offers?: EngineOffer[];
+}
 
 /** The make of graphics card an engine is built for, in the words a person knows. */
 export const engineMake = (backend: string): string => ({ cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel', metal: 'Apple', cpu: 'CPU' } as Record<string, string>)[backend] ?? backend;

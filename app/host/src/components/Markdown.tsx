@@ -8,11 +8,11 @@ import { codePreview } from '../lib/code-preview';
 import { codeLanguageLabel } from '../lib/code-language';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { SyntaxCode } from './SyntaxCode';
-import { Icon } from './ui';
+import { Dialog, Icon, IconBtn } from './ui';
 import { MathView } from './MathView';
 import { displayBlock, hasMath, splitMath } from '../lib/math';
 import { imagePlan } from '../lib/markdown-images';
-import { splitLinks } from '../lib/autolink';
+import { inlineParts, splitLinks } from '../lib/autolink';
 import { closesFence, openFence, type MarkdownFence } from '../lib/markdown-fence';
 const FILE_BADGES: Record<string, string> = {
     ts: 'TS', tsx: 'TS', mts: 'TS', cts: 'TS',
@@ -103,7 +103,7 @@ function renderInlineCode(code: string, key: number | string, handlers?: FileCli
     return <code key={key} className="md-code">{code}</code>;
 }
 function inlineMarks(text: string, onOpenLink?: (url: string) => void, imageSession?: string | null, handlers?: FileClickHandlers): ReactNode {
-    return text.split(/(!\[[^\]]*\]\([^\s)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\([^\s)]+\))/g).map((part, i) => {
+    return inlineParts(text).map((part, i) => {
         const image = part.match(/^!\[([^\]]*)\]\(([^\s)]+)\)$/);
         if (image) {
             const plan = imagePlan(image[2], imageSession);
@@ -213,36 +213,45 @@ export function continuesParagraph(lines: string[], at: number): boolean {
         return false;
     return !displayBlock(lines, at);
 }
-const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount, preview, onPreview, onClosePreview }: {
+const CodeFenceBlock = memo(function CodeFenceBlock({ language, code, lineCount, incomplete, preview, onPreview, onClosePreview }: {
     language: string;
     code: string;
     lineCount: number;
+    incomplete?: boolean;
     preview: PreviewArtifact | null;
     onPreview?: (a: PreviewArtifact) => void;
     onClosePreview?: (id: string) => void;
 }) {
     useStore(s => s.language);
-    const [wrap, setWrap] = useState(false);
+    const [wrap, setWrap] = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(max-width: 680px)').matches);
+    const [expanded, setExpanded] = useState(false);
     const displayLang = codeLanguageLabel(language) || tr('code');
     const multiLine = lineCount >= 6;
+    const wrapButton = <button type="button" className="st-btn st-code__wrap" aria-pressed={wrap}
+        aria-label={tr(wrap ? 'Unwrap lines' : 'Wrap lines')} title={tr(wrap ? 'Unwrap lines' : 'Wrap lines')}
+        onClick={() => setWrap(v => !v)}>{tr('Wrap')}</button>;
+    const copy = <CopyBtn text={code} label="Code" title="Copy code" size={15} showLabel/>;
+    const source = incomplete
+      ? <pre tabIndex={0} className={wrap ? 'syntax-code is-wrapped' : 'syntax-code'}><code>{code}</code></pre>
+      : <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>;
     return (<div className="st-code" data-wrapped={wrap || undefined}>
       <div className="st-code__head">
         <span className="st-code__lang">
-          <i className="st-code__dot" aria-hidden="true"/>
-          <span className="st-code__name">{displayLang}</span>
-          {lineCount >= 4 ? <small className="st-code__lines">{tr('{0} lines', [lineCount])}</small> : null}
+          <span className="st-code__name" title={displayLang}>{displayLang}</span>
+          {incomplete ? <small className="st-code__partial">{tr('Incomplete')}</small> : lineCount >= 4 ? <small className="st-code__lines">{tr('{0} lines', [lineCount])}</small> : null}
         </span>
         <span className="st-code__actions">
-          {lineCount >= 2 ? (<button type="button" className={`st-btn st-btn--icon st-code__wrap${wrap ? ' is-on' : ''}`} data-open={wrap || undefined} aria-pressed={wrap} aria-label={wrap ? 'Unwrap lines' : 'Wrap lines'} title={wrap ? 'Unwrap lines' : 'Wrap lines'} onClick={() => setWrap(v => !v)}>
-              <Icon name={wrap ? 'contract' : 'expand'} size={15}/>
-            </button>) : null}
+          {wrapButton}
+          <IconBtn name="expand" size={15} title={tr('Expand code')} onClick={() => setExpanded(true)}/>
           {tr(preview && onPreview ? <CodePreviewBtn artifact={preview} onPreview={onPreview} onClose={onClosePreview}/> : null)}
-          <CopyBtn text={code} label="Code" title="Copy code" size={15}/>
+          {copy}
         </span>
       </div>
-      <SyntaxCode text={code} language={language} lineNumbers={multiLine} wrap={wrap}/>
+      {source}
+      {expanded && <Dialog open wide title={displayLang} className="code-reader"
+        headerActions={<>{wrapButton}{copy}</>} onClose={() => setExpanded(false)}>{source}</Dialog>}
     </div>);
-}, (a, b) => a.language === b.language && a.code === b.code && a.lineCount === b.lineCount && a.preview?.id === b.preview?.id && a.preview?.content === b.preview?.content && a.onPreview === b.onPreview && a.onClosePreview === b.onClosePreview);
+}, (a, b) => a.language === b.language && a.code === b.code && a.lineCount === b.lineCount && a.incomplete === b.incomplete && a.preview?.id === b.preview?.id && a.preview?.content === b.preview?.content && a.onPreview === b.onPreview && a.onClosePreview === b.onClosePreview);
 function listIndent(line: string): number {
     let n = 0;
     for (let k = 0; k < line.length; k++) {
@@ -386,6 +395,7 @@ interface MarkdownProps {
     onOpenLink?: (url: string) => void;
     /** Where an HTML or Markdown code block can be shown in the sidebar: the message it belongs to, and the handlers that open and close a preview. */
     previewId?: string;
+    incomplete?: boolean;
     onPreview?: (a: PreviewArtifact) => void;
     onClosePreview?: (id: string) => void;
     /** The chat whose folder a picture path in the answer is read from (the host serves only files inside it). */
@@ -419,8 +429,9 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
                 body.push(lines[i++]);
             i++;
             const code = body.join('\n');
-            const preview = previewId && onPreview ? codePreview(previewId, language, code) : null;
-            nodes.push(<CodeFenceBlock key={key} language={language} code={code} lineCount={body.length} preview={preview} onPreview={onPreview} onClosePreview={onClosePreview}/>);
+            const partial = i > lines.length;
+            const preview = !partial && previewId && onPreview ? codePreview(previewId, language, code) : null;
+            nodes.push(<CodeFenceBlock key={key} incomplete={partial} language={language} code={code} lineCount={body.length} preview={preview} onPreview={onPreview} onClosePreview={onClosePreview}/>);
             continue;
         }
         const call = failedCall(lines, i);
@@ -467,7 +478,9 @@ const MarkdownSegment = memo(function MarkdownSegment({ text, onOpenLink, previe
             i += 2;
             while (i < lines.length && lines[i].includes('|'))
                 rows.push(cells(lines[i++]));
-            nodes.push(<div className="md-table-wrap" key={key}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j} style={aligns[j] ? { textAlign: aligns[j] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k} style={aligns[k] ? { textAlign: aligns[k] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div>);
+            nodes.push(<div className="chat-table" key={key}>
+              <CopyBtn text={() => [header,...rows].map(row => row.join('\t')).join('\n')} label="Table" title="Copy table" size={14} showLabel buttonLabel="Copy table"/>
+              <div className="md-table-wrap" tabIndex={0} role="region" aria-label={tr('Table')}><table className="md-table"><thead><tr>{tr(header.map((c, j) => <th key={j} style={aligns[j] ? { textAlign: aligns[j] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</th>))}</tr></thead><tbody>{tr(rows.map((r, j) => <tr key={j}>{tr(r.map((c, k) => <td key={k} style={aligns[k] ? { textAlign: aligns[k] } : undefined}>{tr(inline(c, onOpenLink, imageSession, fileHandlers))}</td>))}</tr>))}</tbody></table></div></div>);
             continue;
         }
         if (/^>\s?/.test(line)) {

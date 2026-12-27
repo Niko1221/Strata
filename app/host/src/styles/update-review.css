@@ -1,0 +1,9 @@
+.app-update-review .app-review-body { font-size: var(--st-fs-md); gap: 14px; overflow-wrap: anywhere; }
+.app-review-body :is(p,ul) { margin: 0; line-height: 1.55; }
+.app-review-body ul { padding-inline-start: 1.3em; }
+.app-review-body details p { margin-block: 10px; white-space: pre-wrap; }
+.app-review-body summary { cursor: pointer; font-weight: 500; }
+.app-review-parts { display: grid; gap: 9px; }
+.app-review-parts > div { display: grid; align-items: center; grid-template-columns: auto auto minmax(0,1fr); gap: 10px; }
+.app-review-parts span { text-align: end; color: var(--st-ink-soft); }
+.app-update-review .dialog-actions { flex-wrap: wrap; }

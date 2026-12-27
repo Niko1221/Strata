@@ -25,6 +25,8 @@ export function askQuestion(ask: Ask): string {
     case 'rename': return tr("Rename {0}?", p);
     case 'git': return tr("Run git {0}?", p);
     case 'install': return tr("Install packages with {0}?", p);
+    case 'save-rule': return tr('Save this rule for future chats in this workspace?');
+    case 'forget-rule': return tr('Remove this saved rule from this workspace?');
     case 'stop-task': return tr("Stop a background task?");
     case 'open-page': return tr("Open the web page {0}?", p);
     case 'use-tool': return tr("Use the connected tool {0}?", p);

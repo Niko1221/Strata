@@ -1,0 +1,110 @@
+.native-settings .native-engine-fields {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+.native-engine-fields > p { margin: 12px 0 14px; line-height: 1.55; }
+.native-engine-editor { container: native-engine / inline-size; }
+.model-engine-actions { width: 100%; }
+.native-settings.native-engine-editor {
+  min-width: 0;
+  border: none;
+  padding: 0;
+}
+.native-engine-editor .native-engine-fields > p:first-child { margin-top: 0; }
+.native-engine-editor .native-settings__toolbar { gap: 10px; }
+.native-engine-editor .editor-tabs { max-width: 100%; flex-wrap: wrap; }
+.native-engine-editor .native-settings__search {
+  min-width: 0;
+  max-width: none;
+  height: 38px;
+}
+.native-engine-editor .native-settings-group h3 {
+  font-size: var(--st-fs-base);
+  font-weight: var(--st-fw-medium);
+  margin-bottom: 6px;
+}
+.native-engine-editor .native-setting-row {
+  border-top-color: var(--ui-rule);
+  gap: var(--ui-gap);
+  padding-block: 12px;
+}
+.native-engine-editor .native-setting-row strong {
+  font-size: var(--st-fs-md);
+  font-weight: var(--st-fw-medium);
+}
+.native-engine-editor .native-setting-row small,
+.native-engine-editor .native-engine-fields > p {
+  font: var(--st-fs-sm)/1.5 var(--ui-reading);
+  overflow-wrap: anywhere;
+}
+.native-engine-editor .native-setting-row .st-input { width: 100%; min-width: 0; font-variant-numeric: tabular-nums; }
+.native-engine-editor .native-json {
+  display: block;
+  width: 100%;
+  min-height: min(320px, 42dvh);
+  margin: 10px 0;
+  font: var(--st-fs-sm)/1.6 var(--st-font-mono);
+}
+.native-engine-editor .native-mcp-list > div { flex-wrap: wrap; }
+.native-engine-editor .native-mcp-list > div > span { flex-basis: 110px; overflow-wrap: anywhere; }
+.native-engine-editor .native-engine-empty { text-align: center; padding: 32px 0; }
+.native-engine-editor .native-engine-footer {
+  display: grid;
+  gap: 10px;
+}
+.native-engine-editor .native-engine-footer > p { color: var(--st-accent-text); margin: 0; }
+.native-engine-editor .native-settings-actions { align-items: center; justify-content: flex-end; margin-top: 0; }
+.native-engine-editor .native-engine-dirty {
+  margin-inline-end: auto;
+  color: var(--st-ink-soft);
+  font-size: var(--st-fs-sm);
+  font-weight: var(--st-fw-medium);
+}
+.native-engine-editor .native-engine-dirty::before {
+  content: '';
+  display: inline-block;
+  inline-size: 7px;
+  block-size: 7px;
+  margin-inline-end: 7px;
+  border-radius: 50%;
+  background: var(--st-warn);
+  vertical-align: 1px;
+}
+@container native-engine (max-width: 460px) {
+  .native-engine-editor .native-setting-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .native-engine-editor .editor-tabs button { padding: 8px; }
+  .native-engine-editor .native-settings__search { flex-basis: 100%; }
+  .native-engine-editor .native-engine-dirty { width: 100%; }
+  .native-engine-editor .native-settings-actions .st-btn { padding-inline: 12px; }
+}
+.native-param-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 185px;
+  min-width: 0;
+}
+.native-param-search > .st-icon {
+  position: absolute;
+  inset-inline-start: 13px;
+  color: var(--st-ink-muted);
+  pointer-events: none;
+}
+.native-param-search:focus-within > .st-icon { color: var(--st-ink); }
+.native-param-search input.native-settings__search {
+  width: 100%;
+  max-width: none;
+  padding-inline: 37px;
+}
+.native-param-search input::-webkit-search-cancel-button { display: none; }
+.native-param-search .st-btn--icon { position: absolute; inset-inline-end: 4px; }
+.native-engine-footer p[role=status] { display: flex; align-items: flex-start; gap: 8px; }
+.native-engine-footer p[role=status] .st-icon { flex: none; margin-block-start: 2px; }
+
+.conversation-cache { margin-block: 16px; padding-block: 12px; border-block-start: 1px solid var(--st-line); overflow-wrap: anywhere; }
+.conversation-cache summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.conversation-cache p { margin-block: 10px 6px; }
+.conversation-cache__choice,.conversation-cache__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-start: 6px; font-size: 13px; }
+.conversation-cache__choice input { accent-color: var(--st-ink); margin: 0; }

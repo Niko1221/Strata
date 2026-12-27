@@ -12,17 +12,15 @@ import { Icon } from './ui';
 export function ReasoningBlock({
   message,
   workSteps,
-  totalDurationMs,
 }: {
   message: ChatMessage;
   workSteps?: WorkLogStep[];
-  totalDurationMs?: number;
 }) {
   const text = message.reasoning ?? '';
   const body = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [stick, setStick] = useState(true);
-  const thinking = !!message.streaming && message.reasoningMs === undefined && !message.content;
+  const thinking = !!message.streaming && message.reasoningStartedAt !== undefined;
   const startMs = message.reasoningStartedAt ?? (message.at ? Date.parse(message.at) : NaN);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -34,9 +32,8 @@ export function ReasoningBlock({
   useEffect(() => { if (open && stick && body.current) body.current.scrollTop = body.current.scrollHeight; }, [text, open, stick]);
   useEffect(() => { if (open) { setStick(true); requestAnimationFrame(() => { if (body.current) body.current.scrollTop = body.current.scrollHeight; }); } }, [open]);
 
-  const liveTook = thinking && Number.isFinite(startMs) ? thoughtDuration(Math.max(0, now - startMs)) : null;
-  const fallbackMs = message.reasoningMs ?? (totalDurationMs && totalDurationMs >= 1000 ? totalDurationMs : undefined);
-  const took = thoughtDuration(fallbackMs);
+  const liveTook = thinking && Number.isFinite(startMs) ? thoughtDuration((message.reasoningMs ?? 0) + Math.max(0, now - startMs)) : null;
+  const took = thoughtDuration(message.reasoningMs);
   const label = thinking ? lastReasoningLine(text) || tr('Thinking…') : took ? tr('Thought for {0}', [took]) : tr('Reasoning');
   const paragraphs = open ? text.split(/\r?\n\s*\r?\n/).map(p => p.trim()).filter(Boolean) : [];
   const actionSteps = hasMeaningfulWorkSteps(workSteps)

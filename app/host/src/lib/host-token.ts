@@ -23,12 +23,35 @@ export function needsToken(input: RequestInfo | URL, init: RequestInit | undefin
 export function installHostToken(): void {
   if (typeof window === 'undefined' || (window.fetch as { strataToken?: boolean }).strataToken) return;
   const original = window.fetch.bind(window);
-  const wrapped = ((input: RequestInfo | URL, init?: RequestInit) => {
+  // The host can restart independently of the WebView. Renew through its
+  // existing same-origin page handshake, once for all outstanding requests.
+  let refreshing: Promise<string> | undefined;
+  async function renew() {
+    try {
+      const page = await original('/', { cache: 'no-store', mode: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(3000) });
+      if (!page.ok || !page.headers.get('content-type')?.startsWith('text/html')) return '';
+      const next = /<meta name="strata-token" content="([a-f0-9]{64})">/.exec(await page.text())?.[1] ?? '';
+      if (next) document.querySelector('meta[name="strata-token"]')?.setAttribute('content', next);
+      return next;
+    } catch { return ''; }
+  }
+  const wrapped = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const token = hostToken();
     if (!token || !needsToken(input, init, window.location.href)) return original(input, init);
     const headers = new Headers(init?.headers ?? (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined));
     headers.set(TOKEN_HEADER, token);
-    return original(input, { ...init, headers });
+    const res = await original(input, { ...init, headers });
+    if (res.status !== 403 || res.redirected || !res.headers.get('content-type')?.includes('application/json')) return res;
+    const refusal = await res.clone().json().catch(() => null);
+    if (refusal?.code !== 'bad-token') return res;
+    const fresh = hostToken() !== token ? hostToken() : await (refreshing ??= renew().finally(() => { refreshing = undefined; }));
+    // A bad-token refusal happened before dispatch. Retry only revision-checked
+    // storage writes with a reusable body, never model, file or tool actions.
+    if (!fresh || fresh === token || init?.method !== 'PUT' || typeof init.body !== 'string' || input instanceof Request) return res;
+    const path = new URL(input, window.location.href).pathname;
+    if (path !== '/api/ui-resume' && !(/^\/api\/chats\/[\w.-]+$/.test(path) && headers.has('x-strata-base-rev'))) return res;
+    headers.set(TOKEN_HEADER, fresh);
+    return original(input, { ...init, headers, redirect: 'error' });
   }) as typeof window.fetch & { strataToken?: boolean };
   wrapped.strataToken = true;
   window.fetch = wrapped;

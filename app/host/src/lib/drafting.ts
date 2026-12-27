@@ -27,3 +27,13 @@ export interface Dflash2Support { level: 'tested' | 'slower' | 'untested'; line:
 export function draftingChoices(family: string | null | undefined, dflash2Served: boolean | null | undefined): string[] | null {
   return (DRAFTING_FAMILIES.includes(String(family)) || DFLASH2_NAMED_FAMILIES.includes(String(family))) && dflash2Served === true ? ['auto', 'mtp', 'dflash2', 'off'] : null;
 }
+
+/** Order the engine's validated inventory without capping the number of methods.
+ * A previously saved selection stays visible if compatibility changes. The
+ * picker marks it unavailable until the person chooses a replacement. */
+export function inventoryChoices(fallback: string[] | null, rows: {id:string}[] | undefined, saved: string) {
+  if (!fallback || !rows?.length) return fallback;
+  const methods = new Set(rows.map(row => row.id).filter(id => id && id !== 'off' && id !== 'auto'));
+  if (saved && saved !== 'auto' && saved !== 'off') methods.add(saved);
+  return ['auto', ...methods, 'off'];
+}

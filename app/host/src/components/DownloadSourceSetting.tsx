@@ -1,3 +1,5 @@
+import { useSettingLoad } from './SettingLoad';
+import { useSettingsDraft } from '../lib/settings-drafts';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
@@ -11,11 +13,15 @@ const WORDS: Record<string, string> = { auto: 'Automatic (the faster source)', h
  *  in download-source.json beside the app's settings and checks every file against the same SHA-256 whichever host it came from. Applies to the next download. */
 export function DownloadSourceSetting() {
   const [state, setState] = useState<DownloadSourceState | null>(null), [pending, setPending] = useState(false), [error, setError] = useState('');
+  const { attempt, setFailed, error: loadError } = useSettingLoad();
   useEffect(() => {
     let active = true;
-    api.get<DownloadSourceState>('/api/native/download-source').then(value => { if (active) setState(value); }).catch(e => { if (active) setError(e instanceof Error ? e.message : String(e)); });
+    api.get<DownloadSourceState>('/api/native/download-source').then(value => { if (active) setState(value); }).catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
-  }, []);
+  }, [attempt, setFailed]);
+  useSettingsDraft(false, pending, !!error);
+  if (loadError) return loadError;
+  if (!state) return <span className="xs muted" role="status">{tr('Loading…')}</span>;
   async function pick(source: string) {
     if (pending) return;
     setPending(true); setError('');

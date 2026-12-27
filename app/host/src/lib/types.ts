@@ -2,6 +2,11 @@
 
 export type CheckState = 'pass' | 'warn' | 'fail';
 export interface SoftwareUpdate {
+  review?: {
+    id?: string; target?: string; component: 'app' | 'control';
+    app: { current: string; offered?: string }; control: { current?: string; offered?: string };
+    required: string[]; blocked: boolean; bytes?: number; changes: string[]; issues: string[]; notes: string;
+  };
   installedVersion?: string;
   status: 'available' | 'current' | 'unavailable' | 'error' | 'no-releases';
   latestVersion?: string;
@@ -193,7 +198,8 @@ export interface EngineConfig {
 
 export interface RuntimeModel {
   id:string; apiModelId:string; variantId:string; family:string; name:string; quant:string;
-  gpuIds:string[]; loadedAt:string; status:'ready'; phase:MonitorState['phase'];
+  gpuIds:string[]; loadedAt:string; status:'ready'|'loading'|'unloading'|'error'; phase:MonitorState['phase'];
+  sampledAt?:number;
   active:number; queued:number; prompt:MonitorState['prompt']; outputTps:number; promptTps:number;
   context:MonitorState['context'];
   memory:{context:number;ramGb:number;gpuGb:number;spillGb:number;reserveGb:number;totalGb:number;devices:{id:string;gb:number}[]};
@@ -269,6 +275,10 @@ export interface MonitorSample {
 }
 
 export interface MonitorState {
+  /** Source clock in milliseconds. Indexed history alone cannot establish freshness. */
+  sampledAt?: number;
+  /** Last completed result per model, independent of the selected request log. */
+  latestByModel?: Record<string, ServeRequest>;
   telemetry?: { throughput: string; thermals: string; memory: string; system?:string; context?: string; ttftMs?: number | null };
   phase: 'idle' | 'reading' | 'thinking' | 'generating' | 'loading' | 'error';
   phaseLabel: string;
@@ -328,7 +338,22 @@ export interface MonitorState {
   };
 }
 
+export interface MemoryReference {
+  id: string;
+  scope: 'workspace' | 'global';
+  source: string;
+  updatedAt: string;
+  stale?: boolean;
+}
+
 export interface ChatMessage {
+  /** References only. Resolve the matching version locally when the user asks. */
+  memoriesUsed?: MemoryReference[];
+  handoffLimits?: { omitted: number; clipped: number; pictures: number; files: number };
+  /** Offsets refer to this message's content. Never persist a second copy of the file body. */
+  attachments?: import('./chat-files').FileAttachment[];
+  /** Display text begins here after any inline attachment data. */
+  promptOffset?: number;
   /** Durable, human-readable activity records. Unlike the live status line these remain after the turn ends. */
   activity?: { text: string; at: number }[];
   /** Tool calls the model is writing right now (a file, a command): live data for the writing card; see ToolDraft. */
@@ -340,6 +365,10 @@ export interface ChatMessage {
   quotes?: import('./quotes').QuoteSource[];
   /** Reply came from a saved API connection, rather than the local engine. */
   remoteModel?: boolean;
+  /** An agent may make multiple requests whose summed usage is not current context occupancy. */
+  agentTurn?: boolean;
+  /** Reported activity for this reply. Helper and summary costs are separate from the main model. */
+  agentUsage?: import('./reply-performance').AgentUsage;
   timeSkipId?: string;
   /** The plan this reply proposed: shown as the plan card in place of the reply text. */
   planId?: string;
@@ -355,12 +384,32 @@ export interface ChatMessage {
   example?: boolean;
   media?: {kind: 'image' | 'video' | 'gif'; src:string; title:string; caption?:string; poster?:string}[];
   artifacts?: import('./artifacts').PreviewArtifact[];
+  /** Successful terminal frame, or null for a partial answer. */
+  completedAt?: number | null;
+  /** The Harness confirmed that this /compact command actually summarized history. */
+  compacted?: boolean;
+  /** Set only on incomplete transport exits. Token counts are independent of completion. */
+  interrupted?: boolean;
+  /** Boundary explicitly signalled by the agent after work events. */
+  finalTextAt?: number;
+  planRun?: { id: string; state: 'pending' | 'started' | 'rejected' | 'complete' };
   requestId?: string;
   model?: string;
+  /** Captured for this turn. Never re-label an old reply with the currently loaded model's quant. */
+  quant?: string;
+  cachedTokens?: number;
+  /** Engine expert-cache hit fraction, separate from prompt reuse. */
+  hitRate?: number;
+  tpsEstimated?: boolean;
+  performanceSamples?: import('./reply-performance').ReplySample[];
   inputTokens?: number;
   /** What the context held after this reply (the last model request's prompt + reply); an agent turn's inputTokens add every request up. */
   contextUsed?: number;
-  /** When the first reasoning arrived, and how long the model reasoned before it began the answer (for "Thought for 38s"). */
+  /** Stream receipt times for this request, independent of engine clocks. */
+  progressAt?: number;
+  speedAt?: number;
+  promptSpeedAt?: number;
+  /** Active reasoning interval start and total duration of closed intervals. */
   reasoningStartedAt?: number;
   reasoningMs?: number;
   contextMax?: number;
@@ -371,6 +420,7 @@ export interface ChatMessage {
   content: string;
   at: string;
   streaming?: boolean;
+  stopped?: boolean;
   demo?: boolean;
   reasoning?: string;
   reasoningOpen?: boolean;
@@ -381,6 +431,10 @@ export interface ChatMessage {
   error?: string;
   /** What went wrong, as a code the page acts on (a context error offers its own recovery buttons). */
   errorCode?: string;
+  failedRemote?: RemoteModelSelection;
+  retriedIn?: string;
+  /** The writer refused this question before the model request started. */
+  unsent?: boolean;
   /** The engine's own text of the error, kept behind Details. */
   errorDetail?: string;
   tools?: ToolCall[];
@@ -411,6 +465,7 @@ export interface ToolDraft {
 }
 
 export interface ToolCall {
+  approvalKey?: string;
   id: string;
   name: string;
   args: Record<string, unknown>;
@@ -486,7 +541,16 @@ export interface LoopRecord {
   lastText?: string;
 }
 
+export interface WaitingInput { id: string; text: string; uncertain?: boolean }
+
 export interface Session {
+  /** Read-only library entry. Fetch the transcript before editing. */
+  summary?: { revision?: number; messageCount: number; photoIds: string[]; preview: string; needsRecovery: boolean; boardMessages?: ChatMessage[]; latestFinishedAt?: number;
+    /** Made from an index row only: which pictures the chat uses is not known. */
+    partial?: boolean };
+  trashedAt?: string;
+  /** Backup only. A new process never submits these messages. */
+  waitingInputs?: WaitingInput[];
   /** The person dismissed this chat's (or its loop's) card on the board at this time. A later problem brings it back. */
   ackedAt?: string;
   loop?: LoopRecord;
@@ -511,9 +575,9 @@ export interface Session {
   tokensIn: number;
   tokensOut: number;
   pinned?: boolean;
-  /** Put away without deleting immediately; archived chats are automatically removed after 7 days. */
+  /** Archived until explicitly restored or moved to Trash. */
   archived?: boolean;
-  /** ISO timestamp when this conversation was archived, used for 7-day automatic removal. */
+  /** ISO timestamp when this conversation was archived. */
   archivedAt?: string;
   /** When this conversation was last on screen. A session is unread when it has
    *  been updated since — which is the only way to tell, with more than a
@@ -535,7 +599,9 @@ export interface Skill {
   id: string;
   name: string;
   description: string;
-  source: 'bundled' | 'workspace' | 'user';
+  source: 'bundled' | 'workspace' | 'created';
+  /** File instructions when a local edit overrides an imported skill. */
+  originalBody?: string;
   enabled: boolean;
   triggers: string[];
   /** The instruction text itself — what the model is actually told. Deciding

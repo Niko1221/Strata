@@ -3,12 +3,12 @@ import type { Session, Workspace } from './types';
 /** The workspace a chat was made in: the sidebar groups chats by this same rule (the saved path, or an earlier folder of the workspace). */
 export function workspaceIdForSession(workspaces: Workspace[], session: Pick<Session, 'workspace' | 'workspaceId'> | null | undefined): string | null {
   const path = session?.workspace;
-  if (path) {
-    const byPath = workspaces.find(w => w.path === path || !!w.aliases?.includes(path))?.id ?? null;
-    if (byPath) return byPath;
-  }
-  const fallbackId = session?.workspaceId;
-  return fallbackId && workspaces.some(w => w.id === fallbackId) ? fallbackId : null;
+  // A folder may have been reused after a move. Its current owner takes precedence.
+  const byPath = path ? workspaces.find(w => w.path === path) ?? workspaces.find(w => w.aliases?.includes(path)) : undefined;
+  if (byPath) return byPath.id;
+  // A row from the host's index may have no path yet (#11424): the host then names the workspace itself.
+  const id = session?.workspaceId;
+  return id && workspaces.some(w => w.id === id) ? id : null;
 }
 
 export type MoveRefusal = 'working' | 'no-chat' | 'no-workspace' | 'same';

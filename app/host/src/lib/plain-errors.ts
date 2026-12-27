@@ -118,6 +118,8 @@ function unwrapErrorPayload(text: string): string {
  */
 export function chatFailure(raw: string | null | undefined): PlainFailure {
   const f = plainFailure(raw);
+  // A chat transport failure has no download to resume.
+  if (f.kind === 'network') return { kind: 'model-network', message: 'The model server did not respond.', detail: f.detail };
   if (f.kind !== 'plain') return f;
   const text = unwrapErrorPayload(String(raw ?? '').trim());
   return /^(?:(?:HTTP\s+)?5\d\d\b:?\s*)?[a-z]/.test(text) ? { kind: 'engine-error-answering', message: ENGINE_PROBLEM, next: ENGINE_PROBLEM_NEXT, detail: text } : f;

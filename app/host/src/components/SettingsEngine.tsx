@@ -1,10 +1,13 @@
 import '../styles/engine-tab.css';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { localeTag, tr } from '../lib/i18n';
 import { useNative } from '../lib/native';
-import { changeInstalledEngine, engineGroupTitle, engineMake, engineSize, modelsNeedingNewer, useEngineList, type InstalledEngine } from '../lib/engines';
-import { ApiError } from '../lib/client';
-import { Btn, Dialog, ErrorNotice, Icon } from './ui';
+import { type EngineGroup, type EngineOffer, engineGroupTitle, engineMake, engineSize, modelsNeedingNewer, versionLess, useEngineList, type InstalledEngine } from '../lib/engines';
+import { api, ApiError } from '../lib/client';
+import { navigate } from '../lib/router';
+import { setSettingsSection } from '../lib/store';
+import { NativeProgress } from './NativeProgress';
+import { Btn, Dialog, ErrorNotice, Icon, Select } from './ui';
 
 /** Why this computer cannot run an engine: Control gives a code and its values, the page words it (so every language has it). */
 function unfitWords(engine: InstalledEngine): string {
@@ -20,86 +23,196 @@ function unfitWords(engine: InstalledEngine): string {
   }
 }
 
-/** Settings > Engine: the engines installed on this computer. Switch to any of them (the newest too) or delete one. Updating is in About. */
+type Review = { action: 'use' | 'remove' | 'compare'; engine: InstalledEngine; group: EngineGroup; policy?: 'keep' | 'follow' }
+  | { action: 'stage'; offer: EngineOffer; group: EngineGroup };
+
+function EngineVersion({version, badge}: {version: string; badge?: 'stable' | 'new'}) {
+  return <span className="engine-version">{version}{badge && <span className="engine-badge" data-kind={badge}>{badge === 'new' ? tr('New') : tr('Stable')}</span>}</span>;
+}
+
+function comparisonVersions(engines: {version: string}[]) {
+  const upgrade = engines.length === 2 && versionLess(engines[0].version, engines[1].version);
+  return engines.map(({version}, i) => <EngineVersion key={i} version={version} badge={upgrade ? (i ? 'new' : 'stable') : undefined}/>);
+}
+
+function Comparison({ report }: { report: { model: string; runs: {version: string; startup_ms: number; samples: Record<string, number[]>}[] } }) {
+  const metrics = [['prompt', 'Prompt · tok/s'], ['decode', 'Decode · tok/s'], ['first_ms', 'First token · ms'], ['memory_mib', 'GPU in use · MiB']];
+  return <section className="st-card engine-comparison">
+    <h3 className="h4">{report.model}</h3>
+    <p className="small muted">{tr('Cold start is measured once. Other rows show the median and range of three runs after warm-up. A dash means no reading.')}</p>
+    <table><thead><tr><th>{tr('Measurement')}</th>{comparisonVersions(report.runs).map((version, i) => <th key={i}>{version}</th>)}</tr></thead>
+      <tbody><tr><th>{tr('Cold start · ms')}</th>{report.runs.map((run, i) => <td key={i}>{Math.round(run.startup_ms)}</td>)}</tr>
+      {metrics.map(([key, title]) => <tr key={key}><th>{tr(title)}</th>{report.runs.map((run, i) => {
+        const values = [...(run.samples[key] ?? [])].sort((a,b) => a-b).map(n => n.toLocaleString(localeTag(), {maximumFractionDigits: 1}));
+        return <td key={i}>{values.length === 3 ? <>{values[1]} <small>({values[0]}–{values[2]})</small></> : '—'}</td>;
+      })}</tr>)}</tbody>
+    </table>
+    <p className="small muted">{tr('Higher tokens per second and lower times are faster. GPU memory includes other apps.')}</p>
+  </section>;
+}
+
+/** Models → Engines. Only Control can authorize a switch or a removal. */
 export function SettingsEngine() {
   const native = useNative();
   const { list, failed, reload } = useEngineList();
-  const [use, setUse] = useState<InstalledEngine | null>(null);
-  const [del, setDel] = useState<InstalledEngine | null>(null);
+  const [review, setReview] = useState<Review | null>(null);
+  const [model, setModel] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<{ message: string; detail?: string } | null>(null);
   const [said, setSaid] = useState('');
-  const running = (native?.instances.length ?? 0) > 0;
-  const busy = !!native?.jobs.some(j => j.state === 'running') || pending;
+  const job = native?.jobs.slice().reverse().find(j => ['engine-choice', 'update-engine', 'compare-engines'].includes(j.kind));
+  const jobsActive = !!native?.jobs.some(j => j.state === 'running');
+  const running = !!native?.instances.some(i => i.status !== 'error');
+  const busy = jobsActive || running || !!list?.busy;
+  const enabled = list?.policy_version === 1;
+  const disabled = pending || jobsActive || !!list?.queued || failed;
   const groups = list?.families ?? [];
   const count = groups.reduce((sum, g) => sum + g.engines.length, 0);
-
-  async function run(action: 'use' | 'remove', engine: InstalledEngine) {
+  useEffect(() => { if (list && !jobsActive) void reload(); }, [jobsActive, running, job?.state]);
+  const picked = review && review.action !== 'stage' ? review.engine : null;
+  const needNewer = picked && review?.action === 'use' ? modelsNeedingNewer(native, picked) : [];
+  const switching = review?.action === 'use' && !review.engine.active;
+  const version = review?.action === 'stage' ? review.offer.version : picked?.version;
+  const actionLabel = review?.action === 'remove' ? tr('Delete engine') :
+    review?.action === 'stage' ? (review.group.engines.some(e => e.active) ? tr('Install beside current') : tr('Get engine')) :
+    review?.action === 'compare' ? tr('Compare performance') :
+    switching && busy ? tr('Switch when idle') : review?.policy === 'follow' ? tr('Follow updates') :
+    switching ? tr('Use and keep') : tr('Keep this version');
+  const title = (group: EngineGroup) => group.title ? tr(group.title) : engineGroupTitle(group, native?.catalog?.families);
+  const models = (group: EngineGroup) => group.models?.map(m => m.name).join(', ');
+  function open(review: Review) {
+    setError(null);
+    setSaid('');
+    setModel(review.group.models?.find(m => m.ready)?.id ?? '');
+    setReview(review);
+  }
+  async function run(action: Review['action'] | 'cancel' | 'check') {
+    if (pending) return;
     setPending(true);
     setError(null);
     setSaid('');
     try {
-      await changeInstalledEngine(action, engine);
-      setSaid(action === 'use' ? tr("Engine {0} is now in use.", [engine.version]) : tr("Engine {0} was deleted.", [engine.version]));
+      const result = await api.post<{ offers?: EngineOffer[]; queued?: unknown; job?: {id: string} }>('/api/engines/' + action, {
+        family: review?.group.family, revision: review?.group.revision, folder: picked?.folder,
+        identity: review?.action === 'stage' ? review.offer.identity : picked?.identity,
+        policy: review?.action === 'use' ? review.policy : undefined, whenIdle: switching && busy, id: list?.queued?.id, model,
+      });
+      if (action === 'check') setSaid(result.offers?.length ? tr('Review the available versions below.') : tr('No new engine downloads are available.'));
     } catch (e) {
       const body = e instanceof ApiError ? e.body as { details?: string } | undefined : undefined;
       setError({ message: e instanceof Error ? e.message : String(e), detail: body?.details });
     } finally {
-      setUse(null);
-      setDel(null);
+      setReview(null);
       setPending(false);
       void reload();
     }
   }
 
-  function row(engine: InstalledEngine) {
-    const facts = [engineMake(engine.backend), engineSize(engine.bytes, localeTag()), engine.newest ? tr("Newest") : ''].filter(Boolean).join(' · ');
-    return <div className="engine-row" key={`${engine.root ?? ''}${engine.folder}`} data-active={engine.active ? 'true' : undefined} data-unfit={engine.fits ? undefined : 'true'}>
-      <Icon name="engine" size={20}/>
-      <span className="engine-row__text">
-        <strong>{engine.version}</strong>
+  function row(group: EngineGroup, engine: InstalledEngine) {
+    const facts = [engineMake(engine.backend), engine.variant, engine.platform, engineSize(engine.bytes, localeTag()),
+      engine.running && tr('Running'), engine.active && tr('Next load'), engine.previous && tr('Previous'),
+      engine.pinned && tr('Kept'), engine.fallback && tr('Fallback'), engine.fits && tr('Compatible')].filter(Boolean).join(' · ');
+    const other = group.engines.find(e => e.active);
+    const upgrade = other && (list?.offers?.some(o => o.family === group.family && versionLess(other.version, o.version)) ||
+      group.engines.some(e => e.fits && versionLess(other.version, e.version)));
+    const badge = upgrade && engine.active ? 'stable' : other && engine.newest && versionLess(other.version, engine.version) ? 'new' : undefined;
+    const canSwitch = enabled && engine.can_use && !engine.other_card && !!engine.identity;
+    return <li className="engine-row" key={engine.folder}>
+      <div className="engine-row__text">
+        <strong><EngineVersion version={engine.version} badge={badge}/></strong>
         <small>{facts}</small>
-        {engine.fits ? null : <small className="engine-row__why">{unfitWords(engine)}</small>}
-      </span>
-      {engine.active ? <span className="engine-row__state">{engine.running ? tr("In use") : tr("Family default")}</span> : <>
-        {engine.can_use ? <Btn size="sm" disabled={busy} onClick={() => { setError(null); setSaid(''); setUse(engine); }}>{tr("Use this")}</Btn> : null}
-        <Btn size="sm" variant="ghost" disabled={busy || !engine.can_delete} title={engine.blocked_code === 'running' ? tr("A running program is using this engine. Unload your models first.") : undefined} onClick={() => { setError(null); setSaid(''); setDel(engine); }}>{tr("Delete")}</Btn>
-      </>}
-    </div>;
+        {!engine.fits && <small className="engine-row__why">{unfitWords(engine)}</small>}
+        {engine.test && <small>{engine.test.mode === 'full' && engine.test.model ? tr('Tested with {0}', [engine.test.model]) : tr('Startup checked')} · {new Date(engine.test.at).toLocaleDateString(localeTag())}</small>}
+        <details><summary>{tr('Package details')}</summary><small>{[engine.build_id, engine.folder, engine.identity, engine.path].filter(Boolean).join(' · ')}</small></details>
+      </div>
+      <div className="library-row__buttons">
+        {canSwitch && group.family === 'qwen' && other?.identity && list?.comparison && group.models?.some(m => m.ready) && <Btn size="sm" disabled={disabled || busy} onClick={() => open({ action: 'compare', engine, group })}>{tr('Compare')}</Btn>}
+        {canSwitch && <Btn size="sm" disabled={disabled} onClick={() => open({ action: 'use', policy: 'keep', engine, group })}>{engine.previous ? tr('Use previous and keep') : tr('Use and keep')}</Btn>}
+        {enabled && !engine.active && engine.can_delete && !engine.protected && engine.identity && <Btn size="sm" variant="ghost" disabled={disabled} onClick={() => open({ action: 'remove', engine, group })}>{tr('Delete')}</Btn>}
+      </div>
+    </li>;
   }
 
-  const needNewer = use ? modelsNeedingNewer(native, use) : [];
-  const useGroup = use ? groups.find(g => g.family === use.family) : undefined;
-  return <div className="stack stack--lg native-engine-settings">
-    <section className="st-card engine-list">
-      <div className="section-toolbar"><h2 className="h3">{tr("Installed engines")}</h2></div>
-      <p className="small muted">{tr("Switch between installed engine versions or remove unused ones.")}</p>
-      {!list && !failed ? <p className="small muted">{tr("Loading…")}</p> : null}
-      {list && !list.available ? <p className="small muted">{tr("Engines can be switched and deleted in the installed Strata app.")}</p> : null}
-      {failed ? <p className="small inline-error" role="alert">{tr("The installed engines couldn't be read. Try again in a moment.")}</p> : null}
-      {list?.available && count === 0 ? <p className="small muted">{tr("No engine is installed on this computer yet. Update in About downloads the right one.")}</p> : null}
-      {groups.map(group => <div key={group.family} className="engine-group">
-        {groups.length > 1 ? <h3 className="engine-group__title">{group.title ? tr(group.title) : engineGroupTitle(group, native?.catalog?.families)}</h3> : null}
-        {group.engines.map(row)}
-      </div>)}
-      {count > 0 ? <p className="small muted engine-total">{tr("Engines take {0} on this computer.", [engineSize(list?.total_bytes ?? 0, localeTag())])}</p> : null}
-      {count > 0 ? <details className="native-settings-diagnostic engine-details"><summary className="small">{tr("Details")}</summary>{groups.flatMap(g => g.engines).map(e => <p key={`${e.root ?? ''}${e.folder}`} className="small muted">{e.version} · {e.path}{e.build_id ? ` · ${e.build_id}` : ''}</p>)}</details> : null}
-      <div role="status" aria-live="polite">{said ? <p className="small">{said}</p> : null}</div>
-      {error ? <ErrorNotice message={error.message} detail={error.detail}/> : null}
-    </section>
+  return <div className="models-content engine-list">
+    <div className="section-toolbar">
+      <h2 className="h3">{tr('Installed engines')}</h2>
+      <div className="library-row__buttons">
+        <Btn size="sm" icon="refresh" disabled={pending} onClick={() => void reload()}>{tr('Refresh')}</Btn>
+        {enabled && <Btn size="sm" disabled={disabled} onClick={() => void run('check')}>{pending ? tr('Working…') : tr('Check for updates')}</Btn>}
+      </div>
+    </div>
+    {!list && !failed && <p className="small muted" role="status">{tr('Loading…')}</p>}
+    {list && !list.available && <p className="small muted">{tr('Engines can be switched and deleted in the installed Strata app.')}</p>}
+    {list?.available && !enabled && <div className="section-toolbar"><p className="small muted">{tr('Update Strata to manage engine versions.')}</p>
+      <Btn size="sm" onClick={() => {setSettingsSection('About'); navigate('settings');}}>{tr('Review update')}</Btn></div>}
+    {failed && <p className="small inline-error" role="alert">{tr("The installed engines couldn't be read. Try again in a moment.")}</p>}
+    {list?.queued && <div className="section-toolbar st-card" role="status">
+      <p className="small">{tr('Waiting to switch to {0}. Unload all models when ready.', [list.queued.version])}</p>
+      <Btn size="sm" disabled={pending} onClick={() => void run('cancel')}>{tr('Cancel switch')}</Btn>
+    </div>}
+    {job?.state === 'running' && <NativeProgress job={job}/>}
+    {job?.state === 'error' && <ErrorNotice message={job.error || job.summary} detail={job.details}/>}
+    {error && <ErrorNotice message={error.message} detail={error.detail}/>}
+    <div role="status" className="small muted engine-message">{said || list?.notice || (job?.state === 'done' && tr(job.summary))}</div>
+    {job?.result?.comparison && <Comparison report={job.result.comparison}/>}
+    {list?.available && !count && <p className="small muted">{tr('No engines are installed yet.')}</p>}
+    {groups.map(group => {
+      const active = group.engines.find(e => e.active);
+      const live = group.engines.filter(e => e.running).map(e => e.version).join(', ');
+      const tests = group.engines.filter(e => e.test).sort((a,b) => Date.parse(b.test!.at)-Date.parse(a.test!.at));
+      const startup = tests.find(e => e.test?.mode !== 'full' || !e.test.model);
+      const tested = tests.find(e => e.test?.mode === 'full' && e.test.model);
+      const offer = list?.offers?.find(o => o.family === group.family && !group.engines.some(e => e.identity === o.identity));
+      if (!group.engines.length && !offer) return null;
+      return <section key={group.family} className="st-card engine-group">
+        <div className="engine-row">
+          <Icon name="engine" size={20}/>
+          <div className="engine-row__text">
+            <h3 className="h4">{title(group)}</h3>
+            {models(group) && <small>{tr('Used by {0}', [models(group)!])}</small>}
+            <small>{[live && tr('Running {0}', [live]), active && tr('Next load {0}', [active.version]),
+              active?.pinned && tr('Kept'), startup && tr('Startup checked {0}', [startup.version]),
+              tested && tr('Tested {0} with {1}', [tested.version, tested.test!.model!])].filter(Boolean).join(' · ')}</small>
+          </div>
+          {enabled && active?.identity && <div className="engine-policy">
+            <Btn size="sm" disabled={disabled} onClick={() => open({ action: 'use', policy: active.pinned ? 'follow' : 'keep', engine: active, group })}>
+              {active.pinned ? tr('Follow updates') : tr('Keep this version')}</Btn>
+            {active.pinned && <small className="small muted">{tr('{0} stays selected', [active.version])}</small>}
+          </div>}
+        </div>
+        {offer && <div className="engine-row">
+          <div className="engine-row__text"><strong><EngineVersion version={offer.version} badge="new"/></strong>
+            <small>{offer.retry ? tr('A previous startup check failed.') : engineSize(offer.bytes, localeTag())}</small></div>
+          <Btn size="sm" disabled={disabled} onClick={() => open({ action: 'stage', offer, group })}>{tr('Review update')}</Btn>
+        </div>}
+        {!!group.engines.length && <details className="engine-versions">
+          <summary>{tr('Versions')} <span className="muted">{group.engines.length}</span></summary>
+          <ul>{group.engines.map(e => row(group, e))}</ul>
+        </details>}
+      </section>;
+    })}
+    {count > 0 && <p className="small muted">{tr('Engines take {0} on this computer.', [engineSize(list!.total_bytes, localeTag())])} {tr('Shared files count once.')}</p>}
 
-    <Dialog open={!!use} compact title={tr("Use engine {0}?", [use?.version ?? ''])} onClose={() => { if (!pending) setUse(null); }}
-      actions={<><Btn disabled={pending} onClick={() => setUse(null)}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={pending || running} onClick={() => use && void run('use', use)}>{pending ? tr("Working…") : tr("Use engine {0}", [use?.version ?? ''])}</Btn></>}>
-      {/* a Qwen4 model shape's engine runs only that model (owner 11-09): its own sentence, named like the group's heading */}
-      <p>{useGroup?.family.startsWith('shape:') ? tr("{0} runs on engine {1} from its next start. Your models and settings stay as they are. You can switch back at any time.", [engineGroupTitle(useGroup, native?.catalog?.families), use?.version ?? '']) : tr("Models you start from now on run on engine {0}. Your models and settings stay as they are. You can switch back at any time.", [use?.version ?? ''])}</p>
-      {needNewer.length ? <p className="small muted">{tr("These models need a newer engine and may not start on it: {0}.", [needNewer.join(', ')])}</p> : null}
-      {running ? <p className="small muted" role="status">{tr("A model is running. Unload it in Models first, then switch.")}</p> : null}
-    </Dialog>
-
-    <Dialog open={!!del} compact title={tr("Delete engine {0}?", [del?.version ?? ''])} onClose={() => { if (!pending) setDel(null); }}
-      actions={<><Btn disabled={pending} onClick={() => setDel(null)}>{tr("Keep engine")}</Btn><Btn variant="danger" disabled={pending} onClick={() => del && void run('remove', del)}>{pending ? tr("Working…") : tr("Delete engine")}</Btn></>}>
-      <p>{tr("This frees {0}. Your models and settings are kept.", [engineSize(del?.bytes ?? 0, localeTag())])}</p>
-      <p className="small muted">{del?.newest ? tr("The newest engine can be downloaded again with Update in About.") : tr("Strata can only download the newest engine, so a deleted older engine can't be brought back.")}</p>
+    <Dialog open={!!review} compact title={review?.action === 'compare' ? tr('Compare performance') : tr('Engine {0}', [version ?? ''])} onClose={() => { if (!pending) setReview(null); }}
+      actions={<><Btn disabled={pending} onClick={() => setReview(null)}>{tr('Cancel')}</Btn>
+        <Btn variant={review?.action === 'remove' ? 'danger' : 'primary'} disabled={pending || ((review?.action === 'stage' || review?.action === 'compare') && busy)} onClick={() => review && void run(review.action)}>
+          {pending ? tr('Working…') : actionLabel}</Btn></>}>
+      {review && <div className="stack">
+        <p>{title(review.group)}</p>
+        {review.action !== 'compare' && models(review.group) && <p className="small muted">{tr('Used by {0}', [models(review.group)!])}</p>}
+        {review.action === 'stage' && <p>{tr('Download {0}, verify the package and check startup. Your selected engine stays in place.', [engineSize(review.offer.bytes, localeTag())])}</p>}
+        {review.action === 'remove' && <p>{tr('Remove this package ({0})? Your models stay in place. This version may be unavailable to download again.', [engineSize(review.engine.bytes, localeTag())])}</p>}
+        {review.action === 'use' && <p>{review.policy === 'follow' ? tr('Allow update recommendations. The selected engine stays in place until you switch.') :
+          tr('Keep this exact version for future loads. Updates will leave it in place.')}</p>}
+        {review.action === 'compare' && <>
+          <div className="engine-pair">{comparisonVersions([...review.group.engines.filter(e => e.active), review.engine])}</div>
+          <p>{tr('Test both engines locally with a fixed prompt. The selected engine and your chats stay unchanged.')}</p>
+          <Select ariaLabel={tr('Benchmark model')} value={model} options={(review.group.models ?? []).filter(m => m.ready).map(m => ({value: m.id, label: m.name}))} onChange={setModel}/>
+        </>}
+        {needNewer.length > 0 && <p className="small">{tr('These models need a newer engine and may not start on it: {0}.', [needNewer.join(', ')])}</p>}
+        {busy && switching && <p className="small muted">{tr('Your reply can finish. Strata will wait until all models are unloaded and requests have finished. The switch expires in an hour or when Strata quits.')}</p>}
+        {busy && (review.action === 'stage' || review.action === 'compare') && <p className="small muted">{tr('Unload models and wait for active work to finish first.')}</p>}
+      </div>}
     </Dialog>
   </div>;
 }

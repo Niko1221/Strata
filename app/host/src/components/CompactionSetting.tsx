@@ -1,4 +1,6 @@
+import { useSettingLoad } from './SettingLoad';
 import { useEffect, useState } from 'react';
+import { useSettingsDraft } from '../lib/settings-drafts';
 import { api } from '../lib/client';
 import { tr } from '../lib/i18n';
 import { Select } from './ui';
@@ -26,15 +28,22 @@ export function CompactionSetting() {
   const [view, setView] = useState<CompactionView | null>(null);
   const [problem, setProblem] = useState('');
   const [advanced, setAdvanced] = useState(false);
+  const { attempt, setFailed, error } = useSettingLoad();
+  const [saving, setSaving] = useState(false);
+  useSettingsDraft(false, saving, !!problem);
   useEffect(() => {
     let alive = true;
-    api.get<CompactionView>('/api/agent/compaction').then(v => { if (alive) setView(v); }).catch(() => undefined);
+    api.get<CompactionView>('/api/agent/compaction').then(v => { if (alive) setView(v); }).catch(() => { if (alive) setFailed(true); });
     return () => { alive = false; };
-  }, []);
-  if (!view) return <span className="xs muted">{tr("Loading…")}</span>;
+  }, [attempt, setFailed]);
+  if (error) return error;
+  if (!view) return <span className="xs muted" role="status">{tr("Loading…")}</span>;
   const save = async (patch: Record<string, number | null>) => {
+    if (saving) return;
+    setSaving(true);
     try { setProblem(''); setView(await api.post<CompactionView>('/api/agent/compaction', patch)); }
     catch (error) { setProblem(error instanceof Error ? error.message : tr("The choice was not saved.")); }
+    finally { setSaving(false); }
   };
   const atValue = view.choice.thresholdRatio === null ? 'auto' : String(Math.round(view.choice.thresholdRatio * 100));
   const reserveValue = view.choice.headroomFraction === null ? 'auto' : String(view.choice.headroomFraction);
@@ -45,14 +54,14 @@ export function CompactionSetting() {
   const reserveOptions = options(RESERVE.map(r => ({ value: r.value, label: tr(r.label) })), view.choice.headroomFraction, n => `${Math.round(n * 100)}%`);
   return <span className="stack">
     <span className="row">
-      <Select translateLabels={false} ariaLabel={tr("Start summarizing older messages")} value={atValue}
+      <Select disabled={saving} translateLabels={false} ariaLabel={tr("Start summarizing older messages")} value={atValue}
         options={[{ value: 'auto', label: `${tr("Automatic")} (${Math.round(view.defaults.thresholdRatio * 100)}%)` }, ...atOptions]}
         onChange={value => void save({ thresholdRatio: value === 'auto' ? null : Number(value) / 100 })}/>
     </span>
     <details className="xs" open={advanced} onToggle={e => setAdvanced(e.currentTarget.open)}>
       <summary>{tr("Advanced: room kept free")}</summary>
       <span className="row" style={{ marginTop: 6 }}>
-        <Select translateLabels={false} ariaLabel={tr("Room kept free before summarizing")} value={reserveValue}
+        <Select disabled={saving} translateLabels={false} ariaLabel={tr("Room kept free before summarizing")} value={reserveValue}
           options={[{ value: 'auto', label: `${tr("Automatic")} (${Math.round(view.defaults.headroomFraction * 100)}%)` }, ...reserveOptions]}
           onChange={value => void save({ headroomFraction: value === 'auto' ? null : Number(value) })}/>
       </span>
@@ -63,6 +72,7 @@ export function CompactionSetting() {
         ? tr("On {0} ({1} tokens) that starts at about {2} tokens ({3}% of the window).", [view.model.name, grouped(view.model.context), grouped(view.model.thresholdTokens), view.model.percent])
         : tr("Load a model to see the number for your window.")}
     </span>
+    {saving && <span className="xs muted" role="status">{tr('Saving…')}</span>}
     {problem ? <span className="xs" role="alert">{problem}</span> : null}
   </span>;
 }

@@ -22,6 +22,8 @@ const JOIN: Record<string, string> = { ja: '\u3001', zh: '\uff0c' };
 /** One part of the host's sentence as (phrase key, count), or null. Its first letter may be small (the parts after the first). */
 export function readPart(part: string): { one: string; many: string; n: number } | null {
   const text = part.trim();
+  const failure = /^(\d+) failed$/.exec(text);
+  if (failure) return { one: '{0} failed', many: '{0} failed', n: Number(failure[1]) };
   for (const k of KINDS) {
     const m = new RegExp('^' + k.verb.replace(/^./, c => '[' + c.toUpperCase() + c.toLowerCase() + ']') + ' (a|\\d+) (' + k.noun[0] + '|' + k.noun[1] + ')$').exec(text);
     if (m) return { one: k.one, many: k.many, n: m[1] === 'a' ? 1 : Number(m[1]) };
@@ -36,7 +38,7 @@ export function groupSentence(line: string): string {
   if (read.some(x => x === null)) return line;                       // a sentence this page does not know: as the host wrote it
   const language = currentLanguage();
   const out = (read as { one: string; many: string; n: number }[]).map((x, i) => {
-    const said = x.n === 1 ? tr(x.one) : tr(x.many, [x.n]);
+    const said = tr(x.n === 1 ? x.one : x.many, [x.n]);
     if (i === 0) return said;
     return SMALL_AFTER_FIRST.has(language) ? said.charAt(0).toLocaleLowerCase(language) + said.slice(1) : said;
   });

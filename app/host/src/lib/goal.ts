@@ -13,6 +13,7 @@ export interface Goal {
 }
 
 const goals = new Map<string, Goal>();
+const reading = new Map<string, symbol>();
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach(fn => fn());
 
@@ -38,6 +39,7 @@ function readStep(raw: unknown): { step?: Goal['step'] } {
 }
 
 export function applyGoalFrame(chatId: string, raw: unknown) {
+  reading.delete(chatId);
   const goal = readGoal(raw);
   const before = goals.get(chatId);
   if (!goal) { if (goals.delete(chatId)) emit(); return; }
@@ -48,16 +50,22 @@ export function applyGoalFrame(chatId: string, raw: unknown) {
 
 export const goalOf = (chatId: string | null | undefined): Goal | null => (chatId ? goals.get(chatId) ?? null : null);
 
-export function useGoal(chatId: string | null | undefined): Goal | null {
+export function useGoal(chatId: string | null | undefined, refresh = true): Goal | null {
   const goal = useSyncExternalStore(fn => { listeners.add(fn); return () => { listeners.delete(fn); }; }, () => goalOf(chatId), () => null);
   // Page load or a switch to another chat: ask the host once.
-  useEffect(() => { if (chatId) void loadGoal(chatId); }, [chatId]);
+  useEffect(() => { if (chatId && refresh) void loadGoal(chatId); }, [chatId, refresh]);
   return goal;
 }
 
 export async function loadGoal(chatId: string) {
-  try { applyGoalFrame(chatId, (await api.get<{ goal: unknown }>(`/api/goal?chatId=${encodeURIComponent(chatId)}`)).goal); }
+  const read = Symbol();
+  reading.set(chatId, read);
+  try {
+    const { goal } = await api.get<{ goal: unknown }>(`/api/goal?chatId=${encodeURIComponent(chatId)}`);
+    if (reading.get(chatId) === read) applyGoalFrame(chatId, goal);
+  }
   catch { /* an older host has no goal route: no bar */ }
+  finally { if (reading.get(chatId) === read) reading.delete(chatId); }
 }
 
 /** Pause, change or remove the goal. The host answers at once with the goal as it now is. */

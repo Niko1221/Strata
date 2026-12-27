@@ -127,7 +127,10 @@ function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
   if(isNativeStrataFamily(family.family)){const ordered=family.family===DSV41_FAMILY?orderDsv41Sizes(family.sizes):family.family===GLIMMER_FAMILY?orderGlimmerSizes(family.sizes):family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):family.family===NEMOCHONK_FAMILY?orderNemochonkSizes(family.sizes):family.family===LING_FAMILY?family.sizes:family.family===QWEN4_FAMILY?orderQwen4Sizes(family.sizes):orderHy4Sizes(family.sizes);groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,sizes:ordered.map(size=>({...size,sourceFamily:family.family,edition:family.family===DSV41_FAMILY?'GSQ-RCO':family.family===GLIMMER_FAMILY?(/CHiPS-/i.test(size.model)?'Kujirachan CHiPS':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':/^INT4-Q4_K$/i.test(size.model)?'Meta':'Unsloth'):family.family===NEMOCHONK_FAMILY?(/^CHiPS-/i.test(size.model)?'Kujirachan CHiPS':(isNemochonkGsqrcoModel(size.model)||/^GSQ-RCO-/i.test(size.model))?'ISTA-DASLab GSQ-RCO':''):family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':''):family.family===QWEN4_FAMILY?'':family.family===HY4_FAMILY?(isHy4GsqrcoModel(size.model)?'ISTA-DASLab GSQ-RCO':isHy4XylolabsModel(size.model)?'Xylolabs':size.format==='gguf'?'GGUF':''):size.format==='gguf'?'GGUF':'',images:family.images}))});continue;}
   if(family.feed){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,feed:true,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:family.images}))});continue;}
   if(isOrnithFamily(family)){groups[1].images ||= family.images;groups[1].sizes.push(...family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'Ornith',images:family.images})));continue;}
-  const target=/qwen3[._-]?6|35b[-_]?a3b/i.test(family.title+' '+family.family)?groups[1]:['qwen','swift','coder','unsloth','gyro'].includes(family.family)||/qwen3[._-]?8|flash.next/i.test(family.title)?groups[0]:undefined;
+  // Source IDs survive localized titles and renamed packs, including NVIDIA conversions.
+  const target=['qwen','swift','coder','unsloth','gyro','nvfp4'].includes(family.family)?groups[0]:
+    family.family==='qwen36'||/qwen3[._-]?6|35b[-_]?a3b/i.test(family.title+' '+family.family)?groups[1]:
+    /qwen3[._-]?8|flash.next/i.test(family.title)?groups[0]:undefined;
   if(!target)continue;
   const edition=target===groups[0]?({swift:'Swift 1.5',coder:'Coder',unsloth:'Unsloth',gyro:'Gyro'} as Record<string,string>)[family.family]??'':'';
   target.images ||= family.images;
@@ -140,7 +143,7 @@ function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
 /** Where the first-run model step starts: a version already on this computer and ready (the recommended one if it is among them), else the catalog's recommendation. Null when neither is in the list (the caller then keeps its own fallback). */
 export function startingChoice(families:CatalogModel[],readyIds:string[],pick?:{family?:string|null;model?:string|null}|null):{family:string;size:string}|null{
  const ready=new Set(readyIds);
- const recommended=pick?.family&&pick.model?families.flatMap(f=>f.sizes.filter(s=>s.model===pick.model&&(s.sourceFamily===pick.family||f.family===pick.family)).map(s=>({family:f.family,size:s.id}))):[];
+ const recommended=pick?.family&&pick.model?families.flatMap(f=>f.sizes.filter(s=>!s.custom&&s.offered!==false&&s.model===pick.model&&s.sourceFamily===pick.family).map(s=>({family:f.family,size:s.id}))):[];
  const have=recommended.find(r=>ready.has(r.size))??families.flatMap(f=>f.sizes.filter(s=>ready.has(s.id)).map(s=>({family:f.family,size:s.id})))[0];
  return have??recommended[0]??null;
 }

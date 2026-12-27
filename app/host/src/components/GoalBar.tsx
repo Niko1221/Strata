@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { tr } from '../lib/i18n';
 import { goalAction, useGoal, type Goal } from '../lib/goal';
+import { usePlanQuiet } from '../lib/plan';
 import { pushToast, resumeGoal, useStore } from '../lib/store';
 import { plainFailureText } from '../lib/plain-errors';
 import { Btn, Dialog, Icon, IconBtn } from './ui';
@@ -20,13 +21,16 @@ export function goalStatusText(goal: Goal, awaitingQuestion = false): string {
  * The goal of this chat, as a slim bar attached above the message box: part of the chat, but separate. Icon-only Pause or Resume, Edit and
  * Remove. The host owns the goal; every button asks it and draws the answer.
  */
-export function GoalBar({ chatId }: { chatId: string | null | undefined }) {
-  const goal = useGoal(chatId);
+export function GoalBar({ chatId, embedded = false, onImprove }: { chatId: string | null | undefined; embedded?: boolean; onImprove?: () => void }) {
+  const goal = useGoal(chatId, !embedded);
+  const plan = usePlanQuiet(chatId);
   const streaming = useStore(s => s.streaming);
   const awaitingQuestion = useStore(s => !!(chatId && s.agentAsks[chatId]?.length));
   const [editing, setEditing] = useState(false), [removing, setRemoving] = useState(false), [text, setText] = useState(''), [busy, setBusy] = useState(false);
   useEffect(() => { setEditing(false); setRemoving(false); }, [chatId]);
   if (!chatId || !goal) return null;
+  const inPlan = plan?.state === 'running' || plan?.state === 'paused';
+  if (embedded !== inPlan) return null;
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
     try { await fn(); }
@@ -38,7 +42,8 @@ export function GoalBar({ chatId }: { chatId: string | null | undefined }) {
     <div className="goalbar" data-phase={goal.phase} role="group" aria-label={tr("Goal")}>
       <Icon name={goal.phase === 'complete' ? 'check' : 'bolt'} size={16}/>
       <span className="goalbar__text" title={goal.objective}><strong>{tr("Goal")}</strong><span> · {goal.objective}</span><span className="goalbar__state"> · {goalStatusText(goal, awaitingQuestion)}</span></span>
-      {goal.phase !== 'complete' ? (resumable
+      {goal.phase === 'complete' && onImprove && <Btn size="sm" variant="ghost" onClick={onImprove}>{tr('Keep improving')}</Btn>}
+      {goal.phase !== 'complete' && !(embedded && plan?.state === 'paused') ? (resumable
         ? <IconBtn name="play" title={tr("Resume the goal")} size={16} disabled={busy || streaming} onClick={() => void run(() => resumeGoal())}/>
         : <IconBtn name="pause" title={tr("Pause the goal")} size={16} disabled={busy} onClick={() => void run(() => goalAction(chatId, 'pause'))}/>) : null}
       {goal.phase !== 'complete' ? <IconBtn name="pencil" title={tr("Edit the goal")} size={16} disabled={busy} onClick={() => { setText(goal.objective); setEditing(true); }}/> : null}
