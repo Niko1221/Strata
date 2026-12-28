@@ -400,7 +400,7 @@ for (const name of referenced) {
   for (const file of [...readdirSync(join(ROOT, 'src'), { recursive: true })].filter((f) => /\.tsx?$/.test(String(f)))) {
     const full = join(ROOT, 'src', String(file));
     if (!statSync(full).isFile()) continue;
-    for (const m of readFileSync(full, 'utf8').matchAll(/setProperty\(\s*['"`](--st-[a-z0-9-]+)/g)) declared.add(m[1]);
+    for (const m of readFileSync(full, 'utf8').matchAll(/(?:setProperty|\bstyle)\(\s*['"`](--st-[a-z0-9-]+)/g)) declared.add(m[1]);
   }
   const used = new Map();
   for (const m of all.matchAll(/var\((--st-[a-z0-9-]+)/g)) {

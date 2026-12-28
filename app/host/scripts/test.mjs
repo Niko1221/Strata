@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /** Enumerate test files explicitly so npm test works without shell glob expansion. */
-import {readdirSync} from 'node:fs';
+import {existsSync,readdirSync} from 'node:fs';
 import {spawn} from 'node:child_process';
 import {resolve} from 'node:path';
 const root=resolve(import.meta.dirname,'..');
@@ -22,4 +22,10 @@ if(process.platform==='win32'&&env.PSModulePath){const ps7=p=>{const l=p.toLower
 const timeout=Number(process.env.STRATA_TEST_TIMEOUT_MS)||600000;
 const child=spawn(process.execPath,['--test',`--test-timeout=${timeout}`,...process.argv.slice(2),...files],{cwd:root,stdio:'inherit',env});
 child.on('error',error=>{console.error(error.message);process.exitCode=1;});
-child.on('exit',(code,signal)=>{process.exitCode=code??(signal?1:0);});
+child.on('exit',(code,signal)=>{
+  process.exitCode=code??(signal?1:0);
+  /* Without a staged Harness every test of the agent (goals, plans, stop, resume) is skipped and the rest is green: say so, and fail where a complete run is wanted. */
+  if(env.STRATA_HARNESS_DIR&&existsSync(env.STRATA_HARNESS_DIR))return;
+  console.error('\nSkipped: every test that needs the Harness (goals, plans, tools, stop and resume). Set STRATA_HARNESS_DIR to a staged Harness to run them.');
+  if(env.STRATA_REQUIRE_HARNESS==='1')process.exitCode=1;
+});
