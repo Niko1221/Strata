@@ -11,13 +11,15 @@ import { cancelOnAbort } from './stream-abort.mjs';
 
 export const BENCHMARK_STAGES = Object.freeze([
   Object.freeze({ id: 'conv', label: 'Conversation', kind: 'write', maxTokens: 1200, temperature: 0.6 }),
-  Object.freeze({ id: 'struct', label: 'Structured JSON', kind: 'write', maxTokens: 8192, temperature: 0 }),
+  Object.freeze({ id: 'struct', label: 'Structured JSON', kind: 'write', maxTokens: 2048, temperature: 0 }),
   Object.freeze({ id: 'prose', label: 'Prose', kind: 'write', maxTokens: 1200, temperature: 0.6 }),
   Object.freeze({ id: 'prefill', label: 'Prefill', kind: 'read', maxTokens: 32, temperature: 0 }),
 ]);
 
-export const DEFAULT_WRITE_BUDGET_MS = 20_000;
-export const DEFAULT_PREFILL_TIMEOUT_MS = 120_000;
+/** 0 = run every writing stage to natural completion so the engine always returns exact timings. */
+export const DEFAULT_WRITE_BUDGET_MS = 0;
+export const DEFAULT_WRITE_TIMEOUT_MS = 180_000;
+export const DEFAULT_PREFILL_TIMEOUT_MS = 180_000;
 const FILLER_CHARS = 32_700;
 const FILLER_CHARS_PER_TOKEN = 32_700 / 16_210;
 
@@ -98,7 +100,7 @@ export function stagePayload(id, instance, { maxContext, now = Date.now } = {}) 
     temperature = 0.6;
   } else if (id === 'struct') {
     prompt = 'Output a JSON array of 200 objects with no prose and no markdown code fences. Every object must have these exact keys and values in order: "id" (sequential integer 1..200), "status" ("active"), "region" ("us-east-1"), "role" ("worker"), "tier" ("standard"), "enabled" (true), "tags" (["prod","v1"]). Start immediately with [ and end with ].';
-    maxTokens = 8192;
+    maxTokens = 2048;
     temperature = 0;
   } else if (id === 'prose') {
     prompt = 'Write an essay on the Odyssey.';
@@ -485,7 +487,7 @@ async function runSingleStage({
   };
 
   const guardMs = stage.kind === 'write'
-    ? Math.max(60_000, stageBudgetMs * 3)
+    ? (stageBudgetMs > 0 ? Math.max(60_000, stageBudgetMs * 3) : DEFAULT_WRITE_TIMEOUT_MS)
     : prefillTimeoutMs;
   guardTimer = setTimeout(() => {
     capped = true;
@@ -493,7 +495,9 @@ async function runSingleStage({
   }, guardMs);
   guardTimer.unref?.();
 
-  const estimateTokens = () => (chunks > 0 ? (chars / chunks < 8 ? chunks : Math.ceil(chars / 4)) : 0);
+  // JSON averages ~2.5 chars/token (short punctuation & keys), prose/conversation ~4 chars/token.
+  const charsPerToken = stage.id === 'struct' ? 2.5 : 4;
+  const estimateTokens = () => (chunks > 0 ? (chars / chunks < 6 ? chunks : Math.ceil(chars / charsPerToken)) : 0);
 
   const emitLive = (force = false) => {
     const t = now();
@@ -518,9 +522,14 @@ async function runSingleStage({
         stage.maxTokens > 0 ? Math.round((tokens / stage.maxTokens) * 100) : 0,
       ))
       : firstTokenAt !== null ? 90 : Math.min(85, Math.round((elapsedMs / Math.max(2000, Math.min(20_000, prefillTimeoutMs))) * 85));
-    const remainingMs = stage.kind === 'write' && firstTokenAt !== null && stageBudgetMs > 0
-      ? Math.max(0, stageBudgetMs - decodeMs)
-      : null;
+    let remainingMs = null;
+    if (stage.kind === 'write' && firstTokenAt !== null) {
+      if (stageBudgetMs > 0) {
+        remainingMs = Math.max(0, stageBudgetMs - decodeMs);
+      } else if (liveTps && liveTps > 0 && tokens >= 16 && stage.maxTokens > tokens) {
+        remainingMs = Math.round(((stage.maxTokens - tokens) / liveTps) * 1000);
+      }
+    }
     onTick?.({ tps: liveTps, tokens, elapsedMs, remainingMs, pct });
   };
 
@@ -678,6 +687,12 @@ async function runSingleStage({
   if (Number.isFinite(engineDecodeTps) && engineDecodeTps > 0) {
     const row = { tps: round1(engineDecodeTps) };
     if (predictedN > 0) row.n = Math.round(predictedN);
+    const draftN = Number(timings?.draft_n);
+    const draftAccepted = Number(timings?.draft_n_accepted);
+    if (Number.isFinite(draftN) && draftN > 0) {
+      row.draftN = Math.round(draftN);
+      if (Number.isFinite(draftAccepted) && draftAccepted >= 0) row.draftAccepted = Math.round(draftAccepted);
+    }
     return row;
   }
   if (predictedN > 0) {
@@ -726,13 +741,27 @@ export async function runFourStageBenchmark({
     const totalPct = Math.round(
       stageStates.reduce((acc, st) => acc + (st.state === 'done' || st.state === 'skipped' ? 100 : st.pct), 0) / stageStates.length,
     );
-    const remainingStages = stageStates.slice(activeIndex + 1).filter(s => s.kind === 'write').length;
-    const activeRemaining = stageStates[activeIndex]?.remainingMs ?? (stageStates[activeIndex]?.kind === 'write' ? stageBudgetMs : 5000);
-    const etaMs = Math.max(0, activeRemaining + remainingStages * stageBudgetMs);
+    const active = stageStates[activeIndex];
+    const remainingWriteStages = BENCHMARK_STAGES.slice(activeIndex + 1).filter(s => s.kind === 'write');
+    let etaMs = null;
+    if (stageBudgetMs > 0) {
+      const activeRemaining = active?.remainingMs ?? (active?.kind === 'write' ? stageBudgetMs : 5000);
+      etaMs = Math.max(0, activeRemaining + remainingWriteStages.length * stageBudgetMs);
+    } else {
+      const observedWriteTps = active?.kind === 'write' && active.tps > 0
+        ? active.tps
+        : [...stageStates].reverse().find(s => s.kind === 'write' && s.tps > 0)?.tps ?? null;
+      if (observedWriteTps && observedWriteTps > 0) {
+        const activeRem = active?.remainingMs ?? (active?.kind === 'read' ? 4000 : 0);
+        const futureWriteMs = remainingWriteStages.reduce((acc, s) => acc + Math.round((s.maxTokens / observedWriteTps) * 1000), 0);
+        const hasPrefillAhead = BENCHMARK_STAGES.slice(activeIndex + 1).some(s => s.kind === 'read');
+        etaMs = Math.max(0, activeRem + futureWriteMs + (hasPrefillAhead ? 5000 : 0));
+      }
+    }
     onProgress({
       stageIndex: activeIndex,
-      stageId: stageStates[activeIndex]?.id ?? null,
-      stageLabel: stageStates[activeIndex]?.label ?? '',
+      stageId: active?.id ?? null,
+      stageLabel: active?.label ?? '',
       stages: stageStates.map(s => ({ ...s })),
       percent: Math.min(100, totalPct),
       elapsedMs: now() - startedAt,

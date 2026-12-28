@@ -255,5 +255,18 @@
  "apprev848": "Control actualizado. La actualización del motor sigue pendiente — instálala en Modelos → Motores para terminar.",
  "apprev849": "Hugging Face / Oficial",
  "apprev850": "ModelScope (China)",
- "apprev851": "Espejo HF"
+ "apprev851": "Espejo HF",
+ "apprev901": "Salida de matriz JSON",
+ "apprev902": "Decodificación",
+ "apprev903": "Pregunta técnica · hasta 1.200 tok",
+ "apprev904": "JSON de 200 objetos · hasta 2.048 tok",
+ "apprev905": "Ensayo largo · hasta 1.200 tok",
+ "apprev906": "Velocidad de lectura de 16K",
+ "apprev907": "No cargado",
+ "apprev908": "Secuencia de benchmark",
+ "apprev909": "Cargar modelo",
+ "apprev910": "Ejecutar 4 pruebas",
+ "apprev911": "Crear tarjeta compartible",
+ "apprev912": "Cargas medidas",
+ "apprev913": "4 pasadas secuenciales · sin razonamiento"
 }

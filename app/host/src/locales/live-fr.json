@@ -255,5 +255,18 @@
  "apprev848": "Control mis à jour. La mise à jour du moteur est encore en attente — installez-la dans Modèles → Moteurs pour terminer.",
  "apprev849": "Hugging Face / Officiel",
  "apprev850": "ModelScope (Chine)",
- "apprev851": "Miroir HF"
+ "apprev851": "Miroir HF",
+ "apprev901": "Sortie tableau JSON",
+ "apprev902": "Décodage",
+ "apprev903": "Question technique · jusqu'à 1 200 tok",
+ "apprev904": "JSON 200 objets · jusqu'à 2 048 tok",
+ "apprev905": "Essai long · jusqu'à 1 200 tok",
+ "apprev906": "Vitesse de lecture 16K",
+ "apprev907": "Non chargé",
+ "apprev908": "Séquence de benchmark",
+ "apprev909": "Charger le modèle",
+ "apprev910": "Lancer les 4 tests",
+ "apprev911": "Créer la carte",
+ "apprev912": "Charges mesurées",
+ "apprev913": "4 passes séquentielles · réflexion désactivée"
 }

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { transform } from 'esbuild';
 import {
   BENCHMARK_STAGES,
+  DEFAULT_WRITE_BUDGET_MS,
   benchmarkFilename,
   cleanModelName,
   filler,
@@ -168,9 +169,11 @@ test('Part 2: filler() matches bench.rs exactly (32,700 chars and exact SHA-256)
 
 test('Part 2: stagePayload turns thinking OFF per model family, uses exact settings, and shortens prefill on small context', () => {
   assert.deepEqual(BENCHMARK_STAGES.map(s => s.id), ['conv', 'struct', 'prose', 'prefill']);
+  // Default has NO mid-stream abort so strata-serve always returns exact engine timings.
+  assert.equal(DEFAULT_WRITE_BUDGET_MS, 0);
 
   const qwen = stagePayload('struct', { apiModelId: 'qwen4', arch: 'qwen4_35b' });
-  assert.equal(qwen.payload.max_tokens, 8192);
+  assert.equal(qwen.payload.max_tokens, 2048);
   assert.equal(qwen.payload.temperature, 0);
   assert.equal(qwen.payload.presence_penalty, 0);
   assert.equal(qwen.payload.stream, true);
@@ -460,6 +463,10 @@ test('Part 2: UI places Benchmark left of Load/Unload in ModelLibrary, next to S
   assert.match(dlg, /tr\('Save Image'\)/);
   assert.match(dlg, /tr\('Share to X'\)/);
   assert.match(dlg, /tr\('Share to Reddit'\)/);
+  assert.doesNotMatch(dlg, /tr\('Estimated'\)/, 'No Estimated badge in BenchmarkDialog');
+  assert.match(dlg, /bench-hero/);
+  assert.match(dlg, /bench-flow/);
+  assert.match(dlg, /bench-plan__grid/);
   assert.doesNotMatch(dlg, /video\.mp4|Download video|Save video/i);
 });
 

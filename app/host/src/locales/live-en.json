@@ -255,5 +255,18 @@
  "apprev848": "Control updated. Engine update is still pending — install it in Models → Engines to finish.",
  "apprev849": "Hugging Face / Official",
  "apprev850": "ModelScope (China)",
- "apprev851": "HF Mirror"
+ "apprev851": "HF Mirror",
+ "apprev901": "JSON array output",
+ "apprev902": "Decode",
+ "apprev903": "Technical Q&A · up to 1,200 tok",
+ "apprev904": "200-object JSON · up to 2,048 tok",
+ "apprev905": "Long-form essay · up to 1,200 tok",
+ "apprev906": "16K prompt read speed",
+ "apprev907": "Not loaded",
+ "apprev908": "Benchmark sequence",
+ "apprev909": "Load model",
+ "apprev910": "Run 4-stage suite",
+ "apprev911": "Build share card",
+ "apprev912": "Measured workloads",
+ "apprev913": "4 sequential passes · thinking off"
 }

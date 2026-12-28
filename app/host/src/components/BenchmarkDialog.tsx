@@ -6,6 +6,7 @@ import { nativeAction, refreshNative, useNative, type NativeJob } from '../lib/n
 import { instanceReady } from '../lib/no-model';
 import { asDataURL, saveSnapshot } from '../lib/snapshot-output';
 import { shareImageToSocial } from '../lib/social-share';
+import { useStore } from '../lib/store';
 import type { LibraryEntry } from '../lib/model-library';
 import { ModelLogo } from './ModelLogo';
 import { Bar, Btn, Dialog, ErrorNotice, Icon, Seg } from './ui';
@@ -83,9 +84,21 @@ const DEFAULT_STAGES: StageProgress[] = [
 
 const STAGE_SUB: Record<StageProgress['id'], string> = {
   conv: 'Technical answer',
-  struct: 'Structured JSON',
+  struct: 'JSON array output',
   prose: 'Essay writing',
   prefill: 'Long prompt reading',
+};
+
+const STAGE_META: Record<StageProgress['id'], { num: string; tag: string; detail: string }> = {
+  conv: { num: '01', tag: 'Decode', detail: 'Technical Q&A · up to 1,200 tok' },
+  struct: { num: '02', tag: 'Decode', detail: '200-object JSON · up to 2,048 tok' },
+  prose: { num: '03', tag: 'Decode', detail: 'Long-form essay · up to 1,200 tok' },
+  prefill: { num: '04', tag: 'Prefill', detail: '16K prompt read speed' },
+};
+
+const formatContext = (ctx: number | null | undefined) => {
+  if (typeof ctx !== 'number' || !Number.isFinite(ctx) || ctx <= 0) return '';
+  return ctx >= 1024 ? `${Math.round(ctx / 1024)}K context` : `${ctx} context`;
 };
 
 const fmtNum = (value: number | null | undefined, digits = 1) =>
@@ -160,6 +173,7 @@ function BenchmarkSheet({
   onLoadModel?: (entry: LibraryEntry) => Promise<string | null>;
 }) {
   const native = useNative();
+  const hardware = useStore(s => s.hardware);
   const [closing, setClosing] = useState(false);
   const [phase, setPhase] = useState<'ready' | 'loading' | 'running' | 'result' | 'stopped'>('ready');
   const [loadJobId, setLoadJobId] = useState<string>('');
@@ -476,6 +490,15 @@ function BenchmarkSheet({
   const etaText = formatSeconds(progress?.etaMs);
   const top = topWritingSpeed(report);
   const canRerun = !!liveInstance && !native?.jobs.some(j => j.state === 'running');
+  const hwSummary = useMemo(() => {
+    const accel = hardware?.accelerator;
+    const gpuLabel = accel?.label && !/^CPU\b/i.test(accel.label)
+      ? `${accel.label}${accel.usableVramGb > 0 ? ` · ${Math.round(accel.usableVramGb)} GB` : ''}`
+      : '';
+    const ramLabel = hardware?.memory?.totalGb ? `${Math.round(hardware.memory.totalGb)} GB RAM` : '';
+    return { gpuLabel, ramLabel };
+  }, [hardware]);
+  const ctxLabel = formatContext(liveInstance?.context ?? target.context);
 
   const headerActions = phase === 'result' ? (
     <Seg
@@ -491,12 +514,12 @@ function BenchmarkSheet({
 
   const actions = phase === 'ready' ? (
     <>
-      <Btn onClick={close}>{tr('Cancel')}</Btn>
       {previousReport && (
-        <Btn variant="ghost" onClick={() => { setReport(previousReport); setPhase('result'); }}>
+        <Btn className="bench-rerun" variant="ghost" onClick={() => { setReport(previousReport); setPhase('result'); }}>
           {tr('View last result')}
         </Btn>
       )}
+      <Btn onClick={close}>{tr('Cancel')}</Btn>
       {liveInstance ? (
         <Btn variant="primary" icon="bench" onClick={() => void startBenchmark(liveInstance.id)}>
           {tr('Start benchmark')}
@@ -553,42 +576,95 @@ function BenchmarkSheet({
       onClose={close}
       onClosed={onClose}
       title={tr('Benchmark')}
-      className="bench-dialog"
+      className={phase === 'ready' || phase === 'loading' || phase === 'stopped' ? 'bench-dialog bench-dialog--compact' : 'bench-dialog'}
       headerActions={headerActions}
       actions={actions}
     >
       {phase === 'ready' && (
         <div className="bench-intro">
-          <div className="bench-model-banner">
-            <ModelLogo family={target.family} title={target.title} size={40} />
-            <div className="bench-model-banner__info">
-              <strong>{target.title}</strong>
-              <span className="bench-model-banner__meta">
-                {[target.quant, liveInstance ? tr('Loaded and ready') : tr('Will load before benchmarking')].filter(Boolean).join(' · ')}
-              </span>
-            </div>
-          </div>
-          <p className="small muted">
-            {tr('Runs four short tests in sequence — Conversation, Structured JSON, Prose, and Prefill — and builds a shareable benchmark card.')}
-          </p>
-          {!liveInstance && !!target.replacing?.length && (
-            <p className="small muted" role="status">
-              {tr('Loading will replace {0}.', [target.replacing.join(', ')])}
-            </p>
-          )}
-          <div className="bench-stages">
-            {DEFAULT_STAGES.map(stage => (
-              <div key={stage.id} className="bench-stage">
-                <div className="bench-stage__top">
-                  <span className="bench-stage__label">
-                    <span className="bench-stage__dot" />
-                    {tr(stage.label)}
+          <div className="bench-hero">
+            <div className="bench-hero__head">
+              <div className="bench-hero__logo">
+                <ModelLogo family={target.family} title={target.title} size={42} />
+              </div>
+              <div className="bench-hero__copy">
+                <div className="bench-hero__title-row">
+                  <strong className="bench-hero__title">{target.title}</strong>
+                  <span className={liveInstance ? 'bench-status-pill bench-status-pill--ready' : 'bench-status-pill bench-status-pill--idle'}>
+                    <span className="bench-status-pill__dot" />
+                    {liveInstance ? tr('Ready') : tr('Not loaded')}
                   </span>
-                  <span className="bench-stage__sub">{tr(STAGE_SUB[stage.id])}</span>
+                </div>
+                <div className="bench-hero__chips">
+                  {target.quant && <span className="bench-chip bench-chip--strong">{target.quant}</span>}
+                  {ctxLabel && <span className="bench-chip">{ctxLabel}</span>}
+                  {hwSummary.gpuLabel && (
+                    <span className="bench-chip">
+                      <Icon name="gpu" size={13} />
+                      {hwSummary.gpuLabel}
+                    </span>
+                  )}
+                  {hwSummary.ramLabel && (
+                    <span className="bench-chip">
+                      <Icon name="memory" size={13} />
+                      {hwSummary.ramLabel}
+                    </span>
+                  )}
                 </div>
               </div>
-            ))}
+            </div>
+
+            {!liveInstance && (
+              <div className="bench-flow" aria-label={tr('Benchmark sequence')}>
+                <div className="bench-flow__step bench-flow__step--next">
+                  <span className="bench-flow__num">1</span>
+                  <span>{tr('Load model')}</span>
+                </div>
+                <span className="bench-flow__arrow" aria-hidden="true">→</span>
+                <div className="bench-flow__step">
+                  <span className="bench-flow__num">2</span>
+                  <span>{tr('Run 4-stage suite')}</span>
+                </div>
+                <span className="bench-flow__arrow" aria-hidden="true">→</span>
+                <div className="bench-flow__step">
+                  <span className="bench-flow__num">3</span>
+                  <span>{tr('Build share card')}</span>
+                </div>
+              </div>
+            )}
           </div>
+
+          {!liveInstance && !!target.replacing?.length && (
+            <div className="bench-callout" role="status">
+              <Icon name="info" size={15} />
+              <span>{tr('Loading will replace {0}.', [target.replacing.join(', ')])}</span>
+            </div>
+          )}
+
+          <div className="bench-plan">
+            <div className="bench-plan__head">
+              <span className="bench-plan__eyebrow">{tr('Measured workloads')}</span>
+              <span className="bench-plan__caption">{tr('4 sequential passes · thinking off')}</span>
+            </div>
+            <div className="bench-plan__grid">
+              {DEFAULT_STAGES.map(stage => {
+                const meta = STAGE_META[stage.id];
+                return (
+                  <div key={stage.id} className="bench-plan__item">
+                    <div className="bench-plan__top">
+                      <span className="bench-plan__num">{meta.num}</span>
+                      <span className="bench-plan__name">{tr(stage.label)}</span>
+                      <span className={stage.kind === 'read' ? 'bench-plan__tag bench-plan__tag--read' : 'bench-plan__tag'}>
+                        {tr(meta.tag)}
+                      </span>
+                    </div>
+                    <span className="bench-plan__detail">{tr(meta.detail)}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
           {error && <ErrorNotice message={error} onDismiss={() => setError('')} />}
         </div>
       )}
@@ -652,7 +728,6 @@ function BenchmarkSheet({
                   <div className={stage.tps != null ? 'bench-stage__speed' : 'bench-stage__speed bench-stage__speed--muted'}>
                     <span>{stage.tps != null ? fmtNum(stage.tps, digits) : '—'}</span>
                     {stage.tps != null && <span className="bench-stage__unit">tok/s</span>}
-                    {stage.est && <span className="bench-stage__est">{tr('Estimated')}</span>}
                   </div>
                   {runningStage && <Bar value={stage.pct} size="sm" label={tr(stage.label)} />}
                 </div>
@@ -733,7 +808,6 @@ function BenchmarkSheet({
                       <div className={row ? 'bench-stage__speed' : 'bench-stage__speed bench-stage__speed--muted'}>
                         <span>{row ? fmtNum(row.tps, digits) : '—'}</span>
                         {row && <span className="bench-stage__unit">tok/s</span>}
-                        {row?.est && <span className="bench-stage__est">{tr('Estimated')}</span>}
                       </div>
                     </div>
                   );

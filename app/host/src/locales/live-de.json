@@ -255,5 +255,18 @@
  "apprev848": "Control wurde aktualisiert. Das Engine-Update steht noch aus — installiere es unter Modelle → Engines, um abzuschließen.",
  "apprev849": "Hugging Face / Offiziell",
  "apprev850": "ModelScope (China)",
- "apprev851": "HF-Mirror"
+ "apprev851": "HF-Mirror",
+ "apprev901": "JSON-Array-Ausgabe",
+ "apprev902": "Dekodieren",
+ "apprev903": "Fachfrage · bis zu 1.200 Token",
+ "apprev904": "200-Objekte-JSON · bis zu 2.048 Token",
+ "apprev905": "Langer Aufsatz · bis zu 1.200 Token",
+ "apprev906": "16K-Prompt-Lesegeschwindigkeit",
+ "apprev907": "Nicht geladen",
+ "apprev908": "Benchmark-Ablauf",
+ "apprev909": "Modell laden",
+ "apprev910": "4-Stufen-Test starten",
+ "apprev911": "Teilen-Karte erstellen",
+ "apprev912": "Gemessene Workloads",
+ "apprev913": "4 Durchläufe nacheinander · Denken aus"
 }

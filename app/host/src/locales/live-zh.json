@@ -255,5 +255,18 @@
  "apprev848": "Control 已更新。引擎更新仍在等待中 — 请前往「模型 → 引擎」安装以完成更新。",
  "apprev849": "Hugging Face / 官方源",
  "apprev850": "ModelScope（中国大陆）",
- "apprev851": "HF 镜像站"
+ "apprev851": "HF 镜像站",
+ "apprev901": "JSON 数组输出",
+ "apprev902": "解码",
+ "apprev903": "技术问答 · 最多 1,200 tok",
+ "apprev904": "200 条 JSON 对象 · 最多 2,048 tok",
+ "apprev905": "长篇散文 · 最多 1,200 tok",
+ "apprev906": "16K 提示词读取速度",
+ "apprev907": "未加载",
+ "apprev908": "基准测试流程",
+ "apprev909": "加载模型",
+ "apprev910": "运行 4 项测试",
+ "apprev911": "生成分享卡片",
+ "apprev912": "测试项目",
+ "apprev913": "顺序运行 4 项 · 关闭思考"
 }

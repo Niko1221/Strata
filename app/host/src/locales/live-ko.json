@@ -255,5 +255,18 @@
  "apprev848": "Control이 업데이트되었습니다. 엔진 업데이트가 아직 대기 중입니다 — 완료하려면 모델 → 엔진에서 설치하세요.",
  "apprev849": "Hugging Face / 공식",
  "apprev850": "ModelScope (중국)",
- "apprev851": "HF 미러"
+ "apprev851": "HF 미러",
+ "apprev901": "JSON 배열 출력",
+ "apprev902": "디코드",
+ "apprev903": "기술 문답 · 최대 1,200 tok",
+ "apprev904": "200개 객체 JSON · 최대 2,048 tok",
+ "apprev905": "장문 에세이 · 최대 1,200 tok",
+ "apprev906": "16K 프롬프트 읽기 속도",
+ "apprev907": "로드되지 않음",
+ "apprev908": "벤치마크 순서",
+ "apprev909": "모델 로드",
+ "apprev910": "4단계 테스트 실행",
+ "apprev911": "공유 카드 생성",
+ "apprev912": "측정 워크로드",
+ "apprev913": "4단계 순차 실행 · 사고 끔"
 }
