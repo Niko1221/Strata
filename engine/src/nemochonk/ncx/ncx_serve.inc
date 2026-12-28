@@ -191,7 +191,7 @@ static bool ncx_ckpt_parks(const NcxCkpt& c, int len, const std::vector<int>& li
 
 // With `kv`, the caller provides the payload buffer: the DSA rows, then one GDP blob per checkpoint. The blobs then stay out of `p`.
 static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& live, const std::vector<NcxImgSig>& live_imgs,
-                          const std::vector<NcxCkpt>& cks, uint8_t* kv = nullptr) {
+                          const std::vector<NcxCkpt>& cks, uint8_t* kv = nullptr, bool mapped = false) {
     const int len = e.pos;
     p.saved_len = len;
     p.toks.assign(live.begin(), live.begin() + len);
@@ -269,6 +269,12 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
         if (ikc16_b > 0 && l.dsa.ikc_f16) {
             CK(cudaMemcpyAsync(b + xoff, l.dsa.ikc_f16, ikc16_b, cudaMemcpyDeviceToHost, e.st));
         }
+#if __cplusplus >= 202002L
+        if (mapped) {
+            CK(cudaStreamSynchronize(e.st));
+            strata::core::settle_mapping(b, lb, true);
+        }
+#endif
         off += lb;
     }
     const bool mtp_valid = e.mtp.loaded && e.mtp.mpos == len - 1 && len > 1 && e.mtp.kc_i8 != nullptr;
@@ -297,7 +303,7 @@ static void ncx_park_save(Engine& e, NcxParkedConv& p, const std::vector<int>& l
     CK(cudaStreamSynchronize(e.st));
 }
 
-static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck, size_t& h2d_bytes_out, const uint8_t* kv = nullptr) {
+static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& ck, size_t& h2d_bytes_out, const uint8_t* kv = nullptr, bool mapped = false) {
     if (!kv) kv = p.dsa_kv.data();
     const int pc = (int)ck.toks.size();
     e.reset();
@@ -365,6 +371,12 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
             h2d_bytes += 2 * rkc_b + rikc_b;
         }
         h2d_bytes += copy_kc_b + copy_vc_b + copy_ikc_b;
+#if __cplusplus >= 202002L
+        if (mapped) {
+            CK(cudaStreamSynchronize(e.st));
+            strata::core::settle_mapping(b, saved_lb, false);
+        }
+#endif
         off += saved_lb;
     }
     if (e.mtp.loaded && ck.mtp_ok && p.mtp_w == e.mtp.W_mtp && !p.mtp_ring.empty()) {
