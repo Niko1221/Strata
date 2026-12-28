@@ -197,7 +197,7 @@ AppleArchProfile detect_arch_profile(mtl::Context& cx, const std::string& msl_di
         p.decode_once = false;
         p.m4_down_nr1 = false;
         p.moe_ms = 8;
-        p.gemv16_eligible = resident_uma;
+        p.gemv16_eligible = true;
         p.resident_draft_k = 5;   // silicon-proven faster than k=7 at both 8K (+8.4%) and 128K (+3.5%) on M5 Max!
     } else if (has_a9 && is_m4) {
         p.tier = AppleArchTier::M4_APPLE9;
@@ -205,7 +205,7 @@ AppleArchProfile detect_arch_profile(mtl::Context& cx, const std::string& msl_di
         p.decode_once = false;
         p.m4_down_nr1 = true;   // avoids M4 Apple9 NR=2 down-tile register spill
         p.moe_ms = 4;
-        p.gemv16_eligible = resident_uma;
+        p.gemv16_eligible = true;
         p.resident_draft_k = 5;   // silicon-proven faster than k=7 at both 8K (+8.4%) and 128K (+3.5%) on M5 Max!
     } else if (has_a9) {
         p.tier = AppleArchTier::M3_APPLE9;
@@ -213,7 +213,7 @@ AppleArchProfile detect_arch_profile(mtl::Context& cx, const std::string& msl_di
         p.decode_once = false;
         p.m4_down_nr1 = false;
         p.moe_ms = 4;
-        p.gemv16_eligible = resident_uma;
+        p.gemv16_eligible = true;
         p.resident_draft_k = 5;   // silicon-proven faster than k=7 at both 8K (+8.4%) and 128K (+3.5%) on M5 Max!
     } else {
         p.tier = AppleArchTier::M1M2_APPLE78;
@@ -221,9 +221,10 @@ AppleArchProfile detect_arch_profile(mtl::Context& cx, const std::string& msl_di
         p.decode_once = true;   // Apple7/8 M1/M2 GEMV_DECODE_ONCE
         p.m4_down_nr1 = false;
         p.moe_ms = 4;
-        p.gemv16_eligible = resident_uma;
+        p.gemv16_eligible = true;
         p.resident_draft_k = 5;
     }
+    (void)resident_uma;
     return p;
 }
 
@@ -267,23 +268,27 @@ int compile_hy4_v2_library(mtl::Context& cx, const std::string& msl_dir, bool en
 
     std::string prelude = strata_hy4_flash_metal::hy4_flash_prelude();
     if (enable_mpp) prelude += "#define HY4_V2_ENABLE_MPP 1\n";
+    if (const char* sfp = std::getenv("STRATA_METAL_STRICT_FP"); sfp != nullptr && *sfp != '\0' && std::atoi(sfp) != 0)
+        prelude += "#define HY4_STRICT_FP_DUMP 1\n";
     if (!extra_prelude.empty()) prelude += extra_prelude + "\n";
 
     if (enable_mpp) {
         files.push_back(msl_dir + "/hy4_mpp_v2.metal");
         files.push_back(msl_dir + "/hy4_gpu_route_v2.metal");
         files.push_back(msl_dir + "/hy4_indexer_v2.metal");
+        files.push_back(msl_dir + "/hy4_mla_mpp_v3.metal");
+        files.push_back(msl_dir + "/hy4_hcp_v3.metal");
         return cx.compile_try(files, prelude, false, &err);
     }
 
     // Non-MPP (M1-M4 / macOS 15 / STRATA_METAL_EMULATE_PRE26) path:
-    // Strip the `#if defined(HY4_V2_ENABLE_MPP)` block into a temporary file or prelude-clean copy so
-    // the compiled source contains ZERO `MetalPerformancePrimitives/` tokens.
+    // Strip the `#if defined(HY4_V2_ENABLE_MPP)` blocks into temporary files so the compiled source contains
+    // ZERO `MetalPerformancePrimitives/` tokens.
     static std::atomic<uint64_t> tmp_seq{0};
+    const uint64_t seq_id = tmp_seq.fetch_add(1, std::memory_order_relaxed);
     const std::string mpp_v2_src = strip_mpp_blocks(mtl::read_file(msl_dir + "/hy4_mpp_v2.metal"));
     const std::string tmp_path = "/tmp/hy4_mpp_v2_nompp_" + std::to_string((long)::getpid()) + "_" +
-                                 std::to_string((unsigned long long)tmp_seq.fetch_add(1, std::memory_order_relaxed)) +
-                                 ".metal";
+                                 std::to_string((unsigned long long)seq_id) + ".metal";
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs) {
@@ -292,11 +297,26 @@ int compile_hy4_v2_library(mtl::Context& cx, const std::string& msl_dir, bool en
         }
         ofs.write(mpp_v2_src.data(), (std::streamsize)mpp_v2_src.size());
     }
+    const std::string mla_v3_src = strip_mpp_blocks(mtl::read_file(msl_dir + "/hy4_mla_mpp_v3.metal"));
+    const std::string tmp_mla_path = "/tmp/hy4_mla_v3_nompp_" + std::to_string((long)::getpid()) + "_" +
+                                     std::to_string((unsigned long long)seq_id) + ".metal";
+    {
+        std::ofstream ofs(tmp_mla_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            std::remove(tmp_path.c_str());
+            err = "failed to write stripped non-MPP MLA v3 shader to " + tmp_mla_path;
+            return -1;
+        }
+        ofs.write(mla_v3_src.data(), (std::streamsize)mla_v3_src.size());
+    }
     files.push_back(tmp_path);
     files.push_back(msl_dir + "/hy4_gpu_route_v2.metal");
     files.push_back(msl_dir + "/hy4_indexer_v2.metal");
+    files.push_back(tmp_mla_path);
+    files.push_back(msl_dir + "/hy4_hcp_v3.metal");
     const int lib = cx.compile_try(files, prelude, false, &err);
     std::remove(tmp_path.c_str());
+    std::remove(tmp_mla_path.c_str());
     return lib;
 }
 
@@ -360,15 +380,18 @@ void V2DispatchStats::reset() {
     wcache_hits.store(0, std::memory_order_relaxed);
     wcache_misses.store(0, std::memory_order_relaxed);
     engram_pool_jobs.store(0, std::memory_order_relaxed);
+    trunk_mla_v3_hits.store(0, std::memory_order_relaxed);
+    hcp_v3_hits.store(0, std::memory_order_relaxed);
+    dfly_v2_gemv16_hits.store(0, std::memory_order_relaxed);
 }
 
 std::string V2DispatchStats::format_dispatch_stats() const {
-    char buf[512];
+    char buf[640];
     std::snprintf(
         buf, sizeof(buf),
         "HY4_FLASH_V2_DISPATCH_STATS mpp_dense=%llu mpp_moe=%llu m3_qmm=%llu m3_moe=%llu "
         "gpu_route=%llu idx_v2=%llu mla_f16=%llu dfly_batched=%llu gemv16=%llu "
-        "wcache_hit=%llu wcache_miss=%llu engram_pool=%llu",
+        "wcache_hit=%llu wcache_miss=%llu engram_pool=%llu mla_v3=%llu hcp_v3=%llu dfly_gv16=%llu",
         (unsigned long long)mpp_dense_hits.load(std::memory_order_relaxed),
         (unsigned long long)mpp_moe_hits.load(std::memory_order_relaxed),
         (unsigned long long)m3_qmm_hits.load(std::memory_order_relaxed),
@@ -380,7 +403,10 @@ std::string V2DispatchStats::format_dispatch_stats() const {
         (unsigned long long)gemv16_hits.load(std::memory_order_relaxed),
         (unsigned long long)wcache_hits.load(std::memory_order_relaxed),
         (unsigned long long)wcache_misses.load(std::memory_order_relaxed),
-        (unsigned long long)engram_pool_jobs.load(std::memory_order_relaxed));
+        (unsigned long long)engram_pool_jobs.load(std::memory_order_relaxed),
+        (unsigned long long)trunk_mla_v3_hits.load(std::memory_order_relaxed),
+        (unsigned long long)hcp_v3_hits.load(std::memory_order_relaxed),
+        (unsigned long long)dfly_v2_gemv16_hits.load(std::memory_order_relaxed));
     return buf;
 }
 

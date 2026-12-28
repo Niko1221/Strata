@@ -20,6 +20,7 @@
 #include "dispatch.h"
 #include "dfly.h"
 #include "dump.h"
+#include "engine/sysmem.h"
 #include "experts.h"
 #include "forward.h"
 #include "model.h"
@@ -50,7 +51,22 @@ constexpr int32_t kContextDefault = 8192;
 // KV and 12 x C x 384 x 2 B of indexer cache, so 33792 asks for 0.060 GB more than 32768 would.
 constexpr int32_t kContextMax = 1048576;   // SWA 30x528 ring buffers unlock 128K-256K+ natively on 64-128 GB Macs
 constexpr int kMaxWindowT = strata::hy4_flash::Forward::kMaxWindow;   // a decode window
-constexpr int kPrefillChunkDefault = 1024;   // the prefill scratch is sized from it
+
+// A1.5: Auto-scale CLI prefill chunk to unified memory (matches serve.cpp 4096 default on >=36 GB Macs).
+int default_prefill_chunk() {
+    const double phys_gib = strata::metal_engine::sys_phys() / (1024.0 * 1024.0 * 1024.0);
+    if (phys_gib >= 36.0) return 4096;
+    if (phys_gib >= 22.0) return 2048;
+    return 1024;
+}
+
+bool cli_residency_set_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_METAL_RESIDENCY_SET");
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
+}
 
 /// "A:B,C:D" -> the position ranges to write (--logits-range).  Empty on a parse error, which `err` names.
 std::vector<std::pair<int, int>> parse_ranges(const char* s, int n, std::string& err) {
@@ -309,7 +325,10 @@ void usage(const char* exe) {
         "                           greedy output, token for token (HY4_FLASH_MTP_PROBE=draft_random|accept_all are the\n"
         "                           negative controls; HY4_FLASH_MTP_EXPERT_GB sizes the MTP's expert pool)\n"
         "  --draft-tokens K         drafts a round with --mtp (default 2, 0..7)\n"
-        "  --serve                  accepted; not implemented in this build (plan P1.6)\n"
+        "  --serve                  run the resident JSON/line serving protocol (GEN / GENI / QUIT)\n"
+        "  --session-cache-dir DIR  3-tier UMA <-> RAM <-> NVMe SSD session spill directory (default auto, 'off' to disable)\n"
+        "  --session-cache-max-gib G  maximum NVMe SSD session cache size in GiB (default 32.0)\n"
+        "  --session-cache-slots N  maximum NVMe SSD session cache files (default 64)\n"
         "  --expert-vram GIB, --resident-experts, --kv-resident CELLS\n"
         "                           accepted and ignored: one memory pool here, sized by arena_budget.h\n"
         "  --help                   this text\n"
@@ -321,7 +340,7 @@ void usage(const char* exe) {
         "                           positions per attention / MoE / head dispatch inside a prefill chunk\n"
         "                           (defaults 64 / 256 / 8; they trade GPU bandwidth against scratch, and no\n"
         "                           value depends on them - see forward.h)\n",
-        exe, kContextDefault, kContextMax, kMaxWindowT, 16, kPrefillChunkDefault, kPrefillChunkDefault,
+        exe, kContextDefault, kContextMax, kMaxWindowT, 16, default_prefill_chunk(), default_prefill_chunk(),
         strata::hy4_flash::kArenaObservedGB);
 }
 
@@ -629,10 +648,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata_hy4_flash_metal: --window-t %d is outside 1..%d\n", T, kMaxWindowT);
         return 2;
     }
-    int chunk = has_flag(argc, argv, "--prefill") ? kPrefillChunkDefault : 0;
+    const int def_chunk = default_prefill_chunk();
+    int chunk = has_flag(argc, argv, "--prefill") ? def_chunk : 0;
     if (const char* v = flag_value(argc, argv, "--prefill-chunk")) chunk = std::atoi(v);
     const bool want_consistency = has_flag(argc, argv, "--prefill-consistency");
-    if (want_consistency && chunk <= 0) chunk = kPrefillChunkDefault;
+    if (want_consistency && chunk <= 0) chunk = def_chunk;
     if (chunk < 0 || chunk > kContextMax) {
         std::fprintf(stderr, "strata_hy4_flash_metal: --prefill-chunk %d is outside 0..%d\n", chunk, kContextMax);
         return 2;
@@ -683,6 +703,7 @@ int main(int argc, char** argv) {
     }
 
     if (m.resident_uma) {
+        if (cli_residency_set_enabled()) cx.enable_residency_set();
         if (want_forward || block_arg != nullptr) fw.print_active_features(0);
         std::printf("  expert supply  zero-copy ResidentUmaArena (%.2f GiB, %zu chunk(s), 0 arena copy)\n",
                     (double) m.uma_arena.mapped_bytes() / (double) (1ull << 30), m.uma_arena.n_chunks());

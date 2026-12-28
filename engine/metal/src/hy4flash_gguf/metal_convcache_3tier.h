@@ -31,7 +31,7 @@
 
 namespace strata::hy4_flash {
 
-/// Packed 32-byte Metal PrefixState header inside `SessionPayload::meta`.
+/// Packed 56-byte Metal PrefixState header inside `SessionPayload::meta`.
 struct MetalPrefixMetaHeader {
     int32_t used = 0;
     int32_t last_tok = -1;
@@ -41,8 +41,11 @@ struct MetalPrefixMetaHeader {
     uint32_t n_last_hid = 0;
     uint64_t sparse_kv_count = 0;
     uint64_t idxc_count = 0;
+    uint64_t dense_pooled_count = 0;
+    int32_t mrope_delta = 0;
+    uint32_t reserved = 0;
 };
-static_assert(sizeof(MetalPrefixMetaHeader) == 40, "MetalPrefixMetaHeader must stay packed (40 bytes)");
+static_assert(sizeof(MetalPrefixMetaHeader) == 56, "MetalPrefixMetaHeader must stay packed (56 bytes)");
 
 /// Unified 3-tier UMA <-> RAM <-> NVMe SSD session cache for Hy4.1-Flash Metal.
 /// Templated on `ForwardT` / `PrefixStateT` so it binds directly to `strata::hy4_flash::Forward`
@@ -71,16 +74,17 @@ public:
               int n_layers, int hidden_dim, int kv_lora, int idx_dim,
               const std::string& ssd_dir, double ssd_gib = 32.0, int ssd_max_files = 64,
               std::size_t ram_budget_bytes = 2048ull << 20, int ram_slots = 4, int min_tok = 64,
-              uint64_t ssd_min_free_bytes = SessionDiskStore::kDefaultMinFreeBytes) {
+              uint64_t ssd_min_free_bytes = SessionDiskStore::kDefaultMinFreeBytes, uint32_t idxc_cols = 2u) {
         ring_len_ = swa_ring_len;
         sliding_window_ = sliding_window;
         min_tokens = std::max(1, min_tok);
         model_key_ = session_hash_string(model_path.empty() ? std::string("hy4-metal") : model_path);
         const uint64_t gvals[] = {
-            0x4D544C3354494552ULL,  // "MTL3TIER"
+            0x4D544C3354494553ULL,  // "MTL3TIES" (v2 with dense_pooled + mrope_delta)
             static_cast<uint64_t>(n_layers), static_cast<uint64_t>(hidden_dim),
             static_cast<uint64_t>(kv_lora), static_cast<uint64_t>(idx_dim),
-            static_cast<uint64_t>(swa_ring_len), static_cast<uint64_t>(sliding_window)
+            static_cast<uint64_t>(swa_ring_len), static_cast<uint64_t>(sliding_window),
+            static_cast<uint64_t>(idxc_cols)
         };
         geom_key_ = session_fnv1a_update(session_fnv1a_init(), gvals, sizeof(gvals));
         kv_fmt_key_ = 1u;  // Metal FP16 MLA KV
@@ -121,7 +125,8 @@ public:
     template <class PrefixStateT>
     SessionPayload pack_state(const std::vector<int32_t>& keys, const PrefixStateT& st,
                               const std::vector<SessionImageSpan>& image_spans = {},
-                              const std::vector<uint16_t>& expert_heat = {}) const {
+                              const std::vector<uint16_t>& expert_heat = {},
+                              int32_t mrope_delta = 0) const {
         SessionPayload p;
         p.kv_format = kv_fmt_key_;
         p.model_key = model_key_;
@@ -136,9 +141,11 @@ public:
 
         const std::size_t sp_bytes = st.sparse_kv.size() * sizeof(uint16_t);
         const std::size_t ix_bytes = st.idxc.size() * sizeof(uint16_t);
-        p.rows.resize(sp_bytes + ix_bytes);
+        const std::size_t dp_bytes = st.dense_pooled.size() * sizeof(uint16_t);
+        p.rows.resize(sp_bytes + ix_bytes + dp_bytes);
         if (sp_bytes > 0) std::memcpy(p.rows.data(), st.sparse_kv.data(), sp_bytes);
         if (ix_bytes > 0) std::memcpy(p.rows.data() + sp_bytes, st.idxc.data(), ix_bytes);
+        if (dp_bytes > 0) std::memcpy(p.rows.data() + sp_bytes + ix_bytes, st.dense_pooled.data(), dp_bytes);
 
         const std::size_t sw_bytes = st.swa_kv.size() * sizeof(uint16_t);
         p.rings.resize(sw_bytes);
@@ -153,6 +160,8 @@ public:
         mh.n_last_hid = static_cast<uint32_t>(st.last_hid.size());
         mh.sparse_kv_count = st.sparse_kv.size();
         mh.idxc_count = st.idxc.size();
+        mh.dense_pooled_count = st.dense_pooled.size();
+        mh.mrope_delta = mrope_delta;
 
         const std::size_t pd_b = st.pools_done.size() * sizeof(int32_t);
         const std::size_t ll_b = st.last_log.size() * sizeof(float);
@@ -168,7 +177,7 @@ public:
 
     /// Unpack a verified `SessionPayload` back into a Metal `Forward::PrefixState` with full bounds checks.
     template <class PrefixStateT>
-    static bool unpack_state(const SessionPayload& p, PrefixStateT& out) {
+    static bool unpack_state(const SessionPayload& p, PrefixStateT& out, int32_t* mrope_delta_out = nullptr) {
         if (p.meta.size() < sizeof(MetalPrefixMetaHeader)) return false;
         MetalPrefixMetaHeader mh{};
         std::memcpy(&mh, p.meta.data(), sizeof(mh));
@@ -181,7 +190,8 @@ public:
         if ((p.rings.size() % sizeof(uint16_t)) != 0) return false;
         const std::size_t sp_b = static_cast<std::size_t>(mh.sparse_kv_count) * sizeof(uint16_t);
         const std::size_t ix_b = static_cast<std::size_t>(mh.idxc_count) * sizeof(uint16_t);
-        if (p.rows.size() != sp_b + ix_b) return false;
+        const std::size_t dp_b = static_cast<std::size_t>(mh.dense_pooled_count) * sizeof(uint16_t);
+        if (p.rows.size() != sp_b + ix_b + dp_b) return false;
 
         PrefixStateT st{};
         st.used = mh.used;
@@ -197,11 +207,14 @@ public:
 
         st.sparse_kv.resize(static_cast<std::size_t>(mh.sparse_kv_count));
         st.idxc.resize(static_cast<std::size_t>(mh.idxc_count));
+        st.dense_pooled.resize(static_cast<std::size_t>(mh.dense_pooled_count));
         st.swa_kv.resize(p.rings.size() / sizeof(uint16_t));
         if (sp_b > 0) std::memcpy(st.sparse_kv.data(), p.rows.data(), sp_b);
         if (ix_b > 0) std::memcpy(st.idxc.data(), p.rows.data() + sp_b, ix_b);
+        if (dp_b > 0) std::memcpy(st.dense_pooled.data(), p.rows.data() + sp_b + ix_b, dp_b);
         if (!p.rings.empty()) std::memcpy(st.swa_kv.data(), p.rings.data(), p.rings.size());
 
+        if (mrope_delta_out) *mrope_delta_out = mh.mrope_delta;
         out = std::move(st);
         return true;
     }
@@ -210,11 +223,12 @@ public:
     template <class ForwardT, class PrefixStateT = typename ForwardT::PrefixState>
     bool park(const ForwardT& fw, const std::vector<int32_t>& keys, uint64_t protect_id = 0,
               const std::vector<SessionImageSpan>& image_spans = {},
-              const std::vector<uint16_t>& expert_heat = {}) {
+              const std::vector<uint16_t>& expert_heat = {},
+              int32_t mrope_delta = 0) {
         if (!on || static_cast<int>(keys.size()) < min_tokens) return false;
         PrefixStateT st{};
         if (!fw.checkpoint_save(st, static_cast<int32_t>(keys.size()))) return false;
-        SessionPayload payload = pack_state(keys, st, image_spans, expert_heat);
+        SessionPayload payload = pack_state(keys, st, image_spans, expert_heat, mrope_delta);
         const auto outcome = tier_.park(std::move(payload), protect_id);
         return outcome == Session3TierManager::ParkOutcome::ParkedRam ||
                outcome == Session3TierManager::ParkOutcome::SpilledDirectSsd ||
@@ -244,7 +258,8 @@ public:
 
     /// Restore a matched donor into Metal `Forward` (rolling back SWA rings if `matched_tokens < stored_len`).
     template <class ForwardT, class PrefixStateT = typename ForwardT::PrefixState>
-    bool restore(ForwardT& fw, const Pick& p, std::vector<uint16_t>* heat_out = nullptr) {
+    bool restore(ForwardT& fw, const Pick& p, std::vector<uint16_t>* heat_out = nullptr,
+                 int32_t* mrope_delta_out = nullptr) {
         if (!p.valid()) return false;
         const SessionPayload* src_ptr = nullptr;
         SessionPayload ssd_loaded;
@@ -258,7 +273,7 @@ public:
             return false;
         }
         PrefixStateT st{};
-        if (!unpack_state(*src_ptr, st)) return false;
+        if (!unpack_state(*src_ptr, st, mrope_delta_out)) return false;
         if (!fw.checkpoint_restore(st)) return false;
         if (p.matched_tokens < st.used) fw.rollback_swa(p.matched_tokens);
         if (heat_out) *heat_out = src_ptr->heat;

@@ -31,6 +31,7 @@
 #include "engine/sysmem.h"
 #include "experts.h"
 #include "forward.h"
+#include "metal_convcache_3tier.h"
 #include "vis_bundle.h"
 #include "vis_pos.h"
 #include "vis_tower.h"
@@ -135,14 +136,8 @@ void say_err(const std::string& what) {
     std::fflush(stdout);
 }
 
-// #11148 + G4 Multi-turn prefix-cache LRU (SWA-ring-safe: stores G4 prefix keys where text tokens keep
+// #11148 + G4 + C5 prefix helpers (SWA-ring-safe: stores G4 prefix keys where text tokens keep
 // real IDs < vocab and picture positions hold synthetic content+grid+config hash IDs >= vocab).
-struct PrefixEntry {
-    std::vector<int32_t> keys;
-    Forward::PrefixState state;
-    uint64_t lru = 0;
-};
-
 int common_prefix_len(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
     const size_t n = std::min(a.size(), b.size());
     size_t i = 0;
@@ -155,6 +150,21 @@ bool swa_truncate_safe(int state_len, int target_len, uint32_t ring_len, int sli
     if (ring_len == 0u || state_len <= (int) ring_len) return true;
     const int slack = (int) ring_len - sliding_window;
     return (state_len - target_len) <= slack;
+}
+
+bool keys_contain_image(const std::vector<int32_t>& keys, int prefix_len, int32_t vocab) {
+    const int lim = std::min(prefix_len, (int) keys.size());
+    for (int i = 0; i < lim; ++i)
+        if (keys[(size_t) i] >= vocab) return true;
+    return false;
+}
+
+bool residency_set_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_METAL_RESIDENCY_SET");
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0;
+    }();
+    return on;
 }
 
 }  // namespace
@@ -234,7 +244,7 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "  kv resident    --kv-resident %s accepted (unified memory: full KV already resident)\n", kvr);
     }
 
-    // #11148 Prefix cache configuration (default ON)
+    // #11148 + C5 3-Tier Session Offload (UMA <-> Host RAM <-> NVMe SSD, default ON)
     const bool prefix_cache_on = !has_flag(argc, argv, "--no-prefix-cache");
     int conv_cache_slots = 4;
     if (const char* v = flag_value(argc, argv, "--conversation-cache-slots", "--max-ckpts"))
@@ -245,6 +255,14 @@ int run(int argc, char** argv) {
     double conv_cache_mib = 2048.0;
     if (const char* v = flag_value(argc, argv, "--conversation-cache-mib"))
         conv_cache_mib = std::max(0.0, std::atof(v));
+    std::string session_cache_dir;
+    if (const char* v = flag_value(argc, argv, "--session-cache-dir")) session_cache_dir = v;
+    double session_cache_max_gib = 32.0;
+    if (const char* v = flag_value(argc, argv, "--session-cache-max-gib"))
+        session_cache_max_gib = std::max(0.0, std::atof(v));
+    int session_cache_slots = 64;
+    if (const char* v = flag_value(argc, argv, "--session-cache-slots"))
+        session_cache_slots = std::max(0, std::atoi(v));
     const double phys_bytes = metal_engine::sys_phys();
     const size_t conv_cache_budget =
         (size_t) std::min(conv_cache_mib * 1024.0 * 1024.0, std::max(0.0, phys_bytes * 0.15));
@@ -410,32 +428,26 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "  g3 exact reply ready (%d vocab pieces)\n", g3_vocab.size());
     }
 
-    // Multi-turn prefix-cache state (#11148 + G4 image-hash prefix keys)
+    // A1.4: Opt-in macOS 15+ MTLResidencySet attached to command queue (default ON; A/B via STRATA_METAL_RESIDENCY_SET=0)
+    if (residency_set_enabled()) {
+        cx.enable_residency_set();
+    }
+
+    // C5: 3-tier UMA <-> Host RAM <-> NVMe SSD session cache (default ON, zero env vars!)
     std::vector<int32_t> live_keys;
     bool live_valid = false;
-    std::vector<PrefixEntry> ckpts;
-    uint64_t lru_clock = 0;
-    size_t ckpt_bytes = 0;
-    auto save_ckpt = [&](const std::vector<int32_t>& keys) {
-        if (!prefix_cache_on || conv_cache_slots <= 0 || conv_cache_budget == 0 || want_mtp) return;
-        if ((int) keys.size() < conv_cache_min_tokens) return;
-        for (auto& e : ckpts) {
-            if (e.keys == keys) { e.lru = ++lru_clock; return; }
-        }
-        PrefixEntry entry;
-        entry.keys = keys;
-        entry.lru = ++lru_clock;
-        if (!fw.checkpoint_save(entry.state, (int32_t) keys.size())) return;
-        const size_t sz = entry.state.bytes();
-        if (sz > conv_cache_budget) return;
-        while ((!ckpts.empty()) && ((int) ckpts.size() >= conv_cache_slots || ckpt_bytes + sz > conv_cache_budget)) {
-            auto victim = std::min_element(ckpts.begin(), ckpts.end(),
-                                           [](const PrefixEntry& a, const PrefixEntry& b) { return a.lru < b.lru; });
-            ckpt_bytes -= victim->state.bytes();
-            ckpts.erase(victim);
-        }
-        ckpt_bytes += sz;
-        ckpts.push_back(std::move(entry));
+    int32_t live_mrope_delta = 0;
+    MetalConvCache3Tier conv_cache;
+    if (prefix_cache_on && !want_mtp) {
+        conv_cache.init(path, fw.swa_ring_len(), m.geo.sliding_window, m.geo.trunk_blocks, m.geo.hidden_dim,
+                        m.geo.kv_lora_rank, m.geo.idx_key_dim, session_cache_dir, session_cache_max_gib,
+                        session_cache_slots, conv_cache_budget, conv_cache_slots, conv_cache_min_tokens,
+                        SessionDiskStore::kDefaultMinFreeBytes, fw.idxc_cols());
+        std::fprintf(stderr, "  %s\n", conv_cache.telemetry_info_line().c_str());
+    }
+    auto save_ckpt = [&](const std::vector<int32_t>& keys, int32_t mdelta) {
+        if (!conv_cache.on || want_mtp) return;
+        conv_cache.park(fw, keys, /*protect_id=*/0, {}, {}, mdelta);
     };
 
     fw.print_active_features(dfly.ready() ? dfly.rv_candidates() : 0);
@@ -569,43 +581,52 @@ int run(int argc, char** argv) {
             continue;
         }
 
-        // ---- #11148 + G4 Prefix-cache lookup (text-only AND multimodal via synthetic key_ids) -------
+        // ---- #11148 + G4 + C5 3-tier prefix-cache lookup (Tier-1 UMA live -> Tier-2 RAM -> Tier-3 NVMe SSD) -------
         int reuse = 0;
+        int32_t reused_mrope_delta = 0;
         const bool can_reuse = prefix_cache_on && rq.cache_prompt && !want_mtp && seq.size() >= 2;
         if (can_reuse) {
             const uint32_t ring = fw.swa_ring_len();
             const int win = m.geo.sliding_window;
-            int best_idx = -1;   // -1 = none, -2 = live KV, >=0 = ckpts[best_idx]
-            int best_len = 0;
+            int live_len = 0;
             if (live_valid && !live_keys.empty()) {
                 const int raw_lcp = common_prefix_len(live_keys, key_ids);
                 const int lcp = clamp_prefix_for_images(raw_lcp, isp, (int) seq.size());
                 if (lcp > 0 && swa_truncate_safe((int) live_keys.size(), lcp, ring, win)) {
-                    best_idx = -2;
-                    best_len = lcp;
+                    live_len = lcp;
                 }
             }
-            for (size_t i = 0; i < ckpts.size(); ++i) {
-                const int raw_lcp = common_prefix_len(ckpts[i].keys, key_ids);
-                const int lcp = clamp_prefix_for_images(raw_lcp, isp, (int) seq.size());
-                if (lcp > best_len && lcp >= conv_cache_min_tokens &&
-                    swa_truncate_safe((int) ckpts[i].keys.size(), lcp, ring, win)) {
-                    best_idx = (int) i;
-                    best_len = lcp;
+            MetalConvCache3Tier::Pick tier_pick;
+            if (conv_cache.on) {
+                std::vector<SessionImageSpan> p_spans;
+                p_spans.reserve(isp.size());
+                for (size_t i = 0; i < isp.size(); ++i) {
+                    const uint64_t ih = i < img_hashes.size() ? img_hashes[i] : 0ull;
+                    p_spans.push_back(SessionImageSpan{(int32_t) isp[i].start, (int32_t) isp[i].count, ih});
+                }
+                tier_pick = conv_cache.find_best(key_ids, p_spans, live_len);
+                if (tier_pick.valid()) {
+                    const int clamped = clamp_prefix_for_images(tier_pick.matched_tokens, isp, (int) seq.size());
+                    if (clamped <= live_len || clamped < conv_cache_min_tokens) tier_pick = {};
+                    else tier_pick.matched_tokens = clamped;
                 }
             }
-            if (best_idx == -2 && best_len > 0) {
-                fw.rollback_swa(best_len);
-                reuse = best_len;
-            } else if (best_idx >= 0 && fw.checkpoint_restore(ckpts[(size_t) best_idx].state)) {
-                ckpts[(size_t) best_idx].lru = ++lru_clock;
-                if (best_len < ckpts[(size_t) best_idx].state.used) fw.rollback_swa(best_len);
-                reuse = best_len;
+            if (tier_pick.valid()) {
+                int32_t restored_mdelta = 0;
+                if (conv_cache.restore(fw, tier_pick, nullptr, &restored_mdelta)) {
+                    reuse = tier_pick.matched_tokens;
+                    reused_mrope_delta = restored_mdelta;
+                }
+            } else if (live_len > 0) {
+                fw.rollback_swa(live_len);
+                reuse = live_len;
+                reused_mrope_delta = live_mrope_delta;
             }
         }
         if (reuse == 0) {
             fw.reset();
             if (want_mtp) mtp.reset();
+            reused_mrope_delta = 0;
         }
         live_valid = false;
 
@@ -666,6 +687,10 @@ int run(int argc, char** argv) {
                              (int) pics.size() - encoded_pics, mtl::now_s() - t_enc,
                              vision_use_gpu ? "gpu" : "cpu");
             }
+        } else if (reuse > 0 && reused_mrope_delta != 0 && keys_contain_image(key_ids, reuse, (int32_t) vocab)) {
+            // C3: Follow-up text-only turn reusing an earlier image turn's KV prefix keeps mrope_delta alive!
+            mrope_delta = reused_mrope_delta;
+            fw.set_image_prompt(nullptr, nullptr, 0, mrope_delta, 3 * kMropeSection[1], 3 * kMropeSection[2]);
         }
         struct ClearImages {
             strata::hy4_flash::Forward& fw;
@@ -689,7 +714,7 @@ int run(int argc, char** argv) {
             continue;
         }
         const double prompt_ms = (mtl::now_s() - t_start) * 1e3;
-        if (rq.cache_prompt) save_ckpt(prompt_keys);
+        if (rq.cache_prompt) save_ckpt(prompt_keys, mrope_delta);
 
         int produced = 0;
         const char* finish = "length";
@@ -761,8 +786,9 @@ int run(int argc, char** argv) {
             }
             live_keys.assign(full_keys.begin(),
                              full_keys.begin() + std::min<size_t>((size_t) fw.snapshot_used(), full_keys.size()));
+            live_mrope_delta = mrope_delta;
             live_valid = true;
-            if (rq.cache_prompt) save_ckpt(live_keys);
+            if (rq.cache_prompt) save_ckpt(live_keys, mrope_delta);
             if (g3_env_on && rq.preserve_reply && g3_vocab.ready() && produced > 0 && seq.size() > prompt_len) {
                 reply_ledger.record(prompt_keys, seq.data() + prompt_len, seq.size() - prompt_len, stop_ids, g3_vocab);
             }
@@ -777,7 +803,10 @@ int run(int argc, char** argv) {
         std::fflush(stdout);
         fw.print_dispatch_stats(dfly.ready() ? dfly.stats().topn_hits : 0,
                                 dfly.ready() ? dfly.stats().cand_hits : 0,
-                                dfly.ready() ? dfly.stats().mla_batched_hits : 0);
+                                dfly.ready() ? dfly.stats().mla_batched_hits : 0,
+                                dfly.ready() ? dfly.stats().v2_gemv16_hits : 0);
+        if (dfly.ready()) std::fprintf(stderr, "%s\n", dfly.format_v3_stats().c_str());
+        if (conv_cache.on) std::fprintf(stderr, "%s\n", conv_cache.telemetry_info_line().c_str());
     }
 }
 

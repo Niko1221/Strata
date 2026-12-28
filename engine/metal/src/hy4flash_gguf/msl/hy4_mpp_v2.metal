@@ -1580,6 +1580,7 @@ template [[host_name("hy4_v2_gemv16_pair_8_8")]]   kernel decltype(hy4_v2_gemv16
 template [[host_name("hy4_v2_gemv16_pair_30_30")]] kernel decltype(hy4_v2_gemv16_pair<T_BF16, T_BF16, 16, 4>) hy4_v2_gemv16_pair<T_BF16, T_BF16, 16, 4>;
 template [[host_name("hy4_v2_gemv16_pair_12_12")]] kernel decltype(hy4_v2_gemv16_pair<T_Q4_K, T_Q4_K, 16, 4>) hy4_v2_gemv16_pair<T_Q4_K, T_Q4_K, 16, 4>;
 template [[host_name("hy4_v2_gemv16_pair_14_14")]] kernel decltype(hy4_v2_gemv16_pair<T_Q6_K, T_Q6_K, 16, 4>) hy4_v2_gemv16_pair<T_Q6_K, T_Q6_K, 16, 4>;
+template [[host_name("hy4_v2_gemv16_pair_20_20")]] kernel decltype(hy4_v2_gemv16_pair<T_IQ4_NL, T_IQ4_NL, 16, 4>) hy4_v2_gemv16_pair<T_IQ4_NL, T_IQ4_NL, 16, 4>;
 
 // ---- 6c. Deduplicated W=1..8 Verify MoE FP16 Kernels (Single-Pass NE=1..8, Mixed gate!=up, M4 NR=1 Spill-Free!) ----
 // Reads every colliding expert across W=1..8 DFly2.1 verify tokens ONCE (no NE=4 split -> 2x fewer weight reads

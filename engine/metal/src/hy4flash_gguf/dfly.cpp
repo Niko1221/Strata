@@ -3,6 +3,7 @@
 
 #include "dispatch.h"
 #include "gguf_lite.h"
+#include "hy4_dfly_v3_metal.hpp"
 #include "own_quant.h"
 #include "resident_uma_v2.h"
 #include "strata/artifact/gguf_reader.hpp"
@@ -84,6 +85,32 @@ struct DflyLcCandArgs {
 struct DflyCandArgmaxArgs {
     uint32_t n_cand;
 };
+struct DflyV2PairArgs {
+    uint32_t n_in, n_out, n_tok, gate_row, up_row, x_stride, y_stride;
+    float limit;
+};
+struct DflyV3RmsF16Args {
+    uint32_t n, x_stride, outf_stride, outh_stride;
+    float eps;
+    uint32_t flags;
+};
+struct DflyV3ElemF16Args {
+    uint32_t n, a_stride, b_stride, outf_stride, outh_stride, flags;
+    float limit;
+};
+
+bool dfly_v2_pair_supports(int fg, int fu) {
+    return fg == fu &&
+           (fg == hy4q::Q8_0 || fg == hy4q::BF16 || fg == hy4q::Q4_K || fg == hy4q::Q6_K || fg == hy4q::IQ4_NL);
+}
+
+bool dfly_platt_trim_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DFLY_PLATT_TRIM");
+        return !(e != nullptr && *e != '\0' && std::atoi(e) == 0);
+    }();
+    return on;
+}
 
 int dfly_rv_setting() {
     static const int rv = [] {
@@ -326,11 +353,17 @@ struct Dfly21::Impl {
     mtl::Pipeline p_rms_w, p_rope, p_glu, p_kv_finish, p_copy, p_add, p_gate_mul, p_argmax;
     mtl::Pipeline p_fuse012, p_mla, p_mla_batched, p_mla_split, p_mla_reduce, p_axpy, p_conf_lc, p_gather_q8, p_gather_bf16;
     mtl::Pipeline p_topn, p_lc_cand, p_cand_argmax;
+    mtl::Pipeline p_v2_act_f16, p_v3_rms_f16, p_v3_gate_mul_f16;
+    std::map<std::array<int, 3>, mtl::Pipeline> v2_pair_;
+    V2DenseScratch v2_dense;
+    v2::V2DispatchStats v2_local_stats;
+    bool use_v2_f16 = false;
     std::map<std::array<uint64_t, 3>, DenseGemvF32> gv_;
     std::map<std::array<uint64_t, 6>, DenseGemvF32> gvh_;
 
     // scratch (B <= 8)
     mtl::Buffer x_buf, anorm, fnorm, h_prev, f_cat, f_delta, pos_b;
+    mtl::Buffer dfly_xh, anorm_h, fnorm_h, q_resid_h, gated_h, hs_h, lc_cat_h;
     mtl::Buffer q_resid, qb, Q, kvp, kvn, local_kv, attn_o, mla_o_part, mla_ml_part, kqv, gproj, gated, attn_out, badflag;
     static constexpr uint32_t kMlaSplit = 8;
     bool use_v2_mla = false;
@@ -345,7 +378,9 @@ struct Dfly21::Impl {
         const std::array<uint64_t, 3> k{(uint64_t) type, n_in, n_out};
         auto it = gv_.find(k);
         if (it == gv_.end())
-            it = gv_.emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out, (uint32_t) hy4q::row_bytes(type, n_in)))
+            it = gv_.emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out, (uint32_t) hy4q::row_bytes(type, n_in),
+                                             GemvHeads{}, /*allow_mm=*/true, use_v2_f16 ? &v2_dense : nullptr,
+                                             use_v2_f16))
                      .first;
         return it->second;
     }
@@ -353,9 +388,32 @@ struct Dfly21::Impl {
         const std::array<uint64_t, 6> k{(uint64_t) type, n_in, n_out, h.w, h.x, h.y};
         auto it = gvh_.find(k);
         if (it == gvh_.end())
-            it = gvh_.emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out, (uint32_t) hy4q::row_bytes(type, n_in), h))
+            it = gvh_.emplace(k, DenseGemvF32(*cx, lib, type, n_in, n_out, (uint32_t) hy4q::row_bytes(type, n_in), h,
+                                              /*allow_mm=*/true, use_v2_f16 ? &v2_dense : nullptr, use_v2_f16))
                      .first;
         return it->second;
+    }
+    const mtl::Pipeline& v2_pair_pipe(int fg, int fu, int ntok) {
+        const std::array<int, 3> k{fg, fu, ntok};
+        auto it = v2_pair_.find(k);
+        if (it == v2_pair_.end()) {
+            const std::string fn = "hy4_v2_gemv16_pair_" + std::to_string(fg) + "_" + std::to_string(fu);
+            it = v2_pair_.emplace(k, cx->pipeline(lib, fn, mtl::Constants().i(0, ntok))).first;
+        }
+        return it->second;
+    }
+    void rms_f16(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t x_off, uint32_t x_stride, size_t w_off,
+                 const mtl::Buffer& outf, size_t outf_off, uint32_t outf_stride, const mtl::Buffer& outh,
+                 size_t outh_off, uint32_t outh_stride, uint32_t n, int rows, uint32_t flags) {
+        DflyV3RmsF16Args a{n, x_stride, outf_stride, outh_stride, eps, flags};
+        mtl::Dispatch d;
+        d.p = &p_v3_rms_f16;
+        d.args = {mtl::Arg::B(x, x_off), mtl::Arg::B(wbuf, w_off), mtl::Arg::B(outf, outf_off),
+                  mtl::Arg::B(outh, outh_off), mtl::Arg::V(a)};
+        d.grid[0] = (uint32_t) rows;
+        d.tg[0] = 256;
+        mtl::require_fit(d, "hy4_v3_rmsnorm_f16 (dfly)");
+        ds.push_back(d);
     }
 
     void rms(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t x_off, uint32_t x_stride, size_t w_off,
@@ -411,7 +469,7 @@ std::string inspect_dfly21_header(const std::string& gguf_path, DflyHeaderInfo& 
         if (must_f32) {
             if (t->type != hy4q::F32)
                 return "DFly2.1 tensor " + name + " has type " + std::to_string(t->type) + ", expected F32";
-        } else if (t->type != hy4q::F32 && t->type != hy4q::Q8_0 && t->type != hy4q::BF16) {
+        } else if (t->type != hy4q::F32 && t->type != hy4q::Q8_0 && t->type != hy4q::BF16 && t->type != hy4q::IQ4_NL) {
             return "DFly2.1 unsupported tensor type " + std::to_string(t->type) + " on " + name;
         }
         return {};
@@ -480,21 +538,23 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
         if (im->target_layers[i] < 0 || im->target_layers[i] >= m.geo.trunk_blocks)
             return "DFly2.1 target_kv_layers entry out of trunk range";
 
-    // Resolve all 96 tensors and compute packed buffer size (64-byte aligned per tensor)
+    // Resolve all 96 tensors and plan C1 `dfly_slim` Q8_0 -> Hybrid IQ4_NL packing (C++ default-ON: -398.7 MiB UMA,
+    // -46% draft GEMV bytes; preserves lc_down & lc_out in Q8_0 and norms/gates/confidence in F32!).
     struct LoadItem {
         const gguf::Tensor* t;
         WRef* dst;
-        size_t bytes;
+        size_t src_bytes;
+        size_t n_elems;
     };
     std::vector<LoadItem> items;
-    size_t total_bytes = 0;
+    std::vector<metal_v3::MetalDflyTensorSpec> slim_specs;
     auto add_tensor = [&](const std::string& name, WRef& dst, bool must_f32) -> std::string {
         const gguf::Tensor* t = gf.find(name);
         if (t == nullptr) return "DFly2.1 missing tensor " + name;
         if (must_f32) {
             if (t->type != hy4q::F32)
                 return "DFly2.1 tensor " + name + " has type " + std::to_string(t->type) + ", expected F32";
-        } else if (t->type != hy4q::F32 && t->type != hy4q::Q8_0 && t->type != hy4q::BF16) {
+        } else if (t->type != hy4q::F32 && t->type != hy4q::Q8_0 && t->type != hy4q::BF16 && t->type != hy4q::IQ4_NL) {
             return "DFly2.1 unsupported tensor type " + std::to_string(t->type) + " on " + name;
         }
         const size_t n0 = t->shape.size() > 0 ? (size_t) t->shape[0] : 1;
@@ -502,14 +562,13 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= (size_t) t->shape[i];
         const size_t nb = hy4q::try_row_bytes(t->type, n0) * rows;
         if (nb == 0) return "DFly2.1 invalid geometry on " + name;
-        total_bytes = (total_bytes + 63u) & ~(size_t) 63u;
-        dst.off = total_bytes;
+        dst.off = 0;
         dst.type = t->type;
         dst.d0 = (uint32_t) (t->shape.size() > 0 ? t->shape[0] : 1);
         dst.d1 = (uint32_t) (t->shape.size() > 1 ? t->shape[1] : 1);
         dst.d2 = (uint32_t) (t->shape.size() > 2 ? t->shape[2] : 1);
-        items.push_back({t, &dst, nb});
-        total_bytes += nb;
+        items.push_back({t, &dst, nb, n0 * rows});
+        slim_specs.push_back({name, t->type, n0 * rows, nb, (size_t) t->offset});
         return {};
     };
     for (int l = 0; l < 5; ++l) {
@@ -526,6 +585,12 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     if (im->G[G_CONF_W].d0 != want_conf)
         return "DFly2.1 confidence head width mismatch";
 
+    const metal_v3::MetalDflySlimPlan slim_plan = metal_v3::plan_metal_dfly_slim(slim_specs);
+    for (size_t i = 0; i < items.size(); ++i) {
+        items[i].dst->off = slim_plan.entries[i].dst_off;
+        items[i].dst->type = slim_plan.entries[i].dst_type;
+    }
+
     im->t_out = m.find("output.weight");
     im->t_emb = m.find("token_embd.weight");
     if (im->t_out == nullptr || im->t_emb == nullptr)
@@ -534,29 +599,57 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->emb_resident = (m.on_file.find("token_embd.weight") == m.on_file.end()) &&
                        (im->t_emb->type == hy4q::Q8_0 || im->t_emb->type == hy4q::BF16);
 
-    // Load DFly2.1 weights with F_NOCACHE preads into one resident shared Metal buffer
-    im->wbuf = cx.alloc(std::max<size_t>(total_bytes, 64));
+    // Load DFly2.1 weights with F_NOCACHE preads into one resident shared Metal buffer (transcoding eligible Q8_0
+    // tensors in parallel to IQ4_NL via dfly_slim.hpp!).
+    im->wbuf = cx.alloc(std::max<size_t>(slim_plan.total_dst_bytes, 64));
     const int fd = ::open(gguf_path.c_str(), O_RDONLY);
     if (fd < 0) return "DFly2.1 cannot open " + gguf_path;
 #ifdef F_NOCACHE
     ::fcntl(fd, F_NOCACHE, 1);
 #endif
     uint8_t* base = (uint8_t*) im->wbuf.ptr;
-    for (const LoadItem& it : items) {
-        // gguf::Tensor::offset is already absolute from the start of the GGUF file (gguf_lite.h).
-        if (!pread_all(fd, base + it.dst->off, it.bytes, it.t->offset)) {
-            ::close(fd);
-            return "DFly2.1 read failed on " + it.t->name;
+    size_t q8_stage_bytes = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (slim_plan.entries[i].transcoded) q8_stage_bytes += items[i].src_bytes;
+    }
+    std::vector<uint8_t> q8_stage(q8_stage_bytes);
+    std::vector<dfly_slim::TranscodeJob> tc_jobs;
+    tc_jobs.reserve((size_t) std::max(0, slim_plan.n_transcoded));
+    size_t q8_cur = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const LoadItem& it = items[i];
+        const metal_v3::MetalDflySlimEntry& se = slim_plan.entries[i];
+        if (se.transcoded) {
+            if (!pread_all(fd, q8_stage.data() + q8_cur, it.src_bytes, it.t->offset)) {
+                ::close(fd);
+                return "DFly2.1 read failed on " + it.t->name;
+            }
+            tc_jobs.push_back(dfly_slim::TranscodeJob{q8_stage.data() + q8_cur, base + se.dst_off, se.n_blocks});
+            q8_cur += it.src_bytes;
+        } else {
+            if (!pread_all(fd, base + se.dst_off, it.src_bytes, it.t->offset)) {
+                ::close(fd);
+                return "DFly2.1 read failed on " + it.t->name;
+            }
         }
     }
     ::close(fd);
+    double tc_ms = 0.0;
+    if (!tc_jobs.empty()) {
+        const double tc0 = mtl::now_s();
+        dfly_slim::transcode_batch_q8_0_to_iq4_nl(tc_jobs, 0);
+        tc_ms = (mtl::now_s() - tc0) * 1e3;
+    }
+    st_.iq4_nl_active = slim_plan.slim_active;
+    st_.slim_saved_mib = slim_plan.saved_mib();
+    st_.slim_transcode_ms = tc_ms;
 
     // Pre-decode the static mask embedding row once
     im->mask_emb_f32.resize((size_t) im->n_embd);
     if (!im->read_emb_row(im->mask_id, im->mask_emb_f32.data()))
         return "DFly2.1 failed to read mask token embedding " + std::to_string(im->mask_id);
 
-    // Pipelines (reusing the compiled hy4-flash library)
+    // Pipelines (reusing the compiled hy4-flash v2/v3 library)
     im->p_rms_w = cx.pipeline(im->lib, "hy4_flash_rmsnorm", mtl::Constants().b(40, true));
     im->p_rope = cx.pipeline(im->lib, "hy4_flash_rope_norm");
     im->p_glu = cx.pipeline(im->lib, "hy4_flash_swiglu_clamp");
@@ -582,6 +675,23 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->p_topn = cx.pipeline(im->lib, "hy4_flash_dfly_topn");
     im->p_lc_cand = cx.pipeline(im->lib, "hy4_flash_dfly_lc_cand_score");
     im->p_cand_argmax = cx.pipeline(im->lib, "hy4_flash_dfly_cand_argmax");
+    im->p_v2_act_f16 = cx.pipeline(im->lib, "hy4_v2_act_f16");
+    im->p_v3_rms_f16 = cx.pipeline(im->lib, "hy4_v3_rmsnorm_f16");
+    im->p_v3_gate_mul_f16 = cx.pipeline(im->lib, "hy4_v3_gate_mul_f16");
+
+    // Wire A1.2 v2 FP16 dense GEMV + gemv16_pair + MPP into DFly2.1 (100% lossless via exact trunk verify!)
+    const V2DenseScratch* fw_v2 = fw.v2_dense_scratch();
+    const char* dfly_v2_env = std::getenv("HY4_FLASH_V3_DFLY_GEMV16");
+    im->use_v2_f16 = (fw_v2 != nullptr) &&
+                     !(dfly_v2_env != nullptr && *dfly_v2_env != '\0' && std::atoi(dfly_v2_env) == 0);
+    if (im->use_v2_f16) {
+        im->v2_dense = *fw_v2;
+        im->v2_dense.xh = &im->dfly_xh;
+        im->v2_dense.wh = nullptr;
+        im->v2_dense.p_act = &im->p_v2_act_f16;
+        im->v2_dense.stats = &im->v2_local_stats;
+        im->v2_dense.enable_gemv16 = true;
+    }
 
     const int lc_out_t = im->G[G_LC_OUT].type;
     const bool cand_type_ok =
@@ -593,22 +703,32 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
                  : 0;
     im->lc_out_row_bytes = (uint32_t) hy4q::row_bytes(lc_out_t, (size_t) im->lc_rank);
 
-    // Scratch buffers (tiny: B = 8)
+    // Scratch buffers (tiny: B = 8; A1.4 alloc_untracked for explicit-barrier GPU-only scratch)
     const size_t B = (size_t) (kMaxK + 1);
-    auto f32 = [&](size_t n) { return cx.alloc(4 * n); };
-    im->x_buf = f32(B * (size_t) im->n_embd);
+    auto f32 = [&](size_t n) { return cx.alloc_untracked(4 * n); };
+    auto f16 = [&](size_t n) { return cx.alloc_untracked(2 * n); };
+    im->x_buf = cx.alloc(4 * B * (size_t) im->n_embd);
     im->anorm = f32(B * (size_t) im->n_embd);
     im->fnorm = f32(B * (size_t) im->n_embd);
-    im->h_prev = f32((size_t) im->n_embd);
+    im->h_prev = cx.alloc(4 * (size_t) im->n_embd);
     im->f_cat = f32(2ull * (size_t) im->n_embd);
     im->f_delta = f32((size_t) im->n_embd);
     im->pos_b = cx.alloc(4 * B);
+    const size_t max_dfly_w = (size_t) std::max({2 * im->n_embd, im->n_ff, im->n_head * im->qk,
+                                                 im->n_head * im->v_head, im->n_head * im->kv_lora});
+    im->dfly_xh = f16(B * max_dfly_w);
+    im->anorm_h = f16(B * (size_t) im->n_embd);
+    im->fnorm_h = f16(B * (size_t) im->n_embd);
+    im->q_resid_h = f16(B * (size_t) im->q_lora);
+    im->gated_h = f16(B * (size_t) im->n_head * (size_t) im->v_head);
+    im->hs_h = f16(B * (size_t) im->n_embd);
+    im->lc_cat_h = f16(2ull * (size_t) im->n_embd);
     im->q_resid = f32(B * (size_t) im->q_lora);
     im->qb = f32(B * (size_t) im->n_head * (size_t) im->qk);
     im->Q = f32(B * (size_t) im->n_head * (size_t) im->kv_w);
     im->kvp = f32(B * (size_t) im->kv_w);
     im->kvn = f32(B * (size_t) im->kv_lora);
-    im->local_kv = cx.alloc(2 * B * (size_t) im->kv_w);
+    im->local_kv = cx.alloc_untracked(2 * B * (size_t) im->kv_w);
     im->attn_o = f32(B * (size_t) im->n_head * (size_t) im->kv_lora);
     if (im->use_v2_mla) {
         im->mla_o_part = f32((size_t) im->n_head * Impl::kMlaSplit * 8ull * (size_t) im->kv_lora);
@@ -634,13 +754,50 @@ std::string Dfly21::open(Model& m, Forward& fw, mtl::Context& cx, const std::str
     im->lc_logits = f32(im->rv > 0 ? 4ull : (size_t) im->vocab);
     im->final_logits = f32(im->rv > 0 ? 4ull : (size_t) im->vocab);
     if (im->rv > 0) {
-        im->cand_ids = cx.alloc(4ull * (size_t) kMaxK * (size_t) im->rv);
+        im->cand_ids = cx.alloc_untracked(4ull * (size_t) kMaxK * (size_t) im->rv);
         im->cand_base = f32((size_t) kMaxK * (size_t) im->rv);
         im->cand_scores = f32((size_t) im->rv);
     }
-    im->prev_emb = f32((size_t) im->n_embd);
+    im->prev_emb = cx.alloc(4 * (size_t) im->n_embd);
     im->out_ids = cx.alloc(4 * (size_t) kMaxK);
-    im->out_conf = f32((size_t) kMaxK);
+    im->out_conf = cx.alloc(4 * (size_t) kMaxK);
+
+    // Pre-warm all DFly2.1 GEMV & fused-pair pipelines before READY so zero Metal JIT compilation ever occurs inside decode_ms!
+    {
+        const uint32_t uE = (uint32_t) im->n_embd;
+        const uint32_t uH = (uint32_t) im->n_head;
+        im->gv(im->G[G_F_EH].type, 2u * uE, uE);
+        for (int l = 0; l < 5; ++l) {
+            const WRef* lw = im->L[l];
+            im->gv(lw[L_Q_A].type, uE, (uint32_t) im->q_lora);
+            im->gv(lw[L_Q_B].type, (uint32_t) im->q_lora, uH * (uint32_t) im->qk);
+            const size_t kb_head = (size_t) im->kv_lora * hy4q::row_bytes(lw[L_K_B].type, (size_t) im->nope);
+            im->gvh(lw[L_K_B].type, (uint32_t) im->nope, (uint32_t) im->kv_lora,
+                    GemvHeads{(uint32_t) kb_head, (uint32_t) im->qk, (uint32_t) im->kv_w});
+            im->gv(lw[L_KV_A].type, uE, (uint32_t) im->kv_w);
+            const size_t vb_head = (size_t) im->v_head * hy4q::row_bytes(lw[L_V_B].type, (size_t) im->kv_lora);
+            im->gvh(lw[L_V_B].type, (uint32_t) im->kv_lora, (uint32_t) im->v_head,
+                    GemvHeads{(uint32_t) vb_head, (uint32_t) im->kv_lora, (uint32_t) im->v_head});
+            im->gv(lw[L_GATE].type, uE, uH * (uint32_t) im->v_head);
+            im->gv(lw[L_WO].type, uH * (uint32_t) im->v_head, uE);
+            im->gv(lw[L_FFN_GATE].type, uE, (uint32_t) im->n_ff);
+            im->gv(lw[L_FFN_UP].type, uE, (uint32_t) im->n_ff);
+            im->gv(lw[L_FFN_DOWN].type, (uint32_t) im->n_ff, uE);
+            if (im->use_v2_f16 && dfly_v2_pair_supports(lw[L_FFN_GATE].type, lw[L_FFN_UP].type) && (im->n_embd % 32 == 0)) {
+                for (int b = 1; b <= kMaxK + 1; ++b) im->v2_pair_pipe(lw[L_FFN_GATE].type, lw[L_FFN_UP].type, b);
+            }
+        }
+        im->gv(im->t_out->type, uE, (uint32_t) im->vocab);
+        if (im->use_v2_f16 && dfly_v2_pair_supports(im->G[G_LC_GATE].type, im->G[G_LC_UP].type) &&
+            ((2 * im->n_embd) % 32 == 0)) {
+            im->v2_pair_pipe(im->G[G_LC_GATE].type, im->G[G_LC_UP].type, 1);
+        } else {
+            im->gv(im->G[G_LC_GATE].type, 2u * uE, (uint32_t) im->lc_inter);
+            im->gv(im->G[G_LC_UP].type, 2u * uE, (uint32_t) im->lc_inter);
+        }
+        im->gv(im->G[G_LC_DOWN].type, (uint32_t) im->lc_inter, (uint32_t) im->lc_rank);
+        if (im->rv == 0) im->gv(im->G[G_LC_OUT].type, (uint32_t) im->lc_rank, (uint32_t) im->vocab);
+    }
 
     // Enable target sparse-selection capture on the trunk's 5 DFly layers
     fw.enable_dfly_capture(im->target_layers);
@@ -655,14 +812,35 @@ size_t Dfly21::weight_bytes() const { return im_ == nullptr ? 0 : im_->wbuf.byte
 
 std::string Dfly21::describe() const {
     if (im_ == nullptr) return "dfly2.1        off";
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof buf,
-                  "dfly2.1        %.1f MiB (%s, %dL, block=%d, kMax=%d, fuse012 + lc-r%d, rv=%d, embd=%s, layers=[%d,%d,%d,%d,%d])",
+                  "dfly2.1        %.1f MiB (%s%s, %dL, block=%d, kMax=%d, fuse012 + lc-r%d, rv=%d, v2_f16=%d, embd=%s, layers=[%d,%d,%d,%d,%d])",
                   (double) im_->wbuf.bytes / (1024.0 * 1024.0), hy4q::type_name(im_->L[0][L_Q_A].type),
-                  im_->n_layers, im_->block_size, im_->max_drafts, im_->lc_rank, im_->rv,
+                  st_.iq4_nl_active ? ", slim-IQ4_NL" : "",
+                  im_->n_layers, im_->block_size, im_->max_drafts, im_->lc_rank, im_->rv, im_->use_v2_f16 ? 1 : 0,
                   im_->emb_resident ? "resident" : "on-file", im_->target_layers[0],
                   im_->target_layers[1], im_->target_layers[2], im_->target_layers[3], im_->target_layers[4]);
     return buf;
+}
+
+std::string Dfly21::format_v3_stats() const {
+    char buf[512];
+    std::snprintf(
+        buf, sizeof buf,
+        "HY4_FLASH_METAL_V3_STATS iq4_nl=%d saved_mib=%.2f transcode_ms=%.1f "
+        "engaged0_clamp=%llu suffix_bypass=%llu sam_hits=%llu/%llu "
+        "think_upd=%llu ans_upd=%llu cost_rounds=%llu mrope_rounds=%llu dfly_gv16=%llu",
+        st_.iq4_nl_active ? 1 : 0, st_.slim_saved_mib, st_.slim_transcode_ms,
+        (unsigned long long) st_.engaged0_clamp_hits,
+        (unsigned long long) st_.suffix_bypass_rounds,
+        (unsigned long long) st_.sam_hits,
+        (unsigned long long) st_.sam_queries,
+        (unsigned long long) st_.think_gate_updates,
+        (unsigned long long) st_.answer_gate_updates,
+        (unsigned long long) st_.cost_learner_rounds,
+        (unsigned long long) st_.mrope_delta_rounds,
+        (unsigned long long) st_.v2_gemv16_hits);
+    return std::string(buf);
 }
 
 std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_pos, const float* anchor_hidden,
@@ -684,9 +862,15 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
     for (int j = 1; j < B; ++j)
         std::memcpy(x0 + (size_t) j * (size_t) im.n_embd, im.mask_emb_f32.data(), 4 * (size_t) im.n_embd);
     std::memcpy(im.h_prev.ptr, anchor_hidden, 4 * (size_t) im.n_embd);
+    // C3: Post-image M-RoPE delta alignment (RoPE positions add mrope_delta; KV/sel causal bounds keep anchor_pos!)
+    const int32_t mdelta = fw.mrope_delta();
+    if (mdelta != 0) st_.mrope_delta_rounds++;
     int32_t* pb = im.pos_b.as<int32_t>();
-    for (int j = 0; j < B; ++j) pb[j] = anchor_pos + j;
+    for (int j = 0; j < B; ++j) pb[j] = anchor_pos + mdelta + j;
 
+    const uint64_t gv16_before = im.v2_local_stats.gemv16_hits.load(std::memory_order_relaxed) +
+                                 im.v2_local_stats.mpp_dense_hits.load(std::memory_order_relaxed) +
+                                 im.v2_local_stats.m3_qmm_hits.load(std::memory_order_relaxed);
     std::vector<mtl::Dispatch> ds;
     // ---- Step 1: fuse012 ([rms(emb(anchor))*enorm ; rms(h_prev)*hnorm] -> eh_proj -> gate/gate1/gate2 into slots 0..2)
     im.rms(ds, im.x_buf, 0, uE, im.G[G_F_ENORM].off, im.f_cat, 0, 2 * uE, uE, 1);
@@ -710,16 +894,35 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
     // ---- Step 2: 5 DFly2.1 layers sharing trunk KV & sparse top-2048 selections from [25, 29, 33, 37, 41]
     const float kq_scale = 1.0f / std::sqrt((float) im.qk);
     const int sslot = std::clamp(sel_slot, 0, Forward::kMaxWindow - 1);
+    const metal_v3::MetalDflySplitPlan sp_mla =
+        metal_v3::plan_dfly_mla_split(anchor_pos, /*n_ctx_sel=*/-1, B,
+                                      im.m->geo.idx_top_k, im.m->geo.idx_kpool, Impl::kMlaSplit);
+    if (sp_mla.engaged0_clamped) st_.engaged0_clamp_hits++;
+
     for (int l = 0; l < 5; ++l) {
         const WRef* lw = im.L[l];
-        im.rms(ds, im.x_buf, 0, uE, lw[L_ATTN_NORM].off, im.anorm, 0, uE, uE, B);
-        // Q path
-        im.gv(lw[L_Q_A].type, uE, (uint32_t) im.q_lora)
-            .append(ds, im.wbuf, lw[L_Q_A].off, im.anorm, uE, im.q_resid, (uint32_t) im.q_lora, 0, uB);
-        im.rms(ds, im.q_resid, 0, (uint32_t) im.q_lora, lw[L_Q_A_NORM].off, im.q_resid, 0, (uint32_t) im.q_lora,
-               (uint32_t) im.q_lora, B);
-        im.gv(lw[L_Q_B].type, (uint32_t) im.q_lora, uH * (uint32_t) im.qk)
-            .append(ds, im.wbuf, lw[L_Q_B].off, im.q_resid, (uint32_t) im.q_lora, im.qb, uH * (uint32_t) im.qk, 0, uB);
+        const DenseGemvF32& d_qa = im.gv(lw[L_Q_A].type, uE, (uint32_t) im.q_lora);
+        const DenseGemvF32& d_kva = im.gv(lw[L_KV_A].type, uE, (uint32_t) im.kv_w);
+        const DenseGemvF32& d_ag = im.gv(lw[L_GATE].type, uE, uH * (uint32_t) im.v_head);
+        const bool an_f16 = im.use_v2_f16 && d_qa.has_v2_gemv16() && d_kva.has_v2_gemv16() && d_ag.has_v2_gemv16();
+        if (an_f16) {
+            im.rms_f16(ds, im.x_buf, 0, uE, lw[L_ATTN_NORM].off, im.anorm, 0, uE, im.anorm_h, 0, uE, uE, B, 2u | 4u);
+            d_qa.append_f16x(ds, im.wbuf, lw[L_Q_A].off, im.anorm_h, uE, im.q_resid, (uint32_t) im.q_lora, 0, uB);
+        } else {
+            im.rms(ds, im.x_buf, 0, uE, lw[L_ATTN_NORM].off, im.anorm, 0, uE, uE, B);
+            d_qa.append(ds, im.wbuf, lw[L_Q_A].off, im.anorm, uE, im.q_resid, (uint32_t) im.q_lora, 0, uB);
+        }
+        const DenseGemvF32& d_qb = im.gv(lw[L_Q_B].type, (uint32_t) im.q_lora, uH * (uint32_t) im.qk);
+        if (im.use_v2_f16 && d_qb.has_v2_gemv16()) {
+            im.rms_f16(ds, im.q_resid, 0, (uint32_t) im.q_lora, lw[L_Q_A_NORM].off, im.q_resid, 0,
+                       (uint32_t) im.q_lora, im.q_resid_h, 0, (uint32_t) im.q_lora, (uint32_t) im.q_lora, B, 2u | 4u);
+            d_qb.append_f16x(ds, im.wbuf, lw[L_Q_B].off, im.q_resid_h, (uint32_t) im.q_lora, im.qb,
+                             uH * (uint32_t) im.qk, 0, uB);
+        } else {
+            im.rms(ds, im.q_resid, 0, (uint32_t) im.q_lora, lw[L_Q_A_NORM].off, im.q_resid, 0, (uint32_t) im.q_lora,
+                   (uint32_t) im.q_lora, B);
+            d_qb.append(ds, im.wbuf, lw[L_Q_B].off, im.q_resid, (uint32_t) im.q_lora, im.qb, uH * (uint32_t) im.qk, 0, uB);
+        }
         {
             mtl::Dispatch d;
             d.p = &im.p_rope;
@@ -746,8 +949,10 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
                     ca.n, B * im.n_head, "hy4_flash_copy_f32 (dfly q_pe)");
         }
         // KV path -> local_kv[0..B-1]
-        im.gv(lw[L_KV_A].type, uE, (uint32_t) im.kv_w)
-            .append(ds, im.wbuf, lw[L_KV_A].off, im.anorm, uE, im.kvp, (uint32_t) im.kv_w, 0, uB);
+        if (an_f16)
+            d_kva.append_f16x(ds, im.wbuf, lw[L_KV_A].off, im.anorm_h, uE, im.kvp, (uint32_t) im.kv_w, 0, uB);
+        else
+            d_kva.append(ds, im.wbuf, lw[L_KV_A].off, im.anorm, uE, im.kvp, (uint32_t) im.kv_w, 0, uB);
         {
             mtl::Dispatch d;
             d.p = &im.p_kv_finish;
@@ -760,16 +965,16 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
             mtl::require_fit(d, "hy4_flash_kv_finish (dfly)");
             ds.push_back(d);
         }
-        // Shared-KV causal MLA attention: v2 split-KV / batched 9.7 KiB half8x8 (4.64x faster)
+        // Shared-KV causal MLA attention: v2 split-KV / batched 9.7 KiB half8x8 with C2 <2K engaged=0 clamp!
         {
             const size_t sel_off = 4ull * ((size_t) l * (size_t) Forward::kMaxWindow + (size_t) sslot) *
                                    (size_t) Forward::kSelCap;
             const size_t nsel_off = 4ull * ((size_t) l * (size_t) Forward::kMaxWindow + (size_t) sslot);
-            if (im.use_v2_mla && anchor_pos >= 128) {
+            if (im.use_v2_mla && sp_mla.use_split_kernel) {
                 DflyV2SplitArgs sa{uH, (uint32_t) im.kv_w, (uint32_t) im.kv_lora, tv.kv_stride,
                                    uH * (uint32_t) im.kv_w, uH * (uint32_t) im.kv_lora,
                                    (uint32_t) std::max(0, anchor_pos), uB, im.causal ? 1u : 0u, kq_scale,
-                                   Impl::kMlaSplit};
+                                   sp_mla.n_split};
                 mtl::Dispatch d0;
                 d0.p = &im.p_mla_split;
                 d0.args = {mtl::Arg::B(im.Q), mtl::Arg::B(*tv.kv, 2 * (size_t) tv.kv_off[l]),
@@ -777,7 +982,7 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
                            mtl::Arg::B(*tv.sel, sel_off), mtl::Arg::B(*tv.nsel, nsel_off),
                            mtl::Arg::B(im.mla_o_part), mtl::Arg::B(im.mla_ml_part), mtl::Arg::V(sa)};
                 d0.grid[0] = uH;
-                d0.grid[1] = Impl::kMlaSplit;
+                d0.grid[1] = sp_mla.n_split;
                 d0.tg[0] = 128;
                 mtl::require_fit(d0, "hy4_v2_dfly_mla_split");
                 ds.push_back(d0);
@@ -831,30 +1036,61 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
                GemvHeads{(uint32_t) vb_head, (uint32_t) im.kv_lora, (uint32_t) im.v_head})
             .append_heads(ds, im.wbuf, lw[L_V_B].off, im.attn_o, uH * (uint32_t) im.kv_lora, im.kqv,
                           uH * (uint32_t) im.v_head, 0, uB, uH);
-        im.gv(lw[L_GATE].type, uE, uH * (uint32_t) im.v_head)
-            .append(ds, im.wbuf, lw[L_GATE].off, im.anorm, uE, im.gproj, uH * (uint32_t) im.v_head, 0, uB);
-        {
-            const uint32_t n = uH * (uint32_t) im.v_head;
-            ElemArgs ga{n, n, n, n};
+        if (an_f16)
+            d_ag.append_f16x(ds, im.wbuf, lw[L_GATE].off, im.anorm_h, uE, im.gproj, uH * (uint32_t) im.v_head, 0, uB);
+        else
+            d_ag.append(ds, im.wbuf, lw[L_GATE].off, im.anorm, uE, im.gproj, uH * (uint32_t) im.v_head, 0, uB);
+        const uint32_t hv_n = uH * (uint32_t) im.v_head;
+        const DenseGemvF32& d_wo = im.gv(lw[L_WO].type, hv_n, uE);
+        if (im.use_v2_f16 && d_wo.has_v2_gemv16()) {
+            DflyV3ElemF16Args ga{hv_n, hv_n, hv_n, hv_n, hv_n, 2u, INFINITY};
+            im.elem(ds, im.p_v3_gate_mul_f16,
+                    {mtl::Arg::B(im.kqv), mtl::Arg::B(im.gproj), mtl::Arg::B(im.gated), mtl::Arg::B(im.gated_h),
+                     mtl::Arg::V(ga)},
+                    hv_n, B, "hy4_v3_gate_mul_f16 (dfly)");
+            d_wo.append_f16x(ds, im.wbuf, lw[L_WO].off, im.gated_h, hv_n, im.attn_out, uE, 0, uB);
+        } else {
+            ElemArgs ga{hv_n, hv_n, hv_n, hv_n};
             im.elem(ds, im.p_gate_mul,
-                    {mtl::Arg::B(im.kqv), mtl::Arg::B(im.gproj), mtl::Arg::B(im.gated), mtl::Arg::V(ga)}, n, B,
+                    {mtl::Arg::B(im.kqv), mtl::Arg::B(im.gproj), mtl::Arg::B(im.gated), mtl::Arg::V(ga)}, hv_n, B,
                     "hy4_flash_gate_mul (dfly)");
+            d_wo.append(ds, im.wbuf, lw[L_WO].off, im.gated, hv_n, im.attn_out, uE, 0, uB);
         }
-        im.gv(lw[L_WO].type, uH * (uint32_t) im.v_head, uE)
-            .append(ds, im.wbuf, lw[L_WO].off, im.gated, uH * (uint32_t) im.v_head, im.attn_out, uE, 0, uB);
         im.rms(ds, im.attn_out, 0, uE, lw[L_POST_NORM].off, im.attn_out, 0, uE, uE, B);
         {
             ElemArgs ea{uE, uE, uE, uE};
             im.elem(ds, im.p_add, {mtl::Arg::B(im.x_buf), mtl::Arg::B(im.attn_out), mtl::Arg::B(im.x_buf), mtl::Arg::V(ea)},
                     uE, B, "hy4_flash_add_f32 (dfly attn)");
         }
-        // Dense FFN (9216, no clamp, no post-FFN norm)
-        im.rms(ds, im.x_buf, 0, uE, lw[L_FFN_NORM].off, im.fnorm, 0, uE, uE, B);
-        im.gv(lw[L_FFN_GATE].type, uE, (uint32_t) im.n_ff)
-            .append(ds, im.wbuf, lw[L_FFN_GATE].off, im.fnorm, uE, im.ffg, (uint32_t) im.n_ff, 0, uB);
-        im.gv(lw[L_FFN_UP].type, uE, (uint32_t) im.n_ff)
-            .append(ds, im.wbuf, lw[L_FFN_UP].off, im.fnorm, uE, im.ffu, (uint32_t) im.n_ff, 0, uB);
-        {
+        // Dense FFN (9216, no clamp, no post-FFN norm): A1.2 fused hy4_v2_gemv16_pair (IQ4_NL/Q8_0/BF16)!
+        const DenseGemvF32& d_fg = im.gv(lw[L_FFN_GATE].type, uE, (uint32_t) im.n_ff);
+        const DenseGemvF32& d_fu = im.gv(lw[L_FFN_UP].type, uE, (uint32_t) im.n_ff);
+        if (im.use_v2_f16 && dfly_v2_pair_supports(lw[L_FFN_GATE].type, lw[L_FFN_UP].type) && (im.n_embd % 32 == 0)) {
+            im.rms_f16(ds, im.x_buf, 0, uE, lw[L_FFN_NORM].off, im.fnorm, 0, uE, im.fnorm_h, 0, uE, uE, B, 2u | 4u);
+            mtl::Dispatch d;
+            d.p = &im.v2_pair_pipe(lw[L_FFN_GATE].type, lw[L_FFN_UP].type, B);
+            DflyV2PairArgs pa{uE, (uint32_t) im.n_ff, uB,
+                              (uint32_t) hy4q::row_bytes(lw[L_FFN_GATE].type, (size_t) im.n_embd),
+                              (uint32_t) hy4q::row_bytes(lw[L_FFN_UP].type, (size_t) im.n_embd),
+                              uE, (uint32_t) im.n_ff, INFINITY};
+            d.args = {mtl::Arg::B(im.wbuf, lw[L_FFN_GATE].off), mtl::Arg::B(im.wbuf, lw[L_FFN_UP].off),
+                      mtl::Arg::B(im.fnorm_h), mtl::Arg::B(im.ffa), mtl::Arg::V(pa)};
+            d.grid[0] = ((uint32_t) im.n_ff + 7u) / 8u;
+            d.tg[0] = 128;
+            mtl::require_fit(d, "hy4_v2_gemv16_pair (dfly ffn)");
+            ds.push_back(d);
+            im.v2_local_stats.gemv16_hits.fetch_add(1, std::memory_order_relaxed);
+        } else if (im.use_v2_f16 && d_fg.has_v2_gemv16() && d_fu.has_v2_gemv16()) {
+            im.rms_f16(ds, im.x_buf, 0, uE, lw[L_FFN_NORM].off, im.fnorm, 0, uE, im.fnorm_h, 0, uE, uE, B, 2u | 4u);
+            d_fg.append_f16x(ds, im.wbuf, lw[L_FFN_GATE].off, im.fnorm_h, uE, im.ffg, (uint32_t) im.n_ff, 0, uB);
+            d_fu.append_f16x(ds, im.wbuf, lw[L_FFN_UP].off, im.fnorm_h, uE, im.ffu, (uint32_t) im.n_ff, 0, uB);
+            GluArgs ga{(uint32_t) im.n_ff, (uint32_t) im.n_ff, (uint32_t) im.n_ff, (uint32_t) im.n_ff, INFINITY};
+            im.elem(ds, im.p_glu, {mtl::Arg::B(im.ffg), mtl::Arg::B(im.ffu), mtl::Arg::B(im.ffa), mtl::Arg::V(ga)},
+                    (uint32_t) im.n_ff, B, "hy4_flash_swiglu_clamp (dfly ffn)");
+        } else {
+            im.rms(ds, im.x_buf, 0, uE, lw[L_FFN_NORM].off, im.fnorm, 0, uE, uE, B);
+            d_fg.append(ds, im.wbuf, lw[L_FFN_GATE].off, im.fnorm, uE, im.ffg, (uint32_t) im.n_ff, 0, uB);
+            d_fu.append(ds, im.wbuf, lw[L_FFN_UP].off, im.fnorm, uE, im.ffu, (uint32_t) im.n_ff, 0, uB);
             GluArgs ga{(uint32_t) im.n_ff, (uint32_t) im.n_ff, (uint32_t) im.n_ff, (uint32_t) im.n_ff, INFINITY};
             im.elem(ds, im.p_glu, {mtl::Arg::B(im.ffg), mtl::Arg::B(im.ffu), mtl::Arg::B(im.ffa), mtl::Arg::V(ga)},
                     (uint32_t) im.n_ff, B, "hy4_flash_swiglu_clamp (dfly ffn)");
@@ -869,11 +1105,18 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
     }
 
     // ---- Step 3: Final norm + batched base_logits for slots 0..k-1 (sample_from_anchor) or 1..k (DFly2.0)
-    im.rms(ds, im.x_buf, 0, uE, im.G[G_OUT_NORM].off, im.hs, 0, uE, uE, B);
     const size_t h_base_elems = im.sample_from_anchor ? 0 : (size_t) uE;
-    im.gv(im.t_out->type, uE, (uint32_t) im.vocab)
-        .append(ds, im.m->dense, im.t_out->offset, im.hs, uE, im.base_logits, (uint32_t) im.vocab, 0, (uint32_t) k,
-                h_base_elems, 0);
+    const DenseGemvF32& d_out = im.gv(im.t_out->type, uE, (uint32_t) im.vocab);
+    if (im.use_v2_f16 && d_out.has_v2_gemv16()) {
+        // Dual FP32 + FP16 output_norm: keeps FP32 `hs` for conf_lc & lc_hnorm while feeding FP16 `hs_h` to t_out!
+        im.rms_f16(ds, im.x_buf, 0, uE, im.G[G_OUT_NORM].off, im.hs, 0, uE, im.hs_h, 0, uE, uE, B, 1u | 2u | 4u);
+        d_out.append_f16x(ds, im.m->dense, im.t_out->offset, im.hs_h, uE, im.base_logits, (uint32_t) im.vocab,
+                          0, (uint32_t) k, 1, h_base_elems, 0);
+    } else {
+        im.rms(ds, im.x_buf, 0, uE, im.G[G_OUT_NORM].off, im.hs, 0, uE, uE, B);
+        d_out.append(ds, im.m->dense, im.t_out->offset, im.hs, uE, im.base_logits, (uint32_t) im.vocab, 0,
+                     (uint32_t) k, h_base_elems, 0);
+    }
     if (im.rv > 0) {
         // One batched radix top-N pass across all k slots: trims 120,832 -> rv (512) candidates per slot.
         DflyTopnArgs ta{(uint32_t) im.vocab, (uint32_t) im.rv, (uint32_t) k};
@@ -893,13 +1136,33 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
         const size_t h_idx = im.sample_from_anchor ? (size_t) slot : (size_t) j;
         const size_t hj_off = 4 * h_idx * (size_t) uE;
         // c_in = [rms(hs[j]) * hidden_norm ; rms(prev_emb) * embed_norm]
-        im.rms(ds, im.hs, hj_off, uE, im.G[G_LC_HNORM].off, im.lc_cat, 0, 2 * uE, uE, 1);
-        im.rms(ds, im.prev_emb, 0, uE, im.G[G_LC_ENORM].off, im.lc_cat, 4 * (size_t) uE, 2 * uE, uE, 1);
-        im.gv(im.G[G_LC_GATE].type, 2 * uE, (uint32_t) im.lc_inter)
-            .append(ds, im.wbuf, im.G[G_LC_GATE].off, im.lc_cat, 2 * uE, im.lc_g, (uint32_t) im.lc_inter, 0, 1);
-        im.gv(im.G[G_LC_UP].type, 2 * uE, (uint32_t) im.lc_inter)
-            .append(ds, im.wbuf, im.G[G_LC_UP].off, im.lc_cat, 2 * uE, im.lc_u, (uint32_t) im.lc_inter, 0, 1);
-        {
+        const bool lc_pair = im.use_v2_f16 && dfly_v2_pair_supports(im.G[G_LC_GATE].type, im.G[G_LC_UP].type) &&
+                             ((2 * im.n_embd) % 32 == 0);
+        if (lc_pair) {
+            im.rms_f16(ds, im.hs, hj_off, uE, im.G[G_LC_HNORM].off, im.lc_cat, 0, 2 * uE, im.lc_cat_h, 0, 2 * uE, uE, 1,
+                       2u | 4u);
+            im.rms_f16(ds, im.prev_emb, 0, uE, im.G[G_LC_ENORM].off, im.lc_cat, 4 * (size_t) uE, 2 * uE, im.lc_cat_h,
+                       2 * (size_t) uE, 2 * uE, uE, 1, 2u | 4u);
+            mtl::Dispatch d;
+            d.p = &im.v2_pair_pipe(im.G[G_LC_GATE].type, im.G[G_LC_UP].type, 1);
+            DflyV2PairArgs pa{2 * uE, (uint32_t) im.lc_inter, 1u,
+                              (uint32_t) hy4q::row_bytes(im.G[G_LC_GATE].type, (size_t) (2 * im.n_embd)),
+                              (uint32_t) hy4q::row_bytes(im.G[G_LC_UP].type, (size_t) (2 * im.n_embd)),
+                              2 * uE, (uint32_t) im.lc_inter, INFINITY};
+            d.args = {mtl::Arg::B(im.wbuf, im.G[G_LC_GATE].off), mtl::Arg::B(im.wbuf, im.G[G_LC_UP].off),
+                      mtl::Arg::B(im.lc_cat_h), mtl::Arg::B(im.lc_a), mtl::Arg::V(pa)};
+            d.grid[0] = ((uint32_t) im.lc_inter + 7u) / 8u;
+            d.tg[0] = 128;
+            mtl::require_fit(d, "hy4_v2_gemv16_pair (dfly lc)");
+            ds.push_back(d);
+            im.v2_local_stats.gemv16_hits.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            im.rms(ds, im.hs, hj_off, uE, im.G[G_LC_HNORM].off, im.lc_cat, 0, 2 * uE, uE, 1);
+            im.rms(ds, im.prev_emb, 0, uE, im.G[G_LC_ENORM].off, im.lc_cat, 4 * (size_t) uE, 2 * uE, uE, 1);
+            im.gv(im.G[G_LC_GATE].type, 2 * uE, (uint32_t) im.lc_inter)
+                .append(ds, im.wbuf, im.G[G_LC_GATE].off, im.lc_cat, 2 * uE, im.lc_g, (uint32_t) im.lc_inter, 0, 1);
+            im.gv(im.G[G_LC_UP].type, 2 * uE, (uint32_t) im.lc_inter)
+                .append(ds, im.wbuf, im.G[G_LC_UP].off, im.lc_cat, 2 * uE, im.lc_u, (uint32_t) im.lc_inter, 0, 1);
             GluArgs ga{(uint32_t) im.lc_inter, (uint32_t) im.lc_inter, (uint32_t) im.lc_inter, (uint32_t) im.lc_inter,
                        INFINITY};
             im.elem(ds, im.p_glu, {mtl::Arg::B(im.lc_g), mtl::Arg::B(im.lc_u), mtl::Arg::B(im.lc_a), mtl::Arg::V(ga)},
@@ -1019,6 +1282,11 @@ std::string Dfly21::propose(const Forward& fw, int32_t anchor_tok, int anchor_po
         }
     }
 
+    const uint64_t gv16_after = im.v2_local_stats.gemv16_hits.load(std::memory_order_relaxed) +
+                                im.v2_local_stats.mpp_dense_hits.load(std::memory_order_relaxed) +
+                                im.v2_local_stats.m3_qmm_hits.load(std::memory_order_relaxed);
+    st_.v2_gemv16_hits += (gv16_after - gv16_before);
+
     const int32_t* ids = im.out_ids.as<int32_t>();
     const float* cf = im.out_conf.as<float>();
     for (int j = 0; j < k; ++j) {
@@ -1083,6 +1351,23 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
     SpecController ctrl(max_k);
     const bool adaptive = dfly_adaptive_on();
     const float cthresh = dfly_conf_thresh();
+    const bool platt_trim = dfly_platt_trim_on();
+    const int idx_topk = fw.idx_top_k();
+    const int idx_kpool = fw.idx_kpool();
+    const bool offload_streaming = !fw.resident_uma();
+
+    // C2: SuffixSamV2 priority bypass (0.00 ms verbatim draft) + dual <think> Platt + CostLearner (C++ default-ON!)
+    metal_v3::MetalSuffixBypass suffix_bypass;
+    suffix_bypass.reset(seq.size());
+    suffix_bypass.append(seq.data(), seq.size());
+
+    metal_v3::MetalDflyPlattConfig pcfg{};
+    if (offload_streaming) pcfg.costs = metal_v3::MetalDflyCostConfig::streaming_defaults();
+    pcfg.first_round_cap = max_k;
+    metal_v3::MetalDflyWindowCosts win_costs{};
+    CostLearner cost_learner;
+    metal_v3::MetalDflyPlattGate platt_gate(pcfg, &win_costs, &cost_learner);
+    platt_gate.observe_tokens(seq.data(), seq.size());
 
     int made = 0;
     bool stopped = false;
@@ -1098,6 +1383,8 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
             return false;
         }
         seq.push_back(tok);
+        suffix_bypass.append(tok);
+        platt_gate.observe_tokens(&tok, 1);
         ++made;
         emit(tok);
         return true;
@@ -1108,20 +1395,27 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
     int sel_slot = fw.dfly_target_view().last_sel_slot;
     {
         int32_t first = greedy ? fw.last_token() : (int32_t) sampler.pick(fw.last_logits(), vocab, seq);
-        if (!commit_tok(first)) return {};
+        if (!commit_tok(first)) {
+            st.suffix_bypass_rounds += suffix_bypass.bypass_rounds();
+            st.sam_queries += suffix_bypass.queries();
+            st.sam_hits += suffix_bypass.hits();
+            return {};
+        }
     }
 
     std::vector<int32_t> tmp;
-    int32_t drafts[Dfly21::kMaxK];
-    float conf[Dfly21::kMaxK];
+    int32_t drafts[Forward::kMaxWindow];
+    float conf[Forward::kMaxWindow];
     std::mt19937_64 spec_rng(scfg.seed ? scfg.seed ^ 0xD41F2101ULL : 0x5EED21D4ULL);
     std::uniform_real_distribution<float> u01(0.0f, 1.0f);
 
     while (made < max_new && (int) seq.size() < context && !stopped) {
         const int a = (int) seq.size() - 1;   // anchor position (trunk ran [0..a-1], seq[a] is next token to verify)
         int want_k = adaptive ? ctrl.next_k() : max_k;
-        int kk = std::min({want_k, max_new - made - 1, context - (int) seq.size() - 1, Forward::kMaxWindow - 1});
-        kk = std::max(kk, 0);
+        const int room = std::min({max_new - made - 1, context - (int) seq.size() - 1, Forward::kMaxWindow - 1});
+        int kk = std::clamp(want_k, 0, std::max(0, room));
+        // C2: never let verify window straddle sparse-indexer engaged=0 -> engaged=1 boundary
+        kk = metal_v3::clamp_draft_k_for_engaged_boundary(a, kk, idx_topk, idx_kpool);
 
         if (kk == 0) {
             if (want_k == 0 && max_k > 0) st.skipped_rounds++;
@@ -1133,26 +1427,49 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
             continue;
         }
 
-        // ---- Draft kk tokens with DFly2.1
-        const double td = mtl::now_s();
-        const std::string derr = dfly.propose(fw, seq[(size_t) a], a, anchor_h.data(), sel_slot, kk, drafts, conf);
-        const double draft_ms = (mtl::now_s() - td) * 1e3;
-        st.draft_ms += draft_ms;
-        if (!derr.empty()) {
-            // Safe fallback to single-token target decode on any non-fatal drafter issue
-            if (const std::string e = fw.window(seq.data(), a, 1); !e.empty()) return e;
-            std::memcpy(anchor_h.data(), fw.result_norm(), 4 * anchor_h.size());
-            sel_slot = 0;
-            const int32_t nxt = greedy ? fw.last_token() : (int32_t) sampler.pick(fw.last_logits(), vocab, seq);
-            if (!commit_tok(nxt)) break;
-            continue;
-        }
-
-        // Optional confidence trimming (lossless: still verified by trunk)
-        if (cthresh > 0.0f) {
-            int keep = 0;
-            while (keep < kk && conf[keep] >= cthresh) ++keep;
-            kk = std::max(1, keep);
+        // ---- C2: Priority SuffixSamV2 bypass (0.00 ms GPU draft on high-confidence verbatim match!)
+        bool used_bypass = false;
+        int sam_extra = 0;
+        SuffixSource bypass_src = SuffixSource::None;
+        double draft_ms = 0.0;
+        const int bypass_cap = std::min(room, Forward::kMaxWindow - 1);
+        const int bypass_k = suffix_bypass.try_priority_bypass(a, bypass_cap, offload_streaming, drafts,
+                                                               &bypass_src, nullptr, idx_topk, idx_kpool);
+        if (bypass_k > 0) {
+            used_bypass = true;
+            kk = bypass_k;
+            for (int j = 0; j < kk; ++j) conf[j] = 0.96f;
+        } else {
+            // ---- Draft kk tokens with DFly2.1
+            const double td = mtl::now_s();
+            const std::string derr = dfly.propose(fw, seq[(size_t) a], a, anchor_h.data(), sel_slot, kk, drafts, conf);
+            draft_ms = (mtl::now_s() - td) * 1e3;
+            st.draft_ms += draft_ms;
+            if (!derr.empty()) {
+                // Safe fallback to single-token target decode on any non-fatal drafter issue
+                if (const std::string e = fw.window(seq.data(), a, 1); !e.empty()) return e;
+                std::memcpy(anchor_h.data(), fw.result_norm(), 4 * anchor_h.size());
+                sel_slot = 0;
+                const int32_t nxt = greedy ? fw.last_token() : (int32_t) sampler.pick(fw.last_logits(), vocab, seq);
+                if (!commit_tok(nxt)) break;
+                continue;
+            }
+            // Optional confidence trimming (lossless: still verified by trunk)
+            if (cthresh > 0.0f) {
+                int keep = 0;
+                while (keep < kk && conf[keep] >= cthresh) ++keep;
+                kk = std::max(1, keep);
+            } else if (platt_trim && st.rounds >= 6) {
+                const int chosen = platt_gate.choose(conf, kk);
+                kk = std::clamp(chosen, 1, kk);
+            }
+            // Chain verbatim SAM continuation after DFly drafts if room remains up to Forward::kMaxWindow - 1
+            if (kk < bypass_cap) {
+                sam_extra = suffix_bypass.try_chain_after(drafts, kk, a, bypass_cap, offload_streaming,
+                                                          drafts + kk, nullptr, idx_topk, idx_kpool);
+                for (int j = 0; j < sam_extra; ++j) conf[kk + j] = 0.90f;
+                kk += sam_extra;
+            }
         }
 
         tmp = seq;
@@ -1285,11 +1602,27 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
         st.offered += (uint64_t) kk;
         st.accepted += (uint64_t) acc;
         if ((size_t) acc < st.accept_hist.size()) st.accept_hist[(size_t) acc]++;
-        if (adaptive) ctrl.observe(kk, acc, draft_ms, verify_ms);
+        if (used_bypass) {
+            suffix_bypass.observe_outcome(kk, acc, true, bypass_src);
+        } else {
+            if (sam_extra > 0) {
+                const int dfly_part = kk - sam_extra;
+                const int sam_acc = std::max(0, acc - dfly_part);
+                suffix_bypass.observe_outcome(sam_extra, sam_acc, false, SuffixSource::SamRaw);
+            }
+            platt_gate.observe(conf, kk, acc + 1, acc, verify_ms, draft_ms + verify_ms, (int64_t) a);
+            if (adaptive) ctrl.observe(kk, acc, draft_ms, verify_ms);
+        }
 
         for (int j = 0; j < acc && made < max_new && !stopped; ++j) commit_tok(drafts[j]);
         if (made < max_new && !stopped) commit_tok(bonus);
     }
+    st.suffix_bypass_rounds += suffix_bypass.bypass_rounds();
+    st.sam_queries += suffix_bypass.queries();
+    st.sam_hits += suffix_bypass.hits();
+    st.think_gate_updates += platt_gate.think_updates();
+    st.answer_gate_updates += platt_gate.answer_updates();
+    st.cost_learner_rounds += platt_gate.cost_learner_rounds();
     return {};
 }
 

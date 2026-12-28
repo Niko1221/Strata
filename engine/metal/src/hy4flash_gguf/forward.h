@@ -252,6 +252,12 @@ public:
     DflyTargetView dfly_target_view() const;
     /// The compiled hy4-flash library, for a module that shares the kernels (the MTP block)
     int library() const;
+    const V2DenseScratch* v2_dense_scratch() const;
+    int32_t mrope_delta() const;
+    bool resident_uma() const;
+    uint32_t idxc_cols() const;
+    int32_t idx_top_k() const;
+    int32_t idx_kpool() const;
     const int32_t* argmax() const;              ///< [T] of the last window
     /// The last position the head ran for, whichever path ran it: the token a greedy continuation appends.
     int32_t last_token() const;
@@ -261,7 +267,7 @@ public:
     /// Mandatory Rule-2 zero-env startup feature banner and kernel dispatch-hit proof (stderr).
     void print_active_features(int dfly_rv = 0) const;
     void print_dispatch_stats(uint64_t dfly_topn_hits = 0, uint64_t dfly_cand_hits = 0,
-                              uint64_t dfly_mla_batched_hits = 0) const;
+                              uint64_t dfly_mla_batched_hits = 0, uint64_t dfly_v2_gemv16_hits = 0) const;
     bool using_mpp() const;
     const v2::AppleArchProfile& arch_profile() const;
     int recommended_draft_k() const;

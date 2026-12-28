@@ -25,10 +25,22 @@ struct DflyStats {
     uint64_t rounds = 0;
     uint64_t offered = 0;
     uint64_t accepted = 0;
-    uint64_t skipped_rounds = 0;   // rounds paused by adaptive backoff
-    uint64_t topn_hits = 0;        // radix top-N candidate gather dispatches
-    uint64_t cand_hits = 0;        // rank-128 candidate scorer dispatches
-    uint64_t mla_batched_hits = 0; // v2 split-KV / slot-batched half8x8 DFly2.1 MLA dispatches
+    uint64_t skipped_rounds = 0;      // rounds paused by adaptive backoff
+    uint64_t topn_hits = 0;           // radix top-N candidate gather dispatches
+    uint64_t cand_hits = 0;           // rank-128 candidate scorer dispatches
+    uint64_t mla_batched_hits = 0;    // v2 split-KV / slot-batched half8x8 DFly2.1 MLA dispatches
+    uint64_t v2_gemv16_hits = 0;      // A1.2 v2 gemv16 / gemv16_pair / qmm dispatches inside DFly2.1
+    uint64_t engaged0_clamp_hits = 0; // C2 <2K engaged=0 split-KV clamp hits
+    uint64_t suffix_bypass_rounds = 0;// C2 SuffixSamV2 0.00 ms bypass rounds
+    uint64_t sam_queries = 0;         // C2 SuffixSamV2 total queries
+    uint64_t sam_hits = 0;            // C2 SuffixSamV2 total hits
+    uint64_t think_gate_updates = 0;  // C2 dual <think> Platt updates
+    uint64_t answer_gate_updates = 0; // C2 answer Platt updates
+    uint64_t cost_learner_rounds = 0; // C2 CostLearner observed rounds
+    uint64_t mrope_delta_rounds = 0;  // C3 post-image mrope_delta applied rounds
+    bool iq4_nl_active = false;       // C1 dfly_slim Q8_0 -> Hybrid IQ4_NL active
+    double slim_saved_mib = 0.0;      // C1 MiB saved by IQ4_NL transcoding
+    double slim_transcode_ms = 0.0;   // C1 load-time transcode latency
     double draft_ms = 0.0;
     double verify_ms = 0.0;
     std::vector<uint64_t> accept_hist;
@@ -123,7 +135,16 @@ public:
 
     DflyStats& stats() { return st_; }
     const DflyStats& stats() const { return st_; }
-    void reset_stats() { st_ = DflyStats{}; }
+    void reset_stats() {
+        const bool iq4 = st_.iq4_nl_active;
+        const double saved = st_.slim_saved_mib;
+        const double tms = st_.slim_transcode_ms;
+        st_ = DflyStats{};
+        st_.iq4_nl_active = iq4;
+        st_.slim_saved_mib = saved;
+        st_.slim_transcode_ms = tms;
+    }
+    std::string format_v3_stats() const;
 
     struct Impl;
 

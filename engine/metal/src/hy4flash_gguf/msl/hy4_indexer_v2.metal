@@ -95,6 +95,9 @@ kernel void hy4_v2_indexer_repack_pooled(device const half* src [[buffer(0)]], d
 //    grid (ceil(n_pool / 8), 1), threads 256 (8 simdgroups).
 //    BIT-EXACT with hy4_flash_indexer_score (same lane-strided dot + butterfly + ascending head sum).
 // ====================================================================================================================
+#if !defined(HY4_FLASH_FP_CONTRACT)
+#pragma METAL fp contract(off)
+#endif
 kernel void hy4_v2_indexer_score_t(device const float* iq [[buffer(0)]], device const half* pooled [[buffer(1)]],
                                    device const float* wgt [[buffer(2)]], device const int* pos [[buffer(3)]],
                                    device float* score [[buffer(4)]], constant Hy4FlashScoreArgs& a [[buffer(5)]],
@@ -136,6 +139,9 @@ kernel void hy4_v2_indexer_score_t(device const float* iq [[buffer(0)]], device 
         if (lane == 0) score[ulong(t) * a.s_stride + b] = tot;
     }
 }
+#if !defined(HY4_FLASH_FP_CONTRACT) && !defined(HY4_STRICT_FP_DUMP)
+#pragma METAL fp contract(fast)
+#endif
 
 // ====================================================================================================================
 // 3. 32-Split Parallel Top-K Selection (hy4_v2_indexer_topk_part + hy4_v2_indexer_topk_merge)

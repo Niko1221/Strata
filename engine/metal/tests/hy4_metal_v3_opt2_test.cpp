@@ -729,9 +729,19 @@ void suite_h5_math_and_msl_guard() {
         return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     };
     const char* msl_env = std::getenv("STRATA_METAL_HY4_FLASH_KERNELS");
-    const std::string base = (msl_env != nullptr && *msl_env != '\0')
-                                 ? std::string(msl_env)
-                                 : std::string("engine/metal/src/hy4flash_gguf/msl");
+    std::string base;
+    if (msl_env != nullptr && *msl_env != '\0') {
+        base = msl_env;
+    } else {
+        for (const char* cand : {"engine/metal/src/hy4flash_gguf/msl", "../engine/metal/src/hy4flash_gguf/msl",
+                                 "../src/hy4flash_gguf/msl"}) {
+            if (!read_txt(std::string(cand) + "/hy4_mla_mpp_v3.metal").empty()) {
+                base = cand;
+                break;
+            }
+        }
+        if (base.empty()) base = "engine/metal/src/hy4flash_gguf/msl";
+    }
     const std::string mla_src = read_txt(base + "/hy4_mla_mpp_v3.metal");
     const std::string hcp_src = read_txt(base + "/hy4_hcp_v3.metal");
     if (!mla_src.empty() && !hcp_src.empty()) {

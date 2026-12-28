@@ -214,6 +214,17 @@ struct GemvHeads {
     bool any() const { return w != 0 || x != 0 || y != 0; }
 };
 
+/// Minimum token count for v2 quantized matrix verify (A2.5): > 8 for prefill chunks;
+/// HY4_FLASH_V2_QMM_MIN_T=5 enables tall-matrix MPP/qmm verify at T = 5..8 (A/B gated on M5 silicon).
+inline uint32_t v2_qmm_min_tok() {
+    static const uint32_t v = [] {
+        if (const char* e = std::getenv("HY4_FLASH_V2_QMM_MIN_T"); e != nullptr && *e != '\0')
+            return (uint32_t) std::max(1, std::atoi(e));
+        return (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok + 1u;
+    }();
+    return v;
+}
+
 /// Shared v2 dense scratch & runtime profile passed from Forward into DenseGemvF32.
 struct V2DenseScratch {
     const mtl::Buffer* xh = nullptr;    // FP16 activation scratch [max_tok * max_in]
@@ -299,8 +310,8 @@ public:
         } else {
             mm_ok_ = false;
         }
-        // v2 Prefill Dense (M5 Metal 4 MPP gemm_f16 / qmm_mpp; M1-M4 pure Metal 3 double-buffered qmm_f16)
-        if (v2_ != nullptr && v2_->enable_v2_prefill && allow_v2_f16 && mm_ok_ &&
+        // v2 Prefill / Tall-Verify Dense (M5 Metal 4 MPP gemm_f16 / qmm_mpp; M1-M4 pure Metal 3 double-buffered qmm_f16)
+        if (v2_ != nullptr && v2_->enable_v2_prefill && allow_v2_f16 && (mm_ok_ || (n_in % 32 == 0 && heads.x % 4 == 0)) &&
             strata_hy4_flash_metal::dense_mm_supports(gguf_type)) {
             mtl::Constants hc;
             if (h) hc.u(10, heads.w).u(11, heads.x).u(12, heads.y);
@@ -369,10 +380,13 @@ public:
                      uint32_t n_heads = 1, size_t x_base = 0, size_t y_base = 0) const {
         const size_t xho = 2 * ((size_t) t0 * x_stride + x_base);
         const size_t yo = 4 * ((size_t) t0 * y_stride + y_base);
-        if (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok && v2_pf_ok_) {
+        const bool use_v2_matrix =
+            v2_pf_ok_ && (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok ||
+                          (n_tok >= v2_qmm_min_tok() && !heads_.any() && n_heads == 1 && n_out_ >= 4096u));
+        if (use_v2_matrix) {
             if (v2_->use_mpp) {
-                if (v2_has_2pass_ && !heads_.any() && n_heads == 1 && x_stride == n_in_ &&
-                    v2_->wh != nullptr && v2_->wh->handle != nullptr &&
+                if (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok && v2_has_2pass_ && !heads_.any() &&
+                    n_heads == 1 && x_stride == n_in_ && v2_->wh != nullptr && v2_->wh->handle != nullptr &&
                     (size_t) n_out_ * (size_t) n_in_ * 2ull <= v2_->wh->bytes) {
                     mtl::Dispatch dq;
                     dq.p = &p_v2_dq_;
@@ -463,7 +477,10 @@ public:
         const bool can_conv_x = v2_ != nullptr && v2_->xh != nullptr && v2_->xh->handle != nullptr &&
                                 v2_->p_act != nullptr && x_base == 0 &&
                                 (size_t) n_tok * (size_t) x_stride * 2ull <= v2_->xh->bytes;
-        if (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok && v2_pf_ok_ && can_conv_x) {
+        const bool use_v2_matrix_h =
+            v2_pf_ok_ && (n_tok > (uint32_t) strata_hy4_flash_metal::kHy4FlashGemvMaxTok ||
+                          (n_tok >= v2_qmm_min_tok() && !heads_.any() && n_heads == 1 && n_out_ >= 4096u));
+        if (use_v2_matrix_h && can_conv_x) {
             const uint32_t nx = n_tok * x_stride;
             const size_t xo = 4 * ((size_t) t0 * x_stride + x_base);
             mtl::Dispatch ac;

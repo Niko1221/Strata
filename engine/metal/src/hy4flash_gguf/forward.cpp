@@ -6,7 +6,7 @@
 #include "forward.h"
 
 #include "attn.h"
-
+#include "hy4_dfly_v3_metal.hpp"
 #include "own_quant.h"
 
 #include <algorithm>
@@ -293,6 +293,37 @@ struct Hy4V2TopkArgs {
     uint32_t kpool, top_k, n_pool, n_tok, s_stride, sel_stride, n_split, slot_cap;
 };
 
+// Mirror structs for v3 MSL shaders (hy4_mla_mpp_v3.metal, hy4_hcp_v3.metal).
+struct Hy4V3MlaArgs {
+    uint32_t n_head, d_qk, d_v, kv_stride, q_stride, o_stride, sel_stride;
+    uint32_t mode, window, kv_ring;
+    int32_t kv_base;
+    uint32_t n_tok, n_split;
+    float kq_scale;
+};
+struct Hy4V3HcPartArgs {
+    uint32_t n_embd, x_stride, fn_row_bytes, nout, n_parts, part_elems;
+};
+struct Hy4V3HcReduceArgs {
+    uint32_t n_embd, x_stride, cur_stride, outf_stride, outh_stride;
+    uint32_t n_parts, has_post, flags;
+    float eps, norm_eps, hc_eps, hc_mag;
+};
+struct Hy4V3RmsF16Args {
+    uint32_t n, x_stride, outf_stride, outh_stride;
+    float eps;
+    uint32_t flags;
+};
+struct Hy4V3ElemF16Args {
+    uint32_t n, a_stride, b_stride, outf_stride, outh_stride, flags;
+    float limit;
+};
+
+constexpr uint32_t kV3MlaMaxSplits = 8;
+constexpr uint32_t kV3MlaWsStride = 514;
+constexpr uint32_t kV3HcParts = 24;
+constexpr uint32_t kV3HcPartStride = 9;
+
 constexpr uint32_t kV2VpNg = 0;
 constexpr uint32_t kV2VpIgu = 4;
 constexpr uint32_t kV2VpIdn = 8;
@@ -333,9 +364,11 @@ struct Forward::Impl {
     const int32_t* img_axes = nullptr;
     int64_t img_axes_len = 0;
     int32_t img_delta = 0, img_mlen1 = 0, img_mlen2 = 0;
-    // Active whenever a request carries image rows OR 3D M-RoPE axes (G4 cached pictures skip ViT
-    // encoding so `img` may be empty while `img_axes` + `img_delta` still govern RoPE angles).
-    bool images() const { return (img != nullptr && !img->empty()) || (img_axes != nullptr && img_axes_len > 0); }
+    // Active whenever a request carries image rows, 3D M-RoPE axes, OR a persisted post-image mrope_delta
+    // (C3: text-only follow-up turns reusing an image KV prefix keep img_delta != 0 for exact RoPE alignment).
+    bool images() const {
+        return (img != nullptr && !img->empty()) || (img_axes != nullptr && img_axes_len > 0) || img_delta != 0;
+    }
     /// Floats between the M-RoPE planes, read off the buffer rather than from `tcap`: with two
     /// scratch sets the decode set is allocated at kMaxWindow while tcap keeps the prefill chunk,
     /// so striding by tcap would address past the end of the decode set's buffer.
@@ -371,6 +404,15 @@ struct Forward::Impl {
     mtl::Pipeline p_v2_idx_topk_part, p_v2_idx_topk_merge;
     mtl::Pipeline p_v2_mm_clear, p_v2_mm_hist, p_v2_mm_scan6, p_v2_mm_place, p_v2_mm_gather_f16, p_v2_mm_combine;
     mtl::Pipeline p_v2_verify_route_plan, p_v2_moe_combine;
+    // v3 pipelines (hy4_mla_mpp_v3.metal, hy4_hcp_v3.metal)
+    mtl::Pipeline p_v3_mla_mpp, p_v3_mla_mpp_tsh, p_v3_mla_simd, p_v3_mla_simd_tsh, p_v3_mla_reduce;
+    mtl::Pipeline p_v3_hc_reduce, p_v3_rms_f16, p_v3_gate_mul_f16, p_v3_swiglu_f16;
+    std::map<int, mtl::Pipeline> v3_hc_part_;
+    bool v3_use_mla = true;
+    bool v3_use_hcp = true;
+    bool v3_head_f16 = true;
+    uint32_t cur_mla_bucket = 0;
+    mtl::Buffer v3_mla_ws, v3_hc_part;
     struct V2MoePfPipes {
         v2::MoeV2KernelChoice choice;
         mtl::Pipeline p_gu, p_gate, p_up_glu, p_dn;
@@ -395,7 +437,7 @@ struct Forward::Impl {
     v2::AppleArchProfile arch;
     mutable v2::V2DispatchStats v2_stats;
     v2::WindowGraphCache wcache;
-    std::map<v2::WindowCacheKey, std::array<uint64_t, 3>> wcache_counts;
+    std::map<v2::WindowCacheKey, std::array<uint64_t, 5>> wcache_counts;
     V2DenseScratch v2_dense;
     std::map<std::array<uint64_t, 4>, DenseGemvF32> gemv_;
     std::map<std::array<uint64_t, 7>, DenseGemvF32> gemvh_;   // per-head weights, one dispatch for all heads
@@ -800,13 +842,68 @@ struct Forward::Impl {
         elem(ds, p_glu, {mtl::Arg::B(g), mtl::Arg::B(u), mtl::Arg::B(y), mtl::Arg::V(a)}, n, rows,
              "hy4_flash_swiglu_clamp");
     }
-    // `norm_w` / `norm_y`: the block's RMSNorm of `cur` (attn_norm or ffn_norm) fused into the mix - one dispatch,
-    // bitwise the hy4_flash_hc_mix + hy4_flash_rmsnorm pair it replaces (hy4_flash_hc.metal, hy4_flash_hc_mix_norm)
-    void hc_pre(std::vector<mtl::Dispatch>& ds, const BW& b, const mtl::Buffer& x, int which, int T,
-                const gguf::Tensor* norm_w = nullptr, const mtl::Buffer* norm_y = nullptr, float norm_eps = 0) {
-        // flat_norm over the WHOLE hc * n_embd row, no weight
-        rms(ds, x, 0, (uint32_t) hcw, nullptr, flat, 0, (uint32_t) hcw, (uint32_t) hcw, T, eps);
+    static bool v3_hc_supports(int type) {
+        switch (type) {
+            case hy4q::F32: case hy4q::F16: case hy4q::BF16: case hy4q::Q8_0:
+            case hy4q::Q4_K: case hy4q::Q6_K: case hy4q::Q3_K: case hy4q::Q2_K:
+            case hy4q::Q5_K: case hy4q::IQ4_NL: case hy4q::IQ4_XS:
+                return true;
+            default:
+                return false;
+        }
+    }
+    const mtl::Pipeline& v3_hc_part_pipe(int type) {
+        auto it = v3_hc_part_.find(type);
+        if (it == v3_hc_part_.end())
+            it = v3_hc_part_.emplace(type, cx->pipeline(lib, "hy4_v3_hc_mix_part_" + std::to_string(type))).first;
+        return it->second;
+    }
+    // `norm_w` / `norm_y` / `norm_h`: fused 2-dispatch v3 iHC + dual FP16/FP32 RMSNorm (T <= kMaxWindow, !want_dump),
+    // returning true when `norm_h` was written directly (skipping standalone `act_f16`).
+    bool hc_pre(std::vector<mtl::Dispatch>& ds, const BW& b, const mtl::Buffer& x, int which, int T,
+                const gguf::Tensor* norm_w = nullptr, const mtl::Buffer* norm_y = nullptr, float norm_eps = 0,
+                const mtl::Buffer* norm_h = nullptr, bool want_dump = false) {
         const gguf::Tensor* fn = b.t[which == 0 ? W_HCA_FN : W_HCF_FN];
+        if (v3_use_hcp && !want_dump && norm_w != nullptr && norm_y != nullptr && T <= Forward::kMaxWindow &&
+            hc == 4 && n_embd == 3072 && v3_hc_part.handle != nullptr && v3_hc_supports(fn->type)) {
+            const uint32_t part_elems = (uint32_t) hcw / kV3HcParts;   // 12288 / 24 = 512
+            {
+                Hy4V3HcPartArgs pa{(uint32_t) n_embd, (uint32_t) hcw,
+                                   (uint32_t) hy4q::row_bytes(fn->type, hcw), 2u * (uint32_t) hc, kV3HcParts,
+                                   part_elems};
+                mtl::Dispatch d;
+                d.p = &v3_hc_part_pipe(fn->type);
+                d.args = {mtl::Arg::B(x), mtl::Arg::B(m->dense, fn->offset), mtl::Arg::B(v3_hc_part), mtl::Arg::V(pa)};
+                d.grid[0] = (uint32_t) T;
+                d.grid[1] = kV3HcParts;
+                d.tg[0] = 128;
+                mtl::require_fit(d, "hy4_v3_hc_mix_part");
+                ds.push_back(d);
+            }
+            {
+                const bool write_h = (norm_h != nullptr && norm_h->handle != nullptr);
+                Hy4V3HcReduceArgs ra{(uint32_t) n_embd, (uint32_t) hcw, (uint32_t) n_embd, (uint32_t) n_embd,
+                                     (uint32_t) n_embd, kV3HcParts, 1u,
+                                     1u | (write_h ? 2u : 0u) | 8u,
+                                     eps, norm_eps, m->geo.hc_eps, m->geo.hc_magnitude};
+                mtl::Dispatch d;
+                d.p = &p_v3_hc_reduce;
+                d.args = {mtl::Arg::B(x), mtl::Arg::B(v3_hc_part),
+                          mtl::Arg::B(m->dense, b.t[which == 0 ? W_HCA_SCALE : W_HCF_SCALE]->offset),
+                          mtl::Arg::B(m->dense, b.t[which == 0 ? W_HCA_BASE : W_HCF_BASE]->offset),
+                          mtl::Arg::B(which == 0 ? pre_a : pre_f), mtl::Arg::B(which == 0 ? post_a : post_f),
+                          mtl::Arg::B(cur), mtl::Arg::B(m->dense, norm_w->offset),
+                          mtl::Arg::B(write_h ? *norm_h : anorm_h), mtl::Arg::B(*norm_y), mtl::Arg::V(ra)};
+                d.grid[0] = (uint32_t) T;
+                d.tg[0] = 256;
+                mtl::require_fit(d, "hy4_v3_hc_reduce_norm_acc");
+                ds.push_back(d);
+            }
+            v2_stats.hcp_v3_hits.fetch_add(1, std::memory_order_relaxed);
+            return norm_h != nullptr && norm_h->handle != nullptr;
+        }
+        // Fallback / prefill / dump path: exact 4-dispatch v1 iHC
+        rms(ds, x, 0, (uint32_t) hcw, nullptr, flat, 0, (uint32_t) hcw, (uint32_t) hcw, T, eps);
         const mtl::Buffer& mx = which == 0 ? mixes_a : mixes_f;
         gv(fn).append(ds, m->dense, fn->offset, flat, (uint32_t) hcw, mx, 2 * (uint32_t) hc, 0, (uint32_t) T);
         mtl::Dispatch d;
@@ -828,6 +925,7 @@ struct Forward::Impl {
         d.tg[0] = 256;
         mtl::require_fit(d, "hy4_flash_hc_mix");
         ds.push_back(d);
+        return false;
     }
     void hc_post(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& y, const mtl::Buffer& residual,
                  const mtl::Buffer& post, const mtl::Buffer& out, int T) {
@@ -873,7 +971,8 @@ struct Forward::Impl {
     std::string resolve();
     void encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int>& cuts, const BW& b, const mtl::Buffer& x,
                       const mtl::Buffer& out, int T, bool want_dump);
-    void encode_head(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, int x_t0, int T, bool with_logits = true);
+    void encode_head(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, int x_t0, int T, bool with_logits = true,
+                     bool want_dump = false);
     std::string run_head(const mtl::Buffer& x, int x_t0, int T);
     std::string run_hidden(const mtl::Buffer& x, int x_t0, int T);
     void clamp_pools(int p0_);
@@ -973,7 +1072,7 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
         v2_dense_all = (dms == "all");
         v2_dense.enable_v2_prefill = (dms != "0") && prefill_mm_enabled();
     }
-    v2_dense.enable_gemv16 = env_flag_default("HY4_FLASH_V2_GEMV16", arch.gemv16_eligible || m->resident_uma);
+    v2_dense.enable_gemv16 = env_flag_default("HY4_FLASH_V2_GEMV16", arch.gemv16_eligible);
     v2_dense.use_mpp = use_mpp;
     v2_dense.decode_once = arch.decode_once;
     v2_dense.xh = &v2_act_h;
@@ -986,6 +1085,9 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
     v2_use_moe16 = v2_use_gpu_route && env_flag_default("HY4_FLASH_V2_MOE16", true);
     v2_use_wcache = v2_use_gpu_route && env_flag_default("HY4_FLASH_V2_WCACHE", true);
     pf_mla_v2 = env_flag_default("HY4_FLASH_V2_MLA_F16", true);
+    v3_use_mla = env_flag_default("HY4_FLASH_V3_MLA", kv_w == 576 && kv_lora == 512);
+    v3_use_hcp = env_flag_default("HY4_FLASH_V3_HCP", hc == 4 && n_embd == 3072);
+    v3_head_f16 = env_flag_default("HY4_FLASH_V3_HEAD_F16", true);
 
     p_v2_act_f16 = cx->pipeline(lib, "hy4_v2_act_f16");
     p_v2_kpool_dense = cx->pipeline(lib, "hy4_v2_indexer_kpool_dense");
@@ -1001,6 +1103,19 @@ std::string Forward::Impl::open(Model& mm, mtl::Context& c, const std::string& p
     p_v2_mm_combine = cx->pipeline(lib, "hy4_v2_mm_combine");
     p_v2_verify_route_plan = cx->pipeline(lib, "hy4_v2_verify_route_plan");
     p_v2_moe_combine = cx->pipeline(lib, "hy4_flash_moe_combine_latent");
+    if (v3_use_mla) {
+        if (use_mpp) {
+            p_v3_mla_mpp = cx->pipeline(lib, "hy4_v3_mla_mpp_part");
+            p_v3_mla_mpp_tsh = cx->pipeline(lib, "hy4_v3_mla_mpp_tshared_part");
+        }
+        p_v3_mla_simd = cx->pipeline(lib, "hy4_v3_mla_simd_part");
+        p_v3_mla_simd_tsh = cx->pipeline(lib, "hy4_v3_mla_simd_tshared_part");
+        p_v3_mla_reduce = cx->pipeline(lib, "hy4_v3_mla_split_reduce");
+    }
+    p_v3_hc_reduce = cx->pipeline(lib, "hy4_v3_hc_reduce_norm_acc");
+    p_v3_rms_f16 = cx->pipeline(lib, "hy4_v3_rmsnorm_f16");
+    p_v3_gate_mul_f16 = cx->pipeline(lib, "hy4_v3_gate_mul_f16");
+    p_v3_swiglu_f16 = cx->pipeline(lib, "hy4_v3_swiglu_f16");
 
     p_rms_w = cx->pipeline(lib, "hy4_flash_rmsnorm", mtl::Constants().b(40, true));
     p_rms_nw = cx->pipeline(lib, "hy4_flash_rmsnorm", mtl::Constants().b(40, false));
@@ -1379,8 +1494,11 @@ std::string Forward::Impl::alloc() {
     // HY4_FLASH_SCRATCH_SPLIT (default on): with a prefill chunk, only the DECODE scratch is allocated here; the prompt's
     // (1.47 GB at 1024 positions) goes into a region of the expert arena while a prompt runs (attach_prefill).
     split = !m->resident_uma && tcap > Forward::kMaxWindow && scratch_split_on();
-    if (split) alloc_scratch(Forward::kMaxWindow, Forward::kMaxWindow, Forward::kMaxWindow, [&](size_t n) { return cx->alloc(n); });
-    else alloc_scratch(tcap, asub, msub, [&](size_t n) { return cx->alloc(n); });
+    // A1.4: Use untracked shared buffers for explicit-barrier GPU scratch (all graph runners insert
+    // memoryBarrierWithScope:MTLBarrierScopeBuffers before every barriered dispatch!).
+    auto alloc_scr = [&](size_t n) { return cx->alloc_untracked(n); };
+    if (split) alloc_scratch(Forward::kMaxWindow, Forward::kMaxWindow, Forward::kMaxWindow, alloc_scr);
+    else alloc_scratch(tcap, asub, msub, alloc_scr);
     auto f32 = [&](size_t n) { return cx->alloc(4 * n); };
     size_t idx_blocks = 0;
     for (const BW& b : blk)
@@ -1393,8 +1511,16 @@ std::string Forward::Impl::alloc() {
         dense_pooled = cx->alloc(2 * idx_blocks * n_pool_max * (size_t) idx_dim);
     }
     pool32 = f32(v2_use_dense_idx ? 16ull : (n_pool_max * (size_t) idx_dim));
-    v2_vplan = cx->alloc(4 * (size_t) kV2VpInts);
-    v2_dec_hh = cx->alloc(2ull * (size_t) Forward::kMaxWindow * (size_t) topk * (size_t) expert_ff);
+    v2_vplan = cx->alloc_untracked(4 * (size_t) kV2VpInts);
+    v2_dec_hh = cx->alloc_untracked(2ull * (size_t) Forward::kMaxWindow * (size_t) topk * (size_t) expert_ff);
+    if (v3_use_mla) {
+        v3_mla_ws = cx->alloc_untracked(4ull * (size_t) Forward::kMaxWindow * (size_t) max_heads *
+                                        (size_t) kV3MlaMaxSplits * (size_t) kV3MlaWsStride);
+    }
+    if (v3_use_hcp) {
+        v3_hc_part = cx->alloc_untracked(4ull * (size_t) Forward::kMaxWindow * (size_t) kV3HcParts *
+                                         (size_t) kV3HcPartStride);
+    }
     build_v2_const_buf();
     const int32_t n_trunk_ord_alloc = std::max(1, m->geo.n_expert_ordinals() - m->geo.n_mtp_blocks);
     exp_stats.init(n_trunk_ord_alloc, n_experts, topk);
@@ -1403,7 +1529,7 @@ std::string Forward::Impl::alloc() {
     slots.layout((uint32_t) Forward::kMaxWindow, (uint32_t) topk, kMaxArenaChunks, (uint32_t) n_experts);
     plan = cx->alloc(4 * slots.buf.size());
     plan_b = cx->alloc(4 * slots.buf.size());
-    rms_part = cx->alloc(4 * 8 * Forward::kMaxWindow);
+    rms_part = cx->alloc_untracked(4 * 8 * Forward::kMaxWindow);
     moe_ind = cx->alloc(4 * 3 * 2 * (size_t) kMaxArenaChunks * 2);
     moe_gx.assign((size_t) std::max<int>(m->stream.n_layers(), (int) m->experts.size()), {0u, 0u});
 
@@ -1525,10 +1651,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         resid = &hc_eng;
     }
 
-    // ---- attention pre-mix
-    hc_pre(ds, b, *resid, 0, T, b.t[W_ATTN_NORM], &anorm, eps);   // + attn_norm(cur) -> anorm
-
-    // ---- MLA
+    // ---- attention pre-mix + MLA
     const gguf::Tensor* qa = b.t[W_Q_A];
     const gguf::Tensor* kva = b.t[W_KV_A];
     const gguf::Tensor* ag = b.t[W_AGATE];
@@ -1538,14 +1661,36 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
     const bool anorm_f16 = (T > Forward::kMaxWindow)
                                ? (d_qa.has_v2_prefill() && d_kva.has_v2_prefill() && d_ag.has_v2_prefill())
                                : (d_qa.has_v2_gemv16() && d_kva.has_v2_gemv16() && d_ag.has_v2_gemv16());
-    if (anorm_f16) act_f16(ds, anorm, anorm_h, uT * (uint32_t) n_embd);
+    const bool anorm_h_ready = hc_pre(ds, b, *resid, 0, T, b.t[W_ATTN_NORM], &anorm, eps,
+                                      anorm_f16 ? &anorm_h : nullptr, want_dump);
+    if (anorm_f16 && !anorm_h_ready) act_f16(ds, anorm, anorm_h, uT * (uint32_t) n_embd);
     if (anorm_f16) d_qa.append_f16x(ds, m->dense, qa->offset, anorm_h, (uint32_t) n_embd, q_resid,
                                     (uint32_t) m->geo.q_lora_rank, 0, uT);
     else d_qa.append(ds, m->dense, qa->offset, anorm, (uint32_t) n_embd, q_resid, (uint32_t) m->geo.q_lora_rank, 0, uT);
-    rms(ds, q_resid, 0, (uint32_t) m->geo.q_lora_rank, b.t[W_Q_A_NORM], q_resid, 0,
-        (uint32_t) m->geo.q_lora_rank, (uint32_t) m->geo.q_lora_rank, T, eps);
     const gguf::Tensor* qbw = b.t[W_Q_B];
-    gv_big(qbw).append(ds, m->dense, qbw->offset, q_resid, (uint32_t) m->geo.q_lora_rank, qb, H * (uint32_t) qk, 0, uT);
+    const DenseGemvF32& d_qb = gv_big(qbw);
+    const bool qb_f16 = v3_use_hcp && !want_dump &&
+                        ((T > Forward::kMaxWindow) ? d_qb.has_v2_prefill() : d_qb.has_v2_gemv16()) &&
+                        (size_t) T * (size_t) m->geo.q_lora_rank * 2ull <= v2_act_h.bytes;
+    if (qb_f16) {
+        // Dual FP32 + FP16 q_a_norm: keeps FP32 q_resid for sparse indexer while skipping act_f16 before q_b!
+        Hy4V3RmsF16Args ra{(uint32_t) m->geo.q_lora_rank, (uint32_t) m->geo.q_lora_rank,
+                           (uint32_t) m->geo.q_lora_rank, (uint32_t) m->geo.q_lora_rank, eps,
+                           (b.has_indexer ? 1u : 0u) | 2u | 4u};
+        mtl::Dispatch d;
+        d.p = &p_v3_rms_f16;
+        d.args = {mtl::Arg::B(q_resid), mtl::Arg::B(m->dense, b.t[W_Q_A_NORM]->offset), mtl::Arg::B(q_resid),
+                  mtl::Arg::B(v2_act_h), mtl::Arg::V(ra)};
+        d.grid[0] = uT;
+        d.tg[0] = 256;
+        mtl::require_fit(d, "hy4_v3_rmsnorm_f16 (q_a_norm)");
+        ds.push_back(d);
+        d_qb.append_f16x(ds, m->dense, qbw->offset, v2_act_h, (uint32_t) m->geo.q_lora_rank, qb, H * (uint32_t) qk, 0, uT);
+    } else {
+        rms(ds, q_resid, 0, (uint32_t) m->geo.q_lora_rank, b.t[W_Q_A_NORM], q_resid, 0,
+            (uint32_t) m->geo.q_lora_rank, (uint32_t) m->geo.q_lora_rank, T, eps);
+        d_qb.append(ds, m->dense, qbw->offset, q_resid, (uint32_t) m->geo.q_lora_rank, qb, H * (uint32_t) qk, 0, uT);
+    }
     rope(ds, qb, H, (uint32_t) qk, (uint32_t) (qk - rope_dim), H * (uint32_t) qk, b.tscale, T);
     // q_abs = wk_b[h] . q_nope[h], every head in one dispatch (grid.y = head, bitwise the per-head dispatches it
     // replaces - gemv.metal's note on function constants 10-12); then the rotated tail is copied in beside it
@@ -1836,7 +1981,72 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
     }
 
     const bool attn_mma = pf_mma_ok && T > Forward::kMaxWindow && H % 32 == 0;
+    const uint32_t attn_mode = b.has_indexer ? 2u : (b.sliding ? 1u : 0u);
+    const bool attn_v3 = v3_use_mla && !attn_mma && !want_dump && T <= Forward::kMaxWindow &&
+                         kv_w == 576 && kv_lora == 512 && (H % 8 == 0) && v3_mla_ws.handle != nullptr;
     const mtl::Arg attn_kv_arg = use_swa_stage ? mtl::Arg::B(swa_stage) : mtl::Arg::B(kv, 2 * (size_t) b.kv_off);
+    if (attn_v3) {
+        const uint32_t mode = attn_mode;
+        // Strictly T-invariant Split-K count & kernel selection across T=1..8 (preserves 0-ULP DFly2.1 == Plain parity!)
+        uint32_t n_split = 1u;
+        if (mode == 2u) {
+            n_split = (cur_mla_bucket == 0u) ? 1u : ((cur_mla_bucket == 1u) ? 2u : (use_mpp ? 8u : 4u));
+        } else if (mode == 1u) {
+            n_split = (cur_mla_bucket == 0u) ? 1u : (use_mpp ? 4u : 2u);
+        } else {
+            n_split = (cur_mla_bucket == 0u) ? 1u : 4u;
+        }
+        n_split = std::clamp(n_split, 1u, kV3MlaMaxSplits);
+        Hy4V3MlaArgs ma{H,
+                        (uint32_t) kv_w,
+                        (uint32_t) kv_lora,
+                        (uint32_t) kv_w,
+                        H * (uint32_t) kv_w,
+                        H * (uint32_t) kv_lora,
+                        (uint32_t) Forward::kSelCap,
+                        mode,
+                        b.sliding ? (uint32_t) swa_win : 0u,
+                        use_swa_stage ? 0u : b.kv_ring,
+                        use_swa_stage ? swa_stage_base : 0,
+                        uT,
+                        n_split,
+                        1.0f / std::sqrt((float) qk)};
+        const mtl::Arg sinks_arg = mut.no_sinks ? mtl::Arg::B(mut_sinks) : mtl::Arg::B(m->dense, b.t[W_SINKS]->offset);
+        {
+            mtl::Dispatch d;
+            if (use_mpp) {
+                d.p = &p_v3_mla_mpp;
+                d.args = {mtl::Arg::B(Q), attn_kv_arg, sinks_arg, mtl::Arg::B(sel), mtl::Arg::B(nsel),
+                          mtl::Arg::B(pos_b), mtl::Arg::B(v3_mla_ws), mtl::Arg::V(ma)};
+                d.grid[0] = (H + 15u) / 16u;
+                d.grid[1] = n_split;
+                d.grid[2] = uT;
+                d.tg[0] = 128;
+                mtl::require_fit(d, "hy4_v3_mla_mpp_part");
+            } else {
+                d.p = &p_v3_mla_simd;
+                d.args = {mtl::Arg::B(Q), attn_kv_arg, sinks_arg, mtl::Arg::B(sel), mtl::Arg::B(nsel),
+                          mtl::Arg::B(pos_b), mtl::Arg::B(v3_mla_ws), mtl::Arg::V(ma)};
+                d.grid[0] = (H + 7u) / 8u;
+                d.grid[1] = n_split;
+                d.grid[2] = uT;
+                d.tg[0] = 128;
+                mtl::require_fit(d, "hy4_v3_mla_simd_part");
+            }
+            ds.push_back(d);
+        }
+        {
+            mtl::Dispatch d;
+            d.p = &p_v3_mla_reduce;
+            d.args = {mtl::Arg::B(v3_mla_ws), mtl::Arg::B(attn_o), mtl::Arg::V(ma)};
+            d.grid[0] = H;
+            d.grid[1] = uT;
+            d.tg[0] = 256;
+            mtl::require_fit(d, "hy4_v3_mla_split_reduce");
+            ds.push_back(d);
+        }
+        v2_stats.trunk_mla_v3_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
     for (int t0 = 0; t0 < T; t0 += (attn_mma ? T : asub)) {
         const uint32_t nt = (uint32_t) std::min(attn_mma ? T : asub, T - t0);
         AttnArgs a{H,
@@ -1879,6 +2089,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                         (uint32_t) kv_lora, (uint32_t) kv_w, "hy4_flash_mla_attn");
         }
     }
+    }
     // Commit the tail of staged prefill K/V rows back into this sliding layer's ring buffer.
     if (use_swa_stage) {
         const int keep = std::min(T, (int) b.kv_ring);
@@ -1898,19 +2109,37 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         .append_heads(ds, m->dense, vb->offset, attn_o, H * (uint32_t) kv_lora, kqv, H * (uint32_t) v_mla, 0, uT, H);
     if (anorm_f16) d_ag.append_f16x(ds, m->dense, ag->offset, anorm_h, (uint32_t) n_embd, gproj, H * (uint32_t) v_mla, 0, uT);
     else d_ag.append(ds, m->dense, ag->offset, anorm, (uint32_t) n_embd, gproj, H * (uint32_t) v_mla, 0, uT);
-    {
-        ElemArgs a{H * (uint32_t) v_mla, H * (uint32_t) v_mla, H * (uint32_t) v_mla, H * (uint32_t) v_mla};
+    const gguf::Tensor* ao = b.t[W_AOUT];
+    const DenseGemvF32& d_ao = gv_big(ao);
+    const uint32_t hv_n = H * (uint32_t) v_mla;
+    const bool ao_f16 = v3_use_hcp && !want_dump &&
+                        ((T > Forward::kMaxWindow) ? d_ao.has_v2_prefill() : d_ao.has_v2_gemv16()) &&
+                        (size_t) T * (size_t) hv_n * 2ull <= v2_act_h.bytes;
+    if (ao_f16) {
+        Hy4V3ElemF16Args ga{hv_n, hv_n, hv_n, hv_n, hv_n, 2u, INFINITY};
+        elem(ds, p_v3_gate_mul_f16,
+             {mtl::Arg::B(kqv), mtl::Arg::B(gproj), mtl::Arg::B(gated), mtl::Arg::B(v2_act_h), mtl::Arg::V(ga)},
+             hv_n, T, "hy4_v3_gate_mul_f16");
+        d_ao.append_f16x(ds, m->dense, ao->offset, v2_act_h, hv_n, attn_y, (uint32_t) n_embd, 0, uT);
+    } else {
+        ElemArgs a{hv_n, hv_n, hv_n, hv_n};
         elem(ds, p_gate_mul, {mtl::Arg::B(kqv), mtl::Arg::B(gproj), mtl::Arg::B(gated), mtl::Arg::V(a)}, a.n, T,
              "hy4_flash_gate_mul");
+        d_ao.append(ds, m->dense, ao->offset, gated, hv_n, attn_y, (uint32_t) n_embd, 0, uT);
     }
-    const gguf::Tensor* ao = b.t[W_AOUT];
-    gv_big(ao).append(ds, m->dense, ao->offset, gated, H * (uint32_t) v_mla, attn_y, (uint32_t) n_embd, 0, uT);
     rms(ds, attn_y, 0, (uint32_t) n_embd, b.t[W_POST_ATTN], attn_out, 0, (uint32_t) n_embd, (uint32_t) n_embd, T,
         eps);
     hc_post(ds, attn_out, *resid, post_a, hc_mid, T);
 
     // ---- the FFN half
-    hc_pre(ds, b, hc_mid, 1, T, b.t[W_FFN_NORM], &fnorm, eps);   // + ffn_norm(cur) -> fnorm
+    const bool ffn_want_h =
+        b.dense_ffn
+            ? ((T <= Forward::kMaxWindow && v2_dense.enable_gemv16) ||
+               (T > Forward::kMaxWindow && v2_dense.enable_v2_prefill))
+            : ((T <= Forward::kMaxWindow && v2_dense.enable_gemv16) ||
+               (T > Forward::kMaxWindow && v2_dense.enable_v2_prefill));
+    const bool fnorm_h_ready = hc_pre(ds, b, hc_mid, 1, T, b.t[W_FFN_NORM], &fnorm, eps,
+                                      ffn_want_h ? &fnorm_h : nullptr, want_dump);
     const mtl::Buffer* ffn_result = nullptr;
     if (b.dense_ffn) {
         const gguf::Tensor* wg = b.t[W_FGATE];
@@ -1920,7 +2149,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
         const DenseGemvF32& d_fu = gv_big(wu);
         if (T <= Forward::kMaxWindow && v2_dense.enable_gemv16 && v2_pair_supports(wg->type, wu->type) &&
             n_embd % 32 == 0) {
-            act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
+            if (!fnorm_h_ready) act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
             mtl::Dispatch d;
             d.p = &v2_pair_pipe(wg->type, wu->type, T);
             Hy4V2PairArgs pa{(uint32_t) n_embd, (uint32_t) m->geo.dense_ff, uT,
@@ -1938,7 +2167,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             const bool df_f16 = (T > Forward::kMaxWindow) ? (d_fg.has_v2_prefill() && d_fu.has_v2_prefill())
                                                           : (d_fg.has_v2_gemv16() && d_fu.has_v2_gemv16());
             if (df_f16) {
-                act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
+                if (!fnorm_h_ready) act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
                 d_fg.append_f16x(ds, m->dense, wg->offset, fnorm_h, (uint32_t) n_embd, dg, (uint32_t) m->geo.dense_ff, 0, uT);
                 d_fu.append_f16x(ds, m->dense, wu->offset, fnorm_h, (uint32_t) n_embd, du, (uint32_t) m->geo.dense_ff, 0, uT);
             } else {
@@ -2166,7 +2395,7 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
             const DenseGemvF32& d_rd = gv_big(rd);
             const bool pair_ok = v2_dense.enable_gemv16 && v2_pair_supports(sg->type, su->type) && n_embd % 32 == 0;
             const bool need_fnorm_h = pair_ok || d_sg.has_v2_gemv16() || d_su.has_v2_gemv16() || d_rd.has_v2_gemv16();
-            if (need_fnorm_h) act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
+            if (need_fnorm_h && !fnorm_h_ready) act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
             if (pair_ok) {
                 mtl::Dispatch d;
                 d.p = &v2_pair_pipe(sg->type, su->type, T);
@@ -2288,20 +2517,44 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
                            plan_of(T).subs_for(uT) == 1;
         cut_role.push_back(split ? 1 : 0);
 
-        // Between the router's signal and the wait for the host: what reads only fnorm.  The shared expert
-        // (plain SiLU on the FULL-WIDTH cur, no clamp) and the routed experts' latent down-projection
-        // depend on the FFN input alone, not on the ids, the weights, the plan or the arena the host is about to
-        // write - so the GPU computes them while the host waits for the SSD instead of idling.  Only WHEN they run
-        // moves; each writes its own buffers (shg/shu/sha/sho, rdown), so every value is the same bit for bit.
+        // Between the router's signal and the wait for the host: what reads only fnorm.
+        const DenseGemvF32& d_sg = gv_big(sg);
+        const DenseGemvF32& d_su = gv_big(su);
+        const DenseGemvF32& d_rd = gv_big(rd);
+        const bool str_f16 = (T > Forward::kMaxWindow)
+                                 ? (d_sg.has_v2_prefill() && d_su.has_v2_prefill() && d_rd.has_v2_prefill())
+                                 : (d_sg.has_v2_gemv16() && d_su.has_v2_gemv16() && d_rd.has_v2_gemv16());
+        if (str_f16 && !fnorm_h_ready) act_f16(ds, fnorm, fnorm_h, uT * (uint32_t) n_embd);
         auto shared_expert = [&] {
-            gv_big(sg).append(ds, m->dense, sg->offset, fnorm, (uint32_t) n_embd, shg, (uint32_t) expert_ff, 0, uT);
-            gv_big(su).append(ds, m->dense, su->offset, fnorm, (uint32_t) n_embd, shu, (uint32_t) expert_ff, 0, uT);
-            glu(ds, shg, shu, sha, (uint32_t) expert_ff, T, INFINITY);
+            if (str_f16 && T <= Forward::kMaxWindow && v2_pair_supports(sg->type, su->type) && n_embd % 32 == 0) {
+                mtl::Dispatch d;
+                d.p = &v2_pair_pipe(sg->type, su->type, T);
+                Hy4V2PairArgs pa{(uint32_t) n_embd, (uint32_t) expert_ff, uT,
+                                 (uint32_t) hy4q::row_bytes(sg->type, n_embd),
+                                 (uint32_t) hy4q::row_bytes(su->type, n_embd), (uint32_t) n_embd,
+                                 (uint32_t) expert_ff, INFINITY};
+                d.args = {mtl::Arg::B(m->dense, sg->offset), mtl::Arg::B(m->dense, su->offset), mtl::Arg::B(fnorm_h),
+                          mtl::Arg::B(sha), mtl::Arg::V(pa)};
+                d.grid[0] = ((uint32_t) expert_ff + 7u) / 8u;
+                d.tg[0] = 128;
+                mtl::require_fit(d, "hy4_v2_gemv16_pair (stream shexp)");
+                ds.push_back(d);
+                v2_stats.gemv16_hits.fetch_add(1, std::memory_order_relaxed);
+            } else if (str_f16) {
+                d_sg.append_f16x(ds, m->dense, sg->offset, fnorm_h, (uint32_t) n_embd, shg, (uint32_t) expert_ff, 0, uT);
+                d_su.append_f16x(ds, m->dense, su->offset, fnorm_h, (uint32_t) n_embd, shu, (uint32_t) expert_ff, 0, uT);
+                glu(ds, shg, shu, sha, (uint32_t) expert_ff, T, INFINITY);
+            } else {
+                d_sg.append(ds, m->dense, sg->offset, fnorm, (uint32_t) n_embd, shg, (uint32_t) expert_ff, 0, uT);
+                d_su.append(ds, m->dense, su->offset, fnorm, (uint32_t) n_embd, shu, (uint32_t) expert_ff, 0, uT);
+                glu(ds, shg, shu, sha, (uint32_t) expert_ff, T, INFINITY);
+            }
             gv_big(sd).append(ds, m->dense, sd->offset, sha, (uint32_t) expert_ff, sho, (uint32_t) n_embd, 0, uT);
         };
         const bool early = shared_early();
         if (early) shared_expert();
-        gv_big(rd).append(ds, m->dense, rd->offset, fnorm, (uint32_t) n_embd, rdown, (uint32_t) latent, 0, uT);
+        if (str_f16) d_rd.append_f16x(ds, m->dense, rd->offset, fnorm_h, (uint32_t) n_embd, rdown, (uint32_t) latent, 0, uT);
+        else d_rd.append(ds, m->dense, rd->offset, fnorm, (uint32_t) n_embd, rdown, (uint32_t) latent, 0, uT);
         cut_wait.push_back(early ? (int) ds.size() : cuts.back());
         const MoeF32& mo = moe(es.type[kGate], es.type[kUp], es.type[kDown]);
         MoeArgs ma{};
@@ -2471,27 +2724,71 @@ void Forward::Impl::encode_block(std::vector<mtl::Dispatch>& ds, std::vector<int
 }
 
 void Forward::Impl::encode_head(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, int x_t0, int T,
-                                bool with_logits) {
+                                bool with_logits, bool want_dump) {
     const uint32_t uT = (uint32_t) T;
     const size_t xo = 4 * (size_t) x_t0 * (size_t) hcw;   // the head's own buffers are indexed from 0
-    rms(ds, x, xo, (uint32_t) hcw, nullptr, flat, 0, (uint32_t) hcw, (uint32_t) hcw, T, eps);
-    gv(h_fn).append(ds, m->dense, h_fn->offset, flat, (uint32_t) hcw, h_mixes, (uint32_t) hc, 0, uT);
-    {
-        mtl::Dispatch d;
-        d.p = &p_hc_head;
-        HcArgs a{(uint32_t) n_embd, (uint32_t) hcw, (uint32_t) hc, (uint32_t) n_embd, m->geo.hc_eps,
-                 m->geo.hc_magnitude};
-        d.args = {mtl::Arg::B(x, xo), mtl::Arg::B(h_mixes),    mtl::Arg::B(m->dense, h_scale->offset),
-                  mtl::Arg::B(m->dense, h_base->offset), mtl::Arg::B(pre_a), mtl::Arg::B(post_a),
-                  mtl::Arg::B(h_cur),  mtl::Arg::V(a)};
-        d.grid[0] = uT;
-        d.tg[0] = 256;
-        mtl::require_fit(d, "hy4_flash_hc_mix (head)");
-        ds.push_back(d);
+    const DenseGemvF32& d_out = gv(h_out, v3_head_f16);
+    const bool use_head_f16 =
+        v3_head_f16 && with_logits && ((T > Forward::kMaxWindow) ? d_out.has_v2_prefill() : d_out.has_v2_gemv16());
+    bool rnorm_h_ready = false;
+    if (v3_use_hcp && !want_dump && T <= Forward::kMaxWindow && hc == 4 && n_embd == 3072 &&
+        v3_hc_part.handle != nullptr && v3_hc_supports(h_fn->type)) {
+        const uint32_t part_elems = (uint32_t) hcw / kV3HcParts;
+        {
+            Hy4V3HcPartArgs pa{(uint32_t) n_embd, (uint32_t) hcw,
+                               (uint32_t) hy4q::row_bytes(h_fn->type, hcw), (uint32_t) hc, kV3HcParts, part_elems};
+            mtl::Dispatch d;
+            d.p = &v3_hc_part_pipe(h_fn->type);
+            d.args = {mtl::Arg::B(x, xo), mtl::Arg::B(m->dense, h_fn->offset), mtl::Arg::B(v3_hc_part),
+                      mtl::Arg::V(pa)};
+            d.grid[0] = uT;
+            d.grid[1] = kV3HcParts;
+            d.tg[0] = 128;
+            mtl::require_fit(d, "hy4_v3_hc_mix_part (head)");
+            ds.push_back(d);
+        }
+        {
+            Hy4V3HcReduceArgs ra{(uint32_t) n_embd, (uint32_t) hcw, (uint32_t) n_embd, (uint32_t) n_embd,
+                                 (uint32_t) n_embd, kV3HcParts, 0u,
+                                 1u | (use_head_f16 ? 2u : 0u) | 8u,
+                                 eps, eps, m->geo.hc_eps, m->geo.hc_magnitude};
+            mtl::Dispatch d;
+            d.p = &p_v3_hc_reduce;
+            d.args = {mtl::Arg::B(x, xo), mtl::Arg::B(v3_hc_part), mtl::Arg::B(m->dense, h_scale->offset),
+                      mtl::Arg::B(m->dense, h_base->offset), mtl::Arg::B(pre_a), mtl::Arg::B(post_a),
+                      mtl::Arg::B(h_cur), mtl::Arg::B(m->dense, h_norm->offset), mtl::Arg::B(v2_act_h),
+                      mtl::Arg::B(h_rnorm), mtl::Arg::V(ra)};
+            d.grid[0] = uT;
+            d.tg[0] = 256;
+            mtl::require_fit(d, "hy4_v3_hc_reduce_norm_acc (head)");
+            ds.push_back(d);
+        }
+        v2_stats.hcp_v3_hits.fetch_add(1, std::memory_order_relaxed);
+        rnorm_h_ready = use_head_f16;
+    } else {
+        rms(ds, x, xo, (uint32_t) hcw, nullptr, flat, 0, (uint32_t) hcw, (uint32_t) hcw, T, eps);
+        gv(h_fn).append(ds, m->dense, h_fn->offset, flat, (uint32_t) hcw, h_mixes, (uint32_t) hc, 0, uT);
+        {
+            mtl::Dispatch d;
+            d.p = &p_hc_head;
+            HcArgs a{(uint32_t) n_embd, (uint32_t) hcw, (uint32_t) hc, (uint32_t) n_embd, m->geo.hc_eps,
+                     m->geo.hc_magnitude};
+            d.args = {mtl::Arg::B(x, xo), mtl::Arg::B(h_mixes), mtl::Arg::B(m->dense, h_scale->offset),
+                      mtl::Arg::B(m->dense, h_base->offset), mtl::Arg::B(pre_a), mtl::Arg::B(post_a),
+                      mtl::Arg::B(h_cur), mtl::Arg::V(a)};
+            d.grid[0] = uT;
+            d.tg[0] = 256;
+            mtl::require_fit(d, "hy4_flash_hc_mix (head)");
+            ds.push_back(d);
+        }
+        rms(ds, h_cur, 0, (uint32_t) n_embd, h_norm, h_rnorm, 0, (uint32_t) n_embd, (uint32_t) n_embd, T, eps);
     }
-    rms(ds, h_cur, 0, (uint32_t) n_embd, h_norm, h_rnorm, 0, (uint32_t) n_embd, (uint32_t) n_embd, T, eps);
     if (!with_logits) return;   // the MTP block's `h` only (PrefillSink::hidden)
-    gv(h_out).append(ds, m->dense, h_out->offset, h_rnorm, (uint32_t) n_embd, logits_b, (uint32_t) vocab, 0, uT);
+    if (use_head_f16 && rnorm_h_ready) {
+        d_out.append_f16x(ds, m->dense, h_out->offset, v2_act_h, (uint32_t) n_embd, logits_b, (uint32_t) vocab, 0, uT);
+    } else {
+        d_out.append(ds, m->dense, h_out->offset, h_rnorm, (uint32_t) n_embd, logits_b, (uint32_t) vocab, 0, uT);
+    }
     {
         mtl::Dispatch d;
         d.p = &p_argmax;
@@ -2746,6 +3043,7 @@ std::string Forward::Impl::prepare_window(const int32_t* all_tokens, int p0_, in
                                           bool zero_idx_scratch) {
     p0 = p0_;
     n_tok = T;
+    cur_mla_bucket = (p0_ < 128) ? 0u : ((p0_ < 256) ? 1u : 2u);
     cut_err.clear();
     // Only zero indexer scratch when a dump or injection needs untouched tail columns to be deterministic:
     // normal decode/prefill kernels strictly read within [0, nv) written by the current window's score/topk kernels.
@@ -2769,8 +3067,9 @@ std::string Forward::Impl::prepare_window(const int32_t* all_tokens, int p0_, in
             const int64_t i = (int64_t) p0 + t;
             for (int ax = 0; ax < 3; ++ax)
                 rp[(size_t) ax * plane + (size_t) t] =
-                    i < img_axes_len ? img_axes[(size_t) ax * (size_t) img_axes_len + (size_t) i]
-                                     : (int32_t) i + img_delta;
+                    (img_axes != nullptr && i < img_axes_len)
+                        ? img_axes[(size_t) ax * (size_t) img_axes_len + (size_t) i]
+                        : (int32_t) i + img_delta;
         }
     }
     if (!need_engram) return {};
@@ -3107,6 +3406,12 @@ Forward::DflyTargetView Forward::dfly_target_view() const {
     return v;
 }
 int Forward::library() const { return im_ == nullptr ? -1 : im_->lib; }
+const V2DenseScratch* Forward::v2_dense_scratch() const { return im_ == nullptr ? nullptr : &im_->v2_dense; }
+int32_t Forward::mrope_delta() const { return im_ == nullptr ? 0 : im_->img_delta; }
+bool Forward::resident_uma() const { return im_ != nullptr && im_->m != nullptr && im_->m->resident_uma; }
+uint32_t Forward::idxc_cols() const { return im_ == nullptr ? 2u : im_->idxc_cols; }
+int32_t Forward::idx_top_k() const { return im_ == nullptr ? 2048 : im_->idx_topk; }
+int32_t Forward::idx_kpool() const { return im_ == nullptr ? 4 : im_->idx_kpool; }
 const int32_t* Forward::argmax() const { return im_ == nullptr ? nullptr : im_->argmax_b.as<int32_t>(); }
 int32_t Forward::last_token() const { return im_ == nullptr ? -1 : im_->last_tok; }
 const float* Forward::last_logits() const { return im_ == nullptr ? nullptr : im_->last_log.data(); }
@@ -3345,7 +3650,7 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
         key.mrope = im.images();
         key.f16_decode = true;
         key.extra_flags = (kpool_n & 15) | (((int) im.cur_idx_nsplit & 63) << 4) | (im.dfly_cap_on ? (1 << 10) : 0) |
-                          (im.exp_mask.active() ? (1 << 11) : 0);
+                          (im.exp_mask.active() ? (1 << 11) : 0) | (((int) im.cur_mla_bucket & 3) << 12);
 
         v2::CachedWindowGraph* hit = use_cache ? im.wcache.find(key) : nullptr;
         const double t0 = mtl::now_s();
@@ -3357,11 +3662,15 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
                 im.v2_stats.gpu_route_hits.fetch_add(cit->second[0], std::memory_order_relaxed);
                 im.v2_stats.indexer_v2_hits.fetch_add(cit->second[1], std::memory_order_relaxed);
                 im.v2_stats.gemv16_hits.fetch_add(cit->second[2], std::memory_order_relaxed);
+                im.v2_stats.trunk_mla_v3_hits.fetch_add(cit->second[3], std::memory_order_relaxed);
+                im.v2_stats.hcp_v3_hits.fetch_add(cit->second[4], std::memory_order_relaxed);
             }
         } else {
             const uint64_t gr0 = im.v2_stats.gpu_route_hits.load(std::memory_order_relaxed);
             const uint64_t ix0 = im.v2_stats.indexer_v2_hits.load(std::memory_order_relaxed);
             const uint64_t gv0 = im.v2_stats.gemv16_hits.load(std::memory_order_relaxed);
+            const uint64_t mv0 = im.v2_stats.trunk_mla_v3_hits.load(std::memory_order_relaxed);
+            const uint64_t hc0 = im.v2_stats.hcp_v3_hits.load(std::memory_order_relaxed);
             std::vector<mtl::Dispatch> ds;
             std::vector<int> cuts;
             std::vector<v2::PatchSite> patches;
@@ -3385,6 +3694,8 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
                     im.v2_stats.gpu_route_hits.load(std::memory_order_relaxed) - gr0,
                     im.v2_stats.indexer_v2_hits.load(std::memory_order_relaxed) - ix0,
                     im.v2_stats.gemv16_hits.load(std::memory_order_relaxed) - gv0,
+                    im.v2_stats.trunk_mla_v3_hits.load(std::memory_order_relaxed) - mv0,
+                    im.v2_stats.hcp_v3_hits.load(std::memory_order_relaxed) - hc0,
                 };
                 im.tm.gpu_ms += im.cx->run_graph_flat(entry.flat.data(), entry.flat.size()) * 1e3;
             } else {
@@ -3723,8 +4034,9 @@ std::string Forward::prompt(const int32_t* tokens, int n, const PrefillSink& sin
 
 std::string Forward::prompt_from(const int32_t* tokens, int n, int start_pos, const PrefillSink& sink, Dump* dump) {
     Impl& im = *im_;
-    const int C = im.tcap;
-    if (C <= kMaxWindow) return "this engine was opened without prefill (--prefill-chunk 0)";
+    // C6 (#521): Cap Vision / multimodal prefill chunk size to <= 512 tokens to avoid large M-RoPE / image spikes.
+    const int C = im.images() ? std::min(im.tcap, 512) : im.tcap;
+    if (im.tcap <= kMaxWindow) return "this engine was opened without prefill (--prefill-chunk 0)";
     if (start_pos < 0 || start_pos >= n)
         return "prompt_from: invalid start_pos " + std::to_string(start_pos) + " for length " + std::to_string(n);
     struct Prompt {   // the prompt's scratch is in for exactly this call, on every way out
@@ -3889,8 +4201,8 @@ std::string Forward::head_window(const float* hc_in, int T, Dump* dump) {
     if (T < 1 || T > kMaxWindow) return "the window is outside 1.." + std::to_string(kMaxWindow);
     std::memcpy(im.hcA.ptr, hc_in, 4 * (size_t) T * (size_t) im.hcw);
     std::vector<mtl::Dispatch> ds;
-    im.encode_head(ds, im.hcA, 0, T);
-    im.tm.gpu_ms += im.cx->run(ds) * 1e3;
+    im.encode_head(ds, im.hcA, 0, T, true, dump != nullptr && dump->on());
+    im.tm.gpu_ms += im.cx->run_graph(ds) * 1e3;
     if (dump != nullptr && dump->on()) {
         dump->add("hc_head", "f32", {im.n_embd}, 2, im.h_cur.ptr, 4 * (size_t) im.n_embd, T);
         dump->add("result_norm", "f32", {im.n_embd}, 2, im.h_rnorm.ptr, 4 * (size_t) im.n_embd, T);
@@ -3968,13 +4280,13 @@ void Forward::print_active_features(int dfly_rv) const {
     const std::string v2_line = v2::format_active_features(
         im.arch, im.m != nullptr && im.m->resident_uma, im.v2_use_gpu_route, im.v2_use_dense_idx,
         im.v2_use_wcache && im.v2_all_dec_moe, im.eng_ready ? im.eng.pool_workers() : 0);
-    std::fprintf(stderr, "%s dense_q8=%d expert_mask=%d expert_stats=%d\n", v2_line.c_str(),
-                 (im.m != nullptr && im.m->dense_is_q8) ? 1 : 0, im.exp_mask.active() ? 1 : 0,
-                 im.exp_stats_on ? 1 : 0);
+    std::fprintf(stderr, "%s dense_q8=%d expert_mask=%d expert_stats=%d mla_v3=%d hcp_v3=%d head_f16=%d\n",
+                 v2_line.c_str(), (im.m != nullptr && im.m->dense_is_q8) ? 1 : 0, im.exp_mask.active() ? 1 : 0,
+                 im.exp_stats_on ? 1 : 0, im.v3_use_mla ? 1 : 0, im.v3_use_hcp ? 1 : 0, im.v3_head_f16 ? 1 : 0);
 }
 
 void Forward::print_dispatch_stats(uint64_t dfly_topn_hits, uint64_t dfly_cand_hits,
-                                   uint64_t dfly_mla_batched_hits) const {
+                                   uint64_t dfly_mla_batched_hits, uint64_t dfly_v2_gemv16_hits) const {
     if (im_ == nullptr) return;
     const Impl& im = *im_;
     const uint64_t dm_tot = DenseMmCounters::total().load(std::memory_order_relaxed);
@@ -3990,6 +4302,8 @@ void Forward::print_dispatch_stats(uint64_t dfly_topn_hits, uint64_t dfly_cand_h
                  (unsigned long long) im.pf_pr_dropped, (unsigned long long) im.pf_pr_seen,
                  (unsigned long long) dfly_topn_hits, (unsigned long long) dfly_cand_hits);
     im.v2_stats.dfly_mla_batched_hits.store(dfly_mla_batched_hits, std::memory_order_relaxed);
+    if (dfly_v2_gemv16_hits > 0)
+        im.v2_stats.dfly_v2_gemv16_hits.store(dfly_v2_gemv16_hits, std::memory_order_relaxed);
     im.v2_stats.engram_pool_jobs.store(im.eng_ready ? im.eng.pool_jobs_completed() : 0, std::memory_order_relaxed);
     std::fprintf(stderr, "%s\n", im.v2_stats.format_dispatch_stats().c_str());
 }

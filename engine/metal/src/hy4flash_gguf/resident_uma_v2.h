@@ -108,6 +108,9 @@ struct V2DispatchStats {
     std::atomic<uint64_t> wcache_hits{0};
     std::atomic<uint64_t> wcache_misses{0};
     std::atomic<uint64_t> engram_pool_jobs{0};
+    std::atomic<uint64_t> trunk_mla_v3_hits{0};
+    std::atomic<uint64_t> hcp_v3_hits{0};
+    std::atomic<uint64_t> dfly_v2_gemv16_hits{0};
 
     void reset();
     std::string format_dispatch_stats() const;

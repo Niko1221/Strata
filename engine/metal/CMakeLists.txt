@@ -59,7 +59,8 @@ file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v2_test.cpp)
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v2_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v3_opt2_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -219,6 +220,15 @@ target_compile_definitions(hy4_metal_v2_test PRIVATE
   STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
 target_link_libraries(hy4_metal_v2_test PRIVATE strata_hy4_flash_metal_host)
 add_test(NAME hy4_metal_v2 COMMAND hy4_metal_v2_test)
+
+# hy4_metal_v3_opt2_test: v3 Split-K MPP/SIMD trunk MLA, 2-dispatch iHC + dual FP16/FP32 RMSNorm, dfly_slim IQ4_NL,
+# SuffixSamV2 priority bypass, <2K engaged=0 clamp, dual <think> Platt + CostLearner, MoeSlotsFlat, M1-M4 fallback.
+add_executable(hy4_metal_v3_opt2_test tests/hy4_metal_v3_opt2_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_metal_v3_opt2_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl src/engine ${STRATA_ROOT}/include)
+target_compile_definitions(hy4_metal_v3_opt2_test PRIVATE
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_metal_v3_opt2_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_metal_v3_opt2 COMMAND hy4_metal_v3_opt2_test)
 endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------
