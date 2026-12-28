@@ -11139,7 +11139,7 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None, amd=No
                 meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
                 lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
                 return llama, eng, meta, lib_dirs, gpu, "none"
-    backend = "sycl" if getattr(a, "backend", None) == "sycl" else "hip" if hip else "cuda"
+    backend = "metal" if sys.platform == "darwin" else "sycl" if getattr(a, "backend", None) == "sycl" else "hip" if hip else "cuda"
     found = shape_engine_fetch(a, backend=backend)
     if found is None:
         return llama, home() / "engine", {"version": "99.0.0", "source": "local", "component": "missing"}, [], gpu, "none"
@@ -15758,6 +15758,7 @@ def install_hy4_flash_gguf(a, family, model, gpu, hip, amd, cuda_tk, multi, port
     unified = bool((gpu or {}).get("uma") or (gpu or {}).get("unified_gb") or sys.platform == "darwin")
     if not gpu or (not unified and not float(gpu.get("vram_gb") or 0)):
         fail(hy4_gguf.ENGINE_NOTE + " This computer has no usable GPU.", "pick another model, or use a computer with a supported GPU")
+    multi = () if isinstance(multi, bool) or multi is None else multi
     if len(multi) >= 2 or (getattr(a, "gpus", None) and len(str(a.gpus).split(",")) > 1):
         warn("Hy4.1-Flash GGUF uses one card by default: the first one is used")
     vision_req = a.vision not in ("no", "none")
@@ -16942,7 +16943,7 @@ def mac_hy4_setup(a) -> int:
     if problems:
         fail(problems[0])
     gpu = {"index": 0, "name": info["chip"], "vendor": "apple", "vram_gb": 0.0, "unified_gb": ram, "uma": True, "count": 1}
-    return install_hy4_flash(a, a.family or hy4_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
+    return install_hy4_flash(a, a.family or hy4_family.FAMILY, gpu, False, False, None, (), a.port or 8080, ram, None)
 
 
 def mac_inkling_setup(a) -> int:

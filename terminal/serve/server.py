@@ -5754,6 +5754,8 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
     pw = _configured_pool_workers(cfg)
     if pw is not None and "OMP_NUM_THREADS" not in env:
         env["OMP_NUM_THREADS"] = str(pw)
+    if hy4_kind.is_hy4(cfg) or cfg.get("arch") == "hy4-flash":
+        hy4_kind.with_pool_workers_env(cfg, env)
     # 0.2.17 (owner 11-19): the route tail skip is Off unless the person turned it on (STRATA_ROUTE_TAIL_SKIP=7 in the config or in their own environment).
     # The engine's own rule for an unset value is rank 7, so an unset one is set to 0 here, for a config made before 0.2.17 too.
     qwen4_kind.with_verify_async_env(cfg, env)       # #7967: a Windows Radeon RX 9000 launches the verify window from a helper thread (a value of the person's stays)
@@ -9276,6 +9278,13 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done, pass_n=pass_n))   # #7430: which pass of this request it is
+                        if (finish == "length"
+                                and isinstance(segment_done, dict)
+                                and segment_done is not segment_before
+                                and segment_done.get("finish") == "stop"
+                                and not cancel.is_set() and not repeated and not looped
+                                and not wrap and not opens and not nonfinite):
+                            finish = "stop"
                         if think_stall_resume and not cancel.is_set() and n < max_new:
                             if not self.loaded():
                                 self.ensure_loaded()

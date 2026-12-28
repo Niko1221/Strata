@@ -1378,16 +1378,16 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
             stopped = true;
             return false;
         }
+        seq.push_back(tok);
+        ++made;
+        emit(tok);
         if (is_stop(tok)) {
             finish_out = "stop";
             stopped = true;
             return false;
         }
-        seq.push_back(tok);
         suffix_bypass.append(tok);
         platt_gate.observe_tokens(&tok, 1);
-        ++made;
-        emit(tok);
         return true;
     };
 

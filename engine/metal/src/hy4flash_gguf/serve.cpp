@@ -1017,10 +1017,10 @@ int run(int argc, char** argv) {
                 [&](int32_t tok) {
                     if (stopped) return;
                     if (check_cancelled()) { stopped = true; finish = "stopped"; return; }
-                    if (is_stop(tok)) { stopped = true; finish = "stop"; return; }
                     ++produced;
                     std::printf("T %d\n", (int) tok);
                     std::fflush(stdout);
+                    if (is_stop(tok)) { stopped = true; finish = "stop"; return; }
                 },
                 [&]() { return stopped || check_cancelled(); });
             if (req_stopped && std::strcmp(finish, "stop") != 0) finish = "stopped";
@@ -1035,11 +1035,11 @@ int run(int argc, char** argv) {
                     next = (int32_t) picked;
                 }
                 if (next < 0 || next >= vocab) { finish = "nonfinite"; break; }
-                if (is_stop(next)) { finish = "stop"; break; }
                 seq.push_back(next);
                 ++produced;
                 std::printf("T %d\n", (int) next);
                 std::fflush(stdout);
+                if (is_stop(next)) { finish = "stop"; break; }
                 if ((int32_t) seq.size() >= context) break;
                 if (check_cancelled()) { finish = "stopped"; break; }
                 if (const std::string e = fw.window(seq.data(), (int) seq.size() - 1, 1); !e.empty()) {
