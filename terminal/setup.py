@@ -4548,15 +4548,18 @@ def delta_plan(path: Path, man: dict) -> list | None:
 
 
 def _delta_clone(src: Path, dst: Path) -> bool:
-    """A copy that shares its bytes until they are written over (APFS and btrfs/XFS reflinks).  A filesystem without
-    one costs a full 90 GB copy before the first fetched byte, more than a download: then there is no delta."""
+    """A copy that shares its bytes until they are written over: on btrfs/XFS/APFS a reflink or a same-filesystem
+    copy_file_range clones the extents, so only the written bytes are new.  A filesystem that copies plainly pays a
+    full 90 GB local copy before the first fetched byte; that is still less than re-fetching the file from the CDN,
+    so it is kept — the delta earns its keep on the wire, not the disk."""
     try:
-        if hasattr(os, "reflink"):
-            os.reflink(dst, src)                       # 3.12+; on btrfs/XFS/APFS only the written bytes are new
+        if hasattr(os, "reflink"):                     # removed in 3.14: the shutil path below is the one Linux now takes
+            os.reflink(dst, src)
             return True
+        shutil.copyfile(src, dst)                      # 3.14: uses os.copy_file_range() on Linux, which clones on btrfs/XFS
+        return True
     except OSError:
-        pass
-    return False
+        return False
 
 
 def delta_update(url: str, dst: Path, pin: tuple) -> bool:
