@@ -1136,6 +1136,26 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
+/// Require the metadata keys Muse Glimmer's geometry is read from (dense 52-layer hybrid sliding/full attention).
+inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
+    static const char* const scalar_keys[] = {
+        "muse-glimmer.block_count", "muse-glimmer.embedding_length", "muse-glimmer.feed_forward_length",
+        "muse-glimmer.attention.head_count", "muse-glimmer.attention.head_count_kv",
+        "muse-glimmer.attention.key_length", "muse-glimmer.attention.value_length",
+        "muse-glimmer.attention.layer_norm_rms_epsilon",
+        "muse-glimmer.attention.sliding_window", "muse-glimmer.logit_scale",
+    };
+    for (const char* k : scalar_keys) {
+        const MetaValue* v = g.get(k);
+        if (!v) return std::string("missing ") + k;
+        if (!v->is_num()) return std::string(k) + " is not a number";
+    }
+    if ((int64_t) g.get("muse-glimmer.block_count")->u <= 0) return "muse-glimmer.block_count must be positive";
+    if ((int64_t) g.get("muse-glimmer.attention.sliding_window")->u <= 0)
+        return "muse-glimmer.attention.sliding_window must be positive";
+    return {};
+}
+
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
 /// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) and
 /// hy4-flash (hy_v4_flash) must carry every key their own geometry is read from.
@@ -1145,6 +1165,7 @@ inline std::string check_architecture(const GgufFile& f) {
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::MuseGlimmer) return check_architecture_muse_glimmer(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

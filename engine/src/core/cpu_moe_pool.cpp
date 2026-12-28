@@ -275,17 +275,23 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     const double cpu_gbs = blob_bytes_ / (tc_us * 1e-6) / 1e9;
     const double ceiling = (discrete_ && !defaults_026_) ? thr_.share_ceiling : strata::kPcieCeilingShipped;
 
-    // Self-calibration guard for fast PCIe 4/5 links (>= cpu_off_link_gbs):
+    // Self-calibration guard for PCIe 3.0/4.0/5.0 links (>= cpu_off_link_gbs, default 10 GB/s):
     // When the host CPU pool is substantially slower than the PCIe link AND the window is narrow enough
-    // that PCIe staging can absorb all misses without overflowing staging_cap, shift to 100% GPU PCIe DMA
-    // so concurrent CPU-miss execution NEVER slows down a fast PCIe 5.0 link!
+    // that PCIe staging absorbs misses without overflowing staging_cap, shift to 100% GPU PCIe DMA so a
+    // slow CPU pool never stalls decode (#10761).  On very fast PCIe 4/5 links (>= 20 GB/s) use
+    // fast_link_ratio (0.80) because thread-wake latency favors DMA; on 10-20 GB/s links (PCIe 3.0 x16
+    // / PCIe 4.0 x8) require link >= 1.50 * cpu_gbs so a competitive CPU pool (e.g. 10-12 GB/s alongside
+    // a 12.7 GB/s link, ~23 GB/s combined) still runs hybrid instead of dropping to pure 12.7 GB/s DMA,
+    // while genuinely slow CPU pools (e.g. 2.8-6.8 GB/s vs 13.5 GB/s in #10761) still switch to pure DMA.
     // Conversely, under wide batches (C8/C16/C32 where active_batch_rows > batch_dma_max_rows), per-layer
     // misses exceed staging_cap so keeping CPU workers concurrently active ALWAYS adds throughput.
+    const bool link_beats_cpu = (link_gbs_ >= 20.0)
+        ? (link_gbs_ >= thr_.fast_link_ratio * cpu_gbs && (cpu_gbs < 18.0 || link_gbs_ >= 1.35 * cpu_gbs))
+        : (link_gbs_ >= 1.50 * cpu_gbs);
     const bool fast_dma_wins = discrete_ && !defaults_026_ && !force_cpu_on_ &&
                                link_gbs_ >= thr_.cpu_off_link_gbs &&
                                avg_rows <= (double) thr_.batch_dma_max_rows &&
-                               link_gbs_ >= thr_.fast_link_ratio * cpu_gbs &&
-                               (cpu_gbs < 18.0 || link_gbs_ >= 1.35 * cpu_gbs);
+                               link_beats_cpu;
 
     double next_frac = 0.0;
     if (fast_dma_wins) {

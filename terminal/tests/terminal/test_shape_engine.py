@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -146,12 +147,14 @@ class Names(unittest.TestCase):
     def test_what_is_not_a_shape_is_none(self):
         for family in ("qwen4exp", "qwen35moe", "qwen4exp_", "qwen4exp_Q4", "qwen4exp_q4-lite", "qwen4exp_" + "x" * 30, None, 7):
             self.assertIsNone(shape_engine.shape_of_family(family), family)
-        for comp in ("strata-engine", "strata-dsv41", "strata-control", "engine", "strata-", "strata-q4_lite", "strata-Q4-lite", None):
+        for comp in ("strata-engine", "strata-control", "engine", "strata-", "strata-q4_lite", "strata-Q4-lite", None):
             self.assertIsNone(shape_engine.shape_of_component(comp), comp)
+        self.assertEqual(shape_engine.shape_of_component("strata-dsv41"), "dsv41")
 
     def test_a_shape_never_becomes_a_component_that_means_something_else(self):
-        for shape in ("engine", "dsv41", "control", "vision", "device"):
+        for shape in ("engine", "control", "vision", "device"):
             self.assertFalse(shape_engine.valid(shape), shape)
+        self.assertTrue(shape_engine.valid("dsv41"))
         for shape in ("", "q", "Q4_lite", "q4-lite", "q4__lite", "q4_lite_", "1q4", "q4 lite", "q4/lite", "x" * 24):
             self.assertFalse(shape_engine.valid(shape), repr(shape))
         for shape in ("q4_lite", "q4_mid", "q4_deep", "q4_big", "qwen4_a", "x" * 23):
@@ -541,6 +544,75 @@ class Update(Base):
         self.assertEqual(self.folders(), ["0.1.60", "0.1.61"])
         self.assertEqual(self.strata_before, tree(self.comp / "engine"))
 
+    def test_the_pinned_package_is_not_pruned(self):
+        self.installed("0.1.59")
+        shape_root = shape_engine.root(SHAPE, self.comp)
+        pinned = next(p.name for p in ec.engine_dir(shape_root).iterdir() if p.is_dir())
+        state = shape_root / ec.UPDATE_STATE
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"engine": {"pinned": pinned}}), encoding="utf-8")
+        self.publish("0.1.59", "0.1.60", sequence=2)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), mock.patch("strata_control.folder_use.in_use", return_value=False):
+            self.ensure()
+        self.publish("0.1.59", "0.1.60", "0.1.61", sequence=3)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), mock.patch("strata_control.folder_use.in_use", return_value=False):
+            self.ensure()
+        self.assertEqual(self.folders(), ["0.1.59", "0.1.60", "0.1.61"], "the pin keeps the rollback engine beyond the newest two")
+        self.assertTrue((ec.engine_dir(shape_root) / pinned / ec.MANIFEST).is_file())
+        self.assertEqual(Path(ec.expand("component:strata-q4-lite", {"backend": "cuda"})), ec.engine_dir(shape_root) / pinned / EXE)
+
+    def test_a_damaged_package_is_not_current_and_is_fetched_again(self):
+        self.installed("0.1.59", "0.1.60")
+        dll = next((self.comp / "shapes" / SHAPE / "engine").glob("0.1.60*/*cudart*"))
+        good = dll.read_bytes()
+        for damage, bad in (("missing", None), ("cut off", good[:10]), ("changed, same size", bytes([good[0] ^ 1]) + good[1:])):
+            with self.subTest(damage):
+                dll.unlink(missing_ok=True)        # the packages share files by hard link: writing in place would damage 0.1.59 too
+                if bad is not None:
+                    dll.write_bytes(bad)
+                lines = []
+                with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+                    exe = self.ensure(lines)
+                self.assertEqual(dll.read_bytes(), good, lines)
+                self.assertEqual(exe.parent, dll.parent, "the start runs the repaired package, not the older one")
+
+    def damaged(self):
+        """0.1.59 whole, 0.1.60 without its DLL. Returns the DLL's path."""
+        self.installed("0.1.59", "0.1.60")
+        dll = next((self.comp / "shapes" / SHAPE / "engine").glob("0.1.60*/*cudart*"))
+        dll.unlink()
+        return dll
+
+    def test_a_launch_downloads_nothing_for_a_damaged_package(self):
+        """A virus scanner that takes the same file after every repair would cost a full download at every launch."""
+        dll = self.damaged()
+        with mock.patch("strata_control.updater._download", side_effect=updater.UpdateError("no")) as download:
+            self.assertIsNotNone(self.ensure(automatic=True))
+        download.assert_not_called()
+        self.assertFalse(dll.exists())
+
+    def test_a_repair_that_cannot_be_done_leaves_the_folder_as_it_was(self):
+        dll = self.damaged()
+        before = tree(dll.parent)
+        real = os.replace
+
+        def held(src, dst):
+            if Path(src) == dll.parent:
+                raise PermissionError(13, "held by another program")
+            return real(src, dst)
+        cases = {"a running model uses it": (mock.patch("strata_control.folder_use.in_use", return_value=True), "strata launch --stop"),
+                 "another program holds a file": (mock.patch("os.replace", side_effect=held), "could not be replaced"),
+                 "the new copy does not start": (mock.patch.object(shape_engine, "_test_start", return_value=(False, "no card")), "no card")}
+        for name, (broken, words) in cases.items():
+            with self.subTest(name):
+                lines = []
+                with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), broken:
+                    self.ensure(lines)
+                self.assertIn(words, " ".join(lines))
+                self.assertEqual(tree(dll.parent), before)
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
+            self.ensure()
+        self.assertTrue(dll.exists(), "and the next update repairs it")
     def test_an_older_package_in_the_feed_changes_nothing(self):
         self.installed("0.1.60")
         self.publish("0.1.59", sequence=5)
@@ -567,6 +639,21 @@ class Update(Base):
             lines = []
             self.assertTrue(self.ensure(lines).is_file())
         self.assertEqual(lines, [])
+
+    def test_the_setup_child_of_an_update_does_not_wait_for_the_lock_it_runs_under(self):
+        """The update holds update_lock for its whole run: the setup.py child it spawns (STRATA_NO_ACQUIRE=1) must not wait for it."""
+        self.installed("0.1.59")
+        from strata_control import acquisition
+        with updater.update_lock(self.comp), mock.patch.object(shape_engine, "LOCK_WAIT_S", 30.0), \
+                mock.patch.dict(os.environ, {acquisition.ENV: "1"}):
+            lines = []
+            t0 = time.monotonic()
+            exe = self.ensure(lines)
+            waited = time.monotonic() - t0
+        self.assertTrue(exe.is_file(), "the installed engine still runs the model")
+        self.assertLess(waited, 5.0, "the child waited for the lock its own update runs under")
+        self.assertTrue(all("Still using 0.1.59" in line for line in lines), lines)
+        self.assertEqual(self.folders(), ["0.1.59"])
 
     def test_an_unreachable_feed_leaves_an_installed_engine_alone_and_says_nothing(self):
         from tests.terminal import net_dead

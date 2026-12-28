@@ -4385,6 +4385,10 @@ textarea.st-input {
   text-align: left;
   gap: 14px;
 }
+/* A long title without spaces must not push the delete button out of the dialog. */
+.recent-chat > :first-child {
+  overflow-wrap: anywhere;
+}
 .nav-scrim {
   position: fixed;
   inset: 0;

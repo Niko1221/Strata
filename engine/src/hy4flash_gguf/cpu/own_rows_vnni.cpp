@@ -9,7 +9,7 @@
 
 namespace strata::hy4_flash::cpu::own_rows {
 const Kernels& vnni_kernels() {
-    static const Kernels k = {Tier::Vnni, "vnni", quant_x86, q4k_rows, q6k_rows, q8_0_rows};
+    static const Kernels k = {Tier::Vnni, "vnni", quant_x86, q4k_rows, q6k_rows, q8_0_rows, q3k_rows, iq2_xxs_rows, iq3_xxs_rows};
     return k;
 }
 }  // namespace strata::hy4_flash::cpu::own_rows

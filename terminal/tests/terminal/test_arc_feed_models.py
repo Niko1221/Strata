@@ -171,7 +171,8 @@ class AppArcPath(unittest.TestCase):
         for i in (1, 2):
             (folder / f"Q4R-IQ3_XXS-{i:05d}-of-00002.gguf").write_bytes(b"x")
         self.assertTrue(intel_app.can_set_up("q4rehearsal-a", setup.FAMILIES["q4rehearsal-a"]))
-        self.assertFalse(intel_app.can_set_up("deepseek41", {"title": "DeepSeek"}))
+        self.assertTrue(intel_app.can_set_up("deepseek41", {"title": "DeepSeek"}))
+        self.assertFalse(intel_app.can_set_up("unknown-family", {"title": "Unknown"}))
         s = M.Strata(ROOT)
         s._setup, s._setup_tried = setup, True                              # the tables with the feed models in them (as feed_models_setup adds them)
         s.hardware = lambda fresh=False: {"ram_gb": 64.0, "gpus": [dict(A750)], "cpu": {"avx2": True}, "engine_vendor": "intel"}

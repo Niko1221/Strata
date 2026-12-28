@@ -307,11 +307,15 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     d.location.type = hipMemLocationTypeDevice;
     d.location.id = a.dev;
     d.flags = hipMemAccessFlagsProtReadWrite;
-    const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran),
-                                         &d, 1);
-    const bool ok = e == hipSuccess;
-    if (!ok) fail("hipMemSetAccess", e);
-    return ok;
+    // #10938: map_one() maps each 2 MiB granule individually via hipMemMap; set RW access
+    // per granule on ROCm/HIP so every newly mapped chunk updates its GPU page-table permissions
+    // instead of spanning multiple separate mappings in one hipMemSetAccess call.
+    for (int64_t i = lo; i < hi; ++i) {
+        const hipError_t e = hipMemSetAccess((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran),
+                                             (size_t) a.gran, &d, 1);
+        if (e != hipSuccess) { fail("hipMemSetAccess", e); return false; }
+    }
+    return true;
 }
 
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {

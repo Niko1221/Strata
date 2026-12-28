@@ -35,8 +35,9 @@ DEFAULT_FLOOR_MIB = 2560          # the engine's --conversation-cache-min-free-m
 STEP_MIB = 256
 
 
-def budget_mib(total_mib: float, free_mib: float, model_mib: float, floor_mib: float = DEFAULT_FLOOR_MIB) -> int | None:
-    """The budget in MiB when it is above what the engine picks on its own, else None (leave it to the engine)."""
+def budget_mib(total_mib: float, free_mib: float, model_mib: float, floor_mib: float = DEFAULT_FLOOR_MIB, *,
+               min_mib: int = ENGINE_AUTO_CAP_MIB) -> int | None:
+    """The budget in MiB when it is above `min_mib` (default: what the engine picks on its own), else None."""
     if total_mib <= 0 or free_mib <= 0:
         return None
     left = free_mib - max(0.0, model_mib) - MODEL_SLACK_MIB - max(0.0, floor_mib)
@@ -44,7 +45,7 @@ def budget_mib(total_mib: float, free_mib: float, model_mib: float, floor_mib: f
         return None
     mib = int(min(left * SHARE_OF_FREE, total_mib * SHARE_OF_TOTAL, CEILING_MIB))
     mib -= mib % STEP_MIB
-    return mib if mib > ENGINE_AUTO_CAP_MIB else None
+    return mib if mib > min_mib else None
 
 
 def _value(args: list, name: str) -> str | None:
@@ -105,9 +106,10 @@ def host_ram_mib() -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=None, cwd: str | os.PathLike | None = None) -> list:
-    """`args` with `--conversation-cache-mib N` added when N is above the engine's 8 GiB and the start did not set it; else `args` as they are.
-    `ram` is (total, available) MiB (tests; default: this PC).  `say` gets the one line that tells the person what was set.
+def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=None,
+                     cwd: str | os.PathLike | None = None, min_mib: int = ENGINE_AUTO_CAP_MIB) -> list:
+    """`args` with `--conversation-cache-mib N` added when N is above `min_mib` (default: the engine's 8 GiB) and the start did not set it;
+    else `args` as they are. `ram` is (total, available) MiB (tests; default: this PC). `say` gets the one line that tells the person what was set.
     When `cwd` is given, relative model paths are resolved against it."""
     if os.environ.get("STRATA_NO_AUTO_CONVERSATION_CACHE") == "1" or not wanted(list(args)):
         return args
@@ -117,10 +119,14 @@ def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=
         floor_mib = float(floor) if floor is not None else DEFAULT_FLOOR_MIB
     except ValueError:
         floor_mib = DEFAULT_FLOOR_MIB
-    mib = budget_mib(total, free, model_mib(args, cwd=cwd), floor_mib)
+    mib = budget_mib(total, free, model_mib(args, cwd=cwd), floor_mib, min_mib=min_mib)
     if mib is None:
         return args
     if say:
-        say(f"conversation cache: {mib} MiB of this PC's {total / 1024:.0f} GiB of RAM (the engine alone stops at {ENGINE_AUTO_CAP_MIB} MiB); "
-            "the engine still keeps its RAM floor free. `--conversation-cache-mib N` in the run config's args sets it, 0 turns it off")
+        if min_mib > 0:
+            say(f"conversation cache: {mib} MiB of this PC's {total / 1024:.0f} GiB of RAM (the engine alone stops at {ENGINE_AUTO_CAP_MIB} MiB); "
+                "the engine still keeps its RAM floor free. `--conversation-cache-mib N` in the run config's args sets it, 0 turns it off")
+        else:
+            say(f"conversation cache: {mib} MiB of this PC's {total / 1024:.0f} GiB of RAM (keeping {floor_mib:.0f} MiB RAM floor free). "
+                "`--conversation-cache-mib N` in the run config's args sets it, 0 turns it off")
     return [*args, "--conversation-cache-mib", str(mib)]

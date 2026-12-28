@@ -5,6 +5,7 @@
 // the rest are streamed from the memory-mapped pack (page cache / SSD) into scratch slots on a miss.
 // =============================================================================
 #include "ncsy_kernels.hpp"
+#include "ncsy_iq_esimd.hpp"
 #include "ncsy_xmx.hpp"
 #include "ncsy_xmx_i8.hpp"
 #include "ncsy_cpu_moe.hpp"
@@ -43,6 +44,8 @@
 #include <unistd.h>
 #endif
 
+namespace ncx { struct Pack; }
+
 namespace ncsy {
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -59,6 +62,16 @@ inline int code_of(const std::string& f) {
     if (f == "BF16") return C_BF16;
     if (f == "F32") return C_F32;
     if (f == "U8") return 21;
+    if (f == "IQ1_S") return C_IQ1_S;
+    if (f == "IQ1_M") return C_IQ1_M;
+    if (f == "IQ2_XXS") return C_IQ2_XXS;
+    if (f == "IQ2_XS") return C_IQ2_XS;
+    if (f == "IQ2_S") return C_IQ2_S;
+    if (f == "IQ3_XXS") return C_IQ3_XXS;
+    if (f == "IQ3_S") return C_IQ3_S;
+    if (f == "IQ4_XS") return C_IQ4_XS;
+    if (f == "Q4_K") return C_Q4_K;
+    if (f == "Q8_0") return C_Q8_0;
     return -1;
 }
 
@@ -197,6 +210,19 @@ public:
     sycl::queue q;
     Opts o;
     MappedFile mf;
+    std::unique_ptr<ncx::Pack> gpack;   // kept alive for GGUF (owns mmap + synth_bufs + split expert pread)
+    bool is_gguf = false;
+    bool has_e8p = false;
+    bool exp_host_soa = false;          // true when GGUF Tier-1 pinned exp_host slabs are pre-transposed to SOA-16
+    IqTables iq_tbl{};                  // 33 KB device USM GGUF IQ* codebook tables
+    Q81Blk* iq_qraw = nullptr;          // quantized activations for ESIMD IQ* decode/verify MoE
+    Q81Tile8* iq_qt8 = nullptr;         // 8-row XMX tiles for ESIMD IQ* dense + bucketed prefill MoE (aliases iq_qraw arena)
+    Q81Tile8Split* iq_qsp8 = nullptr;   // unused (in-register in_halves DPAS)
+    size_t iq_moe_qt8_cap = 0;          // max Q81Tile8 entries in shared iq_moe_qt8 scratch arena
+    std::vector<int> layer_w1_code;     // per MoE slot [0..27]: GPU device codec (C_SOA_* or C_R4_*)
+    std::vector<int> layer_w2_code;
+    std::vector<uint32_t> layer_w2_off; // per MoE slot [0..27]: GPU device w2 offset
+    std::vector<uint32_t> layer_gpu_bytes; // per MoE slot [0..27]: GPU device slab size
     uint64_t sec[6][2]{};
     std::vector<int> lids, moe_lids;
     std::unordered_map<std::string, Tensor> tens;
@@ -231,10 +257,26 @@ public:
     bool pf_early_active = false;
     float *y1 = nullptr, *xall = nullptr;
     sycl::half *xh = nullptr, *xall_h = nullptr, *y1_h = nullptr;
-    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: XMX (int8/fp16 DPAS) for prefill chunks, vectorized kernels for decode and verify
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T: ESIMD Xe2 INT8 XMX for GGUF IQ*/R4, XMX (int8/fp16 DPAS) for .strata prefill, vectorized GEMV for .strata decode
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (is_r4_soa(code) || is_native_soa(code)) {
+            if (M == 1) {
+                iq_quant_x(q, X, 1, K, iq_qraw, nullptr, nullptr);
+                if (iq_esimd_dense(q, code, W, N, K, 1, iq_qraw, nullptr, nullptr, Y, iq_tbl)) return;
+            } else {
+                iq_quant_x(q, X, M, K, nullptr, iq_qt8, nullptr);
+                if (iq_esimd_dense(q, code, W, N, K, M, nullptr, iq_qt8, nullptr, Y, iq_tbl)) return;
+            }
+            throw std::runtime_error("iq_esimd_dense failed for code " + std::to_string(code));
+        }
+        if (code == C_F32 && N >= 1 && (K & 63) == 0) {
+            if (f32_esimd_dense(q, reinterpret_cast<const float*>(W), N, K, M, X, Y)) return;
+        }
+        if (code == C_BF16 && N >= 1 && (K & 63) == 0) {
+            if (bf16_esimd_dense(q, reinterpret_cast<const uint16_t*>(W), N, K, M, X, Y)) return;
+        }
         if (M >= 32 && !no_xmx && N % 16 == 0 && K % 32 == 0 && code != C_F32 && code != C_S2K) {
-            if ((code == C_S8R || code == C_S4R) && i8pf && K % 64 == 0 && K <= 12288) {
+            if ((code == C_S8R || code == C_S4R) && i8pf && xq8 && K % 64 == 0 && K <= 12288) {
                 quant_rows64(q, X, xq8, sx8, M, K);
                 if (code == C_S8R) gemm_i8(q, W, N, K, xq8, sx8, Y, M);
                 else gemm_i8_s4r(q, W, N, K, xq8, sx8, Y, M);
@@ -305,7 +347,10 @@ public:
     uint64_t cache_tick = 1;
     bool dyn_cache = true;
     long n_promotions = 0;
-    uint32_t slab_class(int i) const { return static_cast<uint32_t>((ents[i].body_bytes + 15u) & ~15u); }
+    uint32_t slab_class(int i) const {
+        const uint32_t bb = is_gguf ? layer_gpu_bytes[static_cast<size_t>(i / 512)] : ents[static_cast<size_t>(i)].body_bytes;
+        return static_cast<uint32_t>((bb + 15u) & ~15u);
+    }
     const uint8_t* expert_host_ptr(int i, int* tier_out = nullptr) const {
         if (exp_host[i]) { if (tier_out) *tier_out = 1; return exp_host[i]; }
         if (exp_page[i]) { if (tier_out) *tier_out = 2; return exp_page[i]; }
@@ -393,6 +438,7 @@ public:
     // activation buffers
     int CH = 1024;
     int scores_rows = 1;
+    TopkScratch topk_sc{};
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
     float *kd_tmp = nullptr, *vd_tmp = nullptr, *ik_tmp = nullptr;
     float *st_a, *st_b, *st_m, *st_m_base = nullptr, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
@@ -443,6 +489,17 @@ public:
     bool has(const std::string& n) const { return tens.count(n) != 0; }
 
     float hostf(const std::string& n, int i) const { return reinterpret_cast<const float*>(T(n).host)[i]; }
+    bool is_gdp_layer(int lid) const {
+        const std::string pf = "layers." + std::to_string(lid) + ".attention.";
+        return has(pf + "w_gdp_in.weight") || has(pf + "wgate.weight");
+    }
+    float hc_read(const std::string& n, int s) const {
+        const double v = static_cast<double>(hostf(n, s));
+        return is_gguf ? static_cast<float>(v) : static_cast<float>(1.0 / (1.0 + std::exp(-v)));
+    }
+    void gguf_transpose_expert(int ei, const uint8_t* w1_src, const uint8_t* w2_src, uint8_t* dst) const;
+    void gguf_stage_expert_host(int ei, uint8_t* dst) const;
+    void gguf_split_ptrs(int ei, const uint8_t*& w1_out, const uint8_t*& w2_out) const;
 
     void load(const Opts& op);
     void alloc_state();

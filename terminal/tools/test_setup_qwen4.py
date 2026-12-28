@@ -154,6 +154,66 @@ class Offered(unittest.TestCase):
             (folder / qwen4_family.build_file("Compact")).write_bytes(BLOB)
             self.assertTrue(setup.qwen4_offered(ns(models_dir=d)))
 
+    def test_a_local_gguf_shard1_offers_it_when_sources_missing_or_unreleased(self):
+        for build in ("UD-Q8_K_XL", "GSQ-RCO-Q4_K_S"):
+            shard_name, _orig_size, shard_sha = qwen4_family.gguf_files(build)["shard1"]
+            tiny_row = {**qwen4_family.GGUF_QUANTS[build], "shard1": (shard_name, len(BLOB), shard_sha)}
+            for mode in ("missing", "unreleased"):
+                with self.subTest(build=build, mode=mode), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+                    os.environ.pop(qwen4_family.SOURCE_ENV, None)
+                    os.environ.pop(qwen4_family.SHOW_ENV, None)
+                    data_dir = Path(d)
+                    models_dir = data_dir / "models"
+                    folder = models_dir / qwen4_family.FAMILY
+                    folder.mkdir(parents=True)
+                    sources_path = data_dir / "qwen4-sources.json"
+                    if mode == "unreleased":
+                        sources_path.write_text(json.dumps({"released": False, "sources": []}), encoding="utf-8")
+                    shard_path = folder / shard_name
+                    shard_path.write_bytes(BLOB)
+                    with mock.patch.object(qwen4_family, "SOURCES_FILE", sources_path), \
+                            mock.patch.dict(qwen4_family.GGUF_QUANTS, {build: tiny_row}), \
+                            mock.patch.object(M.Strata, "data_dir", return_value=data_dir):
+                        self.assertFalse(qwen4_family.released())
+                        self.assertEqual(qwen4_family.sources(), [])
+                        self.assertEqual(qwen4_family.local_files(folder), {})
+                        self.assertTrue(qwen4_family.offered(folder))
+                        self.assertTrue(setup.qwen4_offered(ns(models_dir=str(models_dir))))
+                        self.assertTrue(M.Strata(HERE.parent).qwen4_visible())
+                        self.assertIn(qwen4_family.FAMILY, M.Strata(HERE.parent).own_families())
+                        self.assertEqual(qwen4_family.local_gguf_files(folder), {shard_name: shard_path})
+
+    def test_missing_or_wrong_sized_gguf_does_not_offer_it_without_source_or_release(self):
+        build = "UD-Q8_K_XL"
+        shard_name, _orig_size, shard_sha = qwen4_family.gguf_files(build)["shard1"]
+        tiny_row = {**qwen4_family.GGUF_QUANTS[build], "shard1": (shard_name, len(BLOB) + 10, shard_sha)}
+        for mode in ("missing", "unreleased"):
+            for case in ("truncated", "unrelated", "empty"):
+                with self.subTest(mode=mode, case=case), tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+                    os.environ.pop(qwen4_family.SOURCE_ENV, None)
+                    os.environ.pop(qwen4_family.SHOW_ENV, None)
+                    data_dir = Path(d)
+                    models_dir = data_dir / "models"
+                    folder = models_dir / qwen4_family.FAMILY
+                    folder.mkdir(parents=True)
+                    sources_path = data_dir / "qwen4-sources.json"
+                    if mode == "unreleased":
+                        sources_path.write_text(json.dumps({"released": False, "sources": []}), encoding="utf-8")
+                    if case == "truncated":
+                        (folder / shard_name).write_bytes(BLOB)
+                    elif case == "unrelated":
+                        (folder / "unrelated-model-00001-of-00002.gguf").write_bytes(BLOB)
+                    with mock.patch.object(qwen4_family, "SOURCES_FILE", sources_path), \
+                            mock.patch.dict(qwen4_family.GGUF_QUANTS, {build: tiny_row}), \
+                            mock.patch.object(M.Strata, "data_dir", return_value=data_dir):
+                        self.assertFalse(qwen4_family.released())
+                        self.assertEqual(qwen4_family.sources(), [])
+                        self.assertFalse(qwen4_family.offered(folder))
+                        self.assertFalse(setup.qwen4_offered(ns(models_dir=str(models_dir))))
+                        self.assertFalse(M.Strata(HERE.parent).qwen4_visible())
+                        self.assertNotIn(qwen4_family.FAMILY, M.Strata(HERE.parent).own_families())
+                        self.assertEqual(qwen4_family.local_gguf_files(folder), {})
+
 
 class Fetch(unittest.TestCase):
     def test_no_source_is_a_plain_failure_naming_the_variable(self):

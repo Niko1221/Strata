@@ -58,11 +58,11 @@ Like any download, each connection below shows the other side your IP address an
 
 That is the full list found in the code. Some details:
 
-- **An engine is never updated by itself.** The app does not check when it starts, and not when you open Settings,
+- **An engine is updated only when you ask — with one documented `strata launch` exception for model-shape engines.** The desktop app does not check when it starts, and not when you open Settings,
   Engine either: that screen shows the result of your last check, or nothing if you have not checked. The checks in the table
-  run when you press a button or run a command. With no connection, the check says so and nothing else happens. The Terminal fetches an engine by itself only when none is
-  installed (and `strata launch` asks first when the one installed is older than the model needs). `strata launch`, setup and a
-  model download never fetch, replace or remove an engine that is installed. An update is `strata update`
+  run when you press a button or run a command. With no connection, the check says so and nothing else happens. The Terminal fetches the main engine by itself only when none is
+  installed (and `strata launch` asks first when the one installed is older than the model needs); `strata launch`, setup and a
+  model download never replace or remove the main engine. For model-shape engines (such as Qwen4-35B-A3B, NemoChonk, Ling-3.2-Air, Inkling-2-Mini, and Hy4-Flash), `strata launch` checks the signed feed and installs a newer matching shape engine automatically when one is published (keeping the previous copy; set `STRATA_NO_AUTO_UPDATE=1` to skip automatic shape-engine updates at launch while still allowing model downloads). The desktop app sets `STRATA_NO_ACQUIRE=1` so it never auto-updates engines on launch. Manual updates use `strata update`
   or the app's Update engine: with a model loaded it names the model, asks before stopping it, and downloads while the model
   keeps serving; a script is refused (exit 7) unless it passes `--stop-model`. One quiet exception, the launch monitor only:
   once a day it reads the signed update feed (a few KB, no engine, a 5 second limit, nothing shown if it fails or there is no

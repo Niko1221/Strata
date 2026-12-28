@@ -4278,6 +4278,17 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             const bool reuse = (dense_mode == 4 || dense_prompt) && hc_paired && !m.borrowed &&
                                 m.cache && m.cache->slots() >= g.n_layers * g.n_expert &&
                                 !std::getenv("STRATA_HC_UPMIX_CHECK") && !std::getenv("STRATA_DBG_NAN");
+#ifdef STRATA_HAS_TLA_HC_UPMIX
+                            if (qwen4_bmg::prompt_xmx() && reuse && dense_prompt &&
+                                hc_read_panels::upmix_image(m.lo16, static_cast<const uint16_t*>(wu->data),
+                                                           m.xn16, m.mixed, m.mixed_bf, m.mixed_h, T, m.cs)) {
+                                static std::once_flag log_tla;
+                                std::call_once(log_tla, [] {
+                                    std::fputs("strata prefill: GGUF TLA HC normalized BF16 active\n", stderr);
+                                });
+                                return true;
+                            }
+#endif
                             const bool used = hc_read_panels::upmix(*m.cs, m.lo16, static_cast<const uint16_t*>(wu->data),
                                 m.R, m.grs, static_cast<const float*>(wn->data), m.mixed, m.mixed_bf, m.mixed_h, T,
                                 reuse ? m.xn16 : nullptr);
@@ -5180,10 +5191,14 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 size_t(m.gemm.scratch_elems()) * sizeof(uint16_t), m.q4s_active_groups))
                             return false;
                         pt.mark(kPfGemmGU, cs);
+                        static const bool fuse_gu = [] {
+                            const char* v = std::getenv("STRATA_BMG_GGUF_FUSED_GU");
+                            return !v || v[0] != '0';
+                        }();
                         if (!strata::prefill::i8::device_project_all(
                                 f.gu_type, f.d_type, rows.weights, rows.offsets, rows.tokens,
                                 NE, int(T), int(T * K), f.up_off, f.down_off, int(N), int(kFF),
-                                m.mixed, m.GU, m.Dm, m.cs))
+                                m.mixed, m.GU, m.Dm, m.cs, fuse_gu))
                             return false;
                         grouped = true;
                         static std::once_flag reported;
@@ -6531,25 +6546,53 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         };
 #ifdef STRATA_HAS_TLA_EXPERT_GU
                         const auto* format = lay.native ? &lay.fmt[(size_t)l] : nullptr;
-                        const bool qwen4_direct = bmg_pipeline && format && !m.pp &&
+#ifndef STRATA_SYCL_NO_ONEMKL
+                        static const bool own_dense_gemm = [] {
+                            const char* value = std::getenv("STRATA_DENSE_XMX");
+                            return value && value[0] == '1';
+                        }();
+#endif
+#if defined(STRATA_HAS_QWEN4_GDN_C16) && !defined(STRATA_SYCL_NO_ONEMKL)
+                        static const bool kq_panels = [] {
+                            const char* v = std::getenv("STRATA_BMG_GGUF_KQ_PANELS");
+                            return !v || v[0] != '0';
+                        }();
+                        // Match oneMKL's K partitions for 1–32, 33–64 and 65–128 rows.
+                        // Larger panels still use oneMKL, so respect explicit XMX choices.
+                        const bool direct_kq = kq_panels && !own_dense_gemm && !kq_group_gate() &&
+                            panelled && bmg_pipeline && qwen4_bmg::experts() && all_cached &&
+                            !m.pp && !m.borrowed && !m.pair_live && !f16_pairs && !xmx2 && !use_mmq &&
+                            strata::prefill::xmx::mode() == 0 && !std::getenv("STRATA_DBG_NAN") &&
+                            format && !lay.sk && !had_gu && !had_d && N == 2048 && kFF == 512 &&
+                            (format->gu_type == 10 || format->gu_type == 11) &&
+                            (format->d_type == 12 || format->d_type == 23) && !format->tail_off &&
+                            ((format->up_off | format->down_off) & 3) == 0 && !compact_input && !local_hidden &&
+                            T >= 512 && T <= 8192 && (!stream_all || seq_start[size_t(l)] == seq_start[size_t(l) + 1]);
+#else
+                        constexpr bool direct_kq = false;
+#endif
+                        const bool qwen4_direct = direct_kq || (bmg_pipeline && format && !m.pp &&
                             (!stream_all || seq_start[(size_t)l] == seq_start[(size_t)l + 1]) && !use_mmq &&
                             !xmx2 && !f16_pairs && !compact_input && !local_hidden && !had_gu && !had_d &&
                             N == 2048 && kFF == 512 && format->gu_type == 23 && format->d_type == 12 && !format->tail_off &&
-                            !strata::intel_gpu_xe3(m.cs->get_device()) && qwen4_bmg::grouped_prefill();
+                            !strata::intel_gpu_xe3(m.cs->get_device()) && qwen4_bmg::grouped_prefill());
                         bmg_direct::Batch qwen4_batches[3]{};
                         const auto row_class = [](int rows) { return rows <= 32 ? 0 : rows <= 64 ? 1 : 2; };
                         auto flush_qwen4 = [&](int cls) {
                             auto& qwen4_batch = qwen4_batches[cls];
                             if (!qwen4_batch.count) return;
-                            static std::once_flag announce_qwen4;
-                            std::call_once(announce_qwen4, [] {
+                            static std::once_flag announce_qwen4, announce_kq;
+                            std::call_once(direct_kq ? announce_kq : announce_qwen4, [direct_kq] {
                                 if (std::getenv("STRATA_TRACE"))
-                                    std::fputs("strata trace: Qwen4 resident IQ4_XS/Q4_K grouped TLA experts\n", stderr);
+                                    std::fputs(direct_kq ? "strata trace: Qwen4 resident Q2_K/Q3_K grouped TLA experts\n"
+                                                         : "strata trace: Qwen4 resident IQ4_XS/Q4_K grouped TLA experts\n", stderr);
                             });
                             pt.mark(kPfGemmGU, cs);
-                            bmg_direct::gate_qwen4(*m.cs, qwen4_batch, 32 << cls);
+                            if (direct_kq) bmg_direct::gate_kq(*m.cs, qwen4_batch, format->gu_type, 32 << cls);
+                            else bmg_direct::gate_qwen4(*m.cs, qwen4_batch, 32 << cls);
                             pt.mark(kPfGemmD, cs);
-                            bmg_direct::down_qwen4(*m.cs, qwen4_batch, 32 << cls);
+                            if (direct_kq) bmg_direct::down_kq(*m.cs, qwen4_batch, format->d_type, 32 << cls);
+                            else bmg_direct::down_qwen4(*m.cs, qwen4_batch, 32 << cls);
                             qwen4_batch.count = 0;
                         };
                         // The wider oneMKL panels use 1, 4 and 2 gate/up K partitions
@@ -6570,11 +6613,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         bool use_wide = false;
 #ifndef STRATA_SYCL_NO_ONEMKL
                         // This row class reproduces oneMKL's K order.
-                        static const bool own_dense_gemm = [] {
-                            const char* value = std::getenv("STRATA_DENSE_XMX");
-                            return value && value[0] == '1';
-                        }();
-                        use_wide = qwen4_direct && !own_dense_gemm && T >= 2048 && m.host_res && m.cache;
+                        use_wide = qwen4_direct && !direct_kq && !own_dense_gemm && T >= 2048 && m.host_res && m.cache;
                         if (use_wide) {
                             const auto* residents = m.host_res + size_t(l) * m.g->n_expert;
                             for (int e : order) {

@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -61,6 +62,8 @@ struct TopkArgs {
 struct AttnArgs {
     uint32_t n_head, d_qk, d_v, kv_stride, q_stride, o_stride, sel_stride, sc_stride, window;
     float kq_scale;
+    uint32_t kv_ring;
+    int32_t kv_base;
 };
 struct ArgmaxArgs {
     uint32_t n, stride;
@@ -885,7 +888,9 @@ void Mtp::Impl::encode_full_a(std::vector<mtl::Dispatch>& ds, int q, int r) {
                    (uint32_t) kSelCap,
                    (uint32_t) kSelCap,
                    0u,
-                   1.0f / std::sqrt((float) qk)};
+                   1.0f / std::sqrt((float) qk),
+                   0u,
+                   0};
         append_attn(ds, attn_sel,
                     {mtl::Arg::B(Q), mtl::Arg::B(kv), W(SINKS), mtl::Arg::B(sel), mtl::Arg::B(nsel),
                      mtl::Arg::B(pos1), mtl::Arg::B(sc), mtl::Arg::B(attn_o), mtl::Arg::V(a)},
@@ -1253,7 +1258,8 @@ MtpProbe mtp_probe_from_env() {
 }
 
 std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq, int gen, int k, int context,
-                               MtpProbe probe, const std::function<void(int32_t)>& emit) {
+                               MtpProbe probe, const std::function<void(int32_t)>& emit,
+                               const std::function<bool()>& should_stop) {
     MtpStats& st = mtp.stats();
     const int vocab = fw.vocab();
     if (st.accept_hist.size() < (size_t) k + 1) st.accept_hist.assign((size_t) k + 1, 0);
@@ -1270,6 +1276,7 @@ std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq,
         if (y < 0 || y >= vocab)
             return std::string(Forward::kNonfinite) + ": the head's argmax returned " + std::to_string(y);
         push(y);
+        if (should_stop && should_stop()) return {};
     }
     std::vector<int32_t> tmp, drafts, verify;
     // HY4_FLASH_MTP_DUMP=DIR: every round's first draft row (true token, trunk h) as (q, draft) + its s, and at the end
@@ -1278,7 +1285,7 @@ std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq,
     std::vector<int32_t> dump_rows, dump_chain;
     std::vector<float> dump_s, dump_chain_h;
     const size_t nh = (size_t) (mtp.hidden(1) - mtp.hidden(0));
-    while (made < gen && (int) seq.size() < context) {
+    while (made < gen && (int) seq.size() < context && !(should_stop && should_stop())) {
         const int L = (int) seq.size() - 1;   // the trunk has run [0, L); seq[L] is the token to run next
         int kk = std::min({k, gen - made - 1, context - (int) seq.size() - 1, Forward::kMaxWindow - 1});
         kk = std::max(kk, 0);
@@ -1325,6 +1332,8 @@ std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq,
             if (v < 0 || v >= vocab)
                 return std::string(Forward::kNonfinite) + ": the head's argmax returned " + std::to_string(v);
         int acc = probe == MtpProbe::accept_all ? kk : accept_prefix(drafts.data(), verify.data(), kk);
+        // Restore any overwritten SWA ring slots for rejected draft positions >= L + acc + 1.
+        if (acc < kk) fw.rollback_swa(L + acc + 1);
         // ---- commit: the trunk's h of positions L .. L + acc become hidden(L + 1 .. L + acc + 1)
         const double tc = mtl::now_s();
         mtp.set_hidden(L + 1, acc + 1, fw.result_norm());
@@ -1332,8 +1341,11 @@ std::string speculative_greedy(Forward& fw, Mtp& mtp, std::vector<int32_t>& seq,
         st.offered += (uint64_t) kk;
         st.accepted += (uint64_t) acc;
         if ((size_t) acc < st.accept_hist.size()) st.accept_hist[(size_t) acc]++;
-        for (int j = 0; j < acc && made < gen; ++j) push(drafts[(size_t) j]);
-        if (made < gen) push(verify[(size_t) acc]);
+        for (int j = 0; j < acc && made < gen; ++j) {
+            push(drafts[(size_t) j]);
+            if (should_stop && should_stop()) break;
+        }
+        if (made < gen && !(should_stop && should_stop())) push(verify[(size_t) acc]);
         st.commit_ms += (mtl::now_s() - tc) * 1e3;
     }
     if (dump_dir != nullptr) {

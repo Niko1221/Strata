@@ -52,17 +52,19 @@ class OffIsThePageFromBefore(unittest.TestCase):
 
     def test_the_browser_store_is_opened_only_for_the_list(self):
         self.assertEqual(self.ui.count("chatStore.start()"), 1)
-        self.assertRegex(self.ui, r"async function openChats\(fromScreen\) \{\s*await chatStore\.start\(\);")
+        self.assertRegex(self.ui, r"async function openChats\(fromScreen\) \{\s*if \(!openedChats\) \{\s*await chatStore\.start\(\);")
         self.assertEqual(len(re.findall(r"\bopenChats\(", self.ui)), 2)       # its definition and the one call, in setChatList
         self.assertNotIn("indexedDB", self.app, "the page's main script never touches the store")
         self.assertIn("if (settings.chatList) await setChatList(true, false);", self.app)
 
     def test_with_the_list_off_one_chat_is_kept_as_before(self):
-        self.assertIn('if (!listOn) { store.set("chat", H.cleanMessages(messages)); return; }', self.ui)
+        self.assertIn('store.set("chat", clean)', self.ui)
+        self.assertIn("if (!listOn)", self.ui)
         self.assertIn('$("new-btn").hidden = on;', self.ui)                  # only the list's own New chat shows while it is on
 
     def test_pictures_and_files_are_kept_as_names_only(self):
-        self.assertIn("chatStore.put(H.cleanChat(chat))", self.ui)
+        self.assertIn("persist(H.cleanChat(c))", self.ui)
+        self.assertIn("persist({...chat, messages: clean})", self.ui)
         self.assertNotIn("chatStore.put(chat)", self.ui)
 
     def test_nothing_about_a_chat_goes_to_the_server(self):
@@ -78,7 +80,7 @@ class OffIsThePageFromBefore(unittest.TestCase):
     def test_an_interrupted_answer_keeps_what_was_written(self):
         self.assertIn("if (cut) m.interrupted = true;", self.app)
         self.assertIn("busy.cutAfterTool = true; return; }   // let the tool finish", self.app)
-        self.assertIn("settlePending(cut, !m.stopped && !m.error);", self.app)
+        self.assertIn('settlePending(cut, streamDone && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);', self.app)
 
     def test_sending_while_busy_parks_nothing_unless_asked(self):
         self.assertIn('const parksWhileBusy = () => settings.whileBusy === "queue" || settings.whileBusy === "interject";', self.app)

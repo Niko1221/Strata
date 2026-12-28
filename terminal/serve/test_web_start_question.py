@@ -30,7 +30,7 @@ HARNESS = r"""
 const calls = [];                       // every request the page makes to its backend, in order
 const sends = [];                       // every time the page's send() runs
 const focus = [];
-const input = {value: "", style: {}, scrollHeight: 40, focus() { focus.push("input"); }};
+const input = {value: "", style: {}, scrollHeight: 40, focus() { focus.push("input"); }, addEventListener() {}};
 const page = {url: new URL(%(url)s), hash: ""};
 const location = {
   get search() { return page.url.search; },
@@ -39,7 +39,11 @@ const location = {
 };
 const history = {replaceState(_s, _t, url) { page.url = new URL(url, page.url); }};
 const innerHeight = 800;
-const $ = (id) => (id === "input" ? input : {focus() {}, set value(v) {}, get value() { return ""; }});
+const window = {visualViewport: null, addEventListener() {}};
+const document = {addEventListener() {}};
+const matchMedia = () => ({matches: false});
+function syncSend() {}
+const $ = (id) => (id === "input" ? input : {focus() {}, addEventListener() {}, set value(v) {}, get value() { return ""; }});
 // a credentialed backend: the saved API key and the MCP tools are what a send would use
 async function fetch(path, opts) { calls.push({path: String(path), method: (opts && opts.method) || "GET", auth: !!(opts && opts.headers && opts.headers.Authorization)}); return {ok: true, json: async () => ({})}; }
 const StrataI18n = {lang: "en", setLanguage: async () => {}};
@@ -81,9 +85,7 @@ class StartQuestion(unittest.TestCase):
     def setUpClass(cls):
         cls.src = APP.read_text(encoding="utf-8")
         cls.start = between(cls.src, "async function start() {", "\nstart();")
-        m = re.search(r"function autosize\(\)[^\n]*", cls.src)
-        assert m, "autosize() is gone"
-        cls.autosize = m.group(0)
+        cls.autosize = between(cls.src, "function autosize() {", "\n}\n") + "\n}\n"
 
     def run_page(self, url):
         js = HARNESS % {"url": json.dumps(url), "start": self.start, "autosize": self.autosize}

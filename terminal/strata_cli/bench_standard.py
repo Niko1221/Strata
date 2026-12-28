@@ -66,6 +66,52 @@ class CorpusError(ProfileError):
     pass
 
 
+_NON_QWEN_FAMILIES = (
+    ("nemochonk", "NemoChonk"),
+    ("inkling", "Inkling"),
+    ("ling-3.2", "Ling-3.2"),
+    ("ling32", "Ling-3.2"),
+    ("hy4", "Hy4-Flash"),
+    ("muse", "Muse"),
+    ("glimmer", "Muse"),
+)
+
+
+def _non_qwen_family(served_model: str | None, props: dict | None, plan: dict | None) -> str | None:
+    """#10520: identify non-Qwen families whose tokenizer counts the frozen protocol text differently from Qwen."""
+    cfg = (plan or {}).get("config") if isinstance(plan, dict) else None
+    hay = " ".join(str(x or "") for x in (
+        served_model,
+        (props or {}).get("model_path"),
+        (cfg or {}).get("arch") if isinstance(cfg, dict) else None,
+        (cfg or {}).get("model_name") if isinstance(cfg, dict) else None,
+    )).lower()
+    for needle, label in _NON_QWEN_FAMILIES:
+        if needle in hay:
+            return label
+    return None
+
+
+def _apply_family_length_tolerance(records: list[dict], extras: dict[str, dict], family: str | None) -> str | None:
+    """#10520: for non-Qwen families (e.g. NemoChonk Tekken v15), judge prompt length stability against the family's
+    own median per case_id instead of falsely marking the run nonconforming against Qwen's 4K/16K token targets."""
+    if not family:
+        return None
+    by_case: dict[str, list[int]] = {}
+    for r in records:
+        tok = (r.get("tokens") or {}).get("input_tokens")
+        if isinstance(tok, int) and tok > 0 and r.get("case_id"):
+            by_case.setdefault(r["case_id"], []).append(tok)
+    medians = {cid: statistics.median(vals) for cid, vals in by_case.items() if vals}
+    for r in records:
+        ex = extras.get(r["id"])
+        if not ex or not ex.get("length_outside_tolerance"):
+            continue
+        tok = (r.get("tokens") or {}).get("input_tokens")
+        med = medians.get(r.get("case_id") or "")
+        if isinstance(tok, int) and tok > 0 and med and abs(tok - med) <= LENGTH_TOLERANCE * med:
+            ex["length_outside_tolerance"] = False
+    return f"prompt token counts measured in {family} tokens (frozen protocol prompts are sized for Qwen)"
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -950,6 +996,7 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
     records = [collector.results[s["id"]][0] for s in selected_specs]
     evidence = [collector.results[s["id"]][1] for s in selected_specs]
     extras = {s["id"]: collector.results[s["id"]][2] for s in selected_specs}
+    tokenizer_note = _apply_family_length_tolerance(records, extras, _non_qwen_family(served_model, props, plan))
 
     for r in records:
         if r["phase"] == "performance" and extras[r["id"]]["unexpected_payload_reuse"]:
@@ -1014,7 +1061,8 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
                        "other_engine_options": other_options,
                        "request_checks": {rid: v for rid, v in extras.items()},
                        "optional_stage_skipped": skipped_optional,
-                       "api_key_sent": bool(target.key)}}
+                       "api_key_sent": bool(target.key),
+                       **({"tokenizer_note": tokenizer_note} if tokenizer_note else {})}}
     doc = facts.redact_document(doc, redact)      # results.json gets what the README and the other files get (#4484)
     if doc["run"]["optional_duration_s"] is None:
         why.add("/run/optional_duration_s", "the optional concurrency stage was not selected" if not optional_concurrency

@@ -13,6 +13,8 @@ import { DatabaseSync } from 'node:sqlite';
 const VECTOR_DIM = 256;
 const RRF_K = 60;
 const MAX_MEMORIES_PER_SCOPE = 500;
+const CONTENT_LIMIT = 4000;
+const TITLE_LIMIT = 160;
 const VALID_SCOPES = new Set(['workspace', 'global']);
 const VALID_KINDS = new Set(['convention', 'architecture', 'decision', 'bugfix', 'preference', 'fact']);
 
@@ -167,6 +169,17 @@ function verifyCitations(citedFiles, workspacePath) {
   return { stale: staleFiles.length > 0, staleFiles };
 }
 
+/**
+ * Renders a cognitive-memory store result (remember()) into the tool text the model receives:
+ * action, memory identity, and one line per truncated field. Facts only — behavioral
+ * guidance lives in AGENTS.md, not in this message.
+ */
+export function memoryToolResult(out) {
+  const truncationNotice = (out.discarded || []).map(t =>
+    `Memory ${t.field} exceeded char limit (${t.limit}), ${t.dropped} chars dropped.`).join('\n');
+  return { text: `${out.action === 'updated' ? 'Updated' : 'Saved'} memory [${out.memory.id}] (${out.memory.kind}, ${out.memory.scope}): ${out.memory.title}${truncationNotice ? `\n${truncationNotice}` : ''}` };
+}
+
 export function createCognitiveMemoryStore({ dataDir }) {
   const memoryDir = join(dataDir, 'memory');
   const dbPath = join(memoryDir, 'cognitive.db');
@@ -282,10 +295,15 @@ export function createCognitiveMemoryStore({ dataDir }) {
     citedFiles = [],
     source = 'tool',
   }) {
-    const cleanContent = String(content ?? '').trim().slice(0, 4000);
+    const trimmedContent = String(content ?? '').trim();
+    const cleanContent = trimmedContent.slice(0, CONTENT_LIMIT);
     if (!cleanContent) throw new Error('Memory content cannot be empty.');
     const { stmtCandidates, stmtUpdate, stmtDeleteFts, stmtInsertFts, stmtById, stmtInsert } = ensureDb();
-    const cleanTitle = String(title ?? cleanContent.split(/\r?\n/)[0] ?? 'Note').trim().slice(0, 160) || 'Note';
+    const rawTitle = String(title ?? cleanContent.split(/\r?\n/)[0] ?? 'Note').trim();
+    const cleanTitle = rawTitle.slice(0, TITLE_LIMIT) || 'Note';
+    const discarded = [];
+    if (trimmedContent.length > cleanContent.length) discarded.push({ field: 'content', limit: CONTENT_LIMIT, dropped: trimmedContent.length - cleanContent.length });
+    if (rawTitle.length > cleanTitle.length) discarded.push({ field: 'title', limit: TITLE_LIMIT, dropped: rawTitle.length - cleanTitle.length });
     const normScope = VALID_SCOPES.has(scope) ? scope : (workspacePath ? 'workspace' : 'global');
     const wsKey = normScope === 'workspace' ? normalizeWorkspaceKey(workspacePath) : '';
     const finalScope = normScope === 'workspace' && !wsKey ? 'global' : normScope;
@@ -300,16 +318,35 @@ export function createCognitiveMemoryStore({ dataDir }) {
     const vecBuf = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
     const now = new Date().toISOString();
 
-    // Deduplicate identical title or near-identical vector in the same scope+workspace
+    // Deduplicate identical title or near-identical vector in the same scope+workspace.
+    // Stored titles/content were truncated at save time, so a match that only holds after
+    // truncating the incoming value may be a different memory whose prefix happens to agree.
+    // Rather than silently overwriting it, refuse the save — unless the other dimension
+    // confirms it is genuinely the same memory (exact title, or identical content).
     const existing = stmtCandidates.all(wsKey).filter(r => r.scope === finalScope && r.workspace_key === wsKey);
     let duplicate = null;
+    let clobberRow = null;
+    let clobberBy = null;
     for (const row of existing) {
-      if (row.title.toLowerCase() === cleanTitle.toLowerCase()) { duplicate = row; break; }
       const rowVec = new Int8Array(row.embedding.buffer, row.embedding.byteOffset, Math.min(VECTOR_DIM, row.embedding.byteLength));
-      if (row.content.trim().toLowerCase() === cleanContent.toLowerCase() || (rowVec.length === VECTOR_DIM && cosineInt8(vec, rowVec) >= 0.94)) {
-        duplicate = row;
-        break;
+      const contentExact = trimmedContent.toLowerCase() === row.content.trim().toLowerCase();
+      if (row.title.toLowerCase() === cleanTitle.toLowerCase()) {
+        if (rawTitle.toLowerCase() === row.title.toLowerCase() || contentExact) { duplicate = row; break; }
+        if (!clobberRow) { clobberRow = row; clobberBy = 'title'; }
+        continue;
       }
+      if (contentExact) { duplicate = row; break; }
+      if (cleanContent.toLowerCase() === row.content.trim().toLowerCase()) {
+        if (!clobberRow) { clobberRow = row; clobberBy = 'content'; }
+        continue;
+      }
+      if (rowVec.length === VECTOR_DIM && cosineInt8(vec, rowVec) >= 0.94) { duplicate = row; break; }
+    }
+    if (!duplicate && clobberRow) {
+      const shown = clobberRow.title.length > 72 ? `${clobberRow.title.slice(0, 72)}…` : clobberRow.title;
+      throw new Error(clobberBy === 'title'
+        ? `Memory not saved: its title matches [${clobberRow.id}] ("${shown}") only after truncating to ${TITLE_LIMIT} characters, and the content differs, so saving would overwrite a different memory. Re-save with that memory's exact title to update it, or use a distinct title to save a new one.`
+        : `Memory not saved: its content matches [${clobberRow.id}] ("${shown}") in the first ${CONTENT_LIMIT} characters only, so saving would overwrite it. Re-save with that memory's exact title to update it, or change the content's opening to save a new one.`);
     }
 
     if (duplicate) {
@@ -317,7 +354,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
       stmtUpdate.run(normKind, cleanTitle, cleanContent, JSON.stringify(cleanTags), JSON.stringify(citations), mergedSource, vecBuf, now, duplicate.id);
       stmtDeleteFts.run(duplicate.id);
       stmtInsertFts.run(duplicate.id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
-      return { action: 'updated', memory: hydrateRow(stmtById.get(duplicate.id), workspacePath) };
+      return { action: 'updated', memory: hydrateRow(stmtById.get(duplicate.id), workspacePath), ...(discarded.length ? { discarded } : {}) };
     }
 
     const id = `mem_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -338,7 +375,7 @@ export function createCognitiveMemoryStore({ dataDir }) {
     );
     stmtInsertFts.run(id, cleanTitle, cleanContent, cleanTags.join(' '), normKind);
     enforceCap(finalScope, wsKey);
-    return { action: 'created', memory: hydrateRow(stmtById.get(id), workspacePath) };
+    return { action: 'created', memory: hydrateRow(stmtById.get(id), workspacePath), ...(discarded.length ? { discarded } : {}) };
   }
 
   function recall({ query = '', workspacePath = '', kind = null, limit = 6, touch = true } = {}) {
