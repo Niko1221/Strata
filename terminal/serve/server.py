@@ -370,7 +370,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             forced_call, images_of, literal_tags, mark_json_literals, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals, thinking_enabled, WRITTEN_CALLS,
                             continuation_of, CONTINUE_KEY)
-from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
+from serve.mcp import MAX_IMAGE_CHARS, MAX_RESULT_IMAGES, McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
@@ -7209,13 +7209,110 @@ class Service:
         finally:
             self.fifo.release()
 
-    def _note_unreadable_tool_images(self, messages, cancel=None, retained=None):
+    # A client that runs the MCP server itself (Chatbox, and the other clients built on the AI SDK) hands a tool's
+    # picture back as text: for a chat-completions upstream the SDK JSON-stringifies a `content` tool output, so the
+    # base64 of the picture lands inside the tool message.  Strata's byte-level tokenizer charges about one token per
+    # character of it, so one 2.2 MB photo is 3,117,060 characters and the same number of prompt tokens - a live
+    # conversation carrying one resized picture's base64 measured 144,795 prompt tokens, re-paid every turn because
+    # clients resend the whole history, and a request that size dies before it reaches the model.  A long enough
+    # base64 run in a tool's text that decodes to a picture therefore goes to the encoder as a picture and out of the
+    # text, the way serve/mcp.py's cache_images sends one on Strata's own MCP path: that path covers a picture
+    # arriving as an MCP image block (#2130), this one covers a picture the client has already flattened into the
+    # tool's text (#2343).  Neither ever handled this shape, so it closes a gap rather than undoing a regression.  The
+    # text keeps the line naming the picture, so the model still knows what it is looking at, and the caps are
+    # serve/mcp.py's MAX_RESULT_IMAGES and MAX_IMAGE_CHARS - the same two numbers both picture paths use.
+    BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{1024,}={0,2}")   # 1024 characters: a 32x32 PNG and everything bigger
+    # Both base64 alphabets are read: one "-" or "_" inside a payload would otherwise split the run into sub-1024
+    # fragments, leaving the picture in the text at its full cost with nothing logged to say why.  What a run is stays
+    # decided by the magic below, so the wider alphabet cannot turn ordinary text into a picture.
+    IMAGE_MAGICS = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"))
+    # A magic is read from the run's first 24 characters, which decode to 18 bytes: enough for every magic above and
+    # for RIFF....WEBP (bytes 0-3 and 8-11).  Nothing longer is decoded until the caps are checked: a body of
+    # CHUNKED_BODY_MAX (256 MiB) can carry 260 M base64 characters, and decoding one of those to learn it is over the
+    # cap costs exactly the memory the cap exists to keep away.
+    MAGIC_CHARS = 24
+    URL_SAFE_TO_STD = str.maketrans("-_", "+/")
+
+    @classmethod
+    def _picture_kind(cls, head: bytes) -> str | None:
+        """The picture type these leading bytes are, or None when they are not a picture.  The magic is checked rather
+        than any label a client sends, because a long base64 run may be anything a tool printed: a checksum, a font,
+        a zip.  Only magics ordinary text cannot reach are matched: a BMP's "BM" is 2 bytes and a GIF's "GIF87a" 6, and
+        a tool's text is full of ordinary base64 - the run of base64(b"BMW service log " + b"x" * 3000) reads as a
+        3,016-byte bitmap and the model loses its tool result (#2343).  A BMP or GIF a client sends as a real image
+        part is untouched: Vision.normalize passes both to the encoder, as it always did."""
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            return "image/webp"                             # the encoder converts it (needs Pillow)
+        for magic, mime in cls.IMAGE_MAGICS:
+            if head.startswith(magic):
+                return mime
+        return None
+
+    def _picture_omitted_reason(self) -> str:
+        """Why a picture found in a tool's text cannot go to the model, or "" when it can: no image encoder, or the
+        documented `mcp.image_results` switch off (resolve_image_results).  Off keeps the picture from the model only:
+        its base64 still leaves the text, so turning the feature off is never what costs a conversation its context."""
+        if not self.has_vision():
+            return "this server has no image encoder"
+        return "" if self.mcp is None or self.mcp.settings.get("image_results") is not False \
+            else "not shown to the model"
+
+    def _lift_pictures_from_tool_text(self, messages, fetched) -> int:
+        """`messages` in place: a tool message whose text hides a picture gets that picture as the prompt's image part
+        and, in place of its base64, the line naming it; -> how many pictures were taken.  Their bytes go into
+        `fetched` under the picture's `data:` URL, so one request decodes each picture once rather than once per
+        vision pass.  Only a tool's own text is read this way: a user who writes base64 into a message means the
+        characters, and a client that can send a picture as an image part already does."""
+        taken = 0
+        for m in messages:
+            text = m.get("content")
+            if m.get("role") != "tool" or not isinstance(text, str) or len(text) < 1024:
+                continue
+            if m.get(CONTINUE_KEY):
+                # continue_final_message renders this message's text as the start of the reply, where an image item has
+                # no place: adding one left the prompt's picture markers and the prompt's images disagreeing, which
+                # _prepare answers with "the prompt and its images do not match" (a 400).  Its base64 stays text.
+                continue
+            parts, pos, kept = [], 0, 0
+            for run in self.BASE64_RUN.finditer(text):
+                blob = run.group(0).translate(self.URL_SAFE_TO_STD)      # either alphabet in, one decoder used
+                mime = self._picture_kind(base64.b64decode(blob[:self.MAGIC_CHARS]))
+                if mime is None:
+                    continue                                            # a long run of ordinary text: leave it text
+                kept += 1
+                why = (f"is over the {MAX_IMAGE_CHARS:,} base64 characters one picture may carry"
+                       if len(blob) > MAX_IMAGE_CHARS else
+                       f"is past the {MAX_RESULT_IMAGES} pictures one result may carry" if kept > MAX_RESULT_IMAGES
+                       else self._picture_omitted_reason())
+                if why:                                                 # named in the text, and never decoded further
+                    size = len(blob) * 3 // 4                           # its size, without reading the whole run
+                    parts.append({"type": "text", "text": text[pos:run.start()]
+                                  + f"[image ({mime}, {size:,} bytes): {why}]"})
+                    pos = run.end()
+                    continue
+                try:
+                    data = base64.b64decode(blob + "=" * (-len(blob) % 4))
+                except ValueError:                                      # not base64 after all: ordinary text
+                    continue
+                parts.append({"type": "text", "text": text[pos:run.start()] + f"[image ({mime}, {len(data):,} bytes)]"})
+                pos = run.end()
+                source = f"data:{mime};base64,{blob}{'=' * (-len(blob) % 4)}"
+                parts.append({"type": "image", "source": source})
+                fetched[source] = data
+                taken += 1
+            if parts:
+                parts.append({"type": "text", "text": text[pos:]})
+                m["content"] = [p for p in parts if p["type"] == "image" or p["text"]]
+        return taken
+
+    def _note_unreadable_tool_images(self, messages, cancel=None, retained=None, fetched=None):
         """A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no
         image encoder, or the encoder refuses that picture - becomes a short note in its place instead of a 400.
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
         the conversation; a picture the user sends keeps the 400. During prepare(), retained files carry the
-        successful encodes forward to the prompt's image pass."""
-        fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
+        successful encodes forward to the prompt's image pass.  `fetched`: the bytes this request read already, from
+        _lift_pictures_from_tool_text, so a picture is decoded once per request rather than once per pass."""
+        fetched = {} if fetched is None else fetched   # a source's bytes, so prepare() reads each picture once
         for m in messages:
             content = m.get("content")
             if m.get("role") != "tool" or not isinstance(content, list):
@@ -7233,6 +7330,8 @@ class Service:
                             raise ValueError("offline mode cannot download an image URL")
                         if src.startswith(("http://", "https://")):
                             src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
+                        elif src in fetched:
+                            src = fetched[src]              # the lift decoded these bytes: they are not decoded again
                         if self.vision is not None:
                             with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
                                 if retained is not None and isinstance(self.vision, Vision):
@@ -7293,7 +7392,13 @@ class Service:
                         part["source"] = str(image)
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
-        fetched = self._note_unreadable_tool_images(messages, cancel, retained)
+        # The lift runs before the vision passes below, so a picture it found is one of the prompt's image items by
+        # then; `picture_bytes` carries its decoded bytes down to those passes (one decode per picture per request).
+        picture_bytes = {}
+        lifted = self._lift_pictures_from_tool_text(messages, picture_bytes)
+        if lifted:
+            print(f"[strata] {lifted} picture(s) a tool had left as base64 in its text went to the encoder", flush=True)
+        fetched = self._note_unreadable_tool_images(messages, cancel, retained, picture_bytes)
         self._restore_reasoning(messages, log=kwargs.get("enable_thinking") is not False)
         ids, closed = self._encode_prompt(messages, tools, kwargs)
         encoded_ids = ids
