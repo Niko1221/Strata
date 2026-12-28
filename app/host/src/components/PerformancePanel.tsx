@@ -15,6 +15,7 @@ import { engineTime } from '../lib/monitor-activity';
 import { isStale, staleMs } from '../lib/monitor-display';
 import { replyPerformance } from '../lib/reply-performance';
 import { replyComparison, replyTimeline } from '../lib/performance-insights';
+import type { LivePrefillInfo } from '../lib/live-prefill';
 import type { ChatMessage, MonitorState, Session } from '../lib/types';
 import '../styles/performance.css';
 
@@ -249,6 +250,23 @@ function activeContext(reply: ChatMessage) {
   return { used: reply.contextUsed ?? tokens, max: reply.contextMax ?? null };
 }
 
+export function displayInputTokens(
+  reply: Pick<ChatMessage, 'inputTokens' | 'streaming' | 'agentTurn' | 'usageSource' | 'contextUsed'>,
+  prefill: Pick<LivePrefillInfo, 'liveContext' | 'promptTokens'> | null | undefined,
+  earlier: boolean,
+): number | null | undefined {
+  if (!earlier && reply.streaming) {
+    if (prefill?.liveContext && prefill.promptTokens != null && prefill.promptTokens > 0) {
+      return prefill.promptTokens;
+    }
+    if (reply.agentTurn && reply.usageSource !== 'reported') {
+      return prefill?.promptTokens ?? reply.contextUsed ?? null;
+    }
+    return reply.inputTokens ?? prefill?.promptTokens ?? null;
+  }
+  return reply.inputTokens;
+}
+
 export function PerformancePanel({session, replyId, inline, pinned, onPin, onLatest, onClose}: Props) {
   const {last, status, m, attributed, remote, ready, now, prefill} = useChatReadout(session);
   const selected = replyId ? session?.messages.find(r => r.id === replyId && r.role === 'assistant') : undefined;
@@ -326,7 +344,7 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
         parts={earlier ? undefined : attributed?.context.parts}/>}
       {info && reply && session && <section className="perf-meta">
         {reply.model && <Row label="Model">{reply.model}</Row>}
-        <Row label="Input tokens">{count(reply.inputTokens ?? (!earlier && reply.streaming ? prefill?.promptTokens : null))}</Row>
+        <Row label="Input tokens">{count(displayInputTokens(reply, prefill, earlier))}</Row>
         {reply.tokens != null && reply.tokens > 0 && <Row label="Output tokens">{reply.usageSource === 'estimated' || (reply.streaming && estimate) ? '≈' : ''}{count(reply.tokens)}</Row>}
         <ReplyDetails reply={reply} info={info} now={now} messages={session.messages}/>
       </section>}

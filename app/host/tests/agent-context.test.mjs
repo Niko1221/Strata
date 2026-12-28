@@ -592,11 +592,13 @@ test('compaction shows in the chat: a status line while it runs and one plain li
   assert.equal(statuses.at(-1).code, 'compacting');
   assert.equal(statuses.at(-1).text, FIT_TEXT.summarizing);
   const done = projector.consume({ type: 'event', event: { type: 'compaction/end', data: { compactionId: 'c' } } });
-  assert.equal(done.length, 1);
+  assert.equal(done.length, 2);
   assert.equal(done[0].key, FIT_TEXT.summarizedWas);
   assert.deepEqual(done[0].values, [90]);
   assert.match(done[0].text, /^\n\nOlder messages were summarized to make room\. The chat was 90% full\.\n\n$/, 'the answer after it begins its own paragraph');
   assert.equal(done[0].own, true);
+  assert.deepEqual(done[1], { type: 'context', contextTokens: null, contextMax: 65536, compacted: true }, 'context occupancy resets immediately after compaction');
+  assert.equal(projector.contextTokens, null);
   // A summary that failed says nothing here (the turn's own error does), and an end with no start (an older log) says nothing.
   const failed = new TurnProjector({ window: 65536 });
   failed.consume({ type: 'event', event: { type: 'compaction/start', data: {} } });

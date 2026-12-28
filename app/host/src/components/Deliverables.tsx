@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { currentLanguage, tr } from '../lib/i18n';
-import { deliveryFolder, dirOf, fileAction, fileParts, fileSize, fileTypeLabel, previewOf, rawUrlOf, rootOf, type ActivityGroup, type Deliverable } from '../lib/deliverables';
+import { deliveryFolder, dirOf, fileAction, fileParts, fileSize, fileTypeLabel, mainResult, previewOf, rawUrlOf, rootOf, type ActivityGroup, type Deliverable } from '../lib/deliverables';
 import { useChatFolder } from '../lib/chat-folder';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { browserTabId, useBrowserView } from '../lib/browser-view';
@@ -88,9 +88,9 @@ export function EditedFiles({ files, sessionId, onPreview }: { files: Deliverabl
 }
 
 /** The files under a finished answer. */
-export function ResultFiles({ files, answer, sessionId, onPreview }: { files: Deliverable[]; answer: string; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
+export function ResultFiles({ files, answer, sessionId, onPreview, incomplete = false }: { files: Deliverable[]; answer: string; sessionId: string; onPreview: (a: PreviewArtifact) => void; incomplete?: boolean }) {
   return <div className="deliverables">{fileParts(files).map(part => part.compact
-    ? <FilesSummary key={part.files[0].status} files={part.files} answer={answer} sessionId={sessionId} onPreview={onPreview}/>
+    ? <FilesSummary key={part.files[0].status} files={part.files} answer={answer} sessionId={sessionId} onPreview={onPreview} incomplete={incomplete}/>
     : part.files.map(f => <FileCard key={f.path} file={f} sessionId={sessionId} onPreview={onPreview}/>))}</div>;
 }
 
@@ -98,7 +98,7 @@ export function ResultFiles({ files, answer, sessionId, onPreview }: { files: De
  * A run that made many files (379 after one stopped agent run) as one compact block instead of a card per file: where the result was delivered, the folder the
  * chat works in, and the count ("379 files") that opens the full list. The list is closed by default, scrolls inside the block, and every row is a button.
  */
-export function FilesSummary({ files, answer, sessionId, onPreview }: { files: Deliverable[]; answer: string; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
+export function FilesSummary({ files, answer, sessionId, onPreview, incomplete = false }: { files: Deliverable[]; answer: string; sessionId: string; onPreview: (a: PreviewArtifact) => void; incomplete?: boolean }) {
   const [open, setOpen] = useState(false), id = useId(), folder = useChatFolder(sessionId);
   const [query, setQuery] = useState(''), [pending, setPending] = useState<string | null>(null);
   const term = query.trim().toLowerCase();
@@ -110,13 +110,15 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
   });
   const delivery = useMemo(() => deliveryFolder(files, answer), [files, answer]);
   const deleted = files[0]?.status === 'deleted';   // a list of deleted files was delivered nowhere
+  const primary = useMemo(() => (!incomplete && !deleted ? mainResult(files, answer) : null), [files, answer, incomplete, deleted]);
   const rootPath = folder?.path ?? rootOf(files[0]), rootName = folder?.name ?? (rootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? '');
   const added = files.reduce((n, f) => n + f.added, 0), removed = files.reduce((n, f) => n + f.removed, 0);
   const openFolder = (path: string) => void fileAction.open(sessionId, path, 'app').catch(err => problem('The folder was not opened', err));
   const places: { key: string; label: string; name: string; full: string; open: string }[] = [];
-  if (delivery) places.push({ key: 'delivered', label: 'Delivered to', name: delivery, full: rootPath ? `${rootPath}/${delivery}` : delivery, open: delivery });
-  if (rootPath && !deleted) places.push({ key: 'working', label: delivery ? 'Working folder' : 'Delivered to', name: rootName, full: rootPath, open: rootPath });
-  return <section ref={list.root} className="fsum" aria-label={tr("Files")}>
+  const placeLabel = incomplete ? 'Saved in' : 'Delivered to';
+  if (delivery) places.push({ key: 'delivered', label: placeLabel, name: delivery, full: rootPath ? `${rootPath}/${delivery}` : delivery, open: delivery });
+  if (rootPath && !deleted) places.push({ key: 'working', label: delivery ? 'Working folder' : placeLabel, name: rootName, full: rootPath, open: rootPath });
+  return <>{primary ? <FileCard file={primary} sessionId={sessionId} onPreview={onPreview}/> : null}<section ref={list.root} className="fsum" aria-label={tr("Files")}>
     {places.length ? <ul className="fsum__places">{places.map(p => <li key={p.key}>
       <Icon name="folder" size={16}/><span className="fsum__label">{tr(p.label)}</span><button type="button" className="fsum__name fsum__link" title={p.full} aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{p.name}</button>
       <button type="button" className="fsum__open" aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{tr("Open")}</button>
@@ -145,7 +147,7 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
       </li>; })}
       {matches.length > list.end && <li>{list.more(matches.length)}</li>}
     </ul> : null}
-  </section>;
+  </section></>;
 }
 
 /**

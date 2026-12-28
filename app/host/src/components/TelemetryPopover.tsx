@@ -3,7 +3,7 @@ import { useRemoteHealth } from '../lib/remote-health';
 import { remoteReadiness } from '../lib/composer-model';
 import { chatInstance, instanceReady, localModelStatus, noModelNotice } from '../lib/no-model';
 import { statusWords, useLiveStatus } from '../lib/live-status';
-import { extractNativePrefill } from '../lib/live-prefill';
+import { extractNativePrefill, type LivePrefillInfo } from '../lib/live-prefill';
 import { tr } from '../lib/i18n';
 import { contextTokens } from '../lib/experience';
 import { chatMetrics, compactTokens, lastChatReply, matchesTurn } from '../lib/chat-metrics';
@@ -24,6 +24,21 @@ function currentWindow() {
 }
 const localStatus = () => localModelStatus(nativeState());
 const EMPTY_SESSIONS: readonly Session[] = [];
+
+export function applyPrefillToMetrics<T extends { promptSpeed: number | null; used: number | null; max: number | null | undefined; pct: number | null }>(
+  m: T,
+  prefill: Pick<LivePrefillInfo, 'kind' | 'tokPerSec' | 'contextUsed' | 'liveContext'> | null,
+): T {
+  if (!prefill || prefill.kind === 'queued') return m;
+  if (prefill.tokPerSec && prefill.tokPerSec > 0) {
+    m.promptSpeed = m.promptSpeed ?? prefill.tokPerSec;
+  }
+  if (prefill.contextUsed !== null && prefill.contextUsed > 0 && (prefill.liveContext || m.used === null)) {
+    m.used = prefill.contextUsed;
+    m.pct = m.max ? Math.min(100, 100 * m.used / m.max) : null;
+  }
+  return m;
+}
 
 export function useChatReadout(session: Session | null) {
   const loaded = useStore(s => !!s.library?.loaded);
@@ -52,15 +67,7 @@ export function useChatReadout(session: Session | null) {
   const max = (last ? last.remoteModel : remote) ? undefined : running || (configured ? contextTokens(configured) : undefined);
   const m = chatMetrics(session, attributed, max, now, false);
   const prefill = working ? extractNativePrefill(native, session, allSessions, now) : null;
-  if (prefill && prefill.kind !== 'queued') {
-    if (prefill.tokPerSec && prefill.tokPerSec > 0) {
-      m.promptSpeed = m.promptSpeed ?? prefill.tokPerSec;
-    }
-    if (prefill.contextUsed !== null && prefill.contextUsed > 0 && (m.used === null || prefill.contextUsed > m.used)) {
-      m.used = prefill.contextUsed;
-      m.pct = m.max ? Math.min(100, 100 * m.used / m.max) : null;
-    }
-  }
+  applyPrefillToMetrics(m, prefill);
   const health = observed?.health ?? 'selected';
   const ready = remote ? api === true && health === 'available' : local ? local === 'Model ready' : loaded;
   // The host may be reachable throughout an idle unload. Prefer actual

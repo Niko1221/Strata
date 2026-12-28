@@ -16,6 +16,8 @@ export interface LivePrefillInfo {
   promptTokens: number | null;
   generatedTokens: number | null;
   contextUsed: number | null;
+  /** True only when contextUsed comes from an active Serve slot's live prompt/generated counts (not cached/historical fallback). */
+  liveContext: boolean;
   sampledAt?: number;
 }
 
@@ -55,12 +57,22 @@ function rememberTurnPrefill(key: string, tokPerSec: number | null, promptTokens
   return next;
 }
 
-/** Clears cached per-turn prefill readings (primarily for unit tests). */
-export function clearTurnPrefillMemory() {
-  turnPrefillMemory.clear();
+/** Clears cached per-turn prefill readings (all turns when omitted, or one specific turn key). */
+export function clearTurnPrefillMemory(turnKey?: string) {
+  if (turnKey) turnPrefillMemory.delete(turnKey);
+  else turnPrefillMemory.clear();
 }
 
-export function extractInstancePrefill(instance: NativeInstance | undefined | null): Omit<LivePrefillInfo, 'kind'> & {
+/** Clears stale pre-compaction prompt/context memory for a turn while preserving observed prefill speed. */
+export function resetTurnPrefillContext(sessionId: string, replyId: string) {
+  const key = `${sessionId}:${replyId}`;
+  const prev = turnPrefillMemory.get(key);
+  if (!prev) return;
+  if (prev.tokPerSec === null) turnPrefillMemory.delete(key);
+  else turnPrefillMemory.set(key, { tokPerSec: prev.tokPerSec, promptTokens: null, reused: null, updatedAt: prev.updatedAt });
+}
+
+export function extractInstancePrefill(instance: NativeInstance | undefined | null): Omit<LivePrefillInfo, 'kind' | 'liveContext'> & {
   state: 'reading' | 'queued' | 'busy' | 'idle';
   runningCount: number;
   outsideSlots: number;
@@ -166,14 +178,18 @@ export function extractNativePrefill(
   const info = extractInstancePrefill(instance);
   const turnKey = `${session.id}:${reply.id}`;
   const myStartedAt = Date.parse(reply.at) || now;
+  const isMultiStep = !!(reply.agentTurn || reply.tools?.length);
 
   if (!info || (info.sampledAt && now - info.sampledAt >= 15_000)) {
     const cached = turnPrefillMemory.get(turnKey);
     const reqFallback = activeTurnRequestStats(instance, myStartedAt);
     const tokPerSec = cached?.tokPerSec ?? reqFallback.tokPerSec;
-    const promptTokens = cached?.promptTokens ?? reqFallback.promptTokens;
-    const generated = nonNegNum(reply.tokens);
-    const contextUsed = promptTokens !== null ? promptTokens + (generated ?? 0) : null;
+    const useHistoricalContext = !isMultiStep && reply.contextUsed == null;
+    const promptTokens = cached?.promptTokens ?? (useHistoricalContext ? reqFallback.promptTokens : null);
+    const generated = isMultiStep ? null : nonNegNum(reply.tokens);
+    const contextUsed = useHistoricalContext && promptTokens !== null
+      ? promptTokens + (generated ?? 0)
+      : null;
     if (tokPerSec === null && contextUsed === null) return null;
     return {
       kind: 'busy',
@@ -187,6 +203,7 @@ export function extractNativePrefill(
       promptTokens,
       generatedTokens: generated,
       contextUsed,
+      liveContext: false,
       sampledAt: cached?.updatedAt,
     };
   }
@@ -231,6 +248,7 @@ export function extractNativePrefill(
       promptTokens: null,
       generatedTokens: null,
       contextUsed: null,
+      liveContext: false,
       sampledAt: info.sampledAt,
     };
   }
@@ -238,23 +256,29 @@ export function extractNativePrefill(
   const ownsLiveMetrics = !queuedBehindOther && (info.state === 'reading' || (!hasEarlierStreamingLocal && info.runningCount <= 1));
   const livePrompt = ownsLiveMetrics ? info.promptTokens : null;
   const liveTokPerSec = ownsLiveMetrics ? info.tokPerSec : null;
-  const reqFallback = ownsLiveMetrics && (liveTokPerSec === null || livePrompt === null)
+  const reqFallback = ownsLiveMetrics && (liveTokPerSec === null || (!isMultiStep && livePrompt === null))
     ? activeTurnRequestStats(instance, myStartedAt)
     : { tokPerSec: null, promptTokens: null };
   const remembered = rememberTurnPrefill(
     turnKey,
     liveTokPerSec ?? reqFallback.tokPerSec,
-    livePrompt ?? reqFallback.promptTokens,
+    livePrompt ?? (isMultiStep ? null : reqFallback.promptTokens),
     ownsLiveMetrics ? info.reused : null,
     now,
   );
+  const hasLiveContext = livePrompt !== null;
   const promptTokens = livePrompt ?? remembered.promptTokens;
   const generatedTokens = ownsLiveMetrics
-    ? (info.generatedTokens !== null || nonNegNum(reply.tokens) !== null
-      ? Math.max(info.generatedTokens ?? 0, nonNegNum(reply.tokens) ?? 0)
-      : null)
-    : nonNegNum(reply.tokens);
-  const contextUsed = promptTokens !== null ? promptTokens + (generatedTokens ?? 0) : null;
+    ? (info.generatedTokens !== null
+      ? info.generatedTokens
+      : (isMultiStep ? 0 : nonNegNum(reply.tokens)))
+    : (isMultiStep ? null : nonNegNum(reply.tokens));
+  const contextUsed = hasLiveContext
+    ? livePrompt + (generatedTokens ?? 0)
+    : (!isMultiStep && reply.contextUsed == null && promptTokens !== null
+      ? promptTokens + (generatedTokens ?? 0)
+      : null);
+  const liveContext = hasLiveContext && contextUsed !== null;
   const tokPerSec = liveTokPerSec ?? remembered.tokPerSec;
 
   if (info.state === 'reading') {
@@ -270,6 +294,7 @@ export function extractNativePrefill(
       promptTokens,
       generatedTokens,
       contextUsed,
+      liveContext,
       sampledAt: info.sampledAt,
     };
   }
@@ -286,6 +311,7 @@ export function extractNativePrefill(
     promptTokens,
     generatedTokens,
     contextUsed,
+    liveContext,
     sampledAt: info.sampledAt,
   };
 }

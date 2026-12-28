@@ -203,5 +203,6 @@
  "apprev422": "Checking",
  "apprev423": "Checked",
  "apprev501": "Thinking · {0}",
- "apprev502": "Choose a local or cloud model"
+ "apprev502": "Choose a local or cloud model",
+ "apprev601": "Saved in"
 }

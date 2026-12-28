@@ -203,5 +203,6 @@
  "apprev422": "Prüft",
  "apprev423": "Überprüft",
  "apprev501": "Denkt nach · {0}",
- "apprev502": "Lokales oder Cloud-Modell wählen"
+ "apprev502": "Lokales oder Cloud-Modell wählen",
+ "apprev601": "Gespeichert in"
 }

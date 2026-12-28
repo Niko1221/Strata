@@ -19,6 +19,7 @@ import { LOOP_USAGE, parseLoop, type LoopCommand } from './loop';
 import { LoopScheduler, type LoopFiles } from './loop-runner';
 import { lockLoop, lockedLoops } from './loop-locks';
 import { applyStatusFrame, clearStatus, statusOf } from './live-status';
+import { resetTurnPrefillContext } from './live-prefill';
 import { replyOutcome } from '../../server/reply-outcome.mjs';
 import { isProgressiveActivityUpdate } from './work-log';
 import { approvalNeeded, questionAsked, showNotice, windowInFront, workFinished } from './attention';
@@ -3661,9 +3662,20 @@ export async function sendMessage(text: string, options: {
             return next;
           });
         } else if (type === 'context') {
-          // After each model request of an agent turn: the meter follows the turn instead of waiting for its end.
-          const used = Number(frame.contextTokens), max = Number(frame.contextMax);
-          if (Number.isFinite(used) && used > 0) patchAssistant((m) => ({ ...m, contextUsed: used, ...(Number.isFinite(max) && max > 0 ? { contextMax: max } : {}) }));
+          // After each model request or compaction of an agent turn: the meter follows the turn instead of waiting for its end.
+          const used = frame.contextTokens === null || frame.contextTokens === undefined ? NaN : Number(frame.contextTokens);
+          const max = Number(frame.contextMax);
+          const maxPatch = Number.isFinite(max) && max > 0 ? { contextMax: max } : {};
+          if (frame.compacted === true) {
+            resetTurnPrefillContext(sessionId, assistantId);
+            if (Number.isFinite(used) && used > 0) {
+              patchAssistant((m) => ({ ...m, contextUsed: used, ...maxPatch }));
+            } else {
+              patchAssistant((m) => ({ ...m, contextUsed: undefined, ...maxPatch }));
+            }
+          } else if (Number.isFinite(used) && used > 0) {
+            patchAssistant((m) => ({ ...m, contextUsed: used, ...maxPatch }));
+          }
         } else if (type === 'error') {
           terminal = true;
           if (frame.stopAsked === true) turn.stopping = true;   // in another window

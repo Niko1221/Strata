@@ -269,6 +269,7 @@ export class TurnProjector {
     this.catchUp = catchUp;
     this.window = Number(window) || 0;   // the model's window, for the line that says the chat was summarised
     this.summarizing = false;
+    this.compactionSummaryTokens = null;
     this.policy = policy;
     this.byPolicy = new Set();       // callIds the approval policy rejected without asking
     this.tools = new Map();          // callId -> { card, calledAt }
@@ -571,8 +572,22 @@ export class TurnProjector {
       }
       case 'compaction/start':
         this.summarizing = true;
+        this.compactionSummaryTokens = null;
         this.#status({ phase: 'compacting', code: 'compacting', text: FIT_TEXT.summarizing, key: FIT_TEXT.summarizing, values: [] });
         break;
+      case 'compaction/summary': {
+        if (!this.summarizing) break;
+        const outTok = Number(d.usage?.outputTokens);
+        if (Number.isSafeInteger(outTok) && outTok > 0) {
+          this.compactionSummaryTokens = outTok;
+        } else {
+          const text = typeof d.summary === 'string' ? d.summary
+            : typeof d.text === 'string' ? d.text
+            : Array.isArray(d.content) ? d.content.map(p => (typeof p?.text === 'string' ? p.text : '')).join('') : '';
+          if (text.trim()) this.compactionSummaryTokens = Math.max(1, Math.ceil(text.length / 4));
+        }
+        break;
+      }
       case 'compaction/end':
         if (!this.summarizing) break;
         this.summarizing = false;
@@ -581,7 +596,16 @@ export class TurnProjector {
           const before = this.window > 0 && this.contextTokens ? Math.min(100, Math.round(100 * this.contextTokens / this.window)) : null;
           const text = before === null ? FIT_TEXT.summarizedShort : FIT_TEXT.summarizedWas;
           const values = before === null ? [] : [before];
+          const explicitPost = Number(d.postTokens);
+          const postTokens = Number.isSafeInteger(explicitPost) && explicitPost > 0 ? explicitPost
+            : Number.isSafeInteger(this.compactionSummaryTokens) && this.compactionSummaryTokens > 0 ? this.compactionSummaryTokens
+            : null;
+          this.compactionSummaryTokens = null;
+          this.contextTokens = postTokens;
           out.push({ type: 'delta', own: true, text: '\n\n' + fill(text, values) + '\n\n', key: text, values, noteReason: 'compacted' });
+          out.push({ type: 'context', contextTokens: this.contextTokens, contextMax: this.window || undefined, compacted: true });
+        } else {
+          this.compactionSummaryTokens = null;
         }
         break;
       case 'turn/start':

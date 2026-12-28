@@ -1619,6 +1619,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     const recoverable = !!(m.interrupted || m.stopped);
     const toolRows = m.tools?.filter(t => t.state !== 'proposed' && (t.name !== 'todo_write' || t.state === 'error') && shownToolCard(t, grouped, hideFailedTools)) ?? [];
     const hasStage = !!stageSummary && !planCard && !m.timeSkipId;
+    const outsideStageTool = (t: ToolCall) => !hasStage || (!!m.streaming && (t.state === 'denied' || !!t.background));
     const lastBlockIsText = grouped && m.blocks?.at(-1)?.kind === 'text';
     // Keep one consistent block partitioning across live streaming and completion so intermediate steps
     // stay inside StageChecklist instead of flashing open in the bubble and suddenly disappearing on done.
@@ -1654,9 +1655,9 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
           finishedDurationMs={!m.streaming ? (m.durationMs ?? workLog?.totalDurationMs) : undefined}>
           {stagePriorBlocks.length > 0 && stagePriorBlocks.map(renderBlock)}
           {split > 0 && <Markdown text={m.content.slice(0, split)} onOpenLink={onOpenLink} imageSession={activeSession}/>}
-          {toolRows.filter(t => t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background).map(t => <ToolCard key={t.id} tool={t}/>)}
+          {toolRows.filter(t => !outsideStageTool(t) && (t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background)).map(t => <ToolCard key={t.id} tool={t}/>)}
         </StageChecklist>}
-      {toolRows.filter(t => !hasStage || (m.streaming && (t.state === 'error' || t.state === 'denied' || t.background)))
+      {toolRows.filter(outsideStageTool)
         .map(t => <ToolCard key={t.id} tool={t}/>)}
 
       {!(m.timeSkipId && timeSkipReal && !timeSkipDone) && (planCard || recoverable || !!m.error || hasWorkLogRow || hasVisibleBlocks || hasVisibleMarkdown || !!m.drafts?.length) ? <div className="st-bubble">
@@ -1691,7 +1692,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
           </div>)}
       </details>}
       {m.skills?.length && !m.streaming ? <SkillsUsed skills={m.skills}/> : null}
-      {m.deliverables?.length && !m.timeSkipId && !(m.streaming && m.drafts?.length) ? <ResultFiles files={m.deliverables} answer={m.content} sessionId={sessionId} onPreview={onPreview}/> : null}
+      {!m.streaming && m.deliverables?.length && !m.timeSkipId ? <ResultFiles files={m.deliverables} answer={m.content} sessionId={sessionId} onPreview={onPreview} incomplete={recoverable || !!m.error}/> : null}
       {m.streaming && !waiting && !hasStage && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length} hasLiveWork={!!m.reasoning || !!m.tools?.length || !!m.deliverables?.length}/> : null}
       {m.streaming && !waiting && hasStage && !stageSummary.activeTitle && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length} hasActiveStage={false} hasLiveWork/> : null}
 
