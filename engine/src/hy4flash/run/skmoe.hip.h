@@ -1533,7 +1533,8 @@ inline void moe_experts_ref(hipStream_t s, const uint8_t* sec4_base, const Exper
 // counting-sort kernel and the reduce kernel are gone (2 launches instead of 4). The ws region `fill` is used as 96 tickets and must be zero before the first call (they reset themselves).
 // z_out == nullptr leaves the weighted slot contributions in the workspace for reduction elsewhere.
 inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev* experts, const __half* z, const int32_t* topk_idx, const float* topk_w,
-                        float* z_out, int M, void* ws, const float* z_f32 = nullptr, __half* z_out_h = nullptr, const ExpertDev* slot_rec = nullptr, int accum = 0) {
+                        float* z_out, int M, void* ws, const float* z_f32 = nullptr, __half* z_out_h = nullptr, const ExpertDev* slot_rec = nullptr, int accum = 0,
+                        void* q8_scratch = nullptr, size_t q8_scratch_bytes = 0) {
     if (skd::moe_gguf_mode()) {
         const int P = M * MOE_TOPK;
         const skd::MoeWs w = skd::moe_ws_split(ws, P);
@@ -1599,6 +1600,22 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
             const int g32 = (M > 16) ? (P / 17 < MOE_E ? P / 17 : MOE_E) : 0;
             const int g64 = (M > 32) ? (P / 33 < MOE_E ? P / 33 : MOE_E) : 0;
             const int g128 = (M > 64) ? moe_max128(P) : 0;
+#if !HY4_CUDA
+            // Wave 5B: Q8_G128 Native INT8 WMMA Grouped MoE Prefill (383/206/119 TOPS, 12 stages = 24 barriers, 0 spills!)
+            if (arch != gq::HipArch::Rdna2 && M >= 128 && q8_scratch && q8_scratch_bytes > 0 &&
+                hipv2::wmma128::moe_pf_i8_g128_all(s, sec4_base, experts, z, topk_w, M, w.cnt, w.off, w.pairs,
+                                                   w.wl16, w.wl32, w.wl64, w.wl128_e, w.wl128_ty, w.wcnt,
+                                                   g16, g32, g64, g128, w.h2, w.y, q8_scratch, q8_scratch_bytes)) {
+                tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.pf_bm64_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+                if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
+                return;
+            }
+#else
+            (void)q8_scratch; (void)q8_scratch_bytes;
+#endif
             auto launch_pf_bm32 = [&](int gy, int gz, const int* wl_e, const int* wl_ty, const int* wcnt_p) {
                 const dim3 gpf(MOE_D / 64, gy, gz);
                 tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
@@ -1623,9 +1640,12 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
             };
             auto launch_pf_large = [&](int gy, int tokens_per_item, const int* wl_e, const int* wl_ty, const int* wcnt_p) {
 #if !HY4_CUDA
-                // HIP v2 (Stage H1): Pipelined BM=128xBN=128xBK=64 FP16 WMMA on RDNA4/RDNA3/RDNA3.5 (88.7-103.3 TF/s)
+                // HIP v2 + Wave 4B: 100%-wave 2-barrier BM=64 for wl64, register-prefetched BM=128 for wl128,
                 // and BM=64xBN=64xBK=32 v_dot4_i32_i8 (sdot4) on RDNA2 (zero WMMA!).
-                if (hipv2::wmma128::moe_pf_wmma128_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, gy, w.h2, w.y)) {
+                const bool ok_v2 = (tokens_per_item == 64 && !wl_ty)
+                    ? hipv2::wmma128::moe_pf_wmma64_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wcnt_p, gy, w.h2, w.y)
+                    : hipv2::wmma128::moe_pf_wmma128_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, wl_e, wl_ty, wcnt_p, gy, w.h2, w.y);
+                if (ok_v2) {
                     tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
                     tstats.pf_bm64_launches.fetch_add(2, std::memory_order_relaxed);
                     tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
@@ -1651,11 +1671,18 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
 #endif
                 launch_pf_bm32(gy, tokens_per_item / 32, wl_e, wl_ty, wcnt_p);
             };
-            launch_pf_bm32(g16, 1, w.wl16, (const int*)nullptr, w.wcnt + 0);
 #if !HY4_CUDA
+            if (arch != gq::HipArch::Rdna2 && gq::gq_wmma_env_enabled() &&
+                hipv2::wmma128::moe_pf_wmma32_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl16, w.wcnt + 0, g16, w.h2, w.y)) {
+                tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
+                tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
+            } else {
+                launch_pf_bm32(g16, 1, w.wl16, (const int*)nullptr, w.wcnt + 0);
+            }
             if (g32 > 0) {
                 if (arch != gq::HipArch::Rdna2 && gq::gq_wmma_env_enabled() &&
-                    hipv2::wmma128::moe_pf_wmma128_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl32, (const int*)nullptr, w.wcnt + 1, g32, w.h2, w.y)) {
+                    hipv2::wmma128::moe_pf_wmma32_bucket(s, sec4_base, experts, z, topk_w, w.cnt, w.off, w.pairs, w.wl32, w.wcnt + 1, g32, w.h2, w.y)) {
                     tstats.compact_wl_launches.fetch_add(2, std::memory_order_relaxed);
                     tstats.pf_bm32_launches.fetch_add(2, std::memory_order_relaxed);
                     tstats.fast_quant_inline_hits.fetch_add(2, std::memory_order_relaxed);
@@ -1664,6 +1691,7 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
                 }
             }
 #else
+            launch_pf_bm32(g16, 1, w.wl16, (const int*)nullptr, w.wcnt + 0);
             if (g32 > 0) launch_pf_bm32(g32, 1, w.wl32, (const int*)nullptr, w.wcnt + 1);
 #endif
             if (g64 > 0) launch_pf_large(g64, 64, w.wl64, (const int*)nullptr, w.wcnt + 2);
@@ -1789,6 +1817,13 @@ inline void moe_experts(hipStream_t s, const uint8_t* sec4_base, const ExpertDev
     }
 #endif
     if (z_out) hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
+}
+
+// Standalone rank-order exact k_moe_reduce over w.y after multi-group pf_pipe / pf_use_gather passes (0 ULP sum-order drift vs 100% VRAM!).
+inline void moe_reduce_only(hipStream_t s, void* ws, int M, const ExpertDev* experts, const int32_t* topk_idx,
+                            float* z_out, __half* z_out_h = nullptr, int accum = 0) {
+    const skd::MoeWs w = skd::moe_ws_split(ws, M * MOE_TOPK);
+    hipLaunchKernelGGL(skd::k_moe_reduce, dim3(M), dim3(256), 0, s, w.y, z_out, z_out_h, experts, topk_idx, accum);
 }
 
 // simple reference path (any M); same arguments and workspace

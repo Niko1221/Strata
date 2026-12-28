@@ -951,10 +951,10 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
             const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.85 - vis_extra;
             const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.65 - vis_extra;
 #else
-            const double os_tot_res = std::max(3.5, 0.06 * lim_gb);
-            const double os_avail_res = std::max(2.2, 0.04 * lim_gb);
-            const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.65 - vis_extra;
-            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.50 - vis_extra;
+            const double os_tot_res = std::max(5.5, 0.11 * lim_gb);
+            const double os_avail_res = std::max(4.5, 0.08 * lim_gb);
+            const double by_total = lim_gb - os_tot_res - need - engram_gb - 1.15 - vis_extra;
+            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.85 - vis_extra;
 #endif
             ram_budget_gb = std::max(0.0, (avail_gb > 0.5) ? std::min(by_total, by_avail) : by_total);
         }
@@ -1113,8 +1113,13 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
     if (ng == 1 && cpu_mode && !uma_pool && vram_budget > 0 && !getenv("HY4_VCACHE_FRAC")) {
         const double kv_delta_gb = getenv("HY4_KV_GROW_DELTA_GB") ? std::max(0.0, atof(getenv("HY4_KV_GROW_DELTA_GB"))) : 0.0;
         if (kv_delta_gb > 0.05) {
-            const double need_frac = std::min(0.95, (kv_delta_gb * 1e9) / (double)vram_budget);
+            // Reserve full elastic KV growth + single-layer kv_grow_to double-buffer + allocator headroom in evictable vcache.
+            // On tight <= 16 GB cards (e.g. RX 6700 XT 12 GB Q3_K_S at 128K), never lock non-evictable static VRAM experts
+            // ahead of 128K elastic KV headroom so kv_grow_to stays cleanly in VRAM (fixes >73K freeze).
+            const double need_evict_gb = kv_delta_gb + 1.0;
+            const double need_frac = std::min(1.0, (need_evict_gb * 1e9) / (double)vram_budget);
             if (dyn_frac < need_frac) dyn_frac = need_frac;
+            if (vram_budget <= (6ull << 30)) dyn_frac = 1.0;
         }
     }
     dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
@@ -1411,6 +1416,7 @@ inline bool load_experts_tiered(GpuModel& g, const std::string& path, size_t vra
         th.emplace_back([&]() {
             AlignedFile f;
             if (!f.open(path, false)) { failed = 1; return; }
+            f.set_drop_cache(true);
             void* stg = nullptr;
             HCK(hipSetDevice(g.primary_gpu));
             HCK(hipHostMalloc(&stg, 8u << 20, hipHostMallocDefault));
@@ -1530,10 +1536,10 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
             const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.85 - vis_extra;
             const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.65 - vis_extra;
 #else
-            const double os_tot_res = std::max(3.5, 0.06 * lim_gb);
-            const double os_avail_res = std::max(2.2, 0.04 * lim_gb);
-            const double by_total = lim_gb - os_tot_res - need - engram_gb - 0.65 - vis_extra;
-            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.50 - vis_extra;
+            const double os_tot_res = std::max(5.5, 0.11 * lim_gb);
+            const double os_avail_res = std::max(4.5, 0.08 * lim_gb);
+            const double by_total = lim_gb - os_tot_res - need - engram_gb - 1.15 - vis_extra;
+            const double by_avail = avail_gb - os_avail_res - need - engram_gb - 0.85 - vis_extra;
 #endif
             ram_budget_gb = std::max(0.0, (avail_gb > 0.5) ? std::min(by_total, by_avail) : by_total);
         }
@@ -1642,8 +1648,13 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
     if (ng == 1 && cpu_mode && !uma_pool && vram_budget > 0 && !getenv("HY4_VCACHE_FRAC")) {
         const double kv_delta_gb = getenv("HY4_KV_GROW_DELTA_GB") ? std::max(0.0, atof(getenv("HY4_KV_GROW_DELTA_GB"))) : 0.0;
         if (kv_delta_gb > 0.05) {
-            const double need_frac = std::min(0.95, (kv_delta_gb * 1e9) / (double)vram_budget);
+            // Reserve full elastic KV growth + single-layer kv_grow_to double-buffer + allocator headroom in evictable vcache.
+            // On tight <= 16 GB cards (e.g. RX 6700 XT 12 GB Q3_K_S at 128K), never lock non-evictable static VRAM experts
+            // ahead of 128K elastic KV headroom so kv_grow_to stays cleanly in VRAM (fixes >73K freeze).
+            const double need_evict_gb = kv_delta_gb + 1.0;
+            const double need_frac = std::min(1.0, (need_evict_gb * 1e9) / (double)vram_budget);
             if (dyn_frac < need_frac) dyn_frac = need_frac;
+            if (vram_budget <= (6ull << 30)) dyn_frac = 1.0;
         }
     }
     dyn_frac = uma_dyn_frac(uma_pool, dyn_frac, vram_budget, dedicated_bytes);
@@ -1925,6 +1936,7 @@ inline bool load_experts_tiered_gguf(GpuModel& g, const std::string& path, size_
         th.emplace_back([&]() {
             AlignedFile f;
             if (!f.open(path, false)) { failed = 1; return; }
+            f.set_drop_cache(true);
             void* stg = nullptr;
             HCK(hipSetDevice(g.primary_gpu));
             HCK(hipHostMalloc(&stg, std::max<size_t>(8u << 20, max_body_sz), hipHostMallocDefault));

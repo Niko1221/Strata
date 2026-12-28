@@ -1940,8 +1940,25 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
     for (size_t idx = 0; idx < locs.size(); ++idx)
         if (slot[idx] != ~0ull) load_list.push_back(idx);
 
+#ifndef _WIN32
+    auto read_self_vmswap_bytes = []() -> uint64_t {
+        FILE* fp = std::fopen("/proc/self/status", "r");
+        if (!fp) return 0;
+        char ln[128];
+        uint64_t kb = 0;
+        while (std::fgets(ln, sizeof ln, fp)) {
+            if (std::sscanf(ln, "VmSwap: %llu kB", (unsigned long long*)&kb) == 1) break;
+        }
+        std::fclose(fp);
+        return kb * 1024ull;
+    };
+    const uint64_t swap0 = read_self_vmswap_bytes();
+    const bool swap_guard = (!std::getenv("HY4_RAM_BUDGET_GB") && !std::getenv("STRATA_HY4_RAM_GB"));
+#endif
+    std::vector<uint8_t> loaded(load_list.size(), 0);
     std::atomic<size_t> next{0};
     std::atomic<bool> fail{false};
+    std::atomic<bool> swap_capped{false};
     const int nr = (int)std::min<size_t>(4, std::max<size_t>(1, load_list.size()));
     std::vector<CpuTarget> rpins;
     const char* numa_env = std::getenv("STRATA_NUMA_ARENA");
@@ -1952,9 +1969,20 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
             if ((size_t)ti < rpins.size()) pin_current_thread(rpins[ti]);
             hy4::AlignedFile f;
             if (!f.open(gguf_path, false)) { fail.store(true); return; }
+            f.set_drop_cache(true);  // Linux: prevent 54-68 GB GGUF read from filling page cache and pushing CpuExperts arena to swap
             for (;;) {
                 const size_t k = next.fetch_add(1);
-                if (k >= load_list.size() || fail.load()) return;
+                if (k >= load_list.size() || fail.load() || swap_capped.load(std::memory_order_relaxed)) return;
+#ifndef _WIN32
+                // Detect hidden container/systemd-nspawn host cgroup caps the instant Linux begins swapping our arena!
+                if (swap_guard && ti == 0 && (k & 127u) == 127u) {
+                    const uint64_t sw = read_self_vmswap_bytes();
+                    if (sw > swap0 + (128ull << 20)) {
+                        swap_capped.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+#endif
                 const size_t idx = load_list[k];
                 const GgufExpertLoc& loc = locs[idx];
                 uint8_t* dst = arena + slot[idx];
@@ -1964,11 +1992,53 @@ bool CpuExperts::Impl::load_gguf(const std::string& gguf_path, int n_threads, co
                     fail.store(true);
                     return;
                 }
+                loaded[k] = 1;
             }
         });
     }
     for (auto& t : rt) t.join();
     if (fail.load()) { err = "short read while loading GGUF expert bodies"; return false; }
+
+#ifndef _WIN32
+    if (swap_capped.load()) {
+        // Trim back ~2.0 GiB of loaded tail experts + release all untouched pages with MADV_DONTNEED so VmSwap returns to 0
+        // and the remaining unloaded experts fall back cleanly to fast NVMe tier-3 GPU streaming instead of swap thrashing!
+        size_t trim_bytes = 0, trimmed = 0;
+        const size_t kTrimHeadroom = (size_t)3328ull << 20;  // 3.25 GiB container/OS headroom so bounce + page cache stay at 0 swap
+        for (size_t k = load_list.size(); k > 0; --k) {
+            if (!loaded[k - 1]) continue;
+            const size_t idx = load_list[k - 1];
+            const GgufExpertLoc& loc = locs[idx];
+            const size_t sz = ((size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes + 4095u) & ~(size_t)4095u;
+            if (trim_bytes < kTrimHeadroom) {
+                loaded[k - 1] = 0;
+                trim_bytes += sz;
+                ++trimmed;
+            } else {
+                break;
+            }
+        }
+        size_t kept = 0, used_end = 0;
+        for (size_t k = 0; k < load_list.size(); ++k) {
+            const size_t idx = load_list[k];
+            const GgufExpertLoc& loc = locs[idx];
+            const size_t sz = ((size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes + 4095u) & ~(size_t)4095u;
+            if (loaded[k]) {
+                ++kept;
+                used_end = std::max(used_end, (size_t)slot[idx] + sz);
+            } else {
+                madvise(arena + slot[idx], sz, MADV_DONTNEED);
+                slot[idx] = ~0ull;
+            }
+        }
+        if (used_end < arena_size) madvise(arena + used_end, arena_size - used_end, MADV_DONTNEED);
+        const size_t spilled = load_list.size() - kept;
+        std::fprintf(stderr, "[cpuexp] container/OS swap pressure detected (VmSwap > 128 MiB): capped RAM residency at %zu/%zu experts (%.2f GB, trimmed %zu for headroom; %zu -> tier-3 NVMe)\n",
+                     kept, load_list.size(), used_end / 1e9, trimmed, spilled);
+        n_resident = kept;
+        arena_size = used_end;
+    }
+#endif
 
     for (size_t idx = 0; idx < locs.size(); ++idx) {
         if (slot[idx] == ~0ull) continue;

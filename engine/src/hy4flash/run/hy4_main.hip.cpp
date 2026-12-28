@@ -989,25 +989,43 @@ int main(int argc, char** argv) {
     std::vector<float> hl;
     int last_p0 = 0, last_T = 0;
     while (done < T0) {
-        int T = std::min(r.Tc, T0 - done);
-        if (!r.forward_chunk(tok.data(), done, T, err)) {
-            fprintf(stderr, "forward: %s\n", err.c_str());
-            return 1;
+        const int rem = T0 - done;
+        const bool use_sc = r.can_superchunk_lm(rem) && (!all_logits || (done == 0 && rem <= 8192));
+        int T = use_sc ? r.pick_superchunk_T(rem) : std::min(r.Tc, rem);
+        const bool ran_sc = use_sc && T > r.Tc;
+        int last_T_mb = T;
+        if (ran_sc) {
+            if (!r.forward_superchunk_lm(tok.data(), done, T, last_T_mb, err)) {
+                fprintf(stderr, "forward_superchunk_lm: %s\n", err.c_str());
+                return 1;
+            }
+        } else {
+            if (!r.forward_chunk(tok.data(), done, T, err)) {
+                fprintf(stderr, "forward: %s\n", err.c_str());
+                return 1;
+            }
         }
         done += T;
         bool last = done == T0;
         if (last) {
-            last_p0 = done - T;
-            last_T = T;
-            int first = (all_logits && !spec_mode) ? 0 : T - 1;
-            r.head(T, first);
-            if (df.ok) df.snap_h(T - first - 1);
-            HCK(hipStreamSynchronize(r.st)); r.pflush();
-            int n = T - first;
-            hl.resize((size_t)n * V);
-            HCK(hipMemcpy(hl.data(), r.logits, hl.size() * 4, hipMemcpyDeviceToHost));
-            for (int i = 0; i < n; ++i) top5_line(&hl[(size_t)i * V], V, done - n + i, top_out);
-            if (dump || save_logits) save_npy_f32(out_dir + "/logits.npy", hl.data(), {n, V});
+            last_p0 = done - last_T_mb;
+            last_T = last_T_mb;
+            if (ran_sc && all_logits && !spec_mode) {
+                r.head_from_sc_x(T, hl, V);
+                r.pflush();
+                for (int i = 0; i < T; ++i) top5_line(&hl[(size_t)i * V], V, done - T + i, top_out);
+                if (dump || save_logits) save_npy_f32(out_dir + "/logits.npy", hl.data(), {T, V});
+            } else {
+                int first = (all_logits && !spec_mode) ? 0 : last_T_mb - 1;
+                r.head(last_T_mb, first);
+                if (df.ok) df.snap_h(last_T_mb - first - 1);
+                HCK(hipStreamSynchronize(r.st)); r.pflush();
+                int n = last_T_mb - first;
+                hl.resize((size_t)n * V);
+                HCK(hipMemcpy(hl.data(), r.logits, hl.size() * 4, hipMemcpyDeviceToHost));
+                for (int i = 0; i < n; ++i) top5_line(&hl[(size_t)i * V], V, done - n + i, top_out);
+                if (dump || save_logits) save_npy_f32(out_dir + "/logits.npy", hl.data(), {n, V});
+            }
         } else {
             HCK(hipStreamSynchronize(r.st)); r.pflush();
         }

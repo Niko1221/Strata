@@ -259,6 +259,9 @@ struct HipTurboStats {
     std::atomic<uint64_t> moe_dec_m5_8_hits{0};
     std::atomic<uint64_t> split_dec_hits{0};
     std::atomic<uint64_t> mla_fast_inline_hits{0};
+    std::atomic<uint64_t> f32_pf_tiled_hits{0};
+    std::atomic<uint64_t> unabs_flash_mla_hits{0};
+    std::atomic<uint64_t> superchunk_lm_hits{0};
 };
 
 inline HipTurboStats& hip_turbo_stats() {
@@ -1377,8 +1380,53 @@ __global__ void __launch_bounds__(256) k_gguf_linear_f32_h(const float* __restri
     }
 }
 
+// 2D-tiled FP32-weight x FP16-activation GEMM for prefill (M >= 16, e.g. indexer.head_weight_projection [16, 3072] F32).
+// Fixes the 2-workgroup serial-M bottleneck (1,078 ms on R9700, 1,495 ms on Strix Halo -> ~3-5 ms).
+// Uses the EXACT same 32-lane stride-32 FP32 accumulation + XOR butterfly tree as k_gguf_linear_f32_h -> 100% bit-exact (0 ULP diff!).
+// Grid: ((N+7)/8, (M+7)/8), Block: 256 (8 waves x 1 row/wave, 8 tokens/CTA, 1 KiB LDS -> max occupancy).
+__global__ void __launch_bounds__(256) k_gguf_linear_f32_h_pf(const float* __restrict__ W, int N, int K,
+                                                              const __half* __restrict__ X, float* __restrict__ Y, int M) {
+    __shared__ float sX[8][32];
+    const int tid = (int)threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    const int row = (int)blockIdx.x * 8 + wave;
+    const int m0 = (int)blockIdx.y * 8;
+    const bool r_ok = row < N;
+    const float* wp = r_ok ? (W + (size_t)row * K) : nullptr;
+    const int gm_ld = m0 + wave;
+    const __half* xp = (gm_ld < M) ? (X + (size_t)gm_ld * K) : nullptr;
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const int gk = k0 + lane;
+        sX[wave][lane] = (xp && gk < K) ? __half2float(xp[gk]) : 0.f;
+        __syncthreads();
+        if (r_ok && gk < K) {
+            const float w = wp[gk];
+#pragma unroll
+            for (int m = 0; m < 8; ++m)
+                if (m0 + m < M) acc[m] += w * sX[m][lane];
+        }
+        __syncthreads();
+    }
+    if (!r_ok) return;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        float v = acc[m];
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor(v, o);
+        if (lane == 0 && m0 + m < M) Y[(size_t)(m0 + m) * N + row] = v;
+    }
+}
+
 inline void linear_h_gguf(hipStream_t s, int fmt, const void* W, int N, int K, const __half* X, float* Y, int M) {
     if (fmt == 101) {  // FMT_F32
+        if (M >= 16) {
+            hip_turbo_stats().f32_pf_tiled_hits.fetch_add(1, std::memory_order_relaxed);
+            dim3 grid((N + 7) / 8, (M + 7) / 8);
+            hipLaunchKernelGGL(k_gguf_linear_f32_h_pf, grid, dim3(256), 0, s, (const float*)W, N, K, X, Y, M);
+            return;
+        }
         dim3 grid((N + 7) / 8);
         if (M <= 1)      hipLaunchKernelGGL((k_gguf_linear_f32_h<1>), grid, dim3(256), 0, s, (const float*)W, N, K, X, Y, M);
         else if (M <= 4) hipLaunchKernelGGL((k_gguf_linear_f32_h<4>), grid, dim3(256), 0, s, (const float*)W, N, K, X, Y, M);

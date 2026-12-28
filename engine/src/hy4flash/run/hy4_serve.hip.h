@@ -641,17 +641,27 @@ inline int hy4_serve_main(const ServeOpts& o) {
         bool cancelled = false, failed = false;
         r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
         while (done < T0) {
-            int T = std::min(r.Tc, T0 - done);
-            if (!r.forward_chunk(tok.data(), done, T, err)) {
-                failed = true;
-                break;
+            const int rem = T0 - done;
+            const bool use_sc = r.can_superchunk_lm(rem);
+            int T = use_sc ? r.pick_superchunk_T(rem) : std::min(r.Tc, rem);
+            int last_T_mb = T;
+            if (use_sc && T > r.Tc) {
+                if (!r.forward_superchunk_lm(tok.data(), done, T, last_T_mb, err)) {
+                    failed = true;
+                    break;
+                }
+            } else {
+                if (!r.forward_chunk(tok.data(), done, T, err)) {
+                    failed = true;
+                    break;
+                }
             }
             done += T;
-            if (done < T0) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+            if (done < T0 && !r.can_superchunk_lm(T0 - done)) r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
             const bool last = done == T0;
             if (done > start) dirty = true;
             if (last) {
-                r.head(T, T - 1);
+                r.head(last_T_mb, last_T_mb - 1);
                 if (use_spec) df.snap_h(0);
             }
             HCK(hipStreamSynchronize(r.st));

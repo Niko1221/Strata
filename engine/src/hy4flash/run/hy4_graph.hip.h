@@ -26,6 +26,7 @@
 #include "skhy4.hip.h"
 #if !HY4_CUDA
 #include "hy4_wmma_indexer.hip.h"
+#include "hy4_flash_mla_unabs.hip.h"
 #endif
 #ifdef STRATA_HY4_DISTRIBUTED
 #include "hy4_remote_experts.hip.h"
@@ -327,17 +328,46 @@ public:
     // prefill streaming of the CPU-tier experts: for chunks of >= pf_min_T tokens the experts of a layer are DMA'd from the host arena into alternating device scratch buffers
     // while attention / earlier groups compute. When whole-arena hipHostRegister fails (Windows WDDM or ulimit -l containers) or HY4_PF_BOUNCE=1, a 2 x 256 MiB pinned host
     // bounce ring filled by parallel memcpy threads feeds st2 hipMemcpyAsync. For medium chunks (pf_min_T <= T < pf_gather_max_T), only active experts (cnt[e] > 0) are gathered!
-    struct PfRun { const uint8_t* host; size_t dev_off, bytes; };
-    struct PfGroup { std::vector<PfRun> runs; size_t total_bytes = 0; int seq = 0; ExpertDev* table = nullptr; };
+    struct PfRun {
+        const uint8_t* host = nullptr;
+        size_t dev_off = 0, bytes = 0;
+        bool pinned = false;
+        int pin_reg = -1;
+        bool from_disk = false;
+        uint64_t g_off = 0, u_off = 0, d_off = 0;
+        uint32_t g_b = 0, u_b = 0, d_b = 0;
+    };
+    struct PfGroup {
+        std::vector<PfRun> runs;
+        std::vector<std::pair<int, size_t>> exp_offs;  // Wave 4E: (expert_id, dev_off in d_scratch[b]) for 640 GB/s D2D vcache promotion
+        size_t total_bytes = 0;
+        int dma_seq = -1;
+        bool needs_bounce = false;
+        bool has_disk = false;
+        ExpertDev* table = nullptr;
+    };
     std::vector<std::vector<PfGroup>> pf_groups;  // [41 MoE layers][groups]
-    std::vector<int> pf_layer_first;              // sequence index of group 0 of each layer
-    int pf_nseq = 0, pf_nbuf = 1, pf_next_copy = 0, pf_next_comp = 0;
+    std::vector<const PfGroup*> pf_dma_groups;    // [pf_ndma] indexed by dma_seq
+    std::vector<int> pf_layer_first_dma;          // first dma_seq for layer l (or next layer's if layer l is VRAM-only)
+    int pf_ndma = 0, pf_nbuf = 1, pf_next_copy = 0, pf_next_comp = 0;
     size_t pf_cap = 0;
     uint8_t* d_scratch[2] = {nullptr, nullptr};
-    uint8_t* h_bounce[2] = {nullptr, nullptr};    // 2 x cap pinned host bounce ring (used when arena is not pinned or for active-expert gather)
+    uint8_t* h_bounce[2] = {nullptr, nullptr};    // 2 x cap pinned host bounce ring (used when arena is not pinned or partially pinned)
     ExpertDev* d_pf_dyn_table[2] = {nullptr, nullptr};
     ExpertDev* h_pf_dyn_table[2] = {nullptr, nullptr};  // persistent pinned host mirror for pf_use_gather async H2D
     bool pf_bounce = false;
+    const uint8_t *pf_pin_lo = nullptr, *pf_pin_hi = nullptr;  // contiguous registered host prefix [pf_pin_lo, pf_pin_hi)
+    int pf_pin_region(const uint8_t* p, size_t n) const {
+        if (!pf_pin_lo) return -1;
+        const uintptr_t a = (uintptr_t)p, b = a + n;
+        for (size_t i = 0; i < pf_pinned_regs.size(); ++i) {
+            const uintptr_t r0 = (uintptr_t)pf_pinned_regs[i].first;
+            const uintptr_t r1 = r0 + pf_pinned_regs[i].second;
+            if (a >= r0 && b <= r1) return (int)i;
+        }
+        return -1;
+    }
+    bool pf_is_pinned(const uint8_t* p, size_t n) const { return pf_pin_region(p, n) >= 0; }
     int pf_packed_seq[2] = {-1, -1};
     bool ev_pf_copy_set[2] = {false, false};
     // Persistent worker pool for zero-overhead parallel DDR5 -> pinned bounce-ring packing (zero std::thread spawns per chunk!)
@@ -353,12 +383,16 @@ public:
         hipEvent_t wait_ev = nullptr;
         bool busy = false;
         int active_buf = -1;
+        std::string disk_path;
+        std::atomic<size_t> next_run{0};
         void start() {
             if (started) return;
             started = true;
             for (int t = 0; t < NW; ++t) {
                 th[t] = std::thread([this, t]() {
                     int my_gen = 0;
+                    AlignedFile df;
+                    bool df_open = false;
                     for (;;) {
                         const PfGroup* G = nullptr;
                         uint8_t* d = nullptr;
@@ -372,16 +406,39 @@ public:
                             d = dst;
                             ev = wait_ev;
                         }
-                        // Only worker 0 waits for the prior DMA on this bounce slot if needed, then all workers pack in parallel?
-                        // Actually to avoid a barrier, kick wait_ev on the dispatcher thread or wait per-worker (CUDA/HIP events are thread-safe).
                         if (ev) HCK(hipEventSynchronize(ev));
                         if (G && !G->runs.empty()) {
-                            const size_t lo = (G->total_bytes * (size_t)t) / (size_t)NW;
-                            const size_t hi = (G->total_bytes * (size_t)(t + 1)) / (size_t)NW;
-                            for (const PfRun& r : G->runs) {
-                                const size_t r0 = r.dev_off, r1 = r.dev_off + r.bytes;
-                                const size_t a = std::max(r0, lo), z = std::min(r1, hi);
-                                if (a < z) std::memcpy(d + a, r.host + (a - r0), z - a);
+                            if (G->has_disk) {
+                                if (!df_open && !disk_path.empty()) {
+                                    df_open = df.open(disk_path, false);
+                                    if (df_open) df.set_drop_cache(true);
+                                }
+                                const size_t nr = G->runs.size();
+                                for (;;) {
+                                    const size_t ri = next_run.fetch_add(1, std::memory_order_relaxed);
+                                    if (ri >= nr) break;
+                                    const PfRun& r = G->runs[ri];
+                                    if (r.pinned) continue;
+                                    if (r.from_disk) {
+                                        if (df_open) {
+                                            uint8_t* out = d + r.dev_off;
+                                            (void)df.read_at(r.g_off, out, r.g_b);
+                                            (void)df.read_at(r.u_off, out + r.g_b, r.u_b);
+                                            (void)df.read_at(r.d_off, out + r.g_b + r.u_b, r.d_b);
+                                        }
+                                    } else {
+                                        std::memcpy(d + r.dev_off, r.host, r.bytes);
+                                    }
+                                }
+                            } else {
+                                const size_t lo = (G->total_bytes * (size_t)t) / (size_t)NW;
+                                const size_t hi = (G->total_bytes * (size_t)(t + 1)) / (size_t)NW;
+                                for (const PfRun& r : G->runs) {
+                                    if (r.pinned) continue;
+                                    const size_t r0 = r.dev_off, r1 = r.dev_off + r.bytes;
+                                    const size_t a = std::max(r0, lo), z = std::min(r1, hi);
+                                    if (a < z) std::memcpy(d + a, r.host + (a - r0), z - a);
+                                }
                             }
                         }
                         {
@@ -400,6 +457,7 @@ public:
             wait();
             std::lock_guard<std::mutex> lk(mu);
             dst = d; cur_G = G; wait_ev = ev; active_buf = b;
+            next_run.store(0, std::memory_order_relaxed);
             done_cnt = 0; busy = true; ++gen;
             cv_work.notify_all();
         }
@@ -427,9 +485,48 @@ public:
     bool d_zcpu_dirty = true;
     bool pf_stream = false;
     int pf_min_T = 128;
-    int pf_gather_max_T = 4096;  // below this T, gather only cnt[e] > 0 experts; at/above, stream full layer overlapped with attention
+    int pf_gather_max_T = 512;  // below 512, gather only active experts; at/above 512 (>=99.99% hit), stream full layer overlapped with attention
     ExpertDev* d_pf_tables = nullptr;
     size_t d_pf_tables_cap = 0;
+    ExpertDev* d_pf_gpu_masks = nullptr;  // [41*512] pad=0 iff expert runs on GPU0 in any pf_group (for single rank-order k_moe_reduce)
+    bool pf_streams_cold = false;         // stream GGUF tier-3 NVMe experts directly into h_bounce -> GPU in prefill (0 CPU MoE compute!)
+    bool pf_swap_capped = false;          // true when Linux VmSwap guard capped CpuExperts RAM (skip hipHostRegister to avoid re-swapping)
+    // Wave-2 1-Pass 8K Layer-Major Superchunk reusable device state (allocated lazily when T_rem > Tc on discrete hybrid GPUs)
+    int sc_cap = 0;
+    float *sc_x = nullptr, *sc_post = nullptr, *sc_w = nullptr;
+    __half *sc_cur_h = nullptr, *sc_z_h = nullptr;
+    double *sc_zout_d = nullptr;
+    int32_t *sc_idx = nullptr;
+    void sc_free() {
+        if (sc_x) { (void)hipFree(sc_x); sc_x = nullptr; }
+        if (sc_cur_h) { (void)hipFree(sc_cur_h); sc_cur_h = nullptr; }
+        if (sc_z_h) { (void)hipFree(sc_z_h); sc_z_h = nullptr; }
+        if (sc_zout_d) { (void)hipFree(sc_zout_d); sc_zout_d = nullptr; }
+        if (sc_post) { (void)hipFree(sc_post); sc_post = nullptr; }
+        if (sc_idx) { (void)hipFree(sc_idx); sc_idx = nullptr; }
+        if (sc_w) { (void)hipFree(sc_w); sc_w = nullptr; }
+        sc_cap = 0;
+    }
+    bool sc_ensure(int T_need) {
+        if (T_need <= sc_cap) return true;
+        sc_free();
+        auto try_alloc = [&](void** p, size_t bytes) -> bool {
+            if (hipMalloc(p, bytes) != hipSuccess) { (void)hipGetLastError(); *p = nullptr; return false; }
+            return true;
+        };
+        if (!try_alloc((void**)&sc_x,      (size_t)T_need * 4 * HID * sizeof(float)) ||
+            !try_alloc((void**)&sc_cur_h,  (size_t)T_need * HID * sizeof(__half)) ||
+            !try_alloc((void**)&sc_z_h,    (size_t)T_need * 1536 * sizeof(__half)) ||
+            !try_alloc((void**)&sc_zout_d, (size_t)T_need * 1536 * sizeof(double)) ||
+            !try_alloc((void**)&sc_post,   (size_t)T_need * 4 * sizeof(float)) ||
+            !try_alloc((void**)&sc_idx,    (size_t)T_need * 16 * sizeof(int32_t)) ||
+            !try_alloc((void**)&sc_w,      (size_t)T_need * 16 * sizeof(float))) {
+            sc_free();
+            return false;
+        }
+        sc_cap = T_need;
+        return true;
+    }
     uint64_t vcache_ver = 1, pf_vcache_ver = 0;
     double pf_cpu_frac = 0.0;
     bool has_pf_cpu = false;
@@ -460,15 +557,16 @@ public:
     int32_t prev_cpu_miss[41][64] = {};
     int prev_cpu_miss_n[41] = {};
     bool pf_active(int T) const { return pf_stream && T >= pf_min_T; }
-    bool pf_use_gather(int T) const { return pf_stream && T >= pf_min_T && T < pf_gather_max_T && (!pf_bounce || h_bounce[0] != nullptr); }
+    bool pf_use_gather(int T) const { return pf_stream && !(pf_streams_cold && has_cold) && T >= pf_min_T && T < pf_gather_max_T && (!pf_bounce || h_bounce[0] != nullptr); }
     std::vector<std::pair<void*, size_t>> pf_pinned_regs;  // L1: registered host arena spans to unregister cleanly in ~Runner()
     std::vector<void*> kv_host_ptrs;                       // L3: pinned host KV/IndexPool buffers from kv_spill_to_host()
 
     void pf_pack_kick(int k) {
-        if (!pf_bounce || k < 0 || k >= pf_nseq) return;
+        if (!pf_bounce || k < 0 || k >= pf_ndma) return;
+        const PfGroup* G = pf_dma_groups[k];
+        if (!G || !G->needs_bounce) return;
         const int b = k % pf_nbuf;
         if (pf_packed_seq[b] == k) return;
-        const PfGroup* G = pf_find(k);
         pf_packed_seq[b] = k;
         pf_pool.kick(b, h_bounce[b], G, ev_pf_copy_set[b] ? ev_pf_copy[b] : nullptr);
     }
@@ -479,20 +577,30 @@ public:
         auto al = [](size_t x) { return (x + 4095) & ~(size_t)4095; };
         const size_t cap = pf_cap;
         pf_groups.assign(41, {});
-        pf_layer_first.assign(41, 0);
+        pf_layer_first_dma.assign(41, 0);
         pf_cpu_flag.assign(41 * 512, 0);
         has_pf_cpu = false;
         std::vector<ExpertDev> all;
         std::vector<std::vector<std::vector<int>>> gexp(41);
-        int seq = 0;
-        size_t skipped_vcache = 0, total_dma_bytes = 0, maxb = 0;
+        int dma_seq = 0, total_groups = 0;
+        size_t skipped_vcache = 0, total_dma_bytes = 0, pinned_dma_bytes = 0, disk_dma_bytes = 0, maxb = 0;
         for (int l = 0; l < 41; ++l) {
             std::vector<std::pair<const uint8_t*, int>> lay;
+            std::vector<std::pair<uint64_t, int>> lay_disk;
             lay.reserve(512);
+            bool has_vram_gpu0 = false;
             for (int e = 0; e < 512; ++e) {
                 const int gi = l * 512 + e;
+                const bool in_vc = gi < (int)vram_flag.size() && vram_flag[gi];
+                const bool on_gpu0 = (gi >= (int)vowner_gpu.size()) || (vowner_gpu[gi] == 0);
+                if ((in_vc && on_gpu0) || g.experts[gi].tier < 2) has_vram_gpu0 = true;
+                if (g.experts[gi].tier == 3 && pf_streams_cold && g.is_gguf && gi < (int)g.gguf_expert_locs.size()) {
+                    if (in_vc) { ++skipped_vcache; continue; }
+                    lay_disk.push_back({g.gguf_expert_locs[(size_t)gi].gate_off, e});
+                    continue;
+                }
                 if (g.experts[gi].tier != 2 || !cpu.resident(l, e)) continue;
-                if (gi < (int)vram_flag.size() && vram_flag[gi]) {
+                if (in_vc) {
                     ++skipped_vcache;  // Already resident in AdaptiveExpertCache -> run directly from VRAM in group 0!
                     continue;
                 }
@@ -514,45 +622,108 @@ public:
                 lay.resize(lay.size() - n_cpu);
             }
             std::sort(lay.begin(), lay.end());
-            pf_layer_first[l] = seq;
-            pf_groups[l].emplace_back();
-            gexp[l].emplace_back();
-            size_t off = 0, lbytes = 0;
-            for (auto& pe : lay) {
-                CpuExpertView vw = cpu.view(l, pe.second);
-                const size_t sz = al(vw.body_bytes);
-                lbytes += sz;
-                if (off + sz > cap && off > 0) {
-                    pf_groups[l].back().total_bytes = off;
-                    pf_groups[l].emplace_back();
-                    gexp[l].emplace_back();
-                    off = 0;
-                }
-                PfGroup& G = pf_groups[l].back();
-                if (!G.runs.empty() && G.runs.back().host + G.runs.back().bytes == pe.first) G.runs.back().bytes += sz;
-                else G.runs.push_back({pe.first, off, sz});
-                gexp[l].back().push_back(pe.second);
-                off += sz;
+            std::sort(lay_disk.begin(), lay_disk.end());
+            pf_layer_first_dma[l] = dma_seq;
+            // Dedicated Group 0 for GPU0 VRAM/vcache experts (runs with ZERO H2D wait while st2 streams cold groups!)
+            if (has_vram_gpu0 || (lay.empty() && lay_disk.empty())) {
+                pf_groups[l].emplace_back();
+                pf_groups[l].back().dma_seq = -1;
+                gexp[l].emplace_back();
             }
-            pf_groups[l].back().total_bytes = off;
-            total_dma_bytes += lbytes;
-            maxb = std::max(maxb, lbytes);
-            for (size_t gi = 0; gi < pf_groups[l].size(); ++gi) pf_groups[l][gi].seq = seq++;
+            if (!lay.empty() || !lay_disk.empty()) {
+                pf_groups[l].emplace_back();
+                gexp[l].emplace_back();
+                size_t off = 0, lbytes = 0;
+                for (auto& pe : lay) {
+                    CpuExpertView vw = cpu.view(l, pe.second);
+                    const size_t sz = al(vw.body_bytes);
+                    const int preg = pf_pin_region(pe.first, sz);
+                    const bool is_pin = (preg >= 0);
+                    lbytes += sz;
+                    if (is_pin) pinned_dma_bytes += sz;
+                    if (off + sz > cap && off > 0) {
+                        pf_groups[l].back().total_bytes = off;
+                        pf_groups[l].back().dma_seq = dma_seq++;
+                        pf_groups[l].emplace_back();
+                        gexp[l].emplace_back();
+                        off = 0;
+                    }
+                    PfGroup& G = pf_groups[l].back();
+                    if (!is_pin) G.needs_bounce = true;
+                    // Never coalesce across distinct hipHostRegister chunks (ROCm/KFD rejects cross-region hipMemcpyAsync!)
+                    if (!G.runs.empty() && !G.runs.back().from_disk && G.runs.back().pinned == is_pin && G.runs.back().pin_reg == preg &&
+                        G.runs.back().host + G.runs.back().bytes == pe.first) G.runs.back().bytes += sz;
+                    else {
+                        PfRun r{}; r.host = pe.first; r.dev_off = off; r.bytes = sz; r.pinned = is_pin; r.pin_reg = preg;
+                        G.runs.push_back(r);
+                    }
+                    G.exp_offs.push_back({pe.second, off});
+                    gexp[l].back().push_back(pe.second);
+                    off += sz;
+                }
+                for (auto& pe : lay_disk) {
+                    const GgufExpertLoc& loc = g.gguf_expert_locs[(size_t)l * 512 + (size_t)pe.second];
+                    const size_t body_b = (size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes;
+                    const size_t sz = al(body_b);
+                    lbytes += sz;
+                    disk_dma_bytes += sz;
+                    if (off + sz > cap && off > 0) {
+                        pf_groups[l].back().total_bytes = off;
+                        pf_groups[l].back().dma_seq = dma_seq++;
+                        pf_groups[l].emplace_back();
+                        gexp[l].emplace_back();
+                        off = 0;
+                    }
+                    PfGroup& G = pf_groups[l].back();
+                    G.needs_bounce = true;
+                    G.has_disk = true;
+                    PfRun r{};
+                    r.dev_off = off; r.bytes = sz; r.from_disk = true;
+                    r.g_off = loc.gate_off; r.u_off = loc.up_off; r.d_off = loc.down_off;
+                    r.g_b = loc.gate_bytes; r.u_b = loc.up_bytes; r.d_b = loc.down_bytes;
+                    G.runs.push_back(r);
+                    gexp[l].back().push_back(pe.second);
+                    off += sz;
+                }
+                pf_groups[l].back().total_bytes = off;
+                pf_groups[l].back().dma_seq = dma_seq++;
+                total_dma_bytes += lbytes;
+                maxb = std::max(maxb, lbytes);
+            }
+            total_groups += (int)pf_groups[l].size();
         }
-        pf_nseq = seq;
-        all.reserve((size_t)seq * 512);
+        pf_ndma = dma_seq;
+        pf_dma_groups.assign((size_t)pf_ndma, nullptr);
         for (int l = 0; l < 41; ++l)
+            for (const PfGroup& G : pf_groups[l])
+                if (G.dma_seq >= 0) pf_dma_groups[(size_t)G.dma_seq] = &G;
+        all.reserve((size_t)total_groups * 512);
+        std::vector<ExpertDev> gpu_masks((size_t)41 * 512);
+        for (int l = 0; l < 41; ++l) {
+            for (int e = 0; e < 512; ++e) {
+                const int idx = l * 512 + e;
+                gpu_masks[(size_t)idx] = h_experts[idx];
+                gpu_masks[(size_t)idx].pad = 1;
+            }
             for (size_t gi = 0; gi < pf_groups[l].size(); ++gi) {
-                const int k = pf_groups[l][gi].seq, b = k % pf_nbuf;
+                const int k = pf_groups[l][gi].dma_seq;
+                const int b = (k >= 0) ? (k % pf_nbuf) : 0;
                 std::vector<ExpertDev> hp(512);
                 std::vector<char> in_group(512, 0);
                 std::vector<size_t> eoff(512, 0);
                 size_t off = 0;
                 for (int e : gexp[l][gi]) {
-                    CpuExpertView vw = cpu.view(l, e);
+                    size_t body_b = 0;
+                    const int idx = l * 512 + e;
+                    if (g.experts[idx].tier == 3 && pf_streams_cold && g.is_gguf) {
+                        const GgufExpertLoc& loc = g.gguf_expert_locs[(size_t)idx];
+                        body_b = (size_t)loc.gate_bytes + (size_t)loc.up_bytes + (size_t)loc.down_bytes;
+                    } else {
+                        body_b = cpu.view(l, e).body_bytes;
+                    }
                     in_group[e] = 1;
                     eoff[e] = off;
-                    off += al(vw.body_bytes);
+                    off += al(body_b);
                 }
                 for (int e = 0; e < 512; ++e) {
                     const int idx = l * 512 + e;
@@ -560,15 +731,16 @@ public:
                     if (idx < (int)vram_flag.size() && vram_flag[idx]) {
                         hp[e] = h_experts[idx];
                         const bool on_gpu0 = (idx >= (int)vowner_gpu.size()) || (vowner_gpu[idx] == 0);
-                        hp[e].pad = (gi == 0 && on_gpu0) ? 0 : 1;  // static VRAM or GPU0 vcache runs once in group 0; peer vcache runs on peer!
-                    } else if (er.tier == 3 || er.tier == 4 || pf_cpu_flag[idx]) {
+                        hp[e].pad = (gi == 0 && on_gpu0) ? 0 : 1;  // static VRAM or GPU0 vcache runs once in group 0 (0 H2D wait!)
+                        if (on_gpu0) gpu_masks[(size_t)idx].pad = 0;
+                    } else if ((er.tier == 3 && !pf_streams_cold) || er.tier == 4 || pf_cpu_flag[idx]) {
                         hp[e].body_off = 0;
                         hp[e].dn_off = er.dn_off;
                         hp[e].gu_code = er.gu_code;
                         hp[e].dn_code = er.dn_code;
-                        hp[e].pad = 1;  // cold SSD, peer GPU, or parallel CPU-split expert
+                        hp[e].pad = 1;  // cold SSD (non-streamed), peer GPU, or parallel CPU-split expert
                         hp[e].up_code = er.up_code;
-                    } else if (er.tier == 2) {
+                    } else if (er.tier == 2 || (er.tier == 3 && pf_streams_cold)) {
                         hp[e].dn_off = er.dn_off;
                         hp[e].gu_code = er.gu_code;
                         hp[e].dn_code = er.dn_code;
@@ -576,6 +748,7 @@ public:
                         if (in_group[e]) {
                             hp[e].body_off = (uint64_t)(uintptr_t)(d_scratch[b] + eoff[e]) - (uint64_t)(uintptr_t)g.d_sec4;
                             hp[e].pad = 0;
+                            gpu_masks[(size_t)idx].pad = 0;
                         } else {
                             hp[e].body_off = 0;
                             hp[e].pad = 1;
@@ -583,16 +756,20 @@ public:
                     } else {
                         hp[e] = h_experts[idx];
                         hp[e].pad = (gi == 0) ? 0 : 1;
+                        gpu_masks[(size_t)idx].pad = 0;
                     }
                 }
                 all.insert(all.end(), hp.begin(), hp.end());
             }
+        }
         if (all.size() > d_pf_tables_cap) {
             if (d_pf_tables) HCK(hipFree(d_pf_tables));
             d_pf_tables_cap = std::max(all.size(), (size_t)41 * 12 * 512);
             d_pf_tables = dalloc<ExpertDev>(d_pf_tables_cap);
         }
         HCK(hipMemcpy(d_pf_tables, all.data(), all.size() * sizeof(ExpertDev), hipMemcpyHostToDevice));
+        if (!d_pf_gpu_masks) d_pf_gpu_masks = dalloc<ExpertDev>((size_t)41 * 512);
+        HCK(hipMemcpy(d_pf_gpu_masks, gpu_masks.data(), gpu_masks.size() * sizeof(ExpertDev), hipMemcpyHostToDevice));
         {
             size_t idx = 0;
             for (int l = 0; l < 41; ++l)
@@ -600,8 +777,10 @@ public:
         }
         pf_vcache_ver = vcache_ver;
         if (log_init) {
-            fprintf(stderr, "[hybrid] prefill streaming on (%s): %d buffer(s) of %.0f MiB, %d groups for 41 layers (%.2f GB/pass, skipped %zu vcache experts, cpu_frac=%.2f, largest %.2f GB), active for T >= %d (gather < %d)\n",
-                    pf_bounce ? "pinned bounce ring" : "arena pinned", pf_nbuf, cap / 1048576.0, seq, total_dma_bytes / 1e9, skipped_vcache, pf_cpu_frac, maxb / 1e9, pf_min_T, pf_gather_max_T);
+            const char* pmode = !pf_bounce ? "arena pinned" : (pf_pin_lo ? "partial pinned + bounce" : "pinned bounce ring");
+            const double pin_pct = total_dma_bytes > 0 ? (100.0 * (double)pinned_dma_bytes / (double)total_dma_bytes) : 100.0;
+            fprintf(stderr, "[hybrid] prefill streaming on (%s, %.0f%% zero-copy%s): %d buffer(s) of %.0f MiB, %d dma groups (%d total w/ vram-split) for 41 layers (%.2f GB/pass [%.2f GB NVMe], skipped %zu vcache experts, cpu_frac=%.2f, largest %.2f GB), active for T >= %d (gather < %d)\n",
+                    pmode, pin_pct, pf_streams_cold ? ", +nvme-gpu" : "", pf_nbuf, cap / 1048576.0, pf_ndma, total_groups, total_dma_bytes / 1e9, disk_dma_bytes / 1e9, skipped_vcache, pf_cpu_frac, maxb / 1e9, pf_min_T, pf_gather_max_T);
         }
     }
     void pf_init() {
@@ -627,53 +806,74 @@ public:
         const char* b_env = getenv("HY4_PF_BOUNCE");
         const bool force_bounce = b_env && atoi(b_env) != 0;
         const bool force_arena  = b_env && atoi(b_env) == 0;
-        // L1: zero-copy pinned-RAM prefill (HY4_PF_BOUNCE=0 default when OS RAM headroom allows).
-        // Uses GiB (1073741824.0) matching ram_limit_gb() and falls back to 2 GiB chunked hipHostRegister
-        // before falling back to the pinned bounce ring so 16 GB cards on 64 GB RAM pin cleanly!
+        // L1+: zero-copy pinned-RAM prefill with Partial Prefix Pinning when arena_span exceeds OS/TTM pin cap!
+        // Respects Windows WDDM commit cap, Linux cgroup memory limit, and AMDGPU /sys/module/ttm/parameters/pages_limit.
+        // Note: hipHostRegister pins ALREADY-ALLOCATED CpuExperts RAM (does not consume additional MemAvailable!),
+        // so on Linux HIP the binding ceiling is AMDGPU TTM pages_limit minus headroom for bounce + vprom + KV.
         const double ram_bytes = ram_limit_gb() * 1073741824.0;
 #ifdef _WIN32
-        const bool safe_to_pin = ((double)arena_span < 0.45 * ram_bytes) && ((double)arena_span + (double)(10ull << 30) < ram_bytes);
+        const size_t pin_budget = (ram_bytes > 12.0 * 1073741824.0)
+            ? (size_t)std::max(0.0, std::min(0.45 * ram_bytes, ram_bytes - 10.0 * 1073741824.0)) : 0;
 #else
-        // Respect Linux MemAvailable, cgroup v1/v2 memory.stat, and AMDGPU /sys/module/ttm/parameters/pages_limit
-        // so hipHostRegister never exhausts TTM/KFD pin limits and triggers OOM/lockup at 128K context!
+        uint64_t ttm_budget = (uint64_t)std::max(0.0, 0.45 * ram_bytes);
+#if !defined(HY4_CUDA) || !HY4_CUDA
+        {
+            std::ifstream tf("/sys/module/ttm/parameters/pages_limit");
+            uint64_t ttm_pages = 0;
+            if (tf >> ttm_pages && ttm_pages > 0) {
+                const uint64_t ttm_bytes = ttm_pages * 4096ull;
+                const uint64_t ttm_safe = (uint64_t)((double)ttm_bytes * 0.72);
+                const uint64_t ttm_res  = (uint64_t)2ull << 30;
+                ttm_budget = (ttm_safe > ttm_res) ? (ttm_safe - ttm_res) : 0;
+            }
+        }
+        const double ram_cap_f = std::max(0.0, std::min(0.48 * ram_bytes, ram_bytes - 14.0 * 1073741824.0));
+#else
         const uint64_t pin_cap = kv_host_pin_ceiling_bytes();
         const uint64_t pin_headroom = (uint64_t)4ull << 30;
-        const bool ttm_ok = (pin_cap > pin_headroom) && ((uint64_t)arena_span + pin_headroom <= pin_cap);
-#if !defined(HY4_CUDA) || !HY4_CUDA
-        const bool safe_to_pin = ttm_ok && ((double)arena_span < 0.50 * ram_bytes) && ((double)arena_span + (double)(14ull << 30) < ram_bytes);
-#else
-        const bool safe_to_pin = ttm_ok && ((double)arena_span < 0.80 * ram_bytes) && ((double)arena_span + (double)(8ull << 30) < ram_bytes);
+        ttm_budget = (pin_cap > pin_headroom) ? (pin_cap - pin_headroom) : 0;
+        const double ram_cap_f = std::max(0.0, std::min(0.80 * ram_bytes, ram_bytes - 8.0 * 1073741824.0));
 #endif
+        const size_t pin_budget = pf_swap_capped ? 0 : (size_t)std::min<double>((double)ttm_budget, ram_cap_f);
 #endif
-        if (!force_bounce && (force_arena || safe_to_pin) && arena_span > 0) {
-            if (hipHostRegister((void*)lo, arena_span, 0) == hipSuccess) {
+        pf_streams_cold = (g.is_gguf && has_cold && (!getenv("HY4_PF_SSD_STREAM") || atoi(getenv("HY4_PF_SSD_STREAM")) != 0));
+        if (pf_streams_cold) pf_pool.disk_path = g.path;
+        pf_pin_lo = nullptr;
+        pf_pin_hi = nullptr;
+        if (!force_bounce && (force_arena || pin_budget >= ((size_t)2ull << 30)) && arena_span > 0) {
+            const bool want_full = force_arena || (arena_span <= pin_budget);
+            if (want_full && hipHostRegister((void*)lo, arena_span, 0) == hipSuccess) {
                 pf_pinned_regs.push_back({(void*)lo, arena_span});
+                pf_pin_lo = lo;
+                pf_pin_hi = hi;
                 pinned_arena = true;
             } else {
-                (void)hipGetLastError();
-                // Chunked 2 GiB page-aligned registration fallback for drivers/kernels with per-call pin caps
+                if (want_full) (void)hipGetLastError();
+                // Chunked 2 GiB page-aligned registration (full or partial prefix up to pin_budget)
                 constexpr size_t kRegChunk = (size_t)2ull << 30;
                 const uintptr_t p0 = ((uintptr_t)lo) & ~(uintptr_t)4095u;
                 const uintptr_t p1 = (((uintptr_t)hi) + 4095u) & ~(uintptr_t)4095u;
-                bool all_ok = (p1 > p0);
-                for (uintptr_t cur = p0; cur < p1 && all_ok; cur += kRegChunk) {
-                    const size_t len = (size_t)std::min<uintptr_t>(kRegChunk, p1 - cur);
+                const size_t max_reg = want_full ? (size_t)(p1 - p0) : std::min<size_t>((size_t)(p1 - p0), pin_budget & ~(size_t)4095u);
+                const uintptr_t p_lim = p0 + max_reg;
+                uintptr_t reg_end = p0;
+                for (uintptr_t cur = p0; cur < p_lim; cur += kRegChunk) {
+                    const size_t len = (size_t)std::min<uintptr_t>(kRegChunk, p_lim - cur);
                     if (hipHostRegister((void*)cur, len, 0) == hipSuccess) {
                         pf_pinned_regs.push_back({(void*)cur, len});
+                        reg_end = cur + len;
                     } else {
                         (void)hipGetLastError();
-                        all_ok = false;
+                        break;
                     }
                 }
-                if (all_ok) {
-                    pinned_arena = true;
-                } else {
-                    for (const auto& rg : pf_pinned_regs) { (void)hipHostUnregister(rg.first); (void)hipGetLastError(); }
-                    pf_pinned_regs.clear();
+                if (reg_end > p0) {
+                    pf_pin_lo = (const uint8_t*)p0;
+                    pf_pin_hi = (const uint8_t*)reg_end;
+                    if (pf_pinned_regs.size() == 1 && reg_end >= p1) pinned_arena = true;
                 }
             }
         }
-        pf_bounce = !pinned_arena;
+        pf_bounce = !pinned_arena || pf_streams_cold;
         size_t fr = 0, tot = 0;
         HCK(hipMemGetInfo(&fr, &tot));
 #ifdef _WIN32
@@ -681,7 +881,7 @@ public:
 #else
         const size_t margin = (size_t)(tot <= (10ull << 30) ? 200 : 320) << 20, tables_est = (size_t)41 * 16 * 8192;
 #endif
-        const size_t def_cap_mb = (tot >= (20ull << 30)) ? 384 : (tot >= (14ull << 30) ? 256 : (tot >= (9ull << 30) ? 160 : 96));
+        const size_t def_cap_mb = (tot >= (24ull << 30)) ? 640 : (tot >= (20ull << 30) ? 384 : (tot >= (14ull << 30) ? 256 : (tot >= (9ull << 30) ? 160 : 96)));
         const size_t cap_limit = getenv("HY4_PF_BUF_MB") ? ((size_t)std::max(64, atoi(getenv("HY4_PF_BUF_MB"))) << 20) : (def_cap_mb << 20);
         const size_t want_fr = margin + tables_est + 2 * cap_limit;
         if (fr < want_fr && vcache_nslots > 1) {
@@ -740,7 +940,6 @@ public:
         if (getenv("HY4_PF_MIN_T")) pf_min_T = atoi(getenv("HY4_PF_MIN_T"));
         if (getenv("HY4_PF_GATHER_MAX_T")) pf_gather_max_T = atoi(getenv("HY4_PF_GATHER_MAX_T"));
         if (getenv("HY4_PF_CPU_FRAC")) pf_cpu_frac = std::max(0.0, std::min(0.45, atof(getenv("HY4_PF_CPU_FRAC"))));
-        else if (pf_bounce && cpu.n_threads() >= 12) pf_cpu_frac = 0.20;
         if (getenv("HY4_DEC_PCIE_SHARE")) dec_pcie_share = std::max(0.0, std::min(1.0, atof(getenv("HY4_DEC_PCIE_SHARE"))));
         if (getenv("HY4_DEC_PCIE_MIN_CNT")) dec_pcie_min_cnt = std::max(1, atoi(getenv("HY4_DEC_PCIE_MIN_CNT")));
         pf_stream = true;
@@ -755,18 +954,40 @@ public:
         }
         pf_next_copy = 0;
         pf_next_comp = 0;
+        pf_layer_d2d_done.assign(41, 0);
     }
-    // queue the DMA of sequence entries up to `upto` (inclusive) whose buffer is free
+    // queue the DMA of dma_seq entries up to `upto` (inclusive) whose scratch buffer is free
     void pf_pump(int upto) {
-        while (pf_next_copy <= upto && pf_next_copy < pf_nseq) {
+        while (pf_next_copy <= upto && pf_next_copy < pf_ndma) {
             const int k = pf_next_copy, b = k % pf_nbuf;
             if (k - pf_nbuf >= pf_next_comp) break;
-            const PfGroup* G = pf_find(k);
-            if (pf_bounce) {
+            const PfGroup* G = pf_dma_groups[k];
+            if (G->needs_bounce) {
                 if (pf_packed_seq[b] != k) pf_pack_kick(k);
                 pf_pool.wait();
                 if (ev_pf_done_set[b]) HCK(hipStreamWaitEvent(st2, ev_pf_done[b], 0));
-                if (G->total_bytes > 0) HCK(hipMemcpyAsync(d_scratch[b], h_bounce[b], G->total_bytes, hipMemcpyHostToDevice, st2));
+                if (!pf_pin_lo) {
+                    if (G->total_bytes > 0) HCK(hipMemcpyAsync(d_scratch[b], h_bounce[b], G->total_bytes, hipMemcpyHostToDevice, st2));
+                } else {
+                    size_t ub_off = 0, ub_len = 0;
+                    for (const PfRun& r : G->runs) {
+                        if (r.pinned) {
+                            if (ub_len > 0) {
+                                HCK(hipMemcpyAsync(d_scratch[b] + ub_off, h_bounce[b] + ub_off, ub_len, hipMemcpyHostToDevice, st2));
+                                ub_len = 0;
+                            }
+                            HCK(hipMemcpyAsync(d_scratch[b] + r.dev_off, r.host, r.bytes, hipMemcpyHostToDevice, st2));
+                        } else {
+                            if (ub_len == 0) { ub_off = r.dev_off; ub_len = r.bytes; }
+                            else if (ub_off + ub_len == r.dev_off) { ub_len += r.bytes; }
+                            else {
+                                HCK(hipMemcpyAsync(d_scratch[b] + ub_off, h_bounce[b] + ub_off, ub_len, hipMemcpyHostToDevice, st2));
+                                ub_off = r.dev_off; ub_len = r.bytes;
+                            }
+                        }
+                    }
+                    if (ub_len > 0) HCK(hipMemcpyAsync(d_scratch[b] + ub_off, h_bounce[b] + ub_off, ub_len, hipMemcpyHostToDevice, st2));
+                }
                 HCK(hipEventRecord(ev_pf_copy[b], st2));
                 ev_pf_copy_set[b] = true;
             } else {
@@ -776,18 +997,20 @@ public:
                 ev_pf_copy_set[b] = true;
             }
             ++pf_next_copy;
-            // lookahead pack of the next buffer while st2 transfers the current one
-            if (pf_bounce && pf_nbuf > 1 && pf_next_copy < pf_nseq && (pf_next_copy - pf_nbuf < pf_next_comp)) pf_pack_kick(pf_next_copy);
+            // lookahead pack of the next bounce-needing buffer while st2 transfers the current one
+            if (pf_bounce && pf_nbuf > 1 && pf_next_copy < pf_ndma && (pf_next_copy - pf_nbuf < pf_next_comp) &&
+                pf_dma_groups[pf_next_copy]->needs_bounce) pf_pack_kick(pf_next_copy);
         }
     }
-    const PfGroup* pf_find(int k) const {
-        // layers are contiguous in the sequence: binary search the layer, then index the group
-        int lo = 0, hi = 40;
-        while (lo < hi) {
-            const int mid = (lo + hi + 1) / 2;
-            if (pf_layer_first[mid] <= k) lo = mid; else hi = mid - 1;
+    // Non-blocking prefetch helper: queues async H2D DMAs when zero-copy pinned, or kicks async background pack/NVMe read when bounce-buffered (0 main-thread stall before Attention!).
+    void pf_prefetch_async(int upto) {
+        if (pf_ndma <= 0) return;
+        if (!pf_bounce) {
+            pf_pump(upto);
+        } else if (pf_next_copy <= upto && pf_next_copy < pf_ndma && (pf_next_copy - pf_nbuf < pf_next_comp)) {
+            if (pf_dma_groups[pf_next_copy]->needs_bounce) pf_pack_kick(pf_next_copy);
+            else pf_pump(pf_next_copy);
         }
-        return &pf_groups[lo][k - pf_layer_first[lo]];
     }
 
     // ---- Adaptive Per-Layer VRAM Expert Cache (online decayed LFU + 4-slot async st2 promotion ring) ----
@@ -820,6 +1043,8 @@ public:
     strata::core::async_promo::CooldownTracker ap_cd;
     std::vector<float> ap_usage;      // [41*512] proportionally normalized prefill/decode usage heat
     std::vector<int32_t> pf_layer_cnt; // [41*512] per-chunk prefill routing counts
+    std::vector<uint8_t> pf_layer_d2d_done;  // Wave 4E: 1 iff layer l already folded & D2D-promoted during prefill
+    bool vcache_d2d_dirty = false;           // Wave 4E: h_experts modified by D2D swaps, upload to d_experts at chunk end
     int64_t pf_chunk_tokens = 0;
     std::vector<float> zipf_ema;      // [41*512] online ZipfHybridPlanner EMA tracker
 
@@ -880,6 +1105,8 @@ public:
         ap_cd.resize((size_t)tot_dyn);
         ap_usage.assign(41 * 512, 0.0f);
         pf_layer_cnt.assign(41 * 512, 0);
+        pf_layer_d2d_done.assign(41, 0);
+        vcache_d2d_dirty = false;
         zipf_ema.assign(41 * 512, 0.0f);
         for (int i = 0; i < 41 * 512; ++i) {
             if (g.expert_mask.active() && g.expert_mask.is_masked(i / 512, i % 512)) {
@@ -1062,34 +1289,118 @@ public:
         }
         vcache_poll_commit();
     }
+    // Wave 4E: Fold layer ml's prefill routing counts into ap_usage & vscore once, then promote hottest cold experts
+    // directly D2D at 640 GB/s from d_scratch[buf_idx] into already-consumed vcache slots (vslots[s].layer <= ml)!
+    void vcache_fold_layer_pf(int ml, int T_cnt) {
+        if (ml < 0 || ml >= 41 || T_cnt <= 0 || pf_layer_cnt.size() != 41 * 512 || ap_usage.size() != 41 * 512) return;
+        if (pf_layer_d2d_done.size() != 41) pf_layer_d2d_done.assign(41, 0);
+        if (pf_layer_d2d_done[ml]) return;
+        const size_t base = (size_t)ml * 512;
+        float before_row[512];
+        std::memcpy(before_row, ap_usage.data() + base, sizeof(before_row));
+        strata::core::async_promo::seed_usage_from_prefill(
+            ap_usage.data() + base, pf_layer_cnt.data() + base, 512,
+            (int64_t)T_cnt, 16, ap_cfg.prompt_weight, 6.0f);
+        for (int e = 0; e < 512; ++e) {
+            const size_t idx = base + (size_t)e;
+            if (g.expert_mask.active() && g.expert_mask.is_masked(ml, e)) {
+                ap_usage[idx] = 0.0f;
+                vscore[idx] = 0.0;
+            } else {
+                const float delta = ap_usage[idx] - before_row[e];
+                if (delta > 0.0f) vscore[idx] += (double)delta * vcache_inv_scale;
+            }
+            pf_layer_cnt[idx] = 0;
+        }
+        pf_layer_d2d_done[ml] = 1;
+    }
+    void vcache_d2d_swap_group(int ml, const PfGroup& G, int buf_idx) {
+        if (!hyb || vcache_nslots <= 1 || vcache_frozen || !peer_runs.empty() || G.exp_offs.empty() || G.has_disk) return;
+        if (buf_idx < 0 || buf_idx >= pf_nbuf || !d_scratch[buf_idx]) return;
+        if (getenv("HY4_PF_D2D_VCACHE") && atoi(getenv("HY4_PF_D2D_VCACHE")) == 0) return;
+        const double pf_margin = (double)ap_cfg.admit_margin;
+        struct D2dCand { double sc; int e; size_t dev_off; };
+        std::vector<D2dCand> cands;
+        cands.reserve(G.exp_offs.size());
+        for (const auto& eo : G.exp_offs) {
+            const int e = eo.first;
+            const int idx = ml * 512 + e;
+            if (g.expert_mask.active() && g.expert_mask.is_masked(ml, e)) continue;
+            if (g.experts[idx].tier == 2 && !vram_flag[idx] && cpu.resident(ml, e))
+                cands.push_back({vscore[idx], e, eo.second});
+        }
+        if (cands.empty()) return;
+        // Only evict slots belonging to layers <= ml (already executed in this prefill pass -> 100% race-free!).
+        struct VicSlot { double sc; int s; };
+        std::vector<VicSlot> vics;
+        vics.reserve((size_t)std::min(vcache_nslots, (ml + 1) * 256));
+        for (int s = 0; s < vcache_nslots; ++s) {
+            const int vl = vslots[s].layer;
+            if (vl > ml || vl == -2) continue;
+            if (ap_cd.protected_slot(vcache_flat_slot(0, s), ap_cfg.cooldown_rounds)) continue;
+            const double sc = (vl >= 0) ? vscore[vl * 512 + vslots[s].expert] : -1.0;
+            vics.push_back({sc, s});
+        }
+        if (vics.empty()) return;
+        std::sort(cands.begin(), cands.end(), [](const D2dCand& a, const D2dCand& b) { return a.sc > b.sc; });
+        std::sort(vics.begin(), vics.end(), [](const VicSlot& a, const VicSlot& b) { return a.sc < b.sc; });
+        const int lim = std::min((int)cands.size(), (int)vics.size());
+        int swapped = 0;
+        for (int i = 0; i < lim; ++i) {
+            if (cands[i].sc <= vics[i].sc * pf_margin) break;
+            const int ne = cands[i].e;
+            const int nidx = ml * 512 + ne;
+            CpuExpertView vw = cpu.view(ml, ne);
+            if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
+            const int s = vics[i].s;
+            const int ol = vslots[s].layer, oe = vslots[s].expert;
+            if (ol >= 0) {
+                const int oidx = ol * 512 + oe;
+                vslot_of[oidx] = -1;
+                vowner_gpu[oidx] = -1;
+                vram_flag[oidx] = 0;
+                h_experts[oidx].pad = 1;
+            }
+            HCK(hipMemcpyAsync(g.vcache_slot_ptr(s), d_scratch[buf_idx] + cands[i].dev_off, vw.body_bytes, hipMemcpyDeviceToDevice, st));
+            vslots[s] = {ml, ne};
+            vslot_of[nidx] = s;
+            vowner_gpu[nidx] = 0;
+            vram_flag[nidx] = 1;
+            h_experts[nidx].body_off = g.vcache_slot_off(s);
+            h_experts[nidx].pad = 0;
+            ap_cd.mark_promoted(vcache_flat_slot(0, s));
+            ++swapped;
+        }
+        if (swapped > 0) {
+            vc_promotes += (uint64_t)swapped;
+            vc_d2d_promotes += (uint64_t)swapped;
+#if !HY4_CUDA
+            hipv2::hip_v2_stats().async_promo_swaps.fetch_add((uint64_t)swapped, std::memory_order_relaxed);
+#endif
+            ++vcache_ver;
+            vcache_d2d_dirty = true;
+        }
+    }
     // Batch rebalance at end of prefill chunk: ARCH-12 proportional normalized seed_usage_from_prefill + 1.25x hysteresis + CooldownTracker
     void vcache_rebalance_prefill() {
         const int tot_dyn = total_vcache_nslots();
         if (!hyb || tot_dyn <= 1 || vcache_frozen) return;
         vcache_flush();
-        // ARCH-12: Fold proportionally normalized prefill routing counts into ap_usage & vscore (bounded per chunk so 4K/8K/64K/128K scale cleanly)
+        // ARCH-12: Fold proportionally normalized prefill routing counts for any layer not already folded by Wave 4E D2D streaming
         if (pf_chunk_tokens > 0 && pf_layer_cnt.size() == 41 * 512 && ap_usage.size() == 41 * 512) {
             for (int l = 0; l < 41; ++l) {
-                float before_row[512];
-                const size_t base = (size_t)l * 512;
-                std::memcpy(before_row, ap_usage.data() + base, sizeof(before_row));
-                strata::core::async_promo::seed_usage_from_prefill(
-                    ap_usage.data() + base, pf_layer_cnt.data() + base, 512,
-                    pf_chunk_tokens, 16, ap_cfg.prompt_weight, 6.0f);
-                for (int e = 0; e < 512; ++e) {
-                    const size_t idx = base + (size_t)e;
-                    if (g.expert_mask.active() && g.expert_mask.is_masked(l, e)) {
-                        ap_usage[idx] = 0.0f;
-                        vscore[idx] = 0.0;
-                    } else {
-                        const float delta = ap_usage[idx] - before_row[e];
-                        if (delta > 0.0f) vscore[idx] += (double)delta * vcache_inv_scale;
-                    }
-                    pf_layer_cnt[idx] = 0;
-                }
+                if (l < (int)pf_layer_d2d_done.size() && pf_layer_d2d_done[l]) continue;
+                vcache_fold_layer_pf(l, (int)pf_chunk_tokens);
             }
             pf_chunk_tokens = 0;
         }
+        pf_layer_d2d_done.assign(41, 0);
+        auto flush_d2d_table = [&]() {
+            if (vcache_d2d_dirty) {
+                HCK(hipMemcpyAsync(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st));
+                vcache_d2d_dirty = false;
+            }
+        };
         HCK(hipStreamSynchronize(st));
         for (auto& pr : peer_runs) {
             if (pr.vcache_nslots <= 0) continue;
@@ -1113,7 +1424,7 @@ public:
                 in_slots.push_back({(l >= 0) ? vscore[l * 512 + e] : -1.0, (int)(1 + pi), s});
             }
         }
-        if (in_slots.empty()) { ap_cd.advance_round(); return; }
+        if (in_slots.empty()) { flush_d2d_table(); ap_cd.advance_round(); return; }
         std::sort(in_slots.begin(), in_slots.end(), [](const GSlot& a, const GSlot& b) { return a.sc < b.sc; });
         std::vector<std::pair<double, int>> hot_cpu;
         const double min_in = in_slots[0].sc;
@@ -1125,7 +1436,7 @@ public:
                 if (g.experts[idx].tier == 2 && !vram_flag[idx] && vscore[idx] > min_in * pf_margin && cpu.resident(l, e))
                     hot_cpu.push_back({vscore[idx], idx});
             }
-        if (hot_cpu.empty()) { ap_cd.advance_round(); return; }
+        if (hot_cpu.empty()) { flush_d2d_table(); ap_cd.advance_round(); return; }
         std::sort(hot_cpu.rbegin(), hot_cpu.rend());
         const int max_swaps = std::min<int>({(int)hot_cpu.size(), (int)in_slots.size(), std::max(128, (tot_dyn * 3) / 4)});
         int swapped = 0;
@@ -1137,7 +1448,7 @@ public:
             const int nidx = hot_cpu[i].second, nl = nidx / 512, ne = nidx % 512;
             CpuExpertView vw = cpu.view(nl, ne);
             if (!vw.body || vw.body_bytes > vcache_slot_bytes) continue;
-            const bool direct_dma = pf_stream && !pf_bounce;
+            const bool direct_dma = pf_stream && (!pf_bounce || pf_is_pinned(vw.body, vw.body_bytes));
             if (g_ord == 0) {
                 const int old_l = vslots[s].layer, old_e = vslots[s].expert;
                 if (old_l >= 0) {
@@ -1205,9 +1516,10 @@ public:
             ++swapped;
         }
         if (swapped > 0) {
-            if (sw_g[0] > 0) {
-                HCK(hipStreamSynchronize(st2));
+            if (sw_g[0] > 0 || vcache_d2d_dirty) {
+                if (sw_g[0] > 0) HCK(hipStreamSynchronize(st2));
                 HCK(hipMemcpy(d_experts, h_experts, (size_t)41 * 512 * sizeof(ExpertDev), hipMemcpyHostToDevice));
+                vcache_d2d_dirty = false;
             }
             for (size_t pi = 0; pi < peer_runs.size(); ++pi) {
                 if (sw_g[1 + pi] > 0) {
@@ -1223,6 +1535,8 @@ public:
             hipv2::hip_v2_stats().async_promo_swaps.fetch_add((uint64_t)swapped, std::memory_order_relaxed);
 #endif
             ++vcache_ver;
+        } else {
+            flush_d2d_table();
         }
         ap_cd.advance_round();
     }
@@ -1377,7 +1691,7 @@ public:
                     vslots[victim] = {-2, -2};
                     HCK(hipEventRecord(vprom[rp].ev_evict, st));
                     HCK(hipStreamWaitEvent(pst, vprom[rp].ev_evict, 0));
-                    const bool direct_dma = pf_stream && !pf_bounce;
+                    const bool direct_dma = pf_stream && (!pf_bounce || pf_is_pinned(vw.body, vw.body_bytes));
                     if (direct_dma) {
                         HCK(hipMemcpyAsync(g.vcache_slot_ptr(victim), vw.body, vw.body_bytes, hipMemcpyHostToDevice, pst));
                     } else {
@@ -1414,7 +1728,7 @@ public:
                 HCK(hipEventRecord(pr.vprom[prp].ev_evict, pr.st));
                 HCK(hipStreamWaitEvent(pr.st_vprom, pr.vprom[prp].ev_evict, 0));
                 const PeerGpu& gp = g.peers[pr.peer_idx];
-                const bool direct_dma = pf_stream && !pf_bounce;
+                const bool direct_dma = pf_stream && (!pf_bounce || pf_is_pinned(vw.body, vw.body_bytes));
                 if (direct_dma) {
                     HCK(hipMemcpyAsync(gp.vcache_slot_ptr(victim), vw.body, vw.body_bytes, hipMemcpyHostToDevice, pr.st_vprom));
                 } else {
@@ -1664,6 +1978,8 @@ public:
         cg_cache.clear();
     }
     void cleanup_extra_host_() {
+        sc_free();
+        if (d_pf_gpu_masks) { (void)hipFree(d_pf_gpu_masks); d_pf_gpu_masks = nullptr; }
         for (const auto& rg : pf_pinned_regs) {
             if (rg.first) { (void)hipHostUnregister(rg.first); (void)hipGetLastError(); }
         }
@@ -1691,6 +2007,8 @@ public:
     }
 #else
     void cleanup_extra_host_() {
+        sc_free();
+        if (d_pf_gpu_masks) { (void)hipFree(d_pf_gpu_masks); d_pf_gpu_masks = nullptr; }
         for (const auto& rg : pf_pinned_regs) {
             if (rg.first) { (void)hipHostUnregister(rg.first); (void)hipGetLastError(); }
         }
@@ -1822,12 +2140,16 @@ public:
         fprintf(stderr, "  TOTAL %.3f ms\n", tot / steps);
         pacc.clear();
     }
-    void lin(const std::string& name, const __half* X, float* Y, int M, __half* w16 = nullptr) {
+    void lin(const std::string& name, const __half* X, float* Y, int M, __half* w16 = nullptr, size_t w16_bytes = 0) {
         const TInfo& t = ti(name);
         size_t dot = name.rfind('.', name.rfind('.') - 1);
         PS _p(this, std::string("lin ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
         (void)dot;
 #if !HY4_CUDA
+        if (g.is_gguf && !dump && M >= 128 &&
+            hipv2::wmma128::linear_f16_predeq_wmma128_gguf(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, w16, w16_bytes, Y, M)) {
+            return;
+        }
         if (g.is_gguf && M >= 1 && M <= 8) {
             const int N = (int)t.rows(), K = (int)t.cols();
             if (N <= 128 && K >= 2048 && (K & 255) == 0 && ksplit_gemv_on()) {
@@ -1855,6 +2177,45 @@ public:
 #endif
         linear_h(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), X, Y, M);
     }
+
+#if !HY4_CUDA
+    // Wave 5A: Selective Pre-Quantized Q8_G128 Activation + Pre-Dequantized Wq INT8 WMMA Dense GEMM
+    // for the 9 non-sensitive dense projections (il >= 1, M >= 128). Reuses dead F1/F2 scratch (0 extra VRAM),
+    // eliminates HAS_MIN + 64x redundant Q4_K unpack, unlocks 383/206/119 TOPS while keeping blk.0, hc_*, router,
+    // q_a, lm_head, indexer.*, and engram.* in exact FP16/FP32!
+    hipv2::wmma128::PreQ8Act prep_preq8(const __half* X, int M, int K, void* scratch, size_t scratch_bytes) {
+        if (!g.is_gguf || dump || M < 128 || !scratch || !hipv2::wmma128::arch_supports_preq8_dense()) return {};
+        PS _p(this, "preq8_quant");
+        return hipv2::wmma128::quantize_x_preq8(st, X, M, K, scratch, scratch_bytes);
+    }
+    void lin_preq8(const std::string& name, const hipv2::wmma128::PreQ8Act& pq, void* w_scratch, size_t w_scratch_bytes,
+                   const __half* X, float* Y, int M, __half* w16 = nullptr, size_t w16_bytes = 0) {
+        const TInfo& t = ti(name);
+        if (g.is_gguf && !dump && M >= 128 && pq.Xq && w_scratch && hipv2::wmma128::fmt_supports_i8_wmma128(t.fmt)) {
+            PS _p(this, std::string("lin ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
+            if (hipv2::wmma128::linear_preq8_wmma128_gguf(st, t.fmt, tw(name), (int)t.rows(), (int)t.cols(), pq, w_scratch, w_scratch_bytes, Y)) return;
+        }
+        lin(name, X, Y, M, w16, w16_bytes);
+    }
+    void lin_preq8_oneshot(const std::string& name, const __half* X, float* Y, int M, void* scratch, size_t scratch_bytes, __half* w16 = nullptr, size_t w16_bytes = 0) {
+        const TInfo& t = ti(name);
+        if (g.is_gguf && !dump && M >= 128 && scratch && hipv2::wmma128::arch_supports_preq8_dense() && hipv2::wmma128::fmt_supports_i8_wmma128(t.fmt)) {
+            const int N = (int)t.rows(), K = (int)t.cols();
+            const size_t x_need = hipv2::wmma128::preq8_g128_bytes(M, K);
+            const size_t w_need = hipv2::wmma128::preq8_g128_bytes(N, K);
+            if (scratch_bytes >= x_need + w_need) {
+                const auto pq = prep_preq8(X, M, K, scratch, scratch_bytes);
+                if (pq.Xq) {
+                    void* ws = reinterpret_cast<uint8_t*>(scratch) + pq.used_bytes;
+                    const size_t ws_b = scratch_bytes - pq.used_bytes;
+                    PS _p(this, std::string("lin ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
+                    if (hipv2::wmma128::linear_preq8_wmma128_gguf(st, t.fmt, tw(name), N, K, pq, ws, ws_b, Y)) return;
+                }
+            }
+        }
+        lin(name, X, Y, M, w16, w16_bytes);
+    }
+#endif
 
 #if !HY4_CUDA
     static bool is_sdot4_quant_fmt(int fmt) {
@@ -2057,17 +2418,20 @@ public:
 #if !HY4_CUDA
         if (g.is_gguf) {
             bool all_q = !g.experts.empty();
+            bool any_xxs_exp = false;
             for (const auto& er : g.experts) {
                 if (er.tier == 5) continue;
                 const uint8_t uc = er.up_code ? er.up_code : er.gu_code;
+                if (er.gu_code == FMT_G_IQ2_XXS || uc == FMT_G_IQ2_XXS || er.dn_code == FMT_G_IQ2_XXS) any_xxs_exp = true;
                 if (!is_sdot4_quant_fmt(er.gu_code) || !is_sdot4_quant_fmt(uc) || !is_sdot4_quant_fmt(er.dn_code)) {
                     all_q = false;
-                    break;
                 }
             }
             skd::moe_gguf_sdot4_ok() = all_q ? 1 : 0;
+            hipv2::wmma128::moe_gguf_has_xxs() = any_xxs_exp ? 1 : 0;
         } else {
             skd::moe_gguf_sdot4_ok() = 0;
+            hipv2::wmma128::moe_gguf_has_xxs() = 0;
         }
         if (g.is_gguf && gq::hip_device_arch(g.primary_gpu) == gq::HipArch::Rdna4) {
             skd::moe_dec_max_m() = 8;
@@ -2214,6 +2578,21 @@ public:
             int nth = getenv("HY4_CPU_THREADS") ? atoi(getenv("HY4_CPU_THREADS")) : CpuExperts::default_threads();
             if (g.is_gguf) {
                 if (!cpu.init_gguf(g.path, nth, g.gguf_expert_locs, &g.cpu_mask, err)) return false;
+                // Sync any experts demoted from RAM to NVMe by Linux VmSwap container-cap guard!
+                size_t demoted = 0;
+                for (int l = 0; l < 41; ++l) {
+                    for (int e = 0; e < 512; ++e) {
+                        const int idx = l * 512 + e;
+                        if (g.experts[idx].tier == 2 && !cpu.resident(l, e)) {
+                            if (g.cold_mask.empty()) g.cold_mask.assign(41, std::vector<bool>(512, false));
+                            g.cold_mask[(size_t)l][(size_t)e] = true;
+                            g.cpu_mask[(size_t)l][(size_t)e] = false;
+                            g.experts[idx].tier = 3;
+                            ++demoted;
+                        }
+                    }
+                }
+                if (demoted > 0) pf_swap_capped = true;
             } else {
                 if (!cpu.init(g.path, nth, &g.cpu_mask, err)) return false;
             }
@@ -2811,6 +3190,11 @@ public:
         for (int j = 0; j < 5; ++j) {
             std::string nm = j < 4 ? p + ".key_projs." + std::to_string(j) + ".weight" : p + ".value_proj.weight";
             const TInfo& t = ti(nm);
+#if !HY4_CUDA
+            if (g.is_gguf && !dump && T >= 128 &&
+                hipv2::wmma128::linear_f16_predeq_wmma128_gguf(st, t.fmt, tw(nm), (int)t.rows(), (int)t.cols(), er_h, (__half*)F2, (size_t)Tc * 16384 * sizeof(float), kv_f + (size_t)j * T * HID, T))
+                continue;
+#endif
             linear_h(st, t.fmt, tw(nm), (int)t.rows(), (int)t.cols(), er_h, kv_f + (size_t)j * T * HID, T);
         }
         const float kq_eps = g.is_gguf ? 0.0078125f : 1.1920929e-7f;  // Hy4.1 norm_key/norm_query bf16 eps (2^-7) vs legacy .strata
@@ -2837,6 +3221,13 @@ public:
     // iHC pre-mix + RMSNorm(nw) of cur = sum_h pre_h x_h  ->  outh (fp16) / outf (fp32, optional); post (4 per token) is produced for nout == 8
     void hc_pre(const float* xin, const float* hfn, const float* hsc, const float* hbs, const float* nw, int nout, int T, __half* outh, float* outf) {
         if (det_mix) {
+#if !HY4_CUDA
+            if (T >= 128) {
+                if (nout == 8) hipLaunchKernelGGL((k_hc_pre_fused_pf<8>), dim3(T), dim3(256), 0, st, xin, hfn, hsc, hbs, pre, post, c.hc_eps, c.hc_mag, nw, outh, outf, c.rms_eps);
+                else hipLaunchKernelGGL((k_hc_pre_fused_pf<4>), dim3(T), dim3(256), 0, st, xin, hfn, hsc, hbs, pre, post, c.hc_eps, c.hc_mag, nw, outh, outf, c.rms_eps);
+                return;
+            }
+#endif
             if (!hcpart) hcpart = dalloc<float>((size_t)Tc * 24 * 9);
             if (T >= 16) hipLaunchKernelGGL(k_hc_mix_part_d_batch, dim3((T + 31) / 32, 24), dim3(128), 0, st, xin, hfn, hcpart, nout, T);
             else hipLaunchKernelGGL(k_hc_mix_part_d, dim3(T, 24), dim3(128), 0, st, xin, hfn, hcpart, nout);
@@ -2938,28 +3329,31 @@ public:
         hipLaunchKernelGGL(idx::k_idx_select, dim3(T), dim3(256), 0, st, score, (int)ldS, p0, n_top, index_topk, keys, nkeys, p0d);
     }
 
-    void dequant_kvb_layer(int il) {
+    void dequant_kvb_layer(int il, bool transpose_k = (HY4_CUDA != 0)) {
         const int NH = heads(il);
         if (g.is_gguf) {
             const std::string nkb = L(il) + ".self_attn.attn_k_b.weight";
             const std::string nvb = L(il) + ".self_attn.attn_v_b.weight";
-            gq::dequant_gguf_kvb(st, ti(nkb).fmt, tw(nkb), ti(nvb).fmt, tw(nvb), wk_layer, wv_layer, NH, HY4_CUDA != 0);
+            gq::dequant_gguf_kvb(st, ti(nkb).fmt, tw(nkb), ti(nvb).fmt, tw(nvb), wk_layer, wv_layer, NH, transpose_k);
             return;
         }
         const std::string nm = L(il) + ".self_attn.kv_b_proj.weight";
         const TInfo& t = ti(nm);
         const uint8_t* W = (const uint8_t*)tw(nm);
 #if !HY4_CUDA
-        dim3 gk(NH * 6, 16), gv(NH * 256), blk(256);
-        switch (t.fmt) {
-            case FMT_S2: hipLaunchKernelGGL((k_dequant_wkt<FMT_S2>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S2>), gv, blk, 0, st, W, wv_layer, NH); break;
-            case FMT_S3: hipLaunchKernelGGL((k_dequant_wkt<FMT_S3>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S3>), gv, blk, 0, st, W, wv_layer, NH); break;
-            case FMT_S4: hipLaunchKernelGGL((k_dequant_wkt<FMT_S4>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S4>), gv, blk, 0, st, W, wv_layer, NH); break;
-            case FMT_S5: hipLaunchKernelGGL((k_dequant_wkt<FMT_S5>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S5>), gv, blk, 0, st, W, wv_layer, NH); break;
-            case FMT_S6: hipLaunchKernelGGL((k_dequant_wkt<FMT_S6>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S6>), gv, blk, 0, st, W, wv_layer, NH); break;
-            default:     hipLaunchKernelGGL((k_dequant_wkt<FMT_S8>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S8>), gv, blk, 0, st, W, wv_layer, NH); break;
+        if (!transpose_k) {
+            dim3 gk(NH * 6, 16), gv(NH * 256), blk(256);
+            switch (t.fmt) {
+                case FMT_S2: hipLaunchKernelGGL((k_dequant_wkt<FMT_S2>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S2>), gv, blk, 0, st, W, wv_layer, NH); break;
+                case FMT_S3: hipLaunchKernelGGL((k_dequant_wkt<FMT_S3>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S3>), gv, blk, 0, st, W, wv_layer, NH); break;
+                case FMT_S4: hipLaunchKernelGGL((k_dequant_wkt<FMT_S4>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S4>), gv, blk, 0, st, W, wv_layer, NH); break;
+                case FMT_S5: hipLaunchKernelGGL((k_dequant_wkt<FMT_S5>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S5>), gv, blk, 0, st, W, wv_layer, NH); break;
+                case FMT_S6: hipLaunchKernelGGL((k_dequant_wkt<FMT_S6>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S6>), gv, blk, 0, st, W, wv_layer, NH); break;
+                default:     hipLaunchKernelGGL((k_dequant_wkt<FMT_S8>), gk, blk, 0, st, W, wk_layer, NH); hipLaunchKernelGGL((k_dequant_wv<FMT_S8>), gv, blk, 0, st, W, wv_layer, NH); break;
+            }
+            return;
         }
-#else
+#endif
         dim3 grid(NH * 448), block(128);
         switch (t.fmt) {
             case FMT_S2: hipLaunchKernelGGL((k_split_kvb<FMT_S2>), grid, block, 0, st, W, wk_layer, wv_layer, NH); break;
@@ -2969,7 +3363,6 @@ public:
             case FMT_S6: hipLaunchKernelGGL((k_split_kvb<FMT_S6>), grid, block, 0, st, W, wk_layer, wv_layer, NH); break;
             default:     hipLaunchKernelGGL((k_split_kvb<FMT_S8>), grid, block, 0, st, W, wk_layer, wv_layer, NH); break;
         }
-#endif
     }
 
     void attention_layer(int il, int p0, int T, const TreeSpec* tree = nullptr) {
@@ -2995,7 +3388,8 @@ public:
 #endif
         const bool fused_attn = fused_gguf_attn || (lm_ok_m(T) && il < (int)lm_attn.size() && lm_attn[il].d_jobs != nullptr);
         const float* kv_a_out = fused_attn ? (F1 + 8192) : F1;
-        const bool w16_ok = !dump && Tc >= 2048;
+        const size_t f_buf_b = (size_t)Tc * 16384 * sizeof(float);
+        const size_t kva_scr_b = (size_t)(Tc * 16384 - T * 1024) * sizeof(float);
         if (fused_attn) {
 #if !HY4_CUDA
             if (fused_gguf_attn) { PS _q(this, "lin attn_qkvg_gguf_m1"); hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_attn[il], d_xq_cur, 1); }
@@ -3009,14 +3403,21 @@ public:
             if (xq_cur_ready) lin_xq(pa + ".q_a_proj.weight", d_xq_cur, cur_h, F1, T);
             else
 #endif
-            lin(pa + ".q_a_proj.weight", cur_h, F1, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1024]
+            lin(pa + ".q_a_proj.weight", cur_h, F1, T, !dump ? (__half*)F2 : nullptr, !dump ? f_buf_b : 0u);  // [T][1024]
             { PS _q(this, "q_a_rms"); hipLaunchKernelGGL(k_rms_rows, dim3(T), dim3(256), 0, st, F1, (const float*)tw(pa + ".q_a_layernorm.weight"), (float*)nullptr, qr_h, c.q_lora, c.rms_eps); }
-            lin(pa + ".q_b_proj.weight", qr_h, F2, T, w16_ok ? (__half*)F1 : nullptr);  // [T][NH*256]
 #if !HY4_CUDA
-            if (xq_cur_ready) lin_xq(pa + ".kv_a_proj_with_mqa.weight", d_xq_cur, cur_h, F1, T);
+            if (il >= 1 && !dump && T >= 128)
+                lin_preq8_oneshot(pa + ".q_b_proj.weight", qr_h, F2, T, F1, f_buf_b, (__half*)F1, f_buf_b);
             else
 #endif
-            lin(pa + ".kv_a_proj_with_mqa.weight", cur_h, F1, T, w16_ok ? (__half*)(F1 + (size_t)T * 1024) : nullptr);  // [T][576]  (qr_h already extracted)
+            lin(pa + ".q_b_proj.weight", qr_h, F2, T, !dump ? (__half*)F1 : nullptr, !dump ? f_buf_b : 0u);  // [T][NH*256]
+#if !HY4_CUDA
+            if (xq_cur_ready) lin_xq(pa + ".kv_a_proj_with_mqa.weight", d_xq_cur, cur_h, F1, T);
+            else if (il >= 1 && !dump && T >= 128)
+                lin_preq8_oneshot(pa + ".kv_a_proj_with_mqa.weight", cur_h, F1, T, F1 + (size_t)T * 1024, kva_scr_b, (__half*)(F1 + (size_t)T * 1024), kva_scr_b);
+            else
+#endif
+            lin(pa + ".kv_a_proj_with_mqa.weight", cur_h, F1, T, !dump ? (__half*)(F1 + (size_t)T * 1024) : nullptr, !dump ? kva_scr_b : 0u);  // [T][576]  (qr_h already extracted)
         }
         __half* cache = kcache[il];
         const int cslots = swa ? ring : slots_sparse;
@@ -3025,7 +3426,18 @@ public:
           if (p0d) mla_write_kv_d(st, kv_a_out, (const float*)tw(pa + ".kv_a_layernorm.weight"), cache, cslots, T, p0d, swa ? ring : 0, (float)theta(il), c.rms_eps, tpd, kv_q8);
           else mla_write_kv(st, kv_a_out, (const float*)tw(pa + ".kv_a_layernorm.weight"), cache, cslots, T, p0, swa ? ring : 0, (float)theta(il), c.rms_eps, tp, kv_q8); }
         const bool dec = T <= 8;
-        if (!dec) { PS _q(this, "dequant_kvb"); dequant_kvb_layer(il); }
+        const bool pred_list = !swa && index_on && ((is_tree ? (p0 + tree->max_depth() + 1) : (p0 + T)) > index_topk);
+        const int pred_mode = swa ? MLA_WINDOW : (pred_list ? MLA_LIST : MLA_CAUSAL);
+        const size_t qa_bytes = (size_t)Tc * 64 * 576 * sizeof(__half);
+        const size_t ctx_bytes = (size_t)Tc * 16384 * sizeof(float);
+        bool use_unabs = false;
+#if !HY4_CUDA
+        if (!dec && !is_tree && !dump && !capturing && (!vis || !vis->needs_fix(p0, T))) {
+            hipv2::mla_unabs::UnabsLayout ulay{};
+            use_unabs = hipv2::mla_unabs::plan_unabs_flash_mla(T, NH, p0, pred_mode, c.window, qa_bytes, ctx_bytes, ulay);
+        }
+#endif
+        if (!dec) { PS _q(this, "dequant_kvb"); dequant_kvb_layer(il, (HY4_CUDA != 0) || use_unabs); }
         { PS _q(this, "mla_prep_q");
           if (dec) {
               if (g.is_gguf) {
@@ -3038,7 +3450,8 @@ public:
               }
           } else {
 #if !HY4_CUDA
-              mla_prep_q_t(st, F2, wk_layer, qa_h, T, NH, p0, (float)theta(il));
+              if (use_unabs) hipv2::mla_unabs::mla_unabs_prep_q(st, F2, qa_h, T, NH, p0, (float)theta(il));
+              else mla_prep_q_t(st, F2, wk_layer, qa_h, T, NH, p0, (float)theta(il));
 #else
               mla_prep_q(st, F2, wk_layer, qa_h, T, NH, p0, (float)theta(il));
 #endif
@@ -3063,9 +3476,11 @@ public:
         if (!fused_attn) {
 #if !HY4_CUDA
             if (xq_cur_ready) lin_xq(pa + ".linear_gate.weight", d_xq_cur, cur_h, F3, T);
+            else if (il >= 1 && !dump && T >= 128)
+                lin_preq8_oneshot(pa + ".linear_gate.weight", cur_h, F3, T, F2, f_buf_b, (__half*)F2, f_buf_b);
             else
 #endif
-            lin(pa + ".linear_gate.weight", cur_h, F3, T, w16_ok ? (__half*)F2 : nullptr);  // [T][NH*256]
+            lin(pa + ".linear_gate.weight", cur_h, F3, T, !dump ? (__half*)F2 : nullptr, !dump ? f_buf_b : 0u);  // [T][NH*256]
         }
         const float* gate_buf = fused_attn ? F3_dec : F3;
         MlaAttnArgs a;
@@ -3116,6 +3531,12 @@ public:
             }
         } else {
             { PS _q(this, "mla_attend_vup_prefill");
+#if !HY4_CUDA
+              if (use_unabs) {
+                  hipv2::mla_unabs::mla_unabs_attend_vup(st, qa_h, qa_bytes, cache, (const float*)tw(pa + ".learnable_sink_param"),
+                                                         wk_layer, wv_layer, gate_buf, o_h, ctx_ws, ctx_bytes, a);
+              } else
+#endif
               if (mla_use_hip_v2(a)) {
                   mla_attend_dispatch(st, qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), (__half*)ctx_ws, a, mla_ws, mla_ws_bytes);
                   mla_vup(st, (const __half*)ctx_ws, wv_layer, gate_buf, o_h, a.M, a.NH);
@@ -3124,7 +3545,12 @@ public:
               }
             }
         }
-        lin(pa + ".o_proj.weight", o_h, F1, T, w16_ok ? (__half*)F2 : nullptr);  // [T][3072]
+#if !HY4_CUDA
+        if (il >= 1 && !dump && T >= 128)
+            lin_preq8_oneshot(pa + ".o_proj.weight", o_h, F1, T, F2, f_buf_b, (__half*)F2, f_buf_b);
+        else
+#endif
+        lin(pa + ".o_proj.weight", o_h, F1, T, !dump ? (__half*)F2 : nullptr, !dump ? f_buf_b : 0u);  // [T][3072]
         if (dump && il == dump_layer) maybe_dump("in_oproj", T, HID, F1);
         { PS _q(this, "o_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F1, (const float*)nullptr, (const float*)tw(pa + ".post_proj_norm.weight"), x, post, c.rms_eps); }
     }
@@ -3412,6 +3838,25 @@ public:
         (void)w_tot;
     }
 
+    void launch_f2h(const float* src, __half* dst, size_t n) {
+        if ((n & 3) == 0 && n >= 1024 && (((uintptr_t)src & 15) == 0) && (((uintptr_t)dst & 7) == 0))
+            hipLaunchKernelGGL(k_f2h_v4, dim3(((n >> 2) + 255) / 256), dim3(256), 0, st,
+                               reinterpret_cast<const float4*>(src), reinterpret_cast<uint2*>(dst), n >> 2);
+        else hipLaunchKernelGGL(k_f2h, dim3((n + 255) / 256), dim3(256), 0, st, src, dst, n);
+    }
+    void launch_swiglu_h(const float* a, const float* b, __half* out, size_t n) {
+        if ((n & 3) == 0 && n >= 1024 && (((uintptr_t)a & 15) == 0) && (((uintptr_t)b & 15) == 0) && (((uintptr_t)out & 7) == 0))
+            hipLaunchKernelGGL(k_swiglu_h_v4, dim3(((n >> 2) + 255) / 256), dim3(256), 0, st,
+                               reinterpret_cast<const float4*>(a), reinterpret_cast<const float4*>(b), reinterpret_cast<uint2*>(out), n >> 2);
+        else hipLaunchKernelGGL(k_swiglu_h, dim3((n + 255) / 256), dim3(256), 0, st, a, b, out, n);
+    }
+    void launch_add_inplace(float* dst, const float* src, size_t n) {
+        if ((n & 3) == 0 && n >= 1024 && (((uintptr_t)dst & 15) == 0) && (((uintptr_t)src & 15) == 0))
+            hipLaunchKernelGGL(k_add_inplace_v4, dim3(((n >> 2) + 255) / 256), dim3(256), 0, st,
+                               reinterpret_cast<float4*>(dst), reinterpret_cast<const float4*>(src), n >> 2);
+        else hipLaunchKernelGGL(k_add_inplace, dim3((n + 255) / 256), dim3(256), 0, st, dst, src, n);
+    }
+
     // MoE after the router and the latent down projection (z_f = [T][1536] fp32, moe_idx / moe_w on the device) for a layer whose experts are split between the GPU and the CPU.
     // Order: copy z / idx / w to the host, queue everything the GPU can do without the CPU experts (VRAM experts, shared experts), then run the CPU experts while the GPU works,
     // add their partial sum into zout_f and finish (up projection, combine).
@@ -3422,7 +3867,7 @@ public:
         if (pf_active(T)) {
             const int ml = il - 1;
             const bool do_pf_cpu = has_pf_cpu && !pf_use_gather(T);
-            const bool need_cpu_pass = has_cold || do_pf_cpu;
+            const bool need_cpu_pass = (!pf_streams_cold && has_cold) || do_pf_cpu;
             const bool need_idx_host = need_cpu_pass || pf_use_gather(T) || (total_vcache_nslots() > 1 && !vcache_frozen);
             if (need_idx_host) {
                 if (need_cpu_pass) {
@@ -3432,7 +3877,7 @@ public:
                 HCK(hipMemcpyAsync(h_idx, moe_idx, (size_t)T * 16 * 4, hipMemcpyDeviceToHost, st));
                 HCK(hipEventRecord(ev_hyb, st));
             }
-            { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
+            { PS _q(this, "f2h"); launch_f2h(z_f, z_h, nz); }
             peers_launch(il, T);
             bool cpu_submitted = false;
             double t_cpu0 = 0.0;
@@ -3538,8 +3983,7 @@ public:
                         tbl[eo.first].pad = 0;
                     }
                     HCK(hipMemcpyAsync(d_pf_dyn_table[b], tbl, 512 * sizeof(ExpertDev), hipMemcpyHostToDevice, st));
-                    { PS _q(this, "moe_experts(pf_gather)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, bi == 0 ? zout_f : d_zcpu, T, mws); }
-                    if (bi > 0) hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
+                    { PS _q(this, "moe_experts(pf_gather)"); moe_experts(st, g.d_sec4, d_pf_dyn_table[b], z_h, moe_idx, moe_w, nullptr, T, mws, nullptr, nullptr, nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half)); }
                     HCK(hipEventRecord(ev_pf_done[b], st));
                     ev_pf_done_set[b] = true;
                     if (!pf_bounce && pf_nbuf == 1 && bi + 1 < nb && !gbatches[bi + 1].runs.empty()) {
@@ -3550,21 +3994,47 @@ public:
                         ev_pf_copy_set[0] = true;
                     }
                 }
+                { PS _q(this, "moe_reduce(pf_gather)"); moe_reduce_only(st, mws, T, d_pf_gpu_masks + (size_t)ml * 512, moe_idx, zout_f); }
                 if (pf_bounce) pf_pool.wait();
             } else {
-                // Full-layer pipelined streaming (T >= pf_gather_max_T, e.g. Tc=4096/8192): DMA overlaps attention + earlier groups, skipping VRAM/vcache experts!
+                // Full-layer pipelined streaming (T >= pf_gather_max_T, e.g. Tc=2048/4096/8192):
+                // Group 0 runs GPU0 VRAM/vcache experts with ZERO H2D wait while st2 streams cold RAM/NVMe groups!
+                // Deferred rank-order exact k_moe_reduce runs ONCE after all groups -> 0 ULP sum-order drift vs 100% VRAM!
                 const std::vector<PfGroup>& gs = pf_groups[ml];
+                const bool d2d_vc_ok = (total_vcache_nslots() > 1 && !vcache_frozen && peer_runs.empty() && !pf_layer_cnt.empty());
+                bool idx_counted = false;
                 for (size_t gi = 0; gi < gs.size(); ++gi) {
                     const PfGroup& G = gs[gi];
-                    const int k = G.seq, b = k % pf_nbuf;
-                    pf_pump(k);
-                    if (!G.runs.empty()) HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
-                    { PS _q(this, "moe_experts(pf)"); moe_experts(st, g.d_sec4, G.table, z_h, moe_idx, moe_w, gi == 0 ? zout_f : d_zcpu, T, mws); }
-                    if (gi > 0) hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
-                    HCK(hipEventRecord(ev_pf_done[b], st));
-                    ev_pf_done_set[b] = true;
-                    ++pf_next_comp;
-                    pf_pump(k + pf_nbuf);
+                    const int k = G.dma_seq;
+                    const int b = (k >= 0) ? (k % pf_nbuf) : -1;
+                    if (k >= 0) {
+                        pf_pump(k);
+                        HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
+                    } else if (pf_ndma > 0) {
+                        pf_prefetch_async(pf_layer_first_dma[ml] + pf_nbuf - 1);
+                    }
+                    { PS _q(this, "moe_experts(pf)"); moe_experts(st, g.d_sec4, G.table, z_h, moe_idx, moe_w, nullptr, T, mws, nullptr, nullptr, nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half)); }
+                    if (k >= 0 && d2d_vc_ok && !G.exp_offs.empty() && !G.has_disk) {
+                        if (!idx_counted && need_idx_host && !need_cpu_pass) {
+                            HCK(hipEventSynchronize(ev_hyb));
+                            for (size_t i = 0; i < (size_t)T * 16; ++i) {
+                                const int e = h_idx[i];
+                                if (e >= 0 && e < 512) ++pf_layer_cnt[(size_t)ml * 512 + (size_t)e];
+                            }
+                            pf_chunk_tokens = T;
+                            idx_counted = true;
+                        }
+                        if (idx_counted || cpu_submitted) {
+                            vcache_fold_layer_pf(ml, T);
+                            vcache_d2d_swap_group(ml, G, b);
+                        }
+                    }
+                    if (k >= 0) {
+                        HCK(hipEventRecord(ev_pf_done[b], st));
+                        ev_pf_done_set[b] = true;
+                        ++pf_next_comp;
+                        pf_prefetch_async(k + pf_nbuf);
+                    }
                     // Launch parallel CPU subset (cold + pf_cpu_flag) right after group 0 is queued so CPU runs concurrently with remaining PCIe+GPU groups!
                     if (gi == 0 && need_cpu_pass) {
                         t_cpu0 = now_s();
@@ -3573,7 +4043,7 @@ public:
                             const int e = h_idx[i];
                             uint8_t u = 0;
                             if (e >= 0 && e < 512) {
-                                if (has_cold && cold_flag[(size_t)ml * 512 + (size_t)e]) u = 1;
+                                if (!pf_streams_cold && has_cold && cold_flag[(size_t)ml * 512 + (size_t)e]) u = 1;
                                 if (do_pf_cpu && pf_cpu_flag[(size_t)ml * 512 + (size_t)e]) u = 1;
                                 if (total_vcache_nslots() > 1 && !vcache_frozen && !pf_layer_cnt.empty()) {
                                     ++pf_layer_cnt[(size_t)ml * 512 + (size_t)e];
@@ -3582,11 +4052,13 @@ public:
                             }
                             h_use[i] = u;
                         }
+                        idx_counted = true;
                         cpu.submit(ml, T, h_z, h_idx, h_w, h_use.data(), h_zcpu);
                         cpu_submitted = true;
                     }
                 }
-                if (need_idx_host && !need_cpu_pass) {
+                { PS _q(this, "moe_reduce(pf)"); moe_reduce_only(st, mws, T, d_pf_gpu_masks + (size_t)ml * 512, moe_idx, zout_f); }
+                if (need_idx_host && !need_cpu_pass && !idx_counted) {
                     HCK(hipEventSynchronize(ev_hyb));
                     for (size_t i = 0; i < (size_t)T * 16; ++i) {
                         const int e = h_idx[i];
@@ -3617,13 +4089,31 @@ public:
                 HCK(hipMemcpyAsync(d_zcpu, h_zcpu, nz * 4, hipMemcpyHostToDevice, st));
                 hipLaunchKernelGGL(k_add_inplace, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, (const float*)d_zcpu, nz);
             }
-            { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz); }
-            const bool w16_ok = !dump && Tc >= 2048;
-            lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T, w16_ok ? (__half*)F1 : nullptr);  // [T][3072]
-            lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
-            lin(pm + ".shared_experts.up_proj.weight", cur_h, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
-            { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3m, H1, nz); }
-            lin(pm + ".shared_experts.down_proj.weight", H1, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
+            { PS _q(this, "f2h"); launch_f2h(zout_f, z_h, nz); }
+            const size_t f_buf_b = (size_t)Tc * 16384 * sizeof(float);
+            const size_t sh_scr_b = (size_t)(Tc * 16384 - T * 5120) * sizeof(float);
+#if !HY4_CUDA
+            if (!dump && T >= 128) {
+                lin_preq8_oneshot(pm + ".routed_expert_up_proj.weight", z_h, F2, T, F1, f_buf_b, (__half*)F1, f_buf_b);
+                const std::string sh_g = pm + ".shared_experts.gate_proj.weight";
+                const std::string sh_u = pm + ".shared_experts.up_proj.weight";
+                uint8_t* sh_scr = reinterpret_cast<uint8_t*>(F1 + (size_t)T * 5120);
+                const auto pq_sh = prep_preq8(cur_h, T, HID, sh_scr, sh_scr_b);
+                void* sh_ws = pq_sh.Xq ? (sh_scr + pq_sh.used_bytes) : nullptr;
+                const size_t sh_ws_b = pq_sh.Xq ? (sh_scr_b - pq_sh.used_bytes) : 0u;
+                lin_preq8(sh_g, pq_sh, sh_ws, sh_ws_b, cur_h, F1, T, (__half*)(F1 + (size_t)T * 5120), sh_scr_b);
+                lin_preq8(sh_u, pq_sh, sh_ws, sh_ws_b, cur_h, F3m, T, (__half*)(F1 + (size_t)T * 5120), sh_scr_b);
+                { PS _q(this, "swiglu"); launch_swiglu_h(F1, F3m, H1, nz); }
+                lin_preq8_oneshot(pm + ".shared_experts.down_proj.weight", H1, F3m, T, F1 + (size_t)T * 5120, sh_scr_b, (__half*)(F1 + (size_t)T * 5120), sh_scr_b);
+            } else
+#endif
+            {
+                lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T, !dump ? (__half*)F1 : nullptr, !dump ? f_buf_b : 0u);  // [T][3072]
+                lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T, !dump ? (__half*)(F1 + (size_t)T * 5120) : nullptr, !dump ? sh_scr_b : 0u);
+                lin(pm + ".shared_experts.up_proj.weight", cur_h, F3m, T, !dump ? (__half*)(F1 + (size_t)T * 5120) : nullptr, !dump ? sh_scr_b : 0u);
+                { PS _q(this, "swiglu"); launch_swiglu_h(F1, F3m, H1, nz); }
+                lin(pm + ".shared_experts.down_proj.weight", H1, F3m, T, !dump ? (__half*)(F1 + (size_t)T * 5120) : nullptr, !dump ? sh_scr_b : 0u);
+            }
             { PS _q(this, "combine_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3m, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, c.rms_eps); }
             return;
         }
@@ -3694,7 +4184,8 @@ public:
 #else
         const bool xq_cur_ready = false;
 #endif
-        const bool w16_ok = !dump && Tc >= 2048;
+        const size_t f_buf_b = (size_t)Tc * 16384 * sizeof(float);
+        const size_t qa_buf_b = (size_t)Tc * 64 * 576 * sizeof(__half);
         if (il == 0) {
 #if !HY4_CUDA
             if (xq_cur_ready && T == 1 && linmulti_m1_on() && lm_gguf_mlp0.n_jobs > 0) {
@@ -3711,13 +4202,13 @@ public:
                 } else
 #endif
                 {
-                    lin(pm + ".gate_proj.weight", cur_h, F1, T, w16_ok ? (__half*)F2 : nullptr);  // [T][13824]
-                    lin(pm + ".up_proj.weight", cur_h, F2, T);
+                    lin(pm + ".gate_proj.weight", cur_h, F1, T, !dump ? (__half*)F2 : nullptr, !dump ? f_buf_b : 0u);  // [T][13824]
+                    lin(pm + ".up_proj.weight", cur_h, F2, T, !dump ? qa_h : nullptr, !dump ? qa_buf_b : 0u);
                 }
             }
             size_t n = (size_t)T * 13824;
-            { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((n + 255) / 256), dim3(256), 0, st, F1, F2, H1, n); }
-            lin(pm + ".down_proj.weight", H1, F3, T, w16_ok ? (__half*)F2 : nullptr);  // [T][3072]
+            { PS _q(this, "swiglu"); launch_swiglu_h(F1, F2, H1, n); }
+            lin(pm + ".down_proj.weight", H1, F3, T, !dump ? (__half*)F2 : nullptr, !dump ? f_buf_b : 0u);  // [T][3072]
             { PS _q(this, "o_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F3, (const float*)nullptr, (const float*)tw(pm + ".post_fc2_norm.weight"), x, post, c.rms_eps); }
         } else {
             // router
@@ -3730,6 +4221,9 @@ public:
                 else if (T <= 6) hipLaunchKernelGGL((k_f32_gemv_t<6>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
                 else if (T <= 8) hipLaunchKernelGGL((k_f32_gemv_t<8>), dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
                 else if (T <= 16) hipLaunchKernelGGL(k_f32_gemv, dim3(512), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
+#if !HY4_CUDA
+                else if (!dump && T >= 128 && hipv2::wmma128::f32_gemm_wmma2t(st, rw, (const float*)cur_f, F1, 512, HID, T)) {}
+#endif
                 else hipLaunchKernelGGL(k_f32_gemm, dim3(8, (T + 63) / 64), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, T);
             }
             const bool expert_peers = has_expert_peers();
@@ -3746,9 +4240,11 @@ public:
             size_t nz = (size_t)T * 1536;
 #if !HY4_CUDA
             if (xq_cur_ready) lin_xq(pm + ".routed_expert_down_proj.weight", d_xq_cur, cur_h, z_f, T);
+            else if (!dump && T >= 128)
+                lin_preq8_oneshot(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, F2, f_buf_b, (__half*)F2, f_buf_b);
             else
 #endif
-            lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, w16_ok ? (__half*)F2 : nullptr);  // [T][1536]
+            lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, T, !dump ? (__half*)F2 : nullptr, !dump ? f_buf_b : 0u);  // [T][1536]
             if (hyb) { moe_hybrid_tail(il, T, pm); } else {
             void* mws = T <= 8 ? moe_ws_dec : moe_ws;
             const int moe_dec_lim = g.is_gguf
@@ -3757,17 +4253,22 @@ public:
             const bool nof = T <= std::min(8, moe_dec_lim) && (tune & TN_NOF2H) && !expert_peers;  // fp32 latent read directly by the expert kernels, fp16 result written by their reduce
             if (nof) { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, nullptr, moe_idx, moe_w, zout_f, T, mws, z_f, z_h, route_now ? slot_rec : nullptr); }
             else {
-            { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, z_f, z_h, nz); }
+            { PS _q(this, "f2h"); launch_f2h(z_f, z_h, nz); }
             peers_launch(il, T);
             float* reduced = zout_f;
 #ifdef STRATA_HY4_DISTRIBUTED
             if (remote_experts) reduced = nullptr;
 #endif
-            { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, reduced, T, mws, nullptr, nullptr, route_now ? slot_rec : nullptr); }
+            { PS _q(this, "moe_experts"); moe_experts(st, g.d_sec4, d_experts + (size_t)(il - 1) * 512, z_h, moe_idx, moe_w, reduced, T, mws, nullptr, nullptr, route_now ? slot_rec : nullptr, 0, (!dump && T >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half)); }
             peers_gather(il, T);
-            { PS _q(this, "f2h"); hipLaunchKernelGGL(k_f2h, dim3((nz + 255) / 256), dim3(256), 0, st, zout_f, z_h, nz); }
+            { PS _q(this, "f2h"); launch_f2h(zout_f, z_h, nz); }
             }
-            lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T, w16_ok ? (__half*)F1 : nullptr);  // [T][3072]
+#if !HY4_CUDA
+            if (!dump && T >= 128)
+                lin_preq8_oneshot(pm + ".routed_expert_up_proj.weight", z_h, F2, T, F1, f_buf_b, (__half*)F1, f_buf_b);
+            else
+#endif
+            lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T, !dump ? (__half*)F1 : nullptr, !dump ? f_buf_b : 0u);  // [T][3072]
 #if !HY4_CUDA
             const bool use_gguf_sh = xq_cur_ready && T == 1 && linmulti_m1_on() && (il - 1) < (int)lm_gguf_sh.size() && lm_gguf_sh[il - 1].n_jobs > 0;
 #else
@@ -3775,6 +4276,7 @@ public:
 #endif
             const bool use_sh = use_gguf_sh || (lm_ok_m(T) && (il - 1) < (int)lm_sh.size() && lm_sh[il - 1].d_jobs);
             float* F3m = use_sh ? F3_dec : (dump ? F3 : (F1 + (size_t)T * 1536));
+            const size_t sh_scr_b = (size_t)(Tc * 16384 - T * 5120) * sizeof(float);
             if (use_sh) {
 #if !HY4_CUDA
                 if (use_gguf_sh) { PS _q(this, "lin shared_gu_gguf_m1"); hipv2::sdot4::launch_linmulti_sdot4(st, lm_gguf_sh[il - 1], d_xq_cur, 1); }
@@ -3786,15 +4288,29 @@ public:
                 if (xq_cur_ready) {
                     lin_xq(pm + ".shared_experts.gate_proj.weight", d_xq_cur, cur_h, F1, T);
                     lin_xq(pm + ".shared_experts.up_proj.weight", d_xq_cur, cur_h, F3m, T);
+                } else if (!dump && T >= 128) {
+                    const std::string sh_g = pm + ".shared_experts.gate_proj.weight";
+                    const std::string sh_u = pm + ".shared_experts.up_proj.weight";
+                    uint8_t* sh_scr = reinterpret_cast<uint8_t*>(F1 + (size_t)T * 5120);
+                    const auto pq_sh = prep_preq8(cur_h, T, HID, sh_scr, sh_scr_b);
+                    void* sh_ws = pq_sh.Xq ? (sh_scr + pq_sh.used_bytes) : nullptr;
+                    const size_t sh_ws_b = pq_sh.Xq ? (sh_scr_b - pq_sh.used_bytes) : 0u;
+                    lin_preq8(sh_g, pq_sh, sh_ws, sh_ws_b, cur_h, F1, T, (__half*)(F1 + (size_t)T * 5120), sh_scr_b);
+                    lin_preq8(sh_u, pq_sh, sh_ws, sh_ws_b, cur_h, F3m, T, (__half*)(F1 + (size_t)T * 5120), sh_scr_b);
                 } else
 #endif
                 {
-                    lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);  // [T][1536]
-                    lin(pm + ".shared_experts.up_proj.weight", cur_h, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);
+                    lin(pm + ".shared_experts.gate_proj.weight", cur_h, F1, T, !dump ? (__half*)(F1 + (size_t)T * 5120) : nullptr, !dump ? sh_scr_b : 0u);  // [T][1536]
+                    lin(pm + ".shared_experts.up_proj.weight", cur_h, F3m, T, !dump ? (__half*)(F1 + (size_t)T * 5120) : nullptr, !dump ? sh_scr_b : 0u);
                 }
             }
-            { PS _q(this, "swiglu"); hipLaunchKernelGGL(k_swiglu_h, dim3((nz + 255) / 256), dim3(256), 0, st, F1, F3m, H1, nz); }
-            lin(pm + ".shared_experts.down_proj.weight", H1, F3m, T, w16_ok ? (__half*)(F1 + (size_t)T * 5120) : nullptr);  // [T][3072]
+            { PS _q(this, "swiglu"); launch_swiglu_h(F1, F3m, H1, nz); }
+#if !HY4_CUDA
+            if (!dump && T >= 128)
+                lin_preq8_oneshot(pm + ".shared_experts.down_proj.weight", H1, F3m, T, F1 + (size_t)T * 5120, sh_scr_b, (__half*)(F1 + (size_t)T * 5120), sh_scr_b);
+            else
+#endif
+            lin(pm + ".shared_experts.down_proj.weight", H1, F3m, T, !dump ? (__half*)(F1 + (size_t)T * 5120) : nullptr, !dump ? sh_scr_b : 0u);  // [T][3072]
             { PS _q(this, "combine_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(T), dim3(256), 0, st, F2, (const float*)F3m, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, c.rms_eps); }
             }
         }
@@ -4733,7 +5249,7 @@ public:
                 maybe_dump("x_L" + std::to_string(il) + "_engram", T, 4 * HID, x, 4);
             }
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); p_eng += tb - ta; ta = tb; }
-            if (il >= 1 && pf_pipe) pf_pump(pf_layer_first[il - 1] + pf_nbuf - 1);
+            if (il >= 1 && pf_pipe && pf_ndma > 0) pf_prefetch_async(pf_layer_first_dma[il - 1] + pf_nbuf - 1);
             attention_layer(il, p0, T, tree);
             maybe_dump("x_L" + std::to_string(il) + "_attn", T, 4 * HID, x, 4);
             if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (c.is_swa[il] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
@@ -4744,6 +5260,307 @@ public:
         if (T >= 16 && total_vcache_nslots() > 0 && !vcache_frozen) vcache_rebalance_prefill();
         if (!is_tree && tok_all) engram_carry.sync_from_history(tok_all, p0 + T);
         return true;
+    }
+
+    // ---- Wave-2: 1-Pass 8K Layer-Major Superchunk + Async H2D Under Attention ----
+    // On discrete hybrid AMD/CUDA cards (R9700 32G, 7900 XT 20G, 6700 XT 12G), streams each MoE layer's cold RAM/NVMe
+    // experts ONCE across K ascending Tc-sized micro-batches (e.g. 2x4096 or 4x2048 -> 1x8192), cutting PCIe/NVMe H2D
+    // traffic 2x-4x and hiding Layer L+1 H2D behind all K micro-batches of dense attention + shared experts!
+    bool can_superchunk_lm(int T_rem) const {
+        if (getenv("HY4_SUPERCHUNK_LM") && atoi(getenv("HY4_SUPERCHUNK_LM")) == 0) return false;
+        if (!hyb || gpu_is_uma(g.primary_gpu) || !pf_stream || pf_ndma <= 0) return false;
+        if (dump || vis || has_expert_peers()) return false;
+        if (!pf_streams_cold && has_cold) return false;
+        if (has_pf_cpu) return false;
+        return T_rem > Tc;
+    }
+    int pick_superchunk_T(int T_rem) {
+        if (!can_superchunk_lm(T_rem)) return std::min(Tc, T_rem);
+        const int max_sc = getenv("HY4_SUPERCHUNK_MAX_T") ? std::max(Tc, atoi(getenv("HY4_SUPERCHUNK_MAX_T"))) : 8192;
+        int want = std::min(T_rem, max_sc);
+        if (want <= Tc) return want;
+        if (want <= sc_cap) return want;
+        size_t fr = 0, tot = 0;
+        HCK(hipMemGetInfo(&fr, &tot));
+        const size_t keep_margin = (tot <= ((size_t)14 << 30)) ? ((size_t)320 << 20) : ((size_t)512 << 20);
+        // State per token: sc_x(49152) + sc_cur_h(6144) + sc_z_h(3072) + sc_zout_d(12288) + post/idx/w(144) = 70,800 B/tok
+        constexpr size_t kBytesPerTok = 70800;
+        if (fr <= keep_margin + (size_t)(Tc + 1) * kBytesPerTok) return std::min(Tc, T_rem);
+        const int fit_tok = (int)((fr - keep_margin) / kBytesPerTok);
+        // Round down to a multiple of Tc (or T_rem if T_rem fits cleanly!) so micro-batches stay maximal
+        int chosen = (want <= fit_tok) ? want : ((fit_tok / Tc) * Tc);
+        if (chosen <= Tc) return std::min(Tc, T_rem);
+        return std::min(T_rem, chosen);
+    }
+    bool forward_superchunk_lm(const int32_t* tok_all, int p0, int T_super, int& last_T_out, std::string& err) {
+        if (kv_resident_on) {
+            kv_select_tier(p0 + T_super);
+        } else if (!kv_is_host && p0 + T_super + 16 > kv_alloc_pos) {
+            kv_grow_to(p0 + T_super + 16);
+        }
+        if (!sc_ensure(T_super)) {
+            // OOM-safe fallback: process sequentially in Tc chunks
+            int done = 0;
+            while (done < T_super) {
+                const int Tm = std::min(Tc, T_super - done);
+                if (!forward_chunk(tok_all, p0 + done, Tm, err)) return false;
+                last_T_out = Tm;
+                done += Tm;
+            }
+            return true;
+        }
+        gq::hip_turbo_stats().superchunk_lm_hits.fetch_add(1, std::memory_order_relaxed);
+        const int K = (T_super + Tc - 1) / Tc;
+        std::vector<int> mb_off(K), mb_T(K);
+        for (int mb = 0; mb < K; ++mb) {
+            mb_off[mb] = mb * Tc;
+            mb_T[mb] = std::min(Tc, T_super - mb_off[mb]);
+        }
+        last_T_out = mb_T[K - 1];
+
+        // Async Engram prefetch for all 4 modules across [p0, p0 + T_super) overlapped with Layer 0..emeta.layers[mo]
+        const size_t rb = engram_ready ? eio.row_bytes() : 0;
+        std::vector<uint8_t> sc_eraw[4], sc_evalid[4];
+        std::promise<void> sc_m0_prom;
+        std::future<void> sc_m0_fut = sc_m0_prom.get_future();
+        std::future<void> sc_eng_fut;
+        bool sc_eng_ok[4] = {true, true, true, true};
+        std::string sc_eng_err;
+        if (engram_ready) {
+            for (int mo = 0; mo < 4; ++mo) {
+                sc_eraw[mo].resize((size_t)T_super * 16 * rb);
+                sc_evalid[mo].resize((size_t)T_super * 16);
+            }
+            sc_eng_fut = std::async(std::launch::async, [&]() {
+                std::vector<uint64_t> ids((size_t)T_super * 16);
+                for (int mo = 0; mo < 4; ++mo) {
+                    engram_hash(emeta, mo, tok_all, p0, p0 + T_super, ids.data(), sc_evalid[mo].data());
+                    std::string e2;
+                    if (!eio.fetch_raw(ids.data(), ids.size(), sc_eraw[mo].data(), e2)) {
+                        sc_eng_ok[mo] = false;
+                        if (sc_eng_err.empty()) sc_eng_err = e2;
+                    }
+                    if (mo == 0) sc_m0_prom.set_value();
+                }
+            });
+        }
+        bool eng_m0_done = false, eng_rest_done = false;
+        auto wait_eng_cleanup = [&]() {
+            if (sc_eng_fut.valid()) sc_eng_fut.wait();
+        };
+
+        // Layer 0 (dense MLP, ascending micro-batches)
+        {
+            double ta = 0;
+            if (prof) { HCK(hipStreamSynchronize(st)); ta = now_s(); }
+            const bool saved_dfly = dfly_cap;
+            for (int mb = 0; mb < K; ++mb) {
+                const int Tm = mb_T[mb], off = mb_off[mb];
+                dfly_cap = saved_dfly && (mb == K - 1);
+                HCK(hipMemcpyAsync(d_ids, tok_all + p0 + off, (size_t)Tm * 4, hipMemcpyHostToDevice, st));
+                emit_embed_hc(Tm);
+                attention_layer(0, p0 + off, Tm, nullptr);
+                if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (c.is_swa[0] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
+                mlp_layer(0, Tm);
+                HCK(hipMemcpyAsync(sc_x + (size_t)off * 4 * HID, x, (size_t)Tm * 4 * HID * 4, hipMemcpyDeviceToDevice, st));
+                if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); p_mlp0 += tb - ta; ta = tb; }
+            }
+            dfly_cap = saved_dfly;
+        }
+
+        // Layers 1..41: 1-Pass MoE streaming across all K micro-batches + async H2D under Attention!
+        pf_begin_chunk();
+        const size_t f_buf_b = (size_t)Tc * 16384 * sizeof(float);
+        const bool track_vc = (total_vcache_nslots() > 1 && !vcache_frozen && !pf_layer_cnt.empty());
+        for (int il = 1; il < c.n_layers; ++il) {
+            const int ml = il - 1;
+            const std::string pm = L(il) + ".mlp";
+            int mo = -1;
+            for (int j = 0; j < 4; ++j) if (emeta.layers[j] == il) mo = j;
+            if (engram_ready && mo >= 0) {
+                double tq = now_s();
+                if (mo == 0 && !eng_m0_done) { sc_m0_fut.get(); eng_m0_done = true; }
+                else if (mo > 0 && !eng_rest_done) { sc_eng_fut.get(); eng_rest_done = true; }
+                t_engram_cpu += now_s() - tq;
+                if (!sc_eng_ok[mo]) { wait_eng_cleanup(); err = sc_eng_err; return false; }
+            }
+            // Start Layer il cold-expert H2D (or async NVMe/DDR pack when bounce) BEFORE all K micro-batches of Attention!
+            if (pf_ndma > 0) pf_prefetch_async(pf_layer_first_dma[ml] + pf_nbuf - 1);
+
+            const float* hfn = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_fn");
+            const float* hsc = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_scale");
+            const float* hbs = (const float*)tw(L(il) + ".hc_mlp_layer.hc_pre.hc_base");
+            const float* ln_w = (const float*)tw(L(il) + ".post_attention_layernorm.weight");
+            const float* rw = (const float*)tw(pm + ".gate.weight");
+            const float* rb_bias = (const float*)tw(pm + ".gate.e_score_correction_bias");
+            const uint4* ex_res = (const uint4*)(d_experts + (size_t)ml * 512);
+            const bool saved_dfly = dfly_cap;
+
+            // Pass 1: ascending micro-batches (Engram -> Attention -> MLP pre-MoE)
+            for (int mb = 0; mb < K; ++mb) {
+                const int Tm = mb_T[mb], off = mb_off[mb];
+                const size_t nz = (size_t)Tm * 1536;
+                double ta = 0;
+                if (prof) { HCK(hipStreamSynchronize(st)); ta = now_s(); }
+                HCK(hipMemcpyAsync(x, sc_x + (size_t)off * 4 * HID, (size_t)Tm * 4 * HID * 4, hipMemcpyDeviceToDevice, st));
+                if (mo >= 0 && engram_ready) {
+                    HCK(hipMemcpyAsync(d_eraw[mo], sc_eraw[mo].data() + (size_t)off * 16 * rb, (size_t)Tm * 16 * rb, hipMemcpyHostToDevice, st));
+                    HCK(hipMemcpyAsync(d_evalid[mo], sc_evalid[mo].data() + (size_t)off * 16, (size_t)Tm * 16, hipMemcpyHostToDevice, st));
+                    { PS _q(this, "engram_layer"); engram_layer(mo, il, Tm); }
+                }
+                if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); p_eng += tb - ta; ta = tb; }
+                dfly_cap = saved_dfly && (mb == K - 1);
+                attention_layer(il, p0 + off, Tm, nullptr);
+                if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); (c.is_swa[il] ? p_attn_swa : p_attn_sp) += tb - ta; ta = tb; }
+                HCK(hipMemcpyAsync(sc_x + (size_t)off * 4 * HID, x, (size_t)Tm * 4 * HID * 4, hipMemcpyDeviceToDevice, st));
+                { PS _q(this, "hc_mix"); hc_pre(x, hfn, hsc, hbs, ln_w, 8, Tm, cur_h, cur_f); }
+                { PS _q(this, "router_gemv");
+#if !HY4_CUDA
+                  if (!dump && Tm >= 128 && hipv2::wmma128::f32_gemm_wmma2t(st, rw, (const float*)cur_f, F1, 512, HID, Tm)) {} else
+#endif
+                  hipLaunchKernelGGL(k_f32_gemm, dim3(8, (Tm + 63) / 64), dim3(256), 0, st, rw, (const float*)cur_f, F1, 512, HID, Tm); }
+                { PS _q(this, "router_topk");
+                  if (tune & TN_TOPK) hipLaunchKernelGGL(k_router_topk_w32, dim3(Tm), dim3(32), 0, st, F1, rb_bias, moe_idx, moe_w, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, route_prior, ex_res);
+                  else hipLaunchKernelGGL(k_router_topk, dim3(Tm), dim3(256), 0, st, F1, rb_bias, moe_idx, moe_w, 512, 16, c.routed_scale, (const uint4*)nullptr, (uint4*)nullptr, route_prior, ex_res); }
+#if !HY4_CUDA
+                if (Tm >= 128)
+                    lin_preq8_oneshot(pm + ".routed_expert_down_proj.weight", cur_h, z_f, Tm, F2, f_buf_b, (__half*)F2, f_buf_b);
+                else
+#endif
+                lin(pm + ".routed_expert_down_proj.weight", cur_h, z_f, Tm, (__half*)F2, f_buf_b);
+                { PS _q(this, "f2h"); launch_f2h(z_f, z_h, nz); }
+                HCK(hipMemcpyAsync(sc_cur_h + (size_t)off * HID, cur_h, (size_t)Tm * HID * 2, hipMemcpyDeviceToDevice, st));
+                HCK(hipMemcpyAsync(sc_z_h   + (size_t)off * 1536, z_h, nz * 2, hipMemcpyDeviceToDevice, st));
+                HCK(hipMemcpyAsync(sc_post  + (size_t)off * 4, post, (size_t)Tm * 4 * 4, hipMemcpyDeviceToDevice, st));
+                HCK(hipMemcpyAsync(sc_idx   + (size_t)off * 16, moe_idx, (size_t)Tm * 16 * 4, hipMemcpyDeviceToDevice, st));
+                HCK(hipMemcpyAsync(sc_w     + (size_t)off * 16, moe_w, (size_t)Tm * 16 * 4, hipMemcpyDeviceToDevice, st));
+                if (track_vc && mb == K - 1) {
+                    // Track hot expert hits from the final micro-batch for post-prefill vcache promotion (0 extra sync during mb < K-1!)
+                    HCK(hipMemcpyAsync(h_idx, moe_idx, (size_t)Tm * 16 * 4, hipMemcpyDeviceToHost, st));
+                    HCK(hipEventRecord(ev_hyb, st));
+                }
+                if (prof) { HCK(hipStreamSynchronize(st)); double tb = now_s(); p_moe += tb - ta; }
+            }
+            dfly_cap = saved_dfly;
+
+            // Pass 2: 1-Pass MoE streaming — each expert group DMA'd ONCE and evaluated across all K micro-batches!
+            double tm0 = 0;
+            if (prof) { HCK(hipStreamSynchronize(st)); tm0 = now_s(); }
+            HCK(hipMemsetAsync(sc_zout_d, 0, (size_t)T_super * 1536 * sizeof(double), st));
+            const std::vector<PfGroup>& gs = pf_groups[ml];
+            bool sc_idx_counted = false;
+            for (size_t gi = 0; gi < gs.size(); ++gi) {
+                const PfGroup& G = gs[gi];
+                const int k = G.dma_seq;
+                const int b = (k >= 0) ? (k % pf_nbuf) : -1;
+                if (k >= 0) {
+                    pf_pump(k);
+                    HCK(hipStreamWaitEvent(st, ev_pf_copy[b], 0));
+                } else if (pf_ndma > 0) {
+                    pf_prefetch_async(pf_layer_first_dma[ml] + pf_nbuf - 1);
+                }
+                for (int mb = 0; mb < K; ++mb) {
+                    const int Tm = mb_T[mb], off = mb_off[mb];
+                    const size_t nz = (size_t)Tm * 1536;
+                    { PS _q(this, "moe_experts(sc)");
+                      moe_experts(st, g.d_sec4, G.table,
+                                  sc_z_h + (size_t)off * 1536,
+                                  sc_idx + (size_t)off * 16,
+                                  sc_w   + (size_t)off * 16,
+                                  d_zcpu, Tm, moe_ws, nullptr, nullptr, nullptr, 0,
+                                  (!dump && Tm >= 128) ? (void*)qa_h : nullptr, (size_t)Tc * 64 * 576 * sizeof(__half)); }
+                    hipLaunchKernelGGL(k_add_f32_to_f64, dim3((nz + 255) / 256), dim3(256), 0, st,
+                                       sc_zout_d + (size_t)off * 1536, (const float*)d_zcpu, nz);
+                }
+                if (k >= 0 && track_vc && peer_runs.empty() && !G.exp_offs.empty() && !G.has_disk) {
+                    if (!sc_idx_counted) {
+                        HCK(hipEventSynchronize(ev_hyb));
+                        const int Tm = mb_T[K - 1];
+                        for (size_t i = 0; i < (size_t)Tm * 16; ++i) {
+                            const int e = h_idx[i];
+                            if (e >= 0 && e < 512) ++pf_layer_cnt[(size_t)ml * 512 + (size_t)e];
+                        }
+                        pf_chunk_tokens = Tm;
+                        vcache_fold_layer_pf(ml, Tm);
+                        sc_idx_counted = true;
+                    }
+                    vcache_d2d_swap_group(ml, G, b);
+                }
+                if (k >= 0) {
+                    HCK(hipEventRecord(ev_pf_done[b], st));
+                    ev_pf_done_set[b] = true;
+                    ++pf_next_comp;
+                    pf_prefetch_async(k + pf_nbuf);  // overlaps Layer il+1 H2D / NVMe pack with Pass 3 + Layer il+1 Attention!
+                }
+            }
+            if (track_vc && !sc_idx_counted) {
+                HCK(hipEventSynchronize(ev_hyb));
+                const int Tm = mb_T[K - 1];
+                for (size_t i = 0; i < (size_t)Tm * 16; ++i) {
+                    const int e = h_idx[i];
+                    if (e >= 0 && e < 512) {
+                        ++pf_layer_cnt[(size_t)ml * 512 + (size_t)e];
+                        pf_chunk_tokens = Tm;
+                    }
+                }
+            }
+
+            // Pass 3: routed_up + shared_experts + combine_norm_post for all K micro-batches
+            const float* cn_w = (const float*)tw(pm + ".combine_output_norm.weight");
+            for (int mb = 0; mb < K; ++mb) {
+                const int Tm = mb_T[mb], off = mb_off[mb];
+                const size_t nz = (size_t)Tm * 1536;
+                float* F3m = F1 + (size_t)Tm * 1536;
+                const __half* ch_mb = sc_cur_h + (size_t)off * HID;
+                const float* po_mb = sc_post + (size_t)off * 4;
+                hipLaunchKernelGGL(k_f64_to_h, dim3((nz + 255) / 256), dim3(256), 0, st,
+                                   sc_zout_d + (size_t)off * 1536, z_h, nz);
+                const size_t sh_scr_b = (size_t)(Tc * 16384 - Tm * 5120) * sizeof(float);
+#if !HY4_CUDA
+                if (Tm >= 128) {
+                    lin_preq8_oneshot(pm + ".routed_expert_up_proj.weight", z_h, F2, Tm, F1, f_buf_b, (__half*)F1, f_buf_b);
+                    const std::string sh_g = pm + ".shared_experts.gate_proj.weight";
+                    const std::string sh_u = pm + ".shared_experts.up_proj.weight";
+                    uint8_t* sh_scr = reinterpret_cast<uint8_t*>(F1 + (size_t)Tm * 5120);
+                    const auto pq_sh = prep_preq8(ch_mb, Tm, HID, sh_scr, sh_scr_b);
+                    void* sh_ws = pq_sh.Xq ? (sh_scr + pq_sh.used_bytes) : nullptr;
+                    const size_t sh_ws_b = pq_sh.Xq ? (sh_scr_b - pq_sh.used_bytes) : 0u;
+                    lin_preq8(sh_g, pq_sh, sh_ws, sh_ws_b, ch_mb, F1, Tm, (__half*)(F1 + (size_t)Tm * 5120), sh_scr_b);
+                    lin_preq8(sh_u, pq_sh, sh_ws, sh_ws_b, ch_mb, F3m, Tm, (__half*)(F1 + (size_t)Tm * 5120), sh_scr_b);
+                    { PS _q(this, "swiglu"); launch_swiglu_h(F1, F3m, H1, nz); }
+                    lin_preq8_oneshot(pm + ".shared_experts.down_proj.weight", H1, F3m, Tm, F1 + (size_t)Tm * 5120, sh_scr_b, (__half*)(F1 + (size_t)Tm * 5120), sh_scr_b);
+                } else
+#endif
+                {
+                    lin(pm + ".routed_expert_up_proj.weight", z_h, F2, Tm, (__half*)F1, f_buf_b);
+                    lin(pm + ".shared_experts.gate_proj.weight", ch_mb, F1, Tm, (__half*)(F1 + (size_t)Tm * 5120), sh_scr_b);
+                    lin(pm + ".shared_experts.up_proj.weight", ch_mb, F3m, Tm, (__half*)(F1 + (size_t)Tm * 5120), sh_scr_b);
+                    { PS _q(this, "swiglu"); launch_swiglu_h(F1, F3m, H1, nz); }
+                    lin(pm + ".shared_experts.down_proj.weight", H1, F3m, Tm, (__half*)(F1 + (size_t)Tm * 5120), sh_scr_b);
+                }
+                HCK(hipMemcpyAsync(x, sc_x + (size_t)off * 4 * HID, (size_t)Tm * 4 * HID * 4, hipMemcpyDeviceToDevice, st));
+                { PS _q(this, "combine_norm_post"); hipLaunchKernelGGL(k_add_rms_post, dim3(Tm), dim3(256), 0, st, F2, (const float*)F3m, cn_w, x, po_mb, c.rms_eps); }
+                HCK(hipMemcpyAsync(sc_x + (size_t)off * 4 * HID, x, (size_t)Tm * 4 * HID * 4, hipMemcpyDeviceToDevice, st));
+            }
+            if (prof) { HCK(hipStreamSynchronize(st)); p_moe += now_s() - tm0; }
+        }
+        wait_eng_cleanup();
+        if (total_vcache_nslots() > 0 && !vcache_frozen) vcache_rebalance_prefill();
+        if (tok_all) engram_carry.sync_from_history(tok_all, p0 + T_super);
+        return true;
+    }
+    // Extract all-token logits from sc_x after forward_superchunk_lm (used when --all-logits / --save-logits is passed)
+    void head_from_sc_x(int T_super, std::vector<float>& hl_out, int V) {
+        hl_out.resize((size_t)T_super * V);
+        int off = 0;
+        while (off < T_super) {
+            const int Tm = std::min(Tc, T_super - off);
+            HCK(hipMemcpyAsync(x, sc_x + (size_t)off * 4 * HID, (size_t)Tm * 4 * HID * 4, hipMemcpyDeviceToDevice, st));
+            head(Tm, 0);
+            HCK(hipStreamSynchronize(st));
+            HCK(hipMemcpy(hl_out.data() + (size_t)off * V, logits, (size_t)Tm * V * 4, hipMemcpyDeviceToHost));
+            off += Tm;
+        }
     }
     bool prof = false;
     double p_eng = 0, p_attn_swa = 0, p_attn_sp = 0, p_mlp0 = 0, p_moe = 0;
@@ -4805,7 +5622,8 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
             "hip_graphs=%d suffix_sam=%d dfly_dev_chain=%d async_promo=%d engram_evpool=1 direct_io=1 "
             "uma_noncoherent=%d expert_mask=%d "
             "fast_quant_inline=%d iq_lds=%d iq_lds_bytes=%d moe_dec_max_m=%d split_dec=%d q8_kv_auto=%d "
-            "q8_kv_tiled=%d kv_q8=%d k_max=%d trunk_q8=%d slot_guard=%d",
+            "q8_kv_tiled=%d kv_q8=%d k_max=%d trunk_q8=%d slot_guard=%d "
+            "f32_pf_tiled=%d unabs_flash_mla=%d dense_f16_predeq=%d dense_preq8_wmma=%d moe_preq8_wmma=%d pf_vram_split=%d pf_partial_pin=%d superchunk_lm=%d pf_ssd_stream=%d",
             HY4_CUDA ? "cuda" : "hip",
             gq::hip_arch_label(arch),
             gpu_is_uma(r.g.primary_gpu) ? 1 : 0,
@@ -4834,7 +5652,20 @@ inline void emit_hy4_active_features(const Runner& r, int k_max) {
             r.kv_q8 ? 1 : 0,
             k_max,
             r.g.trunk_q8_active ? 1 : 0,
-            r.g.gguf_slot_guard_active ? 1 : 0);
+            r.g.gguf_slot_guard_active ? 1 : 0,
+            r.g.is_gguf ? 1 : 0,
+#if !HY4_CUDA
+            hipv2::mla_unabs::unabs_flash_mla_env_enabled() ? 1 : 0,
+            (r.g.is_gguf && hipv2::wmma128::arch_supports_dense_f16_predeq()) ? 1 : 0,
+            (r.g.is_gguf && hipv2::wmma128::arch_supports_preq8_dense()) ? 1 : 0,
+            (r.g.is_gguf && hipv2::wmma128::arch_supports_preq8_moe()) ? 1 : 0,
+#else
+            0, 0, 0, 0,
+#endif
+            r.pf_stream ? 1 : 0,
+            (r.pf_pin_lo != nullptr) ? 1 : 0,
+            (r.hyb && !gpu_is_uma(r.g.primary_gpu) && r.pf_stream && !r.has_expert_peers() && (!r.has_cold || r.pf_streams_cold) && (!getenv("HY4_SUPERCHUNK_LM") || atoi(getenv("HY4_SUPERCHUNK_LM")) != 0)) ? 1 : 0,
+            r.pf_streams_cold ? 1 : 0);
     if (r.route_prior > 0.0f) fprintf(stderr, " route_prior=%.3f", r.route_prior);
     fprintf(stderr, "\n");
 }
@@ -4847,8 +5678,9 @@ inline void emit_hy4_dispatch_stats() {
     fprintf(stderr,
             "HY4_FLASH_DISPATCH_STATS compact_wl=%llu pf_bm64=%llu pf_bm32=%llu fast_quant_inline=%llu "
             "iq_lds=%llu moe_dec_m1_4=%llu moe_dec_m5_8=%llu split_dec=%llu mla_fast_inline=%llu"
+            " f32_pf_tiled=%llu unabs_flash_mla=%llu superchunk_lm=%llu"
 #if !HY4_CUDA
-            " wmma128_dense=%llu wmma128_moe=%llu rdna2_sdot4_pf=%llu wmma_idx=%llu mla_q8_v2=%llu"
+            " wmma128_dense=%llu wmma128_dense_predeq=%llu wmma128_dense_i8=%llu wmma128_moe=%llu wmma128_moe_i8=%llu rdna2_sdot4_pf=%llu wmma_idx=%llu mla_q8_v2=%llu"
             " ksplit_gemv=%llu bf16_lds_gemv=%llu sdot4_moe_solo=%llu sdot4_moe_multi=%llu"
             " hip_graph_replays=%llu suffix_sam=%llu dfly_dev_chain=%llu vc_promotes=%llu"
 #endif
@@ -4861,10 +5693,16 @@ inline void emit_hy4_dispatch_stats() {
             (unsigned long long)st.moe_dec_m1_4_hits.load(std::memory_order_relaxed),
             (unsigned long long)st.moe_dec_m5_8_hits.load(std::memory_order_relaxed),
             (unsigned long long)st.split_dec_hits.load(std::memory_order_relaxed),
-            (unsigned long long)st.mla_fast_inline_hits.load(std::memory_order_relaxed)
+            (unsigned long long)st.mla_fast_inline_hits.load(std::memory_order_relaxed),
+            (unsigned long long)st.f32_pf_tiled_hits.load(std::memory_order_relaxed),
+            (unsigned long long)st.unabs_flash_mla_hits.load(std::memory_order_relaxed),
+            (unsigned long long)st.superchunk_lm_hits.load(std::memory_order_relaxed)
 #if !HY4_CUDA
             , (unsigned long long)v2.wmma128_dense_fp16.load(std::memory_order_relaxed),
+            (unsigned long long)v2.wmma128_dense_f16_predeq.load(std::memory_order_relaxed),
+            (unsigned long long)v2.wmma128_dense_int8.load(std::memory_order_relaxed),
             (unsigned long long)v2.wmma128_moe_fp16.load(std::memory_order_relaxed),
+            (unsigned long long)v2.wmma128_moe_int8.load(std::memory_order_relaxed),
             (unsigned long long)v2.rdna2_sdot4_prefill.load(std::memory_order_relaxed),
             (unsigned long long)v2.wmma_indexer_score.load(std::memory_order_relaxed),
             (unsigned long long)v2.mla_q8_v2_attend.load(std::memory_order_relaxed),

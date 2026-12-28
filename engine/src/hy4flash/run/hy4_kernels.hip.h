@@ -314,32 +314,96 @@ __global__ void k_add_rms(const float* __restrict__ a, const float* __restrict__
 }
 
 // ---- fused: v = rmsnorm(a (+ b), w); x[h] += v * post[h]  (sublayer output norm + iHC post in one kernel). blockDim 256, D = 3072.
-__global__ void k_add_rms_post(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ w, float* __restrict__ x, const float* __restrict__ post, float eps) {
+// Wave 4C: 128-bit float4 vectorized loads/stores (HID=3072 = 768 float4 = 256*3), exact FP32 math.
+__global__ void __launch_bounds__(256) k_add_rms_post(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ w, float* __restrict__ x, const float* __restrict__ post, float eps) {
     __shared__ float sh[32];
-    size_t o = (size_t)blockIdx.x * HID;
-    constexpr int PER = HID / 256;
-    float v[PER];
-    float ss = 0;
+    constexpr int HID4 = HID / 4;  // 768 = 256 * 3
+    constexpr int PER4 = HID4 / 256;
+    const int tid = threadIdx.x;
+    const size_t o4 = (size_t)blockIdx.x * HID4;
+    const float4* a4 = reinterpret_cast<const float4*>(a) + o4;
+    const float4* b4 = b ? (reinterpret_cast<const float4*>(b) + o4) : nullptr;
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    float4 v[PER4];
+    float ss = 0.0f;
 #pragma unroll
-    for (int i = 0; i < PER; ++i) {
-        int d = threadIdx.x + i * 256;
-        float t = a[o + d] + (b ? b[o + d] : 0.0f);
+    for (int i = 0; i < PER4; ++i) {
+        const int d4 = tid + i * 256;
+        float4 t = a4[d4];
+        if (b4) {
+            const float4 bv = b4[d4];
+            t.x += bv.x; t.y += bv.y; t.z += bv.z; t.w += bv.w;
+        }
         v[i] = t;
-        ss += t * t;
+        ss += t.x * t.x + t.y * t.y + t.z * t.z + t.w * t.w;
     }
     ss = block_sum(ss, sh);
-    float inv = rsqrtf(ss / HID + eps);
-    const float* p = post + (size_t)blockIdx.x * NHC;
-    float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
-    float* xt = x + (size_t)blockIdx.x * NHC * HID;
+    const float inv = rsqrtf(ss / HID + eps);
+    const float4 p = *reinterpret_cast<const float4*>(post + (size_t)blockIdx.x * NHC);
+    float4* xt4 = reinterpret_cast<float4*>(x) + (size_t)blockIdx.x * NHC * HID4;
 #pragma unroll
-    for (int i = 0; i < PER; ++i) {
-        int d = threadIdx.x + i * 256;
-        float s = v[i] * inv * w[d];
-        xt[d] += s * p0;
-        xt[HID + d] += s * p1;
-        xt[2 * HID + d] += s * p2;
-        xt[3 * HID + d] += s * p3;
+    for (int i = 0; i < PER4; ++i) {
+        const int d4 = tid + i * 256;
+        const float4 wv = w4[d4];
+        const float s0 = v[i].x * inv * wv.x;
+        const float s1 = v[i].y * inv * wv.y;
+        const float s2 = v[i].z * inv * wv.z;
+        const float s3 = v[i].w * inv * wv.w;
+        float4 x0 = xt4[0 * HID4 + d4];
+        x0.x += s0 * p.x; x0.y += s1 * p.x; x0.z += s2 * p.x; x0.w += s3 * p.x;
+        xt4[0 * HID4 + d4] = x0;
+        float4 x1 = xt4[1 * HID4 + d4];
+        x1.x += s0 * p.y; x1.y += s1 * p.y; x1.z += s2 * p.y; x1.w += s3 * p.y;
+        xt4[1 * HID4 + d4] = x1;
+        float4 x2 = xt4[2 * HID4 + d4];
+        x2.x += s0 * p.z; x2.y += s1 * p.z; x2.z += s2 * p.z; x2.w += s3 * p.z;
+        xt4[2 * HID4 + d4] = x2;
+        float4 x3 = xt4[3 * HID4 + d4];
+        x3.x += s0 * p.w; x3.y += s1 * p.w; x3.z += s2 * p.w; x3.w += s3 * p.w;
+        xt4[3 * HID4 + d4] = x3;
+    }
+}
+
+// ---- vectorized a += b (float4, bit-exact with k_add_inplace, n4 = n / 4)
+__global__ void k_add_inplace_v4(float4* __restrict__ a, const float4* __restrict__ b, size_t n4) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        float4 av = a[i];
+        const float4 bv = b[i];
+        av.x += bv.x; av.y += bv.y; av.z += bv.z; av.w += bv.w;
+        a[i] = av;
+    }
+}
+
+// ---- order-invariant FP64 accumulation for multi-group 1-Pass Superchunk MoE (0 ULP drift across expert splits)
+__global__ void k_add_f32_to_f64(double* __restrict__ acc, const float* __restrict__ src, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) acc[i] += (double)src[i];
+}
+__global__ void k_f64_to_h(const double* __restrict__ src, __half* __restrict__ dst, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half((float)src[i]);
+}
+
+// ---- vectorized fp32 -> fp16 (bit-exact with k_f2h, 4 elements per thread, n4 = n / 4)
+__global__ void k_f2h_v4(const float4* __restrict__ in, uint2* __restrict__ out, size_t n4) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        const float4 v = in[i];
+        const __half2 h0 = __halves2half2(__float2half(v.x), __float2half(v.y));
+        const __half2 h1 = __halves2half2(__float2half(v.z), __float2half(v.w));
+        out[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    }
+}
+
+// ---- vectorized SwiGLU fp32 -> fp16 (bit-exact with k_swiglu_h, 4 elements per thread, n4 = n / 4)
+__global__ void k_swiglu_h_v4(const float4* __restrict__ g, const float4* __restrict__ u, uint2* __restrict__ out, size_t n4) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        const float4 gv = g[i], uv = u[i];
+        const __half2 h0 = __halves2half2(__float2half(siluf_(gv.x) * uv.x), __float2half(siluf_(gv.y) * uv.y));
+        const __half2 h1 = __halves2half2(__float2half(siluf_(gv.z) * uv.z), __float2half(siluf_(gv.w) * uv.w));
+        out[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
     }
 }
 
@@ -860,6 +924,118 @@ __global__ void __launch_bounds__(256) k_hc_fin_reduce_norm(const float* __restr
         const float o = v[i] * invn * (nw ? nw[d] : 1.0f);
         if (outh) outh[(size_t)t * HID + d] = __float2half(o);
         if (outf) outf[(size_t)t * HID + d] = o;
+    }
+}
+
+// ---- Wave 4C: 1-pass L2-resident fused deterministic iHC pre-mix + reduce_norm for prefill (T >= 128).
+// Replaces k_hc_mix_part_d_batch + k_hc_fin_reduce_norm (cuts x DRAM reads 2x: 48 KiB x[t] stays hot in L2/MALL
+// between Pass 1 & Pass 2, plus 128-bit float4 coalesced loads/stores, exact FP32 arithmetic!).
+template <int NOUT>
+__global__ void __launch_bounds__(256) k_hc_pre_fused_pf(const float* __restrict__ x, const float* __restrict__ fn,
+                                                         const float* __restrict__ scale, const float* __restrict__ base,
+                                                         float* __restrict__ pre, float* __restrict__ post,
+                                                         float hc_eps, float hc_mag, const float* __restrict__ nw,
+                                                         __half* __restrict__ outh, float* __restrict__ outf, float eps) {
+    constexpr int HID4 = HID / 4;         // 768
+    constexpr int K4   = NHC * HID4;      // 3072 float4 = 12288 floats
+    const int t = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    const float4* xt4 = reinterpret_cast<const float4*>(x) + (size_t)t * K4;
+    const float4* fn4 = reinterpret_cast<const float4*>(fn);
+
+    float ss = 0.0f;
+    float a[NOUT];
+#pragma unroll
+    for (int j = 0; j < NOUT; ++j) a[j] = 0.0f;
+
+    // Pass 1: 12 float4 loads per thread across K = 12288 (48 KiB x[t] warms L2/MALL!)
+    for (int k4 = tid; k4 < K4; k4 += 256) {
+        const float4 xv = xt4[k4];
+        ss += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+#pragma unroll
+        for (int j = 0; j < NOUT; ++j) {
+            const float4 fv = fn4[(size_t)j * K4 + k4];
+            a[j] += xv.x * fv.x + xv.y * fv.y + xv.z * fv.z + xv.w * fv.w;
+        }
+    }
+
+    __shared__ float shv[NOUT + 1][8];
+    __shared__ float s_pre[4];
+#pragma unroll
+    for (int j = 0; j < NOUT; ++j) {
+        float v = a[j];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
+        if (lane == 0) shv[j][wave] = v;
+    }
+    {
+        float v = ss;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o);
+        if (lane == 0) shv[NOUT][wave] = v;
+    }
+    __syncthreads();
+
+    if (tid < NOUT + 1) {
+        const float s0 = (shv[tid][0] + shv[tid][1]) + (shv[tid][2] + shv[tid][3]);
+        const float s1 = (shv[tid][4] + shv[tid][5]) + (shv[tid][6] + shv[tid][7]);
+        shv[tid][0] = s0 + s1;
+    }
+    __syncthreads();
+
+    if (tid < NHC) {
+        const float inv = rsqrtf(shv[NOUT][0] / (float)(NHC * HID) + eps);
+        const float pr = sigmoidf_(shv[tid][0] * inv * scale[0] + base[tid]) + hc_eps;
+        s_pre[tid] = pr;
+        pre[(size_t)t * NHC + tid] = pr;
+        if constexpr (NOUT == 8) {
+            const float po = hc_mag * sigmoidf_(shv[NHC + tid][0] * inv * scale[1] + base[NHC + tid]) + hc_eps;
+            post[(size_t)t * NHC + tid] = po;
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: xt4[0..3*HID4] hits hot L2/MALL -> reduce 4 streams + RMSNorm + float4/uint2 store!
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    constexpr int PER4 = HID4 / 256;  // 3
+    float4 c4[PER4];
+    float ss2 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < PER4; ++i) {
+        const int d4 = tid + i * 256;
+        const float4 x0 = xt4[0 * HID4 + d4];
+        const float4 x1 = xt4[1 * HID4 + d4];
+        const float4 x2 = xt4[2 * HID4 + d4];
+        const float4 x3 = xt4[3 * HID4 + d4];
+        float4 c;
+        c.x = x0.x * p0 + x1.x * p1 + x2.x * p2 + x3.x * p3;
+        c.y = x0.y * p0 + x1.y * p1 + x2.y * p2 + x3.y * p3;
+        c.z = x0.z * p0 + x1.z * p1 + x2.z * p2 + x3.z * p3;
+        c.w = x0.w * p0 + x1.w * p1 + x2.w * p2 + x3.w * p3;
+        c4[i] = c;
+        ss2 += c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+    }
+    __shared__ float sh2[32];
+    ss2 = block_sum(ss2, sh2);
+    const float invn = rsqrtf(ss2 / (float)HID + eps);
+    const float4* nw4 = nw ? reinterpret_cast<const float4*>(nw) : nullptr;
+    uint2* outh4 = outh ? (reinterpret_cast<uint2*>(outh) + (size_t)t * HID4) : nullptr;
+    float4* outf4 = outf ? (reinterpret_cast<float4*>(outf) + (size_t)t * HID4) : nullptr;
+#pragma unroll
+    for (int i = 0; i < PER4; ++i) {
+        const int d4 = tid + i * 256;
+        const float4 wv = nw4 ? nw4[d4] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const float o0 = c4[i].x * invn * wv.x;
+        const float o1 = c4[i].y * invn * wv.y;
+        const float o2 = c4[i].z * invn * wv.z;
+        const float o3 = c4[i].w * invn * wv.w;
+        if (outh4) {
+            const __half2 h0 = __halves2half2(__float2half(o0), __float2half(o1));
+            const __half2 h1 = __halves2half2(__float2half(o2), __float2half(o3));
+            outh4[d4] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+        }
+        if (outf4) outf4[d4] = make_float4(o0, o1, o2, o3);
     }
 }
 
