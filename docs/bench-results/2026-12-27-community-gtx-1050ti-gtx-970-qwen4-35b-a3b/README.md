@@ -545,22 +545,32 @@ Then which switch carries it, two batches, control first in each, two engine sta
 
 What I take from that:
 
-- **`STRATA_KQ_DENSE_SM60` is the carrier.** Alone it is +9.6/+11.0% short, +1.4/+8.2% arith, +13.1/+8.9% long, prefill unchanged, in
-  both starts. That is the decode GEMV path over the dense quantised weights, which is what a single token of generation spends its time
-  on, so the shape of the result is what you would expect.
-- **The other three are not carriers on their own** - `GR_DP4A_SM61` alone was even negative on the arithmetic prompt in both starts
-  (-7.4%/-2.3%) - **and they compose anyway**: dense+kquant+gr beats dense alone by +2.7/+1.3% short and +8.6/+7.9% arith, and adding
-  `KQ_EXPERT_SM60` to the three gains another ~+8% on arith and long decode. So a per-switch measurement, which is the natural thing to
-  ask for, **understates** any combination of these. If the PR's docs claim per-switch gains, this box says the honest claim is "turn on
-  the set".
-- **The set to turn on is all four that engage.** Across two batches and four engine starts of it: short +13.5/+14.5%, arith
-  +17.1/+20.4%, long +11.3/+12.7%, prefill +0.1/+0.4%. Stated conservatively over both batches: **+8% to +20% decode depending on prompt
-  shape and batch, prefill unchanged**. The long-prompt decode deltas were the least reproducible (+2.8% to +17.0%), so I would not quote
-  a single number for that shape.
-- **A correction to my own noise floor.** In batch d the control appears twice, first and last, and its second appearance reads +4.3%
-  higher on the 55-token shape (short ±0.5%, long ±1.6%, prefill ±0.3%). Six control starts across three batches still spread only
-  0.7-1.1%, so this is within-batch position, not machine drift, and the effect is confined to that one short shape. My +3% gate is safe
-  for prefill, TTFT, long-prompt decode and the 27-token shape; for the 55-token shape only large deltas should be read at all.
+- **`STRATA_KQ_DENSE_SM60` is the carrier.** Against the control of its own batch (the arm medians in the table): **+10.3% short, +4.7%
+  arith, +10.9% long** decode, prefill -0.1%. Comparing that arm's *worst* start against the control's *best* start still leaves +9.6%
+  short, +1.4% arith, +6.2% long, so the win is real on every shape; the arithmetic shape is where it is smallest, and it is also the
+  shape the control wanders on most (below). That is the decode GEMV path over the dense quantised weights, which is what a single token
+  of generation spends its time on, so the shape of the result is what you would expect.
+- **The other three are not carriers on their own** - `GR_DP4A_SM61` alone is -0.2% short, **-4.9% arith**, +4.5% long; `KQ_KQUANT_DP4A`
+  alone -0.5% / -2.9% / +2.4%; `KQ_EXPERT_SM60` alone +0.4% / +2.6% / +1.5% - **and they compose anyway**: dense+kquant+gr is +8.3% over
+  dense alone on the arithmetic shape (+2.0% short, +1.6% long), and adding `KQ_EXPERT_SM60` to those three adds another +7.2% arith and
+  +8.2% long. So a per-switch measurement, which is the natural thing to ask for, **understates** any combination of these. If the PR's
+  docs claim per-switch gains, this box says the honest claim is "turn on the set".
+- **The set to turn on is all of them that engage.** Against the control of the same batch: the three-switch arm of batch c is
+  +12.5% / +13.3% / +12.7% and the four-switch arm of batch d is **+14.0% / +18.7% / +12.0%** (short / arith / long), prefill +0.2% and
+  -0.0%. Taking each arm's worst start against that batch's best control start, the range narrows to **+8.7%** (long decode, batch c) at
+  the bottom and +16.8% (arith, batch d) at the top, and that comparison is what "+8% to +20% decode, prefill unchanged" in the heading
+  means. No single number for the 2916-token shape is supportable: the control itself moves 6.5% between starts there.
+- **A correction to my own noise floor, and it changes what can be read on the two longer shapes.** The `main`-build control of the
+  second-pass batches reproduces to 0.8-1.1% on all three shapes - that is the floor I quoted, and it is right for that build. The PR
+  build's control is not that tight: in batch c its two starts read 24.41 and 23.01 on the 55-token shape (6.1% apart) and 19.32 and
+  20.58 on the 2916-token one (6.5% apart), and in batch d the control appears twice, first and last, its second appearance +4.3% higher
+  on the 55-token shape when like start is compared with like start (+2.2% at the arm level). The 27-token shape and prefill stay inside
+  1.2% on both builds. So on the PR build the band for the 55- and 2916-token shapes is ±6%, not ±3%, and only large deltas on them are
+  readable at all. What makes the headline survivable is that the arms with the switches on are the stable part: `kq4`'s two starts are
+  within 0.3% of each other on every shape, so the **arm's worst start still beats the control's best start** by +10.6% to +16.8% on the
+  long and arith shapes, and by +8.7% in the least reproducible case (`all3`'s long decode in batch c). The "+8-20%" in the heading is
+  exactly that comparison - the lower bound is worst-arm-against-best-control, the upper bound the reverse. That the control wanders while
+  the DP4A/XMAD path does not is an observation, not something I have explained.
 - **Which switches are output-identical is observable for free**, and it is not what the log lines suggest: `KQ_KQUANT_DP4A` alone and
   `KQ_EXPERT_SM60` alone produce exactly the control's answer text, and the combinations that involve `KQ_DENSE_SM60` do not. I also
   found my own assumption about determinism too strong: the long-prompt answer repeated per repetition index for every arm here *except*
