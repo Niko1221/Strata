@@ -18,6 +18,7 @@ export function checkFolder(raw, platform = process.platform) {
   let s = String(raw ?? '').trim().replace(/^"(.*)"$/, '$1').trim();
   if (!s || s.length > 1000 || /[\0\r\n]/.test(s)) return { error: 'Enter the full path of a folder or a drive, for example D:\\Private or D:' };
   if (platform === 'win32') {
+    if (/["*<>|?]/.test(s)) return { error: 'Enter the full path of a folder or a drive, for example D:\\Private or D:' };
     if (/^[A-Za-z]:$/.test(s)) s += '\\';
     if (!/^[A-Za-z]:[\\/]/.test(s) && !/^\\\\[^\\]+\\[^\\]+/.test(s)) return { error: 'Enter the full path of a folder or a drive, for example D:\\Private or D:' };
     s = s.replace(/\//g, '\\');
@@ -42,8 +43,15 @@ export function shortName(folder, run = spawnSync) {
   } catch { return askShort(folder, run); }
 }
 function askShort(folder, run) {
+  if (!folder || /["*<>|?\0\r\n]/.test(folder)) return null;
   try {
-    const r = run('cmd.exe', ['/d', '/c', `for %I in ("${folder}") do @echo %~sI`], { encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true, timeout: 5000 });
+    const r = run('cmd.exe', ['/d', '/c', 'for %I in ("%STRATA_SHORT_PATH%") do @echo %~sI'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+      timeout: 5000,
+      env: { ...process.env, STRATA_SHORT_PATH: folder },
+    });
     const out = (r.stdout ?? '').trim().split(/\r?\n/).pop();
     return out && /^[A-Za-z]:\\/.test(out) ? out : null;
   } catch { return null; }

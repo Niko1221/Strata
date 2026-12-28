@@ -4,7 +4,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { blockedForms, checkFolder, shortName } from '../server/agent/blocked-folders.mjs';
@@ -48,6 +48,41 @@ test('the short name is asked from Windows once for a file or folder, and again 
 
 test('a folder on a share has no short name to ask for: no program is started for it', () => {
   let n = 0; assert.equal(shortName('\\\\127.0.0.1\\files\\private', () => (n++, { stdout: '' })), null); assert.equal(n, 0);
+});
+
+test('Windows path checks and 8.3 short-name lookup block illegal characters and cmd.exe injection', t => {
+  for (const bad of ['D:\\Private") & echo PWNED', 'D:\\Private"&calc', '""D:\\Private""', 'D:\\Private*', 'D:\\Private<x>', 'D:\\Private|x', 'D:\\Private?', 'D:\\Private\n&calc', 'D:\\Private\r&calc', 'D:\\Private\0']) {
+    assert.ok(checkFolder(bad, 'win32').error, bad);
+    let n = 0;
+    assert.equal(shortName(bad, () => (n++, { stdout: 'D:\\PWNED\r\n' })), null, bad);
+    assert.equal(n, 0, 'cmd.exe must not be started for: ' + bad);
+  }
+  const seen = [];
+  assert.equal(shortName('D:\\Private%TEMP%', (cmd, argv, opts) => { seen.push({ cmd, argv, opts }); return { stdout: 'D:\\PRIVAT~1\r\n' }; }), 'D:\\PRIVAT~1');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].cmd, 'cmd.exe');
+  assert.deepEqual(seen[0].argv, ['/d', '/c', 'for %I in ("%STRATA_SHORT_PATH%") do @echo %~sI']);
+  assert.equal(seen[0].opts.env.STRATA_SHORT_PATH, 'D:\\Private%TEMP%');
+  if (process.platform === 'win32') {
+    const dir = mkdtempSync(join(tmpdir(), 'strata-short-sec-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+    const spaces = join(dir, 'Private Files'); mkdirSync(spaces);
+    const resolvedSpaces = shortName(spaces);
+    assert.ok(resolvedSpaces && /^[A-Za-z]:\\/.test(resolvedSpaces), `expected drive path, got ${resolvedSpaces}`);
+    const marker = join(dir, 'pwned.txt');
+    for (const payload of [`D:\\Private") & echo X > "${marker}"`, `D:\\Private"&echo X > "${marker}"`]) {
+      assert.equal(shortName(payload), null, payload);
+    }
+    assert.equal(existsSync(marker), false, 'injection payload must never create a file');
+    for (const tricky of ['100%', 'Private%TEMP%', 'a & echo PWNED', 'a)&echo PWNED']) {
+      const sub = join(dir, tricky);
+      mkdirSync(sub);
+      const out = shortName(sub);
+      assert.ok(out && /^[A-Za-z]:\\/.test(out), `expected drive path for ${tricky}, got ${out}`);
+      assert.notEqual(out, process.env.TEMP, `${tricky} must not expand %TEMP%`);
+      assert.notEqual(out.trim(), 'PWNED', `${tricky} must not execute echo`);
+    }
+  }
 });
 
 test('a call that names a blocked folder in any argument is found; near misses are not', () => {

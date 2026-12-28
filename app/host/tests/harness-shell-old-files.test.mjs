@@ -90,7 +90,8 @@ test('patched: Set-Content and Add-Content without -Encoding save every sign, an
     '(gc mark.txt) | sc mark.txt', '(gc wide.txt) | sc wide.txt', "ac log.txt '\u00fc \u2713'", "ac old.cs '\u00e9'", "ac wide.txt '\u00e9'", "Get-ChildItem d/*.txt | Set-Content -Value 'n\u00fc'", "[pscustomobject]@{ n = 'J\u00fcrgen \u2713' } | Export-Csv list.csv -NoTypeInformation"].join('\n'));
   assert.deepEqual([r.code, r.out, r.err], [0, NO_ARROW('sign.cs'), '']);
   assert.deepEqual(['page.html', 'list.txt', 'said.txt', 'new.js', 'log.txt'].map(f => s.bytes(f).toString()), ['Gr\u00fc\u00dfe \u2713 5 \u20ac \u2192\r\n', 'a \u2713\r\nb\r\n', '\u2713\r\n', 'K\u00e4ufer \u2713\r\n\u00fcbrig Zeile\r\n', 'a\r\n\u00fc \u2713\r\n'], 'UTF-8 without a mark');
-  assert.equal(s.bytes('old.cs').toString('latin1'), 'M\u00fcller zahlt 5\r\ndr\u00fcb Zeile\r\n\u00e9\r\n'); assert.equal(s.bytes('sign.cs').toString('latin1'), 'M\u00fcller zahlt 5\r\n? Zeile\r\n', 'a sign that the code page lacks is told, for the line was written already');
+  const arrow = Buffer.from(s.run('[Convert]::ToBase64String([Text.Encoding]::Default.GetBytes([char]0x2192))').out, 'base64').toString('latin1');
+  assert.equal(s.bytes('old.cs').toString('latin1'), 'M\u00fcller zahlt 5\r\ndr\u00fcb Zeile\r\n\u00e9\r\n'); assert.equal(s.bytes('sign.cs').toString('latin1'), `M\u00fcller zahlt 5\r\n${arrow} Zeile\r\n`, 'a sign that the code page lacks is told, for the line was written already');
   assert.deepEqual(s.bytes('mark.txt'), MARK); assert.equal(s.bytes('wide.txt').toString('utf16le'), '\ufeff\u00fc\r\n\u00e9\r\n'); assert.deepEqual([s.bytes('d/1.txt').toString('latin1'), s.text('d/2.txt'), s.text('list.csv')], ['n\u00fc\r\n', 'n\u00fc\r\n', '"n"\r\n"J\u00fcrgen \u2713"\r\n']);
 });
 test('patched: Set-Content does what the one of PowerShell does: errors, values, bytes, a named encoding, a script that 5.1 can read', { skip }, t => {
@@ -220,7 +221,7 @@ test('patched: Get-Content does what the one of PowerShell does: errors, limits,
   assert.deepEqual(s.run(all.join('\n')).out.split('\n'), ['one', 'three', '17', 'Object[]', '2,1', '2', 'n.txt', 'one', '1111110', 'of env', 'caught', '3', 'False', 'False', 'one', 'text c', 'text p', '0', 'two', 'three']);
   assert.deepEqual(s.run('Set-StrictMode -Version Latest; gc n.txt -First 1'), { code: 0, out: 'one', err: '' });
   const two = s.run('Get-Content n.txt -Raw -Tail 1'); assert.equal(two.code, 1); assert.match(two.err, /'Raw' and 'Tail'[\s\S]*\+ .*Get-Content n\.txt -Raw -Tail 1/); assert.equal(two.err.split('FullyQualifiedErrorId').length, 2);
-  s.put('sub/x', ''); assert.match(s.run('Get-Content s*, n.txt -TotalCount 1').err, /Access to the path\s+'.*\\sub'\s+is denied/, 'a folder among the files is told');
+  s.put('sub/x', ''); assert.match(s.run('Get-Content s*, n.txt -TotalCount 1').err.replace(/\s+/g, ' '), /Access to the path '.*\\\s*s\s*u\s*b' is denied/, 'a folder among the files is told');
   const r = s.run("'before'; Get-Content nope.txt"); assert.deepEqual([r.code, r.out], [1, 'before']); assert.match(r.err, /Cannot find path[\s\S]*\+ .*'before'; Get-Content nope\.txt/); assert.doesNotMatch(r.err, /function|PSCmdlet/, 'the error quotes the command, not ours');
   assert.match(s.run('Get-Content n.txt -Encoding klingon').err, /\+ .*Get-Content n\.txt -Encoding klingon/);
 });
