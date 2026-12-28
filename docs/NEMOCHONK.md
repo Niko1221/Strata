@@ -45,10 +45,13 @@ stay the same.
 The option is off by default. It can change the generated text and does not guarantee
 identical results across different chunk boundaries, GPU models or CUDA versions.
 
-With two or more slots, ncx disables speculative decoding and conversation parking.
+With two or more slots, ncx disables speculative decoding and defaults conversation parking to off.
+Pass `--conversation-cache-mib N` to opt into a shared host-RAM conversation cache behind the
+independent slots. When a slot is evicted or replaced by another prompt, ncx parks its KV and
+checkpoint state in host RAM and restores it onto any slot over PCIe on a later match.
 A slot can reuse its own previous prefix, even when the next turn omits an empty thinking block.
 That checkpoint uses about 27 MiB of system memory per slot on Nano.
-Choose one slot to keep drafting and parking available.
+Choose one slot to keep drafting and automatic parking available.
 The setting applies to ncx packs on a single CUDA GPU with virtual memory support.
 Other NemoChonk backends and multi-GPU runs still use one request.
 

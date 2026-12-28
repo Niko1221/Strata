@@ -7490,10 +7490,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ncx: --parallel needs single-GPU serve or plan, with ctx and tmax >= slots\n");
             return 2;
         }
-        std::fprintf(stderr, "[ncx] %d request slots, drafting and conversation parking off\n", slots);
+        std::fprintf(stderr, "[ncx] %d request slots, drafting off%s\n", slots,
+                     conv_cache_mib_arg > 0 ? "" : ", conversation parking off");
         dmtp_path.clear();
         spec_arg = 0;
-        conv_cache_mib_arg = 0;
+        if (conv_cache_mib_arg < 0) conv_cache_mib_arg = 0;
     }
     if (cmd == "s5check") return cmd_s5check(model);
     if (cmd == "info") return cmd_info(model, info_kv);

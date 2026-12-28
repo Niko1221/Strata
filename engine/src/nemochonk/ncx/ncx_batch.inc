@@ -3,9 +3,14 @@
 // Continuous text serving. The queue reader publishes cancellation and yield
 // sequence numbers. This thread owns all GPU work and all slot transitions.
 struct NcxBatch {
+    struct ConvMatch {
+        uint64_t id = 0;
+        int reused = 0;
+    };
     struct Slot {
         bool active = false, parked = false, reading = false, cache = false;
         uint64_t admission = 0, last_used = 0;
+        int prompt_len = 0;
         std::vector<int> prefix;  // exactly the tokens already forwarded
         NcxCkpt turn;             // GDP state just before an empty thinking suffix
         int last = -1, emitted = 0, limit = 0;
@@ -19,6 +24,9 @@ struct NcxBatch {
     std::vector<float>& scratch;
     std::atomic<uint64_t>* cancelled;
     std::atomic<uint64_t>* yield_for;
+    std::function<ConvMatch(const std::vector<int>&)> conv_find;
+    std::function<void(int, const std::vector<int>&, const NcxCkpt&, int, uint64_t)> conv_park;
+    std::function<int(int, uint64_t, int)> conv_restore;
     NcxBatchSampler sampler;
     Slot slots[NCX_MAX_SLOTS];
     int running = 0;
@@ -38,6 +46,7 @@ struct NcxBatch {
                 if (victim < 0 || s.last_used < slots[victim].last_used) victim = j;
             }
             if (victim < 0) return false;
+            park_slot(victim, 0);
             discard(victim, false);  // give this space to KV before restoring the hot pool
             std::printf("BEVICT %d\n", victim);
             std::fflush(stdout);
@@ -47,11 +56,18 @@ struct NcxBatch {
 
     ~NcxBatch() { e.reclaim_idle = {}; }
 
+    void park_slot(int i, uint64_t protect_id = 0) {
+        const Slot& s = slots[i];
+        if (conv_park && s.cache && !s.active && !s.parked && !s.prefix.empty())
+            conv_park(i, s.prefix, s.turn, s.prompt_len, protect_id);
+    }
+
     void discard(int i, bool restore = true) {
         slots[i].prefix.clear();
         slots[i].turn = {};
         slots[i].parked = false;
         slots[i].reading = false;
+        slots[i].prompt_len = 0;
         slots[i].last_used = 0;
         e.trim_slot(i, 0, restore);
     }
@@ -140,36 +156,69 @@ struct NcxBatch {
         const double start = now_s();
         const int n = (int)ids.size();
         auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
+        const bool was_parked = s.parked;
+        const bool prev_cache = s.cache;
         s.reading = true;
         s.last_used = ++lru_clock;
         s.cache = cache;
-        int reused = !stopped() && (cache || s.parked) && s.prefix.size() < ids.size() &&
-                     std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
+        const int prefix_match = !stopped() && (cache || was_parked) && s.prefix.size() < ids.size() &&
+                                 std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
         // History drops the empty [THINK][/THINK]. KV before that point
         // still belongs to this slot, but its recurrent state needs rewinding.
         const auto& turn = s.turn.toks;
-        if (!reused && cache && !stopped() && !turn.empty() && turn.size() < ids.size() &&
-            std::equal(turn.begin(), turn.end(), ids.begin())) {
+        const int turn_match = !prefix_match && cache && !stopped() && !turn.empty() && turn.size() < ids.size() &&
+                               std::equal(turn.begin(), turn.end(), ids.begin()) ? (int)turn.size() : 0;
+        const int local_reused = prefix_match ? prefix_match : turn_match;
+        const ConvMatch ram = (!stopped() && cache && !was_parked && conv_find && conv_restore)
+                                  ? conv_find(ids) : ConvMatch{};
+        const bool want_ram = (ram.id != 0 && ram.reused > local_reused);
+        const int quantum = std::min(ncx::BATCH_PREFILL_ROWS, e.Tmax);
+        int reused = 0;
+        s.parked = false;
+        if (want_ram) {
+            if (prev_cache && !was_parked && !s.prefix.empty() && conv_park)
+                conv_park(i, s.prefix, s.turn, s.prompt_len, ram.id);
+            s.prefix.clear();
+            s.turn = {};
+            s.prompt_len = 0;
+            e.trim_slot(i, ram.reused, false);
+            const int rc = conv_restore(i, ram.id, ram.reused);
+            if (rc < 0) {
+                discard(i);
+                std::printf("ERR context_memory\n");
+                std::fflush(stdout);
+                return;
+            }
+            if (rc > 0) {
+                reused = ram.reused;
+                s.prefix.assign(ids.begin(), ids.begin() + reused);
+            } else {
+                e.trim_slot(i, std::min(n, quantum));
+                e.clear_slot(i);
+            }
+        } else if (prefix_match > 0) {
+            reused = prefix_match;
+        } else if (turn_match > 0) {
             ncx_ckpt_restore(e, s.turn, false, i);
-            reused = (int)turn.size();
+            reused = turn_match;
+        } else if (!stopped()) {
+            if (prev_cache && !was_parked && !s.prefix.empty() && conv_park)
+                conv_park(i, s.prefix, s.turn, s.prompt_len, 0);
+            s.prefix.clear();
+            s.turn = {};
+            s.prompt_len = 0;
+            e.trim_slot(i, std::min(n, quantum));
+            e.clear_slot(i);
         }
         const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
-        const int quantum = std::min(ncx::BATCH_PREFILL_ROWS, e.Tmax);
         // Match GEN's main read up to and including the checkpoint. Its
         // thinking suffix is a separate forward. Solo long reads borrow up
         // to one checkpoint window when no other slot is decoding.
         const int main_rows = (pre_tail > reused ? pre_tail : n) - reused;
         const int to_checkpoint = ncx::SERVE_CHECKPOINT_ROWS - reused % ncx::SERVE_CHECKPOINT_ROWS;
-        const bool one_window = !s.parked && main_rows <= std::min(e.pp_max, to_checkpoint);
+        const bool one_window = !was_parked && main_rows <= std::min(e.pp_max, to_checkpoint);
         const int solo_cap = std::min(e.pp_max, ncx::SERVE_CHECKPOINT_ROWS);
         const int concurrent_cap = one_window ? main_rows : quantum;
-        s.parked = false;
-        if (!reused && !stopped()) {
-            s.prefix.clear();
-            s.turn = {};
-            e.trim_slot(i, std::min(n, quantum));
-            e.clear_slot(i);
-        }
         if (reused) {
             std::printf("RESUME %d\n", reused);
             std::fflush(stdout);  // the first forward can outlast the server's yield timer
@@ -233,6 +282,8 @@ struct NcxBatch {
         }
         e.prefill_slot = 0;
         s.prefix.assign(ids.begin(), ids.begin() + e.pos);
+        if (!stopped() && !s.parked && e.pos == n)
+            s.prompt_len = (pre_tail > 0 ? pre_tail : n);
         const char* why = "length";
         const bool aborted = stopped();
         if (aborted) why = "stopped";

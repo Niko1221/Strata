@@ -346,4 +346,264 @@ int main() {
     assert(!e.mapped[1] && native.slots[1].prefix.empty());
     assert(e.mapped[0] > 0 && native.slots[0].prefix == old0);
     assert(e.mapped[2] > 0 && native.slots[2].prefix == grow2);
+
+    // Shared host-RAM conversation cache behind independent VRAM batch slots.
+    {
+        struct MockEntry {
+            uint64_t id = 0;
+            std::vector<int> toks;
+            std::vector<NcxCkpt> ckpts;
+            int prompt_len = 0;
+            uint64_t used = 0;
+        };
+        struct MockCache {
+            std::vector<MockEntry> entries;
+            size_t max_entries = 8;
+            uint64_t next_id = 0, clock = 0, active_restore = 0;
+            int parks = 0, restores = 0, evictions = 0;
+            int restore_rc_override = 0;  // non-zero forces failure (-1) or vanished (0 via force_vanish)
+            bool force_vanish = false;
+            std::function<void(int)> before_restore_copy;
+
+            static bool is_prefix(const std::vector<int>& p, const std::vector<int>& full) {
+                return p.size() <= full.size() && std::equal(p.begin(), p.end(), full.begin());
+            }
+
+            NcxBatch::ConvMatch find(const std::vector<int>& ids) const {
+                NcxBatch::ConvMatch best;
+                for (const auto& en : entries) {
+                    for (const auto& c : en.ckpts) {
+                        if (c.toks.size() < ids.size() && is_prefix(c.toks, ids) && (int)c.toks.size() > best.reused)
+                            best = {en.id, (int)c.toks.size()};
+                    }
+                }
+                return best;
+            }
+
+            void park(const Engine& eng, int slot, const std::vector<int>& prefix, const NcxCkpt& turn,
+                      int prompt_len, uint64_t protect_id) {
+                if (prefix.empty()) return;
+                for (auto& en : entries) {
+                    if (en.toks == prefix) {
+                        en.used = ++clock;
+                        return;
+                    }
+                }
+                for (size_t k = 0; k < entries.size();) {
+                    const uint64_t eid = entries[k].id;
+                    const bool strict_full = entries[k].toks.size() < prefix.size() && is_prefix(entries[k].toks, prefix);
+                    const bool strict_prompt = entries[k].prompt_len > 0 &&
+                                               (size_t)entries[k].prompt_len < prefix.size() &&
+                                               (size_t)entries[k].prompt_len <= entries[k].toks.size() &&
+                                               std::equal(entries[k].toks.begin(),
+                                                          entries[k].toks.begin() + entries[k].prompt_len,
+                                                          prefix.begin());
+                    if (eid != protect_id && eid != active_restore && (strict_full || strict_prompt))
+                        entries.erase(entries.begin() + (long)k);
+                    else
+                        ++k;
+                }
+                while (entries.size() >= max_entries) {
+                    size_t v = entries.size();
+                    for (size_t k = 0; k < entries.size(); ++k) {
+                        if (entries[k].id == protect_id || entries[k].id == active_restore) continue;
+                        if (v == entries.size() || entries[k].used < entries[v].used) v = k;
+                    }
+                    if (v == entries.size()) return;
+                    entries.erase(entries.begin() + (long)v);
+                    ++evictions;
+                }
+                MockEntry en;
+                en.id = ++next_id;
+                en.toks = prefix;
+                en.prompt_len = prompt_len > 0 ? prompt_len : (int)prefix.size();
+                en.used = ++clock;
+                assert(eng.history[slot] == prefix);
+                if (!turn.toks.empty() && is_prefix(turn.toks, prefix)) en.ckpts.push_back(turn);
+                NcxCkpt end_ck;
+                end_ck.toks = prefix;
+                end_ck.state = eng.history[slot];
+                en.ckpts.push_back(std::move(end_ck));
+                entries.push_back(std::move(en));
+                ++parks;
+            }
+
+            int restore(Engine& eng, int slot, uint64_t match_id, int reused) {
+                if (force_vanish) return 0;
+                if (restore_rc_override < 0) return restore_rc_override;
+                const MockEntry* found = nullptr;
+                const NcxCkpt* ck = nullptr;
+                for (auto& en : entries) {
+                    if (en.id != match_id) continue;
+                    en.used = ++clock;
+                    for (const auto& c : en.ckpts) {
+                        if ((int)c.toks.size() == reused) {
+                            found = &en;
+                            ck = &c;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if (!found || !ck) return 0;
+                const uint64_t prev_active = active_restore;
+                active_restore = match_id;
+                if (before_restore_copy) before_restore_copy(slot);
+                if (!eng.ensure_kv_for(reused, slot)) {
+                    active_restore = prev_active;
+                    return -1;
+                }
+                eng.history[slot] = ck->state;
+                active_restore = prev_active;
+                ++restores;
+                return 1;
+            }
+        };
+
+        Engine ce;
+        ce.max_ctx = 4096;
+        ce.budget = 100;
+        std::vector<float> cscr;
+        std::atomic<uint64_t> ccancel[NCX_MAX_SLOTS]{}, cpause[NCX_MAX_SLOTS]{}, cstop{0};
+        NcxBatch cb(ce, cscr, ccancel, cpause);
+        MockCache mc;
+        cb.conv_find = [&](const std::vector<int>& ids) { return mc.find(ids); };
+        cb.conv_park = [&](int slot, const std::vector<int>& prefix, const NcxCkpt& turn, int plen, uint64_t prot) {
+            mc.park(ce, slot, prefix, turn, plen, prot);
+        };
+        cb.conv_restore = [&](int slot, uint64_t id, int reused) { return mc.restore(ce, slot, id, reused); };
+        uint64_t cseq = 0;
+        auto run = [&](int slot, const std::vector<int>& ids, int limit = 1, bool cache = true) {
+            cb.admit(slot, ++cseq, cstop, ids, limit, 0, 1, 0, 0, std::mt19937_64(123), {}, cache);
+        };
+
+        // 1. BEVICT parks LRU idle slot 1 into RAM; slot 3 restores it and forwards only the new suffix.
+        std::vector<int> s0(40, 10), s1(40, 20), s2(40, 30);
+        s1.back() = 29;
+        run(0, s0);
+        run(1, s1);
+        std::vector<int> s0_bump = s0;
+        s0_bump.push_back(11);
+        run(0, s0_bump);  // local VRAM hit bumps slot 0's LRU clock without parking
+        run(2, s2);       // budget=100 evicts slot 1 into RAM (41+40+40 > 100)
+        assert(ce.mapped[1] == 0 && cb.slots[1].prefix.empty() && mc.parks == 1);
+        std::vector<int> s1_next = s1;
+        s1_next.insert(s1_next.end(), {71, 72, 73});
+        const int fwd3_before = ce.forwarded[3];
+        ce.budget = 200;
+        run(3, s1_next);
+        assert(mc.restores == 1 && ce.history[3] == s1_next);
+        assert(ce.forwarded[3] - fwd3_before == 3 && cb.slots[3].last == 74);
+
+        // 2. Overwriting idle slot 0 with unrelated Chat B parks Chat A; Chat A restores on slot 2.
+        const int parks_before_ow = mc.parks;
+        std::vector<int> chat_b(25, 44);
+        run(0, chat_b);
+        assert(mc.parks == parks_before_ow + 1);
+        std::vector<int> s0_next = s0_bump;
+        s0_next.insert(s0_next.end(), {91, 92});
+        const int fwd2_before = ce.forwarded[2];
+        run(2, s0_next);
+        assert(ce.history[2] == s0_next && ce.forwarded[2] - fwd2_before == 2 && cb.slots[2].last == 93);
+
+        // 3. Empty-thinking [THINK][/THINK] turn checkpoint survives park & cross-slot restore.
+        for (int i = 0; i < ce.batch_slots; ++i) cb.discard(i);
+        mc.entries.clear();
+        mc.parks = mc.restores = mc.evictions = 0;
+        ce.budget = 40;
+        std::vector<int> think(20, 61);
+        think.back() = 4;
+        think.insert(think.end(), {34, 35});
+        run(0, think);
+        run(1, std::vector<int>(30, 62));  // evicts slot 0 (with turn checkpoint at len 20)
+        assert(cb.slots[0].prefix.empty() && mc.parks == 1 && mc.entries[0].ckpts.size() == 2);
+        std::vector<int> think_next(think.begin(), think.begin() + 20);
+        think_next.insert(think_next.end(), {36, 37, 2, 3, 81});
+        ce.budget = 100;
+        const int fwd2_t = ce.forwarded[2];
+        run(2, think_next);
+        assert(ce.history[2] == think_next && ce.forwarded[2] - fwd2_t == 5 && cb.slots[2].last == 82);
+
+        // 4. Tight RAM budget (max_entries=1) protects restore target during both overwrite-park and nested reclaim_idle.
+        for (int i = 0; i < ce.batch_slots; ++i) cb.discard(i);
+        mc.entries.clear();
+        mc.max_entries = 1;
+        mc.parks = mc.restores = mc.evictions = 0;
+        ce.budget = 1000;
+        std::vector<int> a(20, 12), b(20, 13);
+        run(0, b);
+        run(0, a);  // parks b into the single RAM slot; slot 0 now holds a
+        assert(mc.entries.size() == 1 && mc.entries[0].toks == b);
+        std::vector<int> b_next = b;
+        b_next.insert(b_next.end(), {55, 56});
+        const int fwd0_b = ce.forwarded[0];
+        run(0, b_next);  // parking a must NOT evict b!
+        assert(ce.history[0] == b_next && ce.forwarded[0] - fwd0_b == 2 && mc.entries[0].toks == b);
+        // Nested reclaim_idle during conv_restore must also protect active_restore_id.
+        cb.discard(0);
+        run(1, std::vector<int>(20, 14));
+        const uint64_t b_id = mc.entries[0].id;
+        ce.budget = 35;  // 20 (slot 1) + 20 (restore target) > 35 triggers reclaim_idle inside conv_restore
+        run(2, b_next);  // reclaim_idle evicts slot 1 -> park(slot 1) must NOT drop b_id
+        assert(ce.history[2] == b_next && mc.entries.size() == 1 && mc.entries[0].id == b_id);
+
+        // 5. Local VRAM hit beats RAM when equal/longer; strictly longer RAM match parks live state first.
+        for (int i = 0; i < ce.batch_slots; ++i) cb.discard(i);
+        mc.entries.clear();
+        mc.max_entries = 8;
+        mc.parks = mc.restores = 0;
+        ce.budget = 1000;
+        std::vector<int> base(20, 77), longer(30, 77);
+        run(0, base);
+        run(1, longer);
+        run(1, std::vector<int>(12, 88));  // parks `longer` (30)
+        const int r_before = mc.restores;
+        std::vector<int> base_plus = base;
+        base_plus.push_back(99);
+        run(0, base_plus);  // diverges at 20 -> local VRAM wins (20 vs 20)
+        assert(mc.restores == r_before);
+        std::vector<int> longer_plus = longer;
+        longer_plus.push_back(42);
+        const int p_before = mc.parks;
+        run(0, longer_plus);  // RAM match (30) > local VRAM (20) -> parks base_plus, restores longer
+        assert(mc.parks == p_before + 1 && mc.restores == r_before + 1 && ce.history[0] == longer_plus);
+
+        // 6. Non-parkable states: cancelled read, cache=false, and yielded mid-prefill read never park.
+        for (int i = 0; i < ce.batch_slots; ++i) cb.discard(i);
+        mc.entries.clear();
+        mc.parks = 0;
+        std::vector<int> longp(800, 31);
+        ce.interrupt = &ccancel[0];
+        ce.interrupt_seq = cseq + 1;
+        run(0, longp, 1, true);
+        assert(mc.parks == 0 && !cb.slots[0].reading);
+        run(0, std::vector<int>(20, 32), 1, false);
+        run(0, std::vector<int>(20, 33), 1, true);  // overwriting cache=false slot must not park it
+        assert(mc.parks == 0);
+        cb.discard(0);
+        ce.interrupt = &cpause[0];
+        ce.interrupt_seq = cseq + 1;
+        run(0, longp, 1, true);
+        assert(cb.slots[0].parked && mc.parks == 0);
+        run(1, std::vector<int>(20, 34), 1, true);
+        assert(mc.parks == 0);
+
+        // 7. Restore context_memory failure (-1) cleans target slot and preserves sibling active decoder.
+        for (int i = 0; i < ce.batch_slots; ++i) cb.discard(i);
+        mc.entries.clear();
+        cb.running = 0;
+        std::vector<int> saved_fail(25, 41);
+        run(0, saved_fail);
+        run(0, std::vector<int>(10, 42));  // parks saved_fail
+        run(1, {50}, 8);                   // active sibling decoder
+        mc.restore_rc_override = -1;
+        std::vector<int> fail_next = saved_fail;
+        fail_next.push_back(43);
+        run(2, fail_next);
+        mc.restore_rc_override = 0;
+        assert(!cb.slots[2].reading && !cb.slots[2].active && ce.mapped[2] == 0);
+        assert(cb.slots[1].active && cb.running == 1);
+        cb.step();
+        assert(cb.slots[1].last == 52);
+    }
 }
