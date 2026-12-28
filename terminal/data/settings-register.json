@@ -10932,6 +10932,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_SM89_GEMM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 3225,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "opt-in CUDA sm_89 DFlash2 DP4A GEMM dispatch table (Q4_0 v21/v31/v40, Q8_0 v11/v20; 0-ULP bitwise identical to default table, default 0)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_STAGE",
    "backends": [
     "cuda-hip"
