@@ -21999,6 +21999,7 @@ int main(int argc, char** argv) {
                 std::vector<int32_t> wtok((size_t) o.spec, 1), wout((size_t) o.spec + 1, 0);
                 std::string werr, wlist;
                 bool wok = true;
+                ver.expert_tap_hold(true);   // STRATA_EXPERT_TAP: these dummy windows are not a request's and are not counted
                 for (int t = 1; t <= o.spec && wok; ++t) {
                     if (!lookup_size_mask(o).has(t)) continue;
                     bool no_vram = false;
@@ -22013,6 +22014,7 @@ int main(int argc, char** argv) {
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     wlist += wb;
                 }
+                ver.expert_tap_hold(false);
                 std::fprintf(stderr, "strata serve: window warm-up: ms per width %s, total %.0f ms%s%s\n", wlist.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), wok ? "" : "; a window failed: ",
                              wok ? "" : werr.c_str());

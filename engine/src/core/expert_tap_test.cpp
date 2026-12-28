@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
@@ -134,6 +135,10 @@ int main() {
     tap.close();
     check(tap.open(path.c_str(), NL + 1, NE, TOPK, ROWS) && slurp(path).size() == ExpertTap::file_bytes(NL + 1, NE, TOPK, ROWS) && head(slurp(path)).n_layers == NL + 1 && head(slurp(path)).seq == 12,
           "opening with other sizes resizes the file and carries the new sizes");
+    {   // the file's blocks exist once it is open: a sparse file would fault at a store through the mapping on a full volume
+        struct stat st{};
+        check(::stat(path.c_str(), &st) == 0 && (uint64_t) st.st_blocks * 512 >= (uint64_t) st.st_size, "the file's blocks are allocated, not a hole");
+    }
     tap.close();
     std::remove(path.c_str());
 

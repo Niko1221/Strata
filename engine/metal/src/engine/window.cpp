@@ -2640,6 +2640,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             (*cut_gx_gu_)[(size_t) l] = (int) a.gx_gu;
             (*cut_gx_dn_)[(size_t) l] = (int) a.gx_dn;
             push(ds, r);
+            xtap_layer(ds, l, ntok);   // the expert tap: in the router's own piece of the split, before the cut
             cuts_->push_back((int) ds.size());
             cut_l_->push_back(l * 2);
             {

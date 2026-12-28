@@ -149,6 +149,8 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// STRATA_EXPERT_TAP: while held, the windows that run are not published (the start-up warm-up's dummy windows are no request's).
+    void expert_tap_hold(bool on) { xtap_hold_ = on; }
     /// Spec S2 (STRATA_UBTREE): verify a compact T<=8 rooted tree (Bole/TreeWY GDN + QSA ancestor append).
     bool run_tree(int T, const strata::spec::TreePlan& tree, int64_t pos0, PoolMultiFn pool, void* user,
                   int32_t* out, std::string& err);
@@ -809,7 +811,8 @@ private:
     ExpertLog xtap_log_;
     bool expert_tap_open(const ExpertLog& log);
     void expert_tap_start(const ExpertLog& log);
-    void expert_tap_publish(int rows, int64_t pos) { if (xtap_.on()) xtap_.publish(xtap_log_.ids, rows, pos); }
+    void expert_tap_publish(int rows, int64_t pos) { if (xtap_.on() && !xtap_hold_) xtap_.publish(xtap_log_.ids, rows, pos); }
+    bool xtap_hold_ = false;   // expert_tap_hold: the windows run now are not a request's (the start-up warm-up)
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)

@@ -69,8 +69,8 @@ public:
         return sizeof(ExpertTapHead) + (size_t) 4 * n_layers * max_rows * topk + (size_t) 8 * n_layers * n_experts;
     }
 
-    // Creates (or truncates) the file and maps it.  False, with nothing left open, when the sizes are not positive or the file
-    // cannot be created or mapped.
+    // Creates the file (or lays an existing one out again) and maps it.  False, with nothing left open, when the sizes are not
+    // positive or the file cannot be created, given its blocks, or mapped.
     bool open(const char* path, int n_layers, int n_experts, int topk, int max_rows) {
         close();
         if (path == nullptr || path[0] == 0 || n_layers < 1 || n_experts < 1 || topk < 1 || max_rows < 1) return false;
@@ -85,14 +85,20 @@ public:
         if (fd < 0) return false;
         ExpertTapHead old{};
         const bool had = ::pread(fd, &old, sizeof old, 0) == (ssize_t) sizeof old && std::memcmp(old.magic, "STXTAP1", 8) == 0;
+        const uint64_t odd = (had ? old.seq : 0) | 1;   // continues an existing file's seq, so it never repeats a value a reader saw
+        // An existing file is marked "being written" before its length changes: a reader that copies it while it is resized
+        // must not find the old even seq before and after its copy.
+        if (had && ::pwrite(fd, &odd, sizeof odd, offsetof(ExpertTapHead, seq)) != (ssize_t) sizeof odd) { ::close(fd); return false; }
         if (::ftruncate(fd, (off_t) len) != 0) { ::close(fd); return false; }
+        // The blocks are reserved now: a sparse file on a full volume would fault (SIGBUS) at the first store through the mapping,
+        // here or in a later publish(), and end the engine over an opt-in diagnostic.
+        if (!reserve(fd, len)) { ::close(fd); return false; }
         void* m = ::mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         ::close(fd);
         if (m == MAP_FAILED) return false;
         map_ = (uint8_t*) m; len_ = len;
         nl_ = n_layers; ne_ = n_experts; topk_ = topk; rows_ = max_rows;
         ExpertTapHead* hp = (ExpertTapHead*) map_;
-        const uint64_t odd = (had ? old.seq : 0) | 1;   // continues an existing file's seq, so it never repeats a value a reader saw
         __atomic_store_n(&hp->seq, odd, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);        // the odd seq is visible before any of the stores below
         ExpertTapHead h{};
@@ -151,6 +157,24 @@ public:
     }
 
 private:
+#if !defined(_WIN32)
+    // Every block of the file's first `len` bytes allocated, or false.  macOS has no posix_fallocate, and its F_PREALLOCATE
+    // reserves past the end of the file, not the holes ftruncate left: there each block is written back with what it holds
+    // (the odd seq included), which allocates it or fails with ENOSPC instead of faulting later.  The file is about 100 KB.
+    static bool reserve(int fd, size_t len) {
+#if defined(__APPLE__)
+        char keep[4096];
+        for (size_t at = 0; at < len; at += sizeof keep) {
+            const size_t n = len - at < sizeof keep ? len - at : sizeof keep;
+            if (::pread(fd, keep, n, (off_t) at) != (ssize_t) n) return false;
+            if (::pwrite(fd, keep, n, (off_t) at) != (ssize_t) n) return false;
+        }
+        return true;
+#else
+        return ::posix_fallocate(fd, 0, (off_t) len) == 0;
+#endif
+    }
+#endif
     uint8_t* map_ = nullptr;
     size_t len_ = 0;
     int nl_ = 0, ne_ = 0, topk_ = 0, rows_ = 0;
