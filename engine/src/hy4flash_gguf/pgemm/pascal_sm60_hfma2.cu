@@ -2088,7 +2088,7 @@ int sm60_hfma2_mla_suggest_splits(int n_head, int n_tok, int max_kv, int n_sel, 
     const int base_blocks = std::max(1, n_tok) * h_groups;
     const int target_blocks = sms * 2;  // 2 CTAs/SM on GP100 (56 SMs, 64 KiB SMEM/SM)
     int ns = (target_blocks + base_blocks - 1) / base_blocks;
-    if (eff_kv >= 65536) ns = std::max(ns, std::min(128, tiles));
+    if (eff_kv >= 65536 && n_tok <= 4) ns = std::max(ns, std::min(std::max(1, 64 / std::max(1, n_tok)), tiles));
     ns = std::max(1, std::min(ns, std::min(tiles, kMlaMaxSplit)));
     return ns;
 }
