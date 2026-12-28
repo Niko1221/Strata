@@ -197,7 +197,7 @@ test('the Models page exposes SWA ring KV choices, Image encoder device selector
   assert.match(models, /isGgufSelected \? <div className="native-field-grid" data-single><label className="input-field"><span>\{tr\("Context memory"\)\}<\/span><Select ariaLabel=\{tr\("Context memory"\)\} value=\{kv === 'fp16' \? 'fp16' : 'int8'\} options=\{KV_GGUF_CHOICES/);
   assert.match(models, /1\.7 GB at 128K/);
   assert.match(models, /< 1\.0 GB at 128K/);
-  assert.match(models, /expert && isGgufSelected && vision !== 'no' \? <Select ariaLabel=\{tr\("Image encoder device"\)\}/);
+  assert.match(models, /expert && \(!isHy4Selected \|\| isNemoSelected \|\| isGgufSelected \|\| isGlimmerSelected \|\| isDsv41Selected\) && vision !== 'no' \? <Select ariaLabel=\{tr\("Image encoder device"\)\}/);
 });
 
 test('pilot 1: hy4StampAutoDefaults & hy4AutoMigrate refresh stale auto-defaults while preserving explicit user_args', () => {

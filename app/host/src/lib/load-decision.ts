@@ -1,11 +1,11 @@
-/**
- * Load model: just load, or prepare again first?  (W1-14, owner: "Load just loads".)  The Models page sends the `load` operation when the installed model is exactly what the page shows; any real change of a
- * choice (context, K/V, pictures, low RAM, the draft layer, Loop) or an older settings epoch sends the install (setup runs again and applies it).  This is the condition the page always had, moved here
- * unchanged so a test can run it (except the pictures clause, defect D: a Qwen4 model whose config has no picture setting at all is NOT loaded as it is when the page wants pictures: its Load cannot add the picture reader
- * (Qwen4 on the main route, a GGUF build or a Mac reads pictures with a "vision" section that only setup writes), so it prepares again with Read pictures on; the other families' Load still fetches the files itself); what changed is that Control now reports the context of a Qwen4 .strata tier (`--max-ctx`), which made `context === installed.context` false for every one of them.
- */
+import type { ModelReadiness } from './native';
+
+/** A host inspection has priority over legacy settings-epoch hints.
+ * Unchanged runs stay local. Missing extras need a separate action. */
 export interface LoadInstalled {
   ready?: boolean;
+  readiness?: ModelReadiness;
+  visionPrepared?: boolean;
   settings_epoch?: { refresh?: boolean } | null;
   context?: number | null;
   images?: string | null;
@@ -25,7 +25,7 @@ export interface LoadChoices {
   lingMtp: string;
   q4Loop: string;
   imagesOffered: boolean;         // the selected version reads pictures at all
-  picturesByLoad: boolean;        // its picture files are fetched by the Load itself (packaged app, fetchesPictures)
+  picturesByLoad: boolean;        // this family can use a previously prepared projector
   isLingSelected: boolean;
   isQ4Selected: boolean;
   q4Own: boolean;                 // a Qwen4 .strata tier (it has the Loop choice)
@@ -47,11 +47,13 @@ export function moveNote(installed: LoadInstalled | undefined): string | null {
 }
 /** The move is the ONLY reason this Load is not a plain load: nothing the person changed on the page asks for a new setup, so the move job (not the whole setup) runs and the model loads on the main engine. */
 export function movesOnly(installed: LoadInstalled | undefined, c: LoadChoices): boolean {
-  return movesToMain(installed) && loadsAsIs({ ...installed, move: null }, c);
+  return movesToMain(installed) && loadsAsIs({ ...installed, move: null, readiness: undefined }, c);
 }
 export function loadsAsIs(installed: LoadInstalled | undefined, c: LoadChoices): boolean {
-  return !!installed?.ready && !installed.settings_epoch?.refresh && !movesToMain(installed) && c.context === installed.context
-    && (!c.imagesOffered || c.vision === 'no' || (!!installed.images && installed.images !== 'off') || (c.picturesByLoad && !c.isQ4Selected))
+  return !!installed?.ready && (installed.readiness ? installed.readiness.action === 'load' : !installed.settings_epoch?.refresh)
+    && !movesToMain(installed) && c.context === installed.context
+    && (!c.imagesOffered || c.vision === 'no' || (installed.visionPrepared !== false &&
+        ((!!installed.images && installed.images !== 'off') || (installed.visionPrepared === true && c.picturesByLoad && !c.isQ4Selected))))
     && (!installed.kv || c.kv === installed.kv || c.kv === c.tunedKv)
     && (c.lowRam === (installed.lowRamMode ?? 'auto') || c.lowRam === c.tunedLowRam)
     && !((c.isLingSelected || c.isQ4Selected) && c.lingMtp === 'on' && installed.draftLayer === false)

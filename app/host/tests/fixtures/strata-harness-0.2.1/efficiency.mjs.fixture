@@ -1,0 +1,448 @@
+/** Request-only projections. Never change session events, tool definitions or permissions. */
+export const name = 'strata-efficiency';
+export const inject = ['tools', 'agents', 'llm', 'skills', 'workingDirectory'];
+const textOutput = { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] };
+const compact = new Map(
+  Object.entries({
+    subagent:
+      'To ask a subagent, delegate independent work with fresh context. Include goal, constraints and checks in prompt. Inherits this model unless specified. Use list_subagent_models, do not look for the model yourself. For a follow-up use list_agents and send_message. End your turn without polling. Verify returned evidence.',
+    subagent_fork:
+      'Start a helper with a copy of this conversation for independent work needing its history. Prefer subagent for self-contained tasks. Review its report.',
+    list_agents: 'List running and completed helpers with IDs, status and reports. Avoid polling.',
+    list_subagent_models: 'List available helper models and providers. Omit the model to inherit.',
+    interrupt_agent: 'Stop one running helper by agent_id. Check the workspace for partial work.',
+    send_message: 'Send a follow-up to an existing helper by agent_id.',
+    todo_write: 'Replace the task checklist. Keep it current and mark items complete only after verification.',
+    present: 'Show finished files to the user in the preview. Verify each file exists before presenting it.',
+    glob: 'Find paths by glob under path or the working directory. Use grep for text.',
+    grep: 'Search file contents by pattern, optionally limited to a directory or include glob.',
+    read_image: 'Inspect a local image when the model supports vision.',
+    create_goal: 'Create a persistent goal with an objective and optional round limit when requested.',
+    working_directory: 'Get the working directory or change it with cd. Does not change other sessions.',
+  }),
+);
+const props = {
+  sandbox_permissions: 'Request only for a denied operation. Use the narrowest sufficient retry permission.',
+  justification: 'Required with sandbox_permissions. Explain why this exact retry needs it.',
+  cwd: 'Child directory. Defaults to the current directory.',
+  description: 'Short action label for the user.',
+  prompt: 'Complete task, constraints and success criteria.',
+  provider: 'Optional connection name.',
+  model: 'Optional model name, ID or "local".',
+};
+function concise(tool) {
+  const shell = ['bash', 'pwsh'].includes(tool.name);
+  if (!compact.has(tool.name) && !shell && !['write', 'edit'].includes(tool.name)) return tool;
+  // Keep the command tool's full platform-specific safety instructions.
+  const description = compact.get(tool.name) ?? tool.description;
+  const fields = tool.parameters?.properties;
+  if (!fields) return { ...tool, description };
+  const properties = { ...fields };
+  for (const [k, v] of Object.entries(fields)) {
+    if (typeof props[k] === 'string' && v?.description?.length > props[k].length)
+      properties[k] = { ...v, description: props[k] };
+  }
+  return { ...tool, description, parameters: { ...tool.parameters, properties } };
+}
+
+const escape = (s) =>
+  s
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replace(/[\r\n]+/g, ' ');
+const length = (s) => Buffer.byteLength(s);
+function catalogLines(entries, budget) {
+  // Budget the escaped representation, including ellipses. Never split a UTF-8 character.
+  const lines = [];
+  let total = 0;
+  for (const [name, description] of entries) {
+    const line = escape(description);
+    lines.push([name, line]);
+    total += length(line);
+  }
+  const limit = total <= budget ? Infinity : Math.floor(budget / entries.size);
+  return lines.map(([name, line]) => {
+    if (length(line) > limit) {
+      let prefix = '';
+      let used = 3;
+      for (const c of line) {
+        used += length(c);
+        if (used > limit) break;
+        prefix += c;
+      }
+      prefix = prefix.replace(/&[a-z]*$/u, '').replace(/\s+\S*$/u, '');
+      line = prefix ? prefix + '…' : '';
+    }
+    return '- ' + escape(name) + (line ? ' — ' + line : '');
+  });
+}
+export function skillView(messages, window) {
+  // Keep history intact. Build descriptions only for entries that will actually be sent.
+  const budget = Math.min(16384, Math.max(768, Math.floor(window * 0.12)));
+  let previous, result;
+  for (const [i, m] of messages.entries()) {
+    if (m.role !== 'user' || m.source?.kind !== 'skill-catalog') continue;
+    const entries = m.source.entries;
+    if (
+      !Array.isArray(entries) ||
+      !entries.every((e) => typeof e?.name === 'string' && e.name && typeof e.description === 'string')
+    ) {
+      previous = undefined;
+      continue;
+    }
+    const current = new Map(entries.map((e) => [e.name, e.description]));
+    let delta;
+    if (previous && current.size) {
+      const removed = [...previous.keys()].filter((n) => !current.has(n));
+      const changes = new Map();
+      for (const [name, d] of current) {
+        if (previous.get(name) !== d) changes.set(name, d);
+      }
+      if (changes.size + removed.length <= current.size / 2) {
+        delta = catalogLines(changes, budget);
+        if (removed.length) delta.push('No longer available: ' + removed.map(escape).join(', '));
+      }
+    }
+    previous = current;
+    const text = [
+      '<system-reminder>',
+      !current.size
+        ? 'No skills are currently available. Ignore all previous skill lists.'
+        : delta
+          ? 'Skill changes only. Other skills remain available. Reload changed instructions before using them.'
+          : 'Available skills (replaces previous list). Summaries only. Load named or relevant skills before acting, unless already supplied by the user. Search via find_tools.',
+      ...(delta ?? catalogLines(current, budget)),
+      '</system-reminder>',
+    ].join('\n');
+    result ??= messages.slice();
+    result[i] = { ...m, content: [{ type: 'text', text }] };
+  }
+  return result ?? messages;
+}
+
+const INLINE_CONNECTORS = 12;
+const helpers = new Set(['subagent_fork', 'workflow', 'list_agents', 'interrupt_agent', 'send_message']);
+const smallExtras = new Set([
+  'create_goal',
+  'update_goal',
+  'get_goal',
+  'job_kill',
+  'job_list',
+  'read_image',
+  'present',
+]);
+const norm = (s) => s.normalize('NFKC').toLowerCase();
+export function search(query, candidates) {
+  const trimmed = query.trim();
+  const q = norm(trimmed);
+  const words = [...new Set(q.split(/[^\p{L}\p{N}]+/u).filter(Boolean))].slice(0, 12);
+  const exact = candidates.filter((c) => c.name === trimmed);
+  if (exact.length) return exact.slice(0, 5);
+  return candidates
+    .map((c) => {
+      const key = norm(c.name),
+        text = norm((c.description || '') + ' ' + Object.keys(c.parameters?.properties ?? {}).join(' '));
+      const score =
+        key === q ? 10000 : words.reduce((n, w) => n + (key.includes(w) ? 8 : text.includes(w) ? 1 : 0), 0);
+      return { ...c, score };
+    })
+    .filter((c) => c.score)
+    .sort((a, b) => b.score - a.score || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .slice(0, 5);
+}
+function usedTools(messages) {
+  const selected = new Set();
+  const calls = new Map();
+  const suggested = new Set();
+  for (const m of messages) {
+    if (m.role === 'assistant') {
+      calls.clear();
+      if (!Array.isArray(m.content)) continue;
+      for (const b of m.content)
+        if (b.type === 'tool-call') {
+          selected.add(b.name);
+          suggested.delete(b.name);
+          if (b.id) calls.set(b.id, b.name === 'find_tools' && !calls.has(b.id));
+        }
+    }
+    if (m.role !== 'tool' || !calls.get(m.toolCallId)) continue;
+    calls.delete(m.toolCallId);
+    if (m.isError) continue;
+    // A hit can only restore a declaration from the already-visible registry. Never dispatch here.
+    try {
+      const result = JSON.parse(m.content[0].text);
+      if (!Array.isArray(result.tools)) continue;
+      for (const n of result.tools.slice(0, 5)) {
+        if (typeof n !== 'string') continue;
+        if (!n.startsWith('mcp__')) selected.add(n);
+        else if (!selected.has(n)) {
+          // A sequence of broad searches must not permanently inline every connector.
+          // Keep actually invoked tools and the most recent unused matches.
+          suggested.delete(n);
+          suggested.add(n);
+          if (suggested.size > INLINE_CONNECTORS) suggested.delete(suggested.values().next().value);
+        }
+      }
+    } catch {
+      /* an old preview or expired result carries no additions */
+    }
+  }
+  for (const n of suggested) selected.add(n);
+  return selected;
+}
+
+export function projectRequest(options, window, background = false) {
+  if (options.purpose || !options.tools?.length || !options.tools.some((t) => t.name === 'find_tools'))
+    return options;
+  const compactTools = options.tools.map(concise);
+  const plugins = compactTools.filter((t) => t.name.startsWith('mcp__'));
+  const crowded = plugins.length > INLINE_CONNECTORS ||
+    (plugins.length > 0 && length(JSON.stringify(plugins)) > window * 0.42);
+  const active = crowded || window <= 32768 ? usedTools(options.messages) : new Set();
+  if (background) active.add('send_message');
+  if (active.has('subagent') || active.has('subagent_fork')) {
+    for (const n of ['send_message', 'list_agents', 'interrupt_agent']) active.add(n);
+  }
+  const inline = [],
+    enabled = [],
+    deferred = [];
+  for (const t of compactTools) {
+    const optional =
+      (crowded && t.name.startsWith('mcp__')) ||
+      (window <= 8192 &&
+        ['web_search', 'web_fetch', 'job_output', 'todo_write', 'list_subagent_models', 'read_batch'].includes(
+          t.name,
+        )) ||
+      (window <= 32768 && helpers.has(t.name)) ||
+      (window <= 16384 && smallExtras.has(t.name));
+    if (!optional) inline.push(t);
+    else {
+      deferred.push(t.name);
+      if (active.has(t.name)) enabled.push(t);
+    }
+  }
+  // The list stays stable when a tool is activated. Native invocation and every approval
+  // still run through the normal registry. New native schemas can cost one prefix miss.
+  const index = inline.findIndex((t) => t.name === 'find_tools');
+  const groups = [
+    ...new Set(deferred.map((n) => (n.startsWith('mcp__') ? n.split('__').slice(0, 2).join('__') : n))),
+  ];
+  const title = groups.slice(0, 32).join(', ') + (groups.length > 32 ? ' and other integrations' : '');
+  if (title)
+    inline[index] = {
+      ...inline[index],
+      description: inline[index].description + ' Search to enable: ' + title + '.',
+    };
+  return { ...options, messages: skillView(options.messages, window), tools: inline.concat(enabled) };
+}
+
+export function discovery(ctx, skills) {
+  return {
+    name: 'find_tools',
+    description:
+      'Find available tools or skills by exact name or words. Matching tools become callable on the next step.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['query'],
+      properties: { query: { type: 'string' } },
+    },
+    output: textOutput,
+    isConcurrencySafe: () => true,
+    async execute(args, { agent, signal }) {
+      signal.throwIfAborted();
+      if (!agent || typeof args?.query !== 'string' || !args.query.trim() || args.query.length > 256)
+        throw Error('Use a name or short search query.');
+      const tools = ctx.tools.schemas(agent).filter((t) => t.name !== 'find_tools');
+      const hits = search(args.query, tools);
+      let found = [];
+      let unavailable = false;
+      if (skills && ctx.tools.get('skill', agent)) {
+        try {
+          const scope = { scope: agent, signal, cwd: await ctx.workingDirectory.ensure(agent, signal) };
+          const summaries = (await ctx.skills.list(scope)).filter((s) => s.invocation?.modelInvocable === true);
+          found = search(args.query, summaries).map((s) => ({
+            name: s.name,
+            description: String(s.description || '').slice(0, 320),
+          }));
+        } catch {
+          // A broken skill provider must not hide an unrelated tool. Never expose a raw provider error.
+          unavailable = true;
+        }
+      }
+      signal.throwIfAborted();
+      return JSON.stringify({
+        tools: hits.map((t) => t.name),
+        skills: found,
+        ...(unavailable ? { warning: 'Skill lookup unavailable.' } : {}),
+        ...(!hits.length && !found.length
+          ? { hint: 'Try an exact name or a shorter keyword.', available: tools.slice(0, 32).map((t) => t.name) }
+          : {}),
+      });
+    },
+  };
+}
+
+export function batchReader(ctx) {
+  return {
+    name: 'read_batch',
+    description:
+      'Read 2–4 independent file ranges at once. One-based offsets, up to 100 lines per range. Use read for more.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['ranges'],
+      properties: {
+        ranges: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['file_path'],
+            additionalProperties: false,
+            properties: {
+              file_path: { type: 'string' },
+              offset: { type: 'integer' },
+              limit: { type: 'integer' },
+            },
+          },
+        },
+      },
+    },
+    output: textOutput,
+    async execute(args, exec) {
+      const { agent, signal, callId, rootCallId } = exec;
+      const ranges = args?.ranges;
+      if (!agent || !ctx.tools.get('read', agent)) throw Error('File reading is unavailable.');
+      if (
+        !Array.isArray(ranges) ||
+        Object.keys(args).some((k) => k !== 'ranges') ||
+        ranges.length < 2 ||
+        ranges.length > 4 ||
+        ranges.some(
+          (r) =>
+            !r ||
+            r.limit === null ||
+            r.offset === null ||
+            typeof r.file_path !== 'string' ||
+            !r.file_path.trim() ||
+            r.file_path.length > 4096 ||
+            !Number.isSafeInteger(r.offset ?? 1) ||
+            (r.offset ?? 1) < 1 ||
+            !Number.isSafeInteger(r.limit ?? 40) ||
+            (r.limit ?? 40) < 1 ||
+            (r.limit ?? 40) > 100 ||
+            Object.keys(r).some((k) => !['file_path', 'limit', 'offset'].includes(k)),
+        )
+      )
+        throw Error('Expected two to four file ranges of at most 100 lines.');
+      // No direct filesystem access. Each read gets its own current scope, cancellation and permission checks.
+      const rows = [];
+      for (let i = 0; i < ranges.length; i++) {
+        signal.throwIfAborted();
+        const { file_path, offset = 1, limit = 40 } = ranges[i];
+        const result = await ctx.tools.execute({
+          agent,
+          signal,
+          name: 'read',
+          arguments: { file_path, offset, limit },
+          callId: callId + ':read:' + i,
+          rootCallId: rootCallId || callId,
+        });
+        signal.throwIfAborted();
+        const text = result.content
+          .filter((b) => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n');
+        const row = { range: i + 1, ok: !result.isError, text };
+        if (text.length > 3000) {
+          const end = text.lastIndexOf('\n', 3000);
+          row.text = text.slice(0, end > 0 ? end : 3000).replace(/[\uD800-\uDBFF]$/, '');
+          row.truncated = true;
+          // The read renderer includes a file header. Prefer its actual line labels.
+          // Never derive a continuation from an error, a header, or an incomplete first line.
+          const lines = row.text.match(/^(\d+): /gm);
+          if (row.ok && end > 0 && lines?.length && lines.at(-1) === (offset + lines.length - 1) + ': ')
+            row.nextOffset = offset + lines.length;
+          else if (row.ok) row.hint = 'Use read for this range.';
+        }
+        rows.push(row);
+        for (const context of result.additionalContexts ?? []) exec.deferContext(context);
+      }
+      return JSON.stringify(rows);
+    },
+  };
+}
+
+// A local worker has few inference slots. Let foreground turns overtake queued
+// helpers, with a bounded wait. Slots cover model streaming only, never tool waits.
+export class LocalQueue {
+  pending = [];
+  active = 0;
+  burst = 0;
+  constructor(slots) {
+    this.slots = Number.isSafeInteger(slots) && slots > 0 ? slots : 1;
+  }
+  enter(background, signal) {
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const ticket = {
+        background,
+        ready: () => {
+          signal?.removeEventListener('abort', cancel);
+          resolve();
+        },
+      };
+      const cancel = () => {
+        const i = this.pending.indexOf(ticket);
+        if (i >= 0) this.pending.splice(i, 1);
+        reject(signal.reason);
+      };
+      this.pending.push(ticket);
+      signal?.addEventListener('abort', cancel, { once: true });
+      this.drain();
+    });
+  }
+  drain() {
+    while (this.pending.length && this.active < this.slots) {
+      const i = this.burst >= 3 ? 0 : this.pending.findIndex((t) => !t.background);
+      const [ticket] = this.pending.splice(Math.max(i, 0), 1);
+      this.burst = ticket.background || !this.pending.length ? 0 : this.burst + 1;
+      this.active++;
+      ticket.ready();
+    }
+  }
+  async *run(background, signal, next) {
+    await this.enter(background, signal);
+    try {
+      signal?.throwIfAborted();
+      yield* next();
+    } finally {
+      this.active--;
+      this.drain();
+    }
+  }
+}
+
+export function apply(ctx, config) {
+  const routes = new Map(config.routes.map((r) => [r.route, { ...r, queue: new LocalQueue(r.slots) }]));
+  ctx.tools.register(discovery(ctx, config.skills));
+  if (config.batch) ctx.tools.register(batchReader(ctx));
+  const viewKey = Symbol.for('strata.requestView');
+  const view = (options) => {
+    const route = routes.get(options.provider?.split('~')[0]);
+    if (!route) return options;
+    const background = ctx.agents.get(options.sessionId)?.session?.header?.origin === 'subagent';
+    return projectRequest(options, route.window, background);
+  };
+  ctx.llm[viewKey] = view;
+  ctx.on('dispose', () => {
+    if (ctx.llm[viewKey] === view) delete ctx.llm[viewKey];
+  });
+  ctx.on('llm/stream', (options, next) => {
+    const route = routes.get(options.provider?.split('~')[0]);
+    if (!route || options.purpose || !options.sessionId) return next();
+    const background = ctx.agents.get(options.sessionId)?.session?.header?.origin === 'subagent';
+    return route.queue.run(background, options.signal, next);
+  });
+}

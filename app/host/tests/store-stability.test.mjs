@@ -132,10 +132,11 @@ async function loadStore({ hostChats = {}, searchHits = {}, onGet = null, failGe
         contents: `const h = () => globalThis.__stabHost;
           export class ApiError extends Error { constructor(m, status = 500) { super(m); this.status = status; } }
           export const api = {
-            get: async () => { throw new ApiError('offline', 503); },
+            get: async path => { if (path === '/api/model-providers') return { catalog: [], connections: [{ id: 'conn-1', name: 'Test', models: [{ id: 'api-model-a', name: 'A' }, { id: 'api-model-b', name: 'B' }] }, { id: 'c1', name: 'Test', models: [{ id: 'm1', name: 'M' }] }] }; throw new ApiError('offline', 503); },
             post: async (path, body) => {
               h().posts.push({ path, body });
-              if (path === '/api/plan/approve') return { prompt: 'Execute approved plan for ' + body.sessionId };
+              if (path === '/api/plan/approve') return { prompt: 'Execute approved plan for ' + body.sessionId,
+                plan: { id: body.planId, title: 'Plan', state: 'approved', steps: [{ id: 's1', text: 'Do it' }], updatedAt: '2026-12-26T10:00:00Z' } };
               return { ok: true };
             },
             put: async () => ({}),
@@ -152,7 +153,7 @@ async function loadStore({ hostChats = {}, searchHits = {}, onGet = null, failGe
             }
             if (h().releaseNext && h().releaseNext.length) {
               const msgs = h().releaseNext.splice(0);
-              onFrame({ type: 'queued-release', messages: msgs.map(text => ({ text })) });
+              onFrame({ type: 'queued-release', messages: msgs.map(text => ({ id: 'q' + (h().released = (h().released ?? 0) + 1), text })) });
             }
             onFrame({ type: 'delta', text: 'Recovered answer' });
             onFrame({ type: 'done', tokensIn: 10, tokensOut: 4, durationMs: 25, usageSource: 'reported' });
@@ -415,9 +416,12 @@ test('Cross-chat isolation (#57): approvePlan and releasedMessages stay pinned t
     host.releaseNext = ['Follow-up meant for Chat A'];
     await store.sendMessage('Initial turn for A', { sessionId: chatA.id });
     await new Promise(r => setTimeout(r, 30));
-    const followUpStream = host.streams.find(s => s.body.message === 'Follow-up meant for Chat A');
-    assert.ok(followUpStream, 'released follow-up was dispatched');
-    assert.equal(followUpStream.body.sessionId, chatA.id, 'released follow-up stays in Chat A');
+    // The person is elsewhere, so nothing is sent on their behalf: the message waits in Chat A, where they can send it or take it back.
+    assert.equal(host.streams.some(s => s.body.message === 'Follow-up meant for Chat A'), false, 'a released follow-up is never sent while another chat is open');
+    assert.deepEqual(store.getState().sessions.find(s => s.id === chatA.id).waitingInputs?.map(m => m.text), ['Follow-up meant for Chat A'], 'it is kept in Chat A');
+    assert.equal(store.getState().sessions.find(s => s.id === chatB.id).waitingInputs, undefined);
+
+    // That it goes out by itself while its own chat is open: chat-parked-target.test.mjs.
     assert.equal(store.getState().sessions.find(s => s.id === chatB.id).messages.length, 0, 'Chat B remains completely untouched');
   } finally {
     restore();
@@ -434,15 +438,15 @@ test('Cross-chat UI guards & Hy4.1-Flash GGUF recognition (#57)', () => {
   assert.match(controlsSrc, /nativeModel\.arch === 'hy4-flash'/);
   assert.match(controlsSrc, /\/\^hy4\\\.1-flash\/i/);
   assert.match(controlsSrc, /const hy41Efforts = \['Off', 'Low', 'High', 'Max'\];/);
-  assert.match(chatSrc, /activeSessionRef\.current === sessionId && getState\(\)\.activeSession === sessionId/);
+  assert.match(chatSrc, /if \(!cancelled && getState\(\)\.activeSession === sessionId\) revealResult\(item\)/);
   assert.match(chatSrc, /activeSessionRef\.current === sid && getState\(\)\.activeSession === sid/);
-  assert.match(chatSrc, /const restoreTargetDraft = \(\) =>/);
-  assert.match(photosSrc, /const latest=queues\.get\(k\)\?\?\[\]/);
+  assert.match(chatSrc, /composerRef\.current\?\.key === actions\.key \? composerRef\.current : null/, 'a sent draft is cleared in its own chat only');
+  assert.match(photosSrc, /const current = pendingChatPhotos\(id\);\s*if \(signal\?\.aborted \|\| current\.length >= 3\)/, 'the picture list is read again after the picture was stored');
   assert.match(chatSrc, /if \(session\?\.unloaded\)\s*void ensureSessionLoaded\(session\.id\);/);
 });
 
-test('ALL-07 (#11424) regressions: deleteSession fallback loads unloaded chat, API remoteModel restored on lazy-load, failed lazy-load aborts sendMessage, and legacy archive stamping stays sequential', async () => {
-  // 1. deleteSession falling back to an unloaded sessions[0] must trigger ensureSessionLoaded
+test('ALL-07 (#11424) regressions: deleting the open chat never opens or empties an unloaded one, API remoteModel restored on lazy-load, failed lazy-load aborts sendMessage, and archived chats stay unloaded', async () => {
+  // 1. Deleting the open chat shows a new, empty one. The next chat in the list is neither opened nor written; opening it loads it.
   {
     const mk = (id, updatedAt, text) => ({
       rev: 1,
@@ -467,11 +471,15 @@ test('ALL-07 (#11424) regressions: deleteSession fallback loads unloaded chat, A
       host.gets.length = 0;
 
       store.deleteSession('c-newest');
-      assert.equal(store.getState().activeSession, 'c-older');
+      assert.equal(store.getState().activeSession, null);
+      await new Promise(r => setTimeout(r, 25));
+      assert.equal(host.puts.some(p => p.id === 'c-older'), false);
+      store.selectSession('c-older');
       await new Promise(r => setTimeout(r, 25));
 
       const fallback = store.getState().sessions.find(s => s.id === 'c-older');
-      assert.ok(host.gets.includes('c-older'), 'deleteSession triggers lazy-load for unloaded fallback chat');
+      assert.ok(host.gets.includes('c-older'), 'opening the unloaded chat loads it');
+      assert.equal(store.getState().activeSession, 'c-older');
       assert.equal(fallback.unloaded, undefined);
       assert.equal(fallback.messages[0].content, 'Older full history');
     } finally {
@@ -506,6 +514,7 @@ test('ALL-07 (#11424) regressions: deleteSession fallback loads unloaded chat, A
       failGetIds: new Set(['c-broken']),
     });
     try {
+      await store.refreshModelProviders();
       await store.loadChatsFromHost();
       assert.equal(store.getState().sessions.find(s => s.id === 'c-api-open').unloaded, true);
       assert.equal(store.getState().sessions.find(s => s.id === 'c-api-send').unloaded, true);
@@ -537,10 +546,9 @@ test('ALL-07 (#11424) regressions: deleteSession fallback loads unloaded chat, A
     }
   }
 
-  // 3. pruneExpiredArchivedSessions stamps legacy unloaded archived chats strictly sequentially (max 1 in-flight GET) and re-stubs after flush
+  // 3. Archived chats stay until the person deletes them (only the trash expires): a start neither reads, writes nor removes them,
+  //    also those archived long ago by a version that did not note when.
   {
-    let inFlight = 0;
-    let maxConcurrent = 0;
     const mkArch = (id, updatedAt, archived) => ({
       rev: 1,
       bytes: 20 * 1024 * 1024,
@@ -559,32 +567,18 @@ test('ALL-07 (#11424) regressions: deleteSession fallback loads unloaded chat, A
         'arch-3': mkArch('arch-3', '2026-04-02T00:00:00Z', true),
         'arch-4': mkArch('arch-4', '2026-04-01T00:00:00Z', true),
       },
-      onGet: async (id) => {
-        if (!id.startsWith('arch-')) return;
-        inFlight++;
-        if (inFlight > maxConcurrent) maxConcurrent = inFlight;
-        await new Promise(r => setTimeout(r, 12));
-        inFlight--;
-      },
     });
     try {
       await store.loadChatsFromHost();
-      // Wait for all 4 legacy archived chats to be stamped sequentially.
-      for (let i = 0; i < 40 && host.puts.filter(p => p.id.startsWith('arch-')).length < 4; i++) {
-        await new Promise(r => setTimeout(r, 15));
-      }
-      const archPuts = host.puts.filter(p => p.id.startsWith('arch-'));
-      assert.equal(archPuts.length, 4, 'all 4 legacy archived chats were stamped and flushed');
-      assert.equal(maxConcurrent, 1, 'legacy archived chat stamping runs strictly sequentially (max 1 concurrent fetch)');
-      for (const p of archPuts) {
-        assert.ok(p.session.archivedAt, `${p.id} saved with archivedAt`);
-        assert.equal(p.session.messages.length, 1, `${p.id} preserved its full messages`);
-      }
-      // After flushing, legacy archived chats return to unloaded stubs so startup RAM stays within the #11424 cap.
+      store.pruneExpiredTrash(Date.now() + 365 * 24 * 3600_000);
+      await store.flushSessions();
+      await new Promise(r => setTimeout(r, 30));
+      assert.deepEqual(host.gets.filter(id => id.startsWith('arch-')), [], 'startup RAM stays within the #11424 cap');
+      assert.deepEqual([host.puts, host.deletes], [[], []]);
       for (const id of ['arch-1', 'arch-2', 'arch-3', 'arch-4']) {
         const stub = store.getState().sessions.find(s => s.id === id);
-        assert.equal(stub.unloaded, true, `${id} re-evicted to unloaded stub after stamp flush`);
-        assert.ok(stub.archivedAt, `${id} stub retains stamped archivedAt`);
+        assert.equal(stub.unloaded, true, id);
+        assert.equal(stub.archived, true, id);
       }
     } finally {
       restore();

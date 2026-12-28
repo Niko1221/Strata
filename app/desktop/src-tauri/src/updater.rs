@@ -4,7 +4,7 @@
 //! The shell therefore opens one loopback listener, protected by a random token it hands only to the host it started
 //! (`STRATA_SHELL_BRIDGE`, `STRATA_SHELL_TOKEN`), and the host's `app-updater.mjs` talks to it:
 //!
-//!   GET  /app-update/check    -> { available, version, current, notes }   (signature-verified metadata from the feed)
+//!   GET  /app-update/check    -> { available, version, current, notes }   (only strata_review has its own signature)
 //!   POST /app-update/install  -> starts download + install in the background
 //!   GET  /app-update/status   -> { state: idle|downloading|installing|done|error, downloaded, total, version, error }
 //!
@@ -20,6 +20,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use tauri::AppHandle;
+use crate::update_recovery;
 use tauri_plugin_updater::UpdaterExt;
 
 /// Where an endpoint other than the one in `tauri.conf.json` may come from: a local test feed. Only loopback or https.
@@ -202,6 +203,7 @@ struct Progress {
     downloaded: u64,
     total: u64,
     version: Option<String>,
+    package: Option<String>,
     error: Option<String>,
 }
 
@@ -214,7 +216,7 @@ impl Progress {
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "state": if self.state.is_empty() { "idle" } else { self.state },
-            "downloaded": self.downloaded, "total": self.total, "version": self.version, "error": self.error,
+            "downloaded": self.downloaded, "total": self.total, "version": self.version, "package":self.package, "error": self.error,
         })
     }
 }
@@ -482,7 +484,9 @@ async fn check(app: &AppHandle) -> Result<serde_json::Value, String> {
     let updater = updater_for(app)?;
     let mut out = match updater.check().await.map_err(|e| e.to_string())? {
         Some(update) => serde_json::json!({
-            "available": true, "version": update.version, "current": update.current_version, "notes": update.body,
+            "available": true, "version": update.version, "current": update.current_version, "package":update_recovery::identity(&update),
+            "review":update_recovery::summary(&update.raw_json,&update.version,&update.signature)?,
+            "notes":update.body.as_deref().map(|n| n.chars().take(16384).collect::<String>()),
         }),
         None => serde_json::json!({ "available": false, "current": app.package_info().version.to_string() }),
     };
@@ -498,9 +502,14 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
         Some(update) => update,
         None => return Err("There is no newer version of the Strata app.".into()),
     };
+    let signed = update_recovery::summary(&update.raw_json,&update.version,&update.signature)?;
+    let package = update_recovery::identity(&update);
     {
         let mut p = progress.lock().unwrap();
-        *p = Progress { state: "downloading", version: Some(update.version.clone()), ..Default::default() };
+        if p.package.as_ref().is_some_and(|expected| *expected != package) {
+            return Err("The release changed. Review the new version before downloading.".into());
+        }
+        *p = Progress { state: "downloading", package:Some(package), version: Some(update.version.clone()), ..Default::default() };
     }
     let on_chunk = {
         let progress = progress.clone();
@@ -511,6 +520,9 @@ async fn stage_download(app: &AppHandle, progress: &Arc<Mutex<Progress>>) -> Res
         }
     };
     let bytes = update.download(on_chunk, || {}).await.map_err(|e| e.to_string())?;
+    if signed.as_ref().and_then(|s| s["bytes"].as_u64()).is_some_and(|n| n != bytes.len() as u64) {
+        return Err("The update size differs from the signed review.".into());
+    }
     Ok(StagedUpdate { update, bytes })
 }
 
@@ -525,6 +537,9 @@ async fn apply_bytes(app: AppHandle, staged_update: StagedUpdate, progress: Arc<
         p.state = "error";
         p.error = Some(message);
     };
+    if let Err(e) = update_recovery::retain(&staged_update.update, &staged_update.bytes) {
+        return fail(format!("Could not save the verified installer for recovery. Check free disk space. {e}"));
+    }
     lock_progress(&progress).state = "installing";
     update_log(&format!("the verified installer for {} is in memory ({} bytes); stopping the App Host first", staged_update.update.version, staged_update.bytes.len()));
     #[cfg(windows)]
@@ -683,7 +698,7 @@ mod errormode {
 /// Passes `/D=<running_install_dir>` as the final unquoted NSIS argument (#6573) so a manually relocated installation
 /// updates in place and refreshes Windows's registered install path instead of updating a stale old folder.
 #[cfg(windows)]
-fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn launch_installer(version: &str, bytes: &[u8]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -775,6 +790,60 @@ fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &
         .map_err(|_| "the helper window did not open on the UI thread in time".to_string())?
 }
 
+/// Parse an allowed window-chrome command from `/shell/window?action=...`.
+pub(crate) fn parse_window_action(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "drag" => Some("drag"),
+        "minimize" => Some("minimize"),
+        "toggle-maximize" => Some("toggle-maximize"),
+        "close" => Some("close"),
+        _ => None,
+    }
+}
+
+/// Read or control the main desktop window on Tauri's UI thread (required by WebView2 and AppKit).
+fn window_control_on_main_thread(app: &AppHandle, action: Option<&'static str>) -> Result<serde_json::Value, String> {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        use tauri::Manager;
+        let result = match app_for_main.get_webview_window("main") {
+            None => Err("main window is unavailable".to_string()),
+            Some(window) => {
+                match action {
+                    None => {}
+                    Some("drag") => { let _ = window.start_dragging(); }
+                    Some("minimize") => { let _ = window.minimize(); }
+                    Some("toggle-maximize") => {
+                        if window.is_maximized().unwrap_or(false) {
+                            let _ = window.unmaximize();
+                        } else {
+                            let _ = window.maximize();
+                        }
+                    }
+                    Some("close") => {
+                        if !(crate::shell::read_prefs().tray && crate::tray::hide(&app_for_main)) {
+                            let _ = window.close();
+                        }
+                    }
+                    Some(_) => {}
+                }
+                let maximized = window.is_maximized().unwrap_or(false);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "available": true,
+                    "maximized": maximized,
+                    "customChrome": cfg!(any(target_os = "windows", target_os = "macos")),
+                    "platform": std::env::consts::OS,
+                }))
+            }
+        };
+        let _ = sent.send(result);
+    }).map_err(|e| format!("could not schedule window action: {e}"))?;
+    received.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the window action did not finish on the UI thread in time".to_string())?
+}
+
 fn handle(
     mut stream: TcpStream,
     app: &AppHandle,
@@ -809,25 +878,30 @@ fn handle(
             Ok(value) => respond(&mut stream, "200 OK", &value),
             Err(e) => respond(&mut stream, "502 Bad Gateway", &serde_json::json!({ "error": e })),
         },
-        ("POST", "/app-update/download") => {
+        ("POST", route) if route == "/app-update/download" || route.starts_with("/app-update/download?") => {
+            let package = crate::shell::query_value(path,"package");
             {
                 let mut p = progress.lock().unwrap();
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
                 }
-                if p.state == "staged" && staged.lock().unwrap().is_some() {
+                if p.state == "staged" && p.package == package && staged.lock().unwrap().is_some() {
                     return respond(&mut stream, "200 OK", &p.json());
                 }
-                *p = Progress { state: "downloading", ..Default::default() };
+                *staged.lock().unwrap() = None;
+                *p = Progress { state: "downloading", package, ..Default::default() };
             }
             spawn_watched(progress, download_only(app.clone(), progress.clone(), staged.clone()));
             respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
         }
-        ("POST", "/app-update/apply") => {
+        ("POST", route) if route == "/app-update/apply" || route.starts_with("/app-update/apply?") => {
             let ready = {
                 let mut p = progress.lock().unwrap();
                 if p.state == "downloading" || p.state == "installing" {
                     return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "An app update is already running." }));
+                }
+                if crate::shell::query_value(path,"package").is_some_and(|id| p.package.as_ref() != Some(&id)) {
+                    return respond(&mut stream, "409 Conflict", &serde_json::json!({ "error": "The staged package changed. Review the update again." }));
                 }
                 let taken = staged.lock().unwrap().take();
                 if taken.is_none() {
@@ -852,6 +926,22 @@ fn handle(
             respond(&mut stream, "202 Accepted", &progress.lock().unwrap().json());
         }
         ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &progress.lock().unwrap().json()),
+        ("GET", "/shell/tray") => respond(&mut stream, "200 OK", &serde_json::json!({"available": crate::tray::available(app)})),
+        ("POST", p) if p.starts_with("/shell/tray?") => respond(&mut stream, "200 OK", &crate::tray::sync(app,p)),
+        ("GET", "/shell/window") => match window_control_on_main_thread(app, None) {
+            Ok(value) => respond(&mut stream, "200 OK", &value),
+            Err(e) => respond(&mut stream, "503 Service Unavailable", &serde_json::json!({ "available": false, "error": e })),
+        },
+        ("POST", p) if p.starts_with("/shell/window") => {
+            let raw = crate::shell::query_value(p, "action").unwrap_or_default();
+            match parse_window_action(&raw) {
+                None => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": "unsupported window action" })),
+                Some(action) => match window_control_on_main_thread(app, Some(action)) {
+                    Ok(value) => respond(&mut stream, "200 OK", &value),
+                    Err(e) => respond(&mut stream, "503 Service Unavailable", &serde_json::json!({ "ok": false, "error": e })),
+                },
+            }
+        }
         ("POST", p) if p.starts_with("/shell/helper?") => {
             let session = crate::shell::query_value(p, "sessionId").unwrap_or_default();
             let helper = crate::shell::query_value(p, "helperId").unwrap_or_default();
@@ -997,10 +1087,20 @@ mod tests {
     }
 
     #[test]
+    fn window_action_accepts_only_known_chrome_commands() {
+        for ok in ["drag", "minimize", "toggle-maximize", "close", " drag "] {
+            assert!(parse_window_action(ok).is_some(), "{ok}");
+        }
+        for bad in ["", "maximize", "eval", "quit", "destroy", "drag;close"] {
+            assert!(parse_window_action(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn progress_reports_idle_until_something_starts() {
         let idle = Progress::default().json();
         assert_eq!(idle["state"], "idle");
-        let p = Progress { state: "downloading", downloaded: 10, total: 100, version: Some("0.2.0".into()), error: None };
+        let p = Progress { state: "downloading", downloaded: 10, total: 100, version: Some("0.2.0".into()), package:None, error: None };
         assert_eq!(p.json()["downloaded"], 10);
         assert_eq!(p.json()["version"], "0.2.0");
     }

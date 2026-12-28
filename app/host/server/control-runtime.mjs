@@ -119,10 +119,29 @@ export function sourceServerEnvironment(env = process.env) {
   return next;
 }
 
+/** Read saved download-source.json beside app-settings.json (supports auto, huggingface, modelscope, hf-mirror and optional custom update_feed). */
+export function readDownloadSourceConfig({ env = process.env, components = componentsDirectory({ env }) } = {}) {
+  try {
+    const settingsFile = env.STRATA_SETTINGS_FILE || (components ? join(dirname(components), 'app-settings.json') : null);
+    if (!settingsFile) return { source: 'auto', updateFeed: null };
+    const file = join(dirname(settingsFile), 'download-source.json');
+    if (!existsSync(file)) return { source: 'auto', updateFeed: null };
+    const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const saved = String(raw?.download_source ?? '').trim().toLowerCase();
+    const source = ['auto', 'huggingface', 'modelscope', 'hf-mirror'].includes(saved) ? saved : 'auto';
+    const feedRaw = typeof raw?.update_feed === 'string' ? raw.update_feed.trim() : '';
+    const updateFeed = /^https?:\/\/[^\s\u0000-\u001f]+$/i.test(feedRaw) ? feedRaw : null;
+    return { source, updateFeed };
+  } catch {
+    return { source: 'auto', updateFeed: null };
+  }
+}
+
 /** The environment Control runs in: nothing from the user's Python, and acquiring forbidden. */
 export function controlEnvironment(control, { env = process.env, components = componentsDirectory({ env }), acquire = false } = {}) {
   const next = { ...env };
   for (const key of ['PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP', 'VIRTUAL_ENV', 'STRATA_PYTHON', 'STRATA_NATIVE_PYTHON', 'STRATA_API_KEY']) delete next[key];
+  const dlSource = readDownloadSourceConfig({ env, components });
   const result = {
     STRATA_INKLING_SHARED_PREFIX: '1',
     ...next,
@@ -132,6 +151,9 @@ export function controlEnvironment(control, { env = process.env, components = co
     // command-line Strata keeps in %APPDATA% / ~/.config (its list of Strata folders), so an old install is never adopted.
     ...(components ? { STRATA_SETTINGS_FILE: env.STRATA_SETTINGS_FILE || join(dirname(components), 'app-settings.json') } : {}),
     ...(control?.dir ? { STRATA_CONTROL_DIR: control.dir } : {}),
+    ...(!next.STRATA_DOWNLOAD_SOURCE && dlSource.source !== 'auto' ? { STRATA_DOWNLOAD_SOURCE: dlSource.source } : {}),
+    ...(!next.HF_ENDPOINT && dlSource.source === 'hf-mirror' ? { HF_ENDPOINT: 'https://hf-mirror.com' } : {}),
+    ...(!next.STRATA_UPDATE_FEED && dlSource.updateFeed ? { STRATA_UPDATE_FEED: dlSource.updateFeed } : {}),
   };
   // Only the explicit update step (`strata update`) may acquire; every other Control process keeps the switch on. (The packaged host itself always runs with
   // STRATA_NO_ACQUIRE=1: that means "starting and serving never download", so it cannot also mean "this run may not download at all".) A sandbox or an offline
@@ -329,7 +351,7 @@ export function createControl({ control = findControl(), env = process.env, run 
      * The explicit update step. These are the only calls that let Control reach the network: `acquire` removes
      * STRATA_NO_ACQUIRE for that one process. Starting, serving, listing and rolling back never do.
      */
-    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false } = {}) {
+    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false } = {}) {
       /* One check at a time per question: Control's update lock lets one `update --check` in and refuses the rest ("another update is already running"). Two pages
          (the app window and a browser tab), the first-run card and Settings > About, or a press at the same moment as the first read each started their own
          check, and the one that lost the lock showed "couldn't read its download list" for good (0.2.16 N-A1, about 1 start in 8) or "another update is already
@@ -357,10 +379,22 @@ export function createControl({ control = findControl(), env = process.env, run 
       lastCheck = attempt;
       return attempt;
     },
-    async update({ feed = env.STRATA_UPDATE_FEED ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, onEvent = null, signal = null } = {}) {
+    async update({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, stageEngine = null, stageControl = null, expectedControl = null, onEvent = null, signal = null } = {}) {
+      if (stageControl !== null || expectedControl !== null) {
+        const identity = stageControl ?? expectedControl;
+        if (engine || !withControl || stageEngine || stopModel || (stageControl !== null && expectedControl !== null) ||
+            typeof identity !== 'string' || !/^[a-f0-9]{64}$/.test(identity)) throw new Error('Review the Control offer again.');
+      }
       const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
-        ...(appVersion ? ['--app-version', appVersion] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
-      const result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+        ...(stageControl ? ['--stage-control', stageControl] : []), ...(expectedControl ? ['--expected-control', expectedControl] : []),
+        ...(appVersion ? ['--app-version', appVersion] : []), ...(stageEngine ? ['--stage-engine', stageEngine] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
+      let result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      if (stageEngine && result.code === 2 && /unrecognized arguments?:?[^\n]*--stage-engine/i.test(`${result.stderr ?? ''}\n${result.text ?? ''}`)) {
+        const fallbackArgs = args.filter((a, i, arr) => a !== '--stage-engine' && arr[i - 1] !== '--stage-engine');
+        if (engine && !fallbackArgs.includes('--want-engine')) fallbackArgs.push('--want-engine');
+        if (!fallbackArgs.includes('--force')) fallbackArgs.push('--force');
+        result = await callWantingEngine(fallbackArgs, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });
+      }
       if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       const failed = result.json?.results?.find?.(r => r.status === 'failed');
       if (failed) throw Object.assign(new ControlError(failed.error, { exitCode: failed.exit_code ?? result.code, output: result.json }), { code: result.code === 7 && !UPDATE_LOCK_HELD.test(failed.error ?? '') ? 'engine_serving' : result.code === 7 ? 'update_busy' : 'update_failed' });
@@ -384,14 +418,26 @@ export function createControl({ control = findControl(), env = process.env, run 
       throw failure(result, 'The installed engines could not be read.');
     },
     /** Switch to an installed engine (`strata components use`): nothing is downloaded. `root` is kept for older callers. */
-    async useEngine({ family, folder }) {
-      const result = await call(['components', 'use', folder, '--family', family, '--output', 'json'], { timeoutMs: 600_000 });
+    async compareEngines({ family, folder, identity, baseline, modelConfig }) {
+      const result = await call(['components', 'use', folder, '--family', family, '--expected-id', identity,
+        '--compare-with', baseline, '--model-config', modelConfig, '--output', 'json'], { timeoutMs: 3600_000 });
+      if (result.json?.ok && result.json.comparison) return result.json;
+      throw failure(result, 'The engines could not be compared.');
+    },
+    async reserveEngine({ family, folder, identity, id }, cancel = false) {
+      const result = await call(['components', 'use', folder, '--family', family, '--expected-id', identity,
+        cancel ? '--release' : '--reserve', id, '--output', 'json'], { timeoutMs: 60_000 });
+      if (result.json?.ok) return result.json;
+      throw failure(result, 'The engine switch could not be queued.');
+    },
+    async useEngine({ family, folder, identity, policy, baseline }) {
+      const result = await call(['components', 'use', folder, '--family', family, ...(policy ? ['--' + policy] : []), ...(baseline ? ['--baseline-id', baseline] : []), ...(identity ? ['--expected-id', identity] : []), '--output', 'json'], { timeoutMs: 600_000 });
       if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be switched.');
     },
     /** Delete an installed engine (`strata components remove`); Control refuses the one in use. */
-    async removeEngine({ family, folder }) {
-      const result = await call(['components', 'remove', folder, '--family', family, '--output', 'json'], { timeoutMs: 600_000 });
+    async removeEngine({ family, folder, identity }) {
+      const result = await call(['components', 'remove', folder, '--family', family, ...(identity ? ['--expected-id', identity] : []), '--output', 'json'], { timeoutMs: 600_000 });
       if (result.json?.ok) { invalidateEngineStatus(); return result.json; }
       throw failure(result, 'The engine could not be deleted.');
     },
@@ -479,13 +525,21 @@ export function createControl({ control = findControl(), env = process.env, run 
       if (result.json?.ok) return result.json.item;
       throw failure(result, 'The download could not be started.');
     },
-    async downloadsAction(action, id, { discard = false, ownerPid = process.pid } = {}) {
-      if (!['pause', 'resume', 'cancel'].includes(action) || !/^[\w.-]+$/.test(String(id))) throw new Error('This download action is not known.');
+    async downloadsAction(action, id, { discard = false, source, ownerPid = process.pid } = {}) {
+      if (action === 'source' && !['auto', 'huggingface', 'modelscope'].includes(source)) throw new Error('Choose a download source.');
+      if (!['pause', 'resume', 'cancel', 'source'].includes(action) || !/^[\w.-]+$/.test(String(id))) throw new Error('This download action is not known.');
       invalidateDownloads();
-      const args = ['downloads', action, id, ...(action === 'cancel' && discard ? ['--discard'] : []), ...(action === 'resume' && ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
+      const args = ['downloads', action, id, ...(action === 'source' ? [source] : []), ...(action === 'cancel' && discard ? ['--discard'] : []), ...(action === 'resume' && ownerPid ? ['--owner-pid', String(ownerPid)] : []), '--output', 'json'];
       const result = await call(args, { timeoutMs: 60_000, acquire: action === 'resume' });
       if (result.json?.ok) return result.json.item;
       throw failure(result, 'The download could not be changed.');
+    },
+    async downloadsLocate(id, index, path, key, confirm) {
+      if (!/^[\w][\w.-]*$/.test(id)) throw new Error('This download action is not known.');
+      const args = ['downloads', 'locate', id, String(index), path, '--key', key, ...(confirm ? ['--confirm', confirm] : []), '--output', 'json'];
+      const result = await call(args, { timeoutMs: confirm ? 6 * 3600_000 : 60_000 });
+      if (result.json?.ok && (confirm ? result.json.item : result.json.review)) return result.json;
+      throw failure(result, 'The file could not be verified.');
     },
     async downloadsClear() {
       invalidateDownloads();
@@ -535,8 +589,8 @@ export function createControl({ control = findControl(), env = process.env, run 
      * (the table of strata_control/drafting.py and the all-cards split engine's rule, strata_control/split_engine.py: the same answer as the Terminal's); the app never reads
      * it. Nothing is downloaded. `noSplit` asks as if the split engine will not take the start (only after the draft layer for the split could not be downloaded).
      */
-    async draftingPlan({ configPath = null, mode = null, family = null, model = null, dataDir = null, noSplit = false, unloading = false } = {}) {
-      const result = await call(['drafting', 'plan', ...(configPath ? ['--config', configPath] : []), ...(mode ? ['--mode', mode] : []), ...(family ? ['--family', family] : []), ...(model && !configPath ? ['--model', model] : []), ...(dataDir ? ['--data-dir', dataDir] : []), ...(noSplit ? ['--no-split'] : []), ...(unloading ? ['--engines-unloading'] : []), '--output', 'json'], { timeoutMs: 30_000 });
+    async draftingPlan({ options = false, configPath = null, mode = null, family = null, model = null, dataDir = null, noSplit = false, unloading = false } = {}) {
+      const result = await call(['drafting', 'plan', ...(options ? ['--options'] : []), ...(configPath ? ['--config', configPath] : []), ...(mode ? ['--mode', mode] : []), ...(family ? ['--family', family] : []), ...(model && !configPath ? ['--model', model] : []), ...(dataDir ? ['--data-dir', dataDir] : []), ...(noSplit ? ['--no-split'] : []), ...(unloading ? ['--engines-unloading'] : []), '--output', 'json'], { timeoutMs: 30_000 });
       if (result.json?.ok) return result.json;
       throw failure(result, 'The drafter could not be checked.');
     },
@@ -651,12 +705,18 @@ export function createControl({ control = findControl(), env = process.env, run 
       const result = await call(['runtime', 'cleanup', '--output', 'json'], { timeoutMs: 120_000 });
       return result.json ?? { ok: false, error: result.stderr };
     },
+    async requireFreeSlot(name) {
+      const current = await this.status(name);
+      // Control verifies and reclaims stale owners itself under its lock.
+      if (!['stopped', 'stale'].includes(current.state))
+        throw new Error('Another Strata session may be using this model slot. Close that session or wait for it to finish.');
+    },
     async status(name) {
       const result = await call(['runtime', 'status', '--profile', name, '--output', 'json'], { timeoutMs: 30_000 });
       return result.json ?? { ok: false, state: 'unknown', error: result.stderr };
     },
-    async stop(name, { waitSeconds = 120 } = {}) {
-      const result = await call(['runtime', 'stop', '--profile', name, '--wait', String(waitSeconds), '--output', 'json'], { timeoutMs: (waitSeconds + 60) * 1000 });
+    async stop(name, { waitSeconds = 120, expectedInstanceId } = {}) {
+      const result = await call(['runtime', 'stop', '--profile', name, ...(expectedInstanceId ? ['--if-instance-id', expectedInstanceId] : []), '--wait', String(waitSeconds), '--output', 'json'], { timeoutMs: (waitSeconds + 60) * 1000 });
       // an instance that is not running is already stopped
       if (result.code !== 0 && !/not running|no owner|stopped|absent|no managed/i.test(JSON.stringify(result.json ?? result.stderr))) throw failure(result, 'The engine did not stop.');
       return result.json;

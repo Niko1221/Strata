@@ -456,6 +456,8 @@ class Context:
     automatic: bool = False                       # a read of the feed nobody asked for by name (netpolicy rule 4b: the refusal note)
     gate: object | None = None                    # strata_control.engine_update.ModelGate: what to do when a model is loaded (None: refuse before anything is downloaded)
     memory_check: Callable | None = None          # (run config) -> (free GB, needed GB) when memory is short for a test load, else None (#5400; tests)
+    stage_control: str | None = None              # the SHA-256 of the Control package the person reviewed: downloaded and verified, not installed
+    expected_control: str | None = None           # install exactly this package, which was staged before
 
     def say(self, phase: str, message: str, **extra) -> None:
         self.emit({"event": "phase", "phase": phase, "message": message, **extra})
@@ -2371,6 +2373,7 @@ def decide_control(feed: feedmod.Feed, ctx: Context, state: State) -> dict:
     if pkg is None:
         return report
     report["download_bytes"] = pkg.size
+    report["identity"] = getattr(pkg, "sha256", None)     # what the app's update window reviews, stages and installs
     if not installed:
         report["status"] = "available"
     else:
@@ -2470,7 +2473,16 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
     pkg = next(p for p in feed.control if p.platform == ctx.hardware["platform"])
     root = ctx.components
     _free_space_check(root, pkg.size + pkg.installed_bytes, ctx, pkg.sha256, "control")
-    archive = _download(ctx, "control", pkg.url, pkg.size, pkg.sha256, f"Control {pkg.version}", feed)
+    if ctx.expected_control:
+        # The app has unloaded its models for this: a reviewed install never starts a download now.
+        archive = updates_dir(root) / "partial" / f"{pkg.sha256[:16]}.part"
+        if archive.is_symlink() or not archive.is_file() or archive.stat().st_size != pkg.size or transfer.sha256_file(archive) != pkg.sha256:
+            raise UpdateError("The reviewed Control download is missing or changed. Download it again.", 5)
+    else:
+        archive = _download(ctx, "control", pkg.url, pkg.size, pkg.sha256, f"Control {pkg.version}", feed)
+    if ctx.stage_control:
+        return {**result, "status": "staged", "identity": pkg.sha256, "version": pkg.version,
+                "note": "The reviewed Control package was verified. The current version stays in use."}
     idle_gate(ctx)                                       # a new Control never takes over beside a model that is loaded without the person's yes
     stage = new_stage(root, "c")
     try:
@@ -2485,6 +2497,8 @@ def update_control(ctx: Context, feed: feedmod.Feed, state: State) -> dict:
         done = _control_version(interpreter, entry, stage, ctx, pkg.version)
         if done.returncode != 0 or pkg.version not in done.stdout:
             raise TestStartFailed(f"Control {pkg.version}", f"--version said {done.stdout.strip()[:120]!r} (exit {done.returncode})")
+        if ctx.expected_control:
+            idle_gate(ctx)                               # a model may have been started during the test start
         final = control_dir(root) / pkg.version
         control_dir(root).mkdir(parents=True, exist_ok=True)
         previous = active_control(root)
@@ -2777,7 +2791,15 @@ def run_update(ctx: Context, *, engine: bool = True, control: bool = True, app: 
         state = State(ctx.components)
         feed = open_feed(ctx, state)
         state.save()
-        _model_check(ctx, feed, state, engine=engine, control=control)
+        staging, expected = getattr(ctx, "stage_control", None), getattr(ctx, "expected_control", None)
+        if staging is not None or expected is not None:
+            if engine or not control or app or (staging is not None and expected is not None):
+                raise UpdateError("A reviewed Control update installs Control only (--no-engine).", 2)
+            offer = decide_control(feed, ctx, state)
+            if offer["status"] != "available" or offer.get("identity") != (staging or expected):
+                raise UpdateError("The Control offer changed. Review the update again.", 5)
+        if not staging:                                   # a download beside a loaded model changes nothing
+            _model_check(ctx, feed, state, engine=engine, control=control)
         control_done = False
         if control_first_handoff and control and (engine or app):
             ctl_decision = decide_control(feed, ctx, state)

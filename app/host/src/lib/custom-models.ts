@@ -114,6 +114,3 @@ export function withCustomBuilds<S extends NativeSize & { sourceFamily?: string 
   }
   return out;
 }
-
-/** The words of the small badge a custom build carries in the version lists. */
-export const CUSTOM_BADGE = 'Custom';

@@ -270,6 +270,8 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     'or host == "hf.co" or host.endswith(".hf.co")',                                                             # discovery.py URL validation (opens nothing)
                     'or host == "hf-mirror.com" or host.endswith(".hf-mirror.com")',                                             # discovery.py URL validation (opens nothing)
                     '`rehost`: applied only to shipped Hugging Face sources (e.g. setup.hf_rehost for HF_ENDPOINT, #11548); custom sources stay as written."""')  # nemochonk_family.py docstring
+        # The names a person chooses from ("strata downloads source"); setup.py knows the addresses (behind acquisition.require).
+        harmless += ('choices=("auto", "huggingface", "modelscope")', 'return ["auto", "huggingface", "modelscope"]')
         found = []
         for folder in ("strata_cli", "serve", "strata_control"):
             for p in (ROOT / folder).rglob("*.py"):

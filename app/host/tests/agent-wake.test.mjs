@@ -358,8 +358,8 @@ test('ALL-15 watchForWake: multi-job turns stay open across spaced settlements, 
 
 test('ALL-15 bridge: two background jobs (both spaced > settleGraceMs and bursting < settleGraceMs) both wake cleanly once all settle', { timeout: 30_000 }, async t => {
   for (const scenario of [
-    { name: 'spaced', firstDelayMs: 30, secondDelayMs: 140, graceMs: 50 },
-    { name: 'burst', firstDelayMs: 30, secondDelayMs: 15, graceMs: 80 },
+    { name: 'spaced', firstDelayMs: 400, secondDelayMs: 140, graceMs: 50 },
+    { name: 'burst', firstDelayMs: 400, secondDelayMs: 15, graceMs: 80 },
   ]) {
     const root = mkdtempSync(join(tmpdir(), `strata-wake-multi-${scenario.name}-`));
     const ws = join(root, 'ws'); mkdirSync(ws, { recursive: true });

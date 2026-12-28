@@ -185,7 +185,8 @@ test('the port, tray, sound and notification rows are in Settings, and only the 
   const settings = readFileSync(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');
   assert.match(settings, /label: 'Sound when work finishes'/);
   assert.match(settings, /label: 'Notify me when Strata needs an answer'/);
-  assert.match(settings, /\.\.\.\(shell\?\.tray \? \[\{ section: 'General', label: 'Minimise to tray'/);
+  assert.match(settings, /shell\?\.tray \? \[[\s\S]*'Minimize to menu bar' : 'Minimize to tray'/);
+  assert.match(settings, /'Keep running when closed'/);
   assert.match(settings, /\.\.\.\(shell\?\.desktop \? \[\{ section: 'General', label: 'App port'/);
   const store = readFileSync(new URL('../src/lib/store.ts', import.meta.url), 'utf8');
   assert.match(store, /frame\.code === 'waiting-approval'/);

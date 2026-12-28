@@ -3627,15 +3627,22 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 name = "strata-desktop"
 version = "0.2.44"
 dependencies = [
+ "base64 0.22.1",
+ "flate2",
  "gtk",
+ "minisign-verify",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-notification",
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "webkit2gtk",
  "webview2-com",
  "windows-core",

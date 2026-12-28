@@ -28,7 +28,7 @@ export function buildTitleMessages(prompt, answer) {
     },
     {
       role: 'user',
-      content: `User: ${String(prompt ?? '').slice(0, 500)}\nAssistant: ${String(answer ?? '').slice(0, 500)}`,
+      content: `User: ${String(prompt ?? '').slice(0, 500)}\nAssistant: ${String(answer ?? '').slice(0, 500)}`.toWellFormed(),
     },
   ];
 }
