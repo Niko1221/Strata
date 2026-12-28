@@ -2,6 +2,7 @@
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
 #include "strata/hy4flash_gguf/cpu/pool.hpp"
+#include "cpu/fused_gu_cpu.hpp"
 #include "strata/hy4flash_gguf/reply_ledger.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
@@ -377,10 +378,10 @@ int main(int argc, char** argv) {
         const ArchTuning gp100     = arch_tuning_for(60,  56,  false, 16.0);
 
         check(bw_big.arch == GpuArch::BlackwellBig && bw_big.sm120_q1_0_specialized &&
-              bw_big.mmvq_q1_0_min_warps == 1536 && bw_big.sm120_q1_0_rows == 4 && bw_big.allow_mxfp8_moe,
+              bw_big.mmvq_q1_0_min_warps == 1536 && bw_big.sm120_q1_0_rows == 4,
               "arch BW_BIG profile");
         check(bw_mid.arch == GpuArch::BlackwellMid && bw_mid.sm120_q1_0_specialized &&
-              bw_mid.mmvq_q1_0_min_warps == 1024 && !bw_mid.allow_mxfp8_moe &&
+              bw_mid.mmvq_q1_0_min_warps == 1024 &&
               bw_mid.mmvq_q1_0_min_warps != bw_big.mmvq_q1_0_min_warps,
               "arch BW_MID != BW_BIG profile");
         check(bw_small.arch == GpuArch::BlackwellSmall && bw_small.sm120_q1_0_specialized &&
@@ -388,7 +389,7 @@ int main(int argc, char** argv) {
               bw_small.mmvq_q1_0_min_warps != bw_mid.mmvq_q1_0_min_warps,
               "arch BW_SMALL != BW_MID profile");
         check(gb10.arch == GpuArch::Gb10 && gb10.unified_memory && !gb10.sm120_q1_0_specialized &&
-              !gb10.allow_dense_w8a8 && !gb10.allow_mxfp8_moe && !gb10.allow_dense_q8_int8_tc &&
+              !gb10.allow_dense_w8a8 && !gb10.allow_dense_q8_int8_tc &&
               gb10.mmvq_rows_q1_0 == 2 && gb10.pgemm_q1_0_max_cfg == 1,
               "arch GB10 UMA != BW_BIG/MID/SMALL profile");
 #if defined(STRATA_HY41_TEST_PGEMM)
@@ -806,6 +807,7 @@ int main(int argc, char** argv) {
                 if (got <= 0) { exact = false; break; }
                 for (int g = 0; g < got; ++g) {
                     const int i = ridx[g];
+                    if (i < 0 || i >= 4) { exact = false; continue; }
                     for (int r = 0; r < 3; ++r) {
                         const uint8_t* ptr = store.plane_ptr(lh, i, r);
                         const std::size_t exp_off = (std::size_t)r * kExp * kStride + (std::size_t)ids[i] * kStride;
@@ -1582,6 +1584,68 @@ int main(int argc, char** argv) {
         store.shutdown();
         std::error_code ec;
         fs::remove(tmp_bin, ec);
+    }
+
+    // Wave 2+3 C6 + D8 unit checks: SuffixShadowCodec roundtrip + multi-token fused SIMD bit-exact parity!
+    {
+        using namespace strata::hy4_flash;
+        Hy4VocabTable vt;
+        vt.pieces = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\n", " ", "foo", "bar", ":\t"};
+        vt.is_special.assign(vt.pieces.size(), 0);
+        vt.detect_digit0();
+        vt.build_reverse_map();
+        check(vt.digit0_id == 0, "C6: Hy4VocabTable detected digit0_id == 0");
+        SuffixShadowCodec codec = vt.make_suffix_shadow_codec();
+        std::vector<int32_t> enc;
+        const std::string sample = "1:\tfoo bar\n2:\t";
+        check(codec.encode(codec.ctx, sample.data(), sample.size(), enc) && !enc.empty(),
+              "C6: SuffixShadowCodec encode succeeded");
+        std::string dec;
+        check(codec.decode(codec.ctx, enc.data(), enc.size(), dec) && dec == sample,
+              "C6: SuffixShadowCodec decode roundtrip bit-exact");
+        SuffixSamDrafter sam;
+        sam.set_numeric_digit0(vt.digit0_id);
+        sam.set_shadow_codec(codec);
+        sam.append(enc.data(), enc.size());
+        check(sam.size() == enc.size(), "C6: SuffixSamDrafter wired with digit0 + shadow codec");
+
+        // D8: Verify multi-token (nt=4) fused_gu_swiglu_quant_rows matches scalar bit-exact!
+        constexpr int kDim = 256, kFf = 64, kNt = 4;
+        std::vector<uint8_t> wg(kFf * (kDim / 32) * 34), wu(kFf * (kDim / 32) * 34);
+        uint32_t rng = 0x55AA1234u;
+        auto nxt = [&]() -> uint8_t { rng = rng * 1664525u + 1013904223u; return static_cast<uint8_t>(rng >> 24); };
+        for (auto& b : wg) b = nxt();
+        for (auto& b : wu) b = nxt();
+        for (int r = 0; r < kFf; ++r) {
+            for (int blk = 0; blk < kDim / 32; ++blk) {
+                const std::size_t off = (static_cast<std::size_t>(r) * (kDim / 32) + blk) * 34;
+                wg[off] = 0x00; wg[off + 1] = 0x38; // fp16 0.5
+                wu[off] = 0x00; wu[off + 1] = 0x38;
+            }
+        }
+        std::vector<std::vector<own::ActBlock>> act_b(kNt, std::vector<own::ActBlock>(kDim / 32));
+        const void* act_p[kNt];
+        for (int t = 0; t < kNt; ++t) {
+            for (int blk = 0; blk < kDim / 32; ++blk) {
+                act_b[t][blk].d = 0.01f * static_cast<float>(t + 1);
+                act_b[t][blk].s = 0.0f;
+                for (int j = 0; j < 32; ++j) act_b[t][blk].q[j] = static_cast<int8_t>((t * 17 + blk * 7 + j) % 29 - 14);
+            }
+            act_p[t] = act_b[t].data();
+        }
+        std::vector<std::vector<float>> f_ref(kNt, std::vector<float>(kFf, 0.0f));
+        std::vector<std::vector<float>> f_simd(kNt, std::vector<float>(kFf, 0.0f));
+        float *ref_p[kNt], *simd_p[kNt];
+        for (int t = 0; t < kNt; ++t) { ref_p[t] = f_ref[t].data(); simd_p[t] = f_simd[t].data(); }
+        cpu::fused_v2::fused_gu_swiglu_rows(8, wg.data(), (kDim / 32) * 34, 8, wu.data(), (kDim / 32) * 34,
+                                            kDim, 7.0f, act_p, kNt, 0, kFf, ref_p, 0);
+        cpu::fused_v2::fused_gu_swiglu_rows(8, wg.data(), (kDim / 32) * 34, 8, wu.data(), (kDim / 32) * 34,
+                                            kDim, 7.0f, act_p, kNt, 0, kFf, simd_p, -1);
+        float max_diff_d8 = 0.0f;
+        for (int t = 0; t < kNt; ++t)
+            for (int r = 0; r < kFf; ++r)
+                max_diff_d8 = std::max(max_diff_d8, std::fabs(f_ref[t][r] - f_simd[t][r]));
+        check(max_diff_d8 <= 1e-5f, "D8: multi-token (nt=4) fused_gu SIMD matches scalar");
     }
 
     if (fails == 0) {

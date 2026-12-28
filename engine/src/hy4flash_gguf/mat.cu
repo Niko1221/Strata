@@ -142,10 +142,19 @@ struct MatCtx {
     };
     std::unordered_map<const void*, AdaFp8PackedEntry> ada_fp8_cache;
     std::size_t ada_fp8_cache_bytes = 0;
+    // P7: Per-layer unpacked FP16 dense weight cache (reused across all chunks of one layer on
+    // tight 12-16 GB cards, auto-reset when layer changes, auto-freed in mat_ctx_release()).
+    std::uint16_t* layer_f16_arena = nullptr;
+    std::size_t layer_f16_cap_elems = 0;
+    std::size_t layer_f16_used_elems = 0;
+    int layer_f16_id = -1;
+    std::unordered_map<const void*, std::uint16_t*> layer_f16_map;
 #endif
 
     ~MatCtx() {
 #if !defined(__HIPCC__)
+        if (layer_f16_arena != nullptr) { cudaFree(layer_f16_arena); layer_f16_arena = nullptr; }
+        layer_f16_map.clear();
         for (auto& kv : ada_fp8_cache) {
             if (kv.second.buf != nullptr) cudaFree(kv.second.buf);
         }
@@ -1090,6 +1099,76 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
         own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
         return;
     }
+#if !defined(__HIPCC__)
+    // P7: During layer-major prefill, keep one layer's unpacked FP16 dense weights across chunks
+    // (~120-160 MiB reusable arena, strictly bounded by live VRAM headroom) instead of re-unpacking
+    // the same quantized dense weights on every 256-token chunk!
+    if (g_current_layer >= 0 && T <= 512 && ggml_type != 1 && ggml_type != 0 && ggml_type != 30 && x.mc != nullptr &&
+        x.mc->gemm != nullptr && pgemm::dequant_supported(ggml_type)) {
+        const std::size_t elems = static_cast<std::size_t>(n_out) * static_cast<std::size_t>(n_in);
+        const std::size_t max_single_elems = (std::size_t(40) << 20); // <= 80 MiB per matrix
+        if (elems > 0 && elems <= max_single_elems) {
+            if (x.mc->layer_f16_id != g_current_layer) {
+                x.mc->layer_f16_id = g_current_layer;
+                x.mc->layer_f16_used_elems = 0;
+                x.mc->layer_f16_map.clear();
+            }
+            if (x.mc->layer_f16_arena == nullptr && x.mc->layer_f16_cap_elems == 0) {
+                static const bool p7_on = [] {
+                    const char* e = std::getenv("STRATA_HY4_FLASH_LAYER_F16_CACHE");
+                    return e == nullptr || std::atoi(e) != 0;
+                }();
+                if (p7_on) {
+                    std::size_t fb = 0, tb = 0;
+                    constexpr std::size_t kArenaBytes = std::size_t(160) << 20;
+                    // Strictly target tight 12-16 GB cards (<= 17 GiB) where quantized dense runs many
+                    // <= 512 chunks/layer; never trigger cublasCreate or consume 160 MiB on 24-32 GB cards.
+                    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && tb > 0 && tb <= (std::size_t(17) << 30) &&
+                        fb >= kArenaBytes + (std::size_t(1024) << 20)) {
+                        if (cudaMalloc(&x.mc->layer_f16_arena, kArenaBytes) == cudaSuccess) {
+                            x.mc->layer_f16_cap_elems = kArenaBytes / sizeof(std::uint16_t);
+                            std::fprintf(stderr, "HY4_FLASH_LAYER_F16_CACHE active=1 arena_mib=%zu\n",
+                                         kArenaBytes >> 20);
+                        } else {
+                            cudaGetLastError();
+                            x.mc->layer_f16_cap_elems = 1; // sentinel: do not retry every call
+                        }
+                    } else {
+                        x.mc->layer_f16_cap_elems = 1;
+                    }
+                } else {
+                    x.mc->layer_f16_cap_elems = 1;
+                }
+            }
+            if (x.mc->layer_f16_arena != nullptr) {
+                auto it = x.mc->layer_f16_map.find(w);
+                std::uint16_t* w16 = (it != x.mc->layer_f16_map.end()) ? it->second : nullptr;
+                if (w16 == nullptr) {
+                    const std::size_t aligned = (elems + 127u) & ~std::size_t(127u);
+                    if (x.mc->layer_f16_used_elems + aligned <= x.mc->layer_f16_cap_elems) {
+                        std::uint16_t* dst = x.mc->layer_f16_arena + x.mc->layer_f16_used_elems;
+                        if (pgemm::dequant_f16(ggml_type, w, 0, n_out, n_in, dst, stream)) {
+                            x.mc->layer_f16_used_elems += aligned;
+                            x.mc->layer_f16_map.emplace(w, dst);
+                            w16 = dst;
+                        }
+                    }
+                }
+                if (w16 != nullptr && ensure_mat_cublas(x.mc, stream)) {
+                    const float one = 1.0f, zero = 0.0f;
+                    const cublasStatus_t rc = cublasGemmEx(
+                        (cublasHandle_t) x.mc->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        static_cast<int>(n_out), T, static_cast<int>(n_in), &one,
+                        w16, CUDA_R_16F, static_cast<int>(n_in),
+                        f16, CUDA_R_16F, static_cast<int>(n_in), &zero,
+                        y, CUDA_R_32F, static_cast<int>(n_out),
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    if (rc == CUBLAS_STATUS_SUCCESS) return;
+                }
+            }
+        }
+    }
+#endif
     if (!x.mc->gemm->native(f16, ggml_type, w, y, T, n_out, n_in))
         own::mmvq(ggml_type, w, x.q8, y, (int) n_in, (int) n_out, T, stream);
 }

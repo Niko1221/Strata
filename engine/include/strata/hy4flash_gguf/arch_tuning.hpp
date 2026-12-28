@@ -48,7 +48,6 @@ struct ArchTuning {
     bool allow_dense_q8_int8_tc = false;    // exact block-32 Q8_0 x Q8_1 INT8 TC/dp4a dense prefill (sm_61, sm_75; OFF sm_60/sm_80+/sm_121)
     bool allow_bf16_batched_f16 = false;    // bf16_to_f16 + cublasGemmStridedBatchedEx(CUDA_R_16F) (sm_60, sm_70, sm_75)
     bool allow_bf16_f32_sgemm = false;      // bf16_to_f32 + cublasSgemm for BF16 on sm_61 (where FP16 is 1/64x FP32)
-    bool allow_mxfp8_moe = false;           // Blackwell sm_120a mxf8f6f4 (strictly BW_BIG >= 160 SMs)
     bool allow_legacy_tc = false;           // Turing sm_75 INT8 TC / Volta sm_70 FP16 HMMA
     bool allow_async_shared_stream = true;  // strictly OFF on Turing sm_75 (920e6f1428 deadlock guard)
 
@@ -71,10 +70,8 @@ struct ArchTuning {
     bool decode_graphs_default = true;
     bool use_pdl = false;                 // Programmatic Dependent Launch (sm_90+ only)
     bool resident_pdl_default = false;    // C5: auto-enable PDL in resident (slices.complete) decode/verify on sm_90+
-    int prefetch_ahead_layers = 1;        // 1-layer-ahead speculative expert prefetch
     int cpu_miss_worker_cap = 12;         // C3: cap CPU workers to avoid DRAM saturation
     double vision_gpu_min_vram_gib = 22.0;// discrete GPUs < 22 GiB default Vision to CPU (0 VRAM)
-    double engram_ram_promote_gib = 192.0;// keep Shard 2 on SSD unless surplus RAM >= threshold
     bool auto_mtp_q8 = true;              // quantize blk.42 BF16 -> Q8_0 on load when VRAM is limited
     int super_moe_max_tok = 4096;         // C1: Super-MoE batch ladder ceiling (up to 16384)
     int super_moe_cpu_tail_max = 0;       // C1: partial-VRAM non-resident tail-miss CPU offload threshold T_cpu
@@ -103,7 +100,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.allow_dense_bf16_tc = true;
         t.allow_dense_w8a8 = false;
         t.allow_dense_q8_int8_tc = false;
-        t.allow_mxfp8_moe = false;
         t.allow_legacy_tc = false;
         t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 2;
@@ -120,10 +116,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = true;
         t.resident_pdl_default = true;
-        t.prefetch_ahead_layers = 1;
         t.cpu_miss_worker_cap = 8;
         t.vision_gpu_min_vram_gib = 0.0;  // UMA: GPU vision uses unified pool directly
-        t.engram_ram_promote_gib = 192.0;
         t.auto_mtp_q8 = false;
         t.super_moe_max_tok = 8192;
         t.super_moe_cpu_tail_max = 0;
@@ -145,7 +139,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.allow_dense_bf16_tc = true;
             t.allow_dense_w8a8 = true;
             t.allow_dense_q8_int8_tc = false;
-            t.allow_mxfp8_moe = true;
             t.allow_legacy_tc = false;
             t.allow_async_shared_stream = true;
             t.mmvq_rows_q4k = 4;
@@ -162,10 +155,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.decode_graphs_default = true;
             t.use_pdl = true;
             t.resident_pdl_default = true;
-            t.prefetch_ahead_layers = 1;
             t.cpu_miss_worker_cap = 16;
             t.vision_gpu_min_vram_gib = 22.0;
-            t.engram_ram_promote_gib = 192.0;
             t.auto_mtp_q8 = vram_gib < 45.5;
             t.super_moe_max_tok = vram_gib >= 45.5 ? 16384 : 4096;  // P12: >=45.5 GiB (48 GB cards report 46-47.5 GiB) uses 16K; 32 GiB RTX 5090 uses 4096!
             t.super_moe_cpu_tail_max = 0;  // Rule-2: sequential CPU tail loop stalls GPU; opt-in via env only
@@ -183,7 +174,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.allow_dense_bf16_tc = true;
             t.allow_dense_w8a8 = true;
             t.allow_dense_q8_int8_tc = false;
-            t.allow_mxfp8_moe = false;
             t.allow_legacy_tc = false;
             t.allow_async_shared_stream = true;
             t.mmvq_rows_q4k = 4;
@@ -200,10 +190,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.decode_graphs_default = true;
             t.use_pdl = true;
             t.resident_pdl_default = true;
-            t.prefetch_ahead_layers = 1;
             t.cpu_miss_worker_cap = 14;
             t.vision_gpu_min_vram_gib = 22.0;
-            t.engram_ram_promote_gib = 128.0;
             t.auto_mtp_q8 = vram_gib < 40.0;
             t.super_moe_max_tok = vram_gib >= 20.0 ? 8192 : 4096;
             t.super_moe_cpu_tail_max = 0;  // Rule-2: sequential CPU tail loop stalls GPU; opt-in via env only
@@ -221,7 +209,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.allow_dense_bf16_tc = true;
             t.allow_dense_w8a8 = true;
             t.allow_dense_q8_int8_tc = false;
-            t.allow_mxfp8_moe = false;
             t.allow_legacy_tc = false;
             t.allow_async_shared_stream = true;
             t.mmvq_rows_q4k = 4;
@@ -238,10 +225,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
             t.decode_graphs_default = true;
             t.use_pdl = true;
             t.resident_pdl_default = true;
-            t.prefetch_ahead_layers = 1;
             t.cpu_miss_worker_cap = 12;
             t.vision_gpu_min_vram_gib = 22.0;
-            t.engram_ram_promote_gib = 80.0;
             t.auto_mtp_q8 = true;
             t.super_moe_max_tok = 4096;
             t.super_moe_cpu_tail_max = 0;  // Rule-2: sequential CPU tail loop stalls GPU; opt-in via env only
@@ -263,7 +248,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.allow_dense_bf16_tc = true;
         t.allow_dense_w8a8 = true;
         t.allow_dense_q8_int8_tc = false;
-        t.allow_mxfp8_moe = false;
         t.allow_legacy_tc = false;
         t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 4;
@@ -278,10 +262,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = true;
         t.resident_pdl_default = true;
-        t.prefetch_ahead_layers = 1;
         t.cpu_miss_worker_cap = 16;
         t.vision_gpu_min_vram_gib = 22.0;
-        t.engram_ram_promote_gib = 192.0;
         t.auto_mtp_q8 = vram_gib < 45.5;
         t.super_moe_max_tok = vram_gib >= 45.5 ? 16384 : 4096;
         t.super_moe_cpu_tail_max = 0;
@@ -331,7 +313,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.allow_dense_bf16_tc = true;
         t.allow_dense_w8a8 = true;
         t.allow_dense_q8_int8_tc = false; // Rule-2 RTX 4090 proof: cuBLAS FP16 TC faster (322 vs 321 t/s) & 0.0000 KLD vs 0.3481!
-        t.allow_mxfp8_moe = false;
         t.allow_legacy_tc = false;
         t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 4;
@@ -344,9 +325,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.resident_pdl_default = false;
-        t.prefetch_ahead_layers = 1;
         t.vision_gpu_min_vram_gib = 22.0;
-        t.engram_ram_promote_gib = 192.0;
         t.auto_mtp_q8 = vram_gib < 40.0;
         t.host_pin_token_embd = (vram_gib > 0.0 && vram_gib <= 32.5);
         t.quantize_output_q8_tight = false;
@@ -394,7 +373,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.allow_dense_bf16_tc = true;
         t.allow_dense_w8a8 = is_sm80 && !integrated;  // HARD GUARD #10804: strictly OFF on sm_86/sm_87!
         t.allow_dense_q8_int8_tc = false;             // Rule-2: cuBLAS FP16 TC faster & 0-KLD on sm_80+; keep INT8 TC on sm_61/sm_75
-        t.allow_mxfp8_moe = false;
         t.allow_legacy_tc = false;
         t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 4;
@@ -407,9 +385,7 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.resident_pdl_default = false;
-        t.prefetch_ahead_layers = 1;
         t.vision_gpu_min_vram_gib = 22.0;
-        t.engram_ram_promote_gib = 192.0;
         t.auto_mtp_q8 = vram_gib < 40.0;
         t.host_pin_token_embd = (vram_gib > 0.0 && vram_gib <= 32.5);
         t.quantize_output_q8_tight = false;
@@ -428,7 +404,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.allow_dense_w8a8 = false;
         t.allow_dense_q8_int8_tc = true;    // A2: exact block-32 Q8_0 via sm_75 m8n8k16 INT8 TC
         t.allow_bf16_batched_f16 = true;    // A2: bf16_to_f16 + batched FP16 HMMA for wk_b/wv_b
-        t.allow_mxfp8_moe = false;
         t.allow_legacy_tc = true;
         t.allow_async_shared_stream = false;
         t.mmvq_rows_q4k = 2;
@@ -443,10 +418,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.resident_pdl_default = false;
-        t.prefetch_ahead_layers = 1;
         t.cpu_miss_worker_cap = 10;
         t.vision_gpu_min_vram_gib = 22.0;
-        t.engram_ram_promote_gib = 192.0;
         t.auto_mtp_q8 = true;
         t.super_moe_max_tok = 4096;
         t.super_moe_cpu_tail_max = 0;
@@ -468,7 +441,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.allow_dense_w8a8 = false;
         t.allow_dense_q8_int8_tc = false;
         t.allow_bf16_batched_f16 = true;    // A2: bf16_to_f16 + batched FP16 HMMA for wk_b/wv_b
-        t.allow_mxfp8_moe = false;
         t.allow_legacy_tc = true;
         t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 2;
@@ -483,10 +455,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.resident_pdl_default = false;
-        t.prefetch_ahead_layers = 1;
         t.cpu_miss_worker_cap = 12;
         t.vision_gpu_min_vram_gib = 22.0;
-        t.engram_ram_promote_gib = 192.0;
         t.auto_mtp_q8 = vram_gib < 32.0;
         t.super_moe_max_tok = 4096;
         t.super_moe_cpu_tail_max = 0;
@@ -510,7 +480,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.allow_dense_q8_int8_tc = true;    // A2: exact block-32 Q8_0 x Q8_1 via native __dp4a
         t.allow_bf16_batched_f16 = false;
         t.allow_bf16_f32_sgemm = true;      // A2: bf16_to_f32 + cublasSgemm (avoids 1/64x FP16!)
-        t.allow_mxfp8_moe = false;
         t.allow_legacy_tc = false;
         t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 2;
@@ -525,10 +494,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.resident_pdl_default = false;
-        t.prefetch_ahead_layers = 1;
         t.cpu_miss_worker_cap = 8;
         t.vision_gpu_min_vram_gib = 22.0;
-        t.engram_ram_promote_gib = 192.0;
         t.auto_mtp_q8 = true;
         t.super_moe_max_tok = 4096;
         t.super_moe_cpu_tail_max = 0;
@@ -551,7 +518,6 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.allow_dense_q8_int8_tc = false;   // ZERO __dp4a on GP100!
         t.allow_bf16_batched_f16 = true;    // fast 2x FP16x2 on GP100!
         t.allow_bf16_f32_sgemm = false;
-        t.allow_mxfp8_moe = false;
         t.allow_legacy_tc = false;
         t.allow_async_shared_stream = true;
         t.mmvq_rows_q4k = 2;
@@ -566,10 +532,8 @@ inline ArchTuning arch_tuning_for(int cc, int sm_count, bool integrated, double 
         t.decode_graphs_default = true;
         t.use_pdl = false;
         t.resident_pdl_default = false;
-        t.prefetch_ahead_layers = 1;
         t.cpu_miss_worker_cap = 10;
         t.vision_gpu_min_vram_gib = 22.0;
-        t.engram_ram_promote_gib = 192.0;
         t.auto_mtp_q8 = true;
         t.super_moe_max_tok = 4096;
         t.super_moe_cpu_tail_max = 0;

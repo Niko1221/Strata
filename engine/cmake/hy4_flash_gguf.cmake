@@ -74,6 +74,10 @@ if(STRATA_CPU_X86)
   if(MSVC)
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    if(NOT STRATA_ISA_FLOOR)
+      # D15: enable VEX/AVX2/FMA codegen for fused_gu_cpu.cpp on Windows MSVC (eliminates AVX-SSE transition stalls).
+      set_source_files_properties(src/hy4flash_gguf/cpu/fused_gu_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
   else()
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx2;-mf16c;-mfma;-ffp-contract=off")

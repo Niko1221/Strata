@@ -1418,27 +1418,31 @@ FUSED_AVX2_ATTR void fused_gu_avx2_dispatch(int gate_type, const std::uint8_t* g
 
     for (int t0 = 0; t0 < nt; t0 += rows::kMaxTokens) {
         const int nn = imin(rows::kMaxTokens, nt - t0);
-        if (nn == 1 && n32 <= kActCacheBlocks && has_fused_simd(gate_type) && has_fused_simd(up_type)) {
-            fill_act_pack(ap, act, t0, 1, n32, need_s, need_qsum);
-            for (int rb0 = r0; rb0 < r1; rb0 += kTileRows) {
-                const int rb1 = imin(rb0 + kTileRows, r1);
-                const int cnt = rb1 - rb0;
-                const std::uint8_t* gw = gate_w + static_cast<std::size_t>(rb0) * gate_rb;
-                const std::uint8_t* uw = up_w   + static_cast<std::size_t>(rb0) * up_rb;
-                if (same_fused) {
-                    dispatch_run_avx2<true>(gate_type, gw, gate_rb, uw, up_rb, k, 0, cnt, ap, g_tile[0], u_tile[0]);
-                } else {
-                    dispatch_run_avx2<false>(gate_type, gw, gate_rb, nullptr, 0, k, 0, cnt, ap, g_tile[0], nullptr);
-                    dispatch_run_avx2<false>(up_type,   uw, up_rb,   nullptr, 0, k, 0, cnt, ap, u_tile[0], nullptr);
-                }
-                float* fdst = (ff_out && ff_out[t0]) ? (ff_out[t0] + rb0) : nullptr;
-                if (cnt == kTileRows) {
-                    ActBlock* hdst = (hq_out && hq_out[t0] && (rb0 & 31) == 0)
-                                         ? (static_cast<ActBlock*>(hq_out[t0]) + (rb0 / 32)) : nullptr;
-                    swiglu_quant_tile32_avx2(g_tile[0], u_tile[0], swiglu_clamp, hdst, fdst);
-                    ++swiglu_blocks;
-                } else if (fdst) {
-                    swiglu_partial_avx2(g_tile[0], u_tile[0], cnt, swiglu_clamp, fdst);
+        // D8: Route multi-token (shared draft-row) CPU experts through the fast 1-token tile-hoisted
+        // fused SIMD kernel (looping per token) instead of falling back to slow scalar-table dispatch!
+        if (n32 <= kActCacheBlocks && has_fused_simd(gate_type) && has_fused_simd(up_type)) {
+            for (int t = 0; t < nn; ++t) {
+                fill_act_pack(ap, act, t0 + t, 1, n32, need_s, need_qsum);
+                for (int rb0 = r0; rb0 < r1; rb0 += kTileRows) {
+                    const int rb1 = imin(rb0 + kTileRows, r1);
+                    const int cnt = rb1 - rb0;
+                    const std::uint8_t* gw = gate_w + static_cast<std::size_t>(rb0) * gate_rb;
+                    const std::uint8_t* uw = up_w   + static_cast<std::size_t>(rb0) * up_rb;
+                    if (same_fused) {
+                        dispatch_run_avx2<true>(gate_type, gw, gate_rb, uw, up_rb, k, 0, cnt, ap, g_tile[0], u_tile[0]);
+                    } else {
+                        dispatch_run_avx2<false>(gate_type, gw, gate_rb, nullptr, 0, k, 0, cnt, ap, g_tile[0], nullptr);
+                        dispatch_run_avx2<false>(up_type,   uw, up_rb,   nullptr, 0, k, 0, cnt, ap, u_tile[0], nullptr);
+                    }
+                    float* fdst = (ff_out && ff_out[t0 + t]) ? (ff_out[t0 + t] + rb0) : nullptr;
+                    if (cnt == kTileRows) {
+                        ActBlock* hdst = (hq_out && hq_out[t0 + t] && (rb0 & 31) == 0)
+                                             ? (static_cast<ActBlock*>(hq_out[t0 + t]) + (rb0 / 32)) : nullptr;
+                        swiglu_quant_tile32_avx2(g_tile[0], u_tile[0], swiglu_clamp, hdst, fdst);
+                        ++swiglu_blocks;
+                    } else if (fdst) {
+                        swiglu_partial_avx2(g_tile[0], u_tile[0], cnt, swiglu_clamp, fdst);
+                    }
                 }
             }
         } else {
@@ -2463,27 +2467,31 @@ FUSED_VNNI_ATTR void fused_gu_vnni_dispatch(int gate_type, const std::uint8_t* g
 
     for (int t0 = 0; t0 < nt; t0 += rows::kMaxTokens) {
         const int nn = imin(rows::kMaxTokens, nt - t0);
-        if (nn == 1 && n32 <= kActCacheBlocks && has_fused_simd(gate_type) && has_fused_simd(up_type)) {
-            fill_act_pack(ap, act, t0, 1, n32, need_s, need_qsum);
-            for (int rb0 = r0; rb0 < r1; rb0 += kTileRows) {
-                const int rb1 = imin(rb0 + kTileRows, r1);
-                const int cnt = rb1 - rb0;
-                const std::uint8_t* gw = gate_w + static_cast<std::size_t>(rb0) * gate_rb;
-                const std::uint8_t* uw = up_w   + static_cast<std::size_t>(rb0) * up_rb;
-                if (same_fused) {
-                    dispatch_run_vnni<true>(gate_type, gw, gate_rb, uw, up_rb, k, 0, cnt, ap, g_tile[0], u_tile[0]);
-                } else {
-                    dispatch_run_vnni<false>(gate_type, gw, gate_rb, nullptr, 0, k, 0, cnt, ap, g_tile[0], nullptr);
-                    dispatch_run_vnni<false>(up_type,   uw, up_rb,   nullptr, 0, k, 0, cnt, ap, u_tile[0], nullptr);
-                }
-                float* fdst = (ff_out && ff_out[t0]) ? (ff_out[t0] + rb0) : nullptr;
-                if (cnt == kTileRows) {
-                    ActBlock* hdst = (hq_out && hq_out[t0] && (rb0 & 31) == 0)
-                                         ? (static_cast<ActBlock*>(hq_out[t0]) + (rb0 / 32)) : nullptr;
-                    avx2_ns::swiglu_quant_tile32_avx2(g_tile[0], u_tile[0], swiglu_clamp, hdst, fdst);
-                    ++swiglu_blocks;
-                } else if (fdst) {
-                    avx2_ns::swiglu_partial_avx2(g_tile[0], u_tile[0], cnt, swiglu_clamp, fdst);
+        // D8: Route multi-token (shared draft-row) CPU experts through the fast 1-token tile-hoisted
+        // VNNI fused SIMD kernel (looping per token) instead of slow multi-token fallback!
+        if (n32 <= kActCacheBlocks && has_fused_simd(gate_type) && has_fused_simd(up_type)) {
+            for (int t = 0; t < nn; ++t) {
+                fill_act_pack(ap, act, t0 + t, 1, n32, need_s, need_qsum);
+                for (int rb0 = r0; rb0 < r1; rb0 += kTileRows) {
+                    const int rb1 = imin(rb0 + kTileRows, r1);
+                    const int cnt = rb1 - rb0;
+                    const std::uint8_t* gw = gate_w + static_cast<std::size_t>(rb0) * gate_rb;
+                    const std::uint8_t* uw = up_w   + static_cast<std::size_t>(rb0) * up_rb;
+                    if (same_fused) {
+                        dispatch_run_vnni<true>(gate_type, gw, gate_rb, uw, up_rb, k, 0, cnt, ap, g_tile[0], u_tile[0]);
+                    } else {
+                        dispatch_run_vnni<false>(gate_type, gw, gate_rb, nullptr, 0, k, 0, cnt, ap, g_tile[0], nullptr);
+                        dispatch_run_vnni<false>(up_type,   uw, up_rb,   nullptr, 0, k, 0, cnt, ap, u_tile[0], nullptr);
+                    }
+                    float* fdst = (ff_out && ff_out[t0 + t]) ? (ff_out[t0 + t] + rb0) : nullptr;
+                    if (cnt == kTileRows) {
+                        ActBlock* hdst = (hq_out && hq_out[t0 + t] && (rb0 & 31) == 0)
+                                             ? (static_cast<ActBlock*>(hq_out[t0 + t]) + (rb0 / 32)) : nullptr;
+                        avx2_ns::swiglu_quant_tile32_avx2(g_tile[0], u_tile[0], swiglu_clamp, hdst, fdst);
+                        ++swiglu_blocks;
+                    } else if (fdst) {
+                        avx2_ns::swiglu_partial_avx2(g_tile[0], u_tile[0], cnt, swiglu_clamp, fdst);
+                    }
                 }
             }
         } else {

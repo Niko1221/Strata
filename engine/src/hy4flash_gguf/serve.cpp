@@ -176,6 +176,19 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
                 p = c + 1;
             }
         }
+        else if (k == "min_p" || k == "presence_penalty" || k == "frequency_penalty") {
+            // C10: Warn clearly (once per key) instead of silently ignoring unsupported sampling knobs.
+            const float fv = (float) std::atof(v.c_str());
+            if (fv != 0.0f) {
+                static bool warned_minp = false, warned_pres = false, warned_freq = false;
+                bool& flag = (k == "min_p") ? warned_minp : (k == "presence_penalty" ? warned_pres : warned_freq);
+                if (!flag) {
+                    flag = true;
+                    std::fprintf(stderr, "hy4_flash: WARNING: sampling parameter '%s=%s' is not supported and will be ignored\n",
+                                 k.c_str(), v.c_str());
+                }
+            }
+        }
         // every other key is the main engine's and not this one's: ignored rather than refused, so a
         // server that sends one does not lose the request.
     }
@@ -571,6 +584,11 @@ int serve_loop(const ServeState& s) {
             if (s.dfly && s.dfly_model) req.draft_path = *s.dfly_model;
             req.enable_suffix = suffix_enabled || !prediction_ids.empty() || !s.dfly;
             if (!prediction_ids.empty()) req.prediction = &prediction_ids;
+            if (vocab_table.ready()) {
+                req.vocab_digit0_id = vocab_table.digit0_id;
+                req.suffix_codec = vocab_table.make_suffix_shadow_codec();
+                req.has_suffix_codec = true;
+            }
             req.tail_last_row_only = true;   // run_target's prompt rule: the last row's logits only
             req.system_checkpoint_pos = sys_ckpt_pos;
             req.on_system_checkpoint = [&](int pos) {
@@ -682,7 +700,11 @@ int serve_loop(const ServeState& s) {
                 (void) conversations.checkpoint_system_rings(s, sys_ckpt_pos, ids, prompt_images, turn_rope_delta);
             }
         }
-        while (!failed && std::strcmp(finish, "cancel") != 0 && ids.size() - done > (std::size_t) chunk) {
+        // P10: Absorb a tiny tail (<= 256 tokens beyond a >= 4096 superchunk) into the superchunk
+        // instead of triggering a whole second 41-layer weight streaming pass!
+        const std::size_t tail_merge_pad = (!picture && chunk >= 4096) ? 256u : 0u;
+        while (!failed && std::strcmp(finish, "cancel") != 0 &&
+               ids.size() - done > (std::size_t) chunk + tail_merge_pad) {
             if (control()) { finish="cancel"; break; }
             const std::vector<std::int32_t> part(ids.begin() + (long) done,
                                                  ids.begin() + (long) done + chunk);

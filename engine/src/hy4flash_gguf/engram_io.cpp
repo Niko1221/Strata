@@ -127,7 +127,8 @@ std::atomic<uint64_t> g_engram_v2_misses{0};
 std::atomic<uint64_t> g_engram_v2_evictions{0};
 
 constexpr uint64_t kPageBytes = 4096ULL;
-constexpr int kMaxOverlappedInflight = 64;
+// P3 / D3: Raise Windows overlapped I/O queue depth 64 -> 256 for high-IOPS NVMe Engram prefetch.
+constexpr int kMaxOverlappedInflight = 256;
 
 struct PageRun {
     uint64_t page_off = 0;
@@ -230,28 +231,146 @@ bool read_runs_win_overlapped(HANDLE hFile, HANDLE hIocp, const std::vector<Page
     return true;
 }
 #else
-bool read_runs_posix_pread(int fd, const std::vector<PageRun>& runs,
-                           std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
-    bufs.resize(runs.size());
-    for (std::size_t i = 0; i < runs.size(); ++i) {
-        bufs[i].resize(runs[i].byte_len);
+// P3 / D3: Persistent multi-thread POSIX pread pool (16-32 concurrent NVMe reads instead of QD=1 loop!).
+struct PosixPreadPool {
+    int n_threads = 0;
+    std::mutex mu;
+    std::condition_variable cv_go, cv_done;
+    std::vector<std::thread> workers;
+    bool stop = false;
+    uint64_t epoch = 0;
+    int active_fd = -1;
+    const std::vector<PageRun>* active_runs = nullptr;
+    std::vector<std::vector<uint8_t>>* active_bufs = nullptr;
+    std::atomic<std::size_t> next_run{0};
+    std::atomic<int> first_errno{0};
+    int remaining = 0;
+
+    PosixPreadPool() {
+        const char* env = std::getenv("STRATA_HY4_FLASH_ENGRAM_IO_THREADS");
+        int want = env ? std::atoi(env) : 16;
+        if (want < 1) want = 1;
+        if (want > 32) want = 32;
+        n_threads = want;
+        if (n_threads > 1) {
+            workers.reserve((std::size_t) n_threads);
+            for (int t = 0; t < n_threads; ++t) {
+                workers.emplace_back([this] { loop(); });
+            }
+        }
+    }
+
+    ~PosixPreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++epoch;
+        }
+        cv_go.notify_all();
+        for (auto& w : workers) if (w.joinable()) w.join();
+    }
+
+    static bool read_one(int fd, const PageRun& run, std::vector<uint8_t>& buf, int& err_out) {
+        buf.resize(run.byte_len);
         std::size_t done = 0;
-        while (done < runs[i].byte_len) {
-            const ssize_t n = ::pread(fd, bufs[i].data() + done, runs[i].byte_len - done,
-                                      (off_t) (runs[i].page_off + done));
+        while (done < run.byte_len) {
+            const ssize_t n = ::pread(fd, buf.data() + done, run.byte_len - done,
+                                      (off_t) (run.page_off + done));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) {
-                err = "EngramRows(POSIX pread): read failed (errno=" + std::to_string(errno) + ")";
+                err_out = errno;
                 return false;
             }
             if (n == 0) {
-                std::memset(bufs[i].data() + done, 0, runs[i].byte_len - done);
+                std::memset(buf.data() + done, 0, run.byte_len - done);
                 break;
             }
             done += (std::size_t) n;
         }
+        return true;
     }
-    return true;
+
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            int fd = -1;
+            const std::vector<PageRun>* runs = nullptr;
+            std::vector<std::vector<uint8_t>>* bufs = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_go.wait(lk, [&] { return stop || epoch != seen; });
+                if (stop) return;
+                seen = epoch;
+                fd = active_fd;
+                runs = active_runs;
+                bufs = active_bufs;
+            }
+            if (runs != nullptr && bufs != nullptr) {
+                const std::size_t total = runs->size();
+                for (;;) {
+                    const std::size_t idx = next_run.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= total) break;
+                    if (first_errno.load(std::memory_order_relaxed) != 0) break;
+                    int eno = 0;
+                    if (!read_one(fd, (*runs)[idx], (*bufs)[idx], eno)) {
+                        int zero = 0;
+                        first_errno.compare_exchange_strong(zero, eno, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (--remaining == 0) cv_done.notify_one();
+            }
+        }
+    }
+
+    bool read_all(int fd, const std::vector<PageRun>& runs,
+                  std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
+        bufs.resize(runs.size());
+        if (runs.empty()) return true;
+        if (workers.empty() || runs.size() <= 2) {
+            for (std::size_t i = 0; i < runs.size(); ++i) {
+                int eno = 0;
+                if (!read_one(fd, runs[i], bufs[i], eno)) {
+                    err = "EngramRows(POSIX pread): read failed (errno=" + std::to_string(eno) + ")";
+                    return false;
+                }
+            }
+            return true;
+        }
+        // Pre-allocate buffers on calling thread so worker threads only issue concurrent pread() syscalls.
+        for (std::size_t i = 0; i < runs.size(); ++i) bufs[i].resize(runs[i].byte_len);
+        std::unique_lock<std::mutex> lk(mu);
+        active_fd = fd;
+        active_runs = &runs;
+        active_bufs = &bufs;
+        next_run.store(0, std::memory_order_relaxed);
+        first_errno.store(0, std::memory_order_relaxed);
+        remaining = static_cast<int>(workers.size());
+        ++epoch;
+        cv_go.notify_all();
+        cv_done.wait(lk, [&] { return remaining == 0; });
+        active_runs = nullptr;
+        active_bufs = nullptr;
+        const int eno = first_errno.load(std::memory_order_relaxed);
+        if (eno != 0) {
+            err = "EngramRows(POSIX parallel pread): read failed (errno=" + std::to_string(eno) + ")";
+            return false;
+        }
+        return true;
+    }
+};
+
+PosixPreadPool& posix_pread_pool() {
+    static PosixPreadPool pool;
+    return pool;
+}
+
+bool read_runs_posix_pread(int fd, const std::vector<PageRun>& runs,
+                           std::vector<std::vector<uint8_t>>& bufs, std::string& err) {
+    return posix_pread_pool().read_all(fd, runs, bufs, err);
 }
 #endif
 

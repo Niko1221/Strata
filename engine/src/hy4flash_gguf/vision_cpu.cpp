@@ -19,10 +19,75 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
 #endif
 
 namespace strata::hy4_flash {
 namespace {
+
+// D15: Runtime CPUID guard so AVX2/FMA/F16C intrinsics never SIGILL on pre-AVX2 x86 CPUs.
+inline bool vision_cpu_has_avx2_fma() noexcept {
+#if defined(__AVX2__)
+    static const bool ok = [] {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER)
+        int info[4] = {};
+        __cpuid(info, 1);
+        ecx = static_cast<unsigned>(info[2]);
+        const bool osxsave = (ecx & (1u << 27)) != 0;
+        const bool avx = (ecx & (1u << 28)) != 0;
+        const bool fma = (ecx & (1u << 12)) != 0;
+        if (!osxsave || !avx || !fma) return false;
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6ull) != 0x6ull) return false;
+        __cpuidex(info, 7, 0);
+        return (static_cast<unsigned>(info[1]) & (1u << 5)) != 0;
+#elif defined(__GNUC__) || defined(__clang__)
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+        const bool osxsave = (ecx & (1u << 27)) != 0;
+        const bool avx = (ecx & (1u << 28)) != 0;
+        const bool fma = (ecx & (1u << 12)) != 0;
+        if (!osxsave || !avx || !fma) return false;
+        unsigned xlo = 0, xhi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+        if ((xlo & 0x6u) != 0x6u) return false;
+        if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+        return (ebx & (1u << 5)) != 0;
+#else
+        return false;
+#endif
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
+
+inline bool vision_cpu_has_f16c() noexcept {
+#if defined(__AVX2__)
+    static const bool ok = [] {
+        if (!vision_cpu_has_avx2_fma()) return false;
+#if defined(_MSC_VER)
+        int info[4] = {};
+        __cpuid(info, 1);
+        return (static_cast<unsigned>(info[2]) & (1u << 29)) != 0;
+#elif defined(__GNUC__) || defined(__clang__)
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+        return (ecx & (1u << 29)) != 0;
+#else
+        return false;
+#endif
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
 
 constexpr int kHidden = 1152;
 constexpr int kHeads  = 16;
@@ -151,33 +216,34 @@ struct CpuWeights {
 
 inline float dot_f32_bf16(const float* x, const uint16_t* w, int k) {
     int i = 0;
-#if defined(__AVX2__)
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    for (; i + 16 <= k; i += 16) {
-        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
-        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8));
-        const __m256 wf0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
-        const __m256 wf1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
-        const __m256 xf0 = _mm256_loadu_ps(x + i);
-        const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
-#if defined(__FMA__) || defined(_MSC_VER)
-        acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
-        acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
-#else
-        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(xf0, wf0));
-        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(xf1, wf1));
-#endif
-    }
-    const __m256 acc = _mm256_add_ps(acc0, acc1);
-    const __m128 lo = _mm256_castps256_ps128(acc);
-    const __m128 hi = _mm256_extractf128_ps(acc, 1);
-    __m128 sum4 = _mm_add_ps(lo, hi);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    float sum = _mm_cvtss_f32(sum4);
-#else
     float sum = 0.0f;
+#if defined(__AVX2__)
+    if (vision_cpu_has_avx2_fma()) {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; i + 16 <= k; i += 16) {
+            const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+            const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8));
+            const __m256 wf0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b0), 16));
+            const __m256 wf1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b1), 16));
+            const __m256 xf0 = _mm256_loadu_ps(x + i);
+            const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
+#if defined(__FMA__) || defined(_MSC_VER)
+            acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
+            acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
+#else
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(xf0, wf0));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(xf1, wf1));
+#endif
+        }
+        const __m256 acc = _mm256_add_ps(acc0, acc1);
+        const __m128 lo = _mm256_castps256_ps128(acc);
+        const __m128 hi = _mm256_extractf128_ps(acc, 1);
+        __m128 sum4 = _mm_add_ps(lo, hi);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum = _mm_cvtss_f32(sum4);
+    }
 #endif
     for (; i < k; ++i) sum += x[i] * bf16_to_f32(w[i]);
     return sum;
@@ -185,31 +251,32 @@ inline float dot_f32_bf16(const float* x, const uint16_t* w, int k) {
 
 inline float dot_f32_f32(const float* x, const float* w, int k) {
     int i = 0;
-#if defined(__AVX2__)
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    for (; i + 16 <= k; i += 16) {
-        const __m256 xf0 = _mm256_loadu_ps(x + i);
-        const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
-        const __m256 wf0 = _mm256_loadu_ps(w + i);
-        const __m256 wf1 = _mm256_loadu_ps(w + i + 8);
-#if defined(__FMA__) || defined(_MSC_VER)
-        acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
-        acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
-#else
-        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(xf0, wf0));
-        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(xf1, wf1));
-#endif
-    }
-    const __m256 acc = _mm256_add_ps(acc0, acc1);
-    const __m128 lo = _mm256_castps256_ps128(acc);
-    const __m128 hi = _mm256_extractf128_ps(acc, 1);
-    __m128 sum4 = _mm_add_ps(lo, hi);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    float sum = _mm_cvtss_f32(sum4);
-#else
     float sum = 0.0f;
+#if defined(__AVX2__)
+    if (vision_cpu_has_avx2_fma()) {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; i + 16 <= k; i += 16) {
+            const __m256 xf0 = _mm256_loadu_ps(x + i);
+            const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
+            const __m256 wf0 = _mm256_loadu_ps(w + i);
+            const __m256 wf1 = _mm256_loadu_ps(w + i + 8);
+#if defined(__FMA__) || defined(_MSC_VER)
+            acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
+            acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
+#else
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(xf0, wf0));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(xf1, wf1));
+#endif
+        }
+        const __m256 acc = _mm256_add_ps(acc0, acc1);
+        const __m128 lo = _mm256_castps256_ps128(acc);
+        const __m128 hi = _mm256_extractf128_ps(acc, 1);
+        __m128 sum4 = _mm_add_ps(lo, hi);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum = _mm_cvtss_f32(sum4);
+    }
 #endif
     for (; i < k; ++i) sum += x[i] * w[i];
     return sum;
@@ -217,26 +284,27 @@ inline float dot_f32_f32(const float* x, const float* w, int k) {
 
 inline float dot_f32_f16(const float* x, const uint16_t* w, int k) {
     int i = 0;
-#if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    for (; i + 16 <= k; i += 16) {
-        const __m256 wf0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)));
-        const __m256 wf1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8)));
-        const __m256 xf0 = _mm256_loadu_ps(x + i);
-        const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
-        acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
-        acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
-    }
-    const __m256 acc = _mm256_add_ps(acc0, acc1);
-    const __m128 lo = _mm256_castps256_ps128(acc);
-    const __m128 hi = _mm256_extractf128_ps(acc, 1);
-    __m128 sum4 = _mm_add_ps(lo, hi);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    sum4 = _mm_hadd_ps(sum4, sum4);
-    float sum = _mm_cvtss_f32(sum4);
-#else
     float sum = 0.0f;
+#if defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))
+    if (vision_cpu_has_f16c()) {
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; i + 16 <= k; i += 16) {
+            const __m256 wf0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i)));
+            const __m256 wf1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 8)));
+            const __m256 xf0 = _mm256_loadu_ps(x + i);
+            const __m256 xf1 = _mm256_loadu_ps(x + i + 8);
+            acc0 = _mm256_fmadd_ps(xf0, wf0, acc0);
+            acc1 = _mm256_fmadd_ps(xf1, wf1, acc1);
+        }
+        const __m256 acc = _mm256_add_ps(acc0, acc1);
+        const __m128 lo = _mm256_castps256_ps128(acc);
+        const __m128 hi = _mm256_extractf128_ps(acc, 1);
+        __m128 sum4 = _mm_add_ps(lo, hi);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum4 = _mm_hadd_ps(sum4, sum4);
+        sum = _mm_cvtss_f32(sum4);
+    }
 #endif
     for (; i < k; ++i) sum += x[i] * fp16_to_f32(w[i]);
     return sum;
@@ -247,34 +315,37 @@ inline float dot_f32_q8_0(const float* x, const uint8_t* w, int k) {
     const int nblocks = k / 32;
     float total = 0.0f;
 #if defined(__AVX2__)
-    for (int b = 0; b < nblocks; ++b) {
-        const uint8_t* bp = w + static_cast<size_t>(b) * 34u;
-        const uint16_t dh = static_cast<uint16_t>(bp[0] | (static_cast<uint16_t>(bp[1]) << 8));
-        const float d = fp16_to_f32(dh);
-        const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
-        const float* xb = x + static_cast<size_t>(b) * 32u;
-        const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs))));
-        const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8))));
-        const __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 16))));
-        const __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24))));
-        __m256 acc0 = _mm256_mul_ps(_mm256_loadu_ps(xb), q0);
-        __m256 acc1 = _mm256_mul_ps(_mm256_loadu_ps(xb + 8), q1);
+    if (vision_cpu_has_avx2_fma()) {
+        for (int b = 0; b < nblocks; ++b) {
+            const uint8_t* bp = w + static_cast<size_t>(b) * 34u;
+            const uint16_t dh = static_cast<uint16_t>(bp[0] | (static_cast<uint16_t>(bp[1]) << 8));
+            const float d = fp16_to_f32(dh);
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2);
+            const float* xb = x + static_cast<size_t>(b) * 32u;
+            const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs))));
+            const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 8))));
+            const __m256 q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 16))));
+            const __m256 q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + 24))));
+            __m256 acc0 = _mm256_mul_ps(_mm256_loadu_ps(xb), q0);
+            __m256 acc1 = _mm256_mul_ps(_mm256_loadu_ps(xb + 8), q1);
 #if defined(__FMA__) || defined(_MSC_VER)
-        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(xb + 16), q2, acc0);
-        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(xb + 24), q3, acc1);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(xb + 16), q2, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(xb + 24), q3, acc1);
 #else
-        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(xb + 16), q2));
-        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(xb + 24), q3));
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(_mm256_loadu_ps(xb + 16), q2));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(_mm256_loadu_ps(xb + 24), q3));
 #endif
-        const __m256 acc = _mm256_add_ps(acc0, acc1);
-        const __m128 lo = _mm256_castps256_ps128(acc);
-        const __m128 hi = _mm256_extractf128_ps(acc, 1);
-        __m128 s4 = _mm_add_ps(lo, hi);
-        s4 = _mm_hadd_ps(s4, s4);
-        s4 = _mm_hadd_ps(s4, s4);
-        total += d * _mm_cvtss_f32(s4);
+            const __m256 acc = _mm256_add_ps(acc0, acc1);
+            const __m128 lo = _mm256_castps256_ps128(acc);
+            const __m128 hi = _mm256_extractf128_ps(acc, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            s4 = _mm_hadd_ps(s4, s4);
+            s4 = _mm_hadd_ps(s4, s4);
+            total += d * _mm_cvtss_f32(s4);
+        }
+        return total;
     }
-#else
+#endif
     for (int b = 0; b < nblocks; ++b) {
         const uint8_t* bp = w + static_cast<size_t>(b) * 34u;
         const uint16_t dh = static_cast<uint16_t>(bp[0] | (static_cast<uint16_t>(bp[1]) << 8));
@@ -285,7 +356,6 @@ inline float dot_f32_q8_0(const float* x, const uint8_t* w, int k) {
         for (int j = 0; j < 32; ++j) bsum += xb[j] * static_cast<float>(qs[j]);
         total += d * bsum;
     }
-#endif
     return total;
 }
 

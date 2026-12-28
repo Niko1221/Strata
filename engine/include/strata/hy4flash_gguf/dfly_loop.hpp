@@ -87,6 +87,10 @@ struct DflyRequest {
     int suffix_copy_max = 16;
     /// Plan 2 E4: optional predicted output tokens (e.g. OpenAI `prediction` field) seeded into suffix drafter.
     const std::vector<int32_t>* prediction = nullptr;
+    /// C6: Optional tokenizer digit '0' token ID + shadow codec for SuffixSamDrafter numeric/JSON/diff helpers.
+    int32_t vocab_digit0_id = -1;
+    SuffixShadowCodec suffix_codec{};
+    bool has_suffix_codec = false;
     /// T1.1 / 18A: optional picture prompt for multimodal GENI prefill + scalar RoPE position offset
     /// (`pos_rope = a + rope_delta + j`) for post-image multimodal text decode!
     VisionPrompt* picture = nullptr;

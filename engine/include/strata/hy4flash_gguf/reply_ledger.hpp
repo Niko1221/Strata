@@ -5,6 +5,7 @@
 // Preserves exact generated assistant reply token IDs across multi-turn chats so client/server
 // BPE re-tokenization drift never breaks KV prefix reuse (`RESUME`) back to 0.
 
+#include "strata/hy4flash_gguf/suffix_sam.hpp"
 #include "strata/hy4flash_gguf/vision.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::hy4_flash {
@@ -140,6 +142,8 @@ inline std::string decode_bpe_piece(const std::string& raw, bool is_special) {
 struct Hy4VocabTable {
     std::vector<std::string> pieces;     ///< decoded byte string per token ID
     std::vector<uint8_t> is_special;     ///< 1 for control/special tokens
+    std::unordered_map<std::string, int32_t> piece_to_id; ///< C6: reverse piece lookup for SuffixShadowCodec
+    std::size_t max_piece_len = 0;
     int32_t digit0_id = -1;              ///< contiguous ASCII '0'..'9' base ID (for SuffixSamDrafter C6)
 
     bool ready() const noexcept { return !pieces.empty(); }
@@ -148,7 +152,70 @@ struct Hy4VocabTable {
     void clear() {
         pieces.clear();
         is_special.clear();
+        piece_to_id.clear();
+        max_piece_len = 0;
         digit0_id = -1;
+    }
+
+    void build_reverse_map() {
+        piece_to_id.clear();
+        max_piece_len = 0;
+        piece_to_id.reserve(pieces.size());
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            if (is_special[i] || pieces[i].empty()) continue;
+            if (pieces[i].size() <= 64) {
+                piece_to_id.emplace(pieces[i], static_cast<int32_t>(i));
+                if (pieces[i].size() > max_piece_len) max_piece_len = pieces[i].size();
+            }
+        }
+    }
+
+    bool encode_greedy(const char* data, std::size_t len, std::vector<int32_t>& out) const {
+        out.clear();
+        if (!ready() || piece_to_id.empty()) return false;
+        if (len == 0) return true;
+        out.reserve(len / 3 + 4);
+        std::size_t pos = 0;
+        std::string key;
+        while (pos < len) {
+            const std::size_t lim = std::min(max_piece_len, len - pos);
+            bool matched = false;
+            for (std::size_t l = lim; l >= 1; --l) {
+                key.assign(data + pos, l);
+                auto it = piece_to_id.find(key);
+                if (it != piece_to_id.end()) {
+                    out.push_back(it->second);
+                    pos += l;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
+    /// C6: Build a SuffixShadowCodec backed by this vocab table (caller keeps Hy4VocabTable alive).
+    SuffixShadowCodec make_suffix_shadow_codec() const noexcept {
+        SuffixShadowCodec c{};
+        c.ctx = const_cast<Hy4VocabTable*>(this);
+        c.piece = [](void* ctx, int32_t id, const char** data, std::size_t* len) -> bool {
+            const auto* vt = static_cast<const Hy4VocabTable*>(ctx);
+            if (!vt || id < 0 || id >= vt->size()) return false;
+            const std::string& p = vt->pieces[static_cast<std::size_t>(id)];
+            *data = p.data();
+            *len = p.size();
+            return true;
+        };
+        c.decode = [](void* ctx, const int32_t* ids, std::size_t n, std::string& out) -> bool {
+            const auto* vt = static_cast<const Hy4VocabTable*>(ctx);
+            return vt != nullptr && vt->decode_span(ids, n, out);
+        };
+        c.encode = [](void* ctx, const char* data, std::size_t len, std::vector<int32_t>& out) -> bool {
+            const auto* vt = static_cast<const Hy4VocabTable*>(ctx);
+            return vt != nullptr && vt->encode_greedy(data, len, out);
+        };
+        return c;
     }
 
     void detect_digit0() {
@@ -245,6 +312,7 @@ struct Hy4VocabTable {
             pieces[i] = reply_ledger_detail::decode_bpe_piece(raw_tokens[i], sp);
         }
         detect_digit0();
+        build_reverse_map();
         return true;
     }
 };

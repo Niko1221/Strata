@@ -275,7 +275,10 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         }
         req.on_system_checkpoint(sys_end);
     }
-    while (N - done > chunk) {
+    // P10: Absorb a tiny tail (<= 256 tokens beyond a >= 4096 superchunk) into the superchunk
+    // instead of triggering a whole second 41-layer weight streaming pass!
+    const int tail_merge_pad = (req.picture == nullptr && chunk >= 4096) ? 256 : 0;
+    while (N - done > chunk + tail_merge_pad) {
         if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // the cache holds [0, done)
         const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + chunk);
         ForwardOptions co = fo;
@@ -390,6 +393,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     if (use_suffix) {
         rt.suffix.reset();
         rt.suffix.set_prompt_len(prompt.size());
+        // C6: Connect numeric digit-0 token ID & vocab shadow codec for line-numbered code/JSON/diff helpers!
+        if (req.vocab_digit0_id >= 0) rt.suffix.set_numeric_digit0(req.vocab_digit0_id);
+        if (req.has_suffix_codec) rt.suffix.set_shadow_codec(req.suffix_codec);
         // Plan 2 E4: seed optional OpenAI prediction tokens BEFORE prompt tokens.
         if (req.prediction != nullptr && !req.prediction->empty())
             rt.suffix.seed_prediction(req.prediction->data(), req.prediction->size());
@@ -442,15 +448,58 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     long round_index = 0;
     // Plan 3 S11: cap draft width when SSD expert store is actively reading from SSD.
     const int hw_k_cap = ssd_active ? std::min(req.k_max, 2) : req.k_max;
-    // Plan 3 T2: adaptive backoff on tight/offload GPUs (start small K<=2..3, transition to true
-    // 0-cost token-graph AR mode on low-acceptance prose with periodic re-probe).
+    // Plan 3 T2 + Wave 2 C3: Real plain AR decode measurement & adaptive backoff on EVERY card
+    // (including full-resident cards!) so drafting never loses >3% vs plain decode on prose!
     double ema_accept = 1.0;
+    double plain_ar_ms_ema = 0.0;
+    long plain_ar_samples = 0;
+    double dfly_rate_ema = 0.0;
+    long dfly_rate_samples = 0;
+    int slow_streak = 0;
+    bool plain_probe_done = false;
     int backoff_cap = offload_verify ? std::min(hw_k_cap, ssd_active ? 1 : 3) : hw_k_cap;
     int low_streak = 0;
     int pause_left = 0;
     int pause_len = 16;
     int suffix_bypass_cooldown = 0;
     bool need_dfly_resync = false;
+
+    // C6: Match-length cost pricer for suffix proposals (prevents unpriced short matches hurting prose,
+    // while preserving full C11 wide_verify burst speed on long verbatim matches mlen >= 10!).
+    const auto price_suffix_k = [&](int mlen, int raw_k, int base_kv, SuffixSource src) -> int {
+        if (raw_k <= 0) return 0;
+        const bool structured = (src == SuffixSource::Numeric || src == SuffixSource::LineCodeShadow ||
+                                 src == SuffixSource::JsonShadow || src == SuffixSource::DiffShadow);
+        // On full-resident cards, C11 wide_verify processes extra matched suffix tokens at ~0.5 ms/tok,
+        // so high-confidence long verbatim matches (mlen >= 10) should keep full raw_k unclipped!
+        if (!offload_verify && (mlen >= 10 || (structured && mlen >= 8))) return raw_k;
+        const double p_s = structured
+            ? std::clamp(0.78 + 0.025 * static_cast<double>(mlen), 0.80, 0.985)
+            : std::clamp(0.45 + 0.045 * static_cast<double>(mlen), 0.45, 0.985);
+        const auto est_cost = [&](int k_tot) -> double {
+            if (k_tot <= kDflyPolicySlots) return std::max(0.05, rt.verify_costs.estimate(gcfg.costs, k_tot));
+            const double c8 = std::max(0.05, rt.verify_costs.estimate(gcfg.costs, kDflyPolicySlots));
+            const double c4 = std::max(0.05, rt.verify_costs.estimate(gcfg.costs, 4));
+            const double slope = std::max(0.02, (c8 - c4) / 4.0);
+            return c8 + static_cast<double>(k_tot - kDflyPolicySlots) * slope;
+        };
+        const double base_cost = (base_kv == 0 && plain_ar_ms_ema > 0.0) ? plain_ar_ms_ema : est_cost(base_kv);
+        const double base_tau = (base_kv == 0) ? 1.0 : (1.0 + static_cast<double>(base_kv) * std::clamp(ema_accept, 0.35, 0.90));
+        double best_rate = base_tau / std::max(0.05, base_cost);
+        int best_j = 0;
+        double tau = base_tau;
+        double surv = 1.0;
+        for (int j = 1; j <= raw_k; ++j) {
+            surv *= p_s;
+            tau += surv;
+            const double rate = tau / est_cost(base_kv + j);
+            if (rate > best_rate * 1.02) {
+                best_rate = rate;
+                best_j = j;
+            }
+        }
+        return best_j;
+    };
     const bool c11_wide_default = [] {
         const char* e = std::getenv("STRATA_HY4_FLASH_WIDE_VERIFY_W32");
         return e == nullptr || std::atoi(e) != 0;
@@ -469,9 +518,20 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const int remaining = req.max_new - (int) produced.size();
         const int eff_max = (offload_verify && req.window == DflyWindow::fixed) ? std::min(hw_k_cap, backoff_cap) : hw_k_cap;
         int cap = std::min(eff_max, remaining - 1);
-        // Plan 3 T2: 0-cost prose backoff — skip proposing entirely while paused and stay on the fast
-        // 1-token CUDA graph (no DflyCapture overhead!), doing one capture resync right before re-probing.
-        const bool t2_paused = have_dfly && offload_verify && kseq.ks.empty() && pause_left > 0;
+        // C3: Trigger one quick 2-step plain AR timing probe on ANY card (including full-resident!)
+        // ONLY when acceptance is genuinely weak (< 0.30 full-resident, < 0.45 offload) so healthy
+        // DFly runs never pay probe/resync overhead while losing prose runs pause automatically.
+        const bool probe_needed = offload_verify
+            ? (round_index >= 6 && ema_accept < 0.45 && remaining >= 12)
+            : (round_index >= 8 && ema_accept < 0.30 && remaining >= 16);
+        if (have_dfly && !plain_probe_done && plain_ar_samples == 0 && kseq.ks.empty() && kvseq.ks.empty() &&
+            pause_left == 0 && probe_needed) {
+            plain_probe_done = true;
+            pause_left = 2; // step 1: pure plain AR timing; step 2: resync capture
+        }
+        // Plan 3 T2 + C3: 0-cost prose backoff on EVERY card — skip proposing while paused and stay on
+        // the fast 1-token path (no DflyCapture overhead!), doing one capture resync right before re-probing.
+        const bool t2_paused = have_dfly && kseq.ks.empty() && kvseq.ks.empty() && pause_left > 0;
         if (t2_paused) {
             cap = 0;
             --pause_left;
@@ -542,51 +602,51 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (dfly_k > 0 && !kvseq.ks.empty()) kv = std::min(dfly_k, kvseq.at(round_index));
         else if (dfly_k > 0 && req.window == DflyWindow::confidence) {
             kv = gate.choose(conf, dfly_k);
-            if (offload_verify && kv == 0 && ++low_streak >= 6) {
+            if (kv == 0 && ++low_streak >= 6) {
                 pause_left = pause_len;
-                pause_len = std::min(pause_len * 2, 32);
+                pause_len = std::min(pause_len * 2, 48);
                 low_streak = 0;
             } else if (kv > 0) {
                 low_streak = 0;
             }
         }
-        // Plan 2 E2-E4: Zero-VRAM SuffixLookupDrafter (standalone OR chained after DFly via propose_after).
+        // Plan 2 E2-E4 + C6: Zero-VRAM SuffixLookupDrafter with match-length cost pricing
+        // (standalone OR chained after DFly via propose_after).
         if (!suffix_bypass && use_suffix && kseq.ks.empty() && remaining > 1) {
             int max_total = std::min(remaining - 1, have_dfly ? std::max(DflyDrafter::kMaxK, copy_max) : copy_max);
             if (ssd_active) max_total = std::min(max_total, 2);
             if (kv == 0) {
-                // Standalone zero-VRAM 128K Suffix-SAM proposal (or DFly paused/gated to 0!).
-                // When DFly is active, require a strong verbatim match (>= 8 tokens) so short trigram hits
-                // in novel prose never override DFly's confidence gate or inflate offload verify windows.
                 g_sam128k_queries.fetch_add(1, std::memory_order_relaxed);
                 const int got = rt.suffix.propose(max_total, draft);
                 const int mlen = rt.suffix.last_match();
-                if (got > 0 && (!have_dfly || mlen >= 8)) {
-                    g_sam128k_hits.fetch_add(1, std::memory_order_relaxed);
-                    int legal = got;
-                    if (have_dfly && offload_verify && mlen < 16)
+                const SuffixSource ssrc = rt.suffix.last_source();
+                const bool structured_src = (ssrc == SuffixSource::Numeric || ssrc == SuffixSource::LineCodeShadow ||
+                                             ssrc == SuffixSource::JsonShadow || ssrc == SuffixSource::DiffShadow);
+                if (got > 0 && (!have_dfly || mlen >= 6 || structured_src)) {
+                    int legal = price_suffix_k(mlen, got, 0, ssrc);
+                    if (have_dfly && offload_verify && mlen < 16 && !structured_src)
                         legal = std::min(legal, DflyDrafter::kMaxK);
-                    // Enforce indexer engagement boundary across the first chunk.
                     while (legal > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
                                         indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a,
                                                      std::min(legal, DflyDrafter::kMaxK) + 1).engaged)
                         --legal;
-                    suffix_k = legal;
+                    if (legal > 0) {
+                        g_sam128k_hits.fetch_add(1, std::memory_order_relaxed);
+                        suffix_k = legal;
+                    }
                 }
             } else if (kv < max_total) {
-                // Chain 128K Suffix-SAM continuation right after DFly2.1's chosen prefix (E2).
-                // Require mlen >= 8 to eliminate false-positive 4-gram chaining on novel prose while
-                // preserving long-context / code verbatim copy bursts; on partial-VRAM offload, stay
-                // inside the single 8-row GPU verify window unless mlen >= 16.
                 g_sam128k_queries.fetch_add(1, std::memory_order_relaxed);
                 int mlen = 0;
                 const int got = rt.suffix.propose_after(draft, kv, max_total - kv, draft + kv, &mlen);
                 if (got > 0 && mlen >= 8) {
-                    g_sam128k_hits.fetch_add(1, std::memory_order_relaxed);
-                    int take = got;
+                    int take = price_suffix_k(mlen, got, kv, SuffixSource::SamRaw);
                     if (offload_verify && mlen < 16)
                         take = std::min(take, std::max(0, DflyDrafter::kMaxK - kv));
-                    suffix_k = take;
+                    if (take > 0) {
+                        g_sam128k_hits.fetch_add(1, std::memory_order_relaxed);
+                        suffix_k = take;
+                    }
                 }
             }
         }
@@ -670,7 +730,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             }
 #endif
             co.dfly = want_capture ? &rt.win : nullptr;
-            co.speculative = offload_verify && (w > 1 || want_capture);
+            co.speculative = (offload_verify && (w > 1 || want_capture)) || (!want_capture && w > 1);
             co.decode_equivalent = (offload_verify && (w > 1 || want_capture)) || is_wide_chunk;
             co.exact_columns = (w > 1) || want_capture;
             co.wide_verify = is_wide_chunk;
@@ -836,6 +896,45 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             const double verify_only_ms = std::max(0.01, round_ms - propose_ms);
             rt.cost_learner.add(cbucket, std::max(1, kv + 1), verify_only_ms, busy_age_s);
             g_cost_learner_rounds.fetch_add(1, std::memory_order_relaxed);
+        }
+        // C3: Measure genuine plain AR decode ms/tok (with outlier clamping) whenever we ran a
+        // zero-capture 1-token step, and feed it as kv=0 baseline into rt.verify_costs!
+        if (total_drafts == 0 && skip_capture && round_verify_ms > 0.0) {
+            if (plain_ar_samples == 0) {
+                plain_ar_ms_ema = round_verify_ms;
+            } else if (round_verify_ms < 0.5 * plain_ar_ms_ema && plain_ar_samples <= 4) {
+                plain_ar_ms_ema = round_verify_ms; // snap down past cold-I/O outlier
+            } else {
+                const double clamped = std::clamp(round_verify_ms, 0.67 * plain_ar_ms_ema, 1.50 * plain_ar_ms_ema);
+                plain_ar_ms_ema += (clamped > plain_ar_ms_ema ? 0.05 : 0.20) * (clamped - plain_ar_ms_ema);
+            }
+            ++plain_ar_samples;
+            rt.verify_costs.observe(gcfg.costs, 0, plain_ar_ms_ema);
+        }
+        if (have_dfly && kv > 0 && round_ms > 0.0) {
+            const double inst_rate = static_cast<double>(m) / round_ms;
+            if (dfly_rate_samples == 0) {
+                dfly_rate_ema = inst_rate;
+            } else {
+                const double clamped_r = std::clamp(inst_rate, 0.50 * dfly_rate_ema, 2.00 * dfly_rate_ema);
+                dfly_rate_ema = 0.85 * dfly_rate_ema + 0.15 * clamped_r;
+            }
+            ++dfly_rate_samples;
+            // C3: On EVERY card (full-resident & offload), pause DFly whenever measured tok/ms trails
+            // measured plain AR tok/ms by >3%!
+            if (plain_ar_ms_ema > 0.0 && dfly_rate_samples >= 6 && kseq.ks.empty() && kvseq.ks.empty()) {
+                const double plain_rate = 1.0 / plain_ar_ms_ema;
+                if (dfly_rate_ema < 0.97 * plain_rate) {
+                    if (++slow_streak >= 3) {
+                        pause_left = pause_len;
+                        pause_len = std::min(pause_len * 2, 48);
+                        slow_streak = 0;
+                    }
+                } else {
+                    slow_streak = 0;
+                    if (dfly_rate_ema >= 1.03 * plain_rate) pause_len = 16;
+                }
+            }
         }
         // Only a round that ran what the confidence window chose teaches it (using pre-round think state).
         if (have_dfly && req.window == DflyWindow::confidence && dfly_k > 0 && !fell_back &&

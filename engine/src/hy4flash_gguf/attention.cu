@@ -4039,9 +4039,13 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
         batched = true;
     }
     if (!batched && w.sm120_overlap != nullptr && n_tok == 1 && w.sm120_overlap_layer >= 0) {
-        own::quantize_act(routed_in, w_xq, expert_dim, 1, stream);
-        if (w.sm120_overlap->layer(stream, w.sm120_overlap_layer, logits, w_xq, latent)) {
-            batched = true;
+        // D15: Guard w_xq (null when !windowed); fall back to q8 scratch when w_xq is null.
+        void* sm120_xq = w_xq != nullptr ? w_xq : q8;
+        if (sm120_xq != nullptr) {
+            own::quantize_act(routed_in, sm120_xq, expert_dim, 1, stream);
+            if (w.sm120_overlap->layer(stream, w.sm120_overlap_layer, logits, sm120_xq, latent)) {
+                batched = true;
+            }
         }
     }
     if(windowed) {

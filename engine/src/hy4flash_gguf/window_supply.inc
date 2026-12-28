@@ -555,7 +555,7 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
     window_exec.active.store(true);
     if (group_id == 0) t1_join(false);
     const auto branch_t0 = std::chrono::steady_clock::now();
-    double pcie_ms = 0;
+    double pcie_ms = 0, ssd_wait_ms = 0;
     static const bool trace = std::getenv("HY4_FLASH_WINDOW_TRACE") != nullptr;
     if (trace) std::fprintf(stderr, "WINDOW request layer=%d grp=%d epoch=%u\n", a.block, group_id, epoch);
     if (epoch != served_ref.load() + 1 || !epoch) { window_fail("invalid epoch"); return true; }
@@ -787,11 +787,14 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
                         if (jobs[first + i].outgoing_key >= 0) {
                             ssd_stage_evict(jobs[first + i].outgoing_key, a.pool, jobs[first + i].slot);
                         }
+                        const auto ssd_t0 = std::chrono::steady_clock::now();
                         if (!ssd_store->wait_item(lh, i)) {
                             ssd_store->release_layer(lh);
                             window_fail("SSD direct-IO read failed in window_loop");
                             return true;
                         }
+                        ssd_wait_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - ssd_t0).count();
                         for (int r = 0; r < 3; ++r) {
                             const uint8_t* src = ssd_store->plane_ptr(lh, i, r);
                             void* dma_src = window_exec.staging ? stage(i, r) : const_cast<uint8_t*>(src);
@@ -930,14 +933,23 @@ bool serve_window_group(WindowLayer& a, WindowMailbox& m, std::atomic<uint32_t>&
     if (cpu && cpu_split == CpuSplit::Auto && (window_exec.stagger_mid == 0 || group_id == 1)) {
         const double k = window_exec.cycles_per_ms > 0 ? window_exec.cycles_per_ms : 1.0;
         const double pcie_stall = double(m.stall[0]) / k, cpu_stall = double(m.stall[1]) / k;
+        // D7: Sample TRUE symmetric measured CPU & PCIe working times (excluding SSD wait!) normalized by
+        // actual expert bytes (2.0 MiB nominal) while keeping (cpu_count, jobs.size()) in the exact
+        // expert-count units PcieModel::pick() queries!
+        const double cpu_work_ms = cpu_count > 0 ? cpu->cpu_ms.load(std::memory_order_relaxed) : 0.0;
+        const double pcie_work_ms = std::max(0.0, pcie_ms - ssd_wait_ms);
+        const double exp_bytes = static_cast<double>(a.stride[0] + a.stride[1] + a.stride[2]);
+        const double byte_scale = exp_bytes > 0.0 ? std::clamp(exp_bytes / double(2u << 20), 0.25, 4.0) : 1.0;
         cpu->cost.on = true;
-        cpu->cost.sample(cpu_count, (int)jobs.size(), cpu_stall, pcie_stall);
-        cpu->pcie_total += pcie_ms;
+        if (!planned_ssd && ssd_wait_ms <= 0.05) {
+            cpu->cost.sample(cpu_count, (int)jobs.size(), cpu_work_ms / byte_scale, pcie_work_ms / byte_scale);
+        }
+        cpu->pcie_total += pcie_work_ms;
         cpu->cpu_stall += cpu_stall;
         cpu->pcie_stall += pcie_stall;
         if (++cpu->fits % 64 == 0) { cpu->cost.solve(); ++cpu->solves; }
         // Plan 3 T3 runtime guard telemetry: compare RAM/CPU branch ms against GPU compute ms.
-        const double ram_ms = std::max(pcie_ms, cpu->cpu_ms.load(std::memory_order_relaxed));
+        const double ram_ms = std::max(pcie_work_ms, cpu_work_ms);
         const double layer_wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - branch_t0).count();
         const double gpu_ms = std::max(0.05, layer_wall - std::max(pcie_stall, cpu_stall));
         if (window_exec.stagger_samples == 0) {

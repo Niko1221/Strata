@@ -2235,24 +2235,35 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
                 else
                     sel_rows_k<<<w, kThreads, 0, s>>>(ctx.sel[(std::size_t) i], ctx.n_sel, a, w, d_sel);
             }
+            // C5: On 12/16 GB --kv-resident cards, use kv_cache_active_ptrs() so drafter attention reads
+            // the resident GPU VRAM KV window instead of crossing PCIe to pinned host RAM!
+            const void* active_kv = cache->kv_cmpr[(std::size_t) blk];
+            const void* active_pe = cache->k_pe[(std::size_t) blk];
+            int active_kv_stride = eff_kv_stride;
+            if (cache->resident_streaming) {
+                int tmp_stride = active_kv_stride;
+                kv_cache_active_ptrs(*cache, blk, a + w, active_kv, active_pe, tmp_stride);
+                active_kv_stride = clamp_e0 ? std::min(dense_cap, tmp_stride) : tmp_stride;
+            }
+            const int active_eff_n_kv = device_params ? active_kv_stride : (a + w);
             const int width = ctx.engaged ? ctx.n_sel + w : 0;
             if (pq_ok) {
                 mla_absorb(pj.q, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head, w, absorbed, abs_sc, s, &pq);
-                mla_attention(absorbed, pj.q_pe, cache->kv_cmpr[(std::size_t) blk], cache->k_pe[(std::size_t) blk],
+                mla_attention(absorbed, pj.q_pe, active_kv, active_pe,
                               kv_format(*cache), (const float*) L[L_SINKS].p, L[L_V_B].p, L[L_V_B].type, kv_lora,
-                              n_rot, v_head, n_head, w, eff_n_kv, d_pos, d_kv_pos,
-                              /*causal_window=*/0, kq_scale, kqv, att_sc, s, eff_kv_stride, nullptr,
+                              n_rot, v_head, n_head, w, active_eff_n_kv, d_pos, d_kv_pos,
+                              /*causal_window=*/0, kq_scale, kqv, att_sc, s, active_kv_stride, nullptr,
                               ctx.engaged ? d_sel : nullptr, width, max_sel, &pq);
             } else
             for (int j = 0; j < w; ++j) {
                 float* abs_j = absorbed + (std::size_t) j * kv_lora * n_head;
                 mla_absorb(pj.q + (std::size_t) j * qk * n_head, L[L_K_B].p, L[L_K_B].type, qk, nope, kv_lora, n_head,
                            1, abs_j, abs_sc, s);
-                mla_attention(abs_j, pj.q_pe + (std::size_t) j * n_rot * n_head, cache->kv_cmpr[(std::size_t) blk],
-                              cache->k_pe[(std::size_t) blk], kv_format(*cache), (const float*) L[L_SINKS].p,
+                mla_attention(abs_j, pj.q_pe + (std::size_t) j * n_rot * n_head, active_kv,
+                              active_pe, kv_format(*cache), (const float*) L[L_SINKS].p,
                               L[L_V_B].p, L[L_V_B].type, kv_lora, n_rot, v_head, n_head, 1, a + j + 1, d_pos + j,
                               d_kv_pos, /*causal_window=*/0, kq_scale, kqv + (std::size_t) j * v_head * n_head,
-                              att_sc, s, eff_kv_stride, nullptr,
+                              att_sc, s, active_kv_stride, nullptr,
                               ctx.engaged ? d_sel + (std::size_t) j * width : nullptr, width, max_sel);
             }
             mla_output(kqv, u, L[L_GATE].p, L[L_GATE].type, L[L_WO].p, L[L_WO].type, (const float*) L[L_POST_NORM].p, n,
@@ -2304,7 +2315,9 @@ DflyResult DflyDrafter::Impl::run(int32_t anchor, int a, const DflyContext& ctx,
     const int s_idx = can_shortlist ? 1 : 0;
     if (want_graph) {
         DraftGraph& dg = graphs[k][ctx.engaged ? 1 : 0][s_idx];
-        const int need_sel = ctx.engaged ? ctx.n_sel : (clamp_e0 ? -2 : 0);
+        const bool kv_res_vram = cache->resident_streaming && (a + w <= cache->resident_cells);
+        const int base_sel = ctx.engaged ? ctx.n_sel : (clamp_e0 ? -2 : 0);
+        const int need_sel = kv_res_vram ? (base_sel + 1000000) : base_sel;
         if (dg.exec != nullptr && dg.n_sel != need_sel) {
             cudaGraphExecDestroy(dg.exec);
             dg.exec = nullptr;

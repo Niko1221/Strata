@@ -2531,10 +2531,12 @@ int run_impl(int argc, char** argv) {
                 return 2;
             }
         }
-    } else if (flag_value(argc, argv, "--draft-model") != nullptr || flag_value(argc, argv, "--draft-max") != nullptr ||
-               has_flag(argc, argv, "--draft-window")) {
-        std::fprintf(stderr, "\nhy4_flash: --draft-model / --draft-max / --draft-window need --draft dfly|dfly2.1|suffix|dfly+suffix\n");
+    // C10: Do not exit with rc=2 when --draft-window is passed without --draft; log warning and continue!
+    } else if (flag_value(argc, argv, "--draft-model") != nullptr || flag_value(argc, argv, "--draft-max") != nullptr) {
+        std::fprintf(stderr, "\nhy4_flash: --draft-model / --draft-max need --draft dfly|dfly2.1|suffix|dfly+suffix\n");
         return 2;
+    } else if (has_flag(argc, argv, "--draft-window")) {
+        std::fprintf(stderr, "hy4_flash: WARNING: --draft-window ignored because drafting is off\n");
     }
     // Plan 2 E4: optional OpenAI `prediction` token sequence for suffix seeding.
     std::vector<int32_t> prediction_tokens;
@@ -2753,6 +2755,8 @@ int run_impl(int argc, char** argv) {
                 }
                 std::string rerr;
                 (void) dfly_abort_reset(dense, cache, rerr);
+                // D4: Pre-warm hot/initial expert pool slots before READY (0% -> seeded cache, bounded <=250 ms).
+                forward_prewarm_expert_pool(dense, g, fo);
                 const double wu_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_wu0).count();
                 std::fprintf(stderr, "HY4_FLASH_PRE_READY_WARMUP ok=1 ms=%.1f chunk=%d drafter=%d\n",
