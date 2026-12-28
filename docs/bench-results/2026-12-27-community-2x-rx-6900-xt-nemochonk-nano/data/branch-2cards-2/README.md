@@ -1,6 +1,6 @@
 # Strata standard benchmark: AMD Radeon RX 6900 XT
 
-Protocol `strata-qwen38-thinking-v1-draft.1` (draft), run `20261227T072828Z-e0fd6135`, started 2026-12-27T07:28:28Z. **Status: nonconforming.**
+Protocol `strata-qwen38-thinking-v1-draft.1` (draft), run `20261228T204727Z-c174d5ec`, started 2026-12-28T20:47:27Z. **Status: nonconforming.**
 
 Written by `strata bench run`. The machine-readable result is [results.json](results.json); every request, its raw usage and timings and the client event offsets are in [outputs.jsonl](outputs.jsonl).
 
@@ -29,15 +29,15 @@ This run is not a complete standard result:
 
 ## Method
 
-The frozen requests of `bench/prompts/standard-v1` (corpus `e75eff8b9feea04f...`) were sent over loopback HTTP, streaming, one at a time, in this order: 1 warm-up (excluded), 3 repetitions of the short, 4K and 16K prompts, and the twelve sanity checks. Prompt and decode speed are the engine's own `timings`; time to first token is the client's monotonic clock from dispatch to the first nonempty reasoning, answer or tool-call delta. No request was retried. Time after the model loaded: 2 min 5 s.
+The frozen requests of `bench/prompts/standard-v1` (corpus `e75eff8b9feea04f...`) were sent over loopback HTTP, streaming, one at a time, in this order: 1 warm-up (excluded), 3 repetitions of the short, 4K and 16K prompts, and the twelve sanity checks. Prompt and decode speed are the engine's own `timings`; time to first token is the client's monotonic clock from dispatch to the first nonempty reasoning, answer or tool-call delta. No request was retried. Time after the model loaded: 1 min 29 s.
 
 ## Results
 
 | Case | Prompt tok/s | Decode tok/s | TTFT s | First answer s | Total s | Capped |
 | --- | --- | --- | --- | --- | --- | --- |
-| short | n/a | 67.9 (67.8-67.9) n=3 | 0.27 (0.17-0.27) n=3 | not measured | 7.8 (7.7-7.8) n=3 | 3/3 |
-| prompt-4k | 1594.7 (1592.8-1595.2) n=3 | 64.3 (64.3-64.4) n=3 | 1.91 (1.91-1.92) n=3 | not measured | 9.9 (9.9-9.9) n=3 | 3/3 |
-| prompt-16k | 2356.8 (2355.3-2363.0) n=3 | 63.8 (63.8-63.9) n=3 | 5.16 (5.14-5.16) n=3 | not measured | 13.2 (13.2-13.2) n=3 | 3/3 |
+| short | n/a | 104.4 (104.1-106.4) n=3 | 0.26 (0.17-0.26) n=3 | not measured | 5.1 (5.1-5.2) n=3 | 3/3 |
+| prompt-4k | 2069.3 (2069.0-2077.9) n=3 | 96.2 (95.9-96.7) n=3 | 1.48 (1.47-1.49) n=3 | not measured | 6.8 (6.8-6.8) n=3 | 3/3 |
+| prompt-16k | 2897.1 (2879.2-2900.1) n=3 | 93.0 (90.6-94.4) n=3 | 4.21 (4.20-4.23) n=3 | not measured | 9.7 (9.6-9.9) n=3 | 3/3 |
 
 Cells are median (min-max) n=samples. Short is a prompt of about 80 tokens: its prompt rate is dominated by the fixed cost of a request, so it is not shown; read prompt speed from prompt-4k and prompt-16k. Capped = requests that reached the 512-token cap, reasoning and answer together. A capped request's total time is the time to the cap, not to an answer, and it has no first-answer time when it was still reasoning.
 
