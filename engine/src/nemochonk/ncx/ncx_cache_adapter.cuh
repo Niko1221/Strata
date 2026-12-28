@@ -116,7 +116,7 @@ public:
             auto& p = *v.state;
             p.ckpts.reserve(cks.size() + 1);
             const auto images = p.imgs; // ncx_park_save assigns p.imgs
-            ncx_park_save(e, p, live, images, cks, kv);
+            ncx_park_save(e, p, live, images, cks, kv, v.mapped);
             p.prompt_len = live_prompt_len > 0 && live_prompt_len <= p.saved_len ? live_prompt_len : p.saved_len;
             return true;
         };
@@ -131,7 +131,7 @@ public:
                 blob += gdp;
             }
             for (const auto& c : resumed)
-                if (c.toks.size() == v.matched) restored = ncx_park_restore(e, *v.state, c, restored_bytes, kv);
+                if (c.toks.size() == v.matched) restored = ncx_park_restore(e, *v.state, c, restored_bytes, kv, v.mapped);
         };
         strata::core::SessionFileIdentity identity;
         identity.model = std::hash<std::string>{}(e.pack.path) ^ e.pack.size;
