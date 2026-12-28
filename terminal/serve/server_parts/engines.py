@@ -406,6 +406,7 @@ def conversation_slots(engine) -> int | None:
 def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) -> dict:
     """#596: the Monitor's Conversation cache card: the parked conversations (the engine's opt-in
     --conversation-cache-mib: budget, slots, what its log says) and how much of the prompts the cache gave back."""
+    clean_parked = {k: v for k, v in parked.items() if not k.startswith("_")}
     mib = info.get("conversation_cache_mib")
     if not (isinstance(mib, int) and mib > 0):
         # strata-inkling's own budget (--slot-cache-mib, INFO slot_cache_mib; 0 when the load cannot park): the same card
@@ -415,9 +416,19 @@ def conversation_cache_view(info: dict, hist: list, totals: dict, parked: dict) 
             slot_mib = 0
         if slot_mib > 0:
             mib = slot_mib
+    if not (isinstance(mib, int) and mib > 0):
+        # #10571: strata-nemochonk logs its budget & slots on stderr even before/without INFO fields.
+        log_mib = parked.get("_log_budget_mib")
+        if isinstance(log_mib, int) and log_mib > 0:
+            mib = log_mib
+    slots = info.get("conversation_cache_slots")
+    if not isinstance(slots, int):
+        log_slots = parked.get("_log_slots")
+        if isinstance(log_slots, int):
+            slots = log_slots
     last = hist[-1] if hist else None
-    return {"enabled": (isinstance(mib, int) and mib > 0) or bool(parked.get("disk_on")), "budget_mib": mib if isinstance(mib, int) else None,
-            "slots": info.get("conversation_cache_slots"), **parked,
+    return {"enabled": (isinstance(mib, int) and mib > 0) or bool(clean_parked.get("disk_on")), "budget_mib": mib if isinstance(mib, int) else None,
+            "slots": slots, **clean_parked,
             "requests": len(hist), "requests_reused": sum(1 for r in hist if (r.get("reused") or 0) > 0),
             "reused_tokens": totals.get("reused", 0), "prompt_tokens": totals.get("prompt_tokens", 0),
             "last_reused": last.get("reused") if last else None,
@@ -735,10 +746,20 @@ def card_roles_lines(cfg: dict) -> list[str]:
 
 
 def engine_binary(exe: str, cfg: dict | None = None) -> str:
-    """The file that holds the engine's own option strings, for a feature check that reads it.  The Intel launcher
-    (engine/sycl/serve/strata-sycl.sh) is a shell script that runs its repo's STRATA_SYCL_BIN (default build-sycl-aot/strata)
-    from the checkout root, so the check reads that binary, not the script.  Any other `exe` is the engine itself."""
-    p = Path(exe)
+    """The file that holds the engine's own option strings, for a feature check that reads it.  A component reference
+    (`component:...`) is expanded to its installed executable path (#11095) so feature probes (`engine_has_text`) read
+    the real binary.  The Intel launcher (engine/sycl/serve/strata-sycl.sh) is a shell script that runs its repo's
+    STRATA_SYCL_BIN (default build-sycl-aot/strata) from the checkout root, so the check reads that binary, not the
+    script.  Any other `exe` is the engine itself."""
+    text = str(exe or "")
+    if engine_component.is_reference(text):
+        try:
+            resolved = engine_component.expand(text, cfg, full=False)
+            if resolved:
+                text = str(resolved)
+        except Exception:                                  # noqa: BLE001 - unresolved component falls back cleanly
+            pass
+    p = Path(text)
     if p.name == "strata-sycl.sh":
         rel = ((cfg or {}).get("env") or {}).get("STRATA_SYCL_BIN") or os.environ.get("STRATA_SYCL_BIN") \
             or "build-sycl-aot/strata"
@@ -749,7 +770,7 @@ def engine_binary(exe: str, cfg: dict | None = None) -> str:
                 b = parents[idx] / rel
                 if b.is_file():
                     return str(b)
-    return exe
+    return text
 
 
 def engine_silence_s(cfg: dict) -> float:
@@ -800,7 +821,7 @@ def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
     --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665).
     NemoChonk (ncx) never uses --layer-split (#10329)."""
-    if str(cfg.get("arch") or "").lower() == "nemochonk":
+    if str(cfg.get("arch") or "").lower() in ("nemochonk", "muse-glimmer"):
         return False
     return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
 
@@ -863,8 +884,8 @@ def parallel_args(cfg: dict, args: list[str], *, components=None, ram_gb: float 
         if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
             args[args.index("--batch") + 1] = str(min(n, SPLIT_MAX_LANES))
         return []
-    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text"):
-        # Inkling-2-Mini supports native 1..64 continuous batching (`--parallel 1|4|8|32|64`)!
+    if cfg.get("arch") in ("inkling2_loop", "inkling2", "inkling2_loop_text", "muse-glimmer"):
+        # Inkling-2-Mini and Muse-Glimmer support native 1..64 continuous batching (`--parallel 1..64`).
         if "--parallel" in args or "--batch" in args or "--slots" in args:
             return []
         n = cfg.get("parallel")

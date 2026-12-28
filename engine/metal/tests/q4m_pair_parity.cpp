@@ -61,6 +61,8 @@ int main() {
         }
         auto weights = cx.alloc(bytes.size());
         std::memcpy(weights.ptr, bytes.data(), bytes.size());
+        cx.keep_resident(weights, true);
+        for (int e = 0; e < E; ++e) experts[e].off = cx.gpu_address(weights, size_t(experts[e].off));
         const Args args{0, K, N, FF, T, sxd};
         mtl::Dispatch pl;
         pl.p = &plan;
@@ -117,6 +119,7 @@ int main() {
             return true;
         };
         if (!compare(gout, gpair) || !compare(y, ypair)) return 1;
+        cx.keep_resident(weights, false);
         cx.free(weights);
     }
     std::printf("Q4M expert pair parity: maximum normalized error %.8g\n", worst);

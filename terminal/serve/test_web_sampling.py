@@ -48,10 +48,9 @@ class WebSampling(unittest.TestCase):
         return r["body"], r["shared"]
 
     def test_untouched_sends_nothing(self):
-        for t in (1.0, 0.6):                       # the shown default, and the old stored default
-            body, shared = self.sampling(temperature=t)
-            self.assertEqual(body, {})
-            self.assertEqual(shared, {"reasoning_effort": "high"})
+        body, shared = self.sampling(temperature=1.0)
+        self.assertEqual(body, {})
+        self.assertEqual(shared, {"reasoning_effort": "high"})
 
     def test_changed_values_are_sent_whole(self):
         body, shared = self.sampling(temperature=0.3)
@@ -61,6 +60,8 @@ class WebSampling(unittest.TestCase):
         self.assertEqual(body, {"temperature": 1.0, "top_p": 0.95, "top_k": 40})
         body, _ = self.sampling(temperature=0.6, top_p=0.9)
         self.assertEqual(body["temperature"], 0.6)
+        body, _ = self.sampling(temperature=0.6)  # explicit user choice of 0.6 is preserved
+        self.assertEqual(body, {"temperature": 0.6, "top_p": 0.95, "top_k": 20})
 
     def test_zero_is_greedy(self):
         body, shared = self.sampling(temperature=0)
@@ -69,7 +70,8 @@ class WebSampling(unittest.TestCase):
 
     def test_the_old_default_is_shown_as_the_new_one(self):
         src = APP.read_text(encoding="utf-8")
-        self.assertRegex(src, r"if \(samplingUntouched\(settings\)\) settings\.temperature = DEFAULTS\.temperature;")
+        self.assertIn("OLD_DEFAULT_TEMPERATURE = 0.6", src)
+        self.assertRegex(src, r"if \(!settings\.samplingVersion && \+settings\.temperature === OLD_DEFAULT_TEMPERATURE")
         self.assertIsNone(re.search(r"temperature: 0\.6", src))
 
 

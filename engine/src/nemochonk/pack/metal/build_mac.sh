@@ -39,7 +39,7 @@ for src in \
     base="$(basename "$src" .c)"
     obj="$OBJ_DIR/zstd/${base}.o"
     if [ ! -f "$obj" ] || [ "$src" -nt "$obj" ]; then
-        clang -O3 -DZSTD_DISABLE_ASM=1 -DXXH_NAMESPACE=ZSTD_ \
+        clang -mcpu=apple-m1 -O3 -DZSTD_DISABLE_ASM=1 -DXXH_NAMESPACE=ZSTD_ \
             -I"$ZSTD_DIR" -I"$ZSTD_DIR/common" -I"$ZSTD_DIR/decompress" \
             -c "$src" -o "$obj"
     fi
@@ -48,14 +48,14 @@ done
 # pack reader (single-file / multi-part .strata v1.2 / v3.1, manifest, expert directory)
 READER_OBJ="$OBJ_DIR/nemochonk_file.o"
 if [ ! -f "$READER_OBJ" ] || [ "$NC_SRC/nemochonk_file.cpp" -nt "$READER_OBJ" ]; then
-    clang++ -std=c++20 -O2 -I"$ENGINE_ROOT/include" -I"$ZSTD_DIR" -c "$NC_SRC/nemochonk_file.cpp" -o "$READER_OBJ"
+    clang++ -mcpu=apple-m1 -std=c++20 -O2 -I"$ENGINE_ROOT/include" -I"$ZSTD_DIR" -c "$NC_SRC/nemochonk_file.cpp" -o "$READER_OBJ"
 fi
 
 # Metal library
 xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math ${NC_METAL_FLAGS:-} -c "$SCRIPT_DIR/nc_kernels.metal" -o "$OBJ_DIR/nc_kernels.air"
 xcrun -sdk macosx metallib "$OBJ_DIR/nc_kernels.air" -o "$OUT_DIR/nc_kernels.metallib"
 
-clang++ -std=c++20 -O2 -fobjc-arc -x objective-c++ \
+clang++ -mcpu=apple-m1 -std=c++20 -O2 -fobjc-arc -x objective-c++ \
     -Wno-deprecated-declarations \
     -DNEMOCHONK_VERSION="\"$NC_VER\"" \
     -I"$ENGINE_ROOT/include" -I"$SCRIPT_DIR" -I"$ZSTD_DIR" \

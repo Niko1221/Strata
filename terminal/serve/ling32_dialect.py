@@ -22,14 +22,16 @@ so the reply starts inside the reasoning (the parser starts in "reasoning"); OFF
 """
 from __future__ import annotations
 
+THINK, THINK_END = "<think>", "</think>"
 CALL, CALL_END = "<tool_call>", "</tool_call>"
 KEY, KEY_END = "<arg_key>", "</arg_key>"
 VAL, VAL_END = "<arg_value>", "</arg_value>"
 
 #: the tags each state looks for (anything else is text; a `<` in a value is part of the value)
 _TAGS = {
-    "text": (CALL,),
-    "name": (KEY, CALL_END),
+    "think": (THINK_END,),
+    "text": (THINK, CALL),
+    "name": (KEY, CALL_END, CALL, THINK),
     "key": (KEY_END,),
     "afterkey": (VAL,),
     "value": (VAL_END,),
@@ -41,8 +43,8 @@ _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 class Ling32Dialect:
     """Stateful: one per reply."""
 
-    def __init__(self):
-        self.state = "text"
+    def __init__(self, *, thinking: bool = False):
+        self.state = "think" if thinking else "text"
         self.buf = ""
         self.name = ""
         self.acc = ""
@@ -96,7 +98,7 @@ class Ling32Dialect:
     def _text(self, chunk: str, out: list) -> None:
         if not chunk:
             return
-        if self.state in ("text", "value"):
+        if self.state in ("think", "text", "value"):
             out.append(chunk)
         elif self.state in ("name", "key"):
             self.acc += chunk
@@ -104,10 +106,27 @@ class Ling32Dialect:
 
     def _tag(self, tag: str, out: list) -> None:
         s = self.state
-        if s == "text":
-            if tag == CALL:
+        if s == "think":
+            if tag == THINK_END:
+                out.append(THINK_END)
+                self.state = "text"
+        elif s == "text":
+            if tag == THINK:
+                out.append(THINK)
+                self.state = "think"
+            elif tag == CALL:
                 self.state, self.acc, self.name, self.opened = "name", "", "", False
         elif s == "name":
+            if tag == CALL:
+                # #10639: bare `<tool_call>` mentioned in prose before a real `<tool_call>`: keep earlier prose as text
+                out.append(CALL + self.acc)
+                self.acc = ""
+                return
+            if tag == THINK:
+                out.append(CALL + self.acc + THINK)
+                self.acc = ""
+                self.state = "think"
+                return
             self.name, self.acc = self.acc, ""
             out.append(self._open())
             if tag == KEY:

@@ -386,12 +386,12 @@ test('the Models page sends a plain Load, not the installer, when the only gap i
   const { build } = await import('esbuild');
   const built = await build({ stdin: { contents: "export * from './src/lib/native-catalog';", resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'node', loader: { '.json': 'json' } });
   const { fetchesPictures, PICTURE_FETCH_FAMILIES } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`);
-  for (const family of ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
+  for (const family of ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'glimmer', 'deepseek41', 'qwen4-35b-a3b']) assert.equal(fetchesPictures({ sourceFamily: family }, true), true, family);
   for (const family of ['nvfp4', 'qwen36', undefined]) assert.equal(fetchesPictures({ sourceFamily: family }, true), false, `${family} keeps the installer`);
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, false), false, 'a source checkout has no Control to fetch them');
   assert.equal(fetchesPictures({ sourceFamily: 'qwen' }, undefined), false);
   assert.equal(fetchesPictures(undefined, true), false);
-  assert.deepEqual(PICTURE_FETCH_FAMILIES.slice().sort(), ['coder', 'gyro', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk', 'qwen', 'qwen4-35b-a3b', 'swift', 'unsloth']);
+  assert.deepEqual(PICTURE_FETCH_FAMILIES.slice().sort(), ['coder', 'deepseek41', 'glimmer', 'gyro', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk', 'qwen', 'qwen4-35b-a3b', 'swift', 'unsloth']);
   const screen = read('../src/components/NativeModels.tsx');
   assert.match(screen, /const picturesByLoad = fetchesPictures\(selectedSize, native\?\.packaged\)/);
   assert.match(screen, /picturesByLoad, isLingSelected, isQ4Selected, q4Own/, 'the page hands the picture-by-Load fact to the load-or-prepare decision (W1-14: src/lib/load-decision.ts)');

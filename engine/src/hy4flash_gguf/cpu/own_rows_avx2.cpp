@@ -8,7 +8,7 @@
 
 namespace strata::hy4_flash::cpu::own_rows {
 const Kernels& avx2_kernels() {
-    static const Kernels k = {Tier::Avx2, "avx2", quant_x86, q4k_rows, q6k_rows, q8_0_rows};
+    static const Kernels k = {Tier::Avx2, "avx2", quant_x86, q4k_rows, q6k_rows, q8_0_rows, q3k_rows, iq2_xxs_rows, iq3_xxs_rows};
     return k;
 }
 }  // namespace strata::hy4_flash::cpu::own_rows

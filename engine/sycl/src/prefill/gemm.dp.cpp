@@ -1231,9 +1231,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
         workload_trace::Scope trace("gemm.native_f16_to_f32", stream_, T, n, K, ldx, ldy, ggml_type);
         const float alpha = 1.0f;
-        ck(DPCT_CHECK_ERROR(gemm_run(*this, *strata::q_of(stream_), handle_, GemmDt::f16, weights, K, X, ldx,
-                                    out, ldy, n, T, K, alpha, beta, ggml_type == 1)),
-           "cublasGemmEx native");
+        // Same oneMKL operand rule as bf16() / f16(): a borrowed prompt buffer can sit past 4 GiB in the
+        // expert-cache arena, where oneMKL misreads the last partial tile (Arc A770). Stage such operands.
+        if (!staged_gemm(*this, *strata::q_of(stream_), handle_, weights, (int) K, X, (int) ldx, GemmDt::f16,
+                         n, T, K, alpha, beta, out, ldy))
+            ck(DPCT_CHECK_ERROR(gemm_run(*this, *strata::q_of(stream_), handle_, GemmDt::f16, weights, K, X, ldx,
+                                        out, ldy, n, T, K, alpha, beta, ggml_type == 1)),
+               "cublasGemmEx native");
     };
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.

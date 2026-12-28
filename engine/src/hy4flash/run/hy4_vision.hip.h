@@ -35,9 +35,9 @@ __global__ void k_patchify(const uint8_t* __restrict__ rgb, __half* __restrict__
     }
 }
 
-// ---- learned position grid (row 0 = unused cls, rows 1.. = 128x128 patch grid, fp16) resampled bilinearly to gh x gw like torch F.interpolate(scale_factor=(gh+0.1)/128, align_corners=False)
+// ---- learned position grid (optional row 0 = unused cls when skip_cls=1, followed by 128x128 patch grid, fp16) resampled bilinearly to gh x gw
 // sy / sx = 1/scale_factor (float, as torch computes it)
-__global__ void k_posemb(const __half* __restrict__ tab, float* __restrict__ out, int gh, int gw, int edge, float sy, float sx, int D) {
+__global__ void k_posemb(const __half* __restrict__ tab, float* __restrict__ out, int gh, int gw, int edge, float sy, float sx, int D, int skip_cls) {
     const int p = blockIdx.x;
     const int y = p / gw, x = p % gw;
     float fy = sy * ((float)y + 0.5f) - 0.5f, fx = sx * ((float)x + 0.5f) - 0.5f;
@@ -48,7 +48,7 @@ __global__ void k_posemb(const __half* __restrict__ tab, float* __restrict__ out
     if (y0 > edge - 1) y0 = edge - 1;
     if (x0 > edge - 1) x0 = edge - 1;
     const float ly = fy - (float)y0, lx = fx - (float)x0;
-    const __half* t = tab + (size_t)D;  // skip the cls row
+    const __half* t = tab + (skip_cls ? (size_t)D : 0u);
     for (int c = threadIdx.x; c < D; c += blockDim.x) {
         const float a = __half2float(t[((size_t)y0 * edge + x0) * D + c]), b = __half2float(t[((size_t)y0 * edge + x1) * D + c]);
         const float cc = __half2float(t[((size_t)y1 * edge + x0) * D + c]), d = __half2float(t[((size_t)y1 * edge + x1) * D + c]);
@@ -601,19 +601,102 @@ struct VisionEncoder {
         return out;
     }
 
-    bool load(const std::string& path, std::string& err, bool force_cpu = false) {
-        if (loaded && (!force_cpu || cpu_mode)) return true;
+    static inline uint16_t f32_to_fp16_safe_cpu(float v) {
+        if (v > 65504.f) v = 65504.f;
+        if (v < -65504.f) v = -65504.f;
+        uint32_t x;
+        std::memcpy(&x, &v, 4);
+        const uint32_t sign = (x >> 16) & 0x8000u;
+        int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = x & 0x007FFFFFu;
+        if (exp <= 0) {
+            if (exp < -10) return (uint16_t)sign;
+            mant |= 0x00800000u;
+            const uint32_t shift = (uint32_t)(14 - exp);
+            return (uint16_t)(sign | ((mant + (1u << (shift - 1))) >> shift));
+        }
+        if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+        return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+    }
+
+    // Policy: CPU (0 VRAM) by default on discrete AMD GPUs < 22 GiB (e.g. 8/12/16/20 GB cards);
+    // GPU by default on >= 22 GiB discrete GPUs (24/32 GB) and UMA APUs (Strix Halo 128 GB).
+    static bool should_use_cpu(VisionMode mode, uint64_t need_bytes = (1024ull << 20)) {
+        if (mode == VisionMode::Cpu) return true;
+        if (mode == VisionMode::Gpu) return false;
+        if (const char* ec = getenv("HY4_VIT_CPU")) return atoi(ec) != 0;
+        const bool is_uma = gpu_is_uma();
+        size_t vfr = 0, vtot = 0;
+        if (hipMemGetInfo(&vfr, &vtot) != hipSuccess) (void)hipGetLastError();
+        if (!is_uma && vtot > 0 && vtot < ((size_t)22 << 30)) return true;
+        if (vfr > 0 && vfr < (size_t)need_bytes + ((size_t)512 << 20)) return true;
+        return false;
+    }
+
+    bool pack_gguf_mmproj_host(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+        const double t0 = now_s();
+        const uint64_t bytes = (vi.sec1_len + 4095) & ~(uint64_t)4095;
+        out.assign((size_t)bytes, 0);
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) { err = "cannot open mmproj GGUF: " + path; return false; }
+        std::vector<uint8_t> raw;
+        for (const auto& kv : vi.T) {
+            const VitTensor& vt = kv.second;
+            raw.resize((size_t)vt.file_bytes);
+#ifdef _WIN32
+            _fseeki64(f, (__int64)vt.file_off, SEEK_SET);
+#else
+            fseeko(f, (off_t)vt.file_off, SEEK_SET);
+#endif
+            if (vt.file_bytes > 0 && fread(raw.data(), 1, (size_t)vt.file_bytes, f) != (size_t)vt.file_bytes) {
+                fclose(f);
+                err = "truncated read of mmproj tensor " + kv.first;
+                return false;
+            }
+            uint8_t* dst = out.data() + vt.off;
+            if (!vt.f16) {
+                // 1D norm / bias / image_newline -> F32
+                const size_t ne = (size_t)(vt.bytes / 4);
+                float* df = reinterpret_cast<float*>(dst);
+                if (vt.gtype == 0) {
+                    std::memcpy(df, raw.data(), (size_t)vt.bytes);
+                } else if (vt.gtype == 30) {
+                    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(raw.data());
+                    for (size_t i = 0; i < ne; ++i) df[i] = gcpu::bf16_to_f32(s16[i]);
+                } else {
+                    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(raw.data());
+                    for (size_t i = 0; i < ne; ++i) df[i] = fp16_to_f32_cpu(s16[i]);
+                }
+            } else {
+                // 2D+ weight / position_embedding -> FP16 (clamped safely for #11196 BF16->FP16 safety)
+                const size_t ne = (size_t)(vt.bytes / 2);
+                uint16_t* dh = reinterpret_cast<uint16_t*>(dst);
+                if (vt.gtype == 1) {
+                    std::memcpy(dh, raw.data(), (size_t)vt.bytes);
+                } else if (vt.gtype == 30) {
+                    const uint16_t* s16 = reinterpret_cast<const uint16_t*>(raw.data());
+                    for (size_t i = 0; i < ne; ++i) dh[i] = f32_to_fp16_safe_cpu(gcpu::bf16_to_f32(s16[i]));
+                } else {
+                    const float* sf = reinterpret_cast<const float*>(raw.data());
+                    for (size_t i = 0; i < ne; ++i) dh[i] = f32_to_fp16_safe_cpu(sf[i]);
+                }
+            }
+        }
+        fclose(f);
+        t_load = now_s() - t0;
+        return true;
+    }
+
+    bool load(const std::string& path, std::string& err, VisionMode vmode = VisionMode::Auto) {
+        const bool want_cpu = should_use_cpu(vmode, (vi.sec1_len > 0 ? vi.sec1_len : (1024ull << 20)));
+        if (loaded && (!want_cpu || cpu_mode) && shard_path == path) return true;
         if (loaded) unload();
         if (!vision_probe(path, vi, err)) return false;
         shard_path = path;
         gelu_tanh_ffn = vi.c.gelu_tanh_ffn;
         if (const char* g = getenv("HY4_VIT_GELU")) gelu_tanh_ffn = std::string(g) != "erf";
         const uint64_t bytes = (vi.sec1_len + 4095) & ~(uint64_t)4095;
-        size_t vfr = 0, vtot = 0;
-        if (hipMemGetInfo(&vfr, &vtot) != hipSuccess) (void)hipGetLastError();
-        const bool env_cpu = getenv("HY4_VIT_CPU") && atoi(getenv("HY4_VIT_CPU")) != 0;
-        const bool low_vram_gpu = (vtot > 0 && vtot < ((size_t)6500 << 20)) || (vfr > 0 && vfr < bytes + ((size_t)384 << 20));
-        bool use_cpu = force_cpu || env_cpu || low_vram_gpu;
+        bool use_cpu = should_use_cpu(vmode, bytes);
         if (!use_cpu) {
             hipError_t e = hipMalloc((void**)&d_w, bytes);
             if (e != hipSuccess) {
@@ -622,14 +705,32 @@ struct VisionEncoder {
             }
         }
         if (use_cpu) {
-            h_w.resize((size_t)bytes);
-            read_file_parallel(path, vi.sec1_off, vi.sec1_len, h_w.data(), &t_load, "vision(cpu)");
+            if (vi.is_gguf) {
+                if (!pack_gguf_mmproj_host(path, h_w, err)) return false;
+            } else {
+                h_w.resize((size_t)bytes);
+                read_file_parallel(path, vi.sec1_off, vi.sec1_len, h_w.data(), &t_load, "vision(cpu)");
+            }
             cpu_mode = true;
             loaded = true;
-            fprintf(stderr, "[vision] shard loaded on CPU (low-VRAM fallback): %.2f GB in %.2f s\n", vi.sec1_len / 1e9, t_load);
+            fprintf(stderr, "[vision] %s loaded on CPU (0 VRAM, mode=%s): %.2f GB in %.2f s\n",
+                    vi.is_gguf ? "mmproj GGUF" : "shard",
+                    vmode == VisionMode::Cpu ? "cpu" : (vmode == VisionMode::Gpu ? "gpu->cpu-oom" : "auto<22GB"),
+                    vi.sec1_len / 1e9, t_load);
             return true;
         }
-        stream_to_device(path, vi.sec1_off, vi.sec1_len, d_w, &t_load, "vision");
+        if (vi.is_gguf) {
+            std::vector<uint8_t> packed;
+            if (!pack_gguf_mmproj_host(path, packed, err)) {
+                (void)hipFree(d_w); d_w = nullptr;
+                return false;
+            }
+            const double tu0 = now_s();
+            HCK(hipMemcpy(d_w, packed.data(), (size_t)bytes, hipMemcpyHostToDevice));
+            t_load += now_s() - tu0;
+        } else {
+            stream_to_device(path, vi.sec1_off, vi.sec1_len, d_w, &t_load, "vision");
+        }
 #if HY4_MMA && !HY4_CUDA
         {  // matrix-core kernels on gfx11 (RDNA3 / 3.5) and gfx12 (RDNA4: RX 9060/9070, R9700); everything else takes fdot2 / plain kernels
             hipDeviceProp_t dp;
@@ -643,9 +744,13 @@ struct VisionEncoder {
 #endif
         cpu_mode = false;
         loaded = true;
-        fprintf(stderr, "[vision] shard loaded to the GPU: %.2f GB in %.2f s (%s)\n", vi.sec1_len / 1e9, t_load,
+        fprintf(stderr, "[vision] %s loaded to GPU: %.2f GB in %.2f s (%s)\n",
+                vi.is_gguf ? "mmproj GGUF" : "shard", vi.sec1_len / 1e9, t_load,
                 use_wmma ? "wmma" : (use_fdot2 ? "fdot2" : "plain"));
         return true;
+    }
+    bool load(const std::string& path, std::string& err, bool force_cpu) {
+        return load(path, err, force_cpu ? VisionMode::Cpu : VisionMode::Auto);
     }
     void unload() {
         if (d_w) HCK(hipFree(d_w));
@@ -714,7 +819,7 @@ struct VisionEncoder {
         }
         // Bilinear position embedding
         const float sy = (float)(1.0 / (((double)gh + 0.1) / (double)c.pos_edge)), sx = (float)(1.0 / (((double)gw + 0.1) / (double)c.pos_edge));
-        const uint16_t* ptab = cwh("vit.embeddings.position_embedding.weight") + (size_t)D;
+        const uint16_t* ptab = cwh("vit.embeddings.position_embedding.weight") + (vi.pos_has_cls ? (size_t)D : 0u);
         for (int p = 0; p < N; ++p) {
             const int y = p / gw, xx = p % gw;
             float fy = std::max(0.f, sy * ((float)y + 0.5f) - 0.5f), fx = std::max(0.f, sx * ((float)xx + 0.5f) - 0.5f);
@@ -917,7 +1022,7 @@ struct VisionEncoder {
                 fprintf(stderr, "[vision] GPU workspace OOM (%s); falling back to CPU vision encoder\n", what);
                 const std::string sp = shard_path;
                 unload();
-                if (load(sp, err, true)) return encode_cpu(st, rgb, h, w, rows_out, err);
+                if (load(sp, err, VisionMode::Cpu)) return encode_cpu(st, rgb, h, w, rows_out, err);
             }
             err = std::string("out of device memory for the vision workspace (") + what + ")";
             return false;
@@ -939,7 +1044,7 @@ struct VisionEncoder {
         hipLaunchKernelGGL(vit::k_patchify, dim3(N), dim3(256), 0, st, d_rgb, d_pix, w, gw);
         // position grid resampled to gh x gw
         const float sy = (float)(1.0 / (((double)gh + 0.1) / (double)c.pos_edge)), sx = (float)(1.0 / (((double)gw + 0.1) / (double)c.pos_edge));
-        hipLaunchKernelGGL(vit::k_posemb, dim3(N), dim3(256), 0, st, wh("vit.embeddings.position_embedding.weight"), d_pe, gh, gw, c.pos_edge, sy, sx, D);
+        hipLaunchKernelGGL(vit::k_posemb, dim3(N), dim3(256), 0, st, wh("vit.embeddings.position_embedding.weight"), d_pe, gh, gw, c.pos_edge, sy, sx, D, vi.pos_has_cls ? 1 : 0);
         gemm(st, vit::EPI_RES_SET_POS, d_pix, wh("vit.embeddings.patch_embedding.weight"), wf("vit.embeddings.patch_embedding.bias"), nullptr, d_x, d_pe, N, D, 768);
         if (dump) dump_x(st, "emb0", d_x, N, D);
         const float scale = 1.0f / sqrtf((float)(D / NH));
