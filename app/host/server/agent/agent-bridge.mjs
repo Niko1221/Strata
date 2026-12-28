@@ -1960,6 +1960,7 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
         case 'turn/start':
           turn.endObserved = false;
           turn.parentOpen = true;
+          turn.turnInbox = 0;
           if (turn.research) turn.research.waitingStart = false;
           turn.cutWaiting = false;
           turn.continuationWaiting = false;
@@ -2009,8 +2010,9 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
           const followUp = turn.pendingSteers.get(id);
           // After Pause the report of a stopped helper, or the end of a command while a message is answered, wakes the chat. It is in the conversation now, for
           // Resume: the round it began ends. A message of the person that stands right behind it comes in the same moment or not at all.
+          if (turn.turnInbox > 0) turn.turnInbox--;
           if (d.source?.kind === 'user') turn.asked = true;
-          else if ((turn.rests && turn.children.size) || (turn.ownJobs && jobNoticed(d) && !turn.ownJobs.has(jobNoticed(d))) || children().some(h => h.halted && JSON.stringify(d).includes(h.id))) { if (turn.pendingSteers.size || turn.advancing) after(10, endReport); else endReport(); }
+          else if ((turn.rests && turn.children.size) || (turn.ownJobs && jobNoticed(d) && !turn.ownJobs.has(jobNoticed(d))) || children().some(h => h.halted && JSON.stringify(d).includes(h.id))) { if (turn.turnInbox > 0 && (turn.pendingSteers.size || turn.advancing)) after(10, endReport); else endReport(); }
           if (followUp) {
             turn.pendingSteers.delete(id); turn.rests = false; turn.unheard = true;
             sentText(followUp.message.text);
@@ -2039,7 +2041,10 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
         // falls through
         case 'agent/inbox/spliced': {
           // a marker from before a notice (a helper's report) is not about the parent's next reply
-          if (e.type === 'agent/inbox/spliced') fix.since = Date.now();
+          if (e.type === 'agent/inbox/spliced') {
+            fix.since = Date.now();
+            if (d.removedCount > 0 && !d.outcome) turn.turnInbox = (turn.turnInbox ?? 0) + d.removedCount;
+          }
           const hit = JSON.stringify(d);
           if (!/Background subagent/.test(hit)) break;
           for (const child of turn.children.values()) if (hit.includes(child.id)) { child.noticed = true; releaseChild(child); }

@@ -228,7 +228,7 @@ class CdpConnection {
     });
   }
 
-  send(method, params = {}, timeoutMs = 20_000) {
+  send(method, params = {}, timeoutMs = 20_000, sessionId = null) {
     if (this.closed) return Promise.reject(new Error('Browser connection closed.'));
     const id = ++this.seq;
     return new Promise((resolvePromise, rejectPromise) => {
@@ -237,7 +237,7 @@ class CdpConnection {
         rejectPromise(new Error(`Browser action timed out (${method}).`));
       }, timeoutMs);
       this.pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
   }
 
@@ -551,13 +551,28 @@ export function createVisualBrowserManager({
 
   /** Whether a character would go into a password field. The browser is asked, not the page: it also sees into closed parts and frames with a sandbox.
    *  'hidden': a frame of another site has the focus, and nobody can look into it from here. */
-  async function focusedField(sess) {
-    const send = (method, params) => sess.cdp.send(method, params), objectGroup = 'focus';
+  async function focusedField(sess, sessionId = null, depth = 0) {
+    const send = (method, params) => sess.cdp.send(method, params, 20_000, sessionId), objectGroup = 'focus';
     try {
       let { result: at } = await send('Runtime.evaluate', { expression: 'document.activeElement', objectGroup });
       while (at?.objectId) {
         const { node } = await send('DOM.describeNode', { objectId: at.objectId, pierce: true }), within = node.shadowRoots?.find(r => r.shadowRootType !== 'user-agent') ?? node.contentDocument;
-        if (!within) return /^(I?FRAME|OBJECT|EMBED|FENCEDFRAME)$/.test(node.nodeName) ? 'hidden' : node.nodeName === 'INPUT' && node.attributes.some((a, i, all) => i % 2 && all[i - 1] === 'type' && /^password$/i.test(a)) && 'password';
+        if (!within) {
+          if (/^(I?FRAME|OBJECT|EMBED|FENCEDFRAME)$/.test(node.nodeName)) {
+            // Chrome isolates sandboxed srcdoc iframes into their own OOPIF target (no contentDocument on the parent node).
+            // Only about:srcdoc targets are inspected; cross-origin frames stay 'hidden'.
+            if (depth < 4 && node.frameId) {
+              const { targetInfos } = await sess.cdp.send('Target.getTargets').catch(() => ({ targetInfos: [] }));
+              if (targetInfos?.some(t => t.targetId === node.frameId && t.type === 'iframe' && t.url === 'about:srcdoc')) {
+                const { sessionId: childSession } = await sess.cdp.send('Target.attachToTarget', { targetId: node.frameId, flatten: true });
+                try { return await focusedField(sess, childSession, depth + 1); }
+                finally { await sess.cdp.send('Target.detachFromTarget', { sessionId: childSession }).catch(() => {}); }
+              }
+            }
+            return 'hidden';
+          }
+          return node.nodeName === 'INPUT' && node.attributes.some((a, i, all) => i % 2 && all[i - 1] === 'type' && /^password$/i.test(a)) && 'password';
+        }
         const { object } = await send('DOM.resolveNode', { backendNodeId: within.backendNodeId, objectGroup });
         at = (await send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: 'function () { return this.activeElement }', objectGroup })).result;
       }

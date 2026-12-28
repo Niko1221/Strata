@@ -31,8 +31,14 @@ export async function keysBack(root, log = () => {}) {
 }
 /** works(folder) = something of the chain needs it open, closed(path) = the model may not read it. */
 export function createPoints({ root, rows, works = () => false, closed = () => false, now = Date.now, log = () => {}, options = {}, idle = IDLE }) {
-  const open = new Map(), changes = join(dirname(root), 'goal-changes');
-  const said = e => log(`goals · ${e.message}`), shut = (folder, x = open.get(folder), heard = () => {}) => { if (open.get(folder) === x) open.delete(folder); x?.saves.close().catch(heard); };
+  const open = new Map(), closing = new Set(), changes = join(dirname(root), 'goal-changes');
+  const said = e => log(`goals · ${e.message}`), shut = (folder, x = open.get(folder), heard = () => {}) => {
+    if (open.get(folder) === x) open.delete(folder);
+    if (!x) return Promise.resolve();
+    const done = x.saves.close().catch(heard).finally(() => closing.delete(done));
+    closing.add(done);
+    return done;
+  };
   const of = folder => {
     let x = open.get(folder); if (x) { x.used = now(); return x.saves; }
     x = { saves: openSaves(join(root, 'saves', base(folder)), folder, options), used: now(), fit: new Set() }; open.set(folder, x);
@@ -104,6 +110,6 @@ export function createPoints({ root, rows, works = () => false, closed = () => f
     },
     async text(run, id) { const b = Buffer.from(await of(run.folder).text(id)); return b.subarray(0, 8000).includes(0) ? `(not text, ${b.length} bytes)` : b.toString('utf8').slice(0, SHOW); },
     change(run, seq) { const g = rows.goals(run.id).find(x => x.seq === seq), d = g && rows.diff(g.id, g.tries.length); if (g && !d && (g.n || g.aside)) throw new Error('This text is not kept any more.'); return d?.text ?? null; },      // only the newest stay (goal-rows.mjs)
-    close() { clearInterval(rest); for (const folder of open.keys()) shut(folder); },
+    close() { clearInterval(rest); for (const folder of open.keys()) shut(folder); return Promise.all([...closing]); },
   };
 }

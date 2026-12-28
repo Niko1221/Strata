@@ -40,6 +40,6 @@ export function world(t, play, { files = {}, base = realpathSync.native(mkdtempS
   /** Passes until the run rests. A wait is jumped over. */
   L.go = async (ms = 60_000) => { for (const end = Date.now() + ms; Date.now() < end && L.run() && (['working', 'waiting'].includes(L.run().state) || L.run().op || L.chain.working());) { await L.chain.tick(); if (L.run()?.waitUntil > L.clock) L.clock = L.run().waitUntil; await sleep(1); } return L.chain.view('c')?.run; };
   /** A normal end of the app; the saves write their last word before the folder is opened again. An act that was under way opens them once more: in the app its process is gone. */
-  L.close = async () => { L.chain.close(); await sleep(150); L.points?.close(); await sleep(20); }; L.numbers = () => L.rows().map(r => [r.seq, r.state, r.n]);
+  L.close = async () => { L.chain.close(); await sleep(150); await L.points?.close(); await sleep(20); }; L.numbers = () => L.rows().map(r => [r.seq, r.state, r.n]);
   t.after(async () => { await L.close(); rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); }); return L.open();
 }
