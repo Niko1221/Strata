@@ -3256,11 +3256,13 @@ export async function sendMessage(text: string, options: {
     patchSession(sessionId, s => {
       const i = s.messages.at(-1)?.id === assistantId ? s.messages.length - 1 : s.messages.findIndex(m => m.id === assistantId);
       if (i < 0) return s;
-      const reply = fn(s.messages[i]);
-      if (reply === s.messages[i]) return s;
+      const prev = s.messages[i];
+      const reply = fn(prev);
+      if (reply === prev) return s;
       const messages = s.messages.slice();
       messages[i] = reply;
-      return { ...s, updatedAt: isoNow(), messages };
+      const finished = Boolean(prev.streaming) && reply.streaming === false;
+      return finished ? { ...s, updatedAt: isoNow(), messages } : { ...s, messages };
     });
 
   const started = performance.now();
@@ -3504,7 +3506,8 @@ export async function sendMessage(text: string, options: {
             }
             assistantId = messages.at(-1)!.id;
             const waitingInputs = session.waitingInputs?.filter(m => !replayedFollowUps?.has(m.id));
-            return { ...session, waitingInputs: waitingInputs?.length ? waitingInputs : undefined, messages, updatedAt: isoNow() };
+            const stillStreaming = messages.some(m => m.streaming);
+            return { ...session, waitingInputs: waitingInputs?.length ? waitingInputs : undefined, messages, ...(stillStreaming ? {} : { updatedAt: isoNow() }) };
           });
         } else if (type === 'status') {
           if (!applyStatusFrame(sessionId, { ...frame, requestId })) return;

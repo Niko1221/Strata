@@ -69,6 +69,109 @@ export function groupedVersions<T extends { v: CatalogVersion }>(rows: T[], word
     return [...groups].sort(([a], [b]) => order(a) - order(b));
 }
 
+/** Curated Top-3 quant picks per model family, shown at the top of the version picker with 1 / 2 / 3 rank badges. */
+export type CuratedPickSpec = { sourceFamily?: string; model: string };
+export const CURATED_TOP_PICKS: Readonly<Record<string, readonly CuratedPickSpec[]>> = Object.freeze({
+    'qwen4-35b-a3b': [
+        { model: 'GSQ-RCO-Q4_K_S' },
+        { model: 'UD-Q6_K_XL' },
+        { model: 'GSQ-RCO-IQ3_S' },
+    ],
+    'qwen3.8': [
+        { sourceFamily: 'qwen', model: 'IQ3_S' },
+        { sourceFamily: 'unsloth', model: 'UD-Q4_K_XL' },
+        { sourceFamily: 'gyro', model: 'Gyro-S' },
+    ],
+    'nemochonk': [
+        { model: 'GSQ-RCO-IQ3_S' },
+        { model: 'Ultra' },
+        { model: 'GSQ-RCO-IQ2_XS' },
+    ],
+    'hy4-flash': [
+        { model: 'GSQ-RCO-Q3_K_S' },
+        { model: 'Q4_K_M' },
+        { model: 'GSQ-RCO-IQ2_XXS' },
+    ],
+    'deepseek41': [
+        { model: 'GSQ-RCO-IQ1_S' },
+        { model: 'GSQ-RCO-IQ1_M' },
+        { model: 'GSQ-RCO-IQ2_XXS' },
+    ],
+    'glimmer': [
+        { model: 'GSQ-RCO-IQ3_S' },
+        { model: 'UD-Q4_K_XL' },
+        { model: 'GSQ-RCO-IQ2_XS' },
+    ],
+    'ling-3.2-air': [
+        { model: 'SQ-96' },
+    ],
+    'inkling-2-mini': [
+        { model: 'UD-Q4_K_XL' },
+        { model: 'SQ-20' },
+        { model: 'GSQ-RCO-IQ3_S' },
+    ],
+    'qwen3.6': [
+        { sourceFamily: 'qwen36', model: 'UD-Q4_K_XL' },
+        { sourceFamily: 'qwen36', model: 'Q8_0' },
+        { sourceFamily: 'ornith', model: 'Q6_K' },
+    ],
+});
+
+const QWEN38_SOURCES = new Set(['qwen', 'unsloth', 'gyro', 'swift', 'coder', 'nvfp4']);
+const QWEN36_SOURCES = new Set(['qwen36', 'ornith']);
+
+export function curatedFamilyKey(versions: readonly CatalogVersion[], familyId?: string): string | undefined {
+    if (familyId && familyId in CURATED_TOP_PICKS) return familyId;
+    for (const v of versions) {
+        if (v.custom) continue;
+        if (v.sourceFamily in CURATED_TOP_PICKS) return v.sourceFamily;
+        if (QWEN38_SOURCES.has(v.sourceFamily)) return 'qwen3.8';
+        if (QWEN36_SOURCES.has(v.sourceFamily)) return 'qwen3.6';
+    }
+    return undefined;
+}
+
+function matchesPick(v: CatalogVersion, spec: CuratedPickSpec): boolean {
+    if (v.custom) return false;
+    if (spec.sourceFamily && v.sourceFamily !== spec.sourceFamily) return false;
+    return v.model.toLowerCase() === spec.model.toLowerCase();
+}
+
+export function curatedTopPicks<T extends { v: CatalogVersion; reason?: string | null }>(
+    rows: readonly T[],
+    familyId?: string,
+): { rank: 1 | 2 | 3; row: T }[] {
+    const key = curatedFamilyKey(rows.map(r => r.v), familyId);
+    const specs = key ? CURATED_TOP_PICKS[key] : undefined;
+    if (!specs?.length) return [];
+    const seen = new Set<string>();
+    const out: { rank: 1 | 2 | 3; row: T }[] = [];
+    for (const spec of specs) {
+        const match = rows.find(r => !r.reason && !seen.has(r.v.id) && matchesPick(r.v, spec))
+            ?? rows.find(r => !seen.has(r.v.id) && matchesPick(r.v, spec));
+        if (!match) continue;
+        seen.add(match.v.id);
+        out.push({ rank: (out.length + 1) as 1 | 2 | 3, row: match });
+        if (out.length >= 3) break;
+    }
+    return out;
+}
+
+export function defaultDiscoverVersion(
+    versions: readonly CatalogVersion[],
+    familyId?: string,
+    unavailable?: (v: CatalogVersion) => string | null,
+): CatalogVersion | undefined {
+    const key = curatedFamilyKey(versions, familyId);
+    const specs = key ? CURATED_TOP_PICKS[key] : undefined;
+    if (!specs?.length) return undefined;
+    for (const spec of specs) {
+        const found = versions.find(v => matchesPick(v, spec) && (!unavailable || !unavailable(v)));
+        if (found) return found;
+    }
+    return undefined;
+}
+
 /** The user's ready selection, distinct recommendations, then any other manual
  * selection. Browsing a group replaces the shortlist, so rows never repeat. */
 export function quantShortlist<T extends { v: CatalogVersion; goal?: QuantGoal; ready: boolean; reason?: string | null }>(rows: T[], id: string) {

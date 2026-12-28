@@ -96,8 +96,7 @@ export function ComposerControls({ preparing, chooseFolder, session, ensureChat,
         return () => { current.current = false; };
     }, []);
     const addFilesLatest = useRef<(files: File[]) => Promise<void>>(async () => { });
-    // A model on an API takes a reasoning effort when its provider says it can think (OpenRouter's model list); otherwise the provider decides.
-    const apiOnlyDefault = !!remoteModel && apiModel?.thinks !== true;
+    // External API models always allow selecting a thinking mode (Default leaves provider defaults untouched).
     const pictures = pictureStatus(native, remoteModel, providers);
     const isHy41Active = (!remoteModel && !!nativeModel && (nativeModel.arch === 'hy4-flash' || /^hy4\.1-flash/i.test(nativeModel.model) || /^hy4\.1-flash/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^hy4\.1-flash/i.test(apiModel.id));
     const hy41LiveEfforts = !remoteModel && Array.isArray(nativeModel?.metrics?.engine?.reasoning_efforts) ? nativeModel.metrics.engine.reasoning_efforts as string[] : null;
@@ -111,7 +110,8 @@ export function ComposerControls({ preparing, chooseFolder, session, ensureChat,
     const isNemoActive = (!remoteModel && !!nativeModel && (nativeModel.arch === 'nemochonk' || /^nemochonk/i.test(nativeModel.model) || /^nemochonk/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^nemochonk/i.test(apiModel.id));
     const isGlimmerActive = (!remoteModel && !!nativeModel && (nativeModel.arch === 'muse-glimmer' || /^(?:muse-glimmer|glimmer-)/i.test(nativeModel.model) || /^(?:muse-glimmer|glimmer-)/i.test(nativeModel.apiModelId ?? ''))) || (!!apiModel && /^(?:muse-glimmer|glimmer-)/i.test(apiModel.id));
     const isDsv41Active = !remoteModel && !!nativeModel && (nativeModel.arch === 'deepseek41' || /^deepseek(?:-v4\.1-flash|41)/i.test(nativeModel.model));
-    const activeEfforts = isDsv41Active ? DSV41_EFFORT_MENU : isGlimmerActive ? GLIMMER_EFFORT_MENU : isNemoActive ? nemoEfforts : isHy41TwoLevel ? hy41OfficialEfforts : isHy41Active ? hy41Efforts : isHy4Active ? hy4Efforts : isLingActive ? lingEfforts : isQwen4Active ? qwen4Efforts : efforts;
+    const baseEfforts = isDsv41Active ? DSV41_EFFORT_MENU : isGlimmerActive ? GLIMMER_EFFORT_MENU : isNemoActive ? nemoEfforts : isHy41TwoLevel ? hy41OfficialEfforts : isHy41Active ? hy41Efforts : isHy4Active ? hy4Efforts : isLingActive ? lingEfforts : isQwen4Active ? qwen4Efforts : efforts;
+    const activeEfforts = remoteModel ? ['Default', ...baseEfforts] : baseEfforts;
     const mode = modes.find(m => m.value === (session?.preferences?.mode ?? defaultMode)) ?? modes.find(m => m.value === 'manual') ?? modes[0];
     const online = useStore(s => s.connection === 'live');
     const researchUnavailable = !online ? 'Connect to Strata to use web research.'
@@ -119,7 +119,9 @@ export function ComposerControls({ preparing, chooseFolder, session, ensureChat,
       : draftFiles(session?.id).files.length ? 'Remove attachments before starting web research.' : '';
     const selectedThinking = (isQwen4Active || isGlimmerActive) && !session ? defaultThinking : session?.preferences?.thinking;
     const mappedThinking = (isQwen4Active || isGlimmerActive) && selectedThinking === 'Max' ? 'X-High' : selectedThinking;
-    const effort = mappedThinking && activeEfforts.includes(mappedThinking) ? mappedThinking : (isDsv41Active ? DSV41_DEFAULT_EFFORT_MENU : isGlimmerActive ? GLIMMER_DEFAULT_EFFORT_MENU : isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isNemoActive ? 'High' : isHy41Active ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
+    const effort = mappedThinking && activeEfforts.includes(mappedThinking)
+      ? mappedThinking
+      : (remoteModel ? 'Default' : isDsv41Active ? DSV41_DEFAULT_EFFORT_MENU : isGlimmerActive ? GLIMMER_DEFAULT_EFFORT_MENU : isQwen4Active ? QWEN4_DEFAULT_EFFORT_MENU : isHy4Active ? 'High' : isNemoActive ? 'High' : isHy41Active ? 'High' : isInklingActive ? 'Low' : isLingActive ? 'Off' : 'Medium');
     const budget = session?.preferences?.thinkingBudget ?? 0;
     const foldEffort = preparing && !budget && effort === 'Medium';
     const foldMode = preparing && mode.value === 'manual';
@@ -177,7 +179,7 @@ export function ComposerControls({ preparing, chooseFolder, session, ensureChat,
     <input ref={folder} type="file" multiple hidden onChange={e => { void addFiles(Array.from(e.target.files ?? []), true); e.target.value = ''; }}/>
     <input ref={previewFile} type="file" hidden onChange={e => { void openFile(e.target.files?.[0]); e.target.value = ''; }}/>
     <button ref={trigger} className="composer-add" aria-busy={reading || undefined} aria-label={tr(reading ? "Reading files…" : "Add or open")} title={tr(reading ? "Reading files…" : "Add or open")} disabled={reading || streaming} aria-haspopup="menu" aria-expanded={menu} onClick={() => { setPreferences(null); setMenu(v => !v); }}><Icon name={reading ? 'clock' : 'plus'} size={20}/></button>
-    {!foldEffort && <button ref={thinkingTrigger} className="composer-choice composer-effort" disabled={apiOnlyDefault} title={tr(apiOnlyDefault ? "Reasoning uses the API provider’s defaults." : undefined)} aria-label={tr("Reasoning effort: {0}", [apiOnlyDefault ? tr('Provider default') : effort])} aria-haspopup="menu" aria-expanded={preferences === 'thinking'} onClick={() => { setMenu(false); setPreferences(v => v === 'thinking' ? null : 'thinking'); }}><Icon name="thinking" size={15}/><span>{tr(apiOnlyDefault ? 'Default' : effort)}</span><Icon name="chevron" size={12}/></button>}
+    {!foldEffort && <button ref={thinkingTrigger} className="composer-choice composer-effort" aria-label={tr("Reasoning effort: {0}", [effort === 'Default' ? tr('Default') : tr(effort)])} aria-haspopup="menu" aria-expanded={preferences === 'thinking'} onClick={() => { setMenu(false); setPreferences(v => v === 'thinking' ? null : 'thinking'); }}><Icon name="thinking" size={15}/><span>{tr(effort)}</span><Icon name="chevron" size={12}/></button>}
     {!foldMode && <button ref={modeTrigger} className="composer-choice composer-mode" aria-label={tr("Mode: {0}", [tr(mode.label)])} aria-haspopup="menu" aria-expanded={preferences === 'mode'} onClick={() => { setMenu(false); setPreferences(v => v === 'mode' ? null : 'mode'); }}><ModeDuotoneIcon mode={mode.value} size={15}/><span>{tr(mode.label)}</span><Icon name="chevron" size={12}/></button>}
     <span className="spacer"/>
     {tr(!remoteModel && nativeModel?.metrics?.mcp?.servers?.length ? <button className="composer-choice" aria-label={tr("Use connected MCP tools")} aria-pressed={session?.preferences?.useTools === true} onClick={() => session?.preferences?.useTools ? setChatPreferences(session.id, { useTools: false }) : setToolsOpen(true)}><Icon name="skills" size={16}/>{tr("Tools")}{tr(session?.preferences?.useTools ? ' on' : '')}</button> : null)}

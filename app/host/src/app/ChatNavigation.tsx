@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useSyncExternalStore, type RefObject } from 'react';
 import { Icon, IconBtn } from '../components/ui';
 import { tr } from '../lib/i18n';
+import { useAppMode } from '../lib/app-mode';
 import { runCommand } from '../lib/commands';
 import { getHistoryJump, observeHistoryJump, openChatHistory, setHistoryJump } from '../lib/chat-history';
 import { useStore } from '../lib/store';
@@ -25,7 +26,14 @@ export function focusNavigation(selector: string) {
 /** Every screen owns its opener in its own header. No floating strip over the content. */
 export function SidebarOpener({ chat = false }: { chat?: boolean }) {
   const mode = useContext(SidebarMode);
+  const appMode = useAppMode();
+  const customChrome = appMode.mode === 'window' && appMode.customChrome === true;
   if (mode === 'visible') return null;
+  if (customChrome) {
+    return chat ? <div className="sidebar-opener">
+      <IconBtn name="new-chat" title={tr('New chat')} onClick={() => runCommand('new')}/>
+    </div> : null;
+  }
   const overlay = mode === 'overlay';
   return <div className="sidebar-opener">
     <button className="st-btn st-btn--icon" title={tr('Show sidebar')} aria-label={tr('Show sidebar')}

@@ -68,11 +68,11 @@ function render(component, {query='', selected='q2_0', missing=false, override={
 test('Discover searches the complete goal set and keeps a ready version directly loadable', () => {
   for (const query of ['', 'downloaded', 'speed']) {
     const html = render(ModelDiscover, {query});
-    assert.match(html,/aria-label="Load · Qwen3.8-Flash-Next · GSQ-RCO · Q2_0"/);
+    assert.match(html,/aria-label="Load · Qwen3.8 Flash Next · GSQ-RCO · Q2_0"/);
     assert.doesNotMatch(html,/Recommended for this computer/);
   }
-  assert.match(render(ModelDiscover, {query:'quality'}),/Download · 145.5 GB · Qwen3.8-Flash-Next · Unsloth · UD-Q6_K_XL/);
-  assert.match(render(ModelDiscover, {query:'recommended'}),/Download · 83.6 GB · Qwen3.8-Flash-Next · GSQ-RCO · IQ3_S/);
+  assert.match(render(ModelDiscover, {query:'quality'}),/Download · 145.5 GB · Qwen3.8 Flash Next · Unsloth · UD-Q6_K_XL/);
+  assert.match(render(ModelDiscover, {query:'recommended'}),/Download · 83.6 GB · Qwen3.8 Flash Next · GSQ-RCO · IQ3_S/);
   assert.doesNotMatch(render(ModelDiscover, {query:'quality q4kxl'}),/UD-Q4_K_XL/);
   assert.doesNotMatch(render(ModelDiscover, {query:'downloaded', missing:true}),/aria-label="Load ·/);
 });
@@ -118,10 +118,10 @@ test('a withdrawn build is reusable from disk but never becomes a new transfer',
   assert.equal(absent.action,null);
 });
 
-test('Discover shows host and GPU estimates separately, but only one pool for shared graphics', () => {
+test('Discover shows single-line total memory estimate excluding PLE and computes accurate fit status', () => {
   function memory(unified, backend) {
     const family = 'qwen4-35b-a3b', model = 'Compact';
-    const version = { id:family+'-compact', model, download_gb:38.3, qwen4:{
+    const version = { id:family+'-compact', model, download_gb:38.3, fit_gb:18, qwen4:{
       build:model, backend, engine_exists:true, mode:unified?'unified':'resident', unified,
       ram_need_gib:unified?37:13, vram_need_gib:18, context:131072,kv:'int8',
     }};
@@ -132,9 +132,11 @@ test('Discover shows host and GPU estimates separately, but only one pool for sh
     }});
     return html.match(/class="model-discover__memory">(.*?)<\/div>/)?.[1];
   }
-  assert.match(memory(false,'cuda'), /18 GB VRAM.*13 GB RAM/);
+  const discrete = memory(false,'cuda');
+  assert.match(discrete, /18 GB/);
+  assert.doesNotMatch(discrete, /VRAM.*RAM/);
   const shared = memory(true,'hip');
-  assert.match(shared,/Estimated shared memory · 37 GB/);
+  assert.match(shared,/18 GB/);
   assert.doesNotMatch(shared,/VRAM/);
   assert.equal(memory(true,'cuda'),undefined,'a backend mismatch must not claim memory estimates');
 });

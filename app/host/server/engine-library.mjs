@@ -1,5 +1,100 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { plainEngineError } from './update-messages.mjs';
+
+const GITHUB_RELEASES_URL = 'https://api.github.com/repos/Niko1221/Strata/releases?per_page=30';
+const RELEASE_CACHE_TTL_MS = 15 * 60 * 1000;
+let releaseCache = { at: 0, promise: null, data: null };
+
+function normalizeVersion(v) {
+  return typeof v === 'string' ? v.trim().replace(/^v/i, '') : '';
+}
+
+function readManifestReleaseDate(engine) {
+  const dir = engine?.path || engine?.root;
+  if (!dir || typeof dir !== 'string') return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(join(dir, 'engine-component.json'), 'utf8'));
+    for (const key of ['released_at', 'published_at', 'built_at', 'created_at', 'date']) {
+      if (typeof raw?.[key] === 'string' && raw[key].trim()) return raw[key].trim();
+    }
+  } catch { /* manifest absent or unreadable */ }
+  return undefined;
+}
+
+function parseReleaseAsset(asset, publishedAt) {
+  const name = String(asset?.name ?? '');
+  const m = name.match(/^(strata(?:-[a-z0-9_]+)?|engine)-v?(\d+\.\d+\.\d+(?:\.\d+)?)-([a-z0-9_]+(?:-[a-z0-9_]+)?)-(cuda|hip|sycl|metal|cpu)(?:-([a-z0-9_]+))?\.(?:zip|tar\.(?:gz|xz))$/i);
+  if (!m) return null;
+  const [, prefix, version, platform, backend, variant = ''] = m;
+  let family = 'qwen';
+  if (/q4[-_]?lite/i.test(prefix)) family = 'shape:q4_lite';
+  else if (/hy4/i.test(prefix)) family = 'shape:hy4';
+  else if (/inkling/i.test(prefix)) family = 'shape:inkling';
+  else if (/ling32/i.test(prefix)) family = 'shape:ling32';
+  else if (/nemochonk/i.test(prefix)) family = 'shape:nemochonk';
+  else if (/glimmer/i.test(prefix)) family = 'shape:glimmer';
+  else if (/dsv41/i.test(prefix)) family = 'shape:dsv41';
+  return {
+    family,
+    version,
+    platform: platform.toLowerCase(),
+    backend: backend.toLowerCase(),
+    variant: variant.toLowerCase(),
+    bytes: Number.isFinite(asset?.size) ? asset.size : 0,
+    released_at: publishedAt || null,
+  };
+}
+
+function parseReleasesPayload(releases) {
+  const dateByVersion = new Map();
+  const assets = [];
+  if (!Array.isArray(releases)) return { dateByVersion, assets };
+  for (const rel of releases) {
+    const publishedAt = typeof rel?.published_at === 'string' ? rel.published_at : typeof rel?.created_at === 'string' ? rel.created_at : null;
+    const tag = normalizeVersion(rel?.tag_name);
+    if (tag && publishedAt && !dateByVersion.has(tag)) dateByVersion.set(tag, publishedAt);
+    for (const asset of Array.isArray(rel?.assets) ? rel.assets : []) {
+      const parsed = parseReleaseAsset(asset, publishedAt);
+      if (parsed) {
+        if (publishedAt && !dateByVersion.has(parsed.version)) dateByVersion.set(parsed.version, publishedAt);
+        assets.push(parsed);
+      } else if (publishedAt && typeof asset?.name === 'string') {
+        const vm = asset.name.match(/v?(\d+\.\d+\.\d+(?:\.\d+)?)/);
+        if (vm && !dateByVersion.has(vm[1])) dateByVersion.set(vm[1], publishedAt);
+      }
+    }
+  }
+  return { dateByVersion, assets };
+}
+
+async function fetchReleaseMeta(customFetcher) {
+  if (customFetcher === null) return null;
+  if (typeof customFetcher === 'function') {
+    try { return parseReleasesPayload(await customFetcher()); } catch { return null; }
+  }
+  if (process.env.STRATA_NO_ACQUIRE === '1' || process.env.STRATA_OFFLINE === '1' || process.env.NODE_ENV === 'test') return null;
+  const now = Date.now();
+  if (releaseCache.data && now - releaseCache.at < RELEASE_CACHE_TTL_MS) return releaseCache.data;
+  if (releaseCache.promise) return releaseCache.promise;
+  releaseCache.promise = (async () => {
+    try {
+      const res = await fetch(GITHUB_RELEASES_URL, {
+        headers: { accept: 'application/vnd.github+json', 'user-agent': 'Strata-App' },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return releaseCache.data;
+      const parsed = parseReleasesPayload(await res.json());
+      releaseCache = { at: Date.now(), promise: null, data: parsed };
+      return parsed;
+    } catch {
+      releaseCache.promise = null;
+      return releaseCache.data;
+    }
+  })();
+  return releaseCache.promise;
+}
 
 /**
  * Settings > Engine: the engines installed on this computer, switched and deleted through Control (`strata components engines | use | remove`),
@@ -46,7 +141,7 @@ export async function changeEngine(control, action, body, { modelsRunning = () =
 
 /** One host-owned intent. It can wait through replies and unloads, never unloads a model,
  * and expires on host restart. Idle is checked again by Control under its update lock. */
-export function createEngineLibrary({ control, native, otherWork = () => false, pollMs = 3000 }) {
+export function createEngineLibrary({ control, native, otherWork = () => false, pollMs = 3000, fetchReleases } = {}) {
   let queued = null, timer = null, checking = false, notice = '', offers = [];
   let reservation = null, closed = false;
   const fail = (error, status = 409) => ({ status, body: { error } });
@@ -54,32 +149,110 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
   const idle = state => !state.instances.some(i => i.status !== 'error') &&
     !state.jobs.some(job => job.state === 'running') && !native.hasActiveWork?.() && !otherWork();
   const running = list => list.serving || list.families.some(group => group.engines.some(engine => engine.running));
+  function matchBackendFor(state) {
+    const v = String(state?.hardware?.engine_vendor ?? state?.hardware?.gpus?.find(g => g.usable !== false)?.vendor ?? '').toLowerCase();
+    if (v === 'nvidia' || v === 'cuda') return 'cuda';
+    if (v === 'amd' || v === 'hip') return 'hip';
+    if (v === 'intel' || v === 'sycl') return 'sycl';
+    if (v === 'apple' || v === 'metal') return 'metal';
+    return '';
+  }
   async function inventory() {
-    const response = await listEngines(control);
+    const [response, relMeta] = await Promise.all([listEngines(control), fetchReleaseMeta(fetchReleases)]);
     const list = response.body;
     if (!list.available) return response;
     const state = native.state();
     const installed = state.installed?.models ?? [];
+    const hostBackend = matchBackendFor(state);
     for (const group of list.families) {
       const component = group.engines[0]?.component ?? (group.family === 'qwen' ? 'strata-engine' : null);
       group.models = installed.filter(model => component && model.engineComponent === component)
         .map(model => ({ id: model.model, name: model.display_name || model.model_name || model.model, ready: model.ready }));
+      for (const engine of group.engines) {
+        if (!engine.released_at) {
+          engine.released_at = readManifestReleaseDate(engine) || relMeta?.dateByVersion?.get(normalizeVersion(engine.version)) || undefined;
+        }
+      }
+      const groupBackend = group.engines[0]?.backend || hostBackend;
+      const groupPlatform = group.engines[0]?.platform || '';
+      const seenVersions = new Set(group.engines.map(e => normalizeVersion(e.version)));
+      const familyOffers = offers.filter(o => o.family === group.family);
+      const recent = [];
+      for (const o of familyOffers) {
+        const nv = normalizeVersion(o.version);
+        if (!seenVersions.has(nv)) {
+          seenVersions.add(nv);
+          recent.push({
+            ...o,
+            backend: o.backend || groupBackend,
+            variant: o.variant || group.engines[0]?.variant || '',
+            released_at: o.released_at || relMeta?.dateByVersion?.get(nv) || undefined,
+            installable: true,
+          });
+        }
+      }
+      if (relMeta?.assets?.length) {
+        for (const a of relMeta.assets) {
+          if (recent.length >= 3) break;
+          if (a.family !== group.family) continue;
+          if (groupBackend && a.backend !== groupBackend) continue;
+          if (groupPlatform && a.platform !== groupPlatform) continue;
+          const nv = normalizeVersion(a.version);
+          if (seenVersions.has(nv)) continue;
+          seenVersions.add(nv);
+          recent.push({ family: group.family, version: a.version, identity: '', bytes: a.bytes, retry: false, backend: a.backend, variant: a.variant, platform: a.platform, released_at: a.released_at || undefined, installable: false });
+        }
+      }
+      group.recent_versions = recent.slice(0, 3);
       group.revision = createHash('sha256').update(JSON.stringify([component, group.models,
         group.engines.map(e => [e.folder, e.identity, e.active, e.fits, e.pinned, e.previous, e.backend, e.variant]),
         state.hardware?.gpus?.map(g => [g.name, g.arch, g.bus])])).digest('hex');
     }
-    return reply({ ...list, busy: !idle(state) || running(list), queued, notice, offers });
+    const enrichedOffers = offers.map(o => ({
+      ...o,
+      backend: o.backend || hostBackend || undefined,
+      released_at: o.released_at || relMeta?.dateByVersion?.get(normalizeVersion(o.version)) || undefined,
+    }));
+    return reply({ ...list, busy: !idle(state) || running(list), queued, notice, offers: enrichedOffers });
   }
   async function check() {
     if (typeof control?.updateCheck !== 'function') return fail('Update Strata to check for engines.', 501);
     try {
-      const report = await control.updateCheck({ wantEngine: true });
+      const [report, relMeta] = await Promise.all([control.updateCheck({ wantEngine: true }), fetchReleaseMeta(fetchReleases)]);
+      const feedDate = report.feed?.published_at || report.feed?.generated_at || report.app?.pub_date || undefined;
       const main = report.engine ?? {};
-      offers = [{ ...main, family: 'qwen', identity: main.offered?.manifest_sha256, version: main.offered?.version },
-        ...(report.shape_engines ?? []).map(row => ({ ...row, family: 'shape:' + row.shape, version: row.offered }))]
+      offers = [{
+          ...main,
+          family: 'qwen',
+          identity: main.offered?.manifest_sha256,
+          version: main.offered?.version,
+          backend: main.offered?.backend || main.backend,
+          variant: main.offered?.variant || main.variant,
+          released_at: main.offered?.released_at || main.offered?.published_at || relMeta?.dateByVersion?.get(normalizeVersion(main.offered?.version)) || feedDate,
+        },
+        ...(report.shape_engines ?? []).map(row => {
+          const ver = typeof row.offered === 'string' ? row.offered : row.offered?.version;
+          return {
+            ...row,
+            family: 'shape:' + row.shape,
+            version: ver,
+            backend: row.offered?.backend || row.backend,
+            variant: row.offered?.variant || row.variant,
+            released_at: row.offered?.released_at || row.offered?.published_at || relMeta?.dateByVersion?.get(normalizeVersion(ver)) || feedDate,
+          };
+        })]
         .filter(row => ['install', 'available', 'failed-before', 'skipped'].includes(row.status) &&
           !row.installed_locally && /^[a-f0-9]{64}$/.test(row.identity))
-        .map(row => ({ family: row.family, version: row.version, identity: row.identity, bytes: row.download_bytes, retry: row.status === 'failed-before' }));
+        .map(row => ({
+          family: row.family,
+          version: row.version,
+          identity: row.identity,
+          bytes: row.download_bytes,
+          retry: row.status === 'failed-before',
+          ...(row.backend ? { backend: row.backend } : {}),
+          ...(row.variant ? { variant: row.variant } : {}),
+          ...(row.released_at ? { released_at: row.released_at } : {}),
+        }));
       return reply({ offers });
     } catch { return fail('Could not check the signed engine feed. Try again later.', 503); }
   }

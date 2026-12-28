@@ -91,18 +91,20 @@ test('Problem 3: Sidebar removes hotkey hints, moves Search chats icon left of c
   assert.match(updateModal, /Confirm update/);
 });
 
-test('Problem 4: Chat toolbar shows clean tok/s pill, exact order tok/s -> ... -> sidebar toggle, and minimal ... menu', () => {
+test('Problem 4: Chat toolbar keeps clean tok/s pill in header and portals ... + sidebar toggle into unified desktop chrome', () => {
   const telemetry = read('src/components/TelemetryPopover.tsx');
   const toolbar = read('src/components/ChatToolbar.tsx');
 
   assert.doesNotMatch(telemetry, /<Icon name="panel"/, 'speed pill has no sidebar icon inside');
   assert.doesNotMatch(telemetry, /header-speed-last/, 'speed pill shows clean "281 tok/s" without "Last" prefix');
 
+  const actionsDef = toolbar.slice(toolbar.indexOf('const chromeActions ='), toolbar.indexOf('return <header'));
+  const menuIdx = actionsDef.indexOf('ref={menuRef}');
+  const panelIdx = actionsDef.indexOf('chat-preview-toggle');
+  assert.ok(menuIdx > 0 && panelIdx > menuIdx, 'Order: ... -> sidebar icon');
   const conv = toolbar.slice(toolbar.indexOf('className="chat-toolbar__conversation"'), toolbar.indexOf('previews ?'));
-  const meterIdx = conv.indexOf('<HeaderContextMeter');
-  const menuIdx = conv.indexOf('ref={menuRef}');
-  const panelIdx = conv.indexOf('chat-preview-toggle');
-  assert.ok(meterIdx > 0 && menuIdx > meterIdx && panelIdx > menuIdx, 'Order: tok/s pill -> ... -> sidebar icon');
+  assert.ok(conv.includes('<HeaderContextMeter'), 'tok/s pill stays in chat header');
+  assert.ok(conv.includes('createPortal(chromeActions, titleBarSlot)'), 'portals ... and sidebar toggle into unified titlebar');
   assert.doesNotMatch(conv, /chat-files-button/, 'Files moved out of toolbar into ... dropdown');
 
   const menuBlock = toolbar.slice(toolbar.indexOf('<FloatingMenu anchor={menuRef.current}'), toolbar.indexOf('</FloatingMenu>'));
@@ -206,9 +208,10 @@ test('Problem 11: Engine library allows downloading an offered engine for an uni
   assert.deepEqual(staged, { kind: 'update-engine', args: { stageEngine: sha } });
 
   const page = read('src/components/SettingsEngine.tsx');
-  assert.match(page, /Past & available engines/);
-  assert.match(page, /Download engine/);
+  assert.match(page, /engine-version-list/);
+  assert.match(page, /engine-icon-btn/);
   assert.match(page, /Available to download/);
+  assert.doesNotMatch(page, /openEngineReview/);
 });
 
 test('Problem 12: Chat removes external API destination banner and panel icon inside inline ReplyStats', () => {

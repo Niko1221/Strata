@@ -176,7 +176,7 @@ test('the chat picker names a custom build by its display name', async () => {
 
 test('the import screens say .strata and .gguf, list all four engine families and keep llama-server guidance for other architectures', async () => {
   const screen = await src('src/components/NativeLocalModel.tsx'), dialog = await src('src/components/LocalModelImport.tsx'), picker = await src('src/components/VersionPicker.tsx'), models = await src('src/components/NativeModels.tsx');
-  for (const text of [screen, models, picker]) assert.match(text, /Use local model files \(\.strata or \.gguf\)…/);
+  for (const text of [screen, models]) assert.match(text, /Use local model files \(\.strata or \.gguf\)…/);
   for (const family of ['Qwen3.8-Flash-Next', 'Qwen3.6-35B-A3B', 'HY-4 Flash', 'Inkling-2-Mini']) assert.ok(screen.includes(family), family);
   assert.doesNotMatch(screen, /Use a local GGUF/);
   assert.match(dialog, /\\\.\(gguf\|strata\)\$/);

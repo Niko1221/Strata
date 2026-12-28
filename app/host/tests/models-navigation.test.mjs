@@ -81,9 +81,7 @@ test('integrated Radeon graphics are eligible and share RAM, with no duplicated 
     for (const name of ['AMD Radeon 880M', 'AMD Radeon 890M']) {
         const hardware = { engine_vendor:'amd', ram_gb:16, gpus:[{index:0, vram_gb:16, vendor:'amd', name, usable:true}] };
         const discover = render(ModelDiscover, {hardware});
-        assert.ok(discover.includes(name));
-        assert.match(discover, /Shared memory/);
-        assert.doesNotMatch(discover, /graphics memory|CPU only/i);
+        assert.doesNotMatch(discover, /model-discover__computer|graphics memory|CPU only/i);
         assert.match(discover, /Download ·/);
         const running = render(ModelLibrary, {hardware,instances:[{id:'one',model:'m',status:'ready',gpus:[0]}]});
         assert.match(running, /Shared memory/);

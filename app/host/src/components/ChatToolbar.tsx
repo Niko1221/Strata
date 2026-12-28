@@ -1,10 +1,12 @@
 import {sessionTitle} from '../lib/session-title';
 import { tr } from '../lib/i18n';
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ArtifactTabs, type ExtraPreviewTab } from './ArtifactTabs';
 import { FloatingMenu } from './FloatingMenu';
 import { Popover } from './Popover';
 import { Btn, Dialog, Icon, IconBtn } from './ui';
+import { useTitleBarChatSlot } from './WindowTitleBar';
 import { SamplingDrawer } from '../app/SamplingDrawer';
 import { downloadSessionLog } from '../lib/session-log';
 import { SubagentRow } from './SubagentRow';
@@ -137,14 +139,18 @@ export function ChatToolbar({ session, languageChoice, performance, chooseChatFo
         if (fileCount > 0) return openFiles();
         performance.toggle(trigger);
     };
+    const titleBarSlot = useTitleBarChatSlot();
+    const chromeActions = <>
+      <button ref={menuRef} className="st-btn st-btn--icon" title={tr("Chat options")} aria-label={tr("Chat options")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis"/></button>
+      {!previews && <button type="button" className="st-btn st-btn--icon chat-preview-toggle" data-unseen={unseenPreview || undefined} aria-pressed={performance.open || !!selected} title={tr(performance.open || selected ? 'Close sidebar' : 'Open sidebar')} aria-label={tr(performance.open || selected ? 'Close sidebar' : 'Open sidebar')} onClick={e => toggleRightSidebar(e.currentTarget)}><Icon name="panel" size={18}/>{unseenPreview ? <i className="chat-preview-toggle__dot" aria-hidden="true"/> : null}</button>}
+    </>;
     return <header className="chat-toolbar" data-performance={performance.open && performance.inline || undefined}
         onKeyDown={performance.escape} style={previews && !expanded && previewWidth ? { gridTemplateColumns: `minmax(0,1fr) ${previewWidth}px` } : undefined} data-timeskip={selected?.startsWith('time-skip:') || undefined} data-preview={previews || undefined} data-expanded={expanded && previews || undefined}>
     <div className="chat-toolbar__conversation"><ChatNavigation title={title}/><ChatModelPicker />{tr(chatMode !== 'chat' && !!session?.messages.length && !session?.showcase && activeFolder ? <button type="button" className="chat-folder-pill" disabled={streaming} title={tr("Project folder: {0}. Change it.", [activeFolder.path])} aria-label={tr("Project folder: {0}. Change it.", [activeFolder.path])} onClick={() => void chooseChatFolder().catch(e => pushToast('error', tr("The folder was not changed"), plainFailureText(e instanceof Error ? e.message : String(e)).message))}><Icon name="folder" size={13}/><span>{activeFolder.name}</span></button> : null)}{rows.length > 0 ? <span className="chat-agents-wrap"><button ref={agentsRef} className="chat-agents" title={agentsTitle} aria-label={agentsTitle} aria-haspopup="dialog" aria-expanded={agents} data-working={count > 0 || undefined} onClick={() => setAgents(v => !v)}><Icon name="experts" size={17}/>{tr(count > 0 ? <span className="agent-live-dot"/> : null)}<span className="chat-agents__label">{tr("Subagents")}</span>{visible.length > 0 && <span className="chat-agents__count" aria-label={tr('{0} working, {1} not working', [count, notWorking])}>{count}/{notWorking}</span>}<Icon name="chevron" className={agents ? 'is-open' : ''} size={13}/></button>{count > 0 && !agents && <div className="chat-agents__hover" role="tooltip"><strong>{tr('{0} working / {1} not working', [count, notWorking])}</strong><ul>{workingList.slice(0, 5).map(a => <li key={a.id}><span>{a.name}</span><small>{tr(a.description)}</small></li>)}</ul></div>}</span> : null}<span className="spacer"/>
       {languageChoice ? <div className="welcome-tools">
         <FirstRunLanguage/>
       </div> : <HeaderContextMeter session={session} open={performance.open} inline={performance.inline} onToggle={performance.toggle} pinned={performance.pinned}/>}
-      <button ref={menuRef} className="st-btn st-btn--icon" title={tr("Chat options")} aria-label={tr("Chat options")} aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(v => !v)}><Icon name="ellipsis"/></button>
-      {!previews && <button type="button" className="st-btn st-btn--icon chat-preview-toggle" data-unseen={unseenPreview || undefined} aria-pressed={performance.open || !!selected} title={tr(performance.open || selected ? 'Close sidebar' : 'Open sidebar')} aria-label={tr(performance.open || selected ? 'Close sidebar' : 'Open sidebar')} onClick={e => toggleRightSidebar(e.currentTarget)}><Icon name="panel" size={18}/>{unseenPreview ? <i className="chat-preview-toggle__dot" aria-hidden="true"/> : null}</button>}
+      {titleBarSlot ? createPortal(chromeActions, titleBarSlot) : chromeActions}
     </div>
     {tr(previews ? <div className="chat-toolbar__previews"><ArtifactTabs extraTabs={extraTabs} onCloseTab={onCloseTab} items={items} selected={selected} onSelect={onSelect}/><div className="preview-window-actions"><IconBtn name={expanded ? 'contract' : 'expand'} title={tr(expanded ? 'Exit full screen preview' : 'Full screen preview')} onClick={onExpand}/><IconBtn name="panel" title={tr("Collapse preview sidebar")} onClick={onClose}/></div></div> : null)}
     {agents && <Popover anchor={agentsRef.current} title={visible.length || archived.length ? "Subagents" : "No subagents recorded"}

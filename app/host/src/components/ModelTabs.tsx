@@ -11,7 +11,7 @@ export type ModelView = 'library' | 'discover' | 'engines' | 'api';
 // speculative request must not replace the ordinary lazy-screen error path.
 export function warmDiscover() { void import('./ModelDiscover').catch(() => undefined); }
 
-export function ModelTabs({ view, onChange }: { view: ModelView; onChange: (view: ModelView) => void }) {
+export function ModelTabs({ view, onChange, downloadedCount }: { view: ModelView; onChange: (view: ModelView) => void; downloadedCount?: number }) {
     const views = [
         ['library', 'layers', tr('My models')],
         ['discover', 'search', tr('Discover')],
@@ -25,6 +25,8 @@ export function ModelTabs({ view, onChange }: { view: ModelView; onChange: (view
             onClick={() => onChange(key)}>
             <Icon name={icon} size={16}/>
             <span data-label={label}>{label}</span>
+            {key === 'library' && typeof downloadedCount === 'number' && downloadedCount > 0 &&
+              <span className="model-tabs__badge" aria-label={tr('{0} downloaded', [downloadedCount])}>{downloadedCount}</span>}
         </button>)}
     </nav>;
 }

@@ -118,7 +118,7 @@ function ProviderChoice({ catalog, close, pick }: {
         onClose={close} actions={<Btn onClick={close}>{tr('Cancel')}</Btn>}>
         <button type="button" className="provider-choice__item provider-choice__custom" aria-label={tr('Custom model API')} onClick={() => pick()}>
             <Icon name="link" size={20}/>
-            <span><strong>{tr('Custom model API')}</strong><small>{tr('Use the server’s API address. For another PC, enter its network address instead of localhost.')}</small></span>
+            <span><strong>{tr('Custom model API')}</strong><small>{tr('Connect a custom or local OpenAI/Anthropic server URL.')}</small></span>
             <Icon name="chevron" size={16}/>
         </button>
         {!!catalog.length && <label className="input-field">
@@ -365,6 +365,7 @@ function ProviderEditor({ initial, providers, close }: {
             <div className="provider-models" ref={found}>
                 <h3 className="h4">{tr('Models in chat')}{draft.models.length ? ' · ' + draft.models.length : ''}</h3>
                 {review && <p className="small" role="status">{tr('The destination changed. Review these model IDs before saving.')}</p>}
+                {draft.models.length > 0 && <div className="provider-selected-list">
                 {draft.models.map(m => <div className="provider-selected" key={m.id}>
                     <Icon name="check" size={15}/>
                     <span><strong>{m.name}</strong>{m.name !== m.id && <small className="muted">{m.id}</small>}
@@ -375,6 +376,7 @@ function ProviderEditor({ initial, providers, close }: {
                     </span>
                     <IconBtn name="x" size={16} title={tr('Remove {0} from chat picker', [m.name])} onClick={() => update({ models: draft.models.filter(v => v.id !== m.id) })}/>
                 </div>)}
+                </div>}
                 {review && <Btn size="sm" icon="check" onClick={() => setReview(false)}>{tr('Keep these model IDs')}</Btn>}
                 {draft.models.length < 100 || modelId || modelName ? <div className="provider-manual">
                     <label className="input-field"><span>{tr('Model ID')}</span>

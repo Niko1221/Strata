@@ -1136,7 +1136,9 @@ export function createAgentBridge({ dataDir, lifecycle = () => null, componentsD
 
     // Sent to the Harness when the model or the thinking level changed. A level the route does not have is dropped and the model's own default stands: never an error for the person.
     const own = route.kind === 'local' ? LOCAL_LEVELS.find(([name, arch]) => name.test(String(route.modelId ?? '')) || route.arch === arch || (arch === 'deepseek' && /^deepseek/i.test(String(route.arch ?? '')))) : null;
-    const asked = effortOf(thinking ?? own?.[2] ?? 'Medium');
+    const asked = thinking === 'Default' || thinking === 'Provider default'
+      ? null
+      : effortOf(thinking ?? own?.[2] ?? 'Medium');
     const level = own?.[1] === 'hy4-flash' && route.hy41TwoLevel === true ? (asked === 'off' ? 'off' : 'high')
       : (own?.[1] === 'hy4flash' && asked === 'low') || (/^hy4-?flash$/.test(own?.[1] ?? '') && ['medium', 'minimal'].includes(asked)) ? 'high' : asked;
     // The thinking budget and the Expert sampling go through the forwarding endpoint, on a copy of the route: the Harness cannot send them.

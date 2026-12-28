@@ -1026,7 +1026,7 @@ html[data-motion='reduced'] .ws__session .navsession__working svg {
 /* Provider rows carried their icon as a bare 20px glyph while identity rows
    elsewhere sit in a small tinted tile. The tile is drawn on the svg's padding
    box, so the component markup is untouched. */
-.provider-card svg {
+.provider-card > svg {
   box-sizing: content-box;
   padding: 8px;
   border-radius: 12px;
@@ -5271,7 +5271,7 @@ html[data-motion='reduced'] .nav-update-btn__pulse { animation: none; }
   --st-ambient-cool: color-mix(in srgb, var(--st-ink) 1.5%, transparent);
   --st-ambient-pearl: transparent;
 
-  --st-focus: color-mix(in srgb, var(--st-info) 82%, var(--st-ink));
+  --st-focus: color-mix(in srgb, var(--st-ink) 64%, var(--st-surface));
   --st-accent-surface: color-mix(in srgb, var(--st-ink) 7%, var(--st-surface));
   --st-accent-surface-hover: color-mix(in srgb, var(--st-ink) 12%, var(--st-surface));
   --st-accent-surface-ink: var(--st-ink);
@@ -5295,7 +5295,7 @@ html[data-motion='reduced'] .nav-update-btn__pulse { animation: none; }
   --st-ambient-cool: color-mix(in srgb, var(--st-ink) 1.5%, transparent);
   --st-ambient-pearl: transparent;
 
-  --st-focus: color-mix(in srgb, var(--st-info) 55%, var(--st-ink));
+  --st-focus: color-mix(in srgb, var(--st-ink) 64%, var(--st-surface));
   --st-accent-surface: color-mix(in srgb, var(--st-ink) 7%, var(--st-surface));
   --st-accent-surface-hover: color-mix(in srgb, var(--st-ink) 12%, var(--st-surface));
   --st-accent-surface-ink: var(--st-ink);

@@ -2294,7 +2294,7 @@ textarea.st-input {
   border-color: var(--st-line);
 }
 .composer .st-composer:focus-within {
-  border-color: var(--st-focus);
+  border-color: color-mix(in srgb, var(--st-ink) 28%, var(--st-line));
 }
 .composer .st-composer textarea {
   width: 100%;

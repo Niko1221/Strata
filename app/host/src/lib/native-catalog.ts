@@ -114,6 +114,38 @@ export const GLIMMER_CONTEXTS:readonly number[]=Object.freeze([4096,8192,16384,3
 export const DSV41_CONTEXTS:readonly number[]=Object.freeze([4096,8192,16384,32768,65536,131072,262144,524288,1048576]);
 /** The groups that run on their own native program (host: server/native-strata.mjs): Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B, Muse-Glimmer 1.5, DeepSeek-V4.1-Flash-1214. */
 export const isNativeStrataFamily=(group?:string)=>group===HY4_FAMILY||group===INKLING_FAMILY||group===LING_FAMILY||group===QWEN4_FAMILY||group===NEMOCHONK_FAMILY||group===GLIMMER_FAMILY||group===DSV41_FAMILY;
+/** Exact Discover catalog order and clean display names for the 9 primary model families. */
+export const DISCOVER_MODEL_ORDER: readonly string[] = [
+  QWEN4_FAMILY,
+  'qwen3.8',
+  NEMOCHONK_FAMILY,
+  HY4_FAMILY,
+  DSV41_FAMILY,
+  GLIMMER_FAMILY,
+  LING_FAMILY,
+  INKLING_FAMILY,
+  'qwen3.6',
+];
+export const DISCOVER_MODEL_TITLES: Readonly<Record<string, string>> = Object.freeze({
+  [QWEN4_FAMILY]: 'Qwen4 35B',
+  'qwen3.8': 'Qwen3.8 Flash Next',
+  [NEMOCHONK_FAMILY]: 'Mistral 5 NemoChonk Nano',
+  [HY4_FAMILY]: 'Hy4.1 Flash',
+  [DSV41_FAMILY]: 'DeepSeek V4.1 Flash 1214',
+  [GLIMMER_FAMILY]: 'Muse Glimmer 1.5',
+  [LING_FAMILY]: 'Ling 3.2 Air',
+  [INKLING_FAMILY]: 'Inkling 2 Mini',
+  'qwen3.6': 'Qwen3.6 35B',
+});
+export function displayModelTitle(family?: string | null, fallback?: string | null): string {
+  if (family && DISCOVER_MODEL_TITLES[family]) return DISCOVER_MODEL_TITLES[family];
+  return (fallback || family || '').trim();
+}
+export function discoverModelRank(family?: string | null): number {
+  if (!family) return 99;
+  const idx = DISCOVER_MODEL_ORDER.indexOf(family);
+  return idx >= 0 ? idx : 99;
+}
 /** Display groups are distinct from the engine's installation family IDs. */
 export function nativeCatalogModels(families:NativeFamily[],installed?:readonly CustomRow[]|null):CatalogModel[]{
  // The person's own builds (installed rows with custom:true) are versions of their parent model, listed after the official ones.

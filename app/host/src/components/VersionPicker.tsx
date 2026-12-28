@@ -3,7 +3,7 @@ import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
 import { tr } from '../lib/i18n';
 import { distinctName, duplicateCustomIds, matchesModel, modelTerms, versionKey, versionSource } from '../lib/model-search';
 import { nemochonkVersionBadge, nemochonkVersionHint } from '../lib/nemochonk-catalog';
-import { formatGb, groupedVersions, matchRanges, quantAttribution, quantCode, quantGoalLabel, quantShortlist, versionName } from '../lib/quant-picker';
+import { curatedTopPicks, formatGb, groupedVersions, matchRanges, quantAttribution, quantCode, quantGoalLabel, quantShortlist, versionName } from '../lib/quant-picker';
 import { quantFit, type QuantGoal } from '../lib/quant-recommendations';
 import type { NativeState } from '../lib/native';
 import { hy4VersionBadge, hy4VersionHint, versionNote, type CatalogVersion } from '../lib/native-catalog';
@@ -50,6 +50,7 @@ type PickerProps = {
   versions: CatalogVersion[];
   fullVersions?: readonly CatalogVersion[];
   duplicateIds?: ReadonlySet<string>;
+  familyId?: string;
   familyTitle?: string;
   selectedId: string;
   selectedPle?: string;
@@ -120,9 +121,19 @@ const goalIcon = { system: 'computer', speed: 'bolt', quality: 'layers' } as con
 const groupLabel = (name: string) => name === 'Local files' ? tr(name) : name;
 const versionButtons = '.version-row:enabled, .version-group, .version-all, .version-reset';
 
+/** Crisp monochrome Anron-style numbered badge (1, 2, 3) for curated top quant picks. */
+function RankIcon({ rank }: { rank: 1 | 2 | 3 }) {
+  return <svg className="version-rank-icon" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+    <rect x="1.25" y="1.25" width="15.5" height="15.5" rx="4.75" stroke="currentColor" strokeWidth="1.4"/>
+    {rank === 1 && <path d="M7.6 6.75L9.35 5.3V12.7M7.5 12.7H11.1" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round"/>}
+    {rank === 2 && <path d="M6.85 7.05C6.85 5.95 7.75 5.25 9.05 5.25C10.35 5.25 11.15 5.98 11.15 7.02C11.15 7.95 10.65 8.58 9.25 9.75L6.85 11.8V12.7H11.3" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round"/>}
+    {rank === 3 && <path d="M7.0 6.5C7.35 5.72 8.15 5.25 9.15 5.25C10.35 5.25 11.15 5.9 11.15 6.95C11.15 7.82 10.55 8.48 9.55 8.7C10.68 8.9 11.35 9.6 11.35 10.65C11.35 11.88 10.42 12.75 9.05 12.75C7.95 12.75 7.15 12.28 6.75 11.48" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round"/>}
+  </svg>;
+}
+
 /** The menu mounts only while open. Recommendation membership comes from the
  * complete family. Typing or entering a group only changes the visible set. */
-function VersionChoices({ versions, selectedId, selectedPle, native, hardware, cache, onSelect, onOwnGguf, downloaded,
+function VersionChoices({ versions, familyId, selectedId, selectedPle, native, hardware, cache, onSelect, downloaded,
   repeated, goals, showRecommended = true, unavailable, initialQuery, expanded, toggle, close }: ChoicesProps) {
   const [query, setQuery] = useState(initialQuery);
   const [section, setSection] = useState<string | null>(null);
@@ -152,13 +163,21 @@ function VersionChoices({ versions, selectedId, selectedPle, native, hardware, c
     return { v, reason, ready, goal, attribution, progress };
   });
   type Entry = typeof entries[number];
-  const shortlist = showRecommended ? quantShortlist(entries, selectedId) : [];
+  const curated = showRecommended ? curatedTopPicks(entries, familyId) : [];
+  const rankById = new Map(curated.map(c => [c.row.v.id, c.rank]));
+  const curatedRows = curated.map(c => c.row);
+  const selectedReady = entries.find(row => row.v.id === selectedId && row.ready && !row.reason);
+  const shortlist = showRecommended
+    ? (curatedRows.length
+      ? [...curatedRows, ...(selectedReady && !curatedRows.includes(selectedReady) ? [selectedReady] : [])]
+      : quantShortlist(entries, selectedId))
+    : [];
   const filtered = !searching ? entries : entries.filter(({ v, ready, goal, attribution, progress }) =>
     matchesModel(versionKey(v, versionName(v), profileLabel(v, starterPle(v, native)) ?? '', attribution, quantGoalLabel(goal), goal === 'system' ? 'recommended' : goal ?? '', progress,
       ready ? 'downloaded ready' : '', ready ? tr('Downloaded') : '', v.custom ? tr('Local files') : ''), words));
   const groups = groupedVersions(filtered, words);
   const group = section && groups.find(([name]) => name === section);
-  const browsing = !searching && section === null && groups.length > 1 && entries.length > 4;
+  const browsing = !searching && section === null && (groups.length > 1 || (curatedRows.length > 0 && entries.length > curatedRows.length)) && entries.length > 3;
   const visible = !searching && group ? [group] : groups;
   const pinned = entries.filter(row => row.progress && row.v.id !== selectedId && (searching
     ? !filtered.includes(row) : browsing ? !shortlist.includes(row) : group && !group[1].includes(row)));
@@ -251,6 +270,7 @@ function VersionChoices({ versions, selectedId, selectedPle, native, hardware, c
   function row(entry: Entry, priority = false, groupedReason?: string) {
     const { v, ready, goal, attribution, progress, reason } = entry;
     const selected = v.id === selectedId;
+    const rank = !searching && section === null ? rankById.get(v.id) : undefined;
     const have = ready && !v.custom;
     const local = saved.get(v.id);
     const onDisk = v.files_on_disk && !ready;
@@ -263,11 +283,11 @@ function VersionChoices({ versions, selectedId, selectedPle, native, hardware, c
       : tr(onDisk ? 'Resume · {0}' : 'Download · {0}', [amount(size)]));
     const fit = reason ? null : quantFit(v, native, cache, hardware);
     const goalLabel = quantGoalLabel(goal);
-    const name = distinctName(priority ? versionName(v) : quantCode(v), v.id, repeated);
+    const name = distinctName(priority || rank ? versionName(v) : quantCode(v), v.id, repeated);
     const hint = goal === 'system' ? (fit === 'fits' ? tr('Likely to fit') : '') : goal === 'speed' ? tr('Lower precision') :
       goal === 'quality' ? tr('Higher precision') : '';
     const table = profileTable(v, ple);
-    const subtitle = priority && goal ? [name, table, hint] : [attribution, table, goalLabel];
+    const subtitle = rank ? [attribution, table] : priority && goal ? [name, table, hint] : [attribution, table, goalLabel];
     const disk = local?.diskGb ?? (local?.diskBytes ? local.diskBytes / 1e9 : null);
     const note = expanded && !v.custom ? (v.sourceFamily === 'nemochonk' ? nemochonkVersionHint(v.model)
       : versionNote(v.model, v.sourceFamily) || (v.sourceFamily === 'hy4-flash' ? hy4VersionHint(v.model) : '')) : '';
@@ -276,11 +296,11 @@ function VersionChoices({ versions, selectedId, selectedPle, native, hardware, c
     const tech = expanded && [...new Set([v.format, groupLabel(versionSource(v)), v.id].filter(Boolean))].join(' · ');
     const cacheNote = expanded && cache ? [tr('Conversation context'), cache.context, cache.kv, cache.drafter].filter(Boolean).join(' · ') : '';
     return <button key={v.id} type="button" className={cx('version-row', selected && 'is-on')}
-      data-id={v.id} data-goal={goal} aria-pressed={selected} disabled={!!reason} aria-disabled={!!reason}
+      data-id={v.id} data-goal={goal} data-rank={rank} aria-pressed={selected} disabled={!!reason} aria-disabled={!!reason}
       aria-describedby={groupedReason} onClick={() => choose(v)}>
-      <span className="version-row__lead">{priority && <Icon name={goal ? goalIcon[goal] : ready ? 'disk' : 'layers'} size={17}/>}</span>
+      <span className="version-row__lead">{rank ? <RankIcon rank={rank}/> : priority ? <Icon name={goal ? goalIcon[goal] : ready ? 'disk' : 'layers'} size={17}/> : null}</span>
       <span className="version-row__body">
-        <strong dir="auto">{highlight(priority && goal ? goalLabel : name, words)}</strong>
+        <strong dir="auto">{highlight(rank ? name : priority && goal ? goalLabel : name, words)}</strong>
         {subtitle.some(Boolean) && <span className="version-row__hint">{highlight(subtitle.filter(Boolean).join(' · '), words)}</span>}
         {badge && <span className="version-tag">{tr(badge)}</span>}
         {reason && !groupedReason && <span className="version-row__fit" data-fit="no">{tr(reason)}</span>}
@@ -356,11 +376,6 @@ function VersionChoices({ versions, selectedId, selectedPle, native, hardware, c
           {rows.map(entry => row(entry, false, shared))}
         </div>;
       })}
-    </div>
-    <div className="version-foot">
-      <span><Icon name="info" size={14}/>{tr('Choosing a version won’t load or download it.')}</span>
-      {onOwnGguf && <button type="button" className="version-foot__btn" title={tr('Use local model files (.strata or .gguf)…')}
-        onClick={() => { close(); onOwnGguf(); }}><Icon name="folder" size={14}/>{tr('Local files')}</button>}
     </div>
   </div>;
 }

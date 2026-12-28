@@ -7,6 +7,7 @@
 [data-theme='dark'] { --st-chart-decode: #34d399; --st-chart-prefill: #228963; }
 /* Crisp keyboard focus rings across buttons and links without disturbing mouse clicks or text inputs. */
 :focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+button:focus:not(:focus-visible), a:focus:not(:focus-visible), [tabindex]:focus:not(:focus-visible) { outline: none; }
 button:focus-visible, a:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
 input:not([type='checkbox']):not([type='radio']):not([type='range']):focus-visible,
 textarea:focus-visible { outline: none; }
@@ -660,17 +661,19 @@ html[data-motion='reduced'] .dictation-feedback, html[data-motion='reduced'] .di
 .native-image-reading input[type=checkbox]:checked:after,.native-gpu-options input[type=checkbox]:checked:after{opacity:1}
 .native-image-reading input[type=checkbox]:focus-visible,.native-gpu-options input[type=checkbox]:focus-visible{outline:2px solid var(--st-focus);outline-offset:3px}
 .native-image-reading input[type=checkbox]:disabled,.native-gpu-options input[type=checkbox]:disabled{opacity:.5;cursor:default}
-/* Manage models: clean spacious list with family + version title, inline status badge, and unified footer actions. */
-.dialog-surface.native-manage-dialog { width:min(600px,calc(100vw - 40px)); max-width:none; }
+/* Manage models: clean spacious list with logo + model name, outline quant/size pill beneath, and unified actions. */
+.dialog-surface.native-manage-dialog { width:min(640px,calc(100vw - 40px)); max-width:none; }
 .native-manage-dialog > .dialog-actions { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .native-manage-import { margin-right:auto; }
 .native-manage { display:grid; gap:12px; min-width:0; }
 .native-manage-list { display:grid; gap:10px; max-height:min(60vh,420px); overflow-y:auto; }
 .native-manage-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:16px; padding:14px 16px; border:1px solid var(--st-line); border-radius:14px; background:var(--st-surface); }
 .native-manage-row[data-selected] { border-color:var(--st-accent); background:var(--st-accent-surface); }
-.native-manage-name { display:grid; gap:4px; min-width:0; }
+.native-manage-identity { display:flex; align-items:center; gap:12px; min-width:0; }
+.native-manage-name { display:grid; justify-items:start; gap:6px; min-width:0; }
 .native-manage-title { display:flex; align-items:center; flex-wrap:wrap; gap:8px; min-width:0; }
 .native-manage-title strong { font-size:var(--st-fs-base); font-weight:600; line-height:1.3; }
+.native-manage-pill { display:inline-flex; align-items:center; gap:5px; max-width:100%; padding:2px 9px; border-radius:var(--st-r-pill); border:1px solid var(--ui-edge, var(--st-line)); background:transparent; color:var(--st-ink-muted); font-size:var(--st-fs-xs); font-weight:var(--st-fw-medium); font-variant-numeric:tabular-nums; line-height:1.4; }
 .native-manage-name small { color:var(--st-ink-muted); font-size:var(--st-fs-xs); font-variant-numeric:tabular-nums; line-height:1.4; }
 .native-manage-actions { display:flex; align-items:center; gap:8px; flex-shrink:0; }
 .native-manage-empty { padding:24px 8px; text-align:center; }

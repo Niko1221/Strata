@@ -47,7 +47,7 @@ test('Models starts on prepared versions with the saved context and a direct Loa
   const html = render([]);
   assert.match(html, /aria-current="page"[^>]*>[^]*?My models/);
   assert.match(html, /32K context/);
-  assert.match(html, /aria-label="Load Qwen3.8-Flash-Next · GSQ-RCO · Q2_0"/);
+  assert.match(html, /aria-label="Load Qwen3.8 Flash Next · GSQ-RCO · Q2_0"/);
   assert.doesNotMatch(html, /selected for the next load|Download &amp; load|128K context/);
 });
 

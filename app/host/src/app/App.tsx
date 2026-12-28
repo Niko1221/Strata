@@ -9,7 +9,7 @@ import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions } from '../l
 import { failedRetriesAfter, hostSeemsStopped } from '../lib/connection-retry';
 import { AppUpdateReview } from '../components/AppUpdateReview';
 import { DesktopActions } from '../components/DesktopActions';
-import { WindowTitleBar } from '../components/WindowTitleBar';
+import { TitleBarChatSlot, WindowTitleBar } from '../components/WindowTitleBar';
 import { useAppMode } from '../lib/app-mode';
 import { Sidebar } from './Sidebar';
 import { CommandPalette } from './CommandPalette';
@@ -109,19 +109,22 @@ function AppShell() {
     const { module: settingsCode, ...settingsLoad } = useAsyncScreen(loadSettings, settingsWanted);
     const appMode = useAppMode();
     const customChrome = appMode.mode === 'window' && appMode.customChrome === true;
+    const [chatTitleSlot, setChatTitleSlot] = useState<HTMLDivElement | null>(null);
     const route = location.route === 'tuning' ? 'models' : location.route;
     const screen = route === 'chat' || route === 'settings' ? null : screens[route];
     return (<div className="app" data-custom-chrome={customChrome || undefined} data-sidebar-hidden={compact || sidebarHidden || undefined} data-layout={mobile ? 'mobile' : compact ? 'compact' : 'desktop'} data-nav-open={navOpen || undefined} data-focus={focus && location.route === 'chat' || undefined}>
-      {customChrome && <WindowTitleBar title={windowTitle} platform={appMode.platform}/>}
+      {customChrome && <WindowTitleBar title={windowTitle} platform={appMode.platform} sidebarCollapsed={compact ? !navOpen : sidebarHidden} onChatSlot={setChatTitleSlot}/>}
       {ready && <><DesktopActions/><AppUpdateReview/></>}
       <Sidebar containerRef={navRef}/>
       {tr(navOpen && compact ? <button className="nav-scrim" tabIndex={-1} aria-hidden="true" aria-label={tr("Close navigation")} onClick={() => setNavOpen(false)}/> : null)}
       <main className="main">
+        <TitleBarChatSlot.Provider value={customChrome ? chatTitleSlot : null}>
         <SidebarMode.Provider value={compact ? 'overlay' : sidebarHidden ? 'hidden' : 'visible'}>
           <ConnectionBar />
           {tr(focus && location.route === 'chat' ? <FocusBar /> : null)}
           {tr(!ready ? <BootSkeleton /> : screen ? <RouteView key={route} load={screen}/> : <ChatScreen />)}
         </SidebarMode.Provider>
+        </TitleBarChatSlot.Provider>
       </main>
       <CommandPalette open={paletteOpen}/>
       {settingsWanted && settingsCode && <settingsCode.SettingsScreen />}

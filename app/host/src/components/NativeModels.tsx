@@ -5,7 +5,7 @@ import { ModelConnections, ModelEngines, ModelTabs, type ModelView } from './Mod
 import { ModelsLoading, ModelsReadError, ModelActionError } from './ModelFeedback';
 import { ManagedVersions, ModelLibrary } from './ModelLibrary';
 import { contextLabel, validContext, instanceContext, workNotice } from '../lib/model-context';
-import { inUse, localLoadOptions, reviewedInstances, savedLoad, type LibraryEntry, type InstalledModel } from '../lib/model-library';
+import { inUse, libraryEntries, localLoadOptions, reviewedInstances, savedLoad, type LibraryEntry, type InstalledModel } from '../lib/model-library';
 import { gpuUnavailable } from '../lib/model-pick';
 import { quantFit, quantReadyIds, quantRecommendations, quantUnavailable } from '../lib/quant-recommendations';
 import { tr } from '../lib/i18n';
@@ -26,6 +26,7 @@ import { NativeProgress } from './NativeProgress';
 import { useKept } from '../lib/kept-state';
 import { ModelLogo } from './ModelLogo';
 import { EngineWarning, engineMissing as engineMissingFor } from './EngineWarning';
+import { EngineRequiredDialog } from './EngineRequiredDialog';
 import { EngineUpdateDialog } from './EngineUpdateDialog';
 import { EngineUpdateCard } from './EngineUpdateCard';
 import { gb } from '../lib/format';
@@ -155,8 +156,14 @@ export function NativeModels({ onOtherModels, onImport }: {
     const [toastedJob, setToastedJob] = useKept('models.toasted', ''), [appliedSig, setAppliedSig] = useKept('models.applied', '');
     const presetPending = useRef(false), visionPicks = useRef(new Map<string, string>());   // Read pictures per version: what the person set, or what the version opened with; later reports of the host never overwrite it
     const [deleting, setDeleting] = useState<string | null>(null), [resetting, setResetting] = useState<string | null>(null);
+    const [enginePrompt, setEnginePrompt] = useState<LibraryEntry | null>(null);
     const families = useMemo(() => nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models),
         [native?.catalog?.families, native?.installed?.models]);
+    const downloadedCount = useMemo(() => {
+        if (!native) return 0;
+        const { running: r, downloaded: d } = libraryEntries(native, families);
+        return r.length + d.length;
+    }, [native, families]);
     // A background catalog refresh must never substitute another version or unmount a dirty editor.
     const [target, setTarget] = useState<{ group: typeof families[number]; version: CatalogVersion; saved?: InstalledModel } | null>(null);
     const restoreManage = useRef(false);
@@ -937,7 +944,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         setEngineTab(false);
         setRoles(null); setSplit('auto'); setContext(v.context ?? 32768); setVision(v.vision ?? 'no'); setKv(v.kv ?? 'int8'); setLowRam(v.low_ram ?? 'auto'); }}/> : null}{tuningPage ? <Btn icon="models" size="sm" variant="ghost" onClick={() => setManage(true)}>{tr("Manage models")}</Btn> : null}</span></div>
       <div className="native-version"><VersionPicker native={native} versions={selectedFamily?.sizes ?? []}
-        familyTitle={selectedFamily?.title} selectedId={selectedSize.id} selectedPle={q4Ple} details={expert} downloaded={readyIds}
+        familyId={selectedFamily?.family} familyTitle={selectedFamily?.title} selectedId={selectedSize.id} selectedPle={q4Ple} details={expert} downloaded={readyIds}
         hardware={labelHardware} cache={{ context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }}
         goals={quantRecommendations(selectedFamily?.sizes ?? [], native, { context, kv: q4Kv, drafter: fitDrafter, ple:q4Ple, pleModel:selectedSize.id }, deviceError ? null : labelHardware)}
         unavailable={v => quantUnavailable(v, native)}
@@ -1018,7 +1025,7 @@ export function NativeModels({ onOtherModels, onImport }: {
         actions={tuningPage ? expertButton : view !== 'api' && view !== 'engines' && !emptyLibrary && !emptyCatalog &&
           <Btn icon="folder-plus" onClick={onImport ?? onOtherModels}>{tr('Import model')}</Btn>}>
       {tuningPage ? settings : <>
-        <ModelTabs view={view} onChange={setView}/>
+        <ModelTabs view={view} onChange={setView} downloadedCount={downloadedCount}/>
         {view === 'engines' ? <ModelEngines/> : view === 'api' ? <ModelConnections/> : <div className="models-content">
           {active && !panel && <NativeProgress job={active} label={jobLabel(active)}/>}
           {!panel && error && <ModelActionError message={error} {...storageIssue} onDismiss={() => setError('')}/>}
@@ -1046,18 +1053,19 @@ export function NativeModels({ onOtherModels, onImport }: {
               <p>{tr(gpuUnavailable(native)!)}</p></div>
               <Btn size="sm" icon="refresh" onClick={retryInventory}>{tr('Check again')}</Btn>
               <Btn size="sm" onClick={() => setView('api')}>{tr('API connections')}</Btn>
-            </section> : view === 'library' && readyIds.size > 0 ? <EngineWarning native={native} family={selectedFamily?.family} onReview={() => openEngineReview(true)}/> : null}
+            </section> : view === 'library' && readyIds.size > 0 ? <EngineWarning native={native} family={selectedFamily?.family} onReview={() => setView('engines')}/> : null}
             {!panel && engineUpdate}
             {view === 'discover' ? <Suspense fallback={<ModelsLoading label={tr('Loading…')}/>}><ModelDiscover native={native} families={families}
                   pending={pendingRow} multiple={expert && multiple}
                   onLoad={row => void loadSaved(row)} onUnload={id => void loadedAction('instances/' + id + '/unload')}
                   onDownload={version => void downloadVersion(version)} onConfigure={configure} onImport={onImport ?? onOtherModels}/></Suspense> :
               <ModelLibrary native={native} families={families} activeChats={!panel && activeChats} remoteChat={remoteChat} streaming={streaming} pending={pendingRow} multiple={expert && multiple}
-                  onInstance={path => void loadedAction(path)} onExtra={reviewExtra} onLoad={row => void loadSaved(row)} onReviewEngine={() => openEngineReview(true)} onBrowse={() => setView('discover')}
+                  onInstance={path => void loadedAction(path)} onExtra={reviewExtra} onLoad={row => void loadSaved(row)} onNeedsEngine={row => setEnginePrompt(row)} onReviewEngine={() => setView('engines')} onBrowse={() => setView('discover')}
                   onImport={onImport ?? onOtherModels} onManage={() => setManage(true)} onConfigure={configure} onOther={onOtherModels}/>}
             </>}
           </>}
         </div>}
+        <EngineRequiredDialog entry={enginePrompt} native={native} onClose={() => setEnginePrompt(null)} onLoadedReady={entry => void loadSaved(entry)}/>
         <Dialog open={panel} closing={closing} onClosed={closePanel} className="model-config" title={<span className="model-config-title">
               <ModelLogo family={selectedFamily?.family} title={selectedFamily?.title} size={32}/>
               {selectedFamily?.title ?? tr('Model settings')}

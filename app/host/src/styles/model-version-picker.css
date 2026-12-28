@@ -127,13 +127,15 @@
 .version-menu .version-row {
   display: grid;
   width: 100%;
-  grid-template-columns: 17px minmax(0,1fr) auto 15px;
+  grid-template-columns: 20px minmax(0,1fr) auto 15px;
   gap: 3px 11px;
   padding: 9px 12px;
   min-height: 44px;
 }
 .version-menu .version-row:disabled { opacity: 1; color: var(--st-ink-muted); cursor: default; }
-.version-row__lead { align-self: start; padding-top: 2px; }
+.version-row__lead { align-self: start; padding-top: 1px; display: inline-flex; align-items: center; justify-content: center; color: var(--st-ink-soft); }
+.version-rank-icon { display: block; color: var(--st-ink-soft); flex: none; }
+.version-row.is-on .version-rank-icon { color: var(--st-ink); }
 .version-row__body { grid-column: 2; display: grid; min-width: 0; gap: 2px; }
 .version-row__size, .version-row__fit, .version-row__tech, .version-row__hint, .version-warning {
   font-size: var(--st-fs-sm);

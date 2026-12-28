@@ -45,7 +45,7 @@
   --st-accent-ink:#ffffff;
   --st-accent-tint:#ecfdf5;
   --st-accent-text:#0c8a60;      /* accent used as text on light */
-  --st-focus:#405de6;
+  --st-focus:#5e626a;
 
   --st-info:#0f97ff;     --st-info-tint:#e8f4ff;    --st-info-text:#0668c2;
   --st-warn:#e39b0b;     --st-warn-tint:#fff6e0;    --st-warn-text:#8a5a00;   /* (derived) */
@@ -76,7 +76,7 @@
   --st-accent-ink:#052e20;
   --st-accent-tint:rgba(52,211,153,.12);
   --st-accent-text:#4ade80;
-  --st-focus:#7b93ff;
+  --st-focus:#9aa0a8;
 
   --st-info:#3aa9ff;     --st-info-tint:rgba(58,169,255,.12);  --st-info-text:#7cc4ff;
   --st-warn:#f5b53d;     --st-warn-tint:rgba(245,181,61,.12);  --st-warn-text:#f8c96a;

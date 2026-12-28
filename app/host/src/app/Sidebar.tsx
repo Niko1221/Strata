@@ -24,8 +24,8 @@ import { useMedia } from '../lib/responsive';
 import { historyEvent, historyMatches, setHistoryJump, type ChatFilter, type HistoryMatch, type HistoryView } from '../lib/chat-history';
 import { useImeKeys } from '../lib/ime-keys';
 import type { Session } from '../lib/types';
-import { MOD, runCommand, APP_COMMANDS, commandBinding } from '../lib/commands';
-import { bindingKeys, useBindings } from '../lib/shortcut-bindings';
+import { runCommand } from '../lib/commands';
+import { useBindings } from '../lib/shortcut-bindings';
 import { useListWindow } from '../components/ListTools';
 import { Btn, Dialog, Icon, IconBtn, Select, Empty, type IconName } from '../components/ui';
 import { workspaceIdForSession } from '../lib/session-workspace';
@@ -276,10 +276,7 @@ export function Sidebar({ containerRef }: {
         <SidebarUpdateCard collapsed={collapsed}/>
         {status === 'No model loaded' && !workingLine && !remoteChoice ?
           <NavLink route="models" label={tr("Models")} icon="models" current={location.route === 'tuning' ? 'models' : location.route}/> :
-        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => {
-          if (remoteChoice) { setSettingsSection('Models'); go('settings'); }
-          else go('models');
-        }} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, workingLine ?? modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/><span className="enginechip__dot"/></span><span className="enginechip__text nav__rail-hide"><span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{workingLine ?? modelQuant}</span></span></button>}
+        <button className="enginechip" data-state={status === 'Ready' ? 'ready' : ['Reading prompt', 'Thinking', 'Generating', 'Loading'].includes(status) ? 'busy' : 'off'} data-active={['models', 'tuning'].includes(location.route) || undefined} aria-current={['models', 'tuning'].includes(location.route) ? 'page' : undefined} onClick={() => go('models')} title={tr("{0} \u00B7 {1} \u00B7 {2}", [modelName, workingLine ?? modelQuant, tr(status)])} aria-label={tr("{0} \u00B7 {1}", [modelName, workingLine ?? modelQuant])}><span className="enginechip__family"><Icon name={modelFamilyIcon(current?.family)} size={20}/><span className="enginechip__dot"/></span><span className="enginechip__text nav__rail-hide"><span className="enginechip__title">{modelName}</span><span className="enginechip__sub">{workingLine ?? modelQuant}</span></span></button>}
         <DownloadsDock onReviewStorage={() => { setSettingsSection('Storage'); go('settings'); }}/>
         <NavLink route="tasks" label={tr("Tasks")} icon="clock" current={location.route} badge={boardNeed > 0 ? boardNeed : undefined}/>
         {spaciousNav ? <NavLink route="monitor" label={tr("Monitor")} icon="activity" current={location.route}/> : null}
@@ -597,7 +594,6 @@ function MoreMenu({ current, settingsOpen, spaciousNav, compact, collapsed }: {
         ? ([{ route: 'skills', label: 'Skills', icon: 'skills' }, { route: 'serving', label: 'Serving', icon: 'link' }] as const)
         : ([{ route: 'skills', label: 'Skills', icon: 'skills' }, { route: 'monitor', label: 'Monitor', icon: 'activity' }, { route: 'serving', label: 'Serving', icon: 'link' }] as const);
     const overflowActive = overflowRoutes.some(d => d.route === current) || settingsOpen;
-    const shortcut = commandBinding(APP_COMMANDS.find(c => c.id === 'settings')!);
     const leaveMenu = () => { setOpen(false); setNavOpen(false); };
     return <>
       <button ref={ref} className="navitem nav__more" title={tr("More")} aria-label={tr("More")} aria-haspopup="menu" aria-expanded={open}
@@ -616,8 +612,7 @@ function MoreMenu({ current, settingsOpen, spaciousNav, compact, collapsed }: {
           <Icon name="download"/>{tr('Update available')}
         </button>}
         <button type="button" role="menuitem" className="menu__item" aria-current={settingsOpen ? 'page' : undefined} aria-label={tr('Settings')} onClick={() => { leaveMenu(); go('settings'); }}>
-          <Icon name="settings"/>{tr("Settings")}…
-          {shortcut && <kbd className="more-shortcut" dir="ltr" aria-hidden="true">{bindingKeys(shortcut, MOD).join(' ')}</kbd>}
+          <Icon name="settings"/>{tr("Settings")}
         </button>
         {appMode.canQuit && <><div className="more-separator" role="separator"/>
           <button type="button" role="menuitem" className="menu__item" aria-label={tr('Quit Strata')} onClick={() => { setOpen(false); setNavOpen(false); setQuitOpen(true); }}>

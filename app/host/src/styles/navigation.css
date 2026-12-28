@@ -1,11 +1,17 @@
-/* Custom integrated top window chrome (Windows borderless + macOS Overlay titlebar). */
+/* Unified borderless top chrome (Windows borderless + macOS Overlay titlebar). */
 .app[data-custom-chrome='true'] {
-  --st-titlebar-h: 34px;
+  --st-titlebar-h: 40px;
   grid-template-rows: var(--st-titlebar-h) minmax(0, 1fr);
 }
 .app[data-custom-chrome='true'] > .nav,
 .app[data-custom-chrome='true'] > .main {
   grid-row: 2;
+}
+.app[data-custom-chrome='true'][data-layout='desktop'] > .nav > .nav__top {
+  display: none;
+}
+.app[data-custom-chrome='true'][data-layout='desktop'] > .nav > .nav__scroll {
+  padding-top: 6px;
 }
 .app[data-custom-chrome='true']:not([data-layout='desktop']) > .nav {
   top: var(--st-titlebar-h);
@@ -25,35 +31,119 @@
   min-width: 0;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-app-region: drag;
   background: transparent;
   color: var(--st-ink-muted);
   z-index: 30;
 }
+.window-titlebar button,
+.window-titlebar a,
+.window-titlebar [data-no-drag] {
+  -webkit-app-region: no-drag;
+}
 .window-titlebar[data-platform='darwin'] {
   padding-inline-start: 78px;
 }
-.window-titlebar__drag {
-  flex: 1;
-  min-width: 0;
+.window-titlebar__left {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding-inline: 14px;
-  cursor: default;
+  width: var(--st-nav-w);
+  flex: none;
+  padding-inline: 16px 10px;
+  box-sizing: border-box;
+  -webkit-app-region: drag;
 }
-.window-titlebar__mark {
+.window-titlebar[data-sidebar-collapsed='true'] .window-titlebar__left,
+.window-titlebar[data-platform='darwin'] .window-titlebar__left {
+  width: auto;
+  justify-content: flex-start;
+  gap: 10px;
+}
+.window-titlebar__brand {
   display: inline-flex;
   align-items: center;
+  padding: 4px 2px;
+  border-radius: var(--st-r-sm);
+  color: var(--st-ink);
+  text-decoration: none;
   flex: none;
-  opacity: 0.85;
 }
-.window-titlebar__title {
-  font-size: 12px;
-  font-weight: 500;
+.window-titlebar__nav-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.window-titlebar__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--st-r-sm);
+  background: transparent;
   color: var(--st-ink-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: background-color var(--st-t-micro) var(--st-ease-standard), color var(--st-t-micro) var(--st-ease-standard);
+}
+.window-titlebar__icon:hover {
+  background: var(--st-fill-hover);
+  color: var(--st-ink);
+}
+.window-titlebar__icon:active {
+  background: var(--st-fill-press);
+}
+.window-titlebar__drag {
+  flex: 1;
+  min-width: 32px;
+  cursor: default;
+  -webkit-app-region: drag;
+}
+.window-titlebar__right {
+  display: inline-flex;
+  align-items: stretch;
+  flex: none;
+}
+.window-titlebar__chat-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-inline: 6px;
+}
+.window-titlebar__chat-actions:empty {
+  display: none;
+}
+.window-titlebar__chat-actions .st-btn--icon {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: var(--st-r-sm);
+  color: var(--st-ink-muted);
+}
+.window-titlebar__chat-actions .st-btn--icon:hover {
+  color: var(--st-ink);
+}
+.window-titlebar__chat-actions:not(:empty) + .window-titlebar__controls {
+  position: relative;
+  margin-inline-start: 4px;
+  padding-inline-start: 4px;
+}
+.window-titlebar__chat-actions:not(:empty) + .window-titlebar__controls::before {
+  content: '';
+  position: absolute;
+  inset-inline-start: 0;
+  top: 10px;
+  bottom: 10px;
+  width: 1px;
+  background: var(--ui-rule);
+}
+.window-titlebar[data-platform='darwin'] .window-titlebar__chat-actions {
+  padding-inline-end: 12px;
 }
 .window-titlebar__controls {
   display: inline-flex;

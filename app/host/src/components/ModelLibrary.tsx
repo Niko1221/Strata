@@ -4,7 +4,7 @@ import { localeTag, tr } from '../lib/i18n';
 import { sizeGb } from '../lib/format';
 import { libraryEntries, libraryAction, modelActionText, libraryUnavailable, inUse, type LibraryEntry, type InstalledModel } from '../lib/model-library';
 import { refreshNative, type ModelExtra, type NativeState } from '../lib/native';
-import { catalogVersionLabel, type CatalogModel, type CatalogVersion } from '../lib/native-catalog';
+import { catalogVersionLabel, displayModelTitle, type CatalogModel, type CatalogVersion } from '../lib/native-catalog';
 import { quantEligibility } from '../lib/quant-recommendations';
 import { gpuUnavailable, isModelPick } from '../lib/model-pick';
 import { rows as gpuRows } from '../lib/gpu-roles';
@@ -35,6 +35,7 @@ interface LibraryProps {
     onImport?: () => void;
     onExtra?: (entry: LibraryEntry, extra: ModelExtra) => void;
     onLoad: (entry: LibraryEntry) => void;
+    onNeedsEngine?: (entry: LibraryEntry) => void;
     onReviewEngine?: () => void;
     onInstance: (path: string) => void;
     onManage: () => void;
@@ -98,7 +99,23 @@ function LibrarySearch({query, setQuery, matches, total, pinned}: {
     </>;
 }
 
-export function ModelLibrary({ native, families, pending, multiple, remoteChat, streaming, activeChats, onConfigure, onBrowse, onImport, onLoad, onReviewEngine, onExtra, onInstance, onManage, onOther }: LibraryProps) {
+export function entryNeedsEngine(entry: LibraryEntry, native: NativeState): boolean {
+    if (gpuUnavailable(native)) return false;
+    const action = libraryAction(entry, native);
+    if (action === 'engine') return true;
+    if (action !== 'unsupported' || !entry.saved?.ready) return false;
+    const reason = libraryUnavailable(entry, native);
+    if (reason === 'Install a compatible engine to load this model.') return true;
+    const v = entry.version;
+    if (!v) return native.engine?.usable === false;
+    return v.qwen4?.engine_exists === false
+        || v.ling32?.engine_exists === false
+        || v.nemochonk?.engine_exists === false
+        || v.engine_has_program === false
+        || native.engine?.usable === false;
+}
+
+export function ModelLibrary({ native, families, pending, multiple, remoteChat, streaming, activeChats, onConfigure, onBrowse, onImport, onLoad, onNeedsEngine, onReviewEngine, onExtra, onInstance, onManage, onOther }: LibraryProps) {
     const root = useModelScroll<HTMLDivElement>('library');
     const [view, setView] = useKept('models.library.search', {query: '', ready: BATCH, incomplete: BATCH});
     const {query} = view;
@@ -116,15 +133,14 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
     const matchesQuery = (entry: LibraryEntry) => matchesModel(keys.get(entry) ?? '', words);
     const repeated = useMemo(() => duplicateCustomIds(native.installed?.models ?? []), [native.installed]);
     const cards = gpuRows(native.hardware?.gpus, native.hardware?.engine_vendor);
-    const ready: LibraryEntry[] = [], incomplete: LibraryEntry[] = [];
+    const ready: LibraryEntry[] = [];
     for (const entry of downloaded) {
         if (!matchesQuery(entry)) continue;
-        if (libraryAction(entry, native) !== 'load') incomplete.push(entry);
-        else if (entry.version && isModelPick(entry.version, native) && quantEligibility(entry.version, native) === 'eligible') ready.unshift(entry);
+        if (libraryAction(entry, native) === 'load' && entry.version && isModelPick(entry.version, native) && quantEligibility(entry.version, native) === 'eligible') ready.unshift(entry);
         else ready.push(entry);
     }
     // Keep active work visible even when the query only matches a downloaded build.
-    const matches = ready.length + incomplete.length + running.filter(matchesQuery).length;
+    const matches = ready.length + running.filter(matchesQuery).length;
     const active = native.jobs.find(j => j.state === 'running');
     const busy = !!pending || !!active || running.some(row => row.instance.status !== 'ready');
     const empty = !running.length && !downloaded.length && native.available && native.installed && !native.checking && !native.error && !busy;
@@ -136,10 +152,11 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
     const path = native.downloadDirectory ?? native.installed?.data_folder;
     function row(entry: LibraryEntry) {
         const {id, version, family, saved, instance} = entry;
-        const title = family?.title || saved?.model_name || instance?.label || id;
+        const title = displayModelTitle(family?.family, family?.title || saved?.model_name || instance?.label || id);
         const name = distinctName(version ? versionName(version) : saved?.display_name || id, id, repeated);
         const label = [title, name !== title && name].filter(Boolean).join(' · ');
         const action = libraryAction(entry, native);
+        const needsEngine = !instance && entryNeedsEngine(entry, native);
         const context = instance ? instanceContext(instance) : saved?.context;
         const estimate = instance && version && versionMemoryGb(version);
         const pick = version && isModelPick(version, native) && quantEligibility(version, native) === 'eligible';
@@ -198,7 +215,12 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
                     onClick={() => onInstance('instances/' + instance.id + '/unload')}>{tr('Unload')}</Btn>
                  : action === 'load' ? <Btn variant={pick ? "primary" : "secondary"} icon="play" disabled={busy || !native.available || loadBusy}
                     aria-label={tr('Load {0}', [label])} onClick={() => onLoad(entry)}>{tr('Load')}</Btn>
-                 : action === 'engine' ? <Btn onClick={() => onReviewEngine ? onReviewEngine() : navigate('models', undefined, {view:'engines'})}>{tr(modelActionText(action))}</Btn>
+                 : needsEngine ? <>
+                    <Btn variant="secondary" icon="play" disabled={busy || !native.available || loadBusy}
+                      aria-label={tr('Load {0}', [label])}
+                      onClick={() => onNeedsEngine ? onNeedsEngine(entry) : onReviewEngine ? onReviewEngine() : navigate('models', undefined, {view:'engines'})}>{tr('Load')}</Btn>
+                    {version && <Btn disabled={busy} onClick={() => onConfigure(version)}>{tr('Model settings')}</Btn>}
+                  </>
                  : action === 'locate' ? <Btn icon="folder" onClick={saved?.canRelink ? () => navigate('models','local-import',{relink:saved.model}) : onImport ?? onOther}>{tr(modelActionText(action))}</Btn>
                  : !version ? !native.catalog?.error && !native.error && <RetryButton retry={() => refreshNative(true)} disabled={busy}/>
                  : <Btn disabled={busy} onClick={() => onConfigure(version)}>
@@ -222,10 +244,6 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
                 </> : tr('Ready to load')}</span>
             </div>
             <LibraryRows limit={view.ready} onMore={() => setView({...view, ready: view.ready + BATCH})} entries={ready} row={row} title={tr('Downloaded')}/>
-        </section>}
-        {incomplete.length > 0 && <section>
-            <h2 className="library-heading"><Icon name="warning" size={18}/>{tr('Needs attention')}</h2>
-            <LibraryRows limit={view.incomplete} onMore={() => setView({...view, incomplete: view.incomplete + BATCH})} entries={incomplete} row={row} title={tr('Needs attention')}/>
         </section>}
         {empty && <section className="library-empty st-card">
             <StateMark icons={['download', 'layers', 'model-file']}/>
@@ -278,29 +296,36 @@ export function ManagedVersions({ native, families, currentId, busy, onUse, onDe
     function row(m: InstalledModel) {
         const item = versions.get(m.model), v = item?.v, fam = item?.family;
         const loaded = native.instances.some(i => i.model === m.model && i.status === 'ready');
-        const title = m.custom ? distinctName(m.display_name || (v ? versionName(v) : m.model_name ?? m.model), m.model, repeated)
-            : v && fam ? [fam.title, versionName(v)].join(' · ') : m.model_name ?? m.model;
-        const detail = [
-            m.custom ? tr('Custom') : '',
-            m.custom ? fam?.title ?? m.base_model : v ? catalogVersionLabel(v) : '',
+        const modelName = m.custom
+            ? distinctName(m.display_name || (v ? versionName(v) : m.model_name ?? m.model), m.model, repeated)
+            : displayModelTitle(fam?.family, fam?.title || m.model_name || m.model);
+        const quantLabel = m.custom
+            ? (fam ? displayModelTitle(fam.family, fam.title) : m.base_model || tr('Local'))
+            : (v ? (catalogVersionLabel(v) || versionName(v)) : m.display_name || '');
+        const pillParts = [
+            quantLabel,
             m.diskGb ? sizeGb(m.diskGb) : '',
-        ].filter(part => part && (!v || part !== versionName(v))).join(' · ');
+        ].filter(Boolean);
+        const pillText = pillParts.join(' · ');
+        const ariaTitle = m.custom ? modelName : [modelName, quantLabel && quantLabel !== modelName ? quantLabel : ''].filter(Boolean).join(' · ');
         const selected = currentId === m.model;
         return <li className="native-manage-row" key={m.model} tabIndex={-1} data-selected={selected || undefined}>
-            <span className="native-manage-name">
-                <span className="native-manage-title"><strong>{title}</strong>
-                    <span className={loaded ? 'version-tag version-tag--have' : m.custom ? 'version-tag version-tag--custom' : 'version-tag'}>
-                        {tr(loaded ? 'Loaded' : m.custom ? 'Local' : 'Downloaded')}
+            <span className="native-manage-identity">
+                <ModelLogo family={fam?.family} title={modelName} size={36}/>
+                <span className="native-manage-name">
+                    <span className="native-manage-title">
+                        <strong>{modelName}</strong>
+                        {loaded && <span className="version-tag version-tag--have">{tr('Loaded')}</span>}
                     </span>
+                    {pillText && <span className="native-manage-pill">{pillText}</span>}
                 </span>
-                {detail && <small>{detail}</small>}
             </span>
             <span className="native-manage-actions">
-                <Btn size="sm" aria-label={[tr(selected ? 'Selected' : 'Use version'), title].join(' · ')}
+                <Btn size="sm" aria-label={[tr(selected ? 'Selected' : 'Use version'), ariaTitle].join(' · ')}
                     disabled={busy || !v || selected} onClick={() => v && onUse(v)}>
                     {tr(selected ? 'Selected' : 'Use version')}
                 </Btn>
-                <Btn size="sm" icon="trash" variant="danger" aria-label={[tr(m.custom ? 'Remove from library' : 'Delete'), title].join(' · ')}
+                <Btn size="sm" icon="trash" variant="danger" aria-label={[tr(m.custom ? 'Remove from library' : 'Delete'), ariaTitle].join(' · ')}
                     disabled={busy} onClick={() => onDelete(m.model)}>
                     {tr(m.custom ? "Remove from library" : "Delete")}
                 </Btn>

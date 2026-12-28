@@ -215,14 +215,15 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
       : protocol === 'openai-responses'
         ? { model: model.id, input: messages, instructions: systemPrompt, stream: true, store: false }
         : { model: model.id, messages, stream: true, ...(['openai', 'deepseek', 'openrouter', 'google', 'moonshotai'].includes(connection.provider) ? { stream_options: { include_usage: true } } : {}) };
-    // Match the native composer's effort names. Unknown support and other protocols keep provider defaults.
+    // Forward explicit non-Default thinking selections cleanly to every provider protocol while keeping Default untouched.
+    const requested = typeof thinking === 'string' ? thinking.trim().toLowerCase() : '';
+    const hasExplicitChoice = !!requested && requested !== 'default' && requested !== 'provider default';
     const efforts = connectionReasoningEfforts(connection, {
       id: isQwen4ModelId(model.id) ? model.id : undefined,
       reasoning: model.reasoning ?? knownThinks(connection, model.id),
-    });
-    const requested = typeof thinking === 'string' ? thinking.toLowerCase() : '';
+    }, { explicit: hasExplicitChoice });
     const choice = (efforts === QWEN4_LOCAL_EFFORTS || efforts === QWEN4_EFFORT_API_LEVELS) && /^x-?high$/.test(requested) ? 'max' : requested;
-    if (efforts && Object.hasOwn(efforts, choice)) {
+    if (efforts && hasExplicitChoice && Object.hasOwn(efforts, choice)) {
       const effort = efforts[choice];
       switch (connectionReasoningFormat(connection)) {
         case 'strata':
@@ -236,6 +237,20 @@ export function createModelProviders({ directory, changed = () => {}, fetchImpl 
           payload.thinking = { type: choice === 'off' ? 'disabled' : 'enabled' };
           if (choice !== 'off') payload.reasoning_effort = effort;
           break;
+        case 'anthropic': {
+          if (choice === 'off') {
+            payload.thinking = { type: 'disabled' };
+          } else {
+            const budgets = { low: 2048, medium: 8192, high: 16384, max: 32768 };
+            const budgetTokens = budgets[choice] ?? 8192;
+            const maxAllowed = model.maxOutput || knownOutput(connection, model.id) || Math.max(payload.max_tokens, budgetTokens + 4096);
+            const effectiveBudget = Math.max(1024, Math.min(budgetTokens, maxAllowed - 1024));
+            if (payload.max_tokens <= effectiveBudget) payload.max_tokens = Math.min(maxAllowed, effectiveBudget + 4096);
+            payload.thinking = { type: 'enabled', budget_tokens: effectiveBudget };
+          }
+          break;
+        }
+        case 'google':
         default:
           payload.reasoning_effort = effort;
       }

@@ -234,13 +234,18 @@ function hy4Meta(inst) {
 export const OPENROUTER_EFFORTS = efforts('none', 'low', 'medium', 'high', 'xhigh');
 const DEEPSEEK_EFFORTS = efforts('none', 'low', 'high', 'high', 'max');
 const EFFORT_API_LEVELS = efforts('none', 'low', 'medium', 'high', 'high');
+const ANTHROPIC_EFFORTS = efforts(null, 'low', 'medium', 'high', 'max');
 export const REASONING_FORMATS = Object.freeze(['auto', 'default', 'strata', 'deepseek', 'effort']);
 const isOpenRouter = conn => conn.provider === 'openrouter' || /(^|\.)openrouter\.ai$/i.test(URL.parse(conn.baseUrl)?.hostname);
 export function connectionReasoningFormat(conn) {
   if (conn.protocol === 'openai-responses') return conn.reasoningFormat === 'default' ? 'default' : 'responses';
+  if (conn.protocol === 'anthropic') return conn.reasoningFormat === 'default' ? 'default' : 'anthropic';
   if (conn.protocol !== 'openai-chat') return 'default';
   if (conn.reasoningFormat && conn.reasoningFormat !== 'auto') return conn.reasoningFormat;
-  return isOpenRouter(conn) ? 'openrouter' : conn.provider === 'deepseek' ? 'deepseek' : 'effort';
+  return isOpenRouter(conn) ? 'openrouter'
+    : conn.provider === 'deepseek' ? 'deepseek'
+    : conn.provider === 'google' ? 'google'
+    : 'effort';
 }
 
 /** Levels for the Responses and Anthropic protocols: from the shipped catalog, else (Anthropic) from the model list. No "off" where the model cannot stop thinking. */
@@ -254,9 +259,11 @@ function nativeEfforts(conn, model, row) {
   const top = map.max ?? map.xhigh ?? out.high; if (top) out.max = top;
   return Object.keys(out).some(k => k !== 'off') ? out : null;
 }
-export function connectionReasoningEfforts(conn, model) {
+export function connectionReasoningEfforts(conn, model, { explicit = false } = {}) {
   const format = connectionReasoningFormat(conn);
-  if (model.reasoning === false || (model.reasoning !== true && conn.reasoningFormat !== format)) return null;
+  if (format === 'default' || model.reasoning === false) return null;
+  const allowUnknown = explicit || conn.kind === 'provider' || conn.reasoningFormat === format;
+  if (model.reasoning !== true && !allowUnknown) return null;
   if (/^hy4\.1-flash/i.test(String(model?.id ?? '')) && (format === 'strata' || format === 'effort' || format === 'responses')) {
     return isHy41TwoLevelModel(model?.id) ? HY41_OFFICIAL_LOCAL_EFFORTS : HY41_LOCAL_EFFORTS;
   }
@@ -265,6 +272,8 @@ export function connectionReasoningEfforts(conn, model) {
     case 'strata': return isQwen4ModelId(model.id) ? QWEN4_LOCAL_EFFORTS : LOCAL_EFFORTS;
     case 'openrouter': return OPENROUTER_EFFORTS;
     case 'deepseek': return DEEPSEEK_EFFORTS;
+    case 'anthropic': return ANTHROPIC_EFFORTS;
+    case 'google':
     case 'effort':
     case 'responses': return isQwen4ModelId(model.id) ? QWEN4_EFFORT_API_LEVELS : EFFORT_API_LEVELS;
     default: return null;
@@ -390,7 +399,7 @@ export function buildProfile({ guardLocal = false, goalEngine, efficiencyHook, w
       apiKeyEnv: keyEnv,
       ...(protocol === 'openai-completions' ? { compat: format === 'strata' ? THINKING_COMPAT : {
         ...storeCompat(baseURL),
-        ...({ openrouter: { thinkingFormat: 'openrouter' }, deepseek: { thinkingFormat: 'deepseek', supportsReasoningEffort: true, requiresReasoningContentOnAssistantMessages: true }, effort: { supportsReasoningEffort: true } }[format]),
+        ...({ openrouter: { thinkingFormat: 'openrouter' }, deepseek: { thinkingFormat: 'deepseek', supportsReasoningEffort: true, requiresReasoningContentOnAssistantMessages: true }, google: { supportsReasoningEffort: true }, effort: { supportsReasoningEffort: true } }[format]),
       } } : {}),
       models: conn.models.map(m => {
         const row = rows.get(m.id), reasoningEfforts = nativeEfforts(conn, m, row) ?? connectionReasoningEfforts(conn, m);

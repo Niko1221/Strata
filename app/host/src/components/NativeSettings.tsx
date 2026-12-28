@@ -4,6 +4,7 @@ import { tr } from '../lib/i18n';
 import {nativeSettingsResponse,nativeSettingsValues} from '../lib/native-settings-response';
 import { describeChange, type TunedChange } from '../lib/tune-values';
 import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react';
+import { useImeKeys } from '../lib/ime-keys';
 import '../styles/native-engine-editor.css';
 import { api } from '../lib/client';
 import { refreshNative, useNative, type NativeField } from '../lib/native';
@@ -43,6 +44,18 @@ interface SpeedSwitch {
     /** Shown under the dropdown while a choice that is its own number is picked. */
     choiceNote?: string;
 }
+interface ExpertFlag {
+    name: string;
+    label: string;
+    status: 'opt-in' | 'default' | 'rollback' | string;
+    parse: 'flag' | 'int' | 'float' | 'string' | string;
+    defaultState: string;
+    backends: string[];
+    familySpecific: boolean;
+    note: string;
+}
+const ENV_NAME_RE = /^STRATA_[A-Z0-9_]+$/;
+const RESERVED_ARGS = new Set(['--host', '--port', '--api-key']);
 const switchGroup = (sw: SpeedSwitch) => sw.group ?? 'Speed';
 const switchHas = (entries: Record<string, string> | undefined, env: Record<string, string> | undefined) => !!entries && Object.keys(entries).length > 0 && Object.entries(entries).every(([name, value]) => env?.[name] === value);
 const switchIsSet = (sw: SpeedSwitch, env: Record<string, string> | undefined) => switchHas(sw.env, env) || switchHas(sw.legacy, env);
@@ -103,10 +116,17 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
     onSaved?: () => void;
 }) {
     const native = useNative();
+    const ime = useImeKeys();
     const searchBox = useRef<HTMLInputElement>(null);
     const [revision,setRevision]=useState(0);
     const [hints, setHints] = useState<Record<string, string>>({});   // a field's hint worded for this model (the Drafting size)
     const [switches, setSwitches] = useState<SpeedSwitch[]>([]);   // the speed switches that apply to this model on this PC
+    const [expertFlags, setExpertFlags] = useState<ExpertFlag[]>([]);
+    const [flagFilter, setFlagFilter] = useState<'all' | 'modified' | 'opt-in' | 'default' | 'rollback'>('all');
+    const [flagLimit, setFlagLimit] = useState(40);
+    const [newEnvKey, setNewEnvKey] = useState('');
+    const [newEnvVal, setNewEnvVal] = useState('');
+    const [newArg, setNewArg] = useState('');
     const [tuned, setTuned] = useState<{ preset: { name: string } | null; changed: TunedChange[] } | null>(null);
     const [values, setValues] = useState<Record<string, any>>({}), [mcp, setMcp] = useState('{}'), [original, setOriginal] = useState(''), [text, setText] = useState(''), [tab, setTab] = useState('fields'), [pending, setPending] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState(''), [query, setQuery] = useState('');
     useEffect(() => {
@@ -123,10 +143,12 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
             tuned?: { preset: { name: string } | null; changed: TunedChange[] } | null;
             hints?: Record<string, string>;
             speedSwitches?: SpeedSwitch[];
+            expertFlags?: ExpertFlag[];
         }>(`/api/native/models/${model}/settings`).then(input => {
             if (!active)
                 return;
             setSwitches(input.speedSwitches ?? []);
+            setExpertFlags(input.expertFlags ?? []);
             setTuned(input.tuned ?? null);
             setHints(input.hints ?? {});
             const value = nativeSettingsResponse(input);
@@ -144,6 +166,38 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
     const change = (id: string, value: any) => { const next = { ...values, [id]: value }; setValues(next); setText(JSON.stringify(next, null, 2)); clearFeedback(); };
     /** The default removes the switch's environment entries, the other state writes them: the model's file then carries nothing for a default launch. */
     const changeSwitch = (sw: SpeedSwitch, on: boolean) => { const env = { ...(values.env ?? {}) }; const write = on !== (sw.default === 'on'); for (const [name, value] of Object.entries(sw.env)) { if (write) env[name] = value; else delete env[name]; } if (!write) for (const name of Object.keys(sw.legacy ?? {})) delete env[name]; change('env', env); };
+    const setEnvEntry = (name: string, nextVal: string | null) => {
+        const env = { ...(values.env ?? {}) };
+        if (nextVal === null || nextVal === '') delete env[name];
+        else env[name] = nextVal;
+        change('env', env);
+    };
+    const addCustomEnv = () => {
+        const rawKey = newEnvKey.trim().toUpperCase();
+        const key = rawKey.startsWith('STRATA_') ? rawKey : (rawKey ? `STRATA_${rawKey}` : '');
+        if (!ENV_NAME_RE.test(key)) {
+            setError(tr('Use STRATA_ environment flag names with letters, numbers and underscores.'));
+            return;
+        }
+        setEnvEntry(key, newEnvVal.trim() || '1');
+        setNewEnvKey('');
+        setNewEnvVal('');
+    };
+    const addExtraArg = () => {
+        const tokens = newArg.trim().split(/\s+/).filter(Boolean);
+        if (!tokens.length) return;
+        if (tokens.some(t => RESERVED_ARGS.has(t))) {
+            setError(tr('Network flags (--host, --port, --api-key) stay managed by Strata.'));
+            return;
+        }
+        change('args', [...(Array.isArray(values.args) ? values.args : []), ...tokens]);
+        setNewArg('');
+    };
+    const removeExtraArg = (index: number) => {
+        const list = Array.isArray(values.args) ? values.args.slice() : [];
+        list.splice(index, 1);
+        change('args', list);
+    };
     async function save() {
         if (pending || !original) return;
         clearFeedback();
@@ -240,6 +294,59 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
     const samplingRows = SAMPLING.filter(([id, label]) => matches(id, label, 'Sampling'));
     const rows = (native?.fields ?? []).filter(f => (f.id !== 'drafting' || draftingOffered) && (!isHy4 || !HY4_HIDDEN_FIELDS.has(f.id) || (isHy4Gguf && f.id === 'parallel')) && (!isGlimmer || !GLIMMER_HIDDEN_FIELDS.has(f.id)) && (!isDsv41 || !DSV41_HIDDEN_FIELDS.has(f.id)) && (!isInkling || !INKLING_HIDDEN_FIELDS.has(f.id)) && (!isLing || !LING_HIDDEN_FIELDS.has(f.id)) && (!isNemo || !NEMO_HIDDEN_FIELDS.has(f.id)) && (!isQwen4 || !LING_HIDDEN_FIELDS.has(f.id) || (f.id === 'parallel' && q4ParallelOffered)) && ownField(f.id) && matches(f.id, f.label, f.group)).map(f => f.id === 'drafting' && draftingOpts ? { ...f, choices: draftingOpts } : f);
     const switchRows = switches.filter(sw => matches(sw.id, sw.label, switchGroup(sw)));
+    const envMap: Record<string, string> = values.env ?? {};
+    const extraArgs: string[] = Array.isArray(values.args) ? values.args : [];
+    const customEnvCount = Object.keys(envMap).length;
+    const knownFlagNames = new Set(expertFlags.map(f => f.name));
+    const extraCustomEnv = Object.entries(envMap).filter(([k]) => !knownFlagNames.has(k));
+    const filteredFlags = expertFlags.filter(flag => {
+        const active = flag.name in envMap;
+        if (flagFilter === 'modified' && !active) return false;
+        if ((flagFilter === 'opt-in' || flagFilter === 'default' || flagFilter === 'rollback') && flag.status !== flagFilter) return false;
+        if (!search) return true;
+        return [flag.name, flag.label, flag.note, flag.status].some(v => v.toLowerCase().includes(search));
+    });
+    const searchFlagsInParams = search ? filteredFlags.slice(0, 20) : [];
+    const renderExpertFlagRow = (flag: ExpertFlag) => {
+        const current = envMap[flag.name];
+        const isModified = current !== undefined;
+        const isBool = flag.parse === 'flag';
+        const statusText = flag.status === 'default' ? tr('Default ON') : flag.status === 'rollback' ? tr('Rollback') : tr('Opt-in');
+        return <div className="native-setting-row native-flag-row" key={flag.name} data-modified={isModified || undefined}>
+            <span>
+                <span className="native-flag-row__head">
+                    <strong>{flag.label}</strong>
+                    <span className="native-flag-badge" data-status={flag.status}>{statusText}</span>
+                    {isModified && <span className="native-flag-badge native-flag-badge--active">{tr('Modified')}</span>}
+                </span>
+                <code className="native-flag-code">{flag.name}</code>
+                {flag.note && <small>{flag.note}</small>}
+            </span>
+            <div className="native-flag-control">
+                {isBool ? (
+                    <Select
+                        ariaLabel={flag.name}
+                        value={current ?? ''}
+                        options={[
+                            { value: '', label: flag.defaultState === 'on' ? tr('Default (On)') : flag.defaultState === 'off' ? tr('Default (Off)') : tr('Default') },
+                            { value: '1', label: tr('On') + ' (1)' },
+                            { value: '0', label: tr('Off') + ' (0)' },
+                        ]}
+                        onChange={v => setEnvEntry(flag.name, v || null)}
+                    />
+                ) : (
+                    <input
+                        className="st-input"
+                        aria-label={flag.name}
+                        placeholder={flag.defaultState ? `${tr('Default')}: ${flag.defaultState}` : tr('Default')}
+                        value={current ?? ''}
+                        onChange={e => setEnvEntry(flag.name, e.target.value)}
+                    />
+                )}
+                {isModified && <IconBtn name="x" size={14} title={tr('Reset to default')} onClick={() => setEnvEntry(flag.name, null)}/>}
+            </div>
+        </div>;
+    };
     // A choice switch (owner, 0.2.16: STRATA_ROUTE_TAIL_SKIP): the default writes no entry, every other choice writes its value (src/lib/speed-choice.ts). 0.2.17: the default is Off, On is 7.
     const choiceRow = (sw: SpeedSwitch) => { const known = choiceValue(sw, values.env), numbered = isNumberChoice(sw, known);
         return <label className="native-setting-row" key={sw.id}><span><strong>{tr(sw.label)}</strong><small>{tr(sw.hint)}</small>{tr(numbered && sw.choiceNote ? <small>{tr(sw.choiceNote)}</small> : null)}</span><Select ariaLabel={tr(sw.label)} value={known} options={choiceOptions(sw)} onChange={v => change('env', withChoice(sw, values.env, v))}/></label>; };
@@ -261,14 +368,17 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
         <p className="small muted">{tr("Settings for this model. Blank values use Strata’s defaults.")}</p>
         <div className="native-settings__toolbar">
           <div className="editor-tabs" role="tablist" aria-label={tr("Native settings editor")}>
-            {['fields', 'json', 'tools'].map(t => <button key={t} type="button" role="tab" aria-selected={tab === t}
-              onClick={() => chooseTab(t)}>{tr(t === 'fields' ? 'Parameters' : t === 'json' ? 'JSON' : 'MCP tools')}</button>)}
+            {['fields', 'flags', 'json', 'tools'].map(t => <button key={t} type="button" role="tab" aria-selected={tab === t}
+              onClick={() => chooseTab(t)}>
+                {tr(t === 'fields' ? 'Parameters' : t === 'flags' ? 'Engine flags' : t === 'json' ? 'JSON' : 'MCP tools')}
+                {t === 'flags' && (customEnvCount > 0 || extraArgs.length > 0) && <span className="native-tab-count">{customEnvCount + extraArgs.length}</span>}
+              </button>)}
           </div>
-          {tab === 'fields' && <div className="native-param-search">
+          {(tab === 'fields' || tab === 'flags') && <div className="native-param-search">
             <Icon name="search" size={16}/>
             <input ref={searchBox} className="st-input native-settings__search" type="search"
-              aria-label={tr("Search native parameters")} placeholder={tr("Search parameters…")} value={query}
-              onChange={e => setQuery(e.target.value)}
+              aria-label={tr("Search native parameters")} placeholder={tr(tab === 'flags' ? 'Search STRATA_ flags and opt-ins…' : 'Search parameters…')} value={query}
+              onChange={e => { setQuery(e.target.value); setFlagLimit(40); }}
               onKeyDown={e => {
                 if (e.key !== 'Escape' || !query || e.nativeEvent.isComposing || e.keyCode === 229) return;
                 e.preventDefault(); e.stopPropagation(); setQuery('');
@@ -277,7 +387,7 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
           </div>}
         </div>
         {tab === 'fields' ? <>
-          {!rows.length && !switchRows.length && !samplingRows.length &&
+          {!rows.length && !switchRows.length && !samplingRows.length && !searchFlagsInParams.length &&
             <p className="small muted native-engine-empty" role="status">{tr('No matching parameters')}</p>}
           {tr(['Responses', 'GPU & memory', 'Serving', 'Image reading', 'Tools', 'Recovery'].map(group => rows.some(f => f.group === group) || switchRows.some(sw => switchGroup(sw) === group) ? <section className="native-settings-group" key={group}><h3 className="h4">{tr(group)}</h3>{tr(rows.filter(f => f.group === group).map(f => <label className="native-setting-row" key={f.id}><span><strong>{tr(f.id === 'q4_loop' && !q4LoopReady ? "Loop (2 steps) - coming soon" : f.id === 'q4_mtp' && !q4MtpReady ? "Draft layer (MTP) - coming with the engine" : f.label)}</strong>{tr(f.supported === false ? <small>{tr("Requires a newer Strata installation.")}</small> : f.hint ? <small>{tr(f.id === 'q4_loop' && !q4LoopReady ? "Coming soon: Loop (2 steps) needs engine support that is not in this release yet. It stays off for now." : f.id === 'q4_mtp' && !q4MtpReady ? "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now." : f.id === 'q4_mtp' && q4MtpPaused ? "Loop pauses drafting. This preference applies when Loop is off." : f.id === 'parallel' && q4ParallelLocked ? "Loop (2 steps) runs one request at a time." : hints[f.id] ?? f.hint)}</small> : null)}</span><NativeFieldInput field={f} value={values[f.id]} loopReady={q4LoopReady} mtpReady={q4MtpReady} dflash2Ready={q4Size?.qwen4?.dflash2_ready === true} parallelChoices={isHy4Gguf && f.id === 'parallel' ? HY4_PARALLEL_CHOICES : isDsv41 ? q4Size?.dsv41?.parallel_choices ?? DSV41_PARALLEL_CHOICES : isGlimmer ? q4Size?.glimmer?.parallel_choices ?? GLIMMER_PARALLEL_CHOICES : q4ParallelOffered && f.id === 'parallel' ? QWEN4_PARALLEL_CHOICES : undefined} parallelLocked={q4ParallelLocked} parallelDefault={q4Size?.glimmer?.parallel ?? q4Size?.dsv41?.parallel ?? q4Size?.qwen4?.parallel_default} onChange={v => change(f.id, v)}/></label>))}{tr(switchRows.filter(sw => switchGroup(sw) === group).map(switchRow))}</section> : null))}{tr(switchRows.some(sw => switchGroup(sw) === 'Speed') ? <section className="native-settings-group"><h3 className="h4">{tr("Speed")}</h3>{tr(switchRows.filter(sw => switchGroup(sw) === 'Speed').map(switchRow))}</section> : null)}
           {samplingRows.length > 0 && <section className="native-settings-group">
@@ -293,7 +403,80 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
                 }}/>
             </label>)}
           </section>}
-        </> : tab === 'json' ? <>
+          {searchFlagsInParams.length > 0 && <section className="native-settings-group">
+            <h3 className="h4">{tr('Engine flags')}</h3>
+            {searchFlagsInParams.map(renderExpertFlagRow)}
+          </section>}
+          {!search && expertFlags.length > 0 && <section className="native-settings-group native-flags-teaser">
+            <div>
+              <h3 className="h4">{tr('All engine opt-ins & CLI arguments')}</h3>
+              <p className="small muted">{tr('{0} tunable STRATA_ flags available for this model and GPU.', [expertFlags.length])}</p>
+            </div>
+            <Btn size="sm" onClick={() => chooseTab('flags')}>{tr('Browse engine flags')}</Btn>
+          </section>}
+        </> : tab === 'flags' ? <div className="native-flags-pane">
+          <section className="native-settings-group">
+            <h3 className="h4">{tr('Extra engine arguments')}</h3>
+            <p className="small muted">{tr('Add command-line flags passed directly to the engine on launch.')}</p>
+            {extraArgs.length > 0 && <div className="native-arg-chips">
+              {extraArgs.map((arg, i) => <span className="native-arg-chip" key={`${arg}-${i}`}>
+                <code>{arg}</code>
+                <button type="button" aria-label={tr('Remove {0}', [arg])} onClick={() => removeExtraArg(i)}><Icon name="x" size={12}/></button>
+              </span>)}
+            </div>}
+            <div className="native-add-row">
+              <input className="st-input" dir="ltr" spellCheck={false} aria-label={tr('Extra engine arguments')}
+                placeholder={tr('--flag value')} value={newArg} onChange={e => setNewArg(e.target.value)}
+                {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter') { e.preventDefault(); addExtraArg(); } }}/>
+              <Btn size="sm" icon="plus" disabled={!newArg.trim()} onClick={addExtraArg}>{tr('Add')}</Btn>
+            </div>
+          </section>
+          <section className="native-settings-group">
+            <h3 className="h4">{tr('Custom environment flag')}</h3>
+            <div className="native-add-row native-add-row--env">
+              <input className="st-input" dir="ltr" spellCheck={false} aria-label={tr('STRATA_ flag name')}
+                placeholder="STRATA_MY_FLAG" value={newEnvKey} onChange={e => setNewEnvKey(e.target.value)}
+                {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter') { e.preventDefault(); addCustomEnv(); } }}/>
+              <input className="st-input" dir="ltr" spellCheck={false} aria-label={tr('Value')}
+                placeholder="1" value={newEnvVal} onChange={e => setNewEnvVal(e.target.value)}
+                {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter') { e.preventDefault(); addCustomEnv(); } }}/>
+              <Btn size="sm" icon="plus" disabled={!newEnvKey.trim()} onClick={addCustomEnv}>{tr('Set')}</Btn>
+            </div>
+            {extraCustomEnv.map(([name, val]) => <div className="native-setting-row native-flag-row" key={name} data-modified="true">
+              <span>
+                <span className="native-flag-row__head">
+                  <strong>{name}</strong>
+                  <span className="native-flag-badge native-flag-badge--active">{tr('Custom')}</span>
+                </span>
+              </span>
+              <div className="native-flag-control">
+                <input className="st-input" dir="ltr" aria-label={name} value={val} onChange={e => setEnvEntry(name, e.target.value)}/>
+                <IconBtn name="x" size={14} title={tr('Remove {0}', [name])} onClick={() => setEnvEntry(name, null)}/>
+              </div>
+            </div>)}
+          </section>
+          <section className="native-settings-group">
+            <div className="native-flags-head">
+              <h3 className="h4">{tr('Engine flags')} <span className="muted">({filteredFlags.length})</span></h3>
+              <div className="native-flags-filters" role="group" aria-label={tr('Filter flags')}>
+                {([
+                  ['all', 'All'],
+                  ['modified', 'Modified'],
+                  ['opt-in', 'Opt-in'],
+                  ['default', 'Default ON'],
+                  ['rollback', 'Rollback'],
+                ] as const).map(([key, label]) => <Btn key={key} size="sm" variant={flagFilter === key ? 'primary' : 'ghost'} aria-pressed={flagFilter === key}
+                  onClick={() => { setFlagFilter(key); setFlagLimit(40); }}>{tr(label)}</Btn>)}
+              </div>
+            </div>
+            {!filteredFlags.length ? <p className="small muted native-engine-empty" role="status">{tr('No matching parameters')}</p> : <>
+              {filteredFlags.slice(0, flagLimit).map(renderExpertFlagRow)}
+              {filteredFlags.length > flagLimit && <div className="native-flags-more">
+                <Btn size="sm" onClick={() => setFlagLimit(n => n + 60)}>{tr('Show {0} more', [Math.min(60, filteredFlags.length - flagLimit)])}</Btn>
+              </div>}
+            </>}
+          </section>
+        </div> : tab === 'json' ? <>
           <p className="small muted">{tr("Engine arguments and STRATA environment flags are editable here. Program paths and network access remain managed by the host.")}</p>
           <textarea ref={jsonEditor} className="st-input native-json" aria-label={tr("Native configuration JSON")} spellCheck={false}
             value={text} onChange={e => { setText(e.target.value); clearFeedback(); }}/>
