@@ -2146,7 +2146,7 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
             CHECK_TRUE(impl.disable_tc16, "GLIMMER_NO_TC16=1 must set disable_tc16");
             CHECK_TRUE(!impl.allow_tc16(impl.ws[0]), "GLIMMER_NO_TC16=1 must disable allow_tc16()");
 
-            // ActBufFormat transitions: F16 -> BF16 -> F32 -> Q4_K(T=32, FP8/BF16) -> F16 -> Q4_K(T=8, Invalid).
+            // ActBufFormat transitions: F16 -> BF16 -> F32 -> Q4_K(T=32, prefill) -> F16 -> Q4_K(T=8, Invalid).
             auto& w = impl.ws[0];
             constexpr int K = 256, N = 64;
             std::vector<float> h_x32(32 * K);
@@ -2203,11 +2203,16 @@ static void test_kernel_cpu_reference_parity(const TempDir& tmp, const cudaDevic
 
             impl.project_inner(w, m_q4k, d_x.ptr, d_y.ptr, 32, false);
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
-                           w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
-                           w.x_f16_fmt == ActBufFormat::Fp16 || w.x_f16_fmt == ActBufFormat::Fp16Scaled ||
-                           w.x_f16_fmt == ActBufFormat::Int8Row,
-                       "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, Fp16, Fp16Scaled, or Int8Row after Q4_K T=32");
+            if (impl.allow_sm61_dp4a(w)) {
+                CHECK_TRUE(w.q8_1_valid && w.x_f16_fmt == ActBufFormat::Invalid,
+                           "DP4A Q4_K prefill must cache Q8_1 and invalidate the half buffer");
+            } else {
+                CHECK_TRUE(w.x_f16_fmt == ActBufFormat::MxFp8 || w.x_f16_fmt == ActBufFormat::NvFp4Lt ||
+                               w.x_f16_fmt == ActBufFormat::Fp8 || w.x_f16_fmt == ActBufFormat::Bf16 ||
+                               w.x_f16_fmt == ActBufFormat::Fp16 || w.x_f16_fmt == ActBufFormat::Fp16Scaled ||
+                               w.x_f16_fmt == ActBufFormat::Int8Row,
+                           "Expected ActBufFormat::MxFp8, NvFp4Lt, Fp8, Bf16, Fp16, Fp16Scaled, or Int8Row after Q4_K T=32");
+            }
             check_matmul_parity(f_q4k, h_x32, d_y.download(), 32, N, K, 0.6, 0.12, "ActBufFormat Q4_K T=32");
 
             impl.project_inner(w, m_f16, d_x.ptr, d_y.ptr, 8, false);
