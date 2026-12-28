@@ -108,6 +108,7 @@ namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::Expe
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/message_boundary.hpp"
+#include "strata/program/root_boundary.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -9197,6 +9198,8 @@ int main(int argc, char **argv) try {
         bool live_ok = false;
         std::vector<ConvCheckpoint> checks;
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
+        strata::program::SeenPrefixes seen_systems;   // the system prompts of earlier requests (root_boundary.hpp)
+        int64_t system_len = -1;   // the request's system prompt after a template header ends here: that checkpoint stays (-1: none)
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
@@ -9697,8 +9700,12 @@ int main(int argc, char **argv) try {
                 // the tail checkpoint serves only a branch of the last request: it leaves before a periodic one
                 std::unique_ptr<bool[]> tail_flags(new bool[is_tail.size()]);
                 for (size_t i = 0; i < is_tail.size(); ++i) tail_flags[i] = is_tail[i] != 0;
+                // nor is the system prompt's end the victim when the root is the template's header; one place is left to rotate
+                std::unique_ptr<bool[]> keep_flags(new bool[checks.size()]);
+                for (size_t i = 0; i < checks.size(); ++i)
+                    keep_flags[i] = system_len > 0 && o.prompt_cache >= 3 && (int64_t) checks[i].ids.size() == system_len;
                 const size_t victim = strata::program::conv_cache::eviction_victim(
-                    stamps.data(), stamps.size(), o.prompt_cache, tail_flags.get());
+                    stamps.data(), stamps.size(), o.prompt_cache, tail_flags.get(), keep_flags.get());
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
             return true;
@@ -11251,8 +11258,9 @@ int main(int argc, char **argv) try {
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
             std::vector<ConvCheckpoint> checks;
             // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
-            // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0)
-            bool partial = false, partial_from0 = false;
+            // request continues from it (the read goes on with the same chunks)
+            bool partial = false;
+            int64_t partial_from = -1;   // where that read started (0: token 0; else the checkpoint it resumed from)
             // B70 zero-VRAM per-slot incremental Suffix Automaton (allocated only when STRATA_KQP_B70=1).
             std::unique_ptr<strata::spec::SuffixDrafter> sfx;
             // N7 per-slot telemetry counters
@@ -12723,7 +12731,7 @@ int main(int argc, char **argv) try {
             // source too - its sessions are copied back below, so only the new part is read
             int slot_source = -1;
             int64_t slot_tokens = 0;
-            bool resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
+            int64_t resumed_from = -1;   // a prompt read parked in a slot (BYIELD) goes on: where it had started (-1: none)
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
             if (o.prompt_cache > 0 && req_imgs.empty())
                 for (int b = 0; b < (int) bs.size(); ++b) {
@@ -12843,7 +12851,7 @@ int main(int argc, char **argv) try {
                     // a read that gave way, the same request again (into its own slot): on with it - its segments and
                     // checkpoints as if it had not stopped
                     if (slot_ck == nullptr && bs[(size_t) slot_source].partial && admit_slot == slot_source) {
-                        resumed_from0 = bs[(size_t) slot_source].partial_from0;
+                        resumed_from = bs[(size_t) slot_source].partial_from;
                         bs[(size_t) slot_source].partial = false;
                     }
                     // the slot's checkpoints come along (the one continued from, and any shorter one: prefixes of what
@@ -13486,7 +13494,7 @@ int main(int argc, char **argv) try {
                             sl.ids = std::move(pre);
                             sl.cached = true;
                             sl.partial = true;
-                            sl.partial_from0 = read_from == 0 || resumed_from0;
+                            sl.partial_from = resumed_from >= 0 ? resumed_from : read_from;
                             sl.cvec = cvec_cached;
                             for (const ConvCheckpoint& c : checks)   // the root / periodic checkpoints of this read
                                 if ((int64_t) c.ids.size() <= q && std::equal(c.ids.begin(), c.ids.end(), ids.begin(),
@@ -13583,13 +13591,23 @@ int main(int argc, char **argv) try {
             // is cheaper to read again than the extra part costs (~0.3 s).
             const int64_t last_turn = turn_at;   // ckpt=0 drops the split there, the root is still looked for before it
             if (!req_ckpt) turn_at = -1;
-            int64_t root_at = -1;
-            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
-                for (int64_t i = 1; i < last_turn; ++i)
-                    if (ids[(size_t) i] == o.turn_token) {
-                        if (i >= o.prompt_cache_root) root_at = i;
-                        break;
-                    }
+            // ... and at the end of the leading system turns when the template writes its own header as the first one
+            // (Qwen4): there the first boundary is the header's end, the client's system prompt ends further on.  Both
+            // are kept when both qualify; the shorter one is the chain's root (conv_cache.hpp).  The root is looked for
+            // only in a read from token 0; the end of the system turns also in a read that resumed before it (another
+            // client's chat with the same tools resumed from the header's checkpoint, and this system prompt is new),
+            // and only when it is --prompt-cache-root tokens or more past the header's checkpoint or the read's start
+            int64_t root_at = -1, system_at = -1;
+            if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0) {
+                const auto rb = strata::program::root_checkpoint_boundaries(ids, last_turn, o.turn_token, o.prompt_cache_root,
+                                                                            resumed_from >= 0 ? resumed_from : read_from);
+                root_at = rb.first;
+                system_len = rb.system_run;
+                if (rb.system_run > 0 && read_from == rb.system_run) seen_systems.used(ids, rb.system_run);
+                // only for a system prompt an earlier request read too: the first read of one stays undivided
+                if (rb.system_end >= 0 && reread_to <= 0 && seen_systems.split(ids, rb.system_end, resumed_from >= 0))
+                    system_at = rb.system_end;
+            }
             static const bool message_checkpoint = [] {
                 const char* e = std::getenv("STRATA_CACHE_MESSAGE_BOUNDARY");
                 return e != nullptr && std::atoi(e) != 0;
@@ -13602,7 +13620,12 @@ int main(int argc, char **argv) try {
                 ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token,
                                                                8192, 16384) : -1;
             int64_t at = read_from;
-            for (const int64_t to : {reread_to, root_at, message_at, turn_at, n - 1}) {
+            std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            if (system_at >= 0) {
+                cuts.push_back(system_at);
+                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
+            }
+            for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
@@ -13637,8 +13660,9 @@ int main(int argc, char **argv) try {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at)) {   // the tail kind leaves first
+                if ((to == turn_at || to == root_at || to == system_at || to == message_at) &&
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at &&
+                                                to != system_at)) {   // the tail kind leaves first
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
