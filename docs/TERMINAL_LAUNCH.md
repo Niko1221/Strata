@@ -129,7 +129,8 @@ option the first of these four that has it wins, and the file, `strata status` a
 The Auto drafter policy rebuilds its options at every start and keeps only layers 1 and 2, so `--set draft-conf=0.35` and `--set spec=3` reach the engine as given.
 `--set draft-conf=off` cannot remove an option the DFlash2 drafter needs: use `--drafting off` or `--drafting mtp` instead.
 
-**Launching while a model is serving.** The same choices restart nothing and print the running addresses. Different choices
+**Launching while a model is serving.** The same choices restart nothing and print the running addresses, or say that the
+model is still loading (exit code 6). Different choices
 (another context, pictures, access, or another model on the same port) make the screens ask once, "Restart the model with these
 settings? Answers in progress stop." With `--no-tui` the command refuses with one line naming the running model, its port and settings. Add
 `--restart` or run `strata launch --stop` first. A different `--port` runs beside the first server; two big models may not fit in graphics memory together, and the launch says so.

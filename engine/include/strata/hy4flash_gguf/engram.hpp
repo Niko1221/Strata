@@ -33,6 +33,12 @@ bool engram_row_ids(const EngramHashParams& p, const int32_t* tokens, const int3
 /// Read the packed int32 token remapping from engram_token_map.bin.
 bool engram_token_map_load(const std::string& pack_dir, std::vector<int32_t>& out, std::string& err);
 
+/// Zero-conversion direct GGUF token map loader: streams the GGUF metadata header directly
+/// (no array-length cap) for `hy_v4_flash.engram.token_map` / `hy_v4_flash.ple.token_map`,
+/// falling back to `pack_dir/engram_token_map.bin` when `pack_dir` is non-empty.
+bool engram_token_map_load_or_gguf(const std::string& pack_dir, const std::string& gguf_path,
+                                   std::vector<int32_t>& out, std::string& err);
+
 /// Inject Engram values into the residual streams before attention pre-mixing.
 std::size_t engram_layer_scratch_bytes(int n_embd, int hc, int head_dim, int columns, int n_tok);
 

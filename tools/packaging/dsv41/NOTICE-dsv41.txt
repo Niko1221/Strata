@@ -1,0 +1,9 @@
+Strata engine for DeepSeek-V4.1-Flash-1214 (strata-dsv41)
+
+This program runs DeepSeek-V4.1-Flash-1214 (including Q1_0 / MXFP4 / K-quant routed MoE, Engram streaming tables, DSpark-3 speculative drafting, and the 32-layer Vision encoder) in Strata's cleanroom native runtime across NVIDIA CUDA, AMD HIP, Apple Metal, and Intel SYCL.
+
+Model: DeepSeek-V4.1-Flash-1214 by DeepSeek AI (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), distributed under its official model license.
+GSQ-RCO quant packs, DSpark-3 drafter, and Vision mmproj projectors by ISTA-DASLab (Deep Algorithms and Systems Lab, Institute of Science and Technology Austria).
+
+Third-party runtime libraries bundled in this package (CUDA / ROCm / oneAPI runtime libraries, Microsoft Visual C++ runtime on Windows) retain their respective licenses:
+see the licenses/ folder of this package and the notices folder of the Strata release. Model weights, Engram tables, DSpark drafters, mmproj vision projectors, and tokenizers are NOT part of this package and are downloaded separately.

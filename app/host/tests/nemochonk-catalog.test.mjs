@@ -171,3 +171,13 @@ test('nothing in the app still reads a field the row does not have', () => {
   for (const gone of ['mac_advice', 'mtp_default', 'notes?:']) assert.ok(!type.includes(gone), `${gone} is not a field of the row`);
   for (const real of ['warnings?:', 'shipped?:', 'backend_words?:', 'dmtp5?:', 'kv?:', 'elastic?:', 'resident_pct?:', 'cards?:', 'tier_word?:', 'need_more_gb?:']) assert.ok(type.includes(real), `${real} is`);
 });
+
+test('#10744: Desktop UI surfaces NemoChonk single-GPU peer fallback warning when 2 GPUs are active', async () => {
+  const lib = await bundle('./src/lib/nemochonk-catalog');
+  const msg = 'Multi-GPU peer mode requires both cards to hold all experts in video memory; using the lead card with RAM offload instead.';
+  assert.equal(lib.nemochonkPeerFallbackNotice({ warnings: [msg], cards: 1 }, 2), msg);
+  assert.equal(lib.nemochonkPeerFallbackNotice({ warnings: [], cards: 1 }, 2), msg);
+  assert.equal(lib.nemochonkPeerFallbackNotice({ warnings: [], cards: 2 }, 2), null);
+  assert.equal(lib.nemochonkPeerFallbackNotice({ warnings: [msg], cards: 1 }, 1), null);
+  assert.match(src('src/components/NativeModels.tsx'), /nemochonkPeerFallbackNotice\(selectedSize\?\.nemochonk/);
+});

@@ -307,10 +307,20 @@ QWEN4_DOWNLOAD_GB = 0.79
 QWEN4_PACK_GB = 0.22
 QWEN4_PACK_NAME = "qwen4-35b-a3b-dflash2.q4_0.pack"
 QWEN4_PACK_BYTES = 405419008
-QWEN4_PACK_SHA256 = "0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29"
+QWEN4_PACK_SHA256 = "b7db0283da0ac68ee28a338876ca71216af285f958b65a2e5af6d4352d6d0476"
 QWEN4_CONVERTED_NAME = "qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
 QWEN4_CONVERTED_BYTES = 222655488
-QWEN4_CONVERTED_SHA256 = "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b"
+QWEN4_CONVERTED_SHA256 = "af02d7e35c0f6f48124096cd695a823e15ae10e3c3770e63493dc8475ab946c3"
+# Packs built before 0.2.37 omit `cfg causal 1` in the DF2P index header; tensor payloads are byte-identical,
+# so already-installed packs remain valid while freshly packed output must match the new SHA-256 (#10718).
+QWEN4_PACK_SHA256_ACCEPTED = (
+    QWEN4_PACK_SHA256,
+    "0396fbc9a0569ec33e3890408491ccb1dc7e5c2fc5e771a58763293beed21d29",
+)
+QWEN4_CONVERTED_SHA256_ACCEPTED = (
+    QWEN4_CONVERTED_SHA256,
+    "5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b",
+)
 QWEN4_PACK_TARGET = {"hidden": 2048, "vocab": 248320, "taps": (19, 23, 27, 31, 35)}
 QWEN4_TAP = "block-input"
 QWEN4_DRAFTER_MIB = {"dflash2": 580, "dflash2_selq4": 405}
@@ -803,14 +813,16 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256: str | None = None, name: str | None = None) -> bool:
+def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256: str | tuple[str, ...] | None = None, name: str | None = None) -> bool:
     """Is the converted pack here and exactly the pinned bytes? A file of another size is refused at once; the SHA-256 (about a second) is checked when the
     file is new to us, and the answer is kept in a small marker beside it (size, time, hash) so a start reads one tiny file, not 340 MB. A missing, short,
-    changed or corrupt file is simply "no": the Q4_0 pack with the bf16 selector is used. Reads only; nothing is written when the marker cannot be."""
+    changed or corrupt file is simply "no": the Q4_0 pack with the bf16 selector is used. Reads only; nothing is written when the marker cannot be.
+    ``sha256`` may be a single hex digest or a tuple of accepted digests."""
     if not data_dir:
         return False
     want_size = CONVERTED_BYTES if size is None else size
     want_sha = CONVERTED_SHA256 if sha256 is None else sha256
+    accepted = (want_sha,) if isinstance(want_sha, str) else want_sha
     path = Path(data_dir) / FOLDER / (name or CONVERTED_NAME)
     try:
         stat = path.stat()
@@ -819,14 +831,15 @@ def converted_ok(data_dir: str | Path | None, *, size: int | None = None, sha256
         marker = path.with_name(path.name + ".ok")
         try:
             known = json.loads(marker.read_text(encoding="utf-8"))
-            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") == want_sha:
+            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256") in accepted:
                 return True
         except (OSError, ValueError):
             pass
-        if sha256_of(path) != want_sha:
+        found = sha256_of(path)
+        if found not in accepted:
             return False
         try:
-            marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": want_sha}), encoding="utf-8")
+            marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": found}), encoding="utf-8")
         except OSError:
             pass
         return True
@@ -1142,11 +1155,11 @@ def qwen4_converted_path(data_dir: str | Path) -> Path:
 
 
 def qwen4_pack_ok(data_dir: str | Path | None) -> bool:
-    return converted_ok(data_dir, size=QWEN4_PACK_BYTES, sha256=QWEN4_PACK_SHA256, name=QWEN4_PACK_NAME)
+    return converted_ok(data_dir, size=QWEN4_PACK_BYTES, sha256=QWEN4_PACK_SHA256_ACCEPTED, name=QWEN4_PACK_NAME)
 
 
 def qwen4_converted_ok(data_dir: str | Path | None) -> bool:
-    return converted_ok(data_dir, size=QWEN4_CONVERTED_BYTES, sha256=QWEN4_CONVERTED_SHA256, name=QWEN4_CONVERTED_NAME)
+    return converted_ok(data_dir, size=QWEN4_CONVERTED_BYTES, sha256=QWEN4_CONVERTED_SHA256_ACCEPTED, name=QWEN4_CONVERTED_NAME)
 
 
 #: #10459: Qwen4-35B-A3B DFlash2 Q4_0 selector codebooks (`--q4_0-selector`) save ~174 MiB VRAM but cost
@@ -2617,12 +2630,17 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 conf_val = qwen4_conf_for(backend, archs, vram_mib, held)
                 win_val = qwen4_window_for(backend, archs, vram_mib, held)
                 flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{conf_val:g}"
-                flags[flags.index("--spec") + 1] = str(win_val)
-                if _flag_value(mine, "--spec") is None:
+                kept_spec = _flag_value(mine, "--spec")
+                if kept_spec is None:
+                    flags[flags.index("--spec") + 1] = str(win_val)
                     base = _without_flag(base, "--spec")
-                else:
+                elif _flag_value(base, "--spec") == kept_spec:
                     i = flags.index("--spec")
                     del flags[i:i + 2]
+                else:
+                    # #11127: apply the user's --spec pin even when base has no --spec (or a stale one).
+                    base = _without_flag(base, "--spec")
+                    flags[flags.index("--spec") + 1] = kept_spec
                 cfg["args"] = base + flags
                 return decision
             cfg["args"] = clean_args
@@ -2687,12 +2705,17 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         tuned_here = Path(pack) == tuned_path(data_dir, tuned_variant(backend, name)) and not fallback_tuned
         card_conf = big_blackwell_conf_for(backend, name, archs, vram_mib, held) if tuned_here else None      # large-VRAM Blackwell, IQ3_S, tuned pack: the measured 0.55; Strix keeps 0.35 and only widens the window
         flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{tuned_conf if tuned_conf is not None else card_conf if card_conf is not None else conf_for(backend, held):g}"
-        flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
-        if _flag_value(mine, "--spec") is None:
+        kept_spec = _flag_value(mine, "--spec")
+        if kept_spec is None:
+            flags[flags.index("--spec") + 1] = str(window_for(backend, archs, vram_mib, held))
             base = _without_flag(base, "--spec")              # the DFlash2 window; the person's own --spec stays
-        else:
+        elif _flag_value(base, "--spec") == kept_spec:
             i = flags.index("--spec")
             del flags[i:i + 2]
+        else:
+            # #11127: apply the user's --spec pin even when base has no --spec (or a stale one).
+            base = _without_flag(base, "--spec")
+            flags[flags.index("--spec") + 1] = kept_spec
         cfg["args"] = base + flags
     return decision
 
@@ -2772,7 +2795,7 @@ def take_note() -> str:
 
 def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str, str]:
     """The facts of one engine start for /metrics and the apps: ``drafting`` (mtp | dflash2 | dspark | off) and ``drafting_note`` (plain words, or ""): the one drafter this
-    start loads (``--draft dflash2`` without ``--mtp``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
+    start loads (``--draft dflash2`` without ``--mtp``, Glimmer's ``--draft FILE.gguf``, ``--draft dspark``, ``--mtp`` without ``--draft``), and why it is not the one asked for. The engine's own log wins over the choice."""
     items = [str(a) for a in args]
     if ("--draft", "dfly") in zip(items, items[1:]):
         disabled = ("--draft-max", "0") in zip(items, items[1:])
@@ -2781,7 +2804,8 @@ def engine_info(args: list[Any], log_text: str = "", note: str = "") -> dict[str
     asked_dspark = any(items[i] == "--draft" and i + 1 < len(items) and items[i + 1] == "dspark" for i in range(len(items)))
     fell_back = fallback_note(log_text) if asked_dflash2 else ""
     drafter = "mtp" if "--mtp" in items else "off"
-    if asked_dflash2 and not fell_back:
+    glimmer_file = any(flag == "--draft" and value.lower().endswith(".gguf") for flag, value in zip(items, items[1:]))   # Glimmer names its DFlash-2 file here; a file it cannot load ends the start
+    if glimmer_file or (asked_dflash2 and not fell_back):
         drafter = "dflash2"
     elif asked_dspark and "Skipping DSpark drafter" not in str(log_text or ""):
         drafter = "dspark"

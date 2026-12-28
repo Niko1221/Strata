@@ -1333,16 +1333,26 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
-            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None) -> EngineComponent:
+            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None, program: str | None = None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
     the folder. `full=True` hashes every file of the engine it returns (a start does; the copies it does not pick are only looked at, #7622); the default is the quick check the listings use.
     `cuda_devices`: the NVIDIA cards (nvidia-smi numbers) the model will run on, when the run config names them: the build must hold code for them, and of two builds that do the
-    one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520)."""
+    one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520). `program`: the sibling program a run config names
+    (`component:strata-q4-lite/strata-q4-lite`); only a package that holds it is usable, and the pin is applied among those."""
     base = root or components_dir()
     target = target or host_platform()
     found, problems = scan(base, component_id)
     if not found and not problems:
-        raise EngineMissing("the component folder holds no engine package", base)
+        msg = "the component folder holds no engine package"
+        if component_id == COMPONENT_ID and (base / "shapes").is_dir():
+            # #10788: shapes/* engines exist (e.g. Qwen4 q4_lite) but generic components/engine/ is absent.
+            try:
+                has_shapes = any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (base / "shapes").iterdir() if p.is_dir())
+            except OSError:
+                has_shapes = False
+            if has_shapes:
+                msg += " (only model-specific shape engines were found under shapes/; run `strata update --want-engine` to install the generic engine)"
+        raise EngineMissing(msg, base)
     wanted = split_backend(backend)[0] or None if backend else backend     # "amd" / "hip-rx6000" name the hip family
     how = "requested"
     if wanted is None:
@@ -1351,7 +1361,7 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
         # no GPU tool answered: only a CPU engine can be started
         wanted = "cpu"
     usable, reasons, broken = [], [], []
-    compatible, driver_blocked, arch_blocked = 0, [], []
+    compatible, driver_blocked, arch_blocked, program_blocked = 0, [], [], []
     archs_here = narrow_archs(cuda_archs_present(), cuda_devices) if wanted == "cuda" else []
     driver_here = nvidia_driver_version() if wanted == "cuda" else None
     hip_here = hip_archs_present() if wanted == "hip" else []
@@ -1397,6 +1407,10 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
             reasons.append(f"{label}: {exc}")
             broken.append(f"{label}: {exc}")
             continue
+        if program and not program_path(item.exe, program).is_file():       # a run config that names a sibling program: only a package that holds it can start that config.
+            reasons.append(f"{label} has no {program} program")            # After the checks: a package the manifest says holds it and no longer does is damage, not a missing program.
+            program_blocked.append(item)
+            continue
         usable.append(item)
     while True:
         if not usable:
@@ -1413,6 +1427,8 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
                     top = max(other, key=lambda item: _version_key(item.version))
                     plain = wrong_make_notice(top.backend, top.archs, wanted)
             missing = EngineMissing("; ".join(everything) or "nothing matched", base, problems=problems, notice=plain)
+            if program and program_blocked and len(program_blocked) == compatible and not broken:
+                missing.missing_program = program          # every usable package of this PC lacks the program the run config asks for
             if driver_blocked and len(driver_blocked) == compatible and not broken:
                 # the only thing in the way is the NVIDIA driver: one plain line that names the version to install
                 missing.driver_notice = driver_notice(driver_here, min(driver_blocked, key=_version_key))
@@ -1512,18 +1528,23 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
         if shape is None:
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
         try:                                              # the engine of a model shape: its own folder, never the Strata engine's
-            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name, cuda_devices=cuda_devices_of_config(cfg))
+            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name,
+                            cuda_devices=cuda_devices_of_config(cfg), program=program or None)
         except EngineIntegrityError:
             raise
         except EngineMissing as exc:
-            raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title")) from None
+            plain = None
+            if getattr(exc, "missing_program", None):
+                plain = shape_engine.missing_program_words(shape, (cfg or {}).get("shape_title"), program)
+            raise shape_engine.ShapeEngineMissing(shape, exc.reason, shape_engine.root(shape, root), problems=exc.problems, title=(cfg or {}).get("shape_title"),
+                                                  plain=plain) from None
         if not program:
             return str(found.exe)
         wanted = program_path(found.exe, program)
         if wanted.is_file():
             return str(wanted)
         raise shape_engine.ShapeEngineMissing(shape, f"the installed engine {found.version} has no {program}", shape_engine.root(shape, root),
-                                              title=(cfg or {}).get("shape_title"), plain=shape_engine.needs_newer_words(shape, (cfg or {}).get("shape_title")))
+                                              title=(cfg or {}).get("shape_title"), plain=shape_engine.missing_program_words(shape, (cfg or {}).get("shape_title"), program))
     if program:
         raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
     return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg)).exe)

@@ -111,6 +111,45 @@ class DialectTest(unittest.TestCase):
         got = chunks("[TOOL_CALLS]f[ARGS]{'a': 1}")
         self.assertEqual(got, [("content", "[TOOL_CALLS]f[ARGS]{'a': 1}")])
 
+    def each_way(self, reply, reason="stop"):
+        """The calls that run and the text of `reply`, read whole and streamed, in pieces of several sizes.  The streamed pieces of a call must add up to its arguments."""
+        for stream_args, size in [(s, n) for s in (False, True) for n in (1, 3, 7, len(reply))]:
+            d, calls, text = D.NemochonkDialect(stream_args=stream_args), [], ""
+            events = [e for i in range(0, len(reply), size) for e in d.feed_channels(reply[i:i + size])]
+            for kind, t in events + d.feed_channels("", final=True, reason=reason):
+                if kind == "call_open":
+                    sent = ""
+                elif kind == "call_args":
+                    sent += t
+                elif kind == "call_done":
+                    self.assertEqual(sent, t[1])
+                    calls.append(whole(*t))
+                elif t.startswith("<tool_call>"):
+                    calls.append(t)
+                elif kind != "reasoning":
+                    text += t
+            yield calls, text
+
+    def test_a_list_left_open_at_the_end_of_its_object_is_closed(self):
+        # Mistral 5 Nano Preview, an agent's first turn: `"..."}]}` where `"..."]}]}` was meant (here in both phases).  The call never closed and took the calls after it with it.
+        todo = '[TOOL_CALLS]todo[ARGS]{"op": "init", "list": [{"phase": "Fix ]}", "items": ["Read", "Edit [x"}, {"phase": "Test", "items": ["Run"}]}'
+        fixed = whole("todo", '{"op": "init", "list": [{"phase": "Fix ]}", "items": ["Read", "Edit [x"]}, {"phase": "Test", "items": ["Run"]}]}')
+        for after, more in (("", []), ("\n", []), ("[THINK]ok[/THINK]", []), ('[TOOL_CALLS]read[ARGS]{"path": "x"}', [whole("read", '{"path": "x"}')])):
+            for calls, text in self.each_way(todo + after):
+                self.assertEqual((calls, text.strip()), ([fixed, *more], ""), after)
+
+    def test_a_broken_call_is_not_guessed_and_takes_nothing_with_it(self):
+        for raw in ('{"list": ["a", "b"}, "op": "init"}',                    # a `}` for the `]`: must not run without "op"
+                    '{"list": [[1, 2]}',                                     # [[1, 2]] or [[1], 2]
+                    '{"list": ["a", {"b": 1',                                # never closed
+                    '{"list": ["a"}, "text": "[TOOL_CALLS]rm[ARGS]{}"]',     # a call in one of its strings is no call
+                    '{"op": "init"]\nNow the 5" case. '):                    # the text after it is not part of it
+            for got in self.each_way("[TOOL_CALLS]todo[ARGS]" + raw + '[TOOL_CALLS]read[ARGS]{"path": "x"} done [1]'):
+                self.assertEqual(got, ([whole("read", '{"path": "x"}')], "[TOOL_CALLS]todo[ARGS]" + raw + " done [1]"))
+        for reason in ("length", "cancel"):                                  # cut off here: `, "op": "init"}` may have been next
+            for got in self.each_way('[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}', reason):
+                self.assertEqual(got, ([], '[TOOL_CALLS]todo[ARGS]{"list": ["a", "b"}'), reason)
+
     def test_the_array_form_the_guide_documents_is_read_too(self):
         text = '[TOOL_CALLS][{"name": "a", "arguments": {"p": 1}}, {"name": "b", "arguments": "{\\"q\\": 2}"}]'
         self.assertEqual(chunks(text), [("content", whole("a", '{"p": 1}')), ("content", whole("b", '{"q": 2}'))])
@@ -300,6 +339,55 @@ class TemplateTest(unittest.TestCase):
             self.assertEqual(calls[0].arguments, {"path": "a.py", "content": raw_text})
             self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"path": "a.py", "content": raw_text})
             self.assertEqual("".join(e.text for e in events if e.kind == "content"), "")
+
+    def test_streamed_tool_call_emits_live_tool_args_before_closing_brace(self):
+        # #10532: long write_file calls must stream tool_start and incremental tool_args pieces as JSON arrives, not wait for the final }.
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}]
+        body = "<html>\n<body>\n" + "".join(f"<p>line {i} </parameter></function></tool_call></p>\n" for i in range(25)) + "</body>\n</html>"
+        payload = json.dumps({"path": "index.html", "content": body, "emoji": "\U0001f600", "num": 42, "flag": True}, ensure_ascii=True)
+        stream = f"[TOOL_CALLS]write_file[ARGS]{payload}"
+        for size in (1, 3, 7, 19, len(stream)):
+            p = NemochonkOutputParser(thinking=True, tools=tools, stream_tools=True)
+            events = []
+            saw_args_before_close = False
+            for i in range(0, len(stream), size):
+                chunk = stream[i:i + size]
+                evs = p.feed(chunk)
+                events.extend(evs)
+                if i + size < len(stream) - 1 and any(e.kind == "tool_args" for e in evs):
+                    saw_args_before_close = True
+            events.extend(p.finish("stop"))
+            if size < len(stream):
+                self.assertTrue(saw_args_before_close, f"size={size} held tool_args until close")
+            starts = [e for e in events if e.kind == "tool_start"]
+            arg_pieces = [e.text for e in events if e.kind == "tool_args"]
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual(len(starts), 1, size)
+            self.assertEqual(len(calls), 1, size)
+            self.assertEqual(calls[0].id, starts[0].call.id)
+            self.assertEqual(calls[0].name, "write_file")
+            self.assertEqual(calls[0].arguments, {"path": "index.html", "content": body, "emoji": "\U0001f600", "num": 42, "flag": True})
+            self.assertEqual(json.loads("".join(arg_pieces)), calls[0].arguments)
+            if size <= 7:
+                self.assertGreater(len(arg_pieces), 10, f"expected incremental pieces for size={size}")
+
+    def test_cut_streamed_tool_call_never_emits_tool_call_and_parallel_calls_stay_two(self):
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}}]
+        # Cut mid-object: tool_start/tool_args may stream, but finish() must NOT emit tool_call.
+        p = NemochonkOutputParser(thinking=True, tools=tools, stream_tools=True)
+        evs = p.feed('[TOOL_CALLS]write_file[ARGS]{"path": "a.txt", "content": "cut') + p.finish("length")
+        self.assertTrue(any(e.kind == "tool_start" for e in evs))
+        self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
+        # Two consecutive calls stay two distinct calls with distinct IDs.
+        two = '[TOOL_CALLS]write_file[ARGS]{"path": "a.txt", "content": "1"}[TOOL_CALLS]write_file[ARGS]{"path": "b.txt", "content": "2"}'
+        p2 = NemochonkOutputParser(thinking=True, tools=tools, stream_tools=True)
+        evs2 = []
+        for i in range(0, len(two), 5):
+            evs2.extend(p2.feed(two[i:i + 5]))
+        evs2.extend(p2.finish("stop"))
+        calls = [e.call for e in evs2 if e.kind == "tool_call"]
+        self.assertEqual([c.arguments["path"] for c in calls], ["a.txt", "b.txt"])
+        self.assertNotEqual(calls[0].id, calls[1].id)
 
 
 if __name__ == "__main__":

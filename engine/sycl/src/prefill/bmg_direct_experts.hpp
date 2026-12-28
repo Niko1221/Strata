@@ -21,6 +21,9 @@ void down(sycl::queue &, const Batch &, int variant);
 // Pass its row count when a descriptor spans several consecutive pieces.
 void gate_qwen4(sycl::queue &, const Batch &, int reference_rows = 0);
 void down_qwen4(sycl::queue &, const Batch &, int reference_rows = 0);
+// Resident GGUF panels use Q2_K or Q3_K for gate/up and Q4_K or IQ4_XS for down.
+void gate_kq(sycl::queue&, const Batch&, int gate_type, int reference_rows);
+void down_kq(sycl::queue&, const Batch&, int down_type, int reference_rows);
 // The aligned 129–192-row panels use one K partition for IQ4_XS gate/up.
 void gate_qwen4_wide(sycl::queue &, const Batch &);
 struct Qwen4Blobs {

@@ -21,6 +21,7 @@ public:
     size_t mapped_bytes() const { return 0; }
     size_t reserved_bytes() const { return 0; }
     size_t bytes_for(size_t) const { return 0; }
+    size_t bytes_needed(size_t) const { return 0; }
 };
 
 class PoolArena {
@@ -136,6 +137,19 @@ public:
         size_t t = 0;
         for (const auto& r : regions_) t += round_up(tokens * r.bytes_per_token);
         return t;
+    }
+    // additional bytes ensure(tokens) must map across regions (0 when every region already covers `tokens` rows).
+    // Checking per region prevents skipping ensure() when one region overshot due to the 4 MiB growth step while another needs growth.
+    size_t bytes_needed(size_t tokens) const {
+        size_t total = 0;
+        for (const auto& r : regions_) {
+            const size_t need = round_up(tokens * r.bytes_per_token);
+            if (need <= r.mapped) continue;
+            const size_t step = r.mapped == 0 ? gran_ : std::max<size_t>(gran_, (size_t)4 << 20);
+            const size_t target = round_up(std::min(r.reserved, std::max<size_t>(need, r.mapped + step)));
+            total += target - r.mapped;
+        }
+        return total;
     }
     size_t tokens_max() const { return max_tokens_; }
 

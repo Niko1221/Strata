@@ -47,5 +47,6 @@
  "et46": "Le moteur installé est endommagé (un fichier manque ou a été modifié), il n'a donc pas été démarré.",
  "et47": "Ouvrez Réglages, À propos et appuyez sur Mettre à jour le moteur : Strata télécharge une copie saine depuis son flux signé, la vérifie et remplace la copie endommagée. Vos modèles et réglages sont conservés.",
  "et48": "Le fichier de la table de mots de ce modèle (per_layer_token_embd.weight) est enregistré dans un format que le moteur ne peut pas lire.",
- "et49": "Ouvrez les détails pour voir le format et ceux que le moteur accepte, puis utilisez pour cette table un fichier du modèle dans l'un de ces formats (le fichier officiel convient)."
+ "et49": "Ouvrez les détails pour voir le format et ceux que le moteur accepte, puis utilisez pour cette table un fichier du modèle dans l'un de ces formats (le fichier officiel convient).",
+ "et50": "Par défaut pour la famille"
 }
