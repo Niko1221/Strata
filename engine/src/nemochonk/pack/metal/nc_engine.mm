@@ -297,7 +297,12 @@ struct ExpertArena {
         std::vector<uint32_t> miss;
         const uint32_t n = tokens * 10u;
         for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t e = moe * 512u + uint32_t(picks[i]);
+            const int32_t pk = picks[i];
+            if (pk < 0 || pk >= 512) {
+                fprintf(stderr, "invalid expert pick %d at moe %u (tokens %u)\n", pk, moe, tokens);
+                exit(5);
+            }
+            const uint32_t e = moe * 512u + uint32_t(pk);
             heat[e] += gain;
             if (stamp[e] == cur_stamp) continue;
             stamp[e] = cur_stamp;
@@ -336,7 +341,7 @@ struct ExpertArena {
                 uint64_t left = (j & 1) ? w2_bytes : w1_bytes, at = r.off;
                 while (left > 0) {
                     const ssize_t got = pread(r.fd, dst, size_t(left), off_t(at));
-                    if (got <= 0) { if (got < 0 && errno == EINTR) continue; okp->store(false); return; }
+                    if (got <= 0) { if (got < 0 && errno == EINTR) continue; fprintf(stderr, "pread failed: e=%u s=%u at=%llu left=%llu errno=%d (%s)\n", e, s, (unsigned long long)at, (unsigned long long)left, errno, strerror(errno)); okp->store(false); return; }
                     dst += got; at += uint64_t(got); left -= uint64_t(got);
                 }
             }
@@ -791,8 +796,21 @@ struct Engine {
         // Respect macOS recommendedMaxWorkingSetSize for GGUF (#10564 / P12.2): compute working-set guard before creating residency set & scratch
         {
             uint64_t gguf_model_bytes = 0;
-            for (const auto& t : raws) gguf_model_bytes += t.bytes;
-            apply_memory_guard(gguf_model_bytes);
+            bool will_stream = (arena_mib > 0);
+            for (const auto& t : raws) {
+                gguf_model_bytes += t.bytes;
+                if (t.code == MC_MXFP4) will_stream = true;
+            }
+            if (will_stream) {
+                uint64_t non_exp = uint64_t(arena_mib) << 20;
+                for (const auto& t : raws)
+                    if (t.name.find("exps.weight") == std::string::npos) non_exp += t.bytes;
+                const uint64_t need = non_exp + est_scratch_bytes(TMAX, maxctx) + est_kv_bytes(std::min(maxctx, kFirstKvTokens));
+                est_base_bytes = need;
+                tight_ws = (effective_ws_bytes() > 0 && need > (effective_ws_bytes() * 90ull) / 100ull);
+            } else {
+                apply_memory_guard(gguf_model_bytes);
+            }
         }
         if (!tight_ws) {
             if (@available(macOS 15.0, *)) {

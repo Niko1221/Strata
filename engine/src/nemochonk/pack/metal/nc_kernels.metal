@@ -516,6 +516,7 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
         case 44: return nc_dec8t<44>(rp, sp, sb, lane, e8p, w);
         case 45: return nc_dec8t<45>(rp, sp, sb, lane, e8p, w);
         case 46: return nc_dec8t<46>(rp, sp, sb, lane, e8p, w);
+        case 47: return nc_dec8t<47>(rp, sp, sb, lane, e8p, w);
         case 100: return nc_dec8t<100>(rp, sp, sb, lane, e8p, w);
         case 101: return nc_dec8t<101>(rp, sp, sb, lane, e8p, w);
         default: return nc_dec8t<8>(rp, sp, sb, lane, e8p, w);
@@ -602,6 +603,7 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
         case 44: { constexpr uint NCC = 44; __VA_ARGS__ } break;  \
         case 45: { constexpr uint NCC = 45; __VA_ARGS__ } break;  \
         case 46: { constexpr uint NCC = 46; __VA_ARGS__ } break;  \
+        case 47: { constexpr uint NCC = 47; __VA_ARGS__ } break;  \
         case 100: { constexpr uint NCC = 100; __VA_ARGS__ } break;\
         default: { constexpr uint NCC = 101; __VA_ARGS__ } break; \
     }
@@ -628,6 +630,7 @@ inline float nc_dec8e(uint code, device const uchar* rp, device const uchar* sp,
         case 44: { constexpr uint NCC = 44; __VA_ARGS__ } break;  \
         case 45: { constexpr uint NCC = 45; __VA_ARGS__ } break;  \
         case 46: { constexpr uint NCC = 46; __VA_ARGS__ } break;  \
+        case 47: { constexpr uint NCC = 47; __VA_ARGS__ } break;  \
         case 100: { constexpr uint NCC = 100; __VA_ARGS__ } break;\
         case 101: { constexpr uint NCC = 101; __VA_ARGS__ } break;\
         default: { constexpr uint NCC = 8; __VA_ARGS__ } break;   \
