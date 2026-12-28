@@ -31,6 +31,12 @@ public:
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
     virtual bool rollback_on_stream(int pos0, int n_keep, cudaStream_t s, std::string& err) { (void)s; return rollback(pos0, n_keep, err); }
     virtual size_t state_bytes() const { return 0; }
+    // Conversation checkpoints: the recurrent/conv state and the indexer tail
+    // (`full = false`), or only the attention KV and pooled keys (`full = true`).
+    virtual size_t snap_bytes(int pos, bool full) const { (void)pos; (void)full; return 0; }
+    virtual bool snap_io(int pos, bool full, uint8_t* host, bool save, cudaStream_t s, std::string& err) {
+        (void)pos; (void)full; (void)host; (void)save; (void)s; err = "conversation snapshots are not supported"; return false;
+    }
     // ---- batch slots (--parallel N, EngineOptions::slots): independent sequences, each with its own GDN / conv / KV state.  set_slot(k) picks the slot every later call (gdn, attn, graph /
     // window calls, ensure_ctx) works on; reset_slot(k) empties one slot (reset() empties all).  gdn_batch / attn_batch run ONE decode token of each of B rows from different slots:
     // row r of x / xr / y is slot slots[r] at position pos[r]; the projections run once over the rows, the recurrences per slot.  Speculative windows (MTP) exist for slot 0 only.

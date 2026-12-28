@@ -91,6 +91,13 @@ size_t attn_state_bytes_paged_meta(const AttnShape& s, int max_ctx);
 bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, uint8_t* const* pools, int n_pools, int32_t* ext_page_table, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
 
+// A conversation snapshot or a parked conversation's KV.  `full = false` is the
+// non-KV indexer state at `pos`; `full = true` also carries every KV pool page
+// below `pos`.  The identity page table needs no copy.  Paged, elastic-indexer,
+// seal and Ward states are refused rather than restored incompletely.
+size_t attn_blob_bytes(const AttnShape& s, const AttnState& st, int pos, bool full);
+bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream);
+
 // per-call scratch for up to max_n tokens
 struct AttnScratch {
     float* q = nullptr;                // [max_n][nh*hd]  normed + roped queries

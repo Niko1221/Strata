@@ -598,6 +598,63 @@ bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, u
     return true;
 }
 
+namespace {
+struct BlobSeg { uint8_t* dev = nullptr; size_t bytes = 0; };
+
+bool attn_blob_supported(const AttnState& st) {
+    return !st.paged && !st.ix_elastic && !st.ix_i8 && !st.ix_env && !st.ward.centroids && !kv_is_seal(st.kv_fmt);
+}
+
+int attn_blob_segs(const AttnShape& s, const AttnState& st, int pos, bool full, BlobSeg* out) {
+    if (!attn_blob_supported(st) || pos < 0 || pos > st.max_ctx || !st.ix_tail || !st.ix_dead || !st.ix_pooled || !st.ix_block_pos) return -1;
+    int n = 0;
+    const size_t ixb = (size_t) s.ixd * 4, blk = (size_t) pos / 4;
+    out[n++] = {(uint8_t*) st.ix_tail, (size_t) kTail * ixb};
+    out[n++] = {(uint8_t*) st.ix_dead, ixb};
+    out[n++] = {(uint8_t*) st.ix_block_pos, 4};
+    if (full) out[n++] = {(uint8_t*) st.ix_pooled, (blk + 1) * ixb};
+    else out[n++] = {(uint8_t*) st.ix_pooled + blk * ixb, ixb};
+    if (full) {
+        KvPoolSpec sp[4];
+        const int np = attn_kv_pool_specs(s, st.max_ctx, sp);
+        uint8_t* pools[4] = {nullptr, nullptr, nullptr, nullptr};
+        if (st.kv_fmt == kKvFp16) { pools[0] = (uint8_t*) st.k_pool; pools[1] = (uint8_t*) st.v_pool; }
+        else if (st.kv_fmt == kKvInt8 || st.kv_fmt == kKvFp8) { pools[0] = (uint8_t*) st.k_q; pools[1] = (uint8_t*) st.v_q; pools[2] = (uint8_t*) st.k_scale; pools[3] = (uint8_t*) st.v_scale; }
+        else if (st.kv_fmt == kKvQ4) { pools[0] = st.k_q4; pools[1] = st.v_q4; }
+        else { pools[0] = (uint8_t*) st.k_q; pools[1] = (uint8_t*) st.k_scale; pools[2] = st.v_q4; }
+        const size_t cells = ((size_t) pos + 3) / 4 * 4;
+        for (int i = 0; i < np; ++i) {
+            if (!pools[i]) return -1;
+            out[n++] = {pools[i], (size_t) sp[i].per_cell * cells};
+        }
+    }
+    return n;
+}
+}  // namespace
+
+size_t attn_blob_bytes(const AttnShape& s, const AttnState& st, int pos, bool full) {
+    BlobSeg sg[8];
+    const int n = attn_blob_segs(s, st, pos, full, sg);
+    if (n < 0) return 0;
+    size_t b = 0;
+    for (int i = 0; i < n; ++i) b += al16(sg[i].bytes);
+    return b;
+}
+
+bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream) {
+    BlobSeg sg[8];
+    const int n = attn_blob_segs(s, st, pos, full, sg);
+    if (n < 0 || !host) return false;
+    size_t off = 0;
+    for (int i = 0; i < n; ++i) {
+        const cudaError_t e = save ? cudaMemcpyAsync(host + off, sg[i].dev, sg[i].bytes, cudaMemcpyDeviceToHost, stream)
+                                   : cudaMemcpyAsync(sg[i].dev, host + off, sg[i].bytes, cudaMemcpyHostToDevice, stream);
+        if (e != cudaSuccess) return false;
+        off += al16(sg[i].bytes);
+    }
+    return true;
+}
+
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
     const size_t pages = st.ix_elastic ? (size_t) st.ix_init_pages : (size_t) st.max_ctx / 4;
     cudaMemsetAsync(st.ix_tail, 0, (size_t) kTail * s.ixd * 4, stream);

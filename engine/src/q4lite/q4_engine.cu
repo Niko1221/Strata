@@ -850,6 +850,82 @@ void Q4Engine::reset() {
     cudaStreamSynchronize(I.s);
 }
 
+// ---- conversation checkpoints and parked KV (q4_engine.hpp)
+namespace {
+struct SnapHdr { int32_t magic, pos, ctx0, ctx1; };
+constexpr int32_t kSnapMagic = 0x51344453;   // "SD4Q"
+}
+
+size_t Q4Engine::snap_bytes() const {
+    if (!p_ || !m_ || !p_->mix || p_->nslots != 1 || p_->loop || opt.loop_passes >= 2) return 0;
+    const Q4Cfg& c = m_->cfg;
+    return sizeof(SnapHdr) + sizeof(float) * c.hcD() * (c.ple_conv_k - 1) * c.ngram + p_->mix->snap_bytes(pos_, false);
+}
+
+bool Q4Engine::snap_save(uint8_t* host, std::string& err) {
+    if (!p_ || !m_ || !p_->mix || !host || p_->nslots != 1 || p_->loop || opt.loop_passes >= 2) { err = "snapshot: engine is not a single-conversation engine"; return false; }
+    Impl& I = *p_;
+    const Q4Cfg& c = m_->cfg;
+    if (I.spec_open || I.win_mode || I.win_req) { err = "snapshot inside a speculative window"; return false; }
+    if (!cu_ok(cudaStreamSynchronize(I.s), "snapshot sync", err)) return false;
+    const SnapHdr h{kSnapMagic, pos_, I.ple_ctx[0], I.ple_ctx[1]};
+    std::memcpy(host, &h, sizeof h);
+    const size_t pb = sizeof(float) * c.hcD() * (c.ple_conv_k - 1) * c.ngram;
+    if (I.ple_hist && cudaMemcpyAsync(host + sizeof h, I.ple_hist, pb, cudaMemcpyDeviceToHost, I.s) != cudaSuccess) { err = "snapshot copy (ple)"; return false; }
+    if (!I.mix->snap_io(pos_, false, host + sizeof h + pb, true, I.s, err)) return false;
+    return cu_ok(cudaStreamSynchronize(I.s), "snapshot save", err);
+}
+
+bool Q4Engine::snap_load(const uint8_t* host, int& pos_out, std::string& err) {
+    if (!p_ || !m_ || !p_->mix || !host || p_->nslots != 1 || p_->loop || opt.loop_passes >= 2) { err = "snapshot: engine is not a single-conversation engine"; return false; }
+    Impl& I = *p_;
+    const Q4Cfg& c = m_->cfg;
+    SnapHdr h;
+    std::memcpy(&h, host, sizeof h);
+    if (h.magic != kSnapMagic || h.pos < 0 || h.pos > opt.max_ctx) { err = "snapshot: bad header"; return false; }
+    if (!cu_ok(cudaStreamSynchronize(I.s), "snapshot sync", err)) return false;
+    if (opt.kv_elastic && !I.mix->ensure_ctx(std::min(h.pos + 1, opt.max_ctx), err)) return false;
+    const size_t pb = sizeof(float) * c.hcD() * (c.ple_conv_k - 1) * c.ngram;
+    if (I.ple_hist && cudaMemcpyAsync(I.ple_hist, host + sizeof h, pb, cudaMemcpyHostToDevice, I.s) != cudaSuccess) { err = "snapshot copy (ple)"; return false; }
+    if (!I.mix->snap_io(h.pos, false, const_cast<uint8_t*>(host) + sizeof h + pb, false, I.s, err)) return false;
+    if (!cu_ok(cudaStreamSynchronize(I.s), "snapshot load", err)) return false;
+    pos_ = h.pos;
+    I.ple_ctx[0] = h.ctx0;
+    I.ple_ctx[1] = h.ctx1;
+    I.ids_hist.clear();
+    I.pre_valid = false;
+    I.hint.clear();
+    I.gdn_pos_dirty = true;   // the decode graphs read the GDN layers' host position counters
+    I.spec_open = false;
+    I.win_mode = false;
+    I.win_req = false;
+    I.win_sample = false;
+    pos_out = h.pos;
+    return true;
+}
+
+size_t Q4Engine::kv_bytes(int pos) const {
+    if (!p_ || !p_->mix || p_->nslots != 1 || p_->loop || opt.loop_passes >= 2) return 0;
+    return p_->mix->snap_bytes(pos, true);
+}
+
+bool Q4Engine::kv_save(int pos, uint8_t* host, std::string& err) {
+    if (!p_ || !p_->mix || !host || p_->nslots != 1 || p_->loop || opt.loop_passes >= 2) { err = "kv save: unsupported engine state"; return false; }
+    Impl& I = *p_;
+    if (!cu_ok(cudaStreamSynchronize(I.s), "kv save sync", err)) return false;
+    if (!I.mix->snap_io(pos, true, host, true, I.s, err)) return false;
+    return cu_ok(cudaStreamSynchronize(I.s), "kv save", err);
+}
+
+bool Q4Engine::kv_load(int pos, const uint8_t* host, std::string& err) {
+    if (!p_ || !p_->mix || !host || p_->nslots != 1 || p_->loop || opt.loop_passes >= 2) { err = "kv load: unsupported engine state"; return false; }
+    Impl& I = *p_;
+    if (!cu_ok(cudaStreamSynchronize(I.s), "kv load sync", err)) return false;
+    if (opt.kv_elastic && !I.mix->ensure_ctx(std::min(pos + 1, opt.max_ctx), err)) return false;
+    if (!I.mix->snap_io(pos, true, const_cast<uint8_t*>(host), false, I.s, err)) return false;
+    return cu_ok(cudaStreamSynchronize(I.s), "kv load", err);
+}
+
 bool Q4Engine::mm_enabled() const { return p_ && p_->d_mrope != nullptr; }
 
 bool Q4Engine::enable_mm(std::string& err) {

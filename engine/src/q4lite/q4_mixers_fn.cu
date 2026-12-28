@@ -1062,6 +1062,57 @@ public:
     }
 
     size_t state_bytes() const override { return arena_bytes_ + static_cast<size_t>(radix_arena_.pool_bytes()); }
+    size_t snap_bytes(int pos, bool full) const override {
+        // The serve cache is a single-conversation path.  A paged arena has a
+        // shared physical map, and a Loop has more than one state per layer;
+        // both are refused instead of saving only part of the conversation.
+        if (S_ != 1 || T_ != 1 || radix_arena_.active()) return 0;
+        size_t b = 0;
+        for (int il = 0; il < nl_; ++il) {
+            const int k = base_ + il;
+            if (gdn_state_present(gdn_[k].st)) {
+                if (full) continue;
+                const GdnState& st = gdn_[k].st;
+                if (!st.hist || (!st.S && !st.S_bf16)) return 0;
+                b += st.S ? gdn_state_bytes(gs_) : gdn_state_bytes_bf16(gs_);
+                b += gdn_hist_bytes(gs_);
+            } else if (attn_state_present(attn_[k].st)) {
+                const size_t one = attn_blob_bytes(as_, attn_[k].st, pos, full);
+                if (!one) return 0;
+                b += one;
+            }
+        }
+        return b;
+    }
+    bool snap_io(int pos, bool full, uint8_t* host, bool save, cudaStream_t s, std::string& err) override {
+        if (!host || !snap_bytes(pos, full)) { err = "conversation snapshot layout is unsupported"; return false; }
+        size_t off = 0;
+        for (int il = 0; il < nl_; ++il) {
+            const int k = base_ + il;
+            if (gdn_state_present(gdn_[k].st)) {
+                if (full) continue;
+                GdnState& st = gdn_[k].st;
+                const size_t a = st.S ? gdn_state_bytes(gs_) : gdn_state_bytes_bf16(gs_);
+                const size_t h = gdn_hist_bytes(gs_);
+                const void* state = st.S ? (const void*) st.S : (const void*) st.S_bf16;
+                cudaError_t e1 = save ? cudaMemcpyAsync(host + off, state, a, cudaMemcpyDeviceToHost, s)
+                                      : cudaMemcpyAsync(const_cast<void*>(state), host + off, a, cudaMemcpyHostToDevice, s);
+                cudaError_t e2 = save ? cudaMemcpyAsync(host + off + a, st.hist, h, cudaMemcpyDeviceToHost, s)
+                                      : cudaMemcpyAsync(st.hist, host + off + a, h, cudaMemcpyHostToDevice, s);
+                if (e1 != cudaSuccess || e2 != cudaSuccess) { err = std::string("snapshot copy (gdn): ") + cudaGetErrorString(e1 != cudaSuccess ? e1 : e2); return false; }
+                off += a + h;
+            } else if (attn_state_present(attn_[k].st)) {
+                if (!attn_blob_io(as_, attn_[k].st, pos, full, host + off, save, s)) { err = "snapshot copy (attention)"; return false; }
+                off += attn_blob_bytes(as_, attn_[k].st, pos, full);
+            }
+        }
+        if (!save && !full) {
+            for (size_t il = 0; il < gdn_.size(); ++il) { gdn_[il].pending = false; gdn_[il].vb.n = 0; attn_[il].pending = false; attn_[il].vb.n = 0; }
+            for (size_t il = 0; il < pos_.size(); ++il) pos_[il] = pos;
+            verify_mode_ = false;
+        }
+        return true;
+    }
     bool ensure_ctx(int cells, std::string& err) override {
         if (radix_arena_.active()) {
             if (!radix_arena_.ensure_slot_cells(slot_, cells, own_, err)) return false;

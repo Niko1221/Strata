@@ -1107,6 +1107,19 @@ void Q4Mtp::reset() {
     I.last_n = 0;
 }
 
+size_t Q4Mtp::state_bytes(int pos, bool full) const { return p_->arena ? attn_blob_bytes(p_->as, p_->ast, pos, full) : 0; }
+bool Q4Mtp::state_io(int pos, uint8_t* host, bool save, bool full, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena) return true;
+    if (!host || !attn_blob_bytes(I.as, I.ast, pos, full)) { err = "drafter state layout is unsupported"; return false; }
+    if (cudaStreamSynchronize(I.s) != cudaSuccess) { err = "drafter state sync"; return false; }
+    if (!attn_blob_io(I.as, I.ast, pos, full, host, save, I.s)) { err = "drafter state copy"; return false; }
+    if (cudaStreamSynchronize(I.s) != cudaSuccess) { err = "drafter state copy (sync)"; return false; }
+    if (!save) I.last_n = 0;
+    return true;
+}
+size_t Q4Mtp::kv_bytes(int pos) const { return state_bytes(pos, true); }
+bool Q4Mtp::kv_io(int pos, uint8_t* host, bool save, std::string& err) { return state_io(pos, host, save, true, err); }
 uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->qarena_bytes + p_->expert_bytes + p_->arena_bytes + p_->shortlist_q4.bytes; }
 std::string Q4Mtp::report() const {
     char b[256];

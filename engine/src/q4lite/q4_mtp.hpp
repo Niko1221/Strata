@@ -55,6 +55,12 @@ public:
     bool init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err);
     void destroy();
     void reset();                       // empty KV cache (the next call starts at position 0)
+    size_t kv_bytes(int pos) const;
+    bool kv_io(int pos, uint8_t* host, bool save, std::string& err);
+    // The drafter's indexer tail and pooled state at pos.  full = true also
+    // carries its KV pages; false is the light half of a conversation snapshot.
+    size_t state_bytes(int pos, bool full) const;
+    bool state_io(int pos, uint8_t* host, bool save, bool full, std::string& err);
 
     // n rows of (R, token): d_R [n][hc*D] device (target streams after the last layer, or the previous step's last_stream()); toks[i] = the token at position
     // pos0 + i + 1; row i sits at position pos0 + i.  Writes the KV of those positions.  When next_tok != nullptr the head runs on the LAST row and *next_tok is

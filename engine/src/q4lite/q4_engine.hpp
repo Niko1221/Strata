@@ -81,6 +81,15 @@ public:
     // pos, the speculative windows ...) works on the CURRENT slot (select_slot); with one slot nothing changes.  MTP speculation is for slot 0 only.  reset() empties the current slot.
     int slots() const;
     size_t state_bytes() const;          // the mixers' state arena (all slots): GDN / conv / KV (static pools) / indexer state + scratch
+    // Host-RAM conversation checkpoints and parked KV.  A snapshot restores the
+    // recurrent/PLE/indexer state at pos; the caller loads the KV of [0, pos)
+    // first with kv_load.  All copies finish on the engine stream.
+    size_t snap_bytes() const;
+    bool snap_save(uint8_t* host, std::string& err);
+    bool snap_load(const uint8_t* host, int& pos_out, std::string& err);
+    size_t kv_bytes(int pos) const;
+    bool kv_save(int pos, uint8_t* host, std::string& err);
+    bool kv_load(int pos, const uint8_t* host, std::string& err);
     int slot() const;
     bool select_slot(int k);
     int slot_pos(int k) const;
