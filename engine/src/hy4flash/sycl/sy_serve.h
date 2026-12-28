@@ -84,6 +84,10 @@ struct ServeOpts {
     int kv_host_above_cli = -1;
     int kv_resident = -1;  // --kv-resident <cells>: -1=auto, 0=off, >0=hot VRAM window cells
     int kv_fmt = KV_FP16;
+    bool kv_explicit = false;
+    float route_prior = 0.0f;
+    std::string expert_mask_path;
+    std::string expert_stats_out;
     double vram_experts_gb = -1.0;  // < 0: auto from free VRAM
     double ram_experts_gb = -1.0;   // < 0: auto from RAM budget
     bool hi_act = false;
@@ -334,10 +338,30 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         r.kv_host_above_cli = o.kv_host_above_cli;
         r.kv_resident_req = o.kv_resident;
         r.kv_fmt = o.kv_fmt;
+        // Zero-env default: enable Tiled ESIMD Q8_0 MLA KV on Xe2 < 36 GiB GGUF unless user explicitly pinned --kv / STRATA_HY4_FLASH_KV!
+        if (!o.kv_explicit && g.is_gguf && dev_caps().is_xe2_plus && dev_caps().global_mem < (36ull << 30)) {
+            r.kv_fmt = KV_Q8_0;
+        }
+        // Q8_0 KV is ~0.58x FP16 bytes (1.07 GB at 132K!): keep 128K-132K Q8_0 KV in 608 GB/s GDDR6 VRAM on >= 24 GiB GPUs!
+        if (o.kv_host_above_cli < 0 && r.kv_fmt == KV_Q8_0 && dev_caps().global_mem >= (24ull << 30)) {
+            r.kv_host_above = std::max(r.kv_host_above, 262144);
+        }
+        r.route_prior_lambda = o.route_prior;
         r.expert_act = 1;
         if (!r.init(o.no_engram ? std::string("__NONE__") : o.engram, err)) {
             proto("ERR init: %s", err.c_str());
             return 1;
+        }
+        strata::hy4_flash::ExpertMask emask;
+        if (!o.expert_mask_path.empty()) {
+            if (!emask.load_file(o.expert_mask_path, 41, 512, 16, err)) {
+                proto("ERR expert-mask: %s", err.c_str());
+                return 2;
+            }
+            r.init_expert_mask_bias(emask);
+            fprintf(stderr, "[expert-mask] loaded %s: %lld/%lld masked (%.1f%%)\n",
+                    o.expert_mask_path.c_str(), (long long)emask.masked_count(),
+                    (long long)emask.total_experts(), emask.masked_fraction() * 100.0);
         }
         DFly2 df(r);
         SyMtp42 mtp42(r);
@@ -361,7 +385,8 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         const size_t gx_reserve = (!g.is_gguf && o.gx_mb > 0) ? ((size_t)o.gx_mb * 2 / 3 + 220) * (1ull << 20) : 0;
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(o.gx_mb, 0) << 20) + (640ull << 20);
         if (g.is_gguf) {
-            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400, o.peer_devs)) {
+            if (!gexp.init(g.gguf, o.threads, o.vram_experts_gb, o.ram_experts_gb, gx_reserve, host_oh, err, 1400, o.peer_devs,
+                           emask.active() ? &emask : nullptr)) {
                 proto("ERR gguf-experts: %s", err.c_str());
                 return 1;
             }
@@ -439,6 +464,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         const char* drafter_name = use_spec ? (df.is_v21 ? "dfly2.1" : "dfly2") : (use_mtp ? "mtp42" : "off");
         const int draft_win = use_spec ? eff_k : (use_mtp ? 1 : 0);
         print_hy4_active_features(g, r, drafter_name, draft_win);
+        print_hy4_v2_active_features(g, r, drafter_name, draft_win);
         proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s draft_window=%d images=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
               g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V,
               r.Tc, o.session_reuse ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0,
@@ -602,31 +628,60 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             const double t0 = has_images ? t_req : now_s();  // the prompt time of a picture request includes the picture encoding
             int done = start;
             bool cancelled = false, failed = false;
-            r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
-            while (done < T0) {
-                const int T = std::min(r.Tc, T0 - done);
-                if (done + T < T0) r.prefetch_engram(tok.data(), done + T, std::min(r.Tc, T0 - (done + T)));
-                if (!r.forward_chunk(tok.data(), done, T, err)) {
+            const bool use_layer_major = (!has_images && (T0 - start) > r.Tc && g.is_gguf &&
+                                          gexp.active() && gexp.all_layers_raw_v2() && !gexp.has_peers());
+            if (use_layer_major) {
+                int last_T = 0;
+                auto prog_cb = [&](int cur_done, int tot) -> bool {
+                    done = cur_done;
+                    fwd = done;
+                    const bool last = (done == tot);
+                    if (last) {
+                        r.head(last_T, last_T - 1);
+                        if (use_spec) df.snap_h(0);
+                        else if (use_mtp) mtp42.snap_h(0);
+                        wait();
+                    }
+                    const double ms = (now_s() - t0) * 1000.0;
+                    proto("PP %d %d %.0f %.1f", done, tot, ms, (done - start) / std::max(1e-9, ms / 1000.0));
+                    if (last && swa_ck.ready()) swa_ck.save(r, tot);
+                    if (!last && in.stop.load()) {
+                        cancelled = true;
+                        return false;
+                    }
+                    return true;
+                };
+                if (!r.forward_prefill_layer_major(tok.data(), start, T0, last_T, err, prog_cb)) {
                     failed = true;
-                    break;
                 }
-                done += T;
-                const bool last = done == T0;
-                if (last) {
-                    r.head(T, T - 1);
-                    if (use_spec) df.snap_h(0);
-                    else if (use_mtp) mtp42.snap_h(0);
+            } else {
+                r.prefetch_engram(tok.data(), done, std::min(r.Tc, T0 - done));
+                while (done < T0) {
+                    const int T = std::min(r.Tc, T0 - done);
+                    if (done + T < T0) r.prefetch_engram(tok.data(), done + T, std::min(r.Tc, T0 - (done + T)));
+                    if (!r.forward_chunk(tok.data(), done, T, err)) {
+                        failed = true;
+                        break;
+                    }
+                    done += T;
+                    const bool last = done == T0;
+                    if (last) {
+                        r.head(T, T - 1);
+                        if (use_spec) df.snap_h(0);
+                        else if (use_mtp) mtp42.snap_h(0);
+                    }
+                    if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), done);
+                    wait();
+                    const double ms = (now_s() - t0) * 1000.0;
+                    proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
+                    fwd = done;
+                    if (last && swa_ck.ready()) swa_ck.save(r, T0);
+                    if (!last && in.stop.load()) {
+                        cancelled = true;
+                        break;
+                    }
                 }
-                if (r.gguf_engram_ready) r.gguf_eng.advance_carry(tok.data(), done);
-                wait();
-                const double ms = (now_s() - t0) * 1000.0;
-                proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
-                fwd = done;
-                if (last && swa_ck.ready()) swa_ck.save(r, T0);
-                if (!last && in.stop.load()) {
-                    cancelled = true;
-                    break;
-                }
+                if (!failed && !cancelled && gexp.active()) gexp.seed_prefill_heat();
             }
             if (failed) {
                 proto("ERR forward: %s", err.c_str());
@@ -654,8 +709,8 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             const int limit = std::min(q.max_new, std::max(0, room));
             bool nonfinite = false;
             const bool greedy_fast = q.s.greedy() && !q.s.penalties();
-            // G4: keep lossless speculative drafting ON even for picture chats (linear verify when has_images && kv_fmt==KV_FP16 so vis->fixk/fixq apply exact pos.delta!)
-            const bool spec_path = use_spec && limit > 0 && (!has_images || r.kv_fmt == KV_FP16);
+            // G4: keep lossless speculative drafting ON even for picture chats across ALL KV formats (FP16/Q8_0/Q4_0)!
+            const bool spec_path = use_spec && limit > 0;
             long acc0 = spec ? spec->S.accepted : 0, off0 = spec ? spec->S.drafted : 0;
             if (spec_path) {
                 const bool saved_tree = spec->cfg.tree;
@@ -730,12 +785,20 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             r.vis = nullptr;
             const double decode_ms = (now_s() - t1) * 1000.0;
             print_hy4_dispatch_stats(r);
+            print_hy4_v2_dispatch_stats(r);
             proto("DONE %d %d %.1f %.1f %s %ld %ld %d", made, T0, prompt_ms, decode_ms, finish, spec ? spec->S.accepted - acc0 : 0L, spec ? spec->S.drafted - off0 : 0L, start);
         }
         wait();
+        if (!o.expert_stats_out.empty() && gexp.active()) {
+            std::string serr;
+            if (!gexp.write_expert_stats(o.expert_stats_out, serr)) {
+                fprintf(stderr, "[expert-stats] failed: %s\n", serr.c_str());
+            } else {
+                fprintf(stderr, "[expert-stats] wrote %s\n", o.expert_stats_out.c_str());
+            }
+        }
         print_hy4_dispatch_stats(r);
-        // QUIT / EOF: leave without running the destructors. After some request mixes (cancel, errors) the teardown of the async Engram tasks / runtime threads did not return in
-        // tests on p1006 (main thread in a futex wait for >60 s); everything the process holds (device memory, pinned memory, mmaps) is released by the OS.
+        print_hy4_v2_dispatch_stats(r);
         hy4s_exit_fast(0);
     } catch (const sycl::exception& e) {
         proto("ERR sycl: %s", e.what());

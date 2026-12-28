@@ -238,14 +238,27 @@ struct alignas(64) MoeJobV2 {
 };
 static_assert(sizeof(MoeJobV2) == 128, "MoeJobV2 must be 128 B");
 
-// Non-blocking GPU Hy4.1 top-k router (sigmoid + e_score_correction_bias + top-K lowest-index tie-break + normalize * scale).
-// Matches sy_ktest.cpp reference bit-for-bit; recordable in SYCL command_graph!
+// Non-blocking GPU Hy4.1 top-k router (sigmoid + e_score_correction_bias + optional opt-in VRAM route-prior +
+// top-K lowest-index tie-break + normalize * scale).
+// When route_prior_lambda == 0.0f (default), matches sy_ktest.cpp reference bit-for-bit (0-ULP stock).
+// When route_prior_lambda > 0.0f && d_exp_tbl != nullptr, adds +lambda ONLY to finite selection rank of VRAM-resident
+// experts (never resurrects -inf masked experts; output weights remain strictly unbiased!). Recordable in command_graph!
 void gpu_route_topk_hy4(sycl::queue& q,
                         const float* d_logits,   // [M][E]
                         const float* d_bias,     // [E] or nullptr
                         int32_t* d_idx,          // [M][topk]
                         float* d_w,              // [M][topk]
-                        int M, int E, int topk, float route_scale);
+                        int M, int E, int topk, float route_scale,
+                        const ExpertPtrTriple* d_exp_tbl = nullptr,
+                        float route_prior_lambda = 0.0f);
+
+struct L0v2DispatchStats {
+    uint64_t gpu_router_calls = 0;
+    uint64_t gpu_prep_jobs_calls = 0;
+    uint64_t gpu_csr_calls = 0;
+};
+L0v2DispatchStats get_l0v2_stats();
+void reset_l0v2_stats();
 
 // Non-blocking GPU resident worklist builder for decode/verify (M = 1..8, topk = 16, E = 512):
 // Deduplicates colliding experts across all M tokens in SLM (deterministic ascending expert order!),

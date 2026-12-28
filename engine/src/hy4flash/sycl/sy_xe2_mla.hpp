@@ -16,8 +16,10 @@
 #include <vector>
 
 #include "sy_common.h"
+#include "sy_esimd_mla_q8.dp.hpp"
 #include "sy_gguf_portable.h"
 #include "sy_mla.h"
+#include "sy_xe2_esimd.hpp"
 
 namespace hy4s {
 
@@ -125,6 +127,11 @@ inline void mla_write_kv_quant(int kv_fmt, const float* kv_a, const float* norm_
         else        mla_write_kv(kv_a, norm_w, reinterpret_cast<half*>(cache), 0, M, p0_host, ring, theta, eps, tp_host);
         return;
     }
+    if (kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+        if (mla_v2::mla_write_kv_q8_esimd_v2(Q(), kv_a, norm_w, cache, M, p0_host, d_step, use_dfly_a, ring, theta, eps, tp_host)) {
+            return;
+        }
+    }
     const size_t sb = mla_slot_bytes(kv_fmt);
     Q().submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> sh(32, h);
@@ -208,6 +215,17 @@ inline void mla_attend_quant(int kv_fmt, const half* qa, const uint8_t* cache, c
             mla_attend(qa, reinterpret_cast<const half*>(cache), sinks, ctx, a, ws, ws_bytes);
         }
         return;
+    }
+    if (kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+        int forced_splits = 0;
+        if (g_mla_batch_invariant != 0 && a.M <= 8) {
+            MlaAttnArgs a1 = a;
+            a1.M = 1;
+            forced_splits = mla_v2::mla_q8_choose_splits(a1);
+        }
+        if (mla_v2::mla_attend_q8_esimd_v2(Q(), qa, cache, sinks, ctx, a, d_step, use_dfly_a, ws, ws_bytes, forced_splits)) {
+            return;
+        }
     }
     const size_t sb = mla_slot_bytes(kv_fmt);
     const size_t rope_off = (kv_fmt == KV_Q8_0) ? (16 * 34) : (16 * 18);

@@ -39,6 +39,7 @@ typedef struct _ze_command_list_handle_t* ze_command_list_handle_t;
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -52,6 +53,10 @@ namespace l0v2 {
 namespace {
 
 // Minimal cleanroom Level Zero Core ABI definitions (zero SDK header dependency).
+std::atomic<uint64_t> g_gpu_router_calls{0};
+std::atomic<uint64_t> g_gpu_prep_jobs_calls{0};
+std::atomic<uint64_t> g_gpu_csr_calls{0};
+
 typedef struct _hy4_ze_context_t* hy4_ze_context_t;
 typedef struct _hy4_ze_device_t* hy4_ze_device_t;
 typedef struct _hy4_ze_cmdlist_t* hy4_ze_cmdlist_t;
@@ -692,9 +697,13 @@ void gpu_route_topk_hy4(sycl::queue& q,
                         const float* d_bias,
                         int32_t* d_idx,
                         float* d_w,
-                        int M, int E, int topk, float route_scale) {
+                        int M, int E, int topk, float route_scale,
+                        const ExpertPtrTriple* d_exp_tbl,
+                        float route_prior_lambda) {
     if (M <= 0 || E <= 0 || topk <= 0 || topk > 32) return;
-    // 1 WG of 32 lanes (1 SG32) per token: exact sigmoid + bias + deterministic top-k lowest-index tie-break.
+    g_gpu_router_calls.fetch_add(1, std::memory_order_relaxed);
+    const bool use_prior = (route_prior_lambda > 0.0f && d_exp_tbl != nullptr);
+    // 1 WG of 32 lanes (1 SG32) per token: exact sigmoid + bias + optional VRAM prior + deterministic top-k lowest-index tie-break.
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> s_prob(static_cast<size_t>(E), h);
         sycl::local_accessor<float, 1> s_key(static_cast<size_t>(E), h);
@@ -708,7 +717,11 @@ void gpu_route_topk_hy4(sycl::queue& q,
                 for (int e = lane; e < E; e += 32) {
                     const float p = 1.0f / (1.0f + sycl::exp(-row[e]));
                     s_prob[e] = p;
-                    s_key[e] = d_bias ? (p + d_bias[e]) : p;
+                    float key = d_bias ? (p + d_bias[e]) : p;
+                    if (use_prior && sycl::isfinite(key) && ((d_exp_tbl[e].flags & 1u) != 0u)) {
+                        key += route_prior_lambda;
+                    }
+                    s_key[e] = key;
                 }
                 sycl::group_barrier(sg);
 
@@ -763,6 +776,7 @@ void gpu_prep_resident_jobs(sycl::queue& q,
                             int32_t* d_njobs_out,
                             int M, int E, int topk) {
     if (M <= 0 || M > kMaxTokV2 || E <= 0 || E > 512 || topk <= 0) return;
+    g_gpu_prep_jobs_calls.fetch_add(1, std::memory_order_relaxed);
     // Single non-blocking WG of 256 threads: deduplicates up to M*topk (<=128) routed pairs across E<=512 experts
     // in deterministic ascending expert order with ZERO host synchronization and ZERO cross-WG barriers!
     q.submit([&](sycl::handler& h) {
@@ -847,6 +861,7 @@ void gpu_build_prefill_csr(sycl::queue& q,
                            float* d_pw,
                            int T, int E, int topk) {
     if (T <= 0 || E <= 0 || topk <= 0) return;
+    g_gpu_csr_calls.fetch_add(1, std::memory_order_relaxed);
     const int P = T * topk;
     q.memset(d_offsets, 0, static_cast<size_t>(E + 1) * sizeof(int32_t));
 
@@ -903,6 +918,20 @@ void gpu_build_prefill_csr(sycl::queue& q,
                 }
             });
     });
+}
+
+L0v2DispatchStats get_l0v2_stats() {
+    L0v2DispatchStats s;
+    s.gpu_router_calls = g_gpu_router_calls.load(std::memory_order_relaxed);
+    s.gpu_prep_jobs_calls = g_gpu_prep_jobs_calls.load(std::memory_order_relaxed);
+    s.gpu_csr_calls = g_gpu_csr_calls.load(std::memory_order_relaxed);
+    return s;
+}
+
+void reset_l0v2_stats() {
+    g_gpu_router_calls.store(0, std::memory_order_relaxed);
+    g_gpu_prep_jobs_calls.store(0, std::memory_order_relaxed);
+    g_gpu_csr_calls.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace l0v2

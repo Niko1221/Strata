@@ -74,12 +74,12 @@ if(_hy4_aot_devs)
   if(_hy4_with_spir64)
     list(APPEND _hy4_sycl_compile -fsycl-targets=spir64_gen,spir64)
     list(APPEND _hy4_sycl_link    -fsycl-targets=spir64_gen,spir64
-      -Xsycl-target-backend=spir64_gen "-device ${_hy4_aot_devs} -options \"-cl-fp32-correctly-rounded-divide-sqrt -ze-intel-enable-auto-large-GRF-mode\""
+      -Xsycl-target-backend=spir64_gen "-device ${_hy4_aot_devs} -options \"-cl-fp32-correctly-rounded-divide-sqrt\""
       -Xsycl-target-backend=spir64 "-cl-fp32-correctly-rounded-divide-sqrt -ze-opt-greater-than-4GB-buffer-required")
   else()
     list(APPEND _hy4_sycl_compile -fsycl-targets=spir64_gen)
     list(APPEND _hy4_sycl_link    -fsycl-targets=spir64_gen
-      -Xsycl-target-backend=spir64_gen "-device ${_hy4_aot_devs} -options \"-cl-fp32-correctly-rounded-divide-sqrt -ze-intel-enable-auto-large-GRF-mode\"")
+      -Xsycl-target-backend=spir64_gen "-device ${_hy4_aot_devs} -options \"-cl-fp32-correctly-rounded-divide-sqrt\"")
   endif()
   if(STRATA_SYCL_LINK_JOBS GREATER 1)
     list(APPEND _hy4_sycl_link -fsycl-max-parallel-link-jobs=${STRATA_SYCL_LINK_JOBS})
@@ -225,6 +225,9 @@ endif()
 # ---- SYCL GPU kernels library (Xe2 GRF128 0 B-spill ESIMD + portable SG32/SG16 SYCL) ----
 add_library(strata_hy4_sycl_gpu STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_xe2_esimd.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_esimd_moe_v2.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_esimd_mla_q8.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_l0_copy_engine.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_experts.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_mla.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gpuexp.cpp"
@@ -297,4 +300,25 @@ if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sy_hy41_unit_test.
   target_link_options(strata-hy4-sycl-unit-test PRIVATE ${_hy4_sycl_link})
   set_target_properties(strata-hy4-sycl-unit-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
   add_test(NAME strata-hy4-sycl-unit-test COMMAND strata-hy4-sycl-unit-test)
+endif()
+
+if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_hy4_sycl_v2.dp.cpp")
+  add_executable(test_hy4_sycl_v2
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_hy4_sycl_v2.dp.cpp"
+  )
+  target_compile_definitions(test_hy4_sycl_v2 PRIVATE ${_hy4_sycl_defs})
+  target_compile_options(test_hy4_sycl_v2 PRIVATE
+    ${_hy4_sycl_compile} ${_hy4_sycl_fp} -Wno-deprecated-declarations -Wno-ignored-attributes)
+  if(_hy4_msvc_frontend)
+    target_compile_options(test_hy4_sycl_v2 PRIVATE /utf-8)
+  endif()
+  target_link_libraries(test_hy4_sycl_v2 PRIVATE
+    strata_hy4_sycl_gpu
+    strata_hy4_sycl_host
+    strata_quant
+    Threads::Threads
+  )
+  target_link_options(test_hy4_sycl_v2 PRIVATE ${_hy4_sycl_link})
+  set_target_properties(test_hy4_sycl_v2 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME test_hy4_sycl_v2 COMMAND test_hy4_sycl_v2)
 endif()

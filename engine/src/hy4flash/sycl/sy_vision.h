@@ -447,17 +447,21 @@ inline void fix_q(const float* q_b, half* qa, int M, int NH, int p0, float theta
         qa[((size_t)t * NH + h) * 576 + 512 + 2 * i + 1] = (half)o1;
     });
 }
-// MLA key: cache[slot][512 + 2i ..] = rope(kv_a[t][512 + 2i ..], mrope position of token p0 + t); slot = (p0 + t) % ring, or p0 + t without a ring
-inline void fix_k(const float* kv_a, half* cache, int M, int p0, int ring, float theta, RopeDev rd) {
+// MLA key: cache[slot][rope_off + 2i ..] = rope(kv_a[t][512 + 2i ..], mrope position of token p0 + t); supports FP16, Q8_0, and Q4_0 KV caches!
+inline void fix_k_bytes(const float* kv_a, uint8_t* cache, int M, int p0, int ring, size_t slot_bytes, size_t rope_off, float theta, RopeDev rd) {
     Q().parallel_for(NR(M, 32), [=](sycl::nd_item<1> it) {
         const int t = (int)it.get_group(0), i = (int)it.get_local_id(0);
         const int pos = p0 + t;
         const int slot = ring > 0 ? pos % ring : pos;
         float o0, o1;
         rope_pair_v(kv_a[(size_t)t * 576 + 512 + 2 * i], kv_a[(size_t)t * 576 + 512 + 2 * i + 1], rope_pos(rd, pos, hy4::mrope_axis(i)), i, theta, o0, o1);
-        cache[(size_t)slot * 576 + 512 + 2 * i] = (half)o0;
-        cache[(size_t)slot * 576 + 512 + 2 * i + 1] = (half)o1;
+        half* rope_dst = reinterpret_cast<half*>(cache + (size_t)slot * slot_bytes + rope_off);
+        rope_dst[2 * i] = (half)o0;
+        rope_dst[2 * i + 1] = (half)o1;
     });
+}
+inline void fix_k(const float* kv_a, half* cache, int M, int p0, int ring, float theta, RopeDev rd) {
+    fix_k_bytes(kv_a, reinterpret_cast<uint8_t*>(cache), M, p0, ring, 576 * sizeof(half), 512 * sizeof(half), theta, rd);
 }
 // indexer query: out[t][h][d] = iq[t][h][d], dims 64..127 roped at the mrope position of token p0 + t
 inline void fix_iq(const float* iq, half* out, int T, int p0, float theta, RopeDev rd) {
@@ -888,6 +892,9 @@ struct VisionCtx {
     // hook 2: positions of the chunk are not index + 0 any more (a picture is in the context): redo the rope of q (qa rope part) and of the new keys with the 3D positions
     void fixq(const float* q_b, half* qa, int M, int NH, int p0, float theta) { vit::fix_q(q_b, qa, M, NH, p0, theta, rd()); }
     void fixk(const float* kv_a, half* cache, int M, int p0, int ring, float theta) { vit::fix_k(kv_a, cache, M, p0, ring, theta, rd()); }
+    void fixk_bytes(const float* kv_a, uint8_t* cache, int M, int p0, int ring, size_t slot_bytes, size_t rope_off, float theta) {
+        vit::fix_k_bytes(kv_a, cache, M, p0, ring, slot_bytes, rope_off, theta, rd());
+    }
     void iq_rope(const float* iq, half* out, int T, int p0, float theta) { vit::fix_iq(iq, out, T, p0, theta, rd()); }
     void pool_fix(half* pooled, int g_lo, int n, float theta) { vit::fix_pool(pooled, g_lo, n, theta, rd()); }
     // Engram: the contribution is masked at image positions

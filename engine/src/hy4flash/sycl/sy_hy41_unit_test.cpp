@@ -20,15 +20,20 @@
 
 #include "sy_common.h"
 #include "sy_engram_gguf.h"
+#include "sy_esimd_mla_q8.dp.hpp"
+#include "sy_esimd_moe_v2.dp.hpp"
 #include "sy_gguf_experts.hpp"
 #include "sy_gguf_portable.h"
 #include "sy_gguf_tables.hpp"
 #include "sy_kv_resident.h"
+#include "sy_l0_copy_engine.hpp"
 #include "sy_model.h"
 #include "sy_mtp42.h"
 #include "sy_xe2_esimd.hpp"
 #include "sy_xe2_mla.hpp"
 #include "hy4_session_g3g4.h"
+#include "strata/core/async_promo.hpp"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
 
 using namespace hy4s;
 
@@ -1171,14 +1176,19 @@ static void test_all_17_quant_gpu_parity_and_moe() {
 
         SyGgufExperts pool_exp;
         std::string perr;
-        // Put ~256 experts in Xe2-packed VRAM slots (0..255) and ~256 in RAM (256..511) to test VRAM+CPU mix simultaneously!
-        const size_t one_slot = ((xe2::packed_bytes(gfmt, SF, SD) + 63) & ~size_t(63)) +
-                                ((xe2::packed_bytes(ufmt, SF, SD) + 63) & ~size_t(63)) +
-                                ((xe2::packed_bytes(dfmt, SD, SF) + 63) & ~size_t(63));
+        // Put ~256 experts in VRAM slots (0..255) and ~256 in RAM (256..511) to test VRAM+CPU mix simultaneously!
+        const bool use_raw_slot = xe2_v2::raw_moe_v2_supported(gfmt, SD) &&
+                                  xe2_v2::raw_moe_v2_supported(ufmt, SD) &&
+                                  xe2_v2::raw_moe_v2_supported(dfmt, SF);
+        const size_t one_slot = use_raw_slot
+            ? (((gb + 63) & ~size_t(63)) + ((ub + 63) & ~size_t(63)) + ((db + 63) & ~size_t(63)))
+            : (((xe2::packed_bytes(gfmt, SF, SD) + 63) & ~size_t(63)) +
+               ((xe2::packed_bytes(ufmt, SF, SD) + 63) & ~size_t(63)) +
+               ((xe2::packed_bytes(dfmt, SD, SF) + 63) & ~size_t(63)));
         const double vram_gb = static_cast<double>(256ull * one_slot + 1024ull) / 1073741824.0;
         CHECK(pool_exp.init(minfo, 4, vram_gb, 0.25, 0, 0, perr), "SyGgufExperts::init synthetic T=6/T=10");
         CHECK(pool_exp.vram_slots() >= 256 && pool_exp.vram_slots() < 260 && pool_exp.ram_experts() > 0,
-              "SyGgufExperts loaded 256..259 Xe2-packed VRAM slots + CPU RAM misses");
+              "SyGgufExperts loaded 256..259 VRAM slots + CPU RAM misses");
 
         constexpr int T_MAX = 20;
         std::vector<float> hz(static_cast<size_t>(T_MAX) * SD);
@@ -1752,6 +1762,173 @@ static void test_xe2_fused_rmsnorm_quant_parity() {
            vec_cosine(gy4, ref_y), max_m1_m4, max_nh);
 }
 
+static void test_wave_b_v2_wiring() {
+    // 1. ARCH-12 async_promo header checks (seed_usage_from_prefill, CooldownTracker, beats_victim)
+    {
+        std::vector<float> usage(512, 0.0f);
+        std::vector<int32_t> cnt(512, 0);
+        cnt[7] = 512;
+        cnt[13] = 256;
+        strata::core::async_promo::seed_usage_from_prefill(usage.data(), cnt.data(), 512, 4096, 16, 0.50f, 6.0f);
+        CHECK(usage[7] > usage[13] && usage[13] > 0.0f && usage[7] <= 6.0f, "ARCH-12: seed_usage_from_prefill proportional & bounded");
+        strata::core::async_promo::CooldownTracker cd;
+        cd.resize(16);
+        cd.mark_promoted(3);
+        CHECK(cd.protected_slot(3, 2), "ARCH-12: CooldownTracker protects freshly promoted slot");
+        cd.advance_round();
+        CHECK(cd.protected_slot(3, 2), "ARCH-12: CooldownTracker protects slot on round+1");
+        cd.advance_round();
+        CHECK(!cd.protected_slot(3, 2), "ARCH-12: CooldownTracker releases slot after cooldown_rounds=2");
+        CHECK(strata::core::async_promo::beats_victim(5.0f, 1000, 3.0f, 1000, 0.25f, 1.25f), "ARCH-12: beats_victim admits >1.25x");
+        CHECK(!strata::core::async_promo::beats_victim(3.5f, 1000, 3.0f, 1000, 0.25f, 1.25f), "ARCH-12: beats_victim rejects <1.25x hysteresis");
+    }
+
+    // 2. Opt-in ExpertMask + masked bias row
+    {
+        std::string txt;
+        for (int l = 0; l < 41; ++l) {
+            for (int e = 0; e < 512; ++e) txt.push_back((e < 256) ? '1' : '0');
+            txt.push_back('\n');
+        }
+        strata::hy4_flash::ExpertMask mask;
+        std::string err;
+        CHECK(mask.load_text(txt, 41, 512, 16, err), "ExpertMask: load_text 50% mask");
+        CHECK(mask.active() && mask.masked_count() == 41 * 256, "ExpertMask: active & exact count");
+        std::vector<float> src(512, 0.25f), dst(512, 0.0f);
+        mask.build_masked_bias_row(0, src.data(), dst.data(), 512);
+        CHECK(dst[0] == 0.25f && std::isinf(dst[256]) && dst[256] < 0.0f, "ExpertMask: build_masked_bias_row sets -inf on masked experts");
+    }
+
+    if (!xe2::esimd_enabled()) {
+        printf("[SKIP] Wave-B V2 live GPU tests (non-Xe2 device)\n");
+        return;
+    }
+
+    // 3. GPU Router + opt-in --route-prior + masked -inf immunity
+    {
+        const int M = 2, E = 512, K = 16;
+        std::vector<float> h_logits(M * E, -2.0f), h_bias(E, 0.0f);
+        for (int e = 0; e < 32; ++e) {
+            h_logits[e] = 0.5f;         // token 0: e=0..31 tied near 0.5
+            h_logits[E + e] = 0.5f;
+        }
+        h_bias[20] = -std::numeric_limits<float>::infinity();  // masked expert 20
+        std::vector<l0v2::ExpertPtrTriple> h_tbl(E, {nullptr, nullptr, nullptr, 0u, 0u});
+        for (int e = 16; e < 32; ++e) h_tbl[e].flags = 1u;     // experts 16..31 resident in VRAM (including masked 20!)
+
+        float* d_lg = dalloc<float>(M * E);
+        float* d_bi = dalloc<float>(E);
+        l0v2::ExpertPtrTriple* d_tbl = dalloc<l0v2::ExpertPtrTriple>(E);
+        int32_t* d_idx0 = dalloc<int32_t>(M * K);
+        float* d_w0 = dalloc<float>(M * K);
+        int32_t* d_idx1 = dalloc<int32_t>(M * K);
+        float* d_w1 = dalloc<float>(M * K);
+        h2d(d_lg, h_logits.data(), M * E * sizeof(float));
+        h2d(d_bi, h_bias.data(), E * sizeof(float));
+        h2d(d_tbl, h_tbl.data(), E * sizeof(l0v2::ExpertPtrTriple));
+
+        l0v2::gpu_route_topk_hy4(Q(), d_lg, d_bi, d_idx0, d_w0, M, E, K, 2.5f, nullptr, 0.0f);
+        l0v2::gpu_route_topk_hy4(Q(), d_lg, d_bi, d_idx1, d_w1, M, E, K, 2.5f, d_tbl, 0.5f);
+        std::vector<int32_t> i0(M * K), i1(M * K);
+        std::vector<float> w0(M * K), w1(M * K);
+        d2h(i0.data(), d_idx0, M * K * 4);
+        d2h(w0.data(), d_w0, M * K * 4);
+        d2h(i1.data(), d_idx1, M * K * 4);
+        d2h(w1.data(), d_w1, M * K * 4);
+        wait();
+        dfree(d_lg); dfree(d_bi); dfree(d_tbl); dfree(d_idx0); dfree(d_w0); dfree(d_idx1); dfree(d_w1);
+
+        // Stock lambda=0 picks 0..15; prior lambda=0.5 picks 16..19, 21..31 + 0 (never masked 20!), with unbiased equal weights!
+        CHECK(i0[0] == 0 && i0[15] == 15, "Wave-B: gpu_route_topk_hy4 lambda=0 stock top-16");
+        bool saw_masked = false;
+        int vram_picked = 0;
+        float wsum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            if (i1[k] == 20) saw_masked = true;
+            if (i1[k] >= 16 && i1[k] < 32) ++vram_picked;
+            wsum += w1[k];
+        }
+        CHECK(!saw_masked, "Wave-B: route-prior NEVER resurrects -inf masked expert");
+        CHECK(vram_picked == 15, "Wave-B: route-prior prefers all 15 unmasked VRAM experts");
+        CHECK(std::fabs(wsum - 2.5f) < 1e-4f && std::fabs(w1[0] - w1[15]) < 1e-5f, "Wave-B: route-prior keeps output weights strictly unbiased");
+    }
+
+    // 4. Native ALL-14 Raw MoE v2 Decode (M=1 vs M=8 0-ULP!) + CPU Cosine Parity (incl. Q1_0, IQ2_XS, IQ3_S, IQ4_NL, IQ4_XS, Q5_K!)
+    {
+        const int D = 512, F = 512;
+        const int triples[6][3] = {
+            {FMT_GGUF_Q1_0, FMT_GGUF_Q1_0, FMT_GGUF_Q1_0},
+            {FMT_GGUF_Q3_K, FMT_GGUF_Q3_K, FMT_GGUF_Q3_K},
+            {FMT_GGUF_Q1_0, FMT_GGUF_IQ2_XXS, FMT_GGUF_Q2_K},
+            {FMT_GGUF_IQ2_XS, FMT_GGUF_IQ2_XS, FMT_GGUF_IQ2_S},
+            {FMT_GGUF_IQ3_S, FMT_GGUF_IQ3_S, FMT_GGUF_IQ4_XS},
+            {FMT_GGUF_Q5_K, FMT_GGUF_IQ4_NL, FMT_GGUF_Q5_K},
+        };
+        xe2_v2::MoeV2Workspace ws;
+        CHECK(ws.ensure_decode(Q(), 32, 8, D, F, true), "Wave-B: MoeV2Workspace::ensure_decode");
+        for (int tc = 0; tc < 6; ++tc) {
+            const int gf = triples[tc][0], uf = triples[tc][1], df = triples[tc][2];
+            CHECK(xe2_v2::raw_moe_v2_supported(gf, D) && xe2_v2::raw_moe_v2_supported(uf, D) && xe2_v2::raw_moe_v2_supported(df, F),
+                  "Wave-B: raw_moe_v2_supported includes Q1_0/Q3_K/IQ2_XXS/Q2_K");
+            auto wg0 = make_test_gguf_matrix(gf, F, D, 111u + tc, false);
+            auto wu0 = make_test_gguf_matrix(uf, F, D, 222u + tc, false);
+            auto wd0 = make_test_gguf_matrix(df, D, F, 333u + tc, false);
+            auto wg1 = make_test_gguf_matrix(gf, F, D, 444u + tc, false);
+            auto wu1 = make_test_gguf_matrix(uf, F, D, 555u + tc, false);
+            auto wd1 = make_test_gguf_matrix(df, D, F, 666u + tc, false);
+
+            uint8_t* dg0 = dalloc<uint8_t>(wg0.size()); uint8_t* du0 = dalloc<uint8_t>(wu0.size()); uint8_t* dd0 = dalloc<uint8_t>(wd0.size());
+            uint8_t* dg1 = dalloc<uint8_t>(wg1.size()); uint8_t* du1 = dalloc<uint8_t>(wu1.size()); uint8_t* dd1 = dalloc<uint8_t>(wd1.size());
+            h2d(dg0, wg0.data(), wg0.size()); h2d(du0, wu0.data(), wu0.size()); h2d(dd0, wd0.data(), wd0.size());
+            h2d(dg1, wg1.data(), wg1.size()); h2d(du1, wu1.data(), wu1.size()); h2d(dd1, wd1.data(), wd1.size());
+
+            std::vector<float> hx(8 * D);
+            for (int i = 0; i < 8 * D; ++i) hx[i] = std::sin(0.013f * i + 0.1f * tc) * 0.8f;
+            float* dx = dalloc<float>(8 * D);
+            float* dy1 = dalloc<float>(1 * D);
+            float* dy8 = dalloc<float>(8 * D);
+            h2d(dx, hx.data(), 8 * D * sizeof(float));
+
+            l0v2::MoeJobV2 hj1[2]{}, hj8[2]{};
+            hj1[0] = {dg0, du0, dd0, 1, 0, {0}, {0.6f}, {}};
+            hj1[1] = {dg1, du1, dd1, 1, 1, {0}, {0.4f}, {}};
+            hj8[0] = {dg0, du0, dd0, 8, 0, {0,1,2,3,4,5,6,7}, {0.6f,0.5f,0.7f,0.3f,0.6f,0.5f,0.7f,0.3f}, {}};
+            hj8[1] = {dg1, du1, dd1, 8, 1, {0,1,2,3,4,5,6,7}, {0.4f,0.5f,0.3f,0.7f,0.4f,0.5f,0.3f,0.7f}, {}};
+
+            l0v2::MoeJobV2* dj = dalloc<l0v2::MoeJobV2>(2);
+            int32_t* dnj = dalloc<int32_t>(2);
+            int32_t nj = 2;
+            h2d(dnj, &nj, 4);
+
+            h2d(dj, hj1, 2 * sizeof(l0v2::MoeJobV2));
+            CHECK(xe2_v2::moe_decode_raw_v2(Q(), gf, uf, df, dj, dnj, 2, 1, dx, dy1, ws, D, F, 10.0f), "Wave-B: moe_decode_raw_v2 M=1");
+            h2d(dj, hj8, 2 * sizeof(l0v2::MoeJobV2));
+            CHECK(xe2_v2::moe_decode_raw_v2(Q(), gf, uf, df, dj, dnj, 2, 8, dx, dy8, ws, D, F, 10.0f), "Wave-B: moe_decode_raw_v2 M=8");
+
+            std::vector<float> gy1(D), gy8(8 * D);
+            d2h(gy1.data(), dy1, D * 4);
+            d2h(gy8.data(), dy8, 8 * D * 4);
+            wait();
+
+            std::vector<float> ref0(D), ref1(D), ref_tok0(D);
+            CHECK(gguf_cpu_expert_eval_mixed(gf, uf, df, wg0.data(), wu0.data(), wd0.data(), hx.data(), ref0.data(), D, F, 10.0f), "CPU ref exp0");
+            CHECK(gguf_cpu_expert_eval_mixed(gf, uf, df, wg1.data(), wu1.data(), wd1.data(), hx.data(), ref1.data(), D, F, 10.0f), "CPU ref exp1");
+            for (int i = 0; i < D; ++i) ref_tok0[i] = 0.6f * ref0[i] + 0.4f * ref1[i];
+
+            const double cos0 = vec_cosine(gy1, ref_tok0);
+            float max_m1_m8 = 0.0f;
+            for (int i = 0; i < D; ++i) max_m1_m8 = std::max(max_m1_m8, std::fabs(gy1[i] - gy8[i]));
+            CHECK(cos0 > 0.998, "Wave-B: moe_decode_raw_v2 cosine > 0.998 vs CPU ref");
+            CHECK(max_m1_m8 == 0.0f, "Wave-B: moe_decode_raw_v2 M=1 vs M=8 token 0 bit-exact (0-ULP)");
+
+            dfree(dg0); dfree(du0); dfree(dd0); dfree(dg1); dfree(du1); dfree(dd1);
+            dfree(dx); dfree(dy1); dfree(dy8); dfree(dj); dfree(dnj);
+        }
+        ws.release(Q());
+    }
+    printf("[PASS] Wave-B V2 wiring (ARCH-12 + ExpertMask + route-prior + Q1_0/Q3_K/mixed raw moe_decode_raw_v2 0-ULP M1==M8)\n");
+}
+
 int main() {
     test_sha256();
     test_fp8_e4m3();
@@ -1779,6 +1956,7 @@ int main() {
     }
     test_engram_multiformat_and_discovery();
     test_dfly21_compact_schema_and_bf16();
+    test_wave_b_v2_wiring();
     if (g_fail == 0) {
         printf("ALL HY4.1 SYCL UNIT TESTS PASSED!\n");
         return 0;

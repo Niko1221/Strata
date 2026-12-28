@@ -22,6 +22,7 @@
 #include <sycl/sycl.hpp>
 
 #include "sy_common.h"
+#include "sy_l0_copy_engine.hpp"
 
 namespace hy4s {
 namespace xe2_v2 {
@@ -53,6 +54,8 @@ struct MoeV2Workspace {
     int32_t* nrb = nullptr;       // [2]: [0] = total row-blocks, [1] = total 8-row tiles
     float* g_tmp = nullptr;       // [cap_p_mixed][F] allocated ONLY when mixed gate_fmt != up_fmt is invoked
     float* u_tmp = nullptr;       // [cap_p_mixed][F] allocated ONLY when mixed gate_fmt != up_fmt is invoked
+    RawMoeItem* dec_items = nullptr;  // [cap_dec_jobs] for zero-sync GPU raw-GGUF decode/verify
+    float* dec_y = nullptr;           // [cap_dec_jobs * 8 * D] for zero-sync GPU raw-GGUF decode/verify
 
     size_t cap_tok_x = 0;
     size_t cap_tile_x = 0;
@@ -61,9 +64,12 @@ struct MoeV2Workspace {
     size_t cap_meta_t = 0;
     size_t cap_meta_rb = 0;
     size_t cap_p_mixed = 0;
+    size_t cap_dec_jobs = 0;
+    size_t cap_dec_y = 0;
 
     bool ensure(sycl::queue& q, int nitems, int T, int max_tiles, int max_rb, int D, int F,
                 int P_mixed = 0);
+    bool ensure_decode(sycl::queue& q, int max_jobs, int max_M, int D, int F, bool allow_mixed = true);
     void release(sycl::queue& q);
 };
 
@@ -72,10 +78,12 @@ struct MoeV2DispatchStats {
     uint64_t raw_gu_fused_launches = 0;
     uint64_t raw_gu_mixed_launches = 0;
     uint64_t raw_dn_launches = 0;
+    uint64_t raw_dec_launches = 0;
     uint64_t mt4_launches = 0;
     uint64_t mt8_launches = 0;
     uint64_t q3k_folded_launches = 0;
     uint64_t iq2s_l1_launches = 0;
+    uint64_t q1_0_raw_launches = 0;
     uint64_t tokens_quantized_once = 0;
 };
 
@@ -125,6 +133,17 @@ bool scatter_moe_out_v2(sycl::queue& q,
                         const float* y_packed,
                         const int32_t* d_tcnt, const int32_t* d_tidx, const float* d_tw,
                         float* zout_dev, int T, int D, int topk, bool accumulate);
+
+// Zero-sync GPU raw-GGUF decode/verify (M = 1..8 in ONE wave, 0-ULP M=1 == M=2..8, command_graph safe!).
+// Consumes `d_jobs[0..d_njobs[0]-1]` built directly on device by `l0v2::gpu_prep_resident_jobs` (or uploaded from host).
+// Caller MUST pre-allocate `ws.ensure_decode(...)` prior to `command_graph` capture so zero allocations occur inside capture!
+bool moe_decode_raw_v2(sycl::queue& q,
+                       int gate_fmt, int up_fmt, int dn_fmt,
+                       const l0v2::MoeJobV2* d_jobs, const int32_t* d_njobs,
+                       int max_jobs, int M,
+                       const float* z_dev, float* zout_dev,
+                       MoeV2Workspace& ws,
+                       int D, int F, float swiglu_clamp = 10.0f);
 
 MoeV2DispatchStats get_moe_v2_stats();
 void reset_moe_v2_stats();

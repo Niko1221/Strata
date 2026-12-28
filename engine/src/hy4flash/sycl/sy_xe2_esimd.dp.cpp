@@ -10,6 +10,7 @@
 //   * 100% cleanroom Strata implementation.
 
 #include "sy_xe2_esimd.hpp"
+#include "sy_esimd_mla_q8.dp.hpp"
 #include "sy_gguf_tables.hpp"
 
 #include <sycl/sycl.hpp>
@@ -2888,6 +2889,24 @@ bool linear_gguf_xe2(sycl::queue& q, int fmt, const void* W, bool is_packed,
                      DenseScratch& scratch) {
     if (!esimd_enabled() || !W || !Y || M <= 0 || N <= 0 || K <= 0) return false;
     if (fmt == FMT_GGUF_BF16) {
+        if ((K & 15) == 0) {
+            const size_t need = static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(uint16_t);
+            uint8_t* abuf = nullptr;
+            size_t abytes = 0;
+            if (M <= 8) {
+                scratch.ensure_dec(q, need);
+                abuf = scratch.act_dec;
+                abytes = scratch.act_dec_bytes;
+            } else {
+                scratch.ensure(q, need);
+                abuf = scratch.act;
+                abytes = scratch.act_bytes;
+            }
+            if (mla_v2::bf16_gemm_xmx_v2(q, static_cast<const uint16_t*>(W), nullptr, X_h, X_f, Y, M, N, K,
+                                         reinterpret_cast<uint16_t*>(abuf), abytes)) {
+                return true;
+            }
+        }
         if ((K & 63) != 0) return false;
         return gemv_raw_gguf(q, FMT_GGUF_BF16, static_cast<const uint8_t*>(W), X_f, X_h, Y, M, N, K);
     }

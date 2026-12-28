@@ -594,6 +594,7 @@ struct DFly2 {
     int32_t *d_bids = nullptr, *d_chain = nullptr, *dlist = nullptr, *dnk = nullptr, *d_prev_one = nullptr;
     int32_t *h_bids = nullptr, *h_chain = nullptr, *h_cand = nullptr;
     float *h_conf = nullptr, *h_cscore = nullptr;
+    uint8_t *d_dfly_act_q8 = nullptr, *d_dfly_qa_q8 = nullptr, *d_dfly_hcin_q8 = nullptr;
     int lstride = 0;
     GemvMulti mg_attn[5], mg_mlp[5], mg_hc;
     int attn_fuse[5] = {}, mlp_fuse[5] = {};
@@ -650,6 +651,20 @@ struct DFly2 {
         } else {
             r.lin(n, X, Y, M);
         }
+    }
+    void dlin_prequant(const std::string& n, const half* X, const uint8_t* pre_act, xe2::ActKind pre_ak,
+                       int K_pre, float* Y, int M) const {
+        if (is_v21 && pre_act && M >= 1 && M <= 8 && xe2::esimd_enabled()) {
+            const hy4::TInfo& t = v21_info(n);
+            if (v21_xe2.count(n) != 0 && (int)t.cols() == K_pre &&
+                xe2::pack_supported(t.fmt, K_pre) && xe2::act_kind_for(t.fmt) == pre_ak) {
+                if (xe2::gemv_packed(Q(), t.fmt, static_cast<const uint8_t*>(v21_w(n)), pre_act, Y, M, (int)t.rows(), K_pre)) {
+                    ++r.dfly_prequant_reuse_hits;
+                    return;
+                }
+            }
+        }
+        dlin(n, X, Y, M);
     }
     void embed_rows_dispatch(const int32_t* ids, float* out, int T) const {
         if (r.g.is_gguf) {
@@ -708,6 +723,17 @@ struct DFly2 {
         d_cscore = al<float>(1024);
         d_base_cscore = al<float>((size_t)DFLY_KMAX * 1024);
         d_lc_f = al<float>(256);
+        if (is_v21 && xe2::esimd_enabled()) {
+            const size_t hid_str = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, HID),
+                                            xe2::act_tok_stride(xe2::ActKind::Q8_K, HID));
+            const size_t qa_str = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, c.q_lora),
+                                           xe2::act_tok_stride(xe2::ActKind::Q8_K, c.q_lora));
+            const size_t hc_str = std::max(xe2::act_tok_stride(xe2::ActKind::Q8_0, 2 * HID),
+                                           xe2::act_tok_stride(xe2::ActKind::Q8_K, 2 * HID));
+            d_dfly_act_q8 = al<uint8_t>(B * hid_str);
+            d_dfly_qa_q8 = al<uint8_t>(B * qa_str);
+            d_dfly_hcin_q8 = al<uint8_t>(hc_str);
+        }
         d_lc_h = al<half>(256);
         h_bids = halloc<int32_t>(16);
         h_chain = halloc<int32_t>(16);
@@ -857,7 +883,8 @@ struct DFly2 {
     }
 
     void draft_backbone_body(int a, int row, int K, const StepParams* dp, const int* g_TK, const int* g_S, const int* g_tps) {
-        const int B = K + 1;
+        // ARCH-13: when DFly2.1 samples from anchor (sample_from_anchor==true), slot K is never consumed -> B = K (-12.5% compute, 0-ULP exact!)
+        const int B = (is_v21 && sample_from_anchor) ? K : (K + 1);
         const int V = c.vocab;
         embed_rows_dispatch(d_bids, H, B);
         dfly_h2f(hprev_h, hprev_f, HID);
@@ -871,10 +898,30 @@ struct DFly2 {
                 const std::string p = "blk." + std::to_string(d) + ".";
                 const bool use_list = r.cap_list[d];
                 rms_rows(H, wf(p + "attn_norm.weight"), nullptr, hn, HID, c.rms_eps, B, 256);
-                dlin(p + "attn_q_a.weight", hn, F1, B);
-                rms_rows(F1, wf(p + "attn_q_a_norm.weight"), nullptr, qr_h, c.q_lora, c.rms_eps, B, 256);
-                dlin(p + "attn_q_b.weight", qr_h, F2, B);
-                dlin(p + "attn_kv_a_mqa.weight", hn, F3, B);
+                // ARCH-13: Quantize `hn` ONCE and reuse across q_a + kv_a_mqa + attn_gate (saves 10 launches/round!)
+                const std::string qa_nm = p + "attn_q_a.weight";
+                const hy4::TInfo& qa_ti = v21_info(qa_nm);
+                const xe2::ActKind hn_ak = xe2::act_kind_for(qa_ti.fmt);
+                const uint8_t* hn_act = nullptr;
+                if (d_dfly_act_q8 && B >= 1 && B <= 8 && v21_xe2.count(qa_nm) != 0 &&
+                    xe2::pack_supported(qa_ti.fmt, HID) && (int)qa_ti.cols() == HID) {
+                    if (xe2::quantize_act_tokens_h(Q(), hn_ak, hn, d_dfly_act_q8, B, HID)) hn_act = d_dfly_act_q8;
+                }
+                dlin_prequant(qa_nm, hn, hn_act, hn_ak, HID, F1, B);
+
+                const std::string qb_nm = p + "attn_q_b.weight";
+                const hy4::TInfo& qb_ti = v21_info(qb_nm);
+                const xe2::ActKind qb_ak = xe2::act_kind_for(qb_ti.fmt);
+                if (d_dfly_qa_q8 && B >= 1 && B <= 8 && v21_xe2.count(qb_nm) != 0 &&
+                    xe2::pack_supported(qb_ti.fmt, c.q_lora) && (int)qb_ti.cols() == c.q_lora && (c.q_lora & 255) == 0) {
+                    xe2::fused_rmsnorm_quant(Q(), qb_ak, F1, wf(p + "attn_q_a_norm.weight"),
+                                             nullptr, nullptr, d_dfly_qa_q8, B, c.q_lora, c.rms_eps);
+                    dlin_prequant(qb_nm, qr_h, d_dfly_qa_q8, qb_ak, c.q_lora, F2, B);
+                } else {
+                    rms_rows(F1, wf(p + "attn_q_a_norm.weight"), nullptr, qr_h, c.q_lora, c.rms_eps, B, 256);
+                    dlin(qb_nm, qr_h, F2, B);
+                }
+                dlin_prequant(p + "attn_kv_a_mqa.weight", hn, hn_act, hn_ak, HID, F3, B);
                 if (r.kv_fmt != KV_FP16) {
                     mla_write_kv_quant(r.kv_fmt, F3, wf(p + "attn_kv_a_norm.weight"), reinterpret_cast<uint8_t*>(r.kcache[L]), B, a, dp, true, 0, (float)c.theta_sparse, c.rms_eps);
                 } else if (dp) {
@@ -884,7 +931,7 @@ struct DFly2 {
                 }
                 const auto& kb_t = v21_info(p + "attn_k_b.weight");
                 mla_prep_q_gguf(kb_t.fmt, v21_w(p + "attn_k_b.weight"), F2, qa_h, B, 32, a, dp, true, (float)c.theta_sparse);
-                dlin(p + "attn_gate.weight", hn, F4, B);
+                dlin_prequant(p + "attn_gate.weight", hn, hn_act, hn_ak, HID, F4, B);
                 MlaAttnArgs ma;
                 ma.M = B; ma.NH = 32; ma.p0 = a; ma.cache_slots = r.slots_sparse;
                 if (use_list) {
@@ -894,6 +941,11 @@ struct DFly2 {
                     ma.mode = MLA_CAUSAL;
                 }
                 if (r.kv_fmt != KV_FP16) {
+                    if (!dp && r.kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+                        MlaAttnArgs m1 = ma; m1.M = 1;
+                        const int sp = std::max(mla_v2::mla_q8_choose_splits(ma), mla_v2::mla_q8_choose_splits(m1));
+                        r.ensure_mla_ws(mla_v2::mla_q8_workspace_bytes(B, 32, sp));
+                    }
                     mla_attend_quant(r.kv_fmt, qa_h, reinterpret_cast<const uint8_t*>(r.kcache[L]), wf(p + "attn_sinks.weight"), ctx_h, ma, dp, true, r.mla_ws, r.mla_ws_bytes);
                 } else if (dp) {
                     mla_attend_dev(qa_h, r.kcache[L], wf(p + "attn_sinks.weight"), ctx_h, ma, dp, true, g_TK[d], g_S[d], g_tps[d], r.mla_ws, r.mla_ws_bytes);
@@ -906,8 +958,17 @@ struct DFly2 {
                 dlin(p + "attn_output.weight", o_h, F1, B);
                 dfly_rms_resid(F1, wf(p + "post_attention_norm.weight"), H, c.rms_eps, B);
                 rms_rows(H, wf(p + "ffn_norm.weight"), nullptr, hn, HID, c.rms_eps, B, 256);
-                dlin(p + "ffn_gate.weight", hn, F1, B);
-                dlin(p + "ffn_up.weight", hn, F2, B);
+                // ARCH-13: Quantize `hn` ONCE and reuse across ffn_gate + ffn_up (saves 5 launches/round!)
+                const std::string fg_nm = p + "ffn_gate.weight";
+                const hy4::TInfo& fg_ti = v21_info(fg_nm);
+                const xe2::ActKind fg_ak = xe2::act_kind_for(fg_ti.fmt);
+                const uint8_t* fg_act = nullptr;
+                if (d_dfly_act_q8 && B >= 1 && B <= 8 && v21_xe2.count(fg_nm) != 0 &&
+                    xe2::pack_supported(fg_ti.fmt, HID) && (int)fg_ti.cols() == HID) {
+                    if (xe2::quantize_act_tokens_h(Q(), fg_ak, hn, d_dfly_act_q8, B, HID)) fg_act = d_dfly_act_q8;
+                }
+                dlin_prequant(fg_nm, hn, fg_act, fg_ak, HID, F1, B);
+                dlin_prequant(p + "ffn_up.weight", hn, fg_act, fg_ak, HID, F2, B);
                 swiglu_h(F1, F2, mlp_h, (size_t)B * dfly_ff);
                 dlin(p + "ffn_down.weight", mlp_h, F3, B);
                 add_inplace(H, F3, (size_t)B * HID);
@@ -995,8 +1056,15 @@ struct DFly2 {
                 embed_rows_dispatch(d_chain + (j - 1), Ec, 1);
                 dfly_cat2(Hf + h_idx * HID, wf("dfly_logit_correction_hnorm.weight"),
                           Ec, wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
-                dlin("dfly_logit_correction_gate.weight", hcin, G, 1);
-                dlin("dfly_logit_correction_up.weight", hcin, U, 1);
+                const hy4::TInfo& lcg_ti = v21_info("dfly_logit_correction_gate.weight");
+                const xe2::ActKind lcg_ak = xe2::act_kind_for(lcg_ti.fmt);
+                const uint8_t* lcg_act = nullptr;
+                if (d_dfly_hcin_q8 && v21_xe2.count("dfly_logit_correction_gate.weight") != 0 &&
+                    xe2::pack_supported(lcg_ti.fmt, 2 * HID) && (int)lcg_ti.cols() == 2 * HID) {
+                    if (xe2::quantize_act_tokens_h(Q(), lcg_ak, hcin, d_dfly_hcin_q8, 1, 2 * HID)) lcg_act = d_dfly_hcin_q8;
+                }
+                dlin_prequant("dfly_logit_correction_gate.weight", hcin, lcg_act, lcg_ak, 2 * HID, G, 1);
+                dlin_prequant("dfly_logit_correction_up.weight", hcin, lcg_act, lcg_ak, 2 * HID, U, 1);
                 swiglu_h(G, U, act, (size_t)lc_len);
                 dlin("dfly_logit_correction_down.weight", act, d_lc_f, 1);
                 dfly_lc_conf(Hf + h_idx * HID, d_lc_f, slot_scale, slot_idx,
@@ -1046,12 +1114,13 @@ struct DFly2 {
     // Run the 5 DFly2 backbone layers + batched base-logits top-N once (with SYCL command_graph capture!).
     bool run_block_backbone(int a, int xa, int K, int& N_out) {
         if (!can_draft(a, K)) return false;
-        const int B = K + 1;
+        const int B = (is_v21 && sample_from_anchor) ? K : (K + 1);
+        if (is_v21 && sample_from_anchor) ++r.dfly_b_eq_k_calls;
         const int row = a - 1 - r.cap_p0;
         const int N = std::min(rv, 1024);
         N_out = N;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
+        for (int i = 1; i < B; ++i) h_bids[i] = mask_id;
         h2d(d_bids, h_bids, (size_t)B * 4);
 
         bool ran_graph = false;
@@ -1069,6 +1138,11 @@ struct DFly2 {
                 else ma.mode = MLA_CAUSAL;
                 mla_choose_splits(ma, dk.TK[d], dk.S[d], dk.tps[d]);
                 max_ws = std::max(max_ws, mla_workspace_bytes(ma));
+                if (r.kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+                    MlaAttnArgs m1 = ma; m1.M = 1;
+                    const int sp = std::max(mla_v2::mla_q8_choose_splits(ma), mla_v2::mla_q8_choose_splits(m1));
+                    max_ws = std::max(max_ws, mla_v2::mla_q8_workspace_bytes(B, 32, sp));
+                }
             }
             r.ensure_mla_ws(max_ws);
             ExecGraph* eg = nullptr;
@@ -1119,8 +1193,15 @@ struct DFly2 {
             const float* slot_scale = wf("dfly_logit_correction_slot_scale.weight");
             dfly_cat2(Hf + h_idx * HID, wf("dfly_logit_correction_hnorm.weight"),
                       Ec, wf("dfly_logit_correction_enorm.weight"), hcin, c.rms_eps);
-            dlin("dfly_logit_correction_gate.weight", hcin, G, 1);
-            dlin("dfly_logit_correction_up.weight", hcin, U, 1);
+            const hy4::TInfo& lcg_ti = v21_info("dfly_logit_correction_gate.weight");
+            const xe2::ActKind lcg_ak = xe2::act_kind_for(lcg_ti.fmt);
+            const uint8_t* lcg_act = nullptr;
+            if (d_dfly_hcin_q8 && v21_xe2.count("dfly_logit_correction_gate.weight") != 0 &&
+                xe2::pack_supported(lcg_ti.fmt, 2 * HID) && (int)lcg_ti.cols() == 2 * HID) {
+                if (xe2::quantize_act_tokens_h(Q(), lcg_ak, hcin, d_dfly_hcin_q8, 1, 2 * HID)) lcg_act = d_dfly_hcin_q8;
+            }
+            dlin_prequant("dfly_logit_correction_gate.weight", hcin, lcg_act, lcg_ak, 2 * HID, G, 1);
+            dlin_prequant("dfly_logit_correction_up.weight", hcin, lcg_act, lcg_ak, 2 * HID, U, 1);
             swiglu_h(G, U, act, (size_t)lc_len);
             dlin("dfly_logit_correction_down.weight", act, d_lc_f, 1);
             dfly_lc_conf(Hf + h_idx * HID, d_lc_f, slot_scale, slot_idx,
@@ -1308,10 +1389,11 @@ struct DFly2 {
     bool draft(int a, int xa, int K, int* y, float* conf) {
         if (!can_draft(a, K)) return false;
         const double t0 = now_s();
-        const int B = K + 1;
+        const int B = (is_v21 && sample_from_anchor) ? K : (K + 1);
+        if (is_v21 && sample_from_anchor) ++r.dfly_b_eq_k_calls;
         const int row = a - 1 - r.cap_p0;
         h_bids[0] = xa;
-        for (int i = 1; i <= K; ++i) h_bids[i] = mask_id;
+        for (int i = 1; i < B; ++i) h_bids[i] = mask_id;
         h2d(d_bids, h_bids, B * 4);
         h2d(d_chain, h_bids, 4);
 
@@ -1330,6 +1412,11 @@ struct DFly2 {
                 else ma.mode = MLA_CAUSAL;
                 mla_choose_splits(ma, dk.TK[d], dk.S[d], dk.tps[d]);
                 max_ws = std::max(max_ws, mla_workspace_bytes(ma));
+                if (r.kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+                    MlaAttnArgs m1 = ma; m1.M = 1;
+                    const int sp = std::max(mla_v2::mla_q8_choose_splits(ma), mla_v2::mla_q8_choose_splits(m1));
+                    max_ws = std::max(max_ws, mla_v2::mla_q8_workspace_bytes(B, 32, sp));
+                }
             }
             r.ensure_mla_ws(max_ws);
             ExecGraph* eg = nullptr;
@@ -1362,8 +1449,9 @@ struct DFly2 {
 #endif
         if (!ran_graph) draft_body(a, row, K, nullptr, nullptr, nullptr, nullptr);
 
-        d2h(h_chain, d_chain, B * 4);
-        d2h(h_conf, d_conf, B * 4);
+        // Keep K + 1 (not B!) so all K draft tokens y[1..K] & conf[1..K] are copied back when B == K!
+        d2h(h_chain, d_chain, (K + 1) * 4);
+        d2h(h_conf, d_conf, (K + 1) * 4);
         wait();
         for (int j = 1; j <= K; ++j) {
             y[j] = h_chain[j];

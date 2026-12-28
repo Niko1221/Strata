@@ -22,6 +22,8 @@
 #include "hy4_engram.h"
 #include "sy_common.h"
 #include "sy_engram_gguf.h"
+#include "sy_esimd_mla_q8.dp.hpp"
+#include "sy_esimd_moe_v2.dp.hpp"
 #include "sy_gemm_xmx.h"
 #include "sy_gguf_experts.hpp"
 #include "sy_gguf_portable.h"
@@ -29,6 +31,7 @@
 #include "sy_indexer.h"
 #include "sy_kernels.h"
 #include "sy_kv_resident.h"
+#include "sy_l0_copy_engine.hpp"
 #include "sy_linear.h"
 #include "sy_mla.h"
 #include "sy_model.h"
@@ -36,6 +39,7 @@
 #include "sy_vram_cache.h"
 #include "sy_peer.h"
 #include "sy_xe2_mla.hpp"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
 
 namespace hy4s {
 
@@ -359,18 +363,48 @@ public:
     uint8_t* d_qa_act_q8 = nullptr;
     uint64_t prequant_reuse_hits = 0;
 
+    // Wave-B V2: opt-in --route-prior, opt-in --expert-mask bias rows, Layer-Major & ARCH-13 telemetry
+    float route_prior_lambda = 0.0f;
+    std::vector<float*> d_masked_bias;  // [n_layers] non-null only when --expert-mask is active
+    uint64_t dfly_b_eq_k_calls = 0;
+    uint64_t dfly_prequant_reuse_hits = 0;
+    uint64_t layer_major_superchunks = 0;
+    int last_superchunk_S = 1;
+
+    void init_expert_mask_bias(const strata::hy4_flash::ExpertMask& mask) {
+        for (float* p : d_masked_bias) if (p) dfree(p);
+        d_masked_bias.clear();
+        if (!mask.active()) return;
+        d_masked_bias.assign(c.n_layers, nullptr);
+        std::vector<float> h_src(512, 0.0f), h_dst(512, 0.0f);
+        for (int il = 1; il < c.n_layers; ++il) {
+            const std::string bnm = L(il) + ".mlp.gate.e_score_correction_bias";
+            const float* d_src = (const float*)tw(bnm);
+            if (d_src) {
+                d2h(h_src.data(), d_src, 512 * sizeof(float));
+                wait();
+            } else {
+                std::fill(h_src.begin(), h_src.end(), 0.0f);
+            }
+            mask.build_masked_bias_row(il - 1, d_src ? h_src.data() : nullptr, h_dst.data(), 512);
+            d_masked_bias[il] = dalloc<float>(512);
+            h2d(d_masked_bias[il], h_dst.data(), 512 * sizeof(float));
+        }
+        wait();
+    }
+
     // SYCL command_graph state
     bool graph_enabled = false;
     uint64_t graph_replays = 0, graph_captures = 0;
 
 #if HY4S_HAS_GRAPH
     struct GraphKey {
-        int T = 0, use_list = 0, dfly_cap = 0, engram_on = 0, is_tree = 0, kv_tier = 0;
+        int T = 0, use_list = 0, dfly_cap = 0, engram_on = 0, is_tree = 0, kv_tier = 0, v2_prelaunch = 0;
         int swa_TK = 0, swa_S = 0, swa_tps = 0;
         int sp_TK = 0, sp_S = 0, sp_tps = 0;
         bool operator==(const GraphKey& o) const {
             return T == o.T && use_list == o.use_list && dfly_cap == o.dfly_cap && engram_on == o.engram_on && is_tree == o.is_tree &&
-                   kv_tier == o.kv_tier &&
+                   kv_tier == o.kv_tier && v2_prelaunch == o.v2_prelaunch &&
                    swa_TK == o.swa_TK && swa_S == o.swa_S && swa_tps == o.swa_tps &&
                    sp_TK == o.sp_TK && sp_S == o.sp_S && sp_tps == o.sp_tps;
         }
@@ -962,6 +996,30 @@ public:
         return true;
     }
 
+    // Single-module Engram prep for Layer-Major Superchunking (loads ONLY module `mo` at layers {1, 11, 21, 31}!).
+    bool engram_prep_single_layer(int mo, const int32_t* tok_all, int p0, int T,
+                                  const EngramCarry* carry_snap, std::string& err) {
+        if (!engram_ready || mo < 0 || mo >= 4) return true;
+        const double t0 = now_s();
+        std::vector<uint64_t> ids((size_t)T * 16);
+        std::vector<uint8_t> valid((size_t)T * 16);
+        std::vector<uint8_t> raw((size_t)T * 16 * engram_row_bytes_);
+        if (gguf_engram_ready) {
+            const uint64_t gen_snap = gguf_eng.current_gen();
+            engram_hash_gguf(gguf_eng.meta(), mo, tok_all, p0, T, carry_snap, ids.data(), valid.data());
+            if (vis) vis->mask_engram(valid.data(), p0, T);
+            if (!gguf_eng.fetch_rows(ids.data(), ids.size(), raw.data(), err, gen_snap)) return false;
+        } else {
+            hy4::engram_hash(emeta, mo, tok_all, p0, p0 + T, ids.data(), valid.data());
+            if (vis) vis->mask_engram(valid.data(), p0, T);
+            if (!eio.fetch_raw(ids.data(), ids.size(), raw.data(), err)) return false;
+        }
+        Q().memcpy(d_eraw[mo], raw.data(), raw.size());
+        Q().memcpy(d_evalid[mo], valid.data(), valid.size()).wait();
+        t_engram_cpu += now_s() - t0;
+        return true;
+    }
+
     // Diagnostics (hash / tap / dump)
     uint64_t* d_hash = nullptr;
     std::vector<std::string> hash_names;
@@ -1323,6 +1381,8 @@ public:
         }
         if (!dp && !is_tree && vis && vis->needs_fix(p0, T)) {
             if (kv_fmt == KV_FP16) vis->fixk(fz ? kva2 : F1, cache, T, p0, swa ? ring : 0, (float)theta(il));
+            else vis->fixk_bytes(fz ? kva2 : F1, reinterpret_cast<uint8_t*>(cache), T, p0, swa ? ring : 0,
+                                 mla_slot_bytes(kv_fmt), kv_fmt == KV_Q8_0 ? mla_v2::kMlaQ8RopeOffset : (16u * 18u), (float)theta(il));
             vis->fixq(F2, qa_h, T, NH, p0, (float)theta(il));
         }
         if (!swa && kv_resident_on) kv_mirror_sparse_(il, p0, dp, T);
@@ -1359,6 +1419,15 @@ public:
         a.tree = tp;
         if (use_list) { a.keys = keys; a.nkeys = nkeys; a.kmax = index_topk; }
         if (kv_fmt != KV_FP16) {
+            if (!dp && kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+                int sp_q8 = mla_v2::mla_q8_choose_splits(a);
+                if (g_mla_batch_invariant != 0 && a.M <= 8) {
+                    MlaAttnArgs a1 = a;
+                    a1.M = 1;
+                    sp_q8 = mla_v2::mla_q8_choose_splits(a1);
+                }
+                ensure_mla_ws(mla_v2::mla_q8_workspace_bytes(a.M, a.NH, sp_q8));
+            }
             PS _q(this, "mla_attend_quant");
             mla_attend_quant(kv_fmt, qa_h, reinterpret_cast<const uint8_t*>(cache), (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, mla_ws, mla_ws_bytes);
         } else if (dp) {
@@ -1450,7 +1519,17 @@ public:
             if (gfmt == FMT_F32 || gfmt == FMT_GGUF_F32) linear_f32((const float*)tw(gnm), 512, HID, cur_f, F1, T);
             else lin_prequant(gnm, cur_h, cur_act, cur_ak, HID, F1, T);
         }
-        { PS _q(this, "router_topk"); router_topk_sg(F1, (const float*)tw(pm + ".gate.e_score_correction_bias"), moe_idx, moe_w, 16, c.routed_scale, T); }
+        {
+            PS _q(this, "router_topk");
+            const float* bias_ptr = (!d_masked_bias.empty() && il < (int)d_masked_bias.size() && d_masked_bias[il])
+                                        ? d_masked_bias[il]
+                                        : (const float*)tw(pm + ".gate.e_score_correction_bias");
+            const l0v2::ExpertPtrTriple* exp_tbl = (route_prior_lambda > 0.0f && gguf_exp)
+                                                       ? gguf_exp->layer_exp_table(il - 1)
+                                                       : nullptr;
+            l0v2::gpu_route_topk_hy4(Q(), F1, bias_ptr, moe_idx, moe_w, T, 512, 16, c.routed_scale,
+                                     exp_tbl, route_prior_lambda);
+        }
         if (d_hash) { tap_hash("L" + std::to_string(il) + "_router_logits", F1, (size_t)T * 512); tap_hash("L" + std::to_string(il) + "_router_w", moe_w, (size_t)T * 16); tap_hash("L" + std::to_string(il) + "_router_idx", (const float*)moe_idx, (size_t)T * 16); }
         if (fm) {
             GemvMulti m = mg_m1[il];
@@ -1638,9 +1717,27 @@ public:
         const size_t nz = (size_t)T * 1536;
         mlp_moe_pre(il, T);
         const bool gx_now = !gguf_exp && gx != nullptr && T >= gx_min_T;
+        const bool can_pre = (gguf_exp && gguf_exp->can_gpu_prelaunch_vram(il - 1, T) &&
+                              !dump && force_route_dir.empty());
+        if (can_pre && gguf_exp->layer_all_vram(il - 1)) {
+            // 100%-VRAM layer: ZERO host sync (evw.wait() eliminated completely)!
+            mlp_moe_shared(il, T);
+            gguf_exp->launch_gpu_vram_pre(il - 1, T, moe_idx, moe_w, z_f, zout_f);
+            mlp_moe_post(il, T);
+            return;
+        }
         const bool gpu_only_routed = gx_now || (gguf_exp && gguf_exp->prefill_gpu_only(il - 1, T));
         sycl::event evw = Q().memcpy(h_pack, d_pack, ((size_t)T * 32 + ((gpu_only_routed && !(dump && dbg_layers)) ? 0 : nz)) * 4);
         mlp_moe_shared(il, T);
+        if (can_pre) {
+            gguf_exp->launch_gpu_vram_pre(il - 1, T, moe_idx, moe_w, z_f, zout_gpu_f);
+            evw.wait();
+            const double tc = now_s();
+            gguf_exp->finish_decode_with_prelaunched_vram(il - 1, T, z_f, h_z, h_idx, h_w, zout_gpu_f, zout_f, h_zout);
+            t_cpu_exp += now_s() - tc;
+            mlp_moe_post(il, T);
+            return;
+        }
         evw.wait();
         run_routed_experts(il, T, gx_now);
         mlp_moe_post(il, T);
@@ -1654,6 +1751,7 @@ public:
         MlaAttnArgs a_swa, a_sp;
         a_swa.M = T; a_swa.NH = c.heads_swa; a_swa.p0 = p0; a_swa.mode = MLA_WINDOW; a_swa.window = c.window; a_swa.ring = ring; a_swa.cache_slots = ring;
         a_sp.M = T; a_sp.NH = c.heads_sparse; a_sp.p0 = p0; a_sp.mode = use_list ? MLA_LIST : MLA_CAUSAL; a_sp.kmax = index_topk; a_sp.cache_slots = slots_sparse;
+        const bool v2_pre_any = (gguf_exp && gguf_exp->active() && gguf_exp->raw_v2_layers() > 0 && !gguf_exp->has_peers() && T <= l0v2::kMaxTokV2);
         GraphKey k;
         k.T = T;
         k.use_list = use_list ? 1 : 0;
@@ -1661,9 +1759,20 @@ public:
         k.engram_on = engram_ready ? 1 : 0;
         k.is_tree = is_tree ? 1 : 0;
         k.kv_tier = (kv_resident_on && kv_using_res) ? 1 : 0;
+        k.v2_prelaunch = v2_pre_any ? 1 : 0;
         mla_choose_splits(a_swa, k.swa_TK, k.swa_S, k.swa_tps);
         mla_choose_splits(a_sp, k.sp_TK, k.sp_S, k.sp_tps);
-        ensure_mla_ws(std::max(mla_workspace_bytes(a_swa), mla_workspace_bytes(a_sp)));
+        size_t need_ws = std::max(mla_workspace_bytes(a_swa), mla_workspace_bytes(a_sp));
+        if (kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+            MlaAttnArgs a1s = a_swa; a1s.M = 1;
+            MlaAttnArgs a1p = a_sp; a1p.M = 1;
+            const int s_swa = std::max(mla_v2::mla_q8_choose_splits(a_swa), mla_v2::mla_q8_choose_splits(a1s));
+            const int s_sp = std::max(mla_v2::mla_q8_choose_splits(a_sp), mla_v2::mla_q8_choose_splits(a1p));
+            need_ws = std::max({need_ws,
+                                mla_v2::mla_q8_workspace_bytes(T, a_swa.NH, s_swa),
+                                mla_v2::mla_q8_workspace_bytes(T, a_sp.NH, s_sp)});
+        }
+        ensure_mla_ws(need_ws);
 
         for (auto& gs : gcache_)
             if (gs->key == k) return gs.get();
@@ -1684,6 +1793,7 @@ public:
 
         try {
             wait();
+            moe_idx = (int32_t*)d_pack; moe_w = d_pack + (size_t)T * 16; z_f = d_pack + (size_t)T * 32;
             auto gs = std::make_unique<GraphSet>();
             gs->key = k;
             gs->g_shared.resize(c.n_layers);
@@ -1712,10 +1822,16 @@ public:
                 mlp_moe_pre(1, T);
             });
 
-            // 3. Per MoE layer il = 1..41: g_shared[il] and g_post_next[il] (post(il) fused with pre(il+1)!)
+            // 3. Per MoE layer il = 1..41: g_shared[il] (fusing zero-stall GPU VRAM prelaunch!) and g_post_next[il]
             for (int il = 1; il < c.n_layers; ++il) {
+                const bool pre_il = v2_pre_any && gguf_exp->can_gpu_prelaunch_vram(il - 1, T);
+                const bool all_vram_il = pre_il && gguf_exp->layer_all_vram(il - 1);
                 gs->g_shared[il] = record([&]() {
                     mlp_moe_shared(il, T);
+                    if (pre_il) {
+                        gguf_exp->launch_gpu_vram_pre(il - 1, T, moe_idx, moe_w, z_f,
+                                                      all_vram_il ? zout_f : zout_gpu_f);
+                    }
                 });
                 gs->g_post_next[il] = record([&]() {
                     mlp_moe_post(il, T);
@@ -1764,10 +1880,24 @@ public:
 
         Q().ext_oneapi_graph(*gs->g_l1_pre);
         for (int il = 1; il < c.n_layers; ++il) {
+            const bool pre_il = (gs->key.v2_prelaunch != 0) && gguf_exp && gguf_exp->can_gpu_prelaunch_vram(il - 1, T);
+            const bool all_vram_il = pre_il && gguf_exp->layer_all_vram(il - 1);
+            if (all_vram_il) {
+                // 100%-VRAM layer: ZERO host sync! GPU executes shared + resident MoE + post/next continuously!
+                Q().ext_oneapi_graph(*gs->g_shared[il]);
+                Q().ext_oneapi_graph(*gs->g_post_next[il]);
+                continue;
+            }
             sycl::event evw = Q().memcpy(h_pack, d_pack, ((size_t)T * 32 + nz) * 4);
             Q().ext_oneapi_graph(*gs->g_shared[il]);
             evw.wait();
-            run_routed_experts(il, T, false);
+            if (pre_il) {
+                const double tc = now_s();
+                gguf_exp->finish_decode_with_prelaunched_vram(il - 1, T, z_f, h_z, h_idx, h_w, zout_gpu_f, zout_f, h_zout);
+                t_cpu_exp += now_s() - tc;
+            } else {
+                run_routed_experts(il, T, false);
+            }
             Q().ext_oneapi_graph(*gs->g_post_next[il]);
         }
 
@@ -1835,6 +1965,303 @@ public:
         fprintf(stderr, "[prof %s] engram %.3f s | attn swa(30) %.3f s sparse(12) %.3f s | mlp0 %.3f s | moe(41) %.3f s (cpu experts %.3f s)\n",
                 what, p_eng, p_attn_swa, p_attn_sp, p_mlp0, p_moe, t_cpu_exp);
         p_eng = p_attn_swa = p_attn_sp = p_mlp0 = p_moe = 0;
+    }
+
+    // Wave-B Layer-Major 8K-32K Superchunk Prefill:
+    // Holds exact FP32 residual streams `sc_x` (48 KiB/tok) + `sc_shared` (12 KiB/tok) + `sc_post` (16 B/tok) in host RAM
+    // so every non-VRAM RAM/SSD expert is read ONCE per superchunk instead of S times (up to 8x less SSD/PCIe I/O on 64K-128K!)
+    // while processing sub-chunks s=0..S-1 in strict causal order (0-ULP exact parity with chunk-major!).
+    // Leaves the last sub-chunk's final hidden state directly in `x` on GPU and outputs `last_T_out` so `head(last_T_out, ...)` works immediately.
+    bool forward_prefill_layer_major(const int32_t* tok_all, int start, int T0,
+                                     int& last_T_out, std::string& err,
+                                     const std::function<bool(int /*done*/, int /*total*/)>& progress_cb = nullptr) {
+        const int N_rem = T0 - start;
+        if (N_rem <= Tc || vis != nullptr || !g.is_gguf || !gguf_exp || !gguf_exp->all_layers_raw_v2() ||
+            gguf_exp->has_peers() || dump || tap || !force_route_dir.empty()) {
+            // Fall back cleanly to standard chunk-major prefill
+            int done = start;
+            prefetch_engram(tok_all, done, std::min(Tc, T0 - done));
+            while (done < T0) {
+                const int T = std::min(Tc, T0 - done);
+                if (done + T < T0) prefetch_engram(tok_all, done + T, std::min(Tc, T0 - (done + T)));
+                if (!forward_chunk(tok_all, done, T, err)) return false;
+                done += T;
+                last_T_out = T;
+                if (gguf_engram_ready) gguf_eng.advance_carry(tok_all, done);
+                if (progress_cb && !progress_cb(done, T0)) return true;
+            }
+            if (gguf_exp && gguf_exp->active()) gguf_exp->seed_prefill_heat();
+            return true;
+        }
+
+        // Determine safe currently-available host RAM so Layer-Major FP32 store (~60 KiB/tok) NEVER pushes 31.5 GB hosts into swap!
+        size_t avail_ram = 4ull << 30;
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            avail_ram = std::min<size_t>(ms.ullAvailPhys, ms.ullAvailPageFile);
+        }
+#else
+        {
+            std::ifstream mf("/proc/meminfo");
+            std::string k, u;
+            uint64_t v = 0;
+            while (mf >> k >> v >> u) {
+                if (k == "MemAvailable:") { avail_ram = v * 1024ull; break; }
+            }
+        }
+#endif
+        const size_t kFloor = 2560ull << 20;  // keep >= 2.5 GiB free OS headroom
+        const size_t kHostPerTok = (size_t)NHC * HID * 4u + (size_t)HID * 4u + 16u + 128u;  // ~61.6 KiB/tok
+        const size_t usable_ram = (avail_ram > kFloor) ? (avail_ram - kFloor) : 0;
+        const int needed_sc = (N_rem + Tc - 1) / Tc;
+        int max_S_ram = (usable_ram >= (size_t)Tc * kHostPerTok) ? (int)(usable_ram / ((size_t)Tc * kHostPerTok)) : 1;
+        // Also validate against planner (cap at S=8 -> 32K tokens = 1.92 GiB host, 246 MiB transient GPU!)
+        const auto plan = l0v2::plan_layer_major_superchunk(N_rem, Tc, avail_ram, kFloor, 32768);
+        int S = std::min({needed_sc, max_S_ram, std::max(1, plan.subchunks_per_super), 8});
+        if (S > 1 && S < needed_sc) {
+            int p2 = 1;
+            while (p2 * 2 <= S) p2 *= 2;
+            S = p2;
+        }
+
+        // Allocate transient GPU superchunk buffers (xq_tok_sc, dx_tok_sc, zout_sc_dev), halving S if VRAM is tight!
+        int8_t* xq_tok_sc = nullptr;
+        float* dx_tok_sc = nullptr;
+        float* zout_sc_dev = nullptr;
+        int N_sc_cap = 0;
+        while (S >= 2) {
+            N_sc_cap = std::min(N_rem, S * Tc);
+            xq_tok_sc = sycl::malloc_device<int8_t>((size_t)N_sc_cap * 1536u, Q());
+            dx_tok_sc = sycl::malloc_device<float>((size_t)N_sc_cap * 48u, Q());
+            zout_sc_dev = sycl::malloc_device<float>((size_t)N_sc_cap * 1536u, Q());
+            if (xq_tok_sc && dx_tok_sc && zout_sc_dev) break;
+            if (xq_tok_sc) { sycl::free(xq_tok_sc, Q()); xq_tok_sc = nullptr; }
+            if (dx_tok_sc) { sycl::free(dx_tok_sc, Q()); dx_tok_sc = nullptr; }
+            if (zout_sc_dev) { sycl::free(zout_sc_dev, Q()); zout_sc_dev = nullptr; }
+            S /= 2;
+        }
+        if (S < 2) {
+            // Fall back cleanly to chunk-major if RAM or VRAM cannot hold S >= 2
+            int done = start;
+            prefetch_engram(tok_all, done, std::min(Tc, T0 - done));
+            while (done < T0) {
+                const int T = std::min(Tc, T0 - done);
+                if (done + T < T0) prefetch_engram(tok_all, done + T, std::min(Tc, T0 - (done + T)));
+                if (!forward_chunk(tok_all, done, T, err)) return false;
+                done += T;
+                last_T_out = T;
+                if (gguf_engram_ready) gguf_eng.advance_carry(tok_all, done);
+                if (progress_cb && !progress_cb(done, T0)) return true;
+            }
+            if (gguf_exp && gguf_exp->active()) gguf_exp->seed_prefill_heat();
+            return true;
+        }
+
+        constexpr size_t kBounceBytes = 16ull << 20;
+        uint8_t* h_bounce[2] = {nullptr, nullptr};
+        h_bounce[0] = sycl::malloc_host<uint8_t>(kBounceBytes, Q());
+        if (h_bounce[0]) h_bounce[1] = sycl::malloc_host<uint8_t>(kBounceBytes, Q());
+        if (!h_bounce[1] && h_bounce[0]) { sycl::free(h_bounce[0], Q()); h_bounce[0] = nullptr; }
+
+        auto free_sc_gpu = [&]() {
+            wait();
+            if (xq_tok_sc) { sycl::free(xq_tok_sc, Q()); xq_tok_sc = nullptr; }
+            if (dx_tok_sc) { sycl::free(dx_tok_sc, Q()); dx_tok_sc = nullptr; }
+            if (zout_sc_dev) { sycl::free(zout_sc_dev, Q()); zout_sc_dev = nullptr; }
+            if (h_bounce[0]) { sycl::free(h_bounce[0], Q()); h_bounce[0] = nullptr; }
+            if (h_bounce[1]) { sycl::free(h_bounce[1], Q()); h_bounce[1] = nullptr; }
+        };
+
+        auto fast_h2d = [&](void* dev, const void* host, size_t bytes) {
+            if (!h_bounce[0] || bytes < (4ull << 20)) {
+                h2d(dev, host, bytes);
+                return;
+            }
+            sycl::event ev[2];
+            bool busy[2] = {false, false};
+            size_t off = 0;
+            int bi = 0;
+            while (off < bytes) {
+                const size_t chunk = std::min(kBounceBytes, bytes - off);
+                if (busy[bi]) ev[bi].wait();
+                std::memcpy(h_bounce[bi], static_cast<const uint8_t*>(host) + off, chunk);
+                ev[bi] = Q().memcpy(static_cast<uint8_t*>(dev) + off, h_bounce[bi], chunk);
+                busy[bi] = true;
+                off += chunk;
+                bi ^= 1;
+            }
+            if (busy[0]) ev[0].wait();
+            if (busy[1]) ev[1].wait();
+        };
+
+        auto fast_d2h = [&](void* host, const void* dev, size_t bytes) {
+            if (!h_bounce[0] || bytes < (4ull << 20)) {
+                d2h(host, dev, bytes);
+                wait();
+                return;
+            }
+            sycl::event ev[2];
+            size_t pending_off[2] = {0, 0};
+            size_t pending_len[2] = {0, 0};
+            bool busy[2] = {false, false};
+            size_t off = 0;
+            int bi = 0;
+            while (off < bytes) {
+                const size_t chunk = std::min(kBounceBytes, bytes - off);
+                if (busy[bi]) {
+                    ev[bi].wait();
+                    std::memcpy(static_cast<uint8_t*>(host) + pending_off[bi], h_bounce[bi], pending_len[bi]);
+                    busy[bi] = false;
+                }
+                ev[bi] = Q().memcpy(h_bounce[bi], static_cast<const uint8_t*>(dev) + off, chunk);
+                pending_off[bi] = off;
+                pending_len[bi] = chunk;
+                busy[bi] = true;
+                off += chunk;
+                bi ^= 1;
+            }
+            for (int k = 0; k < 2; ++k) {
+                const int j = (bi + k) & 1;
+                if (busy[j]) {
+                    ev[j].wait();
+                    std::memcpy(static_cast<uint8_t*>(host) + pending_off[j], h_bounce[j], pending_len[j]);
+                }
+            }
+        };
+
+        std::vector<float> sc_x, sc_shared, sc_post, sc_w;
+        std::vector<int32_t> sc_idx;
+        try {
+            sc_x.resize((size_t)N_sc_cap * NHC * HID);
+            sc_shared.resize((size_t)N_sc_cap * HID);
+            sc_post.resize((size_t)N_sc_cap * 4u);
+            sc_idx.resize((size_t)N_sc_cap * 16u);
+            sc_w.resize((size_t)N_sc_cap * 16u);
+        } catch (...) {
+            free_sc_gpu();
+            err = "layer-major host allocation failed";
+            return false;
+        }
+
+        last_superchunk_S = S;
+        fprintf(stderr, "[layer-major] active: S=%d (%d tok/superchunk, %.2f GiB host FP32, %.0f MiB transient GPU, %.1fx less SSD/PCIe MoE I/O, fused_CA=1 pin_bounce=%d)\n",
+                S, N_sc_cap,
+                (sc_x.size() * 4.0 + sc_shared.size() * 4.0 + sc_post.size() * 4.0 + sc_idx.size() * 4.0 + sc_w.size() * 4.0) / 1073741824.0,
+                ((size_t)N_sc_cap * (1536u + 48u * 4u + 1536u * 4u)) / 1048576.0,
+                (double)needed_sc / (double)std::max(1, (N_rem + N_sc_cap - 1) / N_sc_cap),
+                h_bounce[0] ? 1 : 0);
+
+        int sc_p0 = start;
+        while (sc_p0 < T0) {
+            const int N_sc = std::min(N_sc_cap, T0 - sc_p0);
+            const int nsub = (N_sc + Tc - 1) / Tc;
+            if (kv_resident_on) kv_select_tier(sc_p0 + N_sc);
+            const EngramCarry carry_sc = gguf_engram_ready ? gguf_eng.save_carry() : EngramCarry{};
+            ++layer_major_superchunks;
+
+            // Fused Step 0 + Layer 1 Sub-pass A: keeps `x` on GPU across Layer 0 -> Layer 1 (saves 2x sc_x copies!)
+            const int mo0 = engram_mod_of(0);
+            const int mo1 = (c.n_layers > 1) ? engram_mod_of(1) : -1;
+            for (int s = 0; s < nsub; ++s) {
+                const int p_s = sc_p0 + s * Tc;
+                const int T_s = std::min(Tc, N_sc - s * Tc);
+                cur_p0 = p_s;
+                h2d(d_ids, tok_all + p_s, (size_t)T_s * 4u);
+                embed_hc_dispatch(d_ids, x, T_s);
+                if (mo0 >= 0 && engram_ready) {
+                    if (!engram_prep_single_layer(mo0, tok_all, p_s, T_s, &carry_sc, err)) { free_sc_gpu(); return false; }
+                    engram_layer(mo0, 0, T_s);
+                }
+                attention_layer(0, p_s, T_s);
+                mlp_dense0(T_s);
+                if (c.n_layers > 1) {
+                    if (mo1 >= 0 && engram_ready) {
+                        if (!engram_prep_single_layer(mo1, tok_all, p_s, T_s, &carry_sc, err)) { free_sc_gpu(); return false; }
+                        engram_layer(mo1, 1, T_s);
+                    }
+                    attention_layer(1, p_s, T_s);
+                    mlp_moe_pre(1, T_s);
+                    xe2_v2::quantize_tokens_f32_q81(Q(), z_f,
+                                                    xq_tok_sc + (size_t)s * Tc * 1536u,
+                                                    dx_tok_sc + (size_t)s * Tc * 48u, T_s, 1536);
+                    mlp_moe_shared(1, T_s);
+                    d2h(sc_post.data() + (size_t)s * Tc * 4u, post, (size_t)T_s * 4u * 4u);
+                    d2h(sc_idx.data() + (size_t)s * Tc * 16u, moe_idx, (size_t)T_s * 16u * 4u);
+                    d2h(sc_w.data() + (size_t)s * Tc * 16u, moe_w, (size_t)T_s * 16u * 4u);
+                    fast_d2h(sc_shared.data() + (size_t)s * Tc * HID, F3, (size_t)T_s * HID * 4u);
+                    fast_d2h(sc_x.data() + (size_t)s * Tc * NHC * HID, x, (size_t)T_s * NHC * HID * 4u);
+                } else if (s + 1 == nsub) {
+                    last_T_out = T_s;
+                }
+            }
+
+            // Step 1: MoE Layers il = 1..41 — Sub-pass B(il) + Fused Sub-pass C(il) & Sub-pass A(il+1) (2x less sc_x traffic!)
+            for (int il = 1; il < c.n_layers; ++il) {
+                const std::string pm = L(il) + ".mlp";
+
+                // Sub-pass B: ONE SINGLE Layer-Major MoE sweep across ALL N_sc tokens (reads each RAM/SSD expert ONCE!)
+                {
+                    const double tc = now_s();
+                    if (!gguf_exp->run_layer_superchunk(il - 1, N_sc, xq_tok_sc, dx_tok_sc,
+                                                        sc_idx.data(), sc_w.data(), zout_sc_dev)) {
+                        free_sc_gpu();
+                        err = "layer-major MoE superchunk sweep failed at layer " + std::to_string(il);
+                        return false;
+                    }
+                    t_cpu_exp += now_s() - tc;
+                }
+
+                // Fused Sub-pass C(il) + Sub-pass A(il + 1): keeps updated `x` on GPU across the layer boundary!
+                const bool has_next = (il + 1 < c.n_layers);
+                const int mo_next = has_next ? engram_mod_of(il + 1) : -1;
+                for (int s = 0; s < nsub; ++s) {
+                    const int p_s = sc_p0 + s * Tc;
+                    const int T_s = std::min(Tc, N_sc - s * Tc);
+                    fast_h2d(x, sc_x.data() + (size_t)s * Tc * NHC * HID, (size_t)T_s * NHC * HID * 4u);
+                    h2d(post, sc_post.data() + (size_t)s * Tc * 4u, (size_t)T_s * 4u * 4u);
+                    fast_h2d(F3, sc_shared.data() + (size_t)s * Tc * HID, (size_t)T_s * HID * 4u);
+                    const float* zout_s = zout_sc_dev + (size_t)s * Tc * 1536u;
+                    f2h(zout_s, z_h, (size_t)T_s * 1536u);
+                    lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T_s);
+                    add_rms_post(F2, F3, (const float*)tw(pm + ".combine_output_norm.weight"), x, post, HID, c.rms_eps, T_s);
+                    if (has_next) {
+                        cur_p0 = p_s;
+                        if (mo_next >= 0 && engram_ready) {
+                            if (!engram_prep_single_layer(mo_next, tok_all, p_s, T_s, &carry_sc, err)) { free_sc_gpu(); return false; }
+                            engram_layer(mo_next, il + 1, T_s);
+                        }
+                        attention_layer(il + 1, p_s, T_s);
+                        mlp_moe_pre(il + 1, T_s);
+                        xe2_v2::quantize_tokens_f32_q81(Q(), z_f,
+                                                        xq_tok_sc + (size_t)s * Tc * 1536u,
+                                                        dx_tok_sc + (size_t)s * Tc * 48u, T_s, 1536);
+                        mlp_moe_shared(il + 1, T_s);
+                        d2h(sc_post.data() + (size_t)s * Tc * 4u, post, (size_t)T_s * 4u * 4u);
+                        d2h(sc_idx.data() + (size_t)s * Tc * 16u, moe_idx, (size_t)T_s * 16u * 4u);
+                        d2h(sc_w.data() + (size_t)s * Tc * 16u, moe_w, (size_t)T_s * 16u * 4u);
+                        fast_d2h(sc_shared.data() + (size_t)s * Tc * HID, F3, (size_t)T_s * HID * 4u);
+                        fast_d2h(sc_x.data() + (size_t)s * Tc * NHC * HID, x, (size_t)T_s * NHC * HID * 4u);
+                    } else if (s + 1 == nsub) {
+                        // Last layer, last sub-chunk: leave `x` directly on GPU for `head(T_s, ...)`!
+                        last_T_out = T_s;
+                    }
+                }
+            }
+
+            sc_p0 += N_sc;
+            if (gguf_engram_ready) gguf_eng.advance_carry(tok_all, sc_p0);
+            wait();
+            if (progress_cb && !progress_cb(sc_p0, T0)) {
+                free_sc_gpu();
+                return true;
+            }
+        }
+
+        free_sc_gpu();
+        if (gguf_exp && gguf_exp->active()) gguf_exp->seed_prefill_heat();
+        return true;
     }
 
     // logits of chunk positions [first, T) into d logits [(T-first)][V]
@@ -1938,6 +2365,94 @@ inline void print_hy4_dispatch_stats(const Runner& r) {
         (unsigned long long)gs.cpu_ram_hits,
         (unsigned long long)gs.cpu_ssd_hits,
         (unsigned long long)gs.promotions);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_v2_active_features(const SyModel& g, const Runner& r,
+                                         const char* drafter_name, int draft_k) {
+    const auto& caps = dev_caps();
+    const char* arch = caps.is_xe2_plus ? "xe2" : caps.has_xmx_sg8 ? "alchemist" : "portable";
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    const auto ce = gexp_on ? r.gguf_exp->copy_engine_info() : l0v2::CopyEngineInfo{};
+    const int raw_layers = gexp_on ? r.gguf_exp->raw_v2_layers() : 0;
+    const int ring_slots = gexp_on ? r.gguf_exp->stream_ring_slots() : 0;
+    const int vram_slots = gexp_on ? r.gguf_exp->vram_slots() : 0;
+    const int ram_exp = gexp_on ? r.gguf_exp->ram_experts() : 0;
+    const int ssd_exp = gexp_on ? r.gguf_exp->ssd_experts() : 0;
+    const GgufExpertStats gs = gexp_on ? r.gguf_exp->stats() : GgufExpertStats{};
+    std::fprintf(stderr,
+        "HY4_FLASH_V2_ACTIVE_FEATURES backend=sycl arch=%s vram_gib=%.2f "
+        "raw_moe_v2=%d raw_moe_v2_layers=%d raw_vram_reclaimed_mib=%.1f raw_ram_reclaimed_mib=%.1f "
+        "mla_q8_esimd=%d indexer_xmx_v2=%d bf16_xmx_v2=%d "
+        "l0_v2=%d copy_engine=%d direct_l0=%d stream_ring_slots=%d "
+        "gpu_router_v2=1 gpu_prelaunch_vram=%d layer_major_avail=%d "
+        "async_promo_v2=%d route_prior=%.3f expert_mask=%d "
+        "dfly_b_eq_k=%d kv=%s vram_slots=%d ram_experts=%d ssd_experts=%d "
+        "graph=%d drafter=%s draft_k=%d\n",
+        arch, caps.global_mem / 1073741824.0,
+        (raw_layers > 0) ? 1 : 0, raw_layers,
+        gs.raw_vram_reclaimed_bytes / 1048576.0, gs.raw_ram_reclaimed_bytes / 1048576.0,
+        (r.kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) ? 1 : 0,
+        xe2::esimd_enabled() ? 1 : 0,
+        (g.is_gguf && xe2::esimd_enabled()) ? 1 : 0,
+        ce.l0_v2_detected ? 1 : 0, ce.using_copy_engine ? 1 : 0, ce.using_direct_l0 ? 1 : 0, ring_slots,
+        (gexp_on && raw_layers > 0 && !r.gguf_exp->has_peers()) ? 1 : 0,
+        (gexp_on && r.gguf_exp->all_layers_raw_v2() && !r.gguf_exp->has_peers()) ? 1 : 0,
+        (gexp_on && ce.initialized) ? 1 : 0, r.route_prior_lambda,
+        (gexp_on && r.gguf_exp->expert_mask_active()) ? 1 : 0,
+        (drafter_name && std::string(drafter_name) == "dfly2.1") ? 1 : 0,
+        hy4s_kv_fmt_name(r.kv_fmt), vram_slots, ram_exp, ssd_exp,
+        r.graph_enabled ? 1 : 0, drafter_name ? drafter_name : "off", draft_k);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_v2_dispatch_stats(const Runner& r) {
+    const auto mv = xe2_v2::get_moe_v2_stats();
+    const auto ml = mla_v2::get_mla_v2_stats();
+    const auto l0 = l0v2::get_l0v2_stats();
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    std::fprintf(stderr,
+        "HY4_FLASH_V2_DISPATCH_STATS raw_gu_fused=%llu raw_gu_mixed=%llu raw_dn=%llu raw_dec=%llu "
+        "mt4=%llu mt8=%llu q3k_folded=%llu iq2s_l1=%llu q1_0_raw=%llu tok_quant_once=%llu "
+        "mla_q8_esimd=%llu mla_q8_splitk=%llu indexer_xmx=%llu bf16_xmx_gemv=%llu bf16_xmx_gemm=%llu "
+        "gpu_router=%llu gpu_prep_jobs=%llu gpu_res_dec_layers=%llu "
+        "ce_waves=%llu ce_ring_slots=%llu ce_mb=%.1f "
+        "layer_major_sc=%llu layer_major_S=%d layer_major_sweeps=%llu "
+        "raw_vram_reclaimed_mib=%.1f raw_ram_reclaimed_mib=%.1f "
+        "prefill_heat_seeded=%llu async_promo_queued=%llu async_promo_landed=%llu "
+        "dfly_b_eq_k=%llu dfly_prequant_reuse=%llu\n",
+        (unsigned long long)mv.raw_gu_fused_launches,
+        (unsigned long long)mv.raw_gu_mixed_launches,
+        (unsigned long long)mv.raw_dn_launches,
+        (unsigned long long)mv.raw_dec_launches,
+        (unsigned long long)mv.mt4_launches,
+        (unsigned long long)mv.mt8_launches,
+        (unsigned long long)mv.q3k_folded_launches,
+        (unsigned long long)mv.iq2s_l1_launches,
+        (unsigned long long)mv.q1_0_raw_launches,
+        (unsigned long long)mv.tokens_quantized_once,
+        (unsigned long long)ml.mla_q8_esimd_launches,
+        (unsigned long long)ml.mla_q8_splitk_merges,
+        (unsigned long long)ml.indexer_xmx_launches,
+        (unsigned long long)ml.bf16_xmx_gemv_launches,
+        (unsigned long long)ml.bf16_xmx_gemm_launches,
+        (unsigned long long)l0.gpu_router_calls,
+        (unsigned long long)l0.gpu_prep_jobs_calls,
+        (unsigned long long)gs.gpu_resident_dec_layers,
+        (unsigned long long)gs.ce_waves,
+        (unsigned long long)gs.ce_ring_slots_submitted,
+        gs.ce_bytes_transferred / 1048576.0,
+        (unsigned long long)r.layer_major_superchunks,
+        r.last_superchunk_S,
+        (unsigned long long)gs.layer_major_sweeps,
+        gs.raw_vram_reclaimed_bytes / 1048576.0,
+        gs.raw_ram_reclaimed_bytes / 1048576.0,
+        (unsigned long long)gs.prefill_heat_seeded,
+        (unsigned long long)gs.async_promo_queued,
+        (unsigned long long)gs.async_promo_landed,
+        (unsigned long long)r.dfly_b_eq_k_calls,
+        (unsigned long long)r.dfly_prequant_reuse_hits);
     std::fflush(stderr);
 }
 

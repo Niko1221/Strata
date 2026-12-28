@@ -48,10 +48,12 @@ std::atomic<int> g_mt_override{0};
 std::atomic<uint64_t> g_raw_gu_fused{0};
 std::atomic<uint64_t> g_raw_gu_mixed{0};
 std::atomic<uint64_t> g_raw_dn{0};
+std::atomic<uint64_t> g_raw_dec{0};
 std::atomic<uint64_t> g_mt4_launches{0};
 std::atomic<uint64_t> g_mt8_launches{0};
 std::atomic<uint64_t> g_q3k_folded{0};
 std::atomic<uint64_t> g_iq2s_l1{0};
+std::atomic<uint64_t> g_q1_0_raw{0};
 std::atomic<uint64_t> g_tok_quant_once{0};
 
 // -----------------------------------------------------------------------------
@@ -59,12 +61,18 @@ std::atomic<uint64_t> g_tok_quant_once{0};
 // -----------------------------------------------------------------------------
 template <int F>
 constexpr int raw_blk_bytes() {
-    if constexpr (F == FMT_GGUF_IQ2_XXS) return 66;
+    if constexpr (F == FMT_GGUF_Q1_0) return 18;
+    else if constexpr (F == FMT_GGUF_IQ2_XXS) return 66;
+    else if constexpr (F == FMT_GGUF_IQ2_XS) return 74;
     else if constexpr (F == FMT_GGUF_IQ2_S) return 82;
     else if constexpr (F == FMT_GGUF_Q2_K) return 84;
     else if constexpr (F == FMT_GGUF_Q3_K) return 110;
     else if constexpr (F == FMT_GGUF_IQ3_XXS) return 98;
+    else if constexpr (F == FMT_GGUF_IQ3_S) return 110;
     else if constexpr (F == FMT_GGUF_Q4_K) return 144;
+    else if constexpr (F == FMT_GGUF_IQ4_NL) return 18;
+    else if constexpr (F == FMT_GGUF_IQ4_XS) return 136;
+    else if constexpr (F == FMT_GGUF_Q5_K) return 176;
     else if constexpr (F == FMT_GGUF_Q6_K) return 210;
     else if constexpr (F == FMT_GGUF_Q8_0) return 34;
     else return 0;
@@ -72,31 +80,33 @@ constexpr int raw_blk_bytes() {
 
 template <int F>
 constexpr int raw_blk_vals() {
-    return (F == FMT_GGUF_Q8_0) ? 32 : 256;
+    if constexpr (F == FMT_GGUF_Q8_0 || F == FMT_GGUF_IQ4_NL) return 32;
+    else if constexpr (F == FMT_GGUF_Q1_0) return 128;
+    else return 256;
 }
 
-// IQ2_XXS (2 KiB) & IQ3_XXS (1 KiB) stage in SLM; IQ2_S (8 KiB) stays in L1 cache (zero SLM copy/bank conflict!).
+// IQ2_XXS (2 KiB), IQ3_XXS (1 KiB) & IQ3_S (2 KiB) stage in SLM; IQ2_XS (4 KiB) & IQ2_S (8 KiB) stay in L1 cache!
 template <int F>
 constexpr bool use_slm_grid() {
-    return (F == FMT_GGUF_IQ2_XXS || F == FMT_GGUF_IQ3_XXS);
+    return (F == FMT_GGUF_IQ2_XXS || F == FMT_GGUF_IQ3_XXS || F == FMT_GGUF_IQ3_S);
 }
 
 template <int F>
 constexpr int slm_tab_bytes() {
-    return (F == FMT_GGUF_IQ2_XXS) ? 2048 : (F == FMT_GGUF_IQ3_XXS) ? 1024 : 0;
+    return (F == FMT_GGUF_IQ2_XXS || F == FMT_GGUF_IQ3_S) ? 2048 : (F == FMT_GGUF_IQ3_XXS) ? 1024 : 0;
 }
 
 // Number of s8 DPAS instructions per 32 weights:
 //   * Q3_K uses NS=1 via bit-exact -(q*sc) in [-128,+124] int8 folding (2x XMX DPAS throughput!)
 //   * Q2_K uses NS=1 via bit-exact q*sc in [0,45] int8 folding!
-//   * IQ2_S & Q6_K use NS=2 (16-element sub-scales whose products exceed int8).
+//   * IQ2_XS, IQ2_S & Q6_K use NS=2 (16-element sub-scales whose products exceed int8).
 template <int F>
 constexpr int dpas_splits() {
-    return (F == FMT_GGUF_IQ2_S || F == FMT_GGUF_Q6_K) ? 2 : 1;
+    return (F == FMT_GGUF_IQ2_XS || F == FMT_GGUF_IQ2_S || F == FMT_GGUF_Q6_K) ? 2 : 1;
 }
 
 template <int F>
-constexpr bool has_min1() { return F == FMT_GGUF_Q4_K; }
+constexpr bool has_min1() { return F == FMT_GGUF_Q4_K || F == FMT_GGUF_Q5_K; }
 
 template <int F>
 constexpr bool has_min2() { return F == FMT_GGUF_Q2_K; }
@@ -219,6 +229,26 @@ HY4_V2_FN es::simd<uint32_t, 16> q6_sub32(es::simd<uint32_t, 16> u6) {
     return (u6 & 0x1f1f1f1fu) | ((((u6 ^ 0x20202020u) >> 5) & 0x01010101u) * 0xe0u);
 }
 
+// Zero-LUT in-register 4-byte-parallel IQ4_NL/IQ4_XS nibble decoder (maps 4 packed nibbles -> signed int8 kvalues_iq4nl).
+HY4_V2_FN es::simd<uint32_t, 16> iq4_map_4nibs(es::simd<uint32_t, 16> n4) {
+    using V = es::simd<uint32_t, 16>;
+    const V m0 = (n4 & 0x01010101u) * 0xffu;
+    const V m1 = ((n4 >> 1) & 0x01010101u) * 0xffu;
+    const V m2 = ((n4 >> 2) & 0x01010101u) * 0xffu;
+    const V m3 = ((n4 >> 3) & 0x01010101u) * 0xffu;
+    auto sel_c = [](const V& m, uint32_t c1, uint32_t c0) -> V {
+        return (m & (c1 * 0x01010101u)) | (~m & (c0 * 0x01010101u));
+    };
+    auto sel_v = [](const V& m, const V& v1, const V& v0) -> V {
+        return (m & v1) | (~m & v0);
+    };
+    const V q0 = sel_v(m1, sel_c(m0, 0xBFu, 0xADu), sel_c(m0, 0x98u, 0x81u));
+    const V q1 = sel_v(m1, sel_c(m0, 0xF6u, 0xEAu), sel_c(m0, 0xDDu, 0xCFu));
+    const V q2 = sel_v(m1, sel_c(m0, 0x26u, 0x19u), sel_c(m0, 0x0Du, 0x01u));
+    const V q3 = sel_v(m1, sel_c(m0, 0x71u, 0x59u), sel_c(m0, 0x45u, 0x35u));
+    return sel_v(m3, sel_v(m2, q3, q2), sel_v(m2, q1, q0));
+}
+
 // Quantize 32 FP32 values into packed Q8_1 (8 dwords int8 + float scale, round half away from zero).
 HY4_V2_FN es::simd<uint32_t, 8> quantize_q81_32(es::simd<float, 32> x, float& scale) {
     const float amax = es::hmax<float>(es::simd<float, 32>(es::abs(x)));
@@ -288,9 +318,41 @@ HY4_V2_FN void load_raw_sb(const uint8_t* We, es::simd<uint32_t, 16> ro, uint32_
         w1 = ld32c_u2(We, ro + (P + 78u), lim); // scales 4..7 (clamped at block end!)
         w2 = ld32_u2(We, ro + (P + 66u));       // qh 0..3
         w3 = ld32_u2(We, ro + (P + 70u));       // qh 4..7
+    } else if constexpr (F == FMT_GGUF_Q5_K) {
+        const uint32_t P = static_cast<uint32_t>(sb) * 176u;
+        es::simd<uint32_t, 64> hdr = ld128a(We, ro + P);
+        const es::simd<uint32_t, 16> dm32 = hdr.template select<16, 1>(0);
+        d = half16_to_f32(dm32 & 0xffffu);
+        dmin = half16_to_f32(dm32 >> 16);
+        w0 = hdr.template select<16, 1>(16);
+        w1 = hdr.template select<16, 1>(32);
+        w2 = hdr.template select<16, 1>(48);
+        qh_sb = ld256a(We, ro + (P + 16u));
+    } else if constexpr (F == FMT_GGUF_IQ4_XS) {
+        const uint32_t P = static_cast<uint32_t>(sb) * 136u;
+        const es::simd<uint32_t, 16> dsh = ld32a(We, ro + P);
+        d = half16_to_f32(dsh & 0xffffu);
+        w0 = dsh >> 16;
+        w1 = ld32a(We, ro + (P + 4u));
+    } else if constexpr (F == FMT_GGUF_IQ2_XS) {
+        const uint32_t P = static_cast<uint32_t>(sb) * 74u;
+        d = half16_to_f32(ld16_u2(We, ro + P));
+        w0 = ld32_u2(We, ro + (P + 66u));
+        w1 = ld32c_u2(We, ro + (P + 70u), lim);
+    } else if constexpr (F == FMT_GGUF_IQ3_S) {
+        const uint32_t P = static_cast<uint32_t>(sb) * 110u;
+        d = half16_to_f32(ld16_u2(We, ro + P));
+        w0 = ld32_u2(We, ro + (P + 66u));
+        w1 = ld32_u2(We, ro + (P + 70u));
+        w2 = ld32c_u2(We, ro + (P + 106u), lim);
     } else if constexpr (F == FMT_GGUF_IQ3_XXS) {
         const uint32_t P = static_cast<uint32_t>(sb) * 98u;
         d = half16_to_f32(ld16_u2(We, ro + P));
+    } else if constexpr (F == FMT_GGUF_Q1_0) {
+        // Two 128-element Q1_0 blocks (18 B each = 36 B) per 256-element superblock.
+        const uint32_t P = static_cast<uint32_t>(sb) * 36u;
+        d = half16_to_f32(ld16_u2(We, ro + P));
+        dmin = half16_to_f32(ld16_u2(We, ro + (P + 18u)));
     }
 }
 
@@ -307,7 +369,18 @@ HY4_V2_FN void decode_raw_ib(const uint8_t* We, es::simd<uint32_t, 16> ro, uint3
     (void)l1_grid; (void)dmin; (void)w0; (void)w1; (void)w2; (void)w3;
     (void)qh_sb; (void)qs_pair; (void)fr1; (void)sw1; (void)mw0; (void)mw1;
 
-    if constexpr (F == FMT_GGUF_Q8_0) {
+    if constexpr (F == FMT_GGUF_Q1_0) {
+        // Native 1-bit Q1_0 (18 B / 128 elems): bit=1 -> +1 (0x01), bit=0 -> -1 (0xFF), 0 LUTs, 0 spills!
+        const uint32_t P = static_cast<uint32_t>(sb * 2 + (ib >> 2)) * 18u;
+        sw0 = (ib < 4) ? d : dmin;
+        const es::simd<uint32_t, 16> bits32 = ld32c_u2(We, ro + (P + 2u + 4u * static_cast<uint32_t>(ib & 3)), lim);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const es::simd<uint32_t, 16> nib = (bits32 >> (4 * r)) & 0xfu;
+            const es::simd<uint32_t, 16> m = (nib * 0x00204081u) & 0x01010101u;
+            fr0.template select<16, 1>(16 * r) = ((m ^ 0x01010101u) * 0xffu) | 0x01010101u;
+        }
+    } else if constexpr (F == FMT_GGUF_Q8_0) {
         const uint32_t P = static_cast<uint32_t>(sb * 8 + ib) * 34u;
         sw0 = half16_to_f32(ld16_u2(We, ro + P));
 #pragma unroll
@@ -458,6 +531,88 @@ HY4_V2_FN void decode_raw_ib(const uint8_t* We, es::simd<uint32_t, 16> ro, uint3
         }
         fr0.template select<64, 1>(64) = 0u;
         fr1.template select<64, 1>(0) = 0u;
+    } else if constexpr (F == FMT_GGUF_Q5_K) {
+        const uint32_t P = static_cast<uint32_t>(sb) * 176u;
+        es::simd<uint32_t, 16> sc = 0u, mn = 0u;
+        k4_sc_min(ib, w0, w1, w2, sc, mn);
+        sw0 = d * es::simd<float, 16>(es::simd<int, 16>(sc));
+        mw0 = dmin * es::simd<float, 16>(es::simd<int, 16>(mn));
+        if ((ib & 1) == 0) {
+            qs_pair = ld256a(We, ro + (P + 48u + 32u * static_cast<uint32_t>(ib >> 1)));
+        }
+        const uint32_t qsh = static_cast<uint32_t>((ib & 1) * 4);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const es::simd<uint32_t, 16> lo = (qs_pair.template select<16, 1>(16 * r) >> qsh) & 0x0f0f0f0fu;
+            const es::simd<uint32_t, 16> hi = ((qh_sb.template select<16, 1>(16 * r) >> ib) & 0x01010101u) << 4;
+            fr0.template select<16, 1>(16 * r) = lo | hi;
+        }
+    } else if constexpr (F == FMT_GGUF_IQ4_NL) {
+        const uint32_t P = static_cast<uint32_t>(sb * 8 + ib) * 18u;
+        sw0 = half16_to_f32(ld16_u2(We, ro + P));
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const es::simd<uint32_t, 16> qw = ld32c_u2(We, ro + (P + 2u + 4u * static_cast<uint32_t>(r)), lim);
+            fr0.template select<16, 1>(16 * r) = iq4_map_4nibs(qw & 0x0f0f0f0fu);
+            fr0.template select<16, 1>(16 * (4 + r)) = iq4_map_4nibs((qw >> 4) & 0x0f0f0f0fu);
+        }
+    } else if constexpr (F == FMT_GGUF_IQ4_XS) {
+        const uint32_t P = static_cast<uint32_t>(sb) * 136u;
+        const es::simd<uint32_t, 16> lo = (w1 >> (4 * ib)) & 0xfu;
+        const es::simd<uint32_t, 16> hi = (w0 >> (2 * ib)) & 0x3u;
+        sw0 = d * es::simd<float, 16>(es::simd<int, 16>(lo | (hi << 4)) - 32);
+        es::simd<uint32_t, 64> qs = ld128a(We, ro + (P + 8u + 16u * static_cast<uint32_t>(ib)));
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const es::simd<uint32_t, 16> qw = qs.template select<16, 1>(16 * r);
+            fr0.template select<16, 1>(16 * r) = iq4_map_4nibs(qw & 0x0f0f0f0fu);
+            fr0.template select<16, 1>(16 * (4 + r)) = iq4_map_4nibs((qw >> 4) & 0x0f0f0f0fu);
+        }
+    } else if constexpr (F == FMT_GGUF_IQ2_XS) {
+        const uint32_t P = static_cast<uint32_t>(sb) * 74u;
+        const es::simd<uint32_t, 16> q0 = ld32_u2(We, ro + (P + 2u + 8u * static_cast<uint32_t>(ib)));
+        const es::simd<uint32_t, 16> q1 = ld32_u2(We, ro + (P + 6u + 8u * static_cast<uint32_t>(ib)));
+        const es::simd<uint32_t, 16> scb = (((ib < 4) ? w0 : w1) >> (8 * (ib & 3))) & 0xffu;
+        sw0 = d * es::simd<float, 16>(es::simd<int, 16>((scb & 0xfu) * 2u + 1u)) * 0.125f;
+        sw1 = d * es::simd<float, 16>(es::simd<int, 16>((scb >> 4) * 2u + 1u)) * 0.125f;
+        constexpr sx::properties kL1Hint{
+            es::cache_hint_L1<es::cache_hint::cached>,
+            es::cache_hint_L2<es::cache_hint::cached>,
+            es::alignment<4>};
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const es::simd<uint32_t, 16> q16 = (((il < 2) ? q0 : q1) >> (16 * (il & 1))) & 0xffffu;
+            const es::simd<uint32_t, 16> idx = q16 & 0x1ffu;
+            const es::simd<uint32_t, 16> sg = parity_sign8_v(q16 >> 9);
+            const es::simd<uint32_t, 16> gl = es::gather<uint32_t, 16>(l1_grid, idx << 3, kL1Hint);
+            const es::simd<uint32_t, 16> gh = es::gather<uint32_t, 16>(l1_grid, (idx << 3) + 4u, kL1Hint);
+            const es::simd<uint32_t, 16> vl = apply_signs_v(gl, sg & 0xfu);
+            const es::simd<uint32_t, 16> vh = apply_signs_v(gh, sg >> 4);
+            if (il < 2) {
+                fr0.template select<16, 1>(16 * (2 * il)) = vl;
+                fr0.template select<16, 1>(16 * (2 * il + 1)) = vh;
+            } else {
+                fr1.template select<16, 1>(16 * (2 * il)) = vl;
+                fr1.template select<16, 1>(16 * (2 * il + 1)) = vh;
+            }
+        }
+        fr0.template select<64, 1>(64) = 0u;
+        fr1.template select<64, 1>(0) = 0u;
+    } else if constexpr (F == FMT_GGUF_IQ3_S) {
+        const uint32_t P = static_cast<uint32_t>(sb) * 110u;
+        const es::simd<uint32_t, 16> q0 = ld32_u2(We, ro + (P + 2u + 8u * static_cast<uint32_t>(ib)));
+        const es::simd<uint32_t, 16> q1 = ld32_u2(We, ro + (P + 6u + 8u * static_cast<uint32_t>(ib)));
+        const es::simd<uint32_t, 16> sg32 = ld32_u2(We, ro + (P + 74u + 4u * static_cast<uint32_t>(ib)));
+        const es::simd<uint32_t, 16> qhb = (((ib < 4) ? w0 : w1) >> (8 * (ib & 3))) & 0xffu;
+        const es::simd<uint32_t, 16> sc4 = (w2 >> (4 * ib)) & 0xfu;
+        sw0 = d * es::simd<float, 16>(es::simd<int, 16>(sc4 * 2u + 1u));
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const es::simd<uint32_t, 16> qsw = (r < 4) ? q0 : q1;
+            const es::simd<uint32_t, 16> idx = ((qsw >> (8 * (r & 3))) & 0xffu) | (((qhb >> r) & 1u) << 8);
+            const es::simd<uint32_t, 16> g = es::slm_gather<uint32_t, 16>(idx << 2);
+            fr0.template select<16, 1>(16 * r) = apply_signs_v(g, (sg32 >> (4 * r)) & 0xfu);
+        }
     } else if constexpr (F == FMT_GGUF_IQ3_XXS) {
         // 1 KiB grid staged in SLM + runtime even-parity sign decoding.
         const uint32_t P = static_cast<uint32_t>(sb) * 98u;
@@ -548,7 +703,11 @@ class KHy4V2QuantF32;
 class KHy4V2QuantF16;
 class KHy4V2PackTiles;
 class KHy4V2SwigluMixed;
+class KHy4V2DecSwigluMixed;
 class KHy4V2ScatterOut;
+class KHy4V2DecPrep;
+class KHy4V2DecPack;
+class KHy4V2DecScatter;
 template <int F, int MT, int G> class KHy4V2GuFused;
 template <int F, int MT, int G> class KHy4V2Proj;
 
@@ -914,8 +1073,10 @@ const uint32_t* grid_ptr_for_fmt(sycl::queue& q, int fmt) {
     const GgufDevTables& dt = gguf_dev_tables(q);
     switch (fmt) {
         case FMT_GGUF_IQ2_XXS: return reinterpret_cast<const uint32_t*>(dt.iq2xxs_raw);
+        case FMT_GGUF_IQ2_XS:  return reinterpret_cast<const uint32_t*>(dt.iq2xs_raw);
         case FMT_GGUF_IQ2_S:   return reinterpret_cast<const uint32_t*>(dt.iq2s_raw);
         case FMT_GGUF_IQ3_XXS: return dt.iq3xxs_raw;
+        case FMT_GGUF_IQ3_S:   return dt.iq3s_raw;
         default: return nullptr;
     }
 }
@@ -923,12 +1084,18 @@ const uint32_t* grid_ptr_for_fmt(sycl::queue& q, int fmt) {
 template <class Fn>
 bool dispatch_raw_fmt(int fmt, Fn&& fn) {
     switch (fmt) {
+        case FMT_GGUF_Q1_0:    fn(std::integral_constant<int, FMT_GGUF_Q1_0>{});    return true;
         case FMT_GGUF_IQ2_XXS: fn(std::integral_constant<int, FMT_GGUF_IQ2_XXS>{}); return true;
+        case FMT_GGUF_IQ2_XS:  fn(std::integral_constant<int, FMT_GGUF_IQ2_XS>{});  return true;
         case FMT_GGUF_IQ2_S:   fn(std::integral_constant<int, FMT_GGUF_IQ2_S>{});   return true;
         case FMT_GGUF_Q2_K:    fn(std::integral_constant<int, FMT_GGUF_Q2_K>{});    return true;
         case FMT_GGUF_Q3_K:    fn(std::integral_constant<int, FMT_GGUF_Q3_K>{});    return true;
         case FMT_GGUF_IQ3_XXS: fn(std::integral_constant<int, FMT_GGUF_IQ3_XXS>{}); return true;
+        case FMT_GGUF_IQ3_S:   fn(std::integral_constant<int, FMT_GGUF_IQ3_S>{});   return true;
         case FMT_GGUF_Q4_K:    fn(std::integral_constant<int, FMT_GGUF_Q4_K>{});    return true;
+        case FMT_GGUF_IQ4_NL:  fn(std::integral_constant<int, FMT_GGUF_IQ4_NL>{});  return true;
+        case FMT_GGUF_IQ4_XS:  fn(std::integral_constant<int, FMT_GGUF_IQ4_XS>{});  return true;
+        case FMT_GGUF_Q5_K:    fn(std::integral_constant<int, FMT_GGUF_Q5_K>{});    return true;
         case FMT_GGUF_Q6_K:    fn(std::integral_constant<int, FMT_GGUF_Q6_K>{});    return true;
         case FMT_GGUF_Q8_0:    fn(std::integral_constant<int, FMT_GGUF_Q8_0>{});    return true;
         default: return false;
@@ -950,25 +1117,35 @@ bool MoeV2Workspace::ensure(sycl::queue& q, int nitems, int T, int max_tiles, in
     const size_t need_mrb = static_cast<size_t>(std::max(1, max_rb)) + 64u;
     const size_t need_mix = static_cast<size_t>(std::max(0, P_mixed)) * F;
 
-    const bool grow_main = (need_tok > cap_tok_x || need_tx > cap_tile_x || need_th > cap_tile_h ||
-                            need_it > cap_items || need_mt > cap_meta_t || need_mrb > cap_meta_rb);
-    const bool grow_mix = (need_mix > 0 && need_mix > cap_p_mixed);
-    if (!grow_main && !grow_mix) return true;
+    const bool grow_tok = (need_tok > cap_tok_x || !xq_tok || !dx_tok);
+    const bool grow_tiles = (need_tx > cap_tile_x || need_th > cap_tile_h ||
+                             need_it > cap_items || need_mt > cap_meta_t || need_mrb > cap_meta_rb ||
+                             !xq || !dx || !hq || !dh || !tile0 || !rb0 || !tile_exp || !rb_exp || !nrb);
+    const bool grow_mix = (need_mix > 0 && (need_mix > cap_p_mixed || !g_tmp || !u_tmp));
+    if (!grow_tok && !grow_tiles && !grow_mix) return true;
 
     q.wait_and_throw();
     auto fr = [&](auto*& p) { if (p) { sycl::free(p, q); p = nullptr; } };
-    if (grow_main) {
-        fr(xq_tok); fr(dx_tok); fr(xq); fr(dx); fr(hq); fr(dh);
-        fr(tile0); fr(rb0); fr(tile_exp); fr(rb_exp); fr(nrb);
+    if (grow_tok) {
+        fr(xq_tok); fr(dx_tok);
         cap_tok_x = std::max(need_tok, cap_tok_x + cap_tok_x / 4u);
+        xq_tok = sycl::malloc_device<int8_t>(cap_tok_x, q);
+        dx_tok = sycl::malloc_device<float>(cap_tok_x / 32u + 64u, q);
+        if (!xq_tok || !dx_tok) {
+            fr(xq_tok); fr(dx_tok);
+            cap_tok_x = 0;
+            return false;
+        }
+    }
+    if (grow_tiles) {
+        fr(xq); fr(dx); fr(hq); fr(dh);
+        fr(tile0); fr(rb0); fr(tile_exp); fr(rb_exp); fr(nrb);
         cap_tile_x = std::max(need_tx, cap_tile_x + cap_tile_x / 4u);
         cap_tile_h = std::max(need_th, cap_tile_h + cap_tile_h / 4u);
         cap_items = std::max(need_it, cap_items);
         cap_meta_t = std::max(need_mt, cap_meta_t + cap_meta_t / 4u);
         cap_meta_rb = std::max(need_mrb, cap_meta_rb + cap_meta_rb / 4u);
 
-        xq_tok = sycl::malloc_device<int8_t>(cap_tok_x, q);
-        dx_tok = sycl::malloc_device<float>(cap_tok_x / 32u + 64u, q);
         xq = sycl::malloc_device<int8_t>(cap_tile_x, q);
         dx = sycl::malloc_device<float>(cap_tile_x / 32u + 64u, q);
         hq = sycl::malloc_device<int8_t>(cap_tile_h, q);
@@ -978,7 +1155,7 @@ bool MoeV2Workspace::ensure(sycl::queue& q, int nitems, int T, int max_tiles, in
         tile_exp = sycl::malloc_device<int32_t>(cap_meta_t, q);
         rb_exp = sycl::malloc_device<int32_t>(cap_meta_rb, q);
         nrb = sycl::malloc_device<int32_t>(4, q);
-        if (!xq_tok || !dx_tok || !xq || !dx || !hq || !dh ||
+        if (!xq || !dx || !hq || !dh ||
             !tile0 || !rb0 || !tile_exp || !rb_exp || !nrb) {
             release(q);
             return false;
@@ -998,23 +1175,53 @@ bool MoeV2Workspace::ensure(sycl::queue& q, int nitems, int T, int max_tiles, in
     return true;
 }
 
+bool MoeV2Workspace::ensure_decode(sycl::queue& q, int max_jobs, int max_M, int D, int F, bool allow_mixed) {
+    const int nj = std::max(1, max_jobs);
+    const int P_dec = nj * 8;
+    if (!ensure(q, nj, std::max(1, max_M), nj, nj, D, F, allow_mixed ? P_dec : 0)) return false;
+    const size_t need_y = static_cast<size_t>(P_dec) * static_cast<size_t>(D);
+    if (static_cast<size_t>(nj) <= cap_dec_jobs && need_y <= cap_dec_y && dec_items && dec_y) return true;
+    q.wait_and_throw();
+    if (dec_items) { sycl::free(dec_items, q); dec_items = nullptr; }
+    if (dec_y) { sycl::free(dec_y, q); dec_y = nullptr; }
+    cap_dec_jobs = std::max(static_cast<size_t>(nj), cap_dec_jobs);
+    cap_dec_y = std::max(need_y, cap_dec_y);
+    dec_items = sycl::malloc_device<RawMoeItem>(cap_dec_jobs, q);
+    dec_y = sycl::malloc_device<float>(cap_dec_y, q);
+    if (!dec_items || !dec_y) {
+        if (dec_items) { sycl::free(dec_items, q); dec_items = nullptr; }
+        if (dec_y) { sycl::free(dec_y, q); dec_y = nullptr; }
+        cap_dec_jobs = cap_dec_y = 0;
+        return false;
+    }
+    return true;
+}
+
 void MoeV2Workspace::release(sycl::queue& q) {
     auto fr = [&](auto*& p) { if (p) { sycl::free(p, q); p = nullptr; } };
     fr(xq_tok); fr(dx_tok); fr(xq); fr(dx); fr(hq); fr(dh);
     fr(tile0); fr(rb0); fr(tile_exp); fr(rb_exp); fr(nrb);
     fr(g_tmp); fr(u_tmp);
+    fr(dec_items); fr(dec_y);
     cap_tok_x = cap_tile_x = cap_tile_h = cap_items = cap_meta_t = cap_meta_rb = cap_p_mixed = 0;
+    cap_dec_jobs = cap_dec_y = 0;
 }
 
 bool raw_moe_v2_supported(int fmt, int K) {
     if (K <= 0 || (K % 256) != 0) return false;
     switch (fmt) {
+        case FMT_GGUF_Q1_0:
         case FMT_GGUF_IQ2_XXS:
+        case FMT_GGUF_IQ2_XS:
         case FMT_GGUF_IQ2_S:
         case FMT_GGUF_Q2_K:
         case FMT_GGUF_Q3_K:
         case FMT_GGUF_IQ3_XXS:
+        case FMT_GGUF_IQ3_S:
         case FMT_GGUF_Q4_K:
+        case FMT_GGUF_IQ4_NL:
+        case FMT_GGUF_IQ4_XS:
+        case FMT_GGUF_Q5_K:
         case FMT_GGUF_Q6_K:
         case FMT_GGUF_Q8_0:
             return true;
@@ -1197,6 +1404,7 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
     }
 
     // Step 3: Raw-GGUF Gate + Up + Clamped-SwiGLU -> Q8_1 hidden tiles (ws.hq, ws.dh).
+    // Strictly GRF128 across ALL formats & MT=4/8 to guarantee 0 B register spills @ GRF128!
     if (!is_mixed) {
         const uint32_t* gu_grid = grid_ptr_for_fmt(q, gate_fmt);
         const bool ok_gu = dispatch_raw_fmt(gate_fmt, [&](auto ftag) {
@@ -1207,7 +1415,7 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
                 g_mt4_launches.fetch_add(1, std::memory_order_relaxed);
             } else {
                 if constexpr (FMT != FMT_GGUF_Q6_K) {
-                    launch_gu_fused_v2<FMT, 8, 256>(q, d_items, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
+                    launch_gu_fused_v2<FMT, 8, 128>(q, d_items, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
                                                     ws.xq, ws.dx, ws.hq, ws.dh, gu_grid, max_rb, D, F, swiglu_clamp);
                     g_mt8_launches.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1217,6 +1425,7 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
         g_raw_gu_fused.fetch_add(1, std::memory_order_relaxed);
         if (gate_fmt == FMT_GGUF_Q3_K) g_q3k_folded.fetch_add(1, std::memory_order_relaxed);
         if (gate_fmt == FMT_GGUF_IQ2_S) g_iq2s_l1.fetch_add(1, std::memory_order_relaxed);
+        if (gate_fmt == FMT_GGUF_Q1_0) g_q1_0_raw.fetch_add(1, std::memory_order_relaxed);
     } else {
         // Mixed GSQ-RCO layer (gate_fmt != up_fmt): two zero-spill single-matrix raw-GGUF DPAS projections + fused SwiGLU->Q8_1!
         const uint32_t* g_grid = grid_ptr_for_fmt(q, gate_fmt);
@@ -1224,12 +1433,12 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
         const bool ok_g = dispatch_raw_fmt(gate_fmt, [&](auto ftag) {
             constexpr int FMT = decltype(ftag)::value;
             if (mt == 4 || FMT == FMT_GGUF_Q6_K) launch_proj_v2<FMT, 4, 128>(q, d_items, 0, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.g_tmp, g_grid, max_rb, F, D);
-            else if constexpr (FMT != FMT_GGUF_Q6_K) launch_proj_v2<FMT, 8, 256>(q, d_items, 0, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.g_tmp, g_grid, max_rb, F, D);
+            else if constexpr (FMT != FMT_GGUF_Q6_K) launch_proj_v2<FMT, 8, 128>(q, d_items, 0, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.g_tmp, g_grid, max_rb, F, D);
         });
         const bool ok_u = dispatch_raw_fmt(up_fmt, [&](auto ftag) {
             constexpr int FMT = decltype(ftag)::value;
             if (mt == 4 || FMT == FMT_GGUF_Q6_K) launch_proj_v2<FMT, 4, 128>(q, d_items, 1, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.u_tmp, u_grid, max_rb, F, D);
-            else if constexpr (FMT != FMT_GGUF_Q6_K) launch_proj_v2<FMT, 8, 256>(q, d_items, 1, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.u_tmp, u_grid, max_rb, F, D);
+            else if constexpr (FMT != FMT_GGUF_Q6_K) launch_proj_v2<FMT, 8, 128>(q, d_items, 1, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb, ws.xq, ws.dx, ws.u_tmp, u_grid, max_rb, F, D);
         });
         if (!ok_g || !ok_u) return false;
         const int nkb_ff = F >> 5;
@@ -1278,6 +1487,7 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
         g_raw_gu_mixed.fetch_add(1, std::memory_order_relaxed);
         if (gate_fmt == FMT_GGUF_Q3_K || up_fmt == FMT_GGUF_Q3_K) g_q3k_folded.fetch_add(1, std::memory_order_relaxed);
         if (gate_fmt == FMT_GGUF_IQ2_S || up_fmt == FMT_GGUF_IQ2_S) g_iq2s_l1.fetch_add(1, std::memory_order_relaxed);
+        if (gate_fmt == FMT_GGUF_Q1_0 || up_fmt == FMT_GGUF_Q1_0) g_q1_0_raw.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Step 4: Raw-GGUF Down Projection (`ws.hq, ws.dh` -> `y_packed[P, D]`).
@@ -1291,7 +1501,7 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
                 g_mt4_launches.fetch_add(1, std::memory_order_relaxed);
             } else {
                 if constexpr (FMT != FMT_GGUF_Q6_K) {
-                    launch_proj_v2<FMT, 8, 256>(q, d_items, 2, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
+                    launch_proj_v2<FMT, 8, 128>(q, d_items, 2, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
                                                 ws.hq, ws.dh, y_packed, dn_grid, max_rb, D, F);
                     g_mt8_launches.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -1301,6 +1511,7 @@ bool moe_prefill_raw_prequant_v2(sycl::queue& q,
         g_raw_dn.fetch_add(1, std::memory_order_relaxed);
         if (dn_fmt == FMT_GGUF_Q3_K) g_q3k_folded.fetch_add(1, std::memory_order_relaxed);
         if (dn_fmt == FMT_GGUF_IQ2_S) g_iq2s_l1.fetch_add(1, std::memory_order_relaxed);
+        if (dn_fmt == FMT_GGUF_Q1_0) g_q1_0_raw.fetch_add(1, std::memory_order_relaxed);
     }
     return true;
 }
@@ -1359,15 +1570,252 @@ bool scatter_moe_out_v2(sycl::queue& q,
     return true;
 }
 
+bool moe_decode_raw_v2(sycl::queue& q,
+                       int gate_fmt, int up_fmt, int dn_fmt,
+                       const l0v2::MoeJobV2* d_jobs, const int32_t* d_njobs,
+                       int max_jobs, int M,
+                       const float* z_dev, float* zout_dev,
+                       MoeV2Workspace& ws,
+                       int D, int F, float swiglu_clamp) {
+    if (!d_jobs || !d_njobs || !z_dev || !zout_dev || max_jobs <= 0 || M <= 0 || M > l0v2::kMaxTokV2) return false;
+    if ((D % 256) != 0 || (F % 256) != 0) return false;
+    if (!raw_moe_v2_supported(gate_fmt, D) || !raw_moe_v2_supported(up_fmt, D) || !raw_moe_v2_supported(dn_fmt, F)) {
+        return false;
+    }
+    const bool is_mixed = (gate_fmt != up_fmt);
+    if (!ws.ensure_decode(q, max_jobs, M, D, F, is_mixed)) return false;
+
+    // Step 1: Quantize M <= 8 input tokens once into Q8_1 (GRF128, 0 allocs, command_graph safe).
+    if (!quantize_tokens_f32_q81(q, z_dev, ws.xq_tok, ws.dx_tok, M, D)) return false;
+
+    // Step 2: Convert GPU MoeJobV2[0..d_njobs[0]-1] -> RawMoeItem + 1-to-1 tile/rb layout on device!
+    {
+        RawMoeItem* items = ws.dec_items;
+        int32_t* tile0 = ws.tile0;
+        int32_t* rb0 = ws.rb0;
+        int32_t* tile_exp = ws.tile_exp;
+        int32_t* rb_exp = ws.rb_exp;
+        int32_t* nrb = ws.nrb;
+#if HY4_MOEV2_GRF_PROP
+        sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for<KHy4V2DecPrep>(
+                sycl::range<1>(static_cast<size_t>(max_jobs)),
+#if HY4_MOEV2_GRF_PROP
+                props,
+#endif
+                [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+                    const int j = static_cast<int>(id[0]);
+                    int nj = d_njobs[0];
+                    if (nj < 0) nj = 0;
+                    if (nj > max_jobs) nj = max_jobs;
+                    if (j == 0) {
+                        nrb[0] = nj;
+                        nrb[1] = nj;
+                    }
+                    if (j < nj) {
+                        const l0v2::MoeJobV2 jb = d_jobs[j];
+                        RawMoeItem it{};
+                        it.gate = jb.gate;
+                        it.up = jb.up;
+                        it.down = jb.down;
+                        it.pbase = j * 8;
+                        it.ntok = jb.ntok;
+                        items[j] = it;
+                        tile0[j] = j;
+                        rb0[j] = j;
+                        tile_exp[j] = j;
+                        rb_exp[j] = j;
+                    }
+                });
+        });
+    }
+
+    // Step 3: Pack per-job 8-row Q8_1 DPAS tiles directly from ws.xq_tok[jb.tok[r]] (1 tile per job since ntok <= 8!).
+    const int nkb_in = D >> 5;
+    {
+        const uint32_t* xq_src = reinterpret_cast<const uint32_t*>(ws.xq_tok);
+        const float* dx_src = ws.dx_tok;
+        uint32_t* xq_dst = reinterpret_cast<uint32_t*>(ws.xq);
+        float* dx_dst = ws.dx;
+        const int32_t* nrb = ws.nrb;
+#if HY4_MOEV2_GRF_PROP
+        sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for<KHy4V2DecPack>(
+                sycl::range<2>(static_cast<size_t>(max_jobs), static_cast<size_t>(nkb_in)),
+#if HY4_MOEV2_GRF_PROP
+                props,
+#endif
+                [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+                    const int j = static_cast<int>(id[0]);
+                    if (j >= nrb[1]) return;
+                    const int kb = static_cast<int>(id[1]);
+                    const l0v2::MoeJobV2 jb = d_jobs[j];
+                    const int cnt = jb.ntok;
+                    es::simd<float, 8> dxv(0.0f);
+                    es::simd<uint32_t, 64> qall(0u);
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        if (r < cnt) {
+                            const int tok = jb.tok[r];
+                            qall.template select<8, 1>(r * 8) =
+                                es::block_load<uint32_t, 8>(xq_src + (static_cast<size_t>(tok) * nkb_in + kb) * 8u);
+                            dxv[r] = dx_src[static_cast<size_t>(tok) * nkb_in + kb];
+                        }
+                    }
+                    es::block_store<uint32_t, 64>(xq_dst + (static_cast<size_t>(j) * nkb_in + kb) * 64u, qall);
+                    es::block_store<float, 8>(dx_dst + (static_cast<size_t>(j) * nkb_in + kb) * 8u, dxv);
+                });
+        });
+    }
+
+    // Step 4: Raw-GGUF Gate + Up + Clamped-SwiGLU -> Q8_1 (always MT=4 @ GRF128; nvalid=1 since ntl=1!).
+    if (!is_mixed) {
+        const uint32_t* gu_grid = grid_ptr_for_fmt(q, gate_fmt);
+        const bool ok_gu = dispatch_raw_fmt(gate_fmt, [&](auto ftag) {
+            constexpr int FMT = decltype(ftag)::value;
+            launch_gu_fused_v2<FMT, 4, 128>(q, ws.dec_items, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
+                                            ws.xq, ws.dx, ws.hq, ws.dh, gu_grid, max_jobs, D, F, swiglu_clamp);
+        });
+        if (!ok_gu) return false;
+        g_mt4_launches.fetch_add(1, std::memory_order_relaxed);
+        g_raw_gu_fused.fetch_add(1, std::memory_order_relaxed);
+        if (gate_fmt == FMT_GGUF_Q3_K) g_q3k_folded.fetch_add(1, std::memory_order_relaxed);
+        if (gate_fmt == FMT_GGUF_IQ2_S) g_iq2s_l1.fetch_add(1, std::memory_order_relaxed);
+        if (gate_fmt == FMT_GGUF_Q1_0) g_q1_0_raw.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        const uint32_t* g_grid = grid_ptr_for_fmt(q, gate_fmt);
+        const uint32_t* u_grid = grid_ptr_for_fmt(q, up_fmt);
+        const bool ok_g = dispatch_raw_fmt(gate_fmt, [&](auto ftag) {
+            constexpr int FMT = decltype(ftag)::value;
+            launch_proj_v2<FMT, 4, 128>(q, ws.dec_items, 0, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
+                                        ws.xq, ws.dx, ws.g_tmp, g_grid, max_jobs, F, D);
+        });
+        const bool ok_u = dispatch_raw_fmt(up_fmt, [&](auto ftag) {
+            constexpr int FMT = decltype(ftag)::value;
+            launch_proj_v2<FMT, 4, 128>(q, ws.dec_items, 1, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
+                                        ws.xq, ws.dx, ws.u_tmp, u_grid, max_jobs, F, D);
+        });
+        if (!ok_g || !ok_u) return false;
+        const int nkb_ff = F >> 5;
+        uint32_t* hq_u32 = reinterpret_cast<uint32_t*>(ws.hq);
+        float* dh_dst = ws.dh;
+        const float* g_src = ws.g_tmp;
+        const float* u_src = ws.u_tmp;
+        const RawMoeItem* items = ws.dec_items;
+        const int32_t* tile0 = ws.tile0;
+        const int32_t* tile_exp = ws.tile_exp;
+        const int32_t* nrb = ws.nrb;
+#if HY4_MOEV2_GRF_PROP
+        sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for<KHy4V2DecSwigluMixed>(
+                sycl::range<2>(static_cast<size_t>(max_jobs), static_cast<size_t>(nkb_ff)),
+#if HY4_MOEV2_GRF_PROP
+                props,
+#endif
+                [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+                    const int tile_id = static_cast<int>(id[0]);
+                    if (tile_id >= nrb[1]) return;
+                    const int kb = static_cast<int>(id[1]);
+                    const int e = tile_exp[tile_id];
+                    const RawMoeItem item = items[e];
+                    const int cnt = item.ntok;
+                    const int t0e = tile0[e];
+                    es::simd<float, 8> dxv(0.0f);
+                    es::simd<uint32_t, 64> qall(0u);
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int rl = (tile_id - t0e) * 8 + r;
+                        if (rl < cnt) {
+                            const size_t off = static_cast<size_t>(item.pbase + rl) * F + kb * 32;
+                            es::simd<float, 32> gv = es::block_load<float, 32>(g_src + off);
+                            es::simd<float, 32> uv = es::block_load<float, 32>(u_src + off);
+                            float dd = 0.0f;
+                            qall.template select<8, 1>(r * 8) = swiglu_clamp_quant32(gv, uv, swiglu_clamp, dd);
+                            dxv[r] = dd;
+                        }
+                    }
+                    es::block_store<uint32_t, 64>(hq_u32 + (static_cast<size_t>(tile_id) * nkb_ff + kb) * 64u, qall);
+                    es::block_store<float, 8>(dh_dst + (static_cast<size_t>(tile_id) * nkb_ff + kb) * 8u, dxv);
+                });
+        });
+        g_raw_gu_mixed.fetch_add(1, std::memory_order_relaxed);
+        if (gate_fmt == FMT_GGUF_Q3_K || up_fmt == FMT_GGUF_Q3_K) g_q3k_folded.fetch_add(1, std::memory_order_relaxed);
+        if (gate_fmt == FMT_GGUF_IQ2_S || up_fmt == FMT_GGUF_IQ2_S) g_iq2s_l1.fetch_add(1, std::memory_order_relaxed);
+        if (gate_fmt == FMT_GGUF_Q1_0 || up_fmt == FMT_GGUF_Q1_0) g_q1_0_raw.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Step 5: Raw-GGUF Down Projection (`ws.hq, ws.dh` -> `ws.dec_y[j*8 + r, D]`).
+    {
+        const uint32_t* dn_grid = grid_ptr_for_fmt(q, dn_fmt);
+        const bool ok_dn = dispatch_raw_fmt(dn_fmt, [&](auto ftag) {
+            constexpr int FMT = decltype(ftag)::value;
+            launch_proj_v2<FMT, 4, 128>(q, ws.dec_items, 2, ws.tile0, ws.rb0, ws.rb_exp, ws.nrb,
+                                        ws.hq, ws.dh, ws.dec_y, dn_grid, max_jobs, D, F);
+        });
+        if (!ok_dn) return false;
+        g_mt4_launches.fetch_add(1, std::memory_order_relaxed);
+        g_raw_dn.fetch_add(1, std::memory_order_relaxed);
+        if (dn_fmt == FMT_GGUF_Q3_K) g_q3k_folded.fetch_add(1, std::memory_order_relaxed);
+        if (dn_fmt == FMT_GGUF_IQ2_S) g_iq2s_l1.fetch_add(1, std::memory_order_relaxed);
+        if (dn_fmt == FMT_GGUF_Q1_0) g_q1_0_raw.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // Step 6: Deterministic ascending-job-order weighted scatter into `zout_dev[M, D]` (0-ULP M=1 == M=2..8!).
+    {
+        const int nchunks = D >> 5;
+        const float* dec_y = ws.dec_y;
+        const int32_t* nrb = ws.nrb;
+#if HY4_MOEV2_GRF_PROP
+        sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+        q.submit([&](sycl::handler& h) {
+            h.parallel_for<KHy4V2DecScatter>(
+                sycl::range<2>(static_cast<size_t>(M), static_cast<size_t>(nchunks)),
+#if HY4_MOEV2_GRF_PROP
+                props,
+#endif
+                [=](sycl::id<2> id) SYCL_ESIMD_KERNEL {
+                    const int m = static_cast<int>(id[0]);
+                    const int c = static_cast<int>(id[1]) * 32;
+                    const int nj = nrb[0];
+                    es::simd<float, 32> acc(0.0f);
+                    for (int j = 0; j < nj; ++j) {
+                        const int cnt = d_jobs[j].ntok;
+                        for (int r = 0; r < cnt; ++r) {
+                            if (d_jobs[j].tok[r] == m) {
+                                const float w = d_jobs[j].p[r];
+                                es::simd<float, 32> yv = es::block_load<float, 32>(
+                                    dec_y + static_cast<size_t>(j * 8 + r) * D + c);
+                                acc += yv * w;
+                                break;
+                            }
+                        }
+                    }
+                    es::block_store<float, 32>(zout_dev + static_cast<size_t>(m) * D + c, acc);
+                });
+        });
+    }
+    g_raw_dec.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 MoeV2DispatchStats get_moe_v2_stats() {
     MoeV2DispatchStats s;
     s.raw_gu_fused_launches = g_raw_gu_fused.load(std::memory_order_relaxed);
     s.raw_gu_mixed_launches = g_raw_gu_mixed.load(std::memory_order_relaxed);
     s.raw_dn_launches = g_raw_dn.load(std::memory_order_relaxed);
+    s.raw_dec_launches = g_raw_dec.load(std::memory_order_relaxed);
     s.mt4_launches = g_mt4_launches.load(std::memory_order_relaxed);
     s.mt8_launches = g_mt8_launches.load(std::memory_order_relaxed);
     s.q3k_folded_launches = g_q3k_folded.load(std::memory_order_relaxed);
     s.iq2s_l1_launches = g_iq2s_l1.load(std::memory_order_relaxed);
+    s.q1_0_raw_launches = g_q1_0_raw.load(std::memory_order_relaxed);
     s.tokens_quantized_once = g_tok_quant_once.load(std::memory_order_relaxed);
     return s;
 }
@@ -1376,10 +1824,12 @@ void reset_moe_v2_stats() {
     g_raw_gu_fused.store(0, std::memory_order_relaxed);
     g_raw_gu_mixed.store(0, std::memory_order_relaxed);
     g_raw_dn.store(0, std::memory_order_relaxed);
+    g_raw_dec.store(0, std::memory_order_relaxed);
     g_mt4_launches.store(0, std::memory_order_relaxed);
     g_mt8_launches.store(0, std::memory_order_relaxed);
     g_q3k_folded.store(0, std::memory_order_relaxed);
     g_iq2s_l1.store(0, std::memory_order_relaxed);
+    g_q1_0_raw.store(0, std::memory_order_relaxed);
     g_tok_quant_once.store(0, std::memory_order_relaxed);
 }
 

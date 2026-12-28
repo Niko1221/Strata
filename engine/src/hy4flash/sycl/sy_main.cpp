@@ -127,10 +127,24 @@ static void top5_line(const float* lg, int V, int pos, std::string& out) {
 }
 
 int main(int argc, char** argv) {
-    // Work around oneMKL + Level Zero V2 adapter segfault (exit 139) on Battlemage Xe2 (Arc Pro B70 bmg_g31):
-    // default UR_LOADER_USE_LEVEL_ZERO_V2=0 when unset in user env BEFORE any SYCL device/queue init.
-    if (!std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2")) {
-        hy4s_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "0", 0);
+    // Pre-scan model argument BEFORE SYCL device/queue init:
+    //   * Native GGUF models use cleanroom Xe2 ESIMD (ZERO oneMKL!) -> keep Level Zero V2 ENABLED so
+    //     hardware L0 V2 Copy Engine (`qc`, 57.1 GB/s) & ExpertStreamRing activate with 0 user env vars!
+    //   * Legacy `.strata` models that invoke oneMKL keep UR_LOADER_USE_LEVEL_ZERO_V2=0 workaround when unset.
+    {
+        bool is_gguf_arg = false;
+        for (int i = 1; i + 1 < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--native" || a == "--model" || a == "--gguf") {
+                std::string p = argv[i + 1];
+                std::transform(p.begin(), p.end(), p.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                if (p.size() >= 5 && p.compare(p.size() - 5, 5, ".gguf") == 0) is_gguf_arg = true;
+                break;
+            }
+        }
+        if (!is_gguf_arg && !std::getenv("UR_LOADER_USE_LEVEL_ZERO_V2")) {
+            hy4s_setenv("UR_LOADER_USE_LEVEL_ZERO_V2", "0", 0);
+        }
     }
     // Backend: Level Zero with SYCL command_graph replay (~2.15 us/kernel) beats OpenCL eager (~7.35 us/kernel) on both prefill & decode!
     // HY4S_BACKEND=opencl (or an explicit ONEAPI_DEVICE_SELECTOR) overrides.
@@ -141,16 +155,22 @@ int main(int argc, char** argv) {
         hy4s_setenv("ONEAPI_DEVICE_SELECTOR", want_ocl ? "opencl:gpu" : "level_zero:gpu", 1);
     }
     std::string model, engram, tok_path, out_dir = ".", force_route, draft, draft_model;
+    std::string expert_mask_path, expert_stats_out;
+    float route_prior = 0.0f;
+    if (const char* rp_env = std::getenv("STRATA_ROUTE_PRIOR")) {
+        route_prior = std::max(0.0f, static_cast<float>(std::atof(rp_env)));
+    }
     std::string gpus_spec = std::getenv("HY4_GPUS") ? std::getenv("HY4_GPUS") : "";
     int gpu_arg = -1;
     SpecCfg scfg;
     bool spec_k_explicit = false;
     int kv_fmt = KV_FP16;
+    bool kv_explicit = false;
     if (const char* kv_env = std::getenv("STRATA_HY4_FLASH_KV")) {
         const std::string ke(kv_env);
-        if (ke == "q8_0" || ke == "q8" || ke == "int8" || ke == "i8") kv_fmt = KV_Q8_0;
-        else if (ke == "q4_0" || ke == "q4") kv_fmt = KV_Q4_0;
-        else if (ke == "fp16" || ke == "f16") kv_fmt = KV_FP16;
+        if (ke == "q8_0" || ke == "q8" || ke == "int8" || ke == "i8") { kv_fmt = KV_Q8_0; kv_explicit = true; }
+        else if (ke == "q4_0" || ke == "q4") { kv_fmt = KV_Q4_0; kv_explicit = true; }
+        else if (ke == "fp16" || ke == "f16") { kv_fmt = KV_FP16; kv_explicit = true; }
     }
     VisionMode vision_mode = VisionMode::Auto;
     int wincheck = 0, wincheck_skip = 0, detcheck = 0;
@@ -216,15 +236,18 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-hi") hi_act = true;
         else if (a == "--kv") {
             const std::string kv = nxt();
-            if (kv == "fp16" || kv == "f16") kv_fmt = KV_FP16;
-            else if (kv == "q8_0" || kv == "q8" || kv == "int8" || kv == "i8") kv_fmt = KV_Q8_0;
-            else if (kv == "q4_0" || kv == "q4") kv_fmt = KV_Q4_0;
+            if (kv == "fp16" || kv == "f16") { kv_fmt = KV_FP16; kv_explicit = true; }
+            else if (kv == "q8_0" || kv == "q8" || kv == "int8" || kv == "i8") { kv_fmt = KV_Q8_0; kv_explicit = true; }
+            else if (kv == "q4_0" || kv == "q4") { kv_fmt = KV_Q4_0; kv_explicit = true; }
             else {
                 printf("ERR --kv %s: expected fp16, q8_0, or q4_0\n", kv.c_str());
                 fflush(stdout);
                 return 2;
             }
         }
+        else if (a == "--route-prior") route_prior = std::max(0.0f, static_cast<float>(atof(nxt().c_str())));
+        else if (a == "--expert-mask") expert_mask_path = nxt();
+        else if (a == "--expert-stats-out") expert_stats_out = nxt();
         else if (a == "--image-max-pixels") image_max_pixels = atoll(nxt().c_str());
         else if (a == "--engram") engram = nxt();
         else if (a == "--tokens") tok_path = nxt();
@@ -325,6 +348,10 @@ int main(int argc, char** argv) {
         so.kv_host_above_cli = kv_host_above;
         so.kv_resident = kv_resident_arg;
         so.kv_fmt = kv_fmt;
+        so.kv_explicit = kv_explicit;
+        so.route_prior = route_prior;
+        so.expert_mask_path = expert_mask_path;
+        so.expert_stats_out = expert_stats_out;
         so.vram_experts_gb = vram_experts_gb;
         so.ram_experts_gb = ram_experts_gb;
         so.hi_act = hi_act || (expert_act == 0);
@@ -389,7 +416,14 @@ int main(int argc, char** argv) {
         r.prof2 = prof2;
         r.expert_act = expert_act;
         r.kv_fmt = kv_fmt;
+        if (!kv_explicit && g.is_gguf && dev_caps().is_xe2_plus && dev_caps().global_mem < (36ull << 30)) {
+            r.kv_fmt = KV_Q8_0;
+        }
+        r.route_prior_lambda = route_prior;
         r.kv_host_above = kv_host_above >= 0 ? kv_host_above : default_kv_host_above_for_vram(caps.global_mem);
+        if (kv_host_above < 0 && r.kv_fmt == KV_Q8_0 && caps.global_mem >= (24ull << 30)) {
+            r.kv_host_above = std::max(r.kv_host_above, 262144);
+        }
         r.kv_host_above_cli = kv_host_above;
         r.kv_resident_req = kv_resident_arg;
         const bool trace_init = std::getenv("HY4S_TRACE_INIT") != nullptr;
@@ -397,6 +431,14 @@ int main(int argc, char** argv) {
         if (!r.init(no_engram ? std::string("__NONE__") : engram, err)) {
             fprintf(stderr, "init: %s\n", err.c_str());
             return 1;
+        }
+        strata::hy4_flash::ExpertMask emask;
+        if (!expert_mask_path.empty()) {
+            if (!emask.load_file(expert_mask_path, 41, 512, 16, err)) {
+                fprintf(stderr, "expert-mask: %s\n", err.c_str());
+                return 2;
+            }
+            r.init_expert_mask_bias(emask);
         }
         if (trace_init) fprintf(stderr, "[trace] after r.init, before gexp.init\n");
         // Size VRAM expert cache + unified CPU expert pool BEFORE DFly2 (reserving 16 MiB for DFly2 in BOTH plain and DFly2)
@@ -406,7 +448,8 @@ int main(int argc, char** argv) {
         const size_t gx_reserve = (want_gx ? ((size_t)gx_mb * 2 / 3 + 220) * (1ull << 20) : 0) + (spec_mode && g.is_gguf ? (960ull << 20) : (16ull << 20));
         const size_t host_oh = r.kv_host_bytes + g.host_bytes_total + ((size_t)std::max(gx_mb, 0) << 20) + (640ull << 20);
         if (g.is_gguf) {
-            if (!gexp.init(g.gguf, threads, vram_experts_gb, ram_experts_gb, gx_reserve, host_oh, err, 1400, peer_devs)) {
+            if (!gexp.init(g.gguf, threads, vram_experts_gb, ram_experts_gb, gx_reserve, host_oh, err, 1400, peer_devs,
+                           emask.active() ? &emask : nullptr)) {
                 fprintf(stderr, "gguf-experts: %s\n", err.c_str());
                 return 1;
             }
@@ -435,6 +478,7 @@ int main(int argc, char** argv) {
                     df.is_v21 ? "dfly2.1" : "dfly2", scfg.K, scfg.adaptive ? " adaptive" : " fixed", scfg.rv, dev_bytes_allocated() / 1073741824.0);
         }
         print_hy4_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0);
+        print_hy4_v2_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0);
         (void)warm;
         if (load_only) return 0;
         // Start Chunk 0 Engram NVMe fetch upfront so it overlaps with GpuExperts setup AND Layer 0!
@@ -461,30 +505,55 @@ int main(int argc, char** argv) {
         int done = 0;
         const int V = r.c.vocab;
         std::vector<float> hl;
-        while (done < T0) {
-            const int T = std::min(r.Tc, T0 - done);
-            // Prefetch NEXT chunk BEFORE running forward_chunk so NVMe Engram reads overlap 100% with the 42-layer GPU forward!
-            if (done + T < T0) r.prefetch_engram(tok.data(), done + T, std::min(r.Tc, T0 - (done + T)));
-            if (!r.forward_chunk(tok.data(), done, T, err)) {
+        const bool use_layer_major = (T0 > r.Tc && g.is_gguf && gexp.active() && gexp.all_layers_raw_v2() &&
+                                      !gexp.has_peers() && !dump && force_route.empty());
+        if (use_layer_major) {
+            int last_T = 0;
+            auto prog_cb = [&](int cur_done, int tot) -> bool {
+                done = cur_done;
+                fprintf(stderr, "[prefill] %d/%d tokens, %.2f s, %.1f tok/s\n", done, tot, now_s() - t0, done / std::max(1e-9, now_s() - t0));
+                return true;
+            };
+            if (!r.forward_prefill_layer_major(tok.data(), 0, T0, last_T, err, prog_cb)) {
                 fprintf(stderr, "forward: %s\n", err.c_str());
                 return 1;
             }
-            done += T;
-            const bool last = done == T0;
-            if (last) {
-                const int first = (all_logits && !spec_mode) ? std::max(0, T - r.logit_rows) : T - 1;
-                r.head(T, first);
-                if (df.ok) df.snap_h(T - first - 1);
-                const int n = T - first;
-                hl.resize((size_t)n * V);
-                d2h(hl.data(), r.logits, hl.size() * 4);
-                wait();
-                for (int i = 0; i < n; ++i) top5_line(&hl[(size_t)i * V], V, done - n + i, top_out);
-                if (dump) save_npy_f32(out_dir + "/logits.npy", hl.data(), {n, V});
-            } else {
-                wait();
+            const int first = (all_logits && !spec_mode) ? std::max(0, last_T - r.logit_rows) : last_T - 1;
+            r.head(last_T, first);
+            if (df.ok) df.snap_h(last_T - first - 1);
+            const int n = last_T - first;
+            hl.resize((size_t)n * V);
+            d2h(hl.data(), r.logits, hl.size() * 4);
+            wait();
+            for (int i = 0; i < n; ++i) top5_line(&hl[(size_t)i * V], V, done - n + i, top_out);
+            if (dump) save_npy_f32(out_dir + "/logits.npy", hl.data(), {n, V});
+        } else {
+            while (done < T0) {
+                const int T = std::min(r.Tc, T0 - done);
+                // Prefetch NEXT chunk BEFORE running forward_chunk so NVMe Engram reads overlap 100% with the 42-layer GPU forward!
+                if (done + T < T0) r.prefetch_engram(tok.data(), done + T, std::min(r.Tc, T0 - (done + T)));
+                if (!r.forward_chunk(tok.data(), done, T, err)) {
+                    fprintf(stderr, "forward: %s\n", err.c_str());
+                    return 1;
+                }
+                done += T;
+                const bool last = done == T0;
+                if (last) {
+                    const int first = (all_logits && !spec_mode) ? std::max(0, T - r.logit_rows) : T - 1;
+                    r.head(T, first);
+                    if (df.ok) df.snap_h(T - first - 1);
+                    const int n = T - first;
+                    hl.resize((size_t)n * V);
+                    d2h(hl.data(), r.logits, hl.size() * 4);
+                    wait();
+                    for (int i = 0; i < n; ++i) top5_line(&hl[(size_t)i * V], V, done - n + i, top_out);
+                    if (dump) save_npy_f32(out_dir + "/logits.npy", hl.data(), {n, V});
+                } else {
+                    wait();
+                }
+                fprintf(stderr, "[prefill] %d/%d tokens, %.2f s, %.1f tok/s\n", done, T0, now_s() - t0, done / (now_s() - t0));
             }
-            fprintf(stderr, "[prefill] %d/%d tokens, %.2f s, %.1f tok/s\n", done, T0, now_s() - t0, done / (now_s() - t0));
+            if (gexp.active()) gexp.seed_prefill_heat();
         }
         const double t_pf = now_s() - t0;
         r.prof_report("prefill");
@@ -744,7 +813,16 @@ int main(int argc, char** argv) {
                     (unsigned long long)gs.pingpong_waves, (unsigned long long)gs.promotions,
                     gs.gpu_seconds, gs.cpu_seconds);
         }
+        if (!expert_stats_out.empty() && gexp.active()) {
+            std::string serr;
+            if (!gexp.write_expert_stats(expert_stats_out, serr)) {
+                fprintf(stderr, "[expert-stats] failed: %s\n", serr.c_str());
+            } else {
+                fprintf(stderr, "[expert-stats] wrote %s\n", expert_stats_out.c_str());
+            }
+        }
         print_hy4_dispatch_stats(r);
+        print_hy4_v2_dispatch_stats(r);
     } catch (const sycl::exception& e) {
         fprintf(stderr, "SYCL exception: %s\n", e.what());
         return 4;

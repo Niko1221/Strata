@@ -16,6 +16,8 @@
 
 #include "sy_common.h"
 #include "sy_gguf_loader.h"
+#include "sy_l0_copy_engine.hpp"
+#include "strata/hy4flash_gguf/expert_mask.hpp"
 
 namespace hy4s {
 
@@ -28,6 +30,16 @@ struct GgufExpertStats {
     uint64_t ram_prepack_hits = 0;
     uint64_t pingpong_waves = 0;
     uint64_t compact_vram_saved_bytes = 0;
+    uint64_t raw_vram_reclaimed_bytes = 0;
+    uint64_t raw_ram_reclaimed_bytes = 0;
+    uint64_t ce_waves = 0;
+    uint64_t ce_ring_slots_submitted = 0;
+    uint64_t ce_bytes_transferred = 0;
+    uint64_t gpu_resident_dec_layers = 0;
+    uint64_t async_promo_queued = 0;
+    uint64_t async_promo_landed = 0;
+    uint64_t prefill_heat_seeded = 0;
+    uint64_t layer_major_sweeps = 0;
     double gpu_seconds = 0.0;
     double cpu_seconds = 0.0;
     double ssd_bytes = 0.0;
@@ -40,14 +52,15 @@ public:
     SyGgufExperts(const SyGgufExperts&) = delete;
     SyGgufExperts& operator=(const SyGgufExperts&) = delete;
 
-    // Initialize 4-tier GGUF expert pool from Shard 1 metadata (with optional multi-GPU peer devices).
+    // Initialize 4-tier GGUF expert pool from Shard 1 metadata (with optional multi-GPU peer devices & opt-in expert mask).
     // vram_budget_gb < 0: auto-size from free GPU VRAM (leaves headroom for KV/scratch/DFly2.1).
     // ram_budget_gb < 0: auto-size from safe OS / cgroup available RAM.
     bool init(const GgufModelInfo& info, int nthreads,
               double vram_budget_gb, double ram_budget_gb,
               size_t vram_reserve_bytes, size_t host_overhead_bytes,
               std::string& err, size_t slab_mb = 1400,
-              const std::vector<int>& peer_devs = {});
+              const std::vector<int>& peer_devs = {},
+              const strata::hy4_flash::ExpertMask* expert_mask = nullptr);
 
     bool active() const;
     int vram_slots() const;
@@ -65,6 +78,34 @@ public:
     bool pingpong_active() const;
     bool prefill_gpu_only(int moe_layer, int T) const;
 
+    // Wave-B V2 raw-GGUF ESIMD + Level Zero V2 Copy Engine + GPU Routing queries
+    bool layer_raw_v2(int moe_layer) const;
+    bool all_layers_raw_v2() const;
+    bool layer_all_vram(int moe_layer) const;
+    int raw_v2_layers() const;
+    int stream_ring_slots() const;
+    l0v2::CopyEngineInfo copy_engine_info() const;
+    const l0v2::ExpertPtrTriple* layer_exp_table(int moe_layer) const;
+    bool has_peers() const;
+    bool expert_mask_active() const;
+
+    // Zero-stall GPU VRAM decode/verify prelaunch (recordable inside SYCL command_graph before evw.wait()!).
+    bool can_gpu_prelaunch_vram(int moe_layer, int T) const;
+    void launch_gpu_vram_pre(int moe_layer, int T,
+                             const int32_t* d_idx, const float* d_w,
+                             const float* z_dev, float* zout_gpu_dev);
+    void finish_decode_with_prelaunched_vram(int moe_layer, int T,
+                                             const float* z_dev, const float* z_host,
+                                             const int32_t* idx_host, const float* w_host,
+                                             const float* zout_gpu_dev,
+                                             float* zout_dev, float* zout_host_tmp);
+
+    // Layer-Major Superchunk MoE sweep across N_sc tokens (reads each RAM/SSD expert ONCE per superchunk!).
+    bool run_layer_superchunk(int moe_layer, int N_sc,
+                              const int8_t* xq_tok_dev, const float* dx_tok_dev,
+                              const int32_t* idx_host, const float* w_host,
+                              float* zout_sc_dev);
+
     // Execute one MoE layer (moe_layer in 0..40 -> model layer 1..41).
     // For decode/verify (T <= 16): runs GPU VRAM hits & CPU misses concurrently and sums into zout_dev!
     // For prefill (T >= 16): runs grouped GPU MoE prefill (direct VRAM hits + streamed misses) into zout_dev!
@@ -73,8 +114,14 @@ public:
                    const int32_t* idx_host, const float* w_host,
                    float* zout_dev, float* zout_host_tmp);
 
+    // ARCH-12: Seed decaying adaptive heat from prefill routing counts & trigger Turn-1 warm migration.
+    void seed_prefill_heat();
+
     // Deterministic between-step promotion (call strictly on committed tokens so plain == speculative!).
     void commit_adapt(int n_committed, int next_pos);
+
+    // Opt-in --expert-stats-out: export non-decayed lifetime expert routing counts as JSON.
+    bool write_expert_stats(const std::string& path, std::string& err) const;
 
     const GgufExpertStats& stats() const;
     void reset_stats();
