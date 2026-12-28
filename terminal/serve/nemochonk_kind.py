@@ -2,7 +2,7 @@
 
 The program is the native CUDA engine of PR #10138 (engine/src/nemochonk/nc_main.cpp, `run_serve`); this module and tools/nemochonk_mock_engine.py follow what that code really prints and takes.
 The program takes token ids and gives token ids (the chat template, the Tekken v15 tokenizer, reasoning effort and the tool-call spelling are all on this side: tools/nemochonk_tokenizer.py and
-serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds to a Qwen start (drafter flags, card-fit rules, `--vram-reserve-mib`, `--batch`, the expert profile, the saved tuning).  So
+serve/nemochonk_dialect.py), and takes none of the Flash-Next flags serve adds to a Qwen start (drafter flags, card-fit rules, `--vram-reserve-mib`, the expert profile, the saved tuning); the only serve-added flag is `--batch N` for a config's `"parallel"` (ncx's native batch slots).  So
 `engine_args` returns the config's own arguments (the launcher wrote the model, context, memory and drafting flags) and every step that would rewrite them is skipped by one test,
 `is_nemochonk(cfg)`: a config of any other engine takes exactly the path it took before.
 
@@ -468,6 +468,16 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
+    # "parallel": N (the server's Concurrent requests) -> the ncx runtime's batch slots (--batch N; up to 8).
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    parallel = cfg.get("parallel")
+    if (_is_ncx_model(model) and str(cfg.get("backend") or "").lower() != "metal"
+            and isinstance(parallel, int) and not isinstance(parallel, bool) and parallel > 1
+            and not any(f in out for f in ("--batch", "--slots", "--parallel"))):
+        n = min(parallel, 8)
+        if announce and n < parallel:
+            print(f'[strata] "parallel": {parallel} - the engine runs at most 8 requests together; it will use {n}', flush=True)
+        out += ["--batch", str(n)]
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
     if announce:

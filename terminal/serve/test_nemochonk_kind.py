@@ -49,6 +49,17 @@ class KindTest(unittest.TestCase):
         self.assertIn("--elastic", got)
         for banned in ("--draft", "--spec", "--batch", "--vram-reserve-mib", "--resident-budget-gib"):
             self.assertNotIn(banned, K.engine_args({"args": ["--model", "M"]}))
+        # "parallel": N becomes the ncx runtime's --batch N (up to 8); the community PR engine has no slot flag
+        from unittest import mock
+        pack = {"args": ["--model", "M.strata", "--ctx", "8192"]}
+        self.assertEqual(K.engine_args({**pack, "parallel": 3})[-2:], ["--batch", "3"])
+        with mock.patch("builtins.print"):
+            self.assertEqual(K.engine_args({**pack, "parallel": 12})[-2:], ["--batch", "8"])
+        self.assertNotIn("--batch", K.engine_args({**pack, "parallel": 1}))
+        self.assertNotIn("--batch", K.engine_args({"args": ["--model", "M.gguf"], "parallel": 3}))
+        got = K.engine_args({**pack, "parallel": 3, "args": pack["args"] + ["--batch", "2"]})
+        self.assertEqual(got.count("--batch"), 1)
+        self.assertEqual(got[got.index("--batch") + 1], "2")
 
     def test_a_packs_drafter_and_pictures_follow_the_run_configs_keys(self):
         from unittest import mock

@@ -215,7 +215,7 @@ DEFAULT_CONTEXT = 131_072
 MAX_CONTEXT = 1_048_576
 CONTEXTS = (4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576)
 PARALLEL_CHOICES = (1,)
-PARALLEL_MAX = 1                # the PR engine has no slot flag: one request at a time until the engine batches (then raise this and fit.ENGINE_FLAGS["slots"])
+PARALLEL_MAX = 8                # ncx --batch N: the runtime keeps up to 8 native batch slots (the community PR engine still has no slot flag)
 DEFAULT_PARALLEL = 1
 
 # ---- Tekken v15 control tokens, from the model's own tekken.json ----

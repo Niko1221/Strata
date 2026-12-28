@@ -47,7 +47,7 @@ void Engine::setup_experts_peer() {
     if (want_hist) {
         size_t ngdp = 0;
         for (const auto& l : L) if (l.mixer == 1) ++ngdp;
-        history_reserve = gdp_history_bytes(ngdp);
+        history_reserve = gdp_history_bytes(ngdp, n_slots);
     }
     const double vision_res = vision_loaded_gpu ? 0.0 : vision_gib_plan;
     const size_t reserve0 = (size_t)(acfg.reserve_gib * 1073741824.0) + (size_t)((vision_res + mtp_gib_plan) * 1073741824.0) + history_reserve + (96ull << 20);

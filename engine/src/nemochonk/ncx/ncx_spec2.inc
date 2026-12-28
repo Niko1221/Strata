@@ -23,7 +23,7 @@ static void gdp_hist_setup(Engine& e) {
     for (auto& L2 : e.L) {
         if (L2.mixer != 1) continue;
         Gdp& g = L2.gdp;
-        if (!g.ver_fused) g.ver_fused = e.dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &e.bytes_state);
+        if (!g.ver_fused) g.ver_fused = e.dalloc<bf16>((size_t)std::max(1, e.n_slots) * HIST_SLOTS * GDP_FUSED, &e.bytes_state);
         cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
     m.n_gdp_commit = (int)cdesc.size();

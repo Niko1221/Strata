@@ -288,6 +288,22 @@ bool Engine::load_dmtp(const std::string& path) {
     m.out_b = dalloc<bf16>(H);
     m.u0_anchor = dalloc<bf16>(H);
     m.x_attn_anchor = dalloc<bf16>(H);
+    if (n_slots > 1) {
+        // true batched decoding: one MTP state per batch slot (rings are positional like the trunk KV of that slot)
+        m.bslots.assign((size_t)n_slots, Mtp::MtpSlotState{});
+        for (int s = 0; s < n_slots; ++s) {
+            auto& st = m.bslots[(size_t)s];
+            st.kc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+            st.vc_i8 = dalloc<int8_t>((size_t)m.W_mtp * ATT_HD, &bytes_state);
+            st.ks_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+            st.vs_f32 = dalloc<float>((size_t)m.W_mtp, &bytes_state);
+            st.h_prev = dalloc<bf16>(H);
+            st.u0_anchor = dalloc<bf16>(H);
+            st.x_attn_anchor = dalloc<bf16>(H);
+            st.mpos = st.mpos_lo = st.ring_max_written = 0;
+            st.anchor_ready = false;
+        }
+    }
 #if defined(STRATA_USE_HIP)
     // On HIP, MTP hipGraphs are ON by default (cuts ~105 WDDM/ROCm launches per draft cycle); dual-stream remains opt-in until A/B-proven per gen.
     if (const char* mg = std::getenv("NCX_MTP_GRAPH")) m.mtp_graphs_on = (std::atoi(mg) != 0);
@@ -302,7 +318,7 @@ bool Engine::load_dmtp(const std::string& path) {
     for (auto& L2 : L) {
         if (L2.mixer != 1) continue;
         Gdp& g = L2.gdp;
-        if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)HIST_SLOTS * GDP_FUSED, &bytes_state);
+        if (!g.ver_fused) g.ver_fused = dalloc<bf16>((size_t)std::max(1, n_slots) * HIST_SLOTS * GDP_FUSED, &bytes_state);
         cdesc.push_back({g.ver_fused, g.q_conv, g.k_conv, g.v_conv, g.conv_w, g.A_log, g.dt_bias, g.ssm});
     }
     m.n_gdp_commit = (int)cdesc.size();
@@ -571,6 +587,69 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     qlin_act(l.sh_w2, d_shared_inter, N, d_shared_out);
     ncx::launch_mtp_res3_rmsnorm(m.u1, d_shared_out, d_routed_out, m.norm_out, m.out, N, H, EPS, st);
     if (commit) m.mpos += N;
+}
+
+void Engine::mtp_activate_slot(int slot) {
+    Mtp& m = mtp;
+    if (!m.loaded || m.bslots.empty()) return;
+    if (slot < 0 || slot >= (int)m.bslots.size()) return;
+    if (m.active_bslot == slot) return;
+    auto save = [&](Mtp::MtpSlotState& d) {
+        d.kc_i8 = m.kc_i8; d.vc_i8 = m.vc_i8; d.ks_f32 = m.ks_f32; d.vs_f32 = m.vs_f32;
+        d.h_prev = m.h_prev; d.u0_anchor = m.u0_anchor; d.x_attn_anchor = m.x_attn_anchor;
+        d.mpos = m.mpos; d.mpos_lo = m.mpos_lo; d.ring_max_written = m.ring_max_written;
+        d.anchor_ready = m.anchor_ready;
+        d.g_step0 = m.g_step0; d.g_reuse = m.g_reuse; d.g_chain_ab = m.g_chain_ab; d.g_chain_ba = m.g_chain_ba;
+    };
+    auto load = [&](const Mtp::MtpSlotState& s) {
+        m.kc_i8 = s.kc_i8; m.vc_i8 = s.vc_i8; m.ks_f32 = s.ks_f32; m.vs_f32 = s.vs_f32;
+        m.h_prev = s.h_prev; m.u0_anchor = s.u0_anchor; m.x_attn_anchor = s.x_attn_anchor;
+        m.mpos = s.mpos; m.mpos_lo = s.mpos_lo; m.ring_max_written = s.ring_max_written;
+        m.anchor_ready = s.anchor_ready;
+        m.g_step0 = s.g_step0; m.g_reuse = s.g_reuse; m.g_chain_ab = s.g_chain_ab; m.g_chain_ba = s.g_chain_ba;
+    };
+    if (m.active_bslot < 0) save(m.solo_saved);
+    else save(m.bslots[(size_t)m.active_bslot]);
+    load(m.bslots[(size_t)slot]);
+    m.active_bslot = slot;
+}
+
+void Engine::mtp_deactivate_slot() {
+    Mtp& m = mtp;
+    if (m.active_bslot < 0) return;
+    auto& d = m.bslots[(size_t)m.active_bslot];
+    d.kc_i8 = m.kc_i8; d.vc_i8 = m.vc_i8; d.ks_f32 = m.ks_f32; d.vs_f32 = m.vs_f32;
+    d.h_prev = m.h_prev; d.u0_anchor = m.u0_anchor; d.x_attn_anchor = m.x_attn_anchor;
+    d.mpos = m.mpos; d.mpos_lo = m.mpos_lo; d.ring_max_written = m.ring_max_written;
+    d.anchor_ready = m.anchor_ready;
+    d.g_step0 = m.g_step0; d.g_reuse = m.g_reuse; d.g_chain_ab = m.g_chain_ab; d.g_chain_ba = m.g_chain_ba;
+    const auto& sv = m.solo_saved;
+    m.kc_i8 = sv.kc_i8; m.vc_i8 = sv.vc_i8; m.ks_f32 = sv.ks_f32; m.vs_f32 = sv.vs_f32;
+    m.h_prev = sv.h_prev; m.u0_anchor = sv.u0_anchor; m.x_attn_anchor = sv.x_attn_anchor;
+    m.mpos = sv.mpos; m.mpos_lo = sv.mpos_lo; m.ring_max_written = sv.ring_max_written;
+    m.anchor_ready = sv.anchor_ready;
+    m.g_step0 = sv.g_step0; m.g_reuse = sv.g_reuse; m.g_chain_ab = sv.g_chain_ab; m.g_chain_ba = sv.g_chain_ba;
+    m.active_bslot = -1;
+}
+
+int Engine::mtp_batch_draft(int slot, int y_cur, int max_k, std::vector<int>& chain) {
+    chain.clear();
+    Mtp& m = mtp;
+    if (!m.loaded || max_k <= 0) return 0;
+    mtp_activate_slot(slot);
+    m.anchor_ready = false;
+    const int p0 = m.mpos;
+    ncx::MtpProxyResult pr = mtp_draft_step(&y_cur, p0, 0);
+    m.mpos = p0 + 1;
+    chain.push_back(pr.tok);
+    const int max_d = std::max(1, std::min({acfg.mtp_max_depth, max_k, 7}));
+    for (int d = 1; d < max_d; ++d) {
+        if (chain.back() == 2 || pr.prob < m.dcut) break;
+        const int prev_tok = chain.back();
+        pr = mtp_draft_step(&prev_tok, m.mpos + (d - 1), d + 1);
+        chain.push_back(pr.tok);
+    }
+    return (int)chain.size();
 }
 
 void Engine::argmax_rows(int n, int* out) {

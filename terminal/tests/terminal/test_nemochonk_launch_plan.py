@@ -57,10 +57,15 @@ class Which(unittest.TestCase):
             cat.strata.setup_module.return_value = mock.Mock(FAMILIES={"qwen": {}}, NEMOCHONK_FAMILIES={"nemochonk": {"title": "Mistral 5 Nano NemoChonk"}}, HY4_FAMILIES={}, INKLING_FAMILIES={}, LING32_FAMILIES={}, QWEN4_FAMILIES={})
             self.assertEqual(runner_for("nemochonk").model_title(), "Mistral 5 Nano NemoChonk")
 
-    def test_maximum_parallel_is_one_request(self):
-        self.assertEqual(S.max_parallel("nemochonk"), 1)
+    def test_parallel_slots_follow_the_ncx_runtime(self):
+        self.assertEqual(S.max_parallel("nemochonk"), 8)
+        self.assertEqual(S.max_parallel("nemochonk", "apple"), 1)
         notes = S.check_parallel(S.LaunchSettings(family="nemochonk", parallel=4), vram_gb=24, ram_gb=64)
-        self.assertTrue(any("one request at a time" in n.text for n in notes))
+        self.assertFalse(any("not used" in n.text for n in notes))
+        over = S.check_parallel(S.LaunchSettings(family="nemochonk", parallel=16), vram_gb=24, ram_gb=64)
+        self.assertTrue(any("keeps 8" in n.text for n in over))
+        mac = S.check_parallel(S.LaunchSettings(family="nemochonk", parallel=4), vram_gb=24, ram_gb=64, vendor="apple")
+        self.assertTrue(any("keeps 1" in n.text for n in mac))
 
 
 class ApplyChoices(unittest.TestCase):

@@ -404,7 +404,9 @@ def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
     if family in ("inkling-2-mini", "glimmer"):
         return INKLING_MAX_PARALLEL
-    if family in ("hy4-flash", "ling-3.2-air", "nemochonk"):
+    if family == "nemochonk":
+        return 1 if str(vendor or "").lower() in ("apple", "metal") else 8      # ncx --batch N; the Mac engine runs one request
+    if family in ("hy4-flash", "ling-3.2-air"):
         return 1
     return QWEN_WINDOW.get(str(vendor or "").lower(), QWEN_WINDOW_OTHER)
 
@@ -522,11 +524,6 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
     if s.family == "ling-3.2-air":
         if int(s.parallel) > 1:
             out.append(Notice("warn", f"Ling-3.2-Air answers one request at a time, so --parallel {s.parallel} is not used.",
-                              "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
-        return out
-    if s.family == "nemochonk":
-        if int(s.parallel) > 1:
-            out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B answers one request at a time with this engine, so --parallel {s.parallel} is not used.",
                               "Other requests wait their turn. Inkling-2-Mini runs up to 64 at once."))
         return out
     if s.family == "glimmer":

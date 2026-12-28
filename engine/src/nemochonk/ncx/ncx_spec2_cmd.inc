@@ -3,6 +3,21 @@
 //             [--predict none|self|noisy|<file of comma separated ids>] [--no-mtp] [--no-look] [--no-pred]
 // Per prompt: plain greedy, then the speculative run; prints whether the two outputs are identical and where the tokens came from.
 
+void Engine::mtp_batch_sync(int slot, int row0, int n_acc, int K, int y_cur, const std::vector<int>& chain) {
+    Mtp& m = mtp;
+    if (!m.loaded) return;
+    mtp_activate_slot(slot);
+    if (K == 0) {
+        // no draft step ran: append the cell for y_cur paired with the current h_prev (mpos advances by 1)
+        mtp_kv_only(*this, &y_cur, m.h_prev, 1, false);
+    } else if (n_acc > 0 && (int)chain.size() >= n_acc) {
+        // rewrite the accepted draft cells with the trunk hidden rows (cell j pairs token chain[j] with hidden row j)
+        mtp_kv_only(*this, chain.data(), d_final_h + (size_t)row0 * H, n_acc, false);
+    }
+    CK(cudaMemcpyAsync(m.h_prev, d_final_h + (size_t)(row0 + n_acc) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
+    m.anchor_ready = false;
+}
+
 static void spec2_prefill(Engine& e, const std::vector<int>& prompt, bool with_mtp) {
     Engine::Mtp& m = e.mtp;
     e.reset();

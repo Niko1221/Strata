@@ -247,8 +247,8 @@ static size_t pp_scratch_elems(int rows, bool x16) {
 }
 
 // Exact device bytes allocated by load_dmtp for every GDP layer's compact ver_fused buffer (zero ssm_hist, saves ~208 MiB VRAM).
-static constexpr size_t gdp_history_bytes(size_t ngdp) {
-    return ngdp * (size_t)HIST_SLOTS * (size_t)GDP_FUSED * sizeof(bf16);
+static constexpr size_t gdp_history_bytes(size_t ngdp, int nslots = 1) {
+    return ngdp * (size_t)std::max(1, nslots) * (size_t)HIST_SLOTS * (size_t)GDP_FUSED * sizeof(bf16);
 }
 // Auto-select MTP resident experts: full all-512 on >=22 GiB cards (24 GB 3090/4090, 32 GB 5090, 96 GB PRO 6000) for +45% acceptance;
 // Hot-64 on <=16 GiB tight-VRAM cards to protect the main model's expert pool. NCX_MTP_HOT_EXPERTS always overrides.
@@ -311,6 +311,9 @@ struct Gdp {
     float *A_log = nullptr, *dt_bias = nullptr;
     bf16 *q_conv = nullptr, *k_conv = nullptr, *v_conv = nullptr;
     float* ssm = nullptr;
+    // per-slot recurrent state (slot s is selected into the active pointers above by Engine::select_slot)
+    std::vector<bf16*> q_conv_slots, k_conv_slots, v_conv_slots;
+    std::vector<float*> ssm_slots;
     // speculative verify: compact raw verify inputs [HIST_SLOTS, GDP_FUSED] BF16 (~6 MiB total across all GDP layers, replaces ~142-217 MiB ssm_hist)
     bf16* ver_fused = nullptr;
     bf16 *q_hist = nullptr, *k_hist = nullptr, *v_hist = nullptr;
@@ -322,6 +325,9 @@ struct Dsa {
     bf16 *qn_w = nullptr, *qn_b = nullptr, *kn_w = nullptr, *kn_b = nullptr;
     void *kc = nullptr, *vc = nullptr;
     bf16 *ikc = nullptr;
+    // per-slot positional KV (slot s is selected into the active pointers above by Engine::select_slot)
+    std::vector<void*> kc_slots, vc_slots;
+    std::vector<bf16*> ikc_slots;
 };
 struct Layer {
     int lid = 0, mixer = 0 /*0 none,1 gdp,2 dsa*/, ffn = 0 /*0 none,1 dense,2 moe*/, moe_slot = -1;
@@ -477,9 +483,18 @@ struct Engine {
     ncx::Pack pack;
     ncx::Pack* P = &pack;  // pack the up_* loaders read from (swapped to the DMTP5 pack while it loads)
     int max_ctx = 8192, Tmax = 512;
+    int n_slots = 1;            // batch slots (--batch N / --parallel N); slot 0 is also the solo GEN state
+    int cur_slot = 0;           // slot whose KV/GDP/position/img pointers are active in this Engine
+    std::vector<int> slot_pos;  // saved pos of each slot
+    // true batched decoding: one forward pass over rows from several slots (row r belongs to batch_slot[r] at position batch_pos[r])
+    bool batch_mode = false;
+    std::vector<int> batch_slot, batch_pos;      // [T] row -> slot / position
+    std::vector<int> batch_slot_row0, batch_slot_nrows;  // [n_slots] contiguous row range of each slot in the window
+    ncx::GdpCommitDesc* d_gdp_bcommit = nullptr;  // batch verify GDP commit descriptors
+    int n_gdp_bcommit_cap = 0;
     bool tmax_explicit = false;
     size_t idx_topk_scratch_words = 0;
-    ncx::KvArena kv_arena;      // elastic KV (auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
+    std::vector<ncx::KvArena> kv_ars;  // elastic KV per slot (auto on <=24.5 GiB or ctx > 131072 or NCX_ELASTIC_KV=1): mapped as the context grows, unmapped by reset()
     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
     bool kv_elastic = false;
     bool pool_elastic = false;
@@ -842,6 +857,7 @@ struct Engine {
     double peer_share0 = -1, vram_cap1_gib = 0;
     void setup_experts_peer();
     bool ensure_kv_for(int tokens);
+    bool ensure_kv_for_slot(int slot, int tokens);
     void shrink_hot_pool_for_kv(size_t want_free);
     void restore_hot_pool_after_kv();
     int cpu_threads = -1, cpu_admit = 3;
@@ -863,6 +879,10 @@ struct Engine {
     bool img_active = false;
     std::vector<uint16_t> img_emb;  // [img_count, 3072] bf16 rows from the vision encoder
     size_t img_count = 0, img_next = 0;
+    // per-slot backing for the active image fields above (swapped in/out by select_slot)
+    std::vector<std::vector<uint16_t>> slot_img_emb;
+    std::vector<uint8_t> slot_img_active;
+    std::vector<size_t> slot_img_count, slot_img_next;
     std::vector<std::pair<uint64_t, cudaGraphExec_t>> seg_graphs;
     int32_t* d_amax_id = nullptr;
     float* d_amax_val = nullptr;
@@ -948,20 +968,23 @@ struct Engine {
 
     // KV buffers: plain device memory, or (HIP, VMM available, NCX_ELASTIC_KV=1) a reserved address range whose physical memory follows the context
 #if defined(STRATA_USE_HIP)
-    std::vector<ncx::ElasticBuf> ekv;
-    std::vector<size_t> ekv_bpt;  // bytes per token of each elastic buffer
+    std::vector<std::vector<ncx::ElasticBuf>> ekv_slots;
+    std::vector<std::vector<size_t>> ekv_bpt_slots;  // bytes per token of each elastic buffer
     bool elastic_kv = false;
     size_t ekv_logged = 0;
 #endif
     uint8_t* kv_alloc_bytes(size_t total_bytes, size_t per_token_bytes, size_t* acct) {
 #if defined(STRATA_USE_HIP)
         if (elastic_kv) {
+            if ((int)ekv_slots.size() <= cur_slot) { ekv_slots.resize((size_t)cur_slot + 1); ekv_bpt_slots.resize((size_t)cur_slot + 1); }
+            auto& ev = ekv_slots[(size_t)cur_slot];
+            auto& eb = ekv_bpt_slots[(size_t)cur_slot];
             ncx::ElasticBuf b;
             if (b.reserve(0, total_bytes)) {
                 *acct += total_bytes;
-                ekv_bpt.push_back(per_token_bytes);
-                ekv.push_back(b);
-                if (std::getenv("NCX_EKV_LOG")) std::fprintf(stderr, "[ekv] buffer %zu base %p reserved %zu\n", ekv.size() - 1, (void*)b.base(), b.reserved_bytes());
+                eb.push_back(per_token_bytes);
+                ev.push_back(b);
+                if (std::getenv("NCX_EKV_LOG")) std::fprintf(stderr, "[ekv] slot %d buffer %zu base %p reserved %zu\n", cur_slot, ev.size() - 1, (void*)b.base(), b.reserved_bytes());
                 return reinterpret_cast<uint8_t*>(b.base());
             }
             std::fprintf(stderr, "[ncx] elastic KV reserve failed, falling back to plain allocations\n");
@@ -978,19 +1001,21 @@ struct Engine {
     }
     void kv_ensure(int upto) {
 #if defined(STRATA_USE_HIP)
-        if (!elastic_kv) return;
+        if (!elastic_kv || cur_slot >= (int)ekv_slots.size()) return;
         // the attention / indexer kernels read whole split-KV tiles past the last valid position (masked): map a margin of rows (4096-row rounding + 8192), never past the reserved range
         const int upto_m = std::min(max_ctx, ((upto + 4095) / 4096) * 4096 + 8192);
-        for (size_t i = 0; i < ekv.size(); ++i) {
-            if (!ekv[i].ensure(std::min((size_t)upto_m * ekv_bpt[i], ekv[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
+        auto& ev = ekv_slots[(size_t)cur_slot];
+        auto& eb = ekv_bpt_slots[(size_t)cur_slot];
+        for (size_t i = 0; i < ev.size(); ++i) {
+            if (!ev[i].ensure(std::min((size_t)upto_m * eb[i], ev[i].reserved_bytes()))) { std::fprintf(stderr, "elastic KV: cannot map memory for %d tokens\n", upto_m); std::exit(2); }
         }
         size_t tot = 0;
-        for (auto& b : ekv) tot += b.mapped_bytes();
+        for (auto& b : ev) tot += b.mapped_bytes();
         if (tot >= ekv_logged + (256u << 20)) {
             ekv_logged = tot;
             size_t fb = 0, tb = 0;
             ncx_mem_info(&fb, &tb);
-            std::fprintf(stderr, "[kv] ctx %d: KV mapped %.3f GiB, GPU used %.2f GiB\n", upto, tot / 1073741824.0, (tb - fb) / 1073741824.0);
+            std::fprintf(stderr, "[kv] slot %d ctx %d: KV mapped %.3f GiB, GPU used %.2f GiB\n", cur_slot, upto, tot / 1073741824.0, (tb - fb) / 1073741824.0);
         }
 #else
         (void)upto;
@@ -998,17 +1023,61 @@ struct Engine {
     }
     void kv_trim() {
 #if defined(STRATA_USE_HIP)
-        if (!elastic_kv) return;
+        if (!elastic_kv || cur_slot >= (int)ekv_slots.size()) return;
+        auto& ev = ekv_slots[(size_t)cur_slot];
         size_t tot = 0;
-        for (auto& b : ekv) tot += b.mapped_bytes();
-        for (auto& b : ekv) b.trim(0);
+        for (auto& b : ev) tot += b.mapped_bytes();
+        for (auto& b : ev) b.trim(0);
         if (tot) {
             size_t fb = 0, tb = 0;
             ncx_mem_info(&fb, &tb);
-            std::fprintf(stderr, "[kv] reset: KV unmapped %.3f GiB, GPU used %.2f GiB\n", tot / 1073741824.0, (tb - fb) / 1073741824.0);
+            std::fprintf(stderr, "[kv] reset slot %d: KV unmapped %.3f GiB, GPU used %.2f GiB\n", cur_slot, tot / 1073741824.0, (tb - fb) / 1073741824.0);
         }
         ekv_logged = 0;
 #endif
+    }
+    void apply_slot_pointers(int s) {
+        for (auto& l : L) {
+            if (l.mixer == 1) {
+                Gdp& g = l.gdp;
+                if (s >= 0 && s < (int)g.q_conv_slots.size()) {
+                    g.q_conv = g.q_conv_slots[(size_t)s]; g.k_conv = g.k_conv_slots[(size_t)s]; g.v_conv = g.v_conv_slots[(size_t)s];
+                    g.ssm = g.ssm_slots[(size_t)s];
+                }
+            } else if (l.mixer == 2) {
+                Dsa& d = l.dsa;
+                if (s >= 0 && s < (int)d.kc_slots.size()) {
+                    d.kc = d.kc_slots[(size_t)s]; d.vc = d.vc_slots[(size_t)s]; d.ikc = d.ikc_slots[(size_t)s];
+                }
+            }
+        }
+    }
+    // Switch the active per-request state to slot s: saves the current position and image fields, loads slot s's.
+    // Used by solo GEN and per-slot prefill chunks; batched decode (forward_batch) addresses every slot's state
+    // through the slot arrays directly, so the shared activation/scratch buffers stay put.
+    void select_slot(int s) {
+        if (n_slots < 1) n_slots = 1;
+        if (s < 0 || s >= n_slots) s = 0;
+        if (s == cur_slot) return;
+        if ((int)slot_pos.size() != n_slots) slot_pos.resize((size_t)n_slots, 0);
+        slot_pos[(size_t)cur_slot] = pos;
+        if ((int)slot_img_emb.size() != n_slots) {
+            slot_img_emb.resize((size_t)n_slots);
+            slot_img_active.assign((size_t)n_slots, 0);
+            slot_img_count.assign((size_t)n_slots, 0);
+            slot_img_next.assign((size_t)n_slots, 0);
+        }
+        slot_img_emb[(size_t)cur_slot].swap(img_emb);
+        slot_img_active[(size_t)cur_slot] = img_active ? 1 : 0;
+        slot_img_count[(size_t)cur_slot] = img_count;
+        slot_img_next[(size_t)cur_slot] = img_next;
+        cur_slot = s;
+        pos = slot_pos[(size_t)cur_slot];
+        img_emb.swap(slot_img_emb[(size_t)cur_slot]);
+        img_active = slot_img_active[(size_t)cur_slot] != 0;
+        img_count = slot_img_count[(size_t)cur_slot];
+        img_next = slot_img_next[(size_t)cur_slot];
+        apply_slot_pointers(cur_slot);
     }
 
     const ncx::Tensor* tensor(const std::string& n) {
@@ -1549,8 +1618,9 @@ struct Engine {
             if (pack.find(pre + "attention.w_gdp_in.weight") || pack.find(pre + "attention.wgate.weight")) ++ngdp;
             else if (pack.find(pre + "attention.wq.weight")) ++ndsa;
         }
-        if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp);  // zero-history compact ver_fused for single-launch gdp_commit_kernel
-        state += ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
+        if (want_hist) state += (double)gdp_history_bytes((size_t)ngdp, n_slots);  // zero-history compact ver_fused (per-slot windows for batch verify)
+        const int nsl = std::max(1, n_slots);
+        state += (double)nsl * ngdp * ((double)(DQ + DK + DV) * 3 * 2 + (double)GDP_HEADS * GDP_V * GDP_QK * 4);
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
         const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
 #if defined(STRATA_USE_HIP)
@@ -1559,8 +1629,8 @@ struct Engine {
         const bool elastic_plan = kv_elastic || want_elastic_kv_budget(budget, max_ctx);
 #endif
         p.elastic_kv = elastic_plan;
-        p.kv_max = kv_full_bytes / GIB;
-        if (!elastic_plan) state += kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
+        p.kv_max = (double)nsl * kv_full_bytes / GIB;
+        if (!elastic_plan) state += (double)nsl * kv_full_bytes;  // elastic KV is mapped as the context grows (and trades tail hot pool slots if needed)
         const double T = Tmax;
         double sc = 0;
         sc += T * R * H * 4 + T * 4;
@@ -1682,8 +1752,25 @@ struct Engine {
         ncx::GdpCommitDesc* d_gdp_commit = nullptr;
         int n_gdp_commit = 0;
         void reset_ring(int p0 = 0) { mpos = p0; mpos_lo = p0; ring_max_written = p0; anchor_ready = false; }
+        // per-slot MTP state for true batched speculative decoding (--batch N): each slot owns its KV ring, h_prev,
+        // anchors and captured graphs; slot 0 of the solo path stays in the members above (saved while a batch slot is active)
+        struct MtpSlotState {
+            int8_t *kc_i8 = nullptr, *vc_i8 = nullptr;
+            float *ks_f32 = nullptr, *vs_f32 = nullptr;
+            bf16 *h_prev = nullptr, *u0_anchor = nullptr, *x_attn_anchor = nullptr;
+            int mpos = 0, mpos_lo = 0, ring_max_written = 0;
+            bool anchor_ready = false;
+            cudaGraphExec_t g_step0 = nullptr, g_reuse = nullptr, g_chain_ab = nullptr, g_chain_ba = nullptr;
+        };
+        std::vector<MtpSlotState> bslots;
+        MtpSlotState solo_saved;
+        int active_bslot = -1;
     } mtp;
     bool load_dmtp(const std::string& path);
+    void mtp_activate_slot(int slot);
+    void mtp_deactivate_slot();
+    int mtp_batch_draft(int slot, int y_cur, int max_k, std::vector<int>& chain);
+    void mtp_batch_sync(int slot, int row0, int n_acc, int K, int y_cur, const std::vector<int>& chain);
     void mtp_begin_request(const int* prompt, int n);
     void mtp_note_tokens(const int* toks, int n);
     void mtp_flush_ctx();
@@ -1705,8 +1792,12 @@ struct Engine {
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
     void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
     void forward(const int* ids, int T);
+    bool forward_batch(const int* ids, int T, const int* row_slot, const int* row_pos, bool verify);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
+    void run_gdp_batch(Layer& l, int T, bool skip_wo, bool verify);
+    void run_dsa_batch(Dsa& d, int T, bool skip_wo);
+    void batch_gdp_commit(int slot, int row0, int n_commit);
     void logits(int row0, int n);
     void reset();
 };
@@ -1714,6 +1805,14 @@ struct Engine {
 bool Engine::load(const std::string& path, int ctx, int tmax) {
     max_ctx = ctx;
     Tmax = tmax;
+    if (n_slots < 1) n_slots = 1;
+    if (n_slots > 8) n_slots = 8;
+    cur_slot = 0;
+    slot_pos.assign((size_t)n_slots, 0);
+    slot_img_emb.assign((size_t)n_slots, {});
+    slot_img_active.assign((size_t)n_slots, 0);
+    slot_img_count.assign((size_t)n_slots, 0);
+    slot_img_next.assign((size_t)n_slots, 0);
     double t0 = now_s();
     std::string err;
     CK(cudaSetDevice(0));
@@ -1723,10 +1822,16 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         ncx_mem_info(&fb_init, &tb_init);
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
         if (want_elastic_kv_budget(eff_budget_gib, ctx)) {
-            kv_elastic = kv_arena.init(0, (size_t)ctx);
-            std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, kv=%s%s%s)\n",
+            kv_ars.clear();
+            kv_ars.resize((size_t)n_slots);
+            bool ek_ok = true;
+            for (int s = 0; s < n_slots; ++s) {
+                if (!kv_ars[(size_t)s].init(0, (size_t)ctx)) { ek_ok = false; break; }
+            }
+            kv_elastic = ek_ok;
+            std::fprintf(stderr, "[ncx] elastic KV %s (granule %.1f MiB, ctx=%d, slots=%d, kv=%s%s%s)\n",
                          kv_elastic ? "ON" : "unavailable: CUDA VMM not supported here, using a fixed allocation",
-                         kv_arena.granule() / 1048576.0, ctx, nc_kv_type_name(kv_type),
+                         kv_elastic ? kv_ars[0].granule() / 1048576.0 : 0.0, ctx, n_slots, nc_kv_type_name(kv_type),
                          kv_pinned ? " " : "", kv_pinned ? kv_source : "");
         } else if (kv_type != NcKvType::BF16 || kv_pinned) {
             std::fprintf(stderr, "[ncx] KV cache type: %s (%s)\n", nc_kv_type_name(kv_type), kv_source);
@@ -1786,7 +1891,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             const bool allow_vmm_probe = (ek_val >= 2) || (ek_val == 1 && !arch.integrated);
 #endif
             elastic_kv = allow_vmm_probe && ncx::ElasticBuf::supported(0);
-            std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
+            if (elastic_kv) { ekv_slots.assign((size_t)n_slots, {}); ekv_bpt_slots.assign((size_t)n_slots, {}); }
+            std::fprintf(stderr, "[ncx] KV cache: %s (slots=%d)\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation", n_slots);
         }
 #endif
         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
@@ -1920,10 +2026,17 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 g.A_log = up_f32(p + "attention.decay.A_log", GDP_HEADS);
                 g.dt_bias = up_f32(p + "attention.decay.dt_bias", GDP_HEADS);
                 g.o_norm = up_bf16(p + "attention.o_norm.weight", 1, DG);
-                g.q_conv = dalloc<bf16>((size_t)DQ * 3, &bytes_state);
-                g.k_conv = dalloc<bf16>((size_t)DK * 3, &bytes_state);
-                g.v_conv = dalloc<bf16>((size_t)DV * 3, &bytes_state);
-                g.ssm = dalloc<float>((size_t)GDP_HEADS * GDP_V * GDP_QK, &bytes_state);
+                g.q_conv_slots.resize((size_t)n_slots);
+                g.k_conv_slots.resize((size_t)n_slots);
+                g.v_conv_slots.resize((size_t)n_slots);
+                g.ssm_slots.resize((size_t)n_slots);
+                for (int s = 0; s < n_slots; ++s) {
+                    g.q_conv_slots[(size_t)s] = dalloc<bf16>((size_t)DQ * 3, &bytes_state);
+                    g.k_conv_slots[(size_t)s] = dalloc<bf16>((size_t)DK * 3, &bytes_state);
+                    g.v_conv_slots[(size_t)s] = dalloc<bf16>((size_t)DV * 3, &bytes_state);
+                    g.ssm_slots[(size_t)s] = dalloc<float>((size_t)GDP_HEADS * GDP_V * GDP_QK, &bytes_state);
+                }
+                g.q_conv = g.q_conv_slots[0]; g.k_conv = g.k_conv_slots[0]; g.v_conv = g.v_conv_slots[0]; g.ssm = g.ssm_slots[0];
             } else {
                 l.mixer = 2;
                 Dsa& d = l.dsa;
@@ -1939,16 +2052,25 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 d.kn_b = up_bf16(p + "attention.indexer.k_norm.bias", 1, IDX_HD);
                 d.idx_wp = up_bf16(p + "attention.indexer.weights_proj.weight", IDX_HEADS, H);
                 const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
-                if (kv_elastic) {
-                    d.kc = kv_arena.add(kv_rb);
-                    d.vc = kv_arena.add(kv_rb);
-                    d.ikc = (bf16*)kv_arena.add((size_t)IDX_HD * 2);
-                    if (!d.kc || !d.vc || !d.ikc) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
-                } else {
-                    d.kc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
-                    d.vc = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
-                    d.ikc = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                d.kc_slots.resize((size_t)n_slots);
+                d.vc_slots.resize((size_t)n_slots);
+                d.ikc_slots.resize((size_t)n_slots);
+                const int saved_slot = cur_slot;
+                for (int s = 0; s < n_slots; ++s) {
+                    cur_slot = s;
+                    if (kv_elastic) {
+                        d.kc_slots[(size_t)s] = kv_ars[(size_t)s].add(kv_rb);
+                        d.vc_slots[(size_t)s] = kv_ars[(size_t)s].add(kv_rb);
+                        d.ikc_slots[(size_t)s] = (bf16*)kv_ars[(size_t)s].add((size_t)IDX_HD * 2);
+                        if (!d.kc_slots[(size_t)s] || !d.vc_slots[(size_t)s] || !d.ikc_slots[(size_t)s]) { std::fprintf(stderr, "elastic KV: address reservation failed\n"); return false; }
+                    } else {
+                        d.kc_slots[(size_t)s] = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        d.vc_slots[(size_t)s] = kv_alloc_bytes((size_t)max_ctx * kv_rb, kv_rb, &bytes_state);
+                        d.ikc_slots[(size_t)s] = kv_alloc((size_t)max_ctx * IDX_HD, IDX_HD, &bytes_state);
+                    }
                 }
+                cur_slot = saved_slot;
+                d.kc = d.kc_slots[0]; d.vc = d.vc_slots[0]; d.ikc = d.ikc_slots[0];
             }
         }
         if (tensor(p + "ffn_norm.weight")) {
@@ -2275,7 +2397,7 @@ void Engine::setup_experts() {
     if (want_hist) {
         size_t ngdp = 0;
         for (const auto& l : L) if (l.mixer == 1) ++ngdp;
-        history_reserve = gdp_history_bytes(ngdp);
+        history_reserve = gdp_history_bytes(ngdp, n_slots);
     }
     double base_reserve_gib = acfg.reserve_gib;
     if (g_vram_reserve_mib >= 0 && vram_cap_gib > 0) {
@@ -2312,9 +2434,9 @@ void Engine::setup_experts() {
     size_t ekv_hold = 0;
 #if defined(STRATA_USE_HIP)
     // When HIP elastic KV is active, reserve room for KV growth so the expert pool never steals 100% of VRAM and OOMs kv_ensure().
-    if (elastic_kv && !ekv.empty()) {
+    if (elastic_kv) {
         size_t ekv_res = 0;
-        for (const auto& b : ekv) ekv_res += b.reserved_bytes();
+        for (const auto& ev : ekv_slots) for (const auto& b : ev) ekv_res += b.reserved_bytes();
         const size_t free_est = std::min(budget_total > used_now ? budget_total - used_now : 0, fb);
         const size_t max_ekv_hold = free_est > reserve + (512ull << 20) ? (free_est - reserve - (512ull << 20)) : 0;
         ekv_hold = std::min(ekv_res, max_ekv_hold);
@@ -3364,9 +3486,11 @@ void Engine::restore_hot_pool_after_kv() {
     }
 }
 
-bool Engine::ensure_kv_for(int tokens) {
+bool Engine::ensure_kv_for_slot(int slot, int tokens) {
     if (!kv_elastic) return true;
-    const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
+    if (slot < 0 || slot >= (int)kv_ars.size()) return false;
+    ncx::KvArena& ka = kv_ars[(size_t)slot];
+    const size_t need_kv = ka.bytes_needed((size_t)tokens);
     if (need_kv > 0) {
         const size_t margin = 128ull << 20;
         size_t fb = 0, tb = 0;
@@ -3378,29 +3502,33 @@ bool Engine::ensure_kv_for(int tokens) {
         if (fb < need_kv + margin && pool_elastic && !pp_on) {
             shrink_hot_pool_for_kv(need_kv + margin - fb);
         }
-        if (!kv_arena.ensure((size_t)tokens)) {
+        if (!ka.ensure((size_t)tokens)) {
             if (r4_extra_active) {
                 evict_r4_extra();
-                if (kv_arena.ensure((size_t)tokens)) goto kv_ok_done;
+                if (ka.ensure((size_t)tokens)) goto kv_ok_done;
             }
             if (pool_elastic && !pp_on) {
                 shrink_hot_pool_for_kv(need_kv + (256ull << 20));
-                if (!kv_arena.ensure((size_t)tokens)) return false;
+                if (!ka.ensure((size_t)tokens)) return false;
             } else {
                 return false;
             }
         }
     kv_ok_done:;
     }
-    const size_t m = kv_arena.mapped_bytes();
+    const size_t m = ka.mapped_bytes();
     if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {
         kv_logged = m;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
-        std::fprintf(stderr, "[kv] pos %d: mapped %.3f GiB of %.2f GiB reserved; device used %.2f GiB\n", tokens, m / 1073741824.0,
-                     kv_arena.reserved_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+        std::fprintf(stderr, "[kv] slot %d pos %d: mapped %.3f GiB of %.2f GiB reserved; device used %.2f GiB\n", slot, tokens, m / 1073741824.0,
+                     ka.reserved_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
     }
     return true;
+}
+
+bool Engine::ensure_kv_for(int tokens) {
+    return ensure_kv_for_slot(cur_slot, tokens);
 }
 
 // sp-pp-pool + Milestone 1 + P07/P15: borrow the row scratch + layer-major super-batch buffers + static ExpDesc staging plan
@@ -4851,6 +4979,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 void Engine::reset() {
     if (pp_on) pp_end();
     pos = 0;
+    if (cur_slot >= 0 && cur_slot < (int)slot_pos.size()) slot_pos[(size_t)cur_slot] = 0;
     if (stc) CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     if (!tier.heat.empty()) {
@@ -4868,16 +4997,19 @@ void Engine::reset() {
     }
     CK(cudaStreamSynchronize(st));
     kv_trim();
-    if (kv_elastic) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
-        const size_t before = kv_arena.mapped_bytes();
-        kv_arena.shrink(0);
+    if (kv_elastic && cur_slot >= 0 && cur_slot < (int)kv_ars.size()) {  // the context is empty again: give the KV memory back and restore any trimmed hot-pool chunks
+        ncx::KvArena& ka = kv_ars[(size_t)cur_slot];
+        const size_t before = ka.mapped_bytes();
+        ka.shrink(0);
         kv_logged = 0;
-        restore_hot_pool_after_kv();
+        size_t total_mapped = 0;
+        for (const auto& a : kv_ars) total_mapped += a.mapped_bytes();
+        if (total_mapped == 0) restore_hot_pool_after_kv();
         if (before > 0) {
             size_t fb = 0, tb = 0;
             ncx_mem_info(&fb, &tb);
             std::fprintf(stderr, "[kv] reset: unmapped %.3f GiB (mapped now %.3f GiB); device used %.2f GiB\n", before / 1073741824.0,
-                         kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+                         total_mapped / 1073741824.0, (tb - fb) / 1073741824.0);
         }
     }
 }
@@ -5413,7 +5545,7 @@ void Engine::forward(const int* ids, int T) {
         if (graphs && L[(size_t)i].mixer != 2) {
             int j = i;
             while (j < nl && L[(size_t)j].mixer != 2) ++j;
-            const uint64_t key = ((uint64_t)i * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
+            const uint64_t key = (((uint64_t)cur_slot * 1000 + (uint64_t)i) * 1000 + (uint64_t)j) * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u);
             cudaGraphExec_t ge = nullptr;
             for (auto& g : seg_graphs) if (g.first == key) ge = g.second;
             if (!ge) {
@@ -5437,8 +5569,8 @@ void Engine::forward(const int* ids, int T) {
         if (graphs && dsa_moe_graph_on && !peer && !acfg.shortcut_overlap && !use_pf && !fuse_decode_ok(T) && dbgp == 0 && !tap_cb && !sub_cb &&
             L[(size_t)i].mixer == 2 && L[(size_t)i].ffn == 2) {
             Layer& dl = L[(size_t)i];
-            const uint64_t kpre = (1ull << 62) | ((uint64_t)i * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u));
-            const uint64_t kpost = (2ull << 62) | ((uint64_t)i * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u));
+            const uint64_t kpre = (1ull << 62) | ((uint64_t)cur_slot << 20) | ((uint64_t)i * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u));
+            const uint64_t kpost = (2ull << 62) | ((uint64_t)cur_slot << 20) | ((uint64_t)i * 64 + (uint64_t)T * 2 + (record_hist ? 1u : 0u));
             cudaGraphExec_t ge_pre = nullptr, ge_post = nullptr;
             for (auto& g : seg_graphs) {
                 if (g.first == kpre) ge_pre = g.second;
@@ -5572,6 +5704,265 @@ void Engine::forward(const int* ids, int T) {
         gacc += ms;
         if (++n % 64 == 0) std::fprintf(stderr, "[fwd-time] host enqueue %.3f ms, GPU0 forward span %.3f ms per T=1 step (%d steps)\n", 1e3 * acc / n, gacc / n, n);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// True batched decoding: one forward pass over rows that belong to different slots. Every trunk linear,
+// norm, residual write and routed-expert kernel is row-invariant, so the T rows run together; the only
+// per-sequence state is the mixer: GDP (conv tail + SSM) and DSA (KV cache + position + sparse indices),
+// which are driven per row from the slot's state arrays.
+void Engine::run_gdp_batch(Layer& l, int T, bool skip_wo, bool verify) {
+    Gdp& g = l.gdp;
+    bf16* dst = verify ? g.ver_fused : d_gdp_fused;
+    if (!dst) {
+        std::fprintf(stderr, "[ncx] FATAL: GDP %s buffer unavailable\n", verify ? "ver_fused" : "fused");
+        std::exit(2);
+    }
+    if (g.split_in) {
+        if (T == 1) {
+            qlin(g.w_in_parts[0], d_normed, 1, dst);
+            qlin(g.w_in_parts[1], d_normed, 1, dst + DQ);
+            qlin(g.w_in_parts[2], d_normed, 1, dst + DQ + DK);
+            qlin(g.w_in_parts[3], d_normed, 1, dst + DQ + DK + DV);
+            qlin(g.w_in_parts[4], d_normed, 1, dst + DQ + DK + DV + DG);
+            qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
+        } else {
+            qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
+            qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
+            qlin(g.w_in_parts[2], d_normed, T, d_gdp_v);
+            qlin(g.w_in_parts[3], d_normed, T, d_gdp_gate);
+            qlin(g.w_in_parts[4], d_normed, T, d_gdp_decay);
+            qlin(g.w_in_parts[5], d_normed, T, d_gdp_beta);
+            ncx::launch_pack_6_bf16(d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, dst, T, st);
+        }
+    } else {
+        qlin(g.w_in, d_normed, T, dst);
+    }
+    if (verify) {
+        // read-only replay of each slot's contiguous window from its live recurrent state
+        for (int s = 0; s < (int)batch_slot_nrows.size(); ++s) {
+            const int cnt = batch_slot_nrows[(size_t)s];
+            if (cnt <= 0) continue;
+            const int r0 = batch_slot_row0[(size_t)s];
+            if (s >= (int)g.q_conv_slots.size()) { std::fprintf(stderr, "[ncx] FATAL: GDP slot %d missing\n", s); std::exit(2); }
+            ncx::GdpCommitDesc desc{g.ver_fused + (size_t)r0 * GDP_FUSED, g.q_conv_slots[(size_t)s], g.k_conv_slots[(size_t)s],
+                                    g.v_conv_slots[(size_t)s], g.conv_w, g.A_log, g.dt_bias, g.ssm_slots[(size_t)s]};
+            ncx::launch_gdp_verify_ro(desc, g.o_norm, d_gdp_o + (size_t)r0 * DG, d_gdp_onorm + (size_t)r0 * DG, cnt, GDP_HEADS,
+                                      -1e30f, EPS, st);
+        }
+        if (skip_wo) return;
+        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        return;
+    }
+#if !defined(STRATA_USE_HIP)
+    if (GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
+        for (int r = 0; r < T; ++r) {
+            const int s = batch_slot[(size_t)r];
+            const bf16* pq = d_gdp_fused + (size_t)r * GDP_FUSED;
+            const bf16* pk = pq + DQ;
+            const bf16* pv = pk + DK;
+            const bf16* pg = pv + DV;
+            const bf16* pd = pg + DG;
+            const bf16* pb = pd + DD;
+            if (s < 0 || s >= (int)g.q_conv_slots.size()) { std::fprintf(stderr, "[ncx] FATAL: GDP row slot %d missing\n", s); std::exit(2); }
+            nc_gdp_t1_fused(pq, g.q_conv_slots[(size_t)s], g.conv_w, pk, g.k_conv_slots[(size_t)s], g.conv_w + (size_t)DQ * 4,
+                            pv, g.v_conv_slots[(size_t)s], g.conv_w + (size_t)(DQ + DK) * 4, pd, pb, g.A_log, g.dt_bias,
+                            g.ssm_slots[(size_t)s], pg, g.o_norm, d_gdp_onorm + (size_t)r * DG, GDP_HEADS, -1e30f, EPS, st);
+        }
+        if (skip_wo) return;
+        qlin(g.wo, d_gdp_onorm, T, d_mixer);
+        return;
+    }
+#endif
+    // fallback: run the generic prefill recurrence per contiguous slot window (updates the slot's live state)
+    for (int s = 0; s < (int)batch_slot_nrows.size(); ++s) {
+        const int cnt = batch_slot_nrows[(size_t)s];
+        if (cnt <= 0) continue;
+        const int r0 = batch_slot_row0[(size_t)s];
+        if (s >= (int)g.q_conv_slots.size()) { std::fprintf(stderr, "[ncx] FATAL: GDP slot %d missing\n", s); std::exit(2); }
+        for (int r = 0; r < cnt; ++r) {
+            const int rr = r0 + r;
+            const bf16* row = d_gdp_fused + (size_t)rr * GDP_FUSED;
+            const bf16* q = row;
+            const bf16* k = row + DQ;
+            const bf16* v = row + DQ + DK;
+            const bf16* gate = row + DQ + DK + DV;
+            const bf16* decay = row + DQ + DK + DV + DG;
+            const bf16* beta = row + DQ + DK + DV + DG + DD;
+            nc_gdp_conv1d_silu_qkv(q, d_gdp_qc, g.q_conv_slots[(size_t)s], g.conv_w, DQ, k, d_gdp_kc, g.k_conv_slots[(size_t)s],
+                                   g.conv_w + (size_t)DQ * 4, DK, v, d_gdp_vc, g.v_conv_slots[(size_t)s],
+                                   g.conv_w + (size_t)(DQ + DK) * 4, DV, 1, st, nullptr, nullptr, nullptr);
+            nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, decay, beta, g.A_log, g.dt_bias, g.ssm_slots[(size_t)s],
+                              d_gdp_o + (size_t)rr * DG, 1, GDP_HEADS, GDP_QK, GDP_V, GDP_HH, -1e30f, st, nullptr, false, false);
+            nc_gdp_o_norm_gated(d_gdp_o + (size_t)rr * DG, gate, g.o_norm, d_gdp_onorm + (size_t)rr * DG, 1, GDP_HEADS, GDP_V, EPS, st);
+        }
+    }
+    if (skip_wo) return;
+    qlin(g.wo, d_gdp_onorm, T, d_mixer);
+}
+
+void Engine::run_dsa_batch(Dsa& d, int T, bool skip_wo) {
+    qlin(d.wq, d_normed, T, d_dsa_q);
+    bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
+    bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
+    bf16_linear(d_normed, d.idx_wk, d_idx_k, T, IDX_HD, H);
+    nc_layernorm_bf16(d_idx_k, d.kn_w, d.kn_b, d_idx_kn, T, IDX_HD, DSA_EPS, st);
+    bool any_sparse = false;
+    for (int r = 0; r < T; ++r) if (batch_pos[(size_t)r] + 1 > DSA_TOPK) any_sparse = true;
+    if (any_sparse) {
+        bf16_linear(d_normed, d.idx_wp, d_idx_w, T, IDX_HEADS, H);
+        nc_layernorm_bf16(d_normed, d.qn_w, d.qn_b, d_idx_qin, T, H, DSA_EPS, st);
+        bf16_linear(d_idx_qin, d.idx_wq_b, d_idx_q, T, IDX_HEADS * IDX_HD, H);
+    }
+    static const bool topk_fast = !std::getenv("NCX_TOPK_FAST") || std::atoi(std::getenv("NCX_TOPK_FAST")) != 0;
+    static const bool idx_fast = !std::getenv("NCX_IDX_FAST") || std::atoi(std::getenv("NCX_IDX_FAST")) != 0;
+    const int smv = nc_device_sm_version(0);
+    for (int r = 0; r < T; ++r) {
+        const int s = batch_slot[(size_t)r];
+        const int pos = batch_pos[(size_t)r];
+        if (s < 0 || s >= (int)d.kc_slots.size()) { std::fprintf(stderr, "[ncx] FATAL: DSA row slot %d missing\n", s); std::exit(2); }
+        void* kc = d.kc_slots[(size_t)s];
+        void* vc = d.vc_slots[(size_t)s];
+        bf16* ikc = d.ikc_slots[(size_t)s];
+        nc_kv_cache_append(d_dsa_k + (size_t)r * ATT_HD, d_dsa_v + (size_t)r * ATT_HD, kc, vc, pos, 1, ATT_HD, st, kv_type);
+        nc_idx_k_cache_append(d_idx_kn + (size_t)r * IDX_HD, ikc, pos, 1, IDX_HD, st);
+        const bool need_sparse = pos + 1 > DSA_TOPK;
+        const bool det_topk = topk_fast || (pos + 1 <= 8192);
+        if (need_sparse) {
+            const bool did_fast_idx = det_topk && idx_fast &&
+                ncx::launch_dsa_indexer_scores_fast(d_idx_q + (size_t)r * IDX_HEADS * IDX_HD, d_idx_w + (size_t)r * IDX_HEADS,
+                                                    ikc, d_idx_scores, pos, 1, IDX_HEADS, IDX_HD, smv, st);
+            if (!did_fast_idx) {
+                nc_dsa_indexer_topk(d_idx_q + (size_t)r * IDX_HEADS * IDX_HD, d_idx_w + (size_t)r * IDX_HEADS, ikc, d_idx_scores,
+                                    d_idx_topk + (size_t)r * DSA_TOPK, pos, 1, IDX_HEADS, IDX_HD, DSA_TOPK, st,
+                                    d_idx_topk_scratch, smv >= 80, det_topk);
+            }
+            if (det_topk) {
+                if (topk_fast && ncx::launch_topk_par(d_idx_scores, pos + 1, d_idx_topk + (size_t)r * DSA_TOPK, pos, 1, DSA_TOPK,
+                                                      d_idx_topk_scratch, idx_topk_scratch_words, st)) {}
+                else if (topk_fast) ncx::launch_topk_det_fast(d_idx_scores, pos + 1, d_idx_topk + (size_t)r * DSA_TOPK, pos, 1, DSA_TOPK, st);
+                else ncx::launch_topk_det(d_idx_scores, pos + 1, d_idx_topk + (size_t)r * DSA_TOPK, pos, 1, DSA_TOPK, st);
+            } else {
+                ncx::launch_sort_topk_rows(d_idx_topk + (size_t)r * DSA_TOPK, 1, DSA_TOPK, st);
+            }
+        }
+        const int32_t* sparse = need_sparse ? (d_idx_topk + (size_t)r * DSA_TOPK) : nullptr;
+        nc_mqa_attention(d_dsa_q + (size_t)r * ATT_HEADS * ATT_HD, kc, vc, sparse, DSA_TOPK,
+                         d_dsa_o + (size_t)r * ATT_HEADS * ATT_HD, d_split_o, d_split_ml, pos, 1, ATT_HEADS, ATT_HD, st,
+                         nullptr, kv_type, smv >= 80);
+    }
+    if (skip_wo) return;
+    qlin(d.wo, d_dsa_o, T, d_mixer);
+}
+
+void Engine::batch_gdp_commit(int slot, int row0, int n_commit) {
+    if (n_commit <= 0) return;
+    std::vector<ncx::GdpCommitDesc> descs;
+    descs.reserve(L.size());
+    for (auto& l : L) {
+        if (l.mixer != 1) continue;
+        Gdp& g = l.gdp;
+        if (!g.ver_fused || slot < 0 || slot >= (int)g.q_conv_slots.size()) { std::fprintf(stderr, "[ncx] FATAL: batch GDP commit slot %d missing\n", slot); std::exit(2); }
+        descs.push_back({g.ver_fused + (size_t)row0 * GDP_FUSED, g.q_conv_slots[(size_t)slot], g.k_conv_slots[(size_t)slot],
+                         g.v_conv_slots[(size_t)slot], g.conv_w, g.A_log, g.dt_bias, g.ssm_slots[(size_t)slot]});
+    }
+    if (descs.empty()) return;
+    if (!d_gdp_bcommit || n_gdp_bcommit_cap < (int)descs.size()) {
+        if (d_gdp_bcommit) CK(cudaFree(d_gdp_bcommit));
+        CK(cudaMalloc(&d_gdp_bcommit, descs.size() * sizeof(ncx::GdpCommitDesc)));
+        n_gdp_bcommit_cap = (int)descs.size();
+    }
+    CK(cudaMemcpyAsync(d_gdp_bcommit, descs.data(), descs.size() * sizeof(ncx::GdpCommitDesc), cudaMemcpyHostToDevice, st));
+    ncx::launch_gdp_commit(d_gdp_bcommit, (int)descs.size(), n_commit, GDP_HEADS, -1e30f, st);
+}
+
+bool Engine::forward_batch(const int* ids, int T, const int* row_slot, const int* row_pos, bool verify) {
+    if (T <= 0) return true;
+    if (T > Tmax) { std::fprintf(stderr, "forward_batch: T=%d exceeds Tmax=%d\n", T, Tmax); return false; }
+    if (pp_on) pp_end();
+    for (int r = 0; r < T; ++r) {
+        if (row_pos[r] < 0 || row_pos[r] + 1 > max_ctx) return false;
+        if (row_slot[r] < 0 || row_slot[r] >= n_slots) return false;
+    }
+    std::vector<int> need((size_t)n_slots, 0);
+    for (int r = 0; r < T; ++r) {
+        const int s = row_slot[r];
+        need[(size_t)s] = std::max(need[(size_t)s], row_pos[r] + 1);
+    }
+    for (int s = 0; s < n_slots; ++s) {
+        if (need[(size_t)s] > 0 && !ensure_kv_for_slot(s, need[(size_t)s])) return false;
+    }
+    batch_mode = true;
+    batch_slot.assign(row_slot, row_slot + T);
+    batch_pos.assign(row_pos, row_pos + T);
+    batch_slot_row0.assign((size_t)n_slots, -1);
+    batch_slot_nrows.assign((size_t)n_slots, 0);
+    for (int r = 0; r < T; ++r) {
+        const int s = row_slot[r];
+        if (batch_slot_row0[(size_t)s] < 0) {
+            batch_slot_row0[(size_t)s] = r;
+            batch_slot_nrows[(size_t)s] = 1;
+        } else {
+            if (batch_slot_row0[(size_t)s] + batch_slot_nrows[(size_t)s] != r) {
+                std::fprintf(stderr, "[ncx] FATAL: forward_batch rows of slot %d are not contiguous\n", s);
+                batch_mode = false;
+                return false;
+            }
+            batch_slot_nrows[(size_t)s]++;
+        }
+    }
+    kv_ensure(0);
+    embed_rows(ids, T);
+    nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
+    const bool direct_pin_ok = tier.direct_pin && T <= 8 && !peer && taps_dir.empty() && !sub_cb;
+    for (size_t li = 0; li < L.size(); ++li) {
+        Layer& l = L[li];
+        if (l.ffn == 2) {
+            nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            if (!(l.gate && l.down)) { std::fprintf(stderr, "[ncx] FATAL: MoE layer %zu missing weights\n", li); std::exit(2); }
+            bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
+            nc_moe_router_topk(d_router, l.router_bias, d_topk_ids, d_topk_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st);
+            bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
+            if (peer) {
+                std::fprintf(stderr, "[ncx] FATAL: forward_batch does not support peer expert mode\n");
+                std::exit(2);
+            } else if (tier.full || direct_pin_ok) {
+#if defined(STRATA_USE_HIP)
+                if (pack.is_gguf) {
+                    const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                    ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
+                }
+#endif
+                ncx::launch_routed_experts(d_exp + (size_t)l.moe_slot * NEXP, d_topk_ids, d_topk_wts, d_latent, T, TOPK, CLAMP, d_e8p, xs, d_zroute, st);
+            } else {
+                run_moe_pool(l, T);
+            }
+            nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+            bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+        }
+        if (l.mixer != 0) {
+            nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            if (l.mixer == 1) run_gdp_batch(l, T, true, verify);
+            else run_dsa_batch(l.dsa, T, true);
+            const QLin& wo = (l.mixer == 1) ? l.gdp.wo : l.dsa.wo;
+            bf16* m_in = (l.mixer == 1) ? (bf16*)d_gdp_onorm : (bf16*)d_dsa_o;
+            qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
+        }
+        if (l.ffn == 1) {
+            nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
+            const bool fuse_dact = (T <= 8 && !l.d_w2.bf && !sub_cb);
+            if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
+            qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr);
+        } else if (l.ffn == 2) {
+            nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+            qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+        }
+    }
+    nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
+    batch_mode = false;
+    return true;
 }
 
 // logits of final-hidden rows [row0, row0+n) -> d_logits [n, VOCAB]
@@ -5772,6 +6163,7 @@ int main(int argc, char** argv) {
     NcKvType kv_arg = NcKvType::BF16;
     int gpus_arg = -1;
     int gen = 0, max_prompts = 1 << 30, ctx = 8192, tmax = -1, first = 0;
+    int batch_arg = 1;
     bool tmax_arg_set = false;
     double vram_cap = 0, ram_gib_arg = -1, plan_total = 0, vram_cap1 = 0, peer_share0_arg = -1;
     int peer_dev_arg = -1;
@@ -5816,6 +6208,9 @@ int main(int argc, char** argv) {
         else if (a == "--max-prompts") max_prompts = std::atoi(nx().c_str());
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
         else if (a == "--ctx") ctx = std::atoi(nx().c_str());
+        else if (a == "--batch" || a == "--parallel" || a == "--slots") batch_arg = std::atoi(nx().c_str());
+        else if (a == "--batch-groups") (void)nx();
+        else if (a == "--batch-mtp") {}
         else if (a == "--tmax") { tmax = std::atoi(nx().c_str()); tmax_arg_set = true; }
         else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());
         else if (a == "--gpu-total-gib") plan_total = std::atof(nx().c_str());
@@ -5874,6 +6269,7 @@ int main(int argc, char** argv) {
         if (!pe.pack.open(model, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         pe.max_ctx = ctx;
         pe.Tmax = tmax;
+        pe.n_slots = std::max(1, std::min(8, batch_arg));
         pe.want_golden = (taps == "golden");
         pe.want_hist = spec_arg > 0 || !dmtp_path.empty();  // DMTP loads history even with --spec 0; a plain dry-run stays unchanged
         if (!dmtp_path.empty()) {
@@ -5894,6 +6290,7 @@ int main(int argc, char** argv) {
     }
     e.taps_dir = taps;
     e.cpu_threads = cpu_experts_arg;
+    e.n_slots = std::max(1, std::min(8, batch_arg));
     e.prof = std::getenv("NCX_PROF") != nullptr;
     g_prof_engine = &e;
     if (e.prof) ncx::g_probe = [](const char* t) { g_prof_engine->pmark(t); };
@@ -5959,6 +6356,12 @@ int main(int argc, char** argv) {
         // Adaptive MTP: all-512 (~1.07 GiB) on >=22 GiB cards; Hot-64 (~0.36 GiB) on <=16 GiB cards.
         // GDP verify-window history (~9 MiB ver_fused) is reserved separately via want_hist / history_reserve.
         e.mtp_gib_plan = (hot_req > 0 && hot_req < NEXP) ? 0.36 : 1.07;
+        if (e.n_slots > 1) {  // per-slot MTP KV ring / anchors for true batched speculative decoding
+            const int w_req = m_bud >= 36.0 ? 16384 : 8192;
+            const double ring_b = (double)e.n_slots * (double)w_req * (double)(ATT_HD * 2 + 8);
+            const double misc_b = (double)e.n_slots * (double)(H * 2 * 3 + 4096);
+            e.mtp_gib_plan += (ring_b + misc_b) / 1073741824.0;
+        }
     }
     if (cmd == "longctx") {
         // Reserve decode headroom when a requested checkpoint size equals --ctx (e.g. --ids 524288,1048576 --ctx 1048576 --gen 32).
@@ -6350,7 +6753,7 @@ int main(int argc, char** argv) {
             size_t fb = 0, tb = 0;
             ncx_mem_info(&fb, &tb);
             std::fprintf(stderr, "[long] %s at pos %d: KV mapped %.3f GiB (elastic %s), device used %.2f GiB of %.2f GiB\n", what, at,
-                         e.kv_arena.mapped_bytes() / 1073741824.0, e.kv_elastic ? "on" : "off", (tb - fb) / 1073741824.0, tb / 1073741824.0);
+                         (e.kv_ars.empty() ? 0 : e.kv_ars[0].mapped_bytes()) / 1073741824.0, e.kv_elastic ? "on" : "off", (tb - fb) / 1073741824.0, tb / 1073741824.0);
         };
         std::string res = "[";
         e.reset();
@@ -6399,7 +6802,7 @@ int main(int argc, char** argv) {
             ncx_mem_info(&fb, &tb);
             char buf[512];
             std::snprintf(buf, sizeof buf, "%s{\"ctx\":%d,\"prefill_segment_tokens\":%d,\"prefill_s\":%.1f,\"prefill_tok_s\":%.1f,\"decode_tok_s\":%.2f,\"kv_mapped_gib\":%.3f,\"device_used_gib\":%.2f}",
-                          res.size() > 1 ? "," : "", sz, seg_tokens, dt, seg_tokens / dt, gen_n / ddt, e.kv_arena.mapped_bytes() / 1073741824.0, (tb - fb) / 1073741824.0);
+                          res.size() > 1 ? "," : "", sz, seg_tokens, dt, seg_tokens / dt, gen_n / ddt, (e.kv_ars.empty() ? 0 : e.kv_ars[0].mapped_bytes()) / 1073741824.0, (tb - fb) / 1073741824.0);
             res += buf;
             if (!out.empty()) { std::ofstream o(out); o << res << "]\n"; }
         }
