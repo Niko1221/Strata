@@ -282,5 +282,89 @@ class WhereItIsCalled(unittest.TestCase):
         self.assertEqual((op.STOP_FRACTION, op.RESUME_FRACTION), (0.70, 0.30))
 
 
+class WindowsMemoryGuard(unittest.TestCase):
+    def test_thresholds_scale_proportionally_across_ram_sizes(self):
+        small = op.windows_thresholds(16.0)
+        mid = op.windows_thresholds(64.0)
+        big = op.windows_thresholds(256.0)
+        self.assertEqual((small["critical_avail_gib"], small["warn_avail_gib"]), (0.75, 1.5))
+        self.assertGreater(mid["warn_avail_gib"], small["warn_avail_gib"])
+        self.assertEqual((big["critical_avail_gib"], big["warn_avail_gib"]), (3.0, 6.0))
+
+    def test_pressure_reason_blocks_only_critical_states_and_respects_disable_flag(self):
+        healthy = {"total_phys_gib": 64.0, "avail_phys_gib": 24.0, "commit_free_gib": 50.0, "commit_pct": 45.0,
+                   "nonpaged_gib": 1.4, "gpu_shared_gib": 3.0}
+        self.assertIsNone(op.windows_pressure_reason(healthy, environ={}))
+
+        low_ram = dict(healthy, avail_phys_gib=1.8)
+        self.assertIn("critically low", op.windows_pressure_reason(low_ram, environ={}))
+        self.assertIsNone(op.windows_pressure_reason(low_ram, environ={"STRATA_OOMD_PACER": "0"}))
+
+        high_commit = dict(healthy, commit_pct=96.0, commit_free_gib=2.0)
+        self.assertIn("virtual commit", op.windows_pressure_reason(high_commit, environ={}))
+
+        shared_only = dict(healthy, gpu_shared_gib=14.0, avail_phys_gib=24.0)
+        self.assertIsNone(op.windows_pressure_reason(shared_only, environ={}))
+        shared_tight = dict(healthy, gpu_shared_gib=14.0, avail_phys_gib=5.0)
+        self.assertIn("WDDM GPU shared memory", op.windows_pressure_reason(shared_tight, environ={}))
+
+    def test_watchdog_sheds_elastic_vision_under_pressure(self):
+        svc = mock.Mock()
+        stop = threading.Event()
+        st = {"total_phys_gib": 64.0, "avail_phys_gib": 4.0, "commit_free_gib": 40.0, "commit_pct": 60.0,
+              "nonpaged_gib": 1.4, "gpu_shared_gib": 2.0}
+        with mock.patch.object(op.sys, "platform", "win32"), \
+                mock.patch.object(op, "windows_memory_status", return_value=st), \
+                mock.patch("builtins.print"):
+            t = op.start_windows_watchdog(svc, poll_s=0.01, stop_event=stop, environ={})
+            self.assertIsNotNone(t)
+            for _ in range(50):
+                if svc._vision_idle_down.called:
+                    break
+                time.sleep(0.01)
+            stop.set()
+            t.join(2)
+        svc._vision_idle_down.assert_called_with(force=True)
+
+    def test_server_wires_windows_guard(self):
+        text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("oomd_pacer.windows_pressure_reason()", text)
+        self.assertIn("oomd_pacer.start_windows_watchdog(svc)", text)
+
+    def test_http_endpoint_returns_503_when_windows_pressure_stays_critical(self):
+        import json
+        import urllib.error
+        import urllib.request
+        from serve.frontend import ChatTemplate
+        from serve.server import ByteTokenizer, Service, serve
+        from serve.test_vram import VramEngine
+
+        tok = ByteTokenizer()
+        eng = VramEngine(tok)
+        eng.loaded = True
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve" / "chat_template.jinja"))
+        svc._vision_idle_down = mock.Mock(return_value="down")
+        httpd = serve(svc, host="127.0.0.1", port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        port = httpd.server_address[1]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"model": "test", "messages": [{"role": "user", "content": "hi"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        from serve import server as srv
+        with mock.patch.object(srv.sys, "platform", "win32"), \
+                mock.patch.object(op, "windows_pressure_reason", return_value="Windows physical memory critically low"):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(ctx.exception.code, 503)
+        self.assertEqual(ctx.exception.headers.get("Retry-After"), "5")
+        payload = json.loads(ctx.exception.read().decode("utf-8"))
+        self.assertEqual(payload["error"]["code"], "memory_pressure_guard")
+        svc._vision_idle_down.assert_called_with(force=True)
+
+
 if __name__ == "__main__":
     unittest.main()

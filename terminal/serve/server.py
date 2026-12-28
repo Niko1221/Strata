@@ -10016,6 +10016,21 @@ def make_handler(svc: Service):
             reserved = False
             try:
                 if path in ("/completion", "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
+                    if sys.platform == "win32":
+                        guard_err = oomd_pacer.windows_pressure_reason()
+                        if guard_err:
+                            try:
+                                svc._vision_idle_down(force=True)
+                            except Exception:
+                                pass
+                            guard_err = oomd_pacer.windows_pressure_reason()
+                        if guard_err:
+                            error = {"type": "server_error", "code": "memory_pressure_guard",
+                                     "message": f"blocked by Windows memory protection guard to prevent paging freeze: {guard_err}"}
+                            body = responses_error_body(error["message"], "server_error", code=error["code"]) \
+                                if path == "/v1/responses" else {"error": error}
+                            self._json(503, body, retry_after=5)
+                            return
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -12597,6 +12612,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     bound_port = httpd.server_address[1]               # --port 0: report the port the OS actually assigned
     svc.start_idle_unload()
     svc.start_vision_idle()
+    oomd_pacer.start_windows_watchdog(svc)
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"

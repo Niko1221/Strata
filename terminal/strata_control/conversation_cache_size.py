@@ -24,6 +24,7 @@ as free RAM over-commits the PC — momo's 2026-12-16 run sized 11520 MiB over a
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 ENGINE_AUTO_CAP_MIB = 8192        # the engine's own cap: nothing at or below it is worth a flag
@@ -35,12 +36,30 @@ DEFAULT_FLOOR_MIB = 2560          # the engine's --conversation-cache-min-free-m
 STEP_MIB = 256
 
 
+def windows_pinned_slack_mib(env=None, *, platform: str | None = None) -> float:
+    """Extra RAM headroom on Windows for WDDM NonPagedPool and cudaHostRegister pinned arenas."""
+    plat = sys.platform if platform is None else platform
+    if plat != "win32":
+        return 0.0
+    environ = os.environ if env is None else env
+    raw = str(environ.get("STRATA_ARENA_PIN_GIB", "") or "").strip()
+    if raw.lower() == "none":
+        return 0.0
+    try:
+        pin_gib = float(raw) if raw else 8.0
+    except ValueError:
+        pin_gib = 8.0
+    if pin_gib <= 0.0:
+        pin_gib = 8.0
+    return min(pin_gib, 16.0) * 512.0 + 1024.0
+
+
 def budget_mib(total_mib: float, free_mib: float, model_mib: float, floor_mib: float = DEFAULT_FLOOR_MIB, *,
-               min_mib: int = ENGINE_AUTO_CAP_MIB) -> int | None:
+               min_mib: int = ENGINE_AUTO_CAP_MIB, extra_slack_mib: float = 0.0) -> int | None:
     """The budget in MiB when it is above `min_mib` (default: what the engine picks on its own), else None."""
     if total_mib <= 0 or free_mib <= 0:
         return None
-    left = free_mib - max(0.0, model_mib) - MODEL_SLACK_MIB - max(0.0, floor_mib)
+    left = free_mib - max(0.0, model_mib) - MODEL_SLACK_MIB - max(0.0, extra_slack_mib) - max(0.0, floor_mib)
     if left <= 0:
         return None
     mib = int(min(left * SHARE_OF_FREE, total_mib * SHARE_OF_TOTAL, CEILING_MIB))
@@ -119,7 +138,8 @@ def args_with_budget(args: list, *, ram: tuple[float, float] | None = None, say=
         floor_mib = float(floor) if floor is not None else DEFAULT_FLOOR_MIB
     except ValueError:
         floor_mib = DEFAULT_FLOOR_MIB
-    mib = budget_mib(total, free, model_mib(args, cwd=cwd), floor_mib, min_mib=min_mib)
+    mib = budget_mib(total, free, model_mib(args, cwd=cwd), floor_mib, min_mib=min_mib,
+                     extra_slack_mib=windows_pinned_slack_mib())
     if mib is None:
         return args
     if say:

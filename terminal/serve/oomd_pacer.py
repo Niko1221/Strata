@@ -657,3 +657,206 @@ def start(proc, loading: threading.Event, say=None, args=None) -> threading.Thre
         return thread
     except Exception:                                    # noqa: BLE001 - a nicety, never a reason for a start to fail
         return None
+
+
+_win_mem_cache: tuple[float, dict | None] = (0.0, None)
+_win_mem_lock = threading.Lock()
+
+
+def windows_thresholds(total_phys_gib: float) -> dict[str, float]:
+    """Derive host-proportional Windows memory guard thresholds (GiB / %) with safe clamps."""
+    tot = max(4.0, float(total_phys_gib or 0.0))
+    return {
+        "warn_avail_gib": min(6.0, max(1.5, tot * 0.08)),
+        "critical_avail_gib": min(3.0, max(0.75, tot * 0.04)),
+        "warn_nonpaged_gib": max(2.0, tot * 0.04),
+        "warn_shared_gib": max(4.0, tot * 0.12),
+        "critical_shared_gib": max(6.0, tot * 0.18),
+        "critical_shared_avail_gib": min(8.0, max(2.0, tot * 0.12)),
+        "warn_commit_pct": 88.0,
+        "critical_commit_pct": 95.0,
+    }
+
+
+def _windows_gpu_shared_gib() -> float:
+    """Sum WDDM Shared GPU Memory across all GPUs via Win32 PDH without spawning subprocesses."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        pdh = ctypes.windll.pdh
+
+        class _PDH_FMT_VAL(ctypes.Structure):
+            class _U(ctypes.Union):
+                _fields_ = [("longValue", ctypes.c_long), ("doubleValue", ctypes.c_double), ("largeValue", ctypes.c_int64)]
+            _fields_ = [("CStatus", wintypes.DWORD), ("u", _U)]
+
+        class _PDH_ITEM(ctypes.Structure):
+            _fields_ = [("szName", wintypes.LPCWSTR), ("FmtValue", _PDH_FMT_VAL)]
+
+        q = ctypes.c_void_p()
+        c = ctypes.c_void_p()
+        if pdh.PdhOpenQueryW(None, 0, ctypes.byref(q)) != 0:
+            return 0.0
+        try:
+            if pdh.PdhAddEnglishCounterW(q, r"\GPU Adapter Memory(*)\Shared Usage", 0, ctypes.byref(c)) != 0:
+                return 0.0
+            if pdh.PdhCollectQueryData(q) != 0:
+                return 0.0
+            buf_sz = wintypes.DWORD(0)
+            cnt = wintypes.DWORD(0)
+            pdh.PdhGetFormattedCounterArrayW(c, 0x00000400, ctypes.byref(buf_sz), ctypes.byref(cnt), None)
+            if buf_sz.value == 0:
+                return 0.0
+            buf = (ctypes.c_byte * buf_sz.value)()
+            if pdh.PdhGetFormattedCounterArrayW(c, 0x00000400, ctypes.byref(buf_sz), ctypes.byref(cnt), buf) != 0:
+                return 0.0
+            items = ctypes.cast(buf, ctypes.POINTER(_PDH_ITEM))
+            tot = 0
+            for i in range(cnt.value):
+                val = items[i].FmtValue.u.largeValue
+                if val > 0:
+                    tot += val
+            return float(tot) / (1024.0 ** 3)
+        finally:
+            pdh.PdhCloseQuery(q)
+    except Exception:                                    # noqa: BLE001 - best-effort telemetry
+        return 0.0
+
+
+def windows_memory_status(cache_s: float = 2.0, environ=None) -> dict | None:
+    """Read Windows physical RAM, commit ratio, NonPagedPool, and cross-GPU WDDM Shared Memory via Win32 ctypes."""
+    global _win_mem_cache
+    env = os.environ if environ is None else environ
+    if sys.platform != "win32" or env.get("STRATA_OOMD_PACER") == "0":
+        return None
+    now = time.monotonic()
+    with _win_mem_lock:
+        if cache_s > 0.0 and _win_mem_cache[1] is not None and (now - _win_mem_cache[0]) < cache_s:
+            return _win_mem_cache[1]
+    try:
+        import ctypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        class _PERF_INFO(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_uint32),
+                ("CommitTotal", ctypes.c_size_t),
+                ("CommitLimit", ctypes.c_size_t),
+                ("CommitPeak", ctypes.c_size_t),
+                ("PhysicalTotal", ctypes.c_size_t),
+                ("PhysicalAvailable", ctypes.c_size_t),
+                ("SystemCache", ctypes.c_size_t),
+                ("KernelTotal", ctypes.c_size_t),
+                ("KernelPaged", ctypes.c_size_t),
+                ("KernelNonpaged", ctypes.c_size_t),
+                ("PageSize", ctypes.c_size_t),
+                ("HandleCount", ctypes.c_uint32),
+                ("ProcessCount", ctypes.c_uint32),
+                ("ThreadCount", ctypes.c_uint32),
+            ]
+
+        ms = _MEMORYSTATUSEX()
+        ms.dwLength = ctypes.sizeof(ms)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return None
+        info = {
+            "total_phys_gib": ms.ullTotalPhys / (1024.0 ** 3),
+            "avail_phys_gib": ms.ullAvailPhys / (1024.0 ** 3),
+            "commit_free_gib": ms.ullAvailPageFile / (1024.0 ** 3),
+            "commit_total_gib": ms.ullTotalPageFile / (1024.0 ** 3),
+            "commit_pct": 0.0,
+            "nonpaged_gib": 0.0,
+            "gpu_shared_gib": _windows_gpu_shared_gib(),
+        }
+        pi = _PERF_INFO()
+        pi.cb = ctypes.sizeof(pi)
+        if ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb) and pi.PageSize > 0:
+            ps = float(pi.PageSize)
+            if pi.CommitLimit > 0:
+                info["commit_pct"] = (float(pi.CommitTotal) / float(pi.CommitLimit)) * 100.0
+                info["commit_free_gib"] = max(0.0, float(pi.CommitLimit - pi.CommitTotal)) * ps / (1024.0 ** 3)
+            info["nonpaged_gib"] = float(pi.KernelNonpaged) * ps / (1024.0 ** 3)
+        with _win_mem_lock:
+            _win_mem_cache = (now, info)
+        return info
+    except Exception:                                    # noqa: BLE001 - never break a request if Win32 API fails
+        return None
+
+
+def windows_pressure_reason(status: dict | None = None, environ=None) -> str | None:
+    """Return a concise reason string when Windows RAM, commit space, or GPU Shared Memory reaches a critical level."""
+    env = os.environ if environ is None else environ
+    if env.get("STRATA_OOMD_PACER") == "0":
+        return None
+    st = windows_memory_status(environ=env) if status is None else status
+    if not st:
+        return None
+    th = windows_thresholds(st.get("total_phys_gib", 0.0))
+    if st["avail_phys_gib"] < th["critical_avail_gib"]:
+        return (f"Windows physical memory critically low ({st['avail_phys_gib']:.2f} GiB free < "
+                f"{th['critical_avail_gib']:.2f} GiB floor, nonpaged pool {st['nonpaged_gib']:.2f} GiB, "
+                f"gpu_shared {st['gpu_shared_gib']:.2f} GiB)")
+    if (st["commit_pct"] >= th["critical_commit_pct"] and st["commit_free_gib"] < 4.0) or st["commit_pct"] >= 98.0:
+        return f"Windows virtual commit near limit ({st['commit_pct']:.1f}% used, {st['commit_free_gib']:.1f} GiB free)"
+    if st["gpu_shared_gib"] > th["critical_shared_gib"] and st["avail_phys_gib"] < th["critical_shared_avail_gib"]:
+        return (f"WDDM GPU shared memory bloated ({st['gpu_shared_gib']:.2f} GiB > {th['critical_shared_gib']:.2f} GiB) "
+                f"with only {st['avail_phys_gib']:.2f} GiB physical RAM left")
+    return None
+
+
+def start_windows_watchdog(svc, *, poll_s: float = 10.0, stop_event: threading.Event | None = None,
+                           environ=None) -> threading.Thread | None:
+    """Monitor Windows RAM/Commit/NonPagedPool/GPU-Shared in the background and shed idle elastic encoders under pressure."""
+    env = os.environ if environ is None else environ
+    if sys.platform != "win32" or env.get("STRATA_OOMD_PACER") == "0":
+        return None
+
+    def loop():
+        last_warn = 0.0
+        while not (stop_event is not None and stop_event.is_set()):
+            if stop_event is not None:
+                if stop_event.wait(poll_s):
+                    break
+            else:
+                time.sleep(poll_s)
+            try:
+                st = windows_memory_status(cache_s=1.0, environ=env)
+                if not st:
+                    continue
+                th = windows_thresholds(st.get("total_phys_gib", 0.0))
+                low_ram = st["avail_phys_gib"] < th["warn_avail_gib"]
+                high_np = st["nonpaged_gib"] >= th["warn_nonpaged_gib"]
+                high_commit = st["commit_pct"] >= th["warn_commit_pct"]
+                high_shared = st["gpu_shared_gib"] >= th["warn_shared_gib"]
+                if low_ram or high_np or high_commit or high_shared:
+                    if hasattr(svc, "_vision_idle_down"):
+                        svc._vision_idle_down(force=True)
+                    now = time.monotonic()
+                    if (now - last_warn) >= 60.0:
+                        last_warn = now
+                        print(
+                            f"[strata] WARNING: Windows memory guard: avail={st['avail_phys_gib']:.2f}/"
+                            f"{st['total_phys_gib']:.1f} GiB, gpu_shared={st['gpu_shared_gib']:.2f} GiB, "
+                            f"commit={st['commit_pct']:.1f}% ({st['commit_free_gib']:.1f} GiB free), "
+                            f"nonpaged={st['nonpaged_gib']:.2f} GiB",
+                            flush=True,
+                        )
+            except Exception:                            # noqa: BLE001 - best-effort monitor
+                pass
+
+    t = threading.Thread(target=loop, name="strata-win-mem-watchdog", daemon=True)
+    t.start()
+    return t

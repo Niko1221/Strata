@@ -198,5 +198,17 @@ class PleTable(unittest.TestCase):
             self.assertIs(C.args_with_budget(locked, ram=ram), locked)
 
 
+class WindowsPinnedSlack(unittest.TestCase):
+    def test_non_windows_has_zero_pinned_slack_and_windows_scales_with_pin_cap(self):
+        self.assertEqual(C.windows_pinned_slack_mib({}, platform="linux"), 0.0)
+        self.assertEqual(C.windows_pinned_slack_mib({"STRATA_ARENA_PIN_GIB": "none"}, platform="win32"), 0.0)
+        self.assertEqual(C.windows_pinned_slack_mib({"STRATA_ARENA_PIN_GIB": "1"}, platform="win32"), 1536.0)
+        self.assertEqual(C.windows_pinned_slack_mib({}, platform="win32"), 5120.0)
+        with_pin = C.budget_mib(64 * GIB, 48 * GIB, 24 * GIB,
+                                extra_slack_mib=C.windows_pinned_slack_mib({}, platform="win32"))
+        without_pin = C.budget_mib(64 * GIB, 48 * GIB, 24 * GIB, extra_slack_mib=0.0)
+        self.assertTrue(with_pin is None or with_pin < without_pin)
+
+
 if __name__ == "__main__":
     unittest.main()
