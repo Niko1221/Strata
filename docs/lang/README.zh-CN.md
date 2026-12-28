@@ -176,6 +176,12 @@ SQ-20 适合 24 GiB 显卡，SQ-15 适合 16 GiB，SQ-10 适合 12 GiB。最低 
 
 安装应用，选择模型，就可以开始聊天。每个系统只有一个安装程序。首次启动时，应用会下载适合你显卡的引擎。[安装程序帮助](../INSTALL.md#the-app)。
 
+**Windows (WinGet):**
+
+```powershell
+winget install Niko1221.Strata
+```
+
 <sub>文件: `Strata-0.2.44-windows-x64-setup.exe` · `Strata-0.2.44-linux-x86_64.AppImage` · `Strata-0.2.44-macos-arm64.dmg`</sub>
 
 <p align="center">

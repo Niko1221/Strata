@@ -179,6 +179,12 @@ Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-me
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
+**Windows (WinGet):**
+
+```powershell
+winget install Niko1221.Strata
+```
+
 <sub>Files: `Strata-0.2.44-windows-x64-setup.exe` · `Strata-0.2.44-linux-x86_64.AppImage` · `Strata-0.2.44-macos-arm64.dmg`</sub>
 
 <p align="center">

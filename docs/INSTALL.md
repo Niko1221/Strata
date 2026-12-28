@@ -8,7 +8,7 @@ install does not need a source checkout or a startup `.bat` file.
 
 | I want | Do this |
 | --- | --- |
-| A window with chat | Download the installer from the [latest release](https://github.com/Niko1221/Strata/releases/latest) ([steps](#the-app)) |
+| A window with chat | Run `winget install Niko1221.Strata` on Windows, or download the installer from the [latest release](https://github.com/Niko1221/Strata/releases/latest) ([steps](#the-app)) |
 | The terminal, or my coding tool | Run the one-line install, then `strata launch` ([steps](#the-terminal)) |
 
 [Requirements](#what-you-need) · [Desktop app](#the-app) · [Terminal](#the-terminal) ·
@@ -34,6 +34,17 @@ older NVIDIA cards use CUDA 12. AMD and Intel requirements are in their guides. 
 hardware drivers. Models and updates need an internet connection to download.
 
 ## The app
+
+**Windows (WinGet — recommended):**
+
+```powershell
+winget install Niko1221.Strata
+```
+
+WinGet verifies the installer's SHA-256 hash against Microsoft's package repository and installs Strata without browser
+SmartScreen prompts. Update later with `winget upgrade Niko1221.Strata` or inside the app.
+
+**Direct installers (Windows, Linux, Mac):**
 
 1. Open the [latest release](https://github.com/Niko1221/Strata/releases/latest).
 2. Download the one installer for your system. There is one per system, not one per graphics card:
@@ -105,7 +116,8 @@ restart it. A restart interrupts current answers. See [all launch options](TERMI
 
 ## Updating
 
-**Desktop app:** open Settings and find the update controls, check for updates, and use the offered app or engine update.
+**Desktop app:** open Settings and find the update controls, check for updates, and use the offered app or engine update
+(on Windows with WinGet, you can also run `winget upgrade Niko1221.Strata`).
 Unload running models before replacing the engine. Your model files and settings are kept.
 
 **Terminal:**
