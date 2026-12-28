@@ -3016,6 +3016,8 @@ struct Model::Impl {
                     err = "--dspark-gpu " + std::to_string(o.dspark_gpu) + ": that card is a peer tier's expert card (--gpu-mode peer)";
                     return false;
                 }
+            // (the drafter's card is appended to the model's own list; in peer mode it stays out of the trunk's layers,
+            // which the main card and the peer tier hold)
             ids.push_back(o.dspark_gpu);
             dspark_dev = (int) ids.size() - 1;
         }
@@ -3402,7 +3404,7 @@ struct Model::Impl {
             const Dev& dd = devs[(size_t) dspark_dev];
             avail_dg = std::max(0.0, (double) dd.free0 - (double) per_dev_fixed - 400.0 * (1 << 20) - dbytes - chunk_b - ring_b);
         }
-        const bool dg_in_split = dspark_dev >= 0 && avail_dg > 0.0;
+        const bool dg_in_split = dspark_dev >= 0 && avail_dg > 0.0 && o.gpu_mode != "peer";
         const int n_split = n_main_groups + (dg_in_split ? 1 : 0);
         if (dg_in_split) {
             avail[(size_t) n_main_groups] = avail_dg;
