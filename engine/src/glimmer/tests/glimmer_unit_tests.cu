@@ -4933,6 +4933,114 @@ static void test_gather_embed_superblock() {
 
 } // namespace
 
+static void test_split_s1_rs_parity() {
+    constexpr int n_head = 32, n_kv = 2, head_dim = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    struct Case { int T, pos0, sw_win, kv_cap, splits; };
+    const Case cases[] = {
+        {1,  37,   0, 256,  8},  // T=1 tail, non-multiple of 16
+        {2,  13,   0, 256, 32},  // empty splits (splits > n_pos_tile)
+        {5,  67,   0, 256,  8},  // odd T, linear global
+        {8, 263, 128, 256, 16},  // SWA ring wraparound (pos0 > kv_cap)
+        {16, 290, 128, 256, 32}, // full verify width + SWA ring wraparound
+    };
+
+    std::mt19937 rng(0x12a5717u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    for (const Case& c : cases) {
+        std::vector<float> h_q(static_cast<size_t>(c.T) * n_head * head_dim);
+        std::vector<float> h_pf_k(static_cast<size_t>(c.pos0) * n_kv * head_dim);
+        std::vector<float> h_pf_v(static_cast<size_t>(c.pos0) * n_kv * head_dim);
+        std::vector<float> h_k(static_cast<size_t>(c.T) * n_kv * head_dim);
+        std::vector<float> h_v(static_cast<size_t>(c.T) * n_kv * head_dim);
+        std::vector<float> h_qn(head_dim, 1.0f), h_kn(head_dim, 1.0f);
+        for (float& x : h_q) x = dist(rng);
+        for (float& x : h_pf_k) x = dist(rng);
+        for (float& x : h_pf_v) x = dist(rng);
+        for (float& x : h_k) x = dist(rng);
+        for (float& x : h_v) x = dist(rng);
+
+        DeviceBuf<float> d_q(h_q.size()), d_pf_k(h_pf_k.size()), d_pf_v(h_pf_v.size());
+        DeviceBuf<float> d_k(h_k.size()), d_v(h_v.size()), d_qn(head_dim), d_kn(head_dim);
+        DeviceBuf<float> d_po(static_cast<size_t>(c.T) * n_head * c.splits * head_dim);
+        DeviceBuf<float> d_pm(static_cast<size_t>(c.T) * n_head * c.splits);
+        DeviceBuf<float> d_pl(static_cast<size_t>(c.T) * n_head * c.splits);
+        DeviceBuf<float> d_ref(static_cast<size_t>(c.T) * n_head * head_dim);
+        DeviceBuf<float> d_rs(static_cast<size_t>(c.T) * n_head * head_dim);
+        DeviceBuf<int> d_pos(1);
+        d_q.upload(h_q); d_pf_k.upload(h_pf_k); d_pf_v.upload(h_pf_v);
+        d_k.upload(h_k); d_v.upload(h_v); d_qn.upload(h_qn); d_kn.upload(h_kn);
+        const int zero_pos = 0;
+        const dim3 g1(static_cast<unsigned>(n_kv), static_cast<unsigned>((c.T + 1) / 2), static_cast<unsigned>(c.splits));
+        const dim3 g2(static_cast<unsigned>(n_head), static_cast<unsigned>(c.T));
+
+        auto verify_close = [&](const std::vector<float>& a, const std::vector<float>& b, const char* tag) {
+            double max_abs = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                CHECK_TRUE(std::isfinite(b[i]), std::string(tag) + " non-finite output");
+                max_abs = std::max(max_abs, std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
+            }
+            CHECK_TRUE(max_abs < 5e-5, std::string(tag) + " max_abs=" + std::to_string(max_abs));
+        };
+
+        // Q8_0 parity
+        {
+            const size_t kv_bytes = static_cast<size_t>(c.kv_cap) * kern::kv8_stride(n_kv, head_dim);
+            DeviceBuf<int8_t> ck(kv_bytes), cv(kv_bytes);
+            ck.zero(); cv.zero();
+            d_pos.upload(&zero_pos, 1);
+            kern::k_qk_norm_rope_kv8<<<dim3(n_kv, c.pos0), head_dim / 2>>>(
+                nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, c.kv_cap);
+            d_pos.upload(&c.pos0, 1);
+            kern::k_qk_norm_rope_kv8<<<dim3(n_head + n_kv, c.T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr, n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, c.kv_cap);
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_ref.poison_nan();
+            kern::k_gqa_attention_q8_split_s1<2, false><<<g1, 256>>>(
+                d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, c.T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, c.splits);
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(d_po.ptr, d_pm.ptr, d_pl.ptr, d_ref.ptr, n_head, head_dim, c.splits);
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_rs.poison_nan();
+            kern::k_gqa_attention_q8_split_s1_rs<false><<<g1, 256>>>(
+                d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, c.T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, c.splits);
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(d_po.ptr, d_pm.ptr, d_pl.ptr, d_rs.ptr, n_head, head_dim, c.splits);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            verify_close(d_ref.download(), d_rs.download(), "q8_split_s1_rs");
+        }
+        // FP16 parity
+        {
+            const size_t kv_elems = static_cast<size_t>(c.kv_cap) * n_kv * head_dim;
+            DeviceBuf<__half> ck(kv_elems), cv(kv_elems);
+            ck.zero(); cv.zero();
+            d_q.upload(h_q); d_k.upload(h_k);
+            d_pos.upload(&zero_pos, 1);
+            kern::k_qk_norm_rope_kv<<<dim3(n_kv, c.pos0), head_dim / 2>>>(
+                nullptr, d_pf_k.ptr, d_pf_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr, c.kv_cap, n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, c.kv_cap);
+            d_pos.upload(&c.pos0, 1);
+            kern::k_qk_norm_rope_kv<<<dim3(n_head + n_kv, c.T), head_dim / 2>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_qn.ptr, d_kn.ptr,
+                ck.ptr, cv.ptr, d_pos.ptr, c.kv_cap, n_head, n_kv, head_dim, 1e-5f, 500000.0f, true, c.kv_cap);
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_ref.poison_nan();
+            kern::k_gqa_attention_fp16_split_s1<2, false><<<g1, 256>>>(
+                d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, c.T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, c.splits);
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(d_po.ptr, d_pm.ptr, d_pl.ptr, d_ref.ptr, n_head, head_dim, c.splits);
+            d_po.poison_nan(); d_pm.poison_nan(); d_pl.poison_nan(); d_rs.poison_nan();
+            kern::k_gqa_attention_fp16_split_s1_rs<false><<<g1, 256>>>(
+                d_q.ptr, ck.ptr, cv.ptr, d_po.ptr, d_pm.ptr, d_pl.ptr,
+                d_pos.ptr, c.T, n_head, n_kv, head_dim, c.sw_win, c.kv_cap, true, scale, c.splits);
+            kern::k_gqa_attention_q8_split_s2<<<g2, 128>>>(d_po.ptr, d_pm.ptr, d_pl.ptr, d_rs.ptr, n_head, head_dim, c.splits);
+            GLIMMER_CUDA_CHECK(cudaDeviceSynchronize());
+            verify_close(d_ref.download(), d_rs.download(), "fp16_split_s1_rs");
+        }
+    }
+    std::printf("[PASS] test_split_s1_rs_parity (Q8_0 + FP16, T=1/2/5/8/16, empty splits + SWA wraparound)\n");
+}
+
 int main(int argc, char** argv) {
     std::string filter;
     for (int i = 1; i < argc; ++i) {
@@ -4985,6 +5093,7 @@ int main(int argc, char** argv) {
         run_if("test_iq_repack_r4", [&]() { test_iq_repack_r4(prop); });
         run_if("test_q4k_gm_zero_ulp", [&]() { test_q4k_gm_zero_ulp(prop); });
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
+        run_if("test_split_s1_rs_parity", [&]() { test_split_s1_rs_parity(); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
 

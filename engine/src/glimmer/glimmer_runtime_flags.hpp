@@ -288,6 +288,7 @@ struct GlimmerRuntimeFlags {
     int q4k_group_repack_override = -1;   // GLIMMER_Q4K_GROUP_REPACK (-1=auto, 0=off, 1=on)
     bool kvq_tc_split = false;            // GLIMMER_KVQ_TC_SPLIT
     int kvq_tc_split_override = -1;       // GLIMMER_KVQ_TC_SPLIT (-1=auto, 0=off, 1=on)
+    bool kv_split_rs = false;             // GLIMMER_KV_SPLIT_RS (opt-in reduce-scatter + tile-softmax Split-KV)
     bool sm86_int8_prefill = false;       // GLIMMER_SM86_INT8_PREFILL
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
@@ -426,6 +427,7 @@ struct GlimmerRuntimeFlags {
         f.q4k_group_repack = (f.q4k_group_repack_override == 1);
         f.kvq_tc_split_override = parse_env_tristate(lookup("GLIMMER_KVQ_TC_SPLIT"));
         f.kvq_tc_split = (f.kvq_tc_split_override == 1);
+        f.kv_split_rs = parse_env_bool(lookup("GLIMMER_KV_SPLIT_RS"), false);
         f.sm86_int8_prefill = parse_env_bool(lookup("GLIMMER_SM86_INT8_PREFILL"), false);
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
