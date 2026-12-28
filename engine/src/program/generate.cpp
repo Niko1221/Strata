@@ -162,6 +162,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_direct_slot.hpp"
+#include "strata/program/warmup_thread.hpp"
 #include "strata/core/reference_placement.hpp"
 #include "strata/program/batch_read.hpp"
 #include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
@@ -3518,10 +3519,6 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
                  kExperts, kTok, (long long) nl, n_workers[0], a, n_workers[1], p, kBlocks, take_p ? "p-cores" : "all");
     return take_p ? cpu::PoolAffinity::PCores : cpu::PoolAffinity::All;
 }
-
-// HIP: the thread that warms hipBLAS's libraries while the expert arena loads (see warm_gemm_libraries); joined at exit.
-std::thread g_warm_thr;
-struct WarmJoin { ~WarmJoin() { if (g_warm_thr.joinable()) g_warm_thr.join(); } } g_warm_join;
 
 /// The ceiling of the CPU/PCIe miss share the auto rules use (PcieAuto, its start value and the later stages of a layer split) and the pool factor k
 /// of the rule (strata/core/pcie_share_rule.hpp).  0.2.10.1 defaults on a discrete card: ceiling 0.95 and k falling with the pool rate (2 workers
@@ -11335,6 +11332,7 @@ int main(int argc, char** argv) {
     // note in `pinned.cu`.
     strata::core::FileExpertSource src;
     bool io_pf_by_default = false;   // the Linux file-tier defaults turned io prefetch on (no STRATA_IO_PREFETCH given)
+    strata::program::warmup::Join warm_join;   // an early `return 1` below must not leave the warm-up thread inside cuBLAS while exit() tears it down
     {   // the card, and whether this build has code for it (a binary built for other GPUs fails at its first kernel
         // otherwise, after the whole expert arena has loaded) - before the arena starts loading
         int dev = 0;
@@ -11358,7 +11356,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
         if (named) strata::prefill::warm_gemm_libraries(dev);
 #else
-        if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+        if (named) strata::program::warmup::start([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #endif
         // (RDNA4's matrix-core prompt attention is the default since 148-amd: the engine says so once, at its first prompt;
         // STRATA_HIP_WMMA=0 turns it off.)
@@ -11427,11 +11425,11 @@ int main(int argc, char** argv) {
             if (strata::core::rtx30_sync_gemm_warmup_on(dev)) {
                 strata::prefill::warm_gemm_libraries(dev);
             } else {
-                g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+                strata::program::warmup::start([dev] { strata::prefill::warm_gemm_libraries(dev); });
             }
         }
 #else  // not STRATA_RTX30_CUDA: the base text
-        if (named) g_warm_thr = std::thread([dev] { strata::prefill::warm_gemm_libraries(dev); });
+        if (named) strata::program::warmup::start([dev] { strata::prefill::warm_gemm_libraries(dev); });
 #endif  // STRATA_RTX30_CUDA
 #endif
 #endif
@@ -12031,7 +12029,7 @@ int main(int argc, char** argv) {
     bool pf_alias_nb_ring_set = false;
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
-        if (g_warm_thr.joinable()) g_warm_thr.join();
+        strata::program::warmup::join();
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
         if (free_b == 0 && o.prefill_head_alias) {

@@ -16,7 +16,7 @@
 //      with zero first-use TTFT penalty.
 //   2. Synchronous cuBLAS GEMM warm-up before expert-arena cudaHostRegister (STRATA_RTX30_SYNC_WARM, default on
 //      when STRATA_RTX30_Q4 is active on validated sm_86):
-//      Running warm_gemm_libraries() concurrently on g_warm_thr while cudaHostRegister pins the 20 GiB arena
+//      Running warm_gemm_libraries() concurrently on the warm-up thread while cudaHostRegister pins the 20 GiB arena
 //      contends on the CUDA driver lock, stretching warm_gemm_libraries from ~0.2 s to 9.3-19.6 s and inflating
 //      process-to-ready by 5-15 s. Running it synchronously right before cudaHostRegister eliminates the stall.
 #pragma once
