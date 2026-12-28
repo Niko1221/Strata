@@ -24,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if defined(_WIN32)
@@ -123,6 +124,45 @@ inline int read_cgroup_cpu_quota() {
     return 0;
 }
 
+inline std::vector<int> detect_physical_cpu_ids() {
+    std::vector<int> cpu_ids;
+#if defined(__linux__)
+    // Pick the first allowed, online logical CPU per unique (package, die, core)
+    // so worker pinning spreads across distinct physical cores instead of colliding
+    // on SMT siblings or targeting CPUs disallowed by taskset / cgroup cpusets.
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool have_affinity = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    std::vector<std::tuple<int, int, int>> cores;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (have_affinity && !CPU_ISSET(cpu, &allowed)) continue;
+        const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+        std::ifstream fonline(base + "/online");
+        if (fonline) {
+            int online = 1;
+            if ((fonline >> online) && online == 0) continue;
+        }
+        std::ifstream fpkg(base + "/topology/physical_package_id");
+        std::ifstream fcore(base + "/topology/core_id");
+        if (!fpkg || !fcore) continue;
+        int pkg = 0, cid = 0;
+        if (!((fpkg >> pkg) && (fcore >> cid))) continue;
+        int die = 0;
+        std::ifstream fdie(base + "/topology/die_id");
+        if (fdie) {
+            int parsed_die = 0;
+            if (fdie >> parsed_die) die = parsed_die;
+        }
+        const auto key = std::make_tuple(pkg, die, cid);
+        if (std::find(cores.begin(), cores.end(), key) == cores.end()) {
+            cores.push_back(key);
+            cpu_ids.push_back(cpu);
+        }
+    }
+#endif
+    return cpu_ids;
+}
+
 inline int detect_physical_cores() {
 #if defined(_WIN32)
     DWORD len = 0;
@@ -145,25 +185,8 @@ inline int detect_physical_cores() {
         }
     }
 #elif defined(__linux__)
-    // Count unique (physical_package_id, core_id) pairs under /sys/devices/system/cpu/cpu*/topology.
-    std::vector<std::pair<int, int>> cores;
-    for (int cpu = 0; cpu < 1024; ++cpu) {
-        std::string pkg_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
-                               "/topology/physical_package_id";
-        std::string core_path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
-                                "/topology/core_id";
-        std::ifstream fpkg(pkg_path);
-        std::ifstream fcore(core_path);
-        if (!fpkg || !fcore) continue;
-        int pkg = 0, cid = 0;
-        if ((fpkg >> pkg) && (fcore >> cid)) {
-            auto key = std::make_pair(pkg, cid);
-            if (std::find(cores.begin(), cores.end(), key) == cores.end()) {
-                cores.push_back(key);
-            }
-        }
-    }
-    if (!cores.empty()) return static_cast<int>(cores.size());
+    const auto ids = detect_physical_cpu_ids();
+    if (!ids.empty()) return static_cast<int>(ids.size());
 #endif
     unsigned hw = std::thread::hardware_concurrency();
     return hw > 0 ? static_cast<int>(hw) : 1;
@@ -301,6 +324,9 @@ public:
             n_workers_ = 1;
             return;
         }
+        if (pin_threads_) {
+            phys_cpu_ids_ = host_pool_detail::detect_physical_cpu_ids();
+        }
         // Spawn (n_workers_ - 1) background workers; caller participates as worker 0.
         workers_.reserve(static_cast<size_t>(n_workers_ - 1));
         for (int i = 1; i < n_workers_; ++i) {
@@ -422,8 +448,16 @@ public:
 private:
     void worker_loop(int worker_id) {
         if (pin_threads_) {
-            // Offset by 1 so core 0 remains available for GPU submission thread.
-            host_pool_detail::pin_current_thread(worker_id);
+            // Pin each background worker to a distinct physical core (leaving phys_cpu_ids_[0]
+            // available for the caller / GPU submission thread). Oversubscribed workers beyond
+            // the physical core list stay unpinned instead of wrapping back onto core 0.
+            if (!phys_cpu_ids_.empty()) {
+                if (static_cast<size_t>(worker_id) < phys_cpu_ids_.size()) {
+                    host_pool_detail::pin_current_thread(phys_cpu_ids_[static_cast<size_t>(worker_id)]);
+                }
+            } else {
+                host_pool_detail::pin_current_thread(worker_id);
+            }
         }
         uint64_t seen_seq = 0;
         while (true) {
@@ -456,6 +490,7 @@ private:
     int n_workers_ = 1;
     bool pin_threads_ = true;
     int spin_iters_ = 4096;
+    std::vector<int> phys_cpu_ids_;
 
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> job_seq_{0};

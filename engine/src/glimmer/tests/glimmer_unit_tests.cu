@@ -4931,6 +4931,107 @@ static void test_gather_embed_superblock() {
     std::printf("[PASS] test_gather_embed_superblock (Q2_K, Q4_K, Q6_K, IQ3_XXS)\n");
 }
 
+static void test_host_pool_physical_pinning() {
+#if defined(__linux__)
+    const auto phys = strata::glimmer::host_pool_detail::detect_physical_cpu_ids();
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    const bool have_affinity = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    const int allowed_count = have_affinity ? CPU_COUNT(&allowed) : 0;
+
+    if (!phys.empty()) {
+        CHECK_EQ(strata::glimmer::host_pool_detail::detect_physical_cores(),
+                 static_cast<int>(phys.size()),
+                 "detect_physical_cores matches detect_physical_cpu_ids size");
+        std::vector<std::tuple<int, int, int>> seen_cores;
+        for (int cpu : phys) {
+            CHECK_TRUE(cpu >= 0 && cpu < CPU_SETSIZE, "detected CPU in CPU_SETSIZE range");
+            if (have_affinity) {
+                CHECK_TRUE(CPU_ISSET(cpu, &allowed), "detected CPU is in sched_getaffinity mask");
+            }
+            const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
+            std::ifstream fpkg(base + "/topology/physical_package_id");
+            std::ifstream fcore(base + "/topology/core_id");
+            int pkg = 0, cid = 0, die = 0;
+            CHECK_TRUE(static_cast<bool>(fpkg >> pkg) && static_cast<bool>(fcore >> cid),
+                       "sysfs topology readable for detected CPU");
+            std::ifstream fdie(base + "/topology/die_id");
+            if (fdie) {
+                int parsed_die = 0;
+                if (fdie >> parsed_die) die = parsed_die;
+            }
+            const auto key = std::make_tuple(pkg, die, cid);
+            CHECK_TRUE(std::find(seen_cores.begin(), seen_cores.end(), key) == seen_cores.end(),
+                       "detected physical CPU IDs must map to distinct physical cores");
+            seen_cores.push_back(key);
+        }
+
+        if (phys.size() >= 2) {
+            const int n = static_cast<int>(phys.size());
+            std::vector<int> pinned_cpu(static_cast<size_t>(n), -1);
+            std::vector<int> mask_count(static_cast<size_t>(n), -1);
+            strata::glimmer::HostFfnPool pool(n, /*pin_threads=*/true);
+            strata::glimmer::HostJobTag tag{};
+            CHECK_TRUE(pool.dispatch(tag, [&](int wid, int /*nw*/) {
+                if (wid == 0) return;
+                cpu_set_t cur;
+                CPU_ZERO(&cur);
+                if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0) {
+                    mask_count[static_cast<size_t>(wid)] = CPU_COUNT(&cur);
+                    for (int c = 0; c < CPU_SETSIZE; ++c) {
+                        if (CPU_ISSET(c, &cur)) {
+                            pinned_cpu[static_cast<size_t>(wid)] = c;
+                            break;
+                        }
+                    }
+                }
+            }), "HostFfnPool dispatch succeeds");
+            for (int wid = 1; wid < n; ++wid) {
+                CHECK_EQ(mask_count[static_cast<size_t>(wid)], 1, "worker pinned to single CPU");
+                CHECK_EQ(pinned_cpu[static_cast<size_t>(wid)], phys[static_cast<size_t>(wid)],
+                         "worker pinned to distinct physical core");
+            }
+
+            // Oversubscribed worker (worker_id >= phys.size()) must not wrap back onto phys[0].
+            if (allowed_count > 1) {
+                const int n_over = n + 1;
+                int extra_mask_count = -1;
+                int extra_first_cpu = -1;
+                strata::glimmer::HostFfnPool over_pool(n_over, /*pin_threads=*/true);
+                CHECK_TRUE(over_pool.dispatch(tag, [&](int wid, int /*nw*/) {
+                    if (wid != n) return;
+                    cpu_set_t cur;
+                    CPU_ZERO(&cur);
+                    if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0) {
+                        extra_mask_count = CPU_COUNT(&cur);
+                        for (int c = 0; c < CPU_SETSIZE; ++c) {
+                            if (CPU_ISSET(c, &cur)) {
+                                extra_first_cpu = c;
+                                break;
+                            }
+                        }
+                    }
+                }), "oversubscribed HostFfnPool dispatch succeeds");
+                CHECK_TRUE(!(extra_mask_count == 1 && extra_first_cpu == phys[0]),
+                           "oversubscribed worker must not wrap onto phys_cpu_ids_[0]");
+                CHECK_EQ(extra_mask_count, allowed_count,
+                         "oversubscribed worker retains inherited affinity mask");
+            }
+        }
+    }
+    std::printf("[PASS] test_host_pool_physical_pinning (phys_cores=%zu)\n", phys.size());
+#else
+    strata::glimmer::HostFfnPool pool(2, /*pin_threads=*/true);
+    int seen = 0;
+    strata::glimmer::HostJobTag tag{};
+    CHECK_TRUE(pool.dispatch(tag, [&](int wid, int /*nw*/) {
+        if (wid == 0) seen = 1;
+    }), "HostFfnPool dispatch succeeds");
+    CHECK_EQ(seen, 1, "HostFfnPool caller ran");
+    std::printf("[PASS] test_host_pool_physical_pinning (non-linux)\n");
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4965,6 +5066,7 @@ int main(int argc, char** argv) {
             ++ran;
             fn();
         };
+        run_if("test_host_pool_physical_pinning", [&]() { test_host_pool_physical_pinning(); });
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });
