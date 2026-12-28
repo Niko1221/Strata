@@ -3,6 +3,7 @@
 // planning/clamping, and SWA/DFlash rollback prefix reuse (#11186, #10996).
 
 #include "glimmer_protocol.hpp"
+#include "hip/glimmer_hip_prefix.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -26,6 +27,28 @@ void check(bool cond, const char* msg, int line) {
 }
 
 #define CHECK(c, m) check((c), (m), __LINE__)
+
+void test_hip_prefill_resume() {
+    using hip_prefix::resume;
+    using hip_prefix::next_chunk;
+    CHECK(resume(1601, 1601, 1617, 2048) == 1552, "leave a wide prompt tail");
+    CHECK(resume(101, 101, 200, 2048) == 100, "align sliding attention queries");
+    CHECK(resume(63, 64, 100, 2048) == 0, "short cached prompt must be replayed");
+    CHECK(resume(63, 160, 64, 2048) == 0, "short new prompt must be replayed");
+    CHECK(resume(770, 258, 787, 2048) == 256, "exclude generated rows");
+    CHECK(resume(2048, 2048, 2049, 2048) == 2048, "whole chunks remain reusable");
+    CHECK(resume(2047, 2047, 2049, 2048) == 1980, "partial chunk before a short final chunk");
+    CHECK(next_chunk(1980, 2049, 2048) == 68, "finish the first chunk");
+    CHECK(next_chunk(2048, 2049, 2048) == 1, "preserve final chunk size");
+    CHECK(resume(79, 79, 80, 64) == 64, "small chunk cap");
+
+    const std::vector<int32_t> ids(3000, 1);
+    const auto clamp = [](int m) { return hip_prefix::resume(m, 3000, 3000, 2048); };
+    CHECK(match_target_prefix_ids(ids, ids, true, nullptr, 2048, 4096, 920) == 2999,
+          "unclamped prefix still inside sliding window");
+    CHECK(match_target_prefix_ids(ids, ids, true, clamp, 2048, 4096, 920) == 0,
+          "rewind past oldest retained key must miss");
+}
 
 void test_byield_command() {
     CHECK(is_byield_command("BYIELD"), "bare BYIELD recognized");
@@ -200,6 +223,7 @@ void test_dflash_rollback_and_swa_ring_policy() {
 } // namespace
 
 int main() {
+    test_hip_prefill_resume();
     test_byield_command();
     test_image_hash_and_bf16();
     test_multimodal_plan_and_prefix_reuse();

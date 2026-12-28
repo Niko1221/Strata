@@ -10,6 +10,7 @@
 #endif
 
 #include "glimmer_hip_compat.hpp"
+#include "glimmer_hip_prefix.hpp"
 #include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
@@ -23,6 +24,7 @@
 #include "../glimmer_kv_pool.hpp"
 #include "../glimmer_planner.hpp"
 #include "../glimmer_protocol.hpp"
+#include "../glimmer_runtime_flags.hpp"
 #include "../glimmer_suffix.hpp"
 #include "../glimmer_vision.hpp"
 #include "../nc_image_ids.hpp"
@@ -789,6 +791,9 @@ struct GlimmerEngine::Impl {
 
     // Solo prompt prefix cache state
     std::vector<int32_t> cached_prompt;
+    // Off by default. A consistent prompt read can cost extra work after a long decode.
+    const bool match_prefill = parse_env_bool(std::getenv("GLIMMER_HIP_MATCH_PREFILL"), false);
+    int cached_prefill_tokens = 0;
     int kv_valid_end = 0;
     bool kv_corrupted = false;
 
@@ -854,6 +859,7 @@ struct GlimmerEngine::Impl {
 
     void invalidate_cache() {
         cached_prompt.clear();
+        cached_prefill_tokens = 0;
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
@@ -5061,9 +5067,20 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
+    const int chunk_cap = impl_->solo_prefill_chunk_cap();
+    const bool align = impl_->match_prefill && pos0_override < 0 && !cache_prefix_override &&
+                       !impl_->paged_batch_active && impl_->model.num_gpus == 1 &&
+                       !impl_->has_cpu_ffn && impl_->ws[0].has_wmma;
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
-        cached = match_cached_prefix(prompt_ids, true);
+        if (align) {
+            // Clamp before the SWA validity check. Moving back may require evicted keys.
+            cached = match_cached_prefix(prompt_ids, true, [&](int matched) {
+                return hip_prefix::resume(matched, impl_->cached_prefill_tokens, n_prompt, chunk_cap);
+            });
+        } else {
+            cached = match_cached_prefix(prompt_ids, true);
+        }
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
@@ -5106,9 +5123,11 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
         : 0;
 
-    const int chunk_cap = impl_->solo_prefill_chunk_cap();
-    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
-        const int chunk = std::min(chunk_cap, n_prompt - off);
+    // cached_prompt can grow during decode. Only reuse rows produced by prompt prefill.
+    impl_->cached_prefill_tokens = align ? n_prompt : 0;
+    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; ) {
+        const int chunk = align ? hip_prefix::next_chunk(off, n_prompt, chunk_cap)
+                                : std::min(chunk_cap, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);
         const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);
         if (use_dflash && !need_taps) {
@@ -5168,6 +5187,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
         }
 #endif
+        off += chunk;
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
     if (use_dflash) {
