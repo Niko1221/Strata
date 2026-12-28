@@ -1,6 +1,6 @@
-import { useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { boardCards, boardNeedCount, sameRequest, waitingCards, type BoardCard } from './board';
-import { boardSource, refreshApprovals } from './board-source';
+import { boardSource, refreshApprovals, refreshLoops } from './board-source';
 import { answerChatTool, getState, liveChatIds, loopChatIds, useStore } from './store';
 
 export function useTaskSnapshot() {
@@ -12,7 +12,7 @@ export function useBoardNeed(): number {
   const shared = useTaskSnapshot();
   const sessions = useStore(s => s.sessions), live = useStore(s => s.liveChats);
   return useMemo(
-    () => boardNeedCount({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, now: Date.now() }),
+    () => boardNeedCount({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, goals: shared.goals, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [shared, sessions, live],
   );
@@ -22,11 +22,14 @@ export function useBoard() {
   const shared = useTaskSnapshot();
   const sessions = useStore(s => s.sessions), activeSession = useStore(s => s.activeSession), live = useStore(s => s.liveChats);
   const board = useMemo(
-    () => boardCards({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), pending: shared.pending, activeSession, now: Date.now() }),
+    () => boardCards({ tasks: shared.tasks, sessions, liveChats: liveChatIds(), loopChats: loopChatIds(), lockedLoops: shared.lockedLoops, pending: shared.pending, goals: shared.goals, activeSession, now: Date.now() }),
     // `live` (how many chats are mid-turn) changes whenever a turn starts or ends; the shared snapshot changes by object identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [shared, sessions, activeSession, live],
   );
+  // A loop that just started in another window would be shown as closed until the next look at the locks.
+  const unknown = sessions.filter(s => s.loop?.state === 'running' && !shared.lockedLoops.includes(s.id) && !loopChatIds().includes(s.id)).map(s => s.id).join();
+  useEffect(() => { if (unknown) void refreshLoops(); }, [unknown]);
   return { board, ...shared };
 }
 

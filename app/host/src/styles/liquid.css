@@ -1993,7 +1993,6 @@ button.composer-att__btn:hover {
 .plan {
   border-color: var(--st-card-edge);
 }
-.st-card__head,
 .summary-list > div,
 .st-table th,
 .st-table td {
@@ -2689,10 +2688,6 @@ body {
 .chat-toolbar__conversation h1 {
   font-weight: 700;
   letter-spacing: -0.018em;
-  color: var(--st-ink);
-}
-.st-card__head h3 {
-  letter-spacing: -0.015em;
   color: var(--st-ink);
 }
 /* 5. Chat Turn Fidelity, Markdown Rhythm & 60fps Streaming Animations */

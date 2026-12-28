@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
+import { inWords } from '../lib/app-lines';
 import { repairSession } from '../lib/session-repair';
 import { recoverChatCopy, reviewChat, useStore } from '../lib/store';
 import type { Session } from '../lib/types';
@@ -23,7 +24,7 @@ function Preview({ label, chat }: { label: string; chat: Session }) {
   // Plain text only. Old versions must never run tools or load embedded media.
   return <section><strong>{label}</strong>
     <p>{chat.title} · {tr('{0} messages', [chat.messages.length])}</p>
-    <div ref={preview} tabIndex={0} role="region" aria-label={label}>{chat.messages.slice(-6).map(m =>
+    <div ref={preview} tabIndex={0} role="region" aria-label={label}>{chat.messages.slice(-6).map(inWords).map(m =>
       <p key={m.id}><b>{tr(m.role === 'user' ? 'You' : 'Assistant')}</b>{m.content.slice(0, 360)}{m.content.length > 360 ? '…' : ''}</p>)}</div>
   </section>;
 }

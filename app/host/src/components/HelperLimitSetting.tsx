@@ -30,6 +30,6 @@ export function HelperLimitSetting() {
   return <span className="stack">
     <Select disabled={saving} ariaLabel={tr("Helper time limit")} value={value} options={[{ value: 'off', label: 'Off' }, { value: '30', label: '30 minutes' }, { value: '60', label: '1 hour' }, { value: '120', label: '2 hours' }]} onChange={v => void save(v)}/>
     {saving && <span className="xs muted" role="status">{tr('Saving…')}</span>}
-    {problem ? <span className="xs" role="alert">{problem}</span> : null}
+    {problem ? <span className="xs" role="alert">{tr(problem)}</span> : null}
   </span>;
 }

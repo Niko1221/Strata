@@ -304,5 +304,7 @@
   "chatRecovery12": "Impossible de confirmer le changement de modèle",
   "chatRecovery13": "Vérifiez le modèle sélectionné et réessayez.",
   "chatRecovery14": "Strata ne peut pas écrire dans le dossier des discussions. Vérifiez les autorisations et copiez vos discussions non enregistrées.",
-  "chatRecovery15": "Les dernières modifications sont uniquement dans cette fenêtre. Copiez vos discussions non enregistrées pendant que Strata réessaie."
+  "chatRecovery15": "Les dernières modifications sont uniquement dans cette fenêtre. Copiez vos discussions non enregistrées pendant que Strata réessaie.",
+  "guic14b": "Cette compétence a été modifiée dans une autre fenêtre. Copiez votre texte, fermez ceci et rouvrez la compétence pour voir la version la plus récente.",
+  "tskStopped1": "Encore en cours à la fin de la tâche, donc arrêté : {0}"
 }

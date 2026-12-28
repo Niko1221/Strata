@@ -280,7 +280,7 @@ export function MonitorCaches({ data }: { data: MonitorState }) {
                 <span>{tr(labels[server.state] ?? server.state)}</span>
               </div>
               <p className="small muted">{[server.transport, server.info?.name, server.info?.version].filter(Boolean).join(' · ')}</p>
-              {server.error && <p className="inline-error">{server.error}</p>}
+              {server.error && <p className="inline-error">{tr(server.error)}</p>}
               {!!server.tools?.length && (
                 <details>
                   <summary>

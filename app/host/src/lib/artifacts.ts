@@ -3,14 +3,6 @@ export interface PreviewArtifact { id: string; kind: 'website' | 'markdown' | 'p
   version?: string;
   /** When this copy was read or made (ms): a message's copy never replaces a later one (lib/preview-merge.ts). */
   at?: number; }
-export const PREVIEW_EXAMPLES: PreviewArtifact[] = [
-  { id:'sample-website', kind:'website', title:'Fieldnotes — website', url:'/examples/fieldnotes.html', demo:true },
-  { id:'sample-markdown', kind:'markdown', title:'project-brief.md', url:'/examples/project-brief.md', demo:true },
-  { id:'sample-image', kind:'image', title:'fieldnotes-cover.svg', url:'/examples/fieldnotes-cover.svg', demo:true },
-  { id:'sample-code', kind:'code', title:'note-card.ts', url:'/examples/note-card.ts', demo:true },
-  { id:'sample-table', kind:'table', title:'release-plan.csv', url:'/examples/release-plan.csv', demo:true },
-  { id:'sample-pdf', kind:'pdf', title:'project-brief.pdf', url:'/examples/project-brief.pdf', demo:true },
-];
 export function safePreviewUrl(value: string) {
   try { const u = new URL(value, location.origin); return ['http:','https:','blob:'].includes(u.protocol) ? u.href : null; }
   catch { return null; }

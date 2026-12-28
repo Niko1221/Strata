@@ -167,7 +167,7 @@ export function AppUpdateReview() {
           {release && <a href={release} target="_blank" rel="noreferrer">{tr('Open release page')} <Icon name="link" size={14}/></a>}
         </details>
       </>}
-      {error && <p className="inline-error" role="alert">{error}</p>}
+      {error && <p className="inline-error" role="alert">{tr(error)}</p>}
     </div>
   </Dialog>;
 }

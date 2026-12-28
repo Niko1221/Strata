@@ -110,5 +110,7 @@
  "fl109": "Compact · fits 32 GB VRAM",
  "fl110": "Recommended · 26.2 GiB, fits 32 GB VRAM easily",
  "fl111": "INT8 (Q8_0) with SWA ring cache uses < 1.0 GB at 128K context.",
- "fl112": "FP16 with SWA ring cache uses 1.7 GB at 128K context."
+ "fl112": "FP16 with SWA ring cache uses 1.7 GB at 128K context.",
+ "resfile1": "File deleted",
+ "resfile2": "{0} files deleted"
 }

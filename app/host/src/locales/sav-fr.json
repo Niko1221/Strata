@@ -59,5 +59,8 @@
  "sav58": "Exportez cette feuille en CSV. Les formules et les autres feuilles seront exclues.",
  "sav59": "{0} en aperçu uniquement",
  "sav60": "Liens web",
- "sav61": "{0} ouverts sur {1}"
+ "sav61": "{0} ouverts sur {1}",
+ "savLoop1": "La boucle de cette conversation tourne dans une autre fenêtre",
+ "savLoop2": "Ouvrez cette conversation dans cette autre fenêtre et tapez-y /loop stop.",
+ "savLoop3": "En cours dans une autre fenêtre"
 }

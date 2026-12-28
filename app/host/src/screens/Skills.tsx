@@ -353,7 +353,7 @@ function SkillEditor({ editor, onReview, onClose, onAdded }: {
     if (skill && !dirty) return onClose();
     await run(async () => {
       if (skill) {
-        await editSkill(skill.id, patch);
+        await editSkill(skill, patch);
         pushToast('success', tr('Saved'), draft.name.trim());
         onClose();
         return;

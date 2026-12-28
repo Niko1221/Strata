@@ -3,7 +3,7 @@ import { tr } from '../lib/i18n';
 import { formatTurnElapsed } from '../lib/live-status';
 import { splitTaskOutput } from '../lib/task-handover';
 import {
-  blockedReason, hasTaskResult, outcomeLabel, permissionLabel, scheduleText,
+  blockedReason, hasTaskResult, outcomeLabel, permissionLabel, scheduleText, stoppedLine,
   taskAnswer, taskFiles, taskOutcome, when, type TaskOutcome,
 } from '../lib/task-outcome';
 import type { Task } from '../lib/tasks';
@@ -41,7 +41,7 @@ function RunNote({ task, outcome }: { task: Task; outcome: TaskOutcome }) {
     const reason = task.error?.trim();
     return <aside className="task-detail__note">
       {reason && reason.length <= 220 && !reason.includes('\n')
-        ? <p dir="auto">{reason}</p>
+        ? <p dir="auto">{tr(reason)}</p>
         : <p>{tr('The task couldn’t finish. Check Details before trying again.')}</p>}
     </aside>;
   }
@@ -79,6 +79,7 @@ export function TaskDetail({ task }: { task: Task }) {
     </div>
 
     <RunNote task={task} outcome={outcome}/>
+    {stoppedLine(task) && <p dir="auto">{stoppedLine(task)}</p>}
     {found ? <section className="task-detail__result">
       <header><h3>{answerLabel}</h3>
         <CopyBtn text={found} label={answerLabel} title={tr('Copy result for {0}', [task.title])} size={17}/>

@@ -49,6 +49,6 @@ export function PromptCacheSpreadSetting() {
       disabled={!state || pending}
       onClick={() => void toggle()}
     />
-    {error ? <span className="xs inline-error" role="alert">{error}</span> : null}
+    {error ? <span className="xs inline-error" role="alert">{tr(error)}</span> : null}
   </span>;
 }

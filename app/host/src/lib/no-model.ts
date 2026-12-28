@@ -3,8 +3,9 @@ import type { RemoteReadiness } from './composer-model';
 
 // A failed poll retains the last instance so Monitor can show its last reading.
 // The retained status alone does not establish that it can accept a new request.
-export function instanceReady(i: { status: string; phase?: string }) {
-  return i.status === 'ready' && i.phase !== 'unavailable' && i.phase !== 'error';
+// A held model takes one: its server answers with the reason, or starts the engine again when its time is over.
+export function instanceReady(i: { status: string; phase?: string; held?: boolean }) {
+  return i.status === 'ready' && (i.phase !== 'unavailable' || !!i.held) && i.phase !== 'error';
 }
 
 /** Match resolveInstance on the host. A different ready instance is not a fallback for an explicit default. */

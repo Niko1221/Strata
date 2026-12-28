@@ -23,6 +23,8 @@ export interface Task {
   lastMode?: 'plan' | 'manual' | 'bypass' | null;
   /** The files the last run made or changed (name, full path). */
   files?: { name: string; path: string }[];
+  /** Commands of the last run that still ran when it finished: they were ended with it. */
+  stoppedCommands?: string[];
   /** When the last run ended, and one plain sentence of its answer (the board's card line). */
   finishedAt?: string | null;
   lastLine?: string | null;

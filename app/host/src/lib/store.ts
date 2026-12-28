@@ -7,29 +7,30 @@ import { DEFAULT_CONTENT_FS, DEFAULT_UI_SCALE, SIZE_DEFAULTS_VERSION, savedSizes
 import { TRANSPARENCY_CHOSEN_KEY, effectiveTransparency, isLinuxDesktop } from './linux-glass';
 import { detectLanguage } from './language-detect';
 import { HIDE_FAILED_TOOLS_BY_DEFAULT } from './features';
-import { parkedReady, validWhileBusy, type WhileBusy } from './while-busy';
+import { leadsFiles, parkedReady, validWhileBusy, type WhileBusy } from './while-busy';
 import { validReplyWidth, type ReplyWidth } from './reply-width';
 import { repairSession } from './session-repair';
 import { addToQuotes, takeQuoteSources, type Quote } from './quotes';
 import { readAsk, type AgentAnswer, type AgentAsk } from './agent-ask';
 import { chatFailure, plainFailureText } from './plain-errors';
-import { showcaseMessages, SHOWCASE_AGENTS } from './chat-showcase';
+import { SHOWCASE_AGENTS } from './chat-showcase';
 import { settleAgents, updateAgent } from './agents';
 import { LOOP_USAGE, parseLoop, type LoopCommand } from './loop';
-import { LoopScheduler } from './loop-runner';
+import { LoopScheduler, type LoopFiles } from './loop-runner';
+import { lockLoop, lockedLoops } from './loop-locks';
 import { applyStatusFrame, clearStatus, statusOf } from './live-status';
 import { replyOutcome } from '../../server/reply-outcome.mjs';
 import { isProgressiveActivityUpdate } from './work-log';
-import { approvalNeeded, questionAsked, workFinished } from './attention';
-import { applyGoalFrame } from './goal';
+import { approvalNeeded, questionAsked, showNotice, windowInFront, workFinished } from './attention';
+import { applyGoalFrame, goalNotice, goalOf, loadGoal } from './goal';
 import { tidyAnswer } from './answer-text';
+import { inWords, modelWords, readLines, sayLines, type AppLine } from './app-lines';
 import { appendText, mergeDeliverable, readDeliverable, readGroup, readSkills, upsertGroup } from './deliverables';
-import { applyPlanFrame, applyQueueFrame, planApprove, planNotStarted, planOf, queueMessage } from './plan';
+import { applyPlanFrame, applyQueueFrame, loadPlan, loadQueue, planApprove, planDrafts, planNotStarted, planOf, queueMessage } from './plan';
 import { forkFields, isForkJob, TIME_SKIP_DURATION, timeSkipPrompt, timeSkipTabId, withTimeSkipResult, type TimeSkipFile, type TimeSkipJob, type TimeSkipRun, type TimeSkipVersion } from './time-skip';
-import { PREVIEW_EXAMPLES, type PreviewArtifact } from './artifacts';
+import type { PreviewArtifact } from './artifacts';
 import { lifecyclePolicy } from './lifecycle';
 import { newestServingState } from './serving-state';
-import { planDrafts } from './plan';
 import { clearDraftFiles, restoreMessageFiles } from './draft-files';
 import { nextBranchTitle } from './branch-title';
 export { nextBranchTitle } from './branch-title';
@@ -37,36 +38,32 @@ import { visiblePrompt } from './chat-visible';
 import { hasNewDraft } from './composer-draft';
 import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, retainChatPhotos, takeChatPhotos, deleteStoredChatPhotos, dropChatPhotoQueue } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
-import { applyNativeEvent, nativeState, refreshNative } from './native';
+import { applyNativeEvent, nativeAction, nativeState, refreshNative } from './native';
 import { pictureStatus } from './pictures';
-import { noModelNotice } from './no-model';
+import { chatInstance, noModelNotice } from './no-model';
 import { remoteReadiness } from './composer-model';
 import { observeRemote, resetRemoteHealth } from './remote-health';
 import { taskHandoverMessage, taskHandoverTitle, chatHandoverMessage, chatHandoverTitle } from './task-handover';
 import type { Task } from './tasks';
+import { stoppedLine } from './task-outcome';
 import { postWithFolderFallback } from './folder-pick';
 import { copyChatFolder, folderCopied, effectiveFolder } from './chat-folder';
 import { endPreviewDeferral } from './recovery';
 import { hydrateInitialUiResume, readUiResume, saveUiResumeSnapshot, syncDraftToResume } from './ui-resume';
-import { applyBrowserViewEvent, closeBrowserSession, forgetBrowserView, hasActiveBrowserView } from './browser-view';
+import { applyBrowserViewEvent, askBrowserViews, closeBrowserSession, forgetBrowserView, hasActiveBrowserView } from './browser-view';
 import { mcpToolsPatch } from './mcp-tools-switch';
 import { createSessionWriter, exportSessions, purgeMigratedBrowserSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type SaveResult, type FailureReason, type StorageLike } from './session-persist';
 import { createHttpTransport, hydrateChats, libraryRow, keepLastMomentCopy, WINDOW_ID } from './chat-sync';
 import { copyText } from './clipboard';
 import { catalogLoaded, loadCatalog, setTranslationLanguage, tr, validLanguage, type Language } from './i18n';
-/**
- * Strata app store.
- *
- * A single immutable state object + a tiny subscribe/emit pair, consumed through
- * useSyncExternalStore. Data comes from the engine host over /api; live updates
- * arrive on the event stream. No state library, no dependencies.
- */
+/** One immutable state object and a subscribe/emit pair. Data comes from the host over /api, live updates on the event stream. */
 import { useSyncExternalStore } from 'react';
 import { api, ApiError, onEvent, streamPost, type StreamEvent } from './client';
 import type {
   Workspace,
   ChatMessage,
   ToolCall,
+  CardEnd,
   EngineConfig,
   Hardware,
   ModelLibrary,
@@ -79,6 +76,7 @@ import type {
   MonitorState,
   ServingState,
   Session,
+  SessionAgent,
   WaitingInput,
   ChatMode,
   SetupState,
@@ -95,13 +93,12 @@ export interface Toast {
   title: string;
   body?: string;
   leaving?: boolean;
-  /** A button under the text. A toast with one stays until it is dismissed. */
+  /** Such a toast stays until it is dismissed, unless `temporary`. */
   action?: { label: string; run: () => void; temporary?: boolean };
 }
 
-export interface AppState {
-  language: Language;
-  fontFamily: string;
+export interface AppState extends Omit<Prefs, 'sizeDefaults' | 'hideFailedTools'> {
+  hideFailedTools: boolean;
   configDraft: string | null;
   navOpen: boolean;
   ready: boolean;
@@ -111,44 +108,6 @@ export interface AppState {
   chatVersions: string[];
   reviewChatId: string | null;
   connection: 'connecting' | 'live' | 'offline';
-  theme: 'dark' | 'light' | 'system';
-  contrast: 'standard' | 'increased';
-  rail: boolean;
-  /** Distraction-free reading: chrome recedes, the transcript narrows. */
-  focus: boolean;
-  /** Conversation prose size in px, 10–22. Does not touch the UI chrome. */
-  contentFontSize: number;
-  density: 'comfortable' | 'compact';
-  /** How wide the text of an answer may run (#5066). */
-  replyWidth: ReplyWidth;
-  motion: 'system' | 'full' | 'reduced';
-  /** Translucent materials, or flat surfaces for anyone who prefers them. */
-  transparency: 'translucent' | 'opaque';
-  /** Chrome scale, independent of the conversation's reading size. */
-  uiScale: number;
-  /** Price of one kWh for the Monitor's cost line (0 = not set) and the currency the person picked instead of the detected one ('' = automatic) (#3628). */
-  electricityPrice: number;
-  electricityCurrency: string;
-  /** Opt-in: a short sound when a task finishes (#3586). */
-  doneSound: boolean;
-  /** Opt-in: a desktop notification when Manual mode waits for an approval (#3477). */
-  approvalNotify: boolean;
-  /** #5993: a message that quotes two or more passages numbers them and names who wrote each (off by default). */
-  numberQuotes: boolean;
-  /** #7184: tool calls that failed are not drawn in the conversation (Settings > General > Hide failed steps). Starts at features.ts HIDE_FAILED_TOOLS_BY_DEFAULT. */
-  hideFailedTools: boolean;
-  /** Opt-in: quietly check once per day on startup for a newer Strata release. */
-  autoUpdateCheck: boolean;
-  lastAutoUpdateCheckAt: number;
-  /** Opt-in: replace the provisional first-message chat title with a short LLM-generated title. */
-  autoChatTitle: boolean;
-  /** What Enter does while an answer is being written: wait, send after, or interrupt (#4783). */
-  whileBusy: WhileBusy;
-  /** What a new conversation starts with (Settings → General): mode, reasoning effort, thinking limit. */
-  chatDefaults: ChatDefaults;
-  /** Governs anonymous usage reporting. Nothing is sent in this build; the
-   *  choice is recorded so a version that does offer it starts from it. */
-  shareTelemetry: boolean;
   paletteOpen: boolean;
   shortcutsOpen: boolean;
   settingsSection: 'General' | 'Appearance' | 'Chat' | 'Models' | 'Context and memory' | 'Tools' | 'Storage' | 'Engine' | 'About' | 'Updates';
@@ -170,29 +129,24 @@ export interface AppState {
   files: WorkspaceFile[];
   workspacePath: string;
   workspaces: Workspace[];
-  /** Id of the workspace the file tree is scoped to. */
   activeWorkspace: string | null;
-  /** These sheets only open on request. Never infer them from host setup metadata. */
+  /** Opened by the person only, never because of what the host says of its setup. */
   modelHelpOpen: boolean;
   engineReviewOpen: boolean;
   sessions: Session[];
   activeSession: string | null;
   openingChat: string | null;
   streaming: boolean;
-  /** Messages the person sent while an answer was being written, waiting to go when it ends (Send after, Interrupt), by chat (#4783). */
+  /** Messages that wait for the end of an answer, by chat. */
   parked: Record<string, WaitingInput[]>;
-  /** The passages quoted into the message being written, by chat, in the order they were quoted (#4785). */
+  /** Passages quoted into the message being written, by chat. */
   quotes: Record<string, Quote[]>;
-  /** The questions the agent asked the person and is waiting for, by chat (#4244). */
+  /** Questions of the agent that wait, by chat. */
   agentAsks: Record<string, AgentAsk[]>;
-  /** Chats with a turn in flight. `streaming` is about the open chat; this is about all of them. */
+  /** All chats with a turn; `streaming` is about the open one. */
   liveChats: number;
   toasts: Toast[];
-  /** Files the model has been granted read access to, and when. */
-  touchedPaths: Record<string, string>;
-  /** The last action that failed, kept until it is retried or dismissed.
-   *  A toast disappears after five seconds; a failure the reader has not dealt
-   *  with should not. */
+  /** Until it is retried or dismissed: a toast is gone after five seconds. */
   actionError: { message: string; label: string; retry: () => void } | null;
   busy: Record<string, boolean>;
   /** Set while the host cannot write some chats (disk full, no permission); null when every chat is saved (#5192).
@@ -205,62 +159,62 @@ export interface AppState {
   /** The chat files the host has a name for but cannot read (a hand-edited file, a truncated one, a format from a later release) (#5421).
    *  They are not chats: nothing is in memory for them. The sidebar lists them so the person can delete one. */
   damagedChats: string[];
-  /** Chats saved by a newer Strata: listed with a note to update Strata, never offered for deletion (#5421 review). */
+  /** Saved by a newer Strata: listed with a note to update, never offered for deletion. */
   newerChats: string[];
 }
 
 const PREFS_KEY = 'strata.prefs.v2';
-/** What the model has been allowed to read, kept across restarts. */
-const TOUCHED_KEY = 'strata.touched.v1';
-/** Kept one release so downgrading does not lose the theme and sidebar state. */
+/** Written by the first releases: theme and rail only. */
 const PREFS_KEY_V1 = 'strata.prefs.v1';
 
 const CONTENT_FS_MIN = 10;
 const CONTENT_FS_MAX = 22;
 
 export interface Prefs {
-  /** Which default sizes this save was made with (see SIZE_DEFAULTS_VERSION). */
+  /** SIZE_DEFAULTS_VERSION of this save. */
   sizeDefaults?: number;
   language: Language;
   fontFamily: string;
   theme: 'dark' | 'light' | 'system';
   contrast: 'standard' | 'increased';
   rail: boolean;
+  /** For reading: chrome recedes, the transcript narrows. */
   focus: boolean;
+  /** Prose of the conversation in px, without the chrome. */
   contentFontSize: number;
   density: 'comfortable' | 'compact';
-  /** How wide the text of an answer may run (#5066). */
   replyWidth: ReplyWidth;
   motion: 'system' | 'full' | 'reduced';
   transparency: 'translucent' | 'opaque';
+  /** Scale of the chrome. */
   uiScale: number;
+  /** Price of one kWh (0 = not set), and a currency picked instead of the detected one ('' = automatic). */
   electricityPrice: number;
   electricityCurrency: string;
+  /** Opt-in: a sound when a task ends. */
   doneSound: boolean;
+  /** Opt-in: a notification when something waits for the person. */
   approvalNotify: boolean;
+  /** Two or more quoted passages are numbered and say who wrote them. */
   numberQuotes: boolean;
-  /** #7184: only stored once the person has chosen; until then the default (features.ts) applies, so changing that default reaches everyone who never touched it. */
+  /** Saved from the first choice on: until then the default (features.ts) applies, also when it changes. */
   hideFailedTools?: boolean;
-  autoUpdateCheck?: boolean;
-  lastAutoUpdateCheckAt?: number;
-  autoChatTitle?: boolean;
-  /** What Enter does while an answer is being written: wait, send after, or interrupt (#4783). */
+  /** Opt-in: once a day, at the start. */
+  autoUpdateCheck: boolean;
+  lastAutoUpdateCheckAt: number;
+  /** Opt-in: a title by the model instead of the first words. */
+  autoChatTitle: boolean;
+  /** What Enter does while an answer is being written. */
   whileBusy: WhileBusy;
-  /** What a new conversation starts with: its mode, reasoning effort and thinking limit. */
   chatDefaults: ChatDefaults;
-  /** Governs anonymous usage reporting. Nothing is sent in this build; the
-   *  choice is recorded so a version that does offer it starts from it. */
-  shareTelemetry: boolean;
 }
 
-/** What a new conversation starts with, before the person changes it in that chat's own composer.
- *  These are the values a chat with no preference falls back to today, so leaving them untouched
- *  keeps a new chat exactly as it was. */
+/** For a new conversation, until the person changes it in its composer. */
 export interface ChatDefaults {
   mode: ChatMode;
-  /** The reasoning effort name the composer shows ('Off' … 'Max'). */
+  /** One of CHAT_EFFORT_CHOICES. */
   thinking: string;
-  /** The most tokens one reply may spend thinking; 0 = no limit. */
+  /** Tokens for one reply; 0 = no limit. */
   thinkingBudget: number;
 }
 
@@ -270,14 +224,14 @@ export const CHAT_BUDGET_CHOICES: number[] = [0, 2048, 8192, 32768];
 
 export const CHAT_DEFAULTS: ChatDefaults = { mode: 'manual', thinking: 'Medium', thinkingBudget: 0 };
 
-/** Keep only what the composer can actually offer: a hand-edited or older stored value must not leave a chat showing a choice that does nothing. */
+/** Only what the composer can offer: any other stored value would show a choice that does nothing. */
 function validChatDefaults(value: unknown): ChatDefaults {
   const raw = (value ?? {}) as Partial<ChatDefaults>;
-  const thinking = typeof raw.thinking === 'string' && CHAT_EFFORT_CHOICES.includes(raw.thinking) ? raw.thinking : CHAT_DEFAULTS.thinking;
+  const budget = Number(raw.thinkingBudget);
   return {
     mode: CHAT_MODE_CHOICES.includes(raw.mode as ChatMode) ? raw.mode as ChatMode : CHAT_DEFAULTS.mode,
-    thinking,
-    thinkingBudget: CHAT_BUDGET_CHOICES.includes(Number(raw.thinkingBudget)) ? Number(raw.thinkingBudget) : CHAT_DEFAULTS.thinkingBudget,
+    thinking: CHAT_EFFORT_CHOICES.includes(raw.thinking as string) ? raw.thinking as string : CHAT_DEFAULTS.thinking,
+    thinkingBudget: CHAT_BUDGET_CHOICES.includes(budget) ? budget : CHAT_DEFAULTS.thinkingBudget,
   };
 }
 
@@ -304,14 +258,28 @@ const PREFS_DEFAULTS: Prefs = {
   autoChatTitle: false,
   whileBusy: 'wait',
   chatDefaults: CHAT_DEFAULTS,
-  shareTelemetry: false,
 };
 
+const chatOf = (id: string | null | undefined) => state.sessions.find(s => s.id === id);
+const rowOf = (id: string, messageId: string) => chatOf(id)?.messages.find(m => m.id === messageId);
+const messageOf = (error: unknown) => error instanceof Error ? error.message : undefined;
+export const errorText = (error: unknown) => messageOf(error) ?? String(error);
+export const plainError = (error: unknown) => plainFailureText(errorText(error)).message;
+/** A timer that does not hold up the end of a test. */
+function later(ms: number, run: () => void) { const timer = setTimeout(run, ms); (timer as unknown as { unref?: () => void }).unref?.(); }
+/** An empty list takes the chat out. */
+function withList<T>(all: Record<string, T[]>, id: string, list: T[]) {
+  const next = { ...all };
+  if (list.length) next[id] = list; else delete next[id];
+  return next;
+}
+
+const isoNow = () => new Date().toISOString();
 function uid(prefix = 'id'): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
 }
 
-/** localStorage, looked up at each call (it may not exist when this file is loaded outside a browser). */
+/** Looked up at each call: there may be no localStorage when this file is loaded. */
 const browserStorage: StorageLike = {
   getItem: key => localStorage.getItem(key),
   setItem: (key, value) => localStorage.setItem(key, value),
@@ -319,27 +287,21 @@ const browserStorage: StorageLike = {
   key: index => localStorage.key(index),
   get length() { return localStorage.length; },
 };
-/** A chat as the page works with it: a reply that was streaming when the page went away is marked interrupted, not left running. */
+/** A reply that was streaming when the page went away is marked interrupted. */
 function fixSession(raw: Session): Session {
-  const session = repairSession(raw);   // a damaged or older chat file must never take the page down (missing date, title, message text)
+  const session = repairSession(raw);   // a damaged or older file must never take the page down
   return {
     ...session,
     ...(session.showcase && !session.showcaseAgentStates ? {agents:SHOWCASE_AGENTS,showcaseAgentStates:true}:{}),
-    ...(!session.showcase && session.agents ? { agents: settleAgents(session.agents) } : {}),
     messages: (session.messages ?? []).map(message => message.streaming ? {
       ...message,
       streaming: false,
-      interrupted: true,
-      error: message.error ?? 'Response interrupted. Ask again to retry; the partial answer is kept.',
+      ...(message.stopAsked ? { stopped: true } : { interrupted: true, error: message.error ?? 'Response interrupted. Ask again to retry; the partial answer is kept.' }),
     } : message),
   };
 }
 
-/**
- * The chats shown before the host has answered. Once the browser's chats were handed to the host (the flag) the host's files are the only
- * truth and the page starts empty until it has read them (the boot screen is up until then); before that, and when the host cannot be
- * asked, the browser's old copy is shown. It is only ever read.
- */
+/** Before the host has answered: none once the browser's chats were handed to the host, else the browser's old copy, which is only ever read. */
 function loadSessions(): Session[] {
   try {
     if (browserStorage.getItem(HOST_FLAG_KEY) === '1') return [];
@@ -349,11 +311,6 @@ function loadSessions(): Session[] {
   }
 }
 
-/**
- * v2 adds focus, reading size, density and the motion override. A v1 blob (only
- * theme and rail) is read as-is and upgraded on the next write, so the first run
- * after this change keeps the user's theme instead of resetting it.
- */
 function loadPrefs(): Prefs {
   for (const key of [PREFS_KEY, PREFS_KEY_V1]) {
     try {
@@ -367,8 +324,8 @@ function loadPrefs(): Prefs {
         fontFamily: typeof parsed.fontFamily === 'string' ? parsed.fontFamily.slice(0,128).replace(/[\x00-\x1f]/g,'') : '',
         ...savedSizes(parsed, CONTENT_FS_MIN, CONTENT_FS_MAX),
         sizeDefaults: SIZE_DEFAULTS_VERSION,
-        electricityPrice: Number.isFinite(Number(parsed.electricityPrice)) && Number(parsed.electricityPrice) > 0 && Number(parsed.electricityPrice) < 1000 ? Number(parsed.electricityPrice) : 0,
-        electricityCurrency: typeof parsed.electricityCurrency === 'string' && /^[A-Za-z]{3}$/.test(parsed.electricityCurrency) ? parsed.electricityCurrency.toUpperCase() : '',
+        electricityPrice: validPrice(Number(parsed.electricityPrice)),
+        electricityCurrency: currencyCode(parsed.electricityCurrency),
         doneSound: parsed.doneSound === true,
         approvalNotify: parsed.approvalNotify === true,
         numberQuotes: parsed.numberQuotes === true,
@@ -382,32 +339,31 @@ function loadPrefs(): Prefs {
         transparency: linuxTransparency(parsed.transparency === 'opaque' ? 'opaque' : 'translucent'),
       };
     } catch {
-      /* fall through to the next key */
+      /* the next key */
     }
   }
-  // Nothing saved: a first start. It opens in the language of the computer; a choice made on the first screen is saved like any other.
+  // A first start opens in the language of the computer.
   const tags = typeof navigator === 'undefined' ? [] : navigator.languages?.length ? navigator.languages : [navigator.language];
   return { ...PREFS_DEFAULTS, language: detectLanguage(tags) ?? 'en', transparency: linuxTransparency(PREFS_DEFAULTS.transparency) };
 }
+const validPrice = (price: number) => price > 0 && price < 1000 ? price : 0;
+const currencyCode = (code: unknown) => typeof code === 'string' && /^[A-Za-z]{3}$/.test(code) ? code.toUpperCase() : '';
 
-/** Linux: the glass blur is off until the person chooses Translucent (linux-glass.ts, #7670). */
+/** Linux: the glass blur is off until the person chooses Translucent (linux-glass.ts). */
 function linuxTransparency(saved: 'translucent' | 'opaque'): 'translucent' | 'opaque' {
   try { return effectiveTransparency(saved, isLinuxDesktop(typeof navigator === 'undefined' ? '' : navigator.userAgent), localStorage.getItem(TRANSPARENCY_CHOSEN_KEY) === '1'); }
   catch { return saved; }
 }
 
 const prefs = loadPrefs();
-/** #7184: whether the person has chosen "Hide failed steps" (then it is saved); else the default applies and is not saved. */
-let hideFailedToolsChosen = typeof prefs.hideFailedTools === 'boolean';
-// Use the saved language for the very first render, before host bootstrap (main.tsx waits for its strings before it draws).
+// For the very first draw, before the host answers (main.tsx waits for the strings).
 void setTranslationLanguage(prefs.language);
 
-/** The last approval question a notification was shown for, so one question is announced once. */
+/** So that each approval question is announced once. */
 let lastApprovalNotice = '';
 
 let state: AppState = {
-  language: prefs.language,
-  fontFamily: prefs.fontFamily,
+  ...prefs,
   configDraft: (() => { try { return sessionStorage.getItem('strata.config-draft.v1'); } catch { return null; } })(),
   navOpen: false,
   ready: false,
@@ -417,31 +373,10 @@ let state: AppState = {
   chatVersions: [],
   reviewChatId: null,
   connection: 'connecting',
-  shareTelemetry: prefs.shareTelemetry,
-  theme: prefs.theme,
-  contrast: prefs.contrast,
-  rail: prefs.rail,
-  focus: prefs.focus,
-  contentFontSize: prefs.contentFontSize,
-  density: prefs.density,
-  replyWidth: prefs.replyWidth,
-  motion: prefs.motion,
-  transparency: prefs.transparency,
-  uiScale: prefs.uiScale,
-  electricityPrice: prefs.electricityPrice,
-  electricityCurrency: prefs.electricityCurrency,
-  doneSound: prefs.doneSound,
-  approvalNotify: prefs.approvalNotify,
-  numberQuotes: prefs.numberQuotes,
   hideFailedTools: prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT,
-  autoUpdateCheck: prefs.autoUpdateCheck === true,
-  lastAutoUpdateCheckAt: prefs.lastAutoUpdateCheckAt ?? 0,
-  autoChatTitle: prefs.autoChatTitle === true,
-  whileBusy: prefs.whileBusy,
   parked: {},
   quotes: {},
   agentAsks: {},
-  chatDefaults: prefs.chatDefaults,
   paletteOpen: false,
   shortcutsOpen: false,
   settingsSection: 'General',
@@ -451,7 +386,6 @@ let state: AppState = {
   runtime: null,
   providers: null,
   providersLoading: false,
-  /** The open chat's API model, or null for the local model (the default for every chat). */
   remoteModel: null,
   engine: null,
   serving: null,
@@ -477,27 +411,32 @@ let state: AppState = {
   streaming: false,
   liveChats: 0,
   toasts: [],
-  touchedPaths: (() => {
-    try {
-      return JSON.parse(localStorage.getItem(TOUCHED_KEY) ?? '{}') as Record<string, string>;
-    } catch {
-      return {};
-    }
-  })(),
   actionError: null,
   busy: {},
 };
 
 const listeners = new Set<() => void>();
 
-/** Chats with a turn in flight: the abort handle, and whether the host is running it as an agent turn. */
+/** `agent`: the host runs it as an agent turn. */
 interface LiveTurn {
   abort: AbortController; agent: boolean; requestId?: string; follower?: boolean;
-  context?: string; suspended?: boolean; stopping?: boolean; uncertain?: boolean; modeChanging?: boolean;
+  context?: string; stopping?: boolean; uncertain?: boolean; modeChanging?: boolean; stopAnswer?: Promise<void>;
+  /** A Time-skip run that another window started: that one may be open and save it. */
+  looks?: boolean;
   pendingQuestionAt?: number;
   releaseWakes?: (reply?: ChatMessage) => void;
 }
 const liveTurns = new Map<string, LiveTurn>();
+/** The newest word about the mode of a chat, with its number. `open`: a pick made here that waits for the host; `words`: the toast that says so. `host`: what the host named last. */
+interface ModeTalk { n: number; open: boolean; mode?: ChatMode; host?: ChatMode; words?: string }
+const modeTalks = new Map<string, ModeTalk>();
+const modeTalk = (id: string) => modeTalks.get(id) ?? modeTalks.set(id, { n: 0, open: false }).get(id)!;
+/** Such a toast stays until each chat that waits behind it has its answer. */
+const waitsBehind = (toast: string) => [...modeTalks.values()].some(t => t.words === toast);
+/** A pick is sent again after `again`, then longer each time up to `most`; the person is told after `warn`. */
+export const modeWaits = { again: 1000, most: 15_000, warn: 1000 };
+/** Another window waits this long (and up to a third more) for the owner's copy of a cut answer before it saves its own. */
+export const cutAnswer = { waitMs: 45_000 };
 
 function set(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)) {
   const before = state.activeSession;
@@ -505,11 +444,11 @@ function set(patch: Partial<AppState> | ((s: AppState) => Partial<AppState>)) {
   state = { ...state, ...next, ...('activeSession' in next ? { openingChat: null } : {}) };
   // Opening another chat shows that chat's model choice and whether that chat is mid-turn.
   if (state.activeSession !== before) {
-    // Returning to a conversation is never permission to send its drafts.
-    const leaving = before && liveTurns.get(before);
-    if (leaving) leaving.suspended = true;
-    const chosen = state.sessions.find(s => s.id === state.activeSession)?.preferences?.remoteModel ?? null;
-    state = { ...state, remoteModel: 'remoteModel' in next ? state.remoteModel : chosen, streaming: !!state.activeSession && liveTurns.has(state.activeSession) };
+    // Coming back to a chat is no permission to send its drafts. What the host gave back is no draft: it goes on waiting for the end of the reply.
+    const parked = before && state.parked[before] ? withList(state.parked, before, state.parked[before].filter(m => !isDraft(m.id))) : state.parked;
+    // With no chat open (the open one went to Trash) the model in use stays for the next chat.
+    const chosen = state.activeSession ? chatOf(state.activeSession)?.preferences?.remoteModel ?? null : state.remoteModel;
+    state = { ...state, parked, remoteModel: 'remoteModel' in next ? state.remoteModel : chosen, streaming: !!state.activeSession && liveTurns.has(state.activeSession) };
   }
   for (const l of listeners) l();
 }
@@ -528,27 +467,24 @@ export function setConfigDraft(configDraft: string | null) {
   try {
     if (configDraft === null) sessionStorage.removeItem('strata.config-draft.v1');
     else sessionStorage.setItem('strata.config-draft.v1', configDraft);
-  } catch { /* Keep the session draft even when browser storage is unavailable. */ }
+  } catch { /* the draft is still in the state */ }
 }
 
 export function setNavOpen(navOpen: boolean) { set({ navOpen }); }
 export function setSettingsSection(settingsSection: AppState['settingsSection']) { set({ settingsSection }); }
 
-/** Choose the open chat's model: an API model, or null for the local one. Other chats keep theirs. */
+/** For the open chat; null: the local model. */
 export function selectRemoteModel(remoteModel: RemoteModelSelection | null) {
   if (state.streaming) return;
   if (remoteModel && !state.providers?.connections.some(c => c.id === remoteModel.connectionId && c.models.some(m => m.id === remoteModel.modelId))) return;
   set({ remoteModel });
   const id = state.activeSession;
   if (id) patchSession(id, s => ({ ...s, preferences: { ...s.preferences, remoteModel } }));
-  try { localStorage.removeItem('strata.remote-model.v1'); } catch { /* The old global choice is retired. */ }
+  try { localStorage.removeItem('strata.remote-model.v1'); } catch { /* the old choice for all chats */ }
 }
-function applyProviders(providers: ModelProviders) {
-  // A chat whose API model was removed keeps its choice: the next send says the model is gone, rather
-  // than quietly answering from the local model.
-  set({ providers });
-}
-/** A slow initial read or retry must not replace a later edit or live event. */
+/** A chat whose API model was removed keeps its choice: the next send says that it is gone, and the local model does not answer quietly. */
+function applyProviders(providers: ModelProviders) { set({ providers }); }
+/** An answer that comes late must not replace a later edit or event. */
 export async function refreshModelProviders() {
   if (state.providersLoading) return;
   const previous = state.providers;
@@ -557,9 +493,8 @@ export async function refreshModelProviders() {
     const snapshot = await getWithRetry<ModelProviders>('/api/model-providers');
     if (state.providers === previous && Array.isArray(snapshot?.catalog) && Array.isArray(snapshot.connections) &&
         snapshot.connections.every(c => Array.isArray(c?.models))) applyProviders(snapshot);
-  } catch {
-    // Keep an existing list. The connections view offers Retry if no read has succeeded.
-  } finally { set({ providersLoading: false }); }
+  } catch { /* the list stays; the connections view offers Retry */ }
+  finally { set({ providersLoading: false }); }
 }
 export async function saveModelConnection(draft: ModelConnectionDraft) {
   applyProviders(await api.post<ModelProviders>('/api/model-providers', draft));
@@ -573,7 +508,7 @@ function libraryResponse(data: ModelLibrary): ModelLibrary {
   return data;
 }
 
-/** A manual retry fills a stopped stream. A newer event always wins the race. */
+/** By hand, when the stream stopped. A newer event always wins the race. */
 export async function refreshMonitor(read: () => Promise<MonitorState>) {
   const previous = state.monitor;
   const monitor = await read();
@@ -583,7 +518,7 @@ export async function refreshMonitor(read: () => Promise<MonitorState>) {
 export function lifecycleStatus(s = state) {
   return lifecyclePolicy({ connected: s.connection === 'live', streaming: !!s.streaming || s.liveChats > 0, stats: s.serving?.stats, busy: s.busy });
 }
-/** The lifecycle status without subscribing to the whole store: a screen that only needs this must not redraw on every monitor tick (round 8, item 13). */
+/** The lifecycle status without subscribing to the whole store: such a screen must not redraw on every monitor tick. */
 export function useLifecycle() {
   const connected = useStore(s => s.connection === 'live');
   const streaming = useStore(s => !!s.streaming || s.liveChats > 0);
@@ -598,311 +533,211 @@ export function lifecycleAvailable(): boolean {
 }
 
 export function useStore<T>(selector: (s: AppState) => T): T {
-  return useSyncExternalStore(
-    subscribe,
-    () => selector(state),
-    () => selector(state),
-  );
+  const read = () => selector(state);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /* ------------------------------------------------------------------ toasts */
 
-/** Dismissal timers, held so a hovered toast can be paused rather than lost. */
+/** The clocks that take toasts away. */
 const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const TOAST_MS = 5200;
+const startToast = (id: string) => { toastTimers.set(id, setTimeout(() => dismissToast(id), 5200)); };
 
 export function pushToast(tone: Toast['tone'], title: string, body?: string, action?: Toast['action']): string {
   const existing = !action
     ? state.toasts.find((t) => !t.leaving && t.tone === tone && t.title === title && (t.body ?? '') === (body ?? '') && !t.action)
     : undefined;
   if (existing) {
-    const prev = toastTimers.get(existing.id);
-    if (prev) clearTimeout(prev);
-    toastTimers.set(existing.id, setTimeout(() => dismissToast(existing.id), TOAST_MS));
+    holdToast(existing.id);
+    startToast(existing.id);
     return existing.id;
   }
   const id = uid('toast');
-  // Keep the recovery action reachable through bursts of background notices.
+  // A toast with a button outlives a burst of notices.
   const next = [...state.toasts, { id, tone, title, body, ...(action ? { action } : {}) }];
   if (next.length > 3) {
-    const gone = state.toasts.find(t => t.leaving || !t.action) ?? state.toasts.find(t => t.id !== saveToast)!;
+    const gone = state.toasts.find(t => t.leaving || (!t.action && !waitsBehind(t.id))) ?? state.toasts.find(t => !t.action) ?? state.toasts.find(t => t.id !== saveToast)!;
     next.splice(next.indexOf(gone), 1);
     holdToast(gone.id);
   }
   set({ toasts: next });
-  if (!action || action.temporary) toastTimers.set(id, setTimeout(() => dismissToast(id), TOAST_MS));
+  if (!action || action.temporary) startToast(id);
   return id;
 }
 
-/**
- * Stops a toast's clock while the pointer is over it, so reading one does not
- * race its own dismissal. Restarting gives a full window rather than the
- * remainder — the intent is "I am reading this", and a resumed half-second is
- * not enough to act on.
- */
 export function holdToast(id: string) {
-  const t = toastTimers.get(id);
-  if (t) clearTimeout(t);
+  clearTimeout(toastTimers.get(id));
   toastTimers.delete(id);
 }
 
+/** The full time again: half a second is not enough to act on. */
 export function releaseToast(id: string) {
-  if (toastTimers.has(id)) return;
+  if (toastTimers.has(id) || waitsBehind(id)) return;
   if (!state.toasts.some((t) => t.id === id && !t.leaving && (!t.action || t.action.temporary))) return;
-  toastTimers.set(id, setTimeout(() => dismissToast(id), TOAST_MS));
+  startToast(id);
 }
 
 export function dismissToast(id: string) {
-  const t = toastTimers.get(id);
-  if (t) clearTimeout(t);
-  toastTimers.delete(id);
+  holdToast(id);
   set((s) => ({ toasts: s.toasts.map((x) => (x.id === id ? { ...x, leaving: true } : x)) }));
   setTimeout(() => set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })), 340);
 }
 
 /* ------------------------------------------------------------------- prefs */
 
-/**
- * Preferences live on <html> as data attributes plus one custom property, so CSS
- * owns presentation and React owns state — the same split the theme already
- * used. Nothing here re-renders a screen: the attributes do the work.
- */
+/** Everything lies on <html> as attributes and custom properties: CSS draws it, no screen is rendered. */
 function applyPrefs() {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   void setTranslationLanguage(state.language);
   root.lang = state.language === 'zh' ? 'zh-CN' : state.language;
-  root.dir = state.language === 'he' ? 'rtl' : 'ltr';             // #6060: Hebrew reads right to left
-  if(state.fontFamily)root.style.setProperty('--st-font',`${JSON.stringify(state.fontFamily)},system-ui,-apple-system,"Segoe UI",sans-serif`);
-  else root.style.removeProperty('--st-font');
-  if (state.fontFamily) root.style.setProperty('--st-reading-font', 'var(--st-font)');
-  else root.style.removeProperty('--st-reading-font');
+  root.dir = state.language === 'he' ? 'rtl' : 'ltr';
+  const style = (name: string, value: string) => { if (value) root.style.setProperty(name, value); else root.style.removeProperty(name); };
+  const mark = (name: string, value: string | false) => { if (value) root.dataset[name] = value; else delete root.dataset[name]; };
+  style('--st-font', state.fontFamily && `${JSON.stringify(state.fontFamily)},system-ui,-apple-system,"Segoe UI",sans-serif`);
+  style('--st-reading-font', state.fontFamily && 'var(--st-font)');
   root.dataset.theme = state.theme === 'system' ? (typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : state.theme;
   document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', root.dataset.theme === 'dark' ? '#0e1113' : '#f9fafb');
   root.dataset.contrast = state.contrast;
   root.dataset.density = state.density;
   root.dataset.measure = state.replyWidth;
   root.style.setProperty('--st-content-fs', `${state.contentFontSize}px`);
-  // The interface size (#3970): the whole page is scaled, so every text, button, menu and dialog follows, not only the parts that were
-  // written with the scale token. The token stays at 1 so nothing is scaled twice. The reading size stays separate: someone who needs
-  // larger prose does not necessarily want larger buttons.
+  // The whole page is scaled. The token stays at 1, so that nothing is scaled twice.
   root.style.setProperty('--st-ui-scale', '1');
   root.style.setProperty('zoom', state.uiScale === 1 ? '' : String(state.uiScale));
-
-  // "system" means the OS decides, so the attribute is absent rather than set
-  // to a third value the stylesheet would have to special-case.
-  if (state.motion === 'system') delete root.dataset.motion;
-  else root.dataset.motion = state.motion;
-
-  if (state.focus) root.dataset.focus = 'true';
-  else delete root.dataset.focus;
-
-  // "translucent" is the default, so the attribute only appears when it is off.
-  if (state.transparency === 'opaque') root.dataset.transparency = 'opaque';
-  else delete root.dataset.transparency;
+  mark('motion', state.motion !== 'system' && state.motion);
+  mark('focus', state.focus && 'true');
+  mark('transparency', state.transparency === 'opaque' && 'opaque');
 }
 
-function savePrefs() {
-  const snapshot: Prefs = {
-    sizeDefaults: SIZE_DEFAULTS_VERSION,
-    language: state.language,
-    fontFamily: state.fontFamily,
-    theme: state.theme,
-    contrast: state.contrast,
-    rail: state.rail,
-    focus: state.focus,
-    contentFontSize: state.contentFontSize,
-    density: state.density,
-    replyWidth: state.replyWidth,
-    motion: state.motion,
-    transparency: state.transparency,
-    uiScale: state.uiScale,
-    electricityPrice: state.electricityPrice,
-    electricityCurrency: state.electricityCurrency,
-    doneSound: state.doneSound,
-    approvalNotify: state.approvalNotify,
-    numberQuotes: state.numberQuotes,
-    hideFailedTools: hideFailedToolsChosen ? state.hideFailedTools : undefined,
-    autoUpdateCheck: state.autoUpdateCheck,
-    lastAutoUpdateCheckAt: state.lastAutoUpdateCheckAt,
-    autoChatTitle: state.autoChatTitle,
-    whileBusy: state.whileBusy,
-    chatDefaults: state.chatDefaults,
-    shareTelemetry: state.shareTelemetry,
-  };
+/** Saved over what is saved now: this window may be older than a choice made in another one. */
+function savePrefs(patch: Partial<Prefs>) {
+  set(patch);
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(snapshot));
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ ...loadPrefs(), ...patch }));
   } catch {
     /* a full quota must not break the UI */
   }
   applyPrefs();
 }
 
-export function setTheme(theme: 'dark' | 'light' | 'system') {
-  set({ theme });
-  savePrefs();
-}
-
-export function toggleRail() {
-  set({ rail: !state.rail });
-  savePrefs();
-}
-/** A language whose strings are already here switches at once; the first use of another one waits for its file (a moment), then switches everything together. The last pick wins. */
+export function setTheme(theme: 'dark' | 'light' | 'system') { savePrefs({ theme }); }
+export function toggleRail() { savePrefs({ rail: !state.rail }); }
+/** The first use of a language waits for its file, then everything switches together. The last pick wins. */
 let languageRequest=0;
 export function setLanguage(language:Language){
   if(!validLanguage(language))return;
   const request=++languageRequest;
-  const apply=()=>{if(request!==languageRequest)return;setTranslationLanguage(language);set({language});savePrefs();rememberShellLanguage(language);};
+  const apply=()=>{if(request!==languageRequest)return;setTranslationLanguage(language);savePrefs({language});rememberShellLanguage(language);};
   if(catalogLoaded(language))apply();else void loadCatalog(language).then(apply);
 }
 let shellAnnounced = false;
-/** The desktop shell's tray menu follows the app's language; it reads it from a small file the host keeps (no effect in a browser). */
+/** For the tray menu of the desktop shell, which reads it from a small file of the host. */
 function rememberShellLanguage(language:Language){api.post('/api/shell/prefs',{language}).catch(()=>undefined);}
-/** The shell started on another port than it wanted: the chats and settings saved on that port are not here, so say so once (#3402). */
+/** Another port than wanted: the window preferences saved on that one are not here. */
 async function announcePortNotice(){
   try{
-    const shell=await api.get<{portNotice:{wanted:number;used:number;terminal?:boolean;reserved?:boolean}|null}>('/api/shell');
-    /* A model started from the Terminal holds the port (#6278): say that, and that the Terminal's page there needs its own key. */
-    if(shell.portNotice?.terminal)pushToast('warn',tr('A model is already running from the Terminal'),tr('A model started with strata launch is using port {0}, so Strata opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
-    /* Nothing listens on it: the system keeps it back (WSL mirrored networking, Hyper-V, Docker). The port Strata took is remembered for the next start (#7244). */
-    else if(shell.portNotice?.reserved)pushToast('warn',tr('Port {0} is reserved by the system',[shell.portNotice.wanted]),tr('Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Strata started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
-    else if(shell.portNotice)pushToast('warn',tr('Strata could not use its port'),tr('Port {0} is used by another program, so Strata started on port {1}. Your chats stay on disk; close the other program and restart Strata to return to port {0}.',[shell.portNotice.wanted,shell.portNotice.used]));
+    const {portNotice}=await api.get<{portNotice:{wanted:number;used:number;terminal?:boolean;reserved?:boolean}|null}>('/api/shell');
+    if(!portNotice)return;
+    const ports=[portNotice.wanted,portNotice.used];
+    /* A model started from the Terminal holds the port: the page there needs its own key. */
+    if(portNotice.terminal)pushToast('warn',tr('A model is already running from the Terminal'),tr('A model started with strata launch is using port {0}, so Strata opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Your chats stay on disk; only window preferences depend on the port.',ports));
+    /* The system keeps it back. The port Strata took is remembered for the next start. */
+    else if(portNotice.reserved)pushToast('warn',tr('Port {0} is reserved by the system',ports),tr('Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Strata started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Your chats stay on disk; only window preferences depend on the port.',ports));
+    else pushToast('warn',tr('Strata could not use its port'),tr('Port {0} is used by another program, so Strata started on port {1}. Your chats stay on disk; close the other program and restart Strata to return to port {0}.',ports));
   }catch{/* a browser or an older host has no shell */}
 }
-export function setFontFamily(fontFamily:string){set({fontFamily:fontFamily.trim().slice(0,128).replace(/[\x00-\x1f]/g,'')});savePrefs();}
-
-export function setFocus(focus: boolean) {
-  set({ focus });
-  savePrefs();
+/** server/atomic-file.mjs. The host says each once. */
+interface FileNotice {kind?:string;file?:string;kept?:string;runs?:number;rest?:string}
+function announceFile({kind,file='',kept='',runs,rest}:FileNotice){
+  if(kind==='damaged'&&runs!==undefined)pushToast('warn',tr('A damaged file was set aside'),tr('{0} was damaged. Strata kept it as {1} and goes on with everything that could still be read. Unfinished goal lists that go on: {2}.',[file,kept,runs]));
+  else if(kind==='damaged')pushToast('warn',tr('A damaged file was set aside'),tr(rest==='part'?'{0} could not be read. Strata kept it as {1}. It goes on with what could still be read; the rest is missing now.':rest==='again'?'{0} could not be read. Strata kept it as {1} and built it again from the list of sessions.':rest==='copy'?'{0} could not be read. Strata kept it as {1} and goes on with another copy of it.':'{0} could not be read. Strata kept it as {1} and goes on without it. What it held is missing now.',[file,kept]));
+  else if(kind==='rules')pushToast('warn',tr('Your rules were changed in another version'),tr('Two versions of Strata saved different rules. The newer ones count now. The others were kept as {0}.',[kept]));
+  else if(kind==='held')pushToast('warn',tr('A file is in use by another program'),tr('Strata cannot read {0} yet. Nothing is written over it. Strata reads it as soon as it is free.',[file]));
+  else if(kind==='unsaved')pushToast('warn',tr('Not saved yet'),tr('Strata could not write {0}. Another program is using it, or the disk is full. Strata tries again every 2 seconds and once more when it closes.',[file]));
 }
+async function announceFiles(){try{for(const notice of (await api.post<{notices:FileNotice[]}>('/api/file-notices')).notices)announceFile(notice);}catch{/* an older host has none */}}
+export function setFontFamily(fontFamily:string){savePrefs({fontFamily:fontFamily.trim().slice(0,128).replace(/[\x00-\x1f]/g,'')});}
 
-export function toggleFocus() {
-  setFocus(!state.focus);
-}
-
-/**
- * Puts every appearance and reading preference back to its shipped value.
- *
- * Deliberately excludes `shareTelemetry`: a privacy choice is not an appearance
- * setting, and re-enabling reporting as a side effect of resetting one's font
- * size would be exactly the kind of thing this control exists to prevent.
- *
- * Deliberately does **not** touch `rail` or `focus`: those are where you happen
- * to be working, not settings you chose, and collapsing the sidebar on someone
- * who asked to reset their font size would be a surprise. The engine has its own
- * reset, since an expert override and a font size have nothing to do with each
- * other.
- */
-export function resetAppearance() {
-  set({
-    fontFamily: PREFS_DEFAULTS.fontFamily,
-    theme: PREFS_DEFAULTS.theme,
-    contrast: PREFS_DEFAULTS.contrast,
-    contentFontSize: PREFS_DEFAULTS.contentFontSize,
-    density: PREFS_DEFAULTS.density,
-    replyWidth: PREFS_DEFAULTS.replyWidth,
-    motion: PREFS_DEFAULTS.motion,
-    transparency: (() => { try { localStorage.removeItem(TRANSPARENCY_CHOSEN_KEY); } catch { /* nothing saved */ } return linuxTransparency(PREFS_DEFAULTS.transparency); })(),
-    uiScale: PREFS_DEFAULTS.uiScale,
-  });
-  savePrefs();
-}
-
-/**
- * Records the standing privacy choice.
- *
- * The control was local component state that nothing persisted and nothing
- * read — it snapped back on every reload, so a reader who turned reporting off
- * had no way to know their choice had not been recorded. A privacy control that
- * silently forgets is worse than no control at all.
- */
-export function setShareTelemetry(on: boolean) {
-  set({ shareTelemetry: on });
-  savePrefs();
-}
-
-export function setContentFontSize(px: number) {
-  const clamped = Math.min(CONTENT_FS_MAX, Math.max(CONTENT_FS_MIN, Math.round(px)));
-  set({ contentFontSize: clamped });
-  savePrefs();
-}
-
-export function setDensity(density: 'comfortable' | 'compact') {
-  set({ density });
-  savePrefs();
-}
-
-export function setReplyWidth(replyWidth: ReplyWidth) {
-  set({ replyWidth: validReplyWidth(replyWidth) });
-  savePrefs();
-}
-
-export function setMotion(motion: 'system' | 'full' | 'reduced') {
-  set({ motion });
-  savePrefs();
-}
+export function setFocus(focus: boolean) { savePrefs({ focus }); }
+export function toggleFocus() { setFocus(!state.focus); }
+export function setContentFontSize(px: number) { savePrefs({ contentFontSize: Math.min(CONTENT_FS_MAX, Math.max(CONTENT_FS_MIN, Math.round(px))) }); }
+export function setDensity(density: 'comfortable' | 'compact') { savePrefs({ density }); }
+export function setReplyWidth(replyWidth: ReplyWidth) { savePrefs({ replyWidth: validReplyWidth(replyWidth) }); }
+export function setMotion(motion: 'system' | 'full' | 'reduced') { savePrefs({ motion }); }
 
 export function setTransparency(transparency: 'translucent' | 'opaque') {
   try { localStorage.setItem(TRANSPARENCY_CHOSEN_KEY, '1'); } catch { /* the choice still applies this run */ }
-  set({ transparency });
-  savePrefs();
+  savePrefs({ transparency });
 }
 
-/** The electricity price for the Monitor's cost line: a positive price per kWh; 0 turns the line off. The currency is the detected one unless a three-letter code is given (#3628). */
+/** 0 turns the cost line off. */
 export function setElectricity(price: number, currency: string) {
-  const ok = Number.isFinite(price) && price > 0 && price < 1000;
-  set({ electricityPrice: ok ? Math.round(price * 10000) / 10000 : 0, electricityCurrency: /^[A-Za-z]{3}$/.test(currency) ? currency.toUpperCase() : '' });
-  savePrefs();
+  savePrefs({ electricityPrice: Math.round(validPrice(price) * 10000) / 10000, electricityCurrency: currencyCode(currency) });
 }
 
-export function setWhileBusy(whileBusy: WhileBusy) {
-  if (!validWhileBusy(whileBusy)) return;
-  set({ whileBusy });
-  savePrefs();
-}
+export function setWhileBusy(whileBusy: WhileBusy) { if (validWhileBusy(whileBusy)) savePrefs({ whileBusy }); }
 
 function deliveryContext(owner?: Session) {
   const engine = nativeState(), instance = engine?.instances.find(i => i.id === engine.defaultId);
-  const workspace = workspaceIdForSession(state.workspaces, owner) ?? state.activeWorkspace;
-  return JSON.stringify([owner?.id, workspace, state.workspaces.find(w => w.id === workspace)?.path,
-    effectiveFolder(owner?.id) ?? state.workspaces.find(w => w.id === workspace)?.path, owner?.preferences ?? state.chatDefaults, state.remoteModel,
+  const workspace = workspaceIdForSession(state.workspaces, owner) ?? state.activeWorkspace, path = state.workspaces.find(w => w.id === workspace)?.path;
+  return JSON.stringify([owner?.id, workspace, path, effectiveFolder(owner?.id) ?? path, owner?.preferences ?? state.chatDefaults, state.remoteModel,
     instance?.id, instance?.model, state.library?.loaded ?? state.library?.current]);
+}
+
+/** Parked by this window. The other ones were given back by the host, behind a goal. */
+const isDraft = (id: string) => id.startsWith('park_');
+
+/** What the host gave back and nobody could send goes out when its chat is open (sendLater). null: nothing does any more, it is being sent or the person stopped the chat. */
+function markLater(sessionId: string, ids: string[] | null) {
+  const changes = (m: WaitingInput) => ids ? !m.later && !isDraft(m.id) && ids.includes(m.id) : !!m.later;
+  if (chatOf(sessionId)?.waitingInputs?.some(changes))
+    patchSession(sessionId, s => ({ ...s, waitingInputs: s.waitingInputs?.map(m => changes(m) ? { ...m, later: ids ? true : undefined } : m) }), false);
 }
 
 function enqueueWaiting(sessionId: string, input: WaitingInput) {
   const list = state.parked[sessionId] ?? [];
   if (list.some(item => item.id === input.id)) return;
-  set({ parked: { ...state.parked, [sessionId]: [...list, input] } });
+  set({ parked: withList(state.parked, sessionId, [...list, input]) });
 }
 
-/** Only an explicit refusal of live delivery can park a fresh local follow-up. A late
- * refusal for an old turn is recoverable but cannot be sent by the new turn. */
-export function parkMessage(sessionId: string, text: string, requestId?: string) {
-  const owner = state.sessions.find(s => s.id === sessionId);
-  if (!text.trim() || !owner || owner.summary || owner.trashedAt) return;
+/** The host did not take the words into the running turn: they wait here for its end. A refusal for an older turn is kept too, but the new turn must not send it.
+ * False: another window answers, and its copy of the chat would replace these words. They stay in the box. */
+export function parkMessage(sessionId: string, text: string, requestId?: string): boolean {
+  const owner = chatOf(sessionId);
+  if (!text.trim() || !owner || owner.summary || owner.trashedAt || answeredElsewhere(sessionId)) return false;
   const input = { id: uid('park'), text: text.trim() };
   rememberWaitingInput(sessionId, input);
-  const turn = liveTurns.get(sessionId);
-  if (turn && requestId && turn.requestId === requestId && !turn.suspended && !turn.stopping && !turn.follower &&
-      state.activeSession === sessionId && !state.openingChat && turn.context === deliveryContext(owner)) {
+  // They go out only with the model, folder and mode of the first of them.
+  const turn = liveTurns.get(sessionId), context = deliveryContext(owner);
+  if (turn && requestId && turn.requestId === requestId && !turn.stopping && !turn.follower &&
+      state.activeSession === sessionId && !state.openingChat && (!state.parked[sessionId] || turn.context === context)) {
+    turn.context = context;
     enqueueWaiting(sessionId, input);
+  } else if (!turn && state.activeSession === sessionId && endedWell(owner.messages.at(-1), requestId)) {   // it ended while the host was asked: they go out like words that are sent now
+    enqueueWaiting(sessionId, input);
+    sendParked(sessionId);
   }
+  return true;
 }
+
+/** What waits behind this reply may go out. A step that failed is daily work. */
+const endedWell = (reply: ChatMessage | undefined, requestId?: string) => !!reply && !!requestId && reply.requestId === requestId && !reply.streaming &&
+  !reply.interrupted && !reply.error && !reply.stopped && reply.goalEnd !== 'paused' && !reply.tools?.some(t => t.state === 'denied');
+
+/** Not sent yet, and this window knows. What waits in the host has rows of its own. */
+export const parkedHere = (sessionId: string, input: WaitingInput) => isDraft(input.id) && !liveTurns.get(sessionId)?.follower;
 
 function pauseWaiting(sessionId: string) {
-  if (!state.parked[sessionId]) return;
-  const parked = { ...state.parked };
-  delete parked[sessionId];
-  set({ parked });
+  if (state.parked[sessionId]) set({ parked: withList(state.parked, sessionId, []) });
 }
 
-// Only the original window owns the live queue. Store the words with their chat
-// so a restart can offer them for review without issuing a new request.
+// Stored with the chat, so that a restart can offer the words without sending anything.
 function rememberWaitingInput(sessionId: string, input: WaitingInput) {
   patchSession(sessionId, s => {
     const existing = s.waitingInputs?.find(m => m.id === input.id);
     if (!existing) return { ...s, waitingInputs: [...(s.waitingInputs ?? []), input] };
-    // A precise, ordered receipt wins over an earlier HTTP acknowledgement.
+    // An ordered receipt wins over an answer of HTTP.
     if (!existing.uncertain || input.uncertain || existing.text !== input.text) return s;
     return { ...s, waitingInputs: s.waitingInputs!.map(m => m === existing ? input : m) };
   }, false);
@@ -914,29 +749,66 @@ function withoutWaitingInput(session: Session, id?: string): Session {
   return { ...session, waitingInputs: rest.length ? rest : undefined };
 }
 
-export function forgetWaitingInput(sessionId: string, id: string) {
-  patchSession(sessionId, s => withoutWaitingInput(s, id), false);
-}
+export function forgetWaitingInput(sessionId: string, id: string) { patchSession(sessionId, s => withoutWaitingInput(s, id), false); }
 
-/** A follow-up keeps the engine and request identity but starts a fresh series of observations. */
+/** The same engine and request, with new numbers. */
 function continuedReply(reply: ChatMessage | undefined, id: string, at: string): ChatMessage {
   const { requestId, model, remoteModel, quant, contextMax, demo, agentTurn } = reply ?? {};
   return { id, role: 'assistant', content: '', at, streaming: true, requestId, model, remoteModel, quant, contextMax, demo, agentTurn };
 }
 
-// A local demo proposal is not a pending action on the host.
-const unfinishedTool = (t: ToolCall) => !t.superseded && (t.state === 'running' || (t.live && t.state === 'proposed'));
+// A local demo proposal is not a pending action on the host. A command that goes on in the background is none of this reply either.
+const unfinishedTool = (t: ToolCall) => !t.superseded && !t.background && (t.state === 'running' || (t.live && t.state === 'proposed'));
 
-/** A disk checkpoint may lag the transcript. Only a live host can correct
- * divergent text, and even then a shorter prefix is a stale snapshot. */
-function catchUpText(reply: ChatMessage, content: string, reasoning: string, checkpoint: boolean) {
-  const said = tidyAnswer(content);
-  let next = reply;
-  if (said.startsWith(reply.content) && said.length > reply.content.length) {
-    next = { ...reply, content: said, ...(reply.blocks ? { blocks: appendText(reply.blocks, said.slice(reply.content.length)) } : {}) };
-  } else if (!checkpoint && !reply.content.startsWith(said)) {
-    next = { ...reply, content: said, blocks: undefined };
+/** Names of files and tools, for an agent that starts without that work in its memory (a branch, Edit, Retry, a lost session). A plain model never gets it.
+ *  `interrupted`: the app ended in the middle of it. */
+function workDone(m: ChatMessage) {
+  if (!m.agentTurn) return {};
+  const tools = new Map((m.tools ?? []).map(t => [t.name, { name: t.name, state: t.state }]));
+  const agentTools = [...(m.deliverables ?? []).map(f => ({ name: f.status, preview: f.path, state: 'done' })), ...tools.values()];
+  return { ...(agentTools.length ? { agentTools } : {}), ...(m.interrupted ? { interrupted: true } : {}) };
+}
+
+/** Read by the model. It stands first: long messages are cut at their end. */
+const STOPPED_NOTE = '[The person stopped this message. Do not carry it out unless they ask again.]\n';
+/** What was said, as the model reads it, the newest `most` messages. In place of the app's line under a Time-skip run stands what became of it. A message that never left is not part of it. */
+function talkOf(session: Session | undefined, most = Infinity): ChatMessage[] {
+  const all = session?.messages ?? [], rows: ChatMessage[] = [];
+  for (let i = all.length - 1; i >= 0 && rows.length < most; i--) {
+    const m = all[i], run = m.timeSkipId && session?.timeSkips?.find(r => r.id === m.timeSkipId);
+    if (m.unsent || all[i + 1]?.unsent || m.local || (m.timeSkipId && !(run && run.job)) || (m.role !== 'user' && m.role !== 'assistant')
+      || !(/\S/.test(m.content) || m.photos?.length || 'agentTools' in workDone(m))) continue;
+    const note = m.role === 'user' && (all[i + 1]?.stopped || all[i + 1]?.stopAsked) ? STOPPED_NOTE : '';
+    rows.push({ ...m, ...(note && m.promptOffset ? { promptOffset: m.promptOffset + note.length } : {}), content: m.role === 'user' ? note + m.content
+      : run ? `[Time-skip worked on this in copies of the folder. ${run.retainedVersion ? `The person kept version ${run.retainedVersion === 'original' ? 'A' : 'B'}: it is in the folder.` : 'Nothing of it is in the folder.'}]` : modelWords(m) });
   }
+  return rows.reverse();
+}
+const earlierTalk = (session: Session | undefined) => talkOf(session, 40);
+
+/** The activity lines stay when only the end of the text changes. */
+function withText(reply: ChatMessage, content: string): ChatMessage {
+  const had = reply.content, last = reply.blocks?.at(-1);
+  let same = 0;
+  while (same < had.length && had[same] === content[same]) same++;
+  const gone = had.length - same;
+  let blocks = !gone ? reply.blocks : last?.kind === 'text' && last.text.length >= gone
+    ? [...reply.blocks!.slice(0, -1), { ...last, text: last.text.slice(0, last.text.length - gone) }] : undefined;
+  if (blocks && content.length > same) blocks = appendText(blocks, content.slice(same));
+  return { ...reply, content, blocks };
+}
+
+/** The host's text against ours. A checkpoint may lag: only a live host corrects text that differs, and a shorter prefix is always an old one.
+ * `replace`: a connection broke and the answer began anew. `lost`: so many characters of our end are void then; without it (a page that comes back) the
+ * host's text counts. A checkpoint takes the place of the lost text, unless ours is further on. */
+function catchUpText(reply: ChatMessage, content: string, reasoning: string, checkpoint: boolean, replace = false, lost?: number) {
+  const said = tidyAnswer(content), had = reply.content;
+  if (replace && !checkpoint) {
+    const left = had.length - (lost ?? 0);   // a tag of the lost half that is not shown was counted too: never cut into the text before it
+    const kept = lost === undefined || (left < said.length && had.startsWith(said)) ? said : had.slice(0, Math.max(0, left));
+    return { ...withText(reply, kept), reasoning: reasoning || undefined, drafts: undefined };
+  }
+  let next = had.startsWith(said) || (checkpoint && !replace && !said.startsWith(had)) ? reply : withText(reply, said);
   const thought = reply.reasoning ?? '';
   if (reasoning && reasoning.length >= thought.length && (!checkpoint || reasoning.startsWith(thought))) {
     next = { ...next, reasoning };
@@ -944,8 +816,7 @@ function catchUpText(reply: ChatMessage, content: string, reasoning: string, che
   return next;
 }
 
-/** A single Harness request can span several replies separated by live user
- * messages. Reconcile only the contiguous tail belonging to this request. */
+/** One request can have several replies, with messages of the person between them: only its contiguous end is brought up to date. */
 function catchUpTurn(rows: ChatMessage[], replyId: string, requestId: string, frame: Record<string, unknown>, replayed: Set<string>) {
   const last = rows.length - 1;
   if (rows[last]?.id !== replyId || rows[last].requestId !== requestId || rows[last].role !== 'assistant') return rows;
@@ -953,7 +824,8 @@ function catchUpTurn(rows: ChatMessage[], replyId: string, requestId: string, fr
   while (first >= 2 && rows[first - 1].role === 'user' && rows[first - 2].role === 'assistant' && rows[first - 2].requestId === requestId) first -= 2;
   const content = typeof frame.content === 'string' ? frame.content : '';
   const reasoning = typeof frame.reasoning === 'string' ? frame.reasoning : '';
-  const checkpoint = frame.checkpoint === true;
+  const checkpoint = frame.checkpoint === true, replace = frame.replace === true;
+  const lost = replace && Number.isSafeInteger(frame.lost) ? Number(frame.lost) : undefined;
   if (checkpoint && (typeof frame.content !== 'string' ||
       (frame.reasoning !== undefined && typeof frame.reasoning !== 'string') ||
       (frame.followUps !== undefined && !Array.isArray(frame.followUps)))) return rows;
@@ -963,9 +835,8 @@ function catchUpTurn(rows: ChatMessage[], replyId: string, requestId: string, fr
     tidyAnswer(text).startsWith(reply.content) && thought.startsWith(reply.reasoning ?? '');
   const messages = rows.slice();
   if (!Array.isArray(frame.followUps) || !frame.followUps.length) {
-    if (checkpoint && (first !== last || !compatible(rows[last], content, reasoning))) return rows;
-    // Older hosts send the entire answer without split points. Remove only
-    // an exact prefix made from already saved replies in this same request.
+    if (checkpoint && !replace && (first !== last || !compatible(rows[last], content, reasoning))) return rows;
+    // An older host sends the whole answer without split points: the replies that are saved already are taken off its front.
     const tail = (field: 'content' | 'reasoning', text: string) => {
       let earlier = '';
       for (let i = first; i < last; i += 2) earlier += rows[i][field] ?? '';
@@ -974,11 +845,10 @@ function catchUpTurn(rows: ChatMessage[], replyId: string, requestId: string, fr
       const current = rows[last][field];
       return current && text.startsWith(current) ? text : '';
     };
-    messages[last] = catchUpText(rows[last], tail('content', tidyAnswer(content)), tail('reasoning', reasoning), checkpoint);
+    messages[last] = catchUpText(rows[last], tail('content', tidyAnswer(content)), tail('reasoning', reasoning), checkpoint, replace, lost);
     return messages;
   }
-  // The host sends UTF-16 offsets into the two accumulated strings. A
-  // queued message may already have a different id assigned by the UI.
+  // Offsets count in UTF-16. A queued message may have another id, given by the page.
   const ids = new Set(rows.map(m => m.id));
   let index = first, start = 0, thoughtStart = 0;
   for (const point of frame.followUps) {
@@ -989,11 +859,12 @@ function catchUpTurn(rows: ChatMessage[], replyId: string, requestId: string, fr
     if ((existing && existing.content !== point.text) || (existing?.id !== point.id && ids.has(point.id))) return rows;
     ids.add(point.id);
     const text = content.slice(start, point.offset), thought = reasoning.slice(thoughtStart, point.reasoningOffset);
-    if (checkpoint && !compatible(messages[index], text, thought)) return rows;
-    const reply = catchUpText(messages[index], text, thought, true);
+    if (checkpoint && !replace && !compatible(messages[index], text, thought)) return rows;
+    // After a break the host's text of this ended reply is whole and replaces ours, which may hold the lost half.
+    const reply = catchUpText(messages[index], text, thought, !replace, replace);
     messages[index] = { ...reply, streaming: false };
     if (!existing) {
-      // Independent recoveries of one missed message get the same reply ID.
+      // The same id in every window that recovers this message.
       const continuation = continuedReply(reply, 'm_after_' + point.id, point.at);
       if (ids.has(continuation.id)) return rows;
       messages.push({ id: point.id, role: 'user', content: point.text, at: point.at }, continuation);
@@ -1004,79 +875,68 @@ function catchUpTurn(rows: ChatMessage[], replyId: string, requestId: string, fr
     thoughtStart = point.reasoningOffset;
   }
   if (index < last) return rows;  // A stale snapshot predates a follow-up already on disk.
-  if (checkpoint && !compatible(messages[index], content.slice(start), reasoning.slice(thoughtStart))) return rows;
+  if (checkpoint && !replace && !compatible(messages[index], content.slice(start), reasoning.slice(thoughtStart))) return rows;
   for (const point of frame.followUps) replayed.add(point.id);
-  messages[index] = catchUpText(messages[index], content.slice(start), reasoning.slice(thoughtStart), checkpoint);
+  messages[index] = catchUpText(messages[index], content.slice(start), reasoning.slice(thoughtStart), checkpoint, replace, lost);
   return messages;
 }
 
-/** Put a live follow-up between the current reply and a new continuation. The
- * Harness keeps one streaming turn, but its transcript must retain the actual
- * order: text written before the follow-up, the follow-up, then later text. */
+/** A message into the running turn: the reply so far, the message, then a new reply for the text that follows. */
 function recordAgentFollowUp(sessionId: string, value: { id?: unknown; text?: unknown; at?: unknown } | null | undefined, replyId: string): string | null {
-  if (typeof value?.id !== 'string' || typeof value.text !== 'string' || typeof value.at !== 'string') return null;
-  const { id, text, at } = value;
-  const message: ChatMessage = { id, role: 'user', content: text, at };
+  const { id, text, at } = value ?? {};
+  if (typeof id !== 'string' || typeof text !== 'string' || typeof at !== 'string') return null;
   const continuationId = uid('m');
   let recorded = false;
   patchSession(sessionId, session => {
-    if (session.messages.some(existing => existing.id === message.id)) return session;
-    const quotes = takeQuoteSources(message.content);
-    const next = quotes ? { ...message, quotes } : message;
+    if (session.messages.some(existing => existing.id === id)) return session;
+    const quotes = takeQuoteSources(text), next: ChatMessage = { id, role: 'user', content: text, at, ...(quotes ? { quotes } : {}) };
     const replyIndex = session.messages.findIndex(existing => existing.id === replyId);
-    if (replyIndex < 0) return { ...session, updatedAt: new Date().toISOString(), messages: [...session.messages, next] };
+    if (replyIndex < 0) return { ...session, updatedAt: isoNow(), messages: [...session.messages, next] };
     const reply = session.messages[replyIndex];
-    const continuation = continuedReply(reply, continuationId, at);
     recorded = true;
-    return { ...withoutWaitingInput(session, id), updatedAt: new Date().toISOString(), messages: [...session.messages.slice(0, replyIndex), { ...reply, streaming: false }, next, continuation, ...session.messages.slice(replyIndex + 1)] };
+    return { ...withoutWaitingInput(session, id), updatedAt: isoNow(), messages: [...session.messages.slice(0, replyIndex), { ...reply, streaming: false }, next, continuedReply(reply, continuationId, at), ...session.messages.slice(replyIndex + 1)] };
   });
   return recorded ? continuationId : null;
 }
 
-// An acknowledgement can beat its matching stream frame, or be the only
-// evidence left after disconnect. Wait for the ordered frame to insert the row.
+// The receipt can beat its frame, or be all that is left after a lost connection. The row comes with the frame.
 export function rememberReceipt(sessionId: string, value: unknown) {
+  const answer = value as { command?: string; text?: string; said?: AppLine[] } | undefined;
+  if (answer?.command) { if (answer.text) addNote(sessionId, sayLines(answer.text, answer.said)); return; }
   const receipt = value as Partial<WaitingInput> | undefined;
   if (!receipt || typeof receipt.id !== 'string' || typeof receipt.text !== 'string') return;
-  const session = state.sessions.find(s => s.id === sessionId);
+  const session = chatOf(sessionId);
   if (!session || session.trashedAt || session.summary || session.messages.some(m => m.id === receipt.id)) return;
   rememberWaitingInput(sessionId, { id: receipt.id, text: receipt.text, uncertain: true });
 }
 
-/** Tell the parent in its own live session. A plain chat or a turn that just ended can accept it as a regular follow-up instead. */
+/** False: the host did not take them, and they can go as an ordinary message. */
 export async function steerMessage(sessionId: string, message: string, requestId = liveTurns.get(sessionId)?.requestId): Promise<boolean> {
   try {
     if (!requestId || requestId !== liveTurns.get(sessionId)?.requestId) return false;
-    const receipt = await api.post<{message?: unknown}>('/api/chat/steer', { sessionId, message, ...(requestId ? { requestId } : {}) });
-    rememberReceipt(sessionId, receipt?.message);
+    const receipt = await api.post<{message?: unknown; command?: string}>('/api/chat/steer', { sessionId, message, requestId });
+    rememberReceipt(sessionId, receipt?.command ? receipt : receipt?.message);
     return true;
   } catch (error) {
     if (error instanceof ApiError && error.status === 409) return false;
     throw error;
   }
 }
-function setAsks(sessionId: string, list: AgentAsk[]) {
-  const next = { ...state.agentAsks };
-  if (list.length) next[sessionId] = list; else delete next[sessionId];
-  set({ agentAsks: next });
-}
-/** The agent asked the person something (a frame of the host), or the question ended without an answer. */
+function setAsks(sessionId: string, list: AgentAsk[]) { set({ agentAsks: withList(state.agentAsks, sessionId, list) }); }
 export function addAgentAsk(sessionId: string, frame: { callId?: unknown; questions?: unknown; agentName?: unknown }) {
   const ask = readAsk(frame);
-  // A /loop runs without anyone there: the question is skipped at once, so the loop never waits for an answer.
-  if (ask && loopScheduler.isRunning(sessionId)) { void answerAgentAsk(sessionId, ask.callId, null).catch(() => {}); return; }
   if (!ask) return;
-  const known = (state.agentAsks[sessionId] ?? []).some(a => a.callId === ask.callId);
-  setAsks(sessionId, [...(state.agentAsks[sessionId] ?? []).filter(a => a.callId !== ask.callId), ask]);
-  // #5617: a question waits for the person like an approval does: the same opt-in notification, once per question
-  if (!known) void questionAsked(state.approvalNotify);
+  // Nobody is there during a /loop: skipped at once.
+  if (loopScheduler.answering(sessionId)) { void answerAgentAsk(sessionId, ask.callId, null).catch(() => {}); return; }
+  const had = state.agentAsks[sessionId] ?? [], rest = had.filter(a => a.callId !== ask.callId);
+  setAsks(sessionId, [...rest, ask]);
+  if (rest.length === had.length) void questionAsked(state.approvalNotify);   // once for each question
 }
 export function removeAgentAsk(sessionId: string, callId?: string) {
   const rest = callId === undefined ? [] : (state.agentAsks[sessionId] ?? []).filter(a => a.callId !== callId);
   if ((state.agentAsks[sessionId]?.length ?? 0) !== rest.length) setAsks(sessionId, rest);
 }
-/** Sends the person's answer to the agent, or a skip (answers null). A refusal comes back as an error for the card to say in words.
- *  A 409 (already answered / assistant moved on) clears the stale card instead of leaving a dead card behind (#6668). */
+/** answers null: a skip. An error is said by the card; after 409 (answered already, or the assistant moved on) the card goes. */
 export async function answerAgentAsk(sessionId: string, callId: string, answers: AgentAnswer[] | null) {
   const turn = liveTurns.get(sessionId);
   const close = () => { if (turn === liveTurns.get(sessionId)) removeAgentAsk(sessionId, callId); };
@@ -1093,127 +953,83 @@ export async function answerAgentAsk(sessionId: string, callId: string, answers:
   }
 }
 
-/** Puts a turn or a selected passage above the message box. */
 export function addQuote(sessionId: string, text: string, messageId: string, role: 'user' | 'assistant') {
   const list = state.quotes[sessionId] ?? [];
   const next = addToQuotes(list, { text, messageId, role });
   if (next.length !== list.length) set({ quotes: { ...state.quotes, [sessionId]: next } });
 }
 export function removeQuote(sessionId: string, id: string) {
-  const rest = (state.quotes[sessionId] ?? []).filter(q => q.id !== id);
-  const next = { ...state.quotes };
-  if (rest.length) next[sessionId] = rest; else delete next[sessionId];
-  set({ quotes: next });
+  set({ quotes: withList(state.quotes, sessionId, (state.quotes[sessionId] ?? []).filter(q => q.id !== id)) });
 }
-export function clearQuotes(sessionId: string) {
-  if (!state.quotes[sessionId]) return;
-  const next = { ...state.quotes };
-  delete next[sessionId];
-  set({ quotes: next });
-}
+export function clearQuotes(sessionId: string) { if (state.quotes[sessionId]) set({ quotes: withList(state.quotes, sessionId, []) }); }
 
-/** The first parked message of a chat, taken out of the list (to send it, or to give it back to the box). */
 export function takeParked(sessionId: string, index = 0): WaitingInput | undefined {
   const list = state.parked[sessionId] ?? [];
   if (index < 0 || index >= list.length) return undefined;
-  const rest = list.filter((_, i) => i !== index);
-  const next = { ...state.parked };
-  if (rest.length) next[sessionId] = rest; else delete next[sessionId];
-  set({ parked: next });
+  set({ parked: withList(state.parked, sessionId, list.filter((_, i) => i !== index)) });
   return list[index];
 }
 
-export function setDoneSound(doneSound: boolean) {
-  set({ doneSound });
-  savePrefs();
-}
+export function setDoneSound(doneSound: boolean) { savePrefs({ doneSound }); }
+export function setApprovalNotify(approvalNotify: boolean) { savePrefs({ approvalNotify }); }
+export function setNumberQuotes(numberQuotes: boolean) { savePrefs({ numberQuotes }); }
+export function setHideFailedTools(hideFailedTools: boolean) { savePrefs({ hideFailedTools }); }
+export function setAutoUpdateCheck(autoUpdateCheck: boolean) { savePrefs({ autoUpdateCheck }); }
+export function markAutoUpdateChecked(at = Date.now()) { savePrefs({ lastAutoUpdateCheckAt: at }); }
+export function setAutoChatTitle(autoChatTitle: boolean) { savePrefs({ autoChatTitle }); }
 
-export function setApprovalNotify(approvalNotify: boolean) {
-  set({ approvalNotify });
-  savePrefs();
-}
-
-/** Settings > General > Number quotes (#5993). */
-export function setNumberQuotes(numberQuotes: boolean) {
-  set({ numberQuotes: numberQuotes === true });
-  savePrefs();
-}
-
-/** Settings > General > Hide failed steps (#7184). Saved from the first choice on. */
-export function setHideFailedTools(hideFailedTools: boolean) {
-  hideFailedToolsChosen = true;
-  set({ hideFailedTools: hideFailedTools === true });
-  savePrefs();
-}
-
-export function setAutoUpdateCheck(autoUpdateCheck: boolean) {
-  set({ autoUpdateCheck: autoUpdateCheck === true });
-  savePrefs();
-}
-
-export function markAutoUpdateChecked(at = Date.now()) {
-  set({ lastAutoUpdateCheckAt: at });
-  savePrefs();
-}
-
-export function setAutoChatTitle(autoChatTitle: boolean) {
-  set({ autoChatTitle: autoChatTitle === true });
-  savePrefs();
-}
-
-/** Change what a new conversation starts with. Existing chats keep what they already have. */
+/** Existing chats keep what they have. */
 export function setChatDefaults(patch: Partial<ChatDefaults>) {
-  set({ chatDefaults: validChatDefaults({ ...state.chatDefaults, ...patch }) });
-  savePrefs();
+  savePrefs({ chatDefaults: validChatDefaults({ ...state.chatDefaults, ...patch }) });
 }
 
 export const UI_SCALES = [0.9, 1, 1.1, 1.25, 1.5, 1.75, 2] as const;
 
-export function setUiScale(uiScale: number) {
-  set({ uiScale });
-  savePrefs();
-}
+export function setUiScale(uiScale: number) { savePrefs({ uiScale }); }
 
 export const CONTENT_FONT_RANGE = { min: CONTENT_FS_MIN, max: CONTENT_FS_MAX };
 
 /* -------------------------------------------------------------- workspaces */
 
-/** Opens the system folder chooser. Returns null when it is dismissed. */
+/** null: the person closed the folder chooser. */
 export async function pickWorkspace(): Promise<string | null> {
   const res = await postWithFolderFallback<{ path?: string; cancelled?: boolean }>('/api/workspaces/pick') as { path?: string };
   return res.path ?? null;
 }
 
+/** A window whose folder is gone goes on in the first one. */
+function applyWorkspaces(workspaces: Workspace[]) {
+  const lost = state.activeWorkspace && !workspaces.some(w => w.id === state.activeWorkspace);
+  set({ workspaces, ...(lost ? { activeWorkspace: workspaces[0]?.id ?? null } : {}) });
+}
+
 export async function addWorkspace(path: string) {
   try {
     const ws = await api.post<Workspace>('/api/workspaces', { path });
-    set({ workspaces: [...state.workspaces, ws] });
+    applyWorkspaces([...state.workspaces.filter(w => w.id !== ws.id), ws]);
     pushToast('success', 'Workspace added', `Strata can now read files in ${ws.name}.`);
   } catch (err) {
-    pushToast('error', "Couldn't add that folder", err instanceof Error ? err.message : String(err));
+    pushToast('error', "Couldn't add that folder", errorText(err));
   }
 }
 
-/** The name the sidebar shows for a workspace; its folder is unchanged. */
+/** Its folder is unchanged. */
 export async function renameWorkspace(id: string, name: string) {
   try {
     const ws = await api.patch<Workspace>(`/api/workspaces/${id}`, { name });
     set({ workspaces: state.workspaces.map(w => (w.id === id ? { ...w, name: ws.name } : w)) });
   } catch (err) {
-    pushToast('error', "Couldn't rename that workspace", err instanceof Error ? err.message : String(err));
+    pushToast('error', "Couldn't rename that workspace", errorText(err));
   }
 }
 
 export async function removeWorkspace(id: string) {
-  const ws = state.workspaces.find((w) => w.id === id);
   try {
     await api.del(`/api/workspaces/${id}`);
-    set({ workspaces: state.workspaces.filter((w) => w.id !== id) });
-    if (state.activeWorkspace === id) set({ activeWorkspace: state.workspaces[0]?.id ?? null });
+    applyWorkspaces(state.workspaces.filter((w) => w.id !== id));
   } catch (err) {
-    pushToast('error', "Couldn't remove that workspace", err instanceof Error ? err.message : String(err));
+    pushToast('error', "Couldn't remove that workspace", errorText(err));
   }
-  void ws;
 }
 
 export const TRASH_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1226,7 +1042,19 @@ const movingChats = new Set<string>();
 let trashNotice: string | undefined;
 function busyChat(id: string) {
   return liveTurns.has(id) || pendingApprovals.has(id) || loopScheduler.isRunning(id)
-    || state.sessions.find(s => s.id === id)?.loop?.state === 'running';
+    || chatOf(id)?.loop?.state === 'running';
+}
+
+/** Only the window that asked saves a chat while its answer is written: a change from here would make a second version. */
+function writtenElsewhere(id: string) {
+  const turn = liveTurns.get(id), chat = chatOf(id);
+  return turn ? !!turn.follower : !chat?.trashedAt && !!chat?.messages.at(-1)?.streaming;
+}
+function answeredElsewhere(id: string) {
+  if (!writtenElsewhere(id)) return false;
+  pushToast('warn', 'Wait for this chat to finish.');
+  void takeOverTurns();   // that window may be gone: then this one gets the answer and may save
+  return true;
 }
 
 export function pruneExpiredTrash(now = Date.now()) {
@@ -1236,13 +1064,13 @@ export function pruneExpiredTrash(now = Date.now()) {
   }
 }
 
-/** Keep the row where it was until the host commits its deadline or restore. */
+/** The row stays until the host has answered. */
 export async function changeTrash(id: string, restore = false) {
-  if (movingChats.has(id)) return false;
+  if (movingChats.has(id) || answeredElsewhere(id)) return false;
   movingChats.add(id);
   try {
     if (busyChat(id)) throw new Error(tr('Wait for this chat to finish.'));
-    const before = state.sessions.find(s => s.id === id);
+    const before = chatOf(id);
     if (!before || !!before.trashedAt !== restore || !chatTransport.trash) return false;
     if (sessionWriter.dirty(before)) await flushSessions();
     if (busyChat(id) || !state.sessions.includes(before) || sessionWriter.dirty(before))
@@ -1261,41 +1089,33 @@ export async function changeTrash(id: string, restore = false) {
       if (current.route === 'chat' && (!current.param || current.param === id)) go('chat');
     }
     if (trashNotice) dismissToast(trashNotice);
-    if (!restore) {
+    if (restore) trashNotice = pushToast('success', 'Chat restored', before.title);
+    else {
       pauseWaiting(id);
       if (hasActiveBrowserView(id)) void closeBrowserSession(id);
       trashNotice = pushToast('info', 'Moved to Trash', before.title, {
         label: 'Undo', temporary: true,
-        run: () => {
-          if (state.sessions.find(s => s.id === id)?.trashedAt === next.trashedAt) void changeTrash(id, true);
-        },
+        run: () => { if (chatOf(id)?.trashedAt === next.trashedAt) void changeTrash(id, true); },
       });
-    } else trashNotice = pushToast('success', 'Chat restored', before.title);
+    }
     return true;
   } catch (e) {
-    pushToast('error', 'Could not change this chat', e instanceof Error ? e.message : undefined);
+    pushToast('error', 'Could not change this chat', messageOf(e));
     await loadChatsFromHost();
     return false;
-  } finally { movingChats.delete(id); }
+  } finally { movingChats.delete(id); void askCardEnds(id); }
 }
 
-export function toggleArchive(id: string, nowIso = new Date().toISOString()) {
+export function toggleArchive(id: string, nowIso = isoNow()) {
+  if (answeredElsewhere(id)) return;
   if (busyChat(id) || movingChats.has(id)) { pushToast('warn', 'Wait for this chat to finish.'); return; }
   if (loadBeforeEdit(id, () => toggleArchive(id, nowIso))) return;
-  const sessions = state.sessions.map((s) => {
-    if (s.id !== id) return s;
-    const nextArchived = !s.archived;
-    return { ...s, archived: nextArchived, archivedAt: nextArchived ? nowIso : undefined };
-  });
-  persistSessions(sessions);
-  set({ sessions });
+  patchSession(id, s => ({ ...s, archived: !s.archived, archivedAt: s.archived ? undefined : nowIso }), false);
 }
 
 export function togglePin(id: string) {
-  if (loadBeforeEdit(id, () => togglePin(id))) return;
-  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, pinned: !s.pinned } : s));
-  persistSessions(sessions);
-  set({ sessions });
+  if (answeredElsewhere(id) || loadBeforeEdit(id, () => togglePin(id))) return;
+  patchSession(id, s => ({ ...s, pinned: !s.pinned }), false);
 }
 
 export function setActiveWorkspace(id: string) {
@@ -1311,13 +1131,8 @@ export function openEngineReview(open: boolean) {
   set(open ? { engineReviewOpen: true, modelHelpOpen: false } : { engineReviewOpen: false });
 }
 
-export function setPalette(open: boolean) {
-  set({ paletteOpen: open });
-}
-
-export function setShortcuts(open: boolean) {
-  set({ shortcutsOpen: open });
-}
+export function setPalette(paletteOpen: boolean) { set({ paletteOpen }); }
+export function setShortcuts(shortcutsOpen: boolean) { set({ shortcutsOpen }); }
 
 /* --------------------------------------------------------------- transport */
 
@@ -1346,11 +1161,26 @@ function applyEvent(e: StreamEvent) {
       applyProviders(data as unknown as ModelProviders);
       break;
     case 'goal':
-      if (typeof data.chatId === 'string') applyGoalFrame(data.chatId, data.goal);
+      if (typeof data.chatId === 'string') {
+        const before = goalOf(data.chatId); applyGoalFrame(data.chatId, data.goal);
+        const notice = goalNotice(before, goalOf(data.chatId)); if (notice && state.approvalNotify && !windowInFront()) void showNotice(notice);
+      }
+      break;
+    case 'agent-card':
+      if (typeof data.chatId === 'string' && typeof data.job === 'string') endCards(data.chatId, { [data.job]: data as unknown as CardEnd });
+      break;
+    case 'workspaces':
+      applyWorkspaces(data.workspaces as Workspace[]);
+      break;
+    case 'file-notice':
+      announceFile(data);
       break;
     case 'chat-wake':
       // The agent answers by itself (a background command finished after its turn ended): that reply streams in as a new message.
       if (typeof data.chatId === 'string' && typeof data.requestId === 'string') void attachWake(data.chatId, data.requestId);
+      break;
+    case 'chat-mode':
+      hearMode(String(data.chatId), data as unknown as { mode: ChatMode; n: number });
       break;
     case 'plan':
       if (typeof data.chatId === 'string') applyPlanFrame(data.chatId, data.plan);
@@ -1371,34 +1201,31 @@ function applyEvent(e: StreamEvent) {
       set({ setup: data as unknown as SetupState });
       break;
     case 'task': {
-      // A blocked scheduled run has already ended. Only live chat calls can ask for approval.
       if (typeof window !== 'undefined') window.dispatchEvent?.(new Event('strata:tasks'));
-      const t = data as unknown as { title?: string; status?: string; attention?: string | null; error?: string | null };
+      const t = data as unknown as { title?: string; status?: string; attention?: string | null; error?: string | null; stoppedCommands?: string[] }, stopped = stoppedLine(t);
       if (t.status === 'error') pushToast('error', 'Task failed', String(t.title ?? ''));
       else if (t.status === 'cancelled') pushToast('info', 'Run stopped', String(t.title ?? ''));
       else if (t.attention) pushToast('warn', 'Change blocked', String(t.title ?? ''));
-      else if (t.status === 'done') { pushToast('success', 'Task finished', String(t.title ?? '')); workFinished(state.doneSound, Infinity); }
+      else if (t.status === 'done') { pushToast(stopped ? 'warn' : 'success', 'Task finished', [t.title, stopped].filter(Boolean).join(' · ')); workFinished(state.doneSound, Infinity); }
       break;
     }
     case 'chats':
-      // Another window saved or removed a chat (this window's own saves carry its name and are ignored).
+      // This window's own saves carry its name.
       if (typeof data.id === 'string' && data.from !== WINDOW_ID) void applyChatChange(data.id, typeof data.rev === 'number' ? data.rev : null, data.deleted === true);
       break;
     case 'agent':
-      if (typeof data.sessionId === 'string') patchSession(data.sessionId, s => ({ ...s, agents: updateAgent(s.agents ?? [], data.agent) }));
+      { const here = chatOf(data.sessionId as string); if (here) shareChange(here, { ...here, agents: updateAgent(here.agents ?? [], data.agent) }); }
       break;
     case 'browser-view':
       applyBrowserViewEvent(data);
       break;
-    default:
-      break;
   }
 }
 
-/** QAGUI 0213: how long one start-up GET may take, how often it is tried, and the pause between tries (a test may shorten them). */
+/** Of one read at the start. A test may shorten them. */
 export const bootstrapTiming = { timeoutMs: 8000, tries: 3, backoffMs: 400 };
 
-/** One GET with a time limit, tried again after a timeout, a lost connection or a host error. A refusal (4xx) is final. */
+/** Tried again after a timeout, a lost connection or an error of the host. A refusal (4xx) is final. */
 export async function getWithRetry<T>(path: string): Promise<T> {
   const { timeoutMs, tries, backoffMs } = bootstrapTiming;
   let last: unknown;
@@ -1420,6 +1247,8 @@ export async function getWithRetry<T>(path: string): Promise<T> {
 }
 
 let closeEvents: (() => void) | null = null;
+let eventsAsked!: () => void;
+const eventsOpening = new Promise<void>(resolve => { eventsAsked = resolve; });
 let booting: Promise<void> | null = null;
 export function bootstrap() {
   return booting ??= startHost().finally(() => { booting = null; });
@@ -1439,7 +1268,7 @@ async function startHost() {
       }),
       new Promise<never>((_, reject) => { chatsTimer = setTimeout(() => reject(new Error('The chats did not load in time')), bootstrapTiming.timeoutMs); }),
     ]).catch(() => { sessionWriter.enable(); }).finally(() => clearTimeout(chatsTimer));
-    // Only what the first screen cannot do without holds up 'live'; the rest is read at the same time and fills in when it arrives.
+    // Only what the first screen cannot do without holds up 'live'; the rest fills in when it arrives.
     const soft = <T,>(path: string) => getWithRetry<T>(path).catch(() => null);
     void refreshModelProviders();
     void loadSkills();
@@ -1465,48 +1294,53 @@ async function startHost() {
       engine,
       workspacePath: workspaceState.workspaces[0]?.path ?? '',
       workspaces: workspaceState.workspaces,
-      activeWorkspace: workspaceState.workspaces.some(w => w.id === state.activeWorkspace) ? state.activeWorkspace : workspaceIdForSession(workspaceState.workspaces, state.sessions.find(s => s.id === state.activeSession)) ?? workspaceState.workspaces[0]?.id ?? null,
+      activeWorkspace: workspaceState.workspaces.some(w => w.id === state.activeWorkspace) ? state.activeWorkspace : workspaceIdForSession(workspaceState.workspaces, chatOf(state.activeSession)) ?? workspaceState.workspaces[0]?.id ?? null,
       connection: 'live',
     });
     void late.hardware.then(hardware => { if (hardware) set({ hardware }); });
     void late.monitor.then(monitor => { if (monitor && state.monitor === previousMonitor) set({ monitor }); });
     void late.imageModels.then(imageModels => { if (imageModels) set({ imageModels }); });
     void late.runtime.then(runtime => { if (runtime) set({ runtime }); });
-    if (!shellAnnounced) { shellAnnounced = true; void announcePortNotice(); rememberShellLanguage(state.language); }
+    if (!shellAnnounced) { shellAnnounced = true; void announcePortNotice(); void announceFiles(); rememberShellLanguage(state.language); }
+    if (closeEvents && liveTurns.size) return;   // running answers travel on this stream, and it connects again by itself
     closeEvents?.();
     let reconnect = false;
     closeEvents = onEvent(applyEvent, (status) => {
       if (status === 'offline') reconnect = true;
       if (status === 'live' && reconnect) {
         reconnect = false;
-        // The restarted host may have new logs, config or readiness. Refresh
-        // those facts in place while retaining conversations and unsent drafts.
-        // A reply the agent began by itself while the event stream was down was announced to no one: ask for it now.
-        void bootstrap().then(() => takeOverTurns());
+        // The host may have new logs, settings or models, and a reply that the agent began meanwhile was announced to no one. Conversations and drafts stay.
+        askBrowserViews();
+        void bootstrap().then(() => {
+          const id = state.activeSession;
+          if (id) { void loadGoal(id); void loadPlan(id); void loadQueue(id); }
+          return takeOverTurns().then(() => askCardEnds());
+        });
         return;
       }
       set({ connection: status });
     });
+    eventsAsked();
   } catch (err) {
     set({ ready: true, connection: 'offline' });
     pushToast(
       'error',
       'Engine host unreachable',
-      err instanceof Error ? err.message : 'Start it with `npm run host` and reload.',
+      messageOf(err) ?? 'Start it with `npm run host` and reload.',
     );
   }
 }
 
 /* ------------------------------------------------------------- reads/writes */
 
-export async function refreshHardware() {
-  set((s) => ({ busy: { ...s.busy, hardware: true } }));
-  try {
-    set({ hardware: await api.get<Hardware>('/api/hardware?reprobe=1') });
-  } finally {
-    set((s) => ({ busy: { ...s.busy, hardware: false } }));
-  }
+const setBusy = (key: string, on: boolean, more?: Partial<AppState>) => set(s => ({ busy: { ...s.busy, [key]: on }, ...more }));
+/** The mark stands while this runs. */
+async function busyWith<T>(key: string, work: () => Promise<T>, more?: Partial<AppState>) {
+  setBusy(key, true, more);
+  try { return await work(); } finally { setBusy(key, false); }
 }
+
+export async function refreshHardware() { await busyWith('hardware', async () => set({ hardware: await api.get<Hardware>('/api/hardware?reprobe=1') })); }
 
 function modelFits(id: string) {
   const model = state.library?.variants.find(v => v.id === id);
@@ -1518,9 +1352,7 @@ function modelFits(id: string) {
 }
 
 export async function selectImageModel(selected: ImageModelChoice) {
-  set(s => ({ busy: { ...s.busy, 'image:select': true } }));
-  try { set({ imageModels: await api.patch<ImageModelLibrary>('/api/image-models', { selected }) }); }
-  finally { set(s => ({ busy: { ...s.busy, 'image:select': false } })); }
+  await busyWith('image:select', async () => set({ imageModels: await api.patch<ImageModelLibrary>('/api/image-models', { selected }) }));
 }
 export async function installImageModel(id: Exclude<ImageModelChoice, 'off'>) {
   set({ imageModels: await api.post<ImageModelLibrary>(`/api/image-models/${id}/install`) });
@@ -1533,69 +1365,63 @@ export async function applyImageModel() {
 }
 
 export async function installVariant(id: string) {
-  // Download eligibility is checked against disk space by the host. Runtime fit
-  // is reviewed separately when the model is loaded.
+  // The host checks the disk space; memory is asked at the load.
   if (state.busy[`install:${id}`]) return false;
-  set((s) => ({ busy: { ...s.busy, [`install:${id}`]: true } }));
-  try {
+  return busyWith(`install:${id}`, async () => { try {
     const library = libraryResponse(await api.post<ModelLibrary>(`/api/models/${id}/install`));
     set({ library });
     const complete = library.variants.find(v => v.id === id)?.state === 'installed';
     pushToast(complete ? 'success' : 'info', complete ? 'Files installed' : library.mode === 'simulated' ? 'Example installation started' : 'Download started', complete ? 'Load the model to start a request.' : 'Progress is shown in Models.');
     return true;
   } catch (err) {
-    pushToast('error', 'Download failed', err instanceof Error ? err.message : undefined);
+    pushToast('error', 'Download failed', messageOf(err));
     return false;
-  } finally {
-    set((s) => ({ busy: { ...s.busy, [`install:${id}`]: false } }));
-  }
+  } });
 }
 
 export async function cancelInstall(id: string) {
-  try { set({ library: libraryResponse(await api.post<ModelLibrary>(`/api/models/${id}/cancel`)) }); } catch (e) { pushToast('error', 'Cancel failed', e instanceof Error ? e.message : String(e)); }
+  try { set({ library: libraryResponse(await api.post<ModelLibrary>(`/api/models/${id}/cancel`)) }); } catch (e) { pushToast('error', 'Cancel failed', errorText(e)); }
 }
 
 export async function loadVariant(id: string) {
-  if (!modelFits(id)) return false;
-  if (!lifecycleAvailable()) return false;
-  set((s) => ({ busy: { ...s.busy, [`load:${id}`]: true }, actionError: null }));
-  try {
+  if (!modelFits(id) || !lifecycleAvailable()) return false;
+  return busyWith(`load:${id}`, async () => { try {
     const library = libraryResponse(await api.post<ModelLibrary>(`/api/models/${id}/load`));
     set({ library });
-    const model = library.variants.find(v => v.id === id);
+    const model = library.variants.find(v => v.id === id), example = library.mode === 'simulated';
     if (library.loaded !== id || model?.state !== 'loaded') throw new Error(model?.error ?? 'The model did not finish loading.');
-    pushToast('success', library.mode === 'simulated' ? 'Example model ready' : 'Model loaded', library.mode === 'simulated' ? 'Answers are simulated samples, not from a real model.' : 'Ready for a request.');
+    pushToast('success', example ? 'Example model ready' : 'Model loaded', example ? 'Answers are simulated samples, not from a real model.' : 'Ready for a request.');
     return true;
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'The model did not load.';
-    set({
-      actionError: {
-        label: 'Could not load model',
-        message,
-        retry: () => void loadVariant(id),
-      },
-    });
+    const message = messageOf(err) ?? 'The model did not load.';
+    set({ actionError: { label: 'Could not load model', message, retry: () => void loadVariant(id) } });
     pushToast('error', 'Could not load model', message);
     return false;
-  } finally {
-    set((s) => ({ busy: { ...s.busy, [`load:${id}`]: false } }));
-  }
+  } }, { actionError: null });
 }
 
 export async function unloadModel() {
   if (!lifecycleAvailable()) return false;
-  set(s => ({ busy: { ...s.busy, unload: true } }));
-  try {
+  return busyWith('unload', async () => { try {
     const previousInstance=state.runtime?.defaultId;
     const library = libraryResponse(await api.post<ModelLibrary>('/api/models/unload'));
-    const runtime=await api.get<RuntimeModels>('/api/runtime');
-    set({runtime});
-    set({ library });
+    const runtime = await api.get<RuntimeModels>('/api/runtime');
+    set({ runtime, library });
     if (previousInstance?runtime.instances.some(i=>i.id===previousInstance):library.loaded!==null) throw new Error('The engine still reports this model instance as loaded.');
     pushToast('info', 'Model unloaded', library.mode === 'simulated' ? 'Example load state cleared.' : 'Model memory released.');
     return true;
-  } catch (err) { pushToast('error', 'Unload failed', err instanceof Error ? err.message : String(err)); return false; }
-  finally { set(s => ({ busy: { ...s.busy, unload: false } })); }
+  } catch (err) { pushToast('error', 'Unload failed', errorText(err)); return false; } });
+}
+
+/** "Unload model" of the command list: the chat's model on Strata's own engine, else the example one. */
+export async function unloadChatModel() {
+  const loaded = chatInstance(nativeState());
+  if (!loaded) return unloadModel();
+  if (!lifecycleAvailable()) return false;
+  return busyWith('unload', async () => {
+    try { await nativeAction(`instances/${loaded.id}/unload`); pushToast('success', 'Model unloaded', loaded.label); return true; }
+    catch (err) { pushToast('error', 'Unload failed', errorText(err)); return false; }
+  });
 }
 
 export async function removeVariant(id: string) {
@@ -1605,18 +1431,7 @@ export async function removeVariant(id: string) {
     const remaining = library.variants.find(v => v.id === id);
     if (remaining && remaining.state !== 'available') throw new Error('The model files were not removed.');
     pushToast('success', local ? 'Local model removed' : 'Files removed', local ? 'The original GGUF files are kept.' : library.mode === 'simulated' ? 'Example install state cleared.' : 'Model files removed from disk.'); return true;
-  } catch (e) { pushToast('error', 'Remove failed', e instanceof Error ? e.message : String(e)); return false; }
-}
-
-export async function waitForInstalled(id: string) {
-  const deadline = Date.now() + 60 * 60 * 1000;
-  while (Date.now() < deadline) {
-    const v = state.library?.variants.find(v => v.id === id);
-    if (v && ['installed', 'loaded'].includes(v.state)) return;
-    if (!v || ['available', 'error'].includes(v.state)) throw new Error(v?.error ?? 'Download cancelled.');
-    await new Promise(resolve => setTimeout(resolve, 500));
-  }
-  throw new Error('Download timed out. Try again from Models.');
+  } catch (e) { pushToast('error', 'Remove failed', errorText(e)); return false; }
 }
 
 export async function saveEngine(patch: Partial<EngineConfig> | Record<string, unknown>, silent = false, requireIdle = false) {
@@ -1633,43 +1448,23 @@ export async function saveEngine(patch: Partial<EngineConfig> | Record<string, u
 export async function restartEngine() {
   if (state.library?.mode === 'simulated') { pushToast('info', 'Restart unavailable with the example engine', 'Save settings for the next load.'); return false; }
   if (!lifecycleAvailable()) return false;
-  set((s) => ({ busy: { ...s.busy, restart: true }, actionError: null }));
-  try {
+  return busyWith('restart', async () => { try {
     const engine = await api.post<EngineConfig>('/api/engine/restart');
     set({ engine });
     if (!engine.engine.running) throw new Error(engine.engine.error ?? 'The engine is not running. Load a model before applying settings.');
     pushToast('success', 'Engine restarted', 'Warm-up takes a few seconds.');
     return true;
   } catch (err) {
-    // Reported in place as well as in a toast: the toast is a summary, the
-    // surface that failed is where the retry belongs.
-    set({
-      actionError: {
-        label: 'Restart failed',
-        message: err instanceof Error ? err.message : 'The engine did not come back up.',
-        retry: () => void restartEngine(),
-      },
-    });
-    pushToast('error', 'Restart failed', err instanceof Error ? err.message : undefined);
+    // A toast is a summary; the retry belongs where it failed.
+    set({ actionError: { label: 'Restart failed', message: messageOf(err) ?? 'The engine did not come back up.', retry: () => void restartEngine() } });
+    pushToast('error', 'Restart failed', messageOf(err));
     return false;
-  } finally {
-    set((s) => ({ busy: { ...s.busy, restart: false } }));
-  }
+  } }, { actionError: null });
 }
 
-export function dismissActionError() {
-  set({ actionError: null });
-}
+export function dismissActionError() { set({ actionError: null }); }
 
-export async function resetEngine() {
-  set({ engine: await api.post<EngineConfig>('/api/engine/reset') });
-  pushToast('info', 'Back to recommended', 'Every value returned to the safe default.');
-}
-
-/**
- * Checks an engine config — the saved one by default, or a draft to preview what
- * a change would do before committing to it.
- */
+/** Without a draft: the saved one. */
 export async function validateEngine(draft?: unknown) {
   return api.post<{
     ok: boolean;
@@ -1678,13 +1473,9 @@ export async function validateEngine(draft?: unknown) {
   }>('/api/engine/validate', draft ?? {});
 }
 
-export async function exportEngine() {
-  return api.get<Record<string, unknown>>('/api/engine/export');
-}
-
 let servingRead = 0;
 function receiveServing(incoming: ServingState) {
-  // A slow response must not roll back a later event or update its timestamp.
+  // A slow answer must not roll back a later event.
   if (newestServingState(state.serving, incoming) !== incoming) return;
   servingRead++;
   set({ serving: incoming, servingAt: Date.now(), servingStale: false });
@@ -1704,34 +1495,28 @@ export async function refreshServing() {
 }
 
 export async function setCloudflare(body: {action: 'start' | 'stop' | 'prepare'; mode?: 'quick' | 'domain'; hostname?: string; token?: string}) {
-  const result = await api.post<ServingState>('/api/serving/tunnel', body);
-  receiveServing(result);
+  receiveServing(await api.post<ServingState>('/api/serving/tunnel', body));
 }
 
 export async function setLocalSharing(enabled: boolean) {
-  const result = await api.post<ServingState>('/api/serving/share', { enabled });
-  receiveServing(result);
+  receiveServing(await api.post<ServingState>('/api/serving/share', { enabled }));
 }
 
 export async function setServingAccess(patch: { otherDevices?: boolean; apiKey?: string | null }) {
-  const result = await api.patch<ServingState>('/api/serving', patch);
-  receiveServing(result);
+  receiveServing(await api.patch<ServingState>('/api/serving', patch));
 }
 
-/** #5661: let apps on this computer use this model's MCP tools through the API (off by default). */
+/** Whether apps on this computer may use this model's MCP tools through the API. */
 export async function setMcpTools(model: string, on: boolean) {
-  const result = await api.patch<ServingState>('/api/serving', mcpToolsPatch(model, on));
-  receiveServing(result);
+  receiveServing(await api.patch<ServingState>('/api/serving', mcpToolsPatch(model, on)));
 }
 
 export async function pauseServing(paused: boolean) {
-  const result = await api.patch<ServingState>('/api/serving', { pauseServing: paused });
-  receiveServing(result);
+  receiveServing(await api.patch<ServingState>('/api/serving', { pauseServing: paused }));
 }
 
 export async function cancelRequest(id: string) {
-  const result = await api.post<ServingState>(`/api/serving/requests/${encodeURIComponent(id)}/cancel`);
-  receiveServing(result);
+  receiveServing(await api.post<ServingState>(`/api/serving/requests/${encodeURIComponent(id)}/cancel`));
 }
 
 let skillRead = 0;
@@ -1739,17 +1524,11 @@ export async function setSkills(skills: Skill[]) {
   if (!Array.isArray(skills) || !skills.every(s => typeof s?.id === 'string' && typeof s.name === 'string' &&
       typeof s.enabled === 'boolean' && Array.isArray(s.triggers) && s.triggers.every(t => typeof t === 'string') &&
       (s.body == null || typeof s.body === 'string'))) throw new Error(tr('Couldn’t load skills.'));
-  // A live update or a successful edit supersedes any older inventory read.
+  // Newer than any list that is still being read.
   skillRead++;
   set({ skills, skillsStatus: 'ready' });
 }
 
-/**
- * Re-reads the skill list from the host.
- *
- * For the case where a skill was added to the workspace folder while the app was
- * open — otherwise the only way to see it is to restart.
- */
 export async function loadSkills() {
   const read = ++skillRead;
   set({ skillsStatus: 'loading' });
@@ -1761,11 +1540,10 @@ export async function loadSkills() {
   }
 }
 
-/** Re-reads the workspace tree from disk, for the same reason. */
 let workspaceRequest: { id: string | null; abort: AbortController; done: Promise<void> } | undefined;
 export function loadWorkspaceFiles(): Promise<void> {
   const id = state.activeWorkspace;
-  if (workspaceRequest?.id === id && workspaceRequest) return workspaceRequest.done;
+  if (workspaceRequest?.id === id) return workspaceRequest.done;
   workspaceRequest?.abort.abort();
   const abort = new AbortController();
   const done = api.get<{ path: string; entries: WorkspaceFile[] }>(`/api/workspace${id ? '?root=' + encodeURIComponent(id) : ''}`, abort.signal)
@@ -1774,7 +1552,7 @@ export function loadWorkspaceFiles(): Promise<void> {
     }).catch(err => {
       if (!abort.signal.aborted) {
         set({ files: [] });
-        pushToast('error', 'Could not open this folder', err instanceof Error ? err.message : undefined);
+        pushToast('error', 'Could not open this folder', messageOf(err));
       }
     }).finally(() => { if (workspaceRequest?.abort === abort) workspaceRequest = undefined; });
   workspaceRequest = { id, abort, done };
@@ -1789,23 +1567,14 @@ export async function toggleSkill(id: string, enabled: boolean) {
   await setSkills(skills);
 }
 
-export async function editSkill(id: string, patch: Partial<Pick<Skill, 'name' | 'description' | 'body' | 'triggers' | 'enabled' | 'onlyIn'>>) {
-  await setSkills(await api.patch<Skill[]>(`/api/skills/${encodeURIComponent(id)}`, patch));
+/** `opened`: the skill as the form showed it. The host refuses fields that another window changed since. */
+export async function editSkill(opened: Skill, patch: Partial<Pick<Skill, 'name' | 'description' | 'body' | 'triggers' | 'enabled' | 'onlyIn'>>) {
+  const was = Object.fromEntries((Object.keys(patch) as (keyof typeof patch)[]).map(k => [k, opened[k]]));
+  await setSkills(await api.patch<Skill[]>(`/api/skills/${encodeURIComponent(opened.id)}`, { ...patch, was }));
 }
 
 export async function deleteSkill(id: string) {
   await setSkills(await api.del<Skill[]>(`/api/skills/${encodeURIComponent(id)}`));
-}
-
-/**
- * Narrows a skill to the workspace you are in, or widens it again.
- *
- * Passing null clears the narrowing. The host resolves `onlyIn` against the
- * workspace the request came from, so the answer depends on where the reader
- * is rather than on a single global switch.
- */
-export async function scopeSkill(id: string, workspaceId: string | null) {
-  await setSkills(await api.patch<Skill[]>(`/api/skills/${encodeURIComponent(id)}`, { onlyIn: workspaceId }));
 }
 
 /* ---------------------------------------------------------------- sessions */
@@ -1813,7 +1582,7 @@ export async function scopeSkill(id: string, workspaceId: string | null) {
 const chatTransport = createHttpTransport();
 let saveToast: string | null = null;
 let pendingRecovery: string | null = null;
-// An earlier GET must never resurrect a removed row. A new host save after deletion can recreate the same id.
+// An older read must never bring a removed chat back, but a later save of the host can make the same id again.
 const deletedChats = new Map<string, number>();
 function recordDeletion(id: string) {
   deletedChats.set(id, (deletedChats.get(id) ?? 0) + 1);
@@ -1885,9 +1654,8 @@ const sessionWriter = createSessionWriter({
   transport: chatTransport,
   delayMs: 15_000,
   maxDelayMs: 30_000,
-  enabled: false,   // on once the host's chats have been read (loadChatsFromHost), so an older copy here never replaces a newer file
-  // Nothing is trimmed to fit (#5192). A chat the host cannot write keeps its last file and stays whole here; it is reported and
-  // tried again. A host that does not answer is retried quietly: that is the app being down, not a full disk.
+  enabled: false,   // until the host's chats have been read, so that an older copy here never replaces a newer file
+  // Nothing is trimmed to fit. A host that does not answer is the app being down, not a full disk: tried again quietly.
   onResult: (result: SaveResult) => {
     // A global warning can be about another chat. Resolve each pending
     // composer receipt independently, including mixed conflicts and IO errors.
@@ -1951,42 +1719,36 @@ const sessionWriter = createSessionWriter({
   },
 });
 
-// Until the handover finishes, leave unedited browser copies alone, even if the startup timeout enables saves.
+// Until the handover ends, copies of the browser that nobody edited are not saved, also when the time limit of the start enables saves.
 for (const s of state.sessions) sessionWriter.adopt(s, null);
 
-/** The chats the host could not write, as one JSON text (to keep a copy by hand), or null when all are saved. */
+/** As one JSON text; null when all are saved. */
 export function unsavedSessionsJson(): string | null {
   const unsaved = sessionWriter.unsaved();
   return unsaved.length ? exportSessions(unsaved) : null;
 }
 
-/**
- * Save the chat list. A one-off change (new, rename, delete, pin) is sent now; `soon` is for the streaming
- * path, where a write per token grew the renderer to gigabytes (#3604, #3603): those are coalesced to one a second.
- */
+/** `soon` (a reply being written) waits for others: a write per token grew the page to gigabytes. */
 function persistSessions(sessions: Session[], soon = false) {
   sessionWriter.schedule(sessions);
   if (!soon) void sessionWriter.flush();
 }
 
-/** Send the newest chat list now: a turn ended, or the page is going away. */
-export function flushSessions(): Promise<SaveResult> {
-  return sessionWriter.flush();
-}
+export function flushSessions(): Promise<SaveResult> { return sessionWriter.flush(); }
 
-/** The page is going away: send what can still be sent, and keep a last-moment copy of what the host has not confirmed (taken back at the next start). */
+/** Sends what can still be sent, and keeps a copy of what the host has not confirmed (taken back at the next start). */
 function leavingPage() {
   saveUiResumeSnapshot({
     activeSession: state.activeSession,
     remoteModel: state.remoteModel,
-    previewOpen: state.sessions.find(s => s.id === state.activeSession)?.previewOpen ?? null,
+    previewOpen: chatOf(state.activeSession)?.previewOpen ?? null,
   });
   void sessionWriter.flush();
-  // Another window can replace or delete a clean chat without scheduling a local write.
+  // Not only changes of this window: another one can replace or delete a clean chat.
   const unconfirmed = sessionWriter.notOnHost(state.sessions);
   if (unconfirmed.length) {
     try {
-      // Another window may have left unconfirmed chats that our writer has never seen.
+      // The copy there may be another window's.
       const ours = chatsRead && browserStorage.getItem(PENDING_KEY) === pendingRecovery;
       if (keepLastMomentCopy(browserStorage, unconfirmed, sessionWriter.rev, recoveredChat) && ours) pendingRecovery = browserStorage.getItem(PENDING_KEY);
     } catch { /* storage unavailable */ }
@@ -2075,6 +1837,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined' && window.a
     (trashSweep as unknown as { unref?: () => void }).unref?.();
   };
   window.addEventListener('pagehide', leavingPage);
+  // How a new chat may act counts in every window at once.
+  window.addEventListener('storage', e => { if (e.key === PREFS_KEY) set({ chatDefaults: loadPrefs().chatDefaults }); });
   document.addEventListener?.('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       leavingPage();
@@ -2087,17 +1851,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined' && window.a
       startTrashSweep();
     }
   });
-  window.addEventListener('focus', () => { idleRefresh.onReturn(); });
+  window.addEventListener('focus', () => { idleRefresh.onReturn(); if (state.activeSession) sendLater(state.activeSession); });
   idleRefresh.start();
   startTrashSweep();
 }
 
 let chatsRead = false;
 let readGeneration = 0;
-/**
- * The first read of the chats at start, and again after the host came back: the host's files become the chats shown (the browser's
- * old chats are handed over first, once), then saving starts. A host that does not answer leaves the page as it is.
- */
+/** At the start, and when the host came back: the browser's old chats are handed over (once), the host's become the chats shown, then saving starts. Without an
+ * answer the page stays as it is. */
 export async function loadChatsFromHost(onPriority?: () => void) {
   const generation = ++readGeneration;
   if (chatsRead) { await syncChatsFromHost(generation); return; }
@@ -2109,8 +1871,7 @@ export async function loadChatsFromHost(onPriority?: () => void) {
       id: initialRoute.param ?? readUiResume()?.activeSession ?? undefined,
       showBlank() {
         if (generation !== readGeneration || state.ready || state.sessions.length) return;
-        // A new conversation can be sent while a large history is still loading.
-        // Its first save must land before the host starts generating.
+        // A conversation can begin while a large history is still loading. Its first save must land before the host starts generating.
         sessionWriter.enable();
         onPriority();
       },
@@ -2118,8 +1879,7 @@ export async function loadChatsFromHost(onPriority?: () => void) {
         if (generation !== readGeneration || state.ready || state.sessions.length || deletedChats.has(raw.id) || raw.archived || raw.trashedAt) return;
         prioritySession = fixSession(raw);
         sessionWriter.adopt(prioritySession, rev, raw);
-        // This is a cold open with a known base revision and no pending browser
-        // recovery. Edits can now save even while the other chats are in flight.
+        // The revision is known and nothing of the browser waits: this chat can be saved while the others are read.
         sessionWriter.enable();
         set({ historyLoading: true, sessions: [prioritySession], activeSession: raw.id });
         onPriority();
@@ -2134,7 +1894,7 @@ export async function loadChatsFromHost(onPriority?: () => void) {
   });
   if (generation !== readGeneration) return;
   if (result.offline) {
-    // Keep the browser copy already shown and any work done while waiting. Never mark failed writes as saved.
+    // The copy that is shown stays, and any work done while waiting. Never mark failed writes as saved.
     if (!state.sessions.length) {
       const fallback = readBrowserSessions(browserStorage).sessions.filter(s => !deletedChats.has(s.id)).map(fixSession);
       for (const s of fallback) sessionWriter.adopt(s, null);
@@ -2144,8 +1904,7 @@ export async function loadChatsFromHost(onPriority?: () => void) {
     set({ historyOffline: true });
     return;
   }
-  // Sessions are immutable. Rebase the read onto the actual window, including changes already saved during a slow GET.
-  // In particular, never run fixSession on an active reply (it marks streaming replies as interrupted).
+  // Laid onto the window as it is now, with the changes made meanwhile. An active reply must not go through fixSession: that marks it interrupted.
   const baseline = new Map(atStart.map(s => [s.id, s]));
   const keep = state.sessions.filter(s => baseline.get(s.id) !== s || liveTurns.has(s.id) || sessionWriter.dirty(s)
     || (result.revs.has(s.id) && sessionWriter.rev(s.id) >= result.revs.get(s.id)!));
@@ -2161,7 +1920,7 @@ export async function loadChatsFromHost(onPriority?: () => void) {
     sessions.push(session);
   }
   chatsRead = true;
-  // An edit during the GET can take precedence over a recovered copy. Leave that copy available to the next start.
+  // An edit during the read can win over a recovered copy: that copy stays for the next start.
   pendingRecovery = result.recovered.some(id => keepIds.has(id)) ? null : result.pending ?? null;
   const restored = new Set(sessions.slice(keep.length));
   if (prioritySession) {
@@ -2173,21 +1932,20 @@ export async function loadChatsFromHost(onPriority?: () => void) {
   set({ sessions, damagedChats: result.damaged, newerChats: result.newer, historyOffline: false,
     historyFailures: historyFailuresWithChanges(result.readFailures), chatVersions: result.conflicts });
   const resumed = hydrateInitialUiResume(endPreviewDeferral) ?? readUiResume();
-  // Only restore the last selection during boot. A delayed history response
-  // cannot retarget a new draft in an already interactive window.
+  // Only while the page starts: later it would take the person out of what they do.
   if (!state.ready && !state.activeSession && resumed?.activeSession && sessions.some(s => s.id === resumed.activeSession && !s.trashedAt && !s.archived && !s.summary)) {
     set({ activeSession: resumed.activeSession });
   }
-  // Whatever the host does not have yet (a chat it refused during the move, a last-moment copy) is sent now; a refusal raises the notice.
+  // What the host does not have yet (refused during the move, a last-moment copy) is sent now.
   sessionWriter.schedule(state.sessions);
   sessionWriter.enable();
   pruneExpiredTrash();
-  void resumeSessions(restored);
+  await resumeSessions(restored);
 }
 
-/** One chat that another window saved or removed: taken over unless this window is working in it. */
+/** Taken over unless this window works in the chat. */
 export async function applyChatChange(id: string, rev: number | null, deleted: boolean) {
-  const here = state.sessions.find(s => s.id === id);
+  const here = chatOf(id);
   if (deleted) {
     settleRefresh(id);
     // A damaged file is not a session, so it is dropped from its own list: the other window's delete clears the row here too (#5421).
@@ -2213,20 +1971,23 @@ export async function applyChatChange(id: string, rev: number | null, deleted: b
   await refreshRevision(id, ticket);
 }
 
-/** Recheck ownership after the GET. A live or locally edited row always wins. */
 function adoptChatChange(got: { session: Session; rev: number }) {
   const id = got.session.id;
   if (got.rev <= sessionWriter.rev(id) || got.rev < (outstanding.get(id)?.rev ?? 0) || sessionWriter.deleting(id)) return;
   const fresh = state.sessions.find(s => s.id === id);
   if (fresh && (liveTurns.has(id) || sessionWriter.dirty(fresh))) return;
-  const session = got.session.summary ? got.session : repairSession(got.session);
+  const session = inMode(got.session.summary ? got.session : repairSession(got.session));
   sessionWriter.adopt(session, got.rev, got.session);
   const next = fresh ? state.sessions.map(s => (s.id === id ? session : s)) : [...state.sessions, session].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
   if (sessionWriter.hasPending()) sessionWriter.schedule(next);
   set({ sessions: next, ...(session.trashedAt && state.activeSession === id ? { activeSession: null } : {}) });
+  // The question is saved just before the host gets it.
+  if (state.activeSession === id && session.messages.at(-1)?.streaming) setTimeout(() => void followAnswer(id), 300);
+  // The window that asked shows another chat: of those that show this one, the one the person is in sends.
+  else if (state.activeSession === id && windowInFront()) sendLater(id);
 }
 
-/** After the host was away: take over what other windows saved or removed meanwhile. */
+/** What other windows saved or removed while the host was away. */
 async function syncChatsFromHost(generation: number) {
   const before = state.sessions.map(s => ({ session: s, rev: sessionWriter.rev(s.id) }));
   const retry = [...outstanding].filter(([, ticket]) => ticket.warned);
@@ -2251,7 +2012,7 @@ async function syncChatsFromHost(generation: number) {
   if (generation !== readGeneration) return;
   for (const { session, rev } of before) {
     if (rev <= 0 || onHost.has(session.id)) continue;
-    // An incomplete index is not evidence that a file was deleted. Only a confirmed 404 drops a clean row here.
+    // An incomplete list is no evidence that a file was deleted: only a 404 is.
     const got = await chatTransport.get(session.id).catch(() => undefined);
     if (generation !== readGeneration) return;
     if (!state.sessions.includes(session) || sessionWriter.rev(session.id) !== rev) continue;
@@ -2291,18 +2052,18 @@ export async function retryChatHistory() {
 
 export function reviewChat(id: string | null) { if (id && loadBeforeEdit(id, () => reviewChat(id))) return; set({ reviewChatId: id }); }
 
-/** A copy cannot inherit permission grants, active requests or a resumable goal. */
+/** A copy takes over no permission, no active request and no goal that could go on. */
 function detachedMessage(m: ChatMessage): ChatMessage {
   return { ...m, retriedIn: undefined, requestId: undefined, streaming: false, interrupted: undefined, planRun: undefined,
     stopped: m.streaming || m.stopped, drafts: undefined,
     tools: m.tools?.map(t => t.state === 'proposed' || t.state === 'running'
       ? { ...t, live: false, state: 'denied', result: 'This action belonged to the original chat.' }
-      : { ...t, live: false }) };
+      : { ...t, live: false, ...(t.background ? { background: undefined, unsure: true, verb: 'Ran a command' } : {}) }) };
 }
 
 function recoveredChat(raw: Session, id = uid('s')): Session {
   const source = fixSession(raw);
-  const at = new Date().toISOString();
+  const at = isoNow();
   return { ...source, id, title: tr('{0} (recovered)', [source.title]), defaultTitle: false,
     pinned: false, archived: false, archivedAt: undefined, trashedAt: undefined, createdAt: at, updatedAt: at,
     loop: undefined, agents: undefined, timeSkips: undefined, previewOpen: undefined,
@@ -2311,14 +2072,14 @@ function recoveredChat(raw: Session, id = uid('s')): Session {
 }
 
 export async function recoverChatCopy(raw: Session, localConflict: boolean) {
-  const original = state.sessions.find(s => s.id === raw.id);
+  const original = chatOf(raw.id);
   if (!original || (localConflict && (original !== raw || liveTurns.has(raw.id)))) throw new Error('The chat changed. Review it again.');
   const copy = recoveredChat(raw);
-  // First guarantee an independent file. Never discard an unsaved version if this fails.
+  // First a file of its own. An unsaved version is never given up when this fails.
   const result = await chatTransport.put(copy.id, JSON.stringify(copy), 0);
   if (result.conflict) throw new Error('Could not save this copy. Please try again.');
   sessionWriter.adopt(copy, result.rev);
-  const replace = localConflict && original === state.sessions.find(s => s.id === raw.id) && !liveTurns.has(raw.id);
+  const replace = localConflict && original === chatOf(raw.id) && !liveTurns.has(raw.id);
   if (replace) sessionWriter.forget(raw.id);
   const sessions = [copy, ...state.sessions.filter(s => s.id !== copy.id && (!replace || s.id !== raw.id))];
   set({ sessions, activeSession: copy.id, reviewChatId: null });
@@ -2328,31 +2089,29 @@ export async function recoverChatCopy(raw: Session, localConflict: boolean) {
   pushToast('success', 'Saved as a separate chat');
 }
 
-/** Delete a chat file the host cannot read. The file goes; nothing else changes (#5421). */
 export async function deleteDamagedChat(id: string) {
   try {
     await chatTransport.remove(id);
     set({ damagedChats: state.damagedChats.filter(d => d !== id) });
-    // dmg09 (coordinator 11-16) says what happened, so it is the toast after the delete, not the question before it
     pushToast('success', tr('{0} was deleted. Your other chats are not affected.', [`${id}.json`]));
   } catch (e) {
-    pushToast('error', 'The chat file could not be deleted', e instanceof Error ? e.message : String(e));
+    pushToast('error', 'The chat file could not be deleted', errorText(e));
   }
 }
 
 export function newSession(): Session {
+  const at = isoNow();
   const session: Session = {
     id: uid('s'),
     title: 'New conversation',
     defaultTitle: true,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    createdAt: at,
+    updatedAt: at,
     messages: [],
     workspace: state.workspaces.find(w => w.id === state.activeWorkspace)?.path ?? state.workspacePath,
     tokensIn: 0,
     tokensOut: 0,
-    // A new chat starts from what the person set in Settings (#4847; with the stored defaults untouched these are the very values a
-    // chat with no preference showed before), on the model the composer shows: the open chat's model, or the choice made before any chat was open.
+    // The model is the one the composer shows: that of the open chat, or a choice made before any chat was open.
     preferences: {
       ...state.chatDefaults,
       ...(state.remoteModel ? { remoteModel: state.remoteModel } : {}),
@@ -2365,44 +2124,93 @@ export function newSession(): Session {
   return session;
 }
 
+/** The file may be older than the mode this window knows. */
+function inMode(session: Session): Session {
+  const mode = modeTalks.get(session.id)?.mode;
+  return !mode || session.preferences?.mode === mode ? session : { ...session, preferences: { ...session.preferences, mode } };
+}
+/** Saved by the window that picked it, or that has the reply; the others only show it. */
+function showMode(id: string, mode: ChatMode, own: boolean) {
+  modeTalk(id).mode = mode;
+  const here = chatOf(id);
+  if (!here) return;
+  const next = inMode(here);
+  if (next === here) return;
+  if (liveTurns.has(id) || sessionWriter.dirty(here) || (own && !writtenElsewhere(id))) return patchSession(id, () => next, false);
+  sessionWriter.adopt(next, sessionWriter.rev(id));
+  set({ sessions: state.sessions.map(s => s === here ? next : s) });
+}
+const UNSURE_MODE = 'Could not confirm the permission change', MODE_NAMES = { chat: 'Chat only', manual: 'Ask first', plan: 'Read only', bypass: 'Auto' };
+/** A pick made here waits no more: it was answered, or a newer word took its place. */
+function closePick(talk: ModeTalk) {
+  const { words } = talk;
+  Object.assign(talk, { open: false, words: undefined });
+  if (words && !waitsBehind(words)) dismissToast(words);
+}
+/** A word of the host: its answer to the pick with the number `to`, an event, or the list after a reconnect. The newest counts, a pick made here included. Only
+ * the answer ends the wait for an own pick, as the host tells a pick before it is in force. `why`: it could not be, and the chat has its old mode again. */
+function hearMode(id: string, { mode, n, why }: { mode: ChatMode; n: number; why?: string }, to?: number) {
+  const talk = modeTalk(id), { open } = talk;
+  talk.host = mode;
+  if (!(n >= talk.n) || (open && n === talk.n && to !== n)) return;
+  if (open && why) {
+    const names = [tr(MODE_NAMES[talk.mode as keyof typeof MODE_NAMES]), tr(MODE_NAMES[mode as keyof typeof MODE_NAMES]), chatOf(id)?.title ?? ''];
+    pushToast('warn', mode === talk.mode ? UNSURE_MODE : tr('{0} could not be set. The chat “{2}” is in {1} again.', names), why);
+  }
+  closePick(talk); talk.n = n;
+  showMode(id, mode, open && !!why);
+}
+/** Shown at once. Its number is the time, and greater than all that this page has heard of the chat. */
+function pickMode(id: string, mode: ChatMode, open: boolean) {
+  const talk = modeTalk(id);
+  if (!talk.open) talk.host = chatOf(id)?.preferences?.mode ?? 'manual';
+  closePick(talk);
+  Object.assign(talk, { n: Math.max(Date.now(), talk.n + 1), open });
+  showMode(id, mode, true);
+  if (open) void tellMode(id, mode, talk);
+}
+/** Until the host has answered or a newer pick is there. The number lets it hear a pick twice, or two in the wrong order. */
+async function tellMode(sessionId: string, mode: ChatMode, talk: ModeTalk) {
+  const { n } = talk, open = () => talk.n === n && talk.open && !!chatOf(sessionId);
+  later(modeWaits.warn, () => { if (open()) holdToast(talk.words = pushToast('warn', UNSURE_MODE, liveTurns.has(sessionId) || writtenElsewhere(sessionId) ? 'Until then a running reply goes on in the mode before. Press Stop to end it.' : undefined)); });
+  for (let wait = modeWaits.again; open(); wait = Math.min(wait * 2, modeWaits.most)) {
+    try {
+      const has = await api.post<{ mode: ChatMode; n: number; why?: string; waiting?: number }>('/api/chat/mode', { sessionId, mode, n }, AbortSignal.timeout?.(modeWaits.most));
+      hearMode(sessionId, has, n);
+      if (has.waiting) pushToast('info', 'Earlier requests still need your approval.');
+      break;
+    } catch (error) {
+      const said = error instanceof ApiError ? error.body as { error?: string; mode?: ChatMode; n?: number } | undefined : undefined;
+      if (!said?.error) { await new Promise<void>(resolve => later(wait, resolve)); continue; }   // no word of the host
+      hearMode(sessionId, { mode: said.mode ?? talk.host!, n: said.n ?? n, why: messageOf(error) }, n);
+      break;
+    }
+  }
+  if (talk.n === n) closePick(talk);   // also when the chat was deleted
+}
+
 export function setChatPreferences(id: string | undefined, preferences: NonNullable<Session['preferences']>) {
-  const sessionId = id ?? newSession().id;
-  const apply = () => patchSession(sessionId, s => ({ ...s, preferences: { ...s.preferences, ...preferences } }), false);
-  const turn = liveTurns.get(sessionId);
-  const mode = preferences.mode;
-  if (!mode || !turn?.agent) { apply(); return; }
-  // Keep the displayed mode aligned with the running agent. In particular,
-  // selecting Chat only cannot remove tools from an existing agent reply.
-  if (mode === 'chat') { pushToast('info', 'Stop this reply or wait for it to finish before switching to Chat only.'); return; }
-  if (turn.modeChanging || turn.stopping || !turn.requestId) { pushToast('info', 'Wait a moment before changing the mode.'); return; }
-  turn.modeChanging = true;
-  void api.post<{ applied: boolean; waiting?: number }>('/api/chat/mode', { sessionId, requestId: turn.requestId, mode }).then(result => {
-    if (liveTurns.has(sessionId) && liveTurns.get(sessionId) !== turn) return;
-    if (!result.applied) throw new Error('Review the current reply and try again.');
-    apply();
-    if (result.waiting) pushToast('info', 'Earlier requests still need your approval.');
-  }).catch(error => {
-    pushToast('warn', 'Could not confirm the permission change', error instanceof Error ? error.message : undefined);
-  }).finally(() => { turn.modeChanging = false; });
+  const sessionId = id ?? newSession().id, { mode, ...rest } = preferences;
+  if (Object.keys(rest).length && !answeredElsewhere(sessionId)) patchSession(sessionId, s => ({ ...s, preferences: { ...s.preferences, ...rest } }), false);
+  if (!mode) return;
+  const here = chatOf(sessionId);
+  // Chat only cannot take the tools from an agent that works.
+  if (mode === 'chat' && here?.preferences?.mode !== 'chat' && (liveTurns.has(sessionId) || writtenElsewhere(sessionId))) { pushToast('info', 'Stop this reply or wait for it to finish before switching to Chat only.'); return; }
+  // Before its first message the host knows nothing of a chat: the message brings the mode.
+  pickMode(sessionId, mode, !!(here?.summary ?? here?.messages.length));
 }
 export function setPreviewTabClosed(sessionId:string|undefined, artifactId:string, closed:boolean, selected:string|null) {
   if(!sessionId)return;
   patchSession(sessionId,s=>({...s,closedPreviews:closed?[...new Set([...(s.closedPreviews??[]),artifactId])]:(s.closedPreviews??[]).filter(id=>id!==artifactId),previewOpen:selected??undefined}),false);
 }
-/** #5548: the preview panel was closed. The chat forgets which preview was open, so the next start does not open the panel again; the tabs
- * stay, and picking one opens and remembers it as before. */
+/** The chat forgets which preview was open, so the next start does not open the panel again. The tabs stay. */
 export function setPreviewPanelClosed(sessionId: string | undefined) {
   if (!sessionId) return;
   if (hasActiveBrowserView(sessionId)) void closeBrowserSession(sessionId);
   patchSession(sessionId, s => s.previewOpen === undefined ? s : { ...s, previewOpen: undefined }, false);
 }
-export function createChatShowcase() {
-  const session=newSession();const at=new Date().toISOString();
-  patchSession(session.id,s=>({...s,title:'Chat showcase · code, tools & media',showcase:true,statsAvailable:true,tokensIn:28000000,tokensOut:4000000,messages:showcaseMessages(at),agents:SHOWCASE_AGENTS,showcaseAgentStates:true}));
-  go('chat',session.id);
-}
 
-/** A visible example for checking the subagent interface in the design build. */
+/** For a look at the subagent interface in the design build. */
 export function createSubagentExample() {
   const session = newSession(); const now = Date.now();
   patchSession(session.id, s => ({ ...s, title: 'Subagent preview', showcase: true, showcaseAgentStates: true,
@@ -2415,17 +2223,7 @@ export function createSubagentExample() {
   go('chat', session.id);
 }
 
-export function createPreviewExamples() {
-  const session = newSession();
-  const at = new Date().toISOString();
-  patchSession(session.id, s => ({ ...s, title: 'Design review · six previews', previewOpen:'sample-website', messages: [
-    { id:uid('m'), role:'user', at, content:'Open six different output types so I can iterate on the preview design.' },
-    { id:uid('m'), role:'assistant', at, demo:true, content:'Here is a design-review workspace for Fieldnotes: a website, PDF, Markdown brief, cover image, TypeScript file and release table.\n\nAll six are loaded in the panel on the right. Switch tabs to explore each view while keeping this conversation in place.', artifacts:PREVIEW_EXAMPLES },
-  ] }));
-  go('chat', session.id);
-}
-
-/** "Continue in a new chat" on a task: a new chat whose first message is the task's findings, what it did and its files (src/lib/task-handover.ts). */
+/** The first message is what the task found and did (task-handover.ts). */
 export function continueTaskInNewChat(task: Task, message = taskHandoverMessage(task)) {
   const session = newSession();
   go('chat', session.id);
@@ -2436,8 +2234,7 @@ export function clearUnavailableSelection() {
   if (state.activeSession || state.openingChat) set({ activeSession: null });
 }
 
-/** Reopen the unsent draft in its own workspace, without creating an empty
- * history row. New chat from that composer still starts a fresh session. */
+/** In its own workspace, without an empty chat in the history. */
 export function resumeNewDraft(source: 'command' | 'history') {
   if (!state.activeSession && !state.openingChat) {
     if (source === 'history') return false;
@@ -2468,20 +2265,22 @@ export async function searchChatsOnHost(query: string): Promise<string[]> {
 /** One shared read per chat. After an await, the revision and the row's
  * identity both have to match before we may replace anything on screen. */
 export function ensureFullChat(id: string): Promise<Session | null> {
-  const row = state.sessions.find(s => s.id === id);
+  const row = chatOf(id);
   if (!row || row.trashedAt || deletedChats.has(id)) return Promise.resolve(null);
   if (!row.summary) return Promise.resolve(row);
   const existing = opening.get(id);
   if (existing) return existing;
-  const read = chatTransport.get(id).then(got => {
-    const current = state.sessions.find(s => s.id === id);
+  const read = chatTransport.get(id).then(async got => {
+    const current = chatOf(id);
     if (!current || current.trashedAt || deletedChats.has(id)) return null;
     if (!current.summary) return current;
     if (!got || got.rev < sessionWriter.rev(id) || got.rev < (outstanding.get(id)?.rev ?? 0) || sessionWriter.deleting(id)) throw new Error('Chat unavailable');
-    const full = fixSession(got.session);
+    const full = inMode(fixSession(got.session));
     sessionWriter.adopt(full, got.rev, got.session);
     set({ sessions: state.sessions.map(s => s.id === id ? full : s),
       historyFailures: state.historyFailures.filter(key => key !== id) });
+    void askCardEnds(id);
+    if (got.session.messages.at(-1)?.streaming) await followAnswer(id);
     return full.trashedAt ? null : full;
   }).catch(() => {
     if (state.sessions.some(s => s.id === id && s.summary)) {
@@ -2495,7 +2294,7 @@ export function ensureFullChat(id: string): Promise<Session | null> {
 }
 
 function loadBeforeEdit(id: string, edit: () => void) {
-  const row = state.sessions.find(s => s.id === id);
+  const row = chatOf(id);
   if (movingChats.has(id) || row?.trashedAt) return true;
   if (!row?.summary) return false;
   void ensureFullChat(id).then(full => { if (full && state.sessions.includes(full)) edit(); });
@@ -2507,8 +2306,7 @@ function trimOpenedChats(active: string) {
   recentBodies.delete(active);
   recentBodies.add(active);
   const rows = new Map(state.sessions.map(s => [s.id, s]));
-  let left = 16_000_000, slots = 6;
-  let changed = false;
+  let left = 16_000_000, slots = 6, changed = false;
   for (const id of [...recentBodies].reverse()) {
     const s = rows.get(id);
     if (!s || s.summary) { recentBodies.delete(id); continue; }
@@ -2522,7 +2320,7 @@ function trimOpenedChats(active: string) {
       messageCount: messages.length, photoIds: messages.flatMap(m => m.photos?.map(p => p.id) ?? []),
       preview: answer?.content.slice(0, 180) ?? '', needsRecovery: false, latestFinishedAt: latestFinishedAt(messages),
       boardMessages: answer ? [{ id: answer.id, role: answer.role, content: answer.content.slice(0, 280),
-        at: answer.at, error: answer.error, stopped: answer.stopped }] : [],
+        at: answer.at, error: answer.error, stopped: answer.stopped, goalEnd: answer.goalEnd, appLines: answer.appLines }] : [],
     } };
     sessionWriter.adopt(row, sessionWriter.rev(id));
     recentBodies.delete(id);
@@ -2533,8 +2331,7 @@ function trimOpenedChats(active: string) {
 }
 
 export function selectSession(id: string) {
-  // A chat comes back in the workspace it was made in, so its next turn runs in the same folder (#3754).
-  const target = state.sessions.find(s => s.id === id);
+  const target = chatOf(id);
   if (!target || target.trashedAt) return;
   if (target.summary) {
     if (state.openingChat === id) return;
@@ -2542,32 +2339,25 @@ export function selectSession(id: string) {
     void ensureFullChat(id).then(full => {
       if (state.openingChat !== id) return;
       if (full) selectSession(id);
-      else set({ openingChat: null });
+      else { set({ openingChat: null }); if (state.activeSession) sendLater(state.activeSession); }   // still here
     });
     return;
   }
   const workspace = workspaceIdForSession(state.workspaces, target);
   const change = workspace && workspace !== state.activeWorkspace;
   set(change ? { activeSession: id, activeWorkspace: workspace } : { activeSession: id });
-  saveUiResumeSnapshot({ activeSession: id, remoteModel: state.remoteModel, previewOpen: target?.previewOpen ?? null });
+  saveUiResumeSnapshot({ activeSession: id, remoteModel: state.remoteModel, previewOpen: target.previewOpen ?? null });
   if (change) void loadWorkspaceFiles();
   markRead(id);
   trimOpenedChats(id);
+  if (target.messages.at(-1)?.streaming && !liveTurns.has(id)) void followAnswer(id); else sendLater(id);
 }
 
-/** Records that a conversation has been looked at. */
 export function markRead(id: string) {
-  const at = new Date().toISOString();
-  const sessions = state.sessions.map(s => s.id === id ? sessionWriter.markRead(s, at) : s);
-  set({ sessions });
+  const at = isoNow();
+  set({ sessions: state.sessions.map(s => s.id === id ? sessionWriter.markRead(s, at) : s) });
 }
 
-/**
- * Whether a conversation has moved on since it was last looked at.
- *
- * The active conversation is never unread: you are looking at it, or its reply
- * is arriving in front of you.
- */
 export function isUnread(s: Session, activeSession: string | null): boolean {
   if (s.id === activeSession) return false;
   if (!s.lastReadAt) return (s.summary?.messageCount ?? s.messages.length) > 0;
@@ -2577,13 +2367,12 @@ export function isUnread(s: Session, activeSession: string | null): boolean {
 export function deleteSession(id: string) {
   if (busyChat(id) || movingChats.has(id)) return;
   if (trashNotice) { dismissToast(trashNotice); trashNotice = undefined; }
-  const removed = state.sessions.find((s) => s.id === id);
+  const removed = chatOf(id);
   if (removed) {
     recordDeletion(id);
     sessionWriter.queueDelete(id, result => {
       const photos = (s: Session) => s.summary?.photoIds ?? s.messages.flatMap(m => (m.photos ?? []).map(p => p.id));
-      const kept = new Set(state.sessions.flatMap(s => [...photos(s), ...pendingChatPhotos(s.id).map(p => p.id)]));
-      for (const p of pendingChatPhotos()) kept.add(p.id);
+      const kept = new Set([...state.sessions.flatMap(photos), ...pendingChatPhotos().map(p => p.id), ...state.sessions.flatMap(s => pendingChatPhotos(s.id).map(p => p.id))]);
       // A pending browser recovery or a damaged file can hold the only other reference.
       if (state.damagedChats.length || state.newerChats.length || state.historyFailures.length || browserStorage.getItem(PENDING_KEY)) return;
       // A row made from the index alone may use the same picture (a branch does); only the host can tell then.
@@ -2601,12 +2390,11 @@ export function deleteSession(id: string) {
   clearDraftFiles(id);
   planDrafts.delete(id);
   pauseWaiting(id);
-
 }
 
-/** Move a chat to another workspace (#6051). False when it was not moved (it is working, or it is already there). */
+/** False: it works, or it is there already. */
 export function moveSession(id: string, workspaceId: string): boolean {
-  if (busyChat(id) || loadBeforeEdit(id, () => moveSession(id, workspaceId))) return false;
+  if (answeredElsewhere(id) || busyChat(id) || loadBeforeEdit(id, () => moveSession(id, workspaceId))) return false;
   const result = moveSessionToWorkspace(state.sessions, id, state.workspaces, workspaceId, new Set(liveChatIds()));
   if (result.refused) return false;
   persistSessions(result.sessions);
@@ -2617,10 +2405,8 @@ export function moveSession(id: string, workspaceId: string): boolean {
 }
 
 export function renameSession(id: string, title: string) {
-  if (loadBeforeEdit(id, () => renameSession(id, title))) return;
-  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, title, defaultTitle: false } : s));
-  persistSessions(sessions);
-  set({ sessions });
+  if (answeredElsewhere(id) || loadBeforeEdit(id, () => renameSession(id, title))) return;
+  patchSession(id, s => ({ ...s, title, defaultTitle: false }), false);
 }
 
 function patchSession(id: string, fn: (s: Session) => Session, soon = true) {
@@ -2628,13 +2414,14 @@ function patchSession(id: string, fn: (s: Session) => Session, soon = true) {
   persistSessions(sessions, soon);
   set({ sessions });
 }
+function patchMessages(id: string, fn: (m: ChatMessage) => ChatMessage) { patchSession(id, s => ({ ...s, messages: s.messages.map(fn) })); }
 
 export function dismissAgent(sessionId: string, agentId: string) {
   patchSession(sessionId, s => ({ ...s, agents: (s.agents ?? []).filter(a => a.id !== agentId), dismissedAgentIds: [...new Set([...(s.dismissedAgentIds ?? []), agentId])].slice(-200) }), false);
 }
 
-// The demo clock belongs to the session, so hiding the sidebar or navigating
-// away never pauses it. Only start and completion are written to storage.
+const runOf = (sessionId: string, runId: string) => chatOf(sessionId)?.timeSkips?.find(r => r.id === runId);
+// The clock of an example belongs to the chat: no navigation pauses it.
 const timeSkipTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function scheduleTimeSkip(sessionId: string, run: TimeSkipRun) {
   const timerId = `${sessionId}:${run.id}`;
@@ -2642,10 +2429,9 @@ function scheduleTimeSkip(sessionId: string, run: TimeSkipRun) {
   if (run.completedAt || run.job) return;
   timeSkipTimers.set(timerId, setTimeout(() => {
     timeSkipTimers.delete(timerId);
-    const session = state.sessions.find(s => s.id === sessionId);
-    const current = session?.timeSkips?.find(r => r.id === run.id);
-    if (!current || current.startedAt !== run.startedAt || !session?.messages.some(m => m.timeSkipId === run.id && m.role === 'assistant')) return;
-    patchSession(sessionId, s => ({ ...s, updatedAt: new Date().toISOString(),
+    const current = runOf(sessionId, run.id);
+    if (!current || current.startedAt !== run.startedAt || !chatOf(sessionId)?.messages.some(m => m.timeSkipId === run.id && m.role === 'assistant')) return;
+    patchSession(sessionId, s => ({ ...s, updatedAt: isoNow(),
       timeSkips: s.timeSkips?.map(r => r.id === run.id ? { ...r, completedAt: run.startedAt + TIME_SKIP_DURATION } : r),
       messages: s.messages.map(m => m.timeSkipId === run.id && m.role === 'assistant' ? { ...m, content: 'The updated result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.' } : m),
     }));
@@ -2653,7 +2439,7 @@ function scheduleTimeSkip(sessionId: string, run: TimeSkipRun) {
 }
 
 export function replayTimeSkip(sessionId: string, runId: string) {
-  const run = state.sessions.find(s => s.id === sessionId)?.timeSkips?.find(r => r.id === runId);
+  const run = runOf(sessionId, runId);
   if (!run) return;
   const next = { ...run, startedAt: Date.now(), completedAt: undefined, retainedVersion: undefined };
   patchSession(sessionId, s => ({ ...s, timeSkips: s.timeSkips?.map(r => r.id === runId ? next : r),
@@ -2663,7 +2449,7 @@ export function replayTimeSkip(sessionId: string, runId: string) {
 }
 
 export function setTimeSkipResult(sessionId: string, runId: string, version: TimeSkipVersion) {
-  const run = state.sessions.find(s => s.id === sessionId)?.timeSkips?.find(r => r.id === runId);
+  const run = runOf(sessionId, runId);
   if (!run) return;
   if (run.job) { void keepTimeSkip(sessionId, runId, version); return; }
   const next = withTimeSkipResult(run, version, Date.now());
@@ -2672,121 +2458,150 @@ export function setTimeSkipResult(sessionId: string, runId: string, version: Tim
 }
 
 /* ------------------------------------------------------- Time-skip, for real
-   The host copies the chat's folder, lets the assistant change the copy, checks it and keeps the original untouched until the
-   person chooses. The sidebar follows the job's own record; nothing here invents progress. */
+   The host changes a copy of the chat's folder and keeps the original until the person chooses. The sidebar follows the job's own record. */
 const TS_TERMINAL = ['completed', 'cancelled', 'failed', 'interrupted'];
 const TS_WORKING = () => tr('Working on a copy of your files. Follow the progress in the sidebar.');
+/** The host keeps the originals of a few runs, for two days. */
+export const TS_GONE = 'The saved files of this run are gone, so nothing can be put back or kept from it any more.';
 const TS_READY = () => tr('The result is ready. Switch between Original and Updated, or compare them side by side.');
 
-function patchRun(sessionId: string, runId: string, fn: (run: TimeSkipRun) => TimeSkipRun, content?: string) {
-  patchSession(sessionId, s => ({ ...s, updatedAt: new Date().toISOString(),
+function patchRun(sessionId: string, runId: string, fn: (run: TimeSkipRun) => TimeSkipRun, content?: string, more?: Partial<Session>) {
+  const s = chatOf(sessionId);
+  if (s) shareChange(s, { ...s, ...more, updatedAt: isoNow(),
     timeSkips: s.timeSkips?.map(r => r.id === runId ? fn(r) : r),
     messages: content === undefined ? s.messages : s.messages.map(m => m.timeSkipId === runId && m.role === 'assistant' ? { ...m, content } : m),
-  }));
+  });
 }
 
-/** The job's error in a sentence a person can use. */
 export function plainTimeSkipError(raw: string | null | undefined): string {
   const text = String(raw ?? '').trim();
   if (!text) return tr('Something went wrong.');
   const afterExit = /\(exit \d+\):\s*([\s\S]*)$/.exec(text);
   const body = (afterExit?.[1] ?? text).replace(/^\w*Error:\s*/, '').trim();
+  const changed = /refusing to overwrite: (.+) changed after/i.exec(body);
+  if (changed) return tr('These files changed in the meantime, so nothing was overwritten: {0}', [changed[1]]);
   if (/destination changed|refusing to overwrite/i.test(body)) return tr('Your files changed after this trial started, so nothing was overwritten. Run Time-skip again.');
   if (/too big/i.test(body)) return tr('This folder is too big to try a change on a copy. Open a smaller folder for this chat, then try again.');
   if (/folder of your own/i.test(body)) return tr('Time-skip works on a folder of your own. Choose a workspace folder for this chat, then try again.');
+  if (/blocked in Settings/i.test(body)) return tr('This folder is blocked in Settings → Tools.');
   if (/Load a model|model first/i.test(body)) return tr('Load a model first, then try Time-skip again.');
   if (/needs the Strata app|could not be reached/i.test(body)) return tr('The assistant could not be reached. Try again.');
+  if (/Strata was closed during this run/i.test(body)) return tr('Strata was closed during this run.');
+  if (/No such Time-skip run/i.test(body)) return tr(TS_GONE);
+  const held = /^Another program is using the folder (.+)\. Close it there/.exec(body), link = /behind a link, so nothing was changed: (.+)$/.exec(body);
+  const away = /^The folder (.+) is not there\.$/.exec(body), lost = /^The originals of these files are gone from (.+): (.+)$/.exec(body);
+  if (away) return tr('The folder {0} is not there.', [away[1]]);
+  if (lost) return timeSkipLostLine(lost[2], lost[1]);
+  if (held) return tr('Another program is using the folder {0}. Close it there, then try again.', [held[1]]);
+  if (link) return tr('These files lie outside your folder, behind a link, so nothing was changed: {0}', [link[1]]);
   return body.length > 300 ? body.slice(0, 299) + '…' : body;
 }
 
-/** The host says a Time-skip run moved on (phase, and what it is doing now): the working view shows the newest words. */
+const fewNames = (names: string[]) => names.slice(0, 5).join(', ') + (names.length > 5 ? ', …' : '');
+const timeSkipLostLine = (names: string, folder: string) =>
+  tr('The originals of these files are gone from {1}: {0}. Move them back there and try again, or put the original back once more to leave these files as they are.', [names, folder]);
+export const timeSkipHalfLine = ({ files, folder, lost = [] }: NonNullable<TimeSkipRun['half']>) => {
+  const there = files.filter(f => !lost.includes(f));
+  return [there.length ? tr('Time-skip could not finish. Your original files are back, except these: {0}. Their originals are in {1}', [fewNames(there), folder]) : '',
+    lost.length ? timeSkipLostLine(fewNames(lost), folder) : ''].filter(Boolean).join(' ');
+};
+
 function applyTimeSkipEvent(data: Record<string, unknown>) {
   const id = typeof data.id === 'string' ? data.id : '';
   if (!id) return;
   for (const session of state.sessions) {
     const run = session.timeSkips?.find(r => r.job?.id === id);
-    if (!run || run.completedAt) continue;
+    if (!run || run.completedAt || !liveTurns.has(session.id)) continue;   // a window that does not follow the run hears of it when the other one saves
     patchRun(session.id, run.id, r => ({ ...r, job: { ...r.job!, ...(typeof data.phase === 'string' ? { phase: data.phase as TimeSkipJob['phase'] } : {}), activity: data.activity as TimeSkipJob['activity'], ...forkFields(data) } }));
   }
 }
 
-function timeSkipEnding(job: TimeSkipJob, files: TimeSkipFile[]): string {
+/** Written under the name of a blocked folder: it never reaches the person's files, so they have to know. */
+const timeSkipLeftOut = (names: string[] = []) => (names.length ? tr('Left out, because it is closed to the assistant: {0}', [fewNames(names)]) : '');
+
+function timeSkipEnding(job: TimeSkipJob, files: TimeSkipFile[], leftOut: string): string {
   if (job.phase === 'failed') return tr('Time-skip stopped. {0} Your files were not changed.', [plainTimeSkipError(job.error)]);
   if (job.phase === 'cancelled' || job.phase === 'interrupted') return tr('Time-skip was stopped before it finished. Your files were not changed.');
-  if (!files.length) return tr('The assistant did not change anything, so there is nothing to compare. Your files were not changed.');
-  return isForkJob(job) ? tr('Both versions are ready. Compare A and B, then keep one.') : TS_READY();
+  if (!files.length) return leftOut ? '' : tr('The assistant did not change anything, so there is nothing to compare. Your files were not changed.');
+  // Why there is one version only, and a step that was left out.
+  return [job.b?.state === 'done' ? tr('Both versions are ready. Compare A and B, then keep one.') : TS_READY(), ...new Set([job.a?.note, job.b?.note])].filter(Boolean).map(line => tr(line!)).join(' ');
 }
 
-async function startTimeSkipReal(prompt: string, target = state.activeSession) {
+function addTimeSkip(sessionId: string, run: TimeSkipRun, ask: Partial<ChatMessage>, answer: Partial<ChatMessage>, more?: Partial<Session>) {
+  const at = isoNow(), row = { at, content: '', timeSkipId: run.id };
+  patchSession(sessionId, s => ({ ...s, defaultTitle: false, title: s.messages.length ? s.title : shortTitle(run.prompt), updatedAt: at,
+    timeSkips: [...(s.timeSkips ?? []), run], ...more,
+    messages: [...s.messages, { id: uid('m'), role: 'user', ...row, ...ask }, { id: uid('m'), role: 'assistant', ...row, ...answer }],
+  }));
+}
+
+async function startTimeSkipReal(prompt: string, { shown = '/time-skip ' + prompt, attachments, promptOffset }: { shown?: string } & Pick<ChatMessage, 'attachments' | 'promptOffset'> = {}, target = state.activeSession) {
   const sessionId = target ?? newSession().id;
   const owner = state.sessions.find(s => s.id === sessionId);
   // The chat may have been left while it was still loading: its own model and folder, and the reader stays where they went.
   const active = sessionId === state.activeSession;
   const remoteModel = active ? state.remoteModel : owner?.preferences?.remoteModel ?? null;
   const workspaceId = active ? state.activeWorkspace : workspaceIdForSession(state.workspaces, owner) ?? state.activeWorkspace;
+  const history = earlierTalk(chatOf(sessionId)).map(m => ({ role: m.role, ...workDone(m), content: m.content }));
   const run: TimeSkipRun = { id: uid('ts'), prompt, startedAt: Date.now(),
     job: { id: '', phase: 'queued', attempts: [], checkpoints: [], selectedCheckpoint: null, decision: null, needsUserReview: false, error: null } };
-  const at = new Date().toISOString();
-  patchSession(sessionId, s => ({ ...s,
-    defaultTitle: false,
-    title: s.messages.length ? s.title : shortTitle(prompt), updatedAt: at,
-    // The comparison sidebar opens only when there is an update to compare (when the job ends with changed files), never while it works.
-    timeSkips: [...(s.timeSkips ?? []), run],
-    messages: [...s.messages,
-      { id: uid('m'), role: 'user', at, content: '/time-skip ' + prompt, timeSkipId: run.id },
-      { id: uid('m'), role: 'assistant', at, timeSkipId: run.id, content: TS_WORKING() },
-    ],
-  }));
+  // The sidebar opens at the end, and only when there is something to compare.
+  addTimeSkip(sessionId, run, { content: shown, ...(attachments?.length ? { attachments, promptOffset } : {}) }, { content: TS_WORKING() });
   if (active) go('chat', sessionId);
   markTurn(sessionId, { abort: new AbortController(), agent: false });
   try {
-    const started = await api.post<{ run: TimeSkipJob }>('/api/timeskip/start', { prompt, sessionId, workspaceId, attempts: 1, ...(remoteModel ? { remoteModel } : {}) });
+    const started = await api.post<{ run: TimeSkipJob }>('/api/timeskip/start', { prompt, history, sessionId, workspaceId, attempts: 1, ...(remoteModel ? { remoteModel } : {}) });
     patchRun(sessionId, run.id, r => ({ ...r, job: started.run }));
     void followTimeSkip(sessionId, run.id);
   } catch (e) {
-    const message = plainTimeSkipError(e instanceof Error ? e.message : String(e));
+    const message = plainTimeSkipError(errorText(e));
     patchRun(sessionId, run.id, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, phase: 'failed', error: message } }), tr('Time-skip could not start. {0}', [message]));
     markTurn(sessionId, null);
   }
 }
 
 const followingTimeSkips = new Set<string>();
-/** Read the job's record until it ends. Safe to call again for a run already being followed. */
+/** Reads the job's record until it ends. A second call for the same run does nothing. */
 export async function followTimeSkip(sessionId: string, runId: string) {
   const key = sessionId + ':' + runId;
   if (followingTimeSkips.has(key)) return;
   followingTimeSkips.add(key);
   let misses = 0;
+  const turn = liveTurns.get(sessionId), chat = () => chatOf(sessionId), now = () => runOf(sessionId, runId);
+  const end = (job: Partial<TimeSkipJob>, text: string, more?: Partial<Session>) => {
+    const over = () => patchRun(sessionId, runId, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, ...job } }), text, more);
+    over();
+    if (turn && liveTurns.get(sessionId) === turn) markTurn(sessionId, null);
+    if (!turn?.looks) return;
+    // The window that started the run saves its end. When it is gone, this one does.
+    const seen = chat();
+    later(cutAnswer.waitMs * (1 + Math.random() / 3), async () => { await applyChatChange(sessionId, null, false); if (chat() === seen || !now()?.completedAt) over(); });
+  };
   try {
     for (;;) {
-      const run = state.sessions.find(s => s.id === sessionId)?.timeSkips?.find(r => r.id === runId);
-      if (!run?.job?.id || run.completedAt) return;
+      const run = now();
+      if (!run?.job || run.completedAt) return;
+      // Without an id the start was never answered: the window went away in that moment.
+      if (!run.job.id || misses >= 6) return end({ phase: 'interrupted' }, tr('Time-skip lost contact with the app and stopped. Your files were not changed.'));
       let job: TimeSkipJob | null = null;
       try { job = (await api.get<{ run: TimeSkipJob }>('/api/timeskip/status?id=' + encodeURIComponent(run.job.id))).run; misses = 0; }
       catch { misses += 1; }
       if (job && TS_TERMINAL.includes(job.phase)) {
-        let files: TimeSkipFile[] = [], extra: Partial<TimeSkipJob> = {};
-        // The changed files are what the person came for: ask again a few times before settling for "nothing to compare".
-        for (let tryNo = 0; tryNo < 4; tryNo++) {
+        let files: TimeSkipFile[] = [], extra: Partial<TimeSkipJob> = {}, leftOut = '';
+        // The changed files are what the person came for: ask a few times before saying "nothing to compare". A stopped run has none.
+        for (let tryNo = 0; job.phase !== 'cancelled' && tryNo < 4; tryNo++) {
           try {
-            const found = await api.get<{ files: TimeSkipFile[]; applyAttempt: number | null; more: number }>('/api/timeskip/files?id=' + encodeURIComponent(job.id));
-            files = found.files; extra = { files: found.files, applyAttempt: found.applyAttempt, moreFiles: found.more };
+            const found = await api.get<{ files: TimeSkipFile[]; applyAttempt: number | null; more: number; leftOut?: string[] }>('/api/timeskip/files?id=' + encodeURIComponent(job.id));
+            files = found.files; leftOut = timeSkipLeftOut(found.leftOut); extra = { files: found.files, applyAttempt: found.applyAttempt, moreFiles: found.more };
             break;
           } catch { await new Promise(r => setTimeout(r, 700 * (tryNo + 1))); }
         }
         const finished = { ...job, ...forkFields(job as unknown as Record<string, unknown>) };
-        patchRun(sessionId, runId, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, ...finished, ...extra } }), timeSkipEnding(finished, files));
-        // A run that changed files opens the comparison; one that changed nothing, failed or was stopped has no sidebar tab.
-        if (files.length > 0 && !['failed', 'cancelled', 'interrupted'].includes(finished.phase)) patchSession(sessionId, s => ({ ...s, previewOpen: timeSkipTabId(runId) }));
-        markTurn(sessionId, null);
-        return;
+        // Only a run that changed files opens the comparison.
+        return end({ ...finished, ...extra }, [timeSkipEnding(finished, files, leftOut), leftOut].filter(Boolean).join(' '),
+          files.length > 0 && !['failed', 'cancelled', 'interrupted'].includes(finished.phase) ? { previewOpen: timeSkipTabId(runId) } : undefined);
       }
       if (job) { const live = { ...job, ...forkFields(job as unknown as Record<string, unknown>) }; patchRun(sessionId, runId, r => ({ ...r, job: { ...r.job!, ...live } })); }
-      if (misses >= 6) {
-        patchRun(sessionId, runId, r => ({ ...r, completedAt: Date.now(), job: { ...r.job!, phase: 'interrupted' } }), tr('Time-skip lost contact with the app and stopped. Your files were not changed.'));
-        markTurn(sessionId, null);
-        return;
-      }
       await new Promise(r => setTimeout(r, 2000));
     }
   } finally { followingTimeSkips.delete(key); }
@@ -2794,24 +2609,55 @@ export async function followTimeSkip(sessionId: string, runId: string) {
 
 /** Ask the host to stop a running trial. The saved version stays. */
 export async function stopTimeSkip(sessionId: string, runId: string, expectedJob?: string) {
-  const id = state.sessions.find(s => s.id === sessionId)?.timeSkips?.find(r => r.id === runId)?.job?.id;
+  const id = runOf(sessionId, runId)?.job?.id;
   if (id && (!expectedJob || expectedJob === id)) await api.post('/api/timeskip/stop', { id }).catch(() => pushToast('warn', 'Could not stop this job. Try again.'));
 }
 
-/** Put the update into the person's files, or put the original back. Both are checked and undoable. */
-export async function keepTimeSkip(sessionId: string, runId: string, version: TimeSkipVersion) {
-  const run = state.sessions.find(s => s.id === sessionId)?.timeSkips?.find(r => r.id === runId);
-  const job = run?.job;
-  if (!run || !job?.id || !job.phase || !TS_TERMINAL.includes(job.phase)) return;
-  if ((run.retainedVersion ?? 'original') === version && !(isForkJob(job) && run.retainedVersion === undefined)) { patchRun(sessionId, runId, r => ({ ...r, retainedVersion: version })); return; }
+/** version null: only put the original back. The host copies a version over the original files alone, so one that is there goes out first. */
+export async function keepForkVersion(sessionId: string, runId: string, version: TimeSkipVersion | null) {
+  const run = runOf(sessionId, runId), id = run?.job?.id;
+  if (!run || !id || (run.retainedVersion === (version ?? undefined) && !run.half)) return;
+  const kept = (retainedVersion?: TimeSkipVersion) => patchRun(sessionId, runId, r => ({ ...r, retainedVersion, half: undefined }));
+  let now = tr('Your files were not changed'), leftOut = '';
   try {
-    if (isForkJob(job)) await api.post('/api/timeskip/apply', { id: job.id, which: version === 'original' ? 'a' : 'b' });
-    else if (version === 'updated') await api.post('/api/timeskip/apply', { id: job.id, attempt: job.applyAttempt ?? null });
-    else await api.post('/api/timeskip/apply', { id: job.id, restore: true });
+    if (run.retainedVersion || run.half) {
+      await api.post('/api/timeskip/apply', { id, restore: true });
+      kept();
+      now = tr('Your original files are back');
+    }
+    if (version) { leftOut = timeSkipLeftOut((await api.post<{ apply?: { leftOut?: string[] } }>('/api/timeskip/apply', { id, which: version === 'original' ? 'a' : 'b' })).apply?.leftOut); kept(version); }
+    pushToast('success', version ? tr(version === 'original' ? 'Version A is in your files.' : 'Version B is in your files.') : now, leftOut || undefined);
+  } catch (e) {
+    const half = await readForkVersion(sessionId, runId), line = half ? timeSkipHalfLine(half) : now, why = plainTimeSkipError(errorText(e));
+    pushToast('error', line, line.includes(why) ? undefined : why);
+  }
+}
+
+/** Another window or a new start can have changed which version is in the folder. */
+export async function readForkVersion(sessionId: string, runId: string) {
+  const find = () => runOf(sessionId, runId), id = find()?.job?.id;
+  if (!id) return;
+  try {
+    const { decision, half } = (await api.get<{ run: { decision?: unknown; half?: TimeSkipRun['half'] | null } }>('/api/timeskip/status?id=' + encodeURIComponent(id))).run;
+    const retainedVersion = decision === 'a' ? 'original' : decision === 'b' ? 'updated' : undefined;
+    const run = find();
+    if (run && (run.retainedVersion !== retainedVersion || JSON.stringify(run.half ?? null) !== JSON.stringify(half ?? null))) patchRun(sessionId, runId, r => ({ ...r, retainedVersion, half: half ?? undefined }));
+    return half;
+  } catch (e) { if (e instanceof ApiError && e.status === 404 && !find()?.gone) patchRun(sessionId, runId, r => ({ ...r, gone: true, half: undefined })); }   // else the buttons stay as they are
+}
+
+export async function keepTimeSkip(sessionId: string, runId: string, version: TimeSkipVersion) {
+  const run = runOf(sessionId, runId);
+  const job = run?.job;
+  if (!run || !job?.id || !TS_TERMINAL.includes(job.phase)) return;
+  if (isForkJob(job)) return keepForkVersion(sessionId, runId, version);
+  if ((run.retainedVersion ?? 'original') === version) { patchRun(sessionId, runId, r => ({ ...r, retainedVersion: version })); return; }
+  try {
+    await api.post('/api/timeskip/apply', { id: job.id, ...(version === 'updated' ? { attempt: job.applyAttempt ?? null } : { restore: true }) });
     patchRun(sessionId, runId, r => ({ ...r, retainedVersion: version }));
     pushToast('success', version === 'updated' ? tr('The update is now in your files') : tr('Your original files are back'));
   } catch (e) {
-    pushToast('error', tr('Your files were not changed'), plainTimeSkipError(e instanceof Error ? e.message : String(e)));
+    pushToast('error', tr('Your files were not changed'), plainTimeSkipError(errorText(e)));
   }
 }
 
@@ -2820,16 +2666,7 @@ function startTimeSkipDemo(prompt: string, target = state.activeSession) {
   const active = target === state.activeSession;
   const sessionId = target ?? newSession().id;
   const run: TimeSkipRun = { id: uid('ts'), prompt, startedAt: Date.now() };
-  const at = new Date().toISOString();
-  patchSession(sessionId, s => ({ ...s,
-    defaultTitle: false,
-    title: s.messages.length ? s.title : shortTitle(prompt), updatedAt: at,
-    timeSkips: [...(s.timeSkips ?? []), run], previewOpen: timeSkipTabId(run.id),
-    messages: [...s.messages,
-      { id: uid('m'), role: 'user', at, content: `/time-skip ${prompt}`, timeSkipId: run.id },
-      { id: uid('m'), role: 'assistant', at, example: true, timeSkipId: run.id, content: 'Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks; it doesn’t run your model.' },
-    ],
-  }));
+  addTimeSkip(sessionId, run, { content: `/time-skip ${prompt}` }, { example: true, content: 'Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks; it doesn’t run your model.' }, { previewOpen: timeSkipTabId(run.id) });
   scheduleTimeSkip(sessionId, run);
   if (active) go('chat', sessionId);
 }
@@ -2845,7 +2682,8 @@ function markTurn(sessionId: string, turn: LiveTurn | null) {
   document.documentElement.dataset.streaming = liveTurns.size ? 'true' : 'false';
 }
 
-/** Stop a specific chat's turn (used by QuestionCard's Stop button and stopStreaming). */
+/** The host is asked first: it cancels exactly this chat's turn and answers when it has ended, and the stream closes by itself with what was produced. When the
+ * host has nothing to stop, the request is aborted. */
 export function stopSession(sessionId: string) {
   const turn = liveTurns.get(sessionId);
   if (!sessionId || !turn) {
@@ -2853,20 +2691,23 @@ export function stopSession(sessionId: string) {
     return;
   }
   turn.stopping = true;
+  patchMessages(sessionId, m => m.requestId === turn.requestId && m.role === 'assistant' ? { ...m, stopAsked: true } : m);
+  void flushSessions();   // the app may be closed now
   pauseWaiting(sessionId);
   const abort = () => {
     if (liveTurns.get(sessionId) !== turn) return;
     turn.abort.abort();
     removeAgentAsk(sessionId);
   };
-  void api.post<{ stopped: boolean; ended?: string }>('/api/chat/stop', { sessionId, requestId: turn.requestId }).then(
+  const ask = (left = 60): Promise<void> => api.post<{ stopped: boolean; ended?: string }>('/api/chat/stop', { sessionId, requestId: turn.requestId }).then(
     result => {
       if (!result.stopped && result.ended !== 'unconfirmed') abort();
-      // An agent turn that was told to stop but is slow to end must not leave the chat stuck.
+      // A turn that is slow to end must not leave the chat stuck.
       else setTimeout(() => { if (liveTurns.get(sessionId) === turn) abort(); }, 30000);
     },
-    abort,
+    e => left && !(e instanceof ApiError && e.status >= 400 && e.status < 500) ? new Promise(r => setTimeout(r, 500)).then(() => ask(left - 1)) : abort(),   // the call did not arrive and the work goes on: nothing is said to be stopped
   );
+  turn.stopAnswer = Promise.race([ask(), new Promise<void>(r => setTimeout(r, 2000))]);   // a late answer holds up nobody
 }
 
 /**
@@ -2885,14 +2726,14 @@ export function stopStreaming(id = state.activeSession, requestId?: string) {
 /** Ask again. A reply that failed before it did anything is asked again in the same chat (#8594); any other exchange is kept, and is retried
  * in a branch or opened as a draft for review. */
 export async function retryLast(messageId?: string) {
-  const source = state.sessions.find(s => s.id === state.activeSession);
+  const source = chatOf(state.activeSession);
   if (!source || state.streaming) return;
   const end = messageId ? source.messages.findIndex(m => m.id === messageId) : source.messages.length - 1;
   let index = end;
   while (index >= 0 && source.messages[index].role !== 'user') index--;
   const user = source.messages[index];
   if (!user) return;
-  // Compaction runs on the current Harness session. A branch has no such session yet.
+  // A branch has no session of the Harness that could be summarized.
   if (/^\/compact$/i.test(user.content.trim())) return sendMessage('/compact');
   const answer = source.messages[end];
   // A background reply can follow an action under the same question. A live
@@ -2922,16 +2763,18 @@ export async function retryLast(messageId?: string) {
   }
   const prompt = rewindTo(user.id, false);
   if (prompt !== null) {
-    // A branch for retry must not start with the question in its draft as well.
     const branchId = state.activeSession!;
-    const branch = state.sessions.find(s => s.id === branchId);
+    const branch = chatOf(branchId);
     if (!await folderCopied(branchId)) {
       pushToast('error', 'Retry paused', 'The original folder could not be opened. Check the folder in the new chat before sending.');
       return;
     }
-    const current = state.sessions.find(s => s.id === branchId);
+    const current = chatOf(branchId);
     if (!current || current.messages !== branch?.messages || current.preferences !== branch.preferences || liveTurns.has(branchId)) return;
-    await sendMessage(prompt, { target: branchId, retryQuestion: true, attachments: user.attachments, promptOffset: user.promptOffset, photos: user.photos,
+    // Sent as the first time: a command in front of its files (Chat.tsx).
+    const typed = user.attachments?.length ? prompt.slice(user.promptOffset ?? 0) : '';
+    const command = leadsFiles(typed) ? { shown: prompt } : null;
+    await sendMessage(command ? `${typed}\n\n${prompt.slice(0, user.promptOffset).trim()}` : prompt, { target: branchId, retryQuestion: true, attachments: user.attachments, promptOffset: user.promptOffset, photos: user.photos, ...command,
       onRetrySaved: () => {
         if (!answer?.failedRemote || !state.sessions.some(s => s.id === source.id)) return;
         patchSession(source.id, s => ({ ...s, messages: s.messages.map(m => m.id === answer.id && m.requestId === answer.requestId
@@ -2940,24 +2783,20 @@ export async function retryLast(messageId?: string) {
   }
 }
 
-/** The open chat's last question and the answer that failed under it (null when the chat does not end that way). */
+/** The open chat's last question, when the answer under it failed. */
 function failedExchange(): { prompt: string; sessionId: string } | null {
   const sessionId = state.activeSession;
-  const chat = state.sessions.find(s => s.id === sessionId);
+  const chat = chatOf(sessionId);
   if (!sessionId || !chat || state.streaming) return null;
   const reply = chat.messages[chat.messages.length - 1], ask = chat.messages[chat.messages.length - 2];
   return reply?.role === 'assistant' && reply.error && ask?.role === 'user' ? { prompt: ask.content, sessionId } : null;
 }
-/** Takes the failed question and its error out of the transcript, so asking again does not show the question twice. */
+/** The failed question and its error leave the chat, so that asking again does not show the question twice. */
 function dropFailedExchange(sessionId: string) {
   patchSession(sessionId, s => ({ ...s, messages: s.messages.slice(0, -2) }));
 }
-
-/**
- * The error card of a conversation that no longer fits the model's window: summarise the older messages (the same as typing /compact), then
- * ask the assistant to answer. The refused question is already in the assistant's conversation (it is the newest message, and a summary keeps
- * the newest message as it is), so it is not sent a second time: a large one twice would not fit either.
- */
+/** The conversation no longer fits: summarise, then ask for the answer. A summary keeps the newest message, so the refused question is not sent again: a large
+ * one twice would not fit either. */
 export async function summarizeAndContinue() {
   const failed = failedExchange();
   if (!failed) return;
@@ -2970,17 +2809,15 @@ export async function summarizeAndContinue() {
     await sendMessage('Please answer my last message now.', { target });
 }
 
-/**
- * The error card of a message that is too large to send: the host makes it small enough (its text as a file in the chat's folder that the
- * assistant reads in parts, or a shortened preview), and that is sent in its place.
- */
+/** The message is too large: the host makes it small enough (a file in the chat's folder, or a shortened preview), and that goes in its place. */
 export async function sendOversized(mode: 'file' | 'preview') {
   const failed = failedExchange();
   if (!failed) return;
   const original = lastAnswer(failed.sessionId);
   let reply: { message?: string };
   try {
-    reply = await api.post<{ message?: string }>('/api/chat/oversize', { sessionId: failed.sessionId, mode, text: failed.prompt, nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined });
+    const native = nativeState();
+    reply = await api.post<{ message?: string }>('/api/chat/oversize', { sessionId: failed.sessionId, mode, text: failed.prompt, nativeModelId: native?.instances.length ? native.defaultId : undefined });
   } catch {
     pushToast('error', 'The message could not be prepared. Try a shorter message.');
     return;
@@ -2989,11 +2826,7 @@ export async function sendOversized(mode: 'file' | 'preview') {
   await sendMessage(reply.message, { target: failed.sessionId, onAccepted: () => dropFailedExchange(failed.sessionId) });
 }
 
-/** A new, empty chat, opened. */
-export function startNewChat() {
-  const session = newSession();
-  go('chat', session.id);
-}
+export function startNewChat() { go('chat', newSession().id); }
 
 /** A branch made before the first save would miss a later rejection on the source chat. */
 export function branchLimit(sessionId?: string | null) {
@@ -3008,12 +2841,10 @@ export function branchLimit(sessionId?: string | null) {
  * the new session carries the history up to the chosen turn and diverges there.
  */
 export function branchFrom(messageId: string, customTitle?: string): string | null {
-  const sessionId = state.activeSession;
-  if (!sessionId) return null;
-  const source = state.sessions.find((s) => s.id === sessionId);
+  const source = chatOf(state.activeSession);
   if (!source) return null;
   const at = source.messages.findIndex((m) => m.id === messageId);
-  if (at < 0 || at >= branchLimit(sessionId)) return null;
+  if (at < 0 || at >= branchLimit(source.id)) return null;
 
   // Keep the rejection together with the question, even when branching
   // from that bubble. Otherwise the new chat could send it as past context.
@@ -3025,6 +2856,7 @@ export function branchFrom(messageId: string, customTitle?: string): string | nu
     archived: false, archivedAt: undefined, trashedAt: undefined, pinned: false, loop: undefined,
     id: uid('s'),
     waitingInputs: undefined,
+    agents: settleAgents(source.agents),
     title: named ? named : nextBranchTitle(source.title, state.sessions.map(s => s.title)),
     sourceSessionId: source.id,
     defaultTitle: false,
@@ -3038,38 +2870,25 @@ export function branchFrom(messageId: string, customTitle?: string): string | nu
   const sessions = [branch, ...state.sessions];
   persistSessions(sessions);
   set({ sessions, activeSession: branch.id });
-  for (const run of branch.timeSkips ?? []) scheduleTimeSkip(branch.id, run);
-  // The URL wins over `activeSession` when it names a session, so a programmatic
-  // switch has to move the route too — otherwise the sidebar shows the branch
-  // while the transcript still shows the original, which reads as a broken
-  // button rather than a created branch.
+  for (const run of branch.timeSkips ?? []) { scheduleTimeSkip(branch.id, run); void followTimeSkip(branch.id, run.id); }
+  // An address that names a chat wins over `activeSession`.
   navigate('chat', branch.id);
   void copyChatFolder(source.id, branch.id);
   return branch.id;
 }
 
-/**
- * Asks the model to keep going from where it stopped.
- *
- * Sent as an ordinary user turn rather than a special mode, because that is
- * what it is: a continuation is a request, and the transcript should show it.
- */
+/** An ordinary message: the chat should show it. */
 export async function continueLast() {
-  const sessionId = state.activeSession;
-  if (!sessionId || state.streaming) return;
-  const session = state.sessions.find((s) => s.id === sessionId);
-  const last = session?.messages[session.messages.length - 1];
+  if (!state.activeSession || state.streaming) return;
+  const last = chatOf(state.activeSession)?.messages.at(-1);
   if (!last || last.role !== 'assistant' || !last.content.trim()) return;
   await sendMessage('Continue from where you left off. Do not repeat what you have already written.');
 }
 
-/**
- * Rewinds the transcript to just before a turn so it can be re-asked with a
- * different prompt. Returns the text so the composer can be filled with it.
- */
+/** A branch that ends just before this message. Returns its text. */
 export function rewindTo(messageId: string, edit = true): string | null {
   if (state.streaming) return null;
-  const source = state.sessions.find(s => s.id === state.activeSession);
+  const source = chatOf(state.activeSession);
   const at = source?.messages.findIndex(m => m.id === messageId) ?? -1;
   if (!source || at < 0) return null;
   const question = source.messages[at];
@@ -3087,101 +2906,114 @@ export function rewindTo(messageId: string, edit = true): string | null {
 }
 
 export function exportConversation() {
-  const session = state.sessions.find(s => s.id === state.activeSession);
+  const session = chatOf(state.activeSession);
   if (!session) return;
-  const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(m.content) : m.content)).join('\n\n');
+  const text = '# ' + session.title + '\n\n' + session.messages.map(m => '## ' + m.role + '\n\n' + (m.role === 'assistant' ? tidyAnswer(inWords(m).content) : m.content)).join('\n\n');
   const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown' }));
-  const a = document.createElement('a'); a.href = url; a.download = session.title.replace(/[^a-z0-9 -]/gi, '').slice(0, 60) + '.md';
+  const a = document.createElement('a'); a.href = url; a.download = (session.title.replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, ' ').trim().slice(0, 60) || tr('Chat')) + '.md';
   document.body.append(a); a.click(); a.remove();
-  // Keep the Blob alive until browsers have started consuming the download.
+  // Browsers begin to read it a moment later.
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /* ---------------------------------------------------------------- /loop
-   The same message, again and again, while the chat is open. The scheduler (count, time, "the answer says it is done") is
-   lib/loop-runner.ts; this is the part that talks to the chat. See lib/loop.ts. */
+   The scheduler is lib/loop-runner.ts; this is the part that talks to the chat. */
 
-/** A line from the app itself (not the model) in the transcript. It is never sent to the model. */
+/** Of the app itself: never sent to the model. */
 function addNote(sessionId: string, content: string) {
-  const at = new Date().toISOString();
+  const at = isoNow();
   patchSession(sessionId, s => ({ ...s, updatedAt: at, messages: [...s.messages, { id: uid('m'), role: 'assistant', at, content, local: true }] }));
 }
 
-const lastAnswer = (sessionId: string) => [...(state.sessions.find(s => s.id === sessionId)?.messages ?? [])].reverse().find(m => m.role === 'assistant' && !m.local);
+const lastAnswer = (sessionId: string, requestId?: string) => chatOf(sessionId)?.messages.findLast(m => m.role === 'assistant' && !m.local && (!requestId || m.requestId === requestId));
 
 const loopScheduler = new LoopScheduler({
-  async send(sessionId, { text, shown }) {
+  async send(sessionId, { text, shown, beside }) {
     const before = lastAnswer(sessionId)?.id;
-    await sendMessage(text, { target: sessionId, fromLoop: true, shown, title: shortTitle(shown) });
-    const answer = lastAnswer(sessionId);
+    await sendMessage(beside ? `${text}\n\n${beside.front.trim()}` : text, { target: sessionId, fromLoop: true, shown: (beside?.front ?? '') + shown, title: shortTitle(shown), attachments: beside?.attachments, promptOffset: beside?.front.length });
+    // A cut answer may go on in the host, and the page takes it over again: that is still this run. Without the wait the loop would send twice.
+    const cut = lastAnswer(sessionId);
+    for (let i = 0; i < 60 && cut?.interrupted && cut.id !== before && (liveTurns.has(sessionId) || lastAnswer(sessionId)?.interrupted); i++) {
+      if (liveTurns.has(sessionId) || state.connection !== 'live') i = 0;
+      await new Promise(r => setTimeout(r, 500));
+    }
+    const answer = lastAnswer(sessionId, cut?.requestId);   // the person may have asked something meanwhile
     if (!answer || answer.id === before || answer.streaming) return { answered: false, text: '', failed: false };
-    return { answered: true, text: answer.content ?? '', failed: answer.completedAt == null || !!answer.error || !!answer.stopped || !!answer.interrupted };
+    if (answer.stopped) return { answered: true, text: '', failed: false, stopped: true };
+    return { answered: true, text: inWords(answer).content ?? '', failed: answer.completedAt == null || !!answer.error || !!answer.interrupted };
   },
   note: addNote,
-  exists: sessionId => state.sessions.some(s => s.id === sessionId),
-  ready: sessionId => state.activeSession === sessionId && !state.streaming,
+  exists: sessionId => !!chatOf(sessionId),
+  ready: async sessionId => !(await api.get<{ paused?: boolean }>('/api/agent/status').catch(() => null))?.paused && !liveTurns.has(sessionId),   // paused for an update
+  ended: text => { if (state.approvalNotify && !windowInFront()) void showNotice({ title: "Strata", body: text }); },
   now: () => Date.now(),
   setTimer: (fn, ms) => setTimeout(fn, ms),
   clearTimer: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
-  track: (sessionId, loop) => patchSession(sessionId, s => ({ ...s, loop })),
+  track: (sessionId, loop) => { holdLoop(sessionId, loop.state === 'running'); patchSession(sessionId, s => ({ ...s, loop })); },
 });
+const loopLocks = new Map<string, () => void>();
+function holdLoop(id: string, on: boolean) {
+  if (!on) { loopLocks.get(id)?.(); loopLocks.delete(id); return; }
+  const release = loopLocks.has(id) ? undefined : lockLoop(id);
+  if (release) loopLocks.set(id, release);
+}
 
 export function loopIsRunning(sessionId: string | null): boolean { return loopScheduler.isRunning(sessionId); }
 
 /* ------------------------------------------------------------- task board */
 
-/** The chats with a turn going, and the chats with a loop going: what the board needs besides the sessions themselves. */
 export function liveChatIds(): string[] { return [...liveTurns.keys()]; }
 export function loopChatIds(): string[] { return loopScheduler.ids(); }
 
-/** Stop any chat's turn, not only the open one (the board's Stop). Same two-step as stopStreaming. */
 export function stopChat(id: string) { stopSession(id); }
 
-/** Stop a chat's loop from the board. The chat gets the same line /loop stop writes. */
+/** The same line as after /loop stop. */
 export function stopLoop(id: string) {
   if (loopScheduler.stop(id)) addNote(id, tr('The loop is stopped.'));
 }
 
-/** Dismiss a chat's (or its loop's) card: it leaves the board until something newer goes wrong. The chat itself is untouched. */
-export function dismissChat(id: string) {
-  const sessions = state.sessions.map(s => (s.id === id ? { ...s, ackedAt: new Date().toISOString() } : s));
-  persistSessions(sessions);
-  set({ sessions });
-}
+/** Off the board until something newer goes wrong. */
+export function dismissChat(id: string) { patchSession(id, s => ({ ...s, ackedAt: isoNow() }), false); }
 
-/** Answer a waiting tool card in any chat (the board's Approve and Deny). Only a live card has an approval behind it. */
+/** For the board. Only a live card has an approval behind it. */
 export async function answerChatTool(sessionId: string, messageId: string, toolId: string, approved: boolean, requestedAt?: number): Promise<boolean> {
-  const tool = state.sessions.find(s => s.id === sessionId)?.messages.find(m => m.id === messageId)?.tools?.find(t => t.id === toolId);
+  const tool = rowOf(sessionId, messageId)?.tools?.find(t => t.id === toolId);
   if (!tool?.live || tool.state !== 'proposed') return false;
   return answerAgentTool(sessionId, messageId, tool, approved, true, requestedAt);
 }
 
-/** "Continue in a new chat" on a chat or a loop that went wrong: a new chat that starts from what happened (src/lib/task-handover.ts). */
 export function continueChatInNewChat(sessionId: string, preview?: string) {
-  const old = state.sessions.find(s => s.id === sessionId);
+  const old = chatOf(sessionId);
   if (!old) return;
   const session = newSession();
   go('chat', session.id);
   void sendMessage(preview ?? chatHandoverMessage(old), { title: chatHandoverTitle(old), markdown: true });
 }
 
-async function runLoopCommand(command: LoopCommand) {
+async function runLoopCommand(command: LoopCommand, beside?: LoopFiles) {
   const sessionId = state.activeSession ?? newSession().id;
   const say = (content: string) => { addNote(sessionId, content); go('chat', sessionId); };
   if (command.kind === 'help') { say(tr(command.problem) + '\n\n' + tr(LOOP_USAGE)); return; }
-  if (command.kind === 'status') { say(loopScheduler.describe(sessionId) ?? tr('No loop is running in this chat.') + '\n\n' + tr(LOOP_USAGE)); return; }
-  if (command.kind === 'stop') { say(loopScheduler.stop(sessionId) ? tr('The loop is stopped.') : tr('No loop is running in this chat.')); return; }
+  // No line in the chat here: this window's save would get in the way of the window that is answering.
+  if (!loopScheduler.isRunning(sessionId) && (await lockedLoops()).has(sessionId)) {
+    pushToast('info', 'The loop of this chat runs in another window', 'Open this chat in that window and type /loop stop there.');
+    return;
+  }
+  const none = tr('No loop is running in this chat.');
+  if (command.kind === 'status') { say(loopScheduler.describe(sessionId) ?? none + '\n\n' + tr(LOOP_USAGE)); return; }
+  if (command.kind === 'stop') { say(loopScheduler.stop(sessionId) ? tr('The loop is stopped.') : none); return; }
   go('chat', sessionId);
-  await loopScheduler.start(sessionId, command);
+  await loopScheduler.start(sessionId, { ...command, beside });
 }
 
-/** Carry on a paused goal: the host runs its rounds again. No message is sent and no bubble is added. */
+const askingHost = new Set<string>();
+/** No message is sent and no bubble is added. */
 export async function resumeGoal() { await sendMessage('', { goalAction: 'resume' }); }
 
-/** Approve a proposed plan and carry it out: the host answers with the message that does the work, which goes out as an ordinary turn. */
+/** The host answers with the message that does the work, which goes out as an ordinary turn. */
 const pendingApprovals = new Set<string>();
 export async function approvePlan(sessionId: string, planId: string) {
-  const owner = state.sessions.find(s => s.id === sessionId);
+  const owner = chatOf(sessionId);
   if (!owner || pendingApprovals.has(sessionId) || liveTurns.has(sessionId)) return;
   const unavailable = state.connection === 'live' && noModelNotice(nativeState(), {
     remote: remoteReadiness(state.providers, sessionId === state.activeSession ? state.remoteModel : owner.preferences?.remoteModel, state.providersLoading),
@@ -3191,7 +3023,7 @@ export async function approvePlan(sessionId: string, planId: string) {
   pendingApprovals.add(sessionId);
   try {
     const { prompt } = await planApprove(sessionId, planId);
-    const current = state.sessions.find(s => s.id === sessionId);
+    const current = chatOf(sessionId);
     if (!current) return;
     if (!prompt || current.preferences !== owner.preferences || current.messages !== owner.messages || liveTurns.has(sessionId)) {
       planNotStarted(sessionId, planId);
@@ -3199,27 +3031,22 @@ export async function approvePlan(sessionId: string, planId: string) {
       return;
     }
     let accepted = false;
-    await sendMessage(prompt, { target: sessionId, approvedPlan: planId, shown: tr('Approved the plan.'), onAccepted: () => {
-      accepted = true;
-      if (current.preferences?.mode === 'plan') setChatPreferences(sessionId, { mode: 'manual' });
-    } });
+    await sendMessage(prompt, { target: sessionId, approvedPlan: planId, shown: tr('Approved the plan.'), onAccepted: () => { accepted = true; } });
     if (!accepted) planNotStarted(sessionId, planId);
   } finally { pendingApprovals.delete(sessionId); }
 }
 
-/** "Start as goal" (and Resume on a paused plan): the host streams the run like any chat turn. */
+/** Also Resume on a paused plan. */
 export async function startPlanGoal(planId: string, target?: string) {
   const sessionId = target ?? state.activeSession;
   const plan = planOf(sessionId);
   if (!sessionId || !plan || plan.id !== planId || pendingApprovals.has(sessionId) || liveTurns.has(sessionId)) return;
-  const preferences = state.sessions.find(s => s.id === sessionId)?.preferences;
+  const preferences = chatOf(sessionId)?.preferences;
   if (preferences?.mode === 'chat' || preferences?.agent === false) {
     pushToast('info', 'This chat runs without an agent', 'A continuous goal needs the agent. Check this chat’s mode first.');
     return;
   }
-  await sendMessage('', { planId, planRevision: plan.updatedAt, target: sessionId, onAccepted: () => {
-    if (preferences?.mode === 'plan') setChatPreferences(sessionId, { mode: 'manual' });
-  } });
+  await sendMessage('', { planId, planRevision: plan.updatedAt, target: sessionId });
 }
 
 export async function sendMessage(text: string, options: {
@@ -3229,7 +3056,7 @@ export async function sendMessage(text: string, options: {
   sessionId?: string; composer?: boolean; retryQuestion?: boolean; onRetrySaved?: () => void; onUnsent?: (sessionId: string) => void; waitingId?: string; onAccepted?: () => void;
   attachments?: ChatMessage['attachments']; promptOffset?: number; photos?: ChatMessage['photos'];
   approvedPlan?: string; planRevision?: string; liveRequest?: boolean; follower?: boolean; fromLoop?: boolean; goalAction?: 'resume'; planId?: string; shown?: string; title?: string; markdown?: boolean; reattach?: string; requestId?: string; wake?: boolean } = {}) {
-  // `reattach`: a turn the host is still running for this chat (or finished while the page was away) is taken over again after a reload, not started.
+  // `reattach`: a turn that the host still runs for this chat (or finished while the page was away) is taken over again, not started.
   const reattach = options.reattach;
   const target = reattach ?? options.target ?? options.sessionId ?? state.activeSession;
   let owner = target ? state.sessions.find(s => s.id === target) : undefined;
@@ -3267,32 +3094,36 @@ export async function sendMessage(text: string, options: {
   const engine = nativeState();
   const nativeModelId = engine?.instances.length ? engine.defaultId : undefined;
   const model = state.library?.loaded ?? state.library?.current ?? null;
+  const loopNow = target && target === state.activeSession && !options.fromLoop && !reattach && liveTurns.has(target) ? parseLoop(text.trim()) : null;
+  if (loopNow?.kind === 'stop' || loopNow?.kind === 'status') { options.onAccepted?.(); await runLoopCommand(loopNow); return; }
   if (target && liveTurns.has(target) && !reattach) {
-    // Typed while the assistant works: behind a running goal it waits in the queue; otherwise there is nothing to do but wait.
+    // Behind a running goal it waits in the queue; otherwise there is nothing to do but wait.
     const waiting = target, line = text.trim();
     if (waiting && line && !options.planId && !options.goalAction) {
-      try { if (!(await queueMessage(waiting, line, liveTurns.get(waiting)?.requestId))) pushToast('info', 'The assistant is still answering', 'Send your message when it has finished.'); }
-      catch (e) { pushToast('error', 'The message was not queued', plainFailureText(e instanceof Error ? e.message : String(e)).message); }
+      try { if (!(await queueMessage(waiting, line, liveTurns.get(waiting)?.requestId, value => { if ((value as { command?: string } | undefined)?.command) rememberReceipt(waiting, value); }))) pushToast('info', 'The assistant is still answering', 'Send your message when it has finished.'); }
+      catch (e) { pushToast('error', 'The message was not queued', plainError(e)); }
     }
     return;
   }
-  const resume = options.goalAction === 'resume';
-  const planStart = options.planId;
-  const loopCommand = target !== state.activeSession || options.fromLoop || resume || planStart || reattach ? null : parseLoop(text.trim());
-  if (loopCommand) { options.onAccepted?.(); await runLoopCommand(loopCommand); return; }
+  const resume = options.goalAction === 'resume', planStart = options.planId;
+  // A command stands in front of its files: how long it is, so that no line of a file is read as a part of it.
+  const words = options.shown && options.promptOffset ? options.shown.length - options.promptOffset : undefined;
+  const loopCommand = target !== state.activeSession || options.fromLoop || resume || planStart || reattach ? null : parseLoop(text.slice(0, words).trim());
+  const accepted = () => { if (options.waitingId) forgetWaitingInput(target!, options.waitingId); options.onAccepted?.(); };
+  if (loopCommand) { accepted(); await runLoopCommand(loopCommand, words ? { front: options.shown!.slice(0, options.promptOffset), attachments: options.attachments } : undefined); return; }
   const demoPrompt = (target !== state.activeSession && !options.sessionId) || resume || planStart || reattach ? null : timeSkipPrompt(text.trim());
   const remote = remoteReadiness(state.providers, remoteModel, state.providersLoading);
   const why = noModelNotice(engine, { remote, libraryLoaded: demoPrompt === null && !!state.library?.loaded });
   if (why && remoteModel && !reattach) { pushToast('info', why.title, why.message); return; }
   if (demoPrompt !== null) {
-    if (demoPrompt && !why) { options.onAccepted?.(); void startTimeSkipReal(demoPrompt, target); } else if (state.connection === 'live' && demoPrompt && why) pushToast('info', why.title, why.message);
+    if (demoPrompt && !why) { accepted(); void startTimeSkipReal(demoPrompt, words ? options : {}, target); } else if (state.connection === 'live' && demoPrompt && why) pushToast('info', why.title, why.message);
     else if (state.connection === 'connecting' && demoPrompt) pushToast('info', 'Still starting up', 'Time-skip needs the app to finish starting. Try again in a moment.');
-    else { options.onAccepted?.(); startTimeSkipDemo(demoPrompt, target); }
+    else { accepted(); startTimeSkipDemo(demoPrompt, target); }
     return;
   }
-  // Whatever sent this (the box, a loop, a plan): with no model to answer, say so in plain words and start nothing.
+  // Whatever sent this: with no model to answer, say so and start nothing.
   if (state.connection === 'live' && !reattach) {
-    // The first read of the engine's state has not come back yet: do not say "no model" about something not known yet, and do not send.
+    // The first read of the engine has not come back yet: do not say "no model" about something not known.
     if (!nativeState() && !remoteModel && !state.library?.loaded) { pushToast('info', 'Still starting up', 'Strata is still checking your models. Try again in a moment.'); return; }
     if (why) { pushToast('info', why.title, why.message); return; }
   }
@@ -3304,21 +3135,39 @@ export async function sendMessage(text: string, options: {
   const body=options.attachments?.length ? text : text.trim()||(pictures.length?'Describe this picture.':'');
   if(!body&&!resume&&!planStart&&!reattach)return;
 
+  // Another window may be running this chat. Rows saved here first would make a second version out of that window's answer.
+  if (target && !reattach && state.connection === 'live') {
+    if (askingHost.has(target)) return;
+    askingHost.add(target);
+    try {
+      const active = await api.get<{ turns: { chatId: string }[] }>('/api/chat/active').catch(() => null);
+      if (active?.turns?.some(t => t.chatId === target)) {
+        const given = !!options.waitingId && !isDraft(options.waitingId);   // the next goal has begun: they go out behind it (takeOverTurns)
+        if (given) markLater(target, [options.waitingId!, ...(state.parked[target] ?? []).map(m => m.id)]);
+        pauseWaiting(target);
+        if (!options.fromLoop && !given) pushToast('info', 'The assistant is still answering', 'Send your message when it has finished.');
+        void takeOverTurns();
+        return;
+      }
+    } finally { askingHost.delete(target); }
+    if (liveTurns.has(target)) return;
+  }
   // Leave the composer draft recoverable until the host confirms its question.
   if (!fromComposer) options.onAccepted?.();
-  let sessionId = target;
-  if (!sessionId) sessionId = newSession().id;
+  const sessionId = target ?? newSession().id;
+  const modeShown = () => chatOf(sessionId)?.preferences?.mode;
+  // A plan that starts leaves Read only. Its message tells the host so.
+  if ((planStart || options.approvedPlan) && modeShown() === 'plan') pickMode(sessionId, 'manual', false);
 
-  // Read all turn settings together, before loading history pictures or uploading any new ones.
-  const source = state.sessions.find(s => s.id === sessionId);
+  // All settings of the turn are read together, before any picture is loaded or uploaded.
+  const source = chatOf(sessionId);
   const prefs = source?.preferences;
   const workspaceId = workspaceIdForSession(state.workspaces, source) ?? (sessionId === state.activeSession ? state.activeWorkspace : undefined);
-  const quoteSources = takeQuoteSources(body);   // #5993: the numbers of a numbered quote and the messages they came from
+  const quoteSources = takeQuoteSources(body);
   const userMsg: ChatMessage = {
     ...(options.attachments?.length ? { attachments: options.attachments, promptOffset: options.promptOffset } : {}),
-    id: uid('m'), role: 'user', content: options.shown ?? body, at: new Date().toISOString(),...(pictures.length?{photos:pictures}:{}),...(options.markdown?{markdown:true}:{}),...(quoteSources?{quotes:quoteSources}:{}) };
-  // A reply belongs to a request, never just the last row in a chat. A wake is a
-  // separate, host-initiated reply and may already have been delivered via SSE.
+    id: uid('m'), role: 'user', content: options.shown ?? body, at: isoNow(),...(pictures.length?{photos:pictures}:{}),...(options.markdown?{markdown:true}:{}),...(quoteSources?{quotes:quoteSources}:{}) };
+  // A reply belongs to a request, never just to the last row. A wake is a reply that the host began, and may be here already.
   const lastReply = reattach ? source?.messages.at(-1) : undefined;
   const resumedReply = lastReply?.role === 'assistant' && lastReply.requestId === options.requestId ? lastReply : undefined;
   if (reattach && !options.wake && !resumedReply) return;
@@ -3337,7 +3186,7 @@ export async function sendMessage(text: string, options: {
     ...(options.approvedPlan ? { planRun: { id: options.approvedPlan, state: 'pending' as const } } : {}),
     role: 'assistant',
     content: '',
-    at: new Date().toISOString(),
+    at: userMsg.at,
     streaming: true,
     remoteModel: !!remoteModel,
     quant: remoteModel || reattach ? undefined : quantLabel(version),
@@ -3353,13 +3202,13 @@ export async function sendMessage(text: string, options: {
     && (question.attachments ?? []).map(f => f.id).join() === (options.attachments ?? []).map(f => f.id).join();
   // Start with this branch's sent transcript. Never recover an older anchor
   // from outside it or before excluding rejected question/reply pairs.
-  const sent = reattach ? [] : previous.filter((m, i) =>
-    !m.unsent && !previous[i + 1]?.unsent && !m.timeSkipId && !m.local &&
-    (m.role === 'user' || m.role === 'assistant') && (/\S/.test(m.content) || m.photos?.length));
+  const sent = reattach ? [] : talkOf(source);
   const prior = sent.slice(-40);
   const omitted = sent.length - prior.length;
   let interlude = sent.length;
   while (interlude && !sent[interlude - 1].agentTurn) interlude--;
+  // A warm session also lacks the last words of a reply that ended with the app.
+  if (sent[interlude - 1]?.interrupted) interlude--;
   const first = omitted > 0 ? sent.find(m => m.role === 'user') : undefined;
   const anchor = first && !prior.includes(first) ? visiblePrompt(first) : '';
   // Keep the original question even when it predates the 40-row window.
@@ -3371,16 +3220,20 @@ export async function sendMessage(text: string, options: {
     rows: prior.map(m => ({ id: m.id, pictures: m.photos?.length, files: m.attachments?.length,
       promptOffset: m.attachments?.length && visiblePrompt(m) ? m.promptOffset : undefined })),
   };
-  const provisionalTitle = shortTitle(body);
-  const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && (state.sessions.find((s) => s.id === sessionId)?.messages.length ?? 0) === 0;
+  const provisionalTitle = shortTitle((options.shown ?? body).slice(options.promptOffset ?? 0) || body);
+  const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && !source?.messages.length;
   let turnFinished = false;
   let terminal = false;
   let checkpoint: 'matched' | 'conflict' | undefined;
+  // The host has only its saved progress of this answer, and the window that asked may hold more: the one with unsaved text of its own (`asked`).
+  // 'maybe': a replay began, and its next frame says whether it is such progress.
+  let progress: boolean | 'maybe' = false;
+  const asked = !!source && sessionWriter.dirty(source);
   let requested = false;
   const turnAbort = new AbortController();
   const turn: LiveTurn = { abort: turnAbort, agent: false, requestId, follower: !!options.follower,
     pendingQuestionAt: reattach || resume || planStart ? undefined : previous.length - (replaceUnsent ? 2 : 0),
-    context: deliveryContext(source), suspended: !!reattach };
+    context: deliveryContext(source) };
   if (turn.follower) sessionWriter.suspend(sessionId, true);
 
   // Don't publish a speculative streaming row while checking an interrupted
@@ -3392,10 +3245,12 @@ export async function sendMessage(text: string, options: {
   }) : ({
     ...withoutWaitingInput(s, options.waitingId),
     defaultTitle: false,
-    title: s.messages.length === 0 && !resume && !planStart ? (options.title ?? (shortTitle(body))) : s.title,
-    updatedAt: new Date().toISOString(),
+    title: s.messages.length === 0 && !resume && !planStart ? (options.title ?? provisionalTitle) : s.title,
+    updatedAt: isoNow(),
     messages: [...(replaceUnsent ? s.messages.slice(0, -2) : s.messages), ...(resume || planStart ? [] : [userMsg]), assistantMsg],
   }));
+  // A running reply is taken over: words that waited for this chat go out behind it. Here, because the turn may begin only after this window's edits were saved.
+  if (options.liveRequest && sessionId === state.activeSession) sendLater(sessionId);
 
   const patchAssistant = (fn: (m: ChatMessage) => ChatMessage) =>
     patchSession(sessionId, s => {
@@ -3405,15 +3260,14 @@ export async function sendMessage(text: string, options: {
       if (reply === s.messages[i]) return s;
       const messages = s.messages.slice();
       messages[i] = reply;
-      return { ...s, updatedAt: new Date().toISOString(), messages };
+      return { ...s, updatedAt: isoNow(), messages };
     });
 
   const started = performance.now();
 
   const stagedPdfs = options.attachments?.filter(f => f.kind === 'pdf').map(f => f.name);
   const imageSlots=photoHistorySlots(prior,pictures.length);
-  // Bound rendering work as the answer grows. Keep the first visible text immediate
-  // and drain every pending piece in order before applying a non-text frame.
+  // The answer is drawn at intervals that grow with it. The first visible text comes at once, and what waits is drawn in order before any other frame.
   const waiting: ['reasoning' | 'delta', string][] = [];
   let waitingTimer: ReturnType<typeof setTimeout> | null = null;
   // Text and tool events can precede a throttled host status. Transition on
@@ -3434,7 +3288,7 @@ export async function sendMessage(text: string, options: {
   }));
   let sampledTokens = false;
   const applyDelta = (text: string) => patchAssistant(m => {
-    const content = tidyAnswer(m.content+text);
+    const content = tidyAnswer(m.content + text);
     const count = Math.ceil((content.length + (m.reasoning?.length ?? 0)) / 4);
     return { ...m, content, ...(m.blocks ? { blocks: appendText(m.blocks, text) } : {}),
       progressAt: Date.now(), tokens: sampledTokens ? m.tokens : count || undefined,
@@ -3458,7 +3312,6 @@ export async function sendMessage(text: string, options: {
       if ((chunk.match(/```/g)?.length ?? 0) % 2) inCode = !inCode;
       codeTail = chunk.replace(/```/g, '').match(/`{1,2}$/)?.[0] ?? '';
     }
-    // Surface the first visible text without waiting a batch interval. Keep reasoning in order.
     if (firstAnswer && kind === 'delta' && text.trim()) {
       firstAnswer = false;
       flushWaiting();
@@ -3471,13 +3324,12 @@ export async function sendMessage(text: string, options: {
     const foreground = sessionId === state.activeSession && !document.hidden;
     const prose = kind === 'delta' && !inCode && answerSize <= 12000;
     const interval = foreground ? (prose ? 48 : 90) : 180;
-    // Count the time since rendering, including the wait for the next incoming token.
+    // From the last drawing on, the wait for this piece included.
     waitingTimer ??= setTimeout(flushWaiting, Math.max(0, interval - (performance.now() - lastPaint)));
   };
   try {
     if (!reattach) {
-      // Persist the question and its reply placeholder before advertising an
-      // attachable turn. A stale writer must not start work against old history.
+      // The question and the empty reply are saved first: a stale writer must not start work against old history.
       const saved = await flushSessions();
       const failure = saved.failed.find(f => f.id === sessionId);
       // Connection status can lag behind a real refusal, especially on Ask again.
@@ -3507,6 +3359,7 @@ export async function sendMessage(text: string, options: {
         if (pictures.length) takeChatPhotos(target, pictures);
         options.onAccepted?.();
       }
+      await turn.stopAnswer;   // the message never leaves, but what the agent begins by itself has to stop before the chat says Stopped
       if (turn.stopping || turnAbort.signal.aborted) throw new DOMException('Stopped', 'AbortError');
     }
     requested = true;
@@ -3518,32 +3371,37 @@ export async function sendMessage(text: string, options: {
         ...(planStart ? { planId: planStart, planRevision: options.planRevision } : {}),
         ...(stagedPdfs?.length ? { stagedPdfs } : {}),
         ...(resume ? { goalAction: 'resume' } : planStart ? {} : { message: body }),
+        ...(words ? { words } : {}),
         history:await (async()=>{
-          /* A picture the browser no longer has (storage cleared, another browser) is left out and named; it used to stop every later message of the chat (GUI-TUI 0.2.17). */
+          /* A picture the browser no longer has (storage cleared, another browser) is left out and named. */
           let missing=false;
-          const built=await Promise.all(prior.map(async(m,index)=>{const included=pictureCheck.ok?(m.photos??[]).filter((_,p)=>imageSlots.has(`${index}:${p}`)):[];const omitted=(m.photos??[]).filter(p=>!included.includes(p));const {found,lost}=await readHistoryPictures(included,photoData);if(lost.length)missing=true;const text=m.content+(omitted.length?`\n[Earlier pictures: ${omitted.map(p=>p.name).join(', ')}. Their pixels are outside this model's image context; ask to reattach them if needed.]`:'')+lostPicturesNote(lost);return {role:m.role,content:found.length?[{type:'text',text},...found.map(f=>({type:'image_url',image_url:{url:f.url}}))]:text};}));
+          const built=await Promise.all(prior.map(async(m,index)=>{
+            const included=pictureCheck.ok?(m.photos??[]).filter((_,p)=>imageSlots.has(`${index}:${p}`)):[];
+            const omitted=(m.photos??[]).filter(p=>!included.includes(p));
+            const {found,lost}=await readHistoryPictures(included,photoData);
+            if(lost.length)missing=true;
+            const text=m.content+(omitted.length?`\n[Earlier pictures: ${omitted.map(p=>p.name).join(', ')}. Their pixels are outside this model's image context; ask to reattach them if needed.]`:'')+lostPicturesNote(lost);
+            return {role:m.role,...workDone(m),content:found.length?[{type:'text',text},...found.map(f=>({type:'image_url',image_url:{url:f.url}}))]:text};
+          }));
           if(missing)pushToast('warn','Some earlier pictures are missing','Pictures from earlier messages are no longer stored in this browser, so the model does not see them in this answer. Attach them again if they matter.');
           return built;
         })(),
         model, remoteModel, nativeModelId,
         ...(pictures.length ? { imageIds: await uploadChatPhotos(pictures, sessionId) } : {}),
         useTools:prefs?.useTools===true,
-        // A chat set to plain talk (preferences.agent === false) never runs a tool: the host answers it directly.
+        // A chat set to plain talk never runs a tool: the host answers it directly.
         ...(prefs?.agent===false?{agent:false}:{}),
         thinking:prefs?.thinking??((()=>{/* Inkling-2-Mini's default level is Low (0.2.21), Ling-3.2-Air's is Off (it thinks only when asked), the menu shows the same */const n=engine;const i:any=n?.instances.find((x:any)=>x.id===n.defaultId)??n?.instances[0];const is=(arch:string|string[],name:RegExp)=>!remoteModel&&!!i&&((Array.isArray(arch)?arch.includes(i.arch):i.arch===arch)||name.test(String(i.model??i.apiModelId??'')));return is('muse-glimmer',/^(?:muse-glimmer|glimmer-)/i)?'X-High':is('deepseek41',/^deepseek(?:-v4\.1-flash|41)/i)?'High':is('nemochonk',/^nemochonk/i)?'High':is(['hy4flash','hy4-flash'],/^hy4(?:\.1)?-flash/i)?'High':is('qwen4exp_q4_lite',/^qwen4-35b-a3b/i)?'High':is('inkling2_loop',/^inkling-2-mini/i)?'Low':is('ling32',/^ling-3\.2-air/i)?'Off':'Medium';})()),
         thinkingBudget:prefs?.thinkingBudget??0,
-        // The Mode menu's choice for this chat, read when the turn starts; the host applies it to the agent.
-        mode:prefs?.mode??'manual',
+        // The mode this chat shows when the message really leaves: it may wait for the event stream (client.ts). A newer pick that only the host knows holds.
+        get mode(){return modeShown()??'manual';},get modeN(){return modeTalk(sessionId).n;},
         // So a skill narrowed to another workspace does not fire here.
         workspaceId,
       },
       (frame) => {
-        // A line from the app itself carries `key` (the English sentence): shown in the person's language.
-        if (frame.type === 'delta' && typeof frame.key === 'string') frame = { ...frame, text: tr(frame.key, Array.isArray(frame.values) ? frame.values : undefined) };
         const type = frame.type as string;
         if (terminal || liveTurns.get(sessionId) !== turn || turnAbort.signal.aborted) return;
-        // Some frames identify the chat even when they omit the request id.
-        // Check before binding the handshake or applying status, text or tools.
+        // Some frames name the chat but not the request.
         if (typeof frame.chatId === 'string' && frame.chatId !== sessionId) return;
         // A non-Harness engine may assign its own identifier on the handshake.
         if (!bound && (type === 'start' || type === 'queued') && typeof frame.requestId === 'string') {
@@ -3555,18 +3413,26 @@ export async function sendMessage(text: string, options: {
           if (type === 'start') throw new Error('The active reply changed. Reopen this chat to reconnect.');
           return;
         }
-        if (reattach && (type === 'start' || type === 'turn-owner')) {
-          turn.follower = type === 'start' && frame.follower === true;
-          sessionWriter.suspend(sessionId, turn.follower);
+        if ((reattach && type === 'start') || type === 'turn-owner' || type === 'turn-taken') {
+          turn.follower = type === 'turn-taken' || (type === 'start' && frame.follower === true);
+          progress = type === 'start' && frame.follower === undefined && !asked && 'maybe';
+          sessionWriter.suspend(sessionId, turn.follower || !!progress);
+          if (type === 'turn-taken') return;
           if (type === 'turn-owner') {
             sessionWriter.schedule(state.sessions);
             void flushSessions();
             return;
           }
+        } else if (progress === 'maybe') {
+          progress = type === 'resync' && frame.checkpoint === true;
+          if (!progress) { sessionWriter.suspend(sessionId, false); sessionWriter.schedule(state.sessions); }
         }
-        // The dock already lists completed steps. Keep the text fallback for clients without this plan.
+        // The dock lists completed steps already.
         if (type === 'delta' && frame.completedStepFor && planOf(sessionId)?.id === frame.completedStepFor)
           frame = { ...frame, text: '\n\n' };
+        // The app's own sentences in the text: the reply keeps their keys, and inWords shows them in the person's language.
+        const said = type === 'delta' ? readLines(frame) : [];
+        if (said.length) patchAssistant(m => ({ ...m, appLines: [...(m.appLines ?? []), ...said] }));
         if (type === 'delta' || type === 'reasoning') {
           if (typeof frame.text !== 'string') throw new Error('Response interrupted. The host sent an invalid reply event.');
           if (!frame.text) return;
@@ -3582,14 +3448,9 @@ export async function sendMessage(text: string, options: {
         }
         if (type === 'agent-question') phase('approval', 'waiting-approval');
         if (type === 'agent-question-end') phase('waiting', 'model-working');
-        if (type === 'start' && frame.agent === true) { const turn = liveTurns.get(sessionId); if (turn) turn.agent = true; }
-        if (type === 'agent-mode' || (type === 'start' && frame.agent === true && frame.resumed === true && typeof frame.follower === 'boolean' && !frame.planning)) {
-          const mode = frame.mode;
-          if (mode === 'manual' || mode === 'bypass' || mode === 'plan') {
-            patchSession(sessionId, s => s.preferences?.mode === mode ? s : ({ ...s, preferences: { ...s.preferences, mode } }), false);
-          }
-        }
-        // The host has a turn to take over: the failure the page wrote when it lost the stream no longer applies.
+        if (type === 'start' && frame.agent === true) turn.agent = true;
+        if (type === 'start' && frame.pick) hearMode(sessionId, frame.pick as { mode: ChatMode; n: number });
+        // The host has a turn to take over: the failure that the page wrote when it lost the stream no longer holds.
         if (type === 'start' && frame.resumed === true) patchAssistant(m => ({ ...m, streaming: true, error: undefined, interrupted: undefined, errorCode: undefined, stopped: undefined }));
         if (type === 'queued') {
           if (requestId) patchAssistant(m => ({ ...m, requestId }));
@@ -3616,13 +3477,16 @@ export async function sendMessage(text: string, options: {
             omitted: count('omitted'), clipped: count('clipped'), pictures: count('pictures'), files: count('files'),
           } }));
         } else if (type === 'resync') {
+          if (frame.checkpoint === true && reattach && !asked) { progress = true; sessionWriter.suspend(sessionId, true); }
           patchSession(sessionId, session => {
             const messages = catchUpTurn(session.messages, assistantId, requestId, frame, replayedFollowUps ??= new Set());
             if (frame.checkpoint === true)
               checkpoint = messages !== session.messages ? 'matched' : 'conflict';
             if (messages === session.messages) return session;
-            // Each confirmed file appears once in a reconnect snapshot. Replace
-            // the prior totals instead of counting the same edit a second time.
+            // The app's sentences in the host's text join those the reply has, for every part of the reply.
+            const said = readLines(frame);
+            if (said.length) for (let i = messages.length - 1; i >= 0 && messages[i].requestId === requestId; i -= 2) messages[i] = { ...messages[i], appLines: [...said, ...(messages[i].appLines ?? []).filter(l => !said.some(s => s.text === l.text))] };
+            // The list is the whole one: it replaces what the reply counted before.
             if (Array.isArray(frame.deliverables)) {
               const files = new Map(frame.deliverables.map(readDeliverable).filter(f => f !== null).map((f, i) => [f.abs, { ...f, order: i + 1 }]));
               for (let i = messages.length - 1; i >= 0 && messages[i].requestId === requestId; i -= 2) {
@@ -3640,7 +3504,7 @@ export async function sendMessage(text: string, options: {
             }
             assistantId = messages.at(-1)!.id;
             const waitingInputs = session.waitingInputs?.filter(m => !replayedFollowUps?.has(m.id));
-            return { ...session, waitingInputs: waitingInputs?.length ? waitingInputs : undefined, messages, updatedAt: new Date().toISOString() };
+            return { ...session, waitingInputs: waitingInputs?.length ? waitingInputs : undefined, messages, updatedAt: isoNow() };
           });
         } else if (type === 'status') {
           if (!applyStatusFrame(sessionId, { ...frame, requestId })) return;
@@ -3652,23 +3516,19 @@ export async function sendMessage(text: string, options: {
             const now = Date.now();
             const activity = [...(m.activity ?? [])];
             const prev = activity.at(-1);
-            if (!prev) {
+            const prev2 = activity.at(-2);
+            if (prev?.text !== text) {
+              if (prev && prev2 && isProgressiveActivityUpdate(prev2.text, text) && isProgressiveActivityUpdate(prev.text, text)) activity.pop();
               activity.push({ text, at: now });
-            } else if (prev.text !== text) {
-              const prev2 = activity.at(-2);
-              if (prev2 && isProgressiveActivityUpdate(prev2.text, text) && isProgressiveActivityUpdate(prev.text, text)) {
-                activity[activity.length - 1] = { text, at: now };
-              } else {
-                activity.push({ text, at: now });
-              }
             }
             const finalTextAt = frame.phase === 'answering' && m.tools?.length && m.content.endsWith('\n\n')
               ? m.content.length : m.finalTextAt;
             return { ...m, finalTextAt, activity: activity.slice(-80) };
           });
-          // Manual mode waits for the person: a notification when they have opted in and Strata is in the background (#3477), once per question.
-          if (frame.code === 'waiting-approval' && lastApprovalNotice !== `${sessionId}:${String(frame.seq)}`) {
-            lastApprovalNotice = `${sessionId}:${String(frame.seq)}`;
+          // The person is asked: a notification when they want one and look elsewhere.
+          const question = `${sessionId}:${String(frame.seq)}`;
+          if (frame.code === 'waiting-approval' && lastApprovalNotice !== question) {
+            lastApprovalNotice = question;
             const tool = (frame.args as { tool?: unknown } | undefined)?.tool;
             void approvalNeeded(state.approvalNotify, typeof tool === 'string' ? tool : '');
           }
@@ -3676,7 +3536,7 @@ export async function sendMessage(text: string, options: {
           applyGoalFrame(sessionId, frame.goal);
         } else if (type === 'plan') {
           applyPlanFrame(sessionId, frame.plan);
-          // A proposed plan is shown as the plan card in place of this turn's closing text (that text is the plan in prose).
+          // The plan card stands in place of this turn's closing text, which is the plan in prose.
           const planned = frame.plan as { id?: unknown } | null;
           if (frame.event === 'proposed' && planned && typeof planned.id === 'string') { const pid = planned.id; patchAssistant(m => ({ ...m, planId: pid })); }
         } else if (type === 'agent-follow-up') {
@@ -3691,14 +3551,14 @@ export async function sendMessage(text: string, options: {
           if (frame.state === 'cancelled' && id) forgetWaitingInput(sessionId, id);
           if (!sent || typeof sent.text !== 'string') return;
           const text = sent.text;
-          if (frame.state === 'queued' && id && !state.sessions.find(s => s.id === sessionId)?.messages.some(m => m.id === id))
+          const here = (id: string) => chatOf(sessionId)?.messages.some(m => m.id === id);
+          if (frame.state === 'queued' && id && !here(id))
             rememberWaitingInput(sessionId, { id, text });
           if (frame.state === 'delivered') {
-            if (id && (replayedFollowUps?.has(id) || state.sessions.find(s => s.id === sessionId)?.messages.some(m => m.id === id))) return;
-            // Retire the backup in the very same write that adds the delivered message.
+            if (id && (replayedFollowUps?.has(id) || here(id))) return;
+            // The waiting copy goes in the very same write that adds the message.
             const before = assistantId; assistantId = uid('m');
-            const previousReply = state.sessions.find(s => s.id === sessionId)?.messages.find(m => m.id === before);
-            const at = new Date().toISOString(), next = continuedReply(previousReply, assistantId, at);
+            const at = isoNow(), next = continuedReply(rowOf(sessionId, before), assistantId, at);
             const quotes = takeQuoteSources(text);
             patchSession(sessionId, sess => ({ ...withoutWaitingInput(sess, id), messages: [
               ...sess.messages.map(m => m.id === before ? { ...m, streaming: false } : m),
@@ -3706,23 +3566,18 @@ export async function sendMessage(text: string, options: {
             ] }), false);
           }
         } else if (type === 'queued-release') {
-          // A lost RPC acknowledgement is not proof of failure. Retain the text for
-          // review, never issue the same instruction a second time.
+          // `uncertain`: a lost answer is no proof of failure. The text stays for the person and is never sent a second time.
           if (frame.uncertain === true) turn.uncertain = true;
           if (!turn.follower && Array.isArray(frame.messages)) for (const q of frame.messages) {
             if (!q || typeof q.text !== 'string' || typeof q.id !== 'string' || !q.id) continue;
             const input = { id: q.id, text: q.text };
-            if (state.sessions.find(s => s.id === sessionId)?.messages.some(m => m.id === q.id)) continue;
+            if (chatOf(sessionId)?.messages.some(m => m.id === q.id)) continue;
             rememberWaitingInput(sessionId, input);
             if (frame.uncertain === true) {
               patchSession(sessionId, s => ({ ...s, waitingInputs: s.waitingInputs?.map(m => m.id === q.id ? { ...m, uncertain: true } : m) }), false);
-            } else if (!turn.stopping && !turn.suspended) enqueueWaiting(sessionId, input);
+            } else if (!turn.stopping) enqueueWaiting(sessionId, input);
           }
-          applyQueueFrame(sessionId, []);
-        } else if (type === 'plan-step') {
-          /* the whole plan follows in a plan frame; the live status already says which step is running */
-        } else if (type === 'reasoning') {
-          /* applied through queueText above */
+          applyQueueFrame(sessionId, frame.queue);   // what stays: words that were held
         } else if (type === 'notice') {
           // The host says why this chat is not using the agent. One toast per reason per page load.
           const code = String(frame.code ?? 'notice');
@@ -3735,7 +3590,7 @@ export async function sendMessage(text: string, options: {
         } else if (type === 'agent-question-end') {
           removeAgentAsk(sessionId, String(frame.callId ?? ''));
         } else if (type === 'agent-tool-draft') {
-          // A tool call (a whole file, say) is being written: keep its name, size and the tail of its text on the reply until the call is whole or lost.
+          // A tool call (a whole file, say) is being written: its name, size and last lines stand on the reply until the call is whole or lost.
           const d = frame.draft as (ToolDraft & { done?: boolean }) | undefined;
           if (d && typeof d.id === 'string') {
             const { done, ...view } = d;
@@ -3753,41 +3608,49 @@ export async function sendMessage(text: string, options: {
           if (tool.state === 'proposed') phase('approval', 'waiting-approval');
           else if (tool.state === 'running') phase('tool', 'tool', { tool: tool.name, target: tool.target, verb: tool.verb });
           else phase('waiting', 'model-working');
-          patchAssistant(m => {
+          const withCard = (m: ChatMessage): ChatMessage => {
             const existing = m.tools?.find(t => t.id === tool.id);
             const next: ToolCall = { ...existing, ...tool, live: true };
             return { ...m, tools: existing ? m.tools!.map(t => t.id === tool.id ? next : t) : [...(m.tools ?? []), next] };
-          });
+          };
+          // A message into the running turn splits its reply: the card stays with the reply that started it.
+          const holder = chatOf(sessionId)?.messages.find(m => m.role === 'assistant' && m.requestId === requestId && m.tools?.some(t => t.id === tool.id))?.id;
+          if (!holder || holder === assistantId) patchAssistant(withCard);
+          else patchMessages(sessionId, m => m.id === holder ? withCard(m) : m);
         } else if (type === 'agent') {
-          const id = typeof (frame.agent as { id?: unknown } | undefined)?.id === 'string' ? (frame.agent as { id: string }).id : '';
-          patchSession(sessionId, s => id && s.dismissedAgentIds?.includes(id) ? s : ({ ...s, agents: updateAgent(s.agents ?? [], frame.agent) }));
-        } else if (type === 'delta') {
-          /* applied through queueText above */
+          const { id, status } = (frame.agent ?? {}) as { id?: string; status?: string }, was = chatOf(sessionId)?.agents?.find(a => a.id === id)?.status;
+          patchSession(sessionId, s => id && s.dismissedAgentIds?.includes(id) ? s : ({ ...s, agents: updateAgent(s.agents ?? [], frame.agent) }), was === status);   // saved at once when a helper begins or ends
         } else if (type === 'deliverable-removed' && typeof frame.abs === 'string') {
-          // Follow-ups can split one turn across several assistant messages.
-          patchSession(sessionId, s => ({ ...s, messages: s.messages.map(m => {
+          // Messages into the turn can split it into several replies.
+          patchMessages(sessionId, m => {
             if (m.role !== 'assistant' || m.requestId !== requestId || !m.deliverables?.some(f => f.abs === frame.abs)) return m;
             return { ...m, deliverables: m.deliverables.filter(f => f.abs !== frame.abs) };
-          }) }));
+          });
         } else if (type === 'deliverable') {
           const file = readDeliverable(frame);
           if (file) patchAssistant(m => ({ ...m, deliverables: mergeDeliverable(m.deliverables, file) }));
         } else if (type === 'skills-used') {
-          const skills = readSkills(frame);
+          // The list is that of the whole turn: a skill stays with the part of the reply that used it.
+          const parts = chatOf(sessionId)?.messages.filter(m => m.requestId === requestId && m.id !== assistantId) ?? [];
+          const skills = readSkills(frame).filter(k => !parts.some(m => m.skills?.some(o => o.name === k.name && o.description === k.description)));
           if (skills.length) patchAssistant(m => ({ ...m, skills }));
         } else if (type === 'activity-group') {
           const group = readGroup(frame);
           if (group) patchAssistant(m => ({ ...m, blocks: upsertGroup(m.blocks ?? (m.content ? appendText(undefined, m.content) : undefined), group) }));
         } else if (type === 'artifacts' && Array.isArray(frame.artifacts)) {
           patchAssistant(m => ({ ...m, artifacts: frame.artifacts as PreviewArtifact[] }));
-        } else if(type==='native-tool'){
-          const event=frame.event as {event:string;id:string;name?:string;arguments?:Record<string,unknown>;text?:string;ok?:boolean;ms?:number};
+        } else if (type === 'native-tool') {
+          const event = frame.event as { event: string; id: string; name?: string; arguments?: Record<string, unknown>; text?: string; ok?: boolean; ms?: number };
           if (event.event === 'call') phase('tool', 'tool', { tool: event.name });
           else phase('waiting', 'model-working');
-          if(event.id)patchAssistant(m=>{const existing=m.tools?.find(t=>t.id===event.id);const tool={id:event.id,name:event.name??existing?.name??'Connected tool',args:event.arguments??existing?.args??{},preview:'Authorized connected tool',effect:'Access configured in the MCP server',scope:'connected' as const,state:event.event==='result'?event.ok?'done' as const:'error' as const:'running' as const,result:event.text,durationMs:event.ms};return {...m,tools:[...(m.tools??[]).filter(t=>t.id!==tool.id),{...existing,...tool}]};});
+          if (event.id) patchAssistant(m => {
+            const existing = m.tools?.find(t => t.id === event.id);
+            return { ...m, tools: [...(m.tools ?? []).filter(t => t.id !== event.id), { ...existing, id: event.id, name: event.name ?? existing?.name ?? 'Connected tool', args: event.arguments ?? existing?.args ?? {},
+              preview: 'Authorized connected tool', effect: 'Access configured in the MCP server', scope: 'connected',
+              state: event.event !== 'result' ? 'running' : event.ok ? 'done' : 'error', result: event.text, durationMs: event.ms }] };
+          });
         } else if (type === 'tool') {
-          const tool = frame.tool as ChatMessage['tools'] extends (infer T)[] | undefined ? T : never;
-          patchAssistant((m) => ({ ...m, tools: [...(m.tools ?? []), { ...tool, state: 'proposed' }] }));
+          patchAssistant((m) => ({ ...m, tools: [...(m.tools ?? []), { ...(frame.tool as ToolCall), state: 'proposed' }] }));
         } else if (type === 'stats') {
           patchAssistant(m => {
             const next = withReplyStats(m, frame);
@@ -3795,26 +3658,30 @@ export async function sendMessage(text: string, options: {
             return next;
           });
         } else if (type === 'context') {
-          // What the context holds after each model request of an agent turn: the meter follows the turn instead of waiting for its end.
+          // After each model request of an agent turn: the meter follows the turn instead of waiting for its end.
           const used = Number(frame.contextTokens), max = Number(frame.contextMax);
           if (Number.isFinite(used) && used > 0) patchAssistant((m) => ({ ...m, contextUsed: used, ...(Number.isFinite(max) && max > 0 ? { contextMax: max } : {}) }));
         } else if (type === 'error') {
           terminal = true;
+          if (frame.stopAsked === true) turn.stopping = true;   // in another window
           clearStatus(sessionId, requestId);
-          if (turn.stopping || frame.cancelled === true || frame.message === 'Request cancelled. Partial output is preserved.') {
+          // A message that Stop overtook is refused by the host, whatever the reason: it never began. But that a Stop is not confirmed is said: the assistant may still work.
+          if ((turn.stopping && frame.code !== 'AGENT_STOPPED') || frame.cancelled === true || frame.message === 'Request cancelled. Partial output is preserved.') {
             patchAssistant(m => ({ ...withReplyStats(m, frame), completedAt: null, drafts: undefined, streaming: false, stopped: true, durationMs: performance.now() - started }));
             return 'terminal';
           }
-          // A sentence the host wrote for the person (it carries its catalog key) is shown in their language as it is; anything else is made plain here.
-          // An engine's own line (or a stop it restarts from) becomes a plain sentence; the line itself is kept for Details (chatFailure, 11-16 review).
+          // A sentence the host wrote for the person carries its catalog key. An engine's own line becomes a plain sentence, and the line is kept for Details.
           const failure = typeof frame.key === 'string' ? null : chatFailure(String(frame.message ?? 'Engine error'));
-          const said = typeof frame.key === 'string' ? tr(frame.key, Array.isArray(frame.values) ? frame.values : undefined) : failure!.message;
+          const said = failure?.message ?? String(frame.message ?? frame.key);   // kept in English, shown through tr()
           const detail = typeof frame.details === 'string' && frame.details ? frame.details : failure && failure.kind !== 'plain' && failure.detail && failure.detail !== said ? failure.detail : undefined;
           const failedRemote = remoteModel && frame.code === 'remote-unavailable' ? remoteModel : undefined;
           if (failedRemote) observeRemote(failedRemote, 'unavailable');
           patchAssistant((m) => ({ ...withReplyStats(m, frame), drafts: undefined, failedRemote,
             planRun: m.planRun?.state === 'pending' && !m.content && !m.tools?.length ? { ...m.planRun, state: 'rejected' } : m.planRun,
             error: said, streaming: false, completedAt: null, interrupted: frame.interrupted === true, ...(typeof frame.code === 'string' ? { errorCode: frame.code } : {}), ...(detail ? { errorDetail: detail } : {}) }));
+          // The mode could not be set, so it was not sent: the words go back into the box. With files or pictures they stay in the chat, as nothing else keeps those.
+          if (frame.code === 'mode-unavailable' && !reattach && body && !options.fromLoop && !options.approvedPlan && !pictures.length && !options.attachments?.length)
+            patchSession(sessionId, s => ({ ...s, messages: s.messages.filter(m => m.id !== userMsg.id), waitingInputs: [...(s.waitingInputs ?? []), { id: uid('back'), text: body, back: true }] }));
           return 'terminal';
         } else if (type === 'done') {
           terminal = true;
@@ -3826,7 +3693,8 @@ export async function sendMessage(text: string, options: {
           const outcome = turn.stopping ? 'stopped' : replyOutcome(unresolved ? { ...frame, cut: true } : frame, !!reply?.content.trim(), hasResult);
           const stopped = outcome === 'stopped', complete = outcome === 'complete';
           const reportedOutput = typeof frame.tokensOut === 'number' && frame.tokensOut > 0 ? frame.tokensOut : undefined;
-          if (complete && !turn.follower) workFinished(state.doneSound, Number(frame.durationMs ?? performance.now() - started));
+          const goalEnd = !stopped && (frame.goalPhase === 'paused' || frame.goalPhase === 'blocked' || frame.goalPhase === 'missed') ? frame.goalPhase : undefined;
+          if (complete && !goalEnd && !turn.follower) workFinished(state.doneSound, Number(frame.durationMs ?? performance.now() - started));
           patchSession(sessionId, (sess) => ({
             ...sess,
             tokensIn: sess.tokensIn + Number(frame.tokensIn ?? 0),
@@ -3836,12 +3704,13 @@ export async function sendMessage(text: string, options: {
           patchAssistant((m) => ({
             ...withReplyStats(m, frame),
             streaming: false,
-            // A plain finishReason "stop" is a normal end-of-sequence token.
             stopped: stopped || undefined,
+            goalEnd,
             completedAt: complete ? Date.now() : null,
             ...(complete && frame.compacted === true ? { compacted: true } : {}),
             interrupted: outcome === 'interrupted' || undefined,
-            error: outcome !== 'interrupted' ? undefined : frame.finishReason === 'length'
+            // The reply itself says that it was cut and how to go on (server/agent/status.mjs): one time is enough.
+            error: outcome !== 'interrupted' || m.appLines?.some(l => /^The reply reached its length limit/.test(l.key ?? '')) ? undefined : frame.finishReason === 'length'
               ? 'The model reached its token limit. Partial output is preserved.'
               : 'The response ended early. Partial output is preserved.',
             planRun: m.planRun && complete ? { ...m.planRun, state: 'complete' } : m.planRun,
@@ -3878,10 +3747,10 @@ export async function sendMessage(text: string, options: {
         recordAbsent(sessionId, requestId);
       // A refused subscription supplied no frames. Keep the saved answer and its original diagnostic.
       if (!resumedReply) patchSession(sessionId, s => ({ ...s, messages: s.messages.filter(m => m.id !== assistantId) }));
+      else if (turn.stopping && (err as ApiError).status === 404) patchAssistant(m => ({ ...m, streaming: false, stopped: true, interrupted: undefined, error: undefined }));   // nothing runs any more
       else if (resumedReply.streaming) {
-        // A refresh after the host went away can bring in a raw streaming
-        // checkpoint. As on cold boot, settle it locally without a new revision.
-        const current = state.sessions.find(s => s.id === sessionId);
+        // After a refresh the chat can hold a reply that is still marked as streaming. As at a start it is settled here, without a new revision.
+        const current = chatOf(sessionId);
         if (current?.messages.at(-1) === resumedReply && !sessionWriter.dirty(current)) {
           const settled = fixSession(current);
           sessionWriter.adopt(settled, sessionWriter.rev(sessionId), current);
@@ -3895,26 +3764,29 @@ export async function sendMessage(text: string, options: {
         ...m,
         streaming: false,
         completedAt: null, drafts: undefined, interrupted: requested && !(err instanceof ApiError),
-        error: err instanceof Error ? err.message : 'Engine error',
+        error: messageOf(err) ?? 'Engine error',
       }));
-      if (state.activeSession !== sessionId) pushToast('error', 'Generation failed', err instanceof Error ? plainFailureText(err.message).message : undefined);
-    } else {
-      if (!turnFinished) patchAssistant(m => ({ ...m, drafts: undefined, streaming: false, stopped: true, durationMs: performance.now() - started }));
-    }
+      // An agent's turn goes on in the host as a rule: takeOverTurns says it when there is none. Another window may own it by now, so this copy is
+      // saved only when no newer one comes.
+      if (turn.agent && (err as Error).name === 'ChannelClosed') { cutQuietly.add(sessionId); progress ||= !turn.follower; }
+      else { cutQuietly.delete(sessionId); if (state.activeSession !== sessionId) pushToast('error', 'Generation failed', err instanceof Error ? plainFailureText(err.message).message : undefined); }
+    } else if (!turnFinished) patchAssistant(m => ({ ...m, drafts: undefined, streaming: false, stopped: true, durationMs: performance.now() - started }));
   } finally {
     flushWaiting();
     reasoningPhase(false);
-    // A dropped stream must not leave a permission button that can act on a later turn.
-    // On reconnect the host sends fresh cards for any decisions it still holds.
-    const last = state.sessions.find(s => s.id === sessionId)?.messages.find(m => m.id === assistantId);
+    if (turn.stopping) await turn.stopAnswer;   // Stop crossed with the end of the reply: the host still ends what it left running
+    // No permission button of a dropped stream may act on a later turn. On reconnect the host sends fresh cards for what it still holds.
+    const last = rowOf(sessionId, assistantId);
     if (last?.tools?.some(unfinishedTool)) patchAssistant(m => ({ ...m, tools: m.tools?.map(t => unfinishedTool(t)
       ? { ...t, state: 'error' as const, result: tr('Reply interrupted') } : t) }));
-    // A successful stream alone cannot authorize sending. Commit the answer and
-    // pending input together, then re-check ownership after the asynchronous write.
+    // Every reply of a stopped turn says so: its messages are handed on with that word (STOPPED_NOTE).
+    const unsaid = (m: ChatMessage) => m.role === 'assistant' && m.requestId === requestId && !m.stopped && !m.stopAsked;
+    if ((turn.stopping || last?.stopped) && chatOf(sessionId)?.messages.some(unsaid)) patchMessages(sessionId, m => unsaid(m) ? { ...m, stopAsked: true } : m);
+    // Words that wait go out only when the answer and they themselves are saved; who owns the chat is asked again after that.
     let saved = false;
-    // A read-only subscriber must never publish an independent transcript.
-    if (turn.follower) {
-      const current = state.sessions.find(s => s.id === sessionId);
+    const looked = turn.follower || !!progress;
+    if (looked) {
+      const current = chatOf(sessionId);
       if (current) sessionWriter.adopt(current, sessionWriter.rev(sessionId), null);
       sessionWriter.suspend(sessionId, false);
     } else if (state.parked[sessionId]?.length) {
@@ -3922,16 +3794,14 @@ export async function sendMessage(text: string, options: {
       catch { /* the save banner owns recovery, nothing leaves this queue */ }
     } else void flushSessions();
     if (turnFinished && state.autoChatTitle && shouldAutoTitle) {
-      const sessNow = state.sessions.find(s => s.id === sessionId);
+      const sessNow = chatOf(sessionId);
       const reply = sessNow?.messages.find(m => m.id === assistantId);
       if (sessNow && sessNow.title === provisionalTitle && reply && !reply.error && !reply.stopped && reply.content.trim()) {
         void api.post<{ title: string | null }>('/api/chat/title', {
-          prompt: body,
-          answer: reply.content.slice(0, 800),
-          nativeModelId, remoteModel, boundProvider: true,
+          prompt: body, answer: reply.content.slice(0, 800), nativeModelId, remoteModel, boundProvider: true,
         }).then(res => {
           const nextTitle = typeof res?.title === 'string' ? res.title.trim() : '';
-          const latest = state.sessions.find(s => s.id === sessionId);
+          const latest = chatOf(sessionId);
           if (nextTitle && latest && latest.title === provisionalTitle)
             renameSession(sessionId, nextTitle);
         }).catch(() => {});
@@ -3939,106 +3809,108 @@ export async function sendMessage(text: string, options: {
     }
     clearStatus(sessionId, requestId);
     markTurn(sessionId, null);
-    if (turn.follower) void applyChatChange(sessionId, null, false);
+    void askCardEnds(sessionId);
+    if (looked) void applyChatChange(sessionId, null, false);
+    if (progress) saveCutAnswer(sessionId, assistantId);
     removeAgentAsk(sessionId);
+    if (!turn.follower && (turn.stopping || last?.stopped)) markLater(sessionId, null);
     if (state.parked[sessionId]?.length) {
-      const owner = state.sessions.find(s => s.id === sessionId);
+      const owner = chatOf(sessionId);
       const reply = owner?.messages.at(-1);
       const waiting = state.parked[sessionId][0];
-      const confirmed = !!reply && reply.id === assistantId && reply.requestId === turn.requestId && turnFinished &&
-        !reply.interrupted && !reply.error && !reply.stopped && !reply.tools?.some(t => !t.superseded && t.state !== 'done');
+      const confirmed = turnFinished && reply?.id === assistantId && endedWell(reply, turn.requestId);
       const contextMatches = !!owner && !owner.summary && !owner.trashedAt && !state.openingChat &&
         !!owner.waitingInputs?.some(m => m.id === waiting.id && !m.uncertain) && turn.context === deliveryContext(owner);
-      if (parkedReady(sessionId, state.activeSession, { ...turn, confirmed, contextMatches, saved })) {
-        const next = takeParked(sessionId);
-        if (next) void sendMessage(next.text, { target: sessionId, waitingId: next.id });
-      }
-      // A refused start (e.g. unloaded model) leaves all backups for manual restore.
-      if (!liveTurns.has(sessionId)) pauseWaiting(sessionId);
+      if (parkedReady(sessionId, state.activeSession, { ...turn, confirmed, contextMatches, saved })) sendParked(sessionId);
+      // Another chat is open: what the host gave back goes out when this one is opened (sendLater).
+      else if (confirmed && saved && !turn.stopping && !turn.uncertain && (sessionId !== state.activeSession || state.openingChat)) markLater(sessionId, state.parked[sessionId].map(m => m.id));
+      if (!liveTurns.has(sessionId) && !askingHost.has(sessionId)) pauseWaiting(sessionId);
     }
   }
+}
+
+function sendParked(sessionId: string) {
+  const next = takeParked(sessionId);
+  if (next) void sendMessage(next.text, { target: sessionId, waitingId: next.id });
+  // After a refused start (no model, say) all of them wait for "Restore draft".
+  if (!liveTurns.has(sessionId) && !askingHost.has(sessionId)) pauseWaiting(sessionId);
+}
+
+/** The chat is open now: words behind a goal that ended while another one was open go out like words sent now. Once: what is refused then waits for "Restore draft". */
+function sendLater(sessionId: string) {
+  const owner = chatOf(sessionId), words = owner?.waitingInputs?.filter(m => m.later) ?? [], turn = liveTurns.get(sessionId);
+  // The app still starts (takeOverTurns asks again), or another chat is being opened.
+  if (!words.length || state.connection !== 'live' || state.openingChat) return;
+  markLater(sessionId, null);
+  for (const { id, text } of words) enqueueWaiting(sessionId, { id, text });
+  if (turn) turn.context = deliveryContext(owner); else sendParked(sessionId);   // behind a reply: at its end
+}
+
+/** The window that asked may hold more of this answer than the host does, or save the same end of a command (endCards). Its copy wins; ours is saved only when none comes. */
+function saveCutAnswer(id: string, messageId: string) {
+  const rev = sessionWriter.rev(id);
+  const ours = () => {
+    const s = chatOf(id), last = s?.messages.at(-1);
+    return !!s && !s.trashedAt && !liveTurns.has(id) && sessionWriter.rev(id) === rev && last?.id === messageId;
+  };
+  // Not at the same moment in every window.
+  later(cutAnswer.waitMs * (1 + Math.random() / 3), async () => {
+    if (ours()) await applyChatChange(id, null, false);
+    if (ours()) { sessionWriter.resave(id); persistSessions(state.sessions); }
+  });
 }
 
 /* -------------------------------------------------------------- tool grants */
 
 const noticed = new Set<string>();
 
-/**
- * Approve or deny a tool the agent asked about. The answer goes to the host, which hands it to the
- * Harness approval for exactly this chat and call; the card then follows what the Harness reports
- * (running, done, denied). The card shows the choice straight away and goes back if the host refuses.
- */
+/** The host hands the answer to exactly this call; the card then follows what the Harness reports. It shows the choice at once and goes back if the host refuses. */
 const pendingAnswers = new Set<string>();
-async function answerAgentTool(sessionId: string, messageId: string, tool: ToolCall, approved: boolean, board = false, requestedAt?: number, expectedFolder?: string) {
+async function answerAgentTool(sessionId: string, messageId: string, tool: ToolCall, approved: boolean, board = false, requestedAt?: number, expectedFolder?: string, forGoals = false) {
   const key = JSON.stringify([sessionId, messageId, tool.id, tool.approvalKey]);
   if (pendingAnswers.has(key)) return false;
   pendingAnswers.add(key);
-  // A streaming tool event may complete the card before the HTTP response arrives.
+  // The card may be done before the host's answer arrives.
   const transition = (expected: ToolCall['state'], next: ToolCall['state'], result?: string) => {
-    const current = state.sessions.find(s => s.id === sessionId)?.messages.find(m => m.id === messageId)?.tools?.find(t => t.id === tool.id);
+    const current = rowOf(sessionId, messageId)?.tools?.find(t => t.id === tool.id);
     if (!current?.live || current.state !== expected || current.approvalKey !== tool.approvalKey) return;
-    patchSession(sessionId, s => ({
-      ...s, messages: s.messages.map(m => m.id === messageId ? {
+    patchMessages(sessionId, m => m.id === messageId ? {
         ...m, tools: (m.tools ?? []).map(t => t === current ? { ...t, state: next, ...(result !== undefined ? { result } : {}) } : t),
-      } : m),
-    }));
+      } : m);
   };
   const answered = approved ? 'running' : 'denied';
   try {
     if (!board) transition('proposed', answered);
-    const requestId = state.sessions.find(s => s.id === sessionId)?.messages.find(m => m.id === messageId)?.requestId;
+    const requestId = rowOf(sessionId, messageId)?.requestId;
     await api.post('/api/chat/approval', { sessionId, ...(requestId ? { requestId } : {}), toolId: tool.id,
       ...(tool.approvalKey ? { approvalKey: tool.approvalKey } : {}), ...(expectedFolder ? { expectedFolder } : {}),
-      decision: approved ? 'approve' : 'deny', ...(requestedAt === undefined ? {} : { requestedAt }) });
+      decision: approved ? 'approve' : 'deny', ...(forGoals ? { forGoals } : {}), ...(requestedAt === undefined ? {} : { requestedAt }) });
     if (board) transition('proposed', answered);
     return true;
   } catch (error) {
     const expired = error instanceof ApiError && error.status === 409;
     if (expired) transition(board ? 'proposed' : answered, 'error', error.message);
     else if (!board) transition(answered, 'proposed');
-    if (!board) pushToast('error', 'That answer was not delivered', error instanceof Error ? error.message : undefined);
+    if (!board) pushToast('error', 'That answer was not delivered', messageOf(error));
     else if (!expired) throw error;
     return false;
   } finally { pendingAnswers.delete(key); }
 }
 
-/**
- * Approving a tool in the design build resolves locally: there is no tool
- * runtime behind it yet, so the result is a labelled stand-in. The interaction —
- * what is asked, what is shown, what needs a grant — is the real deliverable.
- */
-export function resolveTool(messageId: string, toolId: string, approved: boolean, sessionId = state.activeSession, shown?: ToolCall, expectedFolder?: string) {
+/** In the example engine there is no tool behind a card: only the choice is recorded. */
+export function resolveTool(messageId: string, toolId: string, approved: boolean, sessionId = state.activeSession, shown?: ToolCall, expectedFolder?: string, forGoals = false) {
   if (!sessionId || state.activeSession !== sessionId || state.openingChat) return;
-  const session = state.sessions.find(s => s.id === sessionId);
+  const session = chatOf(sessionId);
   if (!session || session.trashedAt || session.summary) return;
   const tool = session.messages.find(m => m.id === messageId)?.tools?.find(t => t.id === toolId);
-  if (shown && (shown !== tool || (approved && tool.live && expectedFolder !== effectiveFolder(sessionId)))) {
+  if (shown && (shown !== tool || (approved && tool.live && expectedFolder !== (tool.folder ?? effectiveFolder(sessionId))))) {
     pushToast('info', tr('This request changed. Review the latest question.'));
     return;
   }
-  if (tool?.live) { if (tool.state === 'proposed') answerAgentTool(sessionId, messageId, tool, approved, false, undefined, expectedFolder); return; }   // an ended card (#5308) is not answered again
-
-  patchSession(sessionId, (s) => ({
-    ...s,
-    messages: s.messages.map((m) =>
-      m.id === messageId
-        ? {
-            ...m,
-            tools: (m.tools ?? []).map((t) =>
-              t.id === toolId
-                ? {
-                    ...t,
-                    state: approved ? 'done' : 'denied',
-                    durationMs: undefined,
-                    result: approved ? 'Approval recorded. Nothing was executed.' : 'Denied. Nothing ran.',
-                  }
-                : t,
-            ),
-          }
-        : m,
-    ),
-  }));
-
+  if (tool?.live) { if (tool.state === 'proposed') answerAgentTool(sessionId, messageId, tool, approved, false, undefined, expectedFolder, forGoals); return; }   // an ended card is not answered again
+  patchMessages(sessionId, m => m.id !== messageId ? m : { ...m, tools: (m.tools ?? []).map(t => t.id !== toolId ? t : {
+    ...t, state: approved ? 'done' : 'denied', durationMs: undefined, result: approved ? 'Approval recorded. Nothing was executed.' : 'Denied. Nothing ran.',
+  }) });
 }
 
 /* ------------------------------------------------------------------- routes */
@@ -4046,8 +3918,7 @@ export function resolveTool(messageId: string, toolId: string, approved: boolean
 export function go(route: Route, param?: string) {
   if (state.openingChat && (route !== 'chat' || param !== state.openingChat)) set({ openingChat: null });
   navigate(route, param);
-  // Focus mode is a reading mode for the conversation. Leaving it to work on
-  // something else leaves the mode, rather than stranding a bare shell.
+  // Focus is for reading the conversation: elsewhere it would leave a bare shell.
   if (state.focus && route !== 'chat' && route !== 'settings') setFocus(false);
   set({ paletteOpen: false, navOpen: false });
 }
@@ -4069,25 +3940,63 @@ export function bootOnce() {
 }
 
 let sessionsResumed = false;
-/**
- * Once, after the chats were first read from the host: what a chat can still have going on. Time-skip runs are followed again, a loop the last
- * window left "running" has ended, a turn the host is still running is taken over (or one that ended while the page was away is shown whole),
- * and tool cards the browser remembers as waiting for a turn that no longer exists are marked interrupted.
- */
+/** Once, after the first read. Time-skip runs are followed again, a loop of a closed window has ended, a turn that the host still runs is taken over (or shown
+ * whole when it ended meanwhile), and cards that wait for a turn that is gone are marked interrupted. */
 async function resumeSessions(restored: ReadonlySet<Session>) {
   if (sessionsResumed) return;
   sessionsResumed = true;
   const previous = (s: Session) => !s.summary && !s.trashedAt && restored.has(s) && !liveTurns.has(s.id) && !loopScheduler.isRunning(s.id);
-  for (const session of state.sessions.filter(previous)) for (const run of session.timeSkips ?? []) { scheduleTimeSkip(session.id, run); if (run.job && !run.completedAt) { markTurn(session.id, { abort: new AbortController(), agent: false }); void followTimeSkip(session.id, run.id); } }
-  // A loop lives in the window: one the last window left "running" has ended, and the board says so.
-  const abandonedLoop = (s: Session) => s.loop?.state === 'running' && previous(s);
-  if (state.sessions.some(abandonedLoop)) {
-    const sessions = state.sessions.map(s => abandonedLoop(s) ? { ...s, loop: { ...s.loop!, state: 'ended' as const, endedWhy: 'closed' as const, endedAt: Date.parse(s.updatedAt) || Date.now() } } : s);
-    persistSessions(sessions);
-    set({ sessions });
+  for (const session of state.sessions.filter(previous)) for (const run of session.timeSkips ?? []) { scheduleTimeSkip(session.id, run); if (run.job && !run.completedAt) { markTurn(session.id, { abort: new AbortController(), agent: false, looks: true }); void followTimeSkip(session.id, run.id); } }
+  // A loop lives in its window; one that is open holds a lock on its loop.
+  const left = new Set(state.sessions.filter(s => s.loop?.state === 'running' && previous(s)).map(s => s.loop));
+  if (left.size) {
+    const held = await lockedLoops();
+    const abandoned = (s: Session) => left.has(s.loop) && !held.has(s.id);
+    if (state.sessions.some(abandoned)) {
+      const sessions = state.sessions.map(s => abandoned(s) ? { ...s, loop: { ...s.loop!, state: 'ended' as const, endedWhy: 'closed' as const, endedAt: Date.parse(s.updatedAt) || Date.now() } } : s);
+      persistSessions(sessions);
+      set({ sessions });
+    }
   }
-  await takeOverTurns();
-  void reconcileAgentTools();
+  // At a start the event stream comes first: six running chats on connections of their own would leave none for the rest.
+  const stream = booting && Promise.race([eventsOpening, new Promise(resolve => setTimeout(resolve, 10_000))]);
+  void (stream ? stream.then(takeOverTurns) : takeOverTurns()).then(reconcileAgentTools).then(() => askCardEnds());
+}
+
+/** What every open window hears: only the one the person is in saves it at once (two saves would be a conflict); when they are in none, one saves it a little
+ * later. While the last answer may still come from another window, the next save of the chat takes it along. */
+function shareChange(here: Session, next: Session) {
+  const { id } = here, last = here.messages.at(-1), settled = !!last && !last.streaming && !last.interrupted, turn = liveTurns.get(id);
+  if (sessionWriter.dirty(here) || (turn ? !turn.looks : (!last || settled) && typeof document !== 'undefined' && document.hasFocus?.())) return patchSession(id, () => next);
+  sessionWriter.adopt(next, sessionWriter.rev(id), null);
+  set({ sessions: state.sessions.map(s => s === here ? next : s) });
+  if (!turn && settled) saveCutAnswer(id, last.id);
+}
+
+/** Commands that ended after their reply. `lost`: for one that the host does not know any more. */
+function endCards(id: string, ends: Record<string, CardEnd | null>, lost?: CardEnd) {
+  const here = chatOf(id);
+  const endOf = (t: ToolCall) => t.background ? t.background in ends ? ends[t.background] : lost : null;
+  // Trash ends the commands of its chat: a save beside the move would be a second version. changeTrash asks again when it is over.
+  if (!here || here.summary || here.trashedAt || movingChats.has(id) || !here.messages.some(m => m.tools?.some(endOf))) return;
+  shareChange(here, { ...here, messages: here.messages.map(m => !m.tools?.some(endOf) ? m : { ...m, tools: m.tools.map(t => {
+    const end = endOf(t);
+    return end ? { ...t, state: end.state, verb: end.verb, exit: end.exit, unsure: end.unsure, background: undefined, result: [t.result, tr(end.note)].filter(Boolean).join('\n\n') } : t;
+  }) }) });
+}
+
+/** For cards and rows that still say that a command or a helper works: this window may have been away. */
+async function askCardEnds(id?: string) {
+  for (const s of state.sessions.filter(s => (!id || s.id === id) && !s.summary && s.messages.some(m => m.tools?.some(t => t.background)))) {
+    const r = await api.get<{ jobs?: Record<string, CardEnd | null>; lost?: CardEnd }>(`/api/agent/pending?chatId=${encodeURIComponent(s.id)}`).catch(() => null);
+    if (r?.jobs) endCards(s.id, r.jobs, liveTurns.has(s.id) ? undefined : r.lost);   // a command of this reply may be younger than the answer; the end of the reply asks again
+  }
+  const works = (a?: SessionAgent | null) => a?.status === 'working' || a?.status === 'queued';
+  for (const s of state.sessions.filter(s => (!id || s.id === id) && !s.summary && !s.showcase && !liveTurns.has(s.id))) for (const { id: helper } of s.agents?.filter(works) ?? []) {
+    const r = await api.get<{ agent: SessionAgent | null }>(`/api/chat/helper/state?sessionId=${encodeURIComponent(s.id)}&helperId=${encodeURIComponent(helper)}`).catch(() => null);
+    const here = r && !liveTurns.has(s.id) && chatOf(s.id);
+    if (here) shareChange(here, { ...here, agents: updateAgent(here.agents ?? [], r.agent).map(a => a.id === helper && !works(r.agent) ? settleAgents([a])![0] : a) });
+  }
 }
 
 const recoveryReadLimit = 4;
@@ -4158,35 +4067,41 @@ function interruptedRequest(session: Session) {
     ? last.requestId : undefined;
 }
 
-/**
- * A reload does not stop an agent turn: the host keeps it going. The page asks which chats have a turn running and takes each one over again
- * (the catch-up, then the rest as it is written, the Stop button and the approvals waiting). A chat whose last reply was cut off by the page
- * going away is asked about too: if its turn ended meanwhile, the host still holds the end of it and shows it whole; if not, nothing changes.
- */
-async function takeOverTurns() {
-  let running: { chatId: string; requestId?: string; wake?: boolean; attached?: boolean }[] = [];
-  let woken: { chatId: string; requestId: string }[] = [];
-  try { const active = await api.get<{ turns: { chatId: string; requestId?: string; wake?: boolean; attached?: boolean }[]; woken?: { chatId: string; requestId: string }[] }>('/api/chat/active'); running = active.turns; woken = active.woken ?? []; } catch { /* an older host, or none reachable: nothing to take over */ }
-  const live = new Set(running.map(t => t.chatId));
-  for (const t of running) {
-    if (!t.requestId || liveTurns.has(t.chatId)) continue;
-    if (state.sessions.find(s => s.id === t.chatId)?.summary && !(await loadRecoveryOwner(t.chatId))) continue;
-    const current = () => state.sessions.find(s => s.id === t.chatId)?.messages.at(-1);
-    // A changed chat may still be arriving. Fetch the owner's pending question
-    // before subscribing. An unrelated answer is never a suitable destination.
-    if (!t.wake && current()?.requestId !== t.requestId) {
-      await applyChatChange(t.chatId, null, false);
-      if (current()?.requestId !== t.requestId) continue;
-    }
-    if (!recoveryOwner(t.chatId)) continue;
-    void sendMessage('', { reattach: t.chatId, requestId: t.requestId, wake: t.wake, liveRequest: true, follower: t.attached });
+interface RunningTurn { chatId: string; requestId?: string; wake?: boolean; attached?: boolean }
+async function takeOver(t: RunningTurn) {
+  if (!t.requestId || liveTurns.has(t.chatId)) return;
+  if (chatOf(t.chatId)?.summary && !(await loadRecoveryOwner(t.chatId))) return;
+  const current = () => chatOf(t.chatId)?.messages.at(-1);
+  // The chat may still be on its way: read the pending question before following. Another answer is never the place for it.
+  if (!t.wake && current()?.requestId !== t.requestId) {
+    await applyChatChange(t.chatId, null, false);
+    if (current()?.requestId !== t.requestId) return;
   }
-  // Background completions arrive after the original reply. Racing the two
-  // subscriptions would silently drop one of them due to the live turn guard.
+  if (!recoveryOwner(t.chatId)) return;
+  void sendMessage('', { reattach: t.chatId, requestId: t.requestId, wake: t.wake, liveRequest: true, follower: t.attached });
+}
+
+/** The person looks at an answer that another window asked for: it is shown as it is written, with its questions and a Stop that works. */
+async function followAnswer(id: string) {
+  if (liveTurns.has(id)) return;
+  const active = await api.get<{ turns: RunningTurn[] }>('/api/chat/active').catch(() => null), turn = active?.turns.find(t => t.chatId === id);
+  if (turn) await takeOver(turn);
+}
+
+/** A reload does not stop an agent turn: each one is taken over again. A chat whose last reply was cut off is asked about too: when its turn ended meanwhile, the
+ * host still holds the end of it. */
+const cutQuietly = new Set<string>();
+async function takeOverTurns() {
+  let running: RunningTurn[] = [];
+  let woken: { chatId: string; requestId: string }[] = [];
+  try { const active = await api.get<{ turns: RunningTurn[]; woken?: { chatId: string; requestId: string }[]; modes?: { chatId: string; mode: ChatMode; n: number; why?: string }[] }>('/api/chat/active'); running = active.turns; woken = active.woken ?? []; for (const m of active.modes ?? []) hearMode(m.chatId, m); } catch { /* none reachable: nothing to take over */ }
+  const live = new Set(running.map(t => t.chatId));
+  for (const t of running) await takeOver(t);
+  // Replies that began by themselves come after the one before them: two at once, and one would be dropped.
   const wokenByChat = new Map<string, string[]>();
   for (const w of woken) wokenByChat.set(w.chatId, [...(wokenByChat.get(w.chatId) ?? []), w.requestId]);
-  // A long history of finished replies must not hide an older interrupted
-  // one. Bound concurrent recovery requests instead of limiting the history.
+  for (const id of wokenByChat.keys()) if (chatOf(id)?.summary) await ensureFullChat(id);
+  // Every cut reply is asked for, however old, but only a few at a time.
   const pending = state.sessions.flatMap(s => {
     if (s.trashedAt || live.has(s.id) || liveTurns.has(s.id)) return [];
     return wokenByChat.has(s.id) || (!s.summary && interruptedRequest(s)) ? [s] : [];
@@ -4202,19 +4117,20 @@ async function takeOverTurns() {
         if (!full || full.messages !== recoveryOwner(chatId)?.messages) continue;
         const requestId = interruptedRequest(full);
         if (requestId) await sendMessage('', { reattach: chatId, requestId });
+        const cut = lastAnswer(chatId);
+        if (cutQuietly.delete(chatId) && cut?.interrupted && state.activeSession !== chatId) pushToast('error', 'Generation failed', cut.error && plainFailureText(cut.error).message);
         for (const id of wokenByChat.get(chatId) ?? []) await attachWake(chatId, id);
       } catch { /* One unavailable turn cannot block recovery of the rest. */ }
     }
   };
   await Promise.all(Array.from({ length: Math.min(recoveryReadLimit, pending.length) }, worker));
   if (pending.length) saveAbsent();
+  // Not beside a reply that runs in the host and could not be taken over.
+  const here = state.activeSession;
+  if (here && (!live.has(here) || liveTurns.has(here))) sendLater(here);
 }
 
-/**
- * After a reload, a tool card the browser remembers as waiting or running may belong to a turn that no
- * longer exists. Cards whose approval the host still holds stay answerable; the rest are marked as
- * interrupted so nothing looks like it is still working.
- */
+/** After a reload: a card stays when the host still holds its approval. The rest say so, so that nothing looks like it still works. */
 async function reconcileAgentTools() {
   const open = (t: ToolCall) => t.live && (t.state === 'proposed' || t.state === 'running');
   for (const session of state.sessions) {
@@ -4225,33 +4141,30 @@ async function reconcileAgentTools() {
       const r = await api.get<{ pending: { callId: string; approvalKey?: string }[] }>(`/api/agent/pending?chatId=${encodeURIComponent(session.id)}`);
       waiting = new Map(r.pending.map(p => [p.callId, p.approvalKey]));
     } catch { /* The host is unreachable; leave the cards for the next load. */ continue; }
-    patchSession(session.id, sess => ({ ...sess, messages: sess.messages.map(m => m.tools?.some(open) ? { ...m, tools: m.tools.map(t => open(t) && (!waiting.has(t.id) || waiting.get(t.id) !== t.approvalKey) ? { ...t, state: 'error' as const, result: 'The page closed before this finished. Check the workspace to see what it did.' } : t) } : m) }));
+    patchMessages(session.id, m => m.tools?.some(open) ? { ...m, tools: m.tools.map(t => open(t) && (!waiting.has(t.id) || waiting.get(t.id) !== t.approvalKey) ? { ...t, state: 'error' as const, result: 'The page closed before this finished. Check the workspace to see what it did.' } : t) } : m);
   }
 }
 
-
-export function setContrast(contrast: 'standard' | 'increased') { set({ contrast }); savePrefs(); }
 if (typeof matchMedia === 'function') {
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state.theme === 'system') applyPrefs(); });
 }
 
-export async function loadRuntimeModel(body:unknown){
-  const result=await api.post<{state:RuntimeModels;instance:{id:string}}>('/api/runtime/load',body);
-  set({runtime:result.state});return result.instance.id;
+export async function loadRuntimeModel(body: unknown) {
+  const result = await api.post<{ state: RuntimeModels; instance: { id: string } }>('/api/runtime/load', body);
+  set({ runtime: result.state });
+  return result.instance.id;
 }
-export async function runtimeModelAction(id:string,action:'unload'|'default'){
-  set({runtime:await api.post<RuntimeModels>(`/api/runtime/${id}/${action}`)});
+export async function runtimeModelAction(id: string, action: 'unload' | 'default') {
+  set({ runtime: await api.post<RuntimeModels>(`/api/runtime/${id}/${action}`) });
 }
 
 export async function changeModelDirectory(directory: string, unload: boolean, expectedInstances?: { native: string[]; runtime: string[] }) {
-  set(s => ({ busy: { ...s.busy, modelDirectory: true } }));
+  setBusy('modelDirectory', true);
   try {
     const result = await api.post<{ library: ModelLibrary; imageModels: ImageModelLibrary; runtime: RuntimeModels; hardware: Hardware; setup: SetupState }>('/api/storage/models-directory', { directory, unload, expectedInstances });
     set(result);
     return result;
-  } finally {
-    set(s => ({ busy: { ...s.busy, modelDirectory: false } }));
-  }
+  } finally { setBusy('modelDirectory', false); }
 }
 
 export async function addLocalModel(path: string, name?: string) {

@@ -315,16 +315,24 @@ export function createSessionWriter(options: SessionWriterOptions) {
 
   // Immutable snapshots let a streaming update skip all unchanged messages.
   const baseline = new Map<string, Session>();
+  const lastDelta = new Map<string, number>();
   // A read-only follower may be ahead of the durable revision. A repaired
   // legacy row can also differ from the original message positions. Neither
   // is a prefix we can safely reuse, even though neither needs an autosave.
   const unverified = new Set<string>();
   const receipts = new Map<string, { id: string; rev: number; text: string; snapshot: Session }>();
-  const dirty = (s: Session) => !isStub(s) && !suspended.has(s.id) && (transport.incremental?.()
-    ? baseline.get(s.id) !== s : !sameFingerprint(sent.get(s.id), metaOf(s)));
+  // A chat that was only marked as read counts as the chat it was made from, also when the mark was set while its save was on the way.
+  const unread = new WeakMap<Session, Session>();
+  const content = (s: Session) => unread.get(s) ?? s;
+  const dirty = (s: Session) => {
+    if (isStub(s) || suspended.has(s.id)) return false;
+    if (!transport.incremental?.()) return !sameFingerprint(sent.get(s.id), metaOf(s));
+    const saved = baseline.get(s.id);
+    return !saved || content(saved) !== content(s);
+  };
 
   function forget(id: string) {
-    baseline.delete(id); receipts.delete(id); unverified.delete(id);
+    baseline.delete(id); lastDelta.delete(id); receipts.delete(id); unverified.delete(id);
     revs.delete(id); sent.delete(id); failedIds.delete(id); conflicts.delete(id);
   }
 
@@ -371,6 +379,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
       if (suspended.has(s.id) || conflicts.has(s.id) || removals.has(s.id)) continue;
       if (transport.incremental?.()) {
         if (!dirty(s) && !receipts.has(s.id)) continue;
+        if (!lastSessions.includes(s)) continue;   // adopted in a newer form since this pass began
         try {
           // A lost acknowledgement must be resolved even if more text has
           // arrived. Retry the original operation before diffing newer text.
@@ -390,6 +399,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
             if (result.conflict) throw new TransportError('Another window changed this conversation.', 409, 'chat-conflict');
             receipts.delete(s.id);
             baseline.set(s.id, op.snapshot);
+            lastDelta.set(s.id, op.text.length);
             // A late pagehide receipt can acknowledge the text while keeping
             // the host row streaming for reconnect. The next edit must also
             // send that row, even if it only appends a follow-up.
@@ -488,7 +498,7 @@ export function createSessionWriter(options: SessionWriterOptions) {
   const delayFor = (sessions: Session[]): number => {
     const before = new Map(scheduled.map(s => [s.id, s] as const));
     let bytes = 0;
-    for (const s of sessions) if (!isStub(s) && before.get(s.id) !== s) bytes += sent.get(s.id)?.chars ?? 0;
+    for (const s of sessions) if (!isStub(s) && before.get(s.id) !== s) bytes += lastDelta.get(s.id) ?? sent.get(s.id)?.chars ?? 0;
     return Math.max(delayMs, Math.min(maxDelayMs, Math.round((bytes / bytesPerSecond) * 1000)));
   };
   const schedule = (sessions: Session[]) => {
@@ -524,8 +534,8 @@ export function createSessionWriter(options: SessionWriterOptions) {
         if ((localStorage.getItem(key) ?? '') < lastReadAt) localStorage.setItem(key, lastReadAt);
       } catch { /* an in-memory marker still works */ }
       const next = { ...s, lastReadAt };
+      unread.set(next, content(s));
       // Reuse a cached fingerprint without serializing an entire chat just for a read marker.
-      if (baseline.get(s.id) === s) baseline.set(s.id, next);
       const prior = cache.get(s);
       if (prior) cache.set(next, prior);
       return next;
@@ -559,6 +569,8 @@ export function createSessionWriter(options: SessionWriterOptions) {
       sent.delete(id); failedIds.delete(id);
       if (rev !== null) revs.set(id, rev);
     },
+    /** This chat was taken as saved without being on the host: the next save sends it whole. */
+    resave(id: string) { baseline.delete(id); sent.delete(id); },
     /** A chat the host no longer has (removed from another window). */
     forget,
     /** A newly imported file always starts at revision 1. Never guess a later revision from the index. */

@@ -17,8 +17,8 @@ export const ruleBytes = (text: string) => new TextEncoder().encode(text.replace
 const kb = (bytes: number) => `${(Math.ceil(bytes / 102.4) / 10).toLocaleString(localeTag(), { minimumFractionDigits: 1, maximumFractionDigits: 1 })} KB`;
 
 /**
- * Settings > General > Your rules (#5084): the person's own rules for every chat. The host keeps them in the AGENTS.md the coding
- * assistant already reads and adds them to the plain chat's prompt too. A save names the version it opened, so a newer save from
+ * Settings > General > Your rules (#5084): the person's own rules for every chat. The host keeps them in person-rules.md, which the coding
+ * assistant reads in its own prompt, and adds them to the plain chat's prompt too. A save names the version it opened, so a newer save from
  * another window is never overwritten.
  */
 export function UserRulesSetting() {

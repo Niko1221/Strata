@@ -94,5 +94,7 @@
  "et93": "Prueba ambos motores localmente con una instrucción fija. El motor seleccionado y tus chats no cambiarán.",
  "et94": "Tu respuesta podrá terminar. Strata esperará a que todos los modelos salgan de la memoria y finalicen las solicitudes. El cambio caduca en una hora o al cerrar Strata.",
  "et95": "Primero libera los modelos de la memoria y espera a que termine el trabajo activo.",
- "et96": "Strata no detectó un motor para este equipo. El modelo se descargará, pero quizá necesites instalar el motor adecuado para ejecutarlo (Modelos → Motores)."
+ "et96": "Strata no detectó un motor para este equipo. El modelo se descargará, pero quizá necesites instalar el motor adecuado para ejecutarlo (Modelos → Motores).",
+ "et97": "El motor se detuvo varias veces, así que por ahora no se vuelve a iniciar.",
+ "et98": "Descarga el modelo de la memoria y vuelve a cargarlo, o envía tu mensaje de nuevo dentro de diez minutos. Si el motor se detiene otra vez, abre los detalles para ver el motivo."
 }

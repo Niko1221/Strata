@@ -94,5 +94,7 @@
  "et93": "Test both engines locally with a fixed prompt. The selected engine and your chats stay unchanged.",
  "et94": "Your reply can finish. Strata will wait until all models are unloaded and requests have finished. The switch expires in an hour or when Strata quits.",
  "et95": "Unload models and wait for active work to finish first.",
- "et96": "Strata didn’t recognise an engine for this computer. The model will download, but it may not run until the right engine is installed (Models → Engines)."
+ "et96": "Strata didn’t recognise an engine for this computer. The model will download, but it may not run until the right engine is installed (Models → Engines).",
+ "et97": "The engine stopped several times, so it is not started again for now.",
+ "et98": "Unload the model and load it again, or send your message again in ten minutes. If the engine stops again, open Details to see why."
 }

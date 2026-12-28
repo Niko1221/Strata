@@ -18,7 +18,7 @@ import { useTaskSnapshot } from '../lib/use-board';
 import {
   continueChatInNewChat,
   continueTaskInNewChat,
-  getState,
+  ensureFullChat,
   go,
   pushToast,
   selectSession,
@@ -293,8 +293,8 @@ export function TasksScreen() {
       </button>
     );
   }
-  function handover(id: string) {
-    const chat = getState().sessions.find(s => s.id === id);
+  async function handover(id: string) {
+    const chat = await ensureFullChat(id);
     if (chat) {
       const message = chatHandoverMessage(chat);
       setConfirmation({ kind: 'chat', message, send: () => continueChatInNewChat(id, message) });

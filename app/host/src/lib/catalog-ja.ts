@@ -21,4 +21,5 @@ import gtui from '../locales/gtui-ja.json';
 import files from '../locales/files-ja.json';
 import hist from '../locales/hist-ja.json';
 import live from '../locales/live-ja.json';
-export default { ...base, ...tune, ...tools, ...fix, ...gh, ...ui, ...engine, ...pick, ...df2, ...upd, ...r3, ...pic, ...gui, ...sav, ...net, ...dmg, ...guic, ...fixa, ...gtui, ...files, ...hist, ...live } as Record<string, string>;
+import words from '../locales/words-ja.json';
+export default { ...base, ...tune, ...tools, ...fix, ...gh, ...ui, ...engine, ...pick, ...df2, ...upd, ...r3, ...pic, ...gui, ...sav, ...net, ...dmg, ...guic, ...fixa, ...gtui, ...files, ...hist, ...live, ...words } as Record<string, string>;

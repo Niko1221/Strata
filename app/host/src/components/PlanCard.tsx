@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { sayLines } from '../lib/app-lines';
 import { tr } from '../lib/i18n';
 import {
-  cancelQueued, loadPlan, planDrafts, planEdit, planLimits, planReject, planStillRunning, queuedWhen, stepTooLong,
+  cancelQueued, loadPlan, loadQueue, planDrafts, planEdit, planLimits, planReject, planStillRunning, queuedWhen, stepTooLong,
   stepsDone, usePlanNotStarted, usePlanQuiet, useQueue, validSteps, type EditedStep, type Plan, type QueuedMessage,
 } from '../lib/plan';
-import { approvePlan, pushToast, startPlanGoal, useStore } from '../lib/store';
+import { approvePlan, forgetWaitingInput, pushToast, startPlanGoal, useStore } from '../lib/store';
 import { plainFailureText } from '../lib/plain-errors';
 import { useImeKeys } from '../lib/ime-keys';
 import { Btn, Icon, IconBtn } from './ui';
@@ -18,7 +19,7 @@ export function PlanSteps({ plan, active = false }: { plan: Plan; active?: boole
   return <ol className="plan__steps">
     {plan.steps.map((s, i) => <li key={s.id} className="plan__step" data-state={s.state === 'running' && !active ? 'historical' : s.state} aria-current={active && s.state === 'running' ? 'step' : undefined}>
       <span className="plan__no" aria-hidden="true">{s.state === 'done' ? <Icon name="check" size={13}/> : s.state === 'failed' ? <Icon name="x" size={13}/> : i + 1}</span>
-      <span className="plan__text">{s.text}{s.state === 'done' && s.summary ? <small>{s.summary}</small> : s.detail ? <small>{s.detail}</small> : null}{s.state === 'running' && !active
+      <span className="plan__text">{s.text}{s.state === 'done' && s.summary ? <small>{sayLines(s.summary, s.said)}</small> : s.detail ? <small>{s.detail}</small> : null}{s.state === 'running' && !active
         ? <small>{tr('Last reported step')}</small>
         : <span className="sr-only"> ({tr(STEP_WORDS[s.state])})</span>}</span>
     </li>)}
@@ -26,7 +27,7 @@ export function PlanSteps({ plan, active = false }: { plan: Plan; active?: boole
 }
 
 function planCount(plan: Plan): string {
-  if (['proposed', 'approved', 'rejected'].includes(plan.state)) return tr('{0} steps', [plan.steps.length]);
+  if (['proposed', 'approved', 'rejected', 'handed'].includes(plan.state)) return tr('{0} steps', [plan.steps.length]);
   return tr('{0} of {1} done', [stepsDone(plan), plan.steps.length]);
 }
 
@@ -83,7 +84,7 @@ function Progress({ chatId, plan }: { chatId: string; plan: Plan }) {
         <span className="plan-dock__step">{text}</span>
         <Icon name="chevron" size={13}/>
       </button>
-      {paused && <ResumePlan chatId={chatId} plan={plan}/>}
+      {(paused || (unconfirmed && check?.plan === plan && check.active === false)) && <ResumePlan chatId={chatId} plan={plan}/>}
       {unconfirmed && <Btn size="sm" onClick={() => retry(n => n + 1)}>{tr('Check status')}</Btn>}
     </div>
     <div id={id} className="plan-dock__body" hidden={!open}>
@@ -153,7 +154,7 @@ function PlanReview({ chatId, plan }: { chatId: string; plan: Plan }) {
     setError('');
     requestAnimationFrame(() => root.current?.querySelector<HTMLButtonElement>('.plan-edit')?.focus());
   }
-  const problem = error && <p className="plan-problem" role="alert">{error}</p>;
+  const problem = error && <p className="plan-problem" role="alert">{tr(error)}</p>;
   if (draft && (proposed || plan.state === 'approved')) {
     const valid = !busy && !conflict && validSteps(plan, draft.steps);
     const save = () => valid && void run(async () => {
@@ -213,7 +214,7 @@ function PlanReview({ chatId, plan }: { chatId: string; plan: Plan }) {
   const uncertain = plan.state === 'approved' && !notStarted && !streaming && attempt?.state !== 'complete';
   const active = checked?.plan === plan && checked.attempt === attempt ? checked.active : undefined;
   if (!proposed && !notStarted && !uncertain) {
-    const labels = { approved: 'Approved', rejected: 'Rejected', done: 'Complete', stopped: 'Stopped', proposed: 'Awaiting approval', running: 'In progress', paused: 'Paused' };
+    const labels = { approved: 'Approved', rejected: 'Rejected', done: 'Complete', stopped: 'Stopped', proposed: 'Awaiting approval', running: 'In progress', paused: 'Paused', handed: 'Runs as goals' };
     return <details className="plan-record">
       <summary><Icon name="layers" size={15}/><span>{plan.title || tr('Plan')}</span>{tr(labels[plan.state])}<Icon name="chevron" size={13}/></summary>
       <PlanSteps plan={plan}/>
@@ -275,7 +276,8 @@ function QueuedRow({ chatId, item, when, onTakeBack }: {
     try {
       await cancelQueued(chatId, item.id);
       if (restore) onTakeBack?.(chatId, item.text);
-    } catch (e) { pushToast('error', tr('The message was not cancelled'), problemText(e)); }
+      forgetWaitingInput(chatId, item.id);
+    } catch (e) { void loadQueue(chatId); pushToast('error', tr('The message was not cancelled'), problemText(e)); }
     finally { setBusy(false); }
   };
   return <div className="queued">

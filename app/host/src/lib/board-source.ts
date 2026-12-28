@@ -1,10 +1,14 @@
 import { api } from './client';
-import type { BoardPending, PendingCall } from './board';
+import type { BoardGoal, BoardPending, PendingCall } from './board';
 import type { Task } from './tasks';
+import { lockedLoops } from './loop-locks';
 
 interface Snapshot {
   tasks: Task[];
   pending: BoardPending[] | null;
+  goals: BoardGoal[] | null;
+  /** Chats whose loop is going in any window. */
+  lockedLoops: string[];
   /** The task list has settled. The approval feed has its own loading/error state. */
   ready: boolean;
   error: string;
@@ -16,7 +20,7 @@ interface WaitingChat {
   pending: PendingCall[];
 }
 
-let snapshot: Snapshot = { tasks: [], pending: null, ready: false, error: '', approvalError: '' };
+let snapshot: Snapshot = { tasks: [], pending: null, goals: null, lockedLoops: [], ready: false, error: '', approvalError: '' };
 const listeners = new Set<() => void>();
 const active = () => listeners.size > 0 && document.visibilityState !== 'hidden';
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
@@ -78,36 +82,43 @@ const taskFeed = feed(async signal => {
 });
 
 const approvalFeed = feed(async signal => {
-  const { chats } = await api.get<{ chats: WaitingChat[] }>('/api/agent/pending', signal);
+  const { chats, goals = [] } = await api.get<{ chats: WaitingChat[]; goals?: BoardGoal[] }>('/api/agent/pending', signal);
   const seen = new Set<string>();
-  return chats.map(({ chatId, folder, pending }) => {
+  return { goals, pending: chats.map(({ chatId, folder, pending }) => {
     const callIds = pending.map(p => p.callId);
     if (!chatId || seen.has(chatId) || callIds.some(id => !id) || new Set(callIds).size !== callIds.length) {
       throw new Error('Couldn’t verify approvals.');
     }
     seen.add(chatId);
     return { chatId, folder, callIds, calls: pending };
-  });
-}, pending => {
-  if (JSON.stringify(pending) !== JSON.stringify(snapshot.pending)) publish({ pending, approvalError: '' });
+  }) };
+}, ({ pending, goals }) => {
+  if (JSON.stringify([pending, goals]) !== JSON.stringify([snapshot.pending, snapshot.goals])) publish({ pending, goals, approvalError: '' });
 }, approvalError => {
   // Keep remembered questions visible but never answerable.
   if (snapshot.approvalError !== approvalError || snapshot.pending !== null) publish({ pending: null, approvalError });
 });
 
+const loopFeed = feed(async () => [...await lockedLoops()].sort(), loops => {
+  if (loops.join() !== snapshot.lockedLoops.join()) publish({ lockedLoops: loops });
+}, () => {});
+
 export const refreshApprovals = approvalFeed.refresh;
 export const refreshTasks = taskFeed.refresh;
+export const refreshLoops = loopFeed.refresh;
 
 /** First visit and visibility changes resume both feeds. Writes refresh only their own feed. */
 export function refreshBoard() {
   const tasks = taskFeed.refresh();
   void refreshApprovals();
+  void loopFeed.refresh();
   return tasks;
 }
 
 function stopPolling() {
   taskFeed.stop();
   approvalFeed.stop();
+  loopFeed.stop();
   if (snapshot.pending !== null) publish({ pending: null });
 }
 
@@ -120,6 +131,7 @@ function subscribe(listener: () => void) {
   listeners.add(listener);
   if (listeners.size === 1) {
     window.addEventListener('strata:tasks', taskFeed.refresh);
+    window.addEventListener('strata:goals', approvalFeed.refresh);
     document.addEventListener('visibilitychange', visibilityChanged);
     void refreshBoard();
   }
@@ -128,6 +140,7 @@ function subscribe(listener: () => void) {
     if (!listeners.size) {
       stopPolling();
       window.removeEventListener('strata:tasks', taskFeed.refresh);
+      window.removeEventListener('strata:goals', approvalFeed.refresh);
       document.removeEventListener('visibilitychange', visibilityChanged);
     }
   };

@@ -59,5 +59,8 @@
  "sav58": "Exporta esta hoja como CSV. No se incluirán las fórmulas ni las demás hojas.",
  "sav59": "{0} solo en vista previa",
  "sav60": "Enlaces web",
- "sav61": "{0} de {1} abiertos"
+ "sav61": "{0} de {1} abiertos",
+ "savLoop1": "El bucle de este chat está en marcha en otra ventana",
+ "savLoop2": "Abre este chat en esa ventana y escribe allí /loop stop.",
+ "savLoop3": "En marcha en otra ventana"
 }

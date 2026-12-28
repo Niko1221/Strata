@@ -1,32 +1,30 @@
 import { useEffect, useSyncExternalStore } from 'react';
+import { type AppLine, readLines } from './app-lines';
 import { api, ApiError } from './client';
 
-/**
- * A chat's /plan and its queued messages as the host reports them (notes-split-agent6.md, "Backend contract for the ui5 worker"). The plan
- * arrives whole every time it changes, in the chat stream as {type:'plan', event, plan} and as the SSE event 'plan' {chatId, event, plan}; the
- * queue as {type:'queued-message', queue} and the SSE event 'queue' {chatId, queue}. A snapshot replaces what was there; null or an empty
- * list clears it. The host owns both; every button asks it and draws the answer.
- */
-export type PlanState = 'proposed' | 'approved' | 'rejected' | 'running' | 'paused' | 'done' | 'stopped';
-export type StepState = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
-export interface PlanStep { id: string; text: string; detail?: string; summary?: string; state: StepState }
-export interface Plan { id: string; title: string; updatedAt?: string; source: 'plan' | 'goal'; state: PlanState; steps: PlanStep[]; /** A plain sentence (an interface string) when the app stopped the planning turn early. */ caution?: string }
-export interface QueuedMessage { id: string; text: string; deliverAt: 'step' | 'end' }
+/** A chat's /plan and its queued messages as the host reports them. Each comes whole every time it changes, in the chat stream and as an event; null or an empty
+ * list clears it. The host owns both; every button asks it and draws the answer. */
+const PLAN_STATES = ['proposed', 'approved', 'rejected', 'running', 'paused', 'done', 'stopped', 'handed'] as const;
+const STEP_STATES = ['pending', 'running', 'done', 'failed', 'skipped'] as const;
+export type PlanState = typeof PLAN_STATES[number];
+export type StepState = typeof STEP_STATES[number];
+export interface PlanStep { id: string; text: string; detail?: string; summary?: string; /** The app's own sentences in the summary. */ said?: AppLine[]; state: StepState }
+/** caution: why the app stopped the planning turn early. */
+export interface Plan { id: string; title: string; updatedAt?: string; source: 'plan' | 'goal'; state: PlanState; steps: PlanStep[]; caution?: string }
+/** held: the goal was stopped, paused or removed, and nothing sends it by itself. */
+export interface QueuedMessage { id: string; text: string; deliverAt: 'step' | 'end'; held?: boolean }
 export type EditedStep = Pick<PlanStep, 'id' | 'text' | 'detail'>;
-// In sync with server/agent/plan.mjs. Show overlong input intact so the user can correct it.
-export const planLimits = { steps: 12, text: 140, detail: 220 };
+// In sync with server/agent/plan.mjs. Text that is too long stays, so that the person can shorten it.
+export const planLimits = { steps: 40, text: 140, detail: 220 };
 export function stepTooLong(value: string, field: 'text' | 'detail', original?: string) {
   // An existing exact-read rule can add a separate verification suffix to the host's maximum.
   return value !== original && value.trim().length > planLimits[field];
 }
 
-const PLAN_STATES = ['proposed', 'approved', 'rejected', 'running', 'paused', 'done', 'stopped'];
-const STEP_STATES = ['pending', 'running', 'done', 'failed', 'skipped'];
-
 export function readPlan(raw: unknown): Plan | null {
   if (!raw || typeof raw !== 'object') return null;
   const p = raw as Record<string, unknown>;
-  if (typeof p.id !== 'string' || !p.id || !PLAN_STATES.includes(String(p.state)) || !Array.isArray(p.steps)) return null;
+  if (typeof p.id !== 'string' || !p.id || !PLAN_STATES.includes(String(p.state) as PlanState) || !Array.isArray(p.steps)) return null;
   const steps: PlanStep[] = [];
   p.steps.forEach((s, i) => {
     if (!s || typeof s !== 'object') return;
@@ -34,9 +32,9 @@ export function readPlan(raw: unknown): Plan | null {
     if (typeof r.text !== 'string' || !r.text.trim()) return;
     steps.push({
       id: typeof r.id === 'string' && r.id ? r.id : `s${i + 1}`, text: r.text,
-      state: STEP_STATES.includes(String(r.state)) ? r.state as StepState : 'pending',
+      state: STEP_STATES.includes(String(r.state) as StepState) ? r.state as StepState : 'pending',
       ...(typeof r.detail === 'string' && r.detail ? { detail: r.detail } : {}),
-      ...(typeof r.summary === 'string' && r.summary ? { summary: r.summary } : {}),
+      ...(typeof r.summary === 'string' && r.summary ? { summary: r.summary, ...(Array.isArray(r.said) ? { said: readLines(r) } : {}) } : {}),
     });
   });
   if (!steps.length) return null;
@@ -49,16 +47,16 @@ export function readQueue(raw: unknown): QueuedMessage[] {
     if (!q || typeof q !== 'object') return [];
     const r = q as Record<string, unknown>;
     return typeof r.id === 'string' && r.id && typeof r.text === 'string' && r.text
-      ? [{ id: r.id, text: r.text, deliverAt: r.deliverAt === 'end' ? 'end' : 'step' }] : [];
+      ? [{ id: r.id, text: r.text, deliverAt: r.deliverAt === 'end' ? 'end' : 'step', ...(r.held === true ? { held: true } : {}) }] : [];
   });
 }
 
 const plans = new Map<string, Plan>();
-// Keep unfinished edits per chat while navigating. Never send or persist these until Save.
+// Edits that are not saved outlive a look into another chat. They are neither sent nor stored.
 export const planDrafts = new Map<string, { planId: string; revision: string; steps: EditedStep[] }>();
 const notStarted = new Map<string, Plan>();
 const queues = new Map<string, QueuedMessage[]>();
-// Reads can overlap when navigating, and an event can invalidate a pending request even if it reports an empty list.
+// The newest read of a chat counts, and an event makes one that is under way worthless, also when it reports an empty list.
 const planReads = new Map<string, symbol>();
 const queueReads = new Map<string, symbol>();
 const listeners = new Set<() => void>();
@@ -77,7 +75,7 @@ export function applyPlanFrame(chatId: string, raw: unknown) {
   emit();
 }
 
-/** Approved by the host but rejected locally before an assistant message existed. */
+/** Approved by the host, but nothing began here. */
 export function planNotStarted(chatId: string, planId: string) {
   const plan = plans.get(chatId);
   if (plan && plan.id === planId && plan.state === 'approved') { notStarted.set(chatId, plan); emit(); }
@@ -100,7 +98,7 @@ export const planOf = (chatId: string | null | undefined): Plan | null => (chatI
 export const queueOf = (chatId: string | null | undefined): QueuedMessage[] => (chatId ? queues.get(chatId) ?? NONE : NONE);
 
 export function usePlan(chatId: string | null | undefined): Plan | null {
-  const plan = useSyncExternalStore(subscribe, () => planOf(chatId), () => null);
+  const plan = usePlanQuiet(chatId);
   useEffect(() => { if (chatId) void loadPlan(chatId); }, [chatId]);
   return plan;
 }
@@ -122,19 +120,19 @@ export async function loadPlan(chatId: string) {
   finally { if (planReads.get(chatId) === read) planReads.delete(chatId); }
 }
 
-/** Discard a delayed HTTP snapshot if a newer event or request has already superseded it. */
-async function queueSnapshot(chatId: string, request: () => Promise<{ queue: unknown; message?: unknown }>) {
+/** A late answer is dropped when a newer event or request was there. */
+async function queueSnapshot(chatId: string, request: () => Promise<{ queue: unknown; message?: unknown; command?: string }>) {
   const read = Symbol();
   queueReads.set(chatId, read);
   try {
-    const { queue, message } = await request();
+    const answer = await request(), { queue, message } = answer;
+    if (answer.command) return answer;   // a command to the goal that runs: nothing waits
     if (queueReads.get(chatId) === read) applyQueueFrame(chatId, queue);
     return message;
   }
   finally { if (queueReads.get(chatId) === read) queueReads.delete(chatId); }
 }
 
-/** The waiting messages. Without `release` this only reads, never sends. */
 export async function loadQueue(chatId: string) {
   try { await queueSnapshot(chatId, () => api.get(`/api/chat/queue?sessionId=${encodeURIComponent(chatId)}`)); }
   catch { /* an older host has no queue route: nothing queued */ }
@@ -165,7 +163,6 @@ export function validSteps(plan: Plan, steps: EditedStep[]) {
   });
 }
 
-/** A step's detail is part of the execution prompt and follows its ID through insertions and deletions. */
 export async function planEdit(chatId: string, plan: Plan, input: EditedStep[]) {
   if (plans.get(chatId) && plans.get(chatId) !== plan) throw new Error('Review the latest plan before continuing.');
   if (!validSteps(plan, input)) throw new Error('Check the step and character limits before saving.');
@@ -176,7 +173,7 @@ export async function planReject(chatId: string, planId: string) {
   await changePlan(chatId, planId, 'reject');
 }
 
-/** Approve: the host answers with the plan and the message that carries it out; the caller sends that message as an ordinary turn. */
+/** The caller sends the message that carries it out as an ordinary turn. */
 export async function planApprove(chatId: string, planId: string): Promise<{ prompt: string }> {
   const result = await changePlan(chatId, planId, 'approve');
   const plan = plans.get(chatId);
@@ -185,13 +182,13 @@ export async function planApprove(chatId: string, planId: string): Promise<{ pro
   return { prompt: String(result.prompt ?? '') };
 }
 
-/** An interrupted transport cannot tell us whether any writes took place. Never restart on this check. */
+/** After a lost connection nobody knows whether anything was written. Never start again on this answer. */
 export async function planStillRunning(chatId: string) {
   const result = await api.get<{ turns: { chatId: string }[] }>('/api/chat/active');
   return result.turns.some(t => t.chatId === chatId);
 }
 
-/** Put a message behind the running goal. Returns false when no goal is running (409), so the caller can send it the normal way. */
+/** False: no goal is running (409), and the message can go the normal way. */
 export async function queueMessage(chatId: string, message: string, requestId?: string, onReceipt?: (message: unknown) => void): Promise<boolean> {
   try {
     if (message.trim().length > 8000) throw new Error('A queued message can contain up to 8,000 characters.');
@@ -204,12 +201,11 @@ export async function queueMessage(chatId: string, message: string, requestId?: 
   }
 }
 
-/** Take a queued message back before it is sent. */
 export async function cancelQueued(chatId: string, id: string) {
   await queueSnapshot(chatId, () => api.post('/api/chat/queue/cancel', { sessionId: chatId, id }));
 }
 
-/** The step the queued message waits for: the one running now, or the next that has not started. 1-based, 0 if there is none. */
+/** The step that runs, or the next one. From 1 on; 0: none. */
 export function currentStep(plan: Plan | null): number {
   if (!plan) return 0;
   const running = plan.steps.findIndex(s => s.state === 'running');
@@ -218,8 +214,9 @@ export function currentStep(plan: Plan | null): number {
   return next >= 0 ? next + 1 : 0;
 }
 
-/** The words under a queued message: when it will be sent. The first one goes out after the current step, the next ones after that. */
+/** When it will be sent. */
 export function queuedWhen(item: QueuedMessage, index: number, plan: Plan | null): { id: string; args?: unknown[] } {
+  if (item.held) return { id: 'Unsent' };
   if (item.deliverAt === 'end') return { id: 'Queued — sends when the goal finishes' };
   if (index > 0) return { id: 'Queued — sends after that' };
   const step = currentStep(plan);
@@ -228,7 +225,7 @@ export function queuedWhen(item: QueuedMessage, index: number, plan: Plan | null
 
 export const stepsDone = (plan: Plan) => plan.steps.filter(s => s.state === 'done').length;
 
-/** The stored plan of a chat without asking the host (the one that asks is usePlan, used once per chat). */
+/** Without asking the host; usePlan asks, once per chat. */
 export function usePlanQuiet(chatId: string | null | undefined): Plan | null {
   return useSyncExternalStore(subscribe, () => planOf(chatId), () => null);
 }

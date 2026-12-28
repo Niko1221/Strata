@@ -1,6 +1,5 @@
 /** Shared shapes for the Strata host API. Mirrors server/types.d.ts. */
 
-export type CheckState = 'pass' | 'warn' | 'fail';
 export interface SoftwareUpdate {
   review?: {
     id?: string; target?: string; component: 'app' | 'control';
@@ -20,14 +19,6 @@ export interface SoftwareUpdate {
 }
 export interface UpdateCheckResult { checkedAt: string; strata: SoftwareUpdate; engine: SoftwareUpdate }
 
-export interface HardwareCheck {
-  id: 'gpu' | 'memory' | 'cpu' | 'storage';
-  label: string;
-  state: CheckState;
-  detail: string;
-  value?: string;
-}
-
 export interface ProcessorInfo { id:string; socket:string; model:string; cores:number; threads:number; arch:string; ghz:number; logicalIds?:number[] }
 export interface CpuReading { id:string; utilizationPct:number|null }
 export interface GpuReading { id:string; temperatureC:number|null; utilizationPct:number|null; memoryUsedGb:number|null; /** The engine's own total for this device (hardware.gpus[].mem_total), when it reports one. */ memoryTotalGb?:number|null; source:string; sampledAt:string; powerW?:number|null; powerLimitW?:number|null; pcieGen?:number|null; pcieGenMax?:number|null; pcieWidth?:number|null; pcieRxMbs?:number|null; fanPct?:number|null; clockMhz?:number|null }
@@ -45,7 +36,6 @@ export interface GpuInfo {
 }
 
 export interface Hardware {
-  probedAt: string;
   host: { name: string; platform: string; release: string; arch: string; app: string };
   processors?: ProcessorInfo[];
   cpu: { topologyKnown?:boolean; model: string; cores: number; threads: number; arch: string; ghz: number };
@@ -53,9 +43,6 @@ export interface Hardware {
   disk: { path: string; totalGb: number; freeGb: number; modelsDir: string };
   gpus: GpuInfo[];
   accelerator: { backend: string; label: string; usableVramGb: number; unified: boolean };
-  checks: HardwareCheck[];
-  verdict: { ok: boolean; headline: string; detail: string };
-  recommendedVariantId: string;
 }
 
 export type VariantState =
@@ -356,6 +343,8 @@ export interface ChatMessage {
   promptOffset?: number;
   /** Durable, human-readable activity records. Unlike the live status line these remain after the turn ends. */
   activity?: { text: string; at: number }[];
+  /** The app's own sentences in this reply, with their keys: lib/app-lines.ts shows them in the person's language. */
+  appLines?: import('./app-lines').AppLine[];
   /** Tool calls the model is writing right now (a file, a command): live data for the writing card; see ToolDraft. */
   drafts?: ToolDraft[];
   /** The person's message is written with Markdown (a task handover: bold headings and lists), so the bubble draws it as such. */
@@ -421,6 +410,10 @@ export interface ChatMessage {
   at: string;
   streaming?: boolean;
   stopped?: boolean;
+  /** The person stopped the turn of this reply, but it did not end as a stopped one: an error, or a further message followed. */
+  stopAsked?: boolean;
+  /** A goal run that ended without reaching its goal. */
+  goalEnd?: 'paused' | 'blocked' | 'missed';
   demo?: boolean;
   reasoning?: string;
   reasoningOpen?: boolean;
@@ -466,6 +459,11 @@ export interface ToolDraft {
 
 export interface ToolCall {
   approvalKey?: string;
+  /** A card of a goal of the engine: the right that a yes can give for all its goals (server/agent/goal-rights.mjs), and the folder it works in. */
+  right?: 'edits' | 'check';
+  /** Why it asks although the person said yes before. */
+  note?: string;
+  folder?: string;
   id: string;
   name: string;
   args: Record<string, unknown>;
@@ -477,7 +475,7 @@ export interface ToolCall {
   /** What the action is on: a file path, the command, a web address. */
   target?: string;
   /** The question an approval card asks in plain words (server/agent/ask.mjs); the page translates it. */
-  ask?: { id: string; params?: (string | number)[]; why?: string; detail?: string };
+  ask?: { id: string; params?: (string | number)[]; why?: string; detail?: string; closed?: string };
   state: ToolState;
   result?: string;
   durationMs?: number;
@@ -487,7 +485,16 @@ export interface ToolCall {
   approved?: boolean;
   /** #7184: this call failed, and the same call (same tool, same arguments) worked later in the turn. The host sets it; the page does not draw the card. */
   superseded?: boolean;
+  /** The background job this call started and that still runs: the call is done, its command is not. */
+  background?: string | null;
+  /** Nobody knows how the command ended (it was cut off, or the assistant was closed). */
+  unsure?: boolean;
+  /** The exit code of a command that has ended. */
+  exit?: number;
 }
+
+/** How a background command ended (server/agent/events.mjs, jobEnd): what its card gets. */
+export type CardEnd = Pick<ToolCall, 'state' | 'verb' | 'exit' | 'unsure'> & { note: string };
 
 /** A folder the model may read, and that sessions are grouped under. */
 export interface Workspace {
@@ -541,7 +548,9 @@ export interface LoopRecord {
   lastText?: string;
 }
 
-export interface WaitingInput { id: string; text: string; uncertain?: boolean }
+/** later: the host gave these words back while another chat was open. They go out when their chat is opened. */
+/** `back`: the host did not begin this message, so its words go back into the box. */
+export interface WaitingInput { id: string; text: string; uncertain?: boolean; later?: boolean; back?: boolean }
 
 export interface Session {
   /** Read-only library entry. Fetch the transcript before editing. */
@@ -633,10 +642,4 @@ export interface SetupState {
   completedAt?: string;
   history: { step: number; at: string }[];
   app: { version: string; modelsDir: string; dataDir: string; modelsDirNotice?: string };
-}
-
-export interface EngineEvent {
-  type: 'engine' | 'monitor' | 'models' | 'serving' | 'download' | 'log';
-  at: string;
-  payload: unknown;
 }

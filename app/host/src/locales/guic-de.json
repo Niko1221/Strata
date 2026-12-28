@@ -304,5 +304,7 @@
   "chatRecovery12": "Modellwechsel konnte nicht bestätigt werden",
   "chatRecovery13": "Prüfen Sie das ausgewählte Modell und versuchen Sie es erneut.",
   "chatRecovery14": "Strata kann nicht in den Chatordner schreiben. Prüfen Sie die Berechtigungen und kopieren Sie Ihre ungespeicherten Chats.",
-  "chatRecovery15": "Die letzten Änderungen sind nur in diesem Fenster verfügbar. Kopieren Sie Ihre ungespeicherten Chats, während Strata es erneut versucht."
+  "chatRecovery15": "Die letzten Änderungen sind nur in diesem Fenster verfügbar. Kopieren Sie Ihre ungespeicherten Chats, während Strata es erneut versucht.",
+  "guic14b": "Dieser Skill wurde in einem anderen Fenster geändert. Kopieren Sie Ihren Text, schließen Sie dies und öffnen Sie den Skill erneut, um die neueste Fassung zu sehen.",
+  "tskStopped1": "Lief am Ende der Aufgabe noch und wurde deshalb gestoppt: {0}"
 }

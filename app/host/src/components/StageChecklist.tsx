@@ -28,7 +28,8 @@ export function StageChecklist({ summary, streaming, finishedDurationMs, childre
       <summary className="stage-card__head">
         <Icon name={complete ? 'check' : 'layers'} size={15}/>
         <span className="stage-card__badge" aria-live="polite">{label}</span>
-        {streaming && summary.activeTitle && <span className="stage-card__current" title={summary.activeTitle} aria-live="polite">{summary.activeTitle}</span>}
+        {/* under a finished reply: a command that still runs in the background */}
+        {summary.activeTitle && <span className="stage-card__current" title={summary.activeTitle} aria-live="polite">{summary.activeTitle}</span>}
         {!!finishedDurationMs && finishedDurationMs >= 1000 && <span className="stage-card__time">{formatStageDuration(finishedDurationMs)}</span>}
         <Icon name="chevron" size={12} className="stage-card__chev" />
       </summary>

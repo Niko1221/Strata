@@ -107,7 +107,7 @@ export function EngineUpdateDialog({ open, onClose }: { open: boolean; onClose: 
   if (failedRestart) {
     return <Dialog open compact className="settings-editor" title={tr("The model did not start again")} onClose={close} actions={<Btn variant="primary" onClick={close}>{tr("Close")}</Btn>}>
       <p>{tr("You can load it again from Models.")}</p>
-      {failedRestart.error ? <p className="small muted">{failedRestart.error}</p> : null}
+      {failedRestart.error ? <p className="small muted">{tr(failedRestart.error)}</p> : null}
     </Dialog>;
   }
   // 2: the update is running.

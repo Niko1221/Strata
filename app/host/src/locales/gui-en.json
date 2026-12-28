@@ -133,7 +133,7 @@
  "pref09": "Theme",
  "pref10": "Existing conversations keep their own settings.",
  "pref11": "For longer responses and background tasks.",
- "pref12": "When Manual mode is waiting for you in the background.",
+ "pref12": "When Ask first mode is waiting for you in the background.",
  "pref13": "Keep Strata running when you close the window. Applies next launch.",
  "pref14": "Only when the model is ready on disk.",
  "pref15": "Automatic checks both sources for the next download.",

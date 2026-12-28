@@ -1,4 +1,4 @@
-import { Fragment, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { tr, localeTag } from '../lib/i18n';
 import { dismissChat, stopChat, stopLoop } from '../lib/store';
 import { askQuestion } from '../lib/ask';
@@ -96,7 +96,7 @@ function requestQuestion(card: BoardCard) {
   if (name && tool.scope === 'write' && ['write', 'write_file'].includes(tool.name)) return tr('Write to {0}?', [name]);
   if (name && tool.scope === 'read' && ['read', 'read_image', 'read_file'].includes(tool.name)) return tr('Read {0}?', [name]);
   if (tool.scope === 'shell') return tr('Run a command?');
-  return tool.ask ? askQuestion(tool.ask) : tool.effect || tool.name;
+  return tool.ask ? askQuestion(tool.ask) : tr(tool.effect || tool.name);
 }
 
 function RequestPath({ card }: { card: BoardCard }) {
@@ -161,17 +161,17 @@ function reasonText(card: BoardCard) {
     case 'task-stopped': return tr('This run stopped before it finished.');
     case 'task-closed': return tr('Strata closed while this was running, so it did not finish.');
     case 'task-needs-yes': return card.line || reason.detail || tr('A requested change was blocked.');
+    case 'goal-paused': return tr('The goal is paused. Type /goal resume to go on.');
+    case 'goal-missed': return tr('The goal was not reached.');
     case 'loop-failed': return tr('Stopped: {0} runs in a row did not work.', [LOOP_MAX_FAILURES]);
-    default: {
-      const plain = plainFailure(reason.detail);
-      return plain.message ? plain.kind === 'plain' ? plain.message : tr(plain.message) : tr('It did not finish.');
-    }
+    default: return tr(plainFailure(reason.detail).message || 'It did not finish.');
   }
 }
 
 function ActivityRow({ card, task, actions }: { card: BoardCard; task?: Task; actions: BoardProps }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const [stopping, setStopping] = useState(false);
+  useEffect(() => { if (card.elsewhere && !card.busy) setStopping(false); }, [card.elsewhere, card.busy]);   // the next answer of that loop can be stopped again
   const busy = actions.pending.has(card.id) && !!task;
   const operation = task && actions.operations?.get(card.id);
   const title = <h3><button type="button" className="board-link" onClick={() => task ? actions.onOpen(card.id) : actions.onOpenChat(card.id)}>{card.title}</button></h3>;
@@ -188,7 +188,7 @@ function ActivityRow({ card, task, actions }: { card: BoardCard; task?: Task; ac
   const time = cardTime(card, Date.now());
 
   if (card.column === 'running') {
-    const stop = task ? tr('Stop') : card.source === 'loop' ? tr('Stop loop') : tr('Stop chat');
+    const stop = task ? tr('Stop') : card.source === 'loop' && !card.elsewhere ? tr('Stop loop') : tr('Stop chat');
     return <article className="board-running" data-board-id={card.id}>
       <div className="board-item">
         <Face name="activity" tone="good"/>
@@ -197,13 +197,13 @@ function ActivityRow({ card, task, actions }: { card: BoardCard; task?: Task; ac
         </div>
       </div>
       <div className="board-runline">
-        <span>{[tr('Running'), time].filter(Boolean).join(' · ')}</span>
-        <Btn size="sm" icon="stop" disabled={busy || stopping} title={tr('Stop {0}', [card.title])} onClick={() => {
+        <span>{[card.elsewhere ? tr('Running in another window') : tr('Running'), time].filter(Boolean).join(' · ')}</span>
+        {(!card.elsewhere || card.busy) && <Btn size="sm" icon="stop" disabled={busy || stopping} title={tr('Stop {0}', [card.title])} onClick={() => {
           if (task) return actions.onRun(task);
           setStopping(true);
-          if (card.source === 'loop') stopLoop(card.id);
+          if (card.source === 'loop' && !card.elsewhere) stopLoop(card.id);
           else stopChat(card.id);
-        }}>{operation === 'stop' || stopping ? tr('Stopping…') : stop}</Btn>
+        }}>{operation === 'stop' || stopping ? tr('Stopping…') : stop}</Btn>}
       </div>
     </article>;
   }

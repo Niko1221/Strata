@@ -208,7 +208,7 @@ export function EngineFirstRun() {
                 {!offer && <Btn variant="ghost" icon="settings" disabled={busy} onClick={installed}>{tr('Settings → About')}</Btn>}
             </div>
         </> : !problem && !failed && <p role="status">{tr(needed === null ? 'Unpacking the engine that came with the app. This takes about a minute the first time.' : 'Looking at your graphics card…')}</p>}
-        {(problem || failed) && <p className="small inline-error" role="alert">{problem || job?.error || job?.summary}</p>}
+        {(problem || failed) && <p className="small inline-error" role="alert">{tr(problem || job?.error || job?.summary)}</p>}
         {details && !running && !finished && <details><summary>{tr('Details')}</summary><pre className="small muted">{details}</pre></details>}
     </Dialog>;
 }

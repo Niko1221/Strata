@@ -59,5 +59,8 @@
  "sav58": "Dieses Blatt als CSV exportieren. Formeln und andere Blätter werden nicht übernommen.",
  "sav59": "{0} nur zur Vorschau",
  "sav60": "Weblinks",
- "sav61": "{0} von {1} geöffnet"
+ "sav61": "{0} von {1} geöffnet",
+ "savLoop1": "Die Schleife dieses Chats läuft in einem anderen Fenster",
+ "savLoop2": "Öffnen Sie diesen Chat in jenem Fenster und tippen Sie dort /loop stop.",
+ "savLoop3": "Läuft in einem anderen Fenster"
 }

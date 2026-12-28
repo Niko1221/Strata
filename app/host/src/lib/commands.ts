@@ -5,9 +5,11 @@ import type { Route } from './router';
 import {
   exportConversation, getState, go, newSession, pushToast, resumeNewDraft,
   selectSession, openModelHelp,
-  restartEngine, setFocus, setNavOpen, setPalette, setShortcuts, setSettingsSection,
-  toggleFocus, toggleRail, unloadModel,
+  setFocus, setNavOpen, setPalette, setShortcuts, setSettingsSection,
+  toggleFocus, toggleRail, unloadChatModel,
 } from './store';
+import { nativeState } from './native';
+import { chatInstance } from './no-model';
 import { recentChats } from './recent-chats';
 import { openChatHistory } from './chat-history';
 
@@ -39,6 +41,11 @@ export const DESTINATIONS: { route: Route; label: string; icon: IconName; keywor
   { route: 'skills', label: 'Skills', icon: 'skills', keywords: 'instructions prompts abilities', key: '7', slash: 'skills' },
   { route: 'settings', label: 'Settings', icon: 'settings', keywords: 'preferences text size', key: '8' },
 ];
+/** A model that is still loading is stopped where its progress shows. */
+function modelLoaded() {
+  const model = chatInstance(nativeState());
+  return model ? model.status === 'ready' || model.status === 'error' : !!getState().library?.loaded;
+}
 export const APP_COMMANDS: AppCommand[] = [
   { id: 'new', label: 'New chat', hint: 'Start a new conversation; keep this one', group: 'Session', key: 'n', icon: 'new-chat', slash: ['new'], run: () => go('chat', resumeNewDraft('command') ? undefined : newSession().id) },
   { id: 'palette', label: 'Command palette', group: 'Session', key: 'k', icon: 'search', palette: false, run: () => setPalette(!getState().paletteOpen) },
@@ -52,8 +59,7 @@ export const APP_COMMANDS: AppCommand[] = [
   { id: 'settings', label: 'Settings', group: 'Session', key: ',', icon: 'settings', palette: false, run: () => go('settings') },
   { id: 'shortcuts', label: 'Keyboard shortcuts', keywords: 'keys bindings help', group: 'Session', key: '/', icon: 'bolt', run: () => setShortcuts(!getState().shortcutsOpen) },
   { id: 'dictation', label: 'Start or stop dictation', hint: 'Speak into the message box without sending', keywords: 'speech microphone voice transcribe', group: 'Session', key: 'd', shift: true, icon: 'mic', available: () => window.location.hash.startsWith('#/chat') && !getState().streaming, unavailable: 'Open a chat and wait for the current response to finish.', run: () => window.dispatchEvent(new Event('strata:dictation')) },
-  { id: 'restart', label: 'Restart engine', hint: 'Reloads the model into memory', keywords: 'reboot refresh', group: 'Engine', key: 'r', shift: true, icon: 'refresh', danger: true, run: () => void restartEngine() },
-  { id: 'unload', label: 'Unload model', hint: 'Frees model memory', keywords: 'eject stop vram', group: 'Engine', key: 'u', shift: true, icon: 'stop', danger: true, available: () => !!getState().library?.loaded, unavailable: 'No model is loaded.', run: () => void unloadModel() },
+  { id: 'unload', label: 'Unload model', hint: 'Frees model memory', keywords: 'eject stop vram', group: 'Engine', key: 'u', shift: true, icon: 'stop', danger: true, available: modelLoaded, unavailable: 'No model is loaded.', run: () => void unloadChatModel() },
   { id: 'go:tuning', label: 'Model settings', group: 'Navigation', icon: 'engine', key: '5', alt: true, palette: false, slash: ['tune'], run: () => go('tuning') },
   { id: 'monitor', label: 'Open Monitor', group: 'Engine', key: 'm', shift: true, icon: 'activity', palette: false, run: () => go('monitor') },
   { id: 'focus', label: 'Focus on the conversation', group: 'Session', key: 'f', shift: true, icon: 'chat', run: () => { go('chat', getState().activeSession ?? undefined); toggleFocus(); } },

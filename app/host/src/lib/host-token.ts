@@ -4,9 +4,11 @@
  * requests that change something; reads need nothing. A request to any other address never gets the secret.
  */
 export const TOKEN_HEADER = 'x-strata-token';
+/** In the app's own window the shell hands the secret over itself (desktop main.rs, window_token_script), and the page of the host carries none. */
+const windowToken = () => (globalThis as { __STRATA_WINDOW_TOKEN__?: string }).__STRATA_WINDOW_TOKEN__ ?? '';
 
 export function hostToken(doc: Pick<Document, 'querySelector'> | undefined = typeof document === 'undefined' ? undefined : document): string {
-  return doc?.querySelector('meta[name="strata-token"]')?.getAttribute('content') ?? '';
+  return doc?.querySelector('meta[name="strata-token"]')?.getAttribute('content') || windowToken();
 }
 
 /** True for a request this page sends to its own host's /api that is not a read. */

@@ -146,6 +146,31 @@ export function AutoLoadModelSetting() {
     }}/>;
 }
 
+/** The goal engine, off by default. The host reads it when it starts. Null: an older host, or STRATA_GOAL_ENGINE decides, then Settings has no row for it. */
+export interface GoalEngine { on: boolean; running: boolean; fixed: boolean }
+export function useGoalEngine(): [GoalEngine | null, (engine: GoalEngine) => void] {
+    const [engine, setEngine] = useState<GoalEngine | null>(null);
+    useEffect(() => { let alive = true; api.get<GoalEngine>('/api/agent/goal-engine').then(e => { if (alive) setEngine(e && !e.fixed ? e : null); }).catch(() => { /* an older host */ }); return () => { alive = false; }; }, []);
+    return [engine, setEngine];
+}
+export function GoalEngineSetting({ engine, set }: { engine: GoalEngine; set: (engine: GoalEngine) => void }) {
+    return <span className="stack stack--sm">
+        <SaveSwitch label="Continuous goals" on={engine.on} save={async on => { set(await api.post<GoalEngine>('/api/agent/goal-engine', { on })); return null; }}/>
+        <span className="xs muted" role="status">{engine.on !== engine.running && tr('Saved for next launch')}</span>
+    </span>;
+}
+
+/** Goals while nobody is there. Empty without the goal engine: then Settings has no row for them. `awake` only where the app can ask the system for it. */
+export interface GoalNight { goOn?: boolean; awake?: boolean }
+export function useGoalNight(): [GoalNight, (night: GoalNight) => void] {
+    const [night, setNight] = useState<GoalNight>({});
+    useEffect(() => { let alive = true; api.get<GoalNight>('/api/agent/goals-night').then(n => { if (alive) setNight(n); }).catch(() => { /* an older host */ }); return () => { alive = false; }; }, []);
+    return [night, setNight];
+}
+export function GoalNightSetting({ label, name, night, set }: { label: string; name: keyof GoalNight; night: GoalNight; set: (night: GoalNight) => void }) {
+    return <SaveSwitch label={label} on={night[name]} save={async next => { set(await api.post<GoalNight>('/api/agent/goals-night', { [name]: next })); return null; }}/>;
+}
+
 /** Replace the provisional first-message chat title with a short LLM-generated title (opt-in, off by default). */
 export function AutoChatTitleSetting() {
     const on = useStore(s => s.autoChatTitle);
@@ -194,6 +219,6 @@ export function PortSetting({ shell, save }: { shell: ShellState; save: (patch: 
             <Btn size="sm" disabled={text === saved || busy} onClick={() => void commit()}>{tr(busy ? 'Saving…' : 'Save')}</Btn>
         </span>
         <span className="xs muted" role="status">{tr("Using port {0} now.", [shell.port])} {notice && tr('Saved for next launch')}</span>
-        {problem ? <span className="xs inline-error" role="alert">{problem}</span> : null}
+        {problem ? <span className="xs inline-error" role="alert">{tr(problem)}</span> : null}
     </span>;
 }

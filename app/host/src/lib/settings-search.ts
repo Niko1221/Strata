@@ -71,6 +71,13 @@ export const editorDestinations: Destination[] = [
     aliases: 'permissions',
   })),
   {
+    panel: 'Tools',
+    section: 'Working on bigger jobs',
+    label: 'Helpers on online models',
+    target: 'paidHelpers',
+    aliases: 'paid cost money api subagent helper permission privacy local',
+  },
+  {
     panel: 'Storage',
     section: 'Storage',
     label: 'Models folder',

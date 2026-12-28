@@ -31,16 +31,3 @@ export function Screen({ title, sub, actions, children, width = 'normal', bare, 
       </div>
     </>);
 }
-export function SectionHead({ title, sub, right, }: {
-    title: ReactNode;
-    sub?: ReactNode;
-    right?: ReactNode;
-}) {
-    return (<div className="section-toolbar" style={{ alignItems: 'flex-end', marginBottom: 12 }}>
-      <div>
-        <h2 className="h3">{tr(title)}</h2>
-        {tr(sub ? <div className="small muted" style={{ marginTop: 2 }}>{tr(sub)}</div> : null)}
-      </div>
-      {tr(right)}
-    </div>);
-}

@@ -73,44 +73,6 @@ export function Panel({ children, className, pad, }: {
 }) {
     return <section className={cx('st-card', !pad && 'st-card--flush', className)}>{tr(children)}</section>;
 }
-export function PanelHead({ title, sub, right, icon, }: {
-    title: ReactNode;
-    sub?: ReactNode;
-    right?: ReactNode;
-    icon?: IconName;
-}) {
-    return (<header className="st-card__head">
-      {tr(icon ? <Icon name={icon} size={18} className="st-card__headicon"/> : null)}
-      <div className="col" style={{ minWidth: 0, flex: 1 }}>
-        {/* A real h3 so the document has an outline below the h2 section heads;
-            styled exactly as before. */}
-        <h3 className="h4">{tr(title)}</h3>
-        {tr(sub ? <div className="small muted">{tr(sub)}</div> : null)}
-      </div>
-      {tr(right)}
-    </header>);
-}
-/* -------------------------------------------------------------------- pill */
-export function Pill({ children, tone = 'plain', dot, badge, className, }: {
-    children: ReactNode;
-    tone?: 'plain' | 'accent' | 'info' | 'warn' | 'danger';
-    dot?: boolean;
-    /** `badge` renders the 24px badge treatment instead of the 30px status pill. */
-    badge?: boolean;
-    className?: string;
-}) {
-    const toneClass = {
-        plain: undefined,
-        accent: badge ? 'st-badge--generating' : 'st-pill--accent',
-        info: badge ? 'st-badge--reading' : 'st-pill--info',
-        warn: badge ? 'st-badge--queued' : 'st-pill--warn',
-        danger: badge ? 'st-badge--error' : 'st-pill--danger',
-    }[tone];
-    return (<span className={cx(badge ? 'st-badge' : 'st-pill', toneClass, className)}>
-      {tr(dot && !badge ? <span className="st-pill__dot"/> : null)}
-      {tr(children)}
-    </span>);
-}
 /* --------------------------------------------------------------------- bar */
 export function Bar({ value, tone = 'accent', size, indeterminate, label = 'Progress', }: {
     value: number;
@@ -520,46 +482,6 @@ export function Toasts() {
     </div>);
 }
 /* ------------------------------------------------------------------ metric */
-/**
- * A metric tile: the kit's `.st-metric` inside a card, which is how the design
- * reference lays out every number in the app.
- */
-export function Metric({ label, value, unit, sub, icon, spark, compact, children, }: {
-    label: string;
-    value: ReactNode;
-    unit?: string;
-    sub?: ReactNode;
-    icon?: IconName;
-    spark?: ReactNode;
-    /** Text values read better a step down from the kit's 32px stat size. */
-    compact?: boolean;
-    children?: ReactNode;
-}) {
-    return (<section className="st-card">
-      <div className="st-metric">
-        <div className="st-metric__label">
-          {tr(icon ? <Icon name={icon} size={18}/> : null)}
-          {tr(label)}
-        </div>
-        <div className={cx('st-metric__value', compact && 'st-metric__value--text')}>
-          {tr(value)}
-          {tr(unit ? <span className="st-metric__unit">{tr(unit)}</span> : null)}
-        </div>
-        {tr(sub ? <div className="spec__sub">{tr(sub)}</div> : null)}
-        {tr(children)}
-        {tr(spark ? <div className="st-metric__spark">{tr(spark)}</div> : null)}
-      </div>
-    </section>);
-}
-/** A row of metric tiles. */
-export function MetricGrid({ children, min = 200 }: {
-    children: ReactNode;
-    min?: number;
-}) {
-    return (<div className="metricgrid" style={{ gridTemplateColumns: `repeat(auto-fit, minmax(min(100%, ${min}px), 1fr))` }}>
-      {tr(children)}
-    </div>);
-}
 /** Shared, announced error with a cause and a concrete recovery action. */
 export function ErrorNotice({ message, next, action, onRetry, detail, secondary, onDismiss }: {
     message: string;

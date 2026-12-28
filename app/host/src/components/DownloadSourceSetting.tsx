@@ -31,6 +31,6 @@ export function DownloadSourceSetting() {
   }
   return <span className="stack stack--sm">
     <Select ariaLabel={tr('Download source')} value={state?.source ?? 'auto'} disabled={!state || pending} options={(state?.choices ?? ['auto', 'huggingface', 'modelscope']).map(value => ({ value, label: WORDS[value] ?? value }))} onChange={value => void pick(value)}/>
-    {error ? <span className="small inline-error" role="alert">{error}</span> : null}
+    {error ? <span className="small inline-error" role="alert">{tr(error)}</span> : null}
   </span>;
 }

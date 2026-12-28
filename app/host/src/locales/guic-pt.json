@@ -304,5 +304,7 @@
   "chatRecovery12": "Não foi possível confirmar a troca de modelo",
   "chatRecovery13": "Verifique o modelo selecionado e tente novamente.",
   "chatRecovery14": "O Strata não pode gravar na pasta de conversas. Verifique as permissões e copie as conversas não salvas.",
-  "chatRecovery15": "As últimas alterações estão apenas nesta janela. Copie as conversas não salvas enquanto o Strata tenta novamente."
+  "chatRecovery15": "As últimas alterações estão apenas nesta janela. Copie as conversas não salvas enquanto o Strata tenta novamente.",
+  "guic14b": "Esta habilidade foi alterada em outra janela. Copie seu texto, feche isto e abra a habilidade de novo para ver a versão mais recente.",
+  "tskStopped1": "Ainda estava em execução no fim da tarefa e por isso foi parado: {0}"
 }

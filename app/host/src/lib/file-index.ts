@@ -113,6 +113,7 @@ function messageFiles(message: ChatMessage): ChatFile[] {
     for (const item of message.artifacts ?? []) files.push(previewFile(item, message));
     if (!message.streaming && message.role === 'assistant') {
         for (const file of message.deliverables ?? []) {
+            if (file.status === 'deleted') continue;
             const id = 'file:' + (file.abs || file.path);
             if (message.artifacts?.some(item => item.id === id)) continue;
             const kind = file.kind === 'html' ? 'website' : file.kind === 'text' ? 'markdown'

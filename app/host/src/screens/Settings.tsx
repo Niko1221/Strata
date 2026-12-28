@@ -18,7 +18,7 @@ import { AboutVersions, SettingsUpdates } from '../components/SettingsUpdates';
 import { NativeOperations } from '../components/NativeOperations';
 import { FontChoice } from '../components/FontChoice';
 import { ElectricityPrice } from '../components/ElectricityPrice';
-import { ApprovalNotifySetting, AutoChatTitleSetting, AutoLoadModelSetting, AutoStartSetting, AutoUpdateCheckSetting, DoneSoundSetting, HideFailedToolsSetting, NumberQuotesSetting, PortSetting, MinimizeSetting, TraySetting, WindowDrawingSetting, useShellState } from '../components/ShellSettings';
+import { ApprovalNotifySetting, AutoChatTitleSetting, AutoLoadModelSetting, AutoStartSetting, AutoUpdateCheckSetting, DoneSoundSetting, GoalEngineSetting, GoalNightSetting, HideFailedToolsSetting, NumberQuotesSetting, PortSetting, MinimizeSetting, TraySetting, WindowDrawingSetting, useGoalEngine, useGoalNight, useShellState } from '../components/ShellSettings';
 import { ModelPortSetting } from '../components/ModelPortSetting';
 import { DownloadSourceSetting } from '../components/DownloadSourceSetting';
 import { PromptCacheSpreadSetting } from '../components/PromptCacheSpreadSetting';
@@ -63,6 +63,7 @@ function SettingsView() {
         focus: useStore(s => s.focus),
     };
     const [shell, saveShell, shellError] = useShellState();
+    const [night, setNight] = useGoalNight(), [goalEngine, setGoalEngine] = useGoalEngine();
     const active = prefs.settingsSection === 'Engine' ? 'About' : prefs.settingsSection;
     const scrollRef = useRef<HTMLDivElement>(null);
     const searchRef = useRef<HTMLInputElement>(null);
@@ -120,6 +121,9 @@ function SettingsView() {
             { section: 'General', label: 'Keep running when closed', hint: 'Closing the window hides it. Choose Quit Strata to stop the app.', aliases: 'tray background close notification area', control: <TraySetting shell={shell} save={saveShell} /> },
         ] : []),
         { section: 'General', label: 'Auto-run Strata at startup', hint: '', aliases: 'startup login boot launch automatically', control: shellError ?? <AutoStartSetting shell={shell} save={saveShell} /> },
+        ...(goalEngine ? [{ section: 'General', label: 'Continuous goals', hint: 'With /goal, Strata works through a list of goals, checks each one and keeps versions you can go back to. Applies the next time Strata starts.', aliases: 'goal engine list loop autonomous versions improve', control: <GoalEngineSetting engine={goalEngine} set={setGoalEngine} /> }] : []),
+        ...(night.goOn !== undefined ? [{ section: 'General', label: 'Go on with goals after a restart', hint: 'Goals that were at work go on one minute after Strata starts. Off: they wait for you.', aliases: 'goal resume continue night start', control: <GoalNightSetting label="Go on with goals after a restart" name="goOn" night={night} set={setNight} /> }] : []),
+        ...(night.awake !== undefined ? [{ section: 'General', label: 'Keep the computer awake for goals', hint: 'While a goal works, or waits for up to 12 hours. The screen may go dark. Not on battery, and not with the lid closed.', aliases: 'goal sleep standby power night', control: <GoalNightSetting label="Keep the computer awake for goals" name="awake" night={night} set={setNight} /> }] : []),
         { section: 'Local models', label: 'Auto-load last used model', hint: 'Only when the model is ready on disk.', aliases: 'setup startup model load automatic last used', control: <AutoLoadModelSetting /> },
         { section: 'All chats', label: 'Auto-generate short chat titles', hint: 'Uses the active model to name a new conversation with a short title after the first reply.', aliases: 'title chat name summary automatic generate', control: <AutoChatTitleSetting /> },
         { section: 'Update', label: 'Check for updates automatically', hint: 'Quietly checks once per day on startup whether a newer Strata release is available, without downloading anything.', aliases: 'auto update check release background version', control: <AutoUpdateCheckSetting /> },

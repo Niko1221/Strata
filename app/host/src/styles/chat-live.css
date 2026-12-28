@@ -101,6 +101,7 @@
 .chatcol .approvaldock > .chat-approval[data-risk=high] {
   border-color: color-mix(in srgb, var(--st-warn) 48%, var(--st-line));
 }
+.chat-approval > .askq__own { width: auto; margin: 6px 0 0 26px; }
 .chat-approval > p { grid-column: 1 / -1; overflow-wrap: anywhere; }
 .chat-approval .askcard__details { min-width: 0; grid-column: 1; border: 0; }
 .chat-approval .askcard__details summary {
@@ -180,6 +181,8 @@
   .chat-approval .askcard__top { grid-column: 1 / -1; }
   .chat-approval .askcard__details summary { margin-inline-start: 0; }
   .chat-approval .askcard__acts { grid-row: 2; justify-self: end; }
+  .chat-approval[data-right] .askcard__details { grid-column: 1 / -1; }
+  .chat-approval[data-right] .askcard__acts { grid-column: 1 / -1; grid-row: 3; }
   .chat-approval:has(details[open]) .askcard__acts { grid-column: 1 / -1; grid-row: 3; }
   .askq .askq__acts { gap: 4px; justify-content: flex-end; }
   .askq .askq__acts .st-btn { padding-inline: 8px; }

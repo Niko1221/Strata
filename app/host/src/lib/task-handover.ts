@@ -1,9 +1,10 @@
 import { tr } from './i18n';
+import { inWords } from './app-lines';
 import type { Task } from './tasks';
 import type { Session } from './types';
 import { loopEndNote } from './loop';
 import { sessionTitle } from './session-title';
-import { blockedReason, hasTaskResult, outcomeLabel, taskAnswer, taskFiles, taskOutcome, when } from './task-outcome';
+import { blockedReason, hasTaskResult, outcomeLabel, stoppedLine, taskAnswer, taskFiles, taskOutcome, when } from './task-outcome';
 
 /** Only strip the host's generated note (server/task-report.mjs). Quoted
  * paragraphs in the answer are part of the answer, not approval requests. */
@@ -38,7 +39,7 @@ export function taskHandoverMessage(task: Task): string {
   const label = [outcomeLabel(task), hasTaskResult(task) && task.demo ? tr('Example') : ''].filter(Boolean).join(' · ');
   parts.push(`**${label}**`);
   if (task.error && (outcome === 'error' || outcome === 'interrupted')) {
-    parts.push(`**${tr('What went wrong')}**\n\n${task.error.trim()}`);
+    parts.push(`**${tr('What went wrong')}**\n\n${tr(task.error.trim())}`);
   }
   const { found, did, attention } = splitTaskOutput(taskAnswer(task), task.attention);
   if (outcome === 'blocked') {
@@ -47,6 +48,7 @@ export function taskHandoverMessage(task: Task): string {
     parts.push(tr('Strata denied this operation because it needed permission. There’s no pending request to approve.'));
   } else if (attention) parts.push(`**${tr('Needs your attention')}**\n\n${attention}`);
   if (found) parts.push(`**${outcome === 'blocked' ? tr('Partial result') : tr('What it found')}**\n\n${found}`);
+  if (stoppedLine(task)) parts.push(stoppedLine(task));
   if (did.length) {
     // the steps of a long run are many and long: the first ones, shortened
     const shown = did.slice(0, MAX_STEPS).map(l => `- ${l.length > MAX_STEP ? `${l.slice(0, MAX_STEP - 1)}…` : l}`);
@@ -75,8 +77,8 @@ export function chatHandoverMessage(session: Session): string {
     const ended = loop.endedWhy && loop.endedWhy !== 'stopped' && loop.endedWhy !== 'closed' ? `\n\n${loopEndNote(loop.endedWhy, loop.answers)}` : '';
     parts.push(`**${tr('The loop')}**\n\n${loop.prompt}${ended}`);
   } else if (asked?.content) parts.push(`**${tr('What I asked')}**\n\n${asked.content.trim().slice(0, 1500)}`);
-  if (answer?.error) parts.push(`**${tr('What went wrong')}**\n\n${String(answer.error).trim()}`);
-  const said = (answer?.content ?? '').trim() || (loop?.lastText ?? '');
+  if (answer?.error) parts.push(`**${tr('What went wrong')}**\n\n${tr(String(answer.error).trim())}`);
+  const said = (answer ? inWords(answer).content ?? '' : '').trim() || (loop?.lastText ?? '');
   if (said) parts.push(`**${tr('The last answer')}**\n\n${said.slice(0, 2000)}`);
   parts.push(tr('Please help me take it from here.'));
   return parts.join('\n\n');

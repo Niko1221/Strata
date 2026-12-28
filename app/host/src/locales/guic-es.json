@@ -304,5 +304,7 @@
   "chatRecovery12": "No se pudo confirmar el cambio de modelo",
   "chatRecovery13": "Comprueba el modelo seleccionado y vuelve a intentarlo.",
   "chatRecovery14": "Strata no puede escribir en la carpeta de chats. Comprueba los permisos y copia los chats sin guardar.",
-  "chatRecovery15": "Los últimos cambios solo están en esta ventana. Copia los chats sin guardar mientras Strata vuelve a intentarlo."
+  "chatRecovery15": "Los últimos cambios solo están en esta ventana. Copia los chats sin guardar mientras Strata vuelve a intentarlo.",
+  "guic14b": "Esta habilidad se cambió en otra ventana. Copia tu texto, cierra esto y abre de nuevo la habilidad para ver la versión más reciente.",
+  "tskStopped1": "Seguía en ejecución al terminar la tarea, así que se detuvo: {0}"
 }

@@ -296,7 +296,7 @@ function BrowserStage({ view, inline, onOpenHtmlPreview, onClose }: Props) {
             onClick={() => setStepsOpen(v => !v)}
           >
             <Icon name="activity" size={13}/>
-            <span className="vb-footer__latest">{latestStep.label}</span>
+            <span className="vb-footer__latest">{tr(latestStep.label)}{latestStep.detail ? ` · ${latestStep.detail}` : null}</span>
             <span className="vb-footer__count">{view.steps.length}</span>
             <Icon name="chevron" size={13} className={stepsOpen ? 'vb-footer__chev is-open' : 'vb-footer__chev'}/>
           </button>
@@ -304,7 +304,7 @@ function BrowserStage({ view, inline, onOpenHtmlPreview, onClose }: Props) {
             <ol className="vb-steps" aria-label={tr('Recent steps')}>
               {view.steps.map(step => (
                 <li key={step.id} className="vb-steps__item">
-                  <span className="vb-steps__label">{step.label}</span>
+                  <span className="vb-steps__label">{tr(step.label)}</span>
                   {step.detail ? <span className="vb-steps__detail">{step.detail}</span> : null}
                 </li>
               ))}

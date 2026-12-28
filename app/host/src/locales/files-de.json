@@ -110,5 +110,7 @@
  "fl109": "Kompakt · passt in 32 GB VRAM",
  "fl110": "Empfohlen · 26,2 GiB, passt problemlos in 32 GB VRAM",
  "fl111": "INT8 (Q8_0) · SWA · bei 128K Kontext · benötigt < 1.0 GB",
- "fl112": "FP16 · SWA · bei 128K Kontext · benötigt 1.7 GB"
+ "fl112": "FP16 · SWA · bei 128K Kontext · benötigt 1.7 GB",
+ "resfile1": "Datei gelöscht",
+ "resfile2": "{0} Dateien gelöscht"
 }

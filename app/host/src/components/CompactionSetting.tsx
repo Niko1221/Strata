@@ -13,7 +13,7 @@ import { Select } from './ui';
 interface CompactionView {
   choice: { thresholdRatio: number | null; headroomFraction: number | null };
   effective: { thresholdRatio: number; headroomFraction: number };
-  defaults: { thresholdRatio: number; headroomFraction: number };
+  defaults: { thresholdRatio: number; headroomFraction: number | null };
   source: { thresholdRatio: string; headroomFraction: string };
   model: { name: string; context: number; thresholdTokens: number; percent: number } | null;
 }
@@ -62,7 +62,7 @@ export function CompactionSetting() {
       <summary>{tr("Advanced: room kept free")}</summary>
       <span className="row" style={{ marginTop: 6 }}>
         <Select disabled={saving} translateLabels={false} ariaLabel={tr("Room kept free before summarizing")} value={reserveValue}
-          options={[{ value: 'auto', label: `${tr("Automatic")} (${Math.round(view.defaults.headroomFraction * 100)}%)` }, ...reserveOptions]}
+          options={[{ value: 'auto', label: tr("Automatic") + (view.defaults.headroomFraction !== null ? ` (${Math.round(view.defaults.headroomFraction * 100)}%)` : '') }, ...reserveOptions]}
           onChange={value => void save({ headroomFraction: value === 'auto' ? null : Number(value) })}/>
       </span>
       <span className="xs muted">{tr("Strata keeps some of the window free so a summary and an answer still fit. Less room starts summarizing later.")}</span>
@@ -73,6 +73,6 @@ export function CompactionSetting() {
         : tr("Load a model to see the number for your window.")}
     </span>
     {saving && <span className="xs muted" role="status">{tr('Saving…')}</span>}
-    {problem ? <span className="xs" role="alert">{problem}</span> : null}
+    {problem ? <span className="xs" role="alert">{tr(problem)}</span> : null}
   </span>;
 }

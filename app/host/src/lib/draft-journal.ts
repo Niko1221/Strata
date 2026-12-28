@@ -1,5 +1,7 @@
 /** The host keeps one small change per row. The profile ID belongs to this
  * browser origin, never to the workspace or to a model connection. */
+import { hostToken } from './host-token';
+
 const path = '/api/ui-resume';
 type Row = { key: string; value: string; edited: number };
 const receipts = new Map<string, number>();
@@ -41,7 +43,7 @@ async function profile() {
 // Only startup may hydrate. The profile remains usable if the initial read
 // times out. Later edits must present the version the editor actually saw.
 export async function readJournal(): Promise<Row[]> {
-  if (!document.querySelector('meta[name="strata-token"]') || !crypto.randomUUID) return [];
+  if (!(document.querySelector('meta[name="strata-token"]') || hostToken()) || !crypto.randomUUID) return [];
   let timeout: ReturnType<typeof setTimeout>;
   const load = async () => {
     headers = { 'x-strata-client': 'ui', 'x-strata-window': await profile() };

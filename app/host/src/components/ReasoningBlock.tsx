@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
 import type { ChatMessage } from '../lib/types';
 import { atBottom, lastReasoningLine, thoughtDuration } from '../lib/reasoning';
-import { formatStepDuration, hasMeaningfulWorkSteps, type WorkLogStep } from '../lib/work-log';
+import { formatStepDuration, hasMeaningfulWorkSteps, stepWords, type WorkLogStep } from '../lib/work-log';
 import { Icon } from './ui';
 
 /**
@@ -56,7 +56,7 @@ export function ReasoningBlock({
           {tr(actionSteps.map(step => (
             <li key={step.key} className="rz__stepitem">
               <Icon name={step.icon} size={12}/>
-              <span>{tr(step.title)}</span>
+              <span>{stepWords(step)}</span>
               {step.badge ? <code className="rz__stepbadge">{tr(step.badge)}</code> : null}
               {step.durationMs ? <span className="rz__stepdur">{formatStepDuration(step.durationMs)}</span> : null}
             </li>

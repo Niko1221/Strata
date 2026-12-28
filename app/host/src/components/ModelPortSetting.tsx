@@ -82,6 +82,6 @@ export function ModelPortSetting() {
       {notice && <span className="xs muted" role="status">{tr('Saved for next model load')}</span>}
     </span>
     {state?.activePorts?.length ? <span className="xs muted">{tr('Active model port: {0}.', [state.activePorts.join(', ')])}</span> : null}
-    {problem ? <span className="xs inline-error" role="alert">{problem}</span> : null}
+    {problem ? <span className="xs inline-error" role="alert">{tr(problem)}</span> : null}
   </span>;
 }

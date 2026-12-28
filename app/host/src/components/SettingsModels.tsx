@@ -165,6 +165,7 @@ function ProviderEditor({ initial, providers, close }: {
     const discovery = useRef<AbortController | null>(null);
     const problem = useRef<HTMLDivElement>(null);
     const manual = useRef<HTMLInputElement>(null);
+    const found = useRef<HTMLDivElement>(null);
     const ime = useImeKeys();
     const saved = providers.connections.find(c => c.id === draft.id);
     const preset = providers.catalog.find(p => p.id === draft.provider);
@@ -187,6 +188,7 @@ function ProviderEditor({ initial, providers, close }: {
     const cancel = () => { if (!pending) confirmDiscard(() => close()); };
     useEffect(() => () => discovery.current?.abort(), []);
     useEffect(() => { if (error) problem.current?.scrollIntoView({ block: 'nearest' }); }, [error]);
+    useEffect(() => { if (available.length) found.current?.scrollIntoView({ block: 'center' }); }, [available]);      // the list lies below the edge of the dialog
 
     function update(patch: Partial<ModelConnectionDraft>) {
         discovery.current?.abort();
@@ -240,7 +242,8 @@ function ProviderEditor({ initial, providers, close }: {
                 throw new Error(data.error ?? 'Could not fetch the model list.');
             if (!Array.isArray(data.models) || data.models.some(m => typeof m?.id !== 'string')) throw new Error('Could not fetch the model list.');
             setAvailable(data.models);
-            setNotice(data.models.length ? tr('Found {0} models. Choose the ones to show in chat.', [data.models.length]) : 'This API returned no models. Add a model ID below.');
+            if (data.models.length === 1 && !draft.models.length) update({ models: data.models });      // nothing to choose: it can be saved at once
+            else setNotice(data.models.length ? tr('Found {0} models. Choose the ones to show in chat.', [data.models.length]) : 'This API returned no models. Add a model ID below.');
         }
         catch (err) {
             if (!controller.signal.aborted)
@@ -359,7 +362,7 @@ function ProviderEditor({ initial, providers, close }: {
             <Btn icon="refresh" block disabled={fetching || !ready} onClick={() => void fetchModels()}>{tr(fetching ? 'Fetching…' : 'Fetch available models')}</Btn>
             {notice && <p className="small muted" role="status">{tr(notice)}</p>}
             {available.length > 0 && <ProviderPicker available={available} selected={draft.models} onChange={models => update({ models })}/>}
-            <div className="provider-models">
+            <div className="provider-models" ref={found}>
                 <h3 className="h4">{tr('Models in chat')}{draft.models.length ? ' · ' + draft.models.length : ''}</h3>
                 {review && <p className="small" role="status">{tr('The destination changed. Review these model IDs before saving.')}</p>}
                 {draft.models.map(m => <div className="provider-selected" key={m.id}>

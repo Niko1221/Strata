@@ -19,7 +19,7 @@ export function EngineWarning({ native, family, onReview }: { native: NativeStat
     <Icon name="info" size={18}/>
     <div>
       <p>{wrongMake || tr("Strata didn’t recognise an engine for this computer. The model will download, but it may not run until the right engine is installed (Models → Engines).")}</p>
-      {!wrongMake && native?.engine?.notice && <small className="muted">{native.engine.notice}</small>}
+      {!wrongMake && native?.engine?.notice && <small className="muted">{tr(native.engine.notice)}</small>}
       {onReview && <p><Btn size="sm" onClick={onReview}>{tr("Review engine")}</Btn></p>}
     </div>
   </div>;

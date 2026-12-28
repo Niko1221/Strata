@@ -1,4 +1,5 @@
 import type { IconName } from '../components/ui';
+import { tr } from './i18n';
 
 export interface RawActivityEntry {
   text: string;
@@ -12,6 +13,8 @@ export interface WorkLogStep {
   kind: WorkLogKind;
   icon: IconName;
   title: string;
+  /** The host's sentence when the title is that sentence without its dots: the word list knows it with them. */
+  said?: string;
   badge?: string;
   durationMs?: number;
   live?: boolean;
@@ -62,6 +65,14 @@ function normalizeCounterBadge(raw: string): string {
   return /^1 tokens$/i.test(cleaned) ? '1 token' : cleaned;
 }
 
+const withoutDots = (text: string) => text.replace(/(?:\.{2,}|…)+\s*$/, '').trim();
+
+/** The step in the person's language. The host's whole sentence is looked up first: "Writing the answer" alone would be read as a file of that name. */
+export function stepWords(step: Pick<WorkLogStep, 'title' | 'said'>): string {
+  const words = step.said ? tr(step.said) : tr(step.title);
+  return step.said && step.title === withoutDots(step.title) ? withoutDots(words) : words;
+}
+
 function classifyStep(
   rawText: string,
   isLiveLast: boolean,
@@ -83,7 +94,7 @@ function classifyStep(
     working = working.slice(0, dotIdx).trim();
   }
 
-  const cleanStem = working.replace(/(?:\.{2,}|…)+\s*$/, '').trim();
+  const cleanStem = withoutDots(working);
   const lower = cleanStem.toLowerCase();
   const badge = detailBadge && counterBadge ? `${detailBadge} · ${counterBadge}` : detailBadge ?? counterBadge;
 
@@ -229,6 +240,7 @@ export function summarizeWorkLog(
       kind: meta.kind,
       icon: meta.icon,
       title: meta.title,
+      ...(withoutDots(bucket.text) !== bucket.text && withoutDots(bucket.text) === withoutDots(meta.title) ? { said: bucket.text } : {}),
       badge: meta.badge,
       durationMs,
       live: isLiveLast && meta.kind !== 'done' && meta.kind !== 'error',

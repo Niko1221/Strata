@@ -1,7 +1,8 @@
+import { inWords, sayLines, type AppLine } from './app-lines';
 import type { Ask } from './ask';
-import type { Session, ToolCall } from './types';
+import type { ChatMessage, Session, ToolCall } from './types';
 import type { Task } from './tasks';
-import { blockedReason, hasTaskResult, taskAnswer, taskOutcome } from './task-outcome';
+import { blockedReason, hasTaskResult, stoppedLine, taskAnswer, taskOutcome } from './task-outcome';
 
 /** Activity is derived from host and chat facts. A waiting chat may have
  * several independent requests. It has no other card until they resolve. */
@@ -14,7 +15,7 @@ export type BoardAction = 'stop-task' | 'run-again' | 'open-task' | 'open-chat' 
 /** Why a card needs the person. `kind` names the sentence; the component writes it in the person's language. */
 export interface BoardReason {
   tone: 'bad' | 'warn' | 'ask' | 'plain';
-  kind: 'task-failed' | 'task-stopped' | 'task-closed' | 'task-needs-yes' | 'chat-failed' | 'loop-failed' | 'ask';
+  kind: 'task-failed' | 'task-stopped' | 'task-closed' | 'task-needs-yes' | 'chat-failed' | 'loop-failed' | 'goal-paused' | 'goal-missed' | 'ask';
   /** The original error text, for the failures a person can open under Details. */
   detail?: string;
   /** The approval question, for `ask`. */
@@ -48,6 +49,8 @@ export interface BoardCard {
   chip?: { text: string; tone: 'good' | 'plain' };
   /** The source is actively working. */
   busy?: boolean;
+  /** A loop of another window: only that window can stop it. An answer of it can be stopped from here, which ends the loop too. */
+  elsewhere?: boolean;
   primary: BoardAction;
   menu: BoardAction[];
   /** A remembered question can be displayed but cannot authorize a decision. */
@@ -57,6 +60,8 @@ export interface BoardCard {
 
 export interface PendingCall { callId: string; tool?: string; at: number; approvalKey?: string }
 export interface BoardPending { chatId: string; callIds: string[]; calls?: PendingCall[]; at?: number; folder?: string | null }
+/** A chat whose goal bar asks for the person (server/agent/goal-chain.mjs, missed): a goal of its last list was not reached. */
+export interface BoardGoal { chatId: string; at: number; said: AppLine[] }
 export interface BoardApproval {
   messageId: string;
   toolId: string;
@@ -74,8 +79,12 @@ export interface BoardInput {
   liveChats: readonly string[];
   /** Chats with a /loop going. */
   loopChats: readonly string[];
+  /** Chats whose loop is going in any window, this one or another. */
+  lockedLoops?: readonly string[];
   /** What the host holds, per chat. `null` while it is not known (not asked yet or unreachable): remembered questions are unverified. */
   pending: readonly BoardPending[] | null;
+  /** What the goal bar says, whatever was said in the chat since. */
+  goals?: readonly BoardGoal[] | null;
   activeSession: string | null;
   now: number;
   days?: number;
@@ -188,7 +197,7 @@ export function plainLine(text: string | undefined | null, max = 160): string {
 }
 
 /** Fast O(N) badge count (Waiting for you + Needs attention) for the sidebar without running plainLine() or building BoardCard objects. */
-export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'liveChats' | 'loopChats' | 'pending' | 'now' | 'days'>): number {
+export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'liveChats' | 'loopChats' | 'pending' | 'goals' | 'now' | 'days'>): number {
   const { now } = input, window = (input.days ?? BOARD_DAYS) * DAY;
   const live = new Set(input.liveChats), loops = new Set(input.loopChats);
   let need = 0;
@@ -207,7 +216,7 @@ export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'l
       if (waiting.size) { need += waiting.size; continue; }
     }
     if ((loops.has(s.id) && s.loop) || live.has(s.id)) continue;
-    if (s.loop) {
+    if (s.loop && loopSpeaks(s)) {
       const l = s.loop;
       const why = l.state === 'running' ? 'closed' : l.endedWhy ?? 'closed';
       const when = l.endedAt ?? time(s.updatedAt);
@@ -215,13 +224,24 @@ export function boardNeedCount(input: Pick<BoardInput, 'tasks' | 'sessions' | 'l
       if (why === 'failures') need++;
       continue;
     }
+    if (missedGoal(s, input)) { need++; continue; }
     const when = time(s.updatedAt);
     const answer = lastAssistant(s);
     if (!when || now - when > window || dismissed(s.ackedAt, when) || !answer || answer.streaming) continue;
-    if (answer.error) need++;
+    if (answer.error || endOf(answer, input)) need++;
   }
   return need;
 }
+
+/** The goal of this chat that still asks for the person. A failed answer speaks first, and after Dismiss it is over. */
+const missedGoal = (s: Session, { goals, now, days }: Pick<BoardInput, 'goals' | 'now' | 'days'>) => {
+  const g = goals?.find(x => x.chatId === s.id);
+  return g && now - g.at <= (days ?? BOARD_DAYS) * DAY && !dismissed(s.ackedAt, g.at) && !lastAssistant(s)?.error ? g : undefined;
+};
+/** How the goal behind an answer ended. For a goal that was not reached the goals of the host are asked (missedGoal); the answer counts only until they have come. */
+const endOf = (answer: ChatMessage, { goals }: Pick<BoardInput, 'goals'>) => (answer.goalEnd === 'missed' && goals ? undefined : answer.goalEnd);
+/** No answer was started after the loop ended. */
+const loopSpeaks = (s: Session) => !(time(lastAssistant(s)?.at) > (s.loop?.endedAt ?? Infinity));
 
 function lastAssistant(s: Session) {
   for (let i = (s.summary?.boardMessages ?? s.messages).length - 1; i >= 0; i--) { const m = (s.summary?.boardMessages ?? s.messages)[i]; if (m.role === 'assistant' && !(m as { local?: boolean }).local) return m; }
@@ -305,7 +325,7 @@ export function boardCards(input: BoardInput): BoardResult {
         primary: 'view-result', menu: ['open-task', 'continue', 'dismiss'] });
     } else if (outcome === 'done' && fin && now - fin <= window) {
       columns.done.push({ ...base, column: 'done', at: fin, timeKind: 'plain',
-        line: hasTaskResult(t) ? plainLine(t.lastLine || taskAnswer(t)) || undefined : undefined, chip: { text: 'Finished', tone: 'good' }, primary: 'view-result', menu: ['dismiss'] });
+        line: stoppedLine(t) || (hasTaskResult(t) ? plainLine(t.lastLine || taskAnswer(t)) || undefined : undefined), chip: { text: 'Finished', tone: 'good' }, primary: 'view-result', menu: ['dismiss'] });
     }
   }
 
@@ -326,22 +346,23 @@ export function boardCards(input: BoardInput): BoardResult {
     }
 
     // Running: a loop that is going, or a turn that is.
-    if (loops.has(s.id) && s.loop) {
+    const elsewhere = !loops.has(s.id) && s.loop?.state === 'running' && !!input.lockedLoops?.includes(s.id);
+    if ((loops.has(s.id) || elsewhere) && s.loop) {
       const l = s.loop;
       columns.running.push({ ...base, key: `loop:${s.id}`, source: 'loop', column: 'running', at: l.startedAt, timeKind: 'next', nextAt: live.has(s.id) ? undefined : l.nextAt, everyMs: l.everyMs, title: l.prompt || s.title,
-        meta: { text: l.maxRuns ? 'answer {0} of {1}' : 'answer {0}', params: l.maxRuns ? [l.answers + 1, l.maxRuns] : [l.answers + 1] }, line: plainLine(l.lastText) || undefined, busy: live.has(s.id), primary: 'stop-loop', menu: ['open-chat'] });
+        meta: { text: l.maxRuns ? 'answer {0} of {1}' : 'answer {0}', params: l.maxRuns ? [l.answers + 1, l.maxRuns] : [l.answers + 1] }, line: plainLine(l.lastText) || undefined, busy: live.has(s.id), ...(elsewhere ? { elsewhere, primary: 'open-chat' as const, menu: live.has(s.id) ? ['stop-chat' as const] : [] } : { primary: 'stop-loop' as const, menu: ['open-chat' as const] }) });
       continue;
     }
     if (live.has(s.id)) {
       const helpers = (s.agents ?? []).filter(a => a.status === 'working').length;
       const lastUser = [...(s.summary?.boardMessages ?? s.messages)].reverse().find(m => m.role === 'user');
       columns.running.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'running', at: time(lastUser?.at) || time(s.updatedAt), timeKind: 'started', busy: true,
-        ...(helpers ? { meta: { text: helpers === 1 ? '1 helper working' : '{0} helpers working', params: [helpers] } } : {}), line: plainLine(answer?.content) || undefined, primary: 'open-chat', menu: ['stop-chat'] });
+        ...(helpers ? { meta: { text: helpers === 1 ? '1 helper working' : '{0} helpers working', params: [helpers] } } : {}), line: plainLine(answer && inWords(answer).content) || undefined, primary: 'open-chat', menu: ['stop-chat'] });
       continue;
     }
 
     // A loop that ended (or that the window closed on) speaks for the whole chat.
-    if (s.loop) {
+    if (s.loop && loopSpeaks(s)) {
       const l = s.loop;
       const why = l.state === 'running' ? 'closed' : l.endedWhy ?? 'closed';
       const when = l.endedAt ?? time(s.updatedAt);
@@ -352,6 +373,11 @@ export function boardCards(input: BoardInput): BoardResult {
       continue;
     }
 
+    const goal = missedGoal(s, input);
+    if (goal) {
+      columns.attention.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'attention', at: goal.at, timeKind: 'plain', line: plainLine(sayLines(goal.said.map(l => l.text).join(' '), goal.said)) || undefined, reason: { tone: 'warn', kind: 'goal-missed' }, primary: 'open-chat', menu: ['dismiss'] });
+      continue;
+    }
     // Chats: only what has something to do, in the window.
     const when = time(s.updatedAt);
     if (!when || now - when > window || dismissed(s.ackedAt, when) || !answer || answer.streaming) continue;
@@ -359,9 +385,13 @@ export function boardCards(input: BoardInput): BoardResult {
       columns.attention.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'attention', at: when, timeKind: 'plain', reason: { tone: 'bad', kind: 'chat-failed', detail: answer.error }, primary: 'open-chat', menu: ['continue', 'dismiss'] });
       continue;
     }
+    if (endOf(answer, input)) {
+      columns.attention.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'attention', at: when, timeKind: 'plain', line: plainLine(inWords(answer).content) || undefined, reason: { tone: 'warn', kind: answer.goalEnd === 'missed' ? 'goal-missed' : 'goal-paused' }, primary: 'open-chat', menu: answer.goalEnd === 'missed' ? ['dismiss'] : ['continue', 'dismiss'] });
+      continue;
+    }
     const unread = s.id !== input.activeSession && (s.lastReadAt ? s.updatedAt > s.lastReadAt : (s.summary?.boardMessages ?? s.messages).length > 0);
     if (unread && answer.content?.trim() && (s.summary?.boardMessages ?? s.messages)[(s.summary?.boardMessages ?? s.messages).length - 1] === answer) {
-      columns.done.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'done', at: when, timeKind: 'plain', line: plainLine(answer.content) || undefined, chip: { text: 'Finished', tone: 'good' }, primary: 'open-chat', menu: ['dismiss'] });
+      columns.done.push({ ...base, key: `chat:${s.id}`, source: 'chat', column: 'done', at: when, timeKind: 'plain', line: plainLine(inWords(answer).content) || undefined, chip: answer.stopped ? { text: 'Stopped by you', tone: 'plain' } : answer.goalEnd === 'missed' ? { text: 'Not reached', tone: 'plain' } : { text: 'Finished', tone: 'good' }, primary: 'open-chat', menu: ['dismiss'] });
     }
   }
 

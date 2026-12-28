@@ -381,7 +381,7 @@ function DownloadsList({ groups, downloads, nativeStale, onBrowse, onLocate, onR
             <ModelLogo title={name} size={40}/>
             <div className="dl-main">
               <div className="dl-title"><strong dir="auto">{name}</strong><span>{tr('Failed')}</span></div>
-              <p className="dl-cause">{job.error || job.summary}</p>
+              <p className="dl-cause">{tr(job.error || job.summary || '')}</p>
               <div className="dl-metrics">
                 <FileDetails item={{...preparingItem(job).item, state:'failed',error:job.error}} speed="" disabled={nativeStale}
                     onLocate={onLocate}/>

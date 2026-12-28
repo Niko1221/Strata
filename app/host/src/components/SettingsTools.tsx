@@ -34,12 +34,16 @@ export interface CustomTool {
   command?: string;
   address?: string;
   args?: string[];
+  /** Why the running assistant cannot reach this tool server. */
+  fault?: string;
 }
 export interface ToolsState {
   groups: ToolGroup[];
   search: { provider: 'builtin' | 'exa' | 'perplexity' | 'deepseek'; keySet: boolean };
   /** Skip the once-per-chat question before the first web search or page in Manual mode. Off unless the person turned it on. */
   webWithoutAsking: boolean;
+  /** Lets a chat on an own model start helpers on an online model. Off unless the person turned it on. */
+  paidHelpers?: boolean;
   browser: { enabled: boolean; found: boolean; name: string | null; missing?: 'component' };
   /** #5968: Run as administrator, Windows only (`available`). Off unless the person turned it on. */
   runAsAdmin?: { enabled: boolean; available: boolean };
@@ -233,9 +237,11 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
   const groups = AREAS.map(area => <section className="settings-section" key={area.id}>
       <h3 className="h4">{tr(area.title)}</h3>
       <div className="st-card st-card--flush">
-        {state.groups.filter(g => g.area === area.id).map(g => <Field key={g.id} label={tr(g.name)} hint={tr(g.about)}>
+        {state.groups.filter(g => g.area === area.id).map(g => [<Field key={g.id} label={tr(g.name)} hint={tr(g.about)}>
           <button className="st-toggle" role="switch" data-settings-target={`tool-${g.id}`} aria-checked={g.enabled} aria-label={tr(g.name)} aria-disabled={busy} onClick={() => void save({ groups: { [g.id]: !g.enabled } }, area.id)} />
-        </Field>)}
+        </Field>, g.id === 'helpers' && <Field key="paidHelpers" label={tr('Helpers on online models')} hint={tr('Lets a chat that runs on your own model start helpers on an online model. The task and the files they read are sent there, and it can cost money.')}>
+          <button className="st-toggle" role="switch" data-settings-target="paidHelpers" aria-checked={!!state.paidHelpers} aria-label={tr('Helpers on online models')} aria-disabled={busy} onClick={() => void save({ paidHelpers: !state.paidHelpers }, area.id)} />
+        </Field>])}
       </div>
       {saveError(area.id)}
     </section>);
@@ -282,7 +288,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
         <Field label={tr('Custom tools')} hint={tr('Give instructions, run a command or connect a server.')}>
           <Btn icon="plus" size="sm" data-settings-target="custom" disabled={busy} onClick={() => start(blank())}>{tr('Add a tool')}</Btn>
         </Field>
-        {state.custom.map(t => <Field key={t.id} label={<span>{t.name}</span>} hint={<>{t.about} <span className="muted">· {tr(KIND_NAMES[t.kind])}</span></>}>
+        {state.custom.map(t => <Field key={t.id} label={<span>{t.name}</span>} hint={<>{t.about} <span className="muted">· {tr(KIND_NAMES[t.kind])}</span>{t.fault && <><br/><span className="inline-error">{tr('The tool server did not answer. Check that it is running.')} ({t.fault})</span></>}</>}>
           <div className="row">
             <Btn size="sm" disabled={busy} aria-label={tr('Edit {0}', [t.name])} onClick={() => start({ id: t.id, name: t.name, about: t.about, kind: t.kind, instructions: t.instructions ?? '', command: t.command ?? '', address: t.address ?? '', args: (t.args ?? []).join('\n') })}>{tr('Edit')}</Btn>
             <Btn size="sm" disabled={busy} aria-label={tr('Remove {0}', [t.name])} onClick={() => { setFormError(''); setRemove(t); }}>{tr('Remove')}</Btn>
@@ -306,7 +312,7 @@ export function SettingsTools({ preview }: { preview?: ToolsState }) {
 
     <section className="settings-section">
       <h3 className="h4">{tr('Blocked folders')}</h3>
-      <p className="small muted" style={{ marginBottom: 10 }}>{tr('Direct requests for these paths are blocked in every mode. Programs can still access them through your operating system.')}</p>
+      <p className="small muted" style={{ marginBottom: 10 }}>{tr('Calls that name one of these folders are refused in every mode. A program that was allowed to run can still open them.')}</p>
       <div className="st-card st-card--flush">
         {blockedList.length ? blockedList.map(f => <Field key={f} label={<code className="blocked-folder">{f}</code>}>
           <Btn size="sm" aria-disabled={busy} aria-label={tr('Remove {0}', [f])} onClick={() => void save({ blockedFolders: { remove: f } })}>{tr('Remove')}</Btn>

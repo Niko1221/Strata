@@ -21,14 +21,12 @@ export interface BrowserHighlight {
   y: number;
   width: number;
   height: number;
-  label?: string;
   tone?: 'inspect' | 'warn' | 'ok';
 }
 
 export interface BrowserStep {
   id: string;
   at: number;
-  kind: string;
   label: string;
   detail?: string;
 }
@@ -110,6 +108,19 @@ export function applyBrowserViewEvent(raw: unknown): void {
   views.set(sid, next);
   fetched.set(sid, null);
   notify();
+}
+
+/** What the host shows for this chat. A page that it no longer has goes away here too. */
+async function askBrowserView(sessionId: string): Promise<void> {
+  const shown = views.get(sessionId);
+  const res = await api.get<{ state: BrowserViewState | null }>(`/api/visual-browser/state?sessionId=${encodeURIComponent(sessionId)}`).catch(() => null);
+  if (res?.state) applyBrowserViewEvent(res.state);
+  else if (res && views.get(sessionId) === shown) forgetBrowserView(sessionId);
+}
+
+/** After a break of the event stream: a page may have been closed meanwhile, or the host is a new one. */
+export function askBrowserViews(): void {
+  for (const [id, view] of views) if (view.active) void askBrowserView(id);
 }
 
 export function useBrowserView(sessionId: string | undefined): BrowserViewState | null {

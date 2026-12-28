@@ -55,6 +55,11 @@ export function taskFiles(task: Task): NonNullable<Task['files']> {
   return task.files.filter(f => f && typeof f.path === 'string' && f.path);
 }
 
+/** The commands that were ended with the run, in one sentence. The answer may still promise their result. */
+export function stoppedLine(task: Pick<Task, 'stoppedCommands'>): string {
+  return task.stoppedCommands?.length ? tr('Still running at the end of the task, so it was stopped: {0}', [task.stoppedCommands.join(', ')]) : '';
+}
+
 /** Old reports made a claim about all changes when just one operation was
  * denied. Limit that generated note to the operation the host observed. */
 export function blockedReason(reason?: string | null): string {

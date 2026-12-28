@@ -211,7 +211,7 @@ export function NativeSettings({ model, expanded = false, footerTarget, editorSt
             {children}
           </details>;
     if (!original) return wrap(<>
-      {error ? <><ErrorNotice message={tr('Couldn’t load model settings.')} next={tr('Check that the engine is connected and this model is installed, then try again.')} onRetry={() => setRevision(value => value + 1)}/><details className="native-settings-diagnostic"><summary className="small">{tr('Details')}</summary><p className="small muted">{error}</p></details></> : <p className="small muted" role="status">{tr('Reading saved settings…')}</p>}
+      {error ? <><ErrorNotice message={tr('Couldn’t load model settings.')} next={tr('Check that the engine is connected and this model is installed, then try again.')} onRetry={() => setRevision(value => value + 1)}/><details className="native-settings-diagnostic"><summary className="small">{tr('Details')}</summary><p className="small muted">{tr(error)}</p></details></> : <p className="small muted" role="status">{tr('Reading saved settings…')}</p>}
     </>);
     const family = (native?.catalog?.families ?? []).find(f => f.sizes.some(s => s.id === model))?.family ?? null;
     const isHy4 = family === HY4_FAMILY || /^hy4(?:\.1)?-flash/i.test(model);

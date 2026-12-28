@@ -174,8 +174,6 @@ html[data-window-hidden] {
     corner-shape: var(--st-corner-shape);
   }
   .st-pill,
-  .st-badge,
-  .st-pill__dot,
   .radio,
   .checkrow__mark,
   .stageMark,
@@ -660,17 +658,6 @@ html[data-window-hidden] {
   padding: 0;
   overflow: hidden;
 }
-.st-card__head {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 16px 20px;
-  border-bottom: 1px solid var(--st-line);
-}
-.st-card__headicon {
-  color: var(--st-ink-muted);
-  flex: none;
-}
 .st-card__body {
   padding: 20px;
 }
@@ -795,9 +782,6 @@ html[data-window-hidden] {
 }
 .st-pill {
   height: calc(30px * var(--st-ui-scale));
-}
-.st-badge {
-  height: calc(24px * var(--st-ui-scale));
 }
 
 
@@ -1452,8 +1436,6 @@ button {
 .grid--start {
   align-items: start;
 }
-@media (max-width: 1180px) {
-}
 @media (max-width: 900px) {
   .grid--2 {
     grid-template-columns: minmax(0, 1fr);
@@ -1611,19 +1593,10 @@ button {
 }
 
 /* Metric rows — the reference grid of .st-metric cards. */
-.metricgrid {
-  display: grid;
-  gap: 14px;
-}
 
 /* Text-valued metrics sit a step down from the numeric stat size, so a long
    name like "Apple M4 (8-core GPU)" stays on one line and the row keeps its
    rhythm. Uses the kit's --st-fs-lg. */
-.st-metric__value--text {
-  font-size: var(--st-fs-lg);
-  font-weight: 700;
-  line-height: 1.25;
-}
 
 /* Form rows inside a card. */
 .field {
@@ -3416,11 +3389,6 @@ textarea.st-input {
    missed them), and `.st-msg__actions` was reported as shipped without its CSS
    ever landing. `npm run audit` now fails on any class a component uses that no
    stylesheet defines, so this cannot happen quietly again. */
-.spec__sub {
-  margin-top: 6px;
-  font-size: var(--st-fs-xs);
-  color: var(--st-ink-muted);
-}
 .st-toast__body {
   margin-top: 2px;
   font-size: var(--st-fs-sm);
@@ -4264,147 +4232,6 @@ textarea.config-editor.st-input {
   line-height: 1.25;
   margin-bottom: 12px;
 }
-.tuning-dials {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 24px;
-  margin-bottom: 24px;
-}
-.tactile-control {
-  min-width: 0;
-  --dial-tone: var(--st-ink-soft);
-}
-.tactile-control[data-tone='info'] {
-  --dial-tone: var(--st-info-text);
-}
-.dial-reset {
-  color: var(--st-ink-muted);
-  font: inherit;
-  font-size: var(--st-fs-xs);
-  border: 0;
-  background: transparent;
-  min-height: 40px;
-  cursor: pointer;
-  border-radius: var(--st-r-item);
-  padding: 0 8px;
-}
-.dial-reset:disabled {
-  opacity: .5;
-  cursor: default;
-}
-.dial {
-  position: relative;
-  width: min(100%, 232px);
-  aspect-ratio: 1;
-  margin: 8px auto 0;
-  border-radius: 50%;
-  cursor: ns-resize;
-  touch-action: none;
-  user-select: none;
-}
-.dial svg {
-  display: block;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-}
-.dial-track, .dial-fill {
-  fill: none;
-  stroke-width: 8;
-  stroke-linecap: round;
-}
-.dial-track {
-  stroke: var(--st-line);
-}
-.dial-fill {
-  stroke: var(--dial-tone);
-  transition: stroke-dasharray var(--st-t-local) var(--st-ease-standard);
-}
-.dial-face {
-  fill: var(--st-surface);
-  stroke: var(--st-line);
-  stroke-width: 1;
-}
-.dial-detent {
-  stroke: var(--st-ink-muted);
-  stroke-width: 1.5;
-  stroke-linecap: round;
-}
-.dial-detent--recommended {
-  stroke: var(--dial-tone);
-  stroke-width: 3;
-}
-.dial-saved {
-  fill: var(--st-surface);
-  stroke: var(--st-ink-muted);
-  stroke-width: 2;
-}
-.dial-pointer {
-  transform-origin: 110px 110px;
-  transition: transform var(--st-t-local) var(--st-ease-spring);
-  stroke: var(--dial-tone);
-  stroke-width: 4;
-  stroke-linecap: round;
-}
-.dial[data-dragging='true'] .dial-pointer, .dial[data-dragging='true'] .dial-fill {
-  transition: none;
-}
-.dial-value {
-  position: absolute;
-  inset: 36% 15% auto;
-  text-align: center;
-  pointer-events: none;
-}
-.dial-value strong {
-  display: block;
-  font-size: 32px;
-  line-height: 1.2;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.dial-value span {
-  display: block;
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--st-ink-muted);
-}
-.dial-caption {
-  font-size: 11px;
-  color: var(--st-ink-muted);
-  text-align: center;
-  margin: -8px 0 16px;
-}
-.dial-entry {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: var(--st-fs-xs);
-  color: var(--st-ink-muted);
-  margin-bottom: 12px;
-}
-.dial-entry input {
-  width: 96px;
-  min-width: 0;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-.batch-auto {
-  margin-top: 12px;
-  font-size: var(--st-fs-xs);
-}
-.performance-preview {
-  min-width: 0;
-  background: var(--st-surface);
-  border: 1px solid var(--st-line);
-  border-radius: var(--st-r-xl);
-  padding: 24px;
-  display: grid;
-  gap: 24px;
-}
-.performance-preview .select {
-  width: 100%;
-}
 .speed-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4430,82 +4257,6 @@ textarea.config-editor.st-input {
 .speed-empty {
   font-size: 16px;
 }
-.experience-path {
-  list-style: none;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  padding: 0;
-  margin: 0;
-}
-.experience-path li {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  color: var(--st-ink-muted);
-  font-size: 11px;
-}
-.experience-path strong {
-  display: block;
-  margin-top: 4px;
-  color: var(--st-ink);
-  font-weight: 500;
-  font-size: 12px;
-}
-.memory-budget {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-}
-.memory-summary {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.memory-summary > strong {
-  font-size: 24px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.memory-summary small, .memory-summary > span {
-  color: var(--st-ink-muted);
-  font-size: 12px;
-  font-weight: 400;
-}
-.memory-strip {
-  display: flex;
-  height: 12px;
-  border-radius: var(--st-r-pill);
-  overflow: hidden;
-  gap: 3px;
-  background: var(--st-surface-2);
-}
-.memory-strip span {
-  min-width: 0;
-}
-.memory-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  color: var(--st-ink-muted);
-  font-size: 11px;
-}
-.memory-legend span {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.memory-legend i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-}
-.memory-strip [data-part='weights'], .memory-legend [data-part='weights'] { background: var(--st-accent); }
-.memory-strip [data-part='cache'], .memory-legend [data-part='cache'] { background: var(--st-info); }
-.memory-strip [data-part='runtime'], .memory-legend [data-part='runtime'] { background: var(--st-ink-muted); }
-.memory-strip [data-part='free'], .memory-legend [data-part='free'] { background: var(--st-line); }
 .impact-sentence {
   padding: 12px 0;
   border-top: 1px solid var(--st-line);
@@ -4575,7 +4326,7 @@ textarea.config-editor.st-input {
   border-radius: var(--st-r-md);
   color: var(--st-ink-soft);
 }
-.recommendation-grid, .profile-choice {
+.recommendation-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
@@ -4657,28 +4408,6 @@ textarea.config-editor.st-input {
   border-radius: var(--st-r-md);
   font-size: 13px;
 }
-.profile-option {
-  position: relative;
-  font: inherit;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 12px;
-  background: var(--st-surface);
-  color: var(--st-ink);
-  border: 1px solid var(--st-line);
-  border-radius: var(--st-r-lg);
-  padding: 20px;
-  cursor: pointer;
-  text-align: left;
-  transition: border-color var(--st-t-control) var(--st-ease-standard), background-color var(--st-t-control) var(--st-ease-standard);
-}
-.profile-option[aria-checked='true'] {
-  border-color: var(--st-ink-soft);
-  background: var(--st-fill-press);
-}
-.profile-option > span { font-size: 12px; color: var(--st-ink-muted); }
-.profile-option > svg:last-child:not(:first-child) { position: absolute; top: 20px; right: 16px; color: var(--st-ink-soft); }
 .catalog-toolbar {
   display: grid;
   grid-template-columns: auto minmax(180px, 1fr) auto;
@@ -4737,7 +4466,6 @@ textarea.config-editor.st-input {
 .compare-tray > span { margin-right: auto; }
 .variant-comparison { display: grid; gap: 24px; }
 .variant-comparison > section { padding-top: 16px; border-top: 1px solid var(--st-line); }
-.variant-comparison .performance-preview { margin: 16px 0; }
 .download-activity { display: grid; gap: 16px; padding: 20px 24px; background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-lg); }
 .download-activity-row { display: grid; gap: 12px; }
 .computer-capacity { padding: 24px; border: 1px solid var(--st-line); border-radius: var(--st-r-lg); display: grid; justify-items: center; gap: 16px; }
@@ -4769,37 +4497,19 @@ textarea.config-editor.st-input {
   .family-count { display: none; }
 }
 @media (max-width: 600px) {
-  .tuning-dials { grid-template-columns: minmax(0, 1fr); gap: 32px; }
-  .tactile-control > .row, .dial-entry, .tactile-control > p, .batch-auto { max-width: 360px; margin-left: auto; margin-right: auto; }
-  .performance-preview { padding: 20px; gap: 20px; }
   .speed-number { font-size: 24px; }
   .catalog-toolbar { grid-template-columns: 1fr auto; gap: 12px; }
   .catalog-toolbar > input { grid-column: 1 / -1; grid-row: 2; }
   .variant-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .variant-actions { grid-column: 1 / -1; justify-content: space-between; }
   .family-toggle, .model-version { padding: 16px; }
-  .profile-choice { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .profile-option { padding: 16px; gap: 8px; display: grid; grid-template-columns: 24px 1fr; }
-  .profile-option > span { grid-column: 2; }
-  .profile-option > svg:last-child:not(:first-child) { top: 16px; }
   .computer-capacity > strong { flex-wrap: wrap; justify-content: center; }
   .computer-specs { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .recommendation-update { flex-direction: column; align-items: flex-start; }
 }
-@media (prefers-reduced-motion: reduce) {
-  .dial-pointer, .dial-fill { transition: none; }
-}
-:root[data-motion='reduced'] .dial-pointer, :root[data-motion='reduced'] .dial-fill { transition: none; }
-@media (forced-colors: active) {
-  .dial-track, .dial-fill, .dial-detent, .dial-pointer { stroke: CanvasText; }
-  .dial-face, .dial-saved { fill: Canvas; stroke: CanvasText; }
-  .memory-strip span { outline: 1px solid CanvasText; }
-}
-.dial-stops { display: flex; justify-content: space-between; font-size: 11px; color: var(--st-ink-muted); max-width: 240px; margin: -12px auto 20px; gap: 8px; }
 .dialog-surface--wide { width: min(1240px, calc(100vw - 48px)); max-width: none; }
 .dialog-surface--wide .variant-comparison { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-items: start; margin-top: 24px; }
 .variant-comparison > section > .h4 { min-height: 40px; overflow-wrap: anywhere; }
-.variant-comparison .performance-preview { padding: 16px; }
 .variant-comparison .speed-number { font-size: 24px; }
 .model-reference-controls { display: flex; flex-wrap: wrap; gap: 8px; }
 .model-reference-controls .select { width: auto; }
@@ -4807,27 +4517,18 @@ textarea.config-editor.st-input {
   .dialog-surface--wide { width: 100%; }
   .dialog-surface--wide .variant-comparison { grid-template-columns: minmax(0, 1fr); }
 }
-.models-redesign p, .performance-preview p, .recommendation-card p { margin: 0; }
+.models-redesign p, .recommendation-card p { margin: 0; }
 @media (max-width: 767px) {
   .main__body:has(.models-redesign) .wrap { padding: 0 0 88px; }
 }
-.dial[data-custom='true'] .dial-pointer, .dial[data-custom='true'] .dial-fill { visibility: hidden; }
 
 /* Persona review: concise surfaces, details on demand. */
-.tuning-dials { grid-template-columns: minmax(0, 1fr); gap: 20px; }
-.tuning-dials > .tactile-control { max-width: 380px; width: 100%; margin-inline: auto; }
-.batch-disclosure > summary { display: flex; flex-wrap: wrap; gap: 8px; }
-.batch-disclosure > summary .accent { margin-inline-start: auto; }
-.batch-disclosure .tactile-control { max-width: 380px; margin-inline: auto; }
-.performance-preview { gap: 20px; }
 .speed-summary { display: grid; gap: 8px; }
 .speed-pair > div { border: 0; padding: 0; gap: 4px; }
 .speed-pair > div[data-tone='info'] > span { color: var(--st-info-text); }
 .speed-pair > div[data-tone='accent'] > span { color: var(--st-accent-text); }
 .speed-value { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .speed-value small { font-size: var(--st-fs-sm); font-weight: 400; color: var(--st-ink-muted); }
-.experience-details-content { display: grid; gap: 16px; padding-top: 16px; }
-.experience-path li, .experience-path strong, .memory-legend { font-size: var(--st-fs-sm); }
 .lifecycle-notice { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
 .lifecycle-notice > span:first-child { white-space: nowrap; }
 .config-savebar > .lifecycle-notice { flex-basis: 100%; }
@@ -4887,8 +4588,6 @@ textarea.config-editor.st-input {
 .recommendation-missing > details > summary { display: flex; align-items: center; min-height: 40px; }
 .models-redesign .running-model { padding-bottom: 20px; }
 .recommendation-card .speed-pair > div { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
-@media (min-width: 768px) {
-}
 .comparison-controls > .select { flex: 1; width: auto; min-width: min(240px, 100%); }
 
 @media (max-width: 900px) {
@@ -5250,12 +4949,6 @@ button.menu__item:disabled { opacity: .5; cursor: default; }
 .subagent-row[data-status='working'] .subagent-row__icon, .subagent-row[data-status='working'] .subagent-row__status { color: var(--st-info-text); }
 .subagent-row[data-status='completed'] .subagent-row__icon { color: var(--st-accent-text); }
 .subagent-row[data-status='failed'] .subagent-row__icon, .subagent-row[data-status='failed'] .subagent-row__status { color: var(--st-danger-text); }
-.context-ring { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.5; }
-.context-ring__track { opacity: 0.25; }
-.context-ring__fill { transition: stroke-dasharray var(--st-t-local) var(--st-ease-enter); }
-.context-ring[data-unknown='true'] .context-ring__track { stroke-dasharray: 3 2; }
-.context-ring[data-level='medium'] { color: var(--st-warn-text); }
-.context-ring[data-level='high'] { color: var(--st-danger-text); }
 .protocol-switch { align-self: flex-start; width: fit-content; max-width: 100%; }
 .tunnel-wizard { display: flex; flex-direction: column; gap: 26px; }
 .tunnel-progress { display: flex; list-style: none; padding: 0; margin: 0; }
@@ -6301,6 +5994,9 @@ textarea {
 .goalbar__text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .goalbar__text > span { color: var(--st-ink-muted); }
 .goalbar__state { color: var(--st-ink-muted); }
+.goalbar:is([data-word], [data-phase='complete']) .goalbar__text { display: flex; gap: 4px; }   /* a long goal is cut, never the word how it stands */
+.goalbar:is([data-word], [data-phase='complete']) .goalbar__text > span { overflow: hidden; text-overflow: ellipsis; }
+.goalbar:is([data-word], [data-phase='complete']) .goalbar__text > .goalbar__state { flex: none; max-width: 65%; }
 .goalbar[data-phase='complete'] .goalbar__state { color: var(--st-accent-text); }
 .goalbar[data-phase='blocked'] .goalbar__state { color: var(--st-warn-text); }
 .goalbar[data-phase="complete"] > svg { color: var(--st-accent-text); }
@@ -6623,7 +6319,7 @@ textarea {
 .tsf__words { grid-column: 2; font-size: var(--st-fs-xs); color: var(--st-ink-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tsf__lane[data-state="waiting"] .tsf__name, .tsf__lane[data-state="pending"] .tsf__name { opacity: .6; }
 @media (prefers-reduced-motion: reduce) { .tsf__prog i { transition: none; } }
-.ts-keep__buttons { display: inline-flex; gap: 8px; }
+.ts-keep__buttons { display: inline-flex; flex-wrap: wrap; gap: 8px; }
 
 /* A neutral, theme-following button for content cards: no green (round 8 follow-up) */
 .st-btn.btn-neutral { background: var(--st-surface); color: var(--st-ink); border: 1px solid var(--st-line); box-shadow: none; }

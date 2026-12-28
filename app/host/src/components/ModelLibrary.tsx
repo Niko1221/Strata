@@ -15,6 +15,7 @@ import { useModelScroll } from '../lib/use-model-scroll';
 import { navigate } from '../lib/router';
 import { go, setSettingsSection } from '../lib/store';
 import { instanceReady } from '../lib/no-model';
+import { plainFailureText } from '../lib/plain-errors';
 import { Btn, Icon, IconBtn, StateMark } from './ui';
 import { ModelLogo } from './ModelLogo';
 import { RetryButton } from './ModelFeedback';
@@ -177,8 +178,9 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
                 </div>
                 {detail && <span className="library-detail">{detail}</span>}
                 {instance?.status === 'ready' && !instanceReady(instance) && <span className="library-detail" role="status">{tr('Waiting for the local model to reconnect.')}</span>}
+                {instance?.held && <span className="library-detail" role="status">{plainFailureText(instance.error).message}</span>}
                 {instance && inUse(instance) && <span className="library-detail">{workNotice(instance)}</span>}
-                {instance?.picturesNote && <span className="library-detail">{tr(instance.picturesNote)}</span>}
+                {[instance?.picturesNote, instance?.unsavedNote].map(note => note && <span key={note} className="library-detail">{tr(note)}</span>)}
             </div>
             <div className="library-row__buttons">
                 {instance && (instance.id !== native.defaultId || remoteChat) && instanceReady(instance) &&

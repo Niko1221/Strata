@@ -304,5 +304,7 @@
   "chatRecovery12": "Couldn’t confirm the model switch",
   "chatRecovery13": "Check the selected model and try again.",
   "chatRecovery14": "Strata can’t write to the chat folder. Check its permissions and copy your unsaved chats.",
-  "chatRecovery15": "The latest changes are only in this window. Copy your unsaved chats while Strata tries again."
+  "chatRecovery15": "The latest changes are only in this window. Copy your unsaved chats while Strata tries again.",
+  "guic14b": "This skill was changed in another window. Copy your words, close this and open the skill again to see the newest version.",
+  "tskStopped1": "Still running at the end of the task, so it was stopped: {0}"
 }

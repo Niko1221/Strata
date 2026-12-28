@@ -70,19 +70,19 @@ export function deriveStages(tools: readonly ToolCall[] | undefined, streaming: 
     if (receipts.length < 3) return null;
     for (const t of receipts) {
       const title = tr(t.verb || autoStageBucket(t.name)?.title || t.name);
-      const state = t.state === 'proposed' ? 'pending' : t.state === 'approved' ? 'pending'
+      const state = t.background ? 'active' : t.unsure ? 'unknown' : t.state === 'proposed' ? 'pending' : t.state === 'approved' ? 'pending'
         : normalizeTodoState(t.state, streaming, stopped);
       items.push({ id: t.id, title: t.target ? title + ' · ' + t.target : title, state,
         durationMs: t.durationMs && t.durationMs >= 500 ? t.durationMs : undefined });
     }
   }
-  const activeIndex = items.findIndex(i => i.state === 'active');
+  const active = items.map(i => i.state === 'active'), activeIndex = planned ? active.indexOf(true) : active.lastIndexOf(true);   // a command in the background runs beside the newest step
   return {
     items, planned, stopped, activeIndex,
     activeTitle: items[activeIndex]?.title ?? null,
     doneCount: items.filter(i => i.state === 'done').length,
     declined: Math.max(items.filter(i => i.state === 'declined').length, receipts.filter(t => t.state === 'denied').length),
-    failed: Math.max(items.filter(i => i.state === 'failed').length, receipts.filter(t => t.state === 'error').length),
+    failed: Math.max(items.filter(i => i.state === 'failed').length, receipts.filter(t => t.state === 'error' && !t.unsure).length),
   };
 }
 

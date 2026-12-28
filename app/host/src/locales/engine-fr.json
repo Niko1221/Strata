@@ -29,9 +29,9 @@
  "et28": "Ce moteur nécessite le pilote NVIDIA {0} ou plus récent. Cet ordinateur a le {1}.",
  "et29": "Certains fichiers de ce moteur sont absents ou modifiés : il ne peut pas démarrer.",
  "et30": "La description de ce moteur est absente ou endommagée : il ne peut pas démarrer.",
- "et31": "Strata n’a pas reconnu de moteur pour cet ordinateur. Le modèle sera téléchargé, mais il risque de ne pas fonctionner tant que le bon moteur n’est pas installé (Réglages → À propos).",
- "et32": "Strata n’a pas reconnu de moteur pour cet ordinateur. Le modèle est téléchargé, mais il ne peut pas fonctionner tant que le bon moteur n’est pas installé. Ouvrez Réglages → À propos.",
- "et33": "Mettez le moteur à jour (Réglages, À propos), puis réessayez.",
+ "et31": "Strata n’a pas reconnu de moteur pour cet ordinateur. Le modèle sera téléchargé, mais il risque de ne pas fonctionner tant que le bon moteur n’est pas installé (Paramètres → À propos).",
+ "et32": "Strata n’a pas reconnu de moteur pour cet ordinateur. Le modèle est téléchargé, mais il ne peut pas fonctionner tant que le bon moteur n’est pas installé. Ouvrez Paramètres → À propos.",
+ "et33": "Mettez le moteur à jour (Paramètres, À propos), puis réessayez.",
  "et34": "Un modèle est en cours d’exécution, rien n’a donc été modifié. Déchargez le modèle dans « Modèles », puis réessayez.",
  "et35": "C’est le moteur utilisé. Passez d’abord à un autre, puis supprimez-le.",
  "et36": "Un programme utilise encore ce moteur : il n’a pas été supprimé. Déchargez vos modèles, puis réessayez.",
@@ -43,9 +43,9 @@
  "et42": "Choisissez un moteur dans la liste.",
  "et43": "Cet ordinateur a déjà un moteur plus récent. La mise à jour bascule dessus ; rien n’est téléchargé.",
  "et44": "{0} fonctionnera avec le moteur {1} dès son prochain démarrage. Vos modèles et réglages restent inchangés. Vous pouvez revenir en arrière à tout moment.",
- "et45": "Votre modèle est téléchargé, mais le moteur pour cet ordinateur n’est pas encore prêt. Ouvrez Réglages > À propos pour l’installer.",
+ "et45": "Votre modèle est téléchargé, mais le moteur pour cet ordinateur n’est pas encore prêt. Ouvrez Paramètres > À propos pour l’installer.",
  "et46": "Le moteur installé est endommagé (un fichier manque ou a été modifié), il n'a donc pas été démarré.",
- "et47": "Ouvrez Réglages, À propos et appuyez sur Mettre à jour le moteur : Strata télécharge une copie saine depuis son flux signé, la vérifie et remplace la copie endommagée. Vos modèles et réglages sont conservés.",
+ "et47": "Ouvrez Paramètres, À propos et appuyez sur Mettre à jour le moteur : Strata télécharge une copie saine depuis son flux signé, la vérifie et remplace la copie endommagée. Vos modèles et réglages sont conservés.",
  "et48": "Le fichier de la table de mots de ce modèle (per_layer_token_embd.weight) est enregistré dans un format que le moteur ne peut pas lire.",
  "et49": "Ouvrez les détails pour voir le format et ceux que le moteur accepte, puis utilisez pour cette table un fichier du modèle dans l'un de ces formats (le fichier officiel convient).",
  "et50": "Par défaut pour la famille",
@@ -94,5 +94,7 @@
  "et93": "Testez les deux moteurs en local avec une consigne fixe. Le moteur sélectionné et vos conversations resteront inchangés.",
  "et94": "La réponse pourra se terminer. Strata attendra que tous les modèles soient déchargés et toutes les requêtes terminées. Le changement expire dans une heure ou à la fermeture de Strata.",
  "et95": "Déchargez les modèles et attendez la fin des tâches en cours.",
- "et96": "Strata n’a pas reconnu de moteur adapté à cet ordinateur. Le modèle sera téléchargé, mais il faudra peut-être installer le bon moteur pour l’exécuter (Modèles → Moteurs)."
+ "et96": "Strata n’a pas reconnu de moteur adapté à cet ordinateur. Le modèle sera téléchargé, mais il faudra peut-être installer le bon moteur pour l’exécuter (Modèles → Moteurs).",
+ "et97": "Le moteur s’est arrêté plusieurs fois, il n’est donc pas redémarré pour l’instant.",
+ "et98": "Déchargez le modèle et chargez-le à nouveau, ou renvoyez votre message dans dix minutes. Si le moteur s’arrête encore, ouvrez les détails pour voir pourquoi."
 }

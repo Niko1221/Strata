@@ -59,5 +59,8 @@
  "sav58": "Exporte esta planilha como CSV. As fórmulas e as demais planilhas não serão incluídas.",
  "sav59": "{0} apenas na prévia",
  "sav60": "Links da web",
- "sav61": "{0} de {1} abertos"
+ "sav61": "{0} de {1} abertos",
+ "savLoop1": "O loop deste chat está em execução noutra janela",
+ "savLoop2": "Abra este chat nessa janela e digite lá /loop stop.",
+ "savLoop3": "Em execução noutra janela"
 }

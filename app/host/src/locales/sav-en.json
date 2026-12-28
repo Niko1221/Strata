@@ -59,5 +59,8 @@
  "sav58": "Export this sheet as CSV. Formulas and other sheets won’t be included.",
  "sav59": "{0} preview only",
  "sav60": "Web links",
- "sav61": "{0} of {1} opened"
+ "sav61": "{0} of {1} opened",
+ "savLoop1": "The loop of this chat runs in another window",
+ "savLoop2": "Open this chat in that window and type /loop stop there.",
+ "savLoop3": "Running in another window"
 }

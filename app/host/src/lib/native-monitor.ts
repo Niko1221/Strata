@@ -181,6 +181,7 @@ export function nativeMonitorData(native: NativeState, inventory: Hardware | nul
   const promptMs = tokenTotal('prompt_ms'), decodeMs = tokenTotal('decode_ms');
   return {
     phase, phaseLabel: selected?.status === 'unloading' ? 'Unloading model'
+      : selected?.held ? 'The engine stopped several times, so it is not started again for now.'
       : selected?.status === 'ready' && selected.phase === 'unavailable' ? 'Waiting for engine telemetry…'
       : phase === 'error' && selected?.error ? selected.error
       : phaseLabel[phase],

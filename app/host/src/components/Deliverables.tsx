@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { currentLanguage, tr } from '../lib/i18n';
-import { deliveryFolder, dirOf, fileAction, fileSize, fileTypeLabel, previewOf, rawUrlOf, rootOf, type ActivityGroup, type Deliverable } from '../lib/deliverables';
+import { deliveryFolder, dirOf, fileAction, fileParts, fileSize, fileTypeLabel, previewOf, rawUrlOf, rootOf, type ActivityGroup, type Deliverable } from '../lib/deliverables';
 import { useChatFolder } from '../lib/chat-folder';
 import type { PreviewArtifact } from '../lib/artifacts';
 import { browserTabId, useBrowserView } from '../lib/browser-view';
@@ -48,6 +48,10 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
   };
   const openInApp = () => void run(() => fileAction.open(sessionId, file.path, 'app'), 'The file was not opened');
   const dir = dirOf(file.path);
+  if (file.status === 'deleted') return <div className="fcard" data-kind={file.kind}>
+    <span className="fcard__type">{fileTypeLabel(file)}</span>
+    <span className="fcard__name"><strong title={file.path}>{file.name}</strong><span>{dir ? <><em className="fcard__dir">{dir}</em> · </> : null}{tr('File deleted')}</span></span>
+  </div>;
   return <div className="fcard" data-kind={file.kind} data-selected={selected || undefined} aria-busy={!!pending}>
     <span className="fcard__type">{fileTypeLabel(file)}</span>
     <span className="fcard__name"><button type="button" className="fcard__link" aria-disabled={!!pending} title={file.path} aria-label={tr("Open {0}", [file.name])} onClick={openInApp}><strong>{file.name}</strong></button><span>{dir ? <><em className="fcard__dir">{dir}</em> · </> : null}{fileSize(file.size)}{file.lines !== null && (file.added || file.removed) ? <> · <Plusminus added={file.added} removed={file.removed}/></> : null}</span></span>
@@ -83,6 +87,13 @@ export function EditedFiles({ files, sessionId, onPreview }: { files: Deliverabl
   </div>;
 }
 
+/** The files under a finished answer. */
+export function ResultFiles({ files, answer, sessionId, onPreview }: { files: Deliverable[]; answer: string; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
+  return <div className="deliverables">{fileParts(files).map(part => part.compact
+    ? <FilesSummary key={part.files[0].status} files={part.files} answer={answer} sessionId={sessionId} onPreview={onPreview}/>
+    : part.files.map(f => <FileCard key={f.path} file={f} sessionId={sessionId} onPreview={onPreview}/>))}</div>;
+}
+
 /**
  * A run that made many files (379 after one stopped agent run) as one compact block instead of a card per file: where the result was delivered, the folder the
  * chat works in, and the count ("379 files") that opens the full list. The list is closed by default, scrolls inside the block, and every row is a button.
@@ -98,19 +109,20 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
     return words.every(word => full.includes(word));
   });
   const delivery = useMemo(() => deliveryFolder(files, answer), [files, answer]);
+  const deleted = files[0]?.status === 'deleted';   // a list of deleted files was delivered nowhere
   const rootPath = folder?.path ?? rootOf(files[0]), rootName = folder?.name ?? (rootPath.split(/[\\/]/).filter(Boolean).at(-1) ?? '');
   const added = files.reduce((n, f) => n + f.added, 0), removed = files.reduce((n, f) => n + f.removed, 0);
   const openFolder = (path: string) => void fileAction.open(sessionId, path, 'app').catch(err => problem('The folder was not opened', err));
   const places: { key: string; label: string; name: string; full: string; open: string }[] = [];
   if (delivery) places.push({ key: 'delivered', label: 'Delivered to', name: delivery, full: rootPath ? `${rootPath}/${delivery}` : delivery, open: delivery });
-  if (rootPath) places.push({ key: 'working', label: delivery ? 'Working folder' : 'Delivered to', name: rootName, full: rootPath, open: rootPath });
+  if (rootPath && !deleted) places.push({ key: 'working', label: delivery ? 'Working folder' : 'Delivered to', name: rootName, full: rootPath, open: rootPath });
   return <section ref={list.root} className="fsum" aria-label={tr("Files")}>
     {places.length ? <ul className="fsum__places">{places.map(p => <li key={p.key}>
       <Icon name="folder" size={16}/><span className="fsum__label">{tr(p.label)}</span><button type="button" className="fsum__name fsum__link" title={p.full} aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{p.name}</button>
       <button type="button" className="fsum__open" aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{tr("Open")}</button>
     </li>)}</ul> : null}
     <button type="button" className="fsum__toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(v => !v)}>
-      <Icon name="chevron" size={14} className="fsum__chev"/><span>{tr('{0} files', [files.length.toLocaleString()])}</span>{added || removed ? <Plusminus added={added} removed={removed}/> : null}
+      <Icon name="chevron" size={14} className="fsum__chev"/><span>{tr(deleted ? '{0} files deleted' : '{0} files', [files.length.toLocaleString()])}</span>{added || removed ? <Plusminus added={added} removed={removed}/> : null}
     </button>
     {open ? <ul className="fsum__list" id={id}>
       {files.length >= 8 && <li className="fsum__search">
@@ -122,13 +134,13 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
       </li>}
       {!matches.length && <li className="preview-state" role="status"><Icon name="search" size={22}/>{tr('No matching files')}</li>}
       {matches.slice(0, list.end).map(f => { const dir = dirOf(f.path); return <li key={f.path}>
-        <button type="button" className="fsum__file" data-list-item title={f.path} aria-busy={pending === f.path} onClick={() => {
+        <button type="button" className="fsum__file" data-list-item title={f.path} disabled={f.status === 'deleted'} aria-busy={pending === f.path} onClick={() => {
           if (pending === f.path) return;
           setPending(f.path);
           void showOf(f, sessionId, onPreview, f.kind).finally(() => setPending(path => path === f.path ? null : path));
         }}>
           <span className="fsum__type">{pending === f.path ? <Icon name="refresh" size={14}/> : fileTypeLabel(f)}</span>
-          <span className="fsum__fname">{f.name}</span>{dir ? <span className="fsum__dir">{dir}</span> : null}<span className="fsum__size">{fileSize(f.size)}</span>
+          <span className="fsum__fname">{f.name}</span>{dir ? <span className="fsum__dir">{dir}</span> : null}<span className="fsum__size">{f.status === 'deleted' ? tr('File deleted') : fileSize(f.size)}</span>
         </button>
       </li>; })}
       {matches.length > list.end && <li>{list.more(matches.length)}</li>}
@@ -174,8 +186,8 @@ export function polishEnglishActivity(text: string, uniqueFileCount = 0): string
 
 /** Compact live strip of files created or updated while a multi-step turn is still running, so the person can preview immediately. */
 export function WorkingFiles({ files, sessionId, onPreview }: { files: Deliverable[]; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
-  if (!files.length) return null;
-  const recent = [...files].sort((a, b) => (b.order ?? 0) - (a.order ?? 0)).slice(0, 3);
+  const recent = files.filter(f => f.status !== 'deleted').sort((a, b) => (b.order ?? 0) - (a.order ?? 0)).slice(0, 3);
+  if (!recent.length) return null;
   return (
     <div className="working-files" role="region" aria-label={tr("Files")}>
       {recent.map(f => (
