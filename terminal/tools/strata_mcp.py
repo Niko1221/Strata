@@ -1125,7 +1125,15 @@ class Strata:
         if qwen4_family.is_gguf_build(build):
             gfiles = qwen4_family.gguf_files(build)
             S = self.setup_module()
-            left = sum(S.qwen4_gguf_bytes(r, build) for r in ("shard1", qwen4_family.gguf_ple_role(build, ple), "mmproj") if not (folder / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
+            left = 0
+            for r in ("shard1", qwen4_family.gguf_ple_role(build, ple), "mmproj"):
+                fname = gfiles[r][0].rsplit("/", 1)[-1]
+                exp = S.qwen4_gguf_bytes(r, build)
+                p = folder / fname
+                part = folder / (fname + ".part")
+                if p.is_file():
+                    continue
+                left += max(0, exp - (part.stat().st_size if part.is_file() else 0))
             mtp = str(mtp_mode).lower() != "off" and not (str(mtp_mode).lower() == "auto" and not qwen4_fit.mtp_auto_on(None if pc["unified"] else pc["vram_gib"], pc["unified"], build, pc["card_name"]))
             if mtp and not (folder / qwen4_family.gguf_mtp_rt_name(build) / "dense.bin").is_file():
                 left += qwen4_fit.gguf_mtp_fetch_bytes(build)
@@ -1133,7 +1141,14 @@ class Strata:
         names = qwen4_fit.strata_install_names(build, backend=pc["backend"], vram_gib=pc["vram_gib"], ram_gib=pc["ram_gib"], unified=pc["unified"], ctx=qwen4_family.DEFAULT_CONTEXT, ple=ple,
                                                vision=vision, mtp_mode=mtp_mode, loop=loop, card_name=pc["card_name"])
         have = qwen4_family.local_files(folder)
-        return round(sum(qwen4_family.size_of(n) / 1e9 for n in names if n not in have), 1)
+        left_b = 0
+        for n in names:
+            if n in have:
+                continue
+            exp = qwen4_family.size_of(n)
+            part = folder / (n + ".part")
+            left_b += max(0, exp - (part.stat().st_size if part.is_file() else 0))
+        return round(left_b / 1e9, 1)
 
     def qwen4_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, loop: bool = False, kv: str | None = None) -> dict | None:
         """Where Qwen4-35B-A3B `build` lives on this PC (strata_control/qwen4_fit.py): whole on the card, card + RAM, one memory pool, or too little memory; which PLE table (Q4 / Q8) the rule picks,
@@ -4095,45 +4110,64 @@ class Tools:
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)
+        def _rem_gb(folder_p: Path, names, size_fn, have_map) -> float:
+            """Remaining GB to download into `folder_p`, subtracting completed files AND `.part` files (#12131)."""
+            rem_b = 0
+            for n in names:
+                if n in have_map:
+                    continue
+                exp = int(size_fn(n) or 0)
+                part_p = folder_p / (n + ".part")
+                try:
+                    part_sz = part_p.stat().st_size if part_p.is_file() else 0
+                except OSError:
+                    part_sz = 0
+                rem_b += max(0, exp - part_sz)
+            return round(rem_b / 1e9, 1)
+
         if md.get("hy4") and md.get("gguf"):                    # AngelSlim Hy4.1-Flash GGUF: deduplicated Shard 2 + Shard 1 + companions in <models>/hy4-flash
             from strata_control import hy4_gguf
             hy4_dir = next((d / hy4_gguf.FAMILY for d in (target / "models", target / "Models") if (d / hy4_gguf.FAMILY).is_dir()), target / "models" / hy4_gguf.FAMILY)
             have_files = hy4_gguf.local_files(hy4_dir, model)
             dfly_req = drafter not in ("off", "mtp") and mtp != "off"
-            md = {**md, "download_gb": 0.0 if gguf_dir else round(sum((hy4_gguf.size_of(n) or 0) / 1e9 for n in hy4_gguf.files_of(model, vision != "no", dfly=dfly_req) if n not in have_files), 1)}
+            md = {**md, "download_gb": 0.0 if gguf_dir else _rem_gb(hy4_dir, hy4_gguf.files_of(model, vision != "no", dfly=dfly_req), hy4_gguf.size_of, have_files)}
         elif md.get("hy4"):                                     # Hy4-Flash: the files are in <models>/hy4-flash (the build, the shared Engram shard); the disk need is what is not there yet
             from strata_control import hy4_family
             hy4_dir = next((d / hy4_family.FAMILY for d in (target / "models", target / "Models") if (d / hy4_family.FAMILY).is_dir()), target / "models" / hy4_family.FAMILY)
             have_files = hy4_family.local_files(hy4_dir)
-            md = {**md, "download_gb": round(sum(hy4_family.size_of(n) / 1e9 for n in hy4_family.files_of(model, vision != "no") if n not in have_files), 1)}
+            md = {**md, "download_gb": _rem_gb(hy4_dir, hy4_family.files_of(model, vision != "no"), hy4_family.size_of, have_files)}
         elif md.get("glimmer"):
             from strata_control import glimmer_family
             if gguf_dir:
                 md = {**md, "download_gb": 0.0}
             else:
-                have_files = glimmer_family.local_files(target / "models" / glimmer_family.FAMILY)
-                md = {**md, "download_gb": round(sum((glimmer_family.size_of(n) or 0) / 1e9 for n in glimmer_family.files_of(model, vision != "no", mtp != "off") if n not in have_files), 1)}
+                glim_dir = next((d / glimmer_family.FAMILY for d in (target / "models", target / "Models") if (d / glimmer_family.FAMILY).is_dir()), target / "models" / glimmer_family.FAMILY)
+                have_files = glimmer_family.local_files(glim_dir)
+                md = {**md, "download_gb": _rem_gb(glim_dir, glimmer_family.files_of(model, vision != "no", mtp != "off"), glimmer_family.size_of, have_files)}
         elif md.get("dsv41"):                                   # DeepSeek-V4.1-Flash-1214: 5 shards + Engram IQ4_NL + DSpark-3 + optional Vision in <models>/deepseek41
             from strata_control import dsv41_family
             if gguf_dir:
                 md = {**md, "download_gb": 0.0}
             else:
-                have_files = dsv41_family.local_files(target / "models" / dsv41_family.FAMILY)
-                md = {**md, "download_gb": round(sum((dsv41_family.size_of(n) or 0) / 1e9 for n in dsv41_family.files_of(model, vision=vision != "no", dspark=mtp != "off", engram="iq4_nl") if n not in have_files), 1)}
+                dsv_dir = next((d / dsv41_family.FAMILY for d in (target / "models", target / "Models") if (d / dsv41_family.FAMILY).is_dir()), target / "models" / dsv41_family.FAMILY)
+                have_files = dsv41_family.local_files(dsv_dir)
+                md = {**md, "download_gb": _rem_gb(dsv_dir, dsv41_family.files_of(model, vision=vision != "no", dspark=mtp != "off", engram="iq4_nl"), dsv41_family.size_of, have_files)}
         elif md.get("nemochonk"):                               # NemoChonk-Nano-95B-A7B: the files in <models>/nemochonk-nano-95b-a7b (the pack, Vision, DMTP5, tokenizer/); the disk need is what is not there yet
             from strata_control import nemochonk_family
             if gguf_dir:
                 md = {**md, "download_gb": 0.0}
             else:
-                have_files = nemochonk_family.local_files(target / "models" / nemochonk_family.FAMILY)
-                md = {**md, "download_gb": round(sum(nemochonk_family.size_of(n) / 1e9 for n in nemochonk_family.files_of(model, vision != "no", mtp == "on") if n not in have_files), 1)}
+                nemo_dir = next((d / nemochonk_family.FAMILY for d in (target / "models", target / "Models") if (d / nemochonk_family.FAMILY).is_dir()), target / "models" / nemochonk_family.FAMILY)
+                have_files = nemochonk_family.local_files(nemo_dir)
+                md = {**md, "download_gb": _rem_gb(nemo_dir, nemochonk_family.files_of(model, vision != "no", mtp == "on"), nemochonk_family.size_of, have_files)}
         elif md.get("ling32"):                                  # Ling-3.2-Air: the one file in <models>/ling-3.2-air; the disk need is what is not there yet
             from strata_control import ling32_family
             if gguf_dir:
                 md = {**md, "download_gb": 0.0}
             else:
-                have_files = ling32_family.local_files(target / "models" / ling32_family.FAMILY)
-                md = {**md, "download_gb": round(sum(ling32_family.size_of(n) / 1e9 for n in ling32_family.files_of(vision=vision != "no") if n not in have_files), 1)}
+                ling_dir = next((d / ling32_family.FAMILY for d in (target / "models", target / "Models") if (d / ling32_family.FAMILY).is_dir()), target / "models" / ling32_family.FAMILY)
+                have_files = ling32_family.local_files(ling_dir)
+                md = {**md, "download_gb": _rem_gb(ling_dir, ling32_family.files_of(vision=vision != "no"), ling32_family.size_of, have_files)}
         elif md.get("qwen4"):                                   # Qwen4-35B-A3B: the files in <models>/qwen4-35b-a3b (build, PLE table, Loop, Vision, MTP); the disk need is what is not there yet
             from strata_control import qwen4_family
             loop = "off" if loop == "on" and not qwen4_family.loop_ready(model, backend) else loop       # Loop is coming for this build and backend: on counts as off (no download, no flag)
@@ -4152,7 +4186,7 @@ class Tools:
             else:
                 ink_dir = next((d / inkling_family.FAMILY for d in (target / "models", target / "Models") if (d / inkling_family.FAMILY).is_dir()), target / "models" / inkling_family.FAMILY)
                 have_files = inkling_family.local_files(ink_dir)
-                md = {**md, "download_gb": round(sum(inkling_family.size_of(n) / 1e9 for n in inkling_family.files_of(model, vision != "no", drafter=True) if n not in have_files), 1)}
+                md = {**md, "download_gb": _rem_gb(ink_dir, inkling_family.files_of(model, vision != "no", drafter=True), inkling_family.size_of, have_files)}
         # the models folder that already holds this build's files when it is not <data>/models: setup takes it as --models-dir, so nothing is fetched twice (every family: one rule, `models_base`)
         found_base, found_rem = (None, None)
         if not gguf_dir:

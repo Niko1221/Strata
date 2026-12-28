@@ -105,6 +105,46 @@ def host_of(url: str) -> str:
         return url
 
 
+_HTML_EXTS = (".html", ".htm", ".xhtml")
+_HTML_SNIFF = (b"<!doctype html", b"<html", b"<head", b"<!doctype")
+
+
+def is_html_challenge(headers, first_bytes: bytes = b"", url: str = "") -> bool:
+    """True when an HTTP response for a non-HTML file is actually an HTML error/challenge/captive-portal page
+    (e.g. a proxy block page, CDN login interstitial, or mirror 200 HTML page)."""
+    path = urllib.parse.urlsplit(url).path.lower() if url else ""
+    if path.endswith(_HTML_EXTS):
+        return False
+    ct = ""
+    if headers is not None:
+        try:
+            ct = str(headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        except Exception:                                        # noqa: BLE001
+            ct = ""
+    if ct in ("text/html", "application/xhtml+xml"):
+        return True
+    if first_bytes:
+        head = first_bytes.lstrip(b"\xef\xbb\xbf \t\r\n")[:64].lower()
+        if any(head.startswith(prefix) for prefix in _HTML_SNIFF):
+            return True
+    return False
+
+
+def redirect_to_failed_host(newurl: str, oldurl: str, memory: "HostMemory | None" = None) -> bool:
+    """True when `newurl` redirects onto a DIFFERENT host that already failed recently in `memory`
+    (prevents mirrors from silently redirecting back to a blocked/unreachable primary host)."""
+    try:
+        old_netloc = (urllib.parse.urlsplit(str(oldurl)).netloc or "").lower()
+        new_netloc = (urllib.parse.urlsplit(str(newurl)).netloc or "").lower()
+    except ValueError:
+        return False
+    if not new_netloc or new_netloc == old_netloc:
+        return False
+    mem = HOSTS if memory is None else memory
+    new_host = host_of(newurl)
+    return mem.failed_recently(new_netloc) or (bool(new_host) and mem.failed_recently(new_host))
+
+
 # ------------------------------------------------------------------------------------------------ what went wrong
 
 def kind(exc: BaseException | None) -> str:
@@ -594,10 +634,25 @@ def _handlers(stall: float):
     return Http, Https
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects onto a different host that is already known-unreachable in HOSTS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if redirect_to_failed_host(newurl, req.full_url):
+            raise urllib.error.URLError(TimeoutError(f"redirected to unreachable host {host_of(newurl)}"))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def build_opener(*handlers, stall: float | None = None) -> urllib.request.OpenerDirector:
     """urllib.request.build_opener with the bounded connection classes. `timeout` given to .open() is the connection-phase limit."""
     http_h, https_h = _handlers(STALL_S if stall is None else stall)
-    return urllib.request.build_opener(http_h, https_h, *handlers)
+    has_redirect = any(
+        isinstance(h, urllib.request.HTTPRedirectHandler)
+        or (isinstance(h, type) and issubclass(h, urllib.request.HTTPRedirectHandler))
+        for h in handlers
+    )
+    extra = handlers if has_redirect else (_SafeRedirectHandler, *handlers)
+    return urllib.request.build_opener(http_h, https_h, *extra)
 
 
 _OPENER: urllib.request.OpenerDirector | None = None

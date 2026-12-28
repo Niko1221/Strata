@@ -31,13 +31,25 @@ import json
 import os
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Callable
 
-CHOICES = ("auto", "huggingface", "modelscope")
+CHOICES = ("auto", "huggingface", "modelscope", "hf-mirror")
 FILE_NAME = "download-source.json"
 KEY = "download_source"
+HF_MIRROR_DEFAULT = "https://hf-mirror.com"
+
+UPDATE_CHOICES = ("auto", "official", "mirror", "custom")
+KEY_UPDATE_SOURCE = "update_source"
+KEY_UPDATE_FEED_URL = "update_feed_url"
+KEY_UPDATE_MIRROR_BASE = "update_mirror_base"
+ENV_UPDATE_FEED = "STRATA_UPDATE_FEED"
+ENV_UPDATE_MIRROR = "STRATA_UPDATE_MIRROR"
+ENV_UPDATE_SOURCE = "STRATA_UPDATE_SOURCE"
+
+_ALIASES = {"ms": "modelscope", "hf": "huggingface", "hf_mirror": "hf-mirror", "hfmirror": "hf-mirror"}
 
 PROBE_CONNS = 4                 # ranges read side by side (a cold range on Hugging Face's CDN is slow on one connection and fast on several)
 PROBE_BYTES = 8 << 20           # bytes asked of each
@@ -56,35 +68,53 @@ def settings_path(home: "str | os.PathLike[str]") -> Path:
     return Path(home) / FILE_NAME
 
 
+def read_config(home: "str | os.PathLike[str] | None") -> dict:
+    """Read `download-source.json` as a dict, or {} when absent/unreadable/corrupt."""
+    if not home:
+        return {}
+    try:
+        raw = json.loads(settings_path(home).read_text(encoding="utf-8"))
+        return dict(raw) if isinstance(raw, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _write_config(home: "str | os.PathLike[str]", data: dict) -> Path:
+    path = settings_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
 def saved(home: "str | os.PathLike[str] | None") -> str | None:
     """The saved choice, or None (nothing saved, unreadable, or not one of CHOICES)."""
     if not home:
         return None
     try:
-        value = str(json.loads(settings_path(home).read_text(encoding="utf-8")).get(KEY, "")).strip().lower()
+        value = str(read_config(home).get(KEY, "")).strip().lower()
     except (OSError, ValueError, AttributeError):
         return None
+    value = _ALIASES.get(value, value)
     return value if value in CHOICES else None
 
 
 def save(home: "str | os.PathLike[str]", value: str) -> Path:
-    """Write the choice (atomically); ValueError for a word that is not one of CHOICES."""
+    """Write the choice (atomically), preserving any update mirror settings; ValueError for a word that is not one of CHOICES."""
     word = str(value).strip().lower()
-    word = {"ms": "modelscope", "hf": "huggingface"}.get(word, word)
+    word = _ALIASES.get(word, word)
     if word not in CHOICES:
         raise ValueError(f"download source must be one of {', '.join(CHOICES)}, not {value!r}")
-    path = settings_path(home)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({KEY: word}), encoding="utf-8")
-    os.replace(tmp, path)
-    return path
+    data = read_config(home)
+    data[KEY] = word
+    return _write_config(home, data)
 
 
 def effective(asked: str | None, home: "str | os.PathLike[str] | None") -> tuple[str, str]:
     """(choice, where it came from): this run's word (``--source`` / STRATA_SOURCE) first, then the saved setting, then ``auto``."""
     word = (asked or "").strip().lower()
-    word = {"ms": "modelscope", "hf": "huggingface"}.get(word, word)
+    word = _ALIASES.get(word, word)
     if word in CHOICES and word != "auto":
         return word, "this run's --source"
     if word == "auto":                                  # an explicit "auto" is a choice too: it beats a saved one
@@ -93,6 +123,196 @@ def effective(asked: str | None, home: "str | os.PathLike[str] | None") -> tuple
     if kept:
         return kept, "the Download source setting"
     return "auto", "the default"
+
+
+def saved_update(home: "str | os.PathLike[str] | None") -> dict:
+    """Persisted update mirror settings from `download-source.json` (accepts both `update_feed_url` and the desktop app's `update_feed` key)."""
+    data = read_config(home)
+    src = str(data.get(KEY_UPDATE_SOURCE) or "").strip().lower()
+    if src not in UPDATE_CHOICES:
+        src = "auto"
+    feed_url = str(data.get(KEY_UPDATE_FEED_URL) or data.get("update_feed") or "").strip()
+    mirror_base = str(data.get(KEY_UPDATE_MIRROR_BASE) or "").strip()
+    return {
+        KEY_UPDATE_SOURCE: src,
+        KEY_UPDATE_FEED_URL: feed_url,
+        KEY_UPDATE_MIRROR_BASE: mirror_base,
+    }
+
+
+def save_update(home: "str | os.PathLike[str]", *, update_source: str | None = None,
+                update_feed_url: str | None = None, update_mirror_base: str | None = None) -> Path:
+    """Persist update source/mirror settings in `download-source.json` alongside `download_source`."""
+    data = read_config(home)
+    if update_source is not None:
+        word = str(update_source).strip().lower()
+        if word not in UPDATE_CHOICES:
+            raise ValueError(f"update source must be one of {', '.join(UPDATE_CHOICES)}, not {update_source!r}")
+        data[KEY_UPDATE_SOURCE] = word
+    if update_feed_url is not None:
+        val = str(update_feed_url).strip()
+        if val:
+            data[KEY_UPDATE_FEED_URL] = val
+        else:
+            data.pop(KEY_UPDATE_FEED_URL, None)
+    if update_mirror_base is not None:
+        val = str(update_mirror_base).strip()
+        if val:
+            data[KEY_UPDATE_MIRROR_BASE] = val
+        else:
+            data.pop(KEY_UPDATE_MIRROR_BASE, None)
+    return _write_config(home, data)
+
+
+def _split_mirrors(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    for part in str(raw).replace(";", ",").split(","):
+        item = part.strip()
+        if item and item not in out:
+            out.append(item)
+    return out
+
+
+def update_mirror_bases(home: "str | os.PathLike[str] | None" = None, *, env: dict | None = None,
+                        extra: str | tuple[str, ...] | list[str] | None = None) -> tuple[str, ...]:
+    """Configured update mirror base URLs: explicit `extra`, `STRATA_UPDATE_MIRROR` env, then saved `update_mirror_base`."""
+    e = os.environ if env is None else env
+    out: list[str] = []
+    if isinstance(extra, str):
+        out.extend(_split_mirrors(extra))
+    elif extra:
+        for item in extra:
+            out.extend(_split_mirrors(str(item)))
+    for item in _split_mirrors(e.get(ENV_UPDATE_MIRROR)):
+        if item not in out:
+            out.append(item)
+    cfg = saved_update(default_home(e) if home is None else home)
+    for item in _split_mirrors(cfg.get(KEY_UPDATE_MIRROR_BASE)):
+        if item not in out:
+            out.append(item)
+    return tuple(out)
+
+
+def rewrite_update_url(url: str, mirror_base: str) -> str | None:
+    """Rewrite a GitHub Releases / update feed or asset URL through `mirror_base`.
+    Supports:
+    - template placeholders: `{url}` (full URL) or `{file}` (asset basename)
+    - GitHub proxy prefixes (e.g. `https://ghproxy.example/` or `.../proxy` -> `<base>/<url>`)
+    - release-directory mirrors (e.g. `https://mirror.example.com/strata/` -> `<base>/<filename>`)
+    Returns None when `mirror_base` is empty or invalid."""
+    base = (mirror_base or "").strip()
+    if not base or not isinstance(url, str) or not url:
+        return None
+    parsed_u = urllib.parse.urlparse(url)
+    if parsed_u.scheme not in ("http", "https"):
+        return None
+    filename = parsed_u.path.rsplit("/", 1)[-1]
+    if "{url}" in base:
+        cand = base.replace("{url}", url)
+    elif "{file}" in base:
+        cand = base.replace("{file}", filename) if filename else ""
+    else:
+        parsed_b = urllib.parse.urlparse(base)
+        if parsed_b.scheme not in ("http", "https"):
+            return None
+        host_l = (parsed_b.hostname or "").lower()
+        path_r = parsed_b.path.rstrip("/").lower()
+        is_prefix_proxy = (
+            path_r.endswith(("/proxy", "/ghproxy", "/gh-proxy", "/gh"))
+            or any(tok in host_l for tok in ("ghproxy", "gh-proxy", "gitproxy"))
+        )
+        if is_prefix_proxy:
+            cand = base.rstrip("/") + "/" + url
+        elif filename:
+            cand = base.rstrip("/") + "/" + filename
+        else:
+            return None
+    if not cand or cand == url:
+        return None
+    p = urllib.parse.urlparse(cand)
+    return cand if p.scheme in ("http", "https") and p.netloc else None
+
+
+def _is_remote_http(url: str) -> bool:
+    try:
+        p = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if p.scheme not in ("http", "https"):
+        return False
+    host = (p.hostname or "").lower()
+    return bool(host) and host not in ("localhost", "127.0.0.1", "::1")
+
+
+def update_feed_plan(official_feed: str, home: "str | os.PathLike[str] | None" = None, *,
+                     feed_override: str | None = None, mirror_override: str | None = None,
+                     remembered: str | None = None, env: dict | None = None) -> tuple[str, tuple[str, ...]]:
+    """Resolve `(primary_feed, mirror_feeds)` honoring CLI overrides, `STRATA_UPDATE_FEED`/`STRATA_UPDATE_MIRROR`,
+    and `download-source.json` (`update_source`: auto | official | mirror | custom, `update_feed_url`, `update_mirror_base`)."""
+    e = os.environ if env is None else env
+    h = default_home(e) if home is None else home
+    cfg = saved_update(h)
+    env_feed = (e.get(ENV_UPDATE_FEED) or "").strip()
+    env_src = (e.get(ENV_UPDATE_SOURCE) or "").strip().lower()
+    update_src = env_src if env_src in UPDATE_CHOICES else cfg[KEY_UPDATE_SOURCE]
+    explicit_mirrors = _split_mirrors(mirror_override) + _split_mirrors(e.get(ENV_UPDATE_MIRROR))
+    all_bases = update_mirror_bases(h, env=e, extra=mirror_override)
+
+    def _rewritten(target_url: str, bases: tuple[str, ...] | list[str]) -> list[str]:
+        out: list[str] = []
+        for b in bases:
+            rw = rewrite_update_url(target_url, b)
+            if rw and rw != target_url and rw not in out:
+                out.append(rw)
+        return out
+
+    # Explicit --feed or STRATA_UPDATE_FEED always sets primary.
+    direct = (feed_override or "").strip() or env_feed
+    if direct:
+        bases_for_direct = explicit_mirrors if not _is_remote_http(direct) else list(all_bases)
+        mirrors = _rewritten(direct, bases_for_direct)
+        if _is_remote_http(direct) and official_feed and direct != official_feed and update_src != "official":
+            # Only append official fallback when mirror bases are configured or direct is an update mirror
+            if explicit_mirrors or direct in _rewritten(official_feed, all_bases):
+                if official_feed not in mirrors:
+                    mirrors.append(official_feed)
+        return direct, tuple(m for m in mirrors if m != direct)
+
+    if update_src == "official":
+        mirrors = _rewritten(official_feed, explicit_mirrors)
+        return official_feed, tuple(mirrors)
+
+    if update_src == "custom":
+        primary = cfg[KEY_UPDATE_FEED_URL] or remembered or official_feed
+        mirrors = _rewritten(official_feed, all_bases)
+        if _is_remote_http(primary) and official_feed and primary != official_feed and official_feed not in mirrors:
+            mirrors.append(official_feed)
+        return primary, tuple(m for m in mirrors if m != primary)
+
+    if update_src == "mirror":
+        cands: list[str] = []
+        for u in _rewritten(official_feed, all_bases):
+            if u not in cands:
+                cands.append(u)
+        if cfg[KEY_UPDATE_FEED_URL] and cfg[KEY_UPDATE_FEED_URL] not in cands:
+            cands.append(cfg[KEY_UPDATE_FEED_URL])
+        if cands:
+            primary = cands[0]
+            mirrors = [u for u in cands[1:] if u != primary]
+            if official_feed and official_feed != primary and official_feed not in mirrors:
+                mirrors.append(official_feed)
+            return primary, tuple(mirrors)
+        primary = remembered or official_feed
+        return primary, ()
+
+    # "auto": official (or saved custom/remembered feed) first, configured mirrors as automatic failover
+    primary = cfg[KEY_UPDATE_FEED_URL] or remembered or official_feed
+    mirrors = _rewritten(official_feed, all_bases)
+    if _is_remote_http(primary) and official_feed and primary != official_feed and official_feed not in mirrors:
+        mirrors.append(official_feed)
+    return primary, tuple(m for m in mirrors if m != primary)
 
 
 def measure(url: str, size: int | None, opener: Callable, *, conns: int = PROBE_CONNS, per: int = PROBE_BYTES, cap: float = PROBE_CAP_S,
@@ -307,11 +527,13 @@ def _match_hf_resolve(url: str, hf_ep: str):
 
 
 def picture_urls(urls: list[str], *, ms_repo_override: str | None = None, env: dict | None = None) -> list[str]:
-    """Apply HF_ENDPOINT rehosting and, when Download source is ModelScope, prepend verified modelscope.cn mirrors with HF fallback."""
+    """Apply HF_ENDPOINT / hf-mirror rehosting and, when Download source is ModelScope, prepend verified modelscope.cn mirrors with HF fallback."""
     e = os.environ if env is None else env
+    choice, _ = effective(e.get("STRATA_SOURCE") or e.get("STRATA_DOWNLOAD_SOURCE"), default_home(e))
     hf_ep = (e.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    if not hf_ep and choice == "hf-mirror":
+        hf_ep = HF_MIRROR_DEFAULT
     ms_ep = (e.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or _MS_DEFAULT
-    choice, _ = effective(e.get("STRATA_SOURCE"), default_home(e))
     want_ms = choice == "modelscope"
     ms_list: list[str] = []
     rest: list[str] = []
@@ -326,4 +548,6 @@ def picture_urls(urls: list[str], *, ms_repo_override: str | None = None, env: d
         rehosted = (hf_ep + u[len(_HF_DEFAULT):]) if (hf_ep and isinstance(u, str) and u.startswith(_HF_DEFAULT + "/")) else u
         if rehosted not in rest:
             rest.append(rehosted)
+        if choice == "hf-mirror" and isinstance(u, str) and u.startswith(_HF_DEFAULT + "/") and u not in rest:
+            rest.append(u)
     return ms_list + [u for u in rest if u not in ms_list]

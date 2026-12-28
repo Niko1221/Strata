@@ -35,6 +35,7 @@ from pathlib import Path
 #: one-line installers use). Only a feed signed with a key in update_keys.json (or STRATA_UPDATE_TRUSTED_KEYS) is accepted.
 DEFAULT_FEED = "https://github.com/Niko1221/Strata/releases/latest/download/strata-feed.json"
 ENV_FEED = "STRATA_UPDATE_FEED"
+ENV_MIRROR = "STRATA_UPDATE_MIRROR"
 
 ENV_APP_VERSION = "STRATA_APP_VERSION"
 ENV_AFTER_CONTROL_UPDATE = "STRATA_AFTER_CONTROL_UPDATE"
@@ -49,6 +50,7 @@ def default_feed() -> str:
 
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--feed", default=None, help=f"where the signed update feed is (URL or folder). Default: ${ENV_FEED}, the feed used last, or the project's")
+    p.add_argument("--mirror", default=None, help=f"mirror base URL(s) for the update feed and archives (default: ${ENV_MIRROR} or download-source.json)")
     p.add_argument("--components-dir", default=None, help="the component folder (default: the per-user one, or STRATA_COMPONENTS_DIR)")
     p.add_argument("--backend", default=None, help="choose an engine family instead of detecting this PC's GPU")
     p.add_argument("--wait", type=float, default=None, metavar="SECONDS",
@@ -146,16 +148,30 @@ def _emit_factory(a, lines: list):
     return emit
 
 
-def _feed_source(a, root: Path) -> str:
+def feed_plan(a, root: Path, *, home=None, env=None) -> tuple[str, tuple[str, ...]]:
+    """Resolve `(primary_feed, mirror_feeds)` honoring `--feed`, `--mirror`, `STRATA_UPDATE_FEED`,
+    `STRATA_UPDATE_MIRROR`, `download-source.json` (`update_source` / `update_feed_url` / `update_mirror_base`),
+    and the remembered https feed in `state.json`."""
     from strata_control import updater
-    if a.feed:
-        return a.feed
-    if os.environ.get(ENV_FEED):
-        return os.environ[ENV_FEED]
+    from tools import download_source as ds
+    e = os.environ if env is None else env
     remembered = (updater.State(root).data.get("feed") or {}).get("source")
     if remembered == DEFAULT_FEED:                    # the common feed remembered from before: a Linux ARM64 machine reads its own file
-        return default_feed()
-    return remembered if _may_be_remembered(remembered) else default_feed()
+        remembered = default_feed()
+    elif not _may_be_remembered(remembered):
+        remembered = None
+    return ds.update_feed_plan(
+        default_feed(),
+        home=home,
+        feed_override=getattr(a, "feed", None),
+        mirror_override=getattr(a, "mirror", None),
+        remembered=remembered,
+        env=e,
+    )
+
+
+def _feed_source(a, root: Path) -> str:
+    return feed_plan(a, root)[0]
 
 
 def _may_be_remembered(source) -> bool:
@@ -442,9 +458,14 @@ def run(a) -> int:
         hardware = requested_hardware(a.backend) if a.backend else updater.detect_hardware()
         lines: list = []
         cancel = threading.Event()
+        ctx_env = dict(os.environ)
+        if getattr(a, "mirror", None):
+            prev = ctx_env.get(ENV_MIRROR, "").strip()
+            ctx_env[ENV_MIRROR] = f"{a.mirror},{prev}" if prev else str(a.mirror)
         ctx = updater.Context(components=root, source="", trusted={}, hardware=hardware, emit=_emit_factory(a, lines), cancel=cancel,
                               force=getattr(a, "force", False), run_config=a.model_config, wait=a.wait or 0.0,
-                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION))
+                              app_version=getattr(a, "app_version", None) or os.environ.get(ENV_APP_VERSION),
+                              environ=ctx_env)
         if getattr(a, "components_command", None) == "rollback":
             ctx.serving = updater.serving_now
             _maybe_wait(a, ctx, machine)

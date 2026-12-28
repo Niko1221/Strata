@@ -47,24 +47,28 @@ tls.install()       # #3722: the operating system's certificates
 # repository no longer has it, reading stops (resolve_repo) unless STRATA_ALLOW_UNPINNED=1.
 PINNED_REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
 REVISION = os.environ.get("STRATA_MTP_REVISION") or PINNED_REVISION
-# #495: HF_ENDPOINT (a mirror, e.g. https://hf-mirror.com) serves the same revision; the SHA256 checks below still apply
-HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
-REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
-PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # SHA256's revision
 def _effective_source() -> str:
-    """Resolve effective download source: STRATA_SOURCE env first, then saved download-source.json, else auto."""
+    """Resolve effective download source: STRATA_SOURCE / STRATA_DOWNLOAD_SOURCE env first, then saved download-source.json, else auto."""
+    asked = (os.environ.get("STRATA_SOURCE") or "").strip() or (os.environ.get("STRATA_DOWNLOAD_SOURCE") or "").strip()
     try:
         from tools import download_source as _ds
-        return _ds.effective(os.environ.get("STRATA_SOURCE"), _ds.default_home())[0]
+        return _ds.effective(asked or None, _ds.default_home())[0]
     except Exception:                               # noqa: BLE001
-        raw = (os.environ.get("STRATA_SOURCE") or "").strip().lower()
-        return {"ms": "modelscope", "hf": "huggingface"}.get(raw, raw or "auto")
+        raw = asked.lower()
+        return {"ms": "modelscope", "hf": "huggingface", "hf_mirror": "hf-mirror", "hfmirror": "hf-mirror"}.get(raw, raw or "auto")
+
+
+# #495: HF_ENDPOINT (a mirror, e.g. https://hf-mirror.com) serves the same revision; the SHA256 checks below still apply
+_SRC_EFFECTIVE = _effective_source()
+HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or ("https://hf-mirror.com" if _SRC_EFFECTIVE == "hf-mirror" else "https://huggingface.co")
+REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
+PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # SHA256's revision
 
 
 # STRATA_SOURCE=modelscope (or saved download-source.json: modelscope): the same checkpoint from ModelScope. It serves
 # the repository's current files, not a pinned revision, so REPO and PINNED are one URL here: every tensor is still
 # checked against the pinned revision's SHA256 below, so a tensor that differs from it is caught, not used.
-if _effective_source() == "modelscope":
+if _SRC_EFFECTIVE == "modelscope":
     MS_ENDPOINT = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
     REPO = PINNED = MS_ENDPOINT + "/models/Qwen/Qwen3.8-Flash-Next/resolve/master/"
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}

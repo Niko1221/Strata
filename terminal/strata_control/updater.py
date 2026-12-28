@@ -474,13 +474,32 @@ def downgrade_words(sequence, accepted, state_file: Path) -> str:
             f"if you really want this older one, delete {state_file} and run this again.")
 
 
+def _feed_mirrors_for(ctx: Context) -> tuple[str, ...]:
+    """Resolve fallback mirror feed URLs for `ctx.source` from `STRATA_UPDATE_MIRROR` / `download-source.json`
+    (never injects external mirrors for local folders or loopback test servers unless explicitly requested)."""
+    explicit = tuple(getattr(ctx, "feed_mirrors", ()) or ())
+    if explicit:
+        return explicit
+    try:
+        from strata_cli import update_cmd as _uc
+        from tools import download_source as _ds
+        env = ctx.environ or {}
+        if not (_ds._is_remote_http(ctx.source) or (env.get(_ds.ENV_UPDATE_MIRROR) or "").strip()):
+            return ()
+        _primary, mirrors = _ds.update_feed_plan(_uc.default_feed(), feed_override=ctx.source, env=env)
+        return tuple(m for m in mirrors if m and m != ctx.source)
+    except Exception:                                     # noqa: BLE001
+        return ()
+
+
 def open_feed(ctx: Context, state: State) -> feedmod.Feed:
     require_acquisition("the update feed")
     last = (state.data.get("feed") or {}).get("sequence")
     ctx.say("feed", "Reading the signed update feed")
+    mirrors = _feed_mirrors_for(ctx)
     try:
         loaded = feedmod.fetch(ctx.source, ctx.trusted, timeout=ctx.feed_timeout, last_sequence=last, channel=ctx.channel, now=ctx.now,
-                               automatic=ctx.automatic)
+                               automatic=ctx.automatic, mirrors=mirrors, say=lambda line: ctx.say("feed", line))
     except feedmod.FeedDowngrade as exc:
         raise feedmod.FeedDowngrade(downgrade_words(exc.sequence, exc.accepted, state.path)) from None
     for line in loaded.skipped:                       # an entry from a newer release that this Control cannot use: said once, never an error
@@ -616,7 +635,8 @@ def _download(ctx: Context, state_name: str, url_ref: str, size: int, sha256: st
     try:
         what = label if label.lower().startswith("the ") else "the " + label          # "the engine 0.1.59 (cuda)", in the network rule's sentences
         return transfer.download(feed.url(url_ref), partial, size=size, sha256=sha256, progress=progress, cancel=ctx.cancel, what=what,
-                                 say=lambda line: ctx.say("download", line, component=state_name))
+                                 say=lambda line: ctx.say("download", line, component=state_name),
+                                 mirrors=feed.mirror_urls(url_ref))
     except transfer.Cancelled:
         raise UpdateError("the update was stopped; the partial download is kept and the next update resumes it", 130) from None
     except transfer.ChecksumMismatch as exc:

@@ -138,8 +138,17 @@ HF_DEFAULT = "https://huggingface.co"
 
 def hf_endpoint() -> str:
     """#495: the Hugging Face host - HF_ENDPOINT as huggingface_hub reads it (a mirror, e.g. https://hf-mirror.com),
-    else huggingface.co.  The pinned revisions and the SHA-256 checks are the same whichever host serves the files."""
-    return (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or HF_DEFAULT
+    else https://hf-mirror.com when Download source is `hf-mirror`, else huggingface.co.
+    The pinned revisions and the SHA-256 checks are the same whichever host serves the files."""
+    explicit = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    try:
+        if source_setting()[0] == "hf-mirror":
+            return download_source.HF_MIRROR_DEFAULT
+    except Exception:                                  # noqa: BLE001
+        pass
+    return HF_DEFAULT
 
 
 def hf(repo: str) -> str:
@@ -190,7 +199,7 @@ def file_pin(url: str):
 # --source / STRATA_SOURCE: huggingface (what auto means), or modelscope: only when asked for (a different host
 # serving current files, not our pinned revision: setup never switches to it by itself, it recommends it, #908).
 MS_DEFAULT = "https://www.modelscope.cn"
-SOURCES = ("auto", "modelscope", "huggingface")
+SOURCES = ("auto", "modelscope", "huggingface", "hf-mirror")
 HF_FILE = re.compile(r"^https?://[^/]+/(?P<repo>[^/]+/[^/]+)/resolve/(?P<rev>[^/]+)/(?P<path>.+)$")
 _sources = {}                                      # model_source()'s answer per (STRATA_SOURCE, HF_ENDPOINT, host)
 _ms_files = {}
@@ -246,10 +255,10 @@ def source_home() -> Path:
 
 
 def source_setting() -> tuple[str, str]:
-    """("auto" | "huggingface" | "modelscope", where it came from): this run's --source / STRATA_SOURCE, else the saved "Download source" setting
-    (tools/download_source.py), else auto.  Auto is Hugging Face for every file except those both hosts hold pinned identical (the
-    Qwen4 GGUFs and draft layer), where the two are measured and the faster one is used (qwen4_pick_source)."""
-    return download_source.effective(os.environ.get("STRATA_SOURCE"), source_home())
+    """("auto" | "huggingface" | "modelscope" | "hf-mirror", where it came from): this run's --source / STRATA_SOURCE /
+    STRATA_DOWNLOAD_SOURCE, else the saved "Download source" setting (tools/download_source.py), else auto."""
+    asked = (os.environ.get("STRATA_SOURCE") or "").strip() or (os.environ.get("STRATA_DOWNLOAD_SOURCE") or "").strip()
+    return download_source.effective(asked or None, source_home())
 
 
 def source_hint(url: str) -> str:
@@ -3183,6 +3192,20 @@ HEDGE_POLL_S = 0.25             # end game: how often an idle connection looks a
 CRAWL_WINDOW_S = 20.0           # a connection whose pace over this long is under CRAWL_FRACTION of the other connections' median is dropped and asked again
 CRAWL_FRACTION = 0.1
 CRAWL_MIN_MEDIAN_BPS = 256 << 10    # ... but only when the others run faster than this (a thin line or a throttled host slows all of them: nobody is cut)
+CRAWL_TRICKLE_FLOOR_BPS = 64 << 10  # #12098: sub-floor trickling socket (e.g. 10-50 KiB/s) trips replacement when the file's median pace is >= CRAWL_TRICKLE_MEDIAN_BPS
+CRAWL_TRICKLE_MEDIAN_BPS = 512 << 10
+ADAPTIVE_INIT_DEFAULT = 8           # per-host adaptive start on HuggingFace / GitHub / default hosts (bounded [2, 16])
+ADAPTIVE_INIT_CHINA = 6             # gentler start on China / ModelScope / mirror hosts to avoid 429 / connection-limit resets
+ADAPTIVE_MIN_CONNS = 2
+ADAPTIVE_MAX_CONNS = 16
+ADAPTIVE_RAMP_STEP = 2
+ADAPTIVE_COOLDOWN_S = 30.0
+ADAPTIVE_RAMP_CHUNKS = 3
+
+
+def dl_connections_explicit() -> bool:
+    """True when the user explicitly pinned concurrency via STRATA_DL_CONNECTIONS."""
+    return bool((os.environ.get("STRATA_DL_CONNECTIONS") or "").strip())
 
 
 def dl_connections() -> int:
@@ -3193,6 +3216,88 @@ def dl_connections() -> int:
     except ValueError:
         n = DL_CONNECTIONS
     return max(1, min(n, 32))
+
+
+def _is_china_or_mirror_host(url: str) -> bool:
+    """True for China / ModelScope / regional mirror hosts that benefit from a gentler initial connection ramp."""
+    host = netpolicy.host_of(url).lower()
+    return host.endswith(".cn") or any(tok in host for tok in ("modelscope", "hf-mirror", "ghproxy", "gh-proxy", "mirror"))
+
+
+class AdaptiveConcurrency:
+    """Per-host adaptive concurrency controller (#12098, #8265, #8434).
+
+    Starts safely (6 on China/ModelScope/mirror hosts, 8 on HuggingFace/GitHub/default, bounded [2, 16]),
+    ramps up by +2 ONLY when recent completed chunks show throughput gains with 0 recent errors/stalls past cooldown,
+    and backs off immediately (`max(min_conns, cur // 2)`) on HTTP 429/5xx, socket timeouts, connection resets, or
+    crawl/stall replacements. Explicit `STRATA_DL_CONNECTIONS` disables adaptive scaling and honors the user's cap."""
+
+    def __init__(self, url: str, cap: int, *, explicit: bool = False, clock=time.monotonic,
+                 cooldown_s: float | None = None, ramp_chunks: int | None = None):
+        self.host = netpolicy.host_of(url)
+        self.explicit = bool(explicit)
+        self.cap = max(1, int(cap)) if self.explicit else max(1, min(int(cap), ADAPTIVE_MAX_CONNS))
+        self.min_conns = min(ADAPTIVE_MIN_CONNS, self.cap)
+        self.adaptive = (not self.explicit) and self.cap > self.min_conns
+        self.clock = clock
+        self.cooldown_s = ADAPTIVE_COOLDOWN_S if cooldown_s is None else float(cooldown_s)
+        self.ramp_chunks = ADAPTIVE_RAMP_CHUNKS if ramp_chunks is None else max(1, int(ramp_chunks))
+        if self.explicit:
+            self._cur = self.cap
+        else:
+            init = ADAPTIVE_INIT_CHINA if _is_china_or_mirror_host(url) else ADAPTIVE_INIT_DEFAULT
+            self._cur = min(self.cap, max(self.min_conns, init))
+        self._lock = threading.Lock()
+        self.cooldown_until = 0.0
+        self.clean_chunks = 0
+        self.errors = 0
+        self._recent_rates: list[float] = []
+        self._last_step_agg = 0.0
+        self.events: list[tuple] = []
+
+    @property
+    def target(self) -> int:
+        with self._lock:
+            return self._cur
+
+    def on_chunk_ok(self, rate_bps: float, now: float | None = None) -> int:
+        now = self.clock() if now is None else float(now)
+        with self._lock:
+            if rate_bps > 0:
+                self._recent_rates.append(float(rate_bps))
+                del self._recent_rates[:-16]
+            if not self.adaptive or now < self.cooldown_until:
+                return self._cur
+            self.clean_chunks += 1
+            if self._cur < self.cap and self.clean_chunks >= self.ramp_chunks:
+                window = self._recent_rates[-self.ramp_chunks:]
+                mean_rate = (sum(window) / len(window)) if window else 0.0
+                agg = mean_rate * self._cur
+                if mean_rate > 0 and (self._last_step_agg <= 0.0 or agg >= self._last_step_agg * 1.03):
+                    old = self._cur
+                    self._cur = min(self.cap, self._cur + ADAPTIVE_RAMP_STEP)
+                    self._last_step_agg = agg
+                    self.clean_chunks = 0
+                    self.events.append((now, "ramp", old, self._cur, mean_rate))
+                else:
+                    self.clean_chunks = 0
+            return self._cur
+
+    def on_error(self, reason: str, now: float | None = None) -> int:
+        now = self.clock() if now is None else float(now)
+        with self._lock:
+            self.errors += 1
+            self.clean_chunks = 0
+            if not self.adaptive:
+                return self._cur
+            self.cooldown_until = max(self.cooldown_until, now + self.cooldown_s)
+            new_cur = max(self.min_conns, self._cur // 2)
+            if new_cur < self._cur:
+                old = self._cur
+                self._cur = new_cur
+                self._last_step_agg = 0.0
+                self.events.append((now, "backoff", old, self._cur, str(reason)))
+            return self._cur
 
 
 class _NoRange(Exception):
@@ -3222,11 +3327,13 @@ def _etag(headers) -> str | None:
     return raw.strip('"') or None
 
 
-def _check_ranged(r, pos: int, end: int, total: int, etag: str | None):
+def _check_ranged(r, pos: int, end: int, total: int, etag: str | None, url: str = ""):
     """A ranged answer is trusted only when it is exactly the bytes asked for: status 206, Content-Range `pos-end/total`
     (a 200 with the whole file, another range or another total is the server not honouring the request), a Content-Length
     that fits, and the same object (ETag) as the first answer.  _NoRange: this server cannot be used with ranges;
     OSError: a bad answer worth asking again (another edge)."""
+    if netpolicy.is_html_challenge(r.headers, b"", url):
+        raise OSError("the server returned an HTML challenge/error page instead of the requested bytes")
     if r.status != 206:
         raise _NoRange(f"HTTP {r.status}")
     m = _CONTENT_RANGE.match(r.headers.get("Content-Range") or "")
@@ -3315,6 +3422,8 @@ class _Source:
                 return self.final                        # another connection already got a fresh address
             req = urllib.request.Request(self.url, headers={"User-Agent": "strata-setup", "Range": "bytes=0-0"})
             with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
+                if netpolicy.is_html_challenge(r.headers, b"", self.url):
+                    raise OSError("the server returned an HTML challenge/error page instead of the file")
                 cr = (r.headers.get("Content-Range") or "").strip()
                 if r.status != 206 or cr != f"bytes 0-0/{self.total}":
                     raise _NoRange(f"HTTP {r.status}, Content-Range {cr!r}")
@@ -3338,7 +3447,7 @@ class _Source:
 class _Pieces:
     """The shared state of one parallel download: finished pieces, bytes of the pieces in flight, the stop flags."""
 
-    def __init__(self, total: int, done: set, conns: int = 1, clock=time.monotonic):
+    def __init__(self, total: int, done: set, conns: int = 1, clock=time.monotonic, concurrency: AdaptiveConcurrency | None = None):
         self.total, self.n, self.conns = total, -(-total // DL_CHUNK), conns
         self.done, self.flight = set(done), {}
         self.lock = threading.Lock()
@@ -3349,9 +3458,52 @@ class _Pieces:
         self.clock = clock
         self.readers = []                                # _Reader of every request in flight
         self.speeds = []                                 # bytes/s of the last requests that ended whole (the healthy pace)
+        self.piece_speeds = []                           # bytes/s of the last completed individual pieces (populates tail baseline immediately)
+        self.ewma_rate = 0.0                             # EWMA bytes/s observed across completed pieces in this file
         self.raced = {}                                  # piece -> connections that read it in addition to the first
         self.tail = False                                # nothing is left to hand out: connections read in small steps (to see a piece finished by another)
         self.rates = {}                                  # connection (thread) -> (bytes/s over its last window, when): what a crawling one is compared with
+        self.concurrency = concurrency                   # optional per-host AdaptiveConcurrency controller
+        self._piece_locks: dict[int, threading.Lock] = {}
+        self._worker_slots: dict[int, int] = {}
+        self._next_slot = 0
+        self.crawl_drops = 0
+
+    def register_worker(self) -> int:
+        tid = threading.get_ident()
+        with self.lock:
+            slot = self._worker_slots.get(tid)
+            if slot is None:
+                slot = self._next_slot
+                self._next_slot += 1
+                self._worker_slots[tid] = slot
+            return slot
+
+    def reset_workers(self) -> None:
+        with self.lock:
+            self._worker_slots.clear()
+            self._next_slot = 0
+
+    def effective_conns(self) -> int:
+        return self.concurrency.target if self.concurrency is not None else self.conns
+
+    def worker_allowed(self, slot: int) -> bool:
+        return self.concurrency is None or slot < self.concurrency.target
+
+    def piece_lock(self, i: int) -> threading.Lock:
+        with self.lock:
+            lk = self._piece_locks.get(i)
+            if lk is None:
+                lk = self._piece_locks[i] = threading.Lock()
+            return lk
+
+    def record_piece_speed(self, bps: float) -> None:
+        if bps <= 0:
+            return
+        with self.lock:
+            self.piece_speeds.append(float(bps))
+            del self.piece_speeds[:-64]
+            self.ewma_rate = float(bps) if self.ewma_rate <= 0.0 else (0.3 * float(bps) + 0.7 * self.ewma_rate)
 
     def size(self, i: int) -> int:
         return min((i + 1) * DL_CHUNK, self.total) - i * DL_CHUNK
@@ -3392,25 +3544,30 @@ class _Pieces:
             if rd in self.readers:
                 self.readers.remove(rd)
             if whole and rd.got > 0 and not rd.hedge:
-                self.speeds.append(rd.speed(self.clock()))
+                spd = rd.speed(self.clock())
+                self.speeds.append(spd)
                 del self.speeds[:-64]
+                if self.ewma_rate <= 0.0:
+                    self.ewma_rate = spd
 
     def healthy_speed(self) -> float:
-        """The pace of requests that ended whole (median of the last ones), 0.0 when none has."""
+        """The pace of completed pieces/requests (median of observed rates, or EWMA), 0.0 when none has finished."""
         with self.lock:
-            s = sorted(self.speeds)
-        return s[len(s) // 2] if s else 0.0
+            s = sorted(self.piece_speeds + self.speeds)
+            ewma = self.ewma_rate
+        return s[len(s) // 2] if s else ewma
 
     def hedge_pick(self, min_wait: float | None = None):
-        """The piece an idle connection should read as well, or None.  The reader that would end last (bytes still to read in its request
-        divided by the speed it has shown) is the slow one; its LAST unfinished piece is taken (it would reach it latest), or its only one.
-        Only when the wait it still has is worth a second connection: longer than `min_wait` seconds and than twice the time a healthy
-        connection needs for a piece.  A piece is raced by at most HEDGE_MAX_EXTRA more connections, a new one every `min_wait` seconds."""
+        """The piece an idle connection should read as well, or None.  Scans all slow active readers sorted by remaining ETA
+        descending (using recent effective speed, not an inflated lifetime average) so even when the single worst piece is
+        at max hedges or cooling down, the next slow tail chunk is still hedged.  A piece is raced by at most HEDGE_MAX_EXTRA
+        more connections, a new one every `min_wait` seconds."""
         min_wait = HEDGE_MIN_WAIT_S if min_wait is None else min_wait
         now = self.clock()
         healthy = self.healthy_speed()
+        min_eta = max(min_wait, 2.0 * DL_CHUNK / healthy if healthy else 0.0)
         with self.lock:
-            worst, worst_eta = None, 0.0
+            candidates = []
             for rd in self.readers:
                 left = [i for i in rd.pieces if i not in self.done]
                 if not left or rd.hedge:
@@ -3419,18 +3576,16 @@ class _Pieces:
                 if age < min_wait:
                     continue                             # a young request: its pace is not known yet
                 rest = sum(self.size(i) - (self.flight.get(i, 0) if i == left[0] else 0) for i in left)
-                eta = rest / max(rd.speed(now), 1.0)
-                if eta > worst_eta:
-                    worst, worst_eta = rd, eta
-            if worst is None:
-                return None
-            if worst_eta < max(min_wait, 2.0 * DL_CHUNK / healthy if healthy else 0.0):
-                return None
-            for i in reversed([i for i in worst.pieces if i not in self.done]):
-                tried = self.raced.get(i, [])
-                if len(tried) < HEDGE_MAX_EXTRA and (not tried or now - tried[-1] >= min_wait):
-                    self.raced.setdefault(i, []).append(now)
-                    return i
+                eta = rest / max(rd.effective_speed(now), 1.0)
+                if eta >= min_eta:
+                    candidates.append((eta, left))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _eta, left in candidates:
+                for i in reversed(left):
+                    tried = self.raced.get(i, [])
+                    if len(tried) < HEDGE_MAX_EXTRA and (not tried or now - tried[-1] >= min_wait):
+                        self.raced.setdefault(i, []).append(now)
+                        return i
             return None
 
     def in_flight(self) -> bool:
@@ -3438,19 +3593,35 @@ class _Pieces:
             return any(i not in self.done for rd in self.readers for i in rd.pieces)
 
     def crawling(self, rd: "_Reader") -> bool:
-        """Is this connection crawling while the others are not?  One connection of 16 can sit on a route that gives 10 KB/s for twenty minutes
-        (measured on Hugging Face's Xet CDN: 12 MB in 1229 s) while the rest run at megabytes; it keeps sending bytes, so the 60 s stall rule never
-        fires.  Judged on the last CRAWL_WINDOW_S seconds against the median of the other connections' pace, and only when at least three others
-        have one and they are not slow themselves (a thin line or a throttled host slows every connection alike: then nobody is cut)."""
+        """Is this connection crawling compared to this file's healthy pace?  Fixes #12098 & #8265: in the 95-99% tail
+        when only 1-2 connections remain active, compares against BOTH active peers AND recently completed pieces/EWMA in
+        this file instead of requiring >= 3 active peers.  Also flags sub-floor trickling sockets (< max(64 KiB/s, median/10)
+        when median >= 512 KiB/s) so a 10-50 KB/s socket trips replacement after CRAWL_WINDOW_S instead of evading the 60s
+        zero-byte stall timeout."""
         now = self.clock()
         with self.lock:
-            # the pace each other CONNECTION last showed (kept beyond one request: a connection that has just begun its next run has no window yet, and near
-            # the end of a file the runs are short and begin all the time)
-            others = sorted(rate for worker, (rate, t) in self.rates.items() if worker != rd.worker and rate > 0 and now - t < 3 * CRAWL_WINDOW_S)
-        if len(others) < 3:
+            others = [rate for worker, (rate, t) in self.rates.items() if worker != rd.worker and rate > 0 and now - t < 3 * CRAWL_WINDOW_S]
+            hist = list(self.piece_speeds[-16:]) or list(self.speeds[-16:])
+            ewma = self.ewma_rate
+        if len(others) >= 3:
+            baseline = sorted(others)
+            median = baseline[len(baseline) // 2]
+        else:
+            pool = others + hist
+            if not pool and ewma > 0.0:
+                pool = [ewma]
+            if not pool:
+                return False
+            pool.sort()
+            median = pool[len(pool) // 2]
+            if ewma > 0.0 and not others:
+                median = max(median, ewma * 0.8)
+        if median < CRAWL_MIN_MEDIAN_BPS:
             return False
-        median = others[len(others) // 2]
-        return median >= CRAWL_MIN_MEDIAN_BPS and rd.rate < CRAWL_FRACTION * median
+        thresh = CRAWL_FRACTION * median
+        if median >= CRAWL_TRICKLE_MEDIAN_BPS:
+            thresh = max(thresh, CRAWL_TRICKLE_FLOOR_BPS)
+        return rd.rate < thresh
 
     def have(self) -> int:
         with self.lock:
@@ -3535,7 +3706,7 @@ class SourceTooSlow(Exception):
 
 SWITCH_AFTER_S = 45.0           # a download is judged for a source switch only after this long ...
 SWITCH_WINDOW_S = 30.0          # ... over its last this-many seconds
-SWITCH_MIN_LEFT = 256 << 20     # ... and only while this much is still to come (a switch costs a new connection set)
+SWITCH_MIN_LEFT = 0             # #12098: allow mirror/source switch in the 99% tail too (even with < 256 MiB remaining)
 
 
 def _claim_part(part: Path, url: str, etag: str | None = None, mirrors: tuple = ()):
@@ -3606,7 +3777,8 @@ def _take_run(st: _Pieces, todo: list) -> list:
         # Full runs while every connection can still get one; then each takes its equal share of what is left (shrinking as it goes), so the
         # connections finish together.  (It used to be todo // (2 * conns): the requests shrank all the way from the first to the last piece, and
         # the last third of a big file came in 128 MiB requests at a tenth of the speed - measured on a 29 GB file: 90 MB/s falling to 3.)
-        n = max(1, min(DL_RUN, len(todo) // st.conns))
+        active = max(1, st.effective_conns())
+        n = max(1, min(DL_RUN, len(todo) // active))
         run = [todo.pop(0)]
         while len(run) < n and todo and todo[0] == run[-1] + 1:
             run.append(todo.pop(0))
@@ -3621,10 +3793,22 @@ class _Reader:
     def __init__(self, pieces: list, t0: float, hedge: bool = False):
         self.pieces, self.t0, self.hedge, self.got, self.complete = pieces, t0, hedge, 0, False
         self.win_t, self.win_got, self.rate = t0, 0, 0.0      # the pace over the last CRAWL_WINDOW_S seconds (bytes/s), 0.0 until one window has passed
+        self.last_byte_t = t0
         self.worker = threading.get_ident()                   # the connection this request runs on: its pace is kept beyond one request (_Pieces.rates)
 
     def speed(self, now: float) -> float:
         return self.got / max(now - self.t0, 0.05)
+
+    def effective_speed(self, now: float) -> float:
+        """Recent pace (does not hide a freshly stalled socket behind earlier fast pieces in the same run)."""
+        if self.rate > 0.0:
+            dt = now - self.win_t
+            if dt >= 1.0:
+                return min(self.rate, (self.got - self.win_got) / dt)
+            return self.rate
+        if self.win_got > 0 and now - self.win_t >= 1.0:
+            return (self.got - self.win_got) / max(now - self.win_t, 0.05)
+        return self.speed(now)
 
 
 class _Resume(Exception):
@@ -3665,55 +3849,71 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
             req_end = (req_end // DL_CHUNK) * DL_CHUNK - 1
         url, err, wait, ra = None, None, None, 0.0
         attempt_pos = pos
+        piece_cur = pos // DL_CHUNK
+        piece_t0 = st.clock()
+        piece_bytes = 0
         try:
             url = src.get()
             req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={pos}-{req_end}"})
             with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
-                _check_ranged(r, pos, req_end, st.total, src.etag)
+                _check_ranged(r, pos, req_end, st.total, src.etag, url=url)
+                read1 = getattr(r, "read1", r.read)
                 while pos <= req_end:
                     if st.stop.is_set():
                         return
                     cur = pos // DL_CHUNK
                     cur_end = min((cur + 1) * DL_CHUNK, st.total)             # one past the piece's last byte
+                    if cur != piece_cur:
+                        piece_cur, piece_t0, piece_bytes = cur, st.clock(), 0
                     if st.finished(cur):
                         raise _Resume()
-                    # Without an end game a read of 1 MiB waits until all of it is there: a connection at 30 KB/s holds the call for
-                    # half a minute.  While the tail is read, read1 gives what has arrived, so a finished piece is seen at once;
-                    # coalesce small TLS records to >=256 KiB (or 0.5 s) before writing so FUSE/Windows filesystems do not open+write+close per packet.
+                    # Always coalesce with read1 (256 KiB in tail, 1 MiB otherwise, max 0.5 s wait): zero overhead on fast
+                    # links while preventing a 20 KB/s trickler from blocking 52 s inside r.read(1 MiB) before crawling() or
+                    # hedge winner cancellation can fire (#12098).
                     need = min(1 << 20, cur_end - pos)
-                    if st.tail:
-                        buf = bytearray()
-                        read1 = getattr(r, "read1", r.read)
-                        buf_t0 = st.clock()
-                        while len(buf) < need:
-                            if st.stop.is_set():
-                                return
-                            if st.finished(cur):
-                                raise _Resume()
-                            chunk = read1(need - len(buf))
-                            if not chunk:
-                                if buf:
-                                    break
-                                raise IOError("the connection closed early")
-                            buf.extend(chunk)
-                            if len(buf) >= (256 << 10) or st.clock() - buf_t0 >= 0.5:
+                    coalesce_target = (256 << 10) if st.tail else need
+                    buf = bytearray()
+                    buf_t0 = st.clock()
+                    while len(buf) < need:
+                        if st.stop.is_set():
+                            return
+                        if st.finished(cur):
+                            raise _Resume()
+                        chunk = read1(need - len(buf))
+                        if not chunk:
+                            if buf:
                                 break
-                        b = bytes(buf)
-                    else:
-                        b = r.read(need)
-                        if not b:
                             raise IOError("the connection closed early")
+                        buf.extend(chunk)
+                        if len(buf) >= coalesce_target or st.clock() - buf_t0 >= 0.5:
+                            break
+                    b = bytes(buf)
                     if st.stop.is_set():                                           # the download ended while this read waited: its bytes are no longer wanted
                         return
-                    try:
-                        _write_all(f, pos, b)
-                    except OSError as e:
-                        raise _DiskError(str(e)) from e
-                    pos += len(b)
-                    rd.got += len(b)
-                    st.reach(cur, pos - cur * DL_CHUNK)
-                    if pos == cur_end:
-                        st.finish(cur)
+                    finished_now = False
+                    with st.piece_lock(cur):                                       # safe non-overlapping commit for racing tail hedges
+                        if st.stop.is_set():
+                            return
+                        if st.finished(cur):
+                            raise _Resume()
+                        try:
+                            _write_all(f, pos, b)
+                        except OSError as e:
+                            raise _DiskError(str(e)) from e
+                        pos += len(b)
+                        rd.got += len(b)
+                        piece_bytes += len(b)
+                        rd.last_byte_t = st.clock()
+                        st.reach(cur, pos - cur * DL_CHUNK)
+                        if pos == cur_end:
+                            st.finish(cur)
+                            finished_now = True
+                    now = st.clock()
+                    if finished_now:
+                        piece_bps = piece_bytes / max(now - piece_t0, 0.01)
+                        st.record_piece_speed(piece_bps)
+                        if st.concurrency is not None:
+                            st.concurrency.on_chunk_ok(piece_bps, now)
                         if pos <= req_end and st.abort_round.is_set():        # a piece failed for good: stop at a piece edge
                             if not hedge:
                                 with st.lock:
@@ -3721,7 +3921,6 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
                                         if i not in st.done and st.flight.get(i) == 0:
                                             st.flight.pop(i, None)
                             return
-                    now = st.clock()
                     if now - rd.win_t >= CRAWL_WINDOW_S:                          # a window has passed: this connection's pace, and is it crawling?
                         rd.rate, rd.win_t, rd.win_got = (rd.got - rd.win_got) / (now - rd.win_t), now, rd.got
                         with st.lock:
@@ -3730,6 +3929,9 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
                             rd.rate = 0.0                                          # the new connection is judged on its own window
                             with st.lock:
                                 st.rates.pop(rd.worker, None)                      # (and its slow pace is no yardstick for the others)
+                                st.crawl_drops += 1
+                            if st.concurrency is not None:
+                                st.concurrency.on_error("crawl", now)
                             raise _Resume()                                        # drop it and ask again from this byte (another route, often a faster one)
             rd.complete = pos > end
             if pos > end:
@@ -3749,13 +3951,18 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
                     raise
                 except (OSError, http.client.HTTPException):
                     pass
-            elif e.code in (429, 503):
-                try:
-                    ra = min(float(e.headers.get("Retry-After") or 0), 60)
-                except (TypeError, ValueError):
-                    pass
+            elif e.code in (429, 500, 502, 503, 504):
+                if st.concurrency is not None:
+                    st.concurrency.on_error(f"http-{e.code}", st.clock())
+                if e.code in (429, 503):
+                    try:
+                        ra = min(float(e.headers.get("Retry-After") or 0), 60)
+                    except (TypeError, ValueError):
+                        pass
         except (OSError, http.client.HTTPException) as e:
             err = e
+            if st.concurrency is not None:
+                st.concurrency.on_error(type(e).__name__, st.clock())
         # A try that moved forward is not a failed one.  The request goes on from the byte it reached: what came before the
         # break is exactly the range that was asked for (the answer's status, Content-Range, length and ETag were checked and
         # every byte was written in full), and writing a piece again from its start would make a route that resets more often
@@ -3767,10 +3974,16 @@ def _fetch_run_body(src: _Source, st: _Pieces, f, run: list, hedge: bool, rd: _R
 
 
 def _piece_worker(src: _Source, st: _Pieces, todo: list, part: Path):
+    slot = st.register_worker()
     try:
         open(part, "r+b", buffering=0).close()           # the .part must be there to be written (a failure here is the disk's, said once)
         f = _PartFile(part)
         while not (st.stop.is_set() or st.abort_round.is_set()):
+            if not st.worker_allowed(slot):
+                if not todo and not st.in_flight():
+                    return
+                st.stop.wait(HEDGE_POLL_S)
+                continue
             run = _take_run(st, todo)
             if run:
                 _fetch_run(src, st, f, run)
@@ -3862,11 +4075,12 @@ class DownloadFailed(Exception):
 
 
 def parallel_download(url: str, part: Path, total: int, label: str, conns: int, name: str, mirrors: tuple = (), switch_below: float | None = None,
-                      progress=None, cancel=None, quiet: bool = False) -> bool:
-    """Fill `part` (total bytes) over `conns` ranged connections.  True when every byte is there; False when the server
-    does not do ranges (the caller reads the file in one stream).  `mirrors`: see _claim_part.  `switch_below` (bytes/s): when the pace over the
-    last SWITCH_WINDOW_S seconds stays under it (after SWITCH_AFTER_S, with SWITCH_MIN_LEFT still to come), SourceTooSlow is raised at a piece edge:
-    the caller knows another source that is faster than this.
+                      progress=None, cancel=None, quiet: bool = False, say=None, max_idle_rounds: int | None = None) -> bool:
+    """Fill `part` (total bytes) over adaptive per-host ranged connections (up to `conns`).  True when every byte is there;
+    False when the server does not do ranges (the caller reads the file in one stream).  `mirrors`: see _claim_part.
+    `switch_below` (bytes/s): when the pace over the last SWITCH_WINDOW_S seconds stays under it (after SWITCH_AFTER_S,
+    with > SWITCH_MIN_LEFT still to come — including the 99% tail), SourceTooSlow is raised at a piece edge: the caller
+    knows another source that is faster than this.
     For a caller that is not setup's console (W1-16, strata_control/transfer.py: the engine and Control packages of the updater): `progress(have, total)` is called every quarter second, `cancel` (an Event) stops
     it with DownloadCancelled (the finished pieces are kept), and `quiet` prints nothing and raises DownloadFailed where `fail` would have stopped setup."""
     def echo(*args, **kwargs):
@@ -3874,6 +4088,8 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
             print(*args, **kwargs)
 
     def note_warn(message):
+        if say is not None:
+            say(message)
         if not quiet:
             warn(message)
 
@@ -3887,36 +4103,48 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
     part.parent.mkdir(parents=True, exist_ok=True)
     _claim_part(part, url, src.etag, mirrors)           # a .part from another address or version is dropped here
     done = _load_pieces(part, total)
-    st = _Pieces(total, done, conns)
+    ctrl = AdaptiveConcurrency(url, conns, explicit=dl_connections_explicit())
+    st = _Pieces(total, done, ctrl.cap, concurrency=ctrl)
     if not part.exists():
         part.touch()
     if not part.with_name(part.name + ".chunks").is_file() and not _save_pieces(part, total, done):
         return False                                    # no piece list can be kept here: the pieces would not be told from holes
     last_print = last_save = 0.0
     stall = StallNote(time.time())
+    host = netpolicy.host_of(url)
+    rate_samples: list[tuple[float, int]] = []
+
+    def live_mb_s(now_m: float, have_now: int) -> float:
+        rate_samples.append((now_m, have_now))
+        while len(rate_samples) > 2 and now_m - rate_samples[1][0] >= 10.0:
+            rate_samples.pop(0)
+        dt = now_m - rate_samples[0][0]
+        return max(0.0, (have_now - rate_samples[0][1]) / dt / 1e6) if dt >= 0.5 else 0.0
 
     def report(force=False):
         nonlocal last_print, last_save
         now = time.time()
+        have = st.have()
         if progress is not None:
-            progress(st.have(), total)
+            progress(have, total)
         if now - last_print > 2 or force:
             last_print = now
-            have = st.have()
             echo(f"\r  {label}: {progress_figures(have, total)}   ", end="", flush=True)
             if not quiet:
                 progress_event(label, have, total)
             note = stall.check(have, total, now)
             if note:
                 echo()
-                note_warn(note)
+                mb_s = live_mb_s(time.monotonic(), have)
+                note_warn(f"{note} [{host}, {mb_s:.1f} MB/s, {ctrl.target}w]")
         if now - last_save > DL_SAVE_EVERY:
             last_save = now
             _save_pieces(part, total, st.snapshot())
 
-    # the network rule: rounds go on while bytes keep coming (no cap on how many); DL_ROUNDS rounds in a row without a new byte, or 5 minutes
+    # the network rule: rounds go on while bytes keep coming (no cap on how many); round_cap rounds in a row without a new byte, or 5 minutes
     # without one, end it
     clock = netpolicy.StallClock()
+    round_cap = DL_ROUNDS if max_idle_rounds is None else min(DL_ROUNDS, max(1, int(max_idle_rounds)))
     idle_rounds, before = 0, -1
     try:
         while True:
@@ -3927,18 +4155,33 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
             clock.progress(now_have)
             idle_rounds = 0 if now_have > before else idle_rounds + 1
             before = now_have
-            if clock.expired() or idle_rounds >= DL_ROUNDS:
+            if clock.expired() or idle_rounds >= round_cap:
                 break
             st.abort_round.clear()
             st.errors.clear()
+            st.reset_workers()
+            # Allow extra idle workers in the tail (e.g. resuming 1-2 remaining pieces) so tail hedging works immediately
+            # if a remaining socket crawls or stalls, without ever sending duplicate requests on a healthy fast link.
+            hedge_need = len(todo) * (1 + HEDGE_MAX_EXTRA) if (ctrl.cap > 1 and HEDGE_MAX_EXTRA > 0) else len(todo)
+            max_workers = min(ctrl.cap, max(len(todo), hedge_need))
+            init_workers = min(max_workers, max(ctrl.target, min(max_workers, hedge_need) if len(todo) <= 2 else ctrl.target))
             threads = [threading.Thread(target=_piece_worker, args=(src, st, todo, part), daemon=True)
-                       for _ in range(min(conns, len(todo)))]
+                       for _ in range(max(1, init_workers))]
             for t in threads:
                 t.start()
-            t_round, track, slow_pace = time.monotonic(), [], None
+            t_round = time.monotonic()
+            track, slow_pace = [(t_round, st.have())], None
             while any(t.is_alive() for t in threads):
+                tick_end = time.monotonic() + 0.25
                 for t in threads:
-                    t.join(0.25)
+                    if t.is_alive():
+                        t.join(max(0.0, tick_end - time.monotonic()))
+                # Dynamically scale worker pool UP when AdaptiveConcurrency ramps up on clean fast chunks.
+                want = min(ctrl.target, max_workers)
+                while len(threads) < want and (todo or st.in_flight()) and not (st.stop.is_set() or st.abort_round.is_set()):
+                    extra = threading.Thread(target=_piece_worker, args=(src, st, todo, part), daemon=True)
+                    threads.append(extra)
+                    extra.start()
                 report()
                 if cancel is not None and cancel.is_set():
                     raise DownloadCancelled()                # (the except below stops the connections and saves the finished pieces)
@@ -3969,9 +4212,11 @@ def parallel_download(url: str, part: Path, total: int, label: str, conns: int, 
                 break
             if st.errors:
                 echo()
-                note_warn(f"download interrupted ({st.errors[0]}); retrying in 10 s ...")
+                retry_wait = min(2.0 * (2 ** min(idle_rounds, 3)), 10.0)
+                mb_s = live_mb_s(time.monotonic(), st.have())
+                note_warn(f"download interrupted on {host} ({st.errors[0]}; {mb_s:.1f} MB/s, {ctrl.target}w); retrying in {retry_wait:.0f} s ...")
                 _save_pieces(part, total, st.snapshot())
-                time.sleep(10)
+                time.sleep(retry_wait)
     except BaseException:
         st.stop.set()                                   # Ctrl-C: let the connections stop, keep what is finished
         _save_pieces(part, total, st.snapshot())
@@ -4122,20 +4367,26 @@ def repair_download(url: str, path: Path, total: int, label: str, conns: int):
     return len(stats["pieces"]), st.n
 
 
-def download_single(url: str, part: Path, total: int, label: str):
+_SINGLE_IDLE_CAP = threading.local()
+
+
+def download_single(url: str, part: Path, total: int, label: str, max_idle_rounds: int | None = None):
     """One stream with a Range resume from the size of `part` (the way every download worked before parallel pieces).
     A resumed answer is used only when it is a 206 that starts at the byte asked for; anything else starts the file over."""
     _single_ready(part)
-    # the network rule: tried again while bytes keep coming (no cap on how often); 30 tries in a row without a new byte, or 5 minutes without one, end it
+    # the network rule: tried again while bytes keep coming (no cap on how often); round_cap tries in a row without a new byte, or 5 minutes without one, end it
     clock = netpolicy.StallClock()
+    cap_override = max_idle_rounds if max_idle_rounds is not None else getattr(_SINGLE_IDLE_CAP, "value", None)
+    round_cap = 30 if cap_override is None else min(30, max(1, int(cap_override)))
     idle, before = 0, -1
+    host = netpolicy.host_of(url)
     while True:
         have = part.stat().st_size if part.exists() else 0
         clock.progress(have)
         idle, before = (0 if have > before else idle + 1), have
         if clock.expired():
             fail(*clock.words(netpolicy.what_words(label), have, total))
-        if idle >= 30:
+        if idle >= round_cap:
             break
         if total and have > total:                     # oversized .part can never resume cleanly: restart from byte 0
             part.unlink(missing_ok=True)
@@ -4145,6 +4396,8 @@ def download_single(url: str, part: Path, total: int, label: str):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "strata-setup", "Range": f"bytes={have}-"})
             with _urlopen(req, timeout=netpolicy.RETRY_CONNECT_S) as r:
+                if netpolicy.is_html_challenge(r.headers, b"", url):
+                    raise OSError(f"{host} returned an HTML challenge/error page instead of {label}")
                 if have:
                     m = _CONTENT_RANGE.match(r.headers.get("Content-Range") or "")
                     if r.status != 206 or not m or int(m.group(1)) != have or (total and int(m.group(3)) != total):
@@ -4156,10 +4409,14 @@ def download_single(url: str, part: Path, total: int, label: str):
                     raise OSError(f"HTTP {r.status}")
                 with open(part, "ab" if have else "wb") as f:
                     last = 0.0
+                    first_block = True
                     while True:
                         b = r.read(8 << 20)
                         if not b:
                             break
+                        if first_block and have == 0 and (not total or total >= 64) and netpolicy.is_html_challenge(r.headers, b[:512], url):
+                            raise OSError(f"{host} returned an HTML challenge/error page instead of {label}")
+                        first_block = False
                         if total and have + len(b) > total:
                             raise OSError("the server sent more bytes than the file has")
                         f.write(b)
@@ -4183,14 +4440,16 @@ def download_single(url: str, part: Path, total: int, label: str):
             words = http_words(e.code, url)
             if words:                                    # the same answer every time: no ten-second retries
                 fail(*words)
-            warn(f"download interrupted ({e}); retrying in 10 s ...")
-            time.sleep(10)
+            gap = min(2.0 * (2 ** min(idle, 3)), 10.0)
+            warn(f"download interrupted on {host} ({e}); retrying in {gap:.0f} s ...")
+            time.sleep(gap)
         except (OSError, http.client.HTTPException) as e:
             print()
             if part.exists() and total and part.stat().st_size > total:
                 part.unlink(missing_ok=True)             # more than the file has can only be wrong bytes
-            warn(f"download interrupted ({e}); retrying in 10 s ...")
-            time.sleep(10)
+            gap = min(2.0 * (2 ** min(idle, 3)), 10.0)
+            warn(f"download interrupted on {host} ({e}); retrying in {gap:.0f} s ...")
+            time.sleep(gap)
 
 
 def range_total(url: str) -> int:
@@ -4205,6 +4464,139 @@ def range_total(url: str) -> int:
         return 0
 
 
+def _cleanup_stale_part(dst: Path) -> None:
+    """Remove stale `.part`, `.part.chunks`, and `.part.src` sidecars beside an already-complete file (#8931)."""
+    part = dst.with_name(dst.name + ".part")
+    for p in (part, part.with_name(part.name + ".chunks"), part.with_name(part.name + ".src")):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def remaining_download_bytes(folder: Path, file_sizes: list[tuple[str, int]], *, have_fn=None) -> int:
+    """Bytes still to download into `folder` for `[(filename, expected_bytes), ...]`, subtracting BOTH
+    already-completed files AND existing `.part` files (clamped so an oversized `.part` never goes negative, #12131)."""
+    rem = 0
+    for name, expected in file_sizes:
+        exp = max(0, int(expected or 0))
+        dst = folder / name
+        try:
+            if have_fn is not None and have_fn(dst):
+                continue
+            if dst.is_file() and (done(dst) or (exp and dst.stat().st_size == exp)):
+                continue
+            part = dst.with_name(dst.name + ".part")
+            if part.is_file():
+                rem += max(0, exp - part.stat().st_size)
+                continue
+        except OSError:
+            pass
+        rem += exp
+    return rem
+
+
+def _canonical_hf_url(url: str) -> str | None:
+    """Recover canonical `https://huggingface.co/<repo>/resolve/<rev>/<path>` from an HF, hf-mirror, or HF_ENDPOINT URL."""
+    if not isinstance(url, str):
+        return None
+    if url.startswith(HF_DEFAULT + "/"):
+        return url
+    ep = hf_endpoint()
+    if ep != HF_DEFAULT and url.startswith(ep + "/"):
+        cand = HF_DEFAULT + url[len(ep):]
+        return cand if HF_FILE.match(cand) else None
+    hm = download_source.HF_MIRROR_DEFAULT
+    if url.startswith(hm + "/"):
+        cand = HF_DEFAULT + url[len(hm):]
+        return cand if HF_FILE.match(cand) else None
+    return None
+
+
+def _is_failover_error(exc: BaseException) -> bool:
+    """True when `exc` represents a host/network/mirror problem worth failing over to the next mirror."""
+    if isinstance(exc, (netpolicy.NetFailure, TimeoutError, ConnectionError, http.client.HTTPException)):
+        return True
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429, 500, 502, 503, 504)
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, BaseException):
+            return netpolicy.kind(reason) in ("offline", "no_answer", "retry")
+        return "timed out" in str(reason).lower()
+    msg = str(exc).lower()
+    return "html challenge" in msg or "html page" in msg or "redirected to unreachable host" in msg
+
+
+def _model_download_candidates(orig_url: str, *, pin_here=None, expect=None) -> list[tuple[str, tuple | None]]:
+    """Build ordered `[(url, ms_tuple_or_None), ...]` honoring `download-source.json` (`auto` | `huggingface` |
+    `modelscope` | `hf-mirror`), `HF_ENDPOINT`, and automatic fallback chain (`huggingface.co` <-> `modelscope.cn` <->
+    `hf-mirror.com`) for real HuggingFace/ModelScope URLs (never touches loopback/custom non-HF URLs)."""
+    choice, _why = source_setting()
+    ms_mode = model_source() == "modelscope"
+    explicit_hf = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    canon_hf = _canonical_hf_url(orig_url)
+    pin_size = pin_here[0] if pin_here else (int(expect[0]) if expect and expect[0] else 0)
+
+    if ms_mode:
+        ms = ms_file(canon_hf or orig_url)
+        out: list[tuple[str, tuple | None]] = []
+        if ms is not None:
+            _ms_m = ms_meta(*ms, timeout=8) if pin_size else None
+            if _ms_m is not None and _ms_m[0] and _ms_m[0] != pin_size:
+                warn(f"{orig_url.rsplit('/', 1)[-1]}: ModelScope's current copy is {_ms_m[0]:,} bytes, not the pinned {pin_size:,}; downloading it from {hf_endpoint()}")
+            elif ms_answers(ms_url(*ms), timeout=netpolicy.FIRST_CONNECT_S):
+                out.append((ms_url(*ms), ms))
+            else:
+                warn(f"{orig_url.rsplit('/', 1)[-1]}: ModelScope does not answer; downloading it from {hf_endpoint()}")
+        if canon_hf is None:
+            if not out:
+                out.append((orig_url, None))
+            return out
+        rehosted = hf_rehost(canon_hf)
+        hm_url = download_source.HF_MIRROR_DEFAULT + canon_hf[len(HF_DEFAULT):]
+        if all(u != rehosted for u, _ in out):
+            out.append((rehosted, None))
+        if not explicit_hf and all(u != hm_url for u, _ in out):
+            out.append((hm_url, None))
+        return out
+
+    if canon_hf is None:
+        return [(orig_url, None)]
+    ms = ms_file(canon_hf)
+    hm_url = download_source.HF_MIRROR_DEFAULT + canon_hf[len(HF_DEFAULT):]
+    rehosted = hf_rehost(canon_hf)
+
+    def _ms_entry():
+        if ms is None:
+            return None
+        return (ms_url(*ms), ms)
+
+    if choice == "huggingface":
+        return [(rehosted, None)]
+
+    if choice == "hf-mirror":
+        out = [(rehosted, None)]
+        me = _ms_entry()
+        if me is not None and all(u != me[0] for u, _ in out):
+            out.append(me)
+        if all(u != canon_hf for u, _ in out):
+            out.append((canon_hf, None))
+        return out
+
+    # choice == "auto": primary first (hf_rehost -> huggingface.co or explicit HF_ENDPOINT),
+    # then automatic failover to verified ModelScope mirror (when size matches pin) and hf-mirror.com.
+    out = [(rehosted, None)]
+    me = _ms_entry()
+    if me is not None and all(u != me[0] for u, _ in out):
+        out.append(me)
+    if all(u != hm_url for u, _ in out):
+        out.append((hm_url, None))
+    if explicit_hf and all(u != canon_hf for u, _ in out):
+        out.append((canon_hf, None))
+    return out
+
+
 def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, min_parallel: int | None = None, also: tuple = (), also_note: str | None = None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.
@@ -4214,17 +4606,25 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     stream gave 1.7 MB/s where 5 pieces side by side gave 16: the Qwen4 repo files ask for REPO_MIN_PARALLEL)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
+        _cleanup_stale_part(dst)
         ok(f"{what or dst.name} already downloaded")
         return
     pin_here = file_pin(url) if url.startswith(("http://", "https://")) else None
     if pin_here is None and expect and expect[0] and expect[1]:
         pin_here = (int(expect[0]), str(expect[1]))
-    if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0] and not dst.with_name(dst.name + ".part").exists():
-        # a file copied in by hand (or whose mark was lost) that is the pinned size: check it here, no network, so a PC with every file
-        # but no internet can start
+    if pin_here and dst.is_file() and dst.stat().st_size == pin_here[0]:
+        # #8931/#10096/#9490: a file at the exact pinned size (even if a stale .part sits beside it from an interrupted run)
+        # is verified by SHA-256 offline first so valid completed files are never re-downloaded.
         say(f"  checking {dst.name} (SHA-256) ...")
         if _hash_file(dst, pin_here[0]) == pin_here[1]:
+            _cleanup_stale_part(dst)
             mark(dst, f"sha256 {pin_here[1]}")
+            ok(f"{what or dst.name} is already here (checked)")
+            return
+    if not pin_here and expect and expect[0] and dst.is_file() and dst.stat().st_size == int(expect[0]) and dst.suffix.lower() == ".gguf":
+        if whole_shard(dst):
+            _cleanup_stale_part(dst)
+            mark(dst, "whole (checked against its own tensor directory)")
             ok(f"{what or dst.name} is already here (checked)")
             return
     bad = dst.with_name(dst.name + ".bad")
@@ -4232,6 +4632,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         # an earlier run kept this file as .bad (keep_bad): hash it again before anything is downloaded; if it matches the pin now it is the file
         if bad.stat().st_size == pin_here[0] and _hash_file(bad, pin_here[0]) == pin_here[1]:
             os.replace(bad, dst)
+            _cleanup_stale_part(dst)
             mark(dst, f"sha256 {pin_here[1]}")
             ok(f"{what or dst.name} is already here (checked)")
             return
@@ -4263,117 +4664,157 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         mark(dst)
         ok(f"{what or dst.name} copied")
         return
-    ms = ms_file(url) if model_source() == "modelscope" else None
-    if ms is not None:
-        _ms_pin_size = pin_here[0] if pin_here else (int(expect[0]) if expect and expect[0] else 0)
-        _ms_m = ms_meta(*ms, timeout=4) if _ms_pin_size else None
-        if _ms_m is not None and _ms_m[0] and _ms_m[0] != _ms_pin_size:
-            warn(f"{what or dst.name}: ModelScope's current copy is {_ms_m[0]:,} bytes, not the pinned {_ms_pin_size:,}; downloading it from {hf_endpoint()}")
-            ms = None
-        elif ms_answers(ms_url(*ms), timeout=netpolicy.FIRST_CONNECT_S):
-            url = ms_url(*ms)
-        else:
-            warn(f"{what or dst.name}: ModelScope does not answer; downloading it from {hf_endpoint()}")
-            ms = None
-    if ms is None:
-        url = hf_rehost(url)                           # honour HF_ENDPOINT across every family (DeepSeek-V4.1 #11924, Glimmer, Hy4.1, Inkling, Ling, NVFP4)
-    part = dst.with_name(dst.name + ".part")
-    total = 0
-    # the file's pinned size and SHA-256, when it has them (ModelScope's copy is checked against the same pin)
-    pin = REPO_PINS.get(ms[0], {}).get(ms[1].rsplit("/", 1)[-1]) if ms is not None else file_pin(url)
-    if pin is None and expect:                         # a file with its own pin (the Qwen4 GGUFs: Hugging Face or ModelScope, the same bytes)
-        pin = (int(expect[0]), str(expect[1])) if expect[0] and expect[1] else None
-    for _unpinned in range(2):                         # the size: one request under the network rule (no more 5 x 60 s in silence)
-        try:
-            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "strata-setup"})
-            with _open_net(req) as r:
-                total = int(r.headers.get("Content-Length", 0) or 0)
-            break
-        except urllib.error.HTTPError as e:
-            if e.code == 404 and hf_unpinned(url) != url:  # the pinned revision is gone from the repository
-                if not allow_unpinned():
-                    fail(f"the pinned version of {what or dst.name} is no longer on Hugging Face",
-                         "update Strata: a newer version pins the files that are there now")
-                warn(f"{what or dst.name}: not at the pinned revision any more; downloading the repository's "
-                     "current file (not checked against a SHA-256)")
-                url = hf_unpinned(url)
-                pin = None
+
+    candidates = _model_download_candidates(url, pin_here=pin_here, expect=expect)
+    # Build mirror set when file has a verified pin so .part chunks seamlessly continue across fallback mirrors
+    cand_urls = tuple(u for u, _ in candidates)
+    eff_mirrors = mirrors if mirrors else (cand_urls if (pin_here and len(cand_urls) > 1) else ())
+
+    for cand_idx, (cand_url, ms) in enumerate(candidates):
+        has_fallback = cand_idx + 1 < len(candidates)
+        cur_url = cand_url
+        # For a fallback ModelScope candidate, skip cleanly if its published size drifts from the pin.
+        if cand_idx > 0 and ms is not None:
+            _ms_pin_size = pin_here[0] if pin_here else (int(expect[0]) if expect and expect[0] else 0)
+            _ms_m = ms_meta(*ms, timeout=8) if _ms_pin_size else None
+            if _ms_m is not None and _ms_m[0] and _ms_m[0] != _ms_pin_size:
                 continue
-            words = http_words(e.code, url)
-            orig_host = (urllib.parse.urlsplit(url).hostname or "").lower()
-            final_host = (urllib.parse.urlsplit(getattr(e, "url", "") or "").hostname or "").lower()
-            redirected_cdn_403 = e.code == 403 and bool(final_host) and final_host != orig_host
-            if words and not redirected_cdn_403 and (e.code != 403 or "huggingface" in orig_host):   # a repository that needs access or is not there: say so, not "check your internet connection"
-                fail(*words)
-            if e.code in (403, 405, 501):                # HEAD refused (a pre-signed link is for GET only, some storage hosts answer HEAD with 403): the size comes from a ranged GET below
+        part = dst.with_name(dst.name + ".part")
+        total = 0
+        # the file's pinned size and SHA-256, when it has them (ModelScope's copy is checked against the same pin)
+        pin = REPO_PINS.get(ms[0], {}).get(ms[1].rsplit("/", 1)[-1]) if ms is not None else file_pin(cur_url)
+        if pin is None and expect:                         # a file with its own pin (the Qwen4 GGUFs: Hugging Face or ModelScope, the same bytes)
+            pin = (int(expect[0]), str(expect[1])) if expect[0] and expect[1] else None
+        probe_failed = False
+        for _unpinned in range(2):                         # the size: one request under the network rule (no more 5 x 60 s in silence)
+            try:
+                req = urllib.request.Request(cur_url, method="HEAD", headers={"User-Agent": "strata-setup"})
+                with _open_net(req) as r:
+                    if netpolicy.is_html_challenge(r.headers, b"", cur_url):
+                        raise OSError(f"{netpolicy.host_of(cur_url)} returned an HTML challenge page")
+                    total = int(r.headers.get("Content-Length", 0) or 0)
                 break
-            fail(f"cannot reach {url.split('/')[2]} ({e})",
-                 "check your internet connection and run it again" + proxy_hint() + source_hint(url))
-        except tls.CertificateProblem as e:           # the same answer every time: no retry
-            fail(f"cannot download from {url.split('/')[2]}: its security certificate was not accepted", str(e))
-        except netpolicy.NetFailure as e:
-            net_fail(e, url, what)
-        except (OSError, http.client.HTTPException) as e:
-            fail(f"cannot reach {url.split('/')[2]} ({e})",
-                 "check your internet connection and run it again" + proxy_hint() + source_hint(url))
-    if not total:
-        total = range_total(url)
-    meta = ms_meta(*ms) if ms is not None else None
-    if not also and ms is not None:
-        _ms_alt = GYRO_MS_ALT_SHAS.get(ms[1].rsplit("/", 1)[-1])
-        if _ms_alt and meta is not None and meta[1] and meta[1].lower() == _ms_alt[1].lower():
-            also = (_ms_alt,)
-            also_note = "ModelScope serves the current upstream Gyro revision"
-    expected_size = pin[0] if pin else (int(expect[0]) if expect and expect[0] else 0)
-    if not total:                                  # published size also governs partial-file completion
-        total = expected_size or (meta[0] if meta else 0)
-    if expected_size and total and total != expected_size:  # not the pinned/expected file: stop before the download, not after
-        fail(f"{what or dst.name} is {total:,} bytes on {url.split('/')[2]}, not the pinned {expected_size:,}",
-             "update Strata (the file there has changed since this version pinned it)")
-    label = what or dst.name
-    if bad.is_file() and not dst.exists() and total:
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and hf_unpinned(cur_url) != cur_url:  # the pinned revision is gone from the repository
+                    if not allow_unpinned():
+                        fail(f"the pinned version of {what or dst.name} is no longer on Hugging Face",
+                             "update Strata: a newer version pins the files that are there now")
+                    warn(f"{what or dst.name}: not at the pinned revision any more; downloading the repository's "
+                         "current file (not checked against a SHA-256)")
+                    cur_url = hf_unpinned(cur_url)
+                    pin = None
+                    continue
+                words = http_words(e.code, cur_url)
+                orig_host = (urllib.parse.urlsplit(cur_url).hostname or "").lower()
+                final_host = (urllib.parse.urlsplit(getattr(e, "url", "") or "").hostname or "").lower()
+                redirected_cdn_403 = e.code == 403 and bool(final_host) and final_host != orig_host
+                if words and not redirected_cdn_403 and (e.code != 403 or "huggingface" in orig_host):   # a repository that needs access or is not there: say so, not "check your internet connection"
+                    if has_fallback and ms is not None:
+                        probe_failed = True
+                        break
+                    fail(*words)
+                if e.code in (403, 405, 501):                # HEAD refused (a pre-signed link is for GET only, some storage hosts answer HEAD with 403): the size comes from a ranged GET below
+                    break
+                if has_fallback and _is_failover_error(e):
+                    probe_failed = True
+                    warn(f"{what or dst.name}: {netpolicy.host_of(cur_url)} answered HTTP {e.code}; switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                    break
+                fail(f"cannot reach {cur_url.split('/')[2]} ({e})",
+                     "check your internet connection and run it again" + proxy_hint() + source_hint(cur_url))
+            except tls.CertificateProblem as e:           # the same answer every time: no retry
+                fail(f"cannot download from {cur_url.split('/')[2]}: its security certificate was not accepted", str(e))
+            except netpolicy.NetFailure as e:
+                if has_fallback:
+                    probe_failed = True
+                    warn(f"{what or dst.name}: {e.host} could not be reached ({e.kind}); switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                    break
+                net_fail(e, cur_url, what)
+            except (OSError, http.client.HTTPException) as e:
+                if has_fallback and _is_failover_error(e):
+                    probe_failed = True
+                    warn(f"{what or dst.name}: {netpolicy.host_of(cur_url)} failed ({e}); switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                    break
+                fail(f"cannot reach {cur_url.split('/')[2]} ({e})",
+                     "check your internet connection and run it again" + proxy_hint() + source_hint(cur_url))
+        if probe_failed:
+            continue
+        if not total:
+            total = range_total(cur_url)
+        meta = ms_meta(*ms, timeout=8) if ms is not None else None
+        cand_also, cand_also_note = also, also_note
+        if not cand_also and ms is not None:
+            _ms_alt = GYRO_MS_ALT_SHAS.get(ms[1].rsplit("/", 1)[-1])
+            if _ms_alt and meta is not None and meta[1] and meta[1].lower() == _ms_alt[1].lower():
+                cand_also = (_ms_alt,)
+                cand_also_note = "ModelScope serves the current upstream Gyro revision"
+        expected_size = pin[0] if pin else (int(expect[0]) if expect and expect[0] else 0)
+        if not total:                                  # published size also governs partial-file completion
+            total = expected_size or (meta[0] if meta else 0)
+        if expected_size and total and total != expected_size:  # not the pinned/expected file: stop before the download, not after
+            if has_fallback and ms is not None:
+                warn(f"{what or dst.name}: {netpolicy.host_of(cur_url)} has {total:,} bytes instead of {expected_size:,}; switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                continue
+            fail(f"{what or dst.name} is {total:,} bytes on {cur_url.split('/')[2]}, not the pinned {expected_size:,}",
+                 "update Strata (the file there has changed since this version pinned it)")
+        label = what or dst.name
+        if bad.is_file() and not dst.exists() and total:
+            try:
+                if shutil.disk_usage(dst.parent).free < total + (1 << 30):
+                    bad.unlink()                           # no room for the new copy beside the kept one
+                    say(f"  Not enough free space for a new copy of {dst.name} beside the kept one ({bad.name}): the kept file was removed.")
+            except OSError:
+                pass
+        conns = dl_connections()
+        min_par = DL_MIN_PARALLEL if min_parallel is None else min_parallel
+        fixed = pin if pin else (meta if meta is not None and meta[1] else None)
+        again = (lambda: repair_download(cur_url, dst, total, label, conns)) if total >= min_par and conns > 1 else None
+        if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
+            if fixed:                                      # a file that has a fixed hash is checked, not just marked
+                verify_sha256(dst, *fixed, repair=again, also=cand_also, also_note=cand_also_note)
+                drop_bad(dst)
+            else:
+                mark(dst)
+            _cleanup_stale_part(dst)
+            ok(f"{what or dst.name} already downloaded")
+            return
+        max_idle = 3 if has_fallback else None
         try:
-            if shutil.disk_usage(dst.parent).free < total + (1 << 30):
-                bad.unlink()                           # no room for the new copy beside the kept one
-                say(f"  Not enough free space for a new copy of {dst.name} beside the kept one ({bad.name}): the kept file was removed.")
-        except OSError:
-            pass
-    conns = dl_connections()
-    min_par = DL_MIN_PARALLEL if min_parallel is None else min_parallel
-    fixed = pin if pin else (meta if meta is not None and meta[1] else None)
-    again = (lambda: repair_download(url, dst, total, label, conns)) if total >= min_par and conns > 1 else None
-    if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
-        if fixed:                                      # a file that has a fixed hash is checked, not just marked
-            verify_sha256(dst, *fixed, repair=again, also=also, also_note=also_note)
+            with next_source_follows(has_fallback):
+                if not (total >= min_par and conns > 1 and parallel_download(cur_url, part, total, label, conns, dst.name, eff_mirrors, switch_below, max_idle_rounds=max_idle)):
+                    _claim_part(part, cur_url, None, eff_mirrors)
+                    prev_cap = getattr(_SINGLE_IDLE_CAP, "value", None)
+                    _SINGLE_IDLE_CAP.value = max_idle
+                    try:
+                        download_single(cur_url, part, total, label)
+                    finally:
+                        _SINGLE_IDLE_CAP.value = prev_cap
+                if total and part.stat().st_size != total:
+                    fail(f"could not finish downloading {dst.name}: {part.stat().st_size:,} bytes on disk, the server says {total:,}",
+                         "check your internet connection and run it again (the download resumes where it stopped)")
+        except SystemExit:
+            if has_fallback:
+                warn(f"{label}: {netpolicy.host_of(cur_url)} did not finish; switching to {netpolicy.host_of(candidates[cand_idx + 1][0])}")
+                continue
+            raise
+        try:
+            atomic.replace(part, dst, on_wait=lambda: say(f"  finishing {dst.name}: another program (a virus scanner or the indexer) has it open; waiting for it to let go ..."))
+            # (waits a moment for a virus scanner or indexer that holds the file)
+        except OSError as e:
+            fail(f"cannot finish {dst.name}: {e}", "close any program that has the file open and run setup again")
+        for side in (".chunks", ".src"):
+            part.with_name(part.name + side).unlink(missing_ok=True)
+        if pin:
+            verify_sha256(dst, *pin, repair=again, also=cand_also, also_note=cand_also_note)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
+            drop_bad(dst)
+        elif meta is not None and meta[1]:
+            verify_sha256(dst, meta[0], meta[1], repair=again)   # ModelScope's published hash; kept in the finish mark
             drop_bad(dst)
         else:
+            if ms is not None:
+                warn(f"{what or dst.name}: ModelScope publishes no SHA-256 for it: the file is not verified")
             mark(dst)
-        ok(f"{what or dst.name} already downloaded")
+        ok(f"{what or dst.name} downloaded")
         return
-    if not (total >= min_par and conns > 1 and parallel_download(url, part, total, label, conns, dst.name, mirrors, switch_below)):
-        _claim_part(part, url, None, mirrors)
-        download_single(url, part, total, label)
-    if total and part.stat().st_size != total:
-        fail(f"could not finish downloading {dst.name}: {part.stat().st_size:,} bytes on disk, the server says {total:,}",
-             "check your internet connection and run it again (the download resumes where it stopped)")
-    try:
-        atomic.replace(part, dst, on_wait=lambda: say(f"  finishing {dst.name}: another program (a virus scanner or the indexer) has it open; waiting for it to let go ..."))
-        # (waits a moment for a virus scanner or indexer that holds the file)
-    except OSError as e:
-        fail(f"cannot finish {dst.name}: {e}", "close any program that has the file open and run setup again")
-    for side in (".chunks", ".src"):
-        part.with_name(part.name + side).unlink(missing_ok=True)
-    if pin:
-        verify_sha256(dst, *pin, repair=again, also=also, also_note=also_note)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
-        drop_bad(dst)
-    elif meta is not None and meta[1]:
-        verify_sha256(dst, meta[0], meta[1], repair=again)   # ModelScope's published hash; kept in the finish mark
-        drop_bad(dst)
-    else:
-        if ms is not None:
-            warn(f"{what or dst.name}: ModelScope publishes no SHA-256 for it: the file is not verified")
-        mark(dst)
-    ok(f"{what or dst.name} downloaded")
 
 
 def whole_shard(s: Path) -> bool:
@@ -6897,11 +7338,19 @@ def setup_images(a, gpu: dict, hip: bool, models_dir: Path) -> dict | None:
     backend, quant, _ = image_backend_choice(a, gpu, hip)
     say(f"  Image generation: Qwen-Image-2.1-Turbo {quant} on {backend} (8 steps, CFG 1; POST /v1/images/generations)")
     say("  " + QI.LICENSE_NOTE)
-    need = sum(QI.FILES[k][2] for k in (quant, "vae", "llm")) / 1e9
+    need = 0.0
+    for k in (quant, "vae", "llm"):
+        exp = QI.FILES[k][2]
+        dst_i = QI.local_path(models_dir, k)
+        if dst_i.is_file() and (done(dst_i) or dst_i.stat().st_size == exp):
+            continue
+        part_i = dst_i.with_name(dst_i.name + ".part")
+        have_i = part_i.stat().st_size if part_i.is_file() else 0
+        need += max(0, exp - have_i) / 1e9
     if ask(f"Download the image model ({need:.1f} GB) and set up image generation?", ["y", "n"], "y", a.yes) != "y":
         return None
     models_dir.mkdir(parents=True, exist_ok=True)
-    if free_gb(models_dir) < need + 5:
+    if need and free_gb(models_dir) < need + 5:
         warn(f"less than {need + 5:.0f} GB free for the image model: the download may run out of disk space")
     noise = getattr(a, "image_noise", None) == "on"
     vae = getattr(a, "image_vae", None) == "on"
@@ -12710,7 +13159,7 @@ def qwen4_ms_mismatch(role: str, build: str | None, sha: str) -> str | None:
     if repo in _QWEN4_MS_META_UNAVAILABLE:
         return None
     remote = qwen4_family.gguf_remote(build)[role]
-    meta = ms_meta(repo, remote, timeout=4)
+    meta = ms_meta(repo, remote, timeout=8)
     if meta is None:
         if repo not in _ms_files:  # an unavailable listing, as opposed to a missing path in a listing
             _QWEN4_MS_META_UNAVAILABLE.add(repo)
@@ -12857,9 +13306,14 @@ def qwen4_download(name: str, dst: Path, what: str | None = None, *, subdir: str
 
 
 def qwen4_gguf_have(a, dst: Path, size) -> bool:
-    if not dst.is_file() or dst.with_name(dst.name + ".part").exists():
+    if not dst.is_file():
         return False
-    return bool(done(dst) or getattr(a, "gguf_dir", None) or size is None or dst.stat().st_size == size)
+    if done(dst) or getattr(a, "gguf_dir", None):
+        _cleanup_stale_part(dst)
+        return True
+    if size is not None and dst.stat().st_size == size and not dst.with_name(dst.name + ".part").exists():
+        return True
+    return False
 
 
 def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Path | None:
@@ -16086,6 +16540,7 @@ def inkling_have(a, dst: Path) -> bool:
     if not dst.is_file():
         return False
     if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        _cleanup_stale_part(dst)
         return True
     pins = inkling_family.pins_for(dst.name)
     return bool(pins and any(dst.stat().st_size == p[0] for p in pins) and not dst.with_name(dst.name + ".part").exists())
@@ -16378,7 +16833,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             p = folder / n
             if not inkling_have(a, p):
                 part = p.with_name(p.name + ".part")
-                left += (inkling_family.size_of(n) - (part.stat().st_size if part.is_file() else 0)) / 1e9
+                left += max(0, inkling_family.size_of(n) - (part.stat().st_size if part.is_file() else 0)) / 1e9
         if left and free_gb(folder) < left:
             fail(f"not enough free disk space in {folder}: need ~{left:.1f} GB, {free_gb(folder):.1f} GB free",
                  ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
@@ -16544,8 +16999,8 @@ def preview_family(a) -> int:
         want.append(fam["mmproj"])
     folder = Path(a.models_dir) / (fam["tag"] + model)
     files = [folder / w for w in want]
-    left = sum(fam["sha256"][f.name][0] - (f.with_name(f.name + ".part").stat().st_size
-                                           if f.with_name(f.name + ".part").is_file() else 0)
+    left = sum(max(0, fam["sha256"][f.name][0] - (f.with_name(f.name + ".part").stat().st_size
+                                                  if f.with_name(f.name + ".part").is_file() else 0))
                for f in files if not (f.exists() and done(f))) / 1e9
     if left and free_gb(folder) < left:
         fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free", ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
@@ -16803,7 +17258,9 @@ def mac_control_setup(a) -> int:
     mark_whole_unless_pinned(files, model_hf(fam, model) if fam.get("hf") else None, bool(a.gguf_dir))     # a whole file copied in by hand has no finish mark
     repacked = family == "unsloth" and len(files) > 2           # Unsloth's many-shard set: one GGUF for the GPU (mac_repack), the n-gram table left in its shard
     native = data / "metal" / f"{tag.lower()}-metal.gguf"
-    need = MF.install_disk_gb(model, 0 if a.gguf_dir or all(s.exists() and done(s) for s in files) else MODELS[model]["download_gb"]) \
+    on_disk_mac = sum((s.stat().st_size if s.is_file() else (s.with_name(s.name + ".part").stat().st_size if s.with_name(s.name + ".part").is_file() else 0)) for s in files) / 1e9
+    dl_left_mac = 0.0 if a.gguf_dir or all(s.exists() and done(s) for s in files) else max(MODELS[model]["download_gb"] - on_disk_mac, 0.0)
+    need = MF.install_disk_gb(model, dl_left_mac) \
         - (MF.repacked_gb(model) if native.exists() and done(native) else 0.0)
     if free_gb(models_dir if models_dir.exists() else data) < need:
         warn(f"about {need:.0f} GB are needed on the disk: kept as you chose; it may run out")
@@ -17047,9 +17504,18 @@ def dsv41_have(a, dst: Path) -> bool:
     if not dst.is_file():
         return False
     if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        _cleanup_stale_part(dst)
         return True
     size = dsv41_family.size_of(dst.name)
-    return bool(size and dst.stat().st_size == size and not dst.with_name(dst.name + ".part").exists())
+    if not (size and dst.stat().st_size == size):
+        return False
+    if not dst.with_name(dst.name + ".part").exists():
+        return True
+    if dst.suffix.lower() == ".gguf" and whole_shard(dst):
+        _cleanup_stale_part(dst)
+        mark(dst, "whole (checked against its own tensor directory)")
+        return True
+    return False
 
 
 def dsv41_fetch(a, filename: str, folder: Path, own: bool) -> Path:
@@ -17167,6 +17633,19 @@ def install_dsv41(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
         path = local
     else:
         shards = dsv41_family.shards_of(model)
+        # #12131: subtract BOTH already-completed shards AND existing `.part` file sizes on resume
+        need_files = [(s, dsv41_family.size_of(s) or 0) for s in shards]
+        need_files.append((dsv41_family.ENGRAM_IQ4_FILE, dsv41_family.size_of(dsv41_family.ENGRAM_IQ4_FILE) or 0))
+        if pl.use_dspark:
+            need_files.append((dsv41_family.DSPARK_FILE, dsv41_family.size_of(dsv41_family.DSPARK_FILE) or 0))
+        if vision:
+            need_files.append((dsv41_family.MMPROJ_FILE, dsv41_family.size_of(dsv41_family.MMPROJ_FILE) or 0))
+        left = remaining_download_bytes(folder, need_files, have_fn=lambda p: dsv41_have(a, p)) / 1e9
+        free_d = free_gb(folder) if (folder.exists() or folder.parent.exists()) else None
+        if left > 0.05 and free_d is not None and free_d < left:
+            fail(f"not enough free disk space in {folder}: need ~{left:.1f} GB, {free_d:.1f} GB free",
+                 ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"),
+                 kind="no_space", path=str(folder), free_bytes=int(free_d * 1e9), needed_bytes=int(left * 1e9))
         fetched = [dsv41_fetch(a, shard, folder, own) for shard in shards]
         path = fetched[0]
     ok(f"model file: {path}")
@@ -17301,9 +17780,18 @@ def glimmer_have(a, dst: Path) -> bool:
     if not dst.is_file():
         return False
     if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        _cleanup_stale_part(dst)
         return True
     size = glimmer_family.size_of(dst.name)
-    return bool(size and dst.stat().st_size == size and not dst.with_name(dst.name + ".part").exists())
+    if not (size and dst.stat().st_size == size):
+        return False
+    if not dst.with_name(dst.name + ".part").exists():
+        return True
+    if dst.suffix.lower() == ".gguf" and whole_shard(dst):
+        _cleanup_stale_part(dst)
+        mark(dst, "whole (checked against its own tensor directory)")
+        return True
+    return False
 
 
 def glimmer_fetch(a, filename: str, folder: Path, own: bool) -> Path:
@@ -17523,6 +18011,14 @@ def install_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted
 
     step(5, f"downloading {fam['title']} {model}")
     model_name = glimmer_family.build_file(model)
+    if local is None:
+        need_files = [(n, glimmer_family.size_of(n) or 0) for n in glimmer_family.files_of(model, vision=vision, dflash=pl.use_dflash)]
+        left = remaining_download_bytes(folder, need_files, have_fn=lambda p: glimmer_have(a, p)) / 1e9
+        free_g = free_gb(folder) if (folder.exists() or folder.parent.exists()) else None
+        if left > 0.05 and free_g is not None and free_g < left:
+            fail(f"not enough free disk space in {folder}: need ~{left:.1f} GB, {free_g:.1f} GB free",
+                 ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"),
+                 kind="no_space", path=str(folder), free_bytes=int(free_g * 1e9), needed_bytes=int(left * 1e9))
     path = local if local is not None else glimmer_fetch(a, model_name, folder, own)
     ok(f"model file: {path}")
 
@@ -17663,6 +18159,7 @@ def nemochonk_have(a, dst: Path) -> bool:
     if not dst.is_file():
         return False
     if done(dst) or bool(getattr(a, "gguf_dir", None)):
+        _cleanup_stale_part(dst)
         return True
     pin = nemochonk_family.ALL_FILES.get(dst.name) or nemochonk_family.TOKENIZER_FILES.get(dst.name)
     return bool(pin and dst.stat().st_size == pin[0] and not dst.with_name(dst.name + ".part").exists())
@@ -19245,9 +19742,9 @@ def main() -> int:
     mark_whole_unless_pinned([] if ready else shards, model_hf(fam, model) if fam.get("hf") else None, bool(a.gguf_dir))   # #173: a whole file copied in by hand has no finish mark
     have_model = all(ready_verified(ready_where(models_dir, f), f[5]) for f in ready_needed(model, models_dir)) if ready else \
         all(s.exists() and (done(s) or a.gguf_dir) for s in shards)
-    # #425 (jctaborda): a download that resumes needs room only for what is still missing - the finished shards and
-    # the .part files already on the disk count
-    on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9
+    # #425 (jctaborda) / #12131: a download that resumes needs room only for what is still missing - the finished shards and
+    # the .part files already on the disk count (without double-counting if a stale .part sits beside a finished shard)
+    on_disk = sum((s.stat().st_size if s.is_file() else (s.with_name(s.name + ".part").stat().st_size if s.with_name(s.name + ".part").is_file() else 0)) for s in shards) / 1e9
     to_fetch = 0 if a.gguf_dir or have_model else max(MODELS[model]["download_gb"] - on_disk, 0)
     if ready and not have_model and MODELS[model].get("prepare") and prepared_done(model, models_dir):
         to_fetch = sum(f[4] for f in ready_needed(model, models_dir)

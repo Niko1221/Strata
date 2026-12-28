@@ -708,6 +708,24 @@ class Catalog:
             base = Path(self.data_dir())
         except Exception:                                  # noqa: BLE001
             base = None
+        def _on_disk_gb(folder: Path, expected_map: dict[str, int]) -> float:
+            """Bytes already on disk in `folder` across completed files AND `.part` files (deduped & clamped, #12131)."""
+            total_b = 0
+            for fname, exp in expected_map.items():
+                exp_i = int(exp or 0)
+                p = folder / fname
+                part = folder / (fname + ".part")
+                try:
+                    if p.is_file():
+                        sz = p.stat().st_size
+                        total_b += min(sz, exp_i) if exp_i else sz
+                    elif part.is_file():
+                        sz = part.stat().st_size
+                        total_b += min(sz, exp_i) if exp_i else sz
+                except OSError:
+                    pass
+            return total_b / 1e9
+
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
                 continue
@@ -719,37 +737,50 @@ class Catalog:
                         from strata_control import hy4_family, hy4_gguf
                         gguf_build = hy4_gguf.canonical(r.model)
                         if gguf_build:
-                            got = sum(p.stat().st_size for p in hy4_gguf.local_files(folder, build=gguf_build).values()) / 1e9
+                            exp_map = {n: hy4_gguf.size_of(n) or 0 for n in hy4_gguf.files_of(gguf_build, True)}
+                            got = _on_disk_gb(folder, exp_map)
                         else:
-                            got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                      if f.name in hy4_family.FILES) / 1e9
+                            exp_map = {n: hy4_family.FILES[n][0] for n in hy4_family.FILES}
+                            got = _on_disk_gb(folder, exp_map)
                     elif r.family == "inkling-2-mini":
                         from strata_control import inkling_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in inkling_family.ALL_FILES) / 1e9
+                        exp_map = {n: inkling_family.ALL_FILES[n][0] for n in inkling_family.ALL_FILES}
+                        got = _on_disk_gb(folder, exp_map)
                     elif r.family == "ling-3.2-air":
                         from strata_control import ling32_family
-                        got = sum(f.stat().st_size for f in folder.glob("*.strata")
-                                  if f.name in ling32_family.FILES) / 1e9
+                        exp_map = {n: ling32_family.FILES[n][0] for n in ling32_family.FILES}
+                        got = _on_disk_gb(folder, exp_map)
                     elif r.family == "nemochonk":
                         from strata_control import nemochonk_family
                         need_names = set(nemochonk_family.files_of(r.model, True, True)) if r.model in nemochonk_family.ALL_MODEL_FILES else set(nemochonk_family.ALL_FILES)
-                        got = sum(f.stat().st_size for f in folder.iterdir()
-                                  if f.is_file() and f.name in need_names) / 1e9
+                        exp_map = {n: nemochonk_family.size_of(n) for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
                     elif r.family == "glimmer":
                         from strata_control import glimmer_family
                         resolved_g = glimmer_family.resolve_build(r.model)
                         need_names = set(glimmer_family.files_of(resolved_g, True, True)) if resolved_g else set(glimmer_family.FILE_BYTES)
-                        got = sum(f.stat().st_size for f in folder.glob("*.gguf")
-                                  if f.name in need_names) / 1e9
+                        exp_map = {n: glimmer_family.size_of(n) or 0 for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
+                    elif r.family == "deepseek41":
+                        from strata_control import dsv41_family
+                        resolved_d = dsv41_family.resolve_build(r.model)
+                        need_names = set(dsv41_family.files_of(resolved_d, vision=True, dspark=True, engram="iq4_nl")) if resolved_d else set(dsv41_family.FILE_BYTES)
+                        exp_map = {n: dsv41_family.size_of(n) or 0 for n in need_names}
+                        got = _on_disk_gb(folder, exp_map)
                     elif r.family == "qwen4-35b-a3b":
                         from strata_control import qwen4_family
-                        gguf_names = {v[0] for v in qwen4_family.gguf_files(r.model).values()}      # this quant's shard 1 and the shared files
-                        got = sum(f.stat().st_size for f in folder.iterdir()
-                                  if f.name in qwen4_family.FILES or f.name in gguf_names) / 1e9
+                        exp_map = {n: qwen4_family.FILES[n][0] for n in qwen4_family.FILES}
+                        for v in qwen4_family.gguf_files(r.model).values():
+                            exp_map[v[0].rsplit("/", 1)[-1]] = v[1]
+                        got = _on_disk_gb(folder, exp_map)
                     else:
-                        got = sum(f.stat().st_size for f in folder.glob("*.gguf")
-                                  if not f.name.lower().startswith("mmproj")) / 1e9
+                        done_names = {f.name for f in folder.glob("*.gguf") if not f.name.lower().startswith("mmproj")}
+                        got_b = sum((folder / name).stat().st_size for name in done_names)
+                        for p in folder.glob("*.gguf.part"):
+                            base_name = p.name[:-5]
+                            if not base_name.lower().startswith("mmproj") and base_name not in done_names:
+                                got_b += p.stat().st_size
+                        got = got_b / 1e9
                 except OSError:
                     got = 0.0
             need = max(r.download_gb - got, 0.0) + DISK_ROOM_GB
@@ -855,7 +886,8 @@ class Catalog:
         _m, families, _c, _s = self.tables()
         all_families = _merge_families(self, families)
         models = Path(base) / "models"
-        if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
+        fam_meta = all_families.get(family, {})
+        if any(fam_meta.get(k) for k in ("hy4", "inkling", "ling32", "qwen4", "dsv41", "glimmer", "nemochonk")) or family in ("deepseek41", "glimmer", "nemochonk"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
         own = models / (all_families[family].get("tag", "") + model)
