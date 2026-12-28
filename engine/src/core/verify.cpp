@@ -1055,6 +1055,7 @@ Verifier::~Verifier() {
     if (tap_file_) std::fclose(tap_file_);
 #if !defined(STRATA_GPU_METAL)   // (on Metal tap_dev_ is the window's unified-memory buffer, not an allocation of this object)
     if (tap_dev_) cudaFree(tap_dev_);
+    if (xtap_dev_) cudaFree(xtap_dev_);
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
@@ -1424,7 +1425,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     return true;
 #endif
-    if (expert_tap_path() != nullptr) expert_tap_open(ExpertLog{});   // CUDA / HIP: the window keeps no log of its routed ids yet
     // a window past kVerifyMaxT tokens runs as two token groups of at most kVerifyMaxT (record_window): the CPU experts
     // see one group at a time (and take a wider group as jobs of at most cpu::MAXT tokens)
     if (max_t < 2 || max_t > strata::kernels::kVerifyLongT) {
@@ -1855,6 +1855,30 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #endif
     }
     prof_on_ = std::getenv("STRATA_VERIFY_PROFILE") != nullptr;
+    if (expert_tap_path() != nullptr && xtap_dev_ == nullptr && !(lb_ == 0 && le_ == g.n_layers)) {
+        // a stage of a layer split runs part of the layers: no stage has a whole window's log, so none opens the file
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "strata: expert tap off: a layer split across GPUs is not recorded yet (STRATA_EXPERT_TAP)\n");
+        said = true;
+    } else if (expert_tap_path() != nullptr && xtap_dev_ == nullptr) {
+        // STRATA_EXPERT_TAP on CUDA / HIP (expert_tap.hpp): the file first, then the device log record_window copies into.  A window
+        // recorded with the log null has no copy in it, so the setting off costs nothing.
+        ExpertLog log;
+        log.n_layers = (int) g.n_layers; log.n_experts = (int) g.n_expert; log.topk = (int) K; log.max_rows = (int) T;
+        if (expert_tap_open(log)) {
+            const size_t nx = (size_t) g.n_layers * (size_t) T * (size_t) K;
+            if (cudaMalloc((void**) &xtap_dev_, nx * 4) == cudaSuccess) {
+                cudaMemset(xtap_dev_, 0xff, nx * 4);   // -1: no id yet
+                xtap_host_.assign(nx, -1);
+                xtap_rows_ = (int) T; xtap_k_ = (int) K;
+                log.ids = xtap_host_.data();
+            } else {
+                xtap_dev_ = nullptr;
+                cudaGetLastError();
+            }
+            expert_tap_start(log);
+        }
+    }
     if (const char* rs = std::getenv("STRATA_ROUTE_STATS"); rs != nullptr && rs[0] == '1') {
         const size_t nrs = (size_t) 17 * (size_t) g.n_layers * 16;   // [T 0..16][layer][row 0..15]
         if (cudaMalloc((void**) &rs_dev_, nrs * 8) == cudaSuccess) {
@@ -4905,6 +4929,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
+        // STRATA_EXPERT_TAP: this layer's final routed ids into its rows of the log; ids_ is rewritten by the next layer's router.
+        // A kernel, not a memcpy node: a memcpy in the middle of a layer cuts the programmatic edges and splits a WDDM submission.
+        if (xtap_dev_ != nullptr && (int) K == xtap_k_ && tb + n <= xtap_rows_)
+            copy_i32_from_mapped(xtap_dev_ + ((size_t) l * (size_t) xtap_rows_ + (size_t) tb) * K, ids_ + tb * K, (int64_t) n * K, cs);
         if (layer_ar_here) {
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
@@ -5895,6 +5923,25 @@ void Verifier::expert_tap_start(const ExpertLog& log) {
                  log.n_experts, log.topk, xtap_.bytes());
 }
 
+// CUDA / HIP: the device log of the window that has just run, read back and published.  Decode windows of a verifier that runs every
+// layer itself only: a prompt read as verify windows is not counted (as on Metal), a stage of a layer split holds part of the layers
+// (init opens no file there), and the start-up warm-up is held (expert_tap_hold).
+void Verifier::expert_tap_fetch(int rows, int64_t pos) {
+#if defined(STRATA_GPU_METAL)
+    (void) rows; (void) pos;
+#else
+    // head_sampling_ is off while a prompt is read through windows (solo or batch slots): those are not decode windows
+    if (!xtap_.on() || xtap_hold_ || xtap_dev_ == nullptr || xtap_log_.ids == nullptr || next_ != nullptr || !head_sampling_) return;
+    if (rows < 1 || rows > xtap_rows_ || cs_ == nullptr) return;
+    if (cudaMemcpyAsync(xtap_host_.data(), xtap_dev_, xtap_host_.size() * 4, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    xtap_.publish(xtap_host_.data(), rows, pos);
+#endif
+}
+
 std::string Verifier::route_stats_report() {
     if (!rs_on_ || rs_dev_ == nullptr || g_ == nullptr) return std::string();
     const int64_t L = g_->n_layers;
@@ -6777,6 +6824,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
+    // STRATA_EXPERT_TAP on CUDA / HIP: the device log is read and published when this window has run (after on_device, so before it ends)
+    struct TapExit {
+        Verifier& v; int T; int64_t pos0; bool ok = false;
+        ~TapExit() { if (ok) v.expert_tap_fetch(T, pos0); }
+    } tap_exit{*this, T, pos0};
     last_batch_ = false;
     split_logits_materialized_ = false;
     bp_state_.reset_materialized();
@@ -7468,6 +7520,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     progress_at("decode");
     progress_beat();
+    tap_exit.ok = true;
     return true;
 }
 
@@ -9532,6 +9585,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
+        if (xtap_dev_ != nullptr) {   // the expert tap: row t is slot rows[t]'s token; last_pos is the highest of the rows' positions (expert_tap.hpp)
+            int64_t top = pos[0];
+            for (int t = 1; t < S; ++t) top = std::max(top, pos[t]);
+            expert_tap_fetch(S, top);
+        }
         progress_at("decode");
         progress_beat();
         return true;
@@ -9609,6 +9667,11 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
+    if (xtap_dev_ != nullptr) {   // the expert tap: row t is slot rows[t]'s token; last_pos is the highest of the rows' positions (expert_tap.hpp)
+        int64_t top = pos[0];
+        for (int t = 1; t < S; ++t) top = std::max(top, pos[t]);
+        expert_tap_fetch(S, top);
+    }
     progress_at("decode");
     progress_beat();
     return true;

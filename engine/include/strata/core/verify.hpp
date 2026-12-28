@@ -813,6 +813,12 @@ private:
     void expert_tap_start(const ExpertLog& log);
     void expert_tap_publish(int rows, int64_t pos) { if (xtap_.on() && !xtap_hold_) xtap_.publish(xtap_log_.ids, rows, pos); }
     bool xtap_hold_ = false;   // expert_tap_hold: the windows run now are not a request's (the start-up warm-up)
+    // CUDA / HIP: the log is a device buffer (n_layers x max_t x k) that record_window copies each layer's routed ids into after its
+    // router; expert_tap_fetch reads it back once a decode window has run and publishes it.  Null and unused with the setting off.
+    int32_t* xtap_dev_ = nullptr;
+    std::vector<int32_t> xtap_host_;
+    int xtap_rows_ = 0, xtap_k_ = 0;
+    void expert_tap_fetch(int rows, int64_t pos);
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)

@@ -13977,6 +13977,7 @@
   {
    "name": "STRATA_EXPERT_TAP",
    "backends": [
+    "cuda-hip",
     "metal"
    ],
    "reads": [
@@ -13996,7 +13997,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:314"
+    "docs/MAC.md:326"
    ],
    "first_commit": null,
    "first_date": null,
@@ -14005,7 +14006,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "core",
-   "note": "documented for users (docs/MAC.md:314); the value is the path of the tap file. Read by the shared verifier; only the Metal window keeps the log it needs, CUDA and HIP report it as not recorded",
+   "note": "documented for users (docs/MAC.md:326); the value is the path of the tap file. Read by the shared verifier; the Metal window and the CUDA / HIP verifier keep the log it needs (CUDA / HIP: one GPU, no layer split)",
    "retire_after": "",
    "retired_in": ""
   },

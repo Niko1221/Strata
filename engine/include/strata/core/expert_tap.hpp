@@ -7,7 +7,9 @@
 // log (ExpertLog below): every layer's routed ids of the last window, kept where the host can read them, because a window's layers
 // share one ids buffer and each layer's router overwrites it.
 //   Metal            the window copies each layer's ids into the log on the GPU (metal/kernels/expert_tap.metal)
-//   CUDA, HIP        no log yet: the setting is reported as not recorded and nothing else happens
+//   CUDA, HIP        the verifier copies each layer's ids into a device log after its router (record_window) and reads the log
+//                    back once a decode window has run (Verifier::expert_tap_fetch).  One GPU: a layer split across GPUs is
+//                    reported as not recorded.  HIP shares the code and has not been run.
 //   SYCL             has its own window code and does not read the setting
 // Windows: the file is mapped with POSIX calls, so open() fails there until it has a mapping of its own.
 //
