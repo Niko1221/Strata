@@ -1897,16 +1897,21 @@ struct Model::Impl {
     }
 
     bool vmm_alloc_slab_locked(int seq, int di, std::unique_lock<std::mutex>& lk,
-                               CUmemGenericAllocationHandle& out_h, std::string& err) {
+                               CUmemGenericAllocationHandle& out_h, std::string& err, bool allow_slow = true) {
         VmmDevPool& pool = vmm_pools[(size_t) di];
         static const size_t floor_mb = std::getenv("DS4_VMM_KV_FLOOR_MB")
             ? (size_t) std::max(32, std::atoi(std::getenv("DS4_VMM_KV_FLOOR_MB")))
-            : 96u;
+            : 160u;
         for (;;) {
             if (!pool.free_slabs.empty()) {
                 out_h = pool.free_slabs.back();
                 pool.free_slabs.pop_back();
                 return true;
+            }
+            if (!allow_slow) {
+                err = "DS4_VMM_KV fast-path slab deficit on CUDA" + std::to_string(pool.dev_id) +
+                      " (slow path disallowed while ring_active)";
+                return false;
             }
             size_t fr = 0, tot = 0;
             if (vmm_kv_grow) {
@@ -2045,7 +2050,7 @@ struct Model::Impl {
         return true;
     }
 
-    bool vmm_ensure_seq(int seq, int64_t need_pos, std::string& err, int64_t write_from = -1) {
+    bool vmm_ensure_seq(int seq, int64_t need_pos, std::string& err, int64_t write_from = -1, bool allow_slow = true) {
         if (!vmm_kv_on) return true;
         if (seq < 0 || (size_t) seq >= vmm_seq_regs.size()) return true;
         const int64_t wpos0 = write_from >= 0 ? write_from : seq_pos(seq);
@@ -2070,6 +2075,10 @@ struct Model::Impl {
             const size_t check_end = std::min(need_pages, rg.pages.size());
             for (size_t p = w_p0; p < check_end; ++p) {
                 if (p < rg.ro.size() && rg.ro[p]) {
+                    if (!allow_slow) {
+                        err = "DS4_VMM_KV CoW materialization disallowed while ring_active";
+                        return false;
+                    }
                     if (!vmm_cow_materialize_locked(seq, rg, p, lk, err)) return false;
                 }
             }
@@ -2081,7 +2090,7 @@ struct Model::Impl {
                 ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                 while (rg.pages.size() < need_pages) {
                     CUmemGenericAllocationHandle h = 0;
-                    if (!vmm_alloc_slab_locked(seq, rg.di, lk, h, err)) return false;
+                    if (!vmm_alloc_slab_locked(seq, rg.di, lk, h, err, allow_slow)) return false;
                     cudaSetDevice(rg.dev_id);
                     const CUdeviceptr paddr = rg.va + rg.pages.size() * pool.gran;
                     const CUresult mr = vmm_api.map(paddr, pool.gran, 0, h, 0);
@@ -2119,6 +2128,7 @@ struct Model::Impl {
         const int64_t wpos = seq_pos(seq);
         if (wpos >= vmm_seq_ro_end[(size_t) seq] && need_pos <= vmm_seq_water[(size_t) seq]) return false;
         std::lock_guard<std::mutex> lk(vmm_mu);
+        std::vector<size_t> dev_deficit(vmm_pools.size(), 0);
         for (const VmmRegion& rg : vmm_seq_regs[(size_t) seq]) {
             const VmmDevPool& pool = vmm_pools[(size_t) rg.di];
             const size_t need_rows = (size_t) (need_pos / rg.ratio) + 2u;
@@ -2133,9 +2143,11 @@ struct Model::Impl {
                 if (p < rg.ro.size() && rg.ro[p]) return true;
             }
             if (need_pages > rg.pages.size()) {
-                const size_t deficit = need_pages - rg.pages.size();
-                if (pool.free_slabs.size() < deficit) return true;
+                dev_deficit[(size_t) rg.di] += (need_pages - rg.pages.size());
             }
+        }
+        for (size_t di = 0; di < vmm_pools.size(); ++di) {
+            if (dev_deficit[di] > vmm_pools[di].free_slabs.size()) return true;
         }
         return false;
     }
@@ -2189,7 +2201,7 @@ struct Model::Impl {
         if (!vmm_kv_on || active_count <= 0 || vmm_seq_regs.empty()) return true;
         static const size_t floor_mb = std::getenv("DS4_VMM_KV_FLOOR_MB")
             ? (size_t) std::max(32, std::atoi(std::getenv("DS4_VMM_KV_FLOOR_MB")))
-            : 96u;
+            : 160u;
         const int64_t need_toks = std::max<int64_t>(0, prompt_toks);
         const int64_t pend_toks = std::max<int64_t>(0, pending_toks);
         std::lock_guard<std::mutex> lk(vmm_mu);
@@ -2430,6 +2442,13 @@ struct Model::Impl {
             for (size_t ri = 0; ri < sregs.size(); ++ri) {
                 VmmRegion& srg = sregs[ri];
                 VmmRegion& drg = dregs[ri];
+                if (srg.di != drg.di || srg.ratio != drg.ratio || srg.row_bytes != drg.row_bytes) {
+                    err = "vmm_fork_prefix: region layout mismatch at index " + std::to_string(ri);
+                    vmm_recompute_ro_end_locked(src_seq);
+                    lk.unlock();
+                    clean_dst_on_error();
+                    return false;
+                }
                 VmmDevPool& pool = vmm_pools[(size_t) drg.di];
                 cudaSetDevice(drg.dev_id);
                 const size_t end_rows = (size_t) (prefix_pos / srg.ratio);
@@ -2584,7 +2603,7 @@ struct Model::Impl {
 #else
     bool vmm_init_pools(std::string&) { return true; }
     bool vmm_prealloc_pools(std::string&) { return true; }
-    bool vmm_ensure_seq(int, int64_t, std::string&, int64_t = -1) { return true; }
+    bool vmm_ensure_seq(int, int64_t, std::string&, int64_t = -1, bool = true) { return true; }
     bool vmm_needs_slow_path(int, int64_t) const { return false; }
     size_t vmm_seq_slabs(int, int = -1) const { return 0; }
     bool vmm_seq_has_reclaimable_shared(int, int, const std::vector<int>&) const { return false; }
@@ -4875,21 +4894,26 @@ struct Model::Impl {
                     CK(cudaSetDevice(d.id));
                 }
 #if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
-                if (vmm_kv_on) {
+                if (vmm_kv_on) continue;
+#endif
+                if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
+                    return false;
+                if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
+                    return false;
+            }
+        }
+#if !defined(STRATA_METAL) && !defined(STRATA_USE_HIP)
+        if (vmm_kv_on) {
+            for (Src& s : srcs) {
+                for (size_t di = 0; di < devs.size(); ++di) {
                     if (s.ckv[di] != nullptr && !vmm_reserve_region(0, di, s.ratio, ckv_rb(), (size_t) s.cap * ckv_rb(), false, s.ckv[di], err))
                         return false;
                     if (s.ik[di] != nullptr && !vmm_reserve_region(0, di, s.ratio, ik_rb(), (size_t) s.cap * ik_rb(), false, s.ik[di], err))
                         return false;
-                } else
-#endif
-                {
-                    if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
-                        return false;
-                    if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
-                        return false;
                 }
             }
         }
+#endif
         for (Src& sr : srcs) {
             if (sr.remote && (!hmap(sr.x_stage, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag, 32, err)))
                 return false;

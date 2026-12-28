@@ -1189,6 +1189,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
     std::vector<std::vector<Pic>> held_of((size_t) std::max(1, m.seq_count()));   // per-seq pictures in --parallel
     bool in_slot_load = false;
+    struct InSlotLoadGuard {
+        bool& flag;
+        bool prev;
+        explicit InSlotLoadGuard(bool& f) : flag(f), prev(f) { flag = true; }
+        ~InSlotLoadGuard() { flag = prev; }
+    };
     // (DS4_SERVE_DUMP=<prefix>, tests: request i's logits - the prompt's last row, then every decode step's rows - into
     //  <prefix>.<i>.f32, to compare a request's logits byte for byte across processes and histories)
     const char* dump_prefix = std::getenv("DS4_SERVE_DUMP");
@@ -1454,12 +1460,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const auto best_pics = slots[best].pics;
         const std::string best_path = slots[best].path;
         const bool ram = pinned_data != nullptr;
-        struct InSlotLoadGuard {
-            bool& flag;
-            bool prev;
-            explicit InSlotLoadGuard(bool& f) : flag(f), prev(f) { flag = true; }
-            ~InSlotLoadGuard() { flag = prev; }
-        } sl_guard(in_slot_load);
+        InSlotLoadGuard sl_guard(in_slot_load);
         std::string e;
         bool back = false;
         if (ram) back = m.slot_load(pinned_data->data(), pinned_data->size(), (int64_t) whole_len, e);
@@ -1590,6 +1591,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     };
     // kept start i back in the model (false: it did not load - the state is reset, and the start is dropped)
     const auto prefix_take = [&](int i) -> bool {
+        InSlotLoadGuard sl_guard(in_slot_load);
         Prefix& p = prefixes[(size_t) i];
         const auto t0 = std::chrono::steady_clock::now();
         std::string e;

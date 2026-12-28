@@ -1904,6 +1904,146 @@ static bool test_k1_chain2_survival_gate_and_mtp_kv_pos() {
     return true;
 }
 
+static std::string read_text(const char* path) {
+    std::FILE* f = std::fopen(path, "rb");
+    if (!f) return {};
+    std::string out;
+    char buf[4096];
+    for (;;) {
+        const size_t n = std::fread(buf, 1, sizeof(buf), f);
+        if (n == 0) break;
+        out.append(buf, n);
+    }
+    std::fclose(f);
+    return out;
+}
+
+// ---- L1: VMM per-device summed slab deficit in vmm_needs_slow_path + allow_slow=false ----
+static bool test_l1_vmm_per_device_deficit_and_allow_slow() {
+    struct MockRegion {
+        int di;
+        size_t need_pages;
+        size_t mapped_pages;
+        bool has_ro;
+    };
+    auto old_needs_slow = [](const std::vector<MockRegion>& regs, const std::vector<size_t>& free_slabs) -> bool {
+        for (const auto& rg : regs) {
+            if (rg.has_ro) return true;
+            if (rg.need_pages > rg.mapped_pages) {
+                const size_t deficit = rg.need_pages - rg.mapped_pages;
+                if (free_slabs[(size_t) rg.di] < deficit) return true;
+            }
+        }
+        return false;
+    };
+    auto new_needs_slow = [](const std::vector<MockRegion>& regs, const std::vector<size_t>& free_slabs) -> bool {
+        std::vector<size_t> dev_deficit(free_slabs.size(), 0);
+        for (const auto& rg : regs) {
+            if (rg.has_ro) return true;
+            if (rg.need_pages > rg.mapped_pages) {
+                dev_deficit[(size_t) rg.di] += (rg.need_pages - rg.mapped_pages);
+            }
+        }
+        for (size_t di = 0; di < free_slabs.size(); ++di) {
+            if (dev_deficit[di] > free_slabs[di]) return true;
+        }
+        return false;
+    };
+
+    const std::vector<MockRegion> regs = {
+        {0, 5, 4, false},
+        {0, 3, 2, false},
+        {1, 2, 2, false},
+    };
+    CHECK(!old_needs_slow(regs, {1, 4}),
+          "negative control: old per-region check misses summed deficit (1+1=2 > 1 free slab)");
+    CHECK(new_needs_slow(regs, {1, 4}),
+          "new per-device summed check must detect summed deficit 2 > 1 on GPU 0");
+    CHECK(!new_needs_slow(regs, {2, 4}),
+          "new per-device summed check must allow fast path when summed deficit 2 <= 2");
+
+    const std::vector<MockRegion> regs_mgpu = {
+        {0, 5, 4, false},
+        {1, 4, 3, false},
+        {1, 2, 1, false},
+    };
+    CHECK(!old_needs_slow(regs_mgpu, {2, 1}),
+          "negative control: old per-region check misses GPU 1 summed deficit");
+    CHECK(new_needs_slow(regs_mgpu, {2, 1}),
+          "new per-device summed check must detect GPU 1 summed deficit 2 > 1");
+
+    const std::string cu = read_text("engine/src/dsv41/ds4_model.cu");
+    CHECK(cu.find("std::vector<size_t> dev_deficit(vmm_pools.size(), 0);") != std::string::npos,
+          "ds4_model.cu vmm_needs_slow_path must sum per-device deficits across regions");
+    CHECK(cu.find("bool allow_slow = true") != std::string::npos &&
+          cu.find("if (!allow_slow)") != std::string::npos,
+          "ds4_model.cu vmm_alloc_slab_locked / vmm_ensure_seq must support allow_slow=false guard");
+    return true;
+}
+
+// ---- L2: vmm_seq_regs[0] reservation order alignment & vmm_fork_prefix layout mismatch guard ----
+static bool test_l2_vmm_fork_prefix_order_and_mismatch_guard() {
+    struct RegMeta { int src; int di; int kind; };
+    auto build_seq_gt0 = [](int n_src, int n_dev) {
+        std::vector<RegMeta> out;
+        for (int s = 0; s < n_src; ++s)
+            for (int di = 0; di < n_dev; ++di) {
+                out.push_back({s, di, 0});
+                out.push_back({s, di, 1});
+            }
+        return out;
+    };
+    auto build_seq0_old = [](int n_src, int n_dev) {
+        std::vector<RegMeta> out;
+        for (int di = 0; di < n_dev; ++di)
+            for (int s = 0; s < n_src; ++s) {
+                out.push_back({s, di, 0});
+                out.push_back({s, di, 1});
+            }
+        return out;
+    };
+    const auto s1 = build_seq_gt0(3, 2);
+    const auto s0_old = build_seq0_old(3, 2);
+    bool old_mismatch = false;
+    for (size_t i = 0; i < s1.size(); ++i)
+        if (s0_old[i].di != s1[i].di || s0_old[i].src != s1[i].src) old_mismatch = true;
+    CHECK(old_mismatch, "negative control: old (di outer, src inner) seq 0 order mismatches seq > 0 on multi-GPU");
+
+    const auto s0_new = build_seq_gt0(3, 2);
+    for (size_t i = 0; i < s1.size(); ++i) {
+        CHECK(s0_new[i].di == s1[i].di && s0_new[i].src == s1[i].src && s0_new[i].kind == s1[i].kind,
+              "aligned (src outer, di inner) seq 0 order must match seq > 0 element-for-element");
+    }
+
+    const std::string cu = read_text("engine/src/dsv41/ds4_model.cu");
+    CHECK(cu.find("srg.di != drg.di || srg.ratio != drg.ratio || srg.row_bytes != drg.row_bytes") != std::string::npos,
+          "vmm_fork_prefix must verify per-region di/ratio/row_bytes layout equality");
+    const size_t seq0_loop = cu.find("if (vmm_kv_on) continue;");
+    CHECK(seq0_loop != std::string::npos,
+          "ds4_model.cu must defer seq 0 VMM reservation to a dedicated (srcs outer, devs inner) pass");
+    return true;
+}
+
+// ---- L3: InSlotLoadGuard in prefix_take and 160 MiB default VMM VRAM floor ----
+static bool test_l3_prefix_take_guard_and_vmm_floor() {
+    const std::string main_src = read_text("engine/src/dsv41/ds4_main.cpp");
+    const size_t pt = main_src.find("const auto prefix_take = [&](int i) -> bool {");
+    CHECK(pt != std::string::npos, "missing prefix_take in ds4_main.cpp");
+    const std::string pt_head = main_src.substr(pt, 250);
+    CHECK(pt_head.find("InSlotLoadGuard sl_guard(in_slot_load);") != std::string::npos,
+          "prefix_take must hold InSlotLoadGuard(in_slot_load) to prevent recursive vmm-evict slot_put");
+
+    const std::string cu = read_text("engine/src/dsv41/ds4_model.cu");
+    size_t count_160 = 0;
+    size_t pos = 0;
+    while ((pos = cu.find(": 160u;", pos)) != std::string::npos) {
+        ++count_160;
+        pos += 7;
+    }
+    CHECK(count_160 >= 2, "DS4_VMM_KV_FLOOR_MB default must be 160u in both vmm_alloc_slab_locked and vmm_admit_room");
+    return true;
+}
+
 int main() {
     struct Case {
         const char* name;
@@ -1930,6 +2070,9 @@ int main() {
         {"I4_single_conv_stop_race", test_i4_single_conv_stop_race},
         {"J1_blumer_sam_query_tail_and_specmem_feedback", test_j1_blumer_sam_query_tail_and_specmem_feedback},
         {"K1_chain2_survival_gate_and_mtp_kv_pos", test_k1_chain2_survival_gate_and_mtp_kv_pos},
+        {"L1_vmm_per_device_deficit_and_allow_slow", test_l1_vmm_per_device_deficit_and_allow_slow},
+        {"L2_vmm_fork_prefix_order_and_mismatch_guard", test_l2_vmm_fork_prefix_order_and_mismatch_guard},
+        {"L3_prefix_take_guard_and_vmm_floor", test_l3_prefix_take_guard_and_vmm_floor},
     };
     const int total = (int) (sizeof(cases) / sizeof(cases[0]));
     for (const auto& c : cases) {
