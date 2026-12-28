@@ -116,7 +116,7 @@ static const char* gdn_scan_name(const std::string& device, int T) {
     }();
     if (!forced.empty()) return forced.c_str();
     if (device == "Apple M4") return "gdn_scanr_4_8";
-    if (device == "Apple M1 Ultra") return "gdn_scanr_4_8";
+    if (device.rfind("Apple M1", 0) == 0) return "gdn_scanr_4_8";
     if (device == "Apple M5 Max" && T >= 4096) return "gdn_scanr_4_4";
     return "gdn_scanr_4";
 }
@@ -129,7 +129,7 @@ static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn
     if (device.rfind("Apple M5", 0) == 0) {
         if (Nn == strata_metal::geo::N && K == strata_metal::geo::ZV) { tm = 64; tn = 128; sg = 4; }
         else if (Nn >= 6144) { tm = 128; tn = 64; sg = 4; }
-    } else if (device == "Apple M1 Ultra") {
+    } else if (device == "Apple M1 Ultra" || device == "Apple M1 Max") {
         // mm_bench on M1 Ultra: 64_32_2 hits 14.38 TFLOP/s (vs 64_64_4 13.97) and doubles grid occupancy for narrow N (hc_down N=260, K=8192)
         if (Nn >= 128 && Nn <= 512 && K >= 2048) { tm = 64; tn = 32; sg = 2; }
         else if (Nn >= 2048) { tm = 64; tn = 32; sg = 2; }
@@ -142,7 +142,7 @@ static bool gdn_fused_inputs(const std::string& device) {
     static const char* e = std::getenv("STRATA_METAL_GDN_FUSE");
     if (e && std::string(e) == "0") return false;
     if (e && std::string(e) == "1") return true;
-    return device.rfind("Apple M5", 0) == 0 || device.rfind("Apple M4", 0) == 0 || device == "Apple M1 Ultra";
+    return device.rfind("Apple M5", 0) == 0 || device.rfind("Apple M4", 0) == 0 || device == "Apple M1 Ultra" || device == "Apple M1 Max";
 }
 
 namespace {
@@ -208,13 +208,15 @@ struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
 struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
 struct ArgArgs { uint32_t n_vocab, parts; };
 // the routed gate/up's i-quant grids from constant memory (QUANT_CTAB, function constant 23 of quant.metal): bitwise
-// the threadgroup copy's values, 3-7% faster on the M5 Max; STRATA_METAL_CTAB=0 turns it off
+// the threadgroup copy's values, 3-7% faster on the M5 Max; on Apple7 (M1 family) threadgroup memory is faster (Issue #9301).
+// STRATA_METAL_CTAB=0 turns it off, =1 forces it on.
+bool g_apple7 = false;
 bool metal_ctab() {
-    static const bool on = [] {
+    static const int mode = [] {
         const char* e = std::getenv("STRATA_METAL_CTAB");
-        return !(e && std::string(e) == "0");
+        return e == nullptr || *e == '\0' ? -1 : (std::string(e) == "0" ? 0 : 1);
     }();
-    return on;
+    return mode == 1 || (mode < 0 && !g_apple7);
 }
 // STRATA_METAL_F16=1: use gemv16 for eligible dense GEMVs in decode windows and, unless
 // STRATA_METAL_MTP_F16=0, the MTP drafter. The writers also prepare half planes (function constant 25); gemv16 decodes
@@ -1514,6 +1516,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         strata::gpu::set_oom_reclaimer(reclaim_cb, this);
     }
 #endif
+    g_apple7 = cx_->has_family_apple(7) && !cx_->has_family_apple(8);
     if (const auto it = f_.meta_str.find("qwen4exp.strata_experts"); it != f_.meta_str.end()) {
         sx_on_ = true;
         uint64_t dense_bytes = 0;
