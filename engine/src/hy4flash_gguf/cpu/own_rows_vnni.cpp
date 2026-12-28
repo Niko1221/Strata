@@ -15,7 +15,7 @@ const Kernels& vnni_kernels() {
         q2k_rows, q3k_rows, q5k_rows,
         iq2_xxs_rows, iq2_xs_rows, iq2_s_rows,
         iq3_xxs_rows, iq3_s_rows, iq4_xs_rows,
-        mxfp4_rows, nvfp4_rows,
+        mxfp4_rows, nvfp4_rows, q1_0_rows,
     };
     return k;
 }

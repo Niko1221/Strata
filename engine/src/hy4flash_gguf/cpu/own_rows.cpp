@@ -1216,7 +1216,7 @@ DotRowsFn Kernels::for_type(int type) const noexcept {
         case kTypeIQ2_XXS: return iq2_xxs ? iq2_xxs : g_scalar.iq2_xxs;
         case kTypeIQ3_XXS: return iq3_xxs ? iq3_xxs : g_scalar.iq3_xxs;
         case kTypeIQ4_NL:  return iq4_nl_rows_scalar;
-        case kTypeQ1_0:    return q1_0_rows_fn();
+        case kTypeQ1_0:    return q1_0 ? q1_0 : q1_0_rows_fn();
         case kTypeQ4_0:    return q4_0_rows_fn();
         case kTypeQ4_1:    return q4_1_rows_fn();
         case kTypeQ5_0:    return q5_0_rows_fn();

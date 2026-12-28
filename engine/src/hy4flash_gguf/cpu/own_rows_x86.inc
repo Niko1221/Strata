@@ -2590,5 +2590,57 @@ void nvfp4_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const voi
     }
 }
 
+// ---- Q1_0 (type 41): 128 values, 18 bytes { fp16 d; uint8 qs[16]; } (LSB-first: 1 => +d, 0 => -d) -----------------
+// Vectorized with _mm256_sign_epi8 + dot_u8s8 (AVX2 / AVX-512 VNNI vpdpbusd). Matches GPU row_q1_0 lane order (sb_i & 31).
+void q1_0_rows(const std::uint8_t* w, std::size_t rb, std::int64_t k, const void* const* act, int nt, int r0, int r1,
+               float* const* out) {
+    const int nb = static_cast<int>(k / 128);
+    const __m256i shuf = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bitm = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i ones = _mm256_set1_epi8(1);
+    for (int t0 = 0; t0 < nt; t0 += kMaxTokens) {
+        const int nn = imin(kMaxTokens, nt - t0);
+        const ActBlock* abp[kMaxTokens];
+        for (int t = 0; t < nn; ++t) abp[t] = ab(act[t0 + t]);
+        for (int r = r0; r < r1; ++r) {
+            const std::uint8_t* row = w + static_cast<std::size_t>(r) * rb;
+            float lane[kMaxTokens][32] = {};
+            for (int b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row + static_cast<std::size_t>(b) * 18;
+                const float d = h2f(rd16(blk));
+                const std::uint8_t* qs = blk + 2;
+                const int sb_base = b * 4;
+                for (int sb = 0; sb < 4; ++sb) {
+                    std::uint32_t bits = 0;
+                    std::memcpy(&bits, qs + sb * 4, 4);
+                    const __m256i sel = _mm256_shuffle_epi8(_mm256_set1_epi32(static_cast<int>(bits)), shuf);
+                    const __m256i mask0 = _mm256_cmpeq_epi8(_mm256_and_si256(sel, bitm), zero);
+                    const __m256i sgn = _mm256_or_si256(mask0, ones);
+                    const int sb_i = sb_base + sb;
+                    const int l = sb_i & 31;
+                    for (int t = 0; t < nn; ++t) {
+                        const ActBlock& a = abp[t][sb_i];
+                        const __m256i aq = load256(a.q);
+                        const __m256i sq = _mm256_sign_epi8(aq, sgn);
+                        const int isum = hsum_epi32(dot_u8s8(ones, sq));
+                        volatile float dd = d * a.d;
+                        lane[t][l] = _mm_cvtss_f32(_mm_fmadd_ss(
+                            _mm_set_ss(static_cast<float>(isum)), _mm_set_ss(dd), _mm_set_ss(lane[t][l])));
+                    }
+                }
+            }
+            for (int t = 0; t < nn; ++t) {
+                out[t0 + t][r] = butterfly_x4(_mm256_loadu_ps(lane[t]), _mm256_loadu_ps(lane[t] + 8),
+                                              _mm256_loadu_ps(lane[t] + 16), _mm256_loadu_ps(lane[t] + 24));
+            }
+        }
+    }
+}
+
 }  // namespace
 }  // namespace strata::hy4_flash::cpu::own_rows

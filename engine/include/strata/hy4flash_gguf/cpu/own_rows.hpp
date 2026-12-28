@@ -88,6 +88,7 @@ struct Kernels {
     DotRowsFn q2k = nullptr, q3k = nullptr, q5k = nullptr;
     DotRowsFn iq2_xxs = nullptr, iq2_xs = nullptr, iq2_s = nullptr, iq3_xxs = nullptr, iq3_s = nullptr, iq4_xs = nullptr;
     DotRowsFn mxfp4 = nullptr, nvfp4 = nullptr;
+    DotRowsFn q1_0 = nullptr;
 
     /// Direct lookup of this tier's row-dot kernel for `type`, or nullptr if `type` is unsupported.
     DotRowsFn for_type_tier(int type) const noexcept {
@@ -106,7 +107,7 @@ struct Kernels {
             case kTypeIQ4_XS:  return iq4_xs;
             case kTypeMXFP4:   return mxfp4;
             case kTypeNVFP4:   return nvfp4;
-            case kTypeQ1_0:    return q1_0_rows_fn();
+            case kTypeQ1_0:    return q1_0 ? q1_0 : q1_0_rows_fn();
             case kTypeQ4_0:    return q4_0_rows_fn();
             case kTypeQ4_1:    return q4_1_rows_fn();
             case kTypeQ5_0:    return q5_0_rows_fn();
