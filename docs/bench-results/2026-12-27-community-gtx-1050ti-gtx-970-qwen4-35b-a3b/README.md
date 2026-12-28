@@ -447,8 +447,14 @@ Three things worth recording about them:
 - **`STRATA_DENSE_F32` at `--prefill 512` is a provable no-op, and measuring it there would have been a false null.** The shape table
   in `engine/src/prefill/gemm.cu:1406-1419` gates the fp32 dense path on token count: for this model's `K=2048, N=8192` it needs T >=
   2048. So at the chunk 512 it looked dead; at chunk 2048, where the code says it may run, it is worth +1.6% prefill - real but under
-  my gate, and one batch of two starts is not enough to claim it. The proper way to settle it is the unit path of PR #11408
-  (`gemm_f32_parity`), which needs `STRATA_BUILD_TESTS=ON`; that build is in progress.
+  my gate, and one batch of two starts is not enough to claim it. The accuracy question is settled, though: PR #11408's own unit path
+  (`engine/src/prefill/gemm_f32_parity.cu`, built with `-DSTRATA_BUILD_TESTS=ON`) reports the FP32 route as bitwise identical here. On
+  the 1050 Ti: `qwen4 qkv 8192 x 2048: 26 sizes from T 2048 to 8192, 0 with different bits`, `qwen4 gate 4096 x 2048: 18 sizes … 0
+  with different bits`, and the summary line is `gemm_f32_parity: 178 sizes, OK (bitwise)` - on both cards. That is the `--quick`
+  sweep (every 251st T) on CUDA 12.9; upstream's own run was on cuBLAS 12.4.5.8, so this is a second cuBLAS build passing the same
+  check. The two logs are published as `engine-logs/gemm-f32-parity-1050ti.log.gz` and `engine-logs/gemm-f32-parity-970.log.gz`. So
+  the switch is exact on this pair and still not worth turning on: at the chunk this box serves (1024) it cannot fire at all, and the
+  chunk where it can fire costs 18% of prefill.
 - **The Q8 exact path is free but pointless here**: bit-for-bit the same speed as the control, so on a GTX 1050 Ti it costs nothing and
   gains nothing. If it exists to protect accuracy, this box cannot see the difference in throughput.
 
@@ -515,7 +521,7 @@ read `delta.reasoning_content`, not `delta.content`: this model spends the whole
 | `measurements.json` | every arm: arguments, planned slots and VRAM, cold prefill, cold and warm decode, TTFT, engine version. The groups named `2p-…` are the second pass, with every repetition of every engine start and the answer hashes of the long prompt |
 | `run-config.json` | the configuration the box serves now (2026-12-28), as used with `terminal/serve/server.py --engine strata --config … --port 8001` |
 | `run-config-2026-12-27.json` | the configuration the first-pass tables were measured on, kept as history |
-| `engine-logs/` | the engine log of every arm (`q4-…` in the first pass, `2p-…` in the second), plus `serve-split-4402.log.gz` and `serve-split-4222.log.gz` (the two served runs above, through `serve/server.py`), `rebuild-nosat.log.gz` (the whole-project `52;61` build failing on the six files) and `rebuild-full.log.gz` (the same build clean after the header), and the sm_61-only binary failing on the 970. 54 files, gzip, 380 KB total |
+| `engine-logs/` | the engine log of every arm (`q4-…` in the first pass, `2p-…` in the second), plus `serve-split-4402.log.gz` and `serve-split-4222.log.gz` (the two served runs above, through `serve/server.py`), `rebuild-nosat.log.gz` (the whole-project `52;61` build failing on the six files) and `rebuild-full.log.gz` (the same build clean after the header), the sm_61-only binary failing on the 970, and `gemm-f32-parity-1050ti.log.gz` / `gemm-f32-parity-970.log.gz` (the FP32 dense-GEMM parity check, both cards). 56 files, gzip, 388 KB total |
 
 Paths in `run-config.json` and the logs are relative to the folder that holds the model files and the checkout (`models/`,
 `strata/`, `engine-logs/`); the home folder and user name are removed. `measurements.json` keeps the same form.
