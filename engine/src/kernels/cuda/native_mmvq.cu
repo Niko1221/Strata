@@ -6948,6 +6948,23 @@ bool il_arch_ok() {
     return ok[dev] > 0;
 #endif
 }
+#if !defined(__HIPCC__)
+// When the opt-in STRATA_AD102_B6_EXTRA=1 is enabled on AD102 (with STRATA_AD102_OPT=1 and B6 rows mode),
+// let ad102_b6_kernel take its matched Qwen4 shapes instead of being shadowed by kIlRows_89 / kIlRows58_89
+// (measured on 46/48-SM RTX 4070/4080), avoiding the redundant native_q8_1_interleave launch.
+bool ad102_b6_extra_takes(int type, int ncols, int n_out) {
+    static const bool extra_env = [] {
+        const char* v = std::getenv("STRATA_AD102_B6_EXTRA");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    if (!extra_env || !strata::core::q4_opt_enabled() || (b6_rows_mode() != 1 && b6_rows_mode() != 2) || !ad102_b6_on()) return false;
+    const bool q6 = (type == 14);
+    const bool other = (type == 13 || type == 12 || type == 23);
+    if (!q6 && !other) return false;
+    if (!(ncols == 2 || ncols == 3 || ncols == 4 || ncols == 5 || ncols == 6 || ncols == 8)) return false;
+    return q6 ? (n_out == 248320) : (n_out == 2048 || n_out == 4096 || n_out == 8192);
+}
+#endif
 }  // namespace
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
@@ -6959,6 +6976,11 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
         dense_i8_tc_q8_only_allow(ggml_type, n_out, ncols)) {
         return false;
     }
+#if !defined(__HIPCC__)
+    if (g_tune_rows == 0 && ad102_b6_extra_takes(ggml_type, ncols, n_out)) {
+        return false;
+    }
+#endif
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }
