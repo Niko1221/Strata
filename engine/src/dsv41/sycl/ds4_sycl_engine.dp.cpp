@@ -25,13 +25,16 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -2060,46 +2063,37 @@ void win_submit(cudaStream_t /*s*/) {
 }
 
 void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* /*cnt*/, cudaStream_t s) {
-    auto& q = sycl_rt::queue_from_stream(s);
     for (int i = 0; i < x.n; ++i) {
-        if (x.bytes[i] > 0) q.memcpy(x.dst[i], x.src[i], x.bytes[i]);
+        if (x.bytes[i] > 0) sycl_rt::memcpy_async(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyDefault, s);
     }
     if (flag != nullptr) set_flag(flag, seq, s);
 }
 
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
     if (flag != nullptr) wait_flags(flag, 1, 1, seq, s);
-    auto& q = sycl_rt::queue_from_stream(s);
     for (int i = 0; i < x.n; ++i) {
-        if (x.bytes[i] > 0) q.memcpy(x.dst[i], x.src[i], x.bytes[i]);
+        if (x.bytes[i] > 0) sycl_rt::memcpy_async(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyDefault, s);
     }
 }
 
-void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
-    if (n <= 0) return;
-    auto& q = sycl_rt::queue_from_stream(s);
-    unsigned* fm = const_cast<unsigned*>(flags);
-    q.single_task([=]() {
-        for (int i = 0; i < n; ++i) {
-            sycl::atomic_ref<unsigned, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                             sycl::access::address_space::global_space>
-                aref(fm[static_cast<size_t>(i) * stride]);
-            while (static_cast<int>(aref.load(sycl::memory_order::acquire) - seq) < 0) {}
+void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t /*s*/) {
+    if (n <= 0 || !flags) return;
+    // Host-side atomic wait avoids launching cross-context Level Zero device kernels on another GPU's USM host flag.
+    for (int i = 0; i < n; ++i) {
+        auto* p = const_cast<unsigned*>(flags + static_cast<size_t>(i) * stride);
+        std::atomic_ref<unsigned> aref(*p);
+        for (int spin = 0; static_cast<int>(aref.load(std::memory_order_acquire) - seq) < 0; ++spin) {
+            if (spin < 1000) std::this_thread::yield();
+            else std::this_thread::sleep_for(std::chrono::microseconds(20));
         }
-        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
-    });
+    }
 }
 
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
     if (!flag) return;
-    auto& q = sycl_rt::queue_from_stream(s);
-    q.single_task([=]() {
-        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
-        sycl::atomic_ref<unsigned, sycl::memory_order::acq_rel, sycl::memory_scope::system,
-                         sycl::access::address_space::global_space>
-            aref(*flag);
-        aref.store(v, sycl::memory_order::release);
-    });
+    // Complete preceding copies/kernels on s, then publish via host atomic release so any GPU/host thread sees it.
+    sycl_rt::queue_from_stream(s).wait();
+    std::atomic_ref<unsigned>(*flag).store(v, std::memory_order_release);
 }
 
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
