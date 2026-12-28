@@ -1695,7 +1695,7 @@ __global__ void b6_mmvq_rows_hip_occ_kernel(const typename F::Block* __restrict_
 #endif
 
 #if !defined(__HIPCC__)
-// 114-SM Ada, Qwen4-35B DFlash2 verify. K is fixed, so each lane has an exact
+// AD102 (>=114-SM, 384-bit, >=72 MiB L2) Ada, Qwen4-35B DFlash2 verify. K is fixed, so each lane has an exact
 // trip count. In particular, a K=2048 IQ4_XS row has only 8 blocks: the last
 // two warps in the generic CTA would just publish zeros and leave. Preserve
 // the original per-lane dot, inter-warp addition order and XOR reduction.
@@ -1764,7 +1764,7 @@ bool ad102_b6_on() {
     if (supported[dev] == 0) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
-        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount == 114 &&
+        supported[dev] = p.major == 8 && p.minor == 9 && p.multiProcessorCount >= 114 &&
                          p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
     }
     return supported[dev] == 1;

@@ -4526,7 +4526,7 @@ uint64_t Prefill::reserve_resident_slab(const core::ModelGeometry& g, const core
     int dev;
     cudaDeviceProp p{};
     if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess ||
-        p.major != 8 || p.minor != 9 || p.multiProcessorCount != 114 || p.memoryBusWidth != 384 ||
+        p.major != 8 || p.minor != 9 || p.multiProcessorCount < 114 || p.memoryBusWidth != 384 ||
         p.l2CacheSize < (72 << 20)) return 0;
     const uint64_t need = bytes_needed_impl(g, ss, chunk, false, true, -1, true);
     const uint64_t bytes = (need + (2ull << 20) - 1) & ~((2ull << 20) - 1);

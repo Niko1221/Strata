@@ -17,7 +17,7 @@ inline bool ad102_qsa_enabled() {
     if (!cached[d]) {
         cudaDeviceProp p{};
         if (cudaGetDeviceProperties(&p, d) != cudaSuccess) return false;
-        cached[d] = p.major == 8 && p.minor == 9 && p.multiProcessorCount == 114 &&
+        cached[d] = p.major == 8 && p.minor == 9 && p.multiProcessorCount >= 114 &&
                     p.memoryBusWidth == 384 && p.l2CacheSize >= (72 << 20) ? 1 : -1;
     }
     return cached[d] > 0;
