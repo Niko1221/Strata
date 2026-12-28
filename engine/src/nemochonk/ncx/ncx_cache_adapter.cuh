@@ -155,9 +155,10 @@ public:
                     !ar.number(p.prompt_len) || p.prompt_len < 0 || p.prompt_len > p.saved_len ||
                     !ar.number(p.mtp_mpos) || !ar.number(p.mtp_mpos_lo) ||
                     !ar.number(p.mtp_ring_max) || !ar.number(p.mtp_w)) return false;
+                // An empty window (mpos_lo == mpos: a stop in the middle of a long read) has no written cells.
                 if (p.mtp_w && (!ring || p.mtp_w != width || p.mtp_mpos != p.saved_len - 1 ||
                     p.mtp_mpos_lo < 0 || p.mtp_mpos_lo > p.mtp_mpos ||
-                    p.mtp_ring_max < p.mtp_mpos || p.mtp_ring_max > limit)) return false;
+                    (p.mtp_ring_max < p.mtp_mpos && p.mtp_mpos_lo != p.mtp_mpos) || p.mtp_ring_max > limit)) return false;
                 if (!ar.array(p.toks, ids.size()) || p.toks != ids ||
                     !ar.array(p.mtp_ring, p.mtp_w ? ring : 0)) return false;
                 auto images = [&](auto& imgs, const auto& toks) {
