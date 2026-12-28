@@ -84,7 +84,9 @@ struct DflyRequest {
     int suffix_copy_max = 16;
     /// Plan 2 E4: optional predicted output tokens (e.g. OpenAI `prediction` field) seeded into suffix drafter.
     const std::vector<int32_t>* prediction = nullptr;
-    /// T1.1: optional scalar RoPE position offset (`pos_rope = a + rope_delta + j`) for post-image multimodal text.
+    /// T1.1 / 18A: optional picture prompt for multimodal GENI prefill + scalar RoPE position offset
+    /// (`pos_rope = a + rope_delta + j`) for post-image multimodal text decode!
+    VisionPrompt* picture = nullptr;
     int32_t rope_delta = 0;
     /// One committed token and the target logits row it was picked from (see `device_logits`). false: the
     /// caller wants to stop.

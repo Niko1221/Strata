@@ -332,6 +332,18 @@ __global__ void __launch_bounds__(256) k_base_select_fast(
     }
 }
 
+__device__ __forceinline__ int dp4a_test_compat(int a, int b, int c) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    const int a0 = static_cast<int8_t>(a & 0xFF), b0 = static_cast<int8_t>(b & 0xFF);
+    const int a1 = static_cast<int8_t>((a >> 8) & 0xFF), b1 = static_cast<int8_t>((b >> 8) & 0xFF);
+    const int a2 = static_cast<int8_t>((a >> 16) & 0xFF), b2 = static_cast<int8_t>((b >> 16) & 0xFF);
+    const int a3 = static_cast<int8_t>((a >> 24) & 0xFF), b3 = static_cast<int8_t>((b >> 24) & 0xFF);
+    return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+#endif
+}
+
 // Baseline 3: Raw 34-byte Q8_0 5-load / 4-funnelshift decode (`decode_mv.cu:177-194`).
 template <int NC, int R>
 __global__ void __launch_bounds__(128, 4) k_base_raw_q8_0(
@@ -382,10 +394,10 @@ __global__ void __launch_bounds__(128, 4) k_base_raw_q8_0(
                     const int4 av = __ldg(reinterpret_cast<const int4*>(xc + 32 * static_cast<std::size_t>(b) + 16 * part));
 #pragma unroll
                     for (int r = 0; r < R; ++r) {
-                        int s = __dp4a(static_cast<int>(v[r][0]), av.x, 0);
-                        s = __dp4a(static_cast<int>(v[r][1]), av.y, s);
-                        s = __dp4a(static_cast<int>(v[r][2]), av.z, s);
-                        s = __dp4a(static_cast<int>(v[r][3]), av.w, s);
+                        int s = dp4a_test_compat(static_cast<int>(v[r][0]), av.x, 0);
+                        s = dp4a_test_compat(static_cast<int>(v[r][1]), av.y, s);
+                        s = dp4a_test_compat(static_cast<int>(v[r][2]), av.z, s);
+                        s = dp4a_test_compat(static_cast<int>(v[r][3]), av.w, s);
                         acc[r][j] = __fmaf_rn(static_cast<float>(s), __fmul_rn(dw[r], da), acc[r][j]);
                     }
                 }
@@ -449,14 +461,14 @@ __global__ void __launch_bounds__(128, 4) k_base_raw_iq2_xxs(
             const uint32_t s1 = __ldg(&iqtab_test::ksigns_iq2xs[(aux >> 7) & 127u]);
             const uint32_t s2 = __ldg(&iqtab_test::ksigns_iq2xs[(aux >> 14) & 127u]);
             const uint32_t s3 = __ldg(&iqtab_test::ksigns_iq2xs[(aux >> 21) & 127u]);
-            isum = __dp4a(apply(static_cast<uint32_t>(g0), s0 & 0xFu), xa0.x, isum);
-            isum = __dp4a(apply(static_cast<uint32_t>(g0 >> 32), s0 >> 4), xa0.y, isum);
-            isum = __dp4a(apply(static_cast<uint32_t>(g1), s1 & 0xFu), xa0.z, isum);
-            isum = __dp4a(apply(static_cast<uint32_t>(g1 >> 32), s1 >> 4), xa0.w, isum);
-            isum = __dp4a(apply(static_cast<uint32_t>(g2), s2 & 0xFu), xa1.x, isum);
-            isum = __dp4a(apply(static_cast<uint32_t>(g2 >> 32), s2 >> 4), xa1.y, isum);
-            isum = __dp4a(apply(static_cast<uint32_t>(g3), s3 & 0xFu), xa1.z, isum);
-            isum = __dp4a(apply(static_cast<uint32_t>(g3 >> 32), s3 >> 4), xa1.w, isum);
+            isum = dp4a_test_compat(apply(static_cast<uint32_t>(g0), s0 & 0xFu), xa0.x, isum);
+            isum = dp4a_test_compat(apply(static_cast<uint32_t>(g0 >> 32), s0 >> 4), xa0.y, isum);
+            isum = dp4a_test_compat(apply(static_cast<uint32_t>(g1), s1 & 0xFu), xa0.z, isum);
+            isum = dp4a_test_compat(apply(static_cast<uint32_t>(g1 >> 32), s1 >> 4), xa0.w, isum);
+            isum = dp4a_test_compat(apply(static_cast<uint32_t>(g2), s2 & 0xFu), xa1.x, isum);
+            isum = dp4a_test_compat(apply(static_cast<uint32_t>(g2 >> 32), s2 >> 4), xa1.y, isum);
+            isum = dp4a_test_compat(apply(static_cast<uint32_t>(g3), s3 & 0xFu), xa1.z, isum);
+            isum = dp4a_test_compat(apply(static_cast<uint32_t>(g3 >> 32), s3 >> 4), xa1.w, isum);
             acc[r] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(db, da), acc[r]);
         }
     }

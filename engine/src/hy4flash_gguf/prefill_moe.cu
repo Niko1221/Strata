@@ -1,4 +1,5 @@
 // src/hy4flash_gguf/prefill_moe.cu - see include/strata/hy4flash_gguf/prefill_moe.hpp.
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/prefill_moe.hpp"
 
 #include "pgemm/fused_moe_v2.cuh"
@@ -227,50 +228,100 @@ struct MoeCtx {
     cudaEvent_t cnt_ready = nullptr;
     cudaStream_t cnt_stream = nullptr;
     bool cnt_pending = false;
-    // Rewrite #2: 4-slot async ring of [gate_ptrs, up_ptrs, down_ptrs, mask] tables for partial-VRAM resident hits
-    static constexpr int kPtrRing = 4;
+    // Rewrite #2: 8-slot event-synchronized async ring of [gate_ptrs, up_ptrs, down_ptrs, mask] tables
+    static constexpr int kPtrRing = 8;
     void* ptr_host[kPtrRing] = {};
     void* ptr_dev[kPtrRing] = {};
+    cudaEvent_t ptr_ev[kPtrRing] = {};
+    bool ptr_pending[kPtrRing] = {};
     std::size_t ptr_cap = 0;
     int ptr_next = 0;
     cublasHandle_t cublas = nullptr;
     cudaStream_t cublas_stream = nullptr;
+    void* bf16_w_tmp = nullptr;
+    std::size_t bf16_w_cap = 0;
     ~MoeCtx() {
         if (cnt_ready != nullptr) {
             if (cnt_pending) (void) cudaEventSynchronize(cnt_ready);
             cudaEventDestroy(cnt_ready);
         }
         for (int i = 0; i < kPtrRing; ++i) {
+            if (ptr_ev[i] != nullptr) {
+                if (ptr_pending[i]) (void) cudaEventSynchronize(ptr_ev[i]);
+                cudaEventDestroy(ptr_ev[i]);
+            }
             if (ptr_dev[i] != nullptr) cudaFree(ptr_dev[i]);
             if (ptr_host[i] != nullptr) cudaFreeHost(ptr_host[i]);
         }
+        if (bf16_w_tmp != nullptr) cudaFree(bf16_w_tmp);
         if (cublas != nullptr) cublasDestroy(cublas);
         if (pinned != nullptr) cudaFreeHost(pinned);
         if (pinned_cnt != nullptr) cudaFreeHost(pinned_cnt);
     }
 };
 
+__device__ __forceinline__ uint16_t pm_f32_to_bf16_u16(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+#else
+    const uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+#endif
+}
+
 __global__ __launch_bounds__(kBlock) void f32_to_bf16_k(const float* __restrict__ src,
-                                                        __nv_bfloat16* __restrict__ dst,
+                                                        uint16_t* __restrict__ dst,
                                                         long long n) {
     for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < n;
          i += (long long) gridDim.x * blockDim.x) {
-        dst[i] = __float2bfloat16_rn(src[i]);
+        dst[i] = pm_f32_to_bf16_u16(src[i]);
     }
 }
 
+__global__ __launch_bounds__(kBlock) void bf16_to_f16_clamped_k(const uint16_t* __restrict__ src,
+                                                                __half* __restrict__ dst,
+                                                                long long n) {
+    for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < n;
+         i += (long long) gridDim.x * blockDim.x) {
+        float v = __uint_as_float(static_cast<uint32_t>(src[i]) << 16);
+        v = fminf(65504.0f, fmaxf(-65504.0f, v));
+        dst[i] = __float2half_rn(v);
+    }
+}
+
+__global__ __launch_bounds__(kBlock) void f32_to_f16_clamped_k(const float* __restrict__ src,
+                                                               __half* __restrict__ dst,
+                                                               long long n) {
+    for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < n;
+         i += (long long) gridDim.x * blockDim.x) {
+        float v = fminf(65504.0f, fmaxf(-65504.0f, src[i]));
+        dst[i] = __float2half_rn(v);
+    }
+}
+
+__global__ __launch_bounds__(kBlock) void bf16_to_f32_k(const uint16_t* __restrict__ src,
+                                                        float* __restrict__ dst,
+                                                        long long n) {
+    for (long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x; i < n;
+         i += (long long) gridDim.x * blockDim.x) {
+        dst[i] = __uint_as_float(static_cast<uint32_t>(src[i]) << 16);
+    }
+}
+
+// 0 = none, 1 = native CUDA_R_16BF (sm_80+), 2 = bf16->f16 batched HMMA/FP16x2 (sm_60/70/75), 3 = bf16->f32 cublasSgemm (sm_61)
+int grouped_bf16_mode(int ggml_type, int n_tok) {
+    if (ggml_type != 30 || n_tok <= kMoeBatchMin) return 0;
+    const ArchTuning at = detect_arch_tuning();
+    if (at.cc >= 80) return 1;
+    if (at.allow_bf16_batched_f16) return 2;
+    if (at.allow_bf16_f32_sgemm) return 3;
+    return 0;
+}
+
 bool grouped_bf16_usable(int ggml_type, int n_tok) {
-    if (ggml_type != 30 || n_tok <= kMoeBatchMin) return false;
-    static const int maj = [] {
-        int dev = 0, m = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            cudaGetLastError();
-            return 0;
-        }
-        return m;
-    }();
-    return maj >= 8;
+    return grouped_bf16_mode(ggml_type, n_tok) != 0;
 }
 
 std::unique_ptr<MoeCtx>& ctx_slot() {
@@ -1034,6 +1085,90 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
     return FM2::can_run(lp) && FM2::run_fused_moe(lp, stream);
 }
 
+bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
+                                       const void* const* h_gate_ptrs,
+                                       const void* const* h_up_ptrs,
+                                       const void* const* h_down_ptrs,
+                                       const int32_t* h_slot_mask,
+                                       int gate_type, int up_type, int down_type, int expert_dim, int expert_ff,
+                                       int n_expert, int k, int n_tok, const int32_t* ids, const float* rw,
+                                       float swiglu_clamp, float* latent, void* scratch, std::size_t scratch_bytes,
+                                       void* stream, bool accumulate) {
+    if (!fused_v2_enabled() || !moe_fused_v2_usable(gate_type, up_type, down_type, expert_dim, expert_ff, n_tok))
+        return false;
+    if (routed_in == nullptr || h_gate_ptrs == nullptr || h_up_ptrs == nullptr || h_down_ptrs == nullptr ||
+        h_slot_mask == nullptr || ids == nullptr || rw == nullptr || latent == nullptr ||
+        scratch == nullptr || stream == nullptr || n_expert <= 0 || n_expert > 4096)
+        return false;
+    MoeCtx* mc = moe_ctx();
+    if (mc == nullptr) return false;
+
+    const std::size_t ptr_arr_b = align16((std::size_t) n_expert * sizeof(const void*));
+    const std::size_t mask_arr_b = align16((std::size_t) n_expert * sizeof(int32_t));
+    const std::size_t total_b = 3u * ptr_arr_b + mask_arr_b;
+    if (mc->ptr_cap < total_b) {
+        for (int i = 0; i < MoeCtx::kPtrRing; ++i) {
+            if (mc->ptr_dev[i]) { cudaFree(mc->ptr_dev[i]); mc->ptr_dev[i] = nullptr; }
+            if (mc->ptr_host[i]) { cudaFreeHost(mc->ptr_host[i]); mc->ptr_host[i] = nullptr; }
+        }
+        mc->ptr_cap = 0;
+        for (int i = 0; i < MoeCtx::kPtrRing; ++i) {
+            if (cudaMalloc(&mc->ptr_dev[i], total_b) != cudaSuccess ||
+                cudaHostAlloc(&mc->ptr_host[i], total_b,
+                              strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+        }
+        mc->ptr_cap = total_b;
+    }
+
+    const int ring = mc->ptr_next;
+    mc->ptr_next = (mc->ptr_next + 1) % MoeCtx::kPtrRing;
+    if (mc->ptr_pending[ring] && mc->ptr_ev[ring] != nullptr) {
+        (void) cudaEventSynchronize(mc->ptr_ev[ring]);
+        mc->ptr_pending[ring] = false;
+    }
+    auto* hb = static_cast<char*>(mc->ptr_host[ring]);
+    auto* db = static_cast<char*>(mc->ptr_dev[ring]);
+    std::memcpy(hb,                  h_gate_ptrs, (std::size_t) n_expert * sizeof(const void*));
+    std::memcpy(hb + ptr_arr_b,      h_up_ptrs,   (std::size_t) n_expert * sizeof(const void*));
+    std::memcpy(hb + 2u * ptr_arr_b, h_down_ptrs, (std::size_t) n_expert * sizeof(const void*));
+    std::memcpy(hb + 3u * ptr_arr_b, h_slot_mask, (std::size_t) n_expert * sizeof(int32_t));
+
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (cudaMemcpyAsync(db, hb, total_b, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
+    if (mc->ptr_ev[ring] == nullptr) (void) cudaEventCreateWithFlags(&mc->ptr_ev[ring], cudaEventDisableTiming);
+    if (mc->ptr_ev[ring] != nullptr && cudaEventRecord(mc->ptr_ev[ring], st) == cudaSuccess)
+        mc->ptr_pending[ring] = true;
+
+    FM2::LaunchParams lp{};
+    lp.routed_in = routed_in;
+    lp.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
+    lp.weights.up_ptrs   = reinterpret_cast<const void* const*>(db + ptr_arr_b);
+    lp.weights.down_ptrs = reinterpret_cast<const void* const*>(db + 2u * ptr_arr_b);
+    lp.gate_type = gate_type;
+    lp.up_type = up_type;
+    lp.down_type = down_type;
+    lp.dim = expert_dim;
+    lp.hidden = expert_ff;
+    lp.n_expert = n_expert;
+    lp.n_slot = n_expert;
+    lp.slot_of = reinterpret_cast<const int32_t*>(db + 3u * ptr_arr_b);
+    lp.top_k = k;
+    lp.n_tok = n_tok;
+    lp.ids = ids;
+    lp.rw = rw;
+    lp.swiglu_clamp = swiglu_clamp;
+    lp.latent_out = latent;
+    lp.accumulate = accumulate;
+    lp.dm16 = fused_v2_dm16();
+    lp.backend = fused_v2_backend();
+    lp.scratch = scratch;
+    lp.scratch_bytes = scratch_bytes;
+    return FM2::can_run(lp) && FM2::run_fused_moe(lp, stream);
+}
+
 bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& grp,
                                    int gate_type, int up_type, int down_type, int expert_dim, int expert_ff,
                                    int n_expert, int k, int n_tok, const int32_t* ids, const float* rw,
@@ -1282,26 +1417,72 @@ bool grouped_product_mmq(const void* w, int ggml_type, std::size_t head_stride, 
     if (mc == nullptr) return false;
 
     const auto st = static_cast<cudaStream_t>(stream);
-    if (grouped_bf16_usable(ggml_type, n_tok)) {
-        if (head_stride != (std::size_t) n_in * (std::size_t) n_out * sizeof(__nv_bfloat16)) return false;
+    const int bf16_mode = grouped_bf16_mode(ggml_type, n_tok);
+    if (bf16_mode != 0) {
+        if (head_stride != (std::size_t) n_in * (std::size_t) n_out * sizeof(uint16_t)) return false;
         if (mc->cublas == nullptr && cublasCreate(&mc->cublas) != CUBLAS_STATUS_SUCCESS) return false;
         if (mc->cublas_stream != st) {
             if (cublasSetStream(mc->cublas, st) != CUBLAS_STATUS_SUCCESS) return false;
             mc->cublas_stream = st;
         }
         const long long total_x = (long long) n_group * n_tok * n_in;
-        auto* x_bf16 = static_cast<__nv_bfloat16*>(scratch);
-        f32_to_bf16_k<<<grid_for(total_x), kBlock, 0, st>>>(x, x_bf16, total_x);
+        const long long total_w = (long long) n_group * n_in * n_out;
         const float alpha = 1.f, beta = 0.f;
-        const cublasStatus_t cst = cublasGemmStridedBatchedEx(
+        if (bf16_mode == 1) {
+            auto* x_bf16 = static_cast<uint16_t*>(scratch);
+            f32_to_bf16_k<<<grid_for(total_x), kBlock, 0, st>>>(x, x_bf16, total_x);
+            const cublasStatus_t cst = cublasGemmStridedBatchedEx(
+                mc->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                n_out, n_tok, n_in,
+                &alpha,
+                w, CUDA_R_16BF, n_in, (long long) n_in * n_out,
+                x_bf16, CUDA_R_16BF, n_in, (long long) n_in * n_tok,
+                &beta,
+                y, CUDA_R_32F, n_out, (long long) n_out * n_tok,
+                n_group, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            return cst == CUBLAS_STATUS_SUCCESS && cudaGetLastError() == cudaSuccess;
+        }
+        if (bf16_mode == 2) {
+            // A2: Volta (sm_70) / Turing (sm_75) / Pascal P100 (sm_60): BF16 -> FP16 batched HMMA/FP16x2!
+            const std::size_t w_bytes = (std::size_t) total_w * sizeof(__half);
+            if (mc->bf16_w_cap < w_bytes) {
+                if (mc->bf16_w_tmp) { cudaFree(mc->bf16_w_tmp); mc->bf16_w_tmp = nullptr; mc->bf16_w_cap = 0; }
+                if (cudaMalloc(&mc->bf16_w_tmp, w_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
+                mc->bf16_w_cap = w_bytes;
+            }
+            auto* w_f16 = static_cast<__half*>(mc->bf16_w_tmp);
+            auto* x_f16 = static_cast<__half*>(scratch);
+            bf16_to_f16_clamped_k<<<grid_for(total_w), kBlock, 0, st>>>(static_cast<const uint16_t*>(w), w_f16, total_w);
+            f32_to_f16_clamped_k<<<grid_for(total_x), kBlock, 0, st>>>(x, x_f16, total_x);
+            const cublasStatus_t cst = cublasGemmStridedBatchedEx(
+                mc->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                n_out, n_tok, n_in,
+                &alpha,
+                w_f16, CUDA_R_16F, n_in, (long long) n_in * n_out,
+                x_f16, CUDA_R_16F, n_in, (long long) n_in * n_tok,
+                &beta,
+                y, CUDA_R_32F, n_out, (long long) n_out * n_tok,
+                n_group, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            return cst == CUBLAS_STATUS_SUCCESS && cudaGetLastError() == cudaSuccess;
+        }
+        // A2: Pascal GP102/104/106 (sm_61): BF16 -> F32 + cublasSgemmStridedBatched (avoids 1/64x FP16!).
+        const std::size_t w_bytes = (std::size_t) total_w * sizeof(float);
+        if (mc->bf16_w_cap < w_bytes) {
+            if (mc->bf16_w_tmp) { cudaFree(mc->bf16_w_tmp); mc->bf16_w_tmp = nullptr; mc->bf16_w_cap = 0; }
+            if (cudaMalloc(&mc->bf16_w_tmp, w_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
+            mc->bf16_w_cap = w_bytes;
+        }
+        auto* w_f32 = static_cast<float*>(mc->bf16_w_tmp);
+        bf16_to_f32_k<<<grid_for(total_w), kBlock, 0, st>>>(static_cast<const uint16_t*>(w), w_f32, total_w);
+        const cublasStatus_t cst = cublasSgemmStridedBatched(
             mc->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
             n_out, n_tok, n_in,
             &alpha,
-            w, CUDA_R_16BF, n_in, (long long) n_in * n_out,
-            x_bf16, CUDA_R_16BF, n_in, (long long) n_in * n_tok,
+            w_f32, n_in, (long long) n_in * n_out,
+            x, n_in, (long long) n_in * n_tok,
             &beta,
-            y, CUDA_R_32F, n_out, (long long) n_out * n_tok,
-            n_group, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            y, n_out, (long long) n_out * n_tok,
+            n_group);
         return cst == CUBLAS_STATUS_SUCCESS && cudaGetLastError() == cudaSuccess;
     }
     const std::size_t rows = (std::size_t) n_group * (std::size_t) n_tok;

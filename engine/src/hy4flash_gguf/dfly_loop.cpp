@@ -200,12 +200,15 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // ---- the prompt, chunked EXACTLY as the caller's plain path does, so the cache and the first row are the
     // same: whole chunks while more than a chunk is left, then the rest with logits and the tail capture.
     const auto t_pf = std::chrono::steady_clock::now();
-    const int chunk = prefill_chunk_max();
+    // #521 P0 Vision OOM cap: picture prompts bypass layer-major prefill so cap chunk <= 512 tokens.
+    const int chunk = req.picture != nullptr ? std::min(prefill_compute_chunk(), 512) : prefill_chunk_max();
     int done = reuse;
     while (N - done > chunk) {
         if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // the cache holds [0, done)
         const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + chunk);
         ForwardOptions co = fo;
+        co.picture = req.picture;
+        co.rope_delta = req.picture != nullptr ? 0 : req.rope_delta;
         co.history = &history;
         co.want_logits = false;
         if (req.tail_last_row_only) co.logits_last_only = true;   // serve's plain chunks: the head runs one row
@@ -226,6 +229,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     const bool tail_one_row = req.tail_last_row_only || (int) rest.size() > kGemmT;
     {
         ForwardOptions co = fo;
+        co.picture = req.picture;
+        co.rope_delta = req.picture != nullptr ? 0 : req.rope_delta;
         co.history = &history;
         co.want_logits = true;
         co.logits_last_only = tail_one_row;
@@ -525,6 +530,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             for (int j = 0; j < chunk_kv; ++j) inputs.push_back(draft[verified_offset + j]);
 
             ForwardOptions co = fo;
+            co.picture = nullptr;
+            co.rope_delta = req.rope_delta;
             co.history = &history;
             co.want_logits = true;
             const bool want_capture = have_dfly && !skip_capture;

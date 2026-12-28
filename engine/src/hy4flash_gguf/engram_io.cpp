@@ -2,6 +2,7 @@
 // FILE_FLAG_OVERLAPPED + IOCP, Linux pread), 4 KiB page coalescing, bounded clock row cache,
 // layer-priority scheduling (1 -> 11 -> 21 -> 31), and strict Hy4.1 Shard-2 SHA-256 lock.
 #include "strata/hy4flash_gguf/engram_io.hpp"
+#include "strata/hy4flash_gguf/engram_prefetch_v2.hpp"
 
 #include "strata/hy4flash_gguf/host_memory.hpp"
 #include "strata/hy4flash_gguf/ssd_store.hpp"
@@ -119,67 +120,11 @@ struct Sha256 {
     }
 };
 
-// Bounded clock-eviction cache for hot Engram rows (262,144 rows x 96 B = 24 MiB RAM).
-class RowClockCache {
-public:
-    void init(std::size_t cap, uint32_t row_bytes) {
-        cap_ = cap;
-        row_bytes_ = row_bytes;
-        hand_ = 0;
-        map_.clear();
-        keys_.clear();
-        ref_.clear();
-        blocks_.clear();
-        map_.reserve(std::min<std::size_t>(cap, 1u << 18));
-    }
-
-    const uint8_t* find(uint64_t row_id) {
-        const auto it = map_.find(row_id);
-        if (it == map_.end()) return nullptr;
-        ref_[it->second] = 1;
-        return slot_ptr(it->second);
-    }
-
-    uint8_t* put(uint64_t row_id) {
-        if (cap_ == 0 || row_bytes_ == 0) return nullptr;
-        const auto it = map_.find(row_id);
-        if (it != map_.end()) {
-            ref_[it->second] = 1;
-            return slot_ptr(it->second);
-        }
-        uint32_t s = 0;
-        if (keys_.size() < cap_) {
-            s = (uint32_t) keys_.size();
-            if (s % kBlock == 0) blocks_.emplace_back(new uint8_t[(std::size_t) kBlock * row_bytes_]);
-            keys_.push_back(row_id);
-            ref_.push_back(1);
-        } else {
-            while (ref_[hand_]) {
-                ref_[hand_] = 0;
-                hand_ = (hand_ + 1) % (uint32_t) cap_;
-            }
-            s = hand_;
-            hand_ = (hand_ + 1) % (uint32_t) cap_;
-            map_.erase(keys_[s]);
-            keys_[s] = row_id;
-            ref_[s] = 1;
-        }
-        map_.emplace(row_id, s);
-        return slot_ptr(s);
-    }
-
-private:
-    static constexpr uint32_t kBlock = 4096;
-    uint8_t* slot_ptr(uint32_t s) { return blocks_[s / kBlock].get() + (std::size_t) (s % kBlock) * row_bytes_; }
-
-    std::size_t cap_ = 0;
-    uint32_t row_bytes_ = 0;
-    uint32_t hand_ = 0;
-    std::unordered_map<uint64_t, uint32_t> map_;
-    std::vector<uint64_t> keys_;
-    std::vector<uint8_t> ref_;
-    std::vector<std::unique_ptr<uint8_t[]>> blocks_;
-};
+// ARCH-2: Global telemetry accumulators for the sharded RAM-aware RowClockCacheV2.
+std::atomic<std::size_t> g_engram_v2_cap_rows{0};
+std::atomic<uint64_t> g_engram_v2_hits{0};
+std::atomic<uint64_t> g_engram_v2_misses{0};
+std::atomic<uint64_t> g_engram_v2_evictions{0};
 
 constexpr uint64_t kPageBytes = 4096ULL;
 constexpr int kMaxOverlappedInflight = 64;
@@ -437,8 +382,7 @@ struct EngramRows::Impl {
     uint32_t row_bytes = 0;
     std::vector<uint32_t> ids32;
 
-    std::mutex cache_mu;
-    RowClockCache row_cache;
+    RowClockCacheV2 row_cache;
 
     // Plan 3 S7: optional shared DirectIoQueue from SsdExpertStore (avoids 2 readers fighting on 1 NVMe).
     std::atomic<DirectIoQueue*> shared_io{nullptr};
@@ -496,7 +440,6 @@ struct EngramRows::Impl {
         std::vector<RowDest> misses;
         misses.reserve(n);
         {
-            std::lock_guard<std::mutex> lk(cache_mu);
             for (std::size_t i = 0; i < n; ++i) {
                 const int64_t id = ids[i];
                 uint8_t* dst = out + i * row_bytes;
@@ -504,9 +447,10 @@ struct EngramRows::Impl {
                     std::memset(dst, 0, row_bytes);
                     continue;
                 }
-                if (const uint8_t* hit = row_cache.find((uint64_t) id)) {
-                    std::memcpy(dst, hit, row_bytes);
+                if (row_cache.lookup_copy((uint64_t) id, dst)) {
+                    g_engram_v2_hits.fetch_add(1, std::memory_order_relaxed);
                 } else {
+                    g_engram_v2_misses.fetch_add(1, std::memory_order_relaxed);
                     misses.push_back({(uint64_t) id, table_offset + (uint64_t) id * row_bytes, i});
                 }
             }
@@ -555,8 +499,8 @@ struct EngramRows::Impl {
         }
         if (expected_gen != 0 && generation.load(std::memory_order_acquire) != expected_gen) return true;
 
-        // Scatter coalesced page bytes into destination rows and populate the clock cache.
-        std::lock_guard<std::mutex> lk(cache_mu);
+        // Scatter coalesced page bytes into destination rows and populate the sharded clock cache.
+        const uint64_t ev_before = row_cache.evictions();
         for (const RowDest& m : misses) {
             uint8_t* dst = out + m.dst_index * row_bytes;
             std::size_t copied = 0;
@@ -579,8 +523,10 @@ struct EngramRows::Impl {
                 copied += take;
                 cur_off += take;
             }
-            if (uint8_t* slot = row_cache.put(m.row_id)) std::memcpy(slot, dst, row_bytes);
+            row_cache.insert(m.row_id, dst);
         }
+        const uint64_t ev_after = row_cache.evictions();
+        if (ev_after > ev_before) g_engram_v2_evictions.fetch_add(ev_after - ev_before, std::memory_order_relaxed);
         return true;
     }
 
@@ -678,13 +624,19 @@ bool EngramRows::open(const std::string& path, uint64_t table_offset, uint64_t n
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
     impl_->row_bytes = row_bytes;
-    impl_->row_cache.init(262144, row_bytes);  // ~24 MiB hot n-gram row cache
+    HostMemory hm{};
+    const uint64_t avail_ram = (host_available_memory(hm) && hm.available > 0) ? hm.available : (32ull << 30);
+    const EngramRowCachePlan cplan = plan_engram_row_cache(avail_ram, 0ull, row_bytes);
+    impl_->row_cache.init(cplan.rows, row_bytes);
+    g_engram_v2_cap_rows.store(cplan.rows, std::memory_order_relaxed);
     impl_->quit = false;
     impl_->use_ple = false;
     impl_->async_open = true;
     impl_->worker = std::thread([this] { impl_->worker_loop(); });
-    std::fprintf(stderr, "HY4_FLASH_ENGRAM_ASYNC_SSD opened (%s, rows=%llu, row_bytes=%u, cache=262144 rows)\n",
-                 path.c_str(), (unsigned long long) n_rows, row_bytes);
+    std::fprintf(stderr,
+                 "HY4_FLASH_ENGRAM_ASYNC_SSD opened (%s, rows=%llu, row_bytes=%u, cache_v2=%zu rows [%s, %.1f MiB])\n",
+                 path.c_str(), (unsigned long long) n_rows, row_bytes, cplan.rows, cplan.tier_label,
+                 static_cast<double>(cplan.total_bytes) / (1024.0 * 1024.0));
     return true;
 }
 
@@ -786,6 +738,15 @@ void EngramRows::attach_shared_queue(DirectIoQueue* q) {
 
 const ngram::ReaderStats* EngramRows::stats() const {
     return (impl_->use_ple && impl_->reader.is_open()) ? &impl_->reader.stats() : nullptr;
+}
+
+EngramRows::CacheV2Stats EngramRows::global_cache_v2_stats() noexcept {
+    return CacheV2Stats{
+        g_engram_v2_cap_rows.load(std::memory_order_relaxed),
+        g_engram_v2_hits.load(std::memory_order_relaxed),
+        g_engram_v2_misses.load(std::memory_order_relaxed),
+        g_engram_v2_evictions.load(std::memory_order_relaxed),
+    };
 }
 
 }  // namespace strata::hy4_flash

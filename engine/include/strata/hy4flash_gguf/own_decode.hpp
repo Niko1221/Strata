@@ -51,6 +51,7 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeMXFP4 = 39;
 constexpr int kTypeNVFP4 = 40;
 constexpr int kTypeQ1_0 = 41;
+constexpr int kTypeQ8_0_Packed = 108;  // ARCH-5: 16-byte aligned DenseQ8Block256 (272 B / 256 weights)
 
 /// Bytes of one decode-image column of `n_in` values (n_in a multiple of 32): see the layout above.
 constexpr std::size_t act_row_size(int n_in) { return (std::size_t) n_in + 2 * (((std::size_t) n_in / 8 + 15) / 16 * 16); }

@@ -387,6 +387,21 @@ __device__ __forceinline__ void st_rel_sys(uint32_t* p, uint32_t v) {
 #endif
 }
 
+__device__ __forceinline__ uint16_t ep2_f32_to_bf16_bits(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+#else
+    const uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+#endif
+}
+
+__device__ __forceinline__ float ep2_bf16_bits_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
 /// Primary GPU: pack FP32 routed latent -> BF16 (3.0 KiB/tok!) + ids + wts into pinned mailbox and signal peer.
 __global__ void __launch_bounds__(256) k_ep2_primary_send(
     Ep2LatentMailbox* mb, const uint32_t* __restrict__ d_seq0,
@@ -405,8 +420,7 @@ __global__ void __launch_bounds__(256) k_ep2_primary_send(
         mw[i] = wts[i];
     }
     for (int i = tid; i < n_lat; i += static_cast<int>(blockDim.x)) {
-        const __nv_bfloat16 b = __float2bfloat16_rn(lat_f32[i]);
-        ml[i] = __bfloat16_as_ushort(b);
+        ml[i] = ep2_f32_to_bf16_bits(lat_f32[i]);
     }
     __syncthreads();
     if (tid == 0) {
@@ -443,7 +457,7 @@ __global__ void __launch_bounds__(256) k_ep2_peer_recv(
     }
     for (int i = tid; i < n_lat; i += static_cast<int>(blockDim.x)) {
         const uint16_t raw = ml[i];
-        lat_f32_out[i] = __bfloat162float(__ushort_as_bfloat16(raw));
+        lat_f32_out[i] = ep2_bf16_bits_to_f32(raw);
     }
 }
 

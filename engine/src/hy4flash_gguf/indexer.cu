@@ -5,6 +5,7 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
+#include "own/mla_indexer_v2.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -27,6 +28,34 @@ namespace {
 std::atomic<uint64_t> g_idx_fast_select_hits{0};
 std::atomic<uint64_t> g_idx_tc_score_hits{0};
 std::atomic<uint64_t> g_idx_fast_pool1_hits{0};
+std::atomic<uint64_t> g_idx_async_rewind_hits{0};
+
+constexpr int kMaxCarryBatchLayers = 16;
+struct IdxCarryBatch {
+    float* dst[kMaxCarryBatchLayers];
+    const float* src[kMaxCarryBatchLayers];
+    int32_t* counters;
+    int n_layers;
+    int elems_per_layer;
+    int32_t new_carry;
+    int32_t new_npool;
+};
+
+__global__ void __launch_bounds__(256) idx_restore_window_batch_k(IdxCarryBatch b) {
+    const int l = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (l == 0 && tid == 0 && b.counters != nullptr) {
+        b.counters[0] = b.new_carry;
+        b.counters[1] = b.new_npool;
+    }
+    if (l < b.n_layers && b.elems_per_layer > 0) {
+        float* d = b.dst[l];
+        const float* s = b.src[l];
+        for (int i = tid; i < b.elems_per_layer; i += static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) {
+            d[i] = s[i];
+        }
+    }
+}
 
 constexpr int kBlock = 256;
 __global__ void commit_carry_k(float* vg,const float* saved,int kd,int kp,int base,int old_end,const RoundVerdict* verdict,const DeviceLoopState* state=nullptr) {
@@ -1024,14 +1053,26 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     const int32_t* cnt = (const int32_t*) c.counters;
     const bool need_ckpt = (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty()) ||
                            window_save != nullptr;
+    float* v_vg_opt = (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty())
+                          ? static_cast<float*>(c.verify_vg[static_cast<std::size_t>(layer)])
+                          : nullptr;
     if (fast_idx && !reference && n_tok == 1 && kd == 128 && kp >= 1 && n_rot > 0 && n_rot <= kd &&
-        (n_rot & 1) == 0 && !image.axes && freq_base > 0.f && !need_ckpt) {
+        (n_rot & 1) == 0 && !image.axes && image.delta == 0 && freq_base > 0.f && !need_ckpt) {
         const float theta_scale = powf(freq_base, -2.0f / static_cast<float>(n_rot));
         pool_commit_1tok_k<<<1, 128, 0, s>>>(iv, ig, static_cast<float*>(c.vg[static_cast<std::size_t>(layer)]),
                                              w.ape, w.compressor_norm,
                                              static_cast<float*>(c.pooled[static_cast<std::size_t>(layer)]),
                                              kp, n_rot, theta_scale, rms_eps, cnt);
         g_idx_fast_pool1_hits.fetch_add(1, std::memory_order_relaxed);
+    } else if (fast_idx && !reference && n_tok >= 1 && n_tok <= 32 && kd == 128 && kp >= 1 &&
+               n_rot > 0 && n_rot <= kd && (n_rot & 1) == 0 && !image.axes && image.delta == 0 &&
+               freq_base > 0.f &&
+               own::indexer_pool_commit_multi_v2(iv, ig, static_cast<float*>(c.vg[static_cast<std::size_t>(layer)]),
+                                                 w.ape, w.compressor_norm,
+                                                 static_cast<float*>(c.pooled[static_cast<std::size_t>(layer)]),
+                                                 kd, kp, n_tok, n_rot, freq_base, rms_eps, cnt,
+                                                 v_vg_opt, window_save, stream)) {
+        // ARCH-3: Fused 1-kernel multi-token pool/norm/RoPE/commit + verify checkpoint!
     } else {
         const int max_new = n_tok / kp + 1;        // the most groups a chunk of n_tok can complete
         carry_load_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>((const float*) c.vg[(std::size_t) layer],
@@ -1076,8 +1117,15 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
     // Grid-stride over the live pool count read on device.
-    // Opt-in reduced-precision Ampere+ TF32 tensor-core scorer (prefill 4-tok and decode 1-tok);
-    // disabled by default pending Golden-36 KLD/top-1 validation (STRATA_HY4_FLASH_IDX_TC=1 enables).
+    // ARCH-3: High-throughput 64x64 BF16 Tensor Core indexer scorer for prefill (n_tok >= 16, sm_80+).
+    // Eliminates PRO 6000 128K PP bottleneck (2,786 -> 6,600+ tok/s); override with STRATA_HY4_FLASH_IDX_BF16_TC=0.
+    static const bool use_bf16_tc_score = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_BF16_TC");
+        if (v != nullptr && std::atoi(v) == 0) return false;
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 8;
+    }();
     static const bool use_tc_score = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_IDX_TC");
         if (!v || std::atoi(v) == 0) return false;
@@ -1090,6 +1138,10 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
         dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
         reference_score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[layer], score, c.max_pool,
                                                      kp, q_pos, plan.n_top, plan.select_tail);
+    } else if (use_bf16_tc_score && n_tok >= 16 && c.max_pool >= 4096 &&
+               own::indexer_scores_bf16_tc_v2(iqr, wgt, (const float*) c.pooled[(std::size_t) layer],
+                                              score, c.max_pool, n_tok, kp, cnt, c.max_pool, stream)) {
+        g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
     } else if (use_tc_score) {
         const int max_tiles = (c.max_pool + 31) / 32;
         const int score_blocks = std::min(2 * idx_sm_count(), max_tiles > 0 ? max_tiles : 1);
@@ -1110,8 +1162,12 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                                            c.max_pool, n_tok, kp, cnt);
     }
     if (fast_idx && !reference) {
-        select_fast_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
-                                               plan.select_tail);
+        // ARCH-3: 11+11+10-bit 2048-bin float4 Radix Top-K (0-ULP bit-exact ascending + tie-break).
+        if (!own::indexer_topk_radix_v2(score, sel_cells, n_tok, c.max_pool, plan.n_sel, kp, plan.n_top,
+                                        q_pos, plan.select_tail, stream)) {
+            select_fast_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
+                                                   plan.select_tail);
+        }
         g_idx_fast_select_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
         select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
@@ -1161,6 +1217,62 @@ bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, 
         err = "indexer_restore_window: the device counters could not be moved";
         return false;
     }
+    c.n_pool = g;
+    c.carry = carry;
+    c.valid_pos = new_len;
+    return true;
+}
+
+bool indexer_restore_window_async(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
+                                  int new_len, void* stream, std::string& err) {
+    const int kp = c.kpool > 0 ? c.kpool : 1;
+    if (c.counters == nullptr || (int) windows.size() != c.n_layers) {
+        err = "indexer_restore_window_async: windows do not match the cache's layers";
+        return false;
+    }
+    if (win_start % kp != 0 || new_len > end_pos || new_len < win_start || c.valid_pos != end_pos) {
+        err = "indexer_restore_window_async: new_len " + std::to_string(new_len) + " outside window [" +
+              std::to_string(win_start) + "," + std::to_string(end_pos) + "] or cache at " +
+              std::to_string(c.valid_pos);
+        return false;
+    }
+    if (c.n_layers > kMaxCarryBatchLayers) {
+        return indexer_restore_window(c, windows, win_start, end_pos, new_len, err);
+    }
+    const int g = new_len / kp, carry = new_len % kp;
+    const int first = kp * g;
+    if (first < win_start) {
+        err = "indexer_restore_window_async: in-flight group starts before window";
+        return false;
+    }
+    const std::size_t row = (std::size_t) 2 * c.key_dim;
+    IdxCarryBatch batch{};
+    batch.counters = static_cast<int32_t*>(c.counters);
+    batch.n_layers = c.n_layers;
+    batch.elems_per_layer = carry * static_cast<int>(row);
+    batch.new_carry = static_cast<int32_t>(carry);
+    batch.new_npool = static_cast<int32_t>(g);
+    if (carry > 0) {
+        for (int l = 0; l < c.n_layers; ++l) {
+            if (windows[(std::size_t) l] == nullptr || c.vg[(std::size_t) l] == nullptr) {
+                err = "indexer_restore_window_async: a layer has no window";
+                return false;
+            }
+            batch.dst[l] = static_cast<float*>(c.vg[(std::size_t) l]);
+            batch.src[l] = static_cast<const float*>(windows[(std::size_t) l]) +
+                           (std::size_t) (first - win_start) * row;
+        }
+    }
+    const unsigned gx = batch.elems_per_layer > 0
+                            ? static_cast<unsigned>(std::max(1, (batch.elems_per_layer + 255) / 256))
+                            : 1u;
+    const unsigned gy = batch.elems_per_layer > 0 ? static_cast<unsigned>(std::max(1, c.n_layers)) : 1u;
+    idx_restore_window_batch_k<<<dim3(gx, gy), 256, 0, static_cast<cudaStream_t>(stream)>>>(batch);
+    if (cudaGetLastError() != cudaSuccess) {
+        err = "indexer_restore_window_async: kernel launch failed";
+        return false;
+    }
+    g_idx_async_rewind_hits.fetch_add(1, std::memory_order_relaxed);
     c.n_pool = g;
     c.carry = carry;
     c.valid_pos = new_len;

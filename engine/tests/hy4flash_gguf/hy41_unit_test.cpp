@@ -355,28 +355,40 @@ int main(int argc, char** argv) {
         fs::remove(tmp_ngram, ec);
     }
 
-    // Verify strict per-architecture tuning separation across all NVIDIA generations.
+    // Verify strict per-architecture tuning separation across all 14 NVIDIA tiers.
     {
         using namespace strata::hy4_flash;
-        const ArchTuning bw_big   = arch_tuning_for(120, 170, false, 96.0);
-        const ArchTuning bw_small = arch_tuning_for(120, 84,  false, 16.0);
-        const ArchTuning gb10     = arch_tuning_for(121, 48,  true,  128.0);
-        const ArchTuning hopper   = arch_tuning_for(90,  132, false, 80.0);
-        const ArchTuning ada      = arch_tuning_for(89,  128, false, 24.0);
-        const ArchTuning ampere   = arch_tuning_for(86,  48,  false, 16.0);
-        const ArchTuning turing   = arch_tuning_for(75,  68,  false, 11.0);
-        const ArchTuning volta    = arch_tuning_for(70,  80,  false, 32.0);
-        const ArchTuning pascal   = arch_tuning_for(61,  28,  false, 12.0);
+        const ArchTuning bw_big    = arch_tuning_for(120, 170, false, 96.0);
+        const ArchTuning bw_mid    = arch_tuning_for(120, 84,  false, 16.0);
+        const ArchTuning bw_small  = arch_tuning_for(120, 48,  false, 12.0);
+        const ArchTuning gb10      = arch_tuning_for(121, 48,  true,  128.0);
+        const ArchTuning hopper    = arch_tuning_for(90,  132, false, 80.0);
+        const ArchTuning ada_high  = arch_tuning_for(89,  128, false, 24.0);
+        const ArchTuning ada_mid   = arch_tuning_for(89,  76,  false, 16.0);
+        const ArchTuning ada_tight = arch_tuning_for(89,  36,  false, 16.0);
+        const ArchTuning amp_a100  = arch_tuning_for(80,  108, false, 80.0);
+        const ArchTuning amp_high  = arch_tuning_for(86,  82,  false, 24.0);
+        const ArchTuning amp_tight = arch_tuning_for(86,  28,  false, 12.0);
+        const ArchTuning turing    = arch_tuning_for(75,  68,  false, 11.0);
+        const ArchTuning volta     = arch_tuning_for(70,  80,  false, 32.0);
+        const ArchTuning gp102     = arch_tuning_for(61,  28,  false, 11.0);
+        const ArchTuning gp100     = arch_tuning_for(60,  56,  false, 16.0);
 
         check(bw_big.arch == GpuArch::BlackwellBig && bw_big.sm120_q1_0_specialized &&
-              bw_big.mmvq_q1_0_min_warps == 1536 && bw_big.sm120_q1_0_rows == 4, "arch BW_BIG Q1_0 profile");
+              bw_big.mmvq_q1_0_min_warps == 1536 && bw_big.sm120_q1_0_rows == 4 && bw_big.allow_mxfp8_moe,
+              "arch BW_BIG profile");
+        check(bw_mid.arch == GpuArch::BlackwellMid && bw_mid.sm120_q1_0_specialized &&
+              bw_mid.mmvq_q1_0_min_warps == 1024 && !bw_mid.allow_mxfp8_moe &&
+              bw_mid.mmvq_q1_0_min_warps != bw_big.mmvq_q1_0_min_warps,
+              "arch BW_MID != BW_BIG profile");
         check(bw_small.arch == GpuArch::BlackwellSmall && bw_small.sm120_q1_0_specialized &&
-              bw_small.mmvq_q1_0_min_warps == 768 && bw_small.mmvq_q1_0_min_warps != bw_big.mmvq_q1_0_min_warps,
-              "arch BW_SMALL != BW_BIG Q1_0 profile");
+              bw_small.mmvq_q1_0_min_warps == 512 && bw_small.sm120_q1_0_rows == 2 &&
+              bw_small.mmvq_q1_0_min_warps != bw_mid.mmvq_q1_0_min_warps,
+              "arch BW_SMALL != BW_MID profile");
         check(gb10.arch == GpuArch::Gb10 && gb10.unified_memory && !gb10.sm120_q1_0_specialized &&
-              gb10.mmvq_rows_q1_0 == 2 && gb10.mmvq_rows_q1_0 != bw_big.mmvq_rows_q1_0 &&
-              gb10.pgemm_q1_0_max_cfg == 1,
-              "arch GB10 UMA != BW_BIG/BW_SMALL Q1_0 profile");
+              !gb10.allow_dense_w8a8 && !gb10.allow_mxfp8_moe && !gb10.allow_dense_q8_int8_tc &&
+              gb10.mmvq_rows_q1_0 == 2 && gb10.pgemm_q1_0_max_cfg == 1,
+              "arch GB10 UMA != BW_BIG/MID/SMALL profile");
 #if defined(STRATA_HY41_TEST_PGEMM)
         check(own::sm120_device_supported(12, 0, false), "sm120_device_supported accepts discrete sm_120");
         check(!own::sm120_device_supported(12, 1, true), "sm120_device_supported excludes GB10 sm_121 UMA");
@@ -387,21 +399,30 @@ int main(int argc, char** argv) {
 #endif
         check(hopper.arch == GpuArch::Hopper && !hopper.sm120_q1_0_specialized &&
               hopper.mmvq_q1_0_min_warps == 1280 && hopper.pgemm_q1_0_max_cfg == 2,
-              "arch HOPPER Q1_0 profile");
-        check(ada.arch == GpuArch::Ada && ada.mmvq_rows_q1_0 == 4 && ada.mmvq_q1_0_min_warps == 1280 && !ada.use_pdl,
-              "arch ADA Q1_0 profile");
-        check(ampere.arch == GpuArch::Ampere && ampere.mmvq_rows_q1_0 == 4 && ampere.mmvq_q1_0_min_warps == 512 &&
-              ampere.mmvq_q1_0_min_warps != ada.mmvq_q1_0_min_warps,
-              "arch AMPERE != ADA Q1_0 profile");
-        check(turing.arch == GpuArch::Turing && turing.mmvq_rows_q1_0 == 2 && !turing.pgemm_use_mma &&
-              turing.pgemm_q1_0_max_cfg == 1,
-              "arch TURING Q1_0 profile");
-        check(volta.arch == GpuArch::Volta && volta.mmvq_rows_q1_0 == 2 && volta.mmvq_q1_0_min_warps == 768 &&
-              !volta.pgemm_use_mma,
-              "arch VOLTA Q1_0 profile");
-        check(pascal.arch == GpuArch::Pascal && pascal.mmvq_rows_q1_0 == 1 && pascal.mmvq_q1_0_min_warps == 384 &&
-              pascal.pgemm_q1_0_max_cfg == 1,
-              "arch PASCAL Q1_0 profile");
+              "arch HOPPER profile");
+        check(ada_high.arch == GpuArch::AdaHigh && ada_high.l2_persist_mib == 48 &&
+              ada_high.allow_dense_w8a8 && !ada_high.allow_dense_q8_int8_tc && !ada_high.use_pdl,
+              "arch ADA_HIGH profile");
+        check(ada_mid.arch == GpuArch::AdaMid && ada_mid.l2_persist_mib == 32 &&
+              ada_tight.arch == GpuArch::AdaTight && ada_tight.mmvq_min_warps == 512,
+              "arch ADA_MID / ADA_TIGHT separation");
+        check(amp_a100.arch == GpuArch::AmpereA100 && amp_a100.allow_dense_w8a8 &&
+              amp_high.arch == GpuArch::AmpereHigh && !amp_high.allow_dense_w8a8 &&
+              amp_tight.arch == GpuArch::AmpereTight && !amp_tight.allow_dense_w8a8 &&
+              amp_tight.mmvq_min_warps == 512,
+              "arch AMPERE A100 != HIGH != TIGHT (#10804 W8A8=OFF)");
+        check(turing.arch == GpuArch::Turing && !turing.allow_async_shared_stream &&
+              turing.allow_legacy_tc && turing.allow_bf16_batched_f16 && !turing.pgemm_use_mma,
+              "arch TURING profile (ASYNC_SHARED_STREAM=OFF)");
+        check(volta.arch == GpuArch::Volta && volta.allow_legacy_tc && volta.allow_bf16_batched_f16 &&
+              volta.mmvq_q1_0_min_warps == 768 && !volta.pgemm_use_mma,
+              "arch VOLTA profile");
+        check(gp102.arch == GpuArch::PascalGp102 && gp102.allow_dense_q8_int8_tc && gp102.allow_bf16_f32_sgemm &&
+              gp102.mmvq_rows_iq == 2 && gp102.mmvq_rows_q8_0 == 4 && gp102.pgemm_max_cfg == 1,
+              "arch PASCAL GP102 (sm_61) profile");
+        check(gp100.arch == GpuArch::PascalGp100 && !gp100.allow_dense_q8_int8_tc && gp100.allow_bf16_batched_f16 &&
+              !gp100.allow_bf16_f32_sgemm && gp100.arch != gp102.arch,
+              "arch PASCAL GP100 (sm_60) != GP102 (sm_61)");
     }
 
 #if defined(STRATA_HY41_TEST_PGEMM)

@@ -1,6 +1,7 @@
 #pragma once
 #include "strata/hy4flash_gguf/vision.hpp"
 
+#include "strata/hy4flash_gguf/expert_stats.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -249,6 +250,11 @@ struct LatentMoeWeights {
     /// Strictly opt-in residency-aware routing prior (default 0.0 = OFF).
     float route_prior_lambda = 0.0f;
     const int32_t* route_prior_slots = nullptr; ///< device [n_expert]: >= 0 if expert is VRAM-resident
+    /// 17I: Strictly opt-in per-layer device expert mask [n_expert] (nullptr = 0-ULP stock).
+    const uint8_t* expert_mask = nullptr;
+    /// 17I: Strictly opt-in device router profiler slots [n_layers * n_expert] (nullptr = 0-ULP stock).
+    ExpertStatSlot* expert_stats_dev = nullptr;
+    int expert_stats_layer = -1;
 };
 
 /// Optional scratch views for comparing intermediate expert results.

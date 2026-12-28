@@ -75,6 +75,15 @@ public:
     /// The underlying PleReader stats when using Direct mode, or nullptr in AsyncSsd mode.
     const ngram::ReaderStats* stats() const;
 
+    /// ARCH-2 telemetry snapshot of the RAM-aware sharded RowClockCacheV2.
+    struct CacheV2Stats {
+        std::size_t capacity_rows = 0;
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t evictions = 0;
+    };
+    static CacheV2Stats global_cache_v2_stats() noexcept;
+
 private:
     struct Impl;
     Impl* impl_ = nullptr;

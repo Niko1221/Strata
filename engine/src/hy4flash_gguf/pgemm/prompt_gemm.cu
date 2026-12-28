@@ -182,8 +182,10 @@ __device__ __forceinline__ int dp4a_(std::uint32_t a, std::uint32_t b, int c) {
 }
 
 /// The 4 weight quants (as int8x4) of block `kb`, values 4*widx..4*widx+3, from the shared row `wr`.
+/// When `sGrid != nullptr` (SMEM codebook loaded on both MMA and Pascal sm_61 !MMA paths), IQ lookups hit SMEM!
 template <int TYPE>
-__device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, int widx) {
+__device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, int widx,
+                                               const std::uint8_t* sGrid = nullptr) {
     const std::uint8_t* blk = reinterpret_cast<const std::uint8_t*>(wr);
     if constexpr (TYPE == kTypeQ8_0) {
         return su32_2(wr, kb * 34 + 2 + 4 * widx);
@@ -199,7 +201,8 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
         const std::uint32_t a0 = rd32_s(wr, 2 + 8 * kb);
         const std::uint32_t a1 = rd32_s(wr, 2 + 8 * kb + 4);
         const int l = widx >> 1, hi4 = widx & 1;
-        const uint64_t g64 = iqtab::iq2xxs_grid[(a0 >> (8 * l)) & 255u];
+        const auto* grid = sGrid ? reinterpret_cast<const std::uint64_t*>(sGrid) : iqtab::iq2xxs_grid;
+        const uint64_t g64 = grid[(a0 >> (8 * l)) & 255u];
         const std::uint32_t sg = ksigns8_pg(a1 >> (7 * l));
         return sgn4_pg(hi4 ? static_cast<std::uint32_t>(g64 >> 32) : static_cast<std::uint32_t>(g64), hi4 ? (sg >> 4) : sg);
     } else if constexpr (TYPE == kTypeIQ3_XXS) {
@@ -208,7 +211,8 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
         const std::uint32_t gidx = (w32 >> (16 * (l & 1) + 8 * hi4)) & 255u;
         const std::uint32_t aux = rd32_s(wr, 66 + 4 * kb);
         const std::uint32_t sg = ksigns8_pg(aux >> (7 * l));
-        return sgn4_pg(iqtab::iq3xxs_grid[gidx], hi4 ? (sg >> 4) : sg);
+        const auto* grid = sGrid ? reinterpret_cast<const std::uint32_t*>(sGrid) : iqtab::iq3xxs_grid;
+        return sgn4_pg(grid[gidx], hi4 ? (sg >> 4) : sg);
     } else if constexpr (TYPE == kTypeQ6_K) {
         const int n = kb >> 2, p = kb & 3, h = widx >> 2, t = widx & 3;
         const std::uint32_t ql = wr[16 * n + 8 * (p & 1) + 4 * h + t];
@@ -228,8 +232,10 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
         const int l = widx >> 1, half = widx & 1;
         const std::uint8_t* qp = blk + 2 + 8 * kb + 2 * l;
         const std::uint16_t q16 = static_cast<std::uint16_t>(qp[0] | (unsigned(qp[1]) << 8));
-        const std::uint64_t g64 = iqtab::iq2xs_grid[q16 & 511u];
-        const std::uint32_t sn = iqtab::ksigns_iq2xs[q16 >> 9];
+        const auto* grid = sGrid ? reinterpret_cast<const std::uint64_t*>(sGrid) : iqtab::iq2xs_grid;
+        const std::uint8_t* ks = sGrid ? (sGrid + 512 * 8) : iqtab::ksigns_iq2xs;
+        const std::uint64_t g64 = grid[q16 & 511u];
+        const std::uint32_t sn = ks[q16 >> 9];
         return half == 0 ? pack_signed_u32_pg(static_cast<std::uint32_t>(g64), sn & 0x0Fu)
                          : pack_signed_u32_pg(static_cast<std::uint32_t>(g64 >> 32), sn >> 4);
     } else if constexpr (TYPE == kTypeIQ4_NL) {
@@ -244,12 +250,14 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
         const std::uint32_t qh_b = blk[66 + kb];
         const int idx = blk[2 + 8 * kb + widx] | ((qh_b << (8 - widx)) & 0x100u);
         const std::uint32_t sn = blk[74 + 4 * kb + l];
-        return pack_signed_u32_pg(iqtab::iq3s_grid[idx], half == 0 ? (sn & 0x0Fu) : (sn >> 4));
+        const auto* grid = sGrid ? reinterpret_cast<const std::uint32_t*>(sGrid) : iqtab::iq3s_grid;
+        return pack_signed_u32_pg(grid[idx], half == 0 ? (sn & 0x0Fu) : (sn >> 4));
     } else if constexpr (TYPE == kTypeIQ2_S) {
         const int l = widx >> 1, half = widx & 1;
         const std::uint32_t qh_b = blk[66 + kb];
         const int idx = blk[2 + 4 * kb + l] | ((qh_b << (8 - 2 * l)) & 0x300u);
-        const std::uint64_t g64 = iqtab::iq2s_grid[idx];
+        const auto* grid = sGrid ? reinterpret_cast<const std::uint64_t*>(sGrid) : iqtab::iq2s_grid;
+        const std::uint64_t g64 = grid[idx];
         const std::uint32_t sn = blk[34 + 4 * kb + l];
         return half == 0 ? pack_signed_u32_pg(static_cast<std::uint32_t>(g64), sn & 0x0Fu)
                          : pack_signed_u32_pg(static_cast<std::uint32_t>(g64 >> 32), sn >> 4);
@@ -468,11 +476,14 @@ __device__ __forceinline__ void cp_async_wait_all() {
 template <int TYPE, int BM, int BN, bool MMA>
 struct Smem {
     static constexpr bool use_swd = MMA && (TYPE != kTypeQ8_0);
+    // A2: Decouple SMEM codebook `sGrid` from `MMA` so Pascal sm_61 (`!MMA`) gets fast SMEM IQ lookups
+    // (total <= 38.0 KiB at 64x64 IQ2_S, well within Pascal's 48 KiB SMEM limit!).
+    static constexpr bool use_sgrid = (kGridBytes(TYPE) > 0);
     static constexpr int words_w = BM * kWsw(TYPE);
     static constexpr int words_a = BN * kAsw;
     static constexpr int words_wd = use_swd ? (kDecodeKb * BM * 8) : 0;
     static constexpr std::size_t wf_bytes = (TYPE == kTypeQ2_K ? 16u : 8u) * kStageBlocks * BM;
-    static constexpr std::size_t grid_bytes = use_swd ? static_cast<std::size_t>(kGridBytes(TYPE)) : 0u;
+    static constexpr std::size_t grid_bytes = use_sgrid ? static_cast<std::size_t>(kGridBytes(TYPE)) : 0u;
     static constexpr std::size_t bytes = 4u * (words_w + words_a + words_wd) + wf_bytes + grid_bytes;
 };
 
@@ -483,6 +494,7 @@ pg_kernel(const Params p) {
     constexpr int WSW = kWsw(TYPE);
     constexpr int SB = kStageBytes(TYPE);
     constexpr bool USE_SWD = Smem<TYPE, BM, BN, MMA>::use_swd;
+    constexpr bool USE_SGRID = Smem<TYPE, BM, BN, MMA>::use_sgrid;
     using WfT = typename std::conditional<TYPE == kTypeQ2_K, float4, float2>::type;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     std::uint32_t* sW = reinterpret_cast<std::uint32_t*>(smem_raw);   // raw GGUF words of BM row-stages
@@ -504,7 +516,7 @@ pg_kernel(const Params p) {
     const std::uint8_t* wbase = p.w + static_cast<std::size_t>(z) * p.expert_bytes;
     const std::uint8_t* xbase = p.xq + static_cast<std::int64_t>(row0 + tok0) * p.act_row_bytes;
 
-    if constexpr (USE_SWD && kGridBytes(TYPE) > 0) {
+    if constexpr (USE_SGRID) {
         load_sgrid<TYPE>(sGrid, tid, NT);
     }
 
@@ -981,7 +993,7 @@ pg_kernel(const Params p) {
                     const std::uint32_t* wr = sW + r * WSW;
                     std::uint32_t wv[8];
 #pragma unroll
-                    for (int w8 = 0; w8 < 8; ++w8) wv[w8] = wword<TYPE>(wr, kb, w8);
+                    for (int w8 = 0; w8 < 8; ++w8) wv[w8] = wword<TYPE>(wr, kb, w8, USE_SGRID ? sGrid : nullptr);
                     const WfT wf = sWf[kb * BM + r];
 #pragma unroll
                     for (int jj = 0; jj < TJ; ++jj) {
@@ -1268,19 +1280,28 @@ bool supported(int t) { return type_ok(t); }
 
 bool fits(int t, std::int64_t w_rows) { return type_ok(t) && w_rows > 0 && w_rows <= (1ll << 24) && cur_cc() >= 61; }
 
-static bool dense_force_int8() {
-    static const bool v = [] {
+static int dense_int8_env() {
+    static const int v = [] {
         const char* e = std::getenv("STRATA_PGEMM_DENSE_INT8");
-        return e != nullptr && *e != 0 && *e != 0x30;
+        if (e == nullptr || *e == 0) return -1;
+        return (*e != '0') ? 1 : 0;
     }();
     return v;
 }
 
-bool dense_int8_possible() { return dense_force_int8(); }
+bool dense_int8_possible() {
+    const int env = dense_int8_env();
+    if (env >= 0) return env != 0;
+    // A2 + A3: exact block-32 Q8_0 x Q8_1 INT8 TC / dp4a dense prefill on sm_61 & sm_75..89
+    // (strictly OFF on sm_60 P100 [no __dp4a] and sm_121 GB10 UMA).
+    return detect_arch_tuning().allow_dense_q8_int8_tc;
+}
 
 bool dense_fits(int t, std::int64_t w_rows, std::int64_t w_cols) {
     if (!fits(t, w_rows) || w_cols <= 0) return false;
-    return dense_force_int8();
+    const int env = dense_int8_env();
+    if (env >= 0) return env != 0;
+    return detect_arch_tuning().allow_dense_q8_int8_tc && t == kTypeQ8_0 && (w_cols % 256 == 0);
 }
 
 std::size_t q8_bytes(std::int64_t rows, std::int64_t cols) {
@@ -1426,22 +1447,76 @@ void Context::run(const Product& p, void* stream) {
     const int max_cfg = (p.type == kTypeQ1_0) ? at.pgemm_q1_0_max_cfg : at.pgemm_max_cfg;
     const auto st = static_cast<cudaStream_t>(stream);
 
-    // Rewrite #5: Turing (sm_75 TC allowlist) INT8 m8n8k16 & Volta (sm_70) FP16 HMMA m8n8k4 Tensor Cores.
-    if (!mma && g_force_path.load() == 0 && (cc == 75 || cc == 70)) {
-        const LegacyProduct lp = legacy_product_from(p);
-        if (legacy_tc_can_run(lp, dev) && legacy_tc_run(lp, stream)) {
-            return;
-        }
-    }
+    const bool want_legacy_tc = !mma && g_force_path.load() == 0 && (cc == 75 || cc == 70);
+    LegacyProduct lp_base{};
+    const bool use_legacy_tc = want_legacy_tc && [&] {
+        lp_base = legacy_product_from(p);
+        return legacy_tc_can_run(lp_base, dev);
+    }();
 
     // Compact zero-empty-CTA multi-bucket dispatch for skewed MoE workloads (0-ULP bit-exact):
-    // routes hot experts into 128x128 tiles, medium into 64x64, small/tails into 64x32 & 64x16.
+    // routes hot experts into 128x128 (or 128x64/64x64 on sm_75/sm_70 TC), medium into 64x64, small/tails into 64x32 & 64x16.
     if (bucketed_dispatch_on() && p.host_counts != nullptr && p.n > 1 && g_force_cfg.load() < 0 && impl_) {
         auto& b2 = impl_->b2;
         auto& b1 = impl_->b1;
         auto& b0 = impl_->b0;
         auto& b3 = impl_->b3;
         b2.clear(); b1.clear(); b0.clear(); b3.clear();
+        if (use_legacy_tc) {
+            // A2: Pass compact LegacyTileDesc lists to Turing (sm_75) & Volta (sm_70) Tensor-Core kernels (-75% empty CTAs!).
+            static_assert(sizeof(TileDesc) == sizeof(LegacyTileDesc), "TileDesc/LegacyTileDesc size mismatch");
+            const bool is_t75 = (cc == 75);
+            for (int z = 0; z < p.n; ++z) {
+                const int c = p.host_counts[z];
+                if (c <= 0) continue;
+                int pos = 0;
+                while (c - pos > 32) { b1.push_back({z, pos}); pos += 64; }
+                if (is_t75) {
+                    while (c - pos > 16) { b0.push_back({z, pos}); pos += 32; }
+                    if (pos < c) { b3.push_back({z, pos}); }
+                } else {
+                    if (pos < c) { b0.push_back({z, pos}); }
+                }
+            }
+            const std::size_t total_tiles = b1.size() + b0.size() + b3.size();
+            if (total_tiles > 0 && total_tiles <= 65535 && impl_->ensure(dev, total_tiles)) {
+                const int slot = impl_->next_slot;
+                impl_->next_slot = (slot + 1) % Impl::kRing;
+                if (impl_->armed[slot]) {
+                    (void) cudaEventSynchronize(impl_->ev[slot]);
+                    impl_->armed[slot] = false;
+                }
+                TileDesc* h = impl_->h_ring[slot];
+                TileDesc* d = impl_->d_ring[slot];
+                std::size_t off = 0;
+                const std::size_t off1 = off; if (!b1.empty()) { std::memcpy(h + off, b1.data(), b1.size() * sizeof(TileDesc)); off += b1.size(); }
+                const std::size_t off0 = off; if (!b0.empty()) { std::memcpy(h + off, b0.data(), b0.size() * sizeof(TileDesc)); off += b0.size(); }
+                const std::size_t off3 = off; if (!b3.empty()) { std::memcpy(h + off, b3.data(), b3.size() * sizeof(TileDesc)); off += b3.size(); }
+                if (cudaMemcpyAsync(d, h, total_tiles * sizeof(TileDesc), cudaMemcpyHostToDevice, st) == cudaSuccess) {
+                    bool ok = true;
+                    auto run_leg = [&](int cfg, std::size_t b_off, std::size_t b_cnt) {
+                        if (!ok || b_cnt == 0) return;
+                        LegacyProduct lb = lp_base;
+                        lb.tiles = reinterpret_cast<const LegacyTileDesc*>(d + b_off);
+                        lb.n_tiles = static_cast<std::int32_t>(b_cnt);
+                        ok = is_t75 ? legacy_tc_run_sm75(lb, cfg, stream) : legacy_tc_run_sm70(lb, cfg, stream);
+                    };
+                    if (is_t75) {
+                        run_leg(p.w_rows >= 128 ? 2 : 1, off1, b1.size());
+                        run_leg(0, off0, b0.size());
+                        run_leg(3, off3, b3.size());
+                    } else {
+                        run_leg(1, off1, b1.size());
+                        run_leg(0, off0, b0.size());
+                    }
+                    if (ok) {
+                        if (cudaEventRecord(impl_->ev[slot], st) == cudaSuccess) impl_->armed[slot] = true;
+                        g_bucketed_launches.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        } else {
         const bool allow_128 = (max_cfg >= 2) && (p.w_rows >= 128);
         const bool allow_64  = (max_cfg >= 1);
         for (int z = 0; z < p.n; ++z) {
@@ -1492,6 +1567,11 @@ void Context::run(const Product& p, void* stream) {
                 }
             }
         }
+        }
+    }
+
+    if (use_legacy_tc && legacy_tc_run(lp_base, stream)) {
+        return;
     }
 
     const std::int64_t typ = p.opt_rows > 0 ? p.opt_rows : p.max_rows;

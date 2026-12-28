@@ -18,14 +18,15 @@ namespace iqtab {
 
 constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14,
               kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23,
-              kBF16 = 30, kMXFP4 = 39, kNVFP4 = 40, kQ1_0 = 41;
+              kBF16 = 30, kMXFP4 = 39, kNVFP4 = 40, kQ1_0 = 41, kQ8_0_Packed = 108;
 
 constexpr __host__ __device__ int block_elems(int t) {
     return (t == kQ8_0 || t == kIQ4_NL || t == kMXFP4) ? 32 : (t == kNVFP4 ? 64 : (t == kQ1_0 ? 128 : 256));
 }
 constexpr __host__ __device__ int block_bytes(int t) {
     switch (t) {
-        case kQ8_0:    return 34;
+        case kQ8_0:        return 34;
+        case kQ8_0_Packed: return 272;
         case kQ2_K:    return 84;
         case kQ3_K:    return 110;
         case kQ4_K:    return 144;
@@ -80,6 +81,14 @@ __device__ __forceinline__ void decode_unit(const std::uint8_t* rowp, long u, fl
         const float d = h2f(b);
 #pragma unroll
         for (int i = 0; i < 32; ++i) v[i] = __fmul_rn(d, static_cast<float>(static_cast<std::int8_t>(b[2 + i])));
+    } else if constexpr (TYPE == kQ8_0_Packed) {
+        // ARCH-5 DenseQ8Block256: 256 int8 quants at [0..255], 8 fp16 scales at [256..271].
+        const std::uint8_t* b = rowp + (u >> 3) * 272;
+        const int sb = static_cast<int>(u & 7);
+        const float d = h2f(b + 256 + 2 * sb);
+        const std::uint8_t* q = b + 32 * sb;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) v[i] = __fmul_rn(d, static_cast<float>(static_cast<std::int8_t>(q[i])));
     } else if constexpr (TYPE == kQ4_K) {
         const std::uint8_t* b = rowp + (u >> 3) * 144;
         const int j = static_cast<int>(u & 7), g = j >> 1, h = j & 1;
@@ -389,7 +398,8 @@ template <bool HALF>
 bool dequant_dispatch(int type, const void* w, long row0, long rows, long cols, void* dst, cudaStream_t st) {
     if (rows <= 0 || cols <= 0 || w == nullptr || dst == nullptr) return false;
     switch (type) {
-        case kQ8_0:    return launch_q<kQ8_0, HALF>(w, row0, rows, cols, dst, st);
+        case kQ8_0:        return launch_q<kQ8_0, HALF>(w, row0, rows, cols, dst, st);
+        case kQ8_0_Packed: return launch_q<kQ8_0_Packed, HALF>(w, row0, rows, cols, dst, st);
         case kQ2_K:    return launch_q<kQ2_K, HALF>(w, row0, rows, cols, dst, st);
         case kQ3_K:    return launch_q<kQ3_K, HALF>(w, row0, rows, cols, dst, st);
         case kQ4_K:    return launch_q<kQ4_K, HALF>(w, row0, rows, cols, dst, st);

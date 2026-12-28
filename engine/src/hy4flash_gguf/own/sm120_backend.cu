@@ -40,6 +40,8 @@ namespace strata_hy4_sm120_tab {
 #include <mutex>
 #include <vector>
 
+#include "strata/kernels/pdl.hpp"
+
 namespace strata::hy4_flash::own {
 namespace {
 
@@ -108,8 +110,13 @@ bool env_flag_default_off(const char* name) {
 }
 
 bool sm120_pdl_enabled() {
-    static const bool on = env_flag_default_off("STRATA_HY4_FLASH_SM120_PDL");
-    return on;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_SM120_PDL");
+        return v != nullptr ? std::atoi(v) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    // C5: Resident PDL auto-activates inside pdl_scope() when slices.complete on sm_90+!
+    return strata::kernels::pdl_scope();
 }
 
 bool sm120_q8_act_enabled() {
@@ -195,8 +202,10 @@ bool type_to_quant_v2(int type, sm::QuantV2& out) {
         case kTypeIQ2_XXS: out = sm::QuantV2::IQ2_XXS; return true;
         case kTypeIQ2_XS:  out = sm::QuantV2::IQ2_XS;  return true;
         case kTypeIQ2_S:   out = sm::QuantV2::IQ2_S;   return true;
+        case kTypeQ2_K:    out = sm::QuantV2::IQ2_S;   return true;  // C3: close bpw proxy for v2 tuning table lookup
         case kTypeIQ3_XXS: out = sm::QuantV2::IQ3_XXS; return true;
         case kTypeIQ3_S:   out = sm::QuantV2::IQ3_S;   return true;
+        case kTypeQ3_K:    out = sm::QuantV2::IQ3_S;   return true;  // C3: close bpw proxy for v2 tuning table lookup
         case kTypeIQ4_XS:  out = sm::QuantV2::IQ4_XS;  return true;
         case kTypeQ4_K:    out = sm::QuantV2::Q4_K;    return true;
         case kTypeQ6_K:    out = sm::QuantV2::Q6_K;    return true;
@@ -232,7 +241,9 @@ DevState* get_dev_state() {
         return nullptr;
     }
     st.arch_tuning = detect_arch_tuning(dev);
-    if (st.arch_tuning.arch != GpuArch::BlackwellBig && st.arch_tuning.arch != GpuArch::BlackwellSmall) {
+    if (st.arch_tuning.arch != GpuArch::BlackwellBig &&
+        st.arch_tuning.arch != GpuArch::BlackwellMid &&
+        st.arch_tuning.arch != GpuArch::BlackwellSmall) {
         sm::models::release_device(&st.dev);
         st.state.store(-1, std::memory_order_release);
         return nullptr;

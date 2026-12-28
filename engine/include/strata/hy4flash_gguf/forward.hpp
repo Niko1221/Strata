@@ -159,6 +159,16 @@ struct ForwardOptions {
     /// When > 0 on partial-VRAM tiers, adds +lambda to finite selection rank for VRAM-resident experts while keeping
     /// output weights strictly unbiased.
     float route_prior_lambda = 0.0f;
+    /// 18A: scalar RoPE position offset for post-image follow-up text turns reusing an image prefix (0 = standard).
+    int32_t rope_delta = 0;
+    /// Bucket B (ARCH-5/9): optional offline Zipf STRP profile path (`--expert-profile`) for warm-heat/hot-pool seeding.
+    std::string expert_profile_path;
+    /// Bucket B (17I): strictly opt-in non-destructive expert mask path (`--expert-mask`, empty = 0-ULP stock).
+    std::string expert_mask_path;
+    /// Bucket B (17I): strictly opt-in router profiler output path (`--expert-stats-out`, empty = 0-ULP stock).
+    std::string expert_stats_out_path;
+    /// C2: keep `output.weight` in native BF16 even on <= 16.5 GiB cards (`--lm-head-bf16`).
+    bool lm_head_bf16 = false;
 };
 
 struct ForwardV3Stats {
@@ -167,8 +177,26 @@ struct ForwardV3Stats {
     uint64_t t1_skipped = 0;
     uint64_t dev_hits_skip = 0;
     uint64_t engram_norm_skips = 0;
+    uint64_t super_moe_16k_calls = 0;
+    uint64_t super_moe_mixed_calls = 0;
+    uint64_t super_moe_cpu_tail_experts = 0;
+    uint64_t c4_l3_prefetches = 0;
+    uint64_t pcie_probe_gbps_x10 = 0;
+    uint64_t l2_persist_mib_active = 0;
+    uint64_t host_pinned_embd_active = 0;
+    uint64_t output_q8_active = 0;
+    uint64_t dense_q8_packed_tensors = 0;
+    uint64_t bf16_lm_state_saved_mib = 0;
+    uint64_t resident_pdl_passes = 0;
+    uint64_t dfly_async_rewinds = 0;
+    uint64_t entropy_quota_layers = 0;
+    uint64_t zipf_warm_experts = 0;
 };
 ForwardV3Stats forward_v3_telemetry() noexcept;
+
+/// 17I: Opt-in router profiler controls (`STATS_RESET` / `STATS_DUMP` in --serve and CLI).
+void forward_expert_stats_reset(DenseResidency& dense);
+bool forward_expert_stats_dump(DenseResidency& dense, const std::string& path, std::string& err);
 
 /// Preload the ordinary host copy or seed the bounded GPU/RAM pools before the first request.
 bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOptions& opt,

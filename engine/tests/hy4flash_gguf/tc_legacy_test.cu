@@ -547,12 +547,23 @@ baseline_dp4a_k(const std::uint8_t* w, std::int64_t w_rows, std::int64_t row_byt
 #pragma unroll
                 for (int w8 = 0; w8 < 8; ++w8) ta[jj][w8] = sA[tk * kAsw + kb * 10 + 2 + w8];
                 af[jj] = *reinterpret_cast<const float2*>(&sA[tk * kAsw + kb * 10]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#define BWT_DP4A(a, b, c) __dp4a((a), (b), (c))
+#else
+#define BWT_DP4A(a, b, c) ([&]() -> int { \
+    const int _a = (a), _b = (b); int _s = (c); \
+    _s += static_cast<int>(static_cast<signed char>(_a)) * static_cast<int>(static_cast<signed char>(_b)); \
+    _s += static_cast<int>(static_cast<signed char>(_a >> 8)) * static_cast<int>(static_cast<signed char>(_b >> 8)); \
+    _s += static_cast<int>(static_cast<signed char>(_a >> 16)) * static_cast<int>(static_cast<signed char>(_b >> 16)); \
+    _s += static_cast<int>(static_cast<signed char>(_a >> 24)) * static_cast<int>(static_cast<signed char>(_b >> 24)); \
+    return _s; }())
+#endif
                 if constexpr (TYPE == kTypeQ2_K) {
                     int qs0 = 0, qs1 = 0;
 #pragma unroll
-                    for (int w8 = 0; w8 < 4; ++w8) qs0 = __dp4a(0x01010101, static_cast<int>(ta[jj][w8]), qs0);
+                    for (int w8 = 0; w8 < 4; ++w8) qs0 = BWT_DP4A(0x01010101, static_cast<int>(ta[jj][w8]), qs0);
 #pragma unroll
-                    for (int w8 = 4; w8 < 8; ++w8) qs1 = __dp4a(0x01010101, static_cast<int>(ta[jj][w8]), qs1);
+                    for (int w8 = 4; w8 < 8; ++w8) qs1 = BWT_DP4A(0x01010101, static_cast<int>(ta[jj][w8]), qs1);
                     qsum0_j[jj] = qs0; qsum1_j[jj] = qs1;
                 }
             }
@@ -570,9 +581,9 @@ baseline_dp4a_k(const std::uint8_t* w, std::int64_t w_rows, std::int64_t row_byt
                     if constexpr (TYPE == kTypeQ2_K) {
                         int s0 = 0, s1 = 0;
 #pragma unroll
-                        for (int w8 = 0; w8 < 4; ++w8) s0 = __dp4a(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s0);
+                        for (int w8 = 0; w8 < 4; ++w8) s0 = BWT_DP4A(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s0);
 #pragma unroll
-                        for (int w8 = 4; w8 < 8; ++w8) s1 = __dp4a(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s1);
+                        for (int w8 = 4; w8 < 8; ++w8) s1 = BWT_DP4A(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s1);
                         f = fmaf(static_cast<float>(s0), wf.x * af[jj].x, f);
                         f = fmaf(-static_cast<float>(qsum0_j[jj]), wf.y * af[jj].x, f);
                         f = fmaf(static_cast<float>(s1), wf.z * af[jj].x, f);
@@ -580,20 +591,21 @@ baseline_dp4a_k(const std::uint8_t* w, std::int64_t w_rows, std::int64_t row_byt
                     } else if constexpr (TYPE == kTypeQ6_K || TYPE == kTypeQ3_K || TYPE == kTypeIQ2_S) {
                         int s0 = 0, s1 = 0;
 #pragma unroll
-                        for (int w8 = 0; w8 < 4; ++w8) s0 = __dp4a(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s0);
+                        for (int w8 = 0; w8 < 4; ++w8) s0 = BWT_DP4A(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s0);
 #pragma unroll
-                        for (int w8 = 4; w8 < 8; ++w8) s1 = __dp4a(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s1);
+                        for (int w8 = 4; w8 < 8; ++w8) s1 = BWT_DP4A(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s1);
                         f = fmaf(static_cast<float>(s0), wf.x * af[jj].x, f);
                         f = fmaf(static_cast<float>(s1), wf.y * af[jj].x, f);
                     } else {
                         int s = 0;
 #pragma unroll
-                        for (int w8 = 0; w8 < 8; ++w8) s = __dp4a(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s);
+                        for (int w8 = 0; w8 < 8; ++w8) s = BWT_DP4A(static_cast<int>(wv[w8]), static_cast<int>(ta[jj][w8]), s);
                         f = fmaf(static_cast<float>(s), wf.x * af[jj].x, f);
                         if constexpr (TYPE == kTypeQ4_K) f = fmaf(-wf.y, af[jj].y, f);
                     }
                 }
             }
+#undef BWT_DP4A
         }
         __syncthreads();
     }

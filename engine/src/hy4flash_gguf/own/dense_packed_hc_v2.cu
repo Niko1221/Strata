@@ -765,15 +765,14 @@ __global__ void __launch_bounds__(512) k_hc_reduce_norm_prefill_v2(
     }
     __syncthreads();
 
-    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    const float pr[4] = {s_pre[0], s_pre[1], s_pre[2], s_pre[3]};
     const int nblk = hidden >> 5;
     float acc = 0.0f;
     for (int b = wid; b < nblk; b += 16) {
         const int c = (b << 5) + lane;
-        const float v = __fmaf_rn(__ldg(x + c), p0,
-                        __fmaf_rn(__ldg(x + hidden + c), p1,
-                        __fmaf_rn(__ldg(x + 2 * hidden + c), p2,
-                        __fmul_rn(__ldg(x + 3 * hidden + c), p3))));
+        float v = 0.0f;
+#pragma unroll
+        for (int ih = 0; ih < 4; ++ih) v += __ldg(x + static_cast<std::int64_t>(ih) * hidden + c) * pr[ih];
         if (hidden <= 4096) s_red[c] = v;
         acc = __fmaf_rn(v, v, acc);
     }
@@ -788,11 +787,14 @@ __global__ void __launch_bounds__(512) k_hc_reduce_norm_prefill_v2(
 
     for (int b = wid; b < nblk; b += 16) {
         const int c = (b << 5) + lane;
-        const float raw_v = (hidden <= 4096) ? s_red[c] :
-            __fmaf_rn(__ldg(x + c), p0,
-            __fmaf_rn(__ldg(x + hidden + c), p1,
-            __fmaf_rn(__ldg(x + 2 * hidden + c), p2,
-            __fmul_rn(__ldg(x + 3 * hidden + c), p3))));
+        float raw_v;
+        if (hidden <= 4096) {
+            raw_v = s_red[c];
+        } else {
+            raw_v = 0.0f;
+#pragma unroll
+            for (int ih = 0; ih < 4; ++ih) raw_v += __ldg(x + static_cast<std::int64_t>(ih) * hidden + c) * pr[ih];
+        }
         float v = __fmul_rn(raw_v, inv);
         if (norm_w) v = __fmul_rn(v, __ldg(norm_w + c));
         reduced_out[c] = v;
@@ -816,6 +818,17 @@ __global__ void __launch_bounds__(512) k_hc_reduce_norm_prefill_v2(
             }
         }
     }
+}
+
+__device__ __forceinline__ uint16_t hc_f32_to_bf16_rn(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+#else
+    const uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+#endif
 }
 
 template <bool BF16_STATE>
@@ -889,10 +902,10 @@ __global__ void __launch_bounds__(256, 2) k_hc_post_rms_v2(
             const float o1 = __fmaf_rn(v.y, p, __uint_as_float(r2.x & 0xFFFF0000u));
             const float o2 = __fmaf_rn(v.z, p, __uint_as_float(r2.y << 16));
             const float o3 = __fmaf_rn(v.w, p, __uint_as_float(r2.y & 0xFFFF0000u));
-            const uint32_t b01 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(o0))) |
-                                 (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(o1))) << 16);
-            const uint32_t b23 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(o2))) |
-                                 (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(o3))) << 16);
+            const uint32_t b01 = static_cast<uint32_t>(hc_f32_to_bf16_rn(o0)) |
+                                 (static_cast<uint32_t>(hc_f32_to_bf16_rn(o1)) << 16);
+            const uint32_t b23 = static_cast<uint32_t>(hc_f32_to_bf16_rn(o2)) |
+                                 (static_cast<uint32_t>(hc_f32_to_bf16_rn(o3)) << 16);
             out_base[ih * h4 + i] = make_uint2(b01, b23);
         };
         for (int i = tid; i < h4; i += 256) {
@@ -917,10 +930,10 @@ __global__ void __launch_bounds__(256) k_f32_to_bf16(const float* __restrict__ s
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * 256 + threadIdx.x;
     if (i >= n4) return;
     const float4 v = __ldg(reinterpret_cast<const float4*>(src) + i);
-    const uint32_t b01 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(v.x))) |
-                         (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(v.y))) << 16);
-    const uint32_t b23 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(v.z))) |
-                         (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(v.w))) << 16);
+    const uint32_t b01 = static_cast<uint32_t>(hc_f32_to_bf16_rn(v.x)) |
+                         (static_cast<uint32_t>(hc_f32_to_bf16_rn(v.y)) << 16);
+    const uint32_t b23 = static_cast<uint32_t>(hc_f32_to_bf16_rn(v.z)) |
+                         (static_cast<uint32_t>(hc_f32_to_bf16_rn(v.w)) << 16);
     reinterpret_cast<uint2*>(dst)[i] = make_uint2(b01, b23);
 }
 

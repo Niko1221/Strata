@@ -36,9 +36,24 @@ __device__ __forceinline__ float neg_inf_f32() {
     return __int_as_float(static_cast<int>(0xFF800000u));
 }
 
+__device__ __forceinline__ uint16_t f32_to_bf16_rn_u16(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+#else
+    const uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+#endif
+}
+
+__device__ __forceinline__ float bf16_u16_to_f32(uint16_t b) {
+    return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
 __device__ __forceinline__ uint32_t pack_bf16x2(float x, float y) {
-    return static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(x))) |
-           (static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(y))) << 16);
+    return static_cast<uint32_t>(f32_to_bf16_rn_u16(x)) |
+           (static_cast<uint32_t>(f32_to_bf16_rn_u16(y)) << 16);
 }
 
 __device__ __forceinline__ uint32_t pack_f16x2(float x, float y) {
@@ -402,8 +417,8 @@ __global__ void __launch_bounds__(256, 2) k_mla_prefill_whole_row_tc(MlaDevCommo
                 const float py = ey * rsc[j * 2 + 1];
                 hi[j * 2 + u] = pack_bf16x2(px, py);
                 lo[j * 2 + u] = pack_bf16x2(
-                    px - __bfloat162float(__float2bfloat16_rn(px)),
-                    py - __bfloat162float(__float2bfloat16_rn(py)));
+                    px - bf16_u16_to_f32(f32_to_bf16_rn_u16(px)),
+                    py - bf16_u16_to_f32(f32_to_bf16_rn_u16(py)));
             }
             den += __shfl_xor_sync(0xFFFFFFFFu, den, 1);
             den += __shfl_xor_sync(0xFFFFFFFFu, den, 2);

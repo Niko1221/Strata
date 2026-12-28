@@ -4,6 +4,7 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/act_quant.cuh"
+#include "own/dense_packed_hc_v2.cuh"
 #include "strata/kernels/pdl.hpp"
 
 #include <cstdint>
@@ -515,6 +516,12 @@ void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const fl
                     float hc_eps, float magnitude, void* scratch, float* mixes, float* pre,
                     float* post, float* reduced, void* q8_out, void* stream, MatCtx* mc, int fn_type) {
     const int hc_width = hidden * hc;
+    // ARCH-5: Fused HC pre-norm + linear (BOTH F32 fn_type=0 AND BF16 fn_type=30!) + gates + reduce + norm + Q8!
+    if (n_tok >= 1 && n_tok <= 16 && (fn_type == 0 || fn_type == 30) && hc == 4 && n_out == 8 &&
+        own::hc_pre_norm_q8_v2(x, fn, fn_type, scale, base, norm_w, hidden, n_tok, n_out,
+                               rms_eps, hc_eps, magnitude, scratch, mixes, post, reduced, q8_out, stream)) {
+        return;
+    }
     const bool ok_fused = n_tok >= 1 && n_tok <= 16 && fn_type == 0 && hc == 4 && n_out == 8 &&
                           (hidden & 31) == 0 && hidden <= 6144 && (hc_width & 3) == 0 &&
                           (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(fn)) & 15u) == 0);
@@ -528,6 +535,26 @@ void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const fl
             hidden, hc, n_out, rms_eps, hc_eps, magnitude, own::act_row_size(hidden), own::row_dsz(hidden));
         launched("hc_pre_norm_q8");
         return;
+    }
+    if (n_tok > 16 && hc == 4 && n_out == 8 && (hidden & 31) == 0) {
+        // ARCH-5: Prefill fused gates + 4-stream reduce + weighted RMS norm + Rule-E Q8_1 quant in ONE float4 pass!
+        float* norm = static_cast<float*>(scratch);
+        void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
+        if (fn_type == 0 || fn_type == 30) {
+            hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+            q8 = nullptr;
+        } else if (own::fused_norm_quant_enabled()) {
+            own::rms_norm_quantize_act(x, nullptr, norm, q8, n_tok, hc_width, rms_eps, stream);
+        } else {
+            hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+            own::quantize_act(norm, q8, hc_width, n_tok, stream);
+        }
+        const MatIn flat = mat_staged(mc, norm, q8, hc_width, n_tok, stream, kSiteMixes);
+        mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
+        if (own::hc_reduce_norm_prefill_v2(x, mixes, scale, base, norm_w, hidden, n_tok, n_out,
+                                           rms_eps, hc_eps, magnitude, post, reduced, q8_out, stream)) {
+            return;
+        }
     }
     if (n_tok == 1 && hc == 4 && n_out == 8 && (hidden & 31) == 0 &&
         hidden > 2048 && hidden <= kHcReduceMaxHidden) {
@@ -557,11 +584,16 @@ void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const fl
 
 void hc_post_rms(const float* y, const float* norm_w, const float* residual, const float* post,
                  int hidden, int hc, int n_tok, float rms_eps, float* out, void* stream) {
+    // Keep 0-ULP stride-512 fused post_rms_streams_k for decode/verify windows (n_tok <= 16);
+    // use ARCH-5 vectorized float4 hc_post_rms_v2 for prefill (n_tok > 16) & other hidden widths!
     const bool ok_fused = n_tok >= 1 && n_tok <= 16 && hc == 4 && hidden > 2048 && hidden <= 4096;
     if (ok_fused) {
         post_rms_streams_k<<<static_cast<unsigned>(n_tok), 512, 0, static_cast<cudaStream_t>(stream)>>>(
             y, norm_w, residual, post, out, hidden, rms_eps);
         launched("hc_post_rms");
+        return;
+    }
+    if (hc == 4 && n_tok >= 1 && own::hc_post_rms_v2(y, norm_w, residual, post, hidden, n_tok, rms_eps, out, stream)) {
         return;
     }
     own::rms_norm_block(y, norm_w, const_cast<float*>(y), n_tok, hidden, rms_eps, stream);

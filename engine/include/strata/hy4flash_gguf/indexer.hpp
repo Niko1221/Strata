@@ -89,6 +89,10 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
                             int new_len, std::string& err);
 
+/// C5: Single-kernel async batched restore of all sparse layers' carry + device counters (zero device_sync!).
+bool indexer_restore_window_async(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
+                                  int new_len, void* stream, std::string& err);
+
 /// Zero the device pair and the host mirror unconditionally. Unlike `indexer_cache_rewind(0)`, never
 /// returns early because the host already says 0.
 bool indexer_force_reset(IndexerCache& c, std::string& err);

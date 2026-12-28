@@ -87,6 +87,19 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
                                       float swiglu_clamp, float* latent, void* scratch, std::size_t scratch_bytes,
                                       void* stream, bool accumulate = false);
 
+/// C1 mixed in-place TierPool + compact miss-slab pointer-table dispatch for 16K Super-MoE:
+/// `h_slot_mask[e]` is `e` when expert `e` executes in this GPU pass (using `h_gate/up/down_ptrs[e]`),
+/// or `-1` to skip expert `e` (e.g. tail misses executing concurrently on `CpuExperts` or deferred slabs).
+bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
+                                       const void* const* h_gate_ptrs,
+                                       const void* const* h_up_ptrs,
+                                       const void* const* h_down_ptrs,
+                                       const int32_t* h_slot_mask,
+                                       int gate_type, int up_type, int down_type, int expert_dim, int expert_ff,
+                                       int n_expert, int k, int n_tok, const int32_t* ids, const float* rw,
+                                       float swiglu_clamp, float* latent, void* scratch, std::size_t scratch_bytes,
+                                       void* stream, bool accumulate = false);
+
 /// 0-ULP bit-exact sliced MMQ for large superchunk batches (e.g. 4096 tokens on peer GPU VRAM).
 /// Uses single-pass MMQ when n_tok*k <= row_cap, else partitions experts dynamically into
 /// contiguous slices <= row_cap, scatters into parts_buf, and combines in exact k=0..k-1 order.

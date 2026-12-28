@@ -33,6 +33,7 @@
 #include <string>
 
 #include "own/act_quant.cuh"
+#include "own/dense_packed_hc_v2.cuh"
 #include "own/sm120_backend.hpp"
 #include "own/swiglu_math.hpp"
 
@@ -2082,7 +2083,7 @@ void prepare_decode_mv_device() {
 }
 
 bool mmvq_supported(int type) noexcept {
-    return type == kTypeQ8_0 || type == 10 || type == 11 || type == kTypeQ4_K || type == 13 || type == kTypeQ6_K ||
+    return type == kTypeQ8_0 || type == kTypeQ8_0_Packed || type == 10 || type == 11 || type == kTypeQ4_K || type == 13 || type == kTypeQ6_K ||
            type == 16 || type == 17 || type == 18 || type == 20 || type == 21 || type == 22 || type == 23 ||
            type == 39 || type == 40 || type == kTypeQ1_0;
 }
@@ -2092,6 +2093,9 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
         case kTypeF32: return (std::size_t) n_in * n_out * 4;
         case kTypeF16:
         case kTypeBF16: return (std::size_t) n_in * n_out * 2;
+        case kTypeQ8_0_Packed:
+            if (n_in % 32 != 0) throw std::invalid_argument("mmvq_weight_bytes: n_in is not a multiple of 32");
+            return dense_q8_packed_total_bytes(n_in, n_out);
         case kTypeQ8_0:
         case 10:  // Q2_K
         case 11:  // Q3_K
@@ -2115,6 +2119,11 @@ std::size_t mmvq_weight_bytes(int type, int n_in, int n_out) {
 }
 
 void mmvq(int type, const void* weights, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (type == kTypeQ8_0_Packed) {
+        if (dense_mmvq_q8_packed(make_dense_q8_packed(const_cast<void*>(weights), n_in, n_out), x, y, ncols, stream))
+            return;
+        throw std::runtime_error("mmvq: dense_mmvq_q8_packed failed");
+    }
     if (sm120_dense_q8_act(type, weights, x, y, n_in, n_out, ncols, stream)) return;
     static const bool smem_iq_on = [] {
         const char* e = std::getenv("STRATA_HY4_FLASH_SMEM_IQ");

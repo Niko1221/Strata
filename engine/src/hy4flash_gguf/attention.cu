@@ -14,6 +14,8 @@
 #include "own/device.hpp"
 #include "own/host_alloc.hpp"
 #include "own/mla_hmma_legacy.cuh"
+#include "own/mla_indexer_v2.cuh"
+#include "own/expert_mask_ops.cuh"
 #include "own/verify_dedup_v2.cuh"
 #include "own/sm120_backend.hpp"
 #include "strata/kernels/mla_latent_attn.hpp"
@@ -234,6 +236,8 @@ __global__ __launch_bounds__(kBlock) void rope_norm_k(const float* x_, float* ou
             // hy4-flash interleaves its 12/10/10 rotary pairs across time, height and width.
             const int axis = j < 30 ? j % 3 : 0;
             pos = pos < image.length ? image.axes[axis * image.length + pos] : pos + image.delta;
+        } else if (image.delta != 0) {
+            pos += image.delta;
         }
         const float theta = (float) pos * __powf(theta_scale, (float) j);
         const float c = __cosf(theta), s = __sinf(theta);
@@ -726,7 +730,7 @@ void mla_project(const float* cur, const void* wq_a, int wq_a_type, const float*
     }
     // The latent is the FIRST kv_lora channels; only it is normed. Gathered rather than normed in place
     // because the rope part shares the row and must not be touched by the norm.
-    if (fuse_decode && !image.axes && (n_rot & 1) == 0 && rope_base > 0.f && kv_lora <= 2048) {
+    if (fuse_decode && !image.axes && image.delta == 0 && (n_rot & 1) == 0 && rope_base > 0.f && kv_lora <= 2048) {
         const float theta_scale = powf(rope_base, -2.0f / static_cast<float>(n_rot));
         if (kv_lora <= 256)
             launch_pdl(kv_norm_rope_k<64>, dim3(static_cast<unsigned>(n_tok)), dim3(64), 0,
@@ -1855,7 +1859,14 @@ std::size_t mla_attention_scratch_bytes(int kv_lora, int v_head, int n_head, int
 }
 
 bool mla_per_query_supported(int kv_lora, int n_rot, int n_head, bool kv_fp16, int wk_b_type, int wv_b_type) {
-    return attn_fused_on() && mla_mma_usable(kv_lora, n_rot, n_head, kv_fp16) &&
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    const bool tc_ok = mla_mma_usable(kv_lora, n_rot, n_head, kv_fp16) ||
+                       own::mla_hmma_legacy_supported(kv_lora, n_rot, n_head,
+                                                      kv_fp16 ? own::kMlaLegacyF16 : own::kMlaLegacyF32);
+#else
+    const bool tc_ok = mla_mma_usable(kv_lora, n_rot, n_head, kv_fp16);
+#endif
+    return attn_fused_on() && tc_ok &&
            (wk_b_type == 30 || own::mmvq_grouped_supported(wk_b_type, 1)) &&
            (wv_b_type == 30 || own::mmvq_grouped_supported(wv_b_type, 1));
 }
@@ -1911,7 +1922,8 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     const bool mma = fused && mla_mma_usable(kv_lora, n_rot, n_head, !std::is_same<KvT, float>::value);
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     const int leg_fmt = kv_legacy_fmt_id<KvT>();
-    const bool legacy_hmma = !mma && fused && pq == nullptr && leg_fmt >= 0 &&
+    // A2: Unlock Volta (sm_70) / Turing (sm_75) VerifyGraph & WindowGraph via per-query d_n_kv_q!
+    const bool legacy_hmma = !mma && fused && leg_fmt >= 0 &&
                              own::mla_hmma_legacy_supported(kv_lora, n_rot, n_head, leg_fmt);
 #else
     const bool legacy_hmma = false;
@@ -1919,10 +1931,10 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
     // Sized from `kv_stride`, the reservation, because a captured graph bakes the grid; see `mla_splits`.
     const int n_group = (fused && !mma && !legacy_hmma) ? mla_head_group(n_head) : 1;
     // Per-query: every query takes the chunk count and the precision of a ONE-token call, which is what
-    // makes each of them that call's answer. Only the tensor-core kernel has the per-query form.
-    if (pq != nullptr && (!mma || pq->n_kv == nullptr || pq->head_of == nullptr ||
+    // makes each of them that call's answer. Both Ampere+ MMA and Volta/Turing legacy HMMA support it.
+    if (pq != nullptr && (!(mma || legacy_hmma) || pq->n_kv == nullptr || pq->head_of == nullptr ||
                           (wv_b_type != 30 && !own::mmvq_grouped_supported(wv_b_type, 1))))
-        throw std::invalid_argument("mla_attention: the per-query mode needs the tensor-core kernel, both "
+        throw std::invalid_argument("mla_attention: the per-query mode needs a tensor-core kernel, both "
                                     "device arrays and a grouped wv_b type (mla_per_query_supported)");
     const int q_tok = pq != nullptr ? 1 : n_tok;
     const int eff_sel_cap = (sel != nullptr && n_sel > 0) ? std::max(max_sel, n_sel) : 0;
@@ -2051,7 +2063,43 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             }
         }
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-        if (mma) {
+        // ARCH-3: Whole-Row Zero-Merge 8-Warp D-Split TC MLA Prefill (sm_80+, opt-in via STRATA_HY4_FLASH_WHOLE_ROW_MLA=1).
+        // Default OFF (Rule-2 PRO 6000 silicon evidence): BF16 2-plane PV split is 10.5% slower than Strata's native
+        // 1-plane FP16 mla_latent_attn at 128K PP (3,691 vs 4,124 t/s) and adds 0.2909 KLD vs 0.00000000 baseline.
+        static const bool whole_row_mla_on = [] {
+            const char* v = std::getenv("STRATA_HY4_FLASH_WHOLE_ROW_MLA");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        bool whole_row_done = false;
+        if (whole_row_mla_on && mma && pq == nullptr && n_tok >= 32 && sel_mask == nullptr &&
+            kv_lora == 512 && n_rot == 64 && (n_head & 15) == 0 &&
+            (std::is_same<KvT, __half>::value || std::is_same<KvT, float>::value || std::is_same<KvT, KvQ8>::value)) {
+            own::MlaV2Args va{};
+            va.q_absorbed = q_absorbed;
+            va.q_pe = q_pe;
+            va.kv_cmpr = kv_cmpr;
+            va.k_pe = k_pe;
+            va.sinks = sinks;
+            va.kv_format = std::is_same<KvT, __half>::value ? own::kMlaV2FmtF16
+                         : (std::is_same<KvT, KvQ8>::value ? own::kMlaV2FmtQ8 : own::kMlaV2FmtF32);
+            va.kv_lora = kv_lora;
+            va.n_rot = n_rot;
+            va.n_head = n_head;
+            va.n_tok = n_tok;
+            va.n_kv = n_kv_cap;
+            va.d_n_kv = d_n_kv;
+            va.q_pos = q_pos;
+            va.kv_pos = kv_pos;
+            va.causal_window = causal_window;
+            va.kq_scale = kq_scale;
+            va.sel_slots = sel_list;
+            va.n_sel = sel_list != nullptr ? n_sel : 0;
+            va.latent_out = latent;
+            whole_row_done = own::mla_prefill_whole_row_tc(va, stream);
+        }
+        if (whole_row_done) {
+            // Whole-row TC kernel wrote normalized `latent` directly (0 partials, 0 merge launch!).
+        } else if (mma) {
             mma_launch<KvT>(mla_mma_prec(q_tok), kv_stride, q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv, n_split,
                             pq != nullptr ? d_n_kv_q : d_n_kv, q_pos, kv_pos, causal_window, kq_scale, part, pmd,
                             stream, sel_mask, mask_words, sel_list, n_sel, pq != nullptr);
@@ -2068,7 +2116,8 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             la.n_tok = n_tok;
             la.n_kv = n_kv;
             la.n_kv_max = kv_stride;
-            la.d_n_kv = d_n_kv;
+            la.d_n_kv = pq != nullptr ? nullptr : d_n_kv;
+            la.d_n_kv_q = d_n_kv_q;
             la.q_pos = q_pos;
             la.kv_pos = kv_pos;
             la.causal_window = causal_window;
@@ -2107,8 +2156,10 @@ void mla_attention_t(const float* q_absorbed, const float* q_pe, const KvT* kv_c
             q_absorbed, q_pe, kv_cmpr, k_pe, kv_lora, n_rot, n_head, n_tok, n_kv_cap, n_split, d_n_kv, q_pos,
             kv_pos, causal_window, kq_scale, part, pmd, sel_mask, mask_words);
         }
-        launch_pdl(mla_merge_k, (unsigned) (n_head * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
-                   part, pmd, sinks, kv_lora, n_head, n_tok, n_split, latent);
+        if (!whole_row_done) {
+            launch_pdl(mla_merge_k, (unsigned) (n_head * n_tok), kBlock, 0, static_cast<cudaStream_t>(stream),
+                       part, pmd, sinks, kv_lora, n_head, n_tok, n_split, latent);
+        }
         // STRATA_HY4_FLASH_SPLIT_CHECK=1: run the one-block kernel over the same inputs and compare the latent.
         // The only way to tell a summation-order difference from a wrong answer, and the tokens cannot do
         // it: this model's router amplifies 1e-6 into a different argmax within a few steps.
@@ -2415,11 +2466,79 @@ void mla_attention(const float* q_absorbed, const float* q_pe, const void* kv_cm
                 q_absorbed, q_pe, static_cast<const uint8_t*>(kv_cmpr), static_cast<const float*>(k_pe),
                 sinks, n_head, n_tok, n_kv_cap, causal_window, kq_scale,
                 d_n_kv, sel_list, n_sel, latent, stream);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            if (!sm120_done && strata::hy4_flash::own::compute_major() >= 8 && (n_head & 15) == 0) {
+                // ARCH-3: Native Ada/Ampere/Blackwell FP8 E4M3 TC MLA (replaces scalar unsplit fallback!).
+                const int eff_kv = (sel_list != nullptr && n_sel > 0) ? n_sel : eff_stride;
+                const int sp = (n_tok >= 32) ? 1 : own::mla_fp8_v2_suggest_splits(n_head, n_tok, eff_kv);
+                float* part_fp8 = sp > 1 ? static_cast<float*>(take((std::size_t) n_head * n_tok * sp * kv_lora * sizeof(float))) : nullptr;
+                float* pmd_fp8  = sp > 1 ? static_cast<float*>(take((std::size_t) n_head * n_tok * sp * 2 * sizeof(float))) : nullptr;
+                q8 = take((std::size_t) n_head * n_tok * own::act_size(kv_lora, 1));
+                vsc = static_cast<void*>(p);
+                own::MlaV2Args va{};
+                va.q_absorbed = q_absorbed;
+                va.q_pe = q_pe;
+                va.kv_cmpr = kv_cmpr;
+                va.k_pe = k_pe;
+                va.sinks = sinks;
+                va.kv_format = own::kMlaV2FmtFp8;
+                va.kv_lora = kv_lora;
+                va.n_rot = n_rot;
+                va.n_head = n_head;
+                va.n_tok = n_tok;
+                va.n_kv = n_kv_cap;
+                va.d_n_kv = d_n_kv;
+                va.q_pos = q_pos;
+                va.kv_pos = kv_pos;
+                va.causal_window = causal_window;
+                va.kq_scale = kq_scale;
+                va.sel_slots = sel_list;
+                va.n_sel = sel_list != nullptr ? n_sel : 0;
+                va.latent_out = latent;
+                va.part = part_fp8;
+                va.pmd = pmd_fp8;
+                va.n_split = sp;
+                sm120_done = (n_tok >= 32) ? own::mla_prefill_whole_row_tc(va, stream)
+                                           : own::mla_fp8_attend_v2(va, stream);
+            }
+#endif
         } else if (want_sm120_q8) {
             sm120_done = own::sm120_mla_attention_q8_planar(
                 q_absorbed, q_pe, sm120_q8->codes, sm120_q8->scales,
                 sinks, n_head, n_tok, n_kv_cap, causal_window, kq_scale,
                 d_n_kv, sel_list, n_sel, latent, stream);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+            if (!sm120_done && strata::hy4_flash::own::compute_major() >= 8 && (n_head & 15) == 0) {
+                // ARCH-3: Multi-token sparse Planar Q8_0 TC MLA (fixes SM120_KV_Q8 n_tok > 1 fallback!).
+                const int eff_kv = (sel_list != nullptr && n_sel > 0) ? n_sel : eff_stride;
+                const int sp = (n_tok >= 32) ? 1 : own::mla_fp8_v2_suggest_splits(n_head, n_tok, eff_kv);
+                float* part_q8 = sp > 1 ? static_cast<float*>(take((std::size_t) n_head * n_tok * sp * kv_lora * sizeof(float))) : nullptr;
+                float* pmd_q8  = sp > 1 ? static_cast<float*>(take((std::size_t) n_head * n_tok * sp * 2 * sizeof(float))) : nullptr;
+                q8 = take((std::size_t) n_head * n_tok * own::act_size(kv_lora, 1));
+                vsc = static_cast<void*>(p);
+                own::MlaV2PlanarQ8Args qa{};
+                qa.q_absorbed = q_absorbed;
+                qa.q_pe = q_pe;
+                qa.q8_codes = sm120_q8->codes;
+                qa.q8_scales_f16 = sm120_q8->scales;
+                qa.sinks = sinks;
+                qa.n_head = n_head;
+                qa.n_tok = n_tok;
+                qa.n_kv = n_kv_cap;
+                qa.d_n_kv = d_n_kv;
+                qa.q_pos = q_pos;
+                qa.kv_pos = kv_pos;
+                qa.causal_window = causal_window;
+                qa.kq_scale = kq_scale;
+                qa.sel_slots = sel_list;
+                qa.n_sel = sel_list != nullptr ? n_sel : 0;
+                qa.part = part_q8;
+                qa.pmd = pmd_q8;
+                qa.n_split = sp;
+                qa.latent_out = latent;
+                sm120_done = own::mla_q8_planar_attend_v2(qa, stream);
+            }
+#endif
         }
         if (sm120_done) {
             mla_project_values_epilogue(latent, wv_b, wv_b_type, kv_lora, v_head, n_head, n_tok,
@@ -3650,11 +3769,15 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     uint32_t* device_epoch=asynchronous?w.async_group->device_epoch:nullptr;
     if(device_epoch && (!w.async_group->device_slot_of || n_tok!=1 || !own::router_sigmoid_supported(n_expert,k)))
         throw std::runtime_error("latent_moe: invalid device-epoch descriptor");
-    if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
+    if (w.expert_mask != nullptr)
+        own::router_sigmoid_masked(logits, w.exp_probs_b, w.expert_mask, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    else if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
         own::router_sigmoid_prior(logits, w.exp_probs_b, w.route_prior_slots, w.route_prior_lambda,
                                   ids, rw, n_expert, k, n_tok, routed_scale, stream);
     else
         own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    if (w.expert_stats_dev != nullptr && w.expert_stats_layer >= 0)
+        own::record_expert_stats(ids, rw, w.expert_stats_dev, w.expert_stats_layer, n_expert, k, n_tok, routed_scale, stream);
     if (w.want_top32 && trace != nullptr && n_expert >= 32) {
         own::router_sigmoid_top32(logits, w.exp_probs_b, ids32, scores32, n_expert, n_tok, stream);
     }
@@ -4434,11 +4557,15 @@ void latent_moe_window_issue_group(const float* cur, const LatentMoeWeights& w, 
     if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, nt_grp, stream, kSiteRoutedDn);
     if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, nt_grp, stream))
         mat_f32(w.gate_inp, cur, logits, n_embd, n_expert, nt_grp, stream);
-    if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
+    if (w.expert_mask != nullptr)
+        own::router_sigmoid_masked(logits, w.exp_probs_b, w.expert_mask, ids, rw_out, n_expert, k, nt_grp, routed_scale, stream);
+    else if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
         own::router_sigmoid_prior(logits, w.exp_probs_b, w.route_prior_slots, w.route_prior_lambda,
                                   ids, rw_out, n_expert, k, nt_grp, routed_scale, stream);
     else
         own::router_sigmoid(logits, w.exp_probs_b, ids, rw_out, n_expert, k, nt_grp, routed_scale, stream);
+    if (w.expert_stats_dev != nullptr && w.expert_stats_layer >= 0)
+        own::record_expert_stats(ids, rw_out, w.expert_stats_dev, w.expert_stats_layer, n_expert, k, nt_grp, routed_scale, stream);
     WindowMailbox* mb = (group_id == 0) ? w.window->mailbox : w.window->mailbox_b;
     float* cpu_in = (group_id == 0) ? w.window->cpu_input : w.window->cpu_input_b;
     auto s = static_cast<cudaStream_t>(stream);
@@ -4556,11 +4683,15 @@ void latent_moe_prepare(const float* cur, const LatentMoeWeights& w, int n_embd,
     if (cur_im.q8 == nullptr) cur_im = mat_stage(cur_in.mc, cur, q8, n_embd, n_tok, stream, kSiteRoutedDn);
     if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
         mat_f32(w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream);
-    if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
+    if (w.expert_mask != nullptr)
+        own::router_sigmoid_masked(logits, w.exp_probs_b, w.expert_mask, ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
+    else if (w.route_prior_lambda > 0.0f && w.route_prior_slots != nullptr)
         own::router_sigmoid_prior(logits, w.exp_probs_b, w.route_prior_slots, w.route_prior_lambda,
                                   ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
     else
         own::router_sigmoid(logits, w.exp_probs_b, ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
+    if (w.expert_stats_dev != nullptr && w.expert_stats_layer >= 0)
+        own::record_expert_stats(ids_out, rw_out, w.expert_stats_dev, w.expert_stats_layer, n_expert, k, n_tok, routed_scale, stream);
     mat_apply(cur_im, w.routed_down_type, w.routed_down, routed_in_out, n_embd, expert_dim, n_tok, stream,
               kSiteRoutedDn);
     if (cur_in.q8 == nullptr)

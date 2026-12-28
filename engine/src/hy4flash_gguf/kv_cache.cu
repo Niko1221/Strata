@@ -1239,6 +1239,46 @@ bool kv_cache_swa_truncate(KvCache& c, int keep_len, void* stream) {
     return cudaGetLastError() == cudaSuccess;
 }
 
+constexpr int kMaxSwaBatchRings = 32;
+struct SwaRingBatch {
+    unsigned char* lat[kMaxSwaBatchRings];
+    unsigned char* pe[kMaxSwaBatchRings];
+    int32_t* pos[kMaxSwaBatchRings];
+    unsigned char* rb_lat[kMaxSwaBatchRings];
+    unsigned char* rb_pe[kMaxSwaBatchRings];
+    int32_t* rb_pos[kMaxSwaBatchRings];
+    int cap[kMaxSwaBatchRings];
+    int n_rings;
+};
+
+__global__ void __launch_bounds__(256) ring_transfer_batch_k(
+    SwaRingBatch b, std::size_t lat_rb, std::size_t pe_rb,
+    int start_pos, int lin_off, int count, int dir) {
+    const int i = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    if (i >= count || r >= b.n_rings) return;
+    const int cap = b.cap[r];
+    const int pos = start_pos + i;
+    const int slot = pos % cap;
+    const std::size_t ring_lat_off = static_cast<std::size_t>(slot) * lat_rb;
+    const std::size_t ring_pe_off  = static_cast<std::size_t>(slot) * pe_rb;
+    const std::size_t lin_lat_off  = static_cast<std::size_t>(lin_off + i) * lat_rb;
+    const std::size_t lin_pe_off   = static_cast<std::size_t>(lin_off + i) * pe_rb;
+    if (dir == 0) {
+        for (std::size_t k = threadIdx.x; k < lat_rb; k += blockDim.x)
+            b.rb_lat[r][lin_lat_off + k] = b.lat[r][ring_lat_off + k];
+        for (std::size_t k = threadIdx.x; k < pe_rb; k += blockDim.x)
+            b.rb_pe[r][lin_pe_off + k] = b.pe[r][ring_pe_off + k];
+        if (threadIdx.x == 0) b.rb_pos[r][lin_off + i] = b.pos[r][slot];
+    } else {
+        for (std::size_t k = threadIdx.x; k < lat_rb; k += blockDim.x)
+            b.lat[r][ring_lat_off + k] = b.rb_lat[r][lin_lat_off + k];
+        for (std::size_t k = threadIdx.x; k < pe_rb; k += blockDim.x)
+            b.pe[r][ring_pe_off + k] = b.rb_pe[r][lin_pe_off + k];
+        if (threadIdx.x == 0) b.pos[r][slot] = b.rb_pos[r][lin_off + i];
+    }
+}
+
 bool kv_cache_swa_snapshot(KvCache& c, int base, int count, void* stream) {
     if (!c.has_rings() || count <= 0) {
         c.rb_base = -1;
@@ -1250,16 +1290,32 @@ bool kv_cache_swa_snapshot(KvCache& c, int base, int count, void* stream) {
     const std::size_t lat_rb = kv_cache_lat_row_bytes(c.kv_lora, format, c.n_rot);
     const std::size_t pe_rb = kv_cache_pe_row_bytes(c.n_rot, format);
     const auto st = static_cast<cudaStream_t>(stream);
+    SwaRingBatch batch{};
     for (int b = 0; b < c.n_blocks; ++b) {
         if (!c.block_is_ring(b)) continue;
-        ring_transfer_k<<<count, 256, 0, st>>>(
-            static_cast<unsigned char*>(c.kv_cmpr[(std::size_t) b]),
-            static_cast<unsigned char*>(c.k_pe[(std::size_t) b]),
-            c.ring_kv_pos[(std::size_t) b],
-            static_cast<unsigned char*>(c.rb_lat[(std::size_t) b]),
-            static_cast<unsigned char*>(c.rb_pe[(std::size_t) b]),
-            c.rb_pos[(std::size_t) b],
-            lat_rb, pe_rb, base, 0, count, c.block_cap[(std::size_t) b], 0);
+        if (batch.n_rings < kMaxSwaBatchRings) {
+            const int r = batch.n_rings++;
+            batch.lat[r] = static_cast<unsigned char*>(c.kv_cmpr[(std::size_t) b]);
+            batch.pe[r] = static_cast<unsigned char*>(c.k_pe[(std::size_t) b]);
+            batch.pos[r] = c.ring_kv_pos[(std::size_t) b];
+            batch.rb_lat[r] = static_cast<unsigned char*>(c.rb_lat[(std::size_t) b]);
+            batch.rb_pe[r] = static_cast<unsigned char*>(c.rb_pe[(std::size_t) b]);
+            batch.rb_pos[r] = c.rb_pos[(std::size_t) b];
+            batch.cap[r] = c.block_cap[(std::size_t) b];
+        } else {
+            ring_transfer_k<<<count, 256, 0, st>>>(
+                static_cast<unsigned char*>(c.kv_cmpr[(std::size_t) b]),
+                static_cast<unsigned char*>(c.k_pe[(std::size_t) b]),
+                c.ring_kv_pos[(std::size_t) b],
+                static_cast<unsigned char*>(c.rb_lat[(std::size_t) b]),
+                static_cast<unsigned char*>(c.rb_pe[(std::size_t) b]),
+                c.rb_pos[(std::size_t) b],
+                lat_rb, pe_rb, base, 0, count, c.block_cap[(std::size_t) b], 0);
+        }
+    }
+    if (batch.n_rings > 0) {
+        ring_transfer_batch_k<<<dim3((unsigned) count, (unsigned) batch.n_rings), 256, 0, st>>>(
+            batch, lat_rb, pe_rb, base, 0, count, 0);
     }
     c.rb_base = base;
     c.rb_count = count;
@@ -1282,16 +1338,32 @@ bool kv_cache_swa_rollback(KvCache& c, int keep_len, void* stream) {
     const std::size_t lat_rb = kv_cache_lat_row_bytes(c.kv_lora, format, c.n_rot);
     const std::size_t pe_rb = kv_cache_pe_row_bytes(c.n_rot, format);
     const auto st = static_cast<cudaStream_t>(stream);
+    SwaRingBatch batch{};
     for (int b = 0; b < c.n_blocks; ++b) {
         if (!c.block_is_ring(b)) continue;
-        ring_transfer_k<<<count, 256, 0, st>>>(
-            static_cast<unsigned char*>(c.kv_cmpr[(std::size_t) b]),
-            static_cast<unsigned char*>(c.k_pe[(std::size_t) b]),
-            c.ring_kv_pos[(std::size_t) b],
-            static_cast<unsigned char*>(c.rb_lat[(std::size_t) b]),
-            static_cast<unsigned char*>(c.rb_pe[(std::size_t) b]),
-            c.rb_pos[(std::size_t) b],
-            lat_rb, pe_rb, start_pos, off, count, c.block_cap[(std::size_t) b], 1);
+        if (batch.n_rings < kMaxSwaBatchRings) {
+            const int r = batch.n_rings++;
+            batch.lat[r] = static_cast<unsigned char*>(c.kv_cmpr[(std::size_t) b]);
+            batch.pe[r] = static_cast<unsigned char*>(c.k_pe[(std::size_t) b]);
+            batch.pos[r] = c.ring_kv_pos[(std::size_t) b];
+            batch.rb_lat[r] = static_cast<unsigned char*>(c.rb_lat[(std::size_t) b]);
+            batch.rb_pe[r] = static_cast<unsigned char*>(c.rb_pe[(std::size_t) b]);
+            batch.rb_pos[r] = c.rb_pos[(std::size_t) b];
+            batch.cap[r] = c.block_cap[(std::size_t) b];
+        } else {
+            ring_transfer_k<<<count, 256, 0, st>>>(
+                static_cast<unsigned char*>(c.kv_cmpr[(std::size_t) b]),
+                static_cast<unsigned char*>(c.k_pe[(std::size_t) b]),
+                c.ring_kv_pos[(std::size_t) b],
+                static_cast<unsigned char*>(c.rb_lat[(std::size_t) b]),
+                static_cast<unsigned char*>(c.rb_pe[(std::size_t) b]),
+                c.rb_pos[(std::size_t) b],
+                lat_rb, pe_rb, start_pos, off, count, c.block_cap[(std::size_t) b], 1);
+        }
+    }
+    if (batch.n_rings > 0) {
+        ring_transfer_batch_k<<<dim3((unsigned) count, (unsigned) batch.n_rings), 256, 0, st>>>(
+            batch, lat_rb, pe_rb, start_pos, off, count, 1);
     }
     c.rb_base = -1;
     c.rb_count = 0;

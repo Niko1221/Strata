@@ -244,6 +244,7 @@ int serve_loop(const ServeState& s) {
     std::vector<std::int32_t> cached;
     std::vector<std::int32_t> exact_reply_ids;
     std::vector<ImageSpanHash> cached_images;
+    std::int32_t cached_vision_rope_delta = 0;
     // Plan 3 S11: sequential 1,000-token turn quantum when SSD expert store is active and another
     // chat request is queued (prevents token-level interleaving from thrashing NVMe RAM set).
     const int ssd_turn_quantum = [] {
@@ -262,6 +263,23 @@ int serve_loop(const ServeState& s) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
         if (line == "STOP") continue;   // nothing is running; the main engine ignores it too
+        if (line == "STATS_RESET") {
+            if (s.fo && s.fo->dense) forward_expert_stats_reset(*s.fo->dense);
+            std::printf("OK\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("STATS_DUMP ", 0) == 0) {
+            const std::string out_path = line.substr(11);
+            std::string derr;
+            if (s.fo && s.fo->dense && forward_expert_stats_dump(*s.fo->dense, out_path, derr)) {
+                std::printf("OK %s\n", out_path.c_str());
+            } else {
+                std::printf("ERR %s\n", derr.empty() ? "expert stats not enabled" : derr.c_str());
+            }
+            std::fflush(stdout);
+            continue;
+        }
         const bool picture_request = line.rfind("GENI ", 0) == 0;
         if (line.rfind("GEN ", 0) != 0 && !picture_request) {
             // BGEN, VRAM and the rest: refused by name, so the server fails that request instead of
@@ -387,6 +405,8 @@ int serve_loop(const ServeState& s) {
             }
             catchup_ms += ms_since(start);
         };
+        const std::int32_t turn_rope_delta = picture ? picture->rope.delta
+                                                     : (reuse > 0 ? cached_vision_rope_delta : 0);
         auto run_target = [&](const std::vector<int32_t>& input, std::vector<float>& logits, bool want, bool last,
                               bool allow_cancel = false, bool* cancelled_out = nullptr) -> bool {
             const int base = s.cache->len;
@@ -394,6 +414,7 @@ int serve_loop(const ServeState& s) {
             const auto cost_start=std::chrono::steady_clock::now();
             ForwardOptions co=*s.fo;
             co.picture = picture.get();
+            co.rope_delta = picture ? 0 : turn_rope_delta;
             co.history=&history;co.want_logits=want;co.logits_last_only=last;
             bool cancelled = false;
             if (allow_cancel) {
@@ -431,11 +452,13 @@ int serve_loop(const ServeState& s) {
         double dfly_propose_ms = 0, dfly_verify_ms = 0;
         std::string dfly_k_hist;
         DflyRuntime* active_dfly = s.dfly ? s.dfly : ((suffix_enabled || !prediction_ids.empty()) && s.mtp == nullptr ? (suffix_only_rt ? suffix_only_rt.get() : (suffix_only_rt = std::make_unique<DflyRuntime>()).get()) : nullptr);
-        if (active_dfly != nullptr && !picture) {
-            // Run the shared DFly / zero-VRAM Suffix loop.
+        if (active_dfly != nullptr) {
+            // 18A: Run the shared DFly / zero-VRAM Suffix loop for BOTH text and post-image Vision turns!
             active_dfly->trusted = true;
             DflyRequest req;
             req.prompt = &ids;
+            req.picture = picture.get();
+            req.rope_delta = turn_rope_delta;
             req.max_new = max_new;
             req.k_max = s.dfly ? s.dfly_k_max : DflyDrafter::kMaxK;
             req.window = s.dfly_window;
@@ -507,6 +530,7 @@ int serve_loop(const ServeState& s) {
                 std::fflush(stdout);
                 cached.clear();
                 cached_images.clear();
+                cached_vision_rope_delta = 0;
                 exact_reply_ids.clear();
                 if (fin == DflyFinish::restart_worker) return 3;   // the CUDA context cannot be trusted
                 failed = true;
@@ -683,12 +707,12 @@ int serve_loop(const ServeState& s) {
                     total_ms - prompt_ms, finish, drafts_accepted, drafts_offered, reuse);
         if(request_mtp)std::fprintf(stderr,"HY4_FLASH_MTP_STATS windows=%ld accepted=%ld offered=%ld draft_ms=%.3f verify_ms=%.3f catchup_ms=%.3f\n",
             windows,drafts_accepted,drafts_offered,draft_ms,verify_ms,catchup_ms);
-        if (s.dfly != nullptr && !picture)
+        if (s.dfly != nullptr)
             std::fprintf(stderr, "HY4_FLASH_DFLY_STATS rounds=%ld accepted=%ld offered=%ld one_row=%ld fallbacks=%ld "
-                         "propose_ms=%.3f verify_ms=%.3f kv_rounds=%s drafted=%ld gated=%ld kv0_chosen=%ld\n",
+                         "propose_ms=%.3f verify_ms=%.3f kv_rounds=%s drafted=%ld gated=%ld kv0_chosen=%ld rope_delta=%d\n",
                          dfly_rounds, drafts_accepted, drafts_offered, dfly_one_row, dfly_fallbacks, dfly_propose_ms,
                          dfly_verify_ms, dfly_k_hist.empty() ? "-" : dfly_k_hist.c_str(), dfly_drafted, dfly_gated,
-                         dfly_kv0_chosen);
+                         dfly_kv0_chosen, (int) turn_rope_delta);
         if(device_loop)std::fprintf(stderr,"HY4_FLASH_DEVICE_LOOP_TIME ms=%.3f (all phases of device loops; other phase counters exclude these loops)\n",device_loop_ms);
         if(offload_stats)for(auto item:{std::pair<const char*,Cost*>{"prompt",&prompt_cost},{"decode",&decode_cost}}){
             const auto& c=*item.second;
@@ -707,6 +731,7 @@ int serve_loop(const ServeState& s) {
             conversations.clear();
             cached.clear();
             cached_images.clear();
+            cached_vision_rope_delta = 0;
             exact_reply_ids.clear();
         } else if (keep_turn) {
             exact_reply_ids.clear();
@@ -716,6 +741,7 @@ int serve_loop(const ServeState& s) {
             history.resize(std::min(history.size(), size_t(s.cache->len)));
             cached = std::move(history);
             cached_images = std::move(prompt_images);
+            cached_vision_rope_delta = turn_rope_delta;
             if (conversations.disk_enabled() && !cached.empty() && cached_images.empty()) {
                 try {
                     (void) conversations.park_live_to_disk(s, hidden.p, cached);
@@ -726,6 +752,7 @@ int serve_loop(const ServeState& s) {
         } else {
             cached.clear();
             cached_images.clear();
+            cached_vision_rope_delta = 0;
             exact_reply_ids.clear();
         }
     }

@@ -1,4 +1,5 @@
 // src/hy4flash_gguf/mat.cu - see include/strata/hy4flash_gguf/mat.hpp.
+#include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 
 #include "strata/hy4flash_gguf/own_decode.hpp"
@@ -665,6 +666,45 @@ bool dense_mmq(MatCtx* mc, int ggml_type, const void* w, const float* x, float* 
 static bool mat_sgemm(MatCtx* mc, const float* w, const float* x, float* y, std::int64_t n_in,
                       std::int64_t n_out, int T, void* stream, bool allow_tf32);
 
+static bool mat_sgemm_ldc(MatCtx* mc, const float* w, const float* x, float* y, std::int64_t n_in,
+                          std::int64_t n_out, std::int64_t ld_y, int T, void* stream, bool allow_tf32) {
+    if (mc == nullptr || !mc->ok || T <= gemm_t() || stream != mc->stream) return false;
+    if (w == nullptr || x == nullptr || y == nullptr || n_in <= 0 || n_out <= 0 || ld_y < n_out) return false;
+    if (mc->cublas == nullptr) {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return false;
+        if (cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
+            cublasDestroy(h);
+            return false;
+        }
+        mc->cublas = h;
+    }
+    cublasHandle_t h = (cublasHandle_t) mc->cublas;
+    if (cublasSetStream(h, static_cast<cudaStream_t>(stream)) != CUBLAS_STATUS_SUCCESS) return false;
+    const float alpha = 1.0f, beta = 0.0f;
+    if (allow_tf32 && cublasSetMathMode(h, CUBLAS_TF32_TENSOR_OP_MATH) != CUBLAS_STATUS_SUCCESS) return false;
+    const cublasStatus_t rc =
+        cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, T, (int) n_in, &alpha, w, (int) n_in, x,
+                    (int) n_in, &beta, y, (int) ld_y);
+    if (allow_tf32) (void) cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH);
+    return rc == CUBLAS_STATUS_SUCCESS;
+}
+
+static bool dense_bf16_sgemm_sm61(MatCtx* mc, const void* w, const float* x, float* y,
+                                  std::int64_t n_in, std::int64_t n_out, int T, void* stream) {
+    if (mc == nullptr || !mc->ok || mc->wscratch == nullptr || mc->wscratch_elems <= 0) return false;
+    const std::int64_t f32_cap = mc->wscratch_elems / 2;
+    const std::int64_t rows_per = f32_cap / n_in;
+    if (rows_per <= 0) return false;
+    float* w_f32 = reinterpret_cast<float*>(mc->wscratch);
+    for (std::int64_t r0 = 0; r0 < n_out; r0 += rows_per) {
+        const std::int64_t nr = std::min(rows_per, n_out - r0);
+        if (!strata::hy4_flash::pgemm::dequant_f32(30, w, r0, nr, n_in, w_f32, stream)) return false;
+        if (!mat_sgemm_ldc(mc, w_f32, x, y + r0, n_in, nr, n_out, T, stream, false)) return false;
+    }
+    return true;
+}
+
 void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int64_t n_in,
                std::int64_t n_out, int T, void* stream, unsigned site) {
     if (decode_equivalent && T>1 && T<=8 && ggml_type!=30 && ggml_type!=0) {
@@ -697,6 +737,9 @@ void mat_apply(const MatIn& x, int ggml_type, const void* w, float* y, std::int6
         if (gemm_ok) {
             // Direct native CUDA_R_16BF Tensor Core GEMM on sm_80+ (zero BF16->FP16 weight round-trip).
             if (dense_bf16_direct(x.mc, x.f32, w, y, n_in, n_out, T, x.stamp, stream)) return;
+            // A2: Pascal GP102/104/106 (sm_61) has 1/64x FP16 throughput -> use FP32 cublasSgemm!
+            if (detect_arch_tuning().allow_bf16_f32_sgemm &&
+                dense_bf16_sgemm_sm61(x.mc, w, x.f32, y, n_in, n_out, T, stream)) return;
             const std::uint16_t* f16 =
                 x.f16 != nullptr ? x.f16 : get_cached_f16(x.mc, x.f32, n_in, T, x.stamp, stream);
             if (f16 != nullptr && x.mc->gemm->native(f16, ggml_type, w, y, T, n_out, n_in)) return;
