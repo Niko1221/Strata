@@ -875,7 +875,51 @@ public:
             if (!e || !*e) return 0;
             return std::atoi(e);
         }();
-        const int tail_r = (raw_tail_r >= 1 && raw_tail_r < TOPK && !cut_ids_ && seg_T_ > 0 && seg_T_ <= 8) ? raw_tail_r : 0;
+        const int tail_max_t = kqp_metal_on_ ? 7 : 8;
+        const int tail_r = (raw_tail_r >= 1 && raw_tail_r < TOPK && !cut_ids_ && seg_T_ > 0 && seg_T_ <= tail_max_t) ? raw_tail_r : 0;
+        auto apply_tail_skip = [&](int layer, const int32_t* ids, int ne, int32_t* feed_ids, float* fw, bool* skipped) -> bool {
+            bool is_miss[MAXT * TOPK];
+            st_->check_misses(layer, ne, ids, is_miss);
+            std::memcpy(fw, wts_.ptr, (size_t) ne * sizeof(float));
+            bool any_skipped = false;
+            for (int i = 0; i < ne; ++i) {
+                const int32_t e = ids[i];
+                if (is_miss[i]) {
+                    int min_r = TOPK;
+                    for (int j = 0; j < ne; ++j) if (ids[j] == e) min_r = std::min(min_r, j % TOPK);
+                    if (min_r >= tail_r) { skipped[i] = true; any_skipped = true; }
+                }
+                feed_ids[i] = skipped[i] ? -1 : e;
+            }
+            if (any_skipped) {
+                for (int t = 0; t < seg_T_; ++t) {
+                    float orig_sum = 0.0f, kept_sum = 0.0f;
+                    for (int r = 0; r < TOPK; ++r) {
+                        const float w = fw[t * TOPK + r];
+                        orig_sum += w;
+                        if (!skipped[t * TOPK + r]) kept_sum += w;
+                    }
+                    if (kept_sum > 0.0f && kept_sum < orig_sum) {
+                        const float sc = orig_sum / kept_sum;
+                        for (int r = 0; r < TOPK; ++r)
+                            fw[t * TOPK + r] = skipped[t * TOPK + r] ? 0.0f : fw[t * TOPK + r] * sc;
+                    }
+                }
+            }
+            return any_skipped;
+        };
+        auto collect_uniq = [](const int32_t* lid, int ne, int32_t* uniq) -> int {
+            int nu = 0;
+            for (int i = 0; i < ne; ++i) {
+                const int32_t e = lid[i];
+                if (e < 0) continue;
+                bool seen = false;
+                for (int u = 0; u < nu; ++u) if (uniq[u] == e) { seen = true; break; }
+                if (!seen) uniq[nu++] = e;
+            }
+            std::sort(uniq, uniq + nu);
+            return nu;
+        };
         if (run_split_moe_ && run_cut_l_ && !cut_ids_) {
             const int code = (*run_cut_l_)[(size_t) s];
             const int l = code >> 1;
@@ -890,36 +934,7 @@ public:
             int32_t feed_ids[MAXT * TOPK];
             float fw[MAXT * TOPK];
             bool skipped[MAXT * TOPK] = {};
-            bool any_skipped = false;
-            if (tail_r > 0) {
-                bool is_miss[MAXT * TOPK];
-                st_->check_misses(l, ne, ids, is_miss);
-                std::memcpy(fw, wts_.ptr, (size_t) ne * sizeof(float));
-                for (int i = 0; i < ne; ++i) {
-                    const int32_t e = ids[i];
-                    if (is_miss[i]) {
-                        int min_r = TOPK;
-                        for (int j = 0; j < ne; ++j) if (ids[j] == e) min_r = std::min(min_r, j % TOPK);
-                        if (min_r >= tail_r) { skipped[i] = true; any_skipped = true; }
-                    }
-                    feed_ids[i] = skipped[i] ? -1 : e;
-                }
-                if (any_skipped) {
-                    for (int t = 0; t < seg_T_; ++t) {
-                        float orig_sum = 0.0f, kept_sum = 0.0f;
-                        for (int r = 0; r < TOPK; ++r) {
-                            const float w = fw[t * TOPK + r];
-                            orig_sum += w;
-                            if (!skipped[t * TOPK + r]) kept_sum += w;
-                        }
-                        if (kept_sum > 0.0f && kept_sum < orig_sum) {
-                            const float sc = orig_sum / kept_sum;
-                            for (int r = 0; r < TOPK; ++r)
-                                fw[t * TOPK + r] = skipped[t * TOPK + r] ? 0.0f : fw[t * TOPK + r] * sc;
-                        }
-                    }
-                }
-            }
+            const bool any_skipped = tail_r > 0 && apply_tail_skip(l, ids, ne, feed_ids, fw, skipped);
             st_->begin_layer(l, seg_T_, TOPK, any_skipped ? feed_ids : ids, pred, pred2);
             const int gx_gu = (*run_cut_gx_gu_)[(size_t) l];
             const int gx_dn = (*run_cut_gx_dn_)[(size_t) l];
@@ -941,15 +956,7 @@ public:
             if (any_skipped) std::memcpy(lw, fw, (size_t) ne * sizeof(int32_t));
             else std::memcpy(lw, wts_.ptr, (size_t) ne * sizeof(int32_t));
             int32_t uniq[MAXT * TOPK];
-            int nu = 0;
-            for (int i = 0; i < ne; ++i) {
-                const int32_t e = lid[i];
-                if (e < 0) continue;
-                bool seen = false;
-                for (int u = 0; u < nu; ++u) if (uniq[u] == e) { seen = true; break; }
-                if (!seen) uniq[nu++] = e;
-            }
-            std::sort(uniq, uniq + nu);
+            const int nu = collect_uniq(lid, ne, uniq);
             int32_t hit_e[MAXT * TOPK], miss_e[MAXT * TOPK];
             int nh = 0, nm = 0;
             for (int u = 0; u < nu; ++u) {
@@ -1006,50 +1013,16 @@ public:
         if (tail_r > 0) {
             const int32_t* ids = ids_.as<int32_t>();
             const int ne = seg_T_ * TOPK;
-            bool is_miss[MAXT * TOPK];
-            st_->check_misses(s, ne, ids, is_miss);
             int32_t feed_ids[MAXT * TOPK];
             float fw[MAXT * TOPK];
             bool skipped[MAXT * TOPK] = {};
-            bool any_skipped = false;
-            std::memcpy(fw, wts_.ptr, (size_t) ne * sizeof(float));
-            for (int i = 0; i < ne; ++i) {
-                const int32_t e = ids[i];
-                if (is_miss[i]) {
-                    int min_r = TOPK;
-                    for (int j = 0; j < ne; ++j) if (ids[j] == e) min_r = std::min(min_r, j % TOPK);
-                    if (min_r >= tail_r) { skipped[i] = true; any_skipped = true; }
-                }
-                feed_ids[i] = skipped[i] ? -1 : e;
-            }
-            if (any_skipped) {
-                for (int t = 0; t < seg_T_; ++t) {
-                    float orig_sum = 0.0f, kept_sum = 0.0f;
-                    for (int r = 0; r < TOPK; ++r) {
-                        const float w = fw[t * TOPK + r];
-                        orig_sum += w;
-                        if (!skipped[t * TOPK + r]) kept_sum += w;
-                    }
-                    if (kept_sum > 0.0f && kept_sum < orig_sum) {
-                        const float sc = orig_sum / kept_sum;
-                        for (int r = 0; r < TOPK; ++r)
-                            fw[t * TOPK + r] = skipped[t * TOPK + r] ? 0.0f : fw[t * TOPK + r] * sc;
-                    }
-                }
+            if (apply_tail_skip(s, ids, ne, feed_ids, fw, skipped)) {
                 st_->at_layer(s, seg_T_, TOPK, feed_ids, st_pred_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                               predL2_.ptr ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
                 int32_t lw[MAXT * TOPK];
                 std::memcpy(lw, fw, (size_t) ne * sizeof(int32_t));
                 int32_t uniq[MAXT * TOPK];
-                int nu = 0;
-                for (int i = 0; i < ne; ++i) {
-                    const int32_t e = feed_ids[i];
-                    if (e < 0) continue;
-                    bool seen = false;
-                    for (int u = 0; u < nu; ++u) if (uniq[u] == e) { seen = true; break; }
-                    if (!seen) uniq[nu++] = e;
-                }
-                std::sort(uniq, uniq + nu);
+                const int nu = collect_uniq(feed_ids, ne, uniq);
                 const int pm_maxe = kqp_metal_on_ ? 640 : 128;
                 const int pm_gstart = P_GEXP + pm_maxe, pm_etok = pm_gstart + pm_maxe + 4,
                           pm_ew = pm_etok + pm_maxe, pm_tokent = pm_ew + pm_maxe;
@@ -2730,9 +2703,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             waits_->push_back((int) ds.size());
             cuts_->push_back((int) ds.size());
             cut_l_->push_back(l * 2 + 1);
-            const std::string gun = std::string(m16 ? "moe_gu16_" : "moe_gu_") + std::to_string(tg_.type) + "_" +
+            const std::string gun = std::string("moe_gu_") + std::to_string(tg_.type) + "_" +
                                     std::to_string(gl) + "_" + std::to_string(gr) + "_" + std::to_string(gs);
-            const std::string dnn = std::string(m16 ? "moe_down16_" : "moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
+            const std::string dnn = std::string("moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
                                     std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
             const mtl::Buffer& EW = st_->chunk(0);
             const bool ct = metal_ctab();
@@ -2743,10 +2716,6 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                 g.p = P(lib_, gun, ac, gun + ak);
                 g.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                           mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
-                if (m16) {
-                    g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (tg_.type == ref::Q2_0 ? (size_t) 2 * MAXT * N : 0));
-                    g.args.push_back(mtl::Arg::B(h16_));
-                }
                 for (int c = -1; c < 3; ++c)
                     g.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
                                            : mtl::Arg::B(st_->table()));
@@ -2758,9 +2727,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             auto make_dn = [&](const mtl::Buffer& pbuf, bool is_miss) {
                 mtl::Dispatch dd;
                 dd.p = P(lib_, dnn, ac, dnn + ak);
-                dd.args = m16
-                    ? std::vector<mtl::Arg>{mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a)}
-                    : std::vector<mtl::Arg>{mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(h_)};
+                dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(h_)};
                 for (int c = -1; c < 3; ++c)
                     dd.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
                                            : mtl::Arg::B(st_->table()));
@@ -3063,7 +3030,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         return std::atoi(e) != 0 ? 1 : 0;
     }();
     const bool use_split = stream_ && !sx_on_ && !lp_ && !had_on_ &&
-                           ((split_env == 1 && Tn < 8) || (split_env < 0 && !kqp_metal_on_));
+                           ((split_env == 1 && (!kqp_metal_on_ || Tn < 8)) || (split_env < 0 && !kqp_metal_on_));
     cw.split_moe = use_split;
     build_split_moe_ = use_split;
     cuts_ = stream_ ? &cw.cuts : nullptr;
