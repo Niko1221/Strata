@@ -372,6 +372,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             continuation_of, CONTINUE_KEY)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve import websearch  # noqa: E402  (Anthropic's server-side web_search, run against SearXNG - serve/websearch.py)
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -9188,6 +9189,151 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             yield "message_stop", {"type": "message_stop"}
 
 
+def anthropic_events_with_search(svc, ws, req, messages, kw, callable_tools, max_new, max_uses, cancel,
+                                 force=None, deferred=False):
+    """Service.run with Anthropic's server-side web_search executed here against SearXNG (serve/websearch.py), the
+    way run_with_mcp runs MCP tools on the OpenAI path: the model writes a web_search call, the server runs it, adds
+    the call and its results to the conversation and lets the model continue - up to `max_uses` searches. Yields the
+    same (event, data) pairs anthropic_events yields, so a non-stream reply still assembles through anthropic_collect,
+    with server_tool_use and web_search_tool_result blocks for each search. A search that fails becomes a result the
+    model can read and react to, never a broken reply."""
+    yield "message_start", {"type": "message_start", "message": {
+        "id": "msg_" + uuid.uuid4().hex[:24], "type": "message", "role": "assistant", "model": svc.model_for(req),
+        "content": [], "stop_reason": None, "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0, "service_tier": SERVICE_TIER_REPORTED}}}
+
+    # web_search is carried by its real schema (the request's converted copy has none), offered exactly once.
+    model_tools = ([t for t in (callable_tools or []) if t.get("name") != websearch.TOOL_NAME]
+                   + [websearch.tool_definition()])
+    messages = list(messages)
+    max_req = max_new
+    st = {"index": -1, "open": None}
+
+    def _stop_open():
+        if st["open"] is not None:
+            yield "content_block_stop", {"type": "content_block_stop", "index": st["index"]}
+            st["open"] = None
+
+    def _open(btype, block):
+        yield from _stop_open()
+        st["index"] += 1
+        st["open"] = btype
+        yield "content_block_start", {"type": "content_block_start", "index": st["index"], "content_block": block}
+
+    def _full(btype, block, arg_json=None):
+        yield from _open(btype, block)
+        if arg_json is not None:
+            yield "content_block_delta", {"type": "content_block_delta", "index": st["index"],
+                                          "delta": {"type": "input_json_delta", "partial_json": arg_json}}
+        yield "content_block_stop", {"type": "content_block_stop", "index": st["index"]}
+        st["open"] = None
+
+    searches, finish, last_done, last_ids, own_call = 0, "stop", None, [], False
+    try:
+        while True:
+            ids, thinking, max_new = svc.prepare(messages, model_tools, kw, max_req, force=force, req=req,
+                                                 cancel=cancel)
+            last_ids = ids
+            call_id, own_call, text_parts = None, False, []
+            for kind, x in svc.run(ids, thinking, model_tools, max_new, req, cancel, force=force,
+                                   declared_only=True, deferred=deferred):
+                if cancel.is_set():
+                    break
+                if kind == "ping":
+                    yield "ping", None
+                    continue
+                if kind == "done":
+                    finish = x.get("finish", finish)
+                    last_done = x
+                    continue
+                ev, k = x, x.kind
+                if k == "reasoning":
+                    if st["open"] != "thinking":
+                        yield from _open("thinking", {"type": "thinking", "thinking": "",
+                                                       "signature": THINKING_SIGNATURE})
+                    yield "content_block_delta", {"type": "content_block_delta", "index": st["index"],
+                                                  "delta": {"type": "thinking_delta", "thinking": ev.text}}
+                elif k == "content":
+                    if not ev.text:
+                        continue
+                    if st["open"] != "text":
+                        yield from _open("text", {"type": "text", "text": ""})
+                    text_parts.append(ev.text)
+                    yield "content_block_delta", {"type": "content_block_delta", "index": st["index"],
+                                                  "delta": {"type": "text_delta", "text": ev.text}}
+                elif k in ("tool_start", "tool_call", "tool_args"):
+                    call = ev.call
+                    if call is not None and call.name == websearch.TOOL_NAME:
+                        if k == "tool_call":
+                            call_id, call_args = call.id, call.arguments
+                        continue                          # a server tool: never streamed as a client tool_use
+                    if k == "tool_call" and call is not None:
+                        own_call = True                   # the request's own tool: end the turn, the client answers it
+                        yield from _full("tool_use", {"type": "tool_use", "id": call.id, "name": call.name,
+                                                       "input": {}},
+                                         json.dumps(call.arguments or {}, ensure_ascii=False))
+                        break
+                    # a client tool's tool_start / tool_args: skipped; its completed call is announced above
+            yield from _stop_open()
+            if own_call or cancel.is_set() or call_id is None or finish != "stop" or searches >= max_uses:
+                break
+            searches += 1
+            query = ""
+            if isinstance(call_args, dict):
+                query = str(call_args.get("query") or call_args.get("q") or "")
+            args_obj = call_args if isinstance(call_args, dict) else {"query": query}
+            call_json = json.dumps(args_obj, ensure_ascii=False)
+            yield from _full("server_tool_use", {"type": "server_tool_use", "id": call_id,
+                                                 "name": websearch.TOOL_NAME, "input": {}}, call_json)
+            try:
+                result = ws.search(query)
+            except Exception as e:
+                result = {"ok": False, "results": [], "text": f"error: {type(e).__name__}: {e}", "error": str(e)}
+            blocks = [{"type": "web_search_result", "url": r["url"], "title": r["title"], "content": r["content"]}
+                      for r in result.get("results", [])]
+            if not blocks:
+                blocks = [{"type": "web_search_result", "url": "", "content": result.get("text", "")}]
+            yield from _full("web_search_tool_result",
+                             {"type": "web_search_tool_result", "tool_use_id": call_id, "content": blocks}, None)
+            # arguments MUST be a mapping, never a JSON string: the qwen4 chat template raises on a
+            # string (chat_template.jinja "...passed as a JSON string. Parse them into an object..."),
+            # which aborts the next round's prepare and silently ends the turn before the model can
+            # synthesise an answer from the results just fetched.
+            messages_call = {"role": "assistant", "content": "".join(text_parts).strip(),
+                             "tool_calls": [{"function": {"name": websearch.TOOL_NAME, "arguments": args_obj}}]}
+            messages.append(messages_call)
+            messages.append({"role": "tool", "content": result.get("text", ""), "_call_id": call_id})
+    except Exception:
+        if st["open"] is not None:
+            try:
+                yield "content_block_stop", {"type": "content_block_stop", "index": st["index"]}
+            except Exception:
+                pass
+    # the tail, as anthropic_events sends it: the stop reason (a client tool call that ended the turn is a tool_use,
+    # not an end_turn), the final counts (input_tokens keeps the last token, as 0 makes Claude Code count the prompt
+    # twice (#1013)), and the two diagnostics the client reads off message_delta - #3796's rejected calls and the
+    # unread tool markup (GUI-C-1116), which a run cut inside a call reports even though no call completed.
+    x = last_done or {}
+    final = x.get("finish", finish)
+    stop = "stop_sequence" if x.get("stop_sequence") is not None else \
+        "tool_use" if own_call and final == "stop" else \
+        _ANTHROPIC_STOP_REASON.get(final, "end_turn")
+    whole = max(len(last_ids), int(x.get("prompt_tokens") or 0))
+    reused = max(0, min(x.get("reused") or 0, whole - 1))
+    read_now = whole - reused
+    delta_event = {"type": "message_delta",
+                   "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
+                   "usage": {"input_tokens": 1, "cache_creation_input_tokens": read_now - 1,
+                             "cache_read_input_tokens": reused, "output_tokens": int(x.get("completion_tokens") or 0),
+                             "service_tier": SERVICE_TIER_REPORTED}}
+    if x.get("rejected_tool_calls"):
+        delta_event["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796
+    if x.get("unread_tool_markup"):
+        delta_event["strata_unread_tool_markup"] = x["unread_tool_markup"]
+    yield "message_delta", delta_event
+    yield "message_stop", {"type": "message_stop"}
+
+
 # ------------------------------------------------------------------------------------------------ HTTP
 CHUNKED_BODY_MAX = 256 << 20                # #893: the most a Transfer-Encoding: chunked body may hold (read into memory)
 
@@ -11102,7 +11248,16 @@ def make_handler(svc: Service):
                 except ContextOverflow as e:
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
-            events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
+            ws_declared = websearch.requested(req)
+            if ws_declared is not None:
+                _mu = ws_declared.get("max_uses")
+                if not (isinstance(_mu, int) and _mu > 0):
+                    _mu = 5
+                events = anthropic_events_with_search(svc, websearch.WebSearch(), req, messages, kw,
+                                                       callable_tools, max_new, _mu, cancel, force=force,
+                                                       deferred=deferred)
+            else:
+                events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
                                       deferred=deferred)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
