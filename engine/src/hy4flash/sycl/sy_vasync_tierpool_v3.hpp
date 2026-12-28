@@ -277,7 +277,7 @@ inline IntelSkuProfileV3 classify_intel_sku_v3(const std::string& dev_name,
         p.driver_margin_mib = 768;
         p.ws_headroom_mib = 768;
         p.prefill_chunk = 4096;
-        p.max_superchunk_tokens = is_windows ? 8192 : 16384;  // WDDM 2.0 s TDR guard on Windows!
+        p.max_superchunk_tokens = 32768;  // ARCH-21: Restore S=8 (32K) Layer-Major on B70 32 GB (per-wave WDDM TDR flush safe!)
         p.allow_vasync_usm = true;
         p.default_kv_q8 = true;
         p.auto_q8_dense_trunk = false;
@@ -294,7 +294,7 @@ inline IntelSkuProfileV3 classify_intel_sku_v3(const std::string& dev_name,
         p.driver_margin_mib = 768;
         p.ws_headroom_mib = 768;
         p.prefill_chunk = 4096;
-        p.max_superchunk_tokens = is_windows ? 8192 : 16384;
+        p.max_superchunk_tokens = 32768;  // ARCH-21: Restore S=8 (32K) Layer-Major on B65 (per-wave WDDM TDR flush safe!)
         p.allow_vasync_usm = true;
         p.default_kv_q8 = true;
         return p;

@@ -61,9 +61,14 @@ bool fused_rmsnorm_quant(sycl::queue& q, ActKind kind, const float* x, const flo
 bool gemv_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t* act_tok,
                  float* y, int M, int N, int K);
 
-// Xe2 Packed-Tile GRF128 XMX DPAS Prefill GEMM (M >= 9, 0 B spills on GRF128: 16x32 / 16x64 / 32x32 tiles).
+// Xe2 Packed-Tile GRF128 XMX DPAS Prefill GEMM (M >= 9, 0 B spills @ GRF128: QFN-class 64x128 PANEL_N=8 L2-swizzled).
 bool gemm_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t* act_grp,
                  float* y, int M, int N, int K);
+
+// Exact-FP32 ESIMD GRF128 0-spill Tiled GEMM for FMT_GGUF_F32 weights (`head_weight_projection` [16,3072], `router` [512,3072]).
+// Accepts either FP16 `x_f16` or FP32 `x_f32` activations; accumulates in strict IEEE FP32 (0-ULP vs reference).
+bool gemm_f32_xe2(sycl::queue& q, const float* w_f32, const half* x_f16, const float* x_f32,
+                  float* y, int M, int N, int K);
 
 // Raw-GGUF ESIMD GRF128 XMX DPAS GEMV/Verify (zero repacking needed — operates directly on raw GGUF bytes!):
 // Supports: FMT_GGUF_Q4_K (U4xS8 DPAS), FMT_GGUF_Q8_0 (S8xS8 DPAS), FMT_GGUF_BF16 (64-wide vector FMA).
@@ -150,6 +155,9 @@ struct DispatchStats {
     uint64_t dpas_moe_pf = 0;
     uint64_t bf16_mv = 0;
     uint64_t fused_rmsnorm_quant = 0;
+    uint64_t swiz64x128_q8 = 0;
+    uint64_t swiz64x128_q4 = 0;
+    uint64_t f32_esimd_gemm = 0;
     uint64_t dpas_total() const {
         return dpas_dense_gemm + dpas_dense_gemv + dpas_moe_dec + dpas_moe_pf;
     }

@@ -587,9 +587,9 @@ SuperchunkPlan plan_layer_major_superchunk(int total_tokens,
     const size_t usable_ram = (avail_host_ram_bytes > safety_floor_bytes)
                                   ? (avail_host_ram_bytes - safety_floor_bytes)
                                   : 0;
-    // Budget at most 25% of usable host RAM (e.g. ~4.5 GiB on 31.5 GiB devcloud2 -> easily holds 32K=826 MiB or 128K=3.2 GiB!)
-    // so Tier-3 RAM expert residency is never starved.
-    const size_t sc_ram_budget = usable_ram / 4u;
+    // Budget up to 50% of usable host RAM (after safety_floor_bytes is reserved for OS) so 31.5 GB B70 hosts
+    // reliably engage S=8 (32,768 tok, ~1.92 GiB FP32) without starving OS headroom or Tier-3 RAM experts.
+    const size_t sc_ram_budget = usable_ram / 2u;
 
     const int max_subchunks_by_ram =
         (sc_ram_budget >= static_cast<size_t>(p.subchunk_tc) * kTotalPerTok)

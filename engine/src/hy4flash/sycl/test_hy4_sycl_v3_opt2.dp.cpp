@@ -48,8 +48,10 @@
 #include "sy_l0_copy_engine.hpp"
 #include "sy_mla.h"
 #include "sy_xe2_esimd.hpp"
+#include "sy_xe2_flash_mla.dp.hpp"
 #include "sy_xe2_mla.hpp"
 #include "sy_xe2_mla_xmx_v3.dp.hpp"
+#include "sy_esimd_mla_q8.dp.hpp"
 #endif
 
 #include <algorithm>
@@ -139,13 +141,13 @@ void test_host_sku_separation() {
     const auto b70_lin = classify_intel_sku_v3("Intel(R) Graphics [0xe223]", 31ull * kGiB + 200ull * kMiB,
                                                256, false, true, false, false, false, false);
     CHECK(b70_lin.sku == IntelSkuV3::ArcProB70 && b70_lin.is_bmg_g31, "B70 Linux PCI 0xe223 detection");
-    CHECK(b70_lin.max_superchunk_tokens == 16384 && b70_lin.driver_margin_mib == 768 && b70_lin.ws_headroom_mib == 768,
-          "B70 Linux tuning profile");
+    CHECK(b70_lin.max_superchunk_tokens == 32768 && b70_lin.driver_margin_mib == 768 && b70_lin.ws_headroom_mib == 768,
+          "B70 Linux S=8 superchunk tuning profile");
 
     const auto b70_win = classify_intel_sku_v3("Intel(R) Arc(TM) Pro B70", 31ull * kGiB + 200ull * kMiB,
                                                256, false, true, false, false, false, true);
-    CHECK(b70_win.sku == IntelSkuV3::ArcProB70 && b70_win.max_superchunk_tokens == 8192,
-          "B70 Windows WDDM TDR-safe superchunk cap");
+    CHECK(b70_win.sku == IntelSkuV3::ArcProB70 && b70_win.max_superchunk_tokens == 32768,
+          "B70 Windows S=8 (32768-tok) Layer-Major superchunk cap");
 
     const auto b580_win = classify_intel_sku_v3("Intel(R) Arc(TM) B580 Graphics", 11ull * kGiB + 600ull * kMiB,
                                                 160, false, false, true, false, false, true);
@@ -898,6 +900,204 @@ void test_gpu_moe_decode_v3_and_vasync() {
                 static_cast<unsigned long long>(st.r1_calls),
                 static_cast<unsigned long long>(st.r8_calls));
 }
+
+void test_gpu_pp_turbo_arch21() {
+    std::printf("[Test 13] ARCH-21 PP Turbo: 64x128 PANEL_N=8 Dense GEMM + Exact FP32 ESIMD GEMM + Unabsorbed XMX Flash-MLA + Fast Q8 MLA Pf...\n");
+    sycl::queue& q = hy4s::Q();
+    hy4s::xe2::reset_dispatch_stats();
+    hy4s::flash_mla::reset_flash_mla_stats();
+    hy4s::mla_v2::reset_mla_v2_stats();
+    std::mt19937 rng(2121);
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+
+    // 1. B2.5 64x128 PANEL_N=8 Dense GEMM parity (Q8_0, IQ4_XS, Q4_K) vs gemv_packed token-by-token oracle!
+    {
+        constexpr int M = 131, N = 256, K = 512;
+        const int fmts[] = {hy4s::FMT_GGUF_Q8_0, hy4s::FMT_GGUF_IQ4_XS, hy4s::FMT_GGUF_Q4_K};
+        std::vector<hy4s::half> h_x(static_cast<size_t>(M) * K);
+        for (auto& v : h_x) v = static_cast<hy4s::half>(ud(rng));
+        hy4s::half* d_x = sycl::malloc_device<hy4s::half>(h_x.size(), q);
+        float* d_y_gemm = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+        float* d_y_ref  = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+        q.memcpy(d_x, h_x.data(), h_x.size() * sizeof(hy4s::half)).wait();
+
+        for (int fmt : fmts) {
+            const size_t raw_b = static_cast<size_t>(N) * hy4s::gguf_row_bytes(fmt, K);
+            const size_t pk_b  = hy4s::xe2::packed_bytes(fmt, N, K);
+            std::vector<uint8_t> h_raw(raw_b), h_pk(pk_b);
+            fill_synth_gguf(fmt, h_raw.data(), N, K, 2100u + fmt);
+            hy4s::xe2::pack_weights_host(fmt, h_raw.data(), h_pk.data(), N, K);
+
+            uint8_t* d_w = sycl::malloc_device<uint8_t>(pk_b, q);
+            const auto ak = hy4s::xe2::act_kind_for(fmt);
+            uint8_t* d_ag = sycl::malloc_device<uint8_t>(hy4s::xe2::act_grp_bytes(ak, M, K), q);
+            uint8_t* d_at = sycl::malloc_device<uint8_t>(static_cast<size_t>(M) * hy4s::xe2::act_tok_stride(ak, K), q);
+            q.memcpy(d_w, h_pk.data(), pk_b).wait();
+
+            CHECK(hy4s::xe2::quantize_act_groups_h(q, ak, d_x, d_ag, M, K), "quantize_act_groups_h");
+            CHECK(hy4s::xe2::gemm_packed(q, fmt, d_w, d_ag, d_y_gemm, M, N, K), "gemm_packed 64x128");
+            CHECK(hy4s::xe2::quantize_act_tokens_h(q, ak, d_x, d_at, M, K), "quantize_act_tokens_h");
+            for (int m0 = 0; m0 < M; m0 += 4) {
+                const int tw = std::min(4, M - m0);
+                CHECK(hy4s::xe2::gemv_packed(q, fmt, d_w, d_at + static_cast<size_t>(m0) * hy4s::xe2::act_tok_stride(ak, K),
+                                             d_y_ref + static_cast<size_t>(m0) * N, tw, N, K), "gemv_packed oracle");
+            }
+            q.wait();
+            std::vector<float> hg(static_cast<size_t>(M) * N), hr(static_cast<size_t>(M) * N);
+            q.memcpy(hg.data(), d_y_gemm, hg.size() * sizeof(float));
+            q.memcpy(hr.data(), d_y_ref, hr.size() * sizeof(float));
+            q.wait();
+            const auto err = compare_f32(hg.data(), hr.data(), hg.size());
+            CHECK(err.cosine >= 0.99999 && err.max_abs < 1e-3, "64x128 PANEL_N=8 gemm_packed matches gemv_packed oracle");
+            sycl::free(d_w, q); sycl::free(d_ag, q); sycl::free(d_at, q);
+        }
+        sycl::free(d_x, q); sycl::free(d_y_gemm, q); sycl::free(d_y_ref, q);
+    }
+
+    // 2. Exact FP32 ESIMD GEMM (`head_weight_projection` [16, 3072] & `router` [512, 3072]) parity vs CPU IEEE FP32!
+    {
+        constexpr int M = 97, K = 3072;
+        const int Ns[] = {16, 512};
+        std::vector<float> h_xf(static_cast<size_t>(M) * K);
+        std::vector<hy4s::half> h_xh(static_cast<size_t>(M) * K);
+        for (size_t i = 0; i < h_xf.size(); ++i) {
+            h_xf[i] = ud(rng);
+            h_xh[i] = static_cast<hy4s::half>(h_xf[i]);
+        }
+        float* d_xf = sycl::malloc_device<float>(h_xf.size(), q);
+        hy4s::half* d_xh = sycl::malloc_device<hy4s::half>(h_xh.size(), q);
+        q.memcpy(d_xf, h_xf.data(), h_xf.size() * sizeof(float));
+        q.memcpy(d_xh, h_xh.data(), h_xh.size() * sizeof(hy4s::half));
+        q.wait();
+
+        for (int N : Ns) {
+            std::vector<float> h_w(static_cast<size_t>(N) * K);
+            for (float& v : h_w) v = ud(rng);
+            float* d_w = sycl::malloc_device<float>(h_w.size(), q);
+            float* d_y = sycl::malloc_device<float>(static_cast<size_t>(M) * N, q);
+            q.memcpy(d_w, h_w.data(), h_w.size() * sizeof(float)).wait();
+
+            const bool use_f32_x = (N == 512);
+            CHECK(hy4s::xe2::gemm_f32_xe2(q, d_w, use_f32_x ? nullptr : d_xh, use_f32_x ? d_xf : nullptr, d_y, M, N, K),
+                  "gemm_f32_xe2 launched");
+            q.wait();
+            std::vector<float> hy(static_cast<size_t>(M) * N), href(static_cast<size_t>(M) * N, 0.0f);
+            q.memcpy(hy.data(), d_y, hy.size() * sizeof(float)).wait();
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const double xv = use_f32_x ? static_cast<double>(h_xf[static_cast<size_t>(m) * K + k])
+                                                    : static_cast<double>(static_cast<float>(h_xh[static_cast<size_t>(m) * K + k]));
+                        acc += xv * static_cast<double>(h_w[static_cast<size_t>(n) * K + k]);
+                    }
+                    href[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+                }
+            }
+            const auto err = compare_f32(hy.data(), href.data(), hy.size());
+            CHECK(err.cosine >= 0.999999 && err.max_abs < 5e-4, "gemm_f32_xe2 matches IEEE FP32 CPU oracle");
+            sycl::free(d_w, q); sycl::free(d_y, q);
+        }
+        sycl::free(d_xf, q); sycl::free(d_xh, q);
+    }
+
+    // 3. Unabsorbed Multi-Query XMX Flash-MLA Prefill (`MLA_WINDOW` SWA & `MLA_CAUSAL`) + Fast Q8 MLA Prefill (`KHy4MlaQ8AttendPf`)!
+    {
+        constexpr int M = 96, NH = 32, SLOTS = 256, P0 = 32;
+        std::vector<float> h_qb(static_cast<size_t>(M) * NH * 256);
+        std::vector<float> h_kva(static_cast<size_t>(SLOTS) * 576);
+        std::vector<float> h_norm(512, 1.0f);
+        std::vector<float> h_sinks(NH, -1.5f);
+        std::vector<float> h_gate(static_cast<size_t>(M) * NH * 256);
+        for (float& v : h_qb) v = ud(rng) * 0.5f;
+        for (float& v : h_kva) v = ud(rng) * 0.5f;
+        for (float& v : h_gate) v = ud(rng) * 2.0f;
+
+        std::vector<uint8_t> h_kb_bf16(static_cast<size_t>(NH) * 512 * 192 * 2);
+        std::vector<uint8_t> h_vb_bf16(static_cast<size_t>(NH) * 256 * 512 * 2);
+        fill_synth_gguf(hy4s::FMT_GGUF_BF16, h_kb_bf16.data(), NH * 512, 192, 4001u);
+        fill_synth_gguf(hy4s::FMT_GGUF_BF16, h_vb_bf16.data(), NH * 256, 512, 4002u);
+
+        float* d_qb = sycl::malloc_device<float>(h_qb.size(), q);
+        float* d_kva = sycl::malloc_device<float>(h_kva.size(), q);
+        float* d_norm = sycl::malloc_device<float>(512, q);
+        float* d_sinks = sycl::malloc_device<float>(NH, q);
+        float* d_gate = sycl::malloc_device<float>(h_gate.size(), q);
+        uint16_t* d_kb = sycl::malloc_device<uint16_t>(static_cast<size_t>(NH) * 512 * 192, q);
+        uint16_t* d_vb = sycl::malloc_device<uint16_t>(static_cast<size_t>(NH) * 256 * 512, q);
+        hy4s::half* d_wk = sycl::malloc_device<hy4s::half>(static_cast<size_t>(NH) * 192 * 512, q);
+        hy4s::half* d_wv = sycl::malloc_device<hy4s::half>(static_cast<size_t>(NH) * 256 * 512, q);
+        uint8_t* d_cache = sycl::malloc_device<uint8_t>(static_cast<size_t>(SLOTS) * hy4s::mla_v2::kMlaQ8SlotBytes, q);
+        hy4s::half* d_qa = sycl::malloc_device<hy4s::half>(static_cast<size_t>(M) * 64 * 576, q);
+        hy4s::half* d_ctx_ref = sycl::malloc_device<hy4s::half>(static_cast<size_t>(M) * NH * 512, q);
+        hy4s::half* d_o_ref = sycl::malloc_device<hy4s::half>(static_cast<size_t>(M) * NH * 256, q);
+        hy4s::half* d_o_unabs = sycl::malloc_device<hy4s::half>(static_cast<size_t>(M) * NH * 256, q);
+        void* d_f1 = sycl::malloc_device<uint8_t>(static_cast<size_t>(SLOTS) * 65536u, q);
+        void* d_f2 = sycl::malloc_device<uint8_t>(static_cast<size_t>(SLOTS) * 65536u, q);
+
+        q.memcpy(d_qb, h_qb.data(), h_qb.size() * sizeof(float));
+        q.memcpy(d_kva, h_kva.data(), h_kva.size() * sizeof(float));
+        q.memcpy(d_norm, h_norm.data(), 512 * sizeof(float));
+        q.memcpy(d_sinks, h_sinks.data(), NH * sizeof(float));
+        q.memcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(float));
+        q.memcpy(d_kb, h_kb_bf16.data(), h_kb_bf16.size());
+        q.memcpy(d_vb, h_vb_bf16.data(), h_vb_bf16.size());
+        q.wait();
+
+        CHECK(hy4s::mla_v2::mla_write_kv_q8_esimd_v2(q, d_kva, d_norm, d_cache, P0 + M, 0, nullptr, false, SLOTS, 10000.0f, 1e-6f),
+              "mla_write_kv_q8_esimd_v2");
+        CHECK(hy4s::flash_mla::dequant_bf16_kb_xe2(q, d_kb, d_wk, NH), "dequant_bf16_kb_xe2");
+        CHECK(hy4s::flash_mla::dequant_bf16_vb_xe2(q, d_vb, d_wv, NH), "dequant_bf16_vb_xe2");
+
+        // Reference absorbed path (triggers KHy4MlaQ8AttendPf since M=96 >= 16!)
+        hy4s::MlaAttnArgs a{};
+        a.M = M; a.NH = NH; a.p0 = P0; a.mode = hy4s::MLA_WINDOW; a.window = 64; a.ring = SLOTS; a.cache_slots = SLOTS;
+        hy4s::mla_prep_q(d_qb, d_wk, d_qa, M, NH, P0, 10000.0f);
+        CHECK(hy4s::mla_v2::mla_attend_q8_esimd_v2(q, d_qa, d_cache, d_sinks, d_ctx_ref, a, nullptr, false, nullptr, 0, 1),
+              "mla_attend_q8_esimd_v2 prefill fast");
+        hy4s::mla_vup(d_ctx_ref, d_wv, d_gate, d_o_ref, M, NH);
+
+        // Unabsorbed XMX Flash-MLA Prefill (with q_b copied into d_f2 to exercise in-place aliasing!)
+        q.memcpy(d_f2, d_qb, h_qb.size() * sizeof(float));
+        CHECK(hy4s::flash_mla::run_unabsorbed_prefill_xe2(
+                  q, reinterpret_cast<const float*>(d_f2), d_cache, hy4s::KV_Q8_0, d_wk, d_wv, d_sinks, d_gate, d_o_unabs,
+                  d_qa, static_cast<size_t>(M) * 64u * 576u * sizeof(hy4s::half),
+                  d_f1, static_cast<size_t>(SLOTS) * 65536u,
+                  d_f2, static_cast<size_t>(SLOTS) * 65536u,
+                  a, 10000.0f),
+              "run_unabsorbed_prefill_xe2");
+        q.wait();
+
+        std::vector<hy4s::half> hr(static_cast<size_t>(M) * NH * 256), hu(static_cast<size_t>(M) * NH * 256);
+        q.memcpy(hr.data(), d_o_ref, hr.size() * sizeof(hy4s::half));
+        q.memcpy(hu.data(), d_o_unabs, hu.size() * sizeof(hy4s::half));
+        q.wait();
+        std::vector<float> fr(hr.size()), fu(hu.size());
+        for (size_t i = 0; i < hr.size(); ++i) { fr[i] = static_cast<float>(hr[i]); fu[i] = static_cast<float>(hu[i]); }
+        const auto err_unabs = compare_f32(fu.data(), fr.data(), fr.size());
+        CHECK(err_unabs.cosine >= 0.9990, "Unabsorbed XMX Flash-MLA matches absorbed Q8 MLA reference");
+        std::printf("  [Unabs Flash-MLA vs Absorbed Q8] cos=%.6f max_abs=%.5f\n", err_unabs.cosine, err_unabs.max_abs);
+
+        sycl::free(d_qb, q); sycl::free(d_kva, q); sycl::free(d_norm, q); sycl::free(d_sinks, q);
+        sycl::free(d_gate, q); sycl::free(d_kb, q); sycl::free(d_vb, q); sycl::free(d_wk, q);
+        sycl::free(d_wv, q); sycl::free(d_cache, q); sycl::free(d_qa, q); sycl::free(d_ctx_ref, q);
+        sycl::free(d_o_ref, q); sycl::free(d_o_unabs, q); sycl::free(d_f1, q); sycl::free(d_f2, q);
+    }
+
+    const auto ds = hy4s::xe2::get_dispatch_stats();
+    const auto fm = hy4s::flash_mla::get_flash_mla_stats();
+    const auto ml = hy4s::mla_v2::get_mla_v2_stats();
+    CHECK(ds.swiz64x128_q8 > 0 && ds.swiz64x128_q4 > 0 && ds.f32_esimd_gemm > 0 &&
+          fm.unabs_calls > 0 && fm.kv_gemm_calls > 0 && ml.mla_q8_pf_fast_launches > 0,
+          "ARCH-21 zero-env dispatch telemetry > 0");
+    std::printf("  PASS (swiz_q8=%llu swiz_q4=%llu f32_gemm=%llu unabs=%llu kv_gemm=%llu q8_pf_fast=%llu)\n",
+                static_cast<unsigned long long>(ds.swiz64x128_q8),
+                static_cast<unsigned long long>(ds.swiz64x128_q4),
+                static_cast<unsigned long long>(ds.f32_esimd_gemm),
+                static_cast<unsigned long long>(fm.unabs_calls),
+                static_cast<unsigned long long>(fm.kv_gemm_calls),
+                static_cast<unsigned long long>(ml.mla_q8_pf_fast_launches));
+}
 #endif
 
 }  // namespace
@@ -922,6 +1122,7 @@ int main() {
                 sku.eu_count, sku.l2_cache_mib);
     test_gpu_mla_xmx_v3();
     test_gpu_moe_decode_v3_and_vasync();
+    test_gpu_pp_turbo_arch21();
 #else
     std::printf("[Mode] Host-only C++17 verification build (GPU tests activate automatically under icpx -fsycl)\n");
 #endif

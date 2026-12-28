@@ -540,6 +540,7 @@ struct GgufEngramStats {
     uint64_t lru_hits = 0;
     uint64_t page_reads = 0;
     uint64_t bytes_read = 0;
+    uint64_t qd64_batches = 0;
     double io_seconds = 0.0;
 };
 
@@ -637,6 +638,9 @@ public:
                 err = "CreateFileA(FILE_FLAG_OVERLAPPED) failed for " + shard2_path;
                 return false;
             }
+            for (size_t i = 0; i < kAsyncQd; ++i) {
+                ov_events_[i] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            }
 #else
             fd_ = ::open(shard2_path.c_str(), O_RDONLY);
             if (fd_ < 0) {
@@ -660,6 +664,9 @@ public:
     void close() {
         cancel_all();
 #ifdef _WIN32
+        for (size_t i = 0; i < kAsyncQd; ++i) {
+            if (ov_events_[i]) { CloseHandle(ov_events_[i]); ov_events_[i] = nullptr; }
+        }
         if (hfile_ != INVALID_HANDLE_VALUE) { CloseHandle(hfile_); hfile_ = INVALID_HANDLE_VALUE; }
 #else
         if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
@@ -757,7 +764,198 @@ public:
             }
         }
 
-        // Execute coalesced page reads (Windows OVERLAPPED or Linux pread)
+        // Execute coalesced page reads with high queue-depth (QD=64 Windows OVERLAPPED / parallel Linux pread)
+        // so NVMe saturates 200K+ IOPS instead of stalling at QD=1 (~8K IOPS)!
+        const size_t n_spans = spans.size();
+#ifdef _WIN32
+        if (n_spans > 1 && ov_events_[0] != nullptr) {
+            std::lock_guard<std::mutex> io_lk(io_mu_);
+            const size_t qd = std::min<size_t>(kAsyncQd, n_spans);
+            std::vector<std::vector<uint8_t>> bufs(qd, std::vector<uint8_t>(kMaxSpan));
+            std::vector<OVERLAPPED> ovs(qd);
+            std::vector<size_t> slot_span(qd, ~size_t(0));
+            std::vector<HANDLE> active_ev;
+            std::vector<size_t> active_slot;
+            active_ev.reserve(qd);
+            active_slot.reserve(qd);
+
+            size_t next_sp = 0;
+            size_t inflight = 0;
+            bool cancelled = false;
+            bool io_err = false;
+            ++stats_.qd64_batches;
+
+            auto retire_slot = [&](size_t sl) -> bool {
+                const size_t si = slot_span[sl];
+                slot_span[sl] = ~size_t(0);
+                const auto& sp = spans[si];
+                DWORD got = 0;
+                if (!GetOverlappedResult(hfile_, &ovs[sl], &got, TRUE) || got < sp.len) {
+                    err = "OVERLAPPED ReadFile failed on Engram table at offset " + std::to_string(sp.off);
+                    io_err = true;
+                    return false;
+                }
+                ++stats_.page_reads;
+                stats_.bytes_read += sp.len;
+                std::lock_guard<std::mutex> lk(lru_mu_);
+                for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
+                    const size_t rel = static_cast<size_t>(misses[m].byte_off - sp.off);
+                    const uint8_t* src = bufs[sl].data() + rel;
+                    std::memcpy(out_raw + misses[m].out_idx * rb, src, rb);
+                    const uint64_t r = misses[m].row;
+                    const size_t lslot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
+                    lru_keys_[lslot] = r;
+                    std::memcpy(lru_vals_.data() + lslot * rb, src, rb);
+                }
+                return true;
+            };
+
+            auto submit_slot = [&](size_t sl, size_t si) -> bool {
+                const auto& sp = spans[si];
+                std::memset(&ovs[sl], 0, sizeof(OVERLAPPED));
+                ovs[sl].Offset = static_cast<DWORD>(sp.off & 0xFFFFFFFFull);
+                ovs[sl].OffsetHigh = static_cast<DWORD>(sp.off >> 32);
+                ovs[sl].hEvent = ov_events_[sl];
+                ResetEvent(ov_events_[sl]);
+                DWORD got = 0;
+                BOOL ok = ReadFile(hfile_, bufs[sl].data(), static_cast<DWORD>(sp.len), &got, &ovs[sl]);
+                if (ok) {
+                    // Completed synchronously (e.g. OS page cache hit!) — retire immediately!
+                    slot_span[sl] = si;
+                    ++stats_.page_reads;
+                    stats_.bytes_read += sp.len;
+                    std::lock_guard<std::mutex> lk(lru_mu_);
+                    for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
+                        const size_t rel = static_cast<size_t>(misses[m].byte_off - sp.off);
+                        const uint8_t* src = bufs[sl].data() + rel;
+                        std::memcpy(out_raw + misses[m].out_idx * rb, src, rb);
+                        const uint64_t r = misses[m].row;
+                        const size_t lslot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
+                        lru_keys_[lslot] = r;
+                        std::memcpy(lru_vals_.data() + lslot * rb, src, rb);
+                    }
+                    slot_span[sl] = ~size_t(0);
+                    return true;
+                }
+                if (GetLastError() != ERROR_IO_PENDING) {
+                    err = "OVERLAPPED ReadFile submit failed on Engram table at offset " + std::to_string(sp.off);
+                    io_err = true;
+                    return false;
+                }
+                slot_span[sl] = si;
+                ++inflight;
+                return true;
+            };
+
+            while ((next_sp < n_spans && !cancelled && !io_err) || inflight > 0) {
+                while (next_sp < n_spans && inflight < qd && !cancelled && !io_err) {
+                    if (gen_expected != 0 && gen_.load(std::memory_order_acquire) != gen_expected) {
+                        cancelled = true;
+                        break;
+                    }
+                    size_t free_sl = qd;
+                    for (size_t sl = 0; sl < qd; ++sl) {
+                        if (slot_span[sl] == ~size_t(0)) { free_sl = sl; break; }
+                    }
+                    if (free_sl == qd) break;
+                    if (!submit_slot(free_sl, next_sp++)) break;
+                }
+                if (inflight == 0) break;
+
+                active_ev.clear();
+                active_slot.clear();
+                for (size_t sl = 0; sl < qd; ++sl) {
+                    if (slot_span[sl] != ~size_t(0)) {
+                        active_ev.push_back(ov_events_[sl]);
+                        active_slot.push_back(sl);
+                    }
+                }
+                const DWORD n_wait = static_cast<DWORD>(std::min<size_t>(active_ev.size(), MAXIMUM_WAIT_OBJECTS));
+                DWORD wr = WaitForMultipleObjects(n_wait, active_ev.data(), FALSE, INFINITE);
+                if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + n_wait) {
+                    // Drain ALL currently signaled slots in one sweep!
+                    for (size_t k = 0; k < active_slot.size(); ++k) {
+                        const size_t sl = active_slot[k];
+                        if (k == static_cast<size_t>(wr - WAIT_OBJECT_0) ||
+                            WaitForSingleObject(ov_events_[sl], 0) == WAIT_OBJECT_0) {
+                            --inflight;
+                            if (!cancelled && !io_err) {
+                                retire_slot(sl);
+                            } else {
+                                DWORD dummy = 0;
+                                GetOverlappedResult(hfile_, &ovs[sl], &dummy, TRUE);
+                                slot_span[sl] = ~size_t(0);
+                            }
+                        }
+                    }
+                } else {
+                    err = "WaitForMultipleObjects failed on Engram table";
+                    io_err = true;
+                    break;
+                }
+            }
+            if (io_err) {
+                // Drain any remaining pending overlapped ops before buffers go out of scope!
+                for (size_t sl = 0; sl < qd; ++sl) {
+                    if (slot_span[sl] != ~size_t(0)) {
+                        DWORD dummy = 0;
+                        GetOverlappedResult(hfile_, &ovs[sl], &dummy, TRUE);
+                    }
+                }
+                return false;
+            }
+            stats_.io_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
+            return true;
+        }
+#else
+        if (n_spans >= 32) {
+            const size_t n_thr = std::min<size_t>(16, (n_spans + 7) / 8);
+            std::atomic<size_t> next_i{0};
+            std::atomic<bool> failed{false};
+            std::mutex err_mu;
+            ++stats_.qd64_batches;
+            auto worker = [&]() {
+                std::vector<uint8_t> page_buf(kMaxSpan);
+                for (;;) {
+                    if (failed.load(std::memory_order_relaxed)) break;
+                    if (gen_expected != 0 && gen_.load(std::memory_order_acquire) != gen_expected) break;
+                    const size_t si = next_i.fetch_add(1, std::memory_order_relaxed);
+                    if (si >= n_spans) break;
+                    const auto& sp = spans[si];
+                    std::string lerr;
+                    if (!read_at_os(sp.off, page_buf.data(), sp.len, lerr)) {
+                        std::lock_guard<std::mutex> elk(err_mu);
+                        if (!failed.exchange(true)) err = lerr;
+                        break;
+                    }
+                    for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
+                        const size_t rel = static_cast<size_t>(misses[m].byte_off - sp.off);
+                        std::memcpy(out_raw + misses[m].out_idx * rb, page_buf.data() + rel, rb);
+                    }
+                }
+            };
+            std::vector<std::thread> threads;
+            threads.reserve(n_thr);
+            for (size_t t = 0; t < n_thr; ++t) threads.emplace_back(worker);
+            for (auto& th : threads) th.join();
+            if (failed.load()) return false;
+            if (gen_expected == 0 || gen_.load(std::memory_order_acquire) == gen_expected) {
+                std::lock_guard<std::mutex> lk(lru_mu_);
+                for (const auto& sp : spans) {
+                    ++stats_.page_reads;
+                    stats_.bytes_read += sp.len;
+                    for (size_t m = sp.first_m; m <= sp.last_m; ++m) {
+                        const uint64_t r = misses[m].row;
+                        const size_t lslot = static_cast<size_t>((r * 0x9E3779B97F4A7C15ull) >> 46) & (kLruSlots - 1);
+                        lru_keys_[lslot] = r;
+                        std::memcpy(lru_vals_.data() + lslot * rb, out_raw + misses[m].out_idx * rb, rb);
+                    }
+                }
+            }
+            stats_.io_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
+            return true;
+        }
+#endif
         std::vector<uint8_t> page_buf(kMaxSpan);
         for (const auto& sp : spans) {
             if (gen_expected != 0 && gen_.load(std::memory_order_acquire) != gen_expected) {
@@ -850,11 +1048,14 @@ private:
     std::vector<uint64_t> lru_keys_;
     std::vector<uint8_t> lru_vals_;
     std::mutex lru_mu_;
+    std::mutex io_mu_;
     EngramCarry carry_;
     std::atomic<uint64_t> gen_{1};
     GgufEngramStats stats_;
 #ifdef _WIN32
+    static constexpr size_t kAsyncQd = 64;
     HANDLE hfile_ = INVALID_HANDLE_VALUE;
+    HANDLE ov_events_[kAsyncQd] = {};
 #else
     int fd_ = -1;
 #endif

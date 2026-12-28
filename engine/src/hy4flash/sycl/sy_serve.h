@@ -486,6 +486,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         print_hy4_active_features(g, r, drafter_name, draft_win);
         print_hy4_v2_active_features(g, r, drafter_name, draft_win);
         print_hy4_v3_active_features(g, r, drafter_name, draft_win, cc.on);
+        print_hy4_pp_turbo_active_features(g, r);
         proto("INFO engine=hy4-serve-sycl-0 arch=hy4flash backend=sycl format=%s model=%s layers=%d vocab=%d chunk=%d session_reuse=%d session_3tier_spill=%d drafter=%s draft_window=%d images=%d kv_resident=%d g3_exact_reply=%d g4_image_reuse=1",
               g.is_gguf ? "gguf" : "strata", base.c_str(), r.c.n_layers, V,
               r.Tc, reuse ? 1 : 0, cc.ssd_on ? 1 : 0, drafter_name, draft_win, images_ok ? 1 : 0,
@@ -862,6 +863,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
             print_hy4_dispatch_stats(r);
             print_hy4_v2_dispatch_stats(r);
             print_hy4_v3_dispatch_stats(r);
+            print_hy4_pp_turbo_dispatch_stats(r);
             fprintf(stderr, "%s\n", cc.stats_line().c_str());
             {
                 const auto mv = xe2_v2::get_moe_v2_stats();
@@ -903,6 +905,7 @@ inline int hy4s_serve_main(const ServeOpts& o) {
         print_hy4_dispatch_stats(r);
         print_hy4_v2_dispatch_stats(r);
         print_hy4_v3_dispatch_stats(r);
+        print_hy4_pp_turbo_dispatch_stats(r);
         fprintf(stderr, "%s\n", cc.stats_line().c_str());
         hy4s_exit_fast(0);
     } catch (const sycl::exception& e) {

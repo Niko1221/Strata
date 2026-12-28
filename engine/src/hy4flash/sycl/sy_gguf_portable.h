@@ -17,6 +17,7 @@
 
 #include "sy_common.h"
 #include "sy_gguf_tables.hpp"
+#include "sy_linear.h"
 #include "sy_xe2_esimd.hpp"
 
 namespace hy4s {
@@ -575,6 +576,10 @@ inline void k_linear_gguf_sg32(const uint8_t* W, int N, int K, const ActT* X, fl
 
 template <class ActT>
 inline void linear_gguf_portable(int fmt, const void* Wv, int N, int K, const ActT* X, float* Y, int M) {
+    if (fmt == FMT_GGUF_F32 && M >= 16) {
+        k_gemm_f32<ActT>(reinterpret_cast<const float*>(Wv), N, K, X, Y, M);
+        return;
+    }
     const uint8_t* W = static_cast<const uint8_t*>(Wv);
     const PortableTables tbl = make_portable_tables(gguf_dev_tables(Q()));
     switch (fmt) {

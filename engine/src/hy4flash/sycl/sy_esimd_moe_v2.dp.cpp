@@ -43,6 +43,10 @@ constexpr int kBiasBits = 0x4B400000;
 constexpr float kBiasVal = 12582912.0f;
 constexpr float kNegLog2e = -1.44269504f;
 constexpr auto kAl16 = sx::properties{es::alignment<16>};
+constexpr sx::properties kWStream{
+    es::cache_hint_L1<es::cache_hint::streaming>,
+    es::cache_hint_L2<es::cache_hint::cached>,
+    es::alignment<4>};
 
 std::atomic<int> g_mt_override{0};
 std::atomic<uint64_t> g_raw_gu_fused{0};
@@ -116,8 +120,8 @@ constexpr bool has_min2() { return F == FMT_GGUF_Q2_K; }
 // -----------------------------------------------------------------------------
 HY4_V2_FN es::simd<uint32_t, 16> ld32_u2(const uint8_t* base, es::simd<uint32_t, 16> off) {
     es::simd<uint32_t, 16> a = off & ~3u;
-    es::simd<uint32_t, 16> lo = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a);
-    es::simd<uint32_t, 16> hi = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a + 4u);
+    es::simd<uint32_t, 16> lo = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a, kWStream);
+    es::simd<uint32_t, 16> hi = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a + 4u, kWStream);
     es::simd<uint32_t, 16> sh = (off & 2u) << 3;
     return (lo >> sh) | ((hi << 16) << (16u - sh));
 }
@@ -126,30 +130,30 @@ HY4_V2_FN es::simd<uint32_t, 16> ld32c_u2(const uint8_t* base, es::simd<uint32_t
     es::simd<uint32_t, 16> a = off & ~3u;
     es::simd<uint32_t, 16> a2 = a + 4u;
     a2.merge(es::simd<uint32_t, 16>(lim), a2 > lim);
-    es::simd<uint32_t, 16> lo = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a);
-    es::simd<uint32_t, 16> hi = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a2);
+    es::simd<uint32_t, 16> lo = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a, kWStream);
+    es::simd<uint32_t, 16> hi = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a2, kWStream);
     es::simd<uint32_t, 16> sh = (off & 2u) << 3;
     return (lo >> sh) | ((hi << 16) << (16u - sh));
 }
 
 HY4_V2_FN es::simd<uint32_t, 16> ld16_u2(const uint8_t* base, es::simd<uint32_t, 16> off) {
     es::simd<uint32_t, 16> a = off & ~3u;
-    es::simd<uint32_t, 16> lo = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a);
+    es::simd<uint32_t, 16> lo = es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), a, kWStream);
     return (lo >> ((off & 2u) << 3)) & 0xffffu;
 }
 
 HY4_V2_FN es::simd<uint32_t, 16> ld32a(const uint8_t* base, es::simd<uint32_t, 16> off) {
-    return es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), off);
+    return es::gather<uint32_t, 16>(reinterpret_cast<const uint32_t*>(base), off, kWStream);
 }
 
 HY4_V2_FN es::simd<uint32_t, 64> ld128a(const uint8_t* base, es::simd<uint32_t, 16> off) {
     return es::gather<uint32_t, 64, 4>(reinterpret_cast<const uint32_t*>(base), off,
-                                       es::simd_mask<16>(1), es::simd<uint32_t, 64>(0));
+                                       es::simd_mask<16>(1), es::simd<uint32_t, 64>(0), kWStream);
 }
 
 HY4_V2_FN es::simd<uint32_t, 128> ld256a(const uint8_t* base, es::simd<uint32_t, 16> off) {
     return es::gather<uint32_t, 128, 8>(reinterpret_cast<const uint32_t*>(base), off,
-                                        es::simd_mask<16>(1), es::simd<uint32_t, 128>(0));
+                                        es::simd_mask<16>(1), es::simd<uint32_t, 128>(0), kWStream);
 }
 
 // 2-message unaligned 32-byte gather (1x ld256a + 1x ld32a) for 2-byte aligned offsets (e.g., Q3_K 110 B blocks).
@@ -187,12 +191,17 @@ HY4_V2_FN es::simd<int, 128> dpas_s8(es::simd<uint32_t, 128> b, es::simd<int, 64
         es::simd<int, 128>(0), bi, a);
 }
 
-// 0-ULP bit-exact float(dpas_s8(b, a)) with zero int32->float conversion instructions (|dot| <= 520,192 << 2^22).
-HY4_V2_FN es::simd<float, 128> dpas_s8_f32(es::simd<uint32_t, 128> b, es::simd<int, 64> a) {
+// 0-ULP bit-exact biased float(dpas_s8(b, a) + kBiasVal) — caller folds (-kBiasVal * sw) once per sub-block
+// instead of executing 128 FP32 subtracts per DPAS call inside the MT x 8 inner loop!
+HY4_V2_FN es::simd<float, 128> dpas_s8_f32_biased(es::simd<uint32_t, 128> b, es::simd<int, 64> a) {
     es::simd<int, 128> bi = b.template bit_cast_view<int>();
     es::simd<int, 128> raw = xmx::dpas<8, 8, int, int, int, int, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8>(
         es::simd<int, 128>(kBiasBits), bi, a);
-    return es::simd<float, 128>(raw.template bit_cast_view<float>()) - kBiasVal;
+    return raw.template bit_cast_view<float>();
+}
+
+HY4_V2_FN es::simd<float, 128> dpas_s8_f32(es::simd<uint32_t, 128> b, es::simd<int, 64> a) {
+    return dpas_s8_f32_biased(b, a) - kBiasVal;
 }
 
 // Even-parity 7-bit -> 8-bit sign expansion (replaces ksigns table gather with 4 SIMD ALU ops!).
@@ -812,6 +821,9 @@ void launch_gu_fused_v2(sycl::queue& q,
                         es::simd<float, 16> sw0(1.0f), sw1(1.0f), mw0(0.0f), mw1(0.0f);
                         decode_raw_ib<F>(We, ro, lim, grid_ptr, sb, ib, d, dmin, w0, w1, w2, w3,
                                          qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0, mw1);
+                        const es::simd<float, 16> nb0 = sw0 * (-kBiasVal);
+                        es::simd<float, 16> nb1(0.0f);
+                        if constexpr (NS == 2) nb1 = sw1 * (-kBiasVal);
 #pragma unroll
                         for (int i = 0; i < MT; ++i) {
                             if (i < nvalid) {
@@ -819,15 +831,15 @@ void launch_gu_fused_v2(sycl::queue& q,
                                     stage_off + static_cast<uint32_t>(i) * 1024u + static_cast<uint32_t>(ib4) * 256u, kAl16);
                                 es::simd<float, 8> dxv = es::slm_block_load<float, 8>(
                                     stage_off + L::ASZ + static_cast<uint32_t>(i) * 128u + static_cast<uint32_t>(ib4) * 32u, kAl16);
-                                es::simd<float, 128> tf = dpas_s8_f32(fr0, av);
+                                es::simd<float, 128> tf = dpas_s8_f32_biased(fr0, av);
                                 if constexpr (L::HAS_MIN1) {
                                     es::simd<float, 8> sqv = es::slm_block_load<float, 8>(
                                         stage_off + L::ASZ + L::DSZ + static_cast<uint32_t>(i) * 128u + static_cast<uint32_t>(ib4) * 32u, kAl16);
 #pragma unroll
                                     for (int r = 0; r < 8; ++r) {
                                         const float dxr = dxv[r], sqr = sqv[r];
-                                        acc.template select<16, 1>(128 * i + 16 * r) +=
-                                            tf.template select<16, 1>(16 * r) * (sw0 * dxr) - mw0 * (dxr * sqr);
+                                        es::simd<float, 16> prod = tf.template select<16, 1>(16 * r) * sw0 + nb0;
+                                        acc.template select<16, 1>(128 * i + 16 * r) += (prod - mw0 * sqr) * dxr;
                                     }
                                 } else if constexpr (L::HAS_MIN2) {
                                     const uint32_t moff = static_cast<uint32_t>(i) * 128u + static_cast<uint32_t>(ib4) * 32u;
@@ -836,24 +848,24 @@ void launch_gu_fused_v2(sycl::queue& q,
 #pragma unroll
                                     for (int r = 0; r < 8; ++r) {
                                         const float dxr = dxv[r], sq0r = sq0v[r], sq1r = sq1v[r];
-                                        acc.template select<16, 1>(128 * i + 16 * r) +=
-                                            tf.template select<16, 1>(16 * r) * (sw0 * dxr) - (mw0 * sq0r + mw1 * sq1r) * dxr;
+                                        es::simd<float, 16> prod = tf.template select<16, 1>(16 * r) * sw0 + nb0;
+                                        acc.template select<16, 1>(128 * i + 16 * r) += (prod - (mw0 * sq0r + mw1 * sq1r)) * dxr;
                                     }
                                 } else {
 #pragma unroll
                                     for (int r = 0; r < 8; ++r) {
                                         const float dxr = dxv[r];
-                                        acc.template select<16, 1>(128 * i + 16 * r) +=
-                                            tf.template select<16, 1>(16 * r) * (sw0 * dxr);
+                                        es::simd<float, 16> prod = tf.template select<16, 1>(16 * r) * sw0 + nb0;
+                                        acc.template select<16, 1>(128 * i + 16 * r) += prod * dxr;
                                     }
                                 }
                                 if constexpr (NS == 2) {
-                                    es::simd<float, 128> tg = dpas_s8_f32(fr1, av);
+                                    es::simd<float, 128> tg = dpas_s8_f32_biased(fr1, av);
 #pragma unroll
                                     for (int r = 0; r < 8; ++r) {
                                         const float dxr = dxv[r];
-                                        acc.template select<16, 1>(128 * i + 16 * r) +=
-                                            tg.template select<16, 1>(16 * r) * (sw1 * dxr);
+                                        es::simd<float, 16> prod = tg.template select<16, 1>(16 * r) * sw1 + nb1;
+                                        acc.template select<16, 1>(128 * i + 16 * r) += prod * dxr;
                                     }
                                 }
                             }
@@ -1001,6 +1013,9 @@ void launch_proj_v2(sycl::queue& q,
                         es::simd<float, 16> sw0(1.0f), sw1(1.0f), mw0(0.0f), mw1(0.0f);
                         decode_raw_ib<F>(We, ro, lim, grid_ptr, sb, ib, d, dmin, w0, w1, w2, w3,
                                          qh_sb, qs_pair, fr0, fr1, sw0, sw1, mw0, mw1);
+                        const es::simd<float, 16> nb0 = sw0 * (-kBiasVal);
+                        es::simd<float, 16> nb1(0.0f);
+                        if constexpr (NS == 2) nb1 = sw1 * (-kBiasVal);
 #pragma unroll
                         for (int i = 0; i < MT; ++i) {
                             if (i < nvalid) {
@@ -1008,15 +1023,15 @@ void launch_proj_v2(sycl::queue& q,
                                     stage_off + static_cast<uint32_t>(i) * 1024u + static_cast<uint32_t>(ib4) * 256u, kAl16);
                                 es::simd<float, 8> dxv = es::slm_block_load<float, 8>(
                                     stage_off + L::ASZ + static_cast<uint32_t>(i) * 128u + static_cast<uint32_t>(ib4) * 32u, kAl16);
-                                es::simd<float, 128> tf = dpas_s8_f32(fr0, av);
+                                es::simd<float, 128> tf = dpas_s8_f32_biased(fr0, av);
                                 if constexpr (L::HAS_MIN1) {
                                     es::simd<float, 8> sqv = es::slm_block_load<float, 8>(
                                         stage_off + L::ASZ + L::DSZ + static_cast<uint32_t>(i) * 128u + static_cast<uint32_t>(ib4) * 32u, kAl16);
 #pragma unroll
                                     for (int r = 0; r < 8; ++r) {
                                         const float dxr = dxv[r], sqr = sqv[r];
-                                        acc.template select<16, 1>(128 * i + 16 * r) +=
-                                            tf.template select<16, 1>(16 * r) * (sw0 * dxr) - mw0 * (dxr * sqr);
+                                        es::simd<float, 16> prod = tf.template select<16, 1>(16 * r) * sw0 + nb0;
+                                        acc.template select<16, 1>(128 * i + 16 * r) += (prod - mw0 * sqr) * dxr;
                                     }
                                 } else if constexpr (L::HAS_MIN2) {
                                     const uint32_t moff = static_cast<uint32_t>(i) * 128u + static_cast<uint32_t>(ib4) * 32u;
@@ -1025,24 +1040,24 @@ void launch_proj_v2(sycl::queue& q,
 #pragma unroll
                                     for (int r = 0; r < 8; ++r) {
                                         const float dxr = dxv[r], sq0r = sq0v[r], sq1r = sq1v[r];
-                                        acc.template select<16, 1>(128 * i + 16 * r) +=
-                                            tf.template select<16, 1>(16 * r) * (sw0 * dxr) - (mw0 * sq0r + mw1 * sq1r) * dxr;
+                                        es::simd<float, 16> prod = tf.template select<16, 1>(16 * r) * sw0 + nb0;
+                                        acc.template select<16, 1>(128 * i + 16 * r) += (prod - (mw0 * sq0r + mw1 * sq1r)) * dxr;
                                     }
                                 } else {
 #pragma unroll
                                     for (int r = 0; r < 8; ++r) {
                                         const float dxr = dxv[r];
-                                        acc.template select<16, 1>(128 * i + 16 * r) +=
-                                            tf.template select<16, 1>(16 * r) * (sw0 * dxr);
+                                        es::simd<float, 16> prod = tf.template select<16, 1>(16 * r) * sw0 + nb0;
+                                        acc.template select<16, 1>(128 * i + 16 * r) += prod * dxr;
                                     }
                                 }
                                 if constexpr (NS == 2) {
-                                    es::simd<float, 128> tg = dpas_s8_f32(fr1, av);
+                                    es::simd<float, 128> tg = dpas_s8_f32_biased(fr1, av);
 #pragma unroll
                                     for (int r = 0; r < 8; ++r) {
                                         const float dxr = dxv[r];
-                                        acc.template select<16, 1>(128 * i + 16 * r) +=
-                                            tg.template select<16, 1>(16 * r) * (sw1 * dxr);
+                                        es::simd<float, 16> prod = tg.template select<16, 1>(16 * r) * sw1 + nb1;
+                                        acc.template select<16, 1>(128 * i + 16 * r) += prod * dxr;
                                     }
                                 }
                             }

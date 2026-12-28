@@ -40,6 +40,7 @@
 #include "sy_vision.h"
 #include "sy_vram_cache.h"
 #include "sy_peer.h"
+#include "sy_xe2_flash_mla.dp.hpp"
 #include "sy_xe2_mla.hpp"
 #include "sy_xe2_mla_xmx_v3.dp.hpp"
 #include "strata/hy4flash_gguf/expert_mask.hpp"
@@ -364,7 +365,9 @@ public:
     // Fixed decode/verify pre-quantized activation buffers (allocated once in init -> command_graph pointer-stable!)
     uint8_t* d_cur_act_q8 = nullptr;
     uint8_t* d_qa_act_q8 = nullptr;
+    uint8_t* d_cur_grp_q8 = nullptr;
     uint64_t prequant_reuse_hits = 0;
+    uint64_t pf_prequant_reuse_hits = 0;
 
     // Wave-B V2/V3: opt-in --route-prior, opt-in --expert-mask bias rows, Layer-Major, ARCH-13 & ARCH-18 telemetry
     float route_prior_lambda = 0.0f;
@@ -373,6 +376,7 @@ public:
     uint64_t dfly_prequant_reuse_hits = 0;
     uint64_t layer_major_superchunks = 0;
     int last_superchunk_S = 1;
+    int layer_major_pinned_usm = 0;
     turbo_v3::DflySlimStatsV3 dfly_slim_stats{};
     turbo_v3::DflyTurboStatsV3 dfly_turbo_stats{};
 
@@ -578,22 +582,32 @@ public:
     }
     void lin_prequant(const std::string& name, const half* X, const uint8_t* pre_act,
                       xe2::ActKind pre_kind, int pre_K, float* Y, int M) {
-        if (pre_act && M >= 1 && M <= 8 && g.is_gguf && xe2::esimd_enabled()) {
+        if (pre_act && g.is_gguf && xe2::esimd_enabled()) {
             const hy4::TInfo& t = ti(name);
             const int cols = (int)t.cols();
             if (is_gguf_fmt(t.fmt) && cols == pre_K && g.is_xe2_packed(name) &&
                 xe2::pack_supported(t.fmt, cols) && xe2::act_kind_for(t.fmt) == pre_kind) {
-                PS _p(this, std::string("lin_pq ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
-                if (xe2::gemv_packed(Q(), t.fmt, static_cast<const uint8_t*>(tw(name)), pre_act, Y, M, (int)t.rows(), cols)) {
-                    ++prequant_reuse_hits;
-                    return;
+                if (M >= 1 && M <= 8) {
+                    PS _p(this, std::string("lin_pq ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
+                    if (xe2::gemv_packed(Q(), t.fmt, static_cast<const uint8_t*>(tw(name)), pre_act, Y, M, (int)t.rows(), cols)) {
+                        ++prequant_reuse_hits;
+                        return;
+                    }
+                } else if (M > 8) {
+                    PS _p(this, std::string("lin_pq_pf ") + name.substr(name.find('.', 13) == std::string::npos ? 0 : name.find('.', 13) + 1));
+                    if (xe2::gemm_packed(Q(), t.fmt, static_cast<const uint8_t*>(tw(name)), pre_act, Y, M, (int)t.rows(), cols)) {
+                        ++pf_prequant_reuse_hits;
+                        return;
+                    }
                 }
             }
         }
         lin(name, X, Y, M);
     }
     bool mlp_moe_can_prequant(int il, int T, xe2::ActKind& ak) const {
-        if (T < 1 || T > 8 || !g.is_gguf || !xe2::esimd_enabled() || !d_cur_act_q8) return false;
+        if (T < 1 || !g.is_gguf || !xe2::esimd_enabled()) return false;
+        if (T <= 8 && !d_cur_act_q8) return false;
+        if (T > 8 && (!d_cur_grp_q8 || T > Tc)) return false;
         const std::string dn_nm = L(il) + ".mlp.routed_expert_down_proj.weight";
         const hy4::TInfo& dn_ti = ti(dn_nm);
         if (!g.is_xe2_packed(dn_nm) || !xe2::pack_supported(dn_ti.fmt, (int)dn_ti.cols()) || (int)dn_ti.cols() != HID) return false;
@@ -666,6 +680,11 @@ public:
                                            xe2::act_tok_stride(xe2::ActKind::Q8_K, c.q_lora));
             d_cur_act_q8 = dalloc<uint8_t>((size_t)16 * cur_str);
             d_qa_act_q8 = dalloc<uint8_t>((size_t)16 * qa_str);
+            if (dev_caps().global_mem >= (16ull << 30)) {
+                const size_t grp_b = std::max(xe2::act_grp_bytes(xe2::ActKind::Q8_0, T, HID),
+                                              xe2::act_grp_bytes(xe2::ActKind::Q8_K, T, HID));
+                d_cur_grp_q8 = dalloc<uint8_t>(grp_b);
+            }
         }
 
         // Pre-allocate split-K MLA workspace big enough for decode/verify so command_graph pointer never reallocates!
@@ -1359,37 +1378,6 @@ public:
             mla_write_kv(fz ? kva2 : F1, (const float*)tw(pa + ".kv_a_layernorm.weight"), cache, cslots, T, p0, swa ? ring : 0, (float)theta(il), c.rms_eps, tp);
         }
 
-        if (g.is_gguf) {
-            const std::string kb_nm = pa + ".attn_k_b.weight";
-            const int kb_fmt = ti(kb_nm).fmt;
-            const void* kb_w = tw(kb_nm);
-            if (T <= 16) {
-                PS _q(this, "mla_prep_q_gguf");
-                mla_prep_q_gguf(kb_fmt, kb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
-            } else {
-                PS _q(this, "mla_prep_q_xmx");
-                gguf_kern::dequant_gguf_kb_to_fp16(kb_fmt, kb_w, wk_tmp, NH);
-                mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
-            }
-        } else {
-            const std::string kvb_nm = pa + ".kv_b_proj.weight";
-            const int kvb_fmt = ti(kvb_nm).fmt;
-            const void* kvb_w = tw(kvb_nm);
-            if (T <= 16) {
-                PS _q(this, "mla_prep_q_sk");
-                mla_prep_q_sk(kvb_fmt, kvb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
-            } else {
-                PS _q(this, "mla_prep_q_xmx");
-                split_kvb(kvb_fmt, kvb_w, wk_tmp, wv_tmp, NH);
-                mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
-            }
-        }
-        if (!dp && !is_tree && vis && vis->needs_fix(p0, T)) {
-            if (kv_fmt == KV_FP16) vis->fixk(fz ? kva2 : F1, cache, T, p0, swa ? ring : 0, (float)theta(il));
-            else vis->fixk_bytes(fz ? kva2 : F1, reinterpret_cast<uint8_t*>(cache), T, p0, swa ? ring : 0,
-                                 mla_slot_bytes(kv_fmt), kv_fmt == KV_Q8_0 ? mla_v2::kMlaQ8RopeOffset : (16u * 18u), (float)theta(il));
-            vis->fixq(F2, qa_h, T, NH, p0, (float)theta(il));
-        }
         if (!swa && kv_resident_on) kv_mirror_sparse_(il, p0, dp, T);
 
         bool use_list = false;
@@ -1423,48 +1411,125 @@ public:
         a.cache_slots = cslots;
         a.tree = tp;
         if (use_list) { a.keys = keys; a.nkeys = nkeys; a.kmax = index_topk; }
-        if (kv_fmt != KV_FP16) {
-            if (!dp && kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
-                int sp_q8 = mla_v2::mla_q8_choose_splits(a);
-                if (g_mla_batch_invariant != 0 && a.M <= 8) {
-                    MlaAttnArgs a1 = a;
-                    a1.M = 1;
-                    sp_q8 = mla_v2::mla_q8_choose_splits(a1);
-                }
-                ensure_mla_ws(mla_v2::mla_q8_workspace_bytes(a.M, a.NH, sp_q8));
-            }
-            PS _q(this, "mla_attend_quant");
-            mla_attend_quant(kv_fmt, qa_h, reinterpret_cast<const uint8_t*>(cache), (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, mla_ws, mla_ws_bytes);
-        } else if (dp) {
-            mla_attend_dev(qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, g_TK, g_S, g_tps, mla_ws, mla_ws_bytes);
-        } else {
-            ensure_mla_ws(mla_workspace_bytes(a));
-            PS _q(this, "mla_attend");
-            mla_attend(qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, mla_ws, mla_ws_bytes);
-        }
-        if (!dp && tap) tap_dev("L" + std::to_string(il) + "_ctx", ctx_h, (size_t)T * NH * 512, 1);
-        if (g.is_gguf) {
+
+        // ARCH-21: Unabsorbed Multi-Query XMX Flash-MLA Prefill (2.13x fewer FLOPs, 16x KV reuse, 0 B spills @ GRF128!)
+        // Runs strictly AFTER idx_update/idx_select/linear_gate so F1, qa_h, wk_tmp(dq_buf), wv_tmp are 100% free
+        // and F2 holds q_b (packed into qa_h BEFORE F2 is reused for V).
+        bool unabs_done = false;
+        if (g.is_gguf && T >= 64 && !dp && !is_tree && !tap && !vis && xe2::esimd_enabled() &&
+            (kv_fmt == KV_Q8_0 || kv_fmt == KV_FP16) && (swa || !use_list)) {
+            const std::string kb_nm = pa + ".attn_k_b.weight";
             const std::string vb_nm = pa + ".attn_v_b.weight";
+            const int kb_fmt = ti(kb_nm).fmt;
             const int vb_fmt = ti(vb_nm).fmt;
+            const void* kb_w = tw(kb_nm);
             const void* vb_w = tw(vb_nm);
-            if (T <= 16) {
-                PS _q(this, "mla_vup_gguf");
-                mla_vup_gguf(vb_fmt, vb_w, ctx_h, F3, o_h, T, NH);
-            } else {
-                PS _q(this, "mla_vup_xmx");
-                gguf_kern::dequant_gguf_vb_to_fp16(vb_fmt, vb_w, wv_tmp, NH);
-                mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+            {
+                PS _q(this, "flash_mla_unabs_xe2");
+                if (kb_fmt == FMT_GGUF_BF16) {
+                    flash_mla::dequant_bf16_kb_xe2(Q(), reinterpret_cast<const uint16_t*>(kb_w), wk_tmp, NH);
+                } else {
+                    gguf_kern::dequant_gguf_kb_to_fp16(kb_fmt, kb_w, wk_tmp, NH);
+                }
+                if (vb_fmt == FMT_GGUF_BF16) {
+                    flash_mla::dequant_bf16_vb_xe2(Q(), reinterpret_cast<const uint16_t*>(vb_w), wv_tmp, NH);
+                } else {
+                    gguf_kern::dequant_gguf_vb_to_fp16(vb_fmt, vb_w, wv_tmp, NH);
+                }
+                const size_t qa_bytes = (size_t)Tc * 64u * 576u * sizeof(half);
+                const size_t f1_bytes = (size_t)Tc * 16384u * sizeof(float);
+                const size_t f2_bytes = (size_t)Tc * 16384u * sizeof(float);
+                unabs_done = flash_mla::run_unabsorbed_prefill_xe2(
+                    Q(), F2, cache, kv_fmt, wk_tmp, wv_tmp,
+                    (const float*)tw(pa + ".learnable_sink_param"), F3, o_h,
+                    qa_h, qa_bytes, F1, f1_bytes, F2, f2_bytes,
+                    a, (float)theta(il));
             }
-        } else {
-            const std::string kvb_nm = pa + ".kv_b_proj.weight";
-            const int kvb_fmt = ti(kvb_nm).fmt;
-            const void* kvb_w = tw(kvb_nm);
-            if (T <= 16) {
-                PS _q(this, "mla_vup_sk");
-                mla_vup_sk(kvb_fmt, kvb_w, ctx_h, F3, o_h, T, NH);
+        }
+
+        if (!unabs_done) {
+            if (g.is_gguf) {
+                const std::string kb_nm = pa + ".attn_k_b.weight";
+                const int kb_fmt = ti(kb_nm).fmt;
+                const void* kb_w = tw(kb_nm);
+                if (T <= 16) {
+                    PS _q(this, "mla_prep_q_gguf");
+                    mla_prep_q_gguf(kb_fmt, kb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
+                } else {
+                    PS _q(this, "mla_prep_q_xmx");
+                    if (kb_fmt == FMT_GGUF_BF16 && xe2::esimd_enabled()) {
+                        flash_mla::dequant_bf16_kb_xe2(Q(), reinterpret_cast<const uint16_t*>(kb_w), wk_tmp, NH);
+                    } else {
+                        gguf_kern::dequant_gguf_kb_to_fp16(kb_fmt, kb_w, wk_tmp, NH);
+                    }
+                    mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
+                }
             } else {
-                PS _q(this, "mla_vup_xmx");
-                mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+                const std::string kvb_nm = pa + ".kv_b_proj.weight";
+                const int kvb_fmt = ti(kvb_nm).fmt;
+                const void* kvb_w = tw(kvb_nm);
+                if (T <= 16) {
+                    PS _q(this, "mla_prep_q_sk");
+                    mla_prep_q_sk(kvb_fmt, kvb_w, F2, qa_h, T, NH, p0, dp, false, (float)theta(il), tp);
+                } else {
+                    PS _q(this, "mla_prep_q_xmx");
+                    split_kvb(kvb_fmt, kvb_w, wk_tmp, wv_tmp, NH);
+                    mla_prep_q(F2, wk_tmp, qa_h, T, NH, p0, (float)theta(il));
+                }
+            }
+            if (!dp && !is_tree && vis && vis->needs_fix(p0, T)) {
+                if (kv_fmt == KV_FP16) vis->fixk(fz ? kva2 : F1, cache, T, p0, swa ? ring : 0, (float)theta(il));
+                else vis->fixk_bytes(fz ? kva2 : F1, reinterpret_cast<uint8_t*>(cache), T, p0, swa ? ring : 0,
+                                     mla_slot_bytes(kv_fmt), kv_fmt == KV_Q8_0 ? mla_v2::kMlaQ8RopeOffset : (16u * 18u), (float)theta(il));
+                vis->fixq(F2, qa_h, T, NH, p0, (float)theta(il));
+            }
+            if (kv_fmt != KV_FP16) {
+                if (!dp && kv_fmt == KV_Q8_0 && xe2::esimd_enabled()) {
+                    int sp_q8 = mla_v2::mla_q8_choose_splits(a);
+                    if (g_mla_batch_invariant != 0 && a.M <= 8) {
+                        MlaAttnArgs a1 = a;
+                        a1.M = 1;
+                        sp_q8 = mla_v2::mla_q8_choose_splits(a1);
+                    }
+                    ensure_mla_ws(mla_v2::mla_q8_workspace_bytes(a.M, a.NH, sp_q8));
+                }
+                PS _q(this, "mla_attend_quant");
+                mla_attend_quant(kv_fmt, qa_h, reinterpret_cast<const uint8_t*>(cache), (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, mla_ws, mla_ws_bytes);
+            } else if (dp) {
+                mla_attend_dev(qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, dp, false, g_TK, g_S, g_tps, mla_ws, mla_ws_bytes);
+            } else {
+                ensure_mla_ws(mla_workspace_bytes(a));
+                PS _q(this, "mla_attend");
+                mla_attend(qa_h, cache, (const float*)tw(pa + ".learnable_sink_param"), ctx_h, a, mla_ws, mla_ws_bytes);
+            }
+            if (!dp && tap) tap_dev("L" + std::to_string(il) + "_ctx", ctx_h, (size_t)T * NH * 512, 1);
+            if (g.is_gguf) {
+                const std::string vb_nm = pa + ".attn_v_b.weight";
+                const int vb_fmt = ti(vb_nm).fmt;
+                const void* vb_w = tw(vb_nm);
+                if (T <= 16) {
+                    PS _q(this, "mla_vup_gguf");
+                    mla_vup_gguf(vb_fmt, vb_w, ctx_h, F3, o_h, T, NH);
+                } else {
+                    PS _q(this, "mla_vup_xmx");
+                    if (vb_fmt == FMT_GGUF_BF16 && xe2::esimd_enabled()) {
+                        flash_mla::dequant_bf16_vb_xe2(Q(), reinterpret_cast<const uint16_t*>(vb_w), wv_tmp, NH);
+                    } else {
+                        gguf_kern::dequant_gguf_vb_to_fp16(vb_fmt, vb_w, wv_tmp, NH);
+                    }
+                    mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+                }
+            } else {
+                const std::string kvb_nm = pa + ".kv_b_proj.weight";
+                const int kvb_fmt = ti(kvb_nm).fmt;
+                const void* kvb_w = tw(kvb_nm);
+                if (T <= 16) {
+                    PS _q(this, "mla_vup_sk");
+                    mla_vup_sk(kvb_fmt, kvb_w, ctx_h, F3, o_h, T, NH);
+                } else {
+                    PS _q(this, "mla_vup_xmx");
+                    mla_vup(ctx_h, wv_tmp, F3, o_h, T, NH);
+                }
             }
         }
         lin(pa + ".o_proj.weight", o_h, F1, T);
@@ -1515,7 +1580,11 @@ public:
         xe2::ActKind cur_ak = xe2::ActKind::Q8_0;
         const uint8_t* cur_act = nullptr;
         if (!fm && mlp_moe_can_prequant(il, T, cur_ak)) {
-            if (xe2::quantize_act_tokens_h(Q(), cur_ak, cur_h, d_cur_act_q8, T, HID)) cur_act = d_cur_act_q8;
+            if (T <= 8) {
+                if (xe2::quantize_act_tokens_h(Q(), cur_ak, cur_h, d_cur_act_q8, T, HID)) cur_act = d_cur_act_q8;
+            } else {
+                if (xe2::quantize_act_groups_h(Q(), cur_ak, cur_h, d_cur_grp_q8, T, HID)) cur_act = d_cur_grp_q8;
+            }
         }
         {
             PS _q(this, "router");
@@ -1555,7 +1624,9 @@ public:
             k_gemv_multi(mg_shd[il], T);
         } else {
             xe2::ActKind cur_ak = xe2::ActKind::Q8_0;
-            const uint8_t* cur_act = mlp_moe_can_prequant(il, T, cur_ak) ? d_cur_act_q8 : nullptr;
+            const uint8_t* cur_act = mlp_moe_can_prequant(il, T, cur_ak)
+                                         ? (T <= 8 ? d_cur_act_q8 : d_cur_grp_q8)
+                                         : nullptr;
             lin_prequant(pm + ".shared_experts.gate_proj.weight", cur_h, cur_act, cur_ak, HID, F1, T);
             lin_prequant(pm + ".shared_experts.up_proj.weight", cur_h, cur_act, cur_ak, HID, F3, T);
             { PS _q(this, "swiglu"); swiglu_h(F1, F3, H1, nz); }
@@ -2069,22 +2140,74 @@ public:
             return true;
         }
 
+        // Cancel any speculative chunk-0 Engram prefetch from sy_main so Layer-Major owns Engram I/O cleanly!
+        for (int s = 0; s < 3; ++s) {
+            if (ep[s].fut.valid()) {
+                if (gguf_engram_ready) gguf_eng.cancel_all();
+                ep[s].fut.wait();
+                ep[s].pending = false;
+            }
+        }
+
+        // Direct Pinned Host USM (`sycl::malloc_host`) for `sc_x` & `sc_shared` when safe within OS pin ceiling:
+        // eliminates 100% of single-threaded host bounce memcpy and enables direct PCIe Gen5 DMA (~50+ GB/s)!
+        const size_t sc_x_elems = (size_t)N_sc_cap * NHC * HID;
+        const size_t sc_sh_elems = (size_t)N_sc_cap * HID;
+        const size_t sc_pin_bytes = (sc_x_elems + sc_sh_elems) * sizeof(float);
+        const size_t max_pin_cap = std::min<size_t>(2200ull << 20, avail_ram / 3u);
+        float* sc_x_pin = nullptr;
+        float* sc_sh_pin = nullptr;
+        std::vector<float> sc_x_vec, sc_sh_vec, sc_post, sc_w;
+        std::vector<int32_t> sc_idx;
+        if (sc_pin_bytes <= max_pin_cap) {
+            sc_x_pin = sycl::malloc_host<float>(sc_x_elems, Q());
+            if (sc_x_pin) sc_sh_pin = sycl::malloc_host<float>(sc_sh_elems, Q());
+            if (sc_x_pin && !sc_sh_pin) { sycl::free(sc_x_pin, Q()); sc_x_pin = nullptr; }
+        }
+        const bool use_pinned_sc = (sc_x_pin != nullptr && sc_sh_pin != nullptr);
+        layer_major_pinned_usm = use_pinned_sc ? 1 : 0;
+
         constexpr size_t kBounceBytes = 16ull << 20;
         uint8_t* h_bounce[2] = {nullptr, nullptr};
-        h_bounce[0] = sycl::malloc_host<uint8_t>(kBounceBytes, Q());
-        if (h_bounce[0]) h_bounce[1] = sycl::malloc_host<uint8_t>(kBounceBytes, Q());
-        if (!h_bounce[1] && h_bounce[0]) { sycl::free(h_bounce[0], Q()); h_bounce[0] = nullptr; }
+        if (!use_pinned_sc) {
+            h_bounce[0] = sycl::malloc_host<uint8_t>(kBounceBytes, Q());
+            if (h_bounce[0]) h_bounce[1] = sycl::malloc_host<uint8_t>(kBounceBytes, Q());
+            if (!h_bounce[1] && h_bounce[0]) { sycl::free(h_bounce[0], Q()); h_bounce[0] = nullptr; }
+        }
 
         auto free_sc_gpu = [&]() {
+            if (gguf_exp) gguf_exp->clear_layer_prefetch();
             wait();
             if (xq_tok_sc) { sycl::free(xq_tok_sc, Q()); xq_tok_sc = nullptr; }
             if (dx_tok_sc) { sycl::free(dx_tok_sc, Q()); dx_tok_sc = nullptr; }
             if (zout_sc_dev) { sycl::free(zout_sc_dev, Q()); zout_sc_dev = nullptr; }
+            if (sc_x_pin) { sycl::free(sc_x_pin, Q()); sc_x_pin = nullptr; }
+            if (sc_sh_pin) { sycl::free(sc_sh_pin, Q()); sc_sh_pin = nullptr; }
             if (h_bounce[0]) { sycl::free(h_bounce[0], Q()); h_bounce[0] = nullptr; }
             if (h_bounce[1]) { sycl::free(h_bounce[1], Q()); h_bounce[1] = nullptr; }
         };
 
+        try {
+            if (!use_pinned_sc) {
+                sc_x_vec.resize(sc_x_elems);
+                sc_sh_vec.resize(sc_sh_elems);
+            }
+            sc_post.resize((size_t)N_sc_cap * 4u);
+            sc_idx.resize((size_t)N_sc_cap * 16u);
+            sc_w.resize((size_t)N_sc_cap * 16u);
+        } catch (...) {
+            free_sc_gpu();
+            err = "layer-major host allocation failed";
+            return false;
+        }
+        float* sc_x_ptr = use_pinned_sc ? sc_x_pin : sc_x_vec.data();
+        float* sc_sh_ptr = use_pinned_sc ? sc_sh_pin : sc_sh_vec.data();
+
         auto fast_h2d = [&](void* dev, const void* host, size_t bytes) {
+            if (use_pinned_sc) {
+                Q().memcpy(dev, host, bytes);
+                return;
+            }
             if (!h_bounce[0] || bytes < (4ull << 20)) {
                 h2d(dev, host, bytes);
                 return;
@@ -2107,6 +2230,10 @@ public:
         };
 
         auto fast_d2h = [&](void* host, const void* dev, size_t bytes) {
+            if (use_pinned_sc) {
+                Q().memcpy(host, dev, bytes);
+                return;
+            }
             if (!h_bounce[0] || bytes < (4ull << 20)) {
                 d2h(host, dev, bytes);
                 wait();
@@ -2141,27 +2268,79 @@ public:
             }
         };
 
-        std::vector<float> sc_x, sc_shared, sc_post, sc_w;
-        std::vector<int32_t> sc_idx;
-        try {
-            sc_x.resize((size_t)N_sc_cap * NHC * HID);
-            sc_shared.resize((size_t)N_sc_cap * HID);
-            sc_post.resize((size_t)N_sc_cap * 4u);
-            sc_idx.resize((size_t)N_sc_cap * 16u);
-            sc_w.resize((size_t)N_sc_cap * 16u);
-        } catch (...) {
-            free_sc_gpu();
-            err = "layer-major host allocation failed";
-            return false;
-        }
+        // Async background Engram prefetcher for Layer-Major modules 0..3 (layers 1, 11, 21, 31):
+        // overlaps NVMe QD=64 Engram reads under Layer 0 and Layers 2..10, 12..20, 22..30!
+        struct ScEngramAsync {
+            int mo = -1;
+            int sc_p0 = 0;
+            int N_sc = 0;
+            std::vector<uint8_t> raw;
+            std::vector<uint8_t> valid;
+            bool ok = true;
+            std::string err;
+            std::future<void> fut;
+            void wait_done() {
+                if (fut.valid()) fut.wait();
+            }
+        } sc_eng;
+
+        auto launch_sc_engram = [&](int next_mo, int cur_sc_p0, int cur_N_sc, const EngramCarry& carry_snap) {
+            if (!engram_ready || next_mo < 0 || next_mo >= 4) return;
+            sc_eng.wait_done();
+            sc_eng.mo = next_mo;
+            sc_eng.sc_p0 = cur_sc_p0;
+            sc_eng.N_sc = cur_N_sc;
+            sc_eng.ok = true;
+            sc_eng.err.clear();
+            sc_eng.fut = std::async(std::launch::async, [this, &sc_eng, tok_all, next_mo, cur_sc_p0, cur_N_sc, carry_snap]() {
+                std::vector<uint64_t> ids((size_t)cur_N_sc * 16u);
+                sc_eng.valid.resize((size_t)cur_N_sc * 16u);
+                sc_eng.raw.resize((size_t)cur_N_sc * 16u * engram_row_bytes_);
+                std::string lerr;
+                if (gguf_engram_ready) {
+                    const uint64_t gen_snap = gguf_eng.current_gen();
+                    engram_hash_gguf(gguf_eng.meta(), next_mo, tok_all, cur_sc_p0, cur_N_sc, &carry_snap, ids.data(), sc_eng.valid.data());
+                    if (vis) vis->mask_engram(sc_eng.valid.data(), cur_sc_p0, cur_N_sc);
+                    if (!gguf_eng.fetch_rows(ids.data(), ids.size(), sc_eng.raw.data(), lerr, gen_snap)) {
+                        sc_eng.ok = false;
+                        sc_eng.err = lerr;
+                    }
+                } else {
+                    hy4::engram_hash(emeta, next_mo, tok_all, cur_sc_p0, cur_sc_p0 + cur_N_sc, ids.data(), sc_eng.valid.data());
+                    if (vis) vis->mask_engram(sc_eng.valid.data(), cur_sc_p0, cur_N_sc);
+                    if (!eio.fetch_raw(ids.data(), ids.size(), sc_eng.raw.data(), lerr)) {
+                        sc_eng.ok = false;
+                        sc_eng.err = lerr;
+                    }
+                }
+            });
+        };
+
+        auto upload_sc_engram_sub = [&](int mo, int s_off, int T_s, int p_s, const EngramCarry& carry_snap) -> bool {
+            if (!engram_ready || mo < 0 || mo >= 4) return true;
+            if (sc_eng.mo == mo) {
+                const double tw0 = now_s();
+                sc_eng.wait_done();
+                t_engram_wait += now_s() - tw0;
+                if (!sc_eng.ok) {
+                    err = sc_eng.err;
+                    return false;
+                }
+                const size_t rb = engram_row_bytes_;
+                Q().memcpy(d_eraw[mo], sc_eng.raw.data() + (size_t)s_off * 16u * rb, (size_t)T_s * 16u * rb);
+                Q().memcpy(d_evalid[mo], sc_eng.valid.data() + (size_t)s_off * 16u, (size_t)T_s * 16u);
+                return true;
+            }
+            return engram_prep_single_layer(mo, tok_all, p_s, T_s, &carry_snap, err);
+        };
 
         last_superchunk_S = S;
-        fprintf(stderr, "[layer-major] active: S=%d (%d tok/superchunk, %.2f GiB host FP32, %.0f MiB transient GPU, %.1fx less SSD/PCIe MoE I/O, fused_CA=1 pin_bounce=%d)\n",
+        fprintf(stderr, "[layer-major] active: S=%d (%d tok/superchunk, %.2f GiB host FP32, %.0f MiB transient GPU, %.1fx less SSD/PCIe MoE I/O, fused_CA=1 pinned_usm=%d pin_bounce=%d async_eng=1 l_next_ce=1)\n",
                 S, N_sc_cap,
-                (sc_x.size() * 4.0 + sc_shared.size() * 4.0 + sc_post.size() * 4.0 + sc_idx.size() * 4.0 + sc_w.size() * 4.0) / 1073741824.0,
+                (sc_x_elems * 4.0 + sc_sh_elems * 4.0 + sc_post.size() * 4.0 + sc_idx.size() * 4.0 + sc_w.size() * 4.0) / 1073741824.0,
                 ((size_t)N_sc_cap * (1536u + 48u * 4u + 1536u * 4u)) / 1048576.0,
                 (double)needed_sc / (double)std::max(1, (N_rem + N_sc_cap - 1) / N_sc_cap),
-                h_bounce[0] ? 1 : 0);
+                use_pinned_sc ? 1 : 0, h_bounce[0] ? 1 : 0);
 
         int sc_p0 = start;
         while (sc_p0 < T0) {
@@ -2171,9 +2350,15 @@ public:
             const EngramCarry carry_sc = gguf_engram_ready ? gguf_eng.save_carry() : EngramCarry{};
             ++layer_major_superchunks;
 
-            // Fused Step 0 + Layer 1 Sub-pass A: keeps `x` on GPU across Layer 0 -> Layer 1 (saves 2x sc_x copies!)
+            // Start async Engram prefetch for module 0 (Layer 1) BEFORE Layer 0 begins!
             const int mo0 = engram_mod_of(0);
             const int mo1 = (c.n_layers > 1) ? engram_mod_of(1) : -1;
+            if (engram_ready) {
+                if (mo0 >= 0) launch_sc_engram(mo0, sc_p0, N_sc, carry_sc);
+                else if (mo1 >= 0) launch_sc_engram(mo1, sc_p0, N_sc, carry_sc);
+            }
+
+            // Fused Step 0 + Layer 1 Sub-pass A: keeps `x` on GPU across Layer 0 -> Layer 1 (saves 2x sc_x copies!)
             for (int s = 0; s < nsub; ++s) {
                 const int p_s = sc_p0 + s * Tc;
                 const int T_s = std::min(Tc, N_sc - s * Tc);
@@ -2181,14 +2366,14 @@ public:
                 h2d(d_ids, tok_all + p_s, (size_t)T_s * 4u);
                 embed_hc_dispatch(d_ids, x, T_s);
                 if (mo0 >= 0 && engram_ready) {
-                    if (!engram_prep_single_layer(mo0, tok_all, p_s, T_s, &carry_sc, err)) { free_sc_gpu(); return false; }
+                    if (!upload_sc_engram_sub(mo0, s * Tc, T_s, p_s, carry_sc)) { sc_eng.wait_done(); free_sc_gpu(); return false; }
                     engram_layer(mo0, 0, T_s);
                 }
                 attention_layer(0, p_s, T_s);
                 mlp_dense0(T_s);
                 if (c.n_layers > 1) {
                     if (mo1 >= 0 && engram_ready) {
-                        if (!engram_prep_single_layer(mo1, tok_all, p_s, T_s, &carry_sc, err)) { free_sc_gpu(); return false; }
+                        if (!upload_sc_engram_sub(mo1, s * Tc, T_s, p_s, carry_sc)) { sc_eng.wait_done(); free_sc_gpu(); return false; }
                         engram_layer(mo1, 1, T_s);
                     }
                     attention_layer(1, p_s, T_s);
@@ -2200,11 +2385,18 @@ public:
                     d2h(sc_post.data() + (size_t)s * Tc * 4u, post, (size_t)T_s * 4u * 4u);
                     d2h(sc_idx.data() + (size_t)s * Tc * 16u, moe_idx, (size_t)T_s * 16u * 4u);
                     d2h(sc_w.data() + (size_t)s * Tc * 16u, moe_w, (size_t)T_s * 16u * 4u);
-                    fast_d2h(sc_shared.data() + (size_t)s * Tc * HID, F3, (size_t)T_s * HID * 4u);
-                    fast_d2h(sc_x.data() + (size_t)s * Tc * NHC * HID, x, (size_t)T_s * NHC * HID * 4u);
+                    fast_d2h(sc_sh_ptr + (size_t)s * Tc * HID, F3, (size_t)T_s * HID * 4u);
+                    fast_d2h(sc_x_ptr + (size_t)s * Tc * NHC * HID, x, (size_t)T_s * NHC * HID * 4u);
+                    // WDDM TDR safety flush on large superchunks (0.03 ms/subchunk -> 100% immune to >2s batch timeout!)
+                    if (use_pinned_sc) wait();
                 } else if (s + 1 == nsub) {
                     last_T_out = T_s;
                 }
+            }
+            if (use_pinned_sc) wait();
+            // After Layer 1 Engram (`mo=0`) completes, overlap `mo=1` (Layer 11) under Layers 2..10!
+            if (engram_ready && mo1 >= 0 && mo1 + 1 < 4) {
+                launch_sc_engram(mo1 + 1, sc_p0, N_sc, carry_sc);
             }
 
             // Step 1: MoE Layers il = 1..41 — Sub-pass B(il) + Fused Sub-pass C(il) & Sub-pass A(il+1) (2x less sc_x traffic!)
@@ -2216,6 +2408,7 @@ public:
                     const double tc = now_s();
                     if (!gguf_exp->run_layer_superchunk(il - 1, N_sc, xq_tok_sc, dx_tok_sc,
                                                         sc_idx.data(), sc_w.data(), zout_sc_dev)) {
+                        sc_eng.wait_done();
                         free_sc_gpu();
                         err = "layer-major MoE superchunk sweep failed at layer " + std::to_string(il);
                         return false;
@@ -2223,15 +2416,20 @@ public:
                     t_cpu_exp += now_s() - tc;
                 }
 
-                // Fused Sub-pass C(il) + Sub-pass A(il + 1): keeps updated `x` on GPU across the layer boundary!
+                // Overlap Layer `il+1` cold-expert H2D on L0 V2 Copy Engine (`57.1 GB/s`) under Sub-pass C(il) + Sub-pass A(il+1)!
                 const bool has_next = (il + 1 < c.n_layers);
+                if (has_next) {
+                    gguf_exp->prefetch_layer_cold_async(il);
+                }
+
+                // Fused Sub-pass C(il) + Sub-pass A(il + 1): keeps updated `x` on GPU across the layer boundary!
                 const int mo_next = has_next ? engram_mod_of(il + 1) : -1;
                 for (int s = 0; s < nsub; ++s) {
                     const int p_s = sc_p0 + s * Tc;
                     const int T_s = std::min(Tc, N_sc - s * Tc);
-                    fast_h2d(x, sc_x.data() + (size_t)s * Tc * NHC * HID, (size_t)T_s * NHC * HID * 4u);
+                    fast_h2d(x, sc_x_ptr + (size_t)s * Tc * NHC * HID, (size_t)T_s * NHC * HID * 4u);
                     h2d(post, sc_post.data() + (size_t)s * Tc * 4u, (size_t)T_s * 4u * 4u);
-                    fast_h2d(F3, sc_shared.data() + (size_t)s * Tc * HID, (size_t)T_s * HID * 4u);
+                    fast_h2d(F3, sc_sh_ptr + (size_t)s * Tc * HID, (size_t)T_s * HID * 4u);
                     const float* zout_s = zout_sc_dev + (size_t)s * Tc * 1536u;
                     f2h(zout_s, z_h, (size_t)T_s * 1536u);
                     lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T_s);
@@ -2239,7 +2437,7 @@ public:
                     if (has_next) {
                         cur_p0 = p_s;
                         if (mo_next >= 0 && engram_ready) {
-                            if (!engram_prep_single_layer(mo_next, tok_all, p_s, T_s, &carry_sc, err)) { free_sc_gpu(); return false; }
+                            if (!upload_sc_engram_sub(mo_next, s * Tc, T_s, p_s, carry_sc)) { sc_eng.wait_done(); free_sc_gpu(); return false; }
                             engram_layer(mo_next, il + 1, T_s);
                         }
                         attention_layer(il + 1, p_s, T_s);
@@ -2251,15 +2449,23 @@ public:
                         d2h(sc_post.data() + (size_t)s * Tc * 4u, post, (size_t)T_s * 4u * 4u);
                         d2h(sc_idx.data() + (size_t)s * Tc * 16u, moe_idx, (size_t)T_s * 16u * 4u);
                         d2h(sc_w.data() + (size_t)s * Tc * 16u, moe_w, (size_t)T_s * 16u * 4u);
-                        fast_d2h(sc_shared.data() + (size_t)s * Tc * HID, F3, (size_t)T_s * HID * 4u);
-                        fast_d2h(sc_x.data() + (size_t)s * Tc * NHC * HID, x, (size_t)T_s * NHC * HID * 4u);
+                        fast_d2h(sc_sh_ptr + (size_t)s * Tc * HID, F3, (size_t)T_s * HID * 4u);
+                        fast_d2h(sc_x_ptr + (size_t)s * Tc * NHC * HID, x, (size_t)T_s * NHC * HID * 4u);
+                        if (use_pinned_sc) wait();
                     } else if (s + 1 == nsub) {
                         // Last layer, last sub-chunk: leave `x` directly on GPU for `head(T_s, ...)`!
                         last_T_out = T_s;
                     }
                 }
+                if (has_next) {
+                    if (use_pinned_sc) wait();
+                    if (engram_ready && mo_next >= 0 && mo_next + 1 < 4) {
+                        launch_sc_engram(mo_next + 1, sc_p0, N_sc, carry_sc);
+                    }
+                }
             }
 
+            sc_eng.wait_done();
             sc_p0 += N_sc;
             if (gguf_engram_ready) gguf_eng.advance_carry(tok_all, sc_p0);
             wait();
@@ -2269,6 +2475,7 @@ public:
             }
         }
 
+        sc_eng.wait_done();
         free_sc_gpu();
         if (gguf_exp && gguf_exp->active()) gguf_exp->seed_prefill_heat();
         return true;
@@ -2544,6 +2751,56 @@ inline void print_hy4_v3_dispatch_stats(const Runner& r) {
         (unsigned long long)dt.split_kv_engaged_rounds,
         (unsigned long long)dt.platt_think_updates,
         (unsigned long long)dt.platt_answer_updates);
+    std::fflush(stderr);
+}
+
+// ARCH-21 (B70 SYCL Prefill Turbo) Zero-Env Startup Feature Telemetry & Kernel Dispatch Proof (Rule 2.2)
+inline void print_hy4_pp_turbo_active_features(const SyModel& g, const Runner& r) {
+    const auto& sp = sku_profile();
+    const bool xe2_on = xe2::esimd_enabled();
+    const bool gexp_on = (r.gguf_exp && r.gguf_exp->active());
+    std::fprintf(stderr,
+        "HY4_FLASH_PP_TURBO_ACTIVE_FEATURES backend=sycl sku=%s arch_tag=%s vram_gib=%.2f "
+        "b25_swiz64x128=%d f32_esimd_gemm=%d unabs_flash_mla=%d mla_q8_pf_fast=%d "
+        "engram_qd64=%d layer_major_max_sc=%d l_next_ce_prefetch=%d pf_prequant_reuse=%d\n",
+        sp.sku_name, sp.arch_tag, dev_caps().global_mem / 1073741824.0,
+        (g.is_gguf && xe2_on) ? 1 : 0,
+        xe2_on ? 1 : 0,
+        (g.is_gguf && xe2_on) ? 1 : 0,
+        (r.kv_fmt == KV_Q8_0 && xe2_on) ? 1 : 0,
+        r.gguf_engram_ready ? 1 : 0,
+        sp.max_superchunk_tokens,
+        (gexp_on && r.gguf_exp->all_layers_raw_v2() && !r.gguf_exp->has_peers()) ? 1 : 0,
+        (r.d_cur_grp_q8 != nullptr) ? 1 : 0);
+    std::fflush(stderr);
+}
+
+inline void print_hy4_pp_turbo_dispatch_stats(const Runner& r) {
+    const auto ds = xe2::get_dispatch_stats();
+    const auto fm = flash_mla::get_flash_mla_stats();
+    const auto ml = mla_v2::get_mla_v2_stats();
+    GgufExpertStats gs{};
+    if (r.gguf_exp && r.gguf_exp->active()) gs = r.gguf_exp->stats();
+    const uint64_t eng_qd64 = r.gguf_engram_ready ? r.gguf_eng.stats().qd64_batches : 0ull;
+    std::fprintf(stderr,
+        "HY4_FLASH_PP_TURBO_DISPATCH_STATS swiz64x128_q8=%llu swiz64x128_q4=%llu "
+        "f32_esimd_gemm=%llu unabs_flash_mla=%llu unabs_swa=%llu unabs_causal=%llu unabs_kv_gemm=%llu "
+        "mla_q8_pf_fast=%llu engram_qd64_batches=%llu l_next_ce_prefetch=%llu l_next_ce_prefetch_exps=%llu "
+        "layer_major_S=%d layer_major_pinned_usm=%d pf_prequant_reuse=%llu\n",
+        (unsigned long long)ds.swiz64x128_q8,
+        (unsigned long long)ds.swiz64x128_q4,
+        (unsigned long long)ds.f32_esimd_gemm,
+        (unsigned long long)fm.unabs_calls,
+        (unsigned long long)fm.unabs_swa_calls,
+        (unsigned long long)fm.unabs_causal_calls,
+        (unsigned long long)fm.kv_gemm_calls,
+        (unsigned long long)ml.mla_q8_pf_fast_launches,
+        (unsigned long long)eng_qd64,
+        (unsigned long long)gs.l_next_ce_prefetch,
+        (unsigned long long)gs.l_next_ce_prefetch_experts,
+        r.last_superchunk_S,
+        r.layer_major_pinned_usm,
+        (unsigned long long)r.pf_prequant_reuse_hits);
     std::fflush(stderr);
 }
 

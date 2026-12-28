@@ -543,11 +543,16 @@ int main(int argc, char** argv) {
         print_hy4_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0);
         print_hy4_v2_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0);
         print_hy4_v3_active_features(g, r, spec_mode ? (df.is_v21 ? "dfly2.1" : "dfly2") : "off", spec_mode ? scfg.K : 0, false);
+        print_hy4_pp_turbo_active_features(g, r);
         (void)warm;
         if (load_only) return 0;
-        // Start Chunk 0 Engram NVMe fetch upfront so it overlaps with GpuExperts setup AND Layer 0!
+        // Start Chunk 0 Engram NVMe fetch upfront when using chunk-major prefill (Layer-Major runs its own async Engram loader!)
         tok.reserve(max_ctx + 8);
-        r.prefetch_engram(tok.data(), 0, std::min(r.Tc, T0));
+        const bool will_layer_major = (T0 > r.Tc && g.is_gguf && gexp.active() && gexp.all_layers_raw_v2() &&
+                                       !gexp.has_peers() && !r.dump && !r.tap && r.force_route_dir.empty() && r.vis == nullptr);
+        if (!will_layer_major) {
+            r.prefetch_engram(tok.data(), 0, std::min(r.Tc, T0));
+        }
         GpuExperts gxe;
         if (!g.is_gguf && gx_mb > 0 && T0 >= gx_min_t) {
             std::string gerr;
@@ -888,6 +893,7 @@ int main(int argc, char** argv) {
         print_hy4_dispatch_stats(r);
         print_hy4_v2_dispatch_stats(r);
         print_hy4_v3_dispatch_stats(r);
+        print_hy4_pp_turbo_dispatch_stats(r);
     } catch (const sycl::exception& e) {
         fprintf(stderr, "SYCL exception: %s\n", e.what());
         return 4;

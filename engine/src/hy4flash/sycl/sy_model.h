@@ -125,9 +125,18 @@ struct SyModel {
         for (auto& x : th) x.join();
     }
 
-    // Strict PR #50903 exclusion check: NEVER quantize lm_head, token_embd, router gate/bias, hc_*, sinks, key_compressor, or Engram scalar/vector norms!
+    // Strict PR #50903 + ARCH-21 selective precision guard:
+    // Keep sensitive projections (lm_head, token_embd, blk.0, q_a, indexer.*, attn_k_b/v_b, router gate/bias,
+    // hc_*, sinks, Engram scalar/vector norms) in exact BF16/FP16/FP32 -> Golden-36 KLD <= 0.005,
+    // while routing large non-sensitive dense matrices (attn_gate, o_proj, shexp, q_b, kv_a, routed_down/up)
+    // onto 64x128 PANEL_N=8 INT8 XMX DPAS!
     static bool is_trunk_q8_excluded(const std::string& cname) {
         if (cname == "lm_head.weight" || cname == "model.embed_tokens.weight") return true;
+        if (cname.rfind("model.layers.0.", 0) == 0) return true;
+        if (cname.find(".q_a_proj.") != std::string::npos) return true;
+        if (cname.find(".compressed_indexer.") != std::string::npos) return true;
+        if (cname.find(".attn_k_b.") != std::string::npos) return true;
+        if (cname.find(".attn_v_b.") != std::string::npos) return true;
         if (cname.find(".gate.weight") != std::string::npos) return true;
         if (cname.find("e_score_correction_bias") != std::string::npos) return true;
         if (cname.find("hc_") != std::string::npos) return true;

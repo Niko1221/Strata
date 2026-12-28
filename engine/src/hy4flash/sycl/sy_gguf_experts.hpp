@@ -35,6 +35,8 @@ struct GgufExpertStats {
     uint64_t ce_waves = 0;
     uint64_t ce_ring_slots_submitted = 0;
     uint64_t ce_bytes_transferred = 0;
+    uint64_t l_next_ce_prefetch = 0;
+    uint64_t l_next_ce_prefetch_experts = 0;
     uint64_t gpu_resident_dec_layers = 0;
     uint64_t async_promo_queued = 0;
     uint64_t async_promo_landed = 0;
@@ -125,6 +127,10 @@ public:
                               const int8_t* xq_tok_dev, const float* dx_tok_dev,
                               const int32_t* idx_host, const float* w_host,
                               float* zout_sc_dev);
+
+    // Async L0 V2 Copy Engine prefetch of Layer `next_moe_layer` cold experts overlapping Layer `L`->`L+1` dense attention.
+    void prefetch_layer_cold_async(int next_moe_layer);
+    void clear_layer_prefetch();
 
     // Execute one MoE layer (moe_layer in 0..40 -> model layer 1..41).
     // For decode/verify (T <= 16): runs GPU VRAM hits & CPU misses concurrently and sums into zout_dev!

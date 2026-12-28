@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <numeric>
 #include <thread>
@@ -709,7 +710,39 @@ struct SyGgufExperts::Impl {
     CpuPool pool;
     GgufExpertStats st;
 
+    // Async Layer L+1 cold-expert Copy Engine prefetch state (overlaps cold H2D under Layer L->L+1 dense attention!)
+    struct LayerColdPrefetch {
+        int layer = -1;
+        std::vector<int> exp_ids;
+        std::vector<int> ring_slots;
+        std::vector<int> exp_to_slot;  // [NE] -> ring_slot or -1
+        uint64_t ram_exps = 0;
+        uint64_t ssd_exps = 0;
+        uint64_t ssd_bytes = 0;
+        std::future<void> fut;
+        bool active = false;
+    };
+    LayerColdPrefetch next_pf;
+
+    void cancel_or_drain_layer_prefetch() {
+        if (!next_pf.active) return;
+        if (next_pf.fut.valid()) {
+            try { next_pf.fut.wait(); } catch (...) {}
+        }
+        if (!next_pf.ring_slots.empty() && stream_ring.active()) {
+            sycl::event ev = Q().ext_oneapi_submit_barrier();
+            stream_ring.mark_wave_consumed(next_pf.ring_slots.data(),
+                                           static_cast<int>(next_pf.ring_slots.size()), ev);
+        }
+        next_pf.active = false;
+        next_pf.layer = -1;
+        next_pf.exp_ids.clear();
+        next_pf.ring_slots.clear();
+        next_pf.exp_to_slot.clear();
+    }
+
     ~Impl() {
+        cancel_or_drain_layer_prefetch();
         for (auto& pp : pending_promos) {
             try { pp.ev_copy.wait(); } catch (...) {}
         }
@@ -972,10 +1005,22 @@ struct SyGgufExperts::Impl {
         const auto& d = layers[moe_layer];
         const int D = d.dim, F = d.ff;
         const size_t nz = static_cast<size_t>(N_tok) * D;
-        constexpr int kMaxWavePairs = 16384;
+        const bool is_mixed = (d.gate_fmt != d.up_fmt);
+        const int kMaxWavePairs = (!is_mixed && dev_caps().global_mem >= (24ull << 30)) ? 24576 : 16384;
 
-        std::vector<int> vram_exps, miss_exps;
+        // If a different layer was prefetched, release its ring slots cleanly.
+        if (next_pf.active && next_pf.layer != moe_layer) {
+            cancel_or_drain_layer_prefetch();
+        }
+        // Check if Layer `moe_layer` cold experts were prefetched asynchronously during Sub-pass C+A!
+        const bool have_pf = (next_pf.active && next_pf.layer == moe_layer);
+        if (have_pf && next_pf.fut.valid()) {
+            next_pf.fut.wait();
+        }
+
+        std::vector<int> vram_exps, pf_exps, miss_exps;
         vram_exps.reserve(csr.active_experts.size());
+        pf_exps.reserve(have_pf ? next_pf.exp_ids.size() : 0u);
         miss_exps.reserve(csr.active_experts.size());
         for (int e : csr.active_experts) {
             const size_t key = static_cast<size_t>(moe_layer) * NE + e;
@@ -989,12 +1034,24 @@ struct SyGgufExperts::Impl {
                 slots[si].last_use = step_clock;
                 vram_exps.push_back(e);
                 st.vram_hits += static_cast<uint64_t>(ntok_e);
+            } else if (have_pf && e < static_cast<int>(next_pf.exp_to_slot.size()) && next_pf.exp_to_slot[e] >= 0) {
+                pf_exps.push_back(e);
+                const auto& rl = ram_map[key];
+                if (rl.gate && !rl.is_packed) st.cpu_ram_hits += static_cast<uint64_t>(ntok_e);
+                else st.cpu_ssd_hits += static_cast<uint64_t>(ntok_e);
             } else {
                 miss_exps.push_back(e);
             }
         }
+        if (have_pf) {
+            st.ssd_bytes += static_cast<double>(next_pf.ssd_bytes);
+            if (!pf_exps.empty()) {
+                ++st.l_next_ce_prefetch;
+                st.l_next_ce_prefetch_experts += static_cast<uint64_t>(pf_exps.size());
+            }
+        }
 
-        ensure_v2_pf_meta(N_tok, kMaxWavePairs, D);
+        ensure_v2_pf_meta(N_tok, std::min(kMaxWavePairs, std::max(2048, csr.total_pairs)), D);
         bool zout_inited = false;
         int meta_slot = 0;
 
@@ -1088,11 +1145,66 @@ struct SyGgufExperts::Impl {
             }
         }
 
+        // Pass 1b: Consume Layer L cold experts ALREADY DMA'd into stream_ring during Sub-pass C+A (ZERO CPU/H2D wait!)
+        if (have_pf) {
+            const size_t eg = layer_pg[moe_layer];
+            const size_t eu = layer_pu[moe_layer];
+            if (!pf_exps.empty()) {
+                std::vector<int> used_pf_slots;
+                used_pf_slots.reserve(pf_exps.size());
+                for (int e : pf_exps) used_pf_slots.push_back(next_pf.exp_to_slot[e]);
+                stream_ring.barrier_compute_for_wave(Q(), used_pf_slots.data(), static_cast<int>(used_pf_slots.size()));
+
+                std::vector<xe2_v2::RawMoeItem> w_items;
+                std::vector<std::pair<int, int>> w_ranges;
+                int p_acc = 0;
+                for (int e : pf_exps) {
+                    const int rslot = next_pf.exp_to_slot[e];
+                    const uint8_t* base = stream_ring.slot(rslot).dev_ptr;
+                    int off = csr.offsets[e];
+                    int rem = csr.offsets[e + 1] - off;
+                    while (rem > 0) {
+                        if (p_acc > 0 && p_acc + std::min(rem, kMaxWavePairs) > kMaxWavePairs) {
+                            if (!dispatch_subwave(w_items, w_ranges)) return false;
+                            w_items.clear();
+                            w_ranges.clear();
+                            p_acc = 0;
+                        }
+                        const int take = std::min(rem, kMaxWavePairs - p_acc);
+                        xe2_v2::RawMoeItem it{};
+                        it.gate = base;
+                        it.up = base + eg;
+                        it.down = base + eg + eu;
+                        w_items.push_back(it);
+                        w_ranges.emplace_back(off, take);
+                        p_acc += take;
+                        off += take;
+                        rem -= take;
+                    }
+                }
+                if (!w_items.empty()) {
+                    if (!dispatch_subwave(w_items, w_ranges)) return false;
+                }
+                ++st.ce_waves;
+            }
+            sycl::event ev_pf_done = Q().ext_oneapi_submit_barrier();
+            if (!next_pf.ring_slots.empty()) {
+                stream_ring.mark_wave_consumed(next_pf.ring_slots.data(),
+                                               static_cast<int>(next_pf.ring_slots.size()), ev_pf_done);
+            }
+            next_pf.active = false;
+            next_pf.layer = -1;
+            next_pf.exp_ids.clear();
+            next_pf.ring_slots.clear();
+            next_pf.exp_to_slot.clear();
+        }
+
         // Pass 2: RAM & SSD miss experts streamed via Level Zero V2 Hardware Copy Engine + ExpertStreamRing!
+        // Uses granular 8-expert mini-batches inside each wave so L0 CE (57.1 GB/s) begins DMA'ing immediately
+        // while CPU threads / SSD stage the next 8 experts, overlapping PCIe H2D with CPU staging & GPU compute!
         if (!miss_exps.empty()) {
             const size_t eg = layer_pg[moe_layer];
             const size_t eu = layer_pu[moe_layer];
-            const size_t ed = layer_pd[moe_layer];
             const size_t estride = layer_pstride[moe_layer];
             if (!stream_ring.active()) {
                 if (!l0_ce.active()) l0_ce.init(Q(), "hy4flash");
@@ -1108,42 +1220,47 @@ struct SyGgufExperts::Impl {
                     wave_slots[bi] = stream_ring.acquire_next_slot();
                 }
 
-                // Parallel stage raw GGUF bytes (RAM memcpy or direct SSD read) straight into pinned ring slots!
-                std::atomic<int> next_i{0};
-                pool.run([&](int) {
-                    for (;;) {
-                        const int bi = next_i.fetch_add(1, std::memory_order_relaxed);
-                        if (bi >= wn) break;
-                        const int e = miss_exps[w0 + bi];
-                        const auto& rl = ram_map[static_cast<size_t>(moe_layer) * NE + e];
-                        uint8_t* dst = stream_ring.slot(wave_slots[bi]).host_ptr;
-                        const uint64_t cnt = static_cast<uint64_t>(csr.offsets[e + 1] - csr.offsets[e]);
-                        if (rl.gate && !rl.is_packed) {
-                            std::memcpy(dst, rl.gate, d.gate_exp_bytes);
-                            std::memcpy(dst + eg, rl.up, d.up_exp_bytes);
-                            std::memcpy(dst + eg + eu, rl.down, d.down_exp_bytes);
-                            ram_h.fetch_add(cnt, std::memory_order_relaxed);
-                        } else {
-                            const uint64_t og = d.gate_off + static_cast<uint64_t>(e) * d.gate_exp_bytes;
-                            const uint64_t ou = d.up_off + static_cast<uint64_t>(e) * d.up_exp_bytes;
-                            const uint64_t od = d.down_off + static_cast<uint64_t>(e) * d.down_exp_bytes;
-                            if (!direct_ssd.is_open() ||
-                                !direct_ssd.read_expert_triple(og, d.gate_exp_bytes, dst,
-                                                               ou, d.up_exp_bytes, dst + eg,
-                                                               od, d.down_exp_bytes, dst + eg + eu)) {
-                                file.read_at(og, dst, d.gate_exp_bytes);
-                                file.read_at(ou, dst + eg, d.up_exp_bytes);
-                                file.read_at(od, dst + eg + eu, d.down_exp_bytes);
+                // Stage & submit H2D in 8-expert micro-waves so the 57.1 GB/s Copy Engine overlaps with RAM/SSD staging!
+                constexpr int kMiniBatch = 8;
+                for (int mb0 = 0; mb0 < wn; mb0 += kMiniBatch) {
+                    const int mbn = std::min(kMiniBatch, wn - mb0);
+                    std::atomic<int> next_i{0};
+                    pool.run([&](int) {
+                        for (;;) {
+                            const int li = next_i.fetch_add(1, std::memory_order_relaxed);
+                            if (li >= mbn) break;
+                            const int bi = mb0 + li;
+                            const int e = miss_exps[w0 + bi];
+                            const auto& rl = ram_map[static_cast<size_t>(moe_layer) * NE + e];
+                            uint8_t* dst = stream_ring.slot(wave_slots[bi]).host_ptr;
+                            const uint64_t cnt = static_cast<uint64_t>(csr.offsets[e + 1] - csr.offsets[e]);
+                            if (rl.gate && !rl.is_packed) {
+                                std::memcpy(dst, rl.gate, d.gate_exp_bytes);
+                                std::memcpy(dst + eg, rl.up, d.up_exp_bytes);
+                                std::memcpy(dst + eg + eu, rl.down, d.down_exp_bytes);
+                                ram_h.fetch_add(cnt, std::memory_order_relaxed);
+                            } else {
+                                const uint64_t og = d.gate_off + static_cast<uint64_t>(e) * d.gate_exp_bytes;
+                                const uint64_t ou = d.up_off + static_cast<uint64_t>(e) * d.up_exp_bytes;
+                                const uint64_t od = d.down_off + static_cast<uint64_t>(e) * d.down_exp_bytes;
+                                if (!direct_ssd.is_open() ||
+                                    !direct_ssd.read_expert_triple(og, d.gate_exp_bytes, dst,
+                                                                   ou, d.up_exp_bytes, dst + eg,
+                                                                   od, d.down_exp_bytes, dst + eg + eu)) {
+                                    file.read_at(og, dst, d.gate_exp_bytes);
+                                    file.read_at(ou, dst + eg, d.up_exp_bytes);
+                                    file.read_at(od, dst + eg + eu, d.down_exp_bytes);
+                                }
+                                ssd_h.fetch_add(cnt, std::memory_order_relaxed);
+                                ssd_b.fetch_add(d.gate_exp_bytes + d.up_exp_bytes + d.down_exp_bytes, std::memory_order_relaxed);
                             }
-                            ssd_h.fetch_add(cnt, std::memory_order_relaxed);
-                            ssd_b.fetch_add(d.gate_exp_bytes + d.up_exp_bytes + d.down_exp_bytes, std::memory_order_relaxed);
                         }
+                    });
+                    // Immediately fire async H2D on L0 V2 Copy Engine while next micro-batch stages on CPU/SSD!
+                    for (int li = 0; li < mbn; ++li) {
+                        const int bi = mb0 + li;
+                        stream_ring.submit_h2d(wave_slots[bi], nullptr, estride, moe_layer, miss_exps[w0 + bi]);
                     }
-                });
-
-                // Submit async H2D transfers on L0 V2 Hardware Copy Engine & place non-blocking GPU barrier on compute Q()!
-                for (int bi = 0; bi < wn; ++bi) {
-                    stream_ring.submit_h2d(wave_slots[bi], nullptr, estride, moe_layer, miss_exps[w0 + bi]);
                 }
                 stream_ring.barrier_compute_for_wave(Q(), wave_slots.data(), wn);
 
@@ -2544,6 +2661,95 @@ bool SyGgufExperts::run_layer_superchunk(int moe_layer, int N_sc,
     if (ok) ++im_->st.layer_major_sweeps;
     im_->st.gpu_seconds += wall_s() - tg0;
     return ok;
+}
+
+void SyGgufExperts::prefetch_layer_cold_async(int next_moe_layer) {
+    if (!im_->ready || !im_->stream_ring.active() || !im_->peers.empty()) return;
+    if (next_moe_layer < 0 || next_moe_layer >= static_cast<int>(im_->layers.size())) return;
+    if (!im_->layer_raw_v2[next_moe_layer] || im_->layer_full_vram_flag[next_moe_layer]) return;
+
+    im_->cancel_or_drain_layer_prefetch();
+
+    const int max_pf = std::max(0, std::min(64, im_->stream_ring.num_slots() / 2));
+    if (max_pf <= 0) return;
+
+    std::vector<int> cands;
+    cands.reserve(max_pf);
+    for (int e = 0; e < Impl::NE && static_cast<int>(cands.size()) < max_pf; ++e) {
+        if (im_->emask.active() && im_->emask.is_masked(next_moe_layer, e)) continue;
+        const size_t key = static_cast<size_t>(next_moe_layer) * Impl::NE + e;
+        if (im_->vram_map[key] >= 0) continue;
+        cands.push_back(e);
+    }
+    if (cands.empty()) return;
+
+    const int n_pf = static_cast<int>(cands.size());
+    im_->next_pf.layer = next_moe_layer;
+    im_->next_pf.exp_ids = std::move(cands);
+    im_->next_pf.ring_slots.resize(n_pf);
+    im_->next_pf.exp_to_slot.assign(Impl::NE, -1);
+    im_->next_pf.ram_exps = 0;
+    im_->next_pf.ssd_exps = 0;
+    im_->next_pf.ssd_bytes = 0;
+    for (int i = 0; i < n_pf; ++i) {
+        const int sl = im_->stream_ring.acquire_next_slot();
+        im_->next_pf.ring_slots[i] = sl;
+        im_->next_pf.exp_to_slot[im_->next_pf.exp_ids[i]] = sl;
+    }
+    im_->next_pf.active = true;
+
+    const size_t eg = im_->layer_pg[next_moe_layer];
+    const size_t eu = im_->layer_pu[next_moe_layer];
+    const size_t estride = im_->layer_pstride[next_moe_layer];
+
+    im_->next_pf.fut = std::async(std::launch::async, [this, next_moe_layer, n_pf, eg, eu, estride]() {
+        const auto& d = im_->layers[next_moe_layer];
+        std::atomic<uint64_t> ssd_b{0};
+        constexpr int kBatch = 8;
+        for (int b0 = 0; b0 < n_pf; b0 += kBatch) {
+            const int bn = std::min(kBatch, n_pf - b0);
+            std::atomic<int> next_i{0};
+            im_->pool.run([&](int) {
+                for (;;) {
+                    const int li = next_i.fetch_add(1, std::memory_order_relaxed);
+                    if (li >= bn) break;
+                    const int bi = b0 + li;
+                    const int e = im_->next_pf.exp_ids[bi];
+                    const int sl = im_->next_pf.ring_slots[bi];
+                    uint8_t* dst = im_->stream_ring.slot(sl).host_ptr;
+                    const auto& rl = im_->ram_map[static_cast<size_t>(next_moe_layer) * Impl::NE + e];
+                    if (rl.gate && !rl.is_packed) {
+                        std::memcpy(dst, rl.gate, d.gate_exp_bytes);
+                        std::memcpy(dst + eg, rl.up, d.up_exp_bytes);
+                        std::memcpy(dst + eg + eu, rl.down, d.down_exp_bytes);
+                    } else {
+                        const uint64_t og = d.gate_off + static_cast<uint64_t>(e) * d.gate_exp_bytes;
+                        const uint64_t ou = d.up_off + static_cast<uint64_t>(e) * d.up_exp_bytes;
+                        const uint64_t od = d.down_off + static_cast<uint64_t>(e) * d.down_exp_bytes;
+                        if (!im_->direct_ssd.is_open() ||
+                            !im_->direct_ssd.read_expert_triple(og, d.gate_exp_bytes, dst,
+                                                                ou, d.up_exp_bytes, dst + eg,
+                                                                od, d.down_exp_bytes, dst + eg + eu)) {
+                            im_->file.read_at(og, dst, d.gate_exp_bytes);
+                            im_->file.read_at(ou, dst + eg, d.up_exp_bytes);
+                            im_->file.read_at(od, dst + eg + eu, d.down_exp_bytes);
+                        }
+                        ssd_b.fetch_add(d.gate_exp_bytes + d.up_exp_bytes + d.down_exp_bytes, std::memory_order_relaxed);
+                    }
+                }
+            });
+            for (int li = 0; li < bn; ++li) {
+                const int bi = b0 + li;
+                im_->stream_ring.submit_h2d(im_->next_pf.ring_slots[bi], nullptr, estride,
+                                            next_moe_layer, im_->next_pf.exp_ids[bi]);
+            }
+        }
+        im_->next_pf.ssd_bytes = ssd_b.load();
+    });
+}
+
+void SyGgufExperts::clear_layer_prefetch() {
+    im_->cancel_or_drain_layer_prefetch();
 }
 
 void SyGgufExperts::run_layer(int moe_layer, int T,

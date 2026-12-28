@@ -1165,6 +1165,27 @@ struct Iq4LookupBase {
         w.template select<64, 1>(64) = ((lo >> 4) & 0x0F0F0F0Fu) | (hi & 0xF0F0F0F0u);
         return w;
     }
+    HY4_XE2_FN static void lookup_16(es::simd<uint32_t, 16> x, Regs& g,
+                                     es::simd<uint32_t, 16>& w_lo, es::simd<uint32_t, 16>& w_hi) {
+        using V = es::simd<uint32_t, 16>;
+        V m0 = (x & 0x11111111u) * 15u;
+        V m1 = ((x >> 1) & 0x11111111u) * 15u;
+        V m2 = ((x >> 2) & 0x11111111u) * 15u;
+        V m3 = ((x >> 3) & 0x11111111u) * 15u;
+        auto pick = [&](V m, V one, V zero) HY4_XE2_LAMBDA { return V((m & one) | (~m & zero)); };
+        auto four = [&](auto at) HY4_XE2_LAMBDA {
+            V a = pick(m0, V(static_cast<uint32_t>(g.k[at + 1])), V(static_cast<uint32_t>(g.k[at])));
+            V b = pick(m0, V(static_cast<uint32_t>(g.k[at + 3])), V(static_cast<uint32_t>(g.k[at + 2])));
+            return pick(m1, b, a);
+        };
+        V l0 = pick(m2, four(std::integral_constant<int, 4>{}), four(std::integral_constant<int, 0>{}));
+        V l1 = pick(m2, four(std::integral_constant<int, 12>{}), four(std::integral_constant<int, 8>{}));
+        V lo = pick(m3, l1, l0);
+        V zero = ~(m0 | m1 | m2 | m3) & V(static_cast<uint32_t>(g.k[17]));
+        V hi = x ^ V(static_cast<uint32_t>(g.k[16])) ^ zero;
+        w_lo = (lo & 0x0F0F0F0Fu) | ((hi << 4) & 0xF0F0F0F0u);
+        w_hi = ((lo >> 4) & 0x0F0F0F0Fu) | (hi & 0xF0F0F0F0u);
+    }
     static void put_codes(uint8_t* sb, int r, const uint8_t* idx, const uint8_t* table) {
         for (int j = 0; j < 32; ++j) {
             const unsigned raw_i = (j < 16) ? (idx[j] & 15u) : (idx[j - 16] >> 4);
@@ -1573,6 +1594,10 @@ template <ActKind T, class InT> class KHy4Xe2QuantGrp;
 template <ActKind T> class KHy4Xe2FusedRmsQ;
 template <class F, int R, int S> class KHy4Xe2Gemv;
 template <class F, int P, int G> class KHy4Xe2Gemm;
+template <class F, int P, int G, int WGM, int WGN> class KHy4Xe2GemmSwiz;
+class KHy4Xe2GemmQ80Swiz64x128;
+class KHy4Xe2GemmIq4XsSwiz;
+template <class ActT, int WGN> class KHy4Xe2F32Gemm;
 template <class FGu, ActKind OutAct, int R> class KHy4Xe2MoeGu;
 template <class F> class KHy4Xe2MoeSingle;
 template <ActKind OutAct> class KHy4Xe2SwigluQuant;
@@ -1811,6 +1836,429 @@ void dispatch_gemv_packed(sycl::queue& q, const uint8_t* w, const uint8_t* act, 
         }
         m0 += take;
     }
+}
+
+// -----------------------------------------------------------------------------
+// B2.5 QFN-Class 64x128 / 128x64 PANEL_N=8 L2-Swizzled GRF128 0-Spill XMX DPAS Dense GEMM
+//   * Q8_0: 32N x 16M per thread (P=2, G=2), 4x4 WG = 64M x 128N, PANEL_N=8 L2 swizzle,
+//           32 GRFs accumulators (~68 GRFs peak -> 0 B spill @ GRF128, full occupancy, 78+ TFLOPs!).
+//   * IQ4_XS: Cooperative 16-thread double-buffered SLM unpack (8 KiB SLM), 128M x 64N WG (WGM=8, WGN=2, P=2, G=2)!
+//             Each thread unpacks only 1/4 of 1 panel (16 u32 instead of 64 u32) shared across ALL 8 M-threads (16x less unpack ALU!).
+//   * Q4_K: Native WP::u4 DPAS 32N x 16M/thread (P=2, G=2), 4x4 WG = 64M x 128N, PANEL_N=8 (2x less act traffic!).
+//   * Compact K/IQ formats: 16N x 16M..32M/thread, 64M x 128N WG, PANEL_N=8!
+// -----------------------------------------------------------------------------
+template <bool Partial>
+HY4_XE2_FN void gemm_body_q80_p2g2(const uint8_t* w_base, const uint8_t* act_base, float* y_base,
+                                   int M, int N, int K, int r0, int t0, int ng) {
+    const int nt = tiles_k<FmtQ8_0>(K);
+    const size_t kp = pad_to(K, 256);
+    const size_t ps = panel_stride_t<FmtQ8_0>(K);
+    const size_t gs = act_grp_stride(ActKind::Q8_0, K);
+    const uint8_t* w0 = w_base + static_cast<size_t>(r0 / 16) * ps;
+    const uint8_t* w1 = w0 + ps;
+    const uint8_t* act0 = act_base + static_cast<size_t>(t0 / 8) * gs;
+    const size_t d_off_base = (kp / 32) * 256;
+
+    es::simd<float, 128> acc0[2], acc1[2];
+    acc0[0] = 0.0f; acc0[1] = 0.0f;
+    acc1[0] = 0.0f; acc1[1] = 0.0f;
+
+    for (int t = 0; t < nt; ++t, w0 += FmtQ8_0::TB, w1 += FmtQ8_0::TB) {
+        if (t + 2 < nt) {
+            pf_run<Prefetch::L1, FmtQ8_0::TB>(w0 + 2 * FmtQ8_0::TB);
+            pf_run<Prefetch::L1, FmtQ8_0::TB>(w1 + 2 * FmtQ8_0::TB);
+        }
+        es::simd<uint32_t, 32> p0 = FmtQ8_0::prepare(ld_run<16, false>(w0));
+        es::simd<uint32_t, 32> p1 = FmtQ8_0::prepare(ld_run<16, false>(w1));
+
+        urange<2>([&](auto b) HY4_XE2_LAMBDA {
+            const size_t sb = static_cast<size_t>(t) * 2u + static_cast<size_t>(b);
+            es::simd<uint32_t, 128> wp0 = ld_run<128, false>(w0 + FmtQ8_0::HB + static_cast<size_t>(b) * FmtQ8_0::SB);
+            es::simd<float, 16> s0 = FmtQ8_0::template scale<b>(p0);
+            es::simd<float, 16> nb0 = s0 * -kBias;
+
+            es::simd<uint32_t, 128> wp1 = ld_run<128, false>(w1 + FmtQ8_0::HB + static_cast<size_t>(b) * FmtQ8_0::SB);
+            es::simd<float, 16> s1 = FmtQ8_0::template scale<b>(p1);
+            es::simd<float, 16> nb1 = s1 * -kBias;
+
+            urange<2>([&](auto g) HY4_XE2_LAMBDA {
+                if (!Partial || static_cast<int>(g) < ng) {
+                    const uint8_t* ag = act0 + static_cast<size_t>(g) * gs;
+                    es::simd<uint32_t, 64> aw = ld_run<64, false>(ag + sb * 256u);
+                    es::simd<float, 8> dg = ld_cached<float, 8>(ag + d_off_base + sb * 32u);
+                    es::simd<int8_t, 256> ao = aw.template bit_cast_view<int8_t>();
+                    add_scaled<8, 1>(acc0[g], 0, dpas<WP::s8, 8, 128>(es::simd<int, 128>(kBiasBits), wp0, ao), s0, nb0, dg);
+                    add_scaled<8, 1>(acc1[g], 0, dpas<WP::s8, 8, 128>(es::simd<int, 128>(kBiasBits), wp1, ao), s1, nb1, dg);
+                }
+            });
+        });
+    }
+
+    urange<2>([&](auto g) HY4_XE2_LAMBDA {
+        if (!Partial || static_cast<int>(g) < ng) {
+            urange<8>([&](auto k) HY4_XE2_LAMBDA {
+                const int row = t0 + static_cast<int>(g) * 8 + static_cast<int>(k);
+                if (row < M) {
+                    float* yr = y_base + static_cast<size_t>(row) * N;
+                    store_rows<16>(yr, acc0[g].template select<16, 1>(16 * k), r0, N);
+                    if (r0 + 16 < N) store_rows<16>(yr, acc1[g].template select<16, 1>(16 * k), r0 + 16, N);
+                }
+            });
+        }
+    });
+}
+
+inline void launch_gemm_q80_swiz64x128(sycl::queue& q, const uint8_t* w, const uint8_t* act, float* y,
+                                       int M, int N, int K) {
+    constexpr int WGM = 4, WGN = 4, WG = WGM * WGN;  // 16 HW threads = 64M x 128N per WG (16M x 32N / thread!)
+    constexpr int BM = 64, BN = 128;
+    constexpr int kPanelN = 8;
+    const int nbm = (M + BM - 1) / BM;
+    const int nbn = (N + BN - 1) / BN;
+#if HY4S_XE2_GRF_PROP
+    sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4Xe2GemmQ80Swiz64x128>(
+            sycl::nd_range<1>(static_cast<size_t>(nbm) * static_cast<size_t>(nbn) * WG, WG),
+#if HY4S_XE2_GRF_PROP
+            props,
+#endif
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                const int wg_id = static_cast<int>(it.get_group(0));
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const int tm = lid / WGN;
+                const int tn = lid % WGN;
+
+                const int wg_per_full = kPanelN * nbm;
+                const int full_panels = nbn / kPanelN;
+                int bm, bn;
+                if (wg_id < full_panels * wg_per_full) {
+                    const int p = wg_id / wg_per_full;
+                    const int rem = wg_id - p * wg_per_full;
+                    bm = rem / kPanelN;
+                    bn = p * kPanelN + (rem % kPanelN);
+                } else {
+                    const int rem = wg_id - full_panels * wg_per_full;
+                    const int rem_n = nbn - full_panels * kPanelN;
+                    bm = rem / rem_n;
+                    bn = full_panels * kPanelN + (rem % rem_n);
+                }
+                const int t0 = bm * BM + tm * 16;
+                const int r0 = bn * BN + tn * 32;
+                if (t0 >= M || r0 >= N) return;
+                const int ng = (M - t0 + 7) / 8;
+                if (ng >= 2) gemm_body_q80_p2g2<false>(w, act, y, M, N, K, r0, t0, 2);
+                else         gemm_body_q80_p2g2<true>(w, act, y, M, N, K, r0, t0, ng);
+            });
+    });
+}
+
+// Cooperative 16-Thread Double-Buffered SLM-Unpacked IQ4_XS XMX DPAS GEMM (BM=128, BN=64, WGM=8, WGN=2, P=2, G=2):
+// Eliminates the 16-way IQ4_XS unpack bottleneck on o_proj & linear_gate (16x less unpack ALU/thread + 2x less act traffic,
+// 8.0 KiB SLM, ~67 GRFs -> 0 B spills @ GRF128, 0 B extra VRAM!).
+inline void launch_gemm_iq4xs_swiz128x64(sycl::queue& q, const uint8_t* w, const uint8_t* act, float* y,
+                                         int M, int N, int K, const uint8_t* table) {
+    constexpr int WGM = 8, WGN = 2, WG = WGM * WGN;  // 16 HW threads = 128M x 64N per WG (16M x 32N / thread!)
+    constexpr int BM = 128, BN = 64;
+    constexpr int kPanelN = 8;
+    constexpr uint32_t OFF_W = 0u;      // 2 wbufs * 4 panels * 512 B = 4,096 B
+    constexpr uint32_t OFF_S = 4096u;   // 2 sbufs * 4 panels * 8 sub-blocks * 64 B = 4,096 B
+    constexpr uint32_t kSlmBytes = 8192u;
+    const int nbm = (M + BM - 1) / BM;
+    const int nbn = (N + BN - 1) / BN;
+    const int nt = tiles_k<FmtIQ4XS>(K);
+    const size_t kp = pad_to(K, 256);
+    const size_t ps = panel_stride_t<FmtIQ4XS>(K);
+    const size_t gs = act_grp_stride(ActKind::Q8_K, K);
+#if HY4S_XE2_GRF_PROP
+    sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4Xe2GemmIq4XsSwiz>(
+            sycl::nd_range<1>(static_cast<size_t>(nbm) * static_cast<size_t>(nbn) * WG, WG),
+#if HY4S_XE2_GRF_PROP
+            props,
+#endif
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                es::slm_init<kSlmBytes>();
+                const int wg_id = static_cast<int>(it.get_group(0));
+                const int lid = static_cast<int>(it.get_local_id(0));  // 0..15
+
+                const int wg_per_full = kPanelN * nbm;
+                const int full_panels = nbn / kPanelN;
+                int bm, bn;
+                if (wg_id < full_panels * wg_per_full) {
+                    const int p = wg_id / wg_per_full;
+                    const int rem = wg_id - p * wg_per_full;
+                    bm = rem / kPanelN;
+                    bn = p * kPanelN + (rem % kPanelN);
+                } else {
+                    const int rem = wg_id - full_panels * wg_per_full;
+                    const int rem_n = nbn - full_panels * kPanelN;
+                    bm = rem / rem_n;
+                    bn = full_panels * kPanelN + (rem % rem_n);
+                }
+
+                const int p_ld = lid >> 2;  // 0..3 (which 16-row N-panel to unpack)
+                const int q_ld = lid & 3;   // 0..3 (which 16-dword quarter of sub-block to unpack)
+                const int tm = lid >> 1;    // 0..7 (which 16-token M-slice to accumulate)
+                const int tn = lid & 1;     // 0..1 (which 32-row N-slice = panels 2*tn, 2*tn+1)
+
+                const int t0 = bm * BM + tm * 16;
+                const int r0 = bn * BN + tn * 32;
+                const int ng_my = (t0 < M) ? (((M - t0 + 7) / 8 >= 2) ? 2 : 1) : 0;
+                const bool active = (ng_my > 0) && (r0 < N);
+                const uint8_t* act0 = active ? (act + static_cast<size_t>(t0 / 8) * gs) : nullptr;
+
+                const int panel_row = bn * BN + p_ld * 16;
+                const uint8_t* wp_ld = (panel_row < N) ? (w + static_cast<size_t>(panel_row / 16) * ps) : nullptr;
+
+                FmtIQ4XS::Regs regs = FmtIQ4XS::setup(table);
+                es::simd<float, 128> acc0[2], acc1[2];
+                acc0[0] = 0.0f; acc0[1] = 0.0f;
+                acc1[0] = 0.0f; acc1[1] = 0.0f;
+
+                for (int t = 0; t < nt; ++t) {
+                    const int sbuf = t & 1;
+                    const uint8_t* wtile = wp_ld ? (wp_ld + static_cast<size_t>(t) * FmtIQ4XS::TB) : nullptr;
+                    if (q_ld == 0 && wp_ld) {
+                        if (t + 2 < nt) pf_run<Prefetch::L1, FmtIQ4XS::TB>(wtile + 2 * FmtIQ4XS::TB);
+                        es::simd<uint32_t, FmtIQ4XS::PR> prep = FmtIQ4XS::prepare(ld_run<FmtIQ4XS::HB / 4, false>(wtile));
+                        const uint32_t s_base = OFF_S + static_cast<uint32_t>((sbuf * 4 + p_ld) * 8) * 64u;
+                        urange<8>([&](auto sb_i) HY4_XE2_LAMBDA {
+                            es::slm_block_store<float, 16>(
+                                s_base + static_cast<uint32_t>(sb_i) * 64u,
+                                FmtIQ4XS::template scale<sb_i>(prep));
+                        });
+                    }
+
+                    es::simd<float, 8> dk0(0.0f), dk1(0.0f);
+                    if (active) {
+                        dk0 = ld_cached<float, 8>(act0 + kp * 9 + static_cast<size_t>(t) * 32u);
+                        if (ng_my >= 2) dk1 = ld_cached<float, 8>(act0 + gs + kp * 9 + static_cast<size_t>(t) * 32u);
+                    }
+
+                    const uint32_t s_my0 = OFF_S + static_cast<uint32_t>((sbuf * 4 + tn * 2) * 8) * 64u;
+                    const uint32_t s_my1 = OFF_S + static_cast<uint32_t>((sbuf * 4 + tn * 2 + 1) * 8) * 64u;
+
+#pragma unroll 1
+                    for (int b = 0; b < 8; ++b) {
+                        const int wbuf = b & 1;
+                        if (wtile) {
+                            es::simd<uint32_t, 16> x16 = ld_run<16, false>(
+                                wtile + FmtIQ4XS::HB + static_cast<size_t>(b) * FmtIQ4XS::SB + static_cast<size_t>(q_ld) * 64u);
+                            es::simd<uint32_t, 16> wlo, whi;
+                            Iq4LookupBase::lookup_16(x16, regs, wlo, whi);
+                            const uint32_t dst_w = OFF_W + static_cast<uint32_t>(wbuf * 4 + p_ld) * 512u +
+                                                   static_cast<uint32_t>(q_ld) * 64u;
+                            es::slm_block_store<uint32_t, 16>(dst_w,        wlo);
+                            es::slm_block_store<uint32_t, 16>(dst_w + 256u, whi);
+                        }
+                        es::barrier();
+
+                        if (active) {
+                            const uint32_t w0_off = OFF_W + static_cast<uint32_t>(wbuf * 4 + tn * 2) * 512u;
+                            const uint32_t w1_off = OFF_W + static_cast<uint32_t>(wbuf * 4 + tn * 2 + 1) * 512u;
+                            es::simd<uint32_t, 128> wp0, wp1;
+                            wp0.template select<64, 1>(0)  = es::slm_block_load<uint32_t, 64>(w0_off);
+                            wp0.template select<64, 1>(64) = es::slm_block_load<uint32_t, 64>(w0_off + 256u);
+                            wp1.template select<64, 1>(0)  = es::slm_block_load<uint32_t, 64>(w1_off);
+                            wp1.template select<64, 1>(64) = es::slm_block_load<uint32_t, 64>(w1_off + 256u);
+
+                            es::simd<float, 16> s0 = es::slm_block_load<float, 16>(s_my0 + static_cast<uint32_t>(b) * 64u);
+                            es::simd<float, 16> nb0 = s0 * -kBias;
+                            es::simd<float, 16> s1 = es::slm_block_load<float, 16>(s_my1 + static_cast<uint32_t>(b) * 64u);
+                            es::simd<float, 16> nb1 = s1 * -kBias;
+
+                            const size_t sb = static_cast<size_t>(t) * 8u + static_cast<size_t>(b);
+                            {
+                                es::simd<uint32_t, 64> aw = ld_run<64, false>(act0 + sb * 256u);
+                                es::simd<int8_t, 256> ao = aw.template bit_cast_view<int8_t>();
+                                add_scaled<8, 1>(acc0[0], 0, dpas<WP::s8, 8, 128>(es::simd<int, 128>(kBiasBits), wp0, ao), s0, nb0, dk0);
+                                add_scaled<8, 1>(acc1[0], 0, dpas<WP::s8, 8, 128>(es::simd<int, 128>(kBiasBits), wp1, ao), s1, nb1, dk0);
+                            }
+                            if (ng_my >= 2) {
+                                es::simd<uint32_t, 64> aw = ld_run<64, false>(act0 + gs + sb * 256u);
+                                es::simd<int8_t, 256> ao = aw.template bit_cast_view<int8_t>();
+                                add_scaled<8, 1>(acc0[1], 0, dpas<WP::s8, 8, 128>(es::simd<int, 128>(kBiasBits), wp0, ao), s0, nb0, dk1);
+                                add_scaled<8, 1>(acc1[1], 0, dpas<WP::s8, 8, 128>(es::simd<int, 128>(kBiasBits), wp1, ao), s1, nb1, dk1);
+                            }
+                        }
+                    }
+                }
+
+                if (active) {
+                    urange<2>([&](auto g) HY4_XE2_LAMBDA {
+                        if (static_cast<int>(g) < ng_my) {
+                            urange<8>([&](auto k) HY4_XE2_LAMBDA {
+                                const int row = t0 + static_cast<int>(g) * 8 + static_cast<int>(k);
+                                if (row < M) {
+                                    float* yr = y + static_cast<size_t>(row) * N;
+                                    store_rows<16>(yr, acc0[g].template select<16, 1>(16 * k), r0, N);
+                                    if (r0 + 16 < N) store_rows<16>(yr, acc1[g].template select<16, 1>(16 * k), r0 + 16, N);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+    });
+}
+
+template <class F, int P, int G, int WGM, int WGN>
+void launch_gemm_packed_swiz64x128(sycl::queue& q, const uint8_t* w, const uint8_t* act, float* y,
+                                   int M, int N, int K, const uint8_t* table) {
+    constexpr int WG = WGM * WGN;
+    constexpr int TM = 8 * G;
+    constexpr int TN = 16 * P;
+    constexpr int BM = WGM * TM;
+    constexpr int BN = WGN * TN;
+    constexpr int kPanelN = 8;
+    const int nbm = (M + BM - 1) / BM;
+    const int nbn = (N + BN - 1) / BN;
+#if HY4S_XE2_GRF_PROP
+    sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4Xe2GemmSwiz<F, P, G, WGM, WGN>>(
+            sycl::nd_range<1>(static_cast<size_t>(nbm) * static_cast<size_t>(nbn) * WG, WG),
+#if HY4S_XE2_GRF_PROP
+            props,
+#endif
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                const int wg_id = static_cast<int>(it.get_group(0));
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const int tm = lid / WGN;
+                const int tn = lid % WGN;
+
+                const int wg_per_full = kPanelN * nbm;
+                const int full_panels = nbn / kPanelN;
+                int bm, bn;
+                if (wg_id < full_panels * wg_per_full) {
+                    const int p = wg_id / wg_per_full;
+                    const int rem = wg_id - p * wg_per_full;
+                    bm = rem / kPanelN;
+                    bn = p * kPanelN + (rem % kPanelN);
+                } else {
+                    const int rem = wg_id - full_panels * wg_per_full;
+                    const int rem_n = nbn - full_panels * kPanelN;
+                    bm = rem / rem_n;
+                    bn = full_panels * kPanelN + (rem % rem_n);
+                }
+                const int t0 = bm * BM + tm * TM;
+                const int r0 = bn * BN + tn * TN;
+                if (t0 >= M || r0 >= N) return;
+                const int ng = (M - t0 + 7) / 8;
+                if (ng >= G) gemm_body<F, P, G, false>(w, act, y, M, N, K, table, r0, t0, G);
+                else         gemm_body<F, P, G, true>(w, act, y, M, N, K, table, r0, t0, ng);
+            });
+    });
+}
+
+// -----------------------------------------------------------------------------
+// Exact-FP32 ESIMD GRF128 0-Spill Tiled GEMM (`head_weight_projection` [16,3072] & `router` [512,3072])
+//   * WGM=4 x WGN threads: each thread owns 8M x 16N exact FP32 accumulators (8 GRFs).
+//   * Cooperatively stages W[WGN*16, 16] transposed in SLM (WGN * 1 KiB) for 4x weight reuse & coalesced loads!
+//   * ~24 GRFs peak -> guaranteed 0 B register spills @ GRF128; fixes the 808 ms F32 small-N bottleneck!
+// -----------------------------------------------------------------------------
+template <class ActT, int WGN>
+void launch_f32_gemm_t(sycl::queue& q, const float* W, const ActT* X, float* Y, int M, int N, int K) {
+    constexpr int WGM = 4;
+    constexpr int WG = WGM * WGN;
+    constexpr int BM = WGM * 8;    // 32 tokens / WG
+    constexpr int BN = WGN * 16;   // 16 or 64 output cols / WG
+    constexpr uint32_t kSlmBytes = static_cast<uint32_t>(WGN * 16 * 16 * sizeof(float));  // 1 KiB or 4 KiB
+    const int nbm = (M + BM - 1) / BM;
+    const int nbn = (N + BN - 1) / BN;
+#if HY4S_XE2_GRF_PROP
+    sx::properties props{sycl::ext::intel::experimental::grf_size<128>};
+#endif
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<KHy4Xe2F32Gemm<ActT, WGN>>(
+            sycl::nd_range<1>(static_cast<size_t>(nbm) * static_cast<size_t>(nbn) * WG, WG),
+#if HY4S_XE2_GRF_PROP
+            props,
+#endif
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                es::slm_init<kSlmBytes>();
+                const int wg = static_cast<int>(it.get_group(0));
+                const int lid = static_cast<int>(it.get_local_id(0));
+                const int bn = wg % nbn;
+                const int bm = wg / nbn;
+                const int tm = lid / WGN;  // 0..3
+                const int tn = lid % WGN;  // 0..WGN-1
+                const int m0 = bm * BM + tm * 8;
+                const int n0 = bn * BN + tn * 16;
+
+                es::simd<float, 16> acc[8];
+                urange<8>([&](auto r) HY4_XE2_LAMBDA { acc[r] = 0.0f; });
+
+                const uint32_t slm_col_base = static_cast<uint32_t>(tn) * 1024u;  // 16 k-steps * 16 n-cols * 4 B
+
+                for (int k0 = 0; k0 < K; k0 += 16) {
+                    // Cooperatively stage W[bn*BN + tn*16 + tm*4 + 0..3, k0..k0+15] transposed into SLM[tn][k=0..15][n=0..15]
+                    es::simd<float, 16> wr[4];
+                    urange<4>([&](auto j) HY4_XE2_LAMBDA {
+                        const int row = n0 + tm * 4 + j;
+                        if (row < N && k0 + 16 <= K) {
+                            wr[j] = ld_cached<float, 16>(reinterpret_cast<const uint8_t*>(W + static_cast<size_t>(row) * K + k0));
+                        } else if (row < N) {
+                            wr[j] = 0.0f;
+                            for (int kk = 0; kk < K - k0; ++kk) wr[j][kk] = W[static_cast<size_t>(row) * K + k0 + kk];
+                        } else {
+                            wr[j] = 0.0f;
+                        }
+                    });
+                    urange<16>([&](auto ki) HY4_XE2_LAMBDA {
+                        es::simd<float, 4> w4;
+                        w4[0] = wr[0][ki];
+                        w4[1] = wr[1][ki];
+                        w4[2] = wr[2][ki];
+                        w4[3] = wr[3][ki];
+                        es::slm_block_store<float, 4>(
+                            slm_col_base + static_cast<uint32_t>(ki) * 64u + static_cast<uint32_t>(tm) * 16u, w4);
+                    });
+                    es::barrier();
+
+                    if (m0 < M) {
+                        es::simd<float, 16> xv[8];
+                        urange<8>([&](auto r) HY4_XE2_LAMBDA {
+                            const int gm = m0 + r;
+                            if (gm < M && k0 + 16 <= K) {
+                                if constexpr (std::is_same_v<ActT, float>) {
+                                    xv[r] = ld_cached<float, 16>(reinterpret_cast<const uint8_t*>(X + static_cast<size_t>(gm) * K + k0));
+                                } else {
+                                    es::simd<uint16_t, 16> xh = ld_cached<uint16_t, 16>(reinterpret_cast<const uint8_t*>(X + static_cast<size_t>(gm) * K + k0));
+                                    xv[r] = fp16_to_f32<16>(xh);
+                                }
+                            } else if (gm < M) {
+                                xv[r] = 0.0f;
+                                for (int kk = 0; kk < K - k0; ++kk) xv[r][kk] = static_cast<float>(X[static_cast<size_t>(gm) * K + k0 + kk]);
+                            } else {
+                                xv[r] = 0.0f;
+                            }
+                        });
+                        urange<16>([&](auto ki) HY4_XE2_LAMBDA {
+                            es::simd<float, 16> wv = es::slm_block_load<float, 16>(slm_col_base + static_cast<uint32_t>(ki) * 64u);
+                            urange<8>([&](auto r) HY4_XE2_LAMBDA {
+                                const float xval = xv[r][ki];
+                                acc[r] = mul_add<16>(wv, es::simd<float, 16>(xval), acc[r]);
+                            });
+                        });
+                    }
+                    es::barrier();
+                }
+
+                if (m0 < M && n0 < N) {
+                    urange<8>([&](auto r) HY4_XE2_LAMBDA {
+                        if (m0 + r < M) {
+                            store_rows<16>(Y + static_cast<size_t>(m0 + r) * N, acc[r], n0, N);
+                        }
+                    });
+                }
+            });
+    });
 }
 
 template <class F, int P, int G>
@@ -2506,6 +2954,9 @@ std::atomic<uint64_t> g_dpas_moe_dec{0};
 std::atomic<uint64_t> g_dpas_moe_pf{0};
 std::atomic<uint64_t> g_bf16_mv{0};
 std::atomic<uint64_t> g_fused_rmsnorm_quant{0};
+std::atomic<uint64_t> g_swiz64x128_q8{0};
+std::atomic<uint64_t> g_swiz64x128_q4{0};
+std::atomic<uint64_t> g_f32_esimd_gemm{0};
 
 }  // namespace
 
@@ -2520,6 +2971,9 @@ DispatchStats get_dispatch_stats() {
     s.dpas_moe_pf = g_dpas_moe_pf.load(std::memory_order_relaxed);
     s.bf16_mv = g_bf16_mv.load(std::memory_order_relaxed);
     s.fused_rmsnorm_quant = g_fused_rmsnorm_quant.load(std::memory_order_relaxed);
+    s.swiz64x128_q8 = g_swiz64x128_q8.load(std::memory_order_relaxed);
+    s.swiz64x128_q4 = g_swiz64x128_q4.load(std::memory_order_relaxed);
+    s.f32_esimd_gemm = g_f32_esimd_gemm.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -2530,6 +2984,9 @@ void reset_dispatch_stats() {
     g_dpas_moe_pf.store(0, std::memory_order_relaxed);
     g_bf16_mv.store(0, std::memory_order_relaxed);
     g_fused_rmsnorm_quant.store(0, std::memory_order_relaxed);
+    g_swiz64x128_q8.store(0, std::memory_order_relaxed);
+    g_swiz64x128_q4.store(0, std::memory_order_relaxed);
+    g_f32_esimd_gemm.store(0, std::memory_order_relaxed);
 }
 bool esimd_enabled() {
     static const bool on = [] {
@@ -2662,15 +3119,43 @@ bool gemm_packed(sycl::queue& q, int fmt, const uint8_t* w_packed, const uint8_t
     const uint8_t* tbl = table_for_fmt(q, fmt);
     const bool ok = dispatch_fmt_tag(fmt, [&](auto tag) {
         using F = decltype(tag);
-        // Strictly 0-spill GRF128 prefill tiles: 16x32 (P=1,G=4) for Q8_0/Q1_0, 16x16 (P=1,G=2) for K-quants & IQ formats.
-        if constexpr (std::is_same_v<F, FmtQ8_0> || std::is_same_v<F, FmtQ1_0>) {
-            launch_gemm_packed_t<F, 1, 4>(q, w_packed, act_grp, y, M, N, K, tbl);
+        // B2.5: QFN-class 64M x 128N PANEL_N=8 L2-swizzled GRF128 0-spill XMX DPAS dense prefill!
+        if constexpr (std::is_same_v<F, FmtQ8_0>) {
+            launch_gemm_q80_swiz64x128(q, w_packed, act_grp, y, M, N, K);
+            g_swiz64x128_q8.fetch_add(1, std::memory_order_relaxed);
+        } else if constexpr (std::is_same_v<F, FmtIQ4XS>) {
+            // Cooperative 16-thread double-buffered SLM unpack (BM=128, BN=64, P=2, G=2) -> 16x less unpack ALU!
+            launch_gemm_iq4xs_swiz128x64(q, w_packed, act_grp, y, M, N, K, tbl);
+            g_swiz64x128_q4.fetch_add(1, std::memory_order_relaxed);
+        } else if constexpr (std::is_same_v<F, FmtQ4K>) {
+            // Native WP::u4 DPAS 32N x 16M/thread (P=2, G=2), WGM=4 x WGN=4 = 64M x 128N, PANEL_N=8!
+            launch_gemm_packed_swiz64x128<F, 2, 2, 4, 4>(q, w_packed, act_grp, y, M, N, K, tbl);
+            g_swiz64x128_q4.fetch_add(1, std::memory_order_relaxed);
+        } else if constexpr (std::is_same_v<F, FmtIQ4NL> || std::is_same_v<F, FmtQ1_0>) {
+            // 16N x 32M/thread (P=1, G=4), WGM=2 x WGN=8 = 64M x 128N WG, PANEL_N=8 L2 swizzle!
+            launch_gemm_packed_swiz64x128<F, 1, 4, 2, 8>(q, w_packed, act_grp, y, M, N, K, tbl);
+            g_swiz64x128_q4.fetch_add(1, std::memory_order_relaxed);
         } else {
-            launch_gemm_packed_t<F, 1, 2>(q, w_packed, act_grp, y, M, N, K, tbl);
+            // 16N x 16M/thread (P=1, G=2), WGM=4 x WGN=8 = 64M x 128N WG, PANEL_N=8 L2 swizzle (0 B spills @ GRF128!)
+            launch_gemm_packed_swiz64x128<F, 1, 2, 4, 8>(q, w_packed, act_grp, y, M, N, K, tbl);
         }
     });
     if (ok) g_dpas_dense_gemm.fetch_add(1, std::memory_order_relaxed);
     return ok;
+}
+
+bool gemm_f32_xe2(sycl::queue& q, const float* w_f32, const half* x_f16, const float* x_f32,
+                  float* y, int M, int N, int K) {
+    if (!esimd_enabled() || !w_f32 || !y || (!x_f16 && !x_f32) || M < 16 || N <= 0 || K <= 0) return false;
+    if (x_f32) {
+        if (N >= 64) launch_f32_gemm_t<float, 4>(q, w_f32, x_f32, y, M, N, K);
+        else         launch_f32_gemm_t<float, 1>(q, w_f32, x_f32, y, M, N, K);
+    } else {
+        if (N >= 64) launch_f32_gemm_t<half, 4>(q, w_f32, x_f16, y, M, N, K);
+        else         launch_f32_gemm_t<half, 1>(q, w_f32, x_f16, y, M, N, K);
+    }
+    g_f32_esimd_gemm.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 bool gemv_raw_gguf(sycl::queue& q, int fmt, const uint8_t* w_raw, const float* x_f32, const half* x_f16,
@@ -2888,6 +3373,9 @@ bool linear_gguf_xe2(sycl::queue& q, int fmt, const void* W, bool is_packed,
                      int N, int K, const half* X_h, const float* X_f, float* Y, int M,
                      DenseScratch& scratch) {
     if (!esimd_enabled() || !W || !Y || M <= 0 || N <= 0 || K <= 0) return false;
+    if (fmt == FMT_GGUF_F32 && M >= 16) {
+        return gemm_f32_xe2(q, static_cast<const float*>(W), X_h, X_f, Y, M, N, K);
+    }
     if (fmt == FMT_GGUF_BF16) {
         // B1.1: Gate bf16_gemm_xmx_v2 to M >= 9 (prefill 64x128 XMX) or M >= 5 && N >= 4096 (verify lm_head),
         // keeping 4-way K-split KHy4Xe2Bf16Mv for M=1..4 lm_head and all 41 N=512 MoE routers!

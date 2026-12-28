@@ -78,6 +78,7 @@ bool bf16_gemm_xmx_v2(sycl::queue& q,
 // Runtime telemetry counters for zero-env verification.
 struct MlaV2DispatchStats {
     uint64_t mla_q8_esimd_launches = 0;
+    uint64_t mla_q8_pf_fast_launches = 0;
     uint64_t mla_q8_splitk_merges = 0;
     uint64_t indexer_xmx_launches = 0;
     uint64_t bf16_xmx_gemv_launches = 0;

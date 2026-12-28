@@ -463,9 +463,14 @@ static void test_trunk_bf16_to_q8_compression() {
     CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_kv_b.weight"), "exclude engram_kv_b");
     CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_gate.weight"), "exclude engram_gate");
     CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_pre_gamma.weight"), "exclude engram_pre_gamma");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.0.mlp.gate_proj.weight"), "exclude blk.0");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.q_a_proj.weight"), "exclude q_a_proj");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.attn_k_b.weight"), "exclude attn_k_b");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.attn_v_b.weight"), "exclude attn_v_b");
+    CHECK(SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.compressed_indexer.query_projection.weight"), "exclude indexer");
     // Verify normal dense trunk projections ARE eligible
     CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.q_b_proj.weight"), "allow q_b_proj");
-    CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.attn_k_b.weight"), "allow attn_k_b");
+    CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.self_attn.kv_a_proj_with_mqa.weight"), "allow kv_a_proj");
     CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.mlp.shared_experts.gate_proj.weight"), "allow shared_experts");
     CHECK(!SyModel::is_trunk_q8_excluded("model.layers.1.engram_layer.engram_kv.weight"), "allow engram_kv matrix");
 

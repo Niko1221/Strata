@@ -267,6 +267,7 @@ add_library(strata_hy4_sycl_gpu STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_esimd_moe_v2.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_esimd_moe_decode_v3.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_esimd_mla_q8.dp.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/sy_xe2_flash_mla.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_xe2_mla_xmx_v3.dp.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_l0_copy_engine.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/sy_gguf_experts.cpp"
