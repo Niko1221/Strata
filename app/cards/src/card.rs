@@ -143,7 +143,6 @@ struct Card {
     rates: [String; 4],
     /// "Prefill (16K)", with the size that was really read.
     prefill: String,
-    estimated: bool,
 }
 
 impl Card {
@@ -172,7 +171,6 @@ impl Card {
             rates: std::array::from_fn(|i| speeds[i].map_or("–".into(), |v| rate(v, i == 3 || v >= 1000.))),
             speeds,
             prefill: prefill(result["rows"]["prefill"]["n"].as_u64()),
-            estimated: ROWS.iter().any(|(key, _)| result["rows"][key]["est"] == true),
             id,
         }
     }
@@ -183,8 +181,7 @@ impl Card {
     }
 
     fn footer(&self) -> String {
-        let estimated = if self.estimated { "estimated" } else { "" };
-        [&self.date, &self.build, estimated].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  ")
+        [self.date.as_str(), self.build.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  ")
     }
 
     /// The maker's mark and the model, which lead the card, then the GPU, then the rest of the computer in grey.
@@ -410,9 +407,15 @@ mod tests {
     }
     #[test]
     fn the_big_number_is_the_fastest_writing_test_never_prefill() {
-        let card = |rows: Value| Card::new(&serde_json::json!({"rows":rows}));
+        let card = |rows: Value| Card::new(&serde_json::json!({"at":1798456073159_i64,"build":"v0.2.45","rows":rows}));
         assert_eq!(card(serde_json::json!({"conv":{"tps":10},"prose":{"tps":20},"prefill":{"tps":9000}})).top(), 2);
-        assert!(card(serde_json::json!({"conv":{"tps":10,"est":true}})).footer().contains("estimated"));
+        let est_card = card(serde_json::json!({"conv":{"tps":10,"est":true}}));
+        assert!(!est_card.footer().contains("estimated"));
+        assert!(est_card.footer().contains("v0.2.45"));
+        for style in STYLES {
+            let doc = est_card.art(style, 1).unwrap().over;
+            assert!(!doc.to_lowercase().contains("estimated"), "{style:?} must never show estimated");
+        }
         assert!(!card(serde_json::json!({"conv":{"tps":10,"est":false}})).footer().contains("estimated"));
     }
     #[test]

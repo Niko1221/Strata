@@ -1676,8 +1676,8 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
         {!stageSummary && !waiting && !m.reasoning && workLog && hasMeaningfulWorkSteps(workLog.steps) ? <details className="activity-history"><summary className="worklog-summary" data-live={m.streaming || undefined}><span className="worklog-summary__label">{tr('Work log')}</span>{workLog.totalDurationMs >= 500 ? <span className="worklog-summary__time">{formatStepDuration(workLog.totalDurationMs)}</span> : null}<Icon name="chevron" size={12} className="worklog-summary__chev"/><span className="worklog-summary__count">{tr(workLog.steps.length === 1 ? '1 step' : '{0} steps', [workLog.steps.length])}</span></summary><ol className="worklog-list">{workLog.steps.map(step => <li key={step.key} className="worklog-step" data-kind={step.kind} data-live={step.live || undefined}><span className="worklog-step__dot" aria-hidden="true"><Icon name={step.icon} size={12}/></span><span className="worklog-step__body"><span className="worklog-step__title">{stepWords(step)}</span>{step.badge ? <span className="worklog-step__badge">{tr(step.badge)}</span> : null}</span>{step.durationMs ? <span className="worklog-step__dur">{formatStepDuration(step.durationMs)}</span> : null}</li>)}</ol></details> : null}
         {grouped && !planCard && !m.timeSkipId && (hasStage ? (finalBlock >= 0 ? renderBlock(m.blocks![finalBlock], finalBlock) : null) : visibleUngroupedBlocks.map(renderBlock))}
         {m.content && !planCard && !grouped ? <Markdown incomplete={recoverable || !!m.error} text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : split ? m.content.slice(split) : m.content} {...links} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview}/> : null}
-        {/* what the model is writing right now: name, growing size and the last lines (ToolDraft) */}
-        {m.streaming && m.drafts?.length && !planCard ? <DraftLines drafts={m.drafts} sessionId={sessionId} onPreview={onPreview}/> : null}
+        {/* what the model is writing right now: name, growing size and (when not cycling multi-step tools) the last lines */}
+        {m.streaming && m.drafts?.length && !planCard ? <DraftLines drafts={m.drafts} sessionId={sessionId} onPreview={onPreview} compact={hasStage || !!m.reasoning}/> : null}
         {/* the caret follows the text that is written; behind an activity line it would hang on a row of its own */}
         {m.streaming && !waiting && liveStatus?.phase === 'answering' && m.content && !m.drafts?.length && (!grouped || m.blocks!.at(-1)?.kind === 'text') ? <span className="caret" aria-hidden="true"/> : null}
       </div> : null}
@@ -1693,8 +1693,16 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
       </details>}
       {m.skills?.length && !m.streaming ? <SkillsUsed skills={m.skills}/> : null}
       {!m.streaming && m.deliverables?.length && !m.timeSkipId ? <ResultFiles files={m.deliverables} answer={m.content} sessionId={sessionId} onPreview={onPreview} incomplete={recoverable || !!m.error}/> : null}
-      {m.streaming && !waiting && !hasStage && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length} hasLiveWork={!!m.reasoning || !!m.tools?.length || !!m.deliverables?.length}/> : null}
-      {m.streaming && !waiting && hasStage && !stageSummary.activeTitle && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length} hasActiveStage={false} hasLiveWork/> : null}
+      {m.streaming && !waiting && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? (
+        <StatusLine
+          sessionId={activeSession}
+          requestId={m.requestId}
+          showingDraft={!planCard && !!m.drafts?.length}
+          hasActiveStage={hasStage && !!stageSummary?.activeTitle}
+          hasLiveWork={hasStage || !!m.reasoning || !!m.tools?.length || !!m.deliverables?.length}
+          hasLiveHeader={hasStage || !!m.reasoning}
+        />
+      ) : null}
 
       {m.timeSkipId && timeSkipReal && !timeSkipDone && timeSkipRun ? <Suspense fallback={null}><TimeSkipWorking run={timeSkipRun} sessionId={sessionId}/></Suspense> : m.timeSkipId && (!timeSkipReal || (timeSkipRun?.job?.files?.length ?? 0) > 0) ? <button className="timeskip-chat-card" onClick={() => onOpenTimeSkip(m.timeSkipId!)}><Icon name="branch" size={20}/><span><strong>{tr("Time-skip")}</strong><span>{tr(timeSkipDone ? 'Result ready · compare versions' : 'Revising · follow progress')}</span></span><Icon name="chevron" size={16} className="timeskip-card-arrow"/></button> : null}
       {m.media?.length ? <ChatMedia items={m.media} onPreview={onPreview}/> : null}

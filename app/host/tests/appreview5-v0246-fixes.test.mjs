@@ -240,6 +240,79 @@ test('Problem 4: Thinking header is rock-solid fixed width with right-pinned tim
   assert.match(liquidCss, /\.rz__right\s*\{[^}]*flex:\s*0 0 auto;/s);
 });
 
+test('appreview9: Thinking preview shows only calm major structural milestones and never duplicates the live top headline or grabs tiny fragments', async () => {
+  const { extractReasoningSteps } = await loadTs('src/lib/reasoning.ts');
+  const rzSrc = read('src/components/ReasoningBlock.tsx');
+
+  // Exact appreview9/img_1.png scenario: casual bullets & sentences only -> top bar stays live, ZERO redundant bottom points!
+  const img1Think = [
+    '- OrbitControls from CDN.',
+    'Write file to workspace: lighthouse-island.html or voxel-lighthouse.html.',
+    'Let me write the whole HTML',
+  ].join('\n');
+  const p1 = extractReasoningSteps(img1Think);
+  assert.equal(p1.current, 'Let me write the whole HTML');
+  assert.deepEqual(p1.majorSteps, []);
+  assert.deepEqual(p1.previewSteps, []);
+
+  // Major structural headings + live sub-thought below -> top bar updates live, bottom shows ONLY distinct major milestones (<= 3, zero duplicates)!
+  const structuredThink = [
+    '## 1. Island terrain & voxel cliffs',
+    '- OrbitControls from CDN.',
+    'Write file to workspace: lighthouse-island.html.',
+    '**Lighthouse tower & rotating beam**: Build layered stone tiers and warm volumetric beam.',
+    'Now adding subtle fog falloff along the horizon.',
+    'Step 3: Ocean waves & coastal foam reflections',
+    'Let me write the whole HTML',
+  ].join('\n');
+  const p2 = extractReasoningSteps(structuredThink);
+  assert.equal(p2.current, 'Let me write the whole HTML');
+  assert.deepEqual(p2.majorSteps, [
+    'Island terrain & voxel cliffs',
+    'Lighthouse tower & rotating beam',
+    'Step 3: Ocean waves & coastal foam reflections',
+  ]);
+  assert.deepEqual(p2.previewSteps, p2.majorSteps);
+  assert.equal(p2.previewHasActive, true);
+  assert.ok(!p2.previewSteps.some(s => /OrbitControls|Write file|Let me write/i.test(s)));
+
+  // When current headline IS the latest major milestone -> omit it from bottom preview so top & bottom NEVER duplicate!
+  const onHeading = [
+    '## Architecture & layout',
+    'Choosing a single self-contained HTML file.',
+    '## Shader & lighting pass',
+  ].join('\n');
+  const p3 = extractReasoningSteps(onHeading);
+  assert.equal(p3.current, 'Shader & lighting pass');
+  assert.deepEqual(p3.previewSteps, ['Architecture & layout']);
+  assert.equal(p3.previewHasActive, false);
+  assert.ok(!p3.previewSteps.includes(p3.current), 'bottom preview never duplicates top bar');
+
+  // Only 1 heading so far (matching current) -> zero redundant bottom points!
+  const singleHeading = '## Planning the scene geometry';
+  const p4 = extractReasoningSteps(singleHeading);
+  assert.equal(p4.current, 'Planning the scene geometry');
+  assert.deepEqual(p4.previewSteps, []);
+
+  // Cap at 3 distinct major milestones even when reasoning has 5 major sections.
+  const fiveSections = [
+    '## Phase One Setup',
+    '## Phase Two Geometry',
+    '## Phase Three Materials',
+    '## Phase Four Lighting',
+    '## Phase Five Animation',
+    'Let me refine the final animation loop timing.',
+  ].join('\n');
+  const p5 = extractReasoningSteps(fiveSections);
+  assert.equal(p5.current, 'Let me refine the final animation loop timing.');
+  assert.equal(p5.previewSteps.length, 3);
+  assert.deepEqual(p5.previewSteps, ['Phase Three Materials', 'Phase Four Lighting', 'Phase Five Animation']);
+
+  // ReasoningBlock wires progress.previewSteps and progress.previewHasActive.
+  assert.match(rzSrc, /progress\.previewSteps/);
+  assert.match(rzSrc, /progress\.previewHasActive/);
+});
+
 test('Problem 5: No duplicate live tok/s in chat StatusLine, boilerplate activity filtered from step counts, and smooth live->done layout without WorkingFiles/finishedWork flash-hide jank', async () => {
   const statusSrc = read('src/components/StatusLine.tsx');
   const chatSrc = read('src/screens/Chat.tsx');

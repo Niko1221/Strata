@@ -137,7 +137,8 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
     const retryDownload = !!jobError && job?.kind === 'install' && entry?.id === work.modelId;
     const issue = error || jobError;
     const lock = useRef(false);
-    const modelWork = native?.jobs.some(j => j.state === 'running') || native?.instances.some(i => i.status !== 'error');
+    const hasLoadedLocal = !!native?.instances.some(i => i.status !== 'error');
+    const modelWork = native?.jobs.some(j => j.state === 'running') || hasLoadedLocal;
     const retry = () => { retried(n => n + 1); setSlow(false); void refreshNative(true); };
     const owningChat = () => {
         const s = getState();
@@ -162,8 +163,11 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
             const request = kind === 'install' ? { kind, args } : load && {
                 ...load, args: { ...load.args, localOnly: true, confirmedUnloadIds: [], confirmedUnloads: [] }
             };
+            const hasLoadedNow = !!current?.instances?.some(i => i.status !== 'error');
             const gate = lifecycleStatus();
-            if (!gate.allowed) throw new Error(tr(gate.reason));
+            if (!gate.allowed && (hasLoadedNow || !current || current.jobs.some(j => j.state === 'running') || /operation is in progress|Reconnect/i.test(gate.reason))) {
+                throw new Error(tr(gate.reason));
+            }
             if (!request || (kind === 'load' && (match?.saved?.config !== target.saved?.config || match?.saved?.readiness?.revision !== target.saved?.readiness?.revision))) throw new Error(tr(changed));
             const getOwner = captureChatOwner(owner);
             const result = await nativeAction<NativeJob>('operations', request, accepted => rememberChatJob(getOwner(), accepted, target, folder, pickedFolder));
@@ -230,7 +234,7 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
     } else if (!native?.available || !entry && native.catalog?.error) {
         content = <ErrorNotice message={tr(native?.available ? 'Couldn’t load the model catalog.' : 'Unable to check this computer.')}
             detail={native?.catalog?.error || undefined} action={tr('Retry')} onRetry={retry}/>;
-    } else if (!lifecycle.allowed) {
+    } else if (!lifecycle.allowed && (hasLoadedLocal || !entry)) {
         content = status('Model change unavailable', lifecycle.reason, <Btn onClick={() => go('monitor')}>{tr('View activity')}</Btn>, 'activity');
     } else if (expired) {
         content = status('Your model selection changed', 'Review the available models before continuing.',

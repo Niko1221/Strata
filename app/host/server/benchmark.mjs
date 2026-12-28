@@ -97,7 +97,7 @@ export function stagePayload(id, instance, { maxContext, now = Date.now } = {}) 
     maxTokens = 1200;
     temperature = 0.6;
   } else if (id === 'struct') {
-    prompt = 'Output a JSON array of 200 objects, no prose, no fence. Keys in order: "id" (1..200), "name" ("item_"+id), "category" (cycle alpha,beta,gamma,delta), "value" (id*7), "active" (true if id even), "tags" (["t1","t2"]). Start with [ end with ].';
+    prompt = 'Output a JSON array of 200 objects with no prose and no markdown code fences. Every object must have these exact keys and values in order: "id" (sequential integer 1..200), "status" ("active"), "region" ("us-east-1"), "role" ("worker"), "tier" ("standard"), "enabled" (true), "tags" (["prod","v1"]). Start immediately with [ and end with ].';
     maxTokens = 8192;
     temperature = 0;
   } else if (id === 'prose') {
@@ -121,8 +121,10 @@ export function stagePayload(id, instance, { maxContext, now = Date.now } = {}) 
       messages: [{ role: 'user', content: prompt }],
       max_tokens: maxTokens,
       temperature,
+      ...(id === 'struct' ? { presence_penalty: 0 } : {}),
       stream: true,
       stream_options: { include_usage: true },
+      enable_thinking: false,
       reasoning_effort: effort,
       chat_template_kwargs: { enable_thinking: false },
     },
@@ -189,25 +191,181 @@ export function benchmarkFilename(result) {
   return `Strata-Benchmark-${modelPart}-${date}.png`;
 }
 
+function normalizeVendor(value) {
+  const s = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (!s) return '';
+  if (s === 'cuda' || s === 'nvidia') return 'nvidia';
+  if (s === 'hip' || s === 'rocm' || s === 'amd') return 'amd';
+  if (s === 'sycl' || s === 'oneapi' || s === 'intel') return 'intel';
+  if (s === 'metal' || s === 'apple') return 'apple';
+  if (s === 'cpu') return 'cpu';
+  return '';
+}
+
+function gpuVendor(g) {
+  if (!g || typeof g !== 'object') return '';
+  const direct = normalizeVendor(g.vendor) || normalizeVendor(g.backend);
+  if (direct) return direct;
+  const name = String(g.name ?? '');
+  if (/\b(?:nvidia|geforce|rtx|gtx|quadro|tesla|titan|gb10|h100|h200|b100|b200|a100|l40)\b/i.test(name)) return 'nvidia';
+  if (/\b(?:amd|radeon|instinct|firepro|rx\s*\d|r9700|strix)\b/i.test(name)) return 'amd';
+  if (/\b(?:intel|arc\b|uhd\s*graphics|iris\b)/i.test(name)) return 'intel';
+  if (/\b(?:apple|m[1-9]\b)/i.test(name)) return 'apple';
+  return '';
+}
+
+function gpuMemoryGb(g) {
+  if (!g || typeof g !== 'object') return 0;
+  for (const val of [g.unified_gb, g.vram_gb, g.vramGb]) {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  const mib = Number(g.vram_total_mib ?? g.vramMib ?? 0);
+  if (Number.isFinite(mib) && mib > 0) return mib / 1024;
+  const bytes = Number(g.mem_total ?? g.vram_bytes ?? 0);
+  if (Number.isFinite(bytes) && bytes > 0) return bytes / (1024 ** 3);
+  return 0;
+}
+
+function isSoftwareAdapter(g) {
+  if (!g || typeof g !== 'object') return true;
+  if (g.software === true) return true;
+  if (normalizeVendor(g.vendor) === 'cpu' || normalizeVendor(g.backend) === 'cpu') return true;
+  const name = String(g.name ?? '').trim();
+  return /^(?:CPU(?: only)?$|Microsoft Basic (?:Display|Render)\b|llvmpipe\b|Remote Desktop\b|Virtual Display\b)/i.test(name);
+}
+
+function isLargeUmaGpu(g) {
+  if (!g || typeof g !== 'object') return false;
+  const vendor = gpuVendor(g);
+  if (vendor === 'apple') return true;
+  const unifiedGb = Number(g.unified_gb ?? 0);
+  if (Number.isFinite(unifiedGb) && unifiedGb >= 8) return true;
+  const hint = `${g.arch ?? ''} ${g.name ?? ''}`;
+  if (/\bgfx115[01]\b|\bstrix\s*(?:halo|point)\b|\b80[456]0s\b/i.test(hint)) return true;
+  return (g.uma === true || g.unified === true) && gpuMemoryGb(g) > 2;
+}
+
+function isTinyIntegratedDisplay(g) {
+  if (!g || typeof g !== 'object') return true;
+  if (isSoftwareAdapter(g)) return true;
+  if (isLargeUmaGpu(g)) return false;
+  const mem = gpuMemoryGb(g);
+  const name = String(g.name ?? '').trim();
+  if (/^(?:AMD\s+)?Radeon(?:\(TM\))?\s+Graphics$/i.test(name) && mem <= 2) return true;
+  if (/\bIntel(?:\(R\))?\s+(?:UHD|HD|Iris(?:\s+Xe)?)\s*Graphics\b/i.test(name) && mem <= 2) return true;
+  if (g.integrated === true && mem <= 2) return true;
+  if (g.uma === true && mem <= 2) return true;
+  if (mem > 0 && mem <= 2 && /^(?:amd|intel)$/.test(gpuVendor(g))) return true;
+  if (mem === 0 && !g.uma && !g.unified) return true;
+  return false;
+}
+
+function filterVendorPool(list, targetVendor) {
+  const nonSoftware = list.filter(g => g && !isSoftwareAdapter(g));
+  if (!nonSoftware.length) return [];
+  let pool = nonSoftware;
+  if (targetVendor) {
+    const matched = pool.filter(g => gpuVendor(g) === targetVendor);
+    if (matched.length) pool = matched;
+    else return [];
+  }
+  const usable = pool.filter(g => g.usable !== false);
+  if (usable.length) pool = usable;
+  const discrete = pool.filter(g => !isTinyIntegratedDisplay(g));
+  if (discrete.length) pool = discrete;
+  return pool;
+}
+
+function selectByWantedIndices(pool, wanted) {
+  if (!wanted.length || !pool.length) return [];
+  const bySensorIdx = new Map();
+  const byIdx = new Map();
+  for (const g of pool) {
+    if (Number.isInteger(g.sensorIndex) && !bySensorIdx.has(g.sensorIndex)) bySensorIdx.set(g.sensorIndex, g);
+    if (Number.isInteger(g.index) && !byIdx.has(g.index)) byIdx.set(g.index, g);
+  }
+  const picked = [];
+  const seen = new Set();
+  for (const idx of wanted) {
+    const hit = bySensorIdx.get(idx) ?? byIdx.get(idx) ?? (idx >= 0 && idx < pool.length ? pool[idx] : null);
+    if (hit && !seen.has(hit)) {
+      seen.add(hit);
+      picked.push(hit);
+    }
+  }
+  return picked;
+}
+
 /** Resolve active GPUs and total GPU memory actually used by the instance. */
-export function resolveActiveHardware({ instance, nativeHardware, hostHardware }) {
+export function resolveActiveHardware({ instance, nativeHardware, hostHardware, backend = null }) {
   const nativeGpus = Array.isArray(nativeHardware?.gpus) ? nativeHardware.gpus : [];
   const hostGpus = Array.isArray(hostHardware?.gpus) ? hostHardware.gpus : [];
   const reportedGpus = Array.isArray(instance?.metrics?.hardware?.gpus) ? instance.metrics.hardware.gpus : [];
-  const allGpus = nativeGpus.length ? nativeGpus : hostGpus;
+
+  const targetVendor =
+    normalizeVendor(backend) ||
+    normalizeVendor(instance?.backend) ||
+    normalizeVendor(instance?.metrics?.engine?.backend) ||
+    normalizeVendor(nativeHardware?.engine_vendor) ||
+    normalizeVendor(nativeHardware?.backend) ||
+    normalizeVendor(hostHardware?.accelerator?.backend) ||
+    '';
 
   const wanted = Array.isArray(instance?.gpus) && instance.gpus.length
-    ? instance.gpus
+    ? instance.gpus.filter(Number.isFinite)
     : reportedGpus.map(g => g?.index).filter(Number.isFinite);
 
+  // 1) Prefer real GPU descriptors reported directly by the running engine when they carry name + memory.
+  const namedReported = reportedGpus.filter(g => g && !isSoftwareAdapter(g) && sanitizeLabel(g.name ?? '', { max: 80 }) && (gpuMemoryGb(g) > 0 || isLargeUmaGpu(g)));
   let used = [];
-  if (wanted.length && allGpus.length) {
-    const byIdx = new Map(allGpus.map(g => [g.index, g]));
-    used = wanted.map(idx => byIdx.get(idx)).filter(Boolean);
+  if (namedReported.length) {
+    const reportedPool = targetVendor ? filterVendorPool(namedReported, targetVendor) : filterVendorPool(namedReported, '');
+    used = reportedPool.length ? reportedPool : namedReported;
   }
-  if (!used.length && allGpus.length) {
-    const usable = allGpus.filter(g => g && g.usable !== false && ((g.vram_gb ?? g.vramGb ?? 0) > 0 || (g.unified_gb ?? 0) > 0 || g.uma === true || g.unified === true));
-    used = usable.length ? usable : [];
+
+  // 2) Otherwise resolve against Control's nativeHardware (filtered by active backend vendor BEFORE indexing)
+  //    or hostHardware.gpus, excluding tiny integrated display adapters whenever a real GPU exists.
+  if (!used.length) {
+    const sources = nativeGpus.length && hostGpus.length
+      ? [nativeGpus, hostGpus]
+      : nativeGpus.length
+        ? [nativeGpus]
+        : [hostGpus];
+
+    let pool = [];
+    if (targetVendor) {
+      for (const src of sources) {
+        pool = filterVendorPool(src, targetVendor);
+        if (pool.length) break;
+      }
+    }
+    if (!pool.length) {
+      for (const src of sources) {
+        const clean = filterVendorPool(src, '');
+        if (clean.length) {
+          // If multiple vendors exist without an explicit backend hint, pick the dominant discrete vendor (prefer NVIDIA, else max VRAM).
+          const vendors = [...new Set(clean.map(gpuVendor).filter(Boolean))];
+          if (vendors.length > 1) {
+            const preferred = vendors.includes('nvidia')
+              ? 'nvidia'
+              : gpuVendor([...clean].sort((a, b) => gpuMemoryGb(b) - gpuMemoryGb(a))[0]);
+            pool = filterVendorPool(clean, preferred);
+          } else {
+            pool = clean;
+          }
+          if (pool.length) break;
+        }
+      }
+    }
+
+    if (wanted.length && pool.length) {
+      used = selectByWantedIndices(pool, wanted);
+    }
+    if (!used.length && pool.length) {
+      const withMem = pool.filter(g => gpuMemoryGb(g) > 0 || isLargeUmaGpu(g));
+      used = withMem.length ? withMem : pool;
+    }
   }
 
   const gpuNames = used
@@ -217,12 +375,12 @@ export function resolveActiveHardware({ instance, nativeHardware, hostHardware }
 
   let memTotal = 0;
   for (const g of used) {
-    const vram = Number(g.unified_gb ?? g.vram_gb ?? g.vramGb ?? 0);
+    const vram = gpuMemoryGb(g);
     if (Number.isFinite(vram) && vram > 0) memTotal += vram;
   }
   const memory = memTotal > 0 ? `${Math.round(memTotal)} GB` : '';
 
-  const cpuRaw = hostHardware?.cpu?.model ?? hostHardware?.processors?.[0]?.model ?? '';
+  const cpuRaw = hostHardware?.cpu?.model ?? hostHardware?.processors?.[0]?.model ?? nativeHardware?.cpu?.name ?? '';
   const cpu = sanitizeLabel(cpuRaw, { max: 96 });
   const ramGb = Number(nativeHardware?.ram_gb ?? hostHardware?.memory?.totalGb ?? 0);
   const ram = Number.isFinite(ramGb) && ramGb > 0 ? `${Math.round(ramGb)} GB` : '';
@@ -541,6 +699,7 @@ export async function runFourStageBenchmark({
   signal,
   nativeHardware = null,
   hostHardware = null,
+  backend = null,
   catalog = null,
   buildVersion = '',
   stageBudgetMs = DEFAULT_WRITE_BUDGET_MS,
@@ -640,7 +799,7 @@ export async function runFourStageBenchmark({
   }
 
   const topTps = Math.max(...writingSpeeds);
-  const hw = resolveActiveHardware({ instance, nativeHardware, hostHardware });
+  const hw = resolveActiveHardware({ instance, nativeHardware, hostHardware, backend });
   const installedRow = catalog?.families
     ?.flatMap(f => (f.sizes ?? []).map(s => ({ family: f, size: s })))
     .find(x => x.size.id === instance?.model);

@@ -22,7 +22,8 @@ export function ReasoningBlock({
   const body = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [stick, setStick] = useState(true);
-  const thinking = !!message.streaming && message.reasoningStartedAt !== undefined;
+  const streaming = !!message.streaming;
+  const thinking = streaming && message.reasoningStartedAt !== undefined;
   const startMs = message.reasoningStartedAt ?? (message.at ? Date.parse(message.at) : NaN);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -42,7 +43,9 @@ export function ReasoningBlock({
     : (took ? tr('Thought for {0}', [took]) : tr('Reasoning'));
   const paragraphs = open ? text.split(/\r?\n\s*\r?\n/).map(p => p.trim()).filter(Boolean) : [];
   const actionSteps = useMemo(() => meaningfulWorkSteps(workSteps), [workSteps]);
-  const recentSteps = thinking && !open && progress.steps.length > 0 ? progress.steps.slice(-3) : [];
+  // Keep up to 3 distinct major structural milestones mounted monotonically across the entire streaming turn
+  // (never unmounting/remounting during brief tool/writing gaps, and never duplicating `progress.current`).
+  const recentSteps = streaming && !open && progress.previewSteps.length > 0 ? progress.previewSteps : [];
 
   return (
     <div className="rz-wrap" data-live={thinking || undefined} data-open={open || undefined}>
@@ -88,9 +91,9 @@ export function ReasoningBlock({
         </div>
       </details>
       {recentSteps.length > 0 ? (
-        <ol className="rz__live-preview" onClick={() => setOpen(true)} aria-label={tr('Thinking…')}>
+        <ol className="rz__live-preview" data-thinking={thinking || undefined} onClick={() => setOpen(true)} aria-label={tr('Thinking…')}>
           {recentSteps.map((step, idx) => {
-            const isCurrent = idx === recentSteps.length - 1;
+            const isCurrent = thinking && progress.previewHasActive && idx === recentSteps.length - 1;
             return (
               <li key={`${idx}-${step}`} className="rz__live-step" data-current={isCurrent || undefined}>
                 <span className="rz__live-marker" aria-hidden="true">

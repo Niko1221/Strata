@@ -71,7 +71,7 @@ interface RenderResponse {
   height?: number;
 }
 
-type CardStyle = 'rank' | 'standard';
+type CardStyle = 'standard' | 'rank';
 type ShareAction = 'save' | 'x' | 'reddit';
 
 const DEFAULT_STAGES: StageProgress[] = [
@@ -167,7 +167,7 @@ function BenchmarkSheet({
   const [error, setError] = useState('');
   const [report, setReport] = useState<BenchmarkReport | null>(null);
   const [previousReport, setPreviousReport] = useState<BenchmarkReport | null>(null);
-  const [style, setStyle] = useState<CardStyle>('rank');
+  const [style, setStyle] = useState<CardStyle>('standard');
   const [showGpu, setShowGpu] = useState(true);
   const [showCpu, setShowCpu] = useState(true);
   const [showRam, setShowRam] = useState(true);
@@ -483,8 +483,8 @@ function BenchmarkSheet({
       ariaLabel={tr('Card style')}
       onChange={value => setStyle(value)}
       options={[
-        { value: 'rank', label: tr('Rank card'), disabled: rendering || !!busyAction },
         { value: 'standard', label: tr('Standard card'), disabled: rendering || !!busyAction },
+        { value: 'rank', label: tr('Rank card'), disabled: rendering || !!busyAction },
       ]}
     />
   ) : null;

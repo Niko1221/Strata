@@ -16,12 +16,14 @@ export function StatusLine({
   showingDraft = false,
   hasActiveStage = false,
   hasLiveWork = false,
+  hasLiveHeader = false,
 }: {
   sessionId: string | null;
   requestId?: string;
   showingDraft?: boolean;
   hasActiveStage?: boolean;
   hasLiveWork?: boolean;
+  hasLiveHeader?: boolean;
 }) {
   const session = useStore(s => s.sessions.find(chat => chat.id === sessionId) ?? null);
   const { last, frame, stalled, status, now, prefill } = useChatReadout(session);
@@ -31,6 +33,10 @@ export function StatusLine({
     last.drafts?.some(d => d.target === frame.args?.target && d.name === frame.args?.tool);
   const isReadingPrefill = prefill?.kind === 'reading';
   const isQueued = prefill?.kind === 'queued';
+  // When ReasoningBlock or StageChecklist is already displaying live turn status + elapsed time,
+  // avoid flickering StatusLine in and out across rapid thinking <-> tool <-> writing transitions
+  // unless an essential prefill progress bar, queue notice, or stall alert needs to be shown.
+  if (hasLiveHeader && !isReadingPrefill && !isQueued && !stalled) return null;
   // If an active tool is already displayed inline in StageChecklist and we are not prefilling/queued/stalled, avoid duplicating it.
   if (hasActiveStage && !isReadingPrefill && !isQueued && !stalled && frame?.phase === 'tool') return null;
   const hasPrefillCounts = isReadingPrefill && prefill.total !== null && prefill.total > 0;

@@ -1827,7 +1827,7 @@ async function api(req, res, path, method, url) {
    if(!target)return error(res,404,'No benchmark result is available yet.');
    try{
     const card=await renderBenchmarkCard(target,{
-     style:body?.style==='standard'?'standard':'rank',
+     style:body?.style==='rank'?'rank':'standard',
      showGpu:body?.showGpu!==false,
      showCpu:body?.showCpu!==false,
      showRam:body?.showRam!==false,

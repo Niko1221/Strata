@@ -13,10 +13,12 @@ import {
   filler,
   normalizeBenchmarkReport,
   prefillText,
+  resolveActiveHardware,
   runFourStageBenchmark,
   sanitizeBenchmarkForCard,
   stagePayload,
 } from '../server/benchmark.mjs';
+import { detect as detectHostHardware } from '../server/hardware.mjs';
 import { findCardsBinary, renderBenchmarkCard } from '../server/benchmark-cards.mjs';
 import { saveSnapshot, sanitizeSnapshotFilename } from '../server/snapshot.mjs';
 import { createNativeControl } from '../server/native-control.mjs';
@@ -170,9 +172,24 @@ test('Part 2: stagePayload turns thinking OFF per model family, uses exact setti
   const qwen = stagePayload('struct', { apiModelId: 'qwen4', arch: 'qwen4_35b' });
   assert.equal(qwen.payload.max_tokens, 8192);
   assert.equal(qwen.payload.temperature, 0);
+  assert.equal(qwen.payload.presence_penalty, 0);
   assert.equal(qwen.payload.stream, true);
+  assert.equal(qwen.payload.enable_thinking, false);
   assert.equal(qwen.payload.reasoning_effort, 'none');
   assert.deepEqual(qwen.payload.chat_template_kwargs, { enable_thinking: false });
+  // Structured JSON prompt must be drafter-friendly (no id*7 arithmetic or alternating logic)
+  const structPrompt = qwen.payload.messages[0].content;
+  assert.match(structPrompt, /JSON array of 200 objects/);
+  assert.match(structPrompt, /"status"/);
+  assert.match(structPrompt, /"region"/);
+  assert.match(structPrompt, /"enabled"/);
+  assert.doesNotMatch(structPrompt, /id\*7|even|cycle alpha/i);
+
+  // Real Qwen4 instance uses reasoning_effort: 'off' + enable_thinking: false
+  const qwen4Real = stagePayload('struct', { model: 'qwen4-35b-a3b-compact', apiModelId: 'Qwen4-35B-A3B', arch: 'qwen4exp_q4_lite' });
+  assert.equal(qwen4Real.payload.reasoning_effort, 'off');
+  assert.equal(qwen4Real.payload.enable_thinking, false);
+  assert.deepEqual(qwen4Real.payload.chat_template_kwargs, { enable_thinking: false });
 
   const glimmer = stagePayload('conv', { apiModelId: 'muse-glimmer-1.5-30b', arch: 'muse-glimmer' });
   assert.equal(glimmer.payload.reasoning_effort, 'low');
@@ -435,13 +452,127 @@ test('Part 2: UI places Benchmark left of Load/Unload in ModelLibrary, next to S
   assert.match(mon, /icon="bench"[\s\S]{0,260}tr\('Benchmark'\)[\s\S]{0,200}tr\('Share snapshot'\)/);
 
   const dlg = readSrc('src/components/BenchmarkDialog.tsx');
-  assert.match(dlg, /tr\('Rank card'\)/);
-  assert.match(dlg, /tr\('Standard card'\)/);
+  assert.match(dlg, /useState<CardStyle>\('standard'\)/, 'Standard card is the primary default style');
+  const stdPos = dlg.indexOf("tr('Standard card')");
+  const rankPos = dlg.indexOf("tr('Rank card')");
+  assert.ok(stdPos > 0 && rankPos > stdPos, 'Segmented toggle places Standard card first, Rank card second');
   assert.match(dlg, /tr\('Load & Benchmark'\)/);
   assert.match(dlg, /tr\('Save Image'\)/);
   assert.match(dlg, /tr\('Share to X'\)/);
   assert.match(dlg, /tr\('Share to Reddit'\)/);
   assert.doesNotMatch(dlg, /video\.mp4|Download video|Save video/i);
+});
+
+test('Part 2: resolveActiveHardware filters by active backend vendor and excludes integrated display GPUs before applying device indices', async () => {
+  // 1) Classic dual-GPU bug: Control nativeHardware restarts index at 0 per vendor (NVIDIA idx 0 + AMD Ryzen iGPU idx 0).
+  const dualNative = {
+    engine_vendor: 'nvidia',
+    ram_gb: 64,
+    gpus: [
+      { index: 0, vendor: 'nvidia', name: 'NVIDIA GeForce RTX 5070', vram_gb: 11.9, usable: true, id: 'nvidia:0' },
+      { index: 0, vendor: 'amd', name: 'AMD Radeon(TM) Graphics', vram_gb: 0.5, uma: true, usable: false, id: 'amd:0' },
+    ],
+  };
+  const resolvedDual = resolveActiveHardware({
+    instance: { gpus: [0], backend: 'cuda' },
+    nativeHardware: dualNative,
+    hostHardware: { cpu: { model: 'AMD Ryzen 5 7600 6-Core Processor' }, memory: { totalGb: 63.1 } },
+  });
+  assert.equal(resolvedDual.gpu, 'NVIDIA GeForce RTX 5070');
+  assert.equal(resolvedDual.memory, '12 GB');
+  assert.doesNotMatch(resolvedDual.gpu, /Radeon/i);
+
+  // 2) Reversed global indices in hostHardware (iGPU at index 0, discrete NVIDIA RTX 5070 at index 1) with CUDA instance.gpus = [0].
+  const reversedHost = {
+    cpu: { model: 'AMD Ryzen 5 7600 6-Core Processor' },
+    memory: { totalGb: 63.1 },
+    accelerator: { backend: 'cuda' },
+    gpus: [
+      { index: 0, vendor: 'amd', name: 'AMD Radeon(TM) Graphics', vramGb: 0.4, unified: false, backend: 'vulkan' },
+      { index: 1, sensorIndex: 0, vendor: 'nvidia', name: 'NVIDIA GeForce RTX 5070', vramGb: 11.9, unified: false, backend: 'cuda' },
+    ],
+  };
+  const resolvedHost = resolveActiveHardware({
+    instance: { gpus: [0], backend: 'cuda' },
+    nativeHardware: null,
+    hostHardware: reversedHost,
+  });
+  assert.equal(resolvedHost.gpu, 'NVIDIA GeForce RTX 5070');
+  assert.equal(resolvedHost.memory, '12 GB');
+
+  // 3) Discrete AMD GPU + tiny Ryzen iGPU on HIP -> picks discrete R9700, excludes 0.5 GB Radeon(TM) Graphics.
+  const amdDiscrete = resolveActiveHardware({
+    instance: { gpus: [0], backend: 'hip' },
+    nativeHardware: {
+      engine_vendor: 'amd',
+      ram_gb: 128,
+      gpus: [
+        { index: 0, vendor: 'amd', name: 'AMD Radeon(TM) Graphics', vram_gb: 0.5, uma: true, usable: false },
+        { index: 0, vendor: 'amd', name: 'AMD Radeon AI PRO R9700', vram_gb: 32, usable: true },
+      ],
+    },
+    hostHardware: null,
+  });
+  assert.equal(amdDiscrete.gpu, 'AMD Radeon AI PRO R9700');
+  assert.equal(amdDiscrete.memory, '32 GB');
+
+  // 4) Strix Halo APU (large UMA, no discrete GPU) on HIP -> keeps the APU cleanly.
+  const strixHalo = resolveActiveHardware({
+    instance: { gpus: [0], backend: 'hip' },
+    nativeHardware: {
+      engine_vendor: 'amd',
+      ram_gb: 128,
+      gpus: [
+        { index: 0, vendor: 'amd', name: 'AMD Radeon 8060S Graphics', arch: 'gfx1151', uma: true, unified_gb: 96, usable: true },
+      ],
+    },
+    hostHardware: null,
+  });
+  assert.equal(strixHalo.gpu, 'AMD Radeon 8060S Graphics');
+  assert.equal(strixHalo.memory, '96 GB');
+
+  // 5) Intel Arc discrete + tiny Intel UHD iGPU on SYCL -> picks Arc Pro B70.
+  const intelArc = resolveActiveHardware({
+    instance: { gpus: [0], backend: 'sycl' },
+    nativeHardware: {
+      engine_vendor: 'intel',
+      ram_gb: 128,
+      gpus: [
+        { index: 0, vendor: 'intel', name: 'Intel(R) UHD Graphics 770', vram_gb: 0.5, integrated: true, usable: false },
+        { index: 0, vendor: 'intel', name: 'Intel Arc Pro B70', vram_gb: 32, usable: true },
+      ],
+    },
+    hostHardware: null,
+  });
+  assert.equal(intelArc.gpu, 'Intel Arc Pro B70');
+  assert.equal(intelArc.memory, '32 GB');
+
+  // 6) Engine-reported named GPUs win directly when they carry real name + memory.
+  const reportedWin = resolveActiveHardware({
+    instance: {
+      gpus: [0],
+      backend: 'cuda',
+      metrics: { hardware: { gpus: [{ index: 0, name: 'NVIDIA GeForce RTX 5090', vram_gb: 32 }] } },
+    },
+    nativeHardware: dualNative,
+    hostHardware: reversedHost,
+  });
+  assert.equal(reportedWin.gpu, 'NVIDIA GeForce RTX 5090');
+  assert.equal(reportedWin.memory, '32 GB');
+
+  // 7) Live check against real server/hardware.mjs detect() on this host (never picks tiny iGPU when discrete GPU exists).
+  const liveHost = await detectHostHardware({ force: true });
+  const hasDiscreteNvidia = liveHost.gpus.some(g => g.vendor === 'nvidia' && g.vramGb > 2);
+  if (hasDiscreteNvidia) {
+    const liveResolved = resolveActiveHardware({
+      instance: { gpus: [0], backend: 'cuda' },
+      nativeHardware: null,
+      hostHardware: liveHost,
+    });
+    assert.match(liveResolved.gpu, /NVIDIA|RTX|GeForce/i);
+    assert.doesNotMatch(liveResolved.gpu, /Radeon\(TM\) Graphics|Microsoft Basic/i);
+    assert.match(liveResolved.memory, /^\d+ GB$/);
+  }
 });
 
 // ---------------------------------------------------------------------------

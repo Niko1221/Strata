@@ -146,6 +146,8 @@ export interface AppState extends Omit<Prefs, 'sizeDefaults' | 'hideFailedTools'
   agentAsks: Record<string, AgentAsk[]>;
   /** All chats with a turn; `streaming` is about the open one. */
   liveChats: number;
+  /** Chats currently running a local (non-remote) model turn. */
+  localLiveChats: number;
   toasts: Toast[];
   /** Until it is retried or dismissed: a toast is gone after five seconds. */
   actionError: { message: string; label: string; retry: () => void } | null;
@@ -411,6 +413,7 @@ let state: AppState = {
   openingChat: null,
   streaming: false,
   liveChats: 0,
+  localLiveChats: 0,
   toasts: [],
   actionError: null,
   busy: {},
@@ -420,7 +423,7 @@ const listeners = new Set<() => void>();
 
 /** `agent`: the host runs it as an agent turn. */
 interface LiveTurn {
-  abort: AbortController; agent: boolean; requestId?: string; follower?: boolean;
+  abort: AbortController; agent: boolean; remote?: boolean; requestId?: string; follower?: boolean;
   context?: string; stopping?: boolean; uncertain?: boolean; modeChanging?: boolean; stopAnswer?: Promise<void>;
   /** A Time-skip run that another window started: that one may be open and save it. */
   looks?: boolean;
@@ -517,12 +520,13 @@ export async function refreshMonitor(read: () => Promise<MonitorState>) {
 }
 
 export function lifecycleStatus(s = state) {
-  return lifecyclePolicy({ connected: s.connection === 'live', streaming: !!s.streaming || s.liveChats > 0, stats: s.serving?.stats, busy: s.busy });
+  const localStreaming = s.localLiveChats > 0 || (!!s.streaming && !s.remoteModel);
+  return lifecyclePolicy({ connected: s.connection === 'live', streaming: localStreaming, stats: s.serving?.stats, busy: s.busy });
 }
 /** The lifecycle status without subscribing to the whole store: such a screen must not redraw on every monitor tick. */
 export function useLifecycle() {
   const connected = useStore(s => s.connection === 'live');
-  const streaming = useStore(s => !!s.streaming || s.liveChats > 0);
+  const streaming = useStore(s => s.localLiveChats > 0 || (!!s.streaming && !s.remoteModel));
   const stats = useStore(s => s.serving?.stats);
   const busy = useStore(s => s.busy);
   return lifecyclePolicy({ connected, streaming, stats, busy });
@@ -2679,7 +2683,8 @@ function markTurn(sessionId: string, turn: LiveTurn | null) {
     previous.releaseWakes(!turn && last?.role === 'assistant' && last.requestId === previous.requestId ? last : undefined);
   }
   if (turn) liveTurns.set(sessionId, turn); else liveTurns.delete(sessionId);
-  set({ streaming: !!state.activeSession && liveTurns.has(state.activeSession), liveChats: liveTurns.size });
+  const localLiveChats = [...liveTurns.values()].filter(t => !t.remote).length;
+  set({ streaming: !!state.activeSession && liveTurns.has(state.activeSession), liveChats: liveTurns.size, localLiveChats });
   document.documentElement.dataset.streaming = liveTurns.size ? 'true' : 'false';
 }
 
@@ -3232,7 +3237,7 @@ export async function sendMessage(text: string, options: {
   const asked = !!source && sessionWriter.dirty(source);
   let requested = false;
   const turnAbort = new AbortController();
-  const turn: LiveTurn = { abort: turnAbort, agent: false, requestId, follower: !!options.follower,
+  const turn: LiveTurn = { abort: turnAbort, agent: false, remote: !!remoteModel, requestId, follower: !!options.follower,
     pendingQuestionAt: reattach || resume || planStart ? undefined : previous.length - (replaceUnsent ? 2 : 0),
     context: deliveryContext(source) };
   if (turn.follower) sessionWriter.suspend(sessionId, true);
@@ -3458,6 +3463,10 @@ export async function sendMessage(text: string, options: {
         if (type === 'queued') {
           if (requestId) patchAssistant(m => ({ ...m, requestId }));
         } else if (type === 'start') {
+          if (typeof frame.remoteModel === 'boolean' && turn.remote !== frame.remoteModel) {
+            turn.remote = frame.remoteModel;
+            set({ localLiveChats: [...liveTurns.values()].filter(t => !t.remote).length });
+          }
           if (remoteModel && frame.remoteModel === true && !reattach) observeRemote(remoteModel, 'available');
           patchAssistant((m) => ({
             ...m, demo: frame.demo === true, remoteModel: typeof frame.remoteModel === 'boolean' ? frame.remoteModel : m.remoteModel,

@@ -10,7 +10,7 @@ macro_rules! marks {
 }
 marks! {
     r"(?i)^qwen" => "qwen-color",
-    r"(?i)^(?:tencent[ /-])?(?:hy4|hunyuan)\b" => "hunyuan-color",
+    r"(?i)^(?:tencent[ /-])?(?:hy4(?:\.\d+)?|hunyuan)\b" => "hunyuan-color",
     r"(?i)^(?:inclusionai[ /-])?ling(?:\d|\b)" => "ling-color",
     r"(?i)^(?:inkling|thinking[ -]?machines)" => "thinkingmachines",
     r"(?i)^(?:nemochonk|mistral|ministral|devstral|magistral)" => "mistral-color",
@@ -23,7 +23,7 @@ marks! {
     r"(?i)^(?:nvidia|nemotron)\b" => "nvidia-color",
     r"(?i)^(?:xai|grok)\b" => "xai",
     r"(?i)^(?:z\.?ai|glm)\b" => "zai",
-    r"(?i)^muse[ -]glimmer" => "muse-glimmer",
+    r"(?i)^(?:meta[ /-])?(?:muse[ -]?glimmer|glimmer)\b" => "muse-glimmer",
 }
 
 /// The mark for a model's id: its own name decides, then the organisation before the slash.
@@ -83,6 +83,13 @@ mod tests {
         assert!(is("unsloth/DeepSeek-V4.1-Flash-GGUF", "<title>DeepSeek"));
         assert!(is("openai/gpt-oss-20b", "<title>OpenAI"));
         assert!(is("deepseek-ai/custom", "<title>DeepSeek"));
+        assert!(mark("Meta Muse-Glimmer 1.5 30B").is_some());
+        assert!(is("Tencent Hy4.1-Flash", "<title>Hunyuan"));
+        assert!(is("DeepSeek-V4.1-Flash-1214", "<title>DeepSeek"));
+        assert!(is("Qwen4-35B-A3B", "<title>Qwen"));
+        assert!(is("Mistral 5 NemoChonk Nano", "<title>Mistral"));
+        assert!(is("Ling 3.2 Air", "<title>Ling"));
+        assert!(mark("Inkling 2 Mini").is_some());
         assert!(mark("my-own-model").is_none() && mark("").is_none());
     }
     #[test]

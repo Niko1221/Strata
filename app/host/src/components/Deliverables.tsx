@@ -277,12 +277,14 @@ function useThrottled<T>(value: T, ms: number, cleared: (v: T) => boolean): T {
  * The files (or commands) the model is writing right now, from `message.drafts`: each is one open activity line with the file's name, its growing size
  * and the last lines of its text. It draws nothing while there is nothing being written, and takes the place of the ordinary card when the call is whole.
  */
-export function DraftLines({ drafts, sessionId, onPreview }: { drafts: ToolDraft[] | undefined; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
+export function DraftLines({ drafts, sessionId, onPreview, compact = false }: { drafts: ToolDraft[] | undefined; sessionId: string; onPreview: (a: PreviewArtifact) => void; compact?: boolean }) {
   const shown = useThrottled(drafts, 350, v => !v?.length);
   if (!drafts?.length || !shown?.length) return null;
   return <>{shown.map(d => {
     const file = d.target ? d.target.split(/[\\/]/).filter(Boolean).at(-1) : '';
     const verb = tr(d.verb ?? (d.scope === 'shell' ? 'Running a command' : 'Writing a file'));
-    return <ActivityLine key={d.id} group={groupFromDraft(d, file ? `${verb} · ${file}` : verb)} sessionId={sessionId} onPreview={onPreview}/>;
+    const group = groupFromDraft(d, file ? `${verb} · ${file}` : verb);
+    if (compact && group.live) group.live = { ...group.live, tail: undefined };
+    return <ActivityLine key={d.id} group={group} sessionId={sessionId} onPreview={onPreview}/>;
   })}</>;
 }

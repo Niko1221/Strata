@@ -44,7 +44,7 @@ const PNG_MAGIC = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 export async function renderBenchmarkCard(
   result,
   {
-    style = 'rank',
+    style = 'standard',
     showGpu = true,
     showCpu = true,
     showRam = true,
