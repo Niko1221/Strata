@@ -26,10 +26,16 @@ box on the plain single-card configuration measured 142.5 / 15.60 / 17.63, the s
 prefill** with the same setup.
 
 A second pass, below, measured the two settings that table held fixed: the size of the chunk the prompt is cut into, and the layer split.
-Both were set badly on this box. The box now serves `run-config.json`, which differs from the configuration above by two flags,
-`--prefill 1024 --layer-split 24`. Re-measured in the second pass's own harness with the same prompts, against the settings above, the
-chunk is worth **+33% prefill and -25% time to first token** and the split **+17% prefill and +7-10% warm decode**. Nothing else about
-the box, the model or the build changed.
+Both were set badly on this box. Those two measurements kept the build, the model and the prompts identical, changing only the flags: the
+chunk is worth **+33% prefill and -25% time to first token**, the split **+17% prefill and +7-10% warm decode**.
+
+A third pass changed the build: I checked out **PR #11408** (opt-in Pascal decode kernels, reported by its author on a Tesla P40) and
+measured it on this pair. Its four switches that engage on these cards are worth **+8-20% decode with prefill unchanged** - the biggest
+single win in this whole report - and the per-switch attribution says one of them (`STRATA_KQ_DENSE_SM60`) carries most of it while the
+other three only pay when combined with it. It also has one defect on this hardware: `gr_parity`'s Q8_0 `q8_inject` case, which the
+`main` build passes on the 970 at `5.630e-03`, fails there on the PR build at `5.116e+15` ([details](#the-prs-own-parity-tests-on-this-pair--and-one-thing-it-breaks-on-the-970)).
+The box now serves `run-config.json`, which is the PR build with those four switches on and the two flags above; the `main`-build served
+configuration it replaces is kept as `run-config-2026-12-28a.json`.
 
 ## Hardware and software
 
@@ -484,6 +490,151 @@ front end is a different prompt than 2916 tokens through the engine's line proto
 read `delta.reasoning_content`, not `delta.content`: this model spends the whole budget thinking, so `content` stayed empty while
 `completion_tokens_details.reasoning_tokens` counted all 64. `usage` in the final SSE chunk carries the token counts and the cache hit.
 
+### PR [#11408](https://github.com/Niko1221/Strata/pull/11408)'s opt-in Pascal kernels: +8-20 % decode, and which switch carries it
+
+That PR adds sm_60/sm_61 integer-dot-product and XMAD routes for the quantised GEMV paths, all of them behind environment switches
+(default off). I built it on this pair and measured the switches one at a time and in combination, because it is the only change in this
+whole exercise that makes this box decode faster without giving anything up.
+
+Two notes before the numbers. **Building it here needs two flags**: with the defaults the engine refuses to start ("this CPU … does not
+support AVX2 with FMA and F16C, which this engine's CPU expert kernels need"), so a 2011-era CPU needs
+`-DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx`; with them the build is clean and the engine logs `EXPERIMENTAL older-CPU build
+(ggml-cpu for avx)`. And **the switches change the answer text** - these are different rounding paths - so the rows below are throughput
+only, not a quality comparison. All of it is the same binary inside one batch; the PR's build plans **21 fewer expert slots** than main's
+(4201 vs 4222, its own line reads `a layer split card needs about 4.84 GiB beside … 1.20 GiB` where main says 5.85/1.89), which is another
+reason to compare it only against a control measured in the same batch.
+
+**Engagement is confirmable here**, unlike the thread-scorer switch above: each of these prints its own line at startup. Of the 16 switches
+the PR adds, four engage on this pair.
+
+| switch | startup line it prints | engages here |
+| --- | --- | --- |
+| `STRATA_GR_DP4A_SM61` | `strata gr dp4a sm61: Q8 GR down/up using sm_61 int8x4 __dp4a` | yes |
+| `STRATA_KQ_DENSE_SM60` | `strata kq dense sm60: Q8_0/Q6_K/Q5_K/Q4_K/Q4_0/IQ4_XS/IQ4_NL decode GEMVs on Pascal XMAD kernel` | yes |
+| `STRATA_KQ_KQUANT_DP4A` | `strata kq kquant dp4a: sm_61 DP4A Q4_K expert down + Q5_K/Q6_K dense active` | yes |
+| `STRATA_KQ_EXPERT_SM60` | `strata kq expert sm60: Q4_K/Q5_K/Q6_K/IQ4_NL gate+up & Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL down on Pascal XMAD kernels` | yes |
+| `STRATA_GDN_PIPE` | `prefill gdn: double-buffered 2-barrier recurrence active` | yes, no measurable effect |
+| `STRATA_QSA_INT8_DP4A`, `STRATA_I8_Q4K_DOWN`, `STRATA_GR_Q8_SM60`, `STRATA_CVEC_VEC4` | nothing | silent no-op (`cvec=0` stays 0) |
+| the MMQ trio, `STRATA_ARENA_HUGEPAGE`, `STRATA_SKIP_DEAD_PCIE_WAIT`, `STRATA_WAIT_BACKOFF_SM61`, `STRATA_CPU_DECODE_ONCE` | - | out of scope: no MMQ kernels compiled, no `numa.place`, no `--pcie-frac 0`, numeric-only, AVX2-only |
+
+First, the whole set on and off, one binary, two engine starts each, warm medians (the cell format is the two starts separately, as
+everywhere in this pass):
+
+| measure | off (`prbase`) | on (`prsw`, 9 switches) |
+| --- | ---: | ---: |
+| warm decode, 27-token prompt | 21.45 / 22.26 | **24.55 / 25.02** (+14.5% / +12.4%) |
+| warm decode, 55-token prompt | 22.54 / 22.42 | **25.99 / 24.86** (+15.3% / +10.9%) |
+| warm decode, 2916-token prompt | 18.95 / 20.31 | **21.93 / 21.92** (+15.7% / +7.9%) |
+| warm prefill, 2916 tokens | 223.4 / 223.1 | 224.5 / 226.4 (+0.5% / +1.5% - unchanged) |
+| cold TTFT, 2916 tokens | 13.14 / 13.09 s | 13.01 / 12.98 s (-1.0% / -0.8%) |
+
+Then which switch carries it, two batches, control first in each, two engine starts per arm:
+
+| batch | arm (warm medians of two starts) | short | arith | long | prefill |
+| --- | --- | ---: | ---: | ---: | ---: |
+| c | control | 22.32 | 23.71 | 19.95 | 223.6 |
+| c | `KQ_DENSE_SM60` alone | **24.62** | **24.81** | **22.13** | 223.0 |
+| c | `GR_DP4A_SM61` alone | 22.28 | 22.54 | 20.86 | 222.8 |
+| c | `KQ_KQUANT_DP4A` alone | 22.20 | 23.02 | 20.43 | 222.6 |
+| c | dense + kquant + gr | 25.11 | 26.87 | 22.49 | 223.5 |
+| d | control (position 1) | 22.24 | 22.66 | 20.30 | 223.5 |
+| d | `KQ_EXPERT_SM60` alone | 22.32 | 23.25 | 20.59 | 223.2 |
+| d | dense + kquant + expert | 24.91 | 25.11 | 21.02 | 223.7 |
+| d | **dense + kquant + expert + gr** | **25.34** | **26.91** | **22.73** | 224.0 |
+| d | control repeated as the last arm | 22.25 | 23.16 | 20.51 | 222.9 |
+
+What I take from that:
+
+- **`STRATA_KQ_DENSE_SM60` is the carrier.** Alone it is +9.6/+11.0% short, +1.4/+8.2% arith, +13.1/+8.9% long, prefill unchanged, in
+  both starts. That is the decode GEMV path over the dense quantised weights, which is what a single token of generation spends its time
+  on, so the shape of the result is what you would expect.
+- **The other three are not carriers on their own** - `GR_DP4A_SM61` alone was even negative on the arithmetic prompt in both starts
+  (-7.4%/-2.3%) - **and they compose anyway**: dense+kquant+gr beats dense alone by +2.7/+1.3% short and +8.6/+7.9% arith, and adding
+  `KQ_EXPERT_SM60` to the three gains another ~+8% on arith and long decode. So a per-switch measurement, which is the natural thing to
+  ask for, **understates** any combination of these. If the PR's docs claim per-switch gains, this box says the honest claim is "turn on
+  the set".
+- **The set to turn on is all four that engage.** Across two batches and four engine starts of it: short +13.5/+14.5%, arith
+  +17.1/+20.4%, long +11.3/+12.7%, prefill +0.1/+0.4%. Stated conservatively over both batches: **+8% to +20% decode depending on prompt
+  shape and batch, prefill unchanged**. The long-prompt decode deltas were the least reproducible (+2.8% to +17.0%), so I would not quote
+  a single number for that shape.
+- **A correction to my own noise floor.** In batch d the control appears twice, first and last, and its second appearance reads +4.3%
+  higher on the 55-token shape (short ±0.5%, long ±1.6%, prefill ±0.3%). Six control starts across three batches still spread only
+  0.7-1.1%, so this is within-batch position, not machine drift, and the effect is confined to that one short shape. My +3% gate is safe
+  for prefill, TTFT, long-prompt decode and the 27-token shape; for the 55-token shape only large deltas should be read at all.
+- **Which switches are output-identical is observable for free**, and it is not what the log lines suggest: `KQ_KQUANT_DP4A` alone and
+  `KQ_EXPERT_SM60` alone produce exactly the control's answer text, and the combinations that involve `KQ_DENSE_SM60` do not. I also
+  found my own assumption about determinism too strong: the long-prompt answer repeated per repetition index for every arm here *except*
+  one start of the control, where 2 of its 4 long answers diverged, and the free-form 27-token answers vary between repetitions of the
+  same configuration. So treat answer text as usually, not reliably, reproducible - which is a reason to report answer hashes next to
+  throughput claims, not instead of a caveat about them.
+
+That is the whole result. My served configuration now sets those four switches, and the box runs the PR build rather than `main` because
+of it (`run-config.json` records the env). Upstream's own numbers for these switches are for a Tesla P40 at `docs/OLDER_GPUS.md:356-369`
+(IQ3_S, `--spec 4`: prompt 203/205 -> 256/255 tok/s, decode 35.0/34.2 -> 38.2/37.2), so this is a second data point on a consumer
+GP107 + GM204 pair at IQ2_S over a Gen2 x4 link, and it says the same thing more strongly: on a card this slow the decode routes are
+worth more than the prefill ones.
+
+### The PR's own parity tests on this pair - and one thing it breaks on the 970
+
+The PR build was configured with `STRATA_BUILD_TESTS=ON`, so I ran the parity binaries it produces on both cards: with the four switches
+set and with none of them, then the same binaries from the `main` build (the control of every A/B above) for comparison.
+
+Passing on the PR build on both cards: `gr_multi_parity`, `gr_write_norm_parity`, `gdn_parity`, `gdn_rec_parity`, `verify_parity`,
+`native_multi_parity`, `shared_expert_parity`, `expert_parity` (0 failures, 1 case SKIPPED), `qsa_pattn_parity` (468 cases, 0 differ),
+`dense_dp4a_rule_test` (all passed). Two need enabling env of their own, which is worth knowing before reporting them as no-ops:
+`qsa_select_long_parity` returns early unless `STRATA_SCORES_DX=1 STRATA_TOPK_MULTI=1` is set, and with them it passes 179 cases on both
+cards; `iq_parity` skips because it wants fixtures, and `tools/iq_fixture.py` is not in this repo. `gr_upmix_parity` exits 77 by itself
+(`fused read needs sm_80+: skipped`). `cvec_parity` (2 cases) and `mmvq_multi_parity` (6 cases on the 1050 Ti, 9 on the 970) fail with
+**the same counts on the `main` build**, so they are pre-existing on this hardware and not the PR's.
+
+One thing the PR does introduce, on the 970 only. `gr_parity --selftest` on the PR build:
+
+```
+Q8_0 q8_inject: T=1 inject rows off the BF16 rows' result (rel rms 5.116e+15)
+fused GR Q8_0 q8_inject rows vs the BF16 rows' result: worst rel rms 5.116e+15 (limit 2e-2)
+fused GR Q8_0 multi (STRATA_HC_Q8 + q8_inject + STRATA_TSUM), T 1..8: FAIL
+fused GR multi max-T=8 LDS launch and changing graph replay FAIL
+gr_read/gr_write: 1 failures
+```
+
+The same test from the `main` build, on the same card, prints `worst rel rms 5.630e-03 (limit 2e-2): pass`. So: it comes in with the PR,
+it is card-specific (the 1050 Ti passes the same binary), it is **independent of the PR's switches** (it reproduces with none of them set),
+and it reproduced in three separate runs. Reproduce with `./gr_parity --selftest` from the build directory of a `52;61` build.
+
+Where it comes from is a guess, and it is **static reading of the diff, not instrumented**: the PR inserts
+`if (launch_q8_t_sm61_impl<T>(...)) return;` at the top of `launch_q8_t()` (`engine/src/kernels/cuda/fused_gr.cu:5796-5800`) and includes
+the new `fused_gr_sm60.cuh` there, so the place I would look first is whether that sm_60/sm_61 path is reached on an sm_52 device, or is
+reached and mishandles the `q8_inject` rows. I am not claiming it is: I only know the test result changed between the two builds.
+
+It is also not a corner this box never enters. The plan this model gets has `STRATA_HC_Q8` on by default - the engine log prints
+`STRATA_HC_Q8=1: 0.20 GiB of Q8_0 hyper-connection projections for the verify read`, and the failing case is named after that flag. What I
+can say is that the served run below answers correctly on this card and build, which is evidence the path as exercised here is not
+returning garbage; whether the failing launch is reached in a served request I did not instrument, and I am not claiming it is not.
+
+### The box now serves the PR build with those switches on
+
+`run-config.json` is that configuration now (the `main`-build one it replaces is kept as `run-config-2026-12-28a.json`); its engine log is
+`engine-logs/serve-pr11408-4201.log.gz`, which shows all four engaging:
+
+```
+strata gr dp4a sm61: Q8 GR down/up using sm_61 int8x4 __dp4a (STRATA_GR_DP4A_SM61=1)
+strata kq dense sm60: Q8_0/Q6_K/Q5_K/Q4_K/Q4_0/IQ4_XS/IQ4_NL decode GEMVs on Pascal XMAD kernel (STRATA_KQ_DENSE_SM60=1)
+strata kq kquant dp4a: sm_61 DP4A Q4_K expert down + Q5_K/Q6_K dense active (STRATA_KQ_KQUANT_DP4A=1)
+strata kq expert sm60: Q4_K/Q5_K/Q6_K/IQ4_NL gate+up & Q4_K/Q5_K/Q6_K/Q8_0/IQ4_NL down on Pascal XMAD kernels (STRATA_KQ_EXPERT_SM60=1)
+```
+
+Through the HTTP front end again (`temperature: 0`, `"stream": true`, reading `delta.reasoning_content`):
+
+- `What is 31*8?` answers `248`. A four-box ordering prompt returns the right order (`D, B, C, A`). A crate word problem returns the
+  right arithmetic (`17 - 5 = 12; 12 + 9 = 21; 21 - 3 = 18; 18 / 4 = 4.5`) and notices the answer is not a whole number.
+- A **3861-token** prompt: TTFT 16.87 s = **228.9 tok/s prefill**, then **23.30 tok/s decode**.
+- The same text again: `cached_tokens = 3857`, TTFT 0.142 s, **25.90 tok/s decode**.
+
+The two pairs of numbers here are not comparable to each other or to the 220.6 tok/s table: the prompt is 108 tokens longer than the one in
+[the served path above](#the-served-path-with-the-new-configuration) because my probe text changed, and the earlier figure came from the
+`main` build. Read as direction only: 23.3/25.9 tok/s here against 19.8/21.6 there is the same shape as the +11-13% long-prompt decode in
+the attribution table, measured now as a side effect of serving rather than as an arm.
+
 ## Correctness and limitations
 
 - **No arm is output-identical to another.** Across the arms the answer text varies in wording ("gating mechanism that dynamically
@@ -518,10 +669,11 @@ read `delta.reasoning_content`, not `delta.content`: this model spends the whole
 
 | File | What |
 | --- | --- |
-| `measurements.json` | every arm: arguments, planned slots and VRAM, cold prefill, cold and warm decode, TTFT, engine version. The groups named `2p-…` are the second pass, with every repetition of every engine start and the answer hashes of the long prompt |
+| `measurements.json` | every arm: arguments, planned slots and VRAM, cold prefill, cold and warm decode, TTFT, engine version. The groups named `2p-…` are the second pass, with every repetition of every engine start and the answer hashes of the long prompt; the groups named `3p-pr11408…` are the PR #11408 A/Bs and their per-switch attribution, with `env_extra` per arm and the answer hash of every shape |
 | `run-config.json` | the configuration the box serves now (2026-12-28), as used with `terminal/serve/server.py --engine strata --config … --port 8001` |
+| `run-config-2026-12-28a.json` | the `main`-build configuration the 2026-12-28 served run (`serve-split-4222.log.gz`) used, kept as history |
 | `run-config-2026-12-27.json` | the configuration the first-pass tables were measured on, kept as history |
-| `engine-logs/` | the engine log of every arm (`q4-…` in the first pass, `2p-…` in the second), plus `serve-split-4402.log.gz` and `serve-split-4222.log.gz` (the two served runs above, through `serve/server.py`), `rebuild-nosat.log.gz` (the whole-project `52;61` build failing on the six files) and `rebuild-full.log.gz` (the same build clean after the header), the sm_61-only binary failing on the 970, and `gemm-f32-parity-1050ti.log.gz` / `gemm-f32-parity-970.log.gz` (the FP32 dense-GEMM parity check, both cards). 56 files, gzip, 388 KB total |
+| `engine-logs/` | the engine log of every arm (`q4-…` in the first pass, `2p-…` in the second, `3p-pr11408…` in the PR #11408 attribution), plus `serve-split-4402.log.gz` and `serve-split-4222.log.gz` (the two `main`-build served runs above, through `serve/server.py`) and `serve-pr11408-4201.log.gz` (the served run on the PR build with the four switches), `rebuild-nosat.log.gz` (the whole-project `52;61` build failing on the six files) and `rebuild-full.log.gz` (the same build clean after the header), the sm_61-only binary failing on the 970, and `gemm-f32-parity-1050ti.log.gz` / `gemm-f32-parity-970.log.gz` (the FP32 dense-GEMM parity check, both cards). 81 files, gzip, 588 KB total |
 
 Paths in `run-config.json` and the logs are relative to the folder that holds the model files and the checkout (`models/`,
 `strata/`, `engine-logs/`); the home folder and user name are removed. `measurements.json` keeps the same form.

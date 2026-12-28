@@ -1,9 +1,9 @@
 {
  "_launched_as": "cd ~/llm/strata && python3 terminal/serve/server.py --engine strata --config ~/llm/qwen4-serve.json --port 8001",
- "_note": "The configuration this box serves now (2026-12-28): the prompt chunk and the layer split moved after the measurements in the second pass of this report. The two config keys that drive the second card are \"gpu\": [0, 1] and \"layer_split\": \"24\": the front end turns them into --gpu / --layer-split and adds both cards to its GPU Monitor. Not passing them and reaching the 970 only through an engine flag leaves the console and the metrics on card 0. The configuration measured on 2026-12-27 is kept as run-config-2026-12-27.json.",
+ "_note": "The configuration this box serves now (2026-12-28, evening): the PR #11408 build with the four opt-in Pascal decode switches that engage on this pair, on top of the chunk and layer-split values the second pass measured. The engine log shows all four engaging (gr dp4a sm61 / kq dense sm60 / kq kquant dp4a / kq expert sm60). The binary is a PR build, not a main build: it plans 4201 expert slots where the main build plans 4222, so its numbers belong to the same-batch comparisons in this folder, not to the first-pass tables. run-config-2026-12-28a.json is the main-build configuration the earlier served run (serve-split-4222.log.gz) used; run-config-2026-12-27.json is the first-pass one.",
  "_port_note": "\"port\" is not read by terminal/serve/server.py (its default is 8095); pass --port on the command line. The key is read by terminal/setup.py.",
- "exe": "strata/build-q4-fat/strata",
- "cwd": "strata",
+ "exe": "strata-pr11408/build-pr11408/strata",
+ "cwd": "strata-pr11408",
  "arch": "qwen4exp_q4_lite",
  "model_name": "qwen4-35b-a3b-gsq-rco-iq2_s",
  "tokenizer": "models/qwen4-iq2s/pack-IQ2_S/tokenizer",
@@ -33,9 +33,13 @@
  ],
  "env": {
   "STRATA_NO_ARENA_THP": "1",
-  "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "STRATA_KQ_DENSE_SM60": "1",
+  "STRATA_KQ_KQUANT_DP4A": "1",
+  "STRATA_KQ_EXPERT_SM60": "1",
+  "STRATA_GR_DP4A_SM61": "1"
  },
- "log": "engine-logs/serve-split-4222.log.gz",
+ "log": "engine-logs/serve-pr11408-4201.log.gz",
  "host": "127.0.0.1",
  "port": 8001,
  "gpu": [

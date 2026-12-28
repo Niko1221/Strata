@@ -1,0 +1,47 @@
+{
+ "_launched_as": "cd ~/llm/strata && python3 terminal/serve/server.py --engine strata --config ~/llm/qwen4-serve.json --port 8001",
+ "_note": "The configuration this box serves now (2026-12-28): the prompt chunk and the layer split moved after the measurements in the second pass of this report. The two config keys that drive the second card are \"gpu\": [0, 1] and \"layer_split\": \"24\": the front end turns them into --gpu / --layer-split and adds both cards to its GPU Monitor. Not passing them and reaching the 970 only through an engine flag leaves the console and the metrics on card 0. The configuration measured on 2026-12-27 is kept as run-config-2026-12-27.json.",
+ "_port_note": "\"port\" is not read by terminal/serve/server.py (its default is 8095); pass --port on the command line. The key is read by terminal/setup.py.",
+ "exe": "strata/build-q4-fat/strata",
+ "cwd": "strata",
+ "arch": "qwen4exp_q4_lite",
+ "model_name": "qwen4-35b-a3b-gsq-rco-iq2_s",
+ "tokenizer": "models/qwen4-iq2s/pack-IQ2_S/tokenizer",
+ "args": [
+  "--pack",
+  "models/qwen4-iq2s/pack-IQ2_S",
+  "--native",
+  "models/qwen4-iq2s/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-trunk40.gguf",
+  "--native-dense-gguf",
+  "models/qwen4-iq2s/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-trunk40.gguf",
+  "--ple-gguf",
+  "models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+  "--ple-io",
+  "direct",
+  "--expert-profile",
+  "models/qwen4-iq2s/expert-profile-40x256.bin",
+  "--expert-cache",
+  "auto",
+  "--kv",
+  "q4_0",
+  "--vram-reserve-mib",
+  "64",
+  "--prefill",
+  "1024",
+  "--spec",
+  "2"
+ ],
+ "env": {
+  "STRATA_NO_ARENA_THP": "1",
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID"
+ },
+ "log": "engine-logs/serve-split-4222.log.gz",
+ "host": "127.0.0.1",
+ "port": 8001,
+ "gpu": [
+  0,
+  1
+ ],
+ "layer_split": "24",
+ "_paths": "Relative to the folder that holds the model files and the checkout (models/, strata/, engine-logs/); the home folder and user name are not published. _launched_as keeps the ~ form."
+}
