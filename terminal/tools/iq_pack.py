@@ -287,9 +287,8 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
 MERGED_DIRECT_SUFFIXES = (
     ".attn_qkv_gate.weight",
     ".ssm_beta_alpha.weight",
-    ".hc_pre_down_inject.weight",
-    ".hc_post_down_inject.weight",
-    ".hc_res_down_inject.weight",
+    ".hc_attn_down_inject.weight",
+    ".hc_ffn_down_inject.weight",
 )
 
 

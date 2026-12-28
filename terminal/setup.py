@@ -13046,7 +13046,7 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
                  "choose a supported Qwen4 GGUF build or check the downloaded file")
     trunk = folder / qwen4_family.gguf_trunk_view(build)
     split_args = qwen4_family.gguf_split_args(build, backend=backend)       # the row's extra split arguments are part of the stamp: other arguments, another trunk (made again)
-    if direct_native and not split_args and not trunk.is_file():
+    if direct_native and not split_args and not trunk.is_file() and qwen4_family.split_shards_complete(shard1):
         prepared_again(pack, "iq_pack")
         pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
         pack_from = prepared_files.source_state(pack, shard1, ["--direct-native"]) if pack_there else "unknown"
@@ -13991,10 +13991,16 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     elif mtp_mode != "off" and not defer_mtp and drafter_source.state(rt_home / mtp_rt_name, model) in ("missing", "old"):
         prep_need += (qwen4_fit.gguf_mtp_fetch_bytes(model) + qwen4_fit.gguf_mtp_bytes(model)) / 1e9      # the draft layer is built at install: the fetched tensors (temporary; none for a build with its draft layer in its file) and the runtime
     # C4 (#11090): CUDA/HIP/SYCL can load the original unsplit GGUF directly without a 14-39 GB duplicate copy
-    # when the build needs no extra split transforms (Metal keeps the split trunk view).
+    # when the build needs no extra split transforms AND all split shards exist beside shard 1 (a standalone
+    # PLE table like ngram-BF16.gguf has no matching -00002-of-00002.gguf sibling, so fall back to trunk40).
+    _planned_shard1 = mapped_own.get("shard1") or (folder / files["shard1"][0].rsplit("/", 1)[-1])
+    _planned_names = {Path(mapped_own.get(r) or files[r][0]).name for r in roles if r in files}
+    if explicit_ple_path is not None:
+        _planned_names.add(explicit_ple_path.name)
     use_direct_native = (
         qwen4_family.supports_direct_native(backend)
         and not qwen4_family.gguf_split_args(model)
+        and qwen4_family.split_shards_complete(_planned_shard1, planned_names=_planned_names)
         and os.environ.get("STRATA_QWEN4_DIRECT_GGUF", "1").strip().lower() not in ("0", "false", "no", "off")
         and not (prep / qwen4_family.gguf_trunk_view(model)).is_file()
     )

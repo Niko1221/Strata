@@ -284,7 +284,36 @@ class TestC2C3C4CatalogImportDedup(unittest.TestCase):
         args = q4.gguf_engine_args("/m/orig.gguf", "/m/ple.gguf", pack="/p", profile="/p/p.bin",
                                    backend="cuda", direct_native=True)
         self.assertNotIn("--native-dense-gguf", args)
+        # Verify iq_pack._skip_direct_native matches C++ gguf_reader::split_qwen4_merged tensor names
+        sys.path.insert(0, str(REPO / "terminal" / "tools"))
+        try:
+            import iq_pack
+        finally:
+            sys.path.pop(0)
+        for name in (
+            "blk.0.attn_qkv_gate.weight",
+            "blk.0.ssm_beta_alpha.weight",
+            "blk.0.hc_attn_down_inject.weight",
+            "blk.0.hc_ffn_down_inject.weight",
+            "blk.40.attn_q.weight",
+        ):
+            self.assertTrue(iq_pack._skip_direct_native(name), f"must skip {name} under --direct-native")
+        self.assertFalse(iq_pack._skip_direct_native("blk.0.attn_q.weight"))
         with tempfile.TemporaryDirectory() as d:
+            # split_shards_complete guards standalone PLE (--ple bf16) when -00002-of-00002.gguf is absent
+            s1 = Path(d) / "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"
+            s2 = Path(d) / "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00002-of-00002.gguf"
+            ple = Path(d) / "Qwen4-35B-A3B-ngram-BF16.gguf"
+            single = Path(d) / "Qwen4-35B-A3B-Q4_K_S.gguf"
+            s1.write_bytes(b"GGUF")
+            ple.write_bytes(b"GGUF")
+            single.write_bytes(b"GGUF")
+            self.assertTrue(q4.split_shards_complete(single))
+            self.assertFalse(q4.split_shards_complete(s1))
+            self.assertFalse(q4.split_shards_complete(s1, planned_names={s1.name, ple.name}))
+            self.assertTrue(q4.split_shards_complete(s1, planned_names={s1.name, s2.name}))
+            s2.write_bytes(b"GGUF")
+            self.assertTrue(q4.split_shards_complete(s1))
             src = Path(d) / "src" / "ple.gguf"
             dst = Path(d) / "dst" / "ple.gguf"
             src.parent.mkdir()

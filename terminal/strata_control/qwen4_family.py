@@ -3503,6 +3503,32 @@ def supports_direct_native(backend: str | None) -> bool:
     return str(backend or "cuda").strip().lower() in ("cuda", "hip", "sycl")
 
 
+def split_shards_complete(shard1: str | os.PathLike, *, planned_names=None) -> bool:
+    """Match engine `strata::gguf_split_paths` (`gguf_split.hpp:23-49`): a GGUF named
+    `...-NNNNN-of-MMMMM.gguf` requires every sibling `00001..MMMMM` beside it on disk.
+    When the user selects a standalone PLE table (e.g. `ngram-BF16.gguf`) instead of
+    `...-00002-of-00002.gguf`, direct-native loading would fail with `missing model shard`,
+    so install falls back to `qwen4_split_gguf.py` (single-file `trunk40-*.gguf`)."""
+    p = Path(shard1)
+    name = p.name
+    m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", name)
+    if not m:
+        return True
+    no, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or no < 1 or no > total:
+        return True
+    planned = {Path(x).name for x in (planned_names or ()) if x}
+    prefix = name[: m.start()]
+    suffix = f"-of-{total:05d}.gguf"
+    for i in range(1, total + 1):
+        sib = f"{prefix}-{i:05d}{suffix}"
+        if sib in planned:
+            continue
+        if not (p.parent / sib).is_file():
+            return False
+    return True
+
+
 def link_or_use_ple(src_ple: str | os.PathLike, dst_ple: str | os.PathLike) -> Path:
     """C4 (#11090/#11305): hard-link an existing PLE table beside the model (0 extra disk bytes); if hard linking
     fails (cross-drive or filesystem without hard links), use `src_ple` in-place instead of copying 11.5-21.8 GB."""
