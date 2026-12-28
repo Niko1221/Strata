@@ -15,6 +15,7 @@
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
 #include "glimmer_hip_wmma.cuh"
+#include "glimmer_hip_resume.cuh"
 #include "nc_elastic_hip.hpp"
 
 #include "../glimmer_cpu_ffn.hpp"
@@ -368,6 +369,7 @@ struct DeviceWorkspace {
     int sm_count = 0;
     bool is_uma = false;
     bool has_wmma = false;
+    bool halo = false;
     GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
     cudaStream_t stream = nullptr;
     CudaEventGuard ev_emb_h2d;
@@ -794,6 +796,26 @@ struct GlimmerEngine::Impl {
     // Off by default. A consistent prompt read can cost extra work after a long decode.
     const bool match_prefill = parse_env_bool(std::getenv("GLIMMER_HIP_MATCH_PREFILL"), false);
     int cached_prefill_tokens = 0;
+    bool wide_tail = false;
+    bool wide_norm = false;
+
+    bool supports_wide_tail() const {
+        if (!ws[0].halo || parallel_slots != 1 || disable_tc16 ||
+            global_kv_mode != KvMode::Fp16 || swa_kv_mode != KvMode::Fp16 ||
+            model.cfg.head_dim != 128 || model.cfg.n_head != 16 * model.cfg.n_kv) return false;
+        auto supported = [](const GpuMatrix& m) {
+            return m.d_ptr && m.qtype == 12 && m.n_in % 512 == 0 && m.n_out % 16 == 0 &&
+                   reinterpret_cast<uintptr_t>(m.d_ptr) % 16 == 0;
+        };
+        for (const auto& l : model.layers) {
+            if (!supported(l.wq) || !supported(l.wo) || !supported(l.wgate) ||
+                !supported(l.wffn_gate) || !supported(l.wffn_up) || !supported(l.wffn_down)) return false;
+            if (l.wkv.d_ptr && l.wkv.n_out == 2 * model.cfg.n_kv * model.cfg.head_dim && l.wkv.n_out <= 1024) {
+                if (!supported(l.wkv)) return false;
+            } else if (!supported(l.wk) || !supported(l.wv)) return false;
+        }
+        return true;
+    }
     int kv_valid_end = 0;
     bool kv_corrupted = false;
 
@@ -895,6 +917,7 @@ struct GlimmerEngine::Impl {
 
     bool will_use_q8_1_proj(const DeviceWorkspace& w, const GpuMatrix& mat, int T,
                             bool is_batched_decode) const noexcept {
+        if (wide_tail && T >= 16) return false;
         if (is_float_qtype(mat.qtype) || ((mat.n_in & 31) != 0)) return false;
         if (mat.nvfp4_prepacked) return T <= 7;
         if (will_use_nvfp4_lt(w, mat, T, is_batched_decode)) return false;
@@ -1436,6 +1459,8 @@ struct GlimmerEngine::Impl {
             w.sm_minor = prop.minor;
             w.sm_count = prop.multiProcessorCount;
             w.has_wmma = hip_compat::gcn_has_wmma(prop.gcnArchName);
+            w.halo = std::strncmp(prop.gcnArchName, "gfx1151", 7) == 0 &&
+                     (prop.gcnArchName[7] == 0 || prop.gcnArchName[7] == ':');
             const bool is_uma_w = (prop.integrated != 0) || hip_compat::gcn_is_rdna35(prop.gcnArchName);
             w.arch_class = classify_hip_arch(prop.gcnArchName, is_uma_w);
             w.is_uma = (prop.integrated != 0);
@@ -2150,6 +2175,18 @@ struct GlimmerEngine::Impl {
         const int N = mat.n_out;
         const int qt = mat.qtype;
 
+        // The last-token vocabulary projection still has T=1, even for wide prefill.
+        if (wide_tail && T >= 16) {
+            auto* in = reinterpret_cast<__nv_bfloat16*>(w.x_f16);
+            if (w.x_f16_fmt != ActBufFormat::Bf16) {
+                kernels::k_f32_to_bf16<<<(T*K+255)/256, 256, 0, w.stream>>>(x_f32, in, K*T);
+                w.x_f16_fmt = ActBufFormat::Bf16;
+                w.q8_1_valid = false;
+            }
+            hip_resume::project(in, mat.d_ptr, y_f32, N, K, T, w.stream);
+            GLIMMER_CUDA_CHECK(hipGetLastError());
+            return;
+        }
         // 1. Float matrices: F32 (0), F16 (1), BF16 (30) — with safe pre-SM80 tiled widening for BF16!
         if (is_float_qtype(qt)) {
             if (qt == 0) {
@@ -2420,7 +2457,7 @@ struct GlimmerEngine::Impl {
             } else {
                 kernels::launch_residual_rmsnorm(
                     w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, wide_norm);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -2510,7 +2547,7 @@ struct GlimmerEngine::Impl {
         } else {
             kernels::launch_residual_rmsnorm(
                 w.res, branch_ptr, lw.post_ffw_norm.d_ptr, next_w, w.x_norm,
-                T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, wide_norm);
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
         }
@@ -2642,7 +2679,7 @@ struct GlimmerEngine::Impl {
         const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
 
         // 2a. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16, 13.6 KiB LDS).
-        if (T > 16 && gqa16_std && w.has_wmma &&
+        if ((T > 16 || wide_tail) && gqa16_std && w.has_wmma &&
             hip_fa::launch_flash_prefill_wmma(
                 static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
@@ -2866,7 +2903,7 @@ struct GlimmerEngine::Impl {
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
         } else {
             kernels::launch_rmsnorm(
-                ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm, T, H, cfg.rms_eps, ws[0].stream);
+                ws[0].res, model.layers[0].attn_norm.d_ptr, ws[0].x_norm, T, H, cfg.rms_eps, ws[0].stream, wide_norm);
             ws[0].q8_1_valid = false;
             ws[0].x_f16_fmt = ActBufFormat::Invalid;
         }
@@ -2902,7 +2939,7 @@ struct GlimmerEngine::Impl {
                     ws[1].x_f16_fmt = ActBufFormat::Invalid;
                 } else {
                     kernels::launch_rmsnorm(
-                        ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream);
+                        ws[1].res, lw.attn_norm.d_ptr, ws[1].x_norm, T, H, cfg.rms_eps, ws[1].stream, wide_norm);
                     ws[1].q8_1_valid = false;
                     ws[1].x_f16_fmt = ActBufFormat::Invalid;
                 }
@@ -3026,7 +3063,7 @@ struct GlimmerEngine::Impl {
             } else {
                 kernels::launch_residual_rmsnorm(
                     w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm,
-                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream);
+                    T, H, cfg.post_norm_eps, cfg.rms_eps, w.stream, wide_norm);
                 w.q8_1_valid = false;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
@@ -3143,7 +3180,7 @@ struct GlimmerEngine::Impl {
             return;
         }
         const int H = model.cfg.n_embd;
-        const bool gpu_emb = can_gpu_embed() && model.num_gpus == 1 && T <= kMaxSoloVerify;
+        const bool gpu_emb = !wide_tail && can_gpu_embed() && model.num_gpus == 1 && T <= kMaxSoloVerify;
         if (gpu_emb) {
             wait_h_tok();
             std::memcpy(h_tok_ids.get(), token_ids, static_cast<size_t>(T) * sizeof(int32_t));
@@ -3182,7 +3219,7 @@ struct GlimmerEngine::Impl {
 
         // Per-width CUDA Graphs for W in {1, 2, 4, 8, 16, 32, 64} (single GPU, no CPU FFN split, not profiling).
         const int gidx = width_to_graph_idx(T);
-        if (!prof_ops_active && !has_cpu_ffn && model.num_gpus == 1 && gidx >= 0) {
+        if (!wide_tail && !prof_ops_active && !has_cpu_ffn && model.num_gpus == 1 && gidx >= 0) {
             const bool is_greedy_mode =
                 (T == 1 && logit_mode == LogitMode::LastGreedyArgmax) ||
                 (T > 1  && logit_mode == LogitMode::AllGreedyArgmax);
@@ -5071,12 +5108,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     const bool align = impl_->match_prefill && pos0_override < 0 && !cache_prefix_override &&
                        !impl_->paged_batch_active && impl_->model.num_gpus == 1 &&
                        !impl_->has_cpu_ffn && impl_->ws[0].has_wmma;
+    const bool direct = align && chunk_cap % 4 == 0 && impl_->supports_wide_tail();
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
         if (align) {
             // Clamp before the SWA validity check. Moving back may require evicted keys.
             cached = match_cached_prefix(prompt_ids, true, [&](int matched) {
-                return hip_prefix::resume(matched, impl_->cached_prefill_tokens, n_prompt, chunk_cap);
+                return hip_prefix::resume(matched, impl_->cached_prefill_tokens, n_prompt, chunk_cap, direct);
             });
         } else {
             cached = match_cached_prefix(prompt_ids, true);
@@ -5137,7 +5175,14 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         const LogitMode lm = is_last ? (greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw)
                                      : LogitMode::None;
         const double tp0 = prof ? now_sec() : 0.0;
-        impl_->forward_target(prompt_ids.data() + off, chunk, pos, lm, need_taps);
+        {
+            // Complete the current prefill group without changing the later decode path.
+            struct Reset { bool& flag; ~Reset() { flag = false; } } reset{impl_->wide_tail}, norm{impl_->wide_norm};
+            impl_->wide_norm = direct && cached > 0 && off % chunk_cap + chunk > 32;
+            impl_->wide_tail = direct && cached > 0 && chunk >= 16 && chunk <= 80 &&
+                               off % chunk_cap + chunk > 64;
+            impl_->forward_target(prompt_ids.data() + off, chunk, pos, lm, need_taps);
+        }
         if (prof) {
             cudaSetDevice(impl_->model.num_gpus - 1);
             cudaStreamSynchronize(impl_->ws[impl_->model.num_gpus - 1].stream);

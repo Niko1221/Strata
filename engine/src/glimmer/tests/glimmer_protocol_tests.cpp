@@ -42,6 +42,26 @@ void test_hip_prefill_resume() {
     CHECK(next_chunk(2048, 2049, 2048) == 1, "preserve final chunk size");
     CHECK(resume(79, 79, 80, 64) == 64, "small chunk cap");
 
+    CHECK(resume(1601, 1601, 1617, 2048, true) == 1600, "redo incomplete four-query group");
+    CHECK(resume(1217, 1217, 1233, 2048, true) == 1216, "preserve attention origin");
+    CHECK(resume(2102, 2102, 2118, 2048, true) == 2048, "primer used quantized projection");
+    CHECK(resume(2047, 2047, 2063, 2048, true) == 2032, "short append over chunk boundary");
+    CHECK(resume(2050, 2050, 2066, 2048, true) == 2048, "split projection primer");
+    CHECK(resume(2080, 2080, 2096, 2048, true) == 2076, "leave at least 17 short rows");
+    CHECK(resume(2160, 2110, 2176, 2048, true) == 2048, "exclude decoded rows");
+    CHECK(resume(114, 114, 115, 2048, true) == 96, "minimum 16 wide rows");
+    for (int span = 1; span <= 160; ++span) {
+        for (int prior = 0; prior <= 160; ++prior) {
+            const int end = std::min(prior, span - 1);
+            const int cut = resume(2048 + end, 2048 + prior, 2048 + span, 2048, true) - 2048;
+            CHECK(cut >= 0 && cut <= end && cut % 4 == 0, "reuse only complete matched groups");
+            if (cut > 0) {
+                CHECK((span > 64) == (prior > 64), "do not cross projection regimes");
+                CHECK(span > 64 ? span - cut >= 16 : span - cut >= 17, "preserve attention dispatch");
+            }
+        }
+    }
+
     const std::vector<int32_t> ids(3000, 1);
     const auto clamp = [](int m) { return hip_prefix::resume(m, 3000, 3000, 2048); };
     CHECK(match_target_prefix_ids(ids, ids, true, nullptr, 2048, 4096, 920) == 2999,

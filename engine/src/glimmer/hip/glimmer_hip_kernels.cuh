@@ -298,10 +298,10 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_vec(
     }
 }
 
-inline void launch_rmsnorm(const float* x, const float* w, float* y, int T, int n_embd, float eps, cudaStream_t s) {
+inline void launch_rmsnorm(const float* x, const float* w, float* y, int T, int n_embd, float eps, cudaStream_t s, bool wide = false) {
     const uintptr_t align = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w) | reinterpret_cast<uintptr_t>(y);
     if ((n_embd & 3) == 0 && (align & 15u) == 0 && (n_embd >> 2) <= 2048) {
-        if (T <= 32) {
+        if (T <= 32 && !wide) {
             k_rmsnorm_vec<1024, 2><<<T, 1024, 0, s>>>(x, w, y, n_embd, eps);
         } else {
             k_rmsnorm_vec<512, 4><<<T, 512, 0, s>>>(x, w, y, n_embd, eps);
@@ -315,12 +315,12 @@ inline void launch_rmsnorm(const float* x, const float* w, float* y, int T, int 
 // pre_eps (1e-5f) for input_layernorm / pre_feedforward_layernorm / output_norm.
 inline void launch_residual_rmsnorm(float* res, const float* branch, const float* post_w, const float* next_w,
                                     float* out_norm, int T, int n_embd,
-                                    float post_eps, float pre_eps, cudaStream_t s) {
+                                    float post_eps, float pre_eps, cudaStream_t s, bool wide = false) {
     const uintptr_t align = reinterpret_cast<uintptr_t>(res) | reinterpret_cast<uintptr_t>(branch) |
                             reinterpret_cast<uintptr_t>(post_w) | reinterpret_cast<uintptr_t>(next_w) |
                             reinterpret_cast<uintptr_t>(out_norm);
     if ((n_embd & 3) == 0 && (align & 15u) == 0 && (n_embd >> 2) <= 2048) {
-        if (T <= 32) {
+        if (T <= 32 && !wide) {
             k_residual_rmsnorm_vec<1024, 2><<<T, 1024, 0, s>>>(
                 res, branch, post_w, next_w, out_norm, n_embd, post_eps, pre_eps);
         } else {
