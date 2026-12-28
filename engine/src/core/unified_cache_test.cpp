@@ -178,11 +178,13 @@ static void direct_sessions(const fs::path& root) {
         ids = *v.ids;
     };
     // RFC #11744: switch away from a 217K-token chat and restore it from
-    // SSD. Scale the payload down to 5 MiB against a 4 MiB RAM limit.
-    {
-        SessionCacheOptions small_ram{4, (root / "long-chat").string(), 24, 0};
+    // SSD. Scale the payload down to 5 MiB against a 4 MiB RAM limit, then
+    // cross the 64 MiB part that checksum() releases at a time, with a tail.
+    for (size_t payload : {size_t(5) << 20, (size_t(65) << 20) + 17}) {
+        SessionCacheOptions small_ram{4, (root / "long-chat").string(), 192, 0};
         free_bytes = 32 << 20;
-        bytes = 5 << 20;
+        bytes = payload;
+        mapped_saves = mapped_restores = 0;
         Sessions sessions(small_ram, {1, 2}, cb, 1024, probe);
         ids.assign(217000, 1);
         CHECK(sessions.put(live()) && sessions.resident() < bytes);
