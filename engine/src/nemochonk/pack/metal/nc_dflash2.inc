@@ -1,6 +1,8 @@
 struct DfMat { uint64_t off = 0; uint32_t rows = 0, cols = 0; };
 struct Dflash2 {
     static constexpr uint32_t kSpan = 4096, kRing = 4160, kAbsorb = 512, kHead = 65536, kChunk = 2048, kMaxDrafts = 7, kKeysPerSplit = 256;
+    static constexpr uint32_t kGram = 3, kMinMatch = 6, kMaxMatch = 32;
+    static constexpr double kForget = 0.97;
     bool ok = false;
     uint32_t layers = 0, heads = 0, kv_heads = 0, ff = 0, block = 0, taps = 0, groups = 0, rank = 0, from = 0, to = 0;
     int32_t mask = 0;
@@ -13,8 +15,13 @@ struct Dflash2 {
     DfMat hproj, head;
     uint64_t hidden_norm = 0, norm = 0;
     id<MTLBuffer> w = nil, A = nil, B = nil, ctx = nil, hn = nil, ids = nil, st = nil, resid = nil, x = nil, xc = nil, y = nil, dyn = nil,
-                  q = nil, qn = nil, k = nil, v = nil, g = nil, u = nil, acc = nil, ml = nil, logits = nil, pv = nil, pi = nil, tv = nil, ti = nil, h = nil;
+                  q = nil, qn = nil, k = nil, v = nil, g = nil, u = nil, acc = nil, ml = nil, logits = nil, pv = nil, pi = nil, tv = nil, ti = nil, h = nil, prob = nil;
     std::vector<id<MTLBuffer>> kr, vr;
+    std::vector<int32_t> hist;
+    std::unordered_map<uint64_t, uint32_t> grams;
+    uint32_t indexed = 0;
+    double n = 0, sk = 0, skk = 0, sv = 0, skv = 0, tok = 0, ms = 0, copy_hit = 1, copy_try = 1;
+    bool last_copy = false;
 };
 Dflash2 df;
 
@@ -137,7 +144,7 @@ bool load_dflash2(const std::string& dir, std::string& err) {
     }
     const size_t R = df.block, C = Dflash2::kAbsorb, S = Dflash2::kRing / Dflash2::kKeysPerSplit + 1, chunks = Dflash2::kHead / Dflash2::kChunk;
     df.ctx = nb(size_t(TMAX) * 3072 * 4); df.hn = nb(C * 3072 * 4); df.k = nb(C * kw * 4); df.v = nb(C * kw * 4);
-    df.ids = nb(R * 4); df.st = nb(R * 9216 * 4);
+    df.ids = nb(R * 4); df.st = nb(R * 9216 * 4); df.prob = nb(R * 4);
     df.resid = nb(R * 3072 * 4); df.x = nb(R * 3072 * 4); df.xc = nb(R * 3072 * 4); df.y = nb(R * 3072 * 4); df.dyn = nb(R * dw * 4);
     df.q = nb(R * qw * 4); df.qn = nb(R * qw * 4); df.g = nb(R * df.ff * 4); df.u = nb(R * df.ff * 4);
     df.acc = nb(R * df.heads * S * 128 * 4); df.ml = nb(R * df.heads * S * 2 * 4);
@@ -266,9 +273,9 @@ void df_draft(uint32_t k, uint32_t anchor) {
         [E setBytes:&tp length:sizeof(tp) atIndex:4];
         [E dispatchThreadgroups:MTLSizeMake(tp.stage ? 1 : chunks, k, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    df_bind("nc_df_walk", {{df.tv, 0}, {df.ti, 0}, {df.h, 0}, {df.A, 0}, {df.B, 0}, {IDS, 0}});
+    df_bind("nc_df_walk", {{df.tv, 0}, {df.ti, 0}, {df.h, 0}, {df.A, 0}, {df.B, 0}, {IDS, 0}, {df.prob, 0}});
     struct { uint32_t k, rank; } wp{k, df.rank};
-    [E setBytes:&wp length:sizeof(wp) atIndex:6];
+    [E setBytes:&wp length:sizeof(wp) atIndex:7];
     [E dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
 }
 
@@ -276,13 +283,65 @@ void df_catch_up(uint32_t Tc, uint32_t Lm) {
     if (df.ok && Tc > 0) run_cb([&]() { df_absorb(Tc, Lm); });
 }
 
-uint32_t df_round(uint32_t Tc, uint32_t Lm, uint32_t pos, uint32_t max_k) {
+void df_history(const int* ids, uint32_t n) {
+    uint32_t same = 0;
+    while (same < n && same < df.hist.size() && df.hist[same] == ids[same]) ++same;
+    if (same < df.hist.size()) df.grams.clear();
+    df.indexed = same < df.hist.size() ? 0 : df.indexed;
+    df.hist.assign(ids, ids + n);
+}
+
+uint32_t df_copy(uint32_t want, int32_t* out) {
+    const auto& h = df.hist;
+    const uint32_t len = uint32_t(h.size());
+    auto key = [&](uint32_t end) {
+        uint64_t k = 0;
+        for (uint32_t i = end - Dflash2::kGram; i < end; ++i) k = (k << 20) ^ uint64_t(uint32_t(h[i]));
+        return k;
+    };
+    if (len < Dflash2::kGram + 1) return 0;
+    for (df.indexed = std::max(df.indexed, Dflash2::kGram); df.indexed < len; ++df.indexed) df.grams[key(df.indexed)] = df.indexed;
+    const auto it = df.grams.find(key(len));
+    if (it == df.grams.end()) return 0;
+    uint32_t m = 0;
+    while (m < Dflash2::kMaxMatch && m < it->second && h[it->second - 1 - m] == h[len - 1 - m]) ++m;
+    if (m < Dflash2::kMinMatch || (m < Dflash2::kMaxMatch && df.copy_hit < 0.5 * df.copy_try)) return 0;
+    const uint32_t n = std::min(want, len - it->second);
+    std::copy_n(h.begin() + it->second, n, out);
+    return n;
+}
+
+uint32_t df_depth(uint32_t max_k) {
+    const double det = df.n * df.skk - df.sk * df.sk;
+    const double row_ms = det > 1e-6 ? std::max(0.0, (df.n * df.skv - df.sk * df.sv) / det) : df.sv / std::max(1.0, df.sk + df.n), pace = df.ms > 0 ? df.tok / df.ms : 0.0;
+    const float* p = (const float*)[df.prob contents];
+    double all = p[0];
+    uint32_t k = 1;
+    while (k < max_k && (all *= p[k]) >= pace * row_ms) ++k;
+    return k;
+}
+
+uint32_t df_round(uint32_t Tc, uint32_t Lm, uint32_t pos, uint32_t max_k, bool want_argmax = true) {
     max_k = std::max(1u, std::min(max_k, Dflash2::kMaxDrafts));
+    const double t0 = now_s();
+    uint32_t k = df_copy(max_k, (int32_t*)[IDS contents] + 1);
+    df.last_copy = k > 0;
     run_cb([&]() {
         encode_restore_state();
         df_absorb(Tc, Lm);
-        df_draft(max_k, pos);
-        encode_verify_batch(max_k, pos);
+        if (!df.last_copy) df_draft(max_k, pos);
     });
-    return max_k;
+    if (!df.last_copy) k = df_depth(max_k);
+    const double t1 = now_s();
+    run_cb([&]() { encode_verify_batch(k, pos, want_argmax); });
+    const double t2 = now_s(), v = (t2 - t1) * 1e3, f = Dflash2::kForget;
+    df.n = df.n * f + 1; df.sk = df.sk * f + k; df.skk = df.skk * f + double(k) * k; df.sv = df.sv * f + v; df.skv = df.skv * f + v * k;
+    df.ms = df.ms * f + (t2 - t0) * 1e3;
+    return k;
+}
+
+void df_result(uint32_t accepted, uint32_t k) {
+    if (!df.ok) return;
+    df.tok = df.tok * Dflash2::kForget + accepted + 1;
+    if (df.last_copy) { df.copy_hit = df.copy_hit * Dflash2::kForget + accepted; df.copy_try = df.copy_try * Dflash2::kForget + k; }
 }

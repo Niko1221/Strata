@@ -3148,6 +3148,7 @@ struct Engine {
     void mtp_reset_ring(uint32_t pos_lo = 0u) { mtp_mpos_lo = pos_lo; }
 
     void mtp_begin_request(const int* prompt, uint32_t n) {
+        if (df.ok) df_history(prompt, n);
         if (!mtp_ok || !mtp_use_proxy) return;
         for (uint32_t i = 0; i < PROXY_CTX; ++i) {
             if (proxy_ctx_ids[i] >= 0) {
@@ -3174,6 +3175,7 @@ struct Engine {
     }
 
     void mtp_note_tokens(const int* toks, uint32_t n) {
+        if (df.ok) df.hist.insert(df.hist.end(), toks, toks + n);
         if (!mtp_ok || !mtp_use_proxy) return;
         for (uint32_t i = 0; i < n; ++i) {
             const int tok = toks[i];
@@ -3591,7 +3593,7 @@ struct Engine {
     // Uses D-Cut calibrated confidence gating when max_k >= 2 && mtp_dcut > 0 && mtp_use_proxy;
     // otherwise fuses catch-up + drafts + verify into a single zero-sync command buffer!
     uint32_t run_spec_round(uint32_t Tc, uint32_t Lm, uint32_t pos, uint32_t max_k, int eos_id = 2, bool want_argmax = true) {
-        if (df.ok) return df_round(Tc, Lm, pos, max_k);
+        if (df.ok) return df_round(Tc, Lm, pos, max_k, want_argmax);
         max_k = std::max(1u, std::min(max_k, 3u));
         const bool adaptive = (max_k >= 2u && mtp_dcut > 0.0f && mtp_use_proxy && PROXY_CODES != nil);
         if (!adaptive) {
@@ -3905,6 +3907,7 @@ static void run_spec(Engine& eng, const std::string& name, const std::vector<int
         const int* d = (const int*)[eng.IDS contents];
         uint32_t m = 0;
         while (m < ak && d[m + 1] == g[m]) ++m;
+        eng.df_result(m, ak);
         if (!eng.df.ok && getenv("NC_SPEC_DEBUG")) {
             const float* hm = (const float*)[eng.HM contents];
             const float* u0 = (const float*)[eng.U0 contents];
@@ -4812,7 +4815,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
         const char* skip_reason = nullptr;
         if (!spec_on) skip_reason = "no_drafter";
         else if (spec_force_off) skip_reason = "NC_SPEC_OFF";
-        else if (!greedy && (eng.df.ok || !spec_sampled_on)) skip_reason = eng.df.ok ? "dflash2_greedy_only" : "NC_SPEC_SAMPLED=0";
+        else if (!greedy && !spec_sampled_on) skip_reason = "NC_SPEC_SAMPLED=0";
         else if (prefill_only) skip_reason = "prefill_only";
         else if (max_new <= 0) skip_reason = "max_new<=0";
         else if (uint64_t(n) + uint64_t(max_new) + 4u + 2u >= uint64_t(ctx)) skip_reason = "ctx_tight";
@@ -5025,7 +5028,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                 uint32_t cur_k = req_k;
                 const double* be_tbl = greedy ? be_greedy : be_sampled;
                 ModeSpecStats& mstat = greedy ? st_greedy : st_sampled;
-                if (reused == 0) eng.mtp_begin_request(ids.data(), n);
+                if (reused == 0 || eng.df.ok) eng.mtp_begin_request(ids.data(), n);
                 else eng.mtp_note_tokens(ids.data() + reused, n - reused);
                 std::vector<int> hist = ids;
                 MetalSuffixDrafter look;
@@ -5111,6 +5114,7 @@ static int run_serve_protocol(Engine& eng, uint32_t ctx, int eos_id, const std::
                             }
                         }
                     }
+                    eng.df_result(m, ak);
                     ++rounds;
                     drafted += int(ak);
                     acc_total += int(m);
@@ -5226,7 +5230,7 @@ int main(int argc, char** argv) {
     int gen = 16;
     uint32_t ctx = 32768;
     bool all_logits = false;
-    std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 2, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
+    std::string trace_path, bench_name; int max_blocks = 1000; uint32_t gemm_min = 16, bench_m = 512, fuse_max = 8, draft_k = 0, golden_chunk = 8; bool user_draft_k = false; std::string spec_pack; bool no_mps = false, no_mpp = false, no_pipe = false, no_spec = false; std::string golden_in, golden_out; bool serve = false; int eos_id = 2; int prefix_cache_arg = 1, max_ckpts_arg = 16, conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto nx = [&]() { return std::string(argv[++i]); };
@@ -5316,7 +5320,8 @@ int main(int argc, char** argv) {
         eng.mtp.tens.clear();
         if (eng.mtp_map) { munmap(eng.mtp_map, eng.mtp_len); eng.mtp_map = nullptr; eng.mtp_len = 0; }
     }
-    if (serve) return run_serve_protocol(eng, eng.maxctx, eos_id, std::filesystem::path(model).filename().string(), eng.mtp_ok || eng.df.ok, std::min<uint32_t>(draft_k > 0 ? draft_k : 2u, eng.df.ok ? Engine::Dflash2::kMaxDrafts : 3u), user_draft_k, prefix_cache_arg != 0, max_ckpts_arg, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
+    if (draft_k == 0) draft_k = eng.df.ok ? Engine::Dflash2::kMaxDrafts : 2u;
+    if (serve) return run_serve_protocol(eng, eng.maxctx, eos_id, std::filesystem::path(model).filename().string(), eng.mtp_ok || eng.df.ok, std::min<uint32_t>(draft_k, eng.df.ok ? Engine::Dflash2::kMaxDrafts : 3u), user_draft_k, prefix_cache_arg != 0, max_ckpts_arg, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
     std::ifstream pf_file;
     if (!serve) pf_file.open(prompts);
     std::istream& pf = serve ? std::cin : static_cast<std::istream&>(pf_file);

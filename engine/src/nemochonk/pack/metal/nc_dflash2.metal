@@ -196,7 +196,7 @@ kernel void nc_df_topk(device const float* in [[buffer(0)]], device const int* i
 struct DfWalkP { uint k, rank; };
 kernel void nc_df_walk(device const float* val [[buffer(0)]], device const int* id [[buffer(1)]], device const float* h [[buffer(2)]],
                        device const ushort* A [[buffer(3)]], device const ushort* B [[buffer(4)]], device int* ids [[buffer(5)]],
-                       constant DfWalkP& p [[buffer(6)]], uint tid [[thread_index_in_threadgroup]],
+                       device float* prob [[buffer(6)]], constant DfWalkP& p [[buffer(7)]], uint tid [[thread_index_in_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float ah[256], sc[DF_TOPK];
     threadgroup int prev;
@@ -214,6 +214,9 @@ kernel void nc_df_walk(device const float* val [[buffer(0)]], device const int* 
         if (tid == 0u) {
             uint b = 0;
             for (uint i = 1; i < DF_TOPK; ++i) if (sc[i] > sc[b]) b = i;
+            float z = 0.0f;
+            for (uint i = 0; i < DF_TOPK; ++i) z += exp(sc[i] - sc[b]);
+            prob[s] = 1.0f / z;
             prev = id[s * DF_TOPK + b];
             ids[s + 1u] = prev;
         }
