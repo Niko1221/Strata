@@ -405,7 +405,8 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             need_gib = nemochonk_fit.experts_gib(build)
             if "--peer-pool" in args:                            # the peer card holds a resident expert shard, so only the residual experts need pinned RAM
                 try:
-                    held = sum(v for idx in _gpu_indices(cfg)[:2] if (v := _card_gib(idx, str(cfg.get("backend") or "").lower() in ("hip", "rocm"))) is not None)
+                    # each card keeps ~6 GiB for trunk/KV/state/scratch (nemochonk_fit.fixed_gib), the rest of its VRAM holds experts
+                    held = sum(max(0.0, v - 6.0) for idx in _gpu_indices(cfg)[:2] if (v := _card_gib(idx, str(cfg.get("backend") or "").lower() in ("hip", "rocm"))) is not None)
                     if held > 0:
                         need_gib = max(0.0, need_gib - held)
                 except Exception:                                # noqa: BLE001 - card sizes unreadable: pin for the full expert pack, as before
@@ -450,6 +451,21 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
 ENGINE_FLAGS_GGUF_RESERVE = "--vram-reserve-gb"
 
 
+def _peer_pool_args(args: list[str], cfg: dict) -> list[str]:
+    """Two AMD (HIP/ROCm) cards on a pack start: `--peer-device 1 --peer-pool`. The launcher's launch_plan writes the same
+    pair for CLI starts; this covers starts whose args came from the app or a saved config. The device number is a logical
+    index into the visible devices (serve sets HIP_VISIBLE_DEVICES from the config's gpu order, Main last), so 1 is the
+    second card whatever its system index. A person's own --peer-device / --peer-pool stays as it is."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    if not _is_ncx_model(model) or "--peer-device" in args or "--peer-pool" in args:
+        return args
+    if str(cfg.get("backend") or "").lower() not in ("hip", "rocm") or cfg.get("unified"):
+        return args
+    if len(_gpu_indices(cfg)) < 2:
+        return args
+    return [*args, "--peer-device", "1", "--peer-pool"]
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a NemoChonk start: the config's (the launcher wrote --model, --ctx, --chunk, --promote, --mtp, --kv, --gpus ...), the options the person set by hand over them, and
     `--pool-workers N` as `--cpu-threads N`.  Nothing else is added: speculative decoding and the picture projector are the launcher's words (`--mtp`, `--mmproj`).  `--serve` is put first by the caller."""
@@ -475,7 +491,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = out_args
         if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--cpu-threads" not in args:
             args += ["--cpu-threads", pw_val]
-    out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
+    args = _pack_keys(args, cfg, [str(a) for a in mine])
+    args = _peer_pool_args(args, cfg)                # two AMD cards: the peer-pool start, made here so every start path (app, CLI, plain serve) gets it
+    out = memory_args(args, cfg, [str(a) for a in mine], exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
     if announce:
