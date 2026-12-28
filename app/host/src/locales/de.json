@@ -3430,7 +3430,7 @@
   "ramReserveChatContext": "Chatkontext",
   "ramReserveSystemRam": "Arbeitsspeicher",
   "ramReserveLabel": "Freier Arbeitsspeicher (GiB) (experimental)",
-  "contextOptimizerExperimental": "Context Optimizer (experimental)",
+  "contextOptimizerExperimental": "Context Optimizer (experimentell)",
   "ramReserveHint": "Hält beim Laden lokaler Modelle Arbeitsspeicher frei. Gilt für alle Profile ab dem nächsten Laden.",
   "ramReserveCustom": "Eigener Wert für freien Arbeitsspeicher (GiB)",
   "ramReserveInvalid": "Geben Sie eine ganze Zahl größer als null ein oder wählen Sie Automatisch.",

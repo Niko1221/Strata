@@ -2992,7 +2992,7 @@
   "s3147": "Le sélecteur de dossier n’a pas pu s’ouvrir. Installez zenity ou kdialog pour choisir un dossier, ou saisissez le chemin.",
   "s3148": "Saisissez le chemin du dossier",
   "s3149": "Chemin du dossier",
-  "s3150": "/home/you/Documents",
+  "s3150": "/home/vous/Documents",
   "s3151": "Quitter Strata",
   "s3152": "Quitter Strata ?",
   "s3153": "Cela arrête le modèle et ferme Strata. Vos conversations et vos fichiers restent comme ils sont. Fermer seulement l’onglet du navigateur laisserait Strata en marche.",
