@@ -86,7 +86,9 @@ async function setup(t, { harness = HARNESS, reuse } = {}) {
 
 const toolStates = (frames, id) => frames.filter(f => f.type === 'agent-tool' && (!id || f.tool.id === id)).map(f => f.tool.state);
 const text = frames => frames.filter(f => f.type === 'delta').map(f => f.text).join('');
-const lines = file => readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).length;
+/** The shell of the tool may still have the file open (Windows). */
+const read = file => { for (let n = 0; ; n++) try { return readFileSync(file, 'utf8'); } catch (e) { if (e.code !== 'EBUSY' || n > 80) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25); } };
+const lines = file => read(file).split(/\r?\n/).filter(Boolean).length;
 
 test('status names the component and the routes, and carries no secret', { skip }, async t => {
   const s = await setup(t);
