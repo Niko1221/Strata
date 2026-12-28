@@ -569,20 +569,88 @@ What I take from that:
   readable at all. What makes the headline survivable is that the arms with the switches on are the stable part: `kq4`'s two starts are
   within 0.3% of each other on every shape, so the **arm's worst start still beats the control's best start** by +10.6% to +16.8% on the
   long and arith shapes, and by +8.7% in the least reproducible case (`all3`'s long decode in batch c). The "+8-20%" in the heading is
-  exactly that comparison - the lower bound is worst-arm-against-best-control, the upper bound the reverse. That the control wanders while
-  the DP4A/XMAD path does not is an observation, not something I have explained.
+   exactly that comparison - the lower bound is worst-arm-against-best-control, the upper bound the reverse. That the control wanders while the
+   DP4A/XMAD path does not turned out to be a question about the drafter, not about the machine: two bullets below explain it, and the batch
+   after them measures it with the drafter switched off. The actual floor of this box is under 1%, not 6%.
+- **The mechanism is in the log line, and it is the drafter.** Every request line the engine prints carries `drafts accepted A of B`; pulling it
+   out for every repetition of every arm in this pass (`grep 'drafts accepted' engine-logs/3p-*.log.gz`) explains the spread above. Suffix
+   drafting (`--suffix-draft`, default 3: prompt-lookup from an earlier repeat of the last N+ tokens of context) warms up inside an engine
+   process, so repeating one prompt four times makes the drafter better each time. For the control at the 55-token shape every start repeats
+   nearly the same acceptance ladder - 7/16, 5/12, 8/16, 12/18 - and the decode rate climbs with it: 21.4, 22.8, 23.0, 24.5, i.e. **+14% from
+   repetition 0 to repetition 3 of the same binary at the same settings**. The one control start that produced the 6.1% spread (batch d's second
+   start) has a broken ladder - 7/22, 3/8, 0/3, 3/6: 3 drafts accepted out of 39 where the control normally accepts 32 of 62 - and its
+   repetition 0 reads 19.7 instead of 21.4. The 2916-token shape behaves the same way and additionally ends at different lengths per repetition
+   (29, 45 and 64 tokens generated), because its answer differs. So part of what this report calls "warm" is a warmed drafter, and the
+   between-start spread on the two long shapes is acceptance, not clocks or the link. Anyone comparing decode rates on this engine should pull
+   `drafts accepted` out of the log next to the rate: at `--spec 2` it is a variable of the same size as the effects being measured here.
+- **That makes the switch result stronger rather than weaker, and the same extraction shows it.** The arms whose answer text changes also change
+   what a prompt-lookup drafter can find: batch d's four-switch arm accepts 9/21, 8/14, 5/12, 8/14, and `KQ_DENSE_SM60` alone accepts 6/18,
+   0/3, 3/11, 3/6 - **far fewer accepted drafts than the control's 32 of 62** - and still reads 24.75 where the control reads 22.9. An accepted
+   draft is a cheap token, so fewer acceptances means more tokens paid for at full decode cost: a higher rate with a worse acceptance profile
+   cannot be the drafter's doing. Going the other way, the two arms whose answers *are* output-neutral have acceptance ladders identical to the
+   control's and land within 1% of it - the tightest reproduction anywhere in this report, and better evidence that those two switches are no-ops
+   on this pair than a measurement lost in noise would be.
 - **Which switches are output-identical is observable for free**, and it is not what the log lines suggest: `KQ_KQUANT_DP4A` alone and
-  `KQ_EXPERT_SM60` alone produce exactly the control's answer text, and the combinations that involve `KQ_DENSE_SM60` do not. I also
-  found my own assumption about determinism too strong: the long-prompt answer repeated per repetition index for every arm here *except*
-  one start of the control, where 2 of its 4 long answers diverged, and the free-form 27-token answers vary between repetitions of the
-  same configuration. So treat answer text as usually, not reliably, reproducible - which is a reason to report answer hashes next to
-  throughput claims, not instead of a caveat about them.
+  `KQ_EXPERT_SM60` alone produce only answers the control also produced (in batch d, the same set of answer hashes with the same counts), while
+  `KQ_DENSE_SM60` and `GR_DP4A_SM61` and every combination of them produce at least one answer no control start of that batch produced. Two
+  cautions on what that comparison can do. It has to compare *sets* of answer hashes over all repetitions rather than a single answer: at
+  temperature 0 with suffix drafting on, the same configuration does not produce the same text twice here (the free-form prompts land on two to
+  six different completions across eight repetitions), so a single-answer greedy check is not meaningful on this box - `--suffix-draft 0`, or the
+  parity binaries, are. And the subset test is necessary but not sufficient: some completions recur across unrelated configurations, so "this arm
+  produced only answers the control produced" is evidence of no change, not proof of one. The batch below re-runs two of these arms with
+  `--suffix-draft 0` and reproduces each configuration's own answers exactly, which makes the same question answerable without either
+  caveat; it confirms `KQ_DENSE_SM60` is not output-neutral and does not re-test the two arms that were.
 
 That is the whole result. My served configuration now sets those four switches, and the box runs the PR build rather than `main` because
 of it (`run-config.json` records the env). Upstream's own numbers for these switches are for a Tesla P40 at `docs/OLDER_GPUS.md:356-369`
 (IQ3_S, `--spec 4`: prompt 203/205 -> 256/255 tok/s, decode 35.0/34.2 -> 38.2/37.2), so this is a second data point on a consumer
 GP107 + GM204 pair at IQ2_S over a Gen2 x4 link, and it says the same thing more strongly: on a card this slow the decode routes are
-worth more than the prefill ones.
+worth more than the prefill ones. **The balance is not the same on the two boxes**, and it should not be read as if it were: on the P40 that
+table moves the prompt side +26% and decode +9%, here prefill does not move at all and decode gains 8-20%. Two differences could account for
+it - IQ3_S against IQ2_S changes how much of the per-token cost is the dense GEMVs these switches act on, and that run is at `--spec 4`
+against `--spec 2` here, and the next section shows that drafting moves decode numbers on this box by as much as the switches do. I cannot
+separate those two with this hardware, so I report this pair as decode-weighted and leave the comparison open.
+
+### The same three configurations with drafting off, to separate the switches from the drafter
+
+The two bullets above infer the drafter's share from a log field. It can be measured: `--suffix-draft 0` (`0` means MTP only, the default is
+`3`) turns prompt-lookup drafting off, and the control and the two informative arms can be re-run with nothing else changed. Batch
+`pr11408e`, groups `3p-pr11408e-*`: two independent engine starts per arm, four repetitions of the 27- and 55-token prompts and two of the
+2916-token one, temperature 0, arms interleaved across starts. The drafter is **confirmed** off rather than assumed off - every request of
+every arm logs `drafts accepted 0 of 0`, and the plan reports `lookup: 0`.
+
+Warm decode, as the mean of the repetitions inside each engine start (`r0` / `r1`), and the delta computed the same worst-against-best way
+as the tables above:
+
+| arm, all with `--suffix-draft 0` | 27-token | 55-token | 2916-token | 2916-token prefill |
+| --- | --- | --- | --- | --- |
+| control (no switch) | 22.12 / 22.05 | 22.45 / 22.45 | 19.91 / 19.78 | 224.9 |
+| `STRATA_KQ_DENSE_SM60` | 24.39 / 24.17 | 24.90 / 24.56 | 21.45 / 21.23 | 222.9 (-0.9%) |
+| the four switches together | 25.20 / 24.79 | 25.79 / 25.60 | 23.40 / 22.95 | 223.0 (-0.8%) |
+| delta, four switches | **+12.1% to +13.9%** | **+14.0% to +14.9%** | **+15.2% to +17.5%** | unchanged |
+| delta, `kqd` alone | +9.3% to +10.2% | +9.4% to +10.9% | +6.6% to +7.7% | unchanged |
+
+- **The switches survive with the drafter out of the measurement**: +9.4% to +10.9% for `KQ_DENSE_SM60` alone and +12.1% to +17.5% for the
+  set, which is the same direction and the same size as the +8.7% to +16.8% measured with drafting on. The earlier numbers were not a
+  drafter artefact. The set is still a set, and without the drafter the separation is cleaner: on the 2916-token shape `kqd` alone is +7.3%
+  where the whole set is +16.0%, so on that shape the other three switches are doing real work that the drafting-on batches under-resolved.
+- **The ±6% band of the previous section was entirely the drafter.** With drafting off the control's two starts are **0.3% / 0.0% / 0.7%**
+  apart on the three shapes, against 6.1% and 6.5% with it on. So the honest noise floor of this box on the PR build is under 1% on all
+  three shapes, and the report's earlier statement that only large deltas are readable on the two longer shapes was describing my harness,
+  not the hardware.
+- **Run-to-run determinism is a drafter property, not a numerics one.** The answer hash of each repetition, compared across two independent
+  engine starts: with drafting off the control reproduces **10/10** answers at the same repetition index, `KQ_DENSE_SM60` **10/10**, the
+  four-switch arm 8/10 - same order, same generated lengths, same cache counters (`hits 17594 / lookups 19860` at repetition 0 of both
+  starts). With drafting on the same comparison gives 0/10, 1/10 and 2/10 for three control arms; the two arms of batch d that did reproduce
+  10/10 are exactly the two that landed within 1% of the control. Prompt-lookup drafting sits inside a timing-dependent verify window, so it
+  is the part of the loop that is not repeatable here.
+- **Which makes the output-identity question answerable directly** instead of by set comparison: with drafting off each configuration repeats
+  itself, so a difference between configurations is a real numerical difference. And the switches do change the text - at the 27-token shape
+  repetition 1 the control produces `f52ea55f…` and `KQ_DENSE_SM60` produces `3612f763…`, both correct answers in different wording. That
+  confirms the per-switch conclusion above by a better method, but only for the arms in this batch; the `KQ_KQUANT_DP4A` and
+  `KQ_EXPERT_SM60` neutrality was measured with drafting on and was not re-tested here.
+- Scope of this batch: it is the clean-attribution measurement, not the served path. The served configuration keeps the default
+  `--suffix-draft 3`, because a warmed drafter is worth more than the noise it adds for anyone actually using the box.
 
 ### The PR's own parity tests on this pair - and one thing it breaks on the 970
 
@@ -647,11 +715,13 @@ the attribution table, measured now as a side effect of serving rather than as a
 
 ## Correctness and limitations
 
-- **No arm is output-identical to another.** Across the arms the answer text varies in wording ("gating mechanism that dynamically
-  routes", "gating network that dynamically selects", "gating or routing"), all substantively correct. `--kv q4_0` is not neutral in
-  that sense: the q4_0 arm's text diverges from the fp16-KV arm's. Treat KV quantization as a speed lever with a small real effect on
-  the answer, and re-read the output when it changes. I did not run a quality suite; the R970 report in this folder tree is the place
-  for those numbers.
+- **Across the arms of the first pass no two KV configurations are output-identical.** Across those arms the answer text varies in wording
+  ("gating mechanism that dynamically routes", "gating network that dynamically selects", "gating or routing"), all substantively correct.
+  `--kv q4_0` is not neutral in that sense: the q4_0 arm's text diverges from the fp16-KV arm's. Treat KV quantization as a speed lever with
+  a small real effect on the answer, and re-read the output when it changes. The same is true of the PR #11408 switches and it is measurable
+  rather than inferred: [with drafting off](#the-same-three-configurations-with-drafting-off-to-separate-the-switches-from-the-drafter) each
+  configuration reproduces its own answers repetition for repetition across independent engine starts, and the switch arms reproduce *different*
+  ones. I did not run a quality suite; the R970 report in this folder tree is the place for those numbers.
 - One prompt length, one cold and one warm rep per arm, no repetitions and no medians: differences under ~2% should not be read as
   anything. The two candidates were re-run in a second session (table above) and reproduced within 1.2% on warm decode, and the served
   configuration was checked through HTTP as well.
@@ -679,11 +749,11 @@ the attribution table, measured now as a side effect of serving rather than as a
 
 | File | What |
 | --- | --- |
-| `measurements.json` | every arm: arguments, planned slots and VRAM, cold prefill, cold and warm decode, TTFT, engine version. The groups named `2p-…` are the second pass, with every repetition of every engine start and the answer hashes of the long prompt; the groups named `3p-pr11408…` are the PR #11408 A/Bs and their per-switch attribution, with `env_extra` per arm and the answer hash of every shape |
+| `measurements.json` | every arm: arguments, planned slots and VRAM, cold prefill, cold and warm decode, TTFT, engine version. The groups named `2p-…` are the second pass, with every repetition of every engine start and the answer hashes of the long prompt; the groups named `3p-pr11408…` are the PR #11408 A/Bs and their per-switch attribution, with `env_extra` per arm and the answer hash of every shape. The six `3p-pr11408e-*` groups additionally carry the `drafts accepted A of B` string the engine printed for each repetition, in a `drafts_accepted` field, which is what the drafting-off section is built from. 52 groups, 14558 lines, 359 KiB |
 | `run-config.json` | the configuration the box serves now (2026-12-28), as used with `terminal/serve/server.py --engine strata --config … --port 8001` |
 | `run-config-2026-12-28a.json` | the `main`-build configuration the 2026-12-28 served run (`serve-split-4222.log.gz`) used, kept as history |
 | `run-config-2026-12-27.json` | the configuration the first-pass tables were measured on, kept as history |
-| `engine-logs/` | the engine log of every arm (`q4-…` in the first pass, `2p-…` in the second, `3p-pr11408…` in the PR #11408 attribution), plus `serve-split-4402.log.gz` and `serve-split-4222.log.gz` (the two `main`-build served runs above, through `serve/server.py`) and `serve-pr11408-4201.log.gz` (the served run on the PR build with the four switches), `rebuild-nosat.log.gz` (the whole-project `52;61` build failing on the six files) and `rebuild-full.log.gz` (the same build clean after the header), the sm_61-only binary failing on the 970, and `gemm-f32-parity-1050ti.log.gz` / `gemm-f32-parity-970.log.gz` (the FP32 dense-GEMM parity check, both cards). 81 files, gzip, 342 KiB of logs total |
+| `engine-logs/` | the engine log of every arm (`q4-…` in the first pass, `2p-…` in the second, `3p-pr11408…` in the PR #11408 attribution), plus `serve-split-4402.log.gz` and `serve-split-4222.log.gz` (the two `main`-build served runs above, through `serve/server.py`) and `serve-pr11408-4201.log.gz` (the served run on the PR build with the four switches), `rebuild-nosat.log.gz` (the whole-project `52;61` build failing on the six files) and `rebuild-full.log.gz` (the same build clean after the header), the sm_61-only binary failing on the 970, and `gemm-f32-parity-1050ti.log.gz` / `gemm-f32-parity-970.log.gz` (the FP32 dense-GEMM parity check, both cards). 87 files, gzip, 368 KiB of logs total |
 
 Paths in `run-config.json` and the logs are relative to the folder that holds the model files and the checkout (`models/`,
 `strata/`, `engine-logs/`); the home folder and user name are removed. `measurements.json` keeps the same form.
