@@ -22,7 +22,7 @@ class FakeEngine:
     fail_exes = set()
 
     def __init__(self, exe, args, cwd=None, log=None, env=None, lazy=False, **kw):
-        FakeEngine.started.append((exe, list(args), cwd, dict(env or {})))
+        FakeEngine.started.append((exe, list(args), cwd, dict(env or {}), kw.get("launcher")))
         if exe in FakeEngine.fail_exes:
             raise S.EngineDied("the engine exited before it was ready: card 0 is compute capability 8.9 and this build is for sm_86")
         self.info = {}
@@ -64,7 +64,7 @@ class Fallback(unittest.TestCase):
         FakeEngine.fail_exes = {"/e/strata-split-2"}
         engine, out = self.run_start(split_cfg())
         self.assertEqual([s[0] for s in FakeEngine.started], ["/e/strata-split-2", NORMAL])
-        exe, args, cwd, env = FakeEngine.started[1]
+        exe, args, cwd, env, _launcher = FakeEngine.started[1]
         self.assertIn("--layer-split", args)
         self.assertNotIn("--batch", args)
         self.assertEqual(env.get("STRATA_X"), "1")
@@ -75,6 +75,13 @@ class Fallback(unittest.TestCase):
         self.assertIn("all-cards split engine could not start", lines[0])
         self.assertIn("normal layer split", lines[0])
 
+    def test_an_engine_launcher_reaches_both_the_split_start_and_the_fallback(self):
+        FakeEngine.fail_exes = {"/e/strata-split-2"}
+        cfg = split_cfg()
+        cfg["engine_launcher"] = "prof --"   # the fallback start must not lose the wrapper (e.g. a profiler) either
+        self.run_start(cfg)
+        self.assertEqual([s[4] for s in FakeEngine.started], ["prof --", "prof --"])
+
     def test_the_engines_own_reason_is_in_the_line_and_its_log_is_kept(self):
         import tempfile
         log = os.path.join(tempfile.mkdtemp(), "engine.log")
@@ -84,7 +91,7 @@ class Fallback(unittest.TestCase):
 
         class Refusing(FakeEngine):
             def __init__(self, exe, args, cwd=None, log=None, env=None, lazy=False, **kw):
-                FakeEngine.started.append((exe, list(args), cwd, dict(env or {})))
+                FakeEngine.started.append((exe, list(args), cwd, dict(env or {}), kw.get("launcher")))
                 if exe == "/e/strata-split-2":
                     raise S.EngineDied("the engine exited before it was ready (see x)\n" + Path(log).read_text())
                 self.info = {}

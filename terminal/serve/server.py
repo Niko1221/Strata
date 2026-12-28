@@ -50,6 +50,7 @@ import signal
 import socket
 import socketserver
 import struct
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1229,6 +1230,28 @@ def prefill_yield_limit(value: str | None) -> int:
     return limit if limit >= 0 else 2
 
 
+def _launcher_argv(launcher: str | None) -> list[str]:
+    """The --engine-launcher prefix as an argv list, validated before anything starts.
+
+    The launcher must replace itself with the engine command (exec: rocprofv3, perf and taskset do):
+    the server tracks, stops and paces the process it spawned, so a fork-and-wait wrapper would
+    leave the real engine unsupervised. On Windows, backslashes are kept and one layer of
+    surrounding quotes is dropped per token (subprocess re-quotes when it builds the command line)."""
+    if launcher is None:
+        return []
+    if not isinstance(launcher, str) or not launcher.strip():
+        raise ValueError(f"--engine-launcher must be a non-empty command, got {launcher!r}")
+    try:
+        argv = shlex.split(launcher, posix=os.name != "nt")
+    except ValueError as e:
+        raise ValueError(f"--engine-launcher is not a valid command line ({e}): {launcher!r}") from e
+    if os.name == "nt":
+        argv = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in "\"'" else a for a in argv]
+    if not argv:
+        raise ValueError(f"--engine-launcher must be a non-empty command, got {launcher!r}")
+    return argv
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1277,11 +1300,14 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 inkling: bool = False, muse: bool = False):
+                 inkling: bool = False, muse: bool = False, launcher: str | None = None):
         # #6984: the start retries below re-enter this __init__ with ten positional values, and restart() re-enters it
         # from self.spawn: this engine keeps the shape hint it was built with instead of losing it on the way.
         inkling = bool(inkling) or getattr(self, "_shape_inkling", False)
         muse = bool(muse) or getattr(self, "_shape_muse", False)
+        launcher = launcher or getattr(self, "_launcher", None)
+        self._launcher = launcher   # a command prefix (rocprofv3/perf/taskset) wrapped around the engine on every start, restart() included
+        launcher_argv = _launcher_argv(launcher)   # parsed and validated before the log and its narrator start below
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
@@ -1344,8 +1370,10 @@ class StrataEngine:
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
         if log:                                          # #779: when an engine started (a crash report has the time)
             try:
-                self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
-                               f"{' '.join(args)}\n")
+                # only the launcher's first token is logged: its arguments can carry private paths, and
+                # this log's tail can reach an API error response on a failed start
+                self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: "
+                               f"{launcher_argv[0] + ' ' if launcher_argv else ''}{exe} --serve {' '.join(args)}\n")
                 self.log.flush()
             except OSError:
                 pass
@@ -1363,7 +1391,8 @@ class StrataEngine:
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
         try:
-            self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            cmd = launcher_argv + [exe, "--serve", *args]
+            self.proc = popen("the Strata engine", cmd, cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
                               bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
@@ -12567,7 +12596,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     try:
         return StrataEngine(exe, engine_args(cfg, exe) + extra, cwd=cfg.get("cwd"), log=cfg.get("log"), env=env, lazy=lazy,
                             retry_args=mtp_retry_args(cfg, exe, extra or None), retry_vram_args=nodraft_retry_args(cfg, exe, extra or None),
-                            inkling=inkling_kind.is_inkling(cfg), muse=muse_kind.is_muse(cfg))
+                            inkling=inkling_kind.is_inkling(cfg), muse=muse_kind.is_muse(cfg), launcher=cfg.get("engine_launcher") or None)
     except Exception as e:
         if not isinstance(fb, dict) or not fb.get("exe"):
             raise
@@ -12597,7 +12626,7 @@ def start_engine_or_fallback(cfg: dict, exe: str, effort_end: list[str] | None, 
     extra2 = [*(effort2 or []), *loop_think_id_args(cfg2, exe2, tok)]
     engine = StrataEngine(exe2, engine_args(cfg2, exe2) + extra2, cwd=cfg2.get("cwd"), log=cfg2.get("log"), env=env2, lazy=lazy,
                           retry_args=mtp_retry_args(cfg2, exe2, extra2 or None), retry_vram_args=nodraft_retry_args(cfg2, exe2, extra2 or None),
-                          inkling=inkling_kind.is_inkling(cfg2), muse=muse_kind.is_muse(cfg2))
+                          inkling=inkling_kind.is_inkling(cfg2), muse=muse_kind.is_muse(cfg2), launcher=cfg2.get("engine_launcher") or None)
     engine.info["split_fallback"] = True
     return engine
 
@@ -12626,7 +12655,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
             engines[i] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc, offline=offline), lazy=lazy, cpus=cpus[i] if cpus else None,
                                       retry_args=mtp_retry_args(rc, exe, effort_end), retry_vram_args=nodraft_retry_args(rc, exe, effort_end),
-                                      inkling=inkling_kind.is_inkling(rc), muse=muse_kind.is_muse(rc))
+                                      inkling=inkling_kind.is_inkling(rc), muse=muse_kind.is_muse(rc), launcher=rc.get("engine_launcher") or None)
         except BaseException as e:        # noqa: BLE001
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
@@ -12698,7 +12727,7 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
             engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                          env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
                                          retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc),
-                                         muse=muse_kind.is_muse(rc))
+                                         muse=muse_kind.is_muse(rc), launcher=rc.get("engine_launcher") or None)
     except BaseException:
         for e in engines.values():
             try:
@@ -13133,6 +13162,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                          "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
                                          "the config)")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded (the engine and the vision encoder start with the first request)")
+    ap.add_argument("--engine-launcher", help="a command prefix wrapped around the engine command on every start, e.g. "
+                                              "\"rocprofv3 --kernel-trace --output-directory /tmp/prof --\" or \"perf record -g --\" "
+                                              "(benchmarking/debugging; also \"engine_launcher\" in the config). The launcher must "
+                                              "replace itself with the engine command (exec), not supervise it")
     ap.add_argument("--api-monitor", action="store_true",
                     help="the API request monitor at /api-monitor: keeps the last 100 requests' prompts and answers in "
                          "memory (also \"api_monitor\": true in the config; off by default)")
@@ -13212,6 +13245,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             config_bytes = Path(a.config).read_bytes()
             cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
     split_joined_args(cfg)
+    if a.engine_launcher:
+        cfg["engine_launcher"] = a.engine_launcher
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg) and not dsv41_kind.is_dsv41(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
