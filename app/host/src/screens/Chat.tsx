@@ -1690,6 +1690,8 @@ function RemoteFailure({ message }: { message: ChatMessage }) {
     const selection = useStore(s => s.remoteModel);
     const connection = useStore(s => chosenRemote(s.providers, s.remoteModel)?.connection);
     const observed = useRemoteHealth(selection);
+    // After a reload the host is first asked about this reply: a click in that second would do nothing.
+    const streaming = useStore(s => s.streaming);
     const retryId = useStore(s => message.retriedIn && s.sessions.some(row => row.id === message.retriedIn && !row.trashedAt) ? message.retriedIn : null);
     const problem = message.content ? tr('Reply interrupted · Partial answer') : tr('The model server did not respond.');
     const detail = observed?.detail ?? message.errorDetail ?? message.error;
@@ -1698,10 +1700,10 @@ function RemoteFailure({ message }: { message: ChatMessage }) {
         <Btn size="sm" icon="chat" onClick={() => go('chat', retryId)}>{tr('Open retry')}</Btn>
     </div>;
     if (!connection || !selection || !sameRemote(message.failedRemote, selection))
-        return <ErrorNotice message={problem} detail={message.errorDetail ?? message.error} action="Retry in new chat" onRetry={() => void retryLast(message.id)}/>;
+        return <ErrorNotice message={problem} detail={message.errorDetail ?? message.error} action="Retry in new chat" onRetry={streaming ? undefined : () => void retryLast(message.id)}/>;
     if (observed?.health === 'available') return <div className="chat-interrupted" role="status">
         <span>{message.content ? problem + ' · ' : ''}{tr('Connection restored.')}</span>
-        <Btn size="sm" icon="refresh" onClick={() => void retryLast(message.id)}>{tr('Retry in new chat')}</Btn>
+        <Btn size="sm" icon="refresh" disabled={streaming} onClick={() => void retryLast(message.id)}>{tr('Retry in new chat')}</Btn>
     </div>;
     const missing = observed?.health === 'missing';
     return <ErrorNotice message={missing && !message.content ? tr('The server responded but did not list this model. Check the model ID.') : problem}
@@ -1709,7 +1711,7 @@ function RemoteFailure({ message }: { message: ChatMessage }) {
         next={missing ? undefined : tr('Check the server address and make sure the model is running.')}
         action={observed?.health === 'checking' ? 'Checking…' : 'Reconnect'}
         onRetry={() => void reconnectRemote(connection, selection)}
-        secondary={observed?.detail ? { label: 'Retry in new chat', onClick: () => void retryLast(message.id) } : undefined}/>;
+        secondary={observed?.detail && !streaming ? { label: 'Retry in new chat', onClick: () => void retryLast(message.id) } : undefined}/>;
 }
 
 function ReplyStats({ message: m, inspecting, onInspect }: {

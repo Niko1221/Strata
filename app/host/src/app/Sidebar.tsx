@@ -542,7 +542,8 @@ function AllChats({ active, attention, sessions, working, initial, onClose }: {
             <Btn size="sm" onClick={() => {toggleArchive(selected.id); input.current?.focus();}}>{tr('Restore selected chat')}</Btn>
             <Btn size="sm" variant="ghost" onClick={() => {void changeTrash(selected.id); input.current?.focus();}}>{tr('Move to Trash')}</Btn>
           </>
-          : selected && <><span aria-hidden="true">↑ ↓ &nbsp; {tr('Navigate')}</span><span aria-hidden="true">↵ &nbsp; {tr(local ? 'Open draft' : term ? 'Open match' : 'Open chat')}</span></>}
+          : selected && <>{!local && <Btn size="sm" variant="ghost" disabled={working.has(selected.id)}
+            onClick={() => {void changeTrash(selected.id); input.current?.focus();}}>{tr('Move to Trash')}</Btn>}<span aria-hidden="true">↑ ↓ &nbsp; {tr('Navigate')}</span><span aria-hidden="true">↵ &nbsp; {tr(local ? 'Open draft' : term ? 'Open match' : 'Open chat')}</span></>}
         <span role="status">{tr(loading || searching ? 'Searching older chats…' : incomplete ? 'Results may be incomplete' : allMatching.length === 1 ? '1 chat' : '{0} chats', [allMatching.length])}</span>
       </div>
     </Dialog>
