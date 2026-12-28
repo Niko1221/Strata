@@ -112,11 +112,19 @@ struct MtpState {
     int32_t* idx_d = nullptr;
     MultiItem* items_d = nullptr;
 
-    // GDP rollback buffers (HIST_SLOTS per GDP layer)
+    // GDP rollback buffers (HIST_SLOTS per GDP layer; per-slot descriptor tables share the single history arena)
+    bool rb_ready = false;
     std::vector<float*> gdp_S_hist, gdp_prev_hist;
     GdpRollbackDesc* d_rb = nullptr;
+    std::vector<GdpRollbackDesc*> d_rb_slots;
     int n_rb = 0;
     uint32_t rb_max = 0;
+    GdpRollbackDesc* rb_for_slot(int s) const {
+        if (s >= 0 && static_cast<size_t>(s) < d_rb_slots.size() && d_rb_slots[static_cast<size_t>(s)]) {
+            return d_rb_slots[static_cast<size_t>(s)];
+        }
+        return d_rb;
+    }
 
     // Captured SYCL command graphs (opaque holders to avoid heavy header bloat)
     struct Graphs;
@@ -166,6 +174,8 @@ struct MtpState {
 };
 
 bool mtp_load(Engine& E, const std::string& dmtp5_path);
+bool mtp_init_rollback(Engine& E);
+void mtp_refresh_rollback_slots(Engine& E);
 void mtp_begin_request(Engine& E, const int32_t* prompt, int n);
 void mtp_note_tokens(Engine& E, const int32_t* toks, int n);
 void mtp_flush_ctx(Engine& E);
