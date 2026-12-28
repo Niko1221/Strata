@@ -156,7 +156,7 @@ static void direct_sessions(const fs::path& root) {
     SessionCacheOptions options{1, root.string(), 6, 0};
     Sessions::Tokens ids(1025, 1);
     size_t bytes = 0;
-    int captures = 0;
+    int captures = 0, mapped_saves = 0, mapped_restores = 0;
     Sessions::Callbacks cb;
     cb.key = [](auto) { return Sessions::Key{}; };
     auto live = [&] { return Sessions::View{&ids, ids.front()}; };
@@ -164,10 +164,16 @@ static void direct_sessions(const fs::path& root) {
     cb.size = [&](auto v) { return Sessions::Size{bytes, 0, {uint64_t(v.state)}}; };
     cb.capture = [&](auto v, uint8_t* dst) {
         ++captures;
-        std::fill_n(dst, bytes, v.state);
+        // A backend may hand back finished parts of a mapping while it writes the rest.
+        const size_t half = bytes / 2;
+        std::fill_n(dst, half, v.state);
+        if (v.mapped) { ++mapped_saves; settle_mapping(dst, half, true); }
+        std::fill_n(dst + half, bytes - half, v.state);
+        if (v.mapped) settle_mapping(dst + half, bytes - half, true);
         return v.state != 3;
     };
     cb.restore = [&](auto v, const uint8_t* src) {
+        if (v.mapped) { ++mapped_restores; settle_mapping(src, bytes / 2, false); }
         CHECK(std::all_of(src, src + bytes, [&](auto x) { return x == v.state; }));
         ids = *v.ids;
     };
@@ -185,6 +191,7 @@ static void direct_sessions(const fs::path& root) {
         CHECK(ids == Sessions::Tokens(217000, 1));
         CHECK(sessions.get(2, live()));
         CHECK(ids == Sessions::Tokens(1025, 2));
+        CHECK(mapped_saves >= 2 && mapped_restores == 2);
         sessions.clear();
     }
     for (bytes = 512 << 10; bytes <= (2 << 20); bytes *= 4) {

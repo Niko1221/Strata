@@ -25,6 +25,8 @@ public:
         const Tokens* ids;
         Descriptor state;
         size_t matched = 0;
+        // The payload is a file mapping: call settle_mapping after each finished part.
+        bool mapped = false;
     };
     // IDs are always compared in full. Extra words distinguish entries with
     // equal IDs. The disk tag only partitions the persistent index.
@@ -282,7 +284,7 @@ private:
                 return snapshots_->publish<typename Store::Backing>(
                     image(entry, metadata, payload),
                     [&](uint8_t* dst, SessionLayout& layout) {
-                        if (!cb.capture(view, dst)) return false;
+                        if (!cb.capture({view.ids, view.state, view.matched, true}, dst)) return false;
                         // Capture can finalize descriptor coordinates.
                         layout = cb.size({&entry.ids, entry.state}).layout;
                         return true;
@@ -374,7 +376,7 @@ public:
         // Keep the incoming mapping visible to admission while it is pinned.
         if (live.ids) save(type, live, nullptr);
         const auto& index = *next.index;
-        cb.restore({&index.ids, index.state, selection.matched_}, next.data.get());
+        cb.restore({&index.ids, index.state, selection.matched_, next.mapped}, next.data.get());
         trim(type);
         if (!keep && !persistent() && selection.matched_ * 2 >= index.ids.size()) store_.erase(selection.key_);
         report("restored", selection.matched_, start);
