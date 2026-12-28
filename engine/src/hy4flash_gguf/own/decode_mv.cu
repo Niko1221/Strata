@@ -1255,7 +1255,7 @@ __device__ __forceinline__ void row_mxfp4(const char* const (&wr)[S], int nb, co
 }
 
 __device__ __forceinline__ int pack_q1_4(unsigned bits) {
-    const unsigned b = (bits & 1u) | ((bits & 2u) << 7) | ((bits & 4u) << 14) | ((bits & 8u) << 21);
+    const unsigned b = (bits * 0x00204081u) & 0x01010101u;
     return static_cast<int>(__vsub4(b << 1, 0x01010101u));
 }
 
@@ -1268,37 +1268,58 @@ __device__ __forceinline__ void row_q1_0(const char* const (&wr)[S], int nb, con
         const int b = sb_i >> 2, sb = sb_i & 3;
         const char* x_blk = xb + static_cast<size_t>(sb_i) * 32;
         const size_t d_off = static_cast<size_t>(n_in) + static_cast<size_t>(sb_i) * 4;
-        float d[S];
-        int wp[S][8];
+        if constexpr (NC == 1) {
+            const int4 xa0 = ld_i32x4(x_blk);
+            const int4 xa1 = ld_i32x4(x_blk + 16);
+            const float da = ld_f32(xb + d_off);
 #pragma unroll
-        for (int s = 0; s < S; ++s) {
-            const char* blk = wr[s] + static_cast<size_t>(b) * 18;
-            d[s] = h2f(ld_u16(blk));
-            const unsigned char* q = reinterpret_cast<const unsigned char*>(blk + 2 + 4 * sb);
-#pragma unroll
-            for (int byte_i = 0; byte_i < 4; ++byte_i) {
-                const unsigned bits = q[byte_i];
-                wp[s][2 * byte_i + 0] = pack_q1_4(bits & 0x0Fu);
-                wp[s][2 * byte_i + 1] = pack_q1_4(bits >> 4);
+            for (int s = 0; s < S; ++s) {
+                const char* blk = wr[s] + static_cast<size_t>(b) * 18;
+                const float d = h2f(ld_u16(blk));
+                const unsigned qword = ld_u32_h(blk + 2 + 4 * sb);
+                int isum = dp4a_s8(pack_q1_4(qword & 0x0Fu), xa0.x, 0);
+                isum = dp4a_s8(pack_q1_4((qword >> 4) & 0x0Fu), xa0.y, isum);
+                isum = dp4a_s8(pack_q1_4((qword >> 8) & 0x0Fu), xa0.z, isum);
+                isum = dp4a_s8(pack_q1_4((qword >> 12) & 0x0Fu), xa0.w, isum);
+                isum = dp4a_s8(pack_q1_4((qword >> 16) & 0x0Fu), xa1.x, isum);
+                isum = dp4a_s8(pack_q1_4((qword >> 20) & 0x0Fu), xa1.y, isum);
+                isum = dp4a_s8(pack_q1_4((qword >> 24) & 0x0Fu), xa1.z, isum);
+                isum = dp4a_s8(pack_q1_4(qword >> 28), xa1.w, isum);
+                acc[s][0] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d, da), acc[s][0]);
             }
-        }
+        } else {
+            float d[S];
+            int wp[S][8];
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            if (c < nc) {
-                const int4 xa0 = ld_i32x4(x_blk + c * cs);
-                const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
-                const float da = ld_f32(xb + c * cs + d_off);
+            for (int s = 0; s < S; ++s) {
+                const char* blk = wr[s] + static_cast<size_t>(b) * 18;
+                d[s] = h2f(ld_u16(blk));
+                const unsigned qword = ld_u32_h(blk + 2 + 4 * sb);
 #pragma unroll
-                for (int s = 0; s < S; ++s) {
-                    int isum = dp4a_s8(wp[s][0], xa0.x, 0);
-                    isum = dp4a_s8(wp[s][1], xa0.y, isum);
-                    isum = dp4a_s8(wp[s][2], xa0.z, isum);
-                    isum = dp4a_s8(wp[s][3], xa0.w, isum);
-                    isum = dp4a_s8(wp[s][4], xa1.x, isum);
-                    isum = dp4a_s8(wp[s][5], xa1.y, isum);
-                    isum = dp4a_s8(wp[s][6], xa1.z, isum);
-                    isum = dp4a_s8(wp[s][7], xa1.w, isum);
-                    acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][c]);
+                for (int byte_i = 0; byte_i < 4; ++byte_i) {
+                    const unsigned bits = (qword >> (8 * byte_i)) & 0xFFu;
+                    wp[s][2 * byte_i + 0] = pack_q1_4(bits & 0x0Fu);
+                    wp[s][2 * byte_i + 1] = pack_q1_4(bits >> 4);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < nc) {
+                    const int4 xa0 = ld_i32x4(x_blk + c * cs);
+                    const int4 xa1 = ld_i32x4(x_blk + c * cs + 16);
+                    const float da = ld_f32(xb + c * cs + d_off);
+#pragma unroll
+                    for (int s = 0; s < S; ++s) {
+                        int isum = dp4a_s8(wp[s][0], xa0.x, 0);
+                        isum = dp4a_s8(wp[s][1], xa0.y, isum);
+                        isum = dp4a_s8(wp[s][2], xa0.z, isum);
+                        isum = dp4a_s8(wp[s][3], xa0.w, isum);
+                        isum = dp4a_s8(wp[s][4], xa1.x, isum);
+                        isum = dp4a_s8(wp[s][5], xa1.y, isum);
+                        isum = dp4a_s8(wp[s][6], xa1.z, isum);
+                        isum = dp4a_s8(wp[s][7], xa1.w, isum);
+                        acc[s][c] = __fmaf_rn(static_cast<float>(isum), __fmul_rn(d[s], da), acc[s][c]);
+                    }
                 }
             }
         }

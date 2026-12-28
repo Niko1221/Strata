@@ -271,10 +271,8 @@ __device__ __forceinline__ std::uint32_t wword(const std::uint32_t* wr, int kb, 
         const int b = kb >> 2, sb = kb & 3;
         const std::uint8_t* q = blk + 18 * b + 2 + 4 * sb;
         const unsigned bits = (static_cast<unsigned>(q[widx >> 1]) >> ((widx & 1) * 4)) & 0x0Fu;
-        return (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 1u) ? 1 : -1))) |
-               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 2u) ? 1 : -1)) << 8) |
-               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 4u) ? 1 : -1)) << 16) |
-               (static_cast<std::uint32_t>(static_cast<std::uint8_t>((bits & 8u) ? 1 : -1)) << 24);
+        const unsigned b4 = (bits * 0x00204081u) & 0x01010101u;
+        return __vsub4(b4 << 1, 0x01010101u);
     } else if constexpr (TYPE == kTypeQ4_0) {
         const std::uint8_t* q = blk + 18 * kb + 2 + (widx & 3) * 4;
         const int sh = (widx >= 4) ? 4 : 0;
