@@ -402,7 +402,15 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
             from strata_control import nemochonk_fit
             vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if _vision_device_cfg(cfg) == "cpu" else 0.0
             embd_ram = nemochonk_fit.embd_ram_gib(build)
-            gib = nemochonk_family.pinned_ram_gib(nemochonk_fit.experts_gib(build), total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
+            need_gib = nemochonk_fit.experts_gib(build)
+            if "--peer-pool" in args:                            # the peer card holds a resident expert shard, so only the residual experts need pinned RAM
+                try:
+                    held = sum(v for idx in _gpu_indices(cfg)[:2] if (v := _card_gib(idx, str(cfg.get("backend") or "").lower() in ("hip", "rocm"))) is not None)
+                    if held > 0:
+                        need_gib = max(0.0, need_gib - held)
+                except Exception:                                # noqa: BLE001 - card sizes unreadable: pin for the full expert pack, as before
+                    pass
+            gib = nemochonk_family.pinned_ram_gib(need_gib, total, avail, profile=profile, user_reserve_gib=person_ram_reserve_gib(cfg, environ),
                                                   extra_gib=vision_ram + embd_ram + (reserve_mib / 1024.0 if apu else 0.0))
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it

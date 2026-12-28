@@ -490,10 +490,28 @@ class LaunchPlan(unittest.TestCase):
         ultra_24 = N.launch_plan("Ultra", two_24, 64.0, backend="cuda")
         self.assertNotIn("--peer-device", ultra_24["args"])
         self.assertEqual(ultra_24["mode"], "single_gpu")
-        # 2x24 GB HIP Compact: peer mode is CUDA-only -> no --peer-device
+        # 2x24 GB HIP Compact: the peer route on HIP is the host-staged pool -> --peer-device 1 --peer-pool, both cards kept
         hip_24 = N.launch_plan("Compact", two_24, 64.0, backend="hip")
-        self.assertNotIn("--peer-device", hip_24["args"])
-        self.assertEqual(hip_24["mode"], "single_gpu")
+        self.assertIn("--peer-device", hip_24["args"])
+        self.assertEqual(hip_24["args"][hip_24["args"].index("--peer-device") + 1], "1")
+        self.assertIn("--peer-pool", hip_24["args"])
+        self.assertEqual(hip_24["mode"], "peer_pool")
+        self.assertEqual(len(hip_24["cards"]), 2)
+
+    def test_hip_peer_pool_ultra_two_20_gib_cards(self):
+        # Ultra's 42.2 GiB expert pack fits no single 20 GiB card, but peer-pool holds a shard on the second card + pinned RAM.
+        two_20 = [card(3, 20), card(1, 20)]
+        out = N.launch_plan("Ultra", two_20, 62.0, backend="hip")
+        self.assertIn("--peer-device", out["args"])
+        self.assertEqual(out["args"][out["args"].index("--peer-device") + 1], "1")
+        self.assertIn("--peer-pool", out["args"])
+        self.assertEqual(out["mode"], "peer_pool")
+        self.assertEqual(len(out["cards"]), 2)
+        # One HIP card: no peer flags at all, single-GPU pool+RAM on the lead card.
+        one = N.launch_plan("Ultra", [card(1, 20)], 62.0, backend="hip")
+        self.assertNotIn("--peer-device", one["args"])
+        self.assertNotIn("--peer-pool", one["args"])
+        self.assertEqual(one["mode"], "single_gpu")
 
 
 class VisionDevice(unittest.TestCase):

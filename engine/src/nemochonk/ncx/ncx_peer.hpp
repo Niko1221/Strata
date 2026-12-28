@@ -72,7 +72,14 @@ public:
     // host memory and poll its flags from inside kernels, so the whole decode step is CUDA-graph capturable on both cards
     // (the PR engine's STRATA_PEER_DIRECT_SIGNAL idea). begin_token() launches the peer card's graph for the whole token and must
     // be called once at the start of every forward() before the first dispatch(); it does nothing when use_direct(T) is false.
-    bool use_direct(int T) const { return direct_ && T <= kDirectMaxT; }
+    bool use_direct(int T) const {
+#if defined(STRATA_USE_HIP)
+        (void)T;
+        return false;  // direct-mode mailboxes use CUDA PTX; HIP uses the host-staged/P2P transport
+#else
+        return direct_ && T <= kDirectMaxT;
+#endif
+    }
     void begin_token(int T, float clamp);
     static constexpr int kDirectMaxT = 8;
 
@@ -104,8 +111,13 @@ private:
     // staging (no P2P)
     uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
     float* h_ret_ = nullptr;     // [T*10, 768]
-    cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
-    bool merge_recorded_ = false;
+    // Ring of per-call events: a layer's events must not be re-recorded while an earlier
+    // layer's cross-device waits are still pending. 256 slots covers many queued layers.
+    static constexpr int kPipeSlots = 256;
+    cudaEvent_t ev_in_[kPipeSlots] = {}, ev_out_[kPipeSlots] = {};
+    cudaEvent_t ev_yp_[kPipeSlots] = {}, ev_merge_[kPipeSlots] = {};
+    unsigned long long pipe_seq_ = 0;
+    int cur_slot_ = 0;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
 };
