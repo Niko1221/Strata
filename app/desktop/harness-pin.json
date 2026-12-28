@@ -22,10 +22,10 @@
       "afterSha256": "da0bec731f579facb3fb94e587be1acdb9396ed9d1ac7a823b63abc432f1baed"
     },
     {
-      "id": "strata-pwsh-command-v11",
+      "id": "strata-pwsh-command-v12",
       "package": "@deepseek-ai/dsh-pwsh-local",
       "file": "node_modules/@deepseek-ai/dsh-pwsh-local/lib/index.js",
-      "afterSha256": "2afc81b9d1db874ebbaaf281074f8001666649b82fdb0cdcc792656ba9a93767"
+      "afterSha256": "04cb743f291783cca39a993fe3b614042b96ecbae38c806b9d2a617f0c170e8d"
     },
     {
       "id": "strata-fs-line-ends-v5",

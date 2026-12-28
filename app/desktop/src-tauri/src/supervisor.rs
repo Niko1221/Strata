@@ -361,7 +361,7 @@ pub fn restart_after_update() -> i32 {
             cmd.env_clear().envs(vars);
         }
         None => {
-            for k in ["STRATA_WINDOW_PORT", "STRATA_SHUTDOWN_TOKEN", SHELL_PID_ENV] {
+            for k in ["STRATA_WINDOW_PORT", "STRATA_SHUTDOWN_TOKEN", "STRATA_WINDOW_TOKEN", SHELL_PID_ENV] {
                 cmd.env_remove(k);
             }
         }
@@ -513,7 +513,9 @@ pub fn run(opts: &Options) -> i32 {
     };
     let token = crate::random_token();
     let mode = if opts.browser { "browser" } else { "window" };
-    let mut cmd = match crate::host_command(&res, port, &token) {
+    // An ordinary browser cannot be handed the secret of the windows: then the page of the host carries this launch's token, as before.
+    let window_token = if opts.browser { String::new() } else { crate::random_token() };
+    let mut cmd = match crate::host_command(&res, port, &token, &window_token) {
         Ok(c) => c,
         Err(e) => {
             say(&log, &e);
@@ -558,6 +560,7 @@ pub fn run(opts: &Options) -> i32 {
         c.arg("--window-child")
             .env("STRATA_WINDOW_PORT", port.to_string())
             .env("STRATA_SHUTDOWN_TOKEN", &token)
+            .env("STRATA_WINDOW_TOKEN", &window_token)
             .env(SHELL_PID_ENV, me.to_string())
             .stdin(Stdio::null());
         if force_cpu {

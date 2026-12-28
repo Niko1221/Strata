@@ -8,7 +8,7 @@
 import { patchStagedFile, patchedSource } from './harness-patch.mjs';
 
 export const HARNESS_SHELL_PATCH = Object.freeze({
-  id: 'strata-pwsh-command-v11',
+  id: 'strata-pwsh-command-v12',
   package: '@deepseek-ai/dsh-pwsh-local',
   version: '0.2.1-alpha.3',
   file: 'node_modules/@deepseek-ai/dsh-pwsh-local/lib/index.js',
@@ -149,7 +149,7 @@ function strataCommand(spec, pwshPath) {
 	const command = String(spec.command), workdir = resolve(String(spec.workdir)), joined = command.replace(/\x60\r?\n/g, " "), old = strataOld(pwshPath);
 	let folder = "", utf8 = "";
 	if (/[[\]\x60]/.test(workdir)) folder = "Set-Location -LiteralPath " + strataQuote(workdir) + " -ErrorAction Stop;";
-	folder += strataPatterns(joined, workdir) + (folder && old && STRATA_MISSES.test(joined) ? STRATA_FULL : "");
+	folder += strataPatterns(joined, workdir) + (/[[\]]/.test(workdir) && old && STRATA_MISSES.test(joined) ? STRATA_FULL : "");
 	if (old) {
 		const plan = spec.sandboxPolicy?.mode === "read-only" && /(?<![\w-])(?:get-content|gc|cat|type)(?![\w-])/i.test(joined) && ![...strataNames(joined, workdir)].some(([, path]) => strataEncoding(path) === "default");
 		utf8 = "$PSDefaultParameterValues['Export-Csv:Encoding']='utf8';$PSDefaultParameterValues['Out-File:Encoding']=" + strataWrites(joined, workdir) + ";if($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage'){if($env:STRATA_SHELL){.([scriptblock]::Create($env:STRATA_SHELL))};$ExecutionContext.SessionState.PSVariable.Get('PSDefaultParameterValues').Options='Private'}" + (plan ? "else{$PSDefaultParameterValues['Get-Content:Encoding']='utf8'}" : "") + ";$env:STRATA_SHELL=$null;";

@@ -78,7 +78,9 @@ fn open_helper_window(app: &tauri::AppHandle, port: u16, session_id: &str, helpe
         .append_pair("helperWindow", "1")
         .append_pair("sessionId", session_id)
         .append_pair("helperId", helper_id);
+    let token = app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default();
     WebviewWindowBuilder::new(app, label, WebviewUrl::External(url))
+        .initialization_script(window_token_script(port, &token))
         .title(title)
         .inner_size(680.0, 760.0)
         .min_inner_size(420.0, 360.0)
@@ -261,6 +263,18 @@ struct HostProcess(Mutex<Option<Child>>);
 /// The port the App Host bound, so the window (and the frontend) can be pointed at it.
 #[cfg(not(target_os = "linux"))]
 struct HostPort(Mutex<Option<u16>>);
+
+/// The secret of this launch's windows: the host asks for it with every change (host server/request-guard.mjs), so a command that the assistant runs cannot
+/// steer the app through its port. Empty where an ordinary browser shows the page.
+struct WindowToken(String);
+
+/// Hands the secret to the page, on the app's own address only. The page of the host does not carry it.
+fn window_token_script(port: u16, token: &str) -> String {
+    if token.is_empty() || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    format!("try {{ if (location.origin === 'http://127.0.0.1:{port}' && window === window.top) Object.defineProperty(window, '__STRATA_WINDOW_TOKEN__', {{ value: '{token}' }}); }} catch (e) {{}}")
+}
 
 /// The secret that lets this shell (and nothing else) ask the host for a clean stop.
 #[cfg(not(target_os = "linux"))]
@@ -647,7 +661,7 @@ fn apply_host_proxy_env(cmd: &mut Command) {
 
 /// The App Host's command, ready to start: the bundled Node runs the host on `port`, serving the built UI, on 127.0.0.1 only.
 /// `shutdown_token` is the secret that lets the shell (and nothing else) ask the host for a clean stop.
-fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, String> {
+fn host_command(res: &Path, port: u16, shutdown_token: &str, window_token: &str) -> Result<Command, String> {
     let host_dir = if res.join("host").join("server").join("index.mjs").exists() {
         res.join("host")
     } else {
@@ -682,9 +696,13 @@ fn host_command(res: &Path, port: u16, shutdown_token: &str) -> Result<Command, 
         // the host listens on the loopback address only, whatever the caller's environment says
         .env("STRATA_BIND", "127.0.0.1")
         .env("STRATA_SHUTDOWN_TOKEN", shutdown_token)
+        .env_remove("STRATA_WINDOW_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if !window_token.is_empty() {
+        cmd.env("STRATA_WINDOW_TOKEN", window_token);
+    }
     apply_runtime_policy(&mut cmd, res);
     apply_host_proxy_env(&mut cmd);
     hide_console(&mut cmd);
@@ -705,7 +723,8 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     let res = resource_dir(app)?;
     let port = pick_stable_port()?;
     let token = random_token();
-    let mut cmd = host_command(&res, port, &token)?;
+    let window_token = random_token();
+    let mut cmd = host_command(&res, port, &token, &window_token)?;
     // #8819: the host's stdin is a pipe whose write end stays in this process (the Child below): the host ends when it is closed, which the system does however this
     // process ends (window closed, crash, killed in Task Manager, logoff). The probe of this process's id the host also runs (STRATA_EXIT_WITH_PARENT) cannot say that
     // when the id was given to another program, and a host the shell lost track of kept the port for every later start.
@@ -718,6 +737,7 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     let bridge = updater::start(app, random_token(), port);
     updater::apply_env(&mut cmd, app, bridge.as_ref());
     *app.state::<ShutdownToken>().0.lock().unwrap() = Some(token);
+    app.manage(WindowToken(window_token));
 
     let node = node_binary(&res)?;
     // The host's lines go to the run log (a packaged Windows app has no console, so they were lost before).
@@ -1220,7 +1240,8 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
     let origin = format!("http://127.0.0.1:{port}");
     let url = origin.parse().expect("a valid loopback URL");
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Strata").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
-        .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()));
+        .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()))
+        .initialization_script(window_token_script(port, &app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default()));
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
     // the dropped file to the shell and the page never sees it; with it off the page gets ordinary drag and drop events (app/host DropZone), as
     // in a browser. Linux and macOS: the page gets the drag events but WebKit gives it no files, so the handler stays on and the shell passes the
@@ -1500,6 +1521,8 @@ fn hand_over_drop(window: tauri::WebviewWindow, port: u16, token: String, paths:
 fn run_window_process() -> ! {
     let port: u16 = std::env::var("STRATA_WINDOW_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFERRED_PORT);
     let token = std::env::var("STRATA_SHUTDOWN_TOKEN").unwrap_or_default();
+    let window_token = std::env::var("STRATA_WINDOW_TOKEN").unwrap_or_default();
+    std::env::remove_var("STRATA_WINDOW_TOKEN");
     // A way to prove the safety net on a computer where the window works (tests only): this process dies the way a WebKit crash does.
     if std::env::var_os("STRATA_WINDOW_TEST_CRASH").is_some() {
         eprintln!("[strata] STRATA_WINDOW_TEST_CRASH is set: the window process aborts on purpose.");
@@ -1541,6 +1564,7 @@ fn run_window_process() -> ! {
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(WindowToken(window_token))
         .setup(move |app| {
             // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge; tell the host where it is.
             let bridge_token = random_token();
@@ -1733,6 +1757,15 @@ mod tests {
     }
 
     #[test]
+    fn the_window_secret_goes_to_the_apps_own_address_only() {
+        let script = window_token_script(47831, &"ab".repeat(32));
+        assert!(script.contains("location.origin === 'http://127.0.0.1:47831' && window === window.top"), "{script}");
+        assert!(script.contains(&"ab".repeat(32)));
+        assert_eq!(window_token_script(47831, ""), "");
+        assert_eq!(window_token_script(47831, "'); alert(1); ('"), "", "only what random_token makes goes into the script");
+    }
+
+    #[test]
     fn shutdown_tokens_are_long_and_different() {
         let (a, b) = (random_token(), random_token());
         assert_eq!(a.len(), 64);
@@ -1783,8 +1816,14 @@ mod tests {
         std::fs::write(res.join("node").join(NODE_EXE), b"").unwrap();
         // a caller's environment must not widen the bind address: the command sets it itself
         std::env::set_var("STRATA_BIND", "0.0.0.0");
-        let cmd = host_command(&res, 47831, "s3cret").expect("a host command");
+        std::env::set_var("STRATA_WINDOW_TOKEN", "of the caller");
+        let cmd = host_command(&res, 47831, "s3cret", "abc123").expect("a host command");
+        let browser = host_command(&res, 47831, "s3cret", "").expect("a host command for a browser");
         std::env::remove_var("STRATA_BIND");
+        std::env::remove_var("STRATA_WINDOW_TOKEN");
+        let window_token = |c: &Command| c.get_envs().find(|(k, _)| *k == "STRATA_WINDOW_TOKEN").map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()));
+        assert_eq!(window_token(&cmd), Some(Some("abc123".into())));
+        assert_eq!(window_token(&browser), Some(None), "an ordinary browser is given no secret, and the caller's is not passed on");
         let env: std::collections::HashMap<String, String> = cmd
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
@@ -1799,7 +1838,7 @@ mod tests {
         assert!(no_proxy.contains("127.0.0.1") && no_proxy.contains("localhost") && no_proxy.contains("::1"), "{no_proxy}");
         assert!(env.get("STRATA_DIST").unwrap().ends_with("dist"));
         // a layout without the built UI or the host is refused in plain words
-        assert!(host_command(&scratch("empty"), 1, "x").unwrap_err().contains("App Host entry is missing"));
+        assert!(host_command(&scratch("empty"), 1, "x", "").unwrap_err().contains("App Host entry is missing"));
         let _ = std::fs::remove_dir_all(&res);
     }
 
