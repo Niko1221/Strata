@@ -489,8 +489,8 @@ int main(int argc, char** argv) {
         CHECK(!store.size() && !store.resident());
         CHECK(put(store, 4, 4)); // teardown drains an outstanding write
     }
-    CHECK(fs::is_empty(root / "format-21"));
-    fs::remove(root / "format-21");
+    CHECK(fs::is_empty(root / ("format-" + std::to_string(SessionImageProvider::format_id))));
+    fs::remove(root / ("format-" + std::to_string(SessionImageProvider::format_id)));
     {
         auto a = root / "a", b = root / "b";
         std::ofstream(a) << "test weights";
