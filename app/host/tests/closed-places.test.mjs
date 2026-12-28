@@ -159,17 +159,23 @@ test('Windows takes ".." behind a link as text, and so does cd', { skip }, async
 test('elsewhere "link/.." is the folder above the one that the link opens: in commands, for the file tools and in what a search found', { skip: win && 'Windows takes it as text' }, async () => {
   const deep = join(dir, 'other', 'where'), away = join(ws, 'src', 'away'); mkdirSync(deep); symlinkSync(deep, away);
   try {
+    // On Linux /dev/fd is a symlink to /proc/self/fd (so /dev/fd/../cwd -> /proc/self/cwd); on macOS /dev/fd is a real fdesc mount with no /proc.
+    const devFdIsProc = (() => { try { return fs.readlinkSync('/dev/fd').startsWith('/proc/'); } catch { return false; } })();
     const at = 'src/away/../../private folder', list = [...blockedForms([outside]), ...keys];
-    await each([`cat "${at}/secret.txt"`, `cat '${at}'/*.txt`, 'cat src/away/../../data/state.json', `git -C "${at}" log`,'cat /proc/self/cwd/link/secret.txt', 'cat /./proc/self/cwd/link/secret.txt', 'cat //proc/self/cwd/link/secret.txt', 'cat /dev/fd/../cwd/link/secret.txt', "python3 -c \"open('/proc/self/cwd/link/secret.txt')\""].map(bash), refused, list);
+    await each([`cat "${at}/secret.txt"`, `cat '${at}'/*.txt`, 'cat src/away/../../data/state.json', `git -C "${at}" log`,'cat /proc/self/cwd/link/secret.txt', 'cat /./proc/self/cwd/link/secret.txt', 'cat //proc/self/cwd/link/secret.txt', ...(devFdIsProc ? ['cat /dev/fd/../cwd/link/secret.txt'] : []), "python3 -c \"open('/proc/self/cwd/link/secret.txt')\""].map(bash), refused, list);
     await each(['grep -r x src/away/../..', 'rg x src/away/../..', 'cat src/away/../../priv*/secret.txt', 'cat src/away/../../data/sta*', 'cat /proc/self/cwd/li*/secret.txt', 'cat /proc/42/cwd/li*/*', 'cd src/away; cat ../../priv*/*', 'cd -P src/away/..; grep -r x ..', 'git -C src/away/../.. grep x'].map(bash), asks, list);
     // The folder of a program has endless names; the gate goes them step by step. Here "me" is a link of ours to /proc/self.
     const me = join(ws, 'src', 'me'); symlinkSync('/proc/self', me);
     try {
-      for (const p of ['/dev/./fd/../cwd', '/dev//fd/../cwd', '/dev/../proc/self/cwd', '/tmp/../proc/self/cwd', `${'../'.repeat(20)}proc/self/cwd`, '/proc/self/task/../cwd', 'src/me/cwd', 'src/me/fd/../cwd']) {
+      // On macOS /tmp is a symlink to private/tmp, so /tmp/.. is /private rather than /.
+      const tmpAtRoot = !fs.lstatSync('/tmp', { throwIfNoEntry: false })?.isSymbolicLink();
+      for (const p of [...(devFdIsProc ? ['/dev/./fd/../cwd', '/dev//fd/../cwd'] : []), '/dev/../proc/self/cwd', ...(tmpAtRoot ? ['/tmp/../proc/self/cwd'] : []), `${'../'.repeat(20)}proc/self/cwd`, '/proc/self/task/../cwd', 'src/me/cwd', 'src/me/fd/../cwd']) {
         await each([`cat ${p}/link/secret.txt`, `python3 -c "open('${p}/link/secret.txt')"`].map(bash), refused, list); await each([`cat ${p}/li*/secret.txt`, `cat ${p}/../data/sta*`].map(bash), asks, list);
         await each([bash(`cat ${p}/src/a.js`)], same('allow'), list);
       }
-      await each(['cat //proc/self/cwd/li*/secret.txt', 'cat //dev/fd/../cwd/li*/secret.txt', 'cat /proc/self/cw?/li*/secret.txt', 'cat /proc/sel?/cwd/li*/secret.txt', 'cat /dev/f*/../cwd/li*/secret.txt', 'grep -r x /proc/self/cw?/..', 'grep x /proc/self/cw?/*/*'].map(bash), asks, list);
+      // Wildcards inside /proc only expand on OSes with a live procfs (Linux; macOS has no /proc).
+      const hasProc = fs.existsSync('/proc/self/cwd');
+      await each(['cat //proc/self/cwd/li*/secret.txt', ...(devFdIsProc ? ['cat //dev/fd/../cwd/li*/secret.txt', 'cat /dev/f*/../cwd/li*/secret.txt'] : []), ...(hasProc ? ['cat /proc/self/cw?/li*/secret.txt', 'cat /proc/sel?/cwd/li*/secret.txt', 'grep -r x /proc/self/cw?/..', 'grep x /proc/self/cw?/*/*'] : [])].map(bash), asks, list);
       await each(['cat /proc/self/cw?/src/a.js', 'cat /proc/cpuinfo /proc/meminfo', 'ls -l /proc/self/fd', 'ls /dev/tty*', 'grep -c model /proc/cpuinfo'].map(bash), same('allow'), list);
     } finally { fs.unlinkSync(me); }
     // Such a link shows the gate its own folder, and a program the one where the program runs. "deeper" shows the gate nothing at all.

@@ -156,7 +156,13 @@ const LOST = ['npm test & echo started', 'npm test &', 'npm test &\nsleep 0', 'n
 test('the real bash says the same: a red test in such a command ends badly, or the command counts as one that hides it', { skip: process.platform === 'win32' && 'no bash on Windows' }, t => {
   const dir = mkdtempSync(join(tmpdir(), 'bash-end-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, 'npm'), '#!/bin/sh\necho "1 failed"; exit 1\n', { mode: 0o755 }); writeFileSync(join(dir, 'ok.mjs'), ''); const env = { ...process.env, PATH: dir + delimiter + process.env.PATH };
-  for (const [list, good] of [[PLAIN, false], [SEEN, false], [LOST, true]]) for (const c of list) assert.equal(spawnSync('bash', ['-c', c], { cwd: dir, env, timeout: 20_000 }).status === 0, good, c);
+  // Stock macOS ships GNU bash 3.2, where Bash 4+ syntax (`|&`, `coproc`) is a syntax error rather than running; hidesEnd() still tests them below.
+  const bashMajor = Number(spawnSync('bash', ['-c', 'echo "${BASH_VERSINFO[0]}"'], { encoding: 'utf8' }).stdout.trim()) || 0;
+  const bash4Only = /(?:^|\s)coproc\b|\|&/;
+  for (const [list, good] of [[PLAIN, false], [SEEN, false], [LOST, true]]) for (const c of list) {
+    if (bashMajor < 4 && bash4Only.test(c)) continue;
+    assert.equal(spawnSync('bash', ['-c', c], { cwd: dir, env, timeout: 20_000 }).status === 0, good, c);
+  }
 });
 
 test('bash hides the exit code of a check in front of another command: nobody calls it green, and what was red before stays red', () => {

@@ -469,7 +469,7 @@ export class Saves {
   /** `still` = he can save it meanwhile. `had` = its rights in the version. Where a file stands nobody gets more than now, but a program starts again. */
   #write(full, bytes, fresh, aside, still, had) {
     mkdirSync(dirname(full), { recursive: true }); const old = statSync(full, MAY), mode = had != null ? had & (old ? old.mode | 0o111 : 0o777) : old ? old.mode & 0o777 : bytes[0] === 35 && bytes[1] === 33 ? 0o755 : 0o644;
-    const fd = openSync(fresh, 'w', 0o600); try { writeFileSync(fd, bytes); if (process.platform !== 'win32') fchmodSync(fd, mode); fsyncSync(fd); } finally { closeSync(fd); }
+    remove(fresh); const fd = openSync(fresh, 'w', 0o600); try { writeFileSync(fd, bytes); if (process.platform !== 'win32') fchmodSync(fd, mode); fsyncSync(fd); } finally { closeSync(fd); }
     this.step('written, not renamed');
     try { still(); renameSync(fresh, full); } catch (e) {  // read-only, or open in a program that allows deleting
       if (!taken(e)) throw e;

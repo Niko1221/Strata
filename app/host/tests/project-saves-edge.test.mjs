@@ -159,7 +159,10 @@ test('a look that could not be written down: the work of a command is still the 
   assert.deepEqual(s.look().map(c => c.path + ' ' + c.who).sort(), ['a.txt command', 'b.txt command', 'new.txt command']); assert.equal(s.restore(0).ok, true); assert.equal(x.get('a.txt'), 'v0'); assert.equal(x.has('new.txt'), false); assert.ok(fs.readFileSync(join(x.root, 'b.txt')).equals(big[1]));
 });
 test('a person at work while a goal runs: folders and names change, a branch is changed, files are hidden, read-only, far down', t => {
-  const x = place(t), far = Array(14).fill('ein-langer-ordnername').join('/') + '/ä.txt', files = ['docs/a.txt', 'docs/b.txt', 'notes.txt', 'src/one.js', 'src/two.js', 'hidden.txt', 'ro.txt', far, '\u00fc.txt', 'u\u0308.txt'], attrib = (...a) => process.platform === 'win32' && spawnSync('attrib', a);
+  const x = place(t), far = Array(14).fill('ein-langer-ordnername').join('/') + '/ä.txt';
+  // macOS APFS/HFS+ normalizes NFC ("\u00fc.txt") and NFD ("u\u0308.txt") to the same file.
+  x.put('u\u0308.txt', 'a'); x.put('\u00fc.txt', 'b'); const nfdDistinct = x.get('u\u0308.txt') === 'a'; x.rm('u\u0308.txt'); if (x.has('\u00fc.txt')) x.rm('\u00fc.txt');
+  const files = ['docs/a.txt', 'docs/b.txt', 'notes.txt', 'src/one.js', 'src/two.js', 'hidden.txt', 'ro.txt', far, '\u00fc.txt', ...(nfdDistinct ? ['u\u0308.txt'] : [])], attrib = (...a) => process.platform === 'win32' && spawnSync('attrib', a);
   for (const f of files) x.put(f, 'v0'); const s = x.saves(); s.save(0); assert.ok(join(x.root, far).length > 300);
   cmd(s, () => { for (const f of files) x.put(f, 'goal ' + f); x.put('src/new.js', 'goal'); });
   fs.renameSync(join(x.root, 'docs'), join(x.root, 'Dokumente')); x.put('Dokumente/a.txt', 'person'); fs.renameSync(join(x.root, 'notes.txt'), join(x.root, 'Notes.txt'));          // the person tidies up
@@ -167,7 +170,7 @@ test('a person at work while a goal runs: folders and names change, a branch is 
   attrib('+h', join(x.root, 'hidden.txt')); fs.chmodSync(join(x.root, 'ro.txt'), 0o444); x.put(far, 'person far'); x.put('\u00fc.txt', 'person nfc');
   cmd(s, () => { x.put('src/one.js', 'goal again'); x.put(far, 'goal again'); x.put('Dokumente/a.txt', 'goal again'); x.put('Notes.txt', 'goal again'); });
   const r = s.restore(0); assert.equal(r.ok, true); const now = Object.fromEntries(s.list().map(([p]) => [p, x.get(p)]));
-  assert.deepEqual(now, { 'Dokumente/a.txt': 'person', 'Dokumente/b.txt': 'goal docs/b.txt', 'Notes.txt': 'goal notes.txt', 'src/one.js': 'other branch', 'src/branch.js': 'other branch', 'src/two.js': 'v0', 'hidden.txt': 'v0', 'ro.txt': 'v0', [far]: 'person far', '\u00fc.txt': 'person nfc', 'u\u0308.txt': 'v0' });
+  assert.deepEqual(now, { 'Dokumente/a.txt': 'person', 'Dokumente/b.txt': 'goal docs/b.txt', 'Notes.txt': 'goal notes.txt', 'src/one.js': 'other branch', 'src/branch.js': 'other branch', 'src/two.js': 'v0', 'hidden.txt': 'v0', 'ro.txt': 'v0', [far]: 'person far', '\u00fc.txt': 'person nfc', ...(nfdDistinct ? { 'u\u0308.txt': 'v0' } : {}) });
   assert.ok(fs.readdirSync(x.root).includes('Notes.txt')); fs.chmodSync(join(x.root, 'ro.txt'), 0o666); s.restore(-1); assert.equal(x.get('src/one.js'), 'goal again');
 });
 test('a file system that answers with an unknown error holds one file, not the store', t => {

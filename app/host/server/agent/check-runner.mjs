@@ -9,6 +9,7 @@
  *
  * A check is one program with arguments, started directly (a .cmd through cmd.exe). Never through PowerShell: 5.1 turns every exit code into 1.
  */
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync } from 'node:fs';
@@ -117,12 +118,27 @@ export function limit(ms, end, now = () => performance.now()) {
   const t = setInterval(() => { const n = now(); left -= Math.min(n - at, step * 2); at = n; if (left <= 1) { clearInterval(t); end(); } }, step); return t;
 }
 
-/** Linux: ends what still carries the mark of a check (a program with its own session is not in the process group), and says whether there was anything. */
+/** Linux & macOS: ends what still carries the mark of a check (a program with its own session is not in the process group), and says whether there was anything. */
 async function endMarked(mark) {
-  const marked = p => { try { return /^\d+$/.test(p) && readFileSync(`/proc/${p}/environ`, 'latin1').includes(mark); } catch { return false; } };
+  const token = `CHECK_RUN=${mark}`;
+  const find = () => {
+    if (process.platform === 'linux') {
+      return readdirSync('/proc').filter(p => { try { return /^\d+$/.test(p) && readFileSync(`/proc/${p}/environ`, 'latin1').includes(token); } catch { return false; } }).map(Number);
+    }
+    const r = spawnSync('/bin/ps', ['eww', '-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    if (r.status !== 0 || !r.stdout) return [];
+    const out = [];
+    for (const line of r.stdout.split('\n')) {
+      if (!line.includes(token)) continue;
+      const m = /^\s*(\d+)\s+/.exec(line);
+      const pid = m ? Number(m[1]) : 0;
+      if (pid > 0 && pid !== process.pid) out.push(pid);
+    }
+    return out;
+  };
   for (let i = 0; i < 50; i++) {
-    const all = readdirSync('/proc').filter(marked); if (!all.length) return i > 0;
-    for (const p of all) try { process.kill(Number(p), 'SIGKILL'); } catch { /* gone */ }
+    const all = find(); if (!all.length) return i > 0;
+    for (const p of all) try { process.kill(p, 'SIGKILL'); } catch { /* gone */ }
     await new Promise(ok => setTimeout(ok, 20));
   }
   return true;
@@ -138,7 +154,7 @@ export const harnessExec = (ctx, policy) => async ({ argv, cwd, env, timeoutMs, 
   signal?.addEventListener('abort', onAbort, { once: true }); if (signal?.aborted) onAbort();
   let h; const seen = { stdout: 0, stderr: 0 }, poll = setInterval(() => { for (const k in seen) { const x = h?.collected[k].readFrom(seen[k]); if (x) { seen[k] = x.nextOffset; watch.hear(x.text); } } }, 1000);
   try {
-    const cap = { maxBytes: KEEP }, mark = process.platform === 'linux' && randomUUID();
+    const cap = { maxBytes: KEEP }, mark = (process.platform === 'linux' || process.platform === 'darwin') && randomUUID();
     h = ctx.subprocess.spawn({ argv: confined?.argv ?? argv, cwd, env: { ...checkEnv(env), ...(mark && { CHECK_RUN: mark }) }, graceMs: 1000, signal: stop.signal, stdio: { stdin: 'ignore', stdout: cap, stderr: cap } });
     r.exit = (await h.done).exitCode;
     if (!(await h.waitForExit(AbortSignal.timeout(300)))) { if (!stop.signal.aborted) { r.left = true; h.terminate(); } await h.waitForExit(AbortSignal.timeout(5000)); }      // the next check must not start beside it

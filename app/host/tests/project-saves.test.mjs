@@ -37,7 +37,9 @@ test('every kept version comes back byte for byte: CRLF, BOM, UTF-16, umlauts, l
   const x = place(t), long = Array(12).fill('ein-ziemlich-langer-ordner').join('/') + '/datei-ä.txt'; assert.ok(join(x.root, long).length > 320);
   x.put('crlf.txt', 'a\r\nb\r\n'); x.put('mixed.txt', 'a\r\nb\nc'); x.put('bom.ps1', '\ufeffWrite-Output "café"\r\n'); x.put('utf16.txt', Buffer.from('\ufeffä→', 'utf16le')); x.put('ünï/Größe 数.txt', 'ö'); x.put('u\u0308.txt', 'nfd'); x.put('\u00fc.txt', 'nfc');
   x.put(long, 'deep'); x.put('empty.txt', ''); x.put('bin.dat', Buffer.from(Array.from({ length: 250 }, (_, i) => (i * 7919) % 256))); fs.mkdirSync(join(x.root, 'logs')); x.put('gone/only.txt', 'x');
-  const s = x.saves(), states = {}; s.save(0); states[0] = tree(x.root); assert.equal(Object.keys(states[0]).length, 12);
+  // macOS APFS/HFS+ canonically normalizes NFD ("u\u0308.txt") and NFC ("\u00fc.txt") to one file.
+  const nfdDistinct = fs.readdirSync(x.root).filter(n => n.normalize('NFC') === '\u00fc.txt').length === 2;
+  const s = x.saves(), states = {}; s.save(0); states[0] = tree(x.root); assert.equal(Object.keys(states[0]).length, nfdDistinct ? 12 : 11);
   for (let n = 1; n <= 6; n++) {
     command(s, () => { x.put('crlf.txt', `v${n}\n`); x.put('bom.ps1', `v${n}`); x.put('logs/a.log', 'x'.repeat(n)); x.put(long, `deep ${n}`); if (n === 2) { x.rm('gone'); x.rm('ünï'); x.rm('u\u0308.txt'); } if (n === 3) x.put('neu/ä/b.txt', 'new'); });
     s.save(n); states[n] = tree(x.root);
