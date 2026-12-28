@@ -62,7 +62,7 @@ function plainVersionHint(v: CatalogVersion): string {
  * memory it needs are behind "Show details" (open from the start in Expert mode). The other base models are not in this list: they
  * appear when picked at the top of the page.
  */
-export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnGguf, downloaded, showRecommended = true, moreLabel, pick, cache, details: detailsOpen = false }: {
+export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnGguf, downloaded, loaded, loading, showRecommended = true, moreLabel, pick, cache, details: detailsOpen = false }: {
   /** The versions of the chosen base model. */
   versions: CatalogVersion[];
   selectedId: string;
@@ -71,6 +71,10 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   onOwnGguf: () => void;
   /** The versions already on this computer (ready to load): each gets a small "Downloaded" tag. */
   downloaded?: ReadonlySet<string>;
+  /** The versions currently loaded and ready to serve: each gets a "Loaded" tag. */
+  loaded?: ReadonlySet<string>;
+  /** The versions currently loading into memory: each gets a "Loading" tag. */
+  loading?: ReadonlySet<string>;
   /** False where the recommended ones are shown elsewhere (the first-run page): the menu then holds only the others. */
   showRecommended?: boolean;
   /** What the button says while the selected version is one of the recommended ones shown elsewhere. */
@@ -127,22 +131,25 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     return tr("Needs {0} of memory", [whole(size)]);
   };
   const row = (v: CatalogVersion) => {
-    const on = v.id === selectedId, have = !!downloaded?.has(v.id) && !v.custom;       // a custom build has its own "Custom" tag instead of "Downloaded": its files are the person's own
-    const onDisk = !have && !v.custom && v.files_on_disk === true;
+    const isLoaded = !!loaded?.has(v.id);
+    const isLoading = !isLoaded && !!loading?.has(v.id);
+    const on = v.id === selectedId, have = !!downloaded?.has(v.id) && !v.custom && !isLoaded && !isLoading;       // a custom build has its own "Custom" tag instead of "Downloaded": its files are the person's own
+    const onDisk = !have && !isLoaded && !isLoading && !v.custom && v.files_on_disk === true;
+    const rowStatus = isLoaded ? 'loaded' : isLoading ? 'loading' : have ? 'downloaded' : onDisk ? 'on-disk' : undefined;
     const state = versionFit(v, hardware, cache);
     const technical = [makerOf(v), need(v, true)].filter(Boolean).join(' · ');
     const note = versionNote(v.model);
     const hint = plainVersionHint(v);
-    const sizeText = have || v.custom
+    const sizeText = have || isLoaded || isLoading || v.custom
       ? gb(v.download_gb)
       : onDisk
         ? ((v.remaining_download_gb ?? 0) > 0 ? tr("{0} download", [gb(v.remaining_download_gb!)]) : tr("On disk"))
         : tr("{0} download", [gb(v.download_gb)]);
     const nemoBadge = v.sourceFamily === 'nemochonk' && !v.custom ? nemochonkVersionBadge(v.model) : null;
-    return <button key={v.id} role="menuitemradio" aria-checked={on} className={cx('version-row', on && 'is-on')} onClick={() => { onSelect(v.id); setOpen(false); }}>
+    return <button key={v.id} role="menuitemradio" aria-checked={on} data-status={rowStatus} className={cx('version-row', on && 'is-on')} onClick={() => { onSelect(v.id); setOpen(false); }}>
       <span className="version-row__check">{tr(on ? <Icon name="check" size={14}/> : null)}</span>
       <span className="version-row__body">
-        <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(have || onDisk || v.offered === false || v.custom || nemoBadge ? <span className="version-row__tags">{tr(nemoBadge ? <span className={cx('version-tag', (nemoBadge === 'Smartest GGUF' || nemoBadge === 'Smallest GGUF') && 'version-tag--have')}>{tr(nemoBadge)}</span> : null)}{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? (v.sourceFamily === 'nemochonk' ? <span className="version-tag" title={v.offered_note ? tr(v.offered_note) : undefined}>{tr("Not available here yet")}</span> : <span className="version-tag">{tr("No longer offered")}</span>) : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
+        <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(isLoaded || isLoading || have || onDisk || v.offered === false || v.custom || nemoBadge ? <span className="version-row__tags">{tr(nemoBadge ? <span className={cx('version-tag', (nemoBadge === 'Smartest GGUF' || nemoBadge === 'Smallest GGUF') && 'version-tag--have')}>{tr(nemoBadge)}</span> : null)}{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(isLoaded ? <span className="version-tag version-tag--loaded"><span className="version-tag__dot" aria-hidden="true"/>{tr("Loaded")}</span> : isLoading ? <span className="version-tag version-tag--loading"><span className="version-tag__dot" aria-hidden="true"/>{tr("Loading")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? (v.sourceFamily === 'nemochonk' ? <span className="version-tag" title={v.offered_note ? tr(v.offered_note) : undefined}>{tr("Not available here yet")}</span> : <span className="version-tag">{tr("No longer offered")}</span>) : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
         {tr(!details && hint ? <span className="version-row__hint">{tr(hint)}</span> : null)}
         {tr(state === 'ssd' ? <span className="version-row__fit" data-fit={state}>{tr('may run slower')}</span> : null)}
         {tr(details ? <span className="version-row__tech">{technical}{tr(note ? <><br/>{note}</> : null)}</span> : null)}
@@ -153,9 +160,11 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   // The open menu opens on the chosen version, not at the top of a long list.
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => { if (open) menu.current?.querySelector('.is-on')?.scrollIntoView({ block: 'nearest' }); }, [open]);
+  const shownLoaded = !!shown && !!loaded?.has(shown.id);
+  const shownLoading = !!shown && !shownLoaded && !!loading?.has(shown.id);
   return <>
     <button ref={trigger} type="button" className="version-trigger" aria-haspopup="menu" aria-expanded={open} aria-label={tr("Model version")} onClick={() => setOpen(v => !v)}>
-      <strong>{shown ? versionName(shown) : tr(moreLabel ?? "Choose a version")}</strong>{tr(shown?.sourceFamily === 'nemochonk' && !shown.custom && nemochonkVersionBadge(shown.model) ? <span className={cx('version-tag', (nemochonkVersionBadge(shown.model) === 'Smartest GGUF' || nemochonkVersionBadge(shown.model) === 'Smallest GGUF') && 'version-tag--have')}>{tr(nemochonkVersionBadge(shown.model)!)}</span> : null)}{tr(shown?.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : shown && downloaded?.has(shown.id) ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : shown?.files_on_disk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}
+      <strong>{shown ? versionName(shown) : tr(moreLabel ?? "Choose a version")}</strong>{tr(shown?.sourceFamily === 'nemochonk' && !shown.custom && nemochonkVersionBadge(shown.model) ? <span className={cx('version-tag', (nemochonkVersionBadge(shown.model) === 'Smartest GGUF' || nemochonkVersionBadge(shown.model) === 'Smallest GGUF') && 'version-tag--have')}>{tr(nemochonkVersionBadge(shown.model)!)}</span> : null)}{tr(shown?.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(shownLoaded ? <span className="version-tag version-tag--loaded"><span className="version-tag__dot" aria-hidden="true"/>{tr("Loaded")}</span> : shownLoading ? <span className="version-tag version-tag--loading"><span className="version-tag__dot" aria-hidden="true"/>{tr("Loading")}</span> : shown && !shown.custom && downloaded?.has(shown.id) ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : shown && !shown.custom && shown.files_on_disk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}
       <span className="version-trigger__need muted">{tr(shown ? need(shown, details) : '')}</span>
       <Icon name="chevron" size={14} className="version-trigger__chev"/>
     </button>
