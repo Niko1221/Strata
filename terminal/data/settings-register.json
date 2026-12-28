@@ -103005,6 +103005,42 @@
    "note": "Added via consolidated community Qwen4 PR stack.",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_MMVQ_IL_75_PF",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 6819,
+     "backend": "cuda",
+     "fn": "getenv",
+     "parse": "int",
+     "default_state": null,
+     "code_default": null
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-28",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in sm_75 hoisted-load exact-integer prefetch tables (kIlPf_75 / kIlPf58_75) for native_mmvq_il (0-ULP bitwise equal).",
+   "retire_after": "",
+   "retired_in": ""
   }
  ],
  "launch_settings": [
