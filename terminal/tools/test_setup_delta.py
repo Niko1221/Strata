@@ -161,10 +161,22 @@ class Plan(unittest.TestCase):
         self.assertIsNone(setup.delta_plan(self.new, self.man))             # wrong size
 
 
-class DeltaThroughDownload(unittest.TestCase):
-    """The whole flow behind download(): a file at the older pin, its old finish mark, and the server serving the
-    new revision.  This is also the regression test for the finish mark: a mark naming an older SHA-256 used to make
-    download() declare the file done, and the file stayed at the old version."""
+class DeltaFixtures:
+    """The files and servers the through-download tests share: the FROM and TO files, and a file already at the
+    older pin with the finish mark the update must look past."""
+
+    def _tmp(self):
+        return Path(tempfile.mkdtemp())
+
+    def _src(self):
+        p = self._tmp() / "from.bin"
+        p.write_bytes(FROM)
+        return p
+
+    def _to_file(self, url):
+        p = self._tmp() / "to.bin"
+        p.write_bytes(TO)
+        return p
 
     def file_at_old_pin(self, d, mark=True):
         dst = Path(d) / NAME
@@ -172,6 +184,9 @@ class DeltaThroughDownload(unittest.TestCase):
         if mark:
             dst.with_name(NAME + ".done").write_text(f"sha256 {pin_of(FROM)[1]}")
         return dst
+
+
+class DeltaThroughDownload(DeltaFixtures, unittest.TestCase):
 
     def test_the_changed_parts_only_and_nothing_else(self):
         srv = Server(data=TO)
@@ -241,19 +256,6 @@ class DeltaThroughDownload(unittest.TestCase):
             self.assertEqual(dst.read_bytes(), FROM)                       # the original was never opened for writing
             self.assertEqual(list(Path(d).glob("*.delta.part")), [])       # the copy is gone
             self.assertFalse(dst.with_name(NAME + ".done").exists())       # nothing was marked done
-
-    def _tmp(self):
-        return Path(tempfile.mkdtemp())
-
-    def _src(self):
-        p = self._tmp() / "from.bin"
-        p.write_bytes(FROM)
-        return p
-
-    def _to_file(self, url):
-        p = self._tmp() / "to.bin"
-        p.write_bytes(TO)
-        return p
 
 
 def _kv(key, value) -> bytes:
@@ -668,6 +670,73 @@ class LocalDeltaThroughDownload(unittest.TestCase):
                 self.assertFalse(dst.exists())                                        # nothing landed as the file
                 self.assertFalse(dst.with_name(NAME + ".done").exists())
                 self.assertEqual(list(Path(d).glob("*.delta.part")), [])
+
+
+class DryRun(DeltaFixtures, unittest.TestCase):
+    """STRATA_DELTA_DRY=1 (--delta-dry-run): the worth-it question.  download() builds the very plan delta_update
+    would follow and reports what it fetches — but the file, its finish mark and the wire stay untouched."""
+
+    def test_a_published_manifest_plan_is_reported_without_a_fetch(self):
+        srv = Server(data=TO)
+        man = json.dumps(delta_manifest.build_manifest(self._src(), self._to_file(srv.url),
+                                                       srv.url, piece=PIECE, sub=SUB))
+        msrv = Server(data=man.encode())
+        with srv, msrv, small_pieces(), delta_env({NAME: msrv.url}), \
+                mock.patch.dict(os.environ, {"STRATA_DELTA_DRY": "1"}):
+            with tempfile.TemporaryDirectory() as d:
+                dst = self.file_at_old_pin(d)
+                code, out = run_download(srv, d, pin_of(TO))
+                self.assertIsNone(code, out)
+                self.assertEqual(dst.read_bytes(), FROM)                       # nothing was patched
+                self.assertIn(f"sha256 {pin_of(FROM)[1]}",                      # and the old mark still stands
+                              dst.with_name(NAME + ".done").read_text())
+                self.assertEqual(fetched(srv), 0)                              # the new revision was never fetched
+                self.assertIn("would fetch", out)
+                self.assertIn("a re-download would fetch", out)
+                self.assertEqual(list(Path(d).glob("*.delta.part")), [])
+
+    def test_the_local_planner_reports_the_same_answer_with_no_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            old, new = LocalDeltaThroughDownload.fixtures(self, d)
+            srv = Server(data=new)
+            with srv, delta_env({}), mock.patch.dict(os.environ, {"STRATA_DELTA_DRY": "1"}):
+                dst = Path(d) / NAME
+                dst.write_bytes(old)
+                code, out = run_download(srv, d, pin_of(new))
+                self.assertIsNone(code, out)
+                self.assertEqual(dst.read_bytes(), old)                        # nothing was patched
+                self.assertIn("would fetch", out)
+                self.assertLess(fetched(srv), len(new) // 2)                   # header and samples only, not the file
+                self.assertFalse(dst.with_name(NAME + ".done").exists())
+
+    def test_a_stale_mark_does_not_short_circuit_the_answer(self):
+        """download() has its own done-mark fast path for a mark naming this pin; a dry run of a file whose mark
+        names an older SHA-256 must reach the planner and answer the worth-it question, not say "done"."""
+        with tempfile.TemporaryDirectory() as d:
+            old, new = LocalDeltaThroughDownload.fixtures(self, d)
+            srv = Server(data=new)
+            with srv, delta_env({}), mock.patch.dict(os.environ, {"STRATA_DELTA_DRY": "1"}):
+                dst = Path(d) / NAME
+                dst.write_bytes(old)
+                dst.with_name(NAME + ".done").write_text(f"sha256 {pin_of(old)[1]}")   # the stale mark of the old file
+                code, out = run_download(srv, d, pin_of(new))
+                self.assertIsNone(code, out)
+                self.assertIn("would fetch", out)                                       # answered, not short-circuited
+                self.assertEqual(dst.read_bytes(), old)                                 # and the stale mark still stands
+
+    def test_without_a_plan_the_answer_is_the_full_download(self):
+        """FROM/TO are not GGUFs and no manifest is published: the planner has nothing to settle, and the honest
+        answer is that the update is a full re-download — which a dry run does not start."""
+        with tempfile.TemporaryDirectory() as d:
+            srv = Server(data=FROM)                                           # the served file is not even this model
+            with srv, delta_env({}), mock.patch.dict(os.environ, {"STRATA_DELTA_DRY": "1"}):
+                dst = Path(d) / NAME
+                dst.write_bytes(TO)                                         # a file at the wrong bytes for this pin
+                code, out = run_download(srv, d, pin_of(FROM))
+                self.assertIsNone(code, out)
+                self.assertIn("no delta plan", out)
+                self.assertEqual(dst.read_bytes(), TO)                        # no re-download: the bytes on disk are still the old file's
+                self.assertEqual(list(Path(d).glob("*.part")), [])
 
 
 if __name__ == "__main__":

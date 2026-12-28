@@ -4406,6 +4406,13 @@ def delta_local_allowed() -> bool:
     return delta_allowed() and os.environ.get("STRATA_DELTA_LOCAL", "") == "1"
 
 
+def delta_dry_run() -> bool:
+    """STRATA_DELTA_DRY=1 (or setup --delta-dry-run): build the update plan and say what it would fetch, and stop.
+    Nothing is downloaded, patched or marked; planning reads the same few MB a real plan reads.  It does not need the
+    delta opt-in, because reporting cannot change the file — only applying a plan can."""
+    return os.environ.get("STRATA_DELTA_DRY", "") == "1"
+
+
 def _delta_fetch_range(url: str, start: int, end: int) -> bytes:
     """The bytes [start, end) of a URL, from one ranged GET.  Anything but a 206 of exactly those bytes is a failure:
     a partial or wrong range is a failure, not a shorter answer, because each range's bytes are hash-checked below."""
@@ -4489,7 +4496,7 @@ def _delta_local_plan(url: str, dst: Path, pin: tuple) -> dict | None:
     its dtype, shape and length is copied from disk after a few sample reads prove its bytes.  Everything it cannot
     settle — another model, a dtype or shape change, a same-layout edit inside the weights, a change too large to
     patch — reads as None here and goes down the ordinary download path.  The proof is the pin's whole-file SHA-256."""
-    if not delta_local_allowed():
+    if not (delta_local_allowed() or delta_dry_run()):   # a dry run may plan from the URL: planning reads, applying is the side effect
         return None
     try:
         if str(ROOT / "tools") not in sys.path:                    # ROOT's tools dir is the one place local_delta lives
@@ -4507,6 +4514,41 @@ def _delta_local_plan(url: str, dst: Path, pin: tuple) -> dict | None:
     if int(man["fetched_bytes"]) >= int(man["total"]):
         return None                                # a plan that fetches the file is a download with extra requests
     return man
+
+
+def _human_bytes(n: int) -> str:
+    """A size the way a person reads it (GB down to bytes), so a dry-run answer about a 37 GB file says GB."""
+    for unit, div in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= div:
+            return f"{n / div:.1f} {unit}"
+    return f"{n} B"
+
+
+def delta_check(url: str, dst: Path, pin: tuple) -> None:
+    """STRATA_DELTA_DRY=1 (--delta-dry-run): report whether this file at an older pin could be brought to the pinned
+    bytes by a delta, and what that would fetch — the same plan delta_update would follow, reported instead of run.
+    Nothing is fetched beyond the plan itself (the header and tensor table of the pinned URL), and nothing is changed.
+    download()'s own done-mark fast path answers an already-current file before this runs, so the file here is one
+    the update would touch."""
+    man = _delta_manifest(dst.name)
+    if man and (int(man["total"]) != pin[0] or str(man["to_sha256"]) != pin[1]):
+        man = None                                 # the published manifest describes another version of the file
+    if man is None:
+        man = _delta_local_plan(url, dst, pin)     # nothing published: ask the pinned URL what it holds now
+    if not man:
+        say(f"  {dst.name}: no delta plan (no manifest, and the planner cannot settle the change): "
+            f"the update is a full re-download of {_human_bytes(pin[0])}")
+        return
+    fetched = int(man.get("fetched_bytes", 0))
+    if int(man["format"]) == 1:
+        ranges = delta_plan(dst, man)              # hashes the local file piece by piece: reads, no fetches
+        if ranges is None:
+            say(f"  {dst.name} is not the file the manifest updates from: the update is a full re-download")
+            return
+        fetched = sum(length for _, length in ranges)
+    total = int(man["total"])
+    say(f"  {dst.name}: delta update: would fetch {_human_bytes(fetched)} ({fetched / max(total, 1):.1%} of the file), "
+        f"reuse {_human_bytes(max(total - fetched, 0))} from the file on disk; a re-download would fetch {_human_bytes(total)}")
 
 
 def delta_plan(path: Path, man: dict) -> list | None:
@@ -5096,6 +5138,9 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
         min_par = DL_MIN_PARALLEL if min_parallel is None else min_parallel
         fixed = pin if pin else (meta if meta is not None and meta[1] else None)
         again = (lambda: repair_download(cur_url, dst, total, label, conns)) if total >= min_par and conns > 1 else None
+        if delta_dry_run() and dst.exists() and fixed:      # --delta-dry-run: answer the worth-it question and stop
+            delta_check(cur_url, dst, fixed)
+            return
         if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
             if fixed:                                      # a file that has a fixed hash is checked, not just marked
                 if delta_allowed() and delta_update(cur_url, dst, fixed):
@@ -19489,6 +19534,9 @@ def main() -> int:
                                                           "quantization) of a model Strata runs, under a name of your choice: they get their own settings "
                                                           "file and the official install of that model is left alone")
     ap.add_argument("--yes", action="store_true", help="accept the recommended answers")
+    ap.add_argument("--delta-dry-run", action="store_true",
+                    help="answer whether a re-pinned model file can be updated as a delta and what it would fetch "
+                         "instead of re-downloading (STRATA_DELTA_DRY=1); downloads nothing, changes nothing")
     ap.add_argument("--setup", action="store_true", help="install another model or change settings")
     ap.add_argument("--no-start", action="store_true", help="install only, do not start the model")
     ap.add_argument("--output", choices=("human", "jsonl"), default="human",
@@ -19608,6 +19656,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.delta_dry_run:
+        os.environ["STRATA_DELTA_DRY"] = "1"
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)
