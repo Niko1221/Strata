@@ -362,7 +362,7 @@ Object.assign(cases, {
     assert.ok(long.content.length < H.FINISH_CHARS + 400, "and no more than FINISH_CHARS of it");
     const app = require("node:fs").readFileSync(path.join(__dirname, "web", "app.js"), "utf8");
     assert.match(app, /\$\("stop-btn"\)\.onclick = \(\) => \{ if \(busy\) \{ busy\.cut = busy\.cutAfterTool = false; busy\.controller\.abort\(\); \} \};/, "Stop only aborts: no request of its own");
-    assert.match(app, /reasoning_effort: finishing \? "none" : settings\.thinking/, "the finishing request has thinking off");
+    assert.match(app, /reasoning_effort: finishing \? "none" : effortForFamily\(settings\)/, "the finishing request has thinking off");
   },
   the_composer_attaches_and_builds_bounded_preview() {
     // a checkout with CRLF line ends (Git for Windows' default, GitHub's Windows runner) must read the same as one with LF

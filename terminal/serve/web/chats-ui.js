@@ -535,7 +535,7 @@ function closePanel() {
   setBusy(!!busy);
 }
 function regenerateAt(i) {
-  if (!historyReady()) return false;
+  if (health === unknownModel || !historyReady()) return false;
   const plan = H.regenerate(messages, i);
   if (!plan) return false;
   if (H.lostAttachments(messages[plan.keep.length - 1])) {

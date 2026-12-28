@@ -12,7 +12,7 @@ function harness(){
  const sent=[];
  let term="stop",done=true;
  const ctxt={messages:[],busy:null,health:{family:"qwen4",model:"test-ultra"},settings:{temperature:0,thinking:"high",mcp:false},
-  mcpInfo:{tools:0},thinkingForFamily:v=>v,renderChat(){},appendReply:()=>({}),refreshAfterReply(){},$:()=>({lastElementChild:{}}),
+  mcpInfo:{tools:0},renderChat(){},appendReply:()=>({}),refreshAfterReply(){},$:()=>({lastElementChild:{}}),
   AbortController,TextEncoder,TextDecoder,performance,setTimeout:()=>1,clearTimeout(){},window:{addEventListener(){},removeEventListener(){}},document:{addEventListener(){},removeEventListener(){}},
   setBusy(){},paintLive(){},projectionLoaded:()=>false,headers:()=>({}),requestAnimationFrame:()=>1,cancelAnimationFrame(){},
   updateAssistant(){},scrollDown(){},saveChat(){},settlePending(){},toast(){},fmt:String,tr:(_k,s)=>s,userText:m=>m.text,
@@ -23,7 +23,8 @@ function harness(){
    let read=false;return {ok:true,body:{getReader:()=>({read:async ()=>read?{done:true}:(read=true,{value:new TextEncoder().encode(data),done:false}),cancel:async ()=>{}})}};
   }};
  vm.createContext(ctxt);
- vm.runInContext(src.slice(start,end)+"\n"+src.slice(gen,genEnd),ctxt);
+ const efforts=src.slice(src.indexOf("function thinkingForFamily("),src.indexOf("function loadThinking("));
+ vm.runInContext(efforts+"\n"+src.slice(start,end)+"\n"+src.slice(gen,genEnd),ctxt);
  return {ctxt,sent, reply:async(t="stop",d=true)=>{term=t;done=d;ctxt.messages.push({role:"user",text:"Synthetic question"});await ctxt.generateReply();}};
 }
 (async ()=>{
@@ -53,5 +54,9 @@ function harness(){
  assert.equal(h.sent[2].messages[1].reasoning_content,"Synthetic reasoning");
  assert.equal(h.sent[2].messages[3].reasoning_content,"Synthetic reasoning");
  assert.equal(h.sent[2].reasoning_effort,"high");
- console.log((passed+1)+" Qwen4 stream-to-next-request cases passed");
+ const legacy=harness(); legacy.ctxt.settings.thinking="xhigh";
+ await legacy.reply(); await legacy.reply();
+ assert.equal(legacy.sent[1].reasoning_effort,"xhigh");
+ assert.equal(legacy.sent[1].messages[1].reasoning_content,"Synthetic reasoning");
+ console.log((passed+2)+" Qwen4 stream-to-next-request cases passed");
 })().catch(e=>{console.error(e);process.exitCode=1;});
