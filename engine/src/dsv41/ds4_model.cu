@@ -3244,6 +3244,23 @@ struct Model::Impl {
             }
         }
         if (!o.dspark) g.n_mtp = 0;
+        if (o.dspark && g.n_mtp > 0) {   // (a sidecar of another checkpoint: its geometry against the trunk, said not silent)
+            for (int t : g.d_targets)
+                if (t < 0 || t >= g.nl) {
+                    err = "dspark_target_layer_ids: layer " + std::to_string(t) + " is not a trunk layer (the model has " +
+                          std::to_string(g.nl) + ")";
+                    return false;
+                }
+            if (g.d_noise < 0 || g.d_noise >= g.vocab) {
+                err = "dspark_noise_token_id " + std::to_string(g.d_noise) + " is not a token of the model (vocab " +
+                      std::to_string(g.vocab) + ")";
+                return false;
+            }
+        }
+        if (o.dspark && g.n_mtp == 0)   // (--dspark on, or a sidecar that covers nothing: said, not silent)
+            std::fprintf(stderr, "ds4: the DSpark drafter is not loaded: the model carries no drafter geometry it covers "
+                                 "(block size %d, %d trunk layers; a sidecar needs the model's compress_ratios entries "
+                                 "past them)\n", g.d_block, g.nl);
         if (o.dspark_block > 0 && std::getenv("DS4_DSPARK_MAX") == nullptr) max_drafts = o.dspark_block;   // (--dspark-block N: at most N drafts a round)
         L.resize((size_t) (g.nl + g.n_mtp));
         int last_src = -1;
@@ -5657,6 +5674,13 @@ struct Model::Impl {
                     err = Z + "markov_head: not the BF16 embed and F16 / BF16 head expected";
                     return false;
                 }
+                if (te->bytes / 2 < (uint64_t) g.vocab * (uint64_t) g.d_rank ||
+                    th->bytes / 2 < (uint64_t) g.vocab * (uint64_t) g.d_rank) {   // (markov_add reads a row a trunk token)
+                    err = Z + "markov_head: " + std::to_string((uint64_t) std::min<uint64_t>(te->bytes, th->bytes) / 2 /
+                                                              (uint64_t) std::max(1, g.d_rank)) +
+                          " rows against the model's " + std::to_string(g.vocab) + " tokens: the drafter is not this model's";
+                    return false;
+                }
                 if (!dalloc(d, d_mk_embed, te->bytes / 2, err, acct) || !upload(d, *te, d_mk_embed, err) ||
                     (strata::ds4::markov_head_q8_default(defaults_026())
                          ? !mk_head_q8(d, Z + "markov_head.head.weight", d_mk_head_q8, err, acct)
@@ -5665,6 +5689,12 @@ struct Model::Impl {
             }
         }
         if (g.n_mtp > 0 && di == d_dev) {
+            if (const Tensor* tm = pk.get("mtp.0.main_proj"); tm != nullptr && tm->shape.size() == 2 &&
+                (int) tm->shape[0] != g.dim && (int) tm->shape[1] != g.dim) {   // (the seed GEMV strides assume the trunk's dim)
+                err = "mtp.0.main_proj: " + std::to_string(tm->shape[0]) + "x" + std::to_string(tm->shape[1]) +
+                      ", the model's hidden is " + std::to_string(g.dim) + ": a drafter of another architecture";
+                return false;
+            }
             if (!mat(d, "mtp.0.main_proj", d_main_proj, err, acct) ||
                 !f32(d, "mtp.0.main_norm.weight", d_main_norm, err, acct, (size_t) g.dim))
                 return false;
@@ -5676,6 +5706,13 @@ struct Model::Impl {
                 const Tensor* th = pk.get(Z + "markov_head.head.weight");
                 if (te == nullptr || th == nullptr || te->dtype != "BF16" || (th->dtype != "F16" && th->dtype != "BF16")) {
                     err = Z + "markov_head: not the BF16 embed and F16 / BF16 head expected";
+                    return false;
+                }
+                if (te->bytes / 2 < (uint64_t) g.vocab * (uint64_t) g.d_rank ||
+                    th->bytes / 2 < (uint64_t) g.vocab * (uint64_t) g.d_rank) {   // (markov_add reads a row a trunk token)
+                    err = Z + "markov_head: " + std::to_string((uint64_t) std::min<uint64_t>(te->bytes, th->bytes) / 2 /
+                                                              (uint64_t) std::max(1, g.d_rank)) +
+                          " rows against the model's " + std::to_string(g.vocab) + " tokens: the drafter is not this model's";
                     return false;
                 }
                 if (!dalloc(d, d_mk_embed, te->bytes / 2, err, acct) || !upload(d, *te, d_mk_embed, err) ||
