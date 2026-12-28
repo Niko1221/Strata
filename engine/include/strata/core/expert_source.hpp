@@ -1119,16 +1119,27 @@ public:
     };
     IoCounters io_counters() const;
 
+    /// STRATA_FILE_CACHE_MIB diagnostics: (hits, puts) of the fixed file-tier cache since open.  (0, 0) when the
+    /// cache is off.  A hit is a blob served from the cache instead of the file; a put is a blob stored in it.
+    std::pair<uint64_t, uint64_t> file_cache_counters() const;
+
 private:
     const uint8_t* resident_blob(size_t index) const;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
-    /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
+    /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.  With
+    /// STRATA_FILE_CACHE_MIB on, this is the cache wrapper: a hit is a memcpy, a miss reads the file and fills the
+    /// slot (see copy_from_files_uncached for the read itself).
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
+    /// The file read with no cache in front of it: unbuffered handles when open, else the mapping.
+    bool copy_from_files_uncached(int64_t layer, int64_t expert, uint8_t* dst) const;
+    /// Diagnostics only: would copy_from_files be served from the RAM cache?  Lets the file-tier counters skip
+    /// hits (the batch path already does).  False when the cache is off.
+    bool fcache_hit(int64_t layer, int64_t expert) const;
     bool open_gguf(std::string& err);
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     bool claim_stage(int64_t key, size_t& v, bool& fill, bool ahead = false);
     bool fill_stage(size_t v, int64_t layer, int64_t expert, uint8_t* dst);
-    void publish_stage(size_t v, int64_t layer, bool ok, double us);
+    void publish_stage(size_t v, int64_t layer, bool ok, double us, bool hit);
     struct Fill { size_t v; int64_t layer, e; uint8_t* dst; };
     /// The claimed buffers' blobs: one overlapped batch when unbuffered, else the fetch threads' mapped copies.
     void fill_many(const std::vector<Fill>& todo);
@@ -1219,6 +1230,15 @@ private:
     std::vector<void*> pdirect_;              ///< open_prompt_direct: O_DIRECT fds for copy_blobs only
     std::vector<void*> direct_;               ///< #286: per file, an unbuffered handle (Windows) or O_DIRECT fd (Linux)
     uint64_t direct_sector_ = 4096;           ///< Windows FileStorageInfo hardware sector alignment (>= 4096)
+    /// STRATA_FILE_CACHE_MIB (opt-in, unset or 0 = off): a fixed, pageable RAM cache in front of the file tier.
+    /// Defined in the .cpp; allocated by open(), freed by close().  Bounded by construction - one allocation of
+    /// n_slots whole blobs, direct-mapped, overwritten on repopulation - so unlike the mapped view its footprint
+    /// cannot grow past the allocation (the working-set growth the unbuffered reads exist to avoid).
+    struct FileBlobCache;
+    FileBlobCache* fcache_ = nullptr;
+    /// Parses STRATA_FILE_CACHE_MIB and allocates the cache.  Never fails the open: a bad, tiny or oversized
+    /// value is reported on stderr and the cache stays off.
+    void setup_file_cache();
     std::vector<int> role_file_;              ///< 3 x n_layers: index into maps_ / direct_
     /// blobs assembled in the stage buffers (`blob` hands those out): the GGUF in place, or any unbuffered source
     bool staged() const { return !role_ptr_.empty() || !direct_.empty() || io_pf_; }
