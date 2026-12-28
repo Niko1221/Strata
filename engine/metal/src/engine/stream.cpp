@@ -1333,6 +1333,13 @@ void ExpertStream::set_chunk(int k, bool live) {
     }
 }
 
+// A smaller arena may have no victims outside the old held set, and a skipped
+// layer may have lost experts. Decode can run before the next hold() pass.
+void ExpertStream::clear_holds() {
+    std::fill(hold_.begin(), hold_.end(), 0);
+    std::fill(skip_.begin(), skip_.end(), 0);
+}
+
 uint64_t ExpertStream::shed_top(int floor) {
     if (floor < 0 || live_bufs_ <= floor) return 0;
     const int top = live_bufs_ - 1;
@@ -1361,6 +1368,7 @@ uint64_t ExpertStream::shed_top(int floor) {
                 }
                 s = up;
             }
+        if (freed) clear_holds();
     }
     void* p = parked_mem_[(size_t) top].first;
     const size_t sz = parked_mem_[(size_t) top].second;
@@ -1422,6 +1430,7 @@ uint64_t ExpertStream::shrink(uint64_t bytes) {
                 s = up;
             }
         }
+        if (shed_.size() != first) clear_holds();
     }
     for (size_t i = first; i < shed_.size(); ++i) {
         uint8_t* p = host_[(size_t) shed_[i].slot];

@@ -352,6 +352,7 @@ private:
     std::vector<uint8_t> bg_mark_;   // the slots it fills: not shed-resident (reclaimable) memory while it runs
     std::deque<Job> fill_q_;   // a held layer's missing experts, read when nothing else waits
     std::vector<uint8_t> hold_, skip_;   // per layer: held (victim() skips it); held and whole
+    void clear_holds();   // mu_ held, after removing slots
     bool held_on_ = true;
     double held_pool_ = 0.25;
     int held_n_ = -1, skip_n_ = -1;   // last logged
