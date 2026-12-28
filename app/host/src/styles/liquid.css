@@ -3105,18 +3105,40 @@ html[data-motion='reduced'] .st-msg--assistant[data-streaming='true'] .st-bubble
   animation: none;
 }
 
-/* 6. Quiet Antigravity-Style Unified Reasoning Trace (.rz) */
-.rz {
+/* 6. Fixed-Width Quiet Unified Reasoning Trace (.rz) */
+.rz-wrap {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   margin: 0 0 8px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: transparent;
 }
-.rz > summary {
-  display: inline-flex;
+.rz-wrap[data-live='true'] {
+  border-color: var(--st-hairline);
+  background: color-mix(in srgb, var(--st-surface) 58%, var(--st-stage-bg));
+}
+.rz {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border-left: 0;
+}
+.rz > summary,
+.rz__head {
+  display: flex;
   align-items: center;
-  gap: 5px;
-  min-height: 24px;
-  margin-left: -6px;
-  padding: 2px 6px;
-  border-radius: 6px;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 32px;
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 10px;
   border: 0;
   background: transparent;
   box-shadow: none;
@@ -3135,11 +3157,40 @@ html[data-motion='reduced'] .st-msg--assistant[data-streaming='true'] .st-bubble
   background: transparent;
   color: var(--st-ink-soft);
 }
+.rz__main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
 .rz__icon {
-  display: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--st-ink-muted);
+}
+.rz[data-live] .rz__icon {
+  color: var(--st-ink-soft);
+}
+.rz__label {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .rz[data-live] .rz__label {
   animation: st-shimmer 1.8s var(--st-ease-in-out) infinite;
+}
+.rz__right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .rz__time {
   flex: none;
@@ -3149,9 +3200,6 @@ html[data-motion='reduced'] .st-msg--assistant[data-streaming='true'] .st-bubble
   font-size: var(--st-fs-xs);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-}
-.rz__time::before {
-  content: '· ';
 }
 .rz__chev {
   flex: none;
@@ -3168,7 +3216,6 @@ html[data-motion='reduced'] .st-msg--assistant[data-streaming='true'] .st-bubble
   align-items: center;
   gap: 5px;
   flex: none;
-  margin-left: 4px;
   color: var(--st-ink-muted);
   font-size: var(--st-fs-xs);
   font-weight: 500;
@@ -3182,9 +3229,56 @@ html[data-motion='reduced'] .st-msg--assistant[data-streaming='true'] .st-bubble
   border: 1.5px solid currentColor;
   opacity: 0.72;
 }
+.rz__live-preview {
+  list-style: none;
+  margin: 0;
+  padding: 6px 12px 10px;
+  border-top: 1px solid var(--st-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+}
+.rz__live-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--st-fs-xs);
+  line-height: 1.45;
+  color: var(--st-ink-muted);
+}
+.rz__live-step[data-current='true'] {
+  color: var(--st-ink-soft);
+  font-weight: 500;
+}
+.rz__live-marker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--st-ink-muted);
+}
+.rz__live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--st-info);
+  animation: st-pulse 1.6s var(--st-ease-in-out) infinite;
+}
+.rz__live-step-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .rz__panel {
   position: relative;
-  margin: 6px 0 8px 2px;
+  margin: 4px 10px 8px;
   padding: 0;
   border-radius: 0;
   border: 0;
@@ -3253,12 +3347,14 @@ html[data-motion='reduced'] .st-msg--assistant[data-streaming='true'] .st-bubble
 }
 @media (prefers-reduced-motion: reduce) {
   .rz[data-live] .rz__icon,
-  .rz[data-live] .rz__label {
+  .rz[data-live] .rz__label,
+  .rz__live-dot {
     animation: none;
   }
 }
 html[data-motion='reduced'] .rz[data-live] .rz__icon,
-html[data-motion='reduced'] .rz[data-live] .rz__label {
+html[data-motion='reduced'] .rz[data-live] .rz__label,
+html[data-motion='reduced'] .rz__live-dot {
   animation: none;
 }
 

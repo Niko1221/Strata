@@ -261,7 +261,7 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
   useLayoutEffect(() => { if (body.current) body.current.scrollTop = 0; }, [reply?.id]);
   const info = reply && replyPerformance(reply,now);
   const speed = earlier ? info?.speed ?? null : m.speed;
-  const prompt = earlier ? info?.promptSpeed ?? null : (prefill?.kind === 'reading' ? prefill.tokPerSec ?? m.promptSpeed : m.promptSpeed);
+  const prompt = earlier ? info?.promptSpeed ?? null : (prefill?.tokPerSec ?? m.promptSpeed);
   const livePrefill = !earlier && reply?.streaming && prefill?.kind === 'reading' ? prefill : null;
   const liveQueued = !earlier && reply?.streaming && prefill?.kind === 'queued';
   const estimate = earlier ? info?.estimated : m.speedEstimated;
@@ -326,7 +326,7 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
         parts={earlier ? undefined : attributed?.context.parts}/>}
       {info && reply && session && <section className="perf-meta">
         {reply.model && <Row label="Model">{reply.model}</Row>}
-        <Row label="Input tokens">{count(reply.inputTokens)}</Row>
+        <Row label="Input tokens">{count(reply.inputTokens ?? (!earlier && reply.streaming ? prefill?.promptTokens : null))}</Row>
         {reply.tokens != null && reply.tokens > 0 && <Row label="Output tokens">{reply.usageSource === 'estimated' || (reply.streaming && estimate) ? '≈' : ''}{count(reply.tokens)}</Row>}
         <ReplyDetails reply={reply} info={info} now={now} messages={session.messages}/>
       </section>}

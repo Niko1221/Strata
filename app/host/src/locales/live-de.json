@@ -201,5 +201,7 @@
  "apprev420": "Websuche läuft",
  "apprev421": "Öffnet",
  "apprev422": "Prüft",
- "apprev423": "Überprüft"
+ "apprev423": "Überprüft",
+ "apprev501": "Denkt nach · {0}",
+ "apprev502": "Lokales oder Cloud-Modell wählen"
 }

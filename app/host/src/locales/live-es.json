@@ -201,5 +201,7 @@
  "apprev420": "Buscando en la web",
  "apprev421": "Abriendo",
  "apprev422": "Comprobando",
- "apprev423": "Comprobado"
+ "apprev423": "Comprobado",
+ "apprev501": "Pensando · {0}",
+ "apprev502": "Elegir un modelo local o en la nube"
 }

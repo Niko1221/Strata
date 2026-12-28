@@ -13,6 +13,9 @@ export interface LivePrefillInfo {
   reused: number | null;
   elapsedS: number | null;
   waitingCount: number;
+  promptTokens: number | null;
+  generatedTokens: number | null;
+  contextUsed: number | null;
   sampledAt?: number;
 }
 
@@ -27,6 +30,36 @@ interface LiveSlot {
   generated?: number;
 }
 
+interface TurnPrefillMemory {
+  tokPerSec: number | null;
+  promptTokens: number | null;
+  reused: number | null;
+  updatedAt: number;
+}
+
+const turnPrefillMemory = new Map<string, TurnPrefillMemory>();
+
+function rememberTurnPrefill(key: string, tokPerSec: number | null, promptTokens: number | null, reused: number | null, now: number): TurnPrefillMemory {
+  const prev = turnPrefillMemory.get(key);
+  const next: TurnPrefillMemory = {
+    tokPerSec: tokPerSec ?? prev?.tokPerSec ?? null,
+    promptTokens: promptTokens ?? prev?.promptTokens ?? null,
+    reused: reused ?? prev?.reused ?? null,
+    updatedAt: now,
+  };
+  turnPrefillMemory.set(key, next);
+  if (turnPrefillMemory.size > 32) {
+    const oldest = turnPrefillMemory.keys().next().value;
+    if (oldest) turnPrefillMemory.delete(oldest);
+  }
+  return next;
+}
+
+/** Clears cached per-turn prefill readings (primarily for unit tests). */
+export function clearTurnPrefillMemory() {
+  turnPrefillMemory.clear();
+}
+
 export function extractInstancePrefill(instance: NativeInstance | undefined | null): Omit<LivePrefillInfo, 'kind'> & {
   state: 'reading' | 'queued' | 'busy' | 'idle';
   runningCount: number;
@@ -39,11 +72,11 @@ export function extractInstancePrefill(instance: NativeInstance | undefined | nu
   const sampledAt = engineTime(instance.metrics?.time);
   const slots = Array.isArray(live.slots) ? (live.slots as LiveSlot[]) : [];
   const readingSlot = slots.find(s => s && s.state === 'reading');
-  const decodingSlot = slots.find(s => s && (s.state === 'decoding' || s.state === 'generating'));
+  const decodingSlot = slots.find(s => s && (s.state === 'decoding' || s.state === 'generating' || s.state === 'thinking'));
 
   const waiting = (nonNegNum(live.waiting) ?? 0) + (nonNegNum(live.queued) ?? 0);
   const outsideSlots = nonNegNum(live.outside_slots) ?? 0;
-  const runningCount = nonNegNum(live.running) ?? (live.state === 'reading' || live.state === 'generating' ? 1 : 0);
+  const runningCount = nonNegNum(live.running) ?? (live.state === 'reading' || live.state === 'generating' || live.state === 'thinking' ? 1 : 0);
   const rawState = String(live.state ?? instance.phase ?? 'idle');
 
   const isReading = rawState === 'reading' || !!readingSlot;
@@ -57,6 +90,18 @@ export function extractInstancePrefill(instance: NativeInstance | undefined | nu
   const pct = done !== null && total !== null && total > 0 ? Math.max(0, Math.min(100, Math.round((done / total) * 100))) : null;
   const reused = nonNegNum(live.reused);
   const elapsedS = posNum(live.elapsed_s);
+
+  const promptTokens =
+    posNum(live.prompt_tokens) ??
+    posNum(decodingSlot?.prompt_tokens) ??
+    posNum(readingSlot?.prompt_tokens) ??
+    total;
+  const generatedTokens =
+    nonNegNum(live.generated) ??
+    nonNegNum(decodingSlot?.generated);
+  const contextUsed = promptTokens !== null
+    ? promptTokens + (generatedTokens ?? 0)
+    : null;
 
   let tokPerSec = posNum(live.prefill_tok_s_mean);
   if (tokPerSec === null && isReading && done !== null && done > 0 && elapsedS !== null && elapsedS >= 0.3) {
@@ -75,13 +120,37 @@ export function extractInstancePrefill(instance: NativeInstance | undefined | nu
     waitingCount: waiting,
     runningCount,
     outsideSlots,
+    promptTokens,
+    generatedTokens,
+    contextUsed,
     sampledAt,
   };
 }
 
+/** Check whether the instance has a completed request belonging to this active turn (multi-step agent turn). */
+function activeTurnRequestStats(instance: NativeInstance | undefined | null, turnStartedAt: number): { tokPerSec: number | null; promptTokens: number | null } {
+  const list = Array.isArray(instance?.metrics?.requests) ? (instance!.metrics!.requests as Record<string, unknown>[]) : [];
+  if (!list.length || !Number.isFinite(turnStartedAt) || turnStartedAt <= 0) return { tokPerSec: null, promptTokens: null };
+  for (const r of list) {
+    if (!r || typeof r !== 'object') continue;
+    const at = engineTime(r.time);
+    if (at !== undefined && at + 1000 < turnStartedAt) continue;
+    const promptTokens = posNum(r.prompt_tokens);
+    const promptMs = posNum(r.prompt_ms);
+    const reused = nonNegNum(r.reused) ?? 0;
+    const tokPerSec = promptTokens !== null && promptMs !== null && promptTokens > reused
+      ? Math.round(((promptTokens - reused) / (promptMs / 1000)) * 10) / 10
+      : null;
+    if (tokPerSec !== null || promptTokens !== null) {
+      return { tokPerSec, promptTokens };
+    }
+  }
+  return { tokPerSec: null, promptTokens: null };
+}
+
 /**
- * Extracts live prompt-processing (prefill) or queued state for the currently streaming local chat turn
- * directly from the active native Serve instance's polled `/metrics` snapshot.
+ * Extracts live prompt-processing (prefill), queued state, and preserved active-turn prompt/context metrics
+ * for the currently streaming local chat turn directly from the active native Serve instance's `/metrics` snapshot.
  */
 export function extractNativePrefill(
   native: NativeState | null,
@@ -95,8 +164,32 @@ export function extractNativePrefill(
 
   const instance = chatInstance(native);
   const info = extractInstancePrefill(instance);
-  if (!info) return null;
-  if (info.sampledAt && now - info.sampledAt >= 15_000) return null;
+  const turnKey = `${session.id}:${reply.id}`;
+  const myStartedAt = Date.parse(reply.at) || now;
+
+  if (!info || (info.sampledAt && now - info.sampledAt >= 15_000)) {
+    const cached = turnPrefillMemory.get(turnKey);
+    const reqFallback = activeTurnRequestStats(instance, myStartedAt);
+    const tokPerSec = cached?.tokPerSec ?? reqFallback.tokPerSec;
+    const promptTokens = cached?.promptTokens ?? reqFallback.promptTokens;
+    const generated = nonNegNum(reply.tokens);
+    const contextUsed = promptTokens !== null ? promptTokens + (generated ?? 0) : null;
+    if (tokPerSec === null && contextUsed === null) return null;
+    return {
+      kind: 'busy',
+      done: null,
+      total: null,
+      pct: null,
+      tokPerSec,
+      reused: cached?.reused ?? null,
+      elapsedS: null,
+      waitingCount: 0,
+      promptTokens,
+      generatedTokens: generated,
+      contextUsed,
+      sampledAt: cached?.updatedAt,
+    };
+  }
 
   const hasOutput = !!(
     reply.content?.trim() ||
@@ -106,7 +199,6 @@ export function extractNativePrefill(
   );
 
   // Detect whether this chat is queued behind an earlier local chat currently occupying the model.
-  const myStartedAt = Date.parse(reply.at) || now;
   let hasEarlierStreamingLocal = false;
   if (allSessions && allSessions.length > 1) {
     for (const other of allSessions) {
@@ -136,35 +228,48 @@ export function extractNativePrefill(
       reused: null,
       elapsedS: info.elapsedS,
       waitingCount: Math.max(1, info.waitingCount),
+      promptTokens: null,
+      generatedTokens: null,
+      contextUsed: null,
       sampledAt: info.sampledAt,
     };
   }
 
-  if (info.state === 'reading' && !hasOutput) {
+  const ownsLiveMetrics = !queuedBehindOther && (info.state === 'reading' || (!hasEarlierStreamingLocal && info.runningCount <= 1));
+  const livePrompt = ownsLiveMetrics ? info.promptTokens : null;
+  const liveTokPerSec = ownsLiveMetrics ? info.tokPerSec : null;
+  const reqFallback = ownsLiveMetrics && (liveTokPerSec === null || livePrompt === null)
+    ? activeTurnRequestStats(instance, myStartedAt)
+    : { tokPerSec: null, promptTokens: null };
+  const remembered = rememberTurnPrefill(
+    turnKey,
+    liveTokPerSec ?? reqFallback.tokPerSec,
+    livePrompt ?? reqFallback.promptTokens,
+    ownsLiveMetrics ? info.reused : null,
+    now,
+  );
+  const promptTokens = livePrompt ?? remembered.promptTokens;
+  const generatedTokens = ownsLiveMetrics
+    ? (info.generatedTokens !== null || nonNegNum(reply.tokens) !== null
+      ? Math.max(info.generatedTokens ?? 0, nonNegNum(reply.tokens) ?? 0)
+      : null)
+    : nonNegNum(reply.tokens);
+  const contextUsed = promptTokens !== null ? promptTokens + (generatedTokens ?? 0) : null;
+  const tokPerSec = liveTokPerSec ?? remembered.tokPerSec;
+
+  if (info.state === 'reading') {
     return {
       kind: 'reading',
       done: info.done,
       total: info.total,
       pct: info.pct,
-      tokPerSec: info.tokPerSec,
-      reused: info.reused,
+      tokPerSec,
+      reused: info.reused ?? remembered.reused,
       elapsedS: info.elapsedS,
       waitingCount: info.waitingCount,
-      sampledAt: info.sampledAt,
-    };
-  }
-
-  if (info.state === 'reading' && hasOutput) {
-    // Multi-step agent turn re-reading updated tool results into context before next generation step.
-    return {
-      kind: 'reading',
-      done: info.done,
-      total: info.total,
-      pct: info.pct,
-      tokPerSec: info.tokPerSec,
-      reused: info.reused,
-      elapsedS: info.elapsedS,
-      waitingCount: info.waitingCount,
+      promptTokens,
+      generatedTokens,
+      contextUsed,
       sampledAt: info.sampledAt,
     };
   }
@@ -174,10 +279,13 @@ export function extractNativePrefill(
     done: null,
     total: null,
     pct: null,
-    tokPerSec: info.tokPerSec,
-    reused: null,
+    tokPerSec,
+    reused: remembered.reused,
     elapsedS: info.elapsedS,
     waitingCount: info.waitingCount,
+    promptTokens,
+    generatedTokens,
+    contextUsed,
     sampledAt: info.sampledAt,
   };
 }

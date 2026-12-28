@@ -6,31 +6,47 @@ import { useEngineNeeded } from '../lib/engine-setup';
 import { bytesLabel, downloadAction, downloadProgress, useDownloads, type DownloadItem, type DownloadSnapshot } from '../lib/files';
 import { captureChatOwner, chatModelWork, firstChatModels, rememberChatJob, type FirstChatModels } from '../lib/first-chat-model';
 import { chatSelection, chatTable, selectChatBuild } from '../lib/chat-model-work';
+import { chatLocalModelDisplay, type LocalModelLike } from '../lib/chat-model-display';
+import { requestConnection } from '../lib/connect-only';
 import { gb } from '../lib/format';
 import { tr } from '../lib/i18n';
 import { modelActionText, savedLoad, type LibraryEntry } from '../lib/model-library';
 import { onboardingError } from '../lib/onboarding-download';
-import { duplicateCustomIds, distinctName } from '../lib/model-search';
 import { gpuUnavailable } from '../lib/model-pick';
 import { installedListPending, nativeAction, nativeState, refreshNative, useNative, type NativeJob } from '../lib/native';
 import { navigate } from '../lib/router';
-import { getState, go, lifecycleStatus, openEngineReview, setSettingsSection, useLifecycle, useStore } from '../lib/store';
+import { getState, go, lifecycleStatus, openEngineReview, selectRemoteModel, setSettingsSection, useLifecycle, useStore } from '../lib/store';
 import { ModelReason, SsdNote, placementLabel } from './ModelReason';
 import { ModelLogo } from './ModelLogo';
+import { FloatingMenu } from './FloatingMenu';
 import { Btn, ErrorNotice, Icon, IconBtn, Select } from './ui';
 import { ViewDownloadsButton } from './ViewDownloadsButton';
 import { DownloadReview } from './ChatDownloadReview';
 
 const changed = 'The model changed. Review your selection and try again.';
 const title = (e: LibraryEntry) => e.version?.displayName || e.saved?.display_name || e.saved?.model_name || e.family?.title || e.id;
-const quant = ({ version: v }: LibraryEntry) => !v || v.custom ? '' :
-    [v.sourceFamily === 'qwen' ? 'GSQ-RCO' : v.edition && !v.model.startsWith(v.edition) && v.edition, v.model].filter(Boolean).join(' ');
-const label = (e: LibraryEntry) => [title(e), quant(e)].filter(Boolean).join(' · ');
 type Offer = NonNullable<FirstChatModels['offer']>;
 
 function storage() {
     setSettingsSection('Storage');
     go('settings');
+}
+
+function connectApi() {
+    requestConnection();
+    setSettingsSection('Models');
+    go('settings');
+}
+
+function toLocalLike(e: LibraryEntry): LocalModelLike {
+    return {
+        model: e.id,
+        label: e.family?.title,
+        model_name: e.saved?.model_name,
+        custom: e.saved?.custom,
+        display_name: e.saved?.display_name,
+        base_family: e.family?.family ?? e.version?.sourceFamily,
+    };
 }
 
 function Progress({ percent, remaining }: { percent?: number | null; remaining?: string }) {
@@ -75,6 +91,7 @@ function QueueStatus({ downloads, item }: { downloads: DownloadSnapshot; item: D
 export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner: string; compact: boolean }) {
     useStore(s => s.language);
     const native = useNative();
+    const providers = useStore(s => s.providers);
     const connected = useStore(s => s.connection === 'live');
     const engineReview = useStore(s => s.engineReviewOpen);
     const installingEngine = native?.jobs.some(j => j.state === 'running' && (j.kind === 'update-engine' || j.kind === 'install-engine-file'));
@@ -83,15 +100,22 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
     const downloads = useDownloads();
     const lifecycle = useLifecycle();
     const [selected, select] = useState(() => chatSelection(owner));
+    const [pickerOpen, setPickerOpen] = useState(false);
     const [review, setReview] = useState<Offer | null>(null);
     const [pending, setPending] = useState('');
     const [error, setError] = useState('');
     const [dismissed, dismiss] = useState('');
+    const pickerRef = useRef<HTMLButtonElement>(null);
     const work = useMemo(() => chatModelWork(owner, native, downloads.items), [owner, native, downloads.items, pending]);
     const preferred = selected || work.modelId;
     const { local, action, offer, reason, alternative, storage: short, choices, recommendedId } =
         useMemo(() => firstChatModels(native, preferred, preferred), [native, preferred]);
     const entry = local.find(e => e.id === preferred) ?? local[0] ?? offer ?? alternative ?? short;
+    const allLocalLike = useMemo(() => local.map(toLocalLike), [local]);
+    const cloudModels = useMemo(
+        () => (providers?.connections ?? []).flatMap(c => c.models.map(m => ({ c, m }))),
+        [providers],
+    );
     const { job, queued } = work;
     const active = job?.state === 'running' ? job : undefined;
     const jobError = job && job.id !== dismissed && !pending && (!selected || selected === work.modelId) && (job.state === 'error' || job.state === 'cancelled')
@@ -120,11 +144,14 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
         return !s.openingChat && !s.remoteModel && owner === 'strata.chat-draft.' + (s.activeSession ?? (s.activeWorkspace ? 'new.' + s.activeWorkspace : 'new'));
     };
 
+    const localDisplay = (item: LibraryEntry) => chatLocalModelDisplay(toLocalLike(item), native?.catalog?.families, allLocalLike);
+
     async function start(kind: 'load' | 'install', args?: object, folder?: string, pickedFolder?: string) {
         const target = kind === 'install' ? review : entry;
         if (lock.current || !target || !owningChat()) return;
         lock.current = true;
         setReview(null);
+        setPickerOpen(false);
         setError('');
         dismiss(job?.id ?? '');
         setPending(kind);
@@ -166,11 +193,13 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
         const left = progress?.remaining_gb;
         const loading = active?.kind === 'load' || pending === 'load';
         const verifying = progress?.file === 'checking files';
+        const activeId = active?.model || work.modelId || entry?.id || '';
+        const cleanActive = entry ? localDisplay(entry) : activeId ? chatLocalModelDisplay({ model: activeId }, native?.catalog?.families, allLocalLike) : null;
         const family = active && work.modelId ? native?.catalog?.families.find(f => f.sizes.some(v => v.id === work.modelId)) : undefined;
-        const name = family?.title || (entry ? title(entry) : active?.model || work.modelId) || tr('Local model');
+        const name = cleanActive?.title || family?.title || activeId || tr('Local model');
         message = loading ? 'Your model is loading…' : verifying ? 'Checking files' : 'You can write while the model downloads.';
         content = <div className="welcome-model">
-            <ModelLogo title={name} family={family?.family} size={40}/>
+            <ModelLogo title={cleanActive?.logoTitle || name} family={family?.family ?? entry?.family?.family} size={40}/>
             <div className="welcome-model__name">
                 <strong dir="auto">{name}</strong>
                 <small>{loading ? tr('Loading…') : verifying ? tr('Checking files') : installStatusText(active?.result?.install, progress)}
@@ -218,7 +247,7 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
         const versions = choices?.map(o => {
             const table = starterPle(o.version, native);
             const amount = transferGb(o.version, native);
-            const label = profileLabel(o.version, table, false) ?? o.version.model;
+            const labelText = profileLabel(o.version, table, false) ?? o.version.model;
             const space = amount && starterStorageGb(o.version, amount);
             const detail = space && native.downloadFreeBytes != null && native.downloadFreeBytes < space * 1e9 ? tr('Not enough storage') :
                 o.id === recommendedId ? tr('Recommended for this computer') :
@@ -226,39 +255,61 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
                 unknownSpace ? tr('Check storage') :
                 amount && recommendedSize && amount < recommendedSize ? tr('Smaller download') :
                 placementLabel(o.version);
-            return { value:o.id, label:[title(o), label].join(' · '),
+            return { value:o.id, label:[title(o), labelText].join(' · '),
                 detail:[detail, amount ? gb(amount, 1) : null].filter(Boolean).join(' · ') };
         });
-        const duplicates = duplicateCustomIds(native.installed?.models ?? []);
+        const currentDisplay = localReady ? localDisplay(entry) : null;
+        const localSubtitle = currentDisplay?.quantLabel
+            ? `${currentDisplay.quantLabel} · ${tr('On this computer')}`
+            : `${tr('Downloaded')} · ${tr('On this computer')}`;
         message = localReady ? 'Load your model to start chatting.' : shortOnSpace ? 'Choose a folder with enough space for this model.' :
             download ? action === 'resume' ? 'Finish downloading your model.' : 'Download a model, then choose Load to start chatting.' : 'Review model files';
         const configure = () => navigate('models', entry.id, { from:'chat' });
         content = <div className="welcome-model">
-            <ModelLogo family={entry.family?.family} title={title(entry)} size={40}/>
+            <ModelLogo family={entry.family?.family} title={currentDisplay?.logoTitle ?? title(entry)} size={40}/>
             <div className="welcome-model__name">
-                {local.length > 1 ? <Select ariaLabel={tr('Choose a downloaded model')} value={entry.id} translateLabels={false}
-                    options={local.map(e => ({ value:e.id, label:distinctName(label(e), e.id, duplicates) }))} menuMinWidth={330}
-                    onChange={id => { selectChatBuild(owner, id); select(id); setError(''); dismiss(job?.id ?? ''); }}/> :
-                versions && versions.length > 1 ?
-                  <Select ariaLabel={tr('Compare downloads')} value={entry.id} translateLabels={false} menuClassName="starter-options"
-                    options={versions} menuMinWidth={370} onChange={id => {
-                        const option = choices?.find(o => o.id === id);
-                        if (!option) return;
-                        selectChatBuild(owner, id, starterPle(option.version, native) ?? '');
-                        select(id); setError(''); dismiss(job?.id ?? '');
-                    }}/> :
-                  <strong dir="auto">{versions?.[0]?.label ?? title(entry)}</strong>}
-                {localReady ? <small>{tr('Downloaded')} · {tr('On this computer')}</small> :
-                  <div className="welcome-meta" aria-live="polite">
+                {localReady && currentDisplay ? <>
+                    <button
+                        ref={pickerRef}
+                        type="button"
+                        className="welcome-model__picker"
+                        aria-haspopup="menu"
+                        aria-expanded={pickerOpen}
+                        aria-label={tr('Choose model: {0}', [currentDisplay.title])}
+                        title={tr('Choose a local or cloud model')}
+                        onClick={() => setPickerOpen(v => !v)}
+                    >
+                        <strong dir="auto">{currentDisplay.title}</strong>
+                        <Icon name="chevron" size={14} className="welcome-model__chev"/>
+                    </button>
+                    <small>{localSubtitle}</small>
+                </> : versions && versions.length > 1 ? <>
+                    <Select ariaLabel={tr('Compare downloads')} value={entry.id} translateLabels={false} menuClassName="starter-options"
+                        options={versions} menuMinWidth={370} onChange={id => {
+                            const option = choices?.find(o => o.id === id);
+                            if (!option) return;
+                            selectChatBuild(owner, id, starterPle(option.version, native) ?? '');
+                            select(id); setError(''); dismiss(job?.id ?? '');
+                        }}/>
+                </> : <strong dir="auto">{versions?.[0]?.label ?? title(entry)}</strong>}
+                {!localReady && <div className="welcome-meta" aria-live="polite">
                     {download && !shortOnSpace && action !== 'resume' && <ModelReason compact firstChat native={native} version={download.version}
                         context={downloadRequest(native, download.version)?.context} alternative={!!alternative && !choices} manual={!!choices && entry.id !== recommendedId}/>}
                     {unknownSpace && <span>{tr('Check storage')}</span>}
                     {shortOnSpace && <span>{tr('Not enough storage')}</span>}
                     <span>{retryDownload ? tr('Check remaining size in review') : size ? tr(action === 'resume' ? '{0} left to download' : 'Estimated download · {0}', [gb(size, action === 'resume' || !Number.isInteger(size) ? 1 : 0)]) : tr('Model files found')}</span>
-                  </div>}
+                </div>}
                 {entry.version && <SsdNote native={native} version={entry.version}/>}
             </div>
             <div className="welcome-actions">
+                {!localReady && cloudModels.length > 0 && <button
+                    ref={pickerRef}
+                    type="button"
+                    className="st-btn st-btn--secondary welcome-cloud-switch"
+                    aria-haspopup="menu"
+                    aria-expanded={pickerOpen}
+                    onClick={() => setPickerOpen(v => !v)}
+                >{tr('Cloud models')}<Icon name="chevron" size={12} className="welcome-model__chev"/></button>}
                 {retryDownload && job && !localReady && <ViewDownloadsButton transferId={`install:${job.id}`}/>}
                 {(localReady || download) && <IconBtn name="sliders" title={tr('Run settings')} onClick={configure}/>}
                 <Btn variant="primary" onClick={() => {
@@ -270,6 +321,65 @@ export const ChatWelcome = memo(function ChatWelcome({ owner, compact }: { owner
                     else configure();
                 }}>{tr(localReady ? 'Load' : shortOnSpace ? 'Change folder' : download ? retryDownload ? 'Review and retry' : 'Review download' : action && action !== 'download' ? modelActionText(action) : 'Review files')}</Btn>
             </div>
+            {pickerOpen && <FloatingMenu anchor={pickerRef.current} title={tr('Choose model')} width={320} onClose={() => setPickerOpen(false)}>
+                {localReady && <div className="model-picker-section">
+                    <p className="model-picker-heading">{tr('Local models')}</p>
+                    {local.map(item => {
+                        const d = localDisplay(item);
+                        const activeItem = item.id === entry.id;
+                        const detail = d.quantLabel || (item.saved?.custom ? tr('Custom') : tr('Downloaded'));
+                        return <button
+                            key={item.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={activeItem}
+                            className="menu__item chat-model-option"
+                            title={d.quantLabel ? `${d.title} · ${d.quantLabel}` : d.title}
+                            onClick={() => {
+                                selectChatBuild(owner, item.id);
+                                select(item.id);
+                                setError('');
+                                dismiss(job?.id ?? '');
+                                setPickerOpen(false);
+                            }}
+                        >
+                            <ModelLogo family={item.family?.family} title={d.logoTitle} size={24}/>
+                            <span className="model-picker-simple">
+                                <strong>{d.title}</strong>
+                                {detail && <small>{detail}</small>}
+                            </span>
+                            {activeItem ? <Icon name="check" size={15} className="menu__check"/> : <span className="model-picker-state">{tr('Downloaded')}</span>}
+                        </button>;
+                    })}
+                </div>}
+                {cloudModels.length > 0 && <div className="model-picker-section">
+                    <p className="model-picker-heading">{tr('Cloud models')}</p>
+                    {cloudModels.map(({ c, m }) => <button
+                        key={`${c.id}-${m.id}`}
+                        type="button"
+                        role="menuitem"
+                        className="menu__item chat-model-option"
+                        onClick={() => {
+                            selectRemoteModel({ connectionId: c.id, modelId: m.id });
+                            setPickerOpen(false);
+                        }}
+                    >
+                        <ModelLogo family={c.name} title={m.name} size={24}/>
+                        <span className="model-picker-simple">
+                            <strong>{m.name}</strong>
+                            <small>{c.name}</small>
+                        </span>
+                    </button>)}
+                </div>}
+                <div className="model-picker-footer">
+                    <button type="button" role="menuitem" className="menu__item" onClick={() => { setPickerOpen(false); navigate('models', undefined, { view: 'discover' }); }}>
+                        <Icon name="models" size={15}/>{tr('Browse models')}
+                    </button>
+                    <button type="button" role="menuitem" className="menu__item" onClick={() => { setPickerOpen(false); connectApi(); }}>
+                        <Icon name="link" size={15}/>{tr('Connect an API')}
+                    </button>
+                </div>
+            </FloatingMenu>}
         </div>;
     } else if (waiting) {
         message = 'Checking your models…';

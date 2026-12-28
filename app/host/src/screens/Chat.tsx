@@ -51,8 +51,9 @@ import { GoalBar, GoalSheet } from '../components/GoalBar';
 import { goalEngine, openGoals } from '../lib/goal';
 import { PlanCard, PlanDock, PlanPanel, QueuedMessages } from '../components/PlanCard';
 import { FolderChip } from '../components/FolderChip';
+import { CollapsiblePrompt } from '../components/CollapsiblePrompt';
 import { DropZone, DROP_EVENT, pastedFiles } from '../components/DropZone';
-import { ActivityLine, DraftLines, ResultFiles, SkillsUsed, WorkingFiles } from '../components/Deliverables';
+import { ActivityLine, DraftLines, ResultFiles, SkillsUsed } from '../components/Deliverables';
 import { parseLoop } from '../lib/loop';
 import { queueMessage, usePlan, usePlanQuiet, useQueue } from '../lib/plan';
 import { reconnectRemote, sameRemote, useRemoteHealth } from '../lib/remote-health';
@@ -1409,7 +1410,7 @@ function Composer({ blank, welcome, chooseFolder, composerRef, loaded, streaming
           <div className="composer__context">
             <ApprovalDock sessionId={session?.id} onDecision={() => textareaRef.current?.focus({ preventScroll: true })}/>
             {fileError ? <ErrorNotice message={fileError} onDismiss={() => { setFileError(''); textareaRef.current?.focus(); }}/> : null}
-            {chatMode !== 'chat' ? <FolderChip onlySelected={blank && welcome} onPick={chooseFolder} chatId={session?.id} disabled={streaming} hasMessages={(session?.messages.length ?? 0) > 0}/> : null}
+            {chatMode !== 'chat' ? <FolderChip onlyMissing onPick={chooseFolder} chatId={session?.id} disabled={streaming} hasMessages={(session?.messages.length ?? 0) > 0}/> : null}
             {!!draft && (draft.length > MAX_DRAFT_LENGTH || recoveryWarning === draftKey) &&
               <div className="chat-dispute" role="status"><Icon name="warning" size={15}/><span>{tr(draft.length > MAX_DRAFT_LENGTH
                 ? 'This draft is too long to restore. Shorten it or copy it before closing.'
@@ -1579,8 +1580,9 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     const quoteSourcesHere = useStore(s => m.quotes?.length ? m.quotes.map(q => s.sessions.find(x => x.id === activeSession)?.messages.some(y => y.id === q.messageId) ? '1' : '0').join('') : '');
     if (m.role === 'user') {
         const followUp = isLiveFollowUp(m);
+        const promptNode = m.markdown ? <Markdown text={displayText} {...links}/> : <span className="st-bubble__text">{displayText}</span>;
         return (<div className={cx('st-msg st-msg--user', followUp && 'st-msg--follow-up')} data-plan-approval={planApproval || undefined} data-message-id={m.id} onMouseEnter={() => setSentTime(relTime(m.at))} onFocus={() => setSentTime(relTime(m.at))}>
-        <div className="st-bubble">{planApproval && <Icon name="check" size={15}/>}{m.attachments?.length ? <SentAttachments message={m} sessionId={activeSession ?? undefined} onPreview={onPreview}/> : null}{m.photos?.length ? <ChatPhotos photos={m.photos}/> : null}{sentQuote ? <><SentQuotes quotes={sentQuote.quotes} numbered={sentQuote.numbered} sources={m.quotes} exists={id => { const i = m.quotes?.findIndex(q => q.messageId === id) ?? -1; return i >= 0 && quoteSourcesHere[i] === '1'; }}/><span className="st-bubble__text">{displayText}</span></> : m.markdown ? <Markdown text={displayText} {...links}/> : <span className="st-bubble__text">{displayText}</span>}</div>
+        <div className="st-bubble">{planApproval && <Icon name="check" size={15}/>}{m.attachments?.length ? <SentAttachments message={m} sessionId={activeSession ?? undefined} onPreview={onPreview}/> : null}{m.photos?.length ? <ChatPhotos photos={m.photos}/> : null}{sentQuote ? <><SentQuotes quotes={sentQuote.quotes} numbered={sentQuote.numbered} sources={m.quotes} exists={id => { const i = m.quotes?.findIndex(q => q.messageId === id) ?? -1; return i >= 0 && quoteSourcesHere[i] === '1'; }}/>{planApproval ? promptNode : <CollapsiblePrompt text={displayText}>{promptNode}</CollapsiblePrompt>}</> : planApproval ? promptNode : <CollapsiblePrompt text={displayText}>{promptNode}</CollapsiblePrompt>}</div>
         <div className="st-msg__meta">
           <time dateTime={m.at} title={tr(new Date(m.at).toLocaleString(localeTag()))}>{followUp ? new Date(m.at).toLocaleTimeString(localeTag(), { timeStyle: 'medium' }) : tr(sentTime)}</time>
           <span className="st-msg__actions">
@@ -1601,31 +1603,48 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
         !m.error && !m.deliverables?.length && !m.reasoning && !m.artifacts?.length && !m.media?.length) return null;
     const recoverable = !!(m.interrupted || m.stopped);
     const toolRows = m.tools?.filter(t => t.state !== 'proposed' && (t.name !== 'todo_write' || t.state === 'error') && shownToolCard(t, grouped, hideFailedTools)) ?? [];
-    const finishedWork = !m.streaming && !m.error && !m.stopped && stageSummary && !planCard && !m.timeSkipId;
-    const finalBlock = finishedWork && grouped && m.blocks?.at(-1)?.kind === 'text' ? m.blocks.length - 1 : -1;
-    const split = finishedWork && !grouped && m.finalTextAt && m.content.slice(m.finalTextAt).trim() ? m.finalTextAt : 0;
+    const hasStage = !!stageSummary && !planCard && !m.timeSkipId;
+    const lastBlockIsText = grouped && m.blocks?.at(-1)?.kind === 'text';
+    // Keep one consistent block partitioning across live streaming and completion so intermediate steps
+    // stay inside StageChecklist instead of flashing open in the bubble and suddenly disappearing on done.
+    const finalBlock = hasStage && lastBlockIsText ? m.blocks!.length - 1 : -1;
+    const stagePriorBlocks = hasStage && grouped ? (finalBlock >= 0 ? m.blocks!.slice(0, finalBlock) : m.blocks!) : [];
+    const split = hasStage && !grouped && m.finalTextAt && m.content.slice(m.finalTextAt).trim() ? m.finalTextAt : 0;
+    const activeDraftTargets = m.streaming && m.drafts?.length
+        ? new Set(m.drafts.map(d => (d.target ?? '').split(/[\\/]/).filter(Boolean).at(-1)?.toLowerCase()).filter(Boolean))
+        : null;
+    const visibleUngroupedBlocks = grouped && !planCard && !m.timeSkipId && !hasStage
+        ? m.blocks!.filter(b => {
+            if (!activeDraftTargets || b.kind !== 'group' || b.closed) return true;
+            const liveLabel = (b.live?.label ?? b.line).toLowerCase();
+            return ![...activeDraftTargets].some(name => name && liveLabel.includes(name));
+        })
+        : [];
     const answerText = m.streaming ? '' : visibleAnswer(m);
     const renderBlock = (b: NonNullable<ChatMessage['blocks']>[number], i: number) => b.kind === 'group'
         ? <ActivityLine key={b.id} group={b} sessionId={sessionId} onPreview={onPreview}/>
         : <Markdown key={i} incomplete={recoverable} text={b.text} {...links} previewId={`${m.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview}/>;
+    const hasVisibleBlocks = grouped && !planCard && !m.timeSkipId && (hasStage ? finalBlock >= 0 : visibleUngroupedBlocks.length > 0);
+    const hasVisibleMarkdown = !!m.content && !planCard && !grouped;
+    const hasWorkLogRow = !stageSummary && !waiting && !m.reasoning && !!workLog && hasMeaningfulWorkSteps(workLog.steps);
     if (m.unsent && activeSession) return <UnsentMessage owner={activeSession} messageId={m.id} last={isLast} onReview={onReviewDraft}/>;
     const failedRemote = isLast && !m.planRun && m.error && m.errorCode === 'remote-unavailable' && m.failedRemote;
     const hasRecovery = !!m.error && isLast && (!!failedRemote || !!contextRecovery(m.errorCode, chatMode).onRetry);
     return (<div className="st-msg st-msg--assistant" data-message-id={m.id} data-last={isLast || undefined} data-streaming={m.streaming || undefined} data-error={m.error ? 'true' : undefined}>
       {activeSession && (m.memoriesUsed?.length || m.handoffLimits) ? <ContextDisclosure message={m} sessionId={activeSession}/> : null}
-      {m.reasoning ? <ReasoningBlock message={m} workSteps={workLog?.steps}/> : null}
-      {stageSummary && !planCard && !m.timeSkipId &&
+      {m.reasoning ? <ReasoningBlock message={m} workSteps={workLog?.steps} hasStageChecklist={hasStage}/> : null}
+      {hasStage &&
         <StageChecklist summary={stageSummary} streaming={!!m.streaming}
           startedAt={m.streaming ? (Date.parse(m.at) || undefined) : undefined}
           finishedDurationMs={!m.streaming ? (m.durationMs ?? workLog?.totalDurationMs) : undefined}>
-          {!m.streaming && finalBlock > 0 && m.blocks!.slice(0, finalBlock).map(renderBlock)}
-          {!m.streaming && split > 0 && <Markdown text={m.content.slice(0, split)} onOpenLink={onOpenLink} imageSession={activeSession}/>}
-          {!m.streaming && toolRows.filter(t => t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background).map(t => <ToolCard key={t.id} tool={t}/>)}
+          {stagePriorBlocks.length > 0 && stagePriorBlocks.map(renderBlock)}
+          {split > 0 && <Markdown text={m.content.slice(0, split)} onOpenLink={onOpenLink} imageSession={activeSession}/>}
+          {toolRows.filter(t => t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background).map(t => <ToolCard key={t.id} tool={t}/>)}
         </StageChecklist>}
-      {toolRows.filter(t => !stageSummary || (m.streaming && (t.state === 'error' || t.state === 'denied' || t.background)))
+      {toolRows.filter(t => !hasStage || (m.streaming && (t.state === 'error' || t.state === 'denied' || t.background)))
         .map(t => <ToolCard key={t.id} tool={t}/>)}
 
-      {!(m.timeSkipId && timeSkipReal && !timeSkipDone) && (m.content || m.error || (!stageSummary && !m.reasoning && hasMeaningfulWorkSteps(workLog?.steps)) || !m.streaming || !liveStatus || !!m.drafts?.length) ? <div className="st-bubble">
+      {!(m.timeSkipId && timeSkipReal && !timeSkipDone) && (planCard || recoverable || !!m.error || hasWorkLogRow || hasVisibleBlocks || hasVisibleMarkdown || !!m.drafts?.length) ? <div className="st-bubble">
         {planCard ? <PlanCard chatId={activeSession} planId={m.planId!}/> : null}
         {recoverable && !failedRemote && <div className="chat-interrupted" role="status">
             <Icon name={m.stopped ? 'stop' : 'warning'} size={15}/>
@@ -1639,7 +1658,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
         {m.error && !m.planRun && (failedRemote || !recoverable) && (failedRemote ? <RemoteFailure message={m}/> : isLast ? <ErrorNotice message={m.error} detail={m.errorDetail} {...contextRecovery(m.errorCode, chatMode)}/> :
             <ErrorNotice message={m.error} detail={m.errorDetail}/>)}
         {!stageSummary && !waiting && !m.reasoning && workLog && hasMeaningfulWorkSteps(workLog.steps) ? <details className="activity-history"><summary className="worklog-summary" data-live={m.streaming || undefined}><span className="worklog-summary__label">{tr('Work log')}</span>{workLog.totalDurationMs >= 500 ? <span className="worklog-summary__time">{formatStepDuration(workLog.totalDurationMs)}</span> : null}<Icon name="chevron" size={12} className="worklog-summary__chev"/><span className="worklog-summary__count">{tr(workLog.steps.length === 1 ? '1 step' : '{0} steps', [workLog.steps.length])}</span></summary><ol className="worklog-list">{workLog.steps.map(step => <li key={step.key} className="worklog-step" data-kind={step.kind} data-live={step.live || undefined}><span className="worklog-step__dot" aria-hidden="true"><Icon name={step.icon} size={12}/></span><span className="worklog-step__body"><span className="worklog-step__title">{stepWords(step)}</span>{step.badge ? <span className="worklog-step__badge">{tr(step.badge)}</span> : null}</span>{step.durationMs ? <span className="worklog-step__dur">{formatStepDuration(step.durationMs)}</span> : null}</li>)}</ol></details> : null}
-        {grouped && !planCard && !m.timeSkipId && (finalBlock > 0 ? renderBlock(m.blocks![finalBlock], finalBlock) : m.blocks!.map(renderBlock))}
+        {grouped && !planCard && !m.timeSkipId && (hasStage ? (finalBlock >= 0 ? renderBlock(m.blocks![finalBlock], finalBlock) : null) : visibleUngroupedBlocks.map(renderBlock))}
         {m.content && !planCard && !grouped ? <Markdown incomplete={recoverable || !!m.error} text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : split ? m.content.slice(split) : m.content} {...links} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview}/> : null}
         {/* what the model is writing right now: name, growing size and the last lines (ToolDraft) */}
         {m.streaming && m.drafts?.length && !planCard ? <DraftLines drafts={m.drafts} sessionId={sessionId} onPreview={onPreview}/> : null}
@@ -1656,11 +1675,10 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
             </li>)}</ul>
           </div>)}
       </details>}
-      {m.streaming && m.deliverables?.length && !m.timeSkipId ? <WorkingFiles files={m.deliverables} sessionId={sessionId} onPreview={onPreview}/> : null}
       {m.skills?.length && !m.streaming ? <SkillsUsed skills={m.skills}/> : null}
-      {m.deliverables?.length && !m.streaming ? <ResultFiles files={m.deliverables} answer={m.content} sessionId={sessionId} onPreview={onPreview}/> : null}
-      {m.streaming && !waiting && !stageSummary && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length}/> : null}
-      {m.streaming && !waiting && !!stageSummary && !stageSummary.activeTitle && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length} hasActiveStage={false}/> : null}
+      {m.deliverables?.length && !m.timeSkipId && !(m.streaming && m.drafts?.length) ? <ResultFiles files={m.deliverables} answer={m.content} sessionId={sessionId} onPreview={onPreview}/> : null}
+      {m.streaming && !waiting && !hasStage && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length} hasLiveWork={!!m.reasoning || !!m.tools?.length || !!m.deliverables?.length}/> : null}
+      {m.streaming && !waiting && hasStage && !stageSummary.activeTitle && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length} hasActiveStage={false} hasLiveWork/> : null}
 
       {m.timeSkipId && timeSkipReal && !timeSkipDone && timeSkipRun ? <Suspense fallback={null}><TimeSkipWorking run={timeSkipRun} sessionId={sessionId}/></Suspense> : m.timeSkipId && (!timeSkipReal || (timeSkipRun?.job?.files?.length ?? 0) > 0) ? <button className="timeskip-chat-card" onClick={() => onOpenTimeSkip(m.timeSkipId!)}><Icon name="branch" size={20}/><span><strong>{tr("Time-skip")}</strong><span>{tr(timeSkipDone ? 'Result ready · compare versions' : 'Revising · follow progress')}</span></span><Icon name="chevron" size={16} className="timeskip-card-arrow"/></button> : null}
       {m.media?.length ? <ChatMedia items={m.media} onPreview={onPreview}/> : null}

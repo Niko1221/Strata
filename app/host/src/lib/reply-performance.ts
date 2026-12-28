@@ -136,6 +136,6 @@ export function replyPerformance(m: ChatMessage, now = Date.now()) {
     expertHitRate: valid(m.hitRate) && m.hitRate <= 1 ? 100 * m.hitRate : null,
     estimated: m.tpsEstimated ?? m.usageSource === 'estimated',
     speed,
-    promptSpeed: m.streaming && m.promptSpeedAt != null && now - m.promptSpeedAt >= 10000 ? null : rate(m.promptTps),
+    promptSpeed: rate(m.promptTps),
   };
 }

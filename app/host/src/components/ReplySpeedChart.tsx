@@ -137,7 +137,6 @@ export const ReplySpeedChart = memo(function ReplySpeedChart({ samples, duration
           </linearGradient>
         </defs>
         <path d="M0 10H340 M0 60H340 M0 110H340" className="perf-grid"/>
-        {marker !== null && marker >= 4 && <rect x="0" y="10" width={marker} height="100" className="perf-prefill"/>}
         {fill && <path d={fill} fill={`url(#${id})`}/>}
         <path d={stroke} fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round"/>
         {marker !== null && <path d={`M${marker} 10V110`} className="perf-guide"/>}

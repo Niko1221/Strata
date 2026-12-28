@@ -52,8 +52,14 @@ export function useChatReadout(session: Session | null) {
   const max = (last ? last.remoteModel : remote) ? undefined : running || (configured ? contextTokens(configured) : undefined);
   const m = chatMetrics(session, attributed, max, now, false);
   const prefill = working ? extractNativePrefill(native, session, allSessions, now) : null;
-  if (prefill?.kind === 'reading' && prefill.tokPerSec && prefill.tokPerSec > 0) {
-    m.promptSpeed = m.promptSpeed ?? prefill.tokPerSec;
+  if (prefill && prefill.kind !== 'queued') {
+    if (prefill.tokPerSec && prefill.tokPerSec > 0) {
+      m.promptSpeed = m.promptSpeed ?? prefill.tokPerSec;
+    }
+    if (prefill.contextUsed !== null && prefill.contextUsed > 0 && (m.used === null || prefill.contextUsed > m.used)) {
+      m.used = prefill.contextUsed;
+      m.pct = m.max ? Math.min(100, 100 * m.used / m.max) : null;
+    }
   }
   const health = observed?.health ?? 'selected';
   const ready = remote ? api === true && health === 'available' : local ? local === 'Model ready' : loaded;

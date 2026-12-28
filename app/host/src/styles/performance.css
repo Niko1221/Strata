@@ -117,7 +117,6 @@
   line-height: 1;
   color: var(--st-ink-muted);
 }
-.perf-prefill { fill: color-mix(in srgb, var(--st-info) 12%, transparent); }
 .perf-prefill-live {
   margin-top: 14px;
   display: flex;
@@ -127,7 +126,7 @@
 .perf-prefill-live .perf-row { min-height: 22px; font-size: 13px; padding: 0; }
 .perf-prefill-live .perf-track i { background: var(--st-info); }
 .perf-grid { stroke: var(--track); }
-.perf-guide { stroke: var(--st-ink-muted); stroke-dasharray: 3 4; }
+.perf-guide { stroke: color-mix(in srgb, var(--st-ink-muted) 52%, transparent); stroke-dasharray: 3 4; }
 .perf-meta { padding-block: 18px; }
 .perf-axis { color: var(--st-ink-muted); font-size: 13px; margin-top: 3px; }
 .perf-axis span:first-child, .perf-axis span:last-child { white-space: nowrap; }

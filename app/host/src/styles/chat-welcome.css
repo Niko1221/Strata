@@ -107,6 +107,47 @@
     color: var(--st-ink);
     letter-spacing: -.012em;
 }
+.welcome-model__picker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    margin-inline-start: -8px;
+    padding: 3px 8px;
+    border: 0;
+    border-radius: var(--st-r-item);
+    background: transparent;
+    color: var(--st-ink);
+    font: 500 16px/1.45 var(--st-font);
+    letter-spacing: -.012em;
+    cursor: pointer;
+    text-align: start;
+    transition: background-color var(--st-t-control) var(--st-ease-standard), color var(--st-t-control) var(--st-ease-standard);
+}
+.welcome-model__picker strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.welcome-model__picker:hover,
+.welcome-model__picker[aria-expanded='true'] {
+    background: var(--st-fill-hover);
+}
+.welcome-model__chev {
+    flex: none;
+    color: var(--st-ink-muted);
+    transition: transform var(--st-t-control) var(--st-ease-standard);
+}
+.welcome-model__picker[aria-expanded='true'] .welcome-model__chev,
+.welcome-cloud-switch[aria-expanded='true'] .welcome-model__chev {
+    transform: rotate(180deg);
+}
+.welcome-cloud-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
 .welcome-model__name .select__trigger { display: flex; margin-inline-start: -6px; padding: 3px 6px; min-height: 30px; gap: 6px; max-width: 100%; }
 .welcome-meta, .welcome-model__name small, .chat-welcome .model-reason {
     font: 400 14px/1.5 var(--st-font);

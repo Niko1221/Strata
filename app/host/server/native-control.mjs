@@ -1903,33 +1903,61 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(!live||typeof live!=='object'){instance._prefillTrack=null;return;}
   const slots=Array.isArray(live.slots)?live.slots:[];
   const readingSlot=slots.find(s=>s&&s.state==='reading');
+  const decodingSlot=slots.find(s=>s&&(s.state==='decoding'||s.state==='generating'||s.state==='thinking'));
   const isReading=live.state==='reading'||!!readingSlot;
-  if(!isReading){instance._prefillTrack=null;return;}
+  const isActiveDecode=live.state==='generating'||live.state==='thinking'||!!decodingSlot||(Number.isFinite(live.running)&&live.running>0);
+  if(!isReading){
+   const track=instance._prefillTrack;
+   if(isActiveDecode&&track){
+    if(!(Number.isFinite(live.prefill_tok_s_mean)&&live.prefill_tok_s_mean>0)){
+     let rate=track.lastRate;
+     if(!(Number.isFinite(rate)&&rate>0)&&track.total>0){
+      const spanS=(now-track.startAt)/1000;
+      const freshTokens=Math.max(0,track.total-(track.reused||0));
+      if(freshTokens>0&&spanS>=0.2)rate=Math.round((freshTokens/spanS)*10)/10;
+     }
+     if(Number.isFinite(rate)&&rate>0){live.prefill_tok_s_mean=rate;track.lastRate=rate;}
+    }
+    if(!(Number.isFinite(live.prompt_tokens)&&live.prompt_tokens>0)&&Number.isFinite(track.total)&&track.total>0){
+     live.prompt_tokens=track.total;
+    }
+    return;
+   }
+   instance._prefillTrack=null;
+   return;
+  }
   const total=Number.isFinite(live.prompt_total)&&live.prompt_total>0?live.prompt_total
    :Number.isFinite(readingSlot?.prompt_tokens)&&readingSlot.prompt_tokens>0?readingSlot.prompt_tokens
    :Number.isFinite(live.prompt_tokens)&&live.prompt_tokens>0?live.prompt_tokens:null;
   const read=Number.isFinite(live.prompt_read)&&live.prompt_read>=0?live.prompt_read
    :Number.isFinite(readingSlot?.prompt_read)&&readingSlot.prompt_read>=0?readingSlot.prompt_read
    :total!==null?0:null;
+  const reused=Number.isFinite(live.reused)&&live.reused>=0?live.reused:0;
   if(total!==null&&!(Number.isFinite(live.prompt_total)&&live.prompt_total>0))live.prompt_total=total;
   if(read!==null&&!(Number.isFinite(live.prompt_read)&&live.prompt_read>=0))live.prompt_read=read;
   if(read!==null&&total!==null){
    const prev=instance._prefillTrack;
    if(!prev||prev.total!==total||read<prev.lastRead){
-    instance._prefillTrack={total,startRead:read,startAt:now,lastRead:read,lastAt:now};
+    instance._prefillTrack={total,startRead:read,startAt:now,lastRead:read,lastAt:now,reused,lastRate:null};
    } else {
-    prev.lastRead=read;prev.lastAt=now;
+    prev.lastRead=read;prev.lastAt=now;prev.reused=reused;
    }
+   const track=instance._prefillTrack;
    const hasReportedRate=Number.isFinite(live.prefill_tok_s_mean)&&live.prefill_tok_s_mean>0;
-   if(!hasReportedRate){
-    const track=instance._prefillTrack;
+   if(hasReportedRate){
+    track.lastRate=live.prefill_tok_s_mean;
+   } else {
     const spanS=(now-track.startAt)/1000;
     const delta=read-track.startRead;
     if(delta>0&&spanS>=0.4){
      live.prefill_tok_s_mean=Math.round((delta/spanS)*10)/10;
+     track.lastRate=live.prefill_tok_s_mean;
     } else if(read>0&&Number.isFinite(live.elapsed_s)&&live.elapsed_s>=0.3){
-     const reused=Number.isFinite(live.reused)&&live.reused>=0&&live.reused<read?live.reused:0;
-     if(read-reused>0)live.prefill_tok_s_mean=Math.round(((read-reused)/live.elapsed_s)*10)/10;
+     const freshRead=reused<read?read-reused:read;
+     if(freshRead>0){
+      live.prefill_tok_s_mean=Math.round((freshRead/live.elapsed_s)*10)/10;
+      track.lastRate=live.prefill_tok_s_mean;
+     }
     }
    }
   }

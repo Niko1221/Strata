@@ -4,6 +4,7 @@ import { tr } from '../lib/i18n';
 import { modelFamilyIcon } from '../lib/model-icons';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
+import { FolderChip } from './FolderChip';
 import { DictationControl } from './DictationControl';
 import { ModeDuotoneIcon } from './ModeDuotoneIcon';
 import { Btn, Dialog, Icon, ErrorNotice, type IconName } from './ui';
@@ -179,6 +180,7 @@ export function ComposerControls({ preparing, chooseFolder, session, ensureChat,
     <input ref={folder} type="file" multiple hidden onChange={e => { void addFiles(Array.from(e.target.files ?? []), true); e.target.value = ''; }}/>
     <input ref={previewFile} type="file" hidden onChange={e => { void openFile(e.target.files?.[0]); e.target.value = ''; }}/>
     <button ref={trigger} className="composer-add" aria-busy={reading || undefined} aria-label={tr(reading ? "Reading files…" : "Add or open")} title={tr(reading ? "Reading files…" : "Add or open")} disabled={reading || streaming} aria-haspopup="menu" aria-expanded={menu} onClick={() => { setPreferences(null); setMenu(v => !v); }}><Icon name={reading ? 'clock' : 'plus'} size={20}/></button>
+    {mode.value !== 'chat' && <FolderChip placement="bar" onPick={chooseFolder} chatId={session?.id} disabled={streaming} hasMessages={(session?.messages.length ?? 0) > 0}/>}
     {!foldEffort && <button ref={thinkingTrigger} className="composer-choice composer-effort" aria-label={tr("Reasoning effort: {0}", [effort === 'Default' ? tr('Default') : tr(effort)])} aria-haspopup="menu" aria-expanded={preferences === 'thinking'} onClick={() => { setMenu(false); setPreferences(v => v === 'thinking' ? null : 'thinking'); }}><Icon name="thinking" size={15}/><span>{tr(effort)}</span><Icon name="chevron" size={12}/></button>}
     {!foldMode && <button ref={modeTrigger} className="composer-choice composer-mode" aria-label={tr("Mode: {0}", [tr(mode.label)])} aria-haspopup="menu" aria-expanded={preferences === 'mode'} onClick={() => { setMenu(false); setPreferences(v => v === 'mode' ? null : 'mode'); }}><ModeDuotoneIcon mode={mode.value} size={15}/><span>{tr(mode.label)}</span><Icon name="chevron" size={12}/></button>}
     <span className="spacer"/>
@@ -187,10 +189,6 @@ export function ComposerControls({ preparing, chooseFolder, session, ensureChat,
     {tr(menu ? <FloatingMenu anchor={trigger.current} title={tr("Add or open")} width={292} onClose={() => setMenu(false)}>
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); files.current?.click(); }}><Icon name="attach"/><span>{tr("Add files or photos")}<small className="attachment-formats">{tr("PDF, text, CSV, code, PNG, JPEG, WebP")}</small></span><kbd className="menu-shortcut">{tr(shortcut)}</kbd></button>
       <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); folder.current?.click(); }}><Icon name="folder-plus"/>{tr("Add folder")}</button>
-      {preparing && mode.value !== 'chat' && <button role="menuitem" className="menu__item" onClick={() => {
-          setMenu(false);
-          void chooseFolder().catch(e => onError(e instanceof Error ? e.message : String(e)));
-      }}><Icon name="folder"/>{tr('Select a folder')}</button>}
       {foldEffort && <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); setPreferences('thinking'); }}>
           <Icon name="thinking"/>{tr('Reasoning effort: {0}', [tr(effort)])}</button>}
       {foldMode && <button role="menuitem" className="menu__item" onClick={() => { setMenu(false); setPreferences('mode'); }}>

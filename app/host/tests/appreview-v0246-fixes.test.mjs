@@ -27,7 +27,8 @@ test('Problem 1: PerformancePanel removes Copy button, reorders Context directly
 
   assert.match(chart, /speedScale\(peak \* 1\.3\)/);
   assert.match(chart, /className="perf-scale"/);
-  assert.match(chart, /className="perf-prefill"/);
+  assert.doesNotMatch(chart, /className="perf-prefill"/);
+  assert.match(chart, /className="perf-guide"/);
 });
 
 test('Problem 1: live stats frames track rolling recent decode speed instead of flatlining at a 20-minute cumulative mean', () => {

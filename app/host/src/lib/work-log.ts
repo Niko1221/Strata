@@ -260,17 +260,24 @@ export function summarizeWorkLog(
   };
 }
 
+const BOILERPLATE_WORK_RE = /^(?:(?:read|reading) your message|(?:wrote|writing)(?: the)? answer|waiting for the model|reading prompt|reading context|generating next step|working|queued(?:\s*·.*)?|starting|started|thinking|thought|finished|done|completed|no (?:new output|activity).*)$/i;
+
+/** Returns only genuine tool, file, search, command, or subagent steps — never passive turn lifecycle heartbeats. */
+export function meaningfulWorkSteps(steps: readonly WorkLogStep[] | undefined | null): WorkLogStep[] {
+  if (!steps?.length) return [];
+  return steps.filter((s) => {
+    if (s.kind === 'start' || s.kind === 'done' || s.kind === 'think') return false;
+    const title = withoutDots(s.title).trim();
+    if (!title || BOILERPLATE_WORK_RE.test(title)) return false;
+    return true;
+  });
+}
+
 /**
  * True only when the work log contains real tool, file, search, or subagent work beyond boilerplate turn lifecycle lines.
  */
 export function hasMeaningfulWorkSteps(steps: readonly WorkLogStep[] | undefined | null): boolean {
-  if (!steps?.length) return false;
-  return steps.some((s) => {
-    if (s.kind === 'start' || s.kind === 'done' || s.kind === 'think') return false;
-    if (s.kind === 'read' && /^(?:read|reading) your message$/i.test(s.title.trim())) return false;
-    if (s.kind === 'write' && /^(?:wrote|writing)(?: the)? answer/i.test(s.title.trim())) return false;
-    return true;
-  });
+  return meaningfulWorkSteps(steps).length > 0;
 }
 
 /** Compact step duration formatter (`0.8s`, `23s`, `1m 12s`). */

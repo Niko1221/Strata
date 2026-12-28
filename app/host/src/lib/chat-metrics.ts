@@ -66,7 +66,7 @@ export function chatMetrics(session: Session | null, monitor: MonitorState | nul
     streaming, writeMs: Math.max(0,llmMs - thinkMs), estimated: last?.usageSource === 'estimated', hasReplies: !!last, example,
     speed: liveSpeed ?? (streaming && last?.speedAt != null && now - last.speedAt >= 10000 ? null : rate(last?.tps)),
     speedEstimated: liveSpeed === null && (last?.tpsEstimated ?? last?.usageSource === 'estimated'),
-    promptSpeed: (streaming && last?.promptSpeedAt != null && now - last.promptSpeedAt >= 10000 ? null : rate(last?.promptTps)) ?? (live ? rate(monitor?.promptTps) : null),
+    promptSpeed: rate(last?.promptTps) ?? (live ? rate(monitor?.promptTps) : null),
     total: session?.statsAvailable === false ? null : hasUsage ? session.tokensIn + session.tokensOut + (streaming ? (last?.tokens ?? 0) + (last?.inputTokens ?? 0) : 0) : details && complete ? tokens : null,
     input: hasUsage ? session.tokensIn : null, output: hasUsage ? session.tokensOut : null,
     llmMs, thinkMs, toolMs, ttft: samples ? ttft / samples : null,
