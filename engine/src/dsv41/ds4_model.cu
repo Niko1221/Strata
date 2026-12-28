@@ -1428,6 +1428,11 @@ struct Model::Impl {
     cudaEvent_t ev_seed = nullptr;    // the drafter's seeding read h_taps: the next window's taps wait for it
     float* d_confv = nullptr;         // on the head device
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
+    float* d_dlogits = nullptr;       // --dspark-gpu: the trunk head's logits, copied back to the drafter's card
+    int* d_dints = nullptr;           // --dspark-gpu: the markov chain's ids, on the drafter's card
+    strata::dsv41k::SpecList* d_vspecq = nullptr;  // --dspark-gpu: verify's q, on the head's card (the draft writes d_specq on its own)
+    float* d_logits_bounce = nullptr; // --dspark-gpu: pinned staging for the logits' and the q's crossing
+    cudaEvent_t ev_dsp_logits = nullptr;  // --dspark-gpu: the head's logits copy, ordered onto the drafter's stream
     float conf_threshold = std::getenv("DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("DS4_DSPARK_CONF")) : 0.5f;
     // a sampled round's drafts: the distribution q each one was drawn from (its kept list, on the head device) for
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
@@ -3634,8 +3639,15 @@ struct Model::Impl {
                 !dalloc(d, d.n_groups, 4, err))
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
-            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev &&
-                (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+            if ((g.n_mtp > 0 || tight_prof().suffix_lookahead) && (int) di == head_dev) {
+                if (g.n_mtp == 0 || dspark_dev < 0) {   // (the chain on the trunk's cards, or no drafter: as before)
+                    if (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_specq, kWin, err)) return false;
+                } else if (!dalloc(d, d_vspecq, kWin, err)) return false;   // (verify's copy of the drafter's q)
+                if (!dalloc(d, d_ints, 64, err)) return false;
+            }
+            if (g.n_mtp > 0 && dspark_dev >= 0 && (int) di == dspark_dev &&
+                (!dalloc(d, d_confv, kWin, err) || !dalloc(d, d_specq, kWin, err) ||
+                 !dalloc(d, d_dlogits, (size_t) kWin * g.vocab, err) || !dalloc(d, d_dints, 64, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
@@ -3698,6 +3710,11 @@ struct Model::Impl {
             CK(cudaSetDevice(devs[(size_t) d_dev].id));
             CK(cudaEventCreateWithFlags(&ev_seed, cudaEventDisableTiming));
             CK(cudaEventRecord(ev_seed, devs[(size_t) d_dev].st));
+            if (dspark_dev >= 0) {   // (--dspark-gpu: the trunk head's logits and the drafter's q cross through the host)
+                if (!halloc(d_logits_bounce, (size_t) kWin * g.vocab, err)) return false;
+                CK(cudaSetDevice(devs[(size_t) head_dev].id));
+                CK(cudaEventCreateWithFlags(&ev_dsp_logits, cudaEventDisableTiming));
+            }
         }
         // the dense weights, each device's layers by a thread of its own
         {
@@ -3720,7 +3737,7 @@ struct Model::Impl {
         // the markov steps over a head group of two or more (DS4_MK_SPLIT=0: the lead's whole rows, as before): E
         // host-mapped, the steps' slots
         // (only where every member holds its rows of the markov head: a type load_dense does not take keeps the lead's)
-        bool mk_rows = g.n_mtp > 0 && head_nm() > 1;
+        bool mk_rows = g.n_mtp > 0 && head_nm() > 1 && dspark_dev < 0;
         for (int m : groups[(size_t) devs[(size_t) head_dev].grp].mem) mk_rows = mk_rows && devs[(size_t) m].mk_share != nullptr;
         if (mk_rows && !(std::getenv("DS4_MK_SPLIT") != nullptr && std::atoi(std::getenv("DS4_MK_SPLIT")) == 0)) {
             const Tensor* te = pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.embed.weight");
@@ -5605,7 +5622,7 @@ struct Model::Impl {
             if (g.n_mtp > 0 && !f32(d, "mtp." + std::to_string(g.n_mtp - 1) + ".norm.weight", d.d_norm, err, acct, (size_t) g.dim))
                 return false;
             if (!dalloc(d, d.logits_part, (size_t) kWin * ((g.vocab / 128 + hn - 1) / hn * 128), err)) return false;
-            if (g.n_mtp > 0 && hn > 1) {   // the markov steps over the group (mk_split): this member's rows of the head
+            if (g.n_mtp > 0 && hn > 1 && dspark_dev < 0) {   // the markov steps over the group (mk_split): this member's rows of the head
                 const Tensor* th = pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.head.weight");
                 const int R = g.d_rank;
                 head_cols(hn, d.mi, d.mk_v0, d.mk_vn);   // (its share of the head's columns: the same rows)
@@ -5630,7 +5647,7 @@ struct Model::Impl {
             head = d.head;
             norm_w = d.norm_w;
             d_norm = d.d_norm;
-            if (g.n_mtp > 0) {
+            if (g.n_mtp > 0 && dspark_dev < 0) {
                 const std::string Z = "mtp." + std::to_string(g.n_mtp - 1) + ".";
                 if (!f32(d, Z + "confidence_head.proj.weight", d_conf, err, acct, (size_t) (g.dim + g.d_rank)))
                     return false;
@@ -5651,6 +5668,22 @@ struct Model::Impl {
             if (!mat(d, "mtp.0.main_proj", d_main_proj, err, acct) ||
                 !f32(d, "mtp.0.main_norm.weight", d_main_norm, err, acct, (size_t) g.dim))
                 return false;
+            if (dspark_dev >= 0) {   // (--dspark-gpu: the markov head and the confidence head load with the chain, on this card)
+                const std::string Z = "mtp." + std::to_string(g.n_mtp - 1) + ".";
+                if (!f32(d, Z + "confidence_head.proj.weight", d_conf, err, acct, (size_t) (g.dim + g.d_rank)))
+                    return false;
+                const Tensor* te = pk.get(Z + "markov_head.embed.weight");
+                const Tensor* th = pk.get(Z + "markov_head.head.weight");
+                if (te == nullptr || th == nullptr || te->dtype != "BF16" || (th->dtype != "F16" && th->dtype != "BF16")) {
+                    err = Z + "markov_head: not the BF16 embed and F16 / BF16 head expected";
+                    return false;
+                }
+                if (!dalloc(d, d_mk_embed, te->bytes / 2, err, acct) || !upload(d, *te, d_mk_embed, err) ||
+                    (strata::ds4::markov_head_q8_default(defaults_026())
+                         ? !mk_head_q8(d, Z + "markov_head.head.weight", d_mk_head_q8, err, acct)
+                         : !f16raw(d, Z + "markov_head.head.weight", d_mk_head, err, acct)))   // (0.2.6: the head as F16)
+                    return false;
+            }
         }
         return true;
     }
@@ -11746,7 +11779,7 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head, on every member of the head group (the others' shares first)
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split && !drafts_q;   // (sampled drafts: the lead's whole rows, gathered)
+        const bool mk = mk_split && !drafts_q && dspark_dev < 0;   // (sampled drafts: the lead's whole rows, gathered; --dspark-gpu: the chain is on its own card)
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
@@ -11762,6 +11795,15 @@ struct Model::Impl {
             if (!head_share(e, m, e.ao, T, err, !mk)) return false;
         }
         h_idx[0] = y;
+        const bool dsp = dspark_dev >= 0 && g.n_mtp > 0;   // (--dspark-gpu: the chain and the confidence run on the drafter's card)
+        if (dsp) {   // the trunk head's logits for the T rows cross back through the host
+            cudaSetDevice(hd.id);
+            CK(cudaMemcpyAsync(d_logits_bounce, hd.logits, (size_t) T * V * 4, cudaMemcpyDeviceToHost, hd.st));
+            CK(cudaEventRecord(ev_dsp_logits, hd.st));
+            cudaSetDevice(d.id);
+            CK(cudaStreamWaitEvent(d.st, ev_dsp_logits, 0));
+            CK(cudaMemcpyAsync(d_dlogits, d_logits_bounce, (size_t) T * V * 4, cudaMemcpyHostToDevice, d.st));
+        }
         if (mk) {
             // the markov steps over the group: each member its rows of the bias and its share's argmax, every member
             // then the global one (the sampler's tie rule) and its E row - the same drafts as the lead's whole rows,
@@ -11786,7 +11828,10 @@ struct Model::Impl {
                 }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
+            float* ch_logits = dsp ? d_dlogits : hd.logits;
+            int* ch_ints = dsp ? d_dints : d_ints;
+            cudaStream_t ch_st = dsp ? d.st : hd.st;
+            CK(cudaMemcpyAsync(ch_ints, h_idx, 4, cudaMemcpyHostToDevice, ch_st));
             strata::dsv41k::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
@@ -11799,24 +11844,30 @@ struct Model::Impl {
                 sp.seed = dq_seed;
             }
             for (int i = 0; i < T; ++i) {   // the markov bias of the token before, then that position's draft
-                if (d_mk_head_q8 != nullptr) markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
-                else markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
+                if (d_mk_head_q8 != nullptr) markov_add_q8(ch_logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, ch_ints + i, V, R, ch_st);
+                else markov_add(ch_logits + (size_t) i * V, d_mk_embed, d_mk_head, ch_ints + i, V, R, ch_st);
                 if (drafts_q) {
                     sp.counter = dq_counter + (uint64_t) i;
-                    strata::dsv41k::sample_draft(hd.logits + (size_t) i * V, 1, V, sp, d_specq + i, d_ints + i + 1, hd.st);
+                    strata::dsv41k::sample_draft(ch_logits + (size_t) i * V, 1, V, sp, d_specq + i, ch_ints + i + 1, ch_st);
                 } else
-                    strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
+                    strata::dsv41k::sample_tokens(ch_logits + (size_t) i * V, 1, V, nullptr, 0, sp, ch_ints + i + 1, ch_st);
             }
         }
-        confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
+        confidence(dsp ? d.x : hd.x, d_mk_embed, dsp ? d_dints : d_ints, d_conf, T, D, R, d_confv, dsp ? d.st : hd.st);
         int tok[kWin + 1];
         float cf[kWin];
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
-        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaStreamSynchronize(hd.st));
+        CK(cudaMemcpyAsync(h_idx, dsp ? d_dints : d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, dsp ? d.st : hd.st));
+        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, dsp ? d.st : hd.st));
+        if (dsp && drafts_q)   // the drafter's q goes back for verify (sample_verify reads it on the head's card)
+            CK(cudaMemcpyAsync(d_logits_bounce, d_specq, (size_t) kWin * sizeof(strata::dsv41k::SpecList),
+                               cudaMemcpyDeviceToHost, d.st));
+        CK(cudaStreamSynchronize(dsp ? d.st : hd.st));
+        if (dsp && drafts_q)
+            CK(cudaMemcpyAsync(d_vspecq, d_logits_bounce, (size_t) kWin * sizeof(strata::dsv41k::SpecList),
+                               cudaMemcpyHostToDevice, hd.st));
         for (int i = 0; i <= T; ++i) tok[i] = h_idx[i];
         for (int i = 0; i < T; ++i) cf[i] = h_w[i];
         if (dump_d != nullptr) {   // 'D', the block's position, y, T, then the drafts, their confidences, the hidden
@@ -11850,6 +11901,7 @@ struct Model::Impl {
     // confidences, as draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself
     // is not used here: one conversation drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
+        if (dspark_dev >= 0) return false;   // (--dspark-gpu: the solo drafter carries the offload; multi drafts one after another)
         const int T = g.d_block;
         if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 || dump_d != nullptr)
             return false;
@@ -12141,7 +12193,8 @@ struct Model::Impl {
                     h_specq[(size_t) i].ids[0] = drafts[(size_t) i];
                     h_specq[(size_t) i].p[0] = 1.0;
                 }
-                CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(strata::dsv41k::SpecList),
+                CK(cudaMemcpyAsync(dspark_dev >= 0 ? d_vspecq : d_specq, h_specq.data(),
+                                   (size_t) n * sizeof(strata::dsv41k::SpecList),
                                    cudaMemcpyHostToDevice, hd.st));
             }
             for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
@@ -12156,7 +12209,8 @@ struct Model::Impl {
             sp.counter = counter;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, n, sp, h);
-            strata::dsv41k::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+            strata::dsv41k::sample_verify(hd.logits, n, V, sp, dspark_dev >= 0 ? d_vspecq : d_specq, d_ints + 32,
+                                          d_ints + 16, hd.st, hr, h);
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
@@ -15699,12 +15753,14 @@ struct Model::Impl {
                     h_specq[(size_t) k].p[0] = 1.0;
                     h_idx[k] = drafts[(size_t) k];
                 }
-                CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(strata::dsv41k::SpecList),
+                CK(cudaMemcpyAsync(dspark_dev >= 0 ? d_vspecq : d_specq, h_specq.data(),
+                                   (size_t) n * sizeof(strata::dsv41k::SpecList),
                                    cudaMemcpyHostToDevice, hd.st));
                 CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                strata::dsv41k::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+                strata::dsv41k::sample_verify(lg, n, V, sp, dspark_dev >= 0 ? d_vspecq : d_specq, d_ints + 32,
+                                              d_ints + 16, hd.st, hr, h);
 #if defined(STRATA_METAL)
                 ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
