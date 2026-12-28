@@ -1137,11 +1137,12 @@ class VerifierRegressionTests(unittest.TestCase):
             self.assertNotIn("--draft-max", cfg_k["args"])
             self.assertNotIn("None", cfg_k["args"])
 
-            # C4: Backend-gated <20 GB dense_trunk_gib Q8 assumption & dfly_slim reserve savings!
-            self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend="cuda"), 4.80, places=2)
-            self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend="metal"), 4.80, places=2)
-            self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend="sycl"), 10.01, places=2)
-            self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend="hip"), 10.01, places=2)
+            # M6 / A3 / I3 + C4: unified ~7.10 GiB compressed dense estimate below 36 GiB across all 4 vendors
+            # (10.01 GiB BF16 at >= 36 GiB) & dfly_slim reserve savings!
+            for be in ("cuda", "hip", "sycl", "metal"):
+                self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0, backend=be), 7.10, places=2, msg=be)
+                self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=32.0, backend=be), 7.10, places=2, msg=be)
+                self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=48.0, backend=be), 10.01, places=2, msg=be)
             with _patch_virtual_sizes({dfly_q8: 910_535_456}):
                 s_slim_on = S.LaunchSettings(family="hy4-flash", dfly_model=str(dfly_q8), context=131072)
                 s_slim_off = S.LaunchSettings(family="hy4-flash", dfly_model=str(dfly_q8), context=131072,

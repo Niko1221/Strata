@@ -1465,21 +1465,30 @@ def recommend_v4(ram_gb: float | None, vram_gb: float | None = None, *, unified:
     ram = float(ram_gb or 0.0)
     vram = float(vram_gb or 0.0) if vram_gb is not None else (ram if unified else 0.0)
     if unified:
-        if ram >= 120.0:
+        # X2: On 128 GB Macs/UMA, Metal's ~70% resident ceiling (~77 GiB after 12 GiB reserve) cannot hold
+        # Q4_K_M (97.8 GiB) resident — Q4_K_M streams at ~8 tok/s vs ~25+ tok/s for resident quants.
+        # Recommend resident GSQ-RCO Q2_K_XL / IQ2_S / IQ2_XXS (or AngelSlim IQ2_AH) on 128 GB UMA,
+        # reserving Q4_K_M for >= 160 GB (192 GB / 256 GB / 512 GB) unified rigs.
+        if ram >= 160.0:
             return {"build": "Q4_K_M", "mode": "full", "tier": "normal", "expert_gib": 83.4,
                     "ref_kl": 0.0136, "ref_top1_pct": 97.5, "needs_ssd_store": False,
                     "resident_experts": False, "source": "angelslim",
-                    "note": "All experts fit in unified memory; IQ3_S optional for ~1.36-1.43x higher tok/s"}
+                    "note": "All experts fit resident in >=192 GB unified memory; IQ3_S optional for ~1.36-1.43x higher tok/s"}
+        if ram >= 120.0:
+            return {"build": "GSQ-RCO-Q2_K_XL", "mode": "full", "tier": "normal", "expert_gib": 47.9,
+                    "ref_kl": 0.025, "ref_top1_pct": 96.5, "needs_ssd_store": False,
+                    "resident_experts": False, "source": "gsq-rco",
+                    "note": "Stays 100% resident on 128 GB Macs/UMA (3x faster than streaming Q4_K_M); GSQ-RCO-IQ2_S, GSQ-RCO-IQ2_XXS, and AngelSlim IQ2_AH also stay resident"}
         if ram >= 90.0:
-            return {"build": "IQ4_XS", "mode": "full", "tier": "normal", "expert_gib": 73.5,
-                    "ref_kl": 0.0229, "ref_top1_pct": 96.8, "needs_ssd_store": False,
-                    "resident_experts": False, "source": "xylolabs",
-                    "note": "IQ4_XS fits unified memory at Normal quality tier (KL <= 0.025)"}
+            return {"build": "GSQ-RCO-IQ2_S", "mode": "full", "tier": "less-memory", "expert_gib": 43.6,
+                    "ref_kl": 0.035, "ref_top1_pct": 96.0, "needs_ssd_store": False,
+                    "resident_experts": False, "source": "gsq-rco",
+                    "note": "GSQ-RCO-IQ2_S fits 96 GB unified memory resident (GSQ-RCO-IQ2_XXS also supported)"}
         if ram >= 60.0:
             return {"build": "IQ2_M", "mode": "full", "tier": "warning", "expert_gib": 44.9,
                     "ref_kl": 0.1084, "ref_top1_pct": 93.6, "needs_ssd_store": False,
                     "resident_experts": False, "source": "xylolabs",
-                    "note": "IQ2_M fits 64 GB unified memory without SSD reads (IQ2_AH also supported)"}
+                    "note": "IQ2_M fits 64 GB unified memory without SSD reads (GSQ-RCO-IQ2_XXS and IQ2_AH also supported)"}
         return {"build": "IQ2_CH", "mode": "ssd_store" if ssd_store_available else "full",
                 "tier": "warning", "expert_gib": 41.5, "ref_kl": 0.2742, "ref_top1_pct": 88.6,
                 "needs_ssd_store": bool(ssd_store_available), "resident_experts": False, "source": "angelslim",
@@ -1548,15 +1557,16 @@ def v4_advisor_table(*, ssd_store_available: bool = True) -> list[dict]:
 def recommend(ram_gb: float | None, vram_gb: float | None = None, *, unified: bool = False) -> str:
     """Auto-recommend the best Hy4.1-Flash GGUF build for this hardware:
       - `IQ2_CH`: 12–24 GB VRAM / 64 GB RAM (41.44 GiB routed bank — 2.0x less traffic than Q4_K_M)
-      - `IQ2_AH`: 64–96 GB Mac (unified) or 24–32 GB VRAM + 80+ GB RAM
-      - `Q4_K_M`: 128 GB+ RAM / unified memory + 32–96 GB VRAM
+      - `IQ2_AH`: 64–128 GB Mac (unified: stays 100% resident on 128 GB Mac at ~25.8 tok/s vs non-resident Q4_K_M ~8.1 tok/s, X2)
+                  or 24–32 GB VRAM + 80+ GB RAM
+      - `Q4_K_M`: 128 GB+ discrete RAM + 32–96 GB VRAM, or 192 GB+ unified memory (fits 100% resident)
     """
     ram = float(ram_gb or 0.0)
     vram = None if vram_gb is None else float(vram_gb)
     if not ram:
         return DEFAULT_BUILD
     if unified:
-        if ram >= 124.0:
+        if ram >= 160.0:
             return FULL_BUILD
         if ram >= 60.0:
             return BALANCED_BUILD
@@ -1583,6 +1593,15 @@ def fit_words(build: str, ram_gb: float | None, vram_gb: float | None = None, *,
     vram = float(vram_gb or 0.0)
     effective_pool = ram if unified else (ram + max(0.0, vram - kv_gib - 2.0))
     trunk_gib = float(meta.get("shard1_gib") or meta["trunk_gib"])
+    # X2: On unified Macs (e.g. 128 GB), Metal's resident ceiling (~70-78% of RAM minus 12 GiB reserve)
+    # cannot hold Q4_K_M (97.8 GiB) resident; warn clearly and suggest a resident build.
+    if unified and trunk_gib + 12.0 > ram * 0.78:
+        suggest = "GSQ-RCO-Q2_K_XL" if canon in GSQ_RCO_BUILDS else BALANCED_BUILD
+        if suggest == canon:
+            suggest = "GSQ-RCO-IQ2_S" if canon in GSQ_RCO_BUILDS else COMPACT_BUILD
+        text = (f"{canon} ({trunk_gib:.1f} GiB trunk) exceeds the resident unified memory ceiling on {ram:.0f} GB "
+                f"and will stream experts (slower). {suggest} stays resident in memory.")
+        return {"level": "tight", "text": text, "suggest": suggest, "kv_gib": kv_gib}
     if ram >= need - 4 or effective_pool >= trunk_gib + 6.0:
         return {"level": "ok", "text": "", "suggest": None, "kv_gib": kv_gib}
     suggest = None

@@ -191,7 +191,8 @@ def fit_default_context(s, card, vram: float | None, pictures: bool, *, vision_m
     at least MIN_EXPERT_VRAM_GIB, else the largest of DEFAULT_FIT_CONTEXT_STEPS that does. Vision in CPU mode consumes 0 VRAM."""
     if vram is None:
         return DEFAULT_CONTEXT
-    wide = wide_reserve_gib(s, vram)
+    # Only NVIDIA CUDA uses the launcher's prefill-chunk reserve heuristic (A3: AMD/Intel engines size their own workspaces).
+    wide = wide_reserve_gib(s, vram) if backend in (None, "cuda") else 0.0
     vis_vram = 2.0 if (pictures and vision_mode == "gpu") else 0.0
     build = detect_build(s)
     for ctx in DEFAULT_FIT_CONTEXT_STEPS:
@@ -204,10 +205,11 @@ def fit_default_context(s, card, vram: float | None, pictures: bool, *, vision_m
 
 def prefill_loan_profile(s, card, available: float):
     """Return (chunk, minimum pool, reserve credit) for discrete NVIDIA GPUs with layer-major prompt loan.
-    Disabled on unified memory (UMA) or split/exclusive GPU storage (`--resident-experts`)."""
+    Matches the CUDA engine's default (`STRATA_HY4_FLASH_PREFILL_BORROW=0`, F4): disabled unless explicitly opted in,
+    and always disabled on unified memory (UMA) or split/exclusive GPU storage (`--resident-experts`)."""
     if (not card or card.get("vendor") != "nvidia" or card.get("uma") or s.resident_experts
             or str(s.extra.get("STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR", "1")) != "1"
-            or str(s.extra.get("STRATA_HY4_FLASH_PREFILL_BORROW", "1")) != "1"):
+            or str(s.extra.get("STRATA_HY4_FLASH_PREFILL_BORROW", "0")) != "1"):
         return None
     # Smaller cards need room for the largest layer plus the chosen chunk inside
     # the loan. At 16 GiB (no draft) 832 MiB of the legacy reserve is reusable.
@@ -260,12 +262,111 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     cfg["hy4_flash_runtime_defaults"] = auto
 
 
+def _card_reported_free_vram_gib(card: dict) -> float | None:
+    for key in ("free_vram_gb", "vram_free_gb"):
+        val = card.get(key)
+        if val is not None:
+            try:
+                f = float(val)
+                if math.isfinite(f) and f >= 0.0:
+                    return f
+            except (TypeError, ValueError):
+                pass
+    val_mib = card.get("vram_free_mib")
+    if val_mib is not None:
+        try:
+            f = float(val_mib)
+            if math.isfinite(f) and f >= 0.0:
+                return f / 1024.0
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _drm_free_vram_gib(vendor_hex: str, index: int, *, sysfs_drm: Path | None = None) -> float | None:
+    """Read free discrete VRAM (GiB) from Linux DRM sysfs (`mem_info_vram_total - mem_info_vram_used`)
+    for Intel (`0x8086`, I16) or AMD (`0x1002`) without spawning a subprocess."""
+    root = sysfs_drm if sysfs_drm is not None else Path("/sys/class/drm")
+    if sysfs_drm is None and not sys.platform.startswith("linux"):
+        return None
+    try:
+        entries = sorted(
+            (p for p in root.iterdir() if re.fullmatch(r"card\d+", p.name)),
+            key=lambda p: int(p.name[4:]),
+        )
+    except OSError:
+        return None
+    matches: list[float] = []
+    for entry in entries:
+        dev = entry / "device"
+        try:
+            if (dev / "vendor").read_text(encoding="utf-8").strip().lower() != vendor_hex:
+                continue
+            tot = int((dev / "mem_info_vram_total").read_text(encoding="utf-8").strip())
+            used = int((dev / "mem_info_vram_used").read_text(encoding="utf-8").strip())
+            if tot > 0:
+                matches.append(max(0.0, float(tot - used)) / float(1 << 30))
+        except (OSError, ValueError):
+            continue
+    if 0 <= index < len(matches):
+        return matches[index]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _intel_free_vram_gib(card: dict, *, sysfs_drm: Path | None = None) -> float | None:
+    """Probe live free VRAM (GiB) on Intel Arc GPUs (I16): card field -> Linux DRM sysfs -> optional `xpu-smi`."""
+    reported = _card_reported_free_vram_gib(card)
+    if reported is not None:
+        return reported
+    idx = int(card.get("index") or 0)
+    drm_free = _drm_free_vram_gib("0x8086", idx, sysfs_drm=sysfs_drm)
+    if drm_free is not None:
+        return drm_free
+    if not card.get("driver"):
+        return None
+    import json as _json
+    import shutil as _shutil
+    if not _shutil.which("xpu-smi"):
+        return None
+    try:
+        raw = subprocess.check_output(
+            ["xpu-smi", "stats", "-d", str(idx), "-j"],
+            text=True, stderr=subprocess.DEVNULL, timeout=2,
+        )
+        data = _json.loads(raw)
+        cap_gib = float(card.get("vram_gb") or 0)
+        for item in (data.get("device_level") or []):
+            if str(item.get("metrics_type") or "").upper() in ("XPUM_STATS_MEMORY_USED", "MEMORY_USED"):
+                val = item.get("value")
+                if val is not None and cap_gib > 0:
+                    used_gib = float(val) / 1024.0
+                    return max(0.0, cap_gib - used_gib)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def available_vram_gib(card: dict) -> float:
-    # The catalog rounds the physical capacity to 0.1 GiB. NVML free memory
+    # The catalog rounds the physical capacity to 0.1 GiB. NVML / DRM / xpu-smi free memory
     # already excludes the driver reservation included in the 4090 fit.
     capacity = float(card.get("vram_gb") or 0)
+    if card.get("uma"):
+        # A7: On UMA (e.g. Strix Halo with a small Windows BIOS carveout), use unified_gb when larger than carveout.
+        unified_gb = float(card.get("unified_gb") or 0)
+        eff_cap = max(capacity, unified_gb * 0.75) if unified_gb > 0 else capacity
+        return max(0.0, eff_cap - 0.62)
     available = max(0.0, capacity - 0.62)
-    if card.get("uma") or not card.get("driver"):
+    vendor = str(card.get("vendor") or "").strip().lower()
+    if vendor == "intel":
+        measured_free = _intel_free_vram_gib(card)
+        return min(available, measured_free) if measured_free is not None else available
+    if vendor == "amd":
+        reported = _card_reported_free_vram_gib(card)
+        if reported is not None:
+            return min(available, reported)
+        drm_free = _drm_free_vram_gib("0x1002", int(card.get("index") or 0))
+        return min(available, drm_free) if drm_free is not None else available
+    if not card.get("driver"):
         return available
     try:
         measured = subprocess.check_output(
@@ -436,7 +537,7 @@ def defaults(s, computer, src: Path | None = None):
     if s.tune != "skip" or s.split_engine not in (None, "off") or s.gpu_roles:
         raise ValueError("hy4-flash does not use the Qwen tuner or GPU roles; use --gpu N --tune skip --split-engine off.")
     if s.gpus and len(s.gpus) > 2:
-        raise ValueError("hy4-flash supports one GPU or two NVIDIA GPUs (primary + peer); specify --gpu N or --gpu N,M.")
+        raise ValueError("hy4-flash supports one GPU or two NVIDIA/AMD GPUs (primary + peer); specify --gpu N or --gpu N,M.")
     if s.gpus and len(set(s.gpus)) != len(s.gpus):
         raise ValueError("hy4-flash --gpu indices must be distinct.")
     if "--expert-host" in s.extra:
@@ -446,12 +547,22 @@ def defaults(s, computer, src: Path | None = None):
         raise ValueError("Remove STRATA_HY4_FLASH_EXPERT_HOST_GIB and select the hy4-flash storage mode with --resident-experts.")
     advanced = {"--temp", "--top-k", "--top-p", "--repeat-penalty", "--repeat-last", "--seed", "--greedy",
                 "--conversation-cache-mib", "--conversation-cache-slots", "--vision-mode", "--draft-window",
-                "--kv-resident", "--engram",
+                "--kv-resident", "--engram", "--pool-workers", "--no-resident-experts",
                 "--session-cache-dir", "--session-cache-max-gib", "--session-cache-slots"}
     hip_extra_allowed = {"--temperature", "--conversation-cache-gib", "--conversation-cache-dir"}
     for flag in s.extra:
         if flag.startswith("--") and flag not in advanced and flag not in hip_extra_allowed:
             raise ValueError(f"hy4-flash launch does not support --set {flag}; use its named launch options or hy4-flash environment settings.")
+    if "--pool-workers" in s.extra:
+        raw_pw = str(s.extra["--pool-workers"]).strip()
+        try:
+            pw_val = int(raw_pw)
+        except ValueError as exc:
+            raise ValueError(f"hy4-flash --set --pool-workers expects a positive integer, got {raw_pw!r}") from exc
+        if pw_val <= 0:
+            raise ValueError("--pool-workers must be a positive integer.")
+    if s.resident_experts and _no_resident_experts_requested(s):
+        raise ValueError("Conflicting --resident-experts and --no-resident-experts choices.")
     if "--session-cache-max-gib" in s.extra:
         raw_gib = str(s.extra["--session-cache-max-gib"]).strip()
         try:
@@ -491,8 +602,10 @@ def defaults(s, computer, src: Path | None = None):
         peer_card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[1]), None)
         if peer_card is None:
             raise ValueError(f"hy4-flash peer GPU {s.gpus[1]} is not an available GPU.")
-        if card.get("vendor") != "nvidia" or peer_card.get("vendor") != "nvidia":
-            raise ValueError("hy4-flash dual-GPU peer mode requires two NVIDIA CUDA GPUs.")
+        # A14: AMD HIP supports dual-GPU expert split (`HY4_HIP_PEERS=1`, `--gpus 0,1`), while dual Intel Arc stays refused (I4).
+        if not ((card.get("vendor") == "nvidia" and peer_card.get("vendor") == "nvidia")
+                or (card.get("vendor") == "amd" and peer_card.get("vendor") == "amd")):
+            raise ValueError("hy4-flash dual-GPU peer mode requires two NVIDIA CUDA or two AMD HIP GPUs.")
     if card.get("vendor") == "apple":
         for flag in list(s.extra):
             if flag in hip_extra_allowed:
@@ -540,14 +653,26 @@ def defaults(s, computer, src: Path | None = None):
         s.extra["--vision-mode"] = vmode
     vis_vram = 2.0 if (pictures and vmode == "gpu") else 0.0
     s.kv = kv_format(s, src)
-    vram = available_vram_gib(card) if s.expert_vram is None or s.mtp is None else None
+    explicit_expert_vram = s.expert_vram is not None and not getattr(s, "_expert_vram_auto", False)
+    if getattr(s, "_expert_vram_auto", False):
+        s.expert_vram = None
+    explicit_kv_resident = (
+        (getattr(s, "kv_resident", None) is not None and not getattr(s, "_kv_resident_auto", False))
+        or "--kv-resident" in s.extra
+    )
+    if getattr(s, "_kv_resident_auto", False):
+        s.kv_resident = None
+    vram = available_vram_gib(card) if (not explicit_expert_vram or s.mtp is None) else None
+    if vram is not None and card.get("uma") and vram <= 0.0 and getattr(computer, "ram_gb", None):
+        # A7: Strix Halo / UMA cards without reported vram_gb/unified_gb size from host unified RAM.
+        vram = max(0.0, float(computer.ram_gb) * 0.75 - 0.62)
     if not s.context:
         s.context = fit_default_context(s, card, vram, pictures, vision_mode=vmode, backend=target_backend)
     draft_reserve = draft_workspace_gib(s.context, s.kv)
     build = detect_build(s)
     reserve = trunk_reserve_gib(s.context, s.kv, build=build, vram_gib=vram, backend=target_backend) + vis_vram + measured_extra_reserve_gib(card)
     wide_reserve = 0.0
-    if vram is not None:
+    if vram is not None and target_backend == "cuda":
         wide_reserve = wide_reserve_gib(s, vram)
         reserve += wide_reserve
     auto_mtp = not s.dfly_model and s.mtp is None and s.drafting in (None, "auto")
@@ -558,7 +683,7 @@ def defaults(s, computer, src: Path | None = None):
         # Compare expected decode cost with vs without GPU-resident MTP so tight cards do not lose speed
         # by starving their hot expert pool to hold the ~3.7 GiB draft layer.
         mtp_gib = mtp_weight_bytes(model_file(s.model_path)) / 2**30
-        if s.expert_vram is not None:
+        if explicit_expert_vram:
             mtp = (not mtp_host_experts(s) and vram - reserve - draft_reserve - mtp_gib >= s.expert_vram)
         else:
             pool_no_mtp = vram - reserve - dfly_reserve_gib(s)
@@ -567,9 +692,12 @@ def defaults(s, computer, src: Path | None = None):
                    mtp_worth_enabling(pool_no_mtp, pool_with_mtp, build=build, expert_count=expert_count))
     s.parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     kv_res = resolve_kv_resident(s, vram, unified=bool(card.get("uma") or card.get("unified_gb")),
-                                 backend=VENDOR_TO_BACKEND.get(str(card.get("vendor") or "").lower(), "cuda"))
+                                 backend=target_backend)
     if kv_res is not None:
         s.kv_resident = kv_res
+        s._kv_resident_auto = not explicit_kv_resident
+    else:
+        s._kv_resident_auto = False
     s.vision, s.mtp, s.drafting, s.split_engine = (vmode if (pictures and s.vision in ("cpu", "gpu")) else ("on" if pictures else "off")), "on" if mtp else "off", "mtp" if mtp else "off", "off"
     if s.dfly_model:
         s.drafting = "dfly2.1" if dfly_is_v21 else "dfly"
@@ -578,8 +706,9 @@ def defaults(s, computer, src: Path | None = None):
         cpu_window = (int(s.extra.get("STRATA_HY4_FLASH_CPU_MISS_MAX", "16") or 0) > 0
                       and str(s.extra.get("STRATA_HY4_FLASH_WINDOW", "1")) != "0")
         s.draft_tokens = 1 if reap25 or (ada_draft and not cpu_window) else 3
-    if s.expert_vram is None:
-        # Assign the memory left after the estimated working peak to the expert pool.
+    if not explicit_expert_vram:
+        # Compute accurate launcher estimate (for UI/doctor/plan display); Wave 1.1 omits `--expert-vram`
+        # in `config()` when `_expert_vram_auto` is True so each C++ engine plans from real live VRAM.
         if mtp:
             reserve += draft_reserve
             host_key = "STRATA_HY4_FLASH_MTP_HOST_EXPERTS"
@@ -595,9 +724,12 @@ def defaults(s, computer, src: Path | None = None):
             exe = find_engine(s, src or Path(__file__).resolve().parents[1])
             if exe is not None and "window_borrow" in runtime_capabilities(str(exe)):
                 pool += wide_reserve + profile[2]
-        if pool < 0:
+        if pool < 0 and not card.get("uma"):
             raise ValueError(_vram_fit_refusal(s, card, vram, need, vis_vram, wide_reserve, build, backend=target_backend))
-        s.expert_vram = round(pool, 2)
+        s.expert_vram = round(max(0.0, pool), 2)
+        s._expert_vram_auto = True
+    else:
+        s._expert_vram_auto = False
     if not math.isfinite(s.expert_vram) or s.expert_vram < 0:
         raise ValueError("--expert-vram must be a finite, non-negative GiB budget.")
 
@@ -856,12 +988,18 @@ def session_cache_dir(s, environ=None) -> Path | None:
 
 def session_cache_cli_args(s, backend: str, caps: set[str], environ=None) -> list[str]:
     """Emit backend-appropriate 3-tier session cache flags ONLY when the engine binary advertises them
-    (so older engine binaries never fail with an unknown flag). Zero user env vars required."""
+    (so older engine binaries never fail with an unknown flag). Zero user env vars required.
+    F8: When explicitly disabled (`off` / `none` / `0` / `false`), ALWAYS pass explicit `off` to AMD HIP
+    as well as CUDA/SYCL/Metal so `hy4_convcache_3tier.h` never falls back to its default SSD folder."""
     extra = getattr(s, "extra", None) or {}
     sdir = session_cache_dir(s, environ=environ)
     out: list[str] = []
     if backend == "hip":
         if sdir is None:
+            if "session_cache_dir" in caps:
+                return ["--session-cache-dir", "off"]
+            if "conversation_cache_dir" in caps:
+                return ["--conversation-cache-dir", "off"]
             return out
         if "conversation_cache_dir" in caps:
             out += ["--conversation-cache-dir", str(sdir)]
@@ -951,9 +1089,11 @@ def auto_kv_resident(vram_gib: float | None, ctx: int | None, *, unified: bool =
     """Compute --kv-resident cells for Hy4.1-Flash:
     - Apple Metal UMA does not implement --kv-resident (returns None even when explicitly requested, warning cleanly).
     - Explicit value always wins on non-Metal backends (0 = off, >0 = resident cells).
-    - Auto-wires on tight discrete VRAM at 128K+ context (16384 on <=12.5 GiB, 32768 on <=16.5 GiB at >=128K
-      or <=24.5 GiB at >=256K). Returns None on UMA or when VRAM has ample headroom."""
-    is_metal = str(backend or "").strip().lower() == "metal"
+    - A2 / Wave 1.1: AMD HIP and Intel SYCL manage KV residency inside their own engines (never force
+      `--kv-resident 32768` on 16 GB AMD cards at 128K!).
+    - On CUDA, returns tight-VRAM guidance for legacy callers while `config()` leaves auto-planning to C++."""
+    be = str(backend or "").strip().lower()
+    is_metal = be == "metal"
     if explicit is not None:
         val = int(explicit)
         if val < 0:
@@ -962,7 +1102,7 @@ def auto_kv_resident(vram_gib: float | None, ctx: int | None, *, unified: bool =
             print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
             return None
         return val
-    if unified or is_metal or vram_gib is None:
+    if unified or is_metal or be in ("hip", "sycl") or vram_gib is None:
         return None
     v = float(vram_gib)
     c = int(ctx or DEFAULT_CONTEXT)
@@ -1085,7 +1225,8 @@ def preferred_prefill_chunk(available_gib: float) -> int:
 
 
 # Per-quant dense trunk VRAM footprints (GiB):
-# - IQ2_CH / IQ2_AH store the dense trunk in BF16 (10.01 GiB), auto-compressing to Q8_0 (~4.80 GiB) on < 20 GB GPUs.
+# - M6 / A3 / I3: IQ2_CH / IQ2_AH store the dense trunk in BF16 (10.01 GiB) and auto-compress to Q8_0 (~7.10 GiB
+#   with embedding in host RAM) below 36 GiB across NVIDIA CUDA, AMD HIP, Intel SYCL, and Apple Metal.
 # - Q4_K_M stores the dense trunk quantized (7.45 GiB).
 # - Unknown/generic model paths keep the legacy 9.65 GiB conservative baseline.
 DENSE_TRUNK_GIB: dict[str, float] = {
@@ -1107,15 +1248,15 @@ DENSE_TRUNK_GIB: dict[str, float] = {
     "IQ4_XS": 7.50,
     "Q4_K_M": 7.45,
 }
-DENSE_TRUNK_Q8_COMPRESSED_GIB = 4.80
-DENSE_Q8_AUTO_COMPRESS_VRAM_GIB = 20.0
+DENSE_TRUNK_Q8_COMPRESSED_GIB = 7.10
+DENSE_Q8_AUTO_COMPRESS_VRAM_GIB = 36.0
 DEFAULT_DENSE_TRUNK_GIB = 9.65
 
 
 def dense_trunk_gib(build: str | None = None, *, vram_gib: float | None = None, backend: str | None = None) -> float:
     """Dense trunk VRAM footprint (GiB) per quant:
-    - IQ2_CH / IQ2_AH: 10.01 GiB BF16, or 4.80 GiB on < 20 GB cards when backend supports Q8_0 dense
-      auto-compression (`cuda`, `metal`, or legacy unspecified backend).
+    - IQ2_CH / IQ2_AH: 10.01 GiB BF16 on >= 36 GiB GPUs, or ~7.10 GiB compressed on < 36 GiB cards across
+      NVIDIA (CUDA), AMD (HIP), Intel (SYCL), and Apple (Metal) (M6 / A3 / I3).
     - Q4_K_M: 7.45 GiB.
     - Generic/unknown build: 9.65 GiB baseline."""
     if not build:
@@ -1123,7 +1264,7 @@ def dense_trunk_gib(build: str | None = None, *, vram_gib: float | None = None, 
     key = str(build).upper()
     if key in ("IQ2_CH", "IQ2_AH"):
         if (vram_gib is not None and float(vram_gib) < DENSE_Q8_AUTO_COMPRESS_VRAM_GIB
-                and backend in (None, "cuda", "metal")):
+                and backend in (None, "cuda", "hip", "sycl", "metal")):
             return DENSE_TRUNK_Q8_COMPRESSED_GIB
         return DENSE_TRUNK_GIB[key]
     return DENSE_TRUNK_GIB.get(key, DEFAULT_DENSE_TRUNK_GIB)
@@ -1233,16 +1374,22 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
         args.append("--mtp")
         if s.draft_tokens is not None:
             args += ["--draft-tokens", str(s.draft_tokens)]
+    else:
+        # F13 (#7376): emit explicit `--draft off` so Metal serve.cpp never auto-discovers a companion DFly file.
+        args += ["--draft", "off"]
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     if parallel > 1:
         args += ["--parallel", str(parallel)]
     exe = str(engine_path(s, src))
     caps = runtime_capabilities(exe)
-    args += session_cache_cli_args(s, "metal", caps)
+    sess_args = session_cache_cli_args(s, "metal", caps)
+    args += sess_args
     env = {k: str(v) for k, v in s.extra.items() if not k.startswith("--")}
+    if session_cache_dir(s) is None and not sess_args:
+        env.setdefault("STRATA_HY4_FLASH_SESSION_DIR", "off")
     if getattr(s, "kv_resident", None) is not None or "--kv-resident" in (getattr(s, "extra", None) or {}):
         print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
-    user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"})
+    user_args = _strip_flags(_extract_user_args(s), {"--kv-resident", "--pool-workers", "--no-resident-experts"})
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash-metal"
@@ -1269,11 +1416,27 @@ _AUTO_TUNED_FLAGS = frozenset({
 })
 
 
+def _no_resident_experts_requested(s) -> bool:
+    if getattr(s, "no_resident_experts", False):
+        return True
+    extra = getattr(s, "extra", None) or {}
+    if "--no-resident-experts" not in extra:
+        return False
+    val = extra["--no-resident-experts"]
+    if val is None or val is True:
+        return True
+    return str(val).strip().lower() not in ("0", "false", "off", "no")
+
+
 def _extract_user_args(s) -> list[str]:
     """Record explicit user CLI/override flags separately from Strata-generated auto-defaults."""
     out: list[str] = []
     for k, v in (getattr(s, "extra", None) or {}).items():
         if str(k).startswith("--"):
+            if str(k) == "--no-resident-experts":
+                if _no_resident_experts_requested(s):
+                    out.append("--no-resident-experts")
+                continue
             out.append(str(k))
             if v is not None and str(v) != "":
                 out.append(str(v))
@@ -1491,7 +1654,11 @@ def config(s, src: Path) -> dict:
         # (or `suffix` / `dfly+suffix`) for both DFly2.0 and DFly2.1 schema v2 GGUF drafters.
         draft_kind = "dfly"
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
-    kv_res = getattr(s, "kv_resident", None)
+    explicit_kv_res = (
+        (getattr(s, "kv_resident", None) is not None and not getattr(s, "_kv_resident_auto", False))
+        or "--kv-resident" in (getattr(s, "extra", None) or {})
+    )
+    kv_res = getattr(s, "kv_resident", None) if explicit_kv_res else None
     if kv_res is None and isinstance(getattr(s, "extra", None), dict) and "--kv-resident" in s.extra:
         try:
             kv_res = int(str(s.extra["--kv-resident"]).strip())
@@ -1501,6 +1668,18 @@ def config(s, src: Path) -> dict:
         if kv_res is not None:
             print("[strata] hy4-flash on Apple Metal uses unified memory and ignores --kv-resident", flush=True)
         kv_res = None
+    # F11: route explicit `--pool-workers N` per backend (AMD HIP -> HY4_CPU_THREADS, NVIDIA CUDA ->
+    # STRATA_HY4_FLASH_CPU_WORKERS, Intel SYCL -> --threads N). Never pass `--threads` to AMD/NVIDIA!
+    pw_args: list[str] = []
+    raw_pw = (getattr(s, "extra", None) or {}).get("--pool-workers")
+    if raw_pw is not None and str(raw_pw).strip().isdigit() and int(str(raw_pw).strip()) > 0:
+        pw_str = str(int(str(raw_pw).strip()))
+        if backend == "hip":
+            env.setdefault("HY4_CPU_THREADS", pw_str)
+        elif backend == "cuda":
+            env.setdefault("STRATA_HY4_FLASH_CPU_WORKERS", pw_str)
+        elif backend == "sycl":
+            pw_args = ["--threads", pw_str]
     kv_choice = s.kv or "fp16"
     kv_args: list[str] = []
     # Pass --kv CLI intent only (never force STRATA_HY4_FLASH_KV="f16" or HY4_KV_Q8="0" in env,
@@ -1511,22 +1690,54 @@ def config(s, src: Path) -> dict:
             env.setdefault("HY4_KV_Q8", "1")
     elif s.kv == "fp16" and "kv_q8" in caps:
         kv_args = ["--kv", "f16" if backend == "cuda" else "fp16"]
+    # Wave 1.1 (P1 / A3 / A7 / I3): Single Source of Truth — omit `--expert-vram` unless the user explicitly
+    # requested a budget so CUDA, AMD HIP (including Strix Halo UMA), and Intel SYCL size from live VRAM.
+    emit_expert_vram = s.expert_vram is not None and not getattr(s, "_expert_vram_auto", False)
+    expert_vram_args = ["--expert-vram", str(s.expert_vram)] if emit_expert_vram else []
+    # Multi-GPU peer args: CUDA uses `--hy4-peer-device 1`, AMD HIP (A14) uses `--gpus 0,1` (main-first local ordinals).
+    peer_args: list[str] = []
+    if s.gpus and len(s.gpus) == 2:
+        if backend == "cuda":
+            peer_args = ["--hy4-peer-device", "1"]
+        elif backend == "hip":
+            peer_args = ["--gpus", "0,1"]
+    # P1: Forward `--no-resident-experts` on CUDA when explicitly requested (e.g. overriding auto split mode).
+    resident_args = (["--resident-experts"] if s.resident_experts else
+                     ["--no-resident-experts"] if backend == "cuda" and _no_resident_experts_requested(s) else [])
+    # F13 (#7376): Emit explicit `--draft off` when drafting is OFF so AMD, Intel, Metal, and CUDA engines
+    # never silently auto-discover a companion DFly file and burn 0.5-1.2 GB VRAM.
+    if s.dfly_model:
+        draft_args = (["--draft", draft_kind, "--draft-model", s.dfly_model] +
+                      (["--draft-max", str(s.draft_tokens)] if s.draft_tokens is not None else []) +
+                      ["--draft-window", str(s.extra.get("--draft-window") or "confidence")])
+    elif mtp:
+        draft_args = ["--mtp", "--draft-tokens", str(s.draft_tokens or 3)]
+    else:
+        draft_args = ["--draft", "off"]
+    sess_args = session_cache_cli_args(s, backend, caps)
+    # F8: Belt-and-suspenders env opt-out when the user explicitly disabled session caching on HIP
+    # (or when an older binary did not advertise the CLI flag).
+    if session_cache_dir(s) is None and (backend == "hip" or not sess_args):
+        env.setdefault("STRATA_HY4_FLASH_SESSION_DIR", "off")
     args = (["--native", str(model)] +
             (["--engram", str(engram)] if engram is not None else []) +
-            ["--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
-             "--expert-vram", str(s.expert_vram)] +
+            ["--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT)] +
+            expert_vram_args +
             kv_args +
             (["--kv-resident", str(int(kv_res))] if kv_res is not None else []) +
-            (["--hy4-peer-device", "1"] if backend == "cuda" and s.gpus and len(s.gpus) == 2 else []) +
+            pw_args +
+            peer_args +
             (["--parallel", str(parallel)] if parallel > 1 else []) +
             vision_args +
-            (["--resident-experts"] if s.resident_experts else []) +
-            (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
-            (["--draft", draft_kind, "--draft-model", s.dfly_model] +
-             (["--draft-max", str(s.draft_tokens)] if s.draft_tokens is not None else []) +
-             ["--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []) +
-            session_cache_cli_args(s, backend, caps))
-    user_args = _strip_flags(_extract_user_args(s), {"--kv-resident"}) if backend == "metal" else _extract_user_args(s)
+            resident_args +
+            draft_args +
+            sess_args)
+    strip_user = {"--pool-workers"}
+    if backend == "metal":
+        strip_user.add("--kv-resident")
+    if backend != "cuda":
+        strip_user.add("--no-resident-experts")
+    user_args = _strip_flags(_extract_user_args(s), strip_user)
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash"

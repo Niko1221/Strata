@@ -103,8 +103,22 @@ def test_explicit_opt_out_disables_ssd_tier_cleanly(tmp_path, monkeypatch, off_t
          mock.patch.object(ec, "detect_backend", return_value=("hip", "test")):
         hy4_flash.defaults(s_hip, amd)
         cfg_hip = hy4_flash.config(s_hip, tmp_path)
-    assert "--conversation-cache-dir" not in cfg_hip["args"]
-    assert "--session-cache-dir" not in cfg_hip["args"]
+    # F8: AMD HIP MUST receive explicit `off` (plus STRATA_HY4_FLASH_SESSION_DIR=off) so
+    # hy4_convcache_3tier.h never falls back to its default SSD folder when the user said OFF!
+    assert cfg_hip["args"][cfg_hip["args"].index("--conversation-cache-dir") + 1] == "off"
+    assert cfg_hip["env"].get("STRATA_HY4_FLASH_SESSION_DIR") == "off"
+
+    # When HIP binary advertises `--session-cache-dir`, emits `--session-cache-dir off` directly
+    hip_exe2 = _make_fake_engine(tmp_path / "strata-hy4-hip-v2", b"backend=hip\0--session-cache-dir\0--conversation-cache-dir\0")
+    s_hip2 = S.LaunchSettings(family="hy4-flash", model="IQ2_CH", model_path=str(m1), pack_path=str(pack),
+                              engine_path=str(hip_exe2), context=8192, expert_vram=8.0,
+                              extra={"--session-cache-dir": off_token})
+    with mock.patch.object(hy4_flash, "mtp_model_layout", return_value=(False, 0)), \
+         mock.patch.object(ec, "detect_backend", return_value=("hip", "test")):
+        hy4_flash.defaults(s_hip2, amd)
+        cfg_hip2 = hy4_flash.config(s_hip2, tmp_path)
+    assert cfg_hip2["args"][cfg_hip2["args"].index("--session-cache-dir") + 1] == "off"
+    assert cfg_hip2["env"].get("STRATA_HY4_FLASH_SESSION_DIR") == "off"
 
 
 def test_legacy_binaries_never_receive_unknown_session_cache_flags(tmp_path, monkeypatch):

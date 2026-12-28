@@ -181,7 +181,9 @@ def session_cache_args(args: list[str], cfg: dict, exe: str | None, backend: str
                        announce: bool = True, environ=None) -> list[str]:
     """Wire default-ON 3-tier session cache CLI flags per backend, guarded by `engine_has_text` so
     older binaries lacking the flag never break. Translates `--session-cache-dir` / `--session-cache-max-gib`
-    cleanly to HIP's `--conversation-cache-dir` / `--conversation-cache-gib` when needed."""
+    cleanly to HIP's `--conversation-cache-dir` / `--conversation-cache-gib` when needed.
+    F8: When explicitly disabled (`off` / `none` / `0` / `false`), ALWAYS pass explicit `off` to AMD HIP
+    (as well as CUDA/SYCL/Metal) so `hy4_convcache_3tier.h` never falls back to its default SSD folder."""
     from serve.server_parts.engines import engine_has_text
 
     has_sess_dir = engine_has_text(exe, b"--session-cache-dir") if exe else None
@@ -200,25 +202,37 @@ def session_cache_args(args: list[str], cfg: dict, exe: str | None, backend: str
         if tok == "--session-cache-dir" and has_val:
             explicit_dir_seen = True
             val = str(args[i + 1])
+            norm_val = "off" if _session_disabled(val) else val
             if backend == "hip" and has_sess_dir is not True:
-                if _session_disabled(val):
-                    pass
-                elif has_conv_dir is True:
+                if has_conv_dir is True:
                     if "--conversation-cache-dir" not in args:
-                        out += ["--conversation-cache-dir", val]
+                        out += ["--conversation-cache-dir", norm_val]
                 elif has_conv_dir is False:
                     dropped.append(tok)
+                    if _session_disabled(val):
+                        cfg.setdefault("env", {}).setdefault("STRATA_HY4_FLASH_SESSION_DIR", "off")
+                else:
+                    out += [tok, norm_val]
             elif has_sess_dir is False:
                 dropped.append(tok)
+                if _session_disabled(val):
+                    cfg.setdefault("env", {}).setdefault("STRATA_HY4_FLASH_SESSION_DIR", "off")
             else:
-                out += [tok, val]
+                out += [tok, norm_val]
             i += 2
             continue
         if tok == "--conversation-cache-dir" and has_val:
             explicit_dir_seen = True
             val = str(args[i + 1])
             if _session_disabled(val):
-                if backend != "hip" and has_sess_dir is True:
+                if backend == "hip":
+                    if has_sess_dir is True:
+                        out += ["--session-cache-dir", "off"]
+                    elif has_conv_dir is not False:
+                        out += ["--conversation-cache-dir", "off"]
+                    else:
+                        cfg.setdefault("env", {}).setdefault("STRATA_HY4_FLASH_SESSION_DIR", "off")
+                elif has_sess_dir is True:
                     out += ["--session-cache-dir", "off"]
             elif has_conv_dir is False:
                 if has_sess_dir is True:
@@ -262,7 +276,13 @@ def session_cache_args(args: list[str], cfg: dict, exe: str | None, backend: str
 
     sdir = resolve_session_cache_dir(cfg, environ=environ)
     if sdir is None:
-        if backend != "hip" and has_sess_dir is True:
+        if backend == "hip":
+            if has_sess_dir is True:
+                out += ["--session-cache-dir", "off"]
+            elif has_conv_dir is True:
+                out += ["--conversation-cache-dir", "off"]
+            cfg.setdefault("env", {}).setdefault("STRATA_HY4_FLASH_SESSION_DIR", "off")
+        elif has_sess_dir is True:
             out += ["--session-cache-dir", "off"]
         return out
 
@@ -276,11 +296,76 @@ def session_cache_args(args: list[str], cfg: dict, exe: str | None, backend: str
     return out
 
 
+def _effective_backend(cfg: dict, exe: str | None = None) -> str:
+    backend = str(cfg.get("backend") or "").strip().lower()
+    if backend in ("cuda", "hip", "sycl", "metal"):
+        return backend
+    target = exe or cfg.get("exe")
+    if target:
+        base = _base(target)
+        if "sycl" in base:
+            return "sycl"
+        if "metal" in base:
+            return "metal"
+        from serve.server_parts.engines import engine_has_text
+        if engine_has_text(str(target), b"backend=hip") is True:
+            return "hip"
+        if engine_has_text(str(target), b"strata-hy4-sycl") is True:
+            return "sycl"
+        if engine_has_text(str(target), b"STRATA_METAL_ARENA_GB") is True:
+            return "metal"
+        if engine_has_text(str(target), b"HY4_FLASH_EXPERT_HOST mode=") is True:
+            return "cuda"
+    return backend
+
+
+def pool_workers_env(cfg: dict, args: list[str] | None = None, exe: str | None = None) -> dict[str, str]:
+    """F11: Translate `--pool-workers N` (or `threads`) into the exact env var read by each Hy4 backend:
+    - AMD HIP (`hy4_graph.hip.h:2214`): `HY4_CPU_THREADS` (NEVER `--threads`, which crashes `hy4_main.hip.cpp`!)
+    - NVIDIA CUDA GGUF (`forward.cu:3681`): `STRATA_HY4_FLASH_CPU_WORKERS`
+    - NVIDIA CUDA legacy `.strata` (`hy4_graph.hip.h:2214`): `HY4_CPU_THREADS`
+    - Intel SYCL (`sy_main.cpp:277`) / Apple Metal: `{}` (SYCL uses `--threads N` CLI flag)."""
+    from strata_control import user_args
+    src_args = list(args) if args is not None else list(cfg.get("args") or [])
+    if args is None:
+        mine = user_args.capture(cfg)
+        if mine:
+            src_args = user_args.merge(src_args, mine)
+    pw_val: str | None = None
+    for flag in ("--pool-workers", "--threads"):
+        for i in range(len(src_args) - 2, -1, -1):
+            if src_args[i] == flag and str(src_args[i + 1]).isdigit() and int(src_args[i + 1]) > 0:
+                pw_val = str(int(src_args[i + 1]))
+                break
+        if pw_val is not None:
+            break
+    if pw_val is None:
+        t = cfg.get("threads")
+        if isinstance(t, int) and not isinstance(t, bool) and t > 0:
+            pw_val = str(t)
+    if pw_val is None:
+        return {}
+    backend = _effective_backend(cfg, exe)
+    is_gguf_cfg = cfg.get("arch") == "hy4-flash"
+    if backend == "hip":
+        return {"HY4_CPU_THREADS": pw_val}
+    if backend == "cuda" or (is_gguf_cfg and backend == ""):
+        return {"STRATA_HY4_FLASH_CPU_WORKERS": pw_val} if is_gguf_cfg else {"HY4_CPU_THREADS": pw_val}
+    return {}
+
+
+def with_pool_workers_env(cfg: dict, env: dict[str, str], exe: str | None = None) -> dict[str, str]:
+    """Populate `env` with backend-exact Hy4 CPU worker env var from `--pool-workers` unless already explicitly set."""
+    for k, v in pool_workers_env(cfg, exe=exe).items():
+        env.setdefault(k, v)
+    return env
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The arguments of a Hy4-Flash start: the config's (setup wrote --native, --engram, --vision, --max-context, ...), the options the person set by hand over them, `--gpus`
     for multi-GPU expert parallelism (Main first, Helpers after, matching child_env's Helper..Main visibility order), the drafter (on by default, when the engine has it) and
     nothing else.  What the engine says it cannot do (`--info`) is left out with one line: no drafter yet, no image reader yet: a start never fails because of them."""
-    from serve.server_parts.engines import gpu_list
+    from serve.server_parts.engines import engine_has_text, gpu_list
     from strata_control import user_args
     args = list(cfg["args"])
     mine = user_args.capture(cfg)
@@ -290,15 +375,22 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     engram = resolve_engram_arg(cfg, args)
     if engram:
         args += ["--engram", engram]
-    # #6497: honor a configured CPU thread limit (`--pool-workers N`) on Hy4 by translating it to `--threads N`.
-    if "--pool-workers" in args:
+    is_gguf_cfg = cfg.get("arch") == "hy4-flash"
+    eff_exe = exe or cfg.get("exe")
+    backend = _effective_backend(cfg, eff_exe)
+    # #6497 / F11: Route `--pool-workers N` per backend so AMD HIP never crashes with `ERR unknown flag --threads`
+    # and NVIDIA CUDA actually honors the cap via `STRATA_HY4_FLASH_CPU_WORKERS` (SYCL accepts `--threads N`).
+    if "--pool-workers" in args or (backend == "hip" and "--threads" in args):
         pw_val = None
         out_args: list[str] = []
         i = 0
         while i < len(args):
-            if args[i] == "--pool-workers":
+            tok = args[i]
+            if tok == "--pool-workers" or (backend == "hip" and tok == "--threads"):
                 if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
-                    pw_val = str(args[i + 1])
+                    cand = str(args[i + 1]).strip()
+                    if cand.isdigit() and int(cand) > 0:
+                        pw_val = str(int(cand))
                     i += 2
                 else:
                     i += 1
@@ -306,29 +398,50 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                 out_args.append(args[i])
                 i += 1
         args = out_args
-        if pw_val and pw_val.isdigit() and int(pw_val) > 0 and "--threads" not in args:
-            args += ["--threads", pw_val]
-    is_gguf_cfg = cfg.get("arch") == "hy4-flash"
-    backend = str(cfg.get("backend") or "").strip().lower()
+        if pw_val:
+            if backend == "hip":
+                cfg.setdefault("env", {}).setdefault("HY4_CPU_THREADS", pw_val)
+            elif backend == "cuda" or (is_gguf_cfg and backend == ""):
+                env_key = "STRATA_HY4_FLASH_CPU_WORKERS" if is_gguf_cfg else "HY4_CPU_THREADS"
+                cfg.setdefault("env", {}).setdefault(env_key, pw_val)
+            elif backend == "metal":
+                pass
+            elif backend == "sycl":
+                if "--threads" not in args:
+                    args += ["--threads", pw_val]
+            else:
+                # Unknown backend (legacy `.strata` test configs without `backend`): check binary capability if readable.
+                has_threads = engine_has_text(str(eff_exe), b"--threads") if eff_exe else None
+                if has_threads is False:
+                    cfg.setdefault("env", {}).setdefault("HY4_CPU_THREADS", pw_val)
+                elif "--threads" not in args:
+                    args += ["--threads", pw_val]
     if is_gguf_cfg and backend in ("cuda", "metal"):
         # Direct GGUF CUDA/Metal strata-hy4 runs carry their own flags (--native, --engram, --pack, --context,
-        # --expert-vram, --vision-shard, --draft-model, --hy4-peer-device, --session-cache-dir); honor --parallel
-        # and strip Flash-Next flags.
+        # --expert-vram, --vision-shard, --draft-model, --hy4-peer-device, --session-cache-dir); honor --parallel,
+        # explicit drafting=off (F13), and strip Flash-Next flags.
         par = cfg.get("parallel")
         if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
             args += ["--parallel", str(par)]
+        if str(cfg.get("drafting") or "").strip().lower() == "off" and "--draft" not in args and "--mtp" not in args:
+            args += ["--draft", "off"]
         args = [a for a in args if a != "--prompt-cache-spread"]
-        return session_cache_args(args, cfg, exe or cfg.get("exe"), backend, announce=announce)
+        return session_cache_args(args, cfg, eff_exe, backend, announce=announce)
     if is_gguf_cfg:
         par = cfg.get("parallel")
         if isinstance(par, int) and not isinstance(par, bool) and par > 1 and "--parallel" not in args:
             args += ["--parallel", str(par)]
-    # child_env exposes Helper..Main in CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES / ZE_AFFINITY_MASK,
-    # so inside the child local device N-1 is Main and local devices 0..N-2 are Helpers.
+        if str(cfg.get("drafting") or "").strip().lower() == "off" and "--draft" not in args and "--mtp" not in args:
+            args += ["--draft", "off"]
+    # child_env exposes Helper..Main in CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES / ZE_AFFINITY_MASK for
+    # legacy `.strata` (`arch="hy4flash"`, Main = N-1), whereas `arch="hy4-flash"` uses Main-first order (Main = 0).
     # strata-hy4 --gpus <csv> takes primary_gpu FIRST and peer_devs after.
     n_gpus = len(gpu_list(cfg))
     if n_gpus >= 2 and "--gpus" not in args:
-        local_order = [str(n_gpus - 1)] + [str(i) for i in range(n_gpus - 1)]
+        if is_gguf_cfg:
+            local_order = [str(i) for i in range(n_gpus)]
+        else:
+            local_order = [str(n_gpus - 1)] + [str(i) for i in range(n_gpus - 1)]
         args += ["--gpus", ",".join(local_order)]
     if n_gpus >= 2 and "--layer-split" not in args and cfg.get("layer_split"):
         args += ["--layer-split", str(cfg["layer_split"])]

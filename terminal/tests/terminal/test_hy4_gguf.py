@@ -139,6 +139,13 @@ class Data(unittest.TestCase):
         self.assertEqual(hy4_gguf.recommend(192, 32), "Q4_K_M")
         self.assertEqual(hy4_gguf.recommend(128, 32), "Q4_K_M")
         self.assertEqual(hy4_gguf.recommend(96, None, unified=True), "IQ2_AH")
+        # X2: 128 GB unified Macs prefer resident IQ2_AH / GSQ-RCO-Q2_K_XL over non-resident Q4_K_M
+        self.assertEqual(hy4_gguf.recommend(128, None, unified=True), "IQ2_AH")
+        self.assertEqual(hy4_gguf.recommend(192, None, unified=True), "Q4_K_M")
+        self.assertEqual(hy4_gguf.recommend_v4(128, None, unified=True)["build"], "GSQ-RCO-Q2_K_XL")
+        self.assertEqual(hy4_gguf.recommend_v4(192, None, unified=True)["build"], "Q4_K_M")
+        mac128_q4 = hy4_gguf.fit_words("Q4_K_M", 128, unified=True)
+        self.assertEqual((mac128_q4["level"], mac128_q4["suggest"]), ("tight", "IQ2_AH"))
         self.assertEqual(hy4_gguf.recommend(64, 16), "IQ2_CH")
 
     def test_local_files_need_the_exact_size_and_no_part_file(self):

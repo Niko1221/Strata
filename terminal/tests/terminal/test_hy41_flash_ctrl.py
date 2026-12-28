@@ -404,7 +404,10 @@ class FourVendorAndSwaFitTests(unittest.TestCase):
         self.assertEqual(hy4_gguf.recommend(96, 24), "IQ2_AH")
         self.assertEqual(hy4_gguf.recommend(128, 32), "Q4_K_M")
         self.assertEqual(hy4_gguf.recommend(192, 96), "Q4_K_M")
-        self.assertEqual(hy4_gguf.recommend(128, None, unified=True), "Q4_K_M")
+        # X2: On 128 GB unified Macs, IQ2_AH stays 100% resident (~25.8 tok/s) whereas Q4_K_M streams (~8.1 tok/s);
+        # Q4_K_M is recommended for unified memory starting at >= 160 GB (192 GB / 256 GB Macs).
+        self.assertEqual(hy4_gguf.recommend(128, None, unified=True), "IQ2_AH")
+        self.assertEqual(hy4_gguf.recommend(192, None, unified=True), "Q4_K_M")
 
     def test_vision_mode_defaults_and_dfly21_wiring(self):
         self.assertEqual(hy4_gguf.default_vision_mode(12.0, unified=False), "cpu")
@@ -604,20 +607,23 @@ class Report4BugsRegressionTests(unittest.TestCase):
             self.assertEqual(len(seen_fps), 3)
 
     def test_bug4_per_quant_dense_vram_reserve_and_explicit_draft_off(self):
-        # IQ2_CH / IQ2_AH: 10.01 GiB BF16 on >= 20 GB GPUs, 4.80 GiB Q8_0 auto-compressed on < 20 GB GPUs
-        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=24.0), 10.01, places=2)
-        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_AH", vram_gib=32.0), 10.01, places=2)
-        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0), 4.80, places=2)
-        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_AH", vram_gib=16.0), 4.80, places=2)
+        # M6 / A3 / I3: IQ2_CH / IQ2_AH compress to ~7.10 GiB on < 36 GiB GPUs (12/16/24/32 GB)
+        # across CUDA, HIP, SYCL, and Metal, and stay 10.01 GiB BF16 on >= 36 GiB GPUs (48/96 GB).
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=48.0), 10.01, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_AH", vram_gib=96.0), 10.01, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=24.0), 7.10, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_AH", vram_gib=32.0), 7.10, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_CH", vram_gib=12.0), 7.10, places=2)
+        self.assertAlmostEqual(hy4_flash.dense_trunk_gib("IQ2_AH", vram_gib=16.0), 7.10, places=2)
         # Q4_K_M: 7.45 GiB quantized dense trunk
         self.assertAlmostEqual(hy4_flash.dense_trunk_gib("Q4_K_M", vram_gib=32.0), 7.45, places=2)
         self.assertAlmostEqual(hy4_flash.dense_trunk_gib("Q4_K_M", vram_gib=16.0), 7.45, places=2)
         # trunk_reserve_gib reflects the per-quant dense reserve difference
-        r_iq2_16 = hy4_flash.trunk_reserve_gib(131072, "int8", build="IQ2_CH", vram_gib=16.0)
         r_iq2_24 = hy4_flash.trunk_reserve_gib(131072, "int8", build="IQ2_CH", vram_gib=24.0)
-        r_q4_24 = hy4_flash.trunk_reserve_gib(131072, "int8", build="Q4_K_M", vram_gib=24.0)
-        self.assertAlmostEqual(r_iq2_24 - r_iq2_16, 10.01 - 4.80, places=2)
-        self.assertAlmostEqual(r_iq2_24 - r_q4_24, 10.01 - 7.45, places=2)
+        r_iq2_48 = hy4_flash.trunk_reserve_gib(131072, "int8", build="IQ2_CH", vram_gib=48.0)
+        r_q4_48 = hy4_flash.trunk_reserve_gib(131072, "int8", build="Q4_K_M", vram_gib=48.0)
+        self.assertAlmostEqual(r_iq2_48 - r_iq2_24, 10.01 - 7.10, places=2)
+        self.assertAlmostEqual(r_iq2_48 - r_q4_48, 10.01 - 7.45, places=2)
 
         # hy4_kind: explicit --draft off when drafting is disabled on a drafter-capable engine
         have_dfly21 = {"arch": "hy4flash", "drafter": "dfly2.1", "images": "1"}
@@ -780,19 +786,24 @@ class Plan2P0AndQuickWinsTests(unittest.TestCase):
         self.assertTrue(hy4_flash.mtp_worth_enabling(15.6, 10.5, build="Q4_K_M"))
         self.assertTrue(hy4_flash.mtp_worth_enabling(31.6, 26.5, build="Q4_K_M"))
 
-        # C3: prompt loan activates on ordinary 16/24/32 GB discrete NVIDIA cards (not just 48 GB RTX 4090)
+        # F4 + C3: prompt loan defaults OFF (matching CUDA forward.cu:559 STRATA_HY4_FLASH_PREFILL_BORROW=0)
+        # and activates on ordinary 16/24/32 GB discrete NVIDIA cards ONLY when explicitly opted in.
         for name, gb, avail, mtp, want_chunk in (
             ("NVIDIA GeForce RTX 4060 Ti", 16, 15.4, "off", 1024),
             ("NVIDIA GeForce RTX 3090", 24, 23.4, "off", 2048),
             ("NVIDIA GeForce RTX 5090", 32, 31.4, "on", 2048),
         ):
             card = {"index": 0, "vendor": "nvidia", "name": name, "vram_gb": gb, "usable": True}
-            s = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], expert_vram=10.0)
+            s_def = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], expert_vram=10.0)
+            self.assertIsNone(hy4_flash.prefill_loan_profile(s_def, card, avail), name)
+            s = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], expert_vram=10.0,
+                                 extra={"STRATA_HY4_FLASH_PREFILL_BORROW": "1"})
             prof = hy4_flash.prefill_loan_profile(s, card, avail)
             self.assertIsNotNone(prof, name)
             self.assertEqual(prof[0], want_chunk, name)
             # Disabled on split/exclusive GPU storage (--resident-experts) and UMA
-            s_res = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], expert_vram=10.0, resident_experts=True)
+            s_res = S.LaunchSettings(family="hy4-flash", mtp=mtp, gpus=[0], expert_vram=10.0, resident_experts=True,
+                                     extra={"STRATA_HY4_FLASH_PREFILL_BORROW": "1"})
             self.assertIsNone(hy4_flash.prefill_loan_profile(s_res, card, avail))
             self.assertIsNone(hy4_flash.prefill_loan_profile(s, {**card, "uma": True}, avail))
 
