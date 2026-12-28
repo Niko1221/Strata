@@ -10,10 +10,15 @@ When the server has a vision encoder, tool images enter its existing image prepa
 
 Search and image generation are supplied by configured MCP servers. Strata does not bundle a paid search provider or a ComfyUI installation. Machine-specific adapters and lifecycle hooks are not included in this change.
 
+## A picture a tool left as base64 in its text
+
+A client that runs the MCP server itself (Chatbox, and the other clients built on the AI SDK) does not send the picture as an image part: for a chat-completions upstream the SDK JSON-stringifies a `content` tool output, so the base64 lands inside the tool message. Strata's tokenizer is byte-level, so a 2.2 MB photo is 3,117,060 characters and the same number of prompt tokens, re-paid on every turn because clients resend the whole history - one live conversation carrying one resized picture's base64 measured 144,795 prompt tokens - and a request that size fails before it reaches the model. `Service._lift_pictures_from_tool_text` takes such a picture out of the tool's text and hands it to the picture encoder, leaving the line `[image (image/png, 1,508 bytes)]` where the base64 was so the model still knows what it is looking at. Only a tool's own text is read this way (a user who writes base64 into a message means the characters, and a client that can send an image part already does), a run of base64 is recognised by the picture's magic number rather than by any label a client sends, and the caps are the two numbers above: `MAX_RESULT_IMAGES` pictures per result and `MAX_IMAGE_CHARS` base64 characters each - the same constants the caching path reads, so the two paths cannot drift apart. A run past the size cap is named in the text without ever being decoded, and a picture that is accepted is decoded once per request and reused by both picture passes. `"image_results": false` above keeps the picture from the model and leaves the naming line: it never puts the base64 back into the context. The check runs on every request, because clients resend the whole history every turn.
+
+## Validation without a GPU
 ## Validation without a GPU
 
 ```powershell
-python -m unittest serve.test_mcp serve.test_mcp_media
+python -m unittest serve.test_mcp serve.test_mcp_media serve.test_tool_text_images
 node --check terminal/serve/web/app.js
 git diff --check
 ```
