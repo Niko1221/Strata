@@ -301,44 +301,70 @@ for _key, _per_sm in _INT3_ALLOWED.items():
         _old = _merged.get(_sm, (0, 0))
         _merged[_sm] = (max(_stack, _old[0]), max(_local, _old[1]))
 
-# Jetson AGX Thor (sm_110, #4559): the 0.2.10 aarch64 engine package carries sm_110 machine code next to the Spark's sm_121, and
-# sm_110 had never been measured.  Measured on one Jetson AGX Thor (CUDA 13.0.48, L4T R38.2.2, driver 580.00) with
-# `check_cuda_spills.py --list` over the libraries of ffa80d73 built two ways: the test shape (-DSTRATA_BUILD_TESTS=ON,
-# ARCHS 110) and the release shape (spark/build_engine.sh ARCHS="121;110"), cuobjdump 13.0; merged by max, never lowered.
-# Same reading as every entry above: a stack frame here is ptxas spilling under the launch bounds, not a kernel keeping an
-# array on purpose; the Thor's numbers sit at or under the Spark's sm_121 ones except expdec_down (152 over 136) and
-# native_mmvq_il_pf (1304 under 1456).  The strata::dsv41k kernels spill too (sampler_kernel 1024) but no gate reads that library.
+# Jetson AGX Thor (sm_110, #4559): the arm64 CUDA package carries sm_110 machine code next to the Spark's sm_121, and sm_110
+# had never been measured.  Merged from two cuobjdump 13.0 measurements on one Jetson AGX Thor (CUDA 13.0.48, L4T R38.2.2,
+# driver 580.00), each taken as `--list` over the libraries of its tree built two ways - the test shape (-DSTRATA_BUILD_TESTS=ON,
+# ARCHS 110) and the release shape (spark/build_engine.sh ARCHS="121;110"): the 0.2.15-era tree ffa80d73 and the 0.1.96 engine
+# of 0.2.44 (head 464a7bde8).  Merged per key by max, never lowered; keys are this tool's own kernel_key form.  Same reading
+# as every entry above: a stack frame here is ptxas spilling under the launch bounds, not a kernel keeping an array on purpose.
+# With this table the fat 0.1.96 build is clean on sm_110 (0 violations); the remaining ones it reports are sm_121's own
+# (upstream's _INT3_ALLOWED predates several kernel additions and this PR does not touch it).
 _SM110_ALLOWED = {
+    "strata::kernels::dense_i8_tc_q8_exact_swiz_kernel": {"sm_110": (56, 0)},
+    "strata::kernels::native_down_lds_kernel": {"sm_110": (8, 0)},
     "strata::kernels::native_gu_amd_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::native_gu_fused_kernel": {"sm_110": (392, 0)},
     "strata::kernels::native_gu_lds_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::sm60_attn::attn_split_q8_sm60_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_110": (16, 0)},
+    "strata::kernels::{anonymous}::attn_chunk_rows_pre75_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::{anonymous}::attn_chunk_slots_pre75_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::{anonymous}::block_scores_dx_kernel": {"sm_110": (16, 0)},
+    "strata::kernels::{anonymous}::block_scores_multi_paged_kernel": {"sm_110": (64, 0)},
     "strata::kernels::{anonymous}::block_scores_rows_kernel": {"sm_110": (8, 0)},
     "strata::kernels::{anonymous}::block_scores_simt_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::{anonymous}::block_scores_slot_groups_multi_paged_kernel": {"sm_110": (64, 0)},
+    "strata::kernels::{anonymous}::block_scores_slot_groups_rows_paged_kernel": {"sm_110": (64, 0)},
+    "strata::kernels::{anonymous}::block_scores_tc_v2_fp16x3_kernel": {"sm_110": (8, 0)},
     "strata::kernels::{anonymous}::block_topk_reg_kernel": {"sm_110": (88, 0)},
+    "strata::kernels::{anonymous}::copy_groups_kernel": {"sm_110": (88, 0)},
     "strata::kernels::{anonymous}::copy_kernel": {"sm_110": (88, 0)},
+    "strata::kernels::{anonymous}::dense_q8_0_tc_prefill_sm80_kernel": {"sm_110": (8, 0)},
     "strata::kernels::{anonymous}::dequant_gu_kernel": {"sm_110": (32, 0)},
     "strata::kernels::{anonymous}::dequant_kernel": {"sm_110": (128, 0)},
+    "strata::kernels::{anonymous}::df2_head_top16_merge_kernel": {"sm_110": (64, 0)},
     "strata::kernels::{anonymous}::expdec_down_kernel": {"sm_110": (152, 0)},
     "strata::kernels::{anonymous}::expdec_gu_kernel": {"sm_110": (96, 0)},
+    "strata::kernels::{anonymous}::gather_rope_sparse_kv_kernel": {"sm_110": (168, 0)},
     "strata::kernels::{anonymous}::gdn_step_commit_kernel": {"sm_110": (8, 0)},
     "strata::kernels::{anonymous}::gdn_step_norm_multi_kernel": {"sm_110": (8, 0)},
     "strata::kernels::{anonymous}::gemm4_rows_kernel": {"sm_110": (8, 0)},
     "strata::kernels::{anonymous}::gemm8_kernel": {"sm_110": (32, 0)},
     "strata::kernels::{anonymous}::gemm_iq_f16_grouped_kernel": {"sm_110": (32, 0)},
     "strata::kernels::{anonymous}::gemm_rows_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::{anonymous}::gr_up_q8_split_v2_kernel": {"sm_110": (16, 0)},
     "strata::kernels::{anonymous}::gr_up_v3_kernel": {"sm_110": (8, 0)},
-    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_110": (48, 0)},
+    "strata::kernels::{anonymous}::gr_wide_exact_down_kernel": {"sm_110": (56, 0)},
+    "strata::kernels::{anonymous}::gr_wide_exact_down_xn_kernel": {"sm_110": (64, 0)},
+    "strata::kernels::{anonymous}::k_qsa_ward_cluster_window": {"sm_110": (512, 0)},
+    "strata::kernels::{anonymous}::mla_fast_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::{anonymous}::mla_generic_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::{anonymous}::mla_tc_kernel": {"sm_110": (64, 0)},
+    "strata::kernels::{anonymous}::native_down_multi_kernel": {"sm_110": (64, 0)},
     "strata::kernels::{anonymous}::native_gu_kernel": {"sm_110": (8, 0)},
     "strata::kernels::{anonymous}::native_gu_multi_kernel": {"sm_110": (96, 0)},
-    "strata::kernels::{anonymous}::native_gu_swiglu_kernel": {"sm_110": (64, 0)},
+    "strata::kernels::{anonymous}::native_gu_swiglu_kernel": {"sm_110": (72, 0)},
     "strata::kernels::{anonymous}::native_mmvq_il_kernel": {"sm_110": (24, 0)},
     "strata::kernels::{anonymous}::native_mmvq_il_pf_kernel": {"sm_110": (1304, 0)},
     "strata::kernels::{anonymous}::pair_kernel": {"sm_110": (16, 0)},
-    "strata::kernels::{anonymous}::prompt_attn_i8v3_kernel": {"sm_110": (16, 0)},
+    "strata::kernels::{anonymous}::prompt_attn_i8v3_kernel": {"sm_110": (24, 0)},
     "strata::kernels::{anonymous}::rope_table_inv_kernel": {"sm_110": (32, 0)},
     "strata::kernels::{anonymous}::rope_table_kernel": {"sm_110": (32, 0)},
     "strata::kernels::{anonymous}::s26_down_l_kernel": {"sm_110": (16, 0)},
     "strata::kernels::{anonymous}::s26_gu_l_kernel": {"sm_110": (32, 0)},
     "strata::kernels::{anonymous}::s27_gu_kernel": {"sm_110": (32, 0)},
+    "strata::kernels::{anonymous}::sm86_down_iq4nl_clean_kernel": {"sm_110": (8, 0)},
+    "strata::kernels::{anonymous}::tp_check_v2_kernel": {"sm_110": (8, 0)},
     "strata::prefill::fused::{anonymous}::native_kernel": {"sm_110": (16, 0)},
     "strata::prefill::{anonymous}::gdn_conv_w_kernel": {"sm_110": (8, 0)},
     "strata::prefill::{anonymous}::rms_rope_rows_kernel": {"sm_110": (32, 0)},
