@@ -52,6 +52,53 @@ function reconcileQwen4(request, plan) {
   }
 }
 
+/**
+ * Measure bytes already sitting on disk for this transfer (partial `.part` files and already-downloaded shards)
+ * so resuming an interrupted download never fails with a false "Not enough storage" error (#12131).
+ */
+export function existingResumeBytes(folder, plan) {
+  if (!folder || !existsSync(folder)) return 0;
+  let bytes = 0;
+  const seen = new Set();
+  const addFile = (fullPath, maxBytes = Infinity) => {
+    const key = resolve(fullPath);
+    if (seen.has(key)) return;
+    seen.add(key);
+    const st = statSync(key, { throwIfNoEntry: false });
+    if (st?.isFile() && st.size > 0) {
+      bytes += Number.isFinite(maxBytes) && maxBytes > 0 ? Math.min(st.size, maxBytes) : st.size;
+    }
+  };
+  if (Array.isArray(plan.install_names)) {
+    for (const name of plan.install_names) {
+      if (typeof name !== 'string' || !name.trim() || /[\\/\r\n\0]/.test(name)) continue;
+      // Partial downloads always reclaim/resume in-place on the target drive.
+      addFile(join(folder, name + '.part'));
+      // When Control did not report download_left_gb separately (legacy or full-size plan), credit complete files too.
+      if (plan.download_left_gb == null && !plan.qwen4_backend && !plan.ple) {
+        addFile(join(folder, name));
+      }
+    }
+  }
+  if (Array.isArray(plan.files)) {
+    for (const item of plan.files) {
+      const expected = Number(item?.bytes ?? item?.size);
+      const maxBytes = Number.isFinite(expected) && expected > 0 ? expected : Infinity;
+      const full = typeof item?.path === 'string' && validPath(item.path)
+        ? item.path
+        : typeof item?.name === 'string' && item.name.trim() && !/[\\/\r\n\0]/.test(item.name)
+          ? join(folder, item.name)
+          : null;
+      if (!full) continue;
+      addFile(full + '.part', maxBytes);
+      if (plan.download_left_gb == null) {
+        addFile(full, maxBytes);
+      }
+    }
+  }
+  return bytes;
+}
+
 /** Re-run with the same request immediately before installation. Only facts
  * the user approved go into the key. Free space is checked separately. */
 export function installReview(request, result, { pickedFolder, freeOn }) {
@@ -60,7 +107,7 @@ export function installReview(request, result, { pickedFolder, freeOn }) {
   if ((plan.family && plan.family !== request.family) || (plan.model && plan.model !== request.model)) throw new Error(changed);
   const qwen4 = isQwen4Family(request.family);
   if (qwen4) reconcileQwen4(request, plan);
-  const amount = plan.files_complete === true ? 0 : plan.download_left_gb ?? plan.download_gb;
+  let amount = plan.files_complete === true ? 0 : plan.download_left_gb ?? plan.download_gb;
   const draft = result.drafting?.needed ? result.drafting.gb : 0;
   if (!known(amount) || !known(draft) || (result.drafting?.needed && !draft)) throw new Error(badSize);
   const data = plan.data_folder || request.data_dir;
@@ -81,6 +128,16 @@ export function installReview(request, result, { pickedFolder, freeOn }) {
     const rel = relative(root, target.path);
     if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) ||
         (data && destination(data).path !== root)) throw new Error(moved);
+  }
+  // Account for already-downloaded shards and `.part` files sitting on disk when resuming (#12131).
+  const resumedBytes = amount > 0 && target ? existingResumeBytes(target.path, plan) : 0;
+  const resumedGb = Math.min(amount, resumedBytes / 1e9);
+  if (resumedGb > 0) {
+    const roundGb = v => Math.max(0, Math.round(v * 10000) / 10000);
+    amount = roundGb(amount - resumedGb);
+    plan.download_left_gb = amount;
+    if (known(plan.disk_needed_gb)) plan.disk_needed_gb = Math.max(amount, roundGb(plan.disk_needed_gb - resumedGb));
+    if (known(plan.disk_required_gb)) plan.disk_required_gb = Math.max(amount, roundGb(plan.disk_required_gb - resumedGb));
   }
   const storage=plan.storage;
   const separate=storage?.separate===true;
@@ -109,6 +166,11 @@ export function installReview(request, result, { pickedFolder, freeOn }) {
   const reportedFree = canUseReported && known(plan.disk_free_gb) ? plan.disk_free_gb * 1e9 : null;
   const freeBytes = known(local) ? Math.min(local, reportedFree ?? local) : reportedFree;
   if (!canUseReported) plan.disk_free_gb = known(freeBytes) ? freeBytes / 1e9 : null;
+  // Clear a false disk_short from an older planner when resumed files on disk mean the remaining transfer fits (#12131).
+  if (resumedGb > 0 && plan.disk_short && !separate && known(freeBytes)) {
+    const neededWithDraft = required + (result.drafting?.needed ? draft : 0);
+    if (neededWithDraft * 1e9 <= freeBytes) plan.disk_short = null;
+  }
   // Two revisions of a tier can share the same filename. Reading metadata
   // avoids hashing multi-GB weights here. Setup verifies their hashes.
   const revisions = qwen4 && target && plan.install_names?.map(name => {

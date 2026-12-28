@@ -306,11 +306,36 @@ fn control_dir(res: &Path) -> Option<PathBuf> {
     }
 }
 
+/// File name of the bundled benchmark card renderer helper.
+const CARDS_EXE: &str = if cfg!(windows) { "strata-cards.exe" } else { "strata-cards" };
+
+/// Locate the offline benchmark card renderer (`strata-cards`) from bundled resources, next to this
+/// executable, or in a development checkout (`app/cards/target/release`).
+fn cards_binary(res: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![
+        res.join("cards").join(CARDS_EXE),
+        res.join(CARDS_EXE),
+        res.join("..").join("..").join("cards").join("target").join("release").join(CARDS_EXE),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(CARDS_EXE));
+            candidates.push(dir.join("cards").join(CARDS_EXE));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// What every host start gets, packaged or self-test: acquiring is forbidden, Control is where the bundle put it.
 fn apply_runtime_policy(cmd: &mut Command, res: &Path) {
     cmd.env("STRATA_NO_ACQUIRE", "1");
     if let Some(dir) = control_dir(res) {
         cmd.env("STRATA_CONTROL_DIR", dir);
+    }
+    if std::env::var_os("STRATA_CARDS_BIN").is_none() {
+        if let Some(bin) = cards_binary(res) {
+            cmd.env("STRATA_CARDS_BIN", bin);
+        }
     }
 }
 

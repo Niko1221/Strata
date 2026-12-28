@@ -6,10 +6,11 @@ import { api } from '../lib/client';
 import type { MonitorSnapshot } from '../lib/snapshot';
 import { diagnosticsText, snapshotCard, type SnapshotOptions } from '../lib/snapshot-card';
 import { asDataURL, saveSnapshot } from '../lib/snapshot-output';
+import { shareImageToSocial } from '../lib/social-share';
 import { Btn, Dialog, Icon, Seg } from './ui';
 
 type Card = ReturnType<typeof snapshotCard>;
-type Action = 'summary' | 'image' | 'save';
+type Action = 'summary' | 'save' | 'x' | 'reddit';
 
 function usePreview(card: Card, enabled: boolean) {
     const [image, setImage] = useState<{ card: Card; url?: string; blob?: Blob }>();
@@ -44,11 +45,11 @@ function SnapshotSheet({ snapshot: s, onClose }: { snapshot: MonitorSnapshot; on
     const [busy, setBusy] = useState<Action>();
     const [copied, setCopied] = useState<Action>();
     const [notice, setNotice] = useState('');
+    const [confirmed, setConfirmed] = useState(false);
     const [manualCopy, setManualCopy] = useState(false);
     const [browserSave, setBrowserSave] = useState(false);
     const [closing, setClosing] = useState(false);
     const [zoom, setZoom] = useState(false);
-    const [drafts, setDrafts] = useState(false);
     const active = useRef(true);
     useEffect(() => {
         active.current = true;
@@ -66,6 +67,7 @@ function SnapshotSheet({ snapshot: s, onClose }: { snapshot: MonitorSnapshot; on
     const update = (key: keyof SnapshotOptions, value: boolean) => {
         setOptions({ ...options, [key]: value });
         setNotice('');
+        setConfirmed(false);
         setCopied(undefined);
         setManualCopy(false);
         setZoom(false);
@@ -76,10 +78,22 @@ function SnapshotSheet({ snapshot: s, onClose }: { snapshot: MonitorSnapshot; on
             onChange={event => update(key, event.target.checked)}/>{label}</label>
     );
 
+    const saveImageFile = async (blob: Blob) => {
+        const desktop = !s.diagnostics && !browserSave && '__TAURI_INTERNALS__' in window;
+        const date = new Date(s.capturedAt).toISOString().slice(0, 10);
+        const filename = 'Strata-Monitor-' + date + (s.diagnostics ? '.txt' : '.png');
+        return saveSnapshot(blob, filename, () => active.current, desktop ? async file => {
+            const data = await asDataURL(file);
+            if (!active.current) return { cancelled: true };
+            return api.post('/api/monitor/snapshot', { data, filename });
+        } : undefined);
+    };
+
     async function perform(action: Action) {
         if (busy) return;
         setBusy(action);
         setNotice('');
+        setConfirmed(false);
         setCopied(undefined);
         setManualCopy(false);
         const desktop = !s.diagnostics && !browserSave && '__TAURI_INTERNALS__' in window;
@@ -87,31 +101,50 @@ function SnapshotSheet({ snapshot: s, onClose }: { snapshot: MonitorSnapshot; on
             if (action === 'save') {
                 const blob = s.diagnostics ? new Blob([text], { type: 'text/plain;charset=utf-8' }) : image?.blob;
                 if (!blob) return;
-                const date = new Date(s.capturedAt).toISOString().slice(0, 10);
-                const result = await saveSnapshot(blob, 'Strata-Monitor-' + date + (s.diagnostics ? '.txt' : '.png'),
-                    () => active.current, desktop ? async file => {
-                        const data = await asDataURL(file);
-                        if (!active.current) return { cancelled: true };
-                        return api.post('/api/monitor/snapshot', { data });
-                    } : undefined);
-                if (result && active.current) setNotice('saved' in result ? tr('Saved {0}', [result.name]) : tr('Download started'));
+                const result = await saveImageFile(blob);
+                if (result && active.current) {
+                    setNotice('saved' in result ? tr('Saved {0}', [result.name]) : tr('Download started'));
+                    setConfirmed(true);
+                }
                 return;
             }
             if (action === 'summary') {
                 if (!await writeClipboardText(text)) throw new Error('Clipboard unavailable');
-            } else if (image?.blob) await navigator.clipboard.write([new ClipboardItem({ 'image/png': image.blob })]);
-            else return;
+                if (active.current) {
+                    setNotice(tr('Text copied'));
+                    setCopied('summary');
+                    setConfirmed(true);
+                }
+                return;
+            }
+            if (!image?.blob) return;
+            const shareText = [
+                'Strata · ' + card.title,
+                card.subtitle,
+                card.value !== '—' ? (card.value + ' ' + card.unit).trim() : '',
+                'stratamoe.com',
+            ].filter(Boolean).join(' · ');
+            const shared = await shareImageToSocial({
+                target: action,
+                blob: image.blob,
+                text: shareText,
+                title: 'Strata · ' + card.title + (card.value !== '—' ? ' (' + (card.value + ' ' + card.unit).trim() + ')' : ''),
+                saveFallback: async () => {
+                    const result = await saveImageFile(image.blob!);
+                    return !!result;
+                },
+            });
             if (active.current) {
-                setNotice(action === 'summary' ? tr('Text copied') : tr('Image copied'));
-                setCopied(action);
+                setNotice(shared.notice);
+                setConfirmed(shared.copied || shared.saved);
+                if (shared.copied) setCopied(action);
             }
         } catch {
             if (!active.current) return;
             if (action === 'summary') {
                 setManualCopy(true);
                 setNotice(tr('Select the text and copy it manually.'));
-            } else if (action === 'image') setNotice(tr('Image copy unavailable. Choose Save PNG instead.'));
-            else {
+            } else {
                 if (desktop) setBrowserSave(true);
                 setNotice(desktop ? tr('Could not save the image. Try downloading it instead.') : tr('Download failed. Try again.'));
             }
@@ -125,13 +158,22 @@ function SnapshotSheet({ snapshot: s, onClose }: { snapshot: MonitorSnapshot; on
         headerActions={s.last && s.current && <Seg value={options.last ? 'last' : 'now'} ariaLabel={tr('Snapshot source')}
             onChange={value => update('last', value === 'last')}
             options={[{ value: 'now', label: tr('At capture'), disabled: !!busy }, { value: 'last', label: tr('Last reply'), disabled: !!busy }]}/>}
-        actions={<>
+        actions={s.diagnostics ? <>
             <Btn icon={copied === 'summary' ? 'check' : 'copy'} disabled={!!busy} onClick={() => perform('summary')}>
-                {s.diagnostics ? tr('Copy text') : tr('Copy summary')}
+                {tr('Copy text')}
             </Btn>
-            {!s.diagnostics && <Btn icon={copied === 'image' ? 'check' : 'image'} disabled={!image?.blob || !!busy} onClick={() => perform('image')}>{tr('Copy image')}</Btn>}
-            <Btn icon="download" variant="primary" disabled={(!s.diagnostics && !image?.blob) || !!busy} onClick={() => perform('save')}>
-                {busy === 'save' ? tr('Saving…') : s.diagnostics ? tr('Save text') : browserSave ? tr('Download PNG') : tr('Save PNG')}
+            <Btn icon="download" variant="primary" disabled={!!busy} onClick={() => perform('save')}>
+                {busy === 'save' ? tr('Saving…') : tr('Save text')}
+            </Btn>
+        </> : <>
+            <Btn icon="download" variant="primary" disabled={!image?.blob || !!busy} onClick={() => perform('save')}>
+                {busy === 'save' ? tr('Saving…') : tr('Save Image')}
+            </Btn>
+            <Btn icon={copied === 'x' ? 'check' : 'social-x'} disabled={!image?.blob || !!busy} onClick={() => perform('x')}>
+                {tr('Share to X')}
+            </Btn>
+            <Btn icon={copied === 'reddit' ? 'check' : 'reddit'} disabled={!image?.blob || !!busy} onClick={() => perform('reddit')}>
+                {tr('Share to Reddit')}
             </Btn>
         </>}>
         {!s.diagnostics && <div className="snapshot-preview" aria-busy={!image}>
@@ -153,17 +195,12 @@ function SnapshotSheet({ snapshot: s, onClose }: { snapshot: MonitorSnapshot; on
         </div>
         {(s.diagnostics || manualCopy) && <pre tabIndex={0} className="monitor-share-text">{text}</pre>}
         <div className="monitor-share-feedback small">
-            <span className="muted" role="status">{notice || (s.diagnostics
-                ? tr('Only the text shown above will be exported.')
-                : tr('Only the details above are included. Nothing is posted.'))}</span>
-            {!s.diagnostics && <Btn variant="ghost" size="sm" icon="link" active={drafts} aria-expanded={drafts}
-                onClick={() => setDrafts(!drafts)}>{tr('Open draft')}</Btn>}
+            <span className={confirmed ? 'monitor-share-notice monitor-share-notice--confirmed' : 'muted'} role="status">
+                {confirmed && <Icon name="check" size={15}/>}
+                {notice || (s.diagnostics
+                    ? tr('Only the text shown above will be exported.')
+                    : tr('Only the details above are included. Nothing is posted.'))}
+            </span>
         </div>
-        {drafts && <div className="monitor-share-drafts small">
-            <span>{tr('This opens a draft with the summary. Attach the image manually.')}</span>
-            <a href={'https://x.com/intent/post?text=' + encodeURIComponent(text)} target="_blank" rel="noreferrer">{tr('Open X draft')} <Icon name="link" size={14}/></a>
-            <a href={'https://www.reddit.com/submit?selftext=true&title=' + encodeURIComponent('Strata · ' + card.title) + '&text=' + encodeURIComponent(text)}
-                target="_blank" rel="noreferrer">{tr('Open Reddit draft')} <Icon name="link" size={14}/></a>
-        </div>}
     </Dialog>;
 }

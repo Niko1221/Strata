@@ -119,10 +119,29 @@ export function sourceServerEnvironment(env = process.env) {
   return next;
 }
 
+/** Read saved download-source.json beside app-settings.json (supports auto, huggingface, modelscope, hf-mirror and optional custom update_feed). */
+export function readDownloadSourceConfig({ env = process.env, components = componentsDirectory({ env }) } = {}) {
+  try {
+    const settingsFile = env.STRATA_SETTINGS_FILE || (components ? join(dirname(components), 'app-settings.json') : null);
+    if (!settingsFile) return { source: 'auto', updateFeed: null };
+    const file = join(dirname(settingsFile), 'download-source.json');
+    if (!existsSync(file)) return { source: 'auto', updateFeed: null };
+    const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    const saved = String(raw?.download_source ?? '').trim().toLowerCase();
+    const source = ['auto', 'huggingface', 'modelscope', 'hf-mirror'].includes(saved) ? saved : 'auto';
+    const feedRaw = typeof raw?.update_feed === 'string' ? raw.update_feed.trim() : '';
+    const updateFeed = /^https?:\/\/[^\s\u0000-\u001f]+$/i.test(feedRaw) ? feedRaw : null;
+    return { source, updateFeed };
+  } catch {
+    return { source: 'auto', updateFeed: null };
+  }
+}
+
 /** The environment Control runs in: nothing from the user's Python, and acquiring forbidden. */
 export function controlEnvironment(control, { env = process.env, components = componentsDirectory({ env }), acquire = false } = {}) {
   const next = { ...env };
   for (const key of ['PYTHONHOME', 'PYTHONPATH', 'PYTHONSTARTUP', 'VIRTUAL_ENV', 'STRATA_PYTHON', 'STRATA_NATIVE_PYTHON', 'STRATA_API_KEY']) delete next[key];
+  const dlSource = readDownloadSourceConfig({ env, components });
   const result = {
     STRATA_INKLING_SHARED_PREFIX: '1',
     ...next,
@@ -132,6 +151,9 @@ export function controlEnvironment(control, { env = process.env, components = co
     // command-line Strata keeps in %APPDATA% / ~/.config (its list of Strata folders), so an old install is never adopted.
     ...(components ? { STRATA_SETTINGS_FILE: env.STRATA_SETTINGS_FILE || join(dirname(components), 'app-settings.json') } : {}),
     ...(control?.dir ? { STRATA_CONTROL_DIR: control.dir } : {}),
+    ...(!next.STRATA_DOWNLOAD_SOURCE && dlSource.source !== 'auto' ? { STRATA_DOWNLOAD_SOURCE: dlSource.source } : {}),
+    ...(!next.HF_ENDPOINT && dlSource.source === 'hf-mirror' ? { HF_ENDPOINT: 'https://hf-mirror.com' } : {}),
+    ...(!next.STRATA_UPDATE_FEED && dlSource.updateFeed ? { STRATA_UPDATE_FEED: dlSource.updateFeed } : {}),
   };
   // Only the explicit update step (`strata update`) may acquire; every other Control process keeps the switch on. (The packaged host itself always runs with
   // STRATA_NO_ACQUIRE=1: that means "starting and serving never download", so it cannot also mean "this run may not download at all".) A sandbox or an offline
@@ -329,7 +351,7 @@ export function createControl({ control = findControl(), env = process.env, run 
      * The explicit update step. These are the only calls that let Control reach the network: `acquire` removes
      * STRATA_NO_ACQUIRE for that one process. Starting, serving, listing and rolling back never do.
      */
-    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false } = {}) {
+    async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false } = {}) {
       /* One check at a time per question: Control's update lock lets one `update --check` in and refuses the rest ("another update is already running"). Two pages
          (the app window and a browser tab), the first-run card and Settings > About, or a press at the same moment as the first read each started their own
          check, and the one that lost the lock showed "couldn't read its download list" for good (0.2.16 N-A1, about 1 start in 8) or "another update is already
@@ -357,7 +379,7 @@ export function createControl({ control = findControl(), env = process.env, run 
       lastCheck = attempt;
       return attempt;
     },
-    async update({ feed = env.STRATA_UPDATE_FEED ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, stageEngine = null, stageControl = null, expectedControl = null, onEvent = null, signal = null } = {}) {
+    async update({ feed = env.STRATA_UPDATE_FEED ?? readDownloadSourceConfig({ env }).updateFeed ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, stageEngine = null, stageControl = null, expectedControl = null, onEvent = null, signal = null } = {}) {
       if (stageControl !== null || expectedControl !== null) {
         const identity = stageControl ?? expectedControl;
         if (engine || !withControl || stageEngine || stopModel || (stageControl !== null && expectedControl !== null) ||

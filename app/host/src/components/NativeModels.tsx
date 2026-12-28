@@ -29,6 +29,7 @@ import { EngineWarning, engineMissing as engineMissingFor } from './EngineWarnin
 import { EngineRequiredDialog } from './EngineRequiredDialog';
 import { EngineUpdateDialog } from './EngineUpdateDialog';
 import { EngineUpdateCard } from './EngineUpdateCard';
+import { BenchmarkDialog, type BenchmarkTarget } from './BenchmarkDialog';
 import { gb } from '../lib/format';
 import { formatGb as sizeGb } from '../lib/quant-picker';
 import { NativeDeleteDialog } from './NativeDelete';
@@ -57,7 +58,7 @@ import { NativeTuneBadge } from './NativeTuneBadge';
 import { V3UpdateCard } from './V3UpdateCard';
 import { loadsAsIs, moveNote, movesOnly } from '../lib/load-decision';
 import { commitWarning } from '../lib/commit-warning';
-import { nativeCatalogModels, type CatalogVersion, fetchesPictures, hasKvChoice, HY4_FAMILY, HY4_CONTEXTS, GLIMMER_FAMILY, GLIMMER_CONTEXTS, DSV41_FAMILY, DSV41_CONTEXTS, LING_FAMILY, NEMOCHONK_FAMILY, NEMOCHONK_CONTEXTS, isNativeStrataFamily } from '../lib/native-catalog';
+import { displayModelTitle, nativeCatalogModels, type CatalogVersion, fetchesPictures, hasKvChoice, HY4_FAMILY, HY4_CONTEXTS, GLIMMER_FAMILY, GLIMMER_CONTEXTS, DSV41_FAMILY, DSV41_CONTEXTS, LING_FAMILY, NEMOCHONK_FAMILY, NEMOCHONK_CONTEXTS, isNativeStrataFamily } from '../lib/native-catalog';
 import { GLIMMER_KV_CHOICES, glimmerNotOfferedNote } from '../lib/glimmer-catalog';
 import { dsv41NotOfferedNote } from '../lib/dsv41-catalog';
 import { nemochonkPeerFallbackNotice, nemochonkNotOfferedNote, nemochonkDraftingWanted, nemochonkDraftFitHardware, nemochonkKeepFitHardware, nemochonkRamKeepGib } from '../lib/nemochonk-catalog';
@@ -157,6 +158,7 @@ export function NativeModels({ onOtherModels, onImport }: {
     const presetPending = useRef(false), visionPicks = useRef(new Map<string, string>());   // Read pictures per version: what the person set, or what the version opened with; later reports of the host never overwrite it
     const [deleting, setDeleting] = useState<string | null>(null), [resetting, setResetting] = useState<string | null>(null);
     const [enginePrompt, setEnginePrompt] = useState<LibraryEntry | null>(null);
+    const [benchmarkTarget, setBenchmarkTarget] = useState<BenchmarkTarget | null>(null);
     const families = useMemo(() => nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models),
         [native?.catalog?.families, native?.installed?.models]);
     const downloadedCount = useMemo(() => {
@@ -633,22 +635,47 @@ export function NativeModels({ onOtherModels, onImport }: {
         });
     }
     // A direct load uses only the saved settings for this exact version.
-    async function loadSaved(entry: LibraryEntry) {
-        if (!native || pending || active || listPending || native.error || !native.available || (!(expert && multiple) && running.some(inUse))) return;
+    async function loadSaved(entry: LibraryEntry): Promise<string | null> {
+        if (!native || pending || active || listPending || native.error || !native.available || (!(expert && multiple) && running.some(inUse))) return null;
         if (engineMissingFor(native, entry.family?.family ?? entry.version?.sourceFamily)) {
             setEnginePrompt(entry);
-            return;
+            return null;
         }
         const request = savedLoad(entry, native, expert && multiple);
         const launched = followLaunch();
-        if (!request) return;
+        if (!request) return null;
         if (entry.family) { setFamily(entry.family.family); setSize(entry.id); }
         setPendingId(entry.id);
+        let startedId: string | null = null;
         await perform(async () => {
             const result = await nativeAction<NativeJob>('operations', request);
+            startedId = result.id;
             launched(result.id);
         });
         setPendingId('');
+        return startedId;
+    }
+    function openBenchmark(entry: LibraryEntry) {
+        if (!native || !native.available) return;
+        if (!entry.instance && engineMissingFor(native, entry.family?.family ?? entry.version?.sourceFamily)) {
+            setEnginePrompt(entry);
+            return;
+        }
+        const title = displayModelTitle(entry.family?.family, entry.family?.title || entry.saved?.model_name || entry.instance?.label || entry.id);
+        const quant = entry.version ? versionName(entry.version) : entry.saved?.display_name || '';
+        const replacingNames = !(expert && multiple) && !entry.instance
+            ? running.map(i => i.label)
+            : [];
+        setBenchmarkTarget({
+            modelId: entry.id,
+            title,
+            quant: quant !== title ? quant : undefined,
+            family: entry.family?.family,
+            instanceId: entry.instance?.id,
+            context: entry.instance ? instanceContext(entry.instance) : entry.saved?.context,
+            replacing: replacingNames,
+            entry,
+        });
     }
     const picturesByLoad = fetchesPictures(selectedSize, native?.packaged);
     const choices = { context, vision, kv: values.kv, lowRam: values.low_ram, lingMtp, q4Loop, imagesOffered: !!selectedSize?.images, picturesByLoad, isLingSelected, isQ4Selected, q4Own, tunedKv: tunedNow?.fields.kv, tunedLowRam: tunedNow?.fields.lowRam, ...(q4PleOptions.length ? { q4Ple } : {}) };
@@ -1087,12 +1114,13 @@ export function NativeModels({ onOtherModels, onImport }: {
                   onLoad={row => void loadSaved(row)} onUnload={id => void loadedAction('instances/' + id + '/unload')}
                   onDownload={version => void downloadVersion(version)} onConfigure={configure} onImport={onImport ?? onOtherModels}/></Suspense> :
               <ModelLibrary native={native} families={families} activeChats={!panel && activeChats} remoteChat={remoteChat} streaming={streaming} pending={pendingRow} multiple={expert && multiple}
-                  onInstance={path => void loadedAction(path)} onExtra={reviewExtra} onLoad={row => void loadSaved(row)} onNeedsEngine={row => setEnginePrompt(row)} onReviewEngine={() => setView('engines')} onBrowse={() => setView('discover')}
+                  onInstance={path => void loadedAction(path)} onExtra={reviewExtra} onLoad={row => void loadSaved(row)} onBenchmark={openBenchmark} onNeedsEngine={row => setEnginePrompt(row)} onReviewEngine={() => setView('engines')} onBrowse={() => setView('discover')}
                   onImport={onImport ?? onOtherModels} onManage={() => setManage(true)} onConfigure={configure} onOther={onOtherModels}/>}
             </>}
           </>}
         </div>}
         <EngineRequiredDialog entry={enginePrompt} native={native} onClose={() => setEnginePrompt(null)} onLoadedReady={entry => void loadSaved(entry)}/>
+        <BenchmarkDialog target={benchmarkTarget} autoStart={!!benchmarkTarget?.instanceId} onClose={() => setBenchmarkTarget(null)} onLoadModel={loadSaved}/>
         <Dialog open={panel} closing={closing} onClosed={closePanel} className="model-config" title={<span className="model-config-title">
               <ModelLogo family={selectedFamily?.family} title={selectedFamily?.title} size={32}/>
               {selectedFamily?.title ?? tr('Model settings')}

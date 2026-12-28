@@ -35,6 +35,7 @@ interface LibraryProps {
     onImport?: () => void;
     onExtra?: (entry: LibraryEntry, extra: ModelExtra) => void;
     onLoad: (entry: LibraryEntry) => void;
+    onBenchmark?: (entry: LibraryEntry) => void;
     onNeedsEngine?: (entry: LibraryEntry) => void;
     onReviewEngine?: () => void;
     onInstance: (path: string) => void;
@@ -115,7 +116,7 @@ export function entryNeedsEngine(entry: LibraryEntry, native: NativeState): bool
         || native.engine?.usable === false;
 }
 
-export function ModelLibrary({ native, families, pending, multiple, remoteChat, streaming, activeChats, onConfigure, onBrowse, onImport, onLoad, onNeedsEngine, onReviewEngine, onExtra, onInstance, onManage, onOther }: LibraryProps) {
+export function ModelLibrary({ native, families, pending, multiple, remoteChat, streaming, activeChats, onConfigure, onBrowse, onImport, onLoad, onBenchmark, onNeedsEngine, onReviewEngine, onExtra, onInstance, onManage, onOther }: LibraryProps) {
     const root = useModelScroll<HTMLDivElement>('library');
     const [view, setView] = useKept('models.library.search', {query: '', ready: BATCH, incomplete: BATCH});
     const {query} = view;
@@ -210,6 +211,9 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
                         {tr(extra === 'vision' ? 'Add vision' : 'Add drafting')}
                     </Btn>)}
                 {version && (instance || action === 'load') && <IconBtn name="sliders" title={tr('Configure {0}', [label])} onClick={() => onConfigure(version)} size={17}/>}
+                {onBenchmark && !progress && (instance ? instanceReady(instance) : action === 'load') && <Btn icon="bench"
+                    disabled={busy || !native.available || (instance ? inUse(instance) : loadBusy)}
+                    aria-label={tr('Benchmark {0}', [label])} onClick={() => onBenchmark(entry)}>{tr('Benchmark')}</Btn>}
                 {progress ? <Btn icon="refresh" aria-busy disabled aria-label={progress + ' · ' + label}>{progress}</Btn>
                  : instance ? <Btn disabled={busy || inUse(instance)} aria-label={tr('Unload {0}', [label])}
                     onClick={() => onInstance('instances/' + instance.id + '/unload')}>{tr('Unload')}</Btn>

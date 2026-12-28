@@ -9,6 +9,8 @@ import { createConnectorInstaller } from './cloudflared-install.mjs';
 import { findRunningConnector } from './cloudflared-find.mjs';
 import { openArtifact, sweepIncomingEngines, sweepPreviews, sweepShellOutputs } from './artifacts.mjs';
 import { saveSnapshot } from './snapshot.mjs';
+import { renderBenchmarkCard, findCardsBinary } from './benchmark-cards.mjs';
+import { benchmarkFilename } from './benchmark.mjs';
 import { resolvePython } from './python-resolver.mjs';
 import { chooseFolder, chooserUnavailable, typedFolder } from './folder-dialog.mjs';
 import { createLocalShare } from './local-share.mjs';
@@ -1730,7 +1732,7 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/ram-reserve'&&method==='POST')return json(res,200,native.saveRamReserve((await readBody(req))?.gib));
   if(path==='/api/native/drafter-options'&&method==='POST')return json(res,200,await native.drafterOptions(await readBody(req)));
   if(path==='/api/native/download-source'&&method==='GET')return json(res,200,native.downloadSource());
-  if(path==='/api/native/download-source'&&method==='POST')return json(res,200,native.saveDownloadSource((await readBody(req))?.source));
+  if(path==='/api/native/download-source'&&method==='POST')return json(res,200,native.saveDownloadSource(await readBody(req)));
   if(path==='/api/native/model-port'&&method==='GET')return json(res,200,native.modelPort());
   if(path==='/api/native/model-port'&&method==='POST')return json(res,200,native.saveModelPort((await readBody(req))?.port??null));
   if(path==='/api/native/prompt-cache-spread'&&method==='GET')return json(res,200,native.promptCacheSpread());
@@ -1818,6 +1820,32 @@ async function api(req, res, path, method, url) {
   {const m=/^\/api\/native\/downloads\/([\w.-]+)\/(pause|resume|cancel|source)$/.exec(path);
    if(m&&method==='POST'){const body=await readBody(req).catch(()=>({}));return json(res,200,{item:await fileDownloads[m[2]](m[1],m[2]==='source'?body?.source:body?.discard===true)});}}
   if(path==='/api/native/benchmark'&&method==='GET')return json(res,200,native.benchmarkReport());
+  if(path==='/api/native/benchmark/status'&&method==='GET')return json(res,200,{rendererAvailable:!!findCardsBinary()});
+  if(path==='/api/native/benchmark/render'&&method==='POST'){
+   const body=await readBody(req);
+   const target=body?.result&&typeof body.result==='object'?body.result:native.benchmarkReport();
+   if(!target)return error(res,404,'No benchmark result is available yet.');
+   try{
+    const card=await renderBenchmarkCard(target,{
+     style:body?.style==='standard'?'standard':'rank',
+     showGpu:body?.showGpu!==false,
+     showCpu:body?.showCpu!==false,
+     showRam:body?.showRam!==false,
+     ...(Number.isInteger(body?.seed)?{seed:body.seed}:{}),
+     signal:untilClosed(res),
+    });
+    return json(res,200,{ok:true,png:card.dataUrl,filename:card.filename,width:card.width,height:card.height,seed:card.seed,style:card.style});
+   }catch(err){
+    if(err?.code==='renderer_unavailable'||err?.code==='renderer_failed'){
+     return json(res,200,{ok:false,fallback:true,code:err.code,error:err.message,filename:benchmarkFilename(target)});
+    }
+    return error(res,err?.status??400,err?.message??'Could not render benchmark card.');
+   }
+  }
+  if(path==='/api/native/benchmark/save'&&method==='POST'){
+   const body=await readBody(req,25*1024*1024);
+   return json(res,200,await saveSnapshot(body.data,{filename:body.filename||'Strata-Benchmark.png',title:'Save Benchmark card'}));
+  }
   /* The auto-tuner's saved tunings (Strata Control's presets, shared with the Terminal). Starting a tune or a re-check is POST /api/native/operations with kind autotune / recheck. */
   if(path==='/api/native/tune/status'&&method==='GET')return json(res,200,await native.tuneStatus({model:url.searchParams.get('model'),resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined}));
   if(path==='/api/native/tune/effective'&&method==='GET')return json(res,200,await native.tuneEffective({model:url.searchParams.get('model'),resourceProfile:url.searchParams.get('resourceProfile')||undefined,vision:url.searchParams.get('vision')||undefined}));
@@ -2338,7 +2366,10 @@ async function api(req, res, path, method, url) {
       return serving.state();
     });
   }
-  if (is('POST', '/api/monitor/snapshot')) return answer(async () => saveSnapshot((await readBody(req, 25 * 1024 * 1024)).data));
+  if (is('POST', '/api/monitor/snapshot')) return answer(async () => {
+    const body = await readBody(req, 25 * 1024 * 1024);
+    return saveSnapshot(body.data, { filename: body.filename, title: body.title });
+  });
   if (is('POST', '/api/serving/share')) {
     return answer(async () => { const on = (await readBody(req)).enabled === true; await (on ? localShare.start() : localShare.stop()); serving.rememberSharing(on); return serving.state(); });
   }

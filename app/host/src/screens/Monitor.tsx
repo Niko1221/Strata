@@ -26,6 +26,8 @@ import type { Hardware, MonitorState, RuntimeModel } from '../lib/types';
 
 const noTimes: number[] = [];
 const SnapshotDialog = lazy(() => import('../components/SnapshotDialog').then((m) => ({ default: m.SnapshotDialog })));
+const BenchmarkDialog = lazy(() => import('../components/BenchmarkDialog').then((m) => ({ default: m.BenchmarkDialog })));
+import type { BenchmarkTarget } from '../components/BenchmarkDialog';
 const number = (value: number | null | undefined, digits = 0) =>
   hasReading(value) ? value.toLocaleString(localeTag(), { maximumFractionDigits: digits, minimumFractionDigits: digits }) : '—';
 const percent = (used: number | null | undefined, total: number | null | undefined) =>
@@ -500,6 +502,7 @@ export function MonitorScreen() {
   const [cpuSelection, setCpuSelection] = useState('all');
   const [view, setView] = useKept<'overview' | 'detailed'>('monitor.view', 'overview');
   const [snapshot, setSnapshot] = useState<MonitorSnapshot | null>(null);
+  const [benchmarkTarget, setBenchmarkTarget] = useState<BenchmarkTarget | null>(null);
   const [timeout, setTimedOut] = useState(false);
   const requestsRef = useRef<HTMLElement>(null);
   const lastGood = useRef<NativeInstance[]>([]);
@@ -788,6 +791,34 @@ export function MonitorScreen() {
     ) : selectedInstance ? (
       <ModelIdentity model={selectedInstance} />
     ) : null;
+  const readyNativeInstance = current?.instances.find((i) => i.id === selection && instanceReady(i))
+    ?? current?.instances.find((i) => i.id === current?.defaultId && instanceReady(i))
+    ?? current?.instances.find(instanceReady);
+  const nativeBusyJob = current?.jobs.some((j) => j.state === 'running') ?? false;
+  const benchInstanceBusy = !!readyNativeInstance && (
+    ['reading', 'generating', 'thinking', 'loading'].includes(readyNativeInstance.phase) ||
+    (serving?.requests ?? []).some((r) => r.instanceId === readyNativeInstance.id && ['queued', 'generating'].includes(r.state))
+  );
+  const benchmarkDisabledReason = !readyNativeInstance
+    ? tr('Load a model before running a benchmark.')
+    : nativeBusyJob
+      ? tr('Finish the current operation before benchmarking.')
+      : benchInstanceBusy
+        ? tr('Wait for the model to finish before benchmarking.')
+        : '';
+  const openMonitorBenchmark = () => {
+    if (!readyNativeInstance || benchmarkDisabledReason) return;
+    const matchedFamily = current?.catalog?.families.find((f) => f.sizes.some((s) => s.id === readyNativeInstance.model));
+    const matchedSize = matchedFamily?.sizes.find((s) => s.id === readyNativeInstance.model);
+    setBenchmarkTarget({
+      modelId: readyNativeInstance.model,
+      title: matchedFamily?.title || readyNativeInstance.label || readyNativeInstance.model,
+      quant: matchedSize && !matchedSize.custom ? matchedSize.model : undefined,
+      family: matchedFamily?.family,
+      instanceId: readyNativeInstance.id,
+      context: readyNativeInstance.context,
+    });
+  };
   return (
     <Screen
       width="wide"
@@ -805,6 +836,15 @@ export function MonitorScreen() {
             ]}
             onChange={setView}
           />
+          <Btn
+            icon="bench"
+            aria-haspopup="dialog"
+            disabled={!!benchmarkDisabledReason}
+            title={benchmarkDisabledReason || undefined}
+            onClick={openMonitorBenchmark}
+          >
+            {tr('Benchmark')}
+          </Btn>
           <Btn variant="primary" icon="image" aria-haspopup="dialog" onClick={() => share()}>
             {tr('Share snapshot')}
           </Btn>
@@ -1011,6 +1051,11 @@ export function MonitorScreen() {
       {snapshot && (
         <Suspense fallback={<ListLoading label={tr('Preparing your screenshot…')} />}>
           <SnapshotDialog snapshot={snapshot} onClose={() => setSnapshot(null)} />
+        </Suspense>
+      )}
+      {benchmarkTarget && (
+        <Suspense fallback={<ListLoading label={tr('Opening benchmark…')} />}>
+          <BenchmarkDialog target={benchmarkTarget} autoStart onClose={() => setBenchmarkTarget(null)} />
         </Suspense>
       )}
     </Screen>

@@ -2,7 +2,14 @@
 .dialog-surface.monitor-share { width: min(788px, 100%); }
 .monitor-share .dialog-head { padding-block: 15px; }
 .monitor-share .dialog-body { padding-block: 20px 14px; }
+.monitor-share .dialog-actions { gap: 10px; }
 .monitor-share .dialog-actions > :first-child { margin-inline-end: auto; }
+.monitor-share-notice {
+    display: inline-flex; align-items: center; gap: 6px;
+}
+.monitor-share-notice--confirmed {
+    color: var(--st-accent); font-weight: 500;
+}
 .monitor-share .snapshot-preview {
     width: 100%; height: auto; aspect-ratio: 16 / 9; overflow: hidden;
     display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center;

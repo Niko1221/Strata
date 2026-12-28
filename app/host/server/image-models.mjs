@@ -98,7 +98,9 @@ export function createImageModels({ dataDir, modelsDir, real = false, changed = 
     if (real) {
       mkdirSync(directory(), { recursive: true });
       const disk = statfsSync(directory());
-      if (disk.bavail * disk.bsize < v.bytes + 512 * 1024 ** 2) throw new Error('There is not enough free storage for this image model.');
+      const partPath = fileFor(v) + '.part';
+      const existingPartBytes = existsSync(partPath) ? statSync(partPath).size : 0;
+      if (disk.bavail * disk.bsize + existingPartBytes < v.bytes + 512 * 1024 ** 2) throw new Error('There is not enough free storage for this image model.');
     }
     const controller = new AbortController();
     runtime.set(id, { state: 'downloading', progress: { pct: 0, stage: 'Downloading' } });

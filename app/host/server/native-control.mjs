@@ -41,7 +41,9 @@ import { inspectLocalFiles, reviewLocalFiles, verifyLocalFiles, relinkLocalFiles
 import { installReview, checkInstallConsent } from './install-review.mjs';
 import { dataFolderFromPick, isDriveRoot, makeFolder, rememberDataFolder, syncDataFolder, terminalSettingsFile } from './model-folder.mjs';
 import { createAutoTune, withTuneConfig } from './native-autotune.mjs';
-import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED } from './update-messages.mjs';
+import { plainError, PHASE_TEXT, UPDATE_WAITING_FOR_LOCK, APP_UPDATER_NOT_READY, APP_CHECK_FAILED, CONTROL_UPDATED, CONTROL_UPDATED_DOWNLOADING_ENGINE, CONTROL_UPDATED_ENGINE_PENDING, CONTROL_AND_ENGINE_UPDATED, partialEngineUpdateError } from './update-messages.mjs';
+import { runFourStageBenchmark, normalizeBenchmarkReport } from './benchmark.mjs';
+import { cachedHardware, detect as detectHostHardware } from './hardware.mjs';
 import { checkAndParseRunConfig, checkRunConfig, describeIssues } from './run-config-check.mjs';
 import { openTextFile } from './open-text-file.mjs';
 import { customLabel } from './local-models.mjs';
@@ -183,12 +185,42 @@ export function createNativeControl({directory,requests=()=>[],changed=()=>{},sp
   disconnect();
   return modelPort();
  }
- /* "Download source" (A20): where a file comes from when Hugging Face and ModelScope hold the same pinned bytes. Control reads download-source.json beside the settings file it is given
-    (setup.py source_home(); tools/download_source.py is the one place that knows the format): {"download_source": "auto" | "huggingface" | "modelscope"}; nothing saved = auto. */
- const DOWNLOAD_SOURCES=['auto','huggingface','modelscope'];
+ /* "Download source" (A20 + #12098): where model files and Strata updates come from. Control reads download-source.json beside app-settings.json:
+    {"download_source": "auto" | "huggingface" | "modelscope" | "hf-mirror", "update_feed"?: "https://..."}; nothing saved = auto. */
+ const DOWNLOAD_SOURCES=['auto','huggingface','modelscope','hf-mirror'];
  const downloadSourceFile=()=>join(dirname(controlSettingsFile()),'download-source.json');
- function downloadSource(){const saved=String(readJson(downloadSourceFile(),{}).download_source??'').trim().toLowerCase();return {source:DOWNLOAD_SOURCES.includes(saved)?saved:'auto',choices:[...DOWNLOAD_SOURCES]};}
- function saveDownloadSource(value){const word={hf:'huggingface',ms:'modelscope'}[String(value??'').trim().toLowerCase()]??String(value??'').trim().toLowerCase();if(!DOWNLOAD_SOURCES.includes(word))throw new Error('Choose Automatic, Hugging Face or ModelScope.');const file=downloadSourceFile(),temp=file+'.tmp';mkdirSync(dirname(file),{recursive:true});writeFileSync(temp,JSON.stringify({download_source:word}),{mode:0o600});renameSync(temp,file);return downloadSource();}
+ function downloadSource(){
+  const raw=readJson(downloadSourceFile(),{});
+  const saved=String(raw.download_source??'').trim().toLowerCase();
+  const feedRaw=typeof raw.update_feed==='string'?raw.update_feed.trim():'';
+  const updateFeed=/^https?:\/\/[^\s\u0000-\u001f]+$/i.test(feedRaw)?feedRaw:'';
+  return {source:DOWNLOAD_SOURCES.includes(saved)?saved:'auto',choices:[...DOWNLOAD_SOURCES],updateFeed};
+ }
+ function saveDownloadSource(input){
+  const isObj=input&&typeof input==='object'&&!Array.isArray(input);
+  const current=downloadSource();
+  const rawVal=isObj?(input.source!==undefined?input.source:current.source):input;
+  const norm=String(rawVal??'').trim().toLowerCase();
+  const word={hf:'huggingface',ms:'modelscope',mirror:'hf-mirror',hf_mirror:'hf-mirror'}[norm]??norm;
+  if(!DOWNLOAD_SOURCES.includes(word))throw new Error('Choose Automatic, Hugging Face, ModelScope, or HF Mirror.');
+  let updateFeed=current.updateFeed;
+  if(isObj&&input.updateFeed!==undefined){
+   const rawFeed=String(input.updateFeed??'').trim();
+   if(!rawFeed){updateFeed='';}
+   else{
+    if(rawFeed.length>512||/[\r\n\0\s]/.test(rawFeed))throw new Error('Enter a valid http:// or https:// update feed URL.');
+    let parsed;try{parsed=new URL(rawFeed);}catch{throw new Error('Enter a valid http:// or https:// update feed URL.');}
+    if(!['http:','https:'].includes(parsed.protocol))throw new Error('Enter a valid http:// or https:// update feed URL.');
+    updateFeed=rawFeed;
+   }
+  }
+  const file=downloadSourceFile(),temp=file+'.tmp';
+  mkdirSync(dirname(file),{recursive:true});
+  const record={download_source:word,...(updateFeed?{update_feed:updateFeed}:{})};
+  writeFileSync(temp,JSON.stringify(record,null,2),{mode:0o600});
+  renameSync(temp,file);
+  return downloadSource();
+ }
  /* --prompt-cache-spread (#6469): keeps checkpoints geometrically spaced back through long agent chats so compaction resumes near the cut instead of re-reading from the system prompt. On by default in the packaged desktop app for Flash-Next/Gyro models. */
  function promptCacheSpread(){
   const custom=typeof preferences.promptCacheSpread==='boolean';
@@ -1983,7 +2015,47 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
  }
  function ensurePoll(){if(!timer){timer=setInterval(()=>void poll(),2000);timer.unref?.();}void poll();}
- async function benchmark(job,args){const instance=resolveInstance(args.instanceId);job.instanceId=instance.id;if(busy(requests().filter(r=>r.instanceId===instance.id)))throw new Error('Wait for this model to finish before benchmarking.');const started=Date.now();job.abort=new AbortController();const response=await fetcher(`http://127.0.0.1:${instance.port}/v1/chat/completions`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:AbortSignal.any([job.abort.signal,AbortSignal.timeout(180000)]),body:JSON.stringify({model:instance.apiModelId,messages:[{role:'user',content:'Explain how a rainbow forms in clear, simple language.'}],temperature:0,reasoning_effort:'none',max_tokens:200,stream:false})});const body=await response.json();if(!response.ok)throw new Error(body.error?.message??'Benchmark failed.');if(job.state!=='running')return;const result={summary:'Measured benchmark complete.',at:new Date().toISOString(),model:instance.apiModelId,durationMs:Date.now()-started,tokensIn:body.usage?.prompt_tokens??null,tokensOut:body.usage?.completion_tokens??null,outputTps:body.timings?.predicted_per_second??null,promptTps:body.timings?.prompt_per_second??null,source:'engine',settings:'Greedy · thinking off · up to 200 output tokens'};writeFileSync(join(directory,'native-benchmark.json'),JSON.stringify(result,null,2),{mode:0o600});return result;}
+ async function benchmark(job,args={}){
+  const instance=resolveInstance(args.instanceId);
+  job.instanceId=instance.id;
+  if(busy(requests().filter(r=>r.instanceId===instance.id))||['reading','generating','thinking','loading'].includes(instance.phase))
+   throw new Error('Wait for this model to finish before benchmarking.');
+  job.abort=new AbortController();
+  if(args.quick===true){
+   const started=Date.now();
+   const response=await fetcher(`http://127.0.0.1:${instance.port}/v1/chat/completions`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${instance.key}`},signal:AbortSignal.any([job.abort.signal,AbortSignal.timeout(180000)]),body:JSON.stringify({model:instance.apiModelId,messages:[{role:'user',content:'Explain how a rainbow forms in clear, simple language.'}],temperature:0,reasoning_effort:'none',max_tokens:200,stream:false})});
+   const body=await response.json();
+   if(!response.ok)throw new Error(body.error?.message??'Benchmark failed.');
+   if(job.state!=='running')return;
+   const result={summary:'Measured benchmark complete.',at:new Date().toISOString(),model:instance.apiModelId,durationMs:Date.now()-started,tokensIn:body.usage?.prompt_tokens??null,tokensOut:body.usage?.completion_tokens??null,outputTps:body.timings?.predicted_per_second??null,promptTps:body.timings?.prompt_per_second??null,source:'engine',settings:'Greedy · thinking off · up to 200 output tokens'};
+   writeFileSync(join(directory,'native-benchmark.json'),JSON.stringify(result,null,2),{mode:0o600});
+   return result;
+  }
+  const hostHardware=cachedHardware()??(await detectHostHardware().catch(()=>null));
+  const result=await runFourStageBenchmark({
+   instance,
+   fetcher,
+   signal:job.abort.signal,
+   nativeHardware:snapshot.hardware,
+   hostHardware,
+   catalog:snapshot.catalog,
+   buildVersion:thisAppVersion()??control?.version??'',
+   ...(Number.isFinite(args.stageBudgetMs)?{stageBudgetMs:args.stageBudgetMs}:{}),
+   ...(Number.isFinite(args.prefillTimeoutMs)?{prefillTimeoutMs:args.prefillTimeoutMs}:{}),
+   onProgress:progress=>{
+    if(job.state!=='running')return;
+    job.progress=progress;
+    job.summary=progress.summary||job.summary;
+    emit();
+   },
+  });
+  if(job.state!=='running'||job.abort.signal.aborted)return;
+  const target=join(directory,'native-benchmark.json');
+  const temp=target+'.tmp';
+  writeFileSync(temp,JSON.stringify(result,null,2),{mode:0o600});
+  renameSync(temp,target);
+  return result;
+ }
  function resolveInstance(id){const aliases=[...instances.values()].filter(i=>i.aliases?.includes(id));if(aliases.length>1&&!instances.has(id)&&![...instances.values()].some(i=>i.apiModelId===id))throw new Error('This alias matches more than one instance. Choose its exact model ID.');const i=instances.get(id)??[...instances.values()].find(i=>i.apiModelId===id)??aliases[0]??(!id&&instances.size===1?[...instances.values()][0]:undefined);if(!i)throw new Error('Choose a loaded model ID.');if(!dispatchable(i))throw new Error('This model is not ready.');return i;}
  /* FIX-APP A7: a model whose load FAILED stays listed in state error (its engine process is gone or was stopped), and it made both Settings -> Updates jobs refuse with "Unload native models before changing engine files."
     for the person who went there to fix the failure. An instance in error holds no engine file open: it is unloaded here, so the update goes on. A model that is loading, ready or unloading still refuses. */
@@ -2201,7 +2273,12 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
     if(!controlChanged&&!verdict.available){
      return {summary:notes.filter(Boolean).join(' '),result:done};
     }
-    /* Control was changed and the host already moved to it (switchControl above): there is nothing to restart, so the line that asks for a restart is not said (APP-QA 0.2.27). */
+    /* Control was changed and the host already moved to it (switchControl above): there is nothing to restart, so the line that asks for a restart is not said (APP-QA 0.2.27).
+       #12098: never claim "Strata is updated" while an engine update is still pending or still downloading. */
+    const engineWaiting=args.engineWaiting===true||Boolean(snapshot.engine?.updateAvailable?.engine)||(done.results??[]).some(x=>x.component==='engine'&&['pending','available','deferred'].includes(x.status));
+    if(engineWaiting&&controlChanged){
+     return {summary:CONTROL_UPDATED_ENGINE_PENDING,result:{...done,enginePending:true,reloadWindow:true}};
+    }
     const said=updateSummary(done)==='Everything is already up to date.'?notes.filter(Boolean).join(' '):(controlSwitched?updateSummary(done).replace(CONTROL_UPDATED,'Strata is updated.'):updateSummary(done));
     return {summary:said,result:{...done,reloadWindow:true}};
    }catch(error){
@@ -2214,11 +2291,34 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   }
   const done=await control.update({engine:false,control:true,onEvent,signal:job.abort.signal});
   updateLog(`Control step finished: ${updateSummary(done)}`);
+  const controlChanged=(done.results??[]).some(x=>x.status==='updated');
+  const controlSwitched=controlChanged&&switchControl();
+  if(args.withEngine===true){
+   job.step='downloading-engine';
+   job.summary=controlChanged?CONTROL_UPDATED_DOWNLOADING_ENGINE:'Downloading engine update…';
+   emit();
+   let engDone;
+   try{
+    engDone=await control.update({engine:true,control:false,force:true,wantEngine:true,onEvent,signal:job.abort.signal});
+   }catch(error){
+    if(controlChanged){
+     job.result={controlUpdated:true,engineFailed:true,failedComponent:'engine',control:done};
+     throw partialEngineUpdateError(error);
+    }
+    throw error;
+   }
+   const engineChanged=(engDone.results??[]).some(x=>x.status==='updated');
+   const combined={...done,results:[...(done.results??[]),...(engDone.results??[])],controlUpdated:controlChanged,engineUpdated:engineChanged};
+   if(controlChanged&&engineChanged)return {summary:CONTROL_AND_ENGINE_UPDATED,result:combined};
+   if(controlChanged)return {summary:controlSwitched?'Strata is updated.':CONTROL_UPDATED,result:combined};
+   if(engineChanged)return {summary:updateSummary(engDone),result:combined};
+   return {summary:'Everything is already up to date.',result:combined};
+  }
+  const engineWaiting=args.engineWaiting===true||Boolean(snapshot.engine?.updateAvailable?.engine)||(done.results??[]).some(x=>x.component==='engine'&&['pending','available','deferred'].includes(x.status));
   /* The plain job (Terminal-style callers, older pages) used to leave the running host on the Control it started with: active.json named the new one, the page said
      "Strata is updated", and the old Control served every call until the app was restarted (APP-QA, 0.2.27: Settings > Update installed Control 0.1.74.4 while the host
      kept using 0.1.74.2). switchControl moves to the new one at once whenever nothing is running (it refuses itself while a model, a request or another job is). */
-  const controlSwitched=(done.results??[]).some(x=>x.status==='updated')&&switchControl();
-  const notes=[controlSwitched?'Strata is updated.':updateSummary(done)];
+  const notes=[controlChanged&&engineWaiting?CONTROL_UPDATED_ENGINE_PENDING:(controlSwitched?'Strata is updated.':updateSummary(done))];
   if(appUpdater){
    job.summary='Looking for a new version of the app…';emit();
    let verdict;
@@ -2227,7 +2327,6 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
       failure after a success). "Not ready" (the window process has not handed over the shell's updater) and "did not work" (the feed could not be reached) go to the update log; the
       Settings recheck that follows every finished update then says "couldn't check for a new version of the app itself", raw text behind Details. Only when Control changed
       nothing is the app's side said in the summary, because then it is all the person asked for. Browser mode keeps its own plain sentence (it says what to do). */
-   const controlChanged=(done.results??[]).some(x=>x.status==='updated');
    let checkProblem=null;
    try{verdict=await appUpdater.check();}
    catch(error){
@@ -2242,7 +2341,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    if(!checkProblem)updateLog(`app check: ${verdict.available?`version ${verdict.version} is available`:'no newer app version'}`);
    if(verdict.available){if(instances.size){for(const id of [...instances.keys()])await unload(id,true);}job.appUpdateFrom=thisAppVersion();job.appUpdateTo=verdict.version??null;emit();updateLog(`app update to ${verdict.version??'?'} starting; the installer will end this app`);await appUpdater.install({signal:job.abort.signal,onProgress:p=>{if(p.total){job.summary=`Downloading the app update: ${Math.round(100*p.downloaded/p.total)}%`;job.result={install:{step:job.summary,download:{file:'Strata app',percent:Math.round(100*p.downloaded/p.total)}}};emit();}}});appInstalledFor.add(job.id);if(notes[0]===CONTROL_UPDATED)notes[0]='Strata is updated.';notes.push('The app update is installed. Strata will restart.');}
   }
-  return {summary:notes.filter(Boolean).join(' '),result:done};
+  return {summary:notes.filter(Boolean).join(' '),result:{...done,...(controlChanged&&engineWaiting?{enginePending:true}:{})}};
  }
  /* The engine update with a model loaded (strata update --stop-model --output jsonl). The `models` events say what Control is doing to the models; this turns them into the app's own
     state: the model leaves the list when it is stopped, and a model the app did not start is never stopped (the update is ended before anything is downloaded). */
@@ -2335,7 +2434,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   const loaded=await loadEngine(job,{model:args.model,multiple:false,vision:(isNativeStrata(current.config)||current.config.vision)?args.vision:'no',...(args.visionUnavailable===true?{visionUnavailable:true}:{})});
   if(job.state!=='running'||!loaded?.instanceId)return;
   job.summary='Checking your model’s speed…';emit();
-  const measured=await benchmark(job,{instanceId:loaded.instanceId});
+  const measured=await benchmark(job,{instanceId:loaded.instanceId,quick:true});
   return {...loaded,...measured,summary:'Your model is tuned and ready.',profile:args.profile};
  }
  /* What the tuner measures is what a load would start: the saved model config with the user's choices and the resource profile. */
@@ -2511,5 +2610,5 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    return result;
   });
  }
- return {state:publicState,engineJob,drafterOptions,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,conversationCache,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,async unload(id,force){const model=instances.get(id)?.model,s=await unload(id,force);noteUnloaded(model);return s;},loadLast,onlyByHand,noteRefusal,resolveInstance,poll,resumeAfterSleep,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>readJson(join(directory,'native-benchmark.json'),null),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&!['idle','unavailable','unloaded'].includes(i.phase)))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(dispatchable),reservedPorts:()=>[...instances.values()].map(i=>i.port),defaultInstanceId:()=>defaultId,close};
+ return {state:publicState,engineJob,drafterOptions,downloadSource,saveDownloadSource,hasPendingResume:()=>existsSync(resumePath),writeUpdateResume,ramReserve,saveRamReserve,modelPort,saveModelPort,promptCacheSpread,savePromptCacheSpread,autoLoad,saveAutoLoad,settingsHints,tuneStatus,tuneEffective,tuneOff,tunePresets:{list:()=>autotuner.list(),action:(kind,id,extra)=>autotuner.action(kind,id,extra),undoFor:async args=>withTuneConfig(directory,tuneConfig(args),path=>autotuner.undoFor(path))},refresh,localPreview,configure,setDownloadDirectory,planModelsFolder,startModelsFolder,interruptedMove,finishInterruptedMove,leaveInterruptedMove,plan,settings,save,conversationCache,settingsFile,openSettingsFile,operation,resetPlan,dismissRestart,cancel,async unload(id,force){const model=instances.get(id)?.model,s=await unload(id,force);noteUnloaded(model);return s;},loadLast,onlyByHand,noteRefusal,resolveInstance,poll,resumeAfterSleep,hasPollTimer:()=>timer!==null,hasMcpClient:()=>child!==null,logs:()=>logs.slice(),benchmarkReport:()=>normalizeBenchmarkReport(readJson(join(directory,'native-benchmark.json'),null)),setDefault(id){defaultId=resolveInstance(id).id;emit();return publicState();},hasLive:()=>[...instances.values()].some(i=>i.status==='ready'),hasActiveWork:()=>[...instances.values()].some(i=>i.status==='loading'||(i.status==='ready'&&i.phase&&!['idle','unavailable','unloaded'].includes(i.phase)))||busy(requests().filter(r=>instances.has(r.instanceId))),readyInstances:()=>[...instances.values()].filter(dispatchable),reservedPorts:()=>[...instances.values()].map(i=>i.port),defaultInstanceId:()=>defaultId,close};
 }
