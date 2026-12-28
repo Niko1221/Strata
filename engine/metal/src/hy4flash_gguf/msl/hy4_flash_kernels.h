@@ -14,16 +14,110 @@
 #include <string>
 #include <vector>
 
+#ifdef __APPLE__
+#include <climits>
+#include <mach-o/dyld.h>
+#include <sys/stat.h>
+#else
+#include <sys/stat.h>
+#endif
+
 namespace strata_hy4_flash_metal {
 
-// Where the hy4-flash MSL sources are: STRATA_METAL_HY4_FLASH_KERNELS, else the path compiled in.
-inline std::string kernel_dir() {
-    if (const char* e = std::getenv("STRATA_METAL_HY4_FLASH_KERNELS")) return e;
-#ifdef STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT
-    return STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT;
+/// Canonical list of ALL 31 Hy4.1-Flash Metal kernel files (base 22 + 8 Section-4.4 + hy4_pp_turbo_v4.metal).
+/// Single source of truth for packaging verification and binary-adjacent directory validation.
+inline const std::vector<std::string>& all_hy4_kernel_filenames() {
+    static const std::vector<std::string> kAll = {
+        "hy4_flash_fp.metal",
+        "hy4_flash_iq2xxs_grid.metal",
+        "hy4_flash_iq3xxs_grid.metal",
+        "hy4_flash_iq_grids.metal",
+        "hy4_flash_quant.metal",
+        "hy4_flash_units.metal",
+        "hy4_flash_gemv.metal",
+        "hy4_flash_common.metal",
+        "hy4_flash_norm.metal",
+        "hy4_flash_rope.metal",
+        "hy4_flash_act.metal",
+        "hy4_flash_hc.metal",
+        "hy4_flash_moe.metal",
+        "hy4_flash_router.metal",
+        "hy4_flash_indexer.metal",
+        "hy4_flash_attn.metal",
+        "hy4_flash_attn_pf.metal",
+        "hy4_flash_engram.metal",
+        "hy4_flash_gemv_q8.metal",
+        "hy4_flash_mm.metal",
+        "hy4_flash_vision.metal",
+        "hy4_flash_dfly.metal",
+        "hy4_flash_moe_mm.metal",
+        "hy4_flash_moe_mm_mpp.metal",
+        "hy4_flash_coop_probe.metal",
+        "hy4_mpp_v2.metal",
+        "hy4_gpu_route_v2.metal",
+        "hy4_indexer_v2.metal",
+        "hy4_mla_mpp_v3.metal",
+        "hy4_hcp_v3.metal",
+        "hy4_pp_turbo_v4.metal",
+    };
+    return kAll;
+}
+
+inline bool kernel_dir_has_hy4_msl(const std::string& dir) {
+    if (dir.empty()) return false;
+    struct stat st{};
+    return ::stat((dir + "/hy4_flash_fp.metal").c_str(), &st) == 0 &&
+           ::stat((dir + "/hy4_pp_turbo_v4.metal").c_str(), &st) == 0;
+}
+
+inline std::string current_exe_dir() {
+#ifdef __APPLE__
+    char raw[PATH_MAX * 2];
+    uint32_t n = (uint32_t) sizeof(raw);
+    if (_NSGetExecutablePath(raw, &n) != 0) return "";
+    char real[PATH_MAX];
+    const char* p = ::realpath(raw, real) ? real : raw;
+    std::string s(p);
+    const size_t slash = s.rfind('/');
+    return slash == std::string::npos ? "" : s.substr(0, slash);
 #else
     return "";
 #endif
+}
+
+/// Resolves the Hy4.1-Flash Metal kernel directory given an executable directory and compiled-in fallback:
+///   1. STRATA_METAL_HY4_FLASH_KERNELS env var (when non-empty)
+///   2. <exe_dir>/metal/kernels/hy4   (packaged macOS layout)
+///   3. <exe_dir>/../metal/kernels/hy4
+///   4. <exe_dir>/kernels/hy4
+///   5. <exe_dir>/msl
+///   6. compiled_default (build/source tree fallback)
+inline std::string resolve_kernel_dir_for_exe(const std::string& exe_dir, const std::string& compiled_default,
+                                              const char* env_override = nullptr) {
+    const char* e = (env_override != nullptr) ? env_override : std::getenv("STRATA_METAL_HY4_FLASH_KERNELS");
+    if (e != nullptr && *e != '\0') return std::string(e);
+    if (!exe_dir.empty()) {
+        const std::string candidates[] = {
+            exe_dir + "/metal/kernels/hy4",
+            exe_dir + "/../metal/kernels/hy4",
+            exe_dir + "/kernels/hy4",
+            exe_dir + "/msl",
+        };
+        for (const std::string& c : candidates) {
+            if (kernel_dir_has_hy4_msl(c)) return c;
+        }
+    }
+    return compiled_default;
+}
+
+// Where the hy4-flash MSL sources are: STRATA_METAL_HY4_FLASH_KERNELS, else beside the binary, else compiled-in path.
+inline std::string kernel_dir() {
+#ifdef STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT
+    const std::string compiled = STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT;
+#else
+    const std::string compiled;
+#endif
+    return resolve_kernel_dir_for_exe(current_exe_dir(), compiled);
 }
 
 // The library's sources in order.  The shared ones are relative (mtl::Context::kernel_dir resolves them), hy4-flash's own

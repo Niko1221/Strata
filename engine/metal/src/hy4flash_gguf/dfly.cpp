@@ -1338,12 +1338,13 @@ std::string auto_discover_dfly21(const std::string& model_path) {
 }
 
 std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32_t>& seq, int max_new, int k,
-                                    int context, const SamplerConfig& scfg, const std::function<bool(int32_t)>& is_stop,
-                                    const std::function<void(int32_t)>& emit, const char*& finish_out) {
+                                    int context, const MetalSamplerConfig& scfg, const std::function<bool(int32_t)>& is_stop,
+                                    const std::function<void(int32_t)>& emit, const char*& finish_out,
+                                    const std::function<bool()>& cancelled) {
     finish_out = "length";
     const int vocab = fw.vocab();
-    const bool greedy = scfg.greedy();
-    Sampler sampler(scfg);
+    const bool greedy = scfg.greedy() && !scfg.has_penalties();
+    MetalFastSampler sampler(scfg);
     DflyStats& st = dfly.stats();
     const int max_k = std::min({k, dfly.max_drafts(), Forward::kMaxWindow - 1});
     if ((int) st.accept_hist.size() < max_k + 1) st.accept_hist.assign((size_t) (max_k + 1), 0);
@@ -1396,6 +1397,7 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
     {
         int32_t first = greedy ? fw.last_token() : (int32_t) sampler.pick(fw.last_logits(), vocab, seq);
         if (!commit_tok(first)) {
+            st.nosort_samples += sampler.nosort_hits();
             st.suffix_bypass_rounds += suffix_bypass.bypass_rounds();
             st.sam_queries += suffix_bypass.queries();
             st.sam_hits += suffix_bypass.hits();
@@ -1406,10 +1408,26 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
     std::vector<int32_t> tmp;
     int32_t drafts[Forward::kMaxWindow];
     float conf[Forward::kMaxWindow];
-    std::mt19937_64 spec_rng(scfg.seed ? scfg.seed ^ 0xD41F2101ULL : 0x5EED21D4ULL);
-    std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+    auto run_plain_step = [&](int a) -> std::string {
+        const double tp = mtl::now_s();
+        if (const std::string e = fw.window(seq.data(), a, 1); !e.empty()) return e;
+        const double plain_ms = (mtl::now_s() - tp) * 1e3;
+        win_costs.observe(pcfg.costs, 0, plain_ms);
+        if (adaptive) ctrl.observe_plain(plain_ms);
+        std::memcpy(anchor_h.data(), fw.result_norm(), 4 * anchor_h.size());
+        sel_slot = 0;
+        const int32_t nxt = greedy ? fw.last_token() : (int32_t) sampler.pick(fw.last_logits(), vocab, seq);
+        commit_tok(nxt);
+        return {};
+    };
 
     while (made < max_new && (int) seq.size() < context && !stopped) {
+        if (cancelled && cancelled()) {
+            finish_out = "stopped";
+            stopped = true;
+            break;
+        }
         const int a = (int) seq.size() - 1;   // anchor position (trunk ran [0..a-1], seq[a] is next token to verify)
         int want_k = adaptive ? ctrl.next_k() : max_k;
         const int room = std::min({max_new - made - 1, context - (int) seq.size() - 1, Forward::kMaxWindow - 1});
@@ -1419,11 +1437,10 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
 
         if (kk == 0) {
             if (want_k == 0 && max_k > 0) st.skipped_rounds++;
-            if (const std::string e = fw.window(seq.data(), a, 1); !e.empty()) return e;
-            std::memcpy(anchor_h.data(), fw.result_norm(), 4 * anchor_h.size());
-            sel_slot = 0;
-            const int32_t nxt = greedy ? fw.last_token() : (int32_t) sampler.pick(fw.last_logits(), vocab, seq);
-            if (!commit_tok(nxt)) break;
+            if (const std::string e = run_plain_step(a); !e.empty()) {
+                st.nosort_samples += sampler.nosort_hits();
+                return e;
+            }
             continue;
         }
 
@@ -1447,21 +1464,21 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
             st.draft_ms += draft_ms;
             if (!derr.empty()) {
                 // Safe fallback to single-token target decode on any non-fatal drafter issue
-                if (const std::string e = fw.window(seq.data(), a, 1); !e.empty()) return e;
-                std::memcpy(anchor_h.data(), fw.result_norm(), 4 * anchor_h.size());
-                sel_slot = 0;
-                const int32_t nxt = greedy ? fw.last_token() : (int32_t) sampler.pick(fw.last_logits(), vocab, seq);
-                if (!commit_tok(nxt)) break;
+                if (const std::string e = run_plain_step(a); !e.empty()) {
+                    st.nosort_samples += sampler.nosort_hits();
+                    return e;
+                }
                 continue;
             }
-            // Optional confidence trimming (lossless: still verified by trunk)
+            // X9: Allow confidence trimming & Platt cost gate to genuinely select 0 drafts (plain decode)
+            // whenever verifying drafts costs more than plain decoding (especially while streaming!).
             if (cthresh > 0.0f) {
                 int keep = 0;
                 while (keep < kk && conf[keep] >= cthresh) ++keep;
-                kk = std::max(1, keep);
+                kk = keep;
             } else if (platt_trim && st.rounds >= 6) {
                 const int chosen = platt_gate.choose(conf, kk);
-                kk = std::clamp(chosen, 1, kk);
+                kk = std::clamp(chosen, 0, kk);
             }
             // Chain verbatim SAM continuation after DFly drafts if room remains up to Forward::kMaxWindow - 1
             if (kk < bypass_cap) {
@@ -1470,6 +1487,15 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
                 for (int j = 0; j < sam_extra; ++j) conf[kk + j] = 0.90f;
                 kk += sam_extra;
             }
+            if (kk == 0) {
+                // X9: Platt/confidence chose 0 drafts -> run plain 1-token decode instead of forcing T=2 verify!
+                st.skipped_rounds++;
+                if (const std::string e = run_plain_step(a); !e.empty()) {
+                    st.nosort_samples += sampler.nosort_hits();
+                    return e;
+                }
+                continue;
+            }
         }
 
         tmp = seq;
@@ -1477,7 +1503,10 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
 
         // ---- Verify [a .. a + kk] in ONE trunk window (T = kk + 1 <= 8)
         const double tv = mtl::now_s();
-        if (const std::string e = fw.window(tmp.data(), a, kk + 1); !e.empty()) return e;
+        if (const std::string e = fw.window(tmp.data(), a, kk + 1); !e.empty()) {
+            st.nosort_samples += sampler.nosort_hits();
+            return e;
+        }
         const double verify_ms = (mtl::now_s() - tv) * 1e3;
         st.verify_ms += verify_ms;
 
@@ -1486,102 +1515,31 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
         if (greedy) {
             const int32_t* varg = fw.argmax();
             for (int j = 0; j <= kk; ++j) {
-                if (varg[j] < 0 || varg[j] >= vocab)
+                if (varg[j] < 0 || varg[j] >= vocab) {
+                    st.nosort_samples += sampler.nosort_hits();
                     return std::string(Forward::kNonfinite) + ": trunk argmax out of range";
+                }
             }
             while (acc < kk && drafts[acc] == varg[acc]) ++acc;
             bonus = varg[acc];
         } else {
-            // Exact lossless SpecInfer verification against the filtered target distribution (matching Sampler::pick
-            // verbatim: excluded_token, repeat_penalty over repeat_last, temperature, top_k, softmax, top_p).
-            // Since DFly2.1's draft proposal is deterministic argmax (q(d_j) = 1), accepting d_j with probability
-            // p_target(d_j) and on rejection sampling from p_target(v != d_j) / (1 - p_target(d_j)) is 100% lossless!
-            auto build_filtered_dist = [&](const float* row, const std::vector<int32_t>& hist,
-                                           std::vector<std::pair<float, int32_t>>& cand) -> bool {
-                cand.clear();
-                cand.reserve((size_t) vocab);
-                for (int v = 0; v < vocab; ++v) {
-                    if (!std::isfinite(row[v])) return false;
-                    if (v != scfg.excluded_token) cand.emplace_back(row[v], (int32_t) v);
-                }
-                if (cand.empty()) return false;
-                if (scfg.repeat_penalty != 1.0f && scfg.repeat_last > 0 && !hist.empty()) {
-                    const size_t from = hist.size() > (size_t) scfg.repeat_last
-                                            ? hist.size() - (size_t) scfg.repeat_last
-                                            : 0;
-                    std::unordered_set<int32_t> seen(hist.begin() + (long) from, hist.end());
-                    for (auto& c : cand)
-                        if (seen.count(c.second) != 0)
-                            c.first = c.first > 0.0f ? c.first / scfg.repeat_penalty : c.first * scfg.repeat_penalty;
-                }
-                const float inv_t = 1.0f / std::max(scfg.temperature, 1e-6f);
-                if (inv_t != 1.0f)
-                    for (auto& c : cand) c.first *= inv_t;
-                const size_t tk = scfg.top_k > 0 ? std::min<size_t>((size_t) scfg.top_k, cand.size()) : cand.size();
-                const auto order = [](const std::pair<float, int32_t>& x, const std::pair<float, int32_t>& y) {
-                    return x.first > y.first || (x.first == y.first && x.second < y.second);
-                };
-                if (tk == cand.size()) std::sort(cand.begin(), cand.end(), order);
-                else std::partial_sort(cand.begin(), cand.begin() + (long) tk, cand.end(), order);
-                cand.resize(tk);
-                const float mx = cand[0].first;
-                double sum = 0.0;
-                for (auto& c : cand) {
-                    c.first = std::exp(c.first - mx);
-                    sum += (double) c.first;
-                }
-                if (!(sum > 0.0)) {
-                    cand.resize(1);
-                    cand[0].first = 1.0f;
-                    return true;
-                }
-                for (auto& c : cand) c.first = (float) ((double) c.first / sum);
-                if (scfg.top_p < 1.0f) {
-                    double cum = 0.0;
-                    size_t keep = 0;
-                    for (; keep < cand.size(); ++keep) {
-                        cum += (double) cand[keep].first;
-                        if (cum >= (double) scfg.top_p) { ++keep; break; }
-                    }
-                    if (keep == 0) keep = 1;
-                    cand.resize(keep);
-                    double renorm = 0.0;
-                    for (const auto& c : cand) renorm += (double) c.first;
-                    if (renorm > 0.0)
-                        for (auto& c : cand) c.first = (float) ((double) c.first / renorm);
-                }
-                return true;
-            };
+            // X1 + X12: O(V) no-sort SpecInfer verification when top_k <= 0 && top_p >= 1.0 && min_p <= 0.0,
+            // and exact filtered verification (repeat/presence/frequency penalties, min_p, top_k, top_p) otherwise!
             const float* tlog = fw.logits();
-            std::vector<std::pair<float, int32_t>> cand;
             std::vector<int32_t> hcur = seq;
             for (int j = 0; j < kk; ++j) {
                 const float* row = tlog + (size_t) j * (size_t) vocab;
-                if (!build_filtered_dist(row, hcur, cand))
+                bool ok_acc = false;
+                int32_t slot_bonus = -1;
+                if (!sampler.verify_draft_slot(row, vocab, hcur, drafts[j], ok_acc, slot_bonus)) {
+                    st.nosort_samples += sampler.nosort_hits();
                     return std::string(Forward::kNonfinite) + ": non-finite target logits";
-                float p_draft = 0.0f;
-                for (const auto& c : cand)
-                    if (c.second == drafts[j]) { p_draft = c.first; break; }
-                if (u01(spec_rng) <= p_draft) {
+                }
+                if (ok_acc) {
                     hcur.push_back(drafts[j]);
                     ++acc;
                 } else {
-                    // Exact residual distribution: p_target(v != d_j) / (1 - p_target(d_j))
-                    double rem = 0.0;
-                    for (const auto& c : cand)
-                        if (c.second != drafts[j]) rem += (double) c.first;
-                    if (rem <= 0.0) {
-                        bonus = drafts[j];
-                    } else {
-                        const double target_u = (double) u01(spec_rng) * rem;
-                        double cum = 0.0;
-                        bonus = cand.back().second;
-                        for (const auto& c : cand) {
-                            if (c.second == drafts[j]) continue;
-                            cum += (double) c.first;
-                            if (target_u <= cum) { bonus = c.second; break; }
-                        }
-                    }
+                    bonus = slot_bonus;
                     break;
                 }
             }
@@ -1617,6 +1575,7 @@ std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32
         for (int j = 0; j < acc && made < max_new && !stopped; ++j) commit_tok(drafts[j]);
         if (made < max_new && !stopped) commit_tok(bonus);
     }
+    st.nosort_samples += sampler.nosort_hits();
     st.suffix_bypass_rounds += suffix_bypass.bypass_rounds();
     st.sam_queries += suffix_bypass.queries();
     st.sam_hits += suffix_bypass.hits();

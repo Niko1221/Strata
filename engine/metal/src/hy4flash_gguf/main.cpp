@@ -359,6 +359,38 @@ int main(int argc, char** argv) {
         std::printf("strata-hy4 %s\n", STRATA_VERSION_STR);
         return 0;
     }
+    // [X11] Fast header-only capability probe (`strata-hy4 --info [MODEL] [--vision-shard V]`) used by hy4_kind.py.
+    if (has_flag(argc, argv, "--info")) {
+        const char* info_model = flag_value(argc, argv, "--native", "--model");
+        if (info_model == nullptr) {
+            for (int i = 1; i + 1 < argc; ++i) {
+                if (std::strcmp(argv[i], "--info") == 0 && argv[i + 1][0] != '-') {
+                    info_model = argv[i + 1];
+                    break;
+                }
+            }
+        }
+        const char* vis = flag_value(argc, argv, "--vision-shard", "--vision");
+        int images_ok = 1;
+        if (vis != nullptr) {
+            struct stat st{};
+            images_ok = (::stat(vis, &st) == 0) ? 1 : 0;
+        }
+        if (info_model != nullptr) {
+            strata::hy4_flash::Model im;
+            if (const std::string err = strata::hy4_flash::open(im, info_model, 4096, false, "", true); err.empty()) {
+                const int eos = im.geo.stop_tokens.empty() ? -1 : (int) im.geo.stop_tokens[0];
+                std::printf("arch=hy4flash format=gguf backend=metal layers=%d hidden=%d vocab=%lld experts=%d eos=%d "
+                            "drafter=dfly2.1 images=%d version=%s\n",
+                            im.geo.trunk_blocks, im.geo.hidden_dim, (long long) im.geo.vocab_size,
+                            im.geo.n_experts, eos, images_ok, STRATA_VERSION_STR);
+                return 0;
+            }
+        }
+        std::printf("arch=hy4flash format=gguf backend=metal drafter=dfly2.1 images=%d version=%s\n",
+                    images_ok, STRATA_VERSION_STR);
+        return 0;
+    }
     if (argc < 2 || has_flag(argc, argv, "--help") || has_flag(argc, argv, "-h")) {
         usage(argv[0]);
         return argc < 2 ? 2 : 0;
@@ -385,8 +417,15 @@ int main(int argc, char** argv) {
 
     // Standalone binary supports --serve directly via strata::hy4_flash::run (serve.cpp).
     if (has_flag(argc, argv, "--serve")) return strata::hy4_flash::run(argc, argv);
+    // [F13] Offline --draft off / --no-draft strictly suppresses --mtp too.
+    bool draft_off_cli = has_flag(argc, argv, "--no-draft");
+    if (const char* dm = flag_value(argc, argv, "--draft")) {
+        std::string s(dm);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (s == "off" || s == "none" || s == "0" || s == "false") draft_off_cli = true;
+    }
     // --mtp: the MTP block's dense tensors are kept resident and the greedy loop drafts k a round
-    const bool want_mtp = has_flag(argc, argv, "--mtp");
+    const bool want_mtp = !draft_off_cli && has_flag(argc, argv, "--mtp");
     // The default is 2: a draft step's acceptance RISES with the generated length while a verify position's
     // marginal cost is flat, so the second draft pays for itself and a third adds little.  The emitted text does
     // not depend on k - the draft only proposes, the trunk's verify decides.

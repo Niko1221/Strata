@@ -10,6 +10,7 @@
 #pragma once
 
 #include "forward.h"
+#include "metal_sampler.h"
 #include "model.h"
 #include "mtl_rt.h"
 #include "strata/hy4flash_gguf/sampler.hpp"
@@ -30,6 +31,7 @@ struct DflyStats {
     uint64_t cand_hits = 0;           // rank-128 candidate scorer dispatches
     uint64_t mla_batched_hits = 0;    // v2 split-KV / slot-batched half8x8 DFly2.1 MLA dispatches
     uint64_t v2_gemv16_hits = 0;      // A1.2 v2 gemv16 / gemv16_pair / qmm dispatches inside DFly2.1
+    uint64_t nosort_samples = 0;      // X1 O(V) no-sort sampled verify/pick hits
     uint64_t engaged0_clamp_hits = 0; // C2 <2K engaged=0 split-KV clamp hits
     uint64_t suffix_bypass_rounds = 0;// C2 SuffixSamV2 0.00 ms bypass rounds
     uint64_t sam_queries = 0;         // C2 SuffixSamV2 total queries
@@ -57,7 +59,10 @@ public:
         backoff_len_ = 2;
         ema_acc_ = 1.5;
         ema_ratio_ = 0.15;   // draft_ms / verify_ms
+        ema_plain_ms_ = 0.0;
+        ema_spec_tps_ = 0.0;
         cur_k_ = max_k_;
+        rounds_ = 0;
     }
 
     int next_k() {
@@ -69,12 +74,23 @@ public:
         return cur_k_;
     }
 
+    void observe_plain(double plain_ms) {
+        if (!(plain_ms > 0.05)) return;
+        ema_plain_ms_ = (ema_plain_ms_ > 0.0) ? (0.75 * ema_plain_ms_ + 0.25 * plain_ms) : plain_ms;
+    }
+
     void observe(int offered, int accepted, double draft_ms, double verify_ms) {
         if (offered <= 0) return;
+        ++rounds_;
         ema_acc_ = 0.75 * ema_acc_ + 0.25 * (double) accepted;
         if (verify_ms > 0.05) {
             const double r = draft_ms / verify_ms;
             ema_ratio_ = 0.8 * ema_ratio_ + 0.2 * std::min(r, 2.0);
+        }
+        const double total_ms = draft_ms + verify_ms;
+        if (total_ms > 0.05) {
+            const double round_tps = (1.0 + (double) accepted) / total_ms;
+            ema_spec_tps_ = (ema_spec_tps_ > 0.0) ? (0.75 * ema_spec_tps_ + 0.25 * round_tps) : round_tps;
         }
         if (accepted == 0) {
             ++streak_zero_;
@@ -87,16 +103,36 @@ public:
             streak_zero_ = 0;
             backoff_len_ = 2;
         }
+        // X9: Compare measured speculative tokens/ms directly against measured plain 1-token decode when available;
+        // if drafting genuinely loses (< 0.98x plain speed), allow adaptive pause (cooldown -> 0 drafts)!
+        if (ema_plain_ms_ > 0.0 && ema_spec_tps_ > 0.0 && rounds_ >= 4) {
+            const double plain_tps = 1.0 / ema_plain_ms_;
+            if (ema_spec_tps_ < 0.98 * plain_tps) {
+                if (cur_k_ > 1) {
+                    --cur_k_;
+                } else {
+                    cooldown_ = std::max(cooldown_, backoff_len_);
+                    backoff_len_ = std::min(backoff_len_ * 2, 32);
+                }
+                return;
+            }
+        }
         // If net throughput gain (1 + ema_acc) / (1 + ema_ratio) dips below 1.03 on a tight card, shrink K or pause.
         const double gain = (1.0 + ema_acc_) / (1.0 + ema_ratio_);
-        if (gain < 1.03 && cur_k_ > 1) {
-            --cur_k_;
+        if (gain < 1.03) {
+            if (cur_k_ > 1) {
+                --cur_k_;
+            } else if (rounds_ >= 6 && ema_acc_ < 0.35) {
+                cooldown_ = std::max(cooldown_, backoff_len_);
+                backoff_len_ = std::min(backoff_len_ * 2, 32);
+            }
         } else if (gain > 1.35 && cur_k_ < max_k_ && accepted >= cur_k_ - 1) {
             ++cur_k_;
         }
     }
 
     int max_k() const { return max_k_; }
+    double ema_plain_ms() const { return ema_plain_ms_; }
 
 private:
     int max_k_ = 5;
@@ -104,8 +140,11 @@ private:
     int cooldown_ = 0;
     int streak_zero_ = 0;
     int backoff_len_ = 2;
+    int rounds_ = 0;
     double ema_acc_ = 1.5;
     double ema_ratio_ = 0.15;
+    double ema_plain_ms_ = 0.0;
+    double ema_spec_tps_ = 0.0;
 };
 
 class Dfly21 {
@@ -197,7 +236,16 @@ std::string auto_discover_dfly21(const std::string& model_path);
 /// and adaptive backoff.  `seq` holds the prompt tokens on entry; `fw.last_token()` / `fw.last_logits()` /
 /// `fw.last_hidden()` hold the trunk's state at the end of the prompt.
 std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32_t>& seq, int max_new, int k,
-                                    int context, const SamplerConfig& scfg, const std::function<bool(int32_t)>& is_stop,
-                                    const std::function<void(int32_t)>& emit, const char*& finish_out);
+                                    int context, const MetalSamplerConfig& scfg, const std::function<bool(int32_t)>& is_stop,
+                                    const std::function<void(int32_t)>& emit, const char*& finish_out,
+                                    const std::function<bool()>& cancelled = {});
+
+inline std::string dfly_speculative_decode(Forward& fw, Dfly21& dfly, std::vector<int32_t>& seq, int max_new, int k,
+                                           int context, const SamplerConfig& scfg, const std::function<bool(int32_t)>& is_stop,
+                                           const std::function<void(int32_t)>& emit, const char*& finish_out,
+                                           const std::function<bool()>& cancelled = {}) {
+    return dfly_speculative_decode(fw, dfly, seq, max_new, k, context, MetalSamplerConfig::from_base(scfg),
+                                   is_stop, emit, finish_out, cancelled);
+}
 
 }  // namespace strata::hy4_flash

@@ -32,6 +32,7 @@
 #include "experts.h"
 #include "forward.h"
 #include "metal_convcache_3tier.h"
+#include "metal_sampler.h"
 #include "vis_bundle.h"
 #include "vis_pos.h"
 #include "vis_tower.h"
@@ -42,11 +43,18 @@
 #include "strata/hy4flash_gguf/sampler.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::hy4_flash {
@@ -60,6 +68,62 @@ constexpr int32_t kContextMax = 1048576;   // SWA 30x528 ring buffers shrink 128
 constexpr int kMropeSection[3] = {12, 10, 10};
 
 constexpr int kPrefillChunkDefault = 4096;   ///< the Mac default; --prefill-chunk overrides it
+
+/// X12: Read stdin on a dedicated background thread so STOP / QUIT can interrupt active prefill or decode!
+class ServeLines {
+public:
+    static std::shared_ptr<ServeLines> start() {
+        auto lines = std::make_shared<ServeLines>();
+        std::thread([lines] { lines->read(); }).detach();
+        return lines;
+    }
+
+    bool next(std::string& out) {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [this] { return !q_.empty() || eof_; });
+        if (q_.empty()) return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+
+    /// Non-blocking check for STOP or QUIT without consuming queued GEN/GENI requests.
+    bool poll_control(std::string& out) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (q_.empty()) return false;
+        if (q_.front() != "STOP" && q_.front() != "QUIT") return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+
+    bool eof() const { return eof_.load(std::memory_order_relaxed); }
+
+private:
+    void read() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                q_.push_back(std::move(line));
+            }
+            cv_.notify_one();
+        }
+        eof_.store(true, std::memory_order_relaxed);
+        cv_.notify_all();
+    }
+
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<std::string> q_;
+    std::atomic<bool> eof_{false};
+};
+
+std::string lower_ascii(std::string s) {
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    return s;
+}
 
 const char* flag_value(int argc, char** argv, const char* flag, const char* alias = nullptr) {
     for (int i = 1; i + 1 < argc; ++i)
@@ -76,7 +140,7 @@ bool has_flag(int argc, char** argv, const char* flag) {
 
 struct Request {
     int max_new = 0;
-    SamplerConfig sampler;
+    MetalSamplerConfig sampler;
     bool ignore_eos = false;
     bool preserve_reply = true;   ///< G3: preserve exact generated reply tokens across BPE re-tokenization
     bool cache_prompt = true;     ///< prefix / G4 KV reuse toggle per request
@@ -87,7 +151,7 @@ struct Request {
 /// `GEN <max_new> [key=value ...] <id,id,...>`, or `GENI <max_new> [key=value ...] <file> <id,id,...>`;
 /// `base` supplies what the line does not override.  The picture file is the field BEFORE the ids, which
 /// is how terminal/serve/server.py writes it (`GENI {left}{keys}{pf} {embeddings}` then the ids).
-bool parse_gen(const std::string& line, const SamplerConfig& base, Request& out, std::string& err) {
+bool parse_gen(const std::string& line, const MetalSamplerConfig& base, Request& out, std::string& err) {
     std::vector<std::string> f;
     for (size_t i = 0; i < line.size();) {
         while (i < line.size() && line[i] == ' ') ++i;
@@ -108,6 +172,11 @@ bool parse_gen(const std::string& line, const SamplerConfig& base, Request& out,
         if (k == "temperature") out.sampler.temperature = (float) std::atof(v.c_str());
         else if (k == "top_p") out.sampler.top_p = (float) std::atof(v.c_str());
         else if (k == "top_k") out.sampler.top_k = std::atoi(v.c_str());
+        else if (k == "min_p") out.sampler.min_p = (float) std::atof(v.c_str());
+        else if (k == "repeat_penalty") out.sampler.repeat_penalty = (float) std::atof(v.c_str());
+        else if (k == "repeat_last") out.sampler.repeat_last = std::atoi(v.c_str());
+        else if (k == "presence_penalty") out.sampler.presence_penalty = (float) std::atof(v.c_str());
+        else if (k == "frequency_penalty") out.sampler.frequency_penalty = (float) std::atof(v.c_str());
         else if (k == "seed") out.sampler.seed = std::strtoull(v.c_str(), nullptr, 10);
         else if (k == "ignore_eos") out.ignore_eos = v == "1";
         else if (k == "preserve_reply") out.preserve_reply = (v != "0");
@@ -199,21 +268,51 @@ int run(int argc, char** argv) {
         return 2;
     }
 
-    // Drafter selection: DFly2.1 ON by default when --draft-model is provided or auto-discovered beside shard 1
-    // (unless --no-draft or --draft off|none|mtp); --mtp / --draft mtp selects built-in blk.42 MTP.
+    // [F13] (#7376) Drafter selection (last-wins, case-insensitive):
+    // DFly2.1 ON by default when --draft-model is provided or auto-discovered beside shard 1,
+    // UNLESS --no-draft or --draft/--drafting off|none|0|false|no|disabled is passed (NEVER auto-discovers when off!).
     std::string draft_mode = "auto";
-    if (const char* dm = flag_value(argc, argv, "--draft")) draft_mode = dm;
-    if (has_flag(argc, argv, "--no-draft")) draft_mode = "off";
-    const bool draft_is_off = (draft_mode == "off" || draft_mode == "none");
+    bool explicit_draft_off = false;
+    bool flag_mtp = false;
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "--no-draft") == 0) {
+            draft_mode = "off";
+            explicit_draft_off = true;
+            flag_mtp = false;
+        } else if (std::strcmp(a, "--mtp") == 0) {
+            draft_mode = "mtp";
+            explicit_draft_off = false;
+            flag_mtp = true;
+        } else if ((std::strcmp(a, "--draft") == 0 || std::strcmp(a, "--drafting") == 0) && i + 1 < argc) {
+            draft_mode = lower_ascii(argv[++i]);
+            explicit_draft_off = (draft_mode == "off" || draft_mode == "none" || draft_mode == "0" ||
+                                  draft_mode == "false" || draft_mode == "no" || draft_mode == "disabled");
+            if (explicit_draft_off) flag_mtp = false;
+        } else if (std::strncmp(a, "--draft=", 8) == 0) {
+            draft_mode = lower_ascii(a + 8);
+            explicit_draft_off = (draft_mode == "off" || draft_mode == "none" || draft_mode == "0" ||
+                                  draft_mode == "false" || draft_mode == "no" || draft_mode == "disabled");
+            if (explicit_draft_off) flag_mtp = false;
+        } else if (std::strncmp(a, "--drafting=", 11) == 0) {
+            draft_mode = lower_ascii(a + 11);
+            explicit_draft_off = (draft_mode == "off" || draft_mode == "none" || draft_mode == "0" ||
+                                  draft_mode == "false" || draft_mode == "no" || draft_mode == "disabled");
+            if (explicit_draft_off) flag_mtp = false;
+        }
+    }
+    const bool draft_is_off = explicit_draft_off;
     const bool draft_is_dfly = (draft_mode == "dfly" || draft_mode == "dfly2" ||
-                                draft_mode == "dfly21" || draft_mode == "dfly2.1");
+                                draft_mode == "dfly21" || draft_mode == "dfly2.1" ||
+                                draft_mode == "on" || draft_mode == "1" || draft_mode == "true" ||
+                                draft_mode == "yes");
     const bool draft_is_mtp = (draft_mode == "mtp");
     if (!draft_is_off && !draft_is_dfly && !draft_is_mtp && draft_mode != "auto") {
-        std::fprintf(stderr, "strata hy4_flash: --draft %s: expected auto, dfly, dfly2, dfly21, dfly2.1, mtp, off, or none\n",
+        std::fprintf(stderr,
+                     "strata hy4_flash: --draft %s: expected auto, dfly, dfly2, dfly21, dfly2.1, mtp, off, or none\n",
                      draft_mode.c_str());
         return 2;
     }
-    const bool flag_mtp = has_flag(argc, argv, "--mtp");
     const char* draft_model_flag = flag_value(argc, argv, "--draft-model");
     std::string dfly_path;
     if (!draft_is_off && !draft_is_mtp && !flag_mtp) {
@@ -224,8 +323,9 @@ int run(int argc, char** argv) {
     const bool want_dfly = !dfly_path.empty() && !draft_is_off && !draft_is_mtp && !flag_mtp;
     const bool want_mtp = !want_dfly && !draft_is_off && (flag_mtp || draft_is_mtp);
 
-    int draft_k = want_dfly ? 5 : 2;
+    int draft_k = want_dfly ? 5 : (want_mtp ? 2 : 0);
     if (const char* v = flag_value(argc, argv, "--draft-tokens", "--draft-max")) draft_k = std::atoi(v);
+    if (draft_is_off) draft_k = 0;
     if (draft_k < 0 || draft_k >= strata::hy4_flash::Forward::kMaxWindow) {
         std::fprintf(stderr, "strata hy4_flash: --draft-tokens %d is outside 0..%d\n", draft_k,
                      strata::hy4_flash::Forward::kMaxWindow - 1);
@@ -242,6 +342,25 @@ int run(int argc, char** argv) {
     // --kv-resident is accepted and cleanly ignored on Apple Silicon unified memory (KV already lives in UMA).
     if (const char* kvr = flag_value(argc, argv, "--kv-resident")) {
         std::fprintf(stderr, "  kv resident    --kv-resident %s accepted (unified memory: full KV already resident)\n", kvr);
+    }
+    // [X12] Explicit stderr diagnostics for flags that differ on Metal instead of silent ignore.
+    if (const char* kvf = flag_value(argc, argv, "--kv", "--kv-type")) {
+        const std::string kvs = lower_ascii(kvf);
+        if (kvs != "fp16" && kvs != "f16" && kvs != "auto") {
+            std::fprintf(stderr,
+                         "strata hy4_flash: warning: --kv %s requested, but Metal Hy4.1-Flash uses FP16 MLA KV cache "
+                         "(SWA ring buffers cap 128K KV to 1.70 GiB); continuing with FP16 KV\n",
+                         kvf);
+        }
+    }
+    if (const char* parf = flag_value(argc, argv, "--parallel")) {
+        const int par_n = std::atoi(parf);
+        if (par_n > 1) {
+            std::fprintf(stderr,
+                         "strata hy4_flash: warning: --parallel %d requested, but Metal Hy4.1-Flash executes 1 active "
+                         "request slot at a time (queued requests serialize safely); continuing with parallel=1\n",
+                         par_n);
+        }
     }
 
     // #11148 + C5 3-Tier Session Offload (UMA <-> Host RAM <-> NVMe SSD, default ON)
@@ -279,14 +398,18 @@ int run(int argc, char** argv) {
     const char* expert_stats_out = flag_value(argc, argv, "--expert-stats-out");
     strata::hy4_flash::ExpertMask exp_mask;
 
-    SamplerConfig base;
+    SamplerConfig base_raw;
     {
         std::string err;
-        if (!sampler_config_from_args(argc, argv, base, err)) {
+        if (!sampler_config_from_args(argc, argv, base_raw, err)) {
             std::fprintf(stderr, "strata hy4_flash: %s\n", err.c_str());
             return 2;
         }
     }
+    MetalSamplerConfig base = MetalSamplerConfig::from_base(base_raw);
+    if (const char* v = flag_value(argc, argv, "--min-p")) base.min_p = (float) std::atof(v);
+    if (const char* v = flag_value(argc, argv, "--presence-penalty")) base.presence_penalty = (float) std::atof(v);
+    if (const char* v = flag_value(argc, argv, "--frequency-penalty")) base.frequency_penalty = (float) std::atof(v);
 
     // Keep token_embd resident when DFly2.1 is active on >= 48 GB Macs so all k logit-correction slots execute
     // in a single Metal command buffer via GPU gather (eliminating k-1 host syncs & disk preads per step).
@@ -322,9 +445,32 @@ int run(int argc, char** argv) {
     strata::hy4_flash::Forward fw;
     strata::hy4_flash::Mtp mtp;
     strata::hy4_flash::Dfly21 dfly;
-    if (const std::string err = fw.open(m, cx, pack, strata::hy4_flash::Prefill::from_env(chunk)); !err.empty()) {
-        std::fprintf(stderr, "strata hy4_flash: the forward pass could not start: %s\n", err.c_str());
-        return 2;
+    // [X10] Clean Metal OOM recovery: automatically halve --prefill-chunk on OOM before failing with an actionable ERR.
+    {
+        std::string fw_err;
+        int active_chunk = chunk;
+        while (true) {
+            fw_err = fw.open(m, cx, pack, strata::hy4_flash::Prefill::from_env(active_chunk));
+            if (fw_err.empty()) break;
+            if (strata::hy4_flash::Forward::is_oom(fw_err) && active_chunk > m.geo.idx_kpool && active_chunk >= 1024) {
+                const int next_chunk = std::max(m.geo.idx_kpool, (active_chunk / 2 / m.geo.idx_kpool) * m.geo.idx_kpool);
+                if (next_chunk > 0 && next_chunk < active_chunk) {
+                    std::fprintf(stderr, "strata hy4_flash: %s — retrying with smaller --prefill-chunk %d\n",
+                                 fw_err.c_str(), next_chunk);
+                    active_chunk = next_chunk;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (!fw_err.empty()) {
+            if (strata::hy4_flash::Forward::is_oom(fw_err)) {
+                say_err(fw_err + " (try lowering --context or --prefill-chunk)");
+            }
+            std::fprintf(stderr, "strata hy4_flash: the forward pass could not start: %s\n", fw_err.c_str());
+            return 2;
+        }
+        chunk = active_chunk;
     }
     if (expert_mask_path != nullptr) {
         std::string merr;
@@ -433,8 +579,16 @@ int run(int argc, char** argv) {
         cx.enable_residency_set();
     }
 
-    // C5: 3-tier UMA <-> Host RAM <-> NVMe SSD session cache (default ON, zero env vars!)
+    // C5 + X3 + X11: 3-tier UMA <-> Host RAM <-> NVMe SSD session cache + fast ~18 MB SWA-ring turn checkpoints
+    // + persisted vision image spans + async background session write!
+    struct FastSwaEntry {
+        strata::hy4_flash::Forward::SwaRingCheckpoint ckpt;
+        std::vector<SessionImageSpan> image_spans;
+    };
+    constexpr size_t kMaxSwaRingCkpts = 8;
+    std::vector<FastSwaEntry> swa_ckpts;
     std::vector<int32_t> live_keys;
+    std::vector<SessionImageSpan> live_image_spans;
     bool live_valid = false;
     int32_t live_mrope_delta = 0;
     MetalConvCache3Tier conv_cache;
@@ -445,16 +599,47 @@ int run(int argc, char** argv) {
                         SessionDiskStore::kDefaultMinFreeBytes, fw.idxc_cols());
         std::fprintf(stderr, "  %s\n", conv_cache.telemetry_info_line().c_str());
     }
-    auto save_ckpt = [&](const std::vector<int32_t>& keys, int32_t mdelta) {
+    auto save_swa_ckpt = [&](const std::vector<int32_t>& keys, const std::vector<SessionImageSpan>& spans,
+                             int32_t mdelta) {
+        if (!prefix_cache_on || want_mtp || (int) keys.size() < conv_cache_min_tokens) return;
+        FastSwaEntry entry;
+        if (!fw.checkpoint_save_swa_ring(entry.ckpt, (int32_t) keys.size())) return;
+        entry.ckpt.keys = keys;
+        entry.ckpt.mrope_delta = mdelta;
+        for (const auto& sp : spans) {
+            if (sp.start + sp.rows <= entry.ckpt.used) entry.image_spans.push_back(sp);
+        }
+        // Replace existing entry of same length+keys if present, else append bounded LRU.
+        for (auto it = swa_ckpts.begin(); it != swa_ckpts.end(); ++it) {
+            if (it->ckpt.used == entry.ckpt.used && it->ckpt.keys == entry.ckpt.keys) {
+                swa_ckpts.erase(it);
+                break;
+            }
+        }
+        while (swa_ckpts.size() >= kMaxSwaRingCkpts) swa_ckpts.erase(swa_ckpts.begin());
+        swa_ckpts.push_back(std::move(entry));
+    };
+    auto save_ckpt_async = [&](const std::vector<int32_t>& keys, const std::vector<SessionImageSpan>& spans,
+                               int32_t mdelta) {
         if (!conv_cache.on || want_mtp) return;
-        conv_cache.park(fw, keys, /*protect_id=*/0, {}, {}, mdelta);
+        conv_cache.park_async(fw, keys, /*protect_id=*/0, spans, {}, mdelta);
     };
 
     fw.print_active_features(dfly.ready() ? dfly.rv_candidates() : 0);
-    std::printf("READY %d\n", context);
+    // [X11] Emit HY-01 d capability INFO line BEFORE READY so server.py reports vision/drafter/features accurately!
+    const char* active_drafter = dfly.ready() ? "dfly2.1" : (want_mtp ? "mtp" : "off");
+    std::printf("INFO engine=strata-hy4-metal arch=hy4flash backend=metal layers=%d vocab=%lld chunk=%d "
+                "drafter=%s images=%d vision_mode=%s resident_uma=%d "
+                "hy4_flash_raw_completion=1 hy4_flash_exact_reply=1 hy4_flash_image_prefix_reuse=1\n",
+                m.geo.trunk_blocks, (long long) vocab, chunk, active_drafter,
+                vshard.loaded() ? 1 : 0, vision_use_gpu ? "gpu" : "cpu", m.resident_uma ? 1 : 0);
+    // [X12] Background stdin reader enables mid-request STOP cancellation (`READY <ctx> stop`).
+    auto lines = ServeLines::start();
+    std::printf("READY %d stop\n", context);
     std::fflush(stdout);
 
     auto flush_stats_out = [&]() {
+        conv_cache.flush_async();
         if (expert_stats_out != nullptr && fw.expert_stats_enabled()) {
             std::string serr;
             if (!fw.expert_stats().dump_to_path(expert_stats_out, serr)) {
@@ -469,19 +654,20 @@ int run(int argc, char** argv) {
         }
     };
 
+    uint64_t total_plain_nosort = 0;
+    bool pending_quit = false;
     std::string line;
-    while (true) {
-        if (!std::getline(std::cin, line)) {
+    while (!pending_quit) {
+        if (!lines->next(line)) {
             flush_stats_out();
             return 0;
         }
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line.empty()) continue;
         if (line == "QUIT") {
             flush_stats_out();
             return 0;
         }
-        if (line == "STOP") continue;   // nothing is running; READY did not promise mid-request STOP
+        if (line == "STOP") continue;   // idle STOP between requests is a harmless no-op
         if (line == "STATS_RESET") {
             fw.enable_expert_stats(true);
             fw.reset_expert_stats();
@@ -581,54 +767,117 @@ int run(int argc, char** argv) {
             continue;
         }
 
-        // ---- #11148 + G4 + C5 3-tier prefix-cache lookup (Tier-1 UMA live -> Tier-2 RAM -> Tier-3 NVMe SSD) -------
+        // Build prompt SessionImageSpan descriptors for G4 / X11 vision persistence across RAM & SSD tiers.
+        std::vector<SessionImageSpan> p_spans;
+        p_spans.reserve(isp.size());
+        for (size_t i = 0; i < isp.size(); ++i) {
+            const uint64_t ih = i < img_hashes.size() ? img_hashes[i] : 0ull;
+            p_spans.push_back(SessionImageSpan{(int32_t) isp[i].start, (int32_t) isp[i].count, ih});
+        }
+
+        // ---- #11148 + G4 + X3 + C5 prefix-cache lookup:
+        //      Tier-1 live UMA -> Tier-1.5 fast ~18 MB SWA-ring checkpoint (~2 ms!) -> Tier-2 RAM -> Tier-3 NVMe SSD
         int reuse = 0;
         int32_t reused_mrope_delta = 0;
+        std::vector<SessionImageSpan> reused_image_spans;
+        bool restored_from_tier = false;
         const bool can_reuse = prefix_cache_on && rq.cache_prompt && !want_mtp && seq.size() >= 2;
         if (can_reuse) {
             const uint32_t ring = fw.swa_ring_len();
             const int win = m.geo.sliding_window;
             int live_len = 0;
             if (live_valid && !live_keys.empty()) {
-                const int raw_lcp = common_prefix_len(live_keys, key_ids);
-                const int lcp = clamp_prefix_for_images(raw_lcp, isp, (int) seq.size());
+                const int raw_lcp = std::min(common_prefix_len(live_keys, key_ids), (int) seq.size() - 1);
+                const int img_safe = has_images ? image_safe_prefix_spans(raw_lcp, live_image_spans, p_spans) : raw_lcp;
+                const int lcp = clamp_prefix_for_images(img_safe, isp, (int) seq.size());
                 if (lcp > 0 && swa_truncate_safe((int) live_keys.size(), lcp, ring, win)) {
                     live_len = lcp;
                 }
             }
+
+            // [X3] Fast ~18.25 MB SWA-ring checkpoint match against live UMA sparse KV + indexer cache!
+            int best_swa_idx = -1;
+            int best_swa_len = live_len;
+            if (live_valid && !live_keys.empty()) {
+                for (int ci = (int) swa_ckpts.size() - 1; ci >= 0; --ci) {
+                    const auto& c = swa_ckpts[(size_t) ci];
+                    // Valid ONLY while live UMA sparse KV [0..c.used) has never been overwritten!
+                    if (c.ckpt.used <= 0 || c.ckpt.used > (int) live_keys.size()) continue;
+                    if (common_prefix_len(live_keys, c.ckpt.keys) < c.ckpt.used) continue;
+                    const int raw_lcp = std::min(common_prefix_len(c.ckpt.keys, key_ids), (int) seq.size() - 1);
+                    const int img_safe = has_images ? image_safe_prefix_spans(raw_lcp, c.image_spans, p_spans) : raw_lcp;
+                    const int lcp = clamp_prefix_for_images(img_safe, isp, (int) seq.size());
+                    if (lcp > best_swa_len && swa_truncate_safe(c.ckpt.used, lcp, ring, win)) {
+                        best_swa_len = lcp;
+                        best_swa_idx = ci;
+                    }
+                }
+            }
+
+            const int local_best = std::max(live_len, best_swa_len);
             MetalConvCache3Tier::Pick tier_pick;
             if (conv_cache.on) {
-                std::vector<SessionImageSpan> p_spans;
-                p_spans.reserve(isp.size());
-                for (size_t i = 0; i < isp.size(); ++i) {
-                    const uint64_t ih = i < img_hashes.size() ? img_hashes[i] : 0ull;
-                    p_spans.push_back(SessionImageSpan{(int32_t) isp[i].start, (int32_t) isp[i].count, ih});
-                }
-                tier_pick = conv_cache.find_best(key_ids, p_spans, live_len);
+                tier_pick = conv_cache.find_best(key_ids, p_spans, local_best);
                 if (tier_pick.valid()) {
-                    const int clamped = clamp_prefix_for_images(tier_pick.matched_tokens, isp, (int) seq.size());
-                    if (clamped <= live_len || clamped < conv_cache_min_tokens) tier_pick = {};
+                    const int clamped = clamp_prefix_for_images(
+                        std::min(tier_pick.matched_tokens, (int) seq.size() - 1), isp, (int) seq.size());
+                    if (clamped <= local_best || clamped < conv_cache_min_tokens) tier_pick = {};
                     else tier_pick.matched_tokens = clamped;
                 }
             }
+
             if (tier_pick.valid()) {
                 int32_t restored_mdelta = 0;
-                if (conv_cache.restore(fw, tier_pick, nullptr, &restored_mdelta)) {
+                std::vector<SessionImageSpan> restored_spans;
+                if (conv_cache.restore(fw, tier_pick, nullptr, &restored_mdelta, &restored_spans)) {
                     reuse = tier_pick.matched_tokens;
                     reused_mrope_delta = restored_mdelta;
+                    reused_image_spans = std::move(restored_spans);
+                    restored_from_tier = true;
+                }
+            } else if (best_swa_idx >= 0) {
+                const auto& c = swa_ckpts[(size_t) best_swa_idx];
+                if (fw.checkpoint_restore_swa_ring(c.ckpt)) {
+                    if (best_swa_len < c.ckpt.used) fw.rollback_swa(best_swa_len);
+                    reuse = best_swa_len;
+                    reused_mrope_delta = c.ckpt.mrope_delta;
+                    reused_image_spans = c.image_spans;
                 }
             } else if (live_len > 0) {
                 fw.rollback_swa(live_len);
                 reuse = live_len;
                 reused_mrope_delta = live_mrope_delta;
+                reused_image_spans = live_image_spans;
             }
         }
         if (reuse == 0) {
             fw.reset();
             if (want_mtp) mtp.reset();
+            swa_ckpts.clear();
             reused_mrope_delta = 0;
+            reused_image_spans.clear();
+        } else if (restored_from_tier) {
+            // Live UMA sparse KV was replaced from Tier-2/3 -> drop stale SWA checkpoints from prior conversation.
+            swa_ckpts.clear();
+        } else {
+            // Keep only SWA checkpoints wholly contained in the untouched [0..reuse) prefix!
+            swa_ckpts.erase(
+                std::remove_if(swa_ckpts.begin(), swa_ckpts.end(), [&](const FastSwaEntry& e) {
+                    return e.ckpt.used > reuse || common_prefix_len(e.ckpt.keys, key_ids) < e.ckpt.used;
+                }),
+                swa_ckpts.end());
         }
         live_valid = false;
+
+        // Track active image spans for this request (persisted into SWA ckpts and async Tier-2/3 saves).
+        std::vector<SessionImageSpan> active_image_spans;
+        if (has_images) {
+            active_image_spans = p_spans;
+        } else if (reuse > 0 && !reused_image_spans.empty()) {
+            for (const auto& sp : reused_image_spans) {
+                if (sp.start + sp.rows <= reuse) active_image_spans.push_back(sp);
+            }
+        }
 
         // ---- G4 step 2: encode ONLY uncached pictures (0 ms ViT when reused), always set 3D M-RoPE --
         std::vector<float> rows;
@@ -697,13 +946,35 @@ int run(int argc, char** argv) {
             ~ClearImages() { fw.set_image_prompt(nullptr, nullptr, 0, 0, 0, 0); }
         } clear_images{fw};
 
+        // [X12] Per-request STOP / QUIT cancellation predicate checked between chunks and tokens.
+        bool req_stopped = false;
+        auto check_cancelled = [&]() -> bool {
+            if (req_stopped) return true;
+            std::string ctrl;
+            while (lines->poll_control(ctrl)) {
+                if (ctrl == "STOP") req_stopped = true;
+                else if (ctrl == "QUIT") { req_stopped = true; pending_quit = true; }
+            }
+            return req_stopped;
+        };
+
         const size_t prompt_len = seq.size();
         const std::vector<int32_t> prompt_keys = key_ids;
 
         const double t_start = mtl::now_s();
         strata::hy4_flash::Forward::PrefillSink sink;
         if (want_mtp) sink.hidden = [&](int pos, int n, const float* h) { mtp.set_hidden(pos + 1, n, h); };
-        if (const std::string e = fw.prompt_from(seq.data(), (int) seq.size(), reuse, sink); !e.empty()) {
+        if (const std::string e = fw.prompt_from(seq.data(), (int) seq.size(), reuse, sink, nullptr, check_cancelled);
+            !e.empty()) {
+            if (strata::hy4_flash::Forward::is_cancelled(e)) {
+                fw.reset();
+                if (want_mtp) mtp.reset();
+                swa_ckpts.clear();
+                std::printf("DONE 0 %d %.1f %.1f stopped 0 0 %d\n", (int) seq.size(),
+                            (mtl::now_s() - t_start) * 1e3, 0.0, reuse);
+                std::fflush(stdout);
+                continue;
+            }
             if (strata::hy4_flash::Forward::is_nonfinite(e)) {
                 std::printf("DONE 0 %d %.1f %.1f nonfinite 0 0 %d\n", (int) seq.size(),
                             (mtl::now_s() - t_start) * 1e3, 0.0, reuse);
@@ -714,12 +985,13 @@ int run(int argc, char** argv) {
             continue;
         }
         const double prompt_ms = (mtl::now_s() - t_start) * 1e3;
-        if (rq.cache_prompt) save_ckpt(prompt_keys, mrope_delta);
+        // [X3] Fast ~2 ms SWA-ring-only checkpoint at prompt boundary (replaces 400-2000 ms synchronous full-state copy!).
+        if (rq.cache_prompt) save_swa_ckpt(prompt_keys, active_image_spans, mrope_delta);
 
         int produced = 0;
         const char* finish = "length";
-        const bool greedy = rq.sampler.greedy();
-        Sampler sampler(rq.sampler);
+        const bool greedy = rq.sampler.greedy() && !rq.sampler.has_penalties();
+        MetalFastSampler sampler(rq.sampler);
         const std::vector<int32_t> req_stop = rq.ignore_eos ? std::vector<int32_t>{} : stop_ids;
         const auto is_stop = [&req_stop](int32_t id) {
             for (const int32_t s : req_stop) if (s == id) return true;
@@ -737,21 +1009,24 @@ int run(int argc, char** argv) {
                     std::printf("T %d\n", (int) tok);
                     std::fflush(stdout);
                 },
-                finish);
+                finish, check_cancelled);
         } else if (greedy && want_mtp && draft_k > 0) {
             bool stopped = false;
             decode_err = strata::hy4_flash::speculative_greedy(
                 fw, mtp, seq, rq.max_new, draft_k, context, strata::hy4_flash::MtpProbe::none,
                 [&](int32_t tok) {
                     if (stopped) return;
+                    if (check_cancelled()) { stopped = true; finish = "stopped"; return; }
                     if (is_stop(tok)) { stopped = true; finish = "stop"; return; }
                     ++produced;
                     std::printf("T %d\n", (int) tok);
                     std::fflush(stdout);
                 },
-                [&]() { return stopped; });
+                [&]() { return stopped || check_cancelled(); });
+            if (req_stopped && std::strcmp(finish, "stop") != 0) finish = "stopped";
         } else {
             for (int i = 0; i < rq.max_new; ++i) {
+                if (check_cancelled()) { finish = "stopped"; break; }
                 int32_t next;
                 if (greedy) {
                     next = fw.last_token();
@@ -766,12 +1041,16 @@ int run(int argc, char** argv) {
                 std::printf("T %d\n", (int) next);
                 std::fflush(stdout);
                 if ((int32_t) seq.size() >= context) break;
+                if (check_cancelled()) { finish = "stopped"; break; }
                 if (const std::string e = fw.window(seq.data(), (int) seq.size() - 1, 1); !e.empty()) {
                     decode_err = e;
                     break;
                 }
             }
         }
+        // [X3] Capture decode_ms IMMEDIATELY after decode finishes — NEVER charge post-turn checkpoint or session save!
+        const double decode_ms = (mtl::now_s() - t_decode) * 1e3;
+        total_plain_nosort += sampler.nosort_hits();
         if (!decode_err.empty()) {
             if (!strata::hy4_flash::Forward::is_nonfinite(decode_err)) {
                 say_err("decode: " + decode_err);
@@ -779,6 +1058,16 @@ int run(int argc, char** argv) {
             }
             finish = "nonfinite";
         }
+
+        const unsigned long long acc =
+            (unsigned long long) ((dfly.ready() ? dfly.stats().accepted : (want_mtp ? mtp.stats().accepted : 0)) - acc0);
+        const unsigned long long off =
+            (unsigned long long) ((dfly.ready() ? dfly.stats().offered : (want_mtp ? mtp.stats().offered : 0)) - off0);
+        // [X3] Emit DONE immediately BEFORE post-turn checkpointing / async background session save!
+        std::printf("DONE %d %d %.1f %.1f %s %llu %llu %d\n", produced, (int) prompt_len, prompt_ms, decode_ms,
+                    finish, acc, off, reuse);
+        std::fflush(stdout);
+
         if (std::strcmp(finish, "nonfinite") != 0 && fw.snapshot_used() > 0) {
             std::vector<int32_t> full_keys = prompt_keys;
             if (seq.size() > prompt_len) {
@@ -786,28 +1075,30 @@ int run(int argc, char** argv) {
             }
             live_keys.assign(full_keys.begin(),
                              full_keys.begin() + std::min<size_t>((size_t) fw.snapshot_used(), full_keys.size()));
+            live_image_spans = active_image_spans;
             live_mrope_delta = mrope_delta;
             live_valid = true;
-            if (rq.cache_prompt) save_ckpt(live_keys, mrope_delta);
+            if (rq.cache_prompt) {
+                // Fast ~2 ms SWA-ring checkpoint + async background full session save (X3 + X11)!
+                save_swa_ckpt(live_keys, live_image_spans, mrope_delta);
+                save_ckpt_async(live_keys, live_image_spans, mrope_delta);
+            }
             if (g3_env_on && rq.preserve_reply && g3_vocab.ready() && produced > 0 && seq.size() > prompt_len) {
                 reply_ledger.record(prompt_keys, seq.data() + prompt_len, seq.size() - prompt_len, stop_ids, g3_vocab);
             }
         }
-        const double decode_ms = (mtl::now_s() - t_decode) * 1e3;
-        const unsigned long long acc =
-            (unsigned long long) ((dfly.ready() ? dfly.stats().accepted : (want_mtp ? mtp.stats().accepted : 0)) - acc0);
-        const unsigned long long off =
-            (unsigned long long) ((dfly.ready() ? dfly.stats().offered : (want_mtp ? mtp.stats().offered : 0)) - off0);
-        std::printf("DONE %d %d %.1f %.1f %s %llu %llu %d\n", produced, (int) prompt_len, prompt_ms, decode_ms,
-                    finish, acc, off, reuse);
-        std::fflush(stdout);
+        const uint64_t nosort_total = total_plain_nosort + (dfly.ready() ? dfly.stats().nosort_samples : 0);
+        const uint64_t dfly_k0_total = dfly.ready() ? dfly.stats().skipped_rounds : 0;
         fw.print_dispatch_stats(dfly.ready() ? dfly.stats().topn_hits : 0,
                                 dfly.ready() ? dfly.stats().cand_hits : 0,
                                 dfly.ready() ? dfly.stats().mla_batched_hits : 0,
-                                dfly.ready() ? dfly.stats().v2_gemv16_hits : 0);
+                                dfly.ready() ? dfly.stats().v2_gemv16_hits : 0,
+                                nosort_total, dfly_k0_total);
         if (dfly.ready()) std::fprintf(stderr, "%s\n", dfly.format_v3_stats().c_str());
         if (conv_cache.on) std::fprintf(stderr, "%s\n", conv_cache.telemetry_info_line().c_str());
     }
+    flush_stats_out();
+    return 0;
 }
 
 }  // namespace strata::hy4_flash

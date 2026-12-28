@@ -405,16 +405,22 @@ void V2DispatchStats::reset() {
     v4_idx_mpp_hits.store(0, std::memory_order_relaxed);
     v4_hc_pf_hits.store(0, std::memory_order_relaxed);
     v4_post_hc_hits.store(0, std::memory_order_relaxed);
+    engram_next_chunk_hits.store(0, std::memory_order_relaxed);
+    fast_nosort_samples.store(0, std::memory_order_relaxed);
+    swa_ring_ckpt_saves.store(0, std::memory_order_relaxed);
+    swa_ring_ckpt_restores.store(0, std::memory_order_relaxed);
+    dfly_zero_draft_skips.store(0, std::memory_order_relaxed);
 }
 
 std::string V2DispatchStats::format_dispatch_stats() const {
-    char buf[768];
+    char buf[1024];
     std::snprintf(
         buf, sizeof(buf),
         "HY4_FLASH_V2_DISPATCH_STATS mpp_dense=%llu mpp_moe=%llu m3_qmm=%llu m3_moe=%llu "
         "gpu_route=%llu idx_v2=%llu mla_f16=%llu dfly_batched=%llu gemv16=%llu "
         "wcache_hit=%llu wcache_miss=%llu engram_pool=%llu mla_v3=%llu hcp_v3=%llu dfly_gv16=%llu "
-        "v4_unabs_swa=%llu v4_dsa_mpp=%llu v4_moe_bkt=%llu v4_idx_mpp=%llu v4_hc_pf=%llu v4_post_hc=%llu",
+        "v4_unabs_swa=%llu v4_dsa_mpp=%llu v4_moe_bkt=%llu v4_idx_mpp=%llu v4_hc_pf=%llu v4_post_hc=%llu "
+        "eng_next_pf=%llu nosort_samp=%llu swa_ckpt_sv=%llu swa_ckpt_rs=%llu dfly_k0=%llu",
         (unsigned long long)mpp_dense_hits.load(std::memory_order_relaxed),
         (unsigned long long)mpp_moe_hits.load(std::memory_order_relaxed),
         (unsigned long long)m3_qmm_hits.load(std::memory_order_relaxed),
@@ -435,7 +441,12 @@ std::string V2DispatchStats::format_dispatch_stats() const {
         (unsigned long long)v4_moe_bucket_hits.load(std::memory_order_relaxed),
         (unsigned long long)v4_idx_mpp_hits.load(std::memory_order_relaxed),
         (unsigned long long)v4_hc_pf_hits.load(std::memory_order_relaxed),
-        (unsigned long long)v4_post_hc_hits.load(std::memory_order_relaxed));
+        (unsigned long long)v4_post_hc_hits.load(std::memory_order_relaxed),
+        (unsigned long long)engram_next_chunk_hits.load(std::memory_order_relaxed),
+        (unsigned long long)fast_nosort_samples.load(std::memory_order_relaxed),
+        (unsigned long long)swa_ring_ckpt_saves.load(std::memory_order_relaxed),
+        (unsigned long long)swa_ring_ckpt_restores.load(std::memory_order_relaxed),
+        (unsigned long long)dfly_zero_draft_skips.load(std::memory_order_relaxed));
     return buf;
 }
 
@@ -459,14 +470,59 @@ std::string format_active_features(const AppleArchProfile& arch, bool resident_u
 // ====================================================================================================================
 ResidentUmaArena::~ResidentUmaArena() { release(); }
 
-bool ResidentUmaArena::fits_resident(const gguf::File& f, const mtl::Context& cx, double overhead_gb) {
+bool ResidentUmaArena::is_unused_mtp_tensor(const std::string& name, int32_t trunk_blocks) noexcept {
+    if (trunk_blocks <= 0 || name.compare(0, 4, "blk.") != 0) return false;
+    size_t i = 4;
+    if (i >= name.size() || name[i] < '0' || name[i] > '9') return false;
+    int32_t blk_id = 0;
+    while (i < name.size() && name[i] >= '0' && name[i] <= '9') {
+        blk_id = blk_id * 10 + (int32_t) (name[i] - '0');
+        ++i;
+    }
+    return i < name.size() && name[i] == '.' && blk_id >= trunk_blocks;
+}
+
+double ResidentUmaArena::compute_resident_overhead_gb(int32_t max_context, int32_t trunk_blocks,
+                                                      int32_t n_sparse_layers, int32_t kv_lora,
+                                                      int32_t rope_dim, int32_t idx_dim,
+                                                      int32_t idx_kpool, uint32_t idxc_cols,
+                                                      uint32_t swa_ring_len, bool dense_pooled_idx) noexcept {
+    const int64_t ctx = std::max<int64_t>(max_context, 4096);
+    const int64_t n_sp = std::max<int64_t>(n_sparse_layers, 0);
+    const int64_t n_swa = std::max<int64_t>(trunk_blocks - n_sparse_layers, 0);
+    const int64_t kv_w = (int64_t) kv_lora + (int64_t) rope_dim;
+    const int64_t kpool = std::max<int64_t>(idx_kpool, 1);
+
+    auto kv_and_idx_bytes = [&](int64_t c) -> double {
+        const double swa_b = 2.0 * (double) n_swa * (double) swa_ring_len * (double) kv_w;
+        const double sp_b = 2.0 * (double) n_sp * (double) c * (double) kv_w;
+        const double idxc_b = 2.0 * (double) n_sp * (double) c * (double) idxc_cols * (double) idx_dim;
+        const double pool_b = dense_pooled_idx ? (2.0 * (double) n_sp * (double) (c / kpool + 64) * (double) idx_dim) : 0.0;
+        return swa_b + sp_b + idxc_b + pool_b;
+    };
+
+    // Baseline 12.0 GiB covers <= 128K KV+indexer (~2.7 GiB) + prefill scratch (~4.5 GiB) + DFly/Vision/runtime (~4.8 GiB).
+    // Above 128K (e.g. 256K..1M), scale directly with the exact incremental KV + indexer + pooled-key footprint!
+    constexpr double kBaseOverheadGiB = 12.0;
+    const double base_kv = kv_and_idx_bytes(131072);
+    const double cur_kv = kv_and_idx_bytes(ctx);
+    const double extra_gib = std::max(0.0, (cur_kv - base_kv) / 1073741824.0);
+    return kBaseOverheadGiB + extra_gib;
+}
+
+bool ResidentUmaArena::fits_resident(const gguf::File& f, const mtl::Context& cx, double overhead_gb,
+                                     int32_t trunk_blocks, bool with_mtp) {
     if (const char* e = std::getenv("STRATA_METAL_STREAM"); e != nullptr && *e != '\0') {
         if (std::string(e) == "1") return false;
         if (std::string(e) == "0") return true;
     }
+    // X4: exclude per_layer_token_embd.weight AND unused MTP block (blk.>=trunk_blocks, ~7.5 GB) when !with_mtp
+    // so 96 GB Macs keep IQ2_CH / IQ2_S / IQ2_XXS 100% resident in unified memory!
     uint64_t trunk_bytes = 0;
     for (const auto& kv : f.tensors) {
-        if (kv.first != "per_layer_token_embd.weight") trunk_bytes += kv.second.bytes;
+        if (kv.first == "per_layer_token_embd.weight") continue;
+        if (!with_mtp && is_unused_mtp_tensor(kv.first, trunk_blocks)) continue;
+        trunk_bytes += kv.second.bytes;
     }
     double phys_f = (double)cx.physical_memory_bytes();
     double ws_f = (double)cx.recommended_working_set();
@@ -498,7 +554,7 @@ uint64_t ResidentUmaArena::class_rounded_expert_bytes(const strata::metal_engine
 }
 
 bool ResidentUmaArena::map_zero_copy(const gguf::File& f, mtl::Context& cx, std::string& err,
-                                     bool keep_resident_flag) {
+                                     bool keep_resident_flag, int32_t trunk_blocks, bool with_mtp) {
     release();
     if (f.map == nullptr || f.map_bytes == 0) {
         err = "ResidentUmaArena: gguf::File is not mmapped";
@@ -512,45 +568,79 @@ bool ResidentUmaArena::map_zero_copy(const gguf::File& f, mtl::Context& cx, std:
     constexpr size_t kPage = 16384;
     const size_t maxlen = (size_t)cx.max_buffer_length() / kPage * kPage;
 
-    // Exclude embedded per_layer_token_embd.weight (Engram table) if present in the same shard so we never
-    // wire 59+ GiB of PLE pages into the Metal GPU working set.
-    const gguf::Tensor* ple = f.find("per_layer_token_embd.weight");
-    std::vector<std::pair<size_t, size_t>> ranges;
-    size_t ple_head = 0, ple_tail = 0;
-    if (ple && ple->bytes > 0) {
-        ple_head = std::min<size_t>((size_t)(ple->offset / kPage * kPage), f.map_bytes);
-        ple_tail = std::min<size_t>((size_t)((ple->offset + ple->bytes + kPage - 1) / kPage * kPage), f.map_bytes);
-        if (ple_head > 0) ranges.push_back({0, ple_head});
-        if (ple_tail < f.map_bytes) ranges.push_back({ple_tail, f.map_bytes});
+    // Build page-aligned excluded byte spans:
+    //  1) Embedded per_layer_token_embd.weight (Engram table), so we never wire 59+ GiB of PLE pages into UMA.
+    //  2) Unused MTP block tensors (blk.>=trunk_blocks, ~7.5 GiB) when !with_mtp (X4), so 96 GB Macs never
+    //     fault or wire unused MTP pages into the GPU working set!
+    std::vector<std::pair<size_t, size_t>> excl;
+    for (const auto& kv : f.tensors) {
+        const bool is_ple = (kv.first == "per_layer_token_embd.weight");
+        const bool is_mtp = (!with_mtp && is_unused_mtp_tensor(kv.first, trunk_blocks));
+        if ((!is_ple && !is_mtp) || kv.second.bytes == 0) continue;
+        // Shrink inward to whole pages strictly inside the excluded tensor so no adjacent needed tensor shares a page.
+        const size_t t_beg = (size_t) kv.second.offset;
+        const size_t t_end = std::min<size_t>((size_t) (kv.second.offset + kv.second.bytes), f.map_bytes);
+        const size_t p_beg = (t_beg + kPage - 1) & ~(kPage - 1);
+        const size_t p_end = t_end & ~(kPage - 1);
+        if (p_end > p_beg) excl.emplace_back(p_beg, p_end);
     }
-    bool can_split_ple = !ranges.empty();
-    for (const auto& rg : ranges) {
-        if (rg.second - rg.first > maxlen) can_split_ple = false;
+    std::sort(excl.begin(), excl.end());
+    std::vector<std::pair<size_t, size_t>> merged_excl;
+    for (const auto& rg : excl) {
+        if (merged_excl.empty() || rg.first > merged_excl.back().second) {
+            merged_excl.push_back(rg);
+        } else {
+            merged_excl.back().second = std::max(merged_excl.back().second, rg.second);
+        }
     }
 
-    if (can_split_ple) {
+    // Compute complement ranges [0, f.map_bytes) \ merged_excl (only exclude spans >= 16 MiB to avoid tiny fragments).
+    std::vector<std::pair<size_t, size_t>> big_excl;
+    for (const auto& rg : merged_excl) {
+        if (rg.second - rg.first >= (16ull << 20)) big_excl.push_back(rg);
+    }
+    std::vector<std::pair<size_t, size_t>> ranges;
+    if (!big_excl.empty()) {
+        size_t cur = 0;
+        for (const auto& ex : big_excl) {
+            if (ex.first > cur) ranges.emplace_back(cur, ex.first);
+            cur = ex.second;
+        }
+        if (cur < f.map_bytes) ranges.emplace_back(cur, f.map_bytes);
+    }
+    bool can_split = !ranges.empty();
+    for (const auto& rg : ranges) {
+        if (rg.second - rg.first > maxlen) can_split = false;
+    }
+
+    if (can_split) {
 #ifdef __APPLE__
         for (const auto& rg : ranges)
             ::madvise((uint8_t*)f.map + rg.first, rg.second - rg.first, MADV_WILLNEED);
-        if (ple_tail > ple_head)
-            ::madvise((uint8_t*)f.map + ple_head, ple_tail - ple_head, MADV_RANDOM);
+        for (const auto& ex : big_excl)
+            ::madvise((uint8_t*)f.map + ex.first, ex.second - ex.first, MADV_DONTNEED);
 #endif
         wrapped_ranges_ = ranges;
         max_span_ = 0;
         W_ = cx.wrap_ranges(f.map, ranges);
+        mapped_bytes_ = 0;
+        for (const auto& rg : ranges) mapped_bytes_ += (rg.second - rg.first);
     } else {
 #ifdef __APPLE__
         ::madvise(f.map, f.map_bytes, MADV_WILLNEED);
+        for (const auto& ex : big_excl)
+            ::madvise((uint8_t*)f.map + ex.first, ex.second - ex.first, MADV_DONTNEED);
 #endif
-        // Compute max_span = largest single tensor bound at one offset (separate W_gate/W_up/W_down bindings
+        // Compute max_span = largest single active tensor bound at one offset (separate W_gate/W_up/W_down bindings
         // in hy4_mpp_v2.metal mean gate, up, and down never need to share a single maxBufferLength chunk!).
         size_t span = kPage;
         for (const auto& kv : f.tensors) {
-            if (kv.first != "per_layer_token_embd.weight")
-                span = std::max<size_t>(span, (size_t)kv.second.bytes);
+            if (kv.first == "per_layer_token_embd.weight") continue;
+            if (!with_mtp && is_unused_mtp_tensor(kv.first, trunk_blocks)) continue;
+            span = std::max<size_t>(span, (size_t)kv.second.bytes);
         }
         max_span_ = span;
-        wrapped_ranges_ = {{0, f.map_bytes}};
+        wrapped_ranges_ = ranges.empty() ? std::vector<std::pair<size_t, size_t>>{{0, f.map_bytes}} : ranges;
         W_ = cx.wrap(f.map, f.map_bytes, span);
     }
 

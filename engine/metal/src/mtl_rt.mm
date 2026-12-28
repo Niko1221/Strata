@@ -514,23 +514,32 @@ void Context::enable_residency_set() {
     }
 }
 Buffer Context::alloc_untracked(size_t bytes) {
+    Buffer r = try_alloc(bytes, false);
+    if (r.handle == nullptr) {
+        std::fprintf(stderr, "mtl: alloc_untracked %zu failed\n", bytes);
+        std::exit(4);
+    }
+    return r;
+}
+
+Buffer Context::try_alloc(size_t bytes, bool tracked) {
     Buffer r;
+    const size_t req = bytes == 0 ? 1 : bytes;
     @autoreleasepool {
-        const MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
-        id<MTLBuffer> b = [impl_->dev newBufferWithLength:bytes options:opts];
-        if (!b) {
-            std::fprintf(stderr, "mtl: alloc_untracked %zu failed\n", bytes);
-            std::exit(4);
-        }
-        std::memset([b contents], 0, bytes);
+        const MTLResourceOptions opts =
+            tracked ? MTLResourceStorageModeShared
+                    : (MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked);
+        id<MTLBuffer> b = [impl_->dev newBufferWithLength:req options:opts];
+        if (!b) return r;
+        std::memset([b contents], 0, req);
 #if !defined(STRATA_DS4_RUNTIME)
         impl_->track(b);
 #endif
         r.handle = (__bridge_retained void*)b;
         r.ptr = [b contents];
     }
-    allocated_ += bytes;
-    r.bytes = bytes;
+    allocated_ += req;
+    r.bytes = req;
     return r;
 }
 uint64_t Context::recommended_working_set() const { return [impl_->dev recommendedMaxWorkingSetSize]; }

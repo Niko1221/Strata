@@ -60,6 +60,8 @@ std::string open(Model& m, const std::string& shard1, int32_t max_context, bool 
                  const std::string& engram_override, bool no_engram) {
     m.shard1_path = shard1;
     m.no_engram = no_engram;
+    m.max_context = max_context;
+    m.with_mtp = with_mtp;
     m.engram_path.clear();
     m.engram_offset = 0;
     m.engram_rows = 0;
@@ -196,18 +198,29 @@ bool Model::tensor_bytes(const std::string& name, uint64_t at, uint64_t len, voi
     return true;
 }
 
-bool should_quant_dense_bf16(const Model& m) {
+// Returns dense Q8 quantization mode:
+//   0 = OFF (keep native BF16)
+//   1 = Full non-critical BF16->Q8_0 (tight-RAM < 52 GB fallback)
+//   2 = Selective Tier-1 (keeps blk.0.*, hc_*, router, q_a, kv_a, indexer, engram, output, embd in BF16)
+//   3 = Selective Tier-2 (also keeps attn_k_b / attn_v_b in BF16; quantizes ONLY large dense projections)
+int dense_q8_mode(const Model& m) {
     if (const char* e = std::getenv("STRATA_METAL_DENSE_Q8"); e != nullptr && *e != '\0')
-        return std::atoi(e) != 0;
+        return std::atoi(e);
     // Tight-RAM Macs (< 52 GiB physical, e.g. 32/36/48 GB): quantize non-critical BF16 dense trunk projections to
-    // Q8_0 at load time to reclaim ~4.7 GiB for hot Zipf experts. Keep 64/96/128+ GB Macs in native BF16 by default.
+    // Q8_0 at load time to reclaim ~4.7 GiB for hot Zipf experts. Keep >= 52 GB Macs in native BF16 unless X6 passes KLD gate.
     const double phys = metal_engine::sys_phys();
-    return phys > 0.0 && phys < 52.0e9 && m.dense_plan_bytes > (6ull << 30);
+    return (phys > 0.0 && phys < 52.0e9 && m.dense_plan_bytes > (6ull << 30)) ? 1 : 0;
+}
+
+bool should_quant_dense_bf16(const Model& m) {
+    return dense_q8_mode(m) > 0;
 }
 
 // Strict FP32/BF16 keep list (matching PR #50903 _keep_in_fp32_modules_strict + enable_lm_head_fp32):
 // never quantize lm_head, router gate, hyper-connections, attention sinks, indexer key_compressor, or Engram.
-bool dense_q8_eligible(const gguf::Tensor& t) {
+// Modes 2/3 additionally keep sensitive early/latent projections in exact BF16 (X6).
+bool dense_q8_eligible(const gguf::Tensor& t, int mode = 1) {
+    if (mode <= 0) return false;
     if (t.type != hy4q::BF16 || t.shape.size() < 2) return false;
     if (t.shape[0] < 64 || (t.shape[0] % 32) != 0) return false;
     const std::string& n = t.name;
@@ -217,6 +230,16 @@ bool dense_q8_eligible(const gguf::Tensor& t) {
     if (n.find("sinks") != std::string::npos) return false;
     if (n.find("idx_") != std::string::npos || n.find("indexer") != std::string::npos) return false;
     if (n.find("engram") != std::string::npos) return false;
+    if (mode >= 2) {
+        // Keep block 0 (dense layer 0) and low-rank MLA/Q compression projections in exact BF16
+        if (n.compare(0, 6, "blk.0.") == 0) return false;
+        if (n.find("attn_q_a") != std::string::npos) return false;
+        if (n.find("attn_kv_a") != std::string::npos) return false;
+    }
+    if (mode >= 3) {
+        // Also keep per-head MLA k_b / v_b in exact BF16 (compress ONLY large attn_q_b/gate/output + shared/routed dense FFN)
+        if (n.find("attn_k_b") != std::string::npos || n.find("attn_v_b") != std::string::npos) return false;
+    }
     return true;
 }
 
@@ -224,17 +247,28 @@ std::string load_dense(Model& m, mtl::Context& cx) {
     std::string err;
     if (!m.stream.open_file(m.shard1_path, err)) return err;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool want_q8 = should_quant_dense_bf16(m);
+    const int q8_mode = dense_q8_mode(m);
+    const bool want_q8 = q8_mode > 0;
     const bool v2_disabled =
         (std::getenv("HY4_FLASH_V2_GPU_ROUTE") != nullptr && std::atoi(std::getenv("HY4_FLASH_V2_GPU_ROUTE")) == 0) ||
         (std::getenv("HY4_FLASH_V2_MOE16") != nullptr && std::atoi(std::getenv("HY4_FLASH_V2_MOE16")) == 0);
-    const bool want_resident = !v2_disabled && v2::ResidentUmaArena::fits_resident(m.tensors, cx);
+    // X10: Context-scaled UMA overhead (includes exact KV + indexer + dense_pooled bytes for max_context)
+    // X4:  Excludes unused blk.>=trunk_blocks MTP block (~7.5 GB) from resident fit when !m.with_mtp!
+    int32_t n_sparse = 0;
+    for (int32_t b = 0; b < m.geo.trunk_blocks; ++b)
+        if (m.geo.block(b).attention != hy4_flash::Attention::Sliding) ++n_sparse;
+    const uint32_t swa_ring = (uint32_t) (m.geo.sliding_window + 16);
+    const double overhead_gb = v2::ResidentUmaArena::compute_resident_overhead_gb(
+        m.max_context, m.geo.trunk_blocks, n_sparse, m.geo.kv_lora_rank, m.geo.rope_dim,
+        m.geo.idx_key_dim, m.geo.idx_kpool, 2u, swa_ring, true);
+    const bool want_resident =
+        !v2_disabled && v2::ResidentUmaArena::fits_resident(m.tensors, cx, overhead_gb, m.geo.trunk_blocks, m.with_mtp);
     m.resident_uma = false;
     m.dense_is_q8 = false;
 
     if (want_resident) {
         std::string uma_err;
-        if (m.uma_arena.map_zero_copy(m.tensors, cx, uma_err)) {
+        if (m.uma_arena.map_zero_copy(m.tensors, cx, uma_err, false, m.geo.trunk_blocks, m.with_mtp)) {
             m.resident_uma = true;
             m.dense = m.uma_arena.weights();
             // Zero-copy mmap already holds token_embd.weight in unified memory at its original GGUF offset.
@@ -242,8 +276,9 @@ std::string load_dense(Model& m, mtl::Context& cx) {
             m.dense_bytes = m.dense_plan_bytes;
             m.load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::fprintf(stderr,
-                         "strata_hy4_flash_metal: ResidentUmaArena zero-copy mmap active (%.2f GiB, %zu chunk(s), %.2f s, 0 arena copy)\n",
-                         (double) m.uma_arena.mapped_bytes() / (double) (1ull << 30), m.uma_arena.n_chunks(), m.load_s);
+                         "strata_hy4_flash_metal: ResidentUmaArena zero-copy mmap active (%.2f GiB, %zu chunk(s), overhead=%.2f GiB, %.2f s, 0 arena copy)\n",
+                         (double) m.uma_arena.mapped_bytes() / (double) (1ull << 30), m.uma_arena.n_chunks(),
+                         overhead_gb, m.load_s);
             if (!want_q8) return {};
             // Optional Q8 dense packing on top of zero-copy resident UMA experts (leaves routed experts zero-copy in uma_arena!).
             struct RepackItem {
@@ -264,7 +299,7 @@ std::string load_dense(Model& m, mtl::Context& cx) {
                 if (t.name != "token_embd.weight" &&
                     std::find(m.skipped.begin(), m.skipped.end(), t.name) != m.skipped.end())
                     continue;
-                const bool q8 = dense_q8_eligible(t);
+                const bool q8 = dense_q8_eligible(t, q8_mode);
                 uint64_t nb = t.bytes;
                 if (q8) {
                     uint64_t rows = 1;
@@ -356,7 +391,7 @@ std::string load_dense(Model& m, mtl::Context& cx) {
             if (t.name.find("_exps") != std::string::npos) continue;
             if (t.name == "per_layer_token_embd.weight") continue;
             if (std::find(m.skipped.begin(), m.skipped.end(), t.name) != m.skipped.end()) continue;
-            const bool q8 = dense_q8_eligible(t);
+            const bool q8 = dense_q8_eligible(t, q8_mode);
             uint64_t nb = t.bytes;
             if (q8) {
                 uint64_t rows = 1;

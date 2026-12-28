@@ -1093,10 +1093,13 @@ struct Forward::Impl {
 
     std::string open(Model& mm, mtl::Context& c, const std::string& pack_dir, const Prefill& p);
     std::string alloc();
+    void free_buffers();
+    ~Impl() { free_buffers(); }
     void alloc_scratch(int Tm, int as, int ms, const std::function<mtl::Buffer(size_t)>& get);
     std::string attach_prefill();
     void swap_scratch();                    ///< the decode set <-> the prompt's (the GPU must be idle)
     bool split = false, big_in = false;     ///< two scratch sets; the prompt's is the one in the members now
+    bool scratch_tracked = false;           ///< F9: true (MTLResourceHazardTrackingModeTracked) when streaming experts
     std::vector<mtl::Buffer> big;           ///< the set that is NOT in the members
     std::vector<mtl::Buffer*> scratch_ptrs() {
         return {&swa_stage, &hcA, &hcB, &hc_eng, &hc_mid, &flat, &mixes_a, &mixes_f, &pre_a, &post_a, &pre_f, &post_f,
@@ -1128,6 +1131,7 @@ struct Forward::Impl {
     void at_cut(int s);
     std::string prepare_window(const int32_t* all_tokens, int p0_, int T, bool need_engram,
                                bool zero_idx_scratch = false);
+    void prefetch_next_engram(const int32_t* all_tokens, int next_p0, int next_T);
     int engram_slot(const BW& b, int T) const;
     std::string engram_rows_for(int block_id, int T, int slot = 0);
     std::string embed_window(const int32_t* all_tokens, int T);
@@ -1662,6 +1666,28 @@ void Forward::Impl::swap_scratch() {
     big_in = !big_in;
 }
 
+void Forward::Impl::free_buffers() {
+    if (cx == nullptr) return;
+    if (split && big_in) swap_scratch();
+    for (mtl::Buffer* bp : scratch_ptrs()) {
+        if (bp != nullptr && bp->handle != nullptr) cx->free(*bp);
+    }
+    for (mtl::Buffer& b : big) {
+        if (b.handle != nullptr) cx->free(b);
+    }
+    big.clear();
+    mtl::Buffer* owned[] = {
+        &kv, &idxc, &dense_pooled, &pool32, &v2_vplan, &v2_dec_hh, &v2_const_buf,
+        &v3_mla_ws, &v3_hc_part, &stats_ids, &stats_rw, &plan, &plan_b, &rms_part,
+        &moe_ind, &pplan, &mm_tiles, &mm_ind, &logits_b, &argmax_b, &dfly_sel,
+        &dfly_nsel, &badflag, &mut_sinks, &mut_zero, &h_mixes, &h_cur, &h_rnorm,
+        &masked_bias
+    };
+    for (mtl::Buffer* bp : owned) {
+        if (bp != nullptr && bp->handle != nullptr) cx->free(*bp);
+    }
+}
+
 std::string Forward::Impl::alloc() {
     // Tm is the widest run the scratch must hold: a decode window (8) with prefill off, the chunk size with it on.
     // Three stages are allocated for their SUB-BATCH instead, because at Tm = 1024 they are what does not fit:
@@ -1669,62 +1695,83 @@ std::string Forward::Impl::alloc() {
     // HY4_FLASH_SCRATCH_SPLIT (default on): with a prefill chunk, only the DECODE scratch is allocated here; the prompt's
     // (1.47 GB at 1024 positions) goes into a region of the expert arena while a prompt runs (attach_prefill).
     split = !m->resident_uma && tcap > Forward::kMaxWindow && scratch_split_on();
-    // A1.4: Use untracked shared buffers for explicit-barrier GPU scratch (all graph runners insert
-    // memoryBarrierWithScope:MTLBarrierScopeBuffers before every barriered dispatch!).
-    auto alloc_scr = [&](size_t n) { return cx->alloc_untracked(n); };
+    // F9 RELEASE BLOCKER FIX:
+    // When streaming experts (!m->resident_uma), run_graph_seg splits each layer across MULTIPLE compute encoders
+    // separated by host-signaled MTLSharedEvents (resident half vs late half). Metal does NOT order hazards across
+    // encoders for MTLResourceHazardTrackingModeUntracked buffers, so streaming MUST use tracked shared buffers!
+    // On ResidentUmaArena (m->resident_uma == true), every decode/prefill CB runs in ONE single concurrent encoder
+    // with explicit memoryBarrierWithScope:MTLBarrierScopeBuffers, where untracked scratch is 100% hazard-safe!
+    scratch_tracked = !m->resident_uma;
+    if (const char* ft = std::getenv("STRATA_METAL_FORCE_TRACKED"); ft != nullptr && *ft != '\0' && std::atoi(ft) != 0)
+        scratch_tracked = true;
+
+    std::string oom_err;
+    auto try_buf = [&](size_t bytes, bool tracked, const char* what) -> mtl::Buffer {
+        if (!oom_err.empty()) return mtl::Buffer{};
+        mtl::Buffer b = cx->try_alloc(bytes, tracked);
+        if (b.handle == nullptr) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg),
+                          "Metal OOM: failed allocating %.1f MiB for %s (ctx=%d, prefill_chunk=%d)",
+                          (double) bytes / (1024.0 * 1024.0), what, ctx, pf.chunk);
+            oom_err = msg;
+        }
+        return b;
+    };
+    auto alloc_scr = [&](size_t n) { return try_buf(n, scratch_tracked, "scratch"); };
     if (split) alloc_scratch(Forward::kMaxWindow, Forward::kMaxWindow, Forward::kMaxWindow, alloc_scr);
     else alloc_scratch(tcap, asub, msub, alloc_scr);
-    auto f32 = [&](size_t n) { return cx->alloc(4 * n); };
+    auto f32 = [&](size_t n) { return try_buf(4 * n, true, "f32_state"); };
+    auto trk = [&](size_t n, const char* w) { return try_buf(n, true, w); };
+    auto scr = [&](size_t n, const char* w) { return try_buf(n, scratch_tracked, w); };
+
     size_t idx_blocks = 0;
     for (const BW& b : blk)
         if (b.has_indexer) ++idx_blocks;
-    kv = cx->alloc(2 * kv_total);
-    idxc = cx->alloc(2 * idx_blocks * (size_t) ctx * (size_t) idxc_cols * (size_t) idx_dim);
+    kv = trk(2 * kv_total, "kv_cache");
+    idxc = trk(2 * idx_blocks * (size_t) ctx * (size_t) idxc_cols * (size_t) idx_dim, "indexer_cache");
     const size_t n_pool_max = (size_t) ctx / (size_t) idx_kpool + 1;
     n_pool_max_ = n_pool_max;
     if (v2_use_dense_idx) {
         // +64 trailing safe padding pools so hy4_v4_idx_score_pf_mpp 64-pool edge tiles never OOB.
-        dense_pooled = cx->alloc(2 * (idx_blocks * n_pool_max + 64ull) * (size_t) idx_dim);
+        dense_pooled = trk(2 * (idx_blocks * n_pool_max + 64ull) * (size_t) idx_dim, "dense_pooled_idx");
     }
     pool32 = f32(v2_use_dense_idx ? 16ull : (n_pool_max * (size_t) idx_dim));
-    v2_vplan = cx->alloc_untracked(4 * (size_t) kV2VpInts);
-    v2_dec_hh = cx->alloc_untracked(2ull * (size_t) Forward::kMaxWindow * (size_t) topk * (size_t) expert_ff);
+    v2_vplan = scr(4 * (size_t) kV2VpInts, "v2_vplan");
+    v2_dec_hh = scr(2ull * (size_t) Forward::kMaxWindow * (size_t) topk * (size_t) expert_ff, "v2_dec_hh");
     if (v3_use_mla) {
-        v3_mla_ws = cx->alloc_untracked(4ull * (size_t) Forward::kMaxWindow * (size_t) max_heads *
-                                        (size_t) kV3MlaMaxSplits * (size_t) kV3MlaWsStride);
+        v3_mla_ws = scr(4ull * (size_t) Forward::kMaxWindow * (size_t) max_heads *
+                        (size_t) kV3MlaMaxSplits * (size_t) kV3MlaWsStride, "v3_mla_ws");
     }
     if (v3_use_hcp) {
-        v3_hc_part = cx->alloc_untracked(4ull * (size_t) Forward::kMaxWindow * (size_t) kV3HcParts *
-                                         (size_t) kV3HcPartStride);
+        v3_hc_part = scr(4ull * (size_t) Forward::kMaxWindow * (size_t) kV3HcParts *
+                         (size_t) kV3HcPartStride, "v3_hc_part");
     }
-    build_v2_const_buf();
+    if (oom_err.empty()) build_v2_const_buf();
     const int32_t n_trunk_ord_alloc = std::max(1, m->geo.n_expert_ordinals() - m->geo.n_mtp_blocks);
     exp_stats.init(n_trunk_ord_alloc, n_experts, topk);
-    stats_ids = cx->alloc(4ull * (size_t) n_trunk_ord_alloc * (size_t) Forward::kMaxWindow * (size_t) topk);
-    stats_rw = cx->alloc(4ull * (size_t) n_trunk_ord_alloc * (size_t) Forward::kMaxWindow * (size_t) topk);
+    stats_ids = trk(4ull * (size_t) n_trunk_ord_alloc * (size_t) Forward::kMaxWindow * (size_t) topk, "stats_ids");
+    stats_rw = trk(4ull * (size_t) n_trunk_ord_alloc * (size_t) Forward::kMaxWindow * (size_t) topk, "stats_rw");
     slots.layout((uint32_t) Forward::kMaxWindow, (uint32_t) topk, kMaxArenaChunks, (uint32_t) n_experts);
-    plan = cx->alloc(4 * slots.buf.size());
-    plan_b = cx->alloc(4 * slots.buf.size());
-    rms_part = cx->alloc_untracked(4 * 8 * Forward::kMaxWindow);
-    moe_ind = cx->alloc(4 * 3 * 2 * (size_t) kMaxArenaChunks * 2);
+    plan = trk(4 * slots.buf.size(), "moe_plan");
+    plan_b = trk(4 * slots.buf.size(), "moe_plan_b");
+    rms_part = scr(4 * 8 * Forward::kMaxWindow, "rms_part");
+    moe_ind = trk(4 * 3 * 2 * (size_t) kMaxArenaChunks * 2, "moe_ind");
     moe_gx.assign((size_t) std::max<int>(m->stream.n_layers(), (int) m->experts.size()), {0u, 0u});
 
     if (tcap > Forward::kMaxWindow && !v2_use_gpu_route) {
         pslots.layout((uint32_t) tcap, (uint32_t) topk, kMaxArenaChunks, (uint32_t) n_experts, (uint32_t) msub);
-        pplan = cx->alloc(4 * pslots.buf.size());
+        pplan = trk(4 * pslots.buf.size(), "pf_moe_plan");
         if (moe_mm_mode() != MoeMm::Off) {
             // the tile lists and their grids: (sub-batch, chunk), worst case tiles each, (x, y, z) per kind
             const strata::hy4_flash::MoeMmTile mmt = moe_mm_tile(moe_mm_mode(), use_mpp);
             const int tm = mmt.tm;
             mm_cap = MoeMmF32::tile_cap(pslots.g_max, pslots.n_entry, tm);
             mm_slots = pslots.subs_for((uint32_t) tcap) * pslots.n_chunk;
-            mm_tiles = cx->alloc(4ull * 2 * mm_cap * mm_slots);
-            mm_ind = cx->alloc(4ull * 3 * 2 * mm_slots);
+            mm_tiles = trk(4ull * 2 * mm_cap * mm_slots, "mm_tiles");
+            mm_ind = trk(4ull * 3 * 2 * mm_slots, "mm_ind");
             mm_gx.assign((size_t) m->stream.n_layers(), {0u, 0u});
             const size_t ent = (size_t) msub * topk;
-            // What this costs, both ways round.  Against the GEMVs AT THE SAME SUB-BATCH the GEMM saves the
-            // prepared h plane; against the GEMVs AS THEY SHIP (a sub-batch of HY4_FLASH_PREFILL_MOE) the prompt's MoE
-            // scratch GROWS, because the whole chunk is one plan.
             const double plane = 4.0 * (double) strata_hy4_flash_metal::xprep_floats((uint32_t) expert_ff, (uint32_t) ent);
             const size_t shipped_ent = (size_t) std::min(msub, pf.moe_sub) * topk;
             const double shipped = (double) (shipped_ent * (expert_ff + latent) * 4) +
@@ -1750,18 +1797,22 @@ std::string Forward::Impl::alloc() {
         }
     }
     logits_b = f32((size_t) hsub * vocab);
-    argmax_b = cx->alloc(4 * (size_t) hsub);
+    argmax_b = trk(4 * (size_t) hsub, "argmax_b");
     last_log.assign((size_t) vocab, 0.0f);
     last_hid.assign((size_t) n_embd, 0.0f);
-    dfly_sel = cx->alloc(4ull * 5 * (size_t) Forward::kMaxWindow * (size_t) Forward::kSelCap);
-    dfly_nsel = cx->alloc(4ull * 5 * (size_t) Forward::kMaxWindow);
-    badflag = cx->alloc(16);
+    dfly_sel = trk(4ull * 5 * (size_t) Forward::kMaxWindow * (size_t) Forward::kSelCap, "dfly_sel");
+    dfly_nsel = trk(4ull * 5 * (size_t) Forward::kMaxWindow, "dfly_nsel");
+    badflag = trk(16, "badflag");
     mut_sinks = f32((size_t) max_heads);
     mut_zero = f32((size_t) idx_kpool * (size_t) idx_dim);
-    for (int i = 0; i < max_heads; ++i) mut_sinks.as<float>()[i] = -INFINITY;
     h_mixes = f32((size_t) hsub * hc);
     h_cur = f32((size_t) hsub * n_embd);
     h_rnorm = f32((size_t) hsub * n_embd);
+    if (!oom_err.empty()) {
+        free_buffers();
+        return oom_err;
+    }
+    for (int i = 0; i < max_heads; ++i) mut_sinks.as<float>()[i] = -INFINITY;
     return {};
 }
 
@@ -3558,8 +3609,24 @@ std::string Forward::Impl::prepare_window(const int32_t* all_tokens, int p0_, in
             const int p = p0 + t - s;
             prev[(size_t) t * np + (np - s)] = p >= 0 ? all_tokens[p] : 0;
         }
-    if (const std::string e = eng.issue(all_tokens + p0, pb, prev.data(), T); !e.empty()) return e;
+    if (const std::string e = eng.issue(all_tokens + p0, pb, prev.data(), T, p0_); !e.empty()) return e;
     return {};
+}
+
+void Forward::Impl::prefetch_next_engram(const int32_t* all_tokens, int next_p0, int next_T) {
+    if (!eng_ready || all_tokens == nullptr || next_p0 < 0 || next_T <= 0) return;
+    if (const char* e = std::getenv("STRATA_METAL_ENGRAM_PREFETCH"); e != nullptr && *e != '\0' && std::atoi(e) == 0)
+        return;
+    std::vector<int32_t> pb((size_t) next_T);
+    for (int t = 0; t < next_T; ++t) pb[(size_t) t] = next_p0 + t;
+    const int np = m->geo.engram_predecessors();
+    std::vector<int32_t> prev((size_t) next_T * (size_t) std::max(np, 1), 0);
+    for (int t = 0; t < next_T; ++t)
+        for (int s = 1; s <= np; ++s) {
+            const int p = next_p0 + t - s;
+            prev[(size_t) t * np + (np - s)] = p >= 0 ? all_tokens[p] : 0;
+        }
+    (void) eng.prefetch_next(all_tokens + next_p0, pb.data(), prev.data(), next_T, next_p0);
 }
 
 void Forward::Impl::dump_block(const BW& b, int T, Dump* dump, const Inject& injected,
@@ -3790,6 +3857,7 @@ int32_t Forward::snapshot_used() const { return im_ == nullptr ? -1 : im_->snap_
 
 void Forward::reset() {
     if (im_ == nullptr) return;
+    im_->eng.cancel_prefetch();
     im_->snap_used = 0;
     im_->swa_journal.count = 0;
     std::fill(im_->pools_done.begin(), im_->pools_done.end(), 0);
@@ -4347,8 +4415,13 @@ std::string Forward::window(const int32_t* all_tokens, int p0, int T, Dump* dump
 // WHY A COMMAND BUFFER PER BLOCK rather than one per chunk: a dense GEMV dispatch covers 8 positions, so one block
 // of 1024 positions is already about 18,000 dispatches and the whole chunk would be 770,000 in a single encoder.
 // The flush costs 42 commit/wait round trips a chunk, which is nothing beside the seconds a chunk takes.
-std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const PrefillSink& sink, Dump* dump) {
+std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const PrefillSink& sink, Dump* dump,
+                             int next_p0, int next_T, const std::function<bool()>& cancelled) {
     Impl& im = *im_;
+    if (cancelled && cancelled()) {
+        im.eng.cancel_prefetch();
+        return kCancelled;
+    }
     if (im.tcap <= kMaxWindow) return "this engine was opened without prefill (--prefill-chunk 0)";
     if (im.split && !im.big_in)
         return "the prompt's scratch is not attached (call attach_prefill after the arena is built, and prompt())";
@@ -4475,6 +4548,11 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
                         }
                         prof_eng_ms += (mtl::now_s() - te0) * 1e3;
                         all_eng_joined = true;
+                        // X5: All 4 Engram tables for chunk c are now safely in eng_rows[0..3]!
+                        // Launch async background SSD reads for chunk c+1 while GPU computes blocks 1..41 (~2.6-4.3s)!
+                        if (next_p0 >= 0 && next_T > 0 && !(cancelled && cancelled())) {
+                            im.prefetch_next_engram(all_tokens, next_p0, next_T);
+                        }
                     }
                 } else {
                     if (eng0_loaded) flush_pf();
@@ -4488,6 +4566,10 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
             im.encode_block(ds, cuts, b, *in, *out, T, false);
             im.tm.pf_encode_ms += (mtl::now_s() - t_enc) * 1e3;
             std::swap(in, out);
+        }
+        if (cancelled && cancelled()) {
+            im.eng.cancel_prefetch();
+            return kCancelled;
         }
         flush_pf();
         if (do_prof) {
@@ -4508,9 +4590,18 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
         }
     } else {
         for (size_t l = 0; l < im.blk.size(); ++l) {
+            if (cancelled && cancelled()) {
+                im.eng.cancel_prefetch();
+                return kCancelled;
+            }
             const Impl::BW& b = im.blk[l];
-            if (b.engram_table >= 0)
+            if (b.engram_table >= 0) {
                 if (const std::string e = im.engram_rows_for(b.id, T, im.engram_slot(b, T)); !e.empty()) return e;
+                // X5: On streaming path, once the final Engram table joins, overlap chunk c+1 reads with remaining blocks!
+                if (next_p0 >= 0 && next_T > 0 && im.eng_ready && b.engram_table == im.eng.n_tables() - 1) {
+                    im.prefetch_next_engram(all_tokens, next_p0, next_T);
+                }
+            }
             const double t_enc = mtl::now_s();
             ds.clear();
             cuts.clear();
@@ -4574,6 +4665,10 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
     for (size_t i = 0; i < im.pools_done.size(); ++i) im.pools_done[i] = (p0 + T) / im.idx_kpool;
     im.snap_used = p0 + T;   // the caches now hold positions 0 .. p0 + T - 1 (prefill_snap.h)
 
+    if (cancelled && cancelled()) {
+        im.eng.cancel_prefetch();
+        return kCancelled;
+    }
     // the head, in its own command buffers: the logits of 1024 positions are 495 MB, so they are handed to the
     // caller a sub-batch at a time (forward.h's PrefillSink)
     const double t_head = mtl::now_s();
@@ -4624,11 +4719,13 @@ std::string Forward::prefill(const int32_t* all_tokens, int p0, int T, const Pre
 
 std::string Forward::attach_prefill() { return im_ == nullptr ? std::string() : im_->attach_prefill(); }
 
-std::string Forward::prompt(const int32_t* tokens, int n, const PrefillSink& sink, Dump* dump) {
-    return prompt_from(tokens, n, 0, sink, dump);
+std::string Forward::prompt(const int32_t* tokens, int n, const PrefillSink& sink, Dump* dump,
+                            const std::function<bool()>& cancelled) {
+    return prompt_from(tokens, n, 0, sink, dump, cancelled);
 }
 
-std::string Forward::prompt_from(const int32_t* tokens, int n, int start_pos, const PrefillSink& sink, Dump* dump) {
+std::string Forward::prompt_from(const int32_t* tokens, int n, int start_pos, const PrefillSink& sink, Dump* dump,
+                                 const std::function<bool()>& cancelled) {
     Impl& im = *im_;
     // C6 (#521): Cap Vision / multimodal prefill chunk size to <= 512 tokens to avoid large M-RoPE / image spikes.
     const int C = im.images() ? std::min(im.tcap, 512) : im.tcap;
@@ -4646,11 +4743,69 @@ std::string Forward::prompt_from(const int32_t* tokens, int n, int start_pos, co
         }
     } prompt_scratch(im);
     for (int p = start_pos; p < n; p += C) {
+        if (cancelled && cancelled()) {
+            im.eng.cancel_prefetch();
+            return kCancelled;
+        }
         const int nt = std::min(C, n - p);
-        if (const std::string e = prefill(tokens, p, nt, sink, dump); !e.empty())
+        const int next_p = (p + nt < n) ? (p + nt) : -1;
+        const int next_nt = (next_p >= 0) ? std::min(C, n - next_p) : 0;
+        if (const std::string e = prefill(tokens, p, nt, sink, dump, next_p, next_nt, cancelled); !e.empty()) {
+            if (is_cancelled(e)) return e;
             return "prefill at position " + std::to_string(p) + ": " + e;
+        }
     }
     return {};
+}
+
+bool Forward::checkpoint_save_swa_ring(SwaRingCheckpoint& out, int32_t n_pos) const {
+    if (im_ == nullptr || n_pos <= 0 || n_pos > im_->ctx || im_->kv.ptr == nullptr) return false;
+    const Impl& im = *im_;
+    out.used = n_pos;
+    out.bad_reported = im.bad_reported;
+    out.pools_done = im.pools_done;
+    for (int32_t& p : out.pools_done)
+        if (p > n_pos / im.idx_kpool) p = n_pos / im.idx_kpool;
+    size_t n_swa = 0;
+    for (const Impl::BW& b : im.blk)
+        if (b.kv_ring > 0) ++n_swa;
+    const size_t sw_row = (size_t) im.swa_ring * (size_t) im.kv_w;
+    out.swa_kv.resize(n_swa * sw_row);
+    const uint16_t* kv16 = im.kv.as<uint16_t>();
+    size_t wi = 0;
+    for (const Impl::BW& b : im.blk) {
+        if (b.kv_ring > 0) {
+            std::memcpy(out.swa_kv.data() + wi * sw_row, kv16 + b.kv_off, 2 * sw_row);
+            ++wi;
+        }
+    }
+    im.v2_stats.swa_ring_ckpt_saves.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool Forward::checkpoint_restore_swa_ring(const SwaRingCheckpoint& in) {
+    if (im_ == nullptr || in.used <= 0 || in.used > im_->ctx || im_->kv.ptr == nullptr) return false;
+    Impl& im = *im_;
+    size_t n_swa = 0;
+    for (const Impl::BW& b : im.blk)
+        if (b.kv_ring > 0) ++n_swa;
+    const size_t sw_row = (size_t) im.swa_ring * (size_t) im.kv_w;
+    if (in.swa_kv.size() != n_swa * sw_row || in.pools_done.size() != im.pools_done.size()) return false;
+    uint16_t* kv16 = im.kv.as<uint16_t>();
+    size_t wi = 0;
+    for (const Impl::BW& b : im.blk) {
+        if (b.kv_ring > 0) {
+            std::memcpy(kv16 + b.kv_off, in.swa_kv.data() + wi * sw_row, 2 * sw_row);
+            ++wi;
+        }
+    }
+    im.pools_done = in.pools_done;
+    im.bad_reported = in.bad_reported;
+    im.snap_used = in.used;
+    im.swa_journal.count = 0;
+    if (im.badflag.ptr != nullptr) *im.badflag.as<uint32_t>() = in.bad_reported;
+    im.v2_stats.swa_ring_ckpt_restores.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 bool Forward::checkpoint_save(PrefixState& out, int32_t n_pos) const {
@@ -4878,16 +5033,24 @@ void Forward::print_active_features(int dfly_rv) const {
         im.v2_use_wcache && im.v2_all_dec_moe, im.eng_ready ? im.eng.pool_workers() : 0);
     std::fprintf(stderr,
                  "%s dense_q8=%d expert_mask=%d expert_stats=%d mla_v3=%d hcp_v3=%d head_f16=%d "
-                 "v4_unabs_swa=%d v4_dsa_mpp=%d v4_moe_bkt=%d v4_idx_mpp=%d v4_hc_pf=%d v4_post_hc=%d\n",
+                 "v4_unabs_swa=%d v4_dsa_mpp=%d v4_moe_bkt=%d v4_idx_mpp=%d v4_hc_pf=%d v4_post_hc=%d "
+                 "scratch_tracked=%d engram_next_pf=1 fast_nosort=1 async_sess=1\n",
                  v2_line.c_str(), (im.m != nullptr && im.m->dense_is_q8) ? 1 : 0, im.exp_mask.active() ? 1 : 0,
                  im.exp_stats_on ? 1 : 0, im.v3_use_mla ? 1 : 0, im.v3_use_hcp ? 1 : 0, im.v3_head_f16 ? 1 : 0,
                  im.v4_use_unabs_swa ? 1 : 0, (im.v4_use_dsa_mpp && im.use_mpp) ? 1 : 0,
                  (im.v4_use_moe_bucket && im.use_mpp) ? 1 : 0, (im.v4_use_idx_mpp && im.use_mpp) ? 1 : 0,
-                 im.v4_use_hc_pf ? 1 : 0, im.v4_use_post_hc ? 1 : 0);
+                 im.v4_use_hc_pf ? 1 : 0, im.v4_use_post_hc ? 1 : 0, im.scratch_tracked ? 1 : 0);
+}
+
+void Forward::record_swa_ring_ckpt(bool is_restore) const {
+    if (im_ == nullptr) return;
+    if (is_restore) im_->v2_stats.swa_ring_ckpt_restores.fetch_add(1, std::memory_order_relaxed);
+    else im_->v2_stats.swa_ring_ckpt_saves.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Forward::print_dispatch_stats(uint64_t dfly_topn_hits, uint64_t dfly_cand_hits,
-                                   uint64_t dfly_mla_batched_hits, uint64_t dfly_v2_gemv16_hits) const {
+                                   uint64_t dfly_mla_batched_hits, uint64_t dfly_v2_gemv16_hits,
+                                   uint64_t nosort_samples, uint64_t dfly_k0_skips) const {
     if (im_ == nullptr) return;
     const Impl& im = *im_;
     const uint64_t dm_tot = DenseMmCounters::total().load(std::memory_order_relaxed);
@@ -4906,6 +5069,12 @@ void Forward::print_dispatch_stats(uint64_t dfly_topn_hits, uint64_t dfly_cand_h
     if (dfly_v2_gemv16_hits > 0)
         im.v2_stats.dfly_v2_gemv16_hits.store(dfly_v2_gemv16_hits, std::memory_order_relaxed);
     im.v2_stats.engram_pool_jobs.store(im.eng_ready ? im.eng.pool_jobs_completed() : 0, std::memory_order_relaxed);
+    im.v2_stats.engram_next_chunk_hits.store(im.eng_ready ? im.eng.next_chunk_prefetch_hits() : 0,
+                                             std::memory_order_relaxed);
+    if (nosort_samples > 0)
+        im.v2_stats.fast_nosort_samples.store(nosort_samples, std::memory_order_relaxed);
+    if (dfly_k0_skips > 0)
+        im.v2_stats.dfly_zero_draft_skips.store(dfly_k0_skips, std::memory_order_relaxed);
     std::fprintf(stderr, "%s\n", im.v2_stats.format_dispatch_stats().c_str());
 }
 

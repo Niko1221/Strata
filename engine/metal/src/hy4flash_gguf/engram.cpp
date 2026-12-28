@@ -205,19 +205,53 @@ std::string verify_engram_shard(const Model& m) {
 }  // namespace
 
 struct EngramSupply::Table {
+    struct Slot {
+        std::vector<int64_t> ids;
+        std::vector<float> valid;
+        std::vector<uint8_t> rows;
+        std::string err;
+        bool running = false;
+        bool joined = false;
+        bool armed = false;
+        int p0_tag = -1;
+        int n_tok_tag = 0;
+        uint64_t token_hash = 0;
+        double t_issue = 0;
+    };
+
     int block_id = -1;
     int pool_slot = 0;
     hy4_flash::EngramHashParams p;
     hy4_flash::EngramRows reader;
-    std::vector<int64_t> ids;
-    std::vector<float> valid;
-    std::vector<uint8_t> rows;
-    std::string err;
-    bool running = false, joined = false;
-    double t_issue = 0, wait_us = 0;
+    Slot cur;
+    Slot next;
+    double wait_us = 0;
 };
 
+namespace {
+uint64_t hash_engram_tokens(const int32_t* tokens, int n_tok, int p0_tag) noexcept {
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t) (uint32_t) p0_tag;
+    h *= 1099511628211ULL;
+    h ^= (uint64_t) (uint32_t) n_tok;
+    h *= 1099511628211ULL;
+    // Sample up to 64 tokens across the chunk (first 16, strided middle, last 16) for fast O(1) identity validation.
+    if (n_tok <= 64) {
+        for (int i = 0; i < n_tok; ++i) {
+            h ^= (uint64_t) (uint32_t) tokens[i];
+            h *= 1099511628211ULL;
+        }
+    } else {
+        for (int i = 0; i < 16; ++i) { h ^= (uint64_t) (uint32_t) tokens[i]; h *= 1099511628211ULL; }
+        const int step = std::max(1, (n_tok - 32) / 32);
+        for (int i = 16; i < n_tok - 16; i += step) { h ^= (uint64_t) (uint32_t) tokens[i]; h *= 1099511628211ULL; }
+        for (int i = n_tok - 16; i < n_tok; ++i) { h ^= (uint64_t) (uint32_t) tokens[i]; h *= 1099511628211ULL; }
+    }
+    return h;
+}
+}  // namespace
+
 EngramSupply::~EngramSupply() {
+    cancel_prefetch();
     join_all();
     delete pool_;
     pool_ = nullptr;
@@ -236,6 +270,15 @@ EngramSupply::Table* EngramSupply::find(int block_id) const {
     return nullptr;
 }
 
+bool EngramSupply::reopen_table_reader(Table* t, std::string& err) {
+    if (t == nullptr || engram_path_.empty()) {
+        err = "EngramSupply: cannot reopen uninitialized reader";
+        return false;
+    }
+    t->reader.close();
+    return t->reader.open(engram_path_, engram_offset_, engram_rows_, row_bytes_, err);
+}
+
 std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
     if (m.geo.engram_tables.empty()) return "this model declares no Engram tables";
     if (m.engram_row_bytes == 0) return "the Engram table's row size is not known (an unsupported element type)";
@@ -247,8 +290,15 @@ std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
                    std::to_string(m.engram_type) + "); supported: F8_E4M3, BF16, IQ4_NL, Q8_0, F16, F32";
     }
     if (const std::string verr = verify_engram_shard(m); !verr.empty()) return verr;
+    engram_path_ = m.engram_path;
+    engram_offset_ = m.engram_offset;
+    engram_rows_ = m.engram_rows;
     columns_ = m.geo.engram_heads;
     row_bytes_ = m.engram_row_bytes;
+    next_prefetch_hits_ = 0;
+    recovered_errors_ = 0;
+    if (const char* fe = std::getenv("STRATA_HY4_ENGRAM_FAULT_ONCE"); fe != nullptr && *fe != '\0' && std::atoi(fe) != 0)
+        fault_once_armed_ = true;
     std::string err;
     if (!hy4_flash::engram_token_map_load_or_gguf(pack_dir, m.shard1_path, token_map_, err)) return err;
 
@@ -290,7 +340,115 @@ std::string EngramSupply::open(const Model& m, const std::string& pack_dir) {
     return {};
 }
 
-std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const int32_t* prev, int n_tok) {
+void EngramSupply::cancel_prefetch() {
+    for (Table* t : tables_) {
+        if (t->next.running) {
+            if (pool_) pool_->wait(t->pool_slot);
+            t->next.running = false;
+        }
+        t->next.armed = false;
+        t->next.joined = false;
+        t->next.p0_tag = -1;
+        t->next.n_tok_tag = 0;
+        t->next.token_hash = 0;
+        t->next.err.clear();
+    }
+}
+
+std::string EngramSupply::prefetch_next(const int32_t* tokens, const int32_t* pos, const int32_t* prev,
+                                        int n_tok, int p0_tag) {
+    if (tables_.empty() || n_tok <= 0 || p0_tag < 0 || pool_ == nullptr) return {};
+    // Only launch next-chunk prefetch after all current-chunk jobs finished on pool_!
+    join_all();
+    cancel_prefetch();
+
+    const uint64_t thash = hash_engram_tokens(tokens, n_tok, p0_tag);
+    std::string err;
+    std::vector<uint8_t> ple_zero((size_t) n_tok, 0);
+    constexpr int32_t kImagePadTok = 120120;
+    constexpr int32_t kVideoPadTok = 120124;
+    for (int i = 0; i < n_tok; ++i) {
+        const int32_t tk = tokens[i];
+        if (tk == kImagePadTok || tk == kVideoPadTok || tk == 120002) ple_zero[(size_t) i] = 1;
+    }
+    for (Table* t : tables_) {
+        for (int i = 0; i < n_tok; ++i)
+            if ((int64_t) tokens[i] == t->p.pad_token) ple_zero[(size_t) i] = 1;
+        if (!hy4_flash::engram_row_ids(t->p, tokens, pos, prev, ple_zero.data(), n_tok,
+                                       t->next.ids, t->next.valid, err)) {
+            cancel_prefetch();
+            return "Engram prefetch block " + std::to_string(t->block_id) + ": " + err;
+        }
+        t->next.rows.assign(t->next.ids.size() * (size_t) row_bytes_, 0);
+        t->next.err.clear();
+        t->next.joined = false;
+        t->next.running = true;
+        t->next.armed = true;
+        t->next.p0_tag = p0_tag;
+        t->next.n_tok_tag = n_tok;
+        t->next.token_hash = thash;
+        t->next.t_issue = now_us();
+        Table* raw = t;
+        pool_->submit(raw->pool_slot, [this, raw] {
+            std::string e;
+            if (!raw->reader.gather(raw->next.ids.data(), raw->next.ids.size(), raw->next.rows.data(), e)) {
+                // X12: recover from transient PleReader failure cleanly (reopen + 1 retry)
+                std::string rerr;
+                if (reopen_table_reader(raw, rerr)) {
+                    std::string e2;
+                    if (raw->reader.gather(raw->next.ids.data(), raw->next.ids.size(), raw->next.rows.data(), e2)) {
+                        ++recovered_errors_;
+                        return;
+                    }
+                    e = e2;
+                    reopen_table_reader(raw, rerr);   // leave healthy for subsequent requests
+                }
+                raw->next.err = e;
+            }
+        });
+    }
+    return {};
+}
+
+std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const int32_t* prev,
+                                int n_tok, int p0_tag) {
+    // X5: Fast O(1) adoption when prefetch_next() already launched/completed this exact chunk!
+    if (p0_tag >= 0 && !tables_.empty()) {
+        const uint64_t thash = hash_engram_tokens(tokens, n_tok, p0_tag);
+        bool all_match = true;
+        for (const Table* t : tables_) {
+            if (!t->next.armed || t->next.p0_tag != p0_tag || t->next.n_tok_tag != n_tok ||
+                t->next.token_hash != thash) {
+                all_match = false;
+                break;
+            }
+        }
+        if (all_match) {
+            // Ensure current slot isn't running (it must already be joined before prefetch_next ran)
+            for (Table* t : tables_) {
+                if (t->cur.running) {
+                    pool_->wait(t->pool_slot);
+                    t->cur.running = false;
+                    t->cur.joined = true;
+                }
+                std::swap(t->cur, t->next);
+                t->next.armed = false;
+                t->next.running = false;
+                t->next.joined = false;
+                t->next.p0_tag = -1;
+                t->next.n_tok_tag = 0;
+                t->next.token_hash = 0;
+            }
+            n_tok_ = n_tok;
+            ++next_prefetch_hits_;
+            ++tm_.windows;
+            return {};
+        }
+    }
+
+    // Discard any mismatched prefetch before starting a fresh read
+    cancel_prefetch();
+
     // THE PREVIOUS WINDOW'S TAIL, charged where it belongs.  `join_all` here is not this window's work: it is a
     // reader of the last window that has not finished, so its time goes to `tail_us` (engram.h: Timing).
     const double t_tail = now_us();
@@ -308,6 +466,9 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
         const int32_t tk = tokens[i];
         if (tk == kImagePadTok || tk == kVideoPadTok || tk == 120002) ple_zero[(size_t) i] = 1;
     }
+    const bool inject_fault_now = fault_once_armed_;
+    if (inject_fault_now) fault_once_armed_ = false;
+
     for (Table* t : tables_) {
         // Also zero if a checkpoint uses a custom pad_token id.
         for (int i = 0; i < n_tok; ++i)
@@ -316,17 +477,41 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
         // bit-exact (engram.hpp lists four ways to get it wrong), and keeping it here means the worker does
         // nothing but read.
         if (!hy4_flash::engram_row_ids(t->p, tokens, pos, prev, ple_zero.empty() ? nullptr : ple_zero.data(), n_tok,
-                                       t->ids, t->valid, err))
+                                       t->cur.ids, t->cur.valid, err))
             return "Engram block " + std::to_string(t->block_id) + ": " + err;
-        t->rows.assign(t->ids.size() * (size_t) row_bytes_, 0);
-        t->err.clear();
-        t->joined = false;
-        t->running = true;
-        t->t_issue = now_us();
+        t->cur.rows.assign(t->cur.ids.size() * (size_t) row_bytes_, 0);
+        t->cur.err.clear();
+        t->cur.joined = false;
+        t->cur.running = true;
+        t->cur.armed = true;
+        t->cur.p0_tag = p0_tag;
+        t->cur.n_tok_tag = n_tok;
+        t->cur.t_issue = now_us();
         Table* raw = t;
-        pool_->submit(raw->pool_slot, [raw] {
+        const bool fire_fault = inject_fault_now && (raw->pool_slot == 0);
+        pool_->submit(raw->pool_slot, [this, raw, fire_fault] {
             std::string e;
-            if (!raw->reader.gather(raw->ids.data(), raw->ids.size(), raw->rows.data(), e)) raw->err = e;
+            bool ok = !fire_fault &&
+                      raw->reader.gather(raw->cur.ids.data(), raw->cur.ids.size(), raw->cur.rows.data(), e);
+            if (!ok) {
+                if (fire_fault) e = "injected transient Engram read fault (STRATA_HY4_ENGRAM_FAULT_ONCE)";
+                // X12: PleReader permanently latches its error state and parks its worker on any read error.
+                // Reopen the table's reader cleanly and retry ONCE so transient SSD glitches recover, and even
+                // persistent failures never permanently brick subsequent requests!
+                std::fprintf(stderr, "strata_hy4_flash_metal: Engram block %d read error (%s); reopening reader and retrying\n",
+                             raw->block_id, e.c_str());
+                std::string rerr;
+                if (reopen_table_reader(raw, rerr)) {
+                    std::string e2;
+                    if (raw->reader.gather(raw->cur.ids.data(), raw->cur.ids.size(), raw->cur.rows.data(), e2)) {
+                        ++recovered_errors_;
+                        return;
+                    }
+                    e = e2;
+                    reopen_table_reader(raw, rerr);   // leave fresh open reader for the next request
+                }
+                raw->cur.err = e;
+            }
         });
     }
     tm_.hash_us += now_us() - t_hash;
@@ -337,18 +522,22 @@ std::string EngramSupply::issue(const int32_t* tokens, const int32_t* pos, const
 const uint8_t* EngramSupply::join(int block_id, std::string& err) {
     Table* t = find(block_id);
     if (t == nullptr) { err = "block " + std::to_string(block_id) + " has no Engram table"; return nullptr; }
-    if (t->running) {
+    if (t->cur.running) {
         const double t0 = now_us();
         pool_->wait(t->pool_slot);
-        t->running = false;
-        t->joined = true;
+        t->cur.running = false;
+        t->cur.joined = true;
         t->wait_us = now_us() - t0;
         tm_.join_us += t->wait_us;
         ++tm_.joins;
     }
-    if (!t->joined) { err = "the Engram rows of block " + std::to_string(block_id) + " were never issued"; return nullptr; }
-    if (!t->err.empty()) { err = t->err; return nullptr; }
-    return t->rows.data();
+    if (!t->cur.joined) { err = "the Engram rows of block " + std::to_string(block_id) + " were never issued"; return nullptr; }
+    if (!t->cur.err.empty()) {
+        err = t->cur.err;
+        t->cur.err.clear();
+        return nullptr;
+    }
+    return t->cur.rows.data();
 }
 
 const float* EngramSupply::valid(int block_id) const {
@@ -356,7 +545,7 @@ const float* EngramSupply::valid(int block_id) const {
     // Deliberately only after the join: a caller that reads the rows before `join` would get zeros, and a caller
     // that reads the mask before `join` would get the previous window's.  Both are silent wrong answers, so the
     // mask is gated on the same handshake as the rows (engram.h's wait-point contract).
-    return t != nullptr && t->joined ? t->valid.data() : nullptr;
+    return t != nullptr && t->cur.joined ? t->cur.valid.data() : nullptr;
 }
 
 EngramSupply::IoStats EngramSupply::io_stats() const {
@@ -395,11 +584,11 @@ double EngramSupply::wait_us(int block_id) const {
 // window at all.  Charging here as well would count the same microseconds twice.
 void EngramSupply::join_all() {
     for (Table* t : tables_)
-        if (t->running) {
+        if (t->cur.running) {
             const double t0 = now_us();
             if (pool_) pool_->wait(t->pool_slot);
-            t->running = false;
-            t->joined = true;
+            t->cur.running = false;
+            t->cur.joined = true;
             t->wait_us = now_us() - t0;
         }
 }

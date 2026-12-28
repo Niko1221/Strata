@@ -118,6 +118,12 @@ struct V2DispatchStats {
     std::atomic<uint64_t> v4_idx_mpp_hits{0};
     std::atomic<uint64_t> v4_hc_pf_hits{0};
     std::atomic<uint64_t> v4_post_hc_hits{0};
+    // Wave 0-3 Review Remediation (X1, X3, X5, X9) zero-env dispatch telemetry
+    std::atomic<uint64_t> engram_next_chunk_hits{0};
+    std::atomic<uint64_t> fast_nosort_samples{0};
+    std::atomic<uint64_t> swa_ring_ckpt_saves{0};
+    std::atomic<uint64_t> swa_ring_ckpt_restores{0};
+    std::atomic<uint64_t> dfly_zero_draft_skips{0};
 
     void reset();
     std::string format_dispatch_stats() const;
@@ -136,19 +142,33 @@ public:
     ResidentUmaArena(const ResidentUmaArena&) = delete;
     ResidentUmaArena& operator=(const ResidentUmaArena&) = delete;
 
-    /// Returns true if Shard-1 trunk (excluding per_layer_token_embd.weight) fits comfortably in UMA
-    /// alongside KV cache, indexer cache, scratch, and macOS headroom.
+    /// Returns true if a tensor name belongs to an unused MTP block (blk.<b_id>.* where b_id >= trunk_blocks).
+    static bool is_unused_mtp_tensor(const std::string& name, int32_t trunk_blocks = 42) noexcept;
+
+    /// Computes context-scaled resident UMA overhead in GiB (X10):
+    /// Keeps the validated 12.0 GiB baseline up to 128K context and adds exact KV + indexer + dense_pooled bytes
+    /// above 128K (e.g. ~31 GiB at 1M context instead of fixed 12 GiB) so long contexts never underestimate UMA.
+    static double compute_resident_overhead_gb(int32_t max_context, int32_t trunk_blocks = 42,
+                                               int32_t n_sparse_layers = 12, int32_t kv_lora = 512,
+                                               int32_t rope_dim = 64, int32_t idx_dim = 128,
+                                               int32_t idx_kpool = 4, uint32_t idxc_cols = 2,
+                                               uint32_t swa_ring_len = 528, bool dense_pooled_idx = true) noexcept;
+
+    /// Returns true if Shard-1 trunk (excluding per_layer_token_embd.weight and unused blk.>=trunk_blocks MTP
+    /// weights when !with_mtp [X4]) fits comfortably in UMA alongside context-scaled KV, indexer, scratch, and OS headroom.
     /// Honors STRATA_METAL_STREAM=1 (force false) and STRATA_METAL_STREAM=0 (force true).
-    static bool fits_resident(const gguf::File& f, const mtl::Context& cx, double overhead_gb = 12.0);
+    static bool fits_resident(const gguf::File& f, const mtl::Context& cx, double overhead_gb = 12.0,
+                              int32_t trunk_blocks = 42, bool with_mtp = false);
 
     /// Exact class-rounded expert arena budget (fixes experts.cpp:96 93.2% truncation bug on 128 GB UMA
     /// when streaming mode is used: accounts for 16 KiB size-class padding + per-class min_slots).
     static uint64_t class_rounded_expert_bytes(const strata::metal_engine::ExpertStream& stream, int min_slots);
 
     /// Zero-copy wraps `f.map` (mmapped Shard 1) as Metal shared storage buffer(s) via newBufferWithBytesNoCopy.
-    /// Excludes any embedded `per_layer_token_embd.weight` via `wrap_ranges`, uses overlapping chunks via
-    /// `wrap(map, bytes, max_span)` if file > maxBufferLength, issues MADV_WILLNEED on trunk ranges.
-    bool map_zero_copy(const gguf::File& f, mtl::Context& cx, std::string& err, bool keep_resident_flag = false);
+    /// Excludes any embedded `per_layer_token_embd.weight` and unused MTP block pages (when !with_mtp) via
+    /// `wrap_ranges` / MADV_DONTNEED so 96 GB Macs never wire unused blk.42 bytes into UMA.
+    bool map_zero_copy(const gguf::File& f, mtl::Context& cx, std::string& err, bool keep_resident_flag = false,
+                       int32_t trunk_blocks = 42, bool with_mtp = false);
 
     /// Releases the Metal buffer handles (does NOT unmap `gguf::File`, which owns the mmap).
     void release();

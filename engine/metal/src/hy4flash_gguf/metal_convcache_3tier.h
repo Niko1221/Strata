@@ -20,13 +20,17 @@
 #endif
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::hy4_flash {
@@ -67,6 +71,7 @@ public:
     };
 
     MetalConvCache3Tier() = default;
+    ~MetalConvCache3Tier() { stop_bg_worker(); }
     MetalConvCache3Tier(const MetalConvCache3Tier&) = delete;
     MetalConvCache3Tier& operator=(const MetalConvCache3Tier&) = delete;
 
@@ -219,16 +224,52 @@ public:
         return true;
     }
 
-    /// Park a live Metal `Forward` state into Tier-2 RAM (spilling RAM LRU victims to Tier-3 SSD!).
+    /// Wait for any in-flight background session save (X3) to finish cleanly.
+    void flush_async() {
+        std::unique_lock<std::mutex> lk(bg_mu_);
+        bg_cv_done_.wait(lk, [&] { return !bg_busy_ && !bg_has_pending_; });
+    }
+
+    /// X3: Park a live Metal `Forward` state asynchronously on a dedicated background writer thread!
+    /// Takes a snapshot of `PrefixState` on the caller thread, then performs `pack_state()`, FNV-1a hashing,
+    /// RAM LRU spillover, and atomic NVMe SSD `STHY4PK2` write + `fsync` completely off the decode/serve path.
+    /// If another save is already queued, coalesces to the newer snapshot so rapid turns never back up!
+    template <class ForwardT, class PrefixStateT = typename ForwardT::PrefixState>
+    bool park_async(const ForwardT& fw, const std::vector<int32_t>& keys, uint64_t protect_id = 0,
+                    const std::vector<SessionImageSpan>& image_spans = {},
+                    const std::vector<uint16_t>& expert_heat = {},
+                    int32_t mrope_delta = 0) {
+        if (!on || static_cast<int>(keys.size()) < min_tokens) return false;
+        auto st = std::make_shared<PrefixStateT>();
+        if (!fw.checkpoint_save(*st, static_cast<int32_t>(keys.size()))) return false;
+        ensure_bg_worker();
+        auto job = [this, st = std::move(st), keys, protect_id, image_spans, expert_heat, mrope_delta]() {
+            SessionPayload payload = pack_state(keys, *st, image_spans, expert_heat, mrope_delta);
+            std::lock_guard<std::mutex> tlk(tier_mu_);
+            tier_.park(std::move(payload), protect_id);
+        };
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            bg_pending_job_ = std::move(job);
+            bg_has_pending_ = true;
+            ++async_parks_enqueued_;
+        }
+        bg_cv_work_.notify_one();
+        return true;
+    }
+
+    /// Synchronous park (kept for unit tests and immediate flush paths).
     template <class ForwardT, class PrefixStateT = typename ForwardT::PrefixState>
     bool park(const ForwardT& fw, const std::vector<int32_t>& keys, uint64_t protect_id = 0,
               const std::vector<SessionImageSpan>& image_spans = {},
               const std::vector<uint16_t>& expert_heat = {},
               int32_t mrope_delta = 0) {
         if (!on || static_cast<int>(keys.size()) < min_tokens) return false;
+        flush_async();
         PrefixStateT st{};
         if (!fw.checkpoint_save(st, static_cast<int32_t>(keys.size()))) return false;
         SessionPayload payload = pack_state(keys, st, image_spans, expert_heat, mrope_delta);
+        std::lock_guard<std::mutex> tlk(tier_mu_);
         const auto outcome = tier_.park(std::move(payload), protect_id);
         return outcome == Session3TierManager::ParkOutcome::ParkedRam ||
                outcome == Session3TierManager::ParkOutcome::SpilledDirectSsd ||
@@ -241,6 +282,8 @@ public:
                    int min_prefix = 0) {
         Pick out;
         if (!on || key_ids.size() < 2) return out;
+        flush_async();
+        std::lock_guard<std::mutex> tlk(tier_mu_);
         const int floor_prefix = std::max(min_prefix, min_tokens - 1);
         auto swa_check = [&](int32_t /*ring_min_pos*/, int stored_tokens, int target_tokens) -> bool {
             return swa_truncate_safe(stored_tokens, target_tokens, ring_len_, sliding_window_);
@@ -257,10 +300,14 @@ public:
     }
 
     /// Restore a matched donor into Metal `Forward` (rolling back SWA rings if `matched_tokens < stored_len`).
+    /// Also returns persisted `image_spans_out` (X11) so follow-up turns preserve vision span history across saves!
     template <class ForwardT, class PrefixStateT = typename ForwardT::PrefixState>
     bool restore(ForwardT& fw, const Pick& p, std::vector<uint16_t>* heat_out = nullptr,
-                 int32_t* mrope_delta_out = nullptr) {
+                 int32_t* mrope_delta_out = nullptr,
+                 std::vector<SessionImageSpan>* image_spans_out = nullptr) {
         if (!p.valid()) return false;
+        flush_async();
+        std::lock_guard<std::mutex> tlk(tier_mu_);
         const SessionPayload* src_ptr = nullptr;
         SessionPayload ssd_loaded;
         if (p.tier == Session3TierManager::Tier::Ram) {
@@ -277,16 +324,76 @@ public:
         if (!fw.checkpoint_restore(st)) return false;
         if (p.matched_tokens < st.used) fw.rollback_swa(p.matched_tokens);
         if (heat_out) *heat_out = src_ptr->heat;
+        if (image_spans_out) *image_spans_out = src_ptr->image_spans;
         return true;
     }
 
     const Session3TierStats& stats() const noexcept { return tier_.stats(); }
-    std::string telemetry_info_line() const { return tier_.telemetry_info_line(); }
+    std::string telemetry_info_line() {
+        std::lock_guard<std::mutex> tlk(tier_mu_);
+        return tier_.telemetry_info_line();
+    }
+    uint64_t async_parks_enqueued() const noexcept { return async_parks_enqueued_; }
     Session3TierManager& manager() noexcept { return tier_; }
-    void clear_ram() { tier_.clear_ram(); }
+    void clear_ram() {
+        flush_async();
+        std::lock_guard<std::mutex> tlk(tier_mu_);
+        tier_.clear_ram();
+    }
 
 private:
+    void ensure_bg_worker() {
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        if (bg_started_) return;
+        bg_stop_ = false;
+        bg_started_ = true;
+        bg_thread_ = std::thread([this] {
+            for (;;) {
+                std::function<void()> job;
+                {
+                    std::unique_lock<std::mutex> lk(bg_mu_);
+                    bg_cv_work_.wait(lk, [&] { return bg_stop_ || bg_has_pending_; });
+                    if (bg_stop_ && !bg_has_pending_) return;
+                    job = std::move(bg_pending_job_);
+                    bg_has_pending_ = false;
+                    bg_busy_ = true;
+                }
+                if (job) job();
+                {
+                    std::lock_guard<std::mutex> lk(bg_mu_);
+                    bg_busy_ = false;
+                }
+                bg_cv_done_.notify_all();
+            }
+        });
+    }
+
+    void stop_bg_worker() {
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            if (!bg_started_) return;
+            bg_stop_ = true;
+        }
+        bg_cv_work_.notify_all();
+        if (bg_thread_.joinable()) bg_thread_.join();
+        std::lock_guard<std::mutex> lk(bg_mu_);
+        bg_started_ = false;
+        bg_busy_ = false;
+        bg_has_pending_ = false;
+    }
+
     Session3TierManager tier_;
+    mutable std::mutex tier_mu_;
+    std::mutex bg_mu_;
+    std::condition_variable bg_cv_work_;
+    std::condition_variable bg_cv_done_;
+    std::thread bg_thread_;
+    std::function<void()> bg_pending_job_;
+    bool bg_started_ = false;
+    bool bg_stop_ = false;
+    bool bg_busy_ = false;
+    bool bg_has_pending_ = false;
+    uint64_t async_parks_enqueued_ = 0;
     uint32_t ring_len_ = 528;
     int sliding_window_ = 512;
     uint64_t model_key_ = 0;

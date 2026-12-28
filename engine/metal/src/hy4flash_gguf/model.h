@@ -60,6 +60,8 @@ struct Model {
     uint32_t engram_row_bytes = 0;       ///< one row in the file (96 F8_E4M3, 192 BF16, 54 IQ4_NL, 102 Q8_0)
     uint32_t engram_type = 0;            ///< GGUF type id of per_layer_token_embd.weight (43, 30, 20, 8, 1, 0)
     bool no_engram = false;              ///< true when --no-engram suppresses shard-2 / sibling ngram.gguf
+    int32_t max_context = 4096;          ///< requested context length (used by X10 context-scaled UMA plan)
+    bool with_mtp = false;               ///< true when built-in blk.42 MTP is active (else excluded by X4)
     gguf::File tensors;                  ///< SHARD 1 only (see the header comment)
     std::vector<ExpertSlices> experts;   ///< geo.n_expert_ordinals() entries, indexed by ordinal
     std::vector<std::string> skipped;    ///< the MTP block's tensors, by name (and the on_file ones below)

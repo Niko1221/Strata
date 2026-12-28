@@ -61,7 +61,8 @@ list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_he
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v2_test.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v3_opt2_test.cpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_pp_turbo_test.cpp)
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_pp_turbo_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_review_w0123_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -190,6 +191,18 @@ add_executable(strata-hy4 ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/main.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/gguf_geometry_own.cpp)
 target_link_libraries(strata-hy4 PRIVATE strata_hy4_flash_metal_host)
 
+# [Sec 4.4] Stage ALL 31 Hy4.1-Flash Metal kernels beside the compiled binaries (`metal/kernels/hy4/`)
+# so packaged macOS builds run cleanly without the source tree or STRATA_METAL_HY4_FLASH_KERNELS env var!
+file(GLOB STRATA_HY4_FLASH_MSL_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl/*.metal")
+set(STRATA_HY4_STAGE_MSL_DIR "${CMAKE_CURRENT_BINARY_DIR}/metal/kernels/hy4")
+add_custom_target(strata_hy4_stage_kernels ALL
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${STRATA_HY4_STAGE_MSL_DIR}"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${STRATA_HY4_FLASH_MSL_FILES} "${STRATA_HY4_STAGE_MSL_DIR}/"
+  DEPENDS ${STRATA_HY4_FLASH_MSL_FILES}
+  COMMENT "Staging Hy4.1-Flash Metal kernels -> metal/kernels/hy4/")
+add_dependencies(strata_hy4_flash_metal strata_hy4_stage_kernels)
+add_dependencies(strata-hy4 strata_hy4_stage_kernels)
+
 # hy4_own_quant_test: own_quant.* against the golden vectors of FORMAT-SPEC.md; a plain host program (no device, no model).
 add_executable(hy4_own_quant_test tests/hy4_own_quant_test.cpp src/hy4flash_gguf/own_quant.cpp)
 target_include_directories(hy4_own_quant_test PRIVATE src/hy4flash_gguf)
@@ -240,6 +253,16 @@ target_compile_definitions(hy4_metal_pp_turbo_test PRIVATE
   STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
 target_link_libraries(hy4_metal_pp_turbo_test PRIVATE strata_hy4_flash_metal_host)
 add_test(NAME hy4_metal_pp_turbo COMMAND hy4_metal_pp_turbo_test)
+
+# hy4_metal_review_w0123_test: Sec 4.4 packaging/binary-adjacent search, X1 O(V) no-sort sampler & lossless SpecInfer,
+# X3 async 3-tier session save & vision image-span persistence (X11), X4 MTP exclusion on 96 GB Macs, X9 k=0 backoff,
+# X10 context-scaling UMA reserve & fallible try_alloc, X12 penalties & Engram recovery.
+add_executable(hy4_metal_review_w0123_test tests/hy4_metal_review_w0123_test.cpp src/hy4flash_gguf/gguf_geometry_own.cpp)
+target_include_directories(hy4_metal_review_w0123_test PRIVATE src/hy4flash_gguf src/hy4flash_gguf/msl src/engine ${STRATA_ROOT}/include)
+target_compile_definitions(hy4_metal_review_w0123_test PRIVATE
+  STRATA_METAL_HY4_FLASH_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/msl")
+target_link_libraries(hy4_metal_review_w0123_test PRIVATE strata_hy4_flash_metal_host)
+add_test(NAME hy4_metal_review_w0123 COMMAND hy4_metal_review_w0123_test)
 endif()
 
 # ---- the device runtime and the engine (mac-design) ---------------------------------------------------------------
@@ -366,6 +389,7 @@ target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host stra
 if(STRATA_BUILD_HY4_FLASH_METAL)
   target_link_libraries(strata PRIVATE strata_hy4_flash_metal_host)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_HY4_FLASH=1)
+  add_dependencies(strata strata_hy4_stage_kernels)
 endif()
 # the decode window on its own (probe/window_probe.cpp): the engine's process state without the engine, for looking at a Metal fault
 add_executable(window_probe probe/window_probe.cpp)

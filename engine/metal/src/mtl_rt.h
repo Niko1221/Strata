@@ -148,6 +148,8 @@ public:
     void enable_residency_set();
     // Opt-in untracked shared buffer (MTLResourceHazardTrackingModeUntracked) for explicit-barrier scratch.
     Buffer alloc_untracked(size_t bytes);
+    // Fallible shared buffer allocation: returns empty Buffer (handle == nullptr) on Metal OOM instead of exit(4).
+    Buffer try_alloc(size_t bytes, bool tracked = true);
     // Opt-in zero-malloc concurrent command-buffer submission over a flat dispatch tape.
     double run_graph_flat(const FlatDispatch* ds, size_t count);
     // Zero-copy weights: the GPU address of host memory [p, p + bytes) (file-backed pages of the model, RAM slots) through a
