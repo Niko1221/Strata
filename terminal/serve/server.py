@@ -4426,14 +4426,77 @@ class Vision:
             return Vision.QWEN4_DEFAULT_MAX_TOKENS
         return Vision.DEFAULT_MAX_TOKENS["gpu" if cfg.get("gpu") else "cpu"]
 
+    # Cap CPU image encoding at ~70% of effective logical CPUs (respecting Linux affinity & cgroup quotas,
+    # keeping >= 2 threads free on 4+ thread CPUs) and run the process below normal OS priority so large
+    # ViT GEMMs never freeze Windows/Linux/macOS desktops across NVIDIA, AMD, Intel, or Apple Silicon.
+    CPU_THREAD_FRACTION = 0.70
+    _GPU_READER_NAMES = frozenset(("strata-vision-hip", "strata-vision-hip.exe", "strata-vision-sycl", "strata-vision-sycl.exe"))
+
+    @staticmethod
+    def _cgroup_cpu_quota(v2_path: str = "/sys/fs/cgroup/cpu.max",
+                          v1_quota: str = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+                          v1_period: str = "/sys/fs/cgroup/cpu/cpu.cfs_period_us") -> int | None:
+        try:
+            parts = Path(v2_path).read_text(encoding="utf-8").strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                q, p = int(parts[0]), int(parts[1])
+                if q > 0 and p > 0:
+                    return max(1, math.ceil(q / p))
+        except (OSError, ValueError):
+            pass
+        try:
+            q = int(Path(v1_quota).read_text(encoding="utf-8").strip())
+            p = int(Path(v1_period).read_text(encoding="utf-8").strip())
+            if q > 0 and p > 0:
+                return max(1, math.ceil(q / p))
+        except (OSError, ValueError):
+            pass
+        return None
+
+    @staticmethod
+    def effective_cpu_count() -> int:
+        count = os.cpu_count() or 1
+        getaff = getattr(os, "sched_getaffinity", None)
+        if callable(getaff):
+            try:
+                aff = len(getaff(0))
+                if aff > 0:
+                    count = min(count, aff)
+            except OSError:
+                pass
+        if sys.platform.startswith("linux"):
+            quota = Vision._cgroup_cpu_quota()
+            if quota is not None:
+                count = min(count, quota)
+        return max(1, int(count))
+
+    @staticmethod
+    def default_cpu_threads(cpus: int | None = None) -> int:
+        n = int(cpus if cpus is not None else Vision.effective_cpu_count())
+        if n <= 1:
+            return 1
+        if n <= 3:
+            return max(1, n - 1)
+        return max(1, min(n - 2, int(n * Vision.CPU_THREAD_FRACTION)))
+
+    @classmethod
+    def _is_cpu_args(cls, args: list) -> bool:
+        if "--gpu" in args:
+            return False
+        exe_base = os.path.basename(str(args[0])).lower() if args else ""
+        return exe_base not in cls._GPU_READER_NAMES
+
     @staticmethod
     def reader_args(cfg: dict) -> list:
         absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
         args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
-        if cfg.get("threads"):
-            args += ["--threads", str(cfg["threads"])]
+        threads = cfg.get("threads")
+        if threads:
+            args += ["--threads", str(threads)]
+        elif not cfg.get("gpu"):
+            args += ["--threads", str(Vision.default_cpu_threads())]
         limit = Vision.token_limit(cfg)
         if limit:
             args += ["--max-tokens", str(limit)]
@@ -4529,9 +4592,32 @@ class Vision:
         self._ensure_dir()
         # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         since = vision_log_size(log)                      # this start's own lines of a log that earlier starts wrote to as well
+        is_cpu = self._is_cpu_args(args)
+        popen_kw: dict = {}
+        spawn_env = env
+        if is_cpu:
+            if "--threads" in args:
+                idx = args.index("--threads")
+                cap = args[idx + 1] if idx + 1 < len(args) else str(self.default_cpu_threads())
+            else:
+                cap = str(self.default_cpu_threads())
+            if spawn_env is not None or any(k not in os.environ for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")):
+                spawn_env = dict(os.environ if spawn_env is None else spawn_env)
+                for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+                    spawn_env.setdefault(var, cap)
+            if os.name == "nt":
+                popen_kw["creationflags"] = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+                )
         self.proc = popen("the image encoder", args, role="vision", stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                          env=env, cwd=self.dir)
+                          env=spawn_env, cwd=self.dir, **popen_kw)
+        if is_cpu and os.name != "nt" and getattr(self.proc, "pid", None):
+            try:
+                os.setpriority(os.PRIO_PROCESS, self.proc.pid, 5)
+            except (OSError, AttributeError, ValueError):
+                pass
         strays: list[str] = []
         try:
             line = self._await_ready(VISION_READY_S, strays)
@@ -5756,6 +5842,10 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         env["OMP_NUM_THREADS"] = str(pw)
     if hy4_kind.is_hy4(cfg) or cfg.get("arch") == "hy4-flash":
         hy4_kind.with_pool_workers_env(cfg, env)
+    # Cap in-process CPU Vision pools (Mistral 5 NemoChonk & Meta Muse-Glimmer honor NCXV_THREADS) at ~70%
+    # of effective CPUs unless the user set NCXV_THREADS or an explicit pool-worker limit.
+    if (nemochonk_kind.is_nemochonk(cfg) or muse_kind.is_muse(cfg)) and "NCXV_THREADS" not in env:
+        env["NCXV_THREADS"] = str(pw if pw is not None else Vision.default_cpu_threads())
     # 0.2.17 (owner 11-19): the route tail skip is Off unless the person turned it on (STRATA_ROUTE_TAIL_SKIP=7 in the config or in their own environment).
     # The engine's own rule for an unset value is rank 7, so an unset one is set to 0 here, for a config made before 0.2.17 too.
     qwen4_kind.with_verify_async_env(cfg, env)       # #7967: a Windows Radeon RX 9000 launches the verify window from a helper thread (a value of the person's stays)
