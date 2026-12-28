@@ -2565,11 +2565,16 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (dn_e && !dq2) { dl = dn_o[0]; dr = dn_o[1]; ds_ = dn_o[2]; }
         }
         const bool mq6 = f16_enc_ && !stream_ && tg_.type == ref::Q6_K && td.type == ref::Q6_K && !had_gu(l) && !had_dn(l);
-        static const bool moe16_stream_en = std::getenv("STRATA_METAL_MOE16_STREAM") && std::atoi(std::getenv("STRATA_METAL_MOE16_STREAM")) != 0;
+        static const bool moe16_stream_en = [] {
+            const char* e = std::getenv("STRATA_METAL_MOE16_STREAM");
+            return e && std::atoi(e) != 0;
+        }();
+        const bool miq_gu_ok = (gl == 32 || gl == 16) && (gr == 1 || gr == 2) && gs == 4;
+        const bool miq_dn_ok = dq2 || (td.type == ref::IQ4_NL && (dl == 4 || dl == 8) && (dr == 1 || dr == 2) && ds_ == 4);
         const bool miq = f16_enc_ && stream_ && moe16_stream_en && !had_gu(l) && !had_dn(l) &&
                          (tg_.type == ref::IQ2_XXS || tg_.type == ref::IQ2_XS || tg_.type == ref::IQ2_S ||
                           tg_.type == ref::IQ3_XXS || tg_.type == ref::IQ3_S) &&
-                         (dq2 || td.type == ref::IQ4_NL);
+                         miq_gu_ok && miq_dn_ok;
         const bool m16 = (f16_enc_ && !stream_ && tg_.type == ref::Q2_0 && dq2 && !had_gu(l) && !had_dn(l)) || mq6 || miq;
         const bool kqp_dn_k = td.type == ref::Q2_K || td.type == ref::Q3_K || td.type == ref::Q4_K || td.type == ref::Q5_K || td.type == ref::Q6_K;
         static const bool kqp_hprep_en = [] {
