@@ -94,7 +94,7 @@ struct SessionDiskHeaderV2 {
     uint32_t n_tokens = 0;
     int32_t  ring_min_pos = 0;
     uint32_t n_image_spans = 0;    ///< number of SessionImageSpan entries following ids[]
-    uint32_t flags = 0;            ///< reserved bitflags (0 for standard v2)
+    uint32_t flags = 0;            ///< bit 0: has_meta; bit 1: has_rope_delta; bits 2..31: signed rope_delta
     uint64_t rows_bytes = 0;
     uint64_t rings_bytes = 0;
     uint64_t heat_bytes = 0;       ///< compact uint16_t expert heat vector (~42 KB)
@@ -182,11 +182,31 @@ inline bool is_session_dir_disabled(const std::string& raw) noexcept {
     return s == "off" || s == "none" || s == "0" || s == "false";
 }
 
+inline constexpr uint32_t kSessionFlagHasMeta      = 1u << 0;
+inline constexpr uint32_t kSessionFlagHasRopeDelta = 1u << 1;
+
+inline uint32_t session_encode_flags(bool has_meta, int32_t rope_delta) noexcept {
+    uint32_t f = has_meta ? kSessionFlagHasMeta : 0u;
+    if (rope_delta != 0) {
+        f |= kSessionFlagHasRopeDelta;
+        f |= (static_cast<uint32_t>(rope_delta) << 2);
+    }
+    return f;
+}
+
+inline int32_t session_decode_rope_delta(uint32_t flags) noexcept {
+    if ((flags & kSessionFlagHasRopeDelta) == 0u) return 0;
+    // Portable sign-preserving arithmetic shift of bits 2..31 (30-bit signed range [-536M, +536M]).
+    const uint32_t raw = flags & ~0x3u;
+    return static_cast<int32_t>(raw) / 4;
+}
+
 struct SessionDiskRecord {
     uint32_t kv_format = 0;
     uint64_t model_key = 0;
     uint64_t geometry_key = 0;
     int32_t  ring_min_pos = 0;
+    int32_t  rope_delta = 0;
     std::vector<int32_t> ids;
     std::vector<SessionImageSpan> image_spans; ///< STHY4PK2: verified vision spans covering ids
     std::vector<uint8_t> rows;
@@ -563,6 +583,7 @@ struct SessionDiskMeta {
     uint32_t n_tokens = 0;
     int32_t  ring_min_pos = 0;
     uint32_t n_image_spans = 0;
+    int32_t  rope_delta = 0;
     uint64_t rows_bytes = 0;
     uint64_t rings_bytes = 0;
     uint64_t heat_bytes = 0;
@@ -713,7 +734,7 @@ public:
         hdr.n_tokens = static_cast<uint32_t>(rec.ids.size());
         hdr.ring_min_pos = rec.ring_min_pos;
         hdr.n_image_spans = static_cast<uint32_t>(rec.image_spans.size());
-        hdr.flags = rec.meta.empty() ? 0u : 1u;
+        hdr.flags = session_encode_flags(!rec.meta.empty(), rec.rope_delta);
         hdr.rows_bytes = rec.rows.size();
         hdr.rings_bytes = rec.rings.size();
         hdr.heat_bytes = rec.heat.size() * sizeof(uint16_t);
@@ -816,6 +837,7 @@ public:
             meta_out = SessionDiskMeta{
                 hdr.version, hdr.kv_format, hdr.model_key, hdr.geometry_key,
                 hdr.n_tokens, hdr.ring_min_pos, hdr.n_image_spans,
+                session_decode_rope_delta(hdr.flags),
                 hdr.rows_bytes, hdr.rings_bytes, hdr.heat_bytes, hdr.meta_bytes, fsz
             };
             return true;
@@ -844,7 +866,7 @@ public:
             }
             meta_out = SessionDiskMeta{
                 hdr.version, hdr.kv_format, hdr.model_key, hdr.geometry_key,
-                hdr.n_tokens, hdr.ring_min_pos, 0u,
+                hdr.n_tokens, hdr.ring_min_pos, 0u, 0,
                 hdr.rows_bytes, hdr.rings_bytes, hdr.heat_bytes, 0ull, fsz
             };
             return true;
@@ -913,6 +935,7 @@ public:
             rec.model_key = hdr.model_key;
             rec.geometry_key = hdr.geometry_key;
             rec.ring_min_pos = hdr.ring_min_pos;
+            rec.rope_delta = session_decode_rope_delta(hdr.flags);
             rec.ids.resize(hdr.n_tokens);
             rec.image_spans.resize(hdr.n_image_spans);
             rec.rows.resize(static_cast<std::size_t>(hdr.rows_bytes));
@@ -955,6 +978,7 @@ public:
             rec.model_key = hdr.model_key;
             rec.geometry_key = hdr.geometry_key;
             rec.ring_min_pos = hdr.ring_min_pos;
+            rec.rope_delta = 0;
             rec.ids.resize(hdr.n_tokens);
             rec.rows.resize(static_cast<std::size_t>(hdr.rows_bytes));
             rec.rings.resize(static_cast<std::size_t>(hdr.rings_bytes));

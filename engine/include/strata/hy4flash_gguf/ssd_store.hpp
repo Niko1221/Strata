@@ -1869,13 +1869,16 @@ private:
 class SsdPrefillReadAhead {
 public:
     /// Plan 3 S4 formula: smallest superchunk (tokens) = gpu_prompt_tps * missing_gb / drive_gbps.
-    /// Rounded up to multiple of 1024 and clamped cleanly to [2048, 32768].
+    /// Rounded up to multiple of 1024 and clamped cleanly to [2048, max_cap] (overflow-safe).
     static int recommended_superchunk(double gpu_prompt_tps, double missing_gb, double drive_gbps,
                                       int max_cap = 32768) noexcept {
-        if (missing_gb <= 0.0 || drive_gbps <= 0.1 || gpu_prompt_tps <= 1.0) return std::min(8192, max_cap);
+        const int hi = std::max(2048, max_cap);
+        if (missing_gb <= 0.0 || drive_gbps <= 0.1 || gpu_prompt_tps <= 1.0) return std::min(8192, hi);
         const double raw = (gpu_prompt_tps * missing_gb) / drive_gbps;
-        const int rounded = (static_cast<int>(raw) + 1023) & ~1023;
-        return std::clamp(rounded, 2048, std::max(2048, max_cap));
+        if (!(raw > 0.0) || raw >= static_cast<double>(hi)) return hi;
+        const double clamped = std::clamp(raw, 2048.0, static_cast<double>(hi));
+        const int rounded = (static_cast<int>(clamped) + 1023) & ~1023;
+        return std::clamp(rounded, 2048, hi);
     }
 
     struct Buffer {

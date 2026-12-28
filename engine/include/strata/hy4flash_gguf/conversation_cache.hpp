@@ -23,9 +23,12 @@ public:
     int resume(const ServeState& state, float* hidden, const std::vector<int32_t>& live,
                const std::vector<int32_t>& prompt, bool keep_turn,
                const std::vector<ImageSpanHash>& live_images = {},
-               const std::vector<ImageSpanHash>& prompt_images = {});
+               const std::vector<ImageSpanHash>& prompt_images = {},
+               int32_t live_rope_delta = 0,
+               int32_t* restored_rope_delta_out = nullptr);
     bool park_live_to_disk(const ServeState& state, float* hidden, const std::vector<int32_t>& live,
-                           const std::vector<ImageSpanHash>& live_images = {});
+                           const std::vector<ImageSpanHash>& live_images = {},
+                           int32_t live_rope_delta = 0);
     void clear();
 
     size_t parked_count() const { return tier_.ram_entry_count(); }

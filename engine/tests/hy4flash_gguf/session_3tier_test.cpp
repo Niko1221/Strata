@@ -633,6 +633,7 @@ struct MockMetalForward {
         std::vector<uint16_t> sparse_kv;
         std::vector<uint16_t> swa_kv;
         std::vector<uint16_t> idxc;
+        std::vector<uint16_t> dense_pooled;
     };
     PrefixState live;
     int rolled_back_to = -1;
@@ -698,6 +699,61 @@ void test_metal_stage1_adapter() {
           "Metal adapter: restored PrefixState 100% bit-exact");
 }
 
+void test_f2_rope_delta_session_persistence() {
+    using namespace strata::hy4_flash;
+    DirGuard dg{make_temp_dir("f2rope")};
+    // Verify flag encoding/decoding for zero, negative, and positive deltas without changing header size (96 B).
+    for (int32_t d : {0, -1, -1023, -1048576, 42, 65536}) {
+        const uint32_t f0 = session_encode_flags(false, d);
+        const uint32_t f1 = session_encode_flags(true, d);
+        check(session_decode_rope_delta(f0) == d && (f0 & kSessionFlagHasMeta) == 0u,
+              "F2 flags encode/decode exact rope_delta without meta");
+        check(session_decode_rope_delta(f1) == d && (f1 & kSessionFlagHasMeta) != 0u,
+              "F2 flags encode/decode exact rope_delta with meta");
+    }
+    check(session_encode_flags(false, 0) == 0u && session_encode_flags(true, 0) == 1u,
+          "F2 flags remain 100% bit-identical to legacy v2 when rope_delta == 0");
+
+    // Round-trip a vision session with rope_delta = -1023 through Tier-3 SSD and reload after restart.
+    Session3TierConfig cfg{};
+    cfg.ram_budget_bytes = 1024;  // tiny RAM forces direct SSD spill
+    cfg.ram_max_slots = 1;
+    cfg.ssd_dir = dg.path.string();
+    cfg.ssd_max_bytes = 16ull << 20;
+    cfg.ssd_max_files = 8;
+    cfg.ssd_min_free_bytes = 0;
+
+    SessionPayload p{};
+    p.kv_format = 2;
+    p.model_key = 0x1122334455667788ULL;
+    p.geometry_key = 0x8877665544332211ULL;
+    p.ring_min_pos = 0;
+    p.rope_delta = -1023;
+    p.ids = {10, 20, 30, 40, 50, 60, 70, 80};
+    p.image_spans = {SessionImageSpan{2, 4, 0xCAFEBABEDEADBEEFULL}};
+    p.rows.assign(2048, 0x3C);
+    p.rings.assign(256, 0x5A);
+    p.meta = {0xAA, 0xBB, 0xCC, 0xDD};
+    {
+        Session3TierManager mgr(cfg);
+        const auto outcome = mgr.park(SessionPayload(p));
+        check(outcome == Session3TierManager::ParkOutcome::SpilledDirectSsd,
+              "F2: vision session with rope_delta=-1023 spilled to SSD");
+    }
+    // Cold restart manager -> peek + verified restore must preserve rope_delta = -1023 AND exact meta!
+    Session3TierManager mgr2(cfg);
+    std::vector<int32_t> q = p.ids;
+    q.push_back(999);
+    const auto m = mgr2.find_best(p.model_key, p.geometry_key, p.kv_format, q, p.image_spans, 4, 0);
+    check(m.tier == Session3TierManager::Tier::Ssd && m.matched_tokens == 8,
+          "F2: vision session rediscovered after restart");
+    SessionPayload loaded;
+    check(mgr2.restore_ssd(m.ssd_path, p.model_key, p.geometry_key, p.kv_format, loaded),
+          "F2: vision session verified restore succeeded");
+    check(loaded.rope_delta == -1023 && loaded.meta == p.meta && loaded.image_spans == p.image_spans,
+          "F2: restored vision session preserves exact rope_delta=-1023, image_spans, and meta");
+}
+
 }  // namespace
 
 int main() {
@@ -709,6 +765,7 @@ int main() {
     test_hip_stage1_adapter();
     test_sycl_stage1_adapter();
     test_metal_stage1_adapter();
+    test_f2_rope_delta_session_persistence();
     std::printf("session_3tier_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -72,6 +72,7 @@ struct SessionPayload {
     uint64_t model_key = 0;
     uint64_t geometry_key = 0;
     int32_t  ring_min_pos = 0;
+    int32_t  rope_delta = 0;
     std::vector<int32_t> ids;
     std::vector<SessionImageSpan> image_spans;
     std::vector<uint8_t> rows;
@@ -92,6 +93,7 @@ struct SessionPayload {
         r.model_key = model_key;
         r.geometry_key = geometry_key;
         r.ring_min_pos = ring_min_pos;
+        r.rope_delta = rope_delta;
         r.ids = ids;
         r.image_spans = image_spans;
         r.rows = rows;
@@ -107,6 +109,7 @@ struct SessionPayload {
         p.model_key = r.model_key;
         p.geometry_key = r.geometry_key;
         p.ring_min_pos = r.ring_min_pos;
+        p.rope_delta = r.rope_delta;
         p.ids = std::move(r.ids);
         p.image_spans = std::move(r.image_spans);
         p.rows = std::move(r.rows);
@@ -395,6 +398,7 @@ private:
         uint64_t geometry_key = 0;
         uint32_t kv_format = 0;
         int32_t  ring_min_pos = 0;
+        int32_t  rope_delta = 0;
         uint64_t file_bytes = 0;
         uint64_t lru_tick = 0;
         std::vector<int32_t> ids;
@@ -500,6 +504,7 @@ private:
                 e.geometry_key = payload.geometry_key;
                 e.kv_format = payload.kv_format;
                 e.ring_min_pos = payload.ring_min_pos;
+                e.rope_delta = payload.rope_delta;
                 e.file_bytes = actual_bytes;
                 e.lru_tick = ++ssd_tick_;
                 e.ids = payload.ids;
@@ -513,6 +518,7 @@ private:
         ne.geometry_key = payload.geometry_key;
         ne.kv_format = payload.kv_format;
         ne.ring_min_pos = payload.ring_min_pos;
+        ne.rope_delta = payload.rope_delta;
         ne.file_bytes = actual_bytes;
         ne.lru_tick = ++ssd_tick_;
         ne.ids = payload.ids;
@@ -570,6 +576,7 @@ private:
             ne.geometry_key = d.meta.geometry_key;
             ne.kv_format = d.meta.kv_format;
             ne.ring_min_pos = d.meta.ring_min_pos;
+            ne.rope_delta = d.meta.rope_delta;
             ne.file_bytes = d.meta.file_bytes;
             ne.lru_tick = ++ssd_tick_;
             ne.ids = std::move(d.ids);

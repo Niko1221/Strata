@@ -24,6 +24,18 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <unistd.h>
+#endif
 
 namespace strata::hy4_flash {
 namespace {
@@ -72,15 +84,47 @@ public:
 
 private:
     void read() {
+        // Read stdin via raw OS handle (never holding std::cin / FILE* stdin lock) so returning
+        // from serve_loop (e.g. rc=3 restart_worker while parent still holds stdin open) never
+        // deadlocks inside CRT exit/_IO_cleanup().
         std::string line;
-        while (std::getline(std::cin, line)) {
+        char buf[65536];
+        auto push_line = [&] {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
             {
                 std::lock_guard<std::mutex> lk(m_);
-                q_.push_back(line);
+                q_.push_back(std::move(line));
             }
+            line.clear();
             cv_.notify_one();
+        };
+#ifdef _WIN32
+        HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+        if (h != INVALID_HANDLE_VALUE && h != nullptr) {
+            for (;;) {
+                DWORD got = 0;
+                if (!ReadFile(h, buf, sizeof(buf), &got, nullptr) || got == 0) break;
+                for (DWORD i = 0; i < got; ++i) {
+                    if (buf[i] == '\n') push_line();
+                    else line.push_back(buf[i]);
+                }
+            }
         }
+#else
+        for (;;) {
+            const ssize_t got = ::read(STDIN_FILENO, buf, sizeof(buf));
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (got == 0) break;
+            for (ssize_t i = 0; i < got; ++i) {
+                if (buf[i] == '\n') push_line();
+                else line.push_back(buf[i]);
+            }
+        }
+#endif
+        if (!line.empty()) push_line();
         eof_ = true;
         cv_.notify_all();
     }
@@ -349,15 +393,29 @@ int serve_loop(const ServeState& s) {
 
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX (Plan 2 G3 exact reply tokens + G4 image hashes).
         std::size_t reuse = 0;
+        std::int32_t restored_rope_delta = 0;
         const std::vector<std::int32_t> no_stops;
         const auto& stop_tokens = ignore_eos ? no_stops : s.stop_tokens;
         if (!no_reuse && reuse_prompt) {
             try {
-                reuse = conversations.resume(s, hidden.p, cached, ids, keep_turn, cached_images, prompt_images);
+                reuse = conversations.resume(s, hidden.p, cached, ids, keep_turn, cached_images, prompt_images,
+                                             cached_vision_rope_delta, &restored_rope_delta);
             } catch (const std::exception& e) {
-                // A CUDA copy may have replaced part of the active image.
-                std::fprintf(stderr, "hy4-flash conversation transfer failed: %s\n", e.what());
-                return 2;
+                // F1: Cleanly reset KV/indexer and re-prefill instead of killing the serve worker on restore error.
+                std::fprintf(stderr, "hy4-flash conversation restore failed (%s); resetting KV and re-prefilling\n",
+                             e.what());
+                std::string rerr;
+                const DflyResetResult rr = dfly_abort_reset(*s.fo->dense, *s.cache, rerr);
+                cached.clear();
+                cached_images.clear();
+                cached_vision_rope_delta = 0;
+                exact_reply_ids.clear();
+                reuse = 0;
+                restored_rope_delta = 0;
+                if (rr == DflyResetResult::restart_worker) {
+                    std::fprintf(stderr, "hy4-flash conversation restore reset requires restart: %s\n", rerr.c_str());
+                    return 3;
+                }
             }
         }
         s.cache->len = (int) reuse;
@@ -405,8 +463,9 @@ int serve_loop(const ServeState& s) {
             }
             catchup_ms += ms_since(start);
         };
+        // F2: Text-only requests can never reuse past an image span, so their RoPE delta must always be 0.
         const std::int32_t turn_rope_delta = picture ? picture->rope.delta
-                                                     : (reuse > 0 ? cached_vision_rope_delta : 0);
+                                                     : (prompt_images.empty() ? 0 : restored_rope_delta);
         auto run_target = [&](const std::vector<int32_t>& input, std::vector<float>& logits, bool want, bool last,
                               bool allow_cancel = false, bool* cancelled_out = nullptr) -> bool {
             const int base = s.cache->len;
@@ -741,10 +800,10 @@ int serve_loop(const ServeState& s) {
             history.resize(std::min(history.size(), size_t(s.cache->len)));
             cached = std::move(history);
             cached_images = std::move(prompt_images);
-            cached_vision_rope_delta = turn_rope_delta;
+            cached_vision_rope_delta = cached_images.empty() ? 0 : turn_rope_delta;
             if (conversations.disk_enabled() && !cached.empty() && cached_images.empty()) {
                 try {
-                    (void) conversations.park_live_to_disk(s, hidden.p, cached);
+                    (void) conversations.park_live_to_disk(s, hidden.p, cached, cached_images, cached_vision_rope_delta);
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "hy4-flash session disk park skipped: %s\n", e.what());
                 }

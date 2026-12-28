@@ -688,25 +688,30 @@ bool should_pin_service_threads() {
     if (const char* env = std::getenv("STRATA_HY4_FLASH_PIN_THREADS")) {
         return std::atoi(env) != 0;
     }
-    // Plan 3 R1: never pin service threads when running under a Linux cgroup CPU quota!
+    // F6: default OFF until verified faster everywhere on real silicon (no regression vs unpinned).
+    // Even when enabled via STRATA_HY4_FLASH_PIN_THREADS=1, container CPU quotas disable pinning below.
+    return false;
+}
+
+int service_thread_core(int slot) {
+    if (slot < 0 || !should_pin_service_threads()) return -1;
+    // Never pin inside Linux cgroup CPU-quota containers where hard affinity hurts scheduling.
     const double quota = container_cpu_quota();
     if (quota > 0.0) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true, std::memory_order_relaxed)) {
             std::fprintf(stderr, "HY4_FLASH_PIN_THREADS auto-disabled: container CPU quota=%.2f detected\n", quota);
         }
-        return false;
+        return -1;
     }
-    return true;
-}
-
-int service_thread_core(int slot) {
-    if (slot < 0 || !should_pin_service_threads()) return -1;
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    if (hw < 4) return -1;
-    const int offset = slot + 1;
-    if (offset >= hw) return -1;
-    return hw - offset;
+    // F6/D1: Pin helper threads ONLY to reserved host core 0 (and its SMT sibling if present),
+    // NEVER onto expert worker_cores!
+    static const CpuTopology topo = detect_cpu_topology(/*skip_first=*/true, PoolAffinity::All);
+    if (topo.host_core < 0) return -1;
+    if ((slot & 1) != 0 && topo.host_sibling >= 0 && topo.host_sibling != topo.host_core) {
+        return topo.host_sibling;
+    }
+    return topo.host_core;
 }
 
 namespace {

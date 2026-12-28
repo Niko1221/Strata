@@ -1154,6 +1154,14 @@ int run_impl(int argc, char** argv) {
             fo.engram_path = eg;
         }
     }
+    if (const char* pw = flag_value(argc, argv, "--pool-workers")) {
+        const int n = std::atoi(pw);
+        if (n <= 0) {
+            std::fprintf(stderr, "hy4_flash: --pool-workers requires a positive integer\n");
+            return 2;
+        }
+        fo.cpu_workers = n;
+    }
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {
         std::fprintf(stderr, "hy4_flash: remove --expert-host / STRATA_HY4_FLASH_EXPERT_HOST_GIB; "

@@ -1,6 +1,7 @@
 // Standalone unit test for Hy4.1-flash support in Strata (own_rows + Engram FP8/BF16/F16/IQ4_NL + 16-format pgemm/dense_gemm + per-arch tuning).
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/cpu/own_rows.hpp"
+#include "strata/hy4flash_gguf/cpu/pool.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
 #include "strata/hy4flash_gguf/expert_heat.hpp"
@@ -1483,6 +1484,33 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+
+    // Wave 0 unit checks: F5 SsdPrefillReadAhead::recommended_superchunk (unit scaling + overflow safety)
+    // and F6 service_thread_core (must never collide with ExpertPool worker_cores).
+    {
+        using namespace strata::hy4_flash;
+        const int sc_32k = SsdPrefillReadAhead::recommended_superchunk(2200.0, 60.0, 3.5, 32768);
+        const int sc_mid = SsdPrefillReadAhead::recommended_superchunk(1400.0, 35.0, 4.5, 32768);
+        const int sc_huge = SsdPrefillReadAhead::recommended_superchunk(1e12, 1e12, 1.0, 32768);
+        const int sc_small = SsdPrefillReadAhead::recommended_superchunk(500.0, 2.0, 7.0, 32768);
+        check(sc_32k == 32768, "F5: recommended_superchunk reaches 32768 when SSD-bound");
+        check(sc_mid >= 10240 && sc_mid <= 12288 && (sc_mid % 1024) == 0,
+              "F5: recommended_superchunk scales smoothly (~11K) with exact tok/s, GB, GB/s units");
+        check(sc_huge == 32768, "F5: recommended_superchunk is overflow-safe (clamps to max_cap, never UB->2048)");
+        check(sc_small == 2048, "F5: recommended_superchunk floors cleanly at 2048");
+
+        const auto topo = cpu::detect_cpu_topology(/*skip_first=*/true, cpu::PoolAffinity::All);
+        for (int slot = 0; slot < 5; ++slot) {
+            const int core = cpu::service_thread_core(slot);
+            if (core >= 0) {
+                const bool collides = std::find(topo.worker_cores.begin(), topo.worker_cores.end(), core) !=
+                                      topo.worker_cores.end();
+                check(!collides, "F6: service_thread_core never collides with ExpertPool worker_cores");
+                check(core == topo.host_core || core == topo.host_sibling,
+                      "F6: service_thread_core pins strictly to reserved host core or its SMT sibling");
+            }
+        }
+    }
 
     if (fails == 0) {
         std::printf("hy41_unit_test: PASS (15 own_rows + Q1_0 + IQ4_NL + F8_E4M3/BF16/F16 Engram + AsyncSsd-192B + per-arch tuning + 16 pgemm/dense_gemm + elastic VMM + kv-resident + Y2 + S9 + G5 + V4/V5 + X2/X3 + sm120)\n");

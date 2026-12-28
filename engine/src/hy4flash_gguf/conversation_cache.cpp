@@ -137,6 +137,7 @@ void capture_device_payload(const ServeState& s, const std::vector<Region>& regi
                             const std::vector<int32_t>& live,
                             const std::vector<ImageSpanHash>& live_images,
                             int capture, int group, int live_ring_min,
+                            int32_t live_rope_delta,
                             size_t group_bytes, size_t ring_bytes,
                             SessionPayload& out) {
     const size_t groups = size_t(capture / group);
@@ -147,6 +148,7 @@ void capture_device_payload(const ServeState& s, const std::vector<Region>& regi
     out.ring_min_pos = live_ring_min;
     out.ids.assign(live.begin(), live.begin() + capture);
     out.image_spans = to_session_spans(live_images, capture);
+    out.rope_delta = out.image_spans.empty() ? 0 : live_rope_delta;
     if (s.fo && s.fo->dense) forward_export_heat(*s.fo->dense, out.heat);
 
     if (groups * group_bytes > 0) {
@@ -184,34 +186,62 @@ bool restore_device_payload(const ServeState& s, const SessionPayload& payload,
     const bool rings_ok = payload.rings.size() == ring_bytes;
     if (!rows_ok || !rings_ok) return false;
 
+    // F1: Commit physical VMM backing BEFORE copying restored KV rows into elastic virtual addresses.
+    if (s.cache->elastic && best > 0) {
+        std::string verr;
+        if (!kv_cache_ensure_mapped(*s.cache, best, verr)) {
+            std::fprintf(stderr, "strata serve: elastic KV commit for %d tokens failed before restore (%s); will re-prefill\n",
+                         best, verr.c_str());
+            return false;
+        }
+    }
+    if (s.mtp && s.mtp->kv_cache().elastic && best > 0) {
+        std::string verr;
+        if (!kv_cache_ensure_mapped(s.mtp->kv_cache(), best, verr)) {
+            std::fprintf(stderr, "strata serve: MTP elastic KV commit for %d tokens failed before restore (%s); will re-prefill\n",
+                         best, verr.c_str());
+            return false;
+        }
+    }
+
     const int res_cells = s.cache->resident_streaming ? std::min(best, s.cache->resident_cells) : 0;
-    if (!payload.rows.empty()) {
-        const auto* src = payload.rows.data();
-        for (const auto& region : regions) {
-            const size_t restore_bytes = size_t(best / group) * region.bytes_per_group;
-            checked(cudaMemcpy(region.device, src, restore_bytes, cudaMemcpyHostToDevice));
-            if (region.resident_mirror != nullptr && res_cells > 0 && region.row_bytes > 0) {
-                const size_t res_bytes = std::min(restore_bytes, size_t(res_cells) * region.row_bytes);
-                checked(cudaMemcpy(region.resident_mirror, src, res_bytes, cudaMemcpyHostToDevice));
+    try {
+        if (!payload.rows.empty()) {
+            const auto* src = payload.rows.data();
+            for (const auto& region : regions) {
+                const size_t restore_bytes = size_t(best / group) * region.bytes_per_group;
+                if (restore_bytes > 0) {
+                    checked(cudaMemcpy(region.device, src, restore_bytes, cudaMemcpyHostToDevice));
+                    if (region.resident_mirror != nullptr && res_cells > 0 && region.row_bytes > 0) {
+                        const size_t res_bytes = std::min(restore_bytes, size_t(res_cells) * region.row_bytes);
+                        checked(cudaMemcpy(region.resident_mirror, src, res_bytes, cudaMemcpyHostToDevice));
+                    }
+                }
+                src += stored_groups * region.bytes_per_group;
             }
-            src += stored_groups * region.bytes_per_group;
         }
-    }
-    if (!payload.rings.empty() && ring_bytes > 0) {
-        const auto* src = payload.rings.data();
-        for (const auto& ring : ring_regions) {
-            checked(cudaMemcpy(ring.device, src, ring.bytes, cudaMemcpyHostToDevice));
-            src += ring.bytes;
+        if (!payload.rings.empty() && ring_bytes > 0) {
+            const auto* src = payload.rings.data();
+            for (const auto& ring : ring_regions) {
+                checked(cudaMemcpy(ring.device, src, ring.bytes, cudaMemcpyHostToDevice));
+                src += ring.bytes;
+            }
+            if (best < int(payload.ids.size()) && !kv_cache_swa_truncate(*s.cache, best, nullptr)) {
+                std::fprintf(stderr, "strata serve: kv_cache_swa_truncate failed after restore; will re-prefill\n");
+                return false;
+            }
         }
-        if (best < int(payload.ids.size()) && !kv_cache_swa_truncate(*s.cache, best, nullptr))
-            throw std::runtime_error("kv_cache_swa_truncate failed");
-    }
-    if (s.fo && s.fo->dense && !payload.heat.empty())
-        forward_import_heat(*s.fo->dense, payload.heat);
-    set_position(*s.cache, target_idx, best);
-    if (s.mtp) {
-        set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), best);
-        s.mtp->forget_speculation();
+        if (s.fo && s.fo->dense && !payload.heat.empty())
+            forward_import_heat(*s.fo->dense, payload.heat);
+        set_position(*s.cache, target_idx, best);
+        if (s.mtp) {
+            set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), best);
+            s.mtp->forget_speculation();
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata serve: device restore copy failed (%s); resetting KV to re-prefill\n", e.what());
+        (void) cudaGetLastError();
+        return false;
     }
     return true;
 }
@@ -249,7 +279,10 @@ void ConversationCache::clear() {
 int ConversationCache::resume(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
                               const std::vector<int32_t>& prompt, bool keep_turn,
                               const std::vector<ImageSpanHash>& live_images,
-                              const std::vector<ImageSpanHash>& prompt_images) {
+                              const std::vector<ImageSpanHash>& prompt_images,
+                              int32_t live_rope_delta,
+                              int32_t* restored_rope_delta_out) {
+    if (restored_rope_delta_out) *restored_rope_delta_out = 0;
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     auto aligned = [group](int n) { return n - n % group; };
     const int available = std::min(int(live.size()), s.cache->len);
@@ -274,6 +307,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 
     if (!tier_.enabled()) {
         finalize_live_rings();
+        if (restored_rope_delta_out)
+            *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? live_rope_delta : 0;
         return best;
     }
 
@@ -304,6 +339,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     }
     if (!capture && !have_donor) {
         finalize_live_rings();
+        if (restored_rope_delta_out)
+            *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? live_rope_delta : 0;
         return best;
     }
 
@@ -337,7 +374,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         try {
             SessionPayload captured;
             capture_device_payload(s, regions, ring_regions, live, live_images,
-                                   capture, group, live_ring_min, group_bytes, ring_bytes, captured);
+                                   capture, group, live_ring_min, live_rope_delta,
+                                   group_bytes, ring_bytes, captured);
             const auto outcome = tier_.park(std::move(captured), protect_ram_id, ram_admit);
             if (outcome == Session3TierManager::ParkOutcome::ParkedRam) {
                 event("parked-ram", capture);
@@ -357,9 +395,16 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         if (tier_.restore_ssd(match.ssd_path, mkey, gkey, kvfmt, disk_donor, ram_admit, protect_ram_id) &&
             restore_device_payload(s, disk_donor, regions, ring_regions, target_idx,
                                    best, group, group_bytes, ring_bytes)) {
+            if (restored_rope_delta_out)
+                *restored_rope_delta_out = prompt_images.empty() ? 0 : disk_donor.rope_delta;
             event("restored-ssd", best);
         } else {
             best = 0;
+            set_position(*s.cache, target_idx, 0);
+            if (s.mtp) {
+                set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), 0);
+                s.mtp->forget_speculation();
+            }
             finalize_live_rings();
         }
     } else if (match.tier == Session3TierManager::Tier::Ram) {
@@ -367,19 +412,29 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         if (ram_donor != nullptr &&
             restore_device_payload(s, *ram_donor, regions, ring_regions, target_idx,
                                    best, group, group_bytes, ring_bytes)) {
+            if (restored_rope_delta_out)
+                *restored_rope_delta_out = prompt_images.empty() ? 0 : ram_donor->rope_delta;
             event("restored-ram", best);
         } else {
             best = 0;
+            set_position(*s.cache, target_idx, 0);
+            if (s.mtp) {
+                set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), 0);
+                s.mtp->forget_speculation();
+            }
             finalize_live_rings();
         }
     } else {
+        if (restored_rope_delta_out)
+            *restored_rope_delta_out = (best > 0 && !prompt_images.empty()) ? live_rope_delta : 0;
         finalize_live_rings();
     }
     return best;
 }
 
 bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
-                                          const std::vector<ImageSpanHash>& live_images) {
+                                          const std::vector<ImageSpanHash>& live_images,
+                                          int32_t live_rope_delta) {
     if (!tier_.ssd_enabled() || !s.cache || !s.g || live.empty()) return false;
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     auto aligned = [&](int n) { return std::max(0, (n / group) * group); };
@@ -410,7 +465,8 @@ bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, co
     checked(strata::hy4_flash::own::device_sync());
     SessionPayload captured;
     capture_device_payload(s, regions, ring_regions, live, live_images,
-                           capture, group, live_ring_min, group_bytes, ring_bytes, captured);
+                           capture, group, live_ring_min, live_rope_delta,
+                           group_bytes, ring_bytes, captured);
     if (tier_.park_ssd_direct(captured)) {
         event("parked-ssd-direct", capture);
         return true;

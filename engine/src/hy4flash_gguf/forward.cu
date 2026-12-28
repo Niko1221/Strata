@@ -534,6 +534,8 @@ thread_local LayerMajorCall* g_layer_major=nullptr;
 static std::atomic<bool> g_partial_expert_tier{false};
 static std::atomic<bool> g_ssd_store_active{false};
 static std::atomic<std::size_t> g_ssd_max_layer_bytes{0};
+static std::atomic<std::size_t> g_ssd_missing_bytes{0};
+static std::atomic<int> g_ssd_num_layers{0};
 bool layer_major_state_device(std::size_t state_bytes = 0, std::size_t unloaded_bytes = 0,
                               std::size_t lm_layer_bytes = 0){
     if (const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_LM_R")) {
@@ -2022,9 +2024,18 @@ struct ExpertSlices {
                      double(cfg.budget_bytes) / double(1ull << 30), ssd_prefill ? 1 : 0);
         g_ssd_store_active.store(true, std::memory_order_relaxed);
         g_ssd_max_layer_bytes.store(max_layer_bytes, std::memory_order_relaxed);
+        g_ssd_num_layers.store(static_cast<int>(specs.size()), std::memory_order_relaxed);
+        std::size_t total_exp_b = 0;
+        for (const auto& sp : specs)
+            total_exp_b += (sp.stride[0] + sp.stride[1] + sp.stride[2]) * static_cast<std::size_t>(sp.n_expert);
+        const std::size_t covered_b = tier_capacity + cfg.budget_bytes;
+        const std::size_t missing_b = total_exp_b > covered_b ? (total_exp_b - covered_b)
+                                                              : (max_layer_bytes > 0 ? max_layer_bytes * 4 : (std::size_t(4) << 30));
+        g_ssd_missing_bytes.store(missing_b, std::memory_order_relaxed);
         return true;
     }
     std::size_t ssd_max_layer_bytes = 0;
+    int configured_cpu_workers = 0;
 
     // Plan 3 T1 + ARCH-12: Real SupplyPlanner — dedicated background copy lane + reserved landing slots +
     // non-blocking bg_copy CUDA stream + heat-density hysteresis + cooldown + strict zero-race publication!
@@ -3504,14 +3515,21 @@ struct ExpertSlices {
         // Plan 3 T1: last token's routed expert ids per layer to drive next-layer background copy hints.
         std::vector<std::array<int32_t, kWays>> prev_ids(async_layers.size());
         std::vector<uint8_t> have_prev(async_layers.size(), 0);
+        auto last_work = std::chrono::steady_clock::now();
         while(!async_stop.load(std::memory_order_acquire)) {
-            if(async_error()){async_active.store(false,std::memory_order_release);std::this_thread::yield();continue;}
+            if(async_error()){async_active.store(false,std::memory_order_release);std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
             AsyncLayer& a=*async_layers[cursor];
             const uint32_t request=flag_load(&a.host->request);
             if(request==a.served.load(std::memory_order_acquire)){
-                std::this_thread::yield();
+                // D13: Sleep idle helper thread after 20 ms without work instead of burning 100% CPU.
+                if (std::chrono::steady_clock::now() - last_work >= std::chrono::milliseconds(20)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                } else {
+                    std::this_thread::yield();
+                }
                 continue;
             }
+            last_work = std::chrono::steady_clock::now();
             async_active.store(true,std::memory_order_release);
             t1_join(false);
             if(cursor == first) { peer_promoted_tok = 0; t1.cooldown.advance_round(); t1.round_submitted = 0; }
@@ -3679,15 +3697,20 @@ struct ExpertSlices {
             if (!cpu_fit.configure_auto(std::getenv("STRATA_HY4_FLASH_CPU_FIT"))) return false;
         }
         const char* cw = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
-        const int hw = (int) std::thread::hardware_concurrency();
-        const int auto_workers = std::max(4, std::min(at.cpu_miss_worker_cap, hw > 0 ? hw / 2 : 8));
         const int parsed_cw = cw ? std::atoi(cw) : 0;
         if (cw && parsed_cw < 0) return false;
-        const int workers = parsed_cw > 0 ? parsed_cw : auto_workers;
+        // D11/F11: Use plan_pool_workers() on real detected physical topology so non-HT CPUs
+        // (and 1-thread-per-core VMs) aren't artificially halved by `hw / 2`, while honoring
+        // explicit `--pool-workers` and `STRATA_HY4_FLASH_CPU_WORKERS` overrides!
+        const cpu::CpuTopology ctopo = cpu::detect_cpu_topology(/*skip_first=*/true, cpu::PoolAffinity::All);
+        const auto wplan = ::strata::kernels::cpu::plan_pool_workers(cpu::pool_plan_input(ctopo));
+        const int planned_w = std::max(1, std::min(wplan.workers, std::max(4, at.cpu_miss_worker_cap)));
+        const int workers = configured_cpu_workers > 0 ? configured_cpu_workers
+                          : (parsed_cw > 0 ? parsed_cw : planned_w);
         cpu_experts = std::make_unique<CpuExperts>(workers);
         cpu_cost.on = cpu_split == CpuSplit::Auto;
-        std::fprintf(stderr,"HY4_FLASH_CPU_EXPERTS max_miss=%d workers=%d activation=%s cache_first=%d split=%s arch=%s\n",
-                     cpu_max,workers,"rule-E",(int)cpu_cache_first,
+        std::fprintf(stderr,"HY4_FLASH_CPU_EXPERTS max_miss=%d workers=%d (planned=%d phys=%d limit=%s) activation=%s cache_first=%d split=%s arch=%s\n",
+                     cpu_max,workers,wplan.workers,wplan.cores,wplan.limit,"rule-E",(int)cpu_cache_first,
                      cpu_split==CpuSplit::Fixed?"fixed":cpu_split==CpuSplit::Ratio?"ratio":"auto", at.name);
         if (cpu_split != CpuSplit::Fixed)
             std::fprintf(stderr,"HY4_FLASH_CPU_SPLIT mode=%s gpu_frac=%.2f cpu_range=0..%d\n",
@@ -5731,12 +5754,42 @@ int prefill_chunk_max() {
     if (v) {
         cap = std::atoi(v);
     } else if (g_ssd_store_active.load(std::memory_order_relaxed)) {
-        // Plan 3 S4: wire SsdPrefillReadAhead::recommended_superchunk() directly!
+        // F5 / Plan 3 S4: pass the EXACT expected units (gpu_prompt_tps, missing_gb, drive_gbps)
+        // instead of raw bytes so SSD superchunk scales up to 32,768 instead of clamping to 2,048!
         const uint64_t avail = ssd_available_ram_bytes();
         const std::size_t lb = g_ssd_max_layer_bytes.load(std::memory_order_relaxed);
-        cap = SsdPrefillReadAhead::recommended_superchunk(
-            avail == ~uint64_t{0} ? (std::size_t(8) << 30) : static_cast<std::size_t>(avail),
-            lb > 0 ? lb : (std::size_t(1100) << 20), 48u << 10, 32768);
+        const int n_ly = std::max(1, g_ssd_num_layers.load(std::memory_order_relaxed));
+        const std::size_t miss_b = g_ssd_missing_bytes.load(std::memory_order_relaxed);
+        const double missing_gb = miss_b > 0
+            ? (static_cast<double>(miss_b) / 1e9)
+            : (static_cast<double>(lb > 0 ? lb : (std::size_t(1100) << 20)) * static_cast<double>(n_ly) / 1e9);
+        std::size_t fb_ssd = 0, tb_ssd = 0;
+        double gpu_tps = 1000.0;
+        if (strata::hy4_flash::own::mem_info(&fb_ssd, &tb_ssd) == cudaSuccess && tb_ssd > 0) {
+            if (tb_ssd >= (std::size_t(30) << 30)) gpu_tps = 2200.0;
+            else if (tb_ssd >= (std::size_t(20) << 30)) gpu_tps = 1400.0;
+            else if (tb_ssd >= (std::size_t(15) << 30)) gpu_tps = 1000.0;
+            else gpu_tps = 700.0;
+        }
+        const double drive_gbps = [] {
+            if (const char* dv = std::getenv("STRATA_HY4_FLASH_SSD_GBPS")) {
+                const double g = std::atof(dv);
+                if (g > 0.1) return g;
+            }
+            return 4.5;  // conservative NVMe sequential Direct-IO throughput (GB/s)
+        }();
+        // Cap superchunk residual host state (48 KiB/tok FP32) safely within available RAM.
+        int max_cap = 32768;
+        if (avail != ~uint64_t{0}) {
+            if (avail < (4ull << 30)) max_cap = 8192;
+            else if (avail < (8ull << 30)) max_cap = 16384;
+        }
+        cap = SsdPrefillReadAhead::recommended_superchunk(gpu_tps, missing_gb, drive_gbps, max_cap);
+        static std::atomic<int> last_logged_ssd_cap{0};
+        if (last_logged_ssd_cap.exchange(cap, std::memory_order_relaxed) != cap) {
+            std::fprintf(stderr, "HY4_FLASH_SSD_SUPERCHUNK tokens=%d gpu_tps=%.0f missing_gb=%.1f drive_gbps=%.1f max_cap=%d\n",
+                         cap, gpu_tps, missing_gb, drive_gbps, max_cap);
+        }
     } else {
         std::size_t free_b = 0, total_b = 0;
         if (strata::hy4_flash::own::mem_info(&free_b, &total_b) == cudaSuccess) {
@@ -6295,22 +6348,29 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
     if (!sizes.empty() && experts > 0 && !prefill_borrow_on() && !peer_dense_tp) {
         std::size_t fb = 0, tb = 0;
         if (strata::hy4_flash::own::mem_info(&fb, &tb) == cudaSuccess &&
-            (opt.expert_vram_bytes == 0 || opt.expert_vram_bytes >= tb) &&
-            tb >= (std::size_t(20) << 30)) {
+            (opt.expert_vram_bytes == 0 || opt.expert_vram_bytes >= tb)) {
             std::size_t max_layer_bytes = 0, total_expert_bytes = 0;
             for (const auto& bs : sizes) {
                 const std::size_t lb = (bs.per[0] + bs.per[1] + bs.per[2]) * (std::size_t) experts;
                 max_layer_bytes = std::max(max_layer_bytes, lb);
                 total_expert_bytes += lb;
             }
-            if (fb < total_expert_bytes + unloaded_dense + (std::size_t(4) << 30)) {
-                const std::size_t smoe_pad = (opt.draft_vram_reserve == 0) ? (std::size_t(512) << 20) : 0u;
-                if (max_layer_bytes > (std::size_t(1280) << 20)) {
-                    unloaded_dense += max_layer_bytes + smoe_pad;
-                } else if (tb < (std::size_t(46) << 30) &&
-                           std::getenv("STRATA_HY4_FLASH_PREFILL_LM_PINGPONG") == nullptr) {
-                    unloaded_dense += max_layer_bytes + smoe_pad;
+            if (tb >= (std::size_t(20) << 30)) {
+                if (fb < total_expert_bytes + unloaded_dense + (std::size_t(4) << 30)) {
+                    const std::size_t smoe_pad = (opt.draft_vram_reserve == 0) ? (std::size_t(512) << 20) : 0u;
+                    if (max_layer_bytes > (std::size_t(1280) << 20)) {
+                        unloaded_dense += max_layer_bytes + smoe_pad;
+                    } else if (tb < (std::size_t(46) << 30) &&
+                               std::getenv("STRATA_HY4_FLASH_PREFILL_LM_PINGPONG") == nullptr) {
+                        unloaded_dense += max_layer_bytes + smoe_pad;
+                    }
                 }
+            } else if (tb >= (std::size_t(11500) << 20)) {
+                // F3 + ARCH-19a: With dense_q8 accurately decided before open_expert_tier(), reserve explicit
+                // 1-pass lm8k slab + scratch headroom (~1.05 GiB) on 12-16 GB cards so TierPool never crowds
+                // out lm8k_pipe or elastic KV growth, and SSD-store & non-SSD runs size identically!
+                const std::size_t lm8k_pad = std::min<std::size_t>(max_layer_bytes, std::size_t(1152) << 20);
+                unloaded_dense += lm8k_pad;
             }
         }
     }
@@ -6319,6 +6379,39 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
     slices.open_tier(clamp_expert_budget(opt.expert_vram_bytes, peer && (peer->has_lm_head_tp() || peer->has_attn_tp())),
                      n_blocks, experts, g.top_k, sizes, 0, {}, unloaded_dense);
     if (opt.on_expert_tier && slices.tier.p) opt.on_expert_tier(slices.n_slots, slices.tier_bytes());
+}
+
+/// F3: Single authoritative dense-format decision (dense_q8, output_q8, host_pin_embd).
+/// Always called FIRST in prepare_experts() BEFORE any open_expert_tier() or dense/SSD load,
+/// and as a fallback in forward_prefill_impl() only if dense_arena is not yet ready.
+static void resolve_dense_format_flags(Gguf& file, const ForwardOptions& opt) {
+    if (file.dense_arena_ready()) return;
+    bool want_dense_q8 = false;
+    std::size_t free_b = 0, total_b = 0;
+    strata::hy4_flash::own::mem_info(&free_b, &total_b);
+    const ArchTuning at = detect_arch_tuning(own::engine_device());
+    if (opt.dense_q8 >= 0) {
+        want_dense_q8 = opt.dense_q8 != 0;
+    } else if (const char* v = std::getenv("STRATA_HY4_FLASH_DENSE_Q8")) {
+        want_dense_q8 = std::atoi(v) != 0;
+    } else {
+        constexpr std::size_t kPartialVram = std::size_t(36) << 30;
+        constexpr std::size_t kTightBudget = std::size_t(16) << 30;
+        want_dense_q8 = (!at.unified_memory && total_b > 0 && total_b < kPartialVram) ||
+                        (opt.expert_vram_bytes > 0 && opt.expert_vram_bytes <= kTightBudget);
+    }
+    file.set_dense_q8(want_dense_q8);
+    const bool want_out_q8 = !opt.lm_head_bf16 && want_dense_q8 && [&]() {
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_OUTPUT_Q8_TIGHT")) return std::atoi(v) != 0;
+        return at.quantize_output_q8_tight;
+    }();
+    file.set_dense_output_q8(want_out_q8);
+    const bool partial_vram_card = (!at.unified_memory && total_b > 0 && total_b <= (std::size_t(34) << 30));
+    const bool want_pin_embd = [&]() {
+        if (const char* v = std::getenv("STRATA_HY4_FLASH_HOST_PIN_EMBD")) return std::atoi(v) != 0;
+        return at.host_pin_token_embd || partial_vram_card;
+    }();
+    file.set_host_pin_embd(want_pin_embd);
 }
 
 static bool prepare_dense_first_all(Gguf& file, const Geometry& g, const PeerExpertTier* peer, std::string& err) {
@@ -6385,40 +6478,10 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     res.work = new DenseResidency::Work();
     if (!init_peer_tier(res.work->peer, path, file, g, err)) return false;
     auto& s = res.work->slices;
-    // Configure dense_q8 / output_q8 / host_pin_embd AFTER open_expert_tier() (right before
-    // eager prepare_dense_first_all) so open_expert_tier preserves the exact stock dense headroom
-    // on 12 GB GPUs (~2.0 GiB extra free VRAM for lm8k_pipe + elastic KV growth!).
-    auto configure_dense_flags = [&]() {
-        bool want_dense_q8 = false;
-        if (opt.dense_q8 >= 0) {
-            want_dense_q8 = opt.dense_q8 != 0;
-        } else if (const char* v = std::getenv("STRATA_HY4_FLASH_DENSE_Q8")) {
-            want_dense_q8 = std::atoi(v) != 0;
-        } else {
-            std::size_t free_b = 0, total_b = 0;
-            strata::hy4_flash::own::mem_info(&free_b, &total_b);
-            constexpr std::size_t kPartialVram = std::size_t(36) << 30;
-            constexpr std::size_t kTightBudget = std::size_t(16) << 30;
-            const ArchTuning at = detect_arch_tuning(own::engine_device());
-            want_dense_q8 = (!at.unified_memory && total_b > 0 && total_b < kPartialVram) ||
-                            (opt.expert_vram_bytes > 0 && opt.expert_vram_bytes <= kTightBudget);
-        }
-        file.set_dense_q8(want_dense_q8);
-        const ArchTuning at_c2 = detect_arch_tuning(own::engine_device());
-        std::size_t f_c2 = 0, t_c2 = 0;
-        strata::hy4_flash::own::mem_info(&f_c2, &t_c2);
-        const bool want_out_q8 = !opt.lm_head_bf16 && want_dense_q8 && [&]() {
-            if (const char* v = std::getenv("STRATA_HY4_FLASH_OUTPUT_Q8_TIGHT")) return std::atoi(v) != 0;
-            return at_c2.quantize_output_q8_tight;
-        }();
-        file.set_dense_output_q8(want_out_q8);
-        const bool partial_vram_card = (!at_c2.unified_memory && t_c2 > 0 && t_c2 <= (std::size_t(34) << 30));
-        const bool want_pin_embd = [&]() {
-            if (const char* v = std::getenv("STRATA_HY4_FLASH_HOST_PIN_EMBD")) return std::atoi(v) != 0;
-            return at_c2.host_pin_token_embd || partial_vram_card;
-        }();
-        file.set_host_pin_embd(want_pin_embd);
-    };
+    s.configured_cpu_workers = opt.cpu_workers;
+    // F3: Decide dense compression & host-pin flags FIRST before any dense estimation,
+    // open_expert_tier(), or SSD-store dense load so SSD-store & non-SSD paths are 100% identical!
+    resolve_dense_format_flags(file, opt);
     // Plan 3 X2/X3: optional remote IPC/TCP peer expert worker.
     {
         std::string rspec = opt.remote_peer_spec;
@@ -6609,7 +6672,6 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
             if (eager_init_on && s.slot_bytes == 0) {
                 open_expert_tier(s, file, g, opt, res.work->peer.get());
             }
-            configure_dense_flags();
             if (da_on && eager_init_on && !file.dense_arena_ready()) {
                 std::string derr;
                 if (!prepare_dense_first_all(file, g, res.work->peer.get(), derr)) {
@@ -6636,6 +6698,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         const uint64_t ssd_floor = avail_ram > (16ull << 30) ? (10ull << 30) : (avail_ram / 3);
         const bool ssd_auto = !ssd_force_off && avail_ram > 0 && (unpinned_warm_bytes + ssd_floor > avail_ram);
         if ((ssd_force_on || ssd_auto) && !s.pools_full) {
+            resolve_dense_format_flags(file, opt);
             std::string derr;
             if (!prepare_dense_first_all(file, g, res.work->peer.get(), derr)) {
                 std::fprintf(stderr, "HY4_FLASH_DENSE_FIRST deferred (%s)\n", derr.c_str());
@@ -6735,7 +6798,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
                     ? static_cast<std::size_t>(memory.available - floor_b)
                     : std::max<std::size_t>(std::size_t(1) << 30, static_cast<std::size_t>(memory.available / 2));
                 std::string derr, ssd_err;
-                configure_dense_flags();
+                resolve_dense_format_flags(file, opt);
                 (void) prepare_dense_first_all(file, g, res.work->peer.get(), derr);
                 if (s.open_ssd_store(file, blocks, s.n_expert, budget, ssd_err, opt.ssd_mirror_spec)) {
                     std::fprintf(stderr, "HY4_FLASH_RESIDENT host RAM insufficient (need %.1f GiB + %.1f GiB floor, avail %.1f GiB); "
@@ -7034,7 +7097,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
         const bool da_on = (da_env == nullptr || std::atoi(da_env) != 0);
         const char* ei_env = std::getenv("STRATA_HY4_FLASH_EAGER_INIT");
         const bool eager_init_on = (ei_env == nullptr || std::atoi(ei_env) != 0);
-        configure_dense_flags();
+        resolve_dense_format_flags(file, opt);
         if (da_on && eager_init_on && !file.dense_arena_ready()) {
             std::string derr;
             if (!prepare_dense_first_all(file, g, res.work->peer.get(), derr)) {
@@ -10153,6 +10216,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     Gguf& gg = res != nullptr ? res->file->gg : *own_gg;
     DenseResidency::Work& wk = res != nullptr ? *res->work : *own_work;
+    if (opt.cpu_workers > 0) wk.slices.configured_cpu_workers = opt.cpu_workers;
     if(!wk.slices.drain_window()){err="window service drain failed";return false;}
     // Prompt reuse does not itself invalidate window captures. Address generation,
     // KV identity, Engram buffer growth and indexer-mode changes do so below.
@@ -10197,6 +10261,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool verify_prepare = dfly_graph_option && graphs_enabled() && opt.exact_columns &&
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
+        !opt.picture && opt.rope_delta == 0 &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
     if (base_pos == 0) wk.invalidate_verify_graphs();
     static const int cpu_requested=[] {
@@ -10334,43 +10399,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     DenseResidency::Slot* head_slot = res != nullptr ? res->slots[(std::size_t) n_blocks] : nullptr;
     std::size_t* budget = res != nullptr ? &res->bytes : nullptr;
 
-    // Resolve load-time BF16 -> Q8_0 dense trunk compression before any dense uploads.
+    // F3: Resolve load-time BF16 -> Q8_0 dense trunk compression via the single unified decision function.
     if (!wk.warm && (res == nullptr || res->bytes == 0) && !gg.dense_arena_ready()) {
-        bool want_dense_q8 = false;
-        if (opt.dense_q8 >= 0) {
-            want_dense_q8 = opt.dense_q8 != 0;
-        } else if (const char* v = std::getenv("STRATA_HY4_FLASH_DENSE_Q8")) {
-            want_dense_q8 = std::atoi(v) != 0;
-        } else {
-            std::size_t free_b = 0, total_b = 0;
-            strata::hy4_flash::own::mem_info(&free_b, &total_b);
-            // Auto-enable BF16 -> Q8_0 dense compression on partial-VRAM discrete GPUs (< 36 GiB)
-            // so 11-32 GB cards gain +2.56 GiB VRAM for hot experts and batched Q8_0 prefill GEMMs.
-            constexpr std::size_t kPartialVram = std::size_t(36) << 30;
-            constexpr std::size_t kTightBudget = std::size_t(16) << 30;
-            const ArchTuning at = detect_arch_tuning();
-            want_dense_q8 = (!at.unified_memory && total_b > 0 && total_b < kPartialVram) ||
-                            (opt.expert_vram_bytes > 0 && opt.expert_vram_bytes <= kTightBudget);
-        }
-        gg.set_dense_q8(want_dense_q8);
-        // C2: Tight-VRAM output.weight Q8_0 (<= 16.5 GiB, opt-out via --lm-head-bf16 or STRATA_HY4_FLASH_OUTPUT_Q8_TIGHT=0)
-        // and host-pinned zero-copy token_embd.weight on partial-VRAM GPUs (<= 34 GiB).
-        {
-            const ArchTuning at_c2 = detect_arch_tuning(own::engine_device());
-            std::size_t f_c2 = 0, t_c2 = 0;
-            strata::hy4_flash::own::mem_info(&f_c2, &t_c2);
-            const bool want_out_q8 = !opt.lm_head_bf16 && want_dense_q8 && [&]() {
-                if (const char* v = std::getenv("STRATA_HY4_FLASH_OUTPUT_Q8_TIGHT")) return std::atoi(v) != 0;
-                return at_c2.quantize_output_q8_tight;
-            }();
-            gg.set_dense_output_q8(want_out_q8);
-            const bool partial_vram_card = (!at_c2.unified_memory && t_c2 > 0 && t_c2 <= (std::size_t(34) << 30));
-            const bool want_pin_embd = [&]() {
-                if (const char* v = std::getenv("STRATA_HY4_FLASH_HOST_PIN_EMBD")) return std::atoi(v) != 0;
-                return at_c2.host_pin_token_embd || partial_vram_card;
-            }();
-            gg.set_host_pin_embd(want_pin_embd);
-        }
+        resolve_dense_format_flags(gg, opt);
     }
 
     // 17I: Strictly opt-in non-destructive expert mask & router profiler (empty paths = 0-ULP stock).
@@ -11492,7 +11523,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for (const auto& b : wk.async_engram_valid) addresses.push_back(b.p);
         std::vector<int> shape{kv_stride, kv_format(*opt.cache), opt.dfly->capacity_rows,
                               opt.dfly->sel_cap, opt.dfly->n_embd, opt.dfly->key_dim, opt.dfly->kpool,
-                              use_vhead_pass ? 1 : 0};
+                              use_vhead_pass ? 1 : 0, opt.rope_delta, opt.picture != nullptr ? 1 : 0};
         shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
         if (addresses != wk.verify_addresses || shape != wk.verify_shape ||
             wk.verify_scratch_generation != sc_pool.generation) {
@@ -13798,6 +13829,14 @@ bool forward_expert_stats_dump(DenseResidency& dense, const std::string& path, s
 DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::string& err) {
     if (res.work != nullptr && res.work->engram) res.work->engram->cancel_all();
     if (res.work != nullptr && res.work->slices.t1.enabled) res.work->slices.t1_pause();
+    // F10: Sticky async/window supply error flags cannot be cleared safely in place;
+    // return restart_worker so strata-serve respawns a clean worker instead of failing all future turns.
+    if (res.work != nullptr &&
+        (res.work->slices.async_error() ||
+         res.work->slices.window_exec.failed.load(std::memory_order_acquire) != 0)) {
+        err = "dfly_abort_reset: sticky expert supply error set; restart the worker";
+        return DflyResetResult::restart_worker;
+    }
     if (strata::hy4_flash::own::device_sync() != cudaSuccess) {
         cudaGetLastError();
         err = "dfly_abort_reset: the device did not drain; restart the worker";

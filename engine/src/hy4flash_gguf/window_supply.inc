@@ -969,6 +969,7 @@ void window_loop() {
     window_exec.started.store(true);
     std::size_t cursor=0;
     unsigned spins=0;
+    auto last_work = std::chrono::steady_clock::now();
     static const unsigned spin_cap=[] {
         const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_SPIN");
         const int v=e?std::atoi(e):4096;
@@ -998,14 +999,25 @@ void window_loop() {
             }
         }
         if(window_exec.failed.load())return;
-        if(found)spins=0;
-        else if(spins<spin_cap){++spins;
+        if(found){
+            spins=0;
+            last_work = std::chrono::steady_clock::now();
+        } else if(spins<spin_cap){
+            ++spins;
 #if defined(_MSC_VER)
             _mm_pause();
 #elif defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
 #endif
-        } else {spins=0;std::this_thread::yield();}
+        } else {
+            spins=0;
+            // D13: Sleep idle helper thread after 20 ms without work instead of burning 100% CPU.
+            if (std::chrono::steady_clock::now() - last_work >= std::chrono::milliseconds(20)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else {
+                std::this_thread::yield();
+            }
+        }
     }
     }catch(const std::exception& e){window_fail(e.what());}
 }
