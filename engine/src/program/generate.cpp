@@ -9653,13 +9653,14 @@ int main(int argc, char** argv) {
             } else {
                 std::fprintf(stderr, "strata generate: auto KV-spill: --kv-resident %lld of %lld "
                                      "cells (%s, %d session%s, freed %.2f GiB VRAM -> est. %lld -> %lld/%lld experts, "
-                                     "%.2f GiB host RAM%s; STRATA_KV_AUTO_RESIDENT=0 disables)\n",
+                                     "%.2f GiB host RAM%s%s; STRATA_KV_AUTO_RESIDENT=0 disables)\n",
                              (long long) o.kv_resident, (long long) o.max_context, kplan.reason,
                              ki.n_kv_sessions, ki.n_kv_sessions == 1 ? "" : "s",
                              (double) kplan.vram_saved_bytes / 1073741824.0,
                              (long long) kplan.full_kv_expert_slots, (long long) kplan.chosen_expert_slots,
                              (long long) ki.total_experts, (double) kplan.host_kv_startup_bytes / 1073741824.0,
-                             kplan.enable_lazy_host ? " lazy-pinned" : "");
+                             kplan.enable_lazy_host ? " lazy-pinned" : "",
+                             kplan.disable_kv_grow ? ", --kv-grow overridden" : "");
             }
         } else if (std::strcmp(kplan.reason, "host_ram_insufficient") == 0 && ki.auto_enabled) {
             std::fprintf(stderr, "strata generate: auto KV-spill: keeping full KV in VRAM "
