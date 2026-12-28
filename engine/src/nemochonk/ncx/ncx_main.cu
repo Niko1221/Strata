@@ -15,6 +15,9 @@
 #include "strata/core/session_cache_options.hpp"
 #if __cplusplus >= 202002L
 #include "strata/core/unified_session_cache.hpp"
+#ifdef PASCAL
+#undef PASCAL  // the header pulls in windows.h, see the note below
+#endif
 #endif
 #include "strata/core/serve_stop_bound.hpp"
 #include "ncx_arch.hpp"

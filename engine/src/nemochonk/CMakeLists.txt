@@ -221,6 +221,10 @@ add_executable(ncx ncx/ncx_main.cu ncx/ncx_peer.cu ncx/ncx_kernels.cu ncx/ncx_pa
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
   set_property(TARGET ncx PROPERTY CUDA_STANDARD 20)
 endif()
+# MSVC reports __cplusplus as 199711L without this, and the session cache is compiled out.
+if(MSVC)
+  target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:__cplusplus>)
+endif()
 target_include_directories(ncx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/third_party/stb)
 target_link_libraries(ncx PRIVATE nemochonk_core ncx_zstd)
 target_compile_options(ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>
