@@ -302,8 +302,48 @@ int main() {
     read(page);
     assert(e.prefill_widths == std::vector<int>({4094, 2}));
     read(std::vector<int>(8192, 57));
+    assert(e.prefill_widths == std::vector<int>({4096, 4096}));
+    // Yielding a solo long read parks cleanly at the 4K checkpoint boundary.
+    e.interrupt = &pause[0];
+    e.interrupt_seq = seq + 1;
+    e.prefill_widths.clear();
+    native.admit(0, ++seq, stop, std::vector<int>(8192, 58), 1, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    assert(!e.pp_on && native.slots[0].parked && e.history[0].size() == 4096);
+    assert(e.prefill_widths == std::vector<int>({4096}));
+    native.discard(0);
+    // While another slot is decoding, long reads drop back to 512-row chunks.
+    native.admit(1, ++seq, stop, {77}, 32, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    assert(native.running == 1);
+    e.prefill_widths.clear();
+    native.admit(0, ++seq, stop, std::vector<int>(8192, 59), 1, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    assert(!e.pp_on && e.history[0].size() == 8192);
     assert(e.prefill_widths == std::vector<int>(16, 512));
+    native.discard(1);
+    native.slots[1].active = false;
+    native.running = 0;
+    // Once the last active decoder finishes mid-prefill, chunks widen to the next 4K checkpoint.
+    native.admit(1, ++seq, stop, {77}, 4, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    assert(native.running == 1);
+    e.prefill_widths.clear();
+    native.admit(0, ++seq, stop, std::vector<int>(8192, 60), 1, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    assert(!e.pp_on && native.running == 0 && e.history[0].size() == 8192);
+    assert(e.prefill_widths == std::vector<int>({512, 512, 512, 2560, 4096}));
     native.borrow_limit = 512;
     read(turn);
     assert(e.prefill_widths == std::vector<int>({512, 512, 512, 193, 2}));
+
+    // Eviction picks the least-recently-used idle cached slot, not slot 0.
+    for (int i = 0; i < e.batch_slots; ++i) native.discard(i);
+    native.borrow_limit = 0;
+    e.budget = 1 << 20;
+    std::vector<int> old0(40, 11), old1(40, 22), grow2(40, 33);
+    native.admit(0, ++seq, stop, old0, 1, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    native.admit(1, ++seq, stop, old1, 1, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    // Refresh slot 0 so slot 1 becomes the LRU idle slot.
+    native.admit(0, ++seq, stop, old0, 1, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    e.budget = 80;
+    native.admit(2, ++seq, stop, grow2, 1, 0, 1, 0, 0, std::mt19937_64(123), {}, true);
+    assert(!e.mapped[1] && native.slots[1].prefix.empty());
+    assert(e.mapped[0] > 0 && native.slots[0].prefix == old0);
+    assert(e.mapped[2] > 0 && native.slots[2].prefix == grow2);
 }

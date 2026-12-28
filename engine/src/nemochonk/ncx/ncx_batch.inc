@@ -5,7 +5,7 @@
 struct NcxBatch {
     struct Slot {
         bool active = false, parked = false, reading = false, cache = false;
-        uint64_t admission = 0;
+        uint64_t admission = 0, last_used = 0;
         std::vector<int> prefix;  // exactly the tokens already forwarded
         NcxCkpt turn;             // GDP state just before an empty thinking suffix
         int last = -1, emitted = 0, limit = 0;
@@ -22,6 +22,7 @@ struct NcxBatch {
     NcxBatchSampler sampler;
     Slot slots[NCX_MAX_SLOTS];
     int running = 0;
+    uint64_t lru_clock = 0;
     int borrow_limit = -1;  // automatic unless the caller set NCX_PP_CHUNK
     int decode_steps = 1;
 
@@ -30,15 +31,17 @@ struct NcxBatch {
         if (e.batch_slots > 1) e.reclaim_idle = [this](int owner) {
             // step() can run inside another slot's prefill. Neither that
             // slot nor a yielded read has an active decoder yet.
+            int victim = -1;
             for (int j = 0; j < e.batch_slots; ++j) {
                 const Slot& s = slots[j];
                 if (j == owner || s.active || s.reading || s.parked || s.prefix.empty()) continue;
-                discard(j, false);  // give this space to KV before restoring the hot pool
-                std::printf("BEVICT %d\n", j);
-                std::fflush(stdout);
-                return true;
+                if (victim < 0 || s.last_used < slots[victim].last_used) victim = j;
             }
-            return false;
+            if (victim < 0) return false;
+            discard(victim, false);  // give this space to KV before restoring the hot pool
+            std::printf("BEVICT %d\n", victim);
+            std::fflush(stdout);
+            return true;
         };
     }
 
@@ -49,6 +52,7 @@ struct NcxBatch {
         slots[i].turn = {};
         slots[i].parked = false;
         slots[i].reading = false;
+        slots[i].last_used = 0;
         e.trim_slot(i, 0, restore);
     }
 
@@ -74,6 +78,7 @@ struct NcxBatch {
     void finish(int i, const char* reason) {
         Slot& s = slots[i];
         s.active = false;
+        s.last_used = ++lru_clock;
         --running;
         if (!s.cache || std::strcmp(reason, "cancel") == 0 || std::strcmp(reason, "context_memory") == 0)
             discard(i);
@@ -136,6 +141,7 @@ struct NcxBatch {
         const int n = (int)ids.size();
         auto stopped = [&]() { return stop.load() >= seq || cancelled[i].load() >= seq; };
         s.reading = true;
+        s.last_used = ++lru_clock;
         s.cache = cache;
         int reused = !stopped() && (cache || s.parked) && s.prefix.size() < ids.size() &&
                      std::equal(s.prefix.begin(), s.prefix.end(), ids.begin()) ? (int)s.prefix.size() : 0;
@@ -150,13 +156,13 @@ struct NcxBatch {
         const int pre_tail = cache ? ncx::prefill_thinking_boundary(ids.data(), n, reused) : -1;
         const int quantum = std::min(ncx::BATCH_PREFILL_ROWS, e.Tmax);
         // Match GEN's main read up to and including the checkpoint. Its
-        // thinking suffix is a separate forward. Longer reads keep the
-        // interactive bound, including after BYIELD.
+        // thinking suffix is a separate forward. Solo long reads borrow up
+        // to one checkpoint window when no other slot is decoding.
         const int main_rows = (pre_tail > reused ? pre_tail : n) - reused;
         const int to_checkpoint = ncx::SERVE_CHECKPOINT_ROWS - reused % ncx::SERVE_CHECKPOINT_ROWS;
         const bool one_window = !s.parked && main_rows <= std::min(e.pp_max, to_checkpoint);
-        const int automatic = one_window ? main_rows : quantum;
-        const int window_cap = std::max(quantum, borrow_limit < 0 ? automatic : borrow_limit);
+        const int solo_cap = std::min(e.pp_max, ncx::SERVE_CHECKPOINT_ROWS);
+        const int concurrent_cap = one_window ? main_rows : quantum;
         s.parked = false;
         if (!reused && !stopped()) {
             s.prefix.clear();
@@ -183,6 +189,8 @@ struct NcxBatch {
         while (e.pos < n && !stopped()) {
             // Borrow scratch for one GEN window, never its multi-window super-batch.
             // Check KV first so exhaustion rejects this request before pp_begin.
+            const int automatic = running ? concurrent_cap : solo_cap;
+            const int window_cap = std::max(quantum, borrow_limit < 0 ? automatic : borrow_limit);
             const int window = ncx::next_serve_prefill_chunk(e.pos, n, pre_tail, window_cap, quantum, false, 0, window_cap);
             if (!e.ensure_kv_for(e.pos + window, i)) {
                 e.prefill_slot = 0;
@@ -232,6 +240,7 @@ struct NcxBatch {
         else if (limit) why = emit(i, pick(s, 0));
         s.active = why == nullptr;
         s.reading = false;
+        s.last_used = ++lru_clock;
         if (s.active) ++running;
         else if (aborted || (!s.parked && !cache)) discard(i);
         s.start = now_s();

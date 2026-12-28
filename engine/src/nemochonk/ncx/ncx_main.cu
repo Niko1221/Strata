@@ -1083,7 +1083,7 @@ struct Engine {
     void setup_experts_peer();
     bool ensure_kv_for(int tokens, int slot = -1);
     void clear_slot(int slot);
-    void shrink_hot_pool_for_kv(size_t want_free);
+    void shrink_hot_pool_for_kv(size_t want_free, int min_hot = 0);
     void restore_hot_pool_after_kv();
     void trim_slot(int i, int keep = 0, bool restore = true);
     int cpu_threads = -1, cpu_admit = 3;
@@ -4207,8 +4207,10 @@ void Engine::setup_experts() {
                  now_s() - t0);
 }
 
-void Engine::shrink_hot_pool_for_kv(size_t want_free) {
+void Engine::shrink_hot_pool_for_kv(size_t want_free, int min_hot) {
     if (!pool_elastic || tier.nhot_active <= 0) return;
+    const int floor_nh = std::min(tier.nhot_active, std::max(2, min_hot));
+    if (min_hot > 0 && tier.nhot_active <= floor_nh) return;
     CK(cudaStreamSynchronize(st));
     if (st2) CK(cudaStreamSynchronize(st2));
     if (st3) CK(cudaStreamSynchronize(st3));
@@ -4217,11 +4219,27 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
     const int old_nhot = tier.nhot_active;
     const size_t old_mapped = pool_arena.mapped_bytes();
     const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
-    const int min_keep = std::min(tier.nhot_active, 2);
     int nh = tier.nhot_active;
-    while (nh > min_keep) {
-        const size_t cur_end = tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1];
-        if (old_mapped > cur_end && old_mapped - cur_end >= want_free) break;
+    size_t freed = 0;
+    for (;;) {
+        const size_t rem_want = freed < want_free ? want_free - freed : 0;
+        const size_t cur_mapped = old_mapped > freed ? old_mapped - freed : 0;
+        while (nh > floor_nh) {
+            const size_t cur_end = tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1];
+            if (cur_mapped > cur_end && cur_mapped - cur_end >= rem_want) break;
+            --nh;
+            const int g = tier.slot_g[(size_t)nh];
+            if (g >= 0) {
+                tier.res[(size_t)g] = -1;
+                tier.slot_g[(size_t)nh] = -1;
+                tier.last[(size_t)nh] = 0;
+                tab_dirty[(size_t)(g / NEXP)] = 1;
+            }
+        }
+        const size_t new_end = nh > 0 ? (tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1]) : scratch_end;
+        freed += pool_arena.trim_to(new_end);
+        if (freed >= want_free || nh <= floor_nh) break;
+        // PoolArena::trim_to only unmaps whole 16 MiB chunks; drop one more slot to cross the boundary.
         --nh;
         const int g = tier.slot_g[(size_t)nh];
         if (g >= 0) {
@@ -4231,8 +4249,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
             tab_dirty[(size_t)(g / NEXP)] = 1;
         }
     }
-    size_t new_end = nh > 0 ? (tier.slot_off[(size_t)nh - 1] + tier.slot_cap[(size_t)nh - 1]) : scratch_end;
-    if (old_mapped <= new_end || old_mapped - new_end < want_free) {
+    if (min_hot <= 0 && freed < want_free) {
         while (nh > 0) {
             --nh;
             const int g = tier.slot_g[(size_t)nh];
@@ -4243,11 +4260,10 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
                 tab_dirty[(size_t)(g / NEXP)] = 1;
             }
         }
-        new_end = scratch_end;
+        freed += pool_arena.trim_to(scratch_end);
     }
     tier.nhot_active = nh;
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
-    const size_t freed = pool_arena.trim_to(new_end);
     if (d_tab_all) {
         for (size_t sl = 0; sl < tab_dirty.size(); ++sl)
             if (tab_dirty[sl]) tab_flush((int)sl);
@@ -4297,6 +4313,7 @@ bool Engine::ensure_kv_for(int tokens, int slot) {
 #endif
         const bool force_borrow = std::getenv("NCX_KV_GROW_FORCE_BORROW") != nullptr &&
                                   std::atoi(std::getenv("NCX_KV_GROW_FORCE_BORROW")) != 0;
+        bool reclaimed = false;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
         if (fb < need_kv + margin && r4_extra_active) {
@@ -4309,7 +4326,19 @@ bool Engine::ensure_kv_for(int tokens, int slot) {
             ncx_mem_info(&fb, &tb);
         }
 #endif
-        while (fb < need_kv + margin && reclaim_idle && reclaim_idle(owner)) ncx_mem_info(&fb, &tb);
+        if (fb < need_kv + margin && reclaim_idle && pool_elastic && !pp_on) {
+            const int soft_floor = (tier.nhot * 3) / 4;
+            while (fb < need_kv + margin && tier.nhot_active > soft_floor) {
+                const int before = tier.nhot_active;
+                shrink_hot_pool_for_kv(need_kv + margin - fb, soft_floor);
+                if (tier.nhot_active >= before) break;
+                ncx_mem_info(&fb, &tb);
+            }
+        }
+        while (fb < need_kv + margin && reclaim_idle && reclaim_idle(owner)) {
+            reclaimed = true;
+            ncx_mem_info(&fb, &tb);
+        }
         const int old_nhot = tier.nhot_active;
         const size_t gran = pool_elastic ? pool_arena.granule() : 0;
         const size_t scratch_end = (size_t)tier.nscratch * tier.slot_bytes;
@@ -4359,6 +4388,7 @@ bool Engine::ensure_kv_for(int tokens, int slot) {
 
         bool ok = arena.ensure_with(eff_tokens, take_from_pool);
         while (!ok && reclaim_idle && reclaim_idle(owner)) {
+            reclaimed = true;
             ncx_mem_info(&fb_rem, &tb);
             ok = arena.ensure_with(eff_tokens, take_from_pool);
         }
@@ -4398,6 +4428,7 @@ bool Engine::ensure_kv_for(int tokens, int slot) {
             }
         }
         if (!ok) return false;
+        if (reclaimed && pool_elastic && !pp_on) restore_hot_pool_after_kv();
     }
     const size_t m = arena.mapped_bytes();
     if (batch_slots > 1 && need_kv && std::getenv("NCX_EKV_LOG"))

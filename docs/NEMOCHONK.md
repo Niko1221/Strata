@@ -12,8 +12,10 @@ strata launch --family nemochonk --model Ultra --parallel 4
 ```
 
 Each slot has its own context and sampling state. Allow more GPU memory for longer contexts.
-When a read crosses a 4,096-token checkpoint, active replies normally advance between
-chunks of up to 512 tokens. Shorter turns can use the same prefill window as a single request.
+When a read crosses a 4,096-token checkpoint while other replies are decoding, active replies
+normally advance between chunks of up to 512 tokens. Solo reads with no other active decoder
+can borrow space from the expert cache to advance in checkpoint windows of up to 4,096 tokens,
+and shorter turns can use the same prefill window as a single request.
 If a slot is free, a waiting prompt can start at a chunk boundary when it needs at most half
 as much reading as the current prompt has left. A cached conversation counts only its new tokens.
 The long prompt resumes where it stopped. It can give way twice before it finishes reading.
@@ -26,12 +28,13 @@ for a yield or cancellation between steps and starts no extra step after 32 ms.
 With multiple slots and vision off, the engine normally reserves workspace for up to 512 rows.
 Loading a vision pack keeps the card's usual size because picture requests use that workspace
 directly. An explicit `--tmax` or `NCX_TMAX` still sets the size, subject to memory limits.
-For a turn that fits up to the next checkpoint, the engine can borrow space from the expert
-cache to read the turn in one window. This avoids extra splits that can change the generated
-text. Set `NCX_PP_CHUNK=512` to limit those pauses or `NCX_PP_CHUNK=4096` to allow larger
-windows on long reads too. A larger window can delay other requests. The engine returns the
-space before it runs another slot. Different memory limits and prefill boundaries can still
-produce different replies.
+For a turn that fits up to the next checkpoint, or for a long read with no active decoder, the
+engine can borrow space from the expert cache to read in windows of up to 4,096 tokens. This
+avoids extra splits that can change the generated text and keeps solo prompts fast. While other
+slots are decoding, long reads drop back to 512-token chunks. Set `NCX_PP_CHUNK=512` to limit
+those pauses or `NCX_PP_CHUNK=4096` to allow larger windows on concurrent long reads too. A
+larger window can delay other requests. The engine returns the space before it runs another
+slot. Different memory limits and prefill boundaries can still produce different replies.
 
 When comparing the same prefix in prompts of different lengths, set
 `NCX_PREFILL_NO_SPLIT_K=1` on an NVIDIA Ampere or newer GPU. Set it for both runs.
@@ -52,8 +55,10 @@ Other NemoChonk backends and multi-GPU runs still use one request.
 On CUDA and HIP, use `--kv bf16`, `--kv q8_0` or `--kv q4_0` to choose a cache format. Leave it out
 to let the engine choose. The memory plan includes the indexer keys in every format.
 On CUDA with virtual memory support, the card maps memory in blocks as the prompt grows.
-Cancelling a read releases its blocks. Under pressure the engine can also release cached
-prompts in idle slots. It keeps active and paused requests.
+Cancelling a read releases its blocks. Under pressure the engine first lends tail hot experts
+down to a 75% floor so cached contexts stay in memory, then releases the least-recently-used
+idle slot if more space is needed, and restores surplus freed memory back to the hot expert
+pool. It keeps active and paused requests.
 
 To diagnose sampling, set `NCX_BATCH_SAMPLE=0` before launch to select sampled tokens
 one request at a time. Greedy decoding still selects tokens together. `NCX_GDP_FUSE=0`
