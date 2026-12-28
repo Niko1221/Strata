@@ -4931,6 +4931,54 @@ static void test_gather_embed_superblock() {
     std::printf("[PASS] test_gather_embed_superblock (Q2_K, Q4_K, Q6_K, IQ3_XXS)\n");
 }
 
+static void test_vmm_buffer_rounding() {
+    VmmBuffer vb;
+    // gran == 0 guard
+    CHECK_EQ(vb.rounded_bytes(1234), static_cast<size_t>(0), "gran=0 rounded_bytes");
+    CHECK_EQ(vb.growth_bytes(1234), static_cast<size_t>(0), "gran=0 growth_bytes");
+
+    const size_t g = 2ull << 20;
+    vb.gran = g;
+    vb.mapped_bytes = 0;
+    CHECK_EQ(vb.rounded_bytes(0), static_cast<size_t>(0), "0 bytes");
+    CHECK_EQ(vb.rounded_bytes(1), g, "1 byte rounds to gran");
+    CHECK_EQ(vb.rounded_bytes(g - 1), g, "gran-1 rounds to gran");
+    CHECK_EQ(vb.rounded_bytes(g), g, "gran stays gran");
+    CHECK_EQ(vb.rounded_bytes(g + 1), 2 * g, "gran+1 rounds to 2*gran");
+    CHECK_EQ(vb.growth_bytes(g + 1), 2 * g, "unmapped gran+1 needs 2*gran");
+
+    // Overflow guard
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t max_aligned = (max_sz / g) * g;
+    CHECK_EQ(vb.rounded_bytes(max_aligned), max_aligned, "max aligned exact");
+    CHECK_EQ(vb.rounded_bytes(max_aligned + 1), static_cast<size_t>(0), "max_aligned+1 overflow returns 0");
+    CHECK_EQ(vb.rounded_bytes(max_sz), static_cast<size_t>(0), "SIZE_MAX overflow returns 0");
+
+    vb.mapped_bytes = g;
+    CHECK_EQ(vb.growth_bytes(0), static_cast<size_t>(0), "mapped 0 needs 0");
+    CHECK_EQ(vb.growth_bytes(g - 1), static_cast<size_t>(0), "already mapped gran-1");
+    CHECK_EQ(vb.growth_bytes(g), static_cast<size_t>(0), "already mapped gran");
+    CHECK_EQ(vb.growth_bytes(g + 1), g, "crossing gran boundary needs full gran");
+    CHECK_EQ(vb.growth_bytes(2 * g), g, "exact 2*gran needs 1 gran");
+
+    // Live GPU VMM allocation roundtrip
+    VmmBuffer live;
+    if (live.init(0, 4 * g, g)) {
+        CHECK_TRUE(live.gran > 0, "live VMM gran > 0");
+        const size_t lg = live.gran;
+        CHECK_EQ(live.mapped_bytes, live.rounded_bytes(g), "initial mapped matches rounded");
+        CHECK_TRUE(live.ensure_mapped(0), "live ensure_mapped(0) succeeds");
+        CHECK_TRUE(!live.ensure_mapped(max_sz), "live ensure_mapped(SIZE_MAX) fails closed");
+        CHECK_EQ(live.growth_bytes(live.mapped_bytes), static_cast<size_t>(0), "live already mapped");
+        CHECK_EQ(live.growth_bytes(live.mapped_bytes + 1), lg, "live gran+1 predicts 1 granule");
+        const size_t prev_mapped = live.mapped_bytes;
+        CHECK_TRUE(live.ensure_mapped(prev_mapped + 1), "live ensure_mapped gran+1");
+        CHECK_EQ(live.mapped_bytes - prev_mapped, lg, "actual physical growth matches growth_bytes");
+        live.release();
+    }
+    std::printf("[PASS] test_vmm_buffer_rounding\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4965,6 +5013,7 @@ int main(int argc, char** argv) {
             ++ran;
             fn();
         };
+        run_if("test_vmm_buffer_rounding", [&]() { test_vmm_buffer_rounding(); });
         run_if("test_image_placeholder_policy", [&]() { test_image_placeholder_policy(); });
         run_if("test_vision_cuda_parity", [&]() { test_vision_cuda_parity(); });
         run_if("test_segmented_kv_prefill", [&]() { test_segmented_kv_prefill(prop); });

@@ -138,6 +138,18 @@ struct VmmBuffer {
     size_t gran = 0;
     std::vector<CUmemGenericAllocationHandle> handles;
 
+    size_t rounded_bytes(size_t bytes) const noexcept {
+        if (gran == 0 || bytes == 0) return 0;
+        const size_t blocks = bytes / gran + (bytes % gran != 0 ? 1u : 0u);
+        if (blocks > std::numeric_limits<size_t>::max() / gran) return 0;
+        return blocks * gran;
+    }
+
+    size_t growth_bytes(size_t bytes) const noexcept {
+        const size_t target = rounded_bytes(bytes);
+        return target > mapped_bytes ? (target - mapped_bytes) : 0u;
+    }
+
     bool init(int device, size_t max_bytes, size_t initial_bytes) {
         dev = device;
         if (cudaSetDevice(dev) != cudaSuccess) return false;
@@ -157,8 +169,9 @@ struct VmmBuffer {
         if (api.get_gran(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || gran == 0) {
             return false;
         }
-        reserved_bytes = ((max_bytes + gran - 1) / gran) * gran;
-        if (api.reserve(&base, reserved_bytes, 0, 0, 0) != CUDA_SUCCESS) {
+        reserved_bytes = rounded_bytes(max_bytes);
+        if (reserved_bytes == 0) return false;
+        if (api.reserve(&base, reserved_bytes, gran, 0, 0) != CUDA_SUCCESS) {
             base = 0;
             reserved_bytes = 0;
             return false;
@@ -170,8 +183,8 @@ struct VmmBuffer {
         if (!base || gran == 0) return false;
         const auto& api = VmmApi::get();
         if (!api.ok) return false;
-        const size_t target = ((needed_bytes + gran - 1) / gran) * gran;
-        if (target > reserved_bytes) return false;
+        const size_t target = rounded_bytes(needed_bytes);
+        if ((needed_bytes > 0 && target == 0) || target > reserved_bytes) return false;
         if (target <= mapped_bytes) return true;
         if (cudaSetDevice(dev) != cudaSuccess) return false;
 
@@ -6202,8 +6215,7 @@ struct GlimmerEngine::Impl {
             const size_t cur_k = w.vmm_k[l].mapped_bytes;
             const size_t cur_v = w.vmm_v[l].mapped_bytes;
             min_mapped = std::min(min_mapped, std::min(cur_k, cur_v));
-            if (need_bytes > cur_k) grow_dev[d] += (need_bytes - cur_k);
-            if (need_bytes > cur_v) grow_dev[d] += (need_bytes - cur_v);
+            grow_dev[d] += w.vmm_k[l].growth_bytes(need_bytes) + w.vmm_v[l].growth_bytes(need_bytes);
         }
         if (!has_vmm) {
             kv_mapped_tokens = max_ctx;
