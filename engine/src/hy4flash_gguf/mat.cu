@@ -187,8 +187,10 @@ bool dense_w8a8_on() {
 #if !defined(__HIPCC__)
 bool pb_dense_q8_tc_on() {
     static const bool v = [] {
+        // Opt-in only (Rule-2 KLD gate): 8-bit activation quantization across 42 dense layers adds 0.003-0.053 KLD
+        // vs FP16 cuBLAS baseline and does not improve E2E on PCIe-bound cards; opt-in via STRATA_HY4_FLASH_PB_Q8_TC=1.
         const char* e = std::getenv("STRATA_HY4_FLASH_PB_Q8_TC");
-        return e == nullptr || std::atoi(e) != 0;
+        return e != nullptr && std::atoi(e) != 0;
     }();
     return v;
 }

@@ -2717,7 +2717,7 @@ int run_impl(int argc, char** argv) {
                 ef_on("STRATA_HY4_FLASH_C10_TIER0_ZD", true) ? 1 : 0,
                 ef_on("STRATA_HY4_FLASH_WIDE_VERIFY_W32", true) ? 1 : 0,
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-                (ef_on("STRATA_HY4_FLASH_PB_Q8_TC", true) && (at_feat.cc == 80 || at_feat.cc == 86 || at_feat.cc == 89)) ? 1 : 0,
+                (ef_on("STRATA_HY4_FLASH_PB_Q8_TC", false) && (at_feat.cc == 80 || at_feat.cc == 86 || at_feat.cc == 89)) ? 1 : 0,
                 (ef_on("STRATA_HY4_FLASH_SM86_MOE_V2", true) && at_feat.cc == 86) ? 1 : 0,
                 (ef_on("STRATA_HY4_FLASH_ADA_FP8_DENSE", false) && at_feat.cc == 89) ? 1 : 0,
                 (ef_on("STRATA_HY4_FLASH_VHEAD_BITPLANE", own::vhead_bitplane_auto_eligible()) && own::vhead_bitplane_hw_supported()) ? 1 : 0,
@@ -2801,7 +2801,7 @@ int run_impl(int argc, char** argv) {
             ef_on("STRATA_HY4_FLASH_C10_TIER0_ZD", true) ? 1 : 0,
             ef_on("STRATA_HY4_FLASH_WIDE_VERIFY_W32", true) ? 1 : 0,
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-            (ef_on("STRATA_HY4_FLASH_PB_Q8_TC", true) && (at_feat.cc == 80 || at_feat.cc == 86 || at_feat.cc == 89)) ? 1 : 0,
+            (ef_on("STRATA_HY4_FLASH_PB_Q8_TC", false) && (at_feat.cc == 80 || at_feat.cc == 86 || at_feat.cc == 89)) ? 1 : 0,
             (ef_on("STRATA_HY4_FLASH_SM86_MOE_V2", true) && at_feat.cc == 86) ? 1 : 0,
             (ef_on("STRATA_HY4_FLASH_ADA_FP8_DENSE", false) && at_feat.cc == 89) ? 1 : 0,
             (ef_on("STRATA_HY4_FLASH_VHEAD_BITPLANE", own::vhead_bitplane_auto_eligible()) && own::vhead_bitplane_hw_supported()) ? 1 : 0,

@@ -27,10 +27,10 @@ constexpr int kAB          = kActBlockBytes;   // 80 B per 64 int8 values + floa
 constexpr int kWLD         = 64;               // XOR-swizzled 64 B weight row stride (0 bank conflicts!)
 constexpr int kThreads     = 256;              // 8 warps -> 2-3 CTAs/SM on sm_86!
 constexpr int kAST         = 2;                // 2-stage cp.async ring -> <= 48.5 KiB SMEM
-constexpr int kMagicI      = 0x4B400000;       // 1.5 * 2^23 exact IEEE-754 zero-I2F bias
-constexpr float kMagicF    = 12582912.0f;
+[[maybe_unused]] constexpr int kMagicI      = 0x4B400000;       // 1.5 * 2^23 exact IEEE-754 zero-I2F bias
+[[maybe_unused]] constexpr float kMagicF    = 12582912.0f;
 constexpr float kActFlush  = 1e-30f;
-constexpr int kDownEpBytes = 1152;             // 8 rows x 36 floats x 4 B per warp (8*1152 = 9,216 B <= 10,240 B!)
+[[maybe_unused]] constexpr int kDownEpBytes = 1152;             // 8 rows x 36 floats x 4 B per warp (8*1152 = 9,216 B <= 10,240 B!)
 
 // Telemetry counters
 std::atomic<std::uint64_t> g_moe_group_launches{0};
@@ -51,7 +51,7 @@ __host__ __device__ constexpr int fmt_block_bytes(int t) {
            t == kTypeQ3_K    ? 110 : 0;
 }
 
-__host__ __device__ constexpr bool fmt_per16(int t) {
+[[maybe_unused]] __host__ __device__ constexpr bool fmt_per16(int t) {
     return t == kTypeIQ2_S;  // Q3_K and Q2_K use bit-exact int8 folding -> full-depth m16n8k32!
 }
 
@@ -65,11 +65,11 @@ __host__ __device__ constexpr int fmt_raw_words(int t) {
            t == kTypeQ3_K ? 18 : 3;
 }
 
-__host__ __device__ constexpr bool fmt_is_klean(int t) {
+[[maybe_unused]] __host__ __device__ constexpr bool fmt_is_klean(int t) {
     return t == kTypeQ2_K || t == kTypeQ3_K;
 }
 
-__host__ __device__ constexpr int fmt_lean_words(int t) {
+[[maybe_unused]] __host__ __device__ constexpr int fmt_lean_words(int t) {
     return t == kTypeQ2_K ? 6 :
            t == kTypeQ3_K ? 10 : fmt_raw_words(t);
 }
@@ -416,7 +416,7 @@ sm86_scatter_parts_k(const void* __restrict__ dm_raw, const std::int32_t* __rest
 // ---------------------------------------------------------------------------------------------------------------
 // sm_80+ PTX Primitives & Decoders (XOR-Swizzled SMEM, 0x4B400000 Zero-I2F, Bit-Exact Q3_K/Q2_K Fold)
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
 
 __device__ __forceinline__ std::uint32_t smem_u32(const void* p) {
     return static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
@@ -757,7 +757,7 @@ k_sm86_moe_2stage(MoeWeightSource ws_src, MoeGroupTables64 tb, int e0, int e1, i
                   std::size_t g_row_bytes, std::size_t u_row_bytes, std::size_t d_row_bytes,
                   const std::uint8_t* __restrict__ act, std::uint8_t* __restrict__ ha_out,
                   void* __restrict__ dm_out, float swiglu_clamp) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     constexpr bool MIXED    = GU && (WT_G != WT_U);
     constexpr bool SWT      = sm86_use_swt<WT_G, WT_U, GU, WW>();
     constexpr int WR        = sm86_wr(WW);
@@ -1320,14 +1320,20 @@ constexpr int kDenseBStride    = 112;                                // 28 banks
 constexpr int kDenseSmemStageA = kDenseTileM * kDenseTileK;          // 8,192 B
 constexpr int kDenseSmemStageB = kDenseTileN * kDenseBStride;        // 14,336 B (6 x 16B chunks = 96B active + 16B pad)
 constexpr int kDenseSmemScA    = kDenseTileM * 2 * sizeof(float);    // 1,024 B
-constexpr int kDenseSmemTotal  = 2 * (kDenseSmemStageA + kDenseSmemStageB + kDenseSmemScA); // 47,104 B (46.0 KiB!)
+[[maybe_unused]] constexpr int kDenseSmemTotal  = 2 * (kDenseSmemStageA + kDenseSmemStageB + kDenseSmemScA); // 47,104 B (46.0 KiB!)
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
+#define STRATA_SM86_DENSE_Q8_MIN_BLOCKS (W_ALIGN4 ? 2 : 1)
+#else
+#define STRATA_SM86_DENSE_Q8_MIN_BLOCKS 1
+#endif
 
 template <bool W_ALIGN4>
-__global__ void __launch_bounds__(256, W_ALIGN4 ? 2 : 1)
+__global__ void __launch_bounds__(256, STRATA_SM86_DENSE_Q8_MIN_BLOCKS)
 k_sm86_dense_q8_gemm(const std::int8_t* __restrict__ xq, const float* __restrict__ xs,
                      const std::uint8_t* __restrict__ w_q8_0, float* __restrict__ y_f32,
                      int M, int N, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890)
     __shared__ __align__(128) std::uint8_t smem[kDenseSmemTotal];
 
     const int tid  = threadIdx.x;

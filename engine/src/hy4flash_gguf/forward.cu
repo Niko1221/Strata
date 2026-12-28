@@ -12550,6 +12550,51 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 #endif
         );
         if (!token_capturing) cudaStreamSynchronize(stream);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+        // Phase B (46-5): Pre-warm 4-bit exact-greedy bitplane LM head ONCE at the end of prefill (outside decode
+        // timing!) so decode/DFly round 1 pays 0 ms repack latency and avoids spurious cold-guard 1-row steps.
+        if (!token_capturing && !use_peer_lm && !wk.vhead_tried &&
+            ow.p != nullptr && (n_embd & 255) == 0 && opt.want_logits &&
+            std::getenv("HY4_FLASH_LOGITS_DIR") == nullptr) {
+            wk.vhead_tried = true;
+            static const bool vhead_opt_pw = [] {
+                const char* v = std::getenv("STRATA_HY4_FLASH_VHEAD_BITPLANE");
+                if (v != nullptr) return std::atoi(v) != 0;
+                return own::vhead_bitplane_auto_eligible();
+            }();
+            if (vhead_opt_pw && own::vhead_bitplane_hw_supported() &&
+                (ow.type == own::kVheadTypeBF16 || ow.type == own::kVheadTypeQ8_0 ||
+                 ow.type == own::kVheadTypeQ6_K || ow.type == own::kVheadTypeQ4_K)) {
+                const std::size_t n_tiles = (std::size_t)((vocab + 15) >> 4);
+                const std::size_t nb32 = (std::size_t)(n_embd >> 5);
+                const std::size_t est_b = n_tiles * nb32 * (32u * 8u + 16u * 2u) + (32ull << 20);
+                std::size_t fb_vh = 0, tb_vh = 0;
+                if (strata::hy4_flash::own::mem_info(&fb_vh, &tb_vh) == cudaSuccess &&
+                    fb_vh >= est_b + (512ull << 20)) {
+                    const bool force_low = (std::getenv("STRATA_HY4_FLASH_VHEAD_BITPLANE") != nullptr);
+                    own::VheadBitplaneHandle* vh = own::vhead_bitplane_create(
+                        ow.type, ow.p, n_embd, vocab, own::kVheadMaxTokens, force_low);
+                    if (vh != nullptr) {
+                        int32_t* dtok = nullptr;
+                        float* dsc = nullptr;
+                        if (cudaMalloc(&dtok, own::kVheadMaxTokens * sizeof(int32_t)) == cudaSuccess &&
+                            cudaMalloc(&dsc, own::kVheadMaxTokens * sizeof(float)) == cudaSuccess) {
+                            wk.vhead = vh;
+                            wk.d_vhead_tokens = dtok;
+                            wk.d_vhead_scores = dsc;
+                            std::fprintf(stderr, "HY4_FLASH_VHEAD_BITPLANE active=1 type=%d vram_mib=%.1f vocab=%d (prewarm)\n",
+                                         ow.type, (double) own::vhead_bitplane_bytes(vh) / (1024.0 * 1024.0), vocab);
+                        } else {
+                            cudaGetLastError();
+                            if (dtok) cudaFree(dtok);
+                            if (dsc) cudaFree(dsc);
+                            own::vhead_bitplane_destroy(vh);
+                        }
+                    }
+                }
+            }
+        }
+#endif
     }
     }
     } // !token_replay: recording includes the original head and original shared-stream joins

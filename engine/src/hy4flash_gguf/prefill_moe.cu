@@ -377,16 +377,17 @@ int sm86_moe_v2_mode() {
     return m;
 }
 
-bool sm86_moe_v2_selected(int gate_type, int up_type, int down_type, int dev = -1) {
+bool sm86_moe_v2_selected(int gate_type, int up_type, int down_type, int n_tok, int k, int n_slot, int dev = -1) {
     const int mode = sm86_moe_v2_mode();
     if (mode <= 0) return false;
     if (!ampere_sm86::query_device_profile(dev).is_sm86) return false;
     if (!ampere_sm86::supported_moe_triplet(gate_type, up_type, down_type)) return false;
     if (mode >= 2) return true;
-    // Default (mode == 1): Q3_K and Q2_K where 2-stage 64x128 beats fused_moe_v2 on sm_86!
-    return (gate_type == ampere_sm86::kTypeQ3_K || gate_type == ampere_sm86::kTypeQ2_K) &&
-           (up_type   == ampere_sm86::kTypeQ3_K || up_type   == ampere_sm86::kTypeQ2_K) &&
-           (down_type == ampere_sm86::kTypeQ3_K || down_type == ampere_sm86::kTypeQ2_K);
+    // Default (mode == 1): batched Q3_K Super-MoE (1.23-1.27x on sm_86 3060/3090); keep tiny per-token fetch
+    // chunks & Q2_K on fused_moe_v2 to avoid 2-bucket launch overhead on sparse micro-batches.
+    const bool has_q3k = (gate_type == ampere_sm86::kTypeQ3_K || up_type == ampere_sm86::kTypeQ3_K ||
+                          down_type == ampere_sm86::kTypeQ3_K);
+    return has_q3k && n_tok >= 256 && (std::int64_t) n_tok * (std::int64_t) k >= 2048 && n_slot >= 64;
 }
 
 bool fused_moe_legacy_v2_enabled() {
@@ -960,8 +961,8 @@ bool latent_moe_experts_mmq(const float* routed_in, const ExpertGroup& grp, int 
                 return true;
             }
         }
-        // 46-3: Ampere sm_86 high-occupancy 64x128 2-stage L2-swizzled MoE (Q3_K / Q2_K default)!
-        if (sm86_moe_v2_selected(gate_type, up_type, down_type)) {
+        // 46-3: Ampere sm_86 high-occupancy 64x128 2-stage L2-swizzled MoE (batched Q3_K Super-MoE default)!
+        if (sm86_moe_v2_selected(gate_type, up_type, down_type, n_tok, k, n_idx)) {
             ampere_sm86::MoeLaunchParams mp{};
             mp.routed_in = routed_in;
             mp.weights.gate_base = static_cast<const char*>(grp.gate) + base_g;
@@ -1318,7 +1319,7 @@ bool latent_moe_experts_fused_v2_ptrs(const float* routed_in, const ExpertGroup&
         lpl.scratch = scratch; lpl.scratch_bytes = scratch_bytes;
         if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) return true;
     }
-    if (sm86_moe_v2_selected(gate_type, up_type, down_type)) {
+    if (sm86_moe_v2_selected(gate_type, up_type, down_type, n_tok, k, n_expert)) {
         ampere_sm86::MoeLaunchParams mp{};
         mp.routed_in = routed_in;
         mp.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
@@ -1438,7 +1439,7 @@ bool latent_moe_experts_fused_v2_mixed(const float* routed_in,
         lpl.scratch = scratch; lpl.scratch_bytes = scratch_bytes;
         if (fused_moe_legacy_v2::can_run(lpl) && fused_moe_legacy_v2::run_fused_moe_legacy(lpl, stream)) return true;
     }
-    if (sm86_moe_v2_selected(gate_type, up_type, down_type)) {
+    if (sm86_moe_v2_selected(gate_type, up_type, down_type, n_tok, k, n_expert)) {
         ampere_sm86::MoeLaunchParams mp{};
         mp.routed_in = routed_in;
         mp.weights.gate_ptrs = reinterpret_cast<const void* const*>(db);
@@ -1515,7 +1516,7 @@ bool latent_moe_experts_mmq_sliced(const float* routed_in, const ExpertGroup& gr
                 return true;
             }
         }
-        if (sm86_moe_v2_selected(gate_type, up_type, down_type)) {
+        if (sm86_moe_v2_selected(gate_type, up_type, down_type, n_tok, k, n_expert)) {
             ampere_sm86::MoeLaunchParams mp{};
             mp.routed_in = routed_in;
             mp.weights.gate_base = grp.gate; mp.weights.up_base = grp.up; mp.weights.down_base = grp.down;
