@@ -51,18 +51,17 @@ std::unique_ptr<GlimmerSessions> register_glimmer_sessions(Engine& e, RowBytes r
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(e.ws[0].stream));
     };
     GlimmerSessions::Callbacks cb;
-    cb.live = [&e] {
-        return View{e.kv_corrupted ? nullptr : &e.cached_prompt,
-                    {e.target_swa_oldest, e.draft_kv_oldest, e.draft_kv_valid_from}};
+    cb.key = [](View v) {
+        return GlimmerSessions::Key{{uint64_t(v.state.swa), uint64_t(v.state.draft), uint64_t(v.state.valid_from)}};
     };
     cb.match = [&e](View v, const GlimmerRequest& r) {
         return match_target_prefix_ids(*v.ids, r.ids, r.reuse, r.clamp, e.target_sw_win,
                                        e.target_swa_ring_cap, v.state.swa);
     };
-    cb.measure = [blocks](View v) {
+    cb.size = [blocks, key=cb.key](View v) {
         size_t bytes = 0;
         blocks(v, [&](void*, size_t n) { bytes += n; });
-        return bytes;
+        return GlimmerSessions::Size{bytes, 0, key(v).words};
     };
     cb.capture = [blocks, sync](View v, uint8_t* dst) {
         sync();
@@ -86,20 +85,38 @@ std::unique_ptr<GlimmerSessions> register_glimmer_sessions(Engine& e, RowBytes r
         e.kv_valid_end = static_cast<int>(v.ids->size());
         e.kv_corrupted = false;
     };
-    cb.same = [](View a, View b) { return *a.ids == *b.ids && a.state.swa == b.state.swa &&
-                                    a.state.draft == b.state.draft && a.state.valid_from == b.state.valid_from; };
     const auto& options = e.options;
     const auto hash_str = [](const std::string& s) {
         uint64_t h = 14695981039346656037ull;
         for (unsigned char ch : s) h = (h ^ ch) * 1099511628211ull;
         return h;
     };
-    const GlimmerSessions::Identity identity{
+    GlimmerSessions::Identity identity{
         hash_str(options.target_gguf) ^ hash_str(options.draft_gguf),
         uint64_t(options.max_context) * 1000003ull + uint64_t(e.global_kv_mode) * 131 + uint64_t(e.swa_kv_mode)};
+    if (options.use_spill()) {
+        cb.slots = options.conversation_cache_slots;
+        cb.minimum_gain = 1;
+    }
+    if (options.conversation_spill_persist) {
+        auto key = core::session_file_key(options.target_gguf, 0x474c494d0001ull);
+        key = core::session_file_key(options.draft_gguf, key);
+        identity.model = core::session_file_key(options.mmproj_path, key);
+        for (uint64_t v : {uint64_t(e.target_swa_alloc_cap), uint64_t(e.draft_kv_alloc_cap),
+                           uint64_t(e.target_swa_ring_cap), uint64_t(e.target_sw_win),
+                           uint64_t(e.model.df_cfg.enabled), uint64_t(options.vision_mode),
+                           uint64_t(e.use_fp8_prefill), uint64_t(options.fast_exp2), uint64_t(e.draft_kv_ring_cap)})
+            identity.config = (identity.config ^ v) * 1099511628211ull;
+        identity.config = core::session_version_key(identity.config, GLIMMER_VERSION);
+        identity.layout_family = 1;
+        cb.archive = [limit=e.max_ctx](core::SessionArchive& ar, const GlimmerSessions::Tokens& ids, GlimmerRings& r) {
+            const auto len = int64_t(ids.size());
+            return len > 0 && len <= limit && ar.number(r.swa) && ar.number(r.draft) && ar.number(r.valid_from) &&
+                   r.swa >= 0 && r.swa <= len && r.draft >= 0 && r.draft <= len &&
+                   r.valid_from >= 0 && r.valid_from <= len;
+        };
+    }
     return std::make_unique<GlimmerSessions>(options, identity, std::move(cb),
-        [](const GlimmerRings& r) {
-            return core::SessionLayout{uint64_t(r.swa), uint64_t(r.draft), uint64_t(r.valid_from)};
-        });
+                                             options.use_spill() ? options.conversation_cache_min_tokens : 1024);
 }
 } // namespace strata::glimmer

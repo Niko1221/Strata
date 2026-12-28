@@ -5741,8 +5741,7 @@ int main(int argc, char** argv) {
     }
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     strata::core::SessionCacheOptions cache_options;
-    bool use_usce = false;
-    int conv_cache_mib_arg = -1, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
+    int conv_cache_mib_arg = -1, conv_cache_slots_arg = -1, conv_cache_min_tokens_arg = -1;  // P09: -1 = auto (40% of free RAM up to 8 GiB, smaller on UMA); --conversation-cache-mib 0 disables
     std::string predict_arg;
     int spec_arg = -1;
     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
@@ -5812,27 +5811,37 @@ int main(int argc, char** argv) {
         else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
         else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
 #if __cplusplus >= 202002L
-        else if (a == "--conversation-cache-uce") use_usce = true;
+        else if (a == "--conversation-spill-persist") cache_options.conversation_spill_persist = true;
         else if (a == "--conversation-cache-dir" || a == "--conversation-cache-disk-mib" ||
-                 a == "--conversation-cache-min-free-mib") {
+                 a == "--conversation-cache-min-free-mib" || a == "--conversation-spill-dir" ||
+                 a == "--conversation-spill-mib" || a == "--conversation-spill-idle-s" || a == "--session-min-free-mib") {
             try {
                 cache_options.parse_cache_option(a, nx().c_str());
             } catch (const std::exception&) {
                 std::fprintf(stderr, "ncx: invalid value for %s\n", a.c_str());
                 return 2;
             }
-            use_usce = true;
         }
 #else
-        else if (a == "--conversation-cache-uce" || a == "--conversation-cache-dir" ||
-                 a == "--conversation-cache-disk-mib" || a == "--conversation-cache-min-free-mib") {
+        else if (a == "--conversation-spill-persist" || a == "--conversation-cache-dir" || a == "--conversation-cache-disk-mib" ||
+                 a == "--conversation-cache-min-free-mib" || a == "--conversation-spill-dir" ||
+                 a == "--conversation-spill-mib" || a == "--conversation-spill-idle-s" || a == "--session-min-free-mib") {
             std::fprintf(stderr, "ncx: unified caching requires a C++20 build\n");
             return 2;
         }
 #endif
-        else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
-        else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
-        else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
+        else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
+                 a == "--conversation-cache-min-tokens") {
+            try {
+                const int value = strata::core::SessionCacheOptions::number(a, nx());
+                if (a == "--conversation-cache-mib") conv_cache_mib_arg = value;
+                else if (a == "--conversation-cache-slots") conv_cache_slots_arg = value;
+                else conv_cache_min_tokens_arg = value;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "ncx: %s\n", ex.what());
+                return 2;
+            }
+        }
         else if (a == "--vision") vision_pack = nx();
         else if (a == "--vision-mode") vision_mode = nx();
         else if (a == "--image") image_path = nx();
@@ -5861,15 +5870,7 @@ int main(int argc, char** argv) {
         else if (a == "--peer-share0") peer_share0_arg = std::atof(nx().c_str());
         else if (a == "--vram-gib1") vram_cap1 = std::atof(nx().c_str());
     }
-    if (use_usce) {
-        cache_options.conversation_cache_mib = conv_cache_mib_arg;
-        try {
-            cache_options.validate_cache_options();
-        } catch (const std::exception& ex) {
-            std::fprintf(stderr, "ncx: %s\n", ex.what());
-            return 2;
-        }
-    }
+    cache_options.conversation_cache_mib = conv_cache_mib_arg;
     if (!gpu_ids_arg.empty() || gpus_arg > 0) {
         std::vector<int> req_ids = gpu_ids_arg.empty() ? std::vector<int>{} : parse_ids(gpu_ids_arg);
         const int req_n = std::max(gpus_arg, (int)req_ids.size());
@@ -6036,12 +6037,15 @@ int main(int argc, char** argv) {
         }
         g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
         if (g_serve_spec) gdp_hist_setup(e);
+        cache_options.resolve_spill_dir(e.pack.path);
+        if (conv_cache_slots_arg < 0) conv_cache_slots_arg = cache_options.use_spill() ? 4 : 12;
+        if (conv_cache_min_tokens_arg < 0) conv_cache_min_tokens_arg = cache_options.use_spill() ? 0 : 1024;
         if (conv_cache_mib_arg < 0) {
             // P09: auto RAM conversation cache (matching core/conversation_memory.hpp:140-148: 40% of free RAM up to 8 GiB, smaller on UMA, off below 1 GiB).
             ncx_trim_working_set();
             const double avail_b = ncx_host_avail_bytes();
             const int64_t avail_mib = (int64_t)(avail_b / 1048576.0);
-            const int64_t floor_mib = (e.arch.integrated ? 4096 : 2048) + (e.vision_loaded_cpu ? 2048 : 0);
+            const int64_t floor_mib = cache_options.use_spill() ? cache_options.conversation_cache_min_free_mib : (e.arch.integrated ? 4096 : 2048) + (e.vision_loaded_cpu ? 2048 : 0);
             const int64_t usable = avail_mib - floor_mib;
             int64_t mib = 0;
             if (usable > 0) {
@@ -6056,12 +6060,22 @@ int main(int argc, char** argv) {
         }
         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%, expected hit mass %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered, 100.0 * covered_hit);
         cache_options.conversation_cache_mib = conv_cache_mib_arg;
-        if (use_usce && cache_options.conversation_cache_disk_mib && !conv_cache_mib_arg) {
-            std::fprintf(stderr, "ncx: SSD caching requires a positive RAM budget\n");
+        try {
+            cache_options.validate_cache_options();
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "ncx: %s\n", ex.what());
             return 2;
         }
+        uint64_t model_key = 0;
+#if __cplusplus >= 202002L
+        if (cache_options.conversation_spill_persist) {
+            model_key = strata::core::session_file_key(e.pack.path, 0x4e4358000001ull);
+            model_key = strata::core::session_file_key(dmtp_path, model_key);
+            model_key = strata::core::session_file_key(vision_pack, model_key);
+        }
+#endif
         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, use_usce ? &cache_options : nullptr);
+                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, &cache_options, model_key);
     }
     if (cmd == "image") {
         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N

@@ -476,7 +476,8 @@ static std::string ncx_pct_decode(const std::string& s) {
 
 static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024,
-                         const strata::core::SessionCacheOptions* options = nullptr) {
+                         const strata::core::SessionCacheOptions* options = nullptr,
+                         uint64_t model_key = 0) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
     struct Q {
         std::mutex mu;
@@ -505,7 +506,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         { std::lock_guard<std::mutex> lk(q.mu); q.eof = true; }
         q.cv.notify_all();
     });
-    const bool conv_on = prefix_cache && conv_cache_mib > 0;
+    const bool conv_on = prefix_cache && conv_cache_mib > 0 && conv_cache_slots > 0;
     if (conv_on) {
         conv_cache_slots = std::max(1, conv_cache_slots);
         conv_min_tokens = std::max(16, conv_min_tokens);
@@ -525,10 +526,6 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::vector<NcxImgSig> live_imgs;  // complete images represented in live KV
     int live_prompt_len = 0;  // prompt length of the live conversation's most recent turn (#10551)
     uint64_t clock = 0;
-    const size_t conv_cache_bytes = conv_on ? (size_t)conv_cache_mib * 1048576ull : 0ull;
-    std::vector<std::unique_ptr<NcxParkedConv>> parked;
-    size_t parked_bytes = 0;
-    uint64_t park_clock = 0, park_evictions = 0;
     e.reset();
     std::vector<float> row(VOCAB);
     auto prune = [&]() {
@@ -553,66 +550,15 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     };
 #if __cplusplus >= 202002L
     std::unique_ptr<NcxCacheAdapter> sessions;
-    if (options && conv_on)
-        sessions = std::make_unique<NcxCacheAdapter>(*options, conv_cache_slots, conv_min_tokens,
+    if (conv_on)
+        sessions = std::make_unique<NcxCacheAdapter>(*options, model_key, conv_cache_slots, conv_min_tokens,
                                                      e, live, cks, live_prompt_len, imgs_at_pos);
 #endif
-    auto park_live = [&](const NcxParkedConv* protect = nullptr) {
+    auto park_live = [&]() {
         if (!conv_on || e.pos < conv_min_tokens || live.size() < (size_t)e.pos) return;
 #if __cplusplus >= 202002L
-        if (sessions) { sessions->park(); return; }
+        if (sessions) sessions->park();
 #endif
-        std::vector<NcxImgSig> cur_imgs;
-        if (!imgs_at_pos((size_t)e.pos, cur_imgs)) return;
-        const size_t len = (size_t)e.pos;
-        for (auto& pp : parked) {
-            if (pp->toks.size() == len && ncx_lcp(pp->toks, live, len) == len &&
-                pp->imgs.size() == cur_imgs.size() && ncx_imgs_match_live(pp->imgs, cur_imgs)) {
-                pp->used = ++park_clock;
-                return;
-            }
-        }
-        // Drop any superseded snapshot of the same conversation (strict prefix of full toks OR strict prefix of its prompt_len
-        // when the prior turn ended with a thinking block that follow-up turns stripped, #10551; never evict `protect`).
-        for (size_t i = 0; i < parked.size();) {
-            const bool strict_full = parked[i]->toks.size() < len &&
-                                     ncx_lcp(parked[i]->toks, live, parked[i]->toks.size()) == parked[i]->toks.size();
-            const size_t plen = (parked[i]->prompt_len > 0) ? (size_t)parked[i]->prompt_len : 0;
-            const bool strict_prompt = plen > 0 && plen < len && plen <= parked[i]->toks.size() &&
-                                       ncx_lcp(parked[i]->toks, live, plen) == plen;
-            if (parked[i].get() != protect && (strict_full || strict_prompt) &&
-                ncx_imgs_match_live(parked[i]->imgs, cur_imgs)) {
-                parked_bytes -= parked[i]->total_bytes();
-                parked.erase(parked.begin() + (long)i);
-            } else {
-                ++i;
-            }
-        }
-        const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks);
-        if (need > conv_cache_bytes) return;
-        while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
-            size_t victim = parked.size();
-            for (size_t i = 0; i < parked.size(); ++i) {
-                if (parked[i].get() == protect) continue;
-                if (victim == parked.size() || parked[i]->used < parked[victim]->used) victim = i;
-            }
-            if (victim == parked.size()) return;
-            parked_bytes -= parked[victim]->total_bytes();
-            parked.erase(parked.begin() + (long)victim);
-            ++park_evictions;
-        }
-        const double tp0 = now_s();
-        std::unique_ptr<NcxParkedConv> p(new NcxParkedConv());
-        ncx_park_save(e, *p, live, cur_imgs, cks);
-        p->prompt_len = (live_prompt_len > 0 && (size_t)live_prompt_len <= len) ? live_prompt_len : (int)len;
-        p->used = ++park_clock;
-        const size_t pb = p->total_bytes();
-        const size_t n_ck = p->ckpts.size();
-        parked_bytes += pb;
-        parked.push_back(std::move(p));
-        std::fprintf(stderr, "[ncx] conv-cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; slots=%zu/%d used=%.1f/%d MiB evictions=%llu\n",
-                     (int)len, n_ck, pb / 1048576.0, (now_s() - tp0) * 1000.0, parked.size(), conv_cache_slots,
-                     parked_bytes / 1048576.0, conv_cache_mib, (unsigned long long)park_evictions);
     };
     auto add_ckpt = [&]() {
         if (!prefix_cache || e.pos < 16 || live.size() < (size_t)e.pos) return;
@@ -643,7 +589,17 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::string line;
         {
             std::unique_lock<std::mutex> lk(q.mu);
-            q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
+            auto ready = [&]() { return !q.cmds.empty() || q.eof; };
+#if __cplusplus >= 202002L
+            while (sessions && options->conversation_spill_persist && options->conversation_spill_idle_s > 0 &&
+                   !q.cv.wait_for(lk, std::chrono::seconds(options->conversation_spill_idle_s), ready)) {
+                lk.unlock();
+                const bool more = sessions->idle();
+                lk.lock();
+                if (!more) break;
+            }
+#endif
+            q.cv.wait(lk, ready);
             if (q.cmds.empty()) break;
             line = q.cmds.front();
             q.cmds.pop_front();
@@ -762,22 +718,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
                 incoming = sessions->select(ids, req_img_h, req_img_b, best);
                 best_parked = incoming.snapshot();
                 best_parked_ckpt = incoming.matched();
-            } else
-#endif
-            if (conv_on) {
-                for (auto& pp : parked) {
-                    for (auto& c : pp->ckpts) {
-                        const size_t pc = c.toks.size();
-                        if (pc >= ids.size()) continue;
-                        if (ncx_lcp(c.toks, ids, pc) < pc) continue;
-                        if (!ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) continue;
-                        if (!best_parked_ckpt || pc > best_parked_ckpt->toks.size()) {
-                            best_parked = pp.get();
-                            best_parked_ckpt = &c;
-                        }
-                    }
-                }
             }
+#endif
         }
         const bool use_parked = best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size());
         const NcxCkpt* chosen = use_parked ? best_parked_ckpt : best;
@@ -834,19 +776,16 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;
         if (use_parked) {
-            if (!options) {
-                best_parked->used = ++park_clock;
-                park_live(best_parked);
-            }
             if (!best_parked_ckpt->mtp_ok) mtp_live = false;
             have_prev = true;
             const double tr0 = now_s();
             size_t h2d_bytes = 0;
             const bool ok =
 #if __cplusplus >= 202002L
-                sessions ? sessions->restore(incoming, h2d_bytes) :
+                sessions->restore(incoming, h2d_bytes);
+#else
+                false;
 #endif
-                ncx_park_restore(e, *best_parked, *best_parked_ckpt, h2d_bytes);
             if (!ok) {
                 e.reset();
                 e.mtp.reset_ring(0);
@@ -1112,6 +1051,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (stop_req()) { stopped = true; break; }
         }
         const double pp_ms = (now_s() - t0) * 1000.0;
+#if __cplusplus >= 202002L
+        if (sessions) sessions->saw_prompt(n - reused, pp_ms);
+#endif
         if (stopped) {
             if (e.pp_on) e.pp_end();
             live.resize((size_t)o);
@@ -1271,5 +1213,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         std::fflush(stdout);
     }
     rd.detach();
+#if __cplusplus >= 202002L
+    if (sessions) sessions->stop();
+#endif
     return 0;
 }
