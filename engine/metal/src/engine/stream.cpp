@@ -982,6 +982,14 @@ bool ExpertStream::pending(int l, int e) const {
     return s >= 0 && std::find(pend_wait_.begin(), pend_wait_.end(), s) != pend_wait_.end();
 }
 
+void ExpertStream::check_misses(int l, int n, const int32_t* ids, bool* is_miss) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (int i = 0; i < n; ++i) {
+        const int e = ids[i];
+        is_miss[i] = (e >= 0 && e < NE && l >= 0 && l < nl_) ? (where_[(size_t) (l * NE + e)] < 0) : false;
+    }
+}
+
 void ExpertStream::begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2) {
     const double t0 = now_ms();
     const bool prompt = T > 8;   // a prompt chunk (the GEMM path): nearly every expert of the layer is used

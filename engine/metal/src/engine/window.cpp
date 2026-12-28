@@ -870,6 +870,12 @@ public:
     double win_ms_[MAXT + 1] = {}, win_gpu_[MAXT + 1] = {};
     std::vector<int> turn_cuts_, turn_layer_;   // run_segs' cuts and the layer of each
     void at_cut(int s) {
+        static const int raw_tail_r = [] {
+            const char* e = std::getenv("STRATA_ROUTE_TAIL_SKIP");
+            if (!e || !*e) return 0;
+            return std::atoi(e);
+        }();
+        const int tail_r = (raw_tail_r >= 1 && raw_tail_r < TOPK && !cut_ids_ && seg_T_ > 0 && seg_T_ <= 8) ? raw_tail_r : 0;
         if (run_split_moe_ && run_cut_l_ && !cut_ids_) {
             const int code = (*run_cut_l_)[(size_t) s];
             const int l = code >> 1;
@@ -880,30 +886,65 @@ public:
             const int32_t* ids = ids_.as<int32_t>();
             const float* pred = st_pred_ ? predL_.as<float>() + (size_t) l * MAXT * 512 : nullptr;
             const float* pred2 = predL2_.ptr ? predL2_.as<float>() + (size_t) l * MAXT * 512 : nullptr;
-            st_->begin_layer(l, seg_T_, TOPK, ids, pred, pred2);
             const int ne = seg_T_ * TOPK;
+            int32_t feed_ids[MAXT * TOPK];
+            float fw[MAXT * TOPK];
+            bool skipped[MAXT * TOPK] = {};
+            bool any_skipped = false;
+            if (tail_r > 0) {
+                bool is_miss[MAXT * TOPK];
+                st_->check_misses(l, ne, ids, is_miss);
+                std::memcpy(fw, wts_.ptr, (size_t) ne * sizeof(float));
+                for (int i = 0; i < ne; ++i) {
+                    const int32_t e = ids[i];
+                    if (is_miss[i]) {
+                        int min_r = TOPK;
+                        for (int j = 0; j < ne; ++j) if (ids[j] == e) min_r = std::min(min_r, j % TOPK);
+                        if (min_r >= tail_r) { skipped[i] = true; any_skipped = true; }
+                    }
+                    feed_ids[i] = skipped[i] ? -1 : e;
+                }
+                if (any_skipped) {
+                    for (int t = 0; t < seg_T_; ++t) {
+                        float orig_sum = 0.0f, kept_sum = 0.0f;
+                        for (int r = 0; r < TOPK; ++r) {
+                            const float w = fw[t * TOPK + r];
+                            orig_sum += w;
+                            if (!skipped[t * TOPK + r]) kept_sum += w;
+                        }
+                        if (kept_sum > 0.0f && kept_sum < orig_sum) {
+                            const float sc = orig_sum / kept_sum;
+                            for (int r = 0; r < TOPK; ++r)
+                                fw[t * TOPK + r] = skipped[t * TOPK + r] ? 0.0f : fw[t * TOPK + r] * sc;
+                        }
+                    }
+                }
+            }
+            st_->begin_layer(l, seg_T_, TOPK, any_skipped ? feed_ids : ids, pred, pred2);
             const int gx_gu = (*run_cut_gx_gu_)[(size_t) l];
             const int gx_dn = (*run_cut_gx_dn_)[(size_t) l];
             bool any_pend = false;
             for (int i = 0; i < ne; ++i) {
-                if (st_->pending(l, ids[i])) { any_pend = true; break; }
+                if (!skipped[i] && st_->pending(l, ids[i])) { any_pend = true; break; }
             }
             int32_t* pm = plan_miss_.as<int32_t>();
-            if (!any_pend) {
+            if (!any_pend && !any_skipped) {
                 ++split_hit_layers_;
                 pm[P_NG] = 0;
                 pm[P_IGU] = gx_gu; pm[P_IGU + 1] = 0; pm[P_IGU + 2] = 1;
                 pm[P_IDN] = gx_dn; pm[P_IDN + 1] = 0; pm[P_IDN + 2] = 1;
                 return;
             }
-            ++split_miss_layers_;
+            if (any_pend) ++split_miss_layers_; else ++split_hit_layers_;
             int32_t lid[MAXT * TOPK], lw[MAXT * TOPK];
-            std::memcpy(lid, ids, (size_t) ne * sizeof(int32_t));
-            std::memcpy(lw, wts_.ptr, (size_t) ne * sizeof(int32_t));
+            std::memcpy(lid, any_skipped ? feed_ids : ids, (size_t) ne * sizeof(int32_t));
+            if (any_skipped) std::memcpy(lw, fw, (size_t) ne * sizeof(int32_t));
+            else std::memcpy(lw, wts_.ptr, (size_t) ne * sizeof(int32_t));
             int32_t uniq[MAXT * TOPK];
             int nu = 0;
             for (int i = 0; i < ne; ++i) {
                 const int32_t e = lid[i];
+                if (e < 0) continue;
                 bool seen = false;
                 for (int u = 0; u < nu; ++u) if (uniq[u] == e) { seen = true; break; }
                 if (!seen) uniq[nu++] = e;
@@ -952,6 +993,9 @@ public:
                     }
                 }
             }
+            if (any_skipped) {
+                for (int i = 0; i < ne; ++i) if (skipped[i]) ph[pm_tokent + i] = MAXT * TOPK;
+            }
             pm[pm_gstart + nm] = oe;
             pm[P_NG] = nm;
             pm[P_IGU] = gx_gu; pm[P_IGU + 1] = nm; pm[P_IGU + 2] = 1;
@@ -959,6 +1003,79 @@ public:
             return;
         }
         if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
+        if (tail_r > 0) {
+            const int32_t* ids = ids_.as<int32_t>();
+            const int ne = seg_T_ * TOPK;
+            bool is_miss[MAXT * TOPK];
+            st_->check_misses(s, ne, ids, is_miss);
+            int32_t feed_ids[MAXT * TOPK];
+            float fw[MAXT * TOPK];
+            bool skipped[MAXT * TOPK] = {};
+            bool any_skipped = false;
+            std::memcpy(fw, wts_.ptr, (size_t) ne * sizeof(float));
+            for (int i = 0; i < ne; ++i) {
+                const int32_t e = ids[i];
+                if (is_miss[i]) {
+                    int min_r = TOPK;
+                    for (int j = 0; j < ne; ++j) if (ids[j] == e) min_r = std::min(min_r, j % TOPK);
+                    if (min_r >= tail_r) { skipped[i] = true; any_skipped = true; }
+                }
+                feed_ids[i] = skipped[i] ? -1 : e;
+            }
+            if (any_skipped) {
+                for (int t = 0; t < seg_T_; ++t) {
+                    float orig_sum = 0.0f, kept_sum = 0.0f;
+                    for (int r = 0; r < TOPK; ++r) {
+                        const float w = fw[t * TOPK + r];
+                        orig_sum += w;
+                        if (!skipped[t * TOPK + r]) kept_sum += w;
+                    }
+                    if (kept_sum > 0.0f && kept_sum < orig_sum) {
+                        const float sc = orig_sum / kept_sum;
+                        for (int r = 0; r < TOPK; ++r)
+                            fw[t * TOPK + r] = skipped[t * TOPK + r] ? 0.0f : fw[t * TOPK + r] * sc;
+                    }
+                }
+                st_->at_layer(s, seg_T_, TOPK, feed_ids, st_pred_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
+                              predL2_.ptr ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
+                int32_t lw[MAXT * TOPK];
+                std::memcpy(lw, fw, (size_t) ne * sizeof(int32_t));
+                int32_t uniq[MAXT * TOPK];
+                int nu = 0;
+                for (int i = 0; i < ne; ++i) {
+                    const int32_t e = feed_ids[i];
+                    if (e < 0) continue;
+                    bool seen = false;
+                    for (int u = 0; u < nu; ++u) if (uniq[u] == e) { seen = true; break; }
+                    if (!seen) uniq[nu++] = e;
+                }
+                std::sort(uniq, uniq + nu);
+                const int pm_maxe = kqp_metal_on_ ? 640 : 128;
+                const int pm_gstart = P_GEXP + pm_maxe, pm_etok = pm_gstart + pm_maxe + 4,
+                          pm_ew = pm_etok + pm_maxe, pm_tokent = pm_ew + pm_maxe;
+                int32_t* ph = plan_.as<int32_t>();
+                int oe = 0;
+                for (int gi = 0; gi < nu; ++gi) {
+                    const int32_t e = uniq[gi];
+                    ph[P_GEXP + gi] = e;
+                    ph[pm_gstart + gi] = oe;
+                    for (int i = 0; i < ne; ++i) {
+                        if (feed_ids[i] == e) {
+                            ph[pm_etok + oe] = i / TOPK;
+                            ph[pm_ew + oe] = lw[i];
+                            ph[pm_tokent + i] = oe;
+                            ++oe;
+                        }
+                    }
+                }
+                for (int i = 0; i < ne; ++i) if (skipped[i]) ph[pm_tokent + i] = MAXT * TOPK;
+                ph[pm_gstart + nu] = oe;
+                ph[P_NG] = nu;
+                ph[P_IGU + 1] = nu;
+                ph[P_IDN + 1] = nu;
+                return;
+            }
+        }
         st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                       predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
     }
@@ -1314,7 +1431,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
     al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); plan_miss_ = A(4 * P_INTS); smap_miss_ = A(4 * 512); h_ = A(4 * MAXT * TOPK * NFF);
-    ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
+    ye_ = A(4 * (MAXT * TOPK + 1) * N);
+    std::memset(ye_.as<float>() + (size_t) MAXT * TOPK * N, 0, (size_t) N * sizeof(float));
+    gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
     iqr_ = A(4 * MAXT * G_IQR); ikr_ = A(4 * MAXT * G_ID); qcur_ = A(4 * MAXT * G_QOUT); qidx_ = A(4 * MAXT * G_IH * G_ID);
     scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * G_BUD);
@@ -2611,9 +2730,9 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             waits_->push_back((int) ds.size());
             cuts_->push_back((int) ds.size());
             cut_l_->push_back(l * 2 + 1);
-            const std::string gun = std::string("moe_gu_") + std::to_string(tg_.type) + "_" + std::to_string(gl) +
-                                    "_" + std::to_string(gr) + "_" + std::to_string(gs);
-            const std::string dnn = std::string("moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
+            const std::string gun = std::string(m16 ? "moe_gu16_" : "moe_gu_") + std::to_string(tg_.type) + "_" +
+                                    std::to_string(gl) + "_" + std::to_string(gr) + "_" + std::to_string(gs);
+            const std::string dnn = std::string(m16 ? "moe_down16_" : "moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
                                     std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
             const mtl::Buffer& EW = st_->chunk(0);
             const bool ct = metal_ctab();
@@ -2624,9 +2743,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                 g.p = P(lib_, gun, ac, gun + ak);
                 g.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tg_.type)), mtl::Arg::B(h_),
                           mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
+                if (m16) {
+                    g.args[1] = mtl::Arg::B(XF_.b, XF_.x16_bytes() + (tg_.type == ref::Q2_0 ? (size_t) 2 * MAXT * N : 0));
+                    g.args.push_back(mtl::Arg::B(h16_));
+                }
                 for (int c = -1; c < 3; ++c)
                     g.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
-                                           : mtl::Arg::B(st_->chunk(c + 1)));
+                                           : mtl::Arg::B(st_->table()));
                 g.tg[0] = 32 * gs;
                 g.indirect = &pbuf;
                 g.ind_off = P_IGU * 4;
@@ -2635,10 +2758,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             auto make_dn = [&](const mtl::Buffer& pbuf, bool is_miss) {
                 mtl::Dispatch dd;
                 dd.p = P(lib_, dnn, ac, dnn + ak);
-                dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(h_)};
+                dd.args = m16
+                    ? std::vector<mtl::Arg>{mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a)}
+                    : std::vector<mtl::Arg>{mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(h_)};
                 for (int c = -1; c < 3; ++c)
                     dd.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
-                                           : mtl::Arg::B(st_->chunk(c + 1)));
+                                           : mtl::Arg::B(st_->table()));
                 dd.tg[0] = 32 * ds_;
                 dd.indirect = &pbuf;
                 dd.ind_off = P_IDN * 4;
@@ -2932,11 +3057,13 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
     f16_enc_ = metal_f16() && head && !rows_;   // decode head windows only; stream MoE kernels keep their FP32 path
-    static const bool split_env = [] {
+    static const int split_env = [] {
         const char* e = std::getenv("STRATA_METAL_MOE_SPLIT");
-        return !(e && std::string(e) == "0");
+        if (!e || !*e) return -1;
+        return std::atoi(e) != 0 ? 1 : 0;
     }();
-    const bool use_split = stream_ && split_env && !kqp_metal_on_ && !sx_on_ && !lp_ && !had_on_;
+    const bool use_split = stream_ && !sx_on_ && !lp_ && !had_on_ &&
+                           ((split_env == 1 && Tn < 8) || (split_env < 0 && !kqp_metal_on_));
     cw.split_moe = use_split;
     build_split_moe_ = use_split;
     cuts_ = stream_ ? &cw.cuts : nullptr;
