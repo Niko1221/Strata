@@ -5755,11 +5755,14 @@ int main(int argc, char** argv) {
         strata::spec::SuffixDrafter::set_sam_default(metal_sfx);
     }
 #elif defined(STRATA_RTX30_CUDA)
+    // STRATA_RTX30_Q4 is read once per process, and apply_nv_defaults() below writes its default: asked here only when the
+    // user set it (asking first left the mode off while the start line listed it as on)
+    const bool rtx30_user_set = std::getenv("STRATA_RTX30_Q4") != nullptr || std::getenv("STRATA_RTX30_Q4_EXACT") != nullptr;
     strata::spec::SuffixDrafter::set_v2_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX", true) || strata::core::kqp_amd_active() ||
-                                                 strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SUFFIX", true));   // REVIEW-NV M3: the released suffix index unless R9700 / KQP-AMD / RTX30 or the main card takes the #8211 defaults (below)
+                                                 (rtx30_user_set && strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SUFFIX", true)));   // REVIEW-NV M3: the released suffix index unless R9700 / KQP-AMD / RTX30 or the main card takes the #8211 defaults (below)
     strata::spec::SuffixDrafter::set_v3_default(false);
     strata::spec::SuffixDrafter::set_sam_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM", true) || strata::core::kqp_amd_active() ||
-                                                 strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SAM", true));     // 128K Incremental SAM (off unless STRATA_R9700_Q4=1, STRATA_KQP_R9700/STRIX or STRATA_RTX30_Q4=1 fast)
+                                                 (rtx30_user_set && strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SAM", true)));     // 128K Incremental SAM (off unless STRATA_R9700_Q4=1, STRATA_KQP_R9700/STRIX or STRATA_RTX30_Q4=1 fast)
 #else  // not STRATA_RTX30_CUDA: the base text
     strata::spec::SuffixDrafter::set_v2_default(strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX", true) || strata::core::kqp_amd_active());   // REVIEW-NV M3: the released suffix index unless R9700/KQP-AMD or the main card takes the #8211 defaults (below)
     strata::spec::SuffixDrafter::set_v3_default(false);

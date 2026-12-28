@@ -6,7 +6,8 @@
 //
 // Everything gated on STRATA_RTX30_Q4 is OFF by default so all other cards and default runs execute the unchanged
 // stock path with zero overhead:
-//   STRATA_RTX30_Q4 unset / 0       off: stock path (zero behavior change, zero stderr output)
+//   STRATA_RTX30_Q4 unset / 0       off: stock path (zero behavior change, zero stderr output).  Unset on a card of 20 GiB
+//                                   or more: apply_nv_defaults() asks for the exact mode
 //   STRATA_RTX30_Q4=1               fast mode on validated sm_86 CUDA GPUs (opt-in; lossy/fast paths allowed)
 //   STRATA_RTX30_Q4=1 +
 //     STRATA_RTX30_Q4_EXACT=1       exact mode on validated sm_86 CUDA GPUs (greedy temp=0 bit-identical to stock)

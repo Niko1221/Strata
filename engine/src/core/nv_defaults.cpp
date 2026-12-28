@@ -175,6 +175,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             // Scoped to >= 20 GiB Ampere/Ada (sm_120 Blackwell stays on native BW_DEEP_SPEC linear DFlash2).
             if (main_vram_bytes >= (20ull << 30)) t.push_back({"STRATA_DF2_TREE16_CAL", "1"});
 #endif
+#ifdef STRATA_RTX30_CUDA
+            // STRATA_RTX30_Q4's exact mode: the same text, 3% to 6% more tokens/s on an RTX 3090.  Not measured below 20 GiB.
+            // A STRATA_RTX30_Q4 of the user wins: 0 is off, 1 is the fast mode.
+            if (main_vram_bytes >= (20ull << 30) && std::getenv("STRATA_RTX30_Q4") == nullptr) t.push_back({"STRATA_RTX30_Q4_EXACT", "1"});
+#endif
         }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
 #ifdef STRATA_RTX30_CUDA
