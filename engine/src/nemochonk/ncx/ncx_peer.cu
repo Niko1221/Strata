@@ -292,17 +292,25 @@ PeerExperts::~PeerExperts() {
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
     cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
     cudaFree(xs1_.aq); cudaFree(xs1_.as);
-    for (int i = 0; i < kPipeSlots; ++i) if (ev_out_[i]) cudaEventDestroy(ev_out_[i]);
+#if defined(STRATA_USE_HIP)
+    for (int i = 0; i < kPipeSlots; ++i) {
+        if (ev_out_[i]) cudaEventDestroy(ev_out_[i]);
+        if (ev_in_[i]) cudaEventDestroy(ev_in_[i]);
+        if (ev_yp_[i]) cudaEventDestroy(ev_yp_[i]);
+        if (ev_merge_[i]) cudaEventDestroy(ev_merge_[i]);
+        if (ev_rd_[i]) cudaEventDestroy(ev_rd_[i]);
+    }
+#else
+    cudaEventDestroy(ev_out_);
+#endif
     cudaStreamDestroy(s1_);
     cudaSetDevice(dev0_);
     cudaFree(d_sec0_); cudaFree(d_tab0_); cudaFree(d_own1_); cudaFree(d_yp0_);
     if (h_disp_) cudaFreeHost(h_disp_);
     if (h_ret_) cudaFreeHost(h_ret_);
-    for (int i = 0; i < kPipeSlots; ++i) {
-        if (ev_in_[i]) cudaEventDestroy(ev_in_[i]);
-        if (ev_yp_[i]) cudaEventDestroy(ev_yp_[i]);
-        if (ev_merge_[i]) cudaEventDestroy(ev_merge_[i]);
-    }
+#if !defined(STRATA_USE_HIP)
+    cudaEventDestroy(ev_in_); cudaEventDestroy(ev_yp_); cudaEventDestroy(ev_merge_);
+#endif
     cudaStreamDestroy(s0c_);
 }
 
@@ -336,7 +344,11 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     PCK(cudaSetDevice(dev1));
     PCK(cudaFree(0));
     PCK(cudaStreamCreateWithFlags(&s1_, cudaStreamNonBlocking));
+#if defined(STRATA_USE_HIP)
     for (int i = 0; i < kPipeSlots; ++i) PCK(cudaEventCreateWithFlags(&ev_out_[i], cudaEventDisableTiming));
+#else
+    PCK(cudaEventCreateWithFlags(&ev_out_, cudaEventDisableTiming));
+#endif
     PCK(cudaMalloc(&d_e8p1_, 2048));
     PCK(cudaMemcpy(d_e8p1_, pack.e8p, 2048, cudaMemcpyHostToDevice));
     PCK(cudaMalloc(&d_ids1_, sz_ids_));
@@ -352,11 +364,20 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
     // ---- primary ----
     PCK(cudaSetDevice(dev0));
     PCK(cudaStreamCreateWithFlags(&s0c_, cudaStreamNonBlocking));
+#if defined(STRATA_USE_HIP)
+    pipe_seq_ = 0;
+    cur_slot_ = 0;
     for (int i = 0; i < kPipeSlots; ++i) {
         PCK(cudaEventCreateWithFlags(&ev_in_[i], cudaEventDisableTiming));
         PCK(cudaEventCreateWithFlags(&ev_yp_[i], cudaEventDisableTiming));
         PCK(cudaEventCreateWithFlags(&ev_merge_[i], cudaEventDisableTiming));
+        PCK(cudaEventCreateWithFlags(&ev_rd_[i], cudaEventDisableTiming));
     }
+#else
+    PCK(cudaEventCreateWithFlags(&ev_in_, cudaEventDisableTiming));
+    PCK(cudaEventCreateWithFlags(&ev_yp_, cudaEventDisableTiming));
+    PCK(cudaEventCreateWithFlags(&ev_merge_, cudaEventDisableTiming));
+#endif
     PCK(cudaMalloc(&d_yp0_, sz_y_));
     if (!p2p_) {
         PCK(cudaHostAlloc((void**)&h_disp_, sz_ids_ + sz_lat_, cudaHostAllocPortable));
@@ -552,17 +573,17 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
 
 void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, cudaStream_t st0) {
     const size_t nid = (size_t)T * 10 * 4, nlat = (size_t)T * 768 * 2, ny = (size_t)T * 10 * 768 * 4;
-#if !defined(STRATA_USE_HIP)
-    if (use_direct(T)) {
-        Mailbox* mb0 = nullptr;
-        PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
-        k_pm_send<<<1, 256, 0, st0>>>(mb0, d_c0_, d_ids0, (const uint16_t*)d_lat0, T);
-        if (timing_) { if (!tev_[0][slot]) { cudaEventCreate(&tev_[0][slot]); cudaEventCreate(&tev_[1][slot]); } cudaEventRecord(tev_[0][slot], st0); }
-        return;
-    }
-#endif
+#if defined(STRATA_USE_HIP)
     const bool has_prev = pipe_seq_ > 0;
-    if (has_prev && (pipe_seq_ % kPipeSlots) == 0) PCK_FATAL(cudaStreamSynchronize(st0));
+    if (has_prev && (pipe_seq_ % kPipeSlots) == 0) {
+        // Reusing a ring slot can happen while earlier cross-device event waits are still
+        // queued. 44-layer models make a full pass every few tokens, so this full drain is
+        // rare and keeps HIP event re-recording strictly ordered.
+        PCK_FATAL(cudaSetDevice(dev1_));
+        PCK_FATAL(cudaStreamSynchronize(s1_));
+        PCK_FATAL(cudaSetDevice(dev0_));
+        PCK_FATAL(cudaStreamSynchronize(st0));
+    }
     const int cur = (int)(pipe_seq_ % kPipeSlots);
     const int prev = (cur + kPipeSlots - 1) % kPipeSlots;
     cur_slot_ = cur;
@@ -583,6 +604,9 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
         PCK_FATAL(cudaMemcpyAsync(d_ids1_, h_disp_, nid, cudaMemcpyHostToDevice, s1_));
         PCK_FATAL(cudaMemcpyAsync(d_lat1_, h_disp_ + sz_ids_, nlat, cudaMemcpyHostToDevice, s1_));
     }
+    // finish() puts this wait on the primary stream before the next layer overwrites the
+    // shared ids/latent (and, in the staged path, before h_disp_ is reused).
+    PCK_FATAL(cudaEventRecord(ev_rd_[cur], s1_));
     launch_expert_prep(d_lat1_, T, xs1_, s1_);
     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
@@ -604,6 +628,53 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const __nv_bf
         PCK_FATAL(cudaMemcpyAsync(d_yp0_, h_ret_, ny, cudaMemcpyHostToDevice, s0c_));
         PCK_FATAL(cudaEventRecord(ev_yp_[cur], s0c_));
     }
+#else
+    if (use_direct(T)) {
+        Mailbox* mb0 = nullptr;
+        PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
+        k_pm_send<<<1, 256, 0, st0>>>(mb0, d_c0_, d_ids0, (const uint16_t*)d_lat0, T);
+        if (timing_) { if (!tev_[0][slot]) { cudaEventCreate(&tev_[0][slot]); cudaEventCreate(&tev_[1][slot]); } cudaEventRecord(tev_[0][slot], st0); }
+        return;
+    }
+    // dev0: hand the inputs over
+    if (!p2p_) {
+        PCK_FATAL(cudaMemcpyAsync(h_disp_, d_ids0, nid, cudaMemcpyDeviceToHost, st0));
+        PCK_FATAL(cudaMemcpyAsync(h_disp_ + sz_ids_, d_lat0, nlat, cudaMemcpyDeviceToHost, st0));
+    }
+    PCK_FATAL(cudaEventRecord(ev_in_, st0));
+    // dev1: wait, receive, compute the pairs it owns, send the rows back
+    PCK_FATAL(cudaSetDevice(dev1_));
+    PCK_FATAL(cudaStreamWaitEvent(s1_, ev_in_, 0));
+    if (merge_recorded_) PCK_FATAL(cudaStreamWaitEvent(s1_, ev_merge_, 0));  // the landing buffers of the previous layer are consumed
+    if (p2p_) {
+        PCK_FATAL(cudaMemcpyPeerAsync(d_ids1_, dev1_, d_ids0, dev0_, nid, s1_));
+        PCK_FATAL(cudaMemcpyPeerAsync(d_lat1_, dev1_, d_lat0, dev0_, nlat, s1_));
+    } else {
+        PCK_FATAL(cudaMemcpyAsync(d_ids1_, h_disp_, nid, cudaMemcpyHostToDevice, s1_));
+        PCK_FATAL(cudaMemcpyAsync(d_lat1_, h_disp_ + sz_ids_, nlat, cudaMemcpyHostToDevice, s1_));
+    }
+    launch_expert_prep(d_lat1_, T, xs1_, s1_);
+    if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
+    { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+      set_expert_rows(T);
+      launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+      g_probe = pr_; }
+    if (timing_) cudaEventRecord(tev1_[1][slot], s1_);
+    if (p2p_) {
+        PCK_FATAL(cudaMemcpyPeerAsync(d_yp0_, dev0_, xs1_.y, dev1_, ny, s1_));
+    } else {
+        if (merge_recorded_) PCK_FATAL(cudaStreamWaitEvent(s1_, ev_yp_, 0));  // h_ret_ of the previous layer has been uploaded
+        PCK_FATAL(cudaMemcpyAsync(h_ret_, xs1_.y, ny, cudaMemcpyDeviceToHost, s1_));
+    }
+    PCK_FATAL(cudaEventRecord(ev_out_, s1_));
+    PCK_FATAL(cudaSetDevice(dev0_));
+    if (!p2p_) {  // dev0 copy stream: upload the rows as soon as the peer has sent them
+        if (merge_recorded_) PCK_FATAL(cudaStreamWaitEvent(s0c_, ev_merge_, 0));
+        PCK_FATAL(cudaStreamWaitEvent(s0c_, ev_out_, 0));
+        PCK_FATAL(cudaMemcpyAsync(d_yp0_, h_ret_, ny, cudaMemcpyHostToDevice, s0c_));
+        PCK_FATAL(cudaEventRecord(ev_yp_, s0c_));
+    }
+#endif
 }
 
 void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_bfloat16* d_lat0, float clamp, const uint8_t* d_e8p0,
@@ -615,7 +686,14 @@ void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_b
 
 void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_wts0, const ExpertScratch& xs0, __nv_bfloat16* d_z_out,
                          cudaStream_t st0) {
-#if !defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP)
+    const int cur = cur_slot_;
+    PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_[cur] : ev_yp_[cur], 0));
+    PCK_FATAL(cudaStreamWaitEvent(st0, ev_rd_[cur], 0));
+    k_combine_peer<<<T, 256, 0, st0>>>(xs0.y, d_yp0_, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
+    PCK_FATAL(cudaEventRecord(ev_merge_[cur], st0));
+    ++pipe_seq_;
+#else
     if (use_direct(T)) {
         Mailbox* mb0 = nullptr;
         PCK_FATAL(cudaHostGetDevicePointer((void**)&mb0, mb_, 0));
@@ -624,12 +702,11 @@ void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_
         if (timing_ && tev_[1][slot]) cudaEventRecord(tev_[1][slot], st0);
         return;
     }
-#endif
-    const int cur = cur_slot_;
-    PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_[cur] : ev_yp_[cur], 0));
+    PCK_FATAL(cudaStreamWaitEvent(st0, p2p_ ? ev_out_ : ev_yp_, 0));
     k_combine_peer<<<T, 256, 0, st0>>>(xs0.y, d_yp0_, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
-    PCK_FATAL(cudaEventRecord(ev_merge_[cur], st0));
-    ++pipe_seq_;
+    PCK_FATAL(cudaEventRecord(ev_merge_, st0));
+    merge_recorded_ = true;
+#endif
 }
 
 }  // namespace ncx

@@ -111,13 +111,20 @@ private:
     // staging (no P2P)
     uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
     float* h_ret_ = nullptr;     // [T*10, 768]
-    // Ring of per-call events: a layer's events must not be re-recorded while an earlier
-    // layer's cross-device waits are still pending. 256 slots covers many queued layers.
+#if defined(STRATA_USE_HIP)
+    // HIP host-staged transport ring. HIP event re-recording cannot be assumed to snapshot
+    // an outstanding cross-device wait the way the CUDA path is written against. The input
+    // event makes the next layer's shared id/latent writes wait until the peer has consumed
+    // the current layer's inputs.
     static constexpr int kPipeSlots = 256;
     cudaEvent_t ev_in_[kPipeSlots] = {}, ev_out_[kPipeSlots] = {};
-    cudaEvent_t ev_yp_[kPipeSlots] = {}, ev_merge_[kPipeSlots] = {};
+    cudaEvent_t ev_yp_[kPipeSlots] = {}, ev_merge_[kPipeSlots] = {}, ev_rd_[kPipeSlots] = {};
     unsigned long long pipe_seq_ = 0;
     int cur_slot_ = 0;
+#else
+    cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
+    bool merge_recorded_ = false;
+#endif
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
 };
