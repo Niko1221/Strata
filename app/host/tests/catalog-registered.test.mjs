@@ -28,7 +28,7 @@ test('each language has a complete catalog, loaded lazily in the same order', ()
     for (const family of families) assert.ok(files.includes(family + '-' + lang + '.json'), family + '-' + lang);
     const file = 'catalog-' + lang;
     assert.ok(loader.includes("import('./" + file + "')"), file + ' is lazy');
-    const actual = readFileSync(new URL(file + '.ts', lib), 'utf8');
+    const actual = readFileSync(new URL(file + '.ts', lib), 'utf8').replaceAll('\r\n', '\n');
     assert.equal(actual, catalogSource(lang), 'Regenerate with node scripts/catalogs.mjs');
   }
 });

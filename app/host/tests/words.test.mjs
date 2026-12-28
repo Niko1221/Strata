@@ -53,7 +53,7 @@ test('sentences the host joins are each translated; a text of somebody else stay
 });
 
 test('a turn that ended because the model went silent says why in the person\'s language', async () => {
-  const code = readFileSync(join(root, 'server/agent/agent-bridge.mjs'), 'utf8'), said = [...code.matchAll(/turn\.stallNote = ([^\n]+);\n/g)].map(m => new Function('mins', 'turn', `return ${m[1]}`));
+  const code = readFileSync(join(root, 'server/agent/agent-bridge.mjs'), 'utf8').replaceAll('\r\n', '\n'), said = [...code.matchAll(/turn\.stallNote = ([^\n]+);\n/g)].map(m => new Function('mins', 'turn', `return ${m[1]}`));
   assert.equal(said.length, 2);
   await inEvery(l => {
     for (const note of said) for (const mins of [1, 3]) for (const turn of [{}, { goalRun: true }, { goalRun: true, goalCall: {} }]) { const text = note(mins, turn), words = tr(text); assert.notEqual(words, text, `${l}: ${text}`); assert.doesNotMatch(words, /\b(?:the|ended|kept|goes|again|could|paused)\b/, `${l}: ${words}`); if (/3/.test(text)) assert.match(words, /3/); }

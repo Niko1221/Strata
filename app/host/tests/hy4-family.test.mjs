@@ -137,7 +137,7 @@ test('Hy4-Flash profile uses Off/High/Max efforts (max -> max) while Qwen keeps 
 
 test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and UI edge controls', async () => {
   const { readFileSync } = await import('node:fs');
-  const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
+  const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const nc = read('../server/native-control.mjs');
   const bridge = read('../server/agent/agent-bridge.mjs');
   const composer = read('../src/components/ComposerControls.tsx');

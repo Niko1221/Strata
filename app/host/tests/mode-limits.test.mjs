@@ -151,7 +151,7 @@ test('a request cannot start a chat in the mode "unattended": it is Manual, like
   }
 
   // The reply without the agent needs a real browser: here only the text of the program says that it gets the same word.
-  assert.match(readFileSync(join(HOST, 'server/index.mjs'), 'utf8'), /runVisualBrowserTurn\(\{[^]{0,900}?\n\s+mode: body\.mode,\n/);
+  assert.match(readFileSync(join(HOST, 'server/index.mjs'), 'utf8').replaceAll('\r\n', '\n'), /runVisualBrowserTurn\(\{[^]{0,900}?\n\s+mode: body\.mode,\n/);
 
   // An idle chat (m-9 is in Bypass) is being set to Plan, which takes a moment here: a message waits for that, and Stop still stops it.
   const change = (sessionId, mode, n) => post('/api/chat/mode', { sessionId, mode, n }).then(async r => [r.status, await r.json()]);
