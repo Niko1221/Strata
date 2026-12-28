@@ -268,5 +268,9 @@
  "apprev910": "Lancer les 4 tests",
  "apprev911": "Créer la carte",
  "apprev912": "Charges mesurées",
- "apprev913": "4 passes séquentielles · réflexion désactivée"
+ "apprev913": "4 passes séquentielles · réflexion désactivée",
+ "apprev914": "Le moteur de ce modèle n'est pas encore installé. Strata l'installera automatiquement lors de l'ajout, ou vous pourrez l'installer plus tard dans Mes modèles.",
+ "apprev915": "Modèle ajouté",
+ "apprev916": "Ouvrir dans Mes modèles",
+ "apprev917": "Son moteur sera téléchargé automatiquement s'il est disponible, ou vous pourrez l'installer depuis Mes modèles avant le chargement."
 }

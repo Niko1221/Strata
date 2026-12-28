@@ -8,6 +8,7 @@ import { DownloadGuard, LoadAfterChoice } from './DownloadConfirmation';
 import { gpuUnavailable, modelUnavailable } from '../lib/model-pick';
 import { backendReason } from '../../server/model-support.mjs';
 import { nativeAction, nativeState, useNative, type NativeJob, type NativeState } from '../lib/native';
+import { engineMissing } from './EngineWarning';
 import { QWEN4_FAMILY, qwen4KvPick } from '../lib/qwen4';
 import { Btn, Dialog, Icon } from './ui';
 
@@ -168,6 +169,7 @@ export function useModelImport<T extends { path: string }>(
         {(copy || relink || approval.amount > 0) && !!approval.names?.length && <details><summary>{tr('Files')}</summary>
             {approval.names.map(name => <p className="model-confirm-folder" key={name}>{name}</p>)}</details>}
         <p>{approval.amount ? tr('{0} left to download', [approval.amount < 0.01 ? fileSize(approval.amount * 1e9 / 1024) : gb(approval.amount, 2)]) : tr('Already on this computer')}</p>
+        {!copy && !relink && engineMissing(native, approval.args.family) && <div className="import-engine-note"><Icon name="engine" size={15}/><span>{tr("Its engine will be downloaded automatically if available, or you can install it from My models before loading.")}</span></div>}
         {!relink && approval.storage.required !== undefined && <p>{tr('Storage needed')} · {gb(approval.storage.required, 2)}</p>}
         {approval.storage.folder && <p className="model-confirm-folder">{tr('Model files')} · <bdi>{approval.storage.folder}</bdi></p>}
         {!copy && !relink && <LoadAfterChoice value={approval.loadAfter} disabled={busy} onChange={loadAfter => setApproval({...approval, loadAfter})}/>}

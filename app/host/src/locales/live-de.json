@@ -268,5 +268,9 @@
  "apprev910": "4-Stufen-Test starten",
  "apprev911": "Teilen-Karte erstellen",
  "apprev912": "Gemessene Workloads",
- "apprev913": "4 Durchläufe nacheinander · Denken aus"
+ "apprev913": "4 Durchläufe nacheinander · Denken aus",
+ "apprev914": "Die Engine für dieses Modell ist noch nicht installiert. Strata installiert sie beim Hinzufügen automatisch, oder du kannst sie später unter Meine Modelle installieren.",
+ "apprev915": "Modell hinzugefügt",
+ "apprev916": "In Meine Modelle öffnen",
+ "apprev917": "Die zugehörige Engine wird automatisch heruntergeladen, falls verfügbar, oder du installierst sie vor dem Laden unter Meine Modelle."
 }

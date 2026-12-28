@@ -3,10 +3,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Btn, ErrorNotice, Icon } from './ui';
 import { api } from '../lib/client';
 import { getState } from '../lib/store';
-import { parseLocation } from '../lib/router';
+import { navigate, parseLocation } from '../lib/router';
 import { nativeCatalogModels } from '../lib/native-catalog';
 import { captureChatOwner, rememberChatDownload } from '../lib/chat-model-work';
 import { useModelImport } from './ModelImportCheck';
+import { engineMissing } from './EngineWarning';
 import { isQwen4GgufBuild, QWEN4_FAMILY as QWEN4 } from '../lib/qwen4';
 import { NativeProgress } from './NativeProgress';
 import { DownloadRow } from './DownloadsPanel';
@@ -80,6 +81,7 @@ export function UseModelFiles({ onCustom, initialPath = '' }: { onCustom: (path:
     const verifying = verify?.state === 'running';
     const busy = !!pending || !!running || downloading;
     const unavailable = scan?.use && reason(scan.use);
+    const needsEngine = !!build && engineMissing(native, build.family);
     async function startVerify() {
         if (!scan || busy || verifying) return;
         const request = ++generation.current;
@@ -163,6 +165,7 @@ export function UseModelFiles({ onCustom, initialPath = '' }: { onCustom: (path:
             {scan.problems.map(p => <p className="small muted" key={p}>{p}</p>)}
             {(downloading || unresolved) && item ? <ul className="dl-rows"><DownloadRow item={item} onAction={downloadAction} stale={downloads.status === 'error'} command={downloads.commands.get(item.id)}/></ul> : null}
             {verifying ? <p className="small" role="status">{tr("Verifying {0} {1}%", [verify?.name ?? '', verify?.percent ?? 0])}</p> : null}
+            {build.can_start && scan.use && !ownTier && needsEngine ? <div className="import-engine-note" role="status"><Icon name="engine" size={16}/><span>{tr("This model's engine isn't installed yet. Strata will install it automatically when adding the model, or you can install it later from My models.")}</span></div> : null}
             {unavailable && !ownTier && <p className="small" role="status">{tr(unavailable)}</p>}
             <div className="native-model-actions">
                 {build.can_start && scan.use && !ownTier && !extras ? <Btn variant="primary" icon="models" disabled={busy || verifying || !!unavailable} onClick={start}>{tr("Review files")}</Btn> : null}
@@ -180,7 +183,19 @@ export function UseModelFiles({ onCustom, initialPath = '' }: { onCustom: (path:
             {scan.writes_nothing ? <p className="small muted">{tr("Your files are not changed.")}</p> : null}
             {(scan.files.some(f => f.role === 'model') || /\.(gguf|strata)$/i.test(scan.path)) ? <div className="native-model-actions"><Btn disabled={busy} onClick={() => onCustom(scan.path)}>{tr("Use as my own build…")}</Btn></div> : null}
         </section> : null}
-        {running ? <NativeProgress job={running}/> : job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} detail={job.details}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null}
+        {running ? <NativeProgress job={running}/> : job?.state === 'error' ? <div className="stack">
+            <ErrorNotice message={job.error ?? job.summary} detail={job.details}/>
+            {needsEngine && <div className="native-model-actions"><Btn size="sm" icon="engine" onClick={() => navigate('models', undefined, { view: 'engines' })}>{tr("Engines")}</Btn></div>}
+        </div> : job?.state === 'done' ? <section className="st-card import-done-card" role="status">
+            <div className="import-done-card__copy">
+                <span className="import-done-card__icon"><Icon name="check" size={18}/></span>
+                <div>
+                    <strong>{build?.title ?? tr("Model added")}</strong>
+                    <p className="small muted">{tr(job.summary)}</p>
+                </div>
+            </div>
+            <Btn variant="primary" icon="models" onClick={() => navigate('models')}>{tr("Open in My models")}</Btn>
+        </section> : null}
         {confirmation}
     </div>;
 }

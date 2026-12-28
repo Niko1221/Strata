@@ -11462,25 +11462,32 @@ def shape_engine_fetch(a, *, backend: str | None = None):
     shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
     name = shape_engine.shown(shape, title)                          # what a person reads: the model's title (shape_engine.USE_TITLE)
     from strata_cli import update_cmd
-    source = update_cmd._feed_source(argparse.Namespace(feed=getattr(a, "feed", None)), EC.components_dir())
-    # #9625/#9627: use the hardware Setup selected, retaining an explicit STRATA_ENGINE_BACKEND override.
-    env = dict(os.environ)
-    if backend and not env.get(EC.ENV_BACKEND):
-        env[EC.ENV_BACKEND] = backend
-    chosen = getattr(a, "gpu", None)
-    if chosen is not None and str(chosen).strip().isdigit():
-        # `--gpu N` names the card the model runs on: on a PC with AMD cards of different families the engine package is the one for THAT card.
-        env["HIP_VISIBLE_DEVICES"] = str(int(chosen))
-    hardware = updater.detect_hardware(environ=env)
+    allow_missing = os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1" or (CONTROL and bool(getattr(a, "gguf_dir", None)))
     lines: list[str] = []                                            # #7119: what ensure said; the last one is why it stopped
 
     def emit(m):
         lines.append(str(m))
         say("  " + m)
 
-    exe = shape_engine.ensure(shape, source, hardware=hardware, emit=emit, title=title)
+    try:
+        source = update_cmd._feed_source(argparse.Namespace(feed=getattr(a, "feed", None)), EC.components_dir())
+        # #9625/#9627: use the hardware Setup selected, retaining an explicit STRATA_ENGINE_BACKEND override.
+        env = dict(os.environ)
+        if backend and not env.get(EC.ENV_BACKEND):
+            env[EC.ENV_BACKEND] = backend
+        chosen = getattr(a, "gpu", None)
+        if chosen is not None and str(chosen).strip().isdigit():
+            # `--gpu N` names the card the model runs on: on a PC with AMD cards of different families the engine package is the one for THAT card.
+            env["HIP_VISIBLE_DEVICES"] = str(int(chosen))
+        hardware = updater.detect_hardware(environ=env)
+        exe = shape_engine.ensure(shape, source, hardware=hardware, emit=emit, title=title)
+    except Exception as exc:                                         # noqa: BLE001 - importing verified local files should never fail just because the engine feed is unavailable
+        if not allow_missing:
+            raise
+        warn(f"{shape_engine.WORDS['setup_skip'].format(model=name)} ({exc})")
+        return None
     if exe is None:
-        if os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1":
+        if allow_missing:
             warn(shape_engine.WORDS["setup_skip"].format(model=name))
             return None
         why = (lines[-1].strip() if lines else "").rstrip()

@@ -268,5 +268,9 @@
  "apprev910": "Run 4-stage suite",
  "apprev911": "Build share card",
  "apprev912": "Measured workloads",
- "apprev913": "4 sequential passes · thinking off"
+ "apprev913": "4 sequential passes · thinking off",
+ "apprev914": "This model's engine isn't installed yet. Strata will install it automatically when adding the model, or you can install it later from My models.",
+ "apprev915": "Model added",
+ "apprev916": "Open in My models",
+ "apprev917": "Its engine will be downloaded automatically if available, or you can install it from My models before loading."
 }

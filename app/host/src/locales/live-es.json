@@ -268,5 +268,9 @@
  "apprev910": "Ejecutar 4 pruebas",
  "apprev911": "Crear tarjeta compartible",
  "apprev912": "Cargas medidas",
- "apprev913": "4 pasadas secuenciales · sin razonamiento"
+ "apprev913": "4 pasadas secuenciales · sin razonamiento",
+ "apprev914": "El motor de este modelo aún no está instalado. Strata lo instalará automáticamente al añadir el modelo, o puedes instalarlo después desde Mis modelos.",
+ "apprev915": "Modelo añadido",
+ "apprev916": "Abrir en Mis modelos",
+ "apprev917": "Su motor se descargará automáticamente si está disponible, o puedes instalarlo desde Mis modelos antes de cargarlo."
 }

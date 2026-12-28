@@ -268,5 +268,9 @@
  "apprev910": "Executar 4 testes",
  "apprev911": "Gerar cartão",
  "apprev912": "Cargas medidas",
- "apprev913": "4 etapas em sequência · pensamento desativado"
+ "apprev913": "4 etapas em sequência · pensamento desativado",
+ "apprev914": "O motor deste modelo ainda não está instalado. O Strata instalará automaticamente ao adicionar o modelo, ou você pode instalar depois em Meus modelos.",
+ "apprev915": "Modelo adicionado",
+ "apprev916": "Abrir em Meus modelos",
+ "apprev917": "O motor será baixado automaticamente se estiver disponível, ou você pode instalá-lo em Meus modelos antes de carregar."
 }
