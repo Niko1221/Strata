@@ -26,23 +26,41 @@ const reading = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n
 export function nativeActivity(instance: NativeInstance) {
   const { status, metrics } = instance;
   const live = metrics?.live;
+  const slots = Array.isArray(live?.slots) ? live.slots : [];
+  const readingSlot = slots.find((s: Record<string, unknown> | null) => s?.state === 'reading');
   const phaseName = instance.phase || live?.state;
   const transitioning = status === 'loading' || status === 'unloading';
   const phase: Phase = transitioning ? 'loading'
     : status === 'error' ? 'error'
     : phaseName === 'queued' ? 'idle'
+    : phaseName === 'reading' || (phaseName !== 'unavailable' && !!readingSlot && phaseName !== 'generating' && phaseName !== 'thinking') ? 'reading'
     : phaseName === 'idle' && reading(live?.running) > 0 ? 'generating'
     : Object.hasOwn(phaseLabel, phaseName) ? phaseName : 'error';
   const inactive = transitioning || phase === 'error';
   const busy = phase === 'reading' || phase === 'thinking' || phase === 'generating';
   const unavailable = status === 'ready' && !metrics;
   const running = live?.running != null ? reading(live.running) : busy ? 1 : live ? 0 : NaN;
+  const rawPromptTps = inactive ? NaN : reading(live?.prefill_tok_s_mean);
+  let promptTps = rawPromptTps;
+  if (!inactive && Number.isNaN(promptTps) && phase === 'reading') {
+    const readDone = reading(live?.prompt_read ?? readingSlot?.prompt_read);
+    const elapsedS = reading(live?.elapsed_s);
+    const reused = reading(live?.reused);
+    if (readDone > 0 && elapsedS >= 0.3) {
+      const fresh = !Number.isNaN(reused) && reused < readDone ? readDone - reused : readDone;
+      if (fresh > 0) promptTps = Math.round((fresh / elapsedS) * 10) / 10;
+    }
+  }
+  const queued = unavailable ? NaN : inactive ? 0
+    : live?.queued != null || live?.waiting != null
+      ? (reading(live?.queued) || 0) + (reading(live?.waiting) || 0)
+      : NaN;
   return {
     phase,
     active: unavailable ? NaN : inactive ? 0 : running,
-    queued: unavailable ? NaN : inactive ? 0 : reading(live?.queued),
+    queued,
     outputTps: inactive ? NaN : reading(live?.tok_s),
-    promptTps: inactive ? NaN : reading(live?.prefill_tok_s_mean),
+    promptTps,
     sampledAt: engineTime(metrics?.time),
   };
 }

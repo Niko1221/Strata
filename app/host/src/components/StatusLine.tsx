@@ -1,29 +1,53 @@
-import { tr } from '../lib/i18n';
+import { localeTag, tr } from '../lib/i18n';
 import { formatTurnElapsed, statusWords } from '../lib/live-status';
 import { useStore } from '../lib/store';
 import { formatPrompt, formatSpeed, useChatReadout } from './TelemetryPopover';
 
-/** A quiet line during generation. Cumulative counts live in Performance. */
-export function StatusLine({ sessionId, requestId, showingDraft = false }: { sessionId: string | null; requestId?: string; showingDraft?: boolean }) {
+const fmtCount = (n: number) => Math.round(n).toLocaleString(localeTag());
+
+/** A quiet inline progress row during prefill, queueing, thinking, or generation. */
+export function StatusLine({ sessionId, requestId, showingDraft = false, hasActiveStage = false }: { sessionId: string | null; requestId?: string; showingDraft?: boolean; hasActiveStage?: boolean }) {
   const session = useStore(s => s.sessions.find(chat => chat.id === sessionId) ?? null);
-  const { last, m, frame, stalled, status, now } = useChatReadout(session);
+  const { last, m, frame, stalled, status, now, prefill } = useChatReadout(session);
   if (!last?.streaming || last.requestId !== requestId) return null;
   const startedAt = Date.parse(last.at) || now;
   const draftHasLabel = showingDraft && frame?.code === 'preparing-tool' && !!frame.args?.target &&
     last.drafts?.some(d => d.target === frame.args?.target && d.name === frame.args?.tool);
-  const metricsOnly = !stalled && (draftHasLabel || (last.content.trim() && frame?.phase === 'answering'));
-  const label = status === 'Reading prompt' ? tr('Reading your message…')
+  const isReadingPrefill = prefill?.kind === 'reading';
+  const isQueued = prefill?.kind === 'queued';
+  // If an active tool is already displayed inline in StageChecklist and we are not prefilling/queued/stalled, avoid duplicating it.
+  if (hasActiveStage && !isReadingPrefill && !isQueued && !stalled && frame?.phase === 'tool') return null;
+  const hasPrefillCounts = isReadingPrefill && prefill.total !== null && prefill.total > 0;
+  const metricsOnly = !stalled && !isReadingPrefill && !isQueued && (draftHasLabel || (last.content.trim() && frame?.phase === 'answering'));
+  const prefillCountText = hasPrefillCounts
+    ? prefill.pct !== null
+      ? tr('{0} / {1} tokens ({2}%)', [fmtCount(prefill.done ?? 0), fmtCount(prefill.total!), prefill.pct])
+      : tr('{0} / {1} tokens', [fmtCount(prefill.done ?? 0), fmtCount(prefill.total!)])
+    : '';
+  const label = isQueued ? tr('Queued · waiting for model…')
+    : isReadingPrefill ? (hasPrefillCounts ? tr('Reading prompt') : tr('Reading prompt…'))
+    : status === 'Reading prompt' ? tr('Reading prompt…')
     : status === 'Working' ? tr('Waiting for the model…')
     : frame && (status === 'Thinking' || status === 'Writing') ? statusWords(frame) : tr(status);
-  const speed = status === 'Reading prompt' && m.promptSpeed ? formatPrompt(m.promptSpeed) + ' ppts'
-    : m.speed ? (m.speedEstimated ? '≈' : '') + formatSpeed(m.speed) + ' tok/s' : '';
+  const promptRate = prefill?.tokPerSec ?? m.promptSpeed;
+  const speed = (isReadingPrefill || status === 'Reading prompt') && promptRate ? `${formatPrompt(promptRate)} tok/s`
+    : !isQueued && m.speed ? (m.speedEstimated ? '≈' : '') + formatSpeed(m.speed) + ' tok/s' : '';
+  const showElapsed = !!(last.content || isReadingPrefill || isQueued || now - startedAt >= 2000);
   if (metricsOnly && !speed && !last.content && now - startedAt < 3000) return null;
+  const phaseAttr = isQueued ? 'queued' : isReadingPrefill ? 'reading' : (frame?.phase ?? 'waiting');
   return (
-    <div className="live-status" data-phase={frame?.phase ?? 'waiting'} data-stalled={stalled || undefined} aria-live="off">
-      {!metricsOnly && <><span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
-        <span className="live-status__verb" role="status" title={label}>{label}</span></>}
-      {speed && <span className="live-status__speed live-status__tokens" dir="ltr">{speed}</span>}
-      {(last.content || now - startedAt >= 3000) && <span className="live-status__time">{formatTurnElapsed(startedAt, now)}</span>}
+    <div className="live-status" data-phase={phaseAttr} data-stalled={stalled || undefined} aria-live="off">
+      <div className="live-status__row">
+        {!metricsOnly && <><span className="live-status__pulse" aria-hidden="true"><i/><i/></span>
+          <span className="live-status__verb" role="status" title={label}>{label}</span></>}
+        {prefillCountText && <span className="live-status__detail" dir="ltr">{prefillCountText}</span>}
+        {speed && <span className="live-status__speed live-status__tokens" dir="ltr">{speed}</span>}
+        {showElapsed && <span className="live-status__time">{formatTurnElapsed(startedAt, now)}</span>}
+      </div>
+      {hasPrefillCounts && <div className="live-status__bar" role="progressbar" aria-label={tr('Reading prompt')}
+        aria-valuemin={0} aria-valuemax={100} aria-valuenow={prefill.pct ?? 0}>
+        <span className="live-status__bar-fill" style={{ width: `${Math.max(2, prefill.pct ?? 0)}%` }}/>
+      </div>}
     </div>
   );
 }

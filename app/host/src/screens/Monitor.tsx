@@ -163,7 +163,11 @@ function Comparison({
               <small>{tr(automatic && !m.gpuIds.length ? 'Automatic GPU' : deviceLabel(m.gpuIds, hardware))}</small>
             </span>
             {rate(writing, writing ? m.outputTps : last?.tps, 'Generation speed')}
-            {rate(reading || writing, reading || writing ? m.promptTps : last?.promptTps, 'Prompt reading', true)}
+            {reading && m.prompt.total > 0 ? <span>
+              <small className="mon-mobile">{tr('Prompt reading')}</small>
+              <b>{hasReading(m.promptTps) ? number(m.promptTps, 0) + ' tok/s' : `${number(m.prompt.pct)}%`}</b>
+              <small>{tr('{0} / {1} tokens ({2}%)', [number(m.prompt.done), number(m.prompt.total), Math.round(m.prompt.pct)])}</small>
+            </span> : rate(reading || writing, reading || writing ? m.promptTps : last?.promptTps, 'Prompt reading', true)}
             <span className="mon-badge" data-phase={staleIds.has(m.id) ? 'stale' : m.phase}>
               {tr(phase(m))}
             </span>
@@ -227,8 +231,8 @@ function Performance({
   const stateLabel = stale ? 'Updates paused' : idle && (!recent || status === 'Done') ? 'Idle' : status;
   const description = reading
     ? hasReading(progress)
-      ? tr('{0} of {1} tokens read', [number(data.prompt.done), number(data.prompt.total)])
-      : tr('Reading your message')
+      ? tr('{0} of {1} tokens read ({2}%)', [number(data.prompt.done), number(data.prompt.total), Math.round(progress)])
+      : tr('Reading prompt…')
     : waiting
       ? tr('{0} queued', [number(data.queue.waiting)])
       : hasReading(count)

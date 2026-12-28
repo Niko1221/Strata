@@ -1337,10 +1337,7 @@ function Composer({ blank, welcome, chooseFolder, composerRef, loaded, streaming
     useEffect(() => { if (back && !draftRef.current.trim()) restoreWaiting(back); }, [back?.id]);
     const quoteList = useStore(s => (session ? s.quotes[session.id] : undefined)) ?? NO_QUOTES;
     const disputed = useStore(s => !!session && s.sessionSave?.reason === 'conflict' && s.sessionSave.failedIds.includes(session.id));
-    const dockPlan = usePlanQuiet(session?.id);
-    const currentReply = session?.messages.at(-1), language = useStore(s => s.language);
-    const stages = useMemo(() => currentReply?.streaming && !currentReply.timeSkipId && !['running','paused'].includes(dockPlan?.state ?? '')
-        ? deriveStages(currentReply.tools, true) : null, [currentReply?.tools, currentReply?.streaming, currentReply?.timeSkipId, dockPlan?.state, language]);
+    const currentReply = session?.messages.at(-1);
     const awaitingQuestion = useStore(s => !!(session && s.agentAsks[session.id]?.length));
     const [cursor, setCursor] = useState(0);
     const [fileError, setFileError] = useState('');
@@ -1420,7 +1417,6 @@ function Composer({ blank, welcome, chooseFolder, composerRef, loaded, streaming
             {disputed && session && <div className="chat-dispute" role="status"><Icon name="branch" size={15}/><span>{tr('Another version is available')}</span>
               <Btn size="sm" onClick={() => reviewChat(session.id)}>{tr('Compare versions')}</Btn></div>}
             <PlanDock chatId={session?.id}/>
-            {stages && currentReply && <StageChecklist key={currentReply.id} summary={stages} streaming/>}
             <GoalBar chatId={session?.id}/>
             <GoalSheet chatId={session?.id} mode={chatMode} start={(line, accepted) => onSubmit(line, actions, undefined, accepted)}/>
             {quoteList.length ? <div className="quotes">{quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => jumpToMessage(q.messageId)}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{cleanQuotePreview(q.text) || q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>)}</div> : null}
@@ -1618,11 +1614,13 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
     return (<div className="st-msg st-msg--assistant" data-message-id={m.id} data-last={isLast || undefined} data-streaming={m.streaming || undefined} data-error={m.error ? 'true' : undefined}>
       {activeSession && (m.memoriesUsed?.length || m.handoffLimits) ? <ContextDisclosure message={m} sessionId={activeSession}/> : null}
       {m.reasoning ? <ReasoningBlock message={m} workSteps={workLog?.steps}/> : null}
-      {stageSummary && !m.streaming && !planCard && !m.timeSkipId &&
-        <StageChecklist summary={stageSummary} streaming={false} finishedDurationMs={m.durationMs ?? workLog?.totalDurationMs}>
-          {finalBlock > 0 && m.blocks!.slice(0, finalBlock).map(renderBlock)}
-          {split > 0 && <Markdown text={m.content.slice(0, split)} onOpenLink={onOpenLink} imageSession={activeSession}/>}
-          {toolRows.map(t => <ToolCard key={t.id} tool={t}/>)}
+      {stageSummary && !planCard && !m.timeSkipId &&
+        <StageChecklist summary={stageSummary} streaming={!!m.streaming}
+          startedAt={m.streaming ? (Date.parse(m.at) || undefined) : undefined}
+          finishedDurationMs={!m.streaming ? (m.durationMs ?? workLog?.totalDurationMs) : undefined}>
+          {!m.streaming && finalBlock > 0 && m.blocks!.slice(0, finalBlock).map(renderBlock)}
+          {!m.streaming && split > 0 && <Markdown text={m.content.slice(0, split)} onOpenLink={onOpenLink} imageSession={activeSession}/>}
+          {!m.streaming && toolRows.filter(t => t.state === 'error' || t.state === 'denied' || t.unsure || !!t.background).map(t => <ToolCard key={t.id} tool={t}/>)}
         </StageChecklist>}
       {toolRows.filter(t => !stageSummary || (m.streaming && (t.state === 'error' || t.state === 'denied' || t.background)))
         .map(t => <ToolCard key={t.id} tool={t}/>)}
@@ -1662,6 +1660,7 @@ function MessageView({ message, branchDisabled, onReviewDraft, planApproval, ret
       {m.skills?.length && !m.streaming ? <SkillsUsed skills={m.skills}/> : null}
       {m.deliverables?.length && !m.streaming ? <ResultFiles files={m.deliverables} answer={m.content} sessionId={sessionId} onPreview={onPreview}/> : null}
       {m.streaming && !waiting && !stageSummary && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length}/> : null}
+      {m.streaming && !waiting && !!stageSummary && !stageSummary.activeTitle && isLast && !m.timeSkipId && !(liveStatus?.code === 'goal-step' && m.planRun) ? <StatusLine sessionId={activeSession} requestId={m.requestId} showingDraft={!planCard && !!m.drafts?.length} hasActiveStage={false}/> : null}
 
       {m.timeSkipId && timeSkipReal && !timeSkipDone && timeSkipRun ? <Suspense fallback={null}><TimeSkipWorking run={timeSkipRun} sessionId={sessionId}/></Suspense> : m.timeSkipId && (!timeSkipReal || (timeSkipRun?.job?.files?.length ?? 0) > 0) ? <button className="timeskip-chat-card" onClick={() => onOpenTimeSkip(m.timeSkipId!)}><Icon name="branch" size={20}/><span><strong>{tr("Time-skip")}</strong><span>{tr(timeSkipDone ? 'Result ready · compare versions' : 'Revising · follow progress')}</span></span><Icon name="chevron" size={16} className="timeskip-card-arrow"/></button> : null}
       {m.media?.length ? <ChatMedia items={m.media} onPreview={onPreview}/> : null}

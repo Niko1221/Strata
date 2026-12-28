@@ -79,10 +79,10 @@ test('a chat and its meters agree on timing, pauses, resumed reasoning and resid
   });
   await check('Writing file game.js');
   assert.equal(await page.locator('.live-status__verb').count(), 0, 'the draft row already names this operation');
-  assert.match(await meter.innerText(), /tok\/s.*ppts/s);
+  assert.match(await meter.innerText(), /tok\/s/);
   await page.getByText('Thought for 3s').waitFor();
-  await page.evaluate(() => window.advance(48000));
-  await check('No new output for 48s');
+  await page.evaluate(() => window.advance(95000));
+  await check('No new output for 95s');
   await page.locator('.live-status[data-stalled=true]').waitFor();
   assert.doesNotMatch(await meter.innerText(), /tok\/s/);
   const code = '```html\n<think>🎮</think>\n```';

@@ -177,6 +177,14 @@ export function nativeRouting(native:NativeState|null,hardware:Hardware|null,mon
    });
    const limit = i.metrics?.engine?.max_context;
    const context = Number.isFinite(limit) && limit > 0 ? limit : i.context ?? 0;
+   const live = i.metrics?.live;
+   const rSlot = Array.isArray(live?.slots) ? live.slots.find((s: Record<string, unknown> | null) => s?.state === 'reading') : null;
+   const pTotal = Number.isFinite(live?.prompt_total) && live.prompt_total > 0 ? live.prompt_total
+    : Number.isFinite(rSlot?.prompt_tokens) && rSlot.prompt_tokens > 0 ? rSlot.prompt_tokens
+    : live?.state === 'reading' && Number.isFinite(live?.prompt_tokens) && live.prompt_tokens > 0 ? live.prompt_tokens : 0;
+   const pDone = Number.isFinite(live?.prompt_read) && live.prompt_read >= 0 ? live.prompt_read
+    : Number.isFinite(rSlot?.prompt_read) && rSlot.prompt_read >= 0 ? rSlot.prompt_read : 0;
+   const pPct = pTotal > 0 ? Math.min(100, (pDone / pTotal) * 100) : 0;
    return {
     id:i.id,apiModelId:i.apiModelId,variantId:i.model,family:i.label,name:i.model,quant:i.model,
     loadedAt:i.loadedAt,status:i.status,gpuIds,
@@ -184,7 +192,7 @@ export function nativeRouting(native:NativeState|null,hardware:Hardware|null,mon
       phase:i.phase as RuntimeModels['instances'][number]['phase'],
       active:i.metrics?.live?.running??0,queued:i.metrics?.live?.queued??0,outputTps:0,promptTps:0,
     }),
-    prompt:{done:0,total:0,pct:0},context:{usedTokens:0,maxTokens:context,pct:0},
+    prompt:{done:pDone,total:pTotal,pct:pPct},context:{usedTokens:0,maxTokens:context,pct:0},
     memory:{context,ramGb:0,gpuGb:0,spillGb:0,reserveGb:0,totalGb:0,devices:[]},
    };
   }),

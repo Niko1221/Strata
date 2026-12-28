@@ -3,16 +3,17 @@ import { navigate } from '../lib/router';
 import { requestConnection } from '../lib/connect-only';
 import { ModelLogo } from './ModelLogo';
 import { useChatChoice } from '../lib/use-chat-choice';
-import { useId, useRef, useState } from 'react';
+import { useId, useMemo, useRef, useState } from 'react';
 import { FloatingMenu } from './FloatingMenu';
 import { Bar, Btn, Dialog, ErrorNotice, Icon } from './ui';
 import { go, openModelHelp, useLifecycle, loadVariant, selectRemoteModel, setSettingsSection, useStore } from '../lib/store';
-import { pickerGroups, pickerNativeModels, pickerNativeName, pickerVersionState } from '../lib/model-picker';
+import { pickerGroups, pickerNativeModels, pickerVersionState } from '../lib/model-picker';
+import { chatLocalModelDisplay, type LocalModelLike } from '../lib/chat-model-display';
 import { versionFit } from '../lib/model-versions';
 import type { ModelVariant } from '../lib/types';
 import { sizeGb } from '../lib/format';
 import { contextTokens } from '../lib/experience';
-import { type NativeInstance, useNative } from '../lib/native';
+import { type NativeInstance, type NativeState, useNative } from '../lib/native';
 import { chatInstance, instanceReady, noModelNotice } from '../lib/no-model';
 import { chosenRemote, remoteReadiness } from '../lib/composer-model';
 
@@ -49,24 +50,63 @@ export function ChatModelPicker() {
     return hasInstances && !remote ? <NativeChatModelPicker /> : <LegacyChatModelPicker />;
 }
 
-function useNativeChoice(close: () => void) {
-    const { choose, blocked, switching } = useChatChoice(close);
-    const option = (i: NativeInstance, current: boolean) => (
-        <button className="menu__item chat-model-option" role="menuitemradio" key={i.id} aria-checked={current}
-            aria-busy={switching === i.id || undefined} disabled={blocked || !instanceReady(i)} onClick={() => void choose(i)}>
-            <ModelLogo title={i.label} size={24}/>
-            <span className="model-picker-simple">
-                <strong>{i.label}</strong>
-                {i.custom && <span className="version-tag version-tag--custom">{tr("Custom")}</span>}
-                {switching === i.id ? <small>{tr('Working…')}</small>
-                    : i.status === 'loading' ? <small>{tr('Loading…')}</small>
-                    : i.status === 'unloading' ? <small>{tr('Unloading…')}</small>
-                    : !instanceReady(i) ? <small>{tr('Status unavailable')}</small> : null}
-            </span>
-            {current && <Icon name="check" size={15} className="menu__check"/>}
-        </button>
-    );
-    return { option, blocked, switching };
+function collectLocalModels(native: NativeState | null): LocalModelLike[] {
+    const out: LocalModelLike[] = [];
+    for (const i of native?.instances ?? []) {
+        if (i.status !== 'error') out.push(i);
+    }
+    for (const m of pickerNativeModels(native?.installed?.models, native?.instances)) {
+        out.push(m);
+    }
+    return out;
+}
+
+function useNativeChoice(close: () => void, native: NativeState | null, allLocal: readonly LocalModelLike[]) {
+    const { choose, chooseDownloaded, blocked, switching, loadingSwitch } = useChatChoice(close);
+    const families = native?.catalog?.families;
+    const option = (i: NativeInstance, current: boolean) => {
+        const display = chatLocalModelDisplay(i, families, allLocal);
+        const busyLabel = switching === i.id ? tr('Working…')
+            : i.status === 'loading' ? tr('Loading…')
+            : i.status === 'unloading' ? tr('Unloading…')
+            : !instanceReady(i) ? tr('Status unavailable') : null;
+        return (
+            <button className="menu__item chat-model-option" role="menuitemradio" key={i.id} aria-checked={current}
+                aria-busy={switching === i.id || i.status === 'loading' || undefined} disabled={blocked || !instanceReady(i)}
+                title={display.quantLabel ? `${display.title} · ${display.quantLabel}` : display.title}
+                onClick={() => void choose(i, display.title)}>
+                <ModelLogo title={display.logoTitle} size={24}/>
+                <span className="model-picker-simple">
+                    <strong>{display.title}</strong>
+                    {i.custom && <span className="version-tag version-tag--custom">{tr("Custom")}</span>}
+                    {busyLabel ? <small>{busyLabel}</small> : display.subtitle ? <small>{display.subtitle}</small> : null}
+                </span>
+                {current ? <Icon name="check" size={15} className="menu__check"/>
+                    : instanceReady(i) ? <span className="model-picker-state model-picker-state--loaded"><i className="model-picker-dot" aria-hidden="true"/>{tr('Loaded')}</span> : null}
+            </button>
+        );
+    };
+    const downloadedOption = (m: NonNullable<NativeState['installed']>['models'][number]) => {
+        const display = chatLocalModelDisplay(m, families, allLocal);
+        const isLoading = loadingSwitch?.model === m.model || switching === m.model;
+        return (
+            <button key={m.config || m.model} className="menu__item chat-model-option" role="menuitem"
+                aria-busy={isLoading || undefined} disabled={blocked}
+                title={display.quantLabel ? `${display.title} · ${display.quantLabel}` : display.title}
+                onClick={() => void chooseDownloaded(m, display.title)}>
+                <ModelLogo title={display.logoTitle} size={24}/>
+                <span className="model-picker-simple">
+                    <strong>{display.title}</strong>
+                    {m.custom && <span className="version-tag version-tag--custom">{tr("Custom")}</span>}
+                    {display.subtitle ? <small>{display.subtitle}</small> : null}
+                </span>
+                <span className="model-picker-state">
+                    {isLoading ? <><Icon name="refresh" size={12} className="model-picker-spin"/>{tr('Loading…')}</> : tr('Downloaded')}
+                </span>
+            </button>
+        );
+    };
+    return { option, downloadedOption, blocked, switching, loadingSwitch };
 }
 
 function PickerSection({ label, count, collapsible, open, onToggle, id, children }: {
@@ -100,31 +140,35 @@ function NativeChatModelPicker() {
     const [localOpen, setLocalOpen] = useState(false);
     const [cloudOpen, setCloudOpen] = useState(false);
     const localId = useId(), cloudId = useId();
-    const { option, blocked, switching } = useNativeChoice(() => setOpen(false));
+    const allLocal = useMemo(() => collectLocalModels(native), [native]);
+    const { option, downloadedOption, blocked, switching, loadingSwitch } = useNativeChoice(() => setOpen(false), native, allLocal);
     const ref = useRef<HTMLButtonElement>(null);
     const selected = chatInstance(native);
     const current = selected?.status === 'error' ? null : selected;
+    const currentDisplay = current ? chatLocalModelDisplay(current, native?.catalog?.families, allLocal) : null;
+    const chipLabel = loadingSwitch ? tr('Loading {0}…', [loadingSwitch.label])
+        : current?.status === 'loading' && currentDisplay ? tr('Loading {0}…', [currentDisplay.title])
+        : currentDisplay?.title ?? tr('Choose model');
+    const isChipLoading = !!loadingSwitch || current?.status === 'loading';
     const installedNative = open ? pickerNativeModels(native?.installed?.models, native?.instances) : [];
     const activeRows = native?.instances.filter(i => i.status !== 'error').map(i => option(i, current?.id === i.id)) ?? [];
     const localTotal = activeRows.length + installedNative.length;
     const cloudModels = (providers?.connections ?? []).flatMap(c => c.models.map(m => ({ c, m })));
     return <>
-        <button className="chat-model-badge chat-model-picker" ref={ref} aria-label={tr("Choose model: {0}", [current?.label ?? tr('Choose model')])}
-            title={tr("View and switch models")} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-            {current ? <ModelLogo title={current.label} size={21}/> : <Icon name="models" size={16}/>}
-            <span>{current?.label ?? tr('Choose model')}</span><Icon name="chevron" size={12}/>
+        <button className="chat-model-badge chat-model-picker" ref={ref} data-loading={isChipLoading || undefined}
+            aria-label={tr("Choose model: {0}", [chipLabel])}
+            title={currentDisplay?.quantLabel ? `${currentDisplay.title} · ${currentDisplay.quantLabel}` : tr("View and switch models")}
+            aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+            {isChipLoading ? <Icon name="refresh" size={15} className="model-picker-spin"/>
+                : currentDisplay ? <ModelLogo title={currentDisplay.logoTitle} size={21}/> : <Icon name="models" size={16}/>}
+            <span>{chipLabel}</span><Icon name="chevron" size={12}/>
         </button>
         {open && <FloatingMenu anchor={ref.current} title={tr("Chat model")} width={316} onClose={() => setOpen(false)}>
-            {blocked && !switching && <p className="model-picker-empty" role="status">{tr('Finish or stop the current reply to switch.')}</p>}
+            {blocked && !switching && !loadingSwitch && <p className="model-picker-empty" role="status">{tr('Finish or stop the current reply to switch.')}</p>}
             <PickerSection label="Local models" count={localTotal} collapsible={localTotal > COLLAPSE_THRESHOLD}
                 open={localOpen} onToggle={() => setLocalOpen(v => !v)} id={localId}>
                 {activeRows}
-                {installedNative.map(m => <button key={m.config || m.model} className="menu__item chat-model-option" role="menuitem" disabled={blocked}
-                    onClick={() => { setOpen(false); go('models', m.model); }}>
-                    <ModelLogo title={pickerNativeName(m)} size={24}/>
-                    <span className="model-picker-simple"><strong>{tr(pickerNativeName(m))}</strong></span>
-                    <span className="model-picker-state">{tr('Downloaded')}</span>
-                </button>)}
+                {installedNative.map(m => downloadedOption(m))}
                 {!localTotal && <p className="model-picker-empty">{tr("No local models downloaded yet.")}</p>}
             </PickerSection>
             {cloudModels.length > 0 && <PickerSection label="Cloud models" count={cloudModels.length} collapsible={cloudModels.length > COLLAPSE_THRESHOLD}
@@ -159,12 +203,14 @@ function LegacyChatModelPicker() {
     const [open, setOpen] = useState(false), [selected, setSelected] = useState<string | null>(null);
     const [localOpen, setLocalOpen] = useState(false);
     const [cloudOpen, setCloudOpen] = useState(false);
-    const { option, blocked } = useNativeChoice(() => setOpen(false));
+    const allLocal = useMemo(() => collectLocalModels(native), [native]);
+    const { option, downloadedOption, blocked, loadingSwitch } = useNativeChoice(() => setOpen(false), native, allLocal);
     const [pending, setPending] = useState(false), [error, setError] = useState('');
     const localId = useId(), cloudId = useId();
     const trigger = useRef<HTMLButtonElement>(null);
     const running = remote ? undefined : library?.variants.find(v => v.id === library.loaded);
-    const modelName = issue ? remote.modelId : apiModel?.name ?? (running?.local ? running.name : running?.family) ?? tr('Choose model');
+    const baseName = issue ? remote.modelId : apiModel?.name ?? (running?.local ? running.name : running?.family) ?? tr('Choose model');
+    const modelName = loadingSwitch ? tr('Loading {0}…', [loadingSwitch.label]) : baseName;
     const version = library?.variants.find(v => v.id === selected);
     const groups = open && library && library.mode !== 'real' ? pickerGroups(library) : [];   // real engine: its own models (installedNative) only
     const installedNative = open ? pickerNativeModels(native?.installed?.models, native?.instances) : [];
@@ -203,22 +249,19 @@ function LegacyChatModelPicker() {
         }
     }
     return <>
-    <button ref={trigger} className="chat-model-badge chat-model-picker" aria-label={tr("Choose model: {0}", [modelName])}
+    <button ref={trigger} className="chat-model-badge chat-model-picker" data-loading={!!loadingSwitch || undefined}
+        aria-label={tr("Choose model: {0}", [modelName])}
         title={issue ? tr(issue.message) : apiModel ? `${connection?.name} · ${apiModel.id}` : tr('View and switch models')}
         aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-        {apiModel || running ? <ModelLogo family={apiModel ? connection?.name : running?.family} title={apiModel?.name ?? running?.name} size={21}/> : <Icon name="models" size={16}/>}
+        {loadingSwitch ? <Icon name="refresh" size={15} className="model-picker-spin"/>
+            : apiModel || running ? <ModelLogo family={apiModel ? connection?.name : running?.family} title={apiModel?.name ?? running?.name} size={21}/> : <Icon name="models" size={16}/>}
         <span>{modelName}</span><Icon name="chevron" size={12}/>
     </button>
     {tr(open ? <FloatingMenu anchor={trigger.current} title={tr("Models")} width={316} onClose={() => setOpen(false)}>
       <PickerSection label="Local models" count={localTotal} collapsible={localTotal > COLLAPSE_THRESHOLD}
           open={localOpen} onToggle={() => setLocalOpen(v => !v)} id={localId}>
         {activeRows}
-        {installedNative.map(m => <button key={m.config || m.model} className="menu__item chat-model-option" role="menuitem" disabled={blocked}
-            onClick={() => { setOpen(false); go('models', m.model); }}>
-            <ModelLogo title={pickerNativeName(m)} size={24}/>
-            <span className="model-picker-simple"><strong>{tr(pickerNativeName(m))}</strong></span>
-            <span className="model-picker-state">{tr('Downloaded')}</span>
-        </button>)}
+        {installedNative.map(m => downloadedOption(m))}
         {legacyVariants.map(v => {
             const state = pickerVersionState(v, library!.loaded);
             const isCurrent = state.running && !remote;

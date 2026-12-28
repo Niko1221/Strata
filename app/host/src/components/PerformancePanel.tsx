@@ -250,7 +250,7 @@ function activeContext(reply: ChatMessage) {
 }
 
 export function PerformancePanel({session, replyId, inline, pinned, onPin, onLatest, onClose}: Props) {
-  const {last, status, m, attributed, remote, ready, now} = useChatReadout(session);
+  const {last, status, m, attributed, remote, ready, now, prefill} = useChatReadout(session);
   const selected = replyId ? session?.messages.find(r => r.id === replyId && r.role === 'assistant') : undefined;
   const reply = selected ?? last;
   const earlier = !!selected && selected !== last;
@@ -261,7 +261,9 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
   useLayoutEffect(() => { if (body.current) body.current.scrollTop = 0; }, [reply?.id]);
   const info = reply && replyPerformance(reply,now);
   const speed = earlier ? info?.speed ?? null : m.speed;
-  const prompt = earlier ? info?.promptSpeed ?? null : m.promptSpeed;
+  const prompt = earlier ? info?.promptSpeed ?? null : (prefill?.kind === 'reading' ? prefill.tokPerSec ?? m.promptSpeed : m.promptSpeed);
+  const livePrefill = !earlier && reply?.streaming && prefill?.kind === 'reading' ? prefill : null;
+  const liveQueued = !earlier && reply?.streaming && prefill?.kind === 'queued';
   const estimate = earlier ? info?.estimated : m.speedEstimated;
   const { used, max } = earlier ? activeContext(selected) : {
     used: last ? m.used : ready && !remote ? 0 : null, max: !last && (remote || !ready) ? null : m.max,
@@ -301,6 +303,18 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
               <strong dir="ltr"><Num value={prompt} format={formatPrompt}/> <small>ppts</small></strong>
             </div>
           </div>
+          {livePrefill && livePrefill.total !== null && livePrefill.total > 0 && <div className="perf-prefill-live">
+            <Row label="Reading prompt">
+              {livePrefill.pct !== null
+                ? tr('{0} / {1} tokens ({2}%)', [count(livePrefill.done ?? 0), count(livePrefill.total), livePrefill.pct])
+                : tr('{0} / {1} tokens', [count(livePrefill.done ?? 0), count(livePrefill.total)])}
+            </Row>
+            <div className="perf-track" role="progressbar" aria-label={tr('Reading prompt')}
+              aria-valuemin={0} aria-valuemax={100} aria-valuenow={livePrefill.pct ?? 0}>
+              <i style={{ width: `${limited(livePrefill.pct ?? 0)}%` }}/>
+            </div>
+          </div>}
+          {liveQueued && <p className="perf-source">{tr('Queued · waiting for model…')}</p>}
           {chart ? <ReplySpeedChart samples={info.samples} duration={reply.streaming ? null : info.elapsedMs} firstToken={info.ttftMs}/>
             : <div className="perf-no-chart">
                 {speed === null && prompt === null && <p>{tr(reply.streaming ? 'Waiting for speed' : 'Speed unavailable')}</p>}

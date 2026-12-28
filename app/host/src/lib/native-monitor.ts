@@ -128,12 +128,21 @@ export function nativeMonitorData(native: NativeState, inventory: Hardware | nul
   const phase = aggregatePhase(activity);
   const active = ['reading', 'thinking', 'generating'].includes(phase);
   const live = selected?.metrics?.live, engine = selected?.metrics?.engine;
+  const readingSlot = list(live?.slots).filter(fields).find(s => s.state === 'reading');
+  const promptTotal = hasReading(live?.prompt_total) && live.prompt_total > 0 ? live.prompt_total
+    : hasReading(readingSlot?.prompt_tokens) && readingSlot.prompt_tokens > 0 ? readingSlot.prompt_tokens
+    : phase === 'reading' && hasReading(live?.prompt_tokens) && live.prompt_tokens > 0 ? live.prompt_tokens
+    : reading(live?.prompt_total);
+  const promptDone = hasReading(live?.prompt_read) ? live.prompt_read
+    : hasReading(readingSlot?.prompt_read) ? readingSlot.prompt_read
+    : phase === 'reading' && hasReading(promptTotal) && promptTotal > 0 ? 0
+    : reading(live?.prompt_read);
   const allRequests = instances.flatMap(requestLog);
   const latestByModel = latestCompleted(allRequests);
   const requests = (selected ? allRequests.filter(r => r.instanceId === selected.id) : allRequests)
     .sort((a,b) => a.at < b.at ? 1 : a.at > b.at ? -1 : 0);
   const last = selected && latestByModel[selected.id];
-  const used = phase === 'reading' && hasReading(live?.prompt_total) ? live.prompt_total
+  const used = phase === 'reading' && hasReading(promptTotal) ? promptTotal
     : active ? reading(live?.prompt_tokens) + reading(live?.generated)
     : reading(last?.tokensIn) + reading(last?.tokensOut);
   const maxContext = hasReading(engine?.max_context) && engine.max_context > 0
@@ -191,9 +200,9 @@ export function nativeMonitorData(native: NativeState, inventory: Hardware | nul
       memory: hasHardware ? 'sensor' : 'unavailable', context: selected && hasReading(used) ? 'reported' : 'unavailable',
     },
     prompt: {
-      done: reading(live?.prompt_read), total: reading(live?.prompt_total),
-      pct: hasReading(live?.prompt_read) && hasReading(live?.prompt_total) && live.prompt_total > 0
-        ? Math.min(100, live.prompt_read / live.prompt_total * 100) : NaN,
+      done: promptDone, total: promptTotal,
+      pct: hasReading(promptDone) && hasReading(promptTotal) && promptTotal > 0
+        ? Math.min(100, promptDone / promptTotal * 100) : NaN,
     },
     generation: {done: value(live?.generated), total: value(live?.max_tokens)},
     outputTps: selected ? activity[0].outputTps : NaN, promptTps: selected ? activity[0].promptTps : NaN,
