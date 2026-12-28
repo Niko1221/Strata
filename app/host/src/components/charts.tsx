@@ -128,7 +128,10 @@ export function Spark({ data, height = 28, tone = 'var(--st-accent)', domain, ax
     </div>);
 }
 const ARC = 235.6; // 270° of a r=50 circle
-const CIRC = 314.2;
+/* One open path arc, not a dashed circle: on some Chromium builds the first dash of a closed
+   circle loses its leading round cap, which leaves the gauge's bottom corners looking unfilled.
+   An open path gets its end caps from stroke-linecap in every renderer. */
+const GAUGE_ARC = 'M 24.64 95.36 A 50 50 0 1 1 95.36 95.36';
 export function Gauge({ value, size = 150, label, sub, tone = 'var(--st-accent)', }: {
     value: number; // 0..100
     size?: number;
@@ -140,8 +143,8 @@ export function Gauge({ value, size = 150, label, sub, tone = 'var(--st-accent)'
     const dash = (ARC * clamped) / 100;
     return (<div className="st-gauge" style={{ width: size, height: size }}>
       <svg viewBox="0 0 120 120" width={size} height={size} role="img" aria-label={tr(label ?? `${Math.round(clamped)}%`)}>
-        <circle className="st-gauge__track" cx="60" cy="60" r="50" fill="none" strokeWidth="10" strokeLinecap="round" strokeDasharray={`${ARC} ${CIRC}`} transform="rotate(135 60 60)"/>
-        <circle className="st-gauge__fill" cx="60" cy="60" r="50" fill="none" stroke={tone} strokeWidth="10" strokeLinecap="round" strokeDasharray={`${dash} ${CIRC}`} transform="rotate(135 60 60)" style={{ transition: 'stroke-dasharray 400ms var(--st-ease)', opacity: dash >= 3 ? 1 : 0 }}/>
+        <path className="st-gauge__track" d={GAUGE_ARC} fill="none" strokeWidth="10" strokeLinecap="round"/>
+        <path className="st-gauge__fill" d={GAUGE_ARC} fill="none" stroke={tone} strokeWidth="10" strokeLinecap="round" pathLength={ARC} strokeDasharray={`${dash} ${ARC}`} style={{ transition: 'stroke-dasharray 400ms var(--st-ease)', opacity: dash >= 3 ? 1 : 0 }}/>
       </svg>
       <div className="gauge__readout">
         <span style={{ fontSize: size * 0.2, fontWeight: 900, lineHeight: 1, fontVariantNumeric: 'tabular-nums' }}>
