@@ -69,8 +69,6 @@ export function Sidebar({ containerRef }: {
     const [recentOpen, setRecentOpen] = useState(false);
     const [historyView, setHistoryView] = useState<HistoryView | null>(null);
     const sessions = useStore(s => collapsed && !recentOpen ? null : s.sessions) ?? [];
-    const newKeys = commandBinding(APP_COMMANDS.find(c => c.id === 'new')!);
-    const searchKeys = commandBinding(APP_COMMANDS.find(c => c.id === 'history')!);
     useEffect(() => {
         const show = (event: Event) => {
             setHistoryView((event as CustomEvent<HistoryView>).detail);
@@ -233,15 +231,16 @@ export function Sidebar({ containerRef }: {
     }
     return <>
     <aside className="nav" id="app-sidebar" inert={collapsed} ref={containerRef} aria-label={tr("Main navigation")} aria-modal={navOpen && compact ? true : undefined} role={navOpen && compact ? 'dialog' : undefined} tabIndex={-1}>
-      <div className="nav__top"><a className="nav__brand" onClick={() => setNavOpen(false)} href={href('chat')} aria-label={tr("Strata — open chat")}><Brand variant="lockup" height={28} decorative/></a><button type="button" className="nav__collapse" aria-label={tr('Hide sidebar')} title={tr('Hide sidebar')} onClick={handleToggleSidebar}><Icon name="panel" size={20}/></button></div>
+      <div className="nav__top">
+        <a className="nav__brand" onClick={() => setNavOpen(false)} href={href('chat')} aria-label={tr("Strata — open chat")}><Brand variant="lockup" height={28} decorative/></a>
+        <div className="nav__top-actions">
+          <button type="button" className="nav__collapse nav-search-open" aria-label={tr("Search chats")} title={tr("Search chats")} aria-haspopup="dialog" onClick={() => runCommand('history')}><Icon name="search" size={18}/></button>
+          <button type="button" className="nav__collapse" aria-label={tr('Hide sidebar')} title={tr('Hide sidebar')} onClick={handleToggleSidebar}><Icon name="panel" size={20}/></button>
+        </div>
+      </div>
       <div className="nav__scroll">
         <button className="st-btn st-btn--primary nav-new" aria-label={tr("New chat")} title={tr("New chat")} onClick={() => runCommand('new')}>
           <Icon name="new-chat" size={18}/><span>{tr("New chat")}</span>
-          {newKeys && <kbd aria-hidden="true" dir="ltr">{bindingKeys(newKeys, MOD).join(' ')}</kbd>}
-        </button>
-        <button type="button" className="navitem nav-search-open" aria-label={tr("Search chats")} aria-haspopup="dialog" onClick={() => runCommand('history')}>
-          <Icon name="search" size={17}/><span className="navitem__text">{tr("Search chats")}</span>
-          {searchKeys && <kbd aria-hidden="true" dir="ltr">{bindingKeys(searchKeys, MOD).join(' ')}</kbd>}
         </button>
         {!collapsed ? <div className="ws">
           <div className="ws__head"><span className="navgroup__label">{tr(workspaces.length <= 1 ? 'Chats' : 'Workspaces')}</span><div className="ws__tools">

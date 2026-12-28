@@ -46,6 +46,10 @@
   --st-nav-material: color-mix(in srgb, var(--st-surface) 68%, transparent);
   --st-fill-hover: color-mix(in srgb, var(--st-ink) 5%, transparent);
   --st-fill-press: color-mix(in srgb, var(--st-ink) 9%, transparent);
+  --st-focus: color-mix(in srgb, var(--st-ink) 58%, var(--st-bg));
+}
+[data-theme='dark'] {
+  --st-focus: color-mix(in srgb, var(--st-ink) 62%, var(--st-bg));
 }
 
 body {
@@ -4432,10 +4436,10 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
   width: 100%;
   min-height: 40px;
   margin-bottom: 8px;
-  padding: 6px 8px 6px 7px;
+  padding: 6px 10px 6px 7px;
   border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--st-info) 22%, var(--st-hairline-strong));
-  background: color-mix(in srgb, var(--st-info) 3.5%, var(--st-surface));
+  border: 1px solid color-mix(in srgb, var(--st-info) 34%, var(--st-hairline-strong));
+  background: color-mix(in srgb, var(--st-info) 8%, var(--st-surface));
   color: var(--st-ink);
   font-size: 13px;
   font-weight: 600;
@@ -4454,22 +4458,22 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
   inset: 0;
   transform-origin: left center;
   transform: scaleX(var(--update-scale, 0));
-  background: color-mix(in srgb, var(--st-info) 12%, transparent);
+  background: color-mix(in srgb, var(--st-info) 16%, transparent);
   pointer-events: none;
   transition: transform var(--st-t-local) var(--st-ease);
 }
 [data-theme='dark'] .nav-update-btn {
-  background: color-mix(in srgb, var(--st-info) 7%, var(--st-surface));
-  border-color: color-mix(in srgb, var(--st-info) 26%, var(--st-glass-rim));
+  background: color-mix(in srgb, var(--st-info) 13%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-info) 38%, var(--st-glass-rim));
 }
 .nav-update-btn:hover:not(:disabled) {
   transform: translateY(-1px);
-  background: color-mix(in srgb, var(--st-info) 6.5%, var(--st-surface));
-  border-color: color-mix(in srgb, var(--st-info) 38%, var(--st-hairline-strong));
+  background: color-mix(in srgb, var(--st-info) 13%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-info) 52%, var(--st-hairline-strong));
 }
 [data-theme='dark'] .nav-update-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--st-info) 12%, var(--st-surface));
-  border-color: color-mix(in srgb, var(--st-info) 42%, var(--st-glass-rim));
+  background: color-mix(in srgb, var(--st-info) 20%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-info) 54%, var(--st-glass-rim));
 }
 .nav-update-btn:active:not(:disabled) {
   transform: translateY(0) scale(0.985);
@@ -4488,17 +4492,18 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
   width: 26px;
   height: 26px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--st-info) 12%, var(--st-surface));
-  border: 1px solid color-mix(in srgb, var(--st-info) 22%, transparent);
-  color: var(--st-info);
+  background: var(--st-info-tint);
+  border: 1px solid color-mix(in srgb, var(--st-info) 32%, transparent);
+  color: var(--st-info-text);
   transition:
     background-color var(--st-t-control) var(--st-ease-standard),
     border-color var(--st-t-control) var(--st-ease-standard),
     color var(--st-t-control) var(--st-ease-standard);
 }
 [data-theme='dark'] .nav-update-btn__icon {
-  background: color-mix(in srgb, var(--st-info) 16%, var(--st-surface));
-  border-color: color-mix(in srgb, var(--st-info) 28%, transparent);
+  background: color-mix(in srgb, var(--st-info) 22%, var(--st-surface));
+  border-color: color-mix(in srgb, var(--st-info) 38%, transparent);
+  color: var(--st-info-text);
 }
 .nav-update-btn__glyph {
   transition: transform var(--st-t-control) var(--st-ease-enter);
@@ -4509,14 +4514,19 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
 .nav-update-btn__spin {
   animation: st-spin 1s linear infinite;
 }
-.nav-update-btn__dot {
+.nav-update-btn__dot,
+.nav-update-btn__pulse {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 6px;
-  height: 6px;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--st-info);
+  box-shadow: 0 0 0 2px var(--st-surface);
+}
+.nav-update-btn__pulse {
+  animation: st-pulse 1.8s var(--st-ease-in-out) infinite;
 }
 .nav-update-btn__label {
   position: relative;
@@ -4527,42 +4537,18 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: left;
-}
-.nav-update-btn__meta {
-  position: relative;
-  z-index: 1;
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex: none;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: var(--st-r-pill);
-  border: 1px solid var(--st-hairline);
-  background: color-mix(in srgb, var(--st-ink) 5%, var(--st-surface));
-  color: var(--st-ink-soft);
-  font-size: 11px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  transition:
-    background-color var(--st-t-control) var(--st-ease-standard),
-    border-color var(--st-t-control) var(--st-ease-standard),
-    color var(--st-t-control) var(--st-ease-standard);
-}
-.nav-update-btn__ver {
-  line-height: 1;
+  color: var(--st-info-text);
 }
 .nav-update-btn__arrow {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  color: var(--st-info-text);
   transform: rotate(-90deg);
   transition: transform var(--st-t-control) var(--st-ease-enter);
 }
-.nav-update-btn:hover:not(:disabled) .nav-update-btn__meta {
-  background: var(--st-primary-bg);
-  border-color: var(--st-primary-edge);
-  color: var(--st-primary-ink);
-}
 .nav-update-btn:hover:not(:disabled) .nav-update-btn__arrow {
-  transform: translateX(1.5px) rotate(-90deg);
+  transform: translateX(2px) rotate(-90deg);
 }
 .nav-update-btn__pct {
   position: relative;
@@ -4570,10 +4556,10 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
   flex: none;
   padding: 2px 7px;
   border-radius: var(--st-r-pill);
-  background: color-mix(in srgb, var(--st-info) 12%, var(--st-surface));
+  background: var(--st-info-tint);
   font-size: 11px;
   font-weight: 600;
-  color: var(--st-info);
+  color: var(--st-info-text);
   font-variant-numeric: tabular-nums;
 }
 .nav-update-btn--rail {
@@ -4586,6 +4572,14 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
   border: 0;
   background: transparent;
 }
+.nav-update-btn--rail .nav-update-btn__dot {
+  top: 4px;
+  right: 4px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .nav-update-btn__pulse { animation: none; }
+}
+html[data-motion='reduced'] .nav-update-btn__pulse { animation: none; }
 
 /* Live Sidebar Visual Browser Stage (.vb-*) */
 @keyframes vbClickRipple {
@@ -5332,7 +5326,7 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
   .vb-cursor__ripple,
   .vb-status__dot,
   .nav-update-btn__dot,
-  .nav-update-btn__meta,
+  .nav-update-btn__pulse,
   .nav-update-btn__pct,
   .artifact-tab,
   .artifact-tab__close,
@@ -5467,7 +5461,7 @@ html[data-motion='reduced'] .rz[data-live] .rz__label {
   color: var(--st-ink);
 }
 
-/* --- P1: Calm Focus Rings & Neutral Input Focus (Zero Green Halo) --- */
+/* --- P1: Calm Neutral Focus Rings & Clean Input Focus (Zero Harsh Blue Outline) --- */
 :focus-visible,
 button:focus-visible,
 a:focus-visible,
@@ -5477,14 +5471,22 @@ a:focus-visible,
   outline-offset: 2px;
 }
 .st-input:focus:not(.st-input--bare) {
-  border-color: var(--st-focus);
+  border-color: color-mix(in srgb, var(--st-ink) 32%, var(--st-line));
   box-shadow: none;
-  outline: 1px solid var(--st-focus);
-  outline-offset: -1px;
+  outline: none;
+}
+.st-input:focus-visible,
+input:not([type='checkbox']):not([type='radio']):not([type='range']):focus-visible,
+textarea:focus-visible {
+  outline: none;
+}
+.select__trigger:focus-visible {
+  outline: 2px solid var(--st-focus);
+  outline-offset: 2px;
 }
 .settings-search:focus-within {
-  border-color: var(--st-focus);
-  box-shadow: 0 0 0 1px var(--st-focus);
+  border-color: color-mix(in srgb, var(--st-ink) 32%, var(--st-line));
+  box-shadow: none;
 }
 .settings-dialog .settings-search .st-input:focus {
   border-color: transparent;

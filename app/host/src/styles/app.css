@@ -1652,7 +1652,7 @@ button {
   text-align: left;
 }
 .select__trigger[aria-expanded='true'] {
-  border-color: var(--st-focus);
+  border-color: color-mix(in srgb, var(--st-ink) 28%, var(--st-line));
 }
 .select__value {
   min-width: 0;

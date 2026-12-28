@@ -103,11 +103,24 @@
   background: var(--trace);
   margin-inline-end: 6px;
 }
-.perf-plot { margin: 18px 1px 23px; }
+.perf-plot { margin: 18px 1px 8px; }
 .perf-chart { position: relative; border-radius: var(--st-r-item); color: var(--trace); }
 .perf-chart svg { display: block; width: 100%; overflow: visible; }
+.perf-scale {
+  position: absolute;
+  inset: 0 auto 6px 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--st-ink-muted);
+}
+.perf-prefill { fill: color-mix(in srgb, var(--st-info) 12%, transparent); }
 .perf-grid { stroke: var(--track); }
 .perf-guide { stroke: var(--st-ink-muted); stroke-dasharray: 3 4; }
+.perf-meta { padding-block: 18px; }
 .perf-axis { color: var(--st-ink-muted); font-size: 13px; margin-top: 3px; }
 .perf-axis span:first-child, .perf-axis span:last-child { white-space: nowrap; }
 .perf-axis span:nth-child(2) { text-align: center; }

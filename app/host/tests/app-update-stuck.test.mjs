@@ -164,7 +164,7 @@ test('Settings opens the same review as the sidebar and only an explicit review 
   assert.doesNotMatch(settings, /startSeamlessUpdate|nativeAction/);
   assert.match(dialog, /role="alert"/);
   assert.match(dialog, /Update when idle/);
-  assert.match(dialog, /Update now/);
+  assert.match(dialog, /Confirm update/);
   assert.match(dialog, /disabled=\{!canStage \|\| busy\}/);
   assert.match(dialog, /startSeamlessUpdate\(s.id\)/);
 });

@@ -1308,15 +1308,6 @@ function Composer({ blank, welcome, chooseFolder, composerRef, loaded, streaming
     const chatMode = session?.preferences?.mode ?? defaultMode;
     const remotePick = useStore(s => s.remoteModel), remoteProviders = useStore(s => s.providers);
     const connection = chosenRemote(remoteProviders, remotePick);
-    const destination = useMemo(() => {
-        if (!connection) return '';
-        const provider = connection.connection;
-        try {
-            // No key, path or query is shown.
-            const host = new URL(provider.baseUrl).host;
-            return host && host !== provider.name ? provider.name + ' · ' + host : provider.name;
-        } catch { return provider.name; }
-    }, [connection?.connection]);
     const canChat = hasModelToChat({ remote: connection, localLoaded: loaded, nativeReady, remoteSelected: !!remotePick });
     const remoteSelected = !!remotePick, isTimeSkip = timeSkipPrompt(draft) !== null;
     const whileBusy = useStore(s => s.whileBusy), parkedList = useStore(s => (session ? s.parked[session.id] : undefined)) ?? NO_PARKED;
@@ -1440,9 +1431,6 @@ function Composer({ blank, welcome, chooseFolder, composerRef, loaded, streaming
             <ChatWelcome key={draftKey} owner={draftKey} compact={!blank}/>
           </Suspense> : !canChat && !streaming && <ModelRecovery compact/>}
           <div className="st-composer" data-awaiting-answer={awaitingQuestion || undefined} data-drafting={!!draft || undefined}>
-          {destination && <div className="composer-destination" role="status">
-            <Icon name="link" size={15}/><span>{tr('Messages and included files go to {0}.', [destination])}</span>
-          </div>}
           {session && <DraftAttachments key={session.id} owner={session.id} onPreview={onPreview} textarea={textareaRef} streaming={streaming}
             onReattach={() => { if (ownsInput()) fileInput.current?.click(); }} onSendWithout={() => void handleSend(true)}
             hasSelection={!!(photos.length || attachedFiles.length)}
@@ -1731,7 +1719,7 @@ function ReplyStats({ message: m, inspecting, onInspect }: {
     return <button type="button" className="xs muted response-stats" aria-expanded={inspecting}
         aria-controls={inspecting ? "chat-performance" : undefined}
         title={tr('Reply details')} onClick={e => onInspect(m.id, e.currentTarget)}>
-        {summary || tr('Reply details')}<Icon name="panel" size={13}/>
+        {summary || tr('Reply details')}
     </button>;
 }
 /** The passages a sent message quoted, one or two lines each; a click shows the rest. */

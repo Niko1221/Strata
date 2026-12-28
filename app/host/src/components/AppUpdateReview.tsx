@@ -133,37 +133,55 @@ export function AppUpdateReview() {
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('strata:update-stage', { detail: action }));
   }, [action]);
-  return <Dialog open={open} className="settings-editor app-update-review" title={tr(scheduled ? 'Scheduled update' : 'Review update')}
+  const summaryNote = !review?.changes.length && review?.notes
+    ? review.notes.split(/\r?\n/).map(line => line.replace(/^[-*#\s]+/, '').trim()).find(Boolean) ?? ''
+    : '';
+  return <Dialog open={open} className="settings-editor app-update-review" title={tr(scheduled ? 'Scheduled update' : 'Update available')}
       onClose={() => setOpen(false)} actions={<>
-        <Btn data-initial-focus onClick={() => setOpen(false)}>{tr(scheduled ? 'Close' : 'Later')}</Btn>
-        {scheduled ? <Btn onClick={() => void cancel()} disabled={sending || stage.state === 'applying'}>{tr('Cancel update')}</Btn>
-          : error ? <Btn onClick={() => void refresh()}>{tr('Try again')}</Btn>
-          : review?.id && <>
-            <Btn disabled={!canStage} onClick={() => void schedule(true)}>{tr('Update when idle')}</Btn>
-            <Btn variant="primary" disabled={!canStage || busy} onClick={() => void schedule(false)}>{tr('Update now')}</Btn>
-          </>}
+        {scheduled ? <>
+          <Btn data-initial-focus onClick={() => setOpen(false)}>{tr('Go back')}</Btn>
+          <Btn onClick={() => void cancel()} disabled={sending || stage.state === 'applying'}>{tr('Cancel update')}</Btn>
+        </> : <>
+          <Btn variant="ghost" onClick={() => setOpen(false)}>{tr('Go back')}</Btn>
+          <Btn data-initial-focus onClick={() => setOpen(false)}>{tr('Later')}</Btn>
+          {error ? <Btn onClick={() => void refresh()}>{tr('Try again')}</Btn>
+            : review?.id && <>
+              {busy && <Btn disabled={!canStage} onClick={() => void schedule(true)}>{tr('Update when idle')}</Btn>}
+              <Btn variant="primary" disabled={!canStage || busy} onClick={() => void schedule(false)}>{tr('Confirm update')}</Btn>
+            </>}
+        </>}
       </>}>
     <div className="stack app-review-body">
       {checking && <p role="status">{tr('Checking for new versions…')}</p>}
       {scheduled && <p role="status">{action} {stage.percent != null && stage.state === 'downloading' ? stage.percent + '%' : ''} {stage.error && tr(stage.error)}</p>}
       {!checking && !review && offer && <p role="status">{tr(offer.message)}</p>}
       {review && <>
-        <div className="app-review-parts">
-          <div><Icon name="layers" size={17}/><strong>{tr('Strata')}</strong><span>{review.app.current} {review.app.offered && '→ ' + review.app.offered}</span></div>
-          <div><Icon name="settings" size={17}/><strong>Control</strong><span>{review.control.current || versions.controlVersion || '—'} {review.control.offered && (review.component === 'control' ? '→ ' : ' · ' + tr('Separate update') + ' ') + review.control.offered}</span></div>
-          <div><Icon name="engine" size={17}/><strong>{tr('Engines')}</strong><span>{tr('Keep installed versions and pins')}</span></div>
-          <div><Icon name="download" size={17}/><strong>{tr('Download')}</strong><span>{review.bytes ? bytesLabel(review.bytes) : tr('Size unavailable')}</span></div>
-        </div>
-        {!!review.changes.length ? <ul>{review.changes.map((line,i) => <li key={i}>{line}</li>)}</ul> : <p className="muted">{tr('A signed summary is unavailable for this release.')}</p>}
-        {!!review.issues.length && <div><strong>{tr('Known issues')}</strong><ul>{review.issues.map((line,i) => <li key={i}>{line}</li>)}</ul></div>}
+        <section className="app-review-whatsnew">
+          <div className="app-review-whatsnew__head">
+            <Icon name="download" size={16}/>
+            <h3>{tr('What’s new')}</h3>
+            {review.bytes ? <span className="small muted">{bytesLabel(review.bytes)}</span> : null}
+          </div>
+          {!!review.changes.length ? <ul>{review.changes.map((line, i) => <li key={i}>{line}</li>)}</ul>
+            : summaryNote ? <p>{summaryNote}</p>
+            : <p className="muted">{tr('Includes stability improvements and the latest Strata updates. Your chats, settings and model files stay safe.')}</p>}
+        </section>
+        {!!review.issues.length && <div><strong>{tr('Known issues')}</strong><ul>{review.issues.map((line, i) => <li key={i}>{line}</li>)}</ul></div>}
         {review.blocked && <p role="alert">{tr('Required component changes need a separate compatibility review. No pins will change.')} {review.required.join(' · ')}</p>}
         {!checking && !review.blocked && !review.id && !scheduled && <p role="alert">{tr('Strata could not verify this package. Check for updates again or use the signed installer from the release page.')}</p>}
-        <p>{tr(review.component === 'app' ? 'Strata restarts after verification. Chats, settings and model files stay on this computer.' : 'Only Control updates. Strata reloads the window and keeps chats, settings and model files.')}</p>
-        {!!models && <p>{tr('Strata stops the following models and loads them again after restarting. {0}', [models])}</p>}
-        <p className="small muted">{tr('Automatic rollback is unavailable for this release. Update when idle waits for work to finish while Strata stays open.')}</p>
+        <p className="small muted">{tr(review.component === 'app' ? 'Strata restarts after verification. Chats, settings and model files stay on this computer.' : 'Only Control updates. Strata reloads the window and keeps chats, settings and model files.')}</p>
+        {!!models && <p className="small muted">{tr('Strata stops the following models and loads them again after restarting. {0}', [models])}</p>}
         {busy && !scheduled && <p role="status">{blocker && tr(blocker)} {tr('Finish active work or choose Update when idle.')}</p>}
         {offer?.installPathWarning && <p role="status">{offer.installPathWarning}</p>}
-        <details><summary>{tr('Release notes')}</summary><p dir="auto">{review.notes || tr('No release notes were provided.')}</p>
+        <details>
+          <summary>{tr('Version details')}</summary>
+          <div className="app-review-parts">
+            <div><Icon name="layers" size={17}/><strong>{tr('Strata')}</strong><span>{review.app.current} {review.app.offered && '→ ' + review.app.offered}</span></div>
+            <div><Icon name="settings" size={17}/><strong>Control</strong><span>{review.control.current || versions.controlVersion || '—'} {review.control.offered && (review.component === 'control' ? '→ ' : ' · ' + tr('Separate update') + ' ') + review.control.offered}</span></div>
+            <div><Icon name="engine" size={17}/><strong>{tr('Engines')}</strong><span>{tr('Keep installed versions and pins')}</span></div>
+            <div><Icon name="download" size={17}/><strong>{tr('Download')}</strong><span>{review.bytes ? bytesLabel(review.bytes) : tr('Size unavailable')}</span></div>
+          </div>
+          {review.notes && <p dir="auto">{review.notes}</p>}
           {release && <a href={release} target="_blank" rel="noreferrer">{tr('Open release page')} <Icon name="link" size={14}/></a>}
         </details>
       </>}

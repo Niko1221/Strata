@@ -2834,6 +2834,12 @@ async function api(req, res, path, method, url) {
     if (!shellNotifier || typeof b.title !== 'string') return send({ updated: false });
     try { return send(await shellNotifier.setTitle(b.title)); } catch { return send({ updated: false }); }
   }
+  if (is('GET', '/api/shell/window')) return send(await appUi.windowState());
+  if (is('POST', '/api/shell/window')) {
+    const b = await readBody(req);
+    const result = await appUi.windowAction(typeof b.action === 'string' ? b.action : '');
+    return json(res, result.status ?? 200, result);
+  }
   /* The mode holds from the next tool call on, goal and helpers included (setMode). */
   if (is('POST', '/api/chat/mode')) {
     const b = await readBody(req);

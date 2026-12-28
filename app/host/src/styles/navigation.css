@@ -1,3 +1,100 @@
+/* Custom integrated top window chrome (Windows borderless + macOS Overlay titlebar). */
+.app[data-custom-chrome='true'] {
+  --st-titlebar-h: 34px;
+  grid-template-rows: var(--st-titlebar-h) minmax(0, 1fr);
+}
+.app[data-custom-chrome='true'] > .nav,
+.app[data-custom-chrome='true'] > .main {
+  grid-row: 2;
+}
+.app[data-custom-chrome='true']:not([data-layout='desktop']) > .nav {
+  top: var(--st-titlebar-h);
+}
+@media (min-width: 768px) {
+  .app[data-custom-chrome='true']:not([data-focus='true']) > .main {
+    margin-top: 0;
+  }
+}
+.window-titlebar {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  height: var(--st-titlebar-h);
+  min-width: 0;
+  user-select: none;
+  -webkit-user-select: none;
+  background: transparent;
+  color: var(--st-ink-muted);
+  z-index: 30;
+}
+.window-titlebar[data-platform='darwin'] {
+  padding-inline-start: 78px;
+}
+.window-titlebar__drag {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 14px;
+  cursor: default;
+}
+.window-titlebar__mark {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  opacity: 0.85;
+}
+.window-titlebar__title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--st-ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.window-titlebar__controls {
+  display: inline-flex;
+  align-items: stretch;
+  flex: none;
+}
+.window-titlebar__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--st-ink-soft);
+  cursor: pointer;
+  transition: background-color var(--st-t-micro) var(--st-ease-standard), color var(--st-t-micro) var(--st-ease-standard);
+}
+.window-titlebar__btn:hover {
+  background: var(--st-fill-hover);
+  color: var(--st-ink);
+}
+.window-titlebar__btn:active {
+  background: var(--st-fill-press);
+}
+.window-titlebar__btn--close:hover {
+  background: var(--st-danger);
+  color: var(--st-surface);
+}
+[data-theme='dark'] .window-titlebar__btn--close:hover {
+  color: var(--st-ink);
+}
+.window-titlebar__btn--close:active {
+  background: color-mix(in srgb, var(--st-danger) 86%, var(--st-ink));
+  color: var(--st-surface);
+}
+[data-theme='dark'] .window-titlebar__btn--close:active {
+  color: var(--st-ink);
+}
+
 /* A hidden sidebar takes no space and is inert. Keep the track while animating so
    the reading column follows the same grid on open and close. */
 .app[data-layout='desktop']:not([data-focus='true']) > .nav {
@@ -26,7 +123,7 @@
 .app[data-sidebar-hidden='true']:not([data-nav-open]):dir(rtl) > .nav { transform: translateX(100%); }
 /* Shared icon rail and shortcut column for the primary navigation. */
 .app .nav__scroll { padding-top: 10px; gap: 5px; }
-.app .nav__scroll > :is(.nav-new, .nav-search-open) {
+.app .nav__scroll > .nav-new {
   flex: none;
   justify-content: flex-start;
   min-height: 38px;
@@ -38,15 +135,23 @@
   white-space: normal;
   text-align: start;
 }
-.app .nav__scroll > .nav-search-open { margin-bottom: 0; padding-inline: 12px; }
-.nav__scroll > :is(.nav-new, .nav-search-open) kbd {
-  flex: none;
-  margin-inline-start: auto;
-  font: 400 var(--st-fs-xs)/1.3 var(--st-font);
-  color: var(--st-ink-muted);
-  white-space: nowrap;
-}
 .app .nav .nav__top { padding-inline: 22px 12px; }
+.nav__top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.menu__badge {
+  margin-inline-start: auto;
+  padding: 1px 7px;
+  border-radius: var(--st-r-pill);
+  background: var(--st-surface-2);
+  color: var(--st-ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
 .app .nav .ws { gap: 5px; margin-top: 9px; }
 .app .nav .ws__head { padding-inline-start: 12px; }
 .app .nav .ws__head .navgroup__label { font-weight: 500; font-size: 13px; }
@@ -229,7 +334,7 @@
 }
 .history-query input::-webkit-search-cancel-button { display: none; }
 .history-query:has(input:focus) {
-  box-shadow: inset 0 -2px var(--st-focus);
+  box-shadow: inset 0 -1px color-mix(in srgb, var(--st-ink) 32%, var(--st-line));
 }
 @media (forced-colors: none) {
   .history-query:has(input:focus) input:focus-visible { outline: none; }

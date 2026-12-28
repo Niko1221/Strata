@@ -57,5 +57,21 @@
  "uiChat4": "Gestoppt · Teilantwort",
  "uiChat5": "Vor der Antwort gestoppt",
  "uiChat6": "Antwort unterbrochen · Teilantwort",
- "uiChat7": "Antwort unterbrochen"
+ "uiChat7": "Antwort unterbrochen",
+ "uiRev1": "Seitenleiste schließen",
+ "uiRev2": "Seitenleiste öffnen",
+ "uiRev3": "Update bestätigen",
+ "uiRev4": "Neuigkeiten",
+ "uiRev5": "Enthält Stabilitätsverbesserungen und die neuesten Strata-Updates. Ihre Chats, Einstellungen und Modelldateien bleiben sicher erhalten.",
+ "uiRev6": "Für die Ausführung dieses Modells wird eine Engine benötigt.",
+ "uiRev7": "Diese Engine ist für eine andere GPU gedacht. Installieren Sie die passende Engine, bevor Sie dieses Modell starten.",
+ "uiRev8": "Engine herunterladen",
+ "uiRev9": "Frühere & verfügbare Engines",
+ "uiRev10": "Zum Download verfügbar",
+ "uiRev11": "Laden Sie zusätzliche Engines für weitere Modelle auf diesem Computer herunter.",
+ "uiRev12": "Fenster minimieren",
+ "uiRev13": "Fenster maximieren",
+ "uiRev14": "Fenster wiederherstellen",
+ "uiRev15": "Fenster schließen",
+ "uiRev16": "Cloud-Modelle"
 }

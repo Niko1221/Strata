@@ -42,3 +42,6 @@
   .engine-list .engine-row > .st-icon { display: none; }
 }
 .engine-list .library-row__buttons { max-width: 100%; }
+.engine-picker-row { align-items: flex-end; }
+.engine-picker-row__select { flex: 1; min-width: min(240px, 100%); display: grid; gap: 6px; }
+.engine-row__text h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

@@ -57,5 +57,21 @@
  "uiChat4": "Stopped · Partial answer",
  "uiChat5": "Stopped before a reply",
  "uiChat6": "Reply interrupted · Partial answer",
- "uiChat7": "Reply interrupted"
+ "uiChat7": "Reply interrupted",
+ "uiRev1": "Close sidebar",
+ "uiRev2": "Open sidebar",
+ "uiRev3": "Confirm update",
+ "uiRev4": "What’s new",
+ "uiRev5": "Includes stability improvements and the latest Strata updates. Your chats, settings and model files stay safe.",
+ "uiRev6": "An engine is needed before this model can run.",
+ "uiRev7": "This engine is for a different GPU. Install the right engine before running this model.",
+ "uiRev8": "Download engine",
+ "uiRev9": "Past & available engines",
+ "uiRev10": "Available to download",
+ "uiRev11": "Download additional engines for other models on this computer.",
+ "uiRev12": "Minimize window",
+ "uiRev13": "Maximize window",
+ "uiRev14": "Restore window",
+ "uiRev15": "Close window",
+ "uiRev16": "Cloud models"
 }

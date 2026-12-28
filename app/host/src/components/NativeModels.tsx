@@ -619,6 +619,10 @@ export function NativeModels({ onOtherModels, onImport }: {
     // A direct load uses only the saved settings for this exact version.
     async function loadSaved(entry: LibraryEntry) {
         if (!native || pending || active || listPending || native.error || !native.available || (!(expert && multiple) && running.some(inUse))) return;
+        if (engineMissingFor(native, entry.family?.family ?? entry.version?.sourceFamily)) {
+            openEngineReview(true);
+            return;
+        }
         const request = savedLoad(entry, native, expert && multiple);
         const launched = followLaunch();
         if (!request) return;
@@ -970,7 +974,7 @@ export function NativeModels({ onOtherModels, onImport }: {
      </> : null)}
      {!lostTarget && unavailable && !notOffered && !selectedSize?.needsNewerEngine && <p className="small muted" role="status">{tr(unavailable)}</p>}
      <Btn size="sm" icon="engine" variant="ghost" onClick={() => leaveEditor(() => { setPanel(false); setView('engines'); })}>{tr('Manage engines')}</Btn>
-     <EngineWarning native={native} family={selectedFamily?.family} onReview={() => openEngineReview(true)}/>
+     {installed?.ready ? <EngineWarning native={native} family={selectedFamily?.family} onReview={() => openEngineReview(true)}/> : null}
      {engineUpdate}
      {installed?.update && !selectedSize?.custom ? <V3UpdateCard model={selectedSize!.id} update={installed.update} hint={q4?.update_hint} runningModel={!!loadedSelected} busy={!!active || pending || !!(loadedSelected && inUse(loadedSelected))} job={native?.jobs.filter(j => j.kind === 'update-model' && j.model === selectedSize!.id).at(-1)} onStart={async () => { await perform(async () => { const result = await nativeAction<NativeJob>('operations', { kind: 'update-model', args: { model: selectedSize!.id } }); setJobId(result.id); }); }}/> : null}
      {!active && installed && moveNote(installed) ? <p className="small muted native-move-note" role="status">{tr(moveNote(installed)!)}</p> : null}
@@ -1042,14 +1046,14 @@ export function NativeModels({ onOtherModels, onImport }: {
               <p>{tr(gpuUnavailable(native)!)}</p></div>
               <Btn size="sm" icon="refresh" onClick={retryInventory}>{tr('Check again')}</Btn>
               <Btn size="sm" onClick={() => setView('api')}>{tr('API connections')}</Btn>
-            </section> : <EngineWarning native={native} family={selectedFamily?.family} onReview={() => openEngineReview(true)}/>}
+            </section> : view === 'library' && readyIds.size > 0 ? <EngineWarning native={native} family={selectedFamily?.family} onReview={() => openEngineReview(true)}/> : null}
             {!panel && engineUpdate}
             {view === 'discover' ? <Suspense fallback={<ModelsLoading label={tr('Loading…')}/>}><ModelDiscover native={native} families={families}
                   pending={pendingRow} multiple={expert && multiple}
                   onLoad={row => void loadSaved(row)} onUnload={id => void loadedAction('instances/' + id + '/unload')}
                   onDownload={version => void downloadVersion(version)} onConfigure={configure} onImport={onImport ?? onOtherModels}/></Suspense> :
               <ModelLibrary native={native} families={families} activeChats={!panel && activeChats} remoteChat={remoteChat} streaming={streaming} pending={pendingRow} multiple={expert && multiple}
-                  onInstance={path => void loadedAction(path)} onExtra={reviewExtra} onLoad={row => void loadSaved(row)} onBrowse={() => setView('discover')}
+                  onInstance={path => void loadedAction(path)} onExtra={reviewExtra} onLoad={row => void loadSaved(row)} onReviewEngine={() => openEngineReview(true)} onBrowse={() => setView('discover')}
                   onImport={onImport ?? onOtherModels} onManage={() => setManage(true)} onConfigure={configure} onOther={onOtherModels}/>}
             </>}
           </>}

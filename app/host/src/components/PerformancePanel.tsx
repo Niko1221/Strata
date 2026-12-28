@@ -5,7 +5,6 @@ import { formatPrompt, formatSpeed, useChatReadout } from './TelemetryPopover';
 import { ReplySpeedChart, preciseTime } from './ReplySpeedChart';
 import { api } from '../lib/client';
 import { roomBeforeSummary, type CompactionModel } from '../lib/compaction-room';
-import { writeClipboardText } from '../lib/clipboard';
 import { localeTag, tr } from '../lib/i18n';
 import { go, useStore } from '../lib/store';
 import { nativeState, subscribeNative } from '../lib/native';
@@ -15,7 +14,7 @@ import { defaultGpuSet, gpuId, gpuMetric, gpuTotalShown, hasReading, shortGpuNam
 import { engineTime } from '../lib/monitor-activity';
 import { isStale, staleMs } from '../lib/monitor-display';
 import { replyPerformance } from '../lib/reply-performance';
-import { benchmarkSummary, replyComparison, replyTimeline } from '../lib/performance-insights';
+import { replyComparison, replyTimeline } from '../lib/performance-insights';
 import type { ChatMessage, MonitorState, Session } from '../lib/types';
 import '../styles/performance.css';
 
@@ -244,26 +243,6 @@ function ReplyDetails({reply, info, now, messages}: {
   </Details>;
 }
 
-function CopyBenchmark({ reply, makeText }: {reply: ChatMessage; makeText: () => string}) {
-  const [notice,setNotice] = useState<{failed?:string} | null>(null);
-  useEffect(() => {
-    if (!notice || notice.failed) return;
-    const id = setTimeout(()=>setNotice(null),2000);
-    return () => clearTimeout(id);
-  },[notice]);
-  const copy = tr('Copy performance summary');
-  return <>
-    <button className="st-btn st-btn--icon" type="button" disabled={!!reply.streaming} aria-label={copy} title={copy}
-      onClick={async () => {
-        const text = makeText();
-        setNotice(await writeClipboardText(text) ? {} : {failed:text});
-      }}><Icon name={notice && !notice.failed ? 'check' : 'copy'} size={18}/></button>
-    <div role="status" className="perf-feedback">{notice && (notice.failed ?
-      <><label>{tr('Couldn’t copy')}<textarea readOnly value={notice.failed} onFocus={e => e.currentTarget.select()}/></label>
-        <button type="button" className="st-btn" onClick={()=>setNotice(null)}>{tr('Close')}</button></> : tr('Copied'))}</div>
-  </>;
-}
-
 function activeContext(reply: ChatMessage) {
   const tokens = !reply.agentTurn && hasReading(reply.inputTokens) && hasReading(reply.tokens)
     ? reply.inputTokens + reply.tokens : null;
@@ -287,7 +266,6 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
   const { used, max } = earlier ? activeContext(selected) : {
     used: last ? m.used : ready && !remote ? 0 : null, max: !last && (remote || !ready) ? null : m.max,
   };
-  const names = useStore(s => s.library?.variants);
   const residency = !remote && !ready && (status === 'Unloaded · Loads on send' || status === 'Loading model…');
   const phase = earlier ? 'Earlier reply' : !reply || reply.streaming || residency ? status : reply.stopped ? 'Stopped' : reply.error ? 'Error' : 'Last reply';
   const example = reply?.usageSource === 'demo' || reply?.demo || reply?.example;
@@ -297,10 +275,6 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
   return <aside id="chat-performance" className="performance" aria-label={title} data-inline={inline || undefined}>
     <header>
       <Icon name="activity" size={21}/><h2>{title}</h2>
-      {reply && info && <CopyBenchmark key={reply.id} reply={reply} makeText={() => {
-        const catalogName = names?.find(n => n.catalog && !n.local && n.name === reply.model)?.name;
-        return benchmarkSummary(reply, {tr,locale:localeTag(),catalogName,used,max,speed,promptSpeed:prompt,peakTps:info.peak});
-      }}/>}
       <button ref={close} data-initial-focus type="button" title={tr('Close')} aria-label={tr('Close')} className="st-btn st-btn--icon" onClick={onClose}>
         <Icon name="x" size={18}/>
       </button>
@@ -332,14 +306,16 @@ export function PerformancePanel({session, replyId, inline, pinned, onPin, onLat
                 {speed === null && prompt === null && <p>{tr(reply.streaming ? 'Waiting for speed' : 'Speed unavailable')}</p>}
                 {info.ttftMs !== null && <Row label="First token">{preciseTime(info.ttftMs)}</Row>}
               </div>}
-          {reply.model && <Row label="Model">{reply.model}</Row>}
-          <Row label="Input tokens">{count(reply.inputTokens)}</Row>
-          {reply.tokens != null && reply.tokens > 0 && <Row label="Output tokens">{reply.usageSource === 'estimated' || (reply.streaming && estimate) ? '≈' : ''}{count(reply.tokens)}</Row>}
-          <ReplyDetails reply={reply} info={info} now={now} messages={session.messages}/>
         </> : <p>{tr(residency || (remote && !ready) ? status : ready ? 'Speed and timing will appear with the first reply.' : 'Load a model to start chatting.')}</p>}
       </section>
       {(reply || ready) && <Context used={used} max={max} pinned={pinned} onPin={onPin} local={!apiModel && !earlier && ready}
         parts={earlier ? undefined : attributed?.context.parts}/>}
+      {info && reply && session && <section className="perf-meta">
+        {reply.model && <Row label="Model">{reply.model}</Row>}
+        <Row label="Input tokens">{count(reply.inputTokens)}</Row>
+        {reply.tokens != null && reply.tokens > 0 && <Row label="Output tokens">{reply.usageSource === 'estimated' || (reply.streaming && estimate) ? '≈' : ''}{count(reply.tokens)}</Row>}
+        <ReplyDetails reply={reply} info={info} now={now} messages={session.messages}/>
+      </section>}
       {!apiModel && <Device/>}
     </div>
     <footer><button type="button" className="menu__item" onClick={() => go('monitor')}><Icon name="gauge" size={19}/>

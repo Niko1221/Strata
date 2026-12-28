@@ -175,7 +175,9 @@ test('no recognised engine: the app still downloads, warns in the card, and load
   const models = readSource(new URL('../src/components/NativeModels.tsx', import.meta.url), 'utf8');
   assert.match(models, /<EngineWarning native=\{native\}[^>]*onReview=\{\(\) => openEngineReview\(true\)\}/);
   const warn = readSource(new URL('../src/components/EngineWarning.tsx', import.meta.url), 'utf8');
-  assert.match(warn, /The model will download, but it may not run until the right engine is installed \(Models → Engines\)\./);
+  assert.match(warn, /An engine is needed before this model can run\./);
+  assert.match(warn, /tr\("Hide"\)/, 'engine notice can always be hidden');
+  assert.doesNotMatch(warn, /native\?\.engine\?\.notice/, 'raw CLI wall is never dumped into the UI');
   // the install is not refused for a missing engine (only the engine-minimum refusal for a version that is too old stays)
   assert.doesNotMatch(source.slice(source.indexOf('async function install(job,args)'), source.indexOf('function terminate')), /engine\.usable/);
 });

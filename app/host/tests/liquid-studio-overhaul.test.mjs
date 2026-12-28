@@ -339,7 +339,7 @@ test('Preview sidebar subbar, HTML Preview/Code toggle, header context meter, un
   assert.match(panel, /label:\s*'Read'[\s\S]*?label:\s*'Source'/);
   assert.match(toolbar, /<HeaderContextMeter session=\{session\} open=\{performance.open\}[^>]*onToggle=\{performance.toggle\}[^>]*pinned=\{performance.pinned\}/);
   assert.match(chat,/PerformancePanel session=\{session\} replyId=\{performance.replyId\}/);
-  assert.match(toolbar, /className="chat-files-button"[\s\S]*?onSelect\(FILES_ID\);[\s\S]*?\{fileCount\}/, 'Files opens the conversation index and reports its count');
+  assert.match(toolbar, /openFiles[\s\S]*?onSelect\(FILES_ID\);[\s\S]*?Files[\s\S]*?\{fileCount\}/, 'Files lives inside the chat options dropdown, opens the conversation index, and reports its count');
   assert.match(telemetry, /liveDecodeTps[\s\S]*?tok\/s/);
   assert.match(toolbar, /className="st-btn st-btn--icon chat-preview-toggle"/);
   assert.match(toolbar, /data-unseen=\{unseenPreview \|\| undefined\}/);
@@ -379,7 +379,7 @@ test('Markdown file/path split coloring, nested step lists, hidden FolderChip af
   assert.match(chatSrc, /<h2 id="chat-invitation" tabIndex=\{-1\}>\{tr\("What are we working on\?"\)\}<\/h2>/);
   assert.match(chatSrc, /<ChatStart ready=\{canChat\} drafting=\{drafting\}/);
   assert.doesNotMatch(chatSrc, /<UsageDashboard/);
-  assert.match(toolbarSrc, /usage && <Suspense.*<UsageDashboard/);
+  assert.doesNotMatch(toolbarSrc, /Usage dashboard/, 'chat options dropdown stays minimal: Files, Response settings, and Download session log');
   assert.match(usageSrc, /usage-heatmap/);
 
   // Composer order: + -> thinking effort -> mode -> spacer -> DictationControl, and conditional icon-only Send

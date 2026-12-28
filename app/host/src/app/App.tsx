@@ -9,6 +9,8 @@ import { fetchUpdateCheck, publishUpdateCheck, useInstalledVersions } from '../l
 import { failedRetriesAfter, hostSeemsStopped } from '../lib/connection-retry';
 import { AppUpdateReview } from '../components/AppUpdateReview';
 import { DesktopActions } from '../components/DesktopActions';
+import { WindowTitleBar } from '../components/WindowTitleBar';
+import { useAppMode } from '../lib/app-mode';
 import { Sidebar } from './Sidebar';
 import { CommandPalette } from './CommandPalette';
 import { ShortcutsDialog } from './Shortcuts';
@@ -105,9 +107,12 @@ function AppShell() {
     const { module: help, ...helpLoad } = useAsyncScreen(loadModelHelp, helpOpen || engineOpen);
     const settingsWanted = location.query.get('settings') === '1';
     const { module: settingsCode, ...settingsLoad } = useAsyncScreen(loadSettings, settingsWanted);
+    const appMode = useAppMode();
+    const customChrome = appMode.mode === 'window' && appMode.customChrome === true;
     const route = location.route === 'tuning' ? 'models' : location.route;
     const screen = route === 'chat' || route === 'settings' ? null : screens[route];
-    return (<div className="app" data-sidebar-hidden={compact || sidebarHidden || undefined} data-layout={mobile ? 'mobile' : compact ? 'compact' : 'desktop'} data-nav-open={navOpen || undefined} data-focus={focus && location.route === 'chat' || undefined}>
+    return (<div className="app" data-custom-chrome={customChrome || undefined} data-sidebar-hidden={compact || sidebarHidden || undefined} data-layout={mobile ? 'mobile' : compact ? 'compact' : 'desktop'} data-nav-open={navOpen || undefined} data-focus={focus && location.route === 'chat' || undefined}>
+      {customChrome && <WindowTitleBar title={windowTitle} platform={appMode.platform}/>}
       {ready && <><DesktopActions/><AppUpdateReview/></>}
       <Sidebar containerRef={navRef}/>
       {tr(navOpen && compact ? <button className="nav-scrim" tabIndex={-1} aria-hidden="true" aria-label={tr("Close navigation")} onClick={() => setNavOpen(false)}/> : null)}

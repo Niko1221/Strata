@@ -118,13 +118,14 @@ export function createEngineLibrary({ control, native, otherWork = () => false, 
     if (response.status !== 200) return response;
     if (list.policy_version !== 1) return fail('Update Strata to manage engine versions.', 501);
     const group = list.families.find(group => group.family === family);
-    if (!group || group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
-    const engine = group.engines.find(e => e.identity === identity && e.folder === request.folder);
     if (action === 'stage') {
+      if (group && group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
       if (!offers.some(offer => offer.family === family && offer.identity === identity)) return fail('Check for engine updates again.');
       if (list.busy || !idle(native.state())) return fail('Unload models and wait for active work to finish first.');
       return reply({ job: await native.operation('update-engine', { stageEngine: identity }) });
     }
+    if (!group || group.revision !== revision) return fail('Engines or models changed. Review the versions again.');
+    const engine = group.engines.find(e => e.identity === identity && e.folder === request.folder);
     if (!engine) return fail('Choose an installed engine from the list.', 400);
     if (action === 'remove' && (!engine.can_delete || engine.previous || engine.pinned || engine.active || engine.running)) return fail('This engine is protected.');
     if (action === 'use' && (!engine.fits || engine.other_card || !['keep','follow'].includes(policy) || !(engine.active || engine.can_use))) return fail('Choose a compatible engine.', 400);

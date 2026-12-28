@@ -790,6 +790,60 @@ fn open_helper_window_on_main_thread(app: &AppHandle, host_port: u16, session: &
         .map_err(|_| "the helper window did not open on the UI thread in time".to_string())?
 }
 
+/// Parse an allowed window-chrome command from `/shell/window?action=...`.
+pub(crate) fn parse_window_action(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "drag" => Some("drag"),
+        "minimize" => Some("minimize"),
+        "toggle-maximize" => Some("toggle-maximize"),
+        "close" => Some("close"),
+        _ => None,
+    }
+}
+
+/// Read or control the main desktop window on Tauri's UI thread (required by WebView2 and AppKit).
+fn window_control_on_main_thread(app: &AppHandle, action: Option<&'static str>) -> Result<serde_json::Value, String> {
+    let (sent, received) = mpsc::sync_channel(1);
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        use tauri::Manager;
+        let result = match app_for_main.get_webview_window("main") {
+            None => Err("main window is unavailable".to_string()),
+            Some(window) => {
+                match action {
+                    None => {}
+                    Some("drag") => { let _ = window.start_dragging(); }
+                    Some("minimize") => { let _ = window.minimize(); }
+                    Some("toggle-maximize") => {
+                        if window.is_maximized().unwrap_or(false) {
+                            let _ = window.unmaximize();
+                        } else {
+                            let _ = window.maximize();
+                        }
+                    }
+                    Some("close") => {
+                        if !(crate::shell::read_prefs().tray && crate::tray::hide(&app_for_main)) {
+                            let _ = window.close();
+                        }
+                    }
+                    Some(_) => {}
+                }
+                let maximized = window.is_maximized().unwrap_or(false);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "available": true,
+                    "maximized": maximized,
+                    "customChrome": cfg!(any(target_os = "windows", target_os = "macos")),
+                    "platform": std::env::consts::OS,
+                }))
+            }
+        };
+        let _ = sent.send(result);
+    }).map_err(|e| format!("could not schedule window action: {e}"))?;
+    received.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "the window action did not finish on the UI thread in time".to_string())?
+}
+
 fn handle(
     mut stream: TcpStream,
     app: &AppHandle,
@@ -874,6 +928,20 @@ fn handle(
         ("GET", "/app-update/status") => respond(&mut stream, "200 OK", &progress.lock().unwrap().json()),
         ("GET", "/shell/tray") => respond(&mut stream, "200 OK", &serde_json::json!({"available": crate::tray::available(app)})),
         ("POST", p) if p.starts_with("/shell/tray?") => respond(&mut stream, "200 OK", &crate::tray::sync(app,p)),
+        ("GET", "/shell/window") => match window_control_on_main_thread(app, None) {
+            Ok(value) => respond(&mut stream, "200 OK", &value),
+            Err(e) => respond(&mut stream, "503 Service Unavailable", &serde_json::json!({ "available": false, "error": e })),
+        },
+        ("POST", p) if p.starts_with("/shell/window") => {
+            let raw = crate::shell::query_value(p, "action").unwrap_or_default();
+            match parse_window_action(&raw) {
+                None => respond(&mut stream, "400 Bad Request", &serde_json::json!({ "error": "unsupported window action" })),
+                Some(action) => match window_control_on_main_thread(app, Some(action)) {
+                    Ok(value) => respond(&mut stream, "200 OK", &value),
+                    Err(e) => respond(&mut stream, "503 Service Unavailable", &serde_json::json!({ "ok": false, "error": e })),
+                },
+            }
+        }
         ("POST", p) if p.starts_with("/shell/helper?") => {
             let session = crate::shell::query_value(p, "sessionId").unwrap_or_default();
             let helper = crate::shell::query_value(p, "helperId").unwrap_or_default();
@@ -1016,6 +1084,16 @@ mod tests {
         assert!(!same("abc123", "abc124"));
         assert!(!same("abc123", "abc12"));
         assert!(!same("", "x"));
+    }
+
+    #[test]
+    fn window_action_accepts_only_known_chrome_commands() {
+        for ok in ["drag", "minimize", "toggle-maximize", "close", " drag "] {
+            assert!(parse_window_action(ok).is_some(), "{ok}");
+        }
+        for bad in ["", "maximize", "eval", "quit", "destroy", "drag;close"] {
+            assert!(parse_window_action(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

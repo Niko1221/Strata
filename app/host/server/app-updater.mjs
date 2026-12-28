@@ -31,6 +31,8 @@ export function createAppUpdater({ env = process.env, fetcher = fetch, sleep = m
   const alreadyRunning = error => error?.status === 409 && /already running/i.test(String(error?.message ?? ''));
   return {
     tray: (flags) => flags ? call(`/shell/tray?${new URLSearchParams(flags)}`, 'POST', 5000) : call('/shell/tray', 'GET', 5000),
+    windowState: () => call('/shell/window', 'GET', 5000, 'The Strata window state is unavailable'),
+    windowAction: (action) => call(`/shell/window?${new URLSearchParams({ action })}`, 'POST', 5000, 'The Strata window could not run that action'),
     openHelper: (sessionId, helperId, name) => call(
       `/shell/helper?${new URLSearchParams({ sessionId, helperId, name })}`, 'POST', 10_000,
       'The Strata app could not open the helper window',

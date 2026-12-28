@@ -51,7 +51,7 @@ test('a local model or a ready native instance alone is also a model to chat wit
 test('the composer and the sidebar chip use the shared helpers', () => {
   const chat = src('screens/Chat.tsx'), side = src('app/Sidebar.tsx');
   assert.ok(chat.includes('const connection = chosenRemote(remoteProviders, remotePick);'));
-  assert.ok(chat.includes('className="composer-destination"'), 'names the API destination before sending');
+  assert.ok(!chat.includes('className="composer-destination"'), 'omits redundant external API destination banner inside chat');
   assert.ok(chat.includes('hasModelToChat({ remote: connection, localLoaded: loaded,'), 'the composer asks the picked API model itself');
   assert.ok(chat.includes('showNoModelHint({ streaming, canChat,'), 'the line uses the helper');
   assert.ok(side.includes('<NavLink route="models"'), 'the idle sidebar has one Models link');

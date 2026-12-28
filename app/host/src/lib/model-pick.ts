@@ -46,7 +46,7 @@ export function loadUnavailable(id: string, native: NativeState, version?: Catal
   const family = version?.sourceFamily ?? Object.keys(SHAPE_BY_FAMILY).find(f => id?.startsWith(f + '-')) ?? id;
   const reason = gpuUnavailable(native) || backendReason(native.hardware, family, version?.model ?? id, version);
   if (reason) return reason;
-  if (!compatibleEngine(native, family, version, id)) return native.engine?.notice || 'Install a compatible engine to load this model.';
+  if (!compatibleEngine(native, family, version, id)) return 'Install a compatible engine to load this model.';
   if (version?.qwen4?.mode === 'short' || version?.qwen4?.feasible === false ||
       version?.glimmer?.feasible === false || version?.dsv41?.feasible === false ||
       version?.ling32?.feasible === false || version?.nemochonk?.feasible === false) return 'This model does not fit the selected setup.';

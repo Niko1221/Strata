@@ -733,6 +733,8 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     // the host, which opens it in the default browser (#5072, #4721). Without it the mode was null and the click called window.open,
     // which the app window ignores. The Linux shell sets the same variable in supervisor.rs.
     cmd.env("STRATA_UI_MODE", "window");
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    cmd.env("STRATA_CUSTOM_CHROME", "1");
     // The signed app updater (Tauri) is reached by the host through a token-protected loopback bridge.
     let bridge = updater::start(app, random_token(), port);
     updater::apply_env(&mut cmd, app, bridge.as_ref());
@@ -1205,6 +1207,16 @@ fn run_embedded() {
         })
         .on_window_event(|window, event| {
             tray::window_event(window, event);
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Resized(_)) {
+                if let Some(webview) = window.app_handle().get_webview_window("main") {
+                    let maximized = webview.is_maximized().unwrap_or(false);
+                    let _ = webview.eval(&format!(
+                        "window.dispatchEvent(new CustomEvent('strata:window-state', {{ detail: {{ maximized: {} }} }}))",
+                        maximized
+                    ));
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" && shell::read_prefs().tray && tray::hide(window.app_handle()) {
                     api.prevent_close();
@@ -1242,6 +1254,12 @@ fn open_window(app: &tauri::App, port: u16, shell_token: &str) -> Result<(), Box
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url)).title("Strata").inner_size(1440.0, 920.0).min_inner_size(900.0, 600.0)
         .devtools(devtools_wanted(std::env::var("STRATA_DEVTOOLS").ok().as_deref()))
         .initialization_script(window_token_script(port, &app.try_state::<WindowToken>().map(|t| t.0.clone()).unwrap_or_default()));
+    // Integrated custom top window chrome on Windows (borderless with native shadow/Aero Snap) and macOS (overlay traffic lights);
+    // Linux keeps native window-manager decorations so Wayland/X11 window controls and menus stay predictable.
+    #[cfg(target_os = "windows")]
+    let builder = builder.decorations(false).shadow(true);
+    #[cfg(target_os = "macos")]
+    let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
     // Dropping pictures on the chat (QA report 1, item 4). Windows: the shell's own file-drop handler is off, because with it on the system hands
     // the dropped file to the shell and the page never sees it; with it off the page gets ordinary drag and drop events (app/host DropZone), as
     // in a browser. Linux and macOS: the page gets the drag events but WebKit gives it no files, so the handler stays on and the shell passes the

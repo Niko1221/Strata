@@ -308,7 +308,7 @@ function VersionChoices({ versions, selectedId, selectedPle, native, hardware, c
     <div className="version-head">
       {searchable ? <div className="version-search">
         <Icon name="search" size={16}/>
-        <input ref={search} type="search" className="st-input" autoComplete="off" spellCheck={false}
+        <input ref={search} type="search" className="st-input st-input--bare" autoComplete="off" spellCheck={false}
           aria-label={tr('Search versions')} placeholder={tr('Search versions')} value={query} aria-controls={id}
           onChange={event => updateSearch(event.target.value)}/>
         {searching && <span role="status">{filtered.length} / {entries.length}</span>}

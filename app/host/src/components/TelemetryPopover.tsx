@@ -4,7 +4,6 @@ import { remoteReadiness } from '../lib/composer-model';
 import { chatInstance, instanceReady, localModelStatus, noModelNotice } from '../lib/no-model';
 import { statusWords, useLiveStatus } from '../lib/live-status';
 import { tr } from '../lib/i18n';
-import { Icon } from './ui';
 import { contextTokens } from '../lib/experience';
 import { chatMetrics, compactTokens, lastChatReply, matchesTurn } from '../lib/chat-metrics';
 import { useStore } from '../lib/store';
@@ -107,20 +106,16 @@ export function HeaderContextMeter({ session, open, inline, pinned, onToggle }: 
     aria-label={title} aria-expanded={open} aria-controls={open ? 'chat-performance' : undefined}
     aria-haspopup={inline ? undefined : 'dialog'} title={title} onClick={e => onToggle(e.currentTarget)}>
     {speedLabel ? <span className="header-speed-group" key={last?.id} dir="ltr">
-      {!m.streaming && <span className="header-speed-last">{tr('Last')}</span>}
-      {liveDecodeTps !== null && <span className="header-speed-item" data-active={m.streaming && !reading && !waiting || undefined}>
-        {approx}<Num value={liveDecodeTps} format={formatSpeed}/>{' tok/s'}
-      </span>}
-      {liveDecodeTps !== null && livePromptTps !== null && <span className="header-speed-sep" aria-hidden="true">·</span>}
-      {livePromptTps !== null && <span className="header-speed-item" data-active={reading || undefined}>
+      {liveDecodeTps !== null ? <span className="header-speed-item" data-active={m.streaming && !reading && !waiting || undefined}>
+        <Num value={liveDecodeTps} format={formatSpeed}/>{' tok/s'}
+      </span> : livePromptTps !== null ? <span className="header-speed-item" data-active={reading || undefined}>
         <Num value={livePromptTps} format={formatPrompt}/>{' ppts'}
-      </span>}
+      </span> : null}
     </span> : <>
       <span className="model-state-dot" data-ready={ready || undefined} aria-hidden="true"/>
       <span className="model-state-label">{tr(status)}</span>
     </>}
     {pinned && ready && <span className="header-context-meter__nums" dir="ltr">{readout}</span>}
     {tone !== 'good' && <strong className="model-state-warning">{Math.round(pct)}%</strong>}
-    <Icon name="panel" size={16}/>
   </button>;
 }

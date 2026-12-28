@@ -35,6 +35,7 @@ interface LibraryProps {
     onImport?: () => void;
     onExtra?: (entry: LibraryEntry, extra: ModelExtra) => void;
     onLoad: (entry: LibraryEntry) => void;
+    onReviewEngine?: () => void;
     onInstance: (path: string) => void;
     onManage: () => void;
     onOther: () => void;
@@ -97,7 +98,7 @@ function LibrarySearch({query, setQuery, matches, total, pinned}: {
     </>;
 }
 
-export function ModelLibrary({ native, families, pending, multiple, remoteChat, streaming, activeChats, onConfigure, onBrowse, onImport, onLoad, onExtra, onInstance, onManage, onOther }: LibraryProps) {
+export function ModelLibrary({ native, families, pending, multiple, remoteChat, streaming, activeChats, onConfigure, onBrowse, onImport, onLoad, onReviewEngine, onExtra, onInstance, onManage, onOther }: LibraryProps) {
     const root = useModelScroll<HTMLDivElement>('library');
     const [view, setView] = useKept('models.library.search', {query: '', ready: BATCH, incomplete: BATCH});
     const {query} = view;
@@ -197,7 +198,7 @@ export function ModelLibrary({ native, families, pending, multiple, remoteChat, 
                     onClick={() => onInstance('instances/' + instance.id + '/unload')}>{tr('Unload')}</Btn>
                  : action === 'load' ? <Btn variant={pick ? "primary" : "secondary"} icon="play" disabled={busy || !native.available || loadBusy}
                     aria-label={tr('Load {0}', [label])} onClick={() => onLoad(entry)}>{tr('Load')}</Btn>
-                 : action === 'engine' ? <Btn onClick={() => navigate('models', undefined, {view:'engines'})}>{tr(modelActionText(action))}</Btn>
+                 : action === 'engine' ? <Btn onClick={() => onReviewEngine ? onReviewEngine() : navigate('models', undefined, {view:'engines'})}>{tr(modelActionText(action))}</Btn>
                  : action === 'locate' ? <Btn icon="folder" onClick={saved?.canRelink ? () => navigate('models','local-import',{relink:saved.model}) : onImport ?? onOther}>{tr(modelActionText(action))}</Btn>
                  : !version ? !native.catalog?.error && !native.error && <RetryButton retry={() => refreshNative(true)} disabled={busy}/>
                  : <Btn disabled={busy} onClick={() => onConfigure(version)}>

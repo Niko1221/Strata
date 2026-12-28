@@ -61,17 +61,25 @@
 .version-search {
   flex: 1;
   min-width: 0;
-  padding-inline: 10px 4px;
+  padding-inline: 10px 6px;
   color: var(--st-ink-muted);
+  background: var(--st-surface);
+  border: 1px solid var(--st-line);
   border-radius: var(--st-r-control);
+  transition: border-color var(--st-t-micro) var(--st-ease-standard);
 }
-.version-search:focus-within { box-shadow: inset 0 0 0 1px var(--st-focus); }
-.version-search .st-input[type=search] {
+.version-search:focus-within {
+  border-color: color-mix(in srgb, var(--st-ink) 32%, var(--st-line));
+  box-shadow: none;
+}
+.version-search .st-input[type=search],
+.version-search .st-input[type=search]:focus,
+.version-search .st-input[type=search]:focus-visible {
   flex: 1;
   min-width: 0;
   padding: 0;
-  height: 36px;
-  min-height: 36px;
+  height: 34px;
+  min-height: 34px;
   border: none;
   background: transparent;
   color: var(--st-ink);

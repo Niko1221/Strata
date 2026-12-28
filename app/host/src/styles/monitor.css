@@ -117,8 +117,9 @@
 .mon-last dd { font-size: 22px; letter-spacing: -.02em; }
 .mon-last dd small { font: 400 14px var(--st-font); color: var(--st-ink-muted); letter-spacing: normal; }
 .monitor-dashboard dt, .mon-model-row small { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
-.mon-system-head { margin: 10px 2px 12px; }
-.monitor-device-selectors { min-width: 0; max-width: 100%; }
+.mon-system-head { margin: 10px 2px 12px; gap: 10px 16px; }
+.monitor-device-selectors { min-width: 0; max-width: 100%; margin-inline-start: auto; justify-content: flex-end; gap: 10px; }
+.monitor-device-selectors > .st-btn { min-height: 36px; }
 .monitor-dashboard .select { width: auto; max-width: min(100%,290px); }
 .monitor-metrics, .monitor-dashboard .mon-sensors {
   display: grid;

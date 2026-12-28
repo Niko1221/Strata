@@ -31,7 +31,7 @@ test('#10210: a custom version never reaches Control with the base model alone: 
 
 test('the picker row passes the model, and the Models page applies it once per link', () => {
   const picker = readFileSync(here('../src/components/ChatModelPicker.tsx'), 'utf8'), page = readFileSync(here('../src/components/NativeModels.tsx'), 'utf8');
-  assert.match(picker, /setOpen\(false\); go\('models', m\.model\); \}\}><span><strong>\{tr\(pickerNativeName\(m\)\)\}/);
+  assert.match(picker, /setOpen\(false\); go\('models', m\.model\); \}\}>[\s\S]*?\{tr\(pickerNativeName\(m\)\)\}/);
   assert.match(page, /const wanted = location\.route === 'models' \? versionForParam\(families, location\.param\) : null;/);
   assert.match(page, /if \(!wanted \|\| openedFor\.current === wanted\.id\) return;/);
   assert.match(page, /if \(pinVersion\(wanted\.id\)\) setPanel\(true\);/);

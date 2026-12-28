@@ -353,18 +353,37 @@ export class TurnProjector {
     return [this.#card(callId, { ...patch, background: null, result: `${open.card.result}\n\n${note}` }), ...(end.exit === 0 ? this.#supersede(callId) : [])];
   }
 
-  /* The speed: all that was generated (reasoning and calls too) over the time the requests spent producing it, without tools and the wait for the prompt.
-   *  A chunk is a token, or characters / 4 where a server sends bigger pieces. */
+  /* The speed: rolling recent decode rate for live chart samples (so long turns never flatline at a 20-minute cumulative mean),
+   *  while decode() still totals all generated tokens over total decode time for the final summary. */
   #produced(attemptId, text, out) {
     const now = Date.now();
-    const s = this.streams.get(attemptId) ?? { first: now, last: now, chunks: 0, chars: 0 };
+    const s = this.streams.get(attemptId) ?? { first: now, last: now, chunks: 0, chars: 0, marks: [{ t: now, tokens: 0 }] };
     s.last = now; s.chunks += 1; s.chars += text.length;
     this.streams.set(attemptId, s);
     if (now - this.lastStats < 400) return;
     const { tokens, seconds } = this.decode();
     if (seconds < 0.5) return;
+    const streamTokens = s.chars / Math.max(1, s.chunks) < 8 ? s.chunks : Math.ceil(s.chars / 4);
+    const marks = s.marks;
+    let anchor = marks[0];
+    for (let i = 0; i < marks.length; i++) {
+      if (now - marks[i].t <= 2500) { anchor = marks[i]; break; }
+      anchor = marks[i];
+    }
+    const spanMs = now - anchor.t;
+    const deltaTokens = streamTokens - anchor.tokens;
+    const rate = spanMs >= 350 && deltaTokens > 0 ? deltaTokens / (spanMs / 1000) : tokens / seconds;
+    marks.push({ t: now, tokens: streamTokens });
+    while (marks.length > 2 && now - marks[1].t > 2500) marks.shift();
     this.lastStats = now;
-    out.push({ type: 'stats', elapsedMs: this.#elapsed(now), tokensOut: tokens, tps: Number((tokens / seconds).toFixed(1)), source: 'stream' });
+    out.push({
+      type: 'stats',
+      elapsedMs: this.#elapsed(now),
+      ...(this.firstTokenAt !== null ? { ttftMs: this.#elapsed(this.firstTokenAt) } : {}),
+      tokensOut: tokens,
+      tps: Number(rate.toFixed(1)),
+      source: 'stream',
+    });
   }
 
   decode() {

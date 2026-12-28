@@ -857,6 +857,11 @@ export function MonitorScreen() {
             <h2>
               <Icon name="computer" />
               {tr('System resources')}
+              {(simulated || data.telemetry?.memory === 'estimated') && (
+                <span className="small muted">
+                  {[simulated && tr('Illustrative'), data.telemetry?.memory === 'estimated' && tr('Estimated usage')].filter(Boolean).join(' · ')}
+                </span>
+              )}
             </h2>
             <div className="monitor-device-selectors">
               {devices.length > 1 && (
@@ -883,12 +888,10 @@ export function MonitorScreen() {
                   onChange={setCpuSelection}
                 />
               )}
+              <Btn size="sm" icon="download" onClick={() => share(true)}>
+                {tr('Export diagnostics')}
+              </Btn>
             </div>
-            <span className="small muted">
-              {simulated && <span className="mon-demo">{tr('Illustrative')} · </span>}
-              {tr('Includes all apps on this device')}
-              {data.telemetry?.memory === 'estimated' && ' · ' + tr('Estimated usage')}
-            </span>
           </div>
           {(failed || offline) && (
             <p className="mon-warning" role="status">
@@ -991,16 +994,13 @@ export function MonitorScreen() {
         {detailed && (
           <>
             {!empty && <MonitorCaches data={data} />}
-            <div className="mon-tools">
-              {selectedInstance && (
+            {selectedInstance && (
+              <div className="mon-tools">
                 <Btn icon="sliders" size="sm" onClick={() => go('models', selectedInstance.variantId)}>
                   {tr('Model settings')}
                 </Btn>
-              )}
-              <Btn size="sm" icon="download" onClick={() => share(true)}>
-                {tr('Export diagnostics')}
-              </Btn>
-            </div>
+              </div>
+            )}
           </>
         )}
       </div>

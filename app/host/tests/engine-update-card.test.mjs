@@ -14,7 +14,8 @@ test('one card, one button, only when an engine is offered, and it opens review 
   const card = src('src/components/EngineUpdateCard.tsx');
   assert.match(card, /offer && offer\.engine\)/);
   assert.match(card, /navigate\('models', undefined, \{view: 'engines'/);
-  assert.equal((card.match(/<Btn /g) ?? []).length, 1, 'one button');
+  assert.equal((card.match(/<Btn /g) ?? []).length, 2, 'review button plus Hide dismiss button');
+  assert.match(card, /tr\('Hide'\)/, 'notice can be hidden');
   assert.doesNotMatch(card, /fetch\(|api\.get|api\.post|XMLHttpRequest/, 'showing the card reads no network: only the kept state');
   assert.doesNotMatch(card, /nativeAction|disabled=/, 'review is available while busy');
   assert.doesNotMatch(card, /process\.env|STRATA_|environment variable/i, 'no environment variables in the words');

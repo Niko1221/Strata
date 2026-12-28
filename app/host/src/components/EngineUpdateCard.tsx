@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { navigate } from '../lib/router';
 import { tr } from '../lib/i18n';
 import { Btn, Icon } from './ui';
@@ -13,10 +14,14 @@ export const engineUpdateOffered = (native: NativeState | null | undefined) => {
 
 /** Opening a recommendation never starts an update. */
 export function EngineUpdateCard({ native }: { native: NativeState | null | undefined; busy: boolean }) {
-  if (!engineUpdateOffered(native)) return null;
+  const [hidden, setHidden] = useState(false);
+  if (!engineUpdateOffered(native) || hidden) return null;
   return <div className="engine-warning engine-update" role="status">
     <Icon name="engine" size={18}/>
     <div><p>{tr('A newer engine is available for this computer. Your models and settings stay as they are.')}</p></div>
-    <Btn size="sm" onClick={() => navigate('models', undefined, {view: 'engines'})}>{tr('Review engine')}</Btn>
+    <div className="engine-update__actions">
+      <Btn size="sm" onClick={() => navigate('models', undefined, {view: 'engines'})}>{tr('Review engine')}</Btn>
+      <Btn size="sm" variant="ghost" onClick={() => setHidden(true)}>{tr('Hide')}</Btn>
+    </div>
   </div>;
 }

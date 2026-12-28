@@ -57,5 +57,21 @@
  "uiChat4": "Arrêt · Réponse partielle",
  "uiChat5": "Arrêt avant la réponse",
  "uiChat6": "Interruption · Réponse partielle",
- "uiChat7": "Réponse interrompue"
+ "uiChat7": "Réponse interrompue",
+ "uiRev1": "Fermer le panneau latéral",
+ "uiRev2": "Ouvrir le panneau latéral",
+ "uiRev3": "Confirmer la mise à jour",
+ "uiRev4": "Nouveautés",
+ "uiRev5": "Inclut des améliorations de stabilité et les dernières mises à jour de Strata. Vos discussions, réglages et fichiers de modèles restent en sécurité.",
+ "uiRev6": "Un moteur est nécessaire avant de pouvoir exécuter ce modèle.",
+ "uiRev7": "Ce moteur est prévu pour une autre carte graphique. Installez le bon moteur avant de lancer ce modèle.",
+ "uiRev8": "Télécharger un moteur",
+ "uiRev9": "Moteurs précédents et disponibles",
+ "uiRev10": "Disponible au téléchargement",
+ "uiRev11": "Téléchargez des moteurs supplémentaires pour d’autres modèles sur cet ordinateur.",
+ "uiRev12": "Réduire la fenêtre",
+ "uiRev13": "Agrandir la fenêtre",
+ "uiRev14": "Restaurer la fenêtre",
+ "uiRev15": "Fermer la fenêtre",
+ "uiRev16": "Modèles cloud"
 }

@@ -253,14 +253,26 @@ export async function proxyCompletion({ baseUrl, message, history = [], systemPr
      answer over the whole wall time. The engine's own numbers replace it when the answer is done. */
   // Supervisor throughput may include other requests. Only use this response's timings and deltas.
   let chunks = 0, chars = 0, lastStats = 0;
+  const marks = [];
   const liveStats = () => {
     const now = Date.now();
+    if (!marks.length && firstTokenAt !== null) marks.push({ t: firstTokenAt, tokens: 0 });
     if (now - lastStats < 400 || now - firstTokenAt < 500) return;
     lastStats = now;
     const tokens = chars / Math.max(1, chunks) < 8 ? chunks : Math.ceil(chars / 4);
+    let anchor = marks[0] ?? { t: firstTokenAt, tokens: 0 };
+    for (let i = 0; i < marks.length; i++) {
+      if (now - marks[i].t <= 2500) { anchor = marks[i]; break; }
+      anchor = marks[i];
+    }
+    const spanMs = now - anchor.t;
+    const deltaTokens = tokens - anchor.tokens;
+    const rate = spanMs >= 350 && deltaTokens > 0 ? deltaTokens * 1000 / spanMs : tokens * 1000 / (now - firstTokenAt);
+    marks.push({ t: now, tokens });
+    while (marks.length > 2 && now - marks[1].t > 2500) marks.shift();
     onFrame({
       type: 'stats', elapsedMs: now - started, ttftMs: firstTokenAt - started, tokensOut: tokens,
-      tps: Number((tokens * 1000 / (now - firstTokenAt)).toFixed(1)), source: 'stream',
+      tps: Number(rate.toFixed(1)), source: 'stream',
       ...(Number.isFinite(timings?.prompt_per_second) ? { promptTps: timings.prompt_per_second } : {}),
     });
   };
