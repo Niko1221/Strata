@@ -171,6 +171,19 @@ class RestoreReasoningSameMessage(unittest.TestCase):
         self.assertEqual(self.chat(day(1, go, same, go), "plan 1", "same"), ["plan 0"])
         self.assertEqual(self.chat(day(2, go, same, go, same, go), "plan 2", "same"), ["plan 0", "plan 1"])
 
+    def test_a_client_that_sends_the_thinking_back(self):
+        """It also changes an earlier message, so no turn is found by the conversation.  A turn it sends without thinking had
+        none; the turns before its first one with thinking are still looked up by their answer."""
+        u = lambda s: {"role": "user", "content": s}
+        a = lambda s, plan=None: {"role": "assistant", "content": s, **({"reasoning_content": plan} if plan else {})}
+        self.chat([u("start")], "plan 0", "begun")
+        self.chat([u("start"), a("begun", "plan 0"), u("(no output)")], "", "same")
+        self.chat([u("start"), a("begun", "plan 0"), u("(no output)"), a("same"), u("<result>(no output)</result>")], "plan 2", "same")
+        turns = [u("(no output)"), a("same"), u("<result>(no output)</result>"), a("same", "plan 2"), u("next")]
+        self.assertEqual(self.chat([u("changed"), a("begun", "plan 0"), *turns], "plan 3", "done"), ["plan 0", "plan 2"])
+        self.assertEqual(self.chat([u("new"), u("start"), a("begun"), u("next"), a("done", "plan 3"), u("more")], "plan 4", "end"),
+                         ["plan 0", "plan 3"])
+
 
 class RestoreReasoningToolCall(unittest.TestCase):
     """A tool-call turn has no answer text: its thinking is found by the call (name and arguments)."""

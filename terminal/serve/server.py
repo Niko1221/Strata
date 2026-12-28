@@ -7732,26 +7732,31 @@ class Service:
         without it the prompt left the conversation cache at that turn and the whole answer was read again (~800
         tokens, 3-4 s on a streamed arena); with it the prompt is what the model wrote.
         The reply is found by the whole conversation before it.  Only when there is none (the client changed an earlier
-        message), by its answer and the message it follows.  -> the digest of these messages."""
+        message), by its answer and the message it follows - not after a turn that came with its thinking: that client
+        sends it back, so a turn without it had none.  -> the digest of these messages."""
         digests = self._turn_digests(messages)
         thread = digests[-1] if digests else None
         if not self.recent_reasoning:
             return thread
+        sent = False
         for i, m in enumerate(messages):
-            if m.get("role") != "assistant" or (m.get("reasoning_content") or "").strip():
+            if m.get("role") != "assistant":
+                continue
+            if (m.get("reasoning_content") or "").strip():
+                sent = True
                 continue
             key = self._answer_key(m.get("content"), m.get("tool_calls"))
             turn = self._turn_key(digests[i - 1], key) if i and key else None
             r = self.turn_reasoning.get(turn)
             if r is not None:
                 self.turn_reasoning.move_to_end(turn)
-            else:
+            elif not sent:
                 r = self._reasoning_for(self.recent_reasoning.get(key), messages[i - 1] if i else None)
             if r:
                 m["reasoning_content"] = r
                 if key in self.recent_reasoning:
                     self.recent_reasoning.move_to_end(key)   # a conversation in use keeps its turns' thinking
-            elif r is None and log and key and m is messages[-2 if len(messages) > 1 else -1]:
+            elif r is None and not sent and log and key and m is messages[-2 if len(messages) > 1 else -1]:
                 # only the turn before the new message is reported; a request with thinking off is quiet (its replies
                 # have no thinking to restore)
                 best = max(self.recent_reasoning, key=lambda k: len(os.path.commonprefix([k, key])))
