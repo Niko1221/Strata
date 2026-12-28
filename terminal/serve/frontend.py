@@ -2723,6 +2723,8 @@ class OutputParser:
             if isinstance(name, str) and name:
                 for prefix in ("tools.", "functions.", "default_api."):
                     aliases.setdefault(prefix + name, set()).add(name)
+                # Muse-Glimmer sometimes writes the tool's name as its own namespace: `to=run`, then `invoke name="run.run"`.
+                aliases.setdefault(f"{name}.{name}", set()).add(name)
         # A client that declares MCP tools as `mcp__server__tool` next to plain tools (`web_fetch`, `memory`): Qwen carries
         # the prefix over to a plain tool (`mcp__web_fetch`), drops it from an MCP tool (`server__tool`), or keeps it and
         # drops the server (`mcp__tool`, the #5281 last segment with its prefix).  Spellings of a declared name, under the

@@ -84,6 +84,10 @@ class DialectTest(unittest.TestCase):
         got = chunks(" to=a" + MSG + body + "<|eot|>")
         self.assertEqual([t for k, t in got], [whole("a", '{"x": "1"}'), whole("b", '{"y": "2"}')])
 
+    def test_a_doubled_tool_name_keeps_the_declared_types(self):
+        types = D.tool_types([{"name": "run", "parameters": {"properties": {"command": {"type": "string"}, "n": {"type": "integer"}}}}])
+        self.assertEqual(types["run.run"], types["run"])
+
     def test_a_plain_reply_without_a_header_is_content(self):
         self.assertEqual(chunks("Hello there."), [("content", "Hello there.")])
 

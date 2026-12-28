@@ -128,5 +128,26 @@ class BarePrefix(unittest.TestCase):
         self.assertEqual(calls(evs), [])
 
 
+class DoubledName(unittest.TestCase):
+    """Muse-Glimmer writes `to=run` and then `<atem:invoke name="run.run">`: the tool's name as its own namespace."""
+
+    def test_is_the_declared_tool(self):
+        for stream in (False, True):
+            for step in (1, 3, 1000):
+                evs = run(call("actio.actio"), [ACTIO, READ], stream_tools=stream, recover=False, step=step)
+                self.assertEqual(calls(evs), [("actio", {"command": "ls"})], (stream, step))
+                self.assertEqual(text(evs).strip(), "")
+
+    def test_two_different_names_stay_text(self):
+        for nm in ("actio.read", "x.actio", "nothing.nothing"):
+            evs = run(call(nm), [ACTIO, READ])
+            self.assertEqual(calls(evs), [], nm)
+            self.assertIn(f"<function={nm}>", text(evs))
+
+    def test_a_declared_dotted_name_wins(self):
+        mine = {"name": "actio.actio", "parameters": ACTIO["parameters"]}
+        self.assertEqual(calls(run(call("actio.actio"), [mine, ACTIO])), [("actio.actio", {"command": "ls"})])
+
+
 if __name__ == "__main__":
     unittest.main()

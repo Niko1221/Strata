@@ -188,7 +188,8 @@ def _declared(prop) -> str | None:
 def tool_types(tools) -> dict:
     """The declared JSON type of each property, per tool: a string stays a string even when it reads true or {json}.
     A declared name is also found under its unambiguous aliases (the frontend's rules): the bare member of a dotted
-    name (`test.echo` is invoked as `echo`), the `__` / `_` / `=` spellings, and the `tools.` / `functions.` prefixes."""
+    name (`test.echo` is invoked as `echo`), the `__` / `_` / `=` spellings, the `tools.` / `functions.` prefixes, and the
+    doubled name (`run.run`)."""
     out: dict[str, dict[str, str | None]] = {}
     for t in tools or []:
         fn = t.get("function") if isinstance(t, dict) and "function" in t else t
@@ -210,6 +211,7 @@ def tool_types(tools) -> dict:
                 claimed.setdefault(last, set()).add(name)
         for prefix in ("tools.", "functions.", "default_api."):
             claimed.setdefault(prefix + name, set()).add(name)
+        claimed.setdefault(f"{name}.{name}", set()).add(name)
     for alias, names in claimed.items():
         if len(names) == 1 and alias not in out:
             out[alias] = exact[next(iter(names))]
